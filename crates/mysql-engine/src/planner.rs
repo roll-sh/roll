@@ -275,11 +275,22 @@ fn join_pair(f: &From, left: Node, right: Tree, right_slots: &BTreeSet<usize>, o
     };
     let loop_cost = left.cost + left.rows * looked_up.cost.max(1.0);
     match hashed {
-        Some((whole, cost)) if cost < loop_cost => {
+        // Reading the whole right side again for each left row is never worth it: a wrong count of the
+        // left side would cost minutes, and a hash table costs one reading.
+        Some((whole, cost)) if cost < loop_cost || reads_whole(&looked_up) => {
             let op = Op::HashJoin { left: Arc::new(left), right: Arc::new(whole), kind, keys, on: rest };
             Node { op, rows, cost: cost + rows }
         }
         _ => Node { op: Op::NestedLoop { left: Arc::new(left), right: Arc::new(looked_up), kind, on: stay }, rows, cost: loop_cost + rows },
+    }
+}
+
+/// Nothing of the row to its left narrows it down.
+fn reads_whole(n: &Node) -> bool {
+    match &n.op {
+        Op::Scan(s) => matches!(s.access, Access::Full),
+        Op::Filter { input, .. } => reads_whole(input),
+        _ => true,
     }
 }
 

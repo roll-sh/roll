@@ -198,6 +198,9 @@ impl Binder<'_> {
         let items = self.items(&s.items, &star)?;
         self.block().aliases = items.iter().map(|i| (i.name.clone(), i.ast.clone())).collect();
 
+        if s.options.no_cache {
+            self.note(s.span, 1681, "'SQL_NO_CACHE' is deprecated and will be removed in a future release.");
+        }
         self.block().window_names = s.windows.clone();
         let groups = !s.group_by.is_empty()
             || items.iter().any(|i| walk::aggregates(&i.ast))
@@ -255,7 +258,7 @@ impl Binder<'_> {
                     })
                 }
             };
-            if at >= width && s.options.distinct {
+            if at >= width && s.options.distinct && self.settings.only_full_group_by {
                 return Err(Error::new(3065, format!("Expression #{} of ORDER BY clause is not in SELECT list, references column which is not in SELECT list; this is incompatible with DISTINCT", n + 1)).into());
             }
             let e = &exprs[at];
@@ -581,6 +584,11 @@ impl Binder<'_> {
         };
         match &*relation {
             Relation::Table(t) => {
+                for i in n.index_hints.iter().flat_map(|h| &h.indexes) {
+                    if t.index(&i.name).is_none() {
+                        return Err(Error::new(1176, format!("Key '{}' doesn't exist in table '{alias}'", i.name)).into());
+                    }
+                }
                 let table = Arc::new(t.clone());
                 let slots = self.add_table(&table, alias.clone(), Some(name.schema))?;
                 let hints = n.index_hints.clone();
@@ -599,7 +607,7 @@ impl Binder<'_> {
                     return Err(Error::new(1462, format!("`{}`.`{}` contains view recursion", name.schema, name.name)).into());
                 }
                 // A view sees nothing of the statement that names it.
-                let mut inside = Binder::new(self.settings, self.relations, &[]);
+                let mut inside = Binder::new(Settings { text: (&[], 0), ..self.settings }, self.relations, &[]);
                 inside.views = self.views + 1;
                 let bound = inside.nested(&q);
                 for m in inside.missing {

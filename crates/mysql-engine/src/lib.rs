@@ -41,6 +41,7 @@ pub use api::{
     Access, Asleep, Awake, Change, ClientOptions, Column, ColumnFlags, Done, Killer, Login, Param, Prepared, Sink, Status,
 };
 pub use engine::{Engine, Options};
+pub use exec::work::{Work, WorkOptions};
 pub use session::Session;
 
 /// What `SELECT VERSION()` and the handshake say.

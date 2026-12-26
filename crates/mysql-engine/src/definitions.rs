@@ -40,8 +40,15 @@ impl Session {
             S::DropView { if_exists, names, .. } => self.drop_relations(names, *if_exists, false, true).await?,
             S::TruncateTable(name) => self.truncate(name).await?,
             S::RenameTable(pairs) => self.rename(pairs).await?,
-            S::CreateIndex(c) => self.create_index(c).await?,
-            S::DropIndex { name, table, .. } => self.drop_index(&name.name, table).await?,
+            S::CreateIndex(_) | S::DropIndex { .. } => {
+                match &s.kind {
+                    S::CreateIndex(c) => self.create_index(c).await?,
+                    S::DropIndex { name, table, .. } => self.drop_index(&name.name, table).await?,
+                    _ => unreachable!("matched above"),
+                };
+                let info = format!("Records: 0  Duplicates: 0  Warnings: {}", self.warnings.count);
+                return Ok(Done { info, ..self.done(more) });
+            }
             S::CreateView(v) => self.create_view(v, false).await?,
             S::AlterView(v) => self.create_view(v, true).await?,
             S::AlterTable(a) => {
@@ -265,7 +272,7 @@ impl Session {
         let auto = t.columns.iter().position(|c| c.auto_increment);
         let counter = self.engine.db.counter(t.id as u64).await.map_err(from_store)?;
         let hidden = self.engine.db.counter(t.id as u64 | crate::statement::HIDDEN).await.map_err(from_store)?;
-        let mut cx = Cx::new(&change.tx, &mut env, &mut self.user_vars, &self.killer, crate::statement::MEMORY);
+        let mut cx = Cx::new(&change.tx, &mut env, &mut self.user_vars, &self.killer, &self.engine.work);
         let w = Writer { rows: &to, tx: &change.tx };
         let mut run = crate::exec::Run::new(&plan);
         let mut count = 0;
@@ -594,7 +601,7 @@ impl Session {
         env.writing = true;
         env.row = 0;
         let mut none = std::collections::HashMap::new();
-        let mut cx = Cx::new(&change.tx, &mut env, &mut none, &self.killer, crate::statement::MEMORY);
+        let mut cx = Cx::new(&change.tx, &mut env, &mut none, &self.killer, &self.engine.work);
         let w = Writer { rows: &to, tx: &change.tx };
         let mut scan = change.tx.scan(from.indexes[0].span.clone().into(), ScanOptions::default()).map_err(from_store)?;
         let mut before = vec![Value::Null; old.columns.len()];

@@ -1,11 +1,10 @@
 //! Window functions: the rows of each partition in the window's order, and a value for each.
 
+use super::sort::compare;
 use super::{Block, Cx, one_key};
 use crate::plan::{Edge, Order, Window, WindowFunction, WindowKind};
 use mysql_types::agg::{State, Window as Ranking};
-use mysql_types::compare::order;
 use mysql_types::{Error, Result, Row, Value, cast};
-use std::cmp::Ordering;
 use std::ops::Range;
 
 /// A row, and what the window asks of it.
@@ -20,7 +19,10 @@ struct Asked {
 /// The rows with each function's value in its slot.
 pub async fn run(windows: &[Window], mut rows: Vec<Row>, cx: &mut Cx<'_>, block: &mut Block) -> Result<Vec<Row>> {
     let last = windows.iter().flat_map(|w| &w.functions).map(|f| f.slot).max().unwrap_or(0);
+    // What the rows themselves take is the caller's to count.
+    let mut charge = cx.charge();
     for w in windows {
+        charge.clear();
         let mut asked = Vec::with_capacity(rows.len());
         for mut row in rows {
             cx.killer.check()?;
@@ -46,11 +48,11 @@ pub async fn run(windows: &[Window], mut rows: Vec<Row>, cx: &mut Cx<'_>, block:
                         *at = block.value(cx, e, &row).await?;
                     }
                 }
-                cx.memory.row(&values)?;
+                charge.row(&values)?;
                 args.push((values, edges));
             }
-            cx.memory.take(partition.len())?;
-            cx.memory.row(&by)?;
+            charge.add(partition.len())?;
+            charge.row(&by)?;
             asked.push(Asked { row, partition, order: by, args });
         }
         asked.sort_by(|a, b| a.partition.cmp(&b.partition).then_with(|| compare(&a.order, &b.order, &w.order)));
@@ -68,14 +70,6 @@ pub async fn run(windows: &[Window], mut rows: Vec<Row>, cx: &mut Cx<'_>, block:
         rows = asked.into_iter().map(|a| a.row).collect();
     }
     Ok(rows)
-}
-
-fn compare(a: &[Value], b: &[Value], by: &[Order]) -> Ordering {
-    let mut each = by.iter().zip(a.iter().zip(b)).map(|(o, (a, b))| {
-        let c = order(a, b, &o.expr.ty);
-        if o.desc { c.reverse() } else { c }
-    });
-    each.find(|c| c.is_ne()).unwrap_or(Ordering::Equal)
 }
 
 /// One function's value for each row of a partition.

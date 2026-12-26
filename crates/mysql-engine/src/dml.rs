@@ -6,7 +6,8 @@
 use crate::bind::change::{Changing, Given, Insert, Source, Target};
 use crate::catalog::{DefaultValue, IndexKind, Table};
 use crate::error::from_store;
-use crate::exec::{Cx, Expressions};
+use crate::exec::work::Charge;
+use crate::exec::{Cx, Expressions, Reader};
 use crate::bind::rules::Rules;
 use crate::family::{Family, Member, has_parents, name_of, tell_children};
 use crate::rows::Rows;
@@ -217,7 +218,7 @@ fn not_null(v: Value, c: &crate::catalog::Column, ty: &Type, single: bool, env: 
     Ok(zero(ty))
 }
 
-pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, counter: Option<Counter>, hidden: Option<Counter>, mode: OnDuplicate, step: (u64, u64)) -> Result<Changed> {
+pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, counter: Option<Counter>, hidden: Option<Counter>, mode: OnDuplicate, numbering: Numbering) -> Result<Changed> {
     let table = i.table.clone();
     let tx = cx.tx;
     tx.lock_table(table.id as u64, TableLock::IntentionExclusive, kv_store::OnLocked::Wait).await.map_err(from_store)?;
@@ -230,15 +231,19 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
     let single = matches!(&i.source, Source::Values(rows) if rows.len() == 1);
 
     // SELECT's rows are read whole before the first is written: the table may be its own source.
-    let (mut queried, from_types): (std::vec::IntoIter<Row>, Vec<Type>) = match &i.source {
-        Source::Query(q) => (cx.all(q).await?.into_iter(), q.columns.iter().map(|c| c.ty.clone()).collect()),
-        Source::Values(_) => (vec![].into_iter(), vec![]),
+    let (mut queried, from_types): (Option<Reader>, Vec<Type>) = match &i.source {
+        Source::Query(q) => (Some(Reader::new(cx.all(q).await?)), q.columns.iter().map(|c| c.ty.clone()).collect()),
+        Source::Values(_) => (None, vec![]),
     };
-    let count = match &i.source {
-        Source::Query(_) => queried.len(),
-        Source::Values(rows) => rows.len(),
-    };
-    for n in 0..count {
+    for n in 0.. {
+        let answer = match (&mut queried, &i.source) {
+            (Some(rows), _) => match rows.next().await? {
+                Some(row) => row,
+                None => break,
+            },
+            (None, Source::Values(rows)) if n < rows.len() => vec![],
+            _ => break,
+        };
         cx.killer.check()?;
         cx.env.row = n as u64 + 1;
         let mut row: Row = vec![Value::Null; table.columns.len()];
@@ -248,8 +253,7 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
         let mut values: Vec<(usize, Value, &Type)> = Vec::with_capacity(i.columns.len());
         match &i.source {
             Source::Query(_) => {
-                let its = queried.next().expect("as many as counted");
-                values.extend(i.columns.iter().zip(its).zip(&from_types).map(|((at, v), from)| (*at, v, from)));
+                values.extend(i.columns.iter().zip(answer).zip(&from_types).map(|((at, v), from)| (*at, v, from)));
             }
             Source::Values(rows) => {
                 for (at, g) in i.columns.iter().zip(&rows[n]) {
@@ -263,12 +267,6 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
             given[at] = true;
             explicit_null[at] = v.is_null();
             row[at] = cast::store(&v, from, &types[at], &table.columns[at].name, cx.env)?;
-        }
-        for (at, e) in &me.rules.defaults {
-            if !given[*at] {
-                let v = expressions.value(cx, e, &row).await?;
-                row[*at] = cast::store(&v, &e.ty, &types[*at], &table.columns[*at].name, cx.env)?;
-            }
         }
         for at in 0..row.len() {
             let c = &table.columns[at];
@@ -287,10 +285,17 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
                 row[at] = not_null(Value::Null, c, &types[at], single, cx.env)?;
             }
         }
+        let mut id = Id::None;
         if let (Some(at), Some(counter)) = (auto, &counter) {
-            row[at] = number(&row[at], &types[at], counter, step, &mut out)?;
+            (row[at], id) = number(&row[at], &types[at], counter, numbering)?;
         }
 
+        for (at, e) in &me.rules.defaults {
+            if !given[*at] {
+                let v = expressions.value(cx, e, &row).await?;
+                row[*at] = cast::store(&v, &e.ty, &types[*at], &table.columns[*at].name, cx.env)?;
+            }
+        }
         if let Err(e) = derive(cx, &me.rows, &me.rules, &mut row).await {
             // IGNORE leaves a row out that its CHECK refuses.
             if mode == OnDuplicate::Ignore && e.code == 3819 {
@@ -318,6 +323,12 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
                         break;
                     }
                     return Err(e);
+                }
+                // Only of a row that is there now is a client told.
+                match id {
+                    Id::Made(n) => drop(out.made_id.get_or_insert(n)),
+                    Id::Given(n) => out.given_id = Some(n),
+                    Id::None => {}
                 }
                 out.affected += 1;
                 out.changed += 1;
@@ -347,6 +358,12 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
                 both[*at] = assigned(cx, &mut expressions, *at, given, &both, me, &defaults).await?;
             }
             both.truncate(old.len());
+            // The client is told of the row there was.
+            out.given_id = auto.and_then(|at| match both[at] {
+                Value::Int(n) => u64::try_from(n).ok(),
+                Value::UInt(n) => Some(n),
+                _ => None,
+            });
             let set: Vec<usize> = i.on_duplicate.iter().map(|(at, _)| *at).collect();
             touch(&table, types, &set, &old, &mut both, cx.env)?;
             derive(cx, &me.rows, &me.rules, &mut both).await?;
@@ -365,8 +382,24 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
     Ok(out)
 }
 
-/// An AUTO_INCREMENT column's value: NULL and 0 ask for the next one.
-fn number(v: &Value, ty: &Type, counter: &Counter, (increment, offset): (u64, u64), out: &mut Changed) -> Result<Value> {
+/// How AUTO_INCREMENT columns are numbered: `auto_increment_increment`, `_offset`, and whether 0 is a
+/// value (`NO_AUTO_VALUE_ON_ZERO`) or asks for the next one, as NULL does.
+#[derive(Clone, Copy)]
+pub struct Numbering {
+    pub increment: u64,
+    pub offset: u64,
+    pub zero_is_value: bool,
+}
+
+/// Where a row's AUTO_INCREMENT value comes from.
+#[derive(Clone, Copy, PartialEq)]
+enum Id {
+    None,
+    Made(u64),
+    Given(u64),
+}
+
+fn number(v: &Value, ty: &Type, counter: &Counter, by: Numbering) -> Result<(Value, Id)> {
     let max = if ty.is_real() { 1 << 53 } else { ty.int_range().1 };
     let of = |n: u64| match () {
         _ if ty.is_real() => Value::Real(n as f64),
@@ -374,21 +407,20 @@ fn number(v: &Value, ty: &Type, counter: &Counter, (increment, offset): (u64, u6
         _ => Value::Int(n as i64),
     };
     let given = match v {
-        Value::Null | Value::Int(0) | Value::UInt(0) => 0,
-        Value::Int(n) if *n < 0 => return Ok(v.clone()),
-        Value::Int(n) => *n as u64,
-        Value::UInt(n) => *n,
-        Value::Real(r) => *r as u64,
-        _ => 0,
+        Value::Null => None,
+        Value::Int(0) | Value::UInt(0) if !by.zero_is_value => None,
+        Value::Int(n) if *n <= 0 => return Ok((v.clone(), Id::None)),
+        Value::Int(n) => Some(*n as u64),
+        Value::UInt(n) => Some(*n),
+        Value::Real(r) => Some(*r as u64),
+        _ => None,
     };
-    if given > 0 {
-        counter.at_least(given);
-        out.given_id = Some(given);
-        return Ok(of(given));
+    if let Some(n) = given {
+        counter.at_least(n);
+        return Ok((of(n), Id::Given(n)));
     }
-    let n = counter.take(1, increment, offset, max).ok_or_else(|| Error::new(1467, "Failed to read auto-increment value from storage engine"))?;
-    out.made_id.get_or_insert(n);
-    Ok(of(n))
+    let n = counter.take(1, by.increment, by.offset, max).ok_or_else(|| Error::new(1467, "Failed to read auto-increment value from storage engine"))?;
+    Ok((of(n), Id::Made(n)))
 }
 
 /// `DEFAULT (expr)` of the columns a copied row has no source for.
@@ -403,7 +435,7 @@ pub async fn fill_defaults(cx: &mut Cx<'_>, rows: &Rows, rules: &Rules, sources:
 
 /// A copied row's AUTO_INCREMENT value: its own, or the next.
 pub fn next_number(v: &Value, ty: &Type, counter: &Counter) -> Result<Value> {
-    number(v, ty, counter, (1, 1), &mut Changed::default())
+    number(v, ty, counter, Numbering { increment: 1, offset: 1, zero_is_value: true }).map(|(v, _)| v)
 }
 
 /// The generated columns of a row that is about to be written, and then its CHECKs.
@@ -476,31 +508,38 @@ struct Side<'a> {
     at: &'a Changing,
     me: &'a Member,
     seen: std::collections::HashSet<Bytes>,
+    charge: Charge,
 }
 
 async fn sides<'a>(cx: &mut Cx<'_>, t: &'a Target, family: &'a Family) -> Result<Vec<Side<'a>>> {
     let mut out = Vec::with_capacity(t.tables.len());
     for at in &t.tables {
         cx.tx.lock_table(at.table.id as u64, TableLock::IntentionExclusive, kv_store::OnLocked::Wait).await.map_err(from_store)?;
-        out.push(Side { at, me: &family.members[&name_of(&at.table)], seen: Default::default() });
+        out.push(Side { at, me: &family.members[&name_of(&at.table)], seen: Default::default(), charge: cx.charge() });
     }
     Ok(out)
 }
 
 impl Side<'_> {
     /// Its row in a row of the join, the first time it's there.
-    fn row(&mut self, joined: &[Value]) -> Option<(Row, Bytes)> {
-        let Value::Bytes(key) = &joined[self.at.key_slot] else { return None };
-        if !self.seen.insert(key.clone()) {
-            return None;
+    fn row(&mut self, joined: &[Value], several: bool) -> Result<Option<(Row, Bytes)>> {
+        let Value::Bytes(key) = &joined[self.at.key_slot] else { return Ok(None) };
+        // One table alone gives each row once.
+        if several {
+            if self.seen.contains(key) {
+                return Ok(None);
+            }
+            self.charge.add(key.len() + 48)?;
+            self.seen.insert(key.clone());
         }
         let first = self.at.first_slot;
-        Some((joined[first..first + self.at.table.columns.len()].to_vec(), key.clone()))
+        Ok(Some((joined[first..first + self.at.table.columns.len()].to_vec(), key.clone())))
     }
 }
 
 pub async fn update(cx: &mut Cx<'_>, t: &Target, family: &Family, ignore: bool) -> Result<Changed> {
     let tx = cx.tx;
+    let several = t.query.width > t.tables[0].table.columns.len() + 1;
     let mut sides = sides(cx, t, family).await?;
     let mut defaults = Vec::with_capacity(sides.len());
     for s in &sides {
@@ -508,11 +547,11 @@ pub async fn update(cx: &mut Cx<'_>, t: &Target, family: &Family, ignore: bool) 
     }
     let mut expressions = Expressions::new(t.query.subqueries.clone());
     let mut out = Changed::default();
-    let rows = cx.all(&t.query).await?;
-    for mut joined in rows {
+    let mut rows = Reader::new(cx.all(&t.query).await?);
+    while let Some(mut joined) = rows.next().await? {
         cx.killer.check()?;
         for (n, s) in sides.iter_mut().enumerate() {
-            let Some((old, key)) = s.row(&joined) else { continue };
+            let Some((old, key)) = s.row(&joined, several)? else { continue };
             out.found += 1;
             cx.env.row = out.found;
             let first = s.at.first_slot;
@@ -545,13 +584,14 @@ pub async fn update(cx: &mut Cx<'_>, t: &Target, family: &Family, ignore: bool) 
 
 pub async fn delete(cx: &mut Cx<'_>, t: &Target, family: &Family, ignore: bool) -> Result<Changed> {
     let tx = cx.tx;
+    let several = t.query.width > t.tables[0].table.columns.len() + 1;
     let mut sides = sides(cx, t, family).await?;
     let mut out = Changed::default();
-    let rows = cx.all(&t.query).await?;
-    for joined in rows {
+    let mut rows = Reader::new(cx.all(&t.query).await?);
+    while let Some(joined) = rows.next().await? {
         cx.killer.check()?;
         for s in &mut sides {
-            let Some((old, key)) = s.row(&joined) else { continue };
+            let Some((old, key)) = s.row(&joined, several)? else { continue };
             let w = Writer { rows: &s.me.rows, tx };
             let here = tx.savepoint();
             // A cascade from another row of the statement may have taken it already.

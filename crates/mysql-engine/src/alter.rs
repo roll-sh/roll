@@ -20,10 +20,12 @@ pub struct Altered {
     pub auto_increment: Option<u64>,
     /// The names of foreign keys that are new: their parents are to be looked at.
     pub new_keys: Vec<String>,
+    /// Names that columns got in this very statement: the rest of it doesn't know them.
+    pub renamed: Vec<String>,
 }
 
 pub fn alter(old: &Table, a: &ast::AlterTable, database: Option<&str>, cx: &mut Context) -> Result<Altered> {
-    let mut x = Altered { table: old.clone(), copy: false, from: vec![], rename: None, auto_increment: None, new_keys: vec![] };
+    let mut x = Altered { table: old.clone(), copy: false, from: vec![], rename: None, auto_increment: None, new_keys: vec![], renamed: vec![] };
     x.table.version += 1;
     x.table.stats = None;
     let clustered = old.clustered().id;
@@ -56,18 +58,19 @@ pub fn alter(old: &Table, a: &ast::AlterTable, database: Option<&str>, cx: &mut 
                     return Err(Error::new(1060, format!("Duplicate column name '{}'", new.name)));
                 }
                 x.table.columns[at].name = new.name.clone();
+                x.renamed.push(new.name.clone());
             }
             A::SetDefault { column, default } => {
-                let at = place(&x.table, &column.name)?;
+                let at = x.place(&column.name)?;
                 let c = &mut x.table.columns[at];
                 c.default = Some(ddl::default(default, &c.ty.to_type()?, &c.name, c.nullable, cx)?);
             }
             A::DropDefault(name) => {
-                let at = place(&x.table, &name.name)?;
+                let at = x.place(&name.name)?;
                 x.table.columns[at].default = None;
             }
             A::SetVisible { column, visible } => {
-                let at = place(&x.table, &column.name)?;
+                let at = x.place(&column.name)?;
                 x.table.columns[at].invisible = !visible;
             }
 
@@ -185,6 +188,15 @@ pub fn alter(old: &Table, a: &ast::AlterTable, database: Option<&str>, cx: &mut 
 
 fn cannot_drop(name: &str) -> Error {
     Error::new(1091, format!("Can't DROP '{name}'; check that column/key exists"))
+}
+
+impl Altered {
+    fn place(&self, name: &str) -> Result<usize> {
+        if self.renamed.iter().any(|r| same_name(r, name)) {
+            return Err(Error::new(1054, format!("Unknown column '{name}' in '{}'", self.table.name)));
+        }
+        place(&self.table, name)
+    }
 }
 
 fn place(t: &Table, name: &str) -> Result<usize> {

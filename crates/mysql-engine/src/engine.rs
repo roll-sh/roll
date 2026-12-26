@@ -3,6 +3,7 @@
 use crate::api::{Access, Asleep, Killer, Login};
 use crate::catalog::store::Catalog;
 use crate::error::from_store;
+use crate::exec::work::Work;
 use crate::names::Names;
 use crate::session::Session;
 use kv_store::{Db, Store};
@@ -17,9 +18,12 @@ pub struct Options {
     pub store: Arc<Store>,
     /// The tenant in the log: `mysql/<id>`. It exists already ([`Store::create`]).
     pub tenant: String,
+    /// The node's too: what all statements work in.
+    pub work: Arc<Work>,
 }
 
 pub struct Engine {
+    pub(crate) work: Arc<Work>,
     tenant: String,
     pub(crate) db: Db,
     pub(crate) catalog: Catalog,
@@ -36,7 +40,7 @@ impl Engine {
     pub async fn open(options: Options) -> Result<Arc<Engine>> {
         let db = options.store.open(&options.tenant).await.map_err(from_store)?;
         let catalog = Catalog::new(db.clone());
-        Ok(Arc::new(Engine { tenant: options.tenant, db, catalog, names: Arc::default(), user_locks: Arc::default(), sessions: Mutex::default(), opened: std::time::Instant::now() }))
+        Ok(Arc::new(Engine { work: options.work, tenant: options.tenant, db, catalog, names: Arc::default(), user_locks: Arc::default(), sessions: Mutex::default(), opened: std::time::Instant::now() }))
     }
 
     /// Seconds since it was loaded.

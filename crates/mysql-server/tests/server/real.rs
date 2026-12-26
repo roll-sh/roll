@@ -14,7 +14,7 @@ async fn a_database_opens_sleeps_and_wakes_under_its_connection() {
     let log = Log::start("node", bucket, Default::default()).await.unwrap();
     let store = kv_store::Store::new(log.clone(), Default::default()).unwrap();
     store.create("mysql/my-1", Duration::from_secs(3600)).await.unwrap();
-    let node = Node::new(quick(), Arc::new(Users::default()), Mysql { store });
+    let node = Node::new(quick(), Arc::new(Users::default()), Mysql { store, work: mysql_engine::Work::new(Default::default()) });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(node.clone().serve_listener(listener, None));

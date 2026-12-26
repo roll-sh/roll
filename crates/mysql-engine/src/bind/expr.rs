@@ -37,6 +37,7 @@ impl Binder<'_> {
                 typing::of(ExprKind::UserVar(name), ty, true)
             }
             A::AssignUserVar { name, value } => {
+                self.note(e.span, 1287, "Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.");
                 let v = self.expr(value)?;
                 self.varying += 1;
                 Expr { ty: v.ty.clone(), nullable: v.nullable, strength: v.strength, kind: ExprKind::AssignUserVar(name.name.to_lowercase(), Box::new(v)) }
@@ -137,6 +138,10 @@ impl Binder<'_> {
             A::Cast { array: true, .. } => return Err(Error::unsupported("CAST-ing data to array of values").into()),
             A::Cast { at_zone: Some(_), .. } => return Err(Error::unsupported("AT TIME ZONE").into()),
             A::Cast { expr, ty, .. } => {
+                let (text, from) = self.settings.text;
+                if text.get(e.span.start.saturating_sub(from) as usize..).is_some_and(|t| t.len() > 6 && t[..6].eq_ignore_ascii_case(b"binary")) {
+                    self.note(e.span, 1287, "'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead");
+                }
                 let a = self.expr(expr)?;
                 self.types.cast(a, self.types.cast_type(ty)?)?
             }
@@ -196,10 +201,18 @@ impl Binder<'_> {
             A::WeightString { .. } => return Err(Error::unsupported("WEIGHT_STRING with AS").into()),
             A::Match { .. } => return Err(Error::unsupported("MATCH ... AGAINST").into()),
             A::JsonValue(_) => return Err(Error::unsupported("JSON_VALUE").into()),
-            A::Values(name) => self.new_row(name)?,
+            A::Values(name) => {
+                self.note(e.span, 1287, "'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead");
+                self.new_row(name)?
+            }
             A::Default(_) => return Err(Error::unsupported("DEFAULT() here").into()),
 
-            A::Func { name, args } => self.function(name, args)?,
+            A::Func { name, args } => {
+                if name.schema.is_none() && name.name.name.eq_ignore_ascii_case("found_rows") {
+                    self.note(e.span, 1287, "FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.");
+                }
+                self.function(name, args)?
+            }
             A::Aggregate(a) => self.aggregate(a)?,
             A::Window(w) => self.window_call(w)?,
         })
@@ -367,7 +380,8 @@ impl Binder<'_> {
             return Err(Error::new(1111, "Invalid use of group function").into());
         }
         let clause = self.block().clause;
-        let (args, order) = self.during(clause, Phase::Input, |s| {
+        self.block().collecting = true;
+        let bound = self.during(clause, Phase::Input, |s| {
             let mut args = s.exprs(&a.args)?;
             // The least and the greatest ENUM or SET are those of their texts.
             if matches!(a.func, AggregateFunc::Min | AggregateFunc::Max) {
@@ -375,7 +389,9 @@ impl Binder<'_> {
             }
             let order = a.order_by.iter().map(|o| Ok(Order { expr: s.expr(&o.expr)?, desc: o.desc })).collect::<Bound<Vec<_>>>()?;
             Ok((args, order))
-        })?;
+        });
+        self.block().collecting = false;
+        let (args, order) = bound?;
         // `(SELECT SUM(outer.a))` sums the outer query's rows, not this one's.
         let reads = |f: fn(&ExprKind) -> bool| args.iter().any(|a| a.any(&mut |e| f(&e.kind)));
         if reads(|k| matches!(k, ExprKind::Outer(..))) && !reads(|k| matches!(k, ExprKind::Slot(_))) {

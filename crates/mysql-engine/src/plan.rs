@@ -364,6 +364,30 @@ pub enum Edge {
     Value(Expr, By),
 }
 
+impl Query {
+    /// A subquery of it reads this table as it goes: one read into a table of its own first doesn't count.
+    pub fn reads_in_subquery(&self, table: u32) -> bool {
+        self.subqueries.iter().any(|s| s.query.reads(table))
+    }
+
+    fn reads(&self, table: u32) -> bool {
+        self.root.reads(table) || self.reads_in_subquery(table)
+    }
+}
+
+impl Node {
+    fn reads(&self, table: u32) -> bool {
+        match &self.op {
+            Op::Scan(s) => s.table.id == table,
+            Op::One | Op::Nothing | Op::Rows { .. } | Op::Derived { .. } | Op::Working { .. } | Op::Recursive { .. } => false,
+            Op::Filter { input, .. } | Op::Project { input, .. } | Op::Aggregate { input, .. } | Op::Window { input, .. }
+            | Op::Distinct { input, .. } | Op::Sort { input, .. } | Op::Limit { input, .. } => input.reads(table),
+            Op::NestedLoop { left, right, .. } | Op::HashJoin { left, right, .. } => left.reads(table) || right.reads(table),
+            Op::Set { first, rest } => first.reads(table) || rest.iter().any(|(_, _, q)| q.reads(table)),
+        }
+    }
+}
+
 impl Expr {
     /// The expressions right under this one.
     pub fn children(&self) -> Vec<&Expr> {

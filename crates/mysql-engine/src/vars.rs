@@ -396,7 +396,16 @@ fn checked(v: &Var, given: Option<String>, ty: &Type, env: &mut Env) -> Result<O
             c.name().to_string()
         }
         Collation => mysql_types::Collation::by_name(&given)?.name().to_string(),
-        SqlMode => sql_mode(&given).ok_or_else(wrong)?,
+        SqlMode => {
+            let mode = sql_mode(&given).ok_or_else(wrong)?;
+            let on = |m: &str| mode.split(',').any(|f| f == m);
+            let dates = [on("NO_ZERO_DATE"), on("NO_ZERO_IN_DATE"), on("ERROR_FOR_DIVISION_BY_ZERO")];
+            let strict = on("STRICT_TRANS_TABLES") || on("STRICT_ALL_TABLES");
+            if dates.contains(&!strict) {
+                env.warn(3135, "'NO_ZERO_DATE', 'NO_ZERO_IN_DATE' and 'ERROR_FOR_DIVISION_BY_ZERO' sql modes should be used with strict mode. They will be merged with strict mode in a future release.");
+            }
+            mode
+        }
         Zone => {
             if same("SYSTEM") {
                 "SYSTEM".to_string()

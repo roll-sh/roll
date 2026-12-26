@@ -19,7 +19,7 @@ use crate::plan::{Aggregate, Expr, ExprKind, Output, Query, Source, Subquery, Wi
 use crate::typing::{self, Typing};
 use mysql_parser::ast::{self, Ident};
 use mysql_types::{Env, Error, Type, Value};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 pub enum Fail {
@@ -42,6 +42,9 @@ pub struct Settings<'a> {
     pub env: &'a Env,
     pub database: Option<&'a str>,
     pub only_full_group_by: bool,
+    /// The statement's text and where in it spans begin to count: `BINARY a` and `CAST(a AS BINARY)` are
+    /// one tree. Empty when it was warned of before (a prepared statement, a view).
+    pub text: (&'a [u8], u32),
     pub user_vars: &'a HashMap<String, (Value, Type)>,
     /// A system variable's value now: 1193 for a name that is none.
     pub system: &'a (dyn Fn(Option<ast::Scope>, &str) -> Result<(Value, Type), Error> + Sync),
@@ -84,6 +87,8 @@ pub struct Binder<'a> {
     views: u32,
     /// Things met so far that may differ at every evaluation (`RAND()`, `@a := 1`).
     varying: usize,
+    /// Warnings of what is old in the text, by where it stands: an expression may be bound more than once.
+    pub notes: BTreeMap<u32, (u16, &'static str)>,
     /// Kept for a view, which is stored with its names in full.
     pub resolved: Option<Resolved>,
 }
@@ -109,6 +114,8 @@ struct Block {
     /// Slots something reads: a scan fills no others.
     used: BTreeSet<usize>,
     phase: Phase,
+    /// Inside an aggregate: names are the rows' columns, in HAVING too.
+    collecting: bool,
     /// The clause names are looked up for, as the server's errors call it.
     clause: &'static str,
     keys: Vec<Expr>,
@@ -155,8 +162,14 @@ struct Column {
 }
 
 impl<'a> Binder<'a> {
+    fn note(&mut self, at: ast::Span, code: u16, message: &'static str) {
+        if !self.settings.text.0.is_empty() {
+            self.notes.insert(at.start, (code, message));
+        }
+    }
+
     pub fn new(settings: Settings<'a>, relations: &'a Relations, params: &'a [(Value, Type)]) -> Binder<'a> {
-        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, varying: 0, resolved: None }
+        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, varying: 0, notes: BTreeMap::new(), resolved: None }
     }
 
     fn block(&mut self) -> &mut Block {
@@ -189,7 +202,7 @@ impl<'a> Binder<'a> {
         let clause = self.block().clause;
         for at in (0..self.blocks.len()).rev() {
             let own = at + 1 == self.blocks.len();
-            if own && matches!(clause, "having clause" | "order clause") {
+            if own && !self.blocks[at].collecting && matches!(clause, "having clause" | "order clause") {
                 if let Some(found) = self.listed(name, clause)? {
                     return Ok(found);
                 }
@@ -228,16 +241,20 @@ impl Binder<'_> {
     /// the keys of GROUP BY.
     fn listed(&mut self, name: &ast::ColumnName, clause: &'static str) -> Bound<Option<Expr>> {
         let b = self.blocks.last().unwrap();
-        let place = find(b, name, clause)?;
-        let slot = |(t, c): (usize, usize)| b.tables[t].first_slot + c;
-        let is_key = place.is_some_and(|p| b.keys.iter().any(|k| k.kind == ExprKind::Slot(slot(p))));
-        if clause == "having clause" && is_key {
-            return self.during("field list", self.blocks.last().unwrap().phase, |s| s.column(name)).map(Some);
+        let named = |(alias, _): &&(String, ast::Expr)| name.table.is_none() && same_name(alias, &name.name.name);
+        let mut item = if clause == "order clause" { b.aliases.iter().find(named) } else { None };
+        if item.is_none() {
+            let place = find(b, name, clause)?;
+            let slot = |(t, c): (usize, usize)| b.tables[t].first_slot + c;
+            let is_key = place.is_some_and(|p| b.keys.iter().any(|k| k.kind == ExprKind::Slot(slot(p))));
+            if clause == "having clause" && is_key {
+                let phase = b.phase;
+                return self.during("field list", phase, |s| s.column(name)).map(Some);
+            }
+            item = b.aliases.iter().find(|i| {
+                named(i) || matches!(&i.1.kind, ast::ExprKind::Column(c) if place.is_some() && find(b, c, clause).ok() == Some(place))
+            });
         }
-        let item = b.aliases.iter().find(|(alias, item)| {
-            name.table.is_none() && same_name(alias, &name.name.name)
-                || matches!(&item.kind, ast::ExprKind::Column(c) if place.is_some() && find(b, c, clause).ok() == Some(place))
-        });
         let Some(item) = item.map(|(_, e)| e.clone()) else { return Ok(None) };
         let phase = b.phase;
         self.during("field list", phase, |s| s.expr(&item)).map(Some)

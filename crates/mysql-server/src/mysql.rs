@@ -17,6 +17,8 @@ use std::time::Duration;
 /// roll mysql's databases, all from one store.
 pub struct Mysql {
     pub store: Arc<kv_store::Store>,
+    /// What the statements of all databases work in, in memory and on disk.
+    pub work: Arc<mysql_engine::Work>,
 }
 
 /// A loaded database; the control plane's own queries go straight to the engine in it.
@@ -32,7 +34,7 @@ impl engine::Engine for Mysql {
     type Database = Served;
 
     async fn open(&self, id: &str, _: Arc<Connections>) -> anyhow::Result<Served> {
-        Ok(Served(mysql_engine::Engine::open(Options { store: self.store.clone(), tenant: format!("mysql/{id}") }).await?))
+        Ok(Served(mysql_engine::Engine::open(Options { store: self.store.clone(), tenant: format!("mysql/{id}"), work: self.work.clone() }).await?))
     }
 }
 

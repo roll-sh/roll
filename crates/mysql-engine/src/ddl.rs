@@ -316,7 +316,7 @@ pub fn column(d: &ast::ColumnDef, id: u32, table: Collation, cx: &mut Context) -
     if name.chars().count() > 64 {
         return Err(Error::new(1059, format!("Identifier name '{name}' is too long")));
     }
-    let (ty, inherited) = data_type(&d.ty, name, table)?;
+    let (ty, inherited) = data_type(&d.ty, name, table, cx.env)?;
     let nullable = d.nullable.unwrap_or(!d.primary) && !d.auto_increment;
     if d.primary && d.nullable == Some(true) {
         return Err(Error::new(1171, "All parts of a PRIMARY KEY must be NOT NULL; if you need NULL in a key, use UNIQUE instead"));
@@ -456,7 +456,7 @@ fn literal_value(l: &Literal, negative: bool, env: &Env) -> Result<(Value, Type)
 }
 
 /// A column's type; and whether its collation is the table's.
-pub fn data_type(d: &ast::DataType, name: &str, table: Collation) -> Result<(Type, bool)> {
+pub fn data_type(d: &ast::DataType, name: &str, table: Collation, env: &mut Env) -> Result<(Type, bool)> {
     let int = |size: &IntSize| match size {
         IntSize::Tiny => Kind::TinyInt,
         IntSize::Small => Kind::SmallInt,
@@ -520,9 +520,15 @@ pub fn data_type(d: &ast::DataType, name: &str, table: Collation) -> Result<(Typ
     let ty = match &d.kind {
         TypeKind::Int { size, width, unsigned, zerofill } => {
             let mut t = Type { zerofill: *zerofill, ..Type::int(int(size), *unsigned) };
+            if *zerofill {
+                env.warn(1681, "The ZEROFILL attribute is deprecated and will be removed in a future release. Use the LPAD function to zero-pad numbers, or store the formatted numbers in a CHAR column.");
+            }
             if let Some(w) = width {
                 if *w > 255 {
                     return Err(Error::new(1439, format!("Display width out of range for column '{name}' (max = 255)")));
+                }
+                if !(*size == IntSize::Tiny && *w == 1) {
+                    env.warn(1681, "Integer display width is deprecated and will be removed in a future release.");
                 }
                 // `TINYINT(1)` is what a BOOL is; other widths mean something with ZEROFILL alone.
                 if *zerofill || *size == IntSize::Tiny && *w == 1 {

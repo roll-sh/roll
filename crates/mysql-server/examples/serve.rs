@@ -29,7 +29,7 @@ async fn main() -> anyhow::Result<()> {
     let bucket = pg_storage::Objects::over(Arc::new(object_store::memory::InMemory::new()), "memory");
     let store = kv_store::Store::new(tenant_log::Log::start("example", bucket, Default::default()).await?, Default::default())?;
     store.create("mysql/one", Duration::from_secs(3600)).await?;
-    let node = Node::new(Config { default_database: Some("one".into()), ..Config::default() }, Arc::new(Users(users)), Mysql { store });
+    let node = Node::new(Config { default_database: Some("one".into()), ..Config::default() }, Arc::new(Users(users)), Mysql { store, work: mysql_engine::Work::new(Default::default()) });
     let listener = tokio::net::TcpListener::bind(&at).await?;
     println!("{}", listener.local_addr()?);
     Ok(node.serve_listener(listener, None).await?)

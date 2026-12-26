@@ -19,9 +19,6 @@ use crate::rows::Rows;
 use std::sync::Arc;
 use mysql_types::{Charset, Collation, Env, Error, Kind, Result, Row, Type, Value, Warnings, value};
 
-/// The most one statement keeps in memory at once.
-pub(crate) const MEMORY: usize = 256 << 20;
-
 /// Where the numbers of rows without a key are counted, beside the AUTO_INCREMENT counters.
 pub(crate) const HIDDEN: u64 = 1 << 32;
 
@@ -35,6 +32,7 @@ impl Session {
         if !asks {
             self.warnings = Warnings { max: self.vars.number("max_error_count") as usize, ..Warnings::default() };
         }
+        self.text = (text.to_vec(), s.span.start);
         let out = self.dispatch(s, text, params, more, sink).await;
         if let Err(e) = &out {
             self.note(e);
@@ -73,6 +71,7 @@ impl Session {
                 if *snapshot {
                     self.open_transaction()?;
                     self.transaction.tx.as_ref().expect("just opened").take_snapshot().map_err(from_store)?;
+                    self.takes_snapshot();
                 }
                 self.ok(more, sink).await
             }
@@ -245,19 +244,31 @@ impl Session {
                 let settings = Settings {
                     env,
                     database: self.database.as_deref(),
+                    text: (&self.text.0, self.text.1),
                     only_full_group_by: vars.has_mode("ONLY_FULL_GROUP_BY"),
                     user_vars: &self.user_vars,
                     system: &system,
                 };
-                match what.bind(&mut Binder::new(settings, &relations, params)) {
-                    Ok(out) => return Ok(out),
+                let mut b = Binder::new(settings, &relations, params);
+                match what.bind(&mut b) {
+                    Ok(out) => {
+                        let notes = std::mem::take(&mut b.notes);
+                        drop(b);
+                        for (code, message) in notes.into_values() {
+                            self.warnings.warn(code, message);
+                        }
+                        return Ok(out);
+                    }
                     Err(Fail::Error(e)) => return Err(e),
                     Err(Fail::Missing(names)) => names,
                 }
             };
             for n in missing {
                 let found = self.load(&n, mode).await?;
-                relations.insert(n, found);
+                if let (Some(at), true) = (self.transaction.snapshot_at, found.is_some()) {
+                self.engine.catalog.seen_since(&n, at)?;
+            }
+            relations.insert(n, found);
             }
         }
     }
@@ -287,6 +298,15 @@ impl Session {
         }
         self.transaction.names.push(held);
         Ok(found)
+    }
+
+    /// A query that is about to run in the transaction reads its snapshot from now on, at the levels
+    /// that keep one.
+    fn takes_snapshot(&mut self) {
+        let keeps = self.transaction.tx.as_ref().is_some_and(|tx| matches!(tx.isolation(), Isolation::RepeatableRead | Isolation::Serializable));
+        if keeps && self.transaction.snapshot_at.is_none() {
+            self.transaction.snapshot_at = Some(std::time::Instant::now());
+        }
     }
 
     async fn lock_tables(&mut self, list: &[ast::TableLock]) -> Result<()> {
@@ -345,10 +365,10 @@ impl Session {
         self.open_transaction()?;
         let tx = self.transaction.tx.as_ref().expect("just opened");
         let start = tx.statement();
-        let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, MEMORY);
+        let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, &self.engine.work);
         cx.locks = Some(&mut self.user_locks);
-        let rows = cx.all(&plan).await;
-        Ok((undone(tx, start, rows)?, plan.columns))
+        let rows = cx.first(&plan, usize::MAX).await;
+        Ok((undone(tx, start, rows)?.0, plan.columns))
     }
 
     // -- queries
@@ -382,6 +402,7 @@ impl Session {
                     window.limit = constant(&l.count, params)?;
                 }
                 window.count_all = true;
+                self.warnings.warn(1287, "SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.");
                 whole = Some(all);
             }
         }
@@ -394,8 +415,9 @@ impl Session {
         let results = self.vars.charset("character_set_results");
         let columns = columns(&plan, results);
         sink.columns(&columns).await?;
+        self.takes_snapshot();
         let tx = self.transaction.tx.as_ref().expect("just opened");
-        let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, MEMORY);
+        let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, &self.engine.work);
         cx.locks = Some(&mut self.user_locks);
         cx.lock_reads = self.transaction.begun && tx.isolation() == Isolation::Serializable;
         cx.max_recursion = self.vars.number("cte_max_recursion_depth");
@@ -430,6 +452,7 @@ impl Session {
         let mut env = self.env();
         env.writing = true;
         let out = self.change_with(s, params, &mut env).await;
+        let said = env.set_last_insert_id;
         self.keep_env(env);
         self.statement_ended(&out).await?;
         let c = out?;
@@ -446,7 +469,7 @@ impl Session {
             _ => String::new(),
         };
         let affected = if matches!(s.kind, S::Update(_)) && self.login.options.found_rows { c.found } else { c.affected };
-        Ok(Done { affected_rows: affected, last_insert_id: c.made_id.or(c.given_id).unwrap_or(0), info, ..self.done(more) })
+        Ok(Done { affected_rows: affected, last_insert_id: said.or(c.made_id).or(c.given_id).unwrap_or(0), info, ..self.done(more) })
     }
 
     /// Bind it and run it in the transaction; undo all of it when it fails.
@@ -479,13 +502,17 @@ impl Session {
                 counters.1 = Some(self.counter(id | HIDDEN).await?);
             }
         }
-        let step = (self.vars.number("auto_increment_increment"), self.vars.number("auto_increment_offset"));
+        let numbering = dml::Numbering {
+            increment: self.vars.number("auto_increment_increment"),
+            offset: self.vars.number("auto_increment_offset"),
+            zero_is_value: self.vars.has_mode("NO_AUTO_VALUE_ON_ZERO"),
+        };
         let max_recursion = self.vars.number("cte_max_recursion_depth");
 
         self.open_transaction()?;
         let tx = self.transaction.tx.as_ref().expect("just opened");
         let start = tx.statement();
-        let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, MEMORY);
+        let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, &self.engine.work);
         cx.locks = Some(&mut self.user_locks);
         cx.max_recursion = max_recursion;
         let out = match (&meant, &s.kind) {
@@ -496,13 +523,23 @@ impl Session {
                     _ if i.ignore => OnDuplicate::Ignore,
                     _ => OnDuplicate::Fail,
                 };
-                dml::insert(&mut cx, b, &family, &family.members[&name_of(&b.table)], counters.0, counters.1, mode, step).await
+                dml::insert(&mut cx, b, &family, &family.members[&name_of(&b.table)], counters.0, counters.1, mode, numbering).await
             }
             (Meant::Target(t), S::Update(u)) => dml::update(&mut cx, t, &family, u.ignore).await,
             (Meant::Target(t), S::Delete(d)) => dml::delete(&mut cx, t, &family, d.ignore).await,
             _ => unreachable!("bound as what it is"),
         };
-        undone(tx, start, out)
+        let out = undone(tx, start, out);
+        if let Ok(c) = &out {
+            // Over a join it isn't said whose rows they were: of each as many at most.
+            let changed = match &meant {
+                Meant::Insert(i) => vec![i.table.id],
+                Meant::Target(t) => t.tables.iter().map(|t| t.table.id).collect(),
+                _ => vec![],
+            };
+            changed.into_iter().for_each(|t| self.engine.catalog.wrote(t, c.changed));
+        }
+        out
     }
 
     /// What a table's own definition says of its rows.
@@ -869,6 +906,7 @@ fn column(o: &Output, results: Option<Charset>) -> Column {
         flags.set(ColumnFlags::PRI_KEY, of(K::Primary).any(has));
         flags.set(ColumnFlags::UNIQUE_KEY, of(K::Unique).any(|i| first(i) && i.parts.len() == 1));
         flags.set(ColumnFlags::MULTIPLE_KEY, of(K::Plain).any(first) || of(K::Unique).any(|i| first(i) && i.parts.len() > 1));
+        flags.set(ColumnFlags::PART_KEY, t.indexes.iter().any(has));
         flags.set(ColumnFlags::AUTO_INCREMENT, c.auto_increment);
         flags.set(ColumnFlags::NO_DEFAULT_VALUE, c.default.is_none() && !c.nullable && !c.auto_increment);
         flags.set(ColumnFlags::TIMESTAMP, c.on_update_now.is_some());

@@ -1,17 +1,19 @@
 //! The value of a bound expression for a row.
 
-use crate::plan::{By, Compare, Expr, ExprKind};
+use super::work::Charge;
+use super::{hashes, key_part};
+use crate::plan::{By, Compare, Expr, ExprKind, Subquery};
 use crate::userlocks::LockCall;
 use mysql_types::{Env, Error, Row, Type, Value, value};
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Why an expression has no value yet.
 #[derive(Debug)]
 pub enum Stop {
     /// The answer of this subquery of the block is missing: run it, then evaluate again.
-    Needs(usize),
+    Needs(usize, Want),
     /// A lock is to be taken or let go of: its answer is added to [`Scope::locks`].
     Lock(LockCall, Option<String>, f64),
     Failed(Error),
@@ -23,10 +25,26 @@ impl From<Error> for Stop {
     }
 }
 
-/// What a subquery answered.
+/// How much of a subquery an expression has to know.
 #[derive(Clone, Debug)]
-pub struct Answer {
-    pub rows: Arc<Vec<Row>>,
+pub enum Want {
+    /// Its first rows: one for EXISTS, two for a value (the second is an error).
+    Rows(usize),
+    /// Which values there are, as keys of this comparison: IN.
+    Set(By),
+}
+
+/// What a subquery answered, and the memory that takes.
+pub enum Answer {
+    Rows(Arc<[Row]>, #[allow(dead_code)] Charge),
+    Set(Set),
+}
+
+pub struct Set {
+    pub keys: HashSet<Vec<u8>>,
+    /// There was a NULL.
+    pub null: bool,
+    pub _charge: Charge,
 }
 
 /// One block's surroundings while it runs.
@@ -37,6 +55,7 @@ pub struct Scope<'a> {
     pub outer: &'a [Row],
     /// By subquery. The executor empties those that aren't `once` at each row.
     pub answers: &'a [Option<Answer>],
+    pub subqueries: &'a [Subquery],
     /// What the lock calls of this evaluation answered so far, in order, and how many were met again.
     pub locks: &'a [Value],
     pub locks_met: usize,
@@ -145,14 +164,30 @@ impl Scope<'_> {
                 return Err(Stop::Lock(*call, name, seconds));
             }
             ExprKind::Scalar(n) => {
-                let rows = self.answer(*n)?;
+                let rows = self.answer(*n, 2)?;
                 match rows.len() {
                     0 => Value::Null,
                     1 => rows[0][0].clone(),
                     _ => return Err(Error::new(1242, "Subquery returns more than 1 row").into()),
                 }
             }
-            ExprKind::Exists(n) => truth(Some(!self.answer(*n)?.is_empty())),
+            ExprKind::Exists(n) => truth(Some(!self.answer(*n, 1)?.is_empty())),
+            // `a IN (query)`, where equal values have equal keys.
+            ExprKind::Quantified { op: Compare::Eq, all: false, left, query } if left.len() == 1 && hashes(&left[0].1, &left[0].0.ty, &self.subqueries[*query].query.columns[0].ty) => {
+                let (a, by) = &left[0];
+                let v = self.eval(a, row)?;
+                let answers = self.answers;
+                let Some(Answer::Set(set)) = &answers[*query] else { return Err(Stop::Needs(*query, Want::Set(by.clone()))) };
+                if set.keys.is_empty() && !set.null {
+                    return Ok(truth(Some(false)));
+                }
+                if v.is_null() {
+                    return Ok(Value::Null);
+                }
+                let mut key = Vec::new();
+                key_part(&v, &a.ty, by, self.env, &mut key)?;
+                truth(if set.keys.contains(&key) { Some(true) } else if set.null { None } else { Some(false) })
+            }
             ExprKind::Quantified { op, all, left, query } => {
                 let mut l = Vec::with_capacity(left.len());
                 for (a, by) in left {
@@ -160,7 +195,7 @@ impl Scope<'_> {
                 }
                 // ANY is an OR of the comparisons, ALL an AND: the same loop with the ends changed.
                 let mut null = false;
-                for r in self.answer(*query)?.iter() {
+                for r in self.answer(*query, usize::MAX)?.iter() {
                     let pairs: Vec<_> = l.iter().zip(r).map(|((a, by), b)| (a.clone(), b.clone(), *by)).collect();
                     match self.compare_rows(*op, &pairs)? {
                         Some(t) if t != *all => return Ok(truth(Some(t))),
@@ -246,8 +281,11 @@ impl Scope<'_> {
         Ok(if null { None } else { Some(op.holds(Ordering::Equal)) })
     }
 
-    fn answer(&self, n: usize) -> Out<Arc<Vec<Row>>> {
-        self.answers[n].as_ref().map(|a| a.rows.clone()).ok_or(Stop::Needs(n))
+    fn answer(&self, n: usize, rows: usize) -> Out<Arc<[Row]>> {
+        match &self.answers[n] {
+            Some(Answer::Rows(r, _)) => Ok(r.clone()),
+            _ => Err(Stop::Needs(n, Want::Rows(rows))),
+        }
     }
 }
 

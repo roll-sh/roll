@@ -28,13 +28,16 @@ pub struct Catalog {
     relations: Mutex<HashMap<String, HashMap<String, Arc<Relation>>>>,
     /// The tables whose foreign keys name a table.
     children: Mutex<HashMap<Name, Arc<[Name]>>>,
-    /// When a table's rows were counted, by its id.
-    counts: Mutex<HashMap<u32, Instant>>,
+    /// When a table got other rows or a new index, by name: a snapshot from before hasn't got them. Kept
+    /// for as long as the engine is open, which is as long as a transaction can be.
+    moved: Mutex<HashMap<Name, Instant>>,
+    /// When a table's rows were counted, by its id, and how many changed since.
+    counts: Mutex<HashMap<u32, (Instant, u64)>>,
 }
 
 impl Catalog {
     pub fn new(db: Db) -> Catalog {
-        Catalog { db, schemas: Mutex::default(), relations: Mutex::default(), children: Mutex::default(), counts: Mutex::default() }
+        Catalog { db, schemas: Mutex::default(), relations: Mutex::default(), children: Mutex::default(), counts: Mutex::default(), moved: Mutex::default() }
     }
 
     pub async fn schema(&self, name: &str) -> Result<Option<Arc<Schema>>> {
@@ -56,7 +59,7 @@ impl Catalog {
             let mut stats: Stats = self.read(&keys::stats(t.id)).await?.unwrap_or_default();
             stats.rows = row_estimate(&self.db, t).await?;
             t.stats = Some(Arc::new(stats));
-            self.counts.lock().unwrap().insert(t.id, Instant::now());
+            self.counts.lock().unwrap().insert(t.id, (Instant::now(), 0));
         }
         let r = Arc::new(r);
         self.relations.lock().unwrap().entry(schema.into()).or_default().insert(name.into(), r.clone());
@@ -68,18 +71,25 @@ impl Catalog {
     async fn counted(&self, schema: &str, name: &str, r: Arc<Relation>) -> Result<Arc<Relation>> {
         let Relation::Table(t) = &*r else { return Ok(r) };
         let Some(stats) = &t.stats else { return Ok(r) };
-        let lately = |at: &Instant| at.elapsed() < RECOUNT;
+        let lately = |(at, changed): &(Instant, u64)| at.elapsed() < RECOUNT && changed * 5 <= stats.rows;
         if self.counts.lock().unwrap().get(&t.id).is_some_and(lately) {
             return Ok(r);
         }
         let rows = row_estimate(&self.db, t).await?;
-        self.counts.lock().unwrap().insert(t.id, Instant::now());
+        self.counts.lock().unwrap().insert(t.id, (Instant::now(), 0));
         if rows.abs_diff(stats.rows) * 5 <= stats.rows {
             return Ok(r);
         }
         let new = Arc::new(Relation::Table(Table { stats: Some(Arc::new(Stats { rows, ..(**stats).clone() })), ..t.clone() }));
         self.replace(schema, name, &r, &new);
         Ok(new)
+    }
+
+    /// Rows of a table were written: enough of them make its count old.
+    pub fn wrote(&self, table: u32, rows: u64) {
+        if let Some((_, changed)) = self.counts.lock().unwrap().get_mut(&table) {
+            *changed = changed.saturating_add(rows);
+        }
     }
 
     /// Put a relation in another's place, if that is still the one known.
@@ -113,6 +123,14 @@ impl Catalog {
         let found: Arc<[Name]> = self.list::<Name>(keys::children(parent)).await?.into();
         self.children.lock().unwrap().insert(parent.clone(), found.clone());
         Ok(found)
+    }
+
+    /// 1412 for a snapshot taken before the table was made anew.
+    pub fn seen_since(&self, name: &Name, snapshot: Instant) -> Result<()> {
+        match self.moved.lock().unwrap().get(name) {
+            Some(at) if *at >= snapshot => Err(Error::new(1412, "Table definition has changed, please retry transaction")),
+            _ => Ok(()),
+        }
     }
 
     /// Every schema, by name. For information_schema and SHOW: they read what is committed and
@@ -154,7 +172,7 @@ impl Catalog {
     /// Begin a change of definitions. It holds the names' locks already.
     pub fn change(&self) -> Result<Change<'_>> {
         let tx = self.db.begin(TxOptions::default()).map_err(from_store)?;
-        Ok(Change { catalog: self, tx, schemas: Vec::new(), relations: Vec::new(), parents: Vec::new() })
+        Ok(Change { catalog: self, tx, schemas: Vec::new(), relations: Vec::new(), parents: Vec::new(), moved: Vec::new() })
     }
 }
 
@@ -167,6 +185,7 @@ pub struct Change<'a> {
     relations: Vec<(String, String, Option<Relation>)>,
     /// Tables that got or lost a child.
     parents: Vec<Name>,
+    moved: Vec<Name>,
 }
 
 impl Change<'_> {
@@ -190,6 +209,11 @@ impl Change<'_> {
             self.link(o, false).await?;
         }
         self.link(&t, true).await?;
+        // The same rows under the same indexes are there for a snapshot from before.
+        let new_index = |o: &Table| t.indexes.iter().any(|i| !o.indexes.iter().any(|p| p.id == i.id));
+        if old.is_none_or(|o| o.id != t.id || new_index(o)) {
+            self.moved.push(name_of(&t));
+        }
         self.put(t.schema.clone(), t.name.clone(), Relation::Table(t)).await
     }
 
@@ -279,6 +303,9 @@ impl Change<'_> {
         let mut children = self.catalog.children.lock().unwrap();
         self.parents.iter().for_each(|p| drop(children.remove(p)));
         drop(children);
+        let mut moved = self.catalog.moved.lock().unwrap();
+        self.moved.into_iter().for_each(|n| drop(moved.insert(n, Instant::now())));
+        drop(moved);
         let mut relations = self.catalog.relations.lock().unwrap();
         for (schema, name, r) in self.relations {
             let of = relations.entry(schema).or_default();

@@ -1,22 +1,35 @@
 //! Groups. What an aggregate makes of its rows is `mysql_types::agg`'s; duplicates (DISTINCT) and
 //! order (GROUP_CONCAT's ORDER BY) are taken care of here, before a state sees them.
+//!
+//! When memory is full, the groups there are go on; rows of others are split by the hash of their
+//! key onto disk, and grouped piece by piece after the rest.
 
-use super::{Memory, one_key, row_key};
+use super::spill::{Parts, Run};
+use super::work::{Budget, Charge, row_size};
+use super::{BATCH, one_key, row_key};
 use crate::plan::{Aggregate, Expr};
 use mysql_types::agg::State;
 use mysql_types::compare::order;
 use mysql_types::{Env, Result, Row, Type, Value};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
-pub struct Groups<'q> {
+/// Groups being made, and then given out.
+pub struct Grouping {
+    budget: Arc<Budget>,
     keys: Vec<Type>,
-    aggregates: &'q [Aggregate],
+    /// WITH ROLLUP: a row counts for its group, for that of its first keys, and so on to that of all.
+    /// Its groups are given in the keys' order, so they stay in memory.
+    rollup: bool,
     by_key: HashMap<Vec<u8>, usize>,
     /// In the order they were met: how many of the keys count, the keys, and the aggregates.
     groups: Vec<(usize, Row, Vec<Collected>)>,
-    /// WITH ROLLUP: a row counts for its group, for that of its first keys, and so on to that of all.
-    rollup: bool,
+    charge: Charge,
+    level: u32,
+    later: Option<Parts>,
+    pieces: Vec<(u32, Run)>,
+    out: Option<std::vec::IntoIter<Row>>,
 }
 
 /// An aggregate's rows so far.
@@ -30,9 +43,12 @@ pub struct Collected {
     waiting: Vec<Row>,
 }
 
-impl<'q> Groups<'q> {
-    pub fn new(keys: &[Expr], aggregates: &'q [Aggregate], rollup: bool) -> Groups<'q> {
-        let mut g = Groups { keys: keys.iter().map(|k| k.ty.clone()).collect(), aggregates, by_key: HashMap::new(), groups: Vec::new(), rollup };
+impl Grouping {
+    pub fn new(keys: &[Expr], aggregates: &[Aggregate], rollup: bool, budget: &Arc<Budget>) -> Grouping {
+        let mut g = Grouping {
+            budget: budget.clone(), keys: keys.iter().map(|k| k.ty.clone()).collect(), rollup, by_key: HashMap::new(), groups: Vec::new(),
+            charge: Charge::new(budget), level: 0, later: None, pieces: Vec::new(), out: None,
+        };
         // Without GROUP BY there is one group, of no rows too.
         if keys.is_empty() {
             g.by_key.insert(Vec::new(), 0);
@@ -42,46 +58,81 @@ impl<'q> Groups<'q> {
     }
 
     /// A row: its key's values, and for each aggregate its arguments and what it orders by.
-    pub fn add(&mut self, key: Row, args: Vec<Row>, env: &mut Env, memory: &mut Memory) -> Result<()> {
+    pub async fn add(&mut self, key: Row, args: Vec<Row>, aggregates: &[Aggregate], env: &mut Env) -> Result<()> {
+        let mut bytes = row_key(&key, &self.keys)?;
         if self.rollup {
             for level in (0..self.keys.len()).rev() {
                 let mut shorter = key.clone();
                 shorter[level..].fill(Value::Null);
-                self.add_to(level, shorter, args.clone(), env, memory)?;
+                let mut bytes = row_key(&shorter, &self.keys)?;
+                bytes.push(level as u8);
+                self.put(level, bytes, shorter, args.clone(), aggregates, env)?;
             }
-        }
-        self.add_to(self.keys.len(), key, args, env, memory)
-    }
-
-    fn add_to(&mut self, level: usize, key: Row, args: Vec<Row>, env: &mut Env, memory: &mut Memory) -> Result<()> {
-        let mut bytes = row_key(&key, &self.keys)?;
-        if self.rollup {
             // A NULL that is a value isn't one that stands for all of them.
-            bytes.push(level as u8);
+            bytes.push(self.keys.len() as u8);
         }
-        let at = match self.by_key.get(&bytes) {
-            Some(at) => *at,
-            None => {
-                memory.take(bytes.len() + 64 + self.aggregates.len() * size_of::<Collected>())?;
-                memory.row(&key)?;
-                self.by_key.insert(bytes, self.groups.len());
-                self.groups.push((level, key, self.aggregates.iter().map(Collected::new).collect()));
-                self.groups.len() - 1
-            }
-        };
-        for ((c, a), args) in self.groups[at].2.iter_mut().zip(self.aggregates).zip(args) {
-            c.add(a, args, env, memory)?;
+        if let (Some(later), false) = (&mut self.later, self.by_key.contains_key(&bytes)) {
+            let mut parts: Vec<&[Value]> = vec![&key];
+            parts.extend(args.iter().map(|a| &a[..]));
+            return later.push(&bytes, &parts).await;
+        }
+        self.put(self.keys.len(), bytes, key, args, aggregates, env)?;
+        if self.later.is_none() && !self.rollup && !self.keys.is_empty() && self.charge.is_full() {
+            self.later = Some(Parts::new(&self.budget, self.level));
         }
         Ok(())
     }
 
-    /// Rows of the keys, then the aggregates.
-    pub fn finish(mut self, env: &mut Env) -> Result<Vec<Row>> {
+    fn put(&mut self, level: usize, bytes: Vec<u8>, key: Row, args: Vec<Row>, aggregates: &[Aggregate], env: &mut Env) -> Result<()> {
+        let at = match self.by_key.get(&bytes) {
+            Some(at) => *at,
+            None => {
+                self.charge.add(bytes.len() + 64 + row_size(&key) + aggregates.len() * size_of::<Collected>())?;
+                self.by_key.insert(bytes, self.groups.len());
+                self.groups.push((level, key, aggregates.iter().map(Collected::new).collect()));
+                self.groups.len() - 1
+            }
+        };
+        for ((c, a), args) in self.groups[at].2.iter_mut().zip(aggregates).zip(args) {
+            c.add(a, args, env, &mut self.charge)?;
+        }
+        Ok(())
+    }
+
+    /// After the last row: rows of the keys, then the aggregates; `None` when that is all.
+    pub async fn batch(&mut self, aggregates: &[Aggregate], env: &mut Env) -> Result<Option<Vec<Row>>> {
+        loop {
+            if let Some(out) = &mut self.out {
+                let rows: Vec<Row> = out.by_ref().take(BATCH).collect();
+                if !rows.is_empty() {
+                    return Ok(Some(rows));
+                }
+                self.out = None;
+                if let Some(parts) = self.later.take() {
+                    let level = self.level + 1;
+                    self.pieces.extend(parts.finish().await?.into_iter().flatten().map(|r| (level, r)));
+                }
+                self.charge.clear();
+                let Some((level, run)) = self.pieces.pop() else { return Ok(None) };
+                self.level = level;
+                let mut run = run.read();
+                while let Some(mut key) = run.next().await? {
+                    let mut rest = key.split_off(self.keys.len()).into_iter();
+                    let args = aggregates.iter().map(|a| rest.by_ref().take(a.args.len() + a.order.len()).collect()).collect();
+                    self.add(key, args, aggregates, env).await?;
+                }
+            }
+            self.out = Some(self.finish(aggregates, env)?.into_iter());
+        }
+    }
+
+    fn finish(&mut self, aggregates: &[Aggregate], env: &mut Env) -> Result<Vec<Row>> {
+        self.by_key.clear();
+        let mut groups = std::mem::take(&mut self.groups);
         if self.rollup {
             // In the keys' order, and a sum after the groups it sums.
-            let keys = &self.keys;
-            self.groups.sort_by(|(l, a, _), (m, b, _)| {
-                for (n, ty) in keys.iter().enumerate() {
+            groups.sort_by(|(l, a, _), (m, b, _)| {
+                for (n, ty) in self.keys.iter().enumerate() {
                     let c = match (n < *l, n < *m) {
                         (true, true) => order(&a[n], &b[n], ty),
                         (true, false) => Ordering::Less,
@@ -95,9 +146,9 @@ impl<'q> Groups<'q> {
                 Ordering::Equal
             });
         }
-        self.groups.into_iter().enumerate().map(|(n, (_, mut row, collected))| {
+        groups.into_iter().enumerate().map(|(n, (_, mut row, collected))| {
             env.row = n as u64 + 1;
-            for (c, a) in collected.into_iter().zip(self.aggregates) {
+            for (c, a) in collected.into_iter().zip(aggregates) {
                 row.push(c.finish(a, env)?);
             }
             Ok(row)
@@ -111,7 +162,7 @@ impl Collected {
     }
 
     /// `row`: the arguments, then what the aggregate orders by.
-    pub fn add(&mut self, a: &Aggregate, mut row: Row, env: &mut Env, memory: &mut Memory) -> Result<()> {
+    pub fn add(&mut self, a: &Aggregate, mut row: Row, env: &mut Env, charge: &mut Charge) -> Result<()> {
         if self.state.is_none() {
             self.first.get_or_insert_with(|| row.swap_remove(0));
             return Ok(());
@@ -124,24 +175,24 @@ impl Collected {
             if seen.contains(&key) {
                 return Ok(());
             }
-            memory.take(key.len() + 48)?;
+            charge.add(key.len() + 48)?;
             seen.insert(key);
         }
         if !a.order.is_empty() {
-            memory.row(&row)?;
+            charge.row(&row)?;
             self.waiting.push(row);
             return Ok(());
         }
         row.truncate(a.args.len());
-        self.feed(a, &row, env, memory)
+        self.feed(a, &row, env, charge)
     }
 
-    fn feed(&mut self, a: &Aggregate, args: &[Value], env: &mut Env, memory: &mut Memory) -> Result<()> {
+    fn feed(&mut self, a: &Aggregate, args: &[Value], env: &mut Env, charge: &mut Charge) -> Result<()> {
         let (Some(state), Some(f)) = (&mut self.state, &a.func) else { return Ok(()) };
         // Only the ones that keep their rows grow.
         let grows = matches!(state, State::Text { .. } | State::Array(_) | State::Object(_));
         if grows {
-            memory.take(args.iter().map(|v| v.heap_size() + 16).sum())?;
+            charge.add(args.iter().map(|v| v.heap_size() + 16).sum())?;
         }
         state.add(&f.0, args, env)
     }

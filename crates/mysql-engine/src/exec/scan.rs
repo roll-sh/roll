@@ -12,6 +12,9 @@ use std::collections::VecDeque;
 use std::ops::Bound;
 use std::sync::Arc;
 
+/// Rows looked up at once.
+const BATCH_KEYS: usize = 1024;
+
 pub struct ScanCursor {
     scan: Arc<Scan>,
     rows: Rows,
@@ -113,16 +116,30 @@ impl ScanCursor {
 
     async fn plain(&self, batch: kv_store::Batch, cx: &mut Cx<'_>, block: &mut Block) -> Result<Vec<Row>> {
         let mut out = Vec::with_capacity(batch.len());
-        let mut found = Vec::new();
-        if self.scan.index != 0 && !self.scan.covering {
-            let keys = batch.iter().map(|(k, v)| self.rows.key_of_entry(k, v).map(Bytes::from)).collect::<Result<Vec<_>>>()?;
-            found = cx.killer.guard(std::pin::pin!(cx.tx.multi_get(&keys))).await?.map_err(from_store)?;
-        }
+        // The snapshot still has the entries of rows this transaction changed itself, beside their new
+        // ones: then an entry counts only when it is the one its row has now.
+        let own = self.scan.index != 0 && cx.tx.has_writes();
+        let through = own || self.scan.index != 0 && !self.scan.covering;
+        let mut found = VecDeque::new();
+        // Rows are fetched by a few megabytes at a time, whatever each of them turns out to have.
+        let mut fetch = 8;
         for n in 0..batch.len() {
             let (key, value) = (batch.key(n), batch.value(n));
+            if through && found.is_empty() {
+                let last = batch.len().min(n + fetch);
+                let mut keys = Vec::with_capacity(last - n);
+                for i in n..last {
+                    keys.push(Bytes::from(self.rows.key_of_entry(batch.key(i), batch.value(i))?));
+                }
+                found = VecDeque::from(cx.killer.guard(std::pin::pin!(cx.tx.multi_get(&keys))).await?.map_err(from_store)?);
+                let bytes: usize = found.iter().flatten().map(|r| r.len() + 64).sum();
+                fetch = (super::BATCH_BYTES / (bytes / found.len() + 1)).clamp(1, (fetch * 8).min(BATCH_KEYS));
+            }
             let mut row = self.base.clone();
-            match found.get(n) {
-                Some(Some(stored)) => self.fill(stored, &mut row)?,
+            match found.pop_front() {
+                Some(Some(stored)) if own && !self.is_entry(&stored, key, value)? => continue,
+                Some(None) if own => continue,
+                Some(Some(stored)) => self.fill(&stored, &mut row)?,
                 // An entry without its row: both are written in one transaction, and read in one snapshot.
                 Some(None) => return Err(Error::new(1712, format!("Index {} is corrupted", self.scan.table.indexes[self.scan.index].name))),
                 None => self.fill_from(key, value, &mut row)?,
@@ -137,11 +154,21 @@ impl ScanCursor {
         Ok(out)
     }
 
+    /// The entry is the row's own.
+    fn is_entry(&self, stored: &Bytes, key: &[u8], value: &[u8]) -> Result<bool> {
+        let mut columns: Vec<usize> = self.rows.indexes[self.scan.index].parts.iter().map(|(at, _)| *at).collect();
+        columns.sort_unstable();
+        let mut row = vec![Value::Null; self.scan.table.columns.len()];
+        self.rows.decode(stored, &columns, &mut row)?;
+        Ok(self.rows.entry(self.scan.index, &row, &self.rows.key_of_entry(key, value)?)?.0 == key)
+    }
+
     /// Rows one at a time: none is locked that nobody asks for.
     async fn locked(&mut self, cx: &mut Cx<'_>, block: &mut Block) -> Result<Vec<Row>> {
         let lock = self.lock.expect("a locking scan");
         let mut out = Vec::new();
-        while out.len() < BATCH {
+        let mut bytes = 0;
+        while out.len() < BATCH && bytes < super::BATCH_BYTES {
             let Some(Open::Locked(c)) = &mut self.open else { unreachable!("a locking scan") };
             let Some(entry) = cx.killer.guard(std::pin::pin!(c.next())).await?.map_err(from_store)? else {
                 self.open = None;
@@ -165,6 +192,7 @@ impl ScanCursor {
                 row[slot] = Value::Bytes(row_key);
             }
             if block.all_hold(cx, &self.scan.filter, &row).await? {
+                bytes += super::work::row_size(&row);
                 out.push(row);
             } else if let Some(Open::Locked(c)) = &mut self.open {
                 c.release_current();

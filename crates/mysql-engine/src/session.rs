@@ -11,7 +11,7 @@ use mysql_types::{Charset, Collation, Decimal, Env, Error, Kind, Result, Type, V
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The most prepared statements a session has, as `max_prepared_stmt_count` bounds a server's.
 const MAX_PREPARED: usize = 16_382;
@@ -34,6 +34,8 @@ pub struct Session {
     pub(crate) row_count: i64,
     /// The last statement's, for SHOW WARNINGS.
     pub(crate) warnings: Warnings,
+    /// The running statement's text, and where it stood in the client's.
+    pub(crate) text: (Vec<u8>, u32),
 }
 
 /// The session's transaction: open from its first statement on.
@@ -46,6 +48,8 @@ pub(crate) struct Transaction {
     pub savepoints: Vec<(String, Savepoint)>,
     /// Definitions it uses: they stay as they are until it ends.
     pub names: Vec<Held>,
+    /// When its first query took the snapshot that all of them read.
+    pub snapshot_at: Option<Instant>,
     /// `SET TRANSACTION`, for the next one only.
     pub next: (Option<Isolation>, Option<bool>),
 }
@@ -79,7 +83,7 @@ impl Session {
         let user_locks = UserLocks::new(engine.user_locks.clone(), login.connection_id);
         Session {
             engine, locked: Vec::new(), user_locks, login, database: None, killer, vars, user_vars: HashMap::new(), transaction: Transaction::default(),
-            prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, warnings: Warnings::default(),
+            prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, warnings: Warnings::default(), text: Default::default(),
         }
     }
 

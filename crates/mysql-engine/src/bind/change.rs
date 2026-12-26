@@ -237,6 +237,9 @@ impl Binder<'_> {
         // Only how many there are counts here: each slot is a column.
         let column = Output { name: String::new(), ty: Type::new(mysql_types::Kind::Null), nullable: true, source: None };
         let query = Query { root, width: b.width, columns: vec![column; b.width], subqueries: b.subqueries.into() };
+        if let Some(t) = tables.iter().find(|t| query.reads_in_subquery(t.table.id)) {
+            return Err(Error::new(1093, format!("You can't specify target table '{}' for update in FROM clause", t.table.name)).into());
+        }
         Ok((query, tables))
     }
 

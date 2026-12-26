@@ -3,7 +3,7 @@
 
 mod support;
 
-use mysql_engine::{Access, Awake};
+use mysql_engine::{Access, Awake, WorkOptions};
 use support::Server;
 
 #[tokio::test]
@@ -47,6 +47,32 @@ async fn sessions_see_commits_as_their_isolation_says() {
     assert_eq!(a.run("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED; BEGIN; SELECT n FROM t").await, "ok 0\nok 0\n2");
     b.run("UPDATE t SET n = 3").await;
     assert_eq!(a.run("SELECT n FROM t").await, "3");
+}
+
+/// Another's commit after the snapshot, and then a change of one's own: the index of the snapshot has an
+/// entry for the row as it was, and must not give the row twice.
+#[tokio::test]
+async fn a_changed_row_is_read_once_by_every_index() {
+    let s = Server::start().await;
+    let (mut a, mut b) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    a.run("CREATE TABLE t (id INT PRIMARY KEY, v INT, w INT, KEY (v), KEY (w, v)); INSERT INTO t VALUES (1, 10, 0), (2, 20, 0), (3, 30, 0)").await;
+    assert_eq!(a.run("BEGIN; SELECT v FROM t WHERE id = 1").await, "ok 0\n10");
+    b.run("UPDATE t SET v = 11 WHERE id = 1; DELETE FROM t WHERE id = 3").await;
+    assert_eq!(a.run("UPDATE t SET v = v + 1 WHERE id = 1; DELETE FROM t WHERE id = 2").await, "ok 1\nok 1");
+    for index in ["PRIMARY", "v", "w"] {
+        assert_eq!(a.run(&format!("SELECT id, v FROM t FORCE INDEX ({index}) ORDER BY id")).await, "1|12\n3|30", "{index}");
+        assert_eq!(a.run(&format!("SELECT * FROM t FORCE INDEX ({index}) WHERE v < 25 AND w = 0")).await, "1|12|0", "{index}");
+    }
+}
+
+#[tokio::test]
+async fn a_snapshot_never_sees_a_copied_table_as_empty() {
+    let s = Server::start().await;
+    let (mut a, mut b) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    a.run("CREATE TABLE t (id INT PRIMARY KEY, n INT); INSERT INTO t VALUES (1, 1); CREATE TABLE u (id INT PRIMARY KEY)").await;
+    assert_eq!(a.run("BEGIN; SELECT * FROM u").await, "ok 0");
+    b.run("ALTER TABLE t MODIFY n BIGINT; ALTER TABLE u ADD n INT").await;
+    assert_eq!(a.run("SELECT * FROM t").await, "1412 Table definition has changed, please retry transaction");
 }
 
 #[tokio::test]
@@ -212,6 +238,50 @@ async fn locked_tables_and_names_are_waited_for() {
     assert_eq!(b.run("SELECT GET_LOCK('x', 0), IS_FREE_LOCK('x'), IS_FREE_LOCK('y'), RELEASE_LOCK('x'), RELEASE_LOCK('y')").await, "0|0|1|0|NULL");
     assert_eq!(a.run("SELECT RELEASE_LOCK('x'), RELEASE_ALL_LOCKS()").await, "1|1");
     assert_eq!(b.run("SELECT GET_LOCK('x', 0)").await, "1");
+}
+
+/// What doesn't fit in memory gives the same rows by way of the disk, and leaves nothing behind.
+#[tokio::test]
+async fn small_memory_changes_no_answer() {
+    let (small, large) = (Server::with(WorkOptions { statement_memory: 32 << 10, ..WorkOptions::default() }).await, Server::start().await);
+    let (mut a, mut b) = (small.connect(Some("test")).await, large.connect(Some("test")).await);
+    let rows: Vec<String> = (0..4000).map(|n| format!("({n}, {}, 'text {}')", n * 7919 % 1500, n * 31 % 2003)).collect();
+    for c in [&mut a, &mut b] {
+        c.run("CREATE TABLE t (id INT PRIMARY KEY, g INT, s VARCHAR(40))").await;
+        assert_eq!(c.run(&format!("INSERT INTO t VALUES {}", rows.join(","))).await, "ok 4000");
+    }
+    for sql in [
+        "SELECT * FROM t ORDER BY s DESC, id",
+        "SELECT * FROM t ORDER BY s, id LIMIT 1500, 700",
+        "SELECT g, COUNT(*), SUM(id), COUNT(DISTINCT s), GROUP_CONCAT(id ORDER BY id DESC) FROM t GROUP BY g ORDER BY g",
+        "SELECT * FROM (SELECT DISTINCT s FROM t) d ORDER BY s",
+        "SELECT COUNT(*), SUM(x.id), SUM(y.id), COUNT(DISTINCT x.id, y.id) FROM t x JOIN t y ON x.s = y.s AND x.g <> y.g",
+        "SELECT x.id, y.id FROM t x LEFT JOIN t y ON x.s = y.s AND y.id > 3900 ORDER BY x.id, y.id",
+        "SELECT * FROM (SELECT s FROM t WHERE id < 3000 UNION SELECT s FROM t WHERE id > 1000) u ORDER BY s",
+        "SELECT * FROM (SELECT g FROM t WHERE id < 2000 EXCEPT SELECT g FROM t WHERE id > 2500) u ORDER BY g",
+        "SELECT COUNT(*) FROM t WHERE s IN (SELECT s FROM t WHERE id > 3500)",
+        "WITH RECURSIVE r (n, s) AS (SELECT 1, 'a' UNION ALL SELECT n + 1, CONCAT('row ', n) FROM r WHERE n < 900) SELECT COUNT(*), SUM(n), MAX(s) FROM r",
+        "UPDATE t SET s = CONCAT(s, '!') WHERE g < 700; INSERT INTO t SELECT id + 10000, g, s FROM t; SELECT * FROM t ORDER BY id",
+    ] {
+        let (x, y) = (a.run(sql).await, b.run(sql).await);
+        let failed = |l: &str| l.len() > 5 && l.bytes().take(4).all(|b| b.is_ascii_digit()) && l.as_bytes()[4] == b' ';
+        assert!(!y.lines().any(failed), "{sql}: {}", &y[..y.len().min(300)]);
+        assert!(x == y, "{sql}\n{}\n---\n{}", &x[..x.len().min(300)], &y[..y.len().min(300)]);
+        assert_eq!((small.work.used(), large.work.used()), ((0, 0), (0, 0)), "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn a_statement_that_needs_too_much_fails_alone() {
+    let s = Server::with(WorkOptions { statement_memory: 32 << 10, statement_most: 300 << 10, statement_disk: 100 << 10, ..WorkOptions::default() }).await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("SET cte_max_recursion_depth = 100000, group_concat_max_len = 10000000").await;
+    let rows = "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 3000)";
+    // One group's text can't go to disk, and there is no disk for so many rows.
+    assert!(c.run(&format!("{rows} SELECT GROUP_CONCAT(REPEAT('x', 200)) FROM r")).await.starts_with("1041 "));
+    assert!(c.run(&format!("{rows} SELECT x.n FROM r x, r y WHERE x.n < 100 ORDER BY y.n, x.n")).await.starts_with("1114 "));
+    assert_eq!(s.work.used(), (0, 0));
+    assert_eq!(c.run(&format!("{rows} SELECT COUNT(*) FROM r")).await, "3000");
 }
 
 /// The same question by every index, by none, joined by loops and by hashing: one answer.
