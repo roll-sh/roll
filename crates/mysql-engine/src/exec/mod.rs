@@ -38,9 +38,12 @@ use scan::ScanCursor;
 pub use scan::{Place, place};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Rows a cursor gives at once, about.
 pub const BATCH: usize = 256;
+/// So long a statement works before others have a turn: a thread is every database's.
+const SLICE: Duration = Duration::from_millis(5);
 /// And bytes: a batch that has so many is given as it is.
 const BATCH_BYTES: usize = 4 << 20;
 
@@ -59,6 +62,8 @@ pub struct Cx<'a> {
     /// Plain reads lock what they read (SERIALIZABLE in a transaction).
     pub lock_reads: bool,
     pub budget: Arc<Budget>,
+    /// Since when it has its thread.
+    since: Instant,
     /// `cte_max_recursion_depth`
     pub max_recursion: u64,
     /// The rows of the enclosing blocks, the next one out last.
@@ -74,9 +79,20 @@ pub struct Cx<'a> {
 impl<'a> Cx<'a> {
     pub fn new(tx: &'a Tx, env: &'a mut Env, user_vars: &'a mut UserVars, killer: &'a Killer, engine: &Engine) -> Cx<'a> {
         Cx {
-            tx, env, user_vars, killer, locks: None, inner: None, naps: false, lock_reads: false, budget: Budget::new(engine.work.clone(), engine.room.clone()), max_recursion: 1000,
+            tx, env, user_vars, killer, locks: None, inner: None, naps: false, lock_reads: false, budget: Budget::new(engine.work.clone(), engine.room.clone()), since: Instant::now(), max_recursion: 1000,
             outer: Vec::new(), results: HashMap::new(), searches: HashMap::new(), working: HashMap::new(),
         }
+    }
+
+    /// Between bounded pieces of work: a killed statement ends here, and one that has had its thread for
+    /// a while lets others have it.
+    pub async fn step(&mut self) -> Result<()> {
+        self.killer.check()?;
+        if self.since.elapsed() >= SLICE {
+            tokio::task::yield_now().await;
+            self.since = Instant::now();
+        }
+        Ok(())
     }
 
     /// What an operator is about to keep in memory is counted in one of these.
@@ -301,6 +317,7 @@ impl Cursor {
     /// The next rows, at least one; `None` at the end, and after it.
     fn next<'s>(&'s mut self, cx: &'s mut Cx<'_>, block: &'s mut Block) -> Deep<'s, Result<Option<Vec<Row>>>> {
         nested(async move {
+            cx.step().await?;
             if let State::New = self.state {
                 self.state = self.start(cx, block).await?;
             }
@@ -619,7 +636,7 @@ pub fn hashes(by: &By, a: &Type, b: &Type) -> bool {
 }
 
 /// One side of a comparison as bytes that are equal when the sides are: see [`hashes`].
-fn key_part(v: &Value, ty: &Type, by: &By, env: &mut Env, out: &mut Vec<u8>) -> Result<()> {
+pub fn key_part(v: &Value, ty: &Type, by: &By, env: &mut Env, out: &mut Vec<u8>) -> Result<()> {
     if v.is_null() {
         out.push(0);
         return Ok(());

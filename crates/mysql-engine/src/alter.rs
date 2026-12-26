@@ -54,6 +54,7 @@ pub fn alter(old: &Table, a: &ast::AlterTable, database: Option<&str>, cx: &mut 
             A::DropColumn(name) => drop_column(&mut x, &name.name)?,
             A::RenameColumn { old: name, new } => {
                 let at = place(&x.table, &name.name)?;
+                ddl::not_used(&x.table, &name.name)?;
                 if x.table.columns.iter().enumerate().any(|(n, c)| n != at && same_name(&c.name, &new.name)) {
                     return Err(Error::new(1060, format!("Duplicate column name '{}'", new.name)));
                 }
@@ -185,7 +186,10 @@ pub fn alter(old: &Table, a: &ast::AlterTable, database: Option<&str>, cx: &mut 
         x.copy = true;
     }
     ddl::sort_indexes(t);
+    t.tidy_parts();
     ddl::check_columns(t)?;
+    // The rows there are haven't got the values of a new part.
+    x.copy |= t.columns.iter().any(|c| c.is_part() && c.id >= old.next_column);
     x.copy |= a.algorithm == Some(ast::AlterAlgorithm::Copy);
     if x.copy {
         // No row has them after the copy.
@@ -271,6 +275,9 @@ fn change_column(x: &mut Altered, name: &str, d: &ast::ColumnDef, position: Opti
     if x.table.columns.iter().enumerate().any(|(n, c)| n != at && same_name(&c.name, &d.name.name)) {
         return Err(Error::new(1060, format!("Duplicate column name '{}'", d.name.name)));
     }
+    if !same_name(name, &d.name.name) {
+        ddl::not_used(&x.table, name)?;
+    }
     let table = Collation::by_id(x.table.collation).unwrap_or(Collation::DEFAULT);
     let old = x.table.columns.remove(at);
     let mut c = ddl::column(d, old.id, table, cx)?;
@@ -285,7 +292,7 @@ fn change_column(x: &mut Altered, name: &str, d: &ast::ColumnDef, position: Opti
     }
     let (before, after) = (old.ty.to_type()?, c.ty.to_type()?);
     // Without an index a collation is only how the text is read.
-    let indexed = x.table.indexes.iter().any(|i| i.parts.iter().any(|p| p.column == old.id));
+    let indexed = x.table.indexes.iter().any(|i| i.parts.iter().any(|p| p.column == old.id)) || ddl::not_used(&x.table, name).is_err();
     let read = if before.charset() == after.charset() && !indexed { Type { collation: before.collation, ..after.clone() } } else { after.clone() };
     let stays = same_storage(&before, &read) && (c.nullable || !old.nullable) && c.generated == old.generated && c.auto_increment == old.auto_increment;
     if stays {
@@ -312,7 +319,8 @@ fn change_column(x: &mut Altered, name: &str, d: &ast::ColumnDef, position: Opti
 fn drop_column(x: &mut Altered, name: &str) -> Result<()> {
     let t = &mut x.table;
     let Some(at) = t.columns.iter().position(|c| same_name(&c.name, name)) else { return Err(cannot_drop(name)) };
-    if t.columns.len() == 1 {
+    ddl::not_used(t, name)?;
+    if t.columns.iter().filter(|c| !c.is_part()).count() == 1 {
         return Err(Error::new(1090, "You can't delete all columns with ALTER TABLE; use DROP TABLE instead"));
     }
     let c = t.columns.remove(at);
@@ -344,6 +352,7 @@ fn drop_column(x: &mut Altered, name: &str) -> Result<()> {
 pub fn drop_index(t: &mut Table, name: &str) -> Result<()> {
     let Some(at) = t.indexes.iter().position(|i| i.kind != IndexKind::Hidden && same_name(&i.name, name)) else { return Err(cannot_drop(name)) };
     let gone = t.indexes.remove(at);
+    t.tidy_parts();
     // A foreign key needs an index of its columns; another one may do.
     for f in &t.foreign_keys {
         if crate::family::index_for(t, &f.columns).is_none() {

@@ -274,7 +274,7 @@ impl Partitioning {
 }
 
 /// The columns of an expression the server printed: the names in quotes that aren't text.
-fn names_in(expr: &str) -> Vec<String> {
+pub fn names_in(expr: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = expr;
     while let Some(at) = rest.find('`') {

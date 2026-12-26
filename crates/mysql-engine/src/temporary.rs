@@ -121,7 +121,7 @@ impl Session {
             x.table.id = old.id;
             0
         } else {
-            let rules = self.rules_of(&x.table).await?;
+            let rules = self.define_rules(&mut x.table).await?;
             let made = self.make_alone(&engine, &old, &mut x, &rules, &mut env).await;
             self.keep_env(env);
             let (mut change, copied) = made?;

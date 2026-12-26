@@ -112,7 +112,7 @@ fn rejects(c: &Expr, out: &mut BTreeSet<usize>) {
             strict(a, out);
             strict(b, out);
         }
-        ExprKind::In(a, _) => strict(a, out),
+        ExprKind::In(a, ..) => strict(a, out),
         ExprKind::Quantified { op, all: false, left, .. } if *op != Compare::NullSafeEq && left.len() == 1 => strict(&left[0].0, out),
         ExprKind::IsTrue(a) => rejects(a, out),
         ExprKind::Not(a) => match &a.kind {
@@ -267,6 +267,19 @@ impl From {
         }
         let mut out: Vec<&Expr> = self.filter.iter().collect();
         self.tree.iter().for_each(|t| on(t, &mut out));
+        out
+    }
+
+    pub fn conditions_mut(&mut self) -> Vec<&mut Expr> {
+        fn on<'t>(t: &'t mut Tree, out: &mut Vec<&'t mut Expr>) {
+            if let Tree::Join { left, right, on: its, .. } = t {
+                out.extend(its);
+                on(left, out);
+                on(right, out);
+            }
+        }
+        let mut out: Vec<&mut Expr> = self.filter.iter_mut().collect();
+        self.tree.iter_mut().for_each(|t| on(t, &mut out));
         out
     }
 }
@@ -975,7 +988,7 @@ impl Ask<'_> {
 
     /// The constants of `column IN (…)`, without NULL and each once by its text.
     fn list(&self, c: &Expr, column: usize) -> Option<Vec<Expr>> {
-        let ExprKind::In(a, list) = &c.kind else { return None };
+        let ExprKind::In(a, list, _) = &c.kind else { return None };
         if a.kind != ExprKind::Slot(self.first + column) || list.len() > 1000 {
             return None;
         }

@@ -297,9 +297,9 @@ impl Session {
                     let c = t.column_by_id(p.column);
                     out.push(vec![
                         s("def"), s(&t.schema), s(&t.name), n(!i.is_unique() as u64), s(&t.schema), s(&i.name), n(at as u64 + 1),
-                        opt(c.map(|c| s(&c.name))), opt((i.kind != IndexKind::FullText).then(|| s(if p.desc { "D" } else { "A" }))), n(t.distinct(i.id, at + 1).unwrap_or(0.0) as u64),
+                        opt(c.filter(|c| !c.is_part()).map(|c| s(&c.name))), opt((i.kind != IndexKind::FullText).then(|| s(if p.desc { "D" } else { "A" }))), n(t.distinct(i.id, at + 1).unwrap_or(0.0) as u64),
                         opt(p.prefix.map(|p| n(p as u64))), Value::Null, s(if c.is_some_and(|c| c.nullable) { "YES" } else { "" }),
-                        s(if i.kind == IndexKind::FullText { "FULLTEXT" } else { "BTREE" }), s(""), s(&i.comment), yes(!i.invisible), Value::Null,
+                        s(if i.kind == IndexKind::FullText { "FULLTEXT" } else { "BTREE" }), s(""), s(&i.comment), yes(!i.invisible), opt(c.and_then(|c| c.part()).map(s)),
                     ]);
                 }
             }).await?,
@@ -521,7 +521,7 @@ pub fn type_row(ty: &Type) -> [Value; 9] {
 /// `information_schema.columns`' rows of a table.
 fn columns(t: &Table, rights: &Rights, out: &mut Vec<Row>) -> Result<()> {
     let name = Name { schema: t.schema.clone(), name: t.name.clone() };
-    for (at, c) in t.columns.iter().enumerate() {
+    for (at, c) in t.columns.iter().enumerate().filter(|(_, c)| !c.is_part()) {
         let may = rights.column_shown(&name, &c.name);
         if may.is_empty() {
             continue;

@@ -90,7 +90,7 @@ pub fn way(old: &Table, x: &Altered, a: &ast::AlterTable, checks: bool) -> Resul
         }
         level = level.max(its);
         locks = locks.or(writers);
-        checked |= matches!(action, A::AddCheck(_));
+        checked |= matches!(action, A::AddCheck(_) | A::PartitionBy(_) | A::RemovePartitioning);
     }
     match algorithm {
         AlterAlgorithm::Instant => {
@@ -122,6 +122,25 @@ pub fn way(old: &Table, x: &Altered, a: &ast::AlterTable, checks: bool) -> Resul
         AlterLock::Exclusive => Mode::Alone,
     };
     Ok(Way { lock: mode, said: matches!(lock, AlterLock::None | AlterLock::Shared), counts: level == Level::Copy || algorithm == AlterAlgorithm::Copy })
+}
+
+/// The same for a change of partitions, which is alone in its statement.
+pub fn partitions(a: &ast::AlterTable, action: &A) -> Result<()> {
+    use ast::PartitionTask as T;
+    let moves = match action {
+        A::AddPartitions(_) | A::DropPartitions(_) => false,
+        A::AddPartitionCount(_) | A::CoalescePartitions(_) | A::ReorganizePartitions { .. } | A::Partitions { what: T::Rebuild, .. } => true,
+        _ => return Ok(()),
+    };
+    if a.algorithm == Some(AlterAlgorithm::Instant) {
+        return Err(refused("ALGORITHM=INSTANT", None, "ALGORITHM=COPY/INPLACE"));
+    }
+    match a.lock {
+        Some(AlterLock::None) if a.algorithm == Some(AlterAlgorithm::Copy) => Err(refused("LOCK=NONE", Some(COPY_LOCKS), "LOCK=SHARED")),
+        Some(AlterLock::None) if moves => Err(refused("LOCK=NONE", None, "LOCK=SHARED")),
+        Some(AlterLock::Shared) if moves => Err(Error::unsupported("LOCK=SHARED of a change that moves rows from partition to partition")),
+        _ => Ok(()),
+    }
 }
 
 fn refused(what: &str, why: Option<&str>, instead: &str) -> Error {
@@ -168,6 +187,7 @@ fn needs(old: &Table, x: &Altered, action: &A, a: &ast::AlterTable, checks: bool
             _ => of(Level::Instant),
         },
         A::AddIndex(i) if i.kind == ast::IndexKind::FullText => (Level::InPlace, None, Some("Fulltext index creation requires a lock")),
+        A::AddIndex(i) if i.parts.iter().any(|p| matches!(p.key, ast::IndexKey::Expr(_))) => (Level::InPlace, None, Some("ADD COLUMN col...VIRTUAL, ADD INDEX(col)")),
         A::DropPrimaryKey if !a.actions.iter().any(|x| matches!(x, A::AddIndex(i) if i.kind == ast::IndexKind::Primary)) => {
             (Level::Copy, Some("Dropping a primary key is not allowed without also adding a new primary key"), None)
         }

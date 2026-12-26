@@ -1,6 +1,6 @@
 //! Types of bound expressions: the one place that asks mysql-types' registry of functions.
 
-use crate::plan::{By, Compare, Expr, ExprKind, Function};
+use crate::plan::{By, Compare, Expr, ExprKind, Function, Values};
 use mysql_parser::ast::{self, AggregateFunc, IntervalUnit, TemporalKind};
 use mysql_types::compare::{Comparator, mix};
 use mysql_types::func::{self, Arg, Volatility};
@@ -185,8 +185,35 @@ impl Typing<'_> {
     pub fn in_list(self, a: Expr, list: Vec<Expr>) -> Result<Expr> {
         let nullable = a.nullable || list.iter().any(|e| e.nullable);
         self.common(&std::iter::once(&a).chain(&list).collect::<Vec<_>>(), " IN ")?;
-        let list = list.into_iter().map(|b| self.by(&a, &b, " IN ").map(|by| (b, by))).collect::<Result<_>>()?;
-        Ok(truth(ExprKind::In(Box::new(a), list), nullable))
+        let list: Vec<_> = list.into_iter().map(|b| {
+            let b = self.fit(b, &a);
+            self.by(&a, &b, " IN ").map(|by| (b, by))
+        }).collect::<Result<_>>()?;
+        let values = self.values(&a, &list)?;
+        Ok(truth(ExprKind::In(Box::new(a), list, values), nullable))
+    }
+
+    /// The constants of a long list, when they are all compared alike.
+    fn values(self, a: &Expr, list: &[(Expr, By)]) -> Result<Option<Arc<Values>>> {
+        let alike = |(e, by): &(Expr, By)| {
+            matches!(e.kind, ExprKind::Const(_)) && (matches!(e.ty.kind, Kind::Null) || by.0.by == list[0].1.0.by && crate::exec::hashes(by, &a.ty, &e.ty))
+        };
+        if list.len() < 8 || !list.iter().all(alike) || matches!(list[0].0.ty.kind, Kind::Null) {
+            return Ok(None);
+        }
+        let mut out = Values { by: list[0].1.clone(), keys: Default::default(), null: false };
+        let mut env = self.env.clone();
+        for (e, _) in list {
+            let ExprKind::Const(v) = &e.kind else { unreachable!("just seen") };
+            if v.is_null() {
+                out.null = true;
+                continue;
+            }
+            let mut key = Vec::new();
+            crate::exec::key_part(v, &e.ty, &out.by, &mut env, &mut key)?;
+            out.keys.insert(key);
+        }
+        Ok(Some(Arc::new(out)))
     }
 
     /// `(left…) op ANY or ALL (query)`, whose columns are `right`.

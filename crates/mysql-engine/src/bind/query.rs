@@ -3,6 +3,7 @@
 use super::*;
 use crate::planner::{self, From, Item, Tree};
 use crate::plan::{Join, Plain, Limit, Lock, Node, Op, Order, Output, SetOp, Wait};
+use super::parts::{put_part, put_parts};
 use crate::{typing, walk};
 use mysql_parser::ast::{JoinKind, JoinOn, Literal, QueryBody, SelectItem, TableRefKind};
 use mysql_types::Coercibility;
@@ -306,6 +307,7 @@ impl Binder<'_> {
         let limit = limit.map(|l| self.limit(l)).transpose()?;
 
         self.place_keys(&mut from.items)?;
+        let parts = self.part_values(&from.items)?;
         let b = self.blocks.last_mut().unwrap();
         from.width = b.width;
         from.limit = limit.as_ref().map(wanted);
@@ -320,6 +322,8 @@ impl Binder<'_> {
             over.extend(exprs.iter_mut().chain(&mut having).chain(windows.iter_mut().flat_map(|w| w.exprs_mut())));
         }
         over.iter_mut().for_each(|e| planner::put(e, &merged));
+        over.iter_mut().for_each(|e| put_part(e, &parts));
+        put_parts(&mut from, &parts);
         planner::unnest(&mut from, &b.subqueries);
         from.used = over.iter().map(|e| &**e).chain(from.conditions()).flat_map(|e| e.slots()).chain(b.lent.iter().copied()).filter(|s| *s < from.width).collect();
         b.width = from.width;

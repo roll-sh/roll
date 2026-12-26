@@ -218,6 +218,33 @@ async fn an_alter_that_is_killed_leaves_the_table_as_it_was() {
     assert_eq!(c.run("SELECT id FROM t FORCE INDEX (ka) WHERE a <= 0").await, "4\n3");
 }
 
+/// The connection that alters goes in the middle, and then the node. What it had made is nobody's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_alter_that_never_ended_is_begun_again() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    table(&mut c, "CREATE TABLE t (id INT PRIMARY KEY, a BIGINT, b VARCHAR(20))").await;
+    for sql in ["ALTER TABLE t ADD UNIQUE ka (a)", "ALTER TABLE t MODIFY a DECIMAL(20, 0)"] {
+        let mut ddl = s.connect(Some("test")).await;
+        let id = ddl.run("SELECT CONNECTION_ID()").await;
+        let altered = tokio::spawn(async move { ddl.run(sql).await });
+        while c.run(&format!("SELECT COUNT(*) FROM performance_schema.metadata_locks WHERE OBJECT_NAME = 't' AND LOCK_TYPE = 'SHARED_READ' AND OWNER_THREAD_ID = {id}")).await == "0" {
+            assert!(!altered.is_finished(), "it was over before anybody could look");
+            tokio::task::yield_now().await;
+        }
+        altered.abort();
+        assert!(altered.await.unwrap_err().is_cancelled());
+        // Nobody else is held up, or notes anything any more.
+        assert_eq!(c.run("UPDATE t SET a = a + 100000 WHERE id < 100").await, "ok 99");
+    }
+    drop(c);
+    let s = s.restart().await;
+    let mut c = s.connect(Some("test")).await;
+    assert_eq!(c.run("ALTER TABLE t ADD UNIQUE ka (a)").await, "ok 0");
+    assert_eq!(c.run("ALTER TABLE t MODIFY a DECIMAL(20, 0)").await, "ok 16384");
+    agrees(&mut c, &["ka"]).await;
+}
+
 /// What 8.4.13 answers.
 #[tokio::test]
 async fn algorithm_and_lock_are_honoured_or_refused() {

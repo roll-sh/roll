@@ -708,3 +708,59 @@ async fn variables_and_literals_join_in_every_collation() {
         assert!(made.contains(line), "{line} in {made}");
     }
 }
+
+/// What 8.4.13 answers: an index of expressions is found where a query says them, and nobody sees its columns.
+#[tokio::test]
+async fn indexes_of_expressions_are_used_and_seen_as_written() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE f (id INT PRIMARY KEY, a INT, b VARCHAR(20), d DATETIME, j JSON, KEY f1 ((a + 1)), UNIQUE f2 ((lower(b))), KEY f3 (a, (a * 2) DESC), KEY f4 ((DATE(d))), KEY f5 ((CAST(j->>'$.k' AS CHAR(9)))))").await;
+    assert_eq!(
+        c.run("SHOW CREATE TABLE f").await,
+        "f|CREATE TABLE `f` (\n  `id` int NOT NULL,\n  `a` int DEFAULT NULL,\n  `b` varchar(20) DEFAULT NULL,\n  `d` datetime DEFAULT NULL,\n  `j` json DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  UNIQUE KEY `f2` ((lower(`b`))),\n  KEY `f1` (((`a` + 1))),\n  KEY `f3` (`a`,((`a` * 2)) DESC),\n  KEY `f4` ((cast(`d` as date))),\n  KEY `f5` ((cast(json_unquote(json_extract(`j`,_utf8mb4'$.k')) as char(9) charset utf8mb4)))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci"
+    );
+    assert_eq!(c.run("INSERT INTO f VALUES (1, 5, 'Ab', '2024-05-05 10:00', '{\"k\": \"x\"}'), (2, 7, 'q', '2024-06-05 10:00', NULL), (3, NULL, NULL, NULL, NULL)").await, "ok 3");
+    for n in 4..200 {
+        c.run(&format!("INSERT INTO f (id, a, b) VALUES ({n}, {n}, 'r{n}')")).await;
+    }
+    for (q, is) in [
+        ("SELECT * FROM f WHERE id = 1", "1|5|Ab|2024-05-05 10:00:00|{\"k\": \"x\"}"),
+        ("SELECT id FROM f WHERE a + 1 = 6 ORDER BY id", "1\n5"),
+        ("SELECT id FROM f WHERE lower(b) = 'ab'", "1"),
+        ("SELECT id FROM f WHERE DATE(d) BETWEEN '2024-06-01' AND '2024-06-30'", "2"),
+        ("SELECT id FROM f WHERE CAST(j->>'$.k' AS CHAR(9)) = 'x'", "1"),
+        ("SELECT a + 1 FROM f WHERE a + 1 > 198 ORDER BY a + 1 DESC", "200\n199"),
+        ("SELECT x.id FROM f x JOIN f y ON x.a + 1 = y.id WHERE y.id = 8 ORDER BY 1", "2\n7"),
+        ("INSERT INTO f (id, b) VALUES (900, 'AB')", "1062 Duplicate entry 'ab' for key 'f.f2'"),
+        ("UPDATE f SET a = 9000 WHERE a + 1 = 6", "ok 2"),
+        ("SELECT COUNT(*) FROM f WHERE a + 1 = 9001", "2"),
+        ("DELETE FROM f WHERE a + 1 = 9001 AND id > 1", "ok 1"),
+        ("SELECT COLUMN_NAME, EXPRESSION, INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_NAME = 'f' AND INDEX_NAME = 'f3'", "a|NULL|f3\nNULL|(`a` * 2)|f3"),
+        ("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_NAME = 'f'", "5"),
+        ("ALTER TABLE f DROP COLUMN a", "3837 Column 'a' has a functional index dependency and cannot be dropped or renamed."),
+        ("ALTER TABLE f CHANGE a aa INT", "3837 Column 'a' has a functional index dependency and cannot be dropped or renamed."),
+        ("ALTER TABLE f ADD KEY ((a))", "3762 Functional index on a column is not supported. Consider using a regular index instead."),
+        ("ALTER TABLE f ADD PRIMARY KEY ((a + 1))", "1068 Multiple primary key defined"),
+        ("ALTER TABLE f ADD KEY ((rand()))", "3758 Expression of functional index 'functional_index' contains a disallowed function."),
+        ("ALTER TABLE f ADD KEY ((j->'$.k'))", "3753 Cannot create a functional index on a function that returns a JSON or GEOMETRY value."),
+        ("ALTER TABLE f ADD KEY ((j->>'$.k'))", "3757 Cannot create a functional index on an expression that returns a BLOB or TEXT. Please consider using CAST."),
+        ("ALTER TABLE f ADD KEY ((zz + 1))", "1054 Unknown column 'zz' in 'functional index'"),
+        ("ALTER TABLE f ADD COLUMN g INT AS (rand())", "3763 Expression of generated column 'g' contains a disallowed function: rand."),
+        ("ALTER TABLE f ADD CHECK (a > rand())", "3814 An expression of a check constraint 'f_chk_1' contains disallowed function: rand."),
+        ("ALTER TABLE f MODIFY a BIGINT", "ok 198"),
+        ("SELECT id FROM f WHERE a + 1 = 9001", "1"),
+        ("ALTER TABLE f ADD e INT DEFAULT 4, ADD KEY ((e + a), id)", "ok 0"),
+        ("SELECT id FROM f WHERE e + a = 11", "2"),
+        ("SELECT e, id FROM f WHERE id = 2", "4|2"),
+        ("ALTER TABLE f DROP KEY f1, DROP KEY f3, DROP KEY functional_index, DROP COLUMN a", "ok 0"),
+        ("SELECT * FROM f WHERE id = 2", "2|q|2024-06-05 10:00:00|NULL|4"),
+    ] {
+        assert_eq!(c.run(q).await, is, "{q}");
+    }
+    c.run("CREATE TABLE g LIKE f").await;
+    assert!(c.run("SHOW CREATE TABLE g").await.contains("UNIQUE KEY `f2` ((lower(`b`)))"));
+    // By the index: the key is in the plan.
+    for (q, key) in [("lower(b) = 'r50'", "f2"), ("DATE(d) = '2024-05-05'", "f4"), ("CAST(j->>'$.k' AS CHAR(9)) = 'x'", "f5")] {
+        assert!(c.run(&format!("EXPLAIN SELECT * FROM f WHERE {q}")).await.contains(&format!("|{key}|")), "{q}");
+    }
+}

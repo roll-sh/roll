@@ -1,6 +1,6 @@
 //! Window functions: the rows of each partition in the window's order, and a value for each.
 
-use super::sort::compare;
+use super::sort::{compare, sorted};
 use super::{Block, Cx, one_key};
 use crate::plan::{Edge, Order, Window, WindowFunction, WindowKind};
 use mysql_types::agg::{State, Window as Ranking};
@@ -25,7 +25,7 @@ pub async fn run(windows: &[Window], mut rows: Vec<Row>, cx: &mut Cx<'_>, block:
         charge.clear();
         let mut asked = Vec::with_capacity(rows.len());
         for mut row in rows {
-            cx.killer.check()?;
+            cx.step().await?;
             row.resize(row.len().max(last + 1), Value::Null);
             let mut partition = Vec::new();
             for e in &w.partition {
@@ -55,12 +55,12 @@ pub async fn run(windows: &[Window], mut rows: Vec<Row>, cx: &mut Cx<'_>, block:
             charge.row(&by)?;
             asked.push(Asked { row, partition, order: by, args });
         }
-        asked.sort_by(|a, b| a.partition.cmp(&b.partition).then_with(|| compare(&a.order, &b.order, &w.order)));
+        asked = sorted(asked, &w.order, |a: &Asked, b: &Asked, by| a.partition.cmp(&b.partition).then_with(|| compare(&a.order, &b.order, by))).await?;
         let mut from = 0;
         while from < asked.len() {
             let len = asked[from..].iter().take_while(|a| a.partition == asked[from].partition).count();
             for (n, f) in w.functions.iter().enumerate() {
-                let values = partition(&asked[from..from + len], &w.order, n, f, cx)?;
+                let values = partition(&asked[from..from + len], &w.order, n, f, cx).await?;
                 for (a, v) in asked[from..from + len].iter_mut().zip(values) {
                     a.row[f.slot] = v;
                 }
@@ -73,14 +73,14 @@ pub async fn run(windows: &[Window], mut rows: Vec<Row>, cx: &mut Cx<'_>, block:
 }
 
 /// One function's value for each row of a partition.
-fn partition(rows: &[Asked], by: &[Order], n: usize, f: &WindowFunction, cx: &mut Cx<'_>) -> Result<Vec<Value>> {
+async fn partition(rows: &[Asked], by: &[Order], n: usize, f: &WindowFunction, cx: &mut Cx<'_>) -> Result<Vec<Value>> {
     let mut out = Vec::with_capacity(rows.len());
     let mut peers = 0..0;
     let mut groups = 0u64;
     // An aggregate goes on from the frame before when that only grew at its end.
     let mut running: Option<(Range<usize>, State)> = None;
     for at in 0..rows.len() {
-        cx.killer.check()?;
+        cx.step().await?;
         if at >= peers.end {
             groups += (at > 0) as u64;
             peers = at..at + rows[at..].iter().take_while(|r| compare(&r.order, &rows[at].order, by).is_eq()).count();

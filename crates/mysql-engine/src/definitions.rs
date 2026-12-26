@@ -5,7 +5,8 @@
 
 use crate::walk::deep;
 use crate::api::Done;
-use crate::catalog::{Event, IndexKind, ProgramKind, Relation, Routine, Schema, Table, View};
+use crate::catalog::{Event, IndexKind, ProgramKind, Relation, Routine, Schema, StoredType, Table, View};
+use crate::plan::ExprKind;
 use crate::alter::{self, Altered};
 use crate::bind::rules::Rules;
 use crate::catalog::store::Change;
@@ -21,7 +22,7 @@ use crate::session::{Session, now_micros, unknown_database};
 use kv_store::{LockMode, ScanOptions};
 use mysql_parser::ast::{self, DatabaseOption, StatementKind as S};
 use crate::exec::Cx;
-use mysql_types::{Collation, Env, Error, Result, Value, cast};
+use mysql_types::{Collation, Env, Error, Kind, Result, Value, cast};
 use std::sync::Arc;
 
 /// Schemas the server has of its own.
@@ -316,7 +317,8 @@ impl Session {
             return Err(Error::new(3750, "Unable to create or change a table without a primary key, when the system variable 'sql_require_primary_key' is set. Add a primary key to the table or unset this variable to avoid this message. Note that tables without a primary key can cause performance problems in row-based replication, so please consult your DBA before changing this setting."));
         }
         self.check_parents(&table, None).await?;
-        self.rules_of(&table).await?;
+        let mut table = table;
+        self.define_rules(&mut table).await?;
         // What the query names is what there was before.
         let plan = match &c.query {
             Some(q) => {
@@ -615,7 +617,7 @@ impl Session {
         }
         self.check_children(&name, &x.table).await?;
         self.check_parents(&x.table, Some(&x.new_keys)).await?;
-        let rules = self.rules_of(&x.table).await?;
+        let rules = self.define_rules(&mut x.table).await?;
         for i in x.table.indexes.iter().filter(|i| i.id >= old.next_index) {
             let others: Vec<_> = x.table.indexes.iter().filter(|o| o.id < i.id).cloned().collect();
             self.warn_of_twin(&x.table, i, &others);
@@ -807,6 +809,48 @@ impl Session {
             Some(Relation::Table(t)) => t.foreign_keys.iter().find(|f| parent_of(f) == *parent).map(|f| f.name.clone()),
             _ => None,
         })
+    }
+
+    /// A new definition's expressions, bound and allowed, and the types of its functional indexes' parts,
+    /// which follow from them.
+    pub(crate) async fn define_rules(&mut self, t: &mut Table) -> Result<Rules> {
+        let parts = t.columns.iter().any(|c| c.is_part());
+        let rules = match self.rules_of(t).await {
+            Err(e) if parts && e.code == 1054 => return Err(Error::new(1054, e.message.replace("'generated column function'", "'functional index'"))),
+            r => r?,
+        };
+        for (at, e) in &rules.generated {
+            let c = &t.columns[*at];
+            let function = crate::bind::parts::disallowed(e);
+            if !c.is_part() {
+                if let Some(f) = function {
+                    return Err(Error::new(3763, format!("Expression of generated column '{}' contains a disallowed function: {f}.", c.name)));
+                }
+                continue;
+            }
+            let index = t.indexes.iter().find(|i| i.parts.iter().any(|p| p.column == c.id)).map_or("", |i| &*i.name);
+            if function.is_some() || e.any(&mut |e| matches!(e.kind, ExprKind::UserVar(_) | ExprKind::AssignUserVar(..))) {
+                return Err(Error::new(3758, format!("Expression of functional index '{index}' contains a disallowed function.")));
+            }
+            let mut ty = e.ty.clone();
+            match ty.kind {
+                Kind::Json | Kind::Geometry => return Err(Error::new(3753, "Cannot create a functional index on a function that returns a JSON or GEOMETRY value.")),
+                _ if ty.is_blob() => return Err(Error::new(3757, "Cannot create a functional index on an expression that returns a BLOB or TEXT. Please consider using CAST.")),
+                Kind::Null => return Err(Error::new(3761, format!("The used storage engine cannot index the expression '{}'.", c.part().unwrap_or_default()))),
+                _ => ty.literal_bits = false,
+            }
+            t.columns[*at].ty = StoredType::of(&ty, false);
+        }
+        for (name, e) in &rules.checks {
+            if let Some(f) = crate::bind::parts::disallowed(e) {
+                return Err(Error::new(3814, format!("An expression of a check constraint '{name}' contains disallowed function: {f}.")));
+            }
+        }
+        if !parts {
+            return Ok(rules);
+        }
+        ddl::check_part_sizes(t)?;
+        self.rules_of(t).await
     }
 
     /// Its expressions, bound: a definition that can't be is refused.
