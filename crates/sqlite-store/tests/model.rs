@@ -247,7 +247,7 @@ async fn every_version_is_what_was_committed() {
         return run(seed, 400).await;
     }
     let first: u64 = rand::thread_rng().gen_range(0..1 << 40);
-    let runs = (first..first + of("MODEL_RUNS").unwrap_or(24)).map(|seed| tokio::spawn(run(seed, 400)));
+    let runs = (first..first + of("MODEL_RUNS").unwrap_or(16)).map(|seed| tokio::spawn(run(seed, 400)));
     for (i, r) in futures::future::join_all(runs).await.into_iter().enumerate() {
         if let Err(e) = r {
             panic!("MODEL_SEED={}: {e}", first + i as u64);

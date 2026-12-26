@@ -1,0 +1,565 @@
+>>> e5897266 s1 CREATE TABLE m (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT, email VARCHAR(191) COLLATE utf8mb4_unico
+  ok 0
+  warning 1681 Integer display width is deprecated and will be removed in a future release.
+>>> 52698e86 s1 CREATE VIEW mv AS SELECT id, email FROM m WHERE n > 1
+  ok 0
+>>> 09ac5ed8 s1 SHOW CREATE TABLE m
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  m | CREATE TABLE `m` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `email` varchar(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT '',\n  `n` int DEFAULT '5',\n  `price` decimal(10,2) NOT NULL DEFAULT '0.00',\n  `body` longtext,\n  `flag` tinyint(1) NOT NULL DEFAULT '1',\n  `kind` enum('a','b''c') NOT NULL DEFAULT 'a',\n  `at` timestamp NULL DEFAULT NULL,\n  `up` timestamp(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),\n  `j` json DEFAULT NULL,\n  `b` binary(16) DEFAULT NULL,\n  `h` varchar(5) CHARACTER SET latin1 COLLATE latin1_swedish_ci DEFAULT NULL,\n  `e` int DEFAULT ((1 + 1)),\n  PRIMARY KEY (`id`),\n  UNIQUE KEY `m_email` (`email`),\n  KEY `body` (`body`(20)),\n  KEY `two` (`n`,`kind`) COMMENT 'pair'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='the table'
+  rows 1
+>>> 55754179 s1 SHOW COLUMNS FROM m
+# Field var_string(256) charset 255
+# Type blob(67108860) charset 255 not_null blob binary no_default_value
+# Null var_string(12) charset 255 not_null
+# Key string(12) charset 255 not_null binary enum no_default_value
+# Default blob(262140) charset 255 blob binary
+# Extra var_string(1024) charset 255
+  = Field | Type | Null | Key | Default | Extra
+  id | bigint unsigned | NO | PRI | \N | auto_increment
+  email | varchar(191) | NO | UNI |  | 
+  n | int | YES | MUL | 5 | 
+  price | decimal(10,2) | NO |  | 0.00 | 
+  body | longtext | YES | MUL | \N | 
+  flag | tinyint(1) | NO |  | 1 | 
+  kind | enum('a','b''c') | NO |  | a | 
+  at | timestamp | YES |  | \N | 
+  up | timestamp(3) | NO |  | CURRENT_TIMESTAMP(3) | DEFAULT_GENERATED on update CURRENT_TIMESTAMP(3)
+  j | json | YES |  | \N | 
+  b | binary(16) | YES |  | \N | 
+  h | varchar(5) | YES |  | \N | 
+  e | int | YES |  | (1 + 1) | DEFAULT_GENERATED
+  rows 13
+>>> 1ac7b74e s1 DESCRIBE m email
+# Field var_string(256) charset 255
+# Type blob(67108860) charset 255 not_null blob binary no_default_value
+# Null var_string(12) charset 255 not_null
+# Key string(12) charset 255 not_null binary enum no_default_value
+# Default blob(262140) charset 255 blob binary
+# Extra var_string(1024) charset 255
+  = Field | Type | Null | Key | Default | Extra
+  email | varchar(191) | NO | UNI |  | 
+  rows 1
+>>> b1cce474 s1 SHOW FULL COLUMNS FROM m
+# Field var_string(256) charset 255
+# Type blob(67108860) charset 255 not_null blob binary no_default_value
+# Collation var_string(256) charset 255
+# Null var_string(12) charset 255 not_null
+# Key string(12) charset 255 not_null binary enum no_default_value
+# Default blob(262140) charset 255 blob binary
+# Extra var_string(1024) charset 255
+# Privileges var_string(616) charset 255
+# Comment blob(24576) charset 255 not_null blob binary
+  = Field | Type | Collation | Null | Key | Default | Extra | Privileges | Comment
+  id | bigint unsigned | \N | NO | PRI | \N | auto_increment | select,insert,update,references | 
+  email | varchar(191) | utf8mb4_unicode_ci | NO | UNI |  |  | select,insert,update,references | 
+  n | int | \N | YES | MUL | 5 |  | select,insert,update,references | 
+  price | decimal(10,2) | \N | NO |  | 0.00 |  | select,insert,update,references | 
+  body | longtext | utf8mb4_0900_ai_ci | YES | MUL | \N |  | select,insert,update,references | 
+  flag | tinyint(1) | \N | NO |  | 1 |  | select,insert,update,references | 
+  kind | enum('a','b''c') | utf8mb4_0900_ai_ci | NO |  | a |  | select,insert,update,references | 
+  at | timestamp | \N | YES |  | \N |  | select,insert,update,references | 
+  up | timestamp(3) | \N | NO |  | CURRENT_TIMESTAMP(3) | DEFAULT_GENERATED on update CURRENT_TIMESTAMP(3) | select,insert,update,references | 
+  j | json | \N | YES |  | \N |  | select,insert,update,references | 
+  b | binary(16) | \N | YES |  | \N |  | select,insert,update,references | 
+  h | varchar(5) | latin1_swedish_ci | YES |  | \N |  | select,insert,update,references | 
+  e | int | \N | YES |  | (1 + 1) | DEFAULT_GENERATED | select,insert,update,references | 
+  rows 13
+>>> 3eab49e4 s1 SHOW INDEX FROM m
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  m | 0 | PRIMARY | 1 | id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  m | 0 | m_email | 1 | email | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  m | 1 | body | 1 | body | A | 0 | 20 | \N | YES | BTREE |  |  | YES | \N
+  m | 1 | two | 1 | n | A | 0 | \N | \N | YES | BTREE |  | pair | YES | \N
+  m | 1 | two | 2 | kind | A | 0 | \N | \N |  | BTREE |  | pair | YES | \N
+  rows 5
+>>> 7d9a78fe s1 SHOW TABLES
+# Tables_in_test var_string(256) charset 255 not_null binary no_default_value
+  = Tables_in_test
+  m
+  mv
+  rows 2
+>>> 077507f3 s1 SHOW FULL TABLES
+# Tables_in_test var_string(256) charset 255 not_null binary no_default_value
+# Table_type string(44) charset 255 not_null binary enum no_default_value
+  = Tables_in_test | Table_type
+  m | BASE TABLE
+  mv | VIEW
+  rows 2
+>>> 5df2245e s1 SHOW FULL TABLES LIKE 'm%'
+# Tables_in_test (m%) var_string(256) charset 255 not_null binary no_default_value
+# Table_type string(44) charset 255 not_null binary enum no_default_value
+  = Tables_in_test (m%) | Table_type
+  m | BASE TABLE
+  mv | VIEW
+  rows 2
+>>> b079a6bf s1 SHOW FULL TABLES WHERE Table_type = 'VIEW'
+# Tables_in_test var_string(256) charset 255 not_null binary no_default_value
+# Table_type string(44) charset 255 not_null binary enum no_default_value
+  = Tables_in_test | Table_type
+  mv | VIEW
+  rows 1
+>>> 6856913b s1 SHOW DATABASES
+# Database var_string(256) charset 255 not_null binary no_default_value
+  = Database
+  information_schema
+  mysql
+  performance_schema
+  sys
+  test
+  rows 5
+>>> 9f84c9c4 s1 SHOW CREATE DATABASE test
+# Database var_string(256,31) charset 255 not_null
+# Create Database var_string(4096,31) charset 255 not_null
+  = Database | Create Database
+  test | CREATE DATABASE `test` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci */ /*!80016 DEFAULT ENCRYPTION='N' */
+  rows 1
+>>> 204ed75b s1 SHOW CREATE VIEW mv
+# View var_string(256,31) charset 255 not_null
+# Create View var_string(4096,31) charset 255 not_null
+# character_set_client var_string(128,31) charset 255 not_null
+# collation_connection var_string(128,31) charset 255 not_null
+  = View | Create View | character_set_client | collation_connection
+  mv | CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `mv` AS select `m`.`id` AS `id`,`m`.`email` AS `email` from `m` where (`m`.`n` > 1) | utf8mb4 | utf8mb4_0900_ai_ci
+  rows 1
+>>> 20a043a5 s1 SHOW TABLE STATUS
+# Name var_string(256) charset 255 not_null binary no_default_value
+# Engine var_string(256) charset 255
+# Version long(3) charset 63
+# Row_format string(40) charset 255 binary enum
+# Rows longlong(21) charset 63 unsigned
+# Avg_row_length longlong(21) charset 63 unsigned
+# Data_length longlong(21) charset 63 unsigned
+# Max_data_length longlong(21) charset 63 unsigned
+# Index_length longlong(21) charset 63 unsigned
+# Data_free longlong(21) charset 63 unsigned
+# Auto_increment longlong(21) charset 63 unsigned
+# Create_time timestamp(19) charset 63 not_null binary no_default_value
+# Update_time datetime(19) charset 63 binary
+# Check_time datetime(19) charset 63 binary
+# Collation var_string(256) charset 255 no_default_value
+# Checksum longlong(21) charset 63
+# Create_options var_string(1024) charset 255
+# Comment blob(24576) charset 255 blob
+  = Name | Engine | Version | Row_format | Rows | Avg_row_length | Data_length | Max_data_length | Index_length | Data_free | Auto_increment | Create_time | Update_time | Check_time | Collation | Checksum | Create_options | Comment
+  m | InnoDB | 10 | Dynamic | 0 | 0 | 16384 | 0 | 49152 | 0 | 1 | * | * | \N | utf8mb4_0900_ai_ci | \N |  | the table
+  mv | \N | \N | \N | \N | \N | \N | \N | \N | \N | \N | * | * | \N | \N | \N | \N | VIEW
+  rows 2
+>>> e960a5b9 s1 SHOW VARIABLES LIKE 'sql_mode'
+# Variable_name var_string(256) charset 255 not_null no_default_value from performance_schema.session_variables
+# Value var_string(4096) charset 255 from performance_schema.session_variables
+  = Variable_name | Value
+  sql_mode | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION
+  rows 1
+>>> 3f02b324 s1 SHOW VARIABLES WHERE Variable_name LIKE 'character_set_%' AND Variable_name <> 'character_sets_dir'
+# Variable_name var_string(256) charset 255 not_null no_default_value from performance_schema.session_variables
+# Value var_string(4096) charset 255 from performance_schema.session_variables
+  = Variable_name | Value
+  character_set_client | utf8mb4
+  character_set_connection | utf8mb4
+  character_set_database | utf8mb4
+  character_set_filesystem | binary
+  character_set_results | utf8mb4
+  character_set_server | utf8mb4
+  character_set_system | utf8mb3
+  rows 7
+>>> 88767ede s1 SHOW VARIABLES WHERE Variable_name IN ('lower_case_table_names', 'max_allowed_packet', 'wait_timeout
+# Variable_name var_string(256) charset 255 not_null no_default_value from performance_schema.session_variables
+# Value var_string(4096) charset 255 from performance_schema.session_variables
+  = Variable_name | Value
+  autocommit | ON
+  lower_case_table_names | 0
+  max_allowed_packet | 67108864
+  version | 8.4.13
+  wait_timeout | 28800
+  rows 5
+>>> 346be1fe s1 SHOW COLLATION LIKE 'utf8mb4_0900%'
+# Collation var_string(256) charset 255 not_null no_default_value
+# Charset var_string(256) charset 255 not_null no_default_value
+# Id longlong(20) charset 63 not_null unsigned
+# Default var_string(12) charset 255 not_null
+# Compiled var_string(12) charset 255 not_null
+# Sortlen long(10) charset 63 not_null unsigned no_default_value
+# Pad_attribute string(36) charset 255 not_null binary enum no_default_value
+  = Collation | Charset | Id | Default | Compiled | Sortlen | Pad_attribute
+  utf8mb4_0900_ai_ci | utf8mb4 | 255 | Yes | Yes | 0 | NO PAD
+  utf8mb4_0900_as_ci | utf8mb4 | 305 |  | Yes | 0 | NO PAD
+  utf8mb4_0900_as_cs | utf8mb4 | 278 |  | Yes | 0 | NO PAD
+  utf8mb4_0900_bin | utf8mb4 | 309 |  | Yes | 1 | NO PAD
+  rows 4
+>>> 3b7604c3 s1 SHOW CHARACTER SET LIKE 'utf8%'
+# Charset var_string(256) charset 255 not_null unique_key no_default_value
+# Description var_string(8192) charset 255 not_null no_default_value
+# Default collation var_string(256) charset 255 not_null unique_key no_default_value
+# Maxlen long(10) charset 63 not_null unsigned no_default_value
+  = Charset | Description | Default collation | Maxlen
+  utf8mb3 | UTF-8 Unicode | utf8mb3_general_ci | 3
+  utf8mb4 | UTF-8 Unicode | utf8mb4_0900_ai_ci | 4
+  rows 2
+>>> f1b5dd9e s1 SHOW ENGINES
+# Engine var_string(256) charset 255 not_null
+# Support var_string(32) charset 255 not_null
+# Comment var_string(320) charset 255 not_null
+# Transactions var_string(12) charset 255
+# XA var_string(12) charset 255
+# Savepoints var_string(12) charset 255
+  = Engine | Support | Comment | Transactions | XA | Savepoints
+  ndbcluster | NO | Clustered, fault-tolerant tables | \N | \N | \N
+  MEMORY | YES | Hash based, stored in memory, useful for temporary tables | NO | NO | NO
+  InnoDB | DEFAULT | Supports transactions, row-level locking, and foreign keys | YES | YES | YES
+  PERFORMANCE_SCHEMA | YES | Performance Schema | NO | NO | NO
+  MyISAM | YES | MyISAM storage engine | NO | NO | NO
+  FEDERATED | NO | Federated MySQL storage engine | \N | \N | \N
+  ndbinfo | NO | MySQL Cluster system information storage engine | \N | \N | \N
+  MRG_MYISAM | YES | Collection of identical MyISAM tables | NO | NO | NO
+  BLACKHOLE | YES | /dev/null storage engine (anything you write to it disappears) | NO | NO | NO
+  CSV | YES | CSV storage engine | NO | NO | NO
+  ARCHIVE | YES | Archive storage engine | NO | NO | NO
+  rows 11
+>>> 58b15776 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  rows 0
+>>> b699d2fc s1 SHOW ERRORS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  rows 0
+>>> 42cdb924 s1 SHOW GRANTS
+# Grants for root@localhost var_string(4096,31) charset 255 not_null
+  = Grants for root@localhost
+  GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, RELOAD, SHUTDOWN, PROCESS, FILE, REFERENCES, INDEX, ALTER, SHOW DATABASES, SUPER, CREATE TEMPORARY TABLES, LOCK TABLES, EXECUTE, REPLICATION SLAVE, REPLICATION CLIENT, CREATE VIEW, SHOW VIEW, CREATE ROUTINE, ALTER ROUTINE, CREATE USER, EVENT, TRIGGER, CREATE TABLESPACE, CREATE ROLE, DROP ROLE ON *.* TO `root`@`localhost` WITH GRANT OPTION
+  GRANT ALLOW_NONEXISTENT_DEFINER,APPLICATION_PASSWORD_ADMIN,AUDIT_ABORT_EXEMPT,AUDIT_ADMIN,AUTHENTICATION_POLICY_ADMIN,BACKUP_ADMIN,BINLOG_ADMIN,BINLOG_ENCRYPTION_ADMIN,CLONE_ADMIN,CONNECTION_ADMIN,ENCRYPTION_KEY_ADMIN,FIREWALL_EXEMPT,FLUSH_OPTIMIZER_COSTS,FLUSH_PRIVILEGES,FLUSH_STATUS,FLUSH_TABLES,FLUSH_USER_RESOURCES,GROUP_REPLICATION_ADMIN,GROUP_REPLICATION_STREAM,INNODB_REDO_LOG_ARCHIVE,INNODB_REDO_LOG_ENABLE,OPTIMIZE_LOCAL_TABLE,PASSWORDLESS_USER_ADMIN,PERSIST_RO_VARIABLES_ADMIN,REPLICATION_APPLIER,REPLICATION_SLAVE_ADMIN,RESOURCE_GROUP_ADMIN,RESOURCE_GROUP_USER,ROLE_ADMIN,SENSITIVE_VARIABLES_OBSERVER,SERVICE_CONNECTION_ADMIN,SESSION_VARIABLES_ADMIN,SET_ANY_DEFINER,SHOW_ROUTINE,SYSTEM_USER,SYSTEM_VARIABLES_ADMIN,TABLE_ENCRYPTION_ADMIN,TELEMETRY_LOG_ADMIN,TRANSACTION_GTID_TAG,XA_RECOVER_ADMIN ON *.* TO `root`@`localhost` WITH GRANT OPTION
+  GRANT PROXY ON ``@`` TO `root`@`localhost` WITH GRANT OPTION
+  rows 3
+>>> d24591ee s1 SHOW TRIGGERS
+# Trigger var_string(256) charset 255 not_null no_default_value
+# Event string(24) charset 255 not_null binary enum no_default_value
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Statement blob(4294967295) charset 255 not_null blob binary no_default_value
+# Timing string(24) charset 255 not_null binary enum no_default_value
+# Created timestamp(22,2) charset 63 not_null binary no_default_value
+# sql_mode string(2080) charset 255 not_null binary set no_default_value
+# Definer var_string(1152) charset 255 not_null binary no_default_value
+# character_set_client var_string(256) charset 255 not_null no_default_value
+# collation_connection var_string(256) charset 255 not_null no_default_value
+# Database Collation var_string(256) charset 255 not_null no_default_value
+  = Trigger | Event | Table | Statement | Timing | Created | sql_mode | Definer | character_set_client | collation_connection | Database Collation
+  rows 0
+>>> 1edbbb04 s1 SHOW PROCEDURE STATUS WHERE Db = 'test'
+# Db var_string(256) charset 255 not_null binary no_default_value
+# Name var_string(256) charset 255 not_null no_default_value
+# Type string(36) charset 255 not_null binary enum no_default_value
+# Language var_string(256) charset 255 not_null binary
+# Definer var_string(1152) charset 255 not_null binary no_default_value
+# Modified timestamp(19) charset 63 not_null binary no_default_value
+# Created timestamp(19) charset 63 not_null binary no_default_value
+# Security_type string(28) charset 255 not_null binary enum no_default_value
+# Comment blob(262140) charset 255 not_null blob binary no_default_value
+# character_set_client var_string(256) charset 255 not_null no_default_value
+# collation_connection var_string(256) charset 255 not_null no_default_value
+# Database Collation var_string(256) charset 255 not_null no_default_value
+  = Db | Name | Type | Language | Definer | Modified | Created | Security_type | Comment | character_set_client | collation_connection | Database Collation
+  rows 0
+>>> 413d6722 s1 SHOW EVENTS
+# Db var_string(256) charset 255 not_null binary no_default_value
+# Name var_string(256) charset 255 not_null no_default_value
+# Definer var_string(1152) charset 255 not_null binary no_default_value
+# Time zone var_string(256) charset 255 not_null binary no_default_value
+# Type var_string(36) charset 255 not_null
+# Execute at datetime(19) charset 63 binary
+# Interval value var_string(1024) charset 255
+# Interval field string(72) charset 255 binary enum
+# Starts datetime(19) charset 63 binary
+# Ends datetime(19) charset 63 binary
+# Status var_string(84) charset 255 not_null binary
+# Originator long(10) charset 63 not_null unsigned no_default_value
+# character_set_client var_string(256) charset 255 not_null no_default_value
+# collation_connection var_string(256) charset 255 not_null no_default_value
+# Database Collation var_string(256) charset 255 not_null no_default_value
+  = Db | Name | Definer | Time zone | Type | Execute at | Interval value | Interval field | Starts | Ends | Status | Originator | character_set_client | collation_connection | Database Collation
+  rows 0
+>>> 1b1f6929 s1 SHOW CREATE TABLE nope
+  error 1146 42S02 Table 'test.nope' doesn't exist
+>>> 6825e8de s1 SHOW COLUMNS FROM nope
+  error 1146 42S02 Table 'test.nope' doesn't exist
+>>> 7c61703a s1 SHOW TABLES FROM nope
+  error 1049 42000 Unknown database 'nope'
+>>> ec2295b3 s1 SELECT @@version_comment, @@autocommit, @@session.time_zone, @@global.max_connections, @@nope
+  error 1193 HY000 Unknown system variable 'nope'
+>>> ec82a95b s1 SELECT USER(), CURRENT_USER(), DATABASE(), SCHEMA(), VERSION()
+# USER() var_string(1152,31) charset 255
+# CURRENT_USER() var_string(1152,31) charset 255
+# DATABASE() var_string(256,31) charset 255
+# SCHEMA() var_string(256,31) charset 255
+# VERSION() var_string(24,31) charset 255 not_null
+  = USER() | CURRENT_USER() | DATABASE() | SCHEMA() | VERSION()
+  root@localhost | root@localhost | test | test | 8.4.13
+  rows 1
+>>> 14828053 s1 SELECT * FROM information_schema.schemata WHERE schema_name = 'test'
+# CATALOG_NAME var_string(256) charset 255 not_null unique_key binary no_default_value
+# SCHEMA_NAME var_string(256) charset 255 not_null binary no_default_value
+# DEFAULT_CHARACTER_SET_NAME var_string(256) charset 255 not_null unique_key no_default_value
+# DEFAULT_COLLATION_NAME var_string(256) charset 255 not_null unique_key no_default_value
+# SQL_PATH null(0) binary
+# DEFAULT_ENCRYPTION string(12) charset 255 not_null binary enum no_default_value
+  = CATALOG_NAME | SCHEMA_NAME | DEFAULT_CHARACTER_SET_NAME | DEFAULT_COLLATION_NAME | SQL_PATH | DEFAULT_ENCRYPTION
+  def | test | utf8mb4 | utf8mb4_0900_ai_ci | \N | NO
+  rows 1
+>>> c0e7e3b6 s1 SELECT * FROM information_schema.tables WHERE table_schema = 'test' ORDER BY table_name
+# TABLE_CATALOG var_string(256) charset 255 not_null binary no_default_value
+# TABLE_SCHEMA var_string(256) charset 255 not_null binary no_default_value
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# TABLE_TYPE string(44) charset 255 not_null binary enum no_default_value
+# ENGINE var_string(256) charset 255
+# VERSION long(3) charset 63
+# ROW_FORMAT string(40) charset 255 binary enum
+# TABLE_ROWS longlong(21) charset 63 unsigned
+# AVG_ROW_LENGTH longlong(21) charset 63 unsigned
+# DATA_LENGTH longlong(21) charset 63 unsigned
+# MAX_DATA_LENGTH longlong(21) charset 63 unsigned
+# INDEX_LENGTH longlong(21) charset 63 unsigned
+# DATA_FREE longlong(21) charset 63 unsigned
+# AUTO_INCREMENT longlong(21) charset 63 unsigned
+# CREATE_TIME timestamp(19) charset 63 not_null binary no_default_value
+# UPDATE_TIME datetime(19) charset 63 binary
+# CHECK_TIME datetime(19) charset 63 binary
+# TABLE_COLLATION var_string(256) charset 255 no_default_value
+# CHECKSUM longlong(21) charset 63
+# CREATE_OPTIONS var_string(1024) charset 255
+# TABLE_COMMENT blob(24576) charset 255 blob
+  = TABLE_CATALOG | TABLE_SCHEMA | TABLE_NAME | TABLE_TYPE | ENGINE | VERSION | ROW_FORMAT | TABLE_ROWS | AVG_ROW_LENGTH | DATA_LENGTH | MAX_DATA_LENGTH | INDEX_LENGTH | DATA_FREE | AUTO_INCREMENT | CREATE_TIME | UPDATE_TIME | CHECK_TIME | TABLE_COLLATION | CHECKSUM | CREATE_OPTIONS | TABLE_COMMENT
+  def | test | m | BASE TABLE | InnoDB | 10 | Dynamic | 0 | 0 | 16384 | 0 | 49152 | 0 | 1 | * | * | \N | utf8mb4_0900_ai_ci | \N |  | the table
+  def | test | mv | VIEW | \N | \N | \N | \N | \N | \N | \N | \N | \N | \N | * | * | \N | \N | \N | \N | VIEW
+  rows 2
+>>> df14cd59 s1 SELECT * FROM information_schema.columns WHERE table_schema = 'test' ORDER BY table_name, ordinal_po
+# TABLE_CATALOG var_string(256) charset 255 not_null binary no_default_value
+# TABLE_SCHEMA var_string(256) charset 255 not_null binary no_default_value
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# COLUMN_NAME var_string(256) charset 255
+# ORDINAL_POSITION long(10) charset 63 not_null unsigned no_default_value
+# COLUMN_DEFAULT blob(262140) charset 255 blob binary
+# IS_NULLABLE var_string(12) charset 255 not_null
+# DATA_TYPE blob(201326580) charset 255 blob binary
+# CHARACTER_MAXIMUM_LENGTH longlong(21) charset 63
+# CHARACTER_OCTET_LENGTH longlong(21) charset 63
+# NUMERIC_PRECISION longlong(10) charset 63 unsigned
+# NUMERIC_SCALE longlong(10) charset 63 unsigned
+# DATETIME_PRECISION long(10) charset 63 unsigned
+# CHARACTER_SET_NAME var_string(256) charset 255
+# COLLATION_NAME var_string(256) charset 255
+# COLUMN_TYPE blob(67108860) charset 255 not_null blob binary no_default_value
+# COLUMN_KEY string(12) charset 255 not_null binary enum no_default_value
+# EXTRA var_string(1024) charset 255
+# PRIVILEGES var_string(616) charset 255
+# COLUMN_COMMENT blob(24576) charset 255 not_null blob binary
+# GENERATION_EXPRESSION blob(4294967295) charset 255 not_null blob binary
+# SRS_ID long(10) charset 63 unsigned
+  = TABLE_CATALOG | TABLE_SCHEMA | TABLE_NAME | COLUMN_NAME | ORDINAL_POSITION | COLUMN_DEFAULT | IS_NULLABLE | DATA_TYPE | CHARACTER_MAXIMUM_LENGTH | CHARACTER_OCTET_LENGTH | NUMERIC_PRECISION | NUMERIC_SCALE | DATETIME_PRECISION | CHARACTER_SET_NAME | COLLATION_NAME | COLUMN_TYPE | COLUMN_KEY | EXTRA | PRIVILEGES | COLUMN_COMMENT | GENERATION_EXPRESSION | SRS_ID
+  def | test | m | id | 1 | \N | NO | bigint | \N | \N | 20 | 0 | \N | \N | \N | bigint unsigned | PRI | auto_increment | select,insert,update,references |  |  | \N
+  def | test | m | email | 2 |  | NO | varchar | 191 | 764 | \N | \N | \N | utf8mb4 | utf8mb4_unicode_ci | varchar(191) | UNI |  | select,insert,update,references |  |  | \N
+  def | test | m | n | 3 | 5 | YES | int | \N | \N | 10 | 0 | \N | \N | \N | int | MUL |  | select,insert,update,references |  |  | \N
+  def | test | m | price | 4 | 0.00 | NO | decimal | \N | \N | 10 | 2 | \N | \N | \N | decimal(10,2) |  |  | select,insert,update,references |  |  | \N
+  def | test | m | body | 5 | \N | YES | longtext | 4294967295 | 4294967295 | \N | \N | \N | utf8mb4 | utf8mb4_0900_ai_ci | longtext | MUL |  | select,insert,update,references |  |  | \N
+  def | test | m | flag | 6 | 1 | NO | tinyint | \N | \N | 3 | 0 | \N | \N | \N | tinyint(1) |  |  | select,insert,update,references |  |  | \N
+  def | test | m | kind | 7 | a | NO | enum | 3 | 12 | \N | \N | \N | utf8mb4 | utf8mb4_0900_ai_ci | enum('a','b''c') |  |  | select,insert,update,references |  |  | \N
+  def | test | m | at | 8 | \N | YES | timestamp | \N | \N | \N | \N | 0 | \N | \N | timestamp |  |  | select,insert,update,references |  |  | \N
+  def | test | m | up | 9 | CURRENT_TIMESTAMP(3) | NO | timestamp | \N | \N | \N | \N | 3 | \N | \N | timestamp(3) |  | DEFAULT_GENERATED on update CURRENT_TIMESTAMP(3) | select,insert,update,references |  |  | \N
+  def | test | m | j | 10 | \N | YES | json | \N | \N | \N | \N | \N | \N | \N | json |  |  | select,insert,update,references |  |  | \N
+  def | test | m | b | 11 | \N | YES | binary | 16 | 16 | \N | \N | \N | \N | \N | binary(16) |  |  | select,insert,update,references |  |  | \N
+  def | test | m | h | 12 | \N | YES | varchar | 5 | 5 | \N | \N | \N | latin1 | latin1_swedish_ci | varchar(5) |  |  | select,insert,update,references |  |  | \N
+  def | test | m | e | 13 | (1 + 1) | YES | int | \N | \N | 10 | 0 | \N | \N | \N | int |  | DEFAULT_GENERATED | select,insert,update,references |  |  | \N
+  def | test | mv | id | 1 | 0 | NO | bigint | \N | \N | 20 | 0 | \N | \N | \N | bigint unsigned |  |  | select,insert,update,references |  |  | \N
+  def | test | mv | email | 2 |  | NO | varchar | 191 | 764 | \N | \N | \N | utf8mb4 | utf8mb4_unicode_ci | varchar(191) |  |  | select,insert,update,references |  |  | \N
+  rows 15
+>>> a70a5ba4 s1 SELECT * FROM information_schema.statistics WHERE table_schema = 'test' ORDER BY index_name, seq_in_
+# TABLE_CATALOG var_string(256) charset 255 not_null binary no_default_value
+# TABLE_SCHEMA var_string(256) charset 255 not_null binary no_default_value
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# NON_UNIQUE long(2) charset 63 not_null
+# INDEX_SCHEMA var_string(256) charset 255 not_null binary no_default_value
+# INDEX_NAME var_string(256) charset 255
+# SEQ_IN_INDEX long(10) charset 63 not_null unsigned no_default_value
+# COLUMN_NAME var_string(256) charset 255
+# COLLATION var_string(4) charset 255
+# CARDINALITY longlong(21) charset 63
+# SUB_PART longlong(21) charset 63
+# PACKED null(0) binary
+# NULLABLE var_string(12) charset 255 not_null
+# INDEX_TYPE var_string(44) charset 255 not_null binary
+# COMMENT var_string(32) charset 255 not_null
+# INDEX_COMMENT var_string(8192) charset 255 not_null binary no_default_value
+# IS_VISIBLE var_string(12) charset 255 not_null
+# EXPRESSION blob(4294967295) charset 255 blob binary
+  = TABLE_CATALOG | TABLE_SCHEMA | TABLE_NAME | NON_UNIQUE | INDEX_SCHEMA | INDEX_NAME | SEQ_IN_INDEX | COLUMN_NAME | COLLATION | CARDINALITY | SUB_PART | PACKED | NULLABLE | INDEX_TYPE | COMMENT | INDEX_COMMENT | IS_VISIBLE | EXPRESSION
+  def | test | m | 1 | test | body | 1 | body | A | 0 | 20 | \N | YES | BTREE |  |  | YES | \N
+  def | test | m | 0 | test | m_email | 1 | email | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  def | test | m | 0 | test | PRIMARY | 1 | id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  def | test | m | 1 | test | two | 1 | n | A | 0 | \N | \N | YES | BTREE |  | pair | YES | \N
+  def | test | m | 1 | test | two | 2 | kind | A | 0 | \N | \N |  | BTREE |  | pair | YES | \N
+  rows 5
+>>> 8506c8d1 s1 SELECT * FROM information_schema.table_constraints WHERE table_schema = 'test' ORDER BY constraint_n
+# CONSTRAINT_CATALOG var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_SCHEMA var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+# TABLE_SCHEMA var_string(256) charset 255 not_null binary no_default_value
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_TYPE var_string(44) charset 255 not_null binary
+# ENFORCED var_string(12) charset 255 not_null binary
+  = CONSTRAINT_CATALOG | CONSTRAINT_SCHEMA | CONSTRAINT_NAME | TABLE_SCHEMA | TABLE_NAME | CONSTRAINT_TYPE | ENFORCED
+  def | test | m_email | test | m | UNIQUE | YES
+  def | test | PRIMARY | test | m | PRIMARY KEY | YES
+  rows 2
+>>> 5cc2b04a s1 SELECT * FROM information_schema.key_column_usage WHERE table_schema = 'test' ORDER BY constraint_na
+# CONSTRAINT_CATALOG var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_SCHEMA var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+# TABLE_CATALOG var_string(256) charset 255 not_null binary no_default_value
+# TABLE_SCHEMA var_string(256) charset 255 not_null binary no_default_value
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# COLUMN_NAME var_string(256) charset 255
+# ORDINAL_POSITION long(10) charset 63 not_null unsigned
+# POSITION_IN_UNIQUE_CONSTRAINT long(10) charset 63 unsigned
+# REFERENCED_TABLE_SCHEMA var_string(256) charset 255 binary
+# REFERENCED_TABLE_NAME var_string(256) charset 255 binary
+# REFERENCED_COLUMN_NAME var_string(256) charset 255
+  = CONSTRAINT_CATALOG | CONSTRAINT_SCHEMA | CONSTRAINT_NAME | TABLE_CATALOG | TABLE_SCHEMA | TABLE_NAME | COLUMN_NAME | ORDINAL_POSITION | POSITION_IN_UNIQUE_CONSTRAINT | REFERENCED_TABLE_SCHEMA | REFERENCED_TABLE_NAME | REFERENCED_COLUMN_NAME
+  def | test | m_email | def | test | m | email | 1 | \N | \N | \N | \N
+  def | test | PRIMARY | def | test | m | id | 1 | \N | \N | \N | \N
+  rows 2
+>>> 0be70867 s1 SELECT * FROM information_schema.referential_constraints WHERE constraint_schema = 'test'
+# CONSTRAINT_CATALOG var_string(256) charset 255 not_null unique_key binary no_default_value
+# CONSTRAINT_SCHEMA var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256,31) charset 255
+# UNIQUE_CONSTRAINT_CATALOG var_string(256) charset 255 not_null multiple_key binary no_default_value
+# UNIQUE_CONSTRAINT_SCHEMA var_string(256) charset 255 not_null binary no_default_value
+# UNIQUE_CONSTRAINT_NAME var_string(256) charset 255
+# MATCH_OPTION string(28) charset 255 not_null binary enum no_default_value
+# UPDATE_RULE string(44) charset 255 not_null binary enum no_default_value
+# DELETE_RULE string(44) charset 255 not_null binary enum no_default_value
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# REFERENCED_TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+  = CONSTRAINT_CATALOG | CONSTRAINT_SCHEMA | CONSTRAINT_NAME | UNIQUE_CONSTRAINT_CATALOG | UNIQUE_CONSTRAINT_SCHEMA | UNIQUE_CONSTRAINT_NAME | MATCH_OPTION | UPDATE_RULE | DELETE_RULE | TABLE_NAME | REFERENCED_TABLE_NAME
+  rows 0
+>>> 31accbae s1 SELECT * FROM information_schema.check_constraints WHERE constraint_schema = 'test'
+# CONSTRAINT_CATALOG var_string(256) charset 255 not_null unique_key binary no_default_value
+# CONSTRAINT_SCHEMA var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255 not_null no_default_value
+# CHECK_CLAUSE blob(4294967295) charset 255 not_null blob binary no_default_value
+  = CONSTRAINT_CATALOG | CONSTRAINT_SCHEMA | CONSTRAINT_NAME | CHECK_CLAUSE
+  rows 0
+>>> ef15f458 s1 SELECT * FROM information_schema.views WHERE table_schema = 'test'
+# TABLE_CATALOG var_string(256) charset 255 not_null unique_key binary no_default_value
+# TABLE_SCHEMA var_string(256) charset 255 not_null binary no_default_value
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# VIEW_DEFINITION blob(4294967295,31) charset 255 binary
+# CHECK_OPTION string(32) charset 255 binary enum
+# IS_UPDATABLE string(12) charset 255 binary enum
+# DEFINER var_string(1152) charset 255 binary
+# SECURITY_TYPE var_string(28,31) charset 255 binary
+# CHARACTER_SET_CLIENT var_string(256) charset 255 not_null unique_key no_default_value
+# COLLATION_CONNECTION var_string(256) charset 255 not_null unique_key no_default_value
+  = TABLE_CATALOG | TABLE_SCHEMA | TABLE_NAME | VIEW_DEFINITION | CHECK_OPTION | IS_UPDATABLE | DEFINER | SECURITY_TYPE | CHARACTER_SET_CLIENT | COLLATION_CONNECTION
+  def | test | mv | select `test`.`m`.`id` AS `id`,`test`.`m`.`email` AS `email` from `test`.`m` where (`test`.`m`.`n` > 1) | NONE | YES | root@localhost | DEFINER | utf8mb4 | utf8mb4_0900_ai_ci
+  rows 1
+>>> 7632c4b3 s1 SELECT table_name FROM information_schema.tables WHERE table_schema = 'information_schema' ORDER BY 
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+  = TABLE_NAME
+  ADMINISTRABLE_ROLE_AUTHORIZATIONS
+  APPLICABLE_ROLES
+  CHARACTER_SETS
+  CHECK_CONSTRAINTS
+  COLLATIONS
+  COLLATION_CHARACTER_SET_APPLICABILITY
+  COLUMNS
+  COLUMNS_EXTENSIONS
+  COLUMN_PRIVILEGES
+  COLUMN_STATISTICS
+  ENABLED_ROLES
+  ENGINES
+  EVENTS
+  FILES
+  INNODB_BUFFER_PAGE
+  INNODB_BUFFER_PAGE_LRU
+  INNODB_BUFFER_POOL_STATS
+  INNODB_CACHED_INDEXES
+  INNODB_CMP
+  INNODB_CMPMEM
+  INNODB_CMPMEM_RESET
+  INNODB_CMP_PER_INDEX
+  INNODB_CMP_PER_INDEX_RESET
+  INNODB_CMP_RESET
+  INNODB_COLUMNS
+  INNODB_DATAFILES
+  INNODB_FIELDS
+  INNODB_FOREIGN
+  INNODB_FOREIGN_COLS
+  INNODB_FT_BEING_DELETED
+  INNODB_FT_CONFIG
+  INNODB_FT_DEFAULT_STOPWORD
+  INNODB_FT_DELETED
+  INNODB_FT_INDEX_CACHE
+  INNODB_FT_INDEX_TABLE
+  INNODB_INDEXES
+  INNODB_METRICS
+  INNODB_SESSION_TEMP_TABLESPACES
+  INNODB_TABLES
+  INNODB_TABLESPACES
+  INNODB_TABLESPACES_BRIEF
+  INNODB_TABLESTATS
+  INNODB_TEMP_TABLE_INFO
+  INNODB_TRX
+  INNODB_VIRTUAL
+  KEYWORDS
+  KEY_COLUMN_USAGE
+  OPTIMIZER_TRACE
+  PARAMETERS
+  PARTITIONS
+  PLUGINS
+  PROCESSLIST
+  PROFILING
+  REFERENTIAL_CONSTRAINTS
+  RESOURCE_GROUPS
+  ROLE_COLUMN_GRANTS
+  ROLE_ROUTINE_GRANTS
+  ROLE_TABLE_GRANTS
+  ROUTINES
+  SCHEMATA
+  SCHEMATA_EXTENSIONS
+  SCHEMA_PRIVILEGES
+  STATISTICS
+  ST_GEOMETRY_COLUMNS
+  ST_SPATIAL_REFERENCE_SYSTEMS
+  ST_UNITS_OF_MEASURE
+  TABLES
+  TABLESPACES_EXTENSIONS
+  TABLES_EXTENSIONS
+  TABLE_CONSTRAINTS
+  TABLE_CONSTRAINTS_EXTENSIONS
+  TABLE_PRIVILEGES
+  TRIGGERS
+  USER_ATTRIBUTES
+  USER_PRIVILEGES
+  VIEWS
+  VIEW_ROUTINE_USAGE
+  VIEW_TABLE_USAGE
+  rows 78

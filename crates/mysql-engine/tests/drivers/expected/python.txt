@@ -1,0 +1,32 @@
+wrong password ('OperationalError', 1045, "Access denied for user 'driver'@'localhost' (using password: YES)")
+description (('id', 3, None, 11, 11, 0, False), ('ti', 1, None, 4, 4, 0, True), ('b1', 1, None, 1, 1, 0, True), ('sm', 2, None, 6, 6, 0, True), ('md', 9, None, 9, 9, 0, True), ('bi', 8, None, 20, 20, 0, True), ('bu', 8, None, 20, 20, 0, True), ('de', 246, None, 22, 22, 5, True), ('fl', 4, None, 12, 12, 31, True), ('db', 5, None, 22, 22, 31, True), ('da', 10, None, 10, 10, 0, True), ('dt', 12, None, 26, 26, 6, True), ('ts', 7, None, 19, 19, 0, True), ('tm', 11, None, 14, 14, 3, True), ('yr', 13, None, 4, 4, 0, True), ('ch', 254, None, 20, 20, 0, True), ('vc', 253, None, 200, 200, 0, True), ('tx', 252, None, 262140, 262140, 0, True), ('bn', 254, None, 3, 3, 0, True), ('bl', 252, None, 65535, 65535, 0, True), ('js', 245, None, 4294967295, 4294967295, 0, True), ('en', 254, None, 4, 4, 0, True), ('st', 254, None, 12, 12, 0, True), ('bt', 16, None, 9, 9, 0, True))
+row (1, -128, 1, -32768, 8388607, -9223372036854775808, 18446744073709551615, Decimal('-123456789012345.67890'), 1.5, 0.1, datetime.date(2024, 2, 29), datetime.datetime(2024, 2, 29, 23, 59, 59, 123456), datetime.datetime(2024, 1, 1, 0, 0), datetime.timedelta(days=-1, seconds=41103, microseconds=211000), 2024, 'ab', 'héllo 😀', 'text', b'\x00\xff\x01', b'\x00\x01', '{"k": [1, "é"]}', 'b', 'x,y', b'\x01\x01')
+row (2, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None)
+row (3, 0, 0, 0, 0, 0, 0, Decimal('0.00000'), 0.0, 0.0, datetime.date(1, 1, 1), datetime.datetime(1000, 1, 1, 0, 0), None, datetime.timedelta(0), 0, '', '', '', b'\x00\x00\x00', b'', '[]', 'a', '', b'\x00\x00')
+params ((1, "é😀'\\", None, '00FF'),)
+many (500, 500, 0)
+duplicate ('IntegrityError', 1062, "Duplicate entry '10000' for key 'many.PRIMARY'")
+missing ('ProgrammingError', 1146, "Table 'drivers_python.nope' doesn't exist")
+null ('IntegrityError', 1048, "Column 'id' cannot be null")
+rolled back (0,)
+first ((1,),)
+second ((2, 3),)
+more None
+unbuffered ((1,), [(2,), (3,), (4,)], 996)
+loaded ((1, 'x, y'), (2, None), (3, 'é'))
+infile 'no error'
+selected ('information_schema',)
+connector 'libmysqlclient'
+row (1, -128, 1, -32768, 8388607, -9223372036854775808, 18446744073709551615, Decimal('-123456789012345.67890'), 1.5, 0.1, datetime.date(2024, 2, 29), datetime.datetime(2024, 2, 29, 23, 59, 59, 123456), datetime.datetime(2024, 1, 1, 0, 0), datetime.timedelta(days=-1, seconds=41103, microseconds=211000), 2024, 'ab', 'héllo 😀', 'text', b'\x00\xff\x01', b'\x00\x01', '{"k": [1, "é"]}', 'b', {'x', 'y'}, 257)
+row (2, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None)
+row (3, 0, 0, 0, 0, 0, 0, Decimal('0.00000'), 0.0, 0.0, datetime.date(1, 1, 1), datetime.datetime(1000, 1, 1, 0, 0), None, datetime.timedelta(0), 0, '', '', '', b'\x00\x00\x00', b'', '[]', 'a', set(), 0)
+params [(Decimal('1.5'), 'é', None)]
+duplicate ('IntegrityError', 1062, '23000', "Duplicate entry '' for key 'types.vc'")
+connector 'pure'
+row (1, -128, -9223372036854775808, 18446744073709551615, Decimal('-123456789012345.67890'), 0.1, datetime.date(2024, 2, 29), datetime.datetime(2024, 2, 29, 23, 59, 59, 123456), datetime.timedelta(seconds=45296, microseconds=789000), 'héllo 😀', b'\x00\x01', b'{"k": [1, "\xc3\xa9"]}')
+row (2, None, None, None, None, None, None, None, None, None, None, None)
+row (3, 0, 0, 0, Decimal('0.00000'), 0.0, datetime.date(1, 1, 1), datetime.datetime(1000, 1, 1, 0, 0), datetime.timedelta(0), '', b'', b'[]')
+params [(1.5, 'é', None)]
+duplicate ('IntegrityError', 1062, '23000', "Duplicate entry '' for key 'types.vc'")
+compressed 100000
+wrong password ('ProgrammingError', 1045, '28000', "Access denied for user 'driver'@'localhost' (using password: YES)")

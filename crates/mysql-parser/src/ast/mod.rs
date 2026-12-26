@@ -7,8 +7,9 @@
 //! - **One way to say a thing.** Spellings that mean the same are one node: `<>` and `!=`, `ceil` and
 //!   `ceiling`, `INSERT … SET a = 1` and `INSERT (a) VALUES (1)`, `a->'$.b'` and
 //!   `json_extract(a, '$.b')`, `BOOL` and `TINYINT(1)`. The names are those the server prints.
-//! - **Bounded height.** The parser refuses a tree higher than [`crate::Mode::max_depth`], so a
-//!   recursive walk (and drop) has a bounded stack. What people do write long is flat: `AND` and `OR`
+//! - **Bounded height.** The parser refuses a tree higher than [`crate::Mode::max_depth`] (256), so a
+//!   recursive walk (and drop) has a bounded stack. Bounded isn't small: a walk with large frames
+//!   does as this crate does and grows its stack (`stacker`). What people do write long is flat: `AND` and `OR`
 //!   ([`ExprKind::And`]), set operations ([`SetOperation::rest`]), value lists.
 //! - **String literals are bytes**: a statement carries binary data as it is. Names are UTF-8.
 
@@ -17,6 +18,7 @@ mod ddl;
 mod expr;
 mod program;
 mod query;
+mod walk;
 
 pub use admin::*;
 pub use ddl::*;
@@ -88,6 +90,7 @@ pub enum StatementKind {
     Update(Box<Update>),
     Delete(Box<Delete>),
     LoadData(Box<LoadData>),
+    /// Of nothing, for a text of comments only.
     Do(Vec<Expr>),
     Call { name: ObjectName, args: Vec<Expr> },
     Handler(Box<HandlerStatement>),

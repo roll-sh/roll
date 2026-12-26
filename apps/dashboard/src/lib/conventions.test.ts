@@ -437,7 +437,7 @@ it("server functions live in src/lib, and loaders import them on demand", () => 
  */
 /** Modules the shell and Home use only a part of, that part kept in a file of its own. */
 const SHELL_PARTS_ONLY = [
-  ...["access-api", "accounts-api", "apps-api", "storage-api", "nosql-api", "redis-api", "mcp-gateway-api", "search-api", "code-api", "secrets-api"].map((c) => `lib/${c}.ts`),
+  ...["access-api", "accounts-api", "apps-api", "storage-api", "nosql-api", "redis-api", "sqlite-api", "mysql-api", "serverless-api", "mcp-gateway-api", "search-api", "code-api", "secrets-api"].map((c) => `lib/${c}.ts`),
   "components/workspace/elevation.tsx", // the sidebar's part: elevation-notes.tsx
   "lib/queue.ts", // the merge queue's view logic; who may do what is lib/code-perms.ts
   "lib/orgs-seam.ts", // the public header's account menu loads it when it opens

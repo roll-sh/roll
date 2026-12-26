@@ -138,6 +138,8 @@ export const PAGES: { label: string; href: string; kind?: ResourceKind; agents?:
   { label: "Connect a machine", href: "/dashboard/agents/connect", agents: true, also: "computer agent up" },
   { label: "Shared threads", href: "/dashboard/agents/shares", agents: true, also: "agents shares" },
   { label: "Databases", href: "/dashboard/databases", kind: "postgres" },
+  { label: "SQLite databases", href: "/dashboard/sqlite", kind: "sqlite", also: "every all list deleted bring back" },
+  { label: "MySQL databases", href: "/dashboard/mysql", kind: "mysql", also: "every all list deleted bring back" },
   { label: "All of storage", href: "/dashboard/storage/-/all", kind: "bucket", runs: true, also: "buckets size cost growth public keys" },
   { label: "Storage IAM", href: "/dashboard/storage/-/iam", kind: "bucket", also: "users policies" },
   { label: "Storage roles", href: "/dashboard/storage/-/roles", kind: "bucket", also: "iam sts trust" },
@@ -146,7 +148,7 @@ export const PAGES: { label: string; href: string; kind?: ResourceKind; agents?:
 ];
 
 /** What people call a kind besides its name. */
-const KIND_WORDS: Partial<Record<ResourceKind, string>> = { postgres: "databases sql", redis: "caches valkey databases", nosql: "databases cassandra scylla", search: "elasticsearch opensearch", stream: "streams kafka topics", bucket: "buckets storage s3 files", queue: "rabbitmq", tasks: "crons jobs", repo: "repositories code git", service: "services apps" };
+const KIND_WORDS: Partial<Record<ResourceKind, string>> = { postgres: "databases sql", redis: "caches valkey databases", sqlite: "databases sql libsql", mysql: "databases sql", nosql: "databases cassandra scylla", search: "elasticsearch opensearch", stream: "streams kafka topics", bucket: "buckets storage s3 files", queue: "rabbitmq", tasks: "crons jobs", repo: "repositories code git", service: "services apps" };
 
 const holding = (projects: readonly WorkspaceProject[]) => new Map(projects.flatMap((p) => p.resources.map((r) => [resourceKey(r), p] as const)));
 /** Every one of a kind, by name, what's down before the rest: ⌘K when that kind is chosen. */

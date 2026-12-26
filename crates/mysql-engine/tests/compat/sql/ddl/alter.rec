@@ -1,0 +1,92 @@
+>>> 9227c758 s1 CREATE TABLE t (id INT PRIMARY KEY, a INT, b VARCHAR(10) DEFAULT 'x')
+  ok 0
+>>> 92fafb56 s1 INSERT INTO t VALUES (1, 1, 'one'), (2, 300, 'two')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> cf4c55bd s1 ALTER TABLE t ADD COLUMN c INT NOT NULL DEFAULT 7, ADD d DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDAT
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 9260458f s1 ALTER TABLE t ADD COLUMN c INT
+  error 1060 42S21 Duplicate column name 'c'
+>>> 379fbb9d s1 ALTER TABLE t DROP COLUMN d
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 66dc0da8 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a long(11) charset 63 from test.t
+# b var_string(40) charset 255 from test.t
+# c long(11) charset 63 not_null from test.t
+  = id | a | b | c
+  1 | 1 | one | 7
+  2 | 300 | two | 7
+  rows 2
+>>> e127efda s1 ALTER TABLE t MODIFY a TINYINT
+  error 1264 22003 Out of range value for column 'a' at row 2
+>>> ec55647b s1 ALTER TABLE t MODIFY a BIGINT NOT NULL COMMENT 'it''s'
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> a16426e0 s1 ALTER TABLE t CHANGE b bb VARCHAR(2)
+  error 1265 01000 Data truncated for column 'bb' at row 1
+>>> 43dd363f s1 ALTER TABLE t CHANGE b bb VARCHAR(30) CHARACTER SET latin1
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 34897306 s1 ALTER TABLE t RENAME COLUMN c TO cc, ALTER bb SET DEFAULT 'y', ALTER cc DROP DEFAULT
+  error 1054 42S22 Unknown column 'cc' in 't'
+>>> 5f5425e7 s1 ALTER TABLE t ADD UNIQUE (cc)
+  error 1072 42000 Key column 'cc' doesn't exist in table
+>>> 12e2dd69 s1 ALTER TABLE t ADD UNIQUE u (a), ADD INDEX (bb, cc DESC), ADD KEY f ((a + 1))
+  error 1072 42000 Key column 'cc' doesn't exist in table
+>>> 3bf002ef s1 ALTER TABLE t DROP INDEX nope
+  error 1091 42000 Can't DROP 'nope'; check that column/key exists
+>>> 9aa0275f s1 ALTER TABLE t DROP COLUMN nope
+  error 1091 42000 Can't DROP 'nope'; check that column/key exists
+>>> b871a4eb s1 ALTER TABLE t DROP COLUMN bb
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 40e3d7ab s1 ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (a, id)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 1adc6930 s1 ALTER TABLE t ADD CONSTRAINT pos CHECK (a > 0)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 5ec96f6c s1 INSERT INTO t VALUES (3, 0, 1)
+  error 3819 HY000 Check constraint 'pos' is violated.
+>>> 55362d3f s1 ALTER TABLE t ALTER CHECK pos NOT ENFORCED
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 5fc970ff s1 INSERT INTO t VALUES (3, 0, 1)
+  ok 1
+>>> b09a5972 s1 ALTER TABLE t ADD g INT AS (a * 2) STORED, ADD v INT GENERATED ALWAYS AS (a + id) VIRTUAL, ADD KEY (
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 67dc0f3b s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(20) charset 63 not_null pri_key no_default_value part_key from test.t
+# c long(11) charset 63 not_null from test.t
+# g long(11) charset 63 from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+  = id | a | c | g | v
+  1 | 1 | 7 | 2 | 2
+  2 | 300 | 7 | 600 | 302
+  3 | 0 | 1 | 0 | 3
+  rows 3
+>>> c70b0ed4 s1 INSERT INTO t (id, a, cc, g) VALUES (9, 9, 9, 9)
+  error 1054 42S22 Unknown column 'cc' in 'field list'
+>>> c2f2da3b s1 SHOW CREATE TABLE t
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  t | CREATE TABLE `t` (\n  `id` int NOT NULL,\n  `a` bigint NOT NULL COMMENT 'it''s',\n  `c` int NOT NULL DEFAULT '7',\n  `g` int GENERATED ALWAYS AS ((`a` * 2)) STORED,\n  `v` int GENERATED ALWAYS AS ((`a` + `id`)) VIRTUAL,\n  PRIMARY KEY (`a`,`id`),\n  KEY `v` (`v`),\n  CONSTRAINT `pos` CHECK ((`a` > 0)) /*!80016 NOT ENFORCED */\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b6b2c4ba s1 ALTER TABLE t RENAME TO tt, COMMENT = 'moved', DEFAULT CHARSET latin1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> a20a28fd s1 SHOW CREATE TABLE tt
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  tt | CREATE TABLE `tt` (\n  `id` int NOT NULL,\n  `a` bigint NOT NULL COMMENT 'it''s',\n  `c` int NOT NULL DEFAULT '7',\n  `g` int GENERATED ALWAYS AS ((`a` * 2)) STORED,\n  `v` int GENERATED ALWAYS AS ((`a` + `id`)) VIRTUAL,\n  PRIMARY KEY (`a`,`id`),\n  KEY `v` (`v`),\n  CONSTRAINT `pos` CHECK ((`a` > 0)) /*!80016 NOT ENFORCED */\n) ENGINE=InnoDB DEFAULT CHARSET=latin1 COMMENT='moved'
+  rows 1
+>>> 88e1f473 s1 ALTER TABLE tt CONVERT TO CHARACTER SET utf8mb4
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 72e6b047 s1 ALTER TABLE tt ENGINE = MyISAM
+  error 1478 HY000 Table storage engine 'MyISAM' does not support the create option 'Index on virtual generated column'
+>>> 07173311 s1 ALTER TABLE nope ADD a INT
+  error 1146 42S02 Table 'test.nope' doesn't exist
+>>> ed4e5b28 s1 CREATE TABLE copy LIKE tt
+  ok 0
+>>> e09f1024 s1 SHOW CREATE TABLE copy
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  copy | CREATE TABLE `copy` (\n  `id` int NOT NULL,\n  `a` bigint NOT NULL COMMENT 'it''s',\n  `c` int NOT NULL DEFAULT '7',\n  `g` int GENERATED ALWAYS AS ((`a` * 2)) STORED,\n  `v` int GENERATED ALWAYS AS ((`a` + `id`)) VIRTUAL,\n  PRIMARY KEY (`a`,`id`),\n  KEY `v` (`v`),\n  CONSTRAINT `copy_chk_1` CHECK ((`a` > 0)) /*!80016 NOT ENFORCED */\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='moved'
+  rows 1

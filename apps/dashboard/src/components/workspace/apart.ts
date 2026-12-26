@@ -5,9 +5,9 @@ import { CARD_H, CARD_W, GAP_X, type ResourceView } from "@/lib/workspace-resour
 import type { Card } from "./canvas/cards";
 import type { May } from "./may";
 
-const stores: ReadonlySet<string> = new Set(["postgres", "redis", "nosql"]);
+const stores: ReadonlySet<string> = new Set(["postgres", "redis", "sqlite", "mysql", "nosql"]);
 /** What an app calls the address of a database somebody gave it by hand. */
-const byHand = /DATABASE|POSTGRES|^PG|SQL|REDIS|VALKEY|CASSANDRA|SCYLLA|DYNAMO|MONGO|(^|_)DB(_|$)/;
+const byHand = /DATABASE|POSTGRES|^PG|SQL|REDIS|VALKEY|CASSANDRA|SCYLLA|LIBSQL|DYNAMO|MONGO|(^|_)DB(_|$)/;
 
 /** The app without a database and the database without an app that stand nearest, where they do stand next to each other. */
 function nearest(cards: readonly Card[], edges: readonly (readonly [string, string])[], services: readonly Service[], may: May) {

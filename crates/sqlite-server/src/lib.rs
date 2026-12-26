@@ -100,7 +100,7 @@ impl From<sqlite_worker::Error> for Refused {
             Sql(_) => Self::new(StatusCode::BAD_REQUEST, "sql", e.to_string()),
             Busy(_) | Closed => Self::new(StatusCode::SERVICE_UNAVAILABLE, "busy", e.to_string()),
             Lost(_) => Self::new(StatusCode::INTERNAL_SERVER_ERROR, "connection_lost", e.to_string()),
-            Start(_) | Storage(_) => Self::new(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
+            Start(_) | Storage(_) | Unsure => Self::new(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
         }
     }
 }

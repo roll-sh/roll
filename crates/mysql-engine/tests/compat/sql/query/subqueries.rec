@@ -1,0 +1,201 @@
+>>> 92be3082 s1 CREATE TABLE o (id INT PRIMARY KEY, u INT, t INT)
+  ok 0
+>>> e57b2504 s1 CREATE TABLE u (id INT PRIMARY KEY, n VARCHAR(5))
+  ok 0
+>>> d77317b3 s1 INSERT INTO u VALUES (1, 'a'), (2, 'b'), (3, 'c')
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 3f966c35 s1 INSERT INTO o VALUES (1, 1, 5), (2, 1, 7), (3, 2, 1), (4, NULL, 9)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 0a8346c0 s1 SELECT (SELECT 1), (SELECT n FROM u WHERE id = 9)
+# (SELECT 1) longlong(2) charset 63 not_null binary
+# (SELECT n FROM u WHERE id = 9) var_string(20,31) charset 255
+  = (SELECT 1) | (SELECT n FROM u WHERE id = 9)
+  1 | \N
+  rows 1
+>>> 9c62746c s1 SELECT (SELECT n FROM u)
+# (SELECT n FROM u) var_string(20,31) charset 255
+  = (SELECT n FROM u)
+  error 1242 21000 Subquery returns more than 1 row
+>>> 53d92aa6 s1 SELECT (SELECT 1, 2)
+  error 1241 21000 Operand should contain 1 column(s)
+>>> 7deb52d5 s1 SELECT * FROM u WHERE id IN (SELECT u FROM o)
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.u
+# n var_string(20) charset 255 from test.u
+  = id | n
+  1 | a
+  2 | b
+  rows 2
+>>> 7fcf3cba s1 SELECT * FROM u WHERE id NOT IN (SELECT u FROM o)
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.u
+# n var_string(20) charset 255 from test.u
+  = id | n
+  rows 0
+>>> 60afca6c s1 SELECT * FROM u WHERE id NOT IN (SELECT u FROM o WHERE u IS NOT NULL)
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.u
+# n var_string(20) charset 255 from test.u
+  = id | n
+  3 | c
+  rows 1
+>>> b6bf3a70 s1 SELECT * FROM u WHERE EXISTS (SELECT * FROM o WHERE o.u = u.id AND t > 5)
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.u
+# n var_string(20) charset 255 from test.u
+  = id | n
+  1 | a
+  rows 1
+>>> f8b58356 s1 SELECT * FROM u WHERE NOT EXISTS (SELECT 1 FROM o WHERE o.u = u.id)
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.u
+# n var_string(20) charset 255 from test.u
+  = id | n
+  3 | c
+  rows 1
+>>> 212aa09a s1 SELECT n, (SELECT SUM(t) FROM o WHERE o.u = u.id) AS s FROM u ORDER BY id
+# n var_string(20) charset 255 from test.u
+# s newdecimal(33) charset 63 binary
+  = n | s
+  a | 12
+  b | 1
+  c | \N
+  rows 3
+>>> e73c47bd s1 SELECT * FROM o WHERE t > ALL (SELECT t FROM o WHERE u = 1)
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+# u long(11) charset 63 from test.o
+# t long(11) charset 63 from test.o
+  = id | u | t
+  4 | \N | 9
+  rows 1
+>>> 8c847c6d s1 SELECT * FROM o WHERE t = ANY (SELECT t FROM o WHERE u = 1)
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+# u long(11) charset 63 from test.o
+# t long(11) charset 63 from test.o
+  = id | u | t
+  1 | 1 | 5
+  2 | 1 | 7
+  rows 2
+>>> 9ad5b640 s1 SELECT * FROM o WHERE t > ALL (SELECT t FROM o WHERE u = 77)
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+# u long(11) charset 63 from test.o
+# t long(11) charset 63 from test.o
+  = id | u | t
+  1 | 1 | 5
+  2 | 1 | 7
+  3 | 2 | 1
+  4 | \N | 9
+  rows 4
+>>> 04b5ecda s1 SELECT * FROM (SELECT u, MAX(t) AS m FROM o GROUP BY u) d JOIN u ON u.id = d.u
+# u long(11) charset 63 part_key from test.d (o.u)
+# m long(11) charset 63
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.u
+# n var_string(20) charset 255 from test.u
+  = u | m | id | n
+  1 | 7 | 1 | a
+  2 | 1 | 2 | b
+  rows 2
+>>> d66aee9c s1 SELECT * FROM (SELECT 1)
+  error 1248 42000 Every derived table must have its own alias
+>>> 02052808 s1 SELECT * FROM (SELECT 1 AS a, 2 AS a) d
+  error 1060 42S21 Duplicate column name 'a'
+>>> 8ddc1f26 s1 SELECT * FROM (SELECT 1, 2) d (x, y)
+# x long(2) charset 63 not_null
+# y long(2) charset 63 not_null
+  = x | y
+  1 | 2
+  rows 1
+>>> b0eaeeb7 s1 WITH big AS (SELECT * FROM o WHERE t > 4) SELECT COUNT(*) FROM big b JOIN big c ON b.id = c.id
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  3
+  rows 1
+>>> 696976e0 s1 WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5) SELECT * FROM n
+# i longlong(2) charset 63
+  = i
+  1
+  2
+  3
+  4
+  5
+  rows 5
+>>> e123cd02 s1 WITH RECURSIVE n AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM n) SELECT COUNT(*) FROM n
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  error 3636 HY000 Recursive query aborted after 1001 iterations. Try increasing @@cte_max_recursion_depth to a larger value.
+>>> 57633813 s1 SELECT 1 AS a UNION SELECT 1 UNION SELECT 2
+# a longlong(2) charset 63 not_null
+  = a
+  1
+  2
+  rows 2
+>>> 6c759ef0 s1 SELECT 1 UNION ALL SELECT 'x' UNION ALL SELECT NULL
+# 1 var_string(8) charset 255
+  = 1
+  1
+  \N
+  x
+  rows 3
+>>> 26b58ae3 s1 SELECT 1 UNION SELECT 1, 2
+  error 1222 21000 The used SELECT statements have a different number of columns
+>>> 91dbe2c1 s1 (SELECT id FROM u ORDER BY id DESC LIMIT 1) UNION ALL (SELECT id FROM o ORDER BY id LIMIT 1) ORDER B
+# id long(11) charset 63 not_null
+  = id
+  1
+  3
+  rows 2
+>>> 03ca4a55 s1 SELECT id FROM u INTERSECT SELECT u FROM o
+# id long(11) charset 63
+  = id
+  1
+  2
+  rows 2
+>>> 60f511f1 s1 SELECT id FROM u EXCEPT SELECT u FROM o
+# id long(11) charset 63
+  = id
+  3
+  rows 1
+>>> 480319e8 s1 VALUES ROW(1, 'a'), ROW(2, 'b')
+# column_0 longlong(2) charset 63 not_null binary
+# column_1 var_string(4,31) charset 255 not_null
+  = column_0 | column_1
+  1 | a
+  2 | b
+  rows 2
+>>> 9933a4d8 s1 TABLE u ORDER BY id LIMIT 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.u
+# n var_string(20) charset 255 from test.u
+  = id | n
+  1 | a
+  2 | b
+  rows 2
+>>> 42a25996 s1 INSERT INTO u SELECT id + 10, n FROM u
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 42d6d715 s1 DELETE FROM u WHERE id IN (SELECT id FROM u WHERE id > 10)
+  error 1093 HY000 You can't specify target table 'u' for update in FROM clause
+>>> 295cc763 s1 DELETE FROM u WHERE id IN (SELECT id FROM (SELECT id FROM u WHERE id > 10) x)
+  ok 3
+>>> 4b65dfcc s1 UPDATE u SET n = (SELECT MAX(t) FROM o WHERE o.u = u.id)
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 5492613b s1 SELECT * FROM u ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.u
+# n var_string(20) charset 255 from test.u
+  = id | n
+  1 | 7
+  2 | 1
+  3 | \N
+  rows 3
+>>> 5f8ffefa s1 SELECT * FROM u ORDER BY id LIMIT 1, 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.u
+# n var_string(20) charset 255 from test.u
+  = id | n
+  2 | 1
+  rows 1
+>>> a657c908 s1 SELECT * FROM u ORDER BY id LIMIT 1 OFFSET 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.u
+# n var_string(20) charset 255 from test.u
+  = id | n
+  3 | \N
+  rows 1
+>>> b706729e s1 SELECT * FROM u LIMIT 0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.u
+# n var_string(20) charset 255 from test.u
+  = id | n
+  rows 0
+>>> 719cadbc s1 SELECT * FROM u LIMIT -1
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '-1' at line 1
