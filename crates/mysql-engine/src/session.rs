@@ -13,7 +13,7 @@ use crate::temporary::Temporary;
 use crate::userlocks::UserLocks;
 use crate::vars::Vars;
 use mysql_parser::ast;
-use kv_store::{InUse, Isolation, Savepoint, Tx, TxOptions};
+use kv_store::{InUse, Isolation, Savepoint, Tally, Tx, TxOptions, Used};
 use mysql_types::error::{Level, Warning};
 use mysql_types::{Charset, Collation, Decimal, Env, Error, Kind, Result, Type, Value, Warnings};
 use std::borrow::Cow;
@@ -54,6 +54,7 @@ pub struct Session {
     pub(crate) warnings: Warnings,
     /// The running statement's text, and where it stood in the client's.
     pub(crate) text: (Vec<u8>, u32),
+    tally: Arc<Tally>,
 }
 
 /// The session's transaction: open from its first statement on.
@@ -119,7 +120,7 @@ impl Session {
         let kept = || Kept::new(engine.room.clone());
         Session {
             texts: kept(), rest: kept(), user_vars: UserVars::new(engine.room.clone()), engine, me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(), lost: false,
-            prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, warnings: Warnings::default(), text: Default::default(),
+            prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, warnings: Warnings::default(), text: Default::default(), tally: Arc::default(),
         }
     }
 
@@ -133,6 +134,8 @@ impl Session {
             database: self.database.clone(),
             killer: self.killer.clone(),
             me: self.me.clone(),
+            // What a trigger does, the statement that fired it did.
+            tally: self.tally.clone(),
             counts: self.counts.clone(),
             vars: self.vars.clone(),
             user_vars: UserVars::default(),
@@ -367,6 +370,11 @@ impl Session {
         }
     }
 
+    /// The rows it read and wrote until now: what a statement did is the difference.
+    pub fn used(&self) -> Used {
+        self.tally.used()
+    }
+
     pub fn login(&self) -> &Login {
         &self.login
     }
@@ -528,6 +536,7 @@ impl Session {
         let options = TxOptions {
             isolation: isolation.unwrap_or(level),
             lock_wait: Duration::from_secs(self.vars.number("innodb_lock_wait_timeout")),
+            tally: self.tally.clone(),
         };
         let tx = self.engine.db.begin(options).map_err(from_store)?;
         self.transaction.in_use = Some(tx.in_use().map_err(from_store)?);

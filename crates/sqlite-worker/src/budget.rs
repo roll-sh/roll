@@ -15,11 +15,18 @@ pub struct Who {
     /// Whoever pays for the database. Databases whose owner isn't known are each their own.
     pub owner: Arc<str>,
     pub database: Arc<str>,
+    /// How much of what one owner may have is theirs, in percent: their plan's. It is never less than
+    /// one database may have: what fits a database fits for everybody.
+    pub percent: u8,
 }
 
 impl Who {
     pub fn new(owner: &str, database: &str) -> Self {
-        Who { owner: owner.into(), database: database.into() }
+        Who { owner: owner.into(), database: database.into(), percent: 100 }
+    }
+
+    pub fn with_percent(self, percent: u8) -> Self {
+        Who { percent: percent.min(100), ..self }
     }
 }
 
@@ -90,7 +97,8 @@ impl Budget {
         if over(database, self.share.database) {
             return Err(Full::Database);
         }
-        if over(owner, self.share.owner) {
+        let owners = (self.share.owner as u128 * who.percent as u128 / 100) as usize;
+        if over(owner, owners.max(self.share.database.min(self.share.owner))) {
             return Err(Full::Owner);
         }
         if over(h.node, self.share.node) {
@@ -182,6 +190,13 @@ mod tests {
 
     #[tokio::test]
     async fn nobody_takes_what_others_need() {
+        let small = Budget::new(Share { node: 100, owner: 40, database: 5 });
+        let part = |percent, database: &str| Who::new("o", database).with_percent(percent);
+        let _held = (small.take(&part(25, "a"), 5).unwrap(), small.take(&part(25, "b"), 5).unwrap());
+        assert_eq!(small.take(&part(25, "c"), 1).unwrap_err(), Full::Owner, "a quarter of 40 is taken");
+        assert!(small.take(&part(100, "c"), 5).is_ok());
+        assert!(Budget::new(Share { node: 100, owner: 40, database: 5 }).take(&part(1, "a"), 5).is_ok(), "one database's worth is everybody's");
+
         let b = Budget::new(Share { node: 10, owner: 6, database: 4 });
         let (a1, a2, c) = (Who::new("a", "1"), Who::new("a", "2"), Who::new("c", "3"));
         let mut one = b.take(&a1, 3).unwrap();

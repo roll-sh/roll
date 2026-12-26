@@ -21,9 +21,9 @@ mod usage;
 
 pub use catalog::{Catalog, Database, Page};
 pub use cluster::run_on_owner;
-pub use control::{Control, Engine, Fut, OnBranch, OnPurged, Settings, spawn_housekeeping};
+pub use control::{Control, Engine, Fut, InProject, OnBranch, OnPurged, PaidBy, Payer, Settings, spawn_housekeeping};
 pub use error::{Error, Result};
-pub use usage::{Day, Totals, Usage, Used};
+pub use usage::{Day, Totals, Usage, Used, count};
 
 /// What tells the two products apart here.
 #[derive(Clone, Copy, Debug)]

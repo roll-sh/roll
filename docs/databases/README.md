@@ -114,8 +114,29 @@ runs. Nothing is kept for a database that holds nothing.
 | WebSockets | 50,000 | 10,000 | 5,000 | `sockets` |
 | WebSockets that haven't said who they are | 2,000 | | | `strangers`: 16 KB each |
 
-The owner is what `sqlite_server::Database::owner` and `Db::open_of` say, the same in both; without it each database is its
-own.
+**The owner is who pays**: the account (a person or an org) whose project is the database's home, asked when the
+database is opened (`tenant_control::Control::payer`). So a thousand databases of one account share one part of the
+node. The account's plan gives it a quarter of the owner's column (`free`), half (`pro`) or all of it, and never less
+than one database may have. A database that no account pays for, such as the operator's, is its own owner.
+
+**The first two rows are for a large node; rolld sizes them by its memory** (`rolld/src/databases.rs`, `Room`): both
+products together may hold about a third of it, whatever clients ask.
+
+| Memory of the node | Bytes for clients: node, owner, database | Workers: node, owner | Each cache (pages, blocks, unflushed commits) | roll mysql's sorts |
+| --- | --- | --- | --- | --- |
+| 4 GB (the fleet's `t4g.medium`, `c7g.large`) | 316, 158, 128 MB | 59, 14 | 79 MB | 237 MB |
+| 8 GB | 666, 333, 166 MB | 125, 31 | 166 MB | 500 MB |
+| 16 GB | 1,024, 512, 256 MB | 250, 62 | 256 MB | 1,000 MB |
+
+A worker counts as 8 MB there, what one of a small database takes; it may take up to its `Limits`. If all that is on a
+4 GB node is in use at once, that is 1.3 GB beside the other products': before roll sqlite and roll mysql are turned on
+for the fleet, its nodes should have 8 GB. The disk caches are 2 GB each (`ROLL_SQLITE_CACHE_MB`, `ROLL_MYSQL_CACHE_MB`)
+of a node's 30 GB; `ROLL_MYSQL_SCRATCH_MB` (4 GB) bounds large transactions, the same again sorts and temporary
+results, and half of it cursors.
+
+**Before a token is known**: rolld's own port of roll sqlite takes 64 connections from one network (an IPv4 address, an
+IPv6 /64) that haven't shown one, and waits 30 seconds for a request's headers. The edge has the same wait for headers
+and no such limit by address, for any product's HTTP.
 
 | One of them | Bound |
 | --- | --- |
@@ -142,6 +163,22 @@ the answer may take, that commits for a read-only request, or that doesn't stop.
 process, file or connection, and when the node's memory ends the kernel picks a worker, not rolld.
 An imported SQLite file is looked at by SQLite in such a worker before it's committed (whole up to
 256 MiB, its schema beyond).
+
+### What a node needs
+
+- **Threads.** A worker is one process with 37 threads (one for each connection it may have, and a few), made
+  when it starts, since it can make none later. A node needs `37 × workers` beside rolld's own: 2,200 on the
+  fleet's 4 GB nodes (59 workers), 19,000 with the 512 of a large one. What bounds them is the container's pids
+  limit, its user's `nproc`, and the kernel's `threads-max`, which grows with memory (about 31,000 at 4 GB). The
+  fleet's task (deploy/cloud/aws/roll-cloud.yaml) sets no pids limit, and only `nofile` among its ulimits. A
+  container elsewhere needs the room: Docker's `--pids-limit`, Kubernetes' `podPidsLimit`.
+- **Its user.** The fleet's image runs rolld as `roll` (uid 10001). Workers then stay that user, and it is seccomp
+  that keeps them from files, processes and the network. A rolld that runs as root starts workers that become
+  `nobody`, which takes `CAP_SETUID` and `CAP_SETGID`: as root without them **no worker starts**, and every request
+  that needs SQL answers 503 `unavailable`. Give it a user of its own instead.
+- **Memory.** See the table above; when it ends, the kernel ends a worker first (`oom_score_adj`), not rolld.
+
+This is read from the template, the image and the code. It hasn't been tried on an instance of the fleet.
 
 ### kv-store
 
@@ -234,18 +271,22 @@ day, and don't report it to billing.
 | Rows written | $1.00 per million | the log's uploads, and merging |
 | Rows read | $0.001 per million | CPU, and reads that miss the caches |
 
+- **A row** is a row of a table or an entry of an index that a statement read or wrote, whether or not
+  it was in the answer, and also when it was taken back. Both products count so, and the answers of
+  `query` say it for each statement.
 - **Storage.** A GB of data is more than a GB stored: its history, and layers not merged yet. At twice
   the data, a GB costs roll $0.046 a month, so the price covers it 5 times.
 - **Rows written.** Uploads are shared by the node, at most `1000 / min_gap` = 20 a second, so a node
   that commits without a break pays 20 × 3,600 × 730 × $0.005 / 1,000 = **$263 a month**, whatever
   the traffic. 100 rows a second across all its databases (263 million a month) bring that in.
-- **What loses money** is one database alone on a node that commits one row at a time, slower than the
-  gap: a commit is then an upload of its own, $5.00 per million for $1.00. At most it loses 80% of the
-  $263 above. If that turns out to be common, count a commit as at least 5 rows written.
-- **Waking** a database is 2 writes of its manifest, one upload of the log and about 4 reads:
-  3 × $0.005 / 1,000 + 4 × $0.0004 / 1,000 = $0.0166 per thousand. Not charged. One woken every
-  minute of a month costs $0.73, which is why a free database needs a limit on wakes before it's
-  offered.
+- **What loses money** is a lone commit: one that shares its upload with nobody costs $5.00 per
+  million, for the $1.00 of its one row. Databases that commit together share it, and it's cents. The
+  loss is bounded: a node uploads at most 20 times a second, the $263 above.
+- **Waking** a database with one write is 3 PUTs today, $15 per million (`tenant-log` is to bring that
+  to 1, and a wake that only reads to none). It isn't charged. One woken every minute of a month
+  costs $0.66, which is why a free database needs a limit on wakes before it's offered.
+- **What decides it.** Usage counts `commits` and `wakes` beside rows, by database and day, so that the
+  prices can be set on real numbers: a price for each commit or wake, or rows only.
 - **Rows read.** A core that scans a million rows a second costs about $0.04 an hour, $0.000011 per
   million; the rest is for reads from object storage: at 100 rows a block, a million rows read one
   block at a time is 10,000 GETs, $0.004. That case costs more than its price. Caches and scans in
