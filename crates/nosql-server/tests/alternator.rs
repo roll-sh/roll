@@ -486,6 +486,109 @@ async fn cql_permissions_authorize_operations() {
     root.get_item().table_name("mine").key("p", s("k")).send().await.unwrap();
 }
 
+/// A read-only database answers every operation that reads and refuses every other one, in the
+/// same words as CQL, with logins and without. Expired items still go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_only_database_refuses_every_operation_that_writes() {
+    let (node, addr) = two_databases(None).await;
+    let host = "n2.alternator.test";
+    let c = sdk(addr, "any@n2", "x");
+    create_table(&c, "shop").await;
+    let ttl = TimeToLiveSpecification::builder().enabled(true).attribute_name("exp").build().unwrap();
+    c.update_time_to_live().table_name("shop").time_to_live_specification(ttl).send().await.unwrap();
+    put(&c, "shop", item(&[("p", s("a")), ("c", n("1")), ("g", s("x")), ("l", n("1"))])).await;
+    let exp = now_secs() + 5;
+    put(&c, "shop", item(&[("p", s("soon")), ("c", n("1")), ("exp", n(&exp.to_string()))])).await;
+    assert!(node.node.set_read_only("n2", true));
+    assert!(now_secs() < exp, "read-only before the item expires");
+
+    let arn = "arn:scylla:alternator:alternator_shop:scylla:table/shop";
+    let key = json!({ "p": { "S": "a" }, "c": { "N": "1" } });
+    let other = json!({ "p": { "S": "b" }, "c": { "N": "1" } });
+    // Each of these works on a database that isn't read-only.
+    let writes = [
+        ("PutItem", json!({ "TableName": "shop", "Item": other })),
+        ("UpdateItem", json!({ "TableName": "shop", "Key": key, "UpdateExpression": "SET g = :g", "ExpressionAttributeValues": { ":g": { "S": "y" } } })),
+        ("DeleteItem", json!({ "TableName": "shop", "Key": key })),
+        ("BatchWriteItem", json!({ "RequestItems": { "shop": [{ "PutRequest": { "Item": other } }] } })),
+        ("TagResource", json!({ "ResourceArn": arn, "Tags": [{ "Key": "team", "Value": "other" }] })),
+        ("UntagResource", json!({ "ResourceArn": arn, "TagKeys": ["team"] })),
+        ("UpdateTimeToLive", json!({ "TableName": "shop", "TimeToLiveSpecification": { "AttributeName": "exp", "Enabled": false } })),
+        ("UpdateTable", json!({ "TableName": "shop", "BillingMode": "PAY_PER_REQUEST" })),
+        ("CreateTable", json!({ "TableName": "new", "KeySchema": [{ "AttributeName": "p", "KeyType": "HASH" }], "AttributeDefinitions": [{ "AttributeName": "p", "AttributeType": "S" }], "BillingMode": "PAY_PER_REQUEST" })),
+        ("DeleteTable", json!({ "TableName": "shop" })),
+    ];
+    for (op, body) in &writes {
+        let (st, v) = raw(addr, host, op, body.clone()).await;
+        assert_eq!(st, 400, "{op}: {v}");
+        assert_eq!(v["__type"], "com.amazonaws.dynamodb.v20120810#AccessDeniedException", "{op}");
+        assert_eq!(v["message"], "This database is read-only", "{op}");
+    }
+    let reads = [
+        ("DescribeTable", json!({ "TableName": "shop" })),
+        ("GetItem", json!({ "TableName": "shop", "Key": key })),
+        ("BatchGetItem", json!({ "RequestItems": { "shop": { "Keys": [key] } } })),
+        ("Query", json!({ "TableName": "shop", "KeyConditionExpression": "p = :p", "ExpressionAttributeValues": { ":p": { "S": "a" } } })),
+        ("Scan", json!({ "TableName": "shop" })),
+        ("ListTables", json!({})),
+        ("ListTagsOfResource", json!({ "ResourceArn": arn })),
+        ("DescribeTimeToLive", json!({ "TableName": "shop" })),
+        ("DescribeContinuousBackups", json!({ "TableName": "shop" })),
+        ("DescribeEndpoints", json!({})),
+        ("ListStreams", json!({})),
+    ];
+    let mut answers = HashMap::new();
+    for (op, body) in &reads {
+        let (st, v) = raw(addr, host, op, body.clone()).await;
+        assert_eq!(st, 200, "{op}: {v}");
+        answers.insert(*op, v);
+    }
+    // These three read what the one before them answered.
+    let streams = ["DescribeStream", "GetShardIterator", "GetRecords"];
+    assert!(!stream_records(addr, host, "shop").await.is_empty());
+    // An operation added later has to be put on one side or the other here.
+    let mut tried: Vec<&str> = writes.iter().map(|w| w.0).chain(reads.iter().map(|r| r.0)).chain(streams).collect();
+    let mut all = nosql_alternator::service::OPERATIONS.to_vec();
+    tried.sort_unstable();
+    all.sort_unstable();
+    assert_eq!(tried, all);
+
+    // Nothing changed.
+    assert_eq!(answers["GetItem"]["Item"]["g"]["S"], "x");
+    assert_eq!(answers["Query"]["Count"], 1);
+    assert_eq!(answers["ListTables"]["TableNames"], json!(["shop"]));
+    assert_eq!(answers["DescribeTimeToLive"]["TimeToLiveDescription"]["AttributeName"], "exp");
+    assert!(answers["ListTagsOfResource"]["Tags"].as_array().unwrap().contains(&json!({ "Key": "team", "Value": "db" })));
+    let (_, b) = raw(addr, host, "GetItem", json!({ "TableName": "shop", "Key": other })).await;
+    assert!(b.get("Item").is_none(), "{b}");
+
+    // The expired item goes while the database is read-only.
+    let mut gone = false;
+    for _ in 0..300 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if c.get_item().table_name("shop").key("p", s("soon")).key("c", n("1")).send().await.unwrap().item.is_none() {
+            gone = true;
+            break;
+        }
+    }
+    assert!(gone, "the expired item is deleted");
+
+    // Writable again at once.
+    assert!(node.node.set_read_only("n2", false));
+    put(&c, "shop", item(&[("p", s("b")), ("c", n("1"))])).await;
+
+    // With logins: a superuser reads and doesn't write either.
+    let cql = cql_as(node.addr, "cassandra@n1", "pw1").await;
+    let admin = sdk(addr, "cassandra@n1", &salted_hash(&cql, "cassandra").await);
+    create_table(&admin, "shop").await;
+    put(&admin, "shop", item(&[("p", s("a")), ("c", n("1"))])).await;
+    assert!(node.node.set_read_only("n1", true));
+    let e = admin.put_item().table_name("shop").set_item(Some(item(&[("p", s("b")), ("c", n("1"))]))).send().await.unwrap_err();
+    assert_eq!(e.message(), Some("This database is read-only"));
+    assert!(denied(e));
+    assert_eq!(admin.scan().table_name("shop").send().await.unwrap().count(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prometheus_metrics_and_system_clients() {
     let srv = common::single(Dialect::Scylla).await;

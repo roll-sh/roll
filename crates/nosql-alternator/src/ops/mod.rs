@@ -15,7 +15,7 @@ use crate::backend::PrimaryKey;
 use crate::error::{Error, ErrorKind, Result};
 use crate::json::Json;
 use crate::schema::{KeyAttr, TableSchema};
-use crate::service::{Alternator, Request};
+use crate::service::{Alternator, Request, reads_only};
 use crate::storage::single_member;
 use crate::value::{self, json_assert};
 
@@ -51,6 +51,14 @@ async fn run(alt: &Alternator, req: &Request<'_>) -> Result<Json> {
         && !matches!(req.op, "ListStreams" | "BatchWriteItem" | "BatchGetItem")
     {
         req.stats.table(n);
+    }
+    // roll-specific: a read-only database, refused as a missing permission is, in CQL's words
+    // (`nosql_engine::messages::read_only`).
+    if !reads_only(req.op) && alt.backend.read_only() {
+        return Err(Error::new(
+            ErrorKind::AccessDenied,
+            "This database is read-only",
+        ));
     }
     match req.op {
         "CreateTable" => Box::pin(table::create_table(alt, req)).await,
