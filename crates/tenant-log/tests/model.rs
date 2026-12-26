@@ -251,7 +251,7 @@ impl World {
         // Someone may still be busy with it: then this is a crash of the tenant.
         if let Ok(db) = Rc::try_unwrap(db) {
             match db.tenant.close().await {
-                Ok(()) => self.count("close"),
+                Ok(_) => self.count("close"),
                 Err(e) => expected("close", &e),
             }
         }

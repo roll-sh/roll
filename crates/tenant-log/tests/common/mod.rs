@@ -147,7 +147,7 @@ impl ObjectStore for Bucket {
         self.travel().await;
         let f = *self.faults.lock();
         self.held(location).await;
-        if self.hangs.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
+        if self.hangs.try_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
             std::future::pending::<()>().await;
         }
         let create = matches!(opts.mode, object_store::PutMode::Create) && self.conflicts.load(std::sync::atomic::Ordering::Relaxed);
