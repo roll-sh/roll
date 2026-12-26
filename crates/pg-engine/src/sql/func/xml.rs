@@ -32,7 +32,7 @@ pub fn map_sql_value_to_xml_value(
                 continue;
             }
             out.push_str("<element>");
-            out.push_str(&map_sql_value_to_xml_value(item, &a.elem, true, fmt)?);
+            out.push_str(&map_sql_value_to_xml_value(item, a.elem_as(ty), true, fmt)?);
             out.push_str("</element>");
         }
         return Ok(out);
