@@ -5,6 +5,10 @@ Two serverless databases for people and their agents, on the same fleet as roll'
 - **roll sqlite**: real SQLite (the public-domain library), many small databases, over HTTP.
 - **roll mysql**: an engine of roll's own in Rust that speaks MySQL 8.4's protocol and SQL.
 
+**Neither is released.** A rolld runs one only when `ROLL_PRODUCTS` names it, unlike every other product
+(`Product::UNRELEASED` in `crates/rolld/src/products.rs`), and a node without them binds, makes, asks and
+times nothing for them. What to settle before that changes: [switching-on.md](switching-on.md).
+
 Neither is on roll.sh yet (`ROLL_PRODUCTS` in `deploy/cloud/aws/roll-cloud.yaml` names neither): each
 waits for a security review of its own.
 

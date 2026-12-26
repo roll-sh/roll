@@ -141,3 +141,10 @@ export function isReservedName(name: string) {
  * others then lead to it, so they're owner pages, not the app's. Mirrors `code_control::names::ROLL_OWN`.
  */
 export const ROLL_OWN_NAMES = ["roll", "rollsh", "roll-sh"] as const;
+
+/**
+ * Reserved when owners could have them already (a new owner can't take one). No route of the app's has
+ * them, so they are owners' pages, and the API says whether there is one. A route that takes such a
+ * name leaves this list, and its owner needs another name first.
+ */
+export const TAKEN_LATE_NAMES = ["sqlite", "mysql"] as const;
