@@ -270,7 +270,8 @@ impl Session {
     }
 
     /// Count what the session keeps and nothing else counts: its variables, warnings, savepoints and
-    /// tables' locks, its transaction's changes, and who it is. After every statement a client sends.
+    /// tables' locks, and who it is. After every statement a client sends. (The store counts what a transaction
+    /// changes and locks.)
     pub(crate) fn settle(&mut self) {
         let t = &self.transaction;
         let text = |s: &Option<String>| s.as_ref().map_or(0, String::len);
@@ -279,8 +280,7 @@ impl Session {
         let n = size_of::<Session>() + 2 * login + self.vars.size() + text(&self.database)
             + self.warnings.kept.iter().map(|w| w.message.len() + ENTRY).sum::<usize>()
             + t.savepoints.iter().map(|(n, _)| n.len() + ENTRY).sum::<usize>()
-            + (t.names.len() + self.locked.len()) * 2 * ENTRY + self.temporary.size()
-            + t.tx.as_ref().map_or(0, |tx| tx.memory());
+            + (t.names.len() + self.locked.len()) * 2 * ENTRY + self.temporary.size();
         self.rest.is(n);
     }
 

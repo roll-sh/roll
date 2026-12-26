@@ -1,6 +1,7 @@
 //! What a database costs awake and asleep, and what survives.
 
 mod common;
+use budget::{Budget, Share, Who};
 use common::*;
 use kv_store::*;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -548,6 +549,54 @@ async fn the_node_bounds_what_all_transactions_spill() {
     assert!(store.stats().spilled_bytes < 300 << 10);
     drop((one, two));
     assert_eq!(store.stats().spilled_bytes, 0);
+}
+
+/// What open transactions keep is counted as they do it, their locks too: together they have what their
+/// database may have. One that finds no room loses its statement and goes on.
+#[tokio::test]
+async fn open_transactions_share_their_databases_memory() {
+    const MB: usize = 1 << 20;
+    let dir = tempfile::tempdir().unwrap();
+    for spills in [false, true] {
+        let (_b, store, db) = database(StoreOptions { spill_dir: spills.then(|| dir.path().into()), ..Default::default() }).await;
+        let all = Budget::new(Share { node: 64 * MB, owner: 8 * MB, database: 8 * MB });
+        let of = all.clone();
+        db.counts_in(move || of.nothing(&Who::new("a", "a")));
+        let (mut open, mut refused) = (Vec::new(), 0);
+        for t in 0..8 {
+            let tx = begin(&db);
+            for i in 0..30 {
+                let before = tx.savepoint();
+                match tx.insert(&index(), key(t * 100 + i), noise(i, 100_000), ROW).await {
+                    Ok(_) => {}
+                    Err(Error::NoMemory(_)) => {
+                        refused += 1;
+                        tx.rollback_to(before).unwrap();
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+                assert!(all.held() <= 8 * MB);
+            }
+            open.push(tx);
+        }
+        // 24 MB of changes: without a disk most find no room, with one all do.
+        assert_eq!((refused > 100, refused == 0, store.stats().spilled_bytes > 0), (!spills, spills, spills), "{refused} refused");
+        assert!(all.held() > 0);
+        let last = open.pop().unwrap();
+        last.commit().await.unwrap();
+        for tx in open {
+            tx.rollback().await.unwrap();
+        }
+        assert_eq!(all.held(), 0);
+        // Locks alone.
+        let tx = begin(&db);
+        for i in 0..2000 {
+            tx.get_locked(&index(), &key(10_000 + i), LockMode::Exclusive, OnLocked::Wait).await.unwrap();
+        }
+        assert!((200_000..2 * MB).contains(&all.held()), "{}", all.held());
+        drop(tx);
+        assert_eq!(all.held(), 0);
+    }
 }
 
 /// Storage takes tables slower than transactions come: they wait, and memory stays bounded.

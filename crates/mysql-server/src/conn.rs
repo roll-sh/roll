@@ -270,7 +270,10 @@ impl<E: Engine> Conn<E> {
             Next::Go => End::Closed,
             Next::Close(e) => {
                 self.end_session(Life::None).await;
-                let e = if self.wire.output.take_lost() { Some(moved()) } else { e };
+                // What is wrong the database may have said: that is an answer like any.
+                let ours = !self.wire.output.lost && (e.is_none() || self.wire.output.is_ours());
+                let e = if ours { e } else { self.wire.output.take_lost().then(moved) };
+                self.wire.output.tenure = None;
                 if let Some(e) = e {
                     self.error(&e);
                     self.wire.farewell().await;
@@ -470,6 +473,8 @@ impl<E: Engine> Conn<E> {
                 Stop::Sql(SqlError::new(1105, "HY000", "The database couldn't be opened just now: try again"))
             }
         })?;
+        // From here on it is the database that answers, also that there is no such schema.
+        self.wire.output.tenure = lease.tenure();
         let mut start = Start { connection_id: self.entry.handle.id, user: &self.user, host: &self.host, account: self.account, peer: self.peer, tls: self.tls.as_ref(), attributes: &[], capabilities: self.capabilities, charset: 0, schema: None };
         let mut session = match &self.life {
             Life::Asleep(asleep) => lease.wake(start, asleep.state()).await?,
@@ -483,7 +488,6 @@ impl<E: Engine> Conn<E> {
         self.obey(session.settings());
         self.entry.handle.awake.store(true, Ordering::SeqCst);
         *self.entry.handle.asleep.lock() = None;
-        self.wire.output.tenure = lease.tenure();
         self.life = Life::Awake { session: Box::new(session), lease };
         // Whoever closed it meanwhile found no statement to interrupt, and none is to begin.
         if closed.is_cancelled() { Err(Stop::Close(None)) } else { Ok(()) }
@@ -539,6 +543,9 @@ impl<E: Engine> Conn<E> {
             return Next::Close(None);
         }
         drop(payload);
+        if !matches!(self.life, Life::Awake { .. }) {
+            self.wire.output.tenure = None;
+        }
         self.wire.shrink(false);
         if !asks_nothing {
             self.used = Instant::now();

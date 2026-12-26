@@ -16,7 +16,7 @@ async fn a_wrong_password_is_refused_without_the_database() {
     let s = server(quick(), None).await;
     let denied = |user: &str, using| (1045, format!("#28000Access denied for user '{user}'@'127.0.0.1' (using password: {using})"));
     // A wrong password, a user and a database that don't exist: nobody can tell them apart.
-    for (full, user) in [("app.my-1", "app"), ("nobody.my-1", "nobody"), ("app.other", "app")] {
+    for (full, user) in [("app.my-1", "app"), ("nobody.my-1", "nobody"), ("app.my-other", "app")] {
         let mut c = Client { io: TcpStream::connect(s.addr).await.unwrap(), seq: 0, id: 0, caps: CAPS };
         let (_, nonce) = greeting(&c.recv().await.unwrap());
         c.send(&login(CAPS, full, &scramble("rlmy_wrong", &nonce), None, auth::CACHING_SHA2)).await;

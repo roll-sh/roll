@@ -176,8 +176,7 @@ impl Output {
         if self.gone || self.lost {
             return Err(crate::Gone);
         }
-        if !self.packets.out.is_empty() && self.tenure.as_ref().is_some_and(|t| t.upgrade().is_none_or(|t| !t.holds())) {
-            self.lost = true;
+        if !self.packets.out.is_empty() && !self.is_ours() {
             return Err(crate::Gone);
         }
         let mut data = &self.packets.out[..];
@@ -227,6 +226,12 @@ impl Output {
         self.packets.seq = seq;
         self.frames = frames;
         self.unsent = seq;
+    }
+
+    /// Whether what the database answered may be told.
+    pub fn is_ours(&mut self) -> bool {
+        self.lost |= self.tenure.as_ref().is_some_and(|t| t.upgrade().is_none_or(|t| !t.holds()));
+        !self.lost
     }
 
     /// Whether the database was lost before all of an answer was sent. What is left of it is taken back:
@@ -281,6 +286,8 @@ impl Wire {
                 *b = Vec::new();
             }
         }
+        self.output.beside = 0;
+        let _ = self.output.count();
     }
 
     /// Send one payload and wait for the answer.

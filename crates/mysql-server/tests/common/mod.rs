@@ -370,7 +370,8 @@ impl Session for FakeSession {
     }
 }
 
-/// `app` and `reader` of any database whose id starts with `my-`, and whoever SQL makes there.
+/// `app` and `reader` of any database whose id starts with `my-` (there is no `my-other`), and whoever SQL
+/// makes there.
 pub struct Users {
     pub local: Arc<LocalUsers>,
     pub lookups: AtomicUsize,
@@ -393,7 +394,7 @@ impl Catalog for Users {
     fn lookup<'a>(&'a self, db: &'a str, user: &'a str) -> BoxFuture<'a, anyhow::Result<Known>> {
         self.lookups.fetch_add(1, Ordering::SeqCst);
         let mut known = self.local.known(db, user);
-        if !db.starts_with("my-") || self.gone.lock().iter().any(|g| g == user) {
+        if !db.starts_with("my-") || db == "my-other" || self.gone.lock().iter().any(|g| g == user) {
             known.logins.clear();
         }
         if let Some(p) = self.password.lock().as_deref() {
