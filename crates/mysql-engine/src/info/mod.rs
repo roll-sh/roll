@@ -197,7 +197,7 @@ impl Session {
                     let c = t.column_by_id(p.column);
                     out.push(vec![
                         s("def"), s(&t.schema), s(&t.name), n(!i.is_unique() as u64), s(&t.schema), s(&i.name), n(at as u64 + 1),
-                        opt(c.map(|c| s(&c.name))), s(if p.desc { "D" } else { "A" }), n(t.distinct(i.id, at + 1).unwrap_or(0.0) as u64),
+                        opt(c.map(|c| s(&c.name))), opt((i.kind != IndexKind::FullText).then(|| s(if p.desc { "D" } else { "A" }))), n(t.distinct(i.id, at + 1).unwrap_or(0.0) as u64),
                         opt(p.prefix.map(|p| n(p as u64))), Value::Null, s(if c.is_some_and(|c| c.nullable) { "YES" } else { "" }),
                         s(if i.kind == IndexKind::FullText { "FULLTEXT" } else { "BTREE" }), s(""), s(&i.comment), yes(!i.invisible), Value::Null,
                     ]);
@@ -281,6 +281,7 @@ impl Session {
             ])),
             "COLLATION_CHARACTER_SET_APPLICABILITY" => out.extend(Collation::all().iter().map(|c| vec![s(c.name()), s(c.charset().name())])),
             "ENGINES" => out.push(["InnoDB", "DEFAULT", "Supports transactions, row-level locking, and foreign keys", "YES", "NO", "YES"].map(s).to_vec()),
+            "INNODB_FT_DEFAULT_STOPWORD" => out.extend(crate::fulltext::STOPWORDS.map(|w| vec![s(w)])),
             "PARTITIONS" => {
                 for (_, relations) in self.everything().await? {
                     for r in &relations {

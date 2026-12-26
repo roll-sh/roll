@@ -2,6 +2,7 @@
 
 use super::work::Charge;
 use super::{hashes, key_part};
+use crate::fulltext::{Found, Search};
 use crate::plan::{By, Compare, Expr, ExprKind, Subquery};
 use crate::userlocks::LockCall;
 use mysql_types::{Env, Error, Row, Type, Value, value};
@@ -14,6 +15,8 @@ use std::sync::Arc;
 pub enum Stop {
     /// The answer of this subquery of the block is missing: run it, then evaluate again.
     Needs(usize, Want),
+    /// What this MATCH finds isn't known yet.
+    Search(Arc<Search>),
     /// A lock is to be taken or let go of: its answer is added to [`Scope::locks`].
     Lock(LockCall, Option<String>, f64),
     Failed(Error),
@@ -59,6 +62,7 @@ pub struct Scope<'a> {
     /// What the lock calls of this evaluation answered so far, in order, and how many were met again.
     pub locks: &'a [Value],
     pub locks_met: usize,
+    pub searches: &'a HashMap<usize, Arc<Found>>,
 }
 
 type Out<T = Value> = Result<T, Stop>;
@@ -141,6 +145,17 @@ impl Scope<'_> {
                     values.push(self.eval(a, row)?);
                 }
                 function.0.eval(&values, self.env)?
+            }
+            ExprKind::JsonValue(doc, pick) => {
+                let v = self.eval(doc, row)?;
+                pick.of_value(&v, &doc.ty, self.env)?
+            }
+            ExprKind::Match(key, search) => {
+                let Some(found) = self.searches.get(&(Arc::as_ptr(search) as usize)) else { return Err(Stop::Search(search.clone())) };
+                match self.eval(key, row)? {
+                    Value::Bytes(k) => Value::Real(found.ranks.get(&k[..]).copied().unwrap_or(0.0) as f64),
+                    _ => Value::Null,
+                }
             }
             ExprKind::UserLock(call, args) => {
                 let met = self.locks_met;

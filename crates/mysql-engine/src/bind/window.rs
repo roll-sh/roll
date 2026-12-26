@@ -139,7 +139,7 @@ impl Binder<'_> {
         let args = self.exprs(&a.args)?;
         let func = self.types.collect(a.func, &args, a.separator.as_deref())?;
         let (ty, nullable) = (func.ty.clone(), func.nullable);
-        let made = Aggregate { func: Some(Collect(Arc::new(func))), distinct: false, args, order: vec![], separator: vec![], ty: ty.clone() };
+        let made = Aggregate { func: Some(Collect(Arc::new(func))), grouping: vec![], distinct: false, args, order: vec![], separator: vec![], ty: ty.clone() };
         self.over(WindowKind::Aggregate(made), ty, nullable, over)
     }
 

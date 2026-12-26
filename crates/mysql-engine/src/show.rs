@@ -57,9 +57,6 @@ impl Session {
                 self.filtered(&column_titles(*full), column_rows(&t, *full)?, filter.as_ref(), more, sink).await
             }
             Show::Index { table, filter, .. } => {
-                if filter.is_some() {
-                    return Err(Error::unsupported("SHOW INDEX ... WHERE"));
-                }
                 let mut t = self.table_named(table).await?;
                 // Counted now: it is a look at the first entries of each index.
                 // (A view has none.)
@@ -69,7 +66,7 @@ impl Session {
                 let mut columns: Vec<Column> = [("Table", 64), ("Non_unique", 0), ("Key_name", 64), ("Seq_in_index", 0), ("Column_name", 64), ("Collation", 1), ("Cardinality", 0), ("Sub_part", 0), ("Packed", 1), ("Null", 3), ("Index_type", 11), ("Comment", 8), ("Index_comment", 2048), ("Visible", 3), ("Expression", 1024)]
                     .iter().map(|(n, w)| if *w == 0 { int_column(n) } else { text_column(n, *w) }).collect();
                 nullable(&mut columns, &["Column_name", "Collation", "Cardinality", "Sub_part", "Packed", "Expression"]);
-                self.table(&columns, index_rows(&t), more, sink).await
+                self.filtered(&columns, index_rows(&t), filter.clone().map(ShowFilter::Where).as_ref(), more, sink).await
             }
             Show::CreateTable(name) => {
                 let n = self.full_name(name)?;
@@ -421,6 +418,9 @@ pub fn create_table(t: &Table, next: u64) -> Result<String> {
             _ => format!("KEY {}", quoted(&i.name)),
         };
         let mut l = format!("  {head} ({})", parts.join(","));
+        if i.ngram {
+            l.push_str(" /*!50100 WITH PARSER `ngram` */ ");
+        }
         if i.using_written {
             l.push_str(" USING BTREE");
         }
@@ -540,7 +540,7 @@ fn index_rows(t: &Table) -> Vec<Row> {
                 Value::str(&i.name),
                 Value::UInt(n as u64 + 1),
                 c.map_or(Value::Null, |c| Value::str(&c.name)),
-                Value::str(if p.desc { "D" } else { "A" }),
+                if i.kind == IndexKind::FullText { Value::Null } else { Value::str(if p.desc { "D" } else { "A" }) },
                 Value::UInt(distinct),
                 p.prefix.map_or(Value::Null, |n| Value::UInt(n as u64)),
                 Value::Null,

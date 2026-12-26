@@ -15,6 +15,7 @@ mod window;
 pub mod work;
 
 use crate::api::Killer;
+use crate::fulltext::{Found, Search};
 use crate::plan::{self, By, Limit, Node, Op, Query, SetOp};
 use aggregate::Grouping;
 use dedup::Dedup;
@@ -56,6 +57,8 @@ pub struct Cx<'a> {
     outer: Vec<Row>,
     /// Derived tables outside of every subquery, by address: a CTE named twice runs once.
     results: HashMap<usize, Arc<Kept>>,
+    /// What each MATCH found, by address.
+    searches: HashMap<usize, Arc<Found>>,
     /// Recursive queries at work: what their round before gave.
     working: HashMap<usize, Arc<Kept>>,
 }
@@ -64,7 +67,7 @@ impl<'a> Cx<'a> {
     pub fn new(tx: &'a Tx, env: &'a mut Env, user_vars: &'a mut HashMap<String, (Value, Type)>, killer: &'a Killer, work: &Arc<Work>) -> Cx<'a> {
         Cx {
             tx, env, user_vars, killer, locks: None, lock_reads: false, budget: Budget::new(work.clone()), max_recursion: 1000,
-            outer: Vec::new(), results: HashMap::new(), working: HashMap::new(),
+            outer: Vec::new(), results: HashMap::new(), searches: HashMap::new(), working: HashMap::new(),
         }
     }
 
@@ -155,7 +158,7 @@ impl Block {
         }
         let mut locks = Vec::new();
         loop {
-            let mut scope = Scope { env: &mut *cx.env, user_vars: &mut *cx.user_vars, outer: &cx.outer, answers: &self.answers, subqueries: &self.subqueries, locks: &locks, locks_met: 0 };
+            let mut scope = Scope { env: &mut *cx.env, user_vars: &mut *cx.user_vars, outer: &cx.outer, answers: &self.answers, subqueries: &self.subqueries, locks: &locks, locks_met: 0, searches: &cx.searches };
             let out = match what {
                 Ask::Value(e) => scope.eval(e, row),
                 Ask::All(on) => scope.all(on, row).map(Value::bool),
@@ -167,6 +170,7 @@ impl Block {
                     let Some(all) = &mut cx.locks else { return Err(Error::unsupported("a user lock here")) };
                     locks.push(all.call(call, name, seconds, cx.killer).await?);
                 }
+                Err(Stop::Search(s)) => drop(self.search(cx, &s, row).await?),
                 Err(Stop::Needs(n, want)) => {
                     let query = self.subqueries[n].query.clone();
                     cx.outer.push(row.to_vec());
@@ -176,6 +180,18 @@ impl Block {
                 }
             }
         }
+    }
+
+    /// The rows MATCH finds, looked for once in a statement.
+    async fn search(&mut self, cx: &mut Cx<'_>, s: &Arc<Search>, row: &[Value]) -> Result<Arc<Found>> {
+        // The plan holds the search, so the address stays its own while the statement runs.
+        let at = Arc::as_ptr(s) as usize;
+        if let Some(found) = cx.searches.get(&at) {
+            return Ok(found.clone());
+        }
+        let found = Arc::new(crate::fulltext::find(s, cx, self, row).await?);
+        cx.searches.insert(at, found.clone());
+        Ok(found)
     }
 
     async fn all_hold(&mut self, cx: &mut Cx<'_>, on: &[plan::Expr], row: &[Value]) -> Result<bool> {
@@ -190,7 +206,7 @@ impl Block {
         Ok(out)
     }
 
-    async fn value(&mut self, cx: &mut Cx<'_>, e: &plan::Expr, row: &[Value]) -> Result<Value> {
+    pub async fn value(&mut self, cx: &mut Cx<'_>, e: &plan::Expr, row: &[Value]) -> Result<Value> {
         self.ask(cx, Ask::Value(e), row).await
     }
 }
@@ -278,6 +294,15 @@ impl Cursor {
             Op::Nothing => Ok(State::Done),
             Op::Scan(s) => Ok(State::Scan(Box::new(ScanCursor::open(s.clone(), &self.base, cx, block).await?))),
             Op::Rows { first_slot, rows } => ready(self.placed(*first_slot, rows), None),
+            Op::JsonTable { doc, table } => {
+                let v = block.value(cx, doc, &self.base).await?;
+                let mut charge = cx.charge();
+                let rows = match crate::json::document(&v, &doc.ty, cx.env)? {
+                    Some(j) => table.rows(&j, cx.env, &mut charge)?,
+                    None => vec![],
+                };
+                ready(rows, Some(charge))
+            }
             Op::Derived { slots, query, lateral } => {
                 let key = Arc::as_ptr(query) as usize;
                 let known = if *lateral { None } else { cx.results.get(&key).or_else(|| block.derived.get(&key)).cloned() };

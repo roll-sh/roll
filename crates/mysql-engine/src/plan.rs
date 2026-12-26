@@ -11,6 +11,7 @@
 //! reads nothing of the outer row runs once.
 
 use crate::catalog::Table;
+use crate::fulltext::Search;
 use crate::userlocks::LockCall;
 use mysql_types::compare::Comparator;
 use mysql_types::func::Call;
@@ -76,6 +77,9 @@ pub enum ExprKind {
     /// To this node's type.
     Cast(Box<Expr>),
     Call { function: Function, args: Vec<Expr> },
+    JsonValue(Box<Expr>, Arc<crate::json::Pick>),
+    /// `MATCH … AGAINST …`: the rank of the row whose clustered key the expression is.
+    Match(Box<Expr>, Arc<Search>),
     /// GET_LOCK and its like: the executor waits, not the evaluation.
     UserLock(LockCall, Vec<Expr>),
     /// The one value of [`Query::subqueries`]' nth: NULL without a row, 1242 with two.
@@ -200,6 +204,8 @@ pub enum Op {
     Scan(Arc<Scan>),
     /// A list of rows: VALUES, and tables made in memory (information_schema).
     Rows { first_slot: usize, rows: Arc<Vec<Vec<Value>>> },
+    /// The rows of a document, from the first slot on.
+    JsonTable { doc: Expr, table: Arc<crate::json::JsonTable> },
     /// A derived table, view or CTE, filling `slots`.
     Derived { slots: Range<usize>, query: Arc<Query>, lateral: bool },
     Filter { input: Arc<Node>, on: Vec<Expr> },
@@ -287,6 +293,8 @@ pub struct Scan {
 #[derive(Clone, Debug)]
 pub enum Access {
     Full,
+    /// The rows a FULLTEXT index finds, the best first. They are read by the clustered one.
+    Found(Arc<Search>),
     /// Whole unique keys, one row each at most.
     Points(Vec<Vec<Expr>>),
     /// Ranges in the index's order that don't meet.
@@ -320,6 +328,9 @@ pub enum Wait {
 pub struct Aggregate {
     /// `None` is the group's first value: of a column that is the same in all of it.
     pub func: Option<Collect>,
+    /// GROUPING of these keys, which reads no rows: a bit for each, set where the group stands for all
+    /// of its values.
+    pub grouping: Vec<usize>,
     pub distinct: bool,
     /// Empty for `COUNT(*)`.
     pub args: Vec<Expr>,
@@ -387,7 +398,7 @@ impl Query {
         self.subqueries.iter().any(|s| s.query.reads(table))
     }
 
-    fn reads(&self, table: u32) -> bool {
+    pub fn reads(&self, table: u32) -> bool {
         self.root.reads(table) || self.reads_in_subquery(table)
     }
 }
@@ -396,7 +407,7 @@ impl Node {
     fn reads(&self, table: u32) -> bool {
         match &self.op {
             Op::Scan(s) => s.table.id == table,
-            Op::One | Op::Nothing | Op::Rows { .. } | Op::Derived { .. } | Op::Working { .. } | Op::Recursive { .. } => false,
+            Op::One | Op::Nothing | Op::Rows { .. } | Op::JsonTable { .. } | Op::Derived { .. } | Op::Working { .. } | Op::Recursive { .. } => false,
             Op::Filter { input, .. } | Op::Project { input, .. } | Op::Aggregate { input, .. } | Op::Window { input, .. }
             | Op::Distinct { input, .. } | Op::Sort { input, .. } | Op::Limit { input, .. } => input.reads(table),
             Op::NestedLoop { left, right, .. } | Op::HashJoin { left, right, .. } => left.reads(table) || right.reads(table),
@@ -436,7 +447,7 @@ impl Expr {
         use ExprKind::*;
         match &self.kind {
             Const(_) | Slot(_) | Outer(..) | UserVar(_) | Scalar(_) | Exists(_) => vec![],
-            AssignUserVar(_, e) | Not(e) | IsNull(e) | IsTrue(e) | IsFalse(e) | Cast(e) => vec![e],
+            AssignUserVar(_, e) | Not(e) | IsNull(e) | IsTrue(e) | IsFalse(e) | Cast(e) | JsonValue(e, _) | Match(e, _) => vec![e],
             And(l) | Or(l) | Call { args: l, .. } | UserLock(_, l) => l.iter().collect(),
             Quantified { left, .. } => left.iter().map(|(e, _)| e).collect(),
             Compare(_, a, b, _) => vec![a, b],
@@ -456,7 +467,7 @@ impl Expr {
         f(self);
         match &mut self.kind {
             Const(_) | Slot(_) | Outer(..) | UserVar(_) | Scalar(_) | Exists(_) => {}
-            AssignUserVar(_, e) | Not(e) | IsNull(e) | IsTrue(e) | IsFalse(e) | Cast(e) => e.change(f),
+            AssignUserVar(_, e) | Not(e) | IsNull(e) | IsTrue(e) | IsFalse(e) | Cast(e) | JsonValue(e, _) | Match(e, _) => e.change(f),
             And(l) | Or(l) | Call { args: l, .. } | UserLock(_, l) => l.iter_mut().for_each(|e| e.change(f)),
             Quantified { left, .. } => left.iter_mut().for_each(|(e, _)| e.change(f)),
             Compare(_, a, b, _) => [a, b].into_iter().for_each(|e| e.change(f)),

@@ -35,6 +35,8 @@ pub struct Insert {
     /// The columns given, by place.
     pub columns: Vec<usize>,
     pub source: Source,
+    /// Some of VALUES read the row they are of, whose slots are the table's columns.
+    pub reads_row: bool,
     /// ON DUPLICATE KEY UPDATE. Slots: the row there is, then the row that would have been, then what
     /// the query answers after `columns`: its tables' columns that are read here.
     pub on_duplicate: Vec<(usize, Given)>,
@@ -87,10 +89,14 @@ impl Binder<'_> {
             }
             ast::InsertSource::Values(_) => None,
         };
-        // VALUES may name the row's own columns (they have their defaults then), which we don't do.
+        self.changing = true;
         self.blocks.push(Block { clause: "field list", ..Block::default() });
         let bound = (|| -> Bound<_> {
             let beside: Vec<_> = beside.iter().zip(query.iter().flat_map(|q| &q.columns[columns.len()..]).cloned()).collect();
+            // VALUES may name the row's own columns: those given before are what they were given, the
+            // others have their defaults.
+            self.add_table(&table, table.name.clone(), Some(table.schema.clone()))?;
+            self.block().tables[0].optional = true;
             let source = match &i.source {
                 ast::InsertSource::Query(_) => Source::Query(query.take().unwrap()),
                 ast::InsertSource::Values(rows) => {
@@ -106,8 +112,8 @@ impl Binder<'_> {
                 }
             };
             let mut on_duplicate = Vec::new();
+            self.block().tables[0].optional = false;
             if !i.on_duplicate.is_empty() {
-                self.add_table(&table, table.name.clone(), Some(table.schema.clone()))?;
                 // `VALUES (…) AS new`: the second row by a name of its own.
                 let alias = i.row_alias.as_ref().map_or_else(|| NEW_ROW.to_string(), |a| a.name.name.clone());
                 self.add_table(&table, alias, None)?;
@@ -139,14 +145,22 @@ impl Binder<'_> {
         })();
         let b = self.blocks.pop().unwrap();
         let (source, on_duplicate) = bound?;
-        debug_assert!(b.width == 0 || b.width >= 2 * width);
+        debug_assert!(b.width == width || b.width >= 2 * width);
         self.all_found()?;
-        Ok(Insert { table, columns, source, on_duplicate, subqueries: b.subqueries.into() })
+        if b.subqueries.iter().any(|s| s.query.reads(table.id)) {
+            return Err(reads_target(&table).into());
+        }
+        let reads_row = match &source {
+            Source::Values(rows) => !b.lent.is_empty() || rows.iter().flatten().any(|g| matches!(g, Given::Value(e) if !e.slots().is_empty())),
+            Source::Query(_) => false,
+        };
+        Ok(Insert { table, columns, source, reads_row, on_duplicate, subqueries: b.subqueries.into() })
     }
 
     pub fn update(&mut self, u: &ast::Update) -> Bound<Target> {
-        if u.with.is_some() {
-            return Err(Error::unsupported("WITH before UPDATE").into());
+        self.changing = true;
+        if let Some(w) = &u.with {
+            self.common(w)?;
         }
         let mut set = Vec::with_capacity(u.set.len());
         let (query, tables) = self.target(&u.tables, &u.filter, &u.order_by, &u.limit, |b| {
@@ -166,8 +180,9 @@ impl Binder<'_> {
     }
 
     pub fn delete(&mut self, d: &ast::Delete) -> Bound<Target> {
-        if d.with.is_some() {
-            return Err(Error::unsupported("WITH before DELETE").into());
+        self.changing = true;
+        if let Some(w) = &d.with {
+            self.common(w)?;
         }
         let (query, tables) = self.target(&d.from, &d.filter, &d.order_by, &d.limit, |b| {
             if d.targets.is_empty() {
@@ -193,7 +208,6 @@ impl Binder<'_> {
         &mut self, from: &[ast::TableRef], filter: &Option<ast::Expr>, order: &[ast::OrderItem], limit: &Option<ast::Expr>,
         which: impl FnOnce(&mut Self) -> Bound<Vec<usize>>,
     ) -> Bound<(Query, Vec<Changing>)> {
-        self.changing = true;
         self.blocks.push(Block { clause: "where clause", ..Block::default() });
         let bound = (|| -> Bound<_> {
             let mut f = From::default();
@@ -217,6 +231,7 @@ impl Binder<'_> {
                 None => None,
             };
 
+            self.place_keys(&mut f.items)?;
             let b = self.block();
             let width = b.width;
             let mut tables = Vec::with_capacity(changed.len());
@@ -227,8 +242,9 @@ impl Binder<'_> {
                 let Some(Item::Table { table, key_slot, lock, .. }) = f.items.iter_mut().find(of) else {
                     return Err(Error::new(1288, format!("The target table {} of the UPDATE is not updatable", t.alias)).into());
                 };
-                (*key_slot, *lock) = (Some(width + n), Some(Lock { exclusive: true, wait: Wait::Yes }));
-                tables.push(Changing { table: table.clone(), first_slot: place, key_slot: width + n });
+                let key = *key_slot.get_or_insert(width + n);
+                *lock = Some(Lock { exclusive: true, wait: Wait::Yes });
+                tables.push(Changing { table: table.clone(), first_slot: place, key_slot: key });
             }
             // Rows the change depends on stay as they are until it is stored.
             for i in &mut f.items {
@@ -259,7 +275,7 @@ impl Binder<'_> {
         let column = Output { name: String::new(), ty: Type::new(mysql_types::Kind::Null), nullable: true, source: None };
         let query = Query { plain: None, root, width: b.width, columns: vec![column; b.width], subqueries: b.subqueries.into() };
         if let Some(t) = tables.iter().find(|t| query.reads_in_subquery(t.table.id)) {
-            return Err(Error::new(1093, format!("You can't specify target table '{}' for update in FROM clause", t.table.name)).into());
+            return Err(reads_target(&t.table).into());
         }
         Ok((query, tables))
     }
@@ -346,6 +362,10 @@ fn beside(i: &ast::Insert, table: &catalog::Table) -> Vec<ast::ColumnName> {
 
 fn from(n: &ast::ColumnName) -> (Option<&str>, Option<&str>) {
     (n.schema.as_ref().map(|s| &*s.name), n.table.as_ref().map(|t| &*t.name))
+}
+
+fn reads_target(t: &catalog::Table) -> Error {
+    Error::new(1093, format!("You can't specify target table '{}' for update in FROM clause", t.name))
 }
 
 fn wrong_count(row: usize) -> Error {

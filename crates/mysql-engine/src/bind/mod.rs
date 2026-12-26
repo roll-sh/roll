@@ -9,6 +9,7 @@
 
 pub mod change;
 mod expr;
+mod json;
 mod query;
 pub mod rules;
 mod window;
@@ -130,6 +131,10 @@ struct Block {
     window_names: Vec<(Ident, ast::WindowSpec)>,
     /// The select list, for names in GROUP BY, HAVING and ORDER BY: alias, and what it stands for.
     aliases: Vec<(String, ast::Expr)>,
+    /// Tables whose rows a MATCH ranks, by first slot: where the row's clustered key goes. And what
+    /// was searched for so far: the same MATCH twice is one search.
+    row_keys: BTreeMap<usize, usize>,
+    searches: Vec<Arc<crate::fulltext::Search>>,
     /// Blocks further out that something in this one reads.
     reads: BTreeSet<usize>,
 }
@@ -275,7 +280,7 @@ impl Block {
             return Err(self.not_grouped(&input, name));
         }
         let (ty, nullable, strength) = (input.ty.clone(), input.nullable || self.keys.is_empty(), input.strength);
-        let first = Aggregate { func: None, distinct: false, args: vec![input], order: vec![], separator: vec![], ty: ty.clone() };
+        let first = Aggregate { func: None, grouping: vec![], distinct: false, args: vec![input], order: vec![], separator: vec![], ty: ty.clone() };
         Ok(Expr { kind: ExprKind::Slot(self.keys.len() + self.aggregate(first)), ty, nullable, strength })
     }
 

@@ -794,13 +794,17 @@ fn constant(e: &ast::Expr, params: &Params) -> Result<u64> {
 }
 
 /// Run a query and give the client its rows. FOUND_ROWS() of it: those sent, or all there are.
-/// The columns are sent with the first rows: a query that fails before it has any answers only its error.
 async fn send_rows(cx: &mut Cx<'_>, plan: &Query, columns: &[Column], results: Option<Charset>, window: Window, sink: &mut dyn Sink) -> Result<u64> {
     let mut run = Run::new(plan);
     let (mut met, mut sent) = (0, 0);
     let mut begun = false;
     while sent < window.limit || window.count_all {
-        let Some(mut rows) = run.next(cx).await? else { break };
+        let next = run.next(cx).await;
+        // One that fails as it goes has said its columns, one that may not wait for a lock hasn't.
+        if matches!(&next, Err(e) if e.code != 3572) && !std::mem::replace(&mut begun, true) {
+            sink.columns(columns).await?;
+        }
+        let Some(mut rows) = next? else { break };
         let over = window.skip.saturating_sub(met).min(rows.len() as u64);
         met += rows.len() as u64;
         rows.drain(..over as usize);
@@ -813,8 +817,8 @@ async fn send_rows(cx: &mut Cx<'_>, plan: &Query, columns: &[Column], results: O
             sink.columns(columns).await?;
         }
         for r in &mut rows {
-            for (v, (c, o)) in r.iter_mut().zip(columns.iter().zip(&plan.columns)) {
-                shown(v, &o.ty, c, results, cx.env);
+            for (v, o) in r.iter_mut().zip(&plan.columns) {
+                shown(v, &o.ty, results, cx.env);
             }
         }
         cx.killer.guard(std::pin::pin!(sink.rows(&rows))).await??;
@@ -905,7 +909,7 @@ fn kept_type(v: Value, ty: Type, env: &Env) -> (Value, Type) {
 }
 
 /// A value as the client gets it.
-fn shown(v: &mut Value, ty: &Type, c: &Column, results: Option<Charset>, env: &Env) {
+fn shown(v: &mut Value, ty: &Type, results: Option<Charset>, env: &Env) {
     match v {
         Value::Timestamp(t) => *v = Value::DateTime(value::timestamp_local(*t, &env.zone)),
         Value::Bytes(b) if ty.is_string() && !ty.is_binary() => {

@@ -34,23 +34,29 @@ impl Binder<'_> {
 
     fn with(&mut self, q: &ast::Query) -> Bound<(Query, BTreeSet<usize>)> {
         if let Some(w) = &q.with {
-            for t in &w.tables {
-                if w.tables.iter().filter(|o| same_name(&o.name.name, &t.name.name)).count() > 1 {
-                    return Err(Error::new(1066, format!("Not unique table/alias: '{}'", t.name.name)).into());
-                }
-                let query = match w.recursive.then(|| self.recursive(t)).transpose()?.flatten() {
-                    Some(found) => found,
-                    None => self.nested(&t.query)?,
-                };
-                // It is bound out here and run in there, where the rows around it are others.
-                if !query.1.is_empty() {
-                    return Err(Error::unsupported("a common table expression that reads an outer query").into());
-                }
-                let query = renamed(query.0, &t.columns)?;
-                self.ctes.push(Cte { name: t.name.name.clone(), what: CteIs::Query(Arc::new(query)) });
-            }
+            self.common(w)?;
         }
         self.body(&q.body, &q.order_by, q.limit.as_ref(), &q.locking)
+    }
+
+    /// WITH's tables, in sight until `ctes` is cut to what it was.
+    pub(super) fn common(&mut self, w: &ast::With) -> Bound<()> {
+        for t in &w.tables {
+            if w.tables.iter().filter(|o| same_name(&o.name.name, &t.name.name)).count() > 1 {
+                return Err(Error::new(1066, format!("Not unique table/alias: '{}'", t.name.name)).into());
+            }
+            let query = match w.recursive.then(|| self.recursive(t)).transpose()?.flatten() {
+                Some(found) => found,
+                None => self.nested(&t.query)?,
+            };
+            // It is bound out here and run in there, where the rows around it are others.
+            if !query.1.is_empty() {
+                return Err(Error::unsupported("a common table expression that reads an outer query").into());
+            }
+            let query = renamed(query.0, &t.columns)?;
+            self.ctes.push(Cte { name: t.name.name.clone(), what: CteIs::Query(Arc::new(query)) });
+        }
+        Ok(())
     }
 
     fn body(&mut self, body: &QueryBody, order: &[ast::OrderItem], limit: Option<&ast::Limit>, locking: &[ast::Locking]) -> Bound<(Query, BTreeSet<usize>)> {
@@ -263,7 +269,7 @@ impl Binder<'_> {
             if at >= width && s.options.distinct && self.settings.only_full_group_by {
                 let b = self.block();
                 // Over groups a slot is a key's, or an aggregate's.
-                let named = exprs[at].slots().next().and_then(|s| if groups { b.keys.get(s)?.slots().next() } else { Some(s) });
+                let named = exprs[at].slots().first().and_then(|s| if groups { b.keys.get(*s)?.slots().first().copied() } else { Some(*s) });
                 let named = named.map_or(String::new(), |s| format!("'{}' ", b.name_of(s)));
                 return Err(Error::new(3065, format!("Expression #{} of ORDER BY clause is not in SELECT list, references column {named}which is not in SELECT list; this is incompatible with DISTINCT", n + 1)).into());
             }
@@ -272,6 +278,7 @@ impl Binder<'_> {
         }
         let limit = limit.map(|l| self.limit(l)).transpose()?;
 
+        self.place_keys(&mut from.items)?;
         let b = self.blocks.last_mut().unwrap();
         from.width = b.width;
         from.limited = limit.is_some();
@@ -403,7 +410,7 @@ impl Binder<'_> {
         Ok(e.clone())
     }
 
-    fn source(&self, name: &ast::ColumnName) -> Option<Source> {
+    pub(super) fn source(&self, name: &ast::ColumnName) -> Option<Source> {
         let b = self.blocks.last()?;
         let (t, c) = find(b, name, "").ok()??;
         let s = b.tables[t].columns[c].source.clone()?;
@@ -418,6 +425,18 @@ impl Binder<'_> {
             }
         };
         Ok(Limit { offset: l.offset.as_ref().map(&mut one).transpose()?, count: one(&l.count)? })
+    }
+
+    /// The scans that give the clustered keys MATCH needs.
+    pub(super) fn place_keys(&mut self, items: &mut [Item]) -> Bound<()> {
+        for (first, key) in &self.block().row_keys {
+            let its = items.iter_mut().find_map(|i| match i {
+                Item::Table { first_slot, key_slot, .. } if first_slot == first => Some(key_slot),
+                _ => None,
+            });
+            *its.ok_or_else(|| Error::new(1214, "The used table type doesn't support FULLTEXT indexes"))? = Some(*key);
+        }
+        Ok(())
     }
 
     fn lock_items(&mut self, locking: &[ast::Locking], items: &mut [Item]) -> Bound<()> {
@@ -456,15 +475,9 @@ impl Binder<'_> {
             TableRefKind::Table(n) => self.named(n, items),
             TableRefKind::Derived { lateral, query, alias, columns } => {
                 let (q, reads) = self.derived(*lateral, |s| s.nested(query))?;
-                let q = renamed(q, columns)?;
-                let columns = q.columns.iter().map(Column::of).collect();
-                let slots = self.add(None, alias.name.clone(), columns)?;
-                let lateral = reads.contains(&(self.blocks.len() - 1));
-                let me = self.blocks.len() - 1;
-                self.block().reads.extend(reads.into_iter().filter(|r| *r != me));
-                Ok(self.item(items, Item::Derived { slots, query: Arc::new(q), lateral }))
+                self.derived_item(renamed(q, columns)?, reads, alias.name.clone(), items)
             }
-            TableRefKind::JsonTable(_) => Err(Error::unsupported("JSON_TABLE").into()),
+            TableRefKind::JsonTable(j) => self.json_table(j, items),
             TableRefKind::List(list) => {
                 let mut out: Option<(Tree, Vec<_>)> = None;
                 for t in list {
@@ -543,6 +556,16 @@ impl Binder<'_> {
                 Ok((Tree::Join { left: Box::new(left), right: Box::new(right), kind, on }, star))
             }
         }
+    }
+
+    /// A query as a table of the block, and which blocks it reads.
+    pub(super) fn derived_item(&mut self, q: Query, reads: BTreeSet<usize>, alias: String, items: &mut Vec<Item>) -> Bound<(Tree, Vec<(usize, usize)>)> {
+        let columns = q.columns.iter().map(Column::of).collect();
+        let slots = self.add(None, alias, columns)?;
+        let me = self.blocks.len() - 1;
+        let lateral = reads.contains(&me);
+        self.block().reads.extend(reads.into_iter().filter(|r| *r != me));
+        Ok(self.item(items, Item::Derived { slots, query: Arc::new(q), lateral }))
     }
 
     /// The table and the name of a side's column.
@@ -695,7 +718,7 @@ impl Binder<'_> {
     }
 
     /// Bind a derived table: it sees the block's tables only when it is LATERAL.
-    fn derived<T>(&mut self, lateral: bool, f: impl FnOnce(&mut Self) -> Bound<T>) -> Bound<T> {
+    pub(super) fn derived<T>(&mut self, lateral: bool, f: impl FnOnce(&mut Self) -> Bound<T>) -> Bound<T> {
         let hidden = if lateral { vec![] } else { self.hide(0..self.blocks.last().unwrap().tables.len()) };
         let b = self.block();
         let phase = std::mem::replace(&mut b.phase, Phase::Input);
@@ -740,7 +763,7 @@ impl Binder<'_> {
     }
 
     /// A new table of the block, and its slots.
-    fn add(&mut self, schema: Option<String>, alias: String, columns: Vec<Column>) -> Bound<Range<usize>> {
+    pub(super) fn add(&mut self, schema: Option<String>, alias: String, columns: Vec<Column>) -> Bound<Range<usize>> {
         let b = self.block();
         if b.tables.iter().any(|t| t.alias == alias && (t.schema == schema || t.schema.is_none() || schema.is_none())) {
             return Err(Error::new(1066, format!("Not unique table/alias: '{alias}'")).into());
@@ -830,7 +853,7 @@ fn invalid_view(n: &Name) -> String {
 }
 
 /// `t (a, b)`: other names for a query's columns.
-fn renamed(mut q: Query, names: &[Ident]) -> Result<Query, Error> {
+pub(super) fn renamed(mut q: Query, names: &[Ident]) -> Result<Query, Error> {
     if !names.is_empty() {
         if names.len() != q.columns.len() {
             return Err(Error::new(1353, "In definition of view, derived table or common table expression, SELECT list and column names list have different column counts"));

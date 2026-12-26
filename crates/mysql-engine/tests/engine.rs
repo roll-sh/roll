@@ -393,3 +393,76 @@ async fn every_plan_gives_the_same_rows() {
         assert_eq!(c.run(&q("t")).await, c.run(&q("p")).await, "{by}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn foreign_keys_follow_renamed_tables() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE a (id INT PRIMARY KEY, up INT, FOREIGN KEY (up) REFERENCES a (id)); CREATE TABLE b (id INT PRIMARY KEY); CREATE TABLE c (id INT PRIMARY KEY, a INT, b INT, FOREIGN KEY (a) REFERENCES a (id) ON DELETE CASCADE, FOREIGN KEY (b) REFERENCES b (id)); INSERT INTO a VALUES (1, NULL), (2, 1); INSERT INTO b VALUES (7); INSERT INTO c VALUES (1, 2, 7)").await;
+    // The two parents change places, through a third name.
+    c.run("RENAME TABLE a TO t, b TO a, t TO b").await;
+    let shown = c.run("SHOW CREATE TABLE c").await;
+    assert!(shown.contains("(`a`) REFERENCES `b`") && shown.contains("(`b`) REFERENCES `a`"), "{shown}");
+    assert!(c.run("SHOW CREATE TABLE b").await.contains("CONSTRAINT `b_ibfk_1` FOREIGN KEY (`up`) REFERENCES `b`"));
+    assert!(c.run("INSERT INTO c VALUES (2, 7, 7)").await.contains("1452"));
+    assert!(c.run("DELETE FROM a").await.contains("1451"));
+    c.run("ALTER TABLE b RENAME TO parents").await;
+    c.run("DELETE FROM parents WHERE id = 2").await;
+    assert_eq!(c.run("SELECT COUNT(*) FROM c").await, "0");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_read_common_tables_and_their_own_row() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY AUTO_INCREMENT, a INT DEFAULT 5, b INT, c INT AS (b + 1)); INSERT INTO t (id, a, b) VALUES (1, 2, a * 10), (2, DEFAULT, a + 1), (3, DEFAULT(a) + 1, (SELECT a + 100))").await;
+    assert_eq!(c.run("SELECT id, a, b FROM t ORDER BY id").await, "1|2|20\n2|5|6\n3|6|106");
+    c.run("WITH x AS (SELECT MAX(a) AS m FROM t) UPDATE t, x SET b = m WHERE id = 1").await;
+    c.run("WITH RECURSIVE n AS (SELECT 2 AS i UNION ALL SELECT i + 1 FROM n WHERE i < 9) DELETE FROM t WHERE id IN (SELECT i FROM n WHERE i <> 3)").await;
+    assert_eq!(c.run("SELECT id, a, b FROM t ORDER BY id").await, "1|2|6\n3|6|106");
+    // A table's own rows, read into a table of their own first.
+    c.run("DELETE FROM t WHERE id IN (SELECT id FROM (SELECT id FROM t WHERE a > 5) x)").await;
+    assert_eq!(c.run("SELECT id FROM t").await, "1");
+}
+
+/// What 8.4.13 answers, but for rows of a transaction's own: those it finds only once they're committed.
+#[tokio::test(flavor = "multi_thread")]
+async fn words_are_found_and_ranked_as_the_real_server_does() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE f (id INT AUTO_INCREMENT PRIMARY KEY, t VARCHAR(200), b TEXT, k INT, FULLTEXT KEY ft (t, b), FULLTEXT (b))").await;
+    c.run("INSERT INTO f (t, b, k) VALUES ('MySQL Tutorial', 'DBMS stands for DataBase ...', 1), ('How To Use MySQL Well', 'After you went through a ...', 2), ('Optimizing MySQL', 'In this tutorial we show ...', 3), ('1001 MySQL Tricks', '1. Never run mysqld as root. 2. ...', 4), ('MySQL vs. YourSQL', 'In the following database comparison ...', 5), ('MySQL Security', 'When configured properly, MySQL ... mysql', 6), (NULL, 'Rock''n''roll o''neil ''quoted'' foo''''bar under_score café naïve x-ray wi-fi', 7), ('quick brown fox', 'the quick brown fox jumps over the lazy dog', 8)").await;
+    let boolean = " IN BOOLEAN MODE";
+    for (query, mode, found) in [
+        ("database", "", "1|0.3624762296676636 5|0.3624762296676636"),
+        ("mysql tutorial", "", "1|0.3780859112739563 3|0.3780859112739563 6|0.046829063445329666 2|0.015609688125550747 4|0.015609688125550747 5|0.015609688125550747"),
+        ("the", "", ""),
+        ("cafe", "", "7|0.8155715465545654"),
+        ("neil foobar", "", "7|0.8155715465545654"),
+        ("database", " WITH QUERY EXPANSION", "5|2.824800491333008 1|2.3717055320739746 3|0.3780859112739563 6|0.046829063445329666 2|0.015609688125550747 4|0.015609688125550747"),
+        ("+mysql -yoursql -tutorial", boolean, "6|0.046829063445329666 2|0.015609688125550747 4|0.015609688125550747"),
+        ("+mysql +tutorial", boolean, "1|0.3780859112739563 3|0.3780859112739563"),
+        ("+mysql +(>tutorial <security)", boolean, "1|1.378085970878601 3|1.378085970878601 6|-0.1375994086265564"),
+        ("<tutorial dog", boolean, "8|0.8155715465545654 1|-0.6375237703323364 3|-0.6375237703323364"),
+        ("my*", boolean, "6|0.010089198127388954 1|0.0033630658872425556 2|0.0033630658872425556 3|0.0033630658872425556 4|0.0033630658872425556 5|0.0033630658872425556"),
+        ("\"quick brown\"", boolean, "8|3.2622861862182617"),
+        ("\"over the lazy\" ~dog", boolean, "8|1.6311430931091309"),
+        ("\"brown quick\" \"over a lazy\" \"quick lazy\" @6 +the", boolean, ""),
+        ("\"quick lazy\" @8", boolean, "8|2.4467146396636963"),
+    ] {
+        let of = format!("MATCH (t, b) AGAINST ('{query}'{mode})");
+        assert_eq!(c.run(&format!("SELECT id, {of} FROM f WHERE {of}")).await, found.replace(' ', "\n"), "{query}");
+        // By a row's words and not by the index.
+        assert_eq!(c.run(&format!("SELECT id, {of} AS r FROM f WHERE {of} OR id < 0 ORDER BY r DESC, id")).await, found.replace(' ', "\n"), "{query}");
+    }
+    assert!(c.run("SELECT id FROM f WHERE MATCH (t) AGAINST ('mysql')").await.starts_with("1191"));
+    assert_eq!(c.run("SELECT x.id, y.id FROM f x LEFT JOIN f y ON y.id = x.id + 1 AND MATCH (y.t, y.b) AGAINST ('fox') WHERE MATCH (x.b) AGAINST ('mysqld ray') ORDER BY x.id").await, "4|NULL\n7|8");
+    c.run("BEGIN; UPDATE f SET t = 'zebra' WHERE MATCH (t, b) AGAINST ('fox'); DELETE FROM f WHERE id = 3; INSERT INTO f (t) VALUES ('zebra crossing')").await;
+    let zebras = "SELECT id FROM f WHERE MATCH (t, b) AGAINST ('zebra tutorial') ORDER BY id";
+    assert_eq!(c.run(zebras).await, "1\n8\n9");
+    c.run("ROLLBACK").await;
+    assert_eq!(c.run(zebras).await, "1\n3");
+    // Made for rows that are there; two characters at a time.
+    c.run("ALTER TABLE f ADD FULLTEXT INDEX n (t) WITH PARSER ngram").await;
+    assert_eq!(c.run("SELECT id FROM f WHERE MATCH (t) AGAINST ('yourSQL' IN BOOLEAN MODE)").await, "5");
+}

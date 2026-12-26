@@ -39,7 +39,7 @@ impl Session {
     pub(crate) async fn add_temporary(&mut self, name: Name, mut t: Table) -> Result<Arc<Table>> {
         let engine = self.engine.clone();
         engine.catalog.sweep_temporary().await?;
-        let mut change = engine.catalog.change()?;
+        let change = engine.catalog.change()?;
         t.id = change.new_table_id().await?;
         change.mark_temporary(t.id, true).await?;
         change.commit().await?;
@@ -90,7 +90,7 @@ impl crate::catalog::store::Catalog {
         if left.is_empty() {
             return Ok(());
         }
-        let mut change = self.change()?;
+        let change = self.change()?;
         for id in left {
             change.tx.drop_range(&kv_store::Span::prefix(crate::catalog::keys::table(id))).map_err(from_store)?;
             change.mark_temporary(id, false).await?;

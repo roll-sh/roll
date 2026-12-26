@@ -14,7 +14,7 @@ use crate::catalog::{Index, IndexKind, IndexPart, Table, keys};
 use bytes::Bytes;
 use kv_store::Span;
 use mysql_types::codec::{self, KeyPart};
-use mysql_types::{Error, Result, Row, Type, Value};
+use mysql_types::{Error, Result, Type, Value};
 use std::sync::Arc;
 
 /// A table with what reading and writing it needs worked out once.
@@ -195,12 +195,12 @@ impl Entries {
     }
 }
 
-fn length(n: usize) -> Result<[u8; 2]> {
+pub(crate) fn length(n: usize) -> Result<[u8; 2]> {
     u16::try_from(n).map(u16::to_be_bytes).map_err(|_| Error::new(1071, "Specified key was too long; max key length is 3072 bytes"))
 }
 
 /// An entry's clustered parts, and what is kept.
-fn split<'a>(key: &'a [u8], value: &'a [u8]) -> Result<(&'a [u8], &'a [u8])> {
+pub(crate) fn split<'a>(key: &'a [u8], value: &'a [u8]) -> Result<(&'a [u8], &'a [u8])> {
     let damaged = || Error::new(1712, "Index entry is corrupted");
     let (head, rest) = value.split_at_checked(3).ok_or_else(damaged)?;
     let n = u16::from_be_bytes([head[1], head[2]]) as usize;
@@ -214,6 +214,7 @@ fn split<'a>(key: &'a [u8], value: &'a [u8]) -> Result<(&'a [u8], &'a [u8])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mysql_types::Row;
     use crate::catalog::{Column, StoredType};
     use mysql_types::{Collation, Kind};
 
@@ -223,7 +224,7 @@ mod tests {
             auto_increment: false, generated: None, invisible: false, comment: String::new(), absent: None,
         };
         let index = |id, kind, parts: &[(u32, bool)]| Index {
-            id, name: format!("i{id}"), kind, invisible: false, comment: String::new(), using_written: false,
+            id, name: format!("i{id}"), kind, invisible: false, comment: String::new(), using_written: false, implicit: false, ngram: false,
             parts: parts.iter().map(|(column, desc)| IndexPart { column: *column, prefix: None, desc: *desc }).collect(),
         };
         let text = Type::varchar(20, Collation::DEFAULT);

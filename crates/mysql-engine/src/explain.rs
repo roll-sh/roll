@@ -105,7 +105,7 @@ impl Lines {
             Op::One => self.push(id, kind, Value::Null, "", vec![Value::Null; 4], None, "No tables used".into()),
             Op::Nothing => self.push(id, kind, Value::Null, "", vec![Value::Null; 4], None, "Impossible WHERE".into()),
             Op::Scan(s) => self.scan(s, n, id, kind, notes),
-            Op::Rows { .. } | Op::Working { .. } => self.push(id, kind, Value::Null, "ALL", vec![Value::Null; 4], Some(n.rows), notes.join("; ")),
+            Op::Rows { .. } | Op::JsonTable { .. } | Op::Working { .. } => self.push(id, kind, Value::Null, "ALL", vec![Value::Null; 4], Some(n.rows), notes.join("; ")),
             Op::Derived { query, .. } => {
                 let of = self.next_id;
                 self.push(id, kind, Value::str(&format!("<derived{of}>")), "ALL", vec![Value::Null; 4], Some(n.rows), notes.join("; "));
@@ -152,6 +152,12 @@ impl Lines {
     fn scan(&mut self, s: &Scan, n: &Node, id: u64, kind: &str, mut notes: Vec<&'static str>) {
         let i = &s.table.indexes[s.index];
         let (access, used) = match &s.access {
+            Access::Found(search) => {
+                let name = Value::str(&s.table.indexes[search.index].name);
+                notes.insert(0, "Using where; Ft_hints: sorted");
+                let key = vec![name.clone(), name, Value::str("0"), Value::str("const")];
+                return self.push(id, kind, Value::str(&s.alias), "fulltext", key, Some(n.rows), notes.join("; "));
+            }
             Access::Full if s.index == 0 => ("ALL", None),
             Access::Full => ("index", Some(i.parts.len())),
             Access::Points(p) if p.len() == 1 => {
@@ -206,6 +212,7 @@ fn tree(n: &Node, depth: usize, out: &mut String) {
         Op::Scan(s) => {
             let i = &s.table.indexes[s.index];
             let how = match &s.access {
+                Access::Found(f) => format!("Full-text index search on {} using {}", s.alias, s.table.indexes[f.index].name),
                 Access::Full if s.index == 0 => format!("Table scan on {}", s.alias),
                 Access::Full => format!("Index scan on {} using {}", s.alias, i.name),
                 Access::Points(_) => format!("Single-row index lookup on {} using {}", s.alias, i.name),
@@ -214,6 +221,7 @@ fn tree(n: &Node, depth: usize, out: &mut String) {
             if s.filter.is_empty() { how } else { format!("{how}, with filter") }
         }
         Op::Rows { .. } => "Rows made for the statement".into(),
+        Op::JsonTable { .. } => "Materialize table function".into(),
         Op::Working { .. } => "Scan new records of the recursive table".into(),
         Op::Derived { .. } => "Materialize".into(),
         Op::Filter { .. } => "Filter".into(),

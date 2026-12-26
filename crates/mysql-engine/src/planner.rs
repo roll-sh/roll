@@ -198,7 +198,10 @@ pub fn merge(f: &mut From, kept: &BTreeSet<usize>) -> BTreeMap<usize, Expr> {
         for item in &plain.from.items {
             let mut item = item.clone();
             match &mut item {
-                Item::Table { first_slot, .. } => *first_slot += shift,
+                Item::Table { first_slot, key_slot, .. } => {
+                    *first_slot += shift;
+                    key_slot.iter_mut().for_each(|k| *k += shift);
+                }
                 Item::Derived { slots, .. } | Item::Working { slots, .. } | Item::Rows { slots, .. } => *slots = slots.start + shift..slots.end + shift,
             }
             f.items.push(item);
@@ -344,7 +347,12 @@ fn item_slots(i: &Item) -> Range<usize> {
 
 fn tree_slots(f: &From, t: &Tree, out: &mut BTreeSet<usize>) {
     match t {
-        Tree::Item(i) => out.extend(item_slots(&f.items[*i])),
+        Tree::Item(i) => {
+            out.extend(item_slots(&f.items[*i]));
+            if let Item::Table { key_slot, .. } = &f.items[*i] {
+                out.extend(key_slot);
+            }
+        }
         Tree::Join { left, right, .. } => {
             tree_slots(f, left, out);
             tree_slots(f, right, out);
@@ -613,6 +621,13 @@ fn item_node(f: &From, i: usize, conditions: Vec<Expr>, known: &BTreeSet<usize>,
                 if best.as_ref().is_none_or(|b| c.cost < b.cost) {
                     best = Some(c);
                 }
+            }
+            // A FULLTEXT index is the way to the rows it finds, whatever else there is.
+            let search = conditions.iter().position(|c| matches!(&c.kind, ExprKind::Match(k, _) if key_slot.is_some_and(|s| k.kind == ExprKind::Slot(s))));
+            if let Some(ExprKind::Match(_, s)) = search.map(|n| &conditions[n].kind) {
+                let answered = vec![search.expect("just found")];
+                let rows = (ask.table_rows() * 0.01).max(1.0);
+                best = Some(Choice { index: 0, access: Access::Found(s.clone()), covering: true, reverse: false, rows: rows * ask.passes(&answered), answered, cost: rows * SEEK });
             }
             let c = best.unwrap_or_else(|| ask.whole());
             let filter = conditions.iter().enumerate().filter(|(n, _)| !c.answered.contains(n)).map(|(_, e)| e.clone()).collect();
@@ -896,7 +911,7 @@ fn gives_order(n: &Node, order: &[(usize, bool)]) -> bool {
     let fixed = match &s.access {
         Access::Full => 0,
         Access::Points(p) if p.len() == 1 => return true,
-        Access::Points(_) => return false,
+        Access::Points(_) | Access::Found(_) => return false,
         // NULLs beside a `<=>` are one value too.
         Access::Ranges(r) if r.len() == 1 => r[0].prefix.len(),
         Access::Ranges(_) => return false,

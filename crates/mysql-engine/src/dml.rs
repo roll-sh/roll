@@ -12,6 +12,7 @@ use crate::bind::rules::Rules;
 use crate::family::{Family, Member, has_parents, name_of, tell_children};
 use crate::rows::Rows;
 use bytes::Bytes;
+use std::collections::BTreeMap;
 use kv_store::{Counter, DuplicateLock, Inserted, LockMode, TableLock};
 use mysql_types::{Collation, Env, Error, Kind, Result, Row, Type, Value, cast, value};
 
@@ -63,11 +64,31 @@ impl Writer<'_> {
             Inserted::Duplicate(_) => return Ok(Err(Duplicate { index: 0, key })),
         }
         for n in 1..self.rows.indexes.len() {
+            if self.is_fulltext(n) {
+                self.change_words(n, BTreeMap::new(), crate::fulltext::entries(self.rows, n, row, &key)?).await?;
+                continue;
+            }
             if let Err(d) = self.insert_entry(n, row, &key, lock(true)).await? {
                 return Ok(Err(d));
             }
         }
         Ok(Ok(()))
+    }
+
+    fn is_fulltext(&self, index: usize) -> bool {
+        self.rows.table.indexes[index].kind == IndexKind::FullText
+    }
+
+    /// The words of a row in a FULLTEXT index. Its own lock is all they need: no other row has them.
+    async fn change_words(&self, index: usize, before: BTreeMap<Vec<u8>, Vec<u8>>, after: BTreeMap<Vec<u8>, Vec<u8>>) -> Result<()> {
+        debug_assert!(self.is_fulltext(index));
+        for k in before.keys().filter(|k| !after.contains_key(*k)) {
+            self.tx.load(k.clone().into(), None).await.map_err(from_store)?;
+        }
+        for (k, v) in after.into_iter().filter(|(k, v)| before.get(k) != Some(v)) {
+            self.tx.load(k.into(), Some(v.into())).await.map_err(from_store)?;
+        }
+        Ok(())
     }
 
     async fn insert_entry(&self, index: usize, row: &[Value], key: &[u8], lock: DuplicateLock) -> Result<Result<(), Duplicate>> {
@@ -91,6 +112,10 @@ impl Writer<'_> {
 
     pub async fn delete(&self, row: &[Value], key: &[u8]) -> Result<()> {
         for n in 1..self.rows.indexes.len() {
+            if self.is_fulltext(n) {
+                self.change_words(n, crate::fulltext::entries(self.rows, n, row, key)?, BTreeMap::new()).await?;
+                continue;
+            }
             let (k, _) = self.rows.entry(n, row, key)?;
             self.tx.delete(k.into()).await.map_err(from_store)?;
         }
@@ -106,6 +131,12 @@ impl Writer<'_> {
             return self.insert(new, new_key, LockMode::Shared).await;
         }
         for n in 1..self.rows.indexes.len() {
+            if self.is_fulltext(n) {
+                if self.rows.indexes[n].parts.iter().any(|(at, _)| old[*at] != new[*at]) {
+                    self.change_words(n, crate::fulltext::entries(self.rows, n, old, key)?, crate::fulltext::entries(self.rows, n, new, key)?).await?;
+                }
+                continue;
+            }
             let (before, after) = (self.rows.entry(n, old, key)?, self.rows.entry(n, new, key)?);
             if before == after {
                 continue;
@@ -257,6 +288,16 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
         match &i.source {
             Source::Query(_) => {
                 values.extend(i.columns.iter().zip(answer).zip(&from_types).map(|((at, v), from)| (*at, v, from)));
+            }
+            Source::Values(rows) if i.reads_row => {
+                let mut so_far: Row = defaults.values.iter().zip(types).map(|(v, ty)| v.clone().unwrap_or_else(|_| zero(ty))).collect();
+                for (at, g) in i.columns.iter().zip(&rows[n]) {
+                    if let Given::Value(e) = g {
+                        let v = expressions.value(cx, e, &so_far).await?;
+                        so_far[*at] = cast::store(&v, &e.ty, &types[*at], &table.columns[*at].name, cx.env)?;
+                        values.push((*at, so_far[*at].clone(), &types[*at]));
+                    }
+                }
             }
             Source::Values(rows) => {
                 for (at, g) in i.columns.iter().zip(&rows[n]) {

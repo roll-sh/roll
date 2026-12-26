@@ -144,6 +144,12 @@ pub struct Index {
     /// `USING BTREE`, when it was written.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub using_written: bool,
+    /// A foreign key made it for itself: it goes when another index serves the key.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub implicit: bool,
+    /// `WITH PARSER ngram`, of a FULLTEXT index.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ngram: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

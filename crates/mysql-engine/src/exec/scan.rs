@@ -38,6 +38,10 @@ impl ScanCursor {
         let mut ranges = Vec::new();
         match &scan.access {
             Access::Full => ranges.push(KeyRange::from(e.span.clone())),
+            Access::Found(search) => {
+                let found = block.search(cx, search, &base).await?;
+                ranges.extend(found.order.iter().map(|k| KeyRange::point(k.to_vec())));
+            }
             Access::Points(points) => {
                 for p in points {
                     let values = block.values(cx, p, &base).await?;
@@ -63,8 +67,10 @@ impl ScanCursor {
             }
         }
         // `IN (1, 1)` and texts that are equal in the collation are one range.
-        ranges.sort_by(|a, b| a.from.cmp(&b.from));
-        ranges.dedup();
+        if !matches!(scan.access, Access::Found(_)) {
+            ranges.sort_by(|a, b| a.from.cmp(&b.from));
+            ranges.dedup();
+        }
         if scan.reverse {
             ranges.reverse();
         }

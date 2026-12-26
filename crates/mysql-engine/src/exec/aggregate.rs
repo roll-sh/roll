@@ -146,10 +146,13 @@ impl Grouping {
                 Ordering::Equal
             });
         }
-        groups.into_iter().enumerate().map(|(n, (_, mut row, collected))| {
+        groups.into_iter().enumerate().map(|(n, (level, mut row, collected))| {
             env.row = n as u64 + 1;
             for (c, a) in collected.into_iter().zip(aggregates) {
-                row.push(c.finish(a, env)?);
+                row.push(match &a.grouping[..] {
+                    [] => c.finish(a, env)?,
+                    keys => Value::Int(keys.iter().fold(0, |bits, k| bits << 1 | (*k >= level) as i64)),
+                });
             }
             Ok(row)
         }).collect()
@@ -163,6 +166,9 @@ impl Collected {
 
     /// `row`: the arguments, then what the aggregate orders by.
     pub fn add(&mut self, a: &Aggregate, mut row: Row, env: &mut Env, charge: &mut Charge) -> Result<()> {
+        if !a.grouping.is_empty() {
+            return Ok(());
+        }
         if self.state.is_none() {
             self.first.get_or_insert_with(|| row.swap_remove(0));
             return Ok(());
