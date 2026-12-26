@@ -76,7 +76,7 @@ function about(v: ResourceView): Pick<Says, "figure" | "line" | "branches" | "fi
     }
     case "sqlite":
     case "mysql":
-      return { figure: [stat("size"), "stored"], line: stat("used") ? "Used " + stat("used") : "Not used yet" };
+      return { figure: [stat("size"), "stored"], line: v.used ? "Used " + agoMs(v.used) : "Not used yet" };
     case "bucket":
       return { figure: [stat("size"), "stored"], line: many(stat("objects"), "object") };
     case "stream":

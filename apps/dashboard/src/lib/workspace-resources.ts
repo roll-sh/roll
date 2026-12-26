@@ -36,7 +36,6 @@ import { tasksServersApi, type TasksServer } from "./tasks-servers";
 import { productName } from "./access-approvals";
 import { groupDigits } from "./digits";
 import { inTime } from "./in-time";
-import { agoMs } from "./time";
 import type { NotMetered, Spend } from "./numbers-api";
 import { bucketLook, bucketsApi, keeps } from "./storage-buckets";
 import { RESOURCE_KINDS, type PlacedResource, type ResourceKind, type SpendDays } from "./workspace-api";
@@ -77,6 +76,8 @@ export interface ResourceView {
   builds?: string;
   /** An app: what it's linked to, as `kind:ref`. */
   uses?: string[];
+  /** A serverless database: when it was last used (unix ms), null for never. */
+  used?: number | null;
   /** What's stored in it, in bytes, while its product says. */
   bytes?: number | null;
   /** How to reach it, secrets masked. */
@@ -217,10 +218,8 @@ function serverless(kind: ServerlessKind, d: ServerlessDb, at: string): Resource
     state: "online",
     stateLabel: "Ready",
     meta: formatBytes(d.size_bytes),
-    stats: [
-      ["size", formatBytes(d.size_bytes)],
-      ["used", d.last_used_ms === null ? "" : agoMs(d.last_used_ms)],
-    ],
+    stats: [["size", formatBytes(d.size_bytes)]],
+    used: d.last_used_ms,
     bytes: d.size_bytes,
     connect: at,
     href: openHref(`${kind}:${d.id}`),
