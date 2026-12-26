@@ -4,11 +4,14 @@
 //! in [`Code::blockers`] that holds a bot's change until a person with write access approves.
 
 use super::BotCaller;
+use crate::change_reads::Reads;
 use crate::db::now;
 use crate::model::{Blocker, Change, ChangeState, RepoRow};
 use crate::review::{ReviewerKind, Verdict};
 use crate::{Caller, Code, Error, RepoPermission, Result};
 use code_sql::{OptionalExtension, params};
+use code_store::ChangesetId;
+use std::collections::HashMap;
 
 /// How far back from a change's head the blocker looks for a bot's changesets.
 const WALK: usize = 500;
@@ -168,7 +171,7 @@ impl Code {
     }
 
     /// The bot that wrote a changeset between `c`'s base and head, first-parent from its head.
-    fn bot_in(&self, r: &RepoRow, c: &Change) -> Option<String> {
+    pub(crate) fn bot_in(&self, r: &RepoRow, c: &Change) -> Option<String> {
         // Most repos hold no changeset a bot wrote: then there's nothing to walk. Every GitHub
         // sync checks each open change's blockers, and the walk reads a changeset a step.
         let any = self.db.sql().query_row("SELECT 1 FROM bot_written WHERE repo_id = ? LIMIT 1", params![r.id], |_| Ok(())).optional();
@@ -192,6 +195,32 @@ impl Code {
         None
     }
 
+    /// [`bot_in`](Self::bot_in) of several changes, by change, with their heads and bases resolved.
+    pub(crate) fn bots_in(&self, r: &RepoRow, changes: &[&Change], revisions: &HashMap<String, Option<ChangesetId>>) -> Result<HashMap<String, String>> {
+        let any = self.db.sql().query_row("SELECT 1 FROM bot_written WHERE repo_id = ? LIMIT 1", params![r.id], |_| Ok(())).optional()?;
+        if changes.is_empty() || any.is_none() {
+            return Ok(HashMap::new());
+        }
+        let at = |rev: &str| revisions.get(rev).copied().flatten();
+        let mut walks = Vec::new();
+        for c in changes {
+            let (mut next, base) = (at(&c.head), at(&c.base));
+            let mut walk = Vec::new();
+            while let Some(id) = next.filter(|id| Some(*id) != base && walk.len() < WALK) {
+                walk.push(crate::cs_id(&id));
+                next = self.store.meta(&r.id, &id)?.and_then(|m| m.cs.parents.first().copied());
+            }
+            walks.push((&c.id, walk));
+        }
+        let all: Vec<String> = walks.iter().flat_map(|(_, w)| w).cloned().collect();
+        let mut wrote: HashMap<String, String> = HashMap::new();
+        for (list, mut args) in crate::change_reads::in_lists(&all) {
+            args.push(r.id.clone());
+            wrote.extend(self.db.sql().query(&format!("SELECT changeset, bot_id FROM bot_written WHERE changeset IN ({list}) AND repo_id = ?"), args, |row| Ok((row.get(0)?, row.get(1)?)))?);
+        }
+        Ok(walks.into_iter().filter_map(|(id, walk)| Some((id.clone(), walk.iter().find_map(|cs| wrote.get(cs))?.clone()))).collect())
+    }
+
     /// `owner_bot_settings.second_person` (§4.3) of the repo's owner, read now: the approver
     /// can't be the one who asked.
     fn second_person(&self, owner_id: &str) -> bool {
@@ -200,11 +229,11 @@ impl Code {
 
     /// `bot_authored` (§4.3): a bot wrote a changeset of `c` since its base, and no person with
     /// write access to `r` now has approved it at its current revision.
-    pub(crate) fn bot_blocker(&self, r: &RepoRow, c: &Change) -> Option<Blocker> {
+    pub(crate) fn bot_blocker(&self, r: &RepoRow, c: &Change, reads: &Reads) -> Option<Blocker> {
         if matches!(c.state, ChangeState::Landed | ChangeState::Closed) {
             return None;
         }
-        let bot_id = self.bot_in(r, c)?;
+        let bot_id = reads.bot_in(self, r, c)?;
         // A person's own bot in an org's repo is "@ana's bot" there (§4.7).
         let handle = super::bot_by_id(self.db.sql(), &bot_id).ok().flatten().map_or_else(
             || "a bot".to_string(),

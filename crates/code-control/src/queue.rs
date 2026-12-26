@@ -17,6 +17,7 @@
 //! restart re-tests whatever was in flight; a batch that was landing when the process died is
 //! recognized as landed if its tip is on the default branch.
 
+use crate::change_reads::Reads;
 use crate::ci::{Job, Stage};
 use crate::db::{EntryRow, now};
 use crate::model::*;
@@ -227,12 +228,12 @@ impl Code {
     /// its reviews and the secrets it adds (from the review config and facts last read;
     /// [`mergeable`](Self::mergeable) reads them first).
     pub fn blockers(&self, r: &RepoRow, c: &Change, settings: &Settings) -> Vec<Blocker> {
-        self.blockers_seen(r, c, settings, &self.unstored_validity(r, c))
+        self.blockers_seen(r, c, settings, &self.unstored_validity(r, c, &Reads::Each), &Reads::Each)
     }
 
     /// [`blockers`](Self::blockers) with the validity answers already read for this request
     /// (a change's view reads them once for its blockers and notices).
-    pub(crate) fn blockers_seen(&self, r: &RepoRow, c: &Change, settings: &Settings, validity: &crate::secret_leaks::Validity) -> Vec<Blocker> {
+    pub(crate) fn blockers_seen(&self, r: &RepoRow, c: &Change, settings: &Settings, validity: &crate::secret_leaks::Validity, reads: &Reads) -> Vec<Blocker> {
         let mut out = Self::base_blockers(r, c, settings);
         // roll couldn't run the queue's checks lately: said on each change waiting for it.
         if r.land_policy == LandPolicy::Queue
@@ -240,10 +241,10 @@ impl Code {
         {
             out.push(Blocker::new("ci", format!("the merge queue is {}", t.said())));
         }
-        out.extend(self.review_blockers(r, c));
-        out.extend(self.bot_blocker(r, c));
-        out.extend(self.leak_blockers(r, c));
-        out.extend(self.unstored_findings(r, c, settings, true, validity));
+        out.extend(self.review_blockers(r, c, reads));
+        out.extend(self.bot_blocker(r, c, reads));
+        out.extend(self.leak_blockers(r, c, reads));
+        out.extend(self.unstored_findings(r, c, settings, true, validity, reads));
         out
     }
 
@@ -443,7 +444,11 @@ impl Code {
     /// A change's queue entry as the API shows it.
     pub(crate) fn queue_info(&self, e: &EntryRow) -> Result<QueueInfo> {
         let position = if e.state.active() { Some(self.db.position(e)?) } else { None };
-        Ok(QueueInfo {
+        Ok(Self::queue_info_at(e, position))
+    }
+
+    pub(crate) fn queue_info_at(e: &EntryRow, position: Option<u64>) -> QueueInfo {
+        QueueInfo {
             id: e.id.clone(),
             position,
             lane: e.lane,
@@ -454,7 +459,7 @@ impl Code {
             enqueued_at: e.enqueued_at,
             enqueued_by: e.enqueued_by.clone(),
             finished_at: e.finished_at,
-        })
+        }
     }
 
     // ── enqueue, dequeue, pause ──

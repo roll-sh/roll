@@ -2314,7 +2314,7 @@ export interface CodeEvents {
 
 // ── client ──
 
-export { ApiError } from "./code-call";
+export { ApiError, INDEXING, isIndexing } from "./code-call";
 
 const enc = encodeURIComponent;
 /** `owner/name` → `/v1/code/repos/owner/name`. */

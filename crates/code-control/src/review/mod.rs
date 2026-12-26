@@ -24,6 +24,7 @@ pub mod preview_note;
 pub mod rules;
 pub mod store;
 
+use crate::change_reads::Reads;
 use crate::model::{Blocker, Change, ChangeState, RepoRow};
 use crate::service::{FileWrite, WriteFiles};
 use crate::{Caller, Code, Error, Result, cs_id, new_id};
@@ -511,7 +512,11 @@ impl Code {
 
     /// The rules that apply: the repo's settings, tightened by `.roll/review.yaml`.
     pub fn effective_rules(&self, repo_id: &str, cfg: &ReviewConfig) -> Result<Rules> {
-        let base = self.repo_review_rules(repo_id)?;
+        self.rules_seen(repo_id, cfg, &Reads::Each)
+    }
+
+    fn rules_seen(&self, repo_id: &str, cfg: &ReviewConfig, reads: &Reads) -> Result<Rules> {
+        let base = reads.rules(self, repo_id)?;
         Ok(match cfg.file.as_ref().and_then(|f| f.rules.as_ref()) {
             Some(p) => p.tighten(&base),
             None => base,
@@ -550,7 +555,11 @@ impl Code {
     /// branch's (its changed paths, its review, and roll secrets' push check). It walks at most
     /// `Config::merge_base_walk` of the branch's own commits ([`MergeBase::TooFar`] past that).
     pub fn merge_base_of(&self, r: &RepoRow, head: &ChangesetId) -> Result<MergeBase> {
-        let Some(main) = self.head(r)? else { return Ok(MergeBase::Unrelated) };
+        self.merge_base_seen(r, head, &Reads::Each)
+    }
+
+    fn merge_base_seen(&self, r: &RepoRow, head: &ChangesetId, reads: &Reads) -> Result<MergeBase> {
+        let Some(main) = reads.main(self, r)? else { return Ok(MergeBase::Unrelated) };
         self.merge_base_with(r, &main, head)
     }
 
@@ -613,7 +622,11 @@ impl Code {
 
     /// The paths and (`full`) whether the edit is comment-only, cached per merge base and head.
     pub(crate) async fn review_facts(&self, r: &RepoRow, head: &ChangesetId) -> Result<Arc<Facts>> {
-        let mb = self.merge_base_of(r, head)?;
+        self.review_facts_seen(r, head, &Reads::Each).await
+    }
+
+    async fn review_facts_seen(&self, r: &RepoRow, head: &ChangesetId, reads: &Reads) -> Result<Arc<Facts>> {
+        let mb = self.merge_base_seen(r, head, reads)?;
         let key = (r.id.clone(), mb, *head);
         if let Some(f) = self.review_facts.get(&key)
             && f.comment_only.is_some()
@@ -656,8 +669,8 @@ impl Code {
 
     /// [`review_facts`](Self::review_facts) without reading files: the cached facts, or just
     /// the paths (comment-only unknown).
-    fn review_facts_sync(&self, r: &RepoRow, head: &ChangesetId) -> Result<Arc<Facts>> {
-        let mb = self.merge_base_of(r, head)?;
+    fn review_facts_sync(&self, r: &RepoRow, head: &ChangesetId, reads: &Reads) -> Result<Arc<Facts>> {
+        let mb = self.merge_base_seen(r, head, reads)?;
         if let Some(f) = self.review_facts.get(&(r.id.clone(), mb, *head)) {
             return Ok(f);
         }
@@ -670,17 +683,16 @@ impl Code {
     /// The paths `head` changes since it left the default branch, as reviews read them (roll
     /// previews' path filters); `None` when they aren't known ([`MergeBase::TooFar`]).
     pub fn change_paths(&self, r: &RepoRow, head: &ChangesetId) -> Result<Option<Vec<String>>> {
-        let f = self.review_facts_sync(r, head)?;
+        let f = self.review_facts_sync(r, head, &Reads::Each)?;
         Ok((!f.unknown).then(|| f.paths.clone()))
     }
 
     // ── status ──
 
-    fn status_with(&self, r: &RepoRow, c: &Change, cfg: &ReviewConfig, facts: &Facts) -> Result<Status> {
-        let rules = self.effective_rules(&r.id, cfg)?;
-        let reviews: Vec<rules::Rec> = self
-            .db
-            .reviews(&c.id)?
+    fn status_with(&self, r: &RepoRow, c: &Change, cfg: &ReviewConfig, facts: &Facts, reads: &Reads) -> Result<Status> {
+        let rules = self.rules_seen(&r.id, cfg, reads)?;
+        let reviews: Vec<rules::Rec> = reads
+            .reviews(self, c)?
             .into_iter()
             .filter(|v| v.decides)
             .map(|v| rules::Rec {
@@ -693,8 +705,8 @@ impl Code {
                 dismissed: v.dismissed,
             })
             .collect();
-        let unresolved = self.db.count_unresolved(&c.id)?;
-        let pending = self.db.pending_reviews(&c.id, &c.head)?;
+        let unresolved = reads.unresolved(self, c)?;
+        let pending = reads.pending(self, c)?;
         let mut s = rules::evaluate(&rules::Input {
             rules: &rules,
             codeowners: &cfg.codeowners,
@@ -717,14 +729,14 @@ impl Code {
     }
 
     /// A change's review status from what's cached (for every [`Change`] view).
-    pub fn review_status_cached(&self, r: &RepoRow, c: &Change) -> Result<Status> {
+    pub(crate) fn review_status_cached(&self, r: &RepoRow, c: &Change, reads: &Reads) -> Result<Status> {
         let cfg = self.review_config_cached(&r.id);
-        let rules = self.effective_rules(&r.id, &cfg)?;
-        let facts = match self.store.resolve(&r.id, &c.head)? {
-            Some(h) if Self::rules_need_facts(&rules, &cfg) => self.review_facts_sync(r, &h)?,
+        let rules = self.rules_seen(&r.id, &cfg, reads)?;
+        let facts = match reads.head(self, r, c)? {
+            Some(h) if Self::rules_need_facts(&rules, &cfg) => self.review_facts_sync(r, &h, reads)?,
             _ => Arc::new(Facts::default()),
         };
-        self.status_with(r, c, &cfg, &facts)
+        self.status_with(r, c, &cfg, &facts, reads)
     }
 
     /// A change's review status, reading what it needs (`GET …/review-status`, and before a
@@ -735,34 +747,41 @@ impl Code {
             Some(h) => self.review_facts(r, &h).await?,
             None => Arc::new(Facts::default()),
         };
-        self.status_with(r, c, &cfg, &facts)
+        self.status_with(r, c, &cfg, &facts, &Reads::Each)
     }
 
     /// Make sure what [`review_status_cached`](Self::review_status_cached) reads is current.
     pub async fn prepare_review(&self, r: &RepoRow, c: &Change) {
+        self.prepare_reviews(r, std::slice::from_ref(c), &Reads::Each).await;
+    }
+
+    pub(crate) async fn prepare_reviews(&self, r: &RepoRow, changes: &[Change], reads: &Reads) {
         let cfg = self.review_config(r).await;
-        if let Ok(rules) = self.effective_rules(&r.id, &cfg)
-            && Self::rules_need_facts(&rules, &cfg)
-            && let Ok(Some(h)) = self.store.resolve(&r.id, &c.head)
-            && let Err(e) = self.review_facts(r, &h).await
-        {
-            tracing::debug!(change = %c.id, error = %e, "reading a change's review facts");
+        if !self.rules_seen(&r.id, &cfg, reads).is_ok_and(|rules| Self::rules_need_facts(&rules, &cfg)) {
+            return;
+        }
+        for c in changes {
+            if let Ok(Some(h)) = reads.head(self, r, c)
+                && let Err(e) = self.review_facts_seen(r, &h, reads).await
+            {
+                tracing::debug!(change = %c.id, error = %e, "reading a change's review facts");
+            }
         }
     }
 
     /// The review blockers of a change ([`crate::Code::blockers`] adds them).
-    pub(crate) fn review_blockers(&self, r: &RepoRow, c: &Change) -> Vec<Blocker> {
+    pub(crate) fn review_blockers(&self, r: &RepoRow, c: &Change, reads: &Reads) -> Vec<Blocker> {
         if matches!(c.state, ChangeState::Landed | ChangeState::Closed) {
             return Vec::new();
         }
-        match self.review_status_cached(r, c) {
+        match self.review_status_cached(r, c, reads) {
             Ok(s) => s.blockers,
             Err(e) => vec![Blocker::new("review", format!("couldn't check reviews: {e}"))],
         }
     }
 
-    pub(crate) fn review_summary(&self, r: &RepoRow, c: &Change) -> Option<ReviewSummary> {
-        let s = self.review_status_cached(r, c).ok()?;
+    pub(crate) fn review_summary(&self, r: &RepoRow, c: &Change, reads: &Reads) -> Option<ReviewSummary> {
+        let s = self.review_status_cached(r, c, reads).ok()?;
         Some(ReviewSummary { state: s.state.into(), approvals: s.approvals.iter().filter(|a| a.counted).count() as u32, required: s.required })
     }
 

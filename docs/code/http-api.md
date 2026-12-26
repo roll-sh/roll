@@ -6,7 +6,7 @@ are listed in [architecture.md](architecture.md#http-api-v1code).
 - Timestamps are Unix seconds.
 - Ids are strings: changesets `cs_…` (full 64-hex ids are accepted too), git commits are 40-hex.
 - Errors are `{error: string}` with a matching status: 400, 401, 403, 404, 409 or 422 (and 429 for
-  too many event streams, 503 while a repo's search index is first built, or with `Retry-After`
+  too many event streams, 503 while a repo's search index is built, or with `Retry-After`
   while the database can't answer). A bad query string is a 400 too, and so is text with a NUL
   character where the database is Postgres.
 - Writes without a token answer 401 (the dashboard's sign-in prompt), with a token that may not
@@ -1310,7 +1310,7 @@ GET   /v1/code/repos/{owner}/{repo}/symbols/{name} →
        references: [{path, count, lines: number[] /* its first few */}], definitions_truncated, references_truncated}
       where `name` is defined (50 at most, by path) and the files that use it (100 at most, most uses first), from
       the index of the default branch (as code search); 400 for an empty name, one with spaces or over 200
-      characters; 422 without the index; 503 while it's first built.
+      characters; 422 without the index; 503 with `indexing: true`, after a second at most, while it's built.
 GET   /v1/code/pricing → {currency, hosted: {standard: {per_file, min_per_review}, deep: {multiplier}, max: {multiplier}, chat},
       byok: {standard, deep, max, chat}, public_repos: {free_standard_reviews_per_month},
       human_monthly_cap: {standard, note}, spending_caps: {on_cap: string[]}, competitors: [...]}      public

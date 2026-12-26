@@ -165,7 +165,7 @@ impl AiConfig {
 
 /// The reviewer's runtime state on [`Code`].
 pub struct Ai {
-    pub index: Option<code_index::Index>,
+    pub index: Option<Arc<code_index::Index>>,
     pub(crate) sealer: Option<Sealer>,
     pub(crate) sealer_error: Option<String>,
     pub(crate) wake: tokio::sync::Notify,
@@ -176,8 +176,12 @@ pub struct Ai {
     pub(crate) index_locks: parking_lot::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// First builds (a whole repo) run one at a time, so a few big repos can't add up in memory.
     pub(crate) first_builds: tokio::sync::Semaphore,
-    /// First builds running in the background: done when the value turns true.
-    pub(crate) building: parking_lot::Mutex<std::collections::HashMap<String, tokio::sync::watch::Receiver<bool>>>,
+    /// Builds and updates running in the background, and whether each worked once it's done.
+    pub(crate) building: parking_lot::Mutex<std::collections::HashMap<String, index::Done>>,
+    /// Those that failed: how often in a row, and when the next may start.
+    pub(crate) build_failed: parking_lot::Mutex<std::collections::HashMap<String, (u32, std::time::Instant)>>,
+    /// Code searches at once on this node; the others wait their turn.
+    pub(crate) searches: Arc<tokio::sync::Semaphore>,
 }
 
 /// Spend (and possibly one of the month's free public reviews) held for a running job in an
@@ -310,7 +314,7 @@ impl Ai {
             None => (None, None),
         };
         let index = if config.review.index {
-            code_index::Index::open(&config.home.join("code").join("index")).map_err(|e| tracing::warn!(error = %e, "opening the codebase index")).ok()
+            code_index::Index::open(&config.home.join("code").join("index")).map_err(|e| tracing::warn!(error = %e, "opening the codebase index")).ok().map(Arc::new)
         } else {
             None
         };
@@ -325,6 +329,8 @@ impl Ai {
             index_locks: parking_lot::Mutex::new(Default::default()),
             first_builds: tokio::sync::Semaphore::new(1),
             building: parking_lot::Mutex::new(Default::default()),
+            build_failed: parking_lot::Mutex::new(Default::default()),
+            searches: Arc::new(tokio::sync::Semaphore::new(index::SEARCHES)),
         }
     }
 }
@@ -396,7 +402,7 @@ impl Code {
         let (queued, running, last) = self.db.ai_job_summary(&r.id)?;
         let provider = self.describe_provider(&r.owner_id);
         let index = match &self.ai.index {
-            Some(i) => i.repo(&r.id).ok().map(|x| json!({ "head": x.head().ok().flatten(), "stats": x.stats().ok() })),
+            Some(_) => self.with_index(&r.id, |x| Ok(json!({ "head": x.head().ok().flatten(), "stats": x.stats().ok() }))).await.ok(),
             None => None,
         };
         Ok(json!({

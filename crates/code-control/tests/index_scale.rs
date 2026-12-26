@@ -1,10 +1,10 @@
 //! The first codebase-index build of a big repo: streamed in batches, bounded memory, and the
-//! index answers afterwards. `CODE_INDEX_SCALE_N` files (default 600, three batches; the measured run in
+//! index answers afterwards. `CODE_INDEX_SCALE_N` files (default 600, 24 batches; the measured run in
 //! docs/code/test-coverage.md used 50,000 under a 2 GB memory limit).
 
 mod common;
 
-use common::{app, app_with};
+use common::{App, app, app_with};
 use serde_json::{Map, Value, json};
 use std::time::Instant;
 
@@ -73,6 +73,85 @@ async fn a_big_first_build_is_streamed_and_bounded() {
     let source_mb = (n * source(0).len()) as u64 / (1 << 20);
     let grew_mb = peak.saturating_sub(before) / 1024;
     assert!(grew_mb < 256 + source_mb / 4, "build grew RSS by {grew_mb} MB for {source_mb} MB of source");
+}
+
+/// Holds a repo's index file for writing, so that writing to it takes as long as we like.
+fn hold(a: &App, repo: &str) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    let file = code_sql::Db::open_sqlite(&a.code.config.home.join("code/index").join(format!("{repo}.db")), Default::default()).unwrap();
+    let ((held, is_held), (release, released)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+    let holder = std::thread::spawn(move || {
+        file.write(|c| {
+            held.send(()).unwrap();
+            released.recv().unwrap();
+            c.execute("DELETE FROM meta WHERE key = 'nothing'", [] as [i64; 0])
+        })
+        .unwrap();
+    });
+    is_held.recv().unwrap();
+    (release, holder)
+}
+
+#[tokio::test]
+async fn requests_are_answered_while_the_index_is_written() {
+    let a = app_with(|c| c.search_index_wait_ms = 1_000);
+    a.repo("acme", "small").await;
+    let (s, _) = a.req("POST", "/v1/code/repos/acme/small/land", Some(json!({ "message": "one", "files": { "src/one.rs": { "content": source(1) } } })), None).await;
+    assert!(s.is_success());
+    let (_, repo) = a.req("GET", "/v1/code/repos/acme/small", None, None).await;
+    let r = a.code.repo_by_id(repo["id"].as_str().unwrap()).unwrap();
+    let idx = a.code.ai.index.as_ref().unwrap().repo(&r.id).unwrap();
+    let (release, holder) = hold(&a, &r.id);
+    let code = a.code.clone();
+    let build = tokio::spawn(async move { code.index_repo(&r).await });
+    // This test has one thread, as a busy node would: it goes on answering, and so does the index.
+    for _ in 0..20 {
+        let (s, _) = a.req("GET", "/v1/code/repos/acme/small", None, None).await;
+        assert!(s.is_success());
+        assert_eq!(idx.head().unwrap(), None);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(!build.is_finished(), "the build waits for the file");
+    // A search says so instead of waiting for it.
+    let t = Instant::now();
+    let (s, v) = a.req("GET", "/v1/code/repos/acme/small/search?q=helper_1", None, None).await;
+    assert_eq!((s, &v["indexing"]), (axum::http::StatusCode::SERVICE_UNAVAILABLE, &json!(true)), "{v}");
+    assert!(t.elapsed() < std::time::Duration::from_secs(4), "{:?}", t.elapsed());
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    build.await.unwrap().unwrap();
+    assert!(idx.head().unwrap().is_some());
+}
+
+#[tokio::test]
+async fn a_search_finds_what_landed_before_it() {
+    let a = app(None);
+    a.repo("acme", "small").await;
+    let land = async |name: &str| {
+        let files = json!({ format!("src/{name}.rs"): { "content": format!("pub fn {name}_here() {{}}\n") } });
+        let (s, v) = a.req("POST", "/v1/code/repos/acme/small/land", Some(json!({ "message": name, "files": files })), None).await;
+        assert!(s.is_success(), "{v}");
+    };
+    let search = async |name: &str| a.req("GET", &format!("/v1/code/repos/acme/small/search?q={name}_here"), None, None).await;
+    land("one").await;
+    assert!(search("one").await.0.is_success());
+    let (_, repo) = a.req("GET", "/v1/code/repos/acme/small", None, None).await;
+    let (release, holder) = hold(&a, repo["id"].as_str().unwrap());
+    // A first search has the index brought to the second landing, which takes a while. The third
+    // lands meanwhile, and a second search asks for it.
+    land("two").await;
+    let (first, second) = tokio::join!(search("two"), async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        land("three").await;
+        let release = async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            release.send(()).unwrap();
+        };
+        tokio::join!(search("three"), release).0
+    });
+    holder.join().unwrap();
+    for (s, v) in [first, second] {
+        assert_eq!((s.as_u16(), v["matches"].as_array().map(Vec::len)), (200, Some(1)), "{v}");
+    }
 }
 
 #[tokio::test]

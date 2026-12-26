@@ -51,6 +51,8 @@ pub const PIN_HEADER: &str = "x-roll-code-pin";
 /// Set on a 503 that means "this node can't serve that key right now; route again", as opposed
 /// to a 503 from the application. Forwarders retry on it.
 pub const UNAVAILABLE_HEADER: &str = "x-roll-code-unavailable";
+/// Between nodes only: the owner's answer to a forward is marked [`crate::Indexing`].
+pub const INDEXING_HEADER: &str = "x-roll-code-indexing";
 
 /// Every header this crate owns. A request carrying any of them must be signed.
 pub const HEADERS: [&str; 10] = [NODE_HEADER, TS_HEADER, SIG_HEADER, HOP_HEADER, CLIENT_HEADER, DECIDED_HEADER, ACTING_HEADER, MARK_HEADER, MCP_HEADER, PIN_HEADER];

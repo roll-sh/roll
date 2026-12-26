@@ -17,6 +17,7 @@
 //! repo was on a project's canvas or before the secret was set, and says where: path and line,
 //! never the value.
 
+use crate::change_reads::Reads;
 use crate::model::{Blocker, Change, ChangeState, RepoRow};
 use crate::{Code, Result};
 use code_store::{ChangesetId, EntryKind, Mode};
@@ -295,11 +296,11 @@ impl Code {
 
     /// One `secret_leak` blocker per key whose value `c` adds (from what
     /// [`prepare_leaks`](Self::prepare_leaks) last found for its head).
-    pub(crate) fn leak_blockers(&self, r: &RepoRow, c: &Change) -> Vec<Blocker> {
+    pub(crate) fn leak_blockers(&self, r: &RepoRow, c: &Change, reads: &Reads) -> Vec<Blocker> {
         if matches!(c.state, ChangeState::Landed | ChangeState::Closed) || self.secret_env.get().is_none() {
             return Vec::new();
         }
-        let Ok(Some(head)) = self.store.resolve(&r.id, &c.head) else { return Vec::new() };
+        let Ok(Some(head)) = reads.head(self, r, c) else { return Vec::new() };
         let Some((_, leaks)) = self.leak_facts.get(&(r.id.clone(), head)) else { return Vec::new() };
         let mut by_key: BTreeMap<&str, Vec<&crate::FoundLeak>> = BTreeMap::new();
         for l in leaks.leaks.iter() {
@@ -328,12 +329,12 @@ impl Code {
     /// a blocker too (an admin may land over it).
     /// `validity` is one [`Validity`] reading for the request, so its blockers and notices never
     /// disagree about a check that answered between them.
-    pub(crate) fn unstored_findings(&self, r: &RepoRow, c: &Change, settings: &crate::settings::Settings, blockers: bool, validity: &Validity) -> Vec<Blocker> {
+    pub(crate) fn unstored_findings(&self, r: &RepoRow, c: &Change, settings: &crate::settings::Settings, blockers: bool, validity: &Validity, reads: &Reads) -> Vec<Blocker> {
         let block = settings.secrets.unstored_credentials == crate::settings::Unstored::Block;
         if matches!(c.state, ChangeState::Landed | ChangeState::Closed) || (blockers && !block) {
             return Vec::new();
         }
-        let Ok(Some(head)) = self.store.resolve(&r.id, &c.head) else { return Vec::new() };
+        let Ok(Some(head)) = reads.head(self, r, c) else { return Vec::new() };
         let Some((_, facts)) = self.leak_facts.get(&(r.id.clone(), head)) else { return Vec::new() };
         if facts.unread {
             let why = if facts.too_far { format!("couldn't check this change for credentials: {}", crate::review::PATHS_UNKNOWN) } else { "couldn't check this change for credentials: try again, or an admin can land it over this".to_string() };
@@ -386,12 +387,12 @@ impl Code {
 
     /// The validity answers `c`'s credentials have now (fresh, and only on a change of the repo's
     /// own), read once for a request's blockers and notices alike.
-    pub(crate) fn unstored_validity(&self, r: &RepoRow, c: &Change) -> Validity {
+    pub(crate) fn unstored_validity(&self, r: &RepoRow, c: &Change, reads: &Reads) -> Validity {
         let mut seen = HashMap::new();
         if !c.trusted {
             return Validity(seen);
         }
-        let Ok(Some(head)) = self.store.resolve(&r.id, &c.head) else { return Validity(seen) };
+        let Ok(Some(head)) = reads.head(self, r, c) else { return Validity(seen) };
         let Some((_, facts)) = self.leak_facts.get(&(r.id.clone(), head)) else { return Validity(seen) };
         let now = now_ms();
         for u in &facts.unstored {
@@ -407,11 +408,11 @@ impl Code {
     /// Only on a change of the repo's own (`trusted`) in a repo that isn't public, and naming the
     /// key only: which environments lack it would tell anyone who can read the change, guessing
     /// names in a diff, what roll secrets holds.
-    pub(crate) fn env_notices(&self, r: &RepoRow, c: &Change) -> Vec<Blocker> {
+    pub(crate) fn env_notices(&self, r: &RepoRow, c: &Change, reads: &Reads) -> Vec<Blocker> {
         if matches!(c.state, ChangeState::Landed | ChangeState::Closed) || self.secret_env.get().is_none() || !c.trusted || r.visibility == crate::model::Visibility::Public {
             return Vec::new();
         }
-        let Ok(Some(head)) = self.store.resolve(&r.id, &c.head) else { return Vec::new() };
+        let Ok(Some(head)) = reads.head(self, r, c) else { return Vec::new() };
         let Some((_, missing)) = self.env_facts.get(&(r.id.clone(), head)) else { return Vec::new() };
         missing.iter().map(|(key, _)| Blocker::secret("secret_missing", format!("reads {key}, which isn't set in every roll secrets environment"), key, Vec::new())).collect()
     }

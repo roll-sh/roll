@@ -303,8 +303,10 @@ impl Code {
     /// indexed is skipped as indexing, and only a couple of builds start at once: one search across
     /// hundreds of repos never builds them all together.
     pub(crate) async fn file_search_one(&self, r: &RepoRow, q: &str, per_repo: usize) -> Result<Value> {
-        let index = self.ai.index.as_ref().ok_or_else(|| Error::Unprocessable("code search is off on this server".into()))?;
-        if self.head(r)?.is_some() && index.repo(&r.id).map_err(Error::Internal)?.head().map_err(Error::Internal)?.is_none() {
+        if self.ai.index.is_none() {
+            return Err(Error::Unprocessable("code search is off on this server".into()));
+        }
+        if self.head(r)?.is_some() && self.index_head(&r.id).await.map_err(Error::Internal)?.is_none() {
             if self.ai.building.lock().len() < MAX_BUILDS {
                 let _ = self.index_ready(r, Duration::ZERO).await;
             }

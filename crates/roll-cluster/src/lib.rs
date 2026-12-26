@@ -131,7 +131,8 @@
 //! answer is sent again. The receiving side runs
 //! [`accept_forwarded`]: requests carrying `x-roll-code-*` headers must verify (else 401), and
 //! get a [`Forwarded`] extension with the sender, hop count, client address, decision, grant acted
-//! for and mark, in place of those headers (taken off, so nothing behind it can replay them).
+//! for and mark, in place of those headers (taken off, so nothing behind it can replay them). An
+//! answer marked [`Indexing`] there is marked so again on the node that forwarded.
 //!
 //! # Blocking
 //!
@@ -152,7 +153,7 @@ pub mod sign;
 pub use backend::{Backend, DynamoDb, DynamoDbConfig, Memory, MemoryStore, Postgres};
 pub use cluster::{Cluster, Guard, Node, Ownership, Route, Stats};
 pub use config::ClusterConfig;
-pub use forward::{Acting, ClientAddr, Decided, FORWARD_FAILED, Forwarded, MAX_HOPS, Mark, Pin, accept_forwarded, carry, client_addr, hops, is_upgrade, require_signed, unavailable};
+pub use forward::{Acting, ClientAddr, Decided, FORWARD_FAILED, Forwarded, Indexing, MAX_HOPS, Mark, Pin, accept_forwarded, carry, client_addr, hops, is_upgrade, require_signed, unavailable};
 pub use sign::VerifyError;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

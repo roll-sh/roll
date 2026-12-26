@@ -7,7 +7,7 @@
 
 import { newestVersionFirst } from "./versions";
 import { filterQuery, type CommitFilter } from "./commit-filter";
-import { ApiError, isNotFound, type ChangesetSummary, type CodeApi, type Owner, type OwnerProfile, type Repo, type RunFilter, type Tree } from "./code-api";
+import { ApiError, isIndexing, isNotFound, type ChangesetSummary, type CodeApi, type Owner, type OwnerProfile, type Repo, type RunFilter, type Tree } from "./code-api";
 import { topRepos } from "./owner-page";
 import type { ReleasesApi } from "./releases-api";
 import { parseChangeQuery, parseWorkQuery } from "./change-query";
@@ -391,6 +391,7 @@ export async function runSearch(code: CodeApi, repo: string, query: Query) {
   } catch (e) {
     // A bad pattern, or a revision that doesn't exist: said on the page, not an error page.
     if (e instanceof ApiError && (e.status === 400 || (e.status === 404 && query.rev))) return { error: e.message };
+    if (isIndexing(e)) return { indexing: true as const };
     throw e;
   }
 }

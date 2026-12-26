@@ -1,7 +1,7 @@
 //! Forwarding requests to a key's owner, and accepting forwarded requests.
 
 use crate::cluster::{Cluster, Guard, Node, Route};
-use crate::sign::{self, ACTING_HEADER, CLIENT_HEADER, Carried, DECIDED_HEADER, HEADERS, HOP_HEADER, MARK_HEADER, MCP_HEADER, PIN_HEADER, UNAVAILABLE_HEADER, VerifyError};
+use crate::sign::{self, ACTING_HEADER, CLIENT_HEADER, Carried, DECIDED_HEADER, HEADERS, HOP_HEADER, INDEXING_HEADER, MARK_HEADER, MCP_HEADER, PIN_HEADER, UNAVAILABLE_HEADER, VerifyError};
 use crate::{Error, Result};
 use axum::body::{Body, HttpBody};
 use axum::extract::{ConnectInfo, OriginalUri, Request, State};
@@ -156,6 +156,13 @@ fn client_from(ext: &axum::http::Extensions) -> Option<String> {
 pub fn hops(req: &Request) -> u8 {
     req.extensions().get::<Forwarded>().map_or(0, |f| f.hops)
 }
+
+/// Set by roll's own code on an answer that says a repo's index is still being built (roll code's
+/// searches, a 503): rolld's access line says so and doesn't count it as an error. An extension,
+/// so nothing a client or an app sends sets it. A forward carries it from the owner's
+/// [`accept_forwarded`] to the node that forwarded, as a header neither lets out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Indexing;
 
 /// The answer for a key this node can't serve right now: 503 with `Retry-After` (whole
 /// seconds) and `x-roll-code-unavailable` (milliseconds), which tells a forwarding node to
@@ -654,6 +661,9 @@ fn into_response(resp: reqwest::Response) -> Response {
     let mut out = Response::new(Body::empty());
     *out.status_mut() = resp.status();
     copy_headers(resp.headers(), out.headers_mut(), false, false);
+    if out.headers_mut().remove(INDEXING_HEADER).is_some() {
+        out.extensions_mut().insert(Indexing);
+    }
     *out.body_mut() = Body::from_stream(resp.bytes_stream());
     out
 }
@@ -705,7 +715,12 @@ pub async fn accept_forwarded(State(cluster): State<Arc<Cluster>>, mut req: Requ
     match verify_request(&cluster, &req) {
         Ok(f) => {
             accept(&mut req, f);
-            next.run(req).await
+            let mut resp = next.run(req).await;
+            resp.headers_mut().remove(INDEXING_HEADER);
+            if resp.extensions().get::<Indexing>().is_some() {
+                resp.headers_mut().insert(INDEXING_HEADER, HeaderValue::from_static("1"));
+            }
+            resp
         }
         Err(e) => unauthorized(e),
     }

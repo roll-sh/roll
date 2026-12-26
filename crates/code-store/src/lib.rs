@@ -43,7 +43,7 @@ pub use path::RepoPath;
 pub use read::{Added, LOG_SCAN, ChangesetInfo, DirEntry, EntryKind, FileContent, FileDiff, FileStatus, LogPage, LogQuery, RefInfo, RepoStats};
 
 use bytes::Bytes;
-use code_sql::{Db, OptionalExtension, Target, params};
+use code_sql::{Db, OptionalExtension, Target, Value, params};
 use parking_lot::Mutex;
 use pg_storage::Objects;
 use std::collections::{BTreeMap, HashMap};
@@ -321,7 +321,8 @@ impl Store {
         Ok(Some(self.read_blob(repo, oid, size).await?))
     }
 
-    pub(crate) async fn read_blob(&self, repo: &str, oid: &Oid, size: u64) -> anyhow::Result<Bytes> {
+    /// [`Store::get_blob`] for a caller that has the blob's size (a folder's listing): no lookup.
+    pub async fn read_blob(&self, repo: &str, oid: &Oid, size: u64) -> anyhow::Result<Bytes> {
         let key = (Arc::from(repo), *oid);
         if let Some(b) = self.blob_cache.get(&key) {
             return Ok(b);
@@ -691,6 +692,38 @@ impl Store {
             [] => Ok(None),
             _ => Err(invalid(format!("revision {rev} is ambiguous"))),
         }
+    }
+
+    /// [`resolve`](Self::resolve) of several revisions, by revision: changesets' full ids (`cs_…`),
+    /// as the API gives them, are asked for together. One that can't be read isn't in the answer.
+    pub fn resolve_all(&self, repo: &str, revs: &[&str]) -> anyhow::Result<std::collections::HashMap<String, Option<ChangesetId>>> {
+        let mut out = std::collections::HashMap::new();
+        let mut ids: Vec<(&str, ChangesetId)> = Vec::new();
+        for rev in revs {
+            match rev.strip_prefix("cs_").filter(|h| h.len() == 64).and_then(|h| h.parse().ok()) {
+                Some(id) => ids.push((rev, id)),
+                None => out.extend(self.resolve(repo, rev).ok().map(|id| (rev.to_string(), id))),
+            }
+        }
+        for part in ids.chunks(100) {
+            // One length, so it's one prepared statement: the last again fills it.
+            let full: Vec<&(&str, ChangesetId)> = part.iter().chain(std::iter::repeat(&part[part.len() - 1])).take(100).collect();
+            // A branch or a tag may have such a name, and comes first.
+            let names: Vec<String> = full.iter().flat_map(|(rev, _)| [full_ref(rev), format!("refs/tags/{rev}")]).collect();
+            let mut args = vec![Value::Text(repo.to_string())];
+            args.extend(names.into_iter().map(Value::Text));
+            let refs: std::collections::HashMap<String, Vec<u8>> =
+                self.db.query(&format!("SELECT name, cs FROM refs WHERE repo = ? AND name IN ({})", vec!["?"; 200].join(", ")), args, |r| Ok((r.get(0)?, r.get(1)?)))?.into_iter().collect();
+            let mut args = vec![Value::Text(repo.to_string())];
+            args.extend(full.iter().map(|(_, id)| Value::Blob(id.0.to_vec())));
+            let known: std::collections::HashSet<Vec<u8>> =
+                self.db.query(&format!("SELECT id FROM changesets WHERE repo = ? AND id IN ({})", vec!["?"; 100].join(", ")), args, |r| r.get(0))?.into_iter().collect();
+            for (rev, id) in part {
+                let named = [full_ref(rev), format!("refs/tags/{rev}")].iter().find_map(|n| ChangesetId::from_bytes(refs.get(n)?));
+                out.insert(rev.to_string(), named.or_else(|| known.contains(&id.0[..]).then_some(*id)));
+            }
+        }
+        Ok(out)
     }
 
     pub fn resolve_or_404(&self, repo: &str, rev: &str) -> anyhow::Result<ChangesetId> {
