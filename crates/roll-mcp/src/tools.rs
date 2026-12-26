@@ -236,7 +236,7 @@ impl Tool {
         if row.admin_if_field.is_some() && !actions.contains(&Action::Admin) {
             actions.push(Action::Admin);
         }
-        AskScope { actions, others: row.lends.is_some() || row.copies_from.is_some() }
+        AskScope { actions, others: (row.lends.is_some() && !row.names_own()) || row.copies_from.is_some() }
     }
 
     fn find_actions(&self, found: Option<&catalog::Found>) -> Vec<Action> {

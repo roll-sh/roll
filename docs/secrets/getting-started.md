@@ -22,10 +22,12 @@ directory, listens on `127.0.0.1` only, and asks for a token of its own, so neit
 the machine nor a web page you open can use it.
 
 Download rolld with the CLI (Linux on x86_64 and ARM64, macOS on Apple silicon). The install script
-checks both against the release's `SHA256SUMS` and puts them in `~/.local/bin`. With
+checks both against the release's checksums and puts them in `~/.local/bin`. A new release has the
+CLI first and rolld later, since rolld takes longer to build: until it's there the script installs
+nothing and names the newest release before it that has both. With
 [gh](https://cli.github.com) installed and logged in, it also checks each download's build
 provenance: a signature that roll's release workflow made, from that release's own tag, and that
-GitHub keeps outside the release. Replacing the files and `SHA256SUMS` in a release can't forge
+GitHub keeps outside the release. Replacing the files and their checksums in a release can't forge
 that, and can't pass off an older genuine build under a newer tag either. Set `ROLL_VERIFY=attestation`
 to refuse to install without the provenance check:
 
@@ -53,16 +55,18 @@ export ROLL_API_URL=http://127.0.0.1:7070 ROLL_ADMIN_TOKEN=…
 To check a download by hand, as the script does:
 
 ```sh
-gh release download cli-vX.Y.Z --repo roll-sh/roll -p 'rolld-x86_64-unknown-linux-gnu.tar.gz' -p SHA256SUMS
+gh release download cli-vX.Y.Z --repo roll-sh/roll -p 'rolld-x86_64-unknown-linux-gnu.tar.gz' -p SHA256SUMS.rolld
 gh attestation verify rolld-x86_64-unknown-linux-gnu.tar.gz --repo roll-sh/roll \
   --signer-workflow roll-sh/roll/.github/workflows/release-cli.yml \
   --source-ref refs/tags/cli-vX.Y.Z --deny-self-hosted-runners
-sha256sum -c --ignore-missing SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS.rolld
 ```
+
+The CLI's own checksums are in `SHA256SUMS`, and in `cli-v0.0.1` rolld's are there too.
 
 Each tarball and zip also has an SPDX SBOM: the crates compiled into its binary, read from the list
 `cargo auditable` embeds in it (`cargo audit bin rolld` reads the same list). It's in the release as
-`<asset>.spdx.json` and in `SHA256SUMS`, and signed for the tarball by the same workflow:
+`<asset>.spdx.json` and in its checksum file, and signed for the tarball by the same workflow:
 
 ```sh
 gh attestation verify rolld-x86_64-unknown-linux-gnu.tar.gz --repo roll-sh/roll \

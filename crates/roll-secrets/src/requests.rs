@@ -1,7 +1,7 @@
 //! Change requests (docs/secrets.md, "Protected environments and approvals"): a batch that waits
 //! for approvals, with its values encrypted, applied as one change.
 
-use crate::access::{Action, Caller, Scope};
+use crate::access::{Action, Caller, Scope, Takes};
 use crate::crypto::{Dek, request_aad};
 use crate::envs::{self, EnvRow};
 use crate::folder_policy::Standing;
@@ -765,8 +765,10 @@ impl Secrets {
         let st = self.standing(project, slug, None);
         let path = path.to_string();
         let members = if items.iter().any(|i| matches!(i.action, ItemAction::Set { link: Some(Some(_)), .. })) { self.members(project)? } else { Default::default() };
+        caller.kept_items(project, slug, &items)?;
         for i in &items {
-            caller.need(if matches!(i.action, ItemAction::Delete { .. }) { Action::Delete } else { Action::Write }, &Scope::at(project, slug, &i.path))?;
+            // Its folder as a whole, for the grant; the key alone was asked of roll's guardrails.
+            caller.need(if matches!(i.action, ItemAction::Delete { .. }) { Action::Delete } else { Action::Write }, &Scope::at(project, slug, &i.path).takes(Takes::Nothing))?;
             if let ItemAction::Set { link: Some(Some(l)), .. } = &i.action {
                 // The project's own resource before the product is asked about it.
                 if !members.contains(&(l.kind.clone(), l.r#ref.clone())) {
@@ -1078,6 +1080,7 @@ impl Secrets {
             }
             items.push(Item { path: o.path.clone(), key: o.key.clone(), owner: o.owner.clone(), action });
         }
+        caller.kept_items(project, slug, &items)?;
         let message = if r.message.is_empty() { format!("applied {id}") } else { format!("{} ({id})", r.message) };
         // Not with bypass: that's the applier's own admin.
         let admins = if bypass { BTreeMap::new() } else { self.approving_admins(project, slug, &from_json::<Vec<Review>>(&r.reviews), &items) };

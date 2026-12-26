@@ -1,7 +1,7 @@
 //! Changes (docs/secrets.md, "Changes and versions"): every write is one atomic batch on one
 //! environment that makes a version per key, numbered by the project's `seq`.
 
-use crate::access::{Action, Caller, Scope};
+use crate::access::{Action, Caller, Scope, Takes};
 use crate::crypto::{Dek, value_aad};
 use crate::envs::{self, EnvRow};
 use crate::events::{Event, Kind};
@@ -836,6 +836,7 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
                 // set there, the mover may reveal it.
                 for r in opened.as_ref().map(|v| crate::refs::refs(v.expose())).unwrap_or_default() {
                     let Some(e) = r.env.as_deref().filter(|e| *e != env.slug || r.path != item.path) else { continue };
+                    caller.kept(Action::Reveal, &Scope::at(project, e, &r.path).key(&r.key))?;
                     if !caller.allows(Action::Reveal, &Scope::at(project, e, &r.path).key(&r.key)) {
                         return Err(Error::Forbidden(format!("{} references {}, which you may not reveal: everyone who reads {} would read it", item.key, r.display(), item.path)));
                     }
@@ -1431,7 +1432,8 @@ impl Secrets {
     /// as (action, scope) pairs: none for most kinds.
     pub(crate) fn link_needs<'a>(&self, project: &'a str, env: &'a str, link: &Link) -> Result<Vec<(Action, Scope<'a>)>> {
         let Some(n) = self.links.get(&link.kind)?.link_needs(link, env)? else { return Ok(vec![]) };
-        let at = if n.in_env { Scope::env(project, env) } else { Scope::project(project) };
+        // The resource's, not the values there: a CA is in no folder.
+        let at = if n.in_env { Scope::env(project, env) } else { Scope::project(project) }.takes(Takes::Named);
         Ok(n.actions.iter().map(|a| (*a, at)).collect())
     }
 
@@ -1440,6 +1442,7 @@ impl Secrets {
     fn may_link(&self, project: &str, env: &str, key: &str, link: &Link, caller: &Caller) -> Result<()> {
         let needs = self.link_needs(project, env, link)?;
         let Some((action, at)) = needs.iter().find(|(a, at)| !caller.allows(*a, at)) else { return Ok(()) };
+        caller.kept(*action, at)?;
         // Not found for a project the caller can't see, as `need` answers.
         if let Err(e @ Error::NotFound(_)) = caller.need(*action, at) {
             return Err(e);
@@ -1729,6 +1732,7 @@ impl Secrets {
     /// there, as an import or a base does: every reader of this folder (its runtimes too) would
     /// read it.
     pub(crate) fn check_items(&self, project: &str, env: &str, items: &[Item], caller: &Caller) -> Result<()> {
+        caller.kept_items(project, env, items)?;
         // A grant limited to some keys: every key outside them is named at once.
         if caller.grants.limits_keys() {
             let outside: Vec<&str> = items
@@ -1933,7 +1937,8 @@ impl Secrets {
     /// change.
     pub fn rollback(&self, project: &str, slug: &str, r: Rollback, caller: &Caller) -> Result<Applied> {
         caller.need(Action::Write, &Scope::env(project, slug))?;
-        caller.need(Action::Reveal, &Scope::env(project, slug))?;
+        // It hands no value out: it writes old ones back, each asked of roll's guardrails below.
+        caller.need(Action::Reveal, &Scope::env(project, slug).takes(Takes::Nothing))?;
         let reason = match (r.bypass, &r.reason) {
             (true, why) => {
                 caller.need(Action::Admin, &Scope::env(project, slug))?;
@@ -2015,6 +2020,7 @@ impl Secrets {
             }
             Ok((target, items))
         })?;
+        caller.kept_items(project, slug, &items)?;
         let message = r.message.unwrap_or_else(|| format!("rolled back to #{target}"));
         names::message(&message)?;
         // A bypass that skips a gate is audited in the change's own transaction (as applying a
@@ -2039,9 +2045,10 @@ impl Secrets {
     pub fn promote(&self, project: &str, to: &str, from: &str, p: Promote, caller: &Caller) -> Result<Applied> {
         let path = names::path(p.path.as_deref().unwrap_or("/"))?;
         let gated = self.no_gated_copy(project, from, to, caller)?;
+        let source = Self::promoted(project, from, &path, p.keys.as_deref(), caller)?;
         match gated {
-            true => caller.need_ungated(Action::Reveal, &Scope::at(project, from, &path))?,
-            false => caller.need(Action::Reveal, &Scope::at(project, from, &path))?,
+            true => caller.need_ungated(Action::Reveal, &source)?,
+            false => caller.need(Action::Reveal, &source)?,
         }
         caller.need(Action::Write, &Scope::at(project, to, &path))?;
         if from == to {
@@ -2064,7 +2071,7 @@ impl Secrets {
         // none.
         let lasting = self.promote_approvals(project, from, to, &path, p.keys.as_deref(), gated, &sources, caller)?;
         for (env, l) in &lasting {
-            caller.need_lasting_unspent(&Scope::env(project, env), PROMOTE_GATED, l.clone())?;
+            caller.need_lasting_unspent(&Scope::env(project, env).takes(Takes::Nothing), PROMOTE_GATED, l.clone())?;
         }
         let approvals = |c: &Conn<'_>, now: i64| -> Result<()> {
             let Some(g) = caller.reveal_gate() else { return Ok(()) };
@@ -2111,15 +2118,25 @@ impl Secrets {
         Ok(true)
     }
 
+    /// What a promote reads of `from:path`, as roll's guardrails are asked of it: each key it lists, or
+    /// else all of the folder.
+    fn promoted<'a>(project: &'a str, from: &'a str, path: &'a str, keys: Option<&[String]>, caller: &Caller) -> Result<Scope<'a>> {
+        let folder = Scope::at(project, from, path);
+        let Some(keys) = keys else { return Ok(folder) };
+        keys.iter().try_for_each(|k| caller.kept(Action::Reveal, &Scope::at(project, from, path).key(k)))?;
+        Ok(folder.takes(Takes::Nothing))
+    }
+
     /// What [`Self::promote`] would do, checked as it is, writing nothing: each key it would add or
     /// change with its fingerprints, and why a key is probably meant to differ.
     pub fn promote_plan(&self, project: &str, to: &str, from: &str, p: &Promote, caller: &Caller) -> Result<PromotePlan> {
         let path = names::path(p.path.as_deref().unwrap_or("/"))?;
         // Fingerprints only: an approval is asked (the promote itself uses it), never used.
         let gated = self.no_gated_copy(project, from, to, caller)?;
+        let source = Self::promoted(project, from, &path, p.keys.as_deref(), caller)?;
         match gated {
-            true => caller.need_ungated(Action::Reveal, &Scope::at(project, from, &path))?,
-            false => caller.need_unspent(Action::Reveal, &Scope::at(project, from, &path))?,
+            true => caller.need_ungated(Action::Reveal, &source)?,
+            false => caller.need_unspent(Action::Reveal, &source)?,
         }
         caller.need(Action::Write, &Scope::at(project, to, &path))?;
         if from == to {
@@ -2127,7 +2144,7 @@ impl Secrets {
         }
         let Promotion { items, stamps, sources, .. } = self.promotion(project, from, to, &path, p.keys.as_deref(), caller)?;
         for (env, l) in self.promote_approvals(project, from, to, &path, p.keys.as_deref(), gated, &sources, caller)? {
-            caller.need_lasting_unspent(&Scope::env(project, &env), PROMOTE_GATED, l)?;
+            caller.need_lasting_unspent(&Scope::env(project, &env).takes(Takes::Nothing), PROMOTE_GATED, l)?;
         }
         let dek = self.project(project)?;
         let target = self.view(project, to, &path, caller, true, Action::Read)?;
@@ -2192,6 +2209,18 @@ impl Secrets {
         let mut sources = Sources::new();
         let shared: std::collections::HashMap<&str, &crate::read::Entry> = target.iter().filter(|t| t.row.owner.is_empty()).map(|t| (t.row.key.as_str(), t)).collect();
         let wanted: Option<BTreeSet<&str>> = keys.map(|k| k.iter().map(String::as_str).collect());
+        // What a guardrail keeps of what shows through there: refused when it's asked for by name,
+        // else the answer says it goes on without it.
+        if caller.grants.guarded().is_some() {
+            for e in self.view(project, from, path, caller, true, Action::Read)?.iter().filter(|e| e.row.project_id == project && !source.iter().any(|s| s.row.id == e.row.id)) {
+                let at = Scope::at(project, &e.env, &e.row.path).key(&e.row.key);
+                match &wanted {
+                    None => caller.goes_without(Action::Reveal, &at),
+                    Some(w) if w.contains(e.row.key.as_str()) => caller.kept(Action::Reveal, &at)?,
+                    Some(_) => {}
+                }
+            }
+        }
         // A folder another project shares isn't this project's to copy: the target imports it too, or not.
         for e in source.iter().filter(|e| e.row.owner.is_empty() && e.row.project_id == project) {
             if wanted.as_ref().is_some_and(|w| !w.contains(e.row.key.as_str())) {

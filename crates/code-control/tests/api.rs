@@ -857,6 +857,8 @@ async fn an_orgs_roles_reach_its_repos_per_request_and_a_repo_moves_in() {
     let (s, v, _) = as_person("bob", "POST", format!("{notes}/work"), Some(json!({ "title": "t" }))).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "read isn't write: {v}");
     assert_eq!(as_person("bob", "POST", format!("{notes}/transfer"), Some(json!({ "owner": "bob" }))).await.0, StatusCode::FORBIDDEN, "nor admin");
+    set("usr_bob", Some(RepoPermission::Admin), false);
+    assert_eq!(as_person("bob", "POST", format!("{notes}/transfer"), Some(json!({ "owner": "bob" }))).await.0, StatusCode::FORBIDDEN, "admin on the org's repos doesn't take one out of it");
     set("usr_bob", None, false);
     assert_eq!(as_person("bob", "GET", notes.clone(), None).await.0, StatusCode::NOT_FOUND, "base none, on the next request");
     let (_, page, _) = as_person("bob", "GET", "/v1/code/owners/acme".into(), None).await;

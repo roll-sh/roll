@@ -298,6 +298,23 @@ impl Literal {
     }
 }
 
+/// Whether two ids name one resource of `product`. A roll code repo (`owner/name`), an owner of
+/// roll code agents and a package go by their name, which is one whatever its case (ASCII), and
+/// roll code takes a repo's with `.git` too: a rule and a request that spell one differently are
+/// about the same one. Any other product's ids are compared as they are.
+fn same_id(product: &str, a: &str, b: &str) -> bool {
+    match product {
+        "code" => bare_repo(a).eq_ignore_ascii_case(bare_repo(b)),
+        "agents" | "packages" => a.eq_ignore_ascii_case(b),
+        _ => a == b,
+    }
+}
+
+/// A repo's name without the `.git` a clone URL ends in (no repo's own name ends so).
+pub fn bare_repo(name: &str) -> &str {
+    name.trim_end_matches(".git")
+}
+
 impl Selector {
     pub fn id(id: impl Into<String>) -> Selector {
         Selector::Id { id: id.into(), index: None }
@@ -306,7 +323,7 @@ impl Selector {
     fn matches(&self, r: &Resource) -> bool {
         match self {
             Selector::Id { id, index } => {
-                r.id.as_deref() == Some(id.as_str())
+                [&r.id, &r.also_id].into_iter().flatten().any(|asked| same_id(&r.product, id, asked))
                     && match (index, r.index.as_deref()) {
                         (None, _) => true,
                         (Some(mine), Some(asked)) => match literal_part(&r.product) {
@@ -330,9 +347,9 @@ impl Selector {
             (Selector::Project { project: a }, Selector::Project { project: b }) => a == b,
             // Whoever holds a workspace project holds its canvas.
             (Selector::Project { project: a }, Selector::Id { id: b, index: Some(_) }) => product == "workspace" && a == b,
-            (Selector::Id { id: a, index: None }, Selector::Id { id: b, .. }) => a == b,
+            (Selector::Id { id: a, index: None }, Selector::Id { id: b, .. }) => same_id(product, a, b),
             (Selector::Id { id: a, index: Some(mine) }, Selector::Id { id: b, index: Some(theirs) }) => {
-                a == b
+                same_id(product, a, b)
                     && match literal_part(product) {
                         Some(literal) => literal.covers(mine, theirs),
                         None => index_covers(mine, theirs),
@@ -722,6 +739,9 @@ pub struct Resource {
     pub product: String,
     /// The product's own id (`None`: the product as a whole).
     pub id: Option<String>,
+    /// Another id a rule may name it by: a bucket of storage's default account, whose rules say
+    /// `logs`, is `<that account>/logs` too.
+    pub also_id: Option<String>,
     /// The workspace project it's in, at the time of the request.
     pub project: Option<String>,
     /// Other workspace projects it's in too (each user places resources in their own projects).
@@ -751,6 +771,9 @@ pub struct Resource {
     /// with each one's key): a rule limited to some keys matches it though the request names none.
     /// Environments and folders still match as they do. A folder's list and values.
     pub filters_keys: bool,
+    /// What the request takes in besides what it names. Only what forbids reads it (roll-access's
+    /// guardrails): it never makes a rule match, so it never allows anything.
+    pub spans: Spans,
     /// A call of an upstream's tool: which of the tool's constraint sets its arguments meet
     /// ([`Rule::within`]).
     pub args: Args,
@@ -759,6 +782,16 @@ pub struct Resource {
     /// missing is unknown, never "in no project" or "protected", so nothing is refused for it:
     /// the gate answers 503. A bot's turn's crossing holds on it.
     pub unread: bool,
+}
+
+/// What a request takes in of a resource without naming it ([`Resource::spans`]): every environment
+/// (a project's backup), every folder there or under the one it names (an environment's delete),
+/// every key. Each counts only where the request leaves that part out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Spans {
+    pub environments: bool,
+    pub folders: bool,
+    pub keys: bool,
 }
 
 impl Resource {
@@ -878,6 +911,17 @@ impl Rule {
     /// Whether this rule is about `target` at all (whatever its actions). A rule with hours is
     /// only when [`Scope::at`] found its window open.
     pub fn matches(&self, target: &Target) -> bool {
+        self.about(target, Spans::default())
+    }
+
+    /// [`Rule::matches`] for what forbids (a guardrail): a rule limited to some environments,
+    /// folders or keys is about a request that takes them in without naming them too
+    /// ([`Resource::spans`]). Never use it to allow anything.
+    pub fn meets(&self, target: &Target) -> bool {
+        self.about(target, if let Target::One(r) = target { r.spans } else { Spans::default() })
+    }
+
+    fn about(&self, target: &Target, spans: Spans) -> bool {
         if !self.product_matches(target.product()) || self.hours.as_ref().is_some_and(|h| h.open != Some(true)) {
             return false;
         }
@@ -888,10 +932,12 @@ impl Rule {
                     Resources::Some(sel) => sel.iter().any(|s| s.matches(r)),
                 };
                 let unprotected = !self.unprotected || (r.protected == Some(false) && r.environment.as_deref() != Some(PRODUCTION));
+                let environment = self.environment_matches(r.environment.as_deref()) || (spans.environments && r.environment.is_none());
+                let path = self.path_matches(r.path.as_deref()) || (spans.folders && r.path.as_deref().is_none_or(|p| self.paths.iter().flatten().any(|l| under(l, p))));
                 resource
-                    && self.key_matches(r)
+                    && (self.key_matches(r) || (spans.keys && r.key.is_none()))
                     && self.args_match(r)
-                    && (r.filters_itself || (self.environment_matches(r.environment.as_deref()) && unprotected && self.path_matches(r.path.as_deref())))
+                    && (r.filters_itself || (environment && unprotected && path))
             }
             // A list's items are each checked as one resource, but a rule with keys names no
             // resource of a list (none is a key): it never takes part.
@@ -1275,6 +1321,21 @@ mod tests {
         }
         assert!(serde_json::from_value::<Rule>(serde_json::json!({ "product": "code", "resources": "*", "quota": { "push": 5 }, "actions": { "write": "allow" } })).is_err());
         assert!(Scope(vec![fifty]).problems().is_empty());
+    }
+
+    /// A repo, an owner and a package are one whatever the case they're spelled in, in the rule or
+    /// in the request, and a repo with `.git` too; another product's ids are compared as they are.
+    #[test]
+    fn a_repo_is_one_in_any_spelling() {
+        let on = |product: &str, id: &str| rule(serde_json::json!({ "product": product, "resources": [{ "id": id }], "actions": { "write": "allow" } }));
+        let asked = |product: &str, id: &str| Target::One(Resource::new(product, id));
+        for id in ["acme/site", "ACME/Site", "acme/site.git"] {
+            assert!(on("code", "acme/site").matches(&asked("code", id)) && on("*", id).matches(&asked("code", "acme/Site")), "{id}");
+            assert!(on("code", "Acme/Site").covers(&on("code", id)), "{id}");
+        }
+        assert!(!on("code", "acme/site").matches(&asked("code", "acme/site2")));
+        assert!(on("agents", "Acme").matches(&asked("agents", "acme")) && on("packages", "Acme/web").matches(&asked("packages", "acme/web")));
+        assert!(!on("storage", "default/Logs").matches(&asked("storage", "default/logs")), "a bucket's name has a case");
     }
 
     /// A rule can name part of a resource: one encryption key of a secrets project, some of its

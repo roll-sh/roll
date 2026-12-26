@@ -272,8 +272,14 @@ async fn answer(code: &Arc<Code>, client: &Client, install: &Install, action: &s
     };
     let (response, words) = match cards::response(&r, pick, &picked) {
         Ok(x) => x,
-        // Not complete yet (more selects to make): nothing to do until Submit.
-        Err(_) => return Handled::Done,
+        // Not complete yet (more selects to make): nothing to do until Submit. A yes the card can't
+        // carry (it was posted by an older roll): the card says so now.
+        Err(_) => {
+            if matches!(r.body, agent_proto::RequestBody::Approval(_)) {
+                edit(cards::request(&row.id, &r)).await;
+            }
+            return Handled::Done;
+        }
     };
     let cmd = json!({ "type": "request.respond", "request": r.id, "response": response });
     match super::command(code, &b, &format!("discord:answer:{action}"), cmd).await {

@@ -1760,6 +1760,97 @@ async fn a_project_moves_out_of_an_org_to_the_admin_who_takes_it() {
     assert_eq!((s, back["owner"].as_str().map(|o| o.starts_with("org_"))), (StatusCode::OK, Some(true)), "{back}");
 }
 
+/// A project leaves its owner only by who may take it from them (docs/orgs.md, "Transfer"): its
+/// admin who runs an org of their own can't move an org's project, another person's or the
+/// operator's there, whatever token is in front of them; and the org it leaves for another org
+/// hears where it went, its people keeping only what they hold on the project itself.
+#[tokio::test]
+async fn a_projects_admin_never_moves_it_from_under_its_owner() {
+    let api = Api::new();
+    let events = Arc::new(std::sync::Mutex::new(Vec::<(String, String, Option<String>, Value)>::new()));
+    let seen = events.clone();
+    api.ws.on_event(Box::new(move |e| {
+        seen.lock().unwrap().push((e.action.clone(), e.project.clone(), e.subject.clone(), e.detail.clone()));
+        Ok(())
+    }));
+    let (ann, bob, cat, dan) = (Some("usr_ann"), Some("usr_bob"), Some("usr_cat"), Some("usr_dan"));
+    let (_, acme) = api.call_as(ann, Method::POST, "/v1/orgs", Some(json!({ "name": "acme" }))).await;
+    let acme = acme["id"].as_str().unwrap().to_string();
+    for who in ["cat", "dan"] {
+        let (_, inv) = api.call_as(ann, Method::POST, "/v1/orgs/acme/invites", Some(json!({ "handle": who, "role": "member" }))).await;
+        api.call_as(Some(&*format!("usr_{who}")), Method::POST, &format!("/v1/org-invites/{}/accept", inv["id"].as_str().unwrap()), None).await;
+    }
+    api.call_as(cat, Method::POST, "/v1/orgs", Some(json!({ "name": "cats" }))).await;
+    // Cat is an admin of three projects: the org's (where they're a plain member), bob's own and
+    // the operator's.
+    let mut ids = Vec::new();
+    for (owner, name, org) in [(ann, "web", Some("acme")), (bob, "api", None), (None, "ops", None)] {
+        let mut body = json!({ "name": name });
+        if let Some(o) = org {
+            body["org"] = json!(o);
+        }
+        let (s, p) = api.call_as(owner, Method::POST, "/v1/workspace/projects", Some(body)).await;
+        assert_eq!(s, StatusCode::CREATED, "{p}");
+        let id = p["id"].as_str().unwrap().to_string();
+        let (s, inv) = api.call_as(owner, Method::POST, &format!("/v1/workspace/projects/{id}/invites"), Some(json!({ "email": "cat@example.com", "role": "admin" }))).await;
+        assert_eq!(s, StatusCode::CREATED, "{inv}");
+        let token = inv["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
+        assert_eq!(api.call_as(cat, Method::POST, &format!("/v1/workspace/invites/{token}/accept"), None).await.0, StatusCode::OK);
+        assert_eq!(api.call_as(cat, Method::GET, &format!("/v1/workspace/projects/{id}"), None).await.1["role"], "admin");
+        ids.push((id, p["owner"].clone()));
+    }
+    let to = |id: &str| format!("/v1/workspace/projects/{id}/transfer");
+    let mut got = Vec::new();
+    for (id, _) in &ids {
+        got.push(api.call_as(cat, Method::POST, &to(id), Some(json!({ "org": "cats" }))).await.0);
+    }
+    assert_eq!(got, [StatusCode::FORBIDDEN; 3], "the org's, bob's, the operator's");
+    // The same answer for what's in one of them (a service offered to another owner).
+    let person = |id: &str| roll_workspace::Actor { id: id.into(), user: Some(id.into()), ..Default::default() };
+    for (id, _) in &ids {
+        assert!(matches!(api.ws.may_leave(&person("usr_cat"), id), Err(roll_workspace::Error::Forbidden(_))));
+        assert!(api.ws.may_leave(&roll_workspace::Actor::operator(), id).is_ok());
+    }
+    assert!(api.ws.may_leave(&person("usr_ann"), &ids[0].0).is_ok(), "the org's owner");
+    assert!(matches!(api.ws.may_leave(&person("usr_dan"), &ids[1].0), Err(roll_workspace::Error::NotFound(_))), "a project they don't see");
+    // A token with every right on the workspace in front of cat adds none, and one of the
+    // operator's isn't the operator.
+    let by_token = |person: Option<&str>, id: &str| {
+        let mut req = api.signed(person, Request::builder().method(Method::POST).uri(to(id)).header("content-type", "application/json").body(Body::from(json!({ "org": "cats" }).to_string())).unwrap());
+        let rules = serde_json::from_value(json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow", "write": "allow", "admin": "allow", "delete": "allow" } }])).unwrap();
+        if let Some(session) = req.extensions_mut().remove::<roll_auth::Grant>() {
+            req.extensions_mut().insert(roll_auth::SessionGrant(session));
+        }
+        req.extensions_mut().insert(roll_auth::Grant { id: "tok_1".into(), name: "all".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(rules), user: person.map(Arc::from), ask_otherwise: false, consented: false });
+        api.router.clone().oneshot(req)
+    };
+    for (id, _) in &ids {
+        assert_eq!(by_token(cat, id).await.unwrap().status(), StatusCode::FORBIDDEN);
+    }
+    for (id, _) in &ids[1..] {
+        assert_eq!(by_token(None, id).await.unwrap().status(), StatusCode::FORBIDDEN);
+    }
+    for (id, owner) in &ids {
+        assert_eq!(&api.call(Method::GET, &format!("/v1/workspace/projects/{id}"), None).await.1["owner"], owner, "nothing moved");
+    }
+    assert!(!events.lock().unwrap().iter().any(|(a, ..)| a == "project.transfer"));
+
+    // Ann runs both orgs: acme's own row says where it went, dan loses it with acme, and cat
+    // keeps the role they hold on the project.
+    let (_, beta) = api.call_as(ann, Method::POST, "/v1/orgs", Some(json!({ "name": "beta" }))).await;
+    let web = ids[0].0.clone();
+    let get = format!("/v1/workspace/projects/{web}");
+    assert_eq!(api.call_as(dan, Method::GET, &get, None).await.0, StatusCode::OK);
+    let (s, moved) = api.call_as(ann, Method::POST, &to(&web), Some(json!({ "org": "beta" }))).await;
+    assert_eq!((s, &moved["owner"]), (StatusCode::OK, &beta["id"]), "{moved}");
+    assert_eq!(api.call_as(dan, Method::GET, &get, None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(api.call_as(cat, Method::GET, &get, None).await.1["role"], "admin");
+    let events = events.lock().unwrap();
+    assert!(events.contains(&("org.project_left".into(), acme.clone(), None, json!({ "project": web, "to": beta["id"] }))), "{events:?}");
+    let lost: Vec<&str> = events.iter().filter(|(a, p, ..)| a == "org.lost" && *p == acme).filter_map(|(_, _, s, _)| s.as_deref()).collect();
+    assert!(lost.contains(&"usr_dan") && lost.contains(&"usr_cat"), "what they held through acme is looked at again: {lost:?}");
+}
+
 /// A person's shortcuts to what lives in their orgs (docs/workspace.md, "Shortcuts"): only to
 /// something in an org they reach, read back with the org it lives in, only while they still reach
 /// it, never with a token, and dropped when they leave the org.

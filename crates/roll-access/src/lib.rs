@@ -436,7 +436,8 @@ pub struct WorkspaceResolver(pub Arc<roll_workspace::Workspace>);
 
 impl Resolver for WorkspaceResolver {
     fn projects_of(&self, workspace_kind: &str, r#ref: &str) -> Vec<String> {
-        self.0.projects_of(workspace_kind, r#ref).unwrap_or_default()
+        let on = if workspace_kind == roll_workspace::Kind::Repo.as_str() { self.0.projects_of_repo(r#ref) } else { self.0.projects_of(workspace_kind, r#ref) };
+        on.unwrap_or_default()
     }
 
     fn place(&self, project: &str, workspace_kind: &str, r#ref: &str) -> Result<()> {
@@ -486,6 +487,10 @@ pub struct Resolvers {
     /// storage's metadata owner), awaited instead of run on the blocking pool. It bounds its own
     /// wait.
     pub checks: HashMap<&'static str, CheckFn>,
+    /// The id of storage's default account, which a request that names none acts in: only the
+    /// metadata's owner has it, so another node asks. `None`: no storage here
+    /// ([`Access::learn_default_account`]).
+    pub default_account: Option<AccountFn>,
     /// Per product people aren't members of (not in `roles::MEMBER_PRODUCTS`: roll code): whether
     /// a person, as they are now, may `action` its resource `id` themselves, as the product
     /// decides it for their own request (the gate lets a person's session through to it, and the
@@ -505,6 +510,9 @@ pub struct Resolvers {
 
 /// An answer for `kind` that may need another node ([`Resolvers::checks`]).
 pub type CheckFn = Arc<dyn Fn(String) -> futures::future::BoxFuture<'static, Option<String>> + Send + Sync>;
+
+/// [`Resolvers::default_account`]; `Err`: storage couldn't say.
+pub type AccountFn = Arc<dyn Fn() -> futures::future::BoxFuture<'static, std::result::Result<String, String>> + Send + Sync>;
 
 /// Whether person `p` may `action` resource `id` themselves, as its product decides it
 /// ([`Resolvers::person_reach`]). Blocking; never cached.
@@ -553,6 +561,11 @@ impl Resolvers {
 
     pub fn projects_of(&self, workspace_kind: &str, r#ref: &str) -> Vec<String> {
         self.workspace.as_ref().map(|w| w.projects_of(workspace_kind, r#ref)).unwrap_or_default()
+    }
+
+    /// What storage says its default account's id is ([`Resolvers::default_account`]).
+    pub fn default_account_fn(&mut self, f: impl Fn() -> futures::future::BoxFuture<'static, std::result::Result<String, String>> + Send + Sync + 'static) {
+        self.default_account = Some(Arc::new(f));
     }
 
     /// Register what a `kind`'s id is checked under: `f(id)` answers the canonical id (a name to its
@@ -743,10 +756,73 @@ pub fn mail_name(name: &str) -> String {
 }
 
 /// An approval as it leaves roll (a chat card): its route's body fields that can hold a value
-/// (`catalog::Row::redacts_body`) only as their length. The dashboard reads it whole.
+/// (`catalog::Row::redacts_body`) only as their length, no query string's words, and its route for a
+/// path that holds more than names. The dashboard reads it whole.
 pub fn outward(mut a: store::Approval) -> store::Approval {
     redact::outward(&a.method, &a.route, &a.path, &mut a.args);
+    a.query = a.query.map(|_| "…".into());
+    if !redact::path_of_names(&a.path) {
+        a.path = a.route.clone();
+    }
     a
+}
+
+/// Whether an approval as it leaves roll ([`outward`]) shows less than the request does: a length,
+/// something cut, a query, characters that hide, or more than a card holds. Such a card has no
+/// yes on it, only the approvals page's link, and a press of one is refused
+/// ([`Access::decide_from_chat`]).
+pub fn partial(a: &store::Approval) -> bool {
+    let (title, all, why) = (card_title(a), says_all(a), because(a));
+    let said = [&title, &all, &a.grant_name, &a.path].into_iter().chain(&why).chain(&a.resource).chain(&a.environment).chain(&a.scope_path).chain(&a.scope_index).chain(&a.scope_key).chain(&a.tool);
+    let said = said.map(String::as_str).collect::<Vec<_>>();
+    redact::is_partial(&a.args) || a.query.is_some() || a.path.contains('{') || !redact::fits_a_card(&a.args, &said) || said.iter().any(|s| one_line(s) != **s) || hides(&a.args.to_string())
+}
+
+/// An approval's card in one line: who asks to do what, to which thing, where. One yes for several
+/// actions names each, as the page does.
+pub fn card_title(a: &store::Approval) -> String {
+    let what = a.resource.as_deref().map_or_else(|| a.product.clone(), |r| format!("{} {r}", a.product));
+    let at = a.environment.as_deref().map(|e| format!(" in {e}")).unwrap_or_default();
+    let parts = a.parts();
+    let more: String = parts.iter().skip(1).map(|p| format!(", and {} {}{}{}", p.action, p.product, p.resource.map(|r| format!(" {r}")).unwrap_or_default(), p.environment.map(|e| format!(" in {e}")).unwrap_or_default())).collect();
+    one_line(&format!("{} wants to {} {what}{at}{more}", a.grant_name, a.action))
+}
+
+/// An approval's whole sentence: every resource or environment when none is named, a folder or a
+/// key, and what the title leaves out.
+pub fn says_all(a: &store::Approval) -> String {
+    one_line(&a.summary)
+}
+
+/// Why a guard asks though the token's rules allow it, and what its yes lets through after this
+/// request, as the approvals page says it.
+pub fn because(a: &store::Approval) -> Option<String> {
+    let flow = a.flow.iter().map(|w| format!("Flow guard: {w}. Approving lets this destination through for an hour."));
+    let unusual = a.unusual.iter().map(|w| format!("Unusual: {w}. Approving lets it through for the rest of the day."));
+    let why = flow.chain(unusual).collect::<Vec<_>>().join(" ");
+    (!why.is_empty()).then(|| one_line(&why))
+}
+
+/// Whether `s` holds characters that hide, turn around the text beside them, or break a line where
+/// none is seen.
+fn hides(s: &str) -> bool {
+    s.contains(|c: char| matches!(c, '\u{0085}' | '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{180e}' | '\u{2028}' | '\u{2029}' | '\u{3164}' | '\u{e0000}'..='\u{e0fff}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
+}
+
+/// Text on one line, without what hides: a name a request made up can't write a line of its own
+/// into a card.
+pub fn one_line(s: &str) -> String {
+    s.split(|c: char| c.is_whitespace() || c.is_control() || hides(c.encode_utf8(&mut [0; 4]))).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+/// `s` in at most `max` characters: its start and its end, with `…` for what's between.
+pub fn shortened(s: &str, max: usize) -> String {
+    let n = s.chars().count();
+    if n <= max {
+        return s.to_string();
+    }
+    let end = max / 2;
+    s.chars().take(max - end - 1).chain(['…']).chain(s.chars().skip(n - end)).collect()
 }
 
 /// Who is mailed about a new approval: the people who can decide it, at most
@@ -960,6 +1036,8 @@ pub struct Access {
     pub step_up_reach: std::sync::OnceLock<StepUpReach>,
     /// Who hears what happens to grants: roll code, for bots' turns' grants ([`turns::GrantEvents`]).
     pub(crate) grant_events: std::sync::OnceLock<Arc<dyn turns::GrantEvents>>,
+    /// Storage's default account, once learned: it never changes.
+    pub(crate) default_account: std::sync::OnceLock<String>,
 }
 
 /// [`Access::lifetime_cap`].
@@ -992,7 +1070,44 @@ impl Access {
         let store = Store::with_audit_key(db, config.audit_key.clone())?;
         // Every node says which key it seals with, rotating or not.
         let reseal_heartbeat = reseal::start_heartbeat(&store.db, config.sealer.as_ref());
-        Ok(Arc::new(Access { store, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), person_hooks: Default::default(), elevation_hooks: Default::default(), limiter: Default::default(), sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), dpop_seen: Default::default(), policy_cache: Default::default(), patterns: Default::default(), lifetime_cap: Default::default(), _reseal_heartbeat: reseal_heartbeat, step_up_reach: Default::default(), grant_events: Default::default() }))
+        Ok(Arc::new(Access { store, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), person_hooks: Default::default(), elevation_hooks: Default::default(), limiter: Default::default(), sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), dpop_seen: Default::default(), policy_cache: Default::default(), patterns: Default::default(), lifetime_cap: Default::default(), _reseal_heartbeat: reseal_heartbeat, step_up_reach: Default::default(), grant_events: Default::default(), default_account: Default::default() }))
+    }
+
+    /// Learn storage's default account before one of its requests is decided, so that naming it is
+    /// naming none ([`evaluate::storage_account`]) and a rule for `<its id>/logs` is about `logs`.
+    /// Nothing for another product. Until it's known, each request asks for itself, side by side:
+    /// storage keeps the question through a move as long as it keeps the request itself, so nobody
+    /// waits longer than without it. `Err`: storage couldn't say, and the request can't be decided.
+    pub(crate) async fn learn_default_account(&self, product: &str) -> std::result::Result<(), String> {
+        let Some(ask) = self.resolvers.default_account.as_ref().filter(|_| product == "storage") else { return Ok(()) };
+        if self.default_account.get().is_some() {
+            return Ok(());
+        }
+        match ask().await {
+            Ok(id) => {
+                let _ = self.default_account.set(id);
+                Ok(())
+            }
+            Err(_) if self.default_account.get().is_some() => Ok(()),
+            Err(e) => Err(format!("storage couldn't say which account is the default one ({e}): try again")),
+        }
+    }
+
+    /// Learn it from the start ([`Access::learn_default_account`]), in the background and until
+    /// storage has said it, so that hardly any request is the one that asks.
+    pub fn start_default_account(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                let Some(a) = weak.upgrade() else { return };
+                match a.learn_default_account("storage").await {
+                    Ok(()) => return,
+                    Err(e) => tracing::debug!(error = %e, "access: asked again in a second"),
+                }
+                drop(a);
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        });
     }
 
     /// The resource of `kind` named `id`, with its project and environment filled in.
@@ -1013,8 +1128,16 @@ impl Access {
     /// [`Access::resource_as`] reading each project's trust basis once in `memo` (one request's
     /// resources: a list's items, a product's second checks).
     pub fn resource_with(&self, person: bool, product: &str, kind: &str, id: &str, memo: &mut TrustMemo) -> Resource {
-        // A git URL names its repo with or without `.git`.
-        let (product, kind, id) = if kind == "git-repo" { (product, "repo", id.trim_end_matches(".git")) } else { (product, kind, id) };
+        // A git URL names its repo with or without `.git`, and so may any route of roll code's.
+        // The rest of the name stays as it was asked for: rules and canvases find the repo
+        // whatever its case (`roll_auth::scope`, `Workspace::projects_of_repo`), and a refusal
+        // that named it as it's stored would tell a caller who can't see it that it's there.
+        let (product, kind, id) = if matches!(kind, "git-repo" | "repo") { (product, "repo", roll_auth::scope::bare_repo(id)) } else { (product, kind, id) };
+        // A bucket of storage's default account goes by its name alone, whoever names the account.
+        let id = match self.default_account.get() {
+            Some(account) if product == "storage" => id.strip_prefix(account.as_str()).and_then(|rest| rest.strip_prefix('/')).unwrap_or(id),
+            _ => id,
+        };
         // Nothing's id has a NUL in it (a path's `%00`), and Postgres won't look one up: that's
         // something nobody has, not something that couldn't be read.
         if id.contains('\0') {
@@ -1080,7 +1203,9 @@ impl Access {
                 None
             })
         });
-        Resource { product: product.into(), id: Some(id), project, also_in: projects, environment: resolved.and_then(|r| r.environment), protected, unread, ..Default::default() }
+        // Its account may be named in a rule too.
+        let also_id = self.default_account.get().filter(|_| product == "storage" && !id.contains('/')).map(|account| format!("{account}/{id}"));
+        Resource { product: product.into(), id: Some(id), also_id, project, also_in: projects, environment: resolved.and_then(|r| r.environment), protected, unread, ..Default::default() }
     }
 
     /// The workspace project `workspace_kind ref` is at home in, if it has one it can read.
@@ -2281,6 +2406,14 @@ impl Access {
                 && me.widens(&a)?.is_some_and(|r| me.needs_step_up(&r))
             {
                 return Err(Error::Forbidden(format!("approving this gives rules that could reveal or administer something, which takes a recent sign-in a chat button can't confirm: approve it at {}", me.approval_url(&approval))));
+            }
+            // Nor can someone approve what their card couldn't show them.
+            if approve
+                && let a = me.store.approval(&approval)?
+                && a.state == "pending"
+                && partial(&outward(a))
+            {
+                return Err(Error::Forbidden(format!("a chat card can't show all of what this does: open it in roll to see, and approve it there: {}", me.approval_url(&approval))));
             }
             let r = me.decide(&approval, approve, &by, None, None);
             // Already decided or expired: bring the card up to date as well.

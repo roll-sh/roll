@@ -3078,7 +3078,7 @@ impl Store {
     /// this route's, about `resource` or what's under it (after `sep`).
     pub fn replay_rows(&self, since: i64, grants: Option<&[String]>, route: Option<(&str, &str, char)>, limit: usize) -> Result<Vec<crate::simulate::Replayed>> {
         let mut sql = String::from(
-            "SELECT id, at, grant_id, user_id, source, method, route, product, action, resource, decision FROM audit WHERE at >= ? AND source IN ('api', 'mcp', 'session') AND method <> '' AND product IS NOT NULL AND action IS NOT NULL",
+            "SELECT id, at, grant_id, user_id, source, method, route, product, action, resource, decision, CASE WHEN route LIKE '%/v1/tasks/batch' THEN args END FROM audit WHERE at >= ? AND source IN ('api', 'mcp', 'session') AND method <> '' AND product IS NOT NULL AND action IS NOT NULL",
         );
         let mut args: Vec<code_sql::Value> = vec![code_sql::Value::Int(since)];
         if let Some(ids) = grants {
@@ -3101,6 +3101,7 @@ impl Store {
         args.push(code_sql::Value::Int(limit as i64));
         Ok(self.db.read(|c| {
             c.query(&sql, args.as_slice(), |r| {
+                let args: Value = r.get::<_, Option<String>>(11)?.and_then(|a| serde_json::from_str(&a).ok()).unwrap_or_default();
                 Ok(crate::simulate::Replayed {
                     id: r.get(0)?,
                     at: r.get(1)?,
@@ -3113,6 +3114,8 @@ impl Store {
                     action: r.get(8)?,
                     resource: r.get(9)?,
                     decision: r.get(10)?,
+                    names: args["names"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect(),
+                    more: args["more"].as_u64().is_some(),
                 })
             })
         })?)

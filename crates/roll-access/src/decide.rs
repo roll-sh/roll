@@ -368,12 +368,17 @@ impl Access {
             return Ok(Err(Decision::deny("no grant can call this route: it's the operator's")));
         };
         let row = found.row;
-        let params = found.params.unwrap_or_default();
-        if !row.body_shape_ok(req.body) {
-            return Ok(Err(Decision::deny("the body isn't the JSON this route reads")));
+        let mut params = found.params.unwrap_or_default();
+        row.read_headers(req.headers, &mut params);
+        if let Err(why) = row.check_body(req.body.filter(|_| row.reads_body())) {
+            return Ok(Err(Decision::deny(why)));
+        }
+        let about = if crate::evaluate::lends_bucket(row, &params, req.body) { "storage" } else { row.product };
+        if let Err(why) = self.learn_default_account(about).await {
+            return Ok(Err(Decision::deny(why)));
         }
         // A folder or a storage account the gate refuses before deciding is refused here too.
-        if let Some(why) = crate::evaluate::bad_folder(row, uri.query()).or_else(|| crate::evaluate::storage_account(row, uri.query(), req.headers).err()) {
+        if let Some(why) = crate::evaluate::bad_folder(row, uri.query()).or_else(|| crate::evaluate::storage_account(self, row, uri.query(), req.headers).err()) {
             return Ok(Err(Decision::deny(why)));
         }
         // Decided as the gate decides: the request's headers (a create's `X-Roll-Project`), the
@@ -443,7 +448,7 @@ impl Access {
         let target = &loc.target;
         let mut action = loc.action;
         let asked = action;
-        let more: Vec<Action> = if loc.whole { loc.raised.into_iter().chain(row.needs_too.zip(loc.body).map(|(f, b)| f(b)).unwrap_or_default()).collect() } else { Vec::new() };
+        let more: Vec<Action> = if loc.whole { loc.raised.into_iter().chain(row.needs_too.map(|f| f(loc.body.unwrap_or(&Value::Null))).unwrap_or_default()).collect() } else { Vec::new() };
         // The guardrails, as the gate holds the request: an admin's token passes them only when the
         // policy exempts admins; an agent's call meets the entries for agents too.
         let agent = agent && !session;

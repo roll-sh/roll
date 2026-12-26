@@ -375,7 +375,7 @@ pub(crate) fn target(access: &Access, row: &Row, path: &str, params: &[(String, 
     // names it so), and anything else in another account (lists, keys, roles) is about the product
     // as a whole. An account named ambiguously is refused before anyone asks (it's the product as a
     // whole here, so whoever asks anyway gets the strictest answer).
-    let account = match storage_account(row, query, headers) {
+    let account = match storage_account(access, row, query, headers) {
         Ok(a) => a,
         Err(_) => return Target::Product { product },
     };
@@ -446,12 +446,26 @@ pub(crate) fn target(access: &Access, row: &Row, path: &str, params: &[(String, 
 }
 
 /// The storage account a storage request names, read as storage reads it (one function,
-/// [`roll_auth::account_named`]), or why it's refused.
-pub(crate) fn storage_account(row: &Row, query: Option<&str>, headers: &axum::http::HeaderMap) -> Result<Option<String>, String> {
+/// [`roll_auth::account_named`]), or why it's refused. The default account named by its id is
+/// `None`, as it is unnamed: one bucket has one name in rules, lists and the audit log, however it
+/// was asked for. Whoever decides by it calls [`Access::learn_default_account`] first and refuses
+/// when that fails; an audit row doesn't wait, and names the account as it was asked for until then.
+pub(crate) fn storage_account(access: &Access, row: &Row, query: Option<&str>, headers: &axum::http::HeaderMap) -> Result<Option<String>, String> {
     if row.product != "storage" {
         return Ok(None);
     }
-    roll_auth::account_named(headers, query)
+    let named = roll_auth::account_named(headers, query)?;
+    Ok(named.filter(|account| access.default_account.get() != Some(account)))
+}
+
+/// Whether a request of another product hands over a bucket ([`Row::lends`], as [`lend_outcome`]
+/// reads it): a rule about that bucket may say its account ([`Access::learn_default_account`]).
+pub(crate) fn lends_bucket(row: &Row, params: &[(String, String)], body: Option<&Value>) -> bool {
+    match row.lends {
+        Some(catalog::Lend::Path(kind, _)) => params.iter().any(|(k, v)| k == kind && v == "bucket"),
+        Some(catalog::Lend::Each(f)) => body.is_some_and(|b| f(b).iter().any(|l| l.kind == "bucket")),
+        Some(catalog::Lend::Own(_) | catalog::Lend::OwnPath(_)) | None => false,
+    }
 }
 
 /// The lists of items a list answer holds: `items` names one (`{"items": [...]}`), else the answer
@@ -536,7 +550,7 @@ impl Ctx {
     fn audit_decided(&self, row: Option<&Row>, action: Option<Action>, resource: Option<String>, decision: &str, approval: Option<&str>, status: StatusCode, rule: Option<crate::decided::Decided>) {
         // Something in a named storage account that isn't one bucket (its list, keys, roles) is
         // about that account.
-        let resource = resource.or_else(|| self.list_prefix.clone());
+        let resource = resource.or_else(|| self.list_prefix.clone()).map(|r| crate::redact::resource(row, r));
         if self.session {
             // A person's request that changes something is a row; their reads aren't.
             let Some(by) = &self.by else { return };
@@ -1093,7 +1107,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // The rules it's asked under, and those of the grant that asked a bot's turn ([`asks_more`]).
     let mut asked_under = vec![(*scope).clone()];
     let (mut parts, body) = req.into_parts();
-    let params: Vec<(String, String)> = match found.params {
+    let mut params: Vec<(String, String)> = match found.params {
         Some(p) => p,
         None => {
             use axum::extract::FromRequestParts;
@@ -1103,6 +1117,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             }
         }
     };
+    row.read_headers(&parts.headers, &mut params);
     // A person's own call (a review of someone else's change request): their session decides it,
     // never a token, whoever holds it (their own, `roll login`'s, an agent's, a workload's), and
     // never a call through roll's MCP server, even on their session: an agent would be acting
@@ -1137,7 +1152,11 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         ctx.audit(Some(row), None, None, "deny", None, StatusCode::BAD_REQUEST);
         return deny(StatusCode::BAD_REQUEST, "bad_request", why, json!({}));
     }
-    ctx.list_prefix = match storage_account(row, original.query(), &parts.headers) {
+    if let Err(why) = access.learn_default_account(row.product).await {
+        ctx.audit(Some(row), None, None, "deny", None, StatusCode::SERVICE_UNAVAILABLE);
+        return deny(StatusCode::SERVICE_UNAVAILABLE, "unavailable", why, json!({}));
+    }
+    ctx.list_prefix = match storage_account(&access, row, original.query(), &parts.headers) {
         Ok(a) => a,
         Err(why) => {
             ctx.audit(Some(row), None, None, "deny", None, StatusCode::BAD_REQUEST);
@@ -1150,16 +1169,28 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     let mut body = Some(body);
     // A bot's turn's new project names the org it goes in (its space: the crossing below).
     let turn_project = crate::turns::is_turn(&ctx.grant.created_by) && ctx.method == "POST" && ctx.route == "/v1/workspace/projects";
-    if row.needs_body() || (row.own_deploy && ctx.mcp.is_some()) || turn_project {
+    if row.reads_body() || (row.own_deploy && ctx.mcp.is_some()) || turn_project {
         match axum::body::to_bytes(body.take().unwrap_or_default(), MAX_BODY).await {
             Ok(b) => buffered = Some(b),
-            Err(_) => return deny(StatusCode::PAYLOAD_TOO_LARGE, "too_large", format!("the body is over {} MiB", MAX_BODY >> 20), json!({})),
+            Err(_) => {
+                ctx.audit(Some(row), None, None, "deny", None, StatusCode::PAYLOAD_TOO_LARGE);
+                return deny(StatusCode::PAYLOAD_TOO_LARGE, "too_large", format!("the body is over {} MiB", MAX_BODY >> 20), json!({}));
+            }
         }
     }
-    let json_body = buffered.as_ref().and_then(|b| serde_json::from_slice::<Value>(b).ok());
-    if !row.body_shape_ok(json_body.as_ref()) {
-        ctx.audit(Some(row), None, None, "deny", None, StatusCode::BAD_REQUEST);
-        return deny(StatusCode::BAD_REQUEST, "bad_request", if row.array_body { "the body is a JSON array".into() } else { "the body is a JSON object".into() }, json!({}));
+    // One it can't read is refused before anything is decided, asked or counted.
+    let json_body = match buffered.as_deref().map_or(Ok(None), |b| row.body(b)) {
+        Ok(v) => v,
+        Err(why) => {
+            ctx.audit(Some(row), None, None, "deny", None, StatusCode::BAD_REQUEST);
+            return deny(StatusCode::BAD_REQUEST, "bad_request", why, json!({}));
+        }
+    };
+    if lends_bucket(row, &params, json_body.as_ref())
+        && let Err(why) = access.learn_default_account("storage").await
+    {
+        ctx.audit(Some(row), None, None, "deny", None, StatusCode::SERVICE_UNAVAILABLE);
+        return deny(StatusCode::SERVICE_UNAVAILABLE, "unavailable", why, json!({}));
     }
     let mut target = {
         let (a, q, h, path) = (access.clone(), original.query().map(str::to_string), parts.headers.clone(), original.path().to_string());
@@ -1688,6 +1719,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     if let Some((index, n)) = guard.hit() {
         let allowed_by = if outcome == Outcome::Deny { None } else { decided(rule) };
         let outside = crate::guardrails::outside(n, &target);
+        let resource = guard.named(row).or(resource);
         ctx.audit_decided(Some(row), Some(action), resource.clone(), "deny", None, StatusCode::FORBIDDEN, Some(crate::guardrails::decided(index, n, allowed_by, outside.clone())));
         return crate::guardrails::refusal(index, n, outside.as_ref());
     }
@@ -2216,6 +2248,12 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         let reach = scope.indices_reaching_within(within_scope.as_deref(), r, action, approved_ask);
         parts.extensions.insert(roll_auth::IndexScope(reach));
     }
+    // What the guardrails keep of secrets it finds out itself: a backup's environments, a value's
+    // references. On any product's request: deleting a project asks secrets too.
+    let guarded = guard.guarded(&access, "secrets");
+    if let Some(g) = &guarded {
+        parts.extensions.insert(g.clone());
+    }
     parts.extensions.insert(roll_auth::TurnGrant(crate::turns::is_turn(&ctx.grant.created_by)));
     parts.extensions.insert(roll_auth::Grant {
         id: ctx.grant.id.as_str().into(),
@@ -2340,7 +2378,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     } else {
         resp
     };
-    let mut resp = resp;
+    let mut resp = crate::guardrails::say_left_out(resp, guarded.as_ref());
     // A route that refused with a limit of its own (the MCP gateway's, on an upstream) says which
     // limit that was: the grant's allowance isn't written over it.
     if let Some((rate, remaining, reset)) = limit.filter(|_| !resp.headers().contains_key("ratelimit-limit")) {
@@ -2365,6 +2403,10 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         let approval_used = approved.as_ref().map(|a| a.id.to_string());
         // Each row names the rule that allowed or asked its own check.
         ctx.about = None;
+        // A batch's are named together in its one row.
+        if row.names_many() && !seconds.is_empty() {
+            ctx.args = Some(crate::audit::names(row, seconds.drain(..).filter_map(|(_, _, r, _)| r).collect()));
+        }
         ctx.row_id = row_id.take();
         ctx.audit_decided(Some(row), Some(own.0), own.1, decision, approval_used.as_deref(), resp.status(), crate::decided::with_unmet(quota_decided.clone().or_else(|| decided(own_rule)), &unmet));
         ctx.row_id = None;
@@ -2574,7 +2616,8 @@ pub(crate) async fn lend_outcome(access: &Arc<Access>, row: &'static Row, params
             (Some(kind), Some(r#ref)) => vec![catalog::Lent { kind, r#ref, action: Action::Reveal, folder: None, key: None }],
             _ => return Some(Lending { outcome: Outcome::Deny, product: row.product, action: Action::Reveal, id: "a link this route doesn't name".into(), every: "a link this route doesn't name".into(), asks: Vec::new(), all: Vec::new(), folder: None, key: None, grants: Vec::new(), reads: Vec::new(), rule: None }),
         },
-        catalog::Lend::Each(f) => f(body?),
+        catalog::Lend::Each(f) | catalog::Lend::Own(f) => f(body?),
+        catalog::Lend::OwnPath(f) => f(params),
     };
     if lent.is_empty() {
         return None;
@@ -3041,7 +3084,7 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
                     route: &route,
                     path: &path,
                     query: query.as_deref(),
-                    summary,
+                    summary: crate::one_line(&summary),
                     args,
                     tool: tool.as_deref(),
                     request_hash,
@@ -3082,7 +3125,9 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
         if !enough(&decided) || asks_more(ctx, asked_under, agents_ask, agent).await? {
             return Err(Box::new(deny(StatusCode::FORBIDDEN, "approval_short", format!("{} was approved, but that isn't enough for what this needs now (roll's policy or the token's rules changed since it was asked): send the request again to ask for the rest", decided.id), json!({ "approval": decided.id }))));
         }
-        decided_again(ctx, &GateRequest { method: &ctx.method, path: path_and_query, headers, body: serde_json::from_slice::<Value>(body).ok().as_ref(), raw: Some(body), agent }).await?;
+        // A row decided by its body got here with one the gate could read; the others don't need it.
+        let json = row.body(body).ok().flatten();
+        decided_again(ctx, &GateRequest { method: &ctx.method, path: path_and_query, headers, body: json.as_ref(), raw: Some(body), agent }).await?;
     }
     let url = format!("{}/dashboard/access/approvals?id={}", access.config.web_url.trim_end_matches('/'), decided.id);
     match decided.state.as_str() {
@@ -3316,7 +3361,10 @@ async fn lands_public(access: &Arc<Access>, lands: crate::catalog::Lands, params
             Lands::Preview => place(r.resolve("preview-repo", &session)).map(|p| format!("a preview's change on {p}")),
             Lands::OutIf(sends) => sends(&body),
             Lands::Subject => {
-                let (kind, id) = (body["subject"]["kind"].as_str().unwrap_or_default(), body["subject"]["id"].as_str().unwrap_or_default());
+                let (kind, id) = {
+                    let subject = catalog::inside(&body, &catalog::SUBJECT);
+                    (subject["kind"].as_str().unwrap_or_default(), subject["id"].as_str().unwrap_or_default())
+                };
                 public_repo(matches!(kind, "change" | "work").then(|| r.resolve(kind, id)).flatten())
             }
             Lands::Session => public_repo(r.resolve("bot-session", &session)),

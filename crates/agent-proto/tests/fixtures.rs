@@ -439,6 +439,7 @@ fn commands() -> Vec<Command> {
             attachments: vec![],
             orchestrator: false,
             bot_turn: None,
+            guide: None,
         },
         Command::ThreadCreate {
             project: prj(),
@@ -454,6 +455,7 @@ fn commands() -> Vec<Command> {
             attachments: vec![],
             orchestrator: true,
             bot_turn: None,
+            guide: None,
         },
         Command::BotStart {
             project: Some(prj()),

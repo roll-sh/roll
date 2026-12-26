@@ -69,6 +69,7 @@ async fn agents_cant_read_the_daemons_data_and_still_work_in_their_worktree() {
         attachments: Vec::new(),
         orchestrator: false,
         bot_turn: None,
+        guide: None,
     })
     .await;
     let Reply::Created { id } = reply else { panic!("thread.create: {reply:?}") };
@@ -158,6 +159,7 @@ async fn agents_cant_read_the_daemons_data_and_still_work_in_their_worktree() {
         attachments: Vec::new(),
         orchestrator: false,
         bot_turn: turn.clone(),
+        guide: None,
     })
     .await
     else {
@@ -186,6 +188,7 @@ async fn agents_cant_read_the_daemons_data_and_still_work_in_their_worktree() {
         attachments: Vec::new(),
         orchestrator: false,
         bot_turn,
+        guide: None,
     };
     let Reply::Created { id: made } = host.run_framed("make-1".into(), "agent:rev".into(), create(turn.clone()), None, full).await else { panic!("create") };
     assert_eq!(mode(&made).await, RuntimeMode::FullAccess);

@@ -39,6 +39,8 @@ pub struct AccessCard {
     pub detail: String,
     /// Delete or deploy: Approve is styled as dangerous.
     pub destructive: bool,
+    /// It can't show all of what would run: no Approve on it, only Deny and the link in `detail`.
+    pub partial: bool,
     /// Decided: who, and what ("approved", "denied", "expired").
     pub decided: Option<(String, String)>,
 }
@@ -60,16 +62,17 @@ pub(crate) fn parse(v: &str) -> Option<(&str, bool)> {
 }
 
 fn card(c: &AccessCard) -> RequestCard {
-    let kind = match &c.decided {
-        Some((by, answer)) => RequestKind::Answered { by: by.clone(), answer: answer.clone() },
-        None => RequestKind::Approval {
-            choices: vec![
-                Choice { label: "Approve".into(), value: value(&c.approval, true), style: if c.destructive { ChoiceStyle::Danger } else { ChoiceStyle::Primary } },
-                Choice { label: "Deny".into(), value: value(&c.approval, false), style: ChoiceStyle::Default },
-            ],
-        },
-    };
-    RequestCard { title: c.title.clone(), detail: Some(c.detail.clone()), kind }
+    let deny = Choice { label: "Deny".into(), value: value(&c.approval, false), style: ChoiceStyle::Default };
+    let mut card = RequestCard { title: c.title.clone(), detail: Some(c.detail.clone()), kind: RequestKind::Approval { choices: vec![deny] } };
+    if let Some((by, answer)) = &c.decided {
+        card.kind = RequestKind::Answered { by: by.clone(), answer: answer.clone() };
+    } else if !c.partial
+        && card.is_whole()
+        && let RequestKind::Approval { choices } = &mut card.kind
+    {
+        choices.insert(0, Choice { label: "Approve".into(), value: value(&c.approval, true), style: if c.destructive { ChoiceStyle::Danger } else { ChoiceStyle::Primary } });
+    }
+    card
 }
 
 fn message(channel: &str, c: &AccessCard) -> code_chat::slack::Message {

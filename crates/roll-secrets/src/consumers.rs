@@ -287,11 +287,16 @@ impl Secrets {
             Refusal::NotAllowed(why) => Refusal::NotAllowed(format!("{why}: binding a roll:// reference needs reveal allowed there, since it's read as you at every use (an approval can't stand in for it)")),
             e => e,
         })?;
+        // What its value takes from elsewhere is read as them later too, when no guardrail is asked.
+        self.kept_values(&project, &r.env, &r.path, Some(std::slice::from_ref(&r.key)), caller).map_err(|e| match e {
+            Error::PolicyNever(why, _) => Refusal::NotAllowed(why),
+            e => e.into(),
+        })?;
         // Lasting access where approved reveals are asked: an approval for exactly this binding.
         let reader = resource.consumer();
         let l = crate::reveal_requests::Lasting::new("reference", reader.clone(), &r.env, [r.path.clone()], Some(vec![r.key.clone()]), reader);
         // The product keeps the binding, so the approval isn't recorded here (`lasting.rs`).
-        caller.need_lasting(&crate::access::Scope::at(&project, &r.env, &r.path), "binding a roll:// reference read as you at every use", l)?.not_kept();
+        caller.need_lasting(&crate::access::Scope::at(&project, &r.env, &r.path).key(&r.key), "binding a roll:// reference read as you at every use", l)?.not_kept();
         let maker = match runtime_env {
             Some(env) if env == r.env => Maker(format!("{by}{RUNTIME}{env}")),
             _ => Maker(by),

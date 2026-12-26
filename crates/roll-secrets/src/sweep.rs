@@ -5,7 +5,7 @@
 //!
 //! One lease holder sweeps each queue. Claims still protect individual items across a handoff.
 
-use crate::access::{Action, Caller, Scope};
+use crate::access::{Action, Caller, Scope, Takes};
 use crate::envs;
 use crate::links::{Link, Mode, SourceFailed};
 use crate::write::{Applied, Item, ItemAction, retire, seal_parts};
@@ -370,7 +370,9 @@ impl Secrets {
         // As ending one: whoever may delete there, or the caller it was issued to (the person,
         // through any of their sessions and tokens: `Secrets::yours`) while it may still reveal there (keeping another's credential alive is as much theirs to decide).
         let at = Scope::at(project, &env, &l.path);
-        if !caller.allows(Action::Delete, &at) {
+        // Whoever may, it keeps a credential read there alive.
+        caller.kept(Action::Reveal, &at)?;
+        if !caller.allows(Action::Delete, &at.takes(Takes::Nothing)) {
             caller.need(Action::Reveal, &at)?;
             let by: Option<String> = self.db.read(|c| c.query_row("SELECT issued_by FROM leases WHERE id = ?", [id], |r| r.get(0)))?;
             if !by.map(|b| self.yours(&b, caller)).transpose()?.unwrap_or(false) {
@@ -418,7 +420,8 @@ impl Secrets {
         self.project(project)?;
         let l = self.lease(project, id)?;
         let env = l.environment;
-        let at = Scope::at(project, &env, &l.path);
+        // Ending a credential deletes nothing that's kept there: no guardrail stops it.
+        let at = Scope::at(project, &env, &l.path).takes(Takes::Nothing);
         if !caller.allows(Action::Delete, &at) {
             caller.need(Action::Reveal, &at)?;
             let by: Option<String> = self.db.read(|c| c.query_row("SELECT issued_by FROM leases WHERE id = ?", [id], |r| r.get(0)))?;

@@ -578,6 +578,13 @@ impl Workspace {
         Ok(self.db.read(|c| c.query("SELECT project_id FROM resources WHERE kind = ? AND ref = ? ORDER BY project_id", [kind, r#ref], |r| r.get(0)))?)
     }
 
+    /// [`Workspace::projects_of`] for a repo by its name (`owner/name`), however the request or a
+    /// canvas spells it: in any case, with `.git` or without.
+    pub fn projects_of_repo(&self, repo: &str) -> Result<Vec<String>> {
+        let name = roll_auth::scope::bare_repo(repo).to_ascii_lowercase();
+        Ok(self.db.read(|c| c.query("SELECT DISTINCT project_id FROM resources WHERE kind = ? AND lower(ref) IN (?, ?) ORDER BY project_id", [Kind::Repo.as_str(), name.as_str(), &format!("{name}.git")], |r| r.get(0)))?)
+    }
+
     /// The refs of `kind` on any project's canvas that are one of `names` but for case (ASCII), as
     /// each canvas has them: a canvas keeps a ref as it was placed, and a repo's name is one
     /// whatever its case.

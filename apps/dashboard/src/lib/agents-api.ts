@@ -1791,6 +1791,8 @@ export type Command =
       orchestrator?: boolean;
       /** The roll bot's turn whose token made it (the relay sets it): `bot.lower` reaches it. */
       bot_turn?: string;
+      /** A roll bot made it (the relay sets it): the project's instructions from its default branch. */
+      guide?: string;
     }
   /**
    * A roll bot's turn (docs/code/bots.md §5.2): only roll's relay sends it (the commands route
@@ -3164,6 +3166,7 @@ export const commandD: Decoder<Command> = tagged("type", {
       attachments: optional(array(attachmentD)),
       orchestrator: optional(bool),
       bot_turn: optional(str),
+      guide: optional(str),
     }),
   ),
   "bot.start": cmd<"bot.start">(

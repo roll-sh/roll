@@ -293,7 +293,9 @@ pub struct MemberEvent {
     /// event after its write. An org's (docs/orgs.md) are `org.create`, `org.update`, `org.rename`,
     /// `org.delete`, `org.invite`, `org.invite_revoke`, `org.accept`, `org.decline`, `org.role`,
     /// `org.visibility`, `org.remove`, `org.leave`, and `org.lost` (as `group.lost`: the org and its projects, for a
-    /// person removed, gone or demoted), with the org's id as `project`; and `project.transfer`.
+    /// person removed, gone or demoted, or a project that left the org) and `org.project_left`
+    /// (the project and the namespace it went to), with the org's id as `project`; and
+    /// `project.transfer`.
     pub action: String,
     pub project: String,
     pub actor: String,

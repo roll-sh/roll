@@ -272,6 +272,15 @@ async fn run(
             out = rx.recv() => {
                 // The channel only closes once the registry dropped this link.
                 let Some(f) = out else { return kicked(close.reason()) };
+                // Decided on this link's own hello, as the ceiling is: the row's may be another
+                // daemon's (a frame sent again after the link dropped).
+                if let RelayFrame::Command { id, by, command, .. } = &f {
+                    let why = crate::bots::checkout::refused(code, &machine.id, by, command, hellos.borrow().as_ref());
+                    if let Some(why) = why {
+                        code.agents.replied(&machine.id, id, super::error(agent_proto::ErrorCode::Conflict, &why));
+                        continue;
+                    }
+                }
                 let f = within_hello(f, &hellos.borrow());
                 if socket.send(text(&f)).await.is_err() {
                     return End::Gone;

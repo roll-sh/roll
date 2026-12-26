@@ -11,7 +11,7 @@
 //! the window's end), `closed_at` (the closing digest is signed: no recovery), `purged_at` (its
 //! rows are gone; only the key and registries wait).
 
-use crate::access::{Action, Caller, Everything, Scope};
+use crate::access::{Action, Caller, Everything, Scope, Takes};
 use crate::chain::{self, Digest};
 use crate::{Error, Result, Secrets, audit, names};
 use code_sql::{OptionalExtension, params};
@@ -237,6 +237,7 @@ impl Secrets {
         if !caller.allows(Action::Admin, &Scope::project(project)) {
             return Err(Error::Forbidden(format!("{name} holds secrets: only an admin of its secrets may delete it")));
         }
+        caller.kept(Action::Delete, &Scope::project(project))?;
         let what = held.describe();
         let confirm = axum::extract::Query::<std::collections::HashMap<String, String>>::try_from_uri(&request.uri).ok().and_then(|q| q.0.get("confirm").cloned());
         if confirm.as_deref() != Some(name) && confirm.as_deref() != Some(project) {
@@ -391,6 +392,7 @@ impl Secrets {
         if !self.may_recover(project, caller)? {
             return Err(unknown());
         }
+        caller.kept(Action::Admin, &Scope::project(project).takes(Takes::All))?;
         match state {
             Some((Some(_), None)) => {}
             Some((Some(_), Some(_))) => return Err(Error::Gone(format!("{project}'s recovery window ended: its secrets were purged"))),

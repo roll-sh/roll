@@ -249,6 +249,7 @@ pub fn status_of(e: &Error) -> (StatusCode, Option<&'static str>) {
         Error::Forbidden(_) => (StatusCode::FORBIDDEN, Some("forbidden")),
         Error::MakerUnreachable(_) => (StatusCode::FORBIDDEN, Some("maker_unreachable")),
         Error::NeedsSession(_) => (StatusCode::FORBIDDEN, Some("needs_session")),
+        Error::PolicyNever(..) => (StatusCode::FORBIDDEN, Some("policy_never")),
         Error::StepUpRequired(_) => (StatusCode::FORBIDDEN, Some("step_up_required")),
         Error::RevealApprovalRequired(_) => (StatusCode::FORBIDDEN, Some("reveal_approval_required")),
         Error::LastingApprovalRequired(..) => (StatusCode::FORBIDDEN, Some("lasting_approval_required")),
@@ -282,6 +283,9 @@ impl IntoResponse for Error {
             for (k, v) in ask.fields() {
                 body[k] = v;
             }
+        }
+        if let Error::PolicyNever(_, guardrail) = &self {
+            body["guardrail"] = (**guardrail).clone();
         }
         let mut r = (status, Json(body)).into_response();
         if let Error::Db(code_sql::Error::ReadOnly(_)) = self {

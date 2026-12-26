@@ -235,7 +235,7 @@ async function main() {
     return m?.online && m.info ? m : null;
   });
   const providers = online.info.providers.map((p) => p.id).sort();
-  check(JSON.stringify(providers) === JSON.stringify(["echo", "fake", "orchestrate"]), `providers: ${providers}`);
+  check(JSON.stringify(providers) === JSON.stringify(["claude", "echo", "fake", "orchestrate"]), `providers: ${providers}`);
   log("daemon online with the fake providers");
 
   // ── a project in a git repo, a thread ──

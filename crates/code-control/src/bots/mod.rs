@@ -12,6 +12,7 @@ pub(crate) mod access;
 pub(crate) mod api;
 pub(crate) mod assistant;
 pub(crate) mod authority;
+pub(crate) mod checkout;
 pub(crate) mod comments;
 pub(crate) mod credential;
 pub mod events;
@@ -425,6 +426,8 @@ pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
     ("bot_schedules", "untrusted_what", "TEXT"),
     // A routine's revision: every change compares it and swaps.
     ("bot_schedules", "rev", "INTEGER NOT NULL DEFAULT 0"),
+    // Whether a routine that waits for its person (`untrusted`) is on once they confirm it.
+    ("bot_schedules", "resumes", "INTEGER NOT NULL DEFAULT 1"),
     // What a declined card asked (its title is its person's): `{note, what}`, shown only while
     // the note is still that decline's, and only to whom `waiting` is.
     ("bot_schedules", "declined", "TEXT"),

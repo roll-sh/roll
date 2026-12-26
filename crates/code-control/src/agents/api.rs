@@ -951,6 +951,16 @@ async fn command(
             return Err(Error::Forbidden("the machine's daemon is too old to hold an agent's messages to auto_edit: update `roll` on it".into()));
         }
     }
+    // A bot's threads run without the checkout's own settings and hooks, or not at all. The link
+    // checks again on its daemon's hello; an offline machine's row says nothing of the one to come.
+    let by = sender(&caller);
+    let why = match code.agents.online(&m.id) {
+        true => crate::bots::checkout::refused(&code, &m.id, &by, &req.command, m.info.as_ref()),
+        false => crate::bots::checkout::wrong_agent(&by, &req.command),
+    };
+    if let Some(why) = why {
+        return Err(Error::Conflict(why));
+    }
     // Machine settings never carry a credential: refused here, before they reach the machine
     // (the daemon checks again).
     match &mut req.command {
@@ -1107,6 +1117,13 @@ async fn command(
     if let (true, Some(turn)) = (full_access, &turn) {
         // Before any of its threads can run so: outside text it reads waits for `bot.lower`.
         crate::bots::lower::may_run_full(&code, turn, &m.id)?;
+    }
+    // What a bot's thread is given in place of the checkout's own config is the relay's to say.
+    if let agent_proto::Command::ThreadCreate { project, guide, .. } = &mut req.command {
+        *guide = match caller.agent() {
+            Some(_) => Some(super::code::guide_for(&code, &caller, &m, project).await?),
+            None => None,
+        };
     }
     super::code::follow(&code);
     let granted = super::code::grant_for(&code, &caller, &m, &req.command).await?;

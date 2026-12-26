@@ -471,7 +471,7 @@ export interface Turn {
    * Why it holds, was refused, failed or stopped: `paused`, `plan_busy`, `plan_paced`, `budget`,
    * `no_unattended`, `asking`, `home_offline`, `home_starting`, `no_pool`; `estop`, `bot_stopped`, `cap`,
    * `declined`, `asker_no_plan`, `personal_bots_off`, `no_access`, `no_home`; `turn_minutes`,
-   * `stopped`; `no_report`, `home_refused`, `clone_failed`; `needs_input` on a done turn
+   * `stopped`; `no_report`, `home_refused`, `clone_failed`, `agent_no_checkout`; `needs_input` on a done turn
    * (`turnWhy` in bot-state.ts says each).
    */
   reason: string | null;
@@ -616,6 +616,8 @@ export interface BotRequest {
 export interface ManageRequest {
   /** Also `routine.standing` and `routine.confirm` (§5.12), and any a later roll adds: the title and body say those. */
   action: "delete" | "access" | "can_lead" | (string & {});
+  /** Why roll couldn't make the change after their yes; absent or null otherwise. */
+  error?: string | null;
   /** The bot it would change (its handle when it was asked, once it's gone). */
   bot: string | null;
   /** The bot that asks. */
@@ -1160,6 +1162,8 @@ export interface ScheduledAsk {
   created_by: string;
   created_at: number;
   updated_at: number;
+  /** Bumped by every change: `editSchedule` sends the one it showed, and a routine changed since is 409 `stale`. */
+  rev?: number;
   /** The flow guard's marks it keeps for good, because a token that had read outside text or
    * private data made or changed it (docs/mcp.md, "Hand-offs carry the marks"): each run starts
    * with them. Saving it in the person's session clears them. Null when it keeps none. */
@@ -1184,6 +1188,8 @@ export interface StandingApproval {
   service: string;
   /** The service's name when it was given, for the card. */
   service_name: string;
+  /** The project it's in: two may each have a service of that name. Null on one given before roll kept it. */
+  project_name?: string | null;
   environment: string;
   /** Who gave it and when (Unix seconds). */
   by: string;
@@ -1209,6 +1215,8 @@ export interface ScheduledAskInput {
   standing?: StandingApprovalInput[];
   /** PATCH, in its person's session: confirm a change made after reading outside text. */
   confirm?: boolean;
+  /** PATCH: the revision these words were written over; 409 `stale` when it changed since. A paused routine's person saving words of their own over it, in their session, confirms it. */
+  rev?: number;
   /** IANA; "UTC" when absent. */
   timezone?: string;
   /** On when absent. */

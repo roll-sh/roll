@@ -8,7 +8,7 @@
 //! approvers. Only who may change what is folder by folder: reading (untrusted readers, exposure)
 //! stays the environment's.
 
-use crate::access::{Action, Caller, Scope};
+use crate::access::{Action, Caller, Scope, Takes};
 use crate::envs::{self, EnvRow, Kind};
 use crate::{Error, Result, Secrets, audit, from_json, json, names};
 use code_sql::{Conn, OptionalExtension, params};
@@ -231,6 +231,7 @@ impl Secrets {
     pub(crate) fn set_folder_policy_as(&self, project: &str, slug: &str, path: &str, p: SetFolderPolicy, checked: bool, caller: &Caller) -> Result<FolderPolicy> {
         let path = names::path(path)?;
         caller.need(Action::Admin, &Scope::env(project, slug))?;
+        caller.kept(Action::Admin, &Scope::at(project, slug, &path).takes(Takes::All))?;
         self.decides_for_others(caller, &Scope::env(project, slug), &format!("/dashboard/projects/{project}/secrets?env={slug}"), "changing a folder's approvals")?;
         let approvals = p.approvals.unwrap_or(1);
         if !(1..=10).contains(&approvals) {
@@ -271,6 +272,7 @@ impl Secrets {
     pub fn delete_folder_policy(&self, project: &str, slug: &str, path: &str, caller: &Caller) -> Result<()> {
         let path = names::path(path)?;
         caller.need(Action::Admin, &Scope::env(project, slug))?;
+        caller.kept(Action::Admin, &Scope::at(project, slug, &path).takes(Takes::All))?;
         self.decides_for_others(caller, &Scope::env(project, slug), &format!("/dashboard/projects/{project}/secrets?env={slug}"), "removing a folder's approvals")?;
         self.project(project)?;
         let now = self.db.now_ms()?;

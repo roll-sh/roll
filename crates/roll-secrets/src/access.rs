@@ -56,24 +56,45 @@ pub struct Scope<'a> {
     /// The folder, answered or written key by key, each key asked again with [`Scope::key`]: a rule
     /// limited to some keys takes part in it (it then reads or writes those alone).
     pub by_key: bool,
+    /// How much of what it doesn't name it takes in, for roll's guardrails alone ([`Takes`]).
+    pub takes: Takes,
+}
+
+/// What an act takes in of what its [`Scope`] leaves out: what roll's guardrails (the policy's
+/// `never`, docs/permissions.md) ask, when one is about an environment, a folder or a key the scope
+/// doesn't name. Grants never read it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Takes {
+    /// As the act does: revealing or deleting somewhere is revealing or deleting all that's in it;
+    /// writing and managing are about what they name (a project's settings, an environment's name).
+    #[default]
+    ByAct,
+    /// Everything in it, whatever the act (a restore, how long old values are kept).
+    All,
+    /// Nothing but what it names: it's about something of the project's that is in no environment
+    /// (an encryption key, a CA).
+    Named,
+    /// It isn't the act itself, only a check of who may (ending a lease takes `delete`): no
+    /// guardrail is asked.
+    Nothing,
 }
 
 impl<'a> Scope<'a> {
     pub fn project(project: &'a str) -> Self {
-        Scope { project, env: None, path: None, whole: false, key: None, by_key: false }
+        Scope { project, env: None, path: None, whole: false, key: None, by_key: false, takes: Takes::ByAct }
     }
 
     /// The project as a whole, unfiltered (see [`Scope::whole`]).
     pub fn whole(project: &'a str) -> Self {
-        Scope { project, env: None, path: None, whole: true, key: None, by_key: false }
+        Scope { project, env: None, path: None, whole: true, key: None, by_key: false, takes: Takes::ByAct }
     }
 
     pub fn env(project: &'a str, env: &'a str) -> Self {
-        Scope { project, env: Some(env), path: None, whole: false, key: None, by_key: false }
+        Scope { project, env: Some(env), path: None, whole: false, key: None, by_key: false, takes: Takes::ByAct }
     }
 
     pub fn at(project: &'a str, env: &'a str, path: &'a str) -> Self {
-        Scope { project, env: Some(env), path: Some(path), whole: false, key: None, by_key: false }
+        Scope { project, env: Some(env), path: Some(path), whole: false, key: None, by_key: false, takes: Takes::ByAct }
     }
 
     /// Only key `key` of it.
@@ -84,6 +105,11 @@ impl<'a> Scope<'a> {
     /// Answered or written key by key (see [`Scope::by_key`]).
     pub fn by_key(self) -> Self {
         Scope { by_key: true, ..self }
+    }
+
+    /// See [`Takes`].
+    pub fn takes(self, takes: Takes) -> Self {
+        Scope { takes, ..self }
     }
 }
 
@@ -185,6 +211,11 @@ pub trait Grants: Send + Sync + std::fmt::Debug {
     fn each_grant(&self, f: &dyn Fn(&roll_auth::Grant) -> bool) -> bool {
         let _ = f;
         self.everything()
+    }
+    /// What roll's guardrails keep from the request these are the grants of (`never.rs`), if any is
+    /// about secrets. [`Grants::allows`] says no to it already; this is for saying why.
+    fn guarded(&self) -> Option<&roll_auth::Guarded> {
+        None
     }
 }
 
@@ -414,6 +445,9 @@ impl Grants for Narrowed {
     fn key_names(&self) -> Option<std::collections::BTreeSet<String>> {
         self.0.key_names()
     }
+    fn guarded(&self) -> Option<&roll_auth::Guarded> {
+        self.0.guarded()
+    }
 }
 
 /// One rule of roll-access's model for secrets: `project`, its environments and folders (all
@@ -453,7 +487,7 @@ pub fn sign_rule(project: &str, environments: Option<Vec<String>>, cas: &[String
     scope::Rule { resources: scope::Resources::Some(vec![scope::Selector::Id { id: project.into(), index: Some(index) }]), ..rule(project, environments, None, &[Action::Write]) }
 }
 
-fn scope_action(action: Action) -> roll_auth::scope::Action {
+pub(crate) fn scope_action(action: Action) -> roll_auth::scope::Action {
     use roll_auth::scope;
     match action {
         Action::Read => scope::Action::Read,
@@ -1195,7 +1229,7 @@ impl Caller {
         if self.grants.reaches_key(action, project, name) {
             return Ok(());
         }
-        self.need(action, &Scope::project(project))
+        self.need(action, &Scope::project(project).takes(Takes::Named))
     }
 
     /// Refused unless the caller may `action` at `at`. A reveal also asks for a session's recent
@@ -1236,8 +1270,10 @@ impl Caller {
     /// where the environment asks for approved reveals, a `lasting` approval of the person's for
     /// exactly `l` (docs/secrets.md, "Approved reveals"), never a look's. `at.env` `None`: every
     /// environment of the project that asks, each its own approval. Answers the approvals it used,
-    /// which the registration's own write records ([`crate::lasting::Lasted::record`]).
+    /// which the registration's own write records ([`crate::lasting::Lasted::record`]). Nothing asks
+    /// roll's guardrails once it runs as its maker, so what they keep of `at` is refused here.
     pub(crate) fn need_lasting(&self, at: &Scope<'_>, what: &str, l: crate::reveal_requests::Lasting) -> crate::Result<crate::lasting::Lasted> {
+        self.kept(Action::Reveal, at)?;
         self.need_fresh(at.project, at.env, what)?;
         match &self.reveal_gate {
             Some(g) => g.lasting(self, at.project, &crate::reveal_requests::Lasting { environment: at.env.unwrap_or_default().to_string(), ..l }),
@@ -1259,6 +1295,7 @@ impl Caller {
     /// [`Caller::need_lasting`] that only asks that the approval is there, using none: a plan of
     /// what the registration would do.
     pub(crate) fn need_lasting_unspent(&self, at: &Scope<'_>, what: &str, l: crate::reveal_requests::Lasting) -> crate::Result<()> {
+        self.kept(Action::Reveal, at)?;
         self.need_fresh(at.project, at.env, what)?;
         match &self.reveal_gate {
             Some(g) => g.lasting_asked(self, at.project, &crate::reveal_requests::Lasting { environment: at.env.unwrap_or_default().to_string(), ..l }),
@@ -1268,6 +1305,8 @@ impl Caller {
 
     fn need_gated(&self, action: Action, at: &Scope<'_>, spend: Option<crate::reveal_requests::Spend>) -> crate::Result<()> {
         if self.allows(action, at) {
+            // An admin's lists aren't shortened, so `allows` says yes to a look: one place is refused.
+            self.kept(action, at)?;
             if action == Action::Reveal {
                 self.need_fresh(at.project, at.env, "revealing values")?;
                 // Where the environment asks for approved reveals, a person's needs one first,
@@ -1281,6 +1320,7 @@ impl Caller {
         if !self.grants.sees(at.project) {
             return Err(crate::Error::NotFound(format!("no project {}", at.project)));
         }
+        self.kept(action, at)?;
         let mut place = match (at.env, at.path) {
             (Some(e), Some(p)) if p != "/" => format!("{e}:{p}"),
             (Some(e), _) => e.to_string(),

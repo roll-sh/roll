@@ -23,7 +23,7 @@
 //!
 //! The formats are OpenSSH's `PROTOCOL.certkeys` and `PROTOCOL.key`, written here.
 
-use crate::access::{Action, Caller, Scope};
+use crate::access::{Action, Caller, Scope, Takes};
 use crate::crypto::Keyring;
 use crate::links::{Field, Issued, Link, LinkProvider, Mode};
 use crate::{Error, Result, Secrets, Value, audit, names};
@@ -710,7 +710,7 @@ impl Secrets {
     pub fn sign_user_key(&self, project: &str, id: &str, req: UserKey, caller: &Caller) -> Result<UserCert> {
         // Reveal (a certificate is a login) and write, on the whole project: what linking the CA
         // asks too (`link_needs`), since a link's resolves get the same logins.
-        caller.need(Action::Reveal, &Scope::project(project))?;
+        caller.need(Action::Reveal, &Scope::project(project).takes(Takes::Named))?;
         caller.need(Action::Write, &Scope::project(project))?;
         self.project(project)?;
         let mine: Option<String> = self.db.read(|c| c.query_row("SELECT name FROM ssh_cas WHERE id = ? AND project_id = ?", [id, project], |r| r.get(0)).optional())?;

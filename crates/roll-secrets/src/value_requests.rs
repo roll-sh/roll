@@ -28,7 +28,7 @@
 //! in the end; a key only the requester's browser held would add a step (they'd have to open it and
 //! write it) without keeping it from roll.
 
-use crate::access::{Action, Caller, Everything, Scope};
+use crate::access::{Action, Caller, Everything, Scope, Takes};
 use crate::crypto::{self, Sealed};
 use crate::write::{Item, ItemAction};
 use crate::{Error, Result, Secrets, Value, audit, from_json, json, names};
@@ -259,6 +259,9 @@ impl Secrets {
         if keys.is_empty() || keys.len() > KEYS_MAX {
             return Err(Error::BadRequest(format!("a request asks for 1–{KEYS_MAX} keys")));
         }
+        for k in &keys {
+            caller.kept(Action::Write, &Scope::at(project, slug, &path).key(k))?;
+        }
         names::comment(&n.note)?;
         let ttl = n.ttl_minutes.unwrap_or(7 * 24 * 60);
         let answers = n.answers.unwrap_or(1);
@@ -339,7 +342,9 @@ impl Secrets {
         // database. Its asker is the person, however they asked (`Secrets::yours`).
         let found = self.db.read(|c| c.query_row(&format!("SELECT {COLUMNS} FROM value_requests r LEFT JOIN environments e ON e.id = r.env_id WHERE r.id = ? AND r.project_id = ?"), [id, project], |r| row(r, now)).optional())?;
         let r = found.ok_or_else(|| Error::NotFound(format!("no secret request {id}")))?;
-        let admin = if r.environment.is_empty() { caller.allows(Action::Admin, &Scope::project(project)) } else { caller.allows(Action::Admin, &Scope::at(project, &r.environment, &r.path)) };
+        // Ending one is never a guardrail's to stop.
+        let at = if r.environment.is_empty() { Scope::project(project) } else { Scope::at(project, &r.environment, &r.path) };
+        let admin = caller.allows(Action::Admin, &at.takes(Takes::Nothing));
         if !admin && !self.yours(&r.created_by, caller)? {
             return Err(Error::Forbidden("only whoever asked (from any of their sessions and tokens), or an admin, cancels a secret request".into()));
         }

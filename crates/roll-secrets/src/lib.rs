@@ -82,6 +82,7 @@ mod spool_drain;
 pub mod cutoff;
 pub mod refs;
 mod notices;
+mod never;
 pub mod notifications;
 mod purge;
 mod requests;
@@ -381,6 +382,11 @@ pub enum Error {
     /// answers its `session_only` rows.
     #[error("{0}")]
     NeedsSession(String),
+    /// 403 `policy_never`: a guardrail of roll's policy (docs/permissions.md, "Guardrails") is about
+    /// something the call takes in, which only roll secrets could tell. The body and code are the
+    /// gate's for the same guardrail.
+    #[error("{0}")]
+    PolicyNever(String, Box<serde_json::Value>),
     /// 403 `step_up_required`: a signed-in person's session that hasn't proved who it is lately
     /// (sudo mode, docs/accounts.md), on what an environment's step-up guards (docs/secrets.md,
     /// "Step-up"). Confirming it's them (`POST /v1/accounts/me/reauth`) and asking again does it.
