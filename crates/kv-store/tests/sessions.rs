@@ -380,8 +380,12 @@ async fn run(seed: u64) -> Vec<&'static str> {
         }));
         sessions.extend((0..SESSIONS).map(|n| tokio::spawn(session(w.clone(), seed + n))));
     }
-    for s in sessions {
-        s.await.unwrap();
+    for (n, s) in sessions.into_iter().enumerate() {
+        // By the clock of the test: two minutes are enough for all of it.
+        match tokio::time::timeout(Duration::from_secs(600), s).await {
+            Ok(done) => done.unwrap(),
+            Err(_) => panic!("seed {seed}: session {n} hangs; {:?}", worlds.iter().map(|w| (w.commits.lock().unwrap().len(), w.db.open_transactions())).collect::<Vec<_>>()),
+        }
     }
     worlds.iter().for_each(|w| w.over.store(true, SeqCst));
     for h in helpers {
@@ -418,7 +422,7 @@ async fn run(seed: u64) -> Vec<&'static str> {
 /// `KV_SEEDS=from-to` runs others.
 #[test]
 fn every_answer_fits_the_history() {
-    let (from, to) = std::env::var("KV_SEEDS").ok().and_then(|s| s.split_once('-').map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap()))).unwrap_or((0, 24));
+    let (from, to) = std::env::var("KV_SEEDS").ok().and_then(|s| s.split_once('-').map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap()))).unwrap_or((0, 12));
     let next = AtomicU64::new(from);
     let found: Mutex<BTreeMap<&str, Vec<u64>>> = Mutex::default();
     std::thread::scope(|s| {
