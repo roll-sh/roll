@@ -108,6 +108,8 @@ pub struct Binder<'a> {
     pub notes: BTreeMap<u32, (u16, &'static str)>,
     /// UPDATE or DELETE: a derived table is read whole before a row changes, so it may read the target.
     rereads: bool,
+    /// `FOR UPDATE` or `FOR SHARE` stands somewhere in it.
+    pub locks: bool,
     /// The tables bound now are those a statement changes, or what it finds their rows by.
     changing: bool,
     /// They are of the side of an outer join that may be missing.
@@ -203,7 +205,7 @@ impl<'a> Binder<'a> {
     }
 
     pub fn new(settings: Settings<'a>, relations: &'a Relations, params: &'a [(Value, Type)]) -> Binder<'a> {
-        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, varying: 0, notes: BTreeMap::new(), rereads: false, changing: false, optional_side: false, resolved: None }
+        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, varying: 0, notes: BTreeMap::new(), rereads: false, locks: false, changing: false, optional_side: false, resolved: None }
     }
 
     fn block(&mut self) -> &mut Block {

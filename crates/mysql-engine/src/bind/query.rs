@@ -470,6 +470,7 @@ impl Binder<'_> {
     }
 
     fn lock_items(&mut self, locking: &[ast::Locking], items: &mut [Item]) -> Bound<()> {
+        self.locks |= !locking.is_empty();
         for l in locking {
             let lock = Lock {
                 exclusive: l.strength == ast::LockStrength::Update,
