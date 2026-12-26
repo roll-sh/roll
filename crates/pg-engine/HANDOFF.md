@@ -49677,3 +49677,11 @@ nothing leaves (DROP). New code that compares partition keys and doesn't run ins
 Listing partitions (`Catalog::partitions`) ignores it: a scan of all of them, a catalog query and DROP go on. A PREPARE leaves it to the execution, which plans again.
 18.6 checks a row put straight into a partition by the class's operators, so `INSERT INTO p1` works there with a broken function; here it fails.
 A class's own operators don't prune where its function is in C (`k ~<~ 'x'` under citext_pattern_ops): all partitions are read, 18.6 reads one.
+**A comparison that fails** (a370-1g, 2026-12-26). A partition key under a made operator class compares by that class's function, called deep in
+sorts and searches that can't fail (`partition::call_comparator`). Its error used to mean "compare as the type does": wrong partition, wrong pruning, no word.
+Now `partition::FAILED` keeps the first one; `partition::compared(r)` raises it: where rows and bounds are placed, at the end of planning (`Binder::planned`)
+and of every statement (`ExecCtx::with_snapshot`). `partition::apart` keeps a function's own from its caller's, and drops what a utility command that places
+nothing leaves (DROP). New code that compares partition keys and doesn't run inside a statement has to ask `compared` itself.
+Listing partitions (`Catalog::partitions`) ignores it: a scan of all of them, a catalog query and DROP go on. A PREPARE leaves it to the execution, which plans again.
+18.6 checks a row put straight into a partition by the class's operators, so `INSERT INTO p1` works there with a broken function; here it fails.
+A class's own operators don't prune where its function is in C (`k ~<~ 'x'` under citext_pattern_ops): all partitions are read, 18.6 reads one.
