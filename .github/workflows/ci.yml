@@ -1,19 +1,17 @@
 name: ci
 
-# The merge gate: smoke checks that finish in under a minute, and the server (`server`:
-# code-control, rolld and the crates around them built with their tests, and the suites that guard
-# their contracts) in about 8 minutes when code-control changed and 2 to 4 otherwise. Docker,
-# compatibility and stress suites remain available through the individual workflows' manual
-# triggers.
+# The merge gate. Only what a change touches runs (scripts/ci-changed.sh): a pull request gets the
+# quick jobs and a type-check of the server, the merge queue also the server's own tests (6 to 11
+# minutes, once per change). Nothing runs again on main after the queue: the timed run keeps its
+# caches warm and runs everything. Docker, compatibility and stress suites remain available through
+# the individual workflows' manual triggers.
 on:
   pull_request:
   merge_group:
-  push:
-    branches: [main]
-  # Daily on main: keeps main's Rust caches alive (GitHub drops caches unused for 7 days) and
-  # gives the server jobs a fresh build of roll's crates, so pull requests start warm.
+  # On main, every job: saves the Rust caches pull requests start from (GitHub drops caches unused
+  # for 7 days).
   schedule:
-    - cron: "17 5 * * *"
+    - cron: "17 5,11,17,23 * * *"
   workflow_dispatch:
 
 concurrency:
@@ -28,37 +26,72 @@ env:
   GIT_HTTP_LOW_SPEED_TIME: '20'
 
 jobs:
-  # The Rust smoke tests, one job per dependency tree so the slowest cold build stays under a
-  # minute. Only main saves the cache; pull requests restore it.
-  rust:
+  # What the change touches, and the checks that take seconds whatever it is.
+  basics:
     runs-on: ubuntu-latest
-    # A minute more than the tests get, for a checkout that has to try again.
     timeout-minutes: 3
-    strategy:
-      matrix:
-        include:
-          # Git framing and packs.
-          - name: git
-            packages: -p code-git
-          # Reviewer schemas, pricing and key sealing.
-          - name: review
-            packages: -p code-review
-          # RESP and S3 auth and parsing.
-          - name: protocols
-            packages: -p redis-proto -p s3-proto
-          # Secrets: values bound to their row, references, .env, token scopes; no credential in a
-          # `Debug` (roll-secrets, rolld, roll-edge, apps-control); every TLS config takes its provider
-          # from roll-tls (a `fips` build swaps them all).
-          - name: secrets
-            packages: -p roll-secrets -p roll-debug-scan -p roll-tls
-          # roll search's segment format (doc values, points, postings, live docs); the rest of
-          # search runs in `pnpm test:search` and the on-demand `search` workflow.
-          - name: search
-            packages: -p search-codec
-          # The permission model scoped tokens are decided by (rules, covers, outcomes).
-          - name: access
-            packages: -p roll-auth
-    name: rust (${{ matrix.name }})
+    outputs:
+      rust: ${{ steps.changed.outputs.rust }}
+      server: ${{ steps.changed.outputs.server }}
+      web: ${{ steps.changed.outputs.web }}
+      go: ${{ steps.changed.outputs.go }}
+      sdk: ${{ steps.changed.outputs.sdk }}
+      java: ${{ steps.changed.outputs.java }}
+      dotnet: ${{ steps.changed.outputs.dotnet }}
+      terraform: ${{ steps.changed.outputs.terraform }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+          show-progress: false
+      # A pull request's checkout is its merge with main, whose first parent is main. The queue
+      # names the commit before this one. If neither can be told, everything runs.
+      - id: changed
+        env:
+          EVENT: ${{ github.event_name }}
+          QUEUED_ON: ${{ github.event.merge_group.base_sha }}
+        run: |
+          case "$EVENT" in
+            pull_request) base=HEAD^1 ;;
+            merge_group) base=$QUEUED_ON; git fetch -q --depth=1 origin "$base" || base= ;;
+            *) base= ;;
+          esac
+          if [ -n "$base" ] && git diff --name-only --no-renames "$base" HEAD > /tmp/changed; then :; else EVENT=all; : > /tmp/changed; fi
+          head -50 /tmp/changed
+          scripts/ci-changed.sh "$EVENT" < /tmp/changed | tee -a "$GITHUB_OUTPUT"
+      - name: The roll secrets GitHub Action (sdk/github-action)
+        run: node --test sdk/github-action/test.js
+      - name: The roll apps deploy GitHub Action (sdk/apps-github-action)
+        run: node --test sdk/apps-github-action/test.js
+      - name: Removed containers take their anonymous volumes (docker rm -fv)
+        run: node scripts/docker-rm-volumes.mjs
+      - name: Validate test scripts
+        run: |
+          for script in scripts/test-*.sh scripts/lib/*.sh scripts/nosql-conformance.sh; do
+            bash -n "$script"
+          done
+      - name: Validate workflows
+        run: |
+          version=1.7.12
+          if curl -fsSL --max-time 20 --retry 1 --retry-all-errors -o actionlint.tar.gz "https://github.com/rhysd/actionlint/releases/download/v$version/actionlint_${version}_linux_amd64.tar.gz"; then
+            tar -xzf actionlint.tar.gz actionlint
+            ./actionlint -shellcheck=
+          else
+            docker run --rm -v "$PWD:/repo" -w /repo "rhysd/actionlint:$version@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667" -shellcheck=
+          fi
+
+  # The Rust smoke tests, under a minute with main's cache: git framing and packs (code-git);
+  # reviewer schemas, pricing and key sealing (code-review); RESP and S3 auth and parsing; secrets
+  # (values bound to their row, references, .env, token scopes), no credential in a `Debug`, every
+  # TLS config's provider from roll-tls; roll search's segment format (the rest of search runs in
+  # `pnpm test:search` and the on-demand `search` workflow); the permission model scoped tokens are
+  # decided by (roll-auth).
+  rust:
+    needs: basics
+    if: needs.basics.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     # No debug info: nothing here prints a backtrace, and it makes the build and its cache bigger.
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
@@ -78,11 +111,12 @@ jobs:
           show-progress: false
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.name }}
+          key: smoke
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo test --locked ${{ matrix.packages }} --lib
-        timeout-minutes: 2
+      - run: >-
+          cargo test --locked --lib -p code-git -p code-review -p redis-proto -p s3-proto -p roll-secrets
+          -p roll-debug-scan -p roll-tls -p search-codec -p roll-auth
 
   # The server, which the smoke tests above don't build: code-control, rolld and the crates
   # around them, so a change there lands with no local compile. Three runners, each one cargo
@@ -91,6 +125,8 @@ jobs:
   # copy every six hours); a pull request rebuilds only what changed since that copy and what
   # depends on it.
   server:
+    needs: basics
+    if: needs.basics.outputs.server != '[]'
     runs-on: ubuntu-latest
     # Warm, about 8 minutes when code-control changed (rolld) and 2 to 4 otherwise. A cold cache
     # (a new Rust, a changed cargo command, a cache GitHub dropped) builds everything: up to 21.
@@ -98,18 +134,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # Every test of code-control, rolld, agent-host, roll-mcp and roll-access type-checks.
-          - name: check
-            cargo: check --locked --tests -p code-control -p rolld -p agent-host -p roll-mcp -p roll-access
-          # rolld's own tests (served_names, products, the access catalogue's routes…) and
-          # docs/code/test-coverage.md against code-control's routes, tools and events.
-          - name: rolld
-            cargo: test --locked -p rolld -p code-control --bins --test coverage_map
-          # roll-mcp's tools against every product's routes (no-tool.txt, no-field.txt, docs/mcp.md)
-          # and scoped tokens end to end (roll-access).
-          - name: mcp
-            cargo: test --locked -p roll-mcp -p roll-access --lib --test access
+        # check: every test of code-control, rolld, agent-host, roll-mcp and roll-access type-checks.
+        # rolld: its own tests (served_names, products, the access catalogue's routes…) and
+        # docs/code/test-coverage.md against code-control's routes, tools and events.
+        # mcp: roll-mcp's tools against every product's routes (no-tool.txt, no-field.txt,
+        # docs/mcp.md) and scoped tokens end to end (roll-access).
+        # Which of them run, and their commands: scripts/ci-changed.sh.
+        include: ${{ fromJSON(needs.basics.outputs.server) }}
     name: server (${{ matrix.name }})
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
@@ -159,6 +190,8 @@ jobs:
   # Every package's types (TypeScript 7, scripts/typecheck.mjs), the dashboard's node tests, the
   # desktop app's tests and the VS Code extension's.
   web:
+    needs: basics
+    if: needs.basics.outputs.web == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
@@ -171,6 +204,8 @@ jobs:
 
   # The dashboard's vitest suite, split across runners.
   dashboard:
+    needs: basics
+    if: needs.basics.outputs.web == 'true'
     runs-on: ubuntu-latest
     # A minute more than the tests get, for a checkout that has to try again.
     timeout-minutes: 3
@@ -189,6 +224,8 @@ jobs:
   # and the entry's and Home's chunks summed. A pull request that grows either past it fails here
   # with the largest chunks (docs/dashboard-polish.md, "Loading").
   dashboard-weight:
+    needs: basics
+    if: needs.basics.outputs.web == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
@@ -205,6 +242,8 @@ jobs:
   # build cache (the race-enabled standard library is most of a cold run), so neither SDK job nears
   # a minute.
   sdk-go:
+    needs: basics
+    if: needs.basics.outputs.go == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
@@ -239,6 +278,8 @@ jobs:
 
   # roll secrets' Python and Ruby clients and the Ansible collection on the Python one.
   sdk:
+    needs: basics
+    if: needs.basics.outputs.sdk == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
@@ -268,6 +309,8 @@ jobs:
   # roll secrets' Java client (sdk/java/secrets) and its Spring Boot integration
   # (sdk/java/secrets-spring), in their own job so the sdk one stays quick.
   java:
+    needs: basics
+    if: needs.basics.outputs.java == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 2
     defaults:
@@ -289,6 +332,8 @@ jobs:
   # The roll Terraform provider (sdk/terraform-provider-roll): Terraform drives it against a fake
   # rolld in memory.
   terraform:
+    needs: basics
+    if: needs.basics.outputs.terraform == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 2
     defaults:
@@ -309,6 +354,8 @@ jobs:
 
   # roll secrets' .NET client (sdk/dotnet/secrets), in its own job so the sdk one stays quick.
   dotnet:
+    needs: basics
+    if: needs.basics.outputs.dotnet == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 3
     defaults:
@@ -324,34 +371,8 @@ jobs:
           dotnet-version: "8.0.x"
       - run: dotnet test -warnaserror
 
-  scripts:
-    runs-on: ubuntu-latest
-    timeout-minutes: 2
-    steps:
-      - uses: actions/checkout@v5
-      - name: The roll secrets GitHub Action (sdk/github-action)
-        run: node --test sdk/github-action/test.js
-      - name: The roll apps deploy GitHub Action (sdk/apps-github-action)
-        run: node --test sdk/apps-github-action/test.js
-      - name: Removed containers take their anonymous volumes (docker rm -fv)
-        run: node scripts/docker-rm-volumes.mjs
-      - name: Validate test scripts
-        run: |
-          for script in scripts/test-*.sh scripts/lib/*.sh scripts/nosql-conformance.sh; do
-            bash -n "$script"
-          done
-      - name: Validate workflows
-        run: |
-          version=1.7.12
-          if curl -fsSL --max-time 20 --retry 1 --retry-all-errors -o actionlint.tar.gz "https://github.com/rhysd/actionlint/releases/download/v$version/actionlint_${version}_linux_amd64.tar.gz"; then
-            tar -xzf actionlint.tar.gz actionlint
-            ./actionlint -shellcheck=
-          else
-            docker run --rm -v "$PWD:/repo" -w /repo "rhysd/actionlint:$version@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667" -shellcheck=
-          fi
-
   ci:
-    needs: [rust, server, web, dashboard, dashboard-weight, sdk, sdk-go, java, dotnet, scripts, terraform]
+    needs: [basics, rust, server, web, dashboard, dashboard-weight, sdk, sdk-go, java, dotnet, terraform]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -360,4 +381,5 @@ jobs:
           NEEDS: ${{ toJSON(needs) }}
         run: |
           echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          echo "$NEEDS" | jq -e 'all(.[]; .result == "success")' > /dev/null
+          # (Skipped: the change doesn't touch it. The first job itself has to have passed.)
+          echo "$NEEDS" | jq -e '.basics.result == "success" and all(.[]; .result == "success" or .result == "skipped")' > /dev/null
