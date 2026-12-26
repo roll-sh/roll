@@ -3194,6 +3194,18 @@ fn kept_url(url: &str) -> &str {
     if url.len() <= 500 && url.contains("://") && !url.chars().any(|c| c.is_whitespace() || c.is_control()) { url } else { "" }
 }
 
+/// What a previews route writes into roll code for its caller, named by roll code's own route
+/// for it ([`Engine::grant_writes_code`], [`Engine::person_writes_code`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodeWrite {
+    /// A comment on the preview's change (asking a bot): `POST /v1/code/changes/{id}/comments`.
+    Comment,
+    /// A review on it (a resolved note is said there): `POST /v1/code/changes/{id}/reviews`.
+    Review,
+    /// A work item on its repo: `POST /v1/code/repos/{owner}/{repo}/work`.
+    Work,
+}
+
 #[cfg(test)]
 mod tests {
     /// A project's recordings hold at most one of the node's two shrink slots: a second project
@@ -3212,17 +3224,4 @@ mod tests {
         drop(held);
         assert!(fair.take("prj_a", wait).await.is_ok(), "free again once its first is done");
     }
-}
-
-
-/// What a previews route writes into roll code for its caller, named by roll code's own route
-/// for it ([`Engine::grant_writes_code`], [`Engine::person_writes_code`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CodeWrite {
-    /// A comment on the preview's change (asking a bot): `POST /v1/code/changes/{id}/comments`.
-    Comment,
-    /// A review on it (a resolved note is said there): `POST /v1/code/changes/{id}/reviews`.
-    Review,
-    /// A work item on its repo: `POST /v1/code/repos/{owner}/{repo}/work`.
-    Work,
 }
