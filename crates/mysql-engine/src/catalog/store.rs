@@ -14,7 +14,7 @@ use mysql_types::{Error, Result};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -36,7 +36,7 @@ pub struct Catalog {
     /// The last table id given to anybody.
     given_id: Mutex<u32>,
     /// Temporary tables that a crash left are gone.
-    pub swept: AtomicBool,
+    pub swept: tokio::sync::OnceCell<()>,
     /// When a table got other rows or a new index, by name: a snapshot from before hasn't got them. Kept
     /// for as long as the engine is open, which is as long as a transaction can be.
     moved: Mutex<HashMap<Name, Instant>>,
@@ -46,7 +46,7 @@ pub struct Catalog {
 
 impl Catalog {
     pub fn new(db: Db) -> Catalog {
-        Catalog { db, schemas: Mutex::default(), relations: Mutex::default(), children: Mutex::default(), routines: Mutex::default(), counts: Mutex::default(), swept: AtomicBool::new(false), changes: AtomicU64::new(0), given_id: Mutex::new(0), moved: Mutex::default() }
+        Catalog { db, schemas: Mutex::default(), relations: Mutex::default(), children: Mutex::default(), routines: Mutex::default(), counts: Mutex::default(), swept: Default::default(), changes: AtomicU64::new(0), given_id: Mutex::new(0), moved: Mutex::default() }
     }
 
     pub async fn schema(&self, name: &str) -> Result<Option<Arc<Schema>>> {
@@ -325,8 +325,7 @@ impl Change<'_> {
 
     pub async fn drop_table(&mut self, t: &Table) -> Result<()> {
         self.link(t, false).await?;
-        self.drop_rows(t)?;
-        self.tx.load(keys::stats(t.id).into(), None).await.map_err(from_store)?;
+        self.drop_rows(t).await?;
         self.forget(&t.schema, &t.name).await
     }
 
@@ -346,7 +345,9 @@ impl Change<'_> {
     }
 
     /// Every row and index entry of a table whose id nobody will use again.
-    pub fn drop_rows(&self, t: &Table) -> Result<()> {
+    /// What was counted of it goes too.
+    pub async fn drop_rows(&self, t: &Table) -> Result<()> {
+        self.tx.load(keys::stats(t.id).into(), None).await.map_err(from_store)?;
         for i in &t.indexes {
             self.drop_index(t.id, i.id)?;
         }

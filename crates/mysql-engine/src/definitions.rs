@@ -499,7 +499,7 @@ impl Session {
             }
         }
         let mut c = self.engine.catalog.change()?;
-        c.drop_rows(&old)?;
+        c.drop_rows(&old).await?;
         let id = c.new_table_id().await?;
         c.put_table(Table { id, version: old.version + 1, stats: None, ..old.clone() }, Some(&old)).await?;
         c.commit().await?;
@@ -701,7 +701,7 @@ impl Session {
         // (Somebody may have made another child meanwhile.)
         let children = self.check_children(name, &x.table).await?;
         if x.copy {
-            change.drop_rows(old)?;
+            change.drop_rows(old).await?;
         } else {
             for i in old.indexes.iter().filter(|i| !x.table.indexes.iter().any(|n| n.id == i.id)) {
                 change.drop_index(old.id, i.id)?;
@@ -720,12 +720,15 @@ impl Session {
         if anew {
             change.made_anew(name.clone());
         }
+        self.go_on_counting(old, x).await?;
         change.put_table(x.table.clone(), Some(old)).await?;
-        change.commit().await?;
-        self.go_on_counting(old, x).await
+        // Nothing may fail behind this: what was made is the table then, and whoever clears up after an
+        // error would drop it.
+        change.commit().await
     }
 
     /// The AUTO_INCREMENT counter goes on where it was, or where it was told to: never under what is used.
+    /// Before the commit, which stores it.
     pub(crate) async fn go_on_counting(&self, old: &Table, x: &Altered) -> Result<()> {
         let before = if old.auto_increment().is_some() { Some(self.engine.db.counter(old.id as u64).await.map_err(from_store)?.next()) } else { None };
         let next = x.auto_increment.into_iter().chain(before.filter(|_| x.copy)).max();
