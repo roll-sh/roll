@@ -31,8 +31,10 @@ pub fn begin(limits: &Limits) -> bool {
         // rolld's own work comes first.
         libc::setpriority(libc::PRIO_PROCESS as _, 0, 5);
         // SQLite keeps to `heap_bytes` by itself. This holds if it doesn't.
-        let memory = 2 * (limits.heap_bytes + limits.cache_bytes + limits.stage_bytes) + (256 << 20);
-        // (gVisor doesn't know RLIMIT_DATA. Addresses are also taken by what is only reserved: the stacks, the allocators' arenas.)
+        // (Linux counts the threads' stacks as data, used or not. gVisor doesn't know the limit: only a test on Linux sees it wrong.)
+        let stacks = super::thread_count(limits) as u64 * super::STACK as u64;
+        let memory = 2 * (limits.heap_bytes + limits.cache_bytes + limits.stage_bytes) + (256 << 20) + stacks;
+        // (Addresses are also taken by what is only reserved: the stacks, the allocators' arenas.)
         let space = mapped() + memory + (3 << 30);
         for (what, most) in [(libc::RLIMIT_CORE, 0), (libc::RLIMIT_FSIZE, 0), (libc::RLIMIT_NOFILE, 256), (libc::RLIMIT_DATA, memory), (libc::RLIMIT_AS, space)] {
             let mut l = libc::rlimit { rlim_cur: 0, rlim_max: 0 };

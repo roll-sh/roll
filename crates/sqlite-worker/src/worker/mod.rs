@@ -148,15 +148,21 @@ struct Job {
     all: Arc<Mutex<HashMap<u64, Arc<Running>>>>,
 }
 
+/// A thread's stack, for the deepest expression allowed.
+const STACK: usize = 16 << 20;
+
+/// How many threads there are: a few more than rolld uses, for those whose last connection is just closing.
+fn thread_count(limits: &Limits) -> u32 {
+    limits.connections + 4
+}
+
 /// All the threads there will ever be: `confine::lock` lets nobody make another. Those without a connection wait, and cost little.
 fn threads(limits: &Limits) -> Option<mpsc::Sender<Job>> {
     let (jobs, todo) = mpsc::channel::<Job>();
     let todo = Arc::new(Mutex::new(todo));
-    // (A few more than rolld uses, for those whose last connection is just closing.)
-    for _ in 0..limits.connections + 4 {
+    for _ in 0..thread_count(limits) {
         let todo = todo.clone();
-        // (The stack is for the deepest expression allowed.)
-        let thread = std::thread::Builder::new().stack_size(16 << 20).spawn(move || {
+        let thread = std::thread::Builder::new().stack_size(STACK).spawn(move || {
             loop {
                 let job = todo.lock().recv();
                 let Ok(job) = job else { return };
