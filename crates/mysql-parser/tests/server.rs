@@ -76,8 +76,23 @@ const DIFFERENT: &[(&str, &str)] = &[
 ];
 
 fn holds(corpus: &str) {
+    let wrong = differences(asked(&format!("corpus/{corpus}")), corpus);
+    assert!(wrong.is_empty(), "{} differ:\n\n{}", wrong.len(), wrong.join("\n\n"));
+}
+
+/// Generated statements (tests/generate.py says how): `GENERATED=<directory> cargo test … generated -- --ignored`.
+#[test]
+#[ignore = "needs a directory of generated statements and the server's answers"]
+fn generated() {
+    let dir = std::env::var("GENERATED").expect("GENERATED");
+    let mut wrong = differences(asked(&format!("{dir}/statements")), "statements");
+    wrong.extend(view_differences(asked(&format!("{dir}/views"))).0);
+    println!("{} differ:\n\n{}", wrong.len(), wrong.join("\n\n"));
+}
+
+fn differences(statements: Vec<(Mode, String, String)>, corpus: &str) -> Vec<String> {
     let mut wrong = Vec::new();
-    for (mode, sql, answer) in asked(&format!("corpus/{corpus}")) {
+    for (mode, sql, answer) in statements {
         if DIFFERENT.iter().any(|(other, _)| *other == sql) {
             continue;
         }
@@ -95,12 +110,17 @@ fn holds(corpus: &str) {
             // It parsed.
             _ => Ok(ours.as_ref().map_or(0, |p| p.params)),
         };
+        let ours_kind = ours.as_ref().ok().map(|p| p.statement.kind.clone());
         let got = ours.map(|p| p.params).map_err(|e| e.to_string());
-        if got != expected {
+        // Of statements nobody wrote, not all is told: an unknown variable or character set shows before
+        // the syntax error after it, and what we don't support we don't read to its end.
+        let certain = matches!(code, "ok" | "1064" | "1146" | "1054" | "1049" | "1295");
+        let read = !matches!(ours_kind, Some(StatementKind::Unsupported(_)));
+        if got != expected && (corpus != "statements" || certain && read && got.is_ok() != expected.is_ok()) {
             wrong.push(format!("{sql}\n    server: {expected:?}  [{answer}]\n    ours:   {got:?}"));
         }
     }
-    assert!(wrong.is_empty(), "{} differ:\n\n{}", wrong.len(), wrong.join("\n\n"));
+    wrong
 }
 
 #[test]
@@ -242,11 +262,18 @@ fn bind(query: &mut Query) {
 /// The server's names for columns without an alias, and the text it keeps of a view.
 #[test]
 fn views_print_as_the_servers_do() {
+    let (wrong, names_seen, views_seen) = view_differences(asked("views"));
+    assert!(wrong.is_empty(), "{} differ:\n\n{}", wrong.len(), wrong.join("\n\n"));
+    assert!(names_seen > 900 && views_seen > 600, "{names_seen} names, {views_seen} views");
+}
+
+/// Each that differs, and how many names and views there were.
+fn view_differences(statements: Vec<(Mode, String, String)>) -> (Vec<String>, u32, u32) {
     let (mut wrong, mut names_seen, mut views_seen) = (Vec::new(), 0, 0);
-    for (_, sql, answer) in asked("views") {
+    for (mode, sql, answer) in statements {
         let (names, kept): (Option<Vec<String>>, Option<String>) = serde_json::from_str(&answer).expect("an answer");
         let Some(names) = names.filter(|_| DIFFERENT.iter().all(|(other, _)| *other != sql)) else { continue };
-        let mut query = match prepare(&sql, &Mode::default()) {
+        let mut query = match prepare(&sql, &mode) {
             Ok(Parsed { statement: Statement { kind: StatementKind::Query(query), .. }, .. }) => *query,
             Err(e) if e.code == 1235 => continue,
             other => {
@@ -283,8 +310,7 @@ fn views_print_as_the_servers_do() {
             wrong.push(format!("{sql}\n    server: {kept}\n    ours:   {ours}"));
         }
     }
-    assert!(wrong.is_empty(), "{} differ:\n\n{}", wrong.len(), wrong.join("\n\n"));
-    assert!(names_seen > 900 && views_seen > 600, "{names_seen} names, {views_seen} views");
+    (wrong, names_seen, views_seen)
 }
 
 /// Views, by a part of their statement, whose text needs more than the parser has.
@@ -298,7 +324,7 @@ const BINDERS: &[&str] = &[
     " window w as ()", "from t window w as (order by a)", "1 window w as", "w2 as (w)", "(values row(1,2)) x",
     // The same said otherwise.
     "trim('a' from", "char(77", "char(1 using", "as binary(2))", "name_const", "all (select 1) = 1", "(j) = 1",
-    "where not exists", "index(t ib)", "join lateral", "limit 5) limit 1", "(select 2 union all select 3)",
+    "index(t ib)", "join lateral", "not exists (select 1) and 1", "limit 5) limit 1", "(select 2 union all select 3)",
 ];
 
 /// A printed query parses to what was printed.

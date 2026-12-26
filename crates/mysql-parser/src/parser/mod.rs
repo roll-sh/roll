@@ -258,10 +258,10 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// A name after a dot: any word, reserved or not.
+    /// A name after a dot. (The lexer gives no keyword right after one.)
     fn after_dot(&mut self) -> Res<Ident> {
         self.expect(Tok::Dot)?;
-        if matches!(self.tok.kind, Tok::Word | Tok::Quoted) { self.any_word() } else { Err(self.error()) }
+        self.ident()
     }
 
     fn object_name(&mut self) -> Res<ObjectName> {
@@ -313,9 +313,8 @@ impl<'a> Parser<'a> {
         if self.eat_kw(Kw::CHARSET) {
             return Ok(true);
         }
-        if self.at_any(&[Kw::CHARACTER, Kw::CHAR]) && self.peek(1) == Tok::Kw(Kw::SET) {
-            self.advance();
-            self.advance();
+        if self.eat_any(&[Kw::CHARACTER, Kw::CHAR]).is_some() {
+            self.expect_kw(Kw::SET)?;
             return Ok(true);
         }
         Ok(false)
