@@ -49651,3 +49651,14 @@ VIEW with such a cast failed. The binder looks every named type up through `Bind
 the view is written through). The same in INSERT .. ON CONFLICT DO UPDATE and MERGE .. UPDATE. Found by the farm's `owners` area (F393 and seven more). `Binder::view_defaults`: the view's default, else that of the
 column's domain (also for an INSERT, which took the table's there); for an INSERT each view under it is asked in turn, then the table. A generated or GENERATED ALWAYS column can't be set to DEFAULT
 through a view, as in 18.6. Golden `a371_view_set_default`.
+- Closed by cand/a368-14: an Index Only Scan on an index without a column a handed-on expression reads.
+
+## What a join's own condition reads, where a FROM-less item beside it is gone (agent 368, cand/a368-14, 2026-12-26)
+
+`io o JOIN LATERAL (SELECT FROM it t LEFT JOIN LATERAL (SELECT o.y k) k ON NULL FULL JOIN LATERAL (SELECT coalesce(w.x, o.y) x FROM iw w) s ON t.x = s.x) q ON true` gave 12,015 rows for 10,287, under default settings and silently. Where a
+group becomes one join with passed values because its FROM-less items went (`plan_lifted`), the columns its two sides must give were listed there by hand: those read above it and the values passed, not what its own condition and hash keys
+read. A side then read an index alone that hasn't the column (NULL in its rows), or left out a sub-select's output (NULL too, no index needed: a grouped or limited one). `child_needs` says it now, as for every other join.
+- Checked builds: an index-only scan whose index hasn't a column the finished plan above it reads is an error when the level is planned (`paths::covered`, EXPLAIN too). It can't see an output already left out at planning. Not asked when the scan is
+  opened: a reader may ask for whole rows it uses a part of (a scroll cursor does), which was a false alarm in 16 of 4,500 random queries.
+- Golden `a368_needed_by_the_join`.
+- OPEN: a FULL JOIN with passed values isn't refused where 18.6 says 0A000 (`t.x < s.x AND s.y = 1`): `check_full_joins` skips it.

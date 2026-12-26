@@ -9439,17 +9439,13 @@ impl Planner<'_, '_> {
         let Some(sorted) = r else {
             // (Empty relations gone, a LATERAL join of what remains: the tree as it
             // became, its sides planned.)
-            if results
-                && let Plan::Join { left, right, params, .. } = &mut lp
-                && !params.is_empty()
-            {
+            if results && matches!(&lp, Plan::Join { params, .. } if !params.is_empty()) {
                 self.absorbed.take();
-                let nl = crate::sql::binder::plan_width(left);
-                let w = crate::sql::binder::plan_width(right);
-                let lneed: Vec<bool> = (0..nl).map(|i| need.get(i).copied().unwrap_or(true) || params.iter().any(|e| e.columns().contains(&i))).collect();
-                let rneed: Vec<bool> = (0..w).map(|i| need.get(nl + i).copied().unwrap_or(true)).collect();
-                self.walk(take(left), &lneed, None);
-                self.walk(take(right), &rneed, None);
+                // (What the join itself reads too, its condition and hash keys.)
+                let mut needs = super::child_needs(&lp, &need).into_iter();
+                let Plan::Join { left, right, .. } = &mut lp else { unreachable!() };
+                self.walk(take(left), &needs.next().expect("a join's left side"), None);
+                self.walk(take(right), &needs.next().expect("a join's right side"), None);
                 self.mark_lifted_join(&mut lp);
                 let input = Arc::new(lp);
                 *p = Plan::Project { input, exprs: map };
