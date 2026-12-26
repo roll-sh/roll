@@ -1,0 +1,238 @@
+//! What a log's objects hold.
+//!
+//! ```text
+//! segment   "TLS1" · u32 length of the header · header (zstd of JSON) · chunks (zstd each)
+//! chunk     the frames of one tenant, or of several with little to say, one tenant after the other
+//! frame     i64 Unix ms · u32 length · payload
+//! ```
+//!
+//! The header says where in which chunk each tenant's frames are, so a reader fetches one tenant's
+//! bytes and not the segment. A segment without frames is a fence: it names the tenants that were
+//! taken over from the log's writer.
+
+use crate::{Frame, Lsn};
+use anyhow::{Context, bail, ensure};
+use bytes::{Buf, BufMut, Bytes};
+use serde::{Deserialize, Serialize};
+use std::io::Read;
+use std::sync::Arc;
+
+const MAGIC: &[u8; 4] = b"TLS1";
+/// Small tenants share a chunk until it holds this much.
+const CHUNK: usize = 64 << 10;
+/// The most a header or another of the log's own descriptions may unpack to.
+pub const MAX_JSON: u64 = 256 << 20;
+/// Segment numbers one index object covers.
+pub const BLOCK: u64 = 256;
+
+pub fn segment_prefix(log: &str) -> String {
+    format!("dblog/seg/{log}/")
+}
+
+pub fn segment_key(log: &str, seq: u64) -> String {
+    format!("dblog/seg/{log}/{seq:016}.zst")
+}
+
+pub fn index_prefix(log: &str) -> String {
+    format!("dblog/idx/{log}/")
+}
+
+/// The index of the segments up to `end` (a multiple of [`BLOCK`]) from the block before.
+pub fn index_key(log: &str, end: u64) -> String {
+    format!("dblog/idx/{log}/{end:016}.zst")
+}
+
+/// The number in a segment's or an index's key.
+pub fn seq_of(key: &str) -> Option<u64> {
+    key.rsplit('/').next()?.strip_suffix(".zst")?.parse().ok()
+}
+
+/// Frames of one tenant on their way into a segment.
+#[derive(Clone, Debug)]
+pub struct Batch<B = Bytes> {
+    pub id: Arc<str>,
+    pub epoch: u64,
+    pub first: Lsn,
+    pub last: Lsn,
+    /// When its last frame was appended.
+    pub ms: i64,
+    pub raw: B,
+}
+
+/// Where one tenant's frames of a segment are.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Entry {
+    #[serde(rename = "t")]
+    pub tenant: String,
+    #[serde(rename = "e")]
+    pub epoch: u64,
+    #[serde(rename = "f")]
+    pub first: Lsn,
+    #[serde(rename = "l")]
+    pub last: Lsn,
+    pub ms: i64,
+    #[serde(flatten)]
+    pub at: Span,
+}
+
+/// Bytes `start .. start + len` of the chunk at `offset` of an object.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Span {
+    #[serde(rename = "o")]
+    pub offset: u64,
+    #[serde(rename = "z")]
+    pub packed: u64,
+    #[serde(rename = "r")]
+    pub raw: u64,
+    #[serde(rename = "s")]
+    pub start: u64,
+    #[serde(rename = "n")]
+    pub len: u64,
+}
+
+/// `tenant` was taken over by its owner number `epoch`: no owner before that one adds to it here.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Fence {
+    #[serde(rename = "t")]
+    pub tenant: String,
+    #[serde(rename = "e")]
+    pub epoch: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Header {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<Entry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fences: Vec<Fence>,
+}
+
+/// The headers of [`BLOCK`] segments in one object, by tenant. Tenants closed in good order before
+/// it was written are left out: nothing of theirs is in the log any more.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Index {
+    pub entries: Vec<(u64, Entry)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fences: Vec<(u64, Fence)>,
+}
+
+pub fn put_frame(raw: &mut Vec<u8>, ms: i64, len: usize, parts: &[&[u8]]) {
+    raw.reserve(12 + len);
+    raw.put_i64(ms);
+    raw.put_u32(len as u32);
+    for p in parts {
+        raw.put_slice(p);
+    }
+}
+
+/// The frames of `raw`, the first being number `first`, up to number `last`.
+pub fn frames(mut raw: Bytes, first: Lsn, last: Lsn) -> anyhow::Result<Vec<Frame>> {
+    let mut out = Vec::new();
+    for lsn in first..=last {
+        ensure!(raw.len() >= 12, "a frame of the log is cut off");
+        let at_ms = raw.get_i64();
+        let len = raw.get_u32() as usize;
+        ensure!(raw.len() >= len, "a frame of the log is cut off");
+        out.push(Frame { lsn, at_ms, payload: raw.split_to(len) });
+    }
+    Ok(out)
+}
+
+pub fn pack(raw: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let mut z = zstd::stream::Encoder::new(Vec::new(), 1)?;
+    z.include_checksum(true)?;
+    std::io::Write::write_all(&mut z, raw)?;
+    Ok(z.finish()?)
+}
+
+/// At most `limit` bytes: what is stored doesn't size an allocation.
+pub fn unpack(packed: &[u8], limit: u64) -> anyhow::Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    zstd::stream::Decoder::new(packed)?.take(limit.saturating_add(1)).read_to_end(&mut raw)?;
+    ensure!(raw.len() as u64 <= limit, "an object of the log unpacks to more than it should");
+    Ok(raw)
+}
+
+pub fn pack_json(v: &impl Serialize) -> anyhow::Result<Bytes> {
+    Ok(pack(&serde_json::to_vec(v)?)?.into())
+}
+
+pub fn unpack_json<T: for<'a> Deserialize<'a>>(packed: &[u8]) -> anyhow::Result<T> {
+    Ok(serde_json::from_slice(&unpack(packed, MAX_JSON)?)?)
+}
+
+fn assemble(header: &Header, chunks: &[Vec<u8>]) -> anyhow::Result<Bytes> {
+    let header = pack_json(header)?;
+    let mut out = Vec::with_capacity(8 + header.len() + chunks.iter().map(Vec::len).sum::<usize>());
+    out.put_slice(MAGIC);
+    out.put_u32(header.len() as u32);
+    out.put_slice(&header);
+    for c in chunks {
+        out.put_slice(c);
+    }
+    Ok(out.into())
+}
+
+pub fn encode_fence(fences: Vec<Fence>) -> anyhow::Result<Bytes> {
+    assemble(&Header { entries: Vec::new(), fences }, &[])
+}
+
+/// A segment, and its entries with offsets into it.
+pub fn encode(batches: &[Batch]) -> anyhow::Result<(Bytes, Vec<Entry>)> {
+    let (mut chunks, mut entries): (Vec<Vec<u8>>, Vec<Entry>) = (Vec::new(), Vec::new());
+    let (mut offset, mut open) = (0u64, Vec::new());
+    let mut of_open = 0;
+    let mut finish = |open: &mut Vec<u8>, entries: &mut [Entry]| -> anyhow::Result<()> {
+        let packed = pack(open)?;
+        for e in entries {
+            (e.at.offset, e.at.packed, e.at.raw) = (offset, packed.len() as u64, open.len() as u64);
+        }
+        offset += packed.len() as u64;
+        chunks.push(packed);
+        open.clear();
+        Ok(())
+    };
+    for b in batches {
+        let at = Span { offset: 0, packed: 0, raw: 0, start: open.len() as u64, len: b.raw.len() as u64 };
+        open.extend_from_slice(&b.raw);
+        entries.push(Entry { tenant: b.id.to_string(), epoch: b.epoch, first: b.first, last: b.last, ms: b.ms, at });
+        if open.len() >= CHUNK {
+            finish(&mut open, &mut entries[of_open..])?;
+            of_open = entries.len();
+        }
+    }
+    if of_open < entries.len() {
+        finish(&mut open, &mut entries[of_open..])?;
+    }
+    let mut header = Header { entries, fences: Vec::new() };
+    let data = assemble(&header, &chunks)?;
+    let body = data.len() as u64 - offset;
+    for e in &mut header.entries {
+        e.at.offset += body;
+    }
+    Ok((data, header.entries))
+}
+
+/// The header at the start of a segment, its offsets made absolute, or how many of the segment's
+/// bytes are needed to read it.
+pub fn decode_header(data: &[u8]) -> anyhow::Result<Result<Header, u64>> {
+    if data.len() < 8 || &data[..4] != MAGIC {
+        bail!("not a segment of the log");
+    }
+    let len = u32::from_be_bytes(data[4..8].try_into().unwrap()) as usize;
+    let Some(header) = data.get(8..8 + len) else { return Ok(Err(8 + len as u64)) };
+    let mut header: Header = unpack_json(header).context("a segment's header")?;
+    for e in &mut header.entries {
+        e.at.offset = e.at.offset.checked_add(8 + len as u64).context("a segment's header")?;
+    }
+    Ok(Ok(header))
+}
+
+impl Span {
+    /// The tenant's frames out of the packed chunk.
+    pub fn cut(&self, packed: &[u8]) -> anyhow::Result<Bytes> {
+        let raw = Bytes::from(unpack(packed, self.raw)?);
+        let end = self.start.checked_add(self.len).filter(|e| *e <= raw.len() as u64).context("a segment's chunk is too short")?;
+        Ok(raw.slice(self.start as usize..end as usize))
+    }
+}
