@@ -2767,14 +2767,18 @@ impl ExecCtx<'_> {
     /// action is: what it writes is that command's, and a row the statement itself wrote is one like any other to it.
     /// Its AFTER trigger events are still the statement's (SPI_execute_snapshot without `fire_triggers`).
     pub fn as_command<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
-        let (snap, outer_cid) = {
+        let (snap, cid, outer_cid, had) = {
             let mut t = self.txn.borrow_mut();
             let cid = t.next_cid();
-            (Rc::new(t.snap_for(cid)), t.set_write_cid(cid))
+            (Rc::new(t.snap_for(cid)), cid, t.set_write_cid(cid), t.deferred.len())
         };
         let outer = self.snap.replace(Some(snap));
         let r = f();
-        self.txn.borrow_mut().set_write_cid(outer_cid);
+        let mut t = self.txn.borrow_mut();
+        t.set_write_cid(outer_cid);
+        // (So are the checks of its deferrable unique keys. One missed would wait for COMMIT.)
+        t.deferred.iter_mut().skip(had).filter(|d| d.stmt_cid == Some(cid)).for_each(|d| d.stmt_cid = Some(outer_cid));
+        drop(t);
         *self.snap.borrow_mut() = outer;
         r
     }

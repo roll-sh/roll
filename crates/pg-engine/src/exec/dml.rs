@@ -2396,11 +2396,15 @@ fn period_agg(
     let mut all = Vec::new();
     let mut any = false;
     for (leaf, lcols, rows) in scan_tree(parent, cols, &key, &types, ctx, false)? {
-        for (dkey, _) in rows {
+        for (dkey, read) in rows {
             let still = |row: &Row| {
                 let p = &row[lcols[n - 1]];
                 Ok(!p.is_null() && period_overlaps(p, period) && has_key(&leaf, &lcols, &key, &types, row, ctx)?)
             };
+            // (Another period of the key isn't locked.)
+            if !still(&read)? {
+                continue;
+            }
             if let Some(row) = share_row(&leaf, &dkey, still, ctx)? {
                 any = true;
                 all.extend(period_ranges(&row[lcols[n - 1]]));
@@ -2800,12 +2804,17 @@ fn find_parent(
             if ctx.txn.borrow().get(dkey)?.is_none() {
                 return Ok(false);
             }
-            return match super::scan::lock_row_mode(parent, dkey, RowLockMode::KeyShare, Wait::Block, Xltw::Lock, ctx) {
+            // (The check is a command of its own in 18.6, after the statement and the actions of its other keys: a
+            // row an action wrote just now, of a table that references itself, is there for it. `later`: false.)
+            return match super::scan::lock_row_with(parent, dkey, RowLockMode::KeyShare, Wait::Block, Xltw::Lock, false, ctx) {
                 Ok(Locked::Same) => {
                     super::sizing::row_locked(parent, dkey, RowLockMode::KeyShare, ctx)?;
                     Ok(true)
                 }
-                Ok(_) => Ok(false),
+                // (Not over a transaction's snapshot: what another one did since is the error below.)
+                Ok(Locked::Gone | Locked::Skipped | Locked::Later | Locked::Newer(_)) => {
+                    Err(crate::error::internal("a referenced row changed under the transaction's snapshot"))
+                }
                 Err(e) if e.code == code::SERIALIZATION_FAILURE => Err(Error::new(
                     code::SERIALIZATION_FAILURE,
                     "could not serialize access due to concurrent update",
@@ -6664,6 +6673,8 @@ pub(super) fn move_row(
         ));
     };
     let me = &*leaf_of(routing, mi, ctx);
+    // (It is a DELETE there, whatever columns change: heap_delete's lock.)
+    super::scan::lock_row_key(t, dkey, ctx)?;
     // (The RLS UPDATE check, `rls` over this partition's row, and the views' check options look at the
     // row as the destination partition's BEFORE INSERT triggers leave it.)
     // ExecCrossPartitionUpdateForeignKey: a foreign key of its own pointing at an ancestor
@@ -6971,7 +6982,8 @@ impl Node for UpdateNode {
             // (A later command's write was looked for just now: nothing ran since.)
             let mode = super::scan::lock_mode(RowMark::NoKeyUpdate);
             let old: Row = match super::scan::lock_row_with(&t, &dkey, mode, Wait::Block, Xltw::Update, false, ctx)? {
-                Locked::Skip => continue,
+                Locked::Gone | Locked::Skipped => continue,
+                Locked::Later => return Err(triggered_change("updated")),
                 Locked::Same => match map {
                     Some(map) => member_row(&t, map, &src, &dkey, ctx)?,
                     None => src[..n].to_vec(),
@@ -7895,7 +7907,8 @@ impl DeleteNode {
                     break;
                 };
                 match locked {
-                    Locked::Skip => {}
+                    Locked::Gone | Locked::Skipped => {}
+                    Locked::Later => return Err(triggered_change("deleted")),
                     Locked::Same => {
                         gone.push(i);
                         compact.push(placed.get(i - from).copied().filter(|_| i < upto));
@@ -8083,7 +8096,8 @@ impl DeleteNode {
         }
         let mode = super::scan::lock_mode(RowMark::Update);
         let old: Row = match super::scan::lock_row_with(&t, &dkey, mode, Wait::Block, Xltw::Delete, !self.defer_entries, ctx)? {
-            Locked::Skip => return Ok(None),
+            Locked::Gone | Locked::Skipped => return Ok(None),
+            Locked::Later => return Err(triggered_change("deleted")),
             Locked::Same => match map {
                 Some(map) => member_row(&t, map, &src, &dkey, ctx)?,
                 None => src[..n].to_vec(),

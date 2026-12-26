@@ -3012,3 +3012,134 @@ F171
 F206
 F15
 F209= 1|[2020-01-01,2021-01-01) ; 2|[2022-01-01,2023-01-01)
+== an action moves a row to another partition beside FOR KEY SHARE
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE CASCADE, amount int) PARTITION BY LIST (r); CREATE TABLE c1 PARTITION OF c FOR VALUES IN (1); CREATE TABLE c2 PARTITION OF c DEFAULT; INSERT INTO c VALUES (1,1,10),(2,1,20),(3,2,30)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: SELECT id FROM c WHERE id = 1 FOR KEY SHARE
+  s1 <- 1
+s2: DELETE FROM p WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F210= c2|1|NULL|10 ; c2|2|NULL|20 ; c2|3|2|30
+F26
+F4
+F15
+== an UPDATE moves a row to another partition beside FOR KEY SHARE
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE CASCADE, amount int) PARTITION BY LIST (r); CREATE TABLE c1 PARTITION OF c FOR VALUES IN (1); CREATE TABLE c2 PARTITION OF c DEFAULT; INSERT INTO c VALUES (1,1,10),(2,1,20),(3,2,30)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: SELECT id FROM c WHERE id = 1 FOR KEY SHARE
+  s1 <- 1
+s2: UPDATE c SET r = 3 WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F16
+F211= c2|1|3|10 ; c1|2|1|20 ; c2|3|2|30
+F26
+F212= 1|1 ; 2|1 ; 3|1
+F15
+== a MERGE moves a row to another partition beside FOR KEY SHARE
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE CASCADE, amount int) PARTITION BY LIST (r); CREATE TABLE c1 PARTITION OF c FOR VALUES IN (1); CREATE TABLE c2 PARTITION OF c DEFAULT; INSERT INTO c VALUES (1,1,10),(2,1,20),(3,2,30)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: SELECT id FROM c WHERE id = 1 FOR KEY SHARE
+  s1 <- 1
+s2: MERGE INTO c USING (VALUES (1)) v(i) ON id = i WHEN MATCHED THEN UPDATE SET r = 3
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F16
+F211
+F26
+F212
+F15
+== an UPDATE that stays moves a row to another partition beside FOR KEY SHARE
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE CASCADE, amount int) PARTITION BY LIST (r); CREATE TABLE c1 PARTITION OF c FOR VALUES IN (1); CREATE TABLE c2 PARTITION OF c DEFAULT; INSERT INTO c VALUES (1,1,10),(2,1,20),(3,2,30)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: SELECT id FROM c WHERE id = 1 FOR KEY SHARE
+  s1 <- 1
+s2: UPDATE c SET amount = 11 WHERE id = 1
+  s2 <- ok
+s1: COMMIT
+  s1 <- ok
+F16
+F213= c1|1|1|11 ; c1|2|1|20 ; c2|3|2|30
+F214= 11 ; 20 ; 30
+F19
+F15
+== temporal: an INSERT beside a change of another period
+s0: CREATE EXTENSION IF NOT EXISTS btree_gist; CREATE TABLE tp(id int, v int4range, PRIMARY KEY (id, v WITHOUT OVERLAPS)); INSERT INTO tp VALUES (1,'[0,10)'),(1,'[10,20)'),(1,'[30,40)'); CREATE TABLE c(id int PRIMARY KEY, r int, v int4range, amount int, FOREIGN KEY (r, PERIOD v) REFERENCES tp (id, PERIOD v)); INSERT INTO c VALUES (1,1,'[1,9)',10),(2,1,'[2,10)',20)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE tp SET v = '[31,40)' WHERE id = 1 AND v @> 35
+  s1 <- ok
+s2: INSERT INTO c VALUES (4,1,'[3,8)',40)
+  s2 <- ok
+s1: COMMIT
+  s1 <- ok
+F16
+F215= c|1|1|[1,9)|10 ; c|2|1|[2,10)|20 ; c|4|1|[3,8)|40
+F216= 10 ; 20 ; 40
+F217= 1|3
+F15
+== temporal: a DELETE of the row before beside a change of another period
+s0: CREATE EXTENSION IF NOT EXISTS btree_gist; CREATE TABLE tp(id int, v int4range, PRIMARY KEY (id, v WITHOUT OVERLAPS)); INSERT INTO tp VALUES (1,'[0,10)'),(1,'[10,20)'),(1,'[30,40)'); CREATE TABLE c(id int PRIMARY KEY, r int, v int4range, amount int, FOREIGN KEY (r, PERIOD v) REFERENCES tp (id, PERIOD v)); INSERT INTO c VALUES (1,1,'[1,9)',10),(2,1,'[2,10)',20)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE tp SET v = '[31,40)' WHERE id = 1 AND v @> 35
+  s1 <- ok
+s2: DELETE FROM tp WHERE id = 1 AND v @> 15
+  s2 <- ok
+s1: COMMIT
+  s1 <- ok
+F16
+F218= c|1|1|[1,9)|10 ; c|2|1|[2,10)|20
+F180
+F181
+F15
+== temporal: an INSERT beside a change of its period
+s0: CREATE EXTENSION IF NOT EXISTS btree_gist; CREATE TABLE tp(id int, v int4range, PRIMARY KEY (id, v WITHOUT OVERLAPS)); INSERT INTO tp VALUES (1,'[0,10)'),(1,'[10,20)'),(1,'[30,40)'); CREATE TABLE c(id int PRIMARY KEY, r int, v int4range, amount int, FOREIGN KEY (r, PERIOD v) REFERENCES tp (id, PERIOD v)); INSERT INTO c VALUES (1,1,'[1,9)',10),(2,1,'[2,10)',20)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE tp SET v = '[0,9)' WHERE id = 1 AND v @> 5
+  s1 <- ERR 23503 update or delete on table "tp" violates foreign key constraint "c_r_v_fkey" on table "c"
+s2: INSERT INTO c VALUES (4,1,'[3,8)',40)
+  s2 <- ok
+s1: COMMIT
+  s1 <- ok
+F16
+F215
+F216
+F217
+F15
+== temporal: a DELETE of the row before beside a change of its period
+s0: CREATE EXTENSION IF NOT EXISTS btree_gist; CREATE TABLE tp(id int, v int4range, PRIMARY KEY (id, v WITHOUT OVERLAPS)); INSERT INTO tp VALUES (1,'[0,10)'),(1,'[10,20)'),(1,'[30,40)'); CREATE TABLE c(id int PRIMARY KEY, r int, v int4range, amount int, FOREIGN KEY (r, PERIOD v) REFERENCES tp (id, PERIOD v)); INSERT INTO c VALUES (1,1,'[1,9)',10),(2,1,'[2,10)',20)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE tp SET v = '[0,9)' WHERE id = 1 AND v @> 5
+  s1 <- ERR 23503 update or delete on table "tp" violates foreign key constraint "c_r_v_fkey" on table "c"
+s2: DELETE FROM tp WHERE id = 1 AND v @> 15
+  s2 <- ok
+s1: COMMIT
+  s1 <- ok
+F16
+F218
+F180
+F181
+F15

@@ -238,7 +238,8 @@ pub fn find(rules: &TableRules, how: Search, search: &[Value], delete: bool, ctx
         }
         let oper = if delete { Xltw::Delete } else { Xltw::Update };
         let (row, xmin) = match lock_row(t, &dkey, RowMark::Update, Wait::Block, oper, ctx)? {
-            Locked::Skip => continue,
+            Locked::Gone | Locked::Skipped => continue,
+            Locked::Later => return Err(dml::triggered_change(if delete { "deleted" } else { "updated" })),
             // (Unchanged since the step's snapshot, which the search's newest version can't
             // predate: that version.)
             Locked::Same if seen.is_some() => {

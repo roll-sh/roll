@@ -10546,11 +10546,11 @@ impl ScanNode {
         }
         if let Some((mark, wait)) = self.plan.mark {
             let locked = lock_row(&self.plan.table, key, mark, wait, Xltw::Lock, ctx)?;
-            if !matches!(locked, Locked::Skip) {
+            if matches!(locked, Locked::Same | Locked::Newer(_)) {
                 super::sizing::row_locked(&self.plan.table, key, lock_mode(mark), ctx)?;
             }
             match locked {
-                Locked::Skip => return Ok(None),
+                Locked::Gone | Locked::Skipped | Locked::Later => return Ok(None),
                 Locked::Same => {}
                 Locked::Newer(fresh) => {
                     // READ COMMITTED: re-check the newest version against the filter.
@@ -10570,10 +10570,16 @@ impl ScanNode {
 
 /// What a row is once its lock is held. A copy of it from before is good only where this says `Same`:
 /// what waited for the lock let another transaction's change in. To change a row, `lock_current`.
+/// (Name each answer where it is read: one taken for another is a wrong result nobody sees.)
 #[must_use = "a row read before its lock may have changed since"]
 pub enum Locked {
-    /// The row is gone (deleted concurrently) or SKIP LOCKED skipped it.
-    Skip,
+    /// Another transaction deleted the row.
+    Gone,
+    /// SKIP LOCKED: another transaction holds it.
+    Skipped,
+    /// A later command of this transaction wrote it (TM_SelfModified): the row is there, but not as this command
+    /// sees it. Only where `lock_row_with`'s `later` asks.
+    Later,
     /// Unchanged since our snapshot.
     Same,
     /// Changed: here is the newest committed version.
@@ -10666,7 +10672,8 @@ pub fn lock_current(
     ctx: &ExecCtx,
 ) -> Result<Option<Row>> {
     match lock_row(t, key, mark, Wait::Block, oper, ctx)? {
-        Locked::Skip => Ok(None),
+        Locked::Gone | Locked::Skipped => Ok(None),
+        Locked::Later => Err(super::dml::triggered_change("updated")),
         Locked::Same => Ok(Some(read)),
         Locked::Newer(b) => {
             let now = decode_table_row(t, &b)?;
@@ -10750,7 +10757,7 @@ pub fn lock_row_with(
         .borrow_mut()
         .lock_row(t.oid, key, mode, wait_policy(wait), &|| t.name.clone(), &xact_ctx)?;
     if !got {
-        return Ok(Locked::Skip);
+        return Ok(Locked::Skipped);
     }
     after_lock(t, key, mode, oper, later, ctx)
 }
@@ -10765,7 +10772,7 @@ pub fn after_lock(t: &Table, key: &[u8], mode: RowLockMode, oper: Xltw, later: b
         && let (Some(w), Some(cid)) = (txn.written_by(key), ctx.command_id())
         && w > cid
     {
-        return Ok(Locked::Skip);
+        return Ok(Locked::Later);
     }
     if !txn.changed_since_snapshot(key)? {
         return Ok(Locked::Same);
@@ -10806,7 +10813,7 @@ pub fn after_lock(t: &Table, key: &[u8], mode: RowLockMode, oper: Xltw, later: b
     }
     match latest {
         Some((_, Some(b))) => Ok(Locked::Newer(b)),
-        _ => Ok(Locked::Skip),
+        Some((_, None)) | None => Ok(Locked::Gone),
     }
 }
 

@@ -1135,3 +1135,51 @@ s1: UPDATE tp SET v = '[2022-01-01,2023-01-01)' WHERE id = 2
 s2: INSERT INTO c VALUES (2,2,'[2020-02-01,2020-03-01)',20)
 s1: COMMIT
 F: SELECT * FROM tp ORDER BY id
+== an action moves a row to another partition beside FOR KEY SHARE
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE CASCADE, amount int) PARTITION BY LIST (r); CREATE TABLE c1 PARTITION OF c FOR VALUES IN (1); CREATE TABLE c2 PARTITION OF c DEFAULT; INSERT INTO c VALUES (1,1,10),(2,1,20),(3,2,30)
+s1: BEGIN
+s1: SELECT id FROM c WHERE id = 1 FOR KEY SHARE
+s2: DELETE FROM p WHERE id = 1
+s1: COMMIT
+== an UPDATE moves a row to another partition beside FOR KEY SHARE
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE CASCADE, amount int) PARTITION BY LIST (r); CREATE TABLE c1 PARTITION OF c FOR VALUES IN (1); CREATE TABLE c2 PARTITION OF c DEFAULT; INSERT INTO c VALUES (1,1,10),(2,1,20),(3,2,30)
+s1: BEGIN
+s1: SELECT id FROM c WHERE id = 1 FOR KEY SHARE
+s2: UPDATE c SET r = 3 WHERE id = 1
+s1: COMMIT
+== a MERGE moves a row to another partition beside FOR KEY SHARE
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE CASCADE, amount int) PARTITION BY LIST (r); CREATE TABLE c1 PARTITION OF c FOR VALUES IN (1); CREATE TABLE c2 PARTITION OF c DEFAULT; INSERT INTO c VALUES (1,1,10),(2,1,20),(3,2,30)
+s1: BEGIN
+s1: SELECT id FROM c WHERE id = 1 FOR KEY SHARE
+s2: MERGE INTO c USING (VALUES (1)) v(i) ON id = i WHEN MATCHED THEN UPDATE SET r = 3
+s1: COMMIT
+== an UPDATE that stays moves a row to another partition beside FOR KEY SHARE
+s0: CREATE TABLE c(id int, r int DEFAULT 3 REFERENCES p ON DELETE SET NULL ON UPDATE CASCADE, amount int) PARTITION BY LIST (r); CREATE TABLE c1 PARTITION OF c FOR VALUES IN (1); CREATE TABLE c2 PARTITION OF c DEFAULT; INSERT INTO c VALUES (1,1,10),(2,1,20),(3,2,30)
+s1: BEGIN
+s1: SELECT id FROM c WHERE id = 1 FOR KEY SHARE
+s2: UPDATE c SET amount = 11 WHERE id = 1
+s1: COMMIT
+== temporal: an INSERT beside a change of another period
+s0: CREATE EXTENSION IF NOT EXISTS btree_gist; CREATE TABLE tp(id int, v int4range, PRIMARY KEY (id, v WITHOUT OVERLAPS)); INSERT INTO tp VALUES (1,'[0,10)'),(1,'[10,20)'),(1,'[30,40)'); CREATE TABLE c(id int PRIMARY KEY, r int, v int4range, amount int, FOREIGN KEY (r, PERIOD v) REFERENCES tp (id, PERIOD v)); INSERT INTO c VALUES (1,1,'[1,9)',10),(2,1,'[2,10)',20)
+s1: BEGIN
+s1: UPDATE tp SET v = '[31,40)' WHERE id = 1 AND v @> 35
+s2: INSERT INTO c VALUES (4,1,'[3,8)',40)
+s1: COMMIT
+== temporal: a DELETE of the row before beside a change of another period
+s0: CREATE EXTENSION IF NOT EXISTS btree_gist; CREATE TABLE tp(id int, v int4range, PRIMARY KEY (id, v WITHOUT OVERLAPS)); INSERT INTO tp VALUES (1,'[0,10)'),(1,'[10,20)'),(1,'[30,40)'); CREATE TABLE c(id int PRIMARY KEY, r int, v int4range, amount int, FOREIGN KEY (r, PERIOD v) REFERENCES tp (id, PERIOD v)); INSERT INTO c VALUES (1,1,'[1,9)',10),(2,1,'[2,10)',20)
+s1: BEGIN
+s1: UPDATE tp SET v = '[31,40)' WHERE id = 1 AND v @> 35
+s2: DELETE FROM tp WHERE id = 1 AND v @> 15
+s1: COMMIT
+== temporal: an INSERT beside a change of its period
+s0: CREATE EXTENSION IF NOT EXISTS btree_gist; CREATE TABLE tp(id int, v int4range, PRIMARY KEY (id, v WITHOUT OVERLAPS)); INSERT INTO tp VALUES (1,'[0,10)'),(1,'[10,20)'),(1,'[30,40)'); CREATE TABLE c(id int PRIMARY KEY, r int, v int4range, amount int, FOREIGN KEY (r, PERIOD v) REFERENCES tp (id, PERIOD v)); INSERT INTO c VALUES (1,1,'[1,9)',10),(2,1,'[2,10)',20)
+s1: BEGIN
+s1: UPDATE tp SET v = '[0,9)' WHERE id = 1 AND v @> 5
+s2: INSERT INTO c VALUES (4,1,'[3,8)',40)
+s1: COMMIT
+== temporal: a DELETE of the row before beside a change of its period
+s0: CREATE EXTENSION IF NOT EXISTS btree_gist; CREATE TABLE tp(id int, v int4range, PRIMARY KEY (id, v WITHOUT OVERLAPS)); INSERT INTO tp VALUES (1,'[0,10)'),(1,'[10,20)'),(1,'[30,40)'); CREATE TABLE c(id int PRIMARY KEY, r int, v int4range, amount int, FOREIGN KEY (r, PERIOD v) REFERENCES tp (id, PERIOD v)); INSERT INTO c VALUES (1,1,'[1,9)',10),(2,1,'[2,10)',20)
+s1: BEGIN
+s1: UPDATE tp SET v = '[0,9)' WHERE id = 1 AND v @> 5
+s2: DELETE FROM tp WHERE id = 1 AND v @> 15
+s1: COMMIT
