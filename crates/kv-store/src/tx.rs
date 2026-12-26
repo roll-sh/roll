@@ -598,6 +598,11 @@ impl Tx {
         }
     }
 
+    /// It was ended from outside, nobody having used it for so long: nothing of it is left.
+    pub fn is_ended(&self) -> bool {
+        matches!(self.0.state.lock().over, Some(Over::Ended(_)))
+    }
+
     /// Whether it changed anything.
     pub fn has_writes(&self) -> bool {
         !self.0.state.lock().writes.is_empty()

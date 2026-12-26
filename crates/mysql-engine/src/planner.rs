@@ -63,6 +63,9 @@ pub const MAX_TABLES: usize = 61;
 const UNKNOWN_ROWS: f64 = 1000.0;
 /// What a look at another place of the store costs, in rows read in sequence.
 const SEEK: f64 = 4.0;
+/// What reading a table from end to end costs whatever is in it: its count may be of a while ago, and
+/// it meets every row that others change.
+const WHOLE: f64 = 2.0 * SEEK;
 
 pub fn join(mut f: From) -> Planned {
     let Some(tree) = f.tree.take() else {
@@ -618,7 +621,10 @@ fn item_node(f: &From, i: usize, conditions: Vec<Expr>, known: &BTreeSet<usize>,
                 if forced && n == 0 && matches!(c.access, Access::Full) {
                     continue;
                 }
-                if best.as_ref().is_none_or(|b| c.cost < b.cost) {
+                // Rows that are read to be locked are locked one and all, so a condition that an index
+                // can ask for always is: nobody else waits for rows it isn't about.
+                let whole = |c: &Choice| lock.is_some() && matches!(c.access, Access::Full);
+                if best.as_ref().is_none_or(|b| (whole(&c), c.cost) < (whole(b), b.cost)) {
                     best = Some(c);
                 }
             }
@@ -690,7 +696,7 @@ impl Ask<'_> {
     fn whole(&self) -> Choice {
         let rows = self.table_rows();
         let (_, reverse) = self.order_of(0, 0).unwrap_or((false, false));
-        Choice { index: 0, access: Access::Full, covering: true, reverse, answered: vec![], rows: rows * self.passes(&[]), cost: rows }
+        Choice { index: 0, access: Access::Full, covering: true, reverse, answered: vec![], rows: rows * self.passes(&[]), cost: rows + WHOLE }
     }
 
     fn table_rows(&self) -> f64 {
@@ -821,7 +827,7 @@ impl Ask<'_> {
                 return None;
             }
             let per_row = if index == 0 { 1.0 } else if covering { 0.7 } else { 1.0 + SEEK };
-            let mut cost = rows * per_row;
+            let mut cost = rows * per_row + WHOLE;
             if ordered && self.limited {
                 cost *= 0.1;
             } else if !ordered && !self.order.is_empty() {

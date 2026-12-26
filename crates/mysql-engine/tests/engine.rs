@@ -496,10 +496,41 @@ fn ordinary_statements_need_little_stack() {
             // phpMyAdmin's list of databases.
             let list = c.run("SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA, (SELECT DB_first_level FROM (SELECT DISTINCT SUBSTRING_INDEX(SCHEMA_NAME, '_', 1) DB_first_level FROM INFORMATION_SCHEMA.SCHEMATA WHERE TRUE) t ORDER BY DB_first_level ASC LIMIT 0, 100) t2 WHERE TRUE AND 1 = LOCATE(CONCAT(DB_first_level, '_'), CONCAT(SCHEMA_NAME, '_')) ORDER BY SCHEMA_NAME ASC").await;
             c.run("CREATE TABLE u (id INT PRIMARY KEY, t INT, FOREIGN KEY (t) REFERENCES t (id) ON DELETE CASCADE); INSERT INTO u VALUES (1, 1); ALTER TABLE u MODIFY t BIGINT, DROP FOREIGN KEY u_ibfk_1; DELETE FROM t").await;
-            (twice, list, c.run("SELECT COUNT(*) FROM u").await)
+            let left = c.run("SELECT COUNT(*) FROM u").await;
+            // As deep as the parser lets anything through, and deeper: an answer or an error, never the end.
+            for (open, middle, close) in [
+                ("SELECT * FROM (", "SELECT 1 AS a", ") x"), ("SELECT (", "SELECT 1", ") AS a"), ("SELECT 1 FROM t RIGHT JOIN (SELECT 1 AS a) y ON EXISTS (", "SELECT 1", ") OR TRUE"),
+                ("SELECT a FROM (SELECT 1 AS a) x WHERE a IN (", "SELECT 1", ")"), ("(", "SELECT 1", ") UNION SELECT 1"), ("WITH x AS (", "SELECT 1 AS a", ") SELECT * FROM x"),
+                ("SELECT IF(1, ", "1", ", 0)"), ("SELECT CASE WHEN 1 THEN ", "1", " END"), ("SELECT COALESCE(NULL, ", "1", ")"), ("SELECT NOT NOT ", "1", ""), ("SELECT 1 + (", "0", ")"),
+            ] {
+                let queries = open.contains("SELECT * FROM") || middle.contains("SELECT");
+                for n in [30, 60, 84, 126, 200, 254, 5000] {
+                    let inner = if queries { open.to_string() } else { open.trim_start_matches("SELECT ").to_string() };
+                    let q = format!("{}{}{middle}{}", if queries { "" } else { "SELECT " }, inner.repeat(n), close.repeat(n));
+                    let is = c.run(&q).await;
+                    assert!(is == "1" || ["1436 ", "1064 "].iter().any(|e| is.starts_with(e)) || open.contains(" + ") && is == n.to_string(), "{n} {open}: {}", &is[..is.len().min(200)]);
+                }
+            }
+            (twice, list, left)
         }).await.unwrap();
         assert!(answers.0.starts_with("1062 "), "{}", answers.0);
         assert!(answers.1.lines().any(|l| l == "test"), "{}", answers.1);
         assert_eq!(answers.2, "1");
     });
+}
+
+/// A table of three rows too: who locks some of them by an index leaves the others alone.
+#[tokio::test]
+async fn rows_are_locked_by_the_index_that_finds_them() {
+    let s = Server::start().await;
+    let (mut a, mut b) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    a.run("CREATE TABLE t (id INT PRIMARY KEY, k INT, n INT, KEY (k)); INSERT INTO t VALUES (10, 10, 0), (20, 20, 0), (30, 30, 0), (40, 40, 0)").await;
+    b.run("SET innodb_lock_wait_timeout = 1").await;
+    for locks in ["SELECT id FROM t WHERE k = 20 FOR UPDATE", "SELECT id FROM t WHERE k = 20 FOR SHARE", "UPDATE t SET n = 1 WHERE k = 20", "DELETE FROM t WHERE k BETWEEN 15 AND 25",
+        "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE; BEGIN; SELECT id FROM t WHERE k = 20"] {
+        a.run(&format!("BEGIN; {locks}")).await;
+        assert_eq!(b.run("UPDATE t SET n = n + 1 WHERE k = 40; INSERT INTO t VALUES (50, 50, 0); DELETE FROM t WHERE id = 50").await, "ok 1\nok 1\nok 1", "{locks}");
+        assert!(b.run("UPDATE t SET n = 9 WHERE k = 20").await.starts_with("1205 "), "{locks}");
+        a.run("ROLLBACK").await;
+    }
 }

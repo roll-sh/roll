@@ -370,6 +370,11 @@ pub fn find<'s>(s: &'s Search, cx: &'s mut Cx<'_>, block: &'s mut Block, row: &'
                     }
                 }
             }
+            // Added up in the words' order, as the server does: the last digit of a sum depends on it.
+            list.sort_by_cached_key(|(_, t)| match t {
+                Term::Word { word, .. } => word.to_lowercase(),
+                _ => String::new(),
+            });
             ranks = ranked(&term, &rows, s.index, total, cx, &mut charge).await?;
         }
         let order = ordered(&ranks);
