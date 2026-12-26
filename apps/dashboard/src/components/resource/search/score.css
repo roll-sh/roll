@@ -38,7 +38,6 @@
 }
 .se-score-ways strong {
   margin-right: 6px;
-  font-size: 13px;
 }
 .se-score-ways .ls-pick {
   margin: 0;
@@ -282,7 +281,6 @@
   display: block;
   margin-top: 2px;
   color: var(--subtle);
-  font-size: 12px;
   font-weight: 400;
 }
 .se-ab tbody th small {

@@ -10,6 +10,8 @@ import { titled } from "@/lib/head";
 import { drawnSignedIn } from "@/lib/public-pages";
 import { bootGuardScript } from "@/lib/boot-guard";
 import { DESKTOP_MARK } from "@/lib/desktop-frame";
+import { asksScript } from "@/lib/html-asks";
+import { TOKEN_KEY } from "@/lib/code-token";
 import { anySearch } from "@/lib/search";
 import css from "../globals.css?url";
 
@@ -42,6 +44,7 @@ export const Route = createRootRoute({
 
 /** Only the server writes it: by the time the page's code runs, so has this, and React leaves it be. */
 const HEAD_SCRIPT = import.meta.env.SSR ? `${DESKTOP_MARK};${bootGuardScript()}` : "";
+const headScript = () => (import.meta.env.SSR ? HEAD_SCRIPT + asksScript(TOKEN_KEY) : "");
 
 function Document({ children }: { children: ReactNode }) {
   // This response's nonce (start.ts); the browser hides it after parsing, hence no hydration warning.
@@ -51,7 +54,7 @@ function Document({ children }: { children: ReactNode }) {
     <html lang="en" className="h-full antialiased" data-signed-in={drawnSignedIn() ? "" : undefined} suppressHydrationWarning>
       <head>
         {/* Before the page's code: a script or stylesheet of it that doesn't arrive (lib/boot-guard.ts). */}
-        <script nonce={nonce} suppressHydrationWarning dangerouslySetInnerHTML={{ __html: HEAD_SCRIPT }} />
+        <script nonce={nonce} suppressHydrationWarning dangerouslySetInnerHTML={{ __html: headScript() }} />
         <HeadContent />
       </head>
       <body className="min-h-full flex flex-col font-sans">

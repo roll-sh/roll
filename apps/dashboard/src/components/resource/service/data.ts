@@ -2,6 +2,7 @@ import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "r
 import { deployStatus, followChanges, type AppEvent, type Backup, type CronRun, type Deployment, type Environment, type Job, type OpenAlert, type Pending, type Plan, type Service, type SiteForm, type UptimeCheck, type Variables } from "@/lib/apps-api";
 import { env as envPath, mainEnvironment, PRODUCTION, svc } from "@/lib/apps-services";
 import { refreshNeedsYou } from "@/lib/home-waiting";
+import { beganEarlier, forgetAsks } from "@/lib/html-asks";
 import { ahead, Looking, setKnown, useKnown } from "@/lib/known";
 import { noticeFailed } from "@/lib/notice";
 import { toDo } from "@/lib/reauth";
@@ -101,13 +102,19 @@ function useLive(id: string, readers: Readers, setOpen: (open: boolean) => void)
     const onChange = () => {
       timer ??= setTimeout(() => {
         timer = undefined;
+        forgetAsks();
         void again();
       }, 300);
+    };
+    const onOpen = (open: boolean) => {
+      setOpen(open);
+      // A deploy that moved while the page's code came is in neither.
+      if (open && beganEarlier()) onChange();
     };
     let off = () => {};
     const follow = () => {
       off();
-      off = look.now ? followChanges(id, { onChange, onOpen: setOpen }) : () => {};
+      off = look.now ? followChanges(id, { onChange, onOpen }) : () => {};
     };
     follow();
     const stop = look.subscribe(follow);

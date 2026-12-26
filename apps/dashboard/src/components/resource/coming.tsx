@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useState, useSyncExternalStore, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
+import { useRouter } from "@tanstack/react-router";
 import { Ellipsis } from "lucide-react";
 import { askNow } from "@/lib/known";
 import { keyTaken, useLetters } from "@/lib/opened";
@@ -11,9 +12,10 @@ import { colourOf } from "./face";
 import { OpenCard } from "./open";
 import { PlaceBody } from "./named";
 import { Outline } from "./outline";
-import { canOf, loadPage, opensPage, type Can, type CardKind, type PageCard } from "./page";
+import { canOf, comes, opensPage, type Can, type CardKind, type PageCard } from "./page";
 import { placesOf } from "./places";
 import { TopRow } from "./top-row";
+import codeOf from "virtual:card-code";
 import "./resource.css";
 
 /** The card an address asks for, before the canvas has it: what it's of and whose. `undefined` when it opens no page. */
@@ -46,6 +48,23 @@ const all = { change: true, manage: true, contents: true };
 const anything: Can = { ...all, in: () => anything, anywhere: all, ask: { change: false, manage: false, contents: false } };
 const unknown = { id: "", name: "", resources: [] } as unknown as WorkspaceProject;
 
+/**
+ * Its page's code comes with the HTML's own, not after it. Only the server knows the files, and only its HTML names
+ * them, no more urgent than the rest of the code: styles, letters and the page's data go first.
+ */
+function CodeAhead({ kind }: { kind: string }) {
+  const router = useRouter({ warn: false });
+  if (!import.meta.env.SSR) return null;
+  return (codeOf[kind] ?? []).map((href) =>
+    href.endsWith(".css") ? (
+      <link key={href} rel="preload" as="style" href={href} fetchPriority="low" />
+    ) : (
+      // With this response's nonce (start.ts): the policy lets no code in without it.
+      <link key={href} rel="modulepreload" href={href} nonce={router?.options.ssr?.nonce} fetchPriority="low" />
+    ),
+  );
+}
+
 type Props = { address: Address; id: string; project?: WorkspaceProject };
 /**
  * The page an address asks for, from its first byte on: its frame, with the shape of what comes in it,
@@ -63,7 +82,7 @@ export function Coming({ address, id, project }: Props) {
   );
   // Its code, and what its overview shows, come at the same time as the project.
   useEffect(() => {
-    if (card) void loadPage(card.kind).then(({ before }) => askNow(() => before?.(card.ref, askedOf(address.get()))), () => {});
+    if (card) void comes(card.kind, card.ref).then(({ before }) => askNow(() => before?.(card.ref, askedOf(address.get()))), () => {});
   }, [card, address]);
   useEffect(() => {
     if (id) askNow(() => canAhead(id));
@@ -79,6 +98,7 @@ export function Coming({ address, id, project }: Props) {
   const places = placesOf(open.card.kind, open.can).filter((p) => !p.some || p.id === asked.place);
   return (
     <div className="rp-page rp-coming" aria-busy="true">
+      <CodeAhead kind={open.card.kind} />
       <div className="rp-ground" />
       <Here value={here}>
         <OpenCard value={open}>

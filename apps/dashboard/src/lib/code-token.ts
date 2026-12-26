@@ -11,7 +11,7 @@ import { writeHint } from "./signed-in-hint";
 import { stashReturn } from "./return-to";
 import { isLeaving } from "./whose-tab";
 
-const KEY = "roll.code.token";
+export const TOKEN_KEY = "roll.code.token";
 /** "1" while the saved token is the operator's. */
 const OPERATOR = "roll.operator";
 const CHANGED = "roll:code-token";
@@ -26,15 +26,15 @@ function storage(): Storage | null {
 }
 
 export function getToken(): string | undefined {
-  return storage()?.getItem(KEY)?.trim() || undefined;
+  return storage()?.getItem(TOKEN_KEY)?.trim() || undefined;
 }
 
 export function setToken(token: string | null, operator = false) {
   const s = storage();
   if (!s) return;
   const t = token?.trim();
-  if (t) s.setItem(KEY, t);
-  else s.removeItem(KEY);
+  if (t) s.setItem(TOKEN_KEY, t);
+  else s.removeItem(TOKEN_KEY);
   // A saved token is signed in (lib/signed-in-hint.ts); dropping one leaves it to the session's answer.
   if (t) writeHint(true);
   markOperator(Boolean(t) && operator);
@@ -80,7 +80,7 @@ export function useOperatorToken(): boolean {
 export function subscribeToken(fn: () => void) {
   if (typeof window === "undefined") return () => {};
   const onStorage = (e: StorageEvent) => {
-    if (e.key === null || e.key === KEY) fn();
+    if (e.key === null || e.key === TOKEN_KEY) fn();
   };
   window.addEventListener(CHANGED, fn);
   window.addEventListener("storage", onStorage);

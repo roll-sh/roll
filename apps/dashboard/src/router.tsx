@@ -4,6 +4,7 @@ import { RouteError } from "./components/error-page";
 import { NotFound } from "./components/not-found";
 import { markBooted } from "./lib/boot-guard";
 import { browserHistory } from "./lib/browser-history";
+import { wantedIn } from "./lib/html-asks";
 import { parseSearch, stringifySearch } from "./lib/search";
 import { installStaleBuildReload, isStaleChunkError, reloadForNewBuild } from "./lib/stale-build";
 import { routeTree } from "./routeTree.gen";
@@ -16,6 +17,15 @@ function requestNonce(): string | undefined {
     return undefined;
   }
 }
+
+if (import.meta.env.SSR)
+  wantedIn(() => {
+    try {
+      return getGlobalStartContext()?.asks;
+    } catch {
+      return undefined;
+    }
+  });
 
 export function getRouter() {
   const router = createRouter({

@@ -13,6 +13,7 @@
  */
 
 import { operatorHeaders, requestSignIn, withSession } from "./code-token";
+import { fetchRoll } from "./html-asks";
 import { forRead } from "./in-time";
 import { forgetEarly, startEarly, viaEarly } from "./prefetch";
 import { reaching } from "./reach";
@@ -267,7 +268,7 @@ async function sendOnce<T>(method: string, path: string, body: unknown, opts: Ca
   const sentSession = Boolean(getSession()) && "authorization" in auth;
   const headers: Record<string, string> = { ...auth, ...(opts.project && { "x-roll-project": opts.project }) };
   if (body !== undefined) headers["content-type"] = "application/json";
-  const res = await reaching(fetch(
+  const res = await reaching(fetchRoll(
     apiUrl(path),
     withSession({
       method,

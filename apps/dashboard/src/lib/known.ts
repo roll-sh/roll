@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useSyncExternalStore } from "react";
 import { subscribeToken } from "./code-token";
+import { forgetAsks } from "./html-asks";
 import { inTime, lookAgain, looks } from "./in-time";
 import { ApiError, call, callQuiet } from "./roll-api";
 
@@ -86,6 +87,7 @@ function drop() {
 if (typeof window !== "undefined") subscribeToken(drop);
 /** Everything heard so far is dropped, also what's still on its way, and what's on screen is asked for again at once. */
 export function forgetKnown() {
+  forgetAsks();
   drop();
   // Once the page is drawn for whoever looks now: what goes with it isn't asked for. A hidden tab asks when somebody comes back to it.
   if (looks.size) setTimeout(() => document.hidden || lookAgain());
