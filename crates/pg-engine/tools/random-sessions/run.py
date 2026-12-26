@@ -12,6 +12,7 @@
   keptrights  the same statements over and over beside such DDL and DDL on other objects: plans kept too long (keptrights.py)
   unique   eight sessions take and give up a few unique values on the engine alone (unique.py)
   writers  writers of every kind at full speed beside a session of DDL that checks what it made, on the engine alone (writers.py)
+  parsed   statements by the extended protocol beside open DDL on what they read (parsed.py)
   indexes  index scans of every method beside writers and under older snapshots, against sequential scans, on the engine alone (indexes.py)
   rebuilds  CREATE INDEX and REINDEX CONCURRENTLY beside writers: every index against its table after each, on the engine alone (rebuilds.py)
 
@@ -28,10 +29,11 @@ sys.path.insert(0, HERE)
 from check import E, look, use
 from conn import Conn
 import keptrights
+import parsed
 from statements import BY, PREPARED, parts
 
 PG = int(os.environ.get("RANDOM_QUERIES_PG", 0))
-GROUPS = {"ddl": "tttppix", "beside": "mu", "rights": "w", "keptrights": "w"}
+GROUPS = {"ddl": "tttppix", "beside": "mu", "rights": "w", "keptrights": "w", "parsed": "w"}
 KEPT = {x for l in PREPARED.values() for x in l}
 
 
@@ -48,7 +50,7 @@ def base(port, tag):
             if E(r) and not l.startswith("CREATE ROLE"):
                 sys.exit(f"setup on {port}: {l[:90]} {r}")
         d.q("GRANT ALL ON u, uk, m, uv, mr TO rvu")
-        for q in keptrights.SETUP:
+        for q in keptrights.SETUP + parsed.SETUP:
             r = d.q(q, 30)
             if E(r):
                 sys.exit(f"setup on {port}: {q[:90]} {r}")
@@ -131,6 +133,8 @@ def plan_beside(R, group, iso):
 def plan(area, seed, n, groups, iso):
     """Each session's statements, and the order the sessions get their turns in."""
     R = random.Random(f"{area}-{seed}-{n}")
+    if area == "parsed":
+        return parsed.plan(R, iso)
     if area == "keptrights":
         return keptrights.plan(R, BY["ddl"]["w"], iso)
     P, first = (plan_ddl if area == "ddl" else plan_beside)(R, R.choice(groups), iso)
@@ -272,7 +276,7 @@ def main():
         pg, en = both(port, tag, P, o)
         print(verdict(pg, en), "18.6", show(pg[0]), "engine", show(en[0]), sep="\n")
         return
-    if len(a) < 5 or a[1] not in ("ddl", "beside", "rights", "keptrights", "unique", "writers", "indexes", "rebuilds") or not PG:
+    if len(a) < 5 or a[1] not in ("ddl", "beside", "rights", "keptrights", "parsed", "unique", "writers", "indexes", "rebuilds") or not PG:
         sys.exit(__doc__)
     port, area, seed, secs, path = int(a[0]), a[1], int(a[2]), float(a[3]), a[4]
     if area == "unique":
@@ -297,7 +301,7 @@ def main():
             P, o = plan(area, seed, n, groups, iso)
             cnt["queries"] += sum(map(len, P))
             cnt["schedules"] += 1
-            full = area != "keptrights" or n % 10 == 0  # (There the answers are the test, and the state after costs most of the time.)
+            full = area not in ("keptrights", "parsed") or n % 10 == 0  # (There the answers are the test, and the state after costs most of the time.)
             pg, en = both(port, port, P, o, full)
             k, w = verdict(pg, en)
             if k and k != "oracle":
