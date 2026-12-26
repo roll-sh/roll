@@ -9,10 +9,11 @@ use crate::catalog::{Action, ForeignKey, IndexKind, Table};
 use crate::dml::Writer;
 use crate::error::from_store;
 use crate::exec::Cx;
+use crate::exec::work::Charge;
 use crate::names::Name;
 use crate::rows::Rows;
 use bytes::Bytes;
-use futures::future::BoxFuture;
+use crate::walk::{Deep, nested};
 use kv_store::{Direction, KeyRange, LockMode, LockScan, OnLocked, Span};
 use mysql_types::codec::encode_key;
 use mysql_types::{Error, Result, Row, Type, Value, cast};
@@ -133,8 +134,8 @@ fn scan(m: &Member, index: usize, prefix: Vec<u8>, mode: LockMode) -> LockScan {
 }
 
 /// A row was deleted (`new` is `None`) or changed: what its children say to that.
-pub fn tell_children<'s>(family: &'s Family, m: &'s Member, old: &'s [Value], new: Option<&'s [Value]>, depth: usize, cx: &'s mut Cx<'_>) -> BoxFuture<'s, Result<()>> {
-    Box::pin(async move {
+pub fn tell_children<'s>(family: &'s Family, m: &'s Member, old: &'s [Value], new: Option<&'s [Value]>, depth: usize, cx: &'s mut Cx<'_>) -> Deep<'s, Result<()>> {
+    nested(async move {
         if !family.checks {
             return Ok(());
         }
@@ -159,7 +160,7 @@ pub fn tell_children<'s>(family: &'s Family, m: &'s Member, old: &'s [Value], ne
                     }
                 }
                 let action = if new.is_some() { f.on_update } else { f.on_delete };
-                let rows = children(child, index, key, cx).await?;
+                let (rows, _charge) = children(child, index, key, cx).await?;
                 if rows.is_empty() {
                     continue;
                 }
@@ -201,10 +202,10 @@ pub fn tell_children<'s>(family: &'s Family, m: &'s Member, old: &'s [Value], ne
 }
 
 /// The rows behind an index's entries, locked, with their clustered keys.
-async fn children(m: &Member, index: usize, prefix: Vec<u8>, cx: &mut Cx<'_>) -> Result<Vec<(Row, Bytes)>> {
+async fn children(m: &Member, index: usize, prefix: Vec<u8>, cx: &mut Cx<'_>) -> Result<(Vec<(Row, Bytes)>, Charge)> {
     let mut found = cx.tx.scan_locked(scan(m, index, prefix, LockMode::Exclusive)).map_err(from_store)?;
     let all: Vec<usize> = (0..m.rows.types.len()).collect();
-    let mut out = Vec::new();
+    let (mut out, mut charge) = (Vec::new(), cx.charge());
     while let Some(entry) = cx.killer.guard(std::pin::pin!(found.next())).await?.map_err(from_store)? {
         let (key, stored) = if index == 0 {
             (entry.key, entry.value)
@@ -216,8 +217,8 @@ async fn children(m: &Member, index: usize, prefix: Vec<u8>, cx: &mut Cx<'_>) ->
         };
         let mut row = vec![Value::Null; m.rows.types.len()];
         m.rows.decode(&stored, &all, &mut row)?;
-        cx.memory.row(&row)?;
+        charge.row(&row)?;
         out.push((row, key));
     }
-    Ok(out)
+    Ok((out, charge))
 }

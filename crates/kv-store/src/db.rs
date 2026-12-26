@@ -14,11 +14,11 @@ use futures::StreamExt;
 use hashbrown::{HashMap, HashSet};
 use parking_lot::{Mutex, RwLock};
 use std::collections::BTreeMap;
-use std::sync::Weak;
+use std::sync::{OnceLock, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
-use std::time::Instant;
 use tenant_log::{Log, Opened, State, Tenant};
 use tokio::sync::{Notify, Semaphore};
+use tokio::time::Instant;
 
 /// Pieces of the log a wake-up would have to fetch, after which a database is written out.
 const BACKLOG_PIECES: usize = 512;
@@ -131,6 +131,7 @@ impl Store {
             is_gone: AtomicBool::new(false),
             gone: Mutex::default(),
             gone_now: Notify::new(),
+            meter: OnceLock::new(),
         });
         while let Some(frame) = replay.next().await {
             let frame = frame?;
@@ -240,6 +241,7 @@ pub(crate) struct DbInner {
     is_gone: AtomicBool,
     gone: Mutex<Option<String>>,
     gone_now: Notify,
+    meter: OnceLock<Box<dyn Fn(Used) + Send + Sync>>,
 }
 
 /// The task that merges tables, while there is one.
@@ -249,6 +251,16 @@ struct Merging {
     running: bool,
     /// Something changed since the task last looked for work.
     again: bool,
+}
+
+impl DbInner {
+    pub(crate) fn count(&self, used: Used) {
+        if let Some(meter) = self.meter.get()
+            && used != Used::default()
+        {
+            meter(used);
+        }
+    }
 }
 
 impl Drop for DbInner {
@@ -261,6 +273,11 @@ impl Drop for DbInner {
 }
 
 impl Db {
+    /// Tell `f` what every transaction did, as it ends. Set once.
+    pub fn meter(&self, f: impl Fn(Used) + Send + Sync + 'static) {
+        let _ = self.0.meter.set(Box::new(f));
+    }
+
     pub fn begin(&self, options: TxOptions) -> Result<Tx> {
         self.0.check()?;
         let id = self.0.next_tx.fetch_add(1, Relaxed);

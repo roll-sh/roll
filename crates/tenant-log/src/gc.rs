@@ -8,7 +8,7 @@ use crate::manifest::{self, Manifest, Place, Run, TENANTS, child_key, keys_in, m
 use crate::ranges::Ranges;
 use crate::segment::{self, Entry, Fence, Index, Note, index_key, segment_key};
 use crate::tuning::tuning;
-use crate::{Error, Result};
+use crate::{Collected, Error, Result};
 use anyhow::Context;
 use futures::{StreamExt, TryStreamExt};
 use pg_storage::{ObjectVersion, Objects};
@@ -98,6 +98,8 @@ impl Side {
         for r in self.settled.range(..=now - quarantine).map(|(_, r)| r) {
             go.extend(&r.both(&self.read));
         }
+        // (If this pass dies the next one deletes them: they are among the doomed.)
+        self.keep(&there.without(&go));
         go
     }
 }
@@ -112,6 +114,15 @@ impl Book {
         let Some((id, ..)) = parse_key(&key) else { return };
         let d = self.dropped.entry(id.into()).or_default().entry(key[TENANTS.len() + id.len() + 1..].into()).or_insert(at);
         *d = at.max(*d);
+    }
+
+    /// When a pass has something to do that it hasn't now.
+    fn next(&self, now: i64, quarantine: i64) -> Option<i64> {
+        let look = self.look.values().map(|l| l.0);
+        let dropped = self.dropped.values().flat_map(|k| k.values()).map(|at| at + quarantine);
+        let sides = self.logs.values().flat_map(|l| [&l.segments, &l.indexes]);
+        let sides = sides.flat_map(|s| s.unneeded.keys().map(|at| at + quarantine / 2).chain(s.settled.keys().map(|at| (at + quarantine).max(now + 1))));
+        look.chain(dropped).chain(sides).min()
     }
 
     /// What the keys it remembers take, about.
@@ -225,7 +236,7 @@ struct Needs {
 /// of them can't say who needs what, so nothing goes until someone has looked.
 fn stop(why: String) -> Error {
     tracing::error!(why, "garbage collection stopped before it deleted anything");
-    Error::Storage(anyhow::anyhow!("garbage collection stopped: {why}"))
+    Error::Stopped(why)
 }
 
 struct Reader<'a> {
@@ -359,7 +370,7 @@ impl Reader<'_> {
     }
 }
 
-pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<u64> {
+pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collected> {
     let now = now_ms();
     let quarantine = quarantine.as_millis() as i64;
     let old = now - quarantine;
@@ -509,6 +520,7 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<u64> {
 
     // First what is known, then what follows from it.
     let gone = book.doomed.count() + removed.len() as u64;
+    let next_ms = book.next(now, quarantine);
     if book != before && objects.put_if(BOOK, segment::pack_json(&book)?, version.as_ref()).await?.is_none() {
         return Err(Error::Storage(anyhow::anyhow!("garbage is being collected elsewhere")));
     }
@@ -528,7 +540,7 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<u64> {
         objects.delete_all(rest.into_iter()).await?;
         objects.delete(&manifest).await?;
     }
-    Ok(gone)
+    Ok(Collected { gone, next_ms })
 }
 
 impl Doomed {

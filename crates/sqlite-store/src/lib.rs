@@ -120,6 +120,7 @@ impl From<tenant_log::Error> for Error {
             tenant_log::Error::NotFound(_) => Error::NotFound,
             tenant_log::Error::Exists(_) => Error::Exists,
             tenant_log::Error::OutOfHistory(why) => Error::OutOfHistory(why),
+            e @ tenant_log::Error::Stopped(_) => anyhow::Error::from(e).into(),
             tenant_log::Error::Storage(e) => e.into(),
         }
     }

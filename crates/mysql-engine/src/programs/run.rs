@@ -134,9 +134,6 @@ impl Session {
         let held = self.lock_name(key.clone(), Mode::Use).await?;
         let r = self.engine.catalog.routine(&key).await?;
         let r = r.ok_or_else(|| Error::new(1305, format!("PROCEDURE {}.{} does not exist", n.schema, n.name)))?;
-        if self.login().access != crate::api::Access::Full {
-            return Err(Error::new(1370, format!("execute command denied to user '{}'@'%' for routine '{}'", self.login().user, r.full_name())));
-        }
         if r.params.len() != args.len() {
             return Err(crate::bind::wrong_arguments(&r, args.len()));
         }
@@ -210,9 +207,21 @@ impl Session {
                 returns: Some((returns, call.text.clone())), held: None,
             };
             let (id, rows) = (self.last_insert_id, self.row_count);
-            self.enter(entry, r.compiled()?, Frame::with(given)?)?;
-            let out = self.steps(&mut Answers::nobody("function")).await;
-            self.leave();
+            // In a view it is the view's definer who calls it.
+            let caller = call.by.as_ref().map(|by| self.rights.of_definer(&self.accounts, by)).transpose()?;
+            let before = caller.map(|c| std::mem::replace(&mut self.rights, c));
+            let entered = r.compiled().and_then(|p| self.enter(entry, p, Frame::with(given)?));
+            let out = match entered {
+                Ok(()) => {
+                    let out = self.steps(&mut Answers::nobody("function")).await;
+                    self.leave();
+                    out
+                }
+                Err(e) => Err(e),
+            };
+            if let Some(b) = before {
+                self.rights = b;
+            }
             (self.last_insert_id, self.row_count) = (id, rows);
             out?.ok_or_else(|| Error::new(1321, format!("FUNCTION {} ended without RETURN", r.name)))
         })
@@ -298,7 +307,7 @@ impl Session {
             }
             What::Declare(d) => {
                 let name = &d.names[0].name;
-                let (ty, _) = ddl::data_type(&d.ty, name, self.vars.collation("collation_database"))?;
+                let (ty, _) = ddl::data_type(&d.ty, name, self.vars.collation("collation_database"), &mut self.env())?;
                 let value = match &d.default {
                     None => Ok(Value::Null),
                     Some(e) => self.value(e).await.and_then(|(v, from)| self.converted(&v, &from, &ty, name)),
@@ -335,7 +344,7 @@ impl Session {
                     return Err(Error::new(1325, "Cursor is already open"));
                 }
                 let (rows, columns) = self.small_query(q, &[], Default::default(), usize::MAX).await?;
-                let bytes = rows.iter().map(|r| crate::exec::row_size(r)).sum();
+                let bytes = rows.iter().map(|r| crate::exec::work::row_size(r)).sum();
                 self.programs.call().frame.charge(bytes)?;
                 *self.cursor(*c) = Some(Cursor { rows: rows.into_iter(), types: columns.into_iter().map(|c| c.ty).collect(), bytes });
             }

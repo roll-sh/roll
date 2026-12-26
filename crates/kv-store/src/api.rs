@@ -2,6 +2,8 @@
 
 use bytes::Bytes;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
 /// A commit's place in its database's history: the log position of its frame.
@@ -25,7 +27,9 @@ pub enum Error {
     /// back.
     #[error("the transaction is too large: more than {0} bytes of changes")]
     TooLarge(u64),
-    /// The transaction was ended from outside (idle for too long): rolled back, its locks gone.
+    /// The transaction was forgotten: nothing used it for [`StoreOptions::tx_idle`], and it was rolled
+    /// back, its locks gone. Never a deadlock, and nothing to try again unasked: the client believes
+    /// that it's still in it.
     #[error("the transaction was rolled back: {0}")]
     Ended(&'static str),
     /// The transaction was committed or rolled back before.
@@ -73,7 +77,8 @@ pub struct StoreOptions {
     /// The most locks the transactions of one database may hold together: rows, and stretches of an
     /// index. (A scan's locks at REPEATABLE READ are one stretch.) About 150 bytes each.
     pub max_locks: usize,
-    /// A transaction that nothing asked for this long is rolled back.
+    /// A transaction that nothing used for this long is rolled back. The time starts when the last
+    /// call and the last [`crate::InUse`] are over.
     pub tx_idle: Duration,
     /// Roughly how large a table gets in object storage. A database's first level gets eight times
     /// as large, each other one ten times the one before.
@@ -122,11 +127,13 @@ pub struct TxOptions {
     pub isolation: Isolation,
     /// `innodb_lock_wait_timeout`.
     pub lock_wait: Duration,
+    /// Counts what it does, beside whoever counts for the database.
+    pub tally: Arc<Tally>,
 }
 
 impl Default for TxOptions {
     fn default() -> Self {
-        Self { isolation: Isolation::default(), lock_wait: Duration::from_secs(50) }
+        Self { isolation: Isolation::default(), lock_wait: Duration::from_secs(50), tally: Arc::default() }
     }
 }
 
@@ -285,6 +292,31 @@ pub struct Savepoint(pub(crate) u64);
 pub struct Estimate {
     pub rows: u64,
     pub bytes: u64,
+}
+
+/// What a transaction did, for whoever counts it ([`crate::Db::meter`]). An index's entry is a row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Used {
+    pub rows_read: u64,
+    /// Also those it took back.
+    pub rows_written: u64,
+    /// 1 when it was stored.
+    pub commits: u64,
+}
+
+/// Counts what the transactions that got it ([`TxOptions::tally`]) do, one after the other: a
+/// session's.
+#[derive(Debug, Default)]
+pub struct Tally {
+    pub(crate) read: AtomicU64,
+    pub(crate) written: AtomicU64,
+}
+
+impl Tally {
+    /// All until now (without commits).
+    pub fn used(&self) -> Used {
+        Used { rows_read: self.read.load(Relaxed), rows_written: self.written.load(Relaxed), commits: 0 }
+    }
 }
 
 /// Rows of a scan. Keys share one buffer, values point into the blocks they were read from.

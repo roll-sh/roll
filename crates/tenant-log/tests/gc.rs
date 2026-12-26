@@ -43,7 +43,7 @@ async fn a_tenant_with_a_long_history_keeps_none_of_the_shared_segments() {
         say(&open[0], &format!("long {i}")).await;
         say(&open[1], &format!("none {i}")).await;
     }
-    assert_eq!(log.collect_garbage().await.unwrap(), 0);
+    assert_eq!(log.collect_garbage().await.unwrap().gone, 0);
     for t in &open {
         layer(&log, t, 20).await;
     }
@@ -126,7 +126,7 @@ async fn what_is_dropped_or_not_named_yet_stays_for_the_quarantine() {
     let t = log.open("kv/a").await.unwrap().tenant;
     let early = t.new_key("layer");
     log.objects().put(&early, bytes("x")).await.unwrap();
-    assert_eq!(log.collect_garbage().await.unwrap(), 0);
+    assert_eq!(log.collect_garbage().await.unwrap().gone, 0);
     tokio::time::sleep(Duration::from_millis(300)).await;
     say(&t, "one").await;
     t.advance(state(1, &[&early])).await.unwrap();
@@ -281,22 +281,24 @@ async fn parents_and_branches_deleted_together_leave_nothing_even_if_passes_die(
 }
 
 /// Its manifest names the log from a late segment on, and has a frame in an early one. The index of
-/// the early ones tells whose that is.
-#[tokio::test]
-async fn a_segment_a_manifest_names_stays_however_far_the_log_went_on() {
+/// the early ones alone says whose that is.
+async fn an_early_segment(quarantine: Duration) {
     let b = Bucket::new(10, Faults::default());
-    // Slow uploads leave a frame on its way while the state is stored: the tenant stays in the log.
-    let cfg = LogConfig { quarantine: Duration::ZERO, min_gap: Duration::from_millis(300), ..Default::default() };
+    let cfg = LogConfig { quarantine, ..quick() };
     let log = Log::start("n", b.objects(), cfg).await.unwrap();
     for id in ["kv/a", "kv/busy"] {
         log.create(id, state(0, &[]), Duration::ZERO).await.unwrap();
     }
     let (a, busy) = (log.open("kv/a").await.unwrap().tenant, log.open("kv/busy").await.unwrap().tenant);
-    for s in ["a", "b", "c"] {
+    for s in ["a", "b", "c", "d"] {
         futures::join!(say(&a, s), say(&busy, s));
     }
-    // Both in one segment. Whoever writes next waits for the other.
-    futures::join!(say(&a, "d"), say(&busy, "d"));
+    // The log goes on past the index of "d"'s segment before `a` stores a state. (Without this the
+    // manifest names the log from the same block on, and that index stays.)
+    for i in 0..300 {
+        say(&busy, &format!("before {i}")).await;
+    }
+    // A frame on its way while the state is stored: the tenant stays in the log.
     let last = a.append(&[b"e"]).unwrap();
     a.advance(state(1, &[])).await.unwrap();
     let manifest = String::from_utf8(log.objects().get("dblog/t/kv/a/manifest.json").await.unwrap().unwrap().to_vec()).unwrap();
@@ -307,12 +309,31 @@ async fn a_segment_a_manifest_names_stays_however_far_the_log_went_on() {
     }
     let end = say(&busy, "end").await;
     busy.advance(state(end, &[])).await.unwrap();
-    for _ in 0..4 {
+    for _ in 0..5 {
+        tokio::time::sleep(quarantine * 11 / 10).await;
         log.collect_garbage().await.unwrap();
     }
+    // Everything of `a` was acknowledged, and it is still open.
     drop(a);
-    let next = node("m", &b, Duration::ZERO).await;
-    assert_eq!(texts(&mut next.open("kv/a").await.unwrap()).await, ["b", "c", "d", "e"]);
+    let next = Log::start("m", b.objects(), LogConfig { quarantine, ..quick() }).await.unwrap();
+    let mut o = next.open("kv/a").await.expect("opened");
+    let mut has = Vec::new();
+    while let Some(f) = futures::StreamExt::next(&mut o.replay).await {
+        has.push(f.map(|f| String::from_utf8(f.payload.to_vec()).unwrap()).map_err(|e| e.to_string()));
+    }
+    let all: Vec<Result<String, String>> = ["b", "c", "d", "e"].map(|s| Ok(s.to_string())).to_vec();
+    assert_eq!(has, all);
+}
+
+#[tokio::test]
+async fn an_acknowledged_frame_in_an_early_segment_stays() {
+    an_early_segment(Duration::ZERO).await;
+}
+
+/// The same with a quarantine that is waited for.
+#[tokio::test]
+async fn an_acknowledged_frame_in_an_early_segment_stays_beyond_the_quarantine() {
+    an_early_segment(Duration::from_secs(2)).await;
 }
 
 /// A day of a node that writes without a break is 1.7 million segments.
@@ -375,4 +396,36 @@ async fn a_pass_that_finds_something_missing_deletes_nothing_and_says_so() {
     assert!(log.objects().exists(&shared).await.unwrap(), "the branch needs it");
     drop(a);
     assert_eq!(texts(&mut node("m", &b, Duration::ZERO).await.open("kv/a").await.unwrap()).await, ["a", "b", "c", "d"]);
+}
+
+/// A deleted branch goes with its parent's note of it, and just then another one is made in its name.
+#[tokio::test]
+async fn a_branch_made_while_its_name_is_cleared_is_known_to_its_parent() {
+    let b = Bucket::new(13, Faults::default());
+    let slow = b.another();
+    let (log, other) = (node("n", &b, Duration::ZERO).await, node("m", &slow, Duration::ZERO).await);
+    log.create("kv/p", state(0, &[]), Duration::ZERO).await.unwrap();
+    let t = log.open("kv/p").await.unwrap().tenant;
+    say(&t, "one").await;
+    let shared = layer(&log, &t, 1).await;
+    log.branch("kv/p", "kv/x", At::Now, LONG).await.unwrap();
+    log.delete("kv/x").await.unwrap();
+    // Its note is there, its manifest is about to be.
+    slow.hold(Some("kv/x/manifest"));
+    let branch = tokio::spawn(async move { other.branch("kv/p", "kv/x", At::Now, LONG).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    for _ in 0..4 {
+        log.collect_garbage().await.unwrap();
+    }
+    assert_eq!(count(&log, "dblog/t/kv/x/").await + count(&log, "dblog/t/kv/p/b/").await, 0);
+    slow.hold(None);
+    branch.await.unwrap().unwrap();
+    // The parent doesn't need it any more.
+    say(&t, "two").await;
+    layer(&log, &t, 2).await;
+    for _ in 0..4 {
+        log.collect_garbage().await.unwrap();
+    }
+    assert!(log.objects().exists(&shared).await.unwrap(), "the branch needs it");
+    assert_eq!(log.open("kv/x").await.unwrap().state.refs, [shared]);
 }

@@ -37,13 +37,14 @@ both databases share is [docs/databases/README.md](../databases/README.md). It f
 | `not_deleted` | 409 | undeleting a database that isn't deleted |
 | `exists` | 409 | the database has a user of that name |
 | `too_large` | 413 | a body or an answer over its limit |
+| `timeout` | 408 | the request's body took over 30 seconds to arrive: nothing ran |
 | `busy` | 503 | the database is moving to another node or too many requests wait for it: `Retry-After` |
 | `uncertain` | 500 | the database moved to another node while the request ran, and what it did may be stored or not: look before sending it again |
 
 | Route | Body | Answer |
 | --- | --- | --- |
 | `GET /v1/mysql` | | `Info` |
-| `GET /v1/mysql/databases?q=&deleted=&limit=&after=` | | `Database[]`, newest first. `q`: in the name, or an id. `deleted=true`: the deleted ones instead |
+| `GET /v1/mysql/databases?q=&project=&deleted=&limit=&after=` | | `Database[]`, newest first. `q`: in the name, or an id. `project`: only that workspace project's. `deleted=true`: the deleted ones instead |
 | `POST /v1/mysql/databases` | `{ name: string, history_days?: number, protected?: boolean }` | 201 `Database & { user: NewUser }`: its first user, `app`, with full access |
 | `GET /v1/mysql/databases/{id}` | | `DatabaseDetail` |
 | `PATCH /v1/mysql/databases/{id}` | `{ name?, history_days?, protected? }` | `Database` |
@@ -54,7 +55,7 @@ both databases share is [docs/databases/README.md](../databases/README.md). It f
 | `POST /v1/mysql/databases/{id}/restore` | `{ at_ms: number }` | `Restored`: the database is as it was then, at the same address, with today's users. Its connections close |
 | `GET /v1/mysql/databases/{id}/users` | | `User[]`, by name |
 | `POST /v1/mysql/databases/{id}/users` | `{ name: string, access?: "full" \| "read_only" /* default full */ }` | 201 `NewUser`: the only time its password is shown |
-| `POST /v1/mysql/databases/{id}/users/{user}/password` | | `NewUser` with a new password. The old one is refused from the next connection on; open connections stay |
+| `POST /v1/mysql/databases/{id}/users/{user}/password` | | `NewUser` with a new password. The old one is refused, and connections opened with it close |
 | `DELETE /v1/mysql/databases/{id}/users/{user}` | | `{ "deleted": name }`; its connections close |
 | `GET /v1/mysql/databases/{id}/usage?days=` | `days` 1–366, default 30 | `Usage` |
 | `POST /v1/mysql/databases/{id}/query` | `Query` | `QueryAnswer` |
@@ -83,7 +84,8 @@ interface Info {
     recover_days: number;            // how long a deleted database can be undeleted: 7
     max_users: number;               // of one database
     max_answer_bytes: number;        // one query's answer over this API
-    max_statement_ms: number;        // over this API
+    max_statement_ms: number;        // over this API, one query's statements together
+    max_connections: number;         // of one database
   };
   pricing: Pricing;                  // roll sqlite's shape, `proposed: true` included
 }
@@ -138,8 +140,10 @@ interface Usage {                    // as roll sqlite's
   queries: number;
   rows_read: number;
   rows_written: number;
+  commits: number;                   // transactions that wrote
+  wakes: number;                     // times it was opened from object storage
   storage_bytes: number;
-  by_day: { day: string; queries: number; rows_read: number; rows_written: number }[];
+  by_day: { day: string; queries: number; rows_read: number; rows_written: number; commits: number; wakes: number }[];
   cost: { storage_usd: number; rows_read_usd: number; rows_written_usd: number; total_usd: number };
 }
 
@@ -183,7 +187,7 @@ interface Schema {
     indexes: { name: string; unique: boolean; type: string /* "BTREE", "FULLTEXT" */; columns: (string | null)[] /* null: an expression */ }[];
     foreign_keys: { name: string; columns: string[]; schema: string; table: string; references: string[]; on_update: string; on_delete: string }[];
   }[];
-  truncated: boolean;                // more than 1,000 tables
+  truncated: boolean;                // more than 1,000 tables, or 8 MB of CREATE statements (then `sql` is "" for the rest)
 }
 ```
 

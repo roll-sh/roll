@@ -197,6 +197,10 @@ pub enum Error {
     /// The moment asked for is older than the history kept, or in the future.
     #[error("{0}")]
     OutOfHistory(String),
+    /// Garbage collection found that two lists don't agree, and deletes nothing until a person has looked
+    /// (docs/databases/garbage.md).
+    #[error("garbage collection stopped: {0}")]
+    Stopped(String),
     #[error(transparent)]
     Storage(#[from] anyhow::Error),
 }
@@ -250,6 +254,16 @@ pub enum At {
     Lsn(Lsn),
     /// The last frame at or before this (Unix ms).
     Ms(i64),
+}
+
+/// What a pass of [`Log::collect_garbage`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Collected {
+    /// Objects deleted.
+    pub gone: u64,
+    /// When (Unix ms) the next pass has something to do even if nothing is written until then: a
+    /// quarantine is over, or some history. None: never.
+    pub next_ms: Option<i64>,
 }
 
 /// Requests made to object storage, for metering and the budget's tests.
@@ -477,10 +491,11 @@ impl Log {
     }
 
     /// Delete what no manifest references. One node at a time; the products call it only after
-    /// writes, never on a timer over idle tenants. Returns how many objects went. A pass reads what
+    /// writes and when the last pass said, never on a timer over idle tenants. A pass reads what
     /// was noted since the last one, the manifests of tenants that changed or are open, and lists the
     /// segments there are: what sleeps costs nothing.
-    pub async fn collect_garbage(&self) -> Result<u64> {
+    /// [`Error::Stopped`]: it deleted nothing, and none will until someone has looked.
+    pub async fn collect_garbage(&self) -> Result<Collected> {
         gc::collect(self.objects(), self.config().quarantine).await
     }
 }

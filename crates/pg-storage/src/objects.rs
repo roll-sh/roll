@@ -167,14 +167,22 @@ impl Objects {
 
     /// Create `key` only if no object is there (S3 `If-None-Match: *`). `None` when another
     /// object is there. A retried request that finds its own earlier attempt stored (same bytes)
-    /// counts as created.
+    /// counts as created. S3 also refuses (409) while another request for the key is under way,
+    /// maybe this one's earlier attempt: then it's asked again until something is there.
     pub async fn put_new(&self, key: &str, data: Bytes) -> anyhow::Result<Option<ObjectVersion>> {
-        let opts = object_store::PutOptions { mode: object_store::PutMode::Create, ..Default::default() };
-        match self.store.put_opts(&ObjPath::from(key), PutPayload::from_bytes(data.clone()), opts).await {
-            Ok(r) => Ok(Some(ObjectVersion::of_put(r))),
-            Err(object_store::Error::AlreadyExists { .. }) => self.same_bytes(key, &data).await,
-            Err(e) => Err(e.into()),
+        for tries in 0..8 {
+            let opts = object_store::PutOptions { mode: object_store::PutMode::Create, ..Default::default() };
+            match self.store.put_opts(&ObjPath::from(key), PutPayload::from_bytes(data.clone()), opts).await {
+                Ok(r) => return Ok(Some(ObjectVersion::of_put(r))),
+                Err(object_store::Error::AlreadyExists { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+            if let Some((there, v)) = self.get_versioned(key).await? {
+                return Ok((there == data).then_some(v));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25 << tries)).await;
         }
+        anyhow::bail!("{key} is being written by another request, and doesn't get there")
     }
 
     /// Compare-and-swap: replace `key` only if it's still at version `expected` (S3 `If-Match`),

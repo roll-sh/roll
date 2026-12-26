@@ -10,8 +10,9 @@ pub fn from_store(e: kv_store::Error) -> Error {
         E::NoWait => Error::new(3572, e.to_string()),
         E::TooManyLocks => Error::new(1206, e.to_string()),
         E::TooLarge(_) => Error::new(1197, e.to_string()),
-        // The connection goes on with a new transaction, or to where the database lives now.
-        E::Ended(_) | E::Finished => Error::new(1213, e.to_string()),
+        // The transaction was idle for too long.
+        E::Ended(_) => Error::new(4031, "The client was disconnected by the server because of inactivity. See wait_timeout and interactive_timeout for configuring this behavior."),
+        E::Finished => Error::new(1105, e.to_string()),
         E::Busy(_) => Error::new(1205, e.to_string()),
         // Of a COMMIT nobody knows here whether it was stored: never say that it failed.
         E::Gone(_) | E::Log(_) => Error::new(1053, "Server shutdown in progress: the database is moving, and what was just being committed may or may not be stored"),

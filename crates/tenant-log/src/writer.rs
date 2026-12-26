@@ -557,6 +557,8 @@ impl Log {
             let failed = match self.twice(data.len(), || self.objects.put_new(&key, data.clone())).await {
                 Ok(Some(_)) => break Outcome::Stored(entries),
                 Ok(None) => match self.objects.get(&key).await {
+                    // Its own: it was sent twice.
+                    Ok(Some(there)) if there == data => break Outcome::Stored(entries),
                     Ok(Some(there)) => match segment::decode_header(&there) {
                         Ok(Ok(h)) if h.entries.is_empty() && !h.fences.is_empty() => break Outcome::Fenced(h.fences),
                         _ => {

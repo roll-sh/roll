@@ -23,6 +23,7 @@ mod listed;
 mod run;
 pub mod steps;
 
+use crate::access::rights::Rights;
 use crate::catalog::programs::Kind;
 use crate::catalog::{Made, Routine, Table, same_name};
 use crate::error::from_parser;
@@ -89,6 +90,7 @@ struct Call {
     definer: Option<String>,
     /// The caller's, to be given back.
     context: Context,
+    rights: Arc<Rights>,
     database: Option<String>,
     dynamic: bool,
     /// Nobody drops it while it runs.
@@ -120,6 +122,9 @@ struct Variable {
     ty: Type,
     value: Value,
 }
+
+/// What one call's variables and cursors may keep: they stay in memory while it runs.
+const KEPT: usize = 16 << 20;
 
 /// Its rows are read when it is opened, as they are then.
 struct Cursor {
@@ -159,7 +164,9 @@ pub fn ends_transaction() -> Error {
 pub fn read(text: &[u8], made: &Made) -> Result<ast::Statement> {
     let mut vars = Vars::default();
     vars.set_made(made)?;
-    Ok(mysql_parser::parse(text, &vars.parser(false)).map_err(from_parser)?.statement)
+    let parsed = mysql_parser::parse(text, &vars.parser(false)).map_err(from_parser)?;
+    crate::walk::check_kept(parsed.height)?;
+    Ok(parsed.statement)
 }
 
 impl TriggerRow {
@@ -219,15 +226,19 @@ impl Frame {
 
     fn charge(&mut self, bytes: usize) -> Result<()> {
         self.bytes += bytes;
-        let limit = crate::statement::MEMORY;
-        if self.bytes > limit {
-            return Err(Error::new(3170, format!("Memory capacity of {limit} bytes for a stored program's variables and cursors exceeded.")));
+        if self.bytes > KEPT {
+            return Err(Error::new(3170, format!("Memory capacity of {KEPT} bytes for a stored program's variables and cursors exceeded.")));
         }
         Ok(())
     }
 }
 
 impl State {
+    /// A program runs, or a statement of one.
+    pub fn at_work(&self) -> bool {
+        self.nested.is_some() || !self.calls.is_empty()
+    }
+
     /// The variables a statement sees.
     pub fn locals(&self) -> Option<&Frame> {
         if self.dynamic { None } else { self.calls.last().map(|c| &c.frame) }
@@ -320,6 +331,8 @@ impl Session {
         // Definitions they used stay as they are until the transaction ends.
         self.transaction.names.append(&mut s.transaction.names);
         self.vars = std::mem::take(&mut s.vars);
+        self.temporary = std::mem::take(&mut s.temporary);
+        self.transaction.holds |= s.transaction.holds;
         self.counts = std::mem::take(&mut s.counts);
     }
 
@@ -341,12 +354,14 @@ impl Session {
         if above.len() + p.calls.len() >= MAX_DEPTH {
             return Err(Error::new(1436, format!("Thread stack overrun: stored programs call one another more than {MAX_DEPTH} levels deep")));
         }
+        let rights = if e.invoker { self.rights.clone() } else { self.rights.of_definer(&self.accounts, &e.made.definer)? };
         let context = self.vars.context();
         self.vars.set_made(e.made)?;
         let database = self.database.replace(e.schema.into());
         let dynamic = std::mem::take(&mut self.programs.dynamic);
         let definer = (!e.invoker).then(|| e.made.definer.clone());
-        self.programs.calls.push(Call { name: e.name, program, frame, returns: e.returns, definer, context, database, dynamic, _held: e.held });
+        let rights = std::mem::replace(&mut self.rights, rights);
+        self.programs.calls.push(Call { name: e.name, program, frame, returns: e.returns, definer, context, rights, database, dynamic, _held: e.held });
         Ok(())
     }
 
@@ -354,6 +369,7 @@ impl Session {
     fn leave(&mut self) -> Frame {
         let c = self.programs.calls.pop().expect("a program was entered");
         self.vars.set_context(c.context);
+        self.rights = c.rights;
         self.database = c.database;
         self.programs.dynamic = c.dynamic;
         c.frame

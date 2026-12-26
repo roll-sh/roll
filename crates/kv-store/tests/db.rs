@@ -140,6 +140,32 @@ async fn a_transaction_nobody_uses_ends() {
     assert_eq!(all(&begin(&db)).await, [(key(1), "b".into())]);
 }
 
+/// A statement may take longer than the limit without asking the store anything (SLEEP, a client that
+/// reads slowly), or wait for a lock: the time starts when it's over.
+#[tokio::test(start_paused = true)]
+async fn a_transaction_in_use_is_not_idle() {
+    let (_b, _s, db) = database(StoreOptions::default()).await;
+    let pass = async |minutes: u64| tokio::time::sleep(Duration::from_secs(minutes * 60)).await;
+    let tx = begin(&db);
+    insert(&tx, 1, "a").await.unwrap();
+    let (statement, nested) = (tx.in_use().unwrap(), tx.in_use().unwrap());
+    pass(30).await;
+    drop(nested);
+    pass(30).await;
+    // A wait for a lock is use too.
+    let other = db.begin(TxOptions { lock_wait: Duration::from_secs(86_400), ..Default::default() }).unwrap();
+    let waits = tokio::spawn(async move { insert(&other, 1, "b").await.map(|_| other) });
+    pass(30).await;
+    assert!(!waits.is_finished());
+    drop(statement);
+    // It has only just ended.
+    pass(5).await;
+    assert_eq!(tx.get(&key(1)).await.unwrap(), Some("a".into()));
+    pass(30).await;
+    assert!(matches!(tx.in_use(), Err(Error::Ended(_))));
+    waits.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn a_database_taken_over_is_gone_here() {
     let (bucket, _store, db) = database(StoreOptions::default()).await;
@@ -257,7 +283,7 @@ async fn a_restore_to_just_after_a_large_transaction() {
     db.close().await.unwrap();
     let mut gone = 0;
     for _ in 0..3 {
-        gone += log.collect_garbage().await.unwrap();
+        gone += log.collect_garbage().await.unwrap().gone;
     }
     assert!(gone > 0, "nothing was garbage");
     log.branch("mysql/a", "mysql/then", tenant_log::At::Lsn(version), DAY).await.unwrap();
@@ -283,6 +309,33 @@ async fn a_transaction_that_may_not_spill_is_refused() {
     assert!(matches!(e, Error::TooLarge(_)), "{e}");
     tx.rollback().await;
     assert_eq!(all(&begin(&db)).await, []);
+}
+
+#[tokio::test]
+async fn what_a_transaction_did_is_told_once_as_it_ends() {
+    let (_b, _s, db) = database(StoreOptions::default()).await;
+    let told = std::sync::Arc::new(std::sync::Mutex::new(Used::default()));
+    let to = told.clone();
+    db.meter(move |u| {
+        let mut t = to.lock().unwrap();
+        *t = Used { rows_read: t.rows_read + u.rows_read, rows_written: t.rows_written + u.rows_written, commits: t.commits + u.commits };
+    });
+    let so_far = || std::mem::take(&mut *told.lock().unwrap());
+    let tx = begin(&db);
+    for n in 0..5 {
+        insert(&tx, n, noise(n, 10)).await.unwrap();
+    }
+    assert_eq!(so_far(), Used::default(), "it goes on");
+    tx.commit().await.unwrap();
+    assert_eq!(so_far(), Used { rows_read: 0, rows_written: 5, commits: 1 });
+    let tx = begin(&db);
+    assert_eq!(all(&tx).await.len(), 5);
+    drop(tx);
+    assert_eq!(so_far(), Used { rows_read: 5, ..Default::default() });
+    let tx = begin(&db);
+    insert(&tx, 9, noise(9, 10)).await.unwrap();
+    tx.rollback();
+    assert_eq!(so_far(), Used { rows_written: 1, ..Default::default() }, "work that is taken back was done");
 }
 
 #[tokio::test]

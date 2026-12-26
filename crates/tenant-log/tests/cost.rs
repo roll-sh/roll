@@ -99,7 +99,7 @@ async fn collecting_garbage_reads_nothing_of_those_that_sleep() {
     }
     assert_eq!(log.objects().list("dblog/seg/").await.unwrap(), []);
     let before = log.stats();
-    assert_eq!(log.collect_garbage().await.unwrap(), 0);
+    assert_eq!(log.collect_garbage().await.unwrap().gone, 0);
     let now = log.stats();
     assert_eq!((now.gets - before.gets, now.puts - before.puts, now.lists - before.lists), (1, 0, 2));
 }

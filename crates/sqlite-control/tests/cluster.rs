@@ -50,7 +50,13 @@ async fn a_request_through_any_node_runs_on_the_databases_owner() {
             assert_eq!(node.data(token, "SELECT COUNT(*) FROM t").await.1["results"][0]["rows"][0][0], n);
         }
         b.ok("POST", &q, json!({ "sql": "INSERT INTO t VALUES (1)" })).await;
-        assert!(a.sqlite.engine.is_open(id) != b.sqlite.engine.is_open(id), "it is open on one node");
+        // (While its lease moves, the node it leaves still closes it.)
+        let on_one = async {
+            while a.sqlite.engine.is_open(id) == b.sqlite.engine.is_open(id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), on_one).await.expect("it is open on one node");
     }
     assert!(a.sqlite.engine.open_now() > 0 && b.sqlite.engine.open_now() > 0, "one node has them all");
 
@@ -124,6 +130,31 @@ async fn nothing_is_answered_for_a_lease_that_was_lost_meanwhile() {
         }
         until(&|| cluster.acquire(&key).is_ok_and(|e| e.is_some()) && cluster.owns(&key)).await;
     }
+}
+
+/// The databases a node had open when it died are opened and let go by the nodes that get their
+/// leases, without anyone asking for them: until then the dead node's log can't be collected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_dead_node_had_open_is_put_in_order() {
+    let (shared, store) = (Shared::new("sqlite_dead"), MemoryStore::new());
+    let (a, cluster_a) = join(&shared, &store, "node-a").await;
+    let mut ids = Vec::new();
+    for i in 0..6 {
+        let d = a.ok("POST", "/v1/sqlite/databases", json!({ "name": format!("d{i}") })).await;
+        let id = d["id"].as_str().unwrap().to_string();
+        a.ok("POST", &format!("/v1/sqlite/databases/{id}/query"), json!({ "sql": "CREATE TABLE t (a)" })).await;
+        ids.push(id);
+    }
+    let unused = a.ok("POST", "/v1/sqlite/databases", json!({ "name": "unused" })).await;
+    cluster_a.fault_kill();
+    let (b, _cluster_b) = join(&shared, &store, "node-b").await;
+    let all = async {
+        while !ids.iter().all(|id| b.sqlite.engine.is_open(id)) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), all).await.expect("the dead node's databases were opened");
+    assert!(!b.sqlite.engine.is_open(unused["id"].as_str().unwrap()), "nothing sweeps the databases nobody had open");
 }
 
 fn store_leases(c: &Cluster) -> usize {

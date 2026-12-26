@@ -58,6 +58,8 @@ struct Node {
 }
 
 struct World {
+    /// Storage answers 409 to a create that meets another, as S3 does.
+    conflicts: bool,
     rng: RefCell<StdRng>,
     bucket: Arc<Bucket>,
     nodes: RefCell<Vec<Rc<Node>>>,
@@ -73,6 +75,7 @@ struct World {
 
 /// An error is the storage's, or a bug.
 fn expected(what: &str, e: &Error) {
+    assert!(!matches!(e, Error::Stopped(_)), "{what}: {e}");
     if let Error::Storage(e) = e {
         let text = format!("{e:#} {e:?}");
         let fine = ["the network", "took too long", "over and over", "changes faster", "changes too fast", "being collected elsewhere", "is lost"];
@@ -95,6 +98,7 @@ impl World {
 
     async fn start(&self, i: usize) -> Rc<Node> {
         let bucket = self.bucket.another();
+        bucket.conflicts.store(self.conflicts, std::sync::atomic::Ordering::Relaxed);
         let cfg = LogConfig { min_gap: Duration::from_millis(20), quarantine: QUARANTINE, ..Default::default() };
         Rc::new(Node { log: Log::start(&format!("n{i}"), bucket.objects(), cfg).await.unwrap(), bucket, open: Default::default() })
     }
@@ -295,6 +299,7 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
     let pause = rng.gen_range(5..1500u64);
     let crashes = rng.gen_range(0..4u32);
     let w = Rc::new(World {
+        conflicts: seed % 2 == 1,
         rng: RefCell::new(rng),
         bucket: Bucket::new(seed, faults),
         nodes: Default::default(),
@@ -318,7 +323,7 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
             sleep(Duration::from_secs(45)).await;
             // A dead node's answer never comes.
             match timeout(Duration::from_secs(60), gc.node().log.collect_garbage()).await {
-                Ok(Ok(n)) => *gc.counts.borrow_mut().entry("collected").or_default() += n as usize,
+                Ok(Ok(c)) => *gc.counts.borrow_mut().entry("collected").or_default() += c.gone as usize,
                 Ok(Err(e)) => expected("collect", &e),
                 Err(_) => {}
             }
@@ -424,9 +429,12 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
         assert!(last.log.stored_bytes(id).await.unwrap().1 > 0);
     }
     // And nothing is left behind that nobody needs: no segment, no index.
-    for _ in 0..20 {
-        sleep(QUARANTINE + Duration::from_secs(1)).await;
-        last.log.collect_garbage().await.unwrap();
+    // A pass says itself when the next one has something to do.
+    let mut passes = 0;
+    while let Some(at) = last.log.collect_garbage().await.unwrap().next_ms.filter(|at| *at < virtual_ms() + 1_000_000_000) {
+        sleep(Duration::from_millis((at - virtual_ms()).max(1000) as u64)).await;
+        passes += 1;
+        assert!(passes < 60, "it never ends");
     }
     let left = last.log.objects().list("dblog/").await.unwrap();
     let shared: Vec<_> = left.iter().filter(|(k, _)| k.starts_with("dblog/seg/") || k.starts_with("dblog/idx/")).collect();

@@ -23,6 +23,9 @@ pub enum Error {
     Conflict { code: &'static str, message: String },
     #[error("{0}")]
     TooLarge(String),
+    /// The request itself took too long to arrive.
+    #[error("{0}")]
+    Late(String),
     #[error("{0}")]
     Busy(String),
     /// It may have been done. Never with a word of trying again.
@@ -48,6 +51,7 @@ impl Error {
             Error::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
             Error::Conflict { code, .. } => (StatusCode::CONFLICT, code),
             Error::TooLarge(_) => (StatusCode::PAYLOAD_TOO_LARGE, "too_large"),
+            Error::Late(_) => (StatusCode::REQUEST_TIMEOUT, "timeout"),
             Error::Busy(_) => (StatusCode::SERVICE_UNAVAILABLE, "busy"),
             Error::Uncertain(_) => (StatusCode::INTERNAL_SERVER_ERROR, "uncertain"),
             Error::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
