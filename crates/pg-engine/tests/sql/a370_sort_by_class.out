@@ -1,0 +1,719 @@
+> create function j_cmp(json, json) returns int language sql immutable as 'select btint4cmp(($1->>''a'')::int % 10, ($2->>''a'')::int % 10)'
+-- CREATE FUNCTION
+
+> create function j_lt(json, json) returns bool language sql immutable as 'select j_cmp($1,$2) < 0'
+-- CREATE FUNCTION
+
+> create function j_le(json, json) returns bool language sql immutable as 'select j_cmp($1,$2) <= 0'
+-- CREATE FUNCTION
+
+> create function j_eq(json, json) returns bool language sql immutable as 'select j_cmp($1,$2) = 0'
+-- CREATE FUNCTION
+
+> create function j_ge(json, json) returns bool language sql immutable as 'select j_cmp($1,$2) >= 0'
+-- CREATE FUNCTION
+
+> create function j_gt(json, json) returns bool language sql immutable as 'select j_cmp($1,$2) > 0'
+-- CREATE FUNCTION
+
+> create operator < (leftarg = json, rightarg = json, function = j_lt, commutator = >)
+-- CREATE OPERATOR
+
+> create operator <= (leftarg = json, rightarg = json, function = j_le)
+-- CREATE OPERATOR
+
+> create operator = (leftarg = json, rightarg = json, function = j_eq, commutator = =, merges)
+-- CREATE OPERATOR
+
+> create operator >= (leftarg = json, rightarg = json, function = j_ge)
+-- CREATE OPERATOR
+
+> create operator > (leftarg = json, rightarg = json, function = j_gt, commutator = <)
+-- CREATE OPERATOR
+
+> create operator class j_ops default for type json using btree as operator 1 <, operator 2 <=, operator 3 =, operator 4 >=, operator 5 >, function 1 j_cmp(json, json)
+-- CREATE OPERATOR CLASS
+
+> create table c (n int, s json)
+-- CREATE TABLE
+
+> insert into c values (1, '{"a":15}'), (2, '{"a":3}'), (3, '{"a":25}'), (4, '{"a":11}'), (5, null), (6, '{"a":3,"b":1}')
+-- INSERT 0 6
+
+> select 'order by', string_agg(n::text, ' ' order by s, n) from c
+?column?:text | string_agg:text
+order by | 4 2 6 1 3 5
+-- SELECT 1
+
+> select 'group', count(*) from (select s from c group by s) q
+?column?:text | count:int8
+group | 4
+-- SELECT 1
+
+> select 'distinct', count(distinct s) from c
+?column?:text | count:int8
+distinct | 3
+-- SELECT 1
+
+> select 'distinct2', count(*) from (select distinct s from c) q
+?column?:text | count:int8
+distinct2 | 4
+-- SELECT 1
+
+> select 'eq', count(*) from c a join c b on a.s = b.s
+?column?:text | count:int8
+eq | 9
+-- SELECT 1
+
+> select 'rank', string_agg(n || ':' || r, ' ' order by n) from (select n, dense_rank() over (order by s) r from c) q
+?column?:text | string_agg:text
+rank | 1:3 2:2 3:3 4:1 5:4 6:2
+-- SELECT 1
+
+> select 'partition', string_agg(n || ':' || k, ' ' order by n) from (select n, count(*) over (partition by s) k from c) q
+?column?:text | string_agg:text
+partition | 1:2 2:2 3:2 4:1 5:1 6:2
+-- SELECT 1
+
+> select 'union', count(*) from (select s from c union select s from c) q
+?column?:text | count:int8
+union | 4
+-- SELECT 1
+
+> select 'in', count(*) from c where s in (select s from c where n = 1)
+?column?:text | count:int8
+in | 2
+-- SELECT 1
+
+> select 'distinct on', array_agg(n order by n) from (select distinct on (s) n from c order by s, n) q
+?column?:text | array_agg:int4[]
+distinct on | {1,2,4,5}
+-- SELECT 1
+
+> select 'sort', array_agg(n) from (select n from c order by s desc nulls last, n) q
+?column?:text | array_agg:int4[]
+sort | {1,3,2,6,4,5}
+-- SELECT 1
+
+> select 'except', count(*) from (select s from c except select s from c where n = 3) q
+?column?:text | count:int8
+except | 3
+-- SELECT 1
+
+> select 'greatest', greatest('{"a":15}'::json, '{"a":3}'), 'nullif', nullif('{"a":15}'::json, '{"a":5}')
+?column?:text | greatest:json | ?column?:text | nullif:json
+greatest | {"a":15} | nullif | NULL
+-- SELECT 1
+
+> create index c_i on c (s)
+-- CREATE INDEX
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_sort = off
+-- SET
+
+> explain (costs off) select n from c order by s
+QUERY PLAN:text
+Index Scan using c_i on c
+-- EXPLAIN
+
+> select 'idx', array_agg(n) from (select n from c where s is not null and n <> 6 order by s, n) q
+?column?:text | array_agg:int4[]
+idx | {4,2,1,3}
+-- SELECT 1
+
+> select 'by =', array_agg(n order by n) from c where s = '{"a":5}'
+?column?:text | array_agg:int4[]
+by = | {1,3}
+-- SELECT 1
+
+> select 'by <', array_agg(n order by n) from c where s < '{"a":5}'
+?column?:text | array_agg:int4[]
+by < | {2,4,6}
+-- SELECT 1
+
+> reset all
+-- RESET
+
+> create unique index c_u on c (s)
+ERROR 23505: could not create unique index "c_u"
+DETAIL: Key (s)=({"a":15}) is duplicated.
+OBJECTS: schema=public table=c constraint=c_u
+
+> delete from c where n in (3, 6)
+-- DELETE 2
+
+> create unique index c_u on c (s)
+-- CREATE INDEX
+
+> insert into c values (7, '{"a":105}')
+ERROR 23505: duplicate key value violates unique constraint "c_u"
+DETAIL: Key (s)=({"a":105}) already exists.
+OBJECTS: schema=public table=c constraint=c_u
+
+> insert into c values (8, '{"a":5}') on conflict (s) do nothing
+-- INSERT 0 0
+
+> insert into c values (8, '{"a":7}') on conflict (s) do nothing
+-- INSERT 0 1
+
+> table c
+n:int4 | s:json
+1 | {"a":15}
+2 | {"a":3}
+4 | {"a":11}
+5 | NULL
+8 | {"a":7}
+-- SELECT 5
+
+> select 'array', array['{"a":15}'::json] < array['{"a":3}'::json], array['{"a":15}'::json] = array['{"a":25}'::json]
+?column?:text | ?column?:bool | ?column?:bool
+array | f | t
+-- SELECT 1
+
+> select 'nested', row(1, '{"a":15}'::json) < row(1, '{"a":3}'::json), row(1, '{"a":15}'::json) = row(1, '{"a":25}'::json)
+?column?:text | ?column?:bool | ?column?:bool
+nested | f | t
+-- SELECT 1
+
+> create table ot (n int, v json[])
+-- CREATE TABLE
+
+> insert into ot values (1, array['{"a":15}'::json]), (2, array['{"a":3}'::json]), (3, array['{"a":25}'::json])
+-- INSERT 0 3
+
+> select 'arrays', string_agg(n::text, ' ' order by v, n), count(distinct v) from ot
+?column?:text | string_agg:text | count:int8
+arrays | 2 1 3 | 2
+-- SELECT 1
+
+> create type sub as (a int, b text)
+-- CREATE TYPE
+
+> create type mine as enum ('a', 'b')
+-- CREATE TYPE
+
+> create function mod_lt(sub, sub) returns bool language sql immutable as 'select ($1).a % 10 < ($2).a % 10'
+-- CREATE FUNCTION
+
+> create function mod_le(sub, sub) returns bool language sql immutable as 'select ($1).a % 10 <= ($2).a % 10'
+-- CREATE FUNCTION
+
+> create function mod_eq(sub, sub) returns bool language sql immutable as 'select ($1).a % 10 = ($2).a % 10'
+-- CREATE FUNCTION
+
+> create function mod_ge(sub, sub) returns bool language sql immutable as 'select ($1).a % 10 >= ($2).a % 10'
+-- CREATE FUNCTION
+
+> create function mod_gt(sub, sub) returns bool language sql immutable as 'select ($1).a % 10 > ($2).a % 10'
+-- CREATE FUNCTION
+
+> create function mod_cmp(sub, sub) returns int language sql immutable as 'select btint4cmp(($1).a % 10, ($2).a % 10)'
+-- CREATE FUNCTION
+
+> create operator <# (leftarg = sub, rightarg = sub, function = mod_lt, commutator = >#)
+-- CREATE OPERATOR
+
+> create operator <=# (leftarg = sub, rightarg = sub, function = mod_le)
+-- CREATE OPERATOR
+
+> create operator =# (leftarg = sub, rightarg = sub, function = mod_eq, commutator = =#, merges)
+-- CREATE OPERATOR
+
+> create operator >=# (leftarg = sub, rightarg = sub, function = mod_ge)
+-- CREATE OPERATOR
+
+> create operator ># (leftarg = sub, rightarg = sub, function = mod_gt, commutator = <#)
+-- CREATE OPERATOR
+
+> create operator class sub_mod default for type sub using btree as operator 1 <#, operator 2 <=#, operator 3 =#, operator 4 >=#, operator 5 >#, function 1 mod_cmp(sub, sub)
+-- CREATE OPERATOR CLASS
+
+> create table c2 (n int, s sub)
+-- CREATE TABLE
+
+> insert into c2 values (1, (15, 'x')), (2, (3, 'y')), (3, (25, 'z')), (4, (11, 'q')), (5, null), (6, (3, 'y'))
+-- INSERT 0 6
+
+> select 'order by', string_agg(n::text, ' ' order by s, n) from c2
+?column?:text | string_agg:text
+order by | 4 2 6 1 3 5
+-- SELECT 1
+
+> select 'group', count(*) from (select s from c2 group by s) q
+?column?:text | count:int8
+group | 4
+-- SELECT 1
+
+> select 'distinct', count(distinct s) from c2
+?column?:text | count:int8
+distinct | 3
+-- SELECT 1
+
+> select 'distinct2', count(*) from (select distinct s from c2) q
+?column?:text | count:int8
+distinct2 | 4
+-- SELECT 1
+
+> select 'eq', count(*) from c2 a join c2 b on a.s = b.s
+?column?:text | count:int8
+eq | 7
+-- SELECT 1
+
+> select 'rank', string_agg(n || ':' || r, ' ' order by n) from (select n, dense_rank() over (order by s) r from c2) q
+?column?:text | string_agg:text
+rank | 1:3 2:2 3:3 4:1 5:4 6:2
+-- SELECT 1
+
+> select 'max', max(s) from c2
+?column?:text | max:record
+max | (25,z)
+-- SELECT 1
+
+> select 'partition', string_agg(n || ':' || k, ' ' order by n) from (select n, count(*) over (partition by s) k from c2) q
+?column?:text | string_agg:text
+partition | 1:2 2:2 3:2 4:1 5:1 6:2
+-- SELECT 1
+
+> select 'union', count(*) from (select s from c2 union select s from c2) q
+?column?:text | count:int8
+union | 4
+-- SELECT 1
+
+> create index c2_i on c2 (s)
+-- CREATE INDEX
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_sort = off
+-- SET
+
+> explain (costs off) select n from c2 order by s
+QUERY PLAN:text
+Index Scan using c2_i on c2
+-- EXPLAIN
+
+> select 'idx', array_agg(n) from (select n from c2 where s is not null and n <> 6 order by s, n) q
+?column?:text | array_agg:int4[]
+idx | {4,2,1,3}
+-- SELECT 1
+
+> select 'by op', array_agg(n order by n) from c2 where s =# (5, 'any')::sub
+?column?:text | array_agg:int4[]
+by op | {1,3}
+-- SELECT 1
+
+> select 'by =', array_agg(n order by n) from c2 where s = (3, 'y')::sub
+?column?:text | array_agg:int4[]
+by = | {2,6}
+-- SELECT 1
+
+> reset all
+-- RESET
+
+> create type outer_t as (o int, s sub)
+-- CREATE TYPE
+
+> create table ot2 (n int, v outer_t, a sub[])
+-- CREATE TABLE
+
+> insert into ot2 values (1, row(1, (15, 'x')::sub), array[(15, 'x')::sub]), (2, row(1, (3, 'y')::sub), array[(3, 'y')::sub]), (3, row(1, (25, 'z')::sub), array[(25, 'z')::sub]), (4, null, null)
+-- INSERT 0 4
+
+> select 'inside a composite', string_agg(n::text, ' ' order by v, n), count(distinct v) from ot2
+?column?:text | string_agg:text | count:int8
+inside a composite | 2 1 3 4 | 2
+-- SELECT 1
+
+> select 'inside an array', string_agg(n::text, ' ' order by a, n), count(distinct a) from ot2
+?column?:text | string_agg:text | count:int8
+inside an array | 2 1 3 4 | 2
+-- SELECT 1
+
+> select 'operators', array[(15,'x')::sub] < array[(3,'y')::sub], array[(15,'x')::sub] = array[(25,'x')::sub], (15,'x')::sub = (25,'x')::sub, (15,'x')::sub < (3,'y')::sub, row(1, (15,'x')::sub) < row(1, (3,'y')::sub), row(1, (15,'x')::sub) = row(1, (25,'x')::sub), row(1, (15,'x')::sub)::outer_t = row(1, (25,'x')::sub)::outer_t, row(1, (15,'x')::sub)::outer_t < row(1, (3,'y')::sub)::outer_t
+?column?:text | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+operators | f | t | f | f | f | f | t | f
+-- SELECT 1
+
+> select 'greatest', greatest((15,'x')::sub, (3,'y')::sub), least((15,'x')::sub, (3,'y')::sub), nullif((15,'x')::sub, (25,'x')::sub)
+?column?:text | greatest:user | least:user | nullif:user
+greatest | (15,x) | (3,y) | (15,x)
+-- SELECT 1
+
+> select v, count(*) from ot2 group by v order by v
+v:user | count:int8
+(1,"(3,y)") | 1
+(1,"(15,x)") | 2
+NULL | 1
+-- SELECT 3
+
+> select a, count(*) from ot2 group by a order by a desc
+a:user | count:int8
+NULL | 1
+{"(15,x)"} | 2
+{"(3,y)"} | 1
+-- SELECT 3
+
+> create unique index ot2_v on ot2 (v)
+ERROR 23505: could not create unique index "ot2_v"
+DETAIL: Key (v)=((1,"(15,x)")) is duplicated.
+OBJECTS: schema=public table=ot2 constraint=ot2_v
+
+> create unique index ot2_a on ot2 (a)
+ERROR 23505: could not create unique index "ot2_a"
+DETAIL: Key (a)=({"(15,x)"}) is duplicated.
+OBJECTS: schema=public table=ot2 constraint=ot2_a
+
+> delete from ot2 where n = 3
+-- DELETE 1
+
+> create unique index ot2_v on ot2 (v)
+-- CREATE INDEX
+
+> create unique index ot2_a on ot2 (a)
+-- CREATE INDEX
+
+> insert into ot2 values (5, row(1, (13, 'q')::sub), null)
+ERROR 23505: duplicate key value violates unique constraint "ot2_v"
+DETAIL: Key (v)=((1,"(13,q)")) already exists.
+OBJECTS: schema=public table=ot2 constraint=ot2_v
+
+> insert into ot2 values (5, null, array[(13, 'q')::sub])
+ERROR 23505: duplicate key value violates unique constraint "ot2_a"
+DETAIL: Key (a)=({"(13,q)"}) already exists.
+OBJECTS: schema=public table=ot2 constraint=ot2_a
+
+> insert into ot2 values (5, row(2, (13, 'q')::sub), array[(13, 'q')::sub, null])
+-- INSERT 0 1
+
+> insert into ot2 values (6, row(1, (23, 'q')::sub), null) on conflict (v) do update set n = 60 returning n
+n:int4
+60
+-- INSERT 0 1
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_sort = off
+-- SET
+
+> select n from ot2 order by v
+n:int4
+60
+1
+5
+4
+-- SELECT 4
+
+> select n from ot2 where v < row(1, (4, 'a')::sub)::outer_t order by n
+n:int4
+60
+-- SELECT 1
+
+> reset all
+-- RESET
+
+> select 'intersect', count(*) from (select s from c2 where n < 3 intersect select s from c2 where n = 3) q
+?column?:text | count:int8
+intersect | 1
+-- SELECT 1
+
+> select 'except', count(*) from (select s from c2 except select s from c2 where n = 3) q
+?column?:text | count:int8
+except | 3
+-- SELECT 1
+
+> select 'distinct on', string_agg(n::text, ' ' order by n) from (select distinct on (s) n from c2 order by s, n) q
+?column?:text | string_agg:text
+distinct on | 1 2 4 5
+-- SELECT 1
+
+> with recursive r(s, i) as (select (1, 'a')::sub, 1 union select ((s).a + 10, 'a' || i)::sub, 1 from r) select 'recursive', count(*) from r
+ERROR 0A000: could not implement recursive UNION
+DETAIL: All column datatypes must be hashable.
+
+> select 'desc', array_agg(n) from (select n from c2 order by s desc, n) q
+?column?:text | array_agg:int4[]
+desc | {5,1,3,2,6,4}
+-- SELECT 1
+
+> select 'using', array_agg(n) from (select n from c2 order by s using >#, n) q
+?column?:text | array_agg:int4[]
+using | {5,1,3,2,6,4}
+-- SELECT 1
+
+> select string_agg(n::text, ' ' order by s desc, n) over (partition by s) from c2 order by n
+ERROR 0A000: aggregate ORDER BY is not implemented for window functions (at 8)
+
+> select s, count(*) from c2 group by rollup (s) order by s, 2
+s:user | count:int8
+(11,q) | 1
+(3,y) | 2
+(15,x) | 2
+NULL | 1
+NULL | 6
+-- SELECT 5
+
+> select s, grouping(s) from c2 group by grouping sets ((s), ()) order by 2, 1
+s:user | grouping:int4
+(11,q) | 0
+(3,y) | 0
+(15,x) | 0
+NULL | 0
+NULL | 1
+-- SELECT 5
+
+> select array_agg(distinct s) from c2
+array_agg:user
+{"(11,q)","(3,y)","(15,x)",NULL}
+-- SELECT 1
+
+> select rank((15, 'x')::sub) within group (order by s) from c2
+rank:int8
+4
+-- SELECT 1
+
+> select percentile_disc(0.5) within group (order by s) from c2
+percentile_disc:user
+(3,y)
+-- SELECT 1
+
+> select mode() within group (order by s) from c2
+mode:user
+(3,y)
+-- SELECT 1
+
+> create table wide as select g n, (g % 97, 'x' || g)::sub s, json_build_object('a', g % 97) j from generate_series(1, 5000) g
+-- SELECT 5000
+
+> analyze wide
+-- ANALYZE
+
+> select count(*), min(c), max(c) from (select count(*) c from wide group by s) q
+count:int8 | min:int8 | max:int8
+10 | 464 | 516
+-- SELECT 1
+
+> select count(distinct s), count(distinct j) from wide
+count:int8 | count:int8
+10 | 10
+-- SELECT 1
+
+> select count(*) from (select distinct j from wide) q
+count:int8
+10
+-- SELECT 1
+
+> select sum(k) from (select count(*) over (partition by j) k from wide) q
+sum:numeric
+2505556
+-- SELECT 1
+
+> explain (costs off) select s, count(*) from wide group by s
+QUERY PLAN:text
+GroupAggregate
+  Group Key: s
+  ->  Sort
+        Sort Key: s
+        ->  Seq Scan on wide
+-- EXPLAIN
+
+> explain (costs off) select j from wide union select j from wide
+QUERY PLAN:text
+Unique
+  ->  Merge Append
+        Sort Key: wide.j
+        ->  Sort
+              Sort Key: wide.j
+              ->  Seq Scan on wide
+        ->  Sort
+              Sort Key: wide_1.j
+              ->  Seq Scan on wide wide_1
+-- EXPLAIN
+
+> explain (costs off) select n from wide order by s limit 1
+QUERY PLAN:text
+Limit
+  ->  Sort
+        Sort Key: s
+        ->  Seq Scan on wide
+-- EXPLAIN
+
+> set work_mem = '64kB'
+-- SET
+
+> select count(*) from (select s from wide group by s) q
+count:int8
+10
+-- SELECT 1
+
+> select count(distinct j) from wide
+count:int8
+10
+-- SELECT 1
+
+> select n from wide order by j, n limit 3
+n:int4
+10
+20
+30
+-- SELECT 3
+
+> reset all
+-- RESET
+
+> create table fp (s sub primary key, n int)
+-- CREATE TABLE
+
+> insert into fp values ((1, 'a'), 1), ((2, 'b'), 2)
+-- INSERT 0 2
+
+> create table fc (s sub references fp on update cascade on delete cascade, n int)
+-- CREATE TABLE
+
+> insert into fc values ((21, 'x'), 1), ((2, 'y'), 2), (null, 3)
+-- INSERT 0 3
+
+> insert into fc values ((3, 'x'), 4)
+ERROR 23503: insert or update on table "fc" violates foreign key constraint "fc_s_fkey"
+DETAIL: Key (s)=((3,x)) is not present in table "fp".
+OBJECTS: schema=public table=fc constraint=fc_s_fkey
+
+> update fp set s = (31, 'q') where n = 1
+-- UPDATE 1
+
+> select * from fc order by n
+s:user | n:int4
+(31,q) | 1
+(2,y) | 2
+NULL | 3
+-- SELECT 3
+
+> update fp set s = (5, 'q') where n = 1
+-- UPDATE 1
+
+> select * from fc order by n
+s:user | n:int4
+(5,q) | 1
+(2,y) | 2
+NULL | 3
+-- SELECT 3
+
+> delete from fp where n = 2
+-- DELETE 1
+
+> select * from fc order by n
+s:user | n:int4
+(5,q) | 1
+NULL | 3
+-- SELECT 2
+
+> select conpfeqop::regoperator[], conppeqop::regoperator[], conffeqop::regoperator[] from pg_constraint where conname = 'fc_s_fkey'
+conpfeqop:2209 | conppeqop:2209 | conffeqop:2209
+{"=#(sub,sub)"} | {"=#(sub,sub)"} | {"=#(sub,sub)"}
+-- SELECT 1
+
+> create table fj (s json primary key)
+-- CREATE TABLE
+
+> insert into fj values ('{"a":1}'), ('{"a":2}')
+-- INSERT 0 2
+
+> create table fk (s json)
+-- CREATE TABLE
+
+> insert into fk values ('{"a":11}'), ('{"a":3}')
+-- INSERT 0 2
+
+> alter table fk add foreign key (s) references fj
+ERROR 23503: insert or update on table "fk" violates foreign key constraint "fk_s_fkey"
+DETAIL: Key (s)=({"a":3}) is not present in table "fj".
+OBJECTS: schema=public table=fk constraint=fk_s_fkey
+
+> delete from fk where s->>'a' = '3'
+-- DELETE 1
+
+> alter table fk add foreign key (s) references fj
+-- ALTER TABLE
+
+> insert into fk values ('{"a":32}')
+-- INSERT 0 1
+
+> insert into fk values ('{"a":33}')
+ERROR 23503: insert or update on table "fk" violates foreign key constraint "fk_s_fkey"
+DETAIL: Key (s)=({"a":33}) is not present in table "fj".
+OBJECTS: schema=public table=fk constraint=fk_s_fkey
+
+> delete from fj where s->>'a' = '2'
+ERROR 23503: update or delete on table "fj" violates foreign key constraint "fk_s_fkey" on table "fk"
+DETAIL: Key (s)=({"a":2}) is still referenced from table "fk".
+OBJECTS: schema=public table=fk constraint=fk_s_fkey
+
+> delete from fk where s->>'a' = '32'
+-- DELETE 1
+
+> delete from fj where s->>'a' = '2'
+-- DELETE 1
+
+> select * from fj
+s:json
+{"a":1}
+-- SELECT 1
+
+> create table fl (s sub, unique (s))
+-- CREATE TABLE
+
+> create table fm (s sub)
+-- CREATE TABLE
+
+> insert into fm values ((1, 'a')), ((9, 'z'))
+-- INSERT 0 2
+
+> insert into fl values ((11, 'a'))
+-- INSERT 0 1
+
+> alter table fm add foreign key (s) references fl
+ERROR 42704: there is no primary key for referenced table "fl"
+
+> create function bad_cmp(json, json) returns int language plpgsql immutable as $$ begin if ($1->>'a')::int = 7 then raise exception 'no sevens'; end if; return j_cmp($1, $2); end $$
+-- CREATE FUNCTION
+
+> drop operator class j_ops using btree cascade
+NOTICE 00000: drop cascades to 4 other objects
+DETAIL: drop cascades to index c_i
+DETAIL: drop cascades to index c_u
+DETAIL: drop cascades to constraint fj_pkey on table fj
+DETAIL: drop cascades to constraint fk_s_fkey on table fk
+-- DROP OPERATOR CLASS
+
+> select 1 from wide order by j limit 1
+ERROR 42883: could not identify an ordering operator for type json (at 29)
+HINT: Use an explicit ordering operator or modify the query.
+
+> create operator class j_bad default for type json using btree as operator 1 <, operator 2 <=, operator 3 =, operator 4 >=, operator 5 >, function 1 bad_cmp(json, json)
+-- CREATE OPERATOR CLASS
+
+> select count(*) from (select j from wide where n in (1, 2, 98) group by j) q
+count:int8
+2
+-- SELECT 1
+
+> select count(*) from (select j from wide group by j) q
+ERROR P0001: no sevens
+CONTEXT: PL/pgSQL function bad_cmp(json,json) line 1 at RAISE
+
+> select count(distinct j) from wide
+ERROR P0001: no sevens
+CONTEXT: PL/pgSQL function bad_cmp(json,json) line 1 at RAISE
+
+> select n from wide order by j limit 1
+ERROR P0001: no sevens
+CONTEXT: PL/pgSQL function bad_cmp(json,json) line 1 at RAISE
+
+> select count(*) from (select j from wide union select j from wide) q
+ERROR P0001: no sevens
+CONTEXT: PL/pgSQL function bad_cmp(json,json) line 1 at RAISE
+

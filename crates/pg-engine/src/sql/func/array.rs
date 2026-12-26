@@ -235,10 +235,10 @@ fn eq(c: Option<&Collation>, x: &Value, y: &Value) -> bool {
     }
 }
 
-/// The element type's equality under the collation `c`.
+/// The equality of two elements of an array that compares under `c`.
 fn same(c: Option<&Collation>, x: &Value, y: &Value) -> bool {
     match c {
-        Some(c) => crate::types::collation::eq_values(c, x, y),
+        Some(c) => crate::types::collation::eq_values(c.element(), x, y),
         None => x.cmp_total(y) == std::cmp::Ordering::Equal,
     }
 }
@@ -427,7 +427,7 @@ fn width_bucket_array(a: &[Value], c: &FnCtx) -> Result<Value> {
         );
     }
     let cmp = |x: &Value, y: &Value| match c.coll {
-        Some(coll) => crate::types::collation::cmp_values(coll, x, y),
+        Some(coll) => crate::types::collation::cmp_values(coll.element(), x, y),
         None => x.cmp_total(y),
     };
     let (mut left, mut right) = (0usize, t.items.len());
@@ -487,7 +487,7 @@ fn array_sort(a: &[Value], c: &FnCtx) -> Result<Value> {
     if x.dims.first().is_none_or(|d| d.0 < 2) {
         return Ok(a[0].clone());
     }
-    if matches!(x.elem, T::Xid | T::Cid | T::Json | T::Point) {
+    if matches!(x.elem, T::Xid | T::Cid | T::Json | T::Point) && !c.coll.is_some_and(Collation::by_function) {
         bail!(
             FEATURE_NOT_SUPPORTED,
             "could not identify a comparison function for type {}",
@@ -505,7 +505,7 @@ fn array_sort(a: &[Value], c: &FnCtx) -> Result<Value> {
                 (true, false) => std::cmp::Ordering::Greater,
                 (false, true) => std::cmp::Ordering::Less,
                 _ => match c.coll {
-                    Some(coll) => crate::types::collation::cmp_values(coll, a, b),
+                    Some(coll) => crate::types::collation::cmp_values(coll.element(), a, b),
                     None => a.cmp_total(b),
                 },
             };
@@ -544,7 +544,7 @@ fn array_sort(a: &[Value], c: &FnCtx) -> Result<Value> {
             }
             _ => {
                 let o = match c.coll {
-                    Some(coll) => crate::types::collation::cmp_values(coll, a, b),
+                    Some(coll) => crate::types::collation::cmp_values(coll.element(), a, b),
                     None => a.cmp_total(b),
                 };
                 if desc { o.reverse() } else { o }

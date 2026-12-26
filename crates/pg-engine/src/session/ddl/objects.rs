@@ -529,6 +529,7 @@ impl Ddl<'_, '_> {
             not_ready: false,
             dead: false,
             check_xmin: 0,
+            first: 0,
         };
         if let Some(a) = &made_am {
             self.cat.rel_am.insert(oid, a.oid);
