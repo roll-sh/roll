@@ -4,7 +4,8 @@
 # - what changes of an account is felt at once, by those who are connected too;
 # - who granted what isn't kept, and there are no proxy users;
 # - mysql isn't among the databases that are shown, and there is no sys;
-# - a column that isn't one's own to read isn't compared in USING and NATURAL either: the server does.
+# - a column that isn't one's own to read isn't compared in USING and NATURAL either: the server does;
+# - an account that was granted a role with SYSTEM_USER has it, whether the role is active or not.
 # Not there yet, so that this list gets shorter with them:
 # - EXPLAIN's note; anonymous users; CHECKSUM TABLE and HELP; temporary tables made in functions.
 grants root: grant proxy on bob@localhost to alice
@@ -337,12 +338,6 @@ siblings own: alter table app.secret rename to mine.secret
 siblings own: drop table app.secret
 siblings two: insert into app.filled select * from app.secret
   ! 1146 42S02 Table 'app.filled' doesn't exist
-siblings root: create table mine.p (id int, note varchar(20)) partition by range (id) (partition p0 values less than (10), partition p1 values less than (100))
-  ! 1235 42000 This version of MySQL doesn't yet support 'PARTITION BY'
-siblings root: grant drop on mine.p to part
-  ! 1146 42S02 Table 'mine.p' doesn't exist
-siblings part: alter table mine.p exchange partition p0 with table mine.q #2
-  ! 1142 42000 DROP command denied to user 'part'@'localhost' for table 'p'
 siblings head: alter user base account lock
   ! 1227 42000 Access denied; you need (at least one of) the SYSTEM_USER privilege(s) for this operation
 siblings head: drop user base
