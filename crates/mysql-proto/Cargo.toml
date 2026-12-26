@@ -1,0 +1,11 @@
+[package]
+name = "mysql-proto"
+description = "MySQL's client/server protocol with no I/O of its own: packets, handshake, results, prepared statements"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true

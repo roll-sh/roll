@@ -1,0 +1,10 @@
+[package]
+name = "mysql-parser"
+description = "MySQL 8.4's SQL: lexer, syntax tree, parser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true

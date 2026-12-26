@@ -1,0 +1,13 @@
+[package]
+name = "sqlite-control"
+description = "roll sqlite's control plane: catalog, /v1/sqlite, cluster ownership, metering"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sqlite-server = { path = "../sqlite-server" }
+anyhow.workspace = true
+axum.workspace = true
+tokio.workspace = true

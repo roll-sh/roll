@@ -1,0 +1,23 @@
+[package]
+name = "tenant-log"
+description = "One log a node for many tenants on object storage: group commit, manifests, fencing, branches, restore, garbage collection"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+futures.workspace = true
+parking_lot.workspace = true
+pg-storage = { path = "../pg-storage" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

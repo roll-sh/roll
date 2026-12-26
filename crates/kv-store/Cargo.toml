@@ -1,0 +1,13 @@
+[package]
+name = "kv-store"
+description = "A multi-version key-value store on object storage with InnoDB's locking, for roll mysql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tenant-log = { path = "../tenant-log" }
+anyhow.workspace = true
+bytes.workspace = true
+tokio.workspace = true
