@@ -3,7 +3,8 @@
 #![allow(dead_code)]
 
 use futures::future::BoxFuture;
-use mysql_proto::auth::Secret;
+use mysql_engine::Verifier;
+use mysql_proto::auth;
 use mysql_proto::response::{Change, Column, Ok as Done};
 use mysql_proto::{Cursor, Value, Writer, cap, status, ty, value};
 use mysql_server::*;
@@ -500,16 +501,25 @@ impl Client {
     pub async fn connect(addr: SocketAddr, user: &str) -> Client {
         Client::with(TcpStream::connect(addr).await.unwrap(), CAPS, user, None).await.unwrap()
     }
+
+    /// With a password of one's own; the error's packet if that fails.
+    pub async fn log_in(addr: SocketAddr, user: &str, password: &str) -> Result<Client, Vec<u8>> {
+        Client::with_password(TcpStream::connect(addr).await.unwrap(), CAPS, user, None, password).await
+    }
 }
 
 impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Client<S> {
     /// Log in with the right password; the error's packet if that fails.
     pub async fn with(io: S, caps: u32, user: &str, schema: Option<&str>) -> Result<Client<S>, Vec<u8>> {
+        Client::with_password(io, caps, user, schema, PASSWORD).await
+    }
+
+    async fn with_password(io: S, caps: u32, user: &str, schema: Option<&str>, password: &str) -> Result<Client<S>, Vec<u8>> {
         let mut c = Client { io, seq: 0, id: 0, caps };
         let g = c.recv().await.unwrap();
         let (id, nonce) = greeting(&g);
         c.id = id;
-        c.send(&login(caps, user, &scramble(PASSWORD, &nonce), schema, "caching_sha2_password")).await;
+        c.send(&login(caps, user, &scramble(password, &nonce), schema, "caching_sha2_password")).await;
         let r = c.recv().await.unwrap();
         if r != [1, 3] {
             return Err(r);

@@ -6,7 +6,7 @@ use budget::{Budget, Share};
 use common::*;
 use mysql_proto::compress::{self, Algorithm};
 use mysql_proto::{Writer, cap};
-use mysql_server::{Config, Mysql, Node};
+use mysql_server::{Config, Node};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering::SeqCst};
