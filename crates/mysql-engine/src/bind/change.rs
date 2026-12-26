@@ -35,7 +35,8 @@ pub struct Insert {
     /// The columns given, by place.
     pub columns: Vec<usize>,
     pub source: Source,
-    /// ON DUPLICATE KEY UPDATE. Slots: the row there is, then the row that would have been.
+    /// ON DUPLICATE KEY UPDATE. Slots: the row there is, then the row that would have been, then what
+    /// the query answers after `columns`: its tables' columns that are read here.
     pub on_duplicate: Vec<(usize, Given)>,
     pub subqueries: Arc<[Subquery]>,
 }
@@ -67,10 +68,19 @@ impl Binder<'_> {
             }
         };
         let width = table.columns.len();
+        let beside = beside(i, &table);
         let mut query = match &i.source {
             ast::InsertSource::Query(q) => {
-                let q = self.query(q)?;
-                if q.columns.len() != columns.len() {
+                let mut q = q.clone();
+                if let ast::QueryBody::Select(s) = &mut q.body {
+                    s.items.extend(beside.iter().map(|n| ast::SelectItem::Expr {
+                        expr: ast::Expr { kind: ast::ExprKind::Column(n.clone()), span: n.name.span },
+                        alias: None,
+                        name: n.name.name.clone(),
+                    }));
+                }
+                let q = self.query(&q)?;
+                if q.columns.len() != columns.len() + beside.len() {
                     return Err(wrong_count(1).into());
                 }
                 Some(q)
@@ -80,6 +90,7 @@ impl Binder<'_> {
         // VALUES may name the row's own columns (they have their defaults then), which we don't do.
         self.blocks.push(Block { clause: "field list", ..Block::default() });
         let bound = (|| -> Bound<_> {
+            let beside: Vec<_> = beside.iter().zip(query.iter().flat_map(|q| &q.columns[columns.len()..]).cloned()).collect();
             let source = match &i.source {
                 ast::InsertSource::Query(_) => Source::Query(query.take().unwrap()),
                 ast::InsertSource::Values(rows) => {
@@ -114,13 +125,21 @@ impl Binder<'_> {
                         }
                     }
                 }
+                for of in beside.chunk_by(|a, b| from(a.0) == from(b.0)) {
+                    let n = of[0].0;
+                    let columns = of.iter().map(|(n, o)| Column {
+                        name: n.name.name.clone(), ty: o.ty.clone(), nullable: o.nullable, source: o.source.clone(), hidden: true, joined: n.table.is_some(),
+                    }).collect();
+                    let alias = n.table.as_ref().map_or(BESIDE, |t| &t.name).to_string();
+                    self.add(n.schema.as_ref().map(|s| s.name.clone()), alias, columns)?;
+                }
                 on_duplicate = self.assignments(&table, &i.on_duplicate)?;
             }
             Ok((source, on_duplicate))
         })();
         let b = self.blocks.pop().unwrap();
         let (source, on_duplicate) = bound?;
-        debug_assert!(b.width == 0 || b.width == 2 * width);
+        debug_assert!(b.width == 0 || b.width >= 2 * width);
         self.all_found()?;
         Ok(Insert { table, columns, source, on_duplicate, subqueries: b.subqueries.into() })
     }
@@ -174,6 +193,7 @@ impl Binder<'_> {
         &mut self, from: &[ast::TableRef], filter: &Option<ast::Expr>, order: &[ast::OrderItem], limit: &Option<ast::Expr>,
         which: impl FnOnce(&mut Self) -> Bound<Vec<usize>>,
     ) -> Bound<(Query, Vec<Changing>)> {
+        self.changing = true;
         self.blocks.push(Block { clause: "where clause", ..Block::default() });
         let bound = (|| -> Bound<_> {
             let mut f = From::default();
@@ -294,6 +314,39 @@ impl Binder<'_> {
 
 /// The alias of the new row when it has none: no name can be written so.
 const NEW_ROW: &str = "\0new";
+/// And of the columns of `INSERT … SELECT`'s tables that are named alone.
+const BESIDE: &str = "\0beside";
+
+/// The columns of the SELECT's own tables that ON DUPLICATE KEY UPDATE names, those of a table
+/// together. Groups and distinct rows have none to give.
+fn beside(i: &ast::Insert, table: &catalog::Table) -> Vec<ast::ColumnName> {
+    let mut out: Vec<ast::ColumnName> = Vec::new();
+    let ast::InsertSource::Query(q) = &i.source else { return out };
+    match &q.body {
+        ast::QueryBody::Select(s) if s.group_by.is_empty() && !s.options.distinct && !s.from.is_empty() => {}
+        _ => return out,
+    }
+    for a in &i.on_duplicate {
+        crate::walk::any(&a.value, &mut |e| {
+            if let ast::ExprKind::Column(n) = &e.kind {
+                let its_own = match &n.table {
+                    Some(t) => t.name == table.name,
+                    None => table.columns.iter().any(|c| same_name(&c.name, &n.name.name)),
+                };
+                if !its_own && !out.iter().any(|o| from(o) == from(n) && same_name(&o.name.name, &n.name.name)) {
+                    out.push(n.clone());
+                }
+            }
+            false
+        });
+    }
+    out.sort_by(|a, b| from(a).cmp(&from(b)));
+    out
+}
+
+fn from(n: &ast::ColumnName) -> (Option<&str>, Option<&str>) {
+    (n.schema.as_ref().map(|s| &*s.name), n.table.as_ref().map(|t| &*t.name))
+}
 
 fn wrong_count(row: usize) -> Error {
     Error::new(1136, format!("Column count doesn't match value count at row {row}"))

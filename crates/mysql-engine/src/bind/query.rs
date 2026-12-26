@@ -261,7 +261,11 @@ impl Binder<'_> {
                 }
             };
             if at >= width && s.options.distinct && self.settings.only_full_group_by {
-                return Err(Error::new(3065, format!("Expression #{} of ORDER BY clause is not in SELECT list, references column which is not in SELECT list; this is incompatible with DISTINCT", n + 1)).into());
+                let b = self.block();
+                // Over groups a slot is a key's, or an aggregate's.
+                let named = exprs[at].slots().next().and_then(|s| if groups { b.keys.get(s)?.slots().next() } else { Some(s) });
+                let named = named.map_or(String::new(), |s| format!("'{}' ", b.name_of(s)));
+                return Err(Error::new(3065, format!("Expression #{} of ORDER BY clause is not in SELECT list, references column {named}which is not in SELECT list; this is incompatible with DISTINCT", n + 1)).into());
             }
             let e = &exprs[at];
             by.push(Order { expr: Expr { kind: ExprKind::Slot(at), ..e.clone() }, desc: o.desc });
@@ -302,7 +306,7 @@ impl Binder<'_> {
         let simple = !groups && !s.options.distinct && !s.options.straight_join && windows.is_empty() && having.is_empty() && by.is_empty() && limit.is_none();
         let alone = b.subqueries.is_empty() && b.reads.is_empty() && self.varying == varying && from.tree.is_some()
             && from.items.iter().all(|i| matches!(i, Item::Table { lock: None, .. } | Item::Derived { lateral: false, .. } | Item::Working { .. } | Item::Rows { .. }));
-        let plain = (simple && alone).then(|| Arc::new(Plain { from: from.clone(), exprs: exprs.clone() }));
+        let plain = (simple && alone && !self.changing).then(|| Arc::new(Plain { from: from.clone(), exprs: exprs.clone() }));
 
         let planner::Planned { mut node, ordered } = planner::join(from);
         if groups {

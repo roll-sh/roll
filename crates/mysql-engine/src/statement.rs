@@ -422,9 +422,8 @@ impl Session {
         if q.limit.is_none() {
             window.limit = self.vars.number("sql_select_limit");
         }
-        let results = self.vars.charset("character_set_results");
+        let results = self.vars.results();
         let columns = columns(&plan, results);
-        sink.columns(&columns).await?;
         self.takes_snapshot();
         let tx = self.transaction.tx.as_ref().expect("just opened");
         let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, &self.engine.work);
@@ -432,7 +431,7 @@ impl Session {
         cx.lock_reads = self.transaction.begun && tx.isolation() == Isolation::Serializable;
         cx.max_recursion = self.vars.number("cte_max_recursion_depth");
         let start = tx.statement();
-        let out = send_rows(&mut cx, &plan, &columns, results, window, sink).await;
+        let out = send_rows(&mut cx, &plan, &columns, results.map(|c| c.charset()), window, sink).await;
         undone(tx, start, out)
     }
 
@@ -451,7 +450,7 @@ impl Session {
             let plan = self.bind(&env, &[], Mode::Use, What::Query(q)).await;
             // The definitions it looked at are nobody's again: each run looks anew.
             self.statement_ended(&plan).await?;
-            columns = self::columns(&plan?.query(), self.vars.charset("character_set_results"));
+            columns = self::columns(&plan?.query(), self.vars.results());
         }
         Ok((parsed.params, columns))
     }
@@ -623,6 +622,13 @@ impl Session {
         Ok(())
     }
 
+    /// A warning of level Note, unless `sql_notes` is off.
+    pub(crate) fn remark(&mut self, code: u16, message: String) {
+        if self.vars.on("sql_notes") {
+            self.warnings.push(mysql_types::error::Level::Note, code, message);
+        }
+    }
+
     pub(crate) fn keep_env(&mut self, env: Env) {
         let more = env.warnings.count - env.warnings.kept.len() as u64;
         for w in env.warnings.kept {
@@ -737,8 +743,25 @@ impl Session {
     // -- answers made here
 
     /// A result of rows the engine made up: SHOW and its like.
-    pub(crate) async fn table(&mut self, columns: &[Column], rows: Vec<Row>, more: bool, sink: &mut dyn Sink) -> Result<()> {
-        sink.columns(columns).await?;
+    pub(crate) async fn table(&mut self, columns: &[Column], mut rows: Vec<Row>, more: bool, sink: &mut dyn Sink) -> Result<()> {
+        // What the server says of itself is in utf8mb4, and is sent in what the client reads.
+        let results = self.vars.results().filter(|c| c.charset() != Charset::Binary);
+        let mut columns = columns.to_vec();
+        if let Some(to) = results.filter(|to| *to != Collation::DEFAULT) {
+            for (n, c) in columns.iter_mut().enumerate().filter(|(_, c)| c.collation == Collation::DEFAULT.id()) {
+                (c.collation, c.ty.collation) = (to.id(), to);
+                if to.charset() == Charset::Utf8mb4 {
+                    continue;
+                }
+                c.length = c.length / Charset::Utf8mb4.max_len() * to.charset().max_len();
+                for r in &mut rows {
+                    if let Value::Bytes(b) = &r[n] {
+                        r[n] = Value::bytes(Charset::Utf8mb4.convert(b, to.charset()).0);
+                    }
+                }
+            }
+        }
+        sink.columns(&columns).await?;
         self.found_rows = rows.len() as u64;
         self.row_count = -1;
         for part in rows.chunks(crate::exec::BATCH) {
@@ -771,9 +794,11 @@ fn constant(e: &ast::Expr, params: &Params) -> Result<u64> {
 }
 
 /// Run a query and give the client its rows. FOUND_ROWS() of it: those sent, or all there are.
+/// The columns are sent with the first rows: a query that fails before it has any answers only its error.
 async fn send_rows(cx: &mut Cx<'_>, plan: &Query, columns: &[Column], results: Option<Charset>, window: Window, sink: &mut dyn Sink) -> Result<u64> {
     let mut run = Run::new(plan);
     let (mut met, mut sent) = (0, 0);
+    let mut begun = false;
     while sent < window.limit || window.count_all {
         let Some(mut rows) = run.next(cx).await? else { break };
         let over = window.skip.saturating_sub(met).min(rows.len() as u64);
@@ -784,12 +809,18 @@ async fn send_rows(cx: &mut Cx<'_>, plan: &Query, columns: &[Column], results: O
             continue;
         }
         sent += rows.len() as u64;
+        if !std::mem::replace(&mut begun, true) {
+            sink.columns(columns).await?;
+        }
         for r in &mut rows {
             for (v, (c, o)) in r.iter_mut().zip(columns.iter().zip(&plan.columns)) {
                 shown(v, &o.ty, c, results, cx.env);
             }
         }
         cx.killer.guard(std::pin::pin!(sink.rows(&rows))).await??;
+    }
+    if !begun {
+        sink.columns(columns).await?;
     }
     Ok(if window.count_all { met } else { sent })
 }
@@ -877,8 +908,8 @@ fn kept_type(v: Value, ty: Type, env: &Env) -> (Value, Type) {
 fn shown(v: &mut Value, ty: &Type, c: &Column, results: Option<Charset>, env: &Env) {
     match v {
         Value::Timestamp(t) => *v = Value::DateTime(value::timestamp_local(*t, &env.zone)),
-        Value::Bytes(b) if ty.is_string() && ty != &c.ty => {
-            if let Some(to) = results {
+        Value::Bytes(b) if ty.is_string() && !ty.is_binary() => {
+            if let Some(to) = results.filter(|to| *to != ty.charset() && *to != Charset::Binary) {
                 *v = Value::bytes(ty.charset().convert(b, to).0);
             }
         }
@@ -887,11 +918,11 @@ fn shown(v: &mut Value, ty: &Type, c: &Column, results: Option<Charset>, env: &E
 }
 
 /// The columns of a query as the wire has them.
-pub(crate) fn columns(q: &Query, results: Option<Charset>) -> Vec<Column> {
+pub(crate) fn columns(q: &Query, results: Option<Collation>) -> Vec<Column> {
     q.columns.iter().map(|o| column(o, results)).collect()
 }
 
-fn column(o: &Output, results: Option<Charset>) -> Column {
+fn column(o: &Output, results: Option<Collation>) -> Column {
     let mut flags = ColumnFlags::default();
     let ty = &o.ty;
     let text = ty.is_string() && !ty.is_binary() || matches!(ty.kind, Kind::Enum | Kind::Set);
@@ -925,7 +956,7 @@ fn column(o: &Output, results: Option<Charset>) -> Column {
     }
     // The type the values have by then: strings are converted to what the client asked for.
     let to = match results {
-        Some(cs) if text && cs != Charset::Binary => Collation::default_of(cs),
+        Some(c) if text && c.charset() != Charset::Binary => c,
         _ => ty.collation,
     };
     let shown = Type { collation: if ty.is_string() && text { to } else { ty.collation }, ..ty.clone() };
@@ -956,7 +987,7 @@ fn width(t: &Type, results: Charset) -> u32 {
 /// A column of a SHOW: text of so many characters.
 pub(crate) fn text_column(name: &str, characters: u32) -> Column {
     let ty = Type::varchar(characters, Collation::DEFAULT);
-    column(&Output { name: name.into(), ty, nullable: false, source: None }, Some(Charset::Utf8mb4))
+    column(&Output { name: name.into(), ty, nullable: false, source: None }, Some(Collation::DEFAULT))
 }
 
 pub(crate) fn int_column(name: &str) -> Column {

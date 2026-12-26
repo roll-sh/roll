@@ -228,7 +228,9 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
     let mut expressions = Expressions::new(i.subqueries.clone());
     let mut out = Changed::default();
     let auto = table.columns.iter().position(|c| c.auto_increment);
-    let single = matches!(&i.source, Source::Values(rows) if rows.len() == 1);
+    let single = mode != OnDuplicate::Ignore && matches!(&i.source, Source::Values(rows) if rows.len() == 1);
+    // The first number the statement made, whether its row stayed or not.
+    let mut first_made = None;
 
     // SELECT's rows are read whole before the first is written: the table may be its own source.
     let (mut queried, from_types): (Option<Reader>, Vec<Type>) = match &i.source {
@@ -236,7 +238,7 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
         Source::Values(_) => (None, vec![]),
     };
     for n in 0.. {
-        let answer = match (&mut queried, &i.source) {
+        let mut answer = match (&mut queried, &i.source) {
             (Some(rows), _) => match rows.next().await? {
                 Some(row) => row,
                 None => break,
@@ -246,6 +248,7 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
         };
         cx.killer.check()?;
         cx.env.row = n as u64 + 1;
+        let beside = answer.split_off(answer.len().min(i.columns.len()));
         let mut row: Row = vec![Value::Null; table.columns.len()];
         let mut given = vec![false; table.columns.len()];
         let mut explicit_null = vec![false; table.columns.len()];
@@ -289,6 +292,9 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
         if let (Some(at), Some(counter)) = (auto, &counter) {
             (row[at], id) = number(&row[at], &types[at], counter, numbering)?;
         }
+        if let Id::Made(n) = id {
+            first_made.get_or_insert(n);
+        }
 
         for (at, e) in &me.rules.defaults {
             if !given[*at] {
@@ -326,7 +332,7 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
                 }
                 // Only of a row that is there now is a client told.
                 match id {
-                    Id::Made(n) => drop(out.made_id.get_or_insert(n)),
+                    Id::Made(_) => out.made_id = first_made,
                     Id::Given(n) => out.given_id = Some(n),
                     Id::None => {}
                 }
@@ -360,20 +366,21 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
             // ON DUPLICATE KEY UPDATE: the row there is, and beside it the one that would have been.
             let mut both = old.clone();
             both.extend(row.iter().cloned());
+            both.extend(beside);
             for (at, given) in &i.on_duplicate {
                 both[*at] = assigned(cx, &mut expressions, *at, given, &both, me, &defaults).await?;
             }
             both.truncate(old.len());
-            // The client is told of the row there was.
-            out.given_id = auto.and_then(|at| match both[at] {
-                Value::Int(n) => u64::try_from(n).ok(),
-                Value::UInt(n) => Some(n),
-                _ => None,
-            });
             let set: Vec<usize> = i.on_duplicate.iter().map(|(at, _)| *at).collect();
             touch(&table, types, &set, &old, &mut both, cx.env)?;
             derive(cx, &me.rows, &me.rules, &mut both).await?;
             if both != old {
+                // The client is told of the row there was.
+                out.given_id = auto.and_then(|at| match both[at] {
+                    Value::Int(n) => u64::try_from(n).ok(),
+                    Value::UInt(n) => Some(n),
+                    _ => None,
+                });
                 if let Err(d) = w.update(&old, &both, &d.key).await? {
                     return Err(w.duplicate(&d, &both, cx.env));
                 }
@@ -427,7 +434,12 @@ fn number(v: &Value, ty: &Type, counter: &Counter, by: Numbering) -> Result<(Val
         counter.at_least(n);
         return Ok((of(n), Id::Given(n)));
     }
-    let n = counter.take(1, by.increment, by.offset, max).ok_or_else(|| Error::new(1467, "Failed to read auto-increment value from storage engine"))?;
+    // After its type's last number a column is given that again, which is a duplicate.
+    let n = match counter.take(1, by.increment, by.offset, max) {
+        Some(n) => n,
+        None if max < u64::MAX => max,
+        None => return Err(Error::new(1467, "Failed to read auto-increment value from storage engine")),
+    };
     Ok((of(n), Id::Made(n)))
 }
 

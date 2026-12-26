@@ -109,7 +109,7 @@ impl Session {
                 if !v.if_not_exists {
                     return Err(e);
                 }
-                self.warnings.push(mysql_types::error::Level::Note, e.code, e.message);
+                self.remark(e.code, e.message);
                 return Ok(0);
             }
             Some(_) => return Err(Error::new(1347, format!("'{}.{}' is not VIEW", name.schema, name.name))),

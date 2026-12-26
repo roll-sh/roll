@@ -89,6 +89,8 @@ pub struct Binder<'a> {
     varying: usize,
     /// Warnings of what is old in the text, by where it stands: an expression may be bound more than once.
     pub notes: BTreeMap<u32, (u16, &'static str)>,
+    /// UPDATE or DELETE: a derived table is read whole before a row changes, so it may read the target.
+    changing: bool,
     /// Kept for a view, which is stored with its names in full.
     pub resolved: Option<Resolved>,
 }
@@ -169,7 +171,7 @@ impl<'a> Binder<'a> {
     }
 
     pub fn new(settings: Settings<'a>, relations: &'a Relations, params: &'a [(Value, Type)]) -> Binder<'a> {
-        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, varying: 0, notes: BTreeMap::new(), resolved: None }
+        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, varying: 0, notes: BTreeMap::new(), changing: false, resolved: None }
     }
 
     fn block(&mut self) -> &mut Block {
@@ -305,13 +307,16 @@ impl Block {
         })
     }
 
+    /// An input column's name in full.
+    fn name_of(&self, slot: usize) -> String {
+        let t = self.table_of(slot);
+        let schema = t.schema.as_ref().map_or(String::new(), |s| format!("{s}."));
+        format!("{schema}{}.{}", t.alias, t.columns[slot - t.first_slot].name)
+    }
+
     fn not_grouped(&self, e: &Expr, name: &ast::ColumnName) -> Error {
         let column = match e.kind {
-            ExprKind::Slot(slot) => {
-                let t = self.table_of(slot);
-                let schema = t.schema.as_ref().map_or(String::new(), |s| format!("{s}."));
-                format!("{schema}{}.{}", t.alias, t.columns[slot - t.first_slot].name)
-            }
+            ExprKind::Slot(slot) => self.name_of(slot),
             _ => written(name),
         };
         if self.keys.is_empty() {

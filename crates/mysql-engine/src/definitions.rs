@@ -17,7 +17,6 @@ use crate::rows::Rows;
 use crate::session::{Session, now_micros, unknown_database};
 use kv_store::{DuplicateLock, Inserted, LockMode, ScanOptions};
 use mysql_parser::ast::{self, DatabaseOption, StatementKind as S};
-use mysql_types::error::Level;
 use crate::exec::Cx;
 use mysql_types::{Collation, Error, Result, Value, cast, value};
 use std::sync::Arc;
@@ -116,7 +115,7 @@ impl Session {
             if !if_not_exists {
                 return Err(e);
             }
-            self.warnings.push(Level::Note, e.code, e.message);
+            self.remark(e.code, e.message);
             return Ok(1);
         }
         let collation = database_collation(options)?.unwrap_or(self.vars.collation("collation_server"));
@@ -157,7 +156,7 @@ impl Session {
             if !if_exists {
                 return Err(e);
             }
-            self.warnings.push(Level::Note, e.code, e.message);
+            self.remark(e.code, e.message);
             return Ok(0);
         }
         let relations = self.engine.catalog.relations(name).await?;
@@ -213,7 +212,7 @@ impl Session {
             if !c.if_not_exists {
                 return Err(e);
             }
-            self.warnings.push(Level::Note, e.code, e.message);
+            self.remark(e.code, e.message);
             return Ok(0);
         }
         let now_ms = now_micros() / 1000;
@@ -384,7 +383,7 @@ impl Session {
             return Err(Error::new(1051, format!("Unknown table '{}'", missing.join(","))));
         }
         for m in missing {
-            self.warnings.push(Level::Note, 1051, format!("Unknown table '{m}'"));
+            self.remark(1051, format!("Unknown table '{m}'"));
         }
         if self.vars.on("foreign_key_checks") {
             for r in &found {
