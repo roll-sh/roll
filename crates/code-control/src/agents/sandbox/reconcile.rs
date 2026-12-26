@@ -319,7 +319,13 @@ impl Code {
         let key = format!("{}{owner_id}", crate::cluster::AGENTS_KEY);
         loop {
             rc.kicked.store(false, Ordering::SeqCst);
-            let live = self.while_owner(&key, self.reconcile_owner(&owner_id)).await;
+            let live = match self.cluster() {
+                None => Some(self.reconcile_owner(&owner_id, || false).await),
+                Some(c) => match c.guard(&key) {
+                    Some(g) => c.while_guarded(&g, self.reconcile_owner(&owner_id, || g.is_ending())).await,
+                    None => None,
+                },
+            };
             if live.is_none_or(|n| n == 0) {
                 let mut running = self.sandboxes.reconcilers.lock();
                 // A kick that came in meanwhile (a sandbox just created) gets its look.
@@ -348,8 +354,11 @@ impl Code {
         store::live(self.db.sql(), owner_id).is_ok_and(|rows| rows.iter().any(asked))
     }
 
-    /// One look at every sandbox of the owner: how many aren't deleted yet.
-    async fn reconcile_owner(&self, owner_id: &str) -> usize {
+    /// One look at every sandbox of the owner: how many aren't deleted yet. It ends between two
+    /// looks once `ending` says the owner is being handed off: the next holder starts a round of
+    /// its own, and a whole round (a backend that's slow or refuses) can outlast the handoff,
+    /// which undoes a deploy. Never in the middle of a look, which may be creating or starting one.
+    async fn reconcile_owner(&self, owner_id: &str, ending: impl Fn() -> bool) -> usize {
         let Some(backend) = self.sandboxes.backend.clone() else { return 0 };
         let mut rows = match store::live(self.db.sql(), owner_id) {
             Ok(r) => r,
@@ -360,6 +369,9 @@ impl Code {
         };
         rows.sort_by_key(|s| !matches!(s.status, SandboxStatus::Creating | SandboxStatus::Starting));
         for row in rows {
+            if ending() {
+                break;
+            }
             self.reconcile_locked(&*backend, &row.id).await;
         }
         store::live_count(self.db.sql(), owner_id).map_or(1, |n| n.max(0) as usize)

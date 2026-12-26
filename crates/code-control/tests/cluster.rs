@@ -1626,6 +1626,90 @@ async fn a_command_waiting_for_its_machine_moves_with_the_lease() {
     assert_eq!(sent.await.unwrap(), (StatusCode::OK, json!({ "type": "ok" })));
 }
 
+/// A round of looks at an owner's sandboxes doesn't hold a handoff: it ends after the look it's
+/// in, however long the rest would take (a machines service that's slow, or refuses), and the next
+/// holder goes round them all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_round_of_sandbox_looks_ends_when_the_lease_moves() {
+    use axum::Json;
+    use axum::extract::{Path, Query};
+    use axum::routing::get;
+    use code_control::agents::sandbox::machines::MachinesConfig;
+    use code_control::agents::sandbox::{BackendConfig, SandboxConfig};
+    const SANDBOXES: usize = 12;
+    let machines: Arc<Mutex<BTreeMap<String, Value>>> = Arc::default();
+    let (slow, looks): (Arc<AtomicBool>, Arc<Mutex<Vec<String>>>) = Default::default();
+    let (listed, made, one) = (machines.clone(), machines.clone(), machines);
+    let (slowly, looked) = (slow.clone(), looks.clone());
+    let service = axum::Router::new()
+        .route(
+            "/v1/machines",
+            get(move |Query(q): Query<HashMap<String, String>>| async move {
+                let of = |m: &&Value| q.get("metadata.roll_sandbox").is_none_or(|s| m["metadata"]["roll_sandbox"] == s.as_str());
+                Json(json!({ "machines": listed.lock().values().filter(of).cloned().collect::<Vec<_>>() }))
+            })
+            .post(move |Json(b): Json<Value>| async move {
+                let mut all = made.lock();
+                let id = format!("m_{}", all.len());
+                let m = json!({
+                    "id": id, "state": "running", "desired": "running", "tier": b["tier"], "image": b["image"], "size": b["size"],
+                    "metadata": b["metadata"], "account": b["account"], "disk_max_gb": 64, "error": null,
+                });
+                all.insert(id, m.clone());
+                (StatusCode::CREATED, Json(m))
+            }),
+        )
+        .route(
+            "/v1/machines/{id}",
+            get(move |Path(id): Path<String>| async move {
+                if slowly.load(Ordering::SeqCst) {
+                    looked.lock().push(id.clone());
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                }
+                Json(one.lock()[&id].clone())
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+
+    let image = format!("ghcr.io/roll-sh/agent@sha256:{}", "a".repeat(64));
+    let config = move |c: &mut Config| {
+        let mut m = MachinesConfig::new("mk_test".into(), image.clone()).unwrap();
+        m.url = url.clone();
+        c.review.secret_key = Some("0123456789abcdef0123456789abcdef".into());
+        c.sandboxes = SandboxConfig { backend: Some(BackendConfig::Machines(m)), max_per_owner: SANDBOXES as u32, reconcile_every: Duration::from_millis(50), ..Default::default() };
+    };
+    let net = net_with("sandbox-round", 2, Arc::new(config)).await;
+    net.ok(0, "POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" }))).await;
+    for i in 0..SANDBOXES {
+        net.ok(0, "POST", "/v1/code/agents/acme/sandboxes", Some(json!({ "name": format!("box-{i}") }))).await;
+    }
+    let key = format!("agents:{}", net.nodes[0].code.owner_or_404("acme").unwrap().id);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let v = net.ok(0, "GET", "/v1/code/agents/acme/sandboxes", None).await;
+        if v["sandboxes"].as_array().unwrap().iter().filter(|s| s["status"] == "running").count() == SANDBOXES {
+            break;
+        }
+        assert!(Instant::now() < deadline, "never made: {v}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // From here a round takes 4.8 s, more than a handoff waits (1.5 s, 3 s on Postgres).
+    slow.store(true, Ordering::SeqCst);
+    until("a slow round started", Duration::from_secs(10), || !looks.lock().is_empty()).await;
+    let o = net.owner(&key).expect("someone holds it");
+    let holder = net.nodes[o].cluster();
+    let before = holder.stats();
+    assert!(holder.handoff(&key));
+    // Counted, as the same node may take it again at once.
+    until("the lease was handed off", Duration::from_secs(10), || holder.stats().handoffs > before.handoffs).await;
+    assert_eq!(holder.stats().handoff_failures, before.handoff_failures, "it didn't wait for the whole round");
+    looks.lock().clear();
+    until("whoever holds it next looks at them all", Duration::from_secs(20), || looks.lock().iter().collect::<std::collections::BTreeSet<_>>().len() == SANDBOXES).await;
+}
+
 /// A bot's turn that read outside text (docs/code/bots.md, "Its own sandbox"), on a node without
 /// its machine's link: the answer waits while the node holding the link sends `bot.lower {turn}`
 /// as roll, and goes out only once the daemon answered Ok.
