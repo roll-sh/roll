@@ -117,3 +117,26 @@ async fn half_a_body_is_given_up_on_every_way_in() {
     }
     assert!(kept.is_empty(), "kept for as long as the client likes: {kept:?}");
 }
+
+/// A database that goes to sleep the moment nobody uses it is always about to: every request finds it
+/// open, or opens it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_never_meets_a_database_going_to_sleep() {
+    let shared = Shared::new("sqlite_asleep");
+    let n = shared.node_with("test", Duration::ZERO).await;
+    let d = n.ok("POST", "/v1/sqlite/databases", json!({ "name": "a" })).await;
+    let (id, token) = (d["id"].as_str().unwrap(), d["auth"]["token"].as_str().unwrap());
+    let query = format!("/v1/sqlite/databases/{id}/query");
+    n.ok("POST", &query, json!({ "sql": "CREATE TABLE t (a)" })).await;
+    let clients = (0..4).map(|i| {
+        let (n, query) = (&n, &query);
+        async move {
+            for _ in 0..25 {
+                let (status, e) = if i % 2 == 0 { n.call("POST", query, json!({ "sql": "INSERT INTO t VALUES (1)" })).await } else { n.data(token, "INSERT INTO t VALUES (1)").await };
+                assert_eq!(status, StatusCode::OK, "{e}");
+            }
+        }
+    });
+    futures::future::join_all(clients).await;
+    assert_eq!(n.data(token, "SELECT COUNT(*) FROM t").await.1["results"][0]["rows"][0][0], 100);
+}

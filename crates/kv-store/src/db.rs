@@ -118,7 +118,7 @@ impl Store {
             committed: AtomicU64::new(state.covered),
             visible: AtomicU64::new(state.covered),
             snapshots: Mutex::default(),
-            locks: Mutex::new(Locks::new(self.options.max_locks)),
+            locks: Mutex::new(Locks::new(self.options.lock_bytes)),
             txs: Mutex::default(),
             next_tx: AtomicU64::new(1),
             counters: Mutex::default(),
@@ -442,6 +442,11 @@ impl DbInner {
         self.visible.load(Acquire)
     }
 
+    /// Bytes its transactions have on disk.
+    pub fn spilled(&self) -> u64 {
+        self.open_txs().iter().map(|t| t.spilled()).sum()
+    }
+
     fn open_txs(&self) -> Vec<Arc<TxInner>> {
         self.txs.lock().values().filter_map(Weak::upgrade).collect()
     }
@@ -493,7 +498,8 @@ impl DbInner {
             let flushed = store.flushed.notified();
             // What a cursor or a database that is gone keeps doesn't count: no flush frees it.
             let dbs: Vec<_> = store.open_dbs().into_iter().filter(|d| !d.is_gone.load(Acquire)).map(|d| (d.unflushed(), d)).collect();
-            if dbs.iter().map(|d| d.0).sum::<usize>() <= o.memtables_bytes {
+            let share = o.memtables_bytes / dbs.len().max(1);
+            if dbs.iter().map(|d| d.0).sum::<usize>() <= o.memtables_bytes || self.unflushed() <= share {
                 break;
             }
             if let Some((_, db)) = dbs.iter().max_by_key(|d| d.0) {

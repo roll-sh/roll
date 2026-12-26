@@ -238,7 +238,7 @@ impl Stream {
 /// A connection of the caller's database, which is woken if it sleeps.
 async fn connect(caller: &Caller, told: &Told) -> Result<Conn, Failure> {
     match caller.database.open().await?.connect_for(told).await {
-        // It went to sleep in between.
+        // It was closed under everybody in between: restored, or gone to another node.
         Err(Error::Closed) => Ok(caller.database.open().await?.connect_for(told).await?),
         other => Ok(other?),
     }

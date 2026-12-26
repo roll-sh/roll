@@ -225,8 +225,10 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
 - **What a transaction may know of before it's stored**: a plain read sees what is stored, and what the
   transaction was let to by a lock. Whatever ends a transaction (COMMIT, ROLLBACK, the error of a
   deadlock) is answered when all it saw is stored; its own commit comes after that in the log
-  anyway. So a client is never told of a row, or of its absence, that a crash could take back,
-  except in the middle of a transaction that the crash ends too.
+  anyway. If that is lost (another node took the database over), the answer is that the connection
+  ends, never what the statement had found. So a client is not told of a row, or of its absence, that
+  a crash could take back. The exceptions: in the middle of a transaction, which the crash ends too,
+  and at READ UNCOMMITTED, which reads what nobody has committed.
 - **Tables a job works on are its alone** (`Tree::claimed`), chosen and claimed in one step. A dropped
   range is forgotten when no table, claimed ones included, may still have its rows.
 - **Small things live in the manifest**: tables up to 16 KiB, and the indexes of others while they fit in
@@ -241,6 +243,11 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
   from deleted index entries (REPLACE, and gaps inherited from a rolled back insert).
   A scan reads, and then locks: the step that gives a lock checks again that nobody has written or
   committed anything where the scan found nothing (`Ask::relies_on`).
+- **What one database can take from the others of its node** is bounded: 16 GiB of 64 for its large
+  transactions on disk, 64 MiB for its locks, keys included, and 64 MiB of commits that aren't in
+  tables yet, after which its own commits wait. When the node has 512 MiB of those, only databases
+  with more than their share wait, so one whose uploads hang holds up nobody else. (An upload that
+  hangs ends with the storage client's timeout, and is tried again.)
 - A transaction nobody uses for ten minutes is rolled back (`StoreOptions::tx_idle`): it would keep the
   database awake, and old versions of its rows.
 
