@@ -8,8 +8,8 @@ use crate::kept::ENTRY;
 use mysql_parser::Mode;
 use mysql_parser::ast::Scope;
 use mysql_types::{Charset, Collation, Env, Error, Kind, Result, Type, Value, Zone};
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{LazyLock, OnceLock};
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 /// The most a variable of free text holds.
 const MAX_TEXT: usize = 64 << 10;

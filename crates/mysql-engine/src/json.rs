@@ -89,6 +89,7 @@ impl Pick {
         match made {
             Ok(v) if said.count == 0 => Ok(v.unwrap_or(Value::Null)),
             _ => self.otherwise(&self.on_error, || match &self.column {
+                Some(c) if self.ty.is_integer() && matches!(one, Json::String(_)) => Error::new(3156, format!("Invalid JSON value for CAST to INTEGER from column {c} at row 1")),
                 Some(c) => Error::new(3669, format!("Value is out of range for JSON_TABLE's column '{c}'")),
                 None => {
                     let ty = match self.ty.is_integer() {

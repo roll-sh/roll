@@ -26,6 +26,22 @@ pub use expr::{binary, call};
 
 type Res<T> = Result<T, ParseError>;
 
+/// Bytes that a statement's tree grows by, about, between two questions whether there is room for more.
+const STEP: usize = 32 << 10;
+
+/// The memory a token becomes a part of, about (tests/memory.rs).
+fn weight(t: Token) -> usize {
+    match t.kind {
+        Tok::LParen | Tok::RParen | Tok::Comma | Tok::Dot | Tok::Semicolon | Tok::End | Tok::Bad => 8,
+        Tok::Int | Tok::Param | Tok::Kw(Kw::NULL) => 150,
+        Tok::Decimal | Tok::Float | Tok::String | Tok::NString | Tok::Hex | Tok::Bit => 150 + t.end - t.start,
+        Tok::Word | Tok::Quoted | Tok::Func | Tok::UserVar | Tok::SystemVar => 320 + t.end - t.start,
+        Tok::Kw(Kw::SELECT) => 1800,
+        Tok::Kw(_) | Tok::Hint => 200,
+        _ => 40,
+    }
+}
+
 pub struct Parser<'a> {
     sql: &'a [u8],
     mode: Mode,
@@ -49,9 +65,16 @@ pub struct Parser<'a> {
     into: Option<SelectInto>,
     /// How long the first of a string literal's pieces is: what a column made of it is called.
     first_piece: usize,
+    /// What the tokens since `room` was asked take, and whether it had none.
+    weight: usize,
+    room: Room<'a>,
+    refused: bool,
 }
 
-pub fn parse(sql: &[u8], mode: &Mode) -> Res<Parsed> {
+/// Asked whether so many bytes more may be made of the text.
+pub type Room<'a> = Option<&'a mut (dyn FnMut(usize) -> bool + 'a)>;
+
+pub fn parse<'a>(sql: &'a [u8], mode: &Mode, room: Room<'a>) -> Res<Parsed> {
     // As the server does with every text it gets.
     let blanks = sql.iter().rev().take_while(|b| **b == b';' || b.is_ascii_whitespace()).count();
     let sql = &sql[..sql.len() - blanks];
@@ -71,6 +94,9 @@ pub fn parse(sql: &[u8], mode: &Mode) -> Res<Parsed> {
         program: None,
         into: None,
         first_piece: 0,
+        weight: 0,
+        room,
+        refused: false,
     };
     if p.at(Tok::End) {
         if sql.is_empty() {
@@ -80,11 +106,15 @@ pub fn parse(sql: &[u8], mode: &Mode) -> Res<Parsed> {
         let statement = Statement { kind: StatementKind::Do(Vec::new()), span: Span::default() };
         return Ok(Parsed { statement, params: 0, height: 0, next: None });
     }
-    let statement = p.statement()?;
+    let statement = p.statement();
+    p.found_room()?;
+    let statement = statement?;
     let mut next = None;
     if p.at(Tok::Semicolon) {
         let after = p.tok.end;
         p.advance();
+        // Else the statements after it would seem not to be there.
+        p.found_room()?;
         next = (!p.at(Tok::End)).then_some(after);
     } else if !p.at(Tok::End) {
         return Err(p.error());
@@ -99,7 +129,27 @@ impl<'a> Parser<'a> {
         let next = self.ahead.pop_front().unwrap_or_else(|| self.lexer.next());
         let was = std::mem::replace(&mut self.tok, next);
         self.last_end = was.end;
+        self.weight += weight(was);
+        if self.weight >= STEP {
+            self.step();
+        }
         was
+    }
+
+    /// Without room for more the text ends here, and with it whatever is being parsed.
+    #[cold]
+    fn step(&mut self) {
+        let more = std::mem::take(&mut self.weight);
+        if self.refused || self.room.as_mut().is_some_and(|room| !room(more)) {
+            self.refused = true;
+            self.lexer = Lexer::new(&[], self.mode);
+            self.ahead.clear();
+            self.tok = self.lexer.next();
+        }
+    }
+
+    fn found_room(&self) -> Res<()> {
+        if self.refused { Err(ParseError::new(1041, "HY000", "Out of memory: the statement is too large to be parsed now")) } else { Ok(()) }
     }
 
     /// The token `n` after the current one, 1 being the next.
