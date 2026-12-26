@@ -7,14 +7,18 @@ use pg_engine::session::Session;
 use std::time::Duration;
 
 fn open(dir: &std::path::Path) -> std::sync::Arc<Engine> {
-    open_with(dir, 0)
+    open_with(dir, 0, &[])
 }
 
 fn open_prepared(dir: &std::path::Path) -> std::sync::Arc<Engine> {
-    open_with(dir, 5)
+    open_with(dir, 5, &[])
 }
 
-fn open_with(dir: &std::path::Path, max_prepared_transactions: usize) -> std::sync::Arc<Engine> {
+fn open_set(dir: &std::path::Path, settings: &[(&str, &str)]) -> std::sync::Arc<Engine> {
+    open_with(dir, 0, settings)
+}
+
+fn open_with(dir: &std::path::Path, max_prepared_transactions: usize, settings: &[(&str, &str)]) -> std::sync::Arc<Engine> {
     Engine::open(EngineOptions {
         data_dir: dir.to_path_buf(),
         cache_bytes: 4 << 20,
@@ -30,7 +34,7 @@ fn open_with(dir: &std::path::Path, max_prepared_transactions: usize) -> std::sy
         outbound: Vec::new(),
         max_prepared_transactions,
         auth_files: Default::default(),
-        settings: Vec::new(),
+        settings: settings.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
     })
     .unwrap()
 }
@@ -383,7 +387,7 @@ fn a_unique_index_its_new_keys_find_duplicates_in_is_left_invalid() {
 
 /// A process killed half way through an upgrade: `half_an_upgrade` below runs this test binary
 /// again for this one, with the directory in the environment. It dies after three indexes, no
-/// destructor run.
+/// destructor run; with no more than three left it ends.
 #[test]
 fn dies_half_way_through_an_upgrade() {
     let Ok(dir) = std::env::var("ROLL_TEST_HALF_UPGRADE") else { return };
@@ -395,14 +399,16 @@ fn dies_half_way_through_an_upgrade() {
     }
 }
 
-fn half_an_upgrade(dir: &std::path::Path) {
+/// Whether it was killed half way (false: it got to the end).
+fn half_an_upgrade(dir: &std::path::Path) -> bool {
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["dies_half_way_through_an_upgrade", "--exact"])
         .env("ROLL_TEST_HALF_UPGRADE", dir)
         .output()
         .unwrap();
     use std::os::unix::process::ExitStatusExt;
-    assert_eq!(out.status.signal(), Some(6), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(out.status.signal() == Some(6) || out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    !out.status.success()
 }
 
 /// Format 5: enum labels, bare and inside a composite, an array or a range, are keyed in the
@@ -471,8 +477,7 @@ fn enum_nested_and_jsonb_index_keys_are_upgraded() {
     engine.shutdown();
     drop(engine);
     // Killed after three of the indexes, twice.
-    half_an_upgrade(dir.path());
-    half_an_upgrade(dir.path());
+    assert!(half_an_upgrade(dir.path()) && half_an_upgrade(dir.path()));
     let engine = open(dir.path());
     let mut s = engine.connect(3, "postgres", "postgres", "t").unwrap();
     assert_eq!(engine.index_key_format_for_test("postgres").unwrap(), pg_engine::storage::keys::INDEX_KEY_FORMAT);
@@ -537,6 +542,8 @@ fn a_databases_own_default_collation_counts() {
         assert_eq!(sorted, ["Int4(1)", "Int4(4)", "Int4(3)", "Int4(2)", "Int4(5)"]);
         sorted
     };
+    // (From format 4 too, not only from 0, which rebuilds it for its fields' collations.)
+    assert_eq!(engine.reencoded_indexes_for_test("icu", 4).unwrap(), ["public.t_c"]);
     engine.downgrade_index_keys_for_test("icu").unwrap();
     engine.shutdown();
     drop(engine);
@@ -639,7 +646,7 @@ fn an_index_whose_rebuild_fails_is_left_invalid() {
 fn a_unique_index_an_upgrade_leaves_invalid_lets_no_duplicate_in() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path());
-    let f = |d: &str| format!("CREATE OR REPLACE FUNCTION f(a int, b int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN a + 0 / (b - {d}); END $$");
+    let f = |d: &str| format!("CREATE OR REPLACE FUNCTION f(a int, b int) RETURNS jsonb LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN to_jsonb(a + 0 / (b - {d})); END $$");
     {
         let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
         s.query(&f("0")).unwrap();
@@ -673,6 +680,8 @@ fn a_unique_index_an_upgrade_leaves_invalid_lets_no_duplicate_in() {
             ("REINDEX INDEX d_j_key", "23505"),
             ("INSERT INTO x VALUES (3, 1, 5, 0)", "55000"),
             ("INSERT INTO x SELECT 3, 1, 5, 0", "55000"),
+            ("INSERT INTO x SELECT g, 1, g, 0 FROM generate_series(10, 3000) g", "55000"),
+            ("CREATE TABLE c2 (j jsonb REFERENCES d (j))", "42830"),
             ("INSERT INTO x VALUES (3, 1, 5, 0) ON CONFLICT DO NOTHING", "55000"),
             ("UPDATE x SET b = 7 WHERE id = 1", "55000"),
             ("UPDATE p SET k = 9 WHERE k = 1", "55000"),
@@ -681,6 +690,10 @@ fn a_unique_index_an_upgrade_leaves_invalid_lets_no_duplicate_in() {
         ] {
             assert_eq!(s.query(q).map(drop).map_err(|e| e.code), Err(code), "{q}");
         }
+        // (A rewrite checks nothing.)
+        s.query("CLUSTER d USING d_pkey").unwrap();
+        assert_eq!(rows(&mut s, invalid), left);
+        assert_eq!(s.query("INSERT INTO d VALUES (4, '1.00', 0)").unwrap_err().code, "23505");
         let e = s.query("INSERT INTO x VALUES (3, 1, 5, 0)").unwrap_err();
         assert!(e.message.contains("\"x_f\"") && e.detail.as_deref().is_some_and(|d| d.contains("division by zero")) && e.hint.as_deref().is_some_and(|h| h.contains("REINDEX INDEX public.x_f")), "{e:?}");
         s.query("UPDATE d SET n = n + 1; UPDATE x SET n = n + 1; INSERT INTO c VALUES ('1.0'); INSERT INTO y VALUES (1, 5)").unwrap();
@@ -697,6 +710,198 @@ fn a_unique_index_an_upgrade_leaves_invalid_lets_no_duplicate_in() {
     s.query("REINDEX INDEX y_f; INSERT INTO d VALUES (5, '5', 0) ON CONFLICT (j) DO NOTHING").unwrap();
     assert_eq!(rows(&mut s, invalid), [""; 0]);
     assert_eq!(s.query("INSERT INTO d VALUES (6, '1.0', 0)").unwrap_err().code, "23505");
+}
+
+/// An index whose rebuild fails for a reason of its own is kept as it was, valid and enforcing, where
+/// none of its keys changed its form: a function that finds another only by its writers' path is common,
+/// and has nothing to do with the format. Where one did, or the rebuild finds duplicates, it is marked, and
+/// what it reads is found whatever it is written like: the row as a whole, a name with a quote, the
+/// predicate's columns. One a failed concurrent build left is nobody's concern.
+#[test]
+fn an_index_the_format_doesnt_touch_outlives_a_failed_rebuild() {
+    let log = logged();
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let jb = "RETURNS jsonb LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN to_jsonb(plus";
+    {
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query(&format!(
+            "CREATE TYPE e AS ENUM ('z', 'a'); CREATE TYPE er AS RANGE (subtype = e); \
+             CREATE FUNCTION trim_mail(t text) RETURNS text LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN btrim(t); END $$; \
+             CREATE FUNCTION plus(a int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT a + 1'; \
+             CREATE FUNCTION norm_pl(t text) RETURNS text LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN lower(trim_mail(t)); END $$; \
+             CREATE FUNCTION norm_sql(t text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT lower(trim_mail(t))'; \
+             CREATE FUNCTION live(t text) RETURNS bool LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN trim_mail(t) = 'live'; END $$; \
+             CREATE TABLE users (id int PRIMARY KEY, email text, st text, n int); \
+             CREATE UNIQUE INDEX u_pl ON users (norm_pl(email)); CREATE UNIQUE INDEX u_sql ON users (norm_sql(st), n) INCLUDE (id); CREATE UNIQUE INDEX u_live ON users (n) WHERE live(st); \
+             CREATE INDEX u_plain ON users (norm_pl(email), id DESC); \
+             CREATE TABLE xw (a int, \"q\"\"x\" int, c int, st text, j jsonb); CREATE FUNCTION fw(r xw) {jb}(r.a + r.c)); END $$; CREATE FUNCTION fq(x int) {jb}(x)); END $$; \
+             CREATE TABLE w1 (LIKE xw); CREATE UNIQUE INDEX w1_u ON w1 (fw(ROW(a, \"q\"\"x\", c, st, j)::xw)); \
+             CREATE UNIQUE INDEX xw_u ON xw (fw(xw)); CREATE TABLE xq (LIKE xw); CREATE UNIQUE INDEX xq_u ON xq (fq(\"q\"\"x\")); \
+             CREATE TABLE xp (LIKE xw); CREATE UNIQUE INDEX xp_u ON xp (j) WHERE live(st); \
+             CREATE FUNCTION fr(x int) RETURNS er LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN CASE plus(x) WHEN 2 THEN '[z,a]' ELSE '[z,z]' END; END $$; \
+             CREATE TABLE xe (LIKE xw, EXCLUDE USING gist (fr(a) WITH =)); CREATE TABLE xc (LIKE xw); INSERT INTO xc (j) VALUES ('1'), ('1')"
+        ))
+        .unwrap();
+        for t in ["xw", "w1", "xq", "xp", "xe"] {
+            s.query(&format!("INSERT INTO {t} VALUES (1, 1, 1, 'live', '1'), (2, 2, 2, 'live', '2')")).unwrap();
+        }
+        s.query("INSERT INTO users SELECT g, ' Mail' || g || ' ', CASE WHEN g % 2 = 0 THEN 'live' ELSE 'gone' END, g FROM generate_series(1, 400) g").unwrap();
+    }
+    // (Built in the format before by the functions as they are: with `public` in the path.)
+    engine.without_index_upgrade_for_test("postgres", "ALTER FUNCTION norm_pl SET search_path = public; ALTER FUNCTION live SET search_path = public; ALTER FUNCTION fw SET search_path = public; ALTER FUNCTION fq SET search_path = public; ALTER FUNCTION fr SET search_path = public; ALTER FUNCTION norm_sql SET search_path = public").unwrap();
+    engine.downgrade_index_keys_for_test("postgres").unwrap();
+    engine.without_index_upgrade_for_test("postgres", "ALTER FUNCTION norm_pl RESET ALL; ALTER FUNCTION live RESET ALL; ALTER FUNCTION fw RESET ALL; ALTER FUNCTION fq RESET ALL; ALTER FUNCTION fr RESET ALL; ALTER FUNCTION norm_sql RESET ALL").unwrap();
+    let failed = engine.without_index_upgrade_for_test("postgres", "CREATE UNIQUE INDEX CONCURRENTLY xc_u ON xc (j)").unwrap_err();
+    assert_eq!(failed.code, "23505");
+    engine.set_index_key_format_for_test("postgres", 4).unwrap();
+    engine.shutdown();
+    drop(engine);
+    let engine = open(dir.path());
+    let mut s = engine.connect(2, "postgres", "postgres", "t").unwrap();
+    let invalid = "SELECT indexrelid::regclass::text FROM pg_index WHERE NOT indisvalid ORDER BY 1";
+    assert_eq!(rows(&mut s, invalid), ["w1_u", "xc_u", "xe_fr_excl", "xp_u", "xq_u", "xw_u"].map(|n| format!("Text({n:?})")));
+    let text = String::from_utf8_lossy(&log.lock().unwrap()).to_string();
+    // (`u_sql` is valid too, built again or not.)
+    for ix in ["u_pl", "u_live", "u_plain"] {
+        assert!(text.lines().any(|l| l.contains("index kept as it was") && l.contains(&format!("public.{ix}")) && l.contains("trim_mail")), "{ix}: {text}");
+    }
+    // Kept: they enforce, take new rows, and find the old ones and the new.
+    for (q, code) in [
+        ("INSERT INTO users VALUES (501, 'MAIL7', 'x', 501)", "23505"),
+        ("INSERT INTO users VALUES (501, 'new', ' live', 8)", "23505"),
+        ("UPDATE users SET st = 'live', email = 'other' WHERE id = 3; UPDATE users SET n = 4 WHERE id = 3", "23505"),
+    ] {
+        assert_eq!(s.query(q).map(drop).map_err(|e| e.code), Err(code), "{q}");
+    }
+    s.query("INSERT INTO users VALUES (500, 'New', 'live', 500); SET enable_seqscan = off; SET enable_bitmapscan = off").unwrap();
+    for (q, ix) in [
+        ("SELECT count(*) FROM generate_series(1, 400) g WHERE g <> 3 AND EXISTS (SELECT FROM users WHERE norm_pl(email) = 'mail' || g)", "u_pl"),
+        ("SELECT count(*) FROM generate_series(1, 400) g WHERE g <> 3 AND EXISTS (SELECT FROM users WHERE norm_sql(st) = CASE WHEN g % 2 = 0 THEN 'live' ELSE 'gone' END AND n = g)", "u_sql"),
+    ] {
+        let plan = rows(&mut s, &format!("EXPLAIN (COSTS OFF) {q}")).join(" ");
+        assert!(plan.contains(ix) || plan.contains("u_plain"), "{plan}");
+        assert_eq!(rows(&mut s, q), ["Int8(399)"], "{ix}");
+    }
+    // Marked: what each reads.
+    for (t, refused, free) in [
+        ("xw", vec!["a = 5", "c = 5", "st = 'x'"], vec![]),
+        ("w1", vec!["a = 5", "\"q\"\"x\" = 5"], vec![]),
+        ("xq", vec!["\"q\"\"x\" = 5"], vec!["a = 5", "c = 5"]),
+        ("xp", vec!["st = 'x'", "j = '5'"], vec!["a = 5", "\"q\"\"x\" = 5"]),
+        ("xe", vec!["a = 5"], vec!["c = 5"]),
+    ] {
+        s.query(&format!("CREATE TABLE src_{t} (LIKE {t}); INSERT INTO src_{t} SELECT g, g, g, 'x', '7' FROM generate_series(10, 2000) g")).unwrap();
+        for q in refused.iter().map(|x| format!("UPDATE {t} SET {x} WHERE a = 1")).chain([format!("INSERT INTO {t} SELECT * FROM src_{t}"), format!("INSERT INTO {t} TABLE src_{t} LIMIT 1")]) {
+            assert_eq!(s.query(&q).map(drop).map_err(|e| e.code), Err("55000"), "{q}");
+        }
+        for x in free {
+            s.query(&format!("BEGIN; UPDATE {t} SET {x} WHERE a = 1; ROLLBACK")).unwrap();
+        }
+    }
+    s.query("INSERT INTO xc (j) VALUES ('1')").unwrap();
+}
+
+/// A unique index the upgrade to format 4 left on the bpchar keys before (duplicates under the new
+/// ones) stays so through this one: INVALID, enforcing on those keys, and mended by a REINDEX. A
+/// partial one, rebuilt now as every one is, is built with its duplicates.
+#[test]
+fn an_index_left_on_the_old_bpchar_keys_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    {
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        pg_engine::storage::keys::with_legacy_index_keys(|| {
+            for t in ["b1", "b2"] {
+                let part = if t == "b2" { "WHERE id > 0" } else { "" };
+                s.query(&format!("CREATE TABLE {t} (id int, b bpchar); CREATE UNIQUE INDEX {t}_u ON {t} (b) {part}; INSERT INTO {t} VALUES (1, 'ab'), (2, 'ab  '), (3, 'cd ')")).unwrap();
+            }
+        });
+    }
+    for ix in ["b1_u", "b2_u"] {
+        engine.leave_on_bpchar_keys_for_test("postgres", ix).unwrap();
+    }
+    engine.shutdown();
+    drop(engine);
+    let engine = open(dir.path());
+    let mut s = engine.connect(2, "postgres", "postgres", "t").unwrap();
+    let state = "SELECT indexrelid::regclass || ' ' || indisvalid || ' ' || indisready FROM pg_index WHERE indrelid IN ('b1'::regclass, 'b2'::regclass) ORDER BY 1";
+    assert_eq!(rows(&mut s, state), [r#"Text("b1_u false true")"#, r#"Text("b2_u false true")"#]);
+    assert_eq!(s.query("INSERT INTO b1 VALUES (4, 'cd ')").unwrap_err().code, "23505");
+    assert_eq!(s.query("INSERT INTO b2 VALUES (4, 'cd')").unwrap_err().code, "23505");
+    assert_eq!(s.query("REINDEX INDEX b1_u").unwrap_err().code, "23505");
+    s.query("DELETE FROM b1 WHERE id = 2; DELETE FROM b2 WHERE id = 2; REINDEX INDEX b1_u; REINDEX INDEX b2_u").unwrap();
+    assert_eq!(rows(&mut s, state), [r#"Text("b1_u true true")"#, r#"Text("b2_u true true")"#]);
+    assert_eq!(s.query("INSERT INTO b1 VALUES (4, 'cd')").unwrap_err().code, "23505");
+}
+
+/// What stands around the upgrade: another role may be called `postgres` by now, the server's settings
+/// may forbid writes or give a statement a millisecond, an index's own function may raise an error of
+/// the server's classes (it is that index's, nobody is kept out), autovacuum leaves the database
+/// alone until then, and an upgrade killed again and again goes on where it was.
+#[test]
+fn an_upgrade_gets_through_whatever_is_set_around_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_set(dir.path(), &[("autovacuum", "off")]);
+    let f = |body: &str| format!("CREATE OR REPLACE FUNCTION public.f(a int) RETURNS jsonb LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN {body} END $$");
+    let raises = |code: &str| f(&format!("RAISE EXCEPTION 'no' USING ERRCODE = '{code}';"));
+    {
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query(&f("RETURN to_jsonb(a);")).unwrap();
+        s.query(
+            "CREATE TABLE t (id int, j jsonb); INSERT INTO t SELECT g, to_jsonb(g) FROM generate_series(1, 1500) g; CREATE INDEX t_f ON t (public.f(id)); \
+             CREATE ROLE other SUPERUSER LOGIN",
+        )
+        .unwrap();
+        for i in 0..7 {
+            s.query(&format!("CREATE INDEX t_{i} ON t (j, (id + {i}))")).unwrap();
+        }
+        let mut s = engine.connect(2, "postgres", "other", "t").unwrap();
+        s.query("ALTER ROLE postgres RENAME TO boss; CREATE ROLE postgres LOGIN").unwrap();
+    }
+    engine.downgrade_index_keys_for_test("postgres").unwrap();
+    engine.without_index_upgrade_for_test("postgres", &raises("53100")).unwrap();
+    engine.shutdown();
+    drop(engine);
+    // Autovacuum has work here, and leaves it until the upgrade is done.
+    let engine = open_set(dir.path(), &[("autovacuum_naptime", "1")]);
+    drop(engine.connect(3, "template1", "other", "t").unwrap());
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(engine.index_key_format_for_test("postgres").unwrap(), 0);
+    assert_eq!(engine.autovacuum().processed.load(std::sync::atomic::Ordering::Relaxed), 0);
+    engine.shutdown();
+    drop(engine);
+    // Eight indexes, three at a time, one of them tried again each time.
+    let killed = (0..9).take_while(|_| half_an_upgrade(dir.path())).count();
+    assert!((2..5).contains(&killed), "{killed}");
+    engine_is_mended(dir.path(), &f("RETURN to_jsonb(a);"));
+    // And every other code of the server's state, with settings that would end the rebuild.
+    for code in ["40001", "57014", "58030", "55P03"] {
+        let engine = open(dir.path());
+        engine.downgrade_index_keys_for_test("postgres").unwrap();
+        engine.without_index_upgrade_for_test("postgres", &raises(code)).unwrap();
+        engine.shutdown();
+        drop(engine);
+        let engine = open_set(dir.path(), &[("default_transaction_read_only", "on"), ("statement_timeout", "1"), ("event_triggers", "on")]);
+        drop(engine.connect(4, "postgres", "postgres", "t").unwrap());
+        engine.shutdown();
+        drop(engine);
+        engine_is_mended(dir.path(), &f("RETURN to_jsonb(a);"));
+    }
+}
+
+/// The upgrade above is over, but for the index whose function raised: mended, a REINDEX works.
+fn engine_is_mended(dir: &std::path::Path, function: &str) {
+    let engine = open(dir);
+    assert_eq!(engine.index_key_format_for_test("postgres").unwrap(), pg_engine::storage::keys::INDEX_KEY_FORMAT);
+    let mut s = engine.connect(5, "postgres", "boss", "t").unwrap();
+    let invalid = "SELECT indexrelid::regclass::text FROM pg_index WHERE NOT indisvalid";
+    assert_eq!(rows(&mut s, invalid), [r#"Text("t_f")"#]);
+    s.query(function).unwrap();
+    s.query("REINDEX INDEX t_f").unwrap();
+    assert_eq!(rows(&mut s, invalid), [""; 0]);
+    drop(s);
+    engine.shutdown();
 }
 
 /// Data directories a build of index key format 4 (e8d5686051) wrote and stopped
@@ -807,6 +1012,10 @@ fn partitions_in_the_labels_text_order_are_found() {
         assert_eq!(at("crossed", "v >= 'm'"), [r#"Text("crossed_1")"#]);
         assert_eq!(at("fine", "v = 'z'"), [r#"Text("fine_1")"#]);
         assert_eq!(at("fine", "v < 'm'"), [r#"Text("fine_1")"#]);
+        // (pg_dump's question for tables whose rows it loads through the root, getPartitioningInfo.)
+        let dumped = "SELECT partrelid::regclass::text FROM pg_partitioned_table WHERE (SELECT c.oid FROM pg_opclass c JOIN pg_am a ON c.opcmethod = a.oid \
+             WHERE opcname = 'enum_ops' AND opcnamespace = 'pg_catalog'::regnamespace AND amname = 'hash') = ANY(partclass) ORDER BY 1";
+        assert_eq!(rows(&mut s, dumped), [r#"Text("crossed")"#, r#"Text("misplaced")"#]);
         engine.shutdown();
     }
     let text = String::from_utf8_lossy(&log.lock().unwrap()).to_string();

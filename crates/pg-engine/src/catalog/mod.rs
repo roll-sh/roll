@@ -2086,7 +2086,8 @@ pub struct Catalog {
     /// Unique and exclusion indexes an index key upgrade could not build again (its expression
     /// fails for a row, or no longer binds), each with the error: INVALID, without entries.
     /// Rows that need one are refused (`dml::refuse_unbuilt`) until a REINDEX of it succeeds or
-    /// it is dropped.
+    /// it is dropped. While the upgrade runs, and nobody else does: every index it has still to
+    /// deal with.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub unbuilt_indexes: BTreeMap<u32, String>,
     /// Partitioned tables whose bounds and rows are in the order builds before index key format

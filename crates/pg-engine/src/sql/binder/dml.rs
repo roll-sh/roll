@@ -54,25 +54,48 @@ impl Binder<'_, '_> {
         r.map(|v| self.bound_as_owner(v))
     }
 
-    /// `TableRules::unbuilt` of `t`. An expression's columns by the names in its text: it may not bind.
-    fn unbuilt_indexes(&self, t: &Table) -> Vec<(Arc<Index>, Vec<usize>)> {
+    /// The key expressions and the predicate of index `ix` of `t` as they are written: calls stay calls,
+    /// so that a SQL function whose body no longer binds hides neither a key's type nor the columns
+    /// it reads.
+    pub(crate) fn index_as_written(&mut self, t: &Arc<Table>, ix: &Index) -> Result<(Vec<Expr>, Option<Expr>)> {
+        let perms = std::mem::take(&mut self.perms);
+        let deparse = std::mem::replace(&mut self.deparse, true);
+        let r = (|| {
+            let mut keys = Vec::with_capacity(ix.columns.len());
+            for c in &ix.columns {
+                keys.push(match &c.key {
+                    IndexKey::Column(i) => Expr::Col(*i, t.columns[*i].ty.clone()),
+                    IndexKey::Expr(sql) => self.bind_over_table(t, &ast::parse_expr(sql)?, Clause::IndexExpr)?,
+                });
+            }
+            let predicate = match &ix.predicate {
+                Some(sql) => Some(self.bind_over_table(t, &ast::parse_expr(sql)?, Clause::IndexPredicate)?),
+                None => None,
+            };
+            Ok((keys, predicate))
+        })();
+        self.perms = perms;
+        self.deparse = deparse;
+        r
+    }
+
+    /// `TableRules::unbuilt` of `t`. An index whose columns aren't known (it doesn't bind, or reads the
+    /// row as a whole) reads all of them.
+    fn unbuilt_indexes(&mut self, t: &Arc<Table>) -> Vec<(Arc<Index>, Vec<usize>)> {
         if self.cat.unbuilt_indexes.is_empty() {
             return Vec::new();
         }
-        let named = |sql: &str, i: usize| crate::session::ddl::mentions(sql, std::slice::from_ref(&t.columns[i].name));
-        let reads = |ix: &Index, i: usize| {
-            ix.predicate.as_deref().is_some_and(|p| named(p, i))
-                || ix.columns.iter().any(|c| match &c.key {
-                    IndexKey::Column(k) => *k == i,
-                    IndexKey::Expr(e) => named(e, i),
-                })
-        };
         let mut all = self.cat.table_indexes(t);
         all.extend(t.pkey_index.and_then(|p| self.cat.index(p)).cloned());
         all.retain(|ix| !ix.valid && self.cat.unbuilt_indexes.contains_key(&ix.oid));
         all.into_iter()
             .map(|ix| {
-                let cols = (0..t.columns.len()).filter(|&i| !t.columns[i].dropped && reads(&ix, i)).collect();
+                let of = |(keys, predicate): (Vec<Expr>, Option<Expr>)| {
+                    // (Each expression by itself: `f(t), a` reads more than `a`.)
+                    let each: Vec<Vec<usize>> = keys.iter().chain(&predicate).map(|e| BoundIndex::columns_of(std::slice::from_ref(e), None, &[])).collect();
+                    (!each.iter().any(Vec::is_empty)).then(|| each.concat())
+                };
+                let cols = self.index_as_written(t, &ix).ok().and_then(of).unwrap_or_else(|| (0..t.columns.len()).collect());
                 (ix, cols)
             })
             .collect()

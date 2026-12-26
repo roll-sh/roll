@@ -399,7 +399,7 @@ fn open_worker<'a>(
     e.assign_proc(pid, crate::txn::procs::ProcKind::BgWorker);
     let backend = Backend { e, workers, pid, relid };
     let msg = |err: Error| err.into_data().message;
-    let mut sess = e.connect(pid, &dbname, &e.bootstrap_superuser(), &sub.name).map_err(msg)?;
+    let mut sess = e.connect(pid, &dbname, &e.superuser_name(), &sub.name).map_err(msg)?;
     let owner = sess
         .state
         .db

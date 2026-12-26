@@ -5444,6 +5444,11 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                                     None => default_opclass(method, &k.ty),
                                 })
                             })
+                            // (One more, hash enum_ops, for a table left in the order before index key
+                            // format 5: pg_dump asks for it here, getPartitioningInfo, and then
+                            // loads the rows through the root. By their partitions' own bounds,
+                            // in the type's order, they would be refused.)
+                            .chain(cat.partition_old_order.contains(&t.oid).then(|| o(10070)))
                             .collect(),
                     ),
                     vector(

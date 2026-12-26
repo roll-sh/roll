@@ -3134,7 +3134,7 @@ impl Ddl<'_, '_> {
             .iter()
             .filter(|c| matches!(c.kind, ConstraintKind::Exclusion { .. }))
             .filter_map(|c| {
-                let ix = self.cat.indexes.get(&c.kind.index()?)?;
+                let ix = self.cat.indexes.get(&c.kind.index()?).filter(|ix| ix.valid)?;
                 let cols: Option<Vec<usize>> = ix
                     .columns
                     .iter()
@@ -3147,6 +3147,8 @@ impl Ddl<'_, '_> {
             })
             .collect();
         let temporal_pk = exclusions.iter().find(|(_, _, c)| c.period == Some('p'));
+        // (An INVALID index answers for nothing: transformFkeyCheckAttrs.)
+        let valid = |ix: Option<u32>| ix.and_then(|o| self.cat.index(o)).is_none_or(|ix| ix.valid);
         let ref_cols: Vec<usize> = if f.ref_cols.is_empty() {
             if let Some((_, cols, c)) = temporal_pk {
                 if c.deferrable {
@@ -3165,7 +3167,7 @@ impl Ddl<'_, '_> {
                 }
                 cols.clone().unwrap_or_default()
             } else {
-                parent.pkey.clone().ok_or_else(|| {
+                parent.pkey.clone().filter(|_| valid(parent.pkey_index)).ok_or_else(|| {
                     Error::new(
                         code::INVALID_FOREIGN_KEY,
                         format!(
@@ -3238,6 +3240,7 @@ impl Ddl<'_, '_> {
         } else {
             if let (Some(p), Some(pix)) = (&parent.pkey, parent.pkey_index)
                 && same_set(p)
+                && valid(Some(pix))
             {
                 matches.push((pix, deferrable_index(pix), false));
             }
@@ -3254,6 +3257,7 @@ impl Ddl<'_, '_> {
                     })
                     .collect();
                 if ix.unique
+                    && ix.valid
                     && ix.predicate.is_none()
                     && cols.len() == ix.columns.len()
                     && same_set(&cols)
