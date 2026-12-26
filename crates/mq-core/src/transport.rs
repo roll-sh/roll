@@ -18,6 +18,8 @@
 //! authenticates the client. Inside one VPC, Nitro instances already encrypt traffic between
 //! them, so TLS is optional and the secret is what keeps other workloads out.
 
+pub mod early;
+
 use anyhow::{Context, bail};
 use roll_crypto::hmac::{Hmac, Mac};
 use roll_crypto::sha2::Sha256;

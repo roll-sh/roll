@@ -2505,7 +2505,9 @@ One they may not delete stays, and roll apps says why.
   their personal value replaces the shared one. "As themselves" is their session, or a client
   they signed in themselves (a consented `rlo_…` connection, docs/permissions.md, "Principals":
   the CLI after `roll login`, an MCP client they connected on the consent screen), so `roll run`, `roll secrets export` and a reveal on their laptop read what the
-  dashboard shows them, and `roll secrets set KEY=v --personal` sets one. No other caller ever
+  dashboard shows them, and `roll secrets set KEY=v --personal` sets one. Taking one's own back in a change
+  (`{op: "delete", type: "personal"}`) needs `write`, as setting it does, not `delete`: nobody
+  else loses anything. No other caller ever
   sees a personal value: not another admin's session (every admin's session acts as the operator
   account, but each one's personal values are that person's own), not the deployment's operator
   token, a made token (`rlt_…`, whoever made it: those go to CI and services, and a deploy would

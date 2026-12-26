@@ -2888,6 +2888,12 @@ Owner admins read it at Bot → Audit and Settings → Bots → Audit.
 | Memory | the bot (`remember`, for its turn's repo); admins add (owner-wide too, in their session), edit and confirm (in their session only) and delete | `bot_memory` | every turn: the owner-wide entries, plus the subject's repo's entries; untrusted ones fenced |
 | Repo rules | the repo, on its default branch | `AGENTS.md`, `CLAUDE.md`, `.roll/bots/<handle>.md` at the default branch's head | every turn in that repo |
 
+The provider's own memory is off in every session of a bot (its turns, the threads they start, and
+those threads' agents and forks), reading and writing: Claude Code's auto memory
+(`CLAUDE_CODE_DISABLE_AUTO_MEMORY` in `--settings`), Codex's memories (`features.memories`) and
+Grok's (`GROK_MEMORY`). What a bot remembers goes through `remember`, under the rules below. A
+person's own agents keep theirs as they set it.
+
 Every memory entry shows its provenance:
 - the turn that wrote it (with a link to its session),
 - or the person who added or last edited it.

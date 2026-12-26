@@ -316,6 +316,10 @@ manifest names no SSTable of any other table and replays none of their frames. S
 a row of its parent's, not while it's made and not in its history. Views, indexes, change logs,
 traces and the audit log start empty too. A reset makes it the same way.
 
+A reset writes the parent's state over the branch's manifest in one swap, as a restore in place
+does: one that fails, or whose server stops, leaves the branch as it was. The manifests from before
+it are deleted afterwards.
+
 Its manifests say since when that's known (`structure`), and it goes back in time no further. One
 made before branches were made this way was a whole copy first; its history begins with the
 last state a server without the mark wrote, and nothing from before that can be restored or branched.

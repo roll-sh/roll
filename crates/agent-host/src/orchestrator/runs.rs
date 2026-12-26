@@ -596,6 +596,8 @@ impl Host {
         let resume = rt.private.native.get(p).cloned();
         // After a rollback, a conversation that keeps every turn goes on from the kept one.
         let resume_at = rt.private.heads.get(p).filter(|h| resume.as_ref() == Some(&h.thread)).map(|h| h.turn.clone());
+        // A roll bot's: its turns, the threads they start, and those threads' agents and forks.
+        let bots = rt.private.bot.is_some() || rt.private.bot_child.is_some() || rt.private.bot_turn.is_some();
         let mut cfg = SessionConfig {
             cwd: cwd.to_path_buf(),
             model: t.model.clone(),
@@ -618,7 +620,9 @@ impl Host {
             provider: None,
             // A roll bot's session, whatever its mode (a running one can be raised in place): the
             // web only through roll's tools, which lower its turn first.
-            no_web: rt.private.bot.is_some() || rt.private.bot_child.is_some() || rt.private.bot_turn.is_some(),
+            no_web: bots,
+            // What a bot remembers is roll's to keep (docs/code/bots.md §7.8).
+            no_memory: bots,
         };
         // A bot's turn: roll code's MCP server with the turn's token instead of this daemon's own
         // (both are `roll`; a bot delegates through roll code, docs/code/bots.md §6), and none of

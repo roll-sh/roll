@@ -185,7 +185,7 @@ fn invalid_token(access: &Access) -> Response {
 
 /// What an OAuth client gets once roll's policy (`oauth_clients`) leaves it out: its connection
 /// isn't revoked (the policy may allow it again), it just doesn't work.
-pub(crate) const CLIENT_NOT_ALLOWED: &str = "roll's policy doesn't let this client connect: an admin lists the clients that may (the access page's policy, OAuth clients)";
+pub(crate) const CLIENT_NOT_ALLOWED: &str = "roll's policy doesn't let this client connect: an admin lists the clients that may (Connections, Rules for your team, Apps that may connect)";
 
 /// 401 `client_changed`: a held connection's access token (docs/permissions.md, "When a client
 /// changes"), naming the fields that changed and the approval its person decides. An MCP client

@@ -26,7 +26,10 @@ pub async fn env() -> Env {
 }
 
 pub async fn env_with(f: impl FnOnce(&mut NosqlConfig)) -> Env {
-    let home = tempfile::tempdir().unwrap();
+    serve(tempfile::tempdir().unwrap(), nosql_storage::test_objects("control"), f).await
+}
+
+async fn serve(home: tempfile::TempDir, objects: nosql_storage::Objects, f: impl FnOnce(&mut NosqlConfig)) -> Env {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let cql = listener.local_addr().unwrap();
     let alt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -43,7 +46,7 @@ pub async fn env_with(f: impl FnOnce(&mut NosqlConfig)) -> Env {
     cfg.storage.maintenance_interval = Duration::from_millis(200);
     cfg.storage.manifest_interval = Duration::from_millis(500);
     f(&mut cfg);
-    let control = Control::new(cfg, nosql_storage::test_objects("control")).await.unwrap();
+    let control = Control::new(cfg, objects).await.unwrap();
     let dir: Arc<dyn nosql_server::Directory> = control.node.clone();
     tokio::spawn(nosql_server::net::serve(listener, dir.clone(), nosql_server::ListenOptions::default()));
     tokio::spawn(nosql_server::alternator::serve(alt_listener, dir, Default::default()));
@@ -55,6 +58,13 @@ pub async fn env_with(f: impl FnOnce(&mut NosqlConfig)) -> Env {
 }
 
 impl Env {
+    /// The server that comes after this one, on the same files and storage: it knows what's stored
+    /// there and nothing else.
+    pub async fn next_server(self) -> Env {
+        let objects = self.control.objects().clone();
+        serve(self.home, objects, |_| {}).await
+    }
+
     pub async fn call(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> (u16, Value) {
         let mut req = self.http.request(method, format!("{}{path}", self.api));
         if let Some(b) = body {

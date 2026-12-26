@@ -846,6 +846,8 @@ first, so they can't hide what runs, and anything that makes or changes credenti
   `POST /v1/storage/keys` does: an access key, a console password, an MFA device's seed, a SAML
   provider's metadata, a signing certificate or an SSH key. So does an action roll doesn't list
   (`roll-access/src/iam_actions.rs`).
+- A presigned storage link (`POST /v1/storage/buckets/{name}/presign`) is `reveal`, and one to
+  upload (`method: "PUT"`) needs `write` on the bucket too.
 - git pushes (`POST /git/{owner}/{repo}/git-receive-pack`): from the ref updates at the start
   of the body (read without buffering the pack). Each update is one action: moving the repo's
   default branch, directly or through `refs/land/<default>` (which lands onto it), is `deploy`;

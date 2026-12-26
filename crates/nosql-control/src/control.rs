@@ -11,12 +11,12 @@ use nosql_engine as eng;
 use nosql_server::{Catalog, Credential, DbSpec, Directory, Lease, Node, NodeConfig, ServerSettings};
 use nosql_storage::log::{Durability, to_its_end};
 use nosql_storage::store::{Store as Storage, StoreConfig};
-use nosql_storage::manifest::Login;
+use nosql_storage::manifest::{Login, TableId};
 use nosql_storage::{Objects, manifest};
 use nosql_types::Dialect;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -37,6 +37,11 @@ pub enum ControlError {
 }
 
 pub type Result<T> = std::result::Result<T, ControlError>;
+
+/// The tables a structure-only branch `d` of `p` starts with; none said: all of them.
+fn kept_tables(p: &NosqlDb, d: &NosqlDb) -> Result<Option<BTreeSet<TableId>>> {
+    Ok(if d.schema_only { Some(eng::system::structure_tables(dialect_of(&p.dialect)?)) } else { None })
+}
 
 /// A storage error about the requested point in time is the caller's (400).
 fn history_err(e: anyhow::Error) -> ControlError {
@@ -180,9 +185,6 @@ pub struct Control {
     pub(crate) running_imports: Mutex<HashSet<String>>,
     /// Databases a change left half done here ([`Control::closed_unless`]).
     closed: Closed,
-    /// What opened a branch before its reset, until one is through: a reset that failed leaves no
-    /// roles to read it from ([`Control::login_now`]).
-    logins: Mutex<HashMap<String, Login>>,
     seen: Mutex<HashMap<String, Seen>>,
     turns: [Arc<tokio::sync::Mutex<()>>; 64],
     /// The single-mode database's id.
@@ -405,7 +407,6 @@ impl Control {
             sizes: Mutex::default(),
             running_imports: Mutex::default(),
             closed,
-            logins: Mutex::default(),
             seen: Mutex::default(),
             turns: std::array::from_fn(|_| Default::default()),
             single_id,
@@ -912,8 +913,7 @@ impl Control {
     /// and grants, with every other table empty from the start. It opens with `login`, when there
     /// is one, whatever `p`'s roles say.
     async fn branch_storage(&self, p: &NosqlDb, d: &NosqlDb, at: Option<i64>, login: Option<Login>) -> Result<()> {
-        let keep = if d.schema_only { Some(eng::system::structure_tables(dialect_of(&p.dialect)?)) } else { None };
-        self.storage.branch_with(&p.id, &d.id, at.map(|t| t * 1000), keep.as_ref(), login).await.map_err(history_err)
+        self.storage.branch_with(&p.id, &d.id, at.map(|t| t * 1000), kept_tables(p, d)?.as_ref(), login).await.map_err(history_err)
     }
 
     /// Does what leaves database `id` with nothing, or with what isn't to be seen, if it ends
@@ -922,10 +922,7 @@ impl Control {
         let done = change.await;
         let mut closed = self.closed.lock().unwrap_or_else(|e| e.into_inner());
         match &done {
-            Ok(()) => {
-                self.kept_logins().remove(id);
-                closed.remove(id)
-            }
+            Ok(()) => closed.remove(id),
             Err(e) => {
                 tracing::error!(db = id, error = %e, "nosql database closed: {why}");
                 closed.insert(id.to_string(), why.to_string())
@@ -936,7 +933,8 @@ impl Control {
 
     /// Re-branch from the parent's latest state, or its state at `at`, keeping the id,
     /// endpoint and credentials (the stable preview endpoint). The branch's own changes are
-    /// discarded.
+    /// discarded, in the same write that puts the parent's state in their place: one that fails, or
+    /// whose server stops, leaves the branch as it was.
     pub async fn reset(self: &Arc<Self>, id: &str, at: Option<i64>) -> Result<NosqlDb> {
         let turn = self.turn(id).await;
         let mut d = self.get(id)?;
@@ -947,7 +945,7 @@ impl Control {
         }
         self.ensure_stored(&p).await?;
         if let Some(t) = at {
-            // Fail before discarding the branch's state.
+            // Fail before disconnecting anybody.
             let current = manifest::read_manifest(self.objects(), &p.id).await?.ok_or_else(|| anyhow::anyhow!("{} has no manifest", p.id))?;
             if manifest::manifest_at(self.objects(), &p.id, &current, t * 1000).await?.is_none() {
                 return Err(ControlError::Invalid(format!("{}: the requested point is older than the retained history", p.name)));
@@ -960,14 +958,14 @@ impl Control {
         to_its_end(format!("resetting nosql database {}", d.id), async move {
             // Until it's ready: whoever waits gets it as it was asked for.
             let (_turn, _held) = (turn, held);
-            c.closed_unless(&d.id, "its last reset didn't finish: reset it again, or delete it", async {
-                c.kept_logins().insert(d.id.clone(), login.clone());
-                c.storage.delete_database(&d.id).await?;
-                c.branch_storage(&p, &d, at, Some(login)).await
-            })
-            .await?;
+            c.storage.rebranch(&p.id, &d.id, at.map(|t| t * 1000), kept_tables(&p, &d)?.as_ref(), Some(login)).await.map_err(history_err)?;
+            // A deletion that didn't finish had closed it.
+            c.closed.lock().unwrap_or_else(|e| e.into_inner()).remove(&d.id);
             d.parent_at = Some(at.unwrap_or_else(now));
-            c.store.update_db(&d)?;
+            // The branch is reset: an error would say its own rows are still there.
+            if let Err(e) = c.store.update_db(&d) {
+                tracing::warn!(db = d.id, error = %format!("{e:#}"), "a nosql branch was reset, but not the time it's from");
+            }
             Ok(d)
         })
         .await
@@ -1000,9 +998,6 @@ impl Control {
     /// What `d`'s superuser signs in with now, also when it was changed with `ALTER ROLE`. For a
     /// database that doesn't open any more it's the password roll shows: going back may mend it.
     async fn login_now(&self, d: &NosqlDb) -> Result<Login> {
-        if let Some(l) = self.kept_logins().get(&d.id) {
-            return Ok(l.clone());
-        }
         let stored = match self.lease(d).await {
             Ok(l) => eng::auth::salted_hash(l.db(), &d.superuser).await.map_err(engine_err)?,
             Err(e @ ControlError::Conflict(_)) => return Err(e),
@@ -1021,10 +1016,6 @@ impl Control {
         Ok(Login { role: d.superuser.clone(), hash })
     }
 
-    fn kept_logins(&self) -> std::sync::MutexGuard<'_, HashMap<String, Login>> {
-        self.logins.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     async fn apply_password(&self, d: &NosqlDb) -> Result<()> {
         let lease = self.lease(d).await?;
         if !eng::auth::set_password(lease.db(), &d.superuser, &d.password).await.map_err(engine_err)? {
@@ -1040,7 +1031,6 @@ impl Control {
         let mut d = self.get(id)?;
         d.password = new_password();
         self.store.update_db(&d)?;
-        self.kept_logins().remove(&d.id);
         // An internal write: read-only databases take it too.
         self.apply_password(&d).await?;
         Ok(d)

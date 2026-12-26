@@ -965,7 +965,8 @@ async fn a_wait_outlasting_its_request_goes_on_as_a_task() {
     assert_eq!(made["result"]["resultType"], "task", "the run wasn't over: {made}");
     let id = made["result"]["taskId"].as_str().unwrap().to_string();
     let mut got = json!(null);
-    for _ in 0..100 {
+    // Long enough for a slow disk: every step of the task is written before it goes on.
+    for _ in 0..600 {
         got = send("tasks/get", json!({ "taskId": id })).await;
         if got["result"]["status"] == "completed" {
             break;

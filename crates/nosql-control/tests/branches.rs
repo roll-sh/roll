@@ -110,6 +110,48 @@ async fn a_client_waiting_during_a_change_gets_the_new_state() {
     }
 }
 
+/// A reset that fails leaves the branch as it was, also to a server that knows only what's stored, as
+/// after one that stopped in the middle of it. The next one is through, and leaves no way back.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_reset_that_fails_leaves_the_branch_as_it_was() {
+    use std::os::unix::fs::PermissionsExt;
+    for structure in [false, true] {
+        let e = env().await;
+        let (db, c) = parent(&e, "prod", "scylla").await;
+        let Some(root) = e.control.objects().description.strip_prefix("file://").map(std::path::PathBuf::from) else { return }; // It takes files' rights away.
+        let br = e.post(&format!("/v1/nosql/databases/{}/branches", id(&db)), json!({"name": "pr", "schema_only": structure})).await;
+        let br = e.post(&format!("/v1/nosql/databases/{}/password", id(&br)), json!({})).await;
+        exec(&e.connect(&br).await, "INSERT INTO app.t (k, v) VALUES (3, 'own')").await;
+        e.post(&format!("/v1/nosql/databases/{}/unload", id(&db)), json!({})).await;
+        drop(c);
+        // Keeps the reset from noticing before it has begun.
+        let c = e.connect(&db).await;
+        let manifest = root.join("nosql/db").join(id(&db)).join("manifest.json");
+        let mode = |m: u32| std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o000);
+        if std::fs::read(&manifest).is_ok() {
+            return; // Root reads everything.
+        }
+        let failed = e.control.reset(&id(&br), None).await;
+        mode(0o644);
+        assert!(failed.is_err());
+        drop(c);
+
+        let e = e.next_server().await;
+        let parents = if structure { vec![] } else { vec!["parent-1", "parent-2"] };
+        let was = [vec!["own"], parents.clone()].concat();
+        let c = e.try_connect(&br).await.expect("its own password doesn't open it any more");
+        assert_eq!(texts(&c, "SELECT v FROM app.t").await, was, "structure only: {structure}");
+        drop(c);
+
+        e.control.reset(&id(&br), None).await.unwrap();
+        let states = e.control.objects().list(&format!("nosql/db/{}/manifests/", id(&br))).await.unwrap();
+        assert_eq!(states.len(), 1, "{states:?}");
+        assert_eq!(texts(&e.connect(&br).await, "SELECT v FROM app.t").await, parents, "structure only: {structure}");
+    }
+}
+
 /// A change that fails leaves what was there, or a database nobody can open until it's done again:
 /// never an empty one, one with its parent's password, or files no database owns.
 #[cfg(unix)]
@@ -131,29 +173,9 @@ async fn a_change_that_fails_opens_nothing_that_wasnt_asked_for() {
     assert!(a.is_ok() != b.is_ok(), "{a:?} {b:?}");
     assert_eq!(kept(), 2);
 
-    // A reset that can't read the parent.
-    let br = e.post(&branches, json!({"name": "pr"})).await;
-    let br = e.post(&format!("/v1/nosql/databases/{}/password", id(&br)), json!({})).await;
-    e.post(&format!("/v1/nosql/databases/{of}/unload"), json!({})).await;
-    drop(c);
-    // Keeps the reset from noticing before it has begun.
-    let c = e.connect(&db).await;
-    mode(&dir(&of).join("manifest.json"), 0o000);
-    if std::fs::read(dir(&of).join("manifest.json")).is_ok() {
-        return; // Root reads everything.
-    }
-    let failed = e.control.reset(&id(&br), None).await;
-    mode(&dir(&of).join("manifest.json"), 0o644);
-    assert!(failed.is_err());
-    let refused = e.try_connect(&br).await.expect_err("a branch without its data opened").to_string();
-    assert!(refused.contains("reset it again"), "{refused}");
-    assert_eq!(e.get(&format!("/v1/nosql/databases/{}", id(&br))).await["state"], "closed");
-    e.control.reset(&id(&br), None).await.unwrap();
-    assert_eq!(e.get(&format!("/v1/nosql/databases/{}", id(&br))).await["closed"], Value::Null);
-    assert_eq!(texts(&e.connect(&br).await, "SELECT v FROM app.t").await, ["parent-1", "parent-2"]);
-    drop(c);
-
     // A deletion that can't delete an archive.
+    let br = e.post(&branches, json!({"name": "pr"})).await;
+    drop(c);
     tokio::time::sleep(Duration::from_millis(2100)).await;
     let archive = e.control.restore(&id(&br), nosql_control::control::now() - 1).await.unwrap();
     mode(&dir(&archive), 0o555);
@@ -497,8 +519,9 @@ async fn made_the_old_way(e: &Env, parent: &str) -> (Value, i64) {
     (br, between)
 }
 
-/// A reset deletes the branch's states one by one before it makes the new one. Wherever the server
-/// stops, what's left of them is no way back to the parent's rows, and another reset makes it whole.
+/// Servers before the reset in one write deleted the branch's states one by one, and then made the new
+/// one. Wherever one stopped, what's left is no way back to the parent's rows, and another reset makes
+/// it whole.
 #[tokio::test]
 async fn a_reset_whose_server_died_leaves_no_way_back_to_the_parents_rows() {
     let e = env().await;
@@ -666,8 +689,8 @@ async fn a_branch_from_earlier_opens_with_the_password_of_now() {
     }
 }
 
-/// A reset that failed leaves nothing to read the password from. The next one still gives the branch
-/// what opened it before, not an older one that roll shows; or the new one, if somebody made one since.
+/// After a reset that failed, the next one gives the branch what opened it before, not an older one
+/// that roll shows; or the new one, if somebody made one since.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_reset_after_one_that_failed_brings_no_old_password_back() {
@@ -707,13 +730,11 @@ async fn a_reset_after_one_that_failed_brings_no_old_password_back() {
         opens_only_with(&e, &br, "my-own", &[&shown, parents], "reset again after one that failed").await;
 
         assert!(fails().await);
-        // It can't be stored in a branch that's closed, but it's the one roll shows from then on. Asked
-        // for by the branch's name, it's the same branch.
-        let _ = e.call(Method::POST, "/v1/nosql/databases/pr/password", Some(json!({}))).await;
-        let newer = e.get(&path).await["credentials"]["password"].as_str().unwrap().to_string();
+        // Asked for by the branch's name, it's the same branch.
+        let newer = new_password(&e, "/v1/nosql/databases/pr").await;
         assert_ne!(newer, shown);
         e.control.reset(&id(&br), None).await.unwrap();
-        opens_only_with(&e, &br, &newer, &["my-own", &shown, parents], "a new password while it was closed").await;
+        opens_only_with(&e, &br, &newer, &["my-own", &shown, parents], "a new password after one that failed").await;
     }
 }
 

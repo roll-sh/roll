@@ -1658,6 +1658,16 @@ fn presigns_a_read(b: &Value) -> bool {
     !b["method"].as_str().is_some_and(|m| m.eq_ignore_ascii_case("PUT"))
 }
 
+/// A presigned link does what its method does, for whoever holds it: a GET (the default) takes the
+/// `reveal` every link takes, anything else `write` beside it ([`Row::needs_too`]).
+fn presign_also(b: &Value) -> Vec<Action> {
+    let reads = b.as_object().is_some_and(|b| match b.get("method") {
+        None | Some(Value::Null) => true,
+        Some(m) => m.as_str().is_some_and(|m| m.eq_ignore_ascii_case("GET")),
+    });
+    if reads { Vec::new() } else { vec![Action::Write] }
+}
+
 /// A bucket rule preset (`s3_server::app::preset_policy`) that lets people outside the grant read
 /// its objects: `public-read` (anyone), `authenticated-read` (anyone signed in to the app, which
 /// anyone may be) ([`Row::publishes`]). Only `preset` is read.
@@ -2288,7 +2298,7 @@ static ROWS: &[Row] = &[
     // A presigned GET lets whoever holds the link read the object, outside roll; a presigned PUT
     // is a write to the bucket (public or not, as an upload's). An object's URL is always a GET
     // (presigned on a private bucket), so it's held the same way, whenever a tool calls it.
-    row("POST", "/v1/storage/buckets/{name}/presign", "storage", REVEAL, one(&["name"], "bucket")).lands(Lands::BucketOr(PRESIGNED_GET, presigns_a_read)),
+    row("POST", "/v1/storage/buckets/{name}/presign", "storage", REVEAL, one(&["name"], "bucket")).lands(Lands::BucketOr(PRESIGNED_GET, presigns_a_read)).needs_too(presign_also),
     row("POST", "/v1/storage/buckets/{name}/url", "storage", REVEAL, one(&["name"], "bucket")).lands(Lands::BucketOr(PRESIGNED_GET, presigns_a_read)),
     row("POST", "/v1/storage/buckets/{name}/trash/restore", "storage", W, one(&["name"], "bucket")).lands(Lands::Bucket),
     // A preset that lets others read (anyone, or any of the app's signed-in users) makes the

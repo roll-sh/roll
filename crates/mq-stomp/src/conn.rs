@@ -182,6 +182,19 @@ pub async fn serve_connection<S: Stream>(
     tls: bool,
     config: Arc<Config>,
 ) -> anyhow::Result<()> {
+    run(broker, stream, peer, local, tls, config, || {}).await
+}
+
+/// [`serve_connection`], calling `signed_in` once the connection's user is known.
+pub(crate) async fn run<S: Stream>(
+    broker: Arc<Broker>,
+    stream: S,
+    peer: SocketAddr,
+    local: SocketAddr,
+    tls: bool,
+    config: Arc<Config>,
+    signed_in: impl FnOnce(),
+) -> anyhow::Result<()> {
     let (mut rd, mut wr) = tokio::io::split(stream);
     if broker.draining.load(Ordering::Relaxed) {
         wr.shutdown().await.ok();
@@ -220,6 +233,7 @@ pub async fn serve_connection<S: Stream>(
             return Ok(());
         }
     };
+    signed_in();
     let session = dest::guid("session");
     if explicit {
         let hb = format!("{},{}", auth.send_ms, auth.recv_ms);

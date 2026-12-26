@@ -1679,7 +1679,7 @@ impl Access {
         })
         .await
         .map_err(|e| Error::Internal(e.to_string()))??;
-        let link = format!("Agent activity: {}/dashboard/access", self.web_url());
+        let link = format!("Agent activity: {}/dashboard/access/audit", self.web_url());
         for (tool, subject, line) in &due {
             self.tell_admins(&format!("activity_alert:{tool}"), subject.clone(), format!("{line}\n\n{link}"));
             if let Some((chat, (install, channel))) = self.chat.get().cloned().zip(self.chat_target())
