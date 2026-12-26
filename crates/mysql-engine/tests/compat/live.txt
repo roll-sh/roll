@@ -1,4 +1,4 @@
-2026-12-26, engine 93d85913c4, server's example `serve` with RUST_MIN_STACK=256M (2 MiB overflows, and the process aborts)
+2026-12-26, engine 93d85913c4, on the example `serve` with RUST_MIN_STACK=256M (with 2 MiB a deep query aborts the process)
 
 TypeORM                 works
 knex, Sequelize         works

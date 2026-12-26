@@ -3,7 +3,8 @@
 #   run.sh HOST PORT [record] [node|python|go|java ...]      as root (ROLL_ROOT_PASSWORD) it makes a database for each.
 #   Roll mysql: the example `serve` with the users of ../apps/run.sh users.
 # Downloads the drivers (npm, PyPI, Go's proxy, Maven Central) into ~/.cache/roll-mysql-drivers; needs node, python3, go and java (17+).
-cd "$(dirname "$0")" || exit 1; HERE=$PWD H=$1 P=$2; shift 2; [ "$1" = record ] && { RECORD=1; shift; }
+cd "$(dirname "$0")" || exit 1; HERE=$PWD H=$1 P=$2; shift 2; RECORD=; [ "$1" = record ] && { RECORD=1; shift; }
+[ "$RECORD" ] && [ "$ROLL_ROOT_PASSWORD" ] && { echo "what is expected comes from the real MySQL only"; exit 2; }
 W=${ROLL_DRIVERS_DIR:-$HOME/.cache/roll-mysql-drivers}; mkdir -p "$W/node" "$W/go" "$W/java" "$W/out"; wrong=0
 node_() { cd "$W/node" && { grep -qs '"version": "3.27.0"' node_modules/mysql2/package.json || { npm init -y; npm i --no-fund --no-audit mysql2@3.27.0; } >/dev/null 2>&1; cp "$HERE/node.mjs" . && node node.mjs "$H" "$P" "$D"; }; }
 python_() { cd "$W" && { PYTHONHASHSEED=0 py/bin/python "$HERE/python.py" "$H" "$P" "$D"; }; }
