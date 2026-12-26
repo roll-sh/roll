@@ -349,7 +349,7 @@ async fn run(seed: u64) -> Vec<&'static str> {
     let options = StoreOptions {
         // Everything as on a node, but a few hundred times smaller.
         // Every other seed reads each block from storage each time.
-        cache_bytes: if seed % 2 == 0 { 0 } else { 60 << 10 },
+        cache_bytes: if seed.is_multiple_of(2) { 0 } else { 60 << 10 },
         memtable_bytes: 8 << 10,
         merges: 1,
         tx_memory: 5 << 10,
