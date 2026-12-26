@@ -545,7 +545,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             let outer_instr = explain.as_ref().map(|(_, i)| ctx.instr.replace(i.clone()));
             let mut ran = None;
             let mut snap = None;
-            let mut run = || {
+            let run = || {
                 ctx.sess.framed(frame.clone(), |_| {
                     let _frame = crate::stack::FnFrame::enter(pg_frame)?;
                     // (Planned per call: a custom plan, or the generic one bound here.)
@@ -600,7 +600,9 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                     node
                 })
             };
-            let opened = run();
+            // (Planned in it too: a plan made for the call numbers its sub-selects by itself.)
+            let mut kept = None;
+            let opened = ctx.in_run(&mut kept, run);
             if let Some(outer) = outer_instr {
                 *ctx.instr.borrow_mut() = outer;
             }
@@ -631,6 +633,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                 input,
                 frame: frame.clone(),
                 snap,
+                run: kept,
                 pg_frame,
                 explain,
                 definer: *definer,
@@ -1172,6 +1175,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             seen: HashMap::default(),
             working: Vec::new(),
             produced: None,
+            gates: Default::default(),
             acct: ctx.instr.borrow().clone().map(|instr| {
                 let allowed = super::workmem::work_mem(ctx);
                 Box::new(RecursiveAcct {
@@ -11686,6 +11690,8 @@ struct RecursiveNode {
     /// The current iteration's recursive term, read a row at a time (so a LIMIT above stops
     /// even an iteration that never ends).
     produced: Option<BoxNode>,
+    /// What conditions of the recursive term that no row changes answered in this iteration.
+    gates: super::Gates,
     /// Under EXPLAIN ANALYZE: its two tuplestores as PostgreSQL's would hold them.
     acct: Option<Box<RecursiveAcct>>,
 }
@@ -11772,7 +11778,7 @@ impl Node for RecursiveNode {
                 continue;
             }
             if let Some(p) = self.produced.as_mut() {
-                match p.next(ctx)? {
+                match ctx.with_gates(&mut self.gates, || p.next(ctx))? {
                     Some(r) => match self.keep(r, ctx) {
                         Some(r) => return Ok(Some(r)),
                         None => continue,
@@ -11807,7 +11813,8 @@ impl Node for RecursiveNode {
             ctx.work
                 .borrow_mut()
                 .insert(self.id, Rc::new(std::mem::take(&mut self.working)));
-            self.produced = Some(open(&self.recursive, ctx)?);
+            self.gates.clear();
+            self.produced = Some(ctx.with_gates(&mut self.gates, || open(&self.recursive, ctx))?);
         }
     }
 }
@@ -11818,6 +11825,8 @@ struct ContextNode {
     frame: crate::error::Frame,
     /// The snapshot of a volatile function's statement.
     snap: Option<Rc<crate::txn::Snap>>,
+    /// What the call's statement keeps, no other call's nor the calling statement's.
+    run: Option<Box<super::Run>>,
     /// Postgres's stack its call holds while it runs (`sql_fn_frame`).
     pg_frame: usize,
     /// auto_explain's nested statement, logged when its rows are done.
@@ -11892,10 +11901,11 @@ impl ContextNode {
         };
         // The rows a SQL function's statement writes aren't the calling statement's.
         let processed = ctx.processed.get();
-        let r = match &self.snap {
+        let snap = &self.snap;
+        let r = ctx.in_run(&mut self.run, || match snap {
             Some(s) => ctx.with_snapshot(s.clone(), run),
             None => run(),
-        };
+        });
         ctx.processed.set(processed);
         if matches!(r, Ok(None))
             && let Some(e) = self.explain.take()

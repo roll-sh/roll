@@ -714,6 +714,8 @@ pub struct ExecCtx<'a> {
     /// Initplans reading the enclosing queries' rows: the rows of each with the outer rows
     /// they were made for (`outer`'s, kept alive so they are told apart by address).
     enclosing_cache: RefCell<HashMap<usize, (Vec<Rc<Row>>, Rc<Vec<Row>>)>>,
+    /// Likewise the calls in conditions that no row changes (`FnShow::gates`).
+    gate_cache: RefCell<Gates>,
     /// What correlated SubPlans keep between their runs in the statement (`Subplans`),
     /// made by the first one: a statement without one sets one pointer, not two maps.
     subplans: SubplansBox,
@@ -1126,11 +1128,34 @@ impl Node for InstrNode {
 /// few rows at a time: CTE and work tables, cached subquery results, ephemeral relations.
 #[derive(Default)]
 pub struct Kept {
-    subq_cache: HashMap<usize, Rc<Vec<Row>>>,
-    ctes: HashMap<usize, Rc<RefCell<nodes::CteState>>>,
-    work: HashMap<usize, Rc<Vec<Row>>>,
+    run: Run,
     enrs: Vec<Rc<Enr>>,
     pub closed_asked: Vec<u32>,
+}
+
+/// `ExecCtx::gate_cache`.
+pub type Gates = HashMap<usize, (Vec<Rc<Row>>, Rc<Vec<Row>>)>;
+
+/// What one run of a query keeps in its context, by what its plan names it: the answers of its sub-selects, the sets
+/// made of them, its WITH queries, the calls its scans bound, the rows it moved. A SQL function's statement runs in
+/// the context of the one that calls it, but is a run of its own, each call another (fmgr_sql's, ExecutorStart to
+/// ExecutorEnd): it has these to itself (`ExecCtx::in_run`).
+#[derive(Default)]
+pub struct Run {
+    subq_cache: HashMap<usize, Rc<Vec<Row>>>,
+    bound_calls: HashMap<usize, (Vec<Value>, Rc<Vec<Row>>)>,
+    enclosing_cache: HashMap<usize, (Vec<Rc<Row>>, Rc<Vec<Row>>)>,
+    gate_cache: Gates,
+    subplans: SubplansBox,
+    ctes: HashMap<usize, Rc<RefCell<nodes::CteState>>>,
+    cte_plans: HashMap<usize, Rc<crate::sql::explain::CtePlan>>,
+    work: HashMap<usize, Rc<Vec<Row>>>,
+    exists_hash: HashMap<usize, Option<Rc<ExistsHash>>>,
+    any_hash: HashMap<usize, Option<Rc<AnyHash>>>,
+    scalar_hash: HashMap<usize, Option<Rc<ScalarHash>>>,
+    moved: std::collections::HashSet<Vec<u8>>,
+    sys_rescans: HashMap<u32, Rc<nodes::SysRescan>>,
+    sys_rel_scans: HashMap<u32, u32>,
 }
 
 /// What correlated SubPlans keep between their runs in a statement (`ExecCtx::subplans`).
@@ -1147,6 +1172,7 @@ struct Subplans {
 
 /// `ExecCtx::subplans`: its drop is one test of the pointer, inlined, the box's own out of
 /// line (an `Option<Box<_>>` field's drop glue is a call every statement makes).
+#[derive(Default)]
 struct SubplansBox(RefCell<Option<std::mem::ManuallyDrop<Box<Subplans>>>>);
 
 impl Drop for SubplansBox {
@@ -1390,6 +1416,7 @@ impl<'a> ExecCtx<'a> {
             kept_level: Default::default(),
             est_defer: Default::default(),
             enclosing_cache: RefCell::new(HashMap::default()),
+            gate_cache: RefCell::default(),
             subplans: SubplansBox(RefCell::new(None)),
             ctes: RefCell::new(HashMap::default()),
             cte_plans: RefCell::default(),
@@ -1512,22 +1539,79 @@ impl<'a> ExecCtx<'a> {
         &self.fmt
     }
 
+    /// `f`, a part of the run of a query that isn't this context's own but keeps `run` (see `Run`): the context has that
+    /// while `f` runs, and its own again after it, however it ends. (`run` is made when there is something to keep:
+    /// most calls of a function neither keep anything nor come from a statement that did.)
+    pub fn in_run<T>(&self, run: &mut Option<Box<Run>>, f: impl FnOnce() -> T) -> T {
+        struct Back<'c, 'a>(&'c ExecCtx<'a>, &'c mut Option<Box<Run>>);
+        impl Drop for Back<'_, '_> {
+            fn drop(&mut self) {
+                if self.1.is_some() || !self.0.keeps_nothing() {
+                    self.0.swap_run(self.1.get_or_insert_default());
+                }
+            }
+        }
+        if run.is_some() || !self.keeps_nothing() {
+            self.swap_run(run.get_or_insert_default());
+        }
+        let _back = Back(self, run);
+        f()
+    }
+
+    /// Whether nothing of what a `Run` has is kept.
+    fn keeps_nothing(&self) -> bool {
+        self.subq_cache.borrow().is_empty()
+            && self.bound_calls.borrow().is_empty()
+            && self.enclosing_cache.borrow().is_empty()
+            && self.gate_cache.borrow().is_empty()
+            && self.subplans.0.borrow().is_none()
+            && self.ctes.borrow().is_empty()
+            && self.cte_plans.borrow().is_empty()
+            && self.work.borrow().is_empty()
+            && self.exists_hash.borrow().is_empty()
+            && self.any_hash.borrow().is_empty()
+            && self.scalar_hash.borrow().is_empty()
+            && self.moved.borrow().is_empty()
+            && self.sys_rescans.borrow().is_empty()
+            && self.sys_rel_scans.borrow().is_empty()
+    }
+
+    /// `f`, run with the answers `gates` of the conditions no row changes: a recursive term asks its own again in each
+    /// round (a Result's One-Time Filter, at each rescan).
+    pub fn with_gates<T>(&self, gates: &mut Gates, f: impl FnOnce() -> T) -> T {
+        std::mem::swap(&mut *self.gate_cache.borrow_mut(), gates);
+        let r = f();
+        std::mem::swap(&mut *self.gate_cache.borrow_mut(), gates);
+        r
+    }
+
+    fn swap_run(&self, run: &mut Run) {
+        std::mem::swap(&mut *self.subq_cache.borrow_mut(), &mut run.subq_cache);
+        std::mem::swap(&mut *self.bound_calls.borrow_mut(), &mut run.bound_calls);
+        std::mem::swap(&mut *self.enclosing_cache.borrow_mut(), &mut run.enclosing_cache);
+        std::mem::swap(&mut *self.gate_cache.borrow_mut(), &mut run.gate_cache);
+        std::mem::swap(&mut *self.subplans.0.borrow_mut(), run.subplans.0.get_mut());
+        std::mem::swap(&mut *self.ctes.borrow_mut(), &mut run.ctes);
+        std::mem::swap(&mut *self.cte_plans.borrow_mut(), &mut run.cte_plans);
+        std::mem::swap(&mut *self.work.borrow_mut(), &mut run.work);
+        std::mem::swap(&mut *self.exists_hash.borrow_mut(), &mut run.exists_hash);
+        std::mem::swap(&mut *self.any_hash.borrow_mut(), &mut run.any_hash);
+        std::mem::swap(&mut *self.scalar_hash.borrow_mut(), &mut run.scalar_hash);
+        std::mem::swap(&mut *self.moved.borrow_mut(), &mut run.moved);
+        std::mem::swap(&mut *self.sys_rescans.borrow_mut(), &mut run.sys_rescans);
+        std::mem::swap(&mut *self.sys_rel_scans.borrow_mut(), &mut run.sys_rel_scans);
+    }
+
     /// Take what a running plan keeps in this context (see `Kept`).
     pub fn keep(&self) -> Kept {
-        Kept {
-            subq_cache: std::mem::take(&mut *self.subq_cache.borrow_mut()),
-            ctes: std::mem::take(&mut *self.ctes.borrow_mut()),
-            work: std::mem::take(&mut *self.work.borrow_mut()),
-            enrs: self.enrs.borrow().clone(),
-            closed_asked: self.closed_asked.borrow().clone(),
-        }
+        let mut run = Run::default();
+        self.swap_run(&mut run);
+        Kept { run, enrs: self.enrs.borrow().clone(), closed_asked: self.closed_asked.borrow().clone() }
     }
 
     /// Give a running plan back what it kept (see `Kept`).
-    pub fn restore(&self, k: Kept) {
-        *self.subq_cache.borrow_mut() = k.subq_cache;
-        *self.ctes.borrow_mut() = k.ctes;
-        *self.work.borrow_mut() = k.work;
+    pub fn restore(&self, mut k: Kept) {
+        self.swap_run(&mut k.run);
         *self.enrs.borrow_mut() = k.enrs;
         *self.closed_asked.borrow_mut() = k.closed_asked;
     }
@@ -1558,6 +1642,7 @@ impl<'a> ExecCtx<'a> {
             kept_level: Default::default(),
             est_defer: Default::default(),
             enclosing_cache: RefCell::new(HashMap::default()),
+            gate_cache: RefCell::default(),
             subplans: SubplansBox(RefCell::new(None)),
             ctes: RefCell::new(HashMap::default()),
             cte_plans: RefCell::default(),
@@ -2005,14 +2090,15 @@ impl<'a> ExecCtx<'a> {
                 let outer = self.outer.borrow();
                 frames.len() == outer.len() && frames.iter().zip(outer.iter()).all(|(a, b)| Rc::ptr_eq(a, b))
             };
-            if let Some((frames, rows)) = self.enclosing_cache.borrow().get(&s.id)
+            let cache = if gates { &self.gate_cache } else { &self.enclosing_cache };
+            if let Some((frames, rows)) = cache.borrow().get(&s.id)
                 && same(frames)
             {
                 return Ok(rows.clone());
             }
             let rows = Rc::new(self.run_with_params(s, row, limit)?);
             let frames = self.outer.borrow().clone();
-            self.enclosing_cache.borrow_mut().insert(s.id, (frames, rows.clone()));
+            cache.borrow_mut().insert(s.id, (frames, rows.clone()));
             return Ok(rows);
         }
         if s.params.is_empty() {

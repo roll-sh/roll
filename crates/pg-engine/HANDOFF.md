@@ -42279,6 +42279,23 @@ Open: a SQL function's DELETE on a relation with a DO ALSO rule is refused ("DO 
   function declared IMMUTABLE that isn't is folded again for each planning.
 Golden a365_calls.
 
+## Each call of a SQL function is a run of its own (agent 365, cand/a365-45, 2026-12-27)
+
+**The same number given out again, an account taken below zero.** The statement of a SQL function that isn't inlined (`Plan::Context`) runs in the context of the statement that calls it, and that keeps things by what the
+plan names them: a sub-select's answer above all. A VOLATILE function called for several rows of one statement had, from its second call on, the answers of the first: `INSERT INTO no SELECT coalesce((SELECT max(a) FROM no), 0) + 1
+RETURNING a` gave 1, 1, 1. PL/pgSQL functions, CALL and triggers run in contexts of their own and were right.
+
+- `exec::Run` is what one run keeps: sub-selects' answers (`subq_cache`, `enclosing_cache`), the sets made for IN, EXISTS and scalar sub-selects, SubPlans' trees and memo, WITH queries and work tables, the calls a scan
+  bound, the rows moved to another partition, catalogs read for rescans. `ExecCtx::in_run` gives the context another one for as long as a part of that run goes on, and its own back however it ends (an error, a recursive call).
+- `ContextNode` has one for each call, from its planning to its last row. A plan made for a call numbers its sub-selects by itself: they could be the calling statement's numbers too.
+- **A new thing kept in ExecCtx by a plan's id or address belongs in `Run`**, unless it is right for every run of the statement (estimates).
+- **A condition no row changes** (`FnShow::gates`, a365-43) is asked once a run: kept in `gate_cache`, of `Run`, and a recursive term has its own in each round (`with_gates`), as a setting may change between. A cursor is
+  one run for all its FETCHes (`Kept`).
+- Open, older (reviews of a365-43): equal USING checks of a FOR ALL policy are asked twice of a new row, 18.6 asks equal ones once; MERGE asks the SELECT policy again of the row it matched; `a.id IN (SELECT .. WHERE f(o.id))`
+  over the rows of a query around runs the inner query for each `a` (9 s for 18.6's 3 ms with 2,000 rows).
+- A STABLE function's sub-selects are run for each call as well, as in 18.6: a call costs what they cost.
+Golden a365_runs (each function twice: the first use of a session alone looks right).
+
 ## Definitions that come back to themselves (agent 365, cand/a365-41, 2026-12-26)
 
 - **Anybody who may create a view could end the server**: `CREATE OR REPLACE VIEW v AS SELECT k FROM v; UPDATE v SET k = 1` (INSERT, DELETE and MERGE too, two views over each other) ran down
