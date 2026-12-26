@@ -1,0 +1,233 @@
+//! `/v1/mysql` (docs/mysql/http-api.md), beside what [`tenant_control::api::routes`] serves.
+
+use crate::sql::{Answer, Params as SqlParams, Query, QueryBody, Rows, Statement, Value as Sql};
+use crate::users::{Access, MAX_USERS, NewUser, User};
+use crate::{Address, Mysql, SCHEMA, USER};
+use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::Arc;
+use tenant_control::api::{Body, Params, on_owner, routes, view, with};
+use tenant_control::sql::MAX_STATEMENTS;
+use tenant_control::{Database, Error, HISTORY_DAYS, MAX_HISTORY_DAYS, PRICING, RECOVER_DAYS, Result, Settings};
+
+/// A query's body: its statements and their values.
+const MAX_QUERY_BYTES: usize = 8 << 20;
+/// A schema's tables.
+const MAX_TABLES: usize = 1000;
+
+type Me = State<Arc<Mysql>>;
+
+pub fn router(s: Arc<Mysql>) -> Router {
+    let one = "/v1/mysql/databases/{id}";
+    // These act on the database where it is open, so they run on its owner.
+    let owned = Router::new()
+        .route(&format!("{one}/query"), post(query).layer(DefaultBodyLimit::max(MAX_QUERY_BYTES)))
+        .route(&format!("{one}/schema"), get(schema))
+        .route(&format!("{one}/users/{{user}}"), delete(delete_user))
+        .route_layer(axum::middleware::from_fn_with_state(s.control.clone(), on_owner));
+    Router::new()
+        .route("/v1/mysql", get(info))
+        .route("/v1/mysql/databases", post(create))
+        .route(&format!("{one}/branches"), post(branch))
+        .route(&format!("{one}/users"), get(users).post(create_user))
+        .route(&format!("{one}/users/{{user}}/password"), post(new_password))
+        .merge(owned)
+        .with_state(s.clone())
+        .merge(routes(s))
+}
+
+async fn info(State(s): Me) -> Json<Value> {
+    let mut engine = s.engine.info();
+    let tls = match &s.address {
+        Address::Domain(_) => true,
+        Address::Shared { tls, .. } => *tls,
+    };
+    Json(json!({
+        "mysql_version": engine["mysql_version"].take(),
+        "region": s.control.region(),
+        "tls": tls,
+        "defaults": { "history_days": HISTORY_DAYS, "schema": SCHEMA },
+        "limits": with(engine["limits"].take(), json!({ "max_history_days": MAX_HISTORY_DAYS, "recover_days": RECOVER_DAYS, "max_users": MAX_USERS })),
+        "pricing": PRICING,
+    }))
+}
+
+/// `201` with the database, and its first user.
+fn made(s: &Mysql, d: &Database) -> Result<Response> {
+    let user = s.users.create(&d.id, USER, Access::Full)?;
+    Ok((StatusCode::CREATED, Json(with(view(s, d), json!({ "user": user })))).into_response())
+}
+
+async fn create(State(s): Me, Body(settings): Body<Settings>) -> Result<Response> {
+    let d = s.control.create(settings).await?;
+    made(&s, &d)
+}
+
+#[derive(Deserialize)]
+struct BranchBody {
+    name: Option<String>,
+    at_ms: Option<i64>,
+}
+
+async fn branch(State(s): Me, Path(id): Path<String>, Body(b): Body<BranchBody>) -> Result<Response> {
+    let d = s.control.branch(&id, b.name, b.at_ms).await?;
+    made(&s, &d)
+}
+
+async fn users(State(s): Me, Path(id): Path<String>) -> Result<Json<Vec<User>>> {
+    s.control.catalog.live(&id)?;
+    Ok(Json(s.users.list(&id)?))
+}
+
+#[derive(Deserialize)]
+struct UserBody {
+    name: String,
+    #[serde(default)]
+    access: Access,
+}
+
+async fn create_user(State(s): Me, Path(id): Path<String>, Body(b): Body<UserBody>) -> Result<(StatusCode, Json<NewUser>)> {
+    Ok((StatusCode::CREATED, Json(s.users.create(&id, &b.name, b.access)?)))
+}
+
+/// The answer is a credential: a grant needs `reveal` beside the `admin` the gate asked for, which
+/// it says through `Capable`.
+async fn new_password(State(s): Me, Path((id, user)): Path<(String, String)>, ext: axum::http::Extensions) -> Result<Json<NewUser>> {
+    let reveals = ext.get::<roll_auth::Capable>().is_some_and(|c| c.has(roll_auth::scope::Action::Reveal));
+    if roll_auth::Grant::on(&ext).is_some() && !reveals {
+        return Err(Error::Forbidden(format!("a new password for {user} is a credential: it needs reveal allowed on the database as well as admin")));
+    }
+    Ok(Json(s.users.rotate(&id, &user)?))
+}
+
+async fn delete_user(State(s): Me, Path((id, user)): Path<(String, String)>) -> Result<Json<Value>> {
+    s.users.delete(&id, &user)?;
+    s.engine.end_user(&id, &user).await;
+    Ok(Json(json!({ "deleted": user })))
+}
+
+async fn query(State(s): Me, Path(id): Path<String>, Body(b): Body<QueryBody>) -> Result<Json<Answer>> {
+    let d = s.control.catalog.live(&id)?;
+    let mut q = b.query()?;
+    if q.statements.iter().any(|s| matches!(s.params, SqlParams::Names(_))) {
+        return Err(Error::Invalid("params: a list, one value for each ? of the statement".into()));
+    }
+    q.schema.get_or_insert_with(|| SCHEMA.to_string());
+    Ok(Json(s.engine.run(&d, q).await?))
+}
+
+#[derive(Deserialize)]
+struct SchemaQuery {
+    schema: Option<String>,
+}
+
+/// The tables, read with SQL like anyone's: information_schema, and SHOW CREATE for each.
+async fn schema(State(s): Me, Path(id): Path<String>, Params(q): Params<SchemaQuery>) -> Result<Json<Value>> {
+    const OURS: &str = "NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')";
+    let d = s.control.catalog.live(&id)?;
+    let ask = |sql: String| Statement { sql, params: SqlParams::Positions(q.schema.iter().cloned().map(Sql::Text).collect()) };
+    // Every query is of the same schemas: the one asked for, or all but MySQL's own.
+    let of = |column: &str| if q.schema.is_some() { format!("{column} = ? AND {column} {OURS}") } else { format!("{column} {OURS}") };
+    let first = vec![
+        Statement::new(format!("SELECT schema_name FROM information_schema.schemata WHERE schema_name {OURS} ORDER BY schema_name")),
+        ask(format!("SELECT table_schema, table_name, table_type, table_comment FROM information_schema.tables WHERE {} ORDER BY table_schema, table_name LIMIT {}", of("table_schema"), MAX_TABLES + 1)),
+        ask(format!(
+            "SELECT table_schema, table_name, column_name, column_type, is_nullable, column_default, extra, column_key, column_comment
+             FROM information_schema.columns WHERE {} ORDER BY table_schema, table_name, ordinal_position",
+            of("table_schema")
+        )),
+        ask(format!(
+            "SELECT table_schema, table_name, index_name, non_unique, index_type, column_name
+             FROM information_schema.statistics WHERE {} ORDER BY table_schema, table_name, index_name <> 'PRIMARY', index_name, seq_in_index",
+            of("table_schema")
+        )),
+        ask(format!(
+            "SELECT k.table_schema, k.table_name, k.constraint_name, k.column_name, k.referenced_table_schema, k.referenced_table_name, k.referenced_column_name, r.update_rule, r.delete_rule
+             FROM information_schema.key_column_usage k JOIN information_schema.referential_constraints r
+               ON r.constraint_schema = k.constraint_schema AND r.constraint_name = k.constraint_name AND r.table_name = k.table_name
+             WHERE k.referenced_table_name IS NOT NULL AND {} ORDER BY k.table_schema, k.table_name, k.constraint_name, k.ordinal_position",
+            of("k.table_schema")
+        )),
+    ];
+    let mut r = s.engine.run(&d, Query::reading(first)).await?.results.into_iter();
+    let mut next = || r.next().unwrap_or_default();
+    let (schemas, mut tables, columns, indexes, keys) = (next(), next(), next(), next(), next());
+    let truncated = tables.rows.len() > MAX_TABLES || [&columns, &indexes, &keys].iter().any(|r| r.truncated);
+    tables.rows.truncate(MAX_TABLES);
+
+    let mut ddl = Vec::with_capacity(tables.rows.len());
+    for part in tables.rows.chunks(MAX_STATEMENTS) {
+        let show = part.iter().map(|t| Statement::new(format!("SHOW CREATE TABLE {}.{}", quoted(&text(&t[0])), quoted(&text(&t[1]))))).collect();
+        ddl.extend(s.engine.run(&d, Query::reading(show)).await?.results.into_iter().map(|r| r.rows.into_iter().next().and_then(|r| r.into_iter().nth(1)).unwrap_or(Sql::Null)));
+    }
+
+    let (mut columns, mut indexes, mut keys) = (grouped(columns), grouped(indexes), grouped(keys));
+    let list: Vec<Value> = tables
+        .rows
+        .iter()
+        .zip(ddl)
+        .map(|(t, sql)| {
+            let name = (text(&t[0]), text(&t[1]));
+            json!({
+                "schema": name.0,
+                "name": name.1,
+                "kind": if text(&t[2]).ends_with("VIEW") { "view" } else { "table" },
+                "sql": sql,
+                "comment": t[3],
+                "columns": columns.remove(&name).unwrap_or_default().iter().map(|c| json!({
+                    "name": c[2], "type": c[3], "nullable": text(&c[4]) == "YES", "default": c[5], "extra": c[6], "key": c[7], "comment": c[8],
+                })).collect::<Vec<_>>(),
+                "indexes": parts(indexes.remove(&name).unwrap_or_default()).iter().map(|rows| json!({
+                    "name": rows[0][2], "unique": rows[0][3] == Sql::Integer(0), "type": rows[0][4],
+                    "columns": rows.iter().map(|r| &r[5]).collect::<Vec<_>>(),
+                })).collect::<Vec<_>>(),
+                "foreign_keys": parts(keys.remove(&name).unwrap_or_default()).iter().map(|rows| json!({
+                    "name": rows[0][2], "schema": rows[0][4], "table": rows[0][5], "on_update": rows[0][7], "on_delete": rows[0][8],
+                    "columns": rows.iter().map(|r| &r[3]).collect::<Vec<_>>(), "references": rows.iter().map(|r| &r[6]).collect::<Vec<_>>(),
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let schemas: Vec<&Sql> = schemas.rows.iter().map(|r| &r[0]).collect();
+    Ok(Json(json!({ "schemas": schemas, "tables": list, "truncated": truncated })))
+}
+
+type Row = Vec<Sql>;
+
+fn quoted(name: &str) -> String {
+    format!("`{}`", name.replace('`', "``"))
+}
+
+fn text(v: &Sql) -> String {
+    match v {
+        Sql::Text(t) => t.clone(),
+        _ => String::new(),
+    }
+}
+
+/// Rows by the table their first two columns name, in their order.
+fn grouped(rows: Rows) -> HashMap<(String, String), Vec<Row>> {
+    let mut by: HashMap<(String, String), Vec<Row>> = HashMap::new();
+    for r in rows.rows {
+        by.entry((text(&r[0]), text(&r[1]))).or_default().push(r);
+    }
+    by
+}
+
+/// A table's rows cut where the third column (an index's or a key's name) changes.
+fn parts(rows: Vec<Row>) -> Vec<Vec<Row>> {
+    let mut out: Vec<Vec<Row>> = Vec::new();
+    for r in rows {
+        match out.last_mut() {
+            Some(last) if last[0][2] == r[2] => last.push(r),
+            _ => out.push(vec![r]),
+        }
+    }
+    out
+}

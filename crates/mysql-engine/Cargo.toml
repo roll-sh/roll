@@ -21,7 +21,11 @@ tempfile.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-mysql_async.workspace = true
+mysql-proto = { path = "../mysql-proto" }
+mysql-server = { path = "../mysql-server" }
 pg-storage = { path = "../pg-storage" }
 tenant-log = { path = "../tenant-log" }
+mysql_async.workspace = true
+object_store.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

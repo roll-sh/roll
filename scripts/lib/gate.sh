@@ -11,6 +11,8 @@ PKGS=(-p agent-proto -p agent-host -p model-gateway
       -p code-sql -p roll-cluster -p code-store -p code-git -p code-github -p code-forge -p code-index -p code-review -p code-chat -p code-control -p code-preview -p roll-fetch -p roll-workspace -p roll-previews -p roll-intercept
       -p roll-auth -p roll-access -p roll-mcp -p roll-net -p roll-accounts -p roll-secrets -p roll-secrets-ref -p roll-secrets-wrap -p roll-tls -p roll-seal -p roll-crypto -p roll-debug-scan -p roll-region
       -p oci-proto -p packages-control
+      -p tenant-log -p tenant-control -p sqlite-store -p sqlite-worker -p sqlite-server -p sqlite-control
+      -p kv-store -p mysql-parser -p mysql-types -p mysql-proto -p mysql-engine -p mysql-server -p mysql-control
       -p roll-cli -p rolld)
 # rolld is linted by the other suites; linting it here would also lint every service it links.
 CLIPPY_PKGS=("${PKGS[@]:0:${#PKGS[@]}-2}")

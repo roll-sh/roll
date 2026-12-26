@@ -5,15 +5,18 @@
 //! ```text
 //! ROLL_COMPAT=record ROLL_COMPAT_URL=mysql://root@127.0.0.1:3307   the real server: writes the records
 //! ROLL_COMPAT=verify ROLL_COMPAT_URL=…    the real server again: every answer as recorded
-//! ROLL_COMPAT=check  ROLL_COMPAT_URL=…    roll mysql: right, or in pending.txt
-//! ROLL_COMPAT=accept ROLL_COMPAT_URL=…    the same, then writes pending.txt and STATUS.md
-//! ROLL_COMPAT_ONLY=ddl/                   only scripts whose path contains this
+//! ROLL_COMPAT=check                       roll mysql, in this process: right, or in pending.txt
+//! ROLL_COMPAT=accept                      the same, then writes pending.txt and STATUS.md
+//! ROLL_COMPAT_URL=a,b,c                   several servers share the scripts: faster
+//! ROLL_COMPAT_ONLY=ddl/                   only scripts whose path contains one of these (a,b)
 //! ```
 //!
-//! Each of these drops every database and user of that server.
+//! With an URL each of these drops every database and user of that server.
 //!
 //! Both servers are asked over MySQL's protocol, so that what is compared is what a client gets.
 
+#[path = "compat/ours.rs"]
+mod ours;
 #[path = "compat/script.rs"]
 mod script;
 #[path = "compat/target.rs"]
@@ -42,7 +45,7 @@ fn scripts() -> Vec<(String, PathBuf)> {
             } else if path.extension().is_some_and(|e| e == "sql") {
                 let name = path.strip_prefix(root().join("sql")).unwrap().with_extension("");
                 let name = name.to_str().unwrap().to_string();
-                if name.contains(&only) {
+                if only.split(',').any(|o| name.contains(o)) {
                     out.push((name, path));
                 }
             }
@@ -69,6 +72,10 @@ async fn play(url: &str, statements: &[Statement]) -> Vec<Reply> {
                 out.push(said("left"));
                 continue;
             }
+            (None, Kind::Leaves) => {
+                out.push(said("left"));
+                continue;
+            }
             (Some(Slot::Busy(job)), Kind::Finishes) => job,
             // The server let through what the script says has to wait, or the other way round.
             (Some(Slot::Busy(job)), _) => {
@@ -76,7 +83,7 @@ async fn play(url: &str, statements: &[Statement]) -> Vec<Reply> {
                 out.push(said("still waits for its last answer"));
                 continue;
             }
-            (slot, Kind::Finishes | Kind::Leaves) => {
+            (slot, Kind::Finishes) => {
                 sessions.extend(slot.map(|slot| (s.session.clone(), slot)));
                 out.push(said("has nothing to finish"));
                 continue;
@@ -84,7 +91,13 @@ async fn play(url: &str, statements: &[Statement]) -> Vec<Reply> {
             (slot, Kind::Run | Kind::Waits) => {
                 let mut session = match slot {
                     Some(Slot::Idle(session)) => session,
-                    _ => target::connect(url, "test").await.expect("a connection"),
+                    _ => match target::connect(url, "test").await {
+                        Ok(session) => session,
+                        Err(e) => {
+                            out.push(said(&format!("no connection: {e}")));
+                            continue;
+                        }
+                    },
                 };
                 let s = s.clone();
                 tokio::spawn(async move {
@@ -167,6 +180,141 @@ fn every_script_has_its_record() {
     assert!(recording || stale.is_empty(), "record these (ROLL_COMPAT=record):\n{}", stale.join("\n"));
 }
 
+/// What needs no server: the parser refuses what MySQL called a syntax error, in its words, and
+/// reads everything else.
+#[test]
+fn the_parser_reads_what_the_server_reads() {
+    let (mut wrong, mut read) = (Vec::new(), 0);
+    for (name, path) in scripts() {
+        let statements = script::parse(&std::fs::read_to_string(&path).unwrap());
+        let Ok(record) = recorded(&path, &statements) else { continue };
+        let mut modes: HashMap<String, mysql_parser::Mode> = HashMap::new();
+        for (s, was) in statements.iter().zip(record).filter(|(s, _)| !s.sql.is_empty() && !s.sql.starts_with("PREPARE")) {
+            let mode = modes.entry(s.session.clone()).or_default();
+            let refused = was.text.strip_prefix("  error 1064 42000 ").map(str::trim_end);
+            let ours = mysql_parser::parse(s.sql.as_bytes(), mode).err();
+            let said = ours.map(|e| target::escape(e.message.as_bytes()));
+            read += 1;
+            if said.as_deref() != refused && !(said.is_some() && was.text.starts_with("  error ") && refused.is_none()) {
+                wrong.push(format!("{name}: {}\n  MySQL: {}\n  here:  {}", s.sql, refused.unwrap_or("reads it"), said.as_deref().unwrap_or("reads it")));
+            }
+            let upper = s.sql.to_uppercase();
+            if upper.starts_with("SET") && upper.contains("SQL_MODE") && was.text.starts_with("  ok") {
+                mode.ansi_quotes = upper.contains("ANSI_QUOTES");
+                mode.pipes_as_concat = upper.contains("PIPES_AS_CONCAT");
+                mode.no_backslash_escapes = upper.contains("NO_BACKSLASH_ESCAPES");
+            }
+        }
+    }
+    assert!(read > 3_000 || std::env::var("ROLL_COMPAT_ONLY").is_ok(), "only {read} statements have a record");
+    assert!(wrong.is_empty(), "{} of {read}:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Which parts of `# name type(length,decimals) charset n flags… from table` differ, over all columns.
+fn columns_differ(was: &str, is: &str) -> String {
+    if was.lines().count() != is.lines().count() {
+        return "how many".into();
+    }
+    let mut parts = BTreeSet::new();
+    for (was, is) in was.lines().zip(is.lines()).filter(|(was, is)| was != is) {
+        let split = |line: &str| -> Option<(String, String, String, BTreeSet<String>, String)> {
+            let (rest, table) = line.rsplit_once(" from ").unwrap_or((line, ""));
+            let at = rest.rfind("(")?;
+            let kind = rest[..at].rsplit(' ').next()?.to_string();
+            let (size, flags) = rest[at..].split_once(')')?;
+            let mut flags: Vec<String> = flags.split_whitespace().map(str::to_string).collect();
+            let charset = if flags.first().is_some_and(|f| f == "charset") { flags.drain(..2).nth(1)? } else { String::new() };
+            Some((kind, size.to_string(), charset, flags.into_iter().collect(), table.to_string()))
+        };
+        let (Some(a), Some(b)) = (split(was), split(is)) else {
+            parts.insert("unread".to_string());
+            continue;
+        };
+        if a.0 != b.0 {
+            parts.insert(format!("type {} is {}", a.0, b.0));
+            continue;
+        }
+        parts.extend((a.1 != b.1).then(|| format!("length of {}", a.0)));
+        parts.extend((a.2 != b.2).then(|| "charset".to_string()));
+        parts.extend(a.3.difference(&b.3).map(|f| format!("no {f}")));
+        parts.extend(b.3.difference(&a.3).map(|f| format!("extra {f}")));
+        parts.extend((a.4 != b.4).then(|| "table".to_string()));
+    }
+    let more = if parts.len() > 3 { ", …" } else { "" };
+    parts.into_iter().take(3).collect::<Vec<_>>().join(", ") + more
+}
+
+fn answers_differ(was: &str, is: &str) -> String {
+    let side = |l: &str| ["  warning ", "  note "].iter().any(|p| l.starts_with(p));
+    let of = |text: &str, warnings: bool| -> Vec<String> { text.lines().filter(|l| side(l) == warnings).map(str::to_string).collect() };
+    let (a, b) = (of(was, false), of(is, false));
+    let first = |v: &[String], p: &str| v.iter().find(|l| l.starts_with(p)).cloned();
+    if a == b {
+        let codes = |text| of(text, true).iter().map(|l| l.split_whitespace().nth(1).unwrap_or("").to_string()).collect::<BTreeSet<_>>();
+        let (a, b) = (codes(was), codes(is));
+        let (less, more): (Vec<_>, Vec<_>) = (a.difference(&b).cloned().collect(), b.difference(&a).cloned().collect());
+        return match (less.is_empty(), more.is_empty()) {
+            (true, true) => "a warning's text or how many".into(),
+            (false, _) => format!("no warning {}", less.join(", ")),
+            _ => format!("extra warning {}", more.join(", ")),
+        };
+    }
+    if first(&a, "  = ") != first(&b, "  = ") {
+        return "columns' names or how many".into();
+    }
+    if first(&a, "  = ").is_none() {
+        return "affected rows, id or info".into();
+    }
+    if a.len() != b.len() {
+        return "HOW MANY ROWS".into();
+    }
+    let sorted = |v: &[String]| v.iter().cloned().collect::<BTreeSet<_>>();
+    if sorted(&a) == sorted(&b) { "ORDER OF ROWS".into() } else { "VALUES".into() }
+}
+
+type Played = (String, PathBuf, Vec<Statement>, Vec<Reply>);
+
+/// Every script's answers. Each server takes the next script when it is done with one; without
+/// servers each script gets an engine of its own.
+async fn played(urls: Option<&str>) -> Vec<Played> {
+    // The longest first, so that none is left to one server at the end.
+    let mut all = scripts();
+    all.sort_by_key(|(_, path)| std::fs::metadata(path).unwrap().len());
+    let all = std::sync::Arc::new(std::sync::Mutex::new(all));
+    let servers: Vec<Option<String>> = match urls {
+        Some(urls) => urls.split(',').map(|url| Some(url.to_string())).collect(),
+        None => vec![None; std::thread::available_parallelism().map_or(2, usize::from)],
+    };
+    let servers = servers.into_iter().map(|server| {
+        let all = all.clone();
+        tokio::spawn(async move {
+            let mut out = Vec::new();
+            loop {
+                let Some((name, path)) = all.lock().unwrap().pop() else { return out };
+                let statements = script::parse(&std::fs::read_to_string(&path).unwrap());
+                let replies = match &server {
+                    Some(url) => {
+                        target::reset(url).await.expect("an empty server");
+                        play(url, &statements).await
+                    }
+                    None => {
+                        let ours = ours::Server::start().await;
+                        play(&ours.url, &statements).await
+                    }
+                };
+                out.push((name, path, statements, replies));
+            }
+        })
+    });
+    let servers: Vec<_> = servers.collect();
+    let mut out: Vec<Played> = Vec::new();
+    for s in servers {
+        out.extend(s.await.expect("a server's scripts"));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
 /// A wrong answer: `part` is `answer`, or `columns` when only their definitions differ.
 struct Wrong {
     script: String,
@@ -185,7 +333,7 @@ impl Wrong {
     /// What to count it under: the engine's own error without its names, or what is different.
     fn cause(&self) -> String {
         match self.is.text.strip_prefix("  error ") {
-            _ if self.part == "columns" => "column definitions differ".into(),
+            _ if self.part == "columns" => format!("column definitions: {}", columns_differ(&self.was.meta, &self.is.meta)),
             Some(e) => {
                 let mut plain = false;
                 let named = e.trim().split('\'').map(|p| {
@@ -194,8 +342,10 @@ impl Wrong {
                 });
                 named.collect::<Vec<_>>().join("'")
             }
-            None if self.was.text.starts_with("  error ") => "no error where MySQL has one".into(),
-            None => "a different answer".into(),
+            None if self.was.text.starts_with("  error ") => {
+                format!("no error where MySQL has {}", self.was.text[8..].split(' ').next().unwrap())
+            }
+            None => format!("answer: {}", answers_differ(&self.was.text, &self.is.text)),
         }
     }
 }
@@ -205,12 +355,10 @@ impl Wrong {
 async fn answers_are_the_real_servers() {
     let Ok(mode) = std::env::var("ROLL_COMPAT") else { return };
     assert!(["record", "verify", "check", "accept"].contains(&mode.as_str()), "ROLL_COMPAT={mode}");
-    let url = std::env::var("ROLL_COMPAT_URL").expect("ROLL_COMPAT_URL");
+    let url = std::env::var("ROLL_COMPAT_URL").ok();
+    assert!(url.is_some() || mode == "check" || mode == "accept", "ROLL_COMPAT_URL: the real server");
     let (mut wrong, mut totals) = (Vec::new(), BTreeMap::new());
-    for (name, path) in scripts() {
-        let statements = script::parse(&std::fs::read_to_string(&path).unwrap());
-        target::reset(&url).await.expect("an empty server");
-        let replies = play(&url, &statements).await;
+    for (name, path, statements, replies) in played(url.as_deref()).await {
         if mode == "record" {
             std::fs::write(path.with_extension("rec"), write_record(&statements, &replies)).unwrap();
             continue;
@@ -222,6 +370,13 @@ async fn answers_are_the_real_servers() {
             wrong.push(Wrong { script: name.clone(), id: s.id, part, sql: s.sql, was, is });
         }
     }
+    let shown = |w: &Wrong| {
+        format!("{}: {}\n  ({})\nMySQL\n{}{}here\n{}{}", w.key(), w.sql, w.cause(), w.was.meta, w.was.text, w.is.meta, w.is.text)
+    };
+    // (Everything that differs, also what is pending.)
+    let all = Path::new(env!("CARGO_TARGET_TMPDIR")).join("compat.diff");
+    std::fs::write(&all, wrong.iter().map(|w| shown(w) + "\n").collect::<String>()).unwrap();
+    println!("differences: {}", all.display());
     let pending = std::fs::read_to_string(root().join("pending.txt")).unwrap_or_default();
     let pending: BTreeSet<&str> = if mode == "verify" { BTreeSet::new() } else { pending.lines().collect() };
     if mode == "accept" {
@@ -237,7 +392,7 @@ async fn answers_are_the_real_servers() {
     let new: Vec<String> = wrong
         .iter()
         .filter(|w| !pending.contains(w.key().as_str()))
-        .map(|w| format!("{}: {}\nMySQL\n{}{}here\n{}{}", w.key(), w.sql, w.was.meta, w.was.text, w.is.meta, w.is.text))
+        .map(shown)
         .collect();
     let keys: BTreeSet<String> = wrong.iter().map(Wrong::key).collect();
     let right: Vec<&&str> =
@@ -252,6 +407,7 @@ fn status(wrong: &[Wrong], totals: &BTreeMap<String, usize>) -> String {
     let mut out = String::from(
         "# roll mysql beside MySQL 8.4.13\n\nWritten by `ROLL_COMPAT=accept` (tests/compat.rs); don't edit it.\n\n\
          ## What to do next\n\nWrong answers by cause, those that stop most applications (`sql/apps/`) first.\n\n\
+         In capitals: rows that are wrong.\n\n\
          | applications | scripts | statements | cause | for example |\n| ---: | ---: | ---: | --- | --- |\n",
     );
     let mut causes: BTreeMap<String, Vec<&Wrong>> = BTreeMap::new();
@@ -267,7 +423,13 @@ fn status(wrong: &[Wrong], totals: &BTreeMap<String, usize>) -> String {
         let sql: String = first.sql.split_whitespace().collect::<Vec<_>>().join(" ").replace('|', "\\|").chars().take(110).collect();
         let _ = writeln!(out, "| {apps} | {all} | {n} | {} | {}: `{sql}` |", cause.replace('|', "\\|"), first.script);
     }
-    out.push_str("\n## Scripts\n\n| script | right | of | wrong columns only |\n| --- | ---: | ---: | ---: |\n");
+    let sum = |apps: bool| {
+        let of: usize = totals.iter().filter(|(n, _)| n.starts_with("apps/") == apps).map(|(_, t)| t).sum();
+        let bad = |part| wrong.iter().filter(|w| w.script.starts_with("apps/") == apps && w.part == part).count();
+        format!("{} of {of} answers right ({} of them with other column definitions)", of - bad("answer"), bad("columns"))
+    };
+    let _ = write!(out, "\n## Scripts\n\nApplications: {}. Areas: {}.\n", sum(true), sum(false));
+    out.push_str("\n| script | right | of | wrong columns only |\n| --- | ---: | ---: | ---: |\n");
     for (name, total) in totals {
         let of = |part| wrong.iter().filter(|w| w.script == *name && w.part == part).count();
         let _ = writeln!(out, "| {name} | {} | {total} | {} |", total - of("answer"), of("columns"));

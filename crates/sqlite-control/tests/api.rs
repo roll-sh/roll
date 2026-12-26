@@ -1,0 +1,226 @@
+//! `/v1/sqlite` and the way to the data API, over HTTP requests to the routers in this process.
+//! What the data API itself answers is tested in sqlite-server.
+
+mod common;
+
+sqlite_worker::test_worker!();
+
+use axum::http::StatusCode;
+use common::{Node, now_ms};
+use serde_json::{Value, json};
+
+async fn count(n: &Node, id: &str) -> Value {
+    n.ok("POST", &format!("/v1/sqlite/databases/{id}/query"), json!({ "sql": "SELECT COUNT(*) FROM t" })).await["results"][0]["rows"][0][0].clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_from_its_name_to_the_trash_and_back() {
+    let n = Node::start().await;
+    let d = n.ok("POST", "/v1/sqlite/databases", json!({ "name": "shop" })).await;
+    let id = d["id"].as_str().unwrap();
+    let token = d["auth"]["token"].as_str().unwrap();
+    assert!(id.starts_with("sq-") && token.starts_with("rlsq_"), "{d}");
+    assert_eq!((&d["history_days"], &d["protected"], &d["deleted_ms"]), (&json!(7), &json!(false), &Value::Null));
+    let one = format!("/v1/sqlite/databases/{id}");
+    n.ok("POST", &format!("{one}/query"), json!({ "statements": [{ "sql": "CREATE TABLE t (a)" }, { "sql": "INSERT INTO t VALUES (?)", "params": [1] }] })).await;
+    assert_eq!(n.data(token, "SELECT 1").await.0, StatusCode::OK);
+
+    let d = n.ok("PATCH", &one, json!({ "name": "store", "history_days": 30 })).await;
+    assert_eq!((&d["name"], &d["history_days"]), (&json!("store"), &json!(30)));
+    for bad in [json!({ "name": "a b" }), json!({ "history_days": 31 }), json!({ "name": 1 })] {
+        let (status, v) = n.call("PATCH", &one, bad).await;
+        assert_eq!((status, &v["code"]), (StatusCode::BAD_REQUEST, &json!("invalid")), "{v}");
+    }
+
+    // Deleted: refused everywhere, listed among the deleted ones, and back as it was.
+    let gone = n.ok("DELETE", &one, Value::Null).await;
+    assert_eq!(gone["purge_ms"].as_i64().unwrap() - gone["deleted_ms"].as_i64().unwrap(), 7 * 86_400_000);
+    assert_eq!(n.data(token, "SELECT 1").await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(n.call("POST", &format!("{one}/query"), json!({ "sql": "SELECT 1" })).await.1["code"], "deleted");
+    assert_eq!(n.ok("GET", "/v1/sqlite/databases", Value::Null).await, json!([]));
+    assert_eq!(n.ok("GET", "/v1/sqlite/databases?deleted=true", Value::Null).await[0]["id"], id);
+    n.ok("POST", &format!("{one}/undelete"), Value::Null).await;
+    assert_eq!(n.call("POST", &format!("{one}/undelete"), Value::Null).await.1["code"], "not_deleted");
+    assert_eq!(n.data(token, "SELECT 1").await.0, StatusCode::OK);
+    assert_eq!(count(&n, id).await, 1);
+    assert_eq!(n.call("GET", "/v1/sqlite/databases/sq-nosuch", Value::Null).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_works_until_it_is_revoked_and_is_shown_once() {
+    let n = Node::start().await;
+    let d = n.ok("POST", "/v1/sqlite/databases", json!({ "name": "a", "token": false })).await;
+    assert!(d.get("auth").is_none());
+    let tokens = format!("/v1/sqlite/databases/{}/tokens", d["id"].as_str().unwrap());
+    let t = n.ok("POST", &tokens, json!({ "name": "ci", "access": "read_only" })).await;
+    let secret = t["token"].as_str().unwrap();
+    assert_eq!(n.data(secret, "SELECT 1").await.0, StatusCode::OK);
+    assert_ne!(n.data(secret, "CREATE TABLE t (a)").await.0, StatusCode::OK, "a read-only token wrote");
+    let listed = n.ok("GET", &tokens, Value::Null).await;
+    assert_eq!((&listed[0]["id"], &listed[0]["access"], listed[0].get("token")), (&t["id"], &json!("read_only"), None));
+    assert!(secret.ends_with(listed[0]["hint"].as_str().unwrap()) && listed[0]["last_used_ms"].is_i64(), "{listed}");
+
+    n.ok("DELETE", &format!("{tokens}/{}", t["id"].as_str().unwrap()), Value::Null).await;
+    assert_eq!(n.data(secret, "SELECT 1").await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(n.data("rlsq_nonsense", "SELECT 1").await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(n.call("POST", &tokens, json!({ "expires_ms": now_ms() - 1 })).await.0, StatusCode::BAD_REQUEST);
+    let short = n.ok("POST", &tokens, json!({ "expires_ms": now_ms() + 300 })).await;
+    let short = short["token"].as_str().unwrap();
+    assert_eq!(n.data(short, "SELECT 1").await.0, StatusCode::OK);
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert_eq!(n.data(short, "SELECT 1").await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn branches_and_restores_go_back_to_a_moment() {
+    let n = Node::start().await;
+    let d = n.ok("POST", "/v1/sqlite/databases", json!({ "name": "main", "protected": true })).await;
+    let (id, token) = (d["id"].as_str().unwrap(), d["auth"]["token"].as_str().unwrap());
+    let one = format!("/v1/sqlite/databases/{id}");
+    let query = format!("{one}/query");
+    let run = |sql: &'static str| n.ok("POST", &query, json!({ "sql": sql }));
+    run("CREATE TABLE t (a)").await;
+    run("INSERT INTO t VALUES (1)").await;
+    let then = now_ms();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    run("INSERT INTO t VALUES (2)").await;
+
+    let b = n.ok("POST", &format!("{one}/branches"), json!({ "at_ms": then })).await;
+    assert_eq!((&b["name"], &b["parent_id"], &b["protected"]), (&json!("main-branch"), &json!(id), &json!(false)));
+    assert_eq!((count(&n, b["id"].as_str().unwrap()).await, count(&n, id).await), (json!(1), json!(2)));
+    assert_eq!(n.ok("GET", &format!("{one}/branches"), Value::Null).await[0]["id"], b["id"]);
+    assert_eq!(n.call("PATCH", &format!("/v1/sqlite/databases/{}", b["id"].as_str().unwrap()), json!({ "protected": true })).await.0, StatusCode::BAD_REQUEST);
+
+    // In place: the same id and tokens; what it was is a deleted database, to look at or go back to.
+    let r = n.ok("POST", &format!("{one}/restore"), json!({ "at_ms": then })).await;
+    assert_eq!((&r["database"]["id"], &r["database"]["protected"]), (&json!(id), &json!(true)));
+    assert_eq!((count(&n, id).await, n.data(token, "SELECT 1").await.0), (json!(1), StatusCode::OK));
+    let previous = r["previous"].as_str().unwrap();
+    let p = n.ok("POST", &format!("/v1/sqlite/databases/{previous}/undelete"), Value::Null).await;
+    assert_eq!((&p["name"], count(&n, previous).await), (&json!("main-before-restore"), json!(2)));
+
+    let (status, v) = n.call("POST", &format!("{one}/restore"), json!({ "at_ms": 1 })).await;
+    assert_eq!((status, &v["code"]), (StatusCode::BAD_REQUEST, &json!("out_of_history")));
+    assert_eq!(n.ok("GET", "/v1/sqlite/databases?deleted=true", Value::Null).await, json!([]), "a restore that failed left something");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_schema_tells_an_agent_what_to_query() {
+    let n = Node::start().await;
+    let d = n.ok("POST", "/v1/sqlite/databases", json!({ "name": "a" })).await;
+    let one = format!("/v1/sqlite/databases/{}", d["id"].as_str().unwrap());
+    let ddl = [
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL DEFAULT 'x', up TEXT AS (upper(email)))",
+        "CREATE UNIQUE INDEX by_email ON users (email, lower(email)) WHERE id > 1",
+        "CREATE TABLE posts (a INT, b INT, author INT REFERENCES users (id) ON DELETE CASCADE, PRIMARY KEY (b, a))",
+        "CREATE VIEW emails AS SELECT email FROM users",
+        "CREATE TRIGGER tr AFTER INSERT ON users BEGIN SELECT 1; END",
+        "CREATE VIRTUAL TABLE docs USING fts5(body)",
+    ];
+    n.ok("POST", &format!("{one}/query"), json!({ "statements": ddl.map(|sql| json!({ "sql": sql })) })).await;
+    let s = n.ok("GET", &format!("{one}/schema"), Value::Null).await;
+    let names: Vec<_> = s["tables"].as_array().unwrap().iter().map(|t| (t["name"].as_str().unwrap(), t["kind"].as_str().unwrap())).collect();
+    assert_eq!(names, [("docs", "virtual"), ("emails", "view"), ("posts", "table"), ("users", "table")]);
+    let (view, posts, users) = (&s["tables"][1], &s["tables"][2], &s["tables"][3]);
+    assert_eq!(view["columns"][0]["name"], "email");
+    assert_eq!(posts["columns"].as_array().unwrap().iter().map(|c| c["primary_key"].as_i64().unwrap()).collect::<Vec<_>>(), [2, 1, 0]);
+    assert_eq!(posts["foreign_keys"], json!([{ "table": "users", "columns": ["author"], "references": ["id"], "on_update": "NO ACTION", "on_delete": "CASCADE" }]));
+    assert_eq!(users["columns"][1], json!({ "name": "email", "type": "TEXT", "not_null": true, "default": "'x'", "primary_key": 0, "generated": false }));
+    assert_eq!(users["columns"][2]["generated"], true);
+    assert_eq!((&users["indexes"][0]["name"], &users["indexes"][0]["unique"], &users["indexes"][0]["partial"], &users["indexes"][0]["columns"]), (&json!("by_email"), &json!(true), &json!(true), &json!(["email", null])));
+    assert_eq!((&s["triggers"][0]["name"], &s["triggers"][0]["table"], &s["truncated"]), (&json!("tr"), &json!("users"), &json!(false)));
+    // A view over a table that is gone hides nothing else.
+    n.ok("POST", &format!("{one}/query"), json!({ "sql": "DROP TABLE users" })).await;
+    let s = n.ok("GET", &format!("{one}/schema"), Value::Null).await;
+    assert_eq!((s["tables"].as_array().unwrap().len(), &s["tables"][1]["columns"]), (3, &json!([])));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_answers_values_or_sqlites_own_error() {
+    let n = Node::start().await;
+    let d = n.ok("POST", "/v1/sqlite/databases", json!({ "name": "a" })).await;
+    let q = format!("/v1/sqlite/databases/{}/query", d["id"].as_str().unwrap());
+    let v = n.ok("POST", &q, json!({ "sql": "SELECT :n + 1 AS n, x'00ff'", "params": { "n": { "integer": "9223372036854775806" } } })).await;
+    assert_eq!(v["results"][0]["rows"][0], json!([{ "integer": "9223372036854775807" }, { "blob": "AP8=" }]));
+    // One transaction: the first statement is undone with the second.
+    let (status, e) = n.call("POST", &q, json!({ "statements": [{ "sql": "CREATE TABLE t (a UNIQUE)" }, { "sql": "SELECT * FROM nope" }] })).await;
+    assert_eq!((status, &e["code"], &e["statement"], &e["sqlite_code"], &e["error"]), (StatusCode::BAD_REQUEST, &json!("sql"), &json!(1), &json!("SQLITE_ERROR"), &json!("no such table: nope")));
+    assert!(n.call("POST", &q, json!({ "sql": "SELECT * FROM t" })).await.0 == StatusCode::BAD_REQUEST);
+    assert!(n.call("POST", &q, json!({ "sql": "CREATE TABLE t (a)", "read_only": true })).await.0 == StatusCode::BAD_REQUEST);
+    for bad in [json!({}), json!({ "statements": [] }), json!({ "sql": "SELECT 1", "statements": [] })] {
+        assert_eq!(n.call("POST", &q, bad).await.1["code"], "invalid");
+    }
+}
+
+/// The dump of one database goes into another, as a file and as SQL.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_goes_out_and_into_another() {
+    use axum::body::{Body, to_bytes};
+    let n = Node::start().await;
+    let make = async || n.ok("POST", "/v1/sqlite/databases", json!({ "name": "a" })).await["id"].as_str().unwrap().to_string();
+    let from = make().await;
+    n.ok("POST", &format!("/v1/sqlite/databases/{from}/query"), json!({ "statements": [{ "sql": "CREATE TABLE t (a)" }, { "sql": "INSERT INTO t VALUES (1), (2)" }] })).await;
+    for (format, kind) in [("sqlite", "application/vnd.sqlite3"), ("sql", "application/sql")] {
+        let out = n.send(axum::http::Request::get(format!("/v1/sqlite/databases/{from}/dump?format={format}")).body(Body::empty()).unwrap()).await;
+        assert!(out.headers()["content-type"].to_str().unwrap().starts_with(kind) && out.headers()["content-disposition"].to_str().unwrap().contains("\"a."));
+        let file = to_bytes(out.into_body(), usize::MAX).await.unwrap();
+        let to = make().await;
+        let import = |file: axum::body::Bytes| n.send(axum::http::Request::post(format!("/v1/sqlite/databases/{to}/import")).header("content-type", kind).body(Body::from(file)).unwrap());
+        assert_eq!(import(file.clone()).await.status(), StatusCode::OK, "{format}");
+        assert_eq!(count(&n, &to).await, 2);
+        if format == "sqlite" {
+            assert_eq!(import(file).await.status(), StatusCode::CONFLICT, "it has tables now");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lists_page_and_search() {
+    let n = Node::start().await;
+    for i in 0..5 {
+        n.ok("POST", "/v1/sqlite/databases", json!({ "name": format!("app_{i}"), "token": false })).await;
+    }
+    let (mut seen, mut after) = (Vec::new(), String::new());
+    loop {
+        let (page, next) = n.page(&format!("/v1/sqlite/databases?limit=2{after}")).await;
+        seen.extend(page.as_array().unwrap().iter().map(|d| d["name"].as_str().unwrap().to_string()));
+        match next {
+            Some(c) => after = format!("&after={c}"),
+            None => break,
+        }
+    }
+    seen.sort();
+    assert_eq!(seen, ["app_0", "app_1", "app_2", "app_3", "app_4"]);
+    let found = n.ok("GET", "/v1/sqlite/databases?q=P_3", Value::Null).await;
+    assert_eq!((found.as_array().unwrap().len(), &found[0]["name"]), (1, &json!("app_3")));
+    assert_eq!(n.ok("GET", "/v1/sqlite/databases?q=%25", Value::Null).await, json!([]), "a wildcard is only a character");
+    assert_eq!(n.call("GET", "/v1/sqlite/databases?after=x", Value::Null).await.1["code"], "invalid");
+}
+
+/// Usage is counted for who used something, purging takes everything of a database with it, and
+/// garbage is collected only after there was something to.
+#[tokio::test(flavor = "multi_thread")]
+async fn housekeeping_purges_and_then_has_nothing_to_do() {
+    let n = Node::start().await;
+    let d = n.ok("POST", "/v1/sqlite/databases", json!({ "name": "a" })).await;
+    let id = d["id"].as_str().unwrap();
+    n.ok("POST", &format!("/v1/sqlite/databases/{id}/query"), json!({ "sql": "CREATE TABLE t (a)" })).await;
+    n.sqlite.control.usage.flush().await;
+    assert_eq!(n.sqlite.control.usage.pending(), 0);
+    let u = n.ok("GET", &format!("/v1/sqlite/databases/{id}/usage?days=2"), Value::Null).await;
+    assert_eq!((&u["queries"], &u["by_day"][0]["queries"]), (&json!(1), &json!(1)));
+    assert!(n.ok("GET", &format!("/v1/sqlite/databases/{id}"), Value::Null).await["last_used_ms"].is_i64());
+
+    n.ok("DELETE", &format!("/v1/sqlite/databases/{id}"), Value::Null).await;
+    n.sqlite.control.housekeeping().await.unwrap();
+    assert!(n.sqlite.control.catalog.find(id).unwrap().is_some(), "still in its days");
+    n.sqlite.control.catalog.sql().execute("UPDATE databases SET purge_ms = 1", ()).unwrap();
+    n.sqlite.control.housekeeping().await.unwrap();
+    assert!(n.sqlite.control.catalog.find(id).unwrap().is_none());
+    for t in ["tokens", "usage_days"] {
+        assert_eq!(n.sqlite.control.catalog.sql().query_row(&format!("SELECT COUNT(*) FROM {t}"), (), |r| r.get::<_, i64>(0)).unwrap(), 0, "{t}");
+    }
+    let before = n.sqlite.control.log.stats();
+    n.sqlite.control.housekeeping().await.unwrap();
+    assert_eq!(n.sqlite.control.log.stats(), before, "idle housekeeping asked object storage for something");
+}

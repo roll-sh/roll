@@ -29,10 +29,12 @@ pub enum Product {
     Apps,
     Search,
     Packages,
+    Sqlite,
+    Mysql,
 }
 
 impl Product {
-    pub const ALL: [Product; 11] = [Product::Postgres, Product::Redis, Product::Streams, Product::Tasks, Product::Storage, Product::Nosql, Product::Queues, Product::Code, Product::Apps, Product::Search, Product::Packages];
+    pub const ALL: [Product; 13] = [Product::Postgres, Product::Redis, Product::Streams, Product::Tasks, Product::Storage, Product::Nosql, Product::Queues, Product::Code, Product::Apps, Product::Search, Product::Packages, Product::Sqlite, Product::Mysql];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -47,6 +49,8 @@ impl Product {
             Product::Apps => "apps",
             Product::Search => "search",
             Product::Packages => "packages",
+            Product::Sqlite => "sqlite",
+            Product::Mysql => "mysql",
         }
     }
 
@@ -65,6 +69,8 @@ impl Product {
             Product::Apps => &["/v1/apps"],
             Product::Search => &["/v1/search", "/internal/search"],
             Product::Packages => &["/v1/packages", "/v2"],
+            Product::Sqlite => &["/v1/sqlite", "/internal/sqlite"],
+            Product::Mysql => &["/v1/mysql"],
         }
     }
 
@@ -206,9 +212,9 @@ mod tests {
 
     #[test]
     fn the_old_switches_are_shorthands_over_one_set() {
-        assert_eq!(resolve(Switches::default()).unwrap(), "postgres,redis,streams,tasks,storage,nosql,queues,code,apps,search,packages");
+        assert_eq!(resolve(Switches::default()).unwrap(), "postgres,redis,streams,tasks,storage,nosql,queues,code,apps,search,packages,sqlite,mysql");
         assert_eq!(resolve(Switches { products: Some(vec![Product::Code, Product::Redis]), ..Default::default() }).unwrap(), "redis,code");
-        assert_eq!(resolve(Switches { no_storage: true, no_queues: true, ..Default::default() }).unwrap(), "postgres,redis,streams,tasks,nosql,code,apps,search,packages");
+        assert_eq!(resolve(Switches { no_storage: true, no_queues: true, ..Default::default() }).unwrap(), "postgres,redis,streams,tasks,nosql,code,apps,search,packages,sqlite,mysql");
         assert_eq!(resolve(Switches { code_only: true, ..Default::default() }).unwrap(), "code");
         assert_eq!(resolve(Switches { nosql_only: true, no_queues: true, ..Default::default() }).unwrap(), "nosql");
         assert!(resolve(Switches { nosql_only: true, no_nosql: true, ..Default::default() }).is_err());

@@ -3422,11 +3422,13 @@ and in the table below.
 | `stream` | `bootstrap`, `security_protocol` | an API key, credential `key`: `username`, `password`, `properties` | no |
 | `bucket` | `bucket`, `endpoint`, `region` | an access key limited to the bucket, credential `key`: `access_key_id`, `secret_access_key` (option `permission` `read`, `write`, the default, or `admin`; anything else is a 400 when the link is written). Revoking deletes the key only once roll storage shows it's one a link makes for that bucket (an account key limited to exactly that bucket, no IAM user): the route deletes any key of the account, the root's too | no |
 | `nosql` | `cql`, `username`, `password`, `http_token`, `alternator` | no | yes: a new password (`admin` and `reveal` on the database, as Redis) |
+| `sqlite` | `url`, `http_url` | a token of its own, credential `token`: `token` (option `permission` `read` or `write`, the default) | no: revoke or rotate a token |
+| `mysql` | `host`, `port`, `database` | a user of its own, credential `user`: `url`, `user`, `password` (option `permission` `read` or `write`, the default) | no: rotate a user's password |
 | `queue` (a roll queues vhost, by name) | `host`, `port`, `vhost` | a user of its own on that vhost only, credential `user`: `url` (the AMQP URL with it), `username`, `password` (`PUT /v1/queues/users/{name}` with no tags, so no management sign-in, then `PUT /v1/queues/permissions/{vhost}/{name}`; option `permission` `read` (consume), `write` (publish and consume) or `configure`, the default: also declare and delete queues, exchanges and bindings). Rotating makes a new user and deletes the old one after the grace; revoking deletes it, which closes its connections. roll queues enforces no expiry of its own: a dynamic user lives until its lease is revoked | no (the vhost's own user is never readable: `…/credentials` shows a password once) |
 
 **Who links a resource.** Writing a link takes `write` and `admin` on the key's folder, and, for a
-resource of another of roll's products (`postgres`, `redis`, `stream`, `bucket`, `nosql`, `queue`,
-`search`), what the link hands out on the resource itself, as roll-access decides that product's
+resource of another of roll's products (`postgres`, `redis`, `stream`, `bucket`, `nosql`, `sqlite`,
+`mysql`, `queue`, `search`), what the link hands out on the resource itself, as roll-access decides that product's
 own request for it (the resource resolved as the gate resolves one, a person's session with what
 they own of the product, `LinkProvider::link_asks`). Being an admin of a folder, or of one
 environment, isn't being anyone on the project's databases, so a token or an elevation limited to

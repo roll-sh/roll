@@ -1,6 +1,6 @@
 [package]
 name = "mysql-control"
-description = "roll mysql's control plane: catalog, /v1/mysql, cluster ownership, metering"
+description = "roll mysql's control plane: databases, users, /v1/mysql, cluster ownership, metering"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,6 +8,20 @@ publish.workspace = true
 
 [dependencies]
 mysql-server = { path = "../mysql-server" }
+tenant-control = { path = "../tenant-control" }
+tenant-log = { path = "../tenant-log" }
 anyhow.workspace = true
 axum.workspace = true
+code-sql.workspace = true
+hex.workspace = true
+roll-auth.workspace = true
+roll-crypto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+pg-storage.workspace = true
+tempfile.workspace = true
+tower.workspace = true

@@ -74,8 +74,9 @@ pub async fn dump(db: &Arc<Db>, format: DumpFormat) -> Result<Response, Refused>
         DumpFormat::Sqlite => {
             let snapshot = db.store().snapshot().map_err(Error::from)?;
             let count = snapshot.pages();
+            let db = db.clone();
             let pieces = futures::stream::try_unfold(1, move |from| {
-                let snapshot = snapshot.clone();
+                let (db, snapshot) = (db.clone(), snapshot.clone());
                 async move {
                     if from > count {
                         return Ok(None);
@@ -83,6 +84,7 @@ pub async fn dump(db: &Arc<Db>, format: DumpFormat) -> Result<Response, Refused>
                     let pages: Vec<u32> = (from..=count).take(PAGES as usize).collect();
                     let next = from + pages.len() as u32;
                     let images = snapshot.read(&pages).await.map_err(std::io::Error::other)?;
+                    db.read_pages(pages.len());
                     Ok::<_, std::io::Error>(Some((Bytes::from(images.concat()), next)))
                 }
             });
@@ -296,7 +298,9 @@ async fn import_file(db: &Arc<Db>, body: Body) -> Result<(), Refused> {
     let not_empty = || Refused::new(StatusCode::CONFLICT, "not_empty", "the database has tables already: import a SQLite file into a new one");
     let version = {
         let mut c = db.connect().await?;
-        if !rows(&mut c, "SELECT 1 FROM sqlite_schema LIMIT 1").await?.is_empty() {
+        let empty = rows(&mut c, "SELECT 1 FROM sqlite_schema LIMIT 1").await?.is_empty();
+        c.settle().await?;
+        if !empty {
             return Err(not_empty());
         }
         c.state().version
@@ -393,8 +397,15 @@ fn empty_page() -> Bytes {
 }
 
 async fn import_sql(db: &Arc<Db>, body: Body, cfg: &Config) -> Result<(), Refused> {
-    let bounds = Bounds { read_only: false, time_ms: cfg.statement_time.as_millis() as u64, answer_bytes: 1 << 40, truncate: false };
     let mut c = db.connect().await?;
+    let done = load_sql(db, &mut c, body, cfg).await;
+    // (Also before an error: it may tell of a row that another connection wrote just now.)
+    c.settle().await?;
+    done
+}
+
+async fn load_sql(db: &Arc<Db>, c: &mut Conn, body: Body, cfg: &Config) -> Result<(), Refused> {
+    let bounds = Bounds { read_only: false, time_ms: cfg.statement_time.as_millis() as u64, answer_bytes: 1 << 40, truncate: false };
     // (As SQLite's own shell loads a dump: its tables come in any order.)
     c.sequence("PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE;".into(), bounds).await?;
     let mut body = body.into_data_stream();
@@ -438,5 +449,5 @@ async fn import_sql(db: &Arc<Db>, body: Body, cfg: &Config) -> Result<(), Refuse
     }
     c.sequence(ready, bounds).await?;
     c.sequence("COMMIT".into(), bounds).await?;
-    Ok(c.settle().await?)
+    Ok(())
 }
