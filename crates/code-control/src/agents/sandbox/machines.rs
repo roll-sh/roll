@@ -43,6 +43,11 @@ pub const HOME: &str = "/home/roll";
 /// drops to from root and which owns the home disk of a two-user sandbox.
 const ROLL_UID: u32 = 10_001;
 
+/// How many times a call refused by the service's request rate waits and is asked again, and the
+/// longest one wait.
+const RATE_WAITS: usize = 4;
+const RATE_WAIT_MAX: Duration = Duration::from_secs(3);
+
 #[derive(Clone)]
 pub struct MachinesConfig {
     /// `ROLL_MACHINES_API_KEY` (`mk_…`), a tenant key of the machines service.
@@ -283,7 +288,21 @@ impl Machines {
         self.image.read().unwrap_or_else(|e| e.into_inner()).image.clone()
     }
 
+    /// A call, asked again after a pause when roll went over its own request rate: the service
+    /// refuses those before it does anything, and a look at every sandbox can go over it. A plan's
+    /// limit isn't waited for here ([`Answer::plan_limit`]).
     async fn call(&self, method: Method, path: &str, query: &[(&str, &str)], body: Option<&Value>, cap: usize) -> Result<Answer, BackendError> {
+        for _ in 0..RATE_WAITS {
+            let a = self.call_once(method.clone(), path, query, body, cap).await?;
+            if a.status != StatusCode::TOO_MANY_REQUESTS || a.code() != "rate_limited" || a.plan_limit().is_some() {
+                return Ok(a);
+            }
+            tokio::time::sleep(Duration::from_secs(a.retry_after.unwrap_or(1)).clamp(Duration::from_millis(200), RATE_WAIT_MAX)).await;
+        }
+        self.call_once(method, path, query, body, cap).await
+    }
+
+    async fn call_once(&self, method: Method, path: &str, query: &[(&str, &str)], body: Option<&Value>, cap: usize) -> Result<Answer, BackendError> {
         let mut url = format!("{}{path}", self.config.url.trim_end_matches('/'));
         if !query.is_empty() {
             url.push('?');
