@@ -407,6 +407,103 @@ async fn table_locks_exclude_each_other_and_take_part_in_deadlocks() {
     assert_eq!(begin(&db).get(&key(1)).await.unwrap(), Some("one".into()));
 }
 
+/// INSERT says 1062, and the application looks for the row, maybe on another connection.
+#[tokio::test]
+async fn a_row_an_insert_failed_on_is_found() {
+    let (bucket, _s, db) = database(StoreOptions::default()).await;
+    bucket.hold(Some("dblog/seg"));
+    let one = begin(&db);
+    insert(&one, 1, "there").await.unwrap();
+    let stores = tokio::spawn(one.commit());
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let two = begin(&db);
+    assert_eq!(insert(&two, 1, "again").await.unwrap(), Inserted::Duplicate("there".into()));
+    // It hears of it when it's sure.
+    let told = tokio::spawn(two.rollback());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!told.is_finished());
+    // Meanwhile its lock is gone.
+    let three = begin(&db);
+    three.get_locked(&index(), &key(1), LockMode::Exclusive, OnLocked::NoWait).await.unwrap().unwrap();
+    drop(three);
+    bucket.hold(None);
+    told.await.unwrap();
+    assert_eq!(begin(&db).get(&key(1)).await.unwrap(), Some("there".into()));
+    stores.await.unwrap().unwrap();
+}
+
+/// ALTER TABLE that fails half way and starts over: what it wrote goes with the drop, in memory or
+/// on disk, and what it writes after it stays.
+#[tokio::test]
+async fn a_drop_takes_the_transactions_own_rows_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_b, _s, db) = database(StoreOptions { tx_memory: 20 << 10, spill_dir: Some(dir.path().into()), ..Default::default() }).await;
+    for n in [10, 1000] {
+        let tx = begin(&db);
+        for i in 0..n {
+            tx.load(key(i), Some(noise(i, 100))).await.unwrap();
+        }
+        tx.drop_range(&index()).unwrap();
+        tx.load(key(5), Some("after".into())).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(all(&begin(&db)).await, [(key(5), "after".into())], "{n} rows");
+    }
+}
+
+#[tokio::test]
+async fn the_node_bounds_what_all_transactions_spill() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_b, store, db) = database(StoreOptions { tx_memory: 20 << 10, spill_dir: Some(dir.path().into()), spill_bytes_all: 200 << 10, ..Default::default() }).await;
+    let (one, two) = (begin(&db), begin(&db));
+    let mut n = 0;
+    let e = loop {
+        let tx = if n % 2 == 0 { &one } else { &two };
+        match tx.load(key(n), Some(noise(n, 500))).await {
+            Ok(()) => n += 1,
+            Err(e) => break e,
+        }
+        assert!(n < 2000);
+    };
+    assert!(matches!(e, Error::TooLarge(_)), "{e}");
+    assert!(store.stats().spilled_bytes < 300 << 10);
+    drop((one, two));
+    assert_eq!(store.stats().spilled_bytes, 0);
+}
+
+/// Storage takes tables slower than transactions come: they wait, and memory stays bounded.
+#[tokio::test(start_paused = true)]
+async fn writers_wait_when_the_node_is_behind() {
+    let bucket = Bucket::new(1, Faults::default());
+    let options = StoreOptions { memtable_bytes: 1 << 20, memtables_bytes: 300 << 10, ..Default::default() };
+    let (_, store) = node(&bucket, options).await;
+    bucket.faults.lock().speed = 400_000;
+    let mut writers = Vec::new();
+    for n in 0..6 {
+        let id = format!("mysql/{n}");
+        store.create(&id, DAY).await.unwrap();
+        let db = store.open(&id).await.unwrap();
+        writers.push(tokio::spawn(async move {
+            for from in (0..3000).step_by(100) {
+                let tx = begin(&db);
+                for i in from..from + 100 {
+                    tx.load(key(i), Some(noise(i, 100))).await.unwrap();
+                }
+                tx.commit().await.unwrap();
+            }
+        }));
+    }
+    let mut most = 0;
+    while writers.iter().any(|w| !w.is_finished()) {
+        most = most.max(store.stats().unflushed_bytes);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    for w in writers {
+        w.await.unwrap();
+    }
+    // 4 MB were written. Twice the limit, and a transaction of each that came just before.
+    assert!(most < (2 * 300 << 10) + 6 * 2 * 23_000, "{most} bytes");
+}
+
 /// KILL QUERY: a wait that is given up leaves the queue, and the transaction goes on.
 #[tokio::test]
 async fn a_statement_can_be_dropped_while_it_waits() {
