@@ -646,7 +646,7 @@ async fn storage_that_does_not_answer_is_asked_again_and_a_client_is_told() {
     let began = tokio::time::Instant::now();
     other.durable(later).await.unwrap();
     t.durable(lsn).await.unwrap();
-    assert!(began.elapsed() < Duration::from_secs(12), "{:?}", began.elapsed());
+    assert!(began.elapsed() < Duration::from_secs(45), "{:?}", began.elapsed());
     assert_eq!(log.waiting_for(), None);
 }
 

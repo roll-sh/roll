@@ -11,7 +11,7 @@ use object_store::{CopyOptions, GetOptions, GetResult, ListResult, MultipartUplo
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
 #[derive(Debug, Default)]
@@ -22,6 +22,8 @@ pub struct Counters {
     lists: AtomicU64,
     bytes_put: AtomicU64,
     bytes_got: AtomicU64,
+    /// Requests in a row that got no answer in time, up to three.
+    silent: AtomicU32,
 }
 
 impl Counters {
@@ -86,10 +88,16 @@ impl Counted {
 /// store under this one has its own patience with answers that say to come again.
 const TRIES: u32 = 4;
 
-/// Wait for `answer` as long as `bytes` may take.
-async fn within<T>(bytes: usize, answer: impl Future<Output = Result<T>>) -> Option<Result<T>> {
-    let limit = tuning().answer + Duration::from_micros(bytes as u64);
-    tokio::time::timeout(limit, answer).await.ok()
+impl Counters {
+    /// Wait for `answer` as long as `bytes` may take. After one that didn't come the next may take twice as
+    /// long, and so on up to eight times: a line that is only slow must not be asked for ever.
+    async fn within<T>(&self, bytes: usize, answer: impl Future<Output = Result<T>>) -> Option<Result<T>> {
+        let silent = self.silent.load(Relaxed);
+        let limit = (tuning().answer + Duration::from_micros(bytes as u64)) * (1 << silent);
+        let r = tokio::time::timeout(limit, answer).await.ok();
+        self.silent.store(if r.is_some() { 0 } else { (silent + 1).min(3) }, Relaxed);
+        r
+    }
 }
 
 fn silent(location: &Path) -> object_store::Error {
@@ -103,7 +111,7 @@ impl ObjectStore for Counted {
         sized(&self.sizes, location.as_ref(), bytes as u64);
         for _ in 0..if matches!(opts.mode, PutMode::Overwrite) { TRIES } else { 1 } {
             self.counters.put(bytes);
-            if let Some(r) = within(bytes, self.inner.put_opts(location, payload.clone(), opts.clone())).await {
+            if let Some(r) = self.counters.within(bytes, self.inner.put_opts(location, payload.clone(), opts.clone())).await {
                 return r;
             }
         }
@@ -119,7 +127,7 @@ impl ObjectStore for Counted {
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
         for _ in 0..TRIES {
             self.counters.gets.fetch_add(1, Relaxed);
-            if let Some(r) = within(0, self.inner.get_opts(location, options.clone())).await {
+            if let Some(r) = self.counters.within(0, self.inner.get_opts(location, options.clone())).await {
                 let r = r?;
                 if !options.head {
                     self.counters.bytes_got.fetch_add(r.range.end - r.range.start, Relaxed);
