@@ -33,8 +33,9 @@ use tokio::time::{sleep, timeout};
 
 const SECRET: &str = "mysql nodes test secret";
 const MS: Duration = Duration::from_millis(1);
-/// What a statement gets when its database moves.
-const GRACE: Duration = Duration::from_millis(700);
+/// What statements and transactions get when their database moves: as on a real node, more than is
+/// between a lease that ran out and its next holder.
+const GRACE: Duration = Duration::from_millis(3000);
 
 /// What all nodes share.
 struct World {
@@ -95,10 +96,19 @@ impl Machine {
         self.runtime.as_ref().expect("it runs").spawn(f).await.unwrap()
     }
 
-    /// A new database, made on this machine: its id and URL.
+    /// A new database, made on this machine: its id and URL. (Object storage may refuse something.)
     async fn create(&self, name: &str) -> (String, String) {
         let (node, name) = (self.node.clone(), name.to_string());
-        self.run(async move { node.create(&name).await }).await
+        let made = async move {
+            for _ in 0..5 {
+                let (status, d) = node.call("POST", "/v1/mysql/databases", serde_json::json!({ "name": name })).await;
+                if status.is_success() {
+                    return (d["id"].as_str().unwrap().into(), d["user"]["url"].as_str().unwrap().into());
+                }
+            }
+            panic!("a database can't be made");
+        };
+        self.run(made).await
     }
 
     fn has(&self, id: &str) -> bool {
@@ -127,11 +137,13 @@ fn lease(id: &str) -> String {
     format!("mysql:db:{id}")
 }
 
-/// Which of `all` has database `id`, once one does.
+/// Which of `all` has database `id`, once it's where it stays: made on one node, it may belong on
+/// another.
 async fn owner(all: &[Machine], id: &str) -> usize {
     let found = async {
         loop {
-            if let Some(n) = all.iter().position(|m| m.has(id)) {
+            let home = |m: &Machine| m.cluster.preferred(&lease(id)).is_some_and(|n| n.id == m.cluster.node_id());
+            if let Some(n) = all.iter().position(|m| m.has(id) && home(m)) {
                 return n;
             }
             sleep(MS * 10).await;
@@ -187,31 +199,29 @@ async fn a_transaction_that_is_open_when_its_database_moves() {
     assert_eq!(rows(&mut other).await, [1, 2]);
 }
 
-/// The statement began when the node had the lease. When it's done another node has it, with a newer
-/// commit: nothing that was read here may be told.
+/// A transaction is open on a node that loses its lease and doesn't notice; another node takes the
+/// database, and a commit is acknowledged there. The first read of that transaction can't miss it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn what_was_read_under_a_lost_lease_is_not_told() {
+async fn a_node_without_the_lease_answers_nothing() {
     let (_w, all, id, url) = pair("mysql_lost_lease").await;
     let at = owner(&all, &id).await;
-    let (mut old, mut new) = (all[at].node.connect(&url).await.unwrap(), all[1 - at].node.connect(&url).await.unwrap());
-    let running = tokio::spawn(async move { old.query::<(i64, i64), _>("SELECT (SELECT COUNT(*) FROM t), SLEEP(4)").await });
-    sleep(MS * 200).await;
+    let mut old = all[at].node.connect(&url).await.unwrap();
+    old.query_drop("BEGIN").await.unwrap();
+    old.query_drop("SELECT @@version").await.unwrap();
     // It neither renews its leases nor hears that they are gone.
     all[at].cluster.fault_freeze(true);
-    timeout(MS * 10_000, async { while all[at].has(&id) { sleep(MS * 10).await } }).await.expect("its lease is over");
-    // The connection that came through the other node ended; a new one finds the new owner.
     let insert = async {
-        while new.query_drop("INSERT INTO t VALUES (1)").await.is_err() {
-            sleep(MS * 50).await;
-            if let Ok(c) = all[1 - at].node.connect(&url).await {
-                new = c;
+        while !all[1 - at].has(&id) {
+            if let Ok(mut c) = all[1 - at].node.connect(&url).await {
+                let _ = c.query_drop("DO 1").await;
             }
+            sleep(MS * 20).await;
         }
+        all[1 - at].node.connect(&url).await.unwrap().query_drop("INSERT INTO t VALUES (1)").await.unwrap();
     };
     timeout(MS * 15_000, insert).await.expect("the other node takes over");
-    assert!(all[1 - at].has(&id) && !all[at].has(&id));
-    let told = timeout(MS * 15_000, running).await.unwrap().unwrap();
-    assert!(told.is_err() || told.as_ref().is_ok_and(|r| r[0].0 == 1), "{told:?}");
+    let told = timeout(MS * 5000, old.query::<i64, _>("SELECT COUNT(*) FROM t")).await.unwrap();
+    assert!(told.as_ref().is_err() || told.as_ref().is_ok_and(|r| r == &[1]), "{told:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -411,6 +421,10 @@ impl Client {
             }
             85..92 => {
                 self.soon("BEGIN", c.query_drop("BEGIN")).await?;
+                // Its snapshot is of its first read, whatever happened to the node since.
+                if self.rng.gen_bool(0.7) {
+                    sleep(MS * self.rng.gen_range(0..2500)).await;
+                }
                 let first = self.read(c, "SELECT k, v, m FROM acc".into()).await?;
                 sleep(MS * self.rng.gen_range(0..200)).await;
                 let again: Vec<(u32, u64, i64)> = self.soon("a read", c.query("SELECT k, v, m FROM acc")).await?;
