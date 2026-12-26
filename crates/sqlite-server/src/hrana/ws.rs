@@ -281,7 +281,10 @@ async fn run(s: Arc<Server>, who: Arc<Who>, mut todo: mpsc::Receiver<(i32, Task)
         let mut closed = false;
         match find(&s, &who).await.and_then(|caller| Ok((s.share(Kind::Request, &caller)?, caller))) {
             Err(e) => {
-                stream = None;
+                // (A transaction ends here: what the client sends next must not run outside of it.)
+                if let Some(st) = &mut stream {
+                    st.expire();
+                }
                 cursors.clear();
                 done.push((next.0, Err(e.into())));
             }
@@ -290,6 +293,11 @@ async fn run(s: Arc<Server>, who: Arc<Who>, mut todo: mpsc::Receiver<(i32, Task)
                     // (Another token may have come since, even one of another database.)
                     Some(st) if st.caller.database.id() == caller.database.id() => {
                         st.caller = caller;
+                        st
+                    }
+                    Some(st) if st.dead() || !st.autocommit() => {
+                        cursors.clear();
+                        st.expire();
                         st
                     }
                     other => {
@@ -301,7 +309,12 @@ async fn run(s: Arc<Server>, who: Arc<Who>, mut todo: mpsc::Receiver<(i32, Task)
                 loop {
                     let (id, task) = next;
                     closed = matches!(task, Task::Request(Request::Close));
-                    done.push((id, one(st, &mut cursors, task, &s.cfg).await));
+                    let answer = tokio::select! {
+                        // (The client is gone: so is what it asked for.)
+                        _ = answers.closed() => return,
+                        answer = one(st, &mut cursors, task, &s.cfg) => answer,
+                    };
+                    done.push((id, answer));
                     if closed || done.len() >= QUEUE {
                         break;
                     }

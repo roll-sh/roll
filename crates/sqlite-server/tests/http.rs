@@ -239,9 +239,12 @@ async fn hrana_over_a_websocket() {
     ask(&mut ws, 17, json!({ "type": "open_stream", "stream_id": 1 })).await;
     let a = ask(&mut ws, 18, on(1, execute("SELECT count(*) FROM t"))).await;
     assert_eq!(a["response"]["result"]["rows"][0][0]["value"], "2");
-    // A token that's revoked stops at the next request.
+    // A token that's revoked stops at the next request, and with it a transaction: it doesn't go on when the token is good again.
+    ask(&mut ws, 21, on(1, execute("BEGIN IMMEDIATE"))).await;
     *node.revoked.lock() = Some("full".into());
     assert_eq!(ask(&mut ws, 19, on(1, execute("SELECT 1"))).await["error"]["code"], "unauthorized");
+    *node.revoked.lock() = None;
+    assert_eq!(ask(&mut ws, 22, on(1, execute("INSERT INTO t VALUES (4)"))).await["error"]["code"], "TRANSACTION_CLOSED");
     // Breaking the protocol ends the socket.
     say(&mut ws, json!({ "type": "request", "request_id": 20, "request": { "type": "open_stream", "stream_id": 1 } })).await;
     assert_eq!(hear(&mut ws).await["closed"], "the stream 1 is open already");
