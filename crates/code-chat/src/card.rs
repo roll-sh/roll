@@ -127,7 +127,33 @@ impl StatusCard {
     }
 }
 
+/// Characters of a request's title and detail that Slack and Discord both show, as Slack counts them
+/// (`&`, `<` and `>` are written longer): the shorter of each one's limits, less what they add.
+const WHOLE_TITLE: usize = 256;
+const WHOLE_DETAIL: usize = 2900;
+
+/// Whether `s` holds characters that hide, turn around the text beside them, or break a line where
+/// none is seen: what a person reads isn't what it says then.
+fn hides(s: &str) -> bool {
+    s.contains(|c: char| matches!(c, '\u{0085}' | '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{180e}' | '\u{2028}' | '\u{2029}' | '\u{3164}' | '\u{e0000}'..='\u{e0fff}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
+}
+
+/// The start of a detail a card can't show whole.
+pub fn start_of(detail: &str) -> String {
+    let start: String = detail.chars().take(1_500).collect();
+    if start.len() < detail.len() { start + "…" } else { start }
+}
+
 impl RequestCard {
+    /// Whether both platforms show all of it. A card asking for a yes has none on it otherwise:
+    /// nobody approves what they couldn't see.
+    pub fn is_whole(&self) -> bool {
+        let detail = self.detail.as_deref().unwrap_or_default();
+        let long = |s: &str| crate::slack::escape(s).chars().count();
+        // A fence in it is broken up with a character of its own.
+        long(&self.title) <= WHOLE_TITLE && long(detail) + detail.matches("```").count() <= WHOLE_DETAIL && !hides(&self.title) && !hides(detail)
+    }
+
     /// Plain fallback text.
     pub fn text(&self) -> String {
         match &self.kind {

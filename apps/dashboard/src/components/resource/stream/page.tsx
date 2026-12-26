@@ -5,7 +5,7 @@ import { ApiError } from "@/lib/roll-api";
 import { usePageAddress } from "../address";
 import { ResourcePage } from "../head";
 import type { KindPage, PageProps } from "../page";
-import { noRole } from "../people";
+import { OnlyRoll } from "../people";
 import { Gone, Heard, Say } from "../states";
 import { Connect } from "./connect";
 import { at, OpenStream, streamAhead, useGroups, useStream } from "./data";
@@ -17,7 +17,7 @@ import { Settings } from "./settings";
 import { Topics } from "./topics";
 import "./flow.css";
 
-function Page({ card, project }: PageProps) {
+function Page({ card }: PageProps) {
   const { asked, go } = usePageAddress();
   const heard = useStream(card.ref);
   const groups = useGroups(card.ref);
@@ -27,7 +27,7 @@ function Page({ card, project }: PageProps) {
   const open = useMemo(() => (stream ? { id: card.ref, stream, heard, groups } : null), [card.ref, stream, heard, groups]);
   // For now only whoever runs this roll gets an answer.
   if (heard.error instanceof ApiError && (heard.error.status === 401 || heard.error.status === 403))
-    return <ResourcePage state="Not open to you" tone="quiet" places={{ overview: <Say title="You can't open this stream">For now only the people who run this roll can open streams.{noRole(project)}</Say> }} />;
+    return <ResourcePage state="Not open to you" tone="quiet" places={{ overview: <Say title="You can't open this stream"><OnlyRoll /></Say> }} />;
   if (heard.error instanceof ApiError && heard.error.status === 404) return <ResourcePage state="Deleted" tone="quiet" places={{}}><Gone /></ResourcePage>;
   const first = stream?.topic_list[0]?.name;
   const shown = (place: ReactNode) => <Heard of={heard} what="this stream">{() => place}</Heard>;

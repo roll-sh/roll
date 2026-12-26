@@ -27,6 +27,7 @@ impl IntoResponse for Error {
             Error::Conflict(_) => (StatusCode::CONFLICT, Some("conflict")),
             Error::Forbidden(_) => (StatusCode::FORBIDDEN, Some("forbidden")),
             Error::SpendCap(_) => (StatusCode::PAYMENT_REQUIRED, Some("spend_cap_reached")),
+            Error::CiMinutes(_) => (StatusCode::PAYMENT_REQUIRED, Some("ci_minutes_used")),
             Error::Off => (StatusCode::SERVICE_UNAVAILABLE, Some("billing_off")),
             Error::Upstream(_) => (StatusCode::BAD_GATEWAY, Some("upstream")),
             Error::Db(e) => {
@@ -151,7 +152,7 @@ async fn plans(State(b): S) -> R {
         // roll's own plan isn't one to buy or pick: it's never listed.
         "plans": b.plans().0.iter().filter(|p| !p.internal).map(|p| json!({
             "id": p.id, "name": p.name, "price_usd": crate::money::usd(p.price_nanos), "included_usd": crate::money::usd(p.included_nanos),
-            "asleep_free_gb": p.asleep_free_gb, "cap": p.cap, "checkout": p.checkout, "quotas": p.quotas,
+            "asleep_free_gb": p.asleep_free_gb, "cap": p.cap, "checkout": p.checkout, "quotas": p.quotas, "ci": p.ci,
         })).collect::<Vec<_>>(),
         "machines": {
             "per": "hour, billed per millisecond",
@@ -160,6 +161,11 @@ async fn plans(State(b): S) -> R {
             "premium": [{ "up_to_memory_gb": 32, "factor": "1.00" }, { "up_to_memory_gb": 64, "factor": "1.05" }],
             "minimum_per_start_minutes": 10,
             "minimum_from_memory_gb": 64,
+        },
+        "ci": {
+            "per": "minute, billed per millisecond",
+            "vcpu_usd": crate::money::usd(crate::ci::price(1000, 60_000)),
+            "memory_gb_per_vcpu": crate::ci::MB_PER_VCPU / 1024,
         },
     })))
 }

@@ -1776,8 +1776,12 @@ pub async fn token(api: &Api, json_out: bool, cmd: Token, credential: &Credentia
                 return Ok(());
             }
             let list = answer["tokens"].as_array().cloned().unwrap_or_default();
-            if list.is_empty() {
+            let policy = answer["policy"].as_array().cloned().unwrap_or_default();
+            if list.is_empty() && policy.is_empty() {
                 println!("nothing needs attention");
+            }
+            for e in &policy {
+                println!("policy {}[{}] doesn't do what it says: {}: change it in the policy (roll access policy)", s(&e["list"]), e["index"], s(&e["why"]));
             }
             // Narrower rules are the hourly scan's, so they say when it ran.
             let scanned = when(&answer["computed_at"]);
@@ -1790,6 +1794,8 @@ pub async fn token(api: &Api, json_out: bool, cmd: Token, credential: &Credentia
                         "expire" => format!("roll token edit {} --expires 30d", s(&c["grant"]["id"])),
                         "limit_addresses" => format!("roll token edit {} --ip <cidr>", s(&c["grant"]["id"])),
                         "limit_rate" => format!("roll token edit {} --rate <n>", s(&c["grant"]["id"])),
+                        // The whole rule set is replaced, so it's named as it stands.
+                        "edit" => format!("roll token show {}, then roll token edit {} with the rules it should have", s(&c["grant"]["id"]), s(&c["grant"]["id"])),
                         "rotate_client" => "roll token client list, then roll token client rotate <mcl_…> --github owner/repo (or --public-key key.pub.pem)".to_string(),
                         // Its issuer is shared: the new identity names one project or repository.
                         "rotate_identity" => "roll token client list, then roll token client rotate <mcl_…> --issuer <its issuer> --subject <one project's or repository's subject> (e.g. --issuer https://oidc.circleci.com/org/<org id> --subject 'org/<org id>/project/<project id>/user/*')".to_string(),

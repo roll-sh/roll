@@ -594,7 +594,7 @@ export function Field(p: {
         {!typed && lost}
         {!p.lead && tiles.length > 0 && (rows.length > 0 || p.waiting || p.github || lost) && heading("New")}
         {!p.lead && grid}
-        {typed && !p.given && !p.hidden && !order.length && <p>{scope === "mcp" ? "Paste its whole address, like https://mcp.example.com" : p.missing ? p.missing : <>Nothing called {typed}. {(!scope || scope === "code") && p.takes && (p.takes === "app" ? "A Git link or an image name works too." : "A Git link works too.")}</>}</p>}
+        {typed && !p.given && !p.hidden && !order.length && <p>{p.missing ? p.missing : <>Nothing called {typed}. {(!scope || scope === "code") && p.takes && (p.takes === "app" ? "A Git link or an image name works too." : "A Git link works too.")}</>}</p>}
         {typed && lost}
       </div>
       {plainly && !from && (p.foot.folder || p.foot.file || p.foot.more) && (

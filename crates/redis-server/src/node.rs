@@ -29,7 +29,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, OwnedMutexGuard};
 
 /// What a node needs to know to serve a database.
 #[derive(Clone, Debug)]
@@ -159,6 +159,29 @@ impl std::fmt::Display for Refused {
 }
 
 impl std::error::Error for Refused {}
+
+/// A database on its way out of memory. However that ends (done, an error, a panic), afterwards it
+/// serves again if its writes still go to storage, and this node forgets it if they don't: it's
+/// never left closed, and never takes writes nobody stores.
+struct Leaving<'a> {
+    node: &'a Node,
+    db: Arc<Database>,
+}
+
+impl Drop for Leaving<'_> {
+    fn drop(&mut self) {
+        let id = &self.db.id;
+        let shipped = self.node.shipper.as_ref().is_some_and(|s| s.log_stats(id).is_some());
+        if shipped || self.node.followers.lock().contains_key(id) {
+            self.db.closed.store(false, Ordering::SeqCst);
+            self.db.evicting.store(false, Ordering::SeqCst);
+        } else {
+            // Whoever got in meanwhile goes too.
+            self.db.close_and_kick();
+            self.node.forget(id);
+        }
+    }
+}
 
 /// A database's stay on this node.
 pub trait Tenure: Send + Sync + 'static {
@@ -394,7 +417,11 @@ impl Node {
             }
             // Unloading right now: wait for it to finish, then load again.
             let lock = self.transition_lock(&spec.id);
-            drop(lock.lock().await);
+            let _g = lock.lock().await;
+            if db.closed.load(Ordering::SeqCst) && self.get_loaded(&spec.id).is_some_and(|d| Arc::ptr_eq(&d, &db)) {
+                tracing::error!(db = spec.id, "a closed database that nothing is unloading");
+                anyhow::bail!("database {} is closing; retry", spec.id);
+            }
         }
     }
 
@@ -536,11 +563,19 @@ impl Node {
         self.unload_inner(id, true).await
     }
 
+    /// Runs to its end whatever becomes of the caller: stopped halfway, the database would stay
+    /// closed.
     async fn unload_inner(&self, id: &str, force: bool) -> anyhow::Result<bool> {
+        let turn = self.transition_lock(id).lock_owned().await;
+        let Some(node) = self.me.upgrade() else { return Ok(false) };
+        persist::to_its_end(format!("unloading redis database {id}"), node.unload_now(id.to_string(), force, turn)).await
+    }
+
+    async fn unload_now(self: Arc<Self>, id: String, force: bool, _turn: OwnedMutexGuard<()>) -> anyhow::Result<bool> {
+        let id = id.as_str();
         let Some(shipper) = &self.shipper else { return Ok(false) };
-        let lock = self.transition_lock(id);
-        let _g = lock.lock().await;
         let Some(db) = self.get_loaded(id) else { return Ok(false) };
+        let leaving = Leaving { node: &self, db: db.clone() };
         if force {
             db.close_and_kick();
             // In-flight HTTP requests and connections finish their current batch.
@@ -554,8 +589,6 @@ impl Node {
             db.closed.store(true, Ordering::SeqCst);
         }
         if db.connections.load(Ordering::SeqCst) > 0 {
-            db.closed.store(false, Ordering::SeqCst);
-            db.evicting.store(false, Ordering::SeqCst);
             if force {
                 anyhow::bail!("database {id} still has clients after disconnecting them");
             }
@@ -565,7 +598,7 @@ impl Node {
         if let Some(f) = follower {
             // Replicas have nothing to flush: they're rebuilt from the primary's log.
             f.stop();
-        } else if let Err(e) = async {
+        } else {
             // Nobody is waiting on the database now: a good time to make the next load cheap.
             let st = shipper.log_stats(id).unwrap_or_default();
             if (st.based || st.segments > self.cfg.snapshots.unload_segments)
@@ -573,14 +606,9 @@ impl Node {
             {
                 tracing::warn!(db = id, error = %e, "snapshot on unload failed");
             }
-            shipper.detach(&db).await
+            shipper.detach(&db).await?;
         }
-        .await
-        {
-            db.closed.store(false, Ordering::SeqCst);
-            return Err(e);
-        }
-        self.forget(id);
+        drop(leaving);
         tracing::info!(db = id, "database unloaded");
         Ok(true)
     }

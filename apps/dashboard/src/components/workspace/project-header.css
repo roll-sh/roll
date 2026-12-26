@@ -6,6 +6,8 @@
 @media (min-width: 768px) {
   [data-titlebar] span:has(+ span > [data-more]) { flex-shrink: 1000; min-width: auto; }
 }
+/* Where the keyboard is, in roll's own blue: the browser's ring is another colour in each one. */
+[data-titlebar]:has([data-more]) :is(a, button):focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 /* Beside an open panel there isn't room for all of them: what's in "…" too goes first, so Add is always there. */
 [data-titlebar]:has([data-more]) { container: bar / inline-size; }
 @container bar (width < 700px) { [data-roomy], [data-titlebar] kbd { display: none; } }

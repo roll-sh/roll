@@ -89,9 +89,9 @@ fn replay(transcript: &Path, log: Option<PathBuf>) -> Result<i32, String> {
     let mut out = std::fs::OpenOptions::new().write(true).open("/dev/fd/3").map_err(|e| format!("fd 3: {e}"))?;
     let mut log = log.map(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).expect("log"));
     if let Some(log) = &mut log {
-        // The environment an agent's launch sets (Antigravity's harness).
+        // The environment an agent's launch sets (Antigravity's harness, Grok's memory).
         let env: BTreeMap<String, String> =
-            ["ANTIGRAVITY_HARNESS_PATH", "PYTHONUNBUFFERED"].iter().filter_map(|k| Some((k.to_string(), std::env::var(k).ok()?))).collect();
+            ["ANTIGRAVITY_HARNESS_PATH", "GROK_MEMORY", "PYTHONUNBUFFERED"].iter().filter_map(|k| Some((k.to_string(), std::env::var(k).ok()?))).collect();
         writeln!(log, "{}", json!({ "pid": std::process::id(), "env": env })).unwrap();
     }
     let ws = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap().display().to_string();
@@ -246,6 +246,7 @@ fn session_config(cwd: &Path, runtime: RuntimeMode) -> SessionConfig {
         isolated: false,
         provider: None,
         no_web: false,
+        no_memory: false,
     }
 }
 
@@ -345,6 +346,12 @@ fn read_log(path: &Path) -> Vec<Value> {
         .map(|l| serde_json::from_str(l).unwrap())
         .filter(|v: &Value| v.get("pid").is_none())
         .collect()
+}
+
+/// What an agent's launch set in its environment, from the first line the fake logs.
+fn launch_env(dir: &Path) -> Value {
+    let log = std::fs::read_to_string(dir.join("log.ndjson")).unwrap();
+    serde_json::from_str::<Value>(log.lines().next().unwrap()).unwrap()["env"].clone()
 }
 
 /// The fake's pid, from the first line it logs.
@@ -761,17 +768,19 @@ async fn grok_plan_questions() {
     h.session.respond(&id, &Response::Answers { answers }).await.unwrap();
     assert_eq!(h.turn_end().await, TurnEnd::Completed);
     let ws = h.ws();
+    assert_eq!(launch_env(h.dir.path()), json!({}), "a person's session keeps Grok's memory");
     let (events, _) = h.finish().await;
     golden("grok_plan_questions", &events, &ws);
 }
 
 /// Subagents' own sessions report under other session ids: only the parent's `Task` tools show,
-/// as subagents with their results.
+/// as subagents with their results. A bot's session: Grok's own memory is off.
 #[tokio::test]
 async fn grok_subagent_lineage() {
-    let mut h = Harness::open("grok_subagent_lineage", RuntimeMode::FullAccess).await;
+    let mut h = Harness::open_with("grok_subagent_lineage", RuntimeMode::FullAccess, |c| c.no_memory = true).await;
     assert_eq!(h.turn(&prompts("grok_subagent_lineage")[0]).await, TurnEnd::Completed);
     let ws = h.ws();
+    assert_eq!(launch_env(h.dir.path()), json!({ "GROK_MEMORY": "0" }));
     let (events, _) = h.finish().await;
     golden("grok_subagent_lineage", &events, &ws);
     assert_eq!(messages(&events), ["Audit complete."]);

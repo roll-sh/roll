@@ -378,7 +378,7 @@ pub struct Store {
 }
 
 /// A shard being opened: its latest commit point and the WAL ranges to replay past it.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ShardRecovery {
     pub cluster: String,
     pub shard: ShardId,

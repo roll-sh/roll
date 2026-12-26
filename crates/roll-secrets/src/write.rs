@@ -1,7 +1,7 @@
 //! Changes (docs/secrets.md, "Changes and versions"): every write is one atomic batch on one
 //! environment that makes a version per key, numbered by the project's `seq`.
 
-use crate::access::{Action, Caller, Scope};
+use crate::access::{Action, Caller, Scope, Takes};
 use crate::crypto::{Dek, value_aad};
 use crate::envs::{self, EnvRow};
 use crate::events::{Event, Kind};
@@ -272,10 +272,23 @@ pub(crate) const CLOSED: &str = "EXISTS (SELECT 1 FROM versions s WHERE s.secret
 
 /// The last change at which each shared key of an environment was sensitive, by (folder, key): a
 /// request opened before it shows none of the key's fingerprints or values. `i64::MAX` for one
-/// that's sensitive now.
+/// that's sensitive now. A folder it was moved out of has it until the move: a move takes the
+/// versions along, and a request opened before still names that folder.
 pub(crate) fn sensitive_until(c: &Conn<'_>, env_id: &str) -> Result<HashMap<(String, String), i64>> {
     let rows = c.query("SELECT path, key, MAX(seq) FROM versions WHERE env_id = ? AND owner = '' AND tags LIKE '%\"sensitive\"%' GROUP BY path, key", [env_id], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))?;
     let mut until: HashMap<_, _> = rows.into_iter().collect();
+    let moves: Vec<(String, String, i64, i64)> = c.query(
+        "SELECT v.key, v.what, v.seq, s.top FROM versions v
+         JOIN (SELECT secret_id, MAX(seq) AS top FROM versions WHERE env_id = ? AND owner = '' AND tags LIKE '%\"sensitive\"%' GROUP BY secret_id) s ON s.secret_id = v.secret_id
+         WHERE v.env_id = ? AND v.what LIKE 'moved from %'",
+        [env_id, env_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    for (key, what, moved, sensitive) in moves {
+        let Some(from) = what.strip_prefix("moved from ") else { continue };
+        let seq = until.entry((from.to_string(), key)).or_insert(0);
+        *seq = (*seq).max(moved.min(sensitive));
+    }
     until.extend(sensitive_now(c, env_id)?.into_iter().map(|at| (at, i64::MAX)));
     Ok(until)
 }
@@ -293,9 +306,17 @@ type Credential = (BTreeMap<String, Value>, Json);
 
 /// A credential issued while preparing a write, revoked again if the write fails.
 pub(crate) struct Fresh {
-    kind: String,
-    r#ref: String,
+    link: Link,
     handle: Json,
+    /// Who links it, when they reached the resource as it was issued: asked again in the write
+    /// that keeps it ([`Secrets::still_reached`]). Whether the project still has it is always asked.
+    by: Option<String>,
+    /// Whether the resource was at home in the project before it was issued.
+    homed: bool,
+    /// The folder it's for, when a key there with an equal link has lost its credential
+    /// ([`crate::sweep::spent`]): that key may be given a new one meanwhile
+    /// ([`Secrets::login_beside`]).
+    beside: Option<String>,
 }
 
 pub(crate) struct Prepared {
@@ -836,6 +857,7 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
                 // set there, the mover may reveal it.
                 for r in opened.as_ref().map(|v| crate::refs::refs(v.expose())).unwrap_or_default() {
                     let Some(e) = r.env.as_deref().filter(|e| *e != env.slug || r.path != item.path) else { continue };
+                    caller.kept(Action::Reveal, &Scope::at(project, e, &r.path).key(&r.key))?;
                     if !caller.allows(Action::Reveal, &Scope::at(project, e, &r.path).key(&r.key)) {
                         return Err(Error::Forbidden(format!("{} references {}, which you may not reveal: everyone who reads {} would read it", item.key, r.display(), item.path)));
                     }
@@ -964,8 +986,10 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
                 // Who vouches for the link: whoever wrote it, through any later change that keeps
                 // it (a comment, tags, a rotation), so a rotation never becomes its writer. A
                 // person's token or an admin's session is the person, never the token: what they
-                // linked acts at their rights now (`linker_reaches`).
-                let linked_by = match (&link_now, link_changed) {
+                // linked acts at their rights now (`linker_reaches`). The same link written again
+                // for a new credential, its own having ended (`prepare`), has a new writer too.
+                let issued = matches!(link, Some(Some(_))) && link_state.is_some();
+                let linked_by = match (&link_now, link_changed || issued) {
                     (None, _) => None,
                     (Some(_), true) => Some(caller.made_by().to_string()),
                     (Some(_), false) => cur.as_ref().and_then(|c| c.linked_by.clone()),
@@ -1008,14 +1032,15 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
         let recheck = format!("{}secret_id", crate::intercept::RECHECK_HOLDERS);
         steps.in_list_then(&recheck, &[], &gone, ")");
         // A key's row keeps its id: an existing one is updated in place. A failed rotation's mark
-        // (health's `rotation_failing`) ends with the value or link it was about: set by hand,
-        // unlinked or linked elsewhere, there's nothing failing any more.
+        // (health's `rotation_failing`) ends with the value, link or credential it was about: set
+        // by hand, unlinked, linked elsewhere or on a new credential (whose name can be the old
+        // one's), there's nothing failing any more.
         steps.insert(
             "INSERT INTO secrets (id, project_id, env_id, path, key, owner, version, value, fp, comment, tags, link, link_state, refs, updated_at, updated_by, expires_at, weak, public, linked_by)",
             " ON CONFLICT (id) DO UPDATE SET path = excluded.path, version = excluded.version, value = excluded.value, fp = excluded.fp, comment = excluded.comment, tags = excluded.tags, link = excluded.link,
                link_state = excluded.link_state, refs = excluded.refs, updated_at = excluded.updated_at, updated_by = excluded.updated_by, expires_at = excluded.expires_at, weak = excluded.weak, public = excluded.public, linked_by = excluded.linked_by,
-               rotation_error = CASE WHEN excluded.fp = secrets.fp AND COALESCE(excluded.link, '') = COALESCE(secrets.link, '') THEN secrets.rotation_error ELSE NULL END,
-               rotation_failed_at = CASE WHEN excluded.fp = secrets.fp AND COALESCE(excluded.link, '') = COALESCE(secrets.link, '') THEN secrets.rotation_failed_at ELSE NULL END",
+               rotation_error = CASE WHEN excluded.fp = secrets.fp AND COALESCE(excluded.link, '') = COALESCE(secrets.link, '') AND COALESCE(excluded.link_state, '') = COALESCE(secrets.link_state, '') THEN secrets.rotation_error ELSE NULL END,
+               rotation_failed_at = CASE WHEN excluded.fp = secrets.fp AND COALESCE(excluded.link, '') = COALESCE(secrets.link, '') AND COALESCE(excluded.link_state, '') = COALESCE(secrets.link_state, '') THEN secrets.rotation_failed_at ELSE NULL END",
             20,
             &sets,
             |w, v| {
@@ -1073,8 +1098,9 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
     for (cred, (link, state, held, now_)) in dropped_credentials {
         let still: i64 = c.query_row("SELECT COUNT(*) FROM secrets WHERE env_id = ? AND link_state LIKE ?", [env.id.as_str(), &format!("%\"credential\":\"{cred}\"%")], |r| r.get(0))?;
         if still == 0 && let Some(handle) = state.get("handle") {
-            let at = if now_ { now } else { now + link.grace_minutes() as i64 * 60_000 };
-            retire(c, env, &link, handle, &held, &caller.principal, at, now)?;
+            // A leaked one still waiting for the one that takes its place here gets no grace.
+            let at = if now_ || crate::sweep::spent(Some(&state)) { now } else { now + link.grace_minutes() as i64 * 60_000 };
+            retire(c, env, &link, (handle, crate::moves::homed(&state)), &held, &caller.principal, at, now)?;
             if now_ {
                 ended_now.extend(held.into_iter().map(|(_, k, _)| k));
             }
@@ -1169,12 +1195,13 @@ pub(crate) type Held = (String, String, i64);
 
 /// A credential no secret holds any more: revoked by the sweeper at `at`. `held`: the key versions
 /// that held it (`leases.held`), so it can be retired sooner ([`Secrets::retire_previous_now`]).
+/// `homed`: what it was made knowing of its resource's home ([`crate::moves::homed`]).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn retire(c: &Conn<'_>, env: &EnvRow, link: &Link, handle: &Json, held: &[Held], by: &str, at: i64, now: i64) -> Result<()> {
+pub(crate) fn retire(c: &Conn<'_>, env: &EnvRow, link: &Link, (handle, homed): (&Json, Option<bool>), held: &[Held], by: &str, at: i64, now: i64) -> Result<()> {
     let held = (!held.is_empty()).then(|| json(&held));
     c.execute(
-        "INSERT INTO leases (id, project_id, env_id, key, kind, link, handle, consumer, issued_at, expires_at, revoked_at, held) VALUES (?, ?, ?, '', 'retired', ?, ?, ?, ?, ?, NULL, ?)",
-        params![names::new_id("lse", 16), env.project_id, env.id, json(link), json(handle), by, now, at, held],
+        "INSERT INTO leases (id, project_id, env_id, key, kind, link, handle, consumer, issued_at, expires_at, revoked_at, held, homed) VALUES (?, ?, ?, '', 'retired', ?, ?, ?, ?, ?, NULL, ?, ?)",
+        params![names::new_id("lse", 16), env.project_id, env.id, json(link), json(handle), by, now, at, held, homed.map(i64::from)],
     )?;
     Ok(())
 }
@@ -1315,6 +1342,12 @@ fn per_environment(key: &str, added: bool, from_link: Option<&Link>, to_link: Op
     crate::strength::names_credential(&k).then(|| "a credential, by its name: each environment has its own".into())
 }
 
+/// Whether `by` may still `what` couldn't be looked up (`e`, for the log).
+pub(crate) fn right_unread(by: &str, what: &str, e: &str) -> Error {
+    tracing::warn!("whether {by} may still {what} couldn't be looked up: {e}");
+    Error::Unread(format!("roll couldn't check just now whether {by} may still {what}"))
+}
+
 impl Secrets {
     /// Issue the managed credentials `items` link to (outside any transaction), and check every
     /// link: its kind, field, mode, and that the resource is in the project.
@@ -1357,11 +1390,14 @@ impl Secrets {
                 continue;
             }
             // The same link on an existing secret: keep its credential.
-            let same = self.db.read(|c| {
-                let Ok(env) = envs::by_slug(c, project, env_slug) else { return Ok::<_, Error>(false) };
-                Ok(current(c, &env.id, &item.path, &item.key, &item.owner)?.is_some_and(|cur| cur.link.as_ref() == Some(&link)))
-            })?;
-            if same {
+            let keeps = match self.keeps_credential(project, env_slug, item, &link) {
+                Ok(keeps) => keeps,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            };
+            if keeps {
                 if let ItemAction::Set { link, .. } = &mut item.action {
                     *link = None;
                 }
@@ -1373,9 +1409,18 @@ impl Secrets {
             let within = self.shared_within(&link, &item.path);
             let group = (link.kind.clone(), link.r#ref.clone(), format!("{cred}:{}", json(&link.options)), within.unwrap_or_default().to_string());
             if !issued.contains_key(&group) {
-                let shared = existing.iter().find(|(p, l, _)| {
-                    within.is_none_or(|w| p == w) && l.kind == link.kind && l.r#ref == link.r#ref && l.mode == Mode::Managed && l.options == link.options && self.links.credential(l) == Some(cred.as_str())
-                });
+                let home = match self.home_of(&link.kind, &link.r#ref) {
+                    Ok(home) => home,
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
+                };
+                let homed = home.as_deref() == Some(project);
+                // Not one that ends because its resource moved away.
+                let away = home.is_some() && !homed;
+                let mut equal = existing.iter().filter(|(p, l, _)| within.is_none_or(|w| p == w) && self.one_login(l, &link));
+                let shared = equal.clone().find(|(_, _, s)| !crate::sweep::spent(Some(s)) && !(away && crate::moves::homed(s) == Some(true)));
                 let entry = match shared {
                     Some((_, _, state)) => (open_parts(&dek, project, state)?, state.clone()),
                     None => {
@@ -1387,9 +1432,17 @@ impl Secrets {
                             break;
                         }
                         let label = format!("roll secrets {env_slug} {}", item.key);
+                        let by = match self.linker_reaches(caller.made_by(), &link) {
+                            Ok(reaches) => reaches.then(|| caller.made_by().to_string()),
+                            Err(e) => {
+                                result = Err(e);
+                                break;
+                            }
+                        };
                         match self.provider_for(&link.kind, &link.r#ref).and_then(|p| p.issue(&link.r#ref, &cred, &link, &label, None)) {
                             Ok(i) => {
-                                out.fresh.push(Fresh { kind: link.kind.clone(), r#ref: link.r#ref.clone(), handle: i.handle.clone() });
+                                let beside = equal.any(|(_, _, s)| crate::sweep::spent(Some(s))).then(|| item.path.clone());
+                                out.fresh.push(Fresh { link: link.clone(), handle: i.handle.clone(), by, homed, beside });
                                 let parts = i.parts.clone();
                                 (parts, seal_parts(&dek, project, i, self.db.now_ms()?))
                             }
@@ -1413,10 +1466,105 @@ impl Secrets {
             }
         }
         if let Err(e) = result {
-            self.discard(&out);
+            self.discard(project, &out);
             return Err(e);
         }
         Ok(out)
+    }
+
+    /// Whether `item`'s key has `link` already on a credential that works: not one that was ended, or
+    /// ends because its resource moved to another project ([`crate::moves`]). Linking such a key
+    /// again gives it a new one, and so does linking one whose leaked credential waits for its
+    /// replacement ([`crate::sweep::spent`]).
+    fn keeps_credential(&self, project: &str, env_slug: &str, item: &Item, link: &Link) -> Result<bool> {
+        let has = self.db.read(|c| {
+            let Ok(env) = envs::by_slug(c, project, env_slug) else { return Ok::<_, Error>(None) };
+            Ok(current(c, &env.id, &item.path, &item.key, &item.owner)?.filter(|cur| cur.link.as_ref() == Some(link)).map(|cur| cur.link_state))
+        })?;
+        let Some(state) = has else { return Ok(false) };
+        if crate::sweep::spent(state.as_ref()) {
+            return Ok(false);
+        }
+        Ok(state.as_ref().and_then(crate::moves::homed) != Some(true) || !self.moved_away(project, &link.kind, &link.r#ref)?)
+    }
+
+    /// Whether `link`'s resource is at home in `project`, for the write that keeps a credential just
+    /// issued on it to keep too ([`crate::moves::note`]): a move after this answer finds the note
+    /// and ends the credential, one before it is this answer's.
+    ///
+    /// `was`: it was at home there before the credential was made (or the one this replaces was).
+    /// At home in another project since, it's refused whoever still reaches it: its old project
+    /// keeps no login it was given while the resource was its own.
+    pub(crate) fn still_homed(&self, project: &str, link: &Link, was: bool) -> Result<bool> {
+        let home = self.home_of(&link.kind, &link.r#ref)?;
+        let homed = home.as_deref() == Some(project);
+        if was && home.is_some() && !homed {
+            return Err(Error::Conflict("relink", crate::moves::moved(link)));
+        }
+        Ok(homed)
+    }
+
+    /// [`Secrets::still_homed`], and refuse to keep a credential just issued on `link` for `by` once
+    /// `by` no longer reaches the resource, or `project` no longer has it: it may have changed hands
+    /// while its product made the credential. Asked after the issue, in the write that keeps it.
+    pub(crate) fn still_reached(&self, project: &str, link: &Link, by: Option<&str>, was: bool) -> Result<bool> {
+        let homed = self.still_homed(project, link, was)?;
+        if self.links.get(&link.kind)?.link_asks(link).is_none() {
+            return Ok(homed);
+        }
+        if !self.on_canvas(project, link)? {
+            return Err(Error::Conflict("relink", format!("{} {} isn't in this project any more", link.kind, link.r#ref)));
+        }
+        match by {
+            Some(by) if !self.linker_reaches(by, link)? => Err(Error::Conflict("relink", crate::read::lapsed(by, link))),
+            _ => Ok(homed),
+        }
+    }
+
+    /// [`Secrets::still_reached`] for everything [`Secrets::prepare`] issued for environment `slug`:
+    /// its items, with the answer kept on each new credential.
+    pub(crate) fn still_reached_all<'a>(&self, c: &Conn<'_>, project: &str, slug: &str, p: &'a Prepared) -> Result<std::borrow::Cow<'a, [Item]>> {
+        let mut items = std::borrow::Cow::Borrowed(p.items.as_slice());
+        for f in &p.fresh {
+            // The other keys of the login this one takes the place of were given theirs since.
+            if let Some(path) = &f.beside
+                && self.login_beside(c, project, &envs::by_slug(c, project, slug)?.id, &f.link, path)?.is_some()
+            {
+                return Err(Error::Conflict("conflict", format!("{} {} got a new credential in {slug}:{path} meanwhile: try again", f.link.kind, f.link.r#ref)));
+            }
+            let homed = self.still_reached(project, &f.link, f.by.as_deref(), f.homed)?;
+            for i in items.to_mut() {
+                if let ItemAction::Set { link: Some(Some(l)), link_state: Some(s), .. } = &mut i.action
+                    && l.kind == f.link.kind
+                    && l.r#ref == f.link.r#ref
+                    && s.get("handle") == Some(&f.handle)
+                {
+                    crate::moves::note(s, homed);
+                }
+            }
+        }
+        Ok(items)
+    }
+
+    /// Whether two links are parts of one credential where it's shared: the options (a branch, a
+    /// permission) are part of what's issued.
+    fn one_login(&self, a: &Link, b: &Link) -> bool {
+        a.kind == b.kind && a.r#ref == b.r#ref && a.mode == b.mode && a.options == b.options && self.links.credential(a).unwrap_or("default") == self.links.credential(b).unwrap_or("default")
+    }
+
+    /// The working credential (its link state) that a key equal to `link` holds where `path` shares
+    /// one ([`Secrets::shared_within`]): what [`Secrets::prepare`] would give `link` there. A key
+    /// whose own is [`crate::sweep::spent`] takes this one, never one more: the two may be an id and
+    /// its secret, and those of two credentials open nothing.
+    pub(crate) fn login_beside(&self, c: &Conn<'_>, project: &str, env: &str, link: &Link, path: &str) -> Result<Option<Json>> {
+        let within = self.shared_within(link, path);
+        for (p, l, s) in c.query("SELECT path, link, link_state FROM secrets WHERE env_id = ? AND link_state IS NOT NULL ORDER BY path, key", [env], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))? {
+            let (Ok(l), Ok(s)) = (serde_json::from_str::<Link>(&l), serde_json::from_str::<Json>(&s)) else { continue };
+            if within.is_none_or(|w| p == w) && self.one_login(&l, link) && !crate::sweep::spent(Some(&s)) && !(crate::moves::homed(&s) == Some(true) && self.moved_away(project, &link.kind, &link.r#ref)?) {
+                return Ok(Some(s));
+            }
+        }
+        Ok(None)
     }
 
     /// Where a managed link's credential is shared: among the keys of `path` only (a folder is one
@@ -1431,7 +1579,8 @@ impl Secrets {
     /// as (action, scope) pairs: none for most kinds.
     pub(crate) fn link_needs<'a>(&self, project: &'a str, env: &'a str, link: &Link) -> Result<Vec<(Action, Scope<'a>)>> {
         let Some(n) = self.links.get(&link.kind)?.link_needs(link, env)? else { return Ok(vec![]) };
-        let at = if n.in_env { Scope::env(project, env) } else { Scope::project(project) };
+        // The resource's, not the values there: a CA is in no folder.
+        let at = if n.in_env { Scope::env(project, env) } else { Scope::project(project) }.takes(Takes::Named);
         Ok(n.actions.iter().map(|a| (*a, at)).collect())
     }
 
@@ -1440,6 +1589,7 @@ impl Secrets {
     fn may_link(&self, project: &str, env: &str, key: &str, link: &Link, caller: &Caller) -> Result<()> {
         let needs = self.link_needs(project, env, link)?;
         let Some((action, at)) = needs.iter().find(|(a, at)| !caller.allows(*a, at)) else { return Ok(()) };
+        caller.kept(*action, at)?;
         // Not found for a project the caller can't see, as `need` answers.
         if let Err(e @ Error::NotFound(_)) = caller.need(*action, at) {
             return Err(e);
@@ -1484,24 +1634,59 @@ impl Secrets {
     /// account always); a person's token stands for its person, as a registration's does, even
     /// once it ends; a token with no person by its own rules while roll-access honours it; the
     /// operator always. Asked at every live read, dynamic issue and managed rotation, and by
-    /// health (`link_lapsed`). A link that hands out nothing of another product: yes.
+    /// health (`link_lapsed`). A link that hands out nothing of another product: yes. A lookup that
+    /// failed is [`Error::Unread`], never a no: whoever asks gives nothing on it, and ends nothing
+    /// it can't make again ([`crate::sweep::Ends::Unsure`]).
     pub(crate) fn linker_reaches(&self, by: &str, link: &Link) -> Result<bool> {
         let Some(asks) = self.links.get(&link.kind)?.link_asks(link) else { return Ok(true) };
         let Some(w) = &self.workloads else { return Ok(matches!(self.maker(by)?, crate::caller::Origin::Operator)) };
-        let all = |f: &dyn Fn(roll_auth::scope::Action) -> bool| asks.actions.iter().all(|a| f(*a));
+        let unread = |e: String| right_unread(by, &format!("use {} {}", link.kind, link.r#ref), &e);
+        // One clear no is the answer, whatever else couldn't be read.
+        let all = |f: &dyn Fn(roll_auth::scope::Action) -> std::result::Result<bool, String>| {
+            let mut failed = None;
+            for a in &asks.actions {
+                match f(*a) {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(false),
+                    Err(e) => failed = Some(e),
+                }
+            }
+            failed.map_or(Ok(true), |e| Err(unread(e)))
+        };
         let person = |user: &str| all(&|a| w.person_reaches(user, asks.product, asks.kind, &link.r#ref, a));
         if let (Some(id), Some(grants)) = (by.strip_prefix("token:"), &self.grants) {
-            return Ok(match grants.owner(id) {
+            return match grants.try_owner(id).map_err(unread)? {
                 Some(Some(user)) => person(&user),
                 Some(None) => all(&|a| w.token_reaches(id, asks.product, asks.kind, &link.r#ref, a)),
-                None => false,
-            });
+                None => Ok(false),
+            };
         }
-        Ok(match self.maker(by)? {
-            crate::caller::Origin::Gone => false,
-            crate::caller::Origin::Operator => true,
+        match self.maker(by)? {
+            crate::caller::Origin::Gone => Ok(false),
+            crate::caller::Origin::Operator => Ok(true),
             crate::caller::Origin::Person(user) => person(&user),
-        })
+        }
+    }
+
+    /// Whether `link`'s resource is on `project`'s canvas and the project stands for it, as
+    /// [`Secrets::members`] has it for the products' resources: [`Error::Unread`] when the
+    /// workspace couldn't say.
+    pub(crate) fn on_canvas(&self, project: &str, link: &Link) -> Result<bool> {
+        let unread = |e: &dyn std::fmt::Display| crate::health::place_unread(&format!("{} {}", link.kind, link.r#ref), e);
+        let p = self.workspace.get(roll_workspace::Scope::All, project).map_err(|e| match e {
+            roll_workspace::Error::NotFound(_) => Error::Internal(e.to_string()),
+            e => unread(&e),
+        })?;
+        let Some(r) = p.resources.iter().find(|r| r.kind.as_str() == link.kind && r.r#ref == link.r#ref) else { return Ok(false) };
+        if self.workspace.trusts(&p, r.kind, &r.r#ref) {
+            return Ok(true);
+        }
+        // A no only when both say so: `trusts` takes a failed lookup for one.
+        match self.workspace.trusts_read(project, r.kind, &r.r#ref) {
+            Ok(false) => Ok(false),
+            Ok(true) => Err(unread(&"the answer changed meanwhile")),
+            Err(e) => Err(unread(&e)),
+        }
     }
 
     /// A write to a key that keeps a link [`Secrets::link_needs`] guards (a comment, tags) makes
@@ -1593,22 +1778,17 @@ impl Secrets {
     /// The write of what [`Secrets::prepare`] issued is done ([`crate::links::LinkProvider::settled`]).
     pub(crate) fn settle(&self, p: &Prepared) {
         for f in &p.fresh {
-            if let Ok(provider) = self.links.get(&f.kind) {
-                provider.settled(&f.r#ref, &f.handle);
+            if let Ok(provider) = self.links.get(&f.link.kind) {
+                provider.settled(&f.link.r#ref, &f.handle);
             }
         }
     }
 
-    /// Revoke what [`Secrets::prepare`] issued, after the write failed.
-    pub(crate) fn discard(&self, p: &Prepared) {
+    /// Revoke what [`Secrets::prepare`] issued, after the write failed. One that can't be now is
+    /// the sweeper's.
+    pub(crate) fn discard(&self, project: &str, p: &Prepared) {
         self.settle(p);
-        for f in &p.fresh {
-            if let Ok(provider) = self.links.get(&f.kind)
-                && let Err(e) = provider.revoke(&f.r#ref, &f.handle)
-            {
-                tracing::warn!(kind = %f.kind, "revoking an unused credential failed: {e}");
-            }
-        }
+        self.revoke_gone(project, p.fresh.iter().map(|f| (f.link.clone(), serde_json::json!({ "handle": f.handle }))).collect());
     }
 
     /// After a change that deleted keys with `retire_now` commits: revoke the retirements it made
@@ -1668,6 +1848,7 @@ impl Secrets {
         caller.prime_lasting(project)?;
         let now = self.db.now_ms()?;
         let res = self.db.write(|c| {
+            let kept = self.still_reached_all(c, project, env_slug, &prepared)?;
             let env = envs::by_slug(c, project, env_slug)?;
             // Stale before protected: a writer whose read is out of date learns that, rather than
             // opening a request for it.
@@ -1692,7 +1873,7 @@ impl Secrets {
             {
                 return Err(Error::Conflict("stale", format!("{} changed after #{s}", env.slug)));
             }
-            let applied = apply(c, &dek, self.keys()?, &env, &prepared.items, via, message, caller, now)?;
+            let applied = apply(c, &dek, self.keys()?, &env, &kept, via, message, caller, now)?;
             then(c, &env, &applied.0, now)?;
             Ok(applied)
         });
@@ -1717,7 +1898,7 @@ impl Secrets {
                 Ok(Applied { change, items, warnings, request: None, pending: None })
             }
             Err(e) => {
-                self.discard(&prepared);
+                self.discard(project, &prepared);
                 Err(e)
             }
         }
@@ -1729,12 +1910,13 @@ impl Secrets {
     /// there, as an import or a base does: every reader of this folder (its runtimes too) would
     /// read it.
     pub(crate) fn check_items(&self, project: &str, env: &str, items: &[Item], caller: &Caller) -> Result<()> {
+        caller.kept_items(project, env, items)?;
         // A grant limited to some keys: every key outside them is named at once.
         if caller.grants.limits_keys() {
             let outside: Vec<&str> = items
                 .iter()
                 .filter(|i| {
-                    let action = if matches!(i.action, ItemAction::Delete { .. }) { Action::Delete } else { Action::Write };
+                    let action = takes(i, caller);
                     let from_ok = match &i.action {
                         ItemAction::Move { from, .. } => [Action::Reveal, Action::Delete].into_iter().all(|a| caller.allows(a, &Scope::at(project, env, from).key(&i.key))),
                         _ => true,
@@ -1750,7 +1932,7 @@ impl Secrets {
         for i in items {
             let at = Scope::at(project, env, &i.path).key(&i.key);
             match &i.action {
-                ItemAction::Delete { .. } => caller.need(Action::Delete, &at)?,
+                ItemAction::Delete { .. } => caller.need(takes(i, caller), &at)?,
                 // Taken from one folder and written in another: write and delete where it is, write
                 // where it goes.
                 ItemAction::Move { from, replace } => {
@@ -1933,7 +2115,8 @@ impl Secrets {
     /// change.
     pub fn rollback(&self, project: &str, slug: &str, r: Rollback, caller: &Caller) -> Result<Applied> {
         caller.need(Action::Write, &Scope::env(project, slug))?;
-        caller.need(Action::Reveal, &Scope::env(project, slug))?;
+        // It hands no value out: it writes old ones back, each asked of roll's guardrails below.
+        caller.need(Action::Reveal, &Scope::env(project, slug).takes(Takes::Nothing))?;
         let reason = match (r.bypass, &r.reason) {
             (true, why) => {
                 caller.need(Action::Admin, &Scope::env(project, slug))?;
@@ -2015,6 +2198,7 @@ impl Secrets {
             }
             Ok((target, items))
         })?;
+        caller.kept_items(project, slug, &items)?;
         let message = r.message.unwrap_or_else(|| format!("rolled back to #{target}"));
         names::message(&message)?;
         // A bypass that skips a gate is audited in the change's own transaction (as applying a
@@ -2039,9 +2223,10 @@ impl Secrets {
     pub fn promote(&self, project: &str, to: &str, from: &str, p: Promote, caller: &Caller) -> Result<Applied> {
         let path = names::path(p.path.as_deref().unwrap_or("/"))?;
         let gated = self.no_gated_copy(project, from, to, caller)?;
+        let source = Self::promoted(project, from, &path, p.keys.as_deref(), caller)?;
         match gated {
-            true => caller.need_ungated(Action::Reveal, &Scope::at(project, from, &path))?,
-            false => caller.need(Action::Reveal, &Scope::at(project, from, &path))?,
+            true => caller.need_ungated(Action::Reveal, &source)?,
+            false => caller.need(Action::Reveal, &source)?,
         }
         caller.need(Action::Write, &Scope::at(project, to, &path))?;
         if from == to {
@@ -2064,7 +2249,7 @@ impl Secrets {
         // none.
         let lasting = self.promote_approvals(project, from, to, &path, p.keys.as_deref(), gated, &sources, caller)?;
         for (env, l) in &lasting {
-            caller.need_lasting_unspent(&Scope::env(project, env), PROMOTE_GATED, l.clone())?;
+            caller.need_lasting_unspent(&Scope::env(project, env).takes(Takes::Nothing), PROMOTE_GATED, l.clone())?;
         }
         let approvals = |c: &Conn<'_>, now: i64| -> Result<()> {
             let Some(g) = caller.reveal_gate() else { return Ok(()) };
@@ -2111,15 +2296,25 @@ impl Secrets {
         Ok(true)
     }
 
+    /// What a promote reads of `from:path`, as roll's guardrails are asked of it: each key it lists, or
+    /// else all of the folder.
+    fn promoted<'a>(project: &'a str, from: &'a str, path: &'a str, keys: Option<&[String]>, caller: &Caller) -> Result<Scope<'a>> {
+        let folder = Scope::at(project, from, path);
+        let Some(keys) = keys else { return Ok(folder) };
+        keys.iter().try_for_each(|k| caller.kept(Action::Reveal, &Scope::at(project, from, path).key(k)))?;
+        Ok(folder.takes(Takes::Nothing))
+    }
+
     /// What [`Self::promote`] would do, checked as it is, writing nothing: each key it would add or
     /// change with its fingerprints, and why a key is probably meant to differ.
     pub fn promote_plan(&self, project: &str, to: &str, from: &str, p: &Promote, caller: &Caller) -> Result<PromotePlan> {
         let path = names::path(p.path.as_deref().unwrap_or("/"))?;
         // Fingerprints only: an approval is asked (the promote itself uses it), never used.
         let gated = self.no_gated_copy(project, from, to, caller)?;
+        let source = Self::promoted(project, from, &path, p.keys.as_deref(), caller)?;
         match gated {
-            true => caller.need_ungated(Action::Reveal, &Scope::at(project, from, &path))?,
-            false => caller.need_unspent(Action::Reveal, &Scope::at(project, from, &path))?,
+            true => caller.need_ungated(Action::Reveal, &source)?,
+            false => caller.need_unspent(Action::Reveal, &source)?,
         }
         caller.need(Action::Write, &Scope::at(project, to, &path))?;
         if from == to {
@@ -2127,7 +2322,7 @@ impl Secrets {
         }
         let Promotion { items, stamps, sources, .. } = self.promotion(project, from, to, &path, p.keys.as_deref(), caller)?;
         for (env, l) in self.promote_approvals(project, from, to, &path, p.keys.as_deref(), gated, &sources, caller)? {
-            caller.need_lasting_unspent(&Scope::env(project, &env), PROMOTE_GATED, l)?;
+            caller.need_lasting_unspent(&Scope::env(project, &env).takes(Takes::Nothing), PROMOTE_GATED, l)?;
         }
         let dek = self.project(project)?;
         let target = self.view(project, to, &path, caller, true, Action::Read)?;
@@ -2192,6 +2387,18 @@ impl Secrets {
         let mut sources = Sources::new();
         let shared: std::collections::HashMap<&str, &crate::read::Entry> = target.iter().filter(|t| t.row.owner.is_empty()).map(|t| (t.row.key.as_str(), t)).collect();
         let wanted: Option<BTreeSet<&str>> = keys.map(|k| k.iter().map(String::as_str).collect());
+        // What a guardrail keeps of what shows through there: refused when it's asked for by name,
+        // else the answer says it goes on without it.
+        if caller.grants.guarded().is_some() {
+            for e in self.view(project, from, path, caller, true, Action::Read)?.iter().filter(|e| e.row.project_id == project && !source.iter().any(|s| s.row.id == e.row.id)) {
+                let at = Scope::at(project, &e.env, &e.row.path).key(&e.row.key);
+                match &wanted {
+                    None => caller.goes_without(Action::Reveal, &at),
+                    Some(w) if w.contains(e.row.key.as_str()) => caller.kept(Action::Reveal, &at)?,
+                    Some(_) => {}
+                }
+            }
+        }
         // A folder another project shares isn't this project's to copy: the target imports it too, or not.
         for e in source.iter().filter(|e| e.row.owner.is_empty() && e.row.project_id == project) {
             if wanted.as_ref().is_some_and(|w| !w.contains(e.row.key.as_str())) {
@@ -2325,6 +2532,13 @@ impl Secrets {
     }
 }
 
+/// What `item` takes in its folder. Deleting takes `delete`, except one's own personal value: that
+/// only gives its person everybody's again, so whoever may set one may take it back.
+fn takes(item: &Item, caller: &Caller) -> Action {
+    let own = !item.owner.is_empty() && Some(item.owner.as_str()) == caller.owner();
+    if matches!(item.action, ItemAction::Delete { .. }) && !own { Action::Delete } else { Action::Write }
+}
+
 /// Whether `items` are all the caller's own personal values (and there are some): a write that
 /// changes nothing anyone else reads, so no approval covers it. A protected environment and a
 /// folder's change policy guard what the environment's readers and runtimes get, and a personal
@@ -2361,16 +2575,18 @@ pub(crate) struct StateRow {
     pub closed: bool,
 }
 
-/// Every key of an environment as it was after change `seq`.
+/// Every key of an environment as it was after change `seq`, each in the folder it's in now (a move
+/// takes a key's history along). Where a key was moved over another since, it's the one that was there.
 pub(crate) fn state_at(c: &Conn<'_>, env_id: &str, seq: i64) -> Result<Vec<StateRow>> {
     let rows = c.query(
         &format!(
             "SELECT v.secret_id, v.version, v.op, v.path, v.key, v.owner, v.value, v.fp, v.comment, v.tags, v.link, v.at, v.purged_at IS NOT NULL, v.expires_at, {CLOSED} FROM versions v
-             JOIN (SELECT path, key, owner, MAX(seq) AS top FROM versions WHERE env_id = ? AND seq <= ? GROUP BY path, key, owner) t
-               ON t.path = v.path AND t.key = v.key AND t.owner = v.owner AND v.seq = t.top
-             WHERE v.env_id = ? ORDER BY v.path, v.key"
+             JOIN (SELECT secret_id, MAX(version) AS top FROM versions WHERE env_id = ? AND seq <= ? GROUP BY secret_id) t
+               ON t.secret_id = v.secret_id AND v.version = t.top
+             LEFT JOIN (SELECT DISTINCT secret_id FROM versions WHERE env_id = ? AND seq > ? AND what LIKE 'moved from %') m ON m.secret_id = v.secret_id
+             WHERE v.env_id = ? ORDER BY v.path, v.key, v.owner, m.secret_id IS NOT NULL, v.seq DESC"
         ),
-        params![env_id, seq, env_id],
+        params![env_id, seq, env_id, seq, env_id],
         |r| {
             let op: String = r.get(2)?;
             Ok((op, StateRow {
@@ -2391,7 +2607,9 @@ pub(crate) fn state_at(c: &Conn<'_>, env_id: &str, seq: i64) -> Result<Vec<State
             }))
         },
     )?;
-    Ok(rows.into_iter().filter(|(op, _)| op == "set").map(|(_, r)| r).collect())
+    let mut set: Vec<StateRow> = rows.into_iter().filter(|(op, _)| op == "set").map(|(_, r)| r).collect();
+    set.dedup_by(|b, a| (&a.path, &a.key, &a.owner) == (&b.path, &b.key, &b.owner));
+    Ok(set)
 }
 
 /// A managed credential's parts sealed into its link state.

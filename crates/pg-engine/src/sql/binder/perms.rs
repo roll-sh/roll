@@ -21,6 +21,9 @@ pub struct RelPerm {
     pub update_cols: BTreeSet<i16>,
 }
 
+/// Nobody's: a role what is needed of a target is noted for when that isn't to be asked.
+pub(crate) const ASIDE: u32 = u32::MAX;
+
 #[derive(Clone, Debug, Default)]
 pub struct Perms {
     pub rels: Vec<RelPerm>,
@@ -112,6 +115,11 @@ impl Perms {
             Some(c @ ("INSERT" | "UPDATE" | "DELETE" | "MERGE")) => Some(c),
             _ => self.row_mark.map(|m| m.1).or(self.modifying_cte.then_some("SELECT")),
         }
+    }
+
+    /// The built-ins it calls that not everybody may (`ExecCtx::closed_asked`).
+    pub fn closed(&self) -> impl Iterator<Item = u32> + '_ {
+        self.funcs.iter().copied().filter(|f| *f < crate::catalog::FIRST_USER_OID && acl::restricted_proc(*f))
     }
 
     /// What `other` needs, too.
@@ -318,6 +326,45 @@ impl Binder<'_, '_> {
         }
     }
 
+    /// Whom what the statement being bound needs of its target is noted for. (`ASIDE`: it is noted already, and this,
+    /// of whichever relation it writes now, is dropped. By the reference, not the relation: another reference to it
+    /// needs what it needs.)
+    pub(crate) fn target_as(&self) -> Option<u32> {
+        if self.target_noted { Some(ASIDE) } else { self.check_as }
+    }
+
+    /// What was noted of `oid` for `check_as` since `before`, the target's own: dropped.
+    pub(crate) fn noted_aside(&mut self, oid: u32, before: Vec<RelPerm>) {
+        let as_user = self.check_as;
+        let of = |p: &RelPerm| p.oid == oid && p.as_user == as_user;
+        let had = before.into_iter().find(|p| of(p));
+        self.perms.rels.retain_mut(|p| match &had {
+            _ if !of(p) => true,
+            Some(q) => {
+                p.clone_from(q);
+                true
+            }
+            None => false,
+        });
+    }
+
+    /// `require_rel` of the target.
+    pub(crate) fn require_target(&mut self, oid: u32, privs: u32) -> usize {
+        let to = self.target_as();
+        let saved = std::mem::replace(&mut self.check_as, to);
+        let at = self.require_rel(oid, privs);
+        self.check_as = saved;
+        at
+    }
+
+    /// `note_col` of the target, or of another relation (`of_target` false).
+    pub(crate) fn note_col_of(&mut self, of_target: bool, table: u32, attnum: i16) {
+        let to = if of_target { self.target_as() } else { self.check_as };
+        let saved = std::mem::replace(&mut self.check_as, to);
+        self.note_col(table, attnum);
+        self.check_as = saved;
+    }
+
     /// A column of `table` is read.
     pub(crate) fn note_col(&mut self, table: u32, attnum: i16) {
         if table == 0 {
@@ -383,6 +430,19 @@ impl Binder<'_, '_> {
         if acl::builtin_proc_acl(oid).is_some() || self.cat.acl(ObjKind::Function, oid, 0).is_some()
         {
             self.require_call(oid);
+        }
+    }
+
+    /// The built-in functions `exprs` call, bound on their own account, are the statement's to run.
+    pub(crate) fn note_calls(&mut self, exprs: &[crate::sql::expr::Expr]) {
+        for e in exprs {
+            let mut called = Vec::new();
+            e.walk(&mut |x| {
+                if let crate::sql::expr::Expr::Call(d, ..) = x {
+                    called.push(d.oid);
+                }
+            });
+            called.into_iter().for_each(|oid| self.note_builtin_call(oid));
         }
     }
 
@@ -656,6 +716,7 @@ pub fn check(perms: &Perms, ctx: &ExecCtx) -> Result<()> {
     // (The catalog by reference: a count every session's statements write, three times
     // a statement with the user and the database owner.)
     ctx.with_catalog(|cat| check_privileges(perms, cat, ctx))?;
+    ctx.closed_asked.borrow_mut().extend(perms.closed());
     check_xact_read_only(perms, ctx)
 }
 
@@ -889,4 +950,9 @@ fn recheck_child(planned: &crate::catalog::Catalog, oid: u32, perms: &Perms, ctx
         }
     }
     Ok(())
+}
+
+/// EXECUTE on function `oid`, of the current user.
+pub(crate) fn may_run(oid: u32, ctx: &ExecCtx) -> Result<()> {
+    check_privileges(&Perms { funcs: vec![oid], ..Perms::default() }, &ctx.catalog(), ctx)
 }

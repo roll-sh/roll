@@ -9,7 +9,7 @@ recorded on the check:
 | `skipped` | `skipped` | Nothing under its `paths` changed. The only skip that counts as passed. |
 | `blocked` | `skipped` | On a change's head, a check it `needs` didn't pass, so it didn't run. Never counts as passed (on GitHub it's `cancelled`). |
 | `removed` | `skipped` | In a merge queue batch, a trusted change in that batch removed the check from `roll.toml`. |
-| `reused` | `success` | A pass on the same inputs stands for it. |
+| `reused` | `success` | A pass on the same inputs stands for it, or one whose run used no file that changed since ([proofs.md](proofs.md)). |
 | `tested_tree` | `success` | This exact tree already passed it: the merge queue's batch, or a change's head. |
 | `deferred` | `skipped` | History says it won't fail here, and a later stage runs it before (or right after) the tree lands. |
 
@@ -43,10 +43,15 @@ reuse = false        # reads the network: never take a pass from another run
 [ci]
 select = "auto"      # let history leave a check to a later stage (default "all")
 reuse_hours = 24     # how long a pass may stand for another run (1-168)
+strict = ["auth/**"] # a change touching these lands only once every check passed on it
+second_look = "auto" # look again at risky changes by itself (default "ask")
 ```
 
+`strict` and `second_look` are in [proofs.md](proofs.md#protected-paths).
+
 - `paths`: what the check reads, as gitignore-style patterns (like `[preview] watch`). The check
-  runs only when one of them changed. With no `paths`, the check always runs. A pattern without a
+  runs only when one of them changed. With no `paths`, it runs unless a pass still holds for every
+  file its run used ([proofs.md](proofs.md)). A pattern without a
   `/` matches at any depth: `Cargo.lock` means every `Cargo.lock`, and `/Cargo.lock` means only the
   root one. `.` and `..` segments are refused (they name nothing a tree holds). A pattern whose fixed
   part isn't in the tree under test can never match: a typo like `scr/**`, the wrong case, or a
@@ -270,7 +275,7 @@ The rule lives in two functions in `model.rs`:
 | A pass is stored | a completed run of a trusted head, not retried; under the owner's runner it ran on, when it ran on one (only while that runner is still enabled) | `Code::ci_run`, `Code::ci_keep_pass` |
 | The default branch's last pass of a check | a completed, unretried pass on it, or a settled reused or tested-tree success there | `Code::ci_main_pass` (from `ci_run` and `ci_settled`) |
 | History is written | a completed run of a trusted head | `Code::ci_learn` |
-| A GitHub check run's conclusion | for roll's own checks, `success` or `skipped` only when `satisfied`; deferred is `action_required`; blocked or any other unsatisfied skip is `cancelled` (an outside report is mirrored as reported) | `github::notify` |
+| A GitHub check run's conclusion | for roll's own checks, `success` or `skipped` only when `satisfied`; deferred is `action_required`; blocked or any other unsatisfied skip is `cancelled` (an outside report is mirrored as reported) | `github::checks` |
 | Another host's commit status (GitLab, Gitea/Forgejo, Bitbucket, Azure DevOps) | `success` only when `satisfied`; deferred is `pending`, naming the stage that runs it; roll couldn't run it is `error`; anything else unsatisfied is `failure` | `ci::host_state` |
 
 ### Liveness
@@ -424,6 +429,18 @@ Trust has limits as well:
 The decision names where the pass came from (`from`, the changeset, and `stage`), so a person can
 look at that run.
 
+### A run that's still going
+
+A change's check whose inputs are being run for another head right now (an earlier push of the
+same change, or another change with the same files) isn't started a second time. It waits for that
+run and takes its pass as above. If that run doesn't pass, this one runs. It's the same rule as for
+a finished pass: trusted heads only, `reuse` on, on the node that owns the repo.
+
+A change's runs are for its newest head. Once a new push's checks are decided, what still runs for
+the old head stops (`cancelled by a newer push`, charged for the time it ran), except a run whose
+pass the new head waits for. Closing a change stops its runs too. A landed change's go on, because
+the default branch has the same files.
+
 ## History
 
 roll keeps a few running statistics for each check in each repo, counted from trusted runs only:
@@ -536,14 +553,17 @@ people, and it never decides what runs or lands.
 - **On the check**: every runner check has `decision: {kind, reason, from?, stage?, retried?}` in
   the API (`Check` in [http-api.md](http-api.md)), in the `check` and `change` events, and in
   webhooks. A settled check's `summary` is its reason.
-- **On GitHub**: the check run's title says what was decided ("test: skipped", "test: this tree
+- **On GitHub**: a check run's title says what was decided ("test: skipped", "test: this tree
   already passed", "test: deferred to the merge queue"). A check that ran has its reason in the
-  output's text. A `blocked` check is reported as `cancelled`, because GitHub counts `skipped` as
-  passing.
+  output's text. A change with more than 20 checks has one only for those that failed. A `blocked` check is reported as `cancelled`, because GitHub counts `skipped` as
+  passing. One more, named `roll`, says all of them at once and carries the change's receipt. Make
+  that the required one in a branch protection rule: a check roll didn't have to run never leaves a
+  pull request waiting for it. It's `action_required` while a check is left for a later stage.
 - **Counters**: `GET /v1/code/repos/{owner}/{repo}/ci` counts runs per repo since counting began:
   `ran`, and the runs avoided by each decision (`skipped`, `reused`, `tested_tree`, `deferred`),
   plus `retried`. `saved_ms` adds up each avoided run's average run time, so the saving is a
-  number, not a claim.
+  number, not a claim. `saved_nanos` is that time at what the repo has paid for a run's, and null
+  where it paid nothing.
 
 Decisions are roll's own. `POST /v1/code/changes/{id}/checks` (external CI) can't set one, and a
 check reported that way has none.

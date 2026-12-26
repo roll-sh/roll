@@ -123,6 +123,9 @@ export function useAnswer(r: BotRequest, owner: string, onAnswered: (said: strin
   return { request: r, text, setText, busy, error, errorCode, answer, onKey };
 }
 
+/** What a yes is for is all in sight: a long line in a code block wraps, never scrolls away. */
+const whole = "[&_pre]:whitespace-pre-wrap";
+
 /**
  * What it asks. An approval is worded as what it is: what the bot wants to run (the command in
  * mono) or change (its files), and why it says it needs to; a bot's change to another bot that
@@ -151,7 +154,7 @@ export function RequestWords({ request: r, handle, owner, size = "card" }: { req
         <div className="min-w-0">
           <p className={`${head} font-medium text-pretty text-fg`}>{m.title}</p>
           {m.change && <p className="mt-0.5 text-[13px] text-muted">{m.change}</p>}
-          <Markdown source={r.body || "Nothing changes unless you approve."} className="mt-1 text-[12.5px] text-muted" />
+          <Markdown source={r.body || "Nothing changes unless you approve."} className={`mt-1 text-muted ${whole}`} />
         </div>
       </div>
     );
@@ -161,7 +164,7 @@ export function RequestWords({ request: r, handle, owner, size = "card" }: { req
     return (
       <>
         <p className={`${head} font-medium text-pretty text-fg`}>{r.title}</p>
-        {r.body && <Markdown source={r.body} className={`mt-1 text-[13px] text-muted`} />}
+        {r.body && <Markdown source={r.body} className={`mt-1 text-muted ${whole}`} />}
       </>
     );
   const asks = a.command ? `@${handle} wants to run` : a.files.length ? `@${handle} wants to change ${a.files.length === 1 ? "a file" : `${a.files.length} files`}` : `@${handle} asks to go ahead`;

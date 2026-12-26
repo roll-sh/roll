@@ -174,7 +174,7 @@ impl Gateway {
 
     /// The refusal that sends a person to Connect: their enterprise sign-in gave nothing here.
     pub(super) fn connect_instead(&self, up: &Upstream, why: &str) -> Failure {
-        Failure::Person { code: "not_connected", message: format!("{why}, so roll has no token of yours for {}: connect signed in to roll (the dashboard's access page)", up.name) }
+        Failure::Person { code: "not_connected", message: format!("{why}, so roll has no token of yours for {}: connect signed in to roll (the dashboard's Connections page)", up.name) }
     }
 
     /// A token for the lane's person through their enterprise sign-in: an ID-JAG from their

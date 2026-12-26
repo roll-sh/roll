@@ -2,6 +2,7 @@ import { useDeferredValue, useEffect, useMemo, useRef, useState, type KeyboardEv
 import { ArrowLeft, ExternalLink, Search, X } from "lucide-react";
 import { useInstallLine } from "@/lib/install-line";
 import { useKnown } from "@/lib/known";
+import { sourceOf } from "@/lib/own-stars";
 import { callQuiet, ROLL_API, type Info } from "@/lib/roll-api";
 import { usePageAddress } from "../address";
 import type { PageProps } from "../page";
@@ -12,7 +13,7 @@ import { useFolder, type Project } from "./data";
 import { LetIn, NewKey, reaches, useIdentities, type Letting } from "./let-in";
 import { MarkOf } from "./marks";
 import { signs } from "./signs";
-import { blank, find, groups, outOfReach, reacher, sourceOf, ways, type At, type Step, type Way } from "./ways";
+import { blank, find, groups, outOfReach, reacher, ways, type At, type Step, type Way } from "./ways";
 
 /** Every way to get them where they're needed, and what to do for the one that's picked. */
 export function Connect({ of, project, can }: Omit<PageProps, "card"> & { of: Project }) {
@@ -179,8 +180,8 @@ function Say({ step: { say, code, source, note } }: { step: Step }) {
       {text && <Code>{text}</Code>}
       {note && <p className="sk-note">{note}</p>}
       {source && (
-        <a className="sk-link" href={sourceOf(source.folder)} target="_blank" rel="noreferrer">
-          {source.says}, it's in roll's repository
+        <a className="sk-link" href={sourceOf(source)} target="_blank" rel="noreferrer">
+          Not published yet, install it from roll's repository
           <ExternalLink />
         </a>
       )}

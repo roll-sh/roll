@@ -6,9 +6,10 @@
 use super::{
     BIG5, EUC_CN, EUC_JIS_2004, EUC_JP, EUC_KR, EUC_TW, ISO_8859_5, KOI8R, LATIN1, LATIN2,
     LATIN3, LATIN4, MULE_INTERNAL as MULE, SHIFT_JIS_2004, SJIS, SS2, SS3, WIN866, WIN1250,
-    WIN1251, enc_name, invalid_encoding, mule_mblen, untranslatable, verifychar,
+    WIN1251, invalid_encoding, mule_mblen, untranslatable, verifychar,
 };
-use crate::error::{Error, Result, code};
+use crate::error::Result;
+use std::sync::OnceLock;
 
 const LC_ISO8859_1: u8 = 0x81;
 const LC_ISO8859_2: u8 = 0x82;
@@ -112,13 +113,12 @@ pub fn convert(src: &[u8], from: i32, to: i32) -> Result<Vec<u8>> {
         (MULE, SJIS) => mic2sjis(src),
         (EUC_JP, SJIS) => euc_jp2sjis(src),
         (SJIS, EUC_JP) => sjis2euc_jp(src),
+        (EUC_TW, BIG5) => euc_tw2big5(src),
+        (BIG5, EUC_TW) => big52euc_tw(src),
         (EUC_TW, MULE) => euc_tw2mic(src),
         (MULE, EUC_TW) => mic2euc_tw(src),
-        // (Not here: PostgreSQL's big5.c is partly from lv, which is under the GPL.)
-        (EUC_TW | MULE, BIG5) | (BIG5, EUC_TW | MULE) => Err(Error::new(
-            code::FEATURE_NOT_SUPPORTED,
-            format!("conversion between encodings \"{}\" and \"{}\" is not supported yet", enc_name(from), enc_name(to)),
-        )),
+        (BIG5, MULE) => big52mic(src),
+        (MULE, BIG5) => mic2big5(src),
         (EUC_JIS_2004, SHIFT_JIS_2004) => euc_jis_2004_to_sjis_2004(src),
         (SHIFT_JIS_2004, EUC_JIS_2004) => sjis_2004_to_euc_jis_2004(src),
         _ => unreachable!("no direct conversion"),
@@ -512,6 +512,80 @@ fn mic2sjis(src: &[u8]) -> Result<Vec<u8>> {
     })
 }
 
+/// Which CNS 11643 character each BIG5 code is, and back: PostgreSQL 18.6's answers for every code
+/// (gen_big5.py, which says how the table is laid out), not its big5.c, which is partly from lv,
+/// under the GPL.
+fn big5_table() -> &'static [u8] {
+    static T: OnceLock<Vec<u8>> = OnceLock::new();
+    T.get_or_init(|| zstd::decode_all(&include_bytes!("big5_cns.bin.zst")[..]).expect("the BIG5 table decompresses"))
+}
+
+/// The CNS 11643 character of a BIG5 code, and its plane's MULE_INTERNAL charset (0: none).
+fn big5_to_cns(big5: u16) -> (u16, u8) {
+    let at = 3 * (big5 as usize & 0x7fff);
+    let [plane, h, l] = big5_table()[at..at + 3] else { unreachable!() };
+    let lc = match plane {
+        1 => LC_CNS11643_1,
+        2 => LC_CNS11643_2,
+        3 => LC_CNS11643_3,
+        4 => LC_CNS11643_4,
+        _ => 0,
+    };
+    (u16::from_be_bytes([h, l]), lc)
+}
+
+/// The BIG5 code of a CNS 11643 character (both bytes from 0x80) of charset `lc`, 0 when it has none.
+fn cns_to_big5(cns: u16, lc: u8) -> u16 {
+    let plane = match lc {
+        LC_CNS11643_1 => 0,
+        LC_CNS11643_2 => 1,
+        LC_CNS11643_3 => 2,
+        LC_CNS11643_4 => 3,
+        _ => return 0,
+    };
+    let [h, l] = cns.to_be_bytes().map(|b| b as usize & 0x7f);
+    let at = 3 * 0x8000 + 2 * (plane * 0x4000 + h * 0x80 + l);
+    u16::from_be_bytes([big5_table()[at], big5_table()[at + 1]])
+}
+
+fn euc_tw2big5(src: &[u8]) -> Result<Vec<u8>> {
+    each_mb(src, EUC_TW, |s, _, out| {
+        let (lc, cns) = if s[0] == SS2 {
+            let lc = match s[1] {
+                0xa1 => LC_CNS11643_1,
+                0xa2 => LC_CNS11643_2,
+                p => p.wrapping_sub(0xa3).wrapping_add(LC_CNS11643_3),
+            };
+            (lc, u16::from_be_bytes([s[2], s[3]]))
+        } else {
+            (LC_CNS11643_1, u16::from_be_bytes([s[0], s[1]]))
+        };
+        match cns_to_big5(cns, lc) {
+            0 => Err(untranslatable(EUC_TW, BIG5, s)),
+            b => {
+                out.extend_from_slice(&b.to_be_bytes());
+                Ok(())
+            }
+        }
+    })
+}
+
+fn big52euc_tw(src: &[u8]) -> Result<Vec<u8>> {
+    each_mb(src, BIG5, |s, _, out| {
+        let (cns, lc) = big5_to_cns(u16::from_be_bytes([s[0], s[1]]));
+        let [h, l] = cns.to_be_bytes();
+        match lc {
+            LC_CNS11643_1 => out.extend_from_slice(&[h, l]),
+            LC_CNS11643_2 => out.extend_from_slice(&[SS2, 0xa2, h, l]),
+            LC_CNS11643_3..=LC_CNS11643_7 => {
+                out.extend_from_slice(&[SS2, lc - LC_CNS11643_3 + 0xa3, h, l])
+            }
+            _ => return Err(untranslatable(BIG5, EUC_TW, s)),
+        }
+        Ok(())
+    })
+}
+
 fn euc_tw2mic(src: &[u8]) -> Result<Vec<u8>> {
     each_mb(src, EUC_TW, |s, _, out| {
         if s[0] == SS2 {
@@ -542,6 +616,42 @@ fn mic2euc_tw(src: &[u8]) -> Result<Vec<u8>> {
             _ => return Err(untranslatable(MULE, EUC_TW, s)),
         }
         Ok(())
+    })
+}
+
+fn big52mic(src: &[u8]) -> Result<Vec<u8>> {
+    each_mb(src, BIG5, |s, _, out| {
+        let (cns, lc) = big5_to_cns(u16::from_be_bytes([s[0], s[1]]));
+        if lc == 0 {
+            return Err(untranslatable(BIG5, MULE, s));
+        }
+        if lc == LC_CNS11643_3 || lc == LC_CNS11643_4 {
+            out.push(LCPRV2_B);
+        }
+        out.push(lc);
+        out.extend_from_slice(&cns.to_be_bytes());
+        Ok(())
+    })
+}
+
+fn mic2big5(src: &[u8]) -> Result<Vec<u8>> {
+    each_mb(src, MULE, |s, _, out| {
+        let c1 = s[0];
+        if c1 != LC_CNS11643_1 && c1 != LC_CNS11643_2 && c1 != LCPRV2_B {
+            return Err(untranslatable(MULE, BIG5, s));
+        }
+        let (lc, cns) = if c1 == LCPRV2_B {
+            (s[1], u16::from_be_bytes([s[2], s[3]]))
+        } else {
+            (c1, u16::from_be_bytes([s[1], s[2]]))
+        };
+        match cns_to_big5(cns, lc) {
+            0 => Err(untranslatable(MULE, BIG5, s)),
+            b => {
+                out.extend_from_slice(&b.to_be_bytes());
+                Ok(())
+            }
+        }
     })
 }
 

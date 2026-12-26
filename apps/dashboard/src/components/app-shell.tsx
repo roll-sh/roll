@@ -97,7 +97,7 @@ export function AppShell({
         <a href="#main" className="sr-only rounded-md bg-panel px-3 py-1.5 text-[12.5px] text-fg shadow-pop focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50">
           Skip to content
         </a>
-        <aside data-shell-sidebar className="sticky top-0 hidden h-svh w-60 shrink-0 md:block">
+        <aside data-shell-sidebar className="sticky top-0 hidden h-svh w-60 shrink-0 md:block print:hidden">
           {sidebar}
         </aside>
 
@@ -112,7 +112,7 @@ export function AppShell({
           >
             <AgentsControl pill={false} />
             {!ownHeader && (
-              <header data-titlebar className="sticky top-0 z-20 shrink-0 border-b border-line bg-canvas/85 backdrop-blur md:rounded-t-xl">
+              <header data-titlebar className="sticky top-0 z-20 shrink-0 border-b border-line bg-canvas/85 backdrop-blur md:rounded-t-xl print:hidden">
                 {/* The bar's contents sit on the page's own column (the same width and gutters as
                     `main` below), so the crumb starts where the content starts and the buttons end
                     where it ends; a page that bleeds has the whole bar. */}
@@ -141,7 +141,7 @@ export function AppShell({
                 </ShellMenu.Provider>
               </main>
             ) : (
-              <main id="main" tabIndex={-1} className={`mx-auto w-full flex-1 px-4 py-6 outline-none md:px-6 ${column}`}>
+              <main id="main" tabIndex={-1} className={`mx-auto w-full flex-1 px-4 py-6 outline-none md:px-6 print:pb-0 ${column}`}>
                 <ContentBoundary>{children}</ContentBoundary>
               </main>
             )}

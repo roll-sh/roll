@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{App, app, app_with};
+use common::{App, app, app_with, open_in};
 use serde_json::{Map, Value, json};
 use std::time::Instant;
 
@@ -188,4 +188,96 @@ async fn searches_answer_503_while_a_first_build_runs_in_the_background() {
     let (s, v) = a.req("GET", "/v1/code/repos/acme/big/search?q=brand_new_symbol", None, None).await;
     assert!(s.is_success(), "{v}");
     assert_eq!(v["matches"].as_array().unwrap().len(), 1);
+}
+
+/// A search of the default branch reads its lines from the index, at the index's head: nothing from
+/// object storage, and nothing of a file that isn't at that head any more.
+#[tokio::test]
+async fn a_search_reads_the_index_at_its_head() {
+    let a = app(None);
+    a.repo("acme", "small").await;
+    let land = async |files: Value| a.ok("POST", "/v1/code/repos/acme/small/land", Some(json!({ "message": "m", "files": files }))).await;
+    let id = a.ok("GET", "/v1/code/repos/acme/small", None).await["id"].as_str().unwrap().to_string();
+    let texts = || a.code.ai.index.as_ref().unwrap().repo(&id).unwrap().stats().unwrap().texts;
+    let search = async |router: &axum::Router, q: &str| {
+        let at = common::App { code: a.code.clone(), router: router.clone(), dir: tempfile::tempdir().unwrap() };
+        let v = at.ok("GET", &format!("/v1/code/repos/acme/small/search?q={q}"), None).await;
+        assert_eq!((v["truncated"].as_bool(), &v["next"]), (Some(false), &Value::Null), "{v}");
+        v["matches"].as_array().unwrap().iter().map(|m| format!("{}:{}", m["path"].as_str().unwrap(), m["line"])).collect::<Vec<_>>()
+    };
+    land(json!({ "src/one.rs": { "content": "\nfn needle_one() {}\n" }, "src/two.rs": { "content": "fn needle_two() {}\n" } })).await;
+    assert_eq!(search(&a.router, "needle").await, ["src/one.rs:2", "src/two.rs:1"]);
+    let r = a.code.repo_by_id(&id).unwrap();
+    let before = a.code.head(&r).unwrap().unwrap();
+    // A file is removed: its text goes with the next catch-up.
+    land(json!({ "src/one.rs": { "delete": true }, "src/three.rs": { "content": "fn needle_three() {}\n" } })).await;
+    assert_eq!(search(&a.router, "needle").await, ["src/three.rs:1", "src/two.rs:1"]);
+    assert_eq!(texts(), 2);
+    // The branch is put back to where it was: so is what a search finds.
+    a.code.store.update_ref(&id, "refs/heads/main", code_store::Expect::Any, Some(before)).await.unwrap();
+    assert_eq!(search(&a.router, "needle").await, ["src/one.rs:2", "src/two.rs:1"]);
+    assert_eq!(texts(), 2);
+    // A server that has read nothing yet, with the files gone from storage.
+    let again = open_in(a.dir.path(), |_| {});
+    std::fs::remove_dir_all(a.dir.path().join("objects")).unwrap();
+    assert_eq!(search(&code_control::api::router(again), "needle").await, ["src/one.rs:2", "src/two.rs:1"]);
+}
+
+/// An update of the index that fails on its way changes nothing: with the branch put back, a search
+/// finds what's there, and nothing of what the update had read.
+#[tokio::test]
+async fn an_update_that_fails_changes_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let app = |code: std::sync::Arc<code_control::Code>| App { router: code_control::api::router(code.clone()), code, dir: tempfile::tempdir().unwrap() };
+    let files = |word: &str| (0..60).map(|i| (format!("src/file_{i:02}.rs"), json!({ "content": format!("fn {word}_{i}() {{}}\n") }))).collect::<Map<String, Value>>();
+    // It has no index: only the next server does.
+    let a = app(open_in(home.path(), |c| c.review.index = false));
+    a.repo("acme", "small").await;
+    let r = a.code.find_repo("acme", "small").unwrap();
+    let mut heads = Vec::new();
+    for word in ["calm", "needle"] {
+        a.ok("POST", "/v1/code/repos/acme/small/land", Some(json!({ "message": word, "files": files(word) }))).await;
+        heads.push(a.code.head(&r).unwrap().unwrap());
+    }
+    // The last file's new content can't be read.
+    let last = a.code.store.compare(&r.id, &heads[0], &heads[1]).unwrap().pop().unwrap().new_oid.unwrap().hex();
+    std::fs::remove_file(home.path().join(format!("objects/code/{}/b/{}/{last}", r.id, &last[..2]))).unwrap();
+
+    let b = app(open_in(home.path(), |_| {}));
+    let put = async |at| b.code.store.update_ref(&r.id, "refs/heads/main", code_store::Expect::Any, Some(at)).await.unwrap();
+    let found = async |q: &str| b.ok("GET", &format!("/v1/code/repos/acme/small/search?q={q}"), None).await["matches"].as_array().unwrap().len();
+    put(heads[0]).await;
+    assert_eq!((found("calm").await, found("needle").await), (60, 0));
+    put(heads[1]).await;
+    assert!(b.code.index_repo(&r).await.is_err());
+    put(heads[0]).await;
+    assert_eq!((found("calm").await, found("needle").await), (60, 0));
+}
+
+/// A first build reads several files at once: with 25 ms a read, 400 files take far less than one
+/// after the other would.
+#[tokio::test]
+async fn a_first_build_reads_files_together() {
+    use object_store::throttle::{ThrottleConfig, ThrottledStore};
+    const READ: std::time::Duration = std::time::Duration::from_millis(25);
+    let (dir, bucket) = (tempfile::tempdir().unwrap(), std::sync::Arc::new(object_store::memory::InMemory::new()));
+    let open = |objects| {
+        let code = code_control::Code::open(code_control::Config::local(dir.path().to_path_buf()), objects).unwrap();
+        App { router: code_control::api::router(code.clone()), code, dir: tempfile::tempdir().unwrap() }
+    };
+    {
+        let a = open(pg_storage::Objects::over(bucket.clone(), "memory"));
+        a.repo("acme", "many").await;
+        let files: Map<String, Value> = (0..400).map(|i| (format!("src/file_{i}.txt"), json!({ "content": format!("file {i}\n") }))).collect();
+        a.ok("POST", "/v1/code/repos/acme/many/land", Some(json!({ "message": "files", "files": files }))).await;
+    }
+    // Another server, which has read nothing yet.
+    let slow = ThrottledStore::new(bucket.clone(), ThrottleConfig { wait_get_per_call: READ, ..Default::default() });
+    let a = open(pg_storage::Objects::over(std::sync::Arc::new(slow), "slow"));
+    let r = a.code.find_repo("acme", "many").unwrap();
+    let t = Instant::now();
+    a.code.index_repo(&r).await.unwrap();
+    println!("400 files at {READ:?} a read: {:?}", t.elapsed());
+    assert!(t.elapsed() < READ * 200, "{:?}", t.elapsed());
+    assert_eq!(a.code.ai.index.as_ref().unwrap().repo(&r.id).unwrap().stats().unwrap().files, 400);
 }

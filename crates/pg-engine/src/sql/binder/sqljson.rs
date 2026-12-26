@@ -140,7 +140,7 @@ impl Binder<'_, '_> {
         let Some(tn) = out.and_then(|o| o.type_name.as_ref()) else {
             return Ok((default, None));
         };
-        let (ty, domain) = super::resolve_type_name(&self.cat, &self.ctx.search_path, tn)?;
+        let (ty, domain) = self.named_type(tn)?;
         if let Some(fmt) = out
             .and_then(|o| o.returning.as_ref())
             .and_then(|r| r.format.as_ref())
@@ -321,7 +321,7 @@ impl Binder<'_, '_> {
             let c = self.coerce_with(e, &DataType::Jsonb, CastContext::Explicit, &|from| {
                 Error::new(
                     code::CANNOT_COERCE,
-                    format!("cannot cast type {} to jsonb", from.display()),
+                    format!("cannot cast type {} to jsonb", from),
                 )
             })?;
             // An implicit-format coercion: definitions show the json value.
@@ -472,7 +472,7 @@ impl Binder<'_, '_> {
                     }
                     DataType::Unknown => self.coerce_implicit(e, &DataType::Text)?,
                     DataType::Jsonb => self.coerce_with(e, &DataType::Json, CastContext::Explicit, &|from| {
-                        Error::new(code::CANNOT_COERCE, format!("cannot cast type {} to json", from.display()))
+                        Error::new(code::CANNOT_COERCE, format!("cannot cast type {} to json", from))
                     })?,
                     DataType::Text
                     | DataType::Varchar(_)
@@ -507,7 +507,7 @@ impl Binder<'_, '_> {
             }
             NodeEnum::JsonSerializeExpr(s) => {
                 let ret = match s.output.as_ref().and_then(|o| o.type_name.as_ref()) {
-                    Some(tn) => super::resolve_type_name(&self.cat, &self.ctx.search_path, tn)?.0,
+                    Some(tn) => self.named_type(tn)?.0,
                     None => DataType::Text,
                 };
                 if !matches!(ret, DataType::Bytea)
@@ -523,7 +523,7 @@ impl Binder<'_, '_> {
                     .hint("Try returning a string type or bytea."));
                 }
                 let domain = match s.output.as_ref().and_then(|o| o.type_name.as_ref()) {
-                    Some(tn) => super::resolve_type_name(&self.cat, &self.ctx.search_path, tn)?.1,
+                    Some(tn) => self.named_type(tn)?.1,
                     None => None,
                 };
                 let v = s.expr.as_deref().unwrap();
@@ -577,7 +577,7 @@ impl Binder<'_, '_> {
         self.coerce_with(e, &DataType::Text, CastContext::Implicit, &|from| {
             Error::new(
                 code::CANNOT_COERCE,
-                format!("cannot cast type {} to text", from.display()),
+                format!("cannot cast type {} to text", from),
             )
         })
         .map_err(|err| if err.position.is_none() { with_pos(err, loc) } else { err })
@@ -713,10 +713,10 @@ impl Binder<'_, '_> {
         }
         // coerceJsonFuncExpr: an explicit cast, but an implicit-format one, so a length
         // limit errors rather than truncates.
-        let err = |from: &DataType| {
+        let err = |from: &str| {
             Error::new(
                 code::CANNOT_COERCE,
-                format!("cannot cast type {} to {}", from.display(), ret.display()),
+                format!("cannot cast type {} to {}", from, ret.display()),
             )
         };
         let e = self.coerce_with(e, &ret.without_typmod(), CastContext::Explicit, &err)?;
@@ -859,7 +859,7 @@ impl Binder<'_, '_> {
             t => {
                 let at = ast::location(pn);
                 let shown = t.display();
-                let mismatch = move |_: &DataType| {
+                let mismatch = move |_: &str| {
                     with_pos(
                         Error::new(
                             code::DATATYPE_MISMATCH,
@@ -874,7 +874,7 @@ impl Binder<'_, '_> {
                     t.category(),
                     crate::types::Category::String | crate::types::Category::Unknown
                 ) {
-                    return Err(mismatch(&t));
+                    return Err(mismatch(""));
                 }
                 self.coerce_with(path, &DataType::JsonPath, CastContext::Explicit, &mismatch)?
             }
@@ -892,7 +892,7 @@ impl Binder<'_, '_> {
                         "returning SETOF types is not supported in SQL/JSON functions",
                     ));
                 }
-                super::resolve_type_name(&self.cat, &self.ctx.search_path, tn)?
+                self.named_type(tn)?
             }
             None => (default_ret, None),
         };
@@ -1115,7 +1115,7 @@ impl Binder<'_, '_> {
                     code::CANNOT_COERCE,
                     format!(
                         "cannot cast behavior expression of type {} to {to}",
-                        from.display()
+                        from
                     ),
                 )
                 .hint(format!("You will need to explicitly cast the expression to type {to}.")),
@@ -1373,11 +1373,7 @@ impl Binder<'_, '_> {
                 });
                 continue;
             }
-            let (ty, domain) = super::resolve_type_name(
-                &self.cat,
-                &self.ctx.search_path,
-                c.type_name.as_ref().unwrap(),
-            )?;
+            let (ty, domain) = self.named_type(c.type_name.as_ref().unwrap())?;
             let path = match c.pathspec.as_deref() {
                 Some(ps) => self.json_table_path(ps)?,
                 None => {
@@ -1439,7 +1435,8 @@ impl Binder<'_, '_> {
             let mut col = OutCol::new(c.name.clone(), ty.clone());
             col.domain = domain;
             cols.push(col);
-            let type_shown = domain.map(|d| self.cat.format_type(&ty, Some(d), &self.ctx.search_path));
+            let named = domain.is_some() || self.cat.user_type_name(crate::catalog::system::type_oid(&self.cat, &ty)).is_some();
+            let type_shown = named.then(|| self.cat.format_type(&ty, domain, &self.ctx.search_path));
             out.push(sj::ColSpec {
                 name: c.name.clone(),
                 at,

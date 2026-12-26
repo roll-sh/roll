@@ -135,6 +135,11 @@ impl Code {
         self.sandboxes.namespaces_ready.notify_waiters();
     }
 
+    /// roll billing, when it's on.
+    pub(crate) fn roll_billing(&self) -> Option<&Arc<roll_billing::Billing>> {
+        self.sandboxes.billing.get()
+    }
+
     /// The account a sandbox of owner `owner_id` (made for `project`, if it was) bills now: the
     /// project's namespace while it has one, else the owner's.
     pub(crate) fn sandbox_account(&self, owner_id: &str, project: Option<&str>) -> Result<String, String> {

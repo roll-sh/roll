@@ -6,8 +6,8 @@
 use crate::auth::{AppAuth, InstallationToken, parse_timestamp, unix_now};
 use crate::config::percent_encode;
 use crate::model::{
-    Branch, CheckRun, CheckRunRequest, Comment, Environment, HookDelivery, Installation, Issue,
-    Label, Milestone, Person, PullRequest, RepoLabel, Repository, Team, Workflow,
+    Branch, CheckRun, CheckRunRequest, CheckRunWrite, Comment, Environment, HookDelivery, Installation, Issue,
+    Label, Milestone, Person, PullRequest, RepoLabel, Repository, Team, Workflow, WorkflowRun,
 };
 use crate::{AppConfig, Error, Result};
 use parking_lot::Mutex;
@@ -1020,6 +1020,11 @@ impl GitHub {
             .await
     }
 
+    /// One run of a workflow (the App's Actions: read).
+    pub async fn workflow_run(&self, installation: u64, owner: &str, repo: &str, run: u64) -> Result<WorkflowRun> {
+        self.get(Who::Installation(installation), &repo_path(owner, repo, &format!("/actions/runs/{run}"))).await
+    }
+
     pub async fn environments_page(
         &self,
         installation: u64,
@@ -1114,6 +1119,51 @@ impl GitHub {
             return Err(Error::Status { status: 422, message: format!("graphql: {message}") });
         }
         Ok(v["data"].take())
+    }
+
+    /// A repository's GraphQL node id.
+    pub async fn repository_node(&self, installation: u64, owner: &str, repo: &str) -> Result<String> {
+        const Q: &str = "query($owner: String!, $repo: String!) { repository(owner: $owner, name: $repo) { id } }";
+        let v = self.graphql(installation, Q, json!({ "owner": owner, "repo": repo })).await?;
+        v["repository"]["id"].as_str().map(str::to_string).ok_or_else(|| Error::Decode("a repository without an id".into()))
+    }
+
+    /// Make or bring up to date many check runs of a repository in one request (GitHub counts
+    /// requests, and allows few writes a minute): each one's node id, or why GitHub refused it.
+    pub async fn check_runs(&self, installation: u64, repository: &str, runs: &[CheckRunWrite]) -> Result<Vec<std::result::Result<String, String>>> {
+        if runs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (mut types, mut fields, mut variables) = (Vec::new(), Vec::new(), serde_json::Map::new());
+        for (i, w) in runs.iter().enumerate() {
+            let (kind, call) = if w.id.is_some() { ("UpdateCheckRunInput", "updateCheckRun") } else { ("CreateCheckRunInput", "createCheckRun") };
+            types.push(format!("$r{i}: {kind}!"));
+            fields.push(format!("r{i}: {call}(input: $r{i}) {{ checkRun {{ id }} }}"));
+            variables.insert(format!("r{i}"), check_run_input(repository, w)?);
+        }
+        let query = format!("mutation({}) {{ {} }}", types.join(", "), fields.join(" "));
+        let url = graphql_url(&self.config.api_base);
+        let raw = self.execute(Who::Installation(installation), Method::POST, &url, Some(&json!({ "query": query, "variables": variables }))).await?;
+        let v: Value = decode(&raw.body)?;
+        let errors = v["errors"].as_array().cloned().unwrap_or_default();
+        let said = |e: &Value| e["message"].as_str().unwrap_or("refused").to_string();
+        // Nothing of it ran: its budget is used up, or the request itself is wrong.
+        if let Some(e) = errors.iter().find(|e| e["type"] == "RATE_LIMITED") {
+            debug!(message = said(e), "GitHub's GraphQL budget is used up");
+            return Err(Error::RateLimited { reset: unix_now() + 60 });
+        }
+        if let Some(e) = errors.iter().find(|e| e["path"].as_array().is_none_or(Vec::is_empty)) {
+            return Err(Error::Status { status: 422, message: format!("graphql: {}", said(e)) });
+        }
+        Ok((0..runs.len())
+            .map(|i| {
+                let at = format!("r{i}");
+                match v["data"][&at]["checkRun"]["id"].as_str() {
+                    Some(id) => Ok(id.to_string()),
+                    None => Err(errors.iter().find(|e| e["path"][0] == at.as_str()).map_or_else(|| "GitHub said nothing about it".into(), said)),
+                }
+            })
+            .collect())
     }
 
     /// The GraphQL node id of the review thread whose first comment is `root_comment` (a REST
@@ -1647,6 +1697,28 @@ mod tests {
         assert_eq!(page_number("https://x/labels"), None);
         assert_eq!(page_number("https://x/labels?page=x"), None);
     }
+}
+
+/// A check run as GraphQL takes it: REST's fields in its spelling.
+fn check_run_input(repository: &str, w: &CheckRunWrite) -> Result<Value> {
+    let r = &w.run;
+    let shouted = |v: Value| v.as_str().map(str::to_uppercase);
+    let word = |v: serde_json::Result<Value>| v.map(shouted).map_err(|e| Error::Decode(e.to_string()));
+    let all = json!({
+        "repositoryId": repository,
+        "checkRunId": w.id,
+        "name": r.name,
+        "headSha": r.head_sha,
+        "status": r.status.map(|s| word(serde_json::to_value(s))).transpose()?.flatten(),
+        "conclusion": r.conclusion.map(|c| word(serde_json::to_value(c))).transpose()?.flatten(),
+        "detailsUrl": r.details_url,
+        "externalId": r.external_id,
+        "startedAt": r.started_at,
+        "completedAt": r.completed_at,
+        "output": r.output,
+    });
+    let Value::Object(all) = all else { return Ok(Value::Null) };
+    Ok(Value::Object(all.into_iter().filter(|(_, v)| !v.is_null()).collect()))
 }
 
 /// GitHub's GraphQL endpoint for a REST base: `https://api.github.com` → `…/graphql`; GitHub

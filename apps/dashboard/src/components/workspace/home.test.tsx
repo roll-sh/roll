@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { expect, test, vi } from "vitest";
 import { forgetKnown } from "@/lib/known";
 import { Home } from "./home";
@@ -21,8 +21,8 @@ vi.mock("@/lib/billing-summary", () => ({ useContextBilling: () => ({ status: "n
 vi.mock("@/lib/home-numbers", async (orig) => ({ ...(await orig<object>()), useNumbers: () => ({ ...heard, value: null }), useBotDays: () => [] }));
 vi.mock("@/lib/home-money", async (orig) => ({ ...(await orig<object>()), useMoney: () => ({ ...heard, value: null, byDay: null, lost: false, expects: { products: [], split: [], outside: [], unread: [], whose: null } }) }));
 
-/** Somebody comes to Home with one project. `late` gives the answer that's still out, and `said` is every sentence that stood at the top. */
-function visit(project: string, out: string) {
+/** Somebody comes to Home with one project. `late` gives the answer that's still out, and `said` is every sentence that stood at the top. `changed`: more projects, each with a change to deploy. */
+function visit(project: string, out: string, changed: string[] = []) {
   forgetKnown();
   let late = (_: Response) => {};
   const slow = new Promise<Response>((done) => (late = done));
@@ -32,8 +32,10 @@ function visit(project: string, out: string) {
     return /\/alerts|\/previews|\/findings|approvals|elevations|invites|review-requests|\/environments/.test(path) ? Response.json([]) : Response.json({ error: "no" }, { status: 404 });
   });
   const shop = { id: project, name: "shop", description: "", icon: null, created_at: 1, role: "owner", owner: "usr_maya", resources: [{ kind: "service", ref: "svc_api", x: 0, y: 0, added_at: 1 }] };
-  now.projects = [shop];
-  now.ws = { status: "ready", projects: [shop], inventory: new Map([["service:svc_api", { kind: "service", ref: "svc_api", name: "api", state: "online", stateLabel: "Running", project, facts: [], stats: [] }]]), kinds: new Set(["service"]), days: null };
+  const more = changed.map((name) => ({ ...shop, id: `${project}_${name}`, name, resources: [{ ...shop.resources[0], ref: `svc_${name}` }] }));
+  const api = { kind: "service", ref: "svc_api", name: "api", state: "online", stateLabel: "Running", project, facts: [], stats: [] };
+  now.projects = [shop, ...more];
+  now.ws = { status: "ready", projects: now.projects, inventory: new Map([["service:svc_api", api], ...changed.map((name) => [`service:svc_${name}`, { ...api, ref: `svc_${name}`, project: `${project}_${name}`, toDeploy: ["production"] }] as const)]), kinds: new Set(["service"]), days: null };
   const said = new Set<string>();
   const { unmount } = render(<Home />);
   const title = () => screen.getByRole("heading", { level: 1 }).textContent!;
@@ -68,6 +70,20 @@ test("nothing is called working before everything that's counted was heard, and 
   home.late(Response.json({ error: "try again" }, { status: 503 }));
   await waitFor(() => expect(home.title()).toBe("Alerts couldn't be read"));
   expect([...home.said].join()).not.toMatch(/working/);
+  home.leave();
+  vi.unstubAllGlobals();
+});
+
+test("three of what needs somebody stand at the top, and one press shows the rest there", async () => {
+  const home = visit("prj_5", "/alerts", ["blog", "docs", "shipping", "stock", "mail"]);
+  home.late(Response.json([]));
+  const there = () => screen.queryAllByRole("link", { name: /^1 change to deploy in/ }).map((a) => a.textContent!.split(" ").pop());
+  await waitFor(() => expect(home.title()).toBe("5 things need you"));
+  expect(there()).toEqual(["blog", "docs", "shipping"]);
+  fireEvent.click(screen.getByRole("button", { name: "2 more" }));
+  expect(there()).toEqual(["blog", "docs", "shipping", "stock", "mail"]);
+  fireEvent.click(screen.getByRole("button", { name: "Show fewer" }));
+  expect(there()).toHaveLength(3);
   home.leave();
   vi.unstubAllGlobals();
 });

@@ -21,7 +21,7 @@ export type Effect = "allow" | "ask";
 export type Selector = { project: string } | { id: string; index?: string };
 
 /** What a product's resources narrow to by name (`{id, index}`), as roll-auth's `sub_resources`. */
-export const SUB_RESOURCES: Record<string, string> = { search: "indices", secrets: "encryption keys", mcp: "tools" };
+export const SUB_RESOURCES: Record<string, string> = { search: "indexes", secrets: "encryption keys", mcp: "tools" };
 
 /**
  * A selector as the builder writes it: an id, or `id/names` where the product has named parts

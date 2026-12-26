@@ -28,6 +28,10 @@ enum To<'a> {
     Numbered(&'a dyn Fn(usize) -> Option<usize>, bool),
     /// The nearest row goes: its values are these.
     Without(&'a [Expr]),
+    /// The nearest row is another one, its values by the places given.
+    Places(&'a dyn Fn(usize) -> usize),
+    /// The nearest row is one of just the values read: listed as they are met, each read by its place in the list.
+    Listed(&'a std::cell::RefCell<Vec<(usize, DataType)>>),
 }
 
 /// `e`, a clause as its query level has it, read one row further in.
@@ -44,9 +48,15 @@ pub(super) fn numbered(p: &mut Plan, at: &dyn Fn(usize) -> Option<usize>, furthe
 
 /// The names (group columns) plan `p` reads values from outside it by, each once, with its type.
 pub(super) fn names(p: &Plan) -> Vec<(usize, DataType)> {
+    read_when_run(p).into_iter().filter(|(k, _)| *k >= OWN).map(|(k, t)| (k - OWN, t)).collect()
+}
+
+/// The values of the nearest row outside it plan `p` reads when it runs, each once, with its type (not those of clauses kept as they
+/// were written, which may be of a row that is gone).
+pub(crate) fn read_when_run(p: &Plan) -> Vec<(usize, DataType)> {
     fn of(e: &Expr, depth: usize, out: &mut Vec<(usize, DataType)>) {
         e.walk(&mut |x| match x {
-            Expr::Outer(l, k, t) if *l == depth && *k >= OWN && !out.iter().any(|(g, _)| *g == k - OWN) => out.push((k - OWN, t.clone())),
+            Expr::Outer(l, k, t) if *l == depth && !out.iter().any(|(g, _)| g == k) => out.push((*k, t.clone())),
             Expr::Subquery(s) => {
                 let below = depth + usize::from(!s.params.is_empty());
                 if crate::exec::reads_enclosing(&s.plan, below - 1) {
@@ -63,7 +73,7 @@ pub(super) fn names(p: &Plan) -> Vec<(usize, DataType)> {
             plan(right, depth + usize::from(!params.is_empty()), out);
             return;
         }
-        for c in crate::sql::explain::plan_inputs(p) {
+        for c in crate::sql::explain::plan_children(p) {
             plan(c, depth, out);
         }
     }
@@ -76,6 +86,25 @@ pub(super) fn names(p: &Plan) -> Vec<(usize, DataType)> {
 /// parameters that read the queries around only.)
 pub(crate) fn without(p: &mut Plan, params: &[Expr]) {
     walk(p, 1, To::Without(params));
+}
+
+/// Plan `p`, which read the row outside directly, in an item that is passed a row of its own: value `k` is `at(k)` there.
+pub(crate) fn placed(p: &mut Plan, at: &dyn Fn(usize) -> usize) {
+    walk(p, 1, To::Places(at));
+}
+
+/// The values of the nearest row outside it plan `p` reads, each once, with its type; `p` reads them by their places in this list from
+/// now on. (Listed and renumbered in one pass: no place is changed that wasn't asked, a CTE's plan or a clause kept as written.)
+pub(crate) fn listed(p: &mut Plan) -> Vec<(usize, DataType)> {
+    let out = std::cell::RefCell::new(Vec::new());
+    walk(p, 1, To::Listed(&out));
+    out.into_inner()
+}
+
+/// `e`, written in an item passed `params`, read outside it, by the join that passes them (`without` for one expression).
+pub(crate) fn leaving(mut e: Expr, params: &[Expr]) -> Expr {
+    shift(&mut e, 1, To::Without(params));
+    e
 }
 
 fn shift(e: &mut Expr, depth: usize, to: To) {
@@ -99,6 +128,15 @@ fn shift(e: &mut Expr, depth: usize, to: To) {
             _ => Expr::Outer(l, k, t),
         },
         (Expr::Outer(l, k, t), To::Without(_)) if l > depth => Expr::Outer(l - 1, k, t),
+        (Expr::Outer(l, k, t), To::Places(at)) if l == depth => Expr::Outer(l, at(k), t),
+        (Expr::Outer(l, k, t), To::Listed(out)) if l == depth => {
+            let mut out = out.borrow_mut();
+            let i = out.iter().position(|(x, _)| *x == k).unwrap_or(out.len());
+            if i == out.len() {
+                out.push((k, t.clone()));
+            }
+            Expr::Outer(l, i, t)
+        }
         (Expr::Subquery(mut s), _) => {
             let below = depth + usize::from(!s.params.is_empty());
             if crate::exec::reads_enclosing(&s.plan, below - 1) {
@@ -111,6 +149,19 @@ fn shift(e: &mut Expr, depth: usize, to: To) {
 }
 
 fn walk(p: &mut Plan, depth: usize, to: To) {
+    // (The order a scan's clauses were written in may have ones that are its no more, an EXISTS's made a semi join's: of rows that
+    // are gone, their numbers and types those of other values here.)
+    if let (Plan::Scan(s), To::Listed(_)) = (&mut *p, to)
+        && s.written.iter().any(Expr::has_outer_refs)
+    {
+        let mut own = Vec::new();
+        s.filter.iter().for_each(|f| crate::sql::binder::optimize::conjuncts(f.clone(), &mut own));
+        s.written.retain(|w| {
+            let mut parts = Vec::new();
+            crate::sql::binder::optimize::conjuncts(w.clone(), &mut parts);
+            !w.has_outer_refs() || parts.iter().any(|w| own.iter().any(|q| q.same_as(w)))
+        });
+    }
     super::sublinkcopy::node_exprs_mut(p, &mut |e| shift(e, depth, to));
     if let Plan::Join { left, right, params, meta, .. } = p {
         walk(Arc::make_mut(left), depth, to);
@@ -123,4 +174,49 @@ fn walk(p: &mut Plan, depth: usize, to: To) {
     for c in crate::sql::explain::plan_inputs_mut(p) {
         walk(Arc::make_mut(c), depth, to);
     }
+}
+
+/// Checked builds: every value of a row outside that a query level's plan `p` reads is one of the list it is read by, of the type it is
+/// named as: the level's `params`, or the list of the join or sub-select further in that passes the row. A side moved out of the row it was passed
+/// keeps numbers of a list that is gone otherwise. (Each level as it is bound, whether it will run or not: `exec::widths::passed_as_named`
+/// asks what runs. Two values of one type changed for each other are not seen; area `items` of the random queries has a type a column for it.)
+#[cfg(debug_assertions)]
+#[track_caller]
+pub(crate) fn assert_numbered(p: &Plan, params: &[Expr]) {
+    #[track_caller]
+    fn of<'e>(e: &'e Expr, lists: &mut Vec<&'e [Expr]>) {
+        e.walk(&mut |x| match x {
+            Expr::Outer(l, k, t) => {
+                let v = lists.len().checked_sub(*l).and_then(|i| lists[i].get(*k));
+                assert!(v.is_some_and(|v| Expr::stands_for(v, t)), "value {k} ({t:?}), {l} rows out, is {v:?}: {e:?} under {lists:?}");
+            }
+            Expr::Subquery(s) => {
+                let own = !s.params.is_empty();
+                own.then(|| lists.push(&s.params));
+                plan(&s.plan, lists);
+                own.then(|| lists.pop());
+            }
+            _ => {}
+        });
+    }
+    #[track_caller]
+    fn plan<'e>(p: &'e Plan, lists: &mut Vec<&'e [Expr]>) {
+        // (Of no row at all: never computed.)
+        if matches!(p, Plan::Project { input, .. } if matches!(**input, Plan::Empty { .. })) {
+            return;
+        }
+        crate::sql::nodeexprs::each_expr(p, crate::sql::nodeexprs::Held::Run, &mut |e| of(e, lists));
+        if let Plan::Join { left, right, params, .. } = p {
+            plan(left, lists);
+            let own = !params.is_empty();
+            own.then(|| lists.push(params));
+            plan(right, lists);
+            own.then(|| lists.pop());
+            return;
+        }
+        for c in crate::sql::explain::plan_children(p) {
+            plan(c, lists);
+        }
+    }
+    plan(p, &mut vec![params]);
 }

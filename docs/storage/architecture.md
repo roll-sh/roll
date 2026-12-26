@@ -779,13 +779,15 @@ and `s3-store/src/cdn.rs`.
   anonymous or token-only (its `apikey` and `Authorization` are dropped), allowed only on
   those routes and for buckets with the CDN on, metered as an origin pull, and answered with
   the edge's TTL (`s3_server::cdn::cache_headers`).
-- **Edge checks.** Public objects pass. Signed URLs are verified at the edge, so a cached
-  private object is never served without a valid one: SigV4 presigned URLs made with the CDN
-  presigning key (`RKROLLCDNPRESIGN0000`, its secret published to the Worker as
-  `ROLL_CDN_PRESIGN_SECRET`), and `?token=` JWTs (HS256 `ROLL_CDN_JWT_SECRET` or ES256
-  `ROLL_CDN_JWT_ES256_JWK`, claims `url` = `<bucket>/<key>` and `exp`). Invalid or expired ones
-  get 403 at the edge; header-signed requests and other keys' presigned URLs are refused there
-  too. Cache keys never include credentials; credentialed copies live in their own namespace
+- **Edge checks.** Public objects pass. Signed URLs are verified at the edge, so a cached private
+  object is never served without a valid one: SigV4 presigned URLs made with the CDN presigning
+  key (`RKROLLCDNPRESIGN0000`, its secret published to the Worker as `ROLL_CDN_PRESIGN_SECRET`),
+  and `?token=` JWTs (HS256 `ROLL_CDN_JWT_SECRET` or ES256 `ROLL_CDN_JWT_ES256_JWK`, claims `url`
+  = `<bucket>/<key>` and `exp`). Invalid or expired ones get 403 at the edge; header-signed
+  requests and other keys' presigned URLs are refused there too. The presigning key itself opens
+  nothing but files of buckets with the CDN on, by a SigV4 presigned GET or HEAD: the origin
+  refuses every other request signed with it (403), and forms, STS and IAM don't know it. Cache
+  keys never include credentials; credentialed copies live in their own namespace
   (`?roll-cdn-ns=private`, never accepted from clients) and are only served to requests with a
   valid credential for that object.
 - **Origin.** The Worker reaches roll with `X-Roll-CDN-Auth: <ROLL_CDN_ORIGIN_SECRET>`; roll
@@ -851,6 +853,9 @@ and `s3-store/src/cdn.rs`.
   HMAC-SHA1 of the documented string to sign, with the bucket in the resource for
   virtual-host requests. Clients differ on the date line when `x-amz-date` is sent and on the
   signed subresources, so each variant they produce is accepted.
+- Every `x-amz-*` header of a signed request must be signed, in a presigned URL's request too, as
+  on S3: one that `SignedHeaders` leaves out is a 403 `AccessDenied` naming it
+  (`HeadersNotSigned`). Only `x-amz-content-sha256` may be left out; SigV2 signs them all anyway.
 - Payloads: `UNSIGNED-PAYLOAD`, a hex SHA-256, `STREAMING-AWS4-HMAC-SHA256-PAYLOAD(-TRAILER)`,
   `STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD(-TRAILER)` and `STREAMING-UNSIGNED-PAYLOAD-TRAILER`
   (current SDKs send CRC trailers by default).
@@ -1695,7 +1700,20 @@ One node at a time owns the deployment's metadata; every node serves the APIs.
   (`StorageNode::anyone_reads`), and the owner answers `{"public": bool}` (`null` when there's no
   such bucket). rolld's gate waits up to 2 s for it, and counts the bucket as public when no
   answer comes, or any other answer (a 404 from a node without the route, mid-deploy).
-- **Riding out a move.** The node a client reached keeps a body of up to 4 MiB and sends the
+- **Small bodies.** Before a node reads a body of up to 4 MiB it asks the owner, with the
+  request's headers and no body (`/internal/storage/{s3,api}/known`), whether they show a caller
+  the owner knows: a signature, a token or a signed upload URL that holds. Such a body is kept, as
+  long as the node keeps less than `NodeConfig::keep` (256 MiB) of them. Any other request goes to
+  the owner once, its body as it's read, so one refused from its headers is answered without it.
+  The owner's answer is marked (`Asked::answer`): any other (a node from before the question
+  refuses it at its gate) doesn't tell, and the body is kept. The control plane's callers are known
+  when rolld's gate found them; others (a sign-in, a console session) are kept in a room of their
+  own (64 KiB each, 16 MiB in all, read within 30 s), and without room wait for an owner before
+  their body is read. STS and IAM calls are read whole on the owner, for their signature, within
+  30 s (`Config::call_time`): signed ones only for a key there is, 4 MiB at once for one key.
+  Signed STS calls, IAM calls and unsigned calls have 32 MiB each. The room is taken by the bytes
+  that came, not those announced; without any left a call gets `503 SlowDown`.
+- **Riding out a move.** The node a client reached keeps a small body and sends the
   request again while the metadata has no owner that can serve it (a handoff, or an owner that
   died and whose lease hasn't run out), for as long as a whole handoff may take, counted from the
   first refusal; a bigger body waits until the owner says it takes requests (a signed question

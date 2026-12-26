@@ -256,6 +256,10 @@ impl Code {
             match answer {
                 Ok(v) => {
                     let rev = v["rev"].as_str().unwrap_or_default().to_string();
+                    // Nothing found, and not every file looked at.
+                    if v["next"].is_string() && v["matches"].as_array().is_none_or(Vec::is_empty) {
+                        skipped.push(json!({ "repo": r.full_name(), "why": "timeout" }));
+                    }
                     let items = v["matches"].as_array().map(Vec::as_slice).unwrap_or_default().iter().filter_map(|m| {
                         let (path, line) = (m["path"].as_str()?, m["line"].as_u64()?);
                         Some(json!({

@@ -532,6 +532,13 @@ pub async fn stopping(products: impl std::future::Future<Output = ()>, handover:
     true
 }
 
+/// Closes the edge's connections now (this process ends without a drain).
+pub fn close() {
+    if let Some((drain, _)) = STOPPING.get() {
+        drain.close();
+    }
+}
+
 /// The internal API's extra routes (`/healthz`) on top of `api`.
 pub fn internal(api: axum::Router, edge: Option<&Edge>) -> axum::Router {
     match edge {

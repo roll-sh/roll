@@ -4,8 +4,19 @@ A client for roll secrets (docs/secrets.md, "Consumption") with the same surface
 `@roll/secrets` and `sdk/go/secrets`: an environment's values, the runtime resolve (sealed to a
 key only this process holds, if asked), the digest that moves when the values would, a watch that
 follows it and renews dynamic leases, one key's record and stored value, and one key's writes.
-The standard library, but for sealed resolves, which need `cryptography`
-(`pip install "roll-secrets[seal]"`).
+The standard library, but for sealed resolves, which need `cryptography`.
+
+## Install
+
+The package isn't published yet. Install it from this repository:
+
+```sh
+git clone --depth 1 https://github.com/roll-sh/roll
+pip install ./roll/sdk/python/roll_secrets            # the standard library only
+pip install "./roll/sdk/python/roll_secrets[seal]"    # with cryptography, for sealed resolves
+```
+
+## Use
 
 ```python
 import roll_secrets

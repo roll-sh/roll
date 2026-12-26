@@ -190,6 +190,10 @@ pub struct Settings {
     /// parents as they are now (`POST …/rehearse`, asked by roll at that head; off by default:
     /// each is a fresh branch, its masking and a release run).
     pub rehearse_when_queued: bool,
+    /// `POST …/replay` asked by roll itself, once at each head of a trusted change that isn't low
+    /// risk (roll code's receipt: nothing checks some of it, it removes tests, it touches a
+    /// protected path…). On by default: it needs nothing written, and each is one short run.
+    pub replay_auto: bool,
     /// Trusted previews' writes (POST, PUT, PATCH, DELETE) to services on roll's runtime kept with
     /// their bodies (sealed, bounded), so `POST …/replay` replays them on fresh copies of both
     /// previews' data (off by default: a body can hold what a visitor typed).
@@ -1482,6 +1486,7 @@ impl Default for Settings {
             seed: None,
             release: None,
             rehearse_when_queued: false,
+            replay_auto: true,
             replay_writes: false,
             replay_login: None,
             release_checks: ReleaseChecksRule::Off,

@@ -8,9 +8,10 @@ import { Button } from "../states";
 import { useSearch, why } from "./data";
 import { apartBy, forgetJob, lookInto, sawJob, startJob, stopJob, useJob, whyRefused, type Job, type Picked } from "./file";
 import { Line } from "./snapshot-new";
+// First: of a form, what the next two say holds.
+import "./connectors.css";
 import "./ask.css";
 import "./models.css";
-import "./connectors.css";
 import "./filling.css";
 
 const CALLED = { csv: "CSV", json: "JSON", ndjson: "one document on each line" };

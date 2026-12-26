@@ -413,6 +413,7 @@ impl Previews {
             disk_bytes: None,
             keep: false,
             own_image: false,
+            watch: None,
         };
         {
             let tree = code.checkout(&repo.id, &head).await?;

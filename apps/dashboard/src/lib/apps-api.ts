@@ -329,7 +329,7 @@ export interface Run {
   log_metrics?: { name: string; pattern: string }[];
   /** A gradual rollout: the new deployment takes each percent of `steps` for `step_s`, rolled
    *  back by a 5xx share of `error_pct` or more (worse than the old one); no steps: at once. */
-  rollout?: { steps: number[]; step_s: number; error_pct: number; /** Each step waits for a person once it passes. */ manual?: boolean; /** With run.slo: a step fails past this burn rate (default 14.4). */ slo_burn?: number; /** A step fails when the new deployment's p95 is this many percent above the old one's. */ p95_pct?: number; /** false: the old instances stop before the new ones start (two never run at once). */ overlap?: boolean; /** The environment's browser checks run against the new deployment's own URL before it takes requests; one that fails rolls it back. */ checks?: boolean };
+  rollout?: { steps: number[]; step_s: number; error_pct: number; /** Each step waits for a person once it passes. */ manual?: boolean; /** With run.slo: a step fails past this burn rate (default 14.4). */ slo_burn?: number; /** A step fails when the new deployment's p95 is this many percent above the old one's. */ p95_pct?: number; /** false: the old instances stop before the new ones start (two never run at once). */ overlap?: boolean; /** The environment's browser checks run against the new deployment's own URL before it takes requests; one that fails rolls it back. */ checks?: boolean; /** false: a push nothing tested switches at once, not after a tenth of production's requests. */ untested?: boolean };
   /** The app speaks HTTP/2 without TLS (a gRPC server). */
   h2c?: boolean;
   /** With h2c: the gRPC service whose grpc.health.v1 check must answer SERVING ("" the whole server). */
@@ -426,6 +426,8 @@ export interface EnvironmentSummary {
   url: string | null;
   active: { id: string; revision: string | null; created_at: number } | null;
   latest: { id: string; status: DeployStatus } | null;
+  /** What its build found it's made with: what runs, else its newest deployment's. Absent: not built yet, or an older node. */
+  plan?: Pick<Plan, "provider" | "framework">;
   /** What wants its owner's eye: a crash loop, the project capped by its spend limit, paused, maintenance, its latest deploy failed. */
   attention?: ("crash_loop" | "capped" | "paused" | "held" | "maintenance" | "restoring" | "deploy_failed")[];
   /** Settings, variables, links or the project's secrets changed since the live deployment: a redeploy applies them. */

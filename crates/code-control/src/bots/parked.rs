@@ -193,7 +193,8 @@ fn follow_up(c: &Conn<'_>, code: &Code, promised: &mut Promises, bot: &BotRow, t
                     _ => continue,
                 }
             }
-            Some(MANAGE) if p["data"]["change"].is_object() => {}
+            // A card roll opened itself (a paused routine's): no turn asked, so none carries on.
+            Some(MANAGE) if p["data"]["change"].is_object() && p["data"]["by_roll"] != true => {}
             // Where it goes: once roll made it as them (or couldn't), never on a no.
             Some(PLACE) => {
                 let answer: Value = answer.as_deref().and_then(|a| serde_json::from_str(a).ok()).unwrap_or_default();
@@ -327,5 +328,6 @@ pub(crate) async fn manage_approved(code: &Arc<Code>, caller: &Caller, bot: &Bot
             None => Ok(vec![]),
         }
     })?;
+    super::schedules::refused(code, &card.payload["data"])?;
     Err(err)
 }

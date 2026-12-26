@@ -277,6 +277,13 @@ fn identity_scope(project: &str, name: &str, environments: Option<Vec<String>>, 
     crate::caller::scope(project, name, environments, paths, actions, trust, caller)
 }
 
+/// A session's recent proof for what lets a workload log in, or lets one more in (`what`), in every
+/// environment: a login lasts until somebody ends it, as a token does (docs/secrets.md, "Step-up").
+/// Asked last, so only what's about to happen asks; stopping and deleting never do.
+fn need_proof(caller: &Caller, what: &str) -> Result<()> {
+    caller.need_fresh_at(what, "in this project")
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IdentityChange {
@@ -490,6 +497,7 @@ impl Secrets {
             None => identity_scope(project, &name, n.environments, n.paths, n.actions, sign_cas.is_some(), &trust, caller)?,
         };
         self.project(project)?;
+        need_proof(caller, "making a workload identity")?;
         let now = self.db.now_ms()?;
         let kind = n.kind;
         let i = Identity { id: names::new_id("idn", 12), name, kind, arn: (kind == IdentityKind::Aws).then(|| subject.clone()), server_id: None, issuer, audience, subject, claims: n.claims, environments, paths, actions, ttl_minutes: ttl, created_at: now, created_by: self.maker_of(caller)?, last_used_at: None, last_subject: None, allowed_ips, pinned_keys, gateway, disabled_at: None, disabled_why: None, sign_cas };
@@ -499,8 +507,11 @@ impl Secrets {
                 return Err(bad(format!("a project has at most {IDENTITIES_MAX} identities")));
             }
             if let Some(envs) = &i.environments {
-                for e in envs {
-                    crate::envs::by_slug(c, project, e)?;
+                // `preview` stands for every preview's own environment, there now or not.
+                for e in envs.iter().filter(|e| *e != crate::access::PREVIEW) {
+                    if crate::envs::by_slug(c, project, e)?.kind == crate::envs::Kind::Ephemeral {
+                        return Err(bad(format!("{e} is a preview's environment, and a rule naming it matches nothing: name \"preview\", which stands for all of them")));
+                    }
                 }
             }
             let kind = i.kind.stored();
@@ -620,6 +631,7 @@ impl Secrets {
             (IdentityKind::Oidc, Some(g)) => crate::caller::gateway_identity_lasting(project, &before.name, g, &before.trust(Some(jwks)), "giving an identity that logs a gateway in new keys", caller)?,
             _ => Default::default(),
         };
+        need_proof(caller, "replacing a workload identity's keys")?;
         let now = self.db.now_ms()?;
         let (identity, live) = self.db.write(|c| {
             let found: Option<(String, Option<String>)> = c.query_row("SELECT name, kind FROM identities WHERE id = ? AND project_id = ?", [id, project], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
@@ -680,6 +692,7 @@ impl Secrets {
                 // Enabled again, it reveals as its maker once more: lasting access, as making it.
                 lasted = Some(crate::caller::identity_lasting(project, &i.name, &i.environments, &i.paths, &i.actions, &i.trust(jwks.as_deref()), caller)?);
             }
+            need_proof(caller, "turning a workload identity on")?;
         }
         let now = self.db.now_ms()?;
         let (identity, live) = self.db.write(|c| {
@@ -999,6 +1012,7 @@ impl Secrets {
             }
             (None, false) => Default::default(),
         };
+        need_proof(caller, "making a bootstrap token")?;
         let workloads = self.workloads.clone().ok_or_else(|| bad("machine identities aren't on this server"))?;
         let owner = match self.maker(&i.created_by)? {
             crate::caller::Origin::Person(user) => Some(user),
@@ -1294,13 +1308,13 @@ fn identity_needs<'a>(i: &'a Identity, project: &'a str) -> Vec<(Action, Scope<'
     for a in &i.actions {
         for env in &envs {
             for path in &paths {
-                out.push((*a, Scope { project, env: *env, path: *path, whole: env.is_none(), key: None, by_key: false }));
+                out.push((*a, Scope { project, env: *env, path: *path, whole: env.is_none(), key: None, by_key: false, takes: Default::default() }));
             }
         }
     }
     // Signing under its CAs: `write` where it signs, as making it asked.
     if i.sign_cas.is_some() {
-        out.extend(envs.iter().map(|env| (Action::Write, Scope { project, env: *env, path: None, whole: env.is_none(), key: None, by_key: false })));
+        out.extend(envs.iter().map(|env| (Action::Write, Scope { project, env: *env, path: None, whole: env.is_none(), key: None, by_key: false, takes: Default::default() })));
     }
     out
 }

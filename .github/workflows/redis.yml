@@ -48,6 +48,30 @@ jobs:
       - name: Differential compatibility with Valkey
         run: ROLL_COMPAT_REQUIRED=1 cargo test -p redis-server --test compat
 
+  valkey:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # The same commands every time: a difference is reproduced with this seed.
+      ROLL_FUZZ_SEED: '1'
+      ROLL_FUZZ_ITERS: '500'
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - run: docker pull -q "$ROLL_COMPAT_IMAGE"
+      - name: Replication with Valkey
+        run: ROLL_COMPAT_REQUIRED=1 cargo test -p redis-server --test redis_repl
+      - name: Random commands against Valkey
+        if: ${{ !cancelled() }}
+        run: |
+          docker run -d --name valkey -p 127.0.0.1:55701:6379 "$ROLL_COMPAT_IMAGE"
+          for _ in $(seq 60); do docker exec valkey valkey-cli ping | grep -q PONG && break; sleep 1; done
+          echo "seed $ROLL_FUZZ_SEED, $ROLL_FUZZ_ITERS sequences"
+          ROLL_FUZZ_REDIS=127.0.0.1:55701 ROLL_FUZZ_PANIC=1 cargo test -p redis-server --test fuzz_diff -- --nocapture
+
   s3:
     runs-on: ubuntu-latest
     timeout-minutes: 20

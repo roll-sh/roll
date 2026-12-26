@@ -158,6 +158,7 @@ async fn a_dockerfile_is_built_on_a_builder_of_its_own_into_the_kept_image() {
             disk_bytes: None,
             keep: false,
             own_image: true,
+            watch: None,
         };
         for (run, want) in [("", format!("from the Dockerfile's image\nlayers={ns}")), ("pwd", "/srv".to_string())] {
             let name = format!("roll-test-{id}-own-{}", docker::random_suffix());

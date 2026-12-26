@@ -835,6 +835,10 @@ pub fn mergejoin(
 
 /// A statistics slot's values and numbers (MCV: kind 1).
 fn mcvs(cat: &Catalog, v: &VarRef, fmt: &FormatCtx) -> Option<(std::sync::Arc<Vec<Value>>, Vec<f64>)> {
+    // (eqjoinsel's statistic_proc_security_check.)
+    if !costs::compares_leakproof(v.ty()) && !costs::readable(v) {
+        return None;
+    }
     let s = costs::col_stats_of(cat, v)?;
     let sl = s.slots.iter().find(|x| x.kind == 1)?;
     let numbers: Vec<f64> = sl.numbers.as_ref()?.iter().map(|x| *x as f64).collect();

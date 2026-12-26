@@ -1,4 +1,4 @@
-import { useReducedMotion } from "@roll/brand";
+import { useDrawing, useReducedMotion } from "@roll/brand";
 import { useEffect, useRef } from "react";
 import { BAYER, ridge } from "./dither-scape";
 import { inksOf, onSchemeChange } from "./in-view";
@@ -24,7 +24,7 @@ export function DitherShore({ pushes }: { pushes: number }) {
     last.current = pushes;
   }, [pushes]);
 
-  useEffect(() => {
+  useDrawing((guard) => {
     const canvas = ref.current;
     const ctx = canvas?.getContext("2d");
     if (!canvas || !ctx) return;
@@ -38,7 +38,7 @@ export function DitherShore({ pushes }: { pushes: number }) {
     let frame = 0;
     const pointer = { x: 0, y: 0, on: false, s: 0 };
 
-    const draw = (ms: number) => {
+    const draw = guard((ms: number) => {
       if (running) raf = requestAnimationFrame(draw);
       // The water is slow: 20 frames a second are enough.
       if (running && frame++ % 3) return;
@@ -70,7 +70,7 @@ export function DitherShore({ pushes }: { pushes: number }) {
         }
         ctx.fill();
       }
-    };
+    });
 
     const build = () => {
       const { width, height } = canvas.getBoundingClientRect();

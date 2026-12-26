@@ -105,7 +105,7 @@ function useWayBack(project: WorkspaceProject, address: Address) {
   const navigate = useNavigate();
   return (it: Gone, name: string) =>
     bringBack(it, project, name, address).catch((e) => {
-      noticeFailed(`Couldn't bring ${name} back`, new Error(taken(it, e) ? `Another search is called ${name} now, so it needs a new name` : refusalOf(e)));
+      noticeFailed(`Couldn't bring ${name} back`, new Error(taken(it, e) ? `The name ${name} isn't free any more, so it needs a new one` : refusalOf(e)));
       if (taken(it, e)) void navigate({ href: settingsHref(project.id, "deleted") });
     });
 }

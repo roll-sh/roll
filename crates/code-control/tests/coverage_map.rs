@@ -45,7 +45,7 @@ fn routes(src: &str) -> BTreeSet<String> {
 }
 
 /// The files whose routers declare roll code's routes.
-const ROUTERS: [&str; 36] = [
+const ROUTERS: [&str; 38] = [
     "crates/code-control/src/api.rs",
     "crates/code-control/src/bots/api.rs",
     "crates/code-control/src/bots/goals.rs",
@@ -60,6 +60,8 @@ const ROUTERS: [&str; 36] = [
     "crates/code-control/src/bots/stops.rs",
     "crates/code-control/src/ci/api.rs",
     "crates/code-control/src/ci_runners/api.rs",
+    "crates/code-control/src/ci_runners/actions/api.rs",
+    "crates/code-control/src/ci_runners/hosted/link.rs",
     "crates/code-control/src/review/api.rs",
     "crates/code-control/src/ai/api.rs",
     "crates/code-control/src/agents/api.rs",
@@ -119,7 +121,7 @@ fn every_route_tool_and_event_has_tests_in_the_map() {
         }
     }
     let tools: Vec<String> = code_control::mcp::tools().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
-    assert_eq!(tools.len(), 134);
+    assert_eq!(tools.len(), 140);
     for t in &tools {
         if !has_row(&rows, t) {
             missing.push(format!("MCP tool {t}"));

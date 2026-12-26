@@ -60,7 +60,8 @@ pub enum Shared {
 #[derive(Args)]
 pub struct Make {
     name: String,
-    /// The workspace project to put it in, by id or name.
+    /// Make it in this workspace project (id or name): your role there decides. Without it, in
+    /// the project of the app this directory is linked to, if it is to one.
     #[arg(long)]
     project: Option<String>,
     /// How far back it can be restored or branched, e.g. 7d (the default; at most 30d).
@@ -298,13 +299,13 @@ fn connect(p: Product, d: &Value) {
     match p {
         Product::Sqlite => {
             println!("DATABASE_URL={}", s(&d["url"]));
-            if let Some(t) = d["auth"]["token"].as_str() {
-                println!("DATABASE_AUTH_TOKEN={t}");
+            if d["auth"]["token"].is_string() {
+                println!("DATABASE_AUTH_TOKEN={}", crate::revealed_or_why(&d["auth"]["token"]));
             }
         }
         Product::Mysql => {
-            if let Some(url) = d["user"]["url"].as_str() {
-                println!("DATABASE_URL={url}");
+            if d["user"]["url"].is_string() {
+                println!("DATABASE_URL={}", crate::revealed_or_why(&d["user"]["url"]));
             }
         }
     }
@@ -361,13 +362,11 @@ async fn create(p: Product, api: &Api, as_json: bool, m: Make) -> anyhow::Result
     if let Some(h) = &m.history {
         body["history_days"] = json!(days(h)?);
     }
-    let v = match &m.project {
-        Some(project) => {
-            let project = crate::preview::project_id(api, project).await?;
-            crate::preview::in_project(api, &project).post(&p.all(), body).await?
-        }
-        None => api.post(&p.all(), body).await?,
+    let project = match m.project {
+        Some(p) => Some(p),
+        None => crate::apps::project_here(api).await,
     };
+    let v = crate::apps::create_in(api, project.as_deref(), &p.all(), p.name(), body).await?;
     show(as_json, v, |d| {
         println!("created {} ({})", s(&d["name"]), s(&d["id"]));
         connect(p, d);

@@ -4,6 +4,7 @@ import { Link } from "@/components/link";
 import { Bento } from "@/components/marketing/bento";
 import { InstallCommand, MarketingFooter, MarketingHeader } from "@/components/marketing/chrome";
 import { BOTS } from "@/components/marketing/bots";
+import { CiPrice } from "@/components/marketing/ci-price";
 import { CrewSides, Peek } from "@/components/marketing/crew-sides";
 import { DitherScape } from "@/components/marketing/dither-scape";
 import { H2, WRAP } from "@/components/marketing/layout";
@@ -37,6 +38,8 @@ function Home() {
         <StageHero />
         <Products />
         <CrewSides />
+        {/* Not on roll.sh until runs-on: roll is open to everyone and its 17 minutes are measured live. */}
+        {import.meta.env.DEV && <CiPrice />}
         <PreviewChat />
         <SandboxPrice />
         <Start />

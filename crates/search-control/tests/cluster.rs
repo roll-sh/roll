@@ -139,6 +139,7 @@ async fn node_full(id: &str, leases: &MemoryStore, objects: &search_store::Objec
 /// `x-test-from` (the connection's peer here); the person from `x-test-as` (a header, as the
 /// session cookie the real gate resolves is: an admin, who sees the operator's clusters); and
 /// where products' events go (`roll_auth::AuditTo`). A request with no address is roll's own.
+/// `x-test-writes` names the one cluster a scoped token may read and write, not administer.
 /// `x-test-connector` names an MCP-only grant (an OAuth connector's `rlo_`): on the node that took
 /// it, roll's MCP server's call, decided for that grant; on a node a forward reaches, taken only as
 /// decided for it by the node that sent it (roll-access's `mcp_only`) and still a call through
@@ -154,6 +155,11 @@ async fn gate(axum::extract::State(events): axum::extract::State<Arc<Events>>, m
     if let Some(who) = req.headers().get("x-test-as").and_then(|v| v.to_str().ok()).map(str::to_string) {
         req.extensions_mut().insert(roll_auth::Operator);
         req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who, admin: true, code_owner: None, fresh_until: 0, session: "ses_test".into() });
+    }
+    if let Some(id) = req.headers().get("x-test-writes").and_then(|v| v.to_str().ok()) {
+        let rules = serde_json::from_value(json!([{ "product": "search", "resources": [{ "id": id }], "actions": { "read": "allow", "write": "allow" } }])).unwrap();
+        req.extensions_mut().insert(roll_auth::Operator);
+        req.extensions_mut().insert(roll_auth::Grant { id: "tok_t".into(), name: "t".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(rules), user: None, ask_otherwise: false, consented: false });
     }
     if let Some(grant) = req.headers().get("x-test-connector").and_then(|v| v.to_str().ok()).map(str::to_string) {
         match req.extensions().get::<roll_cluster::Forwarded>() {
@@ -1610,7 +1616,7 @@ async fn a_deletes_name_is_taken_until_its_storage_is_gone() {
         assert!(matches!(&r, Err(search_control::ControlError::Conflict(why)) if what == "restored" || why.contains("try again in a moment")), "{what}: {:?}", r.map(|c| c.name));
     }
     let why = b.control.create(&other.name, Default::default(), None, Caps::NONE).await.unwrap_err().to_string();
-    assert!(why.contains("already exists"), "{why}");
+    assert_eq!(why, "That name isn't free");
     assert!(slow.objects().list(&format!("search/c/{shop}/")).await.unwrap().is_empty());
     // Free now, and each works.
     b.control.restore(&id, None, Caps::NONE).await.unwrap();
@@ -1763,6 +1769,178 @@ async fn a_half_made_branch_goes_and_its_name_is_free() {
         still_there(&b, "copy", &pw, "new", how).await;
         let one = a.control.get(&id).await.unwrap();
         still_there(&a, &one.name, &one.password, "first", how).await;
+    }
+}
+
+/// Who may reach a branch is what its parent says when the branch is whole: an address or a page
+/// taken off the parent while it's copied isn't let in, unless whoever made the branch gave a list
+/// for it. The copy a reset keeps for undoing it is the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_during_a_branchs_copy_holds_on_the_branch() {
+    use reqwest::Method;
+    use search_control::store::Caps;
+    let (slow, _, a, _b) = two_on_slow().await;
+    let (id, pw) = with_a_document(&a, &placed_on(&a, "one"), "first", false).await;
+    let http = reqwest::Client::new();
+    let url = format!("{}/v1/search/clusters/{id}", a.api);
+    let open = json!({"ip_allowlist": ["127.0.0.0/8", "203.0.113.0/24"], "cors": {"allow_origin": ["https://old.example"]}, "browser_per_minute": 600});
+    let shut = json!({"ip_allowlist": ["127.0.0.0/8"], "cors": null, "browser_per_minute": 60});
+    let reach = |c: &search_control::store::SearchCluster| (c.ip_allowlist.iter().map(|r| r.cidr.clone()).collect::<Vec<_>>().join(" "), c.cors.is_some(), c.browser_per_minute);
+    let (now, given) = (("127.0.0.0/8".to_string(), false, Some(60)), ("127.0.0.0/8 198.51.100.0/24".to_string(), true, Some(60)));
+    for (name, opts, want) in [
+        ("plain", json!({}), &now),
+        ("chosen", json!({"ip_allowlist": ["127.0.0.0/8", "198.51.100.0/24"], "cors": {"allow_origin": ["https://mine.example"]}}), &given),
+    ] {
+        let (s, v) = call(&http, Method::PATCH, url.clone(), None, Some(open.clone())).await;
+        assert_eq!(s, 200, "{v}");
+        let one = a.control.get(&id).await.unwrap();
+        let hold = slow.hold(true, &format!("search/c/{name}/"), false);
+        let run = tokio::spawn({
+            let (c, opts) = (a.control.clone(), serde_json::from_value(opts).unwrap());
+            async move { c.branch(&one, name, None, opts, None, Caps::NONE).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), hold.arrived.notified()).await.expect(name);
+        let (s, v) = call(&http, Method::PATCH, url.clone(), None, Some(shut.clone())).await;
+        assert_eq!(s, 200, "{v}");
+        hold.go.notify_one();
+        let made = tokio::time::timeout(Duration::from_secs(20), run).await.unwrap().unwrap().unwrap();
+        let stored = a.control.get(name).await.unwrap();
+        assert_eq!((&reach(&made), &reach(&stored)), (want, want), "{name}: what it answers and what is stored");
+        still_there(&a, name, &made.password, "first", name).await;
+    }
+    // Somebody who may write but not administer it can give no list but the parent's: theirs
+    // follows it, through either route.
+    for (name, route) in [("written", format!("{url}/branches")), ("created", format!("{}/v1/search/clusters", a.api))] {
+        let (s, v) = call(&http, Method::PATCH, url.clone(), None, Some(open.clone())).await;
+        assert_eq!(s, 200, "{v}");
+        let hold = slow.hold(true, &format!("search/c/{name}/"), false);
+        let mut body = json!({"name": name, "ip_allowlist": open["ip_allowlist"]});
+        if name == "created" {
+            body["parent"] = json!(id);
+        }
+        let run = tokio::spawn(http.post(route).header("x-test-writes", &id).json(&body).send());
+        tokio::time::timeout(Duration::from_secs(10), hold.arrived.notified()).await.expect(name);
+        let (s, v) = call(&http, Method::PATCH, url.clone(), None, Some(shut.clone())).await;
+        assert_eq!(s, 200, "{v}");
+        hold.go.notify_one();
+        let r = tokio::time::timeout(Duration::from_secs(20), run).await.unwrap().unwrap().unwrap();
+        assert_eq!(r.status(), 200, "{name}");
+        assert_eq!(reach(&a.control.get(name).await.unwrap()), now, "{name}: the parent's own list, given by somebody who may only write");
+    }
+    // A reset to a moment, held up while it copies what it replaces.
+    let (s, v) = call(&http, Method::PATCH, url.clone(), None, Some(open)).await;
+    assert_eq!(s, 200, "{v}");
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let then = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let name = a.control.get(&id).await.unwrap().name;
+    put_document(&a, &name, &pw, "2", "later").await;
+    let hold = slow.hold(true, "-undo-", false);
+    let run = tokio::spawn({
+        let (http, url) = (http.clone(), format!("{url}/reset"));
+        async move { call(&http, Method::POST, url, None, Some(json!({"at": then}))).await }
+    });
+    tokio::time::timeout(Duration::from_secs(20), hold.arrived.notified()).await.expect("the reset keeps a copy");
+    let (s, v) = call(&http, Method::PATCH, url, None, Some(shut)).await;
+    assert_eq!(s, 200, "{v}");
+    hold.go.notify_one();
+    let (s, v) = tokio::time::timeout(Duration::from_secs(30), run).await.unwrap().unwrap();
+    assert_eq!((s, &v["reset"]), (200, &json!("applied")), "{v}");
+    let undo = a.control.get(v["undo"]["id"].as_str().unwrap()).await.unwrap();
+    assert_eq!(reach(&undo), now, "the copy a reset keeps");
+}
+
+/// A login and an address taken away from the parent while a branch of it is copied don't open the
+/// branch, on either flavor: a key revoked, a user deleted, a password changed, an address off the
+/// list. What the change left alone does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_login_and_an_address_taken_away_during_a_branchs_copy_dont_open_the_branch() {
+    use reqwest::Method;
+    use search_control::store::Caps;
+    let (slow, _, a, _b) = two_on_slow().await;
+    let http = reqwest::Client::new();
+    let as_user = async |user: &str, pw: &str| call(&http, Method::GET, format!("{}/docs/_doc/1", a.rest), Some((user, pw)), None).await.0;
+    let from = async |ip: &str, user: &str, pw: &str| http.get(format!("{}/docs/_doc/1", a.rest)).header("x-test-client", ip).basic_auth(user, Some(pw)).send().await.unwrap().status().as_u16();
+    for flavor in ["elasticsearch", "opensearch"] {
+        let os = flavor == "opensearch";
+        let name = &placed_on(&a, flavor);
+        let (s, c) = call(&http, Method::POST, format!("{}/v1/search/clusters", a.api), None, Some(json!({"name": name, "flavor": flavor, "ip_allowlist": ["127.0.0.0/8", "203.0.113.0/24", "198.51.100.0/24"]}))).await;
+        assert_eq!(s, 200, "{c}");
+        let (id, pw) = (c["id"].as_str().unwrap(), c["password"].as_str().unwrap());
+        put_document(&a, name, pw, "1", "first").await;
+        // Followers know a cluster by its history id: a branch keeps its parent's, whatever is
+        // written to it before it's seen.
+        let history = a.control.data.roll_history(name);
+        let user = |who: &str, password: &str| match os {
+            true => (format!("{}/_plugins/_security/api/internalusers/{who}", a.rest), json!({"password": password, "opendistro_security_roles": ["all_access"]})),
+            false => (format!("{}/_security/user/{who}", a.rest), json!({"password": password, "roles": ["superuser"]})),
+        };
+        for who in ["ann", "ben", "cat"] {
+            let (url, body) = user(who, "the-first-password-1");
+            let (s, v) = call(&http, Method::PUT, url, Some((name, pw)), Some(body)).await;
+            assert!(s < 300, "{v}");
+        }
+        // On OpenSearch roll's keys are users: revoking one is deleting it.
+        let mut keys = Vec::new();
+        for key in ["leaked", "kept"] {
+            let (s, v) = call(&http, Method::POST, format!("{}/v1/search/clusters/{id}/keys", a.api), None, Some(json!({"name": key, "access": "read"}))).await;
+            assert_eq!(s, 200, "{v}");
+            keys.push(v);
+        }
+        let with_key = async |k: &Value, on: &str| {
+            let of = |f: &str| k[f].as_str().unwrap_or_else(|| panic!("no {f}")).to_string();
+            if os {
+                return as_user(&format!("{}@{on}", of("id")), &of("password")).await;
+            }
+            // The answer is the header's value, which names the parent: the same key, naming `on`.
+            let b64 = &base64::engine::general_purpose::STANDARD;
+            let told = String::from_utf8(base64::Engine::decode(b64, of("api_key")).unwrap()).unwrap();
+            let key = base64::Engine::encode(b64, format!("{}@{on}:{}", of("id"), told.split_once(':').unwrap().1));
+            http.get(format!("{}/docs/_doc/1", a.rest)).header("authorization", format!("ApiKey {key}")).send().await.unwrap().status().as_u16()
+        };
+        let all = async |on: &str| {
+            let of = |who: &str| format!("{who}@{on}");
+            [
+                with_key(&keys[0], on).await,
+                as_user(&of("ann"), "the-first-password-1").await,
+                as_user(&of("cat"), "the-first-password-1").await,
+                from("203.0.113.9", &of("ben"), "the-first-password-1").await,
+            ]
+        };
+        assert_eq!(all(name).await, [200; 4], "{flavor}: they open the parent");
+
+        let branch = format!("{name}-copy");
+        let one = a.control.get(id).await.unwrap();
+        let hold = slow.hold(true, &format!("search/c/{branch}/"), false);
+        let run = tokio::spawn({
+            let (c, branch) = (a.control.clone(), branch.clone());
+            async move { c.branch(&one, &branch, None, Default::default(), None, Caps::NONE).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), hold.arrived.notified()).await.expect(flavor);
+        let (s, v) = call(&http, Method::DELETE, format!("{}/v1/search/clusters/{id}/keys/{}", a.api, keys[0]["id"].as_str().unwrap()), None, None).await;
+        assert_eq!(s, 204, "{v}");
+        let (url, body) = user("ann", "the-second-password-2");
+        let (s, v) = call(&http, Method::PUT, url, Some((name, pw)), Some(body)).await;
+        assert!(s < 300, "{v}");
+        let (s, v) = call(&http, Method::DELETE, user("cat", "").0, Some((name, pw)), None).await;
+        assert!(s < 300, "{v}");
+        let (s, v) = call(&http, Method::PATCH, format!("{}/v1/search/clusters/{id}", a.api), None, Some(json!({"ip_allowlist": ["127.0.0.0/8", "198.51.100.0/24"]}))).await;
+        assert_eq!(s, 200, "{v}");
+        hold.go.notify_one();
+        tokio::time::timeout(Duration::from_secs(20), run).await.unwrap().unwrap().unwrap();
+        let stored = a.control.data.read_cluster(&branch).await.unwrap().unwrap();
+        assert_eq!(stored.history, Some(history), "{flavor}");
+
+        assert_eq!(all(name).await, [401, 401, 401, 403], "{flavor}: taken away on the parent");
+        assert_eq!(all(&branch).await, [401, 401, 401, 403], "{flavor}: and on the branch, whose copy had begun before");
+        let of = |who: &str| format!("{who}@{branch}");
+        let open = [
+            with_key(&keys[1], &branch).await,
+            as_user(&of("ann"), "the-second-password-2").await,
+            as_user(&of("ben"), "the-first-password-1").await,
+            from("198.51.100.9", &of("ben"), "the-first-password-1").await,
+        ];
+        assert_eq!(open, [200; 4], "{flavor}: the other key, the new password, the other user, the other address");
     }
 }
 

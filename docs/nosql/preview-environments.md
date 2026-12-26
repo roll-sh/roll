@@ -77,7 +77,8 @@ roll nosql branch app-prod --name pr-482 --schema-only             # schema and 
   read, and a masked column can't be in an `IF`. Mask a table's other columns, not its keys. Policies are set once on the parent and inherited by its
   branches, so nobody forgets them.
 - **Read-only branches.** A branch can be marked read-only for safe production debugging.
-  Writes return `Unauthorized` with a clear message.
+  Writes return `Unauthorized` with a clear message, and `AccessDeniedException` through the
+  DynamoDB-compatible API. Items past their time to live are still removed.
 
 ## Review migrations
 
@@ -91,7 +92,7 @@ roll nosql branch app-prod --name pr-482 --schema-only             # schema and 
 
 ## Local development and CI
 
-- **Docker image.** `roll/nosql` is a drop-in for `cassandra:5.0` and `scylladb/scylla`:
+- **Docker image.** `ghcr.io/roll-sh/roll-nosql` is a drop-in for `cassandra:5.0` and `scylladb/scylla`:
   - It starts in well under a second. Cassandra takes about 30 s and ScyllaDB about 10 s.
   - It listens on 9042, 19042, 8000 (Alternator) and 10000 (REST).
   - It honours the images' environment variables (`CASSANDRA_CLUSTER_NAME`, `CASSANDRA_DC`,

@@ -113,7 +113,7 @@ export function Logins({ kept }: { kept: Kept }) {
                   </Line>
                 )}
               </Lines>
-              {more > 0 && <p className="ls-under">{many(more, "login")} of several hosts can use it too. The people who run this roll see {more === 1 ? "that one" : "those"}.</p>}
+              {more > 0 && <p className="ls-under">{many(more, "login")} of several hosts can use it too. Only roll&apos;s own team sees {more === 1 ? "that one" : "those"}.</p>}
               {made && <Ready key={made.user + made.password} made={made} close={() => show(undefined)} />}
               {may.keys && (
                 <AddLine hint="Its name, as mailer" add={(v) => void add(v)} check={(v) => ([...list, ...stray].some((u) => u.name === v) ? `There's a login called ${v} already` : away.some((u) => u.name === v) ? `There's one called ${v} on another host. Let that one in, or choose another name` : /\s/.test(v) ? "Without spaces" : undefined)}>

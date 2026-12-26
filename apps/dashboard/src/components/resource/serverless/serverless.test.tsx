@@ -4,7 +4,7 @@ import { beforeEach, expect, it, vi } from "vitest";
 import { ServerlessList } from "@/components/serverless-list";
 import { forgetKnown } from "@/lib/known";
 import type { ServerlessKind } from "@/lib/serverless-databases";
-import { serverlessApi } from "@/lib/serverless-databases";
+import { makeDatabase } from "@/lib/serverless-api";
 import { serverlessFake, type Answered } from "@/test/serverless-fake";
 import { product as mysql } from "../mysql/product";
 import { OpenCard } from "../open";
@@ -63,7 +63,7 @@ it.each([
   ["sqlite", /DATABASE_AUTH_TOKEN="rlsq_secret/],
   ["mysql", /DATABASE_URL="mysql:\/\/app:rlmy_secret\d+@/],
 ] as const)("leads with the agent's way, and shows what a new %s database came with once", async (kind, secret) => {
-  const { id } = await serverlessApi.create(kind, "shop");
+  const { id } = await makeDatabase(kind, "shop");
   const first = show(kind, id, <Overview />);
   expect(await screen.findByText(new RegExp(`claude mcp add .*/v1/mcp\\?toolsets=${kind}`))).toBeVisible();
   await press(".env");

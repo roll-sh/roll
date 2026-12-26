@@ -7,7 +7,7 @@ use super::comments::{Kept, QUEUED, bot_author, comment_value, emit_comments, ev
 use super::turn::stop_on;
 use super::{BotCaller, BotRow, bot_by_handle, bot_by_id};
 use crate::db::now;
-use crate::model::{Change, CheckStatus, OwnerKind, RepoRow, WorkItem, WorkPerson};
+use crate::model::{Change, Check, CheckStatus, OwnerKind, RepoRow, WorkItem, WorkPerson};
 use crate::review::{Reviewer, ReviewerKind};
 use crate::webhooks::Promises;
 use crate::{Caller, Code, Error, Result, new_id};
@@ -350,13 +350,14 @@ impl Code {
     }
 }
 
-/// Inside the write that records a finished check on `change_id` at `head` (§5.5): every open
+/// Inside the write that records checks on `change_id` at `head` (§5.5): every open
 /// session of a bot that wrote `head`, with `fix_checks` on, on the change or its branch. A
-/// success clears the count; a failure on a head not counted yet counts, queues an unattended
+/// finished check's success clears the count; a failure on a head not counted yet counts, queues an unattended
 /// `check` turn while there have been at most [`CHECK_TRIES`], and on the next one opens the
 /// bot's `blocked` request instead. The bot owners to wake.
-pub(crate) fn on_check(c: &Conn<'_>, promised: &mut Promises, change_id: &str, head: &str, name: &str, status: CheckStatus, summary: Option<&str>) -> code_sql::Result<(Vec<String>, Vec<Kept>)> {
-    if !matches!(status, CheckStatus::Success | CheckStatus::Failure) {
+pub(crate) fn on_checks(c: &Conn<'_>, promised: &mut Promises, change_id: &str, head: &str, checks: &[Check]) -> code_sql::Result<(Vec<String>, Vec<Kept>)> {
+    let ended: Vec<&Check> = checks.iter().filter(|k| matches!(k.status, CheckStatus::Success | CheckStatus::Failure)).collect();
+    if ended.is_empty() {
         return Ok((vec![], vec![]));
     }
     let change: Option<(String, Option<String>, i64)> =
@@ -372,7 +373,8 @@ pub(crate) fn on_check(c: &Conn<'_>, promised: &mut Promises, change_id: &str, h
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
     )?;
     let (mut wake, mut kept) = (Vec::new(), Vec::new());
-    for (session, bot_id, owner_id, handle, started_by, fix_checks, _) in sessions {
+    for (k, (session, bot_id, owner_id, handle, started_by, fix_checks, _)) in ended.into_iter().flat_map(|k| sessions.iter().cloned().map(move |s| (k, s))) {
+        let (name, status, summary) = (k.name.as_str(), k.status, k.summary.as_deref());
         c.execute("UPDATE bot_sessions SET change_id = ? WHERE id = ? AND change_id IS NULL", params![change_id, session])?;
         if status == CheckStatus::Success {
             c.execute("DELETE FROM bot_checks WHERE session_id = ? AND name = ?", params![session, name])?;

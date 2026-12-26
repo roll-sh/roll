@@ -96,6 +96,8 @@ export function manageOutcome(r: Pick<BotRequest, "kind" | "manage" | "title" | 
   if (!a || r.state !== "answered") return null;
   const yes = r.answer?.option === "approve";
   const t = `@${a.target}`;
+  // The yes was given, and roll couldn't make the change.
+  if (yes && r.manage?.error) return `Not done: ${a.title}. ${r.manage.error}`;
   if (a.action === "delete") return yes ? `Approved: ${t} was deleted.` : `Declined: ${t} stays.`;
   if (a.action === "access") return yes ? `Approved: what ${t} may touch changed.` : `Declined: what ${t} may touch stays as it was.`;
   if (a.action === "lead") return yes ? `Approved: ${t} leads goals now.` : `Declined: ${t} doesn't lead.`;
@@ -142,7 +144,7 @@ export function issueRefs(text: string): (string | { number: number })[] {
 // ── a routine in words ──
 
 const day = 86_400_000;
-/** "today 14:00", "tomorrow 9:00", "Mon 9 Dec 14:00": a moment from here, in the viewer's time. */
+/** "today 14:00", "tomorrow 9:00", "Mon, Dec 9, 14:00": a moment from here, in the viewer's time. */
 export function momentText(at: number, now: number): string {
   const d = new Date(at * 1000);
   const n = new Date(now * 1000);
@@ -151,7 +153,7 @@ export function momentText(at: number, now: number): string {
   const days = Math.round((midnight(d) - midnight(n)) / day);
   if (days === 0) return `today ${time}`;
   if (days === 1) return `tomorrow ${time}`;
-  return `${d.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" })} ${time}`;
+  return `${d.toLocaleDateString("en-US", { weekday: "short", day: "numeric", month: "short" })}, ${time}`;
 }
 
 /**

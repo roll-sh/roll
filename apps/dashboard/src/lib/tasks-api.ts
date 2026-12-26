@@ -4,6 +4,7 @@
  */
 
 import { withSession } from "./code-token";
+import { fetchRoll } from "./html-asks";
 import { forRead } from "./in-time";
 import { viaEarly } from "./prefetch";
 import { reaching } from "./reach";
@@ -532,7 +533,7 @@ function call<T>(method: string, path: string, body?: unknown): Promise<T> {
 // `quiet`: started early, so it never asks for sign-in itself.
 const send = <T>(method: string, path: string, body?: unknown, quiet = false): Promise<T> => forRead(method, (signal) => sendOnce<T>(method, path, body, quiet, signal));
 async function sendOnce<T>(method: string, path: string, body: unknown, quiet: boolean, signal?: AbortSignal): Promise<T> {
-  const res = await reaching(fetch(
+  const res = await reaching(fetchRoll(
     `${TASKS_API}${path}`,
     withSession({
       method,

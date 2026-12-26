@@ -449,6 +449,58 @@ async fn a_structure_branch_never_goes_back_to_an_earlier_life() {
     }
 }
 
+/// A branch made again has its parent's rows and none of its own, flushed or only logged, also after a
+/// crash. Nothing leads back to before, and it's done although its numbered copy can't be stored.
+#[tokio::test]
+async fn a_branch_made_again_has_nothing_of_its_own() {
+    let objects = crate::test_objects("persist-made-again");
+    let clock = TestClock::new(1_000_000);
+    let s = store(&objects, "n1", &clock).await;
+    let db = s.open("parent", DbConfig::default()).await.unwrap();
+    attach(&db).await;
+    put(&db, T1, 1, 1, "parent", 1).await;
+    let name = "madeagain";
+    s.branch("parent", name, None).await.unwrap();
+    for (t, copy_fails) in [(2_000, false), (3_000, true)] {
+        clock.set_s(t);
+        let b = s.open(name, DbConfig::default()).await.unwrap();
+        attach(&b).await;
+        put(&b, T1, 1, 2, "flushed", 2).await;
+        b.flush().await.unwrap();
+        put(&b, T1, 1, 3, "logged", 3).await;
+        // Its log is stored and its tables aren't flushed: a crash.
+        b.checkpoint().await.unwrap();
+        drop(b);
+        assert!(s.abandon(name).await);
+        // Left by a deletion that broke off, in a life with more states than this one.
+        let before = manifest::read_manifest(&objects, name).await.unwrap().unwrap();
+        let last = before.version + 40;
+        let left = manifest::Manifest { version: last, ..before };
+        objects.put(&manifest::version_key(name, last), serde_json::to_vec(&left).unwrap().into()).await.unwrap();
+
+        clock.set_s(t + 500);
+        let copies = manifest::versions_prefix(name);
+        if copy_fails {
+            crate::failpoint::arm(&copies);
+        }
+        let done = s.rebranch("parent", name, None, None, None).await;
+        crate::failpoint::disarm(&copies);
+        done.unwrap();
+        let now = manifest::read_manifest(&objects, name).await.unwrap().unwrap();
+        let kept: Vec<u64> = manifest::list_versions(&objects, name).await.unwrap().into_iter().map(|(v, _)| v).collect();
+        assert_eq!(kept, if copy_fails { vec![] } else { vec![now.version] });
+        assert!(now.version > last, "{} after {last}", now.version);
+        assert!(manifest::manifest_at(&objects, name, &now, (t + 100) * 1_000).await.unwrap().is_none(), "a way back");
+        for opened in ["first", "after a crash"] {
+            let b = s.open(name, DbConfig::default()).await.unwrap();
+            attach(&b).await;
+            assert_eq!(get(&b, T1, 1).await, vec![(1, "parent".into())], "{opened}, copy fails: {copy_fails}");
+            drop(b);
+            assert!(s.abandon(name).await);
+        }
+    }
+}
+
 #[tokio::test]
 async fn point_in_time_branch_and_restore() {
     let objects = crate::test_objects("persist-pitr");
@@ -884,6 +936,24 @@ async fn a_closed_database_whose_storage_hangs_keeps_no_other_from_waking() {
     .expect("closed for ever");
     put(&db, T1, 1, 2, "after", 1).await;
     assert_eq!(get(&db, T1, 1).await, vec![(1, "before".into()), (2, "after".into())]);
+}
+
+/// The lazy writer had the database in hand when it was unloaded: it stores no manifest any more. A
+/// reset or a restore has read the one it takes the place of by then.
+#[tokio::test]
+async fn an_unloaded_database_writes_no_manifest() {
+    let objects = crate::test_objects("persist-put-away");
+    let clock = TestClock::new(1_000_000);
+    let s = store(&objects, "n1", &clock).await;
+    let db = s.open("putaway", DbConfig::default()).await.unwrap();
+    attach(&db).await;
+    put(&db, T1, 1, 1, "before", 1).await;
+    s.unload("putaway").await.unwrap();
+    let stored = async || objects.version(&manifest::manifest_key("putaway")).await.unwrap().unwrap().e_tag;
+    let left = stored().await;
+    clock.set_s(2_000);
+    assert!(manifest::is_fenced(&db.write_manifest(false).await.unwrap_err()));
+    assert_eq!(stored().await, left);
 }
 
 /// The manifest is stored, its numbered copy isn't (storage answered with an error): an error to

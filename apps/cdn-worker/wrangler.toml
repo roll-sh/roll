@@ -11,6 +11,9 @@
 #   wrangler secret put ROLL_CDN_PRESIGN_SECRET  # and its secret (SigV4 presigned URLs)
 #
 # `GET /v1/storage/cdn/worker?secrets=true` (or `roll storage cdn --worker`) prints them all.
+# Keep them like passwords: whoever has ROLL_CDN_JWT_SECRET can open any file of every bucket,
+# whoever has ROLL_CDN_PRESIGN_SECRET any file of the buckets with the CDN on. roll can't change
+# either one yet.
 
 name = "roll-cdn"
 main = "src/index.ts"

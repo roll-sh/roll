@@ -1,0 +1,269 @@
+> CREATE TABLE o (id int, x int)
+-- CREATE TABLE
+
+> INSERT INTO o VALUES (1, 1), (2, 2), (3, 3), (4, NULL)
+-- INSERT 0 4
+
+> CREATE TABLE t (id int PRIMARY KEY, y int)
+-- CREATE TABLE
+
+> INSERT INTO t VALUES (1, 2), (2, 4), (3, 6)
+-- INSERT 0 3
+
+> CREATE TABLE u (id int, x int)
+-- CREATE TABLE
+
+> INSERT INTO u VALUES (1, 1), (2, 5), (4, 2)
+-- INSERT 0 3
+
+> CREATE TABLE z (id int, x int)
+-- CREATE TABLE
+
+> INSERT INTO z VALUES (1, 1), (2, 3), (9, 9)
+-- INSERT 0 3
+
+> SELECT o.id, l.* FROM o LEFT JOIN LATERAL (SELECT s.i, s.y, r.j, r.k FROM (SELECT o.id i, y FROM t) s RIGHT JOIN (SELECT o.x j, u.id k FROM u) r ON s.y = r.k * 2) l ON l.i IS NULL
+id:int4 | i:int4 | y:int4 | j:int4 | k:int4
+1 | NULL | NULL | 1 | 4
+2 | NULL | NULL | 2 | 4
+3 | NULL | NULL | 3 | 4
+4 | NULL | NULL | NULL | 4
+-- SELECT 4
+
+> SELECT o.id, l.* FROM o LEFT JOIN LATERAL (SELECT s.i, s.y, r.j, r.k FROM (SELECT o.id i, y FROM t) s RIGHT JOIN (SELECT o.x j, u.id k FROM u) r ON s.y = r.k * 2) l ON coalesce(l.i, 7) > 2
+id:int4 | i:int4 | y:int4 | j:int4 | k:int4
+1 | NULL | NULL | 1 | 4
+2 | NULL | NULL | 2 | 4
+3 | 3 | 2 | 3 | 1
+3 | 3 | 4 | 3 | 2
+3 | NULL | NULL | 3 | 4
+4 | 4 | 2 | NULL | 1
+4 | 4 | 4 | NULL | 2
+4 | NULL | NULL | NULL | 4
+-- SELECT 8
+
+> SELECT o.id, l.* FROM o LEFT JOIN LATERAL (SELECT s.i, s.y, r.j, r.k FROM (SELECT o.id i, y FROM t) s RIGHT JOIN (SELECT o.x j, u.id k FROM u) r ON s.y = r.k * 2) l ON EXISTS (SELECT 1 FROM z q WHERE q.id = l.i)
+id:int4 | i:int4 | y:int4 | j:int4 | k:int4
+1 | 1 | 2 | 1 | 1
+1 | 1 | 4 | 1 | 2
+2 | 2 | 2 | 2 | 1
+2 | 2 | 4 | 2 | 2
+3 | NULL | NULL | NULL | NULL
+4 | NULL | NULL | NULL | NULL
+-- SELECT 6
+
+> SELECT o.id, a.v, b.w FROM o LEFT JOIN LATERAL (SELECT o.x + 1 v, t.id FROM t JOIN u ON u.id = t.id) a ON a.v > 99 LEFT JOIN LATERAL (SELECT a.v w, t.id FROM t JOIN u ON true) b ON true
+id:int4 | v:int4 | w:int4
+1 | NULL | NULL
+1 | NULL | NULL
+1 | NULL | NULL
+1 | NULL | NULL
+1 | NULL | NULL
+1 | NULL | NULL
+1 | NULL | NULL
+1 | NULL | NULL
+1 | NULL | NULL
+2 | NULL | NULL
+2 | NULL | NULL
+2 | NULL | NULL
+2 | NULL | NULL
+2 | NULL | NULL
+2 | NULL | NULL
+2 | NULL | NULL
+2 | NULL | NULL
+2 | NULL | NULL
+3 | NULL | NULL
+3 | NULL | NULL
+3 | NULL | NULL
+3 | NULL | NULL
+3 | NULL | NULL
+3 | NULL | NULL
+3 | NULL | NULL
+3 | NULL | NULL
+3 | NULL | NULL
+4 | NULL | NULL
+4 | NULL | NULL
+4 | NULL | NULL
+4 | NULL | NULL
+4 | NULL | NULL
+4 | NULL | NULL
+4 | NULL | NULL
+4 | NULL | NULL
+4 | NULL | NULL
+-- SELECT 36
+
+> SELECT o.id, a.v, b.w, c.k FROM o LEFT JOIN LATERAL (SELECT o.x v FROM t JOIN u ON true) a ON a.v = 1 LEFT JOIN LATERAL (SELECT a.v w FROM t JOIN u ON true) b ON b.w IS NULL LEFT JOIN LATERAL (SELECT coalesce(b.w, a.v, 7) k FROM z) c ON true
+id:int4 | v:int4 | w:int4 | k:int4
+1 | 1 | NULL | 1
+1 | 1 | NULL | 1
+1 | 1 | NULL | 1
+1 | 1 | NULL | 1
+1 | 1 | NULL | 1
+1 | 1 | NULL | 1
+1 | 1 | NULL | 1
+1 | 1 | NULL | 1
+1 | 1 | NULL | 1
+1 | 1 | NULL | 1
+1 | 1 | NULL | 1
+1 | 1 | NULL | 1
+1 | 1 | NULL | 1
+1 | 1 | NULL | 1
+1 | 1 | NULL | 1
+1 | 1 | NULL | 1
+1 | 1 | NULL | 1
+1 | 1 | NULL | 1
+1 | 1 | NULL | 1
+1 | 1 | NULL | 1
+1 | 1 | NULL | 1
+1 | 1 | NULL | 1
+1 | 1 | NULL | 1
+1 | 1 | NULL | 1
+1 | 1 | NULL | 1
+1 | 1 | NULL | 1
+1 | 1 | NULL | 1
+2 | NULL | NULL | 7
+2 | NULL | NULL | 7
+2 | NULL | NULL | 7
+2 | NULL | NULL | 7
+2 | NULL | NULL | 7
+2 | NULL | NULL | 7
+2 | NULL | NULL | 7
+2 | NULL | NULL | 7
+2 | NULL | NULL | 7
+2 | NULL | NULL | 7
+2 | NULL | NULL | 7
+2 | NULL | NULL | 7
+2 | NULL | NULL | 7
+2 | NULL | NULL | 7
+2 | NULL | NULL | 7
+2 | NULL | NULL | 7
+2 | NULL | NULL | 7
+2 | NULL | NULL | 7
+2 | NULL | NULL | 7
+2 | NULL | NULL | 7
+2 | NULL | NULL | 7
+2 | NULL | NULL | 7
+2 | NULL | NULL | 7
+2 | NULL | NULL | 7
+2 | NULL | NULL | 7
+2 | NULL | NULL | 7
+2 | NULL | NULL | 7
+3 | NULL | NULL | 7
+3 | NULL | NULL | 7
+3 | NULL | NULL | 7
+3 | NULL | NULL | 7
+3 | NULL | NULL | 7
+3 | NULL | NULL | 7
+3 | NULL | NULL | 7
+3 | NULL | NULL | 7
+3 | NULL | NULL | 7
+3 | NULL | NULL | 7
+3 | NULL | NULL | 7
+3 | NULL | NULL | 7
+3 | NULL | NULL | 7
+3 | NULL | NULL | 7
+3 | NULL | NULL | 7
+3 | NULL | NULL | 7
+3 | NULL | NULL | 7
+3 | NULL | NULL | 7
+3 | NULL | NULL | 7
+3 | NULL | NULL | 7
+3 | NULL | NULL | 7
+3 | NULL | NULL | 7
+3 | NULL | NULL | 7
+3 | NULL | NULL | 7
+3 | NULL | NULL | 7
+3 | NULL | NULL | 7
+3 | NULL | NULL | 7
+4 | NULL | NULL | 7
+4 | NULL | NULL | 7
+4 | NULL | NULL | 7
+4 | NULL | NULL | 7
+4 | NULL | NULL | 7
+4 | NULL | NULL | 7
+4 | NULL | NULL | 7
+4 | NULL | NULL | 7
+4 | NULL | NULL | 7
+4 | NULL | NULL | 7
+4 | NULL | NULL | 7
+4 | NULL | NULL | 7
+4 | NULL | NULL | 7
+4 | NULL | NULL | 7
+4 | NULL | NULL | 7
+4 | NULL | NULL | 7
+4 | NULL | NULL | 7
+4 | NULL | NULL | 7
+4 | NULL | NULL | 7
+4 | NULL | NULL | 7
+4 | NULL | NULL | 7
+4 | NULL | NULL | 7
+4 | NULL | NULL | 7
+4 | NULL | NULL | 7
+4 | NULL | NULL | 7
+4 | NULL | NULL | 7
+4 | NULL | NULL | 7
+-- SELECT 108
+
+> SELECT o.id, l.* FROM o LEFT JOIN LATERAL (SELECT s.i, s.y, r.j, r.k FROM (SELECT o.id i, y FROM t) s JOIN (SELECT o.x j, u.id k FROM u) r ON s.y = r.k * 2) l ON l.i = 2
+id:int4 | i:int4 | y:int4 | j:int4 | k:int4
+1 | NULL | NULL | NULL | NULL
+2 | 2 | 2 | 2 | 1
+2 | 2 | 4 | 2 | 2
+3 | NULL | NULL | NULL | NULL
+4 | NULL | NULL | NULL | NULL
+-- SELECT 5
+
+> SELECT o.id, l.* FROM o LEFT JOIN LATERAL (SELECT s.i, s.y, r.j, r.k FROM (SELECT o.id i, y FROM t) s JOIN (SELECT o.x j, u.id k FROM u) r ON s.y = r.k * 2) l ON l.i <> 2
+id:int4 | i:int4 | y:int4 | j:int4 | k:int4
+1 | 1 | 2 | 1 | 1
+1 | 1 | 4 | 1 | 2
+2 | NULL | NULL | NULL | NULL
+3 | 3 | 2 | 3 | 1
+3 | 3 | 4 | 3 | 2
+4 | 4 | 2 | NULL | 1
+4 | 4 | 4 | NULL | 2
+-- SELECT 7
+
+> SELECT o.id, l.* FROM o LEFT JOIN LATERAL (SELECT s.i, s.y, r.j, r.k FROM (SELECT o.id i, y FROM t) s FULL JOIN (SELECT o.x j, u.id k FROM u) r ON s.y = r.k * 2) l ON l.i = 2
+id:int4 | i:int4 | y:int4 | j:int4 | k:int4
+1 | NULL | NULL | NULL | NULL
+2 | 2 | 2 | 2 | 1
+2 | 2 | 4 | 2 | 2
+2 | 2 | 6 | NULL | NULL
+3 | NULL | NULL | NULL | NULL
+4 | NULL | NULL | NULL | NULL
+-- SELECT 6
+
+> EXPLAIN (COSTS OFF) SELECT o.id, l.* FROM o LEFT JOIN LATERAL (SELECT s.i FROM (SELECT o.id i, y FROM t) s JOIN u ON true) l ON l.i IS NULL
+QUERY PLAN:text
+Nested Loop Left Join
+  Join Filter: (o.id IS NULL)
+  ->  Seq Scan on o
+  ->  Nested Loop
+        ->  Seq Scan on t
+        ->  Materialize
+              ->  Seq Scan on u
+-- EXPLAIN
+
+> SELECT o.id, l.* FROM o LEFT JOIN LATERAL (SELECT s.k x, s.h z FROM (SELECT t.id k, o.x h FROM t) s JOIN (SELECT id x, y FROM t) b ON s.k = b.x WHERE EXISTS (SELECT 1 FROM t q WHERE q.id = s.h)) l ON true
+id:int4 | x:int4 | z:int4
+1 | 1 | 1
+1 | 2 | 1
+1 | 3 | 1
+2 | 1 | 2
+2 | 2 | 2
+2 | 3 | 2
+3 | 1 | 3
+3 | 2 | 3
+3 | 3 | 3
+4 | NULL | NULL
+-- SELECT 10
+
+> SELECT o.id, l.* FROM o LEFT JOIN LATERAL (SELECT s.h + 1 x FROM (SELECT t.id k, o.id h FROM t) s JOIN (SELECT id x, y FROM t) b ON s.k = b.x WHERE EXISTS (SELECT 1 FROM t q WHERE q.id = s.h)) l ON l.x = o.x
+id:int4 | x:int4
+1 | NULL
+2 | NULL
+3 | NULL
+4 | NULL
+-- SELECT 4
+

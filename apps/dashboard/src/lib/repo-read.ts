@@ -334,17 +334,19 @@ export async function readChange(code: CodeApi, repo: string, number: string) {
   return { c, diff, reviews, threads, status, statuses, now: nowSeconds() };
 }
 
-/** A repo's CI runs (one page, filtered as the API filters) and its checks' names for the filter. */
+/** A repo's CI runs (one page, filtered as the API filters), its checks' names for the filter, and
+ *  where its default branch and roll's savings stand. */
 export async function readRuns(code: CodeApi, repo: string, filter: RunFilter) {
-  const [list, ci] = await Promise.all([
+  const [list, ci, green] = await Promise.all([
     code.ciRuns(repo, { ...filter, limit: 50 }).catch((e) => {
       // A change that isn't the repo's (404) or a filter it refuses (400): no page, said on it.
       if (isNotFound(e) || (e instanceof ApiError && e.status === 400)) return null;
       throw e;
     }),
     code.ci(repo).catch(() => null),
+    code.green(repo).catch(() => null),
   ]);
-  return { list, checks: ci?.checks.map((c) => c.name) ?? [], now: nowSeconds() };
+  return { list, checks: ci?.checks.map((c) => c.name) ?? [], counters: ci?.counters ?? null, green, now: nowSeconds() };
 }
 
 /** One CI run's record. */
@@ -372,8 +374,8 @@ export async function readWorkItem(code: CodeApi, repo: string, number: number) 
   return { item: await orNull(code.workItem(repo, number)), now: nowSeconds() };
 }
 
-/** `more`: up to the API's 500 matches rather than its first 100. */
-export type Query = { q: string; regex: boolean; case: boolean; path: string; rev: string; more?: boolean };
+/** `more`: up to the API's 500 matches rather than its first 100. `after`: where an earlier answer stopped. */
+export type Query = { q: string; regex: boolean; case: boolean; path: string; rev: string; more?: boolean; after?: string };
 
 export async function runSearch(code: CodeApi, repo: string, query: Query) {
   try {
@@ -384,6 +386,7 @@ export async function runSearch(code: CodeApi, repo: string, query: Query) {
       path: query.path || undefined,
       rev: query.rev || undefined,
       limit: query.more ? 500 : undefined,
+      after: query.after || undefined,
       // Two lines around each match (GitHub's search shows its surroundings).
       context: 2,
     });

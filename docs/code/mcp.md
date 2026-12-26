@@ -260,6 +260,12 @@ Repos are `"owner/repo"`. Changes are `"chg_…"` or `"owner/repo#N"`, and work 
 | `resize_agent_sandbox_disk` | make its disk larger now, or set how large it gets by itself | `POST …/{id}/disk` |
 | `update_agent_sandbox`, `delete_agent_sandbox` | change the image (discarding running processes or a sleep checkpoint), or delete the machine and disk | `POST …/{id}/update`, `DELETE …/{id}` |
 | `get_change_runs` | a change's CI runs at its head: each check's decision, outcome (exit code, or why it couldn't run and whose), summary, timings and cost; the failed ones listed | `GET /changes/{id}/runs` |
+| `get_change_receipt` | what was checked on a change's head and what wasn't: checks that ran, passes that still hold and why, and the changed files no check used ([proofs.md](proofs.md)) | `GET /changes/{id}/receipt` |
+| `get_green` | where new work starts, and what's broken | `GET …/green` |
+| `get_ci_run_files` | the files a run used | `GET …/ci/runs/{number}/files` |
+| `second_look` | run a change's old tests on its new code, or tests roll writes; it blocks nothing. Read the answer with `get_change_receipt` | `POST /changes/{id}/second-look` |
+| `suggest_ci_checks` | a first `roll.toml` for a repo without checks, from its GitHub Actions jobs or manifests; nothing is applied | `GET …/ci/starter` |
+| `estimate_ci_savings` | of the default branch's last landings, how many needed each check; nothing runs | `GET …/ci/estimate` |
 | `list_ci_runs`, `get_ci_run` | a repo's runs, newest first, by change, check, status or stage; one run | `GET /repos/{owner}/{repo}/ci/runs`, `GET …/ci/runs/{number}` |
 | `read_ci_log` | a run's whole output, masked, a piece at a time (offset and limit, or the last `tail` bytes); call again from `next` to follow it | `GET …/ci/runs/{number}/log` |
 | `cancel_ci_run`, `rerun_ci_check` | stop a change's run; run its check again on the change's head (a fork's only after approve-run) | `POST …/ci/runs/{number}/cancel`, `POST …/rerun` |

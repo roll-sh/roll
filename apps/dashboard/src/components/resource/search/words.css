@@ -1,7 +1,4 @@
 /* Synonyms, rules and suggestions. The column and its rows are models.css. */
-.se-words > div {
-  gap: 38px;
-}
 .se-words-wait {
   max-width: 808px;
   width: 100%;
@@ -21,7 +18,6 @@
 }
 .se-words li > button {
   grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.7fr) minmax(0, 1.5fr) 14px;
-  min-height: 46px;
 }
 .se-words li strong {
   font-weight: 520;
@@ -170,8 +166,6 @@
 .se-words-add p,
 .se-words-text p {
   grid-column: 1 / -1;
-  color: var(--subtle);
-  font-size: 12.5px;
 }
 .se-words-text {
   display: grid;
@@ -280,10 +274,8 @@
 }
 .se-words-found small svg {
   display: inline-block;
-  width: 12px;
   height: 12px;
   margin-right: 5px;
-  color: var(--accent);
   vertical-align: -2px;
 }
 
@@ -301,7 +293,6 @@
 .se-words-on small {
   max-width: 62ch;
   color: var(--muted);
-  font-size: 13px;
   line-height: 1.5;
 }
 .se-words section > .ls-text {
@@ -404,16 +395,10 @@
   cursor: default;
 }
 
-.ns-rowsof:has(> .rp-beside) > .se-words li > button {
-  grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.8fr) 14px;
-}
 .ns-rowsof:has(> .rp-beside) > .se-words .se-ruled > li > button:first-child {
   grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
 }
 @container rb (width < 760px) {
-  .se-words > div {
-    gap: 32px;
-  }
   .se-words li > button {
     grid-template-columns: minmax(0, 1fr) 14px;
   }

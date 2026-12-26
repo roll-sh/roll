@@ -277,7 +277,7 @@ export function ConnectPanel({ token }: { token?: string }) {
  * The checkup: tokens that need attention, why, and the fix (Google's security checkup, GitHub's
  * security overview). Revoking an unused token is right here; the others are on its page.
  */
-function Attention({ shown, tokens, more, showAll, computedAt, dead, refresh }: { /** Lines of the policy that match nothing. */ dead: number; shown: Checkup[]; tokens: Grant[]; more: number; showAll: () => void; computedAt: number | null; refresh: () => Promise<void> }) {
+function Attention({ shown, tokens, more, showAll, computedAt, dead, refresh }: { /** Lines of the policy that don't do what they say. */ dead: number; shown: Checkup[]; tokens: Grant[]; more: number; showAll: () => void; computedAt: number | null; refresh: () => Promise<void> }) {
   const [error, setError] = useState<string | null>(null);
   const names = useNames(NOBODY);
   // Full rights aren't always all of them: with its rules on the page, what they are.
@@ -303,7 +303,7 @@ function Attention({ shown, tokens, more, showAll, computedAt, dead, refresh }: 
             <span className="min-w-0 flex-1 text-muted">
               <span className="text-[13px] font-medium text-fg">Policy</span>
               <br />
-              {dead === 1 ? "One of its lines matches nothing, so it protects nothing." : `${dead} of its lines match nothing, so they protect nothing.`}
+              {dead === 1 ? "One of its lines doesn't do what it says." : `${dead} of its lines don't do what they say.`}
             </span>
             <Link href="/dashboard/access/policy" className={btn}>
               Look

@@ -1,3 +1,5 @@
+import { TEAM_MAIL } from "./team-mail";
+
 /**
  * The company behind roll, as UK law has it shown on a company's websites and letters
  * (SI 2015/17, regulations 24 and 25; SI 2002/2013, regulation 6). The mails' copy is `COMPANY` in
@@ -12,7 +14,7 @@ export const COMPANY = {
   ico: "ZB958997",
   /** Shown once there is one: a company registered for VAT has to give its number. */
   vat: null as string | null,
-  email: "team@roll.sh",
+  email: TEAM_MAIL,
 };
 
 /** The one line that says it all: the footer's. */

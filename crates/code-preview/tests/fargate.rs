@@ -277,6 +277,29 @@ async fn execute(f: Fake, arn: String, req: Value) {
         container(t, "run")["networkInterfaces"] = json!([{ "attachmentId": "eni", "privateIpv4Address": "127.0.0.1" }]);
     });
     match req["group"].as_str() {
+        // A watched check: its command, what roll's watcher (Linux only) would have written, then
+        // its guard hands that one folder over when asked.
+        Some("roll-check") if command(&req, "guard").get(1).map(String::as_str) == Some("pack") => {
+            let (run, guard) = (command(&req, "run"), command(&req, "guard"));
+            assert_eq!((flag(&fetch, "--watch").as_str(), flag(&fetch, "--used").as_str()), (code_preview::fargate::WATCH_PATH, code_preview::fargate::USED_DIR));
+            assert_eq!((flag(&guard, "--tree").as_str(), flag(&guard, "--stage").as_str()), (code_preview::fargate::USED_DIR, code_preview::fargate::STAGE_PATH));
+            let script = run[0].replace("/roll/env", env.to_str().unwrap());
+            let out = tokio::process::Command::new("sh").arg("-c").arg(script).args(&run[1..]).current_dir(&tree).kill_on_drop(true).output().await.unwrap();
+            f.0.lock().logs.insert(format!("check/run/{id}"), String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect());
+            let used = dir.path().join("used");
+            std::fs::create_dir(&used).unwrap();
+            std::fs::write(used.join(code_preview::fargate::USED_FILE), b"roll-watch 1\nrREADME.md\0mnope\0.").unwrap();
+            set(&f, &arn, |t| {
+                let c = container(t, "run");
+                c["exitCode"] = json!(out.status.code().unwrap_or(-1));
+                c["lastStatus"] = json!("STOPPED");
+            });
+            let l = f.0.lock().preview.clone().expect("a preview listener");
+            let limits = roll_fetch::files_limits(flag(&guard, "--max-bytes").parse().unwrap());
+            let by = tokio::time::Instant::now() + Duration::from_secs(flag(&guard, "--deadline").parse().unwrap());
+            let _ = roll_fetch::handoff::serve(&l, &flag(&guard, "--token"), &used, &dir.path().join("used.tgz"), limits, None, by).await;
+            set(&f, &arn, |t| stop(t, "EssentialContainerExited", "Essential container in task exited"));
+        }
         Some("roll-check") => {
             let run = command(&req, "run");
             let script = run[0].replace("/roll/env", env.to_str().unwrap());
@@ -708,6 +731,8 @@ async fn env_full(caches: bool, browser: (bool, bool), unread: bool, closed: Opt
         build_max_bytes: 1 << 20,
         cache_max_bytes: 32 << 20,
         browser: browser.0,
+        // Only with the check template's word, which a test gives.
+        watch: true,
     };
     let fargate = Fargate::new(cfg).await.unwrap();
     Env { fake, fargate, store, preview_port, _scratch: scratch }
@@ -1019,6 +1044,7 @@ async fn a_checks_whole_output_is_read_page_by_page() {
         disk_bytes: None,
         keep: false,
         own_image: false,
+        watch: None,
     };
     e.fargate.prepare(&job, tree.path()).await.unwrap();
     let tail = Arc::new(Mutex::new(code_preview::docker::Tail::new(1 << 20)));
@@ -1026,6 +1052,51 @@ async fn a_checks_whole_output_is_read_page_by_page() {
     let want: Vec<String> = (1..=1500).map(|i| i.to_string()).chain(["done".to_string()]).collect();
     assert_eq!(tail.lock().text().lines().collect::<Vec<_>>(), want);
     e.fargate.remove(&job.name).await;
+}
+
+/// What a check used comes back from its task (docs/code/proofs.md), once the check template says
+/// its image can: from a copy of the template of its own, through the guard, with nothing left in
+/// the bucket. Without the template's word, or for code from outside the repo, a check runs as
+/// any other and nothing is known of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_check_used_comes_back_from_its_task() {
+    let e = env().await;
+    let dir = tempfile::tempdir().unwrap();
+    let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap();
+    let code = Code::open(Config::local(dir.path().to_path_buf()), objects).unwrap();
+    code.create_owner(&Caller::Admin, "acme", code_control::model::OwnerKind::Org, None).unwrap();
+    let repo = code.create_repo(&Caller::Admin, &json!({ "owner": "acme", "name": "web" })).await.unwrap();
+    let toml = format!("[checks.ok]\nimage = \"{IMAGE}\"\nsetup = \"touch made\"\nrun = \"test -f made && cat README.md\"\n");
+    let files = json!({ "message": "init", "files": { "README.md": { "content": "# hi\n" }, "roll.toml": { "content": toml } } });
+    code.land_api(&repo, &Caller::Admin, &serde_json::from_value(files).unwrap(), None, false).await.unwrap();
+    let cs = code.head(&repo).unwrap().unwrap();
+    let log = code_control::ci::RunLog::discard();
+    let run = async |e: &Env, trusted: bool| {
+        let tree = Tree { code: &code, repo: &repo.id, cs, stage: Stage::Change, trusted };
+        let runner = CheckRunner::new(e.fargate.clone(), 4);
+        let plan = runner.plan(&repo, &tree).await.unwrap();
+        let ran = runner.run(&repo, None, &tree, &plan[0], &log).await.unwrap();
+        assert_eq!(ran.check.status, CheckStatus::Success, "{:?}", ran.check.summary);
+        assert!(ran.check.summary.as_deref().unwrap().contains("# hi"), "{:?}", ran.check.summary);
+        ran.used
+    };
+    // The stack's template doesn't say its image has the watcher.
+    assert_eq!(run(&e, true).await, None);
+    assert_eq!(command(e.fake.calls("RunTask").last().unwrap(), "guard")[1], "deadline");
+
+    let e = env().await;
+    e.fake.0.lock().defs.get_mut("roll-check").unwrap()["containerDefinitions"][0]["dockerLabels"][code_preview::fargate::FETCH_WATCH_LABEL] = json!("1");
+    let used = run(&e, true).await.expect("what it used");
+    assert_eq!((used.read, used.missing, used.lost), (vec!["README.md".to_string()], vec!["nope".to_string()], vec![]));
+    let def = e.fake.calls("RegisterTaskDefinition").pop().unwrap();
+    let part = |name: &str| def["containerDefinitions"].as_array().unwrap().iter().find(|c| c["name"] == name).unwrap().clone();
+    assert_eq!(part("run")["essential"], false, "its task outlives it: {def}");
+    let at = |name: &str| part(name)["mountPoints"].as_array().unwrap().iter().find(|m| m["containerPath"] == code_preview::fargate::USED_DIR).cloned().unwrap();
+    assert_eq!((&at("run")["readOnly"], &at("guard")["readOnly"]), (&json!(false), &json!(true)));
+    assert_eq!(run(&e, false).await, None, "code from outside the repo leaves nothing");
+    assert_eq!(command(e.fake.calls("RunTask").last().unwrap(), "guard")[1], "deadline");
+    until("every task to stop", 10, async || e.fake.0.lock().tasks.values().all(|t| t["desiredStatus"] == "STOPPED").then_some(())).await;
+    assert_eq!(e.store.keys("code/runs/").await, Vec::<String>::new());
 }
 
 /// A job of a preview's service, as roll previews' runtime makes them: its build (`keep`, no
@@ -1048,6 +1119,7 @@ fn service_job(name: &str, run: &str, port: Option<u16>) -> code_preview::Job {
         disk_bytes: None,
         keep: port.is_none(),
         own_image: false,
+        watch: None,
     }
 }
 

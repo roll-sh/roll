@@ -58,7 +58,9 @@ const contentSecurityPolicy = createMiddleware().server(async ({ request, next, 
   const nonce = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))));
   // With it, whether the browser says it's signed in (lib/signed-in-hint.ts): the session cookie is
   // the API host's alone, so routes decide from this (`signedInHint()`, public-pages.ts) before they render.
-  const result = await next({ context: { nonce, signedIn: hintIn(request.headers.get("cookie")) } });
+  // And what the page will read first, for its HTML to ask for (lib/html-asks.ts): signed out it would only hear no.
+  const signedIn = hintIn(request.headers.get("cookie"));
+  const result = await next({ context: { nonce, signedIn, asks: signedIn ? ([] as string[]) : undefined } });
   const policy = [
     "default-src 'self'",
     `script-src 'self' 'nonce-${nonce}' 'strict-dynamic'`,

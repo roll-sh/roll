@@ -2,6 +2,7 @@
 //! check's history (`ci_history`) and how many runs its decisions saved (`ci_counters`).
 
 use super::history::Stats;
+use super::writes::{Learned, Write};
 use crate::Result;
 use crate::db::{Db, now};
 use code_sql::{OptionalExtension, params};
@@ -37,6 +38,8 @@ CREATE TABLE IF NOT EXISTS ci_counters (
     deferred INTEGER NOT NULL DEFAULT 0,
     retried INTEGER NOT NULL DEFAULT 0,
     saved_ms INTEGER NOT NULL DEFAULT 0,
+    audited INTEGER NOT NULL DEFAULT 0,
+    audit_wrong INTEGER NOT NULL DEFAULT 0,
     since INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -73,8 +76,26 @@ pub struct Counters {
     pub retried: u64,
     /// The runs avoided, at each check's average run time.
     pub saved_ms: u64,
+    /// Runs a pass would have stood for that roll ran anyway to check it, and how many of them
+    /// failed: how often roll's answer was wrong.
+    pub audited: u64,
+    pub audit_wrong: u64,
     /// When counting started.
     pub since: Option<i64>,
+}
+
+impl Counters {
+    pub(super) fn add(&mut self, n: &Counters) {
+        self.ran += n.ran;
+        self.skipped += n.skipped;
+        self.reused += n.reused;
+        self.tested_tree += n.tested_tree;
+        self.deferred += n.deferred;
+        self.retried += n.retried;
+        self.saved_ms += n.saved_ms;
+        self.audited += n.audited;
+        self.audit_wrong += n.audit_wrong;
+    }
 }
 
 impl Db {
@@ -93,14 +114,8 @@ impl Db {
 
     /// Keep a pass.
     pub(crate) fn put_ci_pass(&self, repo: &str, check: &str, inputs: &str, p: &Pass) -> Result<()> {
-        Ok(self.write(|c| {
-            c.execute(
-                "INSERT INTO ci_results (repo_id, check_name, landing, inputs, tree, changeset, stage, at, run) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
-                 ON CONFLICT (repo_id, check_name, landing, inputs) DO UPDATE SET tree = excluded.tree, changeset = excluded.changeset, stage = excluded.stage, at = excluded.at, run = excluded.run",
-                params![repo, check, p.landing as i64, inputs, p.tree, p.changeset, p.stage, p.at, p.run],
-            )?;
-            Ok(())
-        })?)
+        self.ci.write(self.sql(), Write::Pass { repo: repo.into(), check: check.into(), inputs: inputs.into(), pass: p.clone() })?;
+        Ok(())
     }
 
     /// Drop a check's passes of one class older than `older_than`, and all but its newest `keep`.
@@ -128,6 +143,12 @@ impl Db {
         Ok(rows.into_iter().map(|(n, s)| (n, serde_json::from_str(&s).unwrap_or_default())).collect())
     }
 
+    /// Add what a run said to its check's statistics.
+    pub(crate) fn learn_ci(&self, repo: &str, check: &str, what: Learned) -> Result<()> {
+        self.ci.write(self.sql(), Write::Learn { repo: repo.into(), check: check.into(), what })?;
+        Ok(())
+    }
+
     /// Change one check's statistics (read and written in one transaction).
     pub fn update_ci_stats(&self, repo: &str, check: &str, f: impl Fn(&mut Stats)) -> Result<()> {
         Ok(self.write(|c| {
@@ -148,15 +169,7 @@ impl Db {
         if *n == Counters::default() {
             return Ok(());
         }
-        let t = now();
-        self.sql().execute(
-            "INSERT INTO ci_counters (repo_id, ran, skipped, reused, tested_tree, deferred, retried, saved_ms, since, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-             ON CONFLICT (repo_id) DO UPDATE SET ran = ci_counters.ran + excluded.ran, skipped = ci_counters.skipped + excluded.skipped, \
-             reused = ci_counters.reused + excluded.reused, tested_tree = ci_counters.tested_tree + excluded.tested_tree, \
-             deferred = ci_counters.deferred + excluded.deferred, retried = ci_counters.retried + excluded.retried, \
-             saved_ms = ci_counters.saved_ms + excluded.saved_ms, updated_at = excluded.updated_at",
-            params![repo, n.ran as i64, n.skipped as i64, n.reused as i64, n.tested_tree as i64, n.deferred as i64, n.retried as i64, n.saved_ms as i64, t, t],
-        )?;
+        self.ci.write(self.sql(), Write::Count { repo: repo.into(), n: n.clone() })?;
         Ok(())
     }
 
@@ -164,11 +177,11 @@ impl Db {
         Ok(self
             .sql()
             .query_row(
-                "SELECT ran, skipped, reused, tested_tree, deferred, retried, saved_ms, since FROM ci_counters WHERE repo_id = ?",
+                "SELECT ran, skipped, reused, tested_tree, deferred, retried, saved_ms, audited, audit_wrong, since FROM ci_counters WHERE repo_id = ?",
                 [repo],
                 |r| {
                     let n = |i: usize| -> code_sql::Result<u64> { Ok(r.get::<_, i64>(i)?.max(0) as u64) };
-                    Ok(Counters { ran: n(0)?, skipped: n(1)?, reused: n(2)?, tested_tree: n(3)?, deferred: n(4)?, retried: n(5)?, saved_ms: n(6)?, since: Some(r.get(7)?) })
+                    Ok(Counters { ran: n(0)?, skipped: n(1)?, reused: n(2)?, tested_tree: n(3)?, deferred: n(4)?, retried: n(5)?, saved_ms: n(6)?, audited: n(7)?, audit_wrong: n(8)?, since: Some(r.get(9)?) })
                 },
             )
             .optional()?

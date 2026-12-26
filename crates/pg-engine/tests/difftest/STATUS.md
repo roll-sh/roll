@@ -23,7 +23,7 @@ DIFFTEST_CASE=<case.sql> $BIN --ignored --exact reduce --nocapture
 DIFFTEST_CASE=<file.sql> $BIN --ignored --exact probe --nocapture
 ```
 
-Set `TMPDIR` to a directory on disk (the engine's stores go there; /tmp is RAM on ai-server)
+Set `TMPDIR` to a directory on disk (the engine's stores go there; /tmp is RAM on the development server)
 and `DIFFTEST_DB` to your own prefix: the runner drops and creates `<prefix>_<seed>` on the
 reference. Other knobs: `DIFFTEST_REF` (127.0.0.1:55499), `DIFFTEST_PASSWORD` (pw),
 `DIFFTEST_PLAN` (share of queries re-run under random planner settings, 0.25),

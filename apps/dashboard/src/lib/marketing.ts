@@ -75,7 +75,13 @@ export const ASLEEP_FREE_GB = [
   { plan: "Scale", gb: 1000 },
 ];
 
+/** A CI minute on 2 vCPUs and 8 GB, in dollars ($0.0006 a vCPU-minute, crates/roll-billing/src/ci.rs). */
+export const CI_MINUTE = 0.0012;
+
 export const INSTALL = "curl -fsSL https://roll.sh/install.sh | sh";
+
+/** What someone pastes into their coding agent: the page it names tells the agent the rest, sign-up too. */
+export const AGENT_PROMPT = "Read https://roll.sh/SKILL.md and set me up on roll.";
 
 export type GroupId = "data" | "messaging" | "build" | "platform";
 

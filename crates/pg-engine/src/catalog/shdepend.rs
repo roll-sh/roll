@@ -7,6 +7,7 @@ use super::acl::ObjKind;
 use super::depend::{NAMESPACE, OPERATOR, POLICY, PROC, REL, STATEXT, TYPE, ts_class};
 use super::tsearch::TsKind;
 use super::{BOOTSTRAP_SUPERUSER_OID, Catalog};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const OWNER: char = 'o';
 pub const ACL: char = 'a';
@@ -15,6 +16,8 @@ pub const POLICY_TARGET: char = 'r';
 /// pg_default_acl's oid.
 pub const DEFACL: u32 = 826;
 pub const DATABASE: u32 = 1262;
+/// pg_authid's oid.
+pub const ROLE: u32 = 1260;
 /// pg_tablespace's oid.
 pub const TABLESPACE: u32 = 1213;
 /// pg_auth_members' oid.
@@ -35,6 +38,39 @@ pub struct ShDep {
 /// Roles below FirstUnpinnedObjectId are pinned: no dependencies on them are recorded.
 fn pinned(role: u32) -> bool {
     role < 12000
+}
+
+/// The maps of this database's objects that have an owner, or a user like one: `$each!(kind map class,
+/// field)` for each. The one list of them, for what depends on a role (`shdepends`) and for what a
+/// command makes depend on one (`roles_since`): in one of two lists, an object was left to nobody.
+macro_rules! owned {
+    ($each:ident) => {
+        $each!(chunked tables REL, owner);
+        $each!(chunked views REL, owner);
+        $each!(chunked sequences REL, owner);
+        $each!(chunked functions PROC, owner);
+        $each!(shared enums TYPE, owner);
+        $each!(shared composites TYPE, owner);
+        $each!(shared domains TYPE, owner);
+        $each!(shared ranges TYPE, owner);
+        $each!(shared operators OPERATOR, owner);
+        $each!(shared collations super::depend::COLLATION, owner);
+        $each!(plain extension_info super::depend::EXTENSION, owner);
+        $each!(shared statistics STATEXT, owner);
+        $each!(shared ts_configs ts_class(TsKind::Config), owner);
+        $each!(shared ts_dicts ts_class(TsKind::Dict), owner);
+        $each!(shared base_types TYPE, owner);
+        $each!(shared opfamilies super::depend::OPFAMILY, owner);
+        $each!(shared opclasses super::depend::OPCLASS, owner);
+        $each!(shared conversions super::depend::CONVERSION, owner);
+        $each!(shared languages super::depend::LANGUAGE, owner);
+        $each!(shared fdws super::depend::FDW, owner);
+        $each!(shared servers super::depend::SERVER, owner);
+        $each!(shared event_triggers super::depend::EVENT_TRIGGER, owner);
+        // (A user mapping depends on its user like on an owner.)
+        $each!(shared user_mappings super::depend::USER_MAPPING, user);
+        $each!(shared publications super::depend::PUBLICATION, owner);
+    };
 }
 
 impl Catalog {
@@ -83,88 +119,19 @@ impl Catalog {
         {
             owner(&mut out, NAMESPACE, s.oid, s.owner);
         }
-        for t in self.tables.values() {
-            owner(&mut out, REL, t.oid, t.owner);
+        macro_rules! each {
+            ($kind:ident $map:ident $class:expr, $who:ident) => {
+                for (oid, x) in self.$map.iter() {
+                    owner(&mut out, $class, *oid, x.$who);
+                }
+            };
         }
-        for v in self.views.values() {
-            owner(&mut out, REL, v.oid, v.owner);
-        }
-        for q in self.sequences.values() {
-            owner(&mut out, REL, q.oid, q.owner);
-        }
-        for f in self.functions.values() {
-            owner(&mut out, PROC, f.oid, f.owner);
-        }
-        for e in self.enums.values() {
-            owner(&mut out, TYPE, e.oid, e.owner);
-        }
-        for c in self.composites.values() {
-            owner(&mut out, TYPE, c.oid, c.owner);
-        }
-        for d in self.domains.values() {
-            owner(&mut out, TYPE, d.oid, d.owner);
-        }
-        for r in self.ranges.values() {
-            owner(&mut out, TYPE, r.oid, r.owner);
-        }
-        for o in self.operators.values() {
-            owner(&mut out, OPERATOR, o.oid, o.owner);
-        }
-        for c in self.collations.values() {
-            owner(&mut out, super::depend::COLLATION, c.oid, c.owner);
-        }
-        for (oid, x) in &self.extension_info {
-            owner(&mut out, super::depend::EXTENSION, *oid, x.owner);
-        }
-        for s in self.statistics.values() {
-            owner(&mut out, STATEXT, s.oid, s.owner);
-        }
-        for k in [TsKind::Config, TsKind::Dict] {
-            for (oid, _, _) in self.ts_objects(k) {
-                owner(&mut out, ts_class(k), oid, self.ts_owner(k, oid));
-            }
-        }
+        owned!(each);
         for (oid, lo_owner, _) in los {
             owner(&mut out, crate::largeobj::CLASS_OID, *oid, *lo_owner);
         }
-        {
-            use super::depend::{CONVERSION, FDW, LANGUAGE, OPCLASS, OPFAMILY, SERVER, USER_MAPPING};
-            for b in self.base_types.values() {
-                owner(&mut out, TYPE, b.oid(), b.owner);
-            }
-            for f in self.opfamilies.values() {
-                owner(&mut out, OPFAMILY, f.oid, f.owner);
-            }
-            for c in self.opclasses.values() {
-                owner(&mut out, OPCLASS, c.oid, c.owner);
-            }
-            for c in self.conversions.values() {
-                owner(&mut out, CONVERSION, c.oid, c.owner);
-            }
-            for l in self.languages.values() {
-                owner(&mut out, LANGUAGE, l.oid, l.owner);
-            }
-            for f in self.fdws.values() {
-                owner(&mut out, FDW, f.oid, f.owner);
-            }
-            for x in self.servers.values() {
-                owner(&mut out, SERVER, x.oid, x.owner);
-            }
-            for e in self.event_triggers.values() {
-                owner(&mut out, super::depend::EVENT_TRIGGER, e.oid, e.owner);
-            }
-            // A user mapping depends on its user like on an owner.
-            for m in self.user_mappings.values() {
-                if m.user != 0 {
-                    owner(&mut out, USER_MAPPING, m.oid, m.user);
-                }
-            }
-        }
         for d in &self.default_acls {
             owner(&mut out, DEFACL, d.oid, d.role);
-        }
-        for p in self.publications.values() {
-            owner(&mut out, super::depend::PUBLICATION, p.oid, p.owner);
         }
         // Tablespaces and subscriptions are shared objects (dbid 0).
         let shared_owner = |out: &mut Vec<ShDep>, class: u32, oid: u32, role: u32| {
@@ -281,6 +248,108 @@ impl Catalog {
     }
 }
 
+/// The entries of `now` that aren't in `was` as they are, each with what `was` has of its key. (Both
+/// walked once, in the keys' order.)
+fn changed<'a, V>(was: &'a BTreeMap<u32, V>, now: &'a BTreeMap<u32, V>, same: impl Fn(&V, &V) -> bool) -> impl Iterator<Item = (Option<&'a V>, &'a V)> {
+    let mut was = was.iter().peekable();
+    now.iter().filter_map(move |(k, v)| {
+        while was.peek().is_some_and(|w| w.0 < k) {
+            was.next();
+        }
+        let old = was.peek().filter(|w| w.0 == k).map(|w| w.1);
+        (!old.is_some_and(|o| same(o, v))).then_some((old, v))
+    })
+}
+
+/// `changed` of two lists, whose entries `key` names.
+fn changed_items<'a, K: Ord, V: PartialEq>(was: &'a [V], now: &'a [V], key: impl Fn(&V) -> K) -> Vec<(Option<&'a V>, &'a V)> {
+    let new: Vec<&V> = now.iter().enumerate().filter(|(i, v)| was.get(*i) != Some(v)).map(|x| x.1).collect();
+    if new.is_empty() {
+        return Vec::new();
+    }
+    let old: BTreeMap<K, &V> = was.iter().map(|v| (key(v), v)).collect();
+    new.into_iter().map(|v| (old.get(&key(v)).copied(), v)).filter(|(o, v)| *o != Some(*v)).collect()
+}
+
+impl Catalog {
+    /// `shdepends`' rows but large objects': (class, object, sub-object, deptype, role).
+    #[cfg(debug_assertions)]
+    pub fn role_references(&self) -> BTreeSet<(u32, u32, i32, char, u32)> {
+        let dbs: Vec<(u32, u32)> = self.databases.iter().filter_map(|(o, d)| Some((*o, d.owner?))).collect();
+        self.shdepends(&dbs, &[]).into_iter().map(|d| (d.classid, d.objid, d.objsubid, d.deptype, d.role)).collect()
+    }
+
+    /// The roles that what changed since `was` refers to and referred to not before: each one that
+    /// a new pg_shdepend row names (or a pg_auth_members or pg_db_role_setting row: none is to name a
+    /// role that isn't one). The ones initdb made are pinned. (O(what changed), but for a walk over
+    /// the objects there are few of.)
+    pub fn roles_since(&self, was: &Catalog) -> BTreeSet<u32> {
+        let mut out = BTreeSet::new();
+        let mut add = |new: u32, old: Option<u32>| {
+            if !pinned(new) && old != Some(new) {
+                out.insert(new);
+            }
+        };
+        macro_rules! each {
+            (chunked $map:ident $class:expr, $who:ident) => {
+                for (_, o, v) in was.$map.changes(&self.$map) {
+                    add(v.map_or(0, |v| v.$who), o.map(|o| o.$who));
+                }
+            };
+            (shared $map:ident $class:expr, $who:ident) => {
+                for (o, v) in changed(&was.$map, &self.$map, std::sync::Arc::ptr_eq) {
+                    add(v.$who, o.map(|o| o.$who));
+                }
+            };
+            (plain $map:ident $class:expr, $who:ident) => {
+                for (o, v) in changed(&was.$map, &self.$map, |a, b| a.$who == b.$who) {
+                    add(v.$who, o.map(|o| o.$who));
+                }
+            };
+        }
+        owned!(each);
+        for (o, v) in changed(&was.schemas, &self.schemas, |a, b| a.owner == b.owner) {
+            add(v.owner, o.map(|o| o.owner));
+        }
+        for (o, v) in changed(&was.tablespaces, &self.tablespaces, |a, b| a.owner == b.owner) {
+            add(v.owner, o.map(|o| o.owner));
+        }
+        for (o, v) in changed(&was.subscriptions, &self.subscriptions, |a, b| a.owner == b.owner) {
+            add(v.owner, o.map(|o| o.owner));
+        }
+        for (o, v) in changed(&was.databases, &self.databases, |a, b| a.owner == b.owner) {
+            add(v.owner.unwrap_or(0), o.and_then(|o| o.owner));
+        }
+        for (o, v) in changed(&was.policies, &self.policies, std::sync::Arc::ptr_eq) {
+            for r in v.roles.iter().filter(|r| !o.is_some_and(|o| o.roles.contains(r))) {
+                add(*r, None);
+            }
+        }
+        let mut acl = |acl: &super::acl::Acl, old: Option<&super::acl::Acl>, owner: Option<u32>| {
+            for r in acl.iter().flat_map(|i| [i.grantee, i.grantor]).filter(|r| Some(*r) != owner) {
+                if !old.is_some_and(|o| o.iter().any(|i| i.grantee == r || i.grantor == r)) {
+                    add(r, None);
+                }
+            }
+        };
+        for (o, a) in changed_items(&was.acls, &self.acls, |a| (a.class, a.oid, a.sub)) {
+            acl(&a.acl, o.map(|o| &o.acl), self.owner_by_class(a.class, a.oid, BOOTSTRAP_SUPERUSER_OID));
+        }
+        let defaults = changed_items(&was.default_acls, &self.default_acls, |d| d.oid);
+        for (o, d) in &defaults {
+            acl(&d.acl, o.map(|o| &o.acl), None);
+        }
+        out.extend(defaults.iter().filter(|(o, d)| o.is_none() && !pinned(d.role)).map(|(_, d)| d.role));
+        for (_, m) in changed_items(&was.members, &self.members, |m| m.oid) {
+            out.extend([m.role, m.member, m.grantor].into_iter().filter(|r| !pinned(*r)));
+        }
+        for (_, s) in changed_items(&was.role_settings, &self.role_settings, |s| (s.role, s.database.clone())) {
+            out.extend(Some(s.role).filter(|r| !pinned(*r)));
+        }
+        out
+    }
+}
+
 /// The cluster's databases: (oid, owner).
 pub fn databases(sess: &crate::session::state::SessionState, cat: &super::Catalog) -> Vec<(u32, u32)> {
     sess.databases(cat)
@@ -289,32 +358,23 @@ pub fn databases(sess: &crate::session::state::SessionState, cat: &super::Catalo
         .collect()
 }
 
-/// The pg_shdepend rows of every other database's own objects: (oid, name, rows).
-pub fn remote(sess: &crate::session::state::SessionState) -> Vec<(u32, String, Vec<ShDep>)> {
-    let me = sess.database_oid();
-    sess.cluster
-        .other_databases(me)
-        .into_iter()
-        .map(|(oid, name, db)| {
-            let txn = db.begin(
-                crate::txn::Isolation::ReadCommitted,
-                true,
-                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            );
-            let los = crate::largeobj::all(&txn).unwrap_or_default();
-            let los: Vec<(u32, u32, Option<&super::acl::Acl>)> = los
-                .iter()
-                .map(|(o, m)| (*o, m.owner, m.acl.as_ref()))
-                .collect();
-            let deps = txn
-                .catalog()
-                .shdepends(&[], &los)
-                .into_iter()
-                .filter(|d| d.local)
-                .collect();
-            (oid, name, deps)
-        })
-        .collect()
+/// The pg_shdepend rows of every other database's own objects: (oid, name, rows; None: the
+/// database's catalog can't be read).
+#[allow(clippy::type_complexity)]
+pub fn remote(sess: &crate::session::state::SessionState) -> Vec<(u32, String, Option<Vec<ShDep>>)> {
+    let rows = |db: &std::sync::Arc<crate::txn::Database>| {
+        let txn = db.begin(
+            crate::txn::Isolation::ReadCommitted,
+            true,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let los = crate::largeobj::all(&txn).unwrap_or_default();
+        let los: Vec<(u32, u32, Option<&super::acl::Acl>)> = los.iter().map(|(o, m)| (*o, m.owner, m.acl.as_ref())).collect();
+        txn.catalog().shdepends(&[], &los).into_iter().filter(|d| d.local).collect()
+    };
+    let mut out = Vec::new();
+    sess.cluster.other_databases(sess.database_oid(), &mut |oid, name, db| out.push((oid, name.to_string(), db.map(rows))));
+    out
 }
 
 /// shared_dependency_comparator: object oid, then class, subid (unsigned) and deptype.

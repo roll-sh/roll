@@ -27,7 +27,7 @@ export function StagedSheet({
   const busy = staged.phase === "creating";
   /** Its product has it already: what's left is to put it in the project. */
   const made = !!staged.ref;
-  const said = staged.error ? trouble(staged.error, `roll couldn't ${made ? "put it here" : "make it"} just now.`) : undefined;
+  const said = staged.error !== undefined ? trouble(staged.error, `roll couldn't ${made ? "put it here" : "make it"} just now.`) : undefined;
   return (
     <>
       <MakeHead mark={<Face kind={staged.kind} size={24} />} title={made ? staged.name : `New ${KIND_LABEL[staged.kind]}`} sub={staged.like?.pg_version ? `Version ${staged.like.pg_version}` : staged.like?.dialect ? `Works like ${DIALECT_LABEL[staged.like.dialect]}` : KIND_BLURB[staged.kind]} onClose={onClose} />

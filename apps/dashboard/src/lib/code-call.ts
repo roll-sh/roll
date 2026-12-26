@@ -7,6 +7,7 @@
 
 import { apiPath } from "./api-path";
 import { withSession, readyToWrite } from "./code-token";
+import { fetchRoll } from "./html-asks";
 import { forRead } from "./in-time";
 import { startEarly, viaEarly } from "./prefetch";
 import { reaching } from "./reach";
@@ -46,7 +47,7 @@ export function codeCall(base: string, token?: string | (() => string | undefine
     await readyToWrite(method);
     const headers: Record<string, string> = auth();
     if (body !== undefined) headers["content-type"] = "application/json";
-    return reaching(fetch(
+    return reaching(fetchRoll(
       `${base}${apiPath(path)}`,
       withSession({
         method,

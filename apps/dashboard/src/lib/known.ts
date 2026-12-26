@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useSyncExternalStore } from "react";
 import { subscribeToken } from "./code-token";
+import { forgetAsks } from "./html-asks";
 import { inTime, lookAgain, looks } from "./in-time";
 import { ApiError, call, callQuiet } from "./roll-api";
 
@@ -86,6 +87,7 @@ function drop() {
 if (typeof window !== "undefined") subscribeToken(drop);
 /** Everything heard so far is dropped, also what's still on its way, and what's on screen is asked for again at once. */
 export function forgetKnown() {
+  forgetAsks();
   drop();
   // Once the page is drawn for whoever looks now: what goes with it isn't asked for. A hidden tab asks when somebody comes back to it.
   if (looks.size) setTimeout(() => document.hidden || lookAgain());
@@ -112,12 +114,12 @@ export async function saving<T>(path: string, run: () => Promise<T>): Promise<T>
 }
 /** What's known of it already. Asks nothing. */
 export const knownNow = <T>(path: string) => entries.get(path)?.value as T | undefined;
-/** What a change just made: shown at once, and heard again after. */
-export function setKnown<T>(path: string, change: (was: T) => T) {
+/** What a change just made: shown at once, and heard again after. `part`: the change doesn't know all of it, so whoever looks next asks at once. */
+export function setKnown<T>(path: string, change: (was: T) => T, part = false) {
   const e = entries.get(path);
   if (e?.value === undefined) return;
   changed(path);
-  put(path, { value: change(e.value as T), error: e.error, at: e.at });
+  put(path, { value: change(e.value as T), error: e.error, at: part ? 0 : e.at });
 }
 
 type Ask<T> = {

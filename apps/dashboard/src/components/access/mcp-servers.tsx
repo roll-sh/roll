@@ -12,12 +12,14 @@ import {
   type ConnectOutcome,
   type Upstream,
 } from "@/lib/mcp-gateway-api";
+import { mcpLogo } from "@/lib/mcp-logo";
 import { workspaceApi, type WorkspaceProject } from "@/lib/workspace-api";
 import { manages } from "@/lib/workspace-members";
 import { keepUp } from "@/lib/workspace-store";
 import { confirmAction } from "../confirm-dialog";
 import { Link } from "../link";
 import { openHref } from "../resource/address";
+import { Face } from "../resource/face";
 import { leaving } from "../resource/mcp_upstream/words";
 import { btn, CopyButton, ErrorNote, Panel, useCopy } from "../ui";
 import type { UpstreamHome } from "./mcp-upstream-admin";
@@ -195,6 +197,7 @@ function UpstreamRow({
   return (
     <li>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-5 py-3">
+        <Face kind="mcp_upstream" logo={mcpLogo(u.origin)} size={18} />
         <Link href={openHref(`mcp_upstream:${u.id}`)} className="inline-flex min-h-6 min-w-0 items-center truncate font-mono text-[13px] font-medium hover:underline">
           {u.name}
         </Link>

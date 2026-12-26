@@ -1,9 +1,12 @@
 import { useCallback, useMemo, useState } from "react";
 import { usePeople } from "@/components/secrets/people";
 import { noticeFailed, showNotice } from "@/lib/notice";
+import { canNow } from "@/lib/project-can";
 import { toDo } from "@/lib/reauth";
 import { needsApproval, SecretsError, type Applied, type Batch, type ChangeRequest, type Op } from "@/lib/secrets-api";
+import { canDo } from "@/lib/workspace-api";
 import { sayWaits, useWaitsFor } from "./approvers";
+import { adds } from "./back";
 import { useApi, type Project } from "./data";
 import { first, listed, upper, when } from "./words";
 
@@ -15,7 +18,7 @@ export type Words = { done: string; failed: string; message?: string; /** Undo w
 /**
  * The one way this page writes: environment by environment, since each is a change of its own. Where
  * somebody else has to say yes it becomes a request. Undo puts each environment back to just before,
- * unless something else changed there since.
+ * unless something else changed there since. There's none for what they added where they may not delete.
  */
 export function useWrite(project: string, of: Project) {
   const api = useApi(project);
@@ -48,6 +51,7 @@ export function useWrite(project: string, of: Project) {
       const made: { env: string; seq: number; ops: Op[]; path: string }[] = [];
       const asked: { env: string; id: string; says: string }[] = [];
       const warned: string[] = [];
+      let stays = !!words.last;
       const sent = (env: string, c: ChangeRequest) => ({ env, id: c.id, says: sayWaits(waitsFor({ env, change: c })) });
       let wrong: unknown;
       const left = [...parts];
@@ -58,10 +62,11 @@ export function useWrite(project: string, of: Project) {
         const { env, path, ops, by, confirm } = left[0];
         const batch: Batch = { path, ops, message: words.message, confirm };
         try {
-          const { change, warnings = [], request } = await doing(env, () => (by ? by() : api.batch(env, batch)));
+          const { change, items = [], warnings = [], request } = await doing(env, () => (by ? by() : api.batch(env, batch)));
           warned.push(...warnings);
           if (request) asked.push(sent(env, request));
           if (change) made.push({ env, seq: change.seq, ops, path });
+          stays ||= adds(items) && canDo(canNow(project), "secrets", env, "delete") !== "yes";
           left.shift();
         } catch (e) {
           if (!needsApproval(e) || !ops.length) wrong = e;
@@ -105,10 +110,10 @@ export function useWrite(project: string, of: Project) {
         return false;
       }
       const waits = [...new Set(asked.map((a) => a.says))].map((says) => `${says} in ${listed(asked.filter((a) => a.says === says).map((a) => nameOf(a.env)))}`).join(". ");
-      showNotice({ text: [made.length || !waits ? words.done : "", waits, warned[0]].filter(Boolean).join(". "), action: made.length + asked.length && !(words.last && made.length) ? { label: "Undo", run: () => void undo() } : undefined });
+      showNotice({ text: [made.length || !waits ? words.done : "", waits, warned[0]].filter(Boolean).join(". "), action: made.length + asked.length && !(stays && made.length) ? { label: "Undo", run: () => void undo() } : undefined });
       return asked.length ? "asked" : "done";
     },
-    [api, changed, nameOf, faster, waitsFor],
+    [api, project, changed, nameOf, faster, waitsFor],
   );
   return useMemo(() => ({ write, busy, nameOf }), [write, busy, nameOf]);
 }

@@ -97,6 +97,9 @@ pub struct PoolConfig {
     /// The most entries the blessed states and runs' layers may hold: past it, as past
     /// `disk_mb`, the least recently used keys' states go (inodes run out before bytes do).
     pub disk_max_entries: u64,
+    /// Record what trusted checks use, so their passes can stand where nothing of it changed
+    /// (docs/code/proofs.md).
+    pub watch: bool,
 }
 
 impl PoolConfig {
@@ -114,6 +117,7 @@ impl PoolConfig {
             promote_max_mb: 8 << 10,
             promote_max_entries: 600_000,
             disk_max_entries: 5_000_000,
+            watch: true,
         }
     }
 
@@ -147,6 +151,9 @@ impl PoolConfig {
         if let Some(n) = num("ROLL_CODE_RUNNER_PROMOTE_S")? {
             c.promote_every = Duration::from_secs_f64(n);
         }
+        if let Some(n) = num("ROLL_CODE_RUNNER_WATCH")? {
+            c.watch = n != 0.0;
+        }
         Ok(c)
     }
 }
@@ -161,8 +168,12 @@ fn host_memory_mb() -> Option<u32> {
 #[derive(Clone)]
 pub struct Job {
     pub image: String,
+    /// Run before `run`, as `sh -c <setup>`: `run` only runs when it exits 0.
+    pub setup: Option<String>,
     /// Run as `sh -c <run>` in `/workspace`.
     pub run: String,
+    /// Record what it uses (`ci_watch`).
+    pub watch: bool,
     /// Values go to the container over the backend's API, never a command line.
     pub env: Vec<(String, String)>,
     pub size: Size,
@@ -198,6 +209,8 @@ pub struct Finished {
     pub prepare: Duration,
     /// From its start to its end.
     pub run: Duration,
+    /// What it used, for a watched job that exited 0; `None`: nothing is known of it.
+    pub used: Option<ci_watch::Report>,
 }
 
 #[async_trait]
@@ -366,6 +379,8 @@ pub struct PoolRun {
     pub warmth: Option<Warmth>,
     pub sync: Duration,
     pub run: Duration,
+    /// What it used, when it was watched and exited 0.
+    pub used: Option<ci_watch::Report>,
 }
 
 /// Counters, for tests and logs ([`Pool::counts`]).
@@ -672,7 +687,7 @@ impl Pool {
     pub async fn run(self: &Arc<Self>, key: &Key, tree: &Tree<'_>, branch: &str, job: &Job, fresh: bool, room: Reservation, tail: Arc<Mutex<Tail>>) -> PoolRun {
         let mut g = Inflight { pool: self.clone(), name: format!("roll-check-{}", crate::docker::random_suffix()), run: None, room: Some(room), armed: false };
         let preparing = Instant::now();
-        let failed = |c: Couldnt, sync: Duration| PoolRun { end: End::Couldnt(c), warmth: None, sync, run: Duration::ZERO, note: None };
+        let failed = |c: Couldnt, sync: Duration| PoolRun { end: End::Couldnt(c), warmth: None, sync, run: Duration::ZERO, used: None, note: None };
         let src = Src::of(tree);
         let warm = match self.warm(key, tree, branch, fresh).await {
             Ok(w) => w,
@@ -725,7 +740,7 @@ impl Pool {
                     self.drop_upper(&id);
                 }
                 g.armed = false;
-                PoolRun { end: f.end, warmth: Some(Warmth::Warm { files: delta.len() }), sync: sync + f.prepare, run: f.run, note }
+                PoolRun { end: f.end, warmth: Some(Warmth::Warm { files: delta.len() }), sync: sync + f.prepare, run: f.run, used: f.used, note }
             }
             Err(why) => {
                 self.counts.add(COLD, 1);
@@ -740,7 +755,7 @@ impl Pool {
                 let (out, files) = layers::tar_pipe();
                 let (_, f) = tokio::join!(layers::send_files(src, &whole, out), self.backend.run(&g.name, job, Fs::Copied(files), tail));
                 g.armed = false;
-                PoolRun { end: f.end, warmth: Some(Warmth::Cold(why)), sync: preparing.elapsed().saturating_sub(f.run), run: f.run, note: None }
+                PoolRun { end: f.end, warmth: Some(Warmth::Cold(why)), sync: preparing.elapsed().saturating_sub(f.run), run: f.run, used: f.used, note: None }
             }
         }
     }

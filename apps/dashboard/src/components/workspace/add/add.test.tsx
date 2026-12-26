@@ -315,6 +315,37 @@ describe("adding to a project", () => {
     expect(screen.getByText("Only an admin of shop can add apps.")).toBeTruthy();
   });
 
+  it("takes any MCP server, by its address or in its form, and not only those roll knows", async () => {
+    const mcp = () => open({ kinds: ["redis", "repo", "mcp_upstream"], adding: { scope: "mcp" } });
+    const { to } = mcp();
+    fireEvent.click(screen.getByRole("button", { name: /Another MCP server/ }));
+    await waitFor(() => expect(to.sheet).toHaveBeenCalledWith({ server: {} }, { x: 10, y: 20 }));
+    cleanup();
+    const again = mcp();
+    type(again.box, "tools.acme.com:84433");
+    expect(screen.getByRole("button", { name: /Another MCP server/ })).toBeTruthy();
+    type(again.box, "tools.acme.com:8443/mcp");
+    await enter(again.box);
+    await waitFor(() => expect(again.to.sheet).toHaveBeenCalledWith({ server: { url: "https://tools.acme.com:8443/mcp", name: "tools" } }, { x: 10, y: 20 }));
+  });
+
+  it("takes what signs in off a pasted link, however it's written, and leaves every other as it is", () => {
+    const pasted = (scope: "mcp" | "repo", link: string) => {
+      cleanup();
+      const { box } = open({ kinds: ["redis", "repo", "mcp_upstream"], adding: { scope } });
+      fireEvent.paste(box, { clipboardData: { getData: () => link } });
+      return box.value;
+    };
+    for (const secret of ["tom:not_a_real", "tom:not@a_real", "tom:not#a_real", "tom:not?a_real", "tom:12#a_real", "tom@acme.com:not#a_real", "not_a_real"]) {
+      expect(pasted("repo", `https://${secret}@github.com/acme/shop`)).toBe("https://github.com/acme/shop");
+      expect(pasted("mcp", `https://${secret}@mcp.acme.com/v1`)).toBe("https://mcp.acme.com/v1");
+      expect(pasted("mcp", `${secret}@mcp.acme.com`)).toBe("mcp.acme.com");
+    }
+    for (const end of ["", "?email=a@b.c", " and more"]) expect(pasted("mcp", "https://tom:not#a_real@mcp.acme.com" + end)).toBe("https://mcp.acme.com" + end);
+    for (const link of ["https://mcp.acme.com?email=a@b.c", "https://mcp.acme.com:8443?email=a@b.c", "https://mcp.acme.com:8443/a@b", "https://mcp.acme.com/@tom/v1"]) expect(pasted("mcp", link)).toBe(link);
+    for (const link of ["ssh://git@github.com/acme/shop", "git@github.com:acme/shop.git"]) expect(pasted("repo", link)).toBe(link);
+  });
+
   it("offers nothing that needs an app where none run, and a repository is a card", async () => {
     const add = vi.spyOn(projectRepos, "addRepo").mockImplementation(async (_, pick) => (pick.type === "existing" ? pick.repo : ({ full_name: "acme/new" } as Repo)));
     const { to, box } = open({ kinds: ["redis", "repo"] });

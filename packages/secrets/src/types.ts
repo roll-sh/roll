@@ -695,11 +695,11 @@ export type Finding = { issue: "leaked" | "resource_leaked" | "decoy_used" | "pr
 export type MoveStops = { project: string; stops: { environment: string; path: string; key: string; mode: "managed" | "live" | "dynamic" }[]; more: number };
 /** roll secrets' policy (`GET`/`PUT /v1/secrets/policy`, the operator's or an admin account's): floors every project may only tighten; `null` is no floor. */
 export type Guardrails = { production_approvals: number | null; leaks_rotate: "managed" | null; sync_kinds: string[] | null; no_stored_cloud_keys: boolean; max_token_days: number | null; no_breakglass: boolean; step_up_protected: boolean; updated_at: number | null; updated_by: string | null };
-/** One project's findings (`GET /v1/secrets/findings`). */
+/** One project's findings (`GET /v1/secrets/findings`). `project` is empty for resources at home nowhere, which only roll's admins see. */
 export type ProjectFindings = { project: string; project_name: string; findings: Finding[] };
 /** A URL roll calls to issue and revoke a value that lives outside roll (`rotator` links). */
 /** A managed credential and its rotation: its keys, resource, schedule, and why its last scheduled rotation failed. */
-export type Rotation = { environment: string; path: string; keys: string[]; kind: string; ref: string; name: string; rotate_days: number | null; rotate_window: string | null; grace_minutes: number; issued_at: number | null; next_due: number | null; last_error: string | null; failed_at: number | null };
+export type Rotation = { environment: string; path: string; keys: string[]; kind: string; ref: string; name: string; rotate_days: number | null; rotate_window: string | null; grace_minutes: number; issued_at: number | null; next_due: number | null; last_error: string | null; failed_at: number | null; waiting?: true /* it leaked, and a new one is on its way */ };
 /** An encryption key (encryption as a service): its versions, never its material. */
 /** A transit key version's public signing key (Ed25519): raw base64, PEM (SPKI) and a JWK. */
 /** A version's public key: base64 (raw for Ed25519, SPKI DER for RSA and ECDSA), SPKI PEM and a JWK (`kid` `<name>:v<version>`). */

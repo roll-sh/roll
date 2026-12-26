@@ -44,7 +44,8 @@ export function CrewBot({ seat, delay, state, activity = null, asleep, paused, l
 
 /**
  * The hills to either side of the crew. They come with the page as a still until the canvas has
- * drawn them. `className` places it; its size is the still's (`.stage-land` in globals.css).
+ * drawn them, and stay one where it can't. `className` places it; its size is the still's
+ * (`.stage-land` in globals.css).
  */
 export function CrewLand({ state, className }: { state: MarkState; className: string }) {
   const [drawn, setDrawn] = useState(false);
@@ -54,7 +55,7 @@ export function CrewLand({ state, className }: { state: MarkState; className: st
       <link rel="preload" as="image" type="image/webp" href={stageLand} crossOrigin="anonymous" />
       <div aria-hidden className={`stage-sky absolute left-1/2 -z-10 h-[34rem] w-screen -translate-x-1/2 opacity-70 [mask-image:linear-gradient(to_bottom,black_60%,transparent)] ${className}`}>
         {!drawn && <div className="stage-land absolute inset-0 bg-muted" />}
-        <DitherScape state={state} valley onDrawn={() => setDrawn(true)} />
+        <DitherScape state={state} valley onDrawn={setDrawn} />
       </div>
     </>
   );

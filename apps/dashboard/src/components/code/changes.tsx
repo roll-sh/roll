@@ -19,7 +19,7 @@ import { CARRY_MAX_BYTES, carryDrafts, type Read, type RevisionAt } from "@/lib/
 import { addDraft, draftFor, emptyPending, removeDraft, reviewHeadline, reviewPayload, updateDraft, type LineSelection } from "@/lib/review";
 import { CodeShell } from "./shell";
 import { MuteToggle } from "./mute-toggle";
-import { AcceptVisual, PreviewEnvironmentView } from "./preview-environment";
+import { AcceptVisual, PreviewEnvironmentView, TeardownFailed } from "./preview-environment";
 import { ChangeAgent } from "./change-agent";
 import { StoreInRoll } from "./store-in-roll";
 import { RotateLeaked } from "./rotate-leaked";
@@ -1129,11 +1129,15 @@ function ChecksPart({
   return (
     <Part title="Checks" aside={<ChecksSummary checks={change.checks} />}>
       {rows.length === 0 && missing.length === 0 ? (
-        <p className="text-[12px] text-subtle">
-          {policy === "post_merge"
-            ? "Post-merge: checks run on main after landing."
-            : "No checks reported yet. roll.toml checks run automatically; external CI posts commit statuses."}
-        </p>
+        <>
+          <p className="text-[12px] text-subtle">
+            {policy === "post_merge"
+              ? "Post-merge: checks run on main after landing."
+              : "No checks reported yet. roll.toml checks run automatically; external CI posts commit statuses."}
+          </p>
+          {/* What roll can say without one: its risk, its preview against main's, a second look. */}
+          <ChangeChecks change={change} rows={rows} writer={writer} onChanged={onChanged} />
+        </>
       ) : (
         <div className="-my-1">
           <ChangeChecks change={change} rows={rows} required={required} gated={gated} writer={writer} onChanged={onChanged} />
@@ -1231,6 +1235,7 @@ function PreviewPart({ change, busy, run, writer }: { change: Change; busy: stri
         </div>
       ) : (
         <div className="space-y-3">
+          {change.preview_teardown && <TeardownFailed said={change.preview_teardown} />}
           <p className="text-[12px] text-subtle">
             A preview runs this pull request from <span className="font-mono">roll.toml</span> with its own branch of the
             repo&apos;s Postgres and Redis, and goes to sleep when nobody uses it.

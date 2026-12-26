@@ -220,6 +220,7 @@ impl Access {
             return Err(Error::BadRequest("name: 1 to 100 characters".into()));
         }
         crate::store::check_rules(&rules)?;
+        crate::never_match::check(&rules, &Scope::default())?;
         if !metadata.is_empty() && jwk.is_some() {
             return Err(Error::BadRequest("an app named by its client metadata documents signs with their keys: leave public_jwk out".into()));
         }
@@ -278,6 +279,9 @@ impl Access {
         self.store.db.write(|c| {
             let mut e = read_enterprise(c)?;
             let app = e.apps.iter_mut().find(|a| a.client_id == client_id).ok_or_else(|| Error::NotFound(format!("no app {client_id}")))?;
+            if let Some(r) = &rules {
+                crate::never_match::check(r, &app.rules)?;
+            }
             if let Some(n) = name {
                 app.name = n.to_string();
             }
@@ -737,7 +741,7 @@ fn connect(a: &Access, app: &App, secret: Option<&str>, idp: &Idp, user: &str, r
     let found = match newest(MADE_HERE)? {
         Some(g) if g.revoked_at.is_some() => return Err(revoked()),
         // Or one that no longer meets the policy with the app's rules now (made before a cap).
-        Some(g) if !g.live(now) || a.policy_now().idle(&g, now) || a.meets_policy(&app.rules, g.expires_at, g.rate_per_minute).is_err() => {
+        Some(g) if !g.live(now) || a.policy_now()?.idle(&g, now) || a.past_policy(&app.rules, g.expires_at, g.rate_per_minute)? => {
             a.store.revoke(&g.id)?;
             None
         }
@@ -765,11 +769,12 @@ fn connect(a: &Access, app: &App, secret: Option<&str>, idp: &Idp, user: &str, r
     let host = url::Url::parse(&idp.issuer).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
     // Nobody asks for a lifetime here: the policy's longest for these rules, or a day when it
     // requires an end and names no length (the next sign-in after makes it again). None: none.
-    let expires_at = a.lifetime_days(&app.rules).map(|d| i64::from(d) * 86_400_000).or_else(|| a.policy().require_expiry.then_some(86_400_000)).map(|ms| now + ms);
+    let day = a.policy()?.require_expiry.then_some(86_400_000);
+    let expires_at = a.lifetime_days(&app.rules)?.map(|d| i64::from(d) * 86_400_000).or(day).map(|ms| now + ms);
     // And the policy's rate cap, set.
-    let rate_per_minute = a.within_rate(None);
+    let rate_per_minute = a.within_rate(None)?;
     a.meets_policy(&app.rules, expires_at, rate_per_minute).map_err(|e| Error::OAuth("access_denied", e.to_string()))?;
-    let new = NewGrant { name: format!("{} (via {})", app.name, idp.name.clone().unwrap_or(host)).chars().take(100).collect(), rules: app.rules.clone(), expires_at, rate_per_minute, pending: a.policy_now().needs_approval(&app.rules, false), ..Default::default() };
+    let new = NewGrant { name: format!("{} (via {})", app.name, idp.name.clone().unwrap_or(host)).chars().take(100).collect(), rules: app.rules.clone(), expires_at, rate_per_minute, pending: a.policy_now()?.needs_approval(&app.rules, false), ..Default::default() };
     let (grant, access) = a.store.create(&new, GrantKind::Oauth, &format!("enterprise:{}", idp.issuer), Some(&app.client_id), Some(user))?;
     if grant.pending {
         return Err(waits());
@@ -985,6 +990,7 @@ impl Access {
             return Err(Error::BadRequest(format!("{d} is a mail service anyone can sign up at: name your company's own domains")));
         }
         crate::store::check_rules(&rules)?;
+        crate::never_match::check(&rules, &Scope::default())?;
         let code = new_secret("rle_");
         let setup = EmaSetup { code: hash(&code), token: None, client_id: client_id.into(), redirect_uri: redirect_uri.into(), challenge: challenge.into(), domains, rules, by: by.into(), expires_at: code_sql::now_ms() + EMA_CODE_MS };
         self.store.db.write(|c| {
@@ -1128,7 +1134,7 @@ pub(crate) async fn ema_consent(a: &Arc<Access>, ext: &axum::http::Extensions, c
     // roll's policy may list the clients that connect: Claude is one of them, or not this either
     // (checked here, as express setup's code never makes a stored client the token endpoint reads).
     let claude = crate::store::Client { id: CLAUDE_CLIENT.into(), name: "Claude".into(), uri: Some("https://claude.ai".into()), redirect_uris: vec![CLAUDE_CALLBACK.into()], created_at: 0, last_used_at: None, facts: None };
-    if !a.policy_now().allows_client(&claude) {
+    if !a.policy_now()?.allows_client(&claude) {
         return Err(Error::Forbidden(crate::evaluate::CLIENT_NOT_ALLOWED.into()));
     }
     let (a2, cid, uri, ch, rules, by) = (a.clone(), c.client_id.clone(), c.redirect_uri.clone(), c.code_challenge.clone(), c.allowed.rules.clone(), crate::api::actor(ext));

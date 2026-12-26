@@ -45,9 +45,12 @@ pub mod person_only;
 pub mod roles;
 pub mod scope;
 pub mod sensitive;
+pub mod fixed;
 pub mod stay;
+pub mod tasks;
 pub mod totp;
 
+pub use fixed::{Fixed, FixedBy};
 pub use audit::{Actor, Audit, AuditLog, AuditRow, AuditTo, EnvelopeRow, EventOutcome, McpConnection, ProductEvent};
 use axum::extract::{MatchedPath, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
@@ -249,6 +252,66 @@ pub struct IndexScope(pub Option<Vec<String>>);
 impl IndexScope {
     pub fn on(extensions: &axum::http::Extensions) -> Option<&IndexScope> {
         extensions.get::<IndexScope>()
+    }
+}
+
+/// In a request whose product finds out more of what it's about than the request says (roll secrets:
+/// a backup's environments, a folder's delete, a value's reference): what roll's guardrails say of a
+/// part of it, asked as the product comes to it. The gate refused already what the request itself
+/// says. Present for an admin's session too, which carries no [`Grant`]. It only takes away.
+#[derive(Clone)]
+pub struct Guarded {
+    rails: std::sync::Arc<dyn Guardrails>,
+    /// Some guardrail about the product names some secret keys alone: each key is asked of.
+    pub limits_keys: bool,
+}
+
+/// The policy's guardrails, as the gate hands them to a product ([`Guarded`]).
+pub trait Guardrails: Send + Sync {
+    /// Which entries (by their index in `never`) keep `action` on `r` from the request.
+    fn about(&self, r: &scope::Resource, action: scope::Action) -> Vec<usize>;
+    /// Entry `index`'s refusal.
+    fn says(&self, index: usize) -> Kept;
+    /// Environment `env` of resource `id` as the entries name it (every preview's is `preview`).
+    /// `None`: that couldn't be read.
+    fn named(&self, id: &str, env: &str) -> Option<String>;
+    /// Looks up now what the entries ask about resource `id`, for a product that is first asked
+    /// inside a read or a write of its own.
+    fn know(&self, id: &str);
+    /// The product answers without what entry `index` keeps: the gate says so on the answer.
+    fn leave_out(&self, index: usize);
+    /// The entries that took something out, in words (`None`: none did).
+    fn left_out(&self) -> Option<String>;
+}
+
+/// Why a guardrail keeps something from a request: the refusal's words, and the `guardrail` its
+/// answer carries.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Kept {
+    pub error: String,
+    pub guardrail: serde_json::Value,
+}
+
+impl Guarded {
+    pub fn new(limits_keys: bool, rails: impl Guardrails + 'static) -> Guarded {
+        Guarded { rails: std::sync::Arc::new(rails), limits_keys }
+    }
+
+    pub fn on(extensions: &axum::http::Extensions) -> Option<&Guarded> {
+        extensions.get::<Guarded>()
+    }
+}
+
+impl std::ops::Deref for Guarded {
+    type Target = dyn Guardrails;
+    fn deref(&self) -> &Self::Target {
+        &*self.rails
+    }
+}
+
+impl std::fmt::Debug for Guarded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Guarded").field("limits_keys", &self.limits_keys).finish_non_exhaustive()
     }
 }
 
@@ -515,6 +578,11 @@ pub trait Grants: Send + Sync + 'static {
     fn owner(&self, id: &str) -> Option<Option<String>> {
         let _ = id;
         None
+    }
+    /// As [`Grants::owner`], telling an id nobody has (`Ok(None)`) from a lookup that failed
+    /// (`Err`), as [`Grants::try_grant`] does.
+    fn try_owner(&self, id: &str) -> Result<Option<Option<String>>, String> {
+        Ok(self.owner(id))
     }
     /// The ids of every grant `user` owns, live or not (revoked, expired): what offboarding looks
     /// at for what they made through a token of theirs (roll secrets' `person_offboarded`), never

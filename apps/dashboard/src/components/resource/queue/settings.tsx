@@ -36,7 +36,7 @@ export function Settings() {
           children: (
             <>
               <Mark kept={kept} />
-              <Openers kind="queues" others="its queues, who reads them and how much goes through" />
+              <Openers others="its queues, who reads them and how much goes through" />
               <AppsThatCan />
               <KeysThatCan />
             </>

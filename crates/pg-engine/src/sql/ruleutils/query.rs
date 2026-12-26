@@ -2154,6 +2154,19 @@ impl Deparser<'_, '_> {
         Some(oid)
     }
 
+    /// `relation`, with its column aliases when they differ from the columns' names.
+    fn relation_aliased(&mut self, rv: &pb::RangeVar, refname: &str) -> Option<()> {
+        let colnames = rv.alias.as_ref().map(|a| ast::names(&a.colnames)).unwrap_or_default();
+        let real = if colnames.is_empty() { Vec::new() } else { self.rel_column_names(rv)? };
+        let listed = colnames.iter().zip(&real).any(|(a, r)| a != r);
+        self.relation(rv, refname, listed)?;
+        if listed {
+            let all: Vec<String> = real.iter().enumerate().map(|(i, r)| quote_ident(colnames.get(i).unwrap_or(r))).collect();
+            self.buf.push_str(&format!("({})", all.join(", ")));
+        }
+        Some(())
+    }
+
     /// The live columns' names of the relation `rv` names.
     fn rel_column_names(&self, rv: &pb::RangeVar) -> Option<Vec<String>> {
         let full = if rv.schemaname.is_empty() {
@@ -2194,41 +2207,22 @@ impl Deparser<'_, '_> {
         match n.node.as_ref()? {
             NodeEnum::RangeVar(rv) => {
                 let refname = level.refs.get(*rel)?.clone();
+                let idx = *rel;
                 *rel += 1;
                 if rv.schemaname.is_empty() && self.nested.as_deref()?.is_cte(&rv.relname) {
                     self.buf.push_str(&quote_ident(&rv.relname));
-                    if refname != rv.relname {
+                    let listed = rv.alias.as_ref().is_some_and(|a| !a.colnames.is_empty());
+                    if refname != rv.relname || listed {
                         self.buf.push(' ');
                         self.buf.push_str(&quote_ident(&refname));
                     }
+                    if listed {
+                        let all: Vec<String> = self.rel_columns(idx)?.iter().map(|c| quote_ident(c)).collect();
+                        self.buf.push_str(&format!("({})", all.join(", ")));
+                    }
                     return Some(());
                 }
-                // Column aliases show when they differ from the column names.
-                let colnames = rv
-                    .alias
-                    .as_ref()
-                    .map(|a| ast::names(&a.colnames))
-                    .unwrap_or_default();
-                let list = if colnames.is_empty() {
-                    None
-                } else {
-                    let real = self.rel_column_names(rv)?;
-                    colnames
-                        .iter()
-                        .zip(&real)
-                        .any(|(a, r)| a != r)
-                        .then(|| {
-                            real.iter()
-                                .enumerate()
-                                .map(|(i, r)| quote_ident(colnames.get(i).unwrap_or(r)))
-                                .collect::<Vec<String>>()
-                        })
-                };
-                self.relation(rv, &refname, list.is_some())?;
-                if let Some(all) = list {
-                    self.buf.push_str(&format!("({})", all.join(", ")));
-                }
-                Some(())
+                self.relation_aliased(rv, &refname)
             }
             NodeEnum::RangeSubselect(rs) => {
                 let refname = level.refs.get(*rel)?.clone();
@@ -2574,7 +2568,7 @@ impl Deparser<'_, '_> {
                 else {
                     return None;
                 };
-                self.relation(rv, &refname, false)?;
+                self.relation_aliased(rv, &refname)?;
                 let method = ast::names(&ts.method).pop()?;
                 self.buf
                     .push_str(&format!(" TABLESAMPLE {} (", quote_ident(&method)));

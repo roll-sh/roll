@@ -65,7 +65,7 @@ function Internet({ kept }: { kept: Kept }) {
       name="On the internet"
       hint={
         <>
-          {!all && b.folders === null ? "The rules of its folders can't be read, so nobody gets in from outside until they're replaced below. Keys go on working." : all ? `Whoever runs this roll keeps every bucket private${b.public ? ", so this one is too, though it's set to public" : ""}. A file opens only with a key, or with a link that ends.` : sealed(b) && (b.public || b.policy_public) ? "It's set to public, but that's blocked below, so a file opens only with a key." : b.public ? "Anyone who has a file's address can open it. Nobody can list what's in it." : is === "partly" ? "A file opens with a key or a link that ends, except in the public folders below." : b.policy_public ? "It's private, and its policy below opens files to anyone." : "A file opens only with a key, or with a link that ends."}
+          {!all && b.folders === null ? "The rules of its folders can't be read, so nobody gets in from outside until they're replaced below. Keys go on working." : all ? `roll's own team keeps every bucket private${b.public ? ", so this one is too, though it's set to public" : ""}. A file opens only with a key, or with a link that ends.` : sealed(b) && (b.public || b.policy_public) ? "It's set to public, but that's blocked below, so a file opens only with a key." : b.public ? "Anyone who has a file's address can open it. Nobody can list what's in it." : is === "partly" ? "A file opens with a key or a link that ends, except in the public folders below." : b.policy_public ? "It's private, and its policy below opens files to anyone." : "A file opens only with a key, or with a link that ends."}
           {!all && !b.public && blocked && " Making it public is blocked below."}
           {!b.public && closed === b.name && ` ${signedStay(b)}`}
           {is === "private" && still && ` ${still}.`}
@@ -166,7 +166,7 @@ function Folders({ kept }: { kept: Kept }) {
   const once = kepts.length > 1 && kepts.every((k) => k === kepts[0]) ? kepts[0] : undefined;
   if (b.folders === undefined || (!paths.length && !b.private_folders && !edits && !lost)) return null;
   return (
-    <Setting name={b.public ? "Except these folders" : "Folders of their own"} hint={lost ? `They can't be read: a newer server may have written them.${stuck ? ` They can be replaced once ${b.public_access_blocked ? "whoever runs this roll allows public buckets" : "making it public isn't blocked below"}.` : ""}` : paths.length || b.private_folders ? once && `${once}.` : adds === "private" ? "A folder can stay private while the rest is public." : "A folder can be public while the rest is private."}>
+    <Setting name={b.public ? "Except these folders" : "Folders of their own"} hint={lost ? `They can't be read: a newer server may have written them.${stuck ? ` They can be replaced once ${b.public_access_blocked ? "roll's own team allows public buckets" : "making it public isn't blocked below"}.` : ""}` : paths.length || b.private_folders ? once && `${once}.` : adds === "private" ? "A folder can stay private while the rest is public." : "A folder can be public while the rest is private."}>
       {(paths.length > 0 || !!b.private_folders) && (
         <Lines>
           {(all ? paths : paths.slice(0, FEW)).map((path) => {
@@ -362,7 +362,7 @@ function Block({ kept }: { kept: Kept }) {
   if (b.public_access_blocked)
     return (
       <Folded title="Block public access" says="All of it">
-        <p className="bs-says">Blocked for every bucket by whoever runs this roll, so there&apos;s nothing to set here.</p>
+        <p className="bs-says">Blocked for every bucket by roll&apos;s own team, so there&apos;s nothing to set here.</p>
       </Folded>
     );
   return (

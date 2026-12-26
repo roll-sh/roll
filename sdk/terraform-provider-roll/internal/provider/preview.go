@@ -92,6 +92,7 @@ var previewRules = []previewRule{
 	{"warm", kBool, "Wake the change's services as soon as a new head is deployed.", nil},
 	{"crons", kBool, "roll apps' crons and scheduled commands run on their schedule in previews.", nil},
 	{"rehearse_when_queued", kBool, "When a change is queued to land, its release rehearsed on today's data.", nil},
+	{"replay_auto", kBool, "A risky trusted change's preview is asked the requests it and main's served lately, once at each head, and their answers compared (on by default).", nil},
 	{"replay_writes", kBool, "Trusted previews' writes kept with their bodies (sealed) so they can be replayed.", nil},
 	{"masking", kMapMap, "Masks, by resource (\"postgres:<ref>\", \"nosql:<ref>\", \"search:<ref>\") → {\"schema.table.column\": rule}: what a preview's copy of the data reads instead of the parent's values (docs/previews.md, \"Masked columns\").", nil},
 }

@@ -144,7 +144,7 @@ impl code_control::Platform for BotPlatform {
 
     fn pending(&self, grant: &str) -> Vec<Value> {
         let grants = [grant.to_string()];
-        self.access.store.approvals(Some("pending"), Some(&grants), 50).unwrap_or_default().iter().filter_map(|a| serde_json::to_value(a).ok()).collect()
+        self.access.store.approvals(Some("pending"), Some(&grants), 50).unwrap_or_default().iter().filter_map(for_card).collect()
     }
 
     fn set_standing(&self, grant: &str, standing: &Value) -> Result<(), String> {
@@ -214,19 +214,28 @@ impl roll_mcp::gateway::TurnBots for GatewayBots {
     }
 }
 
+/// An approval as roll code makes a bot's card of it, when it's asked and when a turn's end finds one
+/// without its card: as it leaves roll (a body field that can hold a value only as its length),
+/// whether that shows less than the request does, why a guard asks, and what the card names (the thing
+/// it makes, its project and environment, never a value).
+pub(crate) fn for_card(approval: &roll_access::store::Approval) -> Option<Value> {
+    let outward = roll_access::outward(approval.clone());
+    let named = roll_access::turns::named(&outward);
+    let (partial, because) = (roll_access::partial(&outward), roll_access::because(&outward));
+    let mut v = serde_json::to_value(outward).ok()?;
+    v["partial"] = partial.into();
+    v["because"] = serde_json::json!(because);
+    v["named"] = serde_json::to_value(named).unwrap_or_default();
+    Some(v)
+}
+
 /// roll-access's grant events, told to roll code (it ignores what isn't a bot's turn's grant).
 pub struct BotGrantEvents(pub Weak<code_control::Code>);
 
 impl roll_access::turns::GrantEvents for BotGrantEvents {
     fn asked(&self, approval: &roll_access::store::Approval) {
         let Some(code) = self.0.upgrade() else { return };
-        // As it leaves roll (a card in a chat, as a chat approval's): a body field that can hold a
-        // value only as its length.
-        let outward = roll_access::outward(approval.clone());
-        let named = roll_access::turns::named(&outward);
-        let Ok(mut v) = serde_json::to_value(outward) else { return };
-        // What the card names: the thing it makes, its project and environment, never a value.
-        v["named"] = serde_json::to_value(named).unwrap_or_default();
+        let Some(v) = for_card(approval) else { return };
         tokio::task::spawn_blocking(move || code.platform_asked(&v));
     }
 

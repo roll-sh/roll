@@ -86,11 +86,11 @@ export function useAllFigures(desk: Desk) {
           if (!all) return routes.error ? quiet("Not read") : undefined;
           if (!all.length) return quiet("No requests");
           const bad = all.filter((r) => failing([r], pct)).length;
-          return bad ? { text: bad === 1 ? "1 fails" : `${bad} fail`, bad: true } : { text: time(sortRoutes(all, "slow")[0].p95_ms) };
+          return bad ? { text: `${bad} failing`, bad: true } : { text: time(sortRoutes(all, "slow")[0].p95_ms) };
         }
         case "instances": {
           const odd = up > 1 && oddOne(routes.value?.instances ?? []);
-          if (odd) return { text: odd.fails ? "1 fails" : "1 is slow", bad: odd.fails };
+          if (odd) return { text: odd.fails ? "1 failing" : "1 is slow", bad: odd.fails };
           return up ? { text: String(up) } : quiet(env?.paused ? "Paused" : goingOn(env?.volume_work) === "restore" ? "Restoring" : env?.state === "crashed" ? "Down" : "Asleep");
         }
         case "visitors":

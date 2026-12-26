@@ -798,7 +798,9 @@ impl Session {
             Some(t) => {
                 let t = t.borrow();
                 let xmin = if t.isolation.txn_snapshot() { t.snapshot_xmin() } else { None };
-                (t.xid_if_assigned(), xmin)
+                // (AbortTransaction ended it: ProcArrayEndTransaction.)
+                let ended = self.status == TxnStatus::Failed && self.top_aborted;
+                (t.xid_if_assigned().filter(|_| !ended), xmin.filter(|_| !ended))
             }
             None => (None, None),
         }
@@ -1425,7 +1427,8 @@ impl Session {
             search_path,
         );
         let entered = current::enter(&ctx);
-        let r = f(&ctx);
+        // (What may fail by a comparison said so itself: a DROP goes on, as PostgreSQL's asks for none.)
+        let r = crate::catalog::partition::apart(|| f(&ctx));
         drop(entered);
         ctx.take_input_notices();
         self.notices.extend(ctx.notices.borrow_mut().drain(..));
@@ -4443,6 +4446,9 @@ impl Session {
                     crate::session::state::DbOptions::default(),
                     db_opts.values()?,
                 );
+                let Some(owner_oid) = cat.role_by_name(&owner).map(|r| r.oid) else {
+                    return Err(Error::new(code::UNDEFINED_OBJECT, format!("role \"{owner}\" does not exist")));
+                };
                 if !cat
                     .roles
                     .get(&me)
@@ -4452,6 +4458,9 @@ impl Session {
                         code::INSUFFICIENT_PRIVILEGE,
                         "permission denied to create database",
                     ));
+                }
+                if !cat.can_set_role(me, owner_oid) {
+                    return Err(Error::new(code::INSUFFICIENT_PRIVILEGE, format!("must be able to SET ROLE \"{owner}\"")));
                 }
                 // The template's locale is the default (createdb's get_db_info).
                 let tname = template.as_deref().unwrap_or("template1");
@@ -4486,6 +4495,17 @@ impl Session {
                 opts.check_strategy()?;
                 let superuser = cat.roles.get(&me).is_some_and(|r| r.superuser);
                 let locale = self.createdb_locale(&opts, tname, &src, superuser)?;
+                // The owner is locked until the database is there (shdepLockAndCheckObject).
+                let mut txn = self.state.db.begin(Isolation::ReadCommitted, false, self.cancel.clone());
+                txn.lock_peer = Some(self.state.lock_owner);
+                txn.lock_timeout = Some(self.state.settings.borrow().lock_timeout()).filter(|t| *t > 0).map(|t| std::time::Duration::from_millis(t as u64));
+                if let Some(oid) = Some(owner_oid).filter(|o| *o >= crate::catalog::FIRST_USER_OID) {
+                    let key = crate::txn::locks::object_key(0, crate::session::ddl::ROLE_CLASS, oid, 0);
+                    cluster.lock_shared(&mut txn, &key, crate::txn::locks::LockMode::AccessShare)?;
+                    if !self.state.db.catalog().roles.contains_key(&oid) {
+                        return Err(Error::new(code::UNDEFINED_OBJECT, format!("role {oid} was concurrently dropped")));
+                    }
+                }
                 cluster.create_database(
                     &c.dbname,
                     &owner,

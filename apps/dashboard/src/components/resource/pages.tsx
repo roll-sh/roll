@@ -21,7 +21,7 @@ import { useCovers, usePanel } from "./coming";
 import { OpenCard, type User } from "./open";
 import { losesOnce } from "./once";
 import { Opened } from "./opening";
-import { canOf, loadPage, opensIn, opensPage, pageOf, type Action, type PageCard } from "./page";
+import { canOf, comes, loadPage, opensIn, opensPage, pageOf, type Action, type PageCard } from "./page";
 import { Closed, Gone, Off } from "./states";
 import { ADD, labelOf } from "./top-row";
 import { onDemand } from "../on-demand";
@@ -169,11 +169,11 @@ export function ResourcePages({ address, project, cards, services, remove, add }
     return by;
   }, [said]);
 
-  const [shown, setShown] = useState({ id: "", closing: false, still: false });
+  const [shown, setShown] = useState({ id: "", closing: false, still: false, anew: false });
   // Came with the address, so there was no card to grow out of.
   const came = useRef(!!asked);
   if (open ? shown.id !== open || shown.closing : shown.id && !shown.closing) {
-    setShown(open ? { id: open, closing: false, still: came.current } : { ...shown, closing: true, still: false });
+    setShown(open ? { id: open, closing: false, still: came.current, anew: shown.closing ? shown.id !== open : !shown.id } : { ...shown, closing: true, still: false });
     came.current = false;
   }
   const close = useCallback(() => address.close(), [address]);
@@ -189,8 +189,9 @@ export function ResourcePages({ address, project, cards, services, remove, add }
   drawnNow.current = drawn;
   const [near, setNear] = useState("");
   const draw = useCallback(async (card: PageCard, ask: "" | "near" | "first" = "near") => {
-    const { before } = await loadPage(card.kind);
-    if (before && ask && !(card.state in instead)) ask === "first" ? askFirst(() => before(card.ref)) : before(card.ref);
+    const there = !(card.state in instead);
+    const { before } = await (there && !ask ? comes(card.kind, card.ref) : loadPage(card.kind));
+    if (before && ask && there) ask === "first" ? askFirst(() => before(card.ref)) : before(card.ref);
     startTransition(() => setDrawn((all) => (all.includes(card.key) ? all : [...all, card.key])));
   }, []);
   useEffect(() => {
@@ -205,7 +206,7 @@ export function ResourcePages({ address, project, cards, services, remove, add }
   const done = useCallback(() => {
     setShown((s) => {
       address.rest(s.id);
-      return { id: "", closing: false, still: false };
+      return { id: "", closing: false, still: false, anew: false };
     });
   }, [address]);
   // Its card went away while it closed, and with it the page that would have said so.
@@ -229,7 +230,11 @@ export function ResourcePages({ address, project, cards, services, remove, add }
   }, [shown.id, shown.closing]);
   // A page that came with the address stands before the canvas does.
   const [canvas, setCanvas] = useState<HTMLElement | null>(null);
-  useLayoutEffect(() => setCanvas(canvasOf()));
+  useLayoutEffect(() => {
+    const now = canvasOf();
+    // Set again as it is, it can draw the page anew without an end.
+    if (now !== canvas) setCanvas(now);
+  });
   useLayoutEffect(() => {
     if (!canvas || !shown.id || shown.closing) return;
     canvas.dataset.covered = "";
@@ -341,7 +346,7 @@ export function ResourcePages({ address, project, cards, services, remove, add }
             const there = drawn.includes(id) || (up && shown.still && !!pageOf(card.kind));
             return (
               <Activity key={id} mode={up || id === near ? "visible" : "hidden"}>
-                <Opened id={id} up={up} closing={up && shown.closing} still={up && (shown.still || reduce)} drawn={there} done={done}>
+                <Opened id={id} up={up} closing={up && shown.closing} still={up && (shown.still || reduce)} anew={up && shown.anew} drawn={there} done={done}>
                   <Sheet card={card} search={address.of(id)} address={address} project={project} said={may} usedBy={users.get(id) ?? nobody} drawn={there} up={up && !shown.closing} close={close} remove={remove} add={add} />
                 </Opened>
               </Activity>

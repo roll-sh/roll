@@ -1,0 +1,446 @@
+> create role a369_own
+-- CREATE ROLE
+
+> create role a369_rd
+-- CREATE ROLE
+
+> create schema a369_o authorization a369_own
+-- CREATE SCHEMA
+
+> create schema a369_r authorization a369_rd
+-- CREATE SCHEMA
+
+> grant usage on schema a369_r to public
+-- GRANT
+
+> grant usage on schema a369_o to a369_rd
+-- GRANT
+
+> set session authorization a369_rd
+-- SET
+
+> set search_path = a369_r
+-- SET
+
+> create function say(int) returns text language plpgsql immutable as $$ begin raise notice 'not the owner''s, run as %', current_user; return 'x'; end $$
+-- CREATE FUNCTION
+
+> create function pg_temp.say(int) returns text language plpgsql immutable as $$ begin raise notice 'a temporary one, run as %', current_user; return 'x'; end $$
+-- CREATE FUNCTION
+
+> set session authorization a369_own
+-- SET
+
+> set search_path = a369_o
+-- SET
+
+> create function say(int) returns text language plpgsql immutable as $$ begin return 'c' || $1; end $$
+-- CREATE FUNCTION
+
+> create function tag(int) returns text language sql immutable as 'select a369_o.say($1)'
+-- CREATE FUNCTION
+
+> create function tags(int) returns text[] language sql immutable as 'select array[a369_o.say($1)]'
+-- CREATE FUNCTION
+
+> create function span(int) returns int4range language sql immutable as 'select int4range($1, $1 + 1)'
+-- CREATE FUNCTION
+
+> create table item(a int, l int[])
+-- CREATE TABLE
+
+> insert into item select g, array[g] from generate_series(1, 3) g
+-- INSERT 0 3
+
+> create index item_b on item (tag(a))
+-- CREATE INDEX
+
+> create index item_h on item using hash (tag(a))
+-- CREATE INDEX
+
+> create index item_g on item using gin (tags(a))
+-- CREATE INDEX
+
+> create index item_p on item (a) where tag(a) <> 'c2'
+-- CREATE INDEX
+
+> create statistics item_s on (tag(a)), a from item
+-- CREATE STATISTICS
+
+> create materialized view mv as select a, tag(a) t from item
+-- SELECT 3
+
+> create unique index mv_a on mv (a)
+-- CREATE INDEX
+
+> create table ex(a int, exclude using gist (span(a) with &&))
+-- CREATE TABLE
+
+> insert into ex values (1), (2)
+-- INSERT 0 2
+
+> grant maintain on item, mv, ex to a369_rd
+-- GRANT
+
+> grant select on item, mv, ex to a369_rd
+-- GRANT
+
+> set session authorization a369_rd
+-- SET
+
+> set search_path = a369_r
+-- SET
+
+> analyze a369_o.item
+-- ANALYZE
+
+> vacuum full a369_o.item
+-- VACUUM
+
+> cluster a369_o.item using item_b
+-- CLUSTER
+
+> refresh materialized view a369_o.mv
+-- REFRESH MATERIALIZED VIEW
+
+> refresh materialized view concurrently a369_o.mv
+-- REFRESH MATERIALIZED VIEW
+
+> reindex table a369_o.item
+-- REINDEX
+
+> reindex table concurrently a369_o.item
+-- REINDEX
+
+> vacuum analyze a369_o.item
+-- VACUUM
+
+> analyze a369_o.ex
+-- ANALYZE
+
+> vacuum full a369_o.ex
+-- VACUUM
+
+> set session authorization a369_own
+-- SET
+
+> set search_path = a369_o
+-- SET
+
+> create or replace function tag(int) returns text language sql immutable as 'select say($1)'
+-- CREATE FUNCTION
+
+> create or replace function tags(int) returns text[] language sql immutable as 'select array[say($1)]'
+-- CREATE FUNCTION
+
+> create or replace function span(int) returns int4range language sql immutable as 'select int4range(length(say($1)), 9)'
+-- CREATE FUNCTION
+
+> alter index item_b set (fillfactor = 80)
+-- ALTER INDEX
+
+> alter index item_h set (fillfactor = 80)
+-- ALTER INDEX
+
+> alter index item_g set (fastupdate = on)
+-- ALTER INDEX
+
+> alter index item_p set (fillfactor = 80)
+-- ALTER INDEX
+
+> set session authorization a369_rd
+-- SET
+
+> set search_path = a369_r
+-- SET
+
+> analyze a369_o.item
+ERROR 42883: function say(integer) does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY: select say($1) (at 8)
+CONTEXT: SQL function "tag" during inlining
+
+> reindex index a369_o.item_b
+ERROR 42883: function say(integer) does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY: select say($1) (at 8)
+CONTEXT: SQL function "tag" during inlining
+
+> reindex index a369_o.item_h
+ERROR 42883: function say(integer) does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY: select say($1) (at 8)
+CONTEXT: SQL function "tag" during inlining
+
+> reindex index a369_o.item_g
+ERROR 42883: function say(integer) does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY: select array[say($1)] (at 14)
+CONTEXT: SQL function "tags" during inlining
+
+> reindex index a369_o.item_p
+ERROR 42883: function say(integer) does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY: select say($1) (at 8)
+CONTEXT: SQL function "tag" during inlining
+
+> vacuum full a369_o.item
+ERROR 42883: function say(integer) does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY: select say($1) (at 8)
+CONTEXT: SQL function "tag" during inlining
+
+> cluster a369_o.item using item_b
+ERROR 42883: function say(integer) does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY: select say($1) (at 8)
+CONTEXT: SQL function "tag" during inlining
+
+> reindex index concurrently a369_o.item_b
+ERROR 42883: function say(integer) does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY: select say($1) (at 8)
+CONTEXT: SQL function "tag" during inlining
+
+> reindex table a369_o.item
+ERROR 42883: function say(integer) does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY: select say($1) (at 8)
+CONTEXT: SQL function "tag" during inlining
+
+> vacuum full a369_o.ex
+ERROR 42883: function say(integer) does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY: select int4range(length(say($1)), 9) (at 25)
+CONTEXT: SQL function "span" during inlining
+
+> refresh materialized view a369_o.mv
+ERROR 42883: function say(integer) does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY: select say($1) (at 8)
+CONTEXT: SQL function "tag" during inlining
+
+> refresh materialized view concurrently a369_o.mv
+ERROR 42883: function say(integer) does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY: select say($1) (at 8)
+CONTEXT: SQL function "tag" during inlining
+
+> reset session authorization
+-- RESET
+
+> set search_path = a369_r, public
+-- SET
+
+> analyze a369_o.item
+ERROR 42883: function say(integer) does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY: select say($1) (at 8)
+CONTEXT: SQL function "tag" during inlining
+
+> vacuum full a369_o.item
+ERROR 42883: function say(integer) does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY: select say($1) (at 8)
+CONTEXT: SQL function "tag" during inlining
+
+> refresh materialized view a369_o.mv
+ERROR 42883: function say(integer) does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY: select say($1) (at 8)
+CONTEXT: SQL function "tag" during inlining
+
+> create index on a369_o.item (a369_o.tag(a))
+ERROR 42883: function say(integer) does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY: select say($1) (at 8)
+CONTEXT: SQL function "tag" during inlining
+
+> create index on a369_o.item using gin (a369_o.tags(a))
+ERROR 42883: function say(integer) does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY: select array[say($1)] (at 14)
+CONTEXT: SQL function "tags" during inlining
+
+> alter table a369_o.item alter column l type bigint[]
+ERROR 42883: function say(integer) does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY: select say($1) (at 8)
+CONTEXT: SQL function "tag" during inlining
+
+> create materialized view a369_o.mv2 as select a369_o.tag(1)
+ERROR 42883: function say(integer) does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY: select say($1) (at 8)
+CONTEXT: SQL function "tag" statement 1
+
+> alter table a369_o.item add exclude using btree ((a369_o.tag(a)) with =)
+ERROR 42883: function say(integer) does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY: select say($1) (at 8)
+CONTEXT: SQL function "tag" during inlining
+
+> set session authorization a369_own
+-- SET
+
+> alter function a369_o.say(int) rename to say2
+-- ALTER FUNCTION
+
+> create or replace function a369_o.tag(int) returns text language sql immutable set search_path = a369_o as 'select say2($1)'
+-- CREATE FUNCTION
+
+> create or replace function a369_o.tags(int) returns text[] language sql immutable set search_path = a369_o as 'select array[say2($1)]'
+-- CREATE FUNCTION
+
+> set session authorization a369_rd
+-- SET
+
+> set search_path = a369_r
+-- SET
+
+> reindex table a369_o.item
+-- REINDEX
+
+> analyze a369_o.item
+-- ANALYZE
+
+> refresh materialized view a369_o.mv
+-- REFRESH MATERIALIZED VIEW
+
+> select * from a369_o.mv order by a
+a:int4 | t:text
+1 | c1
+2 | c2
+3 | c3
+-- SELECT 3
+
+> select a from a369_o.item where a369_o.tag(a) = 'c2'
+a:int4
+2
+-- SELECT 1
+
+> reset session authorization
+-- RESET
+
+> create function a369_o.who(int) returns text language plpgsql immutable as $$ begin raise notice 'an index value as %', current_user; return 'v' || $1; end $$
+-- CREATE FUNCTION
+
+> grant execute on function a369_o.who(int) to public
+-- GRANT
+
+> alter function a369_o.who(int) owner to a369_own
+-- ALTER FUNCTION
+
+> create table a369_o.rw(a int)
+-- CREATE TABLE
+
+> alter table a369_o.rw owner to a369_own
+-- ALTER TABLE
+
+> insert into a369_o.rw values (1)
+-- INSERT 0 1
+
+> create index on a369_o.rw (a369_o.who(a))
+NOTICE 00000: an index value as a369_own
+CONTEXT: PL/pgSQL function a369_o.who(integer) line 1 at RAISE
+-- CREATE INDEX
+
+> create function a369_o.conv(int) returns int language plpgsql as $$ begin raise notice 'a new value as %', current_user = 'a369_own'; return $1; end $$
+-- CREATE FUNCTION
+
+> alter table a369_o.rw alter column a type int using a369_o.conv(a)
+NOTICE 00000: a new value as f
+CONTEXT: PL/pgSQL function a369_o.conv(integer) line 1 at RAISE
+NOTICE 00000: an index value as a369_own
+CONTEXT: PL/pgSQL function a369_o.who(integer) line 1 at RAISE
+-- ALTER TABLE
+
+> set search_path = a369_o, public
+-- SET
+
+> create function width(int) returns int4range language plpgsql immutable as $$ begin return int4range($1, $1 + 1); end $$
+-- CREATE FUNCTION
+
+> create function dbl(int) returns int language sql immutable as 'select $1 * 2'
+-- CREATE FUNCTION
+
+> grant execute on all functions in schema a369_o to public
+-- GRANT
+
+> create table rw2(a int, b int)
+-- CREATE TABLE
+
+> insert into rw2 values (1, 1), (2, 2)
+-- INSERT 0 2
+
+> alter table rw2 owner to a369_own
+-- ALTER TABLE
+
+> alter table rw2 add exclude using gist (width(a) with &&), alter column b type bigint using b + 1
+-- ALTER TABLE
+
+> create unique index rw2_u on rw2 (dbl(a))
+-- CREATE INDEX
+
+> alter table rw2 add column c serial, alter column a type int using a + 10
+-- ALTER TABLE
+
+> select * from rw2 order by a
+a:int4 | b:int8 | c:int4
+11 | 2 | 1
+12 | 3 | 2
+-- SELECT 2
+
+> insert into rw2 values (11, 1, 1)
+ERROR 23P01: conflicting key value violates exclusion constraint "rw2_width_excl"
+DETAIL: Key (width(a))=([11,12)) conflicts with existing key (width(a))=([11,12)).
+OBJECTS: schema=a369_o table=rw2 constraint=rw2_width_excl
+
+> insert into rw2 values (21, 1, 1)
+-- INSERT 0 1
+
+> create table rw3(a int, b int, exclude using gist (width(a) with &&) where (dbl(a) > 2))
+-- CREATE TABLE
+
+> insert into rw3 values (1, 1), (1, 1), (2, 2)
+-- INSERT 0 3
+
+> alter table rw3 alter column b type text
+-- ALTER TABLE
+
+> insert into rw3 values (1, 1)
+-- INSERT 0 1
+
+> insert into rw3 values (2, 2)
+ERROR 23P01: conflicting key value violates exclusion constraint "rw3_width_excl"
+DETAIL: Key (width(a))=([2,3)) conflicts with existing key (width(a))=([2,3)).
+OBJECTS: schema=a369_o table=rw3 constraint=rw3_width_excl
+
+> reset search_path
+-- RESET
+
+> drop schema a369_o, a369_r cascade
+NOTICE 00000: drop cascades to 15 other objects
+DETAIL: drop cascades to function a369_r.say(integer)
+DETAIL: drop cascades to function a369_o.say2(integer)
+DETAIL: drop cascades to function a369_o.tag(integer)
+DETAIL: drop cascades to function a369_o.tags(integer)
+DETAIL: drop cascades to function a369_o.span(integer)
+DETAIL: drop cascades to table a369_o.item
+DETAIL: drop cascades to materialized view a369_o.mv
+DETAIL: drop cascades to table a369_o.ex
+DETAIL: drop cascades to function a369_o.who(integer)
+DETAIL: drop cascades to table a369_o.rw
+DETAIL: drop cascades to function a369_o.conv(integer)
+DETAIL: drop cascades to function a369_o.width(integer)
+DETAIL: drop cascades to function a369_o.dbl(integer)
+DETAIL: drop cascades to table a369_o.rw2
+DETAIL: drop cascades to table a369_o.rw3
+-- DROP SCHEMA
+
+> drop function pg_temp.say(int)
+-- DROP FUNCTION
+
+> drop role a369_own, a369_rd
+-- DROP ROLE
+

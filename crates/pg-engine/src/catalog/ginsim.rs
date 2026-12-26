@@ -566,6 +566,13 @@ impl GinIndex {
         self.pending.push((keys, tid));
     }
 
+    /// Its keys go, the entry tree's and the pending list's: what stays says its pages and
+    /// statistics, and takes further rows on the pending list.
+    pub fn forget_entries(&mut self) {
+        (self.nodes, self.root) = (Vec::new(), 0);
+        self.pending = Vec::new();
+    }
+
     /// ginInsertCleanup (as VACUUM runs it): the pending rows' entries go into the tree, a
     /// key at a time in order; the pending pages are freed for reuse.
     pub fn cleanup(&mut self) {

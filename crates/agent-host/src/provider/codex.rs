@@ -85,6 +85,13 @@ fn thread_params(cfg: &SessionConfig) -> Value {
         config.insert("tools.web_search".into(), json!(false));
         config.insert("web_search".into(), json!("disabled"));
     }
+    if cfg.no_memory {
+        // Off by default, but the home's `config.toml` can turn them on: none read, and none made
+        // from this thread.
+        config.insert("features.memories".into(), json!(false));
+        config.insert("memories.use_memories".into(), json!(false));
+        config.insert("memories.generate_memories".into(), json!(false));
+    }
     if cfg.isolated {
         // A bot's checkout is someone else's text (docs/code/bots.md §7.1): the project isn't
         // trusted, so its `.codex/` config doesn't load, and its `AGENTS.md` isn't read (roll

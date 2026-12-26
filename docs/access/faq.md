@@ -28,7 +28,7 @@ sends with `roll token whoami`.
 | --- | --- |
 | the token isn't valid: it was revoked, expired, or never existed | Make a new token, or `roll login` again. `roll token show tok_…` says when it was revoked or expired (an admin who cut you off says why there: [Cutting a person off](../permissions.md#cutting-a-person-off)). |
 | this token is for roll's MCP server (/v1/mcp) only: call the API with a token made for it | A client's OAuth token works on `/v1/mcp` only. Use a scoped token (`roll token create`) for the API. |
-| roll's policy doesn't let this client connect: an admin lists the clients that may (the access page's policy, OAuth clients) | An admin adds the client under **Rules for your team**, "Apps that may connect". |
+| roll's policy doesn't let this client connect: an admin lists the clients that may (Connections, Rules for your team, Apps that may connect) | An admin adds the client under **Rules for your team**, "Apps that may connect". |
 
 An MCP client that gets `invalid_token` signs in again by itself.
 
@@ -172,7 +172,7 @@ grants"](../permissions.md#managing-grants) and ["Caps per person"](../permissio
 
 ### `conflict` (409)
 
-> roll's policy: a person holds at most <n> live tokens and connections, and you have <m>: revoke ones you don't use first (the access page, or roll token revoke <id>)
+> roll's policy: a person holds at most <n> live tokens and connections, and you have <m>: revoke ones you don't use first (on the Connections page, or with roll token revoke <id>)
 
 Your tokens and connections are at the policy's `max_tokens_per_person`. Revoke ones you don't use:
 the checkup names the least recently used (`roll token checkup`). Without that setting, roll's own

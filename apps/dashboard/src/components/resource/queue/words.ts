@@ -235,7 +235,7 @@ export function hostOpens(a: HostAccess, end: (login: string) => string, maker: 
     }),
     also: [
       links > 0 && `${many(links, "login")} that Secrets made for linked apps ${links === 1 ? "goes" : "go"} on opening it.`,
-      more > 0 && `${many(more, "login")} of several hosts ${more === 1 ? "goes" : "go"} on opening it. Only the people who run this roll can end ${more === 1 ? "that one" : "those"}.`,
+      more > 0 && `${many(more, "login")} of several hosts ${more === 1 ? "goes" : "go"} on opening it. Only roll's own team can end ${more === 1 ? "that one" : "those"}.`,
       keys > 0 && `${many(keys, "key")} for the HTTP API of those ${keys === 1 ? "goes" : "go"} on too.`,
       others.length > 0 && `Messages go on from ${listOf(others.map(sends))}.`,
     ].filter((s) => s !== false),

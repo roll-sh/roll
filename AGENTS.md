@@ -38,6 +38,9 @@ Monorepo for roll, serverless infrastructure. Use pnpm for the web side (`apps/*
   has its own colour (`avatar.color`, one of ten `--bot-*` tokens in globals.css, one lightness like
   the languages'): its head's fill and a faint tint behind its sidebar row and panel header, never
   text, a button or a state; only a blocked or failed head has a marker, muted or danger. A
+  resource on a project's canvas has its kind's colour (`--kind-*` in globals.css): its card's ground
+  and edge, and the charts on its page. Its mark (`components/resource/face.tsx`) is roll's in that
+  colour, or the logo of what runs there in the logo's own. A
   repository's pages (`[data-repo-page]` in globals.css) sit on slightly lighter neutral greys and
   colour what means something: folders, links, the activity chart, a landing, a person's portrait.
   They keep to the repository: no bots, drawings or background effects there. Still
@@ -88,6 +91,9 @@ The product should feel alive: dots react to the cursor and the marks "think". E
   4. The mark plays `success`.
 - **Rules for every animation:**
   - Use canvas plus `requestAnimationFrame` for anything with more than a handful of moving parts, and CSS for simple fades (`.rise`).
+  - A canvas draws through `useDrawing` (an engine through `drawing`, a pattern through `tiled`) from
+    `@roll/brand`, never in a bare `useEffect`: a browser can refuse a canvas, and an effect that
+    throws takes the whole page with it.
   - Pause offscreen with IntersectionObserver.
   - Use `useReducedMotion()`. When it is on, render the static final frame, but still reflect state changes.
   - Resolve CSS colours through `resolveColor` (Tailwind v4 emits oklch). Engines cache colours, so call `setOptions` when the theme changes.
@@ -117,6 +123,13 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     SHA-1 only through `roll_crypto::legacy`, naming the use (a test fails on any other; a FIPS
     build refuses the uses that protect something).
   - `crates/pg-proxy` is the Postgres wire proxy. The pooled URL (`<id>-pooler`) is PgBouncer in each compute (roll's image, `deploy/postgres`), which pg-proxy only routes to (`Path::Pooled`); it's roll apps' thread's (docs/postgres/pooled-url.md, "Decided", "Phase 2b"). `crates/pg-control` is the control plane. `rolld` is the daemon and `roll-cli` is the `roll` CLI.
+  - `crates/pg-engine` (with `pg-icu`, `pg-snowball` and `vendor/crossbeam-skiplist`) is a PostgreSQL-compatible
+    engine that no product uses and nothing may depend on yet. It is developed on the branch
+    `docs/postgres-architecture-strategy`. After a change to it here, run `cargo check -p pg-engine --all-targets` (it
+    builds ICU once, about a minute); its tests run on that branch. `crates/pg-engine/tools/sync-main.py` carries
+    changes both ways, so a fix made on main isn't lost. PostgreSQL's source is its model, but some of its files come from
+    elsewhere under licences that don't fit here: look at a file's own notice before porting it, and add it to
+    `THIRD_PARTY_NOTICES.md`.
   - Use one `target/` per checkout. A separate target per agent or test recompiles the
     dependency tree. Wait for Cargo's lock. For iteration use `cargo check -p <crate>`.
     `pnpm dev:test <crate or prefix>` runs just unit tests (e.g. `pg` or `redis-engine`).

@@ -187,6 +187,8 @@ pub struct Actor {
     /// A person's token acts within their session too.
     pub session: Option<Rules>,
     pub ip: Option<String>,
+    /// What the request may not take out of the projects a guardrail names.
+    pub fixed: roll_auth::Fixed,
 }
 
 impl Actor {
@@ -293,7 +295,9 @@ pub struct MemberEvent {
     /// event after its write. An org's (docs/orgs.md) are `org.create`, `org.update`, `org.rename`,
     /// `org.delete`, `org.invite`, `org.invite_revoke`, `org.accept`, `org.decline`, `org.role`,
     /// `org.visibility`, `org.remove`, `org.leave`, and `org.lost` (as `group.lost`: the org and its projects, for a
-    /// person removed, gone or demoted), with the org's id as `project`; and `project.transfer`.
+    /// person removed, gone or demoted, or a project that left the org) and `org.project_left`
+    /// (the project and the namespace it went to), with the org's id as `project`; and
+    /// `project.transfer`.
     pub action: String,
     pub project: String,
     pub actor: String,
@@ -426,8 +430,8 @@ impl Workspace {
             }
             let session = roles::session_scope(&self.memberships_of(user).ok()?);
             Some(match grant {
-                Some(g) => Actor { id: by.into(), user: Some(user.into()), grant: Some(g), session: Some(session), ip: None },
-                None => Actor { id: by.into(), user: Some(user.into()), grant: Some(session), session: None, ip: None },
+                Some(g) => Actor { id: by.into(), user: Some(user.into()), grant: Some(g), session: Some(session), ..Default::default() },
+                None => Actor { id: by.into(), user: Some(user.into()), grant: Some(session), ..Default::default() },
             })
         };
         if by == "operator" {
@@ -860,6 +864,7 @@ impl Workspace {
         let now = self.db.now_ms()?;
         let changed = self.db.write(|c| {
             owner_of(c, actor.scope(), project)?;
+            crate::leaving::held(c, &actor.fixed, crate::Way::Home { project, kind, r#ref })?;
             let current: Option<String> = c.query_row("SELECT project_id FROM homes WHERE kind = ? AND ref = ?", [kind.as_str(), r#ref], |r| r.get(0)).optional()?;
             match current {
                 // Said again by the operator or its owner: a product acts on it again (a hand-over
@@ -1087,27 +1092,47 @@ impl Workspace {
         self.trusted_with(project, namespace, &self.owners_of(project).unwrap_or_default(), kind, r#ref)
     }
 
-    /// [`Workspace::trusted_by_members`] with the project's owners read already.
+    /// [`Workspace::trusted_by_members`] with the project's owners read already. A failed lookup is
+    /// a no.
     fn trusted_with(&self, project: &str, namespace: &str, project_owners: &[String], kind: Kind, r#ref: &str) -> bool {
+        self.trusted_read(project, namespace, project_owners, kind, r#ref).unwrap_or(false)
+    }
+
+    /// Its answer, or an error: a lookup failed and nothing else said yes.
+    fn trusted_read(&self, project: &str, namespace: &str, project_owners: &[String], kind: Kind, r#ref: &str) -> Result<bool> {
         let owners = self.owners.get();
+        let mut unread = None;
         // Its home, unless what's there is still a person's own (a home from before members, or
         // a hand-over not done yet): that grants nothing until it's settled. One owner lookup,
         // only for a resource at home in the project.
-        if roles::decisions::HOMES
-            && HOME_KINDS.contains(&kind)
-            && self.home_of(kind, r#ref).ok().flatten().as_deref() == Some(project)
-            && !owners.is_some_and(|o| o.has_person_owner(kind, r#ref))
-        {
-            return true;
+        if roles::decisions::HOMES && HOME_KINDS.contains(&kind) {
+            let homed = match self.home_of(kind, r#ref) {
+                Ok(home) if home.as_deref() == Some(project) => owners.map_or(Ok(true), |o| o.has_person_owner_read(kind, r#ref).map(|p| !p)),
+                Ok(_) => Ok(false),
+                Err(e) => Err(e),
+            };
+            match homed {
+                Ok(true) => return Ok(true),
+                Ok(false) => {}
+                Err(e) => unread = Some(e),
+            }
         }
-        let Some(owners) = owners else { return false };
-        // An org's project stands for the org's own resources (its repos, docs/orgs.md).
-        if namespace.starts_with(roles::ORG_PREFIX) && owners.trusts(namespace, kind, r#ref) {
-            return true;
+        if let Some(owners) = owners {
+            // An org's project stands for the org's own resources (its repos, docs/orgs.md).
+            let org = namespace.starts_with(roles::ORG_PREFIX).then(|| owners.trusts_read(namespace, kind, r#ref));
+            // The person who made the project as before members (an admin's project is the
+            // operator's, D9); another owner adds only what's their own, never all of an admin
+            // account's reach.
+            let people = project_owners.iter().map(|o| if o == namespace { owners.trusts_read(o, kind, r#ref) } else { owners.owns_read(o, kind, r#ref) });
+            for says in org.into_iter().chain(people) {
+                match says {
+                    Ok(true) => return Ok(true),
+                    Ok(false) => {}
+                    Err(e) => unread = Some(e),
+                }
+            }
         }
-        // The person who made the project as before members (an admin's project is the operator's,
-        // D9); another owner adds only what's their own, never all of an admin account's reach.
-        project_owners.iter().any(|o| if o == namespace { owners.trusts(o, kind, r#ref) } else { owners.owns(o, kind, r#ref) })
+        unread.map_or(Ok(false), Err)
     }
 
     /// What [`Workspace::trusts`] reads of `project` itself (its namespace and owners), read once
@@ -1122,6 +1147,11 @@ impl Workspace {
     /// [`Workspace::trusts`] on a project's [`TrustBasis`].
     pub fn trusts_on(&self, project: &str, basis: &TrustBasis, kind: Kind, r#ref: &str) -> bool {
         basis.namespace.is_empty() || self.trusted_with(project, &basis.namespace, &basis.owners, kind, r#ref)
+    }
+
+    /// [`Workspace::trusts_on`] for [`Workspace::trusts_read`]: a failed lookup is an error.
+    pub fn trusts_on_read(&self, project: &str, basis: &TrustBasis, kind: Kind, r#ref: &str) -> Result<bool> {
+        if basis.namespace.is_empty() { Ok(true) } else { self.trusted_read(project, &basis.namespace, &basis.owners, kind, r#ref) }
     }
 
     /// A product deleted `kind ref`: its home and its places on every canvas go, so nothing made

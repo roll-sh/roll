@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { changePills, fleet, headline, mapBox, nextSteps, tally } from "./home-overview";
+import { changePills, firstOf, fleet, headline, mapBox, nextSteps, tally, urgentFirst } from "./home-overview";
 import type { ResourceKind, WorkspaceProject } from "./workspace-api";
 import { CARD_H, CARD_W, type ResourceState, type ResourceView } from "./workspace-resources";
 
@@ -50,6 +50,15 @@ describe("Home's overview", () => {
     expect([says(0, [], ["Streams"]), says(3, [], ["Streams"])]).toEqual(["Streams couldn't be read", "3 things need you"]);
     expect([says(0, [], ["Streams", "Alerts"]), says(0, [], ["Streams", "Alerts", "Invites"])]).toEqual(["Streams and Alerts couldn't be read", "Streams, Alerts and 1 more couldn't be read"]);
     expect([says(0, [], [], true), says(3, [], [], true)]).toEqual(["Checking…", "Something needs you"]);
+  });
+
+  it("has the three most urgent at the top, and moves none of those that stand there", () => {
+    const all = (["plain", "accent", "plain", "accent", "danger", "plain"] as const).map((tone, key) => ({ tone, key }));
+    expect(firstOf(all).map((part) => part.map((w) => w.key))).toEqual([[0, 1, 2, 3, 4], [5]]);
+    expect(firstOf(all.slice(0, 3))[1]).toEqual([]);
+    // What's broken where they only look comes after what's theirs to do.
+    const looks = [...[1, 2, 3].map((key) => ({ tone: "danger" as const, key, watched: true })), { tone: "plain" as const, key: 4 }, { tone: "accent" as const, key: 5 }].sort(urgentFirst);
+    expect(firstOf(looks).map((part) => part.map((w) => w.key))).toEqual([[5, 4, 1], [2, 3]]);
   });
 
   it("ticks a setup step from what exists", () => {

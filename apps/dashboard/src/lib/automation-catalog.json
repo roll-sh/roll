@@ -1504,6 +1504,23 @@
             "repo_id": "rep_0123456789abcd"
           },
           "title": "release"
+        },
+        {
+          "fields": [
+            "repo",
+            "branch",
+            "changeset"
+          ],
+          "kind": "green",
+          "sample": {
+            "branch": "main",
+            "changeset": "cs_0123456789abcd",
+            "git": "0123456789abcdef0123456789abcdef01234567",
+            "repo": "acme/app",
+            "repo_id": "rep_0123456789abcd",
+            "was": "cs_fedcba98765432"
+          },
+          "title": "green"
         }
       ],
       "source": "code",

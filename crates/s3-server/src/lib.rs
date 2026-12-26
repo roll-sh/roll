@@ -84,6 +84,12 @@ pub fn validate_identity_policy(doc: &str, max: usize) -> Result<String, String>
     serde_json::from_str::<serde_json::Value>(doc).map(|v| v.to_string()).map_err(|e| e.to_string())
 }
 
+/// [`validate_identity_policy`] for one about to be saved: roll must be able to decide all of it, too
+/// (a stored one is read as it is, and a session's is only ever as wide as what roll can decide).
+pub fn check_new_identity_policy(doc: &str, max: usize) -> Result<(), String> {
+    policy::Policy::parse_identity(doc.as_bytes(), max).and_then(|p| p.decidable_identity()).map_err(|e| e.message)
+}
+
 /// Check a bucket policy for `bucket` as PutBucketPolicy does. `Ok`: whether it's public (grants
 /// anonymous access); `Err` says what's wrong (`MalformedPolicy`'s message).
 pub fn validate_bucket_policy(doc: &str, bucket: &str) -> Result<bool, String> {
@@ -91,6 +97,14 @@ pub fn validate_bucket_policy(doc: &str, bucket: &str) -> Result<bool, String> {
         return Err("Policy exceeds the maximum allowed document size.".into());
     }
     policy::Policy::parse(doc.as_bytes(), bucket).map(|p| p.is_public()).map_err(|e| e.message)
+}
+
+/// [`validate_bucket_policy`] for one about to be saved: roll must be able to decide all of it, too
+/// (a stored one is read as it is).
+pub fn check_new_bucket_policy(doc: &str, bucket: &str) -> Result<bool, String> {
+    let public = validate_bucket_policy(doc, bucket)?;
+    policy::Policy::load(doc.as_bytes()).and_then(|p| p.decidable()).map_err(|e| e.message)?;
+    Ok(public)
 }
 
 /// What the policy `doc` of bucket `parent` denies, written for its branch `branch`
@@ -142,6 +156,8 @@ pub struct Config {
     /// Fetch OIDC providers' keys (`AssumeRoleWithWebIdentity`) over plain HTTP too. Tests
     /// only: in production the keys must come over HTTPS.
     pub oidc_allow_http: bool,
+    /// How long the body of an STS or IAM call may take to come.
+    pub call_time: std::time::Duration,
     /// How Object Lambda functions reach this deployment (`inputS3Url`), e.g.
     /// `https://s3.example.com`; `None`: the request's own host.
     pub public_endpoint: Option<String>,
@@ -172,6 +188,7 @@ impl Default for Config {
             access_log_interval: Some(std::time::Duration::from_secs(300)),
             notify: NotifyConfig::default(),
             oidc_allow_http: false,
+            call_time: std::time::Duration::from_secs(30),
             public_endpoint: None,
             torrent_announce: None,
             saml_audiences: Vec::new(),
@@ -201,6 +218,8 @@ pub struct Server {
     pub notifier: Arc<Notifier>,
     /// Verifies web identity tokens (STS `AssumeRoleWithWebIdentity`).
     pub(crate) oidc: sts::oidc::Oidc,
+    /// Room for the bodies of STS and IAM calls.
+    pub(crate) calls: sts::Calls,
     /// Object Lambda `GetObject`s waiting for their `WriteGetObjectResponse`.
     pub(crate) lambda: accesspoint::lambda::Routes,
     /// RenameObject's recent client tokens (idempotent retries).
@@ -238,7 +257,7 @@ impl Server {
         notifier.spawn();
         let oidc = sts::oidc::Oidc::new(Arc::new(HttpFetch::new(cfg.oidc_allow_http)));
         let images = render::Images::new(cfg.image_concurrency);
-        let server = Arc::new(Self { store, cfg, logs: Default::default(), notifier, oidc, lambda: Default::default(), renames: Default::default(), images, cache, cdn });
+        let server = Arc::new(Self { store, cfg, logs: Default::default(), notifier, oidc, calls: Default::default(), lambda: Default::default(), renames: Default::default(), images, cache, cdn });
         if let (Some(every), Ok(rt)) = (server.cfg.notify.inventory_interval, tokio::runtime::Handle::try_current()) {
             let weak = Arc::downgrade(&server);
             rt.spawn(async move {

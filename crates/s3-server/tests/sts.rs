@@ -13,6 +13,7 @@ use s3_store::sts::{OidcProvider, RoleSpec, Trust};
 use serde_json::json;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 struct Env {
     t: TestServer,
@@ -229,6 +230,31 @@ async fn assume_role_with_a_session_policy() {
     assert_eq!(sts_code(client.assume_role().role_arn(&arn).role_session_name("x1").policy_arns(missing).send().await), "InvalidParameterValue");
     // MFA: an account key has no MFA device (see tests/iam.rs for MFA).
     assert_eq!(sts_code(client.assume_role().role_arn(&arn).role_session_name("x1").serial_number("arn:aws:iam::1:mfa/x").token_code("123456").send().await), "AccessDenied");
+}
+
+/// A session policy that asks what roll can't answer is taken, since apps send those themselves, and
+/// opens nothing by it: its Allow doesn't match, its Deny does.
+#[tokio::test]
+async fn a_session_policy_opens_nothing_roll_cant_check() {
+    let e = env().await;
+    let t = &e.t;
+    bucket(t, "photos").await;
+    let key = t.store.create_key("backend", Permission::Write, None).await.unwrap();
+    t.store.create_role("uploader", spec(Permission::Write, &[&key.id])).await.unwrap();
+    let arn = format!("arn:aws:iam::{}:role/uploader", t.store.account_id());
+    let client = sts(&t.endpoint, &key.id, &key.secret, None);
+    let not_from = |network: &str| json!([{ "Effect": "Allow", "Action": "s3:*", "Resource": "*" }, { "Effect": "Deny", "Action": "*", "Resource": "*", "Condition": { "NotIpAddress": { "aws:SourceIp": network }, "Bool": { "aws:ViaAWSService": "false" } } }]);
+    for (statements, may) in [
+        (json!([{ "Effect": "Allow", "Action": "s3:*", "Resource": "*", "Condition": { "StringNotEquals": { "aws:RequestedRegion": "eu-west-1" } } }]), false),
+        (json!([{ "Effect": "Allow", "Action": "s3:*", "Resource": "*", "Condition": { "StringEqualsIfExists": { "aws:RequestedRegion": "eu-west-1" } } }]), false),
+        (not_from("10.0.0.0/8"), false),
+        (not_from("127.0.0.0/8"), true),
+    ] {
+        let policy = json!({ "Version": "2012-10-17", "Statement": statements }).to_string();
+        let out = client.assume_role().role_arn(&arn).role_session_name("web-42").policy(&policy).send().await.unwrap();
+        let put = put(&s3_with(&t.endpoint, out.credentials().unwrap()), "photos", "a.jpg").await;
+        assert_eq!(put, if may { Ok(()) } else { Err("AccessDenied".into()) }, "{policy}");
+    }
 }
 
 #[tokio::test]
@@ -647,4 +673,102 @@ async fn query_api_errors_and_cors() {
     assert!(r.headers()["access-control-allow-headers"].to_str().unwrap().contains("x-amz-user-agent"));
     let r = form("Action=GetCallerIdentity&Version=2011-06-15").header("origin", "https://app.example.com").send().await.unwrap();
     assert_eq!(r.headers()["access-control-allow-origin"], "*");
+}
+
+/// A call's head, signed by `access` (its signature isn't one) or not at all, that says 1 MiB comes,
+/// and the first `n` bytes of that.
+async fn begin(t: &TestServer, access: Option<&str>, n: usize) -> tokio::net::TcpStream {
+    let date = s3_proto::time::amz_date(now_s());
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", t.port)).await.unwrap();
+    let signed = access.map_or(String::new(), |a| {
+        format!("authorization: AWS4-HMAC-SHA256 Credential={a}/{}/{REGION}/sts/aws4_request, SignedHeaders=host;x-amz-date, Signature={}\r\n", &date[..8], "0".repeat(64))
+    });
+    let head = format!("POST / HTTP/1.1\r\nhost: 127.0.0.1:{}\r\nx-amz-date: {date}\r\ncontent-type: application/x-www-form-urlencoded\r\ncontent-length: {}\r\n{signed}\r\n", t.port, 1 << 20);
+    send(&mut s, head.as_bytes()).await;
+    send(&mut s, &vec![b'a'; n]).await;
+    s
+}
+
+async fn send(s: &mut tokio::net::TcpStream, bytes: &[u8]) {
+    tokio::io::AsyncWriteExt::write_all(s, bytes).await.unwrap();
+}
+
+/// The answer on a connection, its error whole.
+async fn answer(s: &mut tokio::net::TcpStream) -> String {
+    let mut got = Vec::new();
+    let read = async {
+        while !String::from_utf8_lossy(&got).contains("</ErrorResponse>") {
+            assert!(tokio::io::AsyncReadExt::read_buf(s, &mut got).await.unwrap() > 0, "closed without an answer");
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), read).await.expect("an answer");
+    String::from_utf8_lossy(&got).into_owned()
+}
+
+/// Calls are read whole, for their signature: only for a key there is, within a time, and so many
+/// bytes at once for one key. The next one is told to come again, those being read go on, another
+/// key's aren't touched, and bytes that were only announced take nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn calls_are_read_for_a_known_key_while_there_is_room() {
+    let e = env_with(|c| c.call_time = Duration::from_secs(10)).await;
+    let t = &e.t;
+    let unknown = answer(&mut begin(t, Some("nobody"), 0).await).await;
+    assert!(unknown.starts_with("HTTP/1.1 403") && error_code(&unknown) == "InvalidClientTokenId", "{unknown}");
+    let other_secret = "another-secret-for-calls-0123456789ab";
+    t.store.ensure_key("ANOTHERKEYFORCALLS", other_secret, "another").await.unwrap();
+    let once = |access: &str, secret: &str| {
+        let conf = sts(&t.endpoint, access, secret, None).config().to_builder().retry_config(aws_sdk_sts::config::retry::RetryConfig::disabled()).build();
+        aws_sdk_sts::Client::from_conf(conf)
+    };
+    let (mine, other) = (once(ACCESS, SECRET), once("ANOTHERKEYFORCALLS", other_secret));
+    // Unsigned, for a role there isn't.
+    let log_in = async || {
+        let form = "Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn=arn:aws:iam::123456789012:role/none&RoleSessionName=x1&WebIdentityToken=none";
+        let r = reqwest::Client::new().post(&t.endpoint).header("content-type", "application/x-www-form-urlencoded").body(form).send().await.unwrap();
+        error_code(&r.text().await.unwrap())
+    };
+    let refused = log_in().await;
+    // 200 MiB announced, and nothing comes.
+    let mut silent = Vec::new();
+    for _ in 0..100 {
+        silent.push(begin(t, Some(ACCESS), 0).await);
+        silent.push(begin(t, None, 0).await);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    mine.get_caller_identity().send().await.unwrap();
+    assert_eq!(log_in().await, refused);
+    // What comes takes room: a key's is full but for two bytes.
+    let mut late = begin(t, Some(ACCESS), 2).await;
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(begin(t, Some(ACCESS), (1 << 20) - 1).await);
+    }
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    let full = loop {
+        if let Err(e) = mine.get_caller_identity().send().await {
+            break e;
+        }
+        assert!(std::time::Instant::now() < until, "4 MiB of one key's calls and room for more");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(full.raw_response().unwrap().status().as_u16(), 503);
+    assert_eq!(full.as_service_error().and_then(|e| e.code()), Some("SlowDown"));
+    other.get_caller_identity().send().await.unwrap();
+    assert_eq!(log_in().await, refused);
+    // One that's being read waits for room, and is read to its end.
+    let late = tokio::spawn(async move {
+        send(&mut late, &vec![b'a'; (1 << 20) - 2]).await;
+        answer(&mut late).await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(held.pop());
+    assert_eq!(error_code(&late.await.unwrap()), "MissingAction");
+    // The others' time ends, and with it their hold.
+    let ended = answer(&mut held[0]).await;
+    assert_eq!(error_code(&ended), "RequestTimeout");
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    while let Err(e) = mine.get_caller_identity().send().await {
+        assert!(std::time::Instant::now() < until, "no room again: {e:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }

@@ -15,6 +15,7 @@
 
 use crate::config::{FILE, RollToml};
 use code_control::Code;
+use code_control::ci::reports::Reports;
 use code_control::ci::{Job, RollTomlAt, Stage};
 use code_control::broken::Source;
 use code_control::Runner;
@@ -41,17 +42,28 @@ pub struct Service {
     /// Finished changes whose preview is being removed: one removal at a time, however many
     /// `change` events say the change finished (a check reported late re-sends its state).
     removing: Mutex<std::collections::HashSet<String>>,
+    behind: Mutex<Behind>,
+}
+
+/// Catching up with changes whose events this node missed ([`Service::catch_up`]).
+#[derive(Default)]
+struct Behind {
+    looking: bool,
+    /// More was missed since the look began.
+    again: bool,
 }
 
 #[derive(Default)]
 struct MainRun {
     running: bool,
     pending: Option<ChangesetId>,
+    /// When the last run started, if it left the default branch green.
+    green_at: Option<std::time::Instant>,
 }
 
 impl Service {
     pub fn new(code: Arc<Code>, runner: Arc<dyn Runner>) -> Arc<Service> {
-        Arc::new(Service { code, runner, started: Mutex::new(HashMap::new()), main: Mutex::new(HashMap::new()), removing: Mutex::default() })
+        Arc::new(Service { code, runner, started: Mutex::new(HashMap::new()), main: Mutex::new(HashMap::new()), removing: Mutex::default(), behind: Mutex::default() })
     }
 
     fn work_dir(&self) -> PathBuf {
@@ -83,13 +95,22 @@ impl Service {
                 tokio::select! {
                     ev = changes.recv() => match ev {
                         Ok(ev) if ev.kind == "change" && this.code.owns_repo(&ev.repo_id) => this.on_change(&ev.data),
-                        Ok(_) | Err(RecvError::Lagged(_)) => {}
+                        Ok(_) => {}
+                        // More came at once than it could follow: what it missed is in the database.
+                        Err(RecvError::Lagged(n)) => {
+                            warn!(missed = n, "following changes fell behind: looking for heads whose checks didn't start");
+                            this.catch_up();
+                        }
                         Err(RecvError::Closed) => return,
                     },
                     ev = landed.recv() => match ev {
                         Ok(l) if this.code.owns_repo(&l.repo) => this.on_landed(l),
                         Ok(_) => {}
-                        Err(RecvError::Lagged(n)) => warn!(missed = n, "post-merge checks fell behind on landings"),
+                        Err(RecvError::Lagged(n)) => {
+                            warn!(missed = n, "post-merge checks fell behind on landings: looking for default branches that weren't checked");
+                            let this = this.clone();
+                            tokio::task::spawn_blocking(move || this.recover_mains());
+                        }
                         Err(RecvError::Closed) => return,
                     },
                     Some(o) = ownership.recv() => match o {
@@ -156,11 +177,16 @@ impl Service {
                 self.on_change(&data);
             }
         }
-        // A default branch whose head wasn't checked green (roll was retrying it, or it was
-        // still running) is checked again, as on a takeover; a red one already has its item.
+        self.recover_mains();
+    }
+
+    /// Default branches here whose head wasn't checked green (roll was retrying it, it was still
+    /// running, or its landing was missed) are checked again, as on a takeover; a red one already
+    /// has its item.
+    fn recover_mains(self: &Arc<Self>) {
         match self.code.db.repos(None) {
             Ok(repos) => {
-                for r in repos {
+                for r in repos.into_iter().filter(|r| self.code.owns_repo(&r.id)) {
                     let open = self.code.open_broken_main(&r, Source::Runner).map(|o| !o.is_empty()).unwrap_or(false);
                     if !open {
                         self.resume_main(&r.id);
@@ -171,12 +197,54 @@ impl Service {
         }
     }
 
+    /// Start the checks of every open change here that hasn't heard of any: what a burst of events
+    /// made this node miss. One look at a time, and one more when another was asked for meanwhile.
+    fn catch_up(self: &Arc<Self>) {
+        {
+            let mut behind = self.behind.lock();
+            if behind.looking {
+                behind.again = true;
+                return;
+            }
+            behind.looking = true;
+        }
+        let this = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let at = this.clone();
+                let missed = tokio::task::spawn_blocking(move || at.code.db.unchecked_changes(10_000)).await;
+                match missed {
+                    Ok(Ok(missed)) => {
+                        for c in missed.into_iter().filter(|c| this.code.owns_repo(&c.repo_id)) {
+                            if let Ok(data) = serde_json::to_value(&c) {
+                                this.on_change(&data);
+                            }
+                        }
+                    }
+                    Ok(Err(e)) => warn!(error = %e, "listing open changes to catch up with them"),
+                    Err(_) => {}
+                }
+                // The burst goes on: once a few seconds is enough.
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                let mut behind = this.behind.lock();
+                if !std::mem::take(&mut behind.again) {
+                    behind.looking = false;
+                    return;
+                }
+            }
+        });
+    }
+
     fn on_change(self: &Arc<Self>, data: &Value) {
         let s = |k: &str| data.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
         let (id, head, state) = (s("id"), s("head"), s("state"));
         match ChangeState::parse(&state) {
-            Some(ChangeState::Landed | ChangeState::Closed) => {
+            Some(over @ (ChangeState::Landed | ChangeState::Closed)) => {
                 self.started.lock().remove(&id);
+                // A landed one's go on: their passes stand for the same tree on the default branch.
+                if over == ChangeState::Closed && let Some(repo) = data.get("repo_id").and_then(Value::as_str) {
+                    self.code.ci_closed(repo, &id);
+                }
                 if !data.get("preview").is_none_or(Value::is_null) && self.removing.lock().insert(id.clone()) {
                     let this = self.clone();
                     tokio::spawn(async move {
@@ -224,20 +292,6 @@ impl Service {
         self.code.change_or_404(id).ok().filter(|c| c.head == head && matches!(c.state, ChangeState::Open | ChangeState::Queued))
     }
 
-    fn report(&self, id: &str, head: &str, k: &Check) {
-        let Some(c) = self.current(id, head) else { return };
-        // The repo moved to another node, which runs the check again.
-        if !self.code.owns_repo(&c.repo_id) {
-            return;
-        }
-        let k = Check { source: "runner".into(), ..k.clone() };
-        match self.code.put_check(&c, Some(head), &k) {
-            // The change moved on while the check ran: its result is for an old head.
-            Ok(_) | Err(code_control::Error::Conflict(_)) => {}
-            Err(e) => warn!(change = %id, check = %k.name, error = %e, "recording a check"),
-        }
-    }
-
     async fn check_change(self: &Arc<Self>, id: &str, head: &str) -> anyhow::Result<()> {
         let Some(c) = self.current(id, head) else { return Ok(()) };
         let r = self.code.repo_by_id(&c.repo_id)?;
@@ -262,10 +316,14 @@ impl Service {
         }
         let settings = self.code.settings(&r).await;
         // A fork's head (approved to run) neither reads nor keeps passes.
-        let job = Job { repo: &r, settings: &settings, stage: Stage::Change, cs, trusted: c.trusted && !c.outside, change: Some(&c), base: None, only: None, probe: false, changes: std::slice::from_ref(&c.number), rerun: None };
-        let live = || self.current(&c.id, head).is_some();
-        let report = |k: &Check| self.report(&c.id, head, k);
-        self.code.ci_check(&job, &*self.runner, &live, &report).await?;
+        let job = Job { repo: &r, settings: &settings, stage: Stage::Change, cs, trusted: c.trusted && !c.outside, change: Some(&c), base: None, only: None, probe: false, changes: std::slice::from_ref(&c.number), rerun: None, look: false };
+        let reports = Reports::new(&self.code, &c.id, head);
+        let live = || reports.live();
+        let report = |k: &Check| reports.say(k);
+        reports.during(self.code.ci_check(&job, &*self.runner, &live, &report)).await?;
+        if live() && job.trusted {
+            self.code.look_after(&r, &c).await;
+        }
         Ok(())
     }
 
@@ -299,6 +357,10 @@ impl Service {
             let mut cs = cs;
             let mut attempt = 0u32;
             loop {
+                if attempt == 0 {
+                    cs = this.wait_for_turn(&r, cs).await;
+                }
+                let started = std::time::Instant::now();
                 match this.check_main(&r.id, cs).await {
                     Ok(None) => {
                         attempt = 0;
@@ -334,8 +396,10 @@ impl Service {
                     }
                     Err(e) => warn!(repo = %r.full_name(), error = %format!("{e:#}"), "post-merge checks"),
                 }
+                let green = this.code.open_broken_main(&r, Source::Runner).is_ok_and(|o| o.is_empty());
                 let mut main = this.main.lock();
                 let run = main.entry(r.id.clone()).or_default();
+                run.green_at = green.then_some(started);
                 match run.pending.take() {
                     // The same head again (one batch's landings): it was just checked.
                     Some(next) if next == cs => {
@@ -352,12 +416,23 @@ impl Service {
         });
     }
 
+    /// Wait out `[main] every` since the last run of a green default branch; the newest head that
+    /// landed by then is the one to check.
+    async fn wait_for_turn(&self, r: &RepoRow, cs: ChangesetId) -> ChangesetId {
+        let Some(last) = self.main.lock().get(&r.id).and_then(|m| m.green_at) else { return cs };
+        let every = std::time::Duration::from_secs(self.code.settings(r).await.main.every_s);
+        if let Some(left) = every.checked_sub(last.elapsed()) {
+            tokio::time::sleep(left).await;
+        }
+        self.main.lock().get_mut(&r.id).and_then(|m| m.pending.take()).unwrap_or(cs)
+    }
+
     /// Check the default branch at `cs`: `Some((check, why))` when roll couldn't run one itself
     /// (its runner, an image pull): that isn't the head's result, so nothing is decided from it.
     async fn check_main(&self, repo_id: &str, cs: ChangesetId) -> anyhow::Result<Option<(String, String)>> {
         let r = self.code.repo_by_id(repo_id)?;
         let settings = self.code.settings(&r).await;
-        let job = Job { repo: &r, settings: &settings, stage: Stage::Main, cs, trusted: true, change: None, base: None, only: None, probe: false, changes: &[], rerun: None };
+        let job = Job { repo: &r, settings: &settings, stage: Stage::Main, cs, trusted: true, change: None, base: None, only: None, probe: false, changes: &[], rerun: None, look: false };
         let results = match self.code.ci_check(&job, &*self.runner, &|| true, &|_| {}).await {
             Ok(results) => results,
             // The runner couldn't plan: roll's side.
@@ -376,12 +451,11 @@ impl Service {
         Ok(None)
     }
 
-    /// Open a `broken-main` item for failures (one at a time), or close it when main is green.
-    /// A new failure is bisected back to the last green head, and the change that broke it
+    /// Open a `broken-main` item for failures no open one is about, or close them when main is
+    /// green. A new failure is bisected back to the last green head, and the change that broke it
     /// gets a revert (landed right away with `[main] auto_revert`). Items opened for external
     /// CI statuses (`status:<context>`) are handled by code-control, not here.
     async fn after_main(&self, r: &RepoRow, cs: &ChangesetId, results: &[Check]) -> anyhow::Result<()> {
-        let id = code_control::cs_id(cs);
         // The repo moved to another node, which checks its head again.
         if !self.code.owns_repo(&r.id) {
             return Ok(());
@@ -394,20 +468,35 @@ impl Service {
             if results.is_empty() {
                 return Ok(());
             }
-            self.code.db.set_last_green(&r.id, &id)?;
+            self.code.set_green(r, cs)?;
             // Items an agent claimed stay theirs; a revert roll opened isn't needed any more.
             self.code.main_green(r, cs, open)?;
             return Ok(());
         }
-        if !open.is_empty() {
-            return Ok(());
-        }
         let failing: BTreeSet<String> = failed.iter().map(|k| k.name.clone()).collect();
+        let Some(new) = self.code.new_break(r, cs, &failing)? else { return Ok(()) };
+        let failed: Vec<&Check> = failed.into_iter().filter(|k| new.checks.contains(&k.name)).collect();
+        let failing = new.checks;
+        let mut note = None;
         // Bisect, blame and revert only when every failing check actually ran and failed here:
         // a failure the tree's own roll.toml caused (a table that doesn't load, a check it no
         // longer declares) is main's, but says nothing about which landing to revert.
         let culprit = if failed.iter().all(|k| k.ran()) {
-            match self.code.find_culprit(r, cs, &failing).await {
+            let found = match new.reverted {
+                None => self.code.find_culprit(r, cs, &failing).await,
+                // Bisecting from the last green head would find what was reverted again. The
+                // revert's own head says whether it broke since, or something else did before.
+                Some(at) => {
+                    note = Some(format!("The change that broke it first was reverted in `{}`, and it still fails: something else broke it too.", code_control::cs_id(&at)));
+                    let settings = self.code.settings(r).await;
+                    match self.code.test_at(r, &settings, &at, Some(&failing), None, code_control::queue::Under::base_now()).await {
+                        Ok(t) if !t.incomplete && t.failed().is_disjoint(&failing) => self.code.find_culprit_after(r, at, cs, &failing).await,
+                        Ok(_) => Ok(None),
+                        Err(e) => Err(e),
+                    }
+                }
+            };
+            match found {
                 Ok(c) => c,
                 Err(e) => {
                     warn!(repo = %r.full_name(), error = %format!("{e:#}"), "bisecting a broken default branch");
@@ -418,7 +507,7 @@ impl Service {
             None
         };
         let failed: Vec<(String, Option<String>)> = failed.iter().map(|k| (k.name.clone(), k.summary.clone())).collect();
-        self.code.report_broken_main(r, cs, Source::Runner, &failed, culprit, None).await?;
+        self.code.report_broken_main(r, cs, Source::Runner, &failed, culprit, note).await?;
         Ok(())
     }
 }

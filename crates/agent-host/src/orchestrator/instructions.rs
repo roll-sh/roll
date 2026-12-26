@@ -53,6 +53,16 @@ pub(crate) fn for_thread(thread: &Thread) -> String {
     }
 }
 
+/// [`for_thread`], and for a thread a roll bot started the project's own instructions, which its
+/// provider doesn't read from the checkout (`thread.create`'s `guide`).
+pub(crate) fn for_session(thread: &Thread, guide: Option<&str>) -> String {
+    let own = for_thread(thread);
+    match guide.map(str::trim).filter(|g| !g.is_empty()) {
+        Some(guide) => format!("{own}\n\n{guide}"),
+        None => own,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

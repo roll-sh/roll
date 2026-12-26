@@ -1,4 +1,4 @@
-import { useReducedMotion } from "@roll/brand";
+import { useDrawing, useReducedMotion } from "@roll/brand";
 import { useEffect, useRef, useState } from "react";
 import { inksOf, onSchemeChange, rgba, useInView } from "./in-view";
 import { Steps, useSteps, type Step } from "./scene";
@@ -88,7 +88,7 @@ export function StreamFlow({ className, bleed = false }: { className?: string; b
     redraw.current();
   }, [steps.at]);
 
-  useEffect(() => {
+  useDrawing((guard) => {
     const canvas = ref.current;
     const ctx = canvas?.getContext("2d");
     if (!canvas || !ctx) return;
@@ -167,7 +167,7 @@ export function StreamFlow({ className, bleed = false }: { className?: string; b
       }
     };
 
-    const draw = () => {
+    const draw = guard(() => {
       const L = layout();
       const { ink, accent } = inks;
       const sel = selected.current;
@@ -310,7 +310,7 @@ export function StreamFlow({ className, bleed = false }: { className?: string; b
         ctx.fillText(`lag ${lag}`, L.cx + 10, y + 7);
       }
       ctx.globalAlpha = 1;
-    };
+    });
 
     /** The header's counters, a few times a second. */
     const publish = (now: number) => {

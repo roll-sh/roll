@@ -3,6 +3,7 @@
 //! ```toml
 //! [checks.test]
 //! image = "rust:1"
+//! setup = "cargo fetch"  # before run; its downloads don't count as using the network (optional)
 //! run = "cargo test"
 //! timeout = 900          # seconds, default 600
 //! paths = ["crates/**", "/Cargo.lock"] # roll CI: runs only when these change (code_control::settings)
@@ -135,6 +136,10 @@ fn screenshot_rules(at: &str, pages: &[String], hide: &[String], states: &[State
 #[derive(Clone, Debug, PartialEq)]
 pub struct CheckSpec {
     pub image: String,
+    /// Run before `run`, in the same container (`setup = "pnpm install --frozen-lockfile"`): the
+    /// check fails when it does. What it reads counts as `run`'s does; its network use doesn't,
+    /// because what it installs is pinned by files it reads (docs/code/proofs.md).
+    pub setup: Option<String>,
     pub run: String,
     pub timeout: Duration,
     pub memory_mb: u32,
@@ -399,6 +404,7 @@ struct RawFile {
 #[serde(deny_unknown_fields)]
 struct RawCheck {
     image: String,
+    setup: Option<String>,
     run: String,
     timeout: Option<u64>,
     memory: Option<u32>,
@@ -536,6 +542,7 @@ impl RollToml {
                     cpus: cpus(&at, c.cpus)?,
                     env: env(&at, c.env)?,
                     secrets: secrets(&at, c.secrets)?,
+                    setup: c.setup.filter(|s| !s.trim().is_empty()),
                     fresh: c.fresh.unwrap_or(false),
                     preview: c.preview.unwrap_or(false),
                 },
@@ -593,7 +600,7 @@ impl RollToml {
         {
             return Err(format!("{FILE} [queue]: checks names {missing:?}, which isn't a [checks.{missing}] table"));
         }
-        let main = raw.main.map(code_control::settings::main).unwrap_or_default();
+        let main = raw.main.map(code_control::settings::main).transpose()?.unwrap_or_default();
         raw.secrets.map(code_control::settings::secrets).transpose()?;
         let tables: toml::Table = toml::from_str(text).map_err(|e| format!("{FILE}: {}", e.to_string().trim()))?;
         let check_tables = tables.get("checks").and_then(|c| c.as_table()).cloned().unwrap_or_default();

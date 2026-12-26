@@ -380,6 +380,14 @@ pub struct Decision {
     /// runner that pass ran on (its id); none: roll's own (docs/code/ci-runners.md).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_runner: Option<String>,
+    /// `reused`: how many files the pass used, all of them the same here (docs/code/proofs.md);
+    /// none: it stands by its `paths` instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<u64>,
+    /// `run`: a pass would have stood for it, and roll ran it anyway to check that it's right.
+    /// roll pays for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub audit: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -442,12 +450,16 @@ pub struct PreviewRedis {
     pub parent_id: Option<String>,
 }
 
+/// What stands in place of the reason of a failure for who can read the repo but not write to it.
+pub const WHY_IS_FOR_WRITERS: &str = "People who can write to the repository see why.";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Preview {
     pub state: PreviewState,
     pub url: Option<String>,
     pub postgres: Option<PreviewPostgres>,
     pub redis: Option<PreviewRedis>,
+    /// Why it failed, with what the app printed last: only for who can write to the repo.
     pub error: Option<String>,
     pub created_at: i64,
     /// A preview environment of the change's workspace project (roll previews,
@@ -482,6 +494,12 @@ impl Preview {
             None => self.state == PreviewState::Failed,
         };
         failed.then(|| self.environment.as_ref().and_then(|e| e.head.as_deref()).unwrap_or(""))
+    }
+
+    /// What its `error` says to who can read the repo but not write to it ([`crate::Code::seen_by`]).
+    pub(crate) fn error_for_readers(&self) -> String {
+        let what = if self.failed_at().is_some() { "This preview failed." } else { "Not all of this preview worked." };
+        format!("{what} {WHY_IS_FOR_WRITERS}")
     }
 
     /// The head whose visual change waits for someone to accept it.
@@ -527,6 +545,11 @@ pub struct PreviewEnvironment {
     /// `updating`, `failed` or `deleting`.
     pub state: String,
     pub services: Vec<PreviewServiceLink>,
+    /// Whether anybody who has its address opens it (`access: public`). One that needs its link's
+    /// token or a sign-in isn't, nor one whose record doesn't say (from before 2026-12-25): what its
+    /// pages say then stays off a public repo ([`Preview::hide_values`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub open: bool,
     /// The page the change is about, a path of the first service's (roll previews checked it;
     /// still host text to whatever writes it somewhere): where the pull request's link lands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -616,6 +639,9 @@ pub struct PreviewEnvironment {
     /// Its error groups (from its services' output) that main's preview doesn't have.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_errors: Option<PreviewNewErrors>,
+    /// The requests its preview and main's served lately, asked of both again at this head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay: Option<PreviewReplay>,
     /// Its secret values its pages serve, by name and path (never the value).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub served_secrets: Vec<PreviewServedSecret>,
@@ -1063,7 +1089,7 @@ pub struct PreviewServedSecret {
 }
 
 /// Error groups the branch's preview doesn't have: how many, and the most frequent few. A title
-/// is the preview's code's words (untrusted, masked).
+/// is the preview's code's words (untrusted, masked), empty for who may be anybody.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PreviewNewErrors {
     pub branch: String,
@@ -1074,7 +1100,35 @@ pub struct PreviewNewErrors {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PreviewNewError {
     pub service: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub title: String,
+}
+
+/// The same requests asked of a change's preview and of main's: how many both ran, and the ones
+/// the change's answers differently (at most [`PreviewReplay::MAX`] of `differs`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PreviewReplay {
+    pub asked: usize,
+    pub differs: usize,
+    pub differ: Vec<PreviewReplayed>,
+}
+
+impl PreviewReplay {
+    pub const MAX: usize = 10;
+}
+
+/// One request that answers differently: its status on each (0: no answer), and the top-level
+/// fields of main's JSON answer this one hasn't. The path and fields are the preview's code's
+/// words (untrusted, masked).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PreviewReplayed {
+    pub service: String,
+    pub method: String,
+    pub path: String,
+    pub status: u16,
+    pub main_status: u16,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<String>,
 }
 
 /// Routes slower than on the branch's preview, the slowest against it first. A route's name is
@@ -1272,7 +1326,7 @@ pub struct Blocker {
     /// `changes_requested`, `unresolved_threads`, `review_pending`, `review_required` or
     /// `secret_leak` (the change adds a roll secrets value; docs/secrets.md) or `secret_unstored`
     /// (a credential roll secrets doesn't hold, when the repo's `roll.toml` blocks them; a notice
-    /// otherwise) (more kinds may be added; show unknown ones by their message).
+    /// otherwise) or `strict` (a protected path its checks haven't passed on yet) (more kinds may be added; show unknown ones by their message).
     pub kind: String,
     pub message: String,
     /// The roll secrets key a `secret_leak` blocker or `secret_missing` notice is about, and the
@@ -1557,6 +1611,11 @@ pub struct Change {
     pub labels: Vec<String>,
     pub checks: Vec<Check>,
     pub preview: Option<Preview>,
+    /// What the project's `teardown` said when it failed as the change's preview went (its exit code
+    /// and its output's tail, the change's code's words). Who can't write to the repo is only told
+    /// that it failed ([`WHY_IS_FOR_WRITERS`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_teardown: Option<String>,
     /// What holds it under its project's previews rules while it has no preview environment.
     #[serde(skip)]
     pub preview_hold: Option<PreviewHold>,
@@ -1590,6 +1649,12 @@ impl Change {
         let into = self.base_branch.as_deref().filter(|b| *b != r.default_branch)?;
         let host = self.origin.as_ref().map_or("its host", |o| o.host.display());
         Some(Blocker::new("base_branch", format!("into {into}, not {}: roll lands on {} only, so it's merged on {host}", r.default_branch, r.default_branch)))
+    }
+
+    /// The revert roll opened for what broke the default branch. An account on a host can be named
+    /// roll too: a merge request it opened is its own.
+    pub fn is_rolls_revert(&self) -> bool {
+        self.author == "roll" && self.github_author.is_none() && self.title.starts_with("Revert: ")
     }
 
     /// Its check named `name`: roll's runner's when there is one (an external report of the

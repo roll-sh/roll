@@ -973,6 +973,13 @@ pub struct CurateItem {
     pub hidden: Option<bool>,
 }
 
+/// What a review that leaves the rest as it is takes off ([`Access::pin`]), by its name.
+#[derive(Clone, Debug, Default)]
+pub struct Unpin {
+    pub tools: Vec<String>,
+    pub items: Vec<(ItemKind, String)>,
+}
+
 const ITEM: &str = "kind, name, definition, hash, alias, hidden";
 /// How many columns [`ITEM`] reads.
 const ITEM_COLUMNS: usize = 6;
@@ -2189,7 +2196,11 @@ impl Access {
     ///
     /// Its prompts and resources (`items`) are replaced whole in the same write, each keeping its
     /// curation as a tool does.
-    pub fn pin(&self, id: &str, protocol: &str, definitions: &[Value], items: &[(ItemKind, Value)], reviewed_by: &str) -> Result<Vec<Pinned>> {
+    ///
+    /// With `rest`, only what's named moves: everything else pinned stays the row it was (its
+    /// definition, its hash and its curation), so one that changed since is still held, and what
+    /// `rest` names is no longer pinned. Answers what this review pinned.
+    pub fn pin(&self, id: &str, protocol: &str, definitions: &[Value], items: &[(ItemKind, Value)], rest: Option<&Unpin>, reviewed_by: &str) -> Result<Vec<Pinned>> {
         if definitions.len() > TOOLS_MAX {
             return Err(Error::BadRequest(format!("an upstream pins at most {TOOLS_MAX} tools")));
         }
@@ -2218,11 +2229,20 @@ impl Access {
                 return Err(Error::NotFound(format!("no upstream {id}")));
             }
             let curated: Vec<(String, Curation)> = c.query("SELECT name, alias, description, hidden, curated_action, resource_arg, constraints FROM mcp_upstream_tools WHERE upstream_id = ?", [id], |r| Ok((r.get(0)?, curation_at(r, 1)?)))?;
+            // The rows that stay as they are.
+            let stays: Vec<&(String, Curation)> = curated.iter().filter(|(name, _)| rest.is_some_and(|off| !off.tools.contains(name)) && !pins.iter().any(|(p, _)| p.name == *name)).collect();
+            if stays.len() + pins.len() > TOOLS_MAX {
+                return Err(Error::BadRequest(format!("an upstream pins at most {TOOLS_MAX} tools")));
+            }
+            if let Some((name, curation)) = stays.iter().find(|(_, c)| c.alias.as_ref().is_some_and(|a| pins.iter().any(|(p, _)| p.name == *a))) {
+                let alias = curation.alias.as_deref().unwrap_or_default();
+                return Err(Error::Conflict(format!("{name} is listed as {alias}, which is the name of a tool being pinned: clear its alias first, or leave one of the two unpinned")));
+            }
             let mut out = Vec::with_capacity(pins.len());
             for (p, _) in &pins {
                 let curation = curated.iter().find(|(name, _)| *name == p.name).map(|(_, c)| c.clone()).unwrap_or_default();
                 if let Some(alias) = &curation.alias
-                    && pins.iter().any(|(other, _)| other.name == *alias)
+                    && (pins.iter().any(|(other, _)| other.name == *alias) || stays.iter().any(|(other, _)| other == alias))
                 {
                     return Err(Error::Conflict(format!("{} is listed as {alias}, which is the name of a tool being pinned: clear its alias first, or leave one of the two unpinned", p.name)));
                 }
@@ -2243,18 +2263,38 @@ impl Access {
                 out.push(Pinned { curation, ..p.clone() });
             }
             let kept: Vec<(String, String, ItemCuration)> = c.query("SELECT kind, name, alias, hidden FROM mcp_upstream_items WHERE upstream_id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, ItemCuration { alias: r.get(2)?, hidden: r.get::<_, i64>(3)? != 0 })))?;
-            c.execute("DELETE FROM mcp_upstream_items WHERE upstream_id = ?", [id])?;
+            let named = |kind: &str, name: &str| new_items.iter().any(|(p, _)| p.kind.as_str() == kind && p.name == name);
+            let mut stays: Vec<(&str, &str)> = Vec::new();
+            for (kind, name, curation) in &kept {
+                if rest.is_none_or(|off| named(kind, name) || off.items.iter().any(|(k, n)| k.as_str() == kind && n == name)) {
+                    c.execute("DELETE FROM mcp_upstream_items WHERE upstream_id = ? AND kind = ? AND name = ?", params![id, kind, name])?;
+                    continue;
+                }
+                stays.push((kind.as_str(), name.as_str()));
+                if curation.alias.as_ref().is_some_and(|a| named(kind, a)) {
+                    c.execute("UPDATE mcp_upstream_items SET alias = NULL WHERE upstream_id = ? AND kind = ? AND name = ?", params![id, kind, name])?;
+                }
+            }
+            for kind in [ItemKind::Prompt, ItemKind::Resource] {
+                if stays.iter().filter(|(k, _)| *k == kind.as_str()).count() + new_items.iter().filter(|(p, _)| p.kind == kind).count() > TOOLS_MAX {
+                    return Err(Error::BadRequest(format!("an upstream pins at most {TOOLS_MAX} {}s", kind.as_str())));
+                }
+            }
             for (p, text) in &new_items {
                 let curation = kept.iter().find(|(k, n, _)| k == p.kind.as_str() && *n == p.name).map(|(_, _, c)| c.clone()).unwrap_or_default();
                 // An alias that is now another of its kind's own name is dropped: two are never
                 // listed under one name, and an alias is only how it's listed.
-                let alias = curation.alias.filter(|a| !new_items.iter().any(|(o, _)| o.kind == p.kind && o.name == *a));
+                let alias = curation.alias.filter(|a| !named(p.kind.as_str(), a) && !stays.contains(&(p.kind.as_str(), a.as_str())));
                 c.execute(
                     "INSERT INTO mcp_upstream_items (upstream_id, kind, name, definition, hash, alias, hidden) VALUES (?, ?, ?, ?, ?, ?, ?)",
                     params![id, p.kind.as_str(), p.name, text, p.hash, alias, i64::from(curation.hidden)],
                 )?;
             }
-            c.execute("DELETE FROM mcp_upstream_tools WHERE upstream_id = ?", [id])?;
+            for (name, _) in &curated {
+                if rest.is_none_or(|off| off.tools.contains(name)) || pins.iter().any(|(p, _)| p.name == *name) {
+                    c.execute("DELETE FROM mcp_upstream_tools WHERE upstream_id = ? AND name = ?", params![id, name])?;
+                }
+            }
             for (p, (_, text)) in out.iter().zip(&pins) {
                 c.execute(
                     "INSERT INTO mcp_upstream_tools (upstream_id, name, definition, hash, action, alias, description, hidden, curated_action, resource_arg, constraints) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",

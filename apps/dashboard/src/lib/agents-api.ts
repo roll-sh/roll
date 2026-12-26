@@ -1791,6 +1791,8 @@ export type Command =
       orchestrator?: boolean;
       /** The roll bot's turn whose token made it (the relay sets it): `bot.lower` reaches it. */
       bot_turn?: string;
+      /** A roll bot made it (the relay sets it): the project's instructions from its default branch. */
+      guide?: string;
     }
   /**
    * A roll bot's turn (docs/code/bots.md §5.2): only roll's relay sends it (the commands route
@@ -2244,6 +2246,8 @@ export interface CodeGrant {
   expires_at: Millis;
   /** A connected repo's GitHub side: where a publish goes as a pull request while roll is down. */
   github?: GrantGithub;
+  /** While the default branch is broken: its last commit where everything passed, where a new worktree starts. */
+  start?: string;
 }
 
 export interface GrantGithub {
@@ -3162,6 +3166,7 @@ export const commandD: Decoder<Command> = tagged("type", {
       attachments: optional(array(attachmentD)),
       orchestrator: optional(bool),
       bot_turn: optional(str),
+      guide: optional(str),
     }),
   ),
   "bot.start": cmd<"bot.start">(
@@ -3411,6 +3416,7 @@ export const relayFrameD: Decoder<RelayFrame> = tagged("type", {
         branch: optional(str),
         expires_at: int,
         github: optional(obj<GrantGithub>({ owner: str, repo: str, url: str, default_branch: str })),
+        start: optional(str),
       }),
     ),
     ceiling: optional(runtimeModeD),

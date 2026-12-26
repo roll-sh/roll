@@ -229,7 +229,7 @@ impl Access {
     /// the operator's, audited, and the admins mailed). How many were due and suspended. Every node
     /// may run it: one write decides, so nobody hears twice.
     pub fn review_scan_at(self: &Arc<Self>, now: i64) -> Result<(usize, usize)> {
-        let Some(r) = self.policy_now().reviews else { return Ok((0, 0)) };
+        let Some(r) = self.policy_now()?.reviews else { return Ok((0, 0)) };
         let found = self.store.review_scan(now, r.every_ms(), r.grace_ms(), r.since.unwrap_or(0))?;
         for g in &found.due {
             let due = crate::store::review_due_at(g, r.every_ms(), r.since.unwrap_or(0));

@@ -183,7 +183,8 @@ impl Database {
         self.live.warnings.lock().iter().cloned().collect()
     }
 
-    /// Remembers the warnings of one request (`statement` is only built when there are some).
+    /// Remembers the warnings of one request (`statement`, what may be kept of it
+    /// ([`crate::passwords`]), is only built when there are some).
     pub(crate) fn record_warnings(
         &self,
         warnings: &[String],

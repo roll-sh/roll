@@ -1,5 +1,6 @@
 import { useMemo, useState, type MouseEvent } from "react";
 import { Building2, KeyRound, Plug, Server, Workflow } from "lucide-react";
+import { agentMark } from "@/components/access/agent-mark";
 import { Portrait } from "@/components/repo/avatar";
 import { openTeam, useProjectPeople } from "@/components/workspace/team";
 import type { Action, Reach, ReachLine } from "@/lib/access-api";
@@ -11,6 +12,7 @@ import type { RoleRules } from "@/lib/workspace-api";
 import { KIND_PRODUCT } from "@/lib/workspace-resources";
 import { usePageAddress } from "./address";
 import { useOpenCard } from "./open";
+import { OnlyRoll } from "./people";
 import { ACTIONS, canOf, type CardKind, type Right } from "./page";
 import { Line, Lines, Setting } from "./settings";
 import { AppLink } from "./used-by";
@@ -68,7 +70,7 @@ export function WhoCan({ name, others, right = "contents", environment }: Props)
       <Setting name={name}>
         <Lines>
           <Line>
-            <span data-wide>For now only the people who run this roll can. A role in the project doesn&apos;t change that.</span>
+            <span data-wide><OnlyRoll /></span>
           </Line>
         </Lines>
       </Setting>
@@ -145,7 +147,7 @@ export function KeysThatCan({ name = "Keys and agents that can too", action = "r
     <Setting name={name} control={<a className="ls-button" {...go(ACCESS)}>Connections</a>}>
       <Lines>
         {(all ? keys : keys.slice(0, FOLD)).map((k) => {
-          const Icon = KEYS[k.kind];
+          const Icon = (!k.private && agentMark(k.name)) || KEYS[k.kind];
           return (
             <Line key={k.id}>
               <Icon />

@@ -282,4 +282,11 @@ fn partial_index_implied_quals_are_left_out() {
     s.query("UPDATE p SET id = id WHERE a = 5 AND b < 10").unwrap();
     assert_eq!(left(), n, "an UPDATE's scan keeps its quals");
     assert!(rows(&mut s, q).contains("Int8(67)"));
+    // (A GiST index's scan may read rows its index leaves out: it asks.)
+    s.query("CREATE INDEX p_g ON p USING gist (point(a, id)) WHERE b < 10").unwrap();
+    let q = "SELECT count(*) FROM p WHERE point(a, id) <@ box '((5,0),(5,99999))' AND b < 10";
+    assert!(rows(&mut s, &format!("EXPLAIN (COSTS OFF) {q}")).contains("p_g"), "the GiST index");
+    let n = left();
+    assert!(rows(&mut s, q).contains("Int8(67)"));
+    assert_eq!(left(), n, "a GiST scan keeps its quals");
 }

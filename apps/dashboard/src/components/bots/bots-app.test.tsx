@@ -254,6 +254,21 @@ describe("a bot's schedules", () => {
     expect(screen.getByText("Paused")).toBeInTheDocument();
   });
 
+  it("says what a paused one waits for and where it works, and saves over the words it showed", async () => {
+    const paused = made({ enabled: false, next_run_at: null, repo: "acme/web", rev: 4, untrusted: { what: "an issue" }, note: "Paused: @ada confirms it." });
+    bots.schedules.mockResolvedValue([paused]);
+    bots.editSchedule.mockResolvedValue(made({ rev: 5 }));
+    render(<Schedules bot={rev} manage />);
+    expect(await screen.findByText("in acme/web")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Answer" })).toHaveAttribute("href", "/dashboard/bots/acme/rev");
+    await userEvent.click(screen.getByRole("button", { name: "Edit: List the flaky tests" }));
+    await userEvent.type(screen.getByRole("textbox", { name: "What it's asked" }), " by name");
+    // Changed again meanwhile: what's saved is still what the form showed, so the server can refuse it.
+    act(() => stream.on!({ type: "bot_routine", routine: { ...paused, rev: 5, updated_at: T0 + 60 } }, "acme"));
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(bots.editSchedule).toHaveBeenCalledWith("acme", "rev", "bsc_1", expect.objectContaining({ message: "List the flaky tests by name", rev: 4 }));
+  });
+
   it("runs one now and links its chat", async () => {
     bots.schedules.mockResolvedValue([made()]);
     bots.runSchedule.mockResolvedValue({ id: "btn_9", session: "bss_9", state: "queued" });

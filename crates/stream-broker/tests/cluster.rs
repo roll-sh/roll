@@ -9,6 +9,7 @@
 //!   there.
 //! - A drain hands the stream off: an idempotent producer and a consumer see nothing but a
 //!   reconnect, and nothing is lost or written twice.
+//! - The owner dies between a transaction's offsets and its end: the next one commits it with them.
 //! - Two nodes believing they own a stream: the one that claimed it last is the only writer.
 //! - A branch of records acknowledged only in the write-ahead log has every one of them.
 
@@ -20,7 +21,7 @@ use rdkafka::ClientContext;
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::message::Message;
-use rdkafka::producer::{BaseRecord, DeliveryResult, Producer, ProducerContext, ThreadedProducer};
+use rdkafka::producer::{BaseProducer, BaseRecord, DeliveryResult, Producer, ProducerContext, ThreadedProducer};
 use roll_cluster::{Cluster, ClusterConfig, DynamoDb, DynamoDbConfig, Memory, MemoryStore, Node, placement};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -54,6 +55,7 @@ on_every_backend!(
     connections_and_requests_reach_the_owner,
     the_owner_dies_and_no_acknowledged_record_is_lost,
     a_drain_hands_off_with_only_a_reconnect,
+    a_transactions_offsets_are_there_after_a_takeover,
     a_stream_claimed_elsewhere_has_one_writer,
 );
 
@@ -426,6 +428,52 @@ async fn a_drain_hands_off_with_only_a_reconnect(kind: Kind) {
     blocking(move || {
         let got = read_all(&consumer(&addr), "steady", n);
         assert_eq!(got, (0..n).map(|i| (i as i64, i)).collect::<Vec<_>>(), "in order, exactly once");
+    })
+    .await;
+}
+
+/// A consume-transform-produce transaction commits its offsets on one node, the node dies, and the
+/// transaction ends on the next: its records and its offsets are both there, so its input is
+/// processed once.
+async fn a_transactions_offsets_are_there_after_a_takeover(kind: Kind) {
+    let Some(f) = Fleet::new(kind, "txoff") else { return };
+    let nodes = f.nodes(&["a", "b", "c"]).await;
+    let (owner, via) = owner_and_other(&nodes);
+    let id = stream_id(owner);
+    let addr = via.kafka.clone();
+    let tx = blocking(move || {
+        let p = producer(&addr);
+        for i in 0..10 {
+            send(&p, "in", i);
+        }
+        p.flush(T).unwrap();
+        let tx: BaseProducer = client(&addr).set("transactional.id", "copy").create().unwrap();
+        tx.init_transactions(T).unwrap();
+        tx.begin_transaction().unwrap();
+        let c = consumer(&addr);
+        for (_, v) in read_all(&c, "in", 10) {
+            let v = v.to_string();
+            tx.send(BaseRecord::to("out").key(&v).payload(&v)).map_err(|(e, _)| e).unwrap();
+        }
+        tx.flush(T).unwrap();
+        let mut read = rdkafka::TopicPartitionList::new();
+        read.add_partition_offset("in", 0, rdkafka::Offset::Offset(10)).unwrap();
+        tx.send_offsets_to_transaction(&read, &c.group_metadata().unwrap(), T).unwrap();
+        tx
+    })
+    .await;
+    owner.broker.halt().await;
+    f.kill(owner);
+    eventually("a takeover", T, || nodes.iter().any(|n| n.id != owner.id && serving(n, &id))).await;
+    let addr = via.kafka.clone();
+    blocking(move || {
+        tx.commit_transaction(T).unwrap();
+        let c = consumer(&addr);
+        let mut input = rdkafka::TopicPartitionList::new();
+        input.add_partition("in", 0);
+        let committed = c.committed_offsets(input, T).unwrap();
+        assert_eq!(committed.find_partition("in", 0).unwrap().offset(), rdkafka::Offset::Offset(10), "the input isn't read again");
+        assert_eq!(read_all(&c, "out", 10).len(), 10);
     })
     .await;
 }

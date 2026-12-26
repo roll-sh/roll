@@ -186,14 +186,14 @@ impl Call<'_> {
         Ok(tags)
     }
 
-    /// An identity policy document parameter, minified: `MalformedPolicyDocument` if it isn't
-    /// one.
+    /// An identity policy document parameter about to be saved, minified: `MalformedPolicyDocument`
+    /// if it isn't one, or asks something roll can't decide.
     pub fn document(&self, param: &str, max: usize) -> Result<String, StsError> {
         let doc = self.p.required(param, &lower_first(param))?;
         if doc.len() > max {
             return Err(limit(format!("Cannot exceed quota for PolicySize: {max}")));
         }
-        Policy::parse_identity(doc.as_bytes(), max).map_err(|e| StsError::new("MalformedPolicyDocument", 400, e.message))?;
+        Policy::parse_identity(doc.as_bytes(), max).and_then(|p| p.decidable_identity()).map_err(|e| StsError::new("MalformedPolicyDocument", 400, e.message))?;
         serde_json::from_str::<serde_json::Value>(doc).map(|v| v.to_string()).map_err(|e| StsError::new("MalformedPolicyDocument", 400, e.to_string()))
     }
 
@@ -264,6 +264,8 @@ impl crate::policy::Context for IamCond<'_> {
             "aws:currenttime" => Some(vec![s3_proto::time::iso8601_ms(self.ctx.store().now())]),
             "aws:epochtime" => Some(vec![self.ctx.now_s().to_string()]),
             "aws:useragent" => self.ctx.h("user-agent").map(|u| vec![u.to_string()]),
+            // IAM only ever works on the caller's own account.
+            "aws:resourceaccount" => Some(vec![self.id.account.id.clone()]),
             _ => None,
         }
     }
@@ -280,7 +282,7 @@ pub(crate) async fn handle(ctx: &mut Ctx, body: Body) -> Response {
 }
 
 async fn run(ctx: &mut Ctx, body: Body, request_id: &str) -> Result<String, StsError> {
-    let (p, body) = Params::read(ctx, body).await?;
+    let (p, body, _held) = Params::read(ctx, body).await?;
     let action = p.get("Action").ok_or_else(|| StsError::new("MissingAction", 400, "Missing Action"))?.to_string();
     if let Some(v) = p.get("Version")
         && v != VERSION

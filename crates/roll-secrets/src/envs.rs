@@ -775,6 +775,7 @@ impl Secrets {
             } else {
                 caller.need(Action::Reveal, &Scope::at(project, b, &path))?;
             }
+            self.kept_base(project, b, caller)?;
         }
         if new.trusted && kind != Kind::Ephemeral {
             return Err(Error::BadRequest("trusted is for ephemeral environments (a standard one reads what its readers may)".into()));
@@ -794,6 +795,7 @@ impl Secrets {
         // approvers stand is looked up first, outside the write.
         caller.prime_lasting(project)?;
         let env = self.db.write(|c| {
+            let kept = self.still_reached_all(c, project, &new.slug, &items)?;
             free(c, project, &new.slug)?;
             let base_row = match &new.base {
                 Some(b) => {
@@ -838,13 +840,13 @@ impl Secrets {
                 crate::gated_links::make_base(c, self.keys()?, caller, &env, b, now)?;
             }
             if !items.is_empty() {
-                crate::write::apply(c, &dek, self.keys()?, &env, &items.items, crate::write::Via::Write, "created with the environment", caller, now)?;
+                crate::write::apply(c, &dek, self.keys()?, &env, &kept, crate::write::Via::Write, "created with the environment", caller, now)?;
             }
             one(c, env)
         });
         match &env {
             Ok(_) => self.settle(&items),
-            Err(_) => self.discard(&items),
+            Err(_) => self.discard(project, &items),
         }
         env
     }
@@ -857,6 +859,7 @@ impl Secrets {
         if let Some(s) = &change.slug {
             names::slug(s)?;
             caller.need(Action::Admin, &Scope::env(project, s))?;
+            caller.keeps_name(project, slug, s)?;
         }
         if let Some(n) = &change.name {
             names::env_name(n)?;
@@ -1462,11 +1465,17 @@ impl Secrets {
             match &i.project {
                 // Another project's folder: shared with this one by its admin (checked in the
                 // write), and taken in by an admin here, since every reader of the folder reads it.
-                Some(_) => caller.need(Action::Admin, &Scope::at(project, slug, &path))?,
+                Some(p) => {
+                    caller.need(Action::Admin, &Scope::at(project, slug, &path))?;
+                    caller.kept(Action::Reveal, &Scope::at(p, &i.environment, &i.path))?;
+                }
                 // Reveal there, never using a look approval: an import into an environment that
                 // asks for approved reveals is lasting access, asked in the write
                 // (gated_links.rs).
-                None => caller.need_ungated(Action::Reveal, &Scope::at(project, &i.environment, &i.path))?,
+                None => {
+                    caller.need_ungated(Action::Reveal, &Scope::at(project, &i.environment, &i.path))?;
+                    self.kept_values(project, &i.environment, &i.path, None, caller)?;
+                }
             }
             if i.project.is_none() && i.environment == slug && i.path == path {
                 return Err(Error::BadRequest("a folder can't import itself".into()));

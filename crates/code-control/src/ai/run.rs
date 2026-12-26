@@ -367,7 +367,7 @@ impl Code {
             context,
             existing,
             settings: settings.clone(),
-            preview: super::preview::preview_facts(&c, &head.to_string()),
+            preview: super::preview::preview_facts(&r, &c, &head.to_string()),
         };
         let engine = Engine::new(chosen.provider.clone(), chosen.secondary_model.clone());
 

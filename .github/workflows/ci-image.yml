@@ -1,0 +1,144 @@
+# What roll's own CI machines boot (deploy/ci-runner/Dockerfile): `checks` for roll's own checks
+# (docs/code/ci-hosted.md) and `actions` for GitHub Actions jobs that say `runs-on: roll`
+# (docs/code/ci-actions.md). As the agent image (agent-image.yml): built when something in it changed,
+# tried (deploy/ci-runner/smoke.sh), and only then published to the servers, which read
+# releases/ci-runner-image.json and releases/ci-actions-image.json again each minute.
+#
+# Every week too: GitHub gives no jobs to a runner more than 30 days behind its newest, and the
+# tools in the image get their fixes. Both are in the stack's public repository of machine
+# images (AgentImageRepo), under tags of their own.
+name: ci image
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 4 * * 1"
+  push:
+    branches: [main]
+    # What runs on the machines, not all `roll` is made of: the rest comes with the week's.
+    paths: [crates/ci-runner/**, crates/ci-watch/**, crates/roll-fetch/**, crates/agent-proto/src/ci.rs, crates/roll-cli/src/code/runner.rs, deploy/ci-runner/**, .github/workflows/ci-image.yml]
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: ci-image
+  cancel-in-progress: false
+
+jobs:
+  push:
+    if: vars.AWS_DEPLOY_ROLE_ARN != ''
+    runs-on: ubuntu-24.04
+    environment: production
+    timeout-minutes: 120
+    env:
+      AWS_REGION: us-east-1
+      ROLL_CLOUD_STACK: roll-cloud
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+          role-duration-seconds: 7200
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Plan
+        id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          # GitHub's newest runner, by the digest GitHub lists for it.
+          release=$(gh api repos/actions/runner/releases/latest)
+          version=$(jq -r '.tag_name | ltrimstr("v")' <<<"$release")
+          sha=$(jq -r --arg n "actions-runner-linux-x64-$version.tar.gz" '.assets[] | select(.name == $n) | .digest | ltrimstr("sha256:")' <<<"$release")
+          [[ $version =~ ^[0-9.]+$ && $sha =~ ^[0-9a-f]{64}$ ]] || { echo "GitHub's newest runner: $version $sha" >&2; exit 1; }
+          # The week is part of it: a scheduled run gets the packages' fixes.
+          key=$(printf '%s %s %s' "$(deploy/agent/inputs.sh -- deploy/ci-runner .github/workflows/ci-image.yml)" "$sha" "$(date -u +%G-%V)" | sha256sum | cut -c1-40)
+          uri=$(aws ecr-public describe-repositories --repository-names roll-agent --query 'repositories[0].repositoryUri' --output text)
+          outputs=$(aws cloudformation describe-stacks --stack-name "$ROLL_CLOUD_STACK" --query 'Stacks[0].Outputs' --output json)
+          bucket=$(jq -r '.[] | select(.OutputKey == "DataBucket") | .OutputValue' <<<"$outputs")
+          cache=$(jq -r '.[] | select(.OutputKey == "BuildCacheBucket") | .OutputValue' <<<"$outputs")
+          [ -n "$bucket" ] || { echo "stack $ROLL_CLOUD_STACK has no DataBucket output" >&2; exit 1; }
+          build=false
+          for kind in checks actions; do
+            digest=$(aws ecr-public describe-images --repository-name roll-agent --image-ids "imageTag=ci-$kind-$key" \
+              --query 'imageDetails[0].imageDigest' --output text 2>/dev/null || true)
+            [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || build=true
+          done
+          printf '%s\n' "key=$key" "uri=$uri" "bucket=$bucket" "cache=$cache" "build=$build" "version=$version" "sha=$sha" >>"$GITHUB_OUTPUT"
+      - uses: mozilla-actions/sccache-action@v0.0.9
+        if: steps.plan.outputs.build == 'true'
+      - name: Build tools
+        if: steps.plan.outputs.build == 'true'
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends libclang-dev mold
+      # As the agent image's: with the deploy's compiler cache, only what changed compiles.
+      - name: Build roll
+        if: steps.plan.outputs.build == 'true'
+        shell: bash
+        timeout-minutes: 75
+        env:
+          CACHE: ${{ steps.plan.outputs.cache }}
+        run: |
+          set -euo pipefail
+          if [ -n "$CACHE" ]; then
+            export RUSTC_WRAPPER=sccache SCCACHE_BUCKET=$CACHE SCCACHE_REGION=$AWS_REGION SCCACHE_S3_KEY_PREFIX=sccache/
+            export SCCACHE_IGNORE_SERVER_IO_ERROR=1
+            sccache --start-server
+          fi
+          export CARGO_INCREMENTAL=0 RUSTFLAGS="-C link-arg=-fuse-ld=mold"
+          cargo build --locked --profile fleet -p roll-cli --bin roll
+          rm -rf deploy/ci-runner/.prebuilt && mkdir -p deploy/ci-runner/.prebuilt
+          cp target/fleet/roll deploy/ci-runner/.prebuilt/roll
+          strip --strip-unneeded deploy/ci-runner/.prebuilt/roll
+      - name: Registry login
+        if: steps.plan.outputs.build == 'true'
+        run: aws ecr-public get-login-password | docker login --username AWS --password-stdin public.ecr.aws
+      - uses: docker/setup-buildx-action@v3
+        if: steps.plan.outputs.build == 'true'
+      - name: Build and push
+        if: steps.plan.outputs.build == 'true'
+        shell: bash
+        env:
+          URI: ${{ steps.plan.outputs.uri }}
+          KEY: ${{ steps.plan.outputs.key }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          SHA: ${{ steps.plan.outputs.sha }}
+        run: |
+          set -euo pipefail
+          for kind in checks actions; do
+            docker buildx build --platform linux/amd64 --provenance=false --push -f deploy/ci-runner/Dockerfile --target "$kind" \
+              --build-arg "RUNNER_VERSION=$VERSION" --build-arg "RUNNER_SHA256=$SHA" -t "$URI:ci-$kind-$KEY" .
+          done
+      # Every machine boots what's published next. One built by an earlier run is tried too: that run
+      # may have failed here.
+      - name: Try them, and publish to the servers
+        shell: bash
+        env:
+          URI: ${{ steps.plan.outputs.uri }}
+          BUCKET: ${{ steps.plan.outputs.bucket }}
+          KEY: ${{ steps.plan.outputs.key }}
+        run: |
+          set -euo pipefail
+          # publish KIND PIN: unless the servers have a newer commit's (this is a re-run of an old one).
+          publish() {
+            local kind=$1 pin=$2 digest image published commit
+            digest=$(aws ecr-public describe-images --repository-name roll-agent --image-ids "imageTag=ci-$kind-$KEY" --query 'imageDetails[0].imageDigest' --output text)
+            [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "no digest for ci-$kind-$KEY" >&2; exit 1; }
+            image="$URI@$digest"
+            deploy/ci-runner/smoke.sh "$kind" "$image"
+            published=$(aws s3 cp --only-show-errors "s3://$BUCKET/$pin" - 2>/dev/null || echo '{}')
+            [ "$(jq -r .image <<<"$published")" != "$image" ] || return 0
+            commit=$(jq -r '.commit // ""' <<<"$published")
+            if [[ $commit =~ ^[0-9a-f]{40}$ ]] && [ "$commit" != "$GITHUB_SHA" ] &&
+              [ "$(gh api "repos/$GITHUB_REPOSITORY/compare/$commit...$GITHUB_SHA" --jq .status)" != ahead ]; then
+              echo "the servers have a newer commit's $kind image" | tee -a "$GITHUB_STEP_SUMMARY"
+              return 0
+            fi
+            jq -nc --arg image "$image" --arg commit "$GITHUB_SHA" --arg inputs "$KEY" '{image: $image, commit: $commit, inputs: $inputs}' |
+              aws s3 cp --only-show-errors --content-type application/json - "s3://$BUCKET/$pin"
+            echo "$kind: published $image" | tee -a "$GITHUB_STEP_SUMMARY"
+          }
+          publish checks releases/ci-runner-image.json
+          publish actions releases/ci-actions-image.json

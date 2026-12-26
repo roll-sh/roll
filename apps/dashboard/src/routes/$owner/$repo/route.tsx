@@ -64,7 +64,7 @@ function RepoFrame() {
               <Outlet />
             </FilesWorkspace>
           ) : (
-            <main className={`${PAGE} py-8`}>
+            <main className={`${PAGE} py-8 print:pb-0`}>
               <Outlet />
             </main>
           )}

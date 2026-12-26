@@ -667,3 +667,59 @@ async fn continued_pages_reuse_the_querier() {
         assert_eq!(reused(&a2), d.is_scylla(), "{d}: {a2:?}");
     }
 }
+
+/// A role's password is in nothing the database keeps of a statement: sent, prepared, bound, in a
+/// batch, or in one that doesn't parse.
+#[tokio::test]
+async fn a_roles_password_stays_out_of_what_is_kept() {
+    for d in BOTH {
+        let mut h = H::new(d).await;
+        h.s.set_tracing(true);
+        let create = "CREATE ROLE a WITH PASSWORD = 'kept-nowhere' AND LOGIN = true";
+        for q in [
+            create,
+            "ALTER USER a WITH PASSWORD 'kept-nowhere' NONSENSE",
+            "CREAT ROLE a WITH PASSWORD = 'kept-nowhere'",
+        ] {
+            let _ = h.s.query(q, QueryParams::default()).await;
+        }
+        let ks = match d {
+            Dialect::Scylla => "system",
+            Dialect::Cassandra => "system_auth",
+        };
+        let hash = || vec![Param::Set(Bytes::from_static(b"kept-nowhere"))];
+        let update = format!("UPDATE {ks}.roles SET salted_hash = :h WHERE role = 'a'");
+        let json = format!("INSERT INTO {ks}.roles JSON ?");
+        for (q, values) in [(create, vec![]), (update.as_str(), hash()), (json.as_str(), hash())] {
+            let id = h.s.prepare(q, None).await.unwrap().id;
+            let p = QueryParams {
+                values,
+                ..Default::default()
+            };
+            let _ = h.s.execute(&id, p).await;
+        }
+        let batch = crate::response::Batch {
+            kind: crate::response::BatchKind::Unlogged,
+            statements: vec![crate::response::BatchStatement::Query {
+                text: format!("UPDATE {ks}.roles SET salted_hash = 'kept-nowhere' WHERE role = 'a'"),
+                values: vec![],
+            }],
+            params: QueryParams::default(),
+        };
+        let _ = h.s.batch(batch).await;
+        h.s.set_tracing(false);
+        let mut tables = vec!["system_traces.sessions", "system_traces.events"];
+        if d == Dialect::Cassandra {
+            tables.push("system.prepared_statements");
+        }
+        for t in tables {
+            let all = format!("{:?}", h.rows(&format!("SELECT * FROM {t}")).await);
+            assert!(!all.contains("kept-nowhere"), "{d} {t}: {all}");
+            if t != "system_traces.events" {
+                for left in ["CREATE ROLE a", &format!("UPDATE {ks}.roles")] {
+                    assert!(all.contains(left), "{d} {t}: {all}");
+                }
+            }
+        }
+    }
+}

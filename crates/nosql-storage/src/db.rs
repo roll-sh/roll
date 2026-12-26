@@ -89,6 +89,8 @@ pub struct Database {
     /// The stored manifest may name no node (an unload got that far): one that names this node is
     /// stored before anything is written here again ([`Database::reopen`]).
     unnamed: AtomicBool,
+    /// Unloaded: the stored manifest is the next load's, or whoever makes the database again.
+    put_away: AtomicBool,
     weak: Weak<Database>,
     /// Its memtable memory ([`crate::memory`]).
     memory: Arc<DbMemory>,
@@ -256,6 +258,7 @@ impl Database {
             pending: Mutex::new(replay.pending),
             closed: AtomicBool::new(false),
             unnamed: AtomicBool::new(false),
+            put_away: AtomicBool::new(false),
             weak: weak.clone(),
             memory,
             default_memtable_space,
@@ -544,7 +547,7 @@ impl Database {
     }
 
     async fn write_manifest_now(self: Arc<Self>, history: bool, _turn: OwnedMutexGuard<()>) -> Result<()> {
-        if self.is_fenced() {
+        if self.is_fenced() || self.put_away.load(Ordering::SeqCst) {
             return Err(Fenced { db: self.id.clone() }.into());
         }
         let w = self.low_watermark_now();
@@ -638,7 +641,10 @@ impl Database {
         {
             return Err(e);
         }
-        // Everything is stored, or another node owns it now: there's nothing left to write here.
+        // Everything is stored, or another node owns it now: there's nothing left to write here, not
+        // even for a writer that found the database loaded. One that's waiting goes first.
+        let _w = self.write_lock.lock().await;
+        self.put_away.store(true, Ordering::SeqCst);
         self.forget();
         Ok(())
     }

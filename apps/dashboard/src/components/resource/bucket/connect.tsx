@@ -6,7 +6,7 @@ import { notOpen } from "@/lib/not-open";
 import type { Bucket } from "@/lib/storage-api";
 import { usePageAddress } from "../address";
 import { useOpenCard } from "../open";
-import { AskAdmins } from "../people";
+import { AskAdmins, OnlyRoll } from "../people";
 import { CopyButton } from "../copy";
 import { useHere as useLeft, useStill } from "../here";
 import { Button } from "../states";
@@ -71,7 +71,7 @@ export function Ways({ first, here }: { first?: boolean; here: (bucket: string) 
   return (
     <>
       {notOpen(heard.error) ? (
-        <p className="bk-say">It takes a key, and whoever runs this roll makes them.</p>
+        <p className="bk-say">It takes a key. <OnlyRoll>can make one</OnlyRoll></p>
       ) : can.contents ? (
         making || (heard.value && !key) ? (
           <NewKey key={b.name} here={() => here(b.name)} first={first} close={key && (() => make(false))} />

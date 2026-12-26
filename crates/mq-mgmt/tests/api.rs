@@ -297,6 +297,11 @@ async fn publish_get_and_purge() {
     assert_eq!(r.json(), json!({"routed": true}));
     assert_eq!(h.post("/api/exchanges/%2F/amq.default/publish", publish("nowhere", "x", "string")).await.json(), json!({"routed": false}));
     assert_eq!(h.post("/api/exchanges/%2F/missing/publish", publish("inbox", "x", "string")).await.status, StatusCode::NOT_FOUND);
+    let one = json!({"durable": true, "arguments": {"x-max-length": 1, "x-overflow": "reject-publish"}});
+    assert_eq!(h.put("/api/queues/%2F/one", one).await, StatusCode::CREATED);
+    for status in [StatusCode::OK, StatusCode::BAD_REQUEST] {
+        assert_eq!(h.post("/api/exchanges/%2F/amq.default/publish", publish("one", "x", "string")).await.status, status);
+    }
     // the empty segment is the default exchange too
     assert_eq!(h.post("/api/exchanges/%2F//publish", publish("inbox", "third", "string")).await.json(), json!({"routed": true}));
 
@@ -660,6 +665,7 @@ async fn prometheus_metrics() {
         "rabbitmq_global_messages_received_total{protocol=\"amqp091\"} 3",
         "rabbitmq_global_messages_delivered_total{protocol=\"amqp091\"} 0",
         "# TYPE rabbitmq_global_messages_received_total counter",
+        "rabbitmq_global_dead_letters_dropped_total{protocol=\"amqp091\"} 0",
         "# HELP rabbitmq_connections Connections currently open",
     ] {
         assert!(agg.contains(line), "missing {line:?} in:\n{agg}");

@@ -245,8 +245,9 @@ fn pick_vhost(broker: &Broker, cfg: &Config, username: &str, local: SocketAddr) 
     (vh, username.to_string())
 }
 
-/// Serve one MQTT connection over an established transport.
-pub(crate) async fn run<S: Stream>(broker: Arc<Broker>, stream: S, peer: SocketAddr, local: SocketAddr, tls: bool, cfg: Arc<Config>) -> anyhow::Result<()> {
+/// Serve one MQTT connection over an established transport. `signed_in` is called once its user is
+/// known.
+pub(crate) async fn run<S: Stream>(broker: Arc<Broker>, stream: S, peer: SocketAddr, local: SocketAddr, tls: bool, cfg: Arc<Config>, signed_in: impl FnOnce()) -> anyhow::Result<()> {
     let (rd, mut wr) = tokio::io::split(stream);
     let mut reader = Reader { rd, buf: BytesMut::with_capacity(8 * 1024), info: None };
     let first = match tokio::time::timeout(cfg.login_timeout, reader.next(0, cfg.max_packet_size_unauthenticated)).await {
@@ -298,6 +299,7 @@ pub(crate) async fn run<S: Stream>(broker: Arc<Broker>, stream: S, peer: SocketA
         Err(e) if e.text.contains("localhost") => return refuse(&mut wr, rc::NOT_AUTHORIZED, e.text).await,
         Err(e) => return refuse(&mut wr, rc::BAD_USERNAME_OR_PASSWORD, format!("access refused for user '{username}': {}", e.text)).await,
     };
+    signed_in();
     if let Err(e) = broker.check_connection_limits(&user, &vhost_name) {
         return refuse(&mut wr, rc::QUOTA_EXCEEDED, e.text).await;
     }

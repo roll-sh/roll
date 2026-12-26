@@ -6,7 +6,20 @@ resolve (sealed to a key only this process holds, if asked), the digest that mov
 would, a watch that follows it and renews dynamic leases, one key's record, stored value, TOTP code
 and writes, and encryption keys (transit). .NET 8 and the base class library
 only (`System.Net.Http`, `System.Text.Json`, `System.Security.Cryptography`; X25519, which .NET
-lacks, is the library's own, checked against RFC 7748). NuGet package `Roll.Secrets`.
+lacks, is the library's own, checked against RFC 7748).
+
+## Install
+
+The package isn't published yet. Install it from this repository:
+
+```sh
+git clone --depth 1 https://github.com/roll-sh/roll
+cd your-app && dotnet add reference ../roll/sdk/dotnet/secrets/src/Roll.Secrets/Roll.Secrets.csproj
+```
+
+For `AddRollSecrets`, reference `Roll.Secrets.Configuration/Roll.Secrets.Configuration.csproj` beside it.
+
+## Use
 
 ```csharp
 using Roll.Secrets;

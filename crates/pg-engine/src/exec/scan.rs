@@ -337,7 +337,9 @@ pub fn any_key_column(t: &Table, cat: &crate::catalog::Catalog, mut f: impl FnMu
     }
     for oid in t.indexes.iter().chain(t.pkey_index.iter()) {
         let Some(ix) = cat.index(*oid) else { continue };
-        if !ix.unique
+        // (A key WITHOUT OVERLAPS is an exclusion constraint here, a unique index in PostgreSQL.)
+        let temporal = || t.constraints.iter().any(|c| c.without_overlaps() && c.kind.index() == Some(ix.oid));
+        if !(ix.unique || temporal())
             || ix.predicate.is_some()
             || ix.columns.iter().any(|c| !matches!(c.key, crate::catalog::IndexKey::Column(_)))
         {
@@ -1975,9 +1977,10 @@ fn column_end_by_index(t: &Table, col: usize, min: bool, count: bool, ctx: &Exec
 }
 
 /// A type whose end an index's first entries give (`column_end_by_index`, `index_end`): its keys
-/// are in its order.
+/// are in its order (not an oidvector's: PostgreSQL puts a shorter one first).
 fn end_type(ty: &crate::types::DataType) -> bool {
-    matches!(ty, crate::types::DataType::Bpchar(_)) || (ty.keyed_in_order() && ty.equal_keys())
+    use crate::types::DataType::{Bpchar, Int2Vector, OidVector};
+    matches!(ty, Bpchar(_)) || (ty.equal_keys() && !matches!(ty, OidVector | Int2Vector))
 }
 
 /// The end of an index expression (`VarRef::expr`): the first key column of index `ix`, read
@@ -4457,6 +4460,17 @@ fn backward_order(s: &ScanPlan, key: &[u8], run: &mut Vec<(Vec<u8>, bytes::Bytes
     }
 }
 
+/// The out-of-line values of the rows a scan reads from here on come from `src`; those of the rows it
+/// has read and not decoded yet from where they came (`Reader::after`).
+fn values_from(toast: &mut Option<std::cell::RefCell<crate::txn::toast::Reader>>, src: &std::sync::Arc<crate::txn::toast::Source>) {
+    use crate::txn::toast::Reader;
+    let r = match toast.take() {
+        Some(last) => Reader::after(src.clone(), last.into_inner()),
+        None => Reader::new(src.clone()),
+    };
+    *toast = Some(std::cell::RefCell::new(r));
+}
+
 /// The transaction's own writes a range's first part holds at most, where a scan reads the
 /// range in parts (`ScanNode::seek`); each further part four times as many, `PART_MAX` at most.
 const PART_WRITES: u32 = 64;
@@ -4712,6 +4726,9 @@ impl ScanNode {
         self.stat = bound.stat;
         self.cur_range = 0;
         self.range_rest = None;
+        if let Some(t) = &mut self.toast {
+            t.get_mut().restart();
+        }
         self.probe = Probe::Not;
         // (The last range's iterator kept: the new one reads on with it, `seek`.)
         self.spare = self.iter.take().or(self.spare.take());
@@ -4795,7 +4812,7 @@ impl ScanNode {
             if self.toast.is_some()
                 && let Some(src) = it.source()
             {
-                self.toast = Some(std::cell::RefCell::new(crate::txn::toast::Reader::new(src.clone())));
+                values_from(&mut self.toast, src);
             }
             self.iter = Some(StoreIter::Fwd(it));
             drop(txn);
@@ -4826,7 +4843,7 @@ impl ScanNode {
                 && !matches!(self.plan.access, Access::Tid { .. } | Access::TidRange(_));
             StoreIter::Fwd(Box::new(match it.source() {
                 Some(src) if plain => {
-                    self.toast = Some(std::cell::RefCell::new(crate::txn::toast::Reader::new(src.clone())));
+                    values_from(&mut self.toast, src);
                     it.raw()
                 }
                 _ => it,
@@ -8986,9 +9003,7 @@ impl Node for ScanNode {
             .iter()
             .map_while(|c| match c.key {
                 // (A backward scan: each key the other way.)
-                IndexKey::Column(i) if c.opclass == 0 && c.collation.is_none() && p.table.columns.get(i).is_some_and(|c| c.ty.keyed_in_order()) => {
-                    Some((place(i)?, c.desc != p.reverse, c.nulls_first != p.reverse))
-                }
+                IndexKey::Column(i) if c.opclass == 0 && c.collation.is_none() => Some((place(i)?, c.desc != p.reverse, c.nulls_first != p.reverse)),
                 _ => None,
             })
             .collect();
@@ -10545,11 +10560,11 @@ impl ScanNode {
         }
         if let Some((mark, wait)) = self.plan.mark {
             let locked = lock_row(&self.plan.table, key, mark, wait, Xltw::Lock, ctx)?;
-            if !matches!(locked, Locked::Skip) {
+            if matches!(locked, Locked::Same | Locked::Newer(_)) {
                 super::sizing::row_locked(&self.plan.table, key, lock_mode(mark), ctx)?;
             }
             match locked {
-                Locked::Skip => return Ok(None),
+                Locked::Gone | Locked::Skipped | Locked::Later => return Ok(None),
                 Locked::Same => {}
                 Locked::Newer(fresh) => {
                     // READ COMMITTED: re-check the newest version against the filter.
@@ -10567,9 +10582,18 @@ impl ScanNode {
     }
 }
 
+/// What a row is once its lock is held. A copy of it from before is good only where this says `Same`:
+/// what waited for the lock let another transaction's change in. To change a row, `lock_current`.
+/// (Name each answer where it is read: one taken for another is a wrong result nobody sees.)
+#[must_use = "a row read before its lock may have changed since"]
 pub enum Locked {
-    /// The row is gone (deleted concurrently) or SKIP LOCKED skipped it.
-    Skip,
+    /// Another transaction deleted the row.
+    Gone,
+    /// SKIP LOCKED: another transaction holds it.
+    Skipped,
+    /// A later command of this transaction wrote it (TM_SelfModified): the row is there, but not as this command
+    /// sees it. Only where `lock_row_with`'s `later` asks.
+    Later,
     /// Unchanged since our snapshot.
     Same,
     /// Changed: here is the newest committed version.
@@ -10649,6 +10673,35 @@ pub fn lock_row(t: &Table, key: &[u8], mark: RowMark, wait: Wait, oper: Xltw, ct
     lock_row_mode(t, key, lock_mode(mark), wait, oper, ctx)
 }
 
+/// Lock row `key` of `t`, read as `read`, to change it, and give it as it is now (EvalPlanQual's part for one
+/// table): its newest version if another transaction changed it meanwhile, when `still` holds for that. None: it is
+/// gone, or no longer one to change.
+pub fn lock_current(
+    t: &Table,
+    key: &[u8],
+    read: Row,
+    mark: RowMark,
+    oper: Xltw,
+    still: impl FnOnce(&Row) -> Result<bool>,
+    ctx: &ExecCtx,
+) -> Result<Option<Row>> {
+    match lock_row(t, key, mark, Wait::Block, oper, ctx)? {
+        Locked::Gone | Locked::Skipped => Ok(None),
+        Locked::Later => Err(super::dml::triggered_change("updated")),
+        Locked::Same => Ok(Some(read)),
+        Locked::Newer(b) => {
+            let now = decode_table_row(t, &b)?;
+            Ok(still(&now)?.then_some(now))
+        }
+    }
+}
+
+/// Lock row `key`, which this statement has locked to update already, as an UPDATE of its key columns does (what
+/// foreign key checks' FOR KEY SHARE conflicts with). Nobody else can have changed it since the first lock.
+pub fn lock_row_key(t: &Table, key: &[u8], ctx: &ExecCtx) -> Result<()> {
+    lock_row(t, key, RowMark::Update, Wait::Block, Xltw::Update, ctx).map(|_| ())
+}
+
 /// XLTW_Oper: what a wait for a row's locker or writer was for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Xltw {
@@ -10718,7 +10771,7 @@ pub fn lock_row_with(
         .borrow_mut()
         .lock_row(t.oid, key, mode, wait_policy(wait), &|| t.name.clone(), &xact_ctx)?;
     if !got {
-        return Ok(Locked::Skip);
+        return Ok(Locked::Skipped);
     }
     after_lock(t, key, mode, oper, later, ctx)
 }
@@ -10733,7 +10786,7 @@ pub fn after_lock(t: &Table, key: &[u8], mode: RowLockMode, oper: Xltw, later: b
         && let (Some(w), Some(cid)) = (txn.written_by(key), ctx.command_id())
         && w > cid
     {
-        return Ok(Locked::Skip);
+        return Ok(Locked::Later);
     }
     if !txn.changed_since_snapshot(key)? {
         return Ok(Locked::Same);
@@ -10774,7 +10827,7 @@ pub fn after_lock(t: &Table, key: &[u8], mode: RowLockMode, oper: Xltw, later: b
     }
     match latest {
         Some((_, Some(b))) => Ok(Locked::Newer(b)),
-        _ => Ok(Locked::Skip),
+        Some((_, None)) | None => Ok(Locked::Gone),
     }
 }
 
@@ -11058,7 +11111,10 @@ impl PointQuery {
         let k = key.and_then(crate::catalog::gistsim::Gist::key_box);
         for c in &self.conds {
             let ok = match (c, &k) {
-                (PointCond::Null(want), _) => k.is_none() == *want,
+                // (gistindex_keytest: an inner entry has the box of what isn't NULL under it, and is
+                // NULL only where everything is.)
+                (PointCond::Null(true), _) => !leaf || k.is_none(),
+                (PointCond::Null(false), _) => k.is_some(),
                 (_, None) => false,
                 (PointCond::Pos(op, p), Some(k)) => match *op {
                     "<<" => fp_lt(k.lx, p.x),
@@ -11097,7 +11153,7 @@ impl PointQuery {
 /// A GiST point_ops index scan searched as its rows are asked for (`gistsim::Search`): a
 /// KNN scan under a LIMIT reads the entries nearest its point, not the whole index.
 struct GistKeys {
-    model: super::sizing::GistModel,
+    model: super::sizing::GistView,
     search: crate::catalog::gistsim::Search,
     query: PointQuery,
     /// The index, and whether the scan takes SIRead locks on the pages it reads.
@@ -11122,7 +11178,7 @@ impl GistKeys {
         let mut out = Vec::new();
         let mut err: Option<Error> = None;
         let mut left: Vec<u32> = Vec::new();
-        if let Some((g, keys)) = self.model.as_ref().as_ref() {
+        if let Some((g, _)) = self.model.model.as_ref() {
             let mut within = |e: &Expr, p: Point| {
                 let pt = Expr::Const(Value::Geo(Arc::new(Geo::Point(p))), crate::types::DataType::Point);
                 let Expr::Call(d, args, ty) = e else { return false };
@@ -11147,8 +11203,8 @@ impl GistKeys {
                     pages = self.search.read.len();
                     left.append(&mut self.dead);
                 }
-                match keys.get(r as usize).filter(|k| !k.is_empty()) {
-                    Some(k) => out.push(k.clone()),
+                match self.model.key(r) {
+                    Some(k) => out.push(k.to_vec()),
                     // (Another version's entry, or a dead tuple's: the heap fetch finds it
                     // dead.)
                     None if self.kill.is_some() => self.dead.push(r),

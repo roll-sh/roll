@@ -191,7 +191,7 @@ impl Access {
         let member_product = MEMBER_PRODUCTS.contains(&ask.product.as_str());
         let now = code_sql::now_ms();
         let at = crate::parse_at(ask.at.as_deref(), now)?;
-        let policy = self.policy_now();
+        let policy = self.policy_now()?;
         let mut people: HashMap<String, Option<Person>> = HashMap::new();
         let mut lines: BTreeMap<String, Line> = BTreeMap::new();
 
@@ -243,7 +243,7 @@ impl Access {
 
         // Grants: one pass over every unexpired one.
         for g in self.store.unexpired(now)? {
-            if mine.is_some_and(|m| g.user.as_deref() != Some(m)) || crate::standing_with(&g, now, || &policy) != crate::Standing::Honoured {
+            if mine.is_some_and(|m| g.user.as_deref() != Some(m)) || crate::standing_with(&g, now, || Ok(&policy))? != crate::Standing::Honoured {
                 continue;
             }
             let scope = g.effective_rules(now, |r| policy.asks_again(r)).at(at);
@@ -380,6 +380,7 @@ pub(crate) async fn route(State(a): State<Arc<Access>>, ext: Extensions, Query(a
         (None, Some(people)) => people.admins().await.map_err(|e| Error::Internal(format!("reading admins: {e}")))?,
         _ => Vec::new(),
     };
+    a.learn_default_account(&ask.product).await.map_err(|why| Error::Code(503, "unavailable", why))?;
     let out = tokio::task::spawn_blocking(move || a.reach(&ask, mine.as_deref(), &admins)).await.map_err(|e| Error::Internal(e.to_string()))??;
     Ok(Json(out))
 }

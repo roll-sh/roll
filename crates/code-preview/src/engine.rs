@@ -202,6 +202,28 @@ impl Engine {
         Ok(())
     }
 
+    /// One regular file of a container (running or ended), at most `max` bytes. Whatever ran in
+    /// the container could have put something else there: anything but a file is an error.
+    pub async fn file(&self, container: &str, path: &str, max: usize) -> anyhow::Result<Vec<u8>> {
+        let read = async {
+            let res = self.send(Method::GET, &format!("/containers/{}/archive?path={}", enc(container), enc(path)), empty(), None).await?;
+            let status = res.status();
+            // The tar's own blocks around the file.
+            let body = Limited::new(res.into_body(), max + 4096).collect().await.map_err(|e| refused(0, format!("reading {path}: {e}")))?.to_bytes();
+            if !status.is_success() {
+                return Err(refused(status.as_u16(), String::from_utf8_lossy(&body[..body.len().min(500)]).trim().to_string()));
+            }
+            let mut tar = tar::Archive::new(&body[..]);
+            let mut e = tar.entries()?.next().ok_or_else(|| anyhow::anyhow!("{path} isn't there"))??;
+            anyhow::ensure!(e.header().entry_type().is_file(), "{path} isn't a file");
+            // Bounded by the bytes that came, whatever its header says.
+            let mut out = Vec::new();
+            std::io::Read::read_to_end(&mut e, &mut out)?;
+            Ok(out)
+        };
+        tokio::time::timeout(Duration::from_secs(60), read).await.map_err(|_| refused(0, format!("no answer to {path} within 60 s")))?
+    }
+
     pub async fn start(&self, id: &str) -> anyhow::Result<()> {
         self.call(Method::POST, &format!("/containers/{}/start", enc(id)), empty(), None).await.map(|_| ())
     }

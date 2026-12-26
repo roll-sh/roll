@@ -57,6 +57,57 @@ impl Store {
     }
 }
 
+/// The difference between two trees, for a copy of the first held elsewhere
+/// ([`Store::tree_delta`]).
+#[derive(Debug, Default)]
+pub struct TreeDelta {
+    /// Paths to take away before anything is put: deleted, or becoming another kind of thing.
+    pub removed: Vec<String>,
+    /// Paths and what they hold now (a symlink's data is its target; a submodule is an empty
+    /// directory, with none).
+    pub put: Vec<(String, Mode, bytes::Bytes)>,
+}
+
+/// Files read at once for a difference (each is a round trip to object storage).
+const DELTA_READS: usize = 16;
+
+impl Store {
+    /// What brings a copy of `from`'s tree to `to`'s, as [`Store::checkout_delta`] would: `None`
+    /// when more than `max_files` paths differ or what they hold passes `max_bytes` (the whole
+    /// tree is the better way then).
+    pub async fn tree_delta(&self, repo: &str, from: &ChangesetId, to: &ChangesetId, max_files: usize, max_bytes: u64) -> anyhow::Result<Option<TreeDelta>> {
+        use futures::{StreamExt, TryStreamExt};
+        let diffs = self.compare(repo, from, to)?;
+        if diffs.len() > max_files {
+            return Ok(None);
+        }
+        let removed = diffs.iter().filter(|d| d.old_mode.is_some() && kind_changed(d)).map(|d| d.path.as_str().to_string()).collect();
+        let wanted = diffs.into_iter().filter_map(|d| {
+            let (mode, oid) = (d.new_mode?, d.new_oid?);
+            // A submodule that moved to another commit is the same empty directory.
+            (mode != Mode::Gitlink || d.old_mode != Some(Mode::Gitlink)).then_some((d.path, mode, oid))
+        });
+        let mut reads = futures::stream::iter(wanted.map(|(path, mode, oid)| async move {
+            let data = match mode {
+                Mode::Gitlink => bytes::Bytes::new(),
+                _ => self.get_blob(repo, &oid).await?.ok_or_else(|| anyhow::anyhow!("blob {oid} missing"))?,
+            };
+            anyhow::Ok((path.as_str().to_string(), mode, data))
+        }))
+        .buffered(DELTA_READS);
+        let (mut put, mut bytes) = (Vec::new(), 0u64);
+        while let Some(f) = reads.try_next().await? {
+            bytes += f.2.len() as u64;
+            if bytes > max_bytes {
+                return Ok(None);
+            }
+            put.push(f);
+        }
+        drop(reads);
+        Ok(Some(TreeDelta { removed, put }))
+    }
+}
+
 /// Whether the old entry has to go before the new one is written: deleted, or a different kind
 /// (file, symlink, submodule). Plain content and exec-bit changes are rewritten in place.
 fn kind_changed(d: &FileDiff) -> bool {

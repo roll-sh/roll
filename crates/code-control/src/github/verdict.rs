@@ -18,7 +18,7 @@ pub(super) enum Tone {
     Note,
 }
 
-fn plural(n: usize, one: &str) -> String {
+pub(super) fn plural(n: usize, one: &str) -> String {
     format!("{n} {one}{}", if n == 1 { "" } else { "s" })
 }
 
@@ -142,7 +142,7 @@ mod tests {
             let want: Vec<serde_json::Value> = case["verdict"].as_array().unwrap().iter().map(|v| serde_json::json!({ "text": v["text"], "tone": v["tone"] })).collect();
             assert_eq!(said, want, "{}", case["name"]);
             let p = Preview { state: PreviewState::Running, url: None, postgres: None, redis: None, error: None, created_at: 1, environment: Some(e) };
-            super::super::notify::preview_comment_for(Some(&p), "<!-- roll-preview:ch_1 -->", None)
+            super::super::notify::preview_comment_for(Some(&p), super::super::CommentReaders::TheRepos, None, "<!-- roll-preview:ch_1 -->", false)
         };
         let mut failed = String::new();
         for case in fixture["cases"].as_array().unwrap() {

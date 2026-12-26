@@ -533,3 +533,44 @@ async fn workers_see_only_committed_work_even_during_a_pass() {
         assert_eq!(db.query_row("SELECT v FROM kv WHERE k = 'one'", (), |r| r.get::<_, i64>(0)).unwrap(), 2);
     }
 }
+
+/// What roll CI's records rely on: many callers' writes share few transactions, each hears its own
+/// answer, and one the database refuses fails alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_that_arrive_together_share_a_transaction() {
+    use code_sql::group::Group;
+    for f in each("group") {
+        let db = f.db;
+        db.ensure_schema(SCHEMA).unwrap();
+        db.execute("INSERT INTO kv (k, v) VALUES ('total', 0), ('taken', 0), ('writes', 0)", ()).unwrap();
+        // Each write counts itself, adds what it holds to one row, and says which number each got.
+        let g: Arc<Group<(String, i64), i64>> = Arc::new(Group::new(64, |c, items| {
+            c.execute("UPDATE kv SET v = v + 1 WHERE k = 'writes'", ())?;
+            c.execute_many("INSERT INTO kv (k, v) VALUES (?, ?)", items.iter().map(|(k, n)| [Value::Text(k.clone()), Value::Int(*n)]).collect::<Vec<_>>().iter())?;
+            let sum: i64 = items.iter().map(|(_, n)| n).sum();
+            let end: i64 = c.query_row("UPDATE kv SET v = v + ? WHERE k = 'total' RETURNING v", [sum], |r| r.get(0))?;
+            let mut at = end - sum;
+            Ok(items.iter().map(|(_, n)| { at += n; at }).collect())
+        }));
+        let tasks: Vec<_> = (0..400i64)
+            .map(|i| {
+                let (g, db) = (g.clone(), db.clone());
+                tokio::spawn(async move { g.write(&db, (if i == 200 { "taken".into() } else { format!("k{i}") }, 1)) })
+            })
+            .collect();
+        let (mut got, mut refused) = (Vec::new(), 0);
+        for t in tasks {
+            match t.await.unwrap() {
+                Ok(n) => got.push(n),
+                Err(e) => {
+                    assert!(e.is_unique_violation(), "{e}");
+                    refused += 1;
+                }
+            }
+        }
+        got.sort_unstable();
+        assert_eq!((refused, got), (1, (1..=399).collect::<Vec<i64>>()), "one refused, and every other has a number of its own");
+        let writes: i64 = db.query_row("SELECT v FROM kv WHERE k = 'writes'", (), |r| r.get(0)).unwrap();
+        assert!(writes < 399, "{writes} transactions for 399 writes");
+    }
+}

@@ -257,6 +257,10 @@ impl Backend for EngineBackend {
         items::write(&self.db, table, &t, key, f, exact).await
     }
 
+    fn read_only(&self) -> bool {
+        self.db.is_read_only()
+    }
+
     fn set_streams_increased_compatibility(&self, on: bool) {
         self.exact_streams
             .store(on, std::sync::atomic::Ordering::Relaxed);

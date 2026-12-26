@@ -216,7 +216,12 @@ when `ROLL_EDGE=1` (without it rolld is unchanged).
   holding the `acme` singleton orders what's missing or within 30 days of expiry (backing off an
   hour after a failed order). `roll_edge::certs::Singleton` is the seam for roll-cluster's
   `singleton(name)`; rolld passes `LocalSingleton` until the merge.
-- **Healthy** (`/healthz` 200) once a certificate is loaded and until SIGTERM. Then, in this
+- **Healthy** (`/healthz` 200) once a certificate is loaded and roll's policy was read
+  (docs/permissions.md, "Guardrails"; a build that can't understand the stored one never is, and a
+  swap gives it up), then the repos its guardrails name are known, waited for a minute at most, and
+  until SIGTERM. A read that fails later changes nothing here. The
+  container's own check asks it too (`deploy/cloud/health.sh`), so a task that can't read the policy
+  after it starts is replaced whole, with the products that don't need one. On SIGTERM, in this
   order (`roll_edge::drain`), so a client moves once: `/healthz` fails at once; the public
   listeners keep accepting and serving for `ROLL_EDGE_DRAIN_DELAY` (40 s) while the NLB takes the
   node out, with the dashboard's server beside them until then, and each HTTP answer closes its
@@ -363,6 +368,17 @@ the host (`ROLL_CODE_RUNNER=docker`, the default), exactly as before.
   when it grew and fits, one PUT with `If-None-Match: *`). A build of code from outside the repo
   has no cache: its bundle names none, its `fetch` and its guard get no `--cache` flags, and no
   URL is signed for it.
+- **What a check used** (docs/code/proofs.md) is recorded for the repo's own code when this node
+  (`ROLL_CODE_FARGATE_WATCH=1`) and the check template's `fetch` container (the Docker label
+  `sh.roll.fetch.watch = "1"`) both say they can; the stack's `ChecksWatched` parameter sets
+  both, and is `false` by default. Its task is a copy of the check template of its own (family
+  hash with `"watch-1"`) in which `run` isn't essential and one volume more, `roll-used` at
+  `/roll-used`, holds the report. `fetch --watch` writes roll's watcher beside the env, `run`
+  starts under it, and `guard` is `roll-fetch pack` on that one folder. Once `run` has exited 0
+  the node asks for the report as it does for a browser's results: a presigned PUT for
+  `code/runs/<run>.used.tgz` with the task's token, read back within `ci_watch::MAX_REPORT`, then
+  deleted. A report that can't be read never changes the check's result: its pass just stands for
+  nothing.
 - **A preview's browser** (docs/previews.md, "Checks on the fleet") is a task of its own when
   this node (`ROLL_CODE_FARGATE_BROWSER=1`) and the preview template's `fetch` container (the
   Docker label `sh.roll.fetch.browser = "1"`) both say it can; the stack's `PreviewsBrowser`
@@ -663,7 +679,7 @@ The contract between the stack, the image and rolld. Each setting is a flag with
 | `ROLL_DASHBOARD_ASSETS_BUCKET` (the dashboard container) | `ROLL_S3_BUCKET` | where a local miss under `/assets/` is looked up, at `dashboard/assets/<name>` (`ROLL_DASHBOARD_ASSETS_PREFIX`): another build's chunks during a roll. Unset: a miss is a 404 |
 | `ROLL_EDGE_DRAIN_DELAY` | `40` | seconds the public listeners keep serving after `/healthz` starts failing |
 | `ROLL_EDGE_ORIGIN_PULL` | `1` (the default outside dev mode) | Cloudflare's origin-pull certificate required on proxied hostnames |
-| `ROLL_DRAIN_TIMEOUT` | `90` | seconds a stopping node waits for its leases to move; `ROLL_CODE_DRAIN_TIMEOUT` stays an alias |
+| `ROLL_DRAIN_TIMEOUT` | `90` | seconds a stopping node waits for its leases to move, behind the edge 70 at most (`crates/rolld/src/last_flush.rs`); `ROLL_CODE_DRAIN_TIMEOUT` stays an alias |
 | `ROLL_LOG_FORMAT` | `json` | one JSON object per line, with access lines and metrics (see "Logs") |
 | `ROLL_QUEUES_USER`, `ROLL_QUEUES_PASSWORD` | `roll-admin`, generated in Secrets Manager | roll queues' admin login (guest/guest is refused behind the edge) |
 | `ROLL_CODE_PREVIEW_DOMAIN` | `roll.site` | previews answer on `chg-<id>.roll.site` |
@@ -675,6 +691,7 @@ The contract between the stack, the image and rolld. Each setting is a flag with
 | `ROLL_CODE_FARGATE_SPOT` | `1` (`ChecksOnSpot`) | checks on Fargate Spot |
 | `ROLL_CODE_FARGATE_PREVIEW_PORT` | `9970` | where nodes reach a preview task |
 | `ROLL_CODE_FARGATE_BUCKET`, `_PREFIX` | `ROLL_S3_BUCKET`, `code/runs/` | where bundles go |
+| `ROLL_CODE_FARGATE_WATCH` | unset (`1` with `ChecksWatched=true`) | which files a trusted check used is recorded, so its pass stands until one changes (docs/code/proofs.md); the check template's `fetch` container has to say so too (`sh.roll.fetch.watch`) |
 | `ROLL_CODE_FARGATE_BUILDS`, `_BUILDS_PREFIX` | `1`, `code/builds/` | a preview's `build` kept once per revision for a service with `build_keeps = "tree"`, and where (docs/previews.md, "On the fleet"); the preview template's `fetch` container has to say so too (`sh.roll.fetch.builds`) |
 | `ROLL_CODE_FARGATE_BROWSER` | unset (`1` with `PreviewsBrowser=true`) | a preview's browser as a task of its own, for screenshots and the visual review (docs/previews.md, "Checks on the fleet"); the preview template's `fetch` container has to say so too (`sh.roll.fetch.browser`) |
 | `ROLL_CODE_FARGATE_CLOSED_SUBNETS`, `_CLOSED_SECURITY_GROUP` | unset (with `PreviewsClosedEgress=true`: the closed VPC's subnets and `ClosedSecurityGroup`) | where a preview held to roll's products runs, with no public IP (docs/previews.md, "Roll-only egress on the fleet"); unset, such a preview doesn't start |
@@ -692,7 +709,10 @@ planes, WebSockets), 5432, 6379, 9092, 9042, 5671, 8883, 61614 and 5551, each to
 the node. The NLB's health check is `GET http://<node>:7070/healthz`: 200 while the node serves and
 isn't draining. It runs every 5 s and takes a node out after 2 failures, so a stopping node keeps
 serving for at least 15 s after `/healthz` starts failing before it closes listeners. The ECS stop
-timeout is 120 s (drain 90 + NLB 10–15 + margin), which also fits inside Spot's two-minute notice.
+timeout is 120 s, which also fits inside Spot's two-minute notice: 70 for the drain (the wait for
+the NLB included), about 20 for the last clients and requests, 12 for what the products still have
+to store, and 7 for audit rows and margin, after which the process ends itself. That leaves 10,
+since the 120 start before the process hears of the stop.
 
 The instances are the NLB's targets (an ECS service attaches at most five target groups; there are
 nine ports), registered by the instance group. Client IP preservation is off: client addresses

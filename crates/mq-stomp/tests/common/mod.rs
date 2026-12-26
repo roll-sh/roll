@@ -25,14 +25,18 @@ impl Harness {
     }
 
     /// `durable`: a file-backed log in a temp dir instead of memory.
-    pub async fn with(mut config: mq_stomp::Config, durable: bool) -> Self {
-        let _ = tracing_subscriber::fmt().with_env_filter("mq_stomp=debug,mq_core=info").with_test_writer().try_init();
+    pub async fn with(config: mq_stomp::Config, durable: bool) -> Self {
         let dir = durable.then(|| tempfile::tempdir().unwrap());
         let logs: Arc<dyn mq_core::log::LogStore> = match &dir {
             Some(d) => FileStore::new(d.path().join("logs")),
             None => MemStore::new(),
         };
-        let broker = Broker::start(BrokerConfig::default(), MemMeta::new(), logs).await.unwrap();
+        Harness { _dir: dir, ..Self::on(config, BrokerConfig::default(), logs).await }
+    }
+
+    pub async fn on(mut config: mq_stomp::Config, bc: BrokerConfig, logs: Arc<dyn mq_core::log::LogStore>) -> Self {
+        let _ = tracing_subscriber::fmt().with_env_filter("mq_stomp=debug,mq_core=info").with_test_writer().try_init();
+        let broker = Broker::start(bc, MemMeta::new(), logs).await.unwrap();
         // Bind the configured IP (0.0.0.0 for Docker tests) on a free port.
         let listener = tokio::net::TcpListener::bind((config.listen.ip(), 0)).await.unwrap();
         config.listen = listener.local_addr().unwrap();
@@ -41,7 +45,7 @@ impl Harness {
         let al = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let amqp = al.local_addr().unwrap();
         tokio::spawn(mq_amqp::serve_listener(broker.clone(), al, mq_amqp::ServerConfig { listen: amqp, amqp10: None }));
-        Harness { broker, addr, amqp, _dir: dir }
+        Harness { broker, addr, amqp, _dir: None }
     }
 
     pub async fn client(&self) -> Client {

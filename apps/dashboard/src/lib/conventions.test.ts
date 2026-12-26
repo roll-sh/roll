@@ -375,6 +375,8 @@ const ENTRY_ALLOWED = new Set([
   "@/lib/code-shell",
   "@/lib/code-names",
   "@/lib/code-meta",
+  // Which paths an opened card reads first, not the clients that read them.
+  "@/lib/first-asks",
   // Skeletons small enough to show before the page's chunk.
   "@/components/repo/table-skeleton",
   "@/components/repo/public-header",

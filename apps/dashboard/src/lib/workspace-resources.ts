@@ -8,8 +8,8 @@
 import { openHref } from "@/components/resource/address";
 import { appLogo } from "./app-logo";
 import type { Logo } from "./logos";
+import { mcpLogo } from "./mcp-logo";
 import type { Look } from "./look";
-import { holdsPassword } from "./new-password";
 import { resourceKey } from "./resource-key";
 import type { Upstream } from "./mcp-gateway-api";
 import { standingOf, upstreamsApi } from "./mcp-upstreams";
@@ -22,15 +22,11 @@ import type { NosqlDb } from "./nosql-api";
 import { DIALECT_LABEL, nosqlDatabasesApi } from "./nosql-databases";
 import type { RedisDb } from "./redis-api";
 import { redisDatabasesApi, redisLook } from "./redis-databases";
-import type { MysqlDb } from "./mysql-api";
 import type { SearchCluster } from "./search-api";
 import { clustersApi, formatCount, searchLook } from "./search-clusters";
 import { ApiError, api, callQuiet, formatBytes, maskUri, streams, type Product, type Project as PgProject, type StreamInfo } from "./roll-api";
 import { unlessClosed } from "./not-open";
 import { qapi, type VHost } from "./queues-api";
-import type { ServerlessDb } from "./serverless-api";
-import { serverlessApi, type ServerlessKind } from "./serverless-databases";
-import type { SqliteDb } from "./sqlite-api";
 import type { Bucket } from "./storage-api";
 import { tasksServersApi, type TasksServer } from "./tasks-servers";
 import { productName } from "./access-approvals";
@@ -207,32 +203,6 @@ function redis(d: RedisDb): ResourceView {
   };
 }
 
-/** One of roll sqlite's or roll mysql's. Neither is ever on or off: it's there when somebody asks. */
-function serverless(kind: ServerlessKind, d: ServerlessDb, at: string): ResourceView {
-  return {
-    kind,
-    ref: d.id,
-    name: d.name,
-    parent: d.parent_id ?? undefined,
-    sub: at,
-    state: "online",
-    stateLabel: "Ready",
-    meta: formatBytes(d.size_bytes),
-    stats: [["size", formatBytes(d.size_bytes)]],
-    used: d.last_used_ms,
-    bytes: d.size_bytes,
-    connect: at,
-    href: openHref(`${kind}:${d.id}`),
-    facts: [
-      ["region", d.region],
-      ["size", formatBytes(d.size_bytes)],
-      ["goes back", d.history_days === 1 ? "1 day" : `${d.history_days} days`],
-    ],
-  };
-}
-const sqlite = (d: SqliteDb) => serverless("sqlite", d, d.url);
-const mysql = (d: MysqlDb) => serverless("mysql", d, `${d.connection.host}:${d.connection.port}`);
-
 function stream(s: StreamInfo): ResourceView {
   return {
     kind: "stream",
@@ -332,7 +302,7 @@ function search(c: SearchCluster): ResourceView {
     meta: formatBytes(c.stored_bytes),
     bytes: c.stored_bytes,
     stats: [
-      ["indices", String(c.indices)],
+      ["indexes", String(c.indices)],
       ["documents", formatCount(c.docs)],
       ["stored", formatBytes(c.stored_bytes)],
     ],
@@ -341,7 +311,7 @@ function search(c: SearchCluster): ResourceView {
     facts: [
       ["engine", engine],
       ["user", c.username],
-      ["indices", String(c.indices)],
+      ["indexes", String(c.indices)],
       ["documents", formatCount(c.docs)],
       ["sleeps after", c.idle_timeout_s ? `${Math.round(c.idle_timeout_s / 60)} min idle` : "never"],
     ],
@@ -469,6 +439,7 @@ export function mcpUpstream(u: Upstream): ResourceView {
     name: u.name,
     project: u.project ?? undefined,
     sub: u.origin.replace(/^https?:\/\//, ""),
+    logo: mcpLogo(u.origin),
     state: { good: "online", quiet: "idle", bad: "failed" }[is.tone] as ResourceState,
     stateLabel: is.says,
     meta: `${u.tools.length} ${u.tools.length === 1 ? "tool" : "tools"}`,
@@ -566,9 +537,9 @@ function readList(k: ResourceKind): Promise<ResourceView[]> {
     case "redis":
       return redisDatabasesApi.list().then((l) => l.map(redis));
     case "sqlite":
-      return serverlessApi.list("sqlite").then((l) => l.map(sqlite));
     case "mysql":
-      return serverlessApi.list("mysql").then((l) => l.map(mysql));
+      // Only a roll that runs them loads it.
+      return import("./serverless-databases").then((m) => m.serverlessViews(k));
     case "stream":
       return streams.list().then((l) => l.map(stream));
     case "bucket":
@@ -748,48 +719,6 @@ export type Like = { backups?: false; pg_version?: number; dialect?: NosqlDb["di
 /** What a create answers when the thing was made and couldn't be put in its project: why, in a sentence. */
 export const outsideWhy = (answer: object) => (answer as { workspace_error?: string }).workspace_error?.replace(/^(created|restored), but not put in the workspace project: /, "");
 
-/** Creates the resource in its product: its ref, and why it isn't in the project where rolld says so. `projectId`: the
- * project it's made in, which every product is told: a member's role there decides, and its people get in. */
-export async function createResource(kind: ResourceKind, name: string, projectId?: string, { pg_version, queue_type, backups, ...nosql }: Like = {}): Promise<{ ref: string; outside?: string }> {
-  const is = (ref: string, answer: object) => ({ ref, outside: outsideWhy(answer) });
-  const id = <T extends { id: string }>(made: T) => is(made.id, made);
-  switch (kind) {
-    case "postgres":
-      return id(await api.createProject(name, pg_version, projectId));
-    case "redis":
-      return id(await redisDatabasesApi.create(name, {}, projectId));
-    case "sqlite":
-    case "mysql":
-      return id(await serverlessApi.create(kind, name, projectId));
-    case "stream":
-      return id(await streams.create(name, projectId));
-    case "bucket": {
-      const made = await bucketsApi.createBucket(name, {}, projectId);
-      return is(made.name, made);
-    }
-    case "nosql":
-      return id(await nosqlDatabasesApi.create({ name, ...nosql }, projectId));
-    case "search": {
-      const hold = holdsPassword();
-      const made = await clustersApi.create(name, backups === false ? { backups } : {}, projectId);
-      hold(made.id, made.password);
-      return id(made);
-    }
-    case "queue": {
-      const made = await qapi.createVhost({ name, default_queue_type: queue_type }, projectId);
-      return is(made.ref ?? made.name, made);
-    }
-    case "tasks":
-      return id(await tasksServersApi.create(name, projectId));
-    case "repo":
-      throw new Error("A repository is added with its own sheet: Add, then Repository.");
-    case "service":
-      throw new Error("A service needs a source: make it with New service.");
-    case "mcp_upstream":
-      throw new Error("An MCP server is registered with its own form: Add, then MCP server.");
-  }
-}
-
 // ── this month's spend ──
 
 /** Dollars as a bill shows them: cents, and whole dollars from $1,000. Less than a cent is still something. */
@@ -878,7 +807,7 @@ export async function spentThisMonth(kind: ResourceKind, ref: string, m: Month, 
       return { usd: (await redisDatabasesApi.usage(ref, days)).cost.total_usd };
     case "sqlite":
     case "mysql":
-      return { usd: (await serverlessApi.usage(kind, ref, days)).cost.total_usd };
+      return { usd: (await (await import("./serverless-databases")).serverlessApi.usage(kind, ref, days)).cost.total_usd };
     case "nosql":
       return { usd: (await nosqlDatabasesApi.usage(ref, days)).cost.total_usd };
     case "search":

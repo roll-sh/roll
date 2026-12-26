@@ -289,7 +289,7 @@ impl Control {
                     Value::Object(_) => v.to_string(),
                     _ => return Err(invalid("policy must be a bucket policy document (a JSON object)")),
                 };
-                let public = s3_server::validate_bucket_policy(&text, &b.name).map_err(|m| invalid(format!("invalid bucket policy: {m}")))?;
+                let public = s3_server::check_new_bucket_policy(&text, &b.name).map_err(|m| invalid(format!("invalid bucket policy: {m}")))?;
                 if public && block.block_public_policy {
                     return Err(invalid("this policy grants public access, which is blocked (BlockPublicPolicy)"));
                 }

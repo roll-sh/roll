@@ -70,6 +70,12 @@ impl apps_control::integrations::Packages for Registry {
 }
 
 async fn start_with(registry: bool) -> T {
+    start_behind(registry, |router, _, _, _| router).await
+}
+
+/// [`start_with`], its routes behind what `gate` puts in front of them (given the workspace, roll
+/// apps and the data directory).
+async fn start_behind(registry: bool, gate: impl FnOnce(axum::Router, Arc<roll_workspace::Workspace>, Arc<Apps>, &std::path::Path) -> axum::Router) -> T {
     let data = tempfile::tempdir().unwrap();
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api = format!("http://{}", l.local_addr().unwrap());
@@ -95,7 +101,7 @@ async fn start_with(registry: bool) -> T {
     };
     let apps = Apps::new(cfg, store, deps);
     apps.start();
-    let mut router = apps_control::api::router(apps.clone()).merge(roll_workspace::router(ws));
+    let mut router = apps_control::api::router(apps.clone()).merge(roll_workspace::router(ws.clone()));
     if registry {
         let owners = Arc::new(packages_control::fake::FakeOwners::new());
         let creds = Arc::new(packages_control::fake::FakeCredentials::new());
@@ -109,6 +115,7 @@ async fn start_with(registry: bool) -> T {
         let host = api.trim_start_matches("http://").to_string();
         apps.set_packages(Arc::new(Registry { pk, owners, creds, acme, host, url: api.clone() }));
     }
+    let router = gate(router, ws, apps, data.path());
     tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
     T { api, work: tempfile::tempdir().unwrap(), _data: data }
 }
@@ -167,6 +174,146 @@ impl T {
         all.extend_from_slice(args);
         serde_json::from_str(&self.ok(&all).await).unwrap_or_else(|e| panic!("{e}: {args:?}"))
     }
+}
+
+/// The one person of [`a_projects_owner_makes_its_services_and_databases`]: bo, who isn't roll's
+/// admin.
+struct Bo;
+
+impl Bo {
+    fn signed_in(user: &str) -> Option<roll_auth::SignedIn> {
+        (user == "usr_bo").then(|| roll_auth::SignedIn { user: "usr_bo".into(), handle: "bo".into(), admin: false, code_owner: None, fresh_until: 0, session: String::new() })
+    }
+}
+
+impl roll_auth::Sessions for Bo {
+    fn cookie(&self) -> &str {
+        "roll_session"
+    }
+    fn resolve<'a>(&'a self, _token: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::Session>, String>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn person<'a>(&'a self, user: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::SignedIn>, String>> {
+        Box::pin(async move { Ok(Bo::signed_in(user)) })
+    }
+    fn person_now(&self, user: &str) -> Result<Option<roll_auth::SignedIn>, String> {
+        Ok(Bo::signed_in(user))
+    }
+}
+
+impl roll_workspace::People for Bo {
+    fn person(&self, user: &str) -> Option<roll_workspace::Person> {
+        Bo::signed_in(user).map(|p| roll_workspace::Person { handle: p.handle, email: Some("bo@acme.test".into()), admin: false })
+    }
+}
+
+/// Somebody who isn't roll's admin works from the CLI in a project they own, behind rolld's gate
+/// (docs/members.md): `roll up`, `roll apps function` and `roll up --all` make its services, and
+/// the databases its roll.toml declares are at home in it. With a token of theirs for that project,
+/// and with one whose rules name everything. Neither makes anything in a project they aren't in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_projects_owner_makes_its_services_and_databases() {
+    let mut made = None;
+    let t = start_behind(false, |router, ws, apps, data| {
+        ws.set_people(Arc::new(Bo));
+        let shop = ws.create("usr_bo", "shop", "", None).unwrap().id;
+        let theirs = ws.create("usr_ada", "theirs", "", None).unwrap().id;
+        // What rolld tells the gate about roll apps (`crates/rolld/src/access.rs`).
+        let mut resolvers = roll_access::Resolvers { workspace: Some(Arc::new(roll_access::WorkspaceResolver(ws.clone()))), ..Default::default() };
+        let a = apps.clone();
+        resolvers.project_fn("apps", move |id: &str| Ok(a.store.service_any(id).ok().map(|(s, _)| s.project)));
+        let a = apps.clone();
+        resolvers.protected_fn("apps", move |id: &str, env: &str| a.env_protected(id, env));
+        resolvers.protected_whole("apps", move |id: &str| apps.service_protected(id));
+        let config = roll_access::Config { locked: true, ..Default::default() };
+        let access = roll_access::Access::open(&code_sql::Target::Sqlite(data.join("access.db")), Default::default(), config, resolvers).unwrap();
+        let _ = access.people.set(Arc::new(Bo));
+        let _ = access.workspace.set(ws.clone());
+        let token = |name: &str, resources: Value| {
+            let rules = serde_json::json!([{ "product": "*", "resources": resources, "actions": { "read": "allow", "write": "allow", "reveal": "allow", "deploy": "allow", "admin": "allow" } }]);
+            let new = roll_access::store::NewGrant { name: name.into(), rules: serde_json::from_value(rules).unwrap(), ..Default::default() };
+            access.store.create(&new, roll_auth::GrantKind::Token, "usr_bo", None, Some("usr_bo")).unwrap().1
+        };
+        let tokens = [token("shop", serde_json::json!([{ "project": shop }])), token("everything", serde_json::json!("*"))];
+        let rules = ["/v1/workspace", "/v1/apps/services", "/v1/apps/projects", "/v1/redis"].map(|route| roll_auth::Rule { route, access: roll_auth::Access::User("their projects") }).to_vec();
+        let gate = roll_auth::Gate::with_sessions(Some(roll_auth::AdminToken::new("operator-token-0123456789abcdef-0123").unwrap()), rules, Arc::new(Bo), roll_auth::Origins::Local, "http://localhost:3000");
+        gate.set_authorizer(Arc::new(roll_access::evaluate::Evaluator(access)));
+        // A stand-in for Redis' routes: each database it makes has an id of its own.
+        let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let redis = axum::Router::new().route(
+            "/v1/redis/databases",
+            axum::routing::get(|| async { axum::Json(serde_json::json!([])) }).post(move |axum::Json(b): axum::Json<Value>| async move {
+                let id = format!("rds_{}", n.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+                (axum::http::StatusCode::CREATED, axum::Json(serde_json::json!({ "id": id, "name": b["name"] })))
+            }),
+        );
+        made = Some((ws, shop, theirs, tokens));
+        router.merge(redis).layer(axum::middleware::from_fn_with_state(gate, roll_auth::check))
+    })
+    .await;
+    let (ws, shop, theirs, tokens) = made.unwrap();
+    let roll = |token: &str, dir: &str, args: &[&str]| {
+        let mut c = tokio::process::Command::new(env!("CARGO_BIN_EXE_roll"));
+        c.args(args).current_dir(t.work.path().join(dir)).env("ROLL_API_URL", &t.api).env("ROLL_TOKEN", token).env_remove("ROLL_ADMIN_TOKEN").env_remove("ROLL_API_KEY").stdin(Stdio::null());
+        async move {
+            let out = c.output().await.unwrap();
+            (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+        }
+    };
+    for (i, token) in tokens.iter().enumerate() {
+        let dir = |name: &str| {
+            let d = t.work.path().join(format!("{name}-{i}"));
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        };
+        std::fs::write(dir("web").join("package.json"), r#"{"scripts":{"start":"node server.js"}}"#).unwrap();
+        std::fs::write(dir("fn").join("hello.ts"), "export default () => new Response('hi')\n").unwrap();
+        std::fs::write(dir("all").join("roll.toml"), format!("[apps.site-{i}]\nimage = \"nginx:1.27\"\n[databases.cache-{i}]\nkind = \"redis\"\n")).unwrap();
+        let hello = format!("hello-{i}");
+        for (dir, args) in [("web", vec!["up", "-p", "shop"]), ("fn", vec!["apps", "function", "hello.ts", "--name", &hello, "-p", "shop"]), ("all", vec!["up", "--all", "-p", "shop"])] {
+            let (ok, said) = roll(token, &format!("{dir}-{i}"), &args).await;
+            assert!(ok, "roll {args:?}: {said}");
+        }
+        assert_eq!(ws.home_of(roll_workspace::Kind::Redis, &format!("rds_{i}")).unwrap().as_deref(), Some(shop.as_str()), "at home in the project");
+        let (ok, said) = roll(token, "", &["apps", "create", "stray", "-p", &theirs, "--image", "nginx:1.27"]).await;
+        assert!(!ok && !said.contains("svc_"), "a project they aren't in: {said}");
+    }
+    // A database by itself: in the project it names, or the one of this directory's app.
+    for (n, dir, args) in [(2, "", vec!["redis", "create", "extra", "--project", "shop"]), (3, "web-0", vec!["redis", "create", "beside"])] {
+        let (ok, said) = roll(&tokens[0], dir, &args).await;
+        assert!(ok, "roll {args:?}: {said}");
+        assert_eq!(ws.home_of(roll_workspace::Kind::Redis, &format!("rds_{n}")).unwrap().as_deref(), Some(shop.as_str()), "{said}");
+    }
+    // The operator's token isn't decided by a project: what it makes there is its members' as well.
+    std::fs::create_dir_all(t.work.path().join("ours")).unwrap();
+    std::fs::write(t.work.path().join("ours/roll.toml"), "[apps.site-ours]\nimage = \"nginx:1.27\"\n[databases.cache-ours]\nkind = \"redis\"\n").unwrap();
+    for (n, dir, args) in [(4, "", vec!["redis", "create", "ours", "--project", "shop"]), (5, "ours", vec!["up", "--all", "-p", "shop"])] {
+        let (ok, said) = roll("operator-token-0123456789abcdef-0123", dir, &args).await;
+        assert!(ok, "the operator's {args:?}: {said}");
+        let made = format!("rds_{n}");
+        assert_eq!(ws.home_of(roll_workspace::Kind::Redis, &made).unwrap().as_deref(), Some(shop.as_str()), "{said}");
+        assert!(ws.get(roll_workspace::Scope::All, &shop).unwrap().resources.iter().any(|r| r.r#ref == made), "on its canvas: {said}");
+    }
+    let (ok, said) = roll(&tokens[0], "", &["redis", "create", "nowhere"]).await;
+    assert!(!ok && said.contains("--project <name or id>"), "in no project, it says to name one: {said}");
+    let (ok, said) = roll(&tokens[1], "", &["redis", "create", "stray", "--project", &theirs]).await;
+    assert!(!ok, "a project they aren't in: {said}");
+    // A link that came with the repo names no project: whoever wrote it would choose where it goes.
+    let web = t.work.path().join("web-0");
+    let git = |args: &[&str]| assert!(std::process::Command::new("git").args(args).current_dir(&web).status().unwrap().success(), "git {args:?}");
+    git(&["init", "-q"]);
+    git(&["add", "-f", ".roll/app.json"]);
+    let (ok, said) = roll(&tokens[0], "web-0", &["redis", "create", "astray"]).await;
+    assert!(!ok && !said.contains("the project of"), "{said}");
+    // Nor one whose folder is a symlink there, which git doesn't know under the file's name.
+    std::fs::rename(web.join(".roll"), web.join("theirs")).unwrap();
+    std::os::unix::fs::symlink("theirs", web.join(".roll")).unwrap();
+    git(&["add", "-A", "-f"]);
+    let (ok, said) = roll(&tokens[0], "web-0", &["redis", "create", "astray"]).await;
+    assert!(!ok && !said.contains("the project of"), "{said}");
+    let (_, list) = roll(&tokens[0], "", &["--json", "apps", "list", "-p", "shop"]).await;
+    let names: std::collections::BTreeSet<String> = serde_json::from_str::<Value>(&list).unwrap_or_else(|e| panic!("{e}: {list}")).as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap().to_string()).collect();
+    assert_eq!(names, ["web-0", "hello-0", "site-0", "web-1", "hello-1", "site-1", "site-ours"].map(String::from).into(), "{list}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -353,9 +500,11 @@ async fn a_local_tree_is_planned_before_anything_is_made() {
     assert_eq!(t.json(&["plan", "web", "-e", "staging"]).await["start"], "node server.js");
     std::fs::write(app.join("roll.toml"), "[app.run]\nmin_instaces = 1\n").unwrap();
     let (code, _, err) = t.run(&["plan", "web"]).await;
-    assert!(code != Some(0) && err.contains("min_instaces"), "{err}");
+    // Named by its place, never by what's written there.
+    let said = "run's setting 1 (in name order) isn't a run setting roll knows";
+    assert!(code != Some(0) && err.contains(said), "{err}");
     let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_roll")).args(["up", "web", "-p", "acme"]).current_dir(t.work.path()).env("ROLL_API_URL", &t.api).env_remove("ROLL_API_KEY").output().await.unwrap();
-    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("min_instaces"), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains(said), "{}", String::from_utf8_lossy(&out.stderr));
     std::fs::remove_file(app.join("roll.toml")).unwrap();
     // A tree nothing builds: said before any project or service is made.
     std::fs::create_dir_all(t.work.path().join("empty")).unwrap();

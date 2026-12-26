@@ -5,7 +5,7 @@
 //!
 //! One lease holder sweeps each queue. Claims still protect individual items across a handoff.
 
-use crate::access::{Action, Caller, Scope};
+use crate::access::{Action, Caller, Scope, Takes};
 use crate::envs;
 use crate::links::{Link, Mode, SourceFailed};
 use crate::write::{Applied, Item, ItemAction, retire, seal_parts};
@@ -58,6 +58,10 @@ pub struct Rotation {
     /// Why the last scheduled rotation failed, until one works.
     pub last_error: Option<String>,
     pub failed_at: Option<i64>,
+    /// It leaked, and roll couldn't tell whether a new one may be made (`last_error` says what it
+    /// couldn't check): it asks again by itself, and makes one as soon as it may.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub waiting: bool,
 }
 
 /// What [`Secrets::retire_previous_now`] did.
@@ -333,6 +337,7 @@ impl Secrets {
                 next_due: issued_at.and_then(|at| link.next_rotation(at, now)),
                 last_error: error,
                 failed_at,
+                waiting: waits(Some(&state)),
             });
         }
         Ok(out)
@@ -370,7 +375,9 @@ impl Secrets {
         // As ending one: whoever may delete there, or the caller it was issued to (the person,
         // through any of their sessions and tokens: `Secrets::yours`) while it may still reveal there (keeping another's credential alive is as much theirs to decide).
         let at = Scope::at(project, &env, &l.path);
-        if !caller.allows(Action::Delete, &at) {
+        // Whoever may, it keeps a credential read there alive.
+        caller.kept(Action::Reveal, &at)?;
+        if !caller.allows(Action::Delete, &at.takes(Takes::Nothing)) {
             caller.need(Action::Reveal, &at)?;
             let by: Option<String> = self.db.read(|c| c.query_row("SELECT issued_by FROM leases WHERE id = ?", [id], |r| r.get(0)))?;
             if !by.map(|b| self.yours(&b, caller)).transpose()?.unwrap_or(false) {
@@ -418,7 +425,8 @@ impl Secrets {
         self.project(project)?;
         let l = self.lease(project, id)?;
         let env = l.environment;
-        let at = Scope::at(project, &env, &l.path);
+        // Ending a credential deletes nothing that's kept there: no guardrail stops it.
+        let at = Scope::at(project, &env, &l.path).takes(Takes::Nothing);
         if !caller.allows(Action::Delete, &at) {
             caller.need(Action::Reveal, &at)?;
             let by: Option<String> = self.db.read(|c| c.query_row("SELECT issued_by FROM leases WHERE id = ?", [id], |r| r.get(0)))?;
@@ -427,16 +435,22 @@ impl Secrets {
             }
         }
         // A credential the product can't end early (a bound Kubernetes token) keeps working.
-        let note = match &l.link {
-            Some(link) if self.links.get(&link.kind).is_ok_and(|p| !p.revocable(link)) => format!(" (a {} credential can't be ended early: it works until it expires)", link.kind),
-            _ => String::new(),
-        };
+        let note = l.link.as_ref().map(|l| self.outlives(l)).unwrap_or_default();
         match self.revoke_one(id)? {
             true => {
                 self.audit_now(project, caller, "lease.revoke", Some(&env), None, &[], &format!("revoked {id}{note}"));
                 Ok(())
             }
             false => Err(Error::Conflict("conflict", format!("{id} is already revoked"))),
+        }
+    }
+
+    /// What a log line about ending `link`'s credential adds when the product can't end it early
+    /// ([`crate::links::LinkProvider::revocable`]).
+    pub(crate) fn outlives(&self, link: &Link) -> String {
+        match self.links.get(&link.kind) {
+            Ok(p) if !p.revocable(link) => format!(" (a {} credential can't be ended early: it works until it expires)", link.kind),
+            _ => String::new(),
         }
     }
 
@@ -553,9 +567,229 @@ impl Secrets {
         let out = self.rotate_now(project, slug, path, key, caller, true, false, revoke);
         match &out {
             Ok(_) => self.note_rotation(project, slug, path, key, None, true),
+            // Ended meanwhile (its resource moved, or another node did): what ended it said why.
+            Err(Error::Conflict("stale", _)) if self.link_state(project, slug, path, key).is_ok_and(|s| ended(s.as_ref())) => {}
             Err(e) => self.note_rotation(project, slug, path, key, Some(&e.to_string()), true),
         }
         out
+    }
+
+    /// What `key`'s managed link says of its credential now.
+    fn link_state(&self, project: &str, slug: &str, path: &str, key: &str) -> Result<Option<Json>> {
+        let state: Option<String> = self.db.read(|c| {
+            let env = envs::by_slug(c, project, slug)?;
+            Ok::<_, Error>(c.query_row("SELECT link_state FROM secrets WHERE env_id = ? AND path = ? AND key = ? AND owner = ''", [&env.id, path, key], |r| r.get(0)).optional()?.flatten())
+        })?;
+        Ok(state.and_then(|s| serde_json::from_str(&s).ok()))
+    }
+
+    /// [`Secrets::note_rotation`] for a rotation refused before anything was issued. A leak's is
+    /// noted by [`Secrets::rotate_leaked`].
+    fn note_refused(&self, project: &str, slug: &str, path: &str, key: &str, why: &str, leak: bool) {
+        if !leak {
+            self.note_rotation(project, slug, path, key, Some(why), false);
+        }
+    }
+
+    /// End a managed credential that nothing may take the place of (`why`): a leaked one whose
+    /// linker, or project, no longer reaches the resource, or one whose resource moved to another
+    /// project (moves.rs). It's retired now on every key that holds it, and revoked once that
+    /// commits (a failed revoke is the sweeper's). The keys keep their value, which opens nothing
+    /// any more, until someone who may writes the link again: that issues a new one
+    /// ([`Secrets::prepare`]). Answers `why` with what became of the credential.
+    ///
+    /// [`Ends::Unsure`]: a leaked one all the same, when roll couldn't tell whether they still
+    /// reach it. Its keys wait for a new one, in the same write, so no restart forgets them, and
+    /// [`Secrets::sweep_waiting`] makes it once the lookup answers yes. A clear no (another call
+    /// of this) ends the wait.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn end_credential(&self, project: &str, slug: &str, (path, key): (&str, &str), link: &Link, state: Option<&Json>, caller: &Caller, why: String, ends: Ends) -> Result<String> {
+        let revocable = self.links.get(&link.kind)?.revocable(link);
+        // An answer after all: a new one isn't on its way any more.
+        let answered = state.filter(|s| ends != Ends::Unsure && waits(Some(s))).map(|s| self.keep_waiting(project, slug, (path, key), s, false)).transpose()?;
+        let state = answered.as_ref().map(|(s, _)| s).or(state);
+        let said = match state {
+            Some(s) if ended(Some(s)) => Some(already_ended(Some(s), &why)),
+            Some(s) if s.get("handle").is_some() && !revocable && ends == Ends::Unsure => return Ok(format!("{}{}", self.wait_on(project, slug, (path, key), s, &why)?, self.outlives(link))),
+            Some(s) if s.get("handle").is_some() && !revocable => Some(format!("{why}{}", self.outlives(link))),
+            Some(s) if s.get("handle").is_some() => None,
+            _ => Some(why.clone()),
+        };
+        if let Some(said) = said {
+            // Nothing's left to end, but what its keys say has changed.
+            if let Some((_, others)) = &answered {
+                self.note_rotation(project, slug, path, key, Some(&said), false);
+                self.note_others(project, slug, others, &said);
+            }
+            return Ok(said);
+        }
+        let Some(state) = state else { return Ok(why) };
+        let cred = state.get("credential").and_then(Json::as_str);
+        let handle = &state["handle"];
+        let now = self.db.now_ms()?;
+        let mut left = state.clone();
+        if let Some(s) = left.as_object_mut() {
+            s.remove("handle");
+            s.remove("sealed");
+            s.insert("ended_at".into(), now.into());
+            if ends == Ends::Moved {
+                s.insert("ended_for".into(), MOVED.into());
+            }
+            if ends == Ends::Unsure {
+                s.insert(WAITING.into(), true.into());
+            }
+        }
+        let said: String = already_ended(Some(&left), &why).chars().take(300).collect();
+        let (held, due) = self.db.write(|c| {
+            if ends == Ends::Moved && !self.moved_away(project, &link.kind, &link.r#ref)? {
+                return Err(Error::Conflict("stale", format!("{} {} moved back meanwhile", link.kind, link.r#ref)));
+            }
+            let env = envs::by_slug(c, project, slug)?;
+            let row: Option<Option<String>> = c.query_row("SELECT link_state FROM secrets WHERE env_id = ? AND path = ? AND key = ? AND owner = ''", [&env.id, path, key], |r| r.get(0)).optional()?;
+            if row.flatten().and_then(|s| serde_json::from_str::<Json>(&s).ok()).as_ref().and_then(|s| s.get("handle")) != Some(handle) {
+                return Err(Error::Conflict("stale", format!("{key} was rotated or changed meanwhile")));
+            }
+            let mut held: Vec<crate::write::Held> = vec![];
+            for (p, k, _) in sharing(c, &env.id, path, key, cred, None)? {
+                let version = c.query_row("SELECT version FROM secrets WHERE env_id = ? AND path = ? AND key = ? AND owner = ''", [&env.id, &p, &k], |r| r.get(0))?;
+                c.execute("UPDATE secrets SET link_state = ? WHERE env_id = ? AND path = ? AND key = ? AND owner = ''", params![crate::json(&left), env.id, p, k])?;
+                held.push((p, k, version));
+            }
+            retire(c, &env, link, (handle, None), &held, &caller.principal, now, now)?;
+            match ends {
+                Ends::Leaked | Ends::Unsure => {
+                    let what = if ends == Ends::Leaked { "made no new one" } else { "a new one waits" };
+                    crate::audit::record(c, self.keys()?, project, caller, "secrets.rotate", Some(slug), Some(path), &[key.to_string()], &format!("ended {key}'s leaked credential, and {what}: {why}"), now)?;
+                }
+                // Said on Health, in the feed and in the audit log with the write itself, so a node
+                // that stops here left nothing unsaid: a row for each folder that held it.
+                Ends::Moved => {
+                    let mut folders: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
+                    for (p, k, _) in &held {
+                        c.execute("UPDATE secrets SET rotation_error = ?, rotation_failed_at = ? WHERE env_id = ? AND path = ? AND key = ? AND owner = ''", params![said, now, env.id, p, k])?;
+                        folders.entry(p).or_default().push(k.clone());
+                    }
+                    for (p, keys) in folders {
+                        let event = crate::events::Event::new(crate::events::Kind::RotationFailed, serde_json::json!({ "reason": said, "via": MOVED }));
+                        crate::audit::record_event(c, self.keys()?, project, caller, "secrets.rotate", Some(slug), Some(p), &keys, &format!("ended the login of {}: {} {} moved to another project", keys.join(", "), link.kind, link.r#ref), now, event)?;
+                    }
+                }
+            }
+            let due: Vec<String> = c.query("SELECT id FROM leases WHERE env_id = ? AND kind = 'retired' AND revoked_at IS NULL AND handle = ?", params![env.id, crate::json(handle)], |r| r.get(0))?;
+            Ok::<_, Error>((held, due))
+        })?;
+        let mut gone = true;
+        for id in due {
+            if let Err(e) = self.revoke_one(&id) {
+                tracing::warn!(%project, env = %slug, %key, "revoking an ended credential failed (the sweeper retries): {e}");
+                gone = false;
+            }
+        }
+        if ends == Ends::Moved {
+            return Ok(said);
+        }
+        let why = match (gone, ends) {
+            (true, _) => already_ended(Some(&left), &why),
+            (false, Ends::Unsure) => format!("A new credential is on its way, and roll keeps trying to end the leaked one. {why}, and asks again by itself"),
+            (false, _) => format!("No new credential was made, and roll keeps trying to end the leaked one. {why}"),
+        };
+        // The other keys it was in stopped with it, and say so too.
+        let others: Vec<(String, String)> = held.into_iter().filter(|(p, k, _)| !(p == path && k == key)).map(|(p, k, _)| (p, k)).collect();
+        self.note_others(project, slug, &others, &why);
+        Ok(why)
+    }
+
+    /// `why` a leaked credential stopped, or wasn't replaced, on the `others` of its keys: the one
+    /// it was asked for says so itself.
+    fn note_others(&self, project: &str, slug: &str, others: &[(String, String)], why: &str) {
+        for (p, k) in others {
+            self.note_rotation(project, slug, p, k, Some(why), true);
+        }
+    }
+
+    /// A leaked credential stays while whether a new one may be made can't be looked up (`why`),
+    /// and its keys wait for that one: what they say.
+    fn wait_on(&self, project: &str, slug: &str, at: (&str, &str), state: &Json, why: &str) -> Result<String> {
+        let said = format!("A new credential is on its way. {why}, and asks again by itself");
+        // Said once: it's asked about every pass.
+        if !waits(Some(state)) {
+            let (_, others) = self.keep_waiting(project, slug, at, state, true)?;
+            self.note_others(project, slug, &others, &said);
+        }
+        Ok(said)
+    }
+
+    /// Whether the keys on `key`'s credential (`state`) wait for a new one ([`waits`]), kept on each
+    /// of them: the link state they have now, and the others of them. Nothing on one that was
+    /// rotated or changed meanwhile.
+    fn keep_waiting(&self, project: &str, slug: &str, (path, key): (&str, &str), state: &Json, wait: bool) -> Result<(Json, Vec<(String, String)>)> {
+        let mut now = state.clone();
+        if let Some(s) = now.as_object_mut() {
+            match wait {
+                true => s.insert(WAITING.into(), true.into()),
+                false => s.remove(WAITING),
+            };
+        }
+        let cred = state.get("credential").and_then(Json::as_str);
+        let others = self.db.write(|c| {
+            let env = envs::by_slug(c, project, slug)?;
+            let mut others = vec![];
+            for (p, k, _) in sharing(c, &env.id, path, key, cred, None)? {
+                let kept = c.execute("UPDATE secrets SET link_state = ? WHERE env_id = ? AND path = ? AND key = ? AND owner = '' AND link_state = ?", params![crate::json(&now), env.id, p, k, crate::json(state)])?;
+                if kept == 1 && !(p == path && k == key) {
+                    others.push((p, k));
+                }
+            }
+            Ok::<_, Error>(others)
+        })?;
+        Ok((now, others))
+    }
+
+    /// Leaked credentials whose keys wait for a new one ([`Ends::Unsure`]): asked about again, and
+    /// made as soon as the lookup answers yes, one for each folder. One that couldn't be looked up
+    /// yet waits on, and a clear no ends the wait ([`Secrets::end_credential`]) and says so on its keys. How many got a
+    /// new one, and how many didn't on an answer.
+    fn sweep_waiting(&self) -> Result<(usize, usize)> {
+        let (mut rotated, mut failed) = (0, 0);
+        let mut seen = std::collections::BTreeSet::new();
+        for m in self.managed(&format!("s.link_state LIKE '%\"{WAITING}\":true%'"), None)? {
+            let cred = m.state.get("credential").and_then(Json::as_str).unwrap_or(&m.key).to_string();
+            // A folder before may have settled this one's too.
+            if !seen.insert((m.project.clone(), m.slug.clone(), m.path.clone(), cred.clone())) || !waits(self.link_state(&m.project, &m.slug, &m.path, &m.key)?.as_ref()) {
+                continue;
+            }
+            let was: Option<String> = self.db.read(|c| {
+                let env = envs::by_slug(c, &m.project, &m.slug)?;
+                Ok::<_, Error>(c.query_row("SELECT rotation_error FROM secrets WHERE env_id = ? AND path = ? AND key = ? AND owner = ''", [&env.id, &m.path, &m.key], |r| r.get(0)).optional()?.flatten())
+            })?;
+            let why = match self.rotate_now(&m.project, &m.slug, &m.path, &m.key, &Caller::consumer(crate::leaks::LEAKS), true, false, true) {
+                Ok(_) => {
+                    rotated += 1;
+                    self.note_rotation(&m.project, &m.slug, &m.path, &m.key, None, true);
+                    let kept = self.db.now_ms().map_err(Error::from).and_then(|now| {
+                        self.db.write(|c| {
+                            let env = envs::by_slug(c, &m.project, &m.slug)?;
+                            c.execute("UPDATE leak_rotations SET state = 'rotated', at = ? WHERE env_id = ? AND credential = ? AND state = 'failed'", params![now, env.id, format!("cred:{cred}")]).map_err(Error::from)
+                        })
+                    });
+                    if let Err(e) = kept {
+                        tracing::warn!(project = %m.project, env = %m.slug, key = %m.key, "keeping a leak rotation's outcome failed: {e}");
+                    }
+                    continue;
+                }
+                // Not yet, or someone rotated it or linked it again meanwhile.
+                Err(Error::Conflict(WAITING | "stale", _)) => continue,
+                Err(e) => e.to_string(),
+            };
+            failed += 1;
+            tracing::warn!(project = %m.project, env = %m.slug, key = %m.key, "making a leaked credential's replacement failed: {why}");
+            // Said once for each answer: a product that doesn't issue one is asked every pass.
+            let said = why.chars().take(300).collect::<String>();
+            if was.as_ref() != Some(&said) {
+                self.note_rotation(&m.project, &m.slug, &m.path, &m.key, Some(&why), true);
+            }
+        }
+        Ok((rotated, failed))
     }
 
     /// End a managed key's previous `version`'s credential now rather than after its grace (roll
@@ -719,7 +953,7 @@ impl Secrets {
     /// After a claim whose node stopped midway is recorded: every folder that links the resource
     /// live reads it anew, and the syncs that push it check theirs.
     fn interrupted_moved(&self, kind: &str, r#ref: &str) {
-        if let Err(e) = self.source_changed(kind, r#ref) {
+        if let Err(e) = self.source_may_have_changed(kind, r#ref) {
             tracing::warn!(%kind, "a live rotation whose node stopped midway didn't move its readers: {e}");
         }
     }
@@ -828,14 +1062,76 @@ impl Secrets {
             let link: Link = link.and_then(|l| serde_json::from_str(&l).ok()).ok_or_else(|| Error::BadRequest(format!("{key} isn't linked: nothing to rotate")))?;
             Ok::<_, Error>((env, link, state.and_then(|s| serde_json::from_str::<Json>(&s).ok()), linked_by))
         })?;
-        if !self.members(project)?.contains(&(link.kind.clone(), link.r#ref.clone())) {
-            return Err(Error::BadRequest(format!("{} {} isn't in this project any more", link.kind, link.r#ref)));
+        // One whose own leaked and waits for a new one: whoever asks, that's the leak's rotation.
+        let reported = leak;
+        let leak = leak || waits(state.as_ref());
+        // A managed credential roll can't issue again here: why, and once it leaked, that it's ended
+        // all the same ([`Secrets::end_credential`]).
+        let refused = |why: String| match leak && link.mode == Mode::Managed {
+            true => self.end_credential(project, slug, (path.as_str(), key), &link, state.as_ref(), caller, why.clone(), Ends::Leaked).or_else(|e| {
+                // Its resource's move, or another node, ended it first: that stands, and says why.
+                let now = self.link_state(project, slug, &path, key).unwrap_or_default();
+                match e {
+                    Error::Conflict("stale", _) if ended(now.as_ref()) => Ok(already_ended(now.as_ref(), &why)),
+                    e => Err(e),
+                }
+            }),
+            false => Ok(if ended(state.as_ref()) { already_ended(state.as_ref(), &why) } else { why }),
+        };
+        // Whether a new one may be made couldn't be looked up. A leaked credential ends all the
+        // same, unless this is about who registered what issues it (`keep`), which ends none on a
+        // no either; a new one follows once it's looked up ([`Secrets::sweep_waiting`]). Nothing
+        // else ends, or is made, on it: whoever asked tries again.
+        let unsure = |e: Error, keep: bool| {
+            // A public certificate's renewal is its registration's, which its own job retries.
+            let leaked = state.as_ref().filter(|s| leak && link.mode == Mode::Managed && link.kind != crate::public_certs::KIND && (s.get("handle").is_some() || ended(Some(s))));
+            let (Some(state), Error::Unread(_) | Error::Internal(_) | Error::Db(_)) = (leaked, &e) else { return e };
+            let why = match e {
+                Error::Unread(why) => why,
+                e => {
+                    tracing::warn!(%project, env = %slug, %key, "whether a leaked credential's replacement may be made couldn't be looked up: {e}");
+                    "roll couldn't check just now whether a new one may be made".to_string()
+                }
+            };
+            // It was answered before: nothing waits.
+            if ended(Some(state)) && !waits(Some(state)) {
+                return Error::Conflict("relink", already_ended(Some(state), &why));
+            }
+            let at = (path.as_str(), key);
+            let said = match keep && !ended(Some(state)) {
+                true => self.wait_on(project, slug, at, state, &why),
+                false => self.end_credential(project, slug, at, &link, Some(state), caller, why, Ends::Unsure),
+            };
+            said.map_or_else(|e| e, |said| Error::Conflict(WAITING, said))
+        };
+        // A move ended its login: a rotation, asked for or on schedule, isn't the way back while the
+        // resource is another project's. Linking it again is.
+        let moved_away = || self.moved_away(project, &link.kind, &link.r#ref).map_err(|e| unsure(e, false));
+        if link.mode == Mode::Managed && ended_for_move(state.as_ref()) && moved_away()? {
+            return Err(Error::Conflict("relink", already_ended(state.as_ref(), &crate::moves::moved(&link))));
         }
-        let provider = self.provider_for(&link.kind, &link.r#ref)?;
+        // Made while the resource was this project's: another one that has it now is about to end
+        // it, and a new one here would outlive that.
+        let was_homed = link.mode == Mode::Managed && (state.as_ref().and_then(crate::moves::homed) == Some(true) || self.home_of(&link.kind, &link.r#ref).map_err(|e| unsure(e, false))?.as_deref() == Some(project));
+        if was_homed && moved_away()? {
+            return Err(Error::Conflict("relink", refused(crate::moves::moved(&link))?));
+        }
+        let here = self.members(project).and_then(|m| Ok(m.contains(&(link.kind.clone(), link.r#ref.clone())) || self.on_canvas(project, &link)?));
+        if !here.map_err(|e| unsure(e, false))? {
+            let why = refused(format!("{} {} isn't in this project any more", link.kind, link.r#ref))?;
+            return Err(if leak && link.mode == Mode::Live { Error::Conflict("relink", not_reset(&why, key)) } else { Error::BadRequest(why) });
+        }
+        let provider = self.provider_for(&link.kind, &link.r#ref).map_err(|e| unsure(e, true))?;
         match link.mode {
             Mode::Live => {
                 // Resetting the resource's own credential affects every environment that links it.
                 caller.need(Action::Admin, &Scope::at(project, slug, &path))?;
+                // The product asks what a person or their token may do there. Nobody asks roll
+                // itself, so by itself it resets a password only for the project that has the
+                // resource: never from one it was in before.
+                if caller.runtime && self.home_of(&link.kind, &link.r#ref)?.is_some_and(|home| home != project) {
+                    return Err(Error::Conflict("relink", not_reset(&format!("{} {} belongs to another project now", link.kind, link.r#ref), key)));
+                }
                 // One rotation of a resource at a time, claimed before its product is asked: a
                 // retry while one runs (a client the edge cut off) answers that one.
                 let started = match self.claim_live_rotation(&link, caller, (project, slug, &path, key))? {
@@ -875,7 +1171,11 @@ impl Secrets {
                 };
                 // Every folder that links it live reads a new value now: their digests move, and
                 // the syncs that push it check theirs.
-                match (self.source_changed(&link.kind, &link.r#ref), &failed) {
+                let moved = match failed {
+                    None => self.source_changed(&link.kind, &link.r#ref),
+                    Some(_) => self.source_may_have_changed(&link.kind, &link.r#ref),
+                };
+                match (moved, &failed) {
                     (Err(e), None) => return Err(e),
                     (Err(e), Some(_)) => tracing::warn!(kind = %link.kind, "a failed rotation that may have changed the credential didn't move its readers: {e}"),
                     (Ok(()), _) => {}
@@ -946,17 +1246,17 @@ impl Secrets {
                 // writer's `…/rotate` never stands in for them. Refused before anything's issued,
                 // and kept for health as a failing rotation until the link is written again.
                 let needs = self.link_needs(project, slug, &link)?;
-                if !needs.is_empty() && !self.maker_reaches(&linked_by, &needs)? {
-                    let why = format!("{linked_by} linked {key} to {} {} and may no longer link it: no new certificate is issued until someone who may links it again", link.kind, link.r#ref);
-                    self.note_rotation(project, slug, &path, key, Some(&why), leak);
+                if !needs.is_empty() && !self.maker_reaches(&linked_by, &needs).map_err(|e| unsure(e, false))? {
+                    let why = refused(format!("{linked_by} linked {key} to {} {} and may no longer link it: no new certificate is issued until someone who may links it again", link.kind, link.r#ref))?;
+                    self.note_refused(project, slug, &path, key, &why, reported);
                     return Err(Error::Conflict("relink", why));
                 }
                 // Another product's resource (a bucket's key, a database's role): issued again only
                 // while whoever linked it may still do that on the resource, as they are now. A
-                // leak's rotation goes on: ending a leaked credential comes first.
-                if !leak && !self.linker_reaches(&linked_by, &link)? {
-                    let why = crate::read::lapsed(&linked_by, &link);
-                    self.note_rotation(project, slug, &path, key, Some(&why), leak);
+                // leaked one is ended whether or not they do, and then nothing takes its place.
+                if !self.linker_reaches(&linked_by, &link).map_err(|e| unsure(e, false))? {
+                    let why = refused(crate::read::lapsed(&linked_by, &link))?;
+                    self.note_refused(project, slug, &path, key, &why, reported);
                     return Err(Error::Conflict("relink", why));
                 }
                 let cred = self.links.credential(&link).unwrap_or("default").to_string();
@@ -973,26 +1273,37 @@ impl Secrets {
                 let supersedes = provider.supersedes(&link);
                 // The keys it rewrites: those on the credential in its folder (or the environment's,
                 // [`Secrets::shared_within`]). A leak's, every key on it: a credential two folders
-                // shared before credentials were per folder ends everywhere (docs/secrets.md).
-                let within = if leak { None } else { self.shared_within(&link, &path) };
+                // shared before credentials were per folder ends everywhere (docs/secrets.md). Once
+                // it's spent, each folder gets one of its own.
+                let within = if leak && !spent(state.as_ref()) { None } else { self.shared_within(&link, &path) };
                 // Asked before issuing too: a self-rotating vendor's issue already ends the old key.
                 let shared = self.db.read(|c| sharing(c, &env.id, &path, key, old.as_deref(), within))?;
-                reaches_sharing(caller, project, slug, &path, key, &shared, leak)?;
+                reaches_sharing(caller, project, slug, &path, key, &shared, reported)?;
                 let now = self.db.now_ms()?;
-                let issued = match provider.issue(&link.r#ref, &cred, &asked, &format!("roll secrets {slug} {key} (rotated)"), None) {
-                    Ok(issued) => issued,
-                    // A rotator refused its own new value (rotators.rs, the test step): revoked
-                    // already, the old value stays, and health lists it until a rotation works.
-                    Err(Error::Conflict(crate::rotators::TEST_FAILED, why)) => {
-                        self.note_rotation(project, slug, &path, key, Some(&why), leak);
-                        self.audit_now(project, caller, "secrets.rotator_test_failed", Some(slug), Some(&path), &[key.to_string()], &format!("{key}'s new value failed its rotator's test, so it wasn't served: {why}"));
-                        return Err(Error::Conflict(crate::rotators::TEST_FAILED, why));
-                    }
-                    Err(e) => return Err(e),
+                // One of the keys of a spent credential was linked again meanwhile: the others take
+                // that one's, or an id and its secret would be of two.
+                let beside = |c: &code_sql::Conn<'_>, env: &str| match spent(state.as_ref()) {
+                    true => self.login_beside(c, project, env, &link, &path),
+                    false => Ok(None),
                 };
-                let handle = issued.handle.clone();
-                let parts = issued.parts.clone();
-                let new_state = seal_parts(&dek, project, issued, now);
+                let joined = self.db.read(|c| beside(c, &env.id)).map_err(|e| unsure(e, false))?;
+                let (handle, parts, new_state) = match &joined {
+                    Some(theirs) => (None, crate::write::open_parts(&dek, project, theirs)?, theirs.clone()),
+                    None => {
+                        let issued = match provider.issue(&link.r#ref, &cred, &asked, &format!("roll secrets {slug} {key} (rotated)"), None) {
+                            Ok(issued) => issued,
+                            // A rotator refused its own new value (rotators.rs, the test step): revoked
+                            // already, the old value stays, and health lists it until a rotation works.
+                            Err(Error::Conflict(crate::rotators::TEST_FAILED, why)) => {
+                                self.note_rotation(project, slug, &path, key, Some(&why), reported);
+                                self.audit_now(project, caller, "secrets.rotator_test_failed", Some(slug), Some(&path), &[key.to_string()], &format!("{key}'s new value failed its rotator's test, so it wasn't served: {why}"));
+                                return Err(Error::Conflict(crate::rotators::TEST_FAILED, why));
+                            }
+                            Err(e) => return Err(e),
+                        };
+                        (Some(issued.handle.clone()), issued.parts.clone(), seal_parts(&dek, project, issued, now))
+                    }
+                };
                 let res = self.db.write(|c| {
                     let env = envs::by_slug(c, project, slug)?;
                     // The claim: the credential is still the one this rotation replaces. If another
@@ -1001,24 +1312,44 @@ impl Secrets {
                     // the newest, as the vendor's claim was held through the other's write, and the
                     // only one still working, so it replaces what the other stored. Only that: a
                     // link or a value a person changed since is left alone.
-                    let now_row: Option<(Option<String>, Option<String>, String)> =
-                        c.query_row("SELECT link, link_state, fp FROM secrets WHERE env_id = ? AND path = ? AND key = ? AND owner = ''", [&env.id, &path, key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
-                    let (now_link, now_state, now_fp) = now_row.unwrap_or_default();
+                    let now_row: Option<(Option<String>, Option<String>, String, String)> =
+                        c.query_row("SELECT link, link_state, fp, COALESCE(linked_by, updated_by) FROM secrets WHERE env_id = ? AND path = ? AND key = ? AND owner = ''", [&env.id, &path, key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()?;
+                    let (now_link, now_state, now_fp, now_by) = now_row.unwrap_or_default();
                     let now_state = now_state.and_then(|s| serde_json::from_str::<Json>(&s).ok());
                     let now_cred = now_state.as_ref().and_then(|s| s.get("credential")).and_then(Json::as_str).map(String::from);
                     let raced = |s: &Json| {
                         let claim = |h: &Json| h.get("claim").and_then(Json::as_i64);
                         now_link.as_deref().and_then(|l| serde_json::from_str::<Link>(l).ok()).as_ref() == Some(&link)
-                            && matches!((s.get("handle").and_then(claim), claim(&handle)), (Some(theirs), Some(ours)) if theirs <= ours)
+                            && matches!((s.get("handle").and_then(claim), handle.as_ref().and_then(claim)), (Some(theirs), Some(ours)) if theirs <= ours)
                             && crate::write::open_parts(&dek, project, s).ok().and_then(|p| p.get(&link.field).map(|v| dek.fingerprint(v.expose()))) == Some(now_fp.clone())
                     };
+                    // Spent, or its other keys given one, since this began: the next try sees that.
+                    // (Where each new one ends the one before, theirs ended with this issue: both keys
+                    // hold it then, and rotating either mends both.)
+                    let named = |s: &Option<Json>| s.as_ref().and_then(|s| s.get("credential")).cloned();
+                    if now_cred == old && (spent(now_state.as_ref()) != spent(state.as_ref()) || named(&beside(c, &env.id)?) != named(&joined)) {
+                        return Err(Error::Conflict("stale", format!("{key} was rotated or changed meanwhile")));
+                    }
                     let replacing = match now_cred {
                         now_cred if now_cred == old => old.clone(),
                         Some(now_cred) if supersedes && now_state.as_ref().is_some_and(raced) => Some(now_cred),
                         _ => return Err(Error::Conflict("stale", format!("{key} was rotated or changed meanwhile"))),
                     };
+                    // Asked again, of whoever vouches for the link now: the resource may have changed
+                    // hands while its product made this credential.
+                    let homed = self.still_reached(project, &link, Some(&now_by), was_homed).map_err(|e| match e {
+                        Error::Internal(e) => crate::write::right_unread(&now_by, &format!("use {} {}", link.kind, link.r#ref), &e),
+                        e => e,
+                    })?;
+                    let mut new_state = new_state.clone();
+                    // A rotation isn't somebody linking it again: unless the resource is at home here,
+                    // it keeps what the credential it replaces said, or didn't. One it joins says it.
+                    if joined.is_none()
+                        && let Some(homed) = homed.then_some(true).or_else(|| now_state.as_ref().and_then(crate::moves::homed)) {
+                        crate::moves::note(&mut new_state, homed);
+                    }
                     let sharing = sharing(c, &env.id, &path, key, replacing.as_deref(), within)?;
-                    reaches_sharing(caller, project, slug, &path, key, &sharing, leak)?;
+                    reaches_sharing(caller, project, slug, &path, key, &sharing, reported)?;
                     let mut items = vec![];
                     for (p, k, l) in sharing {
                         let l: Link = serde_json::from_str(&l).map_err(|_| Error::Internal("a stored link isn't JSON".into()))?;
@@ -1054,12 +1385,12 @@ impl Secrets {
                     crate::audit::record_event(c, self.keys()?, project, caller, "secrets.rotation_succeeded", Some(slug), Some(&path), &[key.to_string()], &format!("rotated {key} to version {version}"), now, event)?;
                     // A leak's rotation request still waiting for this credential has nothing
                     // left to do: the leaked one is retired now, with its grace.
-                    if caller.principal == ROTATION {
+                    if caller.principal == ROTATION || waits(state.as_ref()) {
                         let leaked = old.as_ref().map_or_else(|| format!("key:{path}:{key}"), |o| format!("cred:{o}"));
                         crate::requests::close_superseded(c, self.keys()?, project, &env, &leaked, version, caller, now)?;
                     }
                     if let (None, Some(h)) = (&old, state.as_ref().and_then(|s| s.get("handle"))) {
-                        retire(c, &env, &link, h, &[(path.clone(), key.to_string(), version - 1)], &caller.principal, now + link.grace_minutes() as i64 * 60_000, now)?;
+                        retire(c, &env, &link, (h, state.as_ref().and_then(crate::moves::homed)), &[(path.clone(), key.to_string(), version - 1)], &caller.principal, now + link.grace_minutes() as i64 * 60_000, now)?;
                     }
                     // A leaked credential gets no grace: its retirement (above, or the change's
                     // own) is due now, and revoked once this commits.
@@ -1073,7 +1404,9 @@ impl Secrets {
                     };
                     Ok::<_, Error>((r, due))
                 });
-                provider.settled(&link.r#ref, &handle);
+                if let Some(handle) = &handle {
+                    provider.settled(&link.r#ref, handle);
+                }
                 match res {
                     Ok(((change, mut items), due)) => {
                         for id in due {
@@ -1086,9 +1419,19 @@ impl Secrets {
                         Ok(Applied { change: Some(change), items, warnings: vec![], request: None, pending: None })
                     }
                     Err(e) => {
-                        let _ = provider.revoke(&link.r#ref, &handle);
-                        let _ = env;
-                        Err(e)
+                        if let Some(handle) = &handle {
+                            self.revoke_gone(project, vec![(link.clone(), serde_json::json!({ "handle": handle }))]);
+                        }
+                        match e {
+                            // The right went while the new one was made: a leaked one ends all the same.
+                            Error::Conflict("relink", why) => {
+                                let why = refused(why)?;
+                                self.note_refused(project, slug, &path, key, &why, reported);
+                                Err(Error::Conflict("relink", why))
+                            }
+                            e @ Error::Unread(_) => Err(unsure(e, false)),
+                            e => Err(e),
+                        }
                     }
                 }
             }
@@ -1166,6 +1509,12 @@ impl Secrets {
                 }
             }
         }
+        // Logins a former project of a resource made, which a node that stopped right after the
+        // move left open.
+        match self.sweep_moved() {
+            Ok(n) => out.revoked += n as usize,
+            Err(e) => tracing::warn!("ending the logins of resources that moved failed: {e}"),
+        }
         // Deleted projects: past their recovery window, the audit chain closed, then purged; their
         // key and registries once their last credential is revoked (deleted.rs).
         if let Err(e) = self.sweep_deleted() {
@@ -1193,6 +1542,14 @@ impl Secrets {
                 }
             }
         }
+        // Leaked credentials whose replacement waited for a lookup that failed.
+        match self.sweep_waiting() {
+            Ok((rotated, failed)) => {
+                out.rotated += rotated;
+                out.failed += failed;
+            }
+            Err(e) => tracing::warn!("making leaked credentials' replacements failed: {e}"),
+        }
         // Managed links due for rotation (one per credential).
         let managed: Vec<(String, String, String, String, String, String)> = self.db.read(|c| {
             c.query(
@@ -1204,6 +1561,10 @@ impl Secrets {
         let mut seen = std::collections::BTreeSet::new();
         for (project, slug, path, key, link, state) in managed {
             let (Ok(link), Ok(state)) = (serde_json::from_str::<Link>(&link), serde_json::from_str::<Json>(&state)) else { continue };
+            // Its replacement is on its way already (`sweep_waiting`).
+            if waits(Some(&state)) {
+                continue;
+            }
             let Some(next) = state.get("issued_at").and_then(Json::as_i64).and_then(|at| link.next_rotation(at, now)) else { continue };
             let cred = state.get("credential").and_then(Json::as_str).unwrap_or_default().to_string();
             // Due, and with a window, inside it now (`next_rotation` is its next opening otherwise),
@@ -1338,11 +1699,7 @@ impl Secrets {
         if seen.insert(cred.to_string()) {
             return Ok(true);
         }
-        let state: Option<String> = self.db.read(|c| {
-            let env = envs::by_slug(c, project, slug)?;
-            Ok::<_, Error>(c.query_row("SELECT link_state FROM secrets WHERE env_id = ? AND path = ? AND key = ? AND owner = ''", [&env.id, path, key], |r| r.get(0)).optional()?.flatten())
-        })?;
-        Ok(state.and_then(|s| serde_json::from_str::<Json>(&s).ok()).is_some_and(|s| s.get("credential").and_then(Json::as_str) == Some(cred)))
+        Ok(self.link_state(project, slug, path, key)?.is_some_and(|s| s.get("credential").and_then(Json::as_str) == Some(cred)))
     }
 }
 
@@ -1355,6 +1712,64 @@ pub(crate) fn managed_in(c: &code_sql::Conn<'_>, cond: &str, arg: &str) -> Resul
         .filter_map(|(l, s)| Some((serde_json::from_str::<Link>(&l).ok()?, serde_json::from_str::<Json>(&s).ok()?)))
         .filter(|(_, s)| s.get("credential").and_then(Json::as_str).is_some_and(|c| seen.insert(c.to_string())))
         .collect())
+}
+
+/// Why [`Secrets::end_credential`] ends one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ends {
+    Leaked,
+    /// It leaked, and whether a new one may be made couldn't be looked up: one follows.
+    Unsure,
+    Moved,
+}
+
+/// What a managed key's link state says while a leaked credential's replacement waits for a lookup
+/// that failed ([`Ends::Unsure`]), and the code of the 409 that says so.
+const WAITING: &str = "waiting";
+
+/// `ended_for` of a credential a move ended (a link state's; a feed event's `via`).
+const MOVED: &str = "move";
+
+/// Whether a managed key's credential was ended with nothing in its place
+/// ([`Secrets::end_credential`]): whoever may links it again.
+pub(crate) fn ended(state: Option<&Json>) -> bool {
+    state.is_some_and(|s| s.get("ended_at").is_some())
+}
+
+/// Whether a new credential is on its way for a managed key whose own leaked ([`WAITING`]).
+fn waits(state: Option<&Json>) -> bool {
+    state.is_some_and(|s| s.get(WAITING) == Some(&Json::Bool(true)))
+}
+
+/// Whether a managed key's credential is no longer one to share or keep: ended, or leaked and
+/// about to be replaced.
+pub(crate) fn spent(state: Option<&Json>) -> bool {
+    ended(state) || waits(state)
+}
+
+/// Whether a managed key opens nothing until somebody links it again: its credential is ended,
+/// and no new one comes by itself.
+pub(crate) fn stopped(state: Option<&Json>) -> bool {
+    ended(state) && !waits(state)
+}
+
+fn ended_for_move(state: Option<&Json>) -> bool {
+    state.is_some_and(|s| s.get("ended_for").and_then(Json::as_str) == Some(MOVED))
+}
+
+/// `why` no new credential is issued, on a key whose own is ended (`state`).
+fn already_ended(state: Option<&Json>, why: &str) -> String {
+    if waits(state) {
+        return format!("The leaked credential was ended, and a new one is on its way. {why}, and asks again by itself");
+    }
+    let what = if ended_for_move(state) { "Its login" } else { "The leaked credential" };
+    format!("{what} was ended, and no new one was made. {why}")
+}
+
+/// `why` a leaked live link's resource keeps its password, as far as this project goes. Whoever has
+/// the resource is told ([`crate::health::Issue::ResourceLeaked`]).
+fn not_reset(why: &str, key: &str) -> String {
+    format!("{why}: its password wasn't reset from here, and whoever has it now was told. Link {key} again to a resource of yours, or unlink it")
 }
 
 /// The secrets of environment `env` that a rotation of `key` rewrites: every one on credential

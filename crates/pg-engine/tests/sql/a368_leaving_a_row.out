@@ -1,0 +1,125 @@
+> CREATE TABLE o (id int PRIMARY KEY, x int, y int)
+-- CREATE TABLE
+
+> INSERT INTO o VALUES (1, 1, 5), (2, 2, 2), (3, 1, 3), (4, 2, 4)
+-- INSERT 0 4
+
+> CREATE TABLE t (id int PRIMARY KEY, x int, y int)
+-- CREATE TABLE
+
+> INSERT INTO t VALUES (1, 1, 1), (2, 2, 3), (3, 4, 5)
+-- INSERT 0 3
+
+> CREATE INDEX ON t (id, x)
+-- CREATE INDEX
+
+> SELECT o.id, l.* FROM o JOIN LATERAL (SELECT s.h x FROM (SELECT a.id, a.id k, o.id h FROM o a) s JOIN t b ON s.k = b.x WHERE s.k > 0) l ON l.x = o.y
+id:int4 | x:int4
+2 | 2
+2 | 2
+2 | 2
+3 | 3
+3 | 3
+3 | 3
+4 | 4
+4 | 4
+4 | 4
+-- SELECT 9
+
+> SELECT o.id, l.* FROM o JOIN LATERAL (SELECT s.h + 1 x FROM (SELECT a.id, a.id k, o.y h FROM o a) s JOIN t b ON s.k = b.x WHERE s.k > 0) l ON l.x > o.y
+id:int4 | x:int4
+1 | 6
+1 | 6
+1 | 6
+2 | 3
+2 | 3
+2 | 3
+3 | 4
+3 | 4
+3 | 4
+4 | 5
+4 | 5
+4 | 5
+-- SELECT 12
+
+> SELECT o.id, l.* FROM o JOIN LATERAL (SELECT s.h x FROM (SELECT a.id, a.id k, o.id h FROM o a) s JOIN t b ON s.k = b.x WHERE s.k > 0 OFFSET 0) l ON l.x = o.y
+id:int4 | x:int4
+2 | 2
+2 | 2
+2 | 2
+3 | 3
+3 | 3
+3 | 3
+4 | 4
+4 | 4
+4 | 4
+-- SELECT 9
+
+> SELECT o.id, l.* FROM o JOIN LATERAL (SELECT s.h x FROM (SELECT a.id, a.id k, o.id h FROM o a) s JOIN t b ON s.k = b.x WHERE EXISTS (SELECT s.h)) l ON l.x = o.y
+id:int4 | x:int4
+2 | 2
+2 | 2
+2 | 2
+3 | 3
+3 | 3
+3 | 3
+4 | 4
+4 | 4
+4 | 4
+-- SELECT 9
+
+> SELECT o.id, l.* FROM o LEFT JOIN LATERAL (SELECT s.h x, b.x bx FROM (SELECT a.id, a.x, a.id k, o.id h FROM o a) s JOIN t b ON s.k = b.x WHERE (SELECT s.h) IS NOT NULL) l ON l.x <> o.y
+id:int4 | x:int4 | bx:int4
+1 | 1 | 1
+1 | 1 | 2
+1 | 1 | 4
+2 | NULL | NULL
+3 | NULL | NULL
+4 | NULL | NULL
+-- SELECT 6
+
+> SET enable_hashjoin = off
+-- SET
+
+> SET enable_mergejoin = off
+-- SET
+
+> SELECT o.id, l.* FROM o JOIN LATERAL (SELECT s.h x FROM (SELECT a.id, a.id k, o.id h FROM o a) s JOIN t b ON s.k = b.x WHERE s.k > 0) l ON l.x = o.y
+id:int4 | x:int4
+2 | 2
+2 | 2
+2 | 2
+3 | 3
+3 | 3
+3 | 3
+4 | 4
+4 | 4
+4 | 4
+-- SELECT 9
+
+> SELECT o.id, l.* FROM o JOIN LATERAL (SELECT s.h + 1 x FROM (SELECT a.id, a.id k, o.y h FROM o a) s JOIN t b ON s.k = b.x WHERE s.k > 0) l ON l.x > o.y
+id:int4 | x:int4
+1 | 6
+1 | 6
+1 | 6
+2 | 3
+2 | 3
+2 | 3
+3 | 4
+3 | 4
+3 | 4
+4 | 5
+4 | 5
+4 | 5
+-- SELECT 12
+
+> SELECT o.id, l.* FROM o LEFT JOIN LATERAL (SELECT s.h x, b.x bx FROM (SELECT a.id, a.x, a.id k, o.id h FROM o a) s JOIN t b ON s.k = b.x WHERE (SELECT s.h) IS NOT NULL) l ON l.x <> o.y
+id:int4 | x:int4 | bx:int4
+1 | 1 | 1
+1 | 1 | 2
+1 | 1 | 4
+2 | NULL | NULL
+3 | NULL | NULL
+4 | NULL | NULL
+-- SELECT 6
+

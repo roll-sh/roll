@@ -813,7 +813,7 @@ impl Code {
         let cfg = self.review_config(r).await;
         let rules = self.effective_rules(&r.id, &cfg)?;
         let owners_needed = rules.require_codeowners && !cfg.codeowners.rules.is_empty();
-        Ok(cfg.failed || rules.required_approvals > 0 || owners_needed || self.apps_for_repo(r)?.iter().any(|a| a.required && a.active))
+        Ok(cfg.failed || !self.settings(r).await.ci.strict.is_empty() || rules.required_approvals > 0 || owners_needed || self.apps_for_repo(r)?.iter().any(|a| a.required && a.active))
     }
 
     /// Landing straight on `r`'s default branch (not through a change): the review blockers it
@@ -823,12 +823,13 @@ impl Code {
         if cfg.failed {
             return Ok(vec![rules_unread()]);
         }
+        let strict = self.strict_direct_blocker(r, cs, &*self.settings(r).await);
         let rules = self.effective_rules(&r.id, &cfg)?;
         let required_apps: Vec<Reviewer> =
             self.apps_for_repo(r)?.into_iter().filter(|a| a.required && a.active).map(|a| apps::app_reviewer(&a)).collect();
         let owners_needed = rules.require_codeowners && !cfg.codeowners.rules.is_empty();
         if rules.required_approvals == 0 && !owners_needed && required_apps.is_empty() {
-            return Ok(Vec::new());
+            return Ok(strict.into_iter().collect());
         }
         let facts = self.review_facts(r, cs).await?;
         let author = self.store.info(&r.id, cs)?.map(|i| i.author.name()).unwrap_or_default();
@@ -842,7 +843,7 @@ impl Code {
             unresolved_threads: 0,
             pending: &required_apps,
         });
-        Ok(s.blockers)
+        Ok(s.blockers.into_iter().chain(strict).collect())
     }
 
     /// A direct land that needs review instead becomes a change: open (or find) it and say so.
@@ -860,13 +861,12 @@ impl Code {
                 self.create_change(r, caller, &input, None).await?
             }
         };
-        blockers.insert(
-            0,
-            Blocker::new(
-                "review_required",
-                format!("{} needs review: opened as change #{}; it can land once approved", r.default_branch, c.number),
-            ),
-        );
+        let first = if blockers.iter().all(|b| b.kind == crate::ci::strict::STRICT) {
+            Blocker::new(crate::ci::strict::STRICT, format!("opened as change #{}: it can land once its checks pass", c.number))
+        } else {
+            Blocker::new("review_required", format!("{} needs review: opened as change #{}; it can land once approved", r.default_branch, c.number))
+        };
+        blockers.insert(0, first);
         Ok((c, blockers))
     }
 

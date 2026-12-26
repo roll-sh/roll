@@ -1,7 +1,9 @@
 //! A broken default branch, from either side that can notice it:
 //!
-//! - **roll's checks runner** (code-preview's post-merge runs): one `broken-main` item at a
-//!   time for the runner's checks, bisected by re-running the failing checks.
+//! - **roll's checks runner** (code-preview's post-merge runs): one `broken-main` item a break,
+//!   bisected by re-running the failing checks. A check an open item is about opens no second
+//!   one, until that item's revert has landed and the check still fails: something else broke it
+//!   too ([`Code::new_break`]).
 //! - **External CI** posting commit statuses (TeamCity, Jenkins, Buildkite, …): a failing
 //!   status on a commit of the default branch opens one item per status context (labelled
 //!   `status:<context>`). roll can't re-run someone else's CI, so the culprit is found from the
@@ -18,6 +20,7 @@ use crate::{Code, Result, cs_id};
 use code_sql::{OptionalExtension, params};
 use code_store::ChangesetId;
 use serde_json::json;
+use std::collections::BTreeSet;
 use tracing::{info, warn};
 
 pub const BROKEN_MAIN: &str = "broken-main";
@@ -27,7 +30,8 @@ const MAX_STATUS_WALK: usize = 1_000;
 pub const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS broken_main_at (
     work_id TEXT PRIMARY KEY,
-    changeset TEXT NOT NULL
+    changeset TEXT NOT NULL,
+    checks TEXT NOT NULL DEFAULT ''
 );
 "#;
 
@@ -37,6 +41,20 @@ impl Db {
         Ok(self.sql().query_row("SELECT changeset FROM broken_main_at WHERE work_id = ?", [work_id], |r| r.get(0)).optional()?)
     }
 
+    /// The runner's checks an item is about; `None`: it isn't known.
+    fn broken_checks(&self, work_id: &str) -> Result<Option<Vec<String>>> {
+        let c: Option<String> = self.sql().query_row("SELECT checks FROM broken_main_at WHERE work_id = ?", [work_id], |r| r.get(0)).optional()?;
+        Ok(c.and_then(|c| serde_json::from_str(&c).ok()))
+    }
+
+    fn set_broken_checks(&self, work_id: &str, cs: &str, checks: &[&str]) -> Result<()> {
+        self.sql().execute(
+            "INSERT INTO broken_main_at (work_id, changeset, checks) VALUES (?, ?, ?) ON CONFLICT (work_id) DO UPDATE SET changeset = excluded.changeset, checks = excluded.checks",
+            params![work_id, cs, serde_json::to_string(checks).unwrap_or_default()],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn set_broken_at(&self, work_id: &str, cs: &str) -> Result<()> {
         self.sql().execute(
             "INSERT INTO broken_main_at (work_id, changeset) VALUES (?, ?) ON CONFLICT (work_id) DO UPDATE SET changeset = excluded.changeset",
@@ -44,6 +62,14 @@ impl Db {
         )?;
         Ok(())
     }
+}
+
+/// Failures of the default branch no open item is about.
+pub struct NewBreak {
+    pub checks: BTreeSet<String>,
+    /// They were known before, and the revert of what broke them landed here: only something
+    /// after the last green head and besides that can still break them.
+    pub reverted: Option<ChangesetId>,
 }
 
 /// The label of a `broken-main` item opened for an external status context.
@@ -59,6 +85,58 @@ pub enum Source<'a> {
 }
 
 impl Code {
+    /// Which of the runner's checks `failing` at `cs` no open item is about: a second break while
+    /// the first is open. `None`: every one is known.
+    pub fn new_break(&self, r: &RepoRow, cs: &ChangesetId, failing: &BTreeSet<String>) -> Result<Option<NewBreak>> {
+        let green = self.db.repo_queue(&r.id)?.last_green.and_then(|g| self.store.resolve(&r.id, &g).ok().flatten());
+        let mut known = BTreeSet::new();
+        let mut reverted: Vec<(BTreeSet<String>, ChangesetId)> = Vec::new();
+        for w in self.db.work_items(&r.id, None, Some(BROKEN_MAIN), 200)?.iter().filter(|w| !w.labels.iter().any(|l| l.starts_with("status:"))) {
+            let open = !matches!(w.state, WorkState::Done | WorkState::Closed);
+            let about: BTreeSet<String> = match self.db.broken_checks(&w.id)? {
+                Some(c) => c.into_iter().collect(),
+                // Opened before this was kept, or by hand: it's about whatever fails.
+                None if open => return Ok(None),
+                None => continue,
+            };
+            match self.landed_revert(r, w, cs)? {
+                // Landing it closed the item; it counts until main is green past it.
+                Some(at) if green.is_none_or(|g| self.store.is_fp_ancestor(&r.id, &g, &at).unwrap_or(false)) => reverted.push((about, at)),
+                None if open => known.extend(about),
+                _ => {}
+            }
+        }
+        let checks: BTreeSet<String> = failing.difference(&known).cloned().collect();
+        if checks.is_empty() {
+            return Ok(None);
+        }
+        // The last of the reverts that should have fixed one of them.
+        let mut last: Option<ChangesetId> = None;
+        for (_, at) in reverted.iter().filter(|(about, _)| !about.is_disjoint(&checks)) {
+            last = match last {
+                Some(l) if self.store.is_fp_ancestor(&r.id, at, &l)? => Some(l),
+                _ => Some(*at),
+            };
+        }
+        Ok(Some(NewBreak { checks, reverted: last }))
+    }
+
+    /// Where roll's revert for `item` landed, when `cs` has it.
+    fn landed_revert(&self, r: &RepoRow, item: &WorkItem, cs: &ChangesetId) -> Result<Option<ChangesetId>> {
+        for c in self.db.changes_for_work(&item.id)? {
+            let Ok(c) = self.change_or_404(&c) else { continue };
+            if !c.is_rolls_revert() || c.state != ChangeState::Landed {
+                continue;
+            }
+            if let Some(at) = c.landed_as.as_deref().and_then(|l| self.store.resolve(&r.id, l).ok().flatten())
+                && (at == *cs || self.store.is_fp_ancestor(&r.id, &at, cs)?)
+            {
+                return Ok(Some(at));
+            }
+        }
+        Ok(None)
+    }
+
     /// Open (not done or closed) `broken-main` items of one source.
     pub fn open_broken_main(&self, r: &RepoRow, source: Source<'_>) -> Result<Vec<WorkItem>> {
         let items = self.db.work_items(&r.id, None, Some(BROKEN_MAIN), 200)?;
@@ -116,6 +194,9 @@ impl Code {
             labels.push(status_label(ctx));
         }
         let item = self.create_work(r, &json!({ "title": title, "body": body, "labels": labels, "priority": 0 }))?;
+        if let Source::Runner = source {
+            self.db.set_broken_checks(&item.id, &id, &names)?;
+        }
         warn!(repo = %r.full_name(), checks = ?names, "main is broken");
         if let Some(culprit) = culprit {
             let why = format!("It broke {} on {} (checks: {}).", short, r.default_branch, names.join(", "));
@@ -140,10 +221,7 @@ impl Code {
         for w in items.into_iter().filter(|w| matches!(w.state, WorkState::Open | WorkState::Review)) {
             for c in self.db.changes_for_work(&w.id)? {
                 if let Ok(c) = self.change_or_404(&c)
-                    && c.author == "roll"
-                    // An account on a host can be named roll too: a merge request it opened is its own.
-                    && c.github_author.is_none()
-                    && c.title.starts_with("Revert: ")
+                    && c.is_rolls_revert()
                     && matches!(c.state, ChangeState::Open | ChangeState::Queued | ChangeState::Conflict)
                 {
                     self.close_change(&c, None)?;

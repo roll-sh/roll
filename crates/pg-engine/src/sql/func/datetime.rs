@@ -1496,16 +1496,18 @@ fn isfinite(a: &[Value], _: &FnCtx) -> Result<Value> {
         _ => true,
     }))
 }
-fn overlaps(a: &[Value], _: &FnCtx) -> Result<Value> {
-    // (s1, e1) OVERLAPS (s2, e2); an end may be an interval.
-    let key = |v: &Value, start: &Value| -> Option<i128> {
-        match v {
-            Value::Null => None,
-            Value::Interval(i) => {
-                let s = key_of(start)?;
-                Some(s + i.cmp_key())
-            }
-            v => key_of(v),
+fn overlaps(a: &[Value], c: &FnCtx) -> Result<Value> {
+    // (s1, e1) OVERLAPS (s2, e2); an interval for an end is the start plus it, by the start
+    // type's own `+` (the catalog's SQL functions: `($1, ($1 + $2)) overlaps ($3, ...)`).
+    let end = |start: &Value, v: &Value| -> Result<Value> {
+        if !matches!(v, Value::Interval(_)) || start.is_null() {
+            return Ok(if matches!(v, Value::Interval(_)) { Value::Null } else { v.clone() });
+        }
+        let args = [start.clone(), v.clone()];
+        match start {
+            Value::Timestamptz(_) => super::ops::tstz_pl_interval(&args, c),
+            Value::Time(_) => super::ops::time_pl_interval(&args, c),
+            _ => super::ops::ts_pl_interval(&args, c),
         }
     };
     fn key_of(v: &Value) -> Option<i128> {
@@ -1516,8 +1518,8 @@ fn overlaps(a: &[Value], _: &FnCtx) -> Result<Value> {
             _ => None,
         }
     }
-    let (mut s1, mut e1) = (key_of(&a[0]), key(&a[1], &a[0]));
-    let (mut s2, mut e2) = (key_of(&a[2]), key(&a[3], &a[2]));
+    let (mut s1, mut e1) = (key_of(&a[0]), key_of(&end(&a[0], &a[1])?));
+    let (mut s2, mut e2) = (key_of(&a[2]), key_of(&end(&a[2], &a[3])?));
     if s1.is_none() {
         s1 = e1;
         e1 = None;

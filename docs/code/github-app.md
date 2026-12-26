@@ -24,10 +24,10 @@ Repository permissions:
 | Contents           | Read and write | import history over git; mirror the default branch            |
 | Pull requests      | Read and write | PRs become changes; comment on and close PRs that roll landed; resolve review threads (GraphQL) |
 | Issues             | Read and write | issues become work items; close them when the work is done; labels |
-| Checks             | Read and write | report roll's checks as check runs                            |
+| Checks             | Read and write | report roll's checks as check runs, and `roll`, one that says them all |
 | Commit statuses    | Read and write | report checks and chat ops as statuses; read a CI's status for a broken default branch |
 | Deployments        | Read and write | roll apps' and previews' deployments on the commit they deploy |
-| Actions            | Read           | the agents' pickers list a repository's workflows             |
+| Actions            | Read           | the agents' pickers list a repository's workflows; whose branch a GitHub Actions job on roll's machines runs for, which decides its cache |
 | Environments       | Read and write | the agents' pickers list environments; roll secrets syncs environment secrets |
 | Secrets            | Read and write | roll secrets syncs a repository's Actions secrets (docs/secrets.md) |
 | Dependabot secrets | Read and write | roll secrets syncs Dependabot secrets                         |
@@ -39,6 +39,7 @@ Organization permissions:
 | permission         | access         | why                                                           |
 | ------------------ | -------------- | ------------------------------------------------------------- |
 | Members            | Read           | the agents' pickers list an organization's teams             |
+| Self-hosted runners | Read and write | GitHub Actions jobs on roll's machines ([ci-actions.md](ci-actions.md)) |
 | Secrets            | Read and write | roll secrets syncs organization Actions secrets               |
 | Dependabot secrets | Read and write | roll secrets syncs organization Dependabot secrets            |
 
@@ -121,6 +122,21 @@ reachable). PR comments and the setup redirect link there.
 Agents then work through roll: claim work items, land changes over the API or with
 `git push origin HEAD:refs/land/main`. GitHub stays in sync and receives one push every few
 seconds, however many changes land in between.
+
+## Checks
+
+A branch protection rule needs one check: **`roll`**. It says whether everything roll had to check
+on the pull request's head passed, with what was checked and what wasn't under it. It's there
+whatever checks `roll.toml` has, so a check roll didn't have to run never leaves a pull request
+waiting.
+
+- A change with at most 20 checks also has a check run for each once it ended. A bigger one has
+  them only for the checks that failed; the rest are on the change in roll, which `roll` links to.
+- A check another system reported to roll (`POST /v1/code/changes/{id}/checks`) always has its own.
+
+GitHub allows an App only so many requests an hour, and few writes a minute. So roll waits up to 3
+seconds and sends what's due for a repository's pull requests together, up to 25 check runs a
+request (GraphQL's `createCheckRun` and `updateCheckRun`), and only those whose words changed.
 
 ## 4. When either side is down
 

@@ -85,6 +85,16 @@ pub struct Job {
     /// ([`Isolation::build_image`]): it runs in the image's working directory, with the image's
     /// own command when `run` is empty (else `sh -c <run>`), and no cache is mounted in it.
     pub own_image: bool,
+    /// Record what a check uses, where the isolation can ([`Isolation::used`]).
+    pub watch: Option<Watched>,
+}
+
+/// The two parts of a watched check's [`Job::run`], which count differently: the network its
+/// setup used costs its pass nothing (docs/code/proofs.md).
+#[derive(Clone, Debug)]
+pub struct Watched {
+    pub setup: Option<String>,
+    pub run: String,
 }
 
 /// The BuildKit a Dockerfile is built on ([`ImageBuild::builder`]): one of the caller's own,
@@ -417,6 +427,11 @@ pub trait Isolation: Send + Sync {
         anyhow::bail!("this runtime starts no workers")
     }
     async fn running(&self, name: &str) -> bool;
+    /// What a check with [`Job::watch`] used, once its [`Isolation::attach`] returned 0 and before
+    /// it's removed. `None`: nothing is known of it, and its pass stands for nothing.
+    async fn used(&self, _name: &str) -> Option<ci_watch::Report> {
+        None
+    }
     /// The end of a job's output (why a preview didn't start).
     async fn logs_tail(&self, name: &str, lines: usize) -> String;
     /// Stop and remove everything made for the job of this name, prepared or running, by any

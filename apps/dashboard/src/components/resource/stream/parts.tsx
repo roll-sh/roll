@@ -9,7 +9,7 @@ import { usePageAddress, type Change } from "../address";
 import { useCovered } from "../covered";
 import { useHere } from "../here";
 import { useOpenCard } from "../open";
-import { AskAdmins } from "../people";
+import { AskAdmins, OnlyRoll } from "../people";
 import { Lines, Line, Setting } from "../settings";
 import { Heard as Hears, Say } from "../states";
 import { useReach, WhoCan } from "../who-can";
@@ -49,14 +49,14 @@ export function useMay() {
   };
 }
 /** Who may open what's in it. Until a role in a project counts for this kind, rolld says so, and naming people by their role would be wrong. */
-export function Openers({ kind, others }: { /** "streams" */ kind: string; others: string }) {
+export function Openers({ others }: { others: string }) {
   const { value } = useReach("reveal");
   if (!value?.people) return <WhoCan name="Open its messages" others={others} />;
   return (
     <Setting name="Open its messages">
       <Lines>
         <Line>
-          <span data-wide>For now only the people who run this roll can open {kind}. A role in the project doesn&apos;t change that.</span>
+          <span data-wide><OnlyRoll /></span>
         </Line>
       </Lines>
     </Setting>

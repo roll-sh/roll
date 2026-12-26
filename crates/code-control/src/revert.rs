@@ -10,13 +10,17 @@
 use crate::model::{Change, CheckStatus, LandPolicy, Lane, RepoRow};
 use crate::queue::TestResult;
 use crate::{Caller, Code, Error, Result, cs_id};
+use crate::settings::Settings;
 use code_store::{ChangesetId, Edit, NewChangeset, Signature};
+use futures::future::join_all;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use tracing::info;
 
 /// Changesets between the last green head and a failing one that bisecting will consider.
 const MAX_RANGE: usize = 10_000;
+/// Heads tested at once while bisecting.
+const PROBES: usize = 3;
 
 impl Code {
     /// The first changeset after the repo's last green head (on `bad`'s first-parent chain)
@@ -24,6 +28,11 @@ impl Code {
     pub async fn find_culprit(&self, r: &RepoRow, bad: &ChangesetId, failing: &BTreeSet<String>) -> anyhow::Result<Option<ChangesetId>> {
         let Some(green) = self.db.repo_queue(&r.id)?.last_green else { return Ok(None) };
         let Some(green) = self.store.resolve(&r.id, &green)? else { return Ok(None) };
+        self.find_culprit_after(r, green, bad, failing).await
+    }
+
+    /// As [`Code::find_culprit`], from a head known not to fail them.
+    pub async fn find_culprit_after(&self, r: &RepoRow, green: ChangesetId, bad: &ChangesetId, failing: &BTreeSet<String>) -> anyhow::Result<Option<ChangesetId>> {
         if green == *bad || !self.store.is_fp_ancestor(&r.id, &green, bad)? {
             return Ok(None);
         }
@@ -43,31 +52,50 @@ impl Code {
         }
         chain.reverse();
         let settings = self.settings(r).await;
+        // `chain[..lo]` passes and `chain[hi - 1]` fails. Each round asks several heads at once,
+        // which costs a few runs more than halving one at a time and takes half the rounds.
         let (mut lo, mut hi) = (0usize, chain.len());
         while hi - lo > 1 {
-            let mid = (lo + hi) / 2;
-            let result: TestResult = self.test_at(r, &settings, &chain[mid - 1], Some(failing), None, crate::queue::Under::base_now()).await?;
-            // A step that didn't finish, or that roll couldn't run, names no culprit: blaming
-            // from it could revert an innocent change.
-            if result.incomplete {
-                info!(repo = %r.full_name(), changeset = %cs_id(&chain[mid - 1]), "a bisecting step didn't complete: no culprit named");
-                return Ok(None);
+            let steps = (hi - lo - 1).min(PROBES);
+            let at: Vec<usize> = (1..=steps).map(|i| lo + (hi - lo) * i / (steps + 1)).collect();
+            let answers = join_all(at.iter().map(|&mid| self.breaks_at(r, &settings, &chain[mid - 1], failing))).await;
+            let (mut low, mut high) = (lo, hi);
+            // The first that fails bounds it; nothing after that head matters. A step that
+            // couldn't tell before it names no culprit: blaming from it could revert an innocent
+            // change.
+            for (&mid, broke) in at.iter().zip(answers) {
+                match broke? {
+                    Some(true) => {
+                        high = mid;
+                        break;
+                    }
+                    Some(false) => low = mid,
+                    None => return Ok(None),
+                }
             }
-            // A step fails only for a check that ran and failed there; any other non-pass (a
-            // check its roll.toml doesn't declare, a plan that failed) can't decide it.
-            let ran_failed = result.checks.iter().any(|k| failing.contains(&k.name) && k.status == CheckStatus::Failure && k.ran());
-            let undecided = !ran_failed && !result.failed().is_disjoint(failing);
-            if undecided {
-                info!(repo = %r.full_name(), changeset = %cs_id(&chain[mid - 1]), "a bisecting step couldn't tell: no culprit named");
-                return Ok(None);
-            }
-            if ran_failed {
-                hi = mid;
-            } else {
-                lo = mid;
-            }
+            (lo, hi) = (low, high);
         }
         Ok(Some(chain[hi - 1]))
+    }
+
+    /// Whether any of `failing` fails at `cs`; `None` when a step didn't finish, or that roll
+    /// couldn't run.
+    async fn breaks_at(&self, r: &RepoRow, settings: &Settings, cs: &ChangesetId, failing: &BTreeSet<String>) -> anyhow::Result<Option<bool>> {
+        let result: TestResult = self.test_at(r, settings, cs, Some(failing), None, crate::queue::Under::base_now()).await?;
+        if result.incomplete {
+            info!(repo = %r.full_name(), changeset = %cs_id(cs), "a bisecting step didn't complete");
+            return Ok(None);
+        }
+        // A step fails only for a check that ran and failed there; any other non-pass (a
+        // check its roll.toml doesn't declare, a plan that failed) can't decide it.
+        if result.checks.iter().any(|k| failing.contains(&k.name) && k.status == CheckStatus::Failure && k.ran()) {
+            return Ok(Some(true));
+        }
+        if !result.failed().is_disjoint(failing) {
+            info!(repo = %r.full_name(), changeset = %cs_id(cs), "a bisecting step couldn't tell");
+            return Ok(None);
+        }
+        Ok(Some(false))
     }
 
     /// A change that undoes `culprit`, linked to `work_item`. `why` goes into its description.

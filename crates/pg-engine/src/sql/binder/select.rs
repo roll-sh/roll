@@ -94,7 +94,7 @@ impl Binder<'_, '_> {
     pub(crate) fn bind_select_node(&mut self, n: &Node) -> Result<(Plan, Vec<OutCol>)> {
         match inner(n) {
             Some(NodeEnum::SelectStmt(s)) => self.bind_select_stmt(s),
-            Some(NodeEnum::InsertStmt(_) | NodeEnum::UpdateStmt(_) | NodeEnum::DeleteStmt(_))
+            Some(NodeEnum::InsertStmt(_) | NodeEnum::UpdateStmt(_) | NodeEnum::DeleteStmt(_) | NodeEnum::MergeStmt(_))
                 if let Some(r) = self.cte_rewritten(n)? =>
             {
                 Ok(r)
@@ -2097,7 +2097,7 @@ impl Binder<'_, '_> {
                 let e = self.in_clause(Clause::DistinctOn, |b| {
                     b.resolve_output_ref(d, &targets, "DISTINCT ON")
                 })?;
-                require_equality(&e.ty(), ast::location(d))?;
+                require_equality(&e.ty(), ast::location(d)).map_err(|x| self.type_error(x, &e))?;
                 distinct_on.push(e);
             }
         }
@@ -2144,7 +2144,7 @@ impl Binder<'_, '_> {
         if distinct_all {
             let locs = target_locations(&s.target_list, targets.len());
             for (t, loc) in targets.iter().zip(locs) {
-                require_equality(&t.expr.ty(), loc)?;
+                require_equality(&t.expr.ty(), loc).map_err(|x| self.type_error(x, &t.expr))?;
             }
             if s.target_list.len() == targets.len() {
                 for (t, n) in targets.iter().zip(&s.target_list) {
@@ -3042,7 +3042,7 @@ impl Binder<'_, '_> {
             && nd_keys.iter().any(|k| {
                 matches!(k, Expr::Call(d, ..) if d.name == super::INDETERMINATE_HASH)
                     || (!self.deparse
-                        && k.ty().holds_composite()
+                        && k.ty().own_order()
                         && crate::types::collation::for_type(&self.cat, &k.ty()).is_some_and(|c| !c.deterministic))
             })
         {
@@ -3505,7 +3505,7 @@ impl Binder<'_, '_> {
             let mut rowtype_cols = Vec::new();
             for r in self.scope().rels.iter().filter(|r| !r.qualified_only) {
                 for c in r.cols.iter().filter(|c| !c.hidden && !c.merged) {
-                    rowtype_cols.push(c.rowtype_col);
+                    rowtype_cols.push((c.rowtype_col, r.target));
                     out.push(Target {
                         name: c.name.clone(),
                         expr: c.expr.clone(),
@@ -3521,12 +3521,13 @@ impl Binder<'_, '_> {
                     log.stars.push((loc, items));
                 }
             }
-            self.target_read |= self.scope().rels.iter().any(|r| r.target && !r.qualified_only);
-            for t in &mut out {
-                self.note_col(t.table, t.attnum);
+            let of_target = self.scope().rels.iter().any(|r| r.target && !r.qualified_only);
+            self.note_target(of_target, loc);
+            for (t, (_, of_target)) in out.iter_mut().zip(&rowtype_cols) {
+                self.note_col_of(*of_target, t.table, t.attnum);
                 t.domain = self.declared_domain(&t.expr);
             }
-            for c in rowtype_cols {
+            for (c, _) in rowtype_cols {
                 self.note_rowtype_col(c);
             }
             return Ok(out);
@@ -3565,10 +3566,10 @@ impl Binder<'_, '_> {
                     log.stars.push((loc, items));
                 }
             }
-            self.target_read |= of_target;
+            self.note_target(of_target, loc);
             for c in cols {
                 let e = self.lift(lvl, c.expr.clone());
-                self.note_col(c.table, c.attnum);
+                self.note_col_of(of_target, c.table, c.attnum);
                 self.note_rowtype_col(c.rowtype_col);
                 let domain = self.declared_domain(&e);
                 out.push(Target {
@@ -3731,7 +3732,7 @@ impl Binder<'_, '_> {
             return Ok(out);
         }
         let e = self.group_expr(g, targets)?;
-        require_equality(&e.ty(), ast::location(g))?;
+        require_equality(&e.ty(), ast::location(g)).map_err(|x| self.type_error(x, &e))?;
         let mut tgt = self.group_target(g, targets);
         // findTargetlistEntrySQL99: a key without columns is the first select-list item
         // written as it is (compared as written: folded, other expressions would look equal).
@@ -4724,6 +4725,21 @@ impl Binder<'_, '_> {
         rv: &pb::RangeVar,
         locking: Option<&Locking>,
     ) -> Result<(Plan, ScopeRel)> {
+        if let Some(role) = self.marked_role(rv.location) {
+            let own = pb::RangeVar { location: -1, ..rv.clone() };
+            let before = self.perms.rels.clone();
+            let saved = std::mem::replace(&mut self.check_as, role);
+            let mut r = self.bind_range_var(&own, locking);
+            // (The target's own row: what is asked of it is its `target_as`'.)
+            if let Ok((_, rel)) = &mut r
+                && let Some(oid) = rel.table.as_ref().map(|t| t.oid).or(rel.rel)
+            {
+                rel.target = true;
+                self.noted_aside(oid, before);
+            }
+            self.check_as = saved;
+            return r;
+        }
         // An alias the engine added to a renamed relation (`ast::alias_name`) is the name
         // references use, but the relation shows (and scans) as itself.
         let named = rv.alias.as_ref().map(ast::alias_name);
@@ -4731,7 +4747,7 @@ impl Binder<'_, '_> {
         let implicit = named.as_ref().is_some_and(|a| !a.written);
         let implicit_schema = named.as_ref().and_then(|a| a.schema).map(str::to_string);
         let implicit_cols = named.as_ref().is_some_and(|a| a.implicit_cols);
-        let written = if implicit { None } else { alias.clone() };
+        let written = ast::shown_alias(rv);
         let colnames = rv
             .alias
             .as_ref()
@@ -5006,7 +5022,7 @@ impl Binder<'_, '_> {
                 self.virtual_columns(&t, &mut rel)?;
                 rel.src = Some(rv.location);
                 if implicit {
-                    rel.shown = Some(t.name.clone());
+                    rel.shown = Some(written.clone().unwrap_or_else(|| t.name.clone()));
                 }
                 for c in &mut rel.cols {
                     c.src = Some(rv.location);
@@ -5078,6 +5094,7 @@ impl Binder<'_, '_> {
                     phv_quals: Vec::new(),
                     phv_proj: false,
                     check_as: self.check_as,
+                    secured: None,
                     rti: self.next_rti(),
                     useful: Default::default(),
                     params: Default::default(),
@@ -5096,7 +5113,7 @@ impl Binder<'_, '_> {
                             .collect(),
                     ));
                 }
-                let shown = if implicit { t.name.clone() } else { name.clone() };
+                let shown = if implicit { written.clone().unwrap_or_else(|| t.name.clone()) } else { name.clone() };
                 let mut plan =
                     if rv.inh && (!self.cat.children(t.oid).is_empty() || t.partkey.is_some()) {
                         self.expand_inheritance(scan, &shown)?
@@ -5117,19 +5134,14 @@ impl Binder<'_, '_> {
                         }
                         Plan::Scan(Box::new(scan))
                     };
-                // Row-level security: SELECT policies (and UPDATE ones for FOR UPDATE / SHARE).
+                // Row-level security: SELECT policies (for FOR UPDATE / SHARE after UPDATE's).
                 self.rls_sys = rel.sys_col;
-                if let Some(q) = self.rls_using(&t, super::rls::SELECT)? {
-                    let mut quals = vec![q];
-                    if mark.is_some() {
-                        // (list_append_unique: the same quals once.)
-                    if let Some(q) = self.rls_using(&t, super::rls::UPDATE)?
-                        && !quals.iter().any(|x| x.same_as(&q))
-                    {
-                        quals.push(q);
-                    }
-                    }
-                    plan = super::optimize::add_rls_filter(&self.cat, plan, Expr::And(quals));
+                let (cmd, also) = match mark {
+                    Some(_) => (super::rls::UPDATE, Some(super::rls::SELECT)),
+                    None => (super::rls::SELECT, None),
+                };
+                if let Some(levels) = self.rls_using(&t, cmd, also)? {
+                    plan = super::optimize::add_rls_filter(&self.cat, plan, levels);
                 }
                 Ok((plan, rel))
             }
@@ -5201,6 +5213,7 @@ impl Binder<'_, '_> {
                             phv_quals: Vec::new(),
                             phv_proj: false,
                             check_as: self.check_as,
+                            secured: None,
                             rti: self.next_rti(),
                             useful: Default::default(),
                             params: Default::default(),
@@ -5215,14 +5228,8 @@ impl Binder<'_, '_> {
                         // A view that (through others) reads itself: Postgres's rewriter
                         // fails on it; a query that is only analyzed (CREATE VIEW over it)
                         // never expands it, so it just sees the view's columns.
-                        if self.deps.is_none() && !self.unplanned {
-                            return Err(Error::new(
-                                code::INVALID_OBJECT_DEFINITION,
-                                format!(
-                                    "infinite recursion detected in rules for relation \"{}\"",
-                                    v.name
-                                ),
-                            ));
+                        if !self.unplanned && !self.defines() && !self.deparse {
+                            return Err(super::rules::ring(&v.name));
                         }
                         Plan::Empty {
                             ncols: cols.len(),
@@ -5314,6 +5321,8 @@ impl Binder<'_, '_> {
                         plan
                     }
                 };
+                // (A view shows by the name its query's relation was made with.)
+                let subquery = named.as_ref().and_then(|a| a.shown).map_or_else(|| name.clone(), str::to_string);
                 let mut rel = derived_rel(&name, &cols, 0);
                 if mat_sys {
                     rel.sys_col = v.storage.as_ref().map(|t| t.columns.len());
@@ -5339,7 +5348,7 @@ impl Binder<'_, '_> {
                     rel.schema = Some(self.cat.schema_name(v.schema).to_string());
                 } else if implicit {
                     rel.schema = implicit_schema.clone();
-                    rel.shown = Some(v.name.clone());
+                    rel.shown = Some(written.clone().unwrap_or_else(|| v.name.clone()));
                 }
                 self.note_rel_ref(rv.location, v.oid, super::refs::RelUse::From, rv.alias.is_some());
                 // A security barrier: the statement's leaky quals stay above its query.
@@ -5352,7 +5361,7 @@ impl Binder<'_, '_> {
                 {
                     Plan::Barrier {
                         input: Arc::new(plan),
-                        alias: name.clone(),
+                        alias: subquery.clone(),
                         cols: rel.cols.iter().filter(|c| !c.hidden).map(|c| c.name.clone()).collect(),
                         secure: true,
                         path: None,
@@ -5376,7 +5385,7 @@ impl Binder<'_, '_> {
                     };
                     Plan::Barrier {
                         input: Arc::new(plan),
-                        alias: name.clone(),
+                        alias: subquery.clone(),
                         cols: rel.cols.iter().filter(|c| !c.hidden).map(|c| c.name.clone()).collect(),
                         secure: false,
                         path: None,
@@ -5391,6 +5400,7 @@ impl Binder<'_, '_> {
             }
             Relation::Sequence(s) => {
                 self.require_rel(s.oid, crate::catalog::acl::SELECT);
+                self.note_rel_ref(rv.location, s.oid, super::refs::RelUse::From, rv.alias.is_some());
                 // SELECT * FROM seq: last_value, log_cnt, is_called.
                 let (last, called, log_cnt) = self.ctx.txn.borrow().seq_state(&s)?;
                 let row = vec![
@@ -6164,11 +6174,7 @@ impl Binder<'_, '_> {
                 let Some(NodeEnum::ColumnDef(c)) = inner(cd) else {
                     continue;
                 };
-                let (t, d) = super::resolve_type_name(
-                    &self.cat,
-                    &self.ctx.search_path,
-                    c.type_name.as_ref().unwrap(),
-                )?;
+                let (t, d) = self.named_type(c.type_name.as_ref().unwrap())?;
                 cols.push(OutCol::new(c.colname.clone(), t));
                 coldef_domains.push(d);
             }
@@ -6307,11 +6313,7 @@ impl Binder<'_, '_> {
             let Some(NodeEnum::ColumnDef(c)) = inner(cd) else {
                 continue;
             };
-            let (t, _) = super::resolve_type_name(
-                &self.cat,
-                &self.ctx.search_path,
-                c.type_name.as_ref().unwrap(),
-            )?;
+            let (t, _) = self.named_type(c.type_name.as_ref().unwrap())?;
             cols.push(OutCol::new(c.colname.clone(), t));
         }
         let mismatch = self.record_mismatch(&ty, &cols);
@@ -6383,11 +6385,7 @@ impl Binder<'_, '_> {
                 let Some(NodeEnum::ColumnDef(c)) = inner(cd) else {
                     continue;
                 };
-                let (t, d) = super::resolve_type_name(
-                    &self.cat,
-                    &self.ctx.search_path,
-                    c.type_name.as_ref().unwrap(),
-                )?;
+                let (t, d) = self.named_type(c.type_name.as_ref().unwrap())?;
                 let mut col = OutCol::new(c.colname.clone(), t);
                 if fdef.language == "plpgsql" {
                     col.domain = d;
@@ -6559,15 +6557,6 @@ impl Binder<'_, '_> {
             let l = self.bind_from_item(j.larg.as_deref().unwrap(), locking);
             self.unscanned -= lnever as u32;
             let (mut lp, lscope, mut lparams) = l?;
-            // (Values of the queries around only: read as they are, as the ON clause reads its.)
-            let around = |e: &Expr| {
-                let mut fine = true;
-                e.walk(&mut |x| fine &= !matches!(x, Expr::Col(..) | Expr::Subquery(_)) && !matches!(x, Expr::Outer(1, k, _) if *k >= OUTER_ITEM_MARK));
-                fine && !e.is_volatile()
-            };
-            if !self.deparse && !lparams.is_empty() && lparams.iter().all(around) && !crate::sql::plan::deferred_lateral(&lp) {
-                crate::sql::paths::deepen::without(&mut lp, &std::mem::take(&mut lparams));
-            }
             let mut visible = lscope.clone();
             // (A RIGHT / FULL join's right side can't reference its left one.)
             if matches!(kind, JoinKind::Right | JoinKind::Full) {
@@ -6595,7 +6584,7 @@ impl Binder<'_, '_> {
             self.unscanned += rnever as u32;
             let r = self.bind_from_item(j.rarg.as_deref().unwrap(), locking);
             self.unscanned -= rnever as u32;
-            let (rp, rscope, rparams) = r?;
+            let (mut rp, rscope, mut rparams) = r?;
             // The right side's references to them: the item's parameters after the left
             // side's, renumbered; with them, the enclosing query's values it reads come
             // through the item's parameters too (the join the item is the right side of
@@ -6605,6 +6594,16 @@ impl Binder<'_, '_> {
                 e.walk(&mut |x| hit |= matches!(x, Expr::Outer(1, k, _) if *k >= OUTER_ITEM_MARK));
                 hit
             });
+            // (Values of the queries around only: read as they are, as the ON clause reads its. Not where the right side reads an item
+            // further left: the join runs in a row passed to it then, and these come through that as well.)
+            let around = |e: &Expr| {
+                let mut fine = true;
+                e.walk(&mut |x| fine &= !matches!(x, Expr::Col(..) | Expr::Subquery(_)) && !matches!(x, Expr::Outer(1, k, _) if *k >= OUTER_ITEM_MARK));
+                fine && !e.is_volatile()
+            };
+            if !reads_items && !self.deparse && !lparams.is_empty() && lparams.iter().all(around) && !crate::sql::plan::deferred_lateral(&lp) {
+                crate::sql::paths::deepen::without(&mut lp, &std::mem::take(&mut lparams));
+            }
             // (Where the item has parameters, whatever it reads of the enclosing query comes
             // through them, its ON clause's values too, below.)
             fn slotted(e: Expr, params: &mut Vec<Expr>, outer_vals: &[Expr]) -> Expr {
@@ -6625,6 +6624,13 @@ impl Binder<'_, '_> {
                     })
                 })
                 .unwrap()
+            }
+            // (Either side too that reads the enclosing row by itself, a join whose ON clause does, say: no list of its own till now.)
+            if reads_items && lparams.is_empty() {
+                lparams = listed(&mut lp);
+            }
+            if !lparams.is_empty() && rparams.is_empty() {
+                rparams = listed(&mut rp);
             }
             let rparams: Vec<Expr> = if reads_items || !lparams.is_empty() {
                 rparams.into_iter().map(|e| slotted(e, &mut lparams, &outer_vals)).collect()
@@ -6704,8 +6710,8 @@ impl Binder<'_, '_> {
                     ..Default::default()
                 };
                 for n in &using {
-                    let lcol = using_col(&lscope, n, "left")?;
-                    let rcol = using_col(&rscope, n, "right")?;
+                    let (lcol, lat) = using_col(&lscope, n, "left")?;
+                    let (rcol, rat) = using_col(&rscope, n, "right")?;
                     // Both sides' columns are read (markVarForSelectPriv).
                     self.note_col(lcol.table, lcol.attnum);
                     self.note_col(rcol.table, rcol.attnum);
@@ -6719,7 +6725,7 @@ impl Binder<'_, '_> {
                         }
                     }
                     if let Some(r) = rec.as_mut() {
-                        r.usings.push((n.clone(), (lcol.src, lcol.attnum), (rcol.src, rcol.attnum)));
+                        r.usings.push((n.clone(), (lat, lcol.attnum), (rat, rcol.attnum)));
                     }
                     let (lc, rc) = (lcol.expr, rcol.expr);
                     // (Columns whose `=` is a polymorphic one are compared as what they are
@@ -7256,7 +7262,13 @@ fn reassociate_lateral(left: Plan, item: Plan, params: Vec<Expr>) -> std::result
     else {
         return Err(Box::new((left, item, params)));
     };
-    if meta.from_call.is_some() || params.is_empty() {
+    // (A right side's hash key can't read `left`'s row.)
+    let keyed = hash.as_ref().is_some_and(|(_, rk)| rk.iter().any(Expr::has_outer_refs));
+    // (Nor is an item flattened that reads anything but what it is passed: asked before a value is changed.)
+    let known = |p: &Plan| {
+        crate::sql::paths::deepen::read_when_run(p).iter().all(|(k, t)| params.get(*k).is_some_and(|e| Expr::stands_for(e, t)))
+    };
+    if meta.from_call.is_some() || params.is_empty() || keyed || !known(&l) || rparams.is_empty() && !known(&r) {
         return Err(Box::new((
             left,
             Plan::Join { kind, left: l, right: r, cond, hash, params: rparams, nleft: nl, nright: nr, meta },
@@ -7264,7 +7276,11 @@ fn reassociate_lateral(left: Plan, item: Plan, params: Vec<Expr>) -> std::result
         )));
     }
     let na = width(&left);
-    let lp = if crate::exec::reads_enclosing(&l, 0) { params.clone() } else { Vec::new() };
+    // (What each side reads of the item's row by itself, a clause pushed down into it say: the enclosing query's values by their own
+    // places, or passed to it if one is `left`'s.)
+    let (mut l, mut r) = (l, r);
+    let lp = passed_on(Arc::make_mut(&mut l), &params);
+    let direct = if rparams.is_empty() { passed_on(Arc::make_mut(&mut r), &params) } else { Vec::new() };
     let inner = Plan::Join {
         kind: JoinKind::Inner,
         left: Arc::new(left),
@@ -7286,10 +7302,13 @@ fn reassociate_lateral(left: Plan, item: Plan, params: Vec<Expr>) -> std::result
         })
         .unwrap()
     };
-    let rparams: Vec<Expr> = rparams.into_iter().map(lift).collect();
-    let cond = cond.map(|c| c.shift_cols(na as isize));
-    let hash = hash.map(|(lk, rk)| (lk.into_iter().map(|e| e.shift_cols(na as isize)).collect(), rk));
+    let rparams: Vec<Expr> = if rparams.is_empty() { direct } else { rparams.into_iter().map(lift).collect() };
+    // (Its clauses read the values passed to it as well: over the joined row those are `left`'s, or the enclosing query's.)
+    let cond = cond.map(lift);
+    let hash = hash.map(|(lk, rk)| (lk.into_iter().map(lift).collect(), rk));
     let mut meta = meta;
+    meta.ec_written = std::mem::take(&mut meta.ec_written).into_iter().map(lift).collect();
+    meta.on_written = std::mem::take(&mut meta.on_written).into_iter().map(lift).collect();
     meta.kept = meta.kept.iter().map(|c| c + na).collect();
     meta.pushed = meta.pushed.iter().map(|c| c + na).collect();
     Ok(Plan::Join {
@@ -7303,6 +7322,28 @@ fn reassociate_lateral(left: Plan, item: Plan, params: Vec<Expr>) -> std::result
         nright: nr,
         meta,
     })
+}
+
+/// The values of the enclosing row plan `p` reads by itself, as the list of an item that is passed them: it reads that from now on.
+fn listed(p: &mut Plan) -> Vec<Expr> {
+    crate::sql::paths::deepen::listed(p).into_iter().map(|(k, t)| Expr::Outer(1, k, t)).collect()
+}
+
+/// Plan `p`, which reads the row its item is passed (`params`), where that row is gone: the parameters it needs from now on, none when
+/// all it read are the enclosing query's values, which it then reads itself.
+fn passed_on(p: &mut Plan, params: &[Expr]) -> Vec<Expr> {
+    use crate::sql::paths::deepen;
+    // (None: a value of a row that went before, in a clause kept as it was written, which nothing runs: `reassociate_lateral` asked.)
+    let read = deepen::listed(p);
+    let vals: Vec<Option<&Expr>> = read.iter().map(|(k, t)| params.get(*k).filter(|e| Expr::stands_for(e, t))).collect();
+    if vals.iter().flatten().any(|e| !matches!(e, Expr::Outer(1, ..))) {
+        return vals.iter().zip(&read).map(|(e, (_, t))| e.cloned().unwrap_or(Expr::Const(Value::Null, t.clone()))).collect();
+    }
+    deepen::placed(p, &|i| match vals[i] {
+        Some(Expr::Outer(_, k, _)) => *k,
+        _ => read[i].0,
+    });
+    Vec::new()
 }
 
 /// A FROM item left of a join, as its right side's LATERAL references read it before the
@@ -7370,16 +7411,18 @@ fn star_items(rels: &[ScopeRel], quals: Option<&[String]>) -> Option<Vec<(Vec<St
     Some(out)
 }
 
-/// The column of a USING clause in its `side` table (transformFromClauseItem).
-fn using_col(s: &Scope, name: &str, side: &str) -> Result<ScopeCol> {
-    let mut found = s.rels.iter().flat_map(|r| &r.cols).filter(|c| !c.hidden && !c.merged && c.name == name);
-    let col = found.next().ok_or_else(|| {
+/// The column of a USING clause in its `side` table (transformFromClauseItem), and what it is of (`JoinRec::usings`):
+/// the relation it is a column of, one with a name written there too.
+fn using_col(s: &Scope, name: &str, side: &str) -> Result<(ScopeCol, Option<i32>)> {
+    let mut found = s.rels.iter().flat_map(|r| r.cols.iter().map(move |c| (r, c))).filter(|(_, c)| !c.hidden && !c.merged && c.name == name);
+    let (rel, col) = found.next().ok_or_else(|| {
         Error::new(code::UNDEFINED_COLUMN, format!("column \"{name}\" specified in USING clause does not exist in {side} table"))
     })?;
     if found.next().is_some() {
         return Err(Error::new(code::AMBIGUOUS_COLUMN, format!("common column name \"{name}\" appears more than once in {side} table")));
     }
-    Ok(col.clone())
+    let of = col.src.or_else(|| rel.src.filter(|_| rel.table.is_some() || rel.rel.is_some()));
+    Ok((col.clone(), of))
 }
 
 fn mark_merged(s: &mut Scope, name: &str) {
@@ -7490,6 +7533,7 @@ impl Binder<'_, '_> {
 fn const_srf(e: Expr) -> SrfCall {
     let ty = e.ty();
     let def = Arc::new(FuncDef {
+        closed: false,
         oid: 0,
         name: "?column?",
         args: vec![ty.clone()],
@@ -7519,6 +7563,7 @@ fn const_srf(e: Expr) -> SrfCall {
 /// The function `record_checked` is, from a record of type `from` to `to`.
 fn record_check_def(from: DataType, to: DataType) -> Arc<FuncDef> {
     Arc::new(FuncDef {
+        closed: false,
         oid: 0,
         name: "?column?",
         args: vec![from, DataType::Text],
@@ -7926,6 +7971,7 @@ fn grouping_expr(mask_col: usize, ng: usize, pos: &[usize]) -> Expr {
             .map(|p| Expr::Const(Value::Int4(*p as i32), DataType::Int4)),
     );
     let def = Arc::new(FuncDef {
+        closed: false,
         oid: 0,
         name: "grouping",
         args: vec![],
@@ -7959,6 +8005,7 @@ fn grouping_expr(mask_col: usize, ng: usize, pos: &[usize]) -> Expr {
 fn grouping_of_keys(groups: &[Expr], pos: &[usize]) -> Expr {
     let args: Vec<Expr> = pos.iter().map(|&p| Expr::Col(p, groups.get(p).map_or(DataType::Unknown, |g| g.ty()))).collect();
     let def = Arc::new(FuncDef {
+        closed: false,
         oid: 0,
         name: "GROUPING",
         args: vec![],

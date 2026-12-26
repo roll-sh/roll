@@ -77,19 +77,24 @@ the secrets of their own profile (docs/secrets.md, "Secrets"; docs/code/bots.md 
 
 ### Making and looking on the canvas
 
-What isn't made yet is made in a popup in the middle of the canvas (`components/workspace/make-popup.tsx`):
-a repository, a service, an MCP server, and a staged resource's name. It's as tall as what it asks
-and eases as its steps change. Escape goes back a step, then closes. What's there already opens in
-the sheet at the right (`inspector.tsx`), beside its card: a resource's summary, and the project's
-secrets. Every list to pick from (Add, a card's "+", these popups) is made of the same header,
-search, row and foot (`pick-row.tsx`): a row is one line with one quiet note, and what a click does
-is said only on the row under the pointer.
+Add (`components/workspace/add/`: the header's button, `A`, a card's "+", a double-click or a right
+click on open canvas, or a file or an address dropped or pasted) makes most things at once from one
+field, and their card says how that goes. What asks for more first is made in a popup in the middle
+of the canvas (`make-popup.tsx`): a repository from another host, a service with all its options, an
+MCP server roll can't sign in to by itself, and a resource that wasn't made, with its name. It's as
+tall as what it asks and eases as its steps change. Escape goes back a step, then closes. The lists
+in it are made of the same header, search, row and foot (`pick-row.tsx`): a row is one line with one
+quiet note, and what a click does is said only on the row under the pointer.
+
+What's there already opens as its page over the canvas (`components/resource/`), the project's
+secrets too. Only Postgres opens in the sheet at the right (`inspector.tsx`), beside its card.
 
 ### Repositories
 
 A repository is part of its project, like a database: the dashboard has no page where one is made
-on its own. The New project dialog and the canvas's **Add → Repository** share one picker
-(`components/workspace/repo-picker.tsx`) and one way of making the pick real
+on its own. New project asks only for a name, what to start with and whose it is; "Your code" there
+opens the new canvas's Add, which has the repositories. Add and the popup for a repository from
+another host (`components/workspace/repo-picker.tsx`) share one way of making the pick real
 (`lib/project-repos.ts`): a repository roll code already has is placed as it is; one roll's GitHub
 App can see is connected first (roll code imports and mirrors it); a new one is made empty. A
 project takes as many as it has. `/dashboard/code` only shows every repository as a card with its
@@ -134,7 +139,9 @@ sheet's More. The API's `org` and `project` shortcuts have no control in the das
 they would show already shows. Opening an org's project keeps the person where they are. Their own
 Home counts every one of these: what runs in them and costs, and what in them is failing, waits on
 the person or has a secret to fix; an org's Home has the org's alone. `/dashboard/code` lists every repository they
-reach. The month's spend stays each context's own.
+reach. The month's spend on Home is of what Home lists, so its projects, its products and what's in no
+project each add up to it (`lib/home-money.ts`). Where not all of it is the person's own to pay, it
+says who pays what.
 
 ## Tables
 
@@ -306,7 +313,8 @@ undo) all of them, in one write.
 ### What you may do here
 
 `GET /v1/workspace/projects/{id}/can` says what the caller may do on the project's cards, so a page
-knows which buttons to show before it asks for anything. It's `crates/roll-access/src/can.rs`.
+knows which buttons to show before it asks for anything. It's `crates/roll-access/src/can.rs`; the
+dashboard reads it with `canDo` (`lib/workspace-api.ts`), and no page reads it its own way.
 
 ```
 {
@@ -632,7 +640,7 @@ drops under lag is caught by the follower's next read of the product (the dashbo
 never by the feed depending on it.
 
 Postgres is through its public interface only: a project is made in its create, and an endpoint
-that sleeps and wakes is the card's state (`Running`, `Scaled to zero`), not its making. A
+that sleeps and wakes is the card's state (`Running`, `Asleep`), not its making. A
 product's tell is written after its own commit (another database), so a crash in between loses
 it: the dashboard's safety read and the product's own state on the card still say the truth.
 

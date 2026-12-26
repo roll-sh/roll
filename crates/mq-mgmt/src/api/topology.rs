@@ -235,7 +235,9 @@ pub(super) async fn publish(m: &Mgmt, req: &Req, vhost: &str, name: &str) -> Api
     if let Some(t) = out.confirm {
         t.settle(true);
     }
-    let _ = tokio::time::timeout(Duration::from_secs(5), rx).await;
+    if let Ok(Ok(false)) = tokio::time::timeout(Duration::from_secs(5), rx).await {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "rejected", "Unable to publish message. Check queue limits."));
+    }
     Ok(ok(json!({"routed": out.routed > 0})))
 }
 

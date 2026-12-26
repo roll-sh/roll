@@ -605,6 +605,15 @@ fn view_in(c: &Conn<'_>, env: &EnvRow, path: &str, owner: Option<&str>, through:
     Ok(out)
 }
 
+/// `entries` without what a guardrail keeps of another project's shared folder: the share stands in
+/// for the caller's grants there ([`view_in`]), never for roll's policy.
+fn unguarded(caller: &Caller, action: Action, project: &str, mut entries: Vec<Entry>) -> Vec<Entry> {
+    if caller.grants.guarded().is_some() {
+        entries.retain(|e| e.row.project_id == project || caller.lists(action, &Scope::at(&e.row.project_id, &e.env, &e.row.path).key(&e.row.key)));
+    }
+    entries
+}
+
 /// [`view_in`] for a digest, of `names` alone where they're given: each key's entry read by its
 /// key, in key order, so a key-scoped digest reads a few indexed rows per key it could reach and
 /// nothing of the folder's other keys. An entry no one is handed (`unlinked`: through an import
@@ -1053,20 +1062,34 @@ pub(crate) fn generation(c: &Conn<'_>, l: &Link) -> Result<i64> {
 }
 
 impl Secrets {
-    /// A product changed `kind ref`'s credential itself (a password reset, a restore): every folder
-    /// that links it live moves its digest now, on every node, instead of within [`LIVE_FP_TTL`].
+    /// A product gave `kind ref` another credential itself (a password reset): every folder that
+    /// links it live moves its digest now, on every node, instead of within [`LIVE_FP_TTL`]. A leak
+    /// of the one before is over.
     pub fn source_changed(&self, kind: &str, r#ref: &str) -> Result<()> {
+        self.source_moves(kind, r#ref, true)
+    }
+
+    /// [`Secrets::source_changed`] when its credential may be the one it had (a restore, a rotation
+    /// that failed midway): a leak of it stays open.
+    pub fn source_may_have_changed(&self, kind: &str, r#ref: &str) -> Result<()> {
+        self.source_moves(kind, r#ref, false)
+    }
+
+    fn source_moves(&self, kind: &str, r#ref: &str, new: bool) -> Result<()> {
         let prefix = format!("\0{kind}\0{ref}\0", ref = r#ref);
         for (_, v) in self.live_fps.0.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().filter(|(k, _)| k.contains(&prefix)) {
             v.0 = None;
         }
         self.db.write(|c| {
+            if !new {
+                crate::leak_alerts::carry(c, kind, r#ref)?;
+            }
             c.execute(
                 "INSERT INTO source_generations (kind, ref, generation) VALUES (?, ?, 1) ON CONFLICT (kind, ref) DO UPDATE SET generation = source_generations.generation + 1",
                 [kind, r#ref],
             )?;
             // The syncs of projects that link it check their digests next.
-            crate::syncs::due_for_source(c, kind, r#ref)
+            Ok::<_, Error>(crate::syncs::due_for_source(c, kind, r#ref)?)
         })?;
         Ok(())
     }
@@ -1257,10 +1280,70 @@ impl Secrets {
                 caller.need_fresh(p, Some(e), "revealing values that come from another environment")?;
             }
         }
+        let entries = unguarded(caller, action, project, entries);
         if !caller.grants.limits_keys() {
             return Ok(entries);
         }
         Ok(entries.into_iter().filter(|e| keeps(caller, action, project, slug, path, e)).collect())
+    }
+
+    /// Refused when a guardrail keeps from `caller` any value a reader of `slug:path`'s `keys` (every
+    /// key when none) gets: the folder's own, an import's, the base's, or what one references,
+    /// however far. For what sends values on later as its maker (a sync), when no guardrail is
+    /// asked any more.
+    pub(crate) fn kept_values(&self, project: &str, slug: &str, path: &str, keys: Option<&[String]>, caller: &Caller) -> Result<()> {
+        if caller.grants.guarded().is_none() {
+            return Ok(());
+        }
+        let here = Scope::at(project, slug, path);
+        match keys {
+            None => caller.kept(Action::Reveal, &here)?,
+            Some(ks) => ks.iter().try_for_each(|k| caller.kept(Action::Reveal, &here.key(k)))?,
+        }
+        let dek = self.project(project)?;
+        let dead = self.dead(project)?;
+        // Whatever shows through, whoever may read it: it's what the reader later gets.
+        let any = |_: &str, _: &str| true;
+        let view = |env: &str, at: &str, only: Option<&str>| {
+            let found = self.db.read(|c| view_in(c, &envs::by_slug(c, project, env)?, at, None, &any, None, false, ROW_COLUMNS, only, 0, &mut HashSet::new(), &dead));
+            match found {
+                // A reference to an environment that isn't there reaches nothing.
+                Err(Error::NotFound(_)) => Ok(vec![]),
+                found => found,
+            }
+        };
+        let mut todo = view(slug, path, None)?;
+        todo.retain(|e| keys.is_none_or(|ks| ks.contains(&e.row.key)));
+        let mut seen: HashSet<String> = HashSet::new();
+        while let Some(e) = todo.pop() {
+            if !seen.insert(e.row.id.clone()) {
+                continue;
+            }
+            caller.kept(Action::Reveal, &Scope::at(&e.row.project_id, &e.env, &e.row.path).key(&e.row.key))?;
+            for display in e.row.references(&dek, project) {
+                let Some(r) = refs::refs(&format!("${{{display}}}")).into_iter().next() else { continue };
+                let (env, at) = match &r.env {
+                    None => (e.env.as_str(), e.row.path.as_str()),
+                    Some(x) => (x.as_str(), r.path.as_str()),
+                };
+                caller.kept(Action::Reveal, &Scope::at(project, env, at).key(&r.key))?;
+                todo.extend(view(env, at, Some(&r.key))?);
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Secrets::kept_values`] of every folder of `base`: what an environment made on it shows.
+    pub(crate) fn kept_base(&self, project: &str, base: &str, caller: &Caller) -> Result<()> {
+        if caller.grants.guarded().is_none() {
+            return Ok(());
+        }
+        caller.kept_base(project, base)?;
+        let folders: Vec<String> = self.db.read(|c| {
+            let env = envs::by_slug(c, project, base)?;
+            Ok::<_, Error>(c.query("SELECT path FROM secrets WHERE env_id = ? UNION SELECT path FROM imports WHERE env_id = ?", [&env.id, &env.id], |r| r.get::<_, String>(0))?)
+        })?;
+        folders.iter().try_for_each(|f| self.kept_values(project, base, f, None, caller))
     }
 
     /// `e` as the API shows it. Its fingerprint only to a caller who may reveal it: a writer
@@ -1382,7 +1465,14 @@ impl Secrets {
         let dek = self.project(project)?;
         crate::metrics::Counters::add(&self.counters.reads, 1);
         let entries = self.view(project, slug, path, caller, false, action)?;
-        let e = entries.iter().find(|e| e.row.key == key).ok_or_else(|| Error::NotFound(format!("no secret {key} in {slug}:{path}")))?;
+        let Some(e) = entries.iter().find(|e| e.row.key == key) else {
+            // Another place's key that shows through here, which a guardrail keeps: said in its words.
+            let behind = if caller.grants.guarded().is_some() { self.view(project, slug, path, caller, false, Action::Read)? } else { vec![] };
+            if let Some(e) = behind.iter().find(|e| e.row.key == key) {
+                caller.kept(action, &Scope::at(&e.row.project_id, &e.env, &e.row.path).key(key))?;
+            }
+            return Err(Error::NotFound(format!("no secret {key} in {slug}:{path}")));
+        };
         if action == Action::Reveal && names::sensitive(&e.row.tags) && !caller.runtime {
             return Err(Error::Forbidden(format!("{key} is sensitive: its value reaches only roll's runtimes and syncs, never a person or a token")));
         }
@@ -1692,6 +1782,19 @@ impl Secrets {
                 left_out.push(e.row.key.clone());
             }
         }
+        // What a guardrail keeps from it (through an import, the base, another project's share):
+        // left out, in the guardrail's words. Names only.
+        if asked.grants.guarded().is_some() {
+            for e in self.view(project, slug, &path, asked, false, Action::Read)? {
+                if entries.iter().any(|x| x.row.id == e.row.id) {
+                    continue;
+                }
+                if let Err(Error::PolicyNever(why, _)) = asked.kept(Action::Reveal, &Scope::at(&e.row.project_id, &e.env, &e.row.path).key(&e.row.key)) {
+                    problems.push(Problem { key: e.row.key.clone(), problem: why });
+                    left_out.push(e.row.key);
+                }
+            }
+        }
         let have: Vec<String> = values.keys().cloned().chain(left_out).collect();
         let here = Scope::at(project, slug, &path);
         for m in self.missing_required(project, &path, &have)?.into_iter().filter(|m| crate::access::reaches(caller, Action::Reveal, &here, &m.key)) {
@@ -1824,7 +1927,8 @@ impl Secrets {
         // each time, never kept beside or taken from another reader's. Where its rules name every
         // key (`key_names`), only those keys' rows are read: 0.15 ms for three keys, not 0.9 ms
         // for a 220-key folder or 11 ms for 2,200.
-        if caller.grants.limits_keys() {
+        // So is one a guardrail holds: what it may reveal isn't what its name says.
+        if caller.grants.limits_keys() || caller.grants.guarded().is_some() {
             return Ok(std::sync::Arc::new(self.compute_digest(project, slug, &path, &dek, caller)?));
         }
         // Read first: a digest computed after it reflects at least this state, so one kept with it
@@ -1955,7 +2059,8 @@ impl Secrets {
             let entries = digest_view(c, &env, path, owner, &reveal, Some(&passes), untrusted, names.as_ref(), &dead)?;
             Ok::<_, Error>((env.branches, entries))
         })?;
-        let reached = |env: &str, at: &str, mut v: Vec<Entry>| {
+        let reached = |env: &str, at: &str, v: Vec<Entry>| {
+            let mut v = unguarded(caller, Action::Reveal, project, v);
             if keyed {
                 v.retain(|e| {
                     let read = keeps(caller, Action::Read, project, env, at, e);
@@ -2579,9 +2684,10 @@ pub(crate) fn lease_note(leases: &[String]) -> String {
     }
 }
 
-/// A dynamic credential issued during one resolve: its parts, its handle, its link, its key, and
-/// its lease's id (chosen before the issue: a provider can name what it makes after it).
-type IssuedDynamic = (BTreeMap<String, Value>, Json, Link, (String, String), String);
+/// A dynamic credential issued during one resolve: its parts, its handle, its link, its key, its
+/// lease's id (chosen before the issue: a provider can name what it makes after it), and the
+/// project and the writer of its link, with whether the resource was at home there before.
+type IssuedDynamic = (BTreeMap<String, Value>, Json, Link, (String, String), String, (String, String, bool));
 
 /// Resolves values: decrypts, reads live links, issues dynamic ones (once per credential), and
 /// follows references with cycle detection.
@@ -2872,11 +2978,12 @@ impl<'a> Resolver<'a> {
                         let own = self.caller.approval.as_ref().is_some_and(|c| c.id == a.id);
                         self.capped.insert(lease.clone(), (a, e.env.clone(), own));
                     }
+                    let homed = self.s.home_of(&l.kind, &l.r#ref).map_err(|err| err.to_string())?.as_deref() == Some(e.row.project_id.as_str());
                     let r = self
                         .s
                         .provider_for(&l.kind, &l.r#ref)
                         .and_then(|p| p.issue_lease(&l.r#ref, &cred, l, &label, ttl, &lease))
-                        .map(|i| (i.parts, i.handle, l.clone(), (e.row.key.clone(), e.row.path.clone()), lease))
+                        .map(|i| (i.parts, i.handle, l.clone(), (e.row.key.clone(), e.row.path.clone()), lease, (e.row.project_id.clone(), e.row.linked_by.clone(), homed)))
                         .map_err(|err| format!("{} {}: {err}", l.kind, l.r#ref));
                     self.issued.insert(group.clone(), r);
                 }
@@ -2948,7 +3055,10 @@ impl<'a> Resolver<'a> {
                         None => (env.to_string(), path.to_string()),
                         Some(e) => (e.clone(), r.path.clone()),
                     };
-                    let got = if !self.caller.allows(Action::Reveal, &Scope::at(self.project, &env, &path).key(&r.key)) {
+                    let there = Scope::at(self.project, &env, &path).key(&r.key);
+                    let got = if let Err(Error::PolicyNever(why, _)) = self.caller.kept(Action::Reveal, &there) {
+                        Err(format!("{}: {why}", r.display()))
+                    } else if !self.caller.allows(Action::Reveal, &there) {
                         Err(format!("{}: no access to {env}", r.display()))
                     } else if self.env(&env).is_none() {
                         if self.s.db.read(|c| crate::deleted_envs::deleted(c, self.project, &env)).unwrap_or(false) {
@@ -2990,7 +3100,7 @@ impl<'a> Resolver<'a> {
             return Err(Error::Db(code_sql::Error::ReadOnly("a read of a live link or a dynamic credential goes to the home region".into())));
         }
         self.s.note_read(self.project, &self.read, self.caller);
-        let issued: Vec<_> = self.issued.into_iter().filter_map(|((env_id, _, _, _), r)| r.ok().map(|(_, handle, link, at, id)| (env_id, handle, link, at, id))).collect();
+        let issued: Vec<_> = self.issued.into_iter().filter_map(|((env_id, _, _, _), r)| r.ok().map(|(_, handle, link, at, id, linked)| (env_id, handle, link, at, id, linked))).collect();
         if issued.is_empty() {
             return Ok(BTreeMap::new());
         }
@@ -3000,28 +3110,27 @@ impl<'a> Resolver<'a> {
         // Under an approval that ends: the lease ends then too (the sweeper revokes it).
         let cap = |id: &str| self.capped.get(id).and_then(|(a, ..)| a.until).unwrap_or(i64::MAX);
         let project = self.project.to_string();
-        let ends: BTreeMap<String, i64> = issued.iter().map(|(_, _, link, _, id)| (id.clone(), (now + link.ttl_minutes() as i64 * 60_000).min(cap(id)))).collect();
+        let ends: BTreeMap<String, i64> = issued.iter().map(|(_, _, link, _, id, _)| (id.clone(), (now + link.ttl_minutes() as i64 * 60_000).min(cap(id)))).collect();
         crate::metrics::Counters::add(&self.s.counters.dynamic_issued, ends.len() as u64);
         let res = self.s.db.write(|c| {
-            for (env_id, handle, link, (key, path), id) in &issued {
+            for (env_id, handle, link, (key, path), id, (holder, linked_by, was)) in &issued {
+                // It may have changed hands while its product made this: then nothing is answered,
+                // and the next read says why on the key.
+                let homed = self.s.still_reached(holder, link, Some(linked_by), *was)?;
                 c.execute(
-                    "INSERT INTO leases (id, project_id, env_id, key, path, kind, link, handle, consumer, issued_at, expires_at, revoked_at, issued_by) VALUES (?, ?, ?, ?, ?, 'dynamic', ?, ?, ?, ?, ?, NULL, ?)",
-                    params![id, project, env_id, key, path, json(link), json(handle), consumer, now, ends[id], by],
+                    "INSERT INTO leases (id, project_id, env_id, key, path, kind, link, handle, consumer, issued_at, expires_at, revoked_at, issued_by, homed) VALUES (?, ?, ?, ?, ?, 'dynamic', ?, ?, ?, ?, ?, NULL, ?, ?)",
+                    params![id, project, env_id, key, path, json(link), json(handle), consumer, now, ends[id], by, i64::from(homed)],
                 )?;
             }
             Ok::<_, Error>(())
         });
         if let Err(e) = res {
-            for (_, handle, link, _, _) in &issued {
-                if let Ok(p) = self.s.links.get(&link.kind) {
-                    let _ = p.revoke(&link.r#ref, handle);
-                }
-            }
+            self.s.revoke_gone(&project, issued.iter().map(|(_, handle, link, ..)| (link.clone(), serde_json::json!({ "handle": handle }))).collect());
             return Err(e);
         }
         // A credential an elevation let this read issue, which the request's own approval didn't
         // name (a reference into another environment): a row that names the elevation and its end.
-        for (_, _, _, (key, path), id) in &issued {
+        for (_, _, _, (key, path), id, _) in &issued {
             if let Some((a, env, false)) = self.capped.get(id) {
                 let named = self.caller.clone().with_approval(a.clone());
                 let until = a.until.map(crate::deleted::utc).unwrap_or_default();

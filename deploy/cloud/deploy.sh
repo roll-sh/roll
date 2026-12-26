@@ -751,13 +751,14 @@ race_builder() {
     sleep "$RACE_POLL"
   done
   wait "$pid" || rc=$?
-  # Running all that time and nothing published: stuck. The next deploy starts it again.
+  # Running all that time and nothing published: stuck, unless it's compiling (it builds main's
+  # newest head, and may have begun late). The next deploy starts a stopped one again.
   case $(cat "$state") in
     running)
-      if (( SECONDS - start > 1500 )); then
-        log "the fleet builder runs but published nothing in $(( (SECONDS - start) / 60 )) minutes: stopping it"
-        bounded 60 "stopping the fleet builder" bash "$(dirname "${BASH_SOURCE[0]}")/builder/provision.sh" stop || true
-        echo builder=stuck
+      if (( SECONDS - start > ${STUCK_AFTER:-1500} )); then
+        found=$(unstick_builder) || found=stuck
+        log "the fleet builder published nothing in $(( (SECONDS - start) / 60 )) minutes: $found"
+        [ "$found" = busy ] || echo builder=stuck
       fi
       ;;
     down) echo builder=down ;;
@@ -856,6 +857,11 @@ ensure_builder() {
   word=$(bounded 420 "the fleet builder" bash "$(dirname "${BASH_SOURCE[0]}")/builder/provision.sh" ensure) || word=down
   log "fleet builder: $word"
   echo "$word" >"$1"
+}
+
+# Stops the fleet builder if it does nothing, and says busy or stuck.
+unstick_builder() {
+  bounded 90 "looking at the fleet builder" bash "$(dirname "${BASH_SOURCE[0]}")/builder/provision.sh" unstick
 }
 
 # The fleet builder's image for commit $1, if it's in ECR: its own, or a newer main commit's

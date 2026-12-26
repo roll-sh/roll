@@ -336,7 +336,8 @@ impl DockerBackend {
 
     /// A job's container config: the hardening, its limits, its environment as values over the
     /// socket.
-    async fn config(&self, job: &Job, mounts: Vec<Value>) -> anyhow::Result<Value> {
+    /// `watched`: started by the watcher ([`ci_watch`]), which [`DockerBackend::run`] copies in.
+    async fn config(&self, job: &Job, mounts: Vec<Value>, watched: bool) -> anyhow::Result<Value> {
         let h = Hardening::current();
         let net = h.network.clone();
         self.network
@@ -368,15 +369,22 @@ impl DockerBackend {
             "MemorySwap": memory,
             "NanoCpus": i64::from(job.size.millicpus) * 1_000_000,
             "PidsLimit": 1024,
+            "LogConfig": { "Type": "local", "Config": { "max-size": LOG_FILE, "max-file": "2", "compress": "false" } },
             "Mounts": mounts,
         });
         if let Some(r) = self.runtime().await {
             host["Runtime"] = r.into();
         }
+        let setup = job.setup.as_deref();
+        let (entrypoint, cmd) = if watched {
+            (vec![crate::docker::WATCHER], crate::docker::watched_args(setup, &job.run))
+        } else {
+            (vec!["sh"], vec!["-c".into(), crate::config::build_then_run(setup, &job.run)])
+        };
         Ok(json!({
             "Image": job.image,
-            "Entrypoint": ["sh"],
-            "Cmd": ["-c", job.run],
+            "Entrypoint": entrypoint,
+            "Cmd": cmd,
             "Env": env.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>(),
             "WorkingDir": "/workspace",
             "Labels": self.labels("check"),
@@ -405,6 +413,22 @@ impl DockerBackend {
         let _ = self.engine.remove(&name).await;
         r
     }
+}
+
+/// Where the watcher is in a watched job's container, and where it writes what the job used.
+/// When Docker rotates a job's log. A reader following it is told the log ended at the rotation
+/// (Docker 29 does, with nothing to tell it from the job's end), so it comes well after the 16 MiB
+/// of output a run's log takes, short lines and Docker's 30-odd bytes on each included. It also
+/// bounds what a job that never stops printing puts on the machine's disk (two files).
+const LOG_FILE: &str = "512m";
+
+/// roll's watcher as a container's `/` takes it.
+fn watcher_tar(watcher: &'static [u8]) -> TarIn {
+    static TAR: std::sync::OnceLock<Bytes> = std::sync::OnceLock::new();
+    let tar = TAR.get_or_init(|| Bytes::from(crate::docker::watcher_tar(watcher)));
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let _ = tx.try_send(Ok(tar.clone()));
+    rx
 }
 
 /// How long a run reads its job's output to the end once the job has ended, before it removes the
@@ -558,7 +582,7 @@ impl Backend for DockerBackend {
 
     async fn run(&self, name: &str, job: &Job, fs: Fs<'_>, tail: Arc<Mutex<Tail>>) -> Finished {
         let preparing = Instant::now();
-        let failed = |c: Couldnt| Finished { end: End::Couldnt(c), prepare: preparing.elapsed(), run: Duration::ZERO };
+        let failed = |c: Couldnt| Finished { end: End::Couldnt(c), prepare: preparing.elapsed(), run: Duration::ZERO, used: None };
         let (mounts, tar) = match fs {
             Fs::Layered { run, lowers } => {
                 let [ws, cache] = self.run_volumes(run);
@@ -570,7 +594,8 @@ impl Backend for DockerBackend {
             }
             Fs::Copied(tar) => (Vec::new(), Some(tar)),
         };
-        let config = match self.config(job, mounts).await {
+        let watcher = if job.watch { ci_watch::watcher() } else { None };
+        let config = match self.config(job, mounts, watcher.is_some()).await {
             Ok(c) => c,
             Err(e) => return failed(Couldnt::roll(format!("{e:#}"))),
         };
@@ -584,6 +609,12 @@ impl Backend for DockerBackend {
             let _ = self.engine.remove(&id).await;
             return failed(Couldnt::roll(format!("copying the tree in: {e:#}")));
         }
+        if let Some(w) = watcher
+            && let Err(e) = self.engine.archive(&id, "/", watcher_tar(w)).await
+        {
+            let _ = self.engine.remove(&id).await;
+            return failed(Couldnt::roll(format!("copying roll's watcher in: {e:#}")));
+        }
         let prepare = preparing.elapsed();
         let running = Instant::now();
         if let Err(e) = self.engine.start(&id).await {
@@ -596,7 +627,7 @@ impl Backend for DockerBackend {
                 Some(s) => crate::docker::start_refused(s.exit_code, &s.error, why),
                 None => Couldnt::roll(why),
             };
-            return Finished { end: End::Couldnt(c), prepare, run: Duration::ZERO };
+            return Finished { end: End::Couldnt(c), prepare, run: Duration::ZERO, used: None };
         }
         let stream = self.engine.logs(&id).await.map_err(|e| format!("roll couldn't open it: {e:#}"));
         let read = AtomicU64::new(0);
@@ -697,10 +728,29 @@ impl Backend for DockerBackend {
             tracing::warn!(container = %name, why = %why, "roll CI: a check's log stops short of its output");
             tail.lock().short(&why);
         }
+        // What it used, of a pass; and of a 127, whether there was a `sh` to run it at all (which
+        // Docker itself says of an unwatched one).
+        let mut used = None;
+        let mut end = end;
+        if watcher.is_some()
+            && !gone
+            && let End::Exited(code @ (0 | 127)) = end
+        {
+            match self.engine.file(&id, crate::docker::WATCHED, ci_watch::MAX_REPORT).await.map(|b| ci_watch::Report::parse(&b)) {
+                Ok(Some(r)) => {
+                    if let Some(errno) = r.no_shell {
+                        end = End::Couldnt(crate::docker::start_refused(127, "", format!("the image has no sh it can run (errno {errno})")));
+                    }
+                    used = (code == 0).then_some(r);
+                }
+                Ok(None) => tracing::debug!(container = %name, "roll CI: a watched check left no whole report"),
+                Err(e) => tracing::debug!(container = %name, error = %format!("{e:#}"), "roll CI: a watched check's report couldn't be read"),
+            }
+        }
         if let Err(e) = self.engine.remove(&id).await {
             tracing::warn!(container = %name, error = %format!("{e:#}"), "roll CI: couldn't remove a check's container");
         }
-        Finished { end, prepare, run }
+        Finished { end, prepare, run, used }
     }
 
     async fn new_upper(&self, run: &str, files: TarIn, whiteouts: &[String]) -> anyhow::Result<()> {

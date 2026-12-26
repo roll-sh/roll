@@ -10,6 +10,8 @@ import { gatewayApi, hookUrlProblem, lastErrorText, NO_LIMITS, RETENTION_DEFAULT
 import { formatCount } from "@/lib/format-count";
 import { useViewer } from "@/lib/viewer";
 import { workspace } from "@/lib/workspace-store";
+import { Exact } from "../../workspace/exact";
+import { unread } from "../../workspace/trouble";
 import { usePageAddress } from "../address";
 import { useOpenCard } from "../open";
 import { AddLine, Amount, DeleteForGood, Line, Lines, Pick, Setting, SettingsPage, useKept } from "../settings";
@@ -18,7 +20,7 @@ import { showNotice } from "@/lib/notice";
 import { useShownOnce } from "../here";
 import { setServer, useCalls, useOpenServer } from "./data";
 import { Theirs } from "./theirs";
-import { dated, sentence, when, whyOf } from "./words";
+import { dated, sentence, when } from "./words";
 
 type Kept = ReturnType<typeof useKept>;
 export function Settings() {
@@ -309,6 +311,7 @@ function Company({ kept }: { kept: Kept }) {
   const ema = up.oauth?.ema ?? null;
   const ways = useKnown<SsoConnection[]>("sso", { read: () => accountsApi.ssoConnections() });
   const usable = (ways.value ?? []).filter((c) => c.ema || c.id === ema?.connection);
+  const wrong = !ways.value && ways.error ? unread(ways.error) : undefined;
   const s = detail.value?.stats;
   const set = async (id: string) => {
     if (!id && !(await confirmAction(`Turn the company sign-in off? Everybody it signed in at ${card.name} is signed out there, and signs in for themselves.`, { action: "Turn it off", danger: true }))) return;
@@ -323,9 +326,10 @@ function Company({ kept }: { kept: Kept }) {
   return (
     <Setting
       name={`Signs people in at ${card.name}`}
-      hint={!ways.value && ways.error ? `Couldn't read who signs in through a company. ${whyOf(ways.error)}` : ways.value && !usable.length ? "No single sign-on does this yet. It's turned on there first, under Single sign-on." : "Whoever signs in to roll with it needs no sign-in of their own here."}
-      control={usable.length > 0 && <Pick label="The company's sign-in" value={ema?.connection ?? ""} options={[["", "Nobody"] as const, ...usable.map((c) => [c.id, c.name] as const)]} onChange={(id) => void set(id)} />}
+      hint={wrong ? `Couldn't read who signs in through a company. ${wrong.says}` : ways.value && !usable.length ? "No single sign-on does this yet. It's turned on there first, under Single sign-on." : "Whoever signs in to roll with it needs no sign-in of their own here."}
+      control={wrong ? <button type="button" className="ls-button" data-quiet onClick={() => void ways.again()}>Try again</button> : usable.length > 0 && <Pick label="The company's sign-in" value={ema?.connection ?? ""} options={[["", "Nobody"] as const, ...usable.map((c) => [c.id, c.name] as const)]} onChange={(id) => void set(id)} />}
     >
+      {wrong?.exact && <Exact text={wrong.exact} />}
       {!!s?.ema_refusals && s.last_ema_refusal && (
         <p>
           {formatCount(s.ema_refusals)} got no sign-in here, the last at {when(s.last_ema_refusal.at)}. {s.last_ema_refusal.text}

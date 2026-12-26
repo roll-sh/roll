@@ -1088,6 +1088,31 @@ mod tests {
         eng.shutdown();
     }
 
+    /// Rights and memberships both sides gave: a step takes the others' lists whole only if this
+    /// transaction has written to neither, else both are there.
+    #[test]
+    fn rights_of_both_sides_stay() {
+        use crate::catalog::acl::{AuthMember, ObjAcl};
+        let base = Catalog::bootstrap("postgres");
+        let give = |c: &mut Catalog, oid: u32| {
+            c.acls.push(ObjAcl { class: 1259, oid, sub: 0, acl: Vec::new() });
+            c.members.push(AuthMember { oid, role: 10, member: oid, grantor: 10, admin: false, inherit: true, set: true });
+            let role = c.roles[&10].clone();
+            c.roles.insert(oid, crate::catalog::Role { oid, name: format!("r{oid}"), ..role });
+        };
+        let (mut own, mut cur) = (base.clone(), base.clone());
+        give(&mut own, 70_000);
+        give(&mut cur, 70_001);
+        for (own, all) in [(&own, 2), (&base, 1)] {
+            let c = advance(&base, own, &cur).unwrap();
+            let has = |o: &u32| (*o - 70_000 + 1) as usize > 2 - all;
+            let new = [70_000, 70_001];
+            assert_eq!(new.map(|o| c.acls.iter().any(|a| a.oid == o)), new.map(|o| has(&o)), "rights");
+            assert_eq!(new.map(|o| c.members.iter().any(|m| m.oid == o)), new.map(|o| has(&o)), "memberships");
+            assert_eq!(new.map(|o| c.roles.contains_key(&o)), new.map(|o| has(&o)), "roles");
+        }
+    }
+
     /// One name both sides gave an object that isn't a relation: refused as it comes in, not at the commit.
     #[test]
     fn a_name_both_sides_made_is_a_conflict() {

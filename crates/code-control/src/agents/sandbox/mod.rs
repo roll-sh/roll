@@ -614,6 +614,15 @@ pub enum BackendError {
 }
 
 impl BackendError {
+    /// Nothing is wrong: there's no room for it now, on any server or in the key's own limits.
+    pub fn no_room(&self) -> bool {
+        match self {
+            BackendError::NoRoom(_) => true,
+            BackendError::Limited(l, _) => l.transient(),
+            _ => false,
+        }
+    }
+
     /// Worth trying again at the next look.
     pub fn transient(&self) -> bool {
         match self {

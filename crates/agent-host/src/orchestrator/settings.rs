@@ -206,7 +206,7 @@ impl Host {
             hostname: super::hostname(),
             os: std::env::consts::OS.into(),
             arch: std::env::consts::ARCH.into(),
-            version: env!("CARGO_PKG_VERSION").into(),
+            version: agent_proto::VERSION.into(),
             home: crate::config::user_home().unwrap_or_else(|| PathBuf::from("/")).to_string_lossy().into_owned(),
             file_attachments: true,
             providers: offered,

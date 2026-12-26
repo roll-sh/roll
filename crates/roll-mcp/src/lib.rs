@@ -531,16 +531,18 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
     // `mcp_require_grant`, as Stripe's MCP server refuses full-access keys): the admin token, an
     // admin's session and an open daemon get OAuth's challenge, so a client connects as a grant
     // every agent control applies to.
-    if matches!(principal, Principal::Operator) && m.config.access.as_ref().is_some_and(|a| a.policy_now().mcp_require_grant) {
+    let policy = match m.config.access.as_ref().map(|a| a.policy_now()).transpose() {
+        Ok(p) => p,
+        // Never read on this server: nobody can tell what it holds agents to.
+        Err(e) => return e.into_response(),
+    };
+    if matches!(principal, Principal::Operator) && policy.as_ref().is_some_and(|p| p.mcp_require_grant) {
         return unauthorized_because(&m.config, "roll's policy takes agents only with a token made for them or an OAuth connection, never the admin token: connect with OAuth");
     }
     // The operator's policy can hold every token's and OAuth connection's MCP to lockdown or to
     // reading, whatever the client's URL asks (roll-access's `mcp_lockdown`, `mcp_read_only`).
-    let (lockdown, readonly) = match (&principal, &m.config.access) {
-        (Principal::Grant(_), Some(a)) => {
-            let p = a.policy_now();
-            (lockdown || p.mcp_lockdown, if p.mcp_read_only { Some(ReadOnly::Policy) } else { readonly })
-        }
+    let (lockdown, readonly) = match (&principal, &policy) {
+        (Principal::Grant(_), Some(p)) => (lockdown || p.mcp_lockdown, if p.mcp_read_only { Some(ReadOnly::Policy) } else { readonly }),
         _ => (lockdown, readonly),
     };
     let msg: Value = match serde_json::from_slice(&body) {
@@ -1243,7 +1245,7 @@ impl Ctx {
     /// (roll code's) takes it wherever any of the connection's could. The flow guard counts too: a
     /// tool that can send data out, or that needs one of the policy's `flow_guard_acts`, keeps it.
     fn drop_approvals(&self, out: &mut [Value]) {
-        let policy = self.m.config.access.as_ref().map(|a| a.policy_now());
+        let policy = self.m.config.access.as_ref().and_then(|a| a.policy_now().ok());
         let any = std::cell::OnceCell::new();
         for t in out {
             if t["inputSchema"]["properties"].get("approval").is_none() {
@@ -3129,6 +3131,8 @@ async fn outcome(called: &Called<'_>, narrowing: Option<&[&str]>, resp: Response
     // A page of a list says where the next one starts in a header: the gate drops the rows a
     // token can't read after the page is cut, so the rows left don't say whether more follow.
     let next_after = resp.headers().get("x-roll-next-after").and_then(|v| v.to_str().ok()).filter(|v| v.len() <= 256).map(str::to_string);
+    // roll's policy took part of it out: said, so a short list isn't taken for all there is.
+    let left_out = resp.headers().get("roll-policy-left-out").and_then(|v| v.to_str().ok()).map(str::to_string);
     let bytes = axum::body::to_bytes(resp.into_body(), MAX_ANSWER).await.unwrap_or_default();
     let json: Option<Value> = if ct.starts_with("application/json") || ct.is_empty() { serde_json::from_slice(&bytes).ok() } else { None };
     if !status.is_success() {
@@ -3188,6 +3192,10 @@ async fn outcome(called: &Called<'_>, narrowing: Option<&[&str]>, resp: Response
             (format!("{text}\n\nMore follow (even if this page is short or empty): call {tool} again with \"after\": \"{next}\"."), structured)
         }
         _ => (text, structured),
+    };
+    let text = match left_out {
+        Some(what) => format!("{text}\n\nSome of it is left out by roll's policy ({what})."),
+        None => text,
     };
     // An access request approved: say what changed, for a client that won't hear list_changed.
     let text = if structured["method"] == "GRANT" && structured["state"] == "approved" {

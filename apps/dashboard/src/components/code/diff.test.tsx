@@ -1,8 +1,10 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { codeApi, type Thread } from "@/lib/code-api";
+import { withFirst } from "@/lib/diff-later";
 import { diffPrint } from "@/lib/diff-viewed";
+import { changesetFiles } from "@/lib/repo-data";
 import { fileDiff, thread } from "@/test/fixtures";
 import { DiffViewer, type DiffReview } from "./diff";
 import { useState } from "react";
@@ -11,9 +13,9 @@ import { selectionLabel, type LineSelection } from "@/lib/review";
 // PATCH (fixtures): ctx 1/1 "const a = 1;", del old 2 "const b = 2;", add new 2 "const b = 3;",
 // add new 3 "const c = 4;", ctx 3/4 "export { a };".
 
-/** The diff row whose code cell reads `text`. */
+/** The diff row whose code cell reads `text`, coloured by now or not. */
 function row(text: string) {
-  const cell = screen.getAllByText(text).find((el) => el.closest("tr"));
+  const cell = [...document.querySelectorAll("[data-l]")].find((el) => el.textContent === text);
   return cell!.closest("tr")!;
 }
 
@@ -377,5 +379,120 @@ describe("DiffViewer: review keys", () => {
     await userEvent.keyboard("j");
     expect(to.mock.contexts.at(-1)).toHaveProperty("id", "diff-src/b.ts");
     Element.prototype.getBoundingClientRect = real;
+  });
+});
+
+describe("DiffViewer: a large diff", () => {
+  // 40 files of 100 lines: past what's drawn whole, and with `long` lines past what's sent whole.
+  const name = (i: number) => `src/f${String(i).padStart(2, "0")}.ts`;
+  const many = (long = 0) =>
+    Array.from({ length: 40 }, (_, i) =>
+      fileDiff({ path: name(i), additions: 100, deletions: 0, patch: `@@ -1,1 +1,100 @@\n${Array.from({ length: 100 }, (_, k) => `+file ${i} line ${k + 1}${"x".repeat(long)}`).join("\n")}` }),
+    );
+  const box = (i: number) => document.getElementById(`diff-${name(i)}`)!;
+  const rows = (i: number) => box(i).querySelectorAll("[data-l]").length;
+
+  /** An IntersectionObserver the test speaks for. */
+  const watching = new Map<Element, Set<() => void>>();
+  const near = (el: Element) => act(() => [...(watching.get(el) ?? [])].forEach((say) => say()));
+  const watch = () =>
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        off: (() => void)[] = [];
+        constructor(readonly report: (e: { target: Element; isIntersecting: boolean; boundingClientRect: DOMRect }[]) => void) {}
+        observe(el: Element) {
+          const say = () => this.report([{ target: el, isIntersecting: true, boundingClientRect: el.getBoundingClientRect() }]);
+          watching.set(el, (watching.get(el) ?? new Set()).add(say));
+          this.off.push(() => watching.get(el)?.delete(say));
+        }
+        unobserve() {}
+        disconnect() {
+          for (const off of this.off) off();
+        }
+      },
+    );
+  afterEach(() => {
+    watching.clear();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    window.history.replaceState(null, "", "#");
+  });
+
+  it("draws its first files, and each other one when it comes near the screen", () => {
+    watch();
+    render(<DiffViewer files={many()} />);
+    expect(rows(0)).toBeGreaterThan(0);
+    expect(rows(30)).toBe(0);
+    // Its name, its counts and as much room as its 101 rows take.
+    expect(box(30)).toHaveTextContent("src/f30.ts");
+    expect(box(30)).toHaveTextContent("+100");
+    expect((box(30).lastElementChild as HTMLElement).style.height).toBe("2020px");
+    near(box(30));
+    expect(rows(30)).toBeGreaterThan(0);
+    expect(rows(29)).toBe(0);
+  });
+
+  it("finds in every file, reading once the ones its page left for later", async () => {
+    const files = many(100);
+    const sent = withFirst(files);
+    expect(sent[0].patch).toBe(files[0].patch);
+    expect(sent[39].patch).toBeNull();
+    const rest = vi.fn(async () => files);
+    render(<DiffViewer lineLinks files={sent} rest={rest} />);
+    expect(rest).not.toHaveBeenCalled();
+    // Anywhere on the page: the browser's own find would miss what isn't drawn.
+    fireEvent.keyDown(document.body, { key: "f", ctrlKey: true });
+    await userEvent.type(await screen.findByRole("textbox", { name: "Find in diff" }), "file 39 line 77");
+    expect(await screen.findByText("1 of 1")).toBeInTheDocument();
+    await waitFor(() => expect(box(39)).toHaveTextContent("file 39 line 77"));
+    expect(rest).toHaveBeenCalledOnce();
+  });
+
+  it("reads the ones left for later as nobody when the saved token has stopped working", async () => {
+    const files = many(100);
+    localStorage.setItem("roll.code.token", "rlc_gone");
+    const asked = vi.fn(async (_url: string, init?: RequestInit) =>
+      new Headers(init?.headers).has("authorization") ? Response.json({ error: "unauthorized" }, { status: 401 }) : Response.json({ files }),
+    );
+    vi.stubGlobal("fetch", asked);
+    render(<DiffViewer lineLinks files={withFirst(files)} rest={() => changesetFiles("acme/web", "cs_1")} />);
+    fireEvent.keyDown(document.body, { key: "f", ctrlKey: true });
+    await userEvent.type(await screen.findByRole("textbox", { name: "Find in diff" }), "file 39 line 77");
+    expect(await screen.findByText("1 of 1")).toBeInTheDocument();
+    expect(asked.mock.calls.filter(([url]) => url.endsWith("/repos/acme/web/changesets/cs_1"))).toHaveLength(2);
+  });
+
+  it("leaves the browser's find alone where the diff is drawn whole", () => {
+    render(<DiffViewer lineLinks files={many().slice(0, 10)} />);
+    expect(rows(9)).toBeGreaterThan(0);
+    fireEvent.keyDown(document.body, { key: "f", ctrlKey: true });
+    expect(screen.queryByRole("textbox", { name: "Find in diff" })).toBeNull();
+  });
+
+  it("goes to a linked line's file at once, and to the line when it's read", async () => {
+    const files = many(100);
+    let answer = (_: typeof files) => {};
+    const seen: string[] = [];
+    vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(function (this: Element) {
+      seen.push(this.id || this.querySelector<HTMLElement>("[data-l]")?.dataset.l || "");
+    });
+    window.history.replaceState(null, "", `#diff-${encodeURIComponent(name(35))}:R90`);
+    render(<DiffViewer lineLinks files={withFirst(files)} rest={() => new Promise((r) => (answer = r))} />);
+    await waitFor(() => expect(seen).toEqual([`diff-${name(35)}`]));
+    expect(within(box(35)).getByText("Reading…")).toBeInTheDocument();
+    await act(async () => answer(files));
+    await waitFor(() => expect(seen).toEqual([`diff-${name(35)}`, "35:90"]));
+  });
+
+  it("shows a comment in a file that comes later, and Try again when it couldn't be read", async () => {
+    const files = many(100);
+    const rest = vi.fn().mockRejectedValueOnce(new Error("busy")).mockResolvedValue(files);
+    render(<DiffViewer files={withFirst(files)} rest={rest} review={{ threads: [thread({ id: "late", path: name(38), line: 95, start_line: 95, body: "look here" })] }} />);
+    await userEvent.keyboard("n");
+    await userEvent.click(await within(box(38)).findByRole("button", { name: "Try again" }));
+    expect(await within(box(38)).findByText("look here")).toBeInTheDocument();
+    expect(rowAbove("late")).toHaveTextContent("file 38 line 95");
+    expect(rest).toHaveBeenCalledTimes(2);
   });
 });

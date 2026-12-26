@@ -146,7 +146,7 @@ async function logins(host: Its): Promise<Logins> {
   const [own, users] = await Promise.all([host.ref === undefined ? undefined : callQuiet<Own>(loginsPath(host)), operators<User[]>(usersPath)]);
   if (users) return loginsOf(users, host.name, own);
   // An older server only answers whoever runs it.
-  if (!own) throw new ApiError("Only the people who run this roll see its logins", 403);
+  if (!own) throw new ApiError("Only roll's own team sees its logins", 403);
   return { list: own.logins.map((l) => ({ ...l, own: true })), more: own.more };
 }
 export const useLogins = (host: Its) => useKnown<Logins>(loginsPath(host), { every: 30_000, read: () => logins(host) });

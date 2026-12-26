@@ -40,7 +40,7 @@ enum Cmd {
     /// Every billing account (the operator's).
     Accounts,
     /// Set an account's terms (the operator's): the plan (enterprise too), its price, included
-    /// usage, cap and big VMs, and whether it's roll's own. `default` puts one back to the plan's.
+    /// usage, cap, big VMs and CI at once, and whether it's roll's own. `default` puts one back to the plan's.
     ///   roll billing terms org_… --plan enterprise --price 5000 --included 5000 --cap default
     ///   roll billing terms org_… --internal on
     Terms {
@@ -56,6 +56,9 @@ enum Cmd {
         /// Allow VMs of 64 GB and up before a paid invoice.
         #[arg(long)]
         big_vms: Option<bool>,
+        /// vCPUs its CI may use at once, or `default`.
+        #[arg(long)]
+        ci_vcpus: Option<String>,
         /// roll's own, free and held to no plan: `on`, `off` (billed like a customer's, an
         /// admin's too), or `auto` (roll's org, admins and orgs the operator made are).
         #[arg(long, value_parser = ["on", "off", "auto"])]
@@ -167,7 +170,7 @@ pub async fn billing(api: &Api, as_json: bool, b: Billing) -> anyhow::Result<()>
             }
             (v, |_| {})
         }
-        Cmd::Terms { account, plan, price, included, cap, big_vms, internal } => {
+        Cmd::Terms { account, plan, price, included, cap, big_vms, ci_vcpus, internal } => {
             let mut body = serde_json::Map::new();
             if let Some(p) = plan {
                 body.insert("plan".into(), json!(p));
@@ -179,6 +182,13 @@ pub async fn billing(api: &Api, as_json: bool, b: Billing) -> anyhow::Result<()>
             }
             if let Some(b) = big_vms {
                 body.insert("big_vms".into(), json!(b));
+            }
+            if let Some(v) = ci_vcpus {
+                let own = match v.as_str() {
+                    "default" => Value::Null,
+                    n => json!(n.parse::<u32>().map_err(|_| anyhow::anyhow!("--ci-vcpus is a whole number, or `default`"))?),
+                };
+                body.insert("ci_vcpus".into(), own);
             }
             if let Some(i) = internal {
                 body.insert("internal".into(), match i.as_str() { "on" => json!(true), "off" => json!(false), _ => Value::Null });

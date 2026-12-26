@@ -52,6 +52,10 @@ const BUILD: &str = "build";
 /// Where the repo's package cache is, for a build to start with ([`CacheFiles`]).
 const CACHE: &str = "cache";
 const TREE: &str = "tree/";
+/// The paths a difference takes away ([`pack_delta`]), each ended by a NUL.
+const REMOVED: &str = "removed";
+/// The most a `removed` entry holds.
+const MAX_REMOVED_BYTES: u64 = 16 << 20;
 const MAX_ENV_BYTES: u64 = 1 << 20;
 /// The most a `build` or `cache` entry holds (a presigned URL is under 2 KiB).
 const MAX_BUILD_BYTES: u64 = 16 << 10;
@@ -345,6 +349,87 @@ fn pack_dir(b: &mut tar::Builder<impl Write>, root: &Path, rel: &Path, budget: &
     Ok(())
 }
 
+/// What a [`pack_delta`] puts at a path.
+pub enum Put<'a> {
+    File { data: &'a [u8], executable: bool },
+    Link(&'a str),
+    /// An empty directory (a submodule's place).
+    Dir,
+}
+
+/// Pack the difference between two trees: the paths to take away first (deleted, or becoming
+/// another kind of thing), then what to put. Read by [`apply_delta`] only: any other reader
+/// refuses the bundle, so half a tree never passes for one.
+pub fn pack_delta<'a>(out: impl Write, removed: impl IntoIterator<Item = &'a str>, put: impl IntoIterator<Item = (&'a str, Put<'a>)>) -> anyhow::Result<()> {
+    let mut gone = Vec::new();
+    for p in removed {
+        relative(p)?;
+        gone.extend_from_slice(p.as_bytes());
+        gone.push(0);
+    }
+    ensure!(gone.len() as u64 <= MAX_REMOVED_BYTES, "too many paths removed for one difference");
+    let gz = flate2::write::GzEncoder::new(out, flate2::Compression::fast());
+    let mut b = tar::Builder::new(gz);
+    append(&mut b, VERSION, tar::EntryType::Regular, 0o644, b"")?;
+    append(&mut b, ENV, tar::EntryType::Regular, 0o600, b"")?;
+    append(&mut b, REMOVED, tar::EntryType::Regular, 0o600, &gone)?;
+    for (path, put) in put {
+        let at = format!("{TREE}{path}");
+        match put {
+            Put::File { data, executable } => append(&mut b, &at, tar::EntryType::Regular, if executable { 0o755 } else { 0o644 }, data)?,
+            Put::Link(target) => b.append_link(&mut link_header(), &at, target)?,
+            Put::Dir => append(&mut b, &at, tar::EntryType::Directory, 0o755, b"")?,
+        }
+    }
+    b.into_inner()?.finish()?.flush()?;
+    Ok(())
+}
+
+/// Bring `tree`, which holds exactly the tree a [`pack_delta`] was made from, to the one it was
+/// made to. What's replaced is removed and made anew, never written through: a file of `tree`
+/// that is a hard link of another copy's ([`link_tree`]) leaves that copy as it was. On an error
+/// `tree` is in an unknown state.
+pub fn apply_delta(input: impl Read, tree: &Path, limits: Limits) -> anyhow::Result<Unpacked> {
+    unpack_as(input, tree, Reading { env_out: None, run: false, open: false, over: true }, limits).map(|r| r.tree)
+}
+
+/// A second copy of the tree at `from`, at `to` (made here), its files hard links of the first's:
+/// no bytes copied. Neither copy may be written to in place.
+pub fn link_tree(from: &Path, to: &Path) -> anyhow::Result<()> {
+    fs::create_dir(to).with_context(|| format!("making {}", to.display()))?;
+    for e in fs::read_dir(from).with_context(|| format!("reading {}", from.display()))? {
+        let e = e?;
+        let (kind, dest) = (e.file_type()?, to.join(e.file_name()));
+        if kind.is_dir() {
+            link_tree(&e.path(), &dest)?;
+        } else if kind.is_symlink() {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(fs::read_link(e.path())?, &dest)?;
+        } else {
+            fs::hard_link(e.path(), &dest).with_context(|| format!("linking {}", dest.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Take `rel` away from `root` (it must be there), and every directory that leaves empty.
+fn take_away(root: &Path, rel: &str) -> anyhow::Result<()> {
+    let rel = relative(rel)?;
+    parents(root, &rel)?;
+    let at = root.join(&rel);
+    let meta = fs::symlink_metadata(&at).with_context(|| format!("removing {}", rel.display()))?;
+    // A directory goes only when it's empty: it was a submodule's place.
+    if meta.is_dir() { fs::remove_dir(&at) } else { fs::remove_file(&at) }.with_context(|| format!("removing {}", rel.display()))?;
+    let mut up = rel.parent();
+    while let Some(p) = up.filter(|p| !p.as_os_str().is_empty()) {
+        if fs::remove_dir(root.join(p)).is_err() {
+            break;
+        }
+        up = p.parent();
+    }
+    Ok(())
+}
+
 /// The bytes of the files under `tree`, with nothing read (links never followed), looking at
 /// no more than `max_entries` names: what [`pack_files`] of it would count, without packing it.
 #[cfg(unix)]
@@ -409,7 +494,7 @@ pub struct Unpacked {
 /// `env_out`. Fails on the first entry that breaks a rule, leaving what it wrote so far (the
 /// task fails, and its storage goes with it).
 pub fn unpack(input: impl Read, tree: &Path, env_out: &Path, limits: Limits) -> anyhow::Result<Unpacked> {
-    unpack_as(input, tree, Reading { env_out: Some(env_out), run: false, open: false }, limits).map(|r| r.tree)
+    unpack_as(input, tree, Reading { env_out: Some(env_out), run: false, open: false, over: false }, limits).map(|r| r.tree)
 }
 
 /// What a run's bundle held beside its env ([`unpack_run`]).
@@ -432,6 +517,8 @@ struct Reading<'a> {
     run: bool,
     /// Every user may write what's unpacked (a cache: whoever the build runs as adds to it).
     open: bool,
+    /// A difference ([`pack_delta`]), over the tree it was made from.
+    over: bool,
 }
 
 /// Unpack a run's bundle as [`unpack`] does, for a reader that can take its tree from a kept
@@ -440,14 +527,14 @@ struct Reading<'a> {
 /// package cache is when it names one ([`pack_with_cache`]; the caller hands it to
 /// [`cache::restore`]).
 pub fn unpack_run(input: impl Read, tree: &Path, env_out: &Path, limits: Limits) -> anyhow::Result<Run> {
-    unpack_as(input, tree, Reading { env_out: Some(env_out), run: true, open: false }, limits)
+    unpack_as(input, tree, Reading { env_out: Some(env_out), run: true, open: false, over: false }, limits)
 }
 
 /// Unpack a kept build's files ([`pack_files`]) into `tree` (which must exist and be empty), by
 /// the same rules. A bundle that carries an env isn't one: refused, so nothing a build's bundle
 /// holds ever becomes a start's environment.
 pub fn unpack_files(input: impl Read, tree: &Path, limits: Limits) -> anyhow::Result<Unpacked> {
-    unpack_as(input, tree, Reading { env_out: None, run: false, open: false }, limits).map(|r| r.tree)
+    unpack_as(input, tree, Reading { env_out: None, run: false, open: false, over: false }, limits).map(|r| r.tree)
 }
 
 /// Unpack a repo's package cache ([`pack_files`] of one) into `dir` (which must exist and be
@@ -455,12 +542,12 @@ pub fn unpack_files(input: impl Read, tree: &Path, limits: Limits) -> anyhow::Re
 /// What's unpacked is every user's to write: the next build adds to it as whoever its image
 /// runs as, which isn't known when it's unpacked.
 pub fn unpack_cache(input: impl Read, dir: &Path, limits: Limits) -> anyhow::Result<Unpacked> {
-    unpack_as(input, dir, Reading { env_out: None, run: false, open: true }, limits).map(|r| r.tree)
+    unpack_as(input, dir, Reading { env_out: None, run: false, open: true, over: false }, limits).map(|r| r.tree)
 }
 
 fn unpack_as(input: impl Read, tree: &Path, how: Reading<'_>, limits: Limits) -> anyhow::Result<Run> {
-    let Reading { env_out, run: takes_build, open } = how;
-    ensure!(fs::read_dir(tree).with_context(|| format!("opening {}", tree.display()))?.next().is_none(), "{} isn't empty", tree.display());
+    let Reading { env_out, run: takes_build, open, over } = how;
+    ensure!(over || fs::read_dir(tree).with_context(|| format!("opening {}", tree.display()))?.next().is_none(), "{} isn't empty", tree.display());
     let mut a = tar::Archive::new(flate2::read::GzDecoder::new(input));
     let mut budget = Budget::new(limits);
     let mut out = Unpacked::default();
@@ -468,6 +555,7 @@ fn unpack_as(input: impl Read, tree: &Path, how: Reading<'_>, limits: Limits) ->
     let mut env_seen = false;
     let mut build = None;
     let mut cache = None;
+    let mut removed = false;
     // A GNU long name (`L`) or link target (`K`) for the entry that follows.
     let (mut long_name, mut long_link): (Option<Vec<u8>>, Option<Vec<u8>>) = (None, None);
     for entry in a.entries()?.raw(true) {
@@ -523,12 +611,27 @@ fn unpack_as(input: impl Read, tree: &Path, how: Reading<'_>, limits: Limits) ->
             cache = Some(CacheFiles { url, max_bytes });
             continue;
         }
+        if name == REMOVED && over {
+            ensure!(!removed && budget.entries == 0 && kind == tar::EntryType::Regular, "the paths to remove come once, before the tree");
+            removed = true;
+            let mut text = String::new();
+            (&mut entry).take(MAX_REMOVED_BYTES + 1).read_to_string(&mut text).context("the paths to remove")?;
+            ensure!(text.len() as u64 <= MAX_REMOVED_BYTES, "too many paths to remove");
+            for path in text.split_terminator('\0') {
+                take_away(tree, path)?;
+            }
+            continue;
+        }
         let rel = name.strip_prefix(TREE).with_context(|| format!("{name:?} is outside the tree"))?;
         let rel = relative(rel)?;
         ensure!(build.is_none(), "a bundle with a tree and a build's files");
         budget.entry()?;
         let dest = tree.join(&rel);
         parents(tree, &rel)?;
+        // A file or a link that's replaced goes first; a directory in its place fails below.
+        if over && fs::symlink_metadata(&dest).is_ok_and(|m| !m.is_dir()) {
+            fs::remove_file(&dest).with_context(|| format!("replacing {}", rel.display()))?;
+        }
         match kind {
             tar::EntryType::Directory => {
                 fs::create_dir(&dest).with_context(|| format!("{}: already exists", rel.display()))?;
@@ -567,6 +670,7 @@ fn unpack_as(input: impl Read, tree: &Path, how: Reading<'_>, limits: Limits) ->
     ensure!(long_name.is_none() && long_link.is_none(), "a long name with no entry after it");
     ensure!(!first, "an empty bundle");
     ensure!(env_seen, "the bundle has no env");
+    ensure!(removed == over, "not a difference between two trees");
     Ok(Run { tree: out, build, cache })
 }
 

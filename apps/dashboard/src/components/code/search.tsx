@@ -125,7 +125,7 @@ export function CodeSearch({
   defaultBranch?: string;
   placeholder?: string;
 }) {
-  const [query, setQuery] = useState<{ q: string; regex: boolean; case: boolean; path: string } | null>(null);
+  const [query, setQuery] = useState<{ q: string; regex: boolean; case: boolean; path: string; after?: string } | null>(null);
   const [result, setResult] = useState<SearchResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -134,7 +134,7 @@ export function CodeSearch({
     if (!query) return;
     let alive = true;
     setLoading(true);
-    codeApi.search(repo, { q: query.q, regex: query.regex, case: query.case, path: query.path || undefined, rev }).then(
+    codeApi.search(repo, { q: query.q, regex: query.regex, case: query.case, path: query.path || undefined, rev, after: query.after }).then(
       (r) => alive && (setResult(r), setError(null), setLoading(false)),
       (e) => alive && (setError(e instanceof Error ? e.message : String(e)), setResult(null), setLoading(false)),
     );
@@ -154,7 +154,7 @@ export function CodeSearch({
       {error && <p className="text-[12px] text-danger">{error}</p>}
       {query && result && !loading && (
         <div className="space-y-3">
-          <SearchResults repo={repo} result={result} query={query} defaultBranch={defaultBranch} what={rev ? "this pull request" : undefined} />
+          <SearchResults repo={repo} result={result} query={query} defaultBranch={defaultBranch} what={rev ? "this pull request" : undefined} rest={result.next ? () => setQuery({ ...query, after: result.next ?? undefined }) : undefined} />
           <button type="button" onClick={() => (setQuery(null), setResult(null))} className="min-h-6 text-[12px] text-subtle hover:text-fg">
             Clear search
           </button>

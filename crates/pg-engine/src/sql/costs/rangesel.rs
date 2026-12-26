@@ -370,7 +370,7 @@ impl Est<'_> {
             ),
             _ => (op, None),
         };
-        let _g = crate::types::range::under(rt.coll());
+        let _g = crate::types::range::under(rt.coll().or_else(|| crate::types::collation::for_type(self.cat, &rt.subtype)));
         let Some(span) = span else { return Some(op.default_sel().clamp(0.0, 1.0)) };
         // (multirangesel reads the length histogram for `@>` and for `<@` of a multirange,
         // not for a multirange `<@` a range (OID_RANGE_MULTIRANGE_CONTAINED_OP isn't in its

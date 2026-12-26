@@ -23,6 +23,7 @@ use crate::response::{self, set};
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
+use s3_proto::auth::Scheme;
 use s3_proto::http::uri_encode;
 use s3_proto::{Code, S3Error};
 use s3_store::cdn::{API_PREFIX, BucketCdn, CdnMode, CdnSettings, PurgeMode, PurgeTask, bucket_tag, immutable_token, object_tag};
@@ -40,7 +41,8 @@ const TOKEN_HEADER: &str = "x-roll-cdn-token";
 /// Where the Worker reports usage.
 pub const USAGE_PATH: &str = "/_roll/cdn/usage";
 const IMMUTABLE: &str = "public, max-age=31536000, immutable";
-/// The access key CDN presigned URLs are signed with (the edge holds its secret). Never listed.
+/// The access key CDN presigned URLs are signed with (the edge holds its secret). Never listed, and
+/// good for nothing else (`check_key`).
 pub const CDN_KEY_ID: &str = "RKROLLCDNPRESIGN0000";
 const CDN_KEY_NAME: &str = "roll CDN (presigned CDN URLs, verified at the edge)";
 /// Most purge API calls one dispatch pass makes (the rest wait for the next).
@@ -382,12 +384,33 @@ pub(crate) fn purge_items(s: &CdnSettings, host: &str, task: &PurgeTask, key: &s
 
 // ---- Serving the CDN ----
 
+/// Whether a request signed with the CDN's key ([`CDN_KEY_ID`]) may go on. The key belongs to the
+/// account's root, but its secret is at the edge: all it signs is a link that opens a file
+/// ([`object_url`]) of a bucket that has the CDN on. That's asked before anything is looked up, so a
+/// bucket without it and one there isn't get the same answer.
+pub(crate) fn check_key(ctx: &Ctx, scheme: Scheme) -> Result<(), S3Error> {
+    let link = scheme == Scheme::V4 && !ctx.headers.contains_key("authorization");
+    let opens = matches!(ctx.method, Method::GET | Method::HEAD) && ctx.key.is_some() && matches!(crate::access::action_of(ctx), "s3:GetObject" | "s3:GetObjectVersion");
+    if !link || !opens || ctx.access_point.is_some() || crate::accesspoint::control::is_control(ctx) {
+        return Err(S3Error::msg(Code::AccessDenied, "The CDN's key only signs links that open a file."));
+    }
+    match ctx.store().bucket_cdn(ctx.bucket_name()) {
+        Ok(Some(cdn)) if cdn.enabled => Ok(()),
+        Ok(_) | Err(s3_store::StoreError::NoSuchBucket(_)) => Err(not_enabled()),
+        Err(e) => Err(crate::error::store_error(e)),
+    }
+}
+
+fn not_enabled() -> S3Error {
+    S3Error::msg(Code::AccessDenied, "The CDN isn't enabled for this bucket.")
+}
+
 /// Check a CDN request for `meta` of `bucket` and set its caching headers on `r`.
 pub(crate) fn check(ctx: &Ctx, bucket: &s3_store::Bucket, meta: &ObjectMeta) -> Result<CdnMode, S3Error> {
     let Some(req) = &ctx.cdn else { return Ok(CdnMode::Mutable) };
     let cdn: BucketCdn = ctx.store().bucket_cdn(&bucket.name).map_err(crate::error::store_error)?.unwrap_or_default();
     if !cdn.enabled {
-        return Err(S3Error::msg(Code::AccessDenied, "The CDN isn't enabled for this bucket."));
+        return Err(not_enabled());
     }
     match &req.token {
         Some(t) if !ct_eq(t, &immutable_token(&meta.blob_id)) => Err(S3Error::new(Code::NoSuchKey).with("Key", meta.key.clone())),

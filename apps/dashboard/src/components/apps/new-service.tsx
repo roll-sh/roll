@@ -1,8 +1,9 @@
-import { Check, ChevronRight, LoaderCircle, Plus } from "lucide-react";
+import { ChevronRight } from "lucide-react";
 import { useEffect, useId, useMemo, useState, type ReactNode } from "react";
 import { forgetDrafts, useDraft } from "@/lib/drafts";
 import { appsApi, parseEnv, SERVICE_NAME, type Plan, type Quote, type RootCandidate, type Service, type ServiceType, type Source } from "@/lib/apps-api";
 import { costSaid } from "@/lib/app-cost";
+import { appLogo } from "@/lib/app-logo";
 import { useOnFree } from "@/lib/billing-summary";
 import { codeApi, type Repo } from "@/lib/code-api";
 import type { WorkspaceProject } from "@/lib/workspace-api";
@@ -11,12 +12,13 @@ import { PlaceError, refreshInventory, useWorkspace, workspace } from "@/lib/wor
 import { ImportPane } from "./import";
 import { useKnown } from "@/lib/known";
 import { LINKABLE, useAccessKnown } from "@/lib/linkable";
+import { Face } from "../resource/face";
 import { AccessPick, useMayGive } from "../resource/link-access";
+import { stackOf } from "../workspace/add/items";
 import { CopyField, Label } from "../workspace/inspector";
 import { useMay } from "../workspace/may";
 import { MakeButton, MakeHead, useStepFocus } from "../workspace/pick-row";
 import { PlanBody } from "./plan-details";
-import { RepoMark } from "../code/host-mark";
 import { FolderDeploy } from "./folder-deploy";
 import { onDemand } from "../on-demand";
 import { useInstallLine } from "@/lib/install-line";
@@ -36,6 +38,10 @@ type Store = "postgres" | "redis";
 const STORES: Store[] = ["postgres", "redis"];
 
 const field = "h-8 w-full rounded-lg border border-line-2 bg-canvas px-2.5 font-mono text-[12px] outline-none placeholder:text-subtle focus:border-accent/60";
+
+/** One of the project's own, or a new one, as the Add panel has them: its logo and its name. */
+const chip = "inline-flex h-[26px] items-center gap-1.5 rounded-[7px] border px-2 text-[12px] whitespace-nowrap transition-colors duration-150";
+const picked = "border-accent text-fg";
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 /** A folder's service name: its last segment, as a name may be (`apps/web` → `web`). */
@@ -410,6 +416,9 @@ export function NewServiceSheet({
   const folders = roots?.key === rootsKey ? roots.list : [];
   const inFolders = pickedRoots.length ? pickedRoots : root ? [root] : [];
   const detectedPort = read?.plan?.port;
+  const its = repos?.find((r) => r.full_name === repo);
+  /** What it's made with once that's read, as its card will have it; until then where it's kept. */
+  const logo = appLogo({ source: from === "image" ? { kind: "image", image: image.trim() } : { kind: "upload" } }, read?.plan) ?? ((from === "repo" ? its?.source === "github" : /^https:\/\/github\.com\//i.test(git)) ? "github" : undefined);
   const settings = [
     kind === "web" ? "Web" : kind === "worker" ? "Worker" : "Cron",
     ...(kind === "web" ? [`port ${port || (from === "image" ? "the image's" : (detectedPort ?? 8080))}`, healthPath ? `checks ${healthPath}` : "no health path"] : []),
@@ -489,7 +498,7 @@ export function NewServiceSheet({
         {view === "set" && (
           <>
             <MakeHead
-              mark={<RepoMark host={from === "repo" ? (repos?.find((r) => r.full_name === repo)?.source ?? "native") : "git"} />}
+              mark={<Face kind="repo" logo={logo} size={22} />}
               title={from === "repo" ? repo : from === "git" ? git.replace(/^https:\/\//, "").replace(/\.git$/, "") || "A Git URL" : image.trim() || "Docker image"}
               onBack={back}
               backLabel="Back to the sources"
@@ -586,9 +595,9 @@ export function NewServiceSheet({
                       Branch <span className="font-normal">for production</span>
                     </Label>
                     {from === "repo" ? (
-                      <input value={repoBranch} onChange={(e) => setRepoBranch(e.target.value)} placeholder="its default branch" aria-label="Repository branch" className={field} spellCheck={false} />
+                      <input value={repoBranch} onChange={(e) => setRepoBranch(e.target.value)} placeholder={its?.default_branch ?? "The default one"} aria-label="Repository branch" className={field} spellCheck={false} />
                     ) : (
-                      <input value={gitBranch} onChange={(e) => setGitBranch(e.target.value)} placeholder="its default branch" aria-label="Git branch" className={field} spellCheck={false} />
+                      <input value={gitBranch} onChange={(e) => setGitBranch(e.target.value)} placeholder="The default one" aria-label="Git branch" className={field} spellCheck={false} />
                     )}
                   </div>
                 )}
@@ -608,10 +617,13 @@ export function NewServiceSheet({
                           key={k}
                           type="button"
                           aria-pressed={on}
+                          aria-label={`${v.name}, ${KIND_LABEL[v.kind]}`}
+                          title={KIND_LABEL[v.kind]}
                           onClick={() => toggle(setLinks, k)}
-                          className={`h-7 rounded-md border px-2 text-[12px] transition-colors ${on ? "border-accent/50 bg-accent/[0.08] text-fg" : "border-line text-muted hover:text-fg"}`}
+                          className={`${chip} ${on ? picked : "border-line-3 text-soft hover:text-fg"}`}
                         >
-                          {v.name} <span className="text-subtle">{v.kind}</span>
+                          <Face kind={v.kind} logo={v.logo} size={13} />
+                          {v.name}
                         </button>
                       );
                     })}
@@ -623,9 +635,10 @@ export function NewServiceSheet({
                           type="button"
                           aria-pressed={on}
                           onClick={() => toggle(setMake, k)}
-                          className={`flex h-7 items-center gap-1 rounded-md border border-dashed px-2 text-[12px] transition-colors ${on ? "border-accent/50 bg-accent/[0.08] text-fg" : "border-line-2 text-muted hover:text-fg"}`}
+                          aria-label={`New ${KIND_LABEL[k]}`}
+                          className={`${chip} border-dashed ${on ? picked : "border-line-3 text-muted hover:text-fg"}`}
                         >
-                          <Plus className="size-3.5" strokeWidth={1.5} />
+                          <Face kind={k} size={13} />
                           New {KIND_LABEL[k]}
                         </button>
                       );
@@ -841,15 +854,13 @@ function Detected({ state }: { state: { plan?: Plan; error?: string } }) {
         <span className="shimmer text-[12.5px] text-subtle">Reading the tree…</span>
       </div>
     );
-  const runtime = plan.provider + (plan.language_version ? ` ${plan.language_version}` : "");
+  const runtime = stackOf({ provider: plan.provider, framework: null }) + (plan.language_version ? ` ${plan.language_version}` : "");
   return (
     <div className="rounded-lg border border-line-2 bg-raised inset-shadow-highlight">
       <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} aria-label="Build plan" className="flex w-full items-center gap-2.5 px-2.5 py-2 text-left">
-        <span className="grid size-7 shrink-0 place-items-center rounded-md border border-line-2 bg-canvas text-ok">
-          <Check className="size-3.5" />
-        </span>
+        <Face kind="service" logo={appLogo({ source: { kind: "upload" } }, plan)} size={22} />
         <span className="min-w-0 flex-1 leading-tight">
-          <span className="block truncate text-[12.5px] font-medium">{plan.framework ? `${plan.framework} · ${runtime}` : runtime}</span>
+          <span className="block truncate text-[12.5px] font-medium">{plan.framework ? `${stackOf(plan)} · ${runtime}` : runtime}</span>
           <span className="block truncate font-mono text-[12px] text-subtle">{plan.start ?? "the image's command"}</span>
         </span>
         <span className="shrink-0 font-mono text-[12px] text-muted">port {plan.port}</span>

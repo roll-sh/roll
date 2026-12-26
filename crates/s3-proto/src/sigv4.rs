@@ -486,6 +486,21 @@ pub fn verify(req: &Request, s: &Signed, signing_key: &[u8; 32]) -> Result<Verif
     Ok(Verified { access_key: s.credential.access_key.clone(), payload: s.payload.clone(), stream })
 }
 
+/// Refuse a request with `x-amz-*` headers its signature doesn't list, as S3 does, naming them.
+/// `x-amz-content-sha256` may be left out, as on S3: its value is a line of the canonical request
+/// anyway, and a presigned URL's payload hash comes from its query. (SigV2 signs every one:
+/// [`crate::sigv2::canonical_amz_headers`].)
+pub(crate) fn check_amz_headers_signed(req: &Request, s: &Signed) -> Result<(), S3Error> {
+    let left_out = |k: &String| k.starts_with("x-amz-") && k != "x-amz-content-sha256" && !s.signed_headers.contains(k);
+    let mut names: Vec<String> = req.headers.iter().map(|(k, _)| k.to_ascii_lowercase()).filter(left_out).collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    names.sort();
+    names.dedup();
+    Err(S3Error::msg(Code::AccessDenied, "There were headers present in the request which were not signed").with("HeadersNotSigned", names.join(", ")))
+}
+
 /// Everything in one call for SigV4 requests: `Ok(None)` for requests without a SigV4
 /// signature; `lookup` maps an access key to its secret (`InvalidAccessKeyId` if it returns
 /// `None`). [`crate::auth::authenticate`] handles every scheme.
@@ -494,7 +509,9 @@ pub fn authenticate(req: &Request, now: i64, lookup: impl FnOnce(&str) -> Option
     let secret = lookup(&s.credential.access_key).ok_or_else(|| S3Error::new(Code::InvalidAccessKeyId).with("AWSAccessKeyId", s.credential.access_key.clone()))?;
     check_time(&s, now)?;
     let key = signing_key(&secret, &s.credential.date, &s.credential.region, &s.credential.service);
-    verify(req, &s, &key).map(Some)
+    let v = verify(req, &s, &key)?;
+    check_amz_headers_signed(req, &s)?;
+    Ok(Some(v))
 }
 
 /// [`authenticate`] for another service on this endpoint (STS; see [`parse_service`]).
@@ -625,6 +642,8 @@ pub struct PostAuth {
 pub struct PostPolicy {
     /// `content-length-range`: check the file size against it.
     pub content_length_range: Option<(u64, u64)>,
+    /// The fields (lowercase) it gives one value, which whoever has the form can't change.
+    pub exact: Vec<String>,
 }
 
 fn field<'a>(fields: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -693,6 +712,7 @@ pub fn check_post_policy(policy_b64: &str, fields: &[(String, String)], bucket: 
                     if value_of(k).as_deref() != Some(want) {
                         return Err(failed(c));
                     }
+                    out.exact.push(k.to_ascii_lowercase());
                     covered.push(k.to_ascii_lowercase());
                 }
             }
@@ -719,6 +739,9 @@ pub fn check_post_policy(policy_b64: &str, fields: &[(String, String)], bucket: 
                 };
                 if !ok {
                     return Err(failed(c));
+                }
+                if op == "eq" {
+                    out.exact.push(name.to_ascii_lowercase());
                 }
                 covered.push(name.to_ascii_lowercase());
             }
@@ -1138,10 +1161,14 @@ pub(crate) mod tests {
         let auth_at = |r: &Request| authenticate(r, T, |_| Some(SK.into())).map_err(|e| e.code);
         let v = auth_at(&req).unwrap().unwrap();
         assert_eq!((v.access_key.as_str(), v.payload.clone(), v.stream.is_none()), (AK, Payload::Unsigned, true));
-        // Unsigned headers can change; everything signed can't.
+        // Unsigned headers can change (but not `x-amz-*` ones: those are signed or refused);
+        // everything signed can't.
         let mut extra = with.clone();
         extra.push(("x-unsigned", "z"));
         assert!(auth_at(&Request { headers: &extra, ..req }).is_ok());
+        extra.extend([("X-Amz-Meta-B", "z"), ("x-amz-acl", "private"), ("x-amz-meta-b", "y")]);
+        let e = authenticate(&Request { headers: &extra, ..req }, T, |_| Some(SK.into())).unwrap_err();
+        assert_eq!((e.code, e.extra.as_slice()), (Code::AccessDenied, &[("HeadersNotSigned", "x-amz-acl, x-amz-meta-b".to_string())][..]));
         let missing: Vec<_> = with.iter().filter(|(k, _)| *k != "x-amz-meta-a").copied().collect();
         assert_eq!(auth_at(&Request { headers: &missing, ..req }), Err(Code::SignatureDoesNotMatch));
         let changed: Vec<_> = with.iter().map(|(k, v)| if *k == "x-amz-meta-a" { (*k, "1 2") } else { (*k, *v) }).collect();

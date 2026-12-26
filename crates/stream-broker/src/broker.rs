@@ -683,7 +683,6 @@ impl Broker {
             m.by_name.remove(&topic.name);
             m.by_id.remove(&topic.id);
         }
-        self.groups.topic_deleted(&stream.id, &topic.name);
         for p in topic.partitions() {
             p.log.lock().unwrap().take();
         }
@@ -985,16 +984,16 @@ impl Broker {
 
     /// Upload everything that's due (or everything durable, with `force`). Returns chunks written.
     pub async fn upload_once(&self, force: bool) -> usize {
-        self.upload_partitions(self.loaded_partitions(), force).await
+        self.upload_partitions(self.loaded_partitions(), force, self.config.upload.concurrency).await
     }
 
     /// Upload everything one stream's open partitions hold (a handoff).
     pub async fn upload_stream(&self, s: &Arc<Stream>) -> usize {
         let jobs = self.loaded_partitions().into_iter().filter(|(st, _, _, _)| Arc::ptr_eq(st, s)).collect();
-        self.upload_partitions(jobs, true).await
+        self.upload_partitions(jobs, true, self.config.upload.concurrency).await
     }
 
-    async fn upload_partitions(&self, jobs: Vec<Loaded>, force: bool) -> usize {
+    async fn upload_partitions(&self, jobs: Vec<Loaded>, force: bool, at_once: usize) -> usize {
         let cfg = &self.config.upload;
         let jobs = jobs.into_iter().filter(|(_, _, p, _)| !p.uploading.load(Ordering::Acquire));
         let (min, age) = if force { (1, 0) } else { (cfg.min_bytes, cfg.max_age_ms) };
@@ -1013,7 +1012,7 @@ impl Broker {
             p.uploading.store(false, Ordering::Release);
             n
         });
-        futures::stream::iter(futs).buffer_unordered(cfg.concurrency.max(1)).collect::<Vec<_>>().await.into_iter().sum()
+        futures::stream::iter(futs).buffer_unordered(at_once.max(1)).collect::<Vec<_>>().await.into_iter().sum()
     }
 
     async fn upload(&self, s: &Stream, t: &Topic, p: &Partition, log: &Log, plan: &stream_log::UploadPlan) -> anyhow::Result<()> {
@@ -1215,7 +1214,8 @@ impl Broker {
             })
             .await;
         }
-        self.upload_once(true).await;
+        // Few at once: each holds its piece in memory, and at shutdown every product stores its rest.
+        self.upload_partitions(self.loaded_partitions(), true, self.config.upload.concurrency.min(4)).await;
         self.flush_usage();
     }
 }

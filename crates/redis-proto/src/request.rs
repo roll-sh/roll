@@ -359,6 +359,8 @@ mod tests {
         assert!(split_args(b"'a").is_none());
         assert_eq!(split_args(b"  ").unwrap(), Vec::<Vec<u8>>::new());
         assert_eq!(split_args(b"\"\"").unwrap(), vec![Vec::<u8>::new()]);
+        // Valkey loses a bare 0xff where C's `char` is signed (x86-64). roll keeps it everywhere.
+        assert_eq!(split_args(b"a\xffb '\xff'").unwrap(), vec![b"a\xffb".to_vec(), b"\xff".to_vec()]);
     }
 
     #[test]

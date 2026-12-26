@@ -3,20 +3,20 @@ import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { shown } from "@/lib/shown";
 import { Link } from "@/components/link";
 import { useNavigate } from "@tanstack/react-router";
-import { codeApi, type CiUsage, type Run, type RunList, type UsageAmounts } from "@/lib/code-api";
+import { codeApi, type CiUsage, type CiView, type Green, type Run, type RunList, type UsageAmounts } from "@/lib/code-api";
 import { decisionWords, formatMs, formatNanos, isLive, outcomeWords, runDuration, runFor, STAGE_LABEL, STAGES, STATUSES, type Tone } from "@/lib/ci-runs";
 import { monthKey, monthLabel, recentMonths } from "@/lib/ai-review";
 import { ago, formatDateTime } from "@/lib/time";
 import { Connecting, input, Panel } from "../ui";
 import { runHref } from "@/components/repo/paths";
+import { CiEstimate } from "./ci-estimate";
+import { CiHealth } from "./ci-health";
 import { OutsideChip, WarmChip } from "./ci-runs";
+import { StarterChecks } from "./ci-starter";
 import { CheckIcon } from "./shared";
 
 const TONE: Record<Tone, string> = { ok: "text-ok", danger: "text-danger", busy: "text-accent", muted: "text-subtle" };
 const DOCS = "https://github.com/roll-sh/roll/blob/main/docs/code/README.md#rolltoml";
-const EXAMPLE = `[checks.test]
-image = "node:22"
-run = "npm ci && npm test"`;
 
 export interface RunsFilter {
   check?: string;
@@ -74,7 +74,7 @@ function Row({ run, now }: { run: Run; now: number }) {
  * A repo's CI runs, newest first: filtered by check, status, stage and change through the page's
  * URL, paged as the API pages (`before`). Live while anything on the page is going.
  */
-export function RunsTab({ repo, list, checks, filter, now }: { repo: string; list: RunList | null; checks: string[]; filter: RunsFilter; now: number }) {
+export function RunsTab({ repo, list, checks, counters = null, green = null, filter, now }: { repo: string; list: RunList | null; checks: string[]; counters?: CiView["counters"] | null; green?: Green | null; filter: RunsFilter; now: number }) {
   const navigate = useNavigate();
   const [runs, setRuns] = useState(list);
   useEffect(() => setRuns(list), [list]);
@@ -104,6 +104,8 @@ export function RunsTab({ repo, list, checks, filter, now }: { repo: string; lis
 
   return (
     <div className="space-y-4">
+      {!filtered && !filter.before && <CiHealth repo={repo} green={green} counters={counters} />}
+      {!filtered && !filter.before && !!list?.runs.length && <CiEstimate repo={repo} newest={list.runs[0]!.number} />}
       <form
         className="flex flex-wrap items-center gap-2"
         aria-label="Filter runs"
@@ -157,7 +159,7 @@ export function RunsTab({ repo, list, checks, filter, now }: { repo: string; lis
         filtered || filter.before ? (
           <p className="rounded-xl border border-line bg-panel px-5 py-12 text-center text-[13px] text-subtle">No runs match.</p>
         ) : (
-          <NoRuns hasChecks={checks.length > 0} />
+          <NoRuns repo={repo} hasChecks={checks.length > 0} />
         )
       ) : (
         <ul className="overflow-hidden rounded-xl border border-line bg-panel">
@@ -187,17 +189,17 @@ export function RunsTab({ repo, list, checks, filter, now }: { repo: string; lis
   );
 }
 
-/** No runs yet: how to add a check, in three lines of roll.toml. */
-function NoRuns({ hasChecks }: { hasChecks: boolean }) {
+/** No runs yet: the checks the repo's own files suggest, ready to open as a change. */
+function NoRuns({ repo, hasChecks }: { repo: string; hasChecks: boolean }) {
   return (
     <div className="rounded-xl border border-line bg-panel px-6 py-8">
       <h2 className="text-[15px] font-medium">{hasChecks ? "No runs yet" : "No checks yet"}</h2>
       <p className="mt-2 max-w-2xl text-[13px] text-muted">
         {hasChecks
           ? "Checks run on every change pushed to this repository, in the merge queue and on the default branch after a landing. They'll show here as they're decided and run."
-          : "roll CI runs the checks a repository declares in roll.toml at its root: each in a container of its own, on every change, in the merge queue and after a landing. Add one like this:"}
+          : "When code changes, roll runs only the tests that change could have broken, and shows what it checked and what it didn't. Say what your tests are once, in roll.toml, and roll works out the rest."}
       </p>
-      {!hasChecks && <pre className="mt-4 max-w-xl overflow-x-auto rounded-lg border border-line bg-bg px-4 py-3 font-mono text-[12px] leading-5">{EXAMPLE}</pre>}
+      {!hasChecks && <StarterChecks repo={repo} />}
       <a href={DOCS} target="_blank" rel="noopener noreferrer" className="mt-4 inline-flex min-h-6 items-center gap-1 text-[13px] text-accent hover:underline">
         roll.toml&apos;s checks: paths, needs, secrets, sizes <ArrowRight className="size-3.5" />
       </a>
@@ -213,17 +215,38 @@ function Amounts({ a, strong }: { a: UsageAmounts; strong?: boolean }) {
       <td className="py-1.5 pr-3 text-right font-mono tabular-nums">{a.runs.toLocaleString("en-US")}</td>
       <td className="hidden py-1.5 pr-3 text-right font-mono text-subtle tabular-nums sm:table-cell">{(a.not_run + a.free_runs).toLocaleString("en-US")}</td>
       <td className="py-1.5 pr-3 text-right font-mono tabular-nums">{formatMs(a.billed_ms)}</td>
-      <td className="hidden py-1.5 pr-3 text-right font-mono text-muted tabular-nums md:table-cell">{formatNanos(a.cost_nanos)}</td>
-      <td className="hidden py-1.5 pr-3 text-right font-mono text-muted tabular-nums md:table-cell">{formatNanos(a.markup_nanos)}</td>
       <td className={`py-1.5 text-right font-mono tabular-nums ${strong ? "font-medium" : ""}`}>{formatNanos(a.price_nanos)}</td>
     </>
   );
 }
 
+/** How much of the plan's free minutes this month has used, and what happens after them. */
+function FreeMinutes({ plan }: { plan: NonNullable<CiUsage["plan"]> }) {
+  if (plan.free_minutes === 0) return null;
+  const used = Math.min(plan.used_minutes, plan.free_minutes);
+  const whole = (n: number) => Math.round(n).toLocaleString("en-US");
+  return (
+    <div className="max-w-md">
+      <div className="mb-1.5 flex items-baseline justify-between gap-3">
+        <span>Free minutes this month</span>
+        <span className="font-mono text-muted tabular-nums">
+          {whole(used)} of {whole(plan.free_minutes)}
+        </span>
+      </div>
+      <div className="h-1.5 overflow-hidden rounded-full bg-line" role="meter" aria-label="Free minutes used" aria-valuemin={0} aria-valuemax={plan.free_minutes} aria-valuenow={Math.round(used)}>
+        <div className="h-full rounded-full bg-accent" style={{ width: `${(used / plan.free_minutes) * 100}%` }} />
+      </div>
+      <p className="mt-1.5 text-[11.5px] text-subtle">
+        Minutes of a 2 CPU check; a larger one uses them faster. {plan.stops ? "After them, checks wait for next month or a larger plan." : "After them, you pay by the minute."}
+      </p>
+    </div>
+  );
+}
+
 /**
  * What an owner's CI runs cost in a month, beside the reviewer's spend on the owner's billing: per
- * repo (and per check), the provider's cost, roll's markup and the total, the same breakdown
- * sandboxes show. Says plainly when runs cost nothing because the runner has no rates. With
+ * repo (and per check), the time and its price, and how much of the plan's free minutes this
+ * month has used. Says plainly when runs cost nothing because the runner has no rates. With
  * `repo`, that repo's alone (its settings, for its managers), its checks open.
  */
 export function CiUsagePanel({ owner, repo }: { owner: string; repo?: string }) {
@@ -273,9 +296,9 @@ export function CiUsagePanel({ owner, repo }: { owner: string; repo?: string }) 
           ) : (
             <>
               <p className="max-w-3xl text-muted">
-                Runs are charged for their preparing and running time at their size, at the runner&apos;s provider&apos;s rates plus roll&apos;s{" "}
-                {usage.markup_percent}% markup: never the wait for room or the image pull. Skipped, reused and deferred checks are free.
+                A check costs what it ran, by the millisecond: $0.0012 a minute for 2 CPUs and 8 GB. Waiting is free, and so is every check roll didn&apos;t have to run.
               </p>
+              {usage.plan && month === months[0] && <FreeMinutes plan={usage.plan} />}
               {usage.totals.free.no_rates > 0 && (
                 <p className="rounded-lg border border-line bg-bg px-3 py-2 text-muted">
                   This server&apos;s runner has <span className="text-fg">no rates set</span> (<span className="font-mono">ROLL_CODE_RUNNER_RATES</span>), so its runs cost
@@ -293,9 +316,7 @@ export function CiUsagePanel({ owner, repo }: { owner: string; repo?: string }) 
                         <th className="py-1.5 pr-3 text-right font-normal">Runs</th>
                         <th className="hidden py-1.5 pr-3 text-right font-normal sm:table-cell">Free</th>
                         <th className="py-1.5 pr-3 text-right font-normal">Billed</th>
-                        <th className="hidden py-1.5 pr-3 text-right font-normal md:table-cell">Cost</th>
-                        <th className="hidden py-1.5 pr-3 text-right font-normal md:table-cell">Markup</th>
-                        <th className="py-1.5 text-right font-normal">Total</th>
+                        <th className="py-1.5 text-right font-normal">Price</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -309,9 +330,6 @@ export function CiUsagePanel({ owner, repo }: { owner: string; repo?: string }) 
                     </tbody>
                   </table>
                 </div>
-              )}
-              {usage.totals.roll_cost_nanos > 0 && (
-                <p className="text-[11.5px] text-subtle">roll&apos;s own failures and probes cost roll {formatNanos(usage.totals.roll_cost_nanos)}; never charged to you.</p>
               )}
             </>
           )}

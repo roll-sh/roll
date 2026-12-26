@@ -8,8 +8,9 @@ signs up unless an admin added their address, or their address's domain is open 
 - Code: `crates/roll-accounts` (store, flows, mail, OAuth, the `/v1/accounts` router), mounted by
   `crates/rolld/src/accounts.rs`. The session check is part of rolld's one gate,
   `crates/roll-auth` (`SignedIn`, CSRF), so every product sees a signed-in user the same way.
-- Tests: `crates/roll-accounts/tests/flows.rs` (the router behind the real gate, on SQLite, with
-  fake GitHub and Google servers and the file outbox) and `crates/rolld/tests/auth.rs` (every
+- Tests: `crates/roll-accounts/tests/flows.rs` (the router behind the real gate, on SQLite and,
+  in `pnpm test:code --docker`, again on Postgres, with fake GitHub and Google servers and the file
+  outbox) and `crates/rolld/tests/auth.rs` (every
   operator route refuses a non-admin session with 403).
 - Phase 1 is the backend and this contract. The dashboard's sign-in screen and account settings
   are built against it.
@@ -383,6 +384,35 @@ One mail carries a link and a six-digit code; either signs in, and using one spe
    so opening the link in another tab moves the first one on too.
 
 The code that confirms it's you (sudo mode) is a mail with a code alone: nothing is signing in.
+
+### Signing up from an agent
+
+Someone pastes one sentence from roll's home page into their coding agent ("Read
+https://roll.sh/SKILL.md and set me up on roll."), and the agent does the rest
+(`apps/dashboard/public/SKILL.md`, `src/agents.rs`):
+
+1. `roll login <api> --email <address>` starts a device request as any CLI does
+   ([permissions.md](permissions.md#signing-the-cli-in)) and names it in
+   `POST /v1/accounts/agent/start {email, user_code}`. It prints what to tell the person and
+   returns, since an agent's shell doesn't wait while someone reads their mail. What's needed to
+   finish is kept in `pending-login.json` beside the CLI's logins (0600), for ten minutes.
+2. The answer is `202 {challenge}` whoever's address it is; what's mailed differs.
+   - **Someone new** (their domain is open to join, or the beta) gets a six-digit code, under the
+     same hourly limits as a sign-in's mails.
+   - **Someone with an account, or an invite waiting** (it may claim an owner with things in it),
+     gets a mail that says to open the link their agent gave them. There's no code in it and no
+     link, or anyone could have roll mail a stranger a link that lets them in.
+3. `roll login --code <code>` posts `agent/verify`: the account is made (`beta_requested` puts them
+   on the list instead) and the device request is allowed as them (`agents::Devices`, which rolld
+   gives roll-access's `oauth::allow_newcomer`). The connection has full access for 90 days, as the
+   consent screen starts from: the account is a minute old, empty and theirs alone. Only roll's own
+   CLI can be let in this way, the token policy's client list, lifetimes and approvals hold, and
+   they're mailed about it as for any connection.
+4. `roll login --wait` is for whoever opened the link and pressed Allow.
+
+An agent's code signs no browser in, and a browser's lets no agent in (`email_codes.device`). An
+account made between the mail and the code, or one the account policy asks a second factor of, is
+connected in the browser (`409 approve_in_browser`): the code never reaches an account that existed.
 
 ### Who can sign in
 
@@ -1118,6 +1148,8 @@ type MfaRequired = { status: "mfa_required"; methods: ("totp" | "recovery")[]; c
 | `POST /v1/accounts/email/start` | `{email, invite?, return_to?}` | 202 `{challenge}` and `Set-Cookie` (the browser binding); 400 bad email; 403 `{code: "domain_not_allowed"}` outside the allowed domains, `{code: "sso_required"}` for a domain whose SSO connection enforces it; 503 `{code: "email_off"}` when mail isn't configured |
 | `POST /v1/accounts/email/link` | `{link, confirm?}` | 200 `SignedIn & {return_to}` or `MfaRequired`, with `Set-Cookie`; 200 `{status: "confirm", email}` in a browser that didn't ask for the mail, until `confirm: true`; 400 `{code: "bad_link"}`; 403 `{code: "disabled"}` or `beta_requested` |
 | `POST /v1/accounts/email/verify` | `{challenge, code}` | 200 `SignedIn` or `MfaRequired`, with `Set-Cookie`; 400 `{code: "bad_code"}` (wrong, used, expired or too many tries: one answer); 400 `{code: "invite_invalid"}`; 403 `{code: "disabled"}` or `beta_requested` (on the list, "The beta"); 409 `{code: "owner_held"}` or `owner_changed` (an invite that claims an owner, "Claiming an owner") |
+| `POST /v1/accounts/agent/start` | `{email, user_code}` | 202 `{challenge}` whoever's address it is; 400 bad email or code; 403 `domain_not_allowed` or `sso_required`; 503 `email_off`. See "Signing up from an agent" |
+| `POST /v1/accounts/agent/verify` | `{challenge, code}` | 200 `{status: "connected", handle}`, no session; 400 `bad_code`; 403 `beta_requested`; 409 `{code: "approve_in_browser"}`: the account is there, and the agent's link is the way in |
 | `POST /v1/accounts/oauth/{provider}/start` | `{intent?: "signin" \| "link" \| "confirm", invite?, return_to?}` | `{url}` and `Set-Cookie` (the browser cookie); 400 `{code: "invite_invalid"}`; 404 provider not configured; `link` and `confirm` need a session (401) |
 | `GET /v1/accounts/oauth/{provider}/callback` | query `code`, `state` (or `error`) | 303 to the dashboard, see above |
 | `GET /v1/accounts/oauth/{provider}/visit` | query `r` (a product's request), `orgs=1`? | 303 to the provider, with the browser-binding cookie; see "Visitors" |

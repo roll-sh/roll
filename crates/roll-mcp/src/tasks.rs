@@ -29,6 +29,17 @@ const POLL_MS: u64 = 2000;
 const TOUCH_EVERY: Duration = Duration::from_secs(15);
 /// How long a waiting tool's task pauses before asking again.
 const AGAIN: Duration = Duration::from_secs(2);
+/// How long a task waits before it saves again what it couldn't: how it ended through all of
+/// these, anything else through the first three (the task says it again as it goes on).
+const SAVE_AGAIN: [Duration; 7] = [
+    Duration::from_millis(250),
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+    Duration::from_secs(10),
+    Duration::from_secs(15),
+    Duration::from_secs(15),
+    Duration::from_secs(15),
+];
 /// A stored result at most; a longer one keeps its structured content's first part only.
 const MAX_RESULT: usize = 4 << 20;
 
@@ -142,20 +153,6 @@ pub(crate) async fn call_or_task(ctx: &Arc<Ctx>, name: &str, args: Value, via: O
 
 /// The rest of a task's call, on the node that made it: until it ends, is cancelled or expires.
 async fn run(ctx: Arc<Ctx>, access: Arc<roll_access::Access>, hash: String, mut job: tokio::task::JoinHandle<Option<Value>>, name: String, args: Value, via: Option<&'static str>) {
-    let save = |u: TaskUpdate<'_>| {
-        let store_access = access.clone();
-        let hash = hash.clone();
-        let (status, message, input, result, error) = (u.status.to_string(), u.status_message.map(str::to_string), u.input.map(str::to_string), u.result.map(str::to_string), u.error.map(str::to_string));
-        async move {
-            tokio::task::spawn_blocking(move || {
-                store_access.store.update_task(&hash, &TaskUpdate { status: &status, status_message: message.as_deref(), input: input.as_deref(), result: result.as_deref(), error: error.as_deref() })
-            })
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or(true)
-        }
-    };
     let mut touch = tokio::time::interval_at(tokio::time::Instant::now() + TOUCH_EVERY, TOUCH_EVERY);
     // The approval the task shows: the same one keeps its input request (a client shows it once).
     let mut showing: Option<String> = None;
@@ -168,7 +165,7 @@ async fn run(ctx: Arc<Ctx>, access: Arc<roll_access::Access>, hash: String, mut 
                     Ok(None) => crate::unknown_tool(&ctx, &name),
                     Err(_) => {
                         let error = json!({ "code": -32603, "message": "the call stopped before it answered" }).to_string();
-                        save(TaskUpdate { status: "failed", status_message: None, input: None, result: None, error: Some(&error) }).await;
+                        save(&access, &hash, TaskUpdate { status: "failed", status_message: None, input: None, result: None, error: Some(&error) }).await;
                         return;
                     }
                 };
@@ -185,10 +182,12 @@ async fn run(ctx: Arc<Ctx>, access: Arc<roll_access::Access>, hash: String, mut 
                         let elicit = if opens { crate::modern::approval_input_required(&result)["inputRequests"]["approval"].clone() } else { Value::Null };
                         let input = json!({ approval: elicit }).to_string();
                         let status = if opens { "input_required" } else { "working" };
-                        if save(TaskUpdate { status, status_message: Some(&message), input: Some(&input), result: None, error: None }).await {
-                            return cancelled(&save).await;
+                        match save(&access, &hash, TaskUpdate { status, status_message: Some(&message), input: Some(&input), result: None, error: None }).await {
+                            Some(true) => return cancelled(&access, &hash).await,
+                            Some(false) => showing = Some(approval.to_string()),
+                            // Not saved, so not shown: said again after the next wait.
+                            None => {}
                         }
-                        showing = Some(approval.to_string());
                     }
                     let mut again = args.clone();
                     again["approval"] = json!(approval);
@@ -203,8 +202,8 @@ async fn run(ctx: Arc<Ctx>, access: Arc<roll_access::Access>, hash: String, mut 
                     && result["isError"] != true
                     && !over(&result["structuredContent"])
                 {
-                    if save(TaskUpdate { status: "working", status_message: Some("still waiting"), input: None, result: None, error: None }).await {
-                        return cancelled(&save).await;
+                    if save(&access, &hash, TaskUpdate { status: "working", status_message: Some("still waiting"), input: None, result: None, error: None }).await == Some(true) {
+                        return cancelled(&access, &hash).await;
                     }
                     tokio::time::sleep(AGAIN).await;
                     let (c, n, a) = (ctx.clone(), name.clone(), args.clone());
@@ -216,33 +215,56 @@ async fn run(ctx: Arc<Ctx>, access: Arc<roll_access::Access>, hash: String, mut 
                 let sealed = seal(&access, &hash, &result);
                 match sealed {
                     Some(sealed) => {
-                        save(TaskUpdate { status: "completed", status_message: None, input: None, result: Some(&sealed), error: None }).await;
+                        save(&access, &hash, TaskUpdate { status: "completed", status_message: None, input: None, result: Some(&sealed), error: None }).await;
                     }
                     None => {
                         let error = json!({ "code": -32603, "message": "the result couldn't be stored" }).to_string();
-                        save(TaskUpdate { status: "failed", status_message: None, input: None, result: None, error: Some(&error) }).await;
+                        save(&access, &hash, TaskUpdate { status: "failed", status_message: None, input: None, result: None, error: Some(&error) }).await;
                     }
                 }
                 return;
             }
             _ = touch.tick() => {
                 let (a, h) = (access.clone(), hash.clone());
-                let cancel = tokio::task::spawn_blocking(move || a.store.touch_task(&h)).await.ok().and_then(Result::ok).unwrap_or(true);
-                if cancel {
+                // One that fails says nothing about the task: the next one tries again.
+                if matches!(tokio::task::spawn_blocking(move || a.store.touch_task(&h)).await, Ok(Ok(true))) {
                     job.abort();
-                    return cancelled(&save).await;
+                    return cancelled(&access, &hash).await;
                 }
             }
         }
     }
 }
 
-async fn cancelled<F, Fut>(save: &F)
-where
-    F: Fn(TaskUpdate<'_>) -> Fut,
-    Fut: std::future::Future<Output = bool>,
-{
-    save(TaskUpdate { status: "cancelled", status_message: Some("cancelled at its owner's request"), input: None, result: None, error: None }).await;
+/// Saves what a task became, trying again for a while when it can't. Answers whether its owner
+/// asked to cancel it; `None` when it wasn't saved, which says nothing about that.
+async fn save(access: &Arc<roll_access::Access>, hash: &str, u: TaskUpdate<'_>) -> Option<bool> {
+    let ended = matches!(u.status, "completed" | "cancelled" | "failed");
+    let mut waits = SAVE_AGAIN.iter().take(if ended { SAVE_AGAIN.len() } else { 3 });
+    let text = |s: Option<&str>| s.map(str::to_string);
+    let said = Arc::new((hash.to_string(), u.status.to_string(), text(u.status_message), text(u.input), text(u.result), text(u.error)));
+    loop {
+        let (access, said) = (access.clone(), said.clone());
+        let saved = tokio::task::spawn_blocking(move || {
+            let (hash, status, message, input, result, error) = &*said;
+            access.store.update_task(hash, &TaskUpdate { status, status_message: message.as_deref(), input: input.as_deref(), result: result.as_deref(), error: error.as_deref() })
+        })
+        .await;
+        let error = match saved {
+            Ok(Ok(cancel)) => return Some(cancel),
+            Ok(Err(e)) => e.to_string(),
+            Err(e) => e.to_string(),
+        };
+        let Some(wait) = waits.next() else {
+            tracing::warn!(error, ended, "saving an MCP task");
+            return None;
+        };
+        tokio::time::sleep(*wait).await;
+    }
+}
+
+async fn cancelled(access: &Arc<roll_access::Access>, hash: &str) {
+    save(access, hash, TaskUpdate { status: "cancelled", status_message: Some("cancelled at its owner's request"), input: None, result: None, error: None }).await;
 }
 
 fn seal(access: &roll_access::Access, hash: &str, result: &Value) -> Option<String> {

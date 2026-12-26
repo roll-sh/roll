@@ -23,6 +23,9 @@ describe("a bot's change that waits for the person", () => {
       expect(manageOutcome({ ...r, state: "answered", answer: { option: "approve", text: null } })).toBe(`Approved: ${r.title}`);
       expect(manageOutcome({ ...r, state: "answered", answer: { option: "decline", text: null } })).toBe(`Declined: ${r.title}`);
     }
+    // A yes roll couldn't carry out never reads as done.
+    const failed = manage({ action: "routine.confirm", bot: "rev", by: "rev", lead: null, error: "It changed since you were asked. Read it again." }, "Confirm it");
+    expect(manageOutcome({ ...failed, state: "answered", answer: { option: "approve", text: null } })).toBe("Not done: Confirm it. It changed since you were asked. Read it again.");
     // An approval with roll's words but no manage field (a provider's own) is never one.
     expect(manageOf(request({ kind: "approval", title: "@lead wants to delete @ivy" }))).toBeNull();
   });

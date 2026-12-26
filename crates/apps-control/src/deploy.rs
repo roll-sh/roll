@@ -1791,15 +1791,23 @@ impl Apps {
         // A gradual rollout needs something to split: the old deployment running and taking
         // requests. Asleep, it switches at once (nothing would judge the new one).
         // Not in a preview: its traffic is a reviewer or two, nothing to judge a canary by.
-        let gradual = !tpl.run.rollout.steps.is_empty() && tpl.run.kind == RunType::Web && !env.ephemeral && env.active.is_some() && live.awake() > 0;
+        // A push nothing tested is tried on a few of production's requests first.
+        let mut steps = tpl.clone();
+        if live.awake() > 0 && env.active.is_some() && self.try_untested(&svc, &env, d, &tpl).await {
+            let r = &mut Arc::make_mut(&mut steps).run.rollout;
+            r.steps = vec![crate::model::Rollout::UNTESTED];
+            r.step_s = r.step_s.min(crate::model::Rollout::UNTESTED_S);
+            log.stream(Stream::System).line(format!("nothing tested this push: {}% of requests try it first, and it's undone if it errors (checks in roll.toml end this)", crate::model::Rollout::UNTESTED));
+        }
+        let gradual = !steps.run.rollout.steps.is_empty() && tpl.run.kind == RunType::Web && !env.ephemeral && env.active.is_some() && live.awake() > 0;
         if !tpl.run.rollout.steps.is_empty() && !gradual && tpl.run.kind == RunType::Web {
             log.stream(Stream::System).line("nothing else is running, so it switches at once");
         }
         let prepared = if gradual {
             // With browser checks to pass first, it starts with none of the requests.
-            let first = if tpl.run.rollout.checks { 0 } else { tpl.run.rollout.steps[0] };
+            let first = if steps.run.rollout.checks { 0 } else { steps.run.rollout.steps[0] };
             live.begin_canary(tpl.clone(), prepared, first).await;
-            if let Err(e) = self.canary(&svc.id, &d.id, &live, &tpl, log, &cancel).await {
+            if let Err(e) = self.canary(&svc.id, &d.id, &live, &steps, log, &cancel).await {
                 live.abort_canary().await;
                 return Err(e);
             }
@@ -1914,6 +1922,19 @@ impl Apps {
             self.intercept_pending.lock().remove(network);
             self.intercept_cas.lock().insert(network.to_string(), next);
         }
+    }
+
+    /// Whether `d` is a push to production that nothing tested ([`crate::model::Rollout::untested`]):
+    /// its repo declares no checks and nothing reported a status on its commit. A rollback, a
+    /// redeploy or a preview never is, nor one whose checks can't be read.
+    async fn try_untested(&self, svc: &crate::store::ServiceRow, env: &crate::store::EnvRow, d: &Deployment, tpl: &Template) -> bool {
+        let run = &tpl.run;
+        let splits = run.kind == RunType::Web && !run.tcp && !run.udp && !run.one_writer() && run.rollout.overlap;
+        if !run.rollout.untested || !run.rollout.steps.is_empty() || !splits || env.ephemeral || env.name != crate::model::PRODUCTION || d.trigger != Trigger::Push {
+            return false;
+        }
+        let (Source::Repo { repo, .. }, Some(sources), Some(sha)) = (&svc.source, &self.deps.sources, &d.revision) else { return false };
+        matches!(repo_ci(&**sources, repo, env.branch.as_deref(), sha).await, Ok((crate::integrations::Ci::None, _)))
     }
 
     /// A gradual rollout's steps (docs/apps/README.md, "Gradual rollouts"): each share of

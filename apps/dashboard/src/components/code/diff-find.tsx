@@ -23,6 +23,7 @@ export function FindBar({
   input,
   label: name = "Find in diff",
   top = "top-2",
+  pending,
 }: {
   query: DiffQuery;
   onQuery: (q: DiffQuery) => void;
@@ -35,8 +36,11 @@ export function FindBar({
   label?: string;
   /** Where the bar sticks (a class): under whatever else sticks above it. */
   top?: string;
+  /** Some of what's searched isn't here yet (it's being read) or couldn't be read. */
+  pending?: { failed: boolean; again: () => void };
 }) {
-  const label = !query.text ? "" : count === 0 ? "No results" : `${current + 1} of ${count >= MAX_MATCHES ? `${MAX_MATCHES}+` : count}`;
+  const reading = !!pending && !pending.failed;
+  const label = !query.text ? "" : count === 0 ? (reading ? "Reading…" : "No results") : `${current + 1} of ${count >= MAX_MATCHES ? `${MAX_MATCHES}+` : reading ? `${count}+` : count}`;
   // Matches are painted with the CSS Custom Highlight API: where a browser lacks it, say so.
   const unpainted = count > 0 && (typeof CSS === "undefined" || !("highlights" in CSS));
   return (
@@ -65,6 +69,11 @@ export function FindBar({
         <span className="min-w-14 text-right font-mono text-[11px] text-subtle tabular-nums" aria-live="polite">
           {label}
         </span>
+        {pending?.failed && (
+          <button type="button" onClick={pending.again} className="text-[11px] text-danger hover:underline" title="Some files couldn't be read, so they aren't searched">
+            Not all files read. Try again
+          </button>
+        )}
         {unpainted && (
           <span className="text-[11px] text-subtle" title="This browser can't highlight the matches: stepping still goes to each">
             not highlighted

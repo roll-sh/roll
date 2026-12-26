@@ -3,7 +3,6 @@
 //! compute_trivial_stats), array_typanalyze and range_typanalyze do.
 
 use super::Ddl;
-use crate::session::maintain::AsOwner;
 use crate::catalog::{ColStats, IndexKey, RelStats, StatExt, StatExtData, StatSlot, Table, relsize};
 use crate::error::Result;
 use crate::error::code;
@@ -60,7 +59,7 @@ impl Ddl<'_, '_> {
     /// `system::initdb_colstats`), and its pg_class counts.
     pub(super) fn analyze_catalog(&mut self, st: crate::catalog::system::SysTable, only: &[String]) -> Result<()> {
         let t = crate::sql::paths::sys_table(st);
-        let rows = self.analyze_columns(&self.as_owner_of(&t), &t, only, false)?.unwrap_or(0);
+        let rows = self.as_owner(t.owner, |d| d.analyze_columns(&t, only, false))?.unwrap_or(0);
         let pages = crate::sql::paths::sys_size(st, self.ctx).pages as i32;
         // (relallvisible: visibilitymap_count, the pages initdb's or the last VACUUM's
         // left all-visible.)
@@ -83,7 +82,6 @@ impl Ddl<'_, '_> {
     /// then its children).
     pub(super) fn analyze_columns(
         &mut self,
-        owner: &AsOwner,
         t: &Table,
         only: &[String],
         inherit: bool,
@@ -400,7 +398,7 @@ impl Ddl<'_, '_> {
             }
         }
         store(&mut self.cat.colstats, t.oid, inherit, computed);
-        self.analyze_statistics(owner, t, &targets, &sample, total as f64, inherit, &fmt)?;
+        self.analyze_statistics(t, &targets, &sample, total as f64, inherit, &fmt)?;
         for (bix, cols) in index_targets {
             let mut keys: Vec<Vec<Value>> = Vec::new();
             for row in &sample {
@@ -489,7 +487,6 @@ impl Ddl<'_, '_> {
     /// `targets`: the columns analyzed; objects using any other column are skipped.
     fn analyze_statistics(
         &mut self,
-        _: &AsOwner,
         t: &Table,
         targets: &[Target],
         sample: &[Row],
@@ -582,7 +579,7 @@ impl Ddl<'_, '_> {
                 });
             }
             let cmps: Vec<Box<dyn Fn(&Value, &Value) -> Ordering>> =
-                keys.iter().map(|k| value_cmp(&self.cat, &k.ty)).collect();
+                keys.iter().map(|k| value_cmp(&self.cat, &k.ty, k.coll)).collect();
             // Rows with a value too wide to sort (build_sorted_items leaves them out).
             let wide: Vec<Vec<bool>> = keys
                 .iter()
@@ -746,13 +743,10 @@ impl Ddl<'_, '_> {
         if tg.ty == DataType::TsVector {
             return Ok(Some(tsvector_stats(tg, values, &width)));
         }
-        let (eq, lt) = type_ops(&tg.ty);
+        let (eq, lt) = type_ops(&self.cat, &tg.ty);
         // (Values sort and compare under the column's collation, attcollation: a
         // non-byte-order one's groups and order are its own.)
-        let coll = (tg.coll != 0)
-            .then(|| crate::types::collation::by_oid(&self.cat, tg.coll))
-            .flatten()
-            .filter(|c| !c.bytewise() || !c.deterministic);
+        let coll = type_coll(&self.cat, &tg.ty, tg.coll);
         let mut st = if lt != 0 {
             scalar_stats(tg, values, total, eq, lt, &width, &raw, fmt, coll.as_deref())
         } else if eq != 0 {
@@ -761,9 +755,9 @@ impl Ddl<'_, '_> {
             trivial_stats(&tg.ty, values, &width)
         };
         if let (Some(st), DataType::Array(elem)) = (&mut st, &tg.ty) {
-            let (eeq, elt) = type_ops(elem);
+            let (eeq, elt) = type_ops(&self.cat, elem);
             if eeq != 0 && elt != 0 && self.cat.type_hashable(elem) {
-                array_stats(tg, elem, eeq, values, st, &raw, fmt);
+                array_stats(tg, elem, eeq, values, st, &raw, fmt, coll.as_deref());
             }
         }
         Ok(st)
@@ -805,6 +799,7 @@ impl Ddl<'_, '_> {
         };
         let num_bins = tg.stattarget as usize;
         let range_ty = DataType::Range(Arc::new(rt.clone()));
+        let _g = crate::types::range::under(rt.coll().or_else(|| crate::types::collation::for_type(&self.cat, &rt.subtype)));
         let mut lengths: Vec<f64> = Vec::new();
         if nonempty.len() >= 2 {
             let mut lowers: Vec<crate::types::range::Bound> =
@@ -1216,28 +1211,31 @@ fn dependency_sets(n: usize, k: usize) -> Vec<Vec<usize>> {
     out
 }
 
-/// The type's default btree ordering (an enum's by its labels' sort order), NULLs last.
+/// How a column of type `ty` and collation `coll` (0: none) sorts and compares, when that isn't
+/// as its values are: under its collation, or by its type's own order (an enum's labels by their
+/// places, a composite's fields under theirs).
+fn type_coll(cat: &crate::catalog::Catalog, ty: &DataType, coll: u32) -> Option<Arc<crate::types::collation::Collation>> {
+    use crate::types::collation;
+    if !ty.collatable() {
+        return collation::for_type(cat, ty);
+    }
+    let c = collation::by_oid(cat, if coll == 0 { collation::DEFAULT_OID } else { coll })?;
+    collation::for_strings(c, ty)
+}
+
+/// The type's default btree ordering under its collation, NULLs last.
 fn value_cmp(
     cat: &crate::catalog::Catalog,
     ty: &DataType,
+    coll: u32,
 ) -> Box<dyn Fn(&Value, &Value) -> Ordering> {
-    if let DataType::Enum(oid, ..) = ty
-        && let Some(e) = cat.enums.get(oid).cloned()
-    {
-        return Box::new(move |a, b| match (a, b) {
-            (Value::Text(x), Value::Text(y)) => {
-                let pos = |l: &str| {
-                    e.labels
-                        .iter()
-                        .position(|z| z == l)
-                        .map_or(f32::MAX, |i| e.sort_order(i))
-                };
-                pos(x).total_cmp(&pos(y))
-            }
-            _ => a.cmp_total(b),
-        });
+    match type_coll(cat, ty, coll) {
+        Some(c) => Box::new(move |a, b| match a.is_null() || b.is_null() {
+            true => a.cmp_total(b),
+            false => crate::types::collation::cmp_values(&c, a, b),
+        }),
+        None => Box::new(|a, b| a.cmp_total(b)),
     }
-    Box::new(|a, b| a.cmp_total(b))
 }
 
 /// Replace a relation's statistics rows for these columns (others are kept).
@@ -1832,6 +1830,7 @@ fn array_stats(
     st: &mut ColStats,
     raw: &dyn Fn(&Value) -> usize,
     fmt: &FormatCtx,
+    coll: Option<&crate::types::collation::Collation>,
 ) {
     let num_mcelem = tg.stattarget as usize * 10;
     let bucket_width = num_mcelem * 1000 / 7;
@@ -1911,7 +1910,10 @@ fn array_stats(
     }
     track.truncate(keep);
     if !track.is_empty() {
-        track.sort_by(|a, b| a.0.cmp_total(&b.0));
+        track.sort_by(|a, b| match coll {
+            Some(c) => crate::types::collation::cmp_values(c, &a.0, &b.0),
+            None => a.0.cmp_total(&b.0),
+        });
         let mut numbers: Vec<f32> = track
             .iter()
             .map(|t| (t.1 as f64 / nonnull_cnt) as f32)
@@ -1958,9 +1960,17 @@ fn array_stats(
 
 /// The "=" and "<" operators of a type's default btree opclass (0 when it has none; hash-only
 /// types have just "=").
-pub(super) fn type_ops(ty: &DataType) -> (u32, u32) {
+pub(super) fn type_ops(cat: &crate::catalog::Catalog, ty: &DataType) -> (u32, u32) {
     use DataType as T;
     match ty {
+        // An extension's type: its script's default operator class, which `ExtType::cmp` is.
+        T::Base(b) if b.ext != 0 => match cat.opclasses.get(&cat.default_opclass(403, ty)) {
+            Some(c) => (
+                cat.opfamily_member(c.family, c.intype, c.intype, 3),
+                cat.opfamily_member(c.family, c.intype, c.intype, 1),
+            ),
+            None => (0, 0),
+        },
         T::Bool => (91, 58),
         T::Bytea => (1955, 1957),
         T::Char => (92, 631),
@@ -2000,14 +2010,16 @@ pub(super) fn type_ops(ty: &DataType) -> (u32, u32) {
         T::Varbit(_) => (1804, 1806),
         T::Numeric(_) => (1752, 1754),
         T::Record => (2988, 2990),
-        T::Row(r) if r.fields.iter().all(|(_, t)| type_ops(t).1 != 0) => (2988, 2990),
+        // (A tsvector field compares too; a column of them has statistics of its own.)
+        T::Row(r) if r.fields.iter().all(|(_, t)| matches!(t, T::TsVector) || type_ops(cat, t).1 != 0) => (2988, 2990),
         T::Int2Vector => (1070, 1072),
-        T::Array(e) => match type_ops(e) {
+        T::Array(e) => match type_ops(cat, e) {
             (0, _) => (0, 0),
             (_, 0) => (1070, 0),
             _ => (1070, 1072),
         },
         T::Uuid => (2972, 2974),
+        T::TsQuery => (3676, 3674),
         T::Xid8 => (5068, 5073),
         T::PgLsn => (3222, 3224),
         T::Enum(..) => (3516, 3518),

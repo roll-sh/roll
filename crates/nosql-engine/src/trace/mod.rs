@@ -29,6 +29,7 @@ use parking_lot::Mutex;
 
 use crate::database::Database;
 use crate::error::{Error, Result};
+use crate::passwords;
 use crate::response::{Batch, Param, QueryParams, Response};
 use crate::session::SessionState;
 use crate::statements::{self, Plan, Prepared};
@@ -114,6 +115,7 @@ pub enum Request<'a> {
     },
     Prepare {
         text: &'a str,
+        keyspace: Option<&'a str>,
     },
 }
 
@@ -198,18 +200,27 @@ pub fn begin(
             out.insert("user_timestamp".into(), ts.to_string());
         }
     };
+    let kept = |keyspace: Option<&str>, text: &str| {
+        let keyspace = keyspace.or(session.keyspace.as_deref());
+        passwords::kept(d, keyspace, text).into_owned()
+    };
     let (request, text, size) = match &req {
         Request::Query { text, params } => {
             consistency(params, &mut parameters);
-            parameters.insert("query".into(), text.to_string());
             let size = text.len() + 4 + params.values.iter().map(param_len).sum::<usize>() + 16;
-            ("Execute CQL3 query".to_string(), text.to_string(), size)
+            let text = kept(params.keyspace.as_deref(), text);
+            parameters.insert("query".into(), text.clone());
+            ("Execute CQL3 query".to_string(), text, size)
         }
         Request::Execute { prepared, params } => {
             consistency(params, &mut parameters);
-            parameters.insert("query".into(), prepared.text.clone());
+            let instead = passwords::instead(prepared.keyspace.as_deref(), &prepared.stmt);
+            let secret = instead.is_some();
+            let text = instead.unwrap_or_else(|| prepared.text.clone());
+            parameters.insert("query".into(), text.clone());
             for (i, (spec, v)) in prepared.bind.iter().zip(&params.values).enumerate() {
                 let value = match v {
+                    Param::Set(_) if secret => "'*******'".to_string(),
                     Param::Set(b) if d.is_scylla() => scylla_param(&spec.ty, b),
                     Param::Set(b) => nosql_types::to_cql_literal(&spec.ty, b, d)
                         .unwrap_or_else(|_| format!("0x{}", hex(b))),
@@ -235,7 +246,7 @@ pub fn begin(
                 Dialect::Cassandra => "Execute CQL3 prepared query".to_string(),
             };
             let size = 18 + params.values.iter().map(param_len).sum::<usize>() + 16;
-            (request, prepared.text.clone(), size)
+            (request, text, size)
         }
         Request::Batch { batch } => {
             consistency(&batch.params, &mut parameters);
@@ -244,10 +255,12 @@ pub fn begin(
                 .statements
                 .iter()
                 .map(|s| match s {
-                    crate::response::BatchStatement::Query { text, .. } => text.clone(),
+                    crate::response::BatchStatement::Query { text, .. } => {
+                        kept(batch.params.keyspace.as_deref(), text)
+                    }
                     crate::response::BatchStatement::Prepared { id, .. } => db
                         .get_prepared(id)
-                        .map(|p| p.text.clone())
+                        .map(|p| passwords::kept_prepared(&p).into_owned())
                         .unwrap_or_default(),
                 })
                 .collect();
@@ -263,13 +276,11 @@ pub fn begin(
                 size,
             )
         }
-        Request::Prepare { text } => {
-            parameters.insert("query".into(), text.to_string());
-            (
-                "Preparing CQL3 query".to_string(),
-                text.to_string(),
-                text.len() + 4,
-            )
+        Request::Prepare { text, keyspace } => {
+            let size = text.len() + 4;
+            let text = kept(*keyspace, text);
+            parameters.insert("query".into(), text.clone());
+            ("Preparing CQL3 query".to_string(), text, size)
         }
     };
     let fast = slow_only && slow.fast;
@@ -421,10 +432,12 @@ impl Trace {
     }
 
     /// The request text was parsed (QUERY and PREPARE).
-    pub fn parsing(&mut self, text: &str) {
+    pub fn parsing(&mut self) {
         match self.d {
             Dialect::Scylla => self.event(Stage::Request, "Parsing a statement"),
-            Dialect::Cassandra => self.event(Stage::Request, format!("Parsing {text}")),
+            Dialect::Cassandra => {
+                self.event(Stage::Request, format!("Parsing {}", self.command_text));
+            }
         }
     }
 
