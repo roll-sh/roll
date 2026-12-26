@@ -677,12 +677,15 @@ async fn an_idle_sandbox_sleeps_and_a_command_wakes_it() {
     assert_eq!(w.sandbox(&id).await.unwrap()["status"], "running", "up while its terminal talks");
     // What its machine is using, said all the while, keeps nothing up.
     let mut usage = tokio::time::interval(IDLE / 4);
+    // (Going to sleep closes its link a moment before it shows asleep.)
     let asleep = w.until(&id, "asleep again", |s| s["stopped_reason"] == "idle");
     tokio::pin!(asleep);
     loop {
         tokio::select! {
             _ = &mut asleep => break,
-            _ = usage.tick() => d.send(&DaemonFrame::Usage { usage: agent_proto::MachineUsage { cpu: 90, memory: None, disk: None, cleared: None } }).await,
+            _ = usage.tick() => {
+                d.try_send(&DaemonFrame::Usage { usage: agent_proto::MachineUsage { cpu: 90, memory: None, disk: None, cleared: None } }).await;
+            }
         }
     }
 }
