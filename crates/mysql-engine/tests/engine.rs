@@ -560,7 +560,12 @@ async fn a_forgotten_transaction_lets_its_database_and_others_go() {
     a = nap(a).await;
     b.run("SET lock_wait_timeout = 1").await;
     assert_eq!(b.run("ALTER TABLE t ADD n INT").await, "ok 0");
-    assert!(a.run("COMMIT").await.starts_with("1213 "));
+    assert!(a.run("COMMIT").await.starts_with("4031 "));
+    // The connection ends with it: nobody goes on in autocommit, believing to be in their transaction.
+    assert!(a.run("SELECT 1").await.starts_with("1927 "));
+    a = s.connect(Some("test")).await;
+    // A statement that takes longer than that is no idle transaction.
+    assert_eq!(a.run("BEGIN; SELECT id, SLEEP(0.9) FROM t; SELECT id FROM t; COMMIT").await, "ok 0\n1|0\n1\nok 0");
     assert_eq!(a.run("SELECT * FROM t").await, "1|NULL");
     // One that only read, in a session without autocommit.
     a.run("SET autocommit = 0; SELECT * FROM t").await;

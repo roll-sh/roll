@@ -148,7 +148,7 @@ impl Scope<'_> {
                 for a in args {
                     values.push(self.eval(a, row)?);
                 }
-                function.0.eval(&values, self.env)?
+                own(function.0.eval(&values, self.env)?, &values)
             }
             ExprKind::JsonValue(doc, pick) => {
                 let v = self.eval(doc, row)?;
@@ -328,6 +328,15 @@ impl Scope<'_> {
             Some(Answer::Rows(r, _)) => Ok(r.clone()),
             _ => Err(Stop::Needs(n, Want::Rows(rows))),
         }
+    }
+}
+
+/// LEFT, SUBSTRING or TRIM of a large text is a piece of its buffer: whoever kept the piece would keep all
+/// of it, and count the piece alone. Then it gets a buffer of its own.
+fn own(v: Value, args: &[Value]) -> Value {
+    match v {
+        Value::Bytes(b) if args.iter().any(|a| matches!(a, Value::Bytes(a) if a.len() > 2 * b.len() + 64)) => Value::bytes(b.to_vec()),
+        v => v,
     }
 }
 

@@ -70,6 +70,22 @@ What differs from MySQL:
 In a release build on the machine below, a trigger that sets a column adds about 10 µs to a row, a function call
 takes 17 µs, and a turn of a `WHILE` loop with one `SET` 17 µs.
 
+## Transactions nobody uses
+
+An open transaction keeps its database loaded, and keeps others from changing its tables' definitions. MySQL lets
+it stay until the connection ends (`wait_timeout`, 8 hours). Here the store ends one that no statement has used for
+10 minutes; a statement that runs for longer, sleeps or waits for a lock uses it all the while.
+
+- The next statement gets error 4031 and the connection closes, so that no program goes on in autocommit
+  believing that it is still in its transaction. `ROLLBACK` is what it says, and no error.
+- **A deliberate difference**: with `autocommit = 0`, a transaction that nobody began by name and that only read
+  goes without a word, and the next statement begins another, with a snapshot of its own. Many drivers and pools
+  leave such a transaction open all day after a single `SELECT`: they would get an error for nothing they did,
+  or keep a database awake that nobody uses. It isn't so for `BEGIN` and `START TRANSACTION`, for `SERIALIZABLE`,
+  and where rows, tables or names are locked (`FOR UPDATE`, `FOR SHARE`, `LOCK TABLES`, `GET_LOCK`): whoever asks
+  for those counts on what they saw, and gets the error.
+- `BEGIN` alone holds nothing: the session sleeps and is still in it when it wakes.
+
 ## What a statement costs
 
 `cargo run --release -p mysql-server --example bench`, on a shared 4 vCPU cloud machine with the client in the same
