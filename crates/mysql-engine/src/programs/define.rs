@@ -93,11 +93,7 @@ impl Session {
         ddl::check_name(&c.name.name.name)?;
         let steps = steps::compile(&c.body, Place::Trigger, &[])?;
         // A trigger is where its table is, and says so or nothing.
-        let mut on = c.table.clone();
-        if on.schema.is_none() {
-            on.schema = c.name.schema.clone();
-        }
-        let table = self.full_name(&on)?;
+        let table = self.full_name(&c.table)?;
         if c.name.schema.as_ref().is_some_and(|s| s.name != table.schema) {
             return Err(Error::new(1435, "Trigger in wrong schema"));
         }
@@ -155,7 +151,7 @@ impl Session {
             return Ok(());
         };
         let table = Name { schema: n.schema.clone(), name: on };
-        self.rights.on_table(&table, Privileges::TRIGGER)?;
+        self.rights.on_shared(&table, Privileges::TRIGGER)?;
         let _table = self.lock_names(std::slice::from_ref(&table)).await?;
         // It may have been renamed or dropped before we had its lock.
         let old = self.base_table(&table).await?;

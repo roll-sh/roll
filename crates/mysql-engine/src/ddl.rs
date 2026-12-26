@@ -117,7 +117,7 @@ fn answered(o: &Output, id: u32) -> Result<Column> {
         // As many digits as an INT holds are one.
         Kind::BigInt if ty.length < 10 => ty = Type::int(Kind::Int, ty.unsigned),
         Kind::BigInt => ty = Type::int(Kind::BigInt, ty.unsigned),
-        _ => ty.literal_bits = false,
+        _ => (ty.literal_bits, ty.dated) = (false, false),
     }
     let zero = if ty.is_numeric() { Some("0") } else if ty.is_blob() || matches!(ty.kind, Kind::Json | Kind::Geometry) || ty.is_temporal() { None } else { Some("") };
     let default = match (o.nullable, zero) {

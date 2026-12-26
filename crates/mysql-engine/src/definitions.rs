@@ -3,6 +3,7 @@
 //! Names are locked before anything is looked at, in their order, so that two statements never
 //! wait for each other.
 
+use crate::access::rights::new_name;
 use crate::walk::deep;
 use crate::api::Done;
 use crate::catalog::{Event, IndexKind, ProgramKind, Relation, Routine, Schema, Table, View};
@@ -67,13 +68,9 @@ impl Session {
         Ok(Done { affected_rows: affected, ..self.done(more) })
     }
 
+    /// A name of the running statement, as the user was asked about it.
     pub(crate) fn full_name(&self, n: &ast::ObjectName) -> Result<Name> {
-        let schema = match (&n.schema, &self.database) {
-            (Some(s), _) => s.name.clone(),
-            (None, Some(d)) => d.clone(),
-            (None, None) => return Err(Error::new(1046, "No database selected")),
-        };
-        Ok(Name { schema, name: n.name.name.clone() })
+        self.named.get(n)
     }
 
     /// Names to define, locked: their schemas so that they stay, and they themselves alone.
@@ -101,6 +98,14 @@ impl Session {
             if self.with_children(&named).await? == all {
                 return Ok((all, held));
             }
+        }
+    }
+
+    /// The parents of new foreign keys are those whose REFERENCES was asked for.
+    fn asked_about<'f>(&self, child: &Name, keys: impl IntoIterator<Item = &'f crate::catalog::ForeignKey>) -> Result<()> {
+        match keys.into_iter().map(parent_of).find(|p| p != child && !self.named.has(p)) {
+            None => Ok(()),
+            Some(p) => Err(self.rights.no_schema(&p.schema)),
         }
     }
 
@@ -316,6 +321,7 @@ impl Session {
         if self.vars.on("sql_require_primary_key") && table.clustered().kind != IndexKind::Primary {
             return Err(Error::new(3750, "Unable to create or change a table without a primary key, when the system variable 'sql_require_primary_key' is set. Add a primary key to the table or unset this variable to avoid this message. Note that tables without a primary key can cause performance problems in row-based replication, so please consult your DBA before changing this setting."));
         }
+        self.asked_about(&name, &table.foreign_keys)?;
         self.check_parents(&table, None).await?;
         self.rules_of(&table).await?;
         // What the query names is what there was before.
@@ -651,10 +657,11 @@ impl Session {
     /// How many rows were copied.
     async fn alter_table(&mut self, a: &ast::AlterTable) -> Result<u64> {
         let name = self.full_name(&a.name)?;
-        let mut names = vec![name.clone()];
+        let to = new_name(a).map(|n| self.full_name(n)).transpose()?.filter(|to| *to != name);
+        let mut names: Vec<Name> = std::iter::once(name.clone()).chain(to.clone()).collect();
         for action in &a.actions {
-            if let ast::AlterAction::Rename(to) | ast::AlterAction::ExchangePartition { table: to, .. } = action {
-                names.push(self.full_name(to)?);
+            if let ast::AlterAction::ExchangePartition { table, .. } = action {
+                names.push(self.full_name(table)?);
             }
         }
         let _held = if names.len() > 1 {
@@ -675,7 +682,7 @@ impl Session {
         let mut env = self.env();
         env.writing = true;
         let mut cx = ddl::Context { env: &mut env, collation: Collation::by_id(schema.collation).unwrap_or(Collation::DEFAULT), now_ms: now_micros() / 1000 };
-        let made = alter::alter(&old, a, Some(&name.schema), &mut cx);
+        let made = alter::alter(&old, a, &name.schema, &mut cx);
         self.keep_env(env);
         let mut x = made?;
 
@@ -698,9 +705,11 @@ impl Session {
                 ddl::check_parent(&c, f, &x.table)?;
             }
         }
+        let new = x.table.foreign_keys.iter().filter(|f| x.new_keys.contains(&f.name));
+        self.asked_about(&name, new)?;
         self.check_parents(&x.table, Some(&x.new_keys)).await?;
         let rules = self.rules_of(&x.table).await?;
-        if let Some(to) = x.rename.take().filter(|to| *to != name) {
+        if let Some(to) = to {
             self.schema(&to.schema).await?;
             if self.engine.catalog.relation(&to.schema, &to.name).await?.is_some() {
                 return Err(Error::new(1050, format!("Table '{}' already exists", to.name)));

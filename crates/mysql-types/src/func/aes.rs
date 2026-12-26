@@ -64,13 +64,13 @@ fn crypt(c: &Call, a: &[Value], env: &mut Env, encrypt: bool) -> Result<Value> {
     match mode.mode {
         BlockMode::Ecb if encrypt => key.encrypt(&mut data),
         BlockMode::Ecb => key.decrypt(&mut data),
-        BlockMode::Cbc => for b in data.chunks_exact_mut(BLOCK) {
+        BlockMode::Cbc => for b in data.as_chunks_mut::<BLOCK>().0 {
             if encrypt {
                 xor(b, &iv);
                 key.encrypt(b);
                 iv.copy_from_slice(b);
             } else {
-                let before = std::mem::replace(&mut iv, b.try_into().expect("a block"));
+                let before = std::mem::replace(&mut iv, *b);
                 key.decrypt(b);
                 xor(b, &before);
             }

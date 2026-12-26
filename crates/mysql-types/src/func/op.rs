@@ -195,9 +195,13 @@ fn div(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     }
     let (x, y) = (cast::to_decimal(&a[0], c.arg(0), env)?, cast::to_decimal(&a[1], c.arg(1), env)?);
     // Digits past the type's are kept for what is computed with it: 1/3*3 is 1.0000. The server
-    // keeps them in groups of nine.
-    let digits = |s: u32| s.div_ceil(9) * 9;
-    let scale = digits(digits(x.scale() as u32) + digits(y.scale() as u32) + env.div_precision_increment as u32).clamp(c.ty.scale as u32, MAX_SCALE as u32);
+    // keeps them in groups of nine, and what is free in the operands' last groups counts for the
+    // increment. (Measured: 2,400 pairs of scales and increments.)
+    let groups = |s: u32| s.div_ceil(9) * 9;
+    let (a, b) = (x.scale() as u32, y.scale() as u32);
+    let whole = groups(a) + groups(b);
+    let more = (env.div_precision_increment as u32).saturating_sub(whole - a - b);
+    let scale = (whole + groups(more)).clamp(c.ty.scale as u32, MAX_SCALE as u32);
     match x.div(&y, scale as u8) {
         None => by_zero(env),
         Some(r) => r.map(Value::Decimal).map_err(|_| c.out_of_range("DECIMAL")),

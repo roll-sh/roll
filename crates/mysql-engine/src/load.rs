@@ -262,7 +262,7 @@ impl Session {
         };
         // What it's written into, and so the columns of a file that names none.
         let name = self.full_name(&l.table)?;
-        let table = match self.load(&name, crate::names::Mode::Write).await?.as_deref() {
+        let table = match self.load(&name, crate::names::Mode::Write, false).await?.as_deref() {
             Some(Relation::Table(t)) => t.clone(),
             Some(_) => return Err(Error::unsupported("LOAD DATA into a view")),
             None => return Err(Error::new(1146, format!("Table '{}.{}' doesn't exist", name.schema, name.name))),

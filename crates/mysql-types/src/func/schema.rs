@@ -220,10 +220,10 @@ impl<'a> Validator<'a> {
             Some(Json::Array(list)) if !list.iter().any(|t| matches!(t, Json::String(t) if is_a(value, t))) => return Some("type"),
             _ => {}
         }
-        if let Some(Json::Array(list)) = schema.get("enum") {
-            if !list.iter().any(|v| v.compare(value).is_eq()) {
-                return Some("enum");
-            }
+        if let Some(Json::Array(list)) = schema.get("enum")
+            && !list.iter().any(|v| v.compare(value).is_eq())
+        {
+            return Some("enum");
         }
         if let Some(n) = value.number() {
             if number("minimum").is_some_and(|m| if yes("exclusiveMinimum") { n.compare(&m).is_le() } else { n.compare(&m).is_lt() }) {
@@ -244,10 +244,10 @@ impl<'a> Validator<'a> {
                     _ if count("maxLength").is_some_and(|n| length > n) => return Some("maxLength"),
                     _ => {}
                 }
-                if let Some(Json::String(p)) = schema.get("pattern") {
-                    if self.schema.patterns.get(p).is_some_and(|r| !r.is_match(s)) {
-                        return Some("pattern");
-                    }
+                if let Some(Json::String(p)) = schema.get("pattern")
+                    && self.schema.patterns.get(p).is_some_and(|r| !r.is_match(s))
+                {
+                    return Some("pattern");
                 }
             }
             Json::Array(a) => match () {
@@ -256,10 +256,10 @@ impl<'a> Validator<'a> {
                 _ => {}
             },
             Json::Object(m) => {
-                if let Some(Json::Array(names)) = schema.get("required") {
-                    if names.iter().any(|n| matches!(n, Json::String(n) if value.get(n).is_none())) {
-                        return Some("required");
-                    }
+                if let Some(Json::Array(names)) = schema.get("required")
+                    && names.iter().any(|n| matches!(n, Json::String(n) if value.get(n).is_none()))
+                {
+                    return Some("required");
                 }
                 match () {
                     _ if count("minProperties").is_some_and(|n| (m.len() as u64) < n) => return Some("minProperties"),
@@ -361,10 +361,10 @@ impl<'a> Validator<'a> {
                 return Ok(Some(self.failure(keyword)));
             }
         }
-        if let Some(s) = schema.get("not") {
-            if self.inside(&["not"], None, s, value, depth)?.is_none() {
-                return Ok(Some(self.failure("not")));
-            }
+        if let Some(s) = schema.get("not")
+            && self.inside(&["not"], None, s, value, depth)?.is_none()
+        {
+            return Ok(Some(self.failure("not")));
         }
         Ok(None)
     }

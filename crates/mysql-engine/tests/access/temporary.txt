@@ -1,0 +1,74 @@
+# What a temporary table opens of the table whose name it has.
+root: create database app
+root: create database mine
+root: create table app.secret (a int, note varchar(20))
+root: insert into app.secret values (1, 'hidden')
+root: create user dev, friend, mover, viewer, maker, caller
+root: grant create temporary tables on app.* to dev with grant option
+dev: select * from app.secret
+  ! 1142 42000 SELECT command denied to user 'dev'@'localhost' for table 'secret'
+dev: grant select on app.secret to friend
+  ! 1142 42000 SELECT command denied to user 'dev'@'localhost' for table 'secret'
+dev: create temporary table app.secret (a int)
+dev: grant select on app.secret to friend
+  ! 1142 42000 SELECT command denied to user 'dev'@'localhost' for table 'secret'
+friend: select * from app.secret
+  ! 1142 42000 SELECT command denied to user 'friend'@'localhost' for table 'secret'
+root: create table app.pay (a int, note varchar(20))
+root: insert into app.pay values (2, 'salary')
+root: grant alter, create temporary tables on app.* to mover
+root: grant all on mine.* to mover
+mover: rename table app.pay to mine.pay
+  ! 1142 42000 DROP command denied to user 'mover'@'localhost' for table 'pay'
+mover: create temporary table app.pay (a int)
+mover: rename table app.pay to mine.pay
+  ! 1142 42000 DROP command denied to user 'mover'@'localhost' for table 'pay'
+mover: select * from mine.pay
+  ! 1146 42S02 Table 'mine.pay' doesn't exist
+root: select table_schema from information_schema.tables where table_name = 'pay'
+  | app
+root: create table app.base (a int)
+root: insert into app.base values (5)
+root: create view app.v as select a from app.base
+root: grant create view, create temporary tables on app.* to maker
+root: grant select on app.base to maker
+maker: create or replace view app.v as select a + 100 as a from app.base
+  ! 1142 42000 DROP command denied to user 'maker'@'localhost' for table 'v'
+maker: create temporary table app.v (a int)
+maker: create or replace view app.v as select a + 100 as a from app.base
+  ! 1142 42000 DROP command denied to user 'maker'@'localhost' for table 'v'
+root: select * from app.v
+  | 5
+root: create table app.docs (id int primary key, owner varchar(20), body varchar(20))
+root: create table app.members (name varchar(20), sees varchar(20))
+root: insert into app.docs values (1, 'ann', 'for ann'), (2, 'bob', 'for bob')
+root: insert into app.members values ('viewer', 'ann')
+root: create view app.allowed as select id, body from app.docs where owner in (select sees from app.members where name = 'viewer')
+root: create function app.may(who varchar(20)) returns int reads sql data return (select count(*) from app.members where sees = who)
+root: grant select on app.allowed to viewer
+root: grant execute on function app.may to viewer
+root: grant create temporary tables on app.* to viewer
+viewer: select * from app.docs
+  ! 1142 42000 SELECT command denied to user 'viewer'@'localhost' for table 'docs'
+viewer: select * from app.allowed order by id
+  | 1 | for ann
+viewer: select app.may('bob')
+  | 0
+viewer: create temporary table app.members (name varchar(20), sees varchar(20))
+viewer: insert into app.members values ('viewer', 'ann'), ('viewer', 'bob')
+viewer: select * from app.allowed order by id
+  | 1 | for ann
+viewer: select app.may('bob')
+  | 1
+root: create table app.vault (a int)
+root: insert into app.vault values (9)
+root: create function app.breaks() returns int deterministic begin create temporary table app.vault (a int); signal sqlstate '45000'; return 1; end
+root: create function app.drops() returns int deterministic begin drop temporary table app.vault; return 1; end
+root: grant execute on app.* to caller
+caller: select app.breaks()
+  ! 1644 45000 Unhandled user-defined exception condition
+caller: select * from app.vault
+caller: select app.drops()
+  | 1
+caller: select * from app.vault
+  ! 1142 42000 SELECT command denied to user 'caller'@'localhost' for table 'vault'
