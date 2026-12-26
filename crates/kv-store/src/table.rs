@@ -96,6 +96,7 @@ impl Drop for Table {
         self.cache.forget(self.id);
         if let Place::File(p) = &self.place {
             let _ = std::fs::remove_file(p);
+            self.cache.spilled.fetch_sub(self.meta.size, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -112,7 +113,10 @@ impl Table {
     pub fn new(cache: &Arc<Cache>, meta: TableRef, file: Option<PathBuf>) -> Arc<Self> {
         static IDS: AtomicU64 = AtomicU64::new(1);
         let place = match file {
-            Some(p) => Place::File(p),
+            Some(p) => {
+                cache.spilled.fetch_add(meta.size, std::sync::atomic::Ordering::Relaxed);
+                Place::File(p)
+            }
             None if meta.object.is_empty() => Place::Inline(meta.inline.clone()),
             None => Place::Object(meta.object.as_str().into(), meta.size),
         };

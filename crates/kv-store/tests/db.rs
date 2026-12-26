@@ -100,7 +100,7 @@ async fn counters_are_never_rolled_back() {
     assert_eq!(c.take(3, 1, 1, u64::MAX), Some(1));
     let tx = begin(&db);
     insert(&tx, 1, "a").await.unwrap();
-    tx.rollback();
+    tx.rollback().await;
     c.at_least(9);
     assert_eq!(c.take(1, 1, 1, u64::MAX), Some(10));
     // Only up to what the column holds.
@@ -188,7 +188,7 @@ async fn a_transaction_larger_than_memory() {
     assert_eq!(scan.next().await.unwrap(), None);
     drop(scan);
     assert_eq!(all(&other).await.len(), 1000);
-    other.rollback();
+    other.rollback().await;
     tx.commit().await.unwrap();
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "files are left");
     drop((db, store));
@@ -254,7 +254,7 @@ async fn a_transaction_that_may_not_spill_is_refused() {
         }
     };
     assert!(matches!(e, Error::TooLarge(_)), "{e}");
-    tx.rollback();
+    tx.rollback().await;
     assert_eq!(all(&begin(&db)).await, []);
 }
 

@@ -12,8 +12,13 @@
 //!   only locked up to the next record, committed or not.
 //! - An **insert** waits for others' stretches around its key, and for others' locks on it.
 //! - Who waits, waits for those that hold what it wants, and for those who asked before it, unless
-//!   it holds a lock on the row already. A wait that closes a circle ends at once: the
-//!   transaction in it with the fewest changes loses, the one that asked last if equal.
+//!   it holds a lock on the row already. A waiting insert is in nobody's way. A wait that closes a
+//!   circle ends at once: the transaction in it with the fewest changes and locks loses, the one
+//!   that asked last if equal. Only a new wait can close one, so circles are looked for then, among those
+//!   who wait for whom at that moment.
+//!
+//! A scan reads rows, which takes time, and then locks. What it relies on is checked again in the
+//! step that gives the lock: that nobody else has written a key it believes is free ([`Free`]).
 
 use crate::{LockMode, TableLock};
 use bytes::Bytes;
@@ -28,17 +33,31 @@ pub type TxId = u64;
 /// Just before a key (false), or just after it.
 pub type Cut = (Bytes, bool);
 
+/// Keys (from, to) the asker found no row in. If another transaction has written one there, the
+/// answer is [`Answer::Theirs`]: the first, or the `last`.
+#[derive(Clone, Debug)]
+pub struct Free {
+    pub from: Bytes,
+    pub to: Bytes,
+    pub last: bool,
+}
+
 #[derive(Clone, Debug)]
 pub enum Ask {
-    /// `gap`: the keys from there up to the row too. `write`: the row is about to change.
-    Row { key: Bytes, mode: LockMode, gap: Option<Cut>, write: bool },
+    /// `gap`: the keys from there up to the row too, or from the last one there that another
+    /// transaction has written. `write`: the row is about to change.
+    Row { key: Bytes, mode: LockMode, gap: Option<Cut>, write: bool, free: Option<Free> },
+    /// No row: only that `free` is, and the gap `from` there `to` the next row, or up to the first
+    /// key after `free` that another transaction has written. Nobody is ever in the way.
+    Gap { free: Free, from: Option<Cut>, to: Bytes, mode: LockMode },
     Insert { key: Bytes },
     Table { id: u64, mode: TableLock },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
-    /// `new`: the transaction didn't hold it before.
+    /// `new`: the transaction held nothing there before. Only then may it let go again: InnoDB
+    /// keeps a lock that made a weaker one stronger.
     Granted { new: bool },
     Deadlock,
     /// The database is gone.
@@ -50,6 +69,8 @@ pub enum Answer {
     /// Somebody has it, and waiting wasn't wanted.
     Locked,
     TooMany,
+    /// Another transaction has written this key, which was believed to be free.
+    Theirs(Bytes),
     /// Transactions have rows on disk: look there, and ask again.
     Again,
     Wait(oneshot::Receiver<Verdict>),
@@ -82,7 +103,6 @@ struct Owner {
 struct Wait {
     tx: TxId,
     ask: Ask,
-    blocked: Blocked,
     tell: oneshot::Sender<Verdict>,
 }
 
@@ -117,7 +137,9 @@ pub struct Locks {
     next_wait: u64,
     /// The waits to look at again when a transaction lets go.
     blocked_on: HashMap<TxId, Vec<u64>>,
-    max_rows: usize,
+    /// Row locks and stretches held by all, and how many there may be.
+    held: usize,
+    max_held: usize,
     gone: bool,
     /// Transactions some of whose written rows are only on disk ([`Locks::forget_written`]).
     spilled: Vec<TxId>,
@@ -153,7 +175,7 @@ impl Owner {
 }
 
 impl Locks {
-    pub fn new(max_rows: usize) -> Self {
+    pub fn new(max_held: usize) -> Self {
         Self {
             rows: BTreeMap::new(),
             tables: HashMap::new(),
@@ -163,7 +185,8 @@ impl Locks {
             gap_waits: 0,
             next_wait: 1,
             blocked_on: HashMap::new(),
-            max_rows,
+            held: 0,
+            max_held,
             gone: false,
             spilled: Vec::new(),
             spills: 0,
@@ -177,15 +200,34 @@ impl Locks {
 
     /// Ask for a lock. Not `wait`: answer [`Answer::Locked`] instead of waiting. `spills`: what
     /// [`Locks::spillers`] said when the rows others have on disk were looked at, if they were.
-    pub fn ask(&mut self, tx: TxId, ask: Ask, wait: bool, spills: Option<u64>) -> Answer {
+    pub fn ask(&mut self, tx: TxId, mut ask: Ask, wait: bool, spills: Option<u64>) -> Answer {
         if self.gone {
             return Answer::Now(Verdict::Gone);
         }
-        if spills != Some(self.spills) && self.spilled.iter().any(|t| *t != tx) {
-            return Answer::Again;
+        if !matches!(ask, Ask::Table { .. }) {
+            if spills != Some(self.spills) && self.spilled.iter().any(|t| *t != tx) {
+                return Answer::Again;
+            }
+            if self.held >= self.max_held {
+                return Answer::TooMany;
+            }
         }
-        if !matches!(ask, Ask::Table { .. }) && self.owners.get(&tx).is_some_and(|o| o.rows.len() >= self.max_rows) {
-            return Answer::TooMany;
+        if let Ask::Row { free: Some(f), .. } | Ask::Gap { free: f, .. } = &ask
+            && let Some(theirs) = self.written_between(tx, &f.from, &f.to, f.last)
+        {
+            return Answer::Theirs(theirs);
+        }
+        match &mut ask {
+            Ask::Gap { free, from, to, mode } => {
+                if let Some(from) = from.take() {
+                    let to = self.written_between(tx, &free.to, to, false).unwrap_or_else(|| to.clone());
+                    let from = self.clip(tx, from, &free.from);
+                    self.add_range(tx, from, (to, false), *mode);
+                }
+                return Answer::Now(Verdict::Granted { new: true });
+            }
+            Ask::Row { key, gap, .. } => *gap = gap.take().map(|from| self.clip(tx, from, key)),
+            _ => {}
         }
         let seq = self.next_wait;
         let blocked = self.blocked(tx, &ask, seq);
@@ -199,20 +241,24 @@ impl Locks {
         let (tell, told) = oneshot::channel();
         match &ask {
             Ask::Table { id, .. } => self.tables.entry(*id).or_default().queue.push_back(seq),
-            Ask::Insert { key } => self.rows.entry(key.clone()).or_default().queue.push_back(seq),
-            Ask::Row { key, gap, .. } => {
-                self.rows.entry(key.clone()).or_default().queue.push_back(seq);
-                self.gap_waits += usize::from(gap.is_some());
-            }
+            Ask::Insert { key } | Ask::Row { key, .. } => self.rows.entry(key.clone()).or_default().queue.push_back(seq),
+            Ask::Gap { .. } => {}
         }
+        self.gap_waits += usize::from(matches!(ask, Ask::Row { gap: Some(_), .. }));
         self.register(seq, &blocked);
-        self.waits.insert(seq, Wait { tx, ask, blocked, tell });
+        self.waits.insert(seq, Wait { tx, ask, tell });
         self.owners.entry(tx).or_default().waiting = Some(seq);
         if self.break_circles(tx) {
             self.unwait(tx);
             return Answer::Now(Verdict::Deadlock);
         }
         Answer::Wait(told)
+    }
+
+    /// A gap from `from` to `key`, without what lies before the last key in it that another
+    /// transaction has written.
+    fn clip(&self, tx: TxId, from: Cut, key: &[u8]) -> Cut {
+        self.written_between(tx, &from.0, key, true).map_or(from, |k| (k, true))
     }
 
     fn register(&mut self, seq: u64, b: &Blocked) {
@@ -241,22 +287,45 @@ impl Locks {
                 }
                 return out;
             }
+            Ask::Gap { .. } => return out,
             Ask::Row { key, mode, .. } => (key, *mode, false),
             Ask::Insert { key } => (key, LockMode::Exclusive, true),
         };
         let row = self.rows.get(key);
-        let mut own = row.and_then(|r| r.holders.iter().find(|h| h.0 == tx)).map(|h| h.1);
         // Its own row, deleted before: no gap is entered.
         if insert && row.is_some_and(|r| r.writer == Some(tx)) {
             return out;
         }
-        if !insert {
-            own = own.max(self.owners.get(&tx).and_then(|o| o.range_mode(key)));
-            if own >= Some(mode) {
-                return out;
-            }
+        let own = row.and_then(|r| r.holders.iter().find(|h| h.0 == tx)).map(|h| h.1);
+        let own = own.max(self.owners.get(&tx).and_then(|o| o.range_mode(key)));
+        if !insert && own >= Some(mode) {
+            return out;
         }
-        if let Some(r) = row {
+        out.holders = self.holders(tx, key, mode);
+        // Also into its own gap: who waits for a row and the gap before it gets both.
+        if insert && self.gap_waits > 0 {
+            out.behind = self.waits.range(..seq).rev().find_map(|(_, w)| match &w.ask {
+                Ask::Row { key: to, gap: Some(from), .. } if w.tx != tx && *from <= (key.clone(), false) && key < to => Some(w.tx),
+                _ => None,
+            });
+        }
+        // Who holds something on the row already goes before those that wait for it to let go.
+        if own.is_some() || out.behind.is_some() {
+            return out;
+        }
+        out.behind = row.and_then(|r| {
+            r.queue.iter().rev().filter(|s| **s < seq).find_map(|s| match &self.waits[s] {
+                Wait { tx: t, ask: Ask::Row { mode: m, .. }, .. } if *t != tx && row_conflict(*m, mode) => Some(*t),
+                _ => None,
+            })
+        });
+        out
+    }
+
+    /// The others whose locks on `key`, or on a stretch around it, conflict with `mode`.
+    fn holders(&self, tx: TxId, key: &Bytes, mode: LockMode) -> SmallVec<[TxId; 2]> {
+        let mut out = Blocked::default();
+        if let Some(r) = self.rows.get(key) {
             r.holders.iter().filter(|h| h.0 != tx && row_conflict(h.1, mode)).for_each(|h| out.by(h.0));
         }
         for t in self.rangers.iter().filter(|t| **t != tx) {
@@ -265,24 +334,26 @@ impl Locks {
                 out.by(*t);
             }
         }
-        if own.is_none() {
-            out.behind = row.and_then(|r| {
-                r.queue.iter().rev().filter(|s| **s < seq).find_map(|s| {
-                    let w = &self.waits[s];
-                    let theirs = if let Ask::Row { mode, .. } = &w.ask { *mode } else { LockMode::Exclusive };
-                    (w.tx != tx && row_conflict(theirs, mode)).then_some(w.tx)
-                })
-            });
-        }
-        if insert && self.gap_waits > 0 && out.behind.is_none() {
-            out.behind = self.waits.range(..seq).rev().find_map(|(_, w)| match &w.ask {
-                Ask::Row { key: to, gap: Some(from), .. } if w.tx != tx && *from <= (key.clone(), false) && key < to => Some(w.tx),
-                _ => None,
-            });
-        }
-        out
+        out.holders
     }
 
+    /// Everybody the wait `seq` waits for, now.
+    fn waits_for(&self, seq: u64) -> SmallVec<[TxId; 2]> {
+        let w = &self.waits[&seq];
+        let mut out = self.blocked(w.tx, &w.ask, seq);
+        let Some(behind) = out.behind else { return out.holders };
+        match &w.ask {
+            // Those before it in a row's queue wait for that row's holders, and for nobody else: so
+            // does this one.
+            Ask::Row { key, .. } => self.holders(w.tx, key, LockMode::Exclusive),
+            _ => {
+                out.by(behind);
+                out.holders
+            }
+        }
+    }
+
+    /// Whether it held nothing there before.
     fn grant(&mut self, tx: TxId, ask: &Ask) -> bool {
         match ask {
             Ask::Table { id, mode } => {
@@ -296,18 +367,22 @@ impl Locks {
                 }
                 new
             }
+            Ask::Gap { .. } => false,
             Ask::Insert { key } => self.hold(tx, key, LockMode::Exclusive, true),
-            Ask::Row { key, mode, gap, write } => {
-                let held = self.owners.get(&tx).and_then(|o| o.range_mode(key)) >= Some(*mode);
+            Ask::Row { key, mode, gap, write, .. } => {
+                let before = self.rows.get(key).and_then(|r| r.holders.iter().find(|h| h.0 == tx)).map(|h| h.1);
+                let own = before.max(self.owners.get(&tx).and_then(|o| o.range_mode(key)));
                 if let Some(from) = gap {
                     self.add_range(tx, from.clone(), (key.clone(), true), *mode);
                 }
-                if *write || (gap.is_none() && !held) { self.hold(tx, key, *mode, *write) && !held } else { !held }
+                if *write || (gap.is_none() && own < Some(*mode)) {
+                    self.hold(tx, key, *mode, *write);
+                }
+                own.is_none()
             }
         }
     }
 
-    /// Whether the lock is new, or stronger than before.
     fn hold(&mut self, tx: TxId, key: &Bytes, mode: LockMode, write: bool) -> bool {
         if !self.rows.contains_key(key) {
             self.rows.insert(key.clone(), Row::default());
@@ -318,18 +393,14 @@ impl Locks {
             row.writer = Some(tx);
             o.changes += 1;
         }
-        match row.holders.iter_mut().find(|h| h.0 == tx) {
-            Some(h) if h.1 >= mode => false,
-            Some(h) => {
-                h.1 = mode;
-                true
-            }
-            None => {
-                row.holders.push((tx, mode));
-                o.rows.push(key.clone());
-                true
-            }
-        }
+        let Some(h) = row.holders.iter_mut().find(|h| h.0 == tx) else {
+            row.holders.push((tx, mode));
+            o.rows.push(key.clone());
+            self.held += 1;
+            return true;
+        };
+        h.1 = h.1.max(mode);
+        false
     }
 
     fn add_range(&mut self, tx: TxId, mut from: Cut, mut to: Cut, mode: LockMode) {
@@ -341,10 +412,12 @@ impl Locks {
             self.rangers.push(tx);
         }
         let ranges = &mut o.ranges[usize::from(mode == LockMode::Exclusive)];
+        self.held -= ranges.len();
         if let Some((f, t)) = ranges.range(..=&from).next_back()
             && *t >= from
         {
             if *t >= to {
+                self.held += ranges.len();
                 return;
             }
             from = f.clone();
@@ -355,13 +428,7 @@ impl Locks {
             to = to.max(t);
         }
         ranges.insert(from, to);
-    }
-
-    /// Lock a gap: nobody is ever in the way.
-    pub fn lock_gap(&mut self, tx: TxId, from: Cut, to: Cut, mode: LockMode) {
-        if !self.gone {
-            self.add_range(tx, from, to, mode);
-        }
+        self.held += ranges.len();
     }
 
     /// The first (`last`: the last) key in `from..to` that another transaction has written.
@@ -383,21 +450,39 @@ impl Locks {
         self.rows.get(key).is_some_and(|r| r.holders.iter().any(|h| h.0 != tx))
     }
 
-    /// Let go of one row that wasn't changed.
+    /// Let go of a row that was newly locked, unless it was changed since.
     pub fn unlock(&mut self, tx: TxId, key: &Bytes) {
+        if self.rows.get(key).is_some_and(|r| r.writer != Some(tx)) {
+            self.let_go(tx, key);
+        }
+    }
+
+    /// An insert was let in, and found that the row is there: nothing was written.
+    pub fn uninsert(&mut self, tx: TxId, key: &Bytes, new: bool) {
+        if let Some(r) = self.rows.get_mut(key)
+            && r.writer == Some(tx)
+        {
+            r.writer = None;
+            self.owners.entry(tx).or_default().changes -= 1;
+            if new {
+                self.let_go(tx, key);
+            }
+        }
+    }
+
+    fn let_go(&mut self, tx: TxId, key: &Bytes) {
         let Some(row) = self.rows.get_mut(key) else { return };
-        if row.writer == Some(tx) {
-            return;
-        }
-        row.holders.retain(|h| h.0 != tx);
-        let queue: Vec<u64> = row.queue.iter().copied().collect();
-        if row.holders.is_empty() && queue.is_empty() {
-            self.rows.remove(key);
-        }
+        let Some(i) = row.holders.iter().position(|h| h.0 == tx) else { return };
+        row.holders.remove(i);
+        self.held -= 1;
         if let Some(o) = self.owners.get_mut(&tx)
             && let Some(i) = o.rows.iter().rposition(|k| k == key)
         {
             o.rows.swap_remove(i);
+        }
+        let queue: Vec<u64> = row.queue.iter().copied().collect();
+        if row.holders.is_empty() && queue.is_empty() {
+            self.rows.remove(key);
         }
         self.look_again(queue);
     }
@@ -409,7 +494,7 @@ impl Locks {
             self.spilled.push(tx);
         }
         let Some(o) = self.owners.get_mut(&tx) else { return };
-        let rows = &mut self.rows;
+        let (rows, before) = (&mut self.rows, o.rows.len());
         o.rows.retain(|k| {
             let Some(r) = rows.get_mut(k) else { return false };
             if !keys.contains(k) || r.writer != Some(tx) || !r.queue.is_empty() {
@@ -422,6 +507,7 @@ impl Locks {
             }
             false
         });
+        self.held -= before - o.rows.len();
     }
 
     /// `tx` wrote `key`, as was found on disk: its lock, for others to wait for.
@@ -437,6 +523,7 @@ impl Locks {
         self.unwait(tx);
         self.spilled.retain(|t| *t != tx);
         let Some(o) = self.owners.remove(&tx) else { return };
+        self.held -= o.rows.len() + o.ranges.iter().map(BTreeMap::len).sum::<usize>();
         for k in &o.rows {
             if let Some(r) = self.rows.get_mut(k) {
                 r.holders.retain(|h| h.0 != tx);
@@ -485,6 +572,7 @@ impl Locks {
                     }
                 }
             }
+            Ask::Gap { .. } => {}
             Ask::Row { key, .. } | Ask::Insert { key } => {
                 if matches!(w.ask, Ask::Row { gap: Some(_), .. }) {
                     self.gap_waits -= 1;
@@ -514,27 +602,23 @@ impl Locks {
             let Some(w) = self.waits.get(&seq) else { continue };
             let (tx, ask) = (w.tx, w.ask.clone());
             let blocked = self.blocked(tx, &ask, seq);
-            let verdict = if blocked.is_free() {
-                Verdict::Granted { new: false }
-            } else {
+            if !blocked.is_free() {
                 self.register(seq, &blocked);
-                self.waits.get_mut(&seq).expect("it was just there").blocked = blocked;
-                if !self.break_circles(tx) {
-                    continue;
-                }
-                Verdict::Deadlock
-            };
+                continue;
+            }
             let w = self.unwait(tx).expect("it was just there");
-            let verdict = if let Verdict::Granted { .. } = verdict { Verdict::Granted { new: self.grant(tx, &ask) } } else { verdict };
+            let new = self.grant(tx, &ask);
             // Not heard any more: the lock is held until the transaction ends.
-            let _ = w.tell.send(verdict);
+            let _ = w.tell.send(Verdict::Granted { new });
         }
     }
 
     /// End every circle `tx` waits in. True: by `tx` giving up.
     fn break_circles(&mut self, tx: TxId) -> bool {
         while let Some(circle) = self.circle(tx) {
-            let weight = |t: &TxId| self.owners.get(t).map_or(0, |o| o.changes);
+            // InnoDB counts a page's row locks as one.
+            let locks = |o: &Owner| o.rows.len().div_ceil(200) + o.ranges[0].len() + o.ranges[1].len();
+            let weight = |t: &TxId| self.owners.get(t).map_or(0, |o| o.changes + locks(o) as u64);
             let victim = circle.iter().copied().min_by_key(|t| (weight(t), *t != tx)).unwrap_or(tx);
             if victim == tx {
                 return true;
@@ -552,8 +636,8 @@ impl Locks {
         let mut came: HashMap<TxId, TxId> = HashMap::new();
         let mut next = VecDeque::from([tx]);
         while let Some(t) = next.pop_front() {
-            let Some(w) = self.owners.get(&t).and_then(|o| o.waiting).and_then(|s| self.waits.get(&s)) else { continue };
-            for b in w.blocked.holders.iter().chain(&w.blocked.behind) {
+            let Some(seq) = self.owners.get(&t).and_then(|o| o.waiting) else { continue };
+            for b in &self.waits_for(seq) {
                 if *b == tx {
                     let mut out = vec![tx];
                     let mut at = t;
@@ -584,10 +668,11 @@ impl Locks {
         self.rangers.clear();
         self.blocked_on.clear();
         self.gap_waits = 0;
+        self.held = 0;
     }
 
     /// Without transactions it has to be.
     pub fn is_empty(&self) -> bool {
-        self.rows.is_empty() && self.tables.is_empty() && self.owners.is_empty() && self.waits.is_empty() && self.rangers.is_empty()
+        self.rows.is_empty() && self.tables.is_empty() && self.owners.is_empty() && self.waits.is_empty() && self.rangers.is_empty() && self.held == 0
     }
 }

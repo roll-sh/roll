@@ -602,3 +602,132 @@ B begin
 B read pk 20 x nowait
 B insert 40
 A commit
+
+# an insert into the own gap while another waits for it
+A begin
+A read pk 15 x
+B insert 15
+A insert 15
+A commit
+
+# a circle through a lock granted meanwhile
+H begin
+H read pk 20 x
+A begin
+B begin
+T begin
+T update pk 30
+A read pk 20 s
+B read pk 20 s
+T update pk 20
+H commit
+A update pk 30
+
+# read committed: a shared lock outlives an update that doesn't match
+A begin rc
+A read pk 20 s
+A update pk 20 if v=5
+B update pk 20
+A commit
+
+# read committed: a lock shows what was done under it
+A begin rc
+A read pk 10 x
+A insert 15
+B begin rc
+B read pk 10 x
+A commit
+B read pk ..
+
+# repeatable read: a lock shows what was done under it
+A begin
+A read pk 10 x
+A insert 15
+B begin
+B read pk 10 x
+A commit
+B read pk ..
+
+# an insert into the own stretch while another waits for a next-key lock there
+A begin
+A read pk 15..25 x
+B begin
+B read pk 15..25 x
+A insert 17
+A commit
+B commit
+
+# an insert before the own row while another waits for a next-key lock there
+A begin
+A read pk 20 x
+B begin
+B read pk 15..25 x
+A insert 17
+A commit
+
+# an insert into the own gap while another waits for a next-key lock behind a third
+A begin
+A read pk 15 x
+C begin
+C read pk 20 x
+B begin
+B read pk 15..25 x
+A insert 17
+C commit
+
+# two inserts of one key wait for a third one's gap
+A begin
+A read pk 15 x
+B begin
+B insert 15
+C begin
+C insert 15
+A commit
+B commit
+C commit
+
+# a duplicate, and then the row it was told of
+A begin
+A insert 15
+A commit
+B insert 15
+B read pk 15
+C read pk 15
+
+# an insert is skipped by who doesn't match it, and let go by who waited for it: read committed
+A begin
+A insert 15
+B begin rc
+B read pk .. x if v=5
+A commit
+C read pk .. x nowait
+B commit
+
+# a shared lock of its own under a stronger one of its own
+A begin rc
+A read pk 20 s
+A read pk 20 x if v=5
+B read pk 20 s nowait
+B read pk 20 x nowait
+A commit
+
+# backwards: an insert that isn't committed is waited for
+A begin
+A insert 25
+B begin
+B read pk 10..30 x desc
+A commit
+C insert 27
+B commit
+
+# deadlock by a table's worth of shared locks
+A begin
+B begin
+C begin
+A read pk .. s
+B read pk .. s
+C update pk 20
+A update pk 10
+B update pk 30
+A commit
+C commit

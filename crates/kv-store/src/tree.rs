@@ -12,9 +12,10 @@ use crate::cache::Cache;
 use crate::mem::Mem;
 use crate::merge::*;
 use crate::table::*;
+use crate::writes::{OwnDrop, dropped};
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
-use hashbrown::HashSet;
+use hashbrown::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -52,6 +53,9 @@ pub struct Tree {
     pub levels: Arc<Levels>,
     /// All of them, those of `levels` too.
     pub drops: Arc<Vec<Dropped>>,
+    /// Tables a job works on, by their ids: they are its alone. They may be gone from `levels` by
+    /// now, with a dropped table; what the job makes of them then still has its rows.
+    pub claimed: Arc<HashMap<u64, Arc<Table>>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -142,8 +146,9 @@ impl Levels {
         self.deep[level] = run.into();
     }
 
-    /// Forget dropped tables, and drops that have nothing left to hide from anyone.
-    pub fn tidy(&mut self, oldest: u64) {
+    /// Forget dropped tables, and drops that have nothing left to hide from anyone, here or in what
+    /// is being made of the `claimed`.
+    pub fn tidy(&mut self, oldest: u64, claimed: &HashMap<u64, Arc<Table>>) {
         let due: Vec<Dropped> = self.drops.iter().filter(|d| d.version <= oldest).cloned().collect();
         if due.is_empty() {
             return;
@@ -156,12 +161,11 @@ impl Levels {
         }
         self.level0.retain(|r| !r.is_empty());
         let mut drops = std::mem::take(&mut self.drops);
-        drops.retain(|d| d.version > oldest || self.tables().any(|t| t.is_cut_by(&d.from, &d.to, d.version)));
+        drops.retain(|d| d.version > oldest || self.tables().chain(claimed.values()).any(|t| t.is_cut_by(&d.from, &d.to, d.version)));
         self.drops = drops;
     }
 
-    /// What to merge next, if anything.
-    pub fn pick(&self, oldest: u64, table_bytes: usize) -> Option<Job> {
+    fn pick(&self, oldest: u64, table_bytes: usize) -> Option<Job> {
         let size = |r: &Run| r.iter().map(|t| t.meta.size).sum::<u64>();
         let under = |level: usize, from: &Bytes, to: &Bytes| -> Vec<Arc<Table>> {
             self.deep.get(level).map_or_else(Vec::new, |r| r.iter().filter(|t| t.overlaps(from, to)).cloned().collect())
@@ -212,6 +216,10 @@ pub struct Job {
 }
 
 impl Job {
+    pub fn tables(&self) -> impl Iterator<Item = &Arc<Table>> {
+        self.above.iter().flat_map(|r| r.iter()).chain(&self.under)
+    }
+
     /// Nothing to merge with: the table only moves.
     pub fn is_move(&self, drops: &[Dropped]) -> bool {
         self.under.is_empty() && self.above.len() == 1 && self.level > 0 && !drops.iter().any(|d| d.from < self.to && self.from < d.to)
@@ -219,6 +227,11 @@ impl Job {
 }
 
 impl Tree {
+    /// What to merge next, if anything, and if nobody else works on it.
+    pub fn pick(&self, oldest: u64, table_bytes: usize) -> Option<Job> {
+        self.levels.pick(oldest, table_bytes).filter(|j| !j.tables().any(|t| self.claimed.contains_key(&t.id)))
+    }
+
     /// Everything it holds from `from` to `to`, a head each.
     pub fn heads(&self, from: &Bytes, to: &Bytes, backward: bool, rows: usize, window: usize) -> Vec<Head> {
         let mut out = Vec::new();
@@ -365,8 +378,9 @@ pub struct Out<'a> {
     pub sparse: HashSet<String>,
     /// The sizes of the objects of large values the input uses.
     pub sizes: BTreeMap<String, u64>,
-    /// Entries don't say their version.
-    pub unversioned: bool,
+    /// A transaction's own changes: only the newest of each key, which doesn't say its version, and
+    /// without what these drops took.
+    pub own: Option<&'a [OwnDrop]>,
 }
 
 /// The sizes of the objects of large values `tables` use.
@@ -382,23 +396,25 @@ pub async fn write(heads: Vec<Head>, keep: Option<&Keep>, out: &Out<'_>) -> Resu
     let mut table = TableWriter::new(out.options.block_bytes);
     let mut large = LargeWriter { out, object: None, bytes: Vec::new() };
     // Every drop that is so old that nobody sees behind it has been carried out in what is written.
-    let dropped = keep.map_or(0, |k| k.drops.iter().map(|d| d.version).filter(|v| *v <= k.oldest()).max().unwrap_or(0));
+    let carried_out = keep.map_or(0, |k| k.drops.iter().map(|d| d.version).filter(|v| *v <= k.oldest()).max().unwrap_or(0));
     let mut blocks = 0;
     while merge.next_all(&mut key, &mut versions).await? {
         match keep {
             Some(k) => k.filter(&key, &mut versions),
-            // Only the newest: a transaction's own changes.
-            None => versions.truncate(1),
+            None => {
+                versions.truncate(1);
+                versions.retain(|v| !out.own.is_some_and(|drops| dropped(drops, &key, v.0 - OWN)));
+            }
         }
         if versions.is_empty() {
             continue;
         }
         if table.size() >= out.options.table_bytes {
             large.flush().await?;
-            tables.push(store(std::mem::replace(&mut table, TableWriter::new(out.options.block_bytes)), dropped, out).await?);
+            tables.push(store(std::mem::replace(&mut table, TableWriter::new(out.options.block_bytes)), carried_out, out).await?);
         }
         for (version, value) in versions.drain(..) {
-            let version = if out.unversioned { 0 } else { version };
+            let version = if out.own.is_some() { 0 } else { version };
             let value = match value {
                 Value::Put(b) if b.len() >= out.options.large_value => Value::Large(large.add(&b).await?),
                 Value::Large(l) if out.sparse.contains(&*l.object) => Value::Large(large.add(&read_large(out.cache, &l).await?).await?),
@@ -414,7 +430,7 @@ pub async fn write(heads: Vec<Head>, keep: Option<&Keep>, out: &Out<'_>) -> Resu
     }
     large.flush().await?;
     if !table.is_empty() {
-        tables.push(store(table, dropped, out).await?);
+        tables.push(store(table, carried_out, out).await?);
     }
     Ok(tables)
 }
