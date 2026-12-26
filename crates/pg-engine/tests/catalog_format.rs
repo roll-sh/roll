@@ -75,6 +75,19 @@ fn comments(s: &mut Session) -> Vec<Vec<String>> {
     ]
 }
 
+/// `Engine::downgrade_catalogs`: refused, with nothing written, while an index is in key format 5, which
+/// no older build reads; here put back in the format before first.
+fn downgraded(engine: &Engine) -> Vec<String> {
+    let before = engine.catalog_format_for_test("postgres").unwrap();
+    let e = engine.downgrade_catalogs().unwrap_err();
+    assert!(e.code == "55000" && e.message.contains("\"postgres\"") && e.message.contains("pg_dumpall"), "{e:?}");
+    assert_eq!(engine.catalog_format_for_test("postgres").unwrap(), before);
+    for db in ["postgres", "template1", "template0"] {
+        engine.downgrade_index_keys_for_test(db).unwrap();
+    }
+    engine.downgrade_catalogs().unwrap()
+}
+
 #[test]
 fn comments_upgrade_from_header_and_downgrade() {
     let dir = tempfile::tempdir().unwrap();
@@ -88,7 +101,7 @@ fn comments_upgrade_from_header_and_downgrade() {
     assert_eq!(expected[4], ["[Int8(0)]"]);
     let records = engine.catalog_records_for_test("postgres").unwrap();
     // Stored as format 1 had it: the comments in the header, none as records.
-    assert!(engine.downgrade_catalogs().unwrap().iter().any(|d| d == "postgres"));
+    assert!(downgraded(&engine).iter().any(|d| d == "postgres"));
     let downgraded = engine.catalog_records_for_test("postgres").unwrap();
     assert!(downgraded < records, "{downgraded} records after the downgrade, {records} before");
     engine.shutdown();
@@ -172,7 +185,7 @@ fn records_leave_defaults_out_and_downgrade_whole() {
     let (rec, compact) = table_record(&engine, "wide");
     assert!(!rec.contains("\"dropped\"") && !rec.contains("\"identity\""), "{rec}");
     assert!(rec.contains("\"collation\":\"C\""), "{rec}");
-    assert!(engine.downgrade_catalogs().unwrap().iter().any(|d| d == "postgres"));
+    assert!(downgraded(&engine).iter().any(|d| d == "postgres"));
     let (rec, whole) = table_record(&engine, "wide");
     assert!(rec.contains("\"dropped\":false") && rec.contains("\"islocal\":true"), "{rec}");
     assert!(whole > compact * 3 / 2, "{whole} bytes whole, {compact} compact");
@@ -184,7 +197,8 @@ fn records_leave_defaults_out_and_downgrade_whole() {
     assert_eq!((rows(&mut s, what), rows(&mut s, cons), comments(&mut s)), expected);
     let (rec, again) = table_record(&engine, "wide");
     assert!(!rec.contains("\"dropped\""), "{rec}");
-    assert_eq!(again, compact);
+    // (But for the sizes the indexes' rebuild wrote anew.)
+    assert!(again.abs_diff(compact) < 64, "{again} bytes again, {compact} before");
     engine.shutdown();
 }
 

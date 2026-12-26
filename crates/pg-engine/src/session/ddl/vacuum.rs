@@ -1701,7 +1701,10 @@ impl Ddl<'_, '_> {
                 if crate::ext::index_am::is_native(&self.cat, &b.index.method) {
                     continue;
                 }
-                let built = self.build_index_from(t, &b.index, given.as_ref())?;
+                // (An INVALID one that is ready may be over duplicates: a rewrite checks none, reindex_index's
+                // skip_constraint_checks. A valid one's rows were checked as they came.)
+                let ix = crate::catalog::Index { unique: b.index.unique && b.index.valid, ..(*b.index).clone() };
+                let built = self.build_index_from(t, &ix, given.as_ref())?;
                 match (&mut measured, built) {
                     (Some(m), Some(ix)) => m.indexes.extend(ix.indexes),
                     _ => measured = None,

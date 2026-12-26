@@ -156,6 +156,11 @@ pub trait Cluster: Send + Sync {
     fn bootstrap_superuser(&self) -> String {
         "postgres".into()
     }
+    /// What that role is called by now: the server's own workers log in as it. (Another role may
+    /// have the name from before.)
+    fn superuser_name(&self) -> String {
+        self.bootstrap_superuser()
+    }
     /// The logical replication apply workers (None: subscriptions never run).
     fn logical_workers(&self) -> Option<Arc<crate::repl::apply::Workers>> {
         None

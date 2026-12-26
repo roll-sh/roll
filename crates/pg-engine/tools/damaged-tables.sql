@@ -9,6 +9,9 @@
 --   partition  a partition without an index its parent has.
 --   invalid    an index no query reads: an upgrade of the index keys or a CREATE INDEX CONCURRENTLY could
 --              not finish it. REINDEX says why, and makes it valid once that is mended.
+--   old order  a table partitioned by an enum or another type whose order index key format 5 put right:
+--              its rows are where the order before put them. Every partition is read. Its rows can be
+--              loaded only through it: pg_dump --load-via-partition-root (18's does so by itself).
 --   values     a column holds values that aren't of its type: it was moved to the end, and the columns
 --              after it one to the left. (A column of any text type takes any value, so it is its
 --              neighbours that show it.)
@@ -51,7 +54,10 @@ SELECT 'invalid', indrelid::regclass, NULL, 'index ' || indexrelid::regclass || 
          WHEN indisunique THEN ', unique: it has no entries to find duplicates by'
          ELSE '' END
 FROM pg_index JOIN pg_class ON oid = indexrelid
-WHERE NOT indisvalid AND relkind = 'i' AND oid >= 16384;
+WHERE NOT indisvalid AND relkind = 'i' AND oid >= 16384
+UNION ALL
+SELECT 'old order', partrelid::regclass, NULL, 'left in the order builds before gave its key'
+FROM pg_partitioned_table WHERE array_length(partclass::oid[], 1) > partnatts;
 
 DO $$
 DECLARE c record; n bigint;
