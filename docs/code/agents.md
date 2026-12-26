@@ -288,16 +288,20 @@ among them gives its waiters an `internal` error at once (not the timeout), and 
 keeps the records that parse. The daemon reconnects with jittered backoff (1 s doubling to 30 s).
 **Features.** A command field a daemon doesn't know is dropped without a word (serde skips it), so a
 field whose loss changes what a run can do is named in `hello`'s `features` (agent-proto `feature`:
-`bot.more_mcp`, `bot.runtime_mode`, `bot.lower`, `thread.agent_ceiling`), and the relay sends it
+`bot.more_mcp`, `bot.runtime_mode`, `bot.lower`, `thread.agent_ceiling`, `bot.no_project_config`), and the relay sends it
 only to a daemon that named it. `bot.lower` names a command and the turn a thread is (`bot.start`'s
 `turn`, `thread.create`'s and `thread.fork`'s `bot_turn`): the daemon lowers a roll bot's turn's
 threads itself, running ones before their next tool call, so roll gives a bot's turn `full_access`
 only on a daemon that names it (docs/code/bots.md, "Its own sandbox"). `isolated` is no field: a
 daemon names it only when agents run as their own user ("Two users"), and a bot's turn gets
-`full_access` only on a daemon that named it too. A new
+`full_access` only on a daemon that named it too. `bot.no_project_config` says the daemon keeps the
+checkout's own config out of the threads a bot starts (`thread.create`'s `guide`) and their forks:
+those, and words into them, go only to a daemon whose hello on that link names it
+(docs/code/bots.md §7.1). A new
 such field adds its name there, in `feature::ALL`, and a check before the relay sends it (a bot's
 turn: docs/code/bots.md §5.14, "An older home", which moves the bot's own sandbox to the current
-image and tells a person's machine what to run). `version` is the crate's and says nothing.
+image and tells a person's machine what to run). `version` is the release's
+(`agent_proto::VERSION`) and decides nothing.
 Before a fleet sleep the relay requests a reconnect (1012) so a checkpoint can capture the daemon
 between connections. In the sandbox image the daemon also samples wall time every 200 ms. After
 a gap of at least 3 s it redials immediately, even if the old socket still looks open and the
@@ -924,7 +928,12 @@ server (`docs/orchestration-v2/orchestrator-mcp-server.md` there), ported in
 - Installing: `curl -fsSL https://roll.sh/install.sh | sh` (`apps/dashboard/public/install.sh`)
   installs the `roll` CLI from the GitHub releases of roll-sh/roll into `~/.local/bin`, checking
   its SHA-256. Releases are built by `.github/workflows/release-cli.yml` on a `cli-v*` tag (Linux
-  and macOS, x86_64 and aarch64).
+  and macOS, x86_64 and aarch64), and say the tag's version (`agent_proto::VERSION`): in
+  `roll --version` and on the machine's page. Any other build says the workspace's.
+- **Updating** a computer is the same line again. A running agent keeps the roll it started with
+  until it restarts, so what's running isn't stopped: `roll agent service install` restarts one in
+  the background, and one in a terminal is stopped and started again. install.sh says so. A
+  sandbox isn't updated this way: its image is built from main (`agent-image.yml`).
 - **Connect your computer** (the Add a machine dialog) is one command to paste:
   `curl -fsSL https://roll.sh/install.sh | sh -s -- rli_… [--api …]` (Windows:
   `$env:ROLL_AGENT_CODE="rli_…"; irm https://roll.sh/install.ps1 | iex`, which runs the same in WSL,

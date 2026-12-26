@@ -22,13 +22,13 @@ name: release-images
 # `--predicate-type https://spdx.dev/Document` added. buildx's own SBOM and provenance would be
 # unsigned entries in the index beside them, so both are off.
 #
-# release-cli.yml calls it as its last job, once the release (tarballs, SHA256SUMS, provenance)
+# release-cli.yml calls it once the CLI's release (tarballs, SHA256SUMS, provenance)
 # exists, rather than a workflow of its own on the same `cli-v*` tag: that one would start with
 # release-cli and have to poll the release for up to its builds' 150 minutes, and a `workflow_run`
 # on release-cli runs the default branch's copy of this file rather than the tag's, after pull
-# request runs too. Called, it only reads the release, so release-cli stays its one writer (one
-# SHA256SUMS; its header says why). A dispatch re-publishes an existing release's images without
-# rebuilding it, from the tag itself as release-cli's re-publish is:
+# request runs too. Called, it only reads the release, so release-cli stays its one
+# writer. A dispatch re-publishes an existing release's images without
+# rebuilding it, from the tag itself:
 # `gh workflow run release-images.yml --ref cli-vX.Y.Z -f tag=cli-vX.Y.Z`.
 #
 # A package's first push makes it private: make each one public once in its package settings.
@@ -101,7 +101,7 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           [[ $TAG =~ ^cli-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::$TAG isn't cli-v<version>"; exit 1; }
-          release=$(gh release view "$TAG" --repo "$REPO" --json tagName,isDraft,isLatest) || { echo "::error::$TAG has no release"; exit 1; }
+          release=$(gh release view "$TAG" --repo "$REPO" --json tagName,isDraft) || { echo "::error::$TAG has no release"; exit 1; }
           [[ $(jq -r .tagName <<<"$release") == "$TAG" && $(jq -r .isDraft <<<"$release") == false ]] || { echo "::error::$TAG's release isn't published"; exit 1; }
           ref=$(gh api "repos/$REPO/git/ref/tags/$TAG" --jq '"\(.object.type) \(.object.sha)"')
           type=${ref% *} want=${ref#* }
@@ -111,7 +111,9 @@ jobs:
           head=$(git rev-parse HEAD)
           tagged=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
           [[ $head == "$want" && $tagged == "$want" ]] || { echo "::error::checked out $head (local tag $tagged), but GitHub's $TAG is $want"; exit 1; }
-          echo "latest=$(jq -r .isLatest <<<"$release")" >> "$GITHUB_OUTPUT"
+          # `gh release view` can't say which release is Latest; GitHub's API can.
+          latest=$(gh api "repos/$REPO/releases/latest" --jq .tag_name) || { echo "::error::couldn't ask GitHub which release is Latest"; exit 1; }
+          echo "latest=$([[ $latest == "$TAG" ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
       - name: Names, tags and labels
         id: meta
         env:

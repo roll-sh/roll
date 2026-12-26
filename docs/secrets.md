@@ -359,8 +359,8 @@ tarballs, and checks the x86_64 build on every pull request that touches `crates
   (`scoop install https://github.com/roll-sh/roll/releases/download/cli-v<version>/roll.json`) and
   winget's manifests (`roll-winget.zip`, `RollSh.Roll`, from the templates in `deploy/cli`).
 - **rolld** has no Windows build (it and its stores call Unix APIs directly): run it in WSL or on a
-  Linux server. Its Linux and Apple silicon macOS tarballs are in the same release (no Intel
-  macOS one: build it from a clone there), and `install.sh --with-rolld` installs one.
+  Linux server. Its Linux and Apple silicon macOS tarballs are in the same release, added some
+  time after the CLI (no Intel macOS one: build it from a clone there), and `install.sh --with-rolld` installs one.
 - **What works as on Linux**: `roll login` (the logins in `%APPDATA%\roll\logins.json`, which
   only you and the Administrators may open), `roll run` with masking and `--watch`, `roll secrets
   scan` and `render`, every other `roll secrets` command, and `roll secrets agent`, which can be a
@@ -713,7 +713,7 @@ gh attestation verify oci://ghcr.io/roll-sh/roll:<version> --repo roll-sh/roll \
 ```
 
 The CLI's and rolld's tarballs and zips have theirs as release assets (`<asset>.spdx.json`, in
-`SHA256SUMS`), attested for the asset in the same way
+`SHA256SUMS` and `SHA256SUMS.rolld`), attested for the asset in the same way
 ([getting started, step 0](secrets/getting-started.md#0-no-server-yet)). The
 charts and `deploy/` manifests name their own version's images; the `roll` image runs as non-root
 (65532) on a read-only root filesystem, as any user a pod names.
@@ -11344,7 +11344,10 @@ hasn't confirmed it's them lately gets 403 `step_up_required` from any route bel
 backs up, bypasses, purges or deletes where an environment asks for it ("Step-up"), and a person
 whose reveal waits on an approval gets 403 `reveal_approval_required` from any route below that
 reveals there, and 403 `lasting_approval_required` (with `lasting`, the registration to ask for)
-from one that registers lasting access there ("Approved reveals"). Paths below are under
+from one that registers lasting access there ("Approved reveals"). A guardrail of roll's policy
+(docs/permissions.md, "Guardrails") about something a call takes in gets 403 `policy_never`, with
+the entry as `guardrail`, from any route below, and a list that goes on without something says so in
+`Roll-Policy-Left-Out`. Paths below are under
 `/v1/secrets/projects/{project}`. `{env}` is an environment slug, `{key}` a secret key, and the folder
 is the `path` query parameter (default `/`). `{project}` is a workspace project id; a project that
 isn't in the workspace is 404.

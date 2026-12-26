@@ -11,8 +11,8 @@
 //!   choices defaulted on the server, its access at most the making bot's within the person's;
 //!   a lead's bot reports to it), change the same fields and whom one reports to
 //!   ([`OTHERS_FIELDS`]), pause and resume ([`CREATES_PER_TURN`] made at most per ask);
-//! - deleting one, raising its access, or making it a lead: a request to the person
-//!   ([`approval`]), done on their yes through the same route a person uses.
+//! - deleting one, raising its access, or making it a lead: a request to the person, in their
+//!   chat ([`approval`]), done on their yes through the same route a person uses.
 //!
 //! Every change is a receipt on the turn (`Turn.actions`, `bot_actions`), and the person or the
 //! owner's admins undo one exactly (`POST …/actions/{id}/undo`). Nothing here reaches owner
@@ -69,6 +69,13 @@ pub(crate) struct Acting {
     pub bot: BotRow,
     pub turn: TurnRow,
     pub root: String,
+}
+
+impl Acting {
+    /// Its turn is in a chat, which only its person reads.
+    pub(crate) fn in_chat(&self, code: &Code) -> Result<bool> {
+        Ok(code.db.sql().query_row("SELECT subject_kind = 'chat' FROM bot_sessions WHERE id = ?", [self.turn.session.as_str()], |r| r.get(0))?)
+    }
 }
 
 /// What a change is.
@@ -180,18 +187,43 @@ pub(crate) fn check_create_input(a: &Acting, b: &Value) -> Result<()> {
 
 // ── approvals ──
 
-/// A change that needs the person's yes (delete, more access, a lead): a request in the acting
-/// turn's session, for its person, done on their yes through the same route a person uses. 202
-/// with the request.
-pub(crate) fn approval(code: &Code, a: &Acting, target: &BotRow, action: &str, title: String, body: Value) -> Result<(axum::http::StatusCode, Json<Value>)> {
-    let payload = json!({
+/// A change that needs the person's yes (delete, more access, a lead): a request in the person's
+/// chat with the bot, done on their yes through the same route a person uses. 202 with the request.
+/// `says`: what the title leaves out of what the yes does (a routine's words, repositories' names).
+/// So it's never in a session on a change or an issue, which everyone who reads its repo reads: a
+/// turn there asks in the chat (`data.by_roll`: none of the chat's turns asked, none carries on).
+pub(crate) fn approval(code: &Code, a: &Acting, target: &BotRow, action: &str, title: String, says: Option<String>, body: Value) -> Result<(axum::http::StatusCode, Json<Value>)> {
+    let text = says.into_iter().chain([format!("@{} asks for this in your chat with it. Nothing changes unless you approve.", a.bot.handle)]).collect::<Vec<_>>().join("\n\n");
+    let mut payload = payload(&a.bot, target, action, &title, &text, &body);
+    let key = format!("{}{action}:{}:{}", asked_by(&a.turn.id), target.id, super::exchanges::hash_of(&body.to_string()));
+    let person = a.turn.principal.as_str();
+    if a.in_chat(code)? {
+        return super::requests::approval(code, &a.turn.session, &a.turn.id, person, &payload, None, &key);
+    }
+    payload["data"]["by_roll"] = json!(true);
+    let repo = super::sessions::chat_repo(code, &a.bot, person).ok().flatten().map(|r| r.id);
+    let made = new_id("bss");
+    code.in_write(|c, p| {
+        let (session, turn) = super::sessions::card_place(c, &a.bot.id, person, repo.as_deref(), &made)?;
+        super::requests::open(c, p, &session, turn.as_deref(), "approval", Some(person), &payload, None, None, &key)
+    })?;
+    super::requests::asked(code, &key)
+}
+
+/// What the key of every card about bots and routines a turn asked for starts with, wherever the
+/// card is.
+pub(crate) fn asked_by(turn: &str) -> String {
+    format!("manage:{turn}:")
+}
+
+/// The payload of a card whose yes changes `target` through its route ([`approved`]): `by` asks.
+pub(crate) fn payload(by: &BotRow, target: &BotRow, action: &str, title: &str, text: &str, body: &Value) -> Value {
+    json!({
         "title": title,
-        "body": format!("@{} asks for this in your chat with it. Nothing changes unless you approve.", a.bot.handle),
+        "body": text,
         "options": [{ "id": "approve", "label": "Approve" }, { "id": "decline", "label": "Decline" }],
-        "data": { "for": "manage", "action": action, "bot": target.id, "body": body, "by": a.bot.id, "handles": { "bot": target.handle, "by": a.bot.handle } },
-    });
-    let key = format!("manage:{}:{action}:{}:{}", a.turn.id, target.id, super::exchanges::hash_of(&body.to_string()));
-    super::requests::approval(code, &a.turn.session, &a.turn.id, &a.turn.principal, &payload, None, &key)
+        "data": { "for": "manage", "action": action, "bot": target.id, "body": body, "by": by.id, "handles": { "bot": target.handle, "by": by.handle } },
+    })
 }
 
 /// After a person approved a request of [`approval`]'s: the change, through its route, as them. A
@@ -227,6 +259,8 @@ pub(crate) fn manage_json(code: &Code, data: &Value) -> Value {
         "by": handle(data["by"].as_str().unwrap_or_default(), &data["handles"]["by"]),
         // Leading or no longer: the one thing of the body a reader needs.
         "lead": (data["action"] == "can_lead").then(|| data["body"]["can_lead"] == true),
+        // Why the change a yes asked for wasn't made.
+        "error": data["change"]["error"],
     })
 }
 

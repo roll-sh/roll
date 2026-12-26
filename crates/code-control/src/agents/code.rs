@@ -262,6 +262,22 @@ fn members_machines(code: &Code, machine_owner: &str, machine: &str, r: &RepoRow
     ))
 }
 
+/// The roll code repo of a machine's project, as its daemon said.
+fn project_repo(code: &Code, m: &MachineRow, project: &agent_proto::ProjectId) -> Result<Option<RepoRef>> {
+    Ok(match store::mirrored(code.db.sql(), &m.id, EntityKind::Project, project.as_str())? {
+        Some(agent_proto::Entity::Project(agent_proto::Project { repo, .. })) => repo,
+        _ => None,
+    })
+}
+
+/// The `guide` of a thread a bot starts on a machine's project (`thread.create`): its repo's own
+/// instructions, for a repo the bot could clone there ([`granted_repo`]); else empty.
+pub(super) async fn guide_for(code: &Code, caller: &Caller, m: &MachineRow, project: &agent_proto::ProjectId) -> Result<String> {
+    let Some(asked) = project_repo(code, m, project)? else { return Ok(String::new()) };
+    let Ok(granted) = granted_repo(code, caller, m, &asked, false) else { return Ok(String::new()) };
+    crate::bots::prompt::repo_guide(code, &granted.repo).await
+}
+
 /// A grant for `g`'s repo; with `push`, it may push that one branch (`refs/heads/<push>`).
 pub(super) fn mint(code: &Code, m: &MachineRow, g: &Granted, asked: &RepoRef, push: Option<&str>, bot_id: Option<&str>) -> Result<CodeGrant> {
     let r = &g.repo;
@@ -297,12 +313,7 @@ pub(crate) fn check_project_home(code: &Code, caller: &Caller, m: &MachineRow, r
 /// pulls at once); a publish's pushes the thread's own branch (`refs/heads/<worktree branch>`)
 /// and nothing else: never the default branch, another branch or a tag (`git.rs` checks each ref).
 pub(crate) async fn grant_for(code: &Code, caller: &Caller, m: &MachineRow, command: &Command) -> Result<Option<(CodeGrant, RepoRow)>> {
-    let project_repo = |project: &agent_proto::ProjectId| -> Result<Option<RepoRef>> {
-        Ok(match store::mirrored(code.db.sql(), &m.id, EntityKind::Project, project.as_str())? {
-            Some(agent_proto::Entity::Project(agent_proto::Project { repo, .. })) => repo,
-            _ => None,
-        })
-    };
+    let project_repo = |project: &agent_proto::ProjectId| project_repo(code, m, project);
     let (asked, branch) = match command {
         Command::ProjectAdd { clone: Some(repo), .. } => (repo.clone(), None),
         Command::ThreadCreate { project, worktree: true, .. }

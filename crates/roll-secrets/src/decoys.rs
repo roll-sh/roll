@@ -133,6 +133,7 @@ impl Secrets {
         }
         let path = names::path(n.path.as_deref().unwrap_or("/"))?;
         names::key(&n.key)?;
+        caller.kept(Action::Write, &Scope::at(project, env, &path).key(&n.key))?;
         match (n.kind.as_str(), &n.resource) {
             ("rlt", None) | ("postgres", Some(_)) => {}
             ("rlt", Some(_)) => return Err(Error::BadRequest("an rlt decoy has no resource".into())),

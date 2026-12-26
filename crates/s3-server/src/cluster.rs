@@ -610,6 +610,23 @@ impl StorageNode {
         serde_json::from_value(v.get("others").cloned().ok_or("storage's owner answered no `others`")?).map_err(|e| e.to_string())
     }
 
+    /// The default account's id, on any node: from the store here, or read off the owner's
+    /// `GET /v1/storage` as a client would, waiting out a move of the metadata as it does (an owner
+    /// of any version answers it). It never changes.
+    pub async fn default_account(self: &Arc<Self>) -> Result<String, String> {
+        if let Some(store) = self.store() {
+            return Ok(store.default_account_id());
+        }
+        let req = Request::get("/v1/storage").body(Body::empty()).map_err(|e| e.to_string())?;
+        let resp = self.clone().front(Surface::Control, req).await;
+        if resp.status() != StatusCode::OK {
+            return Err(format!("storage's owner answered {}", resp.status()));
+        }
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.map_err(|e| e.to_string())?;
+        let info: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+        info["default_account_id"].as_str().map(str::to_string).ok_or_else(|| "storage's owner answered no `default_account_id`".into())
+    }
+
     /// Ask the metadata's owner a [`PUBLIC_PATH`] question about bucket `name`: who reads it, or
     /// with a policy (the body), whether that policy would let others read it.
     async fn ask_owner(self: &Arc<Self>, name: &str, policy: Option<&str>) -> Result<serde_json::Value, String> {

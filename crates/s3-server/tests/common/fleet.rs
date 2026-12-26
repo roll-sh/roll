@@ -183,11 +183,14 @@ impl Fleet {
             let (scfg, deliver, me) = (scfg.clone(), deliver.clone(), me.clone());
             Box::pin(async move {
                 store.ensure_key(ACCESS, SECRET, "admin").await?;
+                // `s3-control`'s `GET /v1/storage`, as far as a node asks it.
+                let info = serde_json::json!({ "default_account_id": store.default_account_id() });
+                let control = axum::Router::new().route("/v1/storage", axum::routing::get(move || async move { axum::Json(info) }));
                 let server = Server::new(store, scfg);
                 if let Some(d) = deliver {
                     d(&me, server.clone());
                 }
-                Ok(Services { s3: s3_server::router(server).layer(axum::middleware::from_fn(mcp_mark)), api: None, control: None })
+                Ok(Services { s3: s3_server::router(server).layer(axum::middleware::from_fn(mcp_mark)), api: None, control: Some(control) })
             })
         });
         let storage = StorageNode::start(cluster.clone(), self.backend.clone(), ncfg, open).await.unwrap();

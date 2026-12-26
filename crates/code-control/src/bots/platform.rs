@@ -705,9 +705,13 @@ impl Code {
         let crossing = crossing_of(self, summary);
         let summary = crossing.as_ref().map_or(summary, |(_, rest)| rest.as_str());
         let mut body = vec![summary.to_string()];
-        if let Some(why) = approval["flow"].as_str() {
-            body.push(format!("roll's flow guard asks because {why}."));
+        // The call as it's made: the summary has its route, which names no branch, topic or group in it.
+        if let (Some(method), Some(path)) = (approval["method"].as_str(), approval["path"].as_str()) {
+            body.push(format!("It calls: `{method} {path}`"));
         }
+        // Why a guard asks, and what else its yes lets through (`roll_access::because`).
+        let because = approval["because"].as_str();
+        body.extend(because.map(str::to_string));
         // What it's bound to, as the approvals page shows it: the request's body with its secrets
         // redacted by roll-access, the bot's own words (data, in a fence no line closes).
         if let Some(args) = approval.get("args").filter(|a| !a.is_null() && *a != &json!({})) {
@@ -719,12 +723,17 @@ impl Code {
             }
             body.push(format!("What it sends:\n\n{fence}json\n{text}\n{fence}"));
         }
-        body.push("Approve: it runs once, as you. Decline: nothing changes.".to_string());
+        let yes = match (approval["asked_because"]["kind"].as_str(), because) {
+            (Some("access_request"), _) => "it may do this for as long as it says",
+            (_, Some(_)) => "it runs, as you",
+            _ => "it runs once, as you",
+        };
+        body.push(format!("Approve: {yes}. Decline: nothing changes."));
         let mut payload = json!({
             "title": format!("@{} asks to: {}", bot.handle, super::turn::first_line(summary, 150)),
             "body": body.join("\n\n"),
             "options": [{ "id": "approve", "label": "Approve", "primary": true }, { "id": "decline", "label": "Decline" }],
-            "data": { "for": "platform", "approval": id, "tool": approval["tool"], "product": approval["product"], "action": approval["action"], "resource": approval["resource"], "outside": outside },
+            "data": { "for": "platform", "approval": id, "tool": approval["tool"], "product": approval["product"], "action": approval["action"], "resource": approval["resource"], "outside": outside, "partial": approval["partial"] != false },
         });
         // What it makes or changes, by name (roll-access's `turns::named`: never a value): "Create
         // Redis cache in project Shop · production".

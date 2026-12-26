@@ -939,6 +939,11 @@ first, so they can't hide what runs, and anything that makes or changes credenti
   is about the environment and folder copied from, so remembering it allows exactly that. A query
   parameter the gate decides from (`?path=`, `?from=`) must appear once: a repeated one is
   `400 repeated_parameter`, since the product could read another copy of it.
+- A body the gate decides from has to be JSON it can read: one that isn't is `400 bad_request`,
+  never decided as an empty one. One with a list where the route reads an object, or another shape
+  than it reads there, is refused the same way. Each refusal is one row in the audit log, and
+  nobody is asked. This holds for an admin a guardrail applies to, and the dry run
+  (`/v1/access/check`) says so too.
 - A search cluster created with a `parent` (`POST /v1/search/clusters`) is a branch of that
   cluster, a copy of its indices: it also needs `write` on the parent, as
   `POST /v1/search/clusters/{id}/branches` does there, so a token whose rules name one project
@@ -999,7 +1004,16 @@ and **environment** where the product says (a secrets environment, an app enviro
 - `"*"` matches every resource of the product.
 - `{project}` matches resources in that workspace project at the time of the request. Moving a
   resource out of the project takes it out of the token's reach at once.
-- `{id}` matches one resource.
+- `{id}` matches one resource. A roll code repo is one resource however it's spelled: in any
+  case, and with `.git` or without (roll code finds `ACME/Site.git` as `acme/site`), whether the
+  request, the rule or a project's canvas spells it so. An owner (product `agents`) and a package
+  are one in any case too. Every other product's ids are compared as they are. A refusal, an
+  approval and an audit row name the repo as the request did: naming it as roll code has it would
+  tell a caller who can't see a private repo that it's there. A name a repo was moved away from
+  isn't one of its spellings, and a token does nothing under one: roll code's routes answer 301 to
+  a caller who can read the repo where it is now (to roll code, an operator's token can read
+  every repo) and 404 to anyone else, and git refuses it (403,
+  without saying the new name). So the rules on the name it has now always decide.
 - `environments` narrows a rule to resources whose environment the product knows and is in the
   list. A resource without a known environment never matches such a rule. Secrets and apps carry
   the environment in their paths (`…/environments/{env}/…`); previews' resources are in `preview`.
@@ -1013,7 +1027,11 @@ and **environment** where the product says (a secrets environment, an app enviro
   its id, a Postgres endpoint under its project, a Redis replica under its database, and a code
   change, thread or work item under its repo (`owner/name`). tasks' queues, topics, schedules and
   functions are `queue:<name>`, `topic:<name>`, `schedule:<id>` and `function:<id>`, so a rule for
-  a queue never matches a topic of the same name. An upstream MCP server (product `mcp`) named by
+  a queue never matches a topic of the same name. Publishing (a message, a batch, a raw publish, a
+  schedule) needs `write` on tasks as a whole, since a message can go to any address, and asks about
+  the topic and the queue it names too, so a guardrail on one holds there: a batch naming it is
+  refused whole. Pointing an existing schedule at a topic or a queue asks about that one too, so a
+  token for the schedule alone needs a rule for it. Names count as they're written, `Orders` isn't `orders`. An upstream MCP server (product `mcp`) named by
   its name is checked under its id (`mcpu_…`): removed and registered again under the same name,
   it's a new resource that no old rule reaches. One registered in a workspace project is in the
   project it's at home in (never one whose canvas it was only dropped on), so a rule on that
@@ -1097,6 +1115,11 @@ bucket in another account:
 - A bucket in a named account is `<account>/<bucket>`, so a rule
   `{product: "storage", resources: [{id: "acme/logs"}]}` reaches `logs` in account `acme` only.
   A plain bucket name (`{id: "logs"}`) means the default account's bucket.
+- The default account named by its id is the same as no account named: its bucket is `logs` to the
+  rules, in lists and in the audit log. A rule that says `<its id>/logs` is about that bucket too.
+  Only storage knows that id, so a server asks for it as it starts. Until it has it, a token's
+  requests to storage, and those that hand a bucket to a service, wait as long as storage itself
+  waits for a new owner, then they are a `503`.
 - A named account's bucket list is filtered to the `<account>/<bucket>` ids a token has there.
 - Anything else in a named account (keys, roles, IAM) is about storage as a whole: only a rule for
   every storage resource covers it. Its audit row names the account.
@@ -1654,6 +1677,26 @@ was to audit every grant.
   with it. Decided 2026-12-01 and kept 2026-12-02 (safest): admins are bound too, because an admin's
   session or token is the account an attacker most wants, and the operator's own token stays the
   break-glass. `exempt_admins: true` lets admins pass too, one field, if a deployment wants it.
+- **roll secrets asks for what only it can tell** (`roll_auth::Guarded`, which the gate puts on
+  the request; `roll-secrets/src/never.rs`), so an entry on an environment, a folder or a key also
+  holds a request that takes it in without naming it.
+  - **Refused:** what opens, changes or deletes it, also when it's only part of what was asked: a
+    project's backup, its restore or its delete; an environment's delete, or a delete of a folder
+    above; purging a key's history; what a promote, a move, an import or a rollback takes from
+    elsewhere, also when it only shows through there; an environment made on a base that shows it;
+    setting a value that references it; a sync, a share, a key's hosts or a gateway that would hand
+    it on later. The refusal is the gate's (`policy_never`, with `guardrail`) and says which part
+    to ask for instead. So is renaming an environment out of an entry that names it (or when roll
+    can't read what its entries call it: try again), a question about the place itself (comparing
+    with it, its audit rows), and a list that can't leave a part out (share links, required keys).
+  - **Left out, and said:** a list over the project (a search, the grid, the audit log) goes on
+    without it, and the answer's `Roll-Policy-Left-Out` header names the entries that took
+    something out (`never[0] never read secrets in production`): the `roll` CLI prints it, roll's
+    MCP server adds it to a tool's text. A folder's values go on without what they take from there,
+    each named in `problems` with the entry. A promote of a whole folder goes on without what
+    only shows through there, and says so in the header. An admin's lists aren't shortened.
+  - **Never refused by roll secrets:** pausing or ending something (a sync, a request for a value,
+    a lease, a placeholder). What was made before the entry goes on until it's ended.
 - **Changing them.** The policy is the operator's (no grant changes it). An admin signed in, or
   whoever holds their session, may add guardrails but never take one away or change one, nor set
   `exempt_admins`: that's a 403 for anyone but the operator's own token. A compromised admin
@@ -2174,6 +2217,12 @@ Approvals can also go to a Slack or Discord channel, through roll code's chat op
   `roll mcp notify --install … --channel … --approver …`, or the approvals page). Each new approval is posted there as a card:
   who asks to do what, what would run (route, tool, arguments redacted), and the link. When it's
   decided, anywhere, the card is edited to say who decided what, and loses its buttons.
+- **Approve is on a card only when the card shows all that decides it**: who asks, to do what, to
+  which thing, where, what the request sends, and for a guard's ask why it asks and what a yes lets
+  through after it. A title that's too long is shortened (its start and its end stay) and said whole
+  below it. What the card can't show, or doesn't (a value kept as its length, a query string,
+  more than fits), leaves only Deny and the approvals page's link. Whatever the card showed when it was
+  posted, a press for such a request is refused with the link (`roll_access::partial`).
 - A press arrives like every chat action (verified, recorded once by its id, handled by a worker;
   `code-control/src/chatops/access.rs`). roll-access decides it only when it came from the install
   approvals go to and from one of the approvers: not whoever else can see the channel (a Slack
@@ -2304,6 +2353,13 @@ type AuditEvent = {
   matches none, or several, says so and shows nothing rather than every row). `roll access audit
   --since`/`--before` take RFC 3339 or a date (UTC), and `access_audit_log` takes `since` and
   `before`.
+
+- **A batch of messages** (`POST /v1/tasks/batch`) is one row, however many topics and queues it
+  names: `args.names` has the first 50 of them, each once, and `args.more` how many more there were.
+  One that's refused has the topic or queue that refused it as its `resource`. `?resource=` finds a
+  message published on its own by its topic, never a batch that ran. This is a token's row: an
+  admin's own request that went through says only that it published, a message or a batch, without
+  the names, so a what-if can't tell which topics it was about.
 
 - **A person's requests** (`source: "session"`): "who changed this?" has an answer for people as
   it has for tokens. Every request a signed-in person makes with a method other than GET, HEAD or

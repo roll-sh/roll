@@ -3129,6 +3129,8 @@ async fn outcome(called: &Called<'_>, narrowing: Option<&[&str]>, resp: Response
     // A page of a list says where the next one starts in a header: the gate drops the rows a
     // token can't read after the page is cut, so the rows left don't say whether more follow.
     let next_after = resp.headers().get("x-roll-next-after").and_then(|v| v.to_str().ok()).filter(|v| v.len() <= 256).map(str::to_string);
+    // roll's policy took part of it out: said, so a short list isn't taken for all there is.
+    let left_out = resp.headers().get("roll-policy-left-out").and_then(|v| v.to_str().ok()).map(str::to_string);
     let bytes = axum::body::to_bytes(resp.into_body(), MAX_ANSWER).await.unwrap_or_default();
     let json: Option<Value> = if ct.starts_with("application/json") || ct.is_empty() { serde_json::from_slice(&bytes).ok() } else { None };
     if !status.is_success() {
@@ -3188,6 +3190,10 @@ async fn outcome(called: &Called<'_>, narrowing: Option<&[&str]>, resp: Response
             (format!("{text}\n\nMore follow (even if this page is short or empty): call {tool} again with \"after\": \"{next}\"."), structured)
         }
         _ => (text, structured),
+    };
+    let text = match left_out {
+        Some(what) => format!("{text}\n\nSome of it is left out by roll's policy ({what})."),
+        None => text,
     };
     // An access request approved: say what changed, for a client that won't hear list_changed.
     let text = if structured["method"] == "GRANT" && structured["state"] == "approved" {

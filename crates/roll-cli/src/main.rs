@@ -56,7 +56,7 @@ mod sys;
 
 /// roll — serverless infrastructure.
 #[derive(Parser)]
-#[command(version)]
+#[command(version = agent_proto::VERSION)]
 struct Cli {
     /// Control-plane API. When neither this nor `ROLL_API_URL` is set, commands go to your `roll
     /// login`'s (the last one, with several), else to a local rolld. roll has no hosted default yet.
@@ -456,6 +456,15 @@ fn warn_expiry(h: &reqwest::header::HeaderMap) {
     }
 }
 
+/// Once a run: the answer goes on without what roll's policy keeps (`Roll-Policy-Left-Out`), so a
+/// short list isn't taken for all there is.
+fn note_left_out(h: &reqwest::header::HeaderMap) {
+    static NOTED: std::sync::Once = std::sync::Once::new();
+    if let Some(what) = h.get("roll-policy-left-out").and_then(|v| v.to_str().ok()) {
+        NOTED.call_once(|| eprintln!("note: some of it is left out by roll's policy ({what})"));
+    }
+}
+
 fn human_left(d: chrono::Duration) -> String {
     match d.num_hours() {
         h if h >= 48 => format!("{} days", h / 24),
@@ -650,6 +659,7 @@ impl Api {
         refuse_redirect(&self.base, &res)?;
         let status = res.status();
         warn_expiry(res.headers());
+        note_left_out(res.headers());
         secrets::seen::saw(&self.base, path, res.headers());
         let next = res.headers().get("x-roll-next-after").and_then(|v| v.to_str().ok()).map(str::to_string);
         Ok((status, res.text().await?, used, next))

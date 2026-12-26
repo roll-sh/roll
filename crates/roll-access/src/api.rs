@@ -1881,7 +1881,7 @@ async fn request_access(State(a): S, ext: Extensions, Json(r): Json<AccessReques
             route: "/v1/access/requests",
             path: "/v1/access/requests",
             query: None,
-            summary,
+            summary: crate::one_line(&summary),
             args,
             tool: None,
             request_hash,

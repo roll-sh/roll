@@ -9,8 +9,9 @@
 use super::{BotPrivate, Fail, Host, NativeRef, Private, QueuedOnGithub, Res, Rt, Transfer, handoff, now, suffix};
 use crate::git;
 use crate::provider::{ForkAt, ForkFrom, RollbackStyle};
+use crate::store::Store;
 use agent_proto::*;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(crate) struct NewThread {
     pub project: ProjectId,
@@ -25,6 +26,46 @@ pub(crate) struct NewThread {
     pub orchestrator: bool,
     /// The roll bot's turn the thread is (`Private::bot_turn`).
     pub bot_turn: Option<String>,
+    /// `Private::guide`.
+    pub guide: Option<String>,
+}
+
+/// Why a roll bot's thread doesn't run on `provider` where it works.
+pub(super) fn no_checkout(provider: &ProviderId) -> Fail {
+    Fail::Invalid(format!("{} can't leave a checkout's own settings and hooks out, so a bot's thread doesn't work in one on it: use Claude Code or Codex", provider.0))
+}
+
+/// Marks what roll bots made before [`Private::guide`] was kept, so it goes on without the
+/// checkout's own config: the threads they started, and the agents and forks of those and of a
+/// bot's own turn. Who started a thread is only in its command's receipt: this runs at every
+/// start, before old receipts are forgotten.
+pub(super) fn mark_bots_threads(store: &Store) -> anyhow::Result<()> {
+    let mut bots = store.made_by_agents()?;
+    let mut threads: Vec<(Thread, Option<Private>)> = Vec::new();
+    for entity in store.list(EntityKind::Thread)? {
+        let Entity::Thread(t) = entity else { continue };
+        // A state that can't be read fails its own thread when that's used, never the daemon.
+        let private = store.thread_state::<Private>(&t.id).map(Option::unwrap_or_default).inspect_err(|e| tracing::warn!("reading the state of {}: {e:#}", t.id)).ok();
+        if private.as_ref().is_some_and(Private::of_bot) {
+            bots.insert(t.id.0.clone());
+        }
+        threads.push((t, private));
+    }
+    // Down each lineage, whatever order the records come in.
+    loop {
+        let before = bots.len();
+        bots.extend(threads.iter().filter(|(t, _)| t.lineage.as_ref().is_some_and(|l| bots.contains(&l.parent.0))).map(|(t, _)| t.id.0.clone()).collect::<Vec<_>>());
+        if bots.len() == before {
+            break;
+        }
+    }
+    for (t, private) in threads {
+        if let Some(mut private) = private.filter(|p| !p.of_bot() && bots.contains(&t.id.0)) {
+            private.guide = Some(String::new());
+            store.put_thread_state(&t.id, &private)?;
+        }
+    }
+    Ok(())
 }
 
 impl Host {
@@ -102,10 +143,12 @@ impl Host {
             inbox: Box::default(),
             private_to: None,
         };
-        self.store.put_thread_state(&id, &Private { auto_title, bot_turn: spec.bot_turn, ..Private::default() })?;
-        let in_worktree = thread.worktree.is_some();
+        // The project's setup script runs what the checkout says (its `package.json`): not where a
+        // bot starts a thread, since what the project has checked out may be a bot's doing.
+        let sets_up = thread.worktree.is_some() && spec.guide.is_none();
+        self.store.put_thread_state(&id, &Private { auto_title, bot_turn: spec.bot_turn, guide: spec.guide, ..Private::default() })?;
         self.put(vec![Entity::Thread(thread)])?;
-        if in_worktree {
+        if sets_up {
             self.setup_worktree(&project.id, &id).await;
         }
         if let Some(text) = prompt {
@@ -170,12 +213,12 @@ impl Host {
         self.offered(&spec.provider)?;
         let id = ThreadId::from_suffix(&suffix());
         let title = spec.title.unwrap_or_default();
-        let (project, path, worktree) = if lead {
+        let (project, path, worktree, sets_up) = if lead {
             let project = self.leads_project().await?;
             let dir = Path::new(&project.path).join(id.as_str());
             crate::user::create_dir_all(&dir).await.map_err(|e| Fail::Internal(anyhow::anyhow!("making {}: {e}", dir.display())))?;
             let path = dir.to_str().ok_or_else(|| Fail::Invalid("the data directory is not UTF-8".into()))?.to_string();
-            (project, path, None)
+            (project, path, None, false)
         } else {
             let project = self.project(&spec.project)?;
             if !git::valid_branch(&branch) {
@@ -188,6 +231,7 @@ impl Host {
             let path = self.worktree_path(project.id.as_str(), id.as_str());
             let existing = git::branch_exists(repo, &branch).await?;
             let start = grant.as_ref().and_then(|g| g.start.clone());
+            let fetched = grant.is_some();
             let remote = match grant {
                 Some(g) => git::refresh_for_worktree(&project, &g, (!existing).then_some(branch.as_str())).await.map_err(Fail::git)?,
                 None => None,
@@ -200,6 +244,9 @@ impl Host {
                 Some(commit) => commit,
                 None => git::worktree_base(repo).await?.ok_or_else(|| Fail::Invalid("the repository has no commits yet".into()))?,
             };
+            // The setup script runs only on what's on the default branch, as just fetched: a bot may
+            // have written any other branch, a person's too, and nobody is asked.
+            let sets_up = fetched && !existing && git::on_default(repo, &base).await?;
             if existing {
                 git::worktree_checkout(repo, &path, &branch).await?;
             } else {
@@ -207,7 +254,7 @@ impl Host {
             }
             let path = path.to_str().ok_or_else(|| Fail::Invalid("the data directory is not UTF-8".into()))?.to_string();
             let worktree = Worktree { path: path.clone(), branch, base, removed_at: None };
-            (project, path, Some(worktree))
+            (project, path, Some(worktree), sets_up)
         };
         let at = now();
         let thread = Thread {
@@ -245,7 +292,7 @@ impl Host {
         };
         self.store.put_thread_state(&id, &Private { bot: Some(bot), bot_turn: spec.bot_turn, ..Private::default() })?;
         self.put(vec![Entity::Thread(thread)])?;
-        if !lead {
+        if sets_up {
             self.setup_worktree(&project.id, &id).await;
         }
         let mut rt = self.lock(&id).await?;
@@ -255,10 +302,15 @@ impl Host {
         Ok(Reply::BotStarted { id: id.0, dropped })
     }
 
+    /// Where turns with no checkout run, each in a folder of its thread's own.
+    pub(super) fn leads_dir(&self) -> PathBuf {
+        self.config.work_dir().join("leads")
+    }
+
     /// The project leads' turns run under: `<home>/leads`, made the first time, never a
     /// repository (a lead writes no code, docs/code/bots.md §7.5).
     async fn leads_project(&self) -> Res<Project> {
-        let dir = self.config.work_dir().join("leads");
+        let dir = self.leads_dir();
         crate::user::create_dir_all(&dir).await.map_err(|e| Fail::Internal(anyhow::anyhow!("making {}: {e}", dir.display())))?;
         let dir = dir.to_str().ok_or_else(|| Fail::Invalid("the data directory is not UTF-8".into()))?.to_string();
         let id = match self.project_add(dir, Some("Bots' leads".into()), None, None).await? {
@@ -322,6 +374,9 @@ impl Host {
             && provider != rt.thread.provider
         {
             self.offered(&provider)?;
+            if rt.private.of_bot() && !provider.leaves_checkout_config() {
+                return Err(no_checkout(&provider));
+            }
             if rt.active.is_some() {
                 return Err(Fail::Conflict("the thread is running: interrupt it before switching providers".into()));
             }
@@ -406,8 +461,10 @@ impl Host {
 
     /// A fork: its source's turn (or `bot_turn`, the turn whose token forked it) and lowered state,
     /// and the stricter of its source's runtime mode and `cap` (the caller's most).
-    /// `agent_sender`: an agent asked, so the fork runs at `auto_edit` at most.
-    pub(crate) async fn thread_fork(&self, source: &ThreadId, at: Option<RunId>, worktree: bool, cap: Option<RuntimeMode>, bot_turn: Option<String>, agent_sender: bool) -> Res<Reply> {
+    /// `agent_sender`: an agent asked, so the fork runs at `auto_edit` at most. `guide`: a bot
+    /// asked (`Private::guide`, its source's when that has one).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn thread_fork(&self, source: &ThreadId, at: Option<RunId>, worktree: bool, cap: Option<RuntimeMode>, bot_turn: Option<String>, agent_sender: bool, guide: Option<String>) -> Res<Reply> {
         let mut src = self.lock(source).await?;
         // A bot's turn forks only its own threads.
         Self::own_turn(&src.private, bot_turn.as_deref())?;
@@ -524,11 +581,13 @@ impl Host {
         let transfer = (upto > 0).then(|| Transfer::Pending { provider: s.provider.0.clone(), upto });
         let bot_turn = bot_turn.or_else(|| src.private.bot_turn.clone());
         let lowered = self.is_lowered(&src.private);
-        self.store.put_thread_state(&id, &Private { preamble, transfer, bot_turn, lowered, ..Private::default() })?;
-        let (in_worktree, project) = (thread.worktree.is_some(), thread.project.clone());
+        let guide = src.private.guide_on().or(guide);
+        // As for a thread a bot starts: no setup script on what a bot has checked out.
+        let (sets_up, project) = (thread.worktree.is_some() && guide.is_none(), thread.project.clone());
+        self.store.put_thread_state(&id, &Private { preamble, transfer, bot_turn, lowered, guide, ..Private::default() })?;
         self.put(vec![Entity::Thread(thread)])?;
         drop(src);
-        if in_worktree {
+        if sets_up {
             self.setup_worktree(&project, &id).await;
         }
         Ok(Reply::Created { id: id.0 })

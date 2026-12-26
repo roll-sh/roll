@@ -13,7 +13,7 @@
 //! a certificate's id) so a renewal replaces the same one. Deleting the sync leaves it there (with
 //! its private key, valid until the leaf ends) unless `remove=true` deletes it at the target first.
 
-use crate::access::{Action, Caller, Everything, Scope};
+use crate::access::{Action, Caller, Everything, Scope, Takes};
 use crate::read::Resolver;
 use crate::{Error, Result, Secrets, Value, audit, envs, from_json, json, names};
 use code_sql::{OptionalExtension, params};
@@ -1025,7 +1025,10 @@ impl Secrets {
         if let Some(pair) = folded_pair(&*target, &rendered) {
             return Err(collision(&*target, pair));
         }
-        let lasted = caller.need_lasting(&at, "choosing where a sync pushes values as you", sync_lasting(self.keys()?, &*target, &n.environment, &path, &keys, &n.target))?;
+        if target.values() {
+            self.kept_values(project, &n.environment, &path, keys.as_deref(), caller)?;
+        }
+        let lasted = caller.need_lasting(&at.takes(Takes::Nothing), "choosing where a sync pushes values as you", sync_lasting(self.keys()?, &*target, &n.environment, &path, &keys, &n.target))?;
         // A product's own syncs aren't a project's choice: roll secrets' policy covers the rest.
         Ok(Definition { path, keys, prefix, template, stored_cloud_key: target.stored_cloud_key(&n.target), lasted })
     }
@@ -1135,7 +1138,8 @@ impl Secrets {
         caller.need(Action::Read, &Scope::project(project))?;
         self.project(project)?;
         let r = self.sync_row(project, id)?;
-        let scope = Scope::at(project, &r.info.environment, &r.info.path);
+        // Ending one is never a guardrail's to stop.
+        let scope = Scope::at(project, &r.info.environment, &r.info.path).takes(Takes::Nothing);
         if !caller.allows(Action::Admin, &scope) {
             caller.need_ungated(self.sync_needs(&r.info.kind), &scope)?;
         }
@@ -1234,7 +1238,8 @@ impl Secrets {
         caller.need(Action::Read, &Scope::project(project))?;
         self.project(project)?;
         let r = self.sync_row(project, id)?;
-        let scope = Scope::at(project, &r.info.environment, &r.info.path);
+        // Nor pausing one.
+        let scope = Scope::at(project, &r.info.environment, &r.info.path).takes(if change.paused { Takes::Nothing } else { Takes::ByAct });
         // Resuming what a cut-off paused is the incident's admin's call (the sync's maker may be
         // who it was cut off from). Otherwise pausing or resuming needs what running the kind
         // does (`reveal` for a product's kind, as making, running or deleting one does), or admin.
@@ -1248,10 +1253,11 @@ impl Secrets {
         }
         let mut lasted = None;
         if !change.paused {
+            self.kept_pushes(project, &r.info, caller)?;
             let ring = self.keys()?;
             let l = self.syncs.get(&r.info.kind).map(|t| sync_lasting(ring, &**t, &r.info.environment, &r.info.path, &r.info.keys, &r.info.target));
             lasted = Some(match l {
-                Ok(l) => caller.need_lasting(&scope, "resuming a sync that pushes values as its maker", l)?,
+                Ok(l) => caller.need_lasting(&scope.takes(Takes::Nothing), "resuming a sync that pushes values as its maker", l)?,
                 Err(_) => {
                     caller.need_registration(&scope, "resuming a sync that pushes values as its maker")?;
                     crate::lasting::Lasted::default()
@@ -1289,6 +1295,14 @@ impl Secrets {
         Ok(self.shown(project, masked(self.sync_row(project, id)?.info)))
     }
 
+    /// [`Secrets::kept_values`] of what sync `s` pushes: nothing for a kind that takes no values.
+    fn kept_pushes(&self, project: &str, s: &SecretSync, caller: &Caller) -> Result<()> {
+        match self.syncs.get(&s.kind) {
+            Ok(t) if !t.values() => Ok(()),
+            _ => self.kept_values(project, &s.environment, &s.path, s.keys.as_deref(), caller),
+        }
+    }
+
     /// Queue a push of every key, whatever the digest says (`POST …/syncs/{id}/run`, 202): the
     /// 2-second pass pushes it (on any node), so a slow target never holds the request. The sync
     /// answers `queued: true` until then; its `last_synced_at` or `error` then says how it went. A
@@ -1300,6 +1314,7 @@ impl Secrets {
         let scope = Scope::at(project, &r.info.environment, &r.info.path);
         caller.need_ungated(self.sync_needs(&r.info.kind), &scope)?;
         caller.need_registration(&scope, "forcing a push of a sync that pushes values as its maker")?;
+        self.kept_pushes(project, &r.info, caller)?;
         if r.info.paused_at.is_some() {
             return Err(Error::Conflict("paused", format!("sync {id} is paused: resume it first")));
         }

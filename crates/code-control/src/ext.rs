@@ -464,6 +464,8 @@ pub trait AppsReach: Send + Sync {
     async fn environment(&self, person: &str, service: &str, env: &str) -> std::result::Result<serde_json::Value, String>;
     /// `GET /v1/apps/services/{service}` as `person`: the `Service`, or why they can't read it.
     async fn service(&self, person: &str, service: &str) -> std::result::Result<serde_json::Value, String>;
+    /// The name `GET /v1/workspace/projects/{project}` answers `person`, when they can read it.
+    async fn project_name(&self, person: &str, project: &str) -> Option<String>;
     /// How roll-access decides `rules` for a request of `person`'s (`POST /v1/access/check` with
     /// those rules, held within their session): `allow`, `ask` or `deny`.
     async fn check(&self, person: &str, rules: &serde_json::Value, method: &str, path: &str) -> std::result::Result<String, String>;

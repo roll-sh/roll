@@ -59,6 +59,15 @@ impl Code {
         self.as_person_json(person, Method::GET, &format!("/v1/apps/services/{}", path_part(service)), None).await
     }
 
+    /// A project's name as `person` reads it now, when they can.
+    async fn project_name(self: &Arc<Self>, person: &str, project: &str) -> Option<String> {
+        if let Some(r) = self.apps_reach.get() {
+            return r.project_name(person, project).await;
+        }
+        let v = self.as_person_json(person, Method::GET, &format!("/v1/workspace/projects/{}", path_part(project)), None).await.ok()?;
+        v["name"].as_str().map(str::to_string)
+    }
+
     /// roll-access's decision for `rules` held within `person`'s session (`allow`, `ask`, `deny`).
     pub(crate) async fn access_check(self: &Arc<Self>, person: &str, rules: &Value, method: &str, path: &str) -> std::result::Result<String, String> {
         if let Some(r) = self.apps_reach.get() {
@@ -147,6 +156,10 @@ pub struct Standing {
     pub action: String,
     pub service: String,
     pub service_name: String,
+    /// The project it's in: two may each have a service of that name. None on one given before roll
+    /// kept it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
     pub environment: String,
     /// Who gave it (`own_…`; the API shows their name) and when (Unix seconds).
     pub by: String,
@@ -173,11 +186,12 @@ impl Standing {
 
     /// The words of a receipt and a card.
     pub fn text(&self) -> String {
-        format!("Deploy {}'s landed code to {}", self.service_name, self.environment)
+        let place = self.project_name.as_ref().map(|p| format!(" in {p}")).unwrap_or_default();
+        format!("Deploy {}'s landed code{place} to {}", self.service_name, self.environment)
     }
 
     pub(crate) fn json(&self, code: &Code) -> Value {
-        json!({ "id": self.id, "action": self.action, "service": self.service, "service_name": self.service_name, "environment": self.environment, "by": code.owner_name_of(&self.by), "at": self.at })
+        json!({ "id": self.id, "action": self.action, "service": self.service, "service_name": self.service_name, "project_name": self.project_name, "environment": self.environment, "by": code.owner_name_of(&self.by), "at": self.at })
     }
 }
 
@@ -241,7 +255,11 @@ pub(crate) async fn standing_from(code: &Arc<Code>, person: &str, v: &Value, exi
         if let Some(why) = protected(&environment, &env) {
             return Err(not_standing(format!("{name}'s {environment} can't be approved in advance: {why}.")));
         }
-        let s = Standing { id: new_id("sta"), action, service: id, service_name: name, environment, by: person.to_string(), at: now() };
+        let project_name = match svc["project"].as_str() {
+            Some(p) => code.project_name(person, p).await,
+            None => None,
+        };
+        let s = Standing { id: new_id("sta"), action, service: id, service_name: name, project_name, environment, by: person.to_string(), at: now() };
         match code.access_check(person, &json!([s.rule()]), "POST", &s.deploy_path()).await {
             // Only what they may do without asking: a yes in advance never stands in for one an
             // approval needs.

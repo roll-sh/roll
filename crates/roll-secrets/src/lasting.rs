@@ -1057,6 +1057,7 @@ impl Secrets {
         let row = self.lasting_rows(&env, &dek)?.into_iter().find(|r| r.lasting.registration == registration && r.id == id && r.lasting.registration != "promote");
         let Some(row) = row else { return Err(Error::NotFound(format!("no {registration} {id} reads {slug} as a person"))) };
         let folder = row.lasting.folder();
+        caller.kept(Action::Reveal, &Scope::at(project, slug, &folder))?;
         if !caller.allows(Action::Reveal, &Scope::at(project, slug, &folder)) {
             return Err(Error::Forbidden(format!("renewing what reads {slug} needs reveal there")));
         }

@@ -235,7 +235,7 @@ PATCH  /v1/code/repos/{owner}/{repo} {name?, description?, visibility?, land_pol
        is a 400 that changes nothing of the patch
 DELETE /v1/code/repos/{owner}/{repo} → 204
 POST   /v1/code/repos/{owner}/{repo}/transfer {owner} → Repo   the repo moves to another owner (an org, docs/orgs.md): who
-       manages both (403 otherwise, and to agent tokens), 400 no `owner`, 404 no such owner, 409 the name is taken there;
+       manages both owners (403 otherwise, to who only has `admin` on the org's repos, and to agent tokens), 400 no `owner`, 404 no such owner, 409 the name is taken there;
        the old name answers 301 as a rename's does. Its history, changes and work items go with it
 PUT    /v1/code/repos/{owner}/{repo}/star → 204        the caller stars the repo; again is the same
 DELETE /v1/code/repos/{owner}/{repo}/star → 204        and unstars it; not starred is the same
@@ -1711,6 +1711,8 @@ POST   /v1/code/agents/{owner}/bots/{handle}/schedules ScheduledAskInput → 201
        bot, 5 of them one person's), 413 `too_large` (16 KiB).
 PATCH  /v1/code/agents/{owner}/bots/{handle}/schedules/{id} Partial<ScheduledAskInput> → ScheduledAsk
        admin, as a person: the editor becomes its maker; turning it on clears `note`. A bot's turn: only its person's own (404 others).
+       `rev` (the one it was read at): 409 `stale` when it changed since. A paused routine (`untrusted`) whose person saves
+       words of their own with it, in their session, is confirmed by that (bots.md §5.12).
 DELETE /v1/code/agents/{owner}/bots/{handle}/schedules/{id} → 204                     admin, a bot's turn (its person's own); a run under way stops
 POST   /v1/code/agents/{owner}/bots/{handle}/schedules/{id}/run {key} → 201 Turn      admin: runs it now (200 and the same turn for the same `key`).
        409 `schedule_off` when its maker can no longer manage the bot: it turns off, and `note` says why.
@@ -1876,7 +1878,7 @@ Turn    = {id /* btn_… */, session, seq, origin: "mention" | "chat" | "schedul
                                                still going then is "stopped"; at most 16); [] while it runs (`live.agents` has them)
                                                and for a turn that started none. As private as the turn */,
            model: string | null, state: "queued" | "dispatching" | "running" | "waiting" | "held" | "stopping" | "done" | "failed" | "stopped" | "refused",
-           reason: string | null /* no_report, needs_input, stopped, turn_minutes, home_refused, clone_failed; and the credential's and the limits' (Settings, below) */,
+           reason: string | null /* no_report, needs_input, stopped, turn_minutes, home_refused, clone_failed, agent_no_checkout; and the credential's and the limits' (Settings, below) */,
            reason_text: string | null /* the words its end or hold showed (a chat has no tracking comment); null for a plain done
                                         (its time is ended_at − started_at); never "below": "It needs an answer to go on.",
                                         "It reported that it couldn't finish." */,

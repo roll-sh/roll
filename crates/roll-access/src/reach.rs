@@ -378,6 +378,7 @@ pub(crate) async fn route(State(a): State<Arc<Access>>, ext: Extensions, Query(a
         (None, Some(people)) => people.admins().await.map_err(|e| Error::Internal(format!("reading admins: {e}")))?,
         _ => Vec::new(),
     };
+    a.learn_default_account(&ask.product).await.map_err(|why| Error::Code(503, "unavailable", why))?;
     let out = tokio::task::spawn_blocking(move || a.reach(&ask, mine.as_deref(), &admins)).await.map_err(|e| Error::Internal(e.to_string()))??;
     Ok(Json(out))
 }

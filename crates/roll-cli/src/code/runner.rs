@@ -96,7 +96,7 @@ pub async fn up(api: &str, up: Up) -> anyhow::Result<()> {
     // Set where roll makes its own machines for checks (docs/code/ci-hosted.md): roll places jobs
     // there by the machine's size, so `--slots` says nothing.
     let machine = std::env::var("ROLL_CI_MACHINE").ok().filter(|m| !m.is_empty());
-    let cfg = ci_runner::Config { api: api.to_string(), token, slots: up.slots.clamp(1, 16), state, version: env!("CARGO_PKG_VERSION").into(), engine, watch: !up.no_watch, machine };
+    let cfg = ci_runner::Config { api: api.to_string(), token, slots: up.slots.clamp(1, 16), state, version: agent_proto::VERSION.into(), engine, watch: !up.no_watch, machine };
     let on = |e: ci_runner::Event| match e {
         ci_runner::Event::Connecting => eprintln!("connecting to roll"),
         ci_runner::Event::Connected { runner, name, owner } => eprintln!("connected: runner {name} ({runner}) of {owner}; waiting for jobs"),

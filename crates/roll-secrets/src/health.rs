@@ -421,9 +421,9 @@ impl HealthCache {
 }
 
 /// Whether `caller` views every folder as the operator does: every right, nothing untrusted, no
-/// rule limited to some keys.
+/// rule limited to some keys, no guardrail about secrets.
 fn whole_view(caller: &Caller) -> bool {
-    caller.grants.everything() && !caller.grants.untrusted() && !caller.grants.limits_keys()
+    caller.grants.everything() && !caller.grants.untrusted() && !caller.grants.limits_keys() && caller.grants.guarded().is_none()
 }
 
 /// Asks a caller [`Need`]s about one project, asking whether they see decoys at most once.

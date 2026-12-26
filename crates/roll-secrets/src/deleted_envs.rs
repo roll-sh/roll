@@ -9,7 +9,7 @@
 //!
 //! An environment's state is on its row: `forgotten_at` (deleted), `purge_at` (the window's end).
 
-use crate::access::{Action, Caller, Scope};
+use crate::access::{Action, Caller, Scope, Takes};
 use crate::envs::{self, EnvRow};
 use crate::{Error, Result, Secrets, audit, names, refs};
 use code_sql::{Conn, OptionalExtension, params};
@@ -349,7 +349,7 @@ impl Secrets {
     /// afresh on the next read, and managed links get new credentials here. 404 if it isn't
     /// deleted (or was purged).
     pub fn recover_environment(&self, project: &str, slug: &str, caller: &Caller) -> Result<serde_json::Value> {
-        caller.need(Action::Admin, &Scope::env(project, slug))?;
+        caller.need(Action::Admin, &Scope::env(project, slug).takes(Takes::All))?;
         self.project(project)?;
         let now = self.db.now_ms()?;
         let env_id = self.db.write(|c| {
@@ -425,7 +425,7 @@ impl Secrets {
         })?;
         let mut out = vec![];
         for (project, slug, deleted_at, purge_at, by) in rows {
-            if !caller.allows(Action::Admin, &Scope::env(&project, &slug)) {
+            if !caller.allows(Action::Admin, &Scope::env(&project, &slug).takes(Takes::Nothing)) {
                 continue;
             }
             let Ok(p) = self.workspace.get(roll_workspace::Scope::All, &project) else { continue };
