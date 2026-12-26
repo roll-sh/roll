@@ -565,6 +565,7 @@ impl Code {
         if r.github.is_some() {
             self.lookups_changed(&r.owner_id, "github");
         }
+        let _deleting = self.ai.copies.delete(&r.id).await;
         if let Some(i) = &self.ai.index {
             i.remove(&r.id);
         }
@@ -582,6 +583,10 @@ impl Code {
         // Its releases' files: every object under the repo's own prefix (no other repo's are there).
         if let Err(e) = self.objects.delete_prefix(&crate::releases::assets_prefix(&r.id)).await {
             tracing::warn!(repo = %r.id, error = %e, "removing a deleted repo's release files");
+        }
+        // What's kept of its search index.
+        if let Err(e) = self.objects.delete_prefix(&crate::ai::index_copy::prefix(&r.id)).await {
+            tracing::warn!(repo = %r.id, error = %e, "removing a deleted repo's search index");
         }
         // Its comments' pictures, the same way.
         if let Err(e) = self.objects.delete_prefix(&crate::attachments::prefix(&r.id)).await {

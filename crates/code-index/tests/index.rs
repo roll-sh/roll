@@ -179,13 +179,14 @@ async fn an_update_in_steps_is_seen_whole() {
     };
     let (before, whole) = (r.stats().unwrap(), found("fn send").await);
     assert_eq!(whole, ("cs_1".to_string(), vec!["src/client.rs".to_string()]));
-    let steps = || r.catch_up().unwrap().write(&file("src/client.rs", None)).unwrap().write(&file("src/new.rs", Some("fn brand_new() {}\n"))).unwrap();
+    let steps = || r.catch_up("cs_1").unwrap().write(&file("src/client.rs", None)).unwrap().write(&file("src/new.rs", Some("fn brand_new() {}\n"))).unwrap();
     let under_way = steps();
     assert_eq!(found("fn send").await, whole);
     assert!(found("brand_new").await.1.is_empty());
     drop(under_way);
     let after = r.stats().unwrap();
     assert_eq!((found("fn send").await, after.files, after.text_bytes), (whole, before.files, before.text_bytes));
+    assert!(r.catch_up("cs_0").is_err(), "the index isn't at the head it would go on from");
     steps().finish("cs_2", &file("src/last.rs", Some("fn brand_new_too() {}\n"))).unwrap();
     assert_eq!(found("brand_new").await, ("cs_2".to_string(), vec!["src/last.rs".to_string(), "src/new.rs".to_string()]));
     assert!(found("fn send").await.1.is_empty());
@@ -237,4 +238,123 @@ async fn an_index_of_another_format_is_built_again() {
     assert!(head().is_some());
     rusqlite::Connection::open(dir.path().join("repo_1.db")).unwrap().pragma_update(None, "user_version", 0).unwrap();
     assert_eq!(head(), None);
+}
+
+/// An index copied to a file while an update is under way is the index as it was before, and takes its
+/// place on another server, also where an empty one is open already. Reads under way there end as they
+/// began, and no file is left beside it.
+#[tokio::test]
+async fn an_index_is_copied_and_taken_over() {
+    let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (idx, _) = build(here.path()).await;
+    let r = idx.repo("repo_1").unwrap();
+    r.set_built(7).unwrap();
+    let q = Query { text: "fn send".into(), regex: false, case_sensitive: true, limit: 10, context: 0 };
+    let update = |head: &str| {
+        let gone = [Update { path: "src/client.rs".into(), content: None }];
+        r.catch_up("cs_1").unwrap().write(&gone).unwrap().finish(head, &[]).unwrap();
+    };
+    let mut landed = false;
+    let copied = idx
+        .copy("repo_1", |_| {
+            if !std::mem::replace(&mut landed, true) {
+                update("cs_2");
+            }
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(copied.head, "cs_1");
+    let names = |dir: &std::path::Path| std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect::<Vec<_>>();
+
+    let other = Index::open(there.path()).unwrap();
+    let empty = other.repo("repo_1").unwrap();
+    let before = empty.snapshot().unwrap();
+    let file = other.beside("repo_1").unwrap();
+    std::fs::copy(copied.file.path(), file.path()).unwrap();
+    assert!(other.check(&file, "cs_2").is_err(), "it's at another head");
+    other.check(&file, "cs_1").unwrap();
+    let taken = other.put("repo_1", other.open_beside(file).unwrap()).unwrap();
+    assert_eq!((taken.head().unwrap().as_deref(), taken.built().unwrap()), (Some("cs_1"), Some(7)));
+    assert_eq!(before.head(), None);
+    drop((before, empty));
+    let found = search(&other.repo("repo_1").unwrap(), &q, &Files(Mutex::default()), &|_: &str| true).await.unwrap();
+    assert_eq!(found.matches.len(), 1);
+    taken.catch_up("cs_1").unwrap().finish("cs_3", &[]).unwrap();
+    assert_eq!(other.repo("repo_1").unwrap().head().unwrap().as_deref(), Some("cs_3"));
+    assert!(!there.path().join("repo_1.db").exists() && names(there.path()).iter().filter(|n| n.ends_with(".db")).count() == 1);
+
+    // What isn't put in place goes, and so does everything of a repo that's removed.
+    drop((copied, other.open_beside(other.beside("repo_1").unwrap()).unwrap()));
+    assert!(names(here.path()).iter().all(|n| n.starts_with("repo_1.db")));
+    assert_eq!(other.on_disk(), ["repo_1"]);
+    other.remove("repo_1");
+    assert!(names(there.path()).is_empty());
+}
+
+/// A file from elsewhere is only taken as an index when it's one: nothing more in it, and written as
+/// this version writes them.
+#[tokio::test]
+async fn only_an_index_is_taken_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let (idx, _) = build(dir.path()).await;
+    for change in [
+        "CREATE TABLE more (a)",
+        "CREATE TRIGGER more AFTER INSERT ON files BEGIN DELETE FROM files; END",
+        "DROP TRIGGER texts_go",
+        "PRAGMA user_version = 1",
+        "DELETE FROM meta",
+    ] {
+        let copied = idx.copy("repo_1", |_| Ok(())).unwrap().unwrap();
+        idx.check(&copied.file, "cs_1").unwrap();
+        let c = rusqlite::Connection::open(copied.file.path()).unwrap();
+        c.execute_batch(change).unwrap();
+        c.close().unwrap();
+        assert!(idx.check(&copied.file, "cs_1").is_err(), "{change}");
+    }
+    let file = idx.beside("repo_1").unwrap();
+    std::fs::write(file.path(), vec![7; 8192]).unwrap();
+    assert!(code_index::damaged(&idx.check(&file, "cs_1").unwrap_err()));
+    assert!(!code_index::damaged(&anyhow::anyhow!("storage didn't answer")));
+}
+
+/// What an index holds for some files, as one number. When it changes, so must [`code_index::FORMAT`]:
+/// otherwise servers go on taking over indexes made the old way.
+#[tokio::test]
+async fn what_an_index_holds_is_its_formats() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = Index::open(dir.path()).unwrap().repo("repo_1").unwrap();
+    let texts = [
+        ("a.rs", "pub struct One;\nimpl One {\n    pub fn two(&self) -> usize { three() }\n}\nconst FOUR: u8 = 4;\n"),
+        ("b.ts", "export class Five {}\nexport const six = () => seven(6);\ninterface Eight { nine: string }\n"),
+        ("c_test.py", "class Ten:\n    def eleven(self):\n        return twelve()\n"),
+        ("d.go", "package d\n\nfunc Thirteen() int { return fourteen() }\ntype Fifteen struct{}\n"),
+        ("e.java", "public class Sixteen {\n  int seventeen() { return 17; }\n}\n"),
+        ("f.c", "int eighteen(int x) {\n  return nineteen(x);\n}\n"),
+        ("g.rb", "class Twenty\n  def more\n    other\n  end\nend\n"),
+        ("h.php", "<?php\nfunction last_one($a) { return $a; }\n"),
+        ("README.md", "# Words\n\nSome words, and One.\n"),
+        ("vendor/x.js", "function skipped() {}\n"),
+        ("long.js", &"x".repeat(5000)),
+    ];
+    let files: Vec<Update> = texts.iter().map(|(p, t)| Update { path: p.to_string(), content: Some(t.as_bytes().to_vec()) }).collect();
+    r.apply("cs_1", &files).unwrap();
+    let c = rusqlite::Connection::open(dir.path().join("repo_1.db")).unwrap();
+    let mut held = String::new();
+    for rows in [
+        "SELECT name || ' ' || coalesce(sql, '') FROM sqlite_schema ORDER BY name",
+        "SELECT path || ' ' || coalesce(lang, '') || ' ' || size || ' ' || test || ' ' || tri_count FROM files ORDER BY path",
+        "SELECT f.path || ' ' || s.name || ' ' || s.line || ' ' || s.kind FROM symbols s JOIN files f ON f.id = s.file ORDER BY 1",
+        "SELECT f.path || ' ' || r.name || ' ' || r.count || ' ' || r.lines FROM refs r JOIN files f ON f.id = r.file ORDER BY 1",
+        "SELECT f.path || ' ' || t.t FROM tri t JOIN files f ON f.id = t.file ORDER BY f.path, t.t",
+        "SELECT f.path || ' ' || t.size FROM texts t JOIN files f ON f.id = t.file ORDER BY f.path",
+    ] {
+        let mut st = c.prepare(rows).unwrap();
+        for row in st.query_map([], |r| r.get::<_, String>(0)).unwrap() {
+            held.push_str(&(row.unwrap() + "\n"));
+        }
+    }
+    // FNV-1a: the same everywhere, and no dependency of its own.
+    let sum = held.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    assert_eq!((code_index::FORMAT, sum), (2, 3_455_285_390_066_337_717), "an index holds something else now: raise FORMAT, and put both numbers here\n{held}");
 }
