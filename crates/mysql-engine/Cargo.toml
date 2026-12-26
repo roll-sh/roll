@@ -10,5 +10,9 @@ publish.workspace = true
 kv-store = { path = "../kv-store" }
 mysql-parser = { path = "../mysql-parser" }
 mysql-types = { path = "../mysql-types" }
+tenant-log = { path = "../tenant-log" }
 anyhow.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true

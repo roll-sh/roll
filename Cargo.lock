@@ -6151,9 +6151,13 @@ name = "mysql-engine"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "kv-store",
  "mysql-parser",
  "mysql-types",
+ "serde",
+ "serde_json",
+ "tenant-log",
  "tokio",
 ]
 

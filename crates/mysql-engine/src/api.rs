@@ -1,0 +1,339 @@
+//! What `mysql-server` codes against: a [`Session`](crate::Session) runs text or a prepared
+//! statement and hands its answers to a [`Sink`], as the protocol sends them.
+
+use async_trait::async_trait;
+use mysql_types::{Error, Result, Type, Value};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use tokio::sync::Notify;
+
+/// Who a connection is, once its password was checked.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Login {
+    pub connection_id: u32,
+    /// The name the client gave.
+    pub user: String,
+    /// Where the client connects from: an address.
+    pub host: String,
+    /// Read again at every login and waking: [`Engine::wake`](crate::Engine::wake) takes it anew.
+    pub access: Access,
+    pub database: Option<String>,
+    /// The collation id of the handshake. An id the engine doesn't know is the default's.
+    pub collation: u16,
+    pub options: ClientOptions,
+    /// `performance_schema.session_connect_attrs`.
+    pub attributes: BTreeMap<String, String>,
+}
+
+/// The client's capabilities that change what a statement does or answers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientOptions {
+    /// `CLIENT_FOUND_ROWS`: an UPDATE's affected rows are those it matched.
+    pub found_rows: bool,
+    /// `CLIENT_MULTI_STATEMENTS`, which `COM_SET_OPTION` turns on and off.
+    pub multi_statements: bool,
+    /// `CLIENT_IGNORE_SPACE`.
+    pub ignore_space: bool,
+    /// `CLIENT_INTERACTIVE`: `wait_timeout` starts as `interactive_timeout`.
+    pub interactive: bool,
+    /// `CLIENT_LOCAL_FILES`.
+    pub local_files: bool,
+}
+
+/// What a user may do. Users are made through `/v1/mysql` (docs/mysql/http-api.md), not in SQL, and
+/// `mysql-server` checks their passwords against the catalog there: no database wakes for it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Access {
+    Full,
+    /// Reads every schema and writes none: 1142 for the rest.
+    #[default]
+    ReadOnly,
+}
+
+/// A result's column, with everything a column definition packet has.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Column {
+    /// Empty when the column isn't a table's.
+    pub schema: String,
+    /// The table's alias, and its name.
+    pub table: String,
+    pub org_table: String,
+    /// The column's alias, and its name.
+    pub name: String,
+    pub org_name: String,
+    /// What the row's [`Value`] is to be read with.
+    pub ty: Type,
+    /// Bytes at most in text form, in the character set the client gets.
+    pub length: u32,
+    /// The collation id on the wire: `character_set_results`' for text, 63 for all else.
+    pub collation: u16,
+    pub decimals: u8,
+    pub flags: ColumnFlags,
+}
+
+/// A column definition's flags, with the protocol's bits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ColumnFlags(pub u16);
+
+impl ColumnFlags {
+    pub const NOT_NULL: u16 = 1;
+    pub const PRI_KEY: u16 = 2;
+    pub const UNIQUE_KEY: u16 = 4;
+    pub const MULTIPLE_KEY: u16 = 8;
+    pub const BLOB: u16 = 16;
+    pub const UNSIGNED: u16 = 32;
+    pub const ZEROFILL: u16 = 64;
+    pub const BINARY: u16 = 128;
+    pub const ENUM: u16 = 256;
+    pub const AUTO_INCREMENT: u16 = 512;
+    pub const TIMESTAMP: u16 = 1024;
+    pub const SET: u16 = 2048;
+    pub const NO_DEFAULT_VALUE: u16 = 4096;
+    pub const ON_UPDATE_NOW: u16 = 8192;
+    pub const NUM: u16 = 32768;
+
+    pub fn has(self, bit: u16) -> bool {
+        self.0 & bit != 0
+    }
+
+    pub fn set(&mut self, bit: u16, on: bool) {
+        if on { self.0 |= bit } else { self.0 &= !bit }
+    }
+}
+
+/// The session as OK and EOF packets tell it. The server adds what only it knows (cursors).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Status {
+    pub in_transaction: bool,
+    pub read_only_transaction: bool,
+    pub autocommit: bool,
+    /// Another result of the same text or CALL follows.
+    pub more_results: bool,
+    pub no_backslash_escapes: bool,
+    pub no_index_used: bool,
+    pub no_good_index_used: bool,
+}
+
+/// How a result ended: an OK packet's fields, and an EOF's after rows.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Done {
+    pub affected_rows: u64,
+    pub last_insert_id: u64,
+    pub warnings: u16,
+    pub status: Status,
+    /// `Records: 3  Duplicates: 0  Warnings: 0`, or empty.
+    pub info: String,
+    /// What the statement changed of the session, for clients that track it. Empty otherwise.
+    pub changes: Vec<Change>,
+}
+
+/// Session state a client may track (`session_track_*`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Change {
+    Schema(String),
+    Variable(String, String),
+}
+
+/// Where a statement's answers go. For each result: `columns` then `rows` any number of times then
+/// `done`, or `done` alone when the statement answers no rows. An error ends the text:
+/// `execute` returns it, and nothing more is called.
+///
+/// Awaiting `rows` is the back-pressure: the engine makes no more rows until it returns.
+/// An `Err` from any call stops the statement (the client is gone) and is returned as it is.
+#[async_trait]
+pub trait Sink: Send {
+    async fn columns(&mut self, columns: &[Column]) -> Result<()>;
+
+    /// Rows of the columns last given, each with a value for every column. Text is already in the
+    /// character set its [`Column::collation`] names.
+    async fn rows(&mut self, rows: &[Vec<Value>]) -> Result<()>;
+
+    async fn done(&mut self, done: &Done) -> Result<()>;
+
+    /// `LOAD DATA LOCAL INFILE 'name'`: ask the client for the file. [`Sink::file_chunk`] reads it
+    /// to its end. The default refuses.
+    async fn open_file(&mut self, _name: &[u8]) -> Result<()> {
+        Err(Error::new(3948, "Loading local data is disabled; this must be enabled on both the client and server sides"))
+    }
+
+    /// The file's next bytes, or `None` at its end.
+    async fn file_chunk(&mut self) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+}
+
+/// What `COM_STMT_PREPARE` answers.
+#[derive(Clone, Debug)]
+pub struct Prepared {
+    pub id: u32,
+    pub params: Vec<Column>,
+    /// Empty when the statement answers no rows.
+    pub columns: Vec<Column>,
+    pub warnings: u16,
+}
+
+/// A parameter of `COM_STMT_EXECUTE`: the value and the type the client bound it with. Strings are
+/// in `character_set_client`.
+#[derive(Clone, Debug)]
+pub struct Param {
+    pub value: Value,
+    pub ty: Type,
+}
+
+/// Ends another connection's statement or the connection (`KILL`, `COM_PROCESS_KILL`, a client
+/// that went away). Outlives its session.
+#[derive(Clone, Default)]
+pub struct Killer(Arc<KillState>);
+
+#[derive(Default)]
+struct KillState {
+    /// The statement running now. Evaluation reads it between its bounded steps.
+    query: Arc<AtomicBool>,
+    connection: AtomicU8,
+    wake: Notify,
+}
+
+impl Killer {
+    /// The running statement ends with 1317. Nothing happens when none runs.
+    pub fn kill_query(&self) {
+        self.0.query.store(true, Ordering::Release);
+        self.0.wake.notify_waiters();
+    }
+
+    /// The running statement ends, and the server is to close the connection (1927 for a statement
+    /// sent later).
+    pub fn kill_connection(&self) {
+        self.0.connection.store(1, Ordering::Release);
+        self.kill_query();
+    }
+
+    pub fn connection_killed(&self) -> bool {
+        self.0.connection.load(Ordering::Acquire) != 0
+    }
+
+    /// Resolves once the connection was killed: the server waits for it beside the client's bytes.
+    pub async fn until_connection_killed(&self) {
+        loop {
+            let wake = self.0.wake.notified();
+            tokio::pin!(wake);
+            wake.as_mut().enable();
+            if self.connection_killed() {
+                return;
+            }
+            wake.await;
+        }
+    }
+
+    pub(crate) fn begin(&self) {
+        self.0.query.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn flag(&self) -> Arc<AtomicBool> {
+        self.0.query.clone()
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        if self.0.query.load(Ordering::Acquire) { Err(interrupted()) } else { Ok(()) }
+    }
+
+    /// `f`, or 1317 as soon as the statement is killed: for waits (locks, storage, the client).
+    pub(crate) async fn guard<T>(&self, f: impl Future<Output = T>) -> Result<T> {
+        tokio::pin!(f);
+        loop {
+            let wake = self.0.wake.notified();
+            tokio::pin!(wake);
+            wake.as_mut().enable();
+            self.check()?;
+            tokio::select! {
+                biased;
+                out = &mut f => return Ok(out),
+                _ = wake => {}
+            }
+        }
+    }
+}
+
+pub(crate) fn interrupted() -> Error {
+    Error::new(1317, "Query execution was interrupted")
+}
+
+/// Why a session can't sleep: it holds something only the loaded database can.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Awake {
+    Transaction,
+    TemporaryTable,
+    UserLock,
+    LockTables,
+}
+
+/// A session with its database unloaded: everything the connection must find again. Small (what a
+/// client set, and its prepared statements' texts), and `serde` makes it bytes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Asleep {
+    pub login: Login,
+    pub(crate) database: Option<String>,
+    /// Session variables that differ from the global ones, as SQL text values.
+    pub(crate) variables: BTreeMap<String, Option<String>>,
+    pub(crate) user_variables: Vec<(String, StoredVariable)>,
+    /// By id: the text, and the name `PREPARE` gave.
+    pub(crate) prepared: Vec<(u32, Option<String>, String)>,
+    pub(crate) next_statement: u32,
+    pub(crate) last_insert_id: u64,
+    pub(crate) found_rows: u64,
+    pub(crate) row_count: i64,
+}
+
+/// A user variable's value as text, and what makes it that value again.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) enum StoredVariable {
+    Null,
+    Int(i64),
+    Unsigned(u64),
+    Double(f64),
+    Decimal(String),
+    Text { bytes: Vec<u8>, collation: u16 },
+}
+
+impl Asleep {
+    /// About how much memory it takes: a server with a limit for sleepers reads it.
+    pub fn size(&self) -> usize {
+        let text = |s: &Option<String>| s.as_ref().map_or(0, |s| s.len());
+        size_of::<Self>()
+            + self.login.user.len() + self.login.host.len()
+            + self.login.attributes.iter().map(|(k, v)| k.len() + v.len() + 64).sum::<usize>()
+            + text(&self.database)
+            + self.variables.iter().map(|(k, v)| k.len() + text(v) + 64).sum::<usize>()
+            + self.user_variables.iter().map(|(k, v)| {
+                k.len() + 64 + match v {
+                    StoredVariable::Text { bytes, .. } => bytes.len(),
+                    StoredVariable::Decimal(s) => s.len(),
+                    _ => 0,
+                }
+            }).sum::<usize>()
+            + self.prepared.iter().map(|(_, n, t)| text(n) + t.len() + 64).sum::<usize>()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_kill_ends_a_wait_and_the_next_statement_runs() {
+        let k = Killer::default();
+        let k2 = k.clone();
+        let waiting = tokio::spawn(async move { k2.guard(std::future::pending::<()>()).await });
+        tokio::task::yield_now().await;
+        k.kill_query();
+        assert_eq!(waiting.await.unwrap().unwrap_err().code, 1317);
+        assert!(!k.connection_killed());
+        k.begin();
+        assert_eq!(k.guard(async { 7 }).await.unwrap(), 7);
+        k.kill_connection();
+        k.until_connection_killed().await;
+        assert_eq!(k.check().unwrap_err().code, 1317);
+    }
+}
