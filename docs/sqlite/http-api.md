@@ -232,10 +232,7 @@ curl https://sq-k3v9x2m7p4qa.sqlite.us-east-1.roll.sh/query \
   -d '{"sql": "SELECT 1"}'
 ```
 
-**Go: use the `https://` address**, not `wss://` or `libsql://`. Over a WebSocket Go's libSQL client reports a connection that
-broke as `driver.ErrBadConn`, and `database/sql` then runs the statement again by itself. If the network fails after an
-`INSERT` ran and before its answer came, the row is there twice. roll never ends a WebSocket with an answer pending, but it
-can't keep a network from failing.
+What Prisma, Go and the others each need, and which were tried, is in [clients.md](clients.md).
 
 A batch's steps, and a pipeline's requests, each have a result or an error of their own. `NOT_RUN` means that this one wasn't
 run and that something before it was committed, so only what failed may be sent again. A `sequence` ends at its first error, and
