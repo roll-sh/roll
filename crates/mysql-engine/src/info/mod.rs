@@ -59,6 +59,12 @@ pub fn exists(name: &Name) -> bool {
     TABLES.iter().chain(SYSTEM.iter()).any(|t| t.schema.eq_ignore_ascii_case(&name.schema) && t.name.eq_ignore_ascii_case(&name.name))
 }
 
+/// As much as pages of 16 KB hold, and one when there is nothing: tools take an index of 0 bytes for
+/// one that is missing.
+fn pages(bytes: u64) -> u64 {
+    bytes.div_ceil(16 << 10).max(1) * (16 << 10)
+}
+
 /// What a row is made of before its columns' types are known.
 fn s(v: impl AsRef<str>) -> Value {
     Value::str(v.as_ref())
@@ -125,7 +131,7 @@ impl Session {
             }).collect::<Result<Row>>()?;
             rows.push(row);
         }
-        Ok(Relation::Made(t.clone(), Arc::new(rows)))
+        Ok(Relation::Made(Arc::new(t.clone()), Arc::new(rows)))
     }
 
     /// The rows of `mysql`'s and `performance_schema`'s tables. Most are empty: nothing is
@@ -257,7 +263,7 @@ impl Session {
                     let c = t.column_by_id(p.column);
                     out.push(vec![
                         s("def"), s(&t.schema), s(&t.name), n(!i.is_unique() as u64), s(&t.schema), s(&i.name), n(at as u64 + 1),
-                        opt(c.map(|c| s(&c.name))), s(if p.desc { "D" } else { "A" }), n(t.distinct(i.id, at + 1).unwrap_or(0.0) as u64),
+                        opt(c.map(|c| s(&c.name))), opt((i.kind != IndexKind::FullText).then(|| s(if p.desc { "D" } else { "A" }))), n(t.distinct(i.id, at + 1).unwrap_or(0.0) as u64),
                         opt(p.prefix.map(|p| n(p as u64))), Value::Null, s(if c.is_some_and(|c| c.nullable) { "YES" } else { "" }),
                         s(if i.kind == IndexKind::FullText { "FULLTEXT" } else { "BTREE" }), s(""), s(&i.comment), yes(!i.invisible), Value::Null,
                     ]);
@@ -339,6 +345,7 @@ impl Session {
             ])),
             "COLLATION_CHARACTER_SET_APPLICABILITY" => out.extend(Collation::all().iter().map(|c| vec![s(c.name()), s(c.charset().name())])),
             "ENGINES" => out.push(["InnoDB", "DEFAULT", "Supports transactions, row-level locking, and foreign keys", "YES", "NO", "YES"].map(s).to_vec()),
+            "INNODB_FT_DEFAULT_STOPWORD" => out.extend(crate::fulltext::STOPWORDS.map(|w| vec![s(w)])),
             "PARTITIONS" => {
                 for (_, relations) in self.everything().await? {
                     for r in &relations {
@@ -393,7 +400,7 @@ impl Session {
         let own = self.engine.db.estimate(&size(t.clustered())).await.map_err(from_store)?;
         let mut others = 0;
         for i in &t.indexes[1..] {
-            others += self.engine.db.estimate(&size(i)).await.map_err(from_store)?.bytes;
+            others += pages(self.engine.db.estimate(&size(i)).await.map_err(from_store)?.bytes);
         }
         let next = match t.auto_increment() {
             Some(_) => {
@@ -411,7 +418,7 @@ impl Session {
         let options = t.options.iter().map(|(o, v)| format!("{}={v}", o.to_lowercase())).collect::<Vec<_>>().join(" ");
         Ok(vec![
             s("def"), s(&t.schema), s(&t.name), s("BASE TABLE"), s("InnoDB"), n(10), s(format), n(own.rows),
-            n(own.bytes.checked_div(own.rows).unwrap_or(0)), n(own.bytes), n(0), n(others), n(0), next, time(t.created_ms), Value::Null, Value::Null,
+            n(own.bytes.checked_div(own.rows).unwrap_or(0)), n(pages(own.bytes)), n(0), n(others), n(0), next, time(t.created_ms), Value::Null, Value::Null,
             s(Collation::by_id(t.collation).unwrap_or(Collation::DEFAULT).name()), Value::Null, s(options), s(&t.comment),
         ])
     }

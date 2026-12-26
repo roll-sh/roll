@@ -16,9 +16,9 @@ use parking_lot::{Mutex, RwLock};
 use std::collections::BTreeMap;
 use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
-use std::time::Instant;
 use tenant_log::{Log, Opened, State, Tenant};
 use tokio::sync::{Notify, Semaphore};
+use tokio::time::Instant;
 
 /// Pieces of the log a wake-up would have to fetch, after which a database is written out.
 const BACKLOG_PIECES: usize = 512;

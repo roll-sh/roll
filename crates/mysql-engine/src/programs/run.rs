@@ -307,7 +307,7 @@ impl Session {
             }
             What::Declare(d) => {
                 let name = &d.names[0].name;
-                let (ty, _) = ddl::data_type(&d.ty, name, self.vars.collation("collation_database"))?;
+                let (ty, _) = ddl::data_type(&d.ty, name, self.vars.collation("collation_database"), &mut self.env())?;
                 let value = match &d.default {
                     None => Ok(Value::Null),
                     Some(e) => self.value(e).await.and_then(|(v, from)| self.converted(&v, &from, &ty, name)),
@@ -344,7 +344,7 @@ impl Session {
                     return Err(Error::new(1325, "Cursor is already open"));
                 }
                 let (rows, columns) = self.small_query(q, &[], Default::default(), usize::MAX).await?;
-                let bytes = rows.iter().map(|r| crate::exec::row_size(r)).sum();
+                let bytes = rows.iter().map(|r| crate::exec::work::row_size(r)).sum();
                 self.programs.call().frame.charge(bytes)?;
                 *self.cursor(*c) = Some(Cursor { rows: rows.into_iter(), types: columns.into_iter().map(|c| c.ty).collect(), bytes });
             }

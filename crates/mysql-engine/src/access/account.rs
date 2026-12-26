@@ -12,6 +12,7 @@
 #[cfg(test)]
 use super::privilege::DYNAMIC;
 use super::privilege::Privileges as P;
+use crate::catalog::keys::{ACCOUNT, ACCOUNT_SETTINGS};
 use crate::error::from_store;
 use async_trait::async_trait;
 use kv_store::{Db, KeyRange, ScanOptions, Span, TxOptions};
@@ -469,9 +470,6 @@ pub struct Accounts {
     turn: tokio::sync::Mutex<()>,
 }
 
-const SETTINGS: u8 = 6;
-const ACCOUNT: u8 = 7;
-
 fn key(who: &Who) -> Vec<u8> {
     [&[ACCOUNT], who.user.as_bytes(), &[0], who.host.as_bytes()].concat()
 }
@@ -522,7 +520,7 @@ impl Accounts {
                 None => vec![],
             };
             let tx = self.db.begin(TxOptions::default()).map_err(from_store)?;
-            if let Some(b) = tx.get(&[SETTINGS]).await.map_err(from_store)? {
+            if let Some(b) = tx.get(&[ACCOUNT_SETTINGS]).await.map_err(from_store)? {
                 known.settings = serde_json::from_slice(&b).map_err(broken)?;
             }
             let mut rows = tx.scan(KeyRange::from(Span::prefix(vec![ACCOUNT])), ScanOptions::default()).map_err(from_store)?;
@@ -622,7 +620,7 @@ impl Draft<'_> {
         }
         if self.new.settings != self.old.settings {
             let bytes = serde_json::to_vec(&self.new.settings).map_err(broken)?;
-            tx.load(vec![SETTINGS].into(), Some(bytes.into())).await.map_err(from_store)?;
+            tx.load(vec![ACCOUNT_SETTINGS].into(), Some(bytes.into())).await.map_err(from_store)?;
         }
         if let Some(d) = &self.accounts.directory {
             for l in self.put.drain(..) {

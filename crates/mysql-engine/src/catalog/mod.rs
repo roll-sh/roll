@@ -149,6 +149,12 @@ pub struct Index {
     /// `USING BTREE`, when it was written.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub using_written: bool,
+    /// A foreign key made it for itself: it goes when another index serves the key.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub implicit: bool,
+    /// `WITH PARSER ngram`, of a FULLTEXT index.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ngram: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,11 +261,11 @@ fn default_collation() -> String {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Relation {
-    Table(Table),
+    Table(Arc<Table>),
     View(View),
     /// A table made for one statement, with its rows: information_schema's.
     #[serde(skip)]
-    Made(Table, Arc<Vec<mysql_types::Row>>),
+    Made(Arc<Table>, Arc<Vec<mysql_types::Row>>),
 }
 
 const KINDS: [(Kind, &str); 25] = [
@@ -393,6 +399,10 @@ pub mod keys {
     const STATS: u8 = 4;
     const CHILD: u8 = 5;
     const PROGRAM: u8 = 6;
+    const TEMPORARY: u8 = 7;
+    /// What `access` keeps: the settings about accounts, and each account.
+    pub const ACCOUNT_SETTINGS: u8 = 8;
+    pub const ACCOUNT: u8 = 9;
     const ROWS: u8 = 16;
 
     pub fn schema(name: &str) -> Vec<u8> {
@@ -424,6 +434,20 @@ pub mod keys {
 
     pub fn children(parent: &crate::names::Name) -> Vec<u8> {
         [&[CHILD], parent.schema.as_bytes(), &[0], parent.name.as_bytes(), &[0]].concat()
+    }
+
+    /// A temporary table that somebody made.
+    pub fn temporary(table: u32) -> Vec<u8> {
+        [&[TEMPORARY][..], &table.to_be_bytes()].concat()
+    }
+
+    pub fn temporaries() -> Vec<u8> {
+        vec![TEMPORARY]
+    }
+
+    /// All indexes of a table.
+    pub fn table(table: u32) -> Vec<u8> {
+        [&[ROWS][..], &table.to_be_bytes()].concat()
     }
 
     /// A routine or an event, by the name `programs::Kind::name` gives it.

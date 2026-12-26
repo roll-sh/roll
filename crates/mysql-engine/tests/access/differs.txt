@@ -75,10 +75,8 @@ users root: show create user frank #2
   | CREATE USER `frank`@`%` IDENTIFIED WITH 'caching_sha2_password' REQUIRE NONE PASSWORD EXPIRE NEVER ACCOUNT LOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT PASSWORD REQUIRE CURRENT DEFAULT ATTRIBUTE '{"team": "blue"}'
 users root: set password = ''
   ! 1819 HY000 Your password does not satisfy the current policy requirements: it is to have at least 12 characters
-columns col: show index from app.t
-  | t | 0 | PRIMARY | 1 | a | A | 0 | NULL | NULL |  | BTREE |  |  | YES | NULL
 columns col: explain select a from app.t
-  | 1 | SIMPLE | t | NULL | ALL | NULL | NULL | NULL | NULL | 1 | 100.00 | NULL
+  | 1 | SIMPLE | t | NULL | ALL | NULL | NULL | NULL | NULL | 4 | 100.00 | NULL
 columns col: checksum table app.t
   ! 1235 42000 This version of MySQL doesn't yet support 'CHECKSUM TABLE'
 meta none_: show databases
@@ -335,14 +333,8 @@ denied nob: cache index app.t in x
   ! 1235 42000 This version of MySQL doesn't yet support 'CACHE INDEX'
 denied nob: select * from information_schema.schemata
   | def | information_schema | utf8mb3 | utf8mb3_general_ci | NULL | NO
-more desc1: show index from app.t
-  | t | 0 | PRIMARY | 1 | a | A | 0 | NULL | NULL |  | BTREE |  |  | YES | NULL
 more ex: explain select * from app.v #3
   | 1 | SIMPLE | t | NULL | ALL | NULL | NULL | NULL | NULL | 2 | 100.00 | NULL
-more ex: drop temporary table app.nosuch
-  ! 1235 42000 This version of MySQL doesn't yet support 'DROP TEMPORARY TABLE'
-more ex: drop temporary table if exists app.t
-  ! 1235 42000 This version of MySQL doesn't yet support 'DROP TEMPORARY TABLE'
 more root: grant proxy on ex to lone
   ! 1235 42000 This version of MySQL doesn't yet support 'proxy users'
 more pf: show tables from information_schema like 'zzz'

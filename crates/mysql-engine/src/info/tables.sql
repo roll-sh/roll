@@ -453,3 +453,6 @@ CREATE TABLE ROLE_ROUTINE_GRANTS (
   `PRIVILEGE_TYPE` set('Execute','Alter Routine','Grant') COLLATE utf8mb3_general_ci NOT NULL,
   `IS_GRANTABLE` varchar(3) COLLATE utf8mb3_general_ci NOT NULL
 );
+CREATE TABLE INNODB_FT_DEFAULT_STOPWORD (
+  `value` varchar(18) COLLATE utf8mb3_general_ci NOT NULL
+);

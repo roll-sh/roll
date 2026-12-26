@@ -2,17 +2,17 @@
 
 use super::*;
 use crate::planner::{self, From, Item, Tree};
-use crate::plan::{Join, Limit, Lock, Node, Op, Order, Output, SetOp, Wait};
+use crate::plan::{Join, Plain, Limit, Lock, Node, Op, Order, Output, SetOp, Wait};
 use crate::{typing, walk};
 use mysql_parser::ast::{JoinKind, JoinOn, Literal, QueryBody, SelectItem, TableRefKind};
 use mysql_types::{Kind, Value};
 use std::ops::Range;
 
-/// The most tables a join has, as the manual says.
-const MAX_TABLES: usize = 61;
-
 /// Its names are the same in any case.
 const INFORMATION: &str = "information_schema";
+
+/// The highest expression of a derived table that is taken into the query around it.
+const MERGED: usize = 24;
 
 impl Binder<'_> {
     /// A statement's own query. [`Fail::Missing`] when relations are to be loaded first.
@@ -28,34 +28,47 @@ impl Binder<'_> {
     pub(super) fn nested(&mut self, q: &ast::Query) -> Bound<(Query, BTreeSet<usize>)> {
         let ctes = self.ctes.len();
         let around = (std::mem::take(&mut self.changing), std::mem::take(&mut self.optional_side));
-        let out = self.with(q);
+        let out = walk::deeper(|| self.with(q));
         (self.changing, self.optional_side) = around;
         self.ctes.truncate(ctes);
-        out
+        match out {
+            Ok((q, _)) if q.depth > crate::plan::DEEPEST => Err(Error::new(1473, "Too high level of nesting for select").into()),
+            out => out,
+        }
     }
 
     fn with(&mut self, q: &ast::Query) -> Bound<(Query, BTreeSet<usize>)> {
         if let Some(w) = &q.with {
-            for t in &w.tables {
-                if w.tables.iter().filter(|o| same_name(&o.name.name, &t.name.name)).count() > 1 {
-                    return Err(Error::new(1066, format!("Not unique table/alias: '{}'", t.name.name)).into());
-                }
-                let query = match w.recursive.then(|| self.recursive(t)).transpose()?.flatten() {
-                    Some(found) => found,
-                    None => self.nested(&t.query)?,
-                };
-                // It is bound out here and run in there, where the rows around it are others.
-                if !query.1.is_empty() {
-                    return Err(Error::unsupported("a common table expression that reads an outer query").into());
-                }
-                let query = renamed(query.0, &t.columns)?;
-                self.ctes.push(Cte { name: t.name.name.clone(), what: CteIs::Query(Arc::new(query)) });
-            }
+            self.common(w)?;
         }
         self.body(&q.body, &q.order_by, q.limit.as_ref(), &q.locking)
     }
 
+    /// WITH's tables, in sight until `ctes` is cut to what it was.
+    pub(super) fn common(&mut self, w: &ast::With) -> Bound<()> {
+        for t in &w.tables {
+            if w.tables.iter().filter(|o| same_name(&o.name.name, &t.name.name)).count() > 1 {
+                return Err(Error::new(1066, format!("Not unique table/alias: '{}'", t.name.name)).into());
+            }
+            let query = match w.recursive.then(|| self.recursive(t)).transpose()?.flatten() {
+                Some(found) => found,
+                None => self.nested(&t.query)?,
+            };
+            // It is bound out here and run in there, where the rows around it are others.
+            if !query.1.is_empty() {
+                return Err(Error::unsupported("a common table expression that reads an outer query").into());
+            }
+            let query = renamed(query.0, &t.columns)?;
+            self.ctes.push(Cte { name: t.name.name.clone(), what: CteIs::Query(Arc::new(query)) });
+        }
+        Ok(())
+    }
+
     fn body(&mut self, body: &QueryBody, order: &[ast::OrderItem], limit: Option<&ast::Limit>, locking: &[ast::Locking]) -> Bound<(Query, BTreeSet<usize>)> {
+        walk::deeper(|| self.body_here(body, order, limit, locking))
+    }
+
+    fn body_here(&mut self, body: &QueryBody, order: &[ast::OrderItem], limit: Option<&ast::Limit>, locking: &[ast::Locking]) -> Bound<(Query, BTreeSet<usize>)> {
         match body {
             QueryBody::Select(s) => self.select(s, order, limit, locking),
             // `(SELECT … LIMIT 1) LIMIT 2`: each has its own.
@@ -105,7 +118,7 @@ impl Binder<'_> {
                 }).collect::<Vec<_>>();
                 let rows = first.root.rows + rest.iter().map(|(_, _, q)| q.root.rows).sum::<f64>();
                 let root = Node { op: Op::Set { first, rest }, rows, cost: rows };
-                self.ordered(Query { root, width: 0, columns, subqueries: Arc::from([]) }, reads, order, limit)
+                self.ordered(Query::new(root, 0, columns, Arc::from([])), reads, order, limit)
             }
         }
     }
@@ -140,10 +153,11 @@ impl Binder<'_> {
             // Its expressions number their own subqueries: it stays a query of its own.
             let rows = q.root.rows;
             let op = Op::Set { first: Arc::new(q), rest: vec![] };
-            q = Query { root: Node { op, rows, cost: rows }, width: 0, columns, subqueries: Arc::from([]) };
+            q = Query::new(Node { op, rows, cost: rows }, 0, columns, Arc::from([]));
         }
         q.subqueries = b.subqueries.into();
         q.root = planner::sort_and_limit(q.root, by, limit);
+        q.measure();
         let mut reads = reads;
         reads.extend(b.reads);
         Ok((q, reads))
@@ -164,29 +178,27 @@ impl Binder<'_> {
             let columns = exprs.iter().enumerate().map(|(i, e)| Output::plain(format!("column_{i}"), e)).collect();
             reads.extend(b.reads);
             let one = Node { op: Op::One, rows: 1.0, cost: 0.0 };
-            arms.push(Query { root: planner::project(one, exprs), width: 0, columns, subqueries: b.subqueries.into() });
+            arms.push(Query::new(planner::project(one, exprs), 0, columns, b.subqueries.into()));
         }
         let columns = one_shape(&mut arms, self.types)?;
         let mut arms = arms.into_iter().map(Arc::new);
         let first = arms.next().unwrap();
         let rest: Vec<_> = arms.map(|q| (SetOp::Union, true, q)).collect();
         let n = (rest.len() + 1) as f64;
-        Ok((Query { root: Node { op: Op::Set { first, rest }, rows: n, cost: n }, width: 0, columns, subqueries: Arc::from([]) }, reads))
+        Ok((Query::new(Node { op: Op::Set { first, rest }, rows: n, cost: n }, 0, columns, Arc::from([])), reads))
     }
 
     fn select(&mut self, s: &ast::Select, order: &[ast::OrderItem], limit: Option<&ast::Limit>, locking: &[ast::Locking]) -> Bound<(Query, BTreeSet<usize>)> {
         self.blocks.push(Block::default());
         let out = self.select_in(s, order, limit, locking);
         let b = self.blocks.pop().unwrap();
-        out.map(|(root, columns)| (Query { root, width: b.width, columns, subqueries: b.subqueries.into() }, b.reads))
+        out.map(|(root, columns, plain)| (Query { plain, ..Query::new(root, b.width, columns, b.subqueries.into()) }, b.reads))
     }
 
-    fn select_in(&mut self, s: &ast::Select, order: &[ast::OrderItem], limit: Option<&ast::Limit>, locking: &[ast::Locking]) -> Bound<(Node, Vec<Output>)> {
+    fn select_in(&mut self, s: &ast::Select, order: &[ast::OrderItem], limit: Option<&ast::Limit>, locking: &[ast::Locking]) -> Bound<(Node, Vec<Output>, Option<Arc<Plain>>)> {
+        let varying = self.varying;
         if s.options.calc_found_rows {
             return Err(Error::unsupported("SQL_CALC_FOUND_ROWS").into());
-        }
-        if s.rollup {
-            return Err(Error::unsupported("WITH ROLLUP").into());
         }
         let mut from = From::default();
         let star = self.from_clause(&s.from, &mut from)?;
@@ -201,6 +213,9 @@ impl Binder<'_> {
         let items = self.items(&s.items, &star)?;
         self.block().aliases = items.iter().map(|i| (i.name.clone(), i.ast.clone())).collect();
 
+        if s.options.no_cache {
+            self.note(s.span, 1681, "'SQL_NO_CACHE' is deprecated and will be removed in a future release.");
+        }
         self.block().window_names = s.windows.clone();
         let groups = !s.group_by.is_empty()
             || items.iter().any(|i| walk::aggregates(&i.ast))
@@ -214,10 +229,11 @@ impl Binder<'_> {
             };
             let key = self.during("group statement", Phase::Input, |b| b.expr(&e))?;
             let keys = &mut self.block().keys;
-            if !keys.contains(&key) {
+            if s.rollup || !keys.contains(&key) {
                 keys.push(key);
             }
         }
+        self.block().rollup = s.rollup;
         let phase = if groups { Phase::Group } else { Phase::Input };
 
         let mut exprs = Vec::with_capacity(items.len());
@@ -261,19 +277,39 @@ impl Binder<'_> {
                     })
                 }
             };
-            if at >= width && s.options.distinct {
-                return Err(Error::new(3065, format!("Expression #{} of ORDER BY clause is not in SELECT list, references column which is not in SELECT list; this is incompatible with DISTINCT", n + 1)).into());
+            if at >= width && s.options.distinct && self.settings.only_full_group_by {
+                let b = self.block();
+                // Over groups a slot is a key's, or an aggregate's.
+                let named = exprs[at].slots().first().and_then(|s| if groups { b.keys.get(*s)?.slots().first().copied() } else { Some(*s) });
+                let named = named.map_or(String::new(), |s| format!("'{}' ", b.name_of(s)));
+                return Err(Error::new(3065, format!("Expression #{} of ORDER BY clause is not in SELECT list, references column {named}which is not in SELECT list; this is incompatible with DISTINCT", n + 1)).into());
             }
             let e = &exprs[at];
             by.push(Order { expr: Expr { kind: ExprKind::Slot(at), ..e.clone() }, desc: o.desc });
         }
         let limit = limit.map(|l| self.limit(l)).transpose()?;
 
+        self.place_keys(&mut from.items)?;
         let b = self.blocks.last_mut().unwrap();
         from.width = b.width;
-        from.used = std::mem::take(&mut b.used);
+        from.limited = limit.is_some();
+        from.straight = s.options.straight_join;
+        let (mut keys, mut aggregates) = (std::mem::take(&mut b.keys), std::mem::take(&mut b.aggregates));
+        let mut windows = std::mem::take(&mut b.windows);
+
+        // Everything that reads a row of the join: what stands over groups reads theirs.
+        let merged = planner::merge(&mut from, &b.lent);
+        let mut over: Vec<&mut Expr> = keys.iter_mut().chain(aggregates.iter_mut().flat_map(|a| a.exprs_mut())).collect();
+        if !groups {
+            over.extend(exprs.iter_mut().chain(&mut having).chain(windows.iter_mut().flat_map(|w| w.exprs_mut())));
+        }
+        over.iter_mut().for_each(|e| planner::put(e, &merged));
+        planner::unnest(&mut from, &b.subqueries);
+        from.used = over.iter().map(|e| &**e).chain(from.conditions()).flat_map(|e| e.slots()).chain(b.lent.iter().copied()).filter(|s| *s < from.width).collect();
+        b.width = from.width;
+
         // An index can give the order when every key is a column as it is stored.
-        if !groups && !s.options.distinct && b.windows.is_empty() {
+        if !groups && !s.options.distinct && windows.is_empty() {
             from.order = by.iter().map(|o| match (&o.expr.kind, o.desc) {
                 (ExprKind::Slot(at), desc) => match exprs[*at].kind {
                     ExprKind::Slot(n) => Some((n, desc)),
@@ -282,15 +318,19 @@ impl Binder<'_> {
                 _ => None,
             }).collect::<Option<Vec<_>>>().unwrap_or_default();
         }
-        from.limited = limit.is_some();
-        from.straight = s.options.straight_join;
-        let (keys, aggregates) = (std::mem::take(&mut b.keys), std::mem::take(&mut b.aggregates));
-        let mut windows = std::mem::take(&mut b.windows);
         window::settle(&mut exprs, &mut windows, if groups { keys.len() + aggregates.len() } else { b.width });
+
+        // A block that names this one in FROM may take it in, when it is a join and nothing more.
+        let simple = !groups && !s.options.distinct && !s.options.straight_join && windows.is_empty() && having.is_empty() && by.is_empty() && limit.is_none();
+        let alone = b.subqueries.is_empty() && b.reads.is_empty() && self.varying == varying && from.tree.is_some()
+            && from.items.iter().all(|i| matches!(i, Item::Table { lock: None, .. } | Item::Derived { lateral: false, .. } | Item::Working { .. } | Item::Rows { .. }));
+        // (Expressions taken in stand inside others: they may not be high themselves.)
+        let alone = alone && exprs.iter().chain(from.conditions()).all(|e| e.height() <= MERGED);
+        let plain = (simple && alone && !self.rereads).then(|| Arc::new(Plain { from: from.clone(), exprs: exprs.clone() }));
 
         let planner::Planned { mut node, ordered } = planner::join(from);
         if groups {
-            node = planner::aggregate(node, keys, aggregates);
+            node = planner::aggregate(node, keys, aggregates, s.rollup);
         }
         node = planner::filter(node, having);
         if !windows.is_empty() {
@@ -303,7 +343,7 @@ impl Binder<'_> {
         if ordered {
             by.clear();
         }
-        Ok((planner::sort_and_limit(node, by, limit), columns))
+        Ok((planner::sort_and_limit(node, by, limit), columns, plain))
     }
 
     /// The tables between commas, joined; and the columns `*` has of them, in order.
@@ -430,6 +470,18 @@ impl Binder<'_> {
         Ok(Limit { offset: l.offset.as_ref().map(&mut one).transpose()?, count: one(&l.count)? })
     }
 
+    /// The scans that give the clustered keys MATCH needs.
+    pub(super) fn place_keys(&mut self, items: &mut [Item]) -> Bound<()> {
+        for (first, key) in &self.block().row_keys {
+            let its = items.iter_mut().find_map(|i| match i {
+                Item::Table { first_slot, key_slot, .. } if first_slot == first => Some(key_slot),
+                _ => None,
+            });
+            *its.ok_or_else(|| Error::new(1214, "The used table type doesn't support FULLTEXT indexes"))? = Some(*key);
+        }
+        Ok(())
+    }
+
     fn lock_items(&mut self, locking: &[ast::Locking], items: &mut [Item]) -> Bound<()> {
         for l in locking {
             let lock = Lock {
@@ -466,19 +518,17 @@ impl Binder<'_> {
 
     /// A table reference: its place in the join, and the columns `*` has of it, in order.
     fn table_ref(&mut self, t: &ast::TableRef, items: &mut Vec<Item>) -> Bound<(Tree, Vec<(usize, usize)>)> {
+        walk::deeper(|| self.table_ref_here(t, items))
+    }
+
+    fn table_ref_here(&mut self, t: &ast::TableRef, items: &mut Vec<Item>) -> Bound<(Tree, Vec<(usize, usize)>)> {
         match &t.kind {
             TableRefKind::Table(n) => self.named(n, items),
             TableRefKind::Derived { lateral, query, alias, columns } => {
                 let (q, reads) = self.derived(*lateral, |s| s.nested(query))?;
-                let q = renamed(q, columns)?;
-                let columns = q.columns.iter().map(Column::of).collect();
-                let slots = self.add(None, alias.name.clone(), columns)?;
-                let lateral = reads.contains(&(self.blocks.len() - 1));
-                let me = self.blocks.len() - 1;
-                self.block().reads.extend(reads.into_iter().filter(|r| *r != me));
-                Ok(self.item(items, Item::Derived { slots, query: Arc::new(q), lateral }))
+                self.derived_item(renamed(q, columns)?, reads, alias.name.clone(), items)
             }
-            TableRefKind::JsonTable(_) => Err(Error::unsupported("JSON_TABLE").into()),
+            TableRefKind::JsonTable(j) => self.json_table(j, items),
             TableRefKind::List(list) => {
                 let mut out: Option<(Tree, Vec<_>)> = None;
                 for t in list {
@@ -562,6 +612,16 @@ impl Binder<'_> {
         }
     }
 
+    /// A query as a table of the block, and which blocks it reads.
+    pub(super) fn derived_item(&mut self, q: Query, reads: BTreeSet<usize>, alias: String, items: &mut Vec<Item>) -> Bound<(Tree, Vec<(usize, usize)>)> {
+        let columns = q.columns.iter().map(Column::of).collect();
+        let slots = self.add(None, alias, columns)?;
+        let me = self.blocks.len() - 1;
+        let lateral = reads.contains(&me);
+        self.block().reads.extend(reads.into_iter().filter(|r| *r != me));
+        Ok(self.item(items, Item::Derived { slots, query: Arc::new(q), lateral }))
+    }
+
     /// A side of a join, which may be the one that may be missing.
     fn on_side(&mut self, optional: bool, t: &ast::TableRef, items: &mut Vec<Item>) -> Bound<(Tree, Vec<(usize, usize)>)> {
         let before = self.optional_side;
@@ -594,9 +654,7 @@ impl Binder<'_> {
     /// A column of the block by its place, as an input row has it.
     fn at(&mut self, (t, c): (usize, usize)) -> Expr {
         let b = self.block();
-        let (e, used) = b.input(t, c);
-        b.used.extend(used);
-        e
+        b.input(t, c)
     }
 
     fn named(&mut self, n: &ast::NamedTable, items: &mut Vec<Item>) -> Bound<(Tree, Vec<(usize, usize)>)> {
@@ -638,7 +696,12 @@ impl Binder<'_> {
         };
         match &*relation {
             Relation::Table(t) => {
-                let table = Arc::new(t.clone());
+                for i in n.index_hints.iter().flat_map(|h| &h.indexes) {
+                    if t.index(&i.name).is_none() {
+                        return Err(Error::new(1176, format!("Key '{}' doesn't exist in table '{alias}'", i.name)).into());
+                    }
+                }
+                let table = t.clone();
                 let asks = self.asks(&name);
                 let slots = self.add_table(&table, alias.clone(), Some(name.schema.clone()))?;
                 let t = self.block().tables.last_mut().unwrap();
@@ -648,7 +711,7 @@ impl Binder<'_> {
             }
             Relation::Made(t, rows) => {
                 let asks = self.asks(&name);
-                let slots = self.add_table(&Arc::new(t.clone()), alias, Some(name.schema.clone()))?;
+                let slots = self.add_table(t, alias, Some(name.schema.clone()))?;
                 self.block().tables.last_mut().unwrap().asks = asks.then_some(name);
                 Ok(self.item(items, Item::Rows { slots, rows: rows.clone() }))
             }
@@ -700,11 +763,11 @@ impl Binder<'_> {
         let columns = base.columns.clone();
         let rows = base.root.rows * 10.0;
         let op = Op::Recursive { base: Arc::new(base), step: Arc::new(step), distinct: !s.rest[split].all, id };
-        Ok(Some((Query { root: Node { op, rows, cost: rows }, width: 0, columns, subqueries: Arc::from([]) }, reads)))
+        Ok(Some((Query::new(Node { op, rows, cost: rows }, 0, columns, Arc::from([])), reads)))
     }
 
     /// Bind a derived table: it sees the block's tables only when it is LATERAL.
-    fn derived<T>(&mut self, lateral: bool, f: impl FnOnce(&mut Self) -> Bound<T>) -> Bound<T> {
+    pub(super) fn derived<T>(&mut self, lateral: bool, f: impl FnOnce(&mut Self) -> Bound<T>) -> Bound<T> {
         let hidden = if lateral { vec![] } else { self.hide(0..self.blocks.last().unwrap().tables.len()) };
         let b = self.block();
         let phase = std::mem::replace(&mut b.phase, Phase::Input);
@@ -754,8 +817,8 @@ impl Binder<'_> {
         if b.tables.iter().any(|t| !t.hidden && t.alias == alias && (t.schema == schema || t.schema.is_none() || schema.is_none())) {
             return Err(Error::new(1066, format!("Not unique table/alias: '{alias}'")).into());
         }
-        if b.tables.len() == MAX_TABLES {
-            return Err(Error::new(1116, format!("Too many tables; MySQL can only use {MAX_TABLES} tables in a join")).into());
+        if b.tables.len() == planner::MAX_TABLES {
+            return Err(Error::new(1116, format!("Too many tables; MySQL can only use {} tables in a join", planner::MAX_TABLES)).into());
         }
         let slots = b.width..b.width + columns.len();
         b.width = slots.end;
@@ -805,6 +868,7 @@ impl Query {
             a.ty = b.ty.clone();
         }
         self.root = planner::project(self.root, exprs);
+        self.plain = None;
         Ok(self)
     }
 }

@@ -440,3 +440,34 @@ async fn views_triggers_and_routines_do_what_their_definer_may() {
     assert_eq!(code(&mut root, "CREATE FUNCTION app.top() RETURNS INT DETERMINISTIC RETURN 7").await, 0);
     assert_eq!(code(&mut user, "SELECT app.top()").await, 1370);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_temporary_table_is_its_makers_and_opens_nothing_else() {
+    let s = with_root(&Arc::default()).await;
+    let mut root = log_in(&s.engine, "root", None).await.unwrap();
+    let code = async |s: &mut Session, sql: &str| s.execute(sql.as_bytes(), &mut Text::default()).await.map_or_else(|e| e.code, |_| 0);
+    for sql in [
+        "CREATE DATABASE app", "CREATE TABLE app.t (a INT)", "INSERT INTO app.t VALUES (1)", "CREATE USER poor, user", "GRANT CREATE VIEW, SELECT ON app.* TO poor",
+    ] {
+        assert_eq!(code(&mut root, sql).await, 0, "{sql}");
+    }
+    let mut poor = log_in(&s.engine, "poor", None).await.unwrap();
+    assert_eq!(code(&mut poor, "CREATE VIEW app.v AS SELECT a FROM app.t").await, 0);
+    for sql in ["REVOKE SELECT ON app.* FROM poor", "GRANT CREATE TEMPORARY TABLES ON app.* TO user", "GRANT SELECT ON app.v TO user", "CREATE SQL SECURITY INVOKER VIEW app.w AS SELECT a FROM app.t", "GRANT SELECT ON app.w TO user"] {
+        assert_eq!(code(&mut root, sql).await, 0, "{sql}");
+    }
+    let mut user = log_in(&s.engine, "user", None).await.unwrap();
+    assert_eq!(code(&mut user, "SELECT a FROM app.t").await, 1142);
+    for sql in ["CREATE TEMPORARY TABLE app.t (a INT)", "INSERT INTO app.t VALUES (7)", "UPDATE app.t SET a = 8", "SELECT * FROM app.t FOR UPDATE", "DESCRIBE app.t"] {
+        assert_eq!(code(&mut user, sql).await, 0, "{sql}");
+    }
+    assert_eq!(answer(&mut user, "SELECT a FROM app.t").await, ["| 8"]);
+    // Neither those who look at the table of the name through a view, nor the name itself.
+    assert_eq!(code(&mut user, "SELECT a FROM app.v").await, 1356);
+    assert_eq!(code(&mut user, "SELECT a FROM app.w").await, 1356);
+    assert_eq!(code(&mut user, "LOCK TABLES app.t READ").await, 1044);
+    assert_eq!(code(&mut user, "DROP VIEW app.t").await, 1142);
+    assert_eq!(code(&mut user, "DROP TABLE app.t").await, 0);
+    assert_eq!(code(&mut user, "DROP TABLE app.t").await, 1142, "now it is the other one");
+    assert_eq!(answer(&mut root, "SELECT a FROM app.t").await, ["| 1"]);
+}

@@ -123,6 +123,9 @@ struct Variable {
     value: Value,
 }
 
+/// What one call's variables and cursors may keep: they stay in memory while it runs.
+const KEPT: usize = 16 << 20;
+
 /// Its rows are read when it is opened, as they are then.
 struct Cursor {
     rows: std::vec::IntoIter<Row>,
@@ -161,7 +164,9 @@ pub fn ends_transaction() -> Error {
 pub fn read(text: &[u8], made: &Made) -> Result<ast::Statement> {
     let mut vars = Vars::default();
     vars.set_made(made)?;
-    Ok(mysql_parser::parse(text, &vars.parser(false)).map_err(from_parser)?.statement)
+    let parsed = mysql_parser::parse(text, &vars.parser(false)).map_err(from_parser)?;
+    crate::walk::check_kept(parsed.height)?;
+    Ok(parsed.statement)
 }
 
 impl TriggerRow {
@@ -221,9 +226,8 @@ impl Frame {
 
     fn charge(&mut self, bytes: usize) -> Result<()> {
         self.bytes += bytes;
-        let limit = crate::statement::MEMORY;
-        if self.bytes > limit {
-            return Err(Error::new(3170, format!("Memory capacity of {limit} bytes for a stored program's variables and cursors exceeded.")));
+        if self.bytes > KEPT {
+            return Err(Error::new(3170, format!("Memory capacity of {KEPT} bytes for a stored program's variables and cursors exceeded.")));
         }
         Ok(())
     }
@@ -327,6 +331,8 @@ impl Session {
         // Definitions they used stay as they are until the transaction ends.
         self.transaction.names.append(&mut s.transaction.names);
         self.vars = std::mem::take(&mut s.vars);
+        self.temporary = std::mem::take(&mut s.temporary);
+        self.transaction.holds |= s.transaction.holds;
         self.counts = std::mem::take(&mut s.counts);
     }
 

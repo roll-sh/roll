@@ -7,6 +7,7 @@ use crate::processes::{Processes, Sleepers};
 use crate::status::Status;
 use crate::catalog::store::Catalog;
 use crate::error::from_store;
+use crate::exec::work::Work;
 use crate::names::Names;
 use crate::session::Session;
 use kv_store::{Db, Store};
@@ -24,6 +25,9 @@ pub struct Options {
     /// The control plane's side of the database's users. Without one there are no passwords for users
     /// made in SQL, and the logins that come are all its own ([`Access::Full`], [`Access::ReadOnly`]).
     pub directory: Option<Arc<dyn Directory>>,
+    /// The node's too, or its owner's share of that ([`Work::share`]): what all statements work in. The
+    /// database gets a share of its own.
+    pub work: Arc<Work>,
     /// Its connections that sleep, for the process list and KILL. `None`: there are none.
     pub sleepers: Option<Arc<dyn Sleepers>>,
     /// Where the memory of its sessions is counted; without it they may keep what they like.
@@ -31,6 +35,7 @@ pub struct Options {
 }
 
 pub struct Engine {
+    pub(crate) work: Arc<Work>,
     tenant: String,
     pub(crate) db: Db,
     pub(crate) catalog: Catalog,
@@ -50,7 +55,7 @@ impl Engine {
         let catalog = Catalog::new(db.clone());
         let accounts = Accounts::new(db.clone(), options.directory);
         Ok(Arc::new(Engine {
-            tenant: options.tenant, db, catalog, accounts,
+            work: options.work.database(), tenant: options.tenant, db, catalog, accounts,
             names: Arc::new(Names::new("Waiting for table metadata lock")),
             user_locks: Arc::new(Names::new("User lock")),
             processes: Processes::new(options.sleepers),

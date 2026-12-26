@@ -13,8 +13,9 @@ use crate::names::Name;
 use mysql_parser::ast::{self, AlterAction, Flush, MaintenanceTask, PrivilegeLevel, RoutineKind, Scope, SetItem, Show, StatementKind as S, TableElement};
 use mysql_types::{Error, Result};
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
+#[derive(Clone)]
 pub struct Rights {
     pub who: Who,
     /// Where the client is: some messages have it in place of the account's host.
@@ -28,7 +29,12 @@ pub struct Rights {
     admin: BTreeSet<Who>,
     /// Partial revokes are on: a schema's name in a grant is no pattern.
     literal: bool,
+    own: Own,
 }
+
+/// The session's temporary tables. Whoever made one may do with its rows what they like, as the
+/// session or in a program it runs; a view never means one.
+pub type Own = Arc<RwLock<BTreeSet<Name>>>;
 
 /// The variables a session may set for itself only with a privilege.
 const GUARDED: [&str; 8] = [
@@ -41,8 +47,8 @@ pub fn needs_one_of(names: &str) -> Error {
 }
 
 impl Rights {
-    pub fn new(known: &Known, account: &Arc<Account>, roles: BTreeSet<Who>, client: &str) -> Rights {
-        let mut r = Rights { roles, literal: known.settings.partial_revokes, ..Rights::fixed(account.clone(), client) };
+    pub fn new(known: &Known, account: &Arc<Account>, roles: BTreeSet<Who>, client: &str, own: Own) -> Rights {
+        let mut r = Rights { roles, literal: known.settings.partial_revokes, own, ..Rights::fixed(account.clone(), client) };
         let may = known.roles_of(account);
         for a in known.closure(r.roles.intersection(&may).cloned()) {
             r.grants.with(&a.grants);
@@ -53,7 +59,7 @@ impl Rights {
 
     /// Those of an account by itself, whatever the catalog has: roll's own requests.
     pub fn fixed(account: Arc<Account>, client: &str) -> Rights {
-        Rights { who: account.who.clone(), client: client.into(), roles: BTreeSet::new(), grants: account.grants.clone(), admin: admin_of(&account).collect(), account, literal: false }
+        Rights { who: account.who.clone(), client: client.into(), roles: BTreeSet::new(), grants: account.grants.clone(), admin: admin_of(&account).collect(), account, literal: false, own: Own::default() }
     }
 
     /// Those of the definer of a view or a stored program, for one who uses it. 1449 when it is gone,
@@ -68,7 +74,17 @@ impl Rights {
             None => return Err(self.no_server()),
         };
         let client = if account.who == self.who { &self.client } else { &account.who.host };
-        Ok(Rights::new(known, &account, known.roles_at_login(&account), client).into())
+        Ok(Rights::new(known, &account, known.roles_at_login(&account), client, self.own.clone()).into())
+    }
+
+    /// The same, for what a view names.
+    pub fn in_view(self: &Arc<Self>) -> Arc<Rights> {
+        if self.own.read().unwrap().is_empty() { self.clone() } else { Rights { own: Own::default(), ..(**self).clone() }.into() }
+    }
+
+    /// The session's temporary tables, for whoever makes and drops them.
+    pub fn own(&self) -> &Own {
+        &self.own
     }
 
     /// The account's own, without its roles'.
@@ -97,6 +113,11 @@ impl Rights {
 
     /// On the whole of a table.
     pub fn table(&self, n: &Name) -> P {
+        self.granted(n) | if self.own.read().unwrap().contains(n) { P::DATA | P::DROP } else { P::NONE }
+    }
+
+    /// On what everybody calls so, whatever this session has of the name.
+    fn granted(&self, n: &Name) -> P {
         self.schema(&n.schema) | self.grants.on_table(&n.schema, &n.name).map_or(P::NONE, |t| t.all)
     }
 
@@ -179,6 +200,12 @@ impl Rights {
             _ if always(&n.schema) => Err(self.no_schema(&n.schema)),
             _ => Err(self.denied(&missing.text(), &n.name)),
         }
+    }
+
+    /// The same, of a table that isn't one of the session's own.
+    fn on_granted(&self, n: &Name, wanted: P) -> Result<()> {
+        let missing = wanted - self.granted(n);
+        if missing.is_empty() || is_open(n) { Ok(()) } else { Err(self.denied(&missing.text(), &n.name)) }
     }
 
     /// A table a statement names, of which it changes or reads some columns. Where the answer hangs
@@ -359,7 +386,8 @@ impl Rights {
             S::RenameTable(pairs) => pairs.iter().try_for_each(|(old, new)| self.rename(&full(old)?, &full(new)?)),
             // One's own temporary tables are one's own to drop.
             S::DropTable { temporary: true, .. } => Ok(()),
-            S::DropTable { names, .. } | S::DropView { names, .. } => names.iter().try_for_each(|n| self.on_table(&full(n)?, P::DROP)),
+            S::DropTable { names, .. } => names.iter().try_for_each(|n| self.on_table(&full(n)?, P::DROP)),
+            S::DropView { names, .. } => names.iter().try_for_each(|n| self.on_granted(&full(n)?, P::DROP)),
             S::TruncateTable(n) => self.on_table(&full(n)?, P::DROP),
             S::CreateIndex(c) => self.on_table(&full(&c.table)?, P::INDEX),
             S::DropIndex { table, .. } => self.on_table(&full(table)?, P::INDEX),
@@ -427,7 +455,7 @@ impl Rights {
             S::LockTables(list) => list.iter().try_for_each(|l| {
                 let n = full(&l.table)?;
                 self.on_schema(&n.schema, P::LOCK_TABLES)?;
-                self.on_table(&n, P::SELECT)
+                self.on_granted(&n, P::SELECT)
             }),
 
             S::Set(items) => items.iter().try_for_each(|i| match i {

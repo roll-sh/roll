@@ -55,18 +55,20 @@ impl Session {
                 self.filtered(&columns, rows, filter.as_ref(), more, sink).await
             }
             Show::Columns { full, table, filter, .. } => {
-                let t = self.described(table).await?;
+                let t = self.table_seen(table).await?;
                 self.filtered(&column_titles(*full), column_rows(&t, *full)?, filter.as_ref(), more, sink).await
             }
             Show::Index { table, filter, .. } => {
-                if filter.is_some() {
-                    return Err(Error::unsupported("SHOW INDEX ... WHERE"));
+                let mut t = self.table_named(table).await?;
+                // Counted now: it is a look at the first entries of each index.
+                // (A view has none.)
+                if !t.indexes.is_empty() {
+                    t.stats = Some(Arc::new(crate::upkeep::sample(&self.engine.db, &t).await?));
                 }
-                let t = self.table_named(table).await?;
                 let mut columns: Vec<Column> = [("Table", 64), ("Non_unique", 0), ("Key_name", 64), ("Seq_in_index", 0), ("Column_name", 64), ("Collation", 1), ("Cardinality", 0), ("Sub_part", 0), ("Packed", 1), ("Null", 3), ("Index_type", 11), ("Comment", 8), ("Index_comment", 2048), ("Visible", 3), ("Expression", 1024)]
                     .iter().map(|(n, w)| if *w == 0 { int_column(n) } else { text_column(n, *w) }).collect();
                 nullable(&mut columns, &["Column_name", "Collation", "Cardinality", "Sub_part", "Packed", "Expression"]);
-                self.table(&columns, index_rows(&t), more, sink).await
+                self.filtered(&columns, index_rows(&t), filter.clone().map(ShowFilter::Where).as_ref(), more, sink).await
             }
             Show::CreateTable(name) => {
                 let n = self.full_name(name)?;
@@ -76,7 +78,11 @@ impl Session {
                             Some(_) => self.engine.db.counter(t.id as u64).await.map_err(from_store)?.next(),
                             None => 1,
                         };
-                        let row = vec![text(&t.name), text(&create_table(t, next)?)];
+                        let mut sql = create_table(t, next)?;
+                        if self.temporary.get(&n).is_some() {
+                            sql.insert_str("CREATE ".len(), "TEMPORARY ");
+                        }
+                        let row = vec![text(&t.name), text(&sql)];
                         self.table(&[text_column("Table", 64), text_column("Create Table", 1024)], vec![row], more, sink).await
                     }
                     Relation::View(v) => {
@@ -223,7 +229,7 @@ impl Session {
     }
 
     /// A table with those of its columns that the session may know of.
-    async fn described(&mut self, name: &ast::ObjectName) -> Result<Table> {
+    async fn table_seen(&mut self, name: &ast::ObjectName) -> Result<Table> {
         let mut t = self.table_named(name).await?;
         let n = self.full_name(name)?;
         t.columns.retain(|c| !self.rights.column_shown(&n, &c.name).is_empty());
@@ -240,7 +246,7 @@ impl Session {
     }
 
     pub(crate) async fn describe_table(&mut self, table: &ast::ObjectName, column: Option<&DescribeColumn>, more: bool, sink: &mut dyn Sink) -> Result<()> {
-        let t = self.described(table).await?;
+        let t = self.table_seen(table).await?;
         let filter = match column {
             None => None,
             // A name's `_` and `%` are wild here too.
@@ -272,7 +278,7 @@ impl Session {
         let name = Name { schema: String::new(), name: "show".into() };
         let mut table = Table::NONE;
         (table.name, table.next_column, table.columns) = (name.name.clone(), made.len() as u32, made);
-        let relations = [(name, Some(Arc::new(Relation::Made(table, Arc::new(rows)))))].into();
+        let relations = [(name, Some(Arc::new(Relation::Made(Arc::new(table), Arc::new(rows)))))].into();
         let from = ast::NamedTable { name: ast::ObjectName { schema: Some(ident("")), name: ident("show") }, partitions: vec![], alias: None, index_hints: vec![] };
         let select = ast::Select {
             hints: vec![], options: Default::default(), items: vec![ast::SelectItem::Wildcard { schema: None, table: None, span }],
@@ -298,6 +304,9 @@ impl Session {
         if crate::info::is_system(&n.schema) {
             return self.information(n).await.map(Arc::new);
         }
+        if let Some(t) = self.temporary.get(n) {
+            return Ok(t.clone());
+        }
         let _held = self.lock_name(n.clone(), Mode::Use).await?;
         match self.engine.catalog.relation(&n.schema, &n.name).await? {
             Some(r) => Ok(r),
@@ -308,8 +317,8 @@ impl Session {
 
     async fn table_named(&mut self, name: &ast::ObjectName) -> Result<Table> {
         match &*self.relation_named(&self.full_name(name)?).await? {
-            Relation::Table(t) => Ok(t.clone()),
-            Relation::Made(t, _) => Ok(t.clone()),
+            Relation::Table(t) => Ok((**t).clone()),
+            Relation::Made(t, _) => Ok((**t).clone()),
             Relation::View(v) => {
                 let t = self.view_table(v).await;
                 self.statement_ended(&t).await?;
@@ -426,6 +435,9 @@ pub fn create_table(t: &Table, next: u64) -> Result<String> {
             _ => format!("KEY {}", quoted(&i.name)),
         };
         let mut l = format!("  {head} ({})", parts.join(","));
+        if i.ngram {
+            l.push_str(" /*!50100 WITH PARSER `ngram` */ ");
+        }
         if i.using_written {
             l.push_str(" USING BTREE");
         }
@@ -547,7 +559,7 @@ fn index_rows(t: &Table) -> Vec<Row> {
                 Value::str(&i.name),
                 Value::UInt(n as u64 + 1),
                 c.map_or(Value::Null, |c| Value::str(&c.name)),
-                Value::str(if p.desc { "D" } else { "A" }),
+                if i.kind == IndexKind::FullText { Value::Null } else { Value::str(if p.desc { "D" } else { "A" }) },
                 Value::UInt(distinct),
                 p.prefix.map_or(Value::Null, |n| Value::UInt(n as u64)),
                 Value::Null,

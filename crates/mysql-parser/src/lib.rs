@@ -64,6 +64,8 @@ pub struct Parsed {
     pub statement: ast::Statement,
     /// How many `?` it has.
     pub params: u32,
+    /// How high its tree is, about: who clones or drops one of many levels needs the stack for them.
+    pub height: u32,
     /// Where the text after its `;` begins, or `None` when nothing but blanks and comments follows.
     pub next: Option<usize>,
 }
