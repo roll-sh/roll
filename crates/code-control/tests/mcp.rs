@@ -2034,6 +2034,7 @@ async fn agent_tools_drive_a_machine_like_their_routes() {
                 let command = *command;
                 let result = match &command {
                     Command::RunInterrupt { .. } => Reply::Error(ReplyError { code: ErrorCode::Conflict, message: "nothing to interrupt".into() }),
+                    Command::MessageSend { text, .. } if text == "lost" => Reply::Error(ReplyError { code: ErrorCode::Internal, message: "stopped half way".into() }),
                     _ => Reply::Created { id: "thr_new".into() },
                 };
                 let _ = seen_tx.send((id.clone(), by, command));
@@ -2086,9 +2087,10 @@ async fn agent_tools_drive_a_machine_like_their_routes() {
     // The daemon's error is a result.
     let interrupted = c.tool("interrupt_agent_thread", json!({ "owner": "acme", "machine": "box", "thread": "thr_a" })).await;
     assert_eq!((interrupted["type"].as_str(), interrupted["code"].as_str()), (Some("error"), Some("conflict")), "{interrupted}");
-    let (id, _, cmd) = seen.recv().await.unwrap();
-    assert!(matches!(cmd, Command::RunInterrupt { .. }));
-    assert_eq!(interrupted["command_id"], id.as_str(), "what to repeat it with, never to run it twice");
+    assert!(matches!(seen.recv().await.unwrap().2, Command::RunInterrupt { .. }));
+    assert!(interrupted.get("command_id").is_none(), "it's final: the same id would get it again");
+    let lost = c.tool("send_agent_message", json!({ "owner": "acme", "machine": "box", "thread": "thr_a", "text": "lost" })).await;
+    assert_eq!(lost["command_id"], seen.recv().await.unwrap().0.as_str(), "what to repeat it with, never to run it twice: {lost}");
 
     // The routes' refusals are failures.
     assert!(c.tool_err("send_agent_message", json!({ "owner": "acme", "machine": "nope", "thread": "thr_a", "text": "x" })).await.starts_with("not found"));
