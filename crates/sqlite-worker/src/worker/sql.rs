@@ -285,7 +285,7 @@ impl Sql {
                 waiting = 0;
             }
         }
-        let rows_read = unsafe { sys::rows_read(p.0) }.max(0) as u64;
+        let (rows_read, entries) = unsafe { (sys::rows_read(p.0).max(0) as u64, if readonly { 0 } else { sys::index_rows(p.0).max(0) as u64 }) };
         // (Ends a statement that has more rows, and commits what it wrote.)
         let rc = unsafe { sys::reset(p.0) };
         if rc != ffi::SQLITE_OK {
@@ -294,12 +294,12 @@ impl Sql {
         if !rows.is_empty() {
             self.send(&FromWorker::Rows { rows, version: self.connection().version })?;
         }
-        let rows_written = unsafe { sys::total_changes64(self.db) } - before;
+        let changed = (unsafe { sys::total_changes64(self.db) } - before).max(0) as u64;
         Ok(Ran {
-            changes: if rows_written > 0 { unsafe { sys::changes64(self.db) as u64 } } else { 0 },
+            changes: if changed > 0 { unsafe { sys::changes64(self.db) as u64 } } else { 0 },
             last_insert_rowid: unsafe { sys::last_insert_rowid(self.db) },
             rows_read,
-            rows_written: rows_written.max(0) as u64,
+            rows_written: changed + entries,
             truncated,
         })
     }

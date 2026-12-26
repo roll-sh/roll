@@ -1,6 +1,7 @@
 //! What a tenant can't do from SQL, nor with a bug in SQLite that runs their code, and what happens to the others when they try.
 
-use sqlite_worker::store::Db as Store;
+mod common;
+
 use sqlite_worker::*;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,7 +23,7 @@ fn probe(what: &str) -> String {
             "kill" => libc::kill(libc::getppid(), 0) as i64,
             "ptrace" => libc::ptrace(libc::PTRACE_ATTACH, libc::getppid(), 0, 0),
             "code" => libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_READ | libc::PROT_EXEC, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) as i64,
-            "crash" => std::ptr::read_volatile(8 as *const i64),
+            "crash" => std::ptr::read_volatile(std::ptr::without_provenance::<i64>(16)),
             "spin" => loop {
                 std::hint::spin_loop()
             },
@@ -51,8 +52,8 @@ fn pool(change: impl FnOnce(&mut Config)) -> Arc<Pool> {
     Pool::new(cfg)
 }
 
-fn open(pool: &Arc<Pool>) -> Arc<Db> {
-    Db::open(pool, Store::memory(Duration::ZERO)).unwrap()
+async fn open(pool: &Arc<Pool>) -> Arc<Db> {
+    Db::open(pool, common::database().await).unwrap()
 }
 
 async fn run(c: &mut Conn, sql: &str) -> Result<Answer, Error> {
@@ -69,7 +70,7 @@ async fn one(c: &mut Conn, sql: &str) -> String {
 
 #[tokio::test]
 async fn sql_reaches_nothing_but_its_database() {
-    let db = open(&pool(|_| {}));
+    let db = open(&pool(|_| {})).await;
     let mut c = db.connect().await.unwrap();
     run(&mut c, "CREATE TABLE t(n)").await.unwrap();
     for sql in [
@@ -104,7 +105,7 @@ async fn sql_reaches_nothing_but_its_database() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_bug_in_sqlite_reaches_nothing_either() {
-    let db = open(&pool(|_| {}));
+    let db = open(&pool(|_| {})).await;
     let mut c = db.connect().await.unwrap();
     for what in ["open /etc/passwd", "open /proc/self/environ", "create /tmp/roll-sqlite-escape", "socket", "unix", "fork", "exec", "kill", "ptrace", "code"] {
         assert_eq!(one(&mut c, &format!("SELECT roll_probe('{what}')")).await, "not permitted", "{what}");
@@ -116,7 +117,7 @@ async fn a_bug_in_sqlite_reaches_nothing_either() {
 #[tokio::test]
 async fn a_broken_worker_is_only_its_tenants_trouble() {
     let pool = pool(|_| {});
-    let (db, other) = (open(&pool), open(&pool));
+    let (db, other) = (open(&pool).await, open(&pool).await);
     let mut theirs = other.connect().await.unwrap();
     run(&mut theirs, "CREATE TABLE t(n)").await.unwrap();
     run(&mut db.connect().await.unwrap(), "CREATE TABLE kept(n)").await.unwrap();
@@ -157,7 +158,7 @@ async fn bombs() {
         ("SELECT sum(length(b)) FROM (WITH RECURSIVE s(i, b) AS (SELECT 1, randomblob(100000) UNION ALL SELECT i + 1, randomblob(100000) FROM s WHERE i < 10000) SELECT b FROM s ORDER BY b)", "SQLITE_NOMEM"),
         ("WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 100000000) SELECT printf('%0100d', i) FROM s", "SQLITE_TOOBIG"),
     ] {
-        let db = open(&pool);
+        let db = open(&pool).await;
         let mut c = db.connect().await.unwrap();
         let start = Instant::now();
         match c.execute(Statement::new(sql, vec![]), Bounds { time_ms: 1500, ..BOUNDS }).await {
@@ -168,7 +169,7 @@ async fn bombs() {
         assert_eq!(one(&mut c, "SELECT 1").await, "1", "after {sql}");
     }
     // Deep SQL is refused, not a stack that overflows.
-    let db = open(&pool);
+    let db = open(&pool).await;
     let mut c = db.connect().await.unwrap();
     for deep in [format!("SELECT {}1{}", "(".repeat(50_000), ")".repeat(50_000)), format!("SELECT 1{}", "+1".repeat(50_000)), format!("SELECT json('{}{}')", "[".repeat(100_000), "]".repeat(100_000))] {
         assert!(matches!(run(&mut c, &deep).await, Err(Error::Sql(_))), "{}…", &deep[..20]);
@@ -185,7 +186,7 @@ async fn bombs() {
 
 #[tokio::test]
 async fn read_only_is_refused_by_sqlite() {
-    let db = open(&pool(|_| {}));
+    let db = open(&pool(|_| {})).await;
     let mut c = db.connect().await.unwrap();
     run(&mut c, "CREATE TABLE t(n)").await.unwrap();
     let only = Bounds { read_only: true, ..BOUNDS };
@@ -199,33 +200,65 @@ async fn read_only_is_refused_by_sqlite() {
     c.execute(Statement::new("SELECT * FROM t", vec![]), only).await.unwrap();
 }
 
-/// A commit that object storage doesn't take is an error, and the database goes on with what it had.
+/// A client that leaves after its commit is in the log, but before its connection heard so, leaves a database that goes on from it.
+#[tokio::test]
+async fn a_client_that_leaves_during_its_commit() {
+    let db = open(&pool(|c| {
+        c.limits.stage_bytes = 64 << 10;
+        c.limits.connection_cache_bytes = 64 << 10;
+    }))
+    .await;
+    let mut c = db.connect().await.unwrap();
+    run(&mut c, "CREATE TABLE t(b)").await.unwrap();
+    // So large that its transaction has the store's write turn before it commits. The next turn is ours: the commit is done
+    // then, and waits to see what it made.
+    let mut leaves = db.connect().await.unwrap();
+    run(&mut leaves, "BEGIN").await.unwrap();
+    run(&mut leaves, "INSERT INTO t VALUES (randomblob(400000))").await.unwrap();
+    let store = db.store().clone();
+    let turn = tokio::spawn(async move { store.write(None, Duration::from_secs(10)).await.unwrap() });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(tokio::time::timeout(Duration::from_millis(500), run(&mut leaves, "COMMIT")).await.is_err());
+    drop(leaves);
+    drop(turn.await.unwrap());
+    run(&mut c, "INSERT INTO t VALUES (0)").await.unwrap();
+    assert_eq!(one(&mut c, "SELECT count(*) FROM t").await, "2");
+}
+
+/// What object storage hasn't taken is never said to be stored, and is gone when the node is.
 #[tokio::test]
 async fn storage_that_fails() {
-    let store = Store::memory(Duration::from_millis(20));
-    let db = Db::open(&pool(|_| {}), store.clone()).unwrap();
+    let bucket = common::new_bucket(Duration::from_millis(20));
+    let store = common::create(&common::node(&bucket).await, "sqlite/a").await;
+    let pool = pool(|c| c.settle = Duration::from_millis(400));
+    let db = Db::open(&pool, store).unwrap();
     let mut c = db.connect().await.unwrap();
     run(&mut c, "CREATE TABLE t(n)").await.unwrap();
-    assert_eq!(store.acknowledged(), 0);
+    assert_eq!(db.store().snapshot().unwrap().version(), 0);
     c.settle().await.unwrap();
-    assert_eq!(store.acknowledged(), 1);
-    store.break_storage(true);
-    let e = run(&mut c, "INSERT INTO t VALUES (1)").await.unwrap_err();
-    assert_eq!(e.to_string(), "object storage: it doesn't answer");
-    assert!(c.state().autocommit);
-    store.break_storage(false);
-    assert_eq!(one(&mut c, "SELECT count(*) FROM t").await, "0");
+    assert_eq!(db.store().snapshot().unwrap().version(), 1);
+    bucket.faults.lock().refused = 1.0;
+    run(&mut c, "INSERT INTO t VALUES (1)").await.unwrap();
+    assert_eq!(one(&mut c, "SELECT count(*) FROM t").await, "1");
+    assert_eq!(c.settle().await.unwrap_err().to_string(), "object storage didn't answer in time: whether the last changes are kept isn't known");
+    // The node is gone. Another finds what was acknowledged.
+    drop((c, db));
+    bucket.faults.lock().refused = 0.0;
+    let db = Db::open(&pool, common::node(&bucket).await.open("sqlite/a").await.unwrap()).unwrap();
+    let mut c = db.connect().await.unwrap();
+    let kept = one(&mut c, "SELECT count(*) FROM t").await;
+    assert_eq!(one(&mut c, "PRAGMA integrity_check").await, "ok");
+    // (Unless the first node's last try went through just before: it had acknowledged neither.)
+    assert!(kept == "0" || kept == "1", "{kept}");
     run(&mut c, "INSERT INTO t VALUES (2)").await.unwrap();
-    assert_eq!(one(&mut c, "SELECT group_concat(n) FROM t").await, "2");
-    store.break_storage(true);
-    assert!(c.settle().await.is_err());
+    c.settle().await.unwrap();
 }
 
 /// Nothing is left of a database that isn't used, nor of the pool: no process and no thread.
 #[tokio::test]
 async fn an_idle_node_has_no_worker() {
     let pool = pool(|c| c.warm = Duration::from_millis(400));
-    let db = open(&pool);
+    let db = open(&pool).await;
     let c = db.connect().await.unwrap();
     assert!(tokio::time::timeout(Duration::from_millis(100), db.idle(Duration::ZERO)).await.is_err());
     assert!(!db.try_close());
@@ -247,7 +280,7 @@ async fn an_import_replaces_the_pages() {
         c.execute_batch("CREATE TABLE t(n); INSERT INTO t VALUES (5), (6);").unwrap();
         c.serialize("main").unwrap().to_vec()
     };
-    let db = open(&pool(|_| {}));
+    let db = open(&pool(|_| {})).await;
     assert_eq!(one(&mut db.connect().await.unwrap(), "SELECT 1").await, "1");
     let mut to = db.rewrite().await.unwrap();
     assert_eq!(to.version(), 0);
@@ -261,7 +294,7 @@ async fn an_import_replaces_the_pages() {
 async fn how_long_a_start_takes() {
     let pool = pool(|c| c.warm = Duration::from_secs(5));
     for round in ["first", "next", "next"] {
-        let db = open(&pool);
+        let db = open(&pool).await;
         let start = Instant::now();
         let mut c = db.connect().await.unwrap();
         let connected = start.elapsed();
@@ -272,5 +305,42 @@ async fn how_long_a_start_takes() {
             one(&mut c, "SELECT 1").await;
         }
         println!("{round}: connected after {connected:?}, answered after {first:?}, then {:?} a statement", start.elapsed() / 200);
+    }
+}
+
+/// The same for a database that sleeps in object storage, 30 ms a request: open, first point read, and a scan.
+#[tokio::test]
+async fn how_long_a_wake_up_takes() {
+    let bucket = common::new_bucket(Duration::ZERO);
+    let pool = pool(|c| c.warm = Duration::from_secs(5));
+    let node = common::node(&bucket).await;
+    let db = Db::open(&pool, common::create(&node, "sqlite/a").await).unwrap();
+    let mut c = db.connect().await.unwrap();
+    c.sequence(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, v TEXT); CREATE INDEX by_name ON t(name);
+         WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 60000) INSERT INTO t SELECT i, 'name ' || i, hex(randomblob(60)) FROM s;"
+            .into(),
+        BOUNDS,
+    )
+    .await
+    .unwrap();
+    c.settle().await.unwrap();
+    drop(c);
+    assert!(db.try_close());
+    db.store().close().await.unwrap();
+    bucket.faults.lock().latency = Duration::from_millis(30);
+    for round in ["never woken", "woken before"] {
+        let node = common::node(&bucket).await;
+        let start = Instant::now();
+        let db = Db::open(&pool, node.open("sqlite/a").await.unwrap()).unwrap();
+        let opened = start.elapsed();
+        let mut c = db.connect().await.unwrap();
+        assert_eq!(one(&mut c, "SELECT id FROM t WHERE name = 'name 41234'").await, "41234");
+        let first = start.elapsed();
+        run(&mut c, "SELECT count(*) FROM t WHERE v LIKE 'A%B'").await.unwrap();
+        println!("{round}: opened after {opened:?}, point read after {first:?}, a scan of 11 MB took {:?}", start.elapsed() - first);
+        drop(c);
+        assert!(db.try_close());
+        db.store().close().await.unwrap();
     }
 }

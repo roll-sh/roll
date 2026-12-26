@@ -1,0 +1,267 @@
+>>> 1424d077 s1 SELECT CONCAT('a', NULL), CONCAT_WS(',', 'a', NULL, 'b'), LENGTH('é'), CHAR_LENGTH('é'), UPPER('éa')
+# CONCAT('a', NULL) var_string(4,31) charset 255
+# CONCAT_WS(',', 'a', NULL, 'b') var_string(16,31) charset 255
+# LENGTH('é') longlong(10) charset 63 not_null binary
+# CHAR_LENGTH('é') longlong(10) charset 63 not_null binary
+# UPPER('éa') var_string(8,31) charset 255
+# LOWER('ÉA') var_string(8,31) charset 255
+# REVERSE('abc') var_string(12,31) charset 255
+# REPEAT('ab', 3) var_string(24,31) charset 255
+# REPEAT('a', -1) long_blob(67108864,31) charset 255
+# SPACE(3) var_string(12,31) charset 255
+  = CONCAT('a', NULL) | CONCAT_WS(',', 'a', NULL, 'b') | LENGTH('é') | CHAR_LENGTH('é') | UPPER('éa') | LOWER('ÉA') | REVERSE('abc') | REPEAT('ab', 3) | REPEAT('a', -1) | SPACE(3)
+  \N | a,b | 2 | 1 | ÉA | éa | cba | ababab |  |    
+  rows 1
+>>> ff6bcc16 s1 SELECT SUBSTRING('hello', 2), SUBSTRING('hello', -3, 2), SUBSTRING('hello', 0), LEFT('hello', 2), RI
+# SUBSTRING('hello', 2) var_string(16,31) charset 255
+# SUBSTRING('hello', -3, 2) var_string(8,31) charset 255
+# SUBSTRING('hello', 0) var_string(0,31) charset 255
+# LEFT('hello', 2) var_string(8,31) charset 255
+# RIGHT('hello', 2) var_string(8,31) charset 255
+# SUBSTRING_INDEX('a.b.c', '.', 2) var_string(20,31) charset 255
+# SUBSTRING_INDEX('a.b.c', '.', -1) var_string(20,31) charset 255
+# MID('hello', 2, 2) var_string(8,31) charset 255
+  = SUBSTRING('hello', 2) | SUBSTRING('hello', -3, 2) | SUBSTRING('hello', 0) | LEFT('hello', 2) | RIGHT('hello', 2) | SUBSTRING_INDEX('a.b.c', '.', 2) | SUBSTRING_INDEX('a.b.c', '.', -1) | MID('hello', 2, 2)
+  ello | ll |  | he | lo | a.b | c | el
+  rows 1
+>>> a292b6cc s1 SELECT LPAD('5', 3, '0'), RPAD('5', 3, 'ab'), LPAD('hello', 2, 'x'), TRIM(' a '), TRIM(LEADING 'x' F
+# LPAD('5', 3, '0') var_string(12,31) charset 255
+# RPAD('5', 3, 'ab') var_string(12,31) charset 255
+# LPAD('hello', 2, 'x') var_string(8,31) charset 255
+# TRIM('  a ') var_string(16,31) charset 255
+# TRIM(LEADING 'x' FROM 'xxa') var_string(12,31) charset 255
+# TRIM(BOTH 'ab' FROM 'abcab') var_string(20,31) charset 255
+# INSERT('hello', 2, 2, 'XX') var_string(28,31) charset 255
+# REPLACE('aAa', 'a', 'b') var_string(12,31) charset 255
+  = LPAD('5', 3, '0') | RPAD('5', 3, 'ab') | LPAD('hello', 2, 'x') | TRIM('  a ') | TRIM(LEADING 'x' FROM 'xxa') | TRIM(BOTH 'ab' FROM 'abcab') | INSERT('hello', 2, 2, 'XX') | REPLACE('aAa', 'a', 'b')
+  005 | 5ab | he | a | a | c | hXXlo | bAb
+  rows 1
+>>> 254b2b18 s1 SELECT INSTR('hello', 'L'), LOCATE('l', 'hello', 4), POSITION('x' IN 'abc'), FIELD('b', 'a', 'b'), F
+# INSTR('hello', 'L') longlong(11) charset 63 not_null binary
+# LOCATE('l', 'hello', 4) longlong(11) charset 63 not_null binary
+# POSITION('x' IN 'abc') longlong(11) charset 63 not_null binary
+# FIELD('b', 'a', 'b') longlong(3) charset 63 not_null binary
+# FIND_IN_SET('b', 'a,b,c') longlong(3) charset 63 not_null binary
+# ELT(2, 'a', 'b') var_string(4,31) charset 255
+# STRCMP('a', 'b') longlong(2) charset 63 not_null binary
+# ASCII('a') longlong(3) charset 63 not_null binary
+# ORD('é') longlong(21) charset 63 not_null binary
+# CHAR(65, 66) var_string(8,31) charset 63 binary
+# CHAR(77 USING utf8mb4) var_string(16,31) charset 255
+  = INSTR('hello', 'L') | LOCATE('l', 'hello', 4) | POSITION('x' IN 'abc') | FIELD('b', 'a', 'b') | FIND_IN_SET('b', 'a,b,c') | ELT(2, 'a', 'b') | STRCMP('a', 'b') | ASCII('a') | ORD('é') | CHAR(65, 66) | CHAR(77 USING utf8mb4)
+  3 | 4 | 0 | 2 | 2 | b | -1 | 97 | 50089 | AB | M
+  rows 1
+>>> 4103d8d0 s1 SELECT HEX('abc'), HEX(255), UNHEX('4142'), UNHEX('zz'), BIN(5), OCT(8), CONV('ff', 16, 10), TO_BASE
+# HEX('abc') var_string(96,31) charset 255
+# HEX(255) var_string(64,31) charset 255
+# UNHEX('4142') var_string(8,31) charset 63 binary
+# UNHEX('zz') var_string(4,31) charset 63 binary
+# BIN(5) var_string(260,31) charset 255
+# OCT(8) var_string(260,31) charset 255
+# CONV('ff', 16, 10) var_string(260,31) charset 255
+# TO_BASE64('abc') var_string(64,31) charset 255
+# FROM_BASE64('YWJj') var_string(12,31) charset 63 binary
+# QUOTE('it''s') var_string(40,31) charset 255
+# FORMAT(1234567.891, 2) var_string(192,31) charset 255
+# FORMAT(1234.5, 0) var_string(164,31) charset 255
+# SOUNDEX('Robert') var_string(24,31) charset 255
+  = HEX('abc') | HEX(255) | UNHEX('4142') | UNHEX('zz') | BIN(5) | OCT(8) | CONV('ff', 16, 10) | TO_BASE64('abc') | FROM_BASE64('YWJj') | QUOTE('it''s') | FORMAT(1234567.891, 2) | FORMAT(1234.5, 0) | SOUNDEX('Robert')
+  616263 | FF | AB | \N | 101 | 10 | 255 | YWJj | abc | 'it\\'s' | 1,234,567.89 | 1,235 | R163
+  rows 1
+  warning 1411 Incorrect string value: ''zz'' for function unhex
+>>> 9c86a3a4 s1 SELECT MD5('a'), SHA1('a'), SHA2('a', 256), CRC32('a'), INET_ATON('10.0.0.1'), INET_NTOA(167772161),
+# MD5('a') var_string(128,31) charset 255
+# SHA1('a') var_string(160,31) charset 255
+# SHA2('a', 256) var_string(256,31) charset 255
+# CRC32('a') longlong(10) charset 63 not_null unsigned binary
+# INET_ATON('10.0.0.1') longlong(21) charset 63 unsigned binary
+# INET_NTOA(167772161) var_string(124,31) charset 255
+# HEX(INET6_ATON('::1')) var_string(128,31) charset 255
+# INET6_NTOA(INET6_ATON('fe80::1')) var_string(156,31) charset 255
+# IS_IPV4('1.2.3.4') longlong(1) charset 63 not_null binary
+# IS_UUID('x') longlong(1) charset 63 binary
+# BIN_TO_UUID(UUID_TO_BIN('6ccd780c-baba-1026-9564-5b8c656024db', 1), 1) var_string(144,31) charset 255
+  = MD5('a') | SHA1('a') | SHA2('a', 256) | CRC32('a') | INET_ATON('10.0.0.1') | INET_NTOA(167772161) | HEX(INET6_ATON('::1')) | INET6_NTOA(INET6_ATON('fe80::1')) | IS_IPV4('1.2.3.4') | IS_UUID('x') | BIN_TO_UUID(UUID_TO_BIN('6ccd780c-baba-1026-9564-5b8c656024db', 1), 1)
+  0cc175b9c0f1b6a831c399e269772661 | 86f7e437faa5a7fce15d1ddcb9eaeaea377667b8 | ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb | 3904355907 | 167772161 | 10.0.0.1 | 00000000000000000000000000000001 | fe80::1 | 1 | 0 | 6ccd780c-baba-1026-9564-5b8c656024db
+  rows 1
+>>> 077d8186 s1 SELECT ROUND(2.5), ROUND(-2.5), ROUND(2.5e0), ROUND(3.5e0), ROUND(1.298, 1), ROUND(23.298, -1), TRUN
+# ROUND(2.5) newdecimal(3) charset 63 not_null binary
+# ROUND(-2.5) newdecimal(3) charset 63 not_null binary
+# ROUND(2.5e0) double(23,31) charset 63 not_null binary
+# ROUND(3.5e0) double(23,31) charset 63 not_null binary
+# ROUND(1.298, 1) newdecimal(5,1) charset 63 not_null binary
+# ROUND(23.298, -1) newdecimal(4) charset 63 not_null binary
+# TRUNCATE(1.999, 1) newdecimal(4,1) charset 63 not_null binary
+# TRUNCATE(-1.999, 0) newdecimal(2) charset 63 not_null binary
+# FLOOR(-1.5) longlong(21) charset 63 not_null binary
+# CEIL(-1.5) longlong(21) charset 63 not_null binary
+# ABS(-5) longlong(2) charset 63 not_null binary
+# SIGN(-3) longlong(21) charset 63 not_null binary
+# MOD(10, 3) longlong(3) charset 63 binary
+# MOD(-10.5, 3) newdecimal(5,1) charset 63 binary
+# 5 MOD 0 longlong(2) charset 63 binary
+  = ROUND(2.5) | ROUND(-2.5) | ROUND(2.5e0) | ROUND(3.5e0) | ROUND(1.298, 1) | ROUND(23.298, -1) | TRUNCATE(1.999, 1) | TRUNCATE(-1.999, 0) | FLOOR(-1.5) | CEIL(-1.5) | ABS(-5) | SIGN(-3) | MOD(10, 3) | MOD(-10.5, 3) | 5 MOD 0
+  3 | -3 | 2 | 4 | 1.3 | 20 | 1.9 | -1 | -2 | -1 | 5 | -1 | 1 | -1.5 | \N
+  rows 1
+  warning 1365 Division by 0
+>>> 0c74153b s1 SELECT POW(2, 10), SQRT(2), SQRT(-1), EXP(1), LN(2), LOG(2, 8), LOG10(100), LOG(0), SIN(0), COS(0), 
+# POW(2, 10) double(23,31) charset 63 binary
+# SQRT(2) double(23,31) charset 63 binary
+# SQRT(-1) double(23,31) charset 63 binary
+# EXP(1) double(23,31) charset 63 binary
+# LN(2) double(23,31) charset 63 binary
+# LOG(2, 8) double(23,31) charset 63 binary
+# LOG10(100) double(23,31) charset 63 binary
+# LOG(0) double(23,31) charset 63 binary
+# SIN(0) double(23,31) charset 63 binary
+# COS(0) double(23,31) charset 63 binary
+# ATAN2(1, 1) double(23,31) charset 63 binary
+# PI() double(8,6) charset 63 not_null binary
+# DEGREES(PI()) double(23,31) charset 63 not_null binary
+# RADIANS(180) double(23,31) charset 63 not_null binary
+# RAND(1) double(23,31) charset 63 not_null binary
+# CRC32(NULL) longlong(10) charset 63 unsigned binary
+  = POW(2, 10) | SQRT(2) | SQRT(-1) | EXP(1) | LN(2) | LOG(2, 8) | LOG10(100) | LOG(0) | SIN(0) | COS(0) | ATAN2(1, 1) | PI() | DEGREES(PI()) | RADIANS(180) | RAND(1) | CRC32(NULL)
+  1024 | 1.4142135623730951 | \N | 2.718281828459045 | 0.6931471805599453 | 3 | 2 | \N | 0 | 1 | 0.7853981633974483 | 3.141593 | 180 | 3.141592653589793 | 0.40540353712197724 | \N
+  rows 1
+  warning 3020 Invalid argument for logarithm
+>>> 537e640d s1 SELECT DATE_FORMAT('2024-02-09 13:04:05.678', '%Y-%m-%d %H:%i:%s.%f'), DATE_FORMAT('2024-02-09', '%a
+# DATE_FORMAT('2024-02-09 13:04:05.678', '%Y-%m-%d %H:%i:%s.%f') var_string(124,31) charset 255
+# DATE_FORMAT('2024-02-09', '%a %b %c %D %d %e %j %k %l %M %p %r %T %U %u %V %v %W %w %X %x %y %%') var_string(1108,31) charset 255
+# TIME_FORMAT('25:01:02', '%H %k %h') var_string(72,31) charset 255
+  = DATE_FORMAT('2024-02-09 13:04:05.678', '%Y-%m-%d %H:%i:%s.%f') | DATE_FORMAT('2024-02-09', '%a %b %c %D %d %e %j %k %l %M %p %r %T %U %u %V %v %W %w %X %x %y %%') | TIME_FORMAT('25:01:02', '%H %k %h')
+  2024-02-09 13:04:05.678000 | Fri Feb 2 9th 09 9 040 0 12 February AM 12:00:00 AM 00:00:00 05 06 05 06 Friday 5 2024 2024 24 % | 25 25 01
+  rows 1
+>>> fd407378 s1 SELECT STR_TO_DATE('09,2,2024', '%d,%m,%Y'), STR_TO_DATE('10:20', '%H:%i'), STR_TO_DATE('2024-02-30'
+# STR_TO_DATE('09,2,2024', '%d,%m,%Y') date(10) charset 63 binary
+# STR_TO_DATE('10:20', '%H:%i') time(10) charset 63 binary
+# STR_TO_DATE('2024-02-30', '%Y-%m-%d') date(10) charset 63 binary
+# STR_TO_DATE('x', '%Y') date(10) charset 63 binary
+# STR_TO_DATE('Feb 9 2024 1:02 PM', '%b %e %Y %l:%i %p') datetime(19) charset 63 binary
+  = STR_TO_DATE('09,2,2024', '%d,%m,%Y') | STR_TO_DATE('10:20', '%H:%i') | STR_TO_DATE('2024-02-30', '%Y-%m-%d') | STR_TO_DATE('x', '%Y') | STR_TO_DATE('Feb 9 2024 1:02 PM', '%b %e %Y %l:%i %p')
+  2024-02-09 | 10:20:00 | \N | \N | 2024-02-09 13:02:00
+  rows 1
+  warning 1411 Incorrect datetime value: '2024-02-30' for function str_to_date
+  warning 1411 Incorrect datetime value: 'x' for function str_to_date
+>>> 73442252 s1 SELECT '2024-01-31' + INTERVAL 1 MONTH, DATE '2024-02-29' + INTERVAL 1 YEAR, DATE_ADD('2024-01-01', 
+# '2024-01-31' + INTERVAL 1 MONTH string(116,31) charset 255
+# DATE '2024-02-29' + INTERVAL 1 YEAR date(10) charset 63 binary
+# DATE_ADD('2024-01-01', INTERVAL '1 2:3:4' DAY_SECOND) string(116,31) charset 255
+# DATE_SUB('2024-01-01 00:00:00', INTERVAL 1 SECOND) string(116,31) charset 255
+# DATE_ADD('2024-01-01', INTERVAL 1.5 SECOND) string(116,31) charset 255
+# '2024-01-01' - INTERVAL 1 WEEK string(116,31) charset 255
+# INTERVAL 1 DAY + '2024-01-01' string(116,31) charset 255
+# DATE_ADD('9999-12-31', INTERVAL 1 DAY) string(116,31) charset 255
+  = '2024-01-31' + INTERVAL 1 MONTH | DATE '2024-02-29' + INTERVAL 1 YEAR | DATE_ADD('2024-01-01', INTERVAL '1 2:3:4' DAY_SECOND) | DATE_SUB('2024-01-01 00:00:00', INTERVAL 1 SECOND) | DATE_ADD('2024-01-01', INTERVAL 1.5 SECOND) | '2024-01-01' - INTERVAL 1 WEEK | INTERVAL 1 DAY + '2024-01-01' | DATE_ADD('9999-12-31', INTERVAL 1 DAY)
+  2024-02-29 | 2025-02-28 | 2024-01-02 02:03:04 | 2023-12-31 23:59:59 | 2024-01-01 00:00:01.500000 | 2023-12-25 | 2024-01-02 | \N
+  rows 1
+  warning 1441 Datetime function: datetime field overflow
+>>> b5e72f0e s1 SELECT DATEDIFF('2024-03-01', '2024-02-01'), TIMEDIFF('10:00:00', '12:30:00'), TIMESTAMPDIFF(MONTH, 
+# DATEDIFF('2024-03-01', '2024-02-01') longlong(9) charset 63 binary
+# TIMEDIFF('10:00:00', '12:30:00') time(10) charset 63 binary
+# TIMESTAMPDIFF(MONTH, '2024-01-31', '2024-02-29') longlong(21) charset 63 binary
+# TIMESTAMPDIFF(SECOND, '2024-01-01', '2024-01-02') longlong(21) charset 63 binary
+# TIMESTAMPADD(MINUTE, 5, '2024-01-01') string(116,31) charset 255
+# ADDTIME('10:00:00', '1:1:1') string(116,31) charset 255
+# SUBTIME('2024-01-01 10:00:00', '11:00:00') string(116,31) charset 255
+# PERIOD_ADD(202401, 13) longlong(21) charset 63 not_null binary
+# PERIOD_DIFF(202402, 202301) longlong(21) charset 63 not_null binary
+  = DATEDIFF('2024-03-01', '2024-02-01') | TIMEDIFF('10:00:00', '12:30:00') | TIMESTAMPDIFF(MONTH, '2024-01-31', '2024-02-29') | TIMESTAMPDIFF(SECOND, '2024-01-01', '2024-01-02') | TIMESTAMPADD(MINUTE, 5, '2024-01-01') | ADDTIME('10:00:00', '1:1:1') | SUBTIME('2024-01-01 10:00:00', '11:00:00') | PERIOD_ADD(202401, 13) | PERIOD_DIFF(202402, 202301)
+  29 | -02:30:00 | 0 | 86400 | 2024-01-01 00:05:00 | 11:01:01 | 2023-12-31 23:00:00 | 202502 | 13
+  rows 1
+>>> 6afee2ba s1 SELECT YEAR('2024-02-09'), QUARTER('2024-05-01'), MONTHNAME('2024-05-01'), DAYNAME('2024-05-01'), DA
+# YEAR('2024-02-09') year(4) charset 63 unsigned binary
+# QUARTER('2024-05-01') longlong(2) charset 63 binary
+# MONTHNAME('2024-05-01') var_string(36,31) charset 255
+# DAYNAME('2024-05-01') var_string(36,31) charset 255
+# DAYOFWEEK('2024-05-01') longlong(2) charset 63 binary
+# WEEKDAY('2024-05-01') longlong(2) charset 63 binary
+# DAYOFYEAR('2024-05-01') longlong(4) charset 63 binary
+# WEEK('2024-01-01') longlong(3) charset 63 binary
+# WEEK('2024-01-01', 3) longlong(3) charset 63 binary
+# YEARWEEK('2024-01-01') longlong(7) charset 63 binary
+# LAST_DAY('2024-02-01') date(10) charset 63 binary
+# TO_DAYS('2024-01-01') longlong(8) charset 63 binary
+# FROM_DAYS(739251) date(10) charset 63 not_null binary
+# MAKEDATE(2024, 60) date(10) charset 63 binary
+# MAKETIME(10, 5, 1.5) time(12,1) charset 63 binary
+# HOUR('272:59:59') longlong(4) charset 63 binary
+# MICROSECOND('10:00:00.12') longlong(21) charset 63 binary
+  = YEAR('2024-02-09') | QUARTER('2024-05-01') | MONTHNAME('2024-05-01') | DAYNAME('2024-05-01') | DAYOFWEEK('2024-05-01') | WEEKDAY('2024-05-01') | DAYOFYEAR('2024-05-01') | WEEK('2024-01-01') | WEEK('2024-01-01', 3) | YEARWEEK('2024-01-01') | LAST_DAY('2024-02-01') | TO_DAYS('2024-01-01') | FROM_DAYS(739251) | MAKEDATE(2024, 60) | MAKETIME(10, 5, 1.5) | HOUR('272:59:59') | MICROSECOND('10:00:00.12')
+  2024 | 2 | May | Wednesday | 4 | 2 | 122 | 0 | 1 | 202353 | 2024-02-29 | 739251 | 2024-01-01 | 2024-02-29 | 10:05:01.5 | 272 | 120000
+  rows 1
+>>> 049647c6 s1 SET time_zone = '+02:00'
+  ok 0
+>>> a10b7b0f s1 SELECT UNIX_TIMESTAMP('2024-01-01 02:00:00'), FROM_UNIXTIME(0), FROM_UNIXTIME(1.5), FROM_UNIXTIME(17
+# UNIX_TIMESTAMP('2024-01-01 02:00:00') longlong(21) charset 63 not_null binary
+# FROM_UNIXTIME(0) datetime(19) charset 63 binary
+# FROM_UNIXTIME(1.5) datetime(21,1) charset 63 binary
+# FROM_UNIXTIME(1704067200, '%Y %M') var_string(276,31) charset 255
+# CONVERT_TZ('2024-01-01 00:00:00', '+00:00', '-05:30') datetime(19) charset 63 binary
+# CONVERT_TZ('2024-01-01', 'Nope/Nope', '+00:00') datetime(19) charset 63 binary
+# EXTRACT(YEAR_MONTH FROM '2024-02-09') longlong(7) charset 63 binary
+# EXTRACT(DAY_HOUR FROM '2024-02-09 05:00:00') longlong(9) charset 63 binary
+# SEC_TO_TIME(3661) time(10) charset 63 binary
+# TIME_TO_SEC('01:01:01') longlong(10) charset 63 binary
+  = UNIX_TIMESTAMP('2024-01-01 02:00:00') | FROM_UNIXTIME(0) | FROM_UNIXTIME(1.5) | FROM_UNIXTIME(1704067200, '%Y %M') | CONVERT_TZ('2024-01-01 00:00:00', '+00:00', '-05:30') | CONVERT_TZ('2024-01-01', 'Nope/Nope', '+00:00') | EXTRACT(YEAR_MONTH FROM '2024-02-09') | EXTRACT(DAY_HOUR FROM '2024-02-09 05:00:00') | SEC_TO_TIME(3661) | TIME_TO_SEC('01:01:01')
+  1704067200 | 1970-01-01 02:00:00 | 1970-01-01 02:00:01.5 | 2024 January | 2023-12-31 18:30:00 | \N | 202402 | 905 | 01:01:01 | 3661
+  rows 1
+>>> ac536575 s1 SELECT CAST('12abc' AS SIGNED), CAST('abc' AS UNSIGNED), CAST(-1 AS UNSIGNED), CAST(1.6 AS SIGNED), 
+# CAST('12abc' AS SIGNED) longlong(21) charset 63 not_null binary
+# CAST('abc' AS UNSIGNED) longlong(21) charset 63 not_null unsigned binary
+# CAST(-1 AS UNSIGNED) longlong(21) charset 63 not_null unsigned binary
+# CAST(1.6 AS SIGNED) longlong(21) charset 63 not_null binary
+# CAST('1.6' AS SIGNED) longlong(21) charset 63 not_null binary
+# CAST(1.555 AS DECIMAL(4,2)) newdecimal(6,2) charset 63 not_null binary
+# CAST(12345 AS DECIMAL(4,2)) newdecimal(6,2) charset 63 not_null binary
+# CAST('2024-02-09 10:00' AS DATETIME) datetime(19) charset 63 binary
+# CAST('x' AS DATE) date(10) charset 63 binary
+# CAST(5 AS CHAR) var_string(8,31) charset 255
+# CAST('abc' AS CHAR(2)) var_string(8,31) charset 255
+# CAST('abc' AS BINARY(5)) var_string(5,31) charset 63 binary
+# CAST(20240209 AS DATE) date(10) charset 63 binary
+# CAST('10:11' AS TIME) time(10) charset 63 binary
+# CONVERT('5', SIGNED) longlong(21) charset 63 not_null binary
+# CONVERT('é' USING latin1) var_string(4,31) charset 255
+# CAST(1 AS YEAR) year(4) charset 63 unsigned binary
+# CAST('1e3' AS DOUBLE) double(23,31) charset 63 not_null binary
+# CAST(1.1 AS FLOAT) float(23,31) charset 63 not_null binary
+  = CAST('12abc' AS SIGNED) | CAST('abc' AS UNSIGNED) | CAST(-1 AS UNSIGNED) | CAST(1.6 AS SIGNED) | CAST('1.6' AS SIGNED) | CAST(1.555 AS DECIMAL(4,2)) | CAST(12345 AS DECIMAL(4,2)) | CAST('2024-02-09 10:00' AS DATETIME) | CAST('x' AS DATE) | CAST(5 AS CHAR) | CAST('abc' AS CHAR(2)) | CAST('abc' AS BINARY(5)) | CAST(20240209 AS DATE) | CAST('10:11' AS TIME) | CONVERT('5', SIGNED) | CONVERT('é' USING latin1) | CAST(1 AS YEAR) | CAST('1e3' AS DOUBLE) | CAST(1.1 AS FLOAT)
+  12 | 0 | 18446744073709551615 | 2 | 1 | 1.56 | 99.99 | 2024-02-09 10:00:00 | \N | 5 | ab | 0x6162630000 | 2024-02-09 | 10:11:00 | 5 | é | 2001 | 1000 | 1.1
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: '12abc'
+  warning 1292 Truncated incorrect INTEGER value: 'abc'
+  warning 1292 Truncated incorrect INTEGER value: '1.6'
+  warning 1264 Out of range value for column 'CAST(12345 AS DECIMAL(4,2))' at row 1
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Truncated incorrect CHAR(2) value: 'abc'
+>>> b68e4c1e s1 SELECT CHARSET('a'), COLLATION('a'), COERCIBILITY('a'), CHARSET(1), COLLATION(NULL), COERCIBILITY(US
+# CHARSET('a') var_string(256,31) charset 255
+# COLLATION('a') var_string(256,31) charset 255
+# COERCIBILITY('a') longlong(10) charset 63 not_null binary
+# CHARSET(1) var_string(256,31) charset 255
+# COLLATION(NULL) var_string(256,31) charset 255
+# COERCIBILITY(USER()) longlong(10) charset 63 not_null binary
+# CHARSET(_binary'a') var_string(256,31) charset 255
+# CHARSET(CONCAT('a', 1)) var_string(256,31) charset 255
+# CHARSET(CONCAT(_binary'a', 'b')) var_string(256,31) charset 255
+  = CHARSET('a') | COLLATION('a') | COERCIBILITY('a') | CHARSET(1) | COLLATION(NULL) | COERCIBILITY(USER()) | CHARSET(_binary'a') | CHARSET(CONCAT('a', 1)) | CHARSET(CONCAT(_binary'a', 'b'))
+  utf8mb4 | utf8mb4_0900_ai_ci | 4 | binary | binary | 3 | binary | utf8mb4 | binary
+  rows 1
+>>> 47c98902 s1 SELECT NOPE(1)
+  error 1305 42000 FUNCTION test.NOPE does not exist
+>>> 985632cf s1 SELECT CONCAT()
+  error 1582 42000 Incorrect parameter count in the call to native function 'CONCAT'
+>>> 27a61c57 s1 SELECT LEFT('a')
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near ')' at line 1
+>>> c23502ed s1 SELECT SUBSTRING('a', 1, 2, 3)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near ', 3)' at line 1
+>>> f3bda3c5 s1 SELECT REGEXP_REPLACE('abc abd', 'ab(.)', '<$1>'), REGEXP_SUBSTR('abc abd', 'ab.', 2), REGEXP_INSTR(
+# REGEXP_REPLACE('abc abd', 'ab(.)', '<$1>') long_blob(67108864,31) charset 255
+# REGEXP_SUBSTR('abc abd', 'ab.', 2) var_string(28,31) charset 255
+# REGEXP_INSTR('xabc', 'b') longlong(21) charset 63 not_null binary
+# REGEXP_LIKE('A', 'a', 'c') longlong(1) charset 63 not_null binary
+# REGEXP_LIKE('a\\nb', 'a.b', 'n') longlong(1) charset 63 not_null binary
+  = REGEXP_REPLACE('abc abd', 'ab(.)', '<$1>') | REGEXP_SUBSTR('abc abd', 'ab.', 2) | REGEXP_INSTR('xabc', 'b') | REGEXP_LIKE('A', 'a', 'c') | REGEXP_LIKE('a\\nb', 'a.b', 'n')
+  <c> <d> | abd | 3 | 0 | 1
+  rows 1

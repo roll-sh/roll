@@ -58,7 +58,7 @@ struct Header {
 impl Header {
     fn read(b: &[u8; UNIT]) -> Self {
         let next = u16::from_le_bytes([b[0], b[1]]) as usize;
-        let entries = b[ENTRY..].chunks_exact(ENTRY).filter_map(|e| {
+        let entries = b[ENTRY..].as_chunks::<ENTRY>().0.iter().filter_map(|e| {
             let u32_at = |i: usize| u32::from_le_bytes(e[i..i + 4].try_into().expect("4 bytes"));
             let e = Entry {
                 key: u128::from_le_bytes(e[..16].try_into().expect("16 bytes")),
@@ -75,7 +75,7 @@ impl Header {
     fn write(&self) -> [u8; UNIT] {
         let mut b = [0; UNIT];
         b[..2].copy_from_slice(&(self.next as u16).to_le_bytes());
-        for (e, b) in self.entries.iter().zip(b[ENTRY..].chunks_exact_mut(ENTRY)) {
+        for (e, b) in self.entries.iter().zip(b[ENTRY..].as_chunks_mut::<ENTRY>().0) {
             b[..16].copy_from_slice(&e.key.to_le_bytes());
             b[16..20].copy_from_slice(&e.len.to_le_bytes());
             b[20..24].copy_from_slice(&e.crc.to_le_bytes());
