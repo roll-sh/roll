@@ -201,6 +201,26 @@ the last ones while the table is locked, in the commit that changes the definiti
   the `ALTER` fails with 1799; the writers go on.
 - `KILL`, an error or a duplicate leave the table as it was.
 
+What it can leave in storage, and who removes it:
+
+| It ends | Left behind | Gone |
+| --- | --- | --- |
+| before the note about it is stored | nothing | |
+| by an error, a duplicate, `KILL`, a lock it waited too long for | the entries made so far, or the copy | at once: the `ALTER` drops them before it answers |
+| with its node, or with its session's task | the same, and the note | when the database is loaded next, beside the first session's work, whoever that is and whatever they do |
+| while it uploads what it made | objects that no manifest names | by the log's garbage collection, a day later |
+| in its last commit | all of the change is there, or none of it and the note | as above |
+| well | the old rows, or the dropped index | with that commit |
+
+The note is stored before anything else is, and goes in the commit that changes the definition; the counter of
+`AUTO_INCREMENT` is in that commit too. Files of a large `ALTER` on the node's own disk go when it ends, and those of a
+node that crashed when it starts again. A branch or a restore to a moment in the middle of an `ALTER` has the note as
+well, and clears up its own. A database that nobody opens again after its node was lost in the middle of an `ALTER`
+keeps what was made, and is billed for it, until somebody does or it is deleted.
+
+"Gone" is gone for every reader. The bytes leave storage when the store next writes tables, which a drop makes it do;
+until the history's retention is over they stay for restores, as everything that is dropped does.
+
 Measured on a million rows of about 120 bytes with one index more, on four slow virtual processors, while eight
 connections updated rows (object storage in memory that answers a write after 30 ms; uploads include the updates'
 own commits):
