@@ -64,6 +64,7 @@ pub struct Used {
     pub queries: u64,
     pub rows_read: u64,
     pub rows_written: u64,
+    pub commits: u64,
 }
 
 /// A page of a file that goes in or out whole counts as this many rows: of about 100 bytes each.
@@ -244,6 +245,7 @@ impl Db {
             Ok(c) => c.version,
             Err(e) => return Ok(Err(e.to_string())),
         };
+        (self.meter)(Used { commits: 1, ..Used::default() });
         let newest = self.newest().await?;
         let in_use: HashSet<Version> = in_use.into_iter().collect();
         let mut s = self.state.lock();
@@ -311,7 +313,7 @@ impl Rewrite {
         let whole = async move {
             let db = &self.user.0;
             let version = self.writer.commit(vec![], count).await?.version;
-            (db.meter)(Used { queries: 1, rows_written: count as u64 * ROWS_A_PAGE, ..Used::default() });
+            (db.meter)(Used { queries: 1, rows_written: count as u64 * ROWS_A_PAGE, commits: 1, ..Used::default() });
             let newest = db.newest().await?;
             db.state.lock().snapshots = BTreeMap::from([(newest.version(), newest)]);
             db.stored(version).await
@@ -464,7 +466,7 @@ impl Conn {
     /// Count a request whose end nobody will hear of.
     fn cut_off(&mut self) {
         if std::mem::take(&mut self.busy) {
-            (self.user.0.meter)(Used { queries: self.counts as u64, rows_read: self.began.elapsed().as_micros() as u64, rows_written: 0 });
+            (self.user.0.meter)(Used { queries: self.counts as u64, rows_read: self.began.elapsed().as_micros() as u64, ..Used::default() });
         }
     }
 
@@ -536,7 +538,7 @@ impl Conn {
                     return Ok(message);
                 }
                 FromWorker::End { state, cost, .. } => {
-                    (self.user.0.meter)(Used { queries: self.counts as u64, rows_read: cost.rows_read, rows_written: cost.rows_written });
+                    (self.user.0.meter)(Used { queries: self.counts as u64, rows_read: cost.rows_read, rows_written: cost.rows_written, commits: 0 });
                     self.state = state;
                     self.busy = false;
                     if state.autocommit {
