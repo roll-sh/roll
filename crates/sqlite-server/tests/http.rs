@@ -69,6 +69,8 @@ async fn plain_queries() {
         ("full", json!({ "sql": "DELETE FROM t", "read_only": true }), 400, "sql"),
         ("full", json!({ "sql": "BEGIN" }), 400, "invalid"),
         ("full", json!({ "statements": [{ "sql": "COMMIT" }] }), 400, "invalid"),
+        ("full", json!({ "statements": [{ "sql": "INSERT INTO t VALUES (9, 'kept?', 0)" }, { "sql": " -- the end\n/* of it */ commit" }] }), 400, "invalid"),
+        ("full", json!({ "statements": [{ "sql": "INSERT INTO t VALUES (9, 'kept?', 0)" }, { "sql": "ROLLBACK" }] }), 400, "invalid"),
         ("full", json!({ "statements": [] }), 400, "invalid"),
         ("full", json!({ "sql": "SELECT ?", "params": [18446744073709551615u64] }), 400, "invalid"),
         ("full", json!({ "nothing": 1 }), 400, "invalid"),
@@ -76,10 +78,11 @@ async fn plain_queries() {
         let (s, e) = post(at, "/query", token, body.clone()).await;
         assert_eq!((s, e["code"].as_str().unwrap()), (status, code), "{body}: {e}");
     }
+    assert_eq!(query(at, json!({ "sql": "SELECT count(*) FROM t" })).await[0]["rows"], json!([[2]]));
     // Another token is another database.
     assert_eq!(post(at, "/query", "other", json!({ "sql": "SELECT * FROM t" })).await.1["error"], "no such table: t");
     // (Also the row that a failed transaction wrote before it failed.)
-    assert_eq!(node.a.written.load(Relaxed), 3);
+    assert_eq!(node.a.written.load(Relaxed), 4);
     assert!(node.a.read.load(Relaxed) >= 2);
 }
 

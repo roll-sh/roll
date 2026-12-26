@@ -157,6 +157,15 @@ pub fn cursor(body: &[u8]) -> Result<(Option<String>, BatchIn), String> {
     Ok((b.baton, b.batch))
 }
 
+/// Which request a client's message on a WebSocket is, whatever it asks for.
+pub fn request_id(body: &[u8]) -> Option<i32> {
+    #[derive(Deserialize)]
+    struct Client {
+        request_id: i32,
+    }
+    serde_json::from_slice::<Client>(body).ok().map(|c| c.request_id)
+}
+
 /// A client's message on a WebSocket.
 pub fn message(body: &[u8]) -> Result<super::ws::Message, String> {
     use super::ws::{Job, Message};
