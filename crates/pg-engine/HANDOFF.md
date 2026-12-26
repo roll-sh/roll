@@ -49620,3 +49620,27 @@ name meant the type of whoever used it; and since a369-0g3 builds an index with 
 VIEW with such a cast failed. The binder looks every named type up through `Binder::named_type`, which notes it: use it, not
 `resolve_type_name`, for a type a statement names. A definition stored before stays as it is until it is made again:
 `tools/damaged-tables.sql` lists them ("names"). Not covered: an array type by its own name (`_xw`), a regoper literal. Golden `a369_type_names`.
+
+## The size models of GIN and GiST indexes follow the commits (agent 371, cand/a371-5, 2026-12-26)
+
+The planner asks for an index's pages in every plan, and GIN's and GiST's came from a model made of all the table's rows again after any write: one INSERT and one search cost
+60 ms at 20,000 rows of jsonb (18.6: 0.3), 1.2 s at 200,000, twice that inside a transaction. (An index over a user's function has had no model and no search structure for readers
+since a369-0g3: each search reads every row, whatever is kept.)
+`exec/sizing/amkeep.rs` keeps each model in the table's commit log's slot (`txn::watch`, which now says each commit's time) and carries the
+commits into it:
+- GIN with `fastupdate`: a new version that isn't heap-only puts its keys on the pending list, nothing takes any away until VACUUM. So the
+  tree isn't kept, only page counts, the statistics and the list's last page. Without `fastupdate` the pages are counted again
+  once 1/64 of the rows were written (at once under 2,048 rows).
+- GiST: the entries the writers logged (`gistlog`) go into the kept tree. A scan (`GistView`) gets that tree and the entries whose rows differ for
+  it: its transaction's own writes, and the commits after its snapshot taken back (the last 4,096 changes). Tree pages and entries' rows are
+  shared between copies (Arc) until written.
+- Made anew by a VACUUM, other files of the table or the index, a changed `fastupdate`; not any more by every catalog change.
+18.6's sizes after updates and deletions are right now too (`fastupdate` on: 19 pages where the model had 14, and the plan's cost with them):
+the old model counted the rows a snapshot sees. Golden a371_index_sizes.
+Which tuple a commit's row is, its stored TID says (`written_at`; never "the row's newest version": another commit may have written it since), and which entry it has, the tuple the entry
+names (`entry_of`): a heap-only version has its chain root's. An entry the history doesn't have, where the index's predicate doesn't leave the row out, means the model is made again. A row
+the heap has pruned already keeps its entry in the model a reader makes for its older snapshot. ~/.cache/a371/gin/stress.py found each of these within minutes to an hour: eight sessions
+write and compare index searches with a sequential scan under one snapshot (the farm's `indexes` area does the same for every method).
+Open: rolled back insertions leave pages in 18.6's pending list, not in the model; after a VACUUM 18.6 keeps the freed pages (23 where the model has 15);
+a serializable search of a GIN index makes the whole model each time (`gin_ssi_pages`); SP-GiST on text has no search structure (5 to 10 ms
+at 20,000 rows, 18.6 0.1).

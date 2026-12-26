@@ -5180,6 +5180,11 @@ impl TxnState {
         self.db.store.changed_after(key, self.snapshot_ts)
     }
 
+    /// Whether its own DDL changed the catalog it sees.
+    pub fn has_own_catalog(&self) -> bool {
+        self.catalog.is_some()
+    }
+
     /// The open savepoints (subtransactions).
     pub fn savepoint_depth(&self) -> usize {
         self.savepoints.len()
@@ -5680,7 +5685,7 @@ impl TxnState {
             // (Under the commit lock, before the writes are visible: `watch`. Range
             // deletions and linked runs change rows the writes don't list.)
             told.set(true);
-            db.watch.committing(writes);
+            db.watch.committing(writes, store.assigned_ts() + 1);
             for (k, _) in writes.iter().filter(|w| crate::storage::rdel::is_marker(&w.0)) {
                 db.watch.committing_table(TxnState::marker_table(k));
             }

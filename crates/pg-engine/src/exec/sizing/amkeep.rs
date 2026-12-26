@@ -1,0 +1,546 @@
+//! The size models of GIN and GiST indexes, kept for every session and carried along with
+//! the table's commits (`txn::watch`, each in its index's model slot). The planner asks for
+//! an index's pages in every plan: made from the table's rows after each write, one row
+//! written and one search cost a read of the whole table.
+//!
+//! What a commit does to the index's pages is what it did to PostgreSQL's:
+//!
+//! - GIN with its pending list on (`fastupdate`): a new row version that isn't heap-only puts
+//!   its keys there, a deletion or an update takes nothing away until VACUUM. The entry tree
+//!   doesn't change, so of the model only its page counts and its list's last page are kept,
+//!   not the keys. Without the list the tree grows: its pages are counted again once the
+//!   table has changed by a part of its rows, and at once while it is small.
+//! - GiST: the writers have logged each entry they inserted (`gistlog`), which goes into the
+//!   kept tree; the commits say which row an entry's tuple is.
+//!
+//! VACUUM, REINDEX and whatever gives the table or the index other files make the model from
+//! the rows again. So does a transaction that changed the catalog itself (its index may be
+//! nobody else's), for itself.
+
+use super::*;
+use crate::catalog::ginsim::{GinIndex, tid_code};
+use crate::exec::derive;
+use crate::txn::watch::{State, slot};
+use std::hash::BuildHasher;
+
+/// Commits' writes: the commit's time, a data key and its new row (None: deleted).
+type Written = Vec<(u64, Vec<u8>, Option<bytes::Bytes>)>;
+
+/// A table whose GIN index without a pending list is modelled afresh after every write.
+const SMALL: usize = 2048;
+
+/// What a kept model was made for: another one is made when it is no longer this.
+#[derive(Clone, PartialEq)]
+struct For {
+    files: (Option<u32>, Option<u32>),
+    fastupdate: bool,
+    /// GIN: the build and the VACUUMs since. GiST: the history's number.
+    history: u64,
+    /// What the index computes for the sessions that share it (`derive::form`).
+    form: u64,
+}
+
+struct GinKept {
+    this: For,
+    /// (None: an index the model doesn't cover.)
+    model: Option<GinIndex>,
+    /// It was made of the rows as of then.
+    ts: u64,
+    /// The rows it was made of, and those written since that aren't in it.
+    rows: usize,
+    missing: usize,
+}
+
+pub(super) fn fastupdate(bix: &BoundIndex) -> bool {
+    option(&bix.index.options, "fastupdate").is_none_or(|v| !matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "0"))
+}
+
+/// The TID of the stored row `val` of key `k` while the heap has that version: the one stored
+/// with it, if the tuple there is still that row's and its writer's. (A version that went in frozen names
+/// nobody.) A row without (one an engine before 2026-12-24 altered) is found by its writer.
+pub(super) fn written_at(heap: &Heap, k: &[u8], val: &[u8], v: &Vis) -> Option<Tid> {
+    let xmin = crate::exec::scan::row_xmin(val).ok()?;
+    let its = |x: u64| x == xmin || x < crate::txn::xids::FIRST_NORMAL_XID;
+    match crate::exec::scan::stored_tid(val) {
+        Some(tid) => (heap.tuple(tid).is_some_and(|t| its(t.xmin)) && heap.key_at(tid) == Some(k)).then_some(tid),
+        None => heap.locate_seen(k, v, &its),
+    }
+}
+
+/// Which of the written `rows` (data key, stored row) partial index `bix` leaves out. None: that
+/// can't be told.
+fn left_out(t: &Table, bix: &BoundIndex, rows: Vec<(&Vec<u8>, &bytes::Bytes)>, ctx: &ExecCtx) -> Option<std::collections::HashSet<(Vec<u8>, bytes::Bytes)>> {
+    if bix.predicate.is_none() || rows.is_empty() {
+        return Some(Default::default());
+    }
+    let read = rows
+        .iter()
+        .map(|(k, val)| Some(((*k).clone(), crate::exec::search::spliced(&ctx.sess.db, k, (*val).clone())?)))
+        .collect::<Option<Vec<_>>>()?;
+    let made = derive::values_of(t, bix, &read, ctx, |_| Some(())).ok()??;
+    Some(rows.into_iter().zip(made).filter(|(_, m)| m.is_none()).map(|((k, v), _)| (k.clone(), v.clone())).collect())
+}
+
+/// The last version of each row written, in the order they were written first.
+fn latest(w: Written) -> Vec<(Vec<u8>, Option<bytes::Bytes>)> {
+    let mut at: HashMap<Vec<u8>, usize> = HashMap::with_capacity(w.len());
+    let mut out: Vec<(Vec<u8>, Option<bytes::Bytes>)> = Vec::with_capacity(w.len());
+    for (_, k, v) in w {
+        match at.get(&k) {
+            Some(&i) => out[i].1 = v,
+            None => {
+                at.insert(k.clone(), out.len());
+                out.push((k, v));
+            }
+        }
+    }
+    out
+}
+
+/// A new state for the model of index `index`, registered, and the time every commit before
+/// it is visible at. (Registered first: every commit after is logged for it.)
+fn registered(t: &Table, index: u32, st: &State, ctx: &ExecCtx) -> Result<crate::storage::SnapshotPin> {
+    let db = &ctx.sess.db;
+    let last = db.store.with_commit_lock(|last| {
+        db.watch.register(t.oid, slot(index, true), st.clone());
+        last
+    });
+    if let Err(e) = db.store.wait_visible(last) {
+        db.watch.forget_index(t.oid, slot(index, true));
+        return Err(e);
+    }
+    Ok(db.store.pin_visible())
+}
+
+/// GIN index `bix`'s pages and statistics (outer None: not for this transaction, whose
+/// catalog is its own; inner: not modelled).
+pub(super) fn gin_sizes(t: &Arc<Table>, bix: &BoundIndex, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<Option<Option<GinSizes>>> {
+    if ctx.txn.borrow().has_own_catalog() {
+        return Ok(None);
+    }
+    let known = bix.keys.len() == 1 && gin_keys_known(&bix.keys[0].ty(), bix.index.columns.first().map_or(0, |c| c.opclass));
+    if !known || !ensure(t, indexes, ctx)? {
+        return Ok(Some(None));
+    }
+    // (Its values can't be computed for a reader: that is known without reading the rows.)
+    if !crate::session::maintain::columns_only(bix) && derive::keys_of(t, bix, ctx).is_none() {
+        return Ok(Some(None));
+    }
+    let db = &ctx.sess.db;
+    let (index, cat) = (bix.index.oid, ctx.catalog());
+    let this = For {
+        files: (cat.relfilenode(t.oid), cat.relfilenode(index)),
+        fastupdate: fastupdate(bix),
+        history: db.relfiles.of(t.oid).read().gin_built.get(&index).map_or(0, |h| h.len() as u64),
+        form: derive::form(t, &bix.index, ctx),
+    };
+    let sizes = |g: &GinIndex| (g.nblocks(), g.stats());
+    if let Some(st) = db.watch.state(t.oid, slot(index, true)) {
+        let mut g = crate::exec::search::held(&st, ctx)?;
+        if let Some(k) = g.downcast_mut::<GinKept>()
+            && k.this == this
+            && let Some(w) = db.watch.pending_to(t.oid, slot(index, true), &st, k.ts, u64::MAX)
+        {
+            match k.follow(t, bix, w, ctx) {
+                Ok(true) => return Ok(Some(k.model.as_ref().map(sizes))),
+                Ok(false) => {}
+                Err(e) => {
+                    // (The writes it took off the log aren't all in it.)
+                    *g = Box::new(());
+                    db.watch.forget_index(t.oid, slot(index, true));
+                    return Err(e);
+                }
+            }
+        }
+    }
+    let st: State = Arc::new(parking_lot::Mutex::new(Box::new(())));
+    let mut g = crate::exec::search::held(&st, ctx)?;
+    let pin = registered(t, index, &st, ctx)?;
+    let start = index_prefix(t.oid, 0);
+    let made = db.store.scan(&start, &prefix_end(&start), pin.ts).collect::<Result<Vec<_>>>().and_then(|raw| Ok((raw.len(), gin_model_of(t, bix, raw, ctx)?)));
+    match made {
+        Ok((rows, mut model)) => {
+            if let Some(m) = &mut model {
+                m.forget_entries();
+            }
+            let n = model.as_ref().map(sizes);
+            *g = Box::new(GinKept { this, model, ts: pin.ts, rows, missing: 0 });
+            Ok(Some(n))
+        }
+        Err(e) => {
+            db.watch.forget_index(t.oid, slot(index, true));
+            Err(e)
+        }
+    }
+}
+
+impl GinKept {
+    /// The writes `w` are committed: false when the model has to be made again.
+    fn follow(&mut self, t: &Arc<Table>, bix: &BoundIndex, w: Written, ctx: &ExecCtx) -> Result<bool> {
+        let Some(model) = &mut self.model else { return Ok(true) };
+        if w.is_empty() {
+            return Ok(true);
+        }
+        if !self.this.fastupdate {
+            self.missing += w.len();
+            return Ok(self.rows >= SMALL && self.missing <= self.rows / 64);
+        }
+        // The versions that got entries: not a heap-only one, whose chain's root has them.
+        let mut rows: Vec<(u64, Vec<u8>, bytes::Bytes)> = Vec::new();
+        {
+            let db = &ctx.sess.db;
+            let v = Vis::new(db.xids()).with_multis(&db.multis);
+            let rf = db.relfiles.of(t.oid).read();
+            let Some(heap) = rf.heaps.get(&t.oid) else { return Ok(false) };
+            for (k, val) in latest(w) {
+                if let Some(val) = val
+                    && let Some(tid) = written_at(heap, &k, &val, &v)
+                    && heap.hot_root(tid) == tid
+                {
+                    rows.push((tid_code(tid.0, tid.1), k, val));
+                }
+            }
+        }
+        rows.sort_by_key(|r| r.0);
+        let mut read = Vec::with_capacity(rows.len());
+        for (_, k, val) in &rows {
+            let Some(val) = crate::exec::search::spliced(&ctx.sess.db, k, val.clone()) else { return Ok(false) };
+            read.push((k.clone(), val));
+        }
+        let (ty, opclass) = (bix.keys[0].ty(), bix.index.columns.first().map_or(0, |c| c.opclass));
+        let of = |vals: Vec<Value>| vals.first().and_then(|val| gin_keys(val, &ty, opclass));
+        let Some(keys) = derive::values_of(t, bix, &read, ctx, of)? else {
+            self.model = None;
+            return Ok(true);
+        };
+        for ((code, ..), keys) in rows.into_iter().zip(keys) {
+            if let Some(keys) = keys {
+                model.insert_pending(keys, code);
+            }
+        }
+        model.forget_entries();
+        Ok(true)
+    }
+}
+
+/// The data keys of a GiST model's entries, by entry (empty: a dead tuple's, or another version's
+/// than the one its row has), in pieces a copy shares until one of the two writes to one.
+#[derive(Clone, Default)]
+pub struct EntryRows {
+    pieces: Vec<Arc<Vec<Vec<u8>>>>,
+    len: usize,
+}
+
+const PIECE: usize = 128;
+
+impl EntryRows {
+    fn of(keys: Vec<Vec<u8>>) -> EntryRows {
+        let mut r = EntryRows::default();
+        keys.into_iter().for_each(|k| r.push(k));
+        r
+    }
+
+    fn get(&self, e: u32) -> &[u8] {
+        &self.pieces[e as usize / PIECE][e as usize % PIECE]
+    }
+
+    fn push(&mut self, k: Vec<u8>) {
+        if self.len.is_multiple_of(PIECE) {
+            self.pieces.push(Arc::new(Vec::with_capacity(PIECE)));
+        }
+        Arc::make_mut(self.pieces.last_mut().expect("just pushed")).push(k);
+        self.len += 1;
+    }
+
+    /// Entry `e`'s key is `k` now: what it was.
+    fn set(&mut self, e: u32, k: Vec<u8>) -> Vec<u8> {
+        std::mem::replace(&mut Arc::make_mut(&mut self.pieces[e as usize / PIECE])[e as usize % PIECE], k)
+    }
+}
+
+pub(super) fn gist_model(m: Option<(crate::catalog::gistsim::Gist, Vec<Vec<u8>>)>) -> GistModel {
+    Arc::new(m.map(|(g, keys)| (g, EntryRows::of(keys))))
+}
+
+/// A GiST model for a scan: the kept one, and the entries whose rows' keys are others for this
+/// scan (its transaction's own writes; commits after its snapshot, not made yet).
+pub struct GistView {
+    pub model: GistModel,
+    other: FastMap<u32, Vec<u8>>,
+}
+
+impl GistView {
+    pub(super) fn of(model: GistModel) -> GistView {
+        GistView { model, other: Default::default() }
+    }
+
+    /// The data key of the row entry `e` names, when it is the version the scan may see.
+    pub fn key(&self, e: u32) -> Option<&[u8]> {
+        let k = match self.other.get(&e) {
+            Some(k) => k,
+            None => self.model.as_ref().as_ref()?.1.get(e),
+        };
+        (!k.is_empty()).then_some(k)
+    }
+}
+
+/// The changes to entries' keys kept to be taken back for a snapshot before them.
+const CHANGES: usize = 4096;
+
+/// A GiST index's kept model.
+struct GistKept {
+    this: For,
+    model: GistModel,
+    /// Every commit up to here is in it.
+    ts: u64,
+    /// The history's operations it has.
+    ops: usize,
+    /// The tuple each entry names (its HOT chain's root).
+    tids: Vec<Tid>,
+    /// The entries no row was known for when they came, by the tuple they name: inserted since the
+    /// model was made, or by a transaction still open then.
+    fresh: HashMap<Tid, u32>,
+    /// The entries whose rows' keys are known, by key (made at the first write).
+    of_key: Option<hashbrown::HashTable<u32>>,
+    /// The last changes to entries' keys: the commit's time, the entry, its key before. With
+    /// them a snapshot from `floor` on has its view.
+    changes: std::collections::VecDeque<(u64, u32, Vec<u8>)>,
+    floor: u64,
+}
+
+fn hash(k: &[u8]) -> u64 {
+    crate::exec::fasthash::FastState::default().hash_one(k)
+}
+
+/// GiST index `bix`'s model, for its pages: as far as the transaction's snapshot reaches, or
+/// further (the pages are everyone's). None: not for this transaction.
+pub(super) fn gist(t: &Arc<Table>, bix: &BoundIndex, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<Option<GistModel>> {
+    with_gist(t, bix, indexes, ctx, |k, _| k.model.clone())
+}
+
+/// `gist`, for a scan of the rows this transaction's snapshot sees, its own writes among them.
+pub(super) fn gist_view(t: &Arc<Table>, bix: &BoundIndex, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<Option<GistView>> {
+    let own = {
+        let txn = ctx.txn.borrow();
+        if txn.journal_pos() > 0 || txn.has_writes() {
+            let start = index_prefix(t.oid, 0);
+            txn.writes_in(&start, &prefix_end(&start))?
+        } else {
+            Default::default()
+        }
+    };
+    Ok(with_gist(t, bix, indexes, ctx, |k, snap| k.view(t, bix, snap, own, ctx))?.flatten())
+}
+
+fn with_gist<R>(t: &Arc<Table>, bix: &BoundIndex, indexes: &[BoundIndex], ctx: &ExecCtx, f: impl FnOnce(&mut GistKept, u64) -> R) -> Result<Option<R>> {
+    let (own, snap) = {
+        let txn = ctx.txn.borrow();
+        (txn.has_own_catalog(), ctx.snapshot().map_or_else(|| txn.snapshot_ts(), |s| s.ts()))
+    };
+    if own || ctx.catalog().relstats.get(&t.oid).is_some_and(|r| r.tuples > 1e6) {
+        return Ok(None);
+    }
+    let db = &ctx.sess.db;
+    let (index, cat) = (bix.index.oid, ctx.catalog());
+    let files = (cat.relfilenode(t.oid), cat.relfilenode(index));
+    let form = derive::form(t, &bix.index, ctx);
+    if let Some(st) = db.watch.state(t.oid, slot(index, true)) {
+        let mut g = crate::exec::search::held(&st, ctx)?;
+        if let Some(k) = g.downcast_mut::<GistKept>()
+            && k.this.files == files
+            && k.this.form == form
+            && k.this.history == db.relfiles.of(t.oid).read().gist_logs.get(&index).map_or(0, |l| l.number())
+            && let to = snap.max(k.ts)
+            && let Some(w) = db.watch.pending_to(t.oid, slot(index, true), &st, k.ts, to)
+            && k.follow(t, bix, w, to, ctx)
+        {
+            return Ok(Some(f(k, snap)));
+        }
+    }
+    let st: State = Arc::new(parking_lot::Mutex::new(Box::new(())));
+    let mut g = crate::exec::search::held(&st, ctx)?;
+    let pin = registered(t, index, &st, ctx)?;
+    let start = index_prefix(t.oid, 0);
+    let made = db.store.scan(&start, &prefix_end(&start), pin.ts).collect::<Result<Vec<_>>>();
+    match made.and_then(|raw| gist_model_from(t, bix, indexes, |_| Ok(raw), ctx)) {
+        Ok((model, Follows { history, ops, tids, exact })) => {
+            let model = gist_model(model);
+            let fresh = match model.as_ref() {
+                // (The last of a tuple's: an earlier one went with a VACUUM.)
+                Some((_, rows)) => tids.iter().enumerate().filter(|(e, _)| rows.get(*e as u32).is_empty()).map(|(e, t)| (*t, e as u32)).collect(),
+                None => HashMap::new(),
+            };
+            let mut k = GistKept {
+                this: For { files, fastupdate: false, history, form },
+                model,
+                ts: pin.ts,
+                ops,
+                tids,
+                fresh,
+                of_key: None,
+                changes: Default::default(),
+                floor: pin.ts,
+            };
+            let r = f(&mut k, snap);
+            if exact {
+                *g = Box::new(k);
+            } else {
+                db.watch.forget_index(t.oid, slot(index, true));
+            }
+            Ok(Some(r))
+        }
+        Err(e) => {
+            db.watch.forget_index(t.oid, slot(index, true));
+            Err(e)
+        }
+    }
+}
+
+/// The entry of the row version whose chain's root is `root`: the one the row had (`old`), when the
+/// version is heap-only, or a newer one. None: the index has none for it.
+fn entry_of(root: Tid, old: Option<u32>, tids: &[Tid], fresh: &HashMap<Tid, u32>) -> Option<u32> {
+    old.filter(|&o| tids[o as usize] == root).or_else(|| fresh.get(&root).copied())
+}
+
+impl GistKept {
+    fn of_key(&mut self) -> &hashbrown::HashTable<u32> {
+        let rows = self.model.as_ref().as_ref().map(|m| &m.1);
+        self.of_key.get_or_insert_with(|| {
+            let mut m = hashbrown::HashTable::new();
+            for e in 0..rows.map_or(0, |r| r.len as u32) {
+                let rows = rows.expect("it has entries");
+                if !rows.get(e).is_empty() {
+                    m.insert_unique(hash(rows.get(e)), e, |&e| hash(rows.get(e)));
+                }
+            }
+            m
+        })
+    }
+
+    /// The history's operations since, and the commits' writes `w` up to `to`, go into the
+    /// model. False: it has to be made again.
+    fn follow(&mut self, t: &Table, bix: &BoundIndex, w: Written, to: u64, ctx: &ExecCtx) -> bool {
+        let db = &ctx.sess.db;
+        let Some(out) = left_out(t, bix, w.iter().filter_map(|(_, k, v)| Some((k, v.as_ref()?))).collect(), ctx) else { return false };
+        let rf = db.relfiles.of(t.oid).read();
+        let ops = match rf.gist_logs.get(&bix.index.oid) {
+            Some(l) if l.number() == self.this.history => l.since(self.ops),
+            None if self.this.history == 0 => &[],
+            // (Another session started it again just now.)
+            _ => return false,
+        };
+        self.ts = to;
+        if w.is_empty() && ops.is_empty() {
+            return true;
+        }
+        if self.model.is_none() {
+            self.ops += ops.len();
+            return true;
+        }
+        if !w.is_empty() {
+            self.of_key();
+        }
+        let (Some((tree, rows)), Some(heap)) = (Arc::make_mut(&mut self.model), rf.heaps.get(&t.oid)) else { return false };
+        for op in ops {
+            match op {
+                gistlog::Op::Insert(tid, key) => {
+                    let e = rows.len as u32;
+                    tree.insert_row(*key, e);
+                    rows.push(Vec::new());
+                    self.tids.push(*tid);
+                    self.fresh.insert(*tid, e);
+                }
+                gistlog::Op::Kill(es) => tree.kill(&es.iter().copied().collect()),
+                gistlog::Op::Vacuum(_) => return false,
+            }
+        }
+        self.ops += ops.len();
+        let Some(of_key) = &mut self.of_key else { return true };
+        let v = Vis::new(db.xids()).with_multis(&db.multis);
+        let mut w = std::collections::VecDeque::from(w);
+        while let Some((ts, k, val)) = w.pop_front() {
+            let old = of_key.find(hash(&k), |&e| rows.get(e) == k).copied();
+            let now = match &val {
+                None => None,
+                Some(val) => match written_at(heap, &k, val, &v) {
+                    Some(tid) => match entry_of(heap.hot_root(tid), old, &self.tids, &self.fresh) {
+                        // (An entry the history doesn't have, or a row the index leaves out.)
+                        None if !out.contains(&(k.clone(), val.clone())) => return false,
+                        e => e,
+                    },
+                    // (Pruned already: written again since, by one of these commits. Until that one
+                    // the row is where it was, and no snapshot from before it is served.)
+                    None if w.iter().any(|l| l.1 == k) => {
+                        self.floor = to;
+                        continue;
+                    }
+                    None => return false,
+                },
+            };
+            if now == old {
+                continue;
+            }
+            if let Some(o) = old {
+                if let Ok(e) = of_key.find_entry(hash(&k), |&e| e == o) {
+                    e.remove();
+                }
+                self.changes.push_back((ts, o, rows.set(o, Vec::new())));
+            }
+            if let Some(e) = now {
+                let h = hash(&k);
+                self.changes.push_back((ts, e, rows.set(e, k)));
+                of_key.insert_unique(h, e, |&e| hash(rows.get(e)));
+            }
+        }
+        while self.changes.len() > CHANGES {
+            if let Some((ts, ..)) = self.changes.pop_front() {
+                self.floor = self.floor.max(ts);
+            }
+        }
+        true
+    }
+
+    /// The model as snapshot `snap` sees the table, and `own`, the transaction's writes to it, over
+    /// that. None: it can't be told any more.
+    fn view(&mut self, t: &Table, bix: &BoundIndex, snap: u64, own: std::collections::BTreeMap<Vec<u8>, Option<bytes::Bytes>>, ctx: &ExecCtx) -> Option<GistView> {
+        if snap < self.floor {
+            return None;
+        }
+        let mut view = GistView::of(self.model.clone());
+        for (_, e, before) in self.changes.iter().rev().take_while(|c| c.0 > snap) {
+            view.other.insert(*e, before.clone());
+        }
+        if own.is_empty() || self.model.is_none() {
+            return Some(view);
+        }
+        let out = left_out(t, bix, own.iter().filter_map(|(k, v)| Some((k, v.as_ref()?))).collect(), ctx)?;
+        let back: FastMap<Vec<u8>, u32> = view.other.iter().filter(|(_, k)| !k.is_empty()).map(|(e, k)| (k.clone(), *e)).collect();
+        self.of_key();
+        let (Some((_, rows)), Some(of_key)) = (self.model.as_ref(), &self.of_key) else { return None };
+        let db = &ctx.sess.db;
+        let v = Vis::new(db.xids()).with_multis(&db.multis);
+        let rf = db.relfiles.of(t.oid).read();
+        let heap = rf.heaps.get(&t.oid)?;
+        for (k, val) in own {
+            // (The entry the row has for the snapshot, taken back or as the model has it.)
+            let old = back.get(&k).copied().or_else(|| of_key.find(hash(&k), |&e| rows.get(e) == k).copied().filter(|e| !view.other.contains_key(e)));
+            let now = match &val {
+                None => None,
+                Some(val) => match entry_of(heap.hot_root(written_at(heap, &k, val, &v)?), old, &self.tids, &self.fresh) {
+                    None if !out.contains(&(k.clone(), val.clone())) => return None,
+                    e => e,
+                },
+            };
+            if now == old {
+                continue;
+            }
+            if let Some(o) = old {
+                view.other.insert(o, Vec::new());
+            }
+            if let Some(e) = now {
+                view.other.insert(e, k);
+            }
+        }
+        Some(view)
+    }
+}

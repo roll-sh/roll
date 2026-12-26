@@ -3,7 +3,8 @@
 //! change to them (`exec::search`'s search structures of the index access methods without
 //! stored entries). A structure registers under the commit lock (`Watch::register`), reads
 //! the table as of a time every commit before that is visible at, and then takes the writes
-//! committed since from the log (`Watch::pending`): no commit falls between the two.
+//! committed since from the log (`Watch::pending`, or up to a snapshot's time,
+//! `Watch::pending_to`): no commit falls between the two.
 
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -36,9 +37,9 @@ pub struct Watch {
 
 #[derive(Default)]
 struct Watched {
-    /// The writes since sequence number `base`, oldest first (a key and its new value,
-    /// None: deleted).
-    log: VecDeque<(Vec<u8>, Option<Bytes>)>,
+    /// The writes since sequence number `base`, oldest first (the commit's time, a key and its
+    /// new value, None: deleted).
+    log: VecDeque<(u64, Vec<u8>, Option<Bytes>)>,
     base: u64,
     /// Each structure (by slot: `slot`): its state, and the log position it has read up to.
     states: HashMap<u64, (State, u64)>,
@@ -50,8 +51,8 @@ fn table_of(key: &[u8]) -> Option<u32> {
 }
 
 impl Watch {
-    /// A transaction commits `writes` (under the commit lock, before they're visible).
-    pub fn committing(&self, writes: &[(Vec<u8>, Option<Bytes>)]) {
+    /// A transaction commits `writes` at `ts` (under the commit lock, before they're visible).
+    pub fn committing(&self, writes: &[(Vec<u8>, Option<Bytes>)], ts: u64) {
         if !self.any.load(Ordering::Acquire) {
             return;
         }
@@ -61,7 +62,7 @@ impl Watch {
             if let Some(t) = table_of(k)
                 && let Some(w) = tables.get_mut(&t)
             {
-                w.log.push_back((k.clone(), v.clone()));
+                w.log.push_back((ts, k.clone(), v.clone()));
                 if w.log.len() > MAX_LOG {
                     over.push(t);
                 }
@@ -112,15 +113,22 @@ impl Watch {
     /// The writes `state` (the structure in `slot`) hasn't read yet, now read. None: it isn't
     /// registered any more (dropped, or replaced by another), so it may have missed some.
     pub fn pending(&self, table: u32, slot: u64, state: &State) -> Option<Vec<(Vec<u8>, Option<Bytes>)>> {
+        Some(self.pending_to(table, slot, state, 0, u64::MAX)?.into_iter().map(|(_, k, v)| (k, v)).collect())
+    }
+
+    /// `pending`, of the commits after `after` (a structure made of rows read as of then has
+    /// those before) and up to `ts`, each with its commit's time: later ones stay unread.
+    pub fn pending_to(&self, table: u32, slot: u64, state: &State, after: u64, ts: u64) -> Option<Vec<(u64, Vec<u8>, Option<Bytes>)>> {
         let mut tables = self.tables.lock();
         let w = tables.get_mut(&table)?;
-        let end = w.base + w.log.len() as u64;
         let (s, at) = w.states.get_mut(&slot)?;
         if !Arc::ptr_eq(s, state) {
             return None;
         }
         let from = (*at - w.base) as usize;
-        let out: Vec<_> = w.log.range(from..).cloned().collect();
+        let n = w.log.range(from..).take_while(|e| e.0 <= ts).count();
+        let end = *at + n as u64;
+        let out: Vec<_> = w.log.range(from..from + n).filter(|e| e.0 > after).cloned().collect();
         *at = end;
         // The log's prefix every structure has read goes.
         let low = w.states.values().map(|(_, a)| *a).min().unwrap_or(end);
@@ -160,7 +168,7 @@ impl Watch {
             .lock()
             .values()
             .flat_map(|w| w.log.iter())
-            .map(|(k, v)| k.len() + v.as_ref().map_or(0, |v| v.len()))
+            .map(|(_, k, v)| k.len() + v.as_ref().map_or(0, |v| v.len()))
             .sum()
     }
 }

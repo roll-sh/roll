@@ -19,6 +19,8 @@ pub const MAX_ENTRIES: usize = 1 << 20;
 
 #[derive(Clone, Default)]
 pub struct GistLog {
+    /// Its own among the histories there were (`number`).
+    number: u64,
     /// The build's entries, in heap (TID) order.
     build: Vec<(Tid, Option<Key>)>,
     ops: Vec<Op>,
@@ -28,7 +30,7 @@ pub struct GistLog {
 }
 
 #[derive(Clone)]
-enum Op {
+pub enum Op {
     /// gistdoinsert of an entry for the heap tuple at this TID.
     Insert(Tid, Option<Key>),
     /// gistbulkdelete of the entries of these heap tuples.
@@ -42,7 +44,39 @@ impl GistLog {
     /// insertions.
     pub fn new(build: Vec<(Tid, Option<Key>)>, inserted: Vec<(Tid, Option<Key>)>) -> GistLog {
         let entries = build.len() + inserted.len();
-        GistLog { build, ops: inserted.into_iter().map(|(t, k)| Op::Insert(t, k)).collect(), entries, vacuums: 0, kills: 0 }
+        static NUMBER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let number = NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        GistLog { number, build, ops: inserted.into_iter().map(|(t, k)| Op::Insert(t, k)).collect(), entries, vacuums: 0, kills: 0 }
+    }
+
+    /// Which history this is: one started again has another number.
+    pub fn number(&self) -> u64 {
+        self.number
+    }
+
+    /// The tuple each entry names, by entry.
+    pub fn entries(&self) -> impl Iterator<Item = Tid> + '_ {
+        self.build.iter().map(|b| b.0).chain(self.ops.iter().filter_map(|o| match o {
+            Op::Insert(t, _) => Some(*t),
+            Op::Vacuum(_) | Op::Kill(_) => None,
+        }))
+    }
+
+    /// The last entry of each tuple `of` says yes to, in the order they were inserted.
+    pub fn last_entries(&self, of: impl Fn(Tid) -> bool) -> Vec<(Tid, Option<Key>)> {
+        let mut seen = HashSet::new();
+        let inserted = self.ops.iter().rev().filter_map(|o| match o {
+            Op::Insert(t, k) => Some((*t, *k)),
+            Op::Vacuum(_) | Op::Kill(_) => None,
+        });
+        let mut out: Vec<_> = inserted.chain(self.build.iter().rev().copied()).filter(|(t, _)| of(*t) && seen.insert(*t)).collect();
+        out.reverse();
+        out
+    }
+
+    /// The operations after the first `n`.
+    pub fn since(&self, n: usize) -> &[Op] {
+        self.ops.get(n..).unwrap_or(&[])
     }
 
     /// An entry was inserted for the heap tuple at `tid` (false: the history is full).

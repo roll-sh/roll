@@ -11096,7 +11096,7 @@ impl PointQuery {
 /// A GiST point_ops index scan searched as its rows are asked for (`gistsim::Search`): a
 /// KNN scan under a LIMIT reads the entries nearest its point, not the whole index.
 struct GistKeys {
-    model: super::sizing::GistModel,
+    model: super::sizing::GistView,
     search: crate::catalog::gistsim::Search,
     query: PointQuery,
     /// The index, and whether the scan takes SIRead locks on the pages it reads.
@@ -11121,7 +11121,7 @@ impl GistKeys {
         let mut out = Vec::new();
         let mut err: Option<Error> = None;
         let mut left: Vec<u32> = Vec::new();
-        if let Some((g, keys)) = self.model.as_ref().as_ref() {
+        if let Some((g, _)) = self.model.model.as_ref() {
             let mut within = |e: &Expr, p: Point| {
                 let pt = Expr::Const(Value::Geo(Arc::new(Geo::Point(p))), crate::types::DataType::Point);
                 let Expr::Call(d, args, ty) = e else { return false };
@@ -11146,8 +11146,8 @@ impl GistKeys {
                     pages = self.search.read.len();
                     left.append(&mut self.dead);
                 }
-                match keys.get(r as usize).filter(|k| !k.is_empty()) {
-                    Some(k) => out.push(k.clone()),
+                match self.model.key(r) {
+                    Some(k) => out.push(k.to_vec()),
                     // (Another version's entry, or a dead tuple's: the heap fetch finds it
                     // dead.)
                     None if self.kill.is_some() => self.dead.push(r),
