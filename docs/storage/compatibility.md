@@ -650,6 +650,14 @@ permissions boundary. Through IAM they show their trust as the equivalent trust 
   that are absent on AWS too for a request from no VPC, AWS service or organization
   (`aws:SourceVpc`, `aws:SourceVpce`, `aws:SourceArn`, `aws:SourceAccount`, `aws:PrincipalOrgID`, …)
   are taken and are always missing, and statements only for `Service` principals aren't checked.
+- The same goes for saving a policy on a user, a group or a role, a managed policy, a role's trust
+  policy and a control-plane role's `policy` (`MalformedPolicyDocument` through IAM). A condition
+  only has to be answered where the statement's actions need it: `aws:RequestTag/<key>` and
+  `aws:TagKeys` for STS calls only, and statements only about other services aren't checked.
+- `aws:ResourceAccount` is answered in IAM and STS calls too, as on AWS: the caller's account, or the
+  role's when a role is assumed. An `Allow` on `*` only in one's own account covers those calls.
+- A session policy is always taken, because apps send those themselves. Where it asks something roll
+  can't answer, an `Allow` doesn't match and a `Deny` does.
 
 **Evaluation** is AWS's (see [IAM](#iam)). The bucket owner's root user (and its `admin` keys
 covering the bucket) can always read, replace and delete the bucket policy, so a policy can't

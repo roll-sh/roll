@@ -82,13 +82,13 @@ fn role(c: &Call) -> Result<Role, StsError> {
 }
 
 /// A trust policy parameter, checked and minified, with the users and roles its principals
-/// name (each must exist, as on AWS).
+/// name (each must exist, as on AWS). It asks nothing roll can't decide.
 fn trust_policy(c: &Call, param: &str) -> Result<(String, std::collections::BTreeMap<String, String>), StsError> {
     let doc = c.p.required(param, "assumeRolePolicyDocument")?;
     if doc.len() > MAX_TRUST_POLICY_BYTES {
         return Err(limit(format!("Cannot exceed quota for ACLSizePerRole: {MAX_TRUST_POLICY_BYTES}")));
     }
-    Policy::parse_trust(doc.as_bytes(), MAX_TRUST_POLICY_BYTES).map_err(|e| StsError::new("MalformedPolicyDocument", 400, e.message))?;
+    Policy::parse_trust(doc.as_bytes(), MAX_TRUST_POLICY_BYTES).and_then(|p| p.decidable_trust()).map_err(|e| StsError::new("MalformedPolicyDocument", 400, e.message))?;
     let doc = serde_json::from_str::<serde_json::Value>(doc).map(|v| v.to_string()).map_err(|e| StsError::new("MalformedPolicyDocument", 400, e.to_string()))?;
     let bound = crate::principals::bind(c.store, &doc).map_err(|e| match e {
         Some(p) => StsError::new("MalformedPolicyDocument", 400, format!("{}: {p}", crate::principals::INVALID)),

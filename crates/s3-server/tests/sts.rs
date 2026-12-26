@@ -232,6 +232,31 @@ async fn assume_role_with_a_session_policy() {
     assert_eq!(sts_code(client.assume_role().role_arn(&arn).role_session_name("x1").serial_number("arn:aws:iam::1:mfa/x").token_code("123456").send().await), "AccessDenied");
 }
 
+/// A session policy that asks what roll can't answer is taken, since apps send those themselves, and
+/// opens nothing by it: its Allow doesn't match, its Deny does.
+#[tokio::test]
+async fn a_session_policy_opens_nothing_roll_cant_check() {
+    let e = env().await;
+    let t = &e.t;
+    bucket(t, "photos").await;
+    let key = t.store.create_key("backend", Permission::Write, None).await.unwrap();
+    t.store.create_role("uploader", spec(Permission::Write, &[&key.id])).await.unwrap();
+    let arn = format!("arn:aws:iam::{}:role/uploader", t.store.account_id());
+    let client = sts(&t.endpoint, &key.id, &key.secret, None);
+    let not_from = |network: &str| json!([{ "Effect": "Allow", "Action": "s3:*", "Resource": "*" }, { "Effect": "Deny", "Action": "*", "Resource": "*", "Condition": { "NotIpAddress": { "aws:SourceIp": network }, "Bool": { "aws:ViaAWSService": "false" } } }]);
+    for (statements, may) in [
+        (json!([{ "Effect": "Allow", "Action": "s3:*", "Resource": "*", "Condition": { "StringNotEquals": { "aws:RequestedRegion": "eu-west-1" } } }]), false),
+        (json!([{ "Effect": "Allow", "Action": "s3:*", "Resource": "*", "Condition": { "StringEqualsIfExists": { "aws:RequestedRegion": "eu-west-1" } } }]), false),
+        (not_from("10.0.0.0/8"), false),
+        (not_from("127.0.0.0/8"), true),
+    ] {
+        let policy = json!({ "Version": "2012-10-17", "Statement": statements }).to_string();
+        let out = client.assume_role().role_arn(&arn).role_session_name("web-42").policy(&policy).send().await.unwrap();
+        let put = put(&s3_with(&t.endpoint, out.credentials().unwrap()), "photos", "a.jpg").await;
+        assert_eq!(put, if may { Ok(()) } else { Err("AccessDenied".into()) }, "{policy}");
+    }
+}
+
 #[tokio::test]
 async fn external_ids_and_role_policies() {
     let e = env().await;

@@ -395,7 +395,7 @@ fn read_assertion(doc: &Doc, root: NodeId, a: NodeId, provider: &SamlProviderEnt
 }
 
 /// The `saml:` keys AWS maps from well-known attributes (by OID name), and their keys.
-const ATTRIBUTE_KEYS: &[(&str, &str)] = &[
+pub(crate) const ATTRIBUTE_KEYS: &[(&str, &str)] = &[
     ("urn:oid:1.3.6.1.4.1.5923.1.1.1.1", "saml:edupersonaffiliation"),
     ("urn:oid:1.3.6.1.4.1.5923.1.1.1.2", "saml:edupersonnickname"),
     ("urn:oid:1.3.6.1.4.1.5923.1.1.1.3", "saml:edupersonorgdn"),
@@ -485,6 +485,7 @@ pub(crate) async fn assume_role_with_saml(ctx: &Ctx, store: &Store, p: &Params) 
         ("aws:federatedprovider".to_string(), provider_arn.to_string()),
         ("sts:rolesessionname".to_string(), a.session_name.clone()),
         ("aws:principaltype".to_string(), "SAMLUser".to_string()),
+        ("aws:resourceaccount".to_string(), role.account.clone()),
     ];
     for (oid, key) in ATTRIBUTE_KEYS {
         for (n, vals) in &a.attributes {

@@ -779,13 +779,15 @@ and `s3-store/src/cdn.rs`.
   anonymous or token-only (its `apikey` and `Authorization` are dropped), allowed only on
   those routes and for buckets with the CDN on, metered as an origin pull, and answered with
   the edge's TTL (`s3_server::cdn::cache_headers`).
-- **Edge checks.** Public objects pass. Signed URLs are verified at the edge, so a cached
-  private object is never served without a valid one: SigV4 presigned URLs made with the CDN
-  presigning key (`RKROLLCDNPRESIGN0000`, its secret published to the Worker as
-  `ROLL_CDN_PRESIGN_SECRET`), and `?token=` JWTs (HS256 `ROLL_CDN_JWT_SECRET` or ES256
-  `ROLL_CDN_JWT_ES256_JWK`, claims `url` = `<bucket>/<key>` and `exp`). Invalid or expired ones
-  get 403 at the edge; header-signed requests and other keys' presigned URLs are refused there
-  too. Cache keys never include credentials; credentialed copies live in their own namespace
+- **Edge checks.** Public objects pass. Signed URLs are verified at the edge, so a cached private
+  object is never served without a valid one: SigV4 presigned URLs made with the CDN presigning
+  key (`RKROLLCDNPRESIGN0000`, its secret published to the Worker as `ROLL_CDN_PRESIGN_SECRET`),
+  and `?token=` JWTs (HS256 `ROLL_CDN_JWT_SECRET` or ES256 `ROLL_CDN_JWT_ES256_JWK`, claims `url`
+  = `<bucket>/<key>` and `exp`). Invalid or expired ones get 403 at the edge; header-signed
+  requests and other keys' presigned URLs are refused there too. The presigning key itself opens
+  nothing but files of buckets with the CDN on, by a SigV4 presigned GET or HEAD: the origin
+  refuses every other request signed with it (403), and forms, STS and IAM don't know it. Cache
+  keys never include credentials; credentialed copies live in their own namespace
   (`?roll-cdn-ns=private`, never accepted from clients) and are only served to requests with a
   valid credential for that object.
 - **Origin.** The Worker reaches roll with `X-Roll-CDN-Auth: <ROLL_CDN_ORIGIN_SECRET>`; roll

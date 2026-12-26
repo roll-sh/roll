@@ -64,6 +64,16 @@ fn policy_text(v: &Value, max: usize) -> Result<Option<String>> {
     s3_server::validate_identity_policy(&text, max).map(Some).map_err(|e| invalid(format!("invalid policy: {e}")))
 }
 
+/// A role's `policy` in a request that saves one: roll must be able to decide all of it. The one
+/// it has (`stored`) may stay as it is, sent again with other changes too, as the dashboard does.
+fn check_new_policy(m: &Map<String, Value>, stored: Option<&str>) -> Result<()> {
+    let same = |doc: &str| stored.is_some_and(|s| matches!((serde_json::from_str::<Value>(s), serde_json::from_str::<Value>(doc)), (Ok(a), Ok(b)) if a == b));
+    match m.get("policy").map(|v| policy_text(v, st::MAX_ROLE_POLICY_BYTES)).transpose()?.flatten().filter(|doc| !same(doc)) {
+        Some(doc) => s3_server::check_new_identity_policy(&doc, st::MAX_ROLE_POLICY_BYTES).map_err(|e| invalid(format!("invalid policy: {e}"))),
+        None => Ok(()),
+    }
+}
+
 /// A role spec from a request's fields (`policy` as an object or text).
 fn spec_from(mut m: Map<String, Value>) -> Result<RoleSpec> {
     let policy = match m.remove("policy") {
@@ -92,6 +102,7 @@ impl Control {
             Some(Value::String(n)) => n,
             _ => return Err(invalid("name is required")),
         };
+        check_new_policy(&body, None)?;
         let spec = spec_from(body)?;
         Ok(self.store.create_role_in(account, &name, spec).await?)
     }
@@ -103,6 +114,7 @@ impl Control {
         if r.permission.is_none() {
             return Err(invalid(format!("{name} is an IAM role: change it through the IAM API")));
         }
+        check_new_policy(&patch, r.policy.as_deref())?;
         let mut m = Map::new();
         m.insert("description".into(), json!(r.description));
         m.insert("permission".into(), json!(r.permission));
