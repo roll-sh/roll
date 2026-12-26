@@ -301,3 +301,12 @@ reopen it: real statements whose planning alone takes over about 5 ms.
 `sql.rs` (clients and the console on the real engine), `cluster.rs` (two nodes), `nodes.rs` (three nodes that
 freeze, leave and die under many clients, whose every answer is checked afterwards) and `idle.rs` (what an
 unused database costs).
+
+The engine's are in `mysql-engine/tests/`:
+
+- `damage.rs`: every index agrees with its table, through cascades, triggers, one table by two names, and random
+  writes (`ROLL_SEEDS=1..500` for more of them than the twelve a run has).
+- `answers.rs`: an answer is the same by an index and without, in one snapshot, and while others write and alter.
+- `online.rs`: ALTER TABLE beside writers, what its clauses may ask for, and an ALTER that never ended.
+- `node.rs`: what one statement takes of the node's memory and threads. In a release build, one test at a time.
+- `compat.rs`: the answers recorded from the real server. `engine.rs`, `programs.rs`, `partitions.rs`, `load.rs`: the rest.
