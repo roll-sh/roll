@@ -49875,6 +49875,8 @@ Which tuple a commit's row is, its stored TID says (`written_at`; never "the row
 names (`entry_of`): a heap-only version has its chain root's. An entry the history doesn't have, where the index's predicate doesn't leave the row out, means the model is made again. A row
 the heap has pruned already keeps its entry in the model a reader makes for its older snapshot. ~/.cache/a371/gin/stress.py found each of these within minutes to an hour: eight sessions
 write and compare index searches with a sequential scan under one snapshot (the farm's `indexes` area does the same for every method).
+Since cand/a371-16 the model keeps a checksum of each entry's key, and a written row must have the key of the entry it is given (`entries_of`, `sum`): otherwise the model is made again. Both faults found so far (an aborted
+version taken for the newest) would have been this, not wrong rows.
 A GiST index that has no model (a box, a tsvector, two columns, some range types) says so by what it indexes, before anything is read (`gist_can_be_modelled`): every plan asks, and read the whole table for a "none".
 Open: rolled back insertions leave pages in 18.6's pending list, not in the model; after a VACUUM 18.6 keeps the freed pages (23 where the model has 15);
 a serializable search of a GIN index makes the whole model each time (`gin_ssi_pages`); SP-GiST on text has no search structure (5 to 10 ms

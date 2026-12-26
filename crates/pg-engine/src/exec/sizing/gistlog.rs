@@ -62,6 +62,14 @@ impl GistLog {
         }))
     }
 
+    /// Each entry's key, by entry.
+    pub fn keys(&self) -> impl Iterator<Item = Option<Key>> + '_ {
+        self.build.iter().map(|b| b.1).chain(self.ops.iter().filter_map(|o| match o {
+            Op::Insert(_, k) => Some(*k),
+            Op::Vacuum(_) | Op::Kill(_) => None,
+        }))
+    }
+
     /// The last entry of each tuple `of` says yes to, in the order they were inserted.
     pub fn last_entries(&self, of: impl Fn(Tid) -> bool) -> Vec<(Tid, Option<Key>)> {
         let mut seen = HashSet::new();
