@@ -9,6 +9,8 @@ pub struct Tuning {
     pub clock: fn() -> i64,
     /// Uploads at a time. A slow one doesn't hold up the start of the next, only its acknowledgement.
     pub window: usize,
+    /// Uploads a node may be ahead of one every `min_gap`, and the most of those for one tenant.
+    pub burst: (f64, f64),
     /// A segment not stored after this long (and 50 ms a MB) is sent a second time.
     pub patience: Duration,
     /// The first commits of a tenant that was opened go into its manifest, so many of them.
@@ -32,6 +34,7 @@ impl Tuning {
     pub const DEFAULT: Self = Self {
         clock: || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64),
         window: 4,
+        burst: (500.0, 250.0),
         patience: Duration::from_millis(100),
         swaps: 2,
         block: 256,

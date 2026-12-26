@@ -64,6 +64,11 @@ struct Inner {
     uploading: bool,
     urgent: bool,
     last_start: Option<Instant>,
+    budget: Option<Budget>,
+    /// The number of the last upload with frames, and how many of its tenants haven't come back with
+    /// more. Whoever waits for each commit does so at once.
+    round: u64,
+    away: usize,
     /// What the segments since the last index hold.
     block: HashMap<Arc<str>, Vec<(u64, Entry)>>,
     block_fences: Vec<(u64, Fence)>,
@@ -85,6 +90,9 @@ struct Local {
     committing: bool,
     /// The stored manifest names no log and has every frame.
     clean: bool,
+    budget: Option<Budget>,
+    /// The upload it was in last, until it comes back.
+    round: u64,
     next: Lsn,
     /// When its last frame was appended.
     ms: i64,
@@ -95,6 +103,25 @@ struct Local {
     early: BTreeMap<Lsn, Piece>,
     /// The last frame and the size of every piece the state doesn't cover.
     backlog: VecDeque<(Lsn, u64)>,
+}
+
+/// Uploads that may go before `min_gap` is over. It fills up by one every `min_gap`, and every
+/// upload takes one, so over any time there are no more than one every `min_gap` and what it holds.
+/// It's None while full: whoever is quiet has nothing to remember.
+#[derive(Clone, Copy)]
+struct Budget {
+    left: f64,
+    at: Instant,
+}
+
+impl Budget {
+    fn left(of: Option<Self>, most: f64, gap: Duration, now: Instant) -> f64 {
+        of.map_or(most, |b| (b.left + now.duration_since(b.at).as_secs_f64() / gap.as_secs_f64().max(1e-9)).min(most))
+    }
+
+    fn take(of: &mut Option<Self>, most: f64, gap: Duration, now: Instant) {
+        *of = Some(Self { left: (Self::left(*of, most, gap, now) - 1.0).max(0.0), at: now });
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -214,6 +241,8 @@ impl Log {
             waiting: VecDeque::new(),
             committing: false,
             clean: m.run.is_none(),
+            budget: None,
+            round: 0,
             next: m.end() + 1,
             ms: m.end_ms(),
             status,
@@ -351,7 +380,7 @@ impl Log {
         }
         if !std::mem::replace(&mut i.uploading, true) {
             self.runtime.spawn(self.clone().upload_pending());
-        } else if i.pending_bytes >= self.cfg.flush_bytes {
+        } else if i.pending_bytes >= self.cfg.flush_bytes || i.all_back(self.cfg.min_gap) {
             self.kick.notify_one();
         }
     }
@@ -427,7 +456,7 @@ impl Log {
     }
 
     /// Runs while frames wait: one segment for all there are, `min_gap` after the last at the
-    /// earliest. If there are many the next doesn't wait, and the tenants take turns: who loads much
+    /// earliest, or as soon as nobody else is to be expected ([`Inner::all_back`]). If there are many the next doesn't wait, and the tenants take turns: who loads much
     /// holds nobody else up by more than what is on its way.
     async fn upload_pending(self: Arc<Self>) {
         loop {
@@ -441,7 +470,7 @@ impl Log {
                     return;
                 }
                 let due = i.last_start.map(|t| t + self.cfg.min_gap).filter(|t| *t > Instant::now());
-                due.filter(|_| !i.urgent && i.pending_bytes < self.cfg.flush_bytes)
+                due.filter(|_| !i.urgent && i.pending_bytes < self.cfg.flush_bytes && !i.all_back(self.cfg.min_gap))
             };
             if let Some(due) = wait {
                 tokio::select! {
@@ -460,7 +489,9 @@ impl Log {
                 i.urgent &= !i.pending.is_empty();
                 i.last_start = Some(Instant::now());
                 let noting = std::mem::take(&mut i.noting);
-                i.launch(load, noting, permit)
+                let launched = i.launch(load, noting, permit);
+                i.pay(&launched.1, self.cfg.min_gap);
+                launched
             };
             tokio::spawn(self.clone().upload(seq, load));
         }
@@ -525,6 +556,7 @@ impl Log {
                 slot.outcome = Some(outcome);
             }
             let again = i.resolve(&self.name, &self.kept);
+            self.stir(&mut i);
             let index = !i.indexes.is_empty() && !std::mem::replace(&mut i.indexing, true);
             (again, index)
         };
@@ -599,12 +631,47 @@ impl Inner {
         if of.is_empty() {
             self.turns.push_back(id.clone());
         }
+        if let Some(l) = self.tenants.get_mut(id) {
+            self.away -= l.back(self.round);
+        }
         of
+    }
+
+    /// Whether to go on before `min_gap` is over: everyone who was in the last upload has its answer
+    /// and waits with more, so that waiting for others would gather nobody, and the node and one of
+    /// those who wait still have uploads to spare. Someone who writes alone goes at the speed of
+    /// storage then, and many who write in step do. Those who commit now and then are gathered.
+    fn all_back(&self, gap: Duration) -> bool {
+        let ((node, tenant), now) = (tuning().burst, Instant::now());
+        self.away == 0
+            && self.slots.is_empty()
+            && Budget::left(self.budget, node, gap, now) >= 1.0
+            && self.pending.keys().any(|id| self.tenants.get(id).is_some_and(|l| Budget::left(l.budget, tenant, gap, now) >= 1.0))
+    }
+
+    /// An upload starts: it counts for the node and for everyone who is in it.
+    fn pay(&mut self, load: &Load, gap: Duration) {
+        let ((node, tenant), now) = (tuning().burst, Instant::now());
+        Budget::take(&mut self.budget, node, gap, now);
+        if load.batches.iter().all(|b| b.last < b.first) {
+            return;
+        }
+        (self.round, self.away) = (self.seq, 0);
+        for b in &load.batches {
+            // Who sends a lot pays more often. It isn't away if it has more waiting already.
+            let Some(l) = self.tenants.get_mut(&b.id).filter(|l| b.last >= b.first && l.round != self.round) else { continue };
+            Budget::take(&mut l.budget, tenant, gap, now);
+            if !self.pending.contains_key(&b.id) {
+                l.round = self.round;
+                self.away += 1;
+            }
+        }
     }
 
     /// The tenant isn't this process's any more. What of it isn't on its way yet stays out of storage.
     fn gone(&mut self, id: &str) {
-        let Some(l) = self.tenants.remove(id) else { return };
+        let Some(mut l) = self.tenants.remove(id) else { return };
+        self.away -= l.back(self.round);
         l.status.send_modify(|s| s.gone = true);
         self.unstored -= l.waiting.iter().map(|b| b.raw.len()).sum::<usize>();
         for b in self.pending.remove(id).into_iter().flatten() {
@@ -703,6 +770,11 @@ impl Inner {
 }
 
 impl Local {
+    /// It has more, or is gone: 1 if the upload `round` was still waiting for that.
+    fn back(&mut self, round: u64) -> usize {
+        (std::mem::take(&mut self.round) == round && round > 0) as usize
+    }
+
     fn stored(&mut self, p: Piece) {
         self.early.insert(p.first, p);
         let mut durable = self.status.borrow().durable;

@@ -67,7 +67,6 @@ async fn a_second_of(n: usize) -> (u64, usize) {
 async fn a_hundred_busy_databases_upload_no_more_than_one() {
     let ((one, _), (hundred, commits)) = (a_second_of(1).await, a_second_of(100).await);
     assert!(hundred <= one + 1, "{hundred} uploads for a hundred, {one} for one");
-    assert!(one <= 1 + 1000 / 50);
     assert!(commits > 1000, "{commits}");
 }
 
@@ -123,6 +122,38 @@ async fn collecting_garbage_reads_nothing_of_those_that_sleep() {
     assert_eq!(log.collect_garbage().await.unwrap(), 0);
     let now = log.stats();
     assert_eq!((now.gets - before.gets, now.puts - before.puts, now.lists - before.lists), (1, 0, 2));
+}
+
+/// Commits by one client that waits for each, as long as they take: how many, and the slowest.
+async fn one_by_one(t: &Tenant, time: Duration) -> (u32, Duration) {
+    let (began, mut n, mut worst) = (Instant::now(), 0, Duration::ZERO);
+    while began.elapsed() < time {
+        let start = Instant::now();
+        t.durable(t.append(&[b"a small commit"]).unwrap()).await.unwrap();
+        (n, worst) = (n + 1, worst.max(start.elapsed()));
+    }
+    (n, worst)
+}
+
+#[tokio::test(start_paused = true)]
+async fn who_writes_alone_goes_at_the_speed_of_storage_until_its_share_is_spent() {
+    let log = node(&Bucket::new(5, S3)).await;
+    for id in ["kv/a", "kv/b"] {
+        log.create(id, state(0, &[]), Duration::ZERO).await.unwrap();
+    }
+    let (a, b) = (log.open("kv/a").await.unwrap().tenant, log.open("kv/b").await.unwrap().tenant);
+    let (began, before) = (Instant::now(), log.stats().puts);
+    let (n, worst) = one_by_one(&a, Duration::from_secs(5)).await;
+    assert!(n > 170 && worst < Duration::from_millis(40), "{n} commits, the slowest {worst:?}");
+    // For hours, though, a node uploads as often as the gap allows: this is a minute of it.
+    one_by_one(&a, Duration::from_secs(55)).await;
+    let (n, _) = one_by_one(&a, Duration::from_secs(10)).await;
+    assert!((190..=205).contains(&n), "{n}");
+    // And it hasn't spent what others have.
+    let (n, worst) = one_by_one(&b, Duration::from_secs(5)).await;
+    assert!(n > 170 && worst < Duration::from_millis(40), "{n} commits, the slowest {worst:?}");
+    let (puts, most) = (log.stats().puts - before, 500 + began.elapsed().as_millis() as u64 / 50 + 6);
+    assert!(puts <= most, "{puts} uploads, {most} at most");
 }
 
 #[tokio::test(start_paused = true)]

@@ -427,7 +427,7 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
 }
 
 fn seeds(part: u64) {
-    Tuning { clock: virtual_ms, window: 4, patience: Duration::from_millis(60), block: 8, inline: 200, object: 2000, inline_state: 60, base_gap: 1500, fold: 6, swaps: 2 }.set();
+    Tuning { clock: virtual_ms, window: 4, patience: Duration::from_millis(60), block: 8, inline: 200, object: 2000, inline_state: 60, base_gap: 1500, fold: 6, swaps: 2, burst: (30.0, 15.0) }.set();
     let (first, end) = match std::env::var("TENANT_LOG_SEEDS").ok().as_deref().and_then(|s| s.split_once("..")) {
         Some((a, b)) => (a.parse().unwrap(), b.parse().unwrap()),
         None => (0, 24),

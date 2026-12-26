@@ -62,6 +62,9 @@ every open tenant, and uploads what came while the previous upload ran as one zs
 create-only. There is no fixed interval: the first commit after a pause goes up at once, and
 `min_gap` spaces uploads under load, which bounds their price whatever the traffic. A segment holds
 about `flush_bytes`, filled by the tenants in turns, so one that loads much doesn't hold the others up.
+The gap holds on average: a node that was quiet has up to 500 uploads to spare, 250 of them for one
+tenant, and spends them only when everybody who was in the last upload waits again, since then
+waiting gathers nobody. So a client that commits row after row goes at the speed of storage for a while.
 
 ```text
 dblog/seg/<node>.<random>/<seq>.zst     segments: frames of many tenants, or a fence
@@ -145,6 +148,9 @@ Databases that stay awake:
 | 100 | 10 s | 10 | 31 ms | 77 ms | 8.8 | 4.43 |
 | 10,000 | 1 s | 9,536 | 50 ms | 79 ms | 20.1 | 0.011 |
 | 10,000 | 60 s | 171 | 51 ms | 79 ms | 20.1 | 0.59 |
+
+One client that waits for each commit: 100 in 2.6 s, 500 in 13 s, 5,000 in 238 s (a tenant's share
+lasts for about 500; from then on 20 a second).
 
 500 databases taken from a node that died take 148 ms: a read and a swap each, and one fence for
 all. If 2 in 100 uploads take 250 ms, p99 is about 165 ms: a slow one is sent a second time after

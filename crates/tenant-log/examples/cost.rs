@@ -1,7 +1,7 @@
 //! What commits cost and how long they take on a modelled S3 (25 ms ± 10 a request, us-east-1's
 //! prices), by how many databases are busy. Time is virtual, so the CPU's part isn't in it.
 //!
-//! `cargo run -p tenant-log --example cost [-- <uploads at a time> [<slow, in 100>]]`
+//! `cargo run -p tenant-log --example cost [-- <uploads at a time> [<slow, in 100> [<burst>]]]`
 
 #[path = "../tests/common/mod.rs"]
 mod common;
@@ -22,7 +22,8 @@ fn dollars(a: Stats, b: Stats) -> f64 {
 fn main() {
     let mut args = std::env::args().skip(1).map(|a| a.parse::<usize>().expect("a number"));
     let (window, slow) = (args.next().unwrap_or(Tuning::DEFAULT.window), args.next().unwrap_or(0));
-    Tuning { window, ..Tuning::DEFAULT }.set();
+    let burst = args.next().map_or(Tuning::DEFAULT.burst, |n| (n as f64, n as f64 / 2.0));
+    Tuning { window, burst, ..Tuning::DEFAULT }.set();
     println!("{window} uploads at a time, {slow} in 100 of them take 250 ms");
     println!("| databases | each commits every | commits/s | p50 | p99 | uploads/s | $ a million commits |");
     println!("| ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
@@ -30,6 +31,8 @@ fn main() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
         rt.block_on(row(n, every, slow));
     }
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
+    rt.block_on(in_a_row());
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
     rt.block_on(wake());
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
@@ -94,6 +97,16 @@ async fn row(n: usize, every: u64, slow: usize) {
         }
     }
     *b.faults.lock() = Faults { slow: slow as f64 / 100.0, ..s3() };
+    if every == 0 {
+        // Until what the node had to spare is spent: this is about hours.
+        let end = Instant::now() + Duration::from_secs(60);
+        futures::future::join_all(open.iter().map(|t| async move {
+            while Instant::now() < end {
+                t.durable(t.append(&[&[7; 200]]).unwrap()).await.unwrap();
+            }
+        }))
+        .await;
+    }
     let took = Duration::from_secs(if every >= 10_000 { 120 } else { 20 });
     let (before, end) = (log.stats(), Instant::now() + took);
     let mut times: Vec<Duration> = futures::future::join_all(open.iter().map(|t| async move {
@@ -122,6 +135,27 @@ async fn row(n: usize, every: u64, slow: usize) {
         (after.puts - before.puts) as f64 / secs,
         dollars(before, after) / commits as f64 * 1e6
     );
+}
+
+/// Clients that wait for each commit before the next, on a node that was quiet: a migration, a seed.
+async fn in_a_row() {
+    for (n, commits) in [(1, 100), (1, 500), (1, 5000), (10, 500), (100, 500)] {
+        let b = Bucket::new(10, s3());
+        let log = Log::start("n", b.objects(), LogConfig::default()).await.unwrap();
+        let mut open = Vec::new();
+        for i in 0..n {
+            log.create(&format!("kv/{i}"), state(0, &[]), Duration::ZERO).await.unwrap();
+            open.push(log.open(&format!("kv/{i}")).await.unwrap().tenant);
+        }
+        let (before, began) = (log.stats(), Instant::now());
+        futures::future::join_all(open.iter().map(|t| async move {
+            for _ in 0..commits {
+                t.durable(t.append(&[&[7; 200]]).unwrap()).await.unwrap();
+            }
+        }))
+        .await;
+        println!("{n} at once, {commits} commits in a row each: {:.1} s, ${:.2} a million", began.elapsed().as_secs_f64(), dollars(before, log.stats()) / (n * commits) as f64 * 1e6);
+    }
 }
 
 /// A sleeping database is asked for one commit, and sleeps again; and one is taken from a dead node.
