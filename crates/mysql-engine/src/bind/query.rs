@@ -633,7 +633,7 @@ impl Binder<'_> {
     }
 
     /// A column of the block by its place, as an input row has it.
-    fn at(&mut self, (t, c): (usize, usize)) -> Expr {
+    pub(super) fn at(&mut self, (t, c): (usize, usize)) -> Expr {
         let b = self.block();
         b.input(t, c)
     }

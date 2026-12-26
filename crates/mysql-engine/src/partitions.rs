@@ -21,7 +21,7 @@ use mysql_types::codec::{KeyPart, encode_key};
 use mysql_types::{DateTime, Env, Error, Kind, Result, Row, Type, Value, cast, value};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::sync::{Arc, OnceLock};
 
@@ -178,10 +178,10 @@ impl Said {
 
 impl Partition {
     /// `7`, `1,'b'`, `NULL,2,4`, `('x',1),('y',NULL)`
-    pub fn description(&self) -> Option<String> {
-        let several = self.values.first()?.len() > 1;
-        let one = |v: &Vec<String>, alone: bool| if several && !alone { format!("({})", v.join(",")) } else { v.join(",") };
-        Some(self.values.iter().map(|v| one(v, self.values.len() == 1)).collect::<Vec<_>>().join(","))
+    pub fn description(&self, by: &By) -> Option<String> {
+        let several = self.values.first()?.len() > 1 && !by.ranges();
+        let one = |v: &Vec<String>| if several { format!("({})", v.join(",")) } else { v.join(",") };
+        Some(self.values.iter().map(one).collect::<Vec<_>>().join(","))
     }
 
     fn sql(&self, by: &By, subs: bool) -> String {
@@ -192,10 +192,8 @@ impl Partition {
                 (By::Range(_), "MAXVALUE") => write!(s, " VALUES LESS THAN MAXVALUE"),
                 _ => write!(s, " VALUES LESS THAN ({end})"),
             };
-        } else if !by.hashes() {
-            let several = self.values.first().is_some_and(|v| v.len() > 1);
-            let list: Vec<String> = self.values.iter().map(|v| if several { format!("({})", v.join(",")) } else { v.join(",") }).collect();
-            let _ = write!(s, " VALUES IN ({})", list.join(","));
+        } else if let Some(values) = self.description(by) {
+            let _ = write!(s, " VALUES IN ({values})");
         }
         if subs {
             let list: Vec<String> = self.parts.iter().map(|p| format!("SUBPARTITION {}{}", name(&p.name), p.said.sql())).collect();
@@ -441,6 +439,8 @@ impl Function {
                 return Ok((at < ends.len()).then_some(at));
             }
             How::List(all) => return Ok(all.get(&self.key(values, env)?).copied()),
+            // (A real server puts NULL where this number goes, whatever the manual says.)
+            How::Hash { linear, count } if values[0].is_null() => (i64::MIN as i128, linear, count),
             How::Hash { linear, count } => (cast::to_i128(&values[0], &self.args[0].ty, env)?, linear, count),
             How::Key { linear, count } => {
                 // FNV-1a over the key: values that are equal in the column's collation have one.
@@ -556,22 +556,33 @@ impl Known {
     }
 }
 
-/// How a function goes with its only column: a condition on the column is one on the function.
-pub fn follows(f: &Function) -> Option<(usize, bool)> {
+/// A function that is greater, or the same, where its only column is greater: a bound of the column is one
+/// of the function.
+#[derive(Clone, Copy)]
+pub struct Follows {
+    pub column: usize,
+    /// It is the column.
+    itself: bool,
+    /// Dates with a zero in them (`2024-01-00`), which lie among the others, are NULL to it.
+    no_zeros: bool,
+}
+
+pub fn follows(f: &Function) -> Option<Follows> {
     if !matches!(f.how, How::Range(_) | How::List(_)) {
         return None;
     }
     match &f.args[0].kind {
-        ExprKind::Slot(c) => Some((*c, true)),
+        ExprKind::Slot(column) => Some(Follows { column: *column, itself: true, no_zeros: false }),
         ExprKind::Call { function, args } if args.len() == 1 => {
-            let ExprKind::Slot(c) = args[0].kind else { return None };
+            let ExprKind::Slot(column) = args[0].kind else { return None };
             let of_day = matches!(args[0].ty.kind, Kind::Date | Kind::DateTime);
-            let grows = match function.0.name() {
-                "year" | "to_days" | "to_seconds" => of_day,
-                "unix_timestamp" => args[0].ty.kind == Kind::Timestamp,
-                _ => false,
+            let (grows, no_zeros) = match function.0.name() {
+                "year" => (of_day, false),
+                "to_days" | "to_seconds" => (of_day, true),
+                "unix_timestamp" => (args[0].ty.kind == Kind::Timestamp, false),
+                _ => (false, false),
             };
-            grows.then_some((c, false))
+            grows.then_some(Follows { column, itself: false, no_zeros })
         }
         _ => None,
     }
@@ -641,6 +652,10 @@ impl Function {
                 for (c, l) in list {
                     let mut its = Vec::with_capacity(l.len());
                     for (v, e) in values.by_ref().take(l.len()).zip(l) {
+                        if v.is_null() {
+                            its.push(v);
+                            continue;
+                        }
                         // A value the column can't have is in no row.
                         if let crate::exec::Place::At(v) = crate::exec::place(&v, &e.ty, &types[*c], env)? {
                             its.push(v);
@@ -663,8 +678,10 @@ impl Function {
             }
             Known::Between { column, low, high } => {
                 use crate::exec::Place;
-                let Some((_, itself)) = follows(self) else { return Ok(None) };
+                let Some(Follows { itself, no_zeros, .. }) = follows(self) else { return Ok(None) };
                 let ty = &types[*column];
+                // The value next to one, where none can lie between them.
+                let beside = |v: &Value, by| if matches!(v, Value::DateTime(_)) && !no_zeros { None } else { beside(v, ty, by) };
                 let mut values = values.into_iter();
                 let mut from = Vec::new();
                 let mut unknown = false;
@@ -674,12 +691,11 @@ impl Function {
                         _ if v.is_null() => return Ok(Some(vec![])),
                         Place::Over => return Ok(Some(vec![])),
                         Place::Under => None,
-                        Place::At(v) => Some(if *included { v } else { beside(&v, ty, 1).unwrap_or(v) }),
+                        Place::At(v) => Some(if *included { v } else { beside(&v, 1).unwrap_or(v) }),
                     };
                     if let Some(v) = v {
                         from = self.edge(row.clone(), *column, near(v, ty, -1), itself, env)?.unwrap_or_default();
-                        // A date with a zero in it has no day's number, and lies among the others all the same.
-                        unknown = !itself && matches!(ty.kind, Kind::Date | Kind::DateTime);
+                        unknown = no_zeros;
                     }
                 }
                 let mut to = vec![TOP];
@@ -692,7 +708,7 @@ impl Function {
                         Place::At(v) => Some((*included, v)),
                     };
                     if let Some((included, v)) = v {
-                        let under = if included { None } else { beside(&v, ty, -1) };
+                        let under = if included { None } else { beside(&v, -1) };
                         let exact = included || under.is_some();
                         if let Some(mut k) = self.edge(row, *column, near(under.unwrap_or(v), ty, 1), itself, env)? {
                             if exact || !itself {
@@ -746,8 +762,8 @@ pub fn constant(e: &Expr, env: &mut Env) -> Option<Value> {
 
 /// An expression that needs nothing but its row; an error when it does.
 pub fn evaluate(e: &Expr, row: &[Value], env: &mut Env) -> Result<Value> {
-    let mut none = HashMap::new();
-    let mut scope = Scope { env, user_vars: &mut none, outer: &[], answers: &[], subqueries: &[], searches: &Default::default(), called: &[], met: 0 };
+    let mut none = crate::kept::UserVars::default();
+    let mut scope = Scope { env, user_vars: &mut none, outer: &[], answers: &[], subqueries: &[], searches: &Default::default(), done: &mut Vec::new(), met: 0 };
     match scope.eval(e, row) {
         Ok(v) => Ok(v),
         Err(Stop::Failed(e)) => Err(e),
@@ -791,6 +807,8 @@ mod tests {
         let mut at = |linear, count, n: i64| function(How::Hash { linear, count }).place(&[Value::Int(n)], &mut env).unwrap().unwrap();
         // From a real server: HASH(id) PARTITIONS 3, and LINEAR HASH(id) PARTITIONS 6.
         assert_eq!([-1, -2, -4, 0, 5].map(|n| at(false, 3, n)), [1, 2, 1, 0, 2]);
+        let f = function(How::Hash { linear: false, count: 7 });
+        assert_eq!(f.place(&[Value::Null], &mut Env::default()).unwrap(), Some(1));
         assert_eq!([0, 1, 2, 3, 4, 5, 6, 7, 8, 13, -1, -3].map(|n| at(true, 6, n)), [0, 1, 2, 3, 4, 5, 2, 3, 0, 5, 3, 5]);
     }
 

@@ -154,7 +154,7 @@ static VARS: &[Var] = &[
     var("lc_time_names", "en_US", Fixed, Both),
     // roll's own, not MySQL's GPL. Connector/J asks for it before anything else.
     var("license", "Apache-2.0", Fixed, ReadOnly),
-    var("local_infile", "OFF", Bool, Global),
+    var("local_infile", "ON", Taken, Global),
     var("lock_wait_timeout", "31536000", Int(1, 31536000), Both),
     var("locked_in_memory", "OFF", Fixed, Global),
     var("log_bin", "OFF", Fixed, ReadOnly),

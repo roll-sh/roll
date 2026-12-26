@@ -1,17 +1,11 @@
 What was refused:
-  line 64: Server error: `ERROR 1146 (42S02): Table 'shop.orders' doesn't exist'
-    CREATE DEFINER=`root`@`%` TRIGGER `orders_bi` BEFORE INSERT ON `orders` FOR EACH ROW BEGIN      IF N
-  line 78: Server error: `ERROR 1146 (42S02): Table 'shop.orders' doesn't exist'
-    CREATE DEFINER=`root`@`%` TRIGGER `orders_ai` AFTER INSERT ON `orders` FOR EACH ROW INSERT INTO log 
-  line 95: Server error: `ERROR 1146 (42S02): Table 'shop.totals' doesn't exist'
-    CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `a_top` AS select `totals`.`
 SHOW CREATE DATABASE shop
   = Database | Create Database
   shop | CREATE DATABASE `shop` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci */ /*!80016 DEFAULT ENCRYPTION='N' */
   rows 1
 SHOW FULL TABLES
   = Tables_in_shop | Table_type
-  a_top | BASE TABLE
+  a_top | VIEW
   customers | BASE TABLE
   empty_one | BASE TABLE
   legacy | BASE TABLE
@@ -50,15 +44,21 @@ SHOW CREATE VIEW totals
   totals | CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `totals` AS select `c`.`id` AS `id`,`c`.`name` AS `name`,sum(`o`.`net`) AS `total` from (`customers` `c` join `orders` `o` on((`o`.`customer` = `c`.`id`))) group by `c`.`id`,`c`.`name` | utf8mb4 | utf8mb4_0900_ai_ci
   rows 1
 SHOW CREATE VIEW a_top
-  error 1347 HY000 'shop.a_top' is not VIEW
+  = View | Create View | character_set_client | collation_connection
+  a_top | CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `a_top` AS select `totals`.`name` AS `name`,`totals`.`total` AS `total` from `totals` where (`totals`.`total` > 1) | utf8mb4 | utf8mb4_0900_ai_ci
+  rows 1
 SHOW CREATE VIEW people
   = View | Create View | character_set_client | collation_connection
   people | CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY INVOKER VIEW `people` AS select `customers`.`id` AS `id`,`customers`.`name` AS `name` from `customers` where (`customers`.`kind` = 'person') WITH CASCADED CHECK OPTION | utf8mb4 | utf8mb4_0900_ai_ci
   rows 1
 SHOW CREATE TRIGGER orders_bi
-  error 1360 HY000 Trigger does not exist
+  = Trigger | sql_mode | SQL Original Statement | character_set_client | collation_connection | Database Collation | Created
+  orders_bi | ONLY_FULL_GROUP_BY,NO_AUTO_VALUE_ON_ZERO,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | CREATE DEFINER=`root`@`%` TRIGGER `orders_bi` BEFORE INSERT ON `orders` FOR EACH ROW BEGIN\n  \n  IF NEW.net < 0 THEN SET NEW.net = 0; END IF; \nEND | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_unicode_ci | *
+  rows 1
 SHOW CREATE TRIGGER orders_ai
-  error 1360 HY000 Trigger does not exist
+  = Trigger | sql_mode | SQL Original Statement | character_set_client | collation_connection | Database Collation | Created
+  orders_ai | ONLY_FULL_GROUP_BY,NO_AUTO_VALUE_ON_ZERO,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | CREATE DEFINER=`root`@`%` TRIGGER `orders_ai` AFTER INSERT ON `orders` FOR EACH ROW INSERT INTO log VALUES (CONCAT('order ', NEW.id)) | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_unicode_ci | *
+  rows 1
 SHOW CREATE PROCEDURE total_of
   = Procedure | sql_mode | Create Procedure | character_set_client | collation_connection | Database Collation
   total_of | ONLY_FULL_GROUP_BY,NO_AUTO_VALUE_ON_ZERO,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | CREATE DEFINER=`root`@`%` PROCEDURE `total_of`(IN who INT, OUT sum DECIMAL(12,2))\n    READS SQL DATA\nBEGIN\n  SELECT COALESCE(SUM(net), 0) INTO sum FROM orders WHERE customer = who; \nEND | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_unicode_ci
@@ -125,7 +125,9 @@ SELECT * FROM totals ORDER BY id
   rows 2
 SELECT * FROM a_top ORDER BY name
   = name | total
-  rows 0
+  Ada | 10.05
+  NULL | 99.99
+  rows 2
 SELECT * FROM people ORDER BY id
   = id | name
   1 | Ada
@@ -144,11 +146,12 @@ INSERT INTO orders (customer, net) VALUES (7, -5)
   ok 1 id 1006
 SELECT id, net, gross, cents FROM orders WHERE id > 1005
   = id | net | gross | cents
-  1006 | -5.00 | -6.00 | -500
+  1006 | 0.00 | 0.00 | 0
   rows 1
 SELECT * FROM log
   = what
-  rows 0
+  order 1006
+  rows 1
 INSERT INTO customers (name) VALUES ('next')
   ok 1 id 8
 INSERT INTO people (id, name) VALUES (50, 'Bob')

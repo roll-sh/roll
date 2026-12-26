@@ -17,7 +17,7 @@ use crate::catalog::ProgramKind;
 use crate::programs::{self, Functions, conditions};
 use crate::plan::{ExprKind, Output, Query};
 use crate::session::{Session, unknown_statement};
-use crate::table_locks::everything;
+use crate::table_locks::{TableLocks, everything};
 use futures::future::BoxFuture;
 use kv_store::{Counter, Isolation};
 use mysql_parser::ast::{self, SetItem, StatementKind as S};
@@ -247,12 +247,20 @@ impl Session {
                 self.ok(more, sink).await
             }
             S::Unsupported(what) => Err(Error::unsupported(what)),
-            S::LoadData(_) => Err(Error::unsupported("LOAD DATA")),
+            S::LoadData(l) => {
+                self.may_write()?;
+                let done = apart(|| self.load_data(l, more, sink)).await?;
+                sink.done(&done).await
+            }
             S::Call { name, args } => apart(|| self.call(name, args, params, more, sink)).await,
             S::Handler(_) => Err(Error::unsupported("HANDLER")),
             S::Xa(_) => Err(Error::unsupported("XA")),
             S::Explain(e) => apart(|| self.explain(e, params, more, sink)).await,
-            S::Help(_) => Err(Error::unsupported("HELP")),
+            // The help tables are empty: the client says that nothing was found, and where to look.
+            S::Help(_) => {
+                let columns = [("source_category_name", 64), ("name", 64), ("is_it_category", 1)].map(|(n, w)| text_column(n, w));
+                self.table(&columns, vec![], more, sink).await
+            }
             S::TableMaintenance(m) => apart(|| self.maintain(m, more, sink)).await,
             S::Signal { resignal, condition, items } => {
                 apart(|| self.signal(*resignal, condition.as_ref(), items, params)).await?;
@@ -294,6 +302,8 @@ impl Session {
         let mut functions = Functions::new();
         // A table's rules and a view are the same whoever uses them.
         let own = matches!(what, What::Rules(_) | What::View(_) | What::Updatable(_));
+        // Nor does LOCK TABLES say anything of what one is made of: `SHOW FIELDS FROM v` with `v` locked.
+        let unlocked = TableLocks::default();
         loop {
             let missing = {
                 let vars = &self.vars;
@@ -311,7 +321,7 @@ impl Session {
                     only_full_group_by: vars.has_mode("ONLY_FULL_GROUP_BY"),
                     user_vars: &self.user_vars,
                     system: &system,
-                    locked: &self.locked,
+                    locked: if own { &unlocked } else { &self.locked },
                     temporary: &self.temporary,
                     locals: if own { None } else { self.programs.locals() },
                     functions: &functions,
@@ -413,7 +423,7 @@ impl Session {
         if e.any(&mut { waits }) {
             return Ok(None);
         }
-        let mut scope = Scope { env: &mut env, user_vars: &mut self.user_vars, outer: &[], answers: &[], subqueries: &[], searches: &Default::default(), called: &[], met: 0 };
+        let mut scope = Scope { env: &mut env, user_vars: &mut self.user_vars, outer: &[], answers: &[], subqueries: &[], searches: &Default::default(), done: &mut Vec::new(), met: 0 };
         let out = scope.eval(&e, &[]);
         self.keep_env(env);
         match out {
@@ -601,7 +611,7 @@ impl Session {
     }
 
     /// Bind it and run it in the transaction; undo all of it when it fails.
-    async fn change_with(&mut self, s: &ast::Statement, params: &Params, env: &mut Env) -> Result<Changed> {
+    pub(crate) async fn change_with(&mut self, s: &ast::Statement, params: &Params, env: &mut Env) -> Result<Changed> {
         let what = match &s.kind {
             S::Insert(i) => What::Insert(i),
             S::Update(u) => What::Update(u),
@@ -635,6 +645,7 @@ impl Session {
             increment: self.vars.number("auto_increment_increment"),
             offset: self.vars.number("auto_increment_offset"),
             zero_is_value: self.vars.has_mode("NO_AUTO_VALUE_ON_ZERO"),
+            rows_before: self.rows_before,
         };
         let max_recursion = self.vars.number("cte_max_recursion_depth");
 

@@ -4,6 +4,7 @@
 //!
 //! `ROLL_DUMPS=record ROLL_DUMPS_URL=mysql://root@127.0.0.1:3307` writes the answers from the real server;
 //! `ROLL_DUMPS=ours` those of MariaDB's dump, which MySQL itself doesn't take whole: read them.
+//! The other way round, our dumps in the real server, is `dumps/out.sh`.
 
 #[path = "compat/ours.rs"]
 mod ours;
@@ -161,6 +162,11 @@ async fn load(url: &str, name: &str) -> String {
         }
     }
     c.disconnect().await.unwrap();
+    out + &answers(url).await
+}
+
+async fn answers(url: &str) -> String {
+    let mut out = String::new();
     let mut s = target::connect(url, "shop").await.expect("the database is there");
     for q in questions() {
         let r = s.run(&q, &["created".into()], q.contains("ORDER BY")).await;
@@ -168,6 +174,40 @@ async fn load(url: &str, name: &str) -> String {
     }
     s.leave().await;
     out
+}
+
+/// What is in a server that somebody else filled: `out.sh`'s two sides.
+#[tokio::test]
+async fn answers_of_a_server() {
+    let Ok(to) = std::env::var("ROLL_DUMPS_TO") else { return };
+    std::fs::write(to, answers(&std::env::var("ROLL_DUMPS_URL").expect("ROLL_DUMPS_URL")).await).unwrap();
+}
+
+/// The connection goes in the middle of a load. What the client was told is there is there, the statement it
+/// was at is there whole or not at all, and the same dump once more gives what it gives at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_load_that_broke_off_is_begun_again() {
+    let name = "mysqldump-8.0";
+    let server = ours::Server::start().await;
+    let dump = std::fs::read(dir().join(format!("{name}.sql"))).unwrap();
+    let all = statements(&dump);
+    let at = all.iter().position(|(_, s)| s.starts_with(b"INSERT INTO `orders`")).unwrap();
+    let mut c = Conn::new(Opts::from_url(&server.url).unwrap()).await.unwrap();
+    for (_, s) in &all[..at] {
+        c.query_drop(&s[..]).await.unwrap();
+    }
+    let id: u32 = c.query_first("SELECT CONNECTION_ID()").await.unwrap().unwrap();
+    let mut other = Conn::new(Opts::from_url(&server.url).unwrap()).await.unwrap();
+    let (_, killed) = tokio::join!(c.query_drop(&all[at].1[..]), other.query_drop(format!("KILL {id}")));
+    killed.unwrap();
+    let customers: u64 = other.query_first("SELECT COUNT(*) FROM shop.customers").await.unwrap().unwrap();
+    let orders: u64 = other.query_first("SELECT COUNT(*) FROM shop.orders").await.unwrap().unwrap();
+    assert!(customers == 3 && (orders == 0 || orders == 3), "{customers} customers and {orders} orders");
+    // Its LOCK TABLES went with it.
+    other.query_drop("DELETE FROM shop.orders").await.unwrap();
+    other.disconnect().await.unwrap();
+    let again = load(&server.url, name).await;
+    assert!(again == std::fs::read_to_string(dir().join(format!("{name}.txt"))).unwrap());
 }
 
 async fn check(name: &str) {

@@ -379,12 +379,16 @@ impl Table {
 
     /// The name the server gives an index without one: its first column's, then `_2`, `_3`….
     pub fn free_index_name(&self, first_column: &str) -> String {
-        let taken = |n: &str| same_name(n, "PRIMARY") || self.index(n).is_some();
-        if !taken(first_column) {
-            return first_column.to_string();
-        }
-        (2..).map(|n| format!("{first_column}_{n}")).find(|n| !taken(n)).unwrap()
+        free_index_name(first_column, |n| self.index(n).is_some())
     }
+}
+
+pub fn free_index_name(first_column: &str, taken: impl Fn(&str) -> bool) -> String {
+    let taken = |n: &str| same_name(n, "PRIMARY") || taken(n);
+    if !taken(first_column) {
+        return first_column.to_string();
+    }
+    (2..).map(|n| format!("{first_column}_{n}")).find(|n| !taken(n)).expect("there are more numbers than names")
 }
 
 /// Names of columns, indexes and constraints compare without case. Those of schemas and tables

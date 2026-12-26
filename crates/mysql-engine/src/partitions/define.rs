@@ -12,7 +12,6 @@ use crate::family::name_of;
 use crate::names::Name;
 use crate::rows::Rows;
 use crate::session::Session;
-use crate::statement::text_column;
 use kv_store::{LockMode, ScanOptions, Span};
 use mysql_parser::ast::{self, AlterAction as A, BinaryOp, ExprKind as E, PartitionBound, PartitionBy, PartitionTask as T, PartitionValues, UnaryOp};
 use mysql_types::{Error, Kind, Result, Type, Value, cast, value};
@@ -406,7 +405,7 @@ impl Session {
         let to = Rows::new(Arc::new(new.clone()))?;
         let all: Vec<usize> = (0..old.columns.len()).collect();
         let mut env = self.env();
-        let mut none = std::collections::HashMap::new();
+        let mut none = crate::kept::UserVars::default();
         let mut cx = Cx::new(&change.tx, &mut env, &mut none, &self.killer, &self.engine.work);
         let w = Writer { rows: &to, tx: &change.tx };
         let (at, place) = rules.partition.as_ref().expect("a partitioned table");
@@ -481,7 +480,7 @@ impl Session {
         let (from, to) = (Rows::new(Arc::new(old.clone()))?, Rows::new(Arc::new(theirs.clone()))?);
         let (back, into) = (Rows::new(Arc::new(other.clone()))?, Rows::new(Arc::new(new.clone()))?);
         let mut env = self.env();
-        let mut none = std::collections::HashMap::new();
+        let mut none = crate::kept::UserVars::default();
         let mut cx = Cx::new(&change.tx, &mut env, &mut none, &self.killer, &self.engine.work);
         let (at, place) = rules.partition.as_ref().expect("a partitioned table");
         let mut expressions = Expressions::new(Arc::from([]));
@@ -567,8 +566,7 @@ impl Session {
             }
         }
         debug_assert_eq!(name_of(&t), name);
-        let columns = [("Table", 128), ("Op", 10), ("Msg_type", 10), ("Msg_text", 98304)].map(|(n, w)| text_column(n, w));
-        self.table(&columns, rows, more, sink).await
+        self.table(&crate::upkeep::answer(), rows, more, sink).await
     }
 }
 

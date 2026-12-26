@@ -26,6 +26,15 @@ impl Temporary {
         self.0.get(name)
     }
 
+    /// Rows made for the statement that runs, under a name nobody can write; and gone after it.
+    pub fn lend(&mut self, name: Name, made: Arc<Relation>) {
+        self.0.insert(name, made);
+    }
+
+    pub fn forget(&mut self, name: &Name) {
+        self.0.remove(name);
+    }
+
     pub fn table(&self, name: &Name) -> Option<&Table> {
         match &**self.0.get(name)? {
             Relation::Table(t) => Some(t),

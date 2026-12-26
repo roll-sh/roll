@@ -427,7 +427,7 @@ impl Session {
                 out.push(vec![
                     s("def"), s(&t.schema), s(&t.name), s(&whole.name), opt(sub.map(|_| s(&part.name))), n(at as u64 + 1), opt(sub.map(|_| n(within as u64 + 1))),
                     s(p.by.method()), opt(sub.map(|b| s(b.method()))), opt(p.by.expression().map(s)), opt(sub.and_then(|b| b.expression()).map(s)),
-                    opt(whole.description().map(s)), n(own.rows), n(own.bytes.checked_div(own.rows).unwrap_or(0)), n(pages(own.bytes)), n(0), n(others), n(0),
+                    opt(whole.description(&p.by).map(s)), n(own.rows), n(own.bytes.checked_div(own.rows).unwrap_or(0)), n(pages(own.bytes)), n(0), n(others), n(0),
                     time(t.created_ms), Value::Null, Value::Null, Value::Null, s(comment), s("default"), Value::Null,
                 ]);
             }

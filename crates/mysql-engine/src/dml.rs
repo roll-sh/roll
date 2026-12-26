@@ -314,7 +314,7 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
             _ => break,
         };
         cx.killer.check()?;
-        cx.env.row = n as u64 + 1;
+        cx.env.row = numbering.rows_before + n as u64 + 1;
         let beside = answer.split_off(answer.len().min(i.columns.len()));
         let mut row: Row = vec![Value::Null; table.columns.len()];
         let mut given = vec![false; table.columns.len()];
@@ -403,6 +403,10 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
         if let Err(e) = derived {
             // IGNORE leaves a row out that its CHECK refuses, or its view's.
             if mode == OnDuplicate::Ignore && matches!(e.code, 1369 | 1526 | 1748 | 3819) {
+                if matches!(e.code, 1526 | 1748) {
+                    out.found += 1;
+                    out.duplicates += 1;
+                }
                 cx.env.warn(e.code, e.message);
                 continue;
             }
@@ -501,6 +505,8 @@ pub struct Numbering {
     pub increment: u64,
     pub offset: u64,
     pub zero_is_value: bool,
+    /// Rows of the statement that went in before these: warnings name a row by its number.
+    pub rows_before: u64,
 }
 
 /// An AUTO_INCREMENT column's value: NULL and 0 ask for the next one.
@@ -549,7 +555,7 @@ pub async fn fill_defaults(cx: &mut Cx<'_>, rows: &Rows, rules: &Rules, sources:
 
 /// A copied row's AUTO_INCREMENT value: its own, or the next.
 pub fn next_number(v: &Value, ty: &Type, counter: &Counter) -> Result<Value> {
-    number(v, ty, counter, Numbering { increment: 1, offset: 1, zero_is_value: true }, &mut Default::default(), &mut Changed::default())
+    number(v, ty, counter, Numbering { increment: 1, offset: 1, zero_is_value: true, rows_before: 0 }, &mut Default::default(), &mut Changed::default())
 }
 
 /// What BEFORE UPDATE makes of a row: [`change_row`] comes after it.

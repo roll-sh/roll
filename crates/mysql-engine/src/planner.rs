@@ -739,7 +739,7 @@ impl Ask<'_> {
                 return Known::Equal(each);
             }
         }
-        let Some((column, _)) = follows(f) else { return Known::Nothing };
+        let Some(column) = follows(f).map(|f| f.column) else { return Known::Nothing };
         let (mut low, mut high) = (None, None);
         for (op, e) in self.conditions.iter().filter_map(|x| self.operand(x, column)) {
             let (is_low, is_high) = (matches!(op, Compare::Gt | Compare::Ge | Compare::Eq), matches!(op, Compare::Lt | Compare::Le | Compare::Eq));

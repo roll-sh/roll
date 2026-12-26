@@ -48,15 +48,15 @@ SHOW CREATE TABLE `empty_one`
   rows 1
 SHOW CREATE VIEW totals
   = View | Create View | character_set_client | collation_connection
-  totals | CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `totals` AS select `c`.`id` AS `id`,`c`.`name` AS `name`,sum(`o`.`net`) AS `total` from (`customers` `c` join `orders` `o` on((`o`.`customer` = `c`.`id`))) group by `c`.`id`,`c`.`name` | utf8mb4 | utf8mb4_0900_ai_ci
+  totals | CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `totals` AS select `c`.`id` AS `id`,`c`.`name` AS `name`,sum(`o`.`net`) AS `total` from (`customers` `c` join `orders` `o` on((`o`.`customer` = `c`.`id`))) group by `c`.`id`,`c`.`name` | utf8mb4 | utf8mb4_0900_ai_ci
   rows 1
 SHOW CREATE VIEW a_top
   = View | Create View | character_set_client | collation_connection
-  a_top | CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `a_top` AS select `totals`.`name` AS `name`,`totals`.`total` AS `total` from `totals` where (`totals`.`total` > 1) | utf8mb4 | utf8mb4_0900_ai_ci
+  a_top | CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `a_top` AS select `totals`.`name` AS `name`,`totals`.`total` AS `total` from `totals` where (`totals`.`total` > 1) | utf8mb4 | utf8mb4_0900_ai_ci
   rows 1
 SHOW CREATE VIEW people
   = View | Create View | character_set_client | collation_connection
-  people | CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `people` AS select `customers`.`id` AS `id`,`customers`.`name` AS `name` from `customers` where (`customers`.`kind` = 'person') WITH CASCADED CHECK OPTION | utf8mb4 | utf8mb4_0900_ai_ci
+  people | CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `people` AS select `customers`.`id` AS `id`,`customers`.`name` AS `name` from `customers` where (`customers`.`kind` = 'person') WITH CASCADED CHECK OPTION | utf8mb4 | utf8mb4_0900_ai_ci
   rows 1
 SHOW CREATE TRIGGER orders_bi
   error 1360 HY000 Trigger does not exist

@@ -23,8 +23,8 @@ impl Binder<'_> {
         }
         self.blocks.push(Block::default());
         let bound = self.add_table(table, table.name.clone(), None).and_then(|_| {
-            let sub = p.sub.as_ref().map(|s| self.function(table, s, &[], p.partitions[0].parts.len())).transpose()?;
-            let main = self.function(table, &p.by, &p.partitions, p.partitions.len())?;
+            let sub = p.sub.as_ref().map(|s| self.dividing(table, s, &[], p.partitions[0].parts.len())).transpose()?;
+            let main = self.dividing(table, &p.by, &p.partitions, p.partitions.len())?;
             Ok(Placed { main, sub, ids: p.partitions.iter().map(|p| p.parts.iter().map(|p| p.id).collect()).collect() })
         });
         self.blocks.pop();
@@ -32,7 +32,7 @@ impl Binder<'_> {
         Ok(Some(p.bound.0.get_or_init(|| bound).clone()))
     }
 
-    fn function(&mut self, t: &catalog::Table, by: &Method, partitions: &[crate::partitions::Partition], count: usize) -> Bound<Function> {
+    fn dividing(&mut self, t: &catalog::Table, by: &Method, partitions: &[crate::partitions::Partition], count: usize) -> Bound<Function> {
         let (args, alone) = match by {
             Method::Hash { expr, .. } | Method::Range(expr) | Method::List(expr) => (vec![self.kept(expr, "partition function")?], true),
             Method::Key { columns, .. } if columns.is_empty() => {
@@ -71,6 +71,8 @@ impl Binder<'_> {
                 row.push(match text.as_str() {
                     "MAXVALUE" => None,
                     text => {
+                        // The catalog's texts are UTF-8, whatever a session's are.
+                        let text = if text.starts_with('\'') { &format!("_utf8mb4{text}") } else { text };
                         let e = self.kept(text, "partition function")?;
                         let ExprKind::Const(v) = &e.kind else { return Err(error(1033, "Incorrect information in the catalog: a partition's value")) };
                         if alone && ty.unsigned && matches!(v, Value::Int(n) if *n < 0) {

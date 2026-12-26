@@ -26,6 +26,7 @@ mod fulltext;
 mod info;
 mod json;
 mod kept;
+mod load;
 mod names;
 mod partitions;
 mod processes;

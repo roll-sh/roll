@@ -72,6 +72,15 @@ pub fn create_table_with(schema: &str, c: &ast::CreateTable, answers: &[Output],
     if indexes.iter().filter(|i| i.kind == ast::IndexKind::Primary).count() > 1 {
         return Err(Error::new(1068, "Multiple primary key defined"));
     }
+    // Those without a name get one in the order they were written, from the names before them.
+    let mut names: Vec<String> = Vec::new();
+    for i in indexes.iter_mut().filter(|i| i.kind != ast::IndexKind::Primary) {
+        if let (None, Some(IndexKey::Column { name, .. })) = (i.name.as_ref().or(i.constraint.as_ref()), i.parts.first().map(|p| &p.key)) {
+            let first = t.column(&name.name).map_or(&name.name, |c| &c.name);
+            i.name = Some(ast::Ident { name: crate::catalog::free_index_name(first, |n| names.iter().any(|m| same_name(m, n))), span: name.span });
+        }
+        names.extend(i.name.as_ref().or(i.constraint.as_ref()).map(|n| n.name.clone()));
+    }
     indexes.sort_by_key(|i| match i.kind {
         ast::IndexKind::Primary => 0,
         ast::IndexKind::Unique => 1,

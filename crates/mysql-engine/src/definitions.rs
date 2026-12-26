@@ -53,7 +53,10 @@ impl Session {
             S::AlterView(v) => self.create_view(v, true).await?,
             S::AlterTable(a) => {
                 let copied = deep(self.alter_table(a)).await?;
-                let info = format!("Records: {copied}  Duplicates: 0  Warnings: {}", self.warnings.count);
+                let info = match &a.actions[..] {
+                    [ast::AlterAction::ExchangePartition { .. } | ast::AlterAction::Partitions { what: ast::PartitionTask::Truncate, .. }] => String::new(),
+                    _ => format!("Records: {copied}  Duplicates: 0  Warnings: {}", self.warnings.count),
+                };
                 return Ok(Done { affected_rows: copied, info, ..self.done(more) });
             }
             _ => {

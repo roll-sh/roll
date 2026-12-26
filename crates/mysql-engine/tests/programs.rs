@@ -88,6 +88,22 @@ async fn a_program_is_part_of_the_statement_that_runs_it() {
 }
 
 #[tokio::test]
+async fn what_an_expression_does_beside_a_function_is_done_once() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    for sql in ["CREATE TABLE seen (n INT)", "CREATE FUNCTION add1(n INT) RETURNS INT DETERMINISTIC RETURN n + 1", "CREATE FUNCTION times10(n INT) RETURNS INT DETERMINISTIC RETURN n * 10"] {
+        assert_eq!(c.run(sql).await, "ok 0");
+    }
+    assert_eq!(c.run("CREATE FUNCTION saw(x INT) RETURNS INT DETERMINISTIC BEGIN INSERT INTO seen VALUES (x); RETURN @a; END").await, "ok 0");
+    assert_eq!(c.run("SELECT add1(times10(add1(1))), times10(add1(1)) + add1(times10(1))").await, "21|31");
+    // Assigned once, and seen by the function that is called after it; read before it, it is as it was.
+    assert_eq!(c.run("SET @a = 1").await, "ok 0");
+    assert_eq!(c.run("SELECT @a + 0 * (@a := @a + 1) + 100 * saw(@a) + 0 * saw(7)").await, "201");
+    assert_eq!(c.run("SELECT @a, (SELECT GROUP_CONCAT(n) FROM seen)").await, "2|2,7");
+    assert_eq!(c.run("SELECT @b := add1(@b := times10(2)), @b").await, "21|21");
+}
+
+#[tokio::test]
 async fn an_enabled_event_is_refused_and_says_why() {
     let s = Server::start().await;
     let mut c = s.connect(Some("test")).await;
@@ -95,5 +111,7 @@ async fn an_enabled_event_is_refused_and_says_why() {
     assert!(refused.starts_with("1235 ") && refused.contains("sleeps"), "{refused}");
     assert_eq!(c.run("CREATE EVENT e ON SCHEDULE EVERY 1 HOUR DISABLE DO SELECT 1").await, "ok 0");
     assert!(c.run("ALTER EVENT e ENABLE").await.starts_with("1235 "));
+    // A dump's, as SHOW CREATE EVENT wrote it: the rest of the dump is to go on.
+    assert_eq!(c.run("CREATE DEFINER=`root`@`%` EVENT d ON SCHEDULE EVERY 1 DAY STARTS '2024-01-01 00:00:00' ON COMPLETION NOT PRESERVE ENABLE DO SELECT 1; DROP EVENT d").await, "ok 0\nok 0");
     assert_eq!(c.run("SELECT EVENT_NAME, STATUS, INTERVAL_VALUE, INTERVAL_FIELD FROM information_schema.EVENTS").await, "e|DISABLED|1|HOUR");
 }
