@@ -828,14 +828,19 @@ fn binary_relabel(from: &DataType, to: &DataType) -> bool {
     (matches!(from, T::Int4) && oidish(to)) || (oidish(from) && matches!(to, T::Int4)) || (oidish(from) && oidish(to))
 }
 
+fn text_or_varchar(t: &DataType) -> bool {
+    matches!(t, DataType::Text | DataType::Varchar(_))
+}
+
 /// The index key an operand is, looking through relabelings and the binder's implicit
 /// casts to a type of the same operator family (Postgres uses a cross-type operator).
 fn key_operand(e: &Expr) -> &Expr {
     match e {
         Expr::Relabel(x, _) => key_operand(x),
         Expr::Cast(x, from, to, false) if family(from) == family(to) => key_operand(x),
-        // A cast to the same type without a typmod (`char(16)::bpchar`) is a relabeling.
-        Expr::Cast(x, from, to, true) if from.same_base(to) && to.typmod() < 0 => key_operand(x),
+        // A cast to the same type without a typmod (`char(16)::bpchar`) is a relabeling, and so is one between text and
+        // varchar (`v::text`).
+        Expr::Cast(x, from, to, true) if to.typmod() < 0 && (from.same_base(to) || text_or_varchar(from) && text_or_varchar(to)) => key_operand(x),
         // Binary-coercible casts there and back (`(x::oid)::integer`): RelabelTypes, which
         // eval_const_expressions collapses into one over the column.
         Expr::Cast(inner, from, to, _)
@@ -954,7 +959,9 @@ fn family_clause(ii: &IndexInfo, col: usize, qn: usize, q: &Expr) -> Option<ICla
             None
         }
         Expr::IsNull(x, not) if ii.am.searchnulls() && matches_key(x, key) => {
-            Some(mk(q.clone(), Kind::Null(!*not), None))
+            // (Of the column itself, where the test is of it taken as text.)
+            let q = if matches!(key, Expr::Col(..)) { Expr::IsNull(Box::new(key.clone()), *not) } else { q.clone() };
+            Some(mk(q, Kind::Null(!*not), None))
         }
         _ => None,
     }
@@ -1093,7 +1100,9 @@ fn match_clause(
             None
         }
         Expr::IsNull(x, not) if ii.am == Am::Btree && matches_key(x, key) => {
-            Some(mk(q.clone(), Kind::Null(!*not), None))
+            // (Of the column itself, where the test is of it taken as text.)
+            let q = if matches!(key, Expr::Col(..)) { Expr::IsNull(Box::new(key.clone()), *not) } else { q.clone() };
+            Some(mk(q, Kind::Null(!*not), None))
         }
         Expr::Or(arms) if ii.am == Am::Btree => or_to_saop(ii, col, qn, arms),
         Expr::RowCompare(rc) if ii.am == Am::Btree && !pattern_ops => rowcompare_clause(ii, col, qn, q, rc),
@@ -1887,7 +1896,7 @@ impl PathKey {
     /// to PostgreSQL: `ORDER BY t COLLATE "C"` reads that index).
     fn matches(&self, e: &Expr, ident: Option<&str>) -> bool {
         match (self.ident.as_deref(), ident) {
-            (Some(a), Some(b)) => a == b && same_key(uncollated(&self.expr), uncollated(e)),
+            (Some(a), Some(b)) => a == b && same_key(unlabeled(&self.expr), unlabeled(e)),
             _ => same_key(&self.expr, e),
         }
     }
@@ -1896,6 +1905,21 @@ impl PathKey {
 pub(crate) fn uncollated(e: &Expr) -> &Expr {
     match e {
         Expr::Collate(x, ..) => uncollated(x),
+        e => e,
+    }
+}
+
+/// `uncollated`, past the RelabelTypes a string key is taken by (varchar as text, char(n) or varchar(n) without its
+/// length: as min and max take one).
+fn unlabeled(e: &Expr) -> &Expr {
+    let string = text_or_varchar;
+    match uncollated(e) {
+        // (Not `c::bpchar` as somebody writes it: a call of bpchar() to 18.6, whose index gives no order for it.)
+        Expr::Cast(x, from, to, written)
+            if to.typmod() < 0 && (string(from) && string(to) || !written && matches!((from, to), (DataType::Bpchar(_), DataType::Bpchar(_)))) =>
+        {
+            unlabeled(x)
+        }
         e => e,
     }
 }

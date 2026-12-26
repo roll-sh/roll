@@ -580,7 +580,7 @@ pub fn value_to_jsonb(v: &Value, ty: &T, fmt: &FormatCtx) -> Result<Jsonb> {
             Value::Null => Jsonb::Null,
             other => value_to_jsonb(&other, &T::Jsonb, fmt)?,
         },
-        Value::Array(a) => array_to_jsonb(a, elem_type(a, ty), fmt)?,
+        Value::Array(a) => array_to_jsonb(a, a.elem_as(ty), fmt)?,
         Value::Record(fields) => {
             let types = crate::types::record_field_types(ty, fields.len());
             Jsonb::object(
@@ -611,15 +611,6 @@ fn json_datetime(v: &Value, ty: &T, fmt: &FormatCtx) -> String {
         Value::Timestamp(t) => dt::json_encode_timestamp(*t, None),
         Value::Timestamptz(t) => dt::json_encode_timestamp(*t, Some(&fmt.tz)),
         v => format_value(v, ty, fmt),
-    }
-}
-
-/// The element type of array `a` of type `ty`: the declared composite type, whose field names
-/// an array read back from storage (elements of an anonymous record type) doesn't carry.
-fn elem_type<'a>(a: &'a ArrayValue, ty: &'a T) -> &'a T {
-    match ty {
-        T::Array(e) if matches!(**e, T::Row(_)) => e,
-        _ => &a.elem,
     }
 }
 
@@ -687,7 +678,7 @@ pub fn value_to_json_text(v: &Value, ty: &T, fmt: &FormatCtx, out: &mut String) 
                 out.push(']');
                 Ok(())
             }
-            rec(a, elem_type(a, ty), 0, 0, fmt, out)?;
+            rec(a, a.elem_as(ty), 0, 0, fmt, out)?;
         }
         Value::Text(s) if !matches!(ty, T::Json | T::Jsonb) => write_json_string(out, s),
         // A type with a cast to json (JSONTYPE_CAST): the cast's json text.
