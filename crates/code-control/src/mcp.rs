@@ -3213,7 +3213,8 @@ fn agent_command(tool: &str, args: &Value) -> std::result::Result<Value, Outcome
 /// machine is offline or didn't answer), is an outcome the agent acts on: a result, not a
 /// failure. Only the route refusing (auth, an unknown machine, a malformed command) fails.
 /// An error that leaves open whether the command ran names its id: only a repeat with the same id
-/// never runs it twice. A final one doesn't: that id gets the same answer again.
+/// never runs it twice. Any other doesn't: the daemon kept that answer, and the id gets it again
+/// (one cut off by a restart says that it may have partly run).
 fn command_outcome(id: &str, r: Api) -> Outcome {
     if r.body.get("type").and_then(Value::as_str).is_some() {
         let mut data = r.body;

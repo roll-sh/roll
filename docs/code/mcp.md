@@ -272,7 +272,8 @@ daemon answers is a result, its errors too (`{type: "error", code, message}`: th
 the machine is offline or didn't answer in 30 s); only the route refusing is a tool failure. An
 error that leaves open whether the command ran (`timeout`, `machine_offline`, `internal`, or a 5xx)
 has its id as `command_id`: repeating it with `id` set to that never runs it twice. After any other
-error, a repeat takes a new id: the old one gets the same answer.
+error the same id gets the same answer. Read the message first: a command cut off by a restart may
+have partly run. Then repeat it with a new id if it's still needed.
 Agent tokens may use them to orchestrate agents, within what an agent's commands may do
 (docs/code/agents.md, "Machines, login and tokens"): `create_agent_thread` in `ask` or
 `auto_edit` only, and `respond_agent_request` and `create_agent_project` are the owner's.
