@@ -739,6 +739,7 @@ response body ends:
 | `ttfb_ms` | until the response head was sent |
 | `bytes` | response body bytes |
 | `forwarded` | `true` when another node forwarded the request here (it logged it too) |
+| `indexing` | `true` on a search's 503 that says its repo's index is still being built |
 
 No header is logged (`Authorization`, `Cookie` and the rest). Health checks (`/healthz`) get no access line.
 
@@ -751,7 +752,7 @@ turns them into metrics without an API call from the node. Namespace `RollCloud`
 | --- | --- | --- | --- |
 | `Latency` | Milliseconds | `product`; `service` = `rolld` | `ttfb_ms` of each request (p50/p99 are CloudWatch statistics) |
 | `Requests` | Count | `product`; `service` | 1 per request |
-| `Http5xx` | Count | `product`; `service` | 1 per 5xx answer |
+| `Http5xx` | Count | `product`; `service` | 1 per 5xx answer, except those with `indexing` |
 | `Handoffs` | Count | `service` | leases this node handed to another (per minute, and after a drain) |
 | `HandoffFailures` | Count | `service` | handoffs that timed out with requests in flight, whose release didn't reach the backend, or that a drain left behind |
 | `LeaseTakeovers` | Count | `service` | leases taken from a holder that never released them (it died or was cut off) |

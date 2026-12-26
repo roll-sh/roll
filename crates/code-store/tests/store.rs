@@ -32,6 +32,25 @@ fn conflict_kind(r: Result<code_store::Landed, LandError>) -> ConflictKind {
 }
 
 #[tokio::test]
+async fn a_folder_of_fifty_files_is_listed_as_one_of_five() {
+    let (_d, store, root) = setup().await;
+    let files = |dir: &str, n: usize| (0..n).map(|i| write(&format!("{dir}/{i}.txt"), &"x".repeat(i + 1))).collect::<Vec<_>>();
+    let cs = commit(&store, REPO, Some(root), "files", [files("few", 5), files("many", 50)].concat()).await;
+    let mut asked = Vec::new();
+    for (dir, n) in [("few", 5), ("many", 50)] {
+        let before = store.db().reads();
+        let listed = store.list_tree(REPO, &cs, dir).unwrap().unwrap();
+        asked.push(store.db().reads() - before);
+        assert_eq!(listed.len(), n);
+        for e in listed {
+            let i: u64 = e.name.trim_end_matches(".txt").parse().unwrap();
+            assert_eq!(e.size, Some(i + 1), "{}", e.path);
+        }
+    }
+    assert_eq!(asked[0], asked[1], "reads for 5 files and for 50");
+}
+
+#[tokio::test]
 async fn mode_and_binary_conflicts_and_repeated_deletes() {
     let (_d, store, root) = setup().await;
     // Both sides change the mode differently.

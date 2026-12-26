@@ -16,6 +16,7 @@
 //! roll's own account's verdicts and comments coming back are recognised and never counted.
 
 use super::outbox::say;
+use crate::change_reads::Reads;
 use crate::github::outbox::Failure;
 use super::sync::HostSide;
 use super::trust;
@@ -643,19 +644,22 @@ fn note_withdrawal(code: &Code, r: &RepoRow, change: &str, number: u64, why: Opt
     Ok(())
 }
 
+/// The marks (`<kind>:<change>`) a merge request's change says on its page.
+pub(crate) const NOTED: [&str; 2] = ["host-withdraw", "host-unknown"];
+
 /// What a change on a host should know about its verdicts there: an approval roll's account
 /// couldn't take back, verdicts the host's reviews couldn't be read whole for, and, where the
 /// host's reviews are only shown (Bitbucket Data Center), that they don't decide.
-pub(crate) fn notices(code: &Code, c: &Change) -> Vec<crate::model::Blocker> {
+pub(crate) fn notices(code: &Code, c: &Change, reads: &Reads) -> Vec<crate::model::Blocker> {
     let Some(origin) = &c.origin else { return Vec::new() };
-    let mut out: Vec<crate::model::Blocker> = ["host-withdraw", "host-unknown"]
+    let mut out: Vec<crate::model::Blocker> = NOTED
         .into_iter()
-        .filter_map(|k| crate::github::mark(code, &format!("{k}:{}", c.id)).ok().flatten())
+        .filter_map(|k| reads.mark(code, &format!("{k}:{}", c.id)).ok().flatten())
         .map(|why| crate::model::Blocker::new("host_verdict", why))
         .collect();
     let source = origin.host.as_str();
     if !crate::review::decides(source)
-        && code.db.reviews(&c.id).is_ok_and(|all| all.iter().any(|v| v.source == source && !v.dismissed && matches!(v.verdict, Verdict::Approve | Verdict::RequestChanges)))
+        && reads.reviews(code, c).is_ok_and(|all| all.iter().any(|v| v.source == source && !v.dismissed && matches!(v.verdict, Verdict::Approve | Verdict::RequestChanges)))
     {
         let host = origin.host.display();
         out.push(crate::model::Blocker::new(

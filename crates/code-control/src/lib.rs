@@ -11,6 +11,7 @@ pub mod broken;
 pub mod ci;
 pub mod ci_runners;
 pub mod chatops;
+mod change_reads;
 pub mod checkout;
 pub mod cluster;
 mod clone_packs;
@@ -124,8 +125,8 @@ pub struct Config {
     /// `https://<slug>.gateway.roll.sh`, and `roll connect` asks the bare domain;
     /// docs/code/gateway.md, "The public address"). `None`: not on this roll.
     pub gateway_public_url: Option<String>,
-    /// How long a search waits for a repo's first code-index build before answering 503 (big
-    /// repos keep building in the background).
+    /// How long a search waits for a repo's code index before answering 503 (a first build, or a
+    /// big landing, goes on in the background).
     pub search_index_wait_ms: u64,
     /// How long a deep review waits for it before going on without repository context.
     pub review_index_wait_ms: u64,
@@ -341,7 +342,7 @@ impl Config {
             max_streams: 10_000,
             trust_forwarded_for: false,
             gateway_public_url: None,
-            search_index_wait_ms: 10_000,
+            search_index_wait_ms: 1_000,
             review_index_wait_ms: 60_000,
             database: None,
             cluster: None,
@@ -491,7 +492,8 @@ impl IntoResponse for Error {
             }
             Error::Indexing => {
                 let mut r = (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": self.to_string(), "indexing": true }))).into_response();
-                r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("10"));
+                r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
+                r.extensions_mut().insert(roll_cluster::Indexing);
                 return r;
             }
             Error::Unavailable(_) => {

@@ -381,9 +381,15 @@ A crate with no HTTP routes of its own. code-control drives it (`src/ai/`), and 
   - It's stored in `<home>/code/index/<repo>.db`. After its first build, each landing is applied
     as a diff in the background. The first build happens on first use (a deep review, a search),
     in the background, one repo at a time. It's streamed: it lists the paths (up to 200,000 files),
-    then reads files and commits them to the index 200 at a time, so memory doesn't grow with the
-    repo. Measured on 2026-10-22 (release build, real disk, a 2 GB memory limit, a loaded 16-core
-    host): 50,000 Rust files (about 60 MB) took 120 s (417 files/s), and peak RSS grew by 51 MB.
+    then reads files and commits them to the index at most 25 or 512 KB at a time, so memory
+    doesn't grow with the repo. The files' trigrams wait in memory (2,000,000 of them, 32 MB) and
+    are written sorted, and the indexes by name are made at the end: kept up with every commit,
+    they'd be written again and again. All of the index's work (writing it, searching it) runs on blocking
+    threads, and after each commit it rests twice as long as the commit took: a build takes a third
+    of one processor at most, and the node goes on answering. Reads never wait for a write. A build
+    that fails starts again on the next use, after 30 seconds at first and up to 30 minutes when it
+    keeps failing. Measured on 2026-10-22 (release build, real disk, a 2 GB memory limit, a loaded 16-core
+    host), 200 files at a time and without the rest: 50,000 Rust files (about 60 MB) took 120 s (417 files/s), and peak RSS grew by 51 MB.
     Until it's done, searches answer 503 and deep reviews go on without repository context.
   - For each file it keeps the symbol definitions (Rust, TS/JS, Python, Go, Java/Kotlin, C/C++,
     Ruby and PHP patterns), identifier references with their first few lines, and lowercased

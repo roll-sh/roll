@@ -1224,10 +1224,7 @@ async fn list_changes(
     let filter = crate::db::ChangeFilter { states: &states, before: q.before, q: q.q.as_deref(), author, label, review_requested, draft: q.draft, assignee, unassigned, milestone, sort, offset };
     code.settings(&r).await;
     let list = code.db.change_page(&r.id, &filter, limit)?;
-    for c in &list {
-        code.prepare_review(&r, c).await;
-    }
-    Ok(Json(list.into_iter().map(|c| code.change_view(c)).collect::<Result<_>>()?))
+    Ok(Json(code.changes_view(&r, list).await?))
 }
 
 async fn create_change(

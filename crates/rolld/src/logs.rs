@@ -9,7 +9,8 @@
 //! `status`, `duration_ms` (until the body ended), `ttfb_ms` (until the response head) and
 //! `bytes` (response body). In JSON the line is also a CloudWatch Embedded Metric Format record
 //! (`_aws`): `Latency` (= `ttfb_ms`), `Requests` and `Http5xx` in the `RollCloud` namespace, by
-//! `product` and fleet-wide (`service`). A request another node forwarded here is logged with
+//! `product` and fleet-wide (`service`). A 503 that says a repo's index is still being built (roll
+//! code's searches) has `indexing: true` and isn't an `Http5xx`: nothing failed. A request another node forwarded here is logged with
 //! `forwarded: true` and no metrics, so nothing is counted twice. In text, access lines are
 //! `debug` events under the `access` target (`RUST_LOG=access=debug`).
 //!
@@ -184,9 +185,15 @@ struct Access {
     route: String,
     product: &'static str,
     forwarded: bool,
+    indexing: bool,
     status: u16,
     started: Instant,
     ttfb: Duration,
+}
+
+/// Whether an answer says that a repo's index is still being built.
+fn indexing(resp: &Response<Body>) -> bool {
+    resp.extensions().get::<roll_cluster::Indexing>().is_some()
 }
 
 fn ms(d: Duration) -> f64 {
@@ -204,13 +211,16 @@ impl Access {
         f.insert("duration_ms".into(), json!(ms(self.started.elapsed())));
         f.insert("ttfb_ms".into(), json!(ms(self.ttfb)));
         f.insert("bytes".into(), bytes.into());
+        if self.indexing {
+            f.insert("indexing".into(), true.into());
+        }
         if self.forwarded {
             f.insert("forwarded".into(), true.into());
         } else {
             f.insert("service".into(), SERVICE.into());
             f.insert("Latency".into(), json!(ms(self.ttfb)));
             f.insert("Requests".into(), 1.into());
-            f.insert("Http5xx".into(), u8::from(self.status >= 500).into());
+            f.insert("Http5xx".into(), u8::from(self.status >= 500 && !self.indexing).into());
             f.insert("_aws".into(), emf(&[("Latency", "Milliseconds"), ("Requests", "Count"), ("Http5xx", "Count")], &[&["product"], &["service"]]));
         }
         f
@@ -221,7 +231,7 @@ impl Access {
             write_line(line("INFO", "access", "request", self.fields(bytes)));
         } else {
             let (method, route) = (self.method.as_str(), self.route.as_str());
-            tracing::debug!(target: "access", listener = self.listener, method, route, product = self.product, status = self.status, duration_ms = ms(self.started.elapsed()), bytes, forwarded = self.forwarded, "request");
+            tracing::debug!(target: "access", listener = self.listener, method, route, product = self.product, status = self.status, duration_ms = ms(self.started.elapsed()), bytes, forwarded = self.forwarded, indexing = self.indexing, "request");
         }
     }
 
@@ -321,7 +331,8 @@ pub async fn access(req: Request, next: Next) -> Response<Body> {
         return resp;
     }
     let product = route_product(&route);
-    Access { listener: "api", method, route, product, forwarded, status: resp.status().as_u16(), started, ttfb: started.elapsed() }.wrap(resp)
+    let indexing = indexing(&resp);
+    Access { listener: "api", method, route, product, forwarded, indexing, status: resp.status().as_u16(), started, ttfb: started.elapsed() }.wrap(resp)
 }
 
 /// The edge HTTPS listener's access lines.
@@ -358,7 +369,8 @@ impl roll_edge::http::Observe for EdgeAccess {
             (None, None) => ("edge".to_string(), "edge"),
         };
         let status = resp.status().as_u16();
-        Access { listener: "https", method: method.clone(), route, product, forwarded: false, status, started, ttfb: started.elapsed() }.wrap(resp)
+        let indexing = indexing(&resp);
+        Access { listener: "https", method: method.clone(), route, product, forwarded: false, indexing, status, started, ttfb: started.elapsed() }.wrap(resp)
     }
 }
 
@@ -670,6 +682,28 @@ mod tests {
         }
     }
 
+    /// Nothing failed: the search is to be asked again a little later. Any other 503 counts.
+    #[test]
+    fn an_index_being_built_isnt_counted_as_an_error() {
+        use axum::response::IntoResponse;
+        for (e, building) in [(code_control::Error::Indexing, true), (code_control::Error::Unavailable("busy".into()), false)] {
+            let resp = e.into_response();
+            let l = Access {
+                listener: "api",
+                method: Method::GET,
+                route: "/v1/code/repos/{owner}/{repo}/search".into(),
+                product: "code",
+                forwarded: false,
+                indexing: indexing(&resp),
+                status: resp.status().as_u16(),
+                started: Instant::now(),
+                ttfb: Duration::ZERO,
+            }
+            .fields(0);
+            assert_eq!((l["status"].as_u64(), l["Http5xx"].as_u64(), l.contains_key("indexing")), (Some(503), Some(u64::from(!building)), building), "{l:?}");
+        }
+    }
+
     #[test]
     fn access_and_cluster_lines_are_emf_records() {
         let a = Access {
@@ -678,6 +712,7 @@ mod tests {
             route: "/v1/code/repos/{owner}/{repo}".into(),
             product: "code",
             forwarded: false,
+            indexing: false,
             status: 503,
             started: Instant::now(),
             ttfb: Duration::from_micros(1500),

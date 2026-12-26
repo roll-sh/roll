@@ -28,6 +28,10 @@ export class ApiError extends Error {
   }
 }
 
+/** What a page says while a repository's search index is being built (the API's 503 with `indexing`). */
+export const INDEXING = "Search isn't ready for this repository yet. It's being prepared, try again in a few minutes.";
+export const isIndexing = (e: unknown) => e instanceof ApiError && e.status === 503 && (e.body as { indexing?: unknown } | null)?.indexing === true;
+
 /**
  * Requests against `base`. Requests aren't cached; pass `token` (or a function that reads it) for
  * private repos and writes. `before` runs ahead of every request. `onUnauthorized` hears every 401.

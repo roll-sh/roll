@@ -2,7 +2,7 @@ import { X } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { Connecting } from "@/components/loading";
-import { codeApi, type SymbolLookup } from "@/lib/code-api";
+import { codeApi, INDEXING, isIndexing, type SymbolLookup } from "@/lib/code-api";
 import { blobHref } from "./paths";
 
 /**
@@ -19,7 +19,7 @@ export function SymbolPanel({ repo, name, at, onClose }: { repo: string; name: s
     setError(null);
     codeApi.symbol(repo, name).then(
       (s) => live && setFound(s),
-      (e) => live && setError(e instanceof Error ? e.message : String(e)),
+      (e) => live && setError(isIndexing(e) ? INDEXING : e instanceof Error ? e.message : String(e)),
     );
     return () => {
       live = false;
@@ -73,7 +73,7 @@ export function SymbolPanel({ repo, name, at, onClose }: { repo: string; name: s
         </button>
       </div>
       {error ? (
-        <p className="px-3 py-1 text-danger">{error}</p>
+        <p className={`px-3 py-1 ${error === INDEXING ? "text-subtle" : "text-danger"}`}>{error}</p>
       ) : !found ? (
         <div className="px-3 py-1 text-subtle">
           <Connecting shape="lines" rows={2} label="Looking it up…" />

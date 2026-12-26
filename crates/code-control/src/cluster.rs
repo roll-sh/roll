@@ -215,9 +215,9 @@ impl Code {
                 tokio::time::sleep(grace).await;
                 if let Some(code) = me.upgrade()
                     && !code.owns_repo(&id)
-                    && let Some(i) = &code.ai.index
+                    && let Some(i) = code.ai.index.clone()
                 {
-                    i.remove(&id);
+                    tokio::task::spawn_blocking(move || i.remove(&id));
                 }
             });
         }
@@ -360,10 +360,10 @@ impl Code {
         self.kick_deliveries();
         crate::github::resume(self, &r);
         crate::hosts::resume(self, &r);
-        if let Some(index) = &self.ai.index {
+        if self.ai.index.is_some() {
             // An index this node built before catches up; a repo whose reviewer needs one
             // (deep reviews) builds it in the background; others build on first use.
-            let built = index.repo(&r.id).ok().and_then(|x| x.head().ok().flatten()).is_some();
+            let built = self.index_head(&r.id).await.ok().flatten().is_some();
             if (built || self.reviewer_settings(&r).await.0.enabled)
                 && let Err(e) = self.index_ready(&r, Duration::ZERO).await
             {

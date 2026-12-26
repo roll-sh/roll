@@ -496,6 +496,91 @@ async fn changes_and_work() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_of_changes_asks_the_same_for_fifty_as_for_five() {
+    let a = app(None);
+    a.repo("acme", "api").await;
+    let p = "/v1/code/repos/acme/api";
+    a.ok("POST", &format!("{p}/land"), Some(json!({ "message": "init", "files": { "x.txt": { "content": "x\n" } } }))).await;
+    // What a view says of a change, spread over the list: checks, reviews, threads, the queue.
+    for n in 0..50 {
+        let c = a.ok("POST", &format!("{p}/changes"), Some(json!({ "title": format!("Change {n}"), "message": "m", "files": { format!("f{n}.txt"): { "content": "f\n" } } }))).await;
+        let id = c["id"].as_str().unwrap();
+        let at = format!("/v1/code/changes/{id}");
+        match n % 5 {
+            0 => drop(a.ok("POST", &format!("{at}/checks"), Some(json!({ "name": "test", "status": "success" }))).await),
+            1 => drop(a.ok("POST", &format!("{at}/reviews"), Some(json!({ "verdict": "request_changes", "body": "no", "comments": [{ "path": format!("f{n}.txt"), "line": 1, "body": "why?" }] }))).await),
+            2 => drop(a.ok("POST", &format!("{at}/land"), None).await),
+            3 => drop(a.ok("POST", &format!("{at}/close"), None).await),
+            _ => (),
+        }
+    }
+    a.ok("PATCH", p, Some(json!({ "land_policy": "queue", "required_checks": ["test"] }))).await;
+    a.ok("PATCH", &format!("{p}/review-settings"), Some(json!({ "require_resolved_threads": true }))).await;
+    for c in a.ok("GET", &format!("{p}/changes?state=open&limit=30"), None).await.as_array().unwrap().iter().filter(|c| c["checks"][0]["status"] == "success") {
+        a.req("POST", &format!("/v1/code/changes/{}/enqueue", c["id"].as_str().unwrap()), None, None).await;
+    }
+
+    let list = |limit: u32| format!("{p}/changes?limit={limit}");
+    let all = a.ok("GET", &list(50), None).await;
+    let all = all.as_array().unwrap();
+    assert_eq!(all.len(), 50);
+    assert!(all.iter().any(|c| c["queue"]["position"] == 3) && all.iter().any(|c| c["blockers"].to_string().contains("1 unresolved thread")), "{all:?}");
+    // Each is as its own page shows it.
+    for c in all {
+        assert_eq!(*c, a.ok("GET", &format!("/v1/code/changes/{}", c["id"].as_str().unwrap()), None).await);
+    }
+
+    let reads = || a.code.db.sql().reads() + a.code.store.db().reads();
+    let mut asked = Vec::new();
+    for limit in [5, 50] {
+        let before = reads();
+        a.ok("GET", &list(limit), None).await;
+        asked.push(reads() - before);
+    }
+    assert_eq!(asked[0], asked[1], "reads for 5 changes and for 50");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_of_issues_asks_the_same_for_fifty_as_for_five() {
+    let a = app(None);
+    a.repo("acme", "api").await;
+    a.ok("POST", "/v1/code/owners", Some(json!({ "name": "ada", "kind": "user" }))).await;
+    let p = "/v1/code/repos/acme/api";
+    a.ok("POST", &format!("{p}/land"), Some(json!({ "message": "init", "files": { "x.txt": { "content": "x\n" } } }))).await;
+    // What an issue's row says, spread over the list: its people, its pull requests, what it waits on.
+    for n in 0..50 {
+        let w = a.ok("POST", &format!("{p}/work"), Some(json!({ "title": format!("Issue {n}") }))).await;
+        let (id, number) = (w["id"].as_str().unwrap(), &w["number"]);
+        match n % 5 {
+            0 => drop(a.ok("PATCH", &format!("/v1/code/work/{id}"), Some(json!({ "assignee": "ada" }))).await),
+            1 => drop(a.ok("POST", &format!("{p}/changes"), Some(json!({ "title": "It", "work_item": id, "body": format!("Fixes #{number}"), "message": "m", "files": { "f.txt": { "content": "f\n" } } }))).await),
+            2 => drop(a.ok("POST", &format!("{p}/changes"), Some(json!({ "title": "It too", "body": format!("Fixes #{number}"), "message": "m", "files": { "f.txt": { "content": "f\n" } } }))).await),
+            3 => drop(a.ok("PUT", &format!("/v1/code/work/{id}/blockers"), Some(json!({ "blocked_by": [1] }))).await),
+            _ => (),
+        }
+    }
+
+    let list = |limit: u32| format!("{p}/work?limit={limit}");
+    let all = a.ok("GET", &list(50), None).await;
+    let all = all.as_array().unwrap();
+    assert_eq!(all.len(), 50);
+    let some = |f: fn(&serde_json::Value) -> bool| all.iter().filter(|w| f(w)).count();
+    assert_eq!((some(|w| w["assignee"]["name"] == "ada"), some(|w| w["changes"].as_array().is_some_and(|c| c.len() == 1)), some(|w| w["blocked"] == 1)), (10, 20, 10), "{all:?}");
+    // Each is as its own page shows it.
+    for w in all {
+        assert_eq!(*w, a.ok("GET", &format!("/v1/code/work/{}", w["id"].as_str().unwrap()), None).await);
+    }
+
+    let mut asked = Vec::new();
+    for limit in [5, 50] {
+        let before = a.code.db.sql().reads();
+        a.ok("GET", &list(limit), None).await;
+        asked.push(a.code.db.sql().reads() - before);
+    }
+    assert_eq!(asked[0], asked[1], "reads for 5 issues and for 50");
+}
+
 #[tokio::test]
 async fn history_follows_a_renamed_file() {
     let a = app(None);

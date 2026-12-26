@@ -455,6 +455,15 @@ pub(crate) fn mark(code: &Code, key: &str) -> Result<Option<String>> {
     Ok(code.db.sql().query_row("SELECT value FROM github_marks WHERE key = ?", [key], |r| r.get(0)).optional()?)
 }
 
+/// [`mark`] of several keys, by key.
+pub(crate) fn marks(code: &Code, keys: &[String]) -> Result<std::collections::HashMap<String, String>> {
+    let mut out = std::collections::HashMap::new();
+    for (list, args) in crate::change_reads::in_lists(keys) {
+        out.extend(code.db.sql().query(&format!("SELECT key, value FROM github_marks WHERE key IN ({list})"), args, |r| Ok((r.get(0)?, r.get(1)?)))?);
+    }
+    Ok(out)
+}
+
 pub(crate) fn set_mark(code: &Code, key: &str, value: &str) -> Result<()> {
     Ok(code.db.write(|c| set_mark_in(c, key, value))?)
 }

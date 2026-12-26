@@ -1657,8 +1657,19 @@ impl Db {
         sql.push_str(" LIMIT ? OFFSET ?");
         args.push(code_sql::Value::Int(crate::db::limit(limit)));
         args.push(code_sql::Value::Int(f.offset as i64));
-        let rows = self.sql.query(&sql, args, change_row)?;
-        rows.into_iter().map(|c| self.with_checks(c)).collect()
+        let mut rows = self.sql.query(&sql, args, change_row)?;
+        let mut checks = self.checks_of(&rows.iter().map(|c| c.id.clone()).collect::<Vec<_>>())?;
+        let mut bots = std::collections::HashMap::new();
+        for c in &mut rows {
+            c.checks = checks.remove(&c.id).unwrap_or_default();
+            if let Some(bot) = &c.bot_id {
+                if !bots.contains_key(bot) {
+                    bots.insert(bot.clone(), crate::bots::assistant::change_bot(&self.sql, bot, repo_id)?);
+                }
+                c.bot = bots.get(bot).cloned();
+            }
+        }
+        Ok(rows)
     }
 
     /// Open changes in every repo, oldest first: what a restarted daemon resumes checks for.
@@ -2040,16 +2051,42 @@ impl Db {
             [change_id],
             check_row,
         )?;
-        let mut all: Vec<Check> = self
-            .sql
-            .query("SELECT name, status, source, url, summary, started_at, finished_at, decision, diagnosis FROM checks WHERE change_id = ?", [change_id], check_row)?
+        let checks = self.sql.query("SELECT name, status, source, url, summary, started_at, finished_at, decision, diagnosis FROM checks WHERE change_id = ?", [change_id], check_row)?;
+        Ok(Self::checks_and_reports(checks, reports))
+    }
+
+    /// [`checks`](Self::checks) of several changes, by change.
+    pub fn checks_of(&self, change_ids: &[String]) -> Result<std::collections::HashMap<String, Vec<Check>>> {
+        let mut found: std::collections::HashMap<String, (Vec<Check>, Vec<Check>)> = Default::default();
+        for (list, args) in crate::change_reads::in_lists(change_ids) {
+            let of = |r: &Row<'_>| Ok((r.get::<_, String>(9)?, check_row(r)?));
+            for (id, k) in self.sql.query(&format!("SELECT name, status, source, url, summary, started_at, finished_at, decision, diagnosis, change_id FROM checks WHERE change_id IN ({list})"), args.as_slice(), of)? {
+                found.entry(id).or_default().0.push(k);
+            }
+            let reports = self.sql.query(
+                &format!(
+                    "SELECT r.name, r.status, r.source, r.url, r.summary, r.started_at, r.finished_at, r.decision, r.diagnosis, r.change_id FROM check_reports r \
+                     JOIN changes c ON c.id = r.change_id AND c.revision = r.revision WHERE r.change_id IN ({list})"
+                ),
+                args.as_slice(),
+                of,
+            )?;
+            for (id, k) in reports {
+                found.entry(id).or_default().1.push(k);
+            }
+        }
+        Ok(found.into_iter().map(|(id, (checks, reports))| (id, Self::checks_and_reports(checks, reports))).collect())
+    }
+
+    fn checks_and_reports(checks: Vec<Check>, reports: Vec<Check>) -> Vec<Check> {
+        let mut all: Vec<Check> = checks
             .into_iter()
             .filter(|k| k.source == "runner" || !reports.iter().any(|r| r.source == k.source && r.name == k.name))
             .map(|k| if k.source == "runner" { k } else { Check { decision: None, diagnosis: None, ..k } })
             .collect();
         all.extend(reports);
         all.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| (a.source != "runner").cmp(&(b.source != "runner"))));
-        Ok(all)
+        all
     }
 
     /// Record a check. With `head`, only while the change is still at that head (`None`
@@ -2210,6 +2247,46 @@ impl Db {
         Ok(w)
     }
 
+    /// [`with_changes`](Self::with_changes) of several items of one repo, asked for together.
+    fn with_changes_all(&self, repo_id: &str, mut rows: Vec<WorkItem>) -> Result<Vec<WorkItem>> {
+        use crate::change_reads::in_lists;
+        let ids: Vec<String> = rows.iter().map(|w| w.id.clone()).collect();
+        let mut linked: std::collections::HashMap<String, std::collections::BTreeMap<u64, crate::model::LinkedChange>> = Default::default();
+        let mut blocked: std::collections::HashMap<String, u32> = Default::default();
+        for (list, args) in in_lists(&ids) {
+            for sql in [
+                format!("SELECT work_item, id, number, title, state FROM changes WHERE work_item IN ({list}) AND repo_id = ?"),
+                format!("SELECT k.work_id, c.id, c.number, c.title, c.state FROM change_closes k JOIN changes c ON c.id = k.change_id WHERE k.work_id IN ({list}) AND c.repo_id = ?"),
+            ] {
+                let mut args = args.clone();
+                args.push(repo_id.to_string());
+                let found: Vec<(String, crate::model::LinkedChange)> = self.sql.query(&sql, args, |r| {
+                    Ok((r.get(0)?, crate::model::LinkedChange { id: r.get(1)?, number: r.get::<_, i64>(2)? as u64, title: r.get(3)?, state: r.get(4)? }))
+                })?;
+                for (work, c) in found {
+                    linked.entry(work).or_default().insert(c.number, c);
+                }
+            }
+            let waiting: Vec<(String, i64)> = self.sql.query(
+                &format!("SELECT b.work_id, COUNT(*) FROM work_blockers b JOIN work_items o ON o.id = b.blocked_by WHERE b.work_id IN ({list}) AND o.state NOT IN ('done', 'closed') GROUP BY b.work_id"),
+                args,
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            blocked.extend(waiting.into_iter().map(|(work, n)| (work, n as u32)));
+        }
+        let owner: Option<String> = self.sql.query_row("SELECT owner_id FROM repos WHERE id = ?", [repo_id], |r| r.get(0)).optional()?;
+        let named: std::collections::BTreeSet<&str> = rows.iter().flat_map(|w| [&w.assignee_id, &w.delegate_id, &w.opened_by]).filter_map(|id| id.as_deref()).collect();
+        let people = crate::bots::ways::work_people(&self.sql, &named.into_iter().collect::<Vec<_>>(), owner.as_deref())?;
+        let person = |id: &Option<String>| id.as_deref().and_then(|id| people.get(id).cloned());
+        for w in &mut rows {
+            w.linked = linked.remove(&w.id).unwrap_or_default().into_values().collect();
+            w.changes = w.linked.iter().map(|c| c.id.clone()).collect();
+            (w.assignee, w.delegate, w.author) = (person(&w.assignee_id), person(&w.delegate_id), person(&w.opened_by));
+            w.blocked = blocked.get(&w.id).copied().unwrap_or(0);
+        }
+        Ok(rows)
+    }
+
     /// The person who opened an issue made through the API (a person's call), once.
     pub fn set_work_opened_by(&self, id: &str, owner_id: &str) -> Result<()> {
         self.write(|c| {
@@ -2304,7 +2381,7 @@ impl Db {
         args.push(code_sql::Value::Int(crate::db::limit(limit)));
         args.push(code_sql::Value::Int(f.offset as i64));
         let rows = self.sql.query(&sql, args, work_row)?;
-        rows.into_iter().map(|w| self.with_changes(w)).collect()
+        self.with_changes_all(repo_id, rows)
     }
 
     pub fn count_work(&self, repo_id: &str, states: &[&str]) -> Result<u64> {
@@ -2460,6 +2537,29 @@ impl Db {
     /// Whose profile entry `id`'s landing counts on, as stored at [`Db::enqueue`].
     pub fn entry_credit(&self, id: &str) -> Result<Option<String>> {
         Ok(self.sql.query_row("SELECT credit FROM queue_entries WHERE id = ?", [id], |r| r.get::<_, Option<String>>(0)).optional()?.flatten())
+    }
+
+    /// [`entry_for_change`](Self::entry_for_change) of several changes of a repo, by change, each
+    /// active one with its [`position`](Self::position).
+    pub fn entries_of(&self, repo_id: &str, change_ids: &[String]) -> Result<std::collections::HashMap<String, (EntryRow, Option<u64>)>> {
+        let mut out = std::collections::HashMap::new();
+        for (list, args) in crate::change_reads::in_lists(change_ids) {
+            // A change's latest last, so it's the one that stays.
+            let rows = self.sql.query(
+                &format!("SELECT {ENTRY_COLS} FROM queue_entries WHERE change_id IN ({list}) ORDER BY (state NOT IN ('ejected', 'landed')), seq"),
+                args,
+                entry_row,
+            )?;
+            out.extend(rows.into_iter().map(|e| (e.change_id.clone(), (e, None))));
+        }
+        if out.values().any(|(e, _)| e.state.active()) {
+            for (ahead, e) in self.active_entries(repo_id)?.into_iter().enumerate() {
+                if let Some(found) = out.get_mut(&e.change_id).filter(|(f, _)| f.id == e.id) {
+                    found.1 = Some(ahead as u64 + 1);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// The change's latest entry (the active one, or the last one that finished).

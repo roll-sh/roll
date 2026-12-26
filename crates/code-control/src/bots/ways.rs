@@ -13,6 +13,7 @@ use crate::webhooks::Promises;
 use crate::{Caller, Code, Error, Result, new_id};
 use code_sql::{Conn, OptionalExtension, params};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 /// Failed runs of one check in a row that a bot tries to fix (§5.5); the next opens a request.
 pub(crate) const CHECK_TRIES: i64 = 3;
@@ -114,6 +115,22 @@ pub(crate) fn work_person(db: &code_sql::Db, id: &str, repo_owner: Option<&str>)
     }
     let row: Option<(String, Option<String>)> = db.query_row("SELECT name, display_name FROM owners WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
     Ok(row.map(|(name, display)| WorkPerson { kind: "person", id: id.to_string(), display_name: display.filter(|d| !d.is_empty()).unwrap_or_else(|| name.clone()), name }))
+}
+
+/// [`work_person`] of several ids, by id.
+pub(crate) fn work_people(db: &code_sql::Db, ids: &[&str], repo_owner: Option<&str>) -> code_sql::Result<HashMap<String, WorkPerson>> {
+    let mut out = HashMap::new();
+    let (bots, people): (Vec<&str>, Vec<&str>) = ids.iter().partition(|id| id.starts_with("bot_"));
+    for id in bots {
+        out.extend(work_person(db, id, repo_owner)?.map(|p| (id.to_string(), p)));
+    }
+    for (list, args) in crate::change_reads::in_lists(&people) {
+        out.extend(db.query(&format!("SELECT id, name, display_name FROM owners WHERE id IN ({list})"), args, |r| {
+            let (id, name, display): (String, String, Option<String>) = (r.get(0)?, r.get(1)?, r.get(2)?);
+            Ok((id.clone(), WorkPerson { kind: "person", id, display_name: display.filter(|d| !d.is_empty()).unwrap_or_else(|| name.clone()), name }))
+        })?);
+    }
+    Ok(out)
 }
 
 fn not_a_bot(who: &str) -> Error {

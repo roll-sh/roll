@@ -21,6 +21,7 @@ pub(crate) struct Sqlite {
     writer: ReentrantMutex<Connection>,
     readers: Vec<ReentrantMutex<Connection>>,
     pub(crate) wal: WalSync,
+    pub(crate) reads: std::sync::atomic::AtomicU64,
     /// In-process wake-ups ([`crate::Db::listen`], [`crate::Db::notify_after_commit`]).
     listeners: Arc<Channels>,
 }
@@ -75,7 +76,7 @@ impl Sqlite {
                 Ok(ReentrantMutex::new(r))
             })
             .collect::<Result<_>>()?;
-        let db = Arc::new(Sqlite { writer: ReentrantMutex::new(conn), readers, wal: WalSync::new(path), listeners: listeners(path) });
+        let db = Arc::new(Sqlite { writer: ReentrantMutex::new(conn), readers, wal: WalSync::new(path), reads: Default::default(), listeners: listeners(path) });
         crate::durable::spawn_checkpointer(path, Arc::downgrade(&db))?;
         Ok(db)
     }
@@ -122,6 +123,7 @@ impl Sqlite {
     }
 
     pub(crate) fn read<T, E: From<Error>>(&self, f: impl FnOnce(&Connection) -> Result<T, E>) -> Result<T, E> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         f(&self.reader())
     }
 

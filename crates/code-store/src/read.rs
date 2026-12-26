@@ -327,6 +327,8 @@ impl Store {
             }
         };
         let entries = self.load_tree(repo, &tree, &overlay)?;
+        let blobs: Vec<Oid> = entries.iter().filter(|e| !e.is_tree()).map(|e| e.oid).collect();
+        let sizes = self.blob_sizes(repo, &blobs)?;
         let mut out = Vec::with_capacity(entries.len());
         for e in entries.iter() {
             let mode = e.file_mode();
@@ -337,7 +339,7 @@ impl Store {
                 Some(_) => EntryKind::File,
             };
             let size = match kind {
-                EntryKind::File | EntryKind::Symlink => self.blob_size(repo, &e.oid)?,
+                EntryKind::File | EntryKind::Symlink => sizes.get(&e.oid).copied(),
                 _ => None,
             };
             let full = if path.is_empty() { e.name().to_string() } else { format!("{path}/{}", e.name()) };

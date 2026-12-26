@@ -7,6 +7,7 @@ use crate::db::{Db, now};
 use crate::kept::Kept;
 use anyhow::Result;
 use code_sql::{OptionalExtension, Row, params};
+use std::collections::HashMap;
 
 pub const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS reviews (
@@ -397,6 +398,17 @@ impl Db {
         Ok(self.sql().query(&format!("SELECT {REVIEW_COLS} FROM reviews WHERE change_id = ? ORDER BY rowid"), [change_id], review_row)?)
     }
 
+    /// [`reviews`](Self::reviews) of several changes, by change.
+    pub fn reviews_of(&self, change_ids: &[String]) -> Result<HashMap<String, Vec<Review>>> {
+        let mut out: HashMap<String, Vec<Review>> = HashMap::new();
+        for (list, args) in crate::change_reads::in_lists(change_ids) {
+            for v in self.sql().query(&format!("SELECT {REVIEW_COLS} FROM reviews WHERE change_id IN ({list}) ORDER BY rowid"), args, review_row)? {
+                out.entry(v.change.clone()).or_default().push(v);
+            }
+        }
+        Ok(out)
+    }
+
     /// The comment reviews of `change_ids` that start as a preview note or a reply to one
     /// ([`super::preview_note`]'s shapes) and aren't dismissed, in insertion order: one read for
     /// each 200 changes, so a list of previews counts its notes without a read per preview.
@@ -548,6 +560,22 @@ impl Db {
             [change_id],
             |r| r.get::<_, i64>(0),
         )? as u64)
+    }
+
+    /// [`count_unresolved`](Self::count_unresolved) of several changes, by change (none: 0).
+    pub fn unresolved_of(&self, change_ids: &[String]) -> Result<HashMap<String, u64>> {
+        let mut out = HashMap::new();
+        for (list, args) in crate::change_reads::in_lists(change_ids) {
+            out.extend(self.sql().query(
+                &format!(
+                    "SELECT change_id, COUNT(*) FROM review_threads WHERE change_id IN ({list}) AND resolved_at IS NULL \
+                     AND EXISTS (SELECT 1 FROM review_comments rc WHERE rc.thread_id = review_threads.id AND rc.deleted = 0) GROUP BY change_id"
+                ),
+                args,
+                |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)),
+            )?);
+        }
+        Ok(out)
     }
 
     pub fn set_thread_resolved(&self, id: &str, by: Option<&str>) -> Result<()> {
@@ -710,6 +738,27 @@ impl Db {
             params![change_id, head],
             |r| Ok(reviewer(r.get(0)?, r.get(1)?, r.get(2)?)),
         )?)
+    }
+
+    /// [`pending_reviews`](Self::pending_reviews) of several changes at every head, by change, each
+    /// with the head it's for.
+    pub fn pending_reviews_of(&self, change_ids: &[String]) -> Result<HashMap<String, Vec<(String, Reviewer)>>> {
+        let mut out: HashMap<String, Vec<(String, Reviewer)>> = HashMap::new();
+        for (list, args) in crate::change_reads::in_lists(change_ids) {
+            let rows: Vec<(String, String, Reviewer)> = self.sql().query(
+                &format!(
+                    "SELECT reviewer_kind, reviewer_name, reviewer_app, change_id, head FROM review_requests \
+                     WHERE change_id IN ({list}) AND required = 1 AND done_at IS NULL \
+                     AND (reviewer_app = '' OR reviewer_app IN (SELECT id FROM review_apps WHERE active = 1)) ORDER BY rowid"
+                ),
+                args,
+                |r| Ok((r.get(3)?, r.get(4)?, reviewer(r.get(0)?, r.get(1)?, r.get(2)?))),
+            )?;
+            for (id, head, who) in rows {
+                out.entry(id).or_default().push((head, who));
+            }
+        }
+        Ok(out)
     }
 
     /// Of `change_ids`, the open changes that ask person `reviewer` (a roll code owner's name) for

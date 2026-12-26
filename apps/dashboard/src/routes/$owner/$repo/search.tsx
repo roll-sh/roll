@@ -4,6 +4,7 @@ import { commitsHref } from "@/components/repo/paths";
 import { SearchForm } from "@/components/code/search";
 import { SearchResults } from "@/components/repo/search-results";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
+import { INDEXING } from "@/lib/code-call";
 import { repoHead } from "@/lib/code-meta";
 import type { Query } from "@/lib/repo-read";
 
@@ -52,6 +53,8 @@ function SearchPage() {
           Search {query.rev ? "this revision" : "the default branch"}. Press <kbd className="rounded border border-line px-1 font-mono text-[10px]">/</kbd> anywhere in the repo to
           come back here, <kbd className="rounded border border-line px-1 font-mono text-[10px]">t</kbd> to find a file by name.
         </p>
+      ) : "indexing" in found ? (
+        <p className="rounded-xl border border-line bg-panel px-5 py-4 text-[13px] text-muted">{INDEXING}</p>
       ) : "error" in found ? (
         <p className="rounded-xl border border-line bg-panel px-5 py-4 text-[13px] text-danger">{found.error}</p>
       ) : (

@@ -348,6 +348,14 @@ impl Db {
         }
     }
 
+    /// Reads ([`Db::read`]) so far (SQLite; tests).
+    pub fn reads(&self) -> u64 {
+        match &*self.0 {
+            Inner::Sqlite(s) => s.reads.load(std::sync::atomic::Ordering::Relaxed),
+            Inner::Pg(_) => 0,
+        }
+    }
+
     /// As [`Db::execute`], waking listeners only when the statement changed rows.
     pub fn execute_waking(&self, channel: &'static str, sql: &str, params: impl Params) -> Result<usize> {
         self.write(|c| {

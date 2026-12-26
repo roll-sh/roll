@@ -568,10 +568,9 @@ impl Code {
         let paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
         let codeowned = paths.iter().filter(|p| cfg.codeowners.rule_for(p).is_some_and(|x| !x.owners.is_empty())).count();
         let (symbols, _) = changed_symbols(files);
-        let fanout = match self.ai.index.as_ref().and_then(|i| i.repo(&r.id).ok()) {
-            Some(idx) => symbols.iter().filter_map(|s| idx.reference_count(s).ok()).max().unwrap_or(0),
-            None => 0,
-        };
+        // Not from a first build that's still going: it can't look names up yet.
+        let fanout = self.with_index(&r.id, move |idx| Ok(idx.head()?.map_or(0, |_| symbols.iter().filter_map(|s| idx.reference_count(s).ok()).max().unwrap_or(0))));
+        let fanout = fanout.await.unwrap_or(0);
         let (reverts, ejections) = self.db.author_history(&r.id, &c.author, crate::db::now() - 30 * 86_400).unwrap_or((0, 0));
         let labels = c.work_item.as_deref().and_then(|w| self.db.work(w).ok().flatten()).map(|w| w.labels).unwrap_or_default();
         let input = RiskInput {
@@ -605,61 +604,63 @@ impl Code {
         match self.index_ready(r, std::time::Duration::from_millis(self.config.review_index_wait_ms)).await {
             Ok(true) => {}
             Ok(false) => return None,
-            Err(e) => tracing::warn!(repo = %r.full_name(), error = %e, "indexing for a deep review"),
+            Err(e) => {
+                tracing::warn!(repo = %r.full_name(), error = %e, "indexing for a deep review");
+                return None;
+            }
         }
         Some(self.deep_blocks(r, files, speed).await)
     }
 
     /// Definitions, callers, related tests and similar code for a deep review.
     async fn deep_blocks(&self, r: &RepoRow, files: &[FileInput], speed: Speed) -> Vec<ContextBlock> {
-        let Some(idx) = self.ai.index.as_ref().and_then(|i| i.repo(&r.id).ok()) else { return Vec::new() };
         let Ok(Some(head)) = self.head(r) else { return Vec::new() };
         let wide = speed == Speed::Thorough;
         let per = if wide { 8 } else { 4 };
         let changed: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
         let (symbols, biggest) = changed_symbols(files);
+        let found = self.with_index(&r.id, move |idx| {
+            let callers = idx.callers_of(&symbols, &changed, per).unwrap_or_default();
+            let mut defs = Vec::new();
+            for name in symbols.iter().take(10) {
+                let mut others = idx.definitions(name, 3).unwrap_or_default();
+                others.retain(|d| !changed.contains(&d.path));
+                defs.push((name.clone(), others));
+            }
+            let tests = idx.related_tests(&changed, &symbols, per).unwrap_or_default();
+            let similar = biggest.and_then(|s| idx.similar(&s, &changed, 3).ok()).unwrap_or_default();
+            Ok((callers, defs, tests, similar))
+        });
+        let Ok((callers, defs, tests, similar)) = found.await else { return Vec::new() };
         let mut blocks = Vec::new();
-        if let Ok(callers) = idx.callers_of(&symbols, &changed, per) {
-            for (name, hits) in callers.into_iter().take(if wide { 20 } else { 10 }) {
-                let mut text = String::new();
-                for h in hits {
-                    if let Some(snip) = self.snippet(r, &head, &h.path, &h.lines, 3).await {
-                        text.push_str(&format!("{}:\n```\n{}```\n", h.path, snip));
-                    }
-                }
-                if !text.is_empty() {
-                    blocks.push(ContextBlock { title: format!("Uses of `{name}` outside this change"), text });
+        for (name, hits) in callers.into_iter().take(if wide { 20 } else { 10 }) {
+            let mut text = String::new();
+            for h in hits {
+                if let Some(snip) = self.snippet(r, &head, &h.path, &h.lines, 3).await {
+                    text.push_str(&format!("{}:\n```\n{}```\n", h.path, snip));
                 }
             }
-        }
-        for name in symbols.iter().take(10) {
-            if let Ok(defs) = idx.definitions(name, 3) {
-                let others: Vec<_> = defs.into_iter().filter(|d| !changed.contains(&d.path)).collect();
-                if !others.is_empty() {
-                    let mut text = String::new();
-                    for d in others {
-                        if let Some(snip) = self.snippet(r, &head, &d.path, &[d.line], 6).await {
-                            text.push_str(&format!("{} ({}):\n```\n{}```\n", d.path, d.kind, snip));
-                        }
-                    }
-                    blocks.push(ContextBlock { title: format!("Other definitions of `{name}`"), text });
-                }
+            if !text.is_empty() {
+                blocks.push(ContextBlock { title: format!("Uses of `{name}` outside this change"), text });
             }
         }
-        if let Ok(tests) = idx.related_tests(&changed, &symbols, per)
-            && !tests.is_empty()
-        {
+        for (name, others) in defs.into_iter().filter(|(_, others)| !others.is_empty()) {
+            let mut text = String::new();
+            for d in others {
+                if let Some(snip) = self.snippet(r, &head, &d.path, &[d.line], 6).await {
+                    text.push_str(&format!("{} ({}):\n```\n{}```\n", d.path, d.kind, snip));
+                }
+            }
+            blocks.push(ContextBlock { title: format!("Other definitions of `{name}`"), text });
+        }
+        if !tests.is_empty() {
             let text: String = tests.iter().map(|t| format!("- {t}\n")).collect();
             blocks.push(ContextBlock { title: "Tests related to the changed code".into(), text });
         }
-        if let Some(snippet) = biggest
-            && let Ok(sim) = idx.similar(&snippet, &changed, 3)
-        {
-            let sim: Vec<_> = sim.into_iter().filter(|(_, s)| *s >= 0.15).collect();
-            if !sim.is_empty() {
-                let text = sim.iter().map(|(p, s)| format!("- {p} (similarity {:.0}%)\n", s * 100.0)).collect::<String>();
-                blocks.push(ContextBlock { title: "Similar code elsewhere (duplicated logic may need the same change)".into(), text });
-            }
+        let similar: Vec<_> = similar.into_iter().filter(|(_, s)| *s >= 0.15).collect();
+        if !similar.is_empty() {
+            let text = similar.iter().map(|(p, s)| format!("- {p} (similarity {:.0}%)\n", s * 100.0)).collect::<String>();
+            blocks.push(ContextBlock { title: "Similar code elsewhere (duplicated logic may need the same change)".into(), text });
         }
         blocks
     }

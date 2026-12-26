@@ -23,7 +23,7 @@ pub use extract::{FileFacts, SymbolDef, is_test_path, language};
 use anyhow::Result;
 use async_trait::async_trait;
 use parking_lot::Mutex;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -49,15 +49,20 @@ CREATE TABLE IF NOT EXISTS files (
     tris BLOB NOT NULL
 );
 CREATE TABLE IF NOT EXISTS symbols (name TEXT NOT NULL, file INTEGER NOT NULL, line INTEGER NOT NULL, kind TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS symbols_name ON symbols (name);
 CREATE INDEX IF NOT EXISTS symbols_file ON symbols (file);
 CREATE TABLE IF NOT EXISTS refs (name TEXT NOT NULL, file INTEGER NOT NULL, count INTEGER NOT NULL, lines TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS refs_name ON refs (name);
--- A name's most-used files first, read from the index alone: a common name's lookup stops at its limit.
-CREATE INDEX IF NOT EXISTS refs_name_count ON refs (name, count DESC, file);
 CREATE INDEX IF NOT EXISTS refs_file ON refs (file);
 CREATE TABLE IF NOT EXISTS tri (t INTEGER NOT NULL, file INTEGER NOT NULL, PRIMARY KEY (t, file)) WITHOUT ROWID;
 "#;
+
+/// The indexes by name. A first build makes them at its end, from everything at once: kept up on
+/// the way, each batch would write pages all over them.
+const BY_NAME: [&str; 3] = [
+    "CREATE INDEX IF NOT EXISTS symbols_name ON symbols (name)",
+    "CREATE INDEX IF NOT EXISTS refs_name ON refs (name)",
+    // A name's most-used files first, read from the index alone: a common name's lookup stops at its limit.
+    "CREATE INDEX IF NOT EXISTS refs_name_count ON refs (name, count DESC, file)",
+];
 
 /// Reads files at the index's head (for search to confirm candidates).
 #[async_trait]
@@ -171,8 +176,12 @@ impl Index {
     }
 }
 
+/// Its calls read a file and can take a while: from async code, make them on a blocking thread.
 pub struct RepoIndex {
+    /// Writes ([`RepoIndex::apply`], [`RepoIndex::clear`]).
     conn: Mutex<Connection>,
+    /// Reads: the last committed state, without waiting for a write under way (WAL).
+    read: Mutex<Connection>,
 }
 
 fn trigram(a: u8, b: u8, c: u8) -> u32 {
@@ -215,56 +224,55 @@ impl RepoIndex {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
-        Ok(RepoIndex { conn: Mutex::new(conn) })
+        for index in BY_NAME {
+            conn.execute_batch(index)?;
+        }
+        let read = Connection::open(path)?;
+        read.busy_timeout(std::time::Duration::from_secs(5))?;
+        read.pragma_update(None, "query_only", true)?;
+        Ok(RepoIndex { conn: Mutex::new(conn), read: Mutex::new(read) })
     }
 
     /// The head the index is at (`None`: never built).
     pub fn head(&self) -> Result<Option<String>> {
-        Ok(self.conn.lock().query_row("SELECT value FROM meta WHERE key = 'head'", [], |r| r.get(0)).optional()?)
+        Self::head_in(&self.read.lock())
     }
 
-    /// Drop everything (before a rebuild).
+    fn head_in(c: &Connection) -> Result<Option<String>> {
+        Ok(c.query_row("SELECT value FROM meta WHERE key = 'head'", [], |r| r.get(0)).optional()?)
+    }
+
+    /// Drop everything, for a first build: its files ([`RepoIndex::add`]), their trigrams
+    /// ([`RepoIndex::post`]), the indexes by name ([`RepoIndex::by_name`]), then its head
+    /// ([`RepoIndex::apply`]).
     pub fn clear(&self) -> Result<()> {
-        self.conn.lock().execute_batch("DELETE FROM files; DELETE FROM symbols; DELETE FROM refs; DELETE FROM tri; DELETE FROM meta;")?;
+        self.conn.lock().execute_batch(
+            "DROP INDEX IF EXISTS symbols_name; DROP INDEX IF EXISTS refs_name; DROP INDEX IF EXISTS refs_name_count;
+             DELETE FROM files; DELETE FROM symbols; DELETE FROM refs; DELETE FROM tri; DELETE FROM meta;",
+        )?;
         Ok(())
     }
 
+    /// Makes one of the indexes by name (`false`: there's no `nth`).
+    pub fn by_name(&self, nth: usize) -> Result<bool> {
+        let Some(index) = BY_NAME.get(nth) else { return Ok(false) };
+        self.conn.lock().execute_batch(index)?;
+        Ok(true)
+    }
+
     /// Apply changed files and move the index to `head`. `head: None` keeps it where it is
-    /// (a rebuild in batches sets the head with its last batch).
+    /// (an update in batches sets the head with its last batch).
     pub fn apply(&self, head: Option<&str>, updates: &[Update]) -> Result<()> {
         let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
+        // Begun as a write: one that begins with a read can't wait for another writer.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut postings = Vec::new();
         for u in updates {
             remove_file(&tx, &u.path)?;
-            let Some(data) = &u.content else { continue };
-            if !indexable(&u.path, data) {
-                continue;
-            }
-            let text = String::from_utf8_lossy(data);
-            let facts = extract::extract(&u.path, &text);
-            let tris = trigrams(data, MAX_TRIGRAMS_PER_FILE);
-            let blob: Vec<u8> = tris.iter().flat_map(|t| t.to_le_bytes()).collect();
-            tx.execute(
-                "INSERT INTO files (path, lang, size, test, tri_count, tris) VALUES (?, ?, ?, ?, ?, ?)",
-                params![u.path, facts.lang, data.len() as i64, is_test_path(&u.path) as i64, tris.len() as i64, blob],
-            )?;
-            let id = tx.last_insert_rowid();
-            {
-                let mut st = tx.prepare_cached("INSERT OR IGNORE INTO tri (t, file) VALUES (?, ?)")?;
-                for t in &tris {
-                    st.execute(params![*t as i64, id])?;
-                }
-                let mut st = tx.prepare_cached("INSERT INTO symbols (name, file, line, kind) VALUES (?, ?, ?, ?)")?;
-                for s in &facts.symbols {
-                    st.execute(params![s.name, id, s.line as i64, s.kind])?;
-                }
-                let mut st = tx.prepare_cached("INSERT INTO refs (name, file, count, lines) VALUES (?, ?, ?, ?)")?;
-                for (name, (count, lines)) in &facts.refs {
-                    let l: Vec<String> = lines.iter().map(|x| x.to_string()).collect();
-                    st.execute(params![name, id, *count as i64, l.join(",")])?;
-                }
-            }
+            insert_file(&tx, u, &mut postings)?;
         }
+        postings.sort_unstable();
+        insert_postings(&tx, &postings)?;
         if let Some(h) = head {
             tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('head', ?)", [h])?;
         }
@@ -272,24 +280,47 @@ impl RepoIndex {
         Ok(())
     }
 
+    /// Some of a first build's files (none of them indexed yet), without their trigrams: those are
+    /// added to `postings`, for [`RepoIndex::post`]. A trigram's files are together in the index, so writing
+    /// every file's as it comes would write most of the index again with each batch.
+    pub fn add(&self, files: &[Update], postings: &mut Vec<Posting>) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        for u in files {
+            insert_file(&tx, u, postings)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Some of [`RepoIndex::add`]'s postings, sorted.
+    pub fn post(&self, postings: &[Posting]) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        insert_postings(&tx, postings)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn stats(&self) -> Result<Stats> {
-        let c = self.conn.lock();
+        let c = self.read.lock();
         let n = |t: &str| c.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get::<_, i64>(0)).map(|x| x as u64);
         Ok(Stats { files: n("files")?, symbols: n("symbols")?, refs: n("refs")?, trigrams: n("tri")? })
     }
 
     pub fn paths(&self) -> Result<Vec<String>> {
-        let c = self.conn.lock();
+        let c = self.read.lock();
         let mut st = c.prepare("SELECT path FROM files ORDER BY path")?;
         let rows = st.query_map([], |r| r.get(0))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// The head, a name's definitions and the files using it, read under one hold of the index (an
+    /// The head, a name's definitions and the files using it, read in one transaction (an
     /// update can't land between them).
     pub fn lookup(&self, name: &str, defs: usize, refs: usize) -> Result<(Option<String>, Vec<Symbol>, Vec<RefHit>)> {
-        let c = self.conn.lock();
-        let head = c.query_row("SELECT value FROM meta WHERE key = 'head'", [], |r| r.get(0)).optional()?;
+        let mut read = self.read.lock();
+        let c = read.transaction()?;
+        let head = Self::head_in(&c)?;
         let mut st = c.prepare("SELECT s.name, f.path, s.line, s.kind FROM symbols s JOIN files f ON f.id = s.file WHERE s.name = ? ORDER BY f.path, s.line LIMIT ?")?;
         let found = st.query_map(params![name, defs as i64], |r| Ok(Symbol { name: r.get(0)?, path: r.get(1)?, line: r.get::<_, i64>(2)? as u64, kind: r.get(3)? }))?.collect::<Result<Vec<_>, _>>()?;
         let mut st = c.prepare("SELECT f.path, r.count, r.lines FROM refs r JOIN files f ON f.id = r.file WHERE r.name = ? ORDER BY r.count DESC, r.file LIMIT ?")?;
@@ -304,7 +335,7 @@ impl RepoIndex {
     }
 
     pub fn definitions(&self, name: &str, limit: usize) -> Result<Vec<Symbol>> {
-        let c = self.conn.lock();
+        let c = self.read.lock();
         let mut st = c.prepare("SELECT s.name, f.path, s.line, s.kind FROM symbols s JOIN files f ON f.id = s.file WHERE s.name = ? ORDER BY f.path, s.line LIMIT ?")?;
         let rows = st.query_map(params![name, limit as i64], |r| Ok(Symbol { name: r.get(0)?, path: r.get(1)?, line: r.get::<_, i64>(2)? as u64, kind: r.get(3)? }))?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -312,7 +343,7 @@ impl RepoIndex {
 
     /// Files that use `name`, most uses first.
     pub fn references(&self, name: &str, limit: usize) -> Result<Vec<RefHit>> {
-        let c = self.conn.lock();
+        let c = self.read.lock();
         // Ordered as `refs_name_count` is, so the limit stops the read; ties then by path.
         let mut st = c.prepare("SELECT f.path, r.count, r.lines FROM refs r JOIN files f ON f.id = r.file WHERE r.name = ? ORDER BY r.count DESC, r.file LIMIT ?")?;
         let rows = st.query_map(params![name, limit as i64], |r| {
@@ -326,7 +357,7 @@ impl RepoIndex {
 
     /// How many files use `name` (fan-out, for `auto`).
     pub fn reference_count(&self, name: &str) -> Result<u64> {
-        Ok(self.conn.lock().query_row("SELECT COUNT(*) FROM refs WHERE name = ?", [name], |r| r.get::<_, i64>(0))? as u64)
+        Ok(self.read.lock().query_row("SELECT COUNT(*) FROM refs WHERE name = ?", [name], |r| r.get::<_, i64>(0))? as u64)
     }
 
     /// For each name, the files using it outside `exclude` (the changed files themselves).
@@ -345,7 +376,7 @@ impl RepoIndex {
     /// (`foo.rs` → `foo_test.rs`, `test_foo.py`, `foo.test.ts`, `tests/foo.rs`, …).
     pub fn related_tests(&self, paths: &[String], symbols: &[String], limit: usize) -> Result<Vec<String>> {
         let stems: BTreeSet<String> = paths.iter().filter_map(|p| stem(p)).filter(|s| s.len() >= 3).collect();
-        let c = self.conn.lock();
+        let c = self.read.lock();
         let mut found: BTreeMap<String, u64> = BTreeMap::new();
         {
             let mut st = c.prepare("SELECT f.path, r.count FROM refs r JOIN files f ON f.id = r.file WHERE r.name = ? AND f.test = 1 LIMIT 50")?;
@@ -379,7 +410,7 @@ impl RepoIndex {
             return Ok(Vec::new());
         }
         let list: Vec<String> = tris.iter().map(|t| t.to_string()).collect();
-        let c = self.conn.lock();
+        let c = self.read.lock();
         let sql = format!(
             "SELECT f.path, f.tri_count, COUNT(*) AS hits FROM tri JOIN files f ON f.id = tri.file WHERE tri.t IN ({}) GROUP BY tri.file ORDER BY hits DESC LIMIT 100",
             list.join(",")
@@ -403,12 +434,15 @@ impl RepoIndex {
     /// Files that may contain the query: those with all of its literal's trigrams, or every
     /// file (up to [`MAX_SCAN`]) when it has no usable literal. `(paths, truncated)`.
     pub fn candidates(&self, q: &Query) -> Result<(Vec<String>, bool)> {
+        Self::candidates_in(&self.read.lock(), q)
+    }
+
+    fn candidates_in(c: &Connection, q: &Query) -> Result<(Vec<String>, bool)> {
         let literals = if q.regex { regex_literals(&q.text) } else { vec![q.text.clone()] };
         let mut tris: BTreeSet<u32> = BTreeSet::new();
         for l in literals.iter().filter(|l| l.len() >= 3) {
             tris.extend(trigrams(l.as_bytes(), 10_000));
         }
-        let c = self.conn.lock();
         if tris.is_empty() {
             let mut st = c.prepare("SELECT path FROM files ORDER BY path LIMIT ?")?;
             let rows: Vec<String> = st.query_map([MAX_SCAN as i64 + 1], |r| r.get(0))?.collect::<Result<_, _>>()?;
@@ -430,8 +464,14 @@ impl RepoIndex {
     pub async fn search(&self, q: &Query, source: &dyn Source, path_ok: &(dyn Fn(&str) -> bool + Send + Sync)) -> Result<SearchResult> {
         anyhow::ensure!(!q.text.is_empty(), "empty query");
         let matcher = Matcher::new(q)?;
-        let (paths, truncated) = self.candidates(q)?;
-        let mut out = SearchResult { head: self.head()?, ..Default::default() };
+        // Both from one state of the index: an update can land between two reads.
+        let (paths, truncated, head) = {
+            let mut read = self.read.lock();
+            let c = read.transaction()?;
+            let (paths, truncated) = Self::candidates_in(&c, q)?;
+            (paths, truncated, Self::head_in(&c)?)
+        };
+        let mut out = SearchResult { head, ..Default::default() };
         let paths: Vec<String> = paths.into_iter().filter(|p| path_ok(p)).collect();
         if !matcher.scan(&paths, source, q.limit, &mut out).await {
             out.truncated |= truncated;
@@ -490,6 +530,45 @@ impl Matcher {
         }
         false
     }
+}
+
+/// A trigram and a file that holds it, in the order the index keeps them.
+pub type Posting = (u32, i64);
+
+/// A file's row, symbols and references; its trigrams go to `postings`.
+fn insert_file(tx: &rusqlite::Transaction, u: &Update, postings: &mut Vec<Posting>) -> Result<()> {
+    let Some(data) = &u.content else { return Ok(()) };
+    if !indexable(&u.path, data) {
+        return Ok(());
+    }
+    let text = String::from_utf8_lossy(data);
+    let facts = extract::extract(&u.path, &text);
+    let tris = trigrams(data, MAX_TRIGRAMS_PER_FILE);
+    let blob: Vec<u8> = tris.iter().flat_map(|t| t.to_le_bytes()).collect();
+    tx.execute(
+        "INSERT INTO files (path, lang, size, test, tri_count, tris) VALUES (?, ?, ?, ?, ?, ?)",
+        params![u.path, facts.lang, data.len() as i64, is_test_path(&u.path) as i64, tris.len() as i64, blob],
+    )?;
+    let id = tx.last_insert_rowid();
+    postings.extend(tris.iter().map(|t| (*t, id)));
+    let mut st = tx.prepare_cached("INSERT INTO symbols (name, file, line, kind) VALUES (?, ?, ?, ?)")?;
+    for s in &facts.symbols {
+        st.execute(params![s.name, id, s.line as i64, s.kind])?;
+    }
+    let mut st = tx.prepare_cached("INSERT INTO refs (name, file, count, lines) VALUES (?, ?, ?, ?)")?;
+    for (name, (count, lines)) in &facts.refs {
+        let l: Vec<String> = lines.iter().map(|x| x.to_string()).collect();
+        st.execute(params![name, id, *count as i64, l.join(",")])?;
+    }
+    Ok(())
+}
+
+fn insert_postings(tx: &rusqlite::Transaction, postings: &[Posting]) -> Result<()> {
+    let mut st = tx.prepare_cached("INSERT OR IGNORE INTO tri (t, file) VALUES (?, ?)")?;
+    for (t, id) in postings {
+        st.execute(params![*t as i64, id])?;
+    }
+    Ok(())
 }
 
 fn remove_file(tx: &rusqlite::Transaction, path: &str) -> Result<()> {

@@ -1,5 +1,6 @@
 //! Owners, repos, writes and landing, changes and work items.
 
+use crate::change_reads::{Listed, Reads};
 use crate::db::{NewChange, NewWork, now};
 use crate::model::*;
 use crate::{Caller, Code, Error, Result, cs_id, hash_token, names, new_id, new_token, webhooks};
@@ -856,28 +857,38 @@ impl Code {
 
     /// A change as the API shows it: its repo's name, its place in the queue and what blocks
     /// it (from the repo's settings as last read).
-    pub fn change_view(&self, mut c: Change) -> Result<Change> {
+    pub fn change_view(&self, c: Change) -> Result<Change> {
         let Some(r) = self.db.repo_by_id(&c.repo_id)? else { return Ok(c) };
+        self.change_seen(&r, c, &Reads::Each)
+    }
+
+    /// [`change_view`](Self::change_view) of a list of `r`'s changes, with what their reviews need
+    /// read first ([`prepare_review`](Self::prepare_review)).
+    pub(crate) async fn changes_view(&self, r: &RepoRow, list: Vec<Change>) -> Result<Vec<Change>> {
+        let Some(r) = self.db.repo_by_id(&r.id)? else { return Ok(list) };
+        let reads = Reads::Listed(Box::new(Listed::read(self, &r, &list)?));
+        self.prepare_reviews(&r, &list, &reads).await;
+        list.into_iter().map(|c| self.change_seen(&r, c, &reads)).collect()
+    }
+
+    fn change_seen(&self, r: &RepoRow, mut c: Change, reads: &Reads) -> Result<Change> {
         c.repo = r.full_name();
-        c.queue = match self.db.entry_for_change(&c.id)? {
-            Some(e) => Some(self.queue_info(&e)?),
-            None => None,
-        };
+        c.queue = reads.queue(self, &c)?;
         let settings = self.settings_cached(&r.id);
         // One reading of the credentials' validity answers for both, so a check that answers
         // in between never shows in one and not the other.
-        let validity = self.unstored_validity(&r, &c);
-        c.blockers = self.blockers_seen(&r, &c, &settings, &validity);
-        c.notices = self.env_notices(&r, &c);
-        c.notices.extend(self.unstored_findings(&r, &c, &settings, false, &validity));
-        c.notices.extend(crate::hosts::reviews::notices(self, &c));
-        c.review = self.review_summary(&r, &c);
+        let validity = self.unstored_validity(r, &c, reads);
+        c.blockers = self.blockers_seen(r, &c, &settings, &validity, reads);
+        c.notices = self.env_notices(r, &c, reads);
+        c.notices.extend(self.unstored_findings(r, &c, &settings, false, &validity, reads));
+        c.notices.extend(crate::hosts::reviews::notices(self, &c, reads));
+        c.review = self.review_summary(r, &c, reads);
         c.assignee = match &c.assignee_id {
-            Some(id) => crate::bots::ways::work_person(self.db.sql(), id, Some(&r.owner_id))?,
+            Some(id) => reads.assignee(self, r, id)?,
             None => None,
         };
         // How it lands: its own choice while the repo allows it, else the repo's default.
-        c.land_method = Some(Self::land_method_of(&r, &c));
+        c.land_method = Some(Self::land_method_of(r, &c));
         Ok(c)
     }
 

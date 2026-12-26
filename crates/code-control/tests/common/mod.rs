@@ -72,6 +72,8 @@ pub fn open_in(home: &Path, f: impl FnOnce(&mut Config)) -> Arc<Code> {
     config.web_url = "https://roll.sh".into();
     config.api_url = "https://api.roll.sh".into();
     config.review.secret_key = Some(HARNESS_SECRET_KEY.into());
+    // A test that searches right after landing waits for the index, however busy the machine is.
+    config.search_index_wait_ms = 10_000;
     f(&mut config);
     Code::open(config, objects).unwrap()
 }

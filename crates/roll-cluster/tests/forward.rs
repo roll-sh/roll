@@ -10,7 +10,7 @@ use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
-use roll_cluster::{Cluster, ClusterConfig, Forwarded, Guard, MAX_HOPS, Node, accept_forwarded, hops, unavailable};
+use roll_cluster::{Cluster, ClusterConfig, Forwarded, Guard, Indexing, MAX_HOPS, Node, accept_forwarded, hops, unavailable};
 use common::*;
 use futures::StreamExt;
 use roll_crypto::hmac::{Hmac, Mac};
@@ -121,6 +121,12 @@ async fn handle(s: AppState, req: Request, guard: Guard) -> Response {
             panic!("dropping the connection on purpose");
         }
         "second time".into_response()
+    } else if path.ends_with("/indexing") {
+        let mut r = StatusCode::SERVICE_UNAVAILABLE.into_response();
+        r.extensions_mut().insert(Indexing);
+        r
+    } else if path.ends_with("/like-indexing") {
+        (StatusCode::SERVICE_UNAVAILABLE, [("x-roll-code-indexing", "1")]).into_response()
     } else if path.ends_with("/flaky") {
         // Read the body first, so a client still sending it sees the answer, not a broken pipe.
         let body = req.into_body().collect().await.unwrap().to_bytes();
@@ -385,6 +391,19 @@ async fn retries_once_after_the_owner_answers_unavailable() {
     let resp = a.cluster.forward(&gone, req, 0).await;
     assert_eq!(resp.status(), 503);
     assert!(resp.headers().contains_key("x-roll-code-unavailable"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_owners_indexing_answer_is_marked_here_too() {
+    let (_env, a, b) = pair("fwd_indexing").await;
+    let key = key_for(&["a", "b"], "b", "repo");
+    // Only what the owner's own code marked: an answer with the header itself isn't.
+    for (what, marked) in [("indexing", true), ("like-indexing", false)] {
+        let req = Request::builder().uri(format!("/r/{key}/{what}")).body(Body::empty()).unwrap();
+        let resp = a.cluster.forward(&b.cluster.node(), req, 0).await;
+        assert_eq!((resp.status().as_u16(), resp.extensions().get::<Indexing>().is_some()), (503, marked), "{what}");
+        assert!(!resp.headers().contains_key("x-roll-code-indexing"), "{what}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
