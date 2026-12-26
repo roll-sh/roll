@@ -59,7 +59,9 @@ class Plan:
         s.p = [r.choice([*TYPES]) for _ in range(r.choice([1, 1, 1, 2]))]
         s.c = [r.choice(OTHER[t]) if t in OTHER and r.random() < .35 else t for t in s.p]
         ks = ", ".join(f"k{j}" for j in range(len(s.p)))
-        part = lambda c: r.choice(["", "", "", "", f" PARTITION BY HASH ({c})", f" PARTITION BY RANGE ({c})"])
+        # (An enum's hash is its label's oid, another one on each server; bit and money have none.)
+        hashed = s.p[0] not in ("en", "bit(3)", "money")
+        part = lambda c: r.choice(["", "", "", "", f" PARTITION BY HASH ({c})" if hashed else "", f" PARTITION BY RANGE ({c})"])
         o = list(SETUP)
         for t, ty, key in (("pa", s.p, f", {r.choice(['PRIMARY KEY', 'UNIQUE'])} ({ks})"), ("ch", s.c, "")):
             by = part("k0")
