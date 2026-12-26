@@ -68,8 +68,11 @@ where
 {
     let run = |req: Request, guard: roll_cluster::Guard| async move {
         let r = local(req).await;
+        // The next owner may have opened the database before what ran here was stored, and not know
+        // of it. What was told a client must be there for the next one (tenant-log, `Tenant`).
+        let ours = cluster.owns(key);
         drop(guard);
-        r
+        if ours { r } else { crate::Error::Internal(anyhow::anyhow!("the database moved to another node while this ran: it may have been done or not")).into_response() }
     };
     cluster.dispatch(key, req, run).await
 }
