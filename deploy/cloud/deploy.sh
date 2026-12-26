@@ -1609,6 +1609,23 @@ latency_by_product() {
       | select($over | length > 0) | "  \(.Label): \($over | map("\(.t[11:16]) \(.v | floor) ms") | join(", "))"'
 }
 
+# The requests since epoch $1 that took over LATENCY_P99_MS to their response head, from the nodes'
+# access lines (route patterns, never a path): each route with its count, middle and worst time,
+# statuses and slowest minutes, the most time spent first. A product's p99 doesn't say which of
+# its routes was slow (ad23887d6's undo, 2026-12-25).
+slow_routes() {
+  local lines
+  lines=$(aws logs filter-log-events --log-group-name "$NODE_LOGS" --log-stream-name-prefix node/rolld/ --start-time "$(( $1 * 1000 ))" \
+    --filter-pattern "{ (\$.target = \"access\") && (\$.Latency > ${LATENCY_P99_MS:-2000}) }" --max-items 20000 --output json 2>/dev/null) ||
+    { echo "  (can't read $NODE_LOGS)"; return 0; }
+  jq -r '[.events[].message | fromjson? | select(.route and .Latency)] | group_by([.product, .method, .route])
+    | map({p: .[0].product, r: "\(.[0].method) \(.[0].route)", n: length, all: (map(.Latency) | add), ms: (map(.Latency | floor) | sort),
+        st: (group_by(.status) | map("\(.[0].status) x\(length)") | join(" ")),
+        at: (sort_by(-.Latency) | .[0:5] | map("\(.timestamp[11:16]) \(.Latency | floor)") | join(", "))})
+    | sort_by(-.all) | .[0:60][]
+    | "  \(.p): \(.r): \(.n) slow, middle \(.ms[(.ms | length) / 2 | floor]) ms, worst \(.ms[-1]) ms (\(.st)), slowest at \(.at)"' <<<"$lines"
+}
+
 # Every series a CloudWatch SEARCH $1 finds, summed (or $2: Average, Maximum…) over 5 minutes
 # since epoch $3: one line per series and hour, oldest first, a value per 5 minutes.
 series() {
@@ -1714,6 +1731,8 @@ explain() {
   errors_by_product "$since"
   log "p99 latency by product (minutes over ${LATENCY_P99_MS:-2000} ms):"
   latency_by_product "$since"
+  log "slow requests by route (over ${LATENCY_P99_MS:-2000} ms to the response head):"
+  slow_routes "$since"
   log "resets and load balancer hosts (per 5 minutes):"
   resets "$since"
   log "service events:"

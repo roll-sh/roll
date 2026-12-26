@@ -299,6 +299,23 @@ grep -q 'in ALARM after the swap' alarm.log
   breaches() { return 1; }
   if own_alarms "$STACK-latency" 0; then exit 1; fi
 )
+# `diagnose` names the slow routes, the most time spent first; a log it can't read fails nothing.
+(
+  NODE_LOGS=fixture
+  aws() {
+    [[ $* == *'$.Latency > 2000'* ]]
+    jq -nc '{events: [
+      {route: "/v1/code/a", Latency: 2100.5, status: 200}, {route: "/v1/code/b", Latency: 30000.1, status: 504},
+      {route: "/v1/code/a", Latency: 4000, status: 200}, "a plain line"
+    ] | map({message: (if type == "string" then . else . + {timestamp: "2026-12-25T23:53:58.1Z", target: "access", method: "GET", product: "code"} | tojson end)})}'
+  }
+  slow_routes 0 >slow
+  [[ $(wc -l <slow) -eq 2 ]]
+  sed -n 1p slow | grep -qF 'code: GET /v1/code/b: 1 slow, middle 30000 ms, worst 30000 ms (504 x1), slowest at 23:53 30000'
+  sed -n 2p slow | grep -qF 'code: GET /v1/code/a: 2 slow, middle 4000 ms, worst 4000 ms (200 x2), slowest at 23:53 4000, 23:53 2100'
+  aws() { return 1; }
+  slow_routes 0 | grep -qF "can't read"
+)
 # Even a replacement between polls can't hide a failed task. A drained
 # instance can be replaced while the watch continues through a shortfall.
 (
