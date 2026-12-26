@@ -271,6 +271,7 @@ fn idle_keys_are_released_and_reacquired_on_demand() {
     assert!(no_guard && a.guard(&keys[1]).is_some(), "no guard while it looked; kept, and usable again");
     // The guard just granted and dropped counts as use.
     assert!(!a.release_if_idle(&keys[1], idle, || true));
+    let (epoch, tenure) = (a.epoch(&keys[2]).unwrap(), a.tenure(&keys[2]).unwrap());
     assert!(a.release_if_idle(&keys[2], idle, || true));
     assert!(eventually(Duration::from_secs(5), || rec(&a, &keys[2]).is_none() && !a.owns(&keys[2])), "given up");
     assert!(rec(&a, &keys[0]).is_some() && rec(&a, &keys[1]).is_some());
@@ -279,6 +280,9 @@ fn idle_keys_are_released_and_reacquired_on_demand() {
     let before = rec(&a, &keys[0]).unwrap().epoch;
     assert!(matches!(a.route(&keys[2]).unwrap(), Route::Local(_)));
     assert!(a.owns(&keys[2]) && rec(&a, &keys[2]).is_some());
+    // Anybody may have had it in between, and only the tenure tells: the epoch began again.
+    assert!(a.epoch(&keys[2]) == Some(epoch) && a.tenure(&keys[2]).unwrap() != tenure);
+    assert_eq!(a.guard(&keys[2]).unwrap().tenure(), a.tenure(&keys[2]).unwrap());
     assert_eq!(rec(&a, &keys[0]).unwrap().epoch, before);
 }
 
