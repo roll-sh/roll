@@ -727,7 +727,7 @@ impl Secrets {
         // A binding that doesn't exist counts nothing: there's nothing to lock.
         let (project, label, names, expires_at, revoked_at, created_by, sealed, max_uses, uses, failures, failures_from, policy, ca_name, live, renew_same_key, client_cert, client_issuer, proxied_only) = row.ok_or_else(wrong)?;
         let now = self.db.now_ms()?;
-        let locked = (failures >= FAILURES_MAX && failures_from > now - LOCK_MS).then(|| (failures_from + LOCK_MS - now + 999) / 1000);
+        let locked = (failures >= FAILURES_MAX && failures_from > now - LOCK_MS).then_some((failures_from + LOCK_MS - now + 999) / 1000);
         if live == 0 {
             return Err(Refusal::new(403, "the CA's project was deleted"));
         }

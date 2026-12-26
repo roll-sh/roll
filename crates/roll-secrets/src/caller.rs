@@ -610,20 +610,6 @@ impl Secrets {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{allowed, ip_allowed};
-
-    #[test]
-    fn allowed_addresses_are_cidrs_and_match_by_containment() {
-        let list = allowed(Some(vec!["203.0.113.7".into(), "10.1.2.3/8".into(), "2001:db8::/32".into()])).unwrap().unwrap();
-        assert_eq!(list, ["203.0.113.7/32", "10.0.0.0/8", "2001:db8::/32"]);
-        assert!(ip_allowed(&list, Some("10.200.0.1")) && ip_allowed(&list, Some("2001:db8::1")) && ip_allowed(&list, Some("203.0.113.7")));
-        assert!(!ip_allowed(&list, Some("203.0.113.8")) && !ip_allowed(&list, None), "no address known: not allowed");
-        assert!(allowed(Some(vec!["not-an-ip".into()])).is_err() && allowed(Some(vec![])).is_err());
-    }
-}
-
 /// Whoever replaces a registration's credential, as [`Secrets::replacer`] allowed them: the only
 /// way to [`replace_registration_credential`].
 pub(crate) struct Replacer(String);
@@ -683,4 +669,18 @@ fn remake(c: &code_sql::Conn<'_>, table: &str, id: &str, by: &Replacer) -> Resul
     let old: String = c.query_row(&format!("SELECT created_by FROM {table} WHERE id = ?"), [id], |r| r.get(0))?;
     c.execute(&format!("UPDATE {table} SET created_by = ? WHERE id = ?"), code_sql::params![by.0, id])?;
     Ok(if old == by.0 { String::new() } else { format!("; its maker moved from {old} to {}", by.0) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{allowed, ip_allowed};
+
+    #[test]
+    fn allowed_addresses_are_cidrs_and_match_by_containment() {
+        let list = allowed(Some(vec!["203.0.113.7".into(), "10.1.2.3/8".into(), "2001:db8::/32".into()])).unwrap().unwrap();
+        assert_eq!(list, ["203.0.113.7/32", "10.0.0.0/8", "2001:db8::/32"]);
+        assert!(ip_allowed(&list, Some("10.200.0.1")) && ip_allowed(&list, Some("2001:db8::1")) && ip_allowed(&list, Some("203.0.113.7")));
+        assert!(!ip_allowed(&list, Some("203.0.113.8")) && !ip_allowed(&list, None), "no address known: not allowed");
+        assert!(allowed(Some(vec!["not-an-ip".into()])).is_err() && allowed(Some(vec![])).is_err());
+    }
 }

@@ -259,21 +259,6 @@ impl Permission {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn wip_prefixes_mark_a_draft() {
-        assert!(wip_title("WIP: x"));
-        assert!(wip_title("wip: x"));
-        assert!(wip_title("[WIP] x"));
-        assert!(!wip_title("WIP"));
-        assert!(!wip_title("Wipe the cache"));
-        assert!(!wip_title("é"));
-    }
-}
-
 /// A pull request review.
 #[derive(Debug, Deserialize)]
 pub(super) struct Review {
@@ -295,4 +280,19 @@ pub(super) struct Review {
     pub updated_at: Option<String>,
     #[serde(default, deserialize_with = "nullable")]
     pub body: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wip_prefixes_mark_a_draft() {
+        assert!(wip_title("WIP: x"));
+        assert!(wip_title("wip: x"));
+        assert!(wip_title("[WIP] x"));
+        assert!(!wip_title("WIP"));
+        assert!(!wip_title("Wipe the cache"));
+        assert!(!wip_title("é"));
+    }
 }

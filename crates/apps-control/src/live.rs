@@ -2642,7 +2642,7 @@ impl EnvLive {
             return None;
         }
         let (used, cap) = s.iter().fold((0.0, 0.0), |(u, c), (_, du, dc)| (u + du, c + dc));
-        (cap > 0.0).then(|| used / cap * 100.0)
+        (cap > 0.0).then_some(used / cap * 100.0)
     }
 
     /// A deleted view's deployment: forgotten, and its instances stopped now, in use or not.
