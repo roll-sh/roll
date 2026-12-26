@@ -491,6 +491,9 @@ impl Binder<'_> {
     /// A stored function.
     fn stored(&mut self, name: &ast::ObjectName, args: Vec<Expr>, written: &[ast::Expr]) -> Bound<Expr> {
         let n = self.name(name)?;
+        if self.naming != Naming::Free {
+            self.settings.reader.rights.routine(true, &n, Privileges::EXECUTE)?;
+        }
         let key = ProgramKind::Function.name(&n.schema, &n.name);
         let routine = match self.settings.functions.get(&key) {
             Some(Some(r)) => r.clone(),
@@ -505,7 +508,7 @@ impl Binder<'_> {
         let list: Vec<String> = written.iter().map(|a| print::expr(a, Style::default())).collect();
         let schema = name.schema.as_ref().map_or(String::new(), |s| format!("{}.", s.name));
         let text = format!("{schema}{}({})", name.name.name, list.join(","));
-        Ok(typing::of(ExprKind::Stored(Arc::new(StoredCall { routine, text }), args), ty, true))
+        Ok(typing::of(ExprKind::Stored(Arc::new(StoredCall { routine, text, by: self.settings.user.map(Into::into) }), args), ty, true))
     }
 
     fn aggregate(&mut self, a: &ast::Aggregate) -> Bound<Expr> {

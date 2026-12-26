@@ -17,7 +17,9 @@ impl Session {
         }
         let ExplainWhat::Statement(s) = &e.what else { return Err(Error::unsupported("EXPLAIN FOR CONNECTION")) };
         let env = self.env();
+        self.explaining = true;
         let plan = self.plan_of(&env, s, params).await;
+        self.explaining = false;
         self.statement_ended(&plan).await?;
         let (plan, kind) = plan?;
         match e.format {

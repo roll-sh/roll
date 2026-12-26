@@ -191,7 +191,7 @@ fn unopened(e: OpenError) -> Error {
 impl tenant_control::Engine for Engine {
     fn create<'a>(&'a self, tenant: &'a str, keep: Duration) -> Fut<'a, Result<()>> {
         Box::pin(async move {
-            let options = Options { store: self.store.clone(), tenant: tenant.to_string(), work: self.work.clone(), sleepers: None, room: None };
+            let options = Options { store: self.store.clone(), tenant: tenant.to_string(), work: self.work.clone(), directory: None, sleepers: None, room: None };
             mysql_engine::Engine::create(&options, SCHEMA, keep).await.map_err(|e| Error::Internal(e.into()))
         })
     }

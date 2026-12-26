@@ -307,7 +307,7 @@ pub enum Number {
 }
 
 impl Number {
-    fn compare(&self, o: &Number) -> Ordering {
+    pub fn compare(&self, o: &Number) -> Ordering {
         match (self, o) {
             (Number::Decimal(a), Number::Decimal(b)) => a.cmp(b),
             _ => self.as_f64().total_cmp(&o.as_f64()),

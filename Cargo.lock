@@ -6206,6 +6206,7 @@ dependencies = [
  "mysql_async",
  "object_store",
  "pg-storage",
+ "roll-crypto",
  "serde",
  "serde_json",
  "stacker",
@@ -6281,6 +6282,7 @@ dependencies = [
  "memchr",
  "miniz_oxide 0.9.1",
  "regex",
+ "regex-syntax",
  "roll-crypto",
 ]
 

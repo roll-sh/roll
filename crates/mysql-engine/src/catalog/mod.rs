@@ -400,6 +400,9 @@ pub mod keys {
     const CHILD: u8 = 5;
     const PROGRAM: u8 = 6;
     const TEMPORARY: u8 = 7;
+    /// What `access` keeps: the settings about accounts, and each account.
+    pub const ACCOUNT_SETTINGS: u8 = 8;
+    pub const ACCOUNT: u8 = 9;
     const ROWS: u8 = 16;
 
     pub fn schema(name: &str) -> Vec<u8> {
