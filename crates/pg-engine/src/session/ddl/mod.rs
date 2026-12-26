@@ -1027,7 +1027,14 @@ impl<'c, 'a> Ddl<'c, 'a> {
         }
         // (A role: whatever refers to one, an owner, an ACL, a policy, a membership. The owner's too who
         // makes it, whom another session may be dropping.)
-        for role in self.cat.roles_since(&before) {
+        let roles = self.cat.roles_since(&before);
+        #[cfg(debug_assertions)]
+        if self.cat.tables.len() + self.cat.acls.len() < 300 {
+            let (was, now) = (before.role_references(), self.cat.role_references());
+            let new = now.difference(&was).find(|d| !roles.contains(&d.4));
+            debug_assert!(new.is_none(), "a reference to a role that roles_since leaves out: {new:?}");
+        }
+        for role in roles {
             add(ROLE_CLASS, role);
         }
         // (Types made with this command's objects, a table's row type, aren't others'.)

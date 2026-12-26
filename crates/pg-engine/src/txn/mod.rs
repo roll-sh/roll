@@ -753,6 +753,7 @@ impl Database {
             table_used: false,
             lock_journal: room.journal,
             shared_holds: Vec::new(),
+            needs_roles: Vec::new(),
             fast_slot: std::sync::OnceLock::new(),
             row_locks: room.rows,
             unique_keys_taken: 0,
@@ -1369,6 +1370,9 @@ pub struct TxnState {
     lock_journal: Vec<HeldLock>,
     /// Those on shared objects that the other databases' lock managers hold for it.
     pub shared_holds: Vec<sharedlocks::SharedHold>,
+    /// Of a prepared transaction found at a start: the roles that what it made refers to. (One prepared by
+    /// a build without locks on them may find one gone.)
+    pub needs_roles: Vec<u32>,
     /// Its backend's fast-path slot for weak relation locks (`locks::FastSlot`), once looked up.
     fast_slot: std::sync::OnceLock<Option<Arc<locks::FastSlot>>>,
     /// Rows locked (or written) here, with the depth that locked them.

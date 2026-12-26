@@ -149,8 +149,8 @@ impl SharedLocks {
                 }
                 // It waits there holding it nowhere else, as in PostgreSQL's one queue: who has a weak lock it
                 // waits for may go on to a strong one, ahead of it, and would find it in its way in the others.
-                // (Not for ever: weak ones that come and go could keep it from having all at one time.)
-                if round < 8 {
+                // (Twice: weak ones that come and go could keep it from having all at one time.)
+                if round < 2 {
                     h.let_go();
                     if std::mem::take(&mut own) {
                         txn.unlock(key, mode);

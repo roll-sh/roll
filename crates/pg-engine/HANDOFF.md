@@ -49431,11 +49431,14 @@ TO r`, DROP ROLE r in another session, COMMIT: both went through, and t belonged
 each kind of owner, ACLs, policies, default privileges, user mappings, settings, large objects, CREATE
 DATABASE ... OWNER, and what a session of r made after r was gone. As 18.6 now: each role a command starts to
 refer to (`Catalog::roles_since`) is locked, AccessShare, and looked up again (42704 "was concurrently
-dropped"); DROP ROLE locks it AccessExclusive and then looks for what depends on it (2BP01).
+dropped"); DROP ROLE locks it AccessExclusive and then looks for what depends on it (2BP01). **Whether the caller may comes
+before the lock** (and again after it): a stranger's DROP ROLE held up an application's every new transaction. Kinds of objects
+with an owner are one list, `owned!` (catalog/shdepend.rs); add a new kind there. One prepared by a build without these
+locks gets them at the start, or 40001 at COMMIT PREPARED if its role is gone.
 Each database has its own lock manager, so a strong lock on a shared object is taken in all of them
 (`txn/sharedlocks.rs`), as PostgreSQL does with its fast path: the weak ones stay local. It is tried in all at once;
 where one is in the way it waits in that database holding it in no other, so who refers to the role can still drop it
-himself, ahead of the waiting one, as in 18.6's one queue (after 8 rounds it keeps what it has). A database opened
+himself, ahead of the waiting one, as in 18.6's one queue (after 2 rounds it keeps what it has). A database opened
 meanwhile gets it before anyone connects; a prepared transaction's are held again after a restart. A
 deadlock through several databases' locks is looked for at deadlock_timeout, over all their tables at once.
 A database that can't be opened may have objects of the role: DROP ROLE fails (55000) and says which.

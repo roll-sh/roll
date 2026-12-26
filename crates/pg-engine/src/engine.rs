@@ -3248,6 +3248,11 @@ impl Cluster for Engine {
         let Some(cat) = txn.changed_catalog().filter(|_| !txn.publish) else {
             return txn.commit_in();
         };
+        // (Dropped before a build that locks them held it off: what it made would be nobody's.)
+        if let Some(r) = txn.needs_roles.iter().find(|r| !txn.db.with_catalog(|c| c.roles.contains_key(r))) {
+            return Err(Error::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update")
+                .detail(format!("Role {r}, which the prepared transaction refers to, was dropped.")));
+        }
         // (Its locks in the other databases go once those have what it changed; not if it goes on,
         // prepared.)
         let holds = std::mem::take(&mut txn.shared_holds);

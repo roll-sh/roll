@@ -440,5 +440,44 @@ mod tests {
             other.comments.push((10, 0, "ours".into()));
             assert!(SharedCatalog::merged(&mine, &other, &mine).is_ok(), "reference {i}, lost before");
         }
+        // What an older build recorded twice is no reason to refuse either; a third one is.
+        let mut twice = base.clone();
+        twice.members.extend([member(10, 10), AuthMember { oid: 90_002, ..member(10, 10) }]);
+        twice.parameters.extend([(90_003, "x".to_string()), (90_004, "x".to_string())]);
+        let mut other = twice.clone();
+        other.comments.push((10, 0, "ours".into()));
+        assert!(SharedCatalog::merged(&twice, &other, &twice).is_ok());
+        other.members.push(AuthMember { oid: 90_005, ..member(10, 10) });
+        assert_eq!(SharedCatalog::merged(&twice, &other, &twice).unwrap_err().code, code::UNIQUE_VIOLATION);
+    }
+
+    /// `alike` sees a change of each of the cluster-wide catalogs, and none in a database's own.
+    #[test]
+    fn any_change_of_a_cluster_wide_catalog_is_one() {
+        let start = Catalog::bootstrap("postgres");
+        let acl = |class| ObjAcl { class, oid: 5, sub: 0, acl: Vec::new() };
+        let role = start.roles.values().next().unwrap().clone();
+        let changes: [&dyn Fn(&mut Catalog); 11] = [
+            &|c| _ = c.roles.insert(80_000, Role { oid: 80_000, name: "r".into(), ..role.clone() }),
+            &|c| c.members.push(AuthMember { oid: 90_000, role: 10, member: 10, grantor: 10, admin: false, inherit: true, set: true }),
+            &|c| c.role_settings.push(RoleSetting { role: 10, database: None, settings: Vec::new() }),
+            &|c| c.parameters.push((90_001, "x".into())),
+            &|c| c.acls.push(acl(1262)),
+            &|c| c.acls.push(acl(1213)),
+            &|c| c.acls.push(acl(6243)),
+            &|c| _ = c.databases.insert(5, DatabaseAttrs { owner: Some(10), ..Default::default() }),
+            &|c| c.set_comment(10, 0, "a role's".into()),
+            &|c| c.set_comment(1663, 0, "a tablespace's".into()),
+            &|c| _ = c.roles.get_mut(&10).map(|r| r.login = !r.login),
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let mut c = start.clone();
+            change(&mut c);
+            assert!(!SharedCatalog::alike(&start, &c), "change {i}");
+        }
+        let mut c = start.clone();
+        c.acls.push(acl(1259));
+        c.set_comment(90_000, 0, "a table's".into());
+        assert!(SharedCatalog::alike(&start, &c));
     }
 }

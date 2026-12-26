@@ -702,56 +702,26 @@ impl Ddl<'_, '_> {
                 .detail("Only roles with the CREATEROLE attribute and the ADMIN option on the target roles may drop roles."));
         }
         let mut dropping = Vec::new();
-        // The roles are locked first (shared objects, AccessExclusiveLock), then looked at
-        // as others left them.
-        let mut locked = false;
-        for r in &s.roles {
-            if let Some(NodeEnum::RoleSpec(rs)) = inner(r)
-                && let Some(role) = self.cat.role_by_name(&rs.rolename)
-                && role.oid >= crate::catalog::FIRST_USER_OID
-            {
-                let oid = role.oid;
-                self.lock_object(1260, oid, crate::txn::locks::LockMode::AccessExclusive)?;
-                locked = true;
-            }
-        }
-        if locked {
-            self.refresh_catalog()?;
-        }
         for r in &s.roles {
             let Some(NodeEnum::RoleSpec(rs)) = inner(r) else {
                 continue;
             };
-            let Some(role) = self.cat.role_by_name(&rs.rolename).cloned() else {
-                if s.missing_ok {
-                    self.notice(format!("role \"{}\" does not exist, skipping", rs.rolename));
-                    continue;
+            // (DropRole: whether they may, then the lock. Who may not drop the role waits for nobody, and
+            // nobody behind them.)
+            let mut found = self.droppable_role(&rs.rolename, s.missing_ok)?;
+            while let Some(role) = &found
+                && role.oid >= crate::catalog::FIRST_USER_OID
+            {
+                let oid = role.oid;
+                self.lock_object(super::ROLE_CLASS, oid, crate::txn::locks::LockMode::AccessExclusive)?;
+                self.refresh_catalog()?;
+                // (As others left it, and what the caller may, once the lock is there.)
+                found = self.droppable_role(&rs.rolename, s.missing_ok)?;
+                if found.as_ref().is_none_or(|now| now.oid == oid) {
+                    break;
                 }
-                return Err(Error::new(
-                    code::UNDEFINED_OBJECT,
-                    format!("role \"{}\" does not exist", rs.rolename),
-                ));
-            };
-            if role.oid == self.me() {
-                return Err(Error::new(
-                    code::OBJECT_IN_USE,
-                    "current user cannot be dropped",
-                ));
             }
-            if role.oid == self.ctx.sess.session_role(&self.cat) {
-                return Err(Error::new(
-                    code::OBJECT_IN_USE,
-                    "session user cannot be dropped",
-                ));
-            }
-            if role.superuser && !self.is_superuser() {
-                return Err(Error::new(code::INSUFFICIENT_PRIVILEGE, "permission denied to drop role")
-                    .detail("Only roles with the SUPERUSER attribute may drop roles with the SUPERUSER attribute."));
-            }
-            if !self.is_admin_of_role(self.me(), role.oid) {
-                return Err(Error::new(code::INSUFFICIENT_PRIVILEGE, "permission denied to drop role")
-                    .detail(format!("Only roles with the CREATEROLE attribute and the ADMIN option on role \"{}\" may drop this role.", role.name)));
-            }
+            let Some(role) = found else { continue };
             // Its memberships go at once (later roles of the list see them gone).
             self.cat
                 .members
@@ -799,6 +769,34 @@ impl Ddl<'_, '_> {
         }
         self.save()?;
         Ok("DROP ROLE".into())
+    }
+
+    /// The role `name`, which the caller may drop (None: there is none, and that may be so).
+    fn droppable_role(&self, name: &str, missing_ok: bool) -> Result<Option<Role>> {
+        let Some(role) = self.cat.role_by_name(name) else {
+            if missing_ok {
+                self.notice(format!("role \"{name}\" does not exist, skipping"));
+                return Ok(None);
+            }
+            return Err(Error::new(code::UNDEFINED_OBJECT, format!("role \"{name}\" does not exist")));
+        };
+        if role.oid == self.me() {
+            return Err(Error::new(code::OBJECT_IN_USE, "current user cannot be dropped"));
+        }
+        if role.oid == self.ctx.sess.session_role(&self.cat) {
+            return Err(Error::new(code::OBJECT_IN_USE, "session user cannot be dropped"));
+        }
+        let denied = |why: String| Err(Error::new(code::INSUFFICIENT_PRIVILEGE, "permission denied to drop role").detail(why));
+        if !self.has_attr(|r| r.create_role) {
+            return denied("Only roles with the CREATEROLE attribute and the ADMIN option on the target roles may drop roles.".into());
+        }
+        if role.superuser && !self.is_superuser() {
+            return denied("Only roles with the SUPERUSER attribute may drop roles with the SUPERUSER attribute.".into());
+        }
+        if !self.is_admin_of_role(self.me(), role.oid) {
+            return denied(format!("Only roles with the CREATEROLE attribute and the ADMIN option on role \"{}\" may drop this role.", role.name));
+        }
+        Ok(Some(role.clone()))
     }
 
     /// What keeps a role from being dropped: its pg_shdepend rows, described as
@@ -1075,6 +1073,8 @@ impl Ddl<'_, '_> {
             self.lock_object(super::ROLE_CLASS, role, crate::txn::locks::LockMode::ShareUpdateExclusive)?;
             self.refresh_catalog()?;
             self.check_role(&before, role)?;
+            // (The wait may have cost the caller the right.)
+            self.check_membership_auth(role, s.is_grant)?;
             let grantor = self.grantor_for(role, granted_by, s.is_grant)?;
             let members: Vec<u32> = members.iter().copied().filter(|m| *m != 0).collect();
             if s.is_grant {
