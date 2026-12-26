@@ -148,6 +148,10 @@ struct Args {
     /// How much of this node's disk roll mysql may keep pieces of object storage on.
     #[arg(long, env = "ROLL_MYSQL_CACHE_MB", default_value_t = 2_048)]
     mysql_cache_mb: u64,
+    /// How much of this node's disk all of roll mysql's large transactions may take, all its statements'
+    /// sorts and temporary results too, and all its cursors half of it. One of them may take half.
+    #[arg(long, env = "ROLL_MYSQL_SCRATCH_MB", default_value_t = 4_096)]
+    mysql_scratch_mb: u64,
     /// This node's name in object storage (unique per host).
     #[arg(long, env = "ROLL_NODE", default_value = "local")]
     node: String,

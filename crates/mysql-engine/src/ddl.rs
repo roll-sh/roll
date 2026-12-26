@@ -214,6 +214,7 @@ pub fn add_foreign_key(t: &mut Table, f: &ast::ForeignKey, schema: Option<&str>)
         let part = |c: &ast::Ident| ast::IndexPart { key: IndexKey::Column { name: c.clone(), length: None }, desc: false };
         let own = f.constraint.clone().or(f.name.clone());
         add_index(t, &ast::IndexDef { kind: ast::IndexKind::Plain, constraint: None, name: own, parts: f.columns.iter().map(part).collect(), options: Default::default(), span: f.span })?;
+        t.indexes.last_mut().expect("just added").implicit = true;
     }
     t.foreign_keys.push(ForeignKey {
         name: name.clone(), columns, parent_schema, parent_table: r.table.name.name.clone(),
@@ -247,8 +248,19 @@ pub fn check_parent(child: &Table, f: &ForeignKey, parent: &Table) -> Result<()>
 
 /// The order SHOW has them in: what keeps the rows, then unique ones, then the others as they came.
 pub fn sort_indexes(t: &mut Table) {
+    let serves = |i: &Index, o: &Index| {
+        o.id != i.id && o.kind != IndexKind::FullText && o.parts.len() >= i.parts.len()
+            && o.parts.iter().zip(&i.parts).all(|(a, b)| a.column == b.column && a.prefix.is_none())
+    };
+    while let Some(at) = t.indexes.iter().position(|i| i.implicit && t.indexes.iter().any(|o| serves(i, o))) {
+        t.indexes.remove(at);
+    }
     let mut rest = t.indexes.split_off(1);
-    rest.sort_by_key(|i| i.kind != IndexKind::Unique);
+    rest.sort_by_key(|i| match i.kind {
+        IndexKind::Unique => 0,
+        IndexKind::FullText => 2,
+        _ => 1,
+    });
     t.indexes.append(&mut rest);
 }
 
@@ -316,7 +328,7 @@ pub fn column(d: &ast::ColumnDef, id: u32, table: Collation, cx: &mut Context) -
     if name.chars().count() > 64 {
         return Err(Error::new(1059, format!("Identifier name '{name}' is too long")));
     }
-    let (ty, inherited) = data_type(&d.ty, name, table)?;
+    let (ty, inherited) = data_type(&d.ty, name, table, cx.env)?;
     let nullable = d.nullable.unwrap_or(!d.primary) && !d.auto_increment;
     if d.primary && d.nullable == Some(true) {
         return Err(Error::new(1171, "All parts of a PRIMARY KEY must be NOT NULL; if you need NULL in a key, use UNIQUE instead"));
@@ -456,7 +468,7 @@ fn literal_value(l: &Literal, negative: bool, env: &Env) -> Result<(Value, Type)
 }
 
 /// A column's type; and whether its collation is the table's.
-pub fn data_type(d: &ast::DataType, name: &str, table: Collation) -> Result<(Type, bool)> {
+pub fn data_type(d: &ast::DataType, name: &str, table: Collation, env: &mut Env) -> Result<(Type, bool)> {
     let int = |size: &IntSize| match size {
         IntSize::Tiny => Kind::TinyInt,
         IntSize::Small => Kind::SmallInt,
@@ -520,9 +532,15 @@ pub fn data_type(d: &ast::DataType, name: &str, table: Collation) -> Result<(Typ
     let ty = match &d.kind {
         TypeKind::Int { size, width, unsigned, zerofill } => {
             let mut t = Type { zerofill: *zerofill, ..Type::int(int(size), *unsigned) };
+            if *zerofill {
+                env.warn(1681, "The ZEROFILL attribute is deprecated and will be removed in a future release. Use the LPAD function to zero-pad numbers, or store the formatted numbers in a CHAR column.");
+            }
             if let Some(w) = width {
                 if *w > 255 {
                     return Err(Error::new(1439, format!("Display width out of range for column '{name}' (max = 255)")));
+                }
+                if !(*size == IntSize::Tiny && *w == 1) {
+                    env.warn(1681, "Integer display width is deprecated and will be removed in a future release.");
                 }
                 // `TINYINT(1)` is what a BOOL is; other widths mean something with ZEROFILL alone.
                 if *zerofill || *size == IntSize::Tiny && *w == 1 {
@@ -619,8 +637,13 @@ pub fn add_index(t: &mut Table, d: &ast::IndexDef) -> Result<()> {
         ast::IndexKind::Primary => IndexKind::Primary,
         ast::IndexKind::Unique => IndexKind::Unique,
         ast::IndexKind::Plain => IndexKind::Plain,
-        ast::IndexKind::FullText => return Err(Error::unsupported("FULLTEXT indexes")),
+        ast::IndexKind::FullText => IndexKind::FullText,
         ast::IndexKind::Spatial => return Err(Error::unsupported("SPATIAL indexes")),
+    };
+    let ngram = match &d.options.parser {
+        None => false,
+        Some(p) if kind == IndexKind::FullText && p.name.eq_ignore_ascii_case("ngram") => true,
+        Some(p) => return Err(Error::new(1128, format!("Function '{}' is not defined", p.name))),
     };
     if d.parts.len() > MAX_PARTS {
         return Err(Error::new(1070, format!("Too many key parts specified; max {MAX_PARTS} parts allowed")));
@@ -643,6 +666,16 @@ pub fn add_index(t: &mut Table, d: &ast::IndexDef) -> Result<()> {
         let ty = c.ty.to_type()?;
         if ty.kind == Kind::Json {
             return Err(Error::new(3152, format!("JSON column '{}' supports indexing only via generated columns on a specified JSON path.", c.name)));
+        }
+        if kind == IndexKind::FullText {
+            // Whole texts, all of one character set and collation; a length written says nothing.
+            let same = parts.first().and_then(|p: &IndexPart| t.columns.iter().find(|c| c.id == p.column)).is_none_or(|c| c.ty.to_type().is_ok_and(|f| f.collation == ty.collation));
+            let c = &t.columns[at];
+            if !ty.is_string() || ty.is_binary() || !same {
+                return Err(Error::new(1283, format!("Column '{}' cannot be part of FULLTEXT index", c.name)));
+            }
+            parts.push(IndexPart { column: c.id, prefix: None, desc: false });
+            continue;
         }
         if ty.is_blob() && length.is_none() {
             return Err(Error::new(1170, format!("BLOB/TEXT column '{}' used in key specification without a key length", c.name)));
@@ -700,6 +733,8 @@ pub fn add_index(t: &mut Table, d: &ast::IndexDef) -> Result<()> {
         kind,
         parts,
         invisible: d.options.visible == Some(false),
+        implicit: false,
+        ngram,
         comment: d.options.comment.as_ref().map_or(String::new(), |c| String::from_utf8_lossy(c).into()),
         using_written: d.options.using.is_some(),
     });
@@ -734,7 +769,7 @@ pub fn cluster(t: &mut Table) {
         Some(at) => t.indexes.remove(at),
         None => {
             t.next_index += 1;
-            Index { id: t.next_index - 1, name: "GEN_CLUST_INDEX".into(), kind: IndexKind::Hidden, parts: vec![], invisible: false, comment: String::new(), using_written: false }
+            Index { id: t.next_index - 1, name: "GEN_CLUST_INDEX".into(), kind: IndexKind::Hidden, parts: vec![], invisible: false, comment: String::new(), using_written: false, implicit: false, ngram: false }
         }
     };
     t.indexes.insert(0, first);

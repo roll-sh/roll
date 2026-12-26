@@ -6,7 +6,7 @@ use crate::{SCHEMA, console};
 use crate::sql::{Answer, Query};
 use futures::future::BoxFuture;
 use kv_store::Store;
-use mysql_engine::Options;
+use mysql_engine::{Options, Work};
 use mysql_proto::response::Change;
 use mysql_server::engine::Interrupt;
 use mysql_server::{Account, Config, Connections, Field, Node, OpenError, Prepared, Results, Served, Settings, SqlError, Start};
@@ -22,14 +22,15 @@ const MAX_CONNECTIONS: u32 = 1000;
 pub struct Engine {
     log: Arc<Log>,
     store: Arc<Store>,
+    work: Arc<Work>,
     pub node: Arc<Node<Stored>>,
 }
 
 impl Engine {
-    /// `cfg` says where clients connect and what they are told; `usage` counts what databases did.
-    pub fn start(log: Arc<Log>, store: Arc<Store>, cfg: Config, catalog: Catalog, usage: Arc<Usage>, users: Users) -> Arc<Self> {
-        let stored = Stored { log: log.clone(), store: store.clone(), catalog, usage };
-        Arc::new(Self { log, store, node: Node::new(cfg, Arc::new(Logins(users)), stored) })
+    /// `work` is what all statements of the node sort and keep rows in; `cfg` says where clients connect and what they are told; `usage` counts what databases did.
+    pub fn start(log: Arc<Log>, store: Arc<Store>, work: Arc<Work>, cfg: Config, catalog: Catalog, usage: Arc<Usage>, users: Users) -> Arc<Self> {
+        let stored = Stored { log: log.clone(), store: store.clone(), work: work.clone(), catalog, usage };
+        Arc::new(Self { log, store, work, node: Node::new(cfg, Arc::new(Logins(users)), stored) })
     }
 }
 
@@ -49,6 +50,7 @@ impl mysql_server::Catalog for Logins {
 pub struct Stored {
     log: Arc<Log>,
     store: Arc<Store>,
+    work: Arc<Work>,
     catalog: Catalog,
     usage: Arc<Usage>,
 }
@@ -58,7 +60,7 @@ impl mysql_server::Engine for Stored {
 
     async fn open(&self, id: &str, connections: Arc<Connections>) -> anyhow::Result<Open> {
         let tenant = self.catalog.live(id)?.tenant;
-        let served = Served::open(self.store.clone(), tenant.clone(), connections).await?;
+        let served = Served::open(self.store.clone(), self.work.clone(), tenant.clone(), connections).await?;
         let (usage, of) = (self.usage.clone(), id.to_string());
         served.0.meter(move |u| usage.add(&of, Used { rows_read: count(u.rows_read), rows_written: count(u.rows_written), commits: count(u.commits), ..Default::default() }));
         self.usage.add(id, Used { wakes: 1, ..Default::default() });
@@ -189,7 +191,7 @@ fn unopened(e: OpenError) -> Error {
 impl tenant_control::Engine for Engine {
     fn create<'a>(&'a self, tenant: &'a str, keep: Duration) -> Fut<'a, Result<()>> {
         Box::pin(async move {
-            let options = Options { store: self.store.clone(), tenant: tenant.to_string(), sleepers: None, room: None };
+            let options = Options { store: self.store.clone(), tenant: tenant.to_string(), work: self.work.clone(), sleepers: None, room: None };
             mysql_engine::Engine::create(&options, SCHEMA, keep).await.map_err(|e| Error::Internal(e.into()))
         })
     }

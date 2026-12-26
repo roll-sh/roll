@@ -33,7 +33,7 @@ pub struct Databases {
     pub mysql_listener: Option<TcpListener>,
 }
 
-/// What the two products may hold of this node's memory, whatever clients ask: about a quarter of it
+/// What the two products may hold of this node's memory, whatever clients ask: about a third of it
 /// for both together, beside what else rolld runs (docs/databases/README.md, "What a node gives away").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Room {
@@ -43,6 +43,8 @@ struct Room {
     workers: sqlite_worker::Share,
     /// Each of roll sqlite's pages, roll mysql's blocks, and its commits that aren't in tables yet.
     cache: usize,
+    /// What roll mysql's statements sort and keep rows in, all together; past its part a statement goes to disk.
+    work: usize,
     /// What the connections of one mysql database may hold.
     mysql_database: u64,
 }
@@ -57,6 +59,7 @@ impl Room {
             clients: sqlite_worker::Share { node: node << 20, owner: (node / 2).max(database) << 20, database: database << 20 },
             workers: sqlite_worker::Share { node: workers, owner: (workers / 4).max(4), database: 4 },
             cache: (mb / 48).clamp(32, 256) << 20,
+            work: (mb / 16).clamp(128, 1024) << 20,
             mysql_database: ((mb / 32).clamp(64, 256) as u64) << 20,
         }
     }
@@ -115,16 +118,30 @@ impl Databases {
         let mysql = if on.on(Product::Mysql) {
             let catalog = catalog(args, &home, clustered, mysql_control::PRODUCT)?;
             let usage = Usage::new(catalog.clone());
-            let options = kv_store::StoreOptions { cache_bytes: room.cache, memtables_bytes: room.cache, disk_cache: Some((home.join("mysql-cache"), args.mysql_cache_mb << 20)), spill_dir: Some(home.join("mysql-spill")), ..Default::default() };
+            // (Whatever a crash left there is removed at start, or has no name to begin with.)
+            let scratch = home.join("mysql-scratch");
+            std::fs::create_dir_all(&scratch)?;
+            let disk = args.mysql_scratch_mb << 20;
+            let work = mysql_engine::Work::new(mysql_engine::WorkOptions {
+                memory: room.work,
+                statement_memory: (room.work / 8).min(32 << 20),
+                statement_most: (room.work / 2).min(256 << 20),
+                database_memory: (room.work / 2).min(384 << 20),
+                dir: Some(scratch.clone()),
+                disk,
+                statement_disk: disk / 2,
+                database_disk: disk / 2,
+            });
+            let options = kv_store::StoreOptions { spill_bytes: disk / 2, spill_bytes_all: disk, cache_bytes: room.cache, memtables_bytes: room.cache, disk_cache: Some((home.join("mysql-cache"), args.mysql_cache_mb << 20)), spill_dir: Some(home.join("mysql-spill")), ..Default::default() };
             let store = kv_store::Store::new(log.clone(), options)?;
             let address = match domain("mysql") {
                 Some(d) => mysql_control::Address::Domain(d),
                 None => mysql_control::Address::Shared { host: args.public_host.clone(), port: args.mysql.port(), tls: false },
             };
             // Behind the edge passwords and data only go over TLS.
-            let cfg = mysql_server::Config { domain: domain("mysql"), require_tls: args.edge.enabled, scratch: home.clone(), memory_bytes: room.mysql_database, ..Default::default() };
+            let cfg = mysql_server::Config { domain: domain("mysql"), require_tls: args.edge.enabled, scratch, scratch_bytes: disk / 2, memory_bytes: room.mysql_database, ..Default::default() };
             let users = mysql_control::users::Users::open(catalog.clone(), address.clone())?;
-            let engine = mysql_control::engine::Engine::start(log.clone(), store, cfg, catalog.clone(), usage.clone(), users);
+            let engine = mysql_control::engine::Engine::start(log.clone(), store, work, cfg, catalog.clone(), usage.clone(), users);
             mysql_front = Some(Front::new(&engine, clustered.then(|| cluster.clone()))?);
             mysql_listener = Some(crate::listen::bind(args.mysql)?);
             Some(Mysql::new(catalog, usage, log.clone(), engine, region, address)?)
@@ -378,8 +395,8 @@ mod tests {
     fn what_a_node_gives_away_fits_it() {
         for mb in [3_800, 8_000, 16_000, 64_000] {
             let r = Room::of(mb);
-            let all = (r.clients.node >> 20) + r.workers.node * WORKER_MB + 3 * (r.cache >> 20);
-            assert!(all as u64 <= mb * 3 / 10, "{all} MB of {mb}");
+            let all = (r.clients.node >> 20) + r.workers.node * WORKER_MB + 3 * (r.cache >> 20) + (r.work >> 20);
+            assert!(all as u64 <= mb * 35 / 100, "{all} MB of {mb}");
             // The largest request there is, with its values and its answer.
             assert!(r.clients.database >= 128 << 20 && r.clients.owner >= r.clients.database && r.clients.node >= r.clients.owner);
         }

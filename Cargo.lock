@@ -9635,6 +9635,7 @@ dependencies = [
  "mq-storage",
  "mq-stream",
  "mysql-control",
+ "mysql-engine",
  "mysql-server",
  "mysql_async",
  "nosql-alternator",

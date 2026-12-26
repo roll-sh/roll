@@ -11,6 +11,7 @@ use mysql_control::cluster::Front;
 use mysql_control::engine::Engine;
 use mysql_control::users::Users;
 use mysql_control::{Address, Mysql, PRODUCT};
+use mysql_engine::{Work, WorkOptions};
 use mysql_server::Config;
 use roll_cluster::Cluster;
 use serde_json::{Value, json};
@@ -53,7 +54,7 @@ impl Shared {
         let soon = Duration::from_millis(300);
         let cfg = Config { sleep_after: soon, unload_after: soon, scratch: self.dir.path().into(), ..Default::default() };
         let users = Users::open(catalog.clone(), address.clone()).unwrap();
-        let engine = Engine::start(log.clone(), store, cfg, catalog.clone(), usage.clone(), users);
+        let engine = Engine::start(log.clone(), store, Work::new(WorkOptions { dir: Some(self.dir.path().into()), ..Default::default() }), cfg, catalog.clone(), usage.clone(), users);
         let front = Front::new(&engine, cluster.clone()).unwrap();
         let mysql = Mysql::new(catalog, usage, log, engine.clone(), "local", address).unwrap();
         if let Some(c) = cluster {

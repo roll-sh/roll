@@ -146,6 +146,7 @@ fn shown(v: &View, here: Option<&str>, style: Style<'_>) -> Result<String> {
 
 fn parse(text: &str) -> Result<Box<ast::Query>> {
     let parsed = mysql_parser::parse(text.as_bytes(), &Default::default()).map_err(from_parser)?;
+    walk::check_kept(parsed.height)?;
     match parsed.statement.kind {
         StatementKind::Query(q) => Ok(q),
         _ => Err(Error::new(1033, "Incorrect information in the catalog: a view")),
@@ -183,7 +184,7 @@ impl Session {
                 if !v.if_not_exists {
                     return Err(e);
                 }
-                self.warnings.push(mysql_types::error::Level::Note, e.code, e.message);
+                self.remark(e.code, e.message);
                 return Ok(0);
             }
             Some(_) => return Err(Error::new(1347, format!("'{}.{}' is not VIEW", name.schema, name.name))),

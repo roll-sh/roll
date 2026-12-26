@@ -56,7 +56,8 @@ pub(crate) struct TxInner {
     /// them, and what ends the transaction is only answered when they are stored: nobody has to
     /// find later that what they were told isn't so.
     saw: AtomicU64,
-    /// Calls under way, and when the last one ended ([`crate::db::Store::now_ms`]).
+    /// Calls under way and [`InUse`]s held, and when the last one ended
+    /// ([`crate::db::Store::now_ms`]).
     calls: AtomicUsize,
     used_ms: AtomicU64,
     tally: Arc<Tally>,
@@ -80,8 +81,17 @@ struct Call<'a>(&'a TxInner);
 
 impl Drop for Call<'_> {
     fn drop(&mut self) {
-        self.0.used_ms.store(self.0.db.store.now_ms(), Relaxed);
-        self.0.calls.fetch_sub(1, Release);
+        self.0.used();
+    }
+}
+
+/// Somebody uses the transaction, also between its calls: it isn't idle. For as long as a statement
+/// runs, its last row on the way to the client included. Doesn't keep the [`Tx`] itself.
+pub struct InUse(Arc<TxInner>);
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        self.0.used();
     }
 }
 
@@ -136,6 +146,12 @@ impl TxInner {
                 Ok(Call(self))
             }
         }
+    }
+
+    /// A call or an [`InUse`] is over.
+    fn used(&self) {
+        self.used_ms.store(self.db.store.now_ms(), Relaxed);
+        self.calls.fetch_sub(1, Release);
     }
 
     fn end(&self, how: Over) {
@@ -418,6 +434,15 @@ impl Tx {
         self.0.isolation
     }
 
+    /// While what this returns is held, the transaction isn't idle ([`StoreOptions::tx_idle`]): for a
+    /// statement, which may sleep, sort, or wait for its client. [`Error::Ended`] if it was idle for
+    /// too long before.
+    pub fn in_use(&self) -> Result<InUse> {
+        // The call goes on as the guard.
+        std::mem::forget(self.0.call()?);
+        Ok(InUse(self.0.clone()))
+    }
+
     /// `innodb_lock_wait_timeout` for the locks asked for from now on.
     pub fn set_lock_wait(&self, d: Duration) {
         self.0.lock_wait_ms.store(d.as_millis() as u64, Relaxed);
@@ -664,6 +689,11 @@ impl Tx {
             Got::Skipped => Err(Error::NoWait),
             _ => Ok(()),
         }
+    }
+
+    /// It was ended from outside, nobody having used it for so long: nothing of it is left.
+    pub fn is_ended(&self) -> bool {
+        matches!(self.0.state.lock().over, Some(Over::Ended(_)))
     }
 
     /// Whether it changed anything.
