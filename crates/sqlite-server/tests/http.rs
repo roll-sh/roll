@@ -3,6 +3,7 @@
 mod common;
 
 use common::start;
+use sqlite_server::Database;
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value as J, json};
 use std::net::SocketAddr;
@@ -110,11 +111,15 @@ async fn nobody_reads_for_free() {
     let (before, endless) = (read(), json!({ "sql": "SELECT count(*) FROM t a, t b, t c, t d" }));
     assert_eq!(post(at, "/query", "full", endless.clone()).await.0, 400);
     assert!(read() - before > 10_000, "{}", read() - before);
-    // Its client leaves.
+    // Its client leaves. (The database is kept awake: starting its process can take as long as the client waits, and then nothing
+    // ran that could be counted.)
+    let awake = node.a.open().await.unwrap().connect().await.unwrap();
     let before = read();
     assert!(tokio::time::timeout(Duration::from_millis(700), post(at, "/query", "full", endless)).await.is_err());
     let gone = async { while read() - before < 50_000 { tokio::time::sleep(Duration::from_millis(10)).await } };
-    tokio::time::timeout(Duration::from_secs(5), gone).await.expect("a statement whose client left was counted");
+    let counted = tokio::time::timeout(Duration::from_secs(5), gone).await;
+    assert!(counted.is_ok(), "a statement whose client left was counted as {} rows", read() - before);
+    drop(awake);
     for format in ["sqlite", "sql"] {
         let before = read();
         assert_eq!(send(at, "GET", &format!("/dump?format={format}"), "full", "", vec![]).await.0, 200);

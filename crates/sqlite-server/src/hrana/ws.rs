@@ -2,11 +2,11 @@
 //! nothing but itself: its streams give their connections back after a while (`Config::stream_idle`), and the database sleeps.
 //!
 //! Every byte of a socket is counted as it's read ([`Counted`]), for its database, from the moment its client has said who it is.
-//! Before that it gets a few KB and a few seconds.
+//! Before that it gets a few KB and a few seconds, and less if many others come who don't say it either.
 
 use super::{BatchIn, CURSOR, Encoding, Request, Response, Sql, Stored, json, protobuf, serve};
 use crate::room::Counted as Listed;
-use crate::stream::{Entry, Failure, Run, Stream};
+use crate::stream::{Entry, Failure, Run, Stream, both};
 use crate::{Caller, Config, Refused, S, Server};
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -17,7 +17,7 @@ use hyper::upgrade::{OnUpgrade, Upgraded};
 use hyper_util::rt::TokioIo;
 use parking_lot::Mutex;
 use sqlite_worker::Hold;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::future::Future;
 use std::pin::Pin;
@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
@@ -73,6 +73,16 @@ pub enum Reply {
     Stream(Response),
 }
 
+impl Answer {
+    fn held(self) -> Option<Hold> {
+        match self {
+            Answer::Response(_, Ok(Reply::FetchCursor { entries, .. })) => entries.into_iter().map(Entry::held).fold(None, both),
+            Answer::Response(_, Ok(Reply::Stream(mut r))) => r.held(),
+            _ => None,
+        }
+    }
+}
+
 /// A stream's request, its SQL filled in.
 enum Task {
     Request(Request),
@@ -96,6 +106,44 @@ type Told = (Frame, Option<Hold>);
 struct Who {
     host: Option<String>,
     token: Mutex<Option<String>>,
+}
+
+/// The sockets whose clients haven't said who they are. Another one always has a place: if there are too many, the oldest gives
+/// up its own. So whoever says hello at once is heard, however many others only wait.
+pub struct Strangers {
+    most: usize,
+    /// By their number, which goes up.
+    all: Mutex<(u64, BTreeMap<u64, oneshot::Sender<()>>)>,
+}
+
+struct Stranger {
+    of: Arc<Strangers>,
+    number: u64,
+    /// Ends when its place is another's.
+    place: oneshot::Receiver<()>,
+}
+
+impl Strangers {
+    pub fn new(most: usize) -> Arc<Self> {
+        Arc::new(Strangers { most: most.max(1), all: Mutex::default() })
+    }
+
+    fn come(self: &Arc<Self>) -> Stranger {
+        let (theirs, place) = oneshot::channel();
+        let (next, all) = &mut *self.all.lock();
+        *next += 1;
+        all.insert(*next, theirs);
+        while all.len() > self.most {
+            all.pop_first();
+        }
+        Stranger { of: self.clone(), number: *next, place }
+    }
+}
+
+impl Drop for Stranger {
+    fn drop(&mut self) {
+        self.of.all.lock().1.remove(&self.number);
+    }
 }
 
 /// What a socket has sent that isn't a message yet.
@@ -193,14 +241,17 @@ pub async fn upgrade(State(s): S, mut request: axum::extract::Request) -> HttpRe
     let (Some(accept), Some(upgrade)) = (key.and_then(|k| HeaderValue::from_str(&k).ok()), request.extensions_mut().remove::<OnUpgrade>()) else {
         return Refused::invalid("that isn't a WebSocket's opening handshake (version 13)").into_response();
     };
-    let Ok(place) = s.strangers.clone().try_acquire_owned() else {
-        return Refused::new(StatusCode::SERVICE_UNAVAILABLE, "busy", "too many connections at once").into_response();
-    };
+    let mut stranger = s.strangers.come();
     let encoding = if protocol == Some("hrana3-protobuf") { Encoding::Protobuf } else { Encoding::Json };
     tokio::spawn(async move {
         // (It gets as long as for hello altogether.)
         let until = Instant::now() + s.cfg.hello_time;
-        let Ok(Ok(io)) = tokio::time::timeout_at(until, upgrade).await else { return };
+        let Ok(Ok(io)) = (tokio::select! {
+            io = tokio::time::timeout_at(until, upgrade) => io,
+            _ = &mut stranger.place => return,
+        }) else {
+            return;
+        };
         let reading = Arc::new(Reading(Mutex::new((Unread::Greeting(GREETING), None))));
         // (Small buffers: most sockets wait most of the time.)
         let config = WebSocketConfig::default().read_buffer_size(READ).write_buffer_size(0).max_message_size(Some(s.cfg.body_bytes)).max_frame_size(Some(s.cfg.body_bytes));
@@ -209,7 +260,7 @@ pub async fn upgrade(State(s): S, mut request: axum::extract::Request) -> HttpRe
         let (answers, told) = mpsc::channel(QUEUE);
         let writing = tokio::spawn(write(to, told, s.cfg.read_time));
         let mut client = Client { s, from, reading, who, encoding, answers };
-        let end = client.listen(until, place).await;
+        let end = client.listen(until, stranger).await;
         let _ = client.answers.send((end, None)).await;
         drop(client);
         let _ = writing.await;
@@ -272,20 +323,27 @@ impl Client {
         self.answers.send((frame(&a, self.encoding), None)).await.map_err(|_| close(1000, ""))
     }
 
-    /// The next message, whole; pings are answered on the way.
-    async fn message(&mut self) -> Result<(Bytes, Option<Hold>), End> {
+    /// The next message, whole; pings are answered on the way. `None`: none had begun by `quiet`.
+    async fn message(&mut self, quiet: Option<Instant>) -> Result<Option<(Bytes, Option<Hold>)>, End> {
         loop {
-            // One that has begun has to be here as soon as a request's body. (A socket that says nothing needs no timer.)
-            let (mut late, reading, time) = (None, &self.reading, self.s.cfg.body_time);
+            // One that has begun has to be here as soon as a request's body. (A socket that may say nothing needs no timer.)
+            let (mut timer, reading, time) = (None, &self.reading, self.s.cfg.body_time);
             let next = std::future::poll_fn(|cx| {
                 if let Poll::Ready(m) = self.from.poll_next_unpin(cx) {
                     return Poll::Ready(Some(m));
                 }
-                let Some(began) = reading.began() else { return Poll::Pending };
-                let late = late.get_or_insert_with(|| Box::pin(tokio::time::sleep_until(began + time)));
-                late.as_mut().poll(cx).map(|()| None)
+                let Some(end) = reading.began().map(|began| began + time).or(quiet) else { return Poll::Pending };
+                let timer = timer.get_or_insert_with(|| Box::pin(tokio::time::sleep_until(end)));
+                if timer.deadline() != end {
+                    timer.as_mut().reset(end);
+                }
+                timer.as_mut().poll(cx).map(|()| None)
             });
-            let Some(next) = next.await else { return Err(close(1008, "a message took too long to arrive")) };
+            let next = match next.await {
+                Some(next) => next,
+                None if self.reading.began().is_none() => return Ok(None),
+                None => return Err(close(1008, "a message took too long to arrive")),
+            };
             let b: Bytes = match next {
                 Some(Ok(Frame::Text(t))) if self.encoding == Encoding::Json => t.into(),
                 Some(Ok(Frame::Binary(b))) if self.encoding == Encoding::Protobuf => b,
@@ -298,7 +356,7 @@ impl Client {
                 Some(Err(_)) => return Err(close(1009, "the message is too large, or too much is in progress")),
             };
             let held = self.reading.message(b.len(), true);
-            return Ok((b, held));
+            return Ok(Some((b, held)));
         }
     }
 
@@ -320,19 +378,23 @@ impl Client {
     }
 
     /// Read the socket and hand its requests to their streams; how to end it.
-    async fn listen(&mut self, until: Instant, stranger: OwnedSemaphorePermit) -> End {
+    async fn listen(&mut self, until: Instant, mut stranger: Stranger) -> End {
         let hello = async {
-            let (b, _) = self.message().await?;
+            let b = self.message(None).await?.map(|(b, _)| b).unwrap_or_default();
             let m = match self.encoding {
-                Encoding::Json => crate::room::within(GREETING, || json::message(&b)),
-                Encoding::Protobuf => crate::room::within(GREETING, || protobuf::message(&b)),
+                Encoding::Json => crate::room::within(None, || json::message(&b)),
+                Encoding::Protobuf => crate::room::within(None, || protobuf::message(&b)),
             };
             match m {
                 Ok((Message::Hello { token }, _)) => self.hello(token).await,
                 _ => Err(close(1002, "the first message must be hello")),
             }
         };
-        let place = match tokio::time::timeout_at(until, hello).await {
+        let said = tokio::select! {
+            said = tokio::time::timeout_at(until, hello) => said,
+            _ = &mut stranger.place => return close(1013, "too many connections at once: try again in a moment"),
+        };
+        let place = match said {
             Ok(Ok(place)) => place,
             Ok(Err(end)) => return end,
             Err(_) => return close(1008, "nobody said hello in time"),
@@ -349,7 +411,15 @@ impl Client {
         let whole = (self.s.cfg.body_bytes >> 10).max(1) as u32;
         let queue = Arc::new(Semaphore::new(whole as usize));
         loop {
-            let (b, held) = self.message().await?;
+            // SQL that's stored isn't kept for a socket that nobody uses.
+            let quiet = (!stored.is_empty()).then(|| Instant::now() + self.s.cfg.store_idle);
+            let Some((b, held)) = self.message(quiet).await? else {
+                if queue.available_permits() < whole as usize {
+                    // (Its client waits for an answer.)
+                    continue;
+                }
+                return Err(close(1001, "nothing was asked for in a while: connect again"));
+            };
             let Some(held) = held else { return Err(close(1002, "the first message must be hello")) };
             let size = ((b.len() >> 10) as u32 + 1).min(whole);
             let queued = queue.clone().acquire_many_owned(size).await.map_err(|_| close(1000, ""))?;
@@ -358,7 +428,7 @@ impl Client {
                 Encoding::Json => json::message(b),
                 Encoding::Protobuf => protobuf::message(b),
             });
-            let (message, held) = read.map_err(|e| close(if e.status == StatusCode::BAD_REQUEST { 1002 } else { 1013 }, e.message))?;
+            let (message, Some(held)) = read.map_err(|e| close(if e.status == StatusCode::BAD_REQUEST { 1002 } else { 1013 }, e.message))? else { return Err(close(1011, "")) };
             let (request_id, job) = match message {
                 Message::Hello { token } => {
                     (_place, of) = self.hello(token).await?;
@@ -482,7 +552,7 @@ async fn run(s: Arc<Server>, who: Arc<Who>, mut todo: mpsc::Receiver<Todo>, answ
         let small = |id, e: Failure| (id, (frame(&Answer::Response(id, Err(e)), encoding), None));
         let found = async {
             let caller = find(&s, &who).await?;
-            let place = s.requests.wait(&caller.who(), 1, Instant::now() + s.cfg.body_time).await?;
+            let place = s.intake.requests.wait(&caller.who(), 1, Instant::now() + s.cfg.body_time).await?;
             Ok::<_, Refused>((caller, place))
         };
         match found.await {
@@ -522,11 +592,19 @@ async fn run(s: Arc<Server>, who: Arc<Who>, mut todo: mpsc::Receiver<Todo>, answ
                         _ = answers.closed() => return,
                         answer = one(st, &mut cursors, task, held, &s.cfg) => answer,
                     };
-                    let told = frame(&Answer::Response(id, answer), encoding);
+                    let answer = Answer::Response(id, answer);
+                    let told = frame(&answer, encoding);
                     written += told.len();
-                    done.push(match s.memory.take(&who, told.len()) {
-                        Ok(held) => (id, (told, Some(held))),
-                        Err(_) => small(id, super::untold()),
+                    // What counted it goes on counting what it says.
+                    done.push(match answer.held() {
+                        Some(mut held) => {
+                            held.shrink_to(told.len());
+                            (id, (told, Some(held)))
+                        }
+                        None => match s.memory.take(&who, told.len()) {
+                            Ok(held) => (id, (told, Some(held))),
+                            Err(_) => small(id, super::untold()),
+                        },
                     });
                     if closed || done.len() >= QUEUE || written > FETCH.1 {
                         break;
@@ -582,7 +660,7 @@ async fn one(st: &mut Stream, cursors: &mut Cursors, task: Task, held: Hold, cfg
             while entries.len() < max.clamp(1, FETCH.0) && bytes < FETCH.1 {
                 match run.next(st, cfg).await {
                     Some(e) => {
-                        if let Entry::Row(row) = &e {
+                        if let Entry::Row(row, _) = &e {
                             bytes += row.iter().map(|v| v.size()).sum::<usize>();
                         }
                         entries.push(e);

@@ -3,6 +3,7 @@
 use crate::budget::{Budget, Hold, Share, Who};
 use crate::control::{self, Order};
 use crate::db::Error;
+use crate::wire::{FRAME, MAX_ROW};
 use crate::{Limits, MARK};
 use std::ffi::OsString;
 use std::io;
@@ -42,10 +43,16 @@ pub struct Config {
     pub program: Program,
     pub limits: Limits,
     /// Workers at a time: the databases that can be in use. (One database has a second for the moment in which its first, which
-    /// was given up, goes.)
+    /// was given up, goes.) Fewer if the system doesn't allow this process so many tasks: see [`Pool::new`].
     pub workers: Share,
-    /// Bytes that rolld holds at a time of what clients sent and what they're to be told: bodies, values, rows, answers.
+    /// Bytes that rolld holds at a time of what clients sent: bodies, their values, messages that wait, SQL that's stored.
     pub memory: Share,
+    /// Bytes that it holds of answers, until the client has them. An answer has room before it's made: as much as the first of
+    /// these says before its statement starts, and as much as the next says before it grows beyond that. So one that has begun
+    /// never waits for others that wait for it, only for its turn. (The last is as large as an answer can be.)
+    pub answers: [(usize, Share); 3],
+    /// Bytes on their way between rolld and workers: pages, and copies of SQL.
+    pub moving: Share,
     /// How long a request waits for a connection or a worker.
     pub wait: Duration,
     /// How long a client waits for object storage to acknowledge what it's told.
@@ -56,7 +63,24 @@ pub struct Config {
 
 impl Config {
     pub fn new(program: Program) -> Self {
-        Config { program, limits: Limits::default(), workers: Share { node: 512, owner: 128, database: 4 }, memory: Share { node: 1 << 30, owner: 512 << 20, database: 256 << 20 }, wait: Duration::from_secs(5), settle: Duration::from_secs(30), warm: Duration::from_secs(10) }
+        const KB: usize = 1 << 10;
+        const MB: usize = 1 << 20;
+        const LARGEST: usize = MAX_ROW + FRAME;
+        Config {
+            program,
+            limits: Limits::default(),
+            workers: Share { node: 512, owner: 64, database: 4 },
+            memory: Share { node: 1024 * MB, owner: 128 * MB, database: 64 * MB },
+            answers: [
+                (256 * KB, Share { node: 256 * MB, owner: 64 * MB, database: 32 * MB }),
+                (4 * MB, Share { node: 256 * MB, owner: 32 * MB, database: 16 * MB }),
+                (LARGEST, Share { node: 16 * LARGEST, owner: 2 * LARGEST, database: 2 * LARGEST }),
+            ],
+            moving: Share { node: 256 * MB, owner: 64 * MB, database: 32 * MB },
+            wait: Duration::from_secs(5),
+            settle: Duration::from_secs(30),
+            warm: Duration::from_secs(10),
+        }
     }
 }
 
@@ -65,6 +89,8 @@ pub struct Pool {
     pub(crate) cfg: Config,
     workers: Arc<Budget>,
     memory: Arc<Budget>,
+    pub(crate) answers: [(usize, Arc<Budget>); 3],
+    pub(crate) moving: Arc<Budget>,
     running: Arc<AtomicUsize>,
     nursery: tokio::sync::Mutex<Kept>,
 }
@@ -82,11 +108,26 @@ struct Kept {
 }
 
 impl Pool {
-    pub fn new(cfg: Config) -> Arc<Self> {
-        Arc::new(Pool { workers: Budget::new(cfg.workers), memory: Budget::new(cfg.memory), cfg, running: Arc::default(), nursery: Default::default() })
+    /// Every worker has all its threads from its start ([`Limits::connections`] and a few), and they count wherever the system
+    /// bounds a process's tasks: the control group it runs in, its user, the kernel. So there are never more workers than three
+    /// quarters of that make, however many `cfg` would have.
+    pub fn new(mut cfg: Config) -> Arc<Self> {
+        let (tasks, each) = (tasks_allowed(), cfg.limits.tasks());
+        let most = (tasks / 4 * 3 / each).max(1);
+        if most < cfg.workers.node {
+            tracing::warn!(tasks, each, workers = most, wanted = cfg.workers.node, "the system allows this process few tasks: fewer databases can be in use at a time");
+            cfg.workers.node = most;
+        }
+        let answers = cfg.answers.map(|(size, share)| (size, Budget::of_parts(share, size)));
+        Arc::new(Pool { workers: Budget::new(cfg.workers), memory: Budget::new(cfg.memory), answers, moving: Budget::new(cfg.moving), cfg, running: Arc::default(), nursery: Default::default() })
     }
 
-    /// What counts the bytes that rolld holds for clients. Whoever takes some from them counts it here.
+    /// How many workers there can be at a time.
+    pub fn most_workers(&self) -> usize {
+        self.cfg.workers.node
+    }
+
+    /// What counts the bytes that rolld holds of what clients sent. Whoever takes some from them counts it here.
     pub fn memory(&self) -> &Arc<Budget> {
         &self.memory
     }
@@ -136,6 +177,40 @@ impl Pool {
         worker.slot = Some(slot);
         Ok(worker)
     }
+}
+
+/// How many tasks the system allows this process and those it starts, as far as it says.
+fn tasks_allowed() -> usize {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut least = usize::MAX;
+    #[cfg(target_os = "linux")]
+    {
+        let mut look = |path: &std::path::Path| {
+            if let Some(n) = std::fs::read_to_string(path).ok().and_then(|n| n.trim().parse().ok()) {
+                least = least.min(n);
+            }
+        };
+        look("/proc/sys/kernel/threads-max".as_ref());
+        look("/proc/sys/kernel/pid_max".as_ref());
+        // (Every group above its own counts it too.)
+        for line in std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default().lines() {
+            let mut parts = line.splitn(3, ':').skip(1);
+            let (Some(kinds), Some(group)) = (parts.next(), parts.next()) else { continue };
+            let root = match kinds {
+                "" => "/sys/fs/cgroup",
+                kinds if kinds.split(',').any(|k| k == "pids") => "/sys/fs/cgroup/pids",
+                _ => continue,
+            };
+            let group = std::path::Path::new(root).join(group.trim_start_matches('/'));
+            group.ancestors().take_while(|at| at.starts_with(root)).for_each(|at| look(&at.join("pids.max")));
+        }
+        let mut l = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // (Of all that the user runs. root isn't held to it.)
+        if unsafe { libc::geteuid() != 0 && libc::getrlimit(libc::RLIMIT_NPROC, &mut l) == 0 } && l.rlim_cur != libc::RLIM_INFINITY {
+            least = least.min(l.rlim_cur as usize);
+        }
+    }
+    least
 }
 
 /// The process that workers are forked from ([`crate::worker_main`]). It ends when this is dropped, and with it whatever worker is left.

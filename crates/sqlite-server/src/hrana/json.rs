@@ -349,11 +349,11 @@ pub fn cursor_head(baton: Option<&str>) -> Vec<u8> {
 
 pub fn entry(out: &mut Vec<u8>, e: &Entry) {
     match e {
-        Entry::Begin { step, columns: c } => {
+        Entry::Begin { step, columns: c, .. } => {
             put(out, &format!(r#"{{"type":"step_begin","step":{step},"cols":"#));
             columns(out, c);
         }
-        Entry::Row(row) => {
+        Entry::Row(row, _) => {
             put(out, r#"{"type":"row","row":"#);
             list(out, row, value);
         }

@@ -2,29 +2,30 @@
 
 use super::{BatchIn, CURSOR, Encoding, Request, json, protobuf, serve};
 use crate::out::{self, Out, PIECE};
-use crate::stream::{Entry, Failure, Run, Stream};
-use crate::{Refused, S, Server};
+use crate::stream::{Entry, Failure, Run, Stream, both};
+use crate::{Door, Refused, S, Server};
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use sqlite_worker::Hold;
 use std::sync::Arc;
 use tokio::time::Instant;
 
-pub async fn pipeline_json(State(s): S, headers: HeaderMap, body: Body) -> Response {
-    pipeline(&s, headers, body, Encoding::Json).await.unwrap_or_else(|e| refuse(e, Encoding::Json))
+pub async fn pipeline_json(State(s): S, door: Door, body: Body) -> Response {
+    pipeline(&s, door, body, Encoding::Json).await.unwrap_or_else(|e| refuse(e, Encoding::Json))
 }
 
-pub async fn pipeline_protobuf(State(s): S, headers: HeaderMap, body: Body) -> Response {
-    pipeline(&s, headers, body, Encoding::Protobuf).await.unwrap_or_else(|e| refuse(e, Encoding::Protobuf))
+pub async fn pipeline_protobuf(State(s): S, door: Door, body: Body) -> Response {
+    pipeline(&s, door, body, Encoding::Protobuf).await.unwrap_or_else(|e| refuse(e, Encoding::Protobuf))
 }
 
-pub async fn cursor_json(State(s): S, headers: HeaderMap, body: Body) -> Response {
-    cursor(&s, headers, body, Encoding::Json).await.unwrap_or_else(|e| refuse(e, Encoding::Json))
+pub async fn cursor_json(State(s): S, door: Door, body: Body) -> Response {
+    cursor(&s, door, body, Encoding::Json).await.unwrap_or_else(|e| refuse(e, Encoding::Json))
 }
 
-pub async fn cursor_protobuf(State(s): S, headers: HeaderMap, body: Body) -> Response {
-    cursor(&s, headers, body, Encoding::Protobuf).await.unwrap_or_else(|e| refuse(e, Encoding::Protobuf))
+pub async fn cursor_protobuf(State(s): S, door: Door, body: Body) -> Response {
+    cursor(&s, door, body, Encoding::Protobuf).await.unwrap_or_else(|e| refuse(e, Encoding::Protobuf))
 }
 
 fn refuse(e: Refused, encoding: Encoding) -> Response {
@@ -42,10 +43,10 @@ fn content(encoding: Encoding) -> [(header::HeaderName, &'static str); 2] {
     [(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "no-store")]
 }
 
-async fn pipeline(s: &Arc<Server>, headers: HeaderMap, body: Body, encoding: Encoding) -> Result<Response, Refused> {
-    let (caller, _place) = s.admit(&headers).await?;
+async fn pipeline(s: &Arc<Server>, door: Door, body: Body, encoding: Encoding) -> Result<Response, Refused> {
+    let (caller, place) = s.admit(&door).await?;
     let who = caller.who();
-    let body = s.body(&who, body).await?;
+    let body = s.body(&door, &who, body).await?;
     let ((baton, requests), _read) = s.read(body, |b| match encoding {
         Encoding::Json => json::pipeline(b),
         Encoding::Protobuf => protobuf::pipeline(b),
@@ -59,23 +60,36 @@ async fn pipeline(s: &Arc<Server>, headers: HeaderMap, body: Body, encoding: Enc
     }
     let mut closed = false;
     for (i, r) in requests.into_iter().enumerate() {
-        let result = if closed {
+        let room = stream.room();
+        let mut result = if closed {
             Err(Failure::new("STREAM_CLOSED", "the stream was closed by an earlier request"))
-        } else if out.len() >= s.cfg.answer_bytes {
+        } else if room == 0 {
             Err(Failure::new("SQLITE_TOOBIG", "the answer is full: this wasn't run"))
         } else {
             closed = matches!(r, Request::Close);
-            stream.begin_next(s.cfg.answer_bytes - out.len());
             serve(&mut stream, r, &s.cfg).await
         };
         let before = out.len();
-        let put = |out: &mut Vec<u8>, result| match encoding {
+        let put = |out: &mut Vec<u8>, result: &Result<super::Response, Failure>| match encoding {
             Encoding::Json => json::put_result(out, i == 0, result),
             Encoding::Protobuf => protobuf::put_result(out, result),
         };
         put(&mut out, &result);
-        // (A buffer that grows is up to twice as large as what is in it.)
-        if held.grow(2 * (out.len() - before)).is_err() {
+        // What counted it goes on counting what it says, which is never more. Errors and the like are little, but a client can
+        // ask for many.
+        let its = result.as_mut().ok().and_then(super::Response::held);
+        if result.is_err() {
+            stream.restore(room);
+        }
+        drop(result);
+        let (length, counted) = (out.len() - before, its.as_ref().map_or(0, Hold::size));
+        if let Some(mut its) = its {
+            its.shrink_to(length);
+            held.join(its);
+        }
+        let more = length.saturating_sub(counted);
+        stream.wrote(more);
+        if held.grow(more).is_err() {
             out.truncate(before);
             put(&mut out, &Err(super::untold()));
         }
@@ -87,12 +101,12 @@ async fn pipeline(s: &Arc<Server>, headers: HeaderMap, body: Body, encoding: Enc
         Encoding::Json => json::end_results(&mut out, baton.as_deref()),
         Encoding::Protobuf => protobuf::end_results(&mut out, baton.as_deref()),
     }
-    Ok(out::whole(content(encoding), out, Some(held), s.cfg.read_time))
+    Ok(out::whole(content(encoding), out, (held, place), s.cfg.read_time))
 }
 
-async fn cursor(s: &Arc<Server>, headers: HeaderMap, body: Body, encoding: Encoding) -> Result<Response, Refused> {
-    let (caller, place) = s.admit(&headers).await?;
-    let body = s.body(&caller.who(), body).await?;
+async fn cursor(s: &Arc<Server>, door: Door, body: Body, encoding: Encoding) -> Result<Response, Refused> {
+    let (caller, place) = s.admit(&door).await?;
+    let body = s.body(&door, &caller.who(), body).await?;
     let ((baton, batch), read) = s.read(body, |b| match encoding {
         Encoding::Json => json::cursor(b),
         Encoding::Protobuf => protobuf::cursor(b),
@@ -120,6 +134,7 @@ async fn cursor(s: &Arc<Server>, headers: HeaderMap, body: Body, encoding: Encod
 
 /// Write a batch's entries to a client as they come. False: it's gone.
 async fn pour(s: &Server, stream: &mut Stream, mut run: Run, mut piece: Vec<u8>, encoding: Encoding, out: &Out) -> bool {
+    let mut held: Option<Hold> = None;
     loop {
         let entry = run.next(stream, &s.cfg).await;
         let over = entry.is_none();
@@ -132,6 +147,7 @@ async fn pour(s: &Server, stream: &mut Stream, mut run: Run, mut piece: Vec<u8>,
         };
         if let Some(e) = entry {
             write(&mut piece, &e);
+            held = both(held, e.held());
         }
         if over || piece.len() >= PIECE {
             if let Err(e) = stream.settle().await {
@@ -141,6 +157,7 @@ async fn pour(s: &Server, stream: &mut Stream, mut run: Run, mut piece: Vec<u8>,
                 out.send(piece).await;
                 return false;
             }
+            let _held = held.take();
             if !out.send(std::mem::take(&mut piece)).await {
                 return false;
             }

@@ -24,6 +24,9 @@ fn probe(what: &str) -> String {
             "ptrace" => libc::ptrace(libc::PTRACE_ATTACH, libc::getppid(), 0, 0),
             "code" => libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_READ | libc::PROT_EXEC, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) as i64,
             "crash" => std::ptr::read_volatile(std::ptr::without_provenance::<i64>(16)),
+            // (Its SIGABRT is refused, and so is a new handler for it.)
+            "abort" => libc::abort(),
+            "allocation" => std::hint::black_box(Vec::<u8>::with_capacity(1 << 40)).len() as i64,
             "spin" => loop {
                 std::hint::spin_loop()
             },
@@ -147,6 +150,65 @@ async fn a_broken_worker_is_only_its_tenants_trouble() {
     }
     run(&mut theirs, "INSERT INTO t VALUES (1)").await.unwrap();
     assert_eq!(pool.running(), 3, "two workers and their nursery");
+}
+
+/// A worker that gives itself up is gone at once, though it can neither send itself a signal nor say what one does: `abort()`, and
+/// an allocation that fails, which ends in it.
+#[tokio::test]
+async fn a_worker_can_end_itself() {
+    let db = open(&pool(|_| {})).await;
+    for how in ["abort", "allocation"] {
+        let mut c = db.connect().await.unwrap();
+        let start = Instant::now();
+        let r = run(&mut c, &format!("SELECT roll_probe('{how}')")).await;
+        println!("{how}: {:?} after {:?}", r.as_ref().map(|_| ()), start.elapsed());
+        assert!(matches!(r, Err(Error::Lost(_))) && start.elapsed() < Duration::from_secs(5), "{how}: after {:?}", start.elapsed());
+    }
+    assert_eq!(one(&mut db.connect().await.unwrap(), "SELECT 1").await, "1");
+}
+
+/// It is what the kernel ends when the node runs out of memory; and it has all its threads from its start, which is why a node has
+/// no more workers than its limit of tasks allows.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_worker_as_the_kernel_sees_it() {
+    // The value of a line of /proc/<pid>/status.
+    let status = |pid: u32, what: &str| {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+        status.lines().find_map(|l| l.strip_prefix(what)?.strip_prefix(':')?.trim().parse::<u32>().ok())
+    };
+    let children = |parent: u32| -> Vec<u32> {
+        let all = std::fs::read_dir("/proc").unwrap().flatten().filter_map(|e| e.file_name().to_str()?.parse().ok());
+        all.filter(|pid| status(*pid, "PPid") == Some(parent)).collect()
+    };
+    let pool = pool(|c| c.limits.connections = 9);
+    let db = open(&pool).await;
+    let _c = db.connect().await.unwrap();
+    // (Other tests have theirs. This one's has another number of threads: 9 connections, 4 more, and the one for orders.)
+    let workers: Vec<u32> = children(std::process::id()).into_iter().flat_map(children).filter(|pid| status(*pid, "Threads") == Some(14)).collect();
+    println!("workers with 14 threads: {workers:?}, and at most {} at a time", pool.most_workers());
+    assert_eq!(workers.len(), 1);
+    // (Not every sandbox has it.)
+    if std::path::Path::new("/proc/self/oom_score_adj").exists() {
+        assert_eq!(std::fs::read_to_string(format!("/proc/{}/oom_score_adj", workers[0])).unwrap().trim(), "1000");
+    }
+    if std::path::Path::new("/proc/sys/kernel/threads-max").exists() {
+        let many = Pool::new({
+            let mut cfg = Config::new(Program::test());
+            cfg.limits.connections = 1 << 24;
+            cfg
+        });
+        assert!(many.most_workers() < 512, "{}", many.most_workers());
+    }
+}
+
+/// It has the memory that `Limits` promise. (Linux counts its threads' stacks in it, which gVisor doesn't.)
+#[tokio::test]
+async fn a_worker_has_the_memory_it_is_promised() {
+    let db = open(&pool(|_| {})).await;
+    let mut c = db.connect().await.unwrap();
+    let sort = "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 60) SELECT sum(length(b)) FROM (SELECT randomblob(1000000) AS b FROM s ORDER BY b)";
+    assert_eq!(one(&mut c, sort).await, "60000000");
 }
 
 /// SQL that would take all time or all memory ends with an error, and its connection goes on.

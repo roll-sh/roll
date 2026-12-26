@@ -2,7 +2,7 @@
 
 use crate::hrana::{Sql, Stored};
 use crate::{Caller, Config, Refused};
-use sqlite_worker::{Answer, Bounds, Budget, Conn, Error, Event, Hold, Ran, SqlError, Statement, Told, Value, columns_size};
+use sqlite_worker::{Answer, Bounds, Budget, Conn, Error, Event, Hold, Ran, SqlError, Statement, Told, Value, row_size};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use tokio::time::Instant;
@@ -49,8 +49,8 @@ pub struct Stream {
     /// SQL texts that a client stored for the stream (Hrana over HTTP).
     pub stored: Stored,
     conn: Option<Conn>,
-    /// What a connection that was lost had said, until it's stored.
-    told: Option<Told>,
+    /// What all the connections it had read or wrote, until it's stored. They write it there themselves.
+    told: Told,
     /// Since when it holds the write lock.
     writing: Option<Instant>,
     /// It lost its connection, and maybe a transaction: nothing runs on it any more, for it would run outside of that transaction.
@@ -67,17 +67,21 @@ pub struct Stream {
 impl Stream {
     pub fn new(caller: Caller, memory: Arc<Budget>, place: Option<Hold>) -> Self {
         let now = Instant::now();
-        Stream { caller, stored: Stored::default(), conn: None, told: None, writing: None, dead: None, room: 0, until: now, last_used: now, memory, _place: place }
+        Stream { caller, stored: Stored::default(), conn: None, told: Told::default(), writing: None, dead: None, room: 0, until: now, last_used: now, memory, _place: place }
     }
 
     /// Before each request of a client, whose answer may take so much.
     pub fn begin(&mut self, room: usize, cfg: &Config) {
-        (self.room, self.until) = (room, Instant::now() + cfg.request_time);
+        self.until = Instant::now() + cfg.request_time;
+        self.restore(room);
     }
 
-    /// The next request of the same answer.
-    pub fn begin_next(&mut self, room: usize) {
+    /// Nothing of its answers since there was so much room is kept: the rest has it again.
+    pub fn restore(&mut self, room: usize) {
         self.room = room;
+        if let Some(conn) = &mut self.conn {
+            conn.rest();
+        }
     }
 
     /// So much of the answer was written: the rest has what's left.
@@ -88,11 +92,6 @@ impl Stream {
     /// Keep SQL for its client.
     pub fn store(&mut self, id: i32, sql: Sql) -> Result<(), Failure> {
         self.stored.put(id, sql, &self.memory, &self.caller.who())
-    }
-
-    /// Something its answer takes of the node's memory.
-    pub fn hold(&self, n: usize) -> Result<Hold, Failure> {
-        Ok(self.memory.take(&self.caller.who(), n).map_err(Refused::from)?)
     }
 
     pub fn room(&self) -> usize {
@@ -125,9 +124,7 @@ impl Stream {
         if !self.autocommit() {
             self.dead = Some(Failure::new("TRANSACTION_CLOSED", "the transaction was rolled back: its client was away for too long, or it held the write lock for too long"));
         }
-        if let Some(c) = self.conn.take() {
-            self.told = Some(c.told());
-        }
+        self.conn = None;
         self.writing = None;
     }
 
@@ -149,7 +146,7 @@ impl Stream {
             return Err(Failure::new("REQUEST_TIMEOUT", format!("the request ran for {} s: send less at once", cfg.request_time.as_secs())));
         }
         if self.conn.is_none() {
-            match connect(&self.caller).await {
+            match connect(&self.caller, &self.told).await {
                 Ok(c) => self.conn = Some(c),
                 Err(e) => {
                     self.dead = Some(e.clone());
@@ -168,7 +165,7 @@ impl Stream {
         if let Some(e) = error
             && !matches!(e, Error::Sql(_))
         {
-            self.told = self.conn.take().map(|c| c.told());
+            self.conn = None;
             self.dead = Some(Failure::new("STREAM_CLOSED", e.to_string()));
         }
         let writing = self.conn.as_ref().is_some_and(|c| c.state().writing);
@@ -180,6 +177,7 @@ impl Stream {
         let (conn, bounds) = self.ready(cfg).await?;
         let r = conn.execute(statement, bounds).await;
         self.after(r.as_ref().err());
+        self.wrote(STEP + r.as_ref().map_or(0, |a| a.hold.as_ref().map_or(0, Hold::size)));
         Ok(r?)
     }
 
@@ -198,12 +196,14 @@ impl Stream {
         Ok(r?)
     }
 
-    /// Returns once all it told is stored. Before every answer to a client.
+    /// Returns once all it told is stored. Before every answer to a client, and every piece of one.
     pub async fn settle(&mut self) -> Result<(), Failure> {
-        let Some(told) = self.told.take().or_else(|| self.conn.as_ref().map(Conn::told)) else { return Ok(()) };
-        if let Err(e) = told.settle().await {
+        if let Some(conn) = &mut self.conn {
+            conn.rest();
+        }
+        if let Err(e) = self.told.settle().await {
             // Whether its last commits are stored is unknown: nothing goes on from them.
-            self.conn = None;
+            (self.conn, self.told) = (None, Told::default());
             let e = Failure::from(e);
             self.dead = Some(e.clone());
             return Err(e);
@@ -213,10 +213,10 @@ impl Stream {
 }
 
 /// A connection of the caller's database, which is woken if it sleeps.
-pub async fn connect(caller: &Caller) -> Result<Conn, Failure> {
-    match caller.database.open().await?.connect().await {
+async fn connect(caller: &Caller, told: &Told) -> Result<Conn, Failure> {
+    match caller.database.open().await?.connect_for(told).await {
         // It went to sleep in between.
-        Err(Error::Closed) => Ok(caller.database.open().await?.connect().await?),
+        Err(Error::Closed) => Ok(caller.database.open().await?.connect_for(told).await?),
         other => Ok(other?),
     }
 }
@@ -258,15 +258,36 @@ pub enum Condition {
     IsAutocommit {},
 }
 
-/// What a batch says, in order.
-#[derive(Clone, Debug)]
+/// What a batch says, in order. What has a size comes with what counts it.
+#[derive(Debug)]
 pub enum Entry {
-    Begin { step: u32, columns: Vec<sqlite_worker::Column> },
-    Row(Vec<sqlite_worker::Value>),
+    Begin { step: u32, columns: Vec<sqlite_worker::Column>, held: Option<Hold> },
+    Row(Vec<sqlite_worker::Value>, Hold),
     End(Ran),
     StepError { step: u32, error: Failure },
     /// The batch can't go on.
     Error(Failure),
+}
+
+impl Entry {
+    pub fn held(self) -> Option<Hold> {
+        match self {
+            Entry::Begin { held, .. } => held,
+            Entry::Row(_, held) => Some(held),
+            _ => None,
+        }
+    }
+}
+
+/// Two holds, or one, as one.
+pub fn both(a: Option<Hold>, b: Option<Hold>) -> Option<Hold> {
+    match (a, b) {
+        (Some(mut a), Some(b)) => {
+            a.join(b);
+            Some(a)
+        }
+        (a, b) => a.or(b),
+    }
 }
 
 /// What the result of a step takes besides its rows.
@@ -275,8 +296,6 @@ const STEP: usize = 256;
 /// A batch that runs as its entries are read.
 pub struct Run {
     steps: VecDeque<Step>,
-    /// What `ready` takes.
-    held: Option<Hold>,
     /// How each step so far ended; `None`: it was skipped.
     ended: Vec<Option<bool>>,
     /// The step that runs, and whether its `Begin` was said.
@@ -287,7 +306,7 @@ pub struct Run {
 
 impl Run {
     pub fn new(batch: Batch) -> Self {
-        Run { steps: batch.steps.into(), held: None, ended: vec![], running: None, ready: VecDeque::new(), failed: false }
+        Run { steps: batch.steps.into(), ended: vec![], running: None, ready: VecDeque::new(), failed: false }
     }
 
     /// Its steps, before it runs.
@@ -341,23 +360,25 @@ impl Run {
     async fn go_on(&mut self, stream: &mut Stream, step: u32, begun: bool) {
         let Some(conn) = &mut stream.conn else { return self.fail(Failure::new("connection_lost", "the connection was lost")) };
         let event = conn.next().await;
-        let begin = |ready: &mut VecDeque<Entry>, columns| {
+        let begin = |ready: &mut VecDeque<Entry>, columns, held| {
             if !begun {
-                ready.push_back(Entry::Begin { step, columns });
+                ready.push_back(Entry::Begin { step, columns, held });
             }
         };
         match event {
-            Ok(Event::Columns(columns, _)) => {
-                stream.wrote(columns_size(&columns));
-                begin(&mut self.ready, columns);
-            }
-            Ok(Event::Rows(rows, held)) => {
+            Ok(Event::Columns(columns, held)) => {
                 stream.wrote(held.size());
-                self.held = Some(held);
-                self.ready.extend(rows.into_iter().map(Entry::Row));
+                begin(&mut self.ready, columns, Some(held));
+            }
+            Ok(Event::Rows(rows, mut held)) => {
+                stream.wrote(held.size());
+                self.ready.extend(rows.into_iter().map(|row| {
+                    let its = held.split(row_size(&row));
+                    Entry::Row(row, its)
+                }));
             }
             Ok(Event::End(Ok(ran))) => {
-                begin(&mut self.ready, vec![]);
+                begin(&mut self.ready, vec![], None);
                 stream.after(None);
                 stream.wrote(STEP);
                 self.ready.push_back(Entry::End(ran));

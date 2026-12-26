@@ -22,6 +22,9 @@ pub use copy::{DumpFormat, dump, import};
 pub use query::{Query, QueryAnswer, QueryError, Statement, query};
 
 use axum::Router;
+use axum::body::{Body, Bytes, HttpBody};
+use axum::extract::{FromRequestParts, Request};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -29,6 +32,7 @@ use serde_json::json;
 use sqlite_worker::{Budget, Db, Full, Hold, Pool, Share, Who};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::time::Instant;
 
 /// The databases of a node: sqlite-control's side.
 #[async_trait::async_trait]
@@ -123,6 +127,102 @@ impl IntoResponse for Refused {
     }
 }
 
+/// The way in, the same for every request of these databases, whichever route it arrives on: it has a place among those served at
+/// a time, and its body is counted as it comes and has to be here in time.
+///
+/// The routes of [`Server::router`] go through it by themselves. Whatever reads a request's body before them, or serves these
+/// databases beside them, does it inside [`Intake::enter`].
+pub struct Intake {
+    memory: Arc<Budget>,
+    requests: Arc<Budget>,
+    body_time: Duration,
+    read_time: Duration,
+    answer_time: Duration,
+}
+
+/// Bytes, counted for as long as anything has them.
+struct Held(Bytes, #[allow(dead_code)] Hold);
+
+impl AsRef<[u8]> for Held {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// Goes with a request that came through [`Intake::enter`]. (It's never sent to another node, which counts its own.)
+#[derive(Clone, Copy)]
+struct Entered {
+    /// Its body is here, and counted.
+    whole: bool,
+}
+
+impl Intake {
+    /// `run` a request for `who`'s database, once its body is here if that has at most `kept` bytes; a longer one, or one that
+    /// doesn't say how long it is, stays a stream for `run` to read (an import), or to be sent on. The request keeps its place
+    /// until its client has the answer, or doesn't read on. One that came through here already just runs.
+    pub async fn enter<F: Future<Output = Response>>(&self, who: &Who, kept: usize, req: Request, run: impl FnOnce(Request) -> F) -> Response {
+        if req.extensions().get::<Entered>().is_some() {
+            return run(req).await;
+        }
+        let place = match self.requests.take(who, 1) {
+            Ok(place) => place,
+            Err(full) => return Refused::from(full).into_response(),
+        };
+        let (mut parts, mut body) = req.into_parts();
+        let whole = body.size_hint().exact().is_some_and(|n| n <= kept as u64);
+        if whole {
+            body = match self.body(who, body, kept).await {
+                Ok((bytes, hold)) => Bytes::from_owner(Held(bytes, hold)).into(),
+                Err(e) => return e.into_response(),
+            };
+        }
+        parts.extensions.insert(Entered { whole });
+        let answer = run(Request::from_parts(parts, body)).await;
+        out::relayed(answer, place, Instant::now() + self.answer_time, self.read_time)
+    }
+
+    async fn body(&self, who: &Who, mut body: Body, most: usize) -> Result<(Bytes, Hold), Refused> {
+        use http_body_util::BodyExt;
+        let until = Instant::now() + self.body_time;
+        let says = body.size_hint().exact().and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::MAX);
+        let (mut all, mut held) = (Vec::new(), self.memory.take(who, 0)?);
+        loop {
+            let frame = tokio::time::timeout_at(until, body.frame()).await.map_err(|_| Refused::late("the request's body took too long to arrive"))?;
+            let Some(frame) = frame else { break };
+            let Ok(frame) = frame else { return Err(Refused::invalid("the request's body didn't arrive whole")) };
+            let Ok(data) = frame.into_data() else { continue };
+            let length = all.len() + data.len();
+            if length > most {
+                return Err(Refused::too_large("the request", most));
+            }
+            if length > held.size() {
+                // (The buffer grows by half each time, up to what was announced: never by that alone.)
+                let size = length.max((held.size() / 2 * 3).min(says).min(most));
+                held.grow(size - held.size())?;
+                all.reserve_exact(size - all.len());
+            }
+            all.extend_from_slice(&data);
+        }
+        all.shrink_to_fit();
+        held.shrink_to(all.len());
+        Ok((all.into(), held))
+    }
+}
+
+/// What a route needs of a request besides its body.
+struct Door {
+    headers: HeaderMap,
+    entered: Option<Entered>,
+}
+
+impl<T: Sync> FromRequestParts<T> for Door {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &T) -> Result<Self, Self::Rejection> {
+        Ok(Door { headers: parts.headers.clone(), entered: parts.extensions.get().copied() })
+    }
+}
+
 /// The bounds of what clients can ask of a node (docs/databases/README.md, "What a node gives away").
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -146,7 +246,10 @@ pub struct Config {
     pub hello_time: Duration,
     /// A stream that isn't used for this long is closed, and with it the database can go to sleep.
     pub stream_idle: Duration,
-    /// The same while it holds the database's write lock, which others wait for.
+    /// A WebSocket that has SQL stored, but asks for nothing for this long, is closed: its client makes a new one. (The others may
+    /// say nothing for as long as they like.)
+    pub store_idle: Duration,
+    /// A stream that isn't used for this long while it holds the database's write lock, which others wait for, is closed.
     pub writer_idle: Duration,
     /// How long an interactive transaction may hold the write lock altogether.
     pub writer_time: Duration,
@@ -157,7 +260,7 @@ pub struct Config {
     pub streams: Share,
     /// WebSockets at a time. Idle ones cost memory only.
     pub sockets: Share,
-    /// WebSockets at a time that haven't said who they are.
+    /// WebSockets at a time that haven't said who they are. One more than these takes the place of the oldest of them.
     pub strangers: usize,
 }
 
@@ -175,11 +278,12 @@ impl Default for Config {
             load_time: s(300),
             hello_time: s(10),
             stream_idle: s(10),
+            store_idle: s(60),
             writer_idle: s(5),
             writer_time: s(30),
-            requests: Share { node: 1024, owner: 256, database: 128 },
-            streams: Share { node: 8192, owner: 2048, database: 1024 },
-            sockets: Share { node: 50_000, owner: 10_000, database: 5000 },
+            requests: Share { node: 4096, owner: 256, database: 128 },
+            streams: Share { node: 8192, owner: 1024, database: 1024 },
+            sockets: Share { node: 50_000, owner: 5000, database: 5000 },
             strangers: 2000,
         }
     }
@@ -188,12 +292,12 @@ impl Default for Config {
 pub struct Server {
     databases: Arc<dyn Databases>,
     cfg: Config,
-    /// The pool's: one budget of bytes for all that rolld holds for these databases.
+    /// The pool's: one budget of bytes for all that these databases' clients sent.
     memory: Arc<Budget>,
-    requests: Arc<Budget>,
+    intake: Arc<Intake>,
     streams: Arc<Budget>,
     sockets: Arc<Budget>,
-    strangers: Arc<tokio::sync::Semaphore>,
+    strangers: Arc<hrana::ws::Strangers>,
     /// Streams of Hrana over HTTP between two requests, by their baton.
     waiting: parking_lot::Mutex<std::collections::HashMap<String, (stream::Stream, tokio::task::AbortHandle)>>,
 }
@@ -212,10 +316,10 @@ impl Server {
         Arc::new(Server {
             databases,
             memory: pool.memory().clone(),
-            requests: Budget::new(cfg.requests),
+            intake: Arc::new(Intake { memory: pool.memory().clone(), requests: Budget::new(cfg.requests), body_time: cfg.body_time, read_time: cfg.read_time, answer_time: cfg.copy_time }),
             streams: Budget::new(cfg.streams),
             sockets: Budget::new(cfg.sockets),
-            strangers: Arc::new(tokio::sync::Semaphore::new(cfg.strangers)),
+            strangers: hrana::ws::Strangers::new(cfg.strangers),
             cfg,
             waiting: Default::default(),
         })
@@ -241,46 +345,37 @@ impl Server {
             .with_state(self.clone())
     }
 
+    /// The way in for requests that arrive elsewhere on this node.
+    pub fn intake(&self) -> &Arc<Intake> {
+        &self.intake
+    }
+
     /// Whose request it is, and its place among those served at a time.
-    async fn admit(&self, headers: &HeaderMap) -> Result<(Caller, Hold), Refused> {
-        let caller = self.databases.find(host(headers), bearer(headers)).await?;
-        let place = self.requests.take(&caller.who(), 1)?;
+    async fn admit(&self, door: &Door) -> Result<(Caller, Option<Hold>), Refused> {
+        let caller = self.databases.find(host(&door.headers), bearer(&door.headers)).await?;
+        let place = match door.entered {
+            Some(_) => None,
+            None => Some(self.intake.requests.take(&caller.who(), 1)?),
+        };
         Ok((caller, place))
     }
 
     /// A request's body, counted as it comes.
-    async fn body(&self, who: &Who, body: axum::body::Body) -> Result<(bytes::Bytes, Hold), Refused> {
-        use http_body_util::BodyExt;
-        let until = tokio::time::Instant::now() + self.cfg.body_time;
-        let (mut body, mut all, mut held) = (body, Vec::new(), self.memory.take(who, 0)?);
-        loop {
-            let frame = tokio::time::timeout_at(until, body.frame()).await.map_err(|_| Refused::late("the request's body took too long to arrive"))?;
-            let Some(frame) = frame else { break };
-            let Ok(frame) = frame else { return Err(Refused::invalid("the request's body didn't arrive whole")) };
-            let Ok(data) = frame.into_data() else { continue };
-            if all.len() + data.len() > self.cfg.body_bytes {
-                return Err(Refused::too_large("the request", self.cfg.body_bytes));
-            }
-            // (A buffer that grows is up to twice as large as what is in it.)
-            held.grow(2 * data.len())?;
-            all.extend_from_slice(&data);
+    async fn body(&self, door: &Door, who: &Who, body: Body) -> Result<(Bytes, Hold), Refused> {
+        let most = self.cfg.body_bytes;
+        if !door.entered.is_some_and(|e| e.whole) {
+            return self.intake.body(who, body, most).await;
         }
-        held.shrink_to(all.len());
-        Ok((all.into(), held))
+        // (It's here. What it becomes is counted when the bytes, which are counted by themselves, are gone.)
+        let body = axum::body::to_bytes(body, most).await.map_err(|_| Refused::too_large("the request", most))?;
+        let held = self.memory.take(who, body.len())?;
+        Ok((body, held))
     }
 
     /// Read what was sent, counted as what it becomes.
-    fn read<T>(&self, (body, mut held): (bytes::Bytes, Hold), read: impl FnOnce(&[u8]) -> Result<T, String>) -> Result<(T, Hold), Refused> {
-        let room = 2 * self.cfg.body_bytes;
-        // (No byte becomes more than this: an empty request of a pipeline is three.)
-        held.grow(room.min(body.len().saturating_mul(300)))?;
-        let (t, took) = room::within(room, || read(&body)).map_err(|e| match e {
-            room::Bad::TooLarge => Refused::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "the request holds too many values or statements: send it in parts"),
-            room::Bad::Invalid(e) => Refused::invalid(format!("the request can't be read: {e}")),
-        })?;
-        // (Texts take what they took in the body.)
-        held.shrink_to(took + body.len());
-        Ok((t, held))
+    fn read<T>(&self, (body, held): (Bytes, Hold), read: impl FnOnce(&[u8]) -> Result<T, String>) -> Result<(T, Option<Hold>), Refused> {
+        // (Its texts take what they took in the body, which goes.)
+        room::within(Some(held), || read(&body))
     }
 }
 

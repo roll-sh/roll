@@ -7,9 +7,6 @@ use libsqlite3_sys as ffi;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::time::{Duration, Instant};
 
-/// Rows go to rolld in frames of about this size.
-const FRAME: usize = 64 << 10;
-
 /// PRAGMAs a tenant may use besides those the file answers (`vfs::ANSWERED`): about the database, ...
 const TELLING: &[&str] = &[
     "analysis_limit", "application_id", "auto_vacuum", "collation_list", "compile_options", "data_version", "database_list", "encoding", "foreign_key_check", "foreign_key_list", "freelist_count", "function_list",
@@ -313,7 +310,7 @@ impl Sql {
                 return Ok(true);
             }
             wire::put_row(rows, &row);
-            if rows.len() >= FRAME {
+            if rows.len() >= wire::FRAME {
                 self.send_rows(rows)?;
                 rows.clear();
             }
@@ -353,7 +350,7 @@ impl Sql {
 
     fn send_rows(&self, rows: &[u8]) -> Result<(), SqlError> {
         let c = self.connection();
-        wire::send_raw(&mut &*c.socket, &FromWorker::Rows { version: c.version }, rows).map_err(|e| refuse(ffi::SQLITE_INTERRUPT, e.to_string()))
+        rows.chunks(wire::FRAME).try_for_each(|piece| wire::send_raw(&mut &*c.socket, &FromWorker::Rows { version: c.version }, piece)).map_err(|e| refuse(ffi::SQLITE_INTERRUPT, e.to_string()))
     }
 
     fn send(&self, message: &FromWorker) -> Result<(), SqlError> {

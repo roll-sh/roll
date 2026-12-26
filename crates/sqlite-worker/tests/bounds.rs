@@ -39,29 +39,40 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static COUNTING: Counting = Counting;
 
+/// A frame of the worker's, whatever is in it. False: rolld doesn't listen any more.
+fn say(message: &[u8], raw: &[u8]) -> bool {
+    let mut frame = [(message.len() as u32).to_le_bytes(), (raw.len() as u32).to_le_bytes()].concat();
+    frame.extend(message);
+    frame.extend(raw);
+    let mut left = &frame[..];
+    while !left.is_empty() {
+        // (The nursery's socket was 0, closed after the fork: the first connection's takes its number.)
+        match unsafe { libc::write(0, left.as_ptr() as *const _, left.len()) } {
+            n if n > 0 => left = &left[n as usize..],
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Code of a tenant's in the worker.
 fn probe(what: &str) -> String {
     match what {
         // `Rows` frames made of rows with a NULL: 5 bytes each on the wire.
         "flood" => {
-            let fd = 0; // (The nursery's socket was 0, closed after the fork: the first connection's takes its number.)
-            let raw = [1u8, 0, 0, 0, 0].repeat(6 << 20);
-            let message = [5u8, 0];
-            let mut frame = (message.len() as u32).to_le_bytes().to_vec();
-            frame.extend((raw.len() as u32).to_le_bytes());
-            frame.extend(message);
-            frame.extend(raw);
-            for _ in 0..3 {
-                let mut at = 0;
-                while at < frame.len() {
-                    let n = unsafe { libc::write(fd, frame[at..].as_ptr() as *const _, frame.len() - at) };
-                    if n <= 0 {
-                        return "stopped".into();
-                    }
-                    at += n as usize;
-                }
+            let rows = [1u8, 0, 0, 0, 0].repeat(12_000);
+            if (0..2000).all(|_| say(&[5, 0], &rows)) { "sent" } else { "stopped" }.into()
+        }
+        // It ends its request itself, and says what that cost: 2^64 - 1 rows read, and as many written.
+        "bill" => {
+            let mut message = vec![6u8, 1, 2, 0, 1, 0, 0, 0];
+            for _ in 0..2 {
+                message.extend([0xff; 9]);
+                message.push(1);
             }
-            "sent".into()
+            say(&message, &[]);
+            std::thread::sleep(Duration::from_millis(500));
+            String::new()
         }
         "threads" => {
             let mut n = 0;
@@ -124,6 +135,64 @@ async fn a_worker_cannot_fill_rollds_memory() {
     let took = (PEAK.load(Relaxed) - before) >> 20;
     println!("flood: rolld's side held {took} MB for an answer bounded at 32 MB, {:?}", r.map(|a| a.rows.len()));
     assert!(took < 200, "{took} MB");
+}
+
+/// Answers that are too large to be held at once are made one after the other, and nobody else loses anything by it.
+#[tokio::test(flavor = "multi_thread")]
+async fn large_answers_take_turns() {
+    let _turn = TURN.lock().await;
+    let pool = pool(|_| {});
+    let db = Db::open(&pool, common::database().await, |_| {}).unwrap();
+    let mut beside = db.connect().await.unwrap();
+    beside.sequence("CREATE TABLE t(n); BEGIN IMMEDIATE; INSERT INTO t VALUES (1)".into(), BOUNDS).await.unwrap();
+    let start = Instant::now();
+    let mut all = tokio::task::JoinSet::new();
+    for _ in 0..16 {
+        let db = db.clone();
+        all.spawn(async move {
+            let mut c = db.connect().await.map_err(|e| e.to_string())?;
+            let a = c.execute(Statement::new("WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 7) SELECT zeroblob(3000000) FROM s", vec![]), Bounds { time_ms: 60_000, ..BOUNDS }).await;
+            a.map(|a| a.rows.len()).map_err(|e| e.to_string())
+        });
+    }
+    let said = all.join_all().await;
+    println!("budget: 16 answers of 28 MB at once took {:?}", start.elapsed());
+    assert!(said.iter().all(|a| *a == Ok(7)), "{said:?}");
+    run(&mut beside, "COMMIT").await.unwrap();
+}
+
+/// One for which there is no room in time ends alone, with the connection it's on.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_without_room_costs_only_its_connection() {
+    let _turn = TURN.lock().await;
+    let pool = pool(|c| c.answers[1].1 = Share { node: 4 << 20, owner: 4 << 20, database: 4 << 20 });
+    let db = Db::open(&pool, common::database().await, |_| {}).unwrap();
+    let mut beside = db.connect().await.unwrap();
+    beside.sequence("CREATE TABLE t(n); BEGIN IMMEDIATE; INSERT INTO t VALUES (1)".into(), BOUNDS).await.unwrap();
+    let some = "SELECT randomblob(1000000)";
+    let (mut holds, mut waits) = (db.connect().await.unwrap(), db.connect().await.unwrap());
+    let held = run(&mut holds, some).await.unwrap();
+    let r = waits.execute(Statement::new(some, vec![]), Bounds { time_ms: 500, ..BOUNDS }).await;
+    assert!(matches!(&r, Err(Error::Lost(why)) if why.contains("no room")), "{r:?}");
+    run(&mut beside, "COMMIT").await.unwrap();
+    drop((held, holds));
+    assert_eq!(run(&mut db.connect().await.unwrap(), some).await.unwrap().rows.len(), 1);
+    // Small ones never needed that room.
+    assert_eq!(run(&mut beside, "SELECT * FROM t").await.unwrap().rows.len(), 1);
+    drop((waits, beside));
+}
+
+/// What a worker says a request cost is bounded by what it can have done in its time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_cannot_write_its_own_bill() {
+    let _turn = TURN.lock().await;
+    let billed = Arc::new(AtomicUsize::new(0));
+    let sum = billed.clone();
+    let db = Db::open(&pool(|_| {}), common::database().await, move |u| _ = sum.fetch_max(u.rows_read.max(u.rows_written) as usize, Relaxed)).unwrap();
+    let mut c = db.connect().await.unwrap();
+    let r = run(&mut c, "SELECT roll_probe('bill')").await.map(|_| ());
+    println!("bill: {r:?}; {} rows", billed.load(Relaxed));
+    assert!(billed.load(Relaxed) < 20_000_000_000, "{}", billed.load(Relaxed));
 }
 
 /// Nor the node's threads.
