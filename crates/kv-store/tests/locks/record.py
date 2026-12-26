@@ -8,6 +8,7 @@ Each session is a client of its own. After a step, whatever sessions answered si
 are InnoDB's locks (performance_schema.data_locks), for people: the test skips them.
 """
 import queue, re, shlex, subprocess, sys, threading, time
+from concurrent.futures import ThreadPoolExecutor
 
 class Session:
     def __init__(self, cmd):
@@ -63,6 +64,7 @@ def sql(t, op):
         return f"{verb} into {t} values ({w[1]}, {kv.get('k', w[1])}, {kv.get('u', w[1])}, 0){dup}"
     col, index = COL[w[1]]
     cond = where(col, w[2])
+    if "if" in w: cond += " and " + w[w.index("if") + 1].replace("=", " = ")
     if w[0] == "update": return f"update {t} force index ({index}) set v = v + 1 where {cond}"
     if w[0] == "delete": return f"delete {t} from {t} force index ({index}) where {cond}"
     assert w[0] == "read", op
@@ -76,42 +78,50 @@ def sql(t, op):
     if "skip" in rest: s += " skip locked"
     return s
 
+def settle(ctl, s):
+    """Until it has answered, or InnoDB says it waits for a lock."""
+    end = time.time() + 20
+    while time.time() < end:
+        if r := s.poll(0.02): return r
+        if s.timeout: continue
+        if ctl.ask(f"select count(*) from performance_schema.data_lock_waits where requesting_thread_id = {s.thread}") != ["0"]:
+            return s.poll(0.02)
+    raise SystemExit("neither answered nor waits")
+
+def scenario(cmd, i, block):
+    out, t, ctl = [], f"t{i}", Session(cmd)
+    ctl.ask("use locks")
+    ctl.ask(f"drop table if exists {t}; create table {t} (id int primary key, k int, u int, v int, key k (k), unique key u (u))")
+    ctl.ask(f"insert into {t} values (10,10,10,0),(20,20,20,0),(30,30,30,0)")
+    ses, ids = {}, {}
+    for line in block.splitlines():
+        out.append(line)
+        if line.startswith("#"): continue
+        who, op = line.split(None, 1)
+        if who not in ses:
+            s = ses[who] = Session(cmd)
+            s.ask("use locks")
+            s.thread, s.timeout = s.ask("select ps_current_thread_id()")[0], False
+            ids[s.thread] = who
+        s = ses[who]
+        if s.waiting: raise SystemExit(f"{block}\n{who} still waits at: {line}")
+        s.send(sql(t, op))
+        r = settle(ctl, s)
+        out.append(f"  {who} {r or 'waits'}")
+        if op.startswith("timeout"): s.timeout = True
+        for n in [n for n in sorted(ses) if n != who] + [who]:
+            if ses[n].waiting and (r2 := settle(ctl, ses[n])): out.append(f"  {n} {r2}")
+        for l in ctl.ask("select thread_id, index_name, lock_mode, lock_status, ifnull(lock_data, '') from performance_schema.data_locks "
+                         f"where object_name = '{t}' and index_name is not null order by 1, 2, 5"):
+            a = l.split("\t")
+            out.append(f"  | {ids.get(a[0], '?')} {a[1]} {a[2]} {a[3]} {a[4]}")
+    for s in [ctl, *ses.values()]: s.p.kill()
+    return "\n".join(out) + "\n"
+
 def main():
     cmd = sys.argv[1]
-    ctl = Session(cmd)
-    ctl.ask("create database if not exists locks; use locks")
-    ctl.ask("set session transaction isolation level read uncommitted")
-    blocks = [b for b in re.split(r"\n\s*\n", sys.stdin.read()) if any(l and l[0] != "#" for l in b.splitlines())]
-    for i, block in enumerate(blocks):
-        t = f"t{i}"
-        ctl.ask(f"drop table if exists {t}; create table {t} (id int primary key, k int, u int, v int, key k (k), unique key u (u))")
-        ctl.ask(f"insert into {t} values (10,10,10,0),(20,20,20,0),(30,30,30,0)")
-        ses, ids = {}, {}
-        for line in block.splitlines():
-            if line.startswith("#"):
-                print(line)
-                continue
-            who, op = line.split(None, 1)
-            if who not in ses:
-                ses[who] = Session(cmd)
-                ses[who].ask("use locks")
-                ids[ses[who].ask("select ps_current_thread_id()")[0]] = who
-            print(line)
-            if ses[who].waiting: raise SystemExit(f"{block}\n{who} still waits at: {line}")
-            ses[who].send(sql(t, op))
-            r = ses[who].poll(1.9 if "timeout" in block else 0.25)
-            said = set()
-            print(f"  {who} {r or 'waits'}")
-            if r: said.add(who)
-            time.sleep(0.03)
-            for n in sorted(ses):
-                if n != who and ses[n].waiting and (r2 := ses[n].poll(0.2)): print(f"  {n} {r2}"); said.add(n)
-            if who not in said and (r2 := ses[who].poll(0.05)): print(f"  {who} {r2}")
-            for l in ctl.ask("select thread_id, ifnull(index_name, 'table'), lock_mode, lock_status, ifnull(lock_data, '') "
-                             "from performance_schema.data_locks where object_name = '" + t + "' and index_name is not null order by 1, 2, 5"):
-                a = l.split("\t")
-                print(f"  | {ids.get(a[0], '?')} {a[1]} {a[2]} {a[3]} {a[4]}")
-        print()
-        for s in ses.values(): s.p.kill()
-        sys.stdout.flush()
+    blocks = [b for b in re.split(r"\n\s*\n", sys.stdin.read().strip()) if b]
+    Session(cmd).ask("create database if not exists locks")
+    with ThreadPoolExecutor(8) as pool:
+        for text in pool.map(lambda b: scenario(cmd, *b), enumerate(blocks)): print(text)
 main()

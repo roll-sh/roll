@@ -205,7 +205,9 @@ pub enum OnLocked {
 /// A read that locks what it visits, and sees the newest committed rows (and its own changes)
 /// whatever the transaction's snapshot. What is locked is what InnoDB locks: with REPEATABLE
 /// READ and SERIALIZABLE each visited record and the gap before it, and the gap after the
-/// last; with the others only the records.
+/// last; with the others only the records. Where no key fits between the range's end and a
+/// record there is no gap to lock: a whole key of a unique index ([`KeyRange::point`]) that is found
+/// is locked alone.
 #[derive(Clone, Debug)]
 pub struct LockScan {
     /// The index scanned.
@@ -214,8 +216,6 @@ pub struct LockScan {
     pub direction: Direction,
     pub mode: LockMode,
     pub on_locked: OnLocked,
-    /// `range` is one whole key of a unique index: a row that is found is locked without its gap.
-    pub unique_point: bool,
     /// For UPDATE at READ COMMITTED: a row someone else has locked is given as last committed
     /// with [`LockedRow::locked`] false instead of waiting. If it matches, call
     /// [`crate::LockCursor::lock_current`]; if not, go on.
@@ -236,6 +236,15 @@ pub enum Inserted {
     Yes,
     /// The key has a row, now locked as asked; this is its value. Nothing was written.
     Duplicate(Bytes),
+}
+
+/// How an insert locks the row it finds under its key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DuplicateLock {
+    /// Exclusive for REPLACE and ON DUPLICATE KEY UPDATE, else shared.
+    pub mode: LockMode,
+    /// With the gap before it: InnoDB does so in secondary indexes, at every isolation level.
+    pub gap: bool,
 }
 
 /// InnoDB's table locks. An id is the engine's: a table's, or a metadata lock's, all of them

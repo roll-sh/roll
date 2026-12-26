@@ -526,3 +526,80 @@ B read pk .. x skip
 B insert 12
 B insert 17
 A commit
+
+# backwards, from a record to a record
+A begin
+A read pk 10..20 x desc
+B begin
+B insert 5
+B insert 25
+A commit
+
+# backwards at read committed
+A begin rc
+A read pk 10<..20 x desc
+B begin
+B read pk 10 x nowait
+B insert 15
+B insert 25
+A commit
+
+# a non-unique index without a match: the gap
+A begin
+A read k 15 x
+B begin
+B read pk 20 x nowait
+B insert 16 k=17
+A commit
+
+# a non-unique index, backwards
+A begin
+A read k 20 x desc
+B begin
+B read k 10 x nowait
+B insert 25
+A commit
+
+# a delete of a range
+A begin
+A delete pk 15..25
+B begin
+B read pk 20 x skip
+B insert 17
+A commit
+C read pk ..
+
+# read committed: an update looks at a locked row as it was committed, and waits only if that matches
+A begin
+A update pk 20
+B begin rc
+B update pk .. if v=1
+C begin rc
+C update pk .. if v=0
+A commit
+C commit
+D read pk ..
+
+# repeatable read: an update waits for every row it passes
+A begin
+A update pk 20
+B begin
+B update pk .. if v=1
+A commit
+B commit
+C read pk ..
+
+# read committed: rows that don't match are let go
+A begin rc
+A read pk .. x if v=5
+B begin
+B read pk .. x nowait
+A commit
+
+# repeatable read: rows that don't match stay locked
+A begin
+A read pk .. x if v=5
+B begin
+B read pk 20 x nowait
+B insert 40
+A commit

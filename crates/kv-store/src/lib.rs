@@ -15,7 +15,7 @@
 //! ```text
 //! let sp = tx.statement();                       a new snapshot at READ COMMITTED
 //! tx.lock_table(t, TableLock::IntentionExclusive).await?;
-//! match tx.insert(&primary, key, row, LockMode::Shared).await? { Yes, Duplicate(old) => 1062 }
+//! match tx.insert(&primary, key, row, lock).await? { Yes, Duplicate(old) => 1062 }
 //! on an error: tx.rollback_to(sp)                (after Deadlock or Ended there is no transaction)
 //! ```
 
@@ -192,10 +192,10 @@ impl Tx {
         todo!()
     }
 
-    /// Insert a row or an index entry whose key must be new. An existing row is locked in
-    /// `duplicate` mode: [`LockMode::Exclusive`] for REPLACE and ON DUPLICATE KEY UPDATE. Waits for a
-    /// transaction that has locked the gap, or has written the key and isn't over.
-    pub async fn insert(&self, _index: &Span, _key: Bytes, _value: Bytes, _duplicate: LockMode) -> Result<Inserted> {
+    /// Insert a row or an index entry whose key must be new. An existing row is locked as
+    /// `duplicate` says. Waits for a transaction that has locked the gap, or has written the key
+    /// and isn't over.
+    pub async fn insert(&self, _index: &Span, _key: Bytes, _value: Bytes, _duplicate: DuplicateLock) -> Result<Inserted> {
         todo!()
     }
 
