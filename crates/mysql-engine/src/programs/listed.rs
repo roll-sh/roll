@@ -131,7 +131,7 @@ impl Session {
         let mut columns = vec![text_column(title, 64), text_column("sql_mode", 117), text_column(&format!("Create {title}"), 1024)];
         columns[2].flags.set(crate::api::ColumnFlags::NOT_NULL, false);
         columns.extend(collation_columns());
-        let text = if self.rights.sees_body(&r.made.definer) { s(r.create()?) } else { Value::Null };
+        let text = if self.rights.sees_body(&r.schema, &r.made.definer) { s(r.create()?) } else { Value::Null };
         let mut row = vec![s(&r.name), s(&r.made.sql_mode), text];
         row.extend(collations(&r.made));
         self.table(&columns, vec![row], more, sink).await
@@ -247,7 +247,7 @@ impl Session {
                         if !self.rights.sees_routine(r.kind() == Kind::Function, &Name { schema: r.schema.clone(), name: r.name.clone() }) {
                             continue;
                         }
-                        if table == "ROUTINES" { out.push(routine(&r, self.rights.sees_body(&r.made.definer))?) } else { params(&r, &mut out)? }
+                        if table == "ROUTINES" { out.push(routine(&r, self.rights.sees_body(&r.schema, &r.made.definer))?) } else { params(&r, &mut out)? }
                     }
                 }
             }

@@ -47,12 +47,24 @@ What `mysql-control` decides:
 - **In a cluster** any node greets a client and checks its password; the connection then goes on at the
   database's owner, the holder of the lease `mysql:db:<id>`. When a database moves, its connections
   follow at their next command, and the client sees one connection.
+  - A move waits up to 10 seconds for what runs and for open transactions, then ends them; new commands
+    of that database wait as long. So one client that is idle inside a transaction can hold up the others
+    for 10 seconds.
+  - A command goes to one node or none: the old one lets go of it only once the new one has said it takes it,
+    and the new one begins only when told so. If that breaks off in between, the client's connection ends.
+  - When a node dies, its clients' connections end, and the database is served elsewhere once the lease has
+    run out. A commit nobody answered may be stored or not, as with any lost connection.
+  - Storage decides which commits count; the lease decides who may answer. A node whose lease has run out
+    says nothing more, not even what it has just read.
 - Behind the edge MySQL's port is 3306 (`ROLL_EDGE_MYSQL`), and only TLS is let in. rolld's own port
   (`ROLL_MYSQL`, 53306) has none. `ROLL_MYSQL_CACHE_MB` is how much of a node's disk it may use.
 
 - **`KILL` and the process list** (`SHOW PROCESSLIST`) cover the database's connections at the node that
   serves it, which is all that are in use. One that fell asleep on another node before the database moved
   isn't listed until its next command brings it over.
+- **A database whose connections all sleep has no lease**, and wakes on whichever node its next command
+  comes to. So a new password, or a deleted user, ends the connections in use at once, and one that sleeps
+  at its next command.
 - A client that vanished is noticed within two minutes (TCP keepalive after 60 quiet seconds), and its
   locks are let go.
 - **Going to sleep**: a session with nothing open is put away 10 seconds after its last command, and a
@@ -79,12 +91,60 @@ What differs from MySQL:
 
 - **Events are kept and shown, and never run.** `CREATE EVENT` needs `DISABLE`: a schedule would have to wake a
   sleeping database, so an enabled one is an error that says so.
-- `:=` and a stored function in one expression are an error, as is `?` for an OUT parameter in a prepared
-  `CALL`; use `@variables` for both.
-- An INSERT through a join view `WITH CHECK OPTION` is an error.
+- `?` for an OUT parameter is an error in a prepared
+  `CALL`; use `@variables`.
 
 In a release build on the machine below, a trigger that sets a column adds about 10 µs to a row, a function call
 takes 17 µs, and a turn of a `WHILE` loop with one `SET` 17 µs.
+
+## Moving a database in and out
+
+A dump loads as it is, with the `mysql` client; nothing in it has to be edited:
+
+```sh
+mysqldump --single-transaction --routines --events --triggers --databases shop > shop.sql   # where it is now
+mysql "$DATABASE_URL" < shop.sql                                                             # here
+```
+
+`mysqldump` of 5.7, 8.0 and 8.4, MariaDB's `mariadb-dump`, phpMyAdmin's export and mydumper's files are loaded by
+`crates/mysql-engine/tests/dumps.rs`, and what is there then is compared with the real MySQL 8.4.13 after the same
+dump. What such files say that is a server's own matter is taken and changes nothing:
+
+- **`SET sql_log_bin`, `gtid_purged`, `gtid_next`**: there is no binary log. They keep their own values.
+- **`DEFINER=…`** is kept as it is written, with a warning when there is no such user. What runs with a definer's
+  rights (views, triggers, routines, unless they say `SQL SECURITY INVOKER`) is error 1449 until that user exists:
+  `CREATE USER 'app'@'%'`, with the rights it had, before or after the load.
+- **`ENGINE=MyISAM`**, `DISABLE KEYS` and the like: every table is the one kind there is.
+- **An enabled event** of a dump is kept as `DISABLED`, with a warning: see above.
+- **MariaDB's own**: its `uca1400` collations become MySQL's `0900` ones, and the values it writes for generated
+  columns are compared with what is computed. Its first line, about a sandbox mode, is for its own client: other
+  `mysql` clients may stop at it, so leave it out (`tail -n +2`).
+
+**A file of rows** (CSV, `mysqldump --tab`, `mysqlimport --local`) goes in with `LOAD DATA LOCAL INFILE`, in one
+transaction: `mysql --local-infile=1`, or the driver's own switch for it. As in MySQL, LOCAL takes a value that
+doesn't fit or a duplicate with a warning, as `INSERT IGNORE` does; read `SHOW WARNINGS`. There are no files on the
+server: `LOAD DATA` without LOCAL and `SELECT … INTO OUTFILE` are errors.
+
+**When the connection drops**, the client says at which line (`ERROR 2013 … at line 188`). Every statement before
+that line is there; the one on it is there whole or not at all. Loading the same file again from its start is always
+right, because a dump drops each table before it makes it.
+
+The other way, `mysqldump`, `mariadb-dump` and `mydumper` dump from here as from any server, and
+`crates/mysql-engine/tests/dumps/out.sh` loads what they made into the real MySQL and asks both the same questions.
+
+## Partitions
+
+`PARTITION BY` RANGE, LIST, HASH, KEY and their COLUMNS and LINEAR forms, partitions within partitions, and ALTER
+TABLE's changes of them work as MySQL's. A partition is the first part of every key of its table, so that:
+
+- a query reads only the partitions its conditions leave, in the table and in every index;
+- `DROP`, `TRUNCATE PARTITION` and dropping a table cost the same whatever is in them; `ADD` and `COALESCE PARTITION`
+  of a HASH or KEY table write all of its rows again, as does `REORGANIZE` those of its partitions, and `EXCHANGE
+  PARTITION` those of both sides;
+- a partitioned table has no foreign keys and no FULLTEXT index, as in MySQL.
+
+KEY has a hash of its own: which partition a row is in may be another than in MySQL. Answers
+don't depend on it, but `SELECT … PARTITION (p0)` of a KEY table does.
 
 ## Better on purpose
 
@@ -92,6 +152,8 @@ Where MySQL's answer is a limit of how it is built, and nobody can rely on it:
 
 - `MATCH … AGAINST` finds the rows a transaction itself wrote. MySQL finds them after `COMMIT`.
 - A temporary table can be named twice in a query. MySQL answers 1137, "Can't reopen table".
+- `REORGANIZE PARTITION` of a LIST table that leaves out a value some row has is an error. MySQL drops those rows and
+  says nothing.
 
 ## Transactions nobody uses
 
@@ -188,5 +250,6 @@ reopen it: real statements whose planning alone takes over about 5 ms.
 ## Tests
 
 `pnpm test:mysql`. The control plane's are in `mysql-control/tests/`: `api.rs` (`/v1/mysql`),
-`sql.rs` (clients and the console on the real engine), `cluster.rs` (two nodes) and `idle.rs` (what an
+`sql.rs` (clients and the console on the real engine), `cluster.rs` (two nodes), `nodes.rs` (three nodes that
+freeze, leave and die under many clients, whose every answer is checked afterwards) and `idle.rs` (what an
 unused database costs).

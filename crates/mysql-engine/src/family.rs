@@ -17,7 +17,7 @@ use crate::walk::{Deep, nested};
 use kv_store::{Direction, KeyRange, LockMode, LockScan, OnLocked, Span};
 use mysql_types::codec::encode_key;
 use mysql_types::{Error, Result, Row, Type, Value, cast};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// A table of the family.
@@ -36,6 +36,8 @@ pub struct Family {
     pub members: HashMap<Name, Arc<Member>>,
     /// `foreign_key_checks`
     pub checks: bool,
+    /// Tables of it that whoever changes rows knows nothing of: an error doesn't tell of them.
+    pub hidden: HashSet<Name>,
 }
 
 /// Cascades in cascades: the server's limit.
@@ -62,7 +64,10 @@ pub fn definition(t: &Table, f: &ForeignKey) -> String {
     )
 }
 
-fn fails(code: u16, what: &str, t: &Table, f: &ForeignKey) -> Error {
+fn fails(family: &Family, code: u16, what: &str, t: &Table, f: &ForeignKey) -> Error {
+    if family.hidden.contains(&name_of(t)) || family.hidden.contains(&parent_of(f)) {
+        return Error::new(code, format!("Cannot {what}: a foreign key constraint fails"));
+    }
     let q = crate::show::quoted;
     Error::new(code, format!("Cannot {what}: a foreign key constraint fails ({}.{}, {})", q(&t.schema), q(&t.name), definition(t, f)))
 }
@@ -110,7 +115,7 @@ pub async fn has_parents(family: &Family, m: &Member, row: &[Value], before: Opt
         if values.iter().any(|(v, _)| v.is_null()) || before.is_some_and(|b| values_of(m, f.columns.iter().copied(), b) == values) {
             continue;
         }
-        let failed = || fails(1452, "add or update a child row", &m.rows.table, f);
+        let failed = || fails(family, 1452, "add or update a child row", &m.rows.table, f);
         let parent = family.members.get(&parent_of(f)).ok_or_else(failed)?;
         let columns = parent_columns(&parent.rows.table, f);
         let (index, key) = entries(parent, &columns, &values, cx)?.ok_or_else(failed)?;
@@ -165,7 +170,7 @@ pub fn tell_children<'s>(family: &'s Family, m: &'s Member, old: &'s [Value], ne
                     continue;
                 }
                 if matches!(action, Action::NoAction | Action::Restrict) {
-                    return Err(fails(1451, "delete or update a parent row", &child.rows.table, f));
+                    return Err(fails(family, 1451, "delete or update a parent row", &child.rows.table, f));
                 }
                 if depth >= MAX_DEPTH {
                     return Err(Error::new(3008, format!("Foreign key cascade delete/update exceeds max depth of {MAX_DEPTH}.")));

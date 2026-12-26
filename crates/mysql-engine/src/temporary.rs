@@ -41,6 +41,17 @@ impl Temporary {
 }
 
 impl Session {
+    /// Rows made for the statement that runs, under a name nobody can write; [`Session::forget_lent`] after it.
+    pub(crate) fn lend(&mut self, name: Name, made: Arc<Relation>) {
+        self.rights.own().write().unwrap().insert(name.clone());
+        self.temporary.0.insert(name, made);
+    }
+
+    pub(crate) fn forget_lent(&mut self, name: &Name) {
+        self.rights.own().write().unwrap().remove(name);
+        self.temporary.0.remove(name);
+    }
+
     /// A new one, still empty.
     pub(crate) async fn add_temporary(&mut self, name: Name, mut t: Table) -> Result<Arc<Table>> {
         self.rest.set(self.rest.bytes() + size(&t))?;

@@ -52,6 +52,8 @@ fn command(s: &S) -> Option<&'static str> {
         S::SetTransaction { .. } | S::Set(_) => "set_option",
         S::LockTables(_) => "lock_tables",
         S::UnlockTables => "unlock_tables",
+        S::LockInstance => "lock_instance",
+        S::UnlockInstance => "unlock_instance",
         S::Use(_) => "change_db",
         S::Prepare { .. } => "prepare_sql",
         S::Execute { .. } => "execute_sql",

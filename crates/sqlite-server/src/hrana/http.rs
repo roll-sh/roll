@@ -63,7 +63,7 @@ async fn pipeline(s: &Arc<Server>, door: Door, body: Body, encoding: Encoding) -
         let room = stream.room();
         let mut result = if closed {
             Err(Failure::new("STREAM_CLOSED", "the stream was closed by an earlier request"))
-        } else if room == 0 {
+        } else if room == 0 && !matches!(r, Request::Close) {
             Err(Failure::new("SQLITE_TOOBIG", "the answer is full: this wasn't run"))
         } else {
             closed = matches!(r, Request::Close);
@@ -124,16 +124,19 @@ async fn cursor(s: &Arc<Server>, door: Door, body: Body, encoding: Encoding) -> 
     tokio::spawn(async move {
         let _held = (place, read);
         stream.begin(CURSOR, &s.cfg);
-        if pour(&s, &mut stream, run, head, encoding, &out).await {
+        if let Some(goes_on) = pour(&s, &mut stream, run, head, encoding, &out).await {
             // (Before the body ends: the client goes on from there.)
-            s.park_as(stream, baton);
+            if goes_on {
+                s.park_as(stream, baton);
+            }
+            out.finish().await;
         }
     });
     Ok((content(encoding), body).into_response())
 }
 
-/// Write a batch's entries to a client as they come. False: it's gone.
-async fn pour(s: &Server, stream: &mut Stream, mut run: Run, mut piece: Vec<u8>, encoding: Encoding, out: &Out) -> bool {
+/// Write a batch's entries to a client as they come, and whether the stream can go on. `None`: the client is gone, or too slow.
+async fn pour(s: &Server, stream: &mut Stream, mut run: Run, mut piece: Vec<u8>, encoding: Encoding, out: &Out) -> Option<bool> {
     let mut held: Option<Hold> = None;
     loop {
         let entry = run.next(stream, &s.cfg).await;
@@ -154,16 +157,15 @@ async fn pour(s: &Server, stream: &mut Stream, mut run: Run, mut piece: Vec<u8>,
                 // What wasn't sent yet may be lost: it's left out.
                 piece.clear();
                 write(&mut piece, &Entry::Error(e));
-                out.send(piece).await;
-                return false;
+                return out.send(piece).await.then_some(false);
             }
             let _held = held.take();
             if !out.send(std::mem::take(&mut piece)).await {
-                return false;
+                return None;
             }
         }
         if over {
-            return true;
+            return Some(true);
         }
     }
 }

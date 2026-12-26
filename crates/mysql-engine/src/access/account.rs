@@ -96,6 +96,16 @@ pub struct Account {
     pub roles: Vec<(Who, bool)>,
     #[serde(default)]
     pub default_roles: BTreeSet<Who>,
+    /// Which accounts those roles are ([`Account::identity`]): another one of the name isn't granted.
+    #[serde(default)]
+    pub role_ids: Vec<(Who, u64)>,
+}
+
+impl Account {
+    /// What no other account ever has, made in SQL or through the API.
+    fn identity(&self) -> u64 {
+        self.managed.map_or(self.id, |at| at as u64 | 1 << 63)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -398,7 +408,16 @@ impl Known {
     pub fn roles_of(&self, a: &Account) -> BTreeSet<Who> {
         let mandatory = Settings::roles(&self.settings.mandatory_roles).unwrap_or_default();
         let its = a.roles.iter().map(|(r, _)| r.clone()).chain(mandatory);
-        its.filter(|r| *r != a.who && self.accounts.contains_key(r)).collect()
+        its.filter(|r| *r != a.who && r.user != ROLL && self.accounts.contains_key(r)).collect()
+    }
+
+    /// By a grant of its own, or through a role.
+    pub fn has_system_user(&self, who: &Who) -> bool {
+        self.closure([who.clone()]).iter().any(|a| a.grants.dynamic.contains_key("SYSTEM_USER"))
+    }
+
+    fn role_ids(&self, a: &Account) -> Vec<(Who, u64)> {
+        a.roles.iter().filter_map(|(r, _)| Some((r.clone(), self.accounts.get(r)?.identity()))).collect()
     }
 
     /// Those it has on when it logs in, or a view runs as it.
@@ -436,11 +455,12 @@ fn roll() -> Account {
 /// customer may do. Not there: files (FILE), the server's own process and settings (SHUTDOWN, SUPER,
 /// SYSTEM_VARIABLES_ADMIN), replication and its logs, tablespaces.
 pub fn full() -> Grants {
-    const THEIRS: [&str; 14] = [
-        "ALLOW_NONEXISTENT_DEFINER", "APPLICATION_PASSWORD_ADMIN", "CONNECTION_ADMIN", "FLUSH_OPTIMIZER_COSTS", "FLUSH_PRIVILEGES", "FLUSH_STATUS",
+    const THEIRS: [&str; 15] = [
+        "ALLOW_NONEXISTENT_DEFINER", "APPLICATION_PASSWORD_ADMIN", "BACKUP_ADMIN", "CONNECTION_ADMIN", "FLUSH_OPTIMIZER_COSTS", "FLUSH_PRIVILEGES", "FLUSH_STATUS",
         "FLUSH_TABLES", "FLUSH_USER_RESOURCES", "OPTIMIZE_LOCAL_TABLE", "ROLE_ADMIN", "SESSION_VARIABLES_ADMIN", "SET_ANY_DEFINER", "SHOW_ROUTINE", "XA_RECOVER_ADMIN",
     ];
-    let global = P::GLOBAL - P::FILE - P::SHUTDOWN - P::SUPER - P::REPLICATION - P::CREATE_TABLESPACE | P::GRANT;
+    // (REPLICATION CLIENT asks about replicas: there are none, and mydumper asks.)
+    let global = (P::GLOBAL - P::FILE - P::SHUTDOWN - P::SUPER - P::REPLICATION_SLAVE - P::CREATE_TABLESPACE) | P::GRANT;
     Grants { global, dynamic: THEIRS.iter().map(|d| (d.to_string(), true)).collect(), ..Grants::default() }
 }
 
@@ -495,8 +515,10 @@ impl Accounts {
 
     /// The control plane's users changed, or what is known may be wrong: read again when next asked.
     pub fn forget(&self) {
-        *self.known.lock().unwrap() = None;
+        // (Both under the lock: whoever puts a list there looks whether it is still what was read.)
+        let mut known = self.known.lock().unwrap();
         self.version.fetch_add(1, Ordering::AcqRel);
+        *known = None;
     }
 
     pub async fn known(&self) -> Result<Arc<Known>> {
@@ -544,6 +566,16 @@ impl Accounts {
                 known.accounts.insert(a.who.clone(), a);
             }
             known.accounts.insert(roll().who, roll().into());
+            // A role that was an account of the API goes with it, though there is a new one of its name.
+            let gone: Vec<Arc<Account>> = known.accounts.values().filter(|a| known.role_ids(a) != a.role_ids || a.roles.len() != a.role_ids.len()).cloned().collect();
+            for a in gone {
+                let mut a = (*a).clone();
+                let there = known.role_ids(&a);
+                a.role_ids.retain(|r| there.contains(r));
+                a.roles.retain(|(r, _)| a.role_ids.iter().any(|(its, _)| its == r));
+                a.default_roles.retain(|r| a.role_ids.iter().any(|(its, _)| its == r) || known.is_mandatory(r));
+                known.accounts.insert(a.who.clone(), a.into());
+            }
             let known = Arc::new(known);
             let mut at = self.known.lock().unwrap();
             // Somebody said meanwhile that it changed: once more.
@@ -600,6 +632,12 @@ impl Draft<'_> {
         if self.new.accounts.len() > MAX_ACCOUNTS {
             return Err(Error::unsupported(format!("more than {MAX_ACCOUNTS} users and roles in a database")));
         }
+        for a in self.new.accounts.values().cloned().collect::<Vec<_>>() {
+            let role_ids = self.new.role_ids(&a);
+            if role_ids != a.role_ids {
+                self.new.accounts.insert(a.who.clone(), Account { role_ids, ..(*a).clone() }.into());
+            }
+        }
         let gone: Vec<u64> = {
             let ids: BTreeSet<u64> = self.new.accounts.values().map(|a| a.id).collect();
             self.old.accounts.values().filter(|a| a.managed.is_none() && !ids.contains(&a.id)).map(|a| a.id).collect()
@@ -632,8 +670,13 @@ impl Draft<'_> {
             self.accounts.forget();
             return Err(from_store(e));
         }
-        self.new.version = self.accounts.version.fetch_add(1, Ordering::AcqRel) + 1;
-        *self.accounts.known.lock().unwrap() = Some(Arc::new(self.new));
+        {
+            let mut known = self.accounts.known.lock().unwrap();
+            let before = self.accounts.version.fetch_add(1, Ordering::AcqRel);
+            self.new.version = before + 1;
+            // A user of the API may be gone since the old list was read, and the new one was made of it.
+            *known = (before == self.old.version).then(|| Arc::new(self.new));
+        }
         if let Some(d) = &self.accounts.directory {
             for id in gone {
                 // A record nobody has an account for opens nothing, and the next of its name replaces it.
@@ -670,8 +713,8 @@ mod tests {
 
     #[test]
     fn of_the_patterns_that_fit_a_schema_the_first_counts() {
-        let mut g = Grants::default();
-        g.schemas = [("a%", P::INSERT), ("app", P::SELECT), ("app\\_x", P::DELETE)].map(|(s, p)| (s.to_string(), p)).into();
+        let schemas = [("a%", P::INSERT), ("app", P::SELECT), ("app\\_x", P::DELETE)].map(|(s, p)| (s.to_string(), p)).into();
+        let g = Grants { schemas, ..Grants::default() };
         assert_eq!(g.schema("app", false), P::SELECT);
         assert_eq!(g.schema("abc", false), P::INSERT);
         assert_eq!(g.schema("app_x", false), P::INSERT, "the wildcard comes first in a%");

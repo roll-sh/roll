@@ -56,6 +56,8 @@ impl std::fmt::Debug for Route {
 
 /// One tenure of a key on this node: from acquiring it to losing it.
 struct Tenure {
+    /// No other one of this process has it.
+    number: u64,
     inflight: AtomicUsize,
     /// When a guard was last granted or dropped (ms on [`clock::now`]): how long the key has
     /// been idle.
@@ -203,6 +205,11 @@ impl Guard {
         self.epoch
     }
 
+    /// The number of the stay on this node this guard was granted in ([`Cluster::tenure`]).
+    pub fn tenure(&self) -> u64 {
+        self.tenure.number
+    }
+
     /// Whether the key is still held under this guard's epoch, within its local deadline, and
     /// not being handed off. Long operations can check this before committing to more work;
     /// correctness must still come from compare-and-swap writes.
@@ -302,7 +309,8 @@ impl Inner {
 
     fn adopt(&self, st: &mut State, key: &str, epoch: i64, deadline: Duration, why: &str) {
         let (ending, _) = watch::channel(false);
-        let tenure = Arc::new(Tenure { inflight: AtomicUsize::new(0), last_active: AtomicU64::new(now_ms()), ending });
+        static NUMBERS: AtomicU64 = AtomicU64::new(1);
+        let tenure = Arc::new(Tenure { number: NUMBERS.fetch_add(1, Ordering::Relaxed), inflight: AtomicUsize::new(0), last_active: AtomicU64::new(now_ms()), ending });
         // Placement is computed on first use (no generation matches `u64::MAX`).
         st.held.insert(key.to_string(), Held { epoch, deadline, handoff: None, tenure, pref: (u64::MAX, true), retire: false });
         st.earliest = Some(st.earliest.map_or(deadline, |e| e.min(deadline)));
@@ -984,6 +992,16 @@ impl Cluster {
     pub fn epoch(&self, key: &str) -> Option<i64> {
         let st = self.inner.state.lock();
         st.held.get(key).filter(|h| h.deadline > clock::now()).map(|h| h.epoch)
+    }
+
+    /// The number of `key`'s stay on this node, if this node owns it: another one after every time
+    /// it was lost, and also while it's being handed off the same. To know whether nobody else had
+    /// the key since some moment, compare this and not the epoch: a lease that is given up
+    /// ([`Cluster::release_if_idle`], [`Cluster::retire`]) is deleted, and the next one's epoch is
+    /// 1 again. It means nothing to another process.
+    pub fn tenure(&self, key: &str) -> Option<u64> {
+        let st = self.inner.state.lock();
+        st.held.get(key).filter(|h| h.deadline > clock::now()).map(|h| h.tenure.number)
     }
 
     /// Every key this node owns, with its epoch.

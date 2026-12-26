@@ -1,0 +1,39 @@
+# Giving, taking, and who has a name next.
+root: create user keeper, plain, adm
+root: grant drop role on *.* to keeper
+keeper: drop role plain
+  ! 1227 42000 Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation
+root: select count(*) from mysql.user where user = 'plain'
+  | 1
+root: grant role_admin on *.* to adm
+adm: grant 'root'@'localhost' to adm
+  ! 1227 42000 Access denied; you need (at least one of) the SYSTEM_USER privilege(s) for this operation
+adm: set role 'root'@'localhost'
+  ! 3530 HY000 `root`@`localhost` is not granted to `adm`@`%`
+root: create database app
+root: create procedure app.p() select 'first'
+root: create user caller
+root: grant execute on procedure app.p to caller
+caller: call app.p()
+  | first
+root: drop database app
+root: create database app
+root: create procedure app.p() select 'another one'
+caller: call app.p()
+  | another one
+root: show grants for caller
+  | GRANT USAGE ON *.* TO `caller`@`%`
+  | GRANT EXECUTE ON PROCEDURE `app`.`p` TO `caller`@`%`
+root: create user maker, hradm, spare
+root: grant create user on *.* to hradm
+root: create definer = maker view app.mv as select 1 as a
+hradm: rename user maker to maker2
+  ! 4006 HY000 Operation RENAME USER failed for 'maker'@'%' as it is referenced as a definer account in a view.
+hradm: drop user maker
+  ! 4006 HY000 Operation DROP USER failed for 'maker'@'%' as it is referenced as a definer account in a view.
+root: drop user maker
+  ? Warning 4005 User 'maker'@'%' is referenced as a definer account in a view.
+hradm: create user maker
+  ! 4006 HY000 Operation CREATE USER failed for 'maker'@'%' as it is referenced as a definer account in a view.
+hradm: rename user spare to maker
+  ! 4006 HY000 Operation RENAME USER failed for 'maker'@'%' as it is referenced as a definer account in a view.
