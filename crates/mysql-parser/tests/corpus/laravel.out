@@ -1,0 +1,46 @@
+ok 0
+ok 0
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+1146 42S02 "Table 'ask_laravel.users' doesn't exist"
+1146 42S02 "Table 'ask_laravel.users' doesn't exist"
+1146 42S02 "Table 'ask_laravel.users' doesn't exist"
+1146 42S02 "Table 'ask_laravel.users' doesn't exist"
+1146 42S02 "Table 'ask_laravel.users' doesn't exist"
+1146 42S02 "Table 'ask_laravel.users' doesn't exist"
+1146 42S02 "Table 'ask_laravel.t' doesn't exist"
+1146 42S02 "Table 'ask_laravel.users' doesn't exist"
+1146 42S02 "Table 'ask_laravel.users' doesn't exist"
+1146 42S02 "Table 'ask_laravel.users' doesn't exist"
+1146 42S02 "Table 'ask_laravel.sessions' doesn't exist"
+1146 42S02 "Table 'ask_laravel.jobs' doesn't exist"
+1146 42S02 "Table 'ask_laravel.users' doesn't exist"
+1146 42S02 "Table 'ask_laravel.users' doesn't exist"
+1146 42S02 "Table 'ask_laravel.posts' doesn't exist"
+1146 42S02 "Table 'ask_laravel.users' doesn't exist"
+1146 42S02 "Table 'ask_laravel.orders' doesn't exist"
+1146 42S02 "Table 'ask_laravel.users' doesn't exist"
+1146 42S02 "Table 'ask_laravel.users' doesn't exist"
+1146 42S02 "Table 'ask_laravel.users' doesn't exist"
+1146 42S02 "Table 'ask_laravel.users' doesn't exist"
+ok 0
+ok 0
+ok 0
+ok 0
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+1146 42S02 "Table 'ask_laravel.users' doesn't exist"
+1146 42S02 "Table 'ask_laravel.users' doesn't exist"
+ok 0

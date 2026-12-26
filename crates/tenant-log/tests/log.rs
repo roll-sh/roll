@@ -132,6 +132,37 @@ async fn a_change_of_retention_from_another_node_does_not_fence_the_owner() {
     assert!(matches!(two.branch(T, "sqlite/b", At::Lsn(1), HOUR).await, Err(Error::OutOfHistory(_))));
 }
 
+/// Frames may name objects, when the state before them does.
+#[tokio::test]
+async fn a_kept_state_is_there_for_the_frames_after_it() {
+    let b = Bucket::new(8, Faults::default());
+    let one = Log::start("n1", b.objects(), LogConfig { quarantine: Duration::ZERO, ..quick() }).await.unwrap();
+    one.create(T, state(0, &[]), HOUR).await.unwrap();
+    let t = one.open(T).await.unwrap().tenant;
+    say(&t, "1").await;
+    // The first state of a history always stays, the next ones only if much lies between.
+    t.advance(state(1, &[])).await.unwrap();
+    let key = t.new_key("layer");
+    one.objects().put(&key, bytes("x")).await.unwrap();
+    t.advance_kept(state(1, &[&key])).await.unwrap();
+    say(&t, &format!("in {key}")).await;
+    t.advance(state(2, &[])).await.unwrap();
+    say(&t, "3").await;
+    // Stored in the same request as the close.
+    let puts = one.stats().puts;
+    t.close_with(Some(state(3, &[]))).await.unwrap();
+    assert_eq!(one.stats().puts - puts, 1);
+    for _ in 0..3 {
+        one.collect_garbage().await.unwrap();
+    }
+    assert!(one.objects().exists(&key).await.unwrap(), "a restore to 2 may need it");
+    one.branch(T, "sqlite/b", At::Lsn(2), HOUR).await.unwrap();
+    let mut o = one.open("sqlite/b").await.unwrap();
+    assert_eq!(o.state, state(1, &[&key]));
+    assert_eq!(texts(&mut o).await, [format!("in {key}")]);
+    assert_eq!(one.open(T).await.unwrap().state.covered, 3);
+}
+
 #[tokio::test]
 async fn a_branch_has_the_parent_at_any_moment_of_its_history() {
     let b = Bucket::new(6, Faults::default());
