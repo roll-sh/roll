@@ -3057,6 +3057,43 @@ impl Binder<'_, '_> {
         self.fold(e)
     }
 
+    /// An inlined function's body, some of whose parameters are constants now (inline_function simplifies what it put
+    /// in): immutable calls and casts over constants evaluated, a CASE's arms they rule out left out before
+    /// anything in them is.
+    fn fold_inlined(&mut self, e: Expr) -> Result<Expr> {
+        let e = match e {
+            Expr::Case { operand: None, whens, else_, ty } => {
+                let (mut kept, mut last) = (Vec::new(), None);
+                for (cond, res) in whens {
+                    match self.fold_inlined(cond)? {
+                        Expr::Const(Value::Bool(false) | Value::Null, _) => continue,
+                        Expr::Const(Value::Bool(true), _) => {
+                            last = Some(self.fold_inlined(res)?);
+                            break;
+                        }
+                        cond => kept.push((cond, self.fold_inlined(res)?)),
+                    }
+                }
+                let else_ = match (last, else_) {
+                    (Some(e), _) => Some(e),
+                    (None, Some(e)) => Some(self.fold_inlined(*e)?),
+                    (None, None) => None,
+                };
+                if !kept.is_empty() {
+                    return Ok(Expr::Case { operand: None, whens: kept, else_: else_.map(Box::new), ty });
+                }
+                let e = else_.unwrap_or_else(|| Expr::Const(Value::Null, ty.clone()));
+                return Ok(if e.ty() == ty { e } else { Expr::Relabel(Box::new(e), ty) });
+            }
+            e => e.map_children(&mut |c| self.fold_inlined(c))?,
+        };
+        match &e {
+            Expr::Call(..) => self.fold_call(e),
+            Expr::Cast(x, ..) | Expr::Relabel(x, _) if x.is_const() && e.is_immutable() => self.refold(e),
+            _ => Ok(e),
+        }
+    }
+
     /// Evaluate immutable calls over constants now.
     pub(crate) fn fold(&mut self, e: Expr) -> Result<Expr> {
         let e = self.with_input_collation(e);
@@ -9723,7 +9760,10 @@ impl Binder<'_, '_> {
             && at.is_some_and(|c| matches!(c.at, SqlFnAt::Inlining) && !c.fold)
             && let Some(e) = inline_scalar(&plan, &coerced)
         {
-            return Ok(e);
+            return match coerced.iter().any(|a| matches!(a, Expr::Const(..))) {
+                true => self.ctx.sess.framed(sql_fn_frame(&fdef, SqlFnAt::Inlining), |_| self.fold_inlined(e)),
+                false => Ok(e),
+            };
         }
         // A call that isn't inlined plans its body on its own: the body's relations aren't
         // the statement's (EXPLAIN qualifies columns by the statement's alone).
