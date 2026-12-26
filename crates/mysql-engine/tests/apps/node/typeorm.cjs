@@ -1,0 +1,20 @@
+require('reflect-metadata'); const { DataSource, EntitySchema, Like, In, MoreThan, TableColumn, TableIndex } = require('typeorm');
+const User = new EntitySchema({ name: 'User', tableName: 'user', columns: { id: { type: 'int', primary: true, generated: true }, email: { type: 'varchar', length: 190, unique: true }, name: { type: 'varchar', nullable: true }, age: { type: 'tinyint', unsigned: true, default: 0 }, balance: { type: 'decimal', precision: 12, scale: 4, default: 0 }, kind: { type: 'enum', enum: ['a', 'b'], default: 'a' }, prefs: { type: 'json', nullable: true }, tags: { type: 'simple-array', nullable: true }, uid: { type: 'varchar', length: 36, generated: 'uuid' }, createdAt: { type: 'datetime', createDate: true }, updatedAt: { type: 'datetime', updateDate: true }, deletedAt: { type: 'datetime', deleteDate: true }, version: { type: 'int', version: true } }, relations: { photos: { type: 'one-to-many', target: 'Photo', inverseSide: 'user', cascade: true }, groups: { type: 'many-to-many', target: 'Group', joinTable: true, cascade: true } } });
+const Photo = new EntitySchema({ name: 'Photo', columns: { id: { type: 'bigint', primary: true, generated: true }, url: { type: 'text' }, ok: { type: 'boolean', default: true }, views: { type: 'int', default: 0 } }, indices: [{ name: 'IDX_views', columns: ['views', 'ok'] }], relations: { user: { type: 'many-to-one', target: 'User', inverseSide: 'photos', onDelete: 'CASCADE' } } });
+const Group = new EntitySchema({ name: 'Group', columns: { id: { type: 'varchar', length: 36, primary: true, generated: 'uuid' }, title: { type: 'varchar', length: 50, comment: 'what it is called' } } });
+const opts = { type: 'mysql', host: '127.0.0.1', port: 3307, username: 'typeorm', database: 'typeorm', entities: [User, Photo, Group], poolSize: 1 };
+class First1700000000000 { constructor() { this.name = 'First1700000000000'; } async up(q) { await q.addColumn('user', new TableColumn({ name: 'nick', type: 'varchar', length: '20', isNullable: true })); await q.createIndex('user', new TableIndex({ name: 'IDX_nick', columnNames: ['nick'] })); await q.changeColumn('user', 'nick', new TableColumn({ name: 'nickname', type: 'varchar', length: '20', default: "'none'" })); await q.dropColumn('user', 'nickname'); } async down(q) {} }
+(async () => {
+  let ds = await new DataSource({ ...opts, synchronize: true }).initialize(); await ds.destroy();
+  ds = await new DataSource({ ...opts, synchronize: true, migrations: [First1700000000000] }).initialize(); await ds.runMigrations({ transaction: 'each' });
+  const users = ds.getRepository('User');
+  const u = await users.save({ email: 'a@x.io', name: 'A', prefs: { a: 1 }, tags: ['x', 'y'], photos: [{ url: 'p1' }, { url: 'p2', views: 3 }], groups: [{ title: 'g1' }, { title: 'g2' }] });
+  await users.save([{ email: 'b@x.io' }, { email: 'c@x.io', age: 30 }]); u.name = 'AA'; u.groups.pop(); await users.save(u);
+  await users.find({ relations: { photos: true, groups: true }, where: { email: Like('%x.io'), age: MoreThan(-1) }, order: { id: 'DESC' }, take: 2, skip: 0 });
+  await users.findAndCount({ where: { id: In([1, 2]) } }); await users.findOneBy({ email: 'a@x.io' }); await users.softDelete(2); await users.find(); await users.restore(2);
+  await users.increment({ id: 1 }, 'age', 1); await users.upsert({ email: 'b@x.io', name: 'B' }, ['email']);
+  await users.createQueryBuilder('u').leftJoinAndSelect('u.photos', 'p', 'p.ok = :ok', { ok: true }).where('u.age >= :a', { a: 0 }).orderBy('p.views', 'DESC').take(5).getMany();
+  await users.createQueryBuilder('u').select('u.kind', 'kind').addSelect('COUNT(*)', 'n').addSelect('AVG(u.age)', 'a').groupBy('u.kind').having('COUNT(*) > 0').getRawMany();
+  await ds.transaction('SERIALIZABLE', async (m) => { await m.findOne('User', { where: { id: 1 }, lock: { mode: 'pessimistic_write' } }); await m.delete('Photo', { views: 3 }); });
+  await users.exists({ where: { id: 3 } }); await users.sum('age', {}); await users.delete(3); await ds.destroy(); console.log('OK');
+})().catch((e) => { console.error(e); process.exit(1); });
