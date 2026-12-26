@@ -377,7 +377,8 @@ mod tests {
         drop(owner);
         let heard = tokio::time::timeout(Duration::from_secs(5), client.read(&mut [0; 9])).await;
         assert_eq!(heard.expect("an idle client isn't told").unwrap(), 0);
-        carried.await.unwrap();
+        // Also if the client never closes its side.
+        tokio::time::timeout(Duration::from_secs(5), carried).await.expect("this node keeps the connection").unwrap();
 
         let ((client, a), (b, mut owner)) = (tokio::io::duplex(64), tokio::io::duplex(64));
         let carried = tokio::spawn(between(a, b));
