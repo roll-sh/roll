@@ -39,7 +39,7 @@ pub fn truth(kind: ExprKind, nullable: bool) -> Expr {
 }
 
 pub fn charset(name: &str) -> Result<Charset> {
-    Charset::by_name(name).ok_or_else(|| Error::new(1115, format!("Unknown character set: '{name}'")))
+    Charset::by_name(name)
 }
 
 fn arg(e: &Expr) -> Arg {
@@ -97,7 +97,8 @@ impl Typing<'_> {
     /// `a op b`. A constant is brought to the column's type once, when that loses nothing: then
     /// an index of the column can be asked for it.
     pub fn compare(self, op: Compare, a: Expr, b: Expr) -> Result<Expr> {
-        let (a, b) = (self.fit(a, &b), self.fit(b, &a));
+        let b = self.fit(b, &a);
+        let a = self.fit(a, &b);
         let by = self.by(&a, &b, op.sql())?;
         let nullable = op != Compare::NullSafeEq && (a.nullable || b.nullable);
         Ok(truth(ExprKind::Compare(op, Box::new(a), Box::new(b), by), nullable))

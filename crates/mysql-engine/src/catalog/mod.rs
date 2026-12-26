@@ -268,6 +268,15 @@ impl Index {
     }
 }
 
+impl Relation {
+    pub fn name(&self) -> &str {
+        match self {
+            Relation::Table(t) => &t.name,
+            Relation::View(v) => &v.name,
+        }
+    }
+}
+
 impl Table {
     pub fn clustered(&self) -> &Index {
         &self.indexes[0]

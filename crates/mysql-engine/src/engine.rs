@@ -80,7 +80,11 @@ impl Engine {
         self.sessions.lock().unwrap().insert(connection_id, killer);
     }
 
-    pub(crate) fn leave(&self, connection_id: u32) {
-        self.sessions.lock().unwrap().remove(&connection_id);
+    /// A session ended. Its id may have another session by now (`COM_RESET_CONNECTION`).
+    pub(crate) fn leave(&self, connection_id: u32, killer: &Killer) {
+        let mut sessions = self.sessions.lock().unwrap();
+        if sessions.get(&connection_id).is_some_and(|k| k.is(killer)) {
+            sessions.remove(&connection_id);
+        }
     }
 }

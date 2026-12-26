@@ -22,8 +22,10 @@ pub struct Changed {
     /// What a client is told: REPLACE counts the rows it deleted, ON DUPLICATE KEY UPDATE an update as 2.
     pub affected: u64,
     pub duplicates: u64,
-    /// The first value AUTO_INCREMENT made.
+    /// The first value AUTO_INCREMENT made: `LAST_INSERT_ID()` from now on.
     pub made_id: Option<u64>,
+    /// The last value written into that column by hand: the client is told that one then.
+    pub given_id: Option<u64>,
 }
 
 /// What an INSERT does with a row whose key is there.
@@ -335,6 +337,7 @@ fn number(v: &Value, ty: &Type, counter: &Counter, (increment, offset): (u64, u6
     };
     if given > 0 {
         counter.at_least(given);
+        out.given_id = Some(given);
         return Ok(of(given));
     }
     let n = counter.take(1, increment, offset, max).ok_or_else(|| Error::new(1467, "Failed to read auto-increment value from storage engine"))?;

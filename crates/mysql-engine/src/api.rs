@@ -147,8 +147,9 @@ pub enum Change {
 pub trait Sink: Send {
     async fn columns(&mut self, columns: &[Column]) -> Result<()>;
 
-    /// Rows of the columns last given, each with a value for every column. Text is already in the
-    /// character set its [`Column::collation`] names.
+    /// Rows of the columns last given, each with a value for every column: `mysql_types::value::text`
+    /// with [`Column::ty`] is its text. Strings are already in the character set
+    /// [`Column::collation`] names, and a TIMESTAMP is a `Value::DateTime` in the session's zone.
     async fn rows(&mut self, rows: &[Vec<Value>]) -> Result<()>;
 
     async fn done(&mut self, done: &Done) -> Result<()>;
@@ -225,6 +226,11 @@ impl Killer {
             }
             wake.await;
         }
+    }
+
+    /// The same connection's.
+    pub(crate) fn is(&self, o: &Killer) -> bool {
+        Arc::ptr_eq(&self.0, &o.0)
     }
 
     pub(crate) fn begin(&self) {

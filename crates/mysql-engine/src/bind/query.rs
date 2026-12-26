@@ -227,7 +227,6 @@ impl Binder<'_> {
             }
         }
         let phase = if groups { Phase::Group } else { Phase::Input };
-        self.block().groups = groups;
 
         let mut exprs = Vec::with_capacity(items.len());
         for (n, i) in items.iter().enumerate() {

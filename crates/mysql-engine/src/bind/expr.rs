@@ -5,7 +5,7 @@ use crate::plan::{self, Compare, Order};
 use crate::{typing, walk};
 use mysql_parser::ast::{AggregateFunc, BinaryOp, Literal, UnaryOp};
 use mysql_types::func::Volatility;
-use mysql_types::{Collation, Decimal, Kind, Value};
+use mysql_types::{Charset, Collation, Decimal, Kind, Value};
 
 impl Binder<'_> {
     pub(super) fn exprs(&mut self, list: &[ast::Expr]) -> Bound<Vec<Expr>> {
@@ -242,7 +242,7 @@ impl Binder<'_> {
             Literal::Null => typing::constant(Value::Null, Type::new(Kind::Null)),
             Literal::Bool(b) => typing::constant(Value::bool(*b), typing::int_type(1)),
             Literal::Int(n) => match i64::try_from(*n) {
-                Ok(i) => typing::constant(Value::Int(i), typing::int_type(digits(*n))),
+                Ok(i) => typing::constant(Value::Int(i), typing::int_type(digits(*n) + 1)),
                 Err(_) => typing::constant(Value::UInt(*n), Type::int(Kind::BigInt, true)),
             },
             Literal::Decimal(s) => {
@@ -255,13 +255,25 @@ impl Binder<'_> {
                 let v = s.parse().map_err(|_| Error::new(1367, format!("Illegal double '{s}' value found during parsing")))?;
                 typing::constant(Value::Real(v), Type::double())
             }
+            Literal::String { value, charset: None } => {
+                // The statement is UTF-8, its strings are in the connection's character set. Bytes that
+                // are no text (a file in an INSERT) stay as they are.
+                let c = self.types.env.collation;
+                match (c.charset(), std::str::from_utf8(value)) {
+                    (Charset::Utf8mb4 | Charset::Binary, _) | (_, Err(_)) => text(value, c),
+                    (cs, Ok(s)) => text(&cs.encode(s), c),
+                }
+            }
             Literal::String { value, charset } => {
                 let c = of(charset, self.types.env.collation)?;
-                if !c.charset().is_valid(value) {
+                if c.charset().valid_len(value) < value.len() {
                     let hex: String = value.iter().take(6).map(|b| format!("{b:02X}")).collect();
                     return Err(Error::new(1300, format!("Invalid {} character string: '{hex}'", c.charset().name())).into());
                 }
                 text(value, c)
+            }
+            Literal::Hex { value, charset: None } | Literal::Bit { value, charset: None, .. } => {
+                typing::constant(Value::bytes(value.clone()), Type::bits_literal(value.len() as u32))
             }
             Literal::Hex { value, charset } | Literal::Bit { value, charset, .. } => text(value, of(charset, Collation::BINARY)?),
             Literal::Temporal { kind, value } => self.types.temporal(*kind, value)?,
