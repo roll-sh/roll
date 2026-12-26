@@ -1,0 +1,117 @@
+> create table xw (a int, b int)
+-- CREATE TABLE
+
+> create type ct as (a int, b int)
+-- CREATE TYPE
+
+> create view vw as select 1 as a, 2 as b
+-- CREATE VIEW
+
+> create materialized view mw as select 1 as a, 2 as b
+-- SELECT 1
+
+> create function fw(r xw) returns int language plpgsql immutable as $$ begin return r.a + r.b; end $$
+-- CREATE FUNCTION
+
+> create function fc(r ct) returns int language plpgsql immutable as $$ begin return r.a + r.b; end $$
+-- CREATE FUNCTION
+
+> create table w (a int, b int, d int default (row(1, 2)::xw).b, check ((row(a, b)::xw).a < 100))
+-- CREATE TABLE
+
+> create index w1 on w (fw(row(a, b)::xw))
+-- CREATE INDEX
+
+> create index w2 on w (fc(row(a, b)::ct))
+-- CREATE INDEX
+
+> create index w3 on w ((array[row(a, b)::xw]))
+-- CREATE INDEX
+
+> create index w4 on w (a) where (row(a, b)::xw) is not null
+-- CREATE INDEX
+
+> create index w5 on w (((row(a, b)::vw).a))
+-- CREATE INDEX
+
+> create index w6 on w (((row(a, b)::mw).a))
+-- CREATE INDEX
+
+> create index w7 on w ((array[]::xw[] is null))
+-- CREATE INDEX
+
+> create view v as select row(a, b)::xw as r from w
+-- CREATE VIEW
+
+> set search_path = pg_catalog
+-- SET
+
+> insert into public.w values (1, 2), (3, 4)
+-- INSERT 0 2
+
+> reindex table public.w
+-- REINDEX
+
+> select * from public.v
+r:user
+(1,2)
+(3,4)
+-- SELECT 2
+
+> update public.w set a = 5 where a = 3 returning *
+a:int4 | b:int4 | d:int4
+5 | 4 | 2
+-- UPDATE 1
+
+> insert into public.w values (100, 1)
+ERROR 23514: new row for relation "w" violates check constraint "w_check"
+DETAIL: Failing row contains (100, 1, 2).
+OBJECTS: schema=public table=w constraint=w_check
+
+> reset search_path
+-- RESET
+
+> alter table xw rename to xy
+-- ALTER TABLE
+
+> create schema s
+-- CREATE SCHEMA
+
+> alter view vw set schema s
+-- ALTER VIEW
+
+> insert into w values (6, 7)
+-- INSERT 0 1
+
+> select indexrelid::regclass, pg_get_indexdef(indexrelid) from pg_index where indrelid = 'w'::regclass order by 1
+indexrelid:regclass | pg_get_indexdef:text
+w1 | CREATE INDEX w1 ON public.w USING btree (fw(ROW(a, b)::xy))
+w2 | CREATE INDEX w2 ON public.w USING btree (fc(ROW(a, b)::ct))
+w3 | CREATE INDEX w3 ON public.w USING btree ((ARRAY[ROW(a, b)::xy]))
+w4 | CREATE INDEX w4 ON public.w USING btree (a) WHERE (ROW(a, b)::xy IS NOT NULL)
+w5 | CREATE INDEX w5 ON public.w USING btree (((ROW(a, b)::s.vw).a))
+w6 | CREATE INDEX w6 ON public.w USING btree (((ROW(a, b)::mw).a))
+w7 | CREATE INDEX w7 ON public.w USING btree (((ARRAY[]::xy[] IS NULL)))
+-- SELECT 7
+
+> select pg_get_viewdef('v'), pg_get_constraintdef(oid) from pg_constraint where conrelid = 'w'::regclass and contype = 'c'
+pg_get_viewdef:text | pg_get_constraintdef:text
+ SELECT ROW(a, b)::xy AS r
+   FROM w; | CHECK (((ROW(a, b)::xy).a < 100))
+-- SELECT 1
+
+> set enable_seqscan = off
+-- SET
+
+> select a from w where fw(row(a, b)::xy) = 13
+a:int4
+6
+-- SELECT 1
+
+> select r from v order by 1
+r:user
+(1,2)
+(5,4)
+(6,7)
+-- SELECT 3
+
