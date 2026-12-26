@@ -16,6 +16,7 @@ pub mod apart;
 mod blame;
 mod checkout;
 mod db;
+mod far;
 mod fetch;
 pub use fetch::ClonePlan;
 pub mod git;
