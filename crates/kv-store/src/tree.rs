@@ -69,6 +69,24 @@ struct Manifest {
 
 const FORMAT: u32 = 1;
 
+impl Dropped {
+    /// The table holds nothing that this doesn't hide.
+    fn has_all_of(&self, t: &Table) -> bool {
+        t.meta.versions.1 < self.version && t.meta.first >= self.from && t.meta.last < self.to
+    }
+}
+
+impl Tree {
+    /// `l` are the tables from now on, without what nobody sees.
+    pub fn tidied(&mut self, mut l: Levels, oldest: u64) {
+        l.tidy(oldest, &self.claimed);
+        l.change += 1;
+        let later = self.drops.iter().filter(|d| d.version > l.covered);
+        self.drops = Arc::new(l.drops.iter().chain(later).cloned().collect());
+        self.levels = Arc::new(l);
+    }
+}
+
 impl Levels {
     pub fn runs(&self) -> impl Iterator<Item = &Run> {
         self.level0.iter().chain(&self.deep)
@@ -154,7 +172,7 @@ impl Levels {
             return;
         }
         for run in self.level0.iter_mut().chain(&mut self.deep) {
-            let gone = |t: &Arc<Table>| due.iter().any(|d| t.meta.versions.1 < d.version && t.meta.first >= d.from && t.meta.last < d.to);
+            let gone = |t: &Arc<Table>| due.iter().any(|d| d.has_all_of(t));
             if run.iter().any(gone) {
                 *run = Arc::new(run.iter().filter(|t| !gone(t)).cloned().collect());
             }
@@ -163,6 +181,11 @@ impl Levels {
         let mut drops = std::mem::take(&mut self.drops);
         drops.retain(|d| d.version > oldest || self.tables().chain(claimed.values()).any(|t| t.is_cut_by(&d.from, &d.to, d.version)));
         self.drops = drops;
+    }
+
+    /// Whether there is a table that [`Levels::tidy`] would forget.
+    pub fn has_gone(&self, oldest: u64) -> bool {
+        self.drops.iter().any(|d| d.version <= oldest && self.tables().any(|t| d.has_all_of(t)))
     }
 
     fn pick(&self, oldest: u64, table_bytes: usize) -> Option<Job> {

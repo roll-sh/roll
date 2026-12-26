@@ -25,6 +25,8 @@ use tokio::time::Instant;
 const BACKLOG_PIECES: usize = 512;
 /// A database closes without a flush while its log holds no more bytes than this.
 const ASLEEP: u64 = 64 << 10;
+/// What a merge for drops has to end before its database closes.
+const LAST_MERGE: Duration = Duration::from_secs(3);
 /// A merge that takes longer lets the next one begin: its upload may hang, for the three minutes that
 /// the storage client waits.
 const MERGE_TURN: Duration = Duration::from_secs(30);
@@ -156,6 +158,7 @@ impl Store {
         db.visible.store(db.committed.load(Acquire), Release);
         self.dbs.lock().insert(id.into(), Arc::downgrade(&db));
         db.want_flush();
+        db.carry_out_drops();
         Ok(Db(db))
     }
 
@@ -326,12 +329,12 @@ impl Db {
         let c = match have {
             Some(c) => c,
             None => {
-                let key: Bytes = [COUNTER, &table.to_be_bytes()].concat().into();
+                let key = counter_key(table);
                 let next = match self.0.tree().get(&key, NEWEST).await? {
                     Some(Value::Put(b)) => u64::from_be_bytes(b[..].try_into().context("a counter has eight bytes")?),
                     _ => 1,
                 };
-                let new = Arc::new(CounterInner { key, next: AtomicU64::new(next), dirty: AtomicBool::new(false) });
+                let new = Arc::new(CounterInner { key, next: AtomicU64::new(next), dirty: AtomicBool::new(false), dropped: AtomicBool::new(false) });
                 self.0.counters.lock().entry(table).or_insert(new).clone()
             }
         };
@@ -384,6 +387,12 @@ impl Db {
     pub async fn close(&self) -> Result<()> {
         let db = &self.0;
         db.check()?;
+        // A database may never be in use for as long as a merge takes. The one that makes room of what was
+        // dropped is a few tables, and has a moment to end.
+        let until = Instant::now() + LAST_MERGE;
+        while matches!(db.drops_due(), Due::Merge) && db.merging.lock().running && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         {
             let txs = db.txs.lock();
             if !txs.is_empty() {
@@ -408,6 +417,7 @@ impl Db {
                 let _one = db.flushing.lock().await;
                 db.freeze()?;
                 db.write_out().await?;
+                db.sweep();
             }
             // The manifest is written once, with the state and without the log.
             let levels = db.tree().levels.clone();
@@ -493,13 +503,50 @@ impl DbInner {
         Arc::new(Snapshot { db: self.clone(), version })
     }
 
-    pub fn end_snapshot(&self, version: u64) {
-        let mut s = self.snapshots.lock();
-        if let Some(n) = s.get_mut(&version) {
-            *n -= 1;
-            if *n == 0 {
-                s.remove(&version);
+    pub fn end_snapshot(self: &Arc<Self>, version: u64) {
+        {
+            let mut s = self.snapshots.lock();
+            if let Some(n) = s.get_mut(&version) {
+                *n -= 1;
+                if *n == 0 {
+                    s.remove(&version);
+                }
             }
+        }
+        self.carry_out_drops();
+    }
+
+    /// See to it that what was dropped goes from storage. That can begin when nobody sees it any more:
+    /// when the drop is stored, and the last snapshot from before it is over. Asked at each of these,
+    /// and when the database is opened: nothing else may ever be written to it. Without drops that wait
+    /// this is nothing, and an idle database has none.
+    fn carry_out_drops(self: &Arc<Self>) {
+        match self.drops_due() {
+            _ if self.is_gone.load(Acquire) || tokio::runtime::Handle::try_current().is_err() => {}
+            Due::Nothing => {}
+            Due::Flush => self.flush_in_background(),
+            Due::Merge => self.want_merge(),
+        }
+    }
+
+    fn drops_due(&self) -> Due {
+        let t = {
+            let t = self.tree.read();
+            if t.drops.is_empty() {
+                return Due::Nothing;
+            }
+            t.clone()
+        };
+        let oldest = self.oldest();
+        let tables = || t.levels.tables().chain(t.frozen.iter().flat_map(|f| f.tables.iter().flat_map(|r| r.iter())));
+        let hides = |d: &Dropped| tables().any(|x| x.is_cut_by(&d.from, &d.to, d.version));
+        let due: Vec<&Dropped> = t.drops.iter().filter(|d| d.version <= oldest && hides(d)).collect();
+        if t.levels.has_gone(oldest) || due.iter().any(|d| d.version > t.levels.covered) {
+            Due::Flush
+        } else if due.is_empty() {
+            Due::Nothing
+        } else {
+            Due::Merge
         }
     }
 
@@ -594,9 +641,10 @@ impl DbInner {
         r
     }
 
-    async fn stored_here(&self, lsn: u64) -> Result<()> {
+    async fn stored_here(self: &Arc<Self>, lsn: u64) -> Result<()> {
         self.tenant()?.durable(lsn).await.map_err(|e| self.fail(&e.to_string()))?;
         self.visible.fetch_max(lsn, AcqRel);
+        self.carry_out_drops();
         Ok(())
     }
 
@@ -619,6 +667,17 @@ impl DbInner {
         };
         self.flush_in_background();
         Ok(lsn)
+    }
+
+    /// The commit that is about to be made deletes these tables' counters: it is not to store them too.
+    pub fn forget_counters(&self, tables: &[u64]) {
+        let gone: Vec<_> = {
+            let mut all = self.counters.lock();
+            tables.iter().filter_map(|t| all.remove(t)).collect()
+        };
+        let mut dirty = self.dirty.lock();
+        gone.iter().for_each(|c| c.dropped.store(true, SeqCst));
+        dirty.retain(|c| !c.dropped.load(SeqCst));
     }
 
     /// The last commit, `lsn`, wrote these ahead. With `order` held.
@@ -655,6 +714,7 @@ impl DbInner {
         let _one = self.flushing.lock().await;
         self.freeze()?;
         self.write_out().await?;
+        self.sweep();
         self.publish(false).await?;
         self.want_merge();
         Ok(())
@@ -712,12 +772,16 @@ impl DbInner {
             l.remove(&claim.ids);
             put(t, &mut l);
             Arc::make_mut(&mut t.claimed).retain(|id, _| !claim.ids.contains(id));
-            l.tidy(oldest, &t.claimed);
-            l.change += 1;
-            let later = t.drops.iter().filter(|d| d.version > l.covered);
-            t.drops = Arc::new(l.drops.iter().chain(later).cloned().collect());
-            t.levels = Arc::new(l);
+            t.tidied(l, oldest);
         });
+    }
+
+    /// Forget tables that became nobody's since a drop was written down.
+    fn sweep(&self) {
+        let oldest = self.oldest();
+        if self.tree().levels.has_gone(oldest) {
+            self.change_tree(|t| t.tidied(Levels::clone(&t.levels), oldest));
+        }
     }
 
     fn oldest(&self) -> u64 {
@@ -761,7 +825,8 @@ impl DbInner {
         let tenant = self.tenant()?;
         tenant.durable(self.committed.load(Acquire)).await.map_err(|e| self.fail(&e.to_string()))?;
         // A counter that went on without a commit is only in memory.
-        Ok(tenant.rests() && tenant.backlog().0 <= ASLEEP && self.dirty.lock().is_empty() && self.tree().levels.change <= *self.published.lock().await)
+        let dropped = matches!(self.drops_due(), Due::Flush);
+        Ok(!dropped && tenant.rests() && tenant.backlog().0 <= ASLEEP && self.dirty.lock().is_empty() && self.tree().levels.change <= *self.published.lock().await)
     }
 
     /// Flush in the background if it's time to.
@@ -782,7 +847,8 @@ impl DbInner {
         }
         let db = self.clone();
         tokio::spawn(async move {
-            if let Err(e) = db.flush().await
+            let done = db.flush().await;
+            if let Err(e) = &done
                 && !db.is_gone.load(Acquire)
             {
                 // The next commit tries again, and waits for it once too much is behind.
@@ -790,6 +856,10 @@ impl DbInner {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
             db.flush_running.store(false, Release);
+            if done.is_ok() {
+                // What was dropped while this one was at work found it running.
+                db.carry_out_drops();
+            }
         });
     }
 
@@ -867,6 +937,15 @@ impl DbInner {
     }
 }
 
+/// What is to be done about drops ([`DbInner::carry_out_drops`]).
+enum Due {
+    Nothing,
+    /// One isn't written down yet, or tables go that hold nothing else.
+    Flush,
+    /// It goes through tables that hold more.
+    Merge,
+}
+
 /// Tables that are one job's until it's done, or gave up.
 struct Claim<'a> {
     db: &'a DbInner,
@@ -891,6 +970,12 @@ struct CounterInner {
     key: Bytes,
     next: AtomicU64,
     dirty: AtomicBool,
+    /// Its table is gone: whatever is still done with it isn't stored.
+    dropped: AtomicBool,
+}
+
+pub(crate) fn counter_key(table: u64) -> Bytes {
+    [COUNTER, &table.to_be_bytes()].concat().into()
 }
 
 impl CounterInner {
@@ -950,7 +1035,11 @@ impl Counter {
 
     fn changed(&self) {
         if !self.c.dirty.swap(true, SeqCst) {
-            self.db.dirty.lock().push(self.c.clone());
+            let mut dirty = self.db.dirty.lock();
+            // Asked with the list held: [`DbInner::forget_counters`] has been there, or comes.
+            if !self.c.dropped.load(SeqCst) {
+                dirty.push(self.c.clone());
+            }
         }
     }
 }
