@@ -1,0 +1,256 @@
+//! A column's or an expression's type.
+
+use crate::charset::Charset;
+use crate::collation::Collation;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Kind {
+    /// The type of a bare `NULL`.
+    Null,
+    TinyInt,
+    SmallInt,
+    MediumInt,
+    Int,
+    BigInt,
+    Decimal,
+    Float,
+    Double,
+    Bit,
+    Year,
+    Date,
+    Time,
+    DateTime,
+    Timestamp,
+    /// `CHAR`, and `BINARY` when the collation is `binary`. The same holds for the next five.
+    Char,
+    VarChar,
+    TinyText,
+    Text,
+    MediumText,
+    LongText,
+    Enum,
+    Set,
+    Json,
+    Geometry,
+}
+
+/// `scale` of a FLOAT, DOUBLE or string whose number of decimals isn't fixed.
+pub const NOT_FIXED: u8 = 31;
+
+/// What a value is. A [`crate::Value`] means nothing without it: an ENUM's value is its number, a
+/// string's bytes are in its collation's character set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Type {
+    pub kind: Kind,
+    pub unsigned: bool,
+    pub zerofill: bool,
+    /// Integers: display width. DECIMAL: precision. FLOAT and DOUBLE: display width. BIT: bits.
+    /// CHAR and VARCHAR: characters. TEXT and BLOB: bytes. ENUM and SET: the longest text's characters.
+    pub length: u32,
+    /// DECIMAL, FLOAT, DOUBLE: digits after the point ([`NOT_FIXED`] when none were asked for).
+    /// TIME, DATETIME, TIMESTAMP: digits of the second's fraction.
+    pub scale: u8,
+    /// `binary` for everything that isn't text.
+    pub collation: Collation,
+    /// ENUM's and SET's members, in the collation's character set.
+    pub members: Option<Arc<[Arc<[u8]>]>>,
+    /// An `x'…'` or `b'…'` literal (a VARBINARY): its bytes are a number where one is wanted.
+    pub literal_bits: bool,
+}
+
+impl Type {
+    pub fn new(kind: Kind) -> Type {
+        let (length, scale) = match kind {
+            Kind::TinyInt => (4, 0),
+            Kind::SmallInt => (6, 0),
+            Kind::MediumInt => (9, 0),
+            Kind::Int => (11, 0),
+            Kind::BigInt => (20, 0),
+            Kind::Decimal => (10, 0),
+            Kind::Float => (12, NOT_FIXED),
+            Kind::Double => (22, NOT_FIXED),
+            Kind::Bit | Kind::Char => (1, 0),
+            Kind::Year => (4, 0),
+            Kind::Date => (10, 0),
+            Kind::Time => (10, 0),
+            Kind::DateTime | Kind::Timestamp => (19, 0),
+            Kind::TinyText => (255, 0),
+            Kind::Text => (65_535, 0),
+            Kind::MediumText => (16_777_215, 0),
+            Kind::LongText | Kind::Json | Kind::Geometry => (u32::MAX, 0),
+            Kind::Null | Kind::VarChar | Kind::Enum | Kind::Set => (0, 0),
+        };
+        Type { kind, unsigned: kind == Kind::Year || kind == Kind::Bit, zerofill: false, length, scale, collation: Collation::BINARY, members: None, literal_bits: false }
+    }
+
+    pub fn int(kind: Kind, unsigned: bool) -> Type {
+        let mut t = Type::new(kind);
+        t.unsigned = unsigned;
+        if unsigned && kind != Kind::BigInt {
+            t.length -= 1;
+        }
+        t
+    }
+
+    pub fn decimal(precision: u32, scale: u8) -> Type {
+        Type { length: precision, scale, ..Type::new(Kind::Decimal) }
+    }
+
+    pub fn double() -> Type {
+        Type::new(Kind::Double)
+    }
+
+    /// TIME, DATETIME or TIMESTAMP with `fsp` digits of fraction.
+    pub fn temporal(kind: Kind, fsp: u8) -> Type {
+        let mut t = Type::new(kind);
+        t.scale = fsp;
+        t.length += if fsp > 0 { fsp as u32 + 1 } else { 0 };
+        t
+    }
+
+    /// CHAR, VARCHAR or a TEXT of `length` (as [`Type::length`] counts it) in `collation`.
+    pub fn string(kind: Kind, length: u32, collation: Collation) -> Type {
+        Type { length, collation, ..Type::new(kind) }
+    }
+
+    pub fn varchar(length: u32, collation: Collation) -> Type {
+        Type::string(Kind::VarChar, length, collation)
+    }
+
+    /// The type of `x'…'` and `b'…'` of `bytes` bytes.
+    pub fn bits_literal(bytes: u32) -> Type {
+        Type { literal_bits: true, ..Type::varchar(bytes, Collation::BINARY) }
+    }
+
+    /// ENUM or SET. The members are in `collation`'s character set.
+    pub fn members(kind: Kind, members: Vec<Vec<u8>>, collation: Collation) -> Type {
+        let cs = collation.charset();
+        let lens = members.iter().map(|m| cs.chars(m) as u32);
+        let length = if kind == Kind::Set {
+            lens.sum::<u32>() + (members.len() as u32).saturating_sub(1)
+        } else {
+            lens.max().unwrap_or(0)
+        };
+        let members: Arc<[Arc<[u8]>]> = members.into_iter().map(Arc::from).collect();
+        Type { length, collation, members: Some(members), ..Type::new(kind) }
+    }
+
+    pub fn charset(&self) -> Charset {
+        self.collation.charset()
+    }
+
+    pub fn is_integer(&self) -> bool {
+        matches!(self.kind, Kind::TinyInt | Kind::SmallInt | Kind::MediumInt | Kind::Int | Kind::BigInt | Kind::Year | Kind::Bit)
+    }
+
+    pub fn is_real(&self) -> bool {
+        matches!(self.kind, Kind::Float | Kind::Double)
+    }
+
+    pub fn is_numeric(&self) -> bool {
+        self.is_integer() || self.is_real() || self.kind == Kind::Decimal
+    }
+
+    pub fn is_temporal(&self) -> bool {
+        matches!(self.kind, Kind::Date | Kind::Time | Kind::DateTime | Kind::Timestamp)
+    }
+
+    /// It has a date part: DATE, DATETIME, TIMESTAMP.
+    pub fn has_date(&self) -> bool {
+        matches!(self.kind, Kind::Date | Kind::DateTime | Kind::Timestamp)
+    }
+
+    /// Its values are bytes: CHAR to LONGTEXT and their binary twins.
+    pub fn is_string(&self) -> bool {
+        matches!(self.kind, Kind::Char | Kind::VarChar | Kind::TinyText | Kind::Text | Kind::MediumText | Kind::LongText)
+    }
+
+    pub fn is_blob(&self) -> bool {
+        matches!(self.kind, Kind::TinyText | Kind::Text | Kind::MediumText | Kind::LongText)
+    }
+
+    /// BINARY, VARBINARY or a BLOB.
+    pub fn is_binary(&self) -> bool {
+        self.is_string() && self.collation == Collation::BINARY
+    }
+
+    /// The most bytes a stored value has, or `None` for a type of fixed size.
+    pub fn max_bytes(&self) -> Option<u64> {
+        match self.kind {
+            Kind::Char | Kind::VarChar => Some(self.length as u64 * self.charset().max_len() as u64),
+            Kind::TinyText | Kind::Text | Kind::MediumText | Kind::LongText | Kind::Json | Kind::Geometry => Some(self.length as u64),
+            _ => None,
+        }
+    }
+
+    /// Smallest and largest value of an integer type.
+    pub fn int_range(&self) -> (i64, u64) {
+        let bits = match self.kind {
+            Kind::TinyInt => 8,
+            Kind::SmallInt => 16,
+            Kind::MediumInt => 24,
+            Kind::Int => 32,
+            Kind::Bit => return (0, if self.length >= 64 { u64::MAX } else { (1 << self.length) - 1 }),
+            Kind::Year => return (0, 2155),
+            _ => 64,
+        };
+        if self.unsigned {
+            (0, u64::MAX >> (64 - bits))
+        } else {
+            (i64::MIN >> (64 - bits), (i64::MAX >> (64 - bits)) as u64)
+        }
+    }
+
+    /// As `SHOW COLUMNS` and `SHOW CREATE TABLE` write it, without the character set.
+    pub fn sql(&self) -> String {
+        let bin = self.is_binary();
+        let fsp = |n: &str| if self.scale > 0 { format!("{n}({})", self.scale) } else { n.to_string() };
+        let mut s = match self.kind {
+            Kind::Null => "null".into(),
+            Kind::TinyInt if self.length == 1 && !self.unsigned => "tinyint(1)".into(),
+            Kind::TinyInt => self.int_sql("tinyint"),
+            Kind::SmallInt => self.int_sql("smallint"),
+            Kind::MediumInt => self.int_sql("mediumint"),
+            Kind::Int => self.int_sql("int"),
+            Kind::BigInt => self.int_sql("bigint"),
+            Kind::Decimal => format!("decimal({},{})", self.length, self.scale),
+            Kind::Float | Kind::Double => {
+                let n = if self.kind == Kind::Float { "float" } else { "double" };
+                if self.scale == NOT_FIXED { n.into() } else { format!("{n}({},{})", self.length, self.scale) }
+            }
+            Kind::Bit => format!("bit({})", self.length),
+            Kind::Year => return "year".into(),
+            Kind::Date => "date".into(),
+            Kind::Time => fsp("time"),
+            Kind::DateTime => fsp("datetime"),
+            Kind::Timestamp => fsp("timestamp"),
+            Kind::Char => format!("{}({})", if bin { "binary" } else { "char" }, self.length),
+            Kind::VarChar => format!("{}({})", if bin { "varbinary" } else { "varchar" }, self.length),
+            Kind::TinyText => if bin { "tinyblob" } else { "tinytext" }.into(),
+            Kind::Text => if bin { "blob" } else { "text" }.into(),
+            Kind::MediumText => if bin { "mediumblob" } else { "mediumtext" }.into(),
+            Kind::LongText => if bin { "longblob" } else { "longtext" }.into(),
+            Kind::Enum | Kind::Set => {
+                let list: Vec<String> = self.members.iter().flat_map(|m| m.iter())
+                    .map(|m| format!("'{}'", self.charset().decode_lossy(m).replace('\'', "''")))
+                    .collect();
+                format!("{}({})", if self.kind == Kind::Enum { "enum" } else { "set" }, list.join(","))
+            }
+            Kind::Json => "json".into(),
+            Kind::Geometry => "geometry".into(),
+        };
+        if self.unsigned && self.kind != Kind::Bit {
+            s.push_str(" unsigned");
+        }
+        if self.zerofill {
+            s.push_str(" zerofill");
+        }
+        s
+    }
+
+    fn int_sql(&self, name: &str) -> String {
+        // Widths are gone from 8.4's output unless ZEROFILL makes them mean something.
+        if self.zerofill { format!("{name}({})", self.length) } else { name.into() }
+    }
+}

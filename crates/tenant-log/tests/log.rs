@@ -1,0 +1,176 @@
+//! What the products rely on, one thing at a time.
+
+mod common;
+
+use common::*;
+use pg_storage::{Objects, StorageConfig};
+use std::sync::Arc;
+use std::time::Duration;
+use tenant_log::*;
+
+const T: &str = "sqlite/a";
+const HOUR: Duration = Duration::from_secs(3600);
+
+async fn node(name: &str, b: &Arc<Bucket>) -> Arc<Log> {
+    Log::start(name, b.objects(), quick()).await.unwrap()
+}
+
+async fn say(t: &Tenant, what: &str) -> Lsn {
+    let lsn = t.append(&[what.as_bytes()]).unwrap();
+    t.durable(lsn).await.unwrap();
+    lsn
+}
+
+async fn round_trip(objects: Objects) {
+    let log = Log::start("n1", objects.clone(), quick()).await.unwrap();
+    assert!(matches!(log.open(T).await, Err(Error::NotFound(_))));
+    log.create(T, state(0, &[]), HOUR).await.unwrap();
+    assert!(matches!(log.create(T, state(0, &[]), HOUR).await, Err(Error::Exists(_))));
+    let mut o = log.open(T).await.unwrap();
+    assert_eq!((o.state.clone(), texts(&mut o).await.len()), (state(0, &[]), 0));
+    let t = o.tenant;
+    assert_eq!(t.append(&[b"on", b"e"]).unwrap(), 1);
+    assert_eq!(t.append(&[]).unwrap(), 2);
+    assert_eq!(t.append(&[b"three"]).unwrap(), 3);
+    t.durable(3).await.unwrap();
+    let key = t.new_key("layer");
+    assert_ne!(key, t.new_key("layer"));
+    log.objects().put(&key, bytes("a layer")).await.unwrap();
+    t.advance(state(2, &[&key])).await.unwrap();
+    assert_eq!(say(&t, "four").await, 4);
+    t.close().await.unwrap();
+    // Another process, after a clean end.
+    let next = Log::start("n1", objects, quick()).await.unwrap();
+    let mut o = next.open(T).await.unwrap();
+    assert_eq!(o.state, state(2, &[&key]));
+    let f = frames(&mut o).await;
+    assert_eq!(f.iter().map(|f| (f.lsn, &f.payload[..])).collect::<Vec<_>>(), [(3, &b"three"[..]), (4, b"four")]);
+    assert!(f[0].at_ms <= f[1].at_ms);
+    assert_eq!(o.tenant.append(&[b"five"]).unwrap(), 5);
+    next.flush().await.unwrap();
+    o.tenant.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_tenant_comes_back_as_it_was_closed_in_memory_and_in_a_directory() {
+    round_trip(Bucket::new(1, Faults::default()).objects()).await;
+    let dir = tempfile::tempdir().unwrap();
+    round_trip(Objects::new(&StorageConfig::Local(dir.path().into())).unwrap()).await;
+}
+
+#[tokio::test]
+async fn a_crash_loses_nothing_acknowledged_and_a_former_owner_can_commit_nothing() {
+    let b = Bucket::new(2, Faults::default());
+    let (one, two) = (node("n1", &b).await, node("n2", &b).await);
+    for t in [T, "sqlite/other"] {
+        one.create(t, state(0, &[]), HOUR).await.unwrap();
+    }
+    let (old, other) = (one.open(T).await.unwrap().tenant, one.open("sqlite/other").await.unwrap().tenant);
+    for i in 0..600 {
+        // Past two indexes of the log.
+        say(if i % 100 == 0 { &old } else { &other }, &format!("{i}")).await;
+    }
+    let mut o = two.open(T).await.unwrap();
+    assert_eq!(texts(&mut o).await, ["0", "100", "200", "300", "400", "500"]);
+    let lsn = old.append(&[b"too late"]).unwrap();
+    assert!(matches!(old.durable(lsn).await, Err(Error::Fenced(_))));
+    old.fenced().await;
+    assert!(matches!(old.append(&[b"x"]), Err(Error::Fenced(_))));
+    // The other tenant of that log goes on in it.
+    say(&other, "still here").await;
+    say(&o.tenant, "new").await;
+    drop((one, other, o));
+    let three = node("n3", &b).await;
+    assert_eq!(texts(&mut three.open(T).await.unwrap()).await, ["0", "100", "200", "300", "400", "500", "new"]);
+    let all = texts(&mut three.open("sqlite/other").await.unwrap()).await;
+    assert_eq!((all.len(), all.last().unwrap().as_str()), (595, "still here"));
+}
+
+#[tokio::test]
+async fn a_former_owner_cannot_store_a_state_either() {
+    let b = Bucket::new(3, Faults::default());
+    let (one, two) = (node("n1", &b).await, node("n2", &b).await);
+    one.create(T, state(0, &[]), HOUR).await.unwrap();
+    let old = one.open(T).await.unwrap().tenant;
+    say(&old, "a").await;
+    let mut o = two.open(T).await.unwrap();
+    assert!(matches!(old.advance(state(1, &[])).await, Err(Error::Fenced(_))));
+    assert_eq!(texts(&mut o).await, ["a"]);
+}
+
+#[tokio::test]
+async fn opening_again_in_the_same_process_fences_the_first_handle() {
+    let b = Bucket::new(4, Faults::default());
+    let log = node("n1", &b).await;
+    log.create(T, state(0, &[]), HOUR).await.unwrap();
+    let first = log.open(T).await.unwrap().tenant;
+    say(&first, "a").await;
+    let mut o = log.open(T).await.unwrap();
+    assert_eq!(texts(&mut o).await, ["a"]);
+    first.fenced().await;
+    say(&o.tenant, "b").await;
+    drop(first);
+    say(&o.tenant, "c").await;
+}
+
+#[tokio::test]
+async fn a_change_of_retention_from_another_node_does_not_fence_the_owner() {
+    let b = Bucket::new(5, Faults::default());
+    let (one, two) = (node("n1", &b).await, node("n2", &b).await);
+    one.create(T, state(0, &[]), HOUR).await.unwrap();
+    let t = one.open(T).await.unwrap().tenant;
+    say(&t, "a").await;
+    let made = two.oldest_ms(T).await.unwrap();
+    two.set_retention(T, Duration::ZERO).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    say(&t, "b").await;
+    t.advance(state(2, &[])).await.unwrap();
+    // The history is gone with the next state after it.
+    say(&t, "c").await;
+    t.advance(state(3, &[])).await.unwrap();
+    assert!(two.oldest_ms(T).await.unwrap() > made);
+    assert!(matches!(two.branch(T, "sqlite/b", At::Lsn(1), HOUR).await, Err(Error::OutOfHistory(_))));
+}
+
+#[tokio::test]
+async fn a_branch_has_the_parent_at_any_moment_of_its_history() {
+    let b = Bucket::new(6, Faults::default());
+    let (one, two) = (node("n1", &b).await, node("n2", &b).await);
+    one.create(T, state(0, &[]), HOUR).await.unwrap();
+    let t = one.open(T).await.unwrap().tenant;
+    let mut at = Vec::new();
+    for i in 1..=6u64 {
+        // Big enough that some of it goes into objects of the tenant's own.
+        let noise: String = (0..40_000).map(|_| char::from(rand::Rng::gen_range(&mut rand::thread_rng(), 'a'..='z') as u8)).collect();
+        say(&t, &format!("{i} {noise}")).await;
+        tokio::time::sleep(Duration::from_millis(4)).await;
+        at.push(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64);
+        tokio::time::sleep(Duration::from_millis(4)).await;
+        if i % 2 == 0 {
+            let key = t.new_key("layer");
+            one.objects().put(&key, bytes("x")).await.unwrap();
+            t.advance(state(i, &[&key])).await.unwrap();
+        }
+    }
+    let numbers = |v: Vec<String>, covered: Lsn| (1..=covered).map(|n| n.to_string()).chain(v.into_iter().map(|s| s.split(' ').next().unwrap().to_string())).collect::<Vec<_>>();
+    // From the node that has it open and from another one.
+    for (n, log) in [&one, &two].into_iter().enumerate() {
+        for i in 1..=6usize {
+            for (how, moment) in [("ms", At::Ms(at[i - 1])), ("lsn", At::Lsn(i as u64)), ("now", At::Now)] {
+                let to = format!("sqlite/b-{n}-{i}-{how}");
+                log.branch(T, &to, moment, HOUR).await.unwrap();
+                let mut o = log.open(&to).await.unwrap();
+                let last = if how == "now" { 6 } else { i };
+                let covered = o.state.covered;
+                assert_eq!(numbers(texts(&mut o).await, covered), (1..=last).map(|n| n.to_string()).collect::<Vec<_>>(), "{to}");
+                // It goes on by itself.
+                assert_eq!(say(&o.tenant, "own").await, last as u64 + 1);
+            }
+        }
+    }
+    assert!(matches!(one.branch(T, "sqlite/b-0-1-ms", At::Now, HOUR).await, Err(Error::Exists(_))));
+    assert!(matches!(one.branch(T, "sqlite/x", At::Lsn(7), HOUR).await, Err(Error::OutOfHistory(_))));
+    assert!(matches!(one.branch(T, "sqlite/x", At::Ms(one.oldest_ms(T).await.unwrap() - 1), HOUR).await, Err(Error::OutOfHistory(_))));
+    assert!(matches!(one.branch(T, "sqlite/x", At::Ms(i64::MAX), HOUR).await, Err(Error::OutOfHistory(_))));
+    assert_eq!(say(&t, "7").await, 7);
+}
