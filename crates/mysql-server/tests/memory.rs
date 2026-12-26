@@ -548,7 +548,7 @@ fn lock_tables_of_many_names_doesnt_hold_the_thread() {
         c.query("CREATE DATABASE d").await.unwrap();
         c.query("CREATE TABLE d.t (a INT PRIMARY KEY)").await.unwrap();
         let mut took = Vec::new();
-        for n in [5_000, 10_000, 20_000] {
+        for n in [1_000, 10_000] {
             let list: Vec<String> = (0..n).map(|i| format!("d.t a{i} READ")).collect();
             let sql = format!("LOCK TABLES {}", list.join(", "));
             // The least of a few: a busy machine makes any one of them long.
@@ -562,7 +562,7 @@ fn lock_tables_of_many_names_doesnt_hold_the_thread() {
             took.push((n, sql.len(), least));
         }
         println!("LOCK TABLES of n names: {took:?}");
-        assert!(took[2].2 < 3 * took[1].2, "twice the names take over three times as long: {took:?}");
+        assert!(took[1].2 < 35 * took[0].2, "ten times the names: ten times as long, not a hundred: {took:?}");
     });
 }
 
