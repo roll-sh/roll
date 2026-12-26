@@ -45,6 +45,7 @@ all_: show databases
   | performance_schema
   | secret
   | sys
+  | t
 shw: show databases
   | app
   | information_schema
@@ -53,6 +54,7 @@ shw: show databases
   | performance_schema
   | secret
   | sys
+  | t
 none_: use app
   ! 1044 42000 Access denied for user 'none_'@'%' to database 'app'
 none_/app: select 1

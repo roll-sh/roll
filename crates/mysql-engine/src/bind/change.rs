@@ -47,6 +47,9 @@ pub enum Source {
 
 impl Binder<'_> {
     pub fn insert(&mut self, i: &ast::Insert) -> Bound<Insert> {
+        let more = if i.replace { Privileges::DELETE } else if !i.on_duplicate.is_empty() { Privileges::UPDATE } else { Privileges::NONE };
+        let name = self.name(&i.table)?;
+        self.settings.reader.rights.some_of(&name, Privileges::INSERT | more)?;
         let table = self.table_to_change(&i.table)?;
         if !i.partitions.is_empty() {
             return Err(Error::new(1747, "PARTITION () clause on non partitioned table").into());
@@ -66,6 +69,11 @@ impl Binder<'_> {
                 out
             }
         };
+        let its = columns.iter().map(|c| table.columns[*c].name.as_str());
+        match i.columns.as_ref().is_some_and(|c| !c.is_empty()) {
+            true => its.into_iter().try_for_each(|c| self.settings.reader.rights.column(&name, c, Privileges::INSERT))?,
+            false => self.settings.reader.rights.every_column(&name, its, Privileges::INSERT)?,
+        }
         let width = table.columns.len();
         let mut query = match &i.source {
             ast::InsertSource::Query(q) => {
@@ -96,7 +104,9 @@ impl Binder<'_> {
             };
             let mut on_duplicate = Vec::new();
             if !i.on_duplicate.is_empty() {
+                let asks = self.asks(&name);
                 self.add_table(&table, table.name.clone(), Some(table.schema.clone()))?;
+                self.block().tables.last_mut().unwrap().asks = asks;
                 // `VALUES (…) AS new`: the second row by a name of its own.
                 let alias = i.row_alias.as_ref().map_or_else(|| NEW_ROW.to_string(), |a| a.name.name.clone());
                 self.add_table(&table, alias, None)?;
@@ -130,10 +140,11 @@ impl Binder<'_> {
             return Err(Error::unsupported("WITH before UPDATE").into());
         }
         let mut set = Vec::with_capacity(u.set.len());
-        let (query, tables) = self.target(&u.tables, &u.filter, &u.order_by, &u.limit, |b| {
+        let (query, tables) = self.target(Privileges::UPDATE, &u.tables, &u.filter, &u.order_by, &u.limit, |b| {
             let mut changed: Vec<usize> = Vec::new();
             for a in &u.set {
                 let Some((t, c)) = find(b.blocks.last().unwrap(), &a.column, "field list")? else { return Err(unknown_column(&a.column, "field list").into()) };
+                b.may_change(t, Some(c), Privileges::UPDATE)?;
                 let given = b.during("field list", Phase::Input, |b| b.given(&a.value))?;
                 let n = changed.iter().position(|x| *x == t).unwrap_or_else(|| {
                     changed.push(t);
@@ -150,7 +161,7 @@ impl Binder<'_> {
         if d.with.is_some() {
             return Err(Error::unsupported("WITH before DELETE").into());
         }
-        let (query, tables) = self.target(&d.from, &d.filter, &d.order_by, &d.limit, |b| {
+        let (query, tables) = self.target(Privileges::DELETE, &d.from, &d.filter, &d.order_by, &d.limit, |b| {
             if d.targets.is_empty() {
                 return Ok(vec![0]);
             }
@@ -159,7 +170,10 @@ impl Binder<'_> {
             for name in &d.targets {
                 let its = |t: &Table| t.alias == name.name.name && name.schema.as_ref().is_none_or(|s| t.schema.as_ref() == Some(&s.name));
                 match tables.iter().position(its) {
-                    Some(t) if !out.contains(&t) => out.push(t),
+                    Some(t) if !out.contains(&t) => {
+                        b.may_change(t, None, Privileges::DELETE)?;
+                        out.push(t);
+                    }
                     Some(_) => return Err(Error::new(1066, format!("Not unique table/alias: '{}'", name.name.name)).into()),
                     None => return Err(Error::new(1109, format!("Unknown table '{}' in MULTI DELETE", name.name.name)).into()),
                 }
@@ -170,14 +184,22 @@ impl Binder<'_> {
     }
 
     /// The rows of a join, for the tables of it that `which` names once its FROM is bound.
+    ///
+    /// `wanted` is asked of a table that is alone; of several each is read, and those to change are
+    /// asked about once it is known which they are.
     fn target(
-        &mut self, from: &[ast::TableRef], filter: &Option<ast::Expr>, order: &[ast::OrderItem], limit: &Option<ast::Expr>,
+        &mut self, wanted: Privileges, from: &[ast::TableRef], filter: &Option<ast::Expr>, order: &[ast::OrderItem], limit: &Option<ast::Expr>,
         which: impl FnOnce(&mut Self) -> Bound<Vec<usize>>,
     ) -> Bound<(Query, Vec<Changing>)> {
         self.blocks.push(Block { clause: "where clause", ..Block::default() });
         let bound = (|| -> Bound<_> {
             let mut f = From::default();
-            self.from_clause(from, &mut f)?;
+            if let [ast::TableRef { kind: ast::TableRefKind::Table(_), .. }] = from {
+                self.naming = Naming::Change(wanted);
+            }
+            let named = self.from_clause(from, &mut f);
+            self.naming = Naming::Read;
+            named?;
             let single = f.items.len() == 1;
             if !single && (!order.is_empty() || limit.is_some()) {
                 let what = if order.is_empty() { "LIMIT" } else { "ORDER BY" };
@@ -240,8 +262,27 @@ impl Binder<'_> {
         Ok((query, tables))
     }
 
+    /// ON DUPLICATE KEY UPDATE's.
     fn assignments(&mut self, table: &catalog::Table, set: &[ast::Assignment]) -> Bound<Vec<(usize, Given)>> {
-        set.iter().map(|a| Ok((self.place(table, &a.column)?, self.given(&a.value)?))).collect()
+        let name = crate::family::name_of(table);
+        set.iter().map(|a| {
+            let at = self.place(table, &a.column)?;
+            self.settings.reader.rights.column(&name, &table.columns[at].name, Privileges::UPDATE)?;
+            Ok((at, self.given(&a.value)?))
+        }).collect()
+    }
+
+    /// A table of the block that is changed, or one column of it.
+    fn may_change(&self, table: usize, column: Option<usize>, wanted: Privileges) -> Bound<()> {
+        let t = &self.blocks.last().unwrap().tables[table];
+        // What isn't a table of the catalog can't be changed, which is said later.
+        let Some(source) = t.columns.first().and_then(|c| c.source.as_ref()) else { return Ok(()) };
+        let n = crate::family::name_of(&source.table);
+        let rights = &self.settings.reader.rights;
+        Ok(match column {
+            Some(c) => rights.column(&n, &t.columns[c].name, wanted)?,
+            None => rights.on_table(&n, wanted)?,
+        })
     }
 
     fn given(&mut self, e: &ast::Expr) -> Bound<Given> {

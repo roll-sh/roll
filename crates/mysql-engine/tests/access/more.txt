@@ -1,0 +1,471 @@
+# Rules that need a server to be sure of.
+root: create database app
+root: create database ab
+root: create table app.t (a int primary key, b int, c varchar(10))
+root: create table app.par (a int primary key, d int)
+root: create table ab.t (a int)
+root: insert into app.t values (1, 2, 'x')
+root: insert into app.par values (1, 3)
+root: create user cols, wild, bot, ref, alt, lone, nat, desc1, ex, pf
+root: grant select (a), select (b), select (c) on app.t to cols
+cols: select * from app.t
+  | 1 | 2 | x
+cols: select t.* from app.t
+  | 1 | 2 | x
+cols: table app.t
+  | 1 | 2 | x
+cols: show columns from app.t
+  | a | int | NO | PRI | NULL | 
+  | b | int | YES |  | NULL | 
+  | c | varchar(10) | YES |  | NULL | 
+root: grant select (a) on app.t to nat
+root: grant select on app.par to nat
+nat: select par.a from app.t natural join app.par
+  | 1
+nat: select par.a from app.t join app.par using (a)
+  | 1
+nat: select * from app.t natural join app.par
+  ! 1142 42000 SELECT command denied to user 'nat'@'localhost' for table 't'
+nat: select par.a from app.t join app.par on t.b = par.a
+  ! 1143 42000 SELECT command denied to user 'nat'@'localhost' for column 'b' in table 't'
+nat: insert into app.par select a, a from app.t
+  ! 1142 42000 INSERT command denied to user 'nat'@'localhost' for table 'par'
+nat: select (select max(b) from app.t)
+  ! 1143 42000 SELECT command denied to user 'nat'@'localhost' for column 'b' in table 't'
+nat: select a from app.par where a in (select b from app.t)
+  ! 1143 42000 SELECT command denied to user 'nat'@'localhost' for column 'b' in table 't'
+nat: select a from app.t group by b
+  ! 1143 42000 SELECT command denied to user 'nat'@'localhost' for column 'b' in table 't'
+nat: select a from app.t having b > 1
+  ! 1054 42S22 Unknown column 'b' in 'having clause'
+root: grant select on `a%`.* to wild
+root: grant insert on app.* to wild
+wild: select a from app.t
+  ! 1142 42000 SELECT command denied to user 'wild'@'localhost' for table 't'
+wild: insert into app.t (a) values (9)
+wild: select * from ab.t
+root: create role r1
+root: grant insert, delete on `a%`.* to r1
+root: grant select on app.* to bot
+root: grant r1 to bot
+bot: set role r1
+bot: select a from app.t where a = 1
+  | 1
+bot: insert into app.t (a) values (10)
+  ! 1142 42000 INSERT command denied to user 'bot'@'localhost' for table 't'
+bot: insert into ab.t values (10)
+bot: show grants
+  | GRANT USAGE ON *.* TO `bot`@`%`
+  | GRANT SELECT ON `app`.* TO `bot`@`%`
+  | GRANT INSERT, DELETE ON `a%`.* TO `bot`@`%`
+  | GRANT `r1`@`%` TO `bot`@`%`
+root: grant create on app.* to ref
+ref: create table app.child (a int, foreign key (a) references app.par (a))
+  ! 1142 42000 REFERENCES command denied to user 'ref'@'localhost' for table 'app.par'
+root: grant references on app.par to ref
+ref: create table app.child (a int, foreign key (a) references app.par (a))
+root: grant alter on app.t to alt
+alt: alter table app.t add foreign key (b) references app.par (a)
+  ! 1142 42000 REFERENCES command denied to user 'alt'@'localhost' for table 'app.par'
+alt: alter table app.t drop column c
+alt: alter table app.t add index ib (b)
+alt: alter table app.t drop index ib
+alt: alter table app.t rename to app.t2
+  ! 1142 42000 DROP command denied to user 'alt'@'localhost' for table 't'
+root: grant insert on app.t to desc1
+desc1: show columns from app.t
+  | a | int | NO | PRI | NULL | 
+  | b | int | YES |  | NULL | 
+desc1: describe app.t a
+  | a | int | NO | PRI | NULL | 
+desc1: select column_name, privileges from information_schema.columns where table_schema = 'app'
+  | a | insert
+  | b | insert
+desc1: show create table app.t
+  | t | CREATE TABLE `t` (\n  `a` int NOT NULL,\n  `b` int DEFAULT NULL,\n  PRIMARY KEY (`a`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+desc1: show index from app.t
+  | t | 0 | PRIMARY | 1 | a | A | 2 | NULL | NULL |  | BTREE |  |  | YES | NULL
+root: create view app.v as select a, b from app.t
+root: grant select on app.v to ex
+ex: explain select * from app.v
+  ! 1345 HY000 EXPLAIN/SHOW can not be issued; lacking privileges for underlying table
+root: grant show view on app.v to ex
+ex: explain select * from app.v
+  ! 1345 HY000 EXPLAIN/SHOW can not be issued; lacking privileges for underlying table
+root: grant select on app.t to ex
+ex: explain select * from app.v
+  | 1 | SIMPLE | t | NULL | ALL | NULL | NULL | NULL | NULL | 2 | 100.00 | NULL
+  ? Note 1003 /* select#1 */ select `app`.`t`.`a` AS `a`,`app`.`t`.`b` AS `b` from `app`.`t`
+root: revoke show view on app.v from ex
+ex: explain select * from app.v
+  ! 1345 HY000 EXPLAIN/SHOW can not be issued; lacking privileges for underlying table
+ex: explain update app.t set b = 1
+  ! 1142 42000 UPDATE command denied to user 'ex'@'localhost' for table 't'
+ex: explain insert into app.t (a) values (100)
+  ! 1142 42000 INSERT command denied to user 'ex'@'localhost' for table 't'
+ex: show create table app.v
+  ! 1142 42000 SHOW VIEW command denied to user 'ex'@'localhost' for table 'v'
+ex: show columns from app.v
+  | a | int | NO |  | NULL | 
+  | b | int | YES |  | NULL | 
+ex: drop temporary table app.nosuch
+  ! 1051 42S02 Unknown table 'app.nosuch'
+ex: drop temporary table if exists app.t
+  ? Note 1051 Unknown table 'app.t'
+root: create user del password expire interval 5 day comment 'hello'
+root: create user dr default role r1
+root: show grants for dr
+  | GRANT USAGE ON *.* TO `dr`@`%`
+  | GRANT `r1`@`%` TO `dr`@`%`
+root: revoke r1 from dr
+root: show create user dr
+  | CREATE USER `dr`@`%` IDENTIFIED WITH 'caching_sha2_password' REQUIRE NONE PASSWORD EXPIRE DEFAULT ACCOUNT UNLOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT PASSWORD REQUIRE CURRENT DEFAULT
+root: show create user del
+  | CREATE USER `del`@`%` IDENTIFIED WITH 'caching_sha2_password' REQUIRE NONE PASSWORD EXPIRE INTERVAL 5 DAY ACCOUNT UNLOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT PASSWORD REQUIRE CURRENT DEFAULT ATTRIBUTE '{"comment": "hello"}'
+root: create user att attribute '{"a": 1}'
+root: show create user att
+  | CREATE USER `att`@`%` IDENTIFIED WITH 'caching_sha2_password' REQUIRE NONE PASSWORD EXPIRE DEFAULT ACCOUNT UNLOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT PASSWORD REQUIRE CURRENT DEFAULT ATTRIBUTE '{"a": 1}'
+root: alter user att comment 'c'
+root: show create user att
+  | CREATE USER `att`@`%` IDENTIFIED WITH 'caching_sha2_password' REQUIRE NONE PASSWORD EXPIRE DEFAULT ACCOUNT UNLOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT PASSWORD REQUIRE CURRENT DEFAULT ATTRIBUTE '{"a": 1, "comment": "c"}'
+root: alter user att attribute '{"a": null, "b": [1]}'
+root: show create user att
+  | CREATE USER `att`@`%` IDENTIFIED WITH 'caching_sha2_password' REQUIRE NONE PASSWORD EXPIRE DEFAULT ACCOUNT UNLOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT PASSWORD REQUIRE CURRENT DEFAULT ATTRIBUTE '{"b": [1], "comment": "c"}'
+root: create user lim with max_user_connections 5 max_queries_per_hour 10
+root: show create user lim
+  | CREATE USER `lim`@`%` IDENTIFIED WITH 'caching_sha2_password' REQUIRE NONE WITH MAX_QUERIES_PER_HOUR 10 MAX_USER_CONNECTIONS 5 PASSWORD EXPIRE DEFAULT ACCOUNT UNLOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT PASSWORD REQUIRE CURRENT DEFAULT
+root: create user ssl1 require ssl
+root: show create user ssl1
+  | CREATE USER `ssl1`@`%` IDENTIFIED WITH 'caching_sha2_password' REQUIRE SSL PASSWORD EXPIRE DEFAULT ACCOUNT UNLOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT PASSWORD REQUIRE CURRENT DEFAULT
+root: create user opt password expire interval 30 day password history 3 password reuse interval 7 day password require current failed_login_attempts 3 password_lock_time 2 account lock
+root: show create user opt
+  | CREATE USER `opt`@`%` IDENTIFIED WITH 'caching_sha2_password' REQUIRE NONE PASSWORD EXPIRE INTERVAL 30 DAY ACCOUNT LOCK PASSWORD HISTORY 3 PASSWORD REUSE INTERVAL 7 DAY PASSWORD REQUIRE CURRENT FAILED_LOGIN_ATTEMPTS 3 PASSWORD_LOCK_TIME 2
+root: show create user r1
+  | CREATE USER `r1`@`%` IDENTIFIED WITH 'caching_sha2_password' REQUIRE NONE PASSWORD EXPIRE ACCOUNT LOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT PASSWORD REQUIRE CURRENT DEFAULT
+root: create user exp password expire never
+root: show create user exp
+  | CREATE USER `exp`@`%` IDENTIFIED WITH 'caching_sha2_password' REQUIRE NONE PASSWORD EXPIRE NEVER ACCOUNT UNLOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT PASSWORD REQUIRE CURRENT DEFAULT
+root: alter user exp password expire
+root: show create user exp
+  | CREATE USER `exp`@`%` IDENTIFIED WITH 'caching_sha2_password' REQUIRE NONE PASSWORD EXPIRE ACCOUNT UNLOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT PASSWORD REQUIRE CURRENT DEFAULT
+root: drop user nobody, nobody2@localhost
+  ! 1396 HY000 Operation DROP USER failed for 'nobody'@'%','nobody2'@'localhost'
+root: create user ex, ref, new1
+  ! 1396 HY000 Operation CREATE USER failed for 'ex'@'%','ref'@'%'
+root: select user from mysql.user where user = 'new1'
+root: create role r1, ex
+  ! 1396 HY000 Operation CREATE ROLE failed for 'r1'@'%','ex'@'%'
+root: rename user nobody to a1, ex to ref
+  ! 1396 HY000 Operation RENAME USER failed for 'nobody'@'%','ex'@'%'
+root: drop user pf, nobody
+  ! 1396 HY000 Operation DROP USER failed for 'nobody'@'%'
+root: grant select on app.* to nobody, ex, nobody2
+  ! 1410 42000 You are not allowed to create a user with GRANT
+root: grant r1, nosuch, nosuch2 to ex
+  ! 3523 HY000 Unknown authorization ID `nosuch`@`%`
+root: create definer = nosuch view app.vn as select 1
+  ? Note 1449 The user specified as a definer ('nosuch'@'%') does not exist
+root: select * from app.vn
+  ! 1449 HY000 The user specified as a definer ('nosuch'@'%') does not exist
+ex: select * from app.vn
+  ! 1142 42000 SELECT command denied to user 'ex'@'localhost' for table 'vn'
+root: grant select on app.vn to ex
+ex: select * from app.vn
+  ! 1045 28000 Access denied for user 'ex'@'%' (using password: NO)
+root: drop view app.vn
+root: grant usage on *.* to lone
+root: grant usage on app.t to lone
+root: show grants for lone
+  | GRANT USAGE ON *.* TO `lone`@`%`
+root: grant select, usage on app.* to lone
+root: revoke usage on app.* from lone
+root: show grants for lone
+  | GRANT USAGE ON *.* TO `lone`@`%`
+  | GRANT SELECT ON `app`.* TO `lone`@`%`
+root: revoke all privileges on app.* from lone
+root: show grants for lone
+  | GRANT USAGE ON *.* TO `lone`@`%`
+root: revoke all privileges on app.* from lone
+  ! 1141 42000 There is no such grant defined for user 'lone' on host '%'
+root: revoke all on *.* from lone
+root: grant select on app.t to lone
+root: revoke insert on app.t from lone
+  ! 1147 42000 There is no such grant defined for user 'lone' on host '%' on table 't'
+root: revoke select (a) on app.t from lone
+  ! 1147 42000 There is no such grant defined for user 'lone' on host '%' on table 't'
+root: show grants for lone
+  | GRANT USAGE ON *.* TO `lone`@`%`
+  | GRANT SELECT ON `app`.`t` TO `lone`@`%`
+root: grant select on *.* to lone
+root: revoke insert on *.* from lone
+root: revoke select on app.* from lone
+  ! 1141 42000 There is no such grant defined for user 'lone' on host '%'
+root: grant role_admin, delete on *.* to lone
+root: revoke role_admin, delete, update on *.* from lone
+root: grant create view, delete on app.* to lone
+root: revoke delete, update on app.* from lone
+  ! 1141 42000 There is no such grant defined for user 'lone' on host '%'
+root: show grants for lone
+  | GRANT SELECT ON *.* TO `lone`@`%`
+  | GRANT DELETE, CREATE VIEW ON `app`.* TO `lone`@`%`
+  | GRANT SELECT ON `app`.`t` TO `lone`@`%`
+root: revoke create view, update on app.* from lone
+  ! 1141 42000 There is no such grant defined for user 'lone' on host '%'
+root: grant all on `app`.`t` to lone
+root: revoke select, insert (a) on app.t from lone
+  ! 1147 42000 There is no such grant defined for user 'lone' on host '%' on table 't'
+root: show grants for lone
+  | GRANT SELECT ON *.* TO `lone`@`%`
+  | GRANT DELETE, CREATE VIEW ON `app`.* TO `lone`@`%`
+  | GRANT ALL PRIVILEGES ON `app`.`t` TO `lone`@`%`
+root: grant all on nosuchdb.* to lone
+root: grant insert on lone.* to lone
+root: use app
+root: grant select on * to lone
+root: grant select on par to lone
+root: show grants for lone
+  | GRANT SELECT ON *.* TO `lone`@`%`
+  | GRANT SELECT, DELETE, CREATE VIEW ON `app`.* TO `lone`@`%`
+  | GRANT INSERT ON `lone`.* TO `lone`@`%`
+  | GRANT ALL PRIVILEGES ON `nosuchdb`.* TO `lone`@`%`
+  | GRANT SELECT ON `app`.`par` TO `lone`@`%`
+  | GRANT ALL PRIVILEGES ON `app`.`t` TO `lone`@`%`
+root: grant select on app.t to lone with grant option
+root: revoke grant option on app.t from lone
+root: revoke all on app.t from lone
+root: revoke select on app.par from lone, ex
+  ! 1147 42000 There is no such grant defined for user 'ex' on host '%' on table 'par'
+root: grant select on app.par to lone, lone
+root: grant `role_admin` on *.* to lone
+root: grant all on information_schema.tables to lone
+  ! 1044 42000 Access denied for user 'root'@'localhost' to database 'information_schema'
+root: grant select on information_schema.tables to lone
+  ! 1044 42000 Access denied for user 'root'@'localhost' to database 'information_schema'
+root: grant proxy on ex to lone
+root: grant system_user on *.* to lone
+root: grant create user on *.* to ref
+ref: alter user lone identified by 'x'
+  ! 1227 42000 Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation
+ref: grant select on app.t to lone
+  ! 1142 42000 SELECT, GRANT command denied to user 'ref'@'localhost' for table 't'
+ref: drop user lone
+  ! 1227 42000 Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation
+ref: rename user lone to lone2
+  ! 1227 42000 Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation
+ref: drop user nat
+  ! 1227 42000 Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation
+ref: create user nat default role r1
+  ! 1227 42000 Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation
+ref: alter user nat default role r1
+  ! 1227 42000 Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation
+root: create user locked account lock
+locked: select 1
+  ! 3118 HY000 Access denied for user 'locked'@'localhost'. Account is locked.
+root: create user expired password expire
+expired: select 1
+  ! 1862 HY000 Your password has expired. To log in you must change it using a client that supports expired passwords.
+expired: set password = 'x'
+  ! 1862 HY000 Your password has expired. To log in you must change it using a client that supports expired passwords.
+expired: select 1
+  ! 1862 HY000 Your password has expired. To log in you must change it using a client that supports expired passwords.
+pf: select 1
+  | 1
+root: create user pf
+  ! 1396 HY000 Operation CREATE USER failed for 'pf'@'%'
+pf: select count(*) >= 0 from performance_schema.session_variables
+  | 1
+pf: select count(*) >= 0 from performance_schema.global_variables
+  | 1
+pf: select count(*) >= 0 from performance_schema.session_status
+  | 1
+pf: select count(*) >= 0 from performance_schema.global_status
+  | 1
+pf: select count(*) >= 0 from performance_schema.session_connect_attrs
+  ! 1142 42000 SELECT command denied to user 'pf'@'localhost' for table 'session_connect_attrs'
+pf: select count(*) >= 0 from performance_schema.session_account_connect_attrs
+  | 1
+pf: select count(*) >= 0 from performance_schema.processlist
+  | 1
+pf: select count(*) >= 0 from performance_schema.persisted_variables
+  | 1
+pf: select count(*) >= 0 from performance_schema.variables_info
+  | 1
+pf: select count(*) >= 0 from performance_schema.data_locks
+  ! 1142 42000 SELECT command denied to user 'pf'@'localhost' for table 'data_locks'
+pf: select count(*) >= 0 from performance_schema.metadata_locks
+  ! 1142 42000 SELECT command denied to user 'pf'@'localhost' for table 'metadata_locks'
+pf: select count(*) >= 0 from performance_schema.user_variables_by_thread
+  ! 1142 42000 SELECT command denied to user 'pf'@'localhost' for table 'user_variables_by_thread'
+pf: select count(*) >= 0 from performance_schema.events_statements_summary_by_digest
+  ! 1142 42000 SELECT command denied to user 'pf'@'localhost' for table 'events_statements_summary_by_digest'
+pf: insert into performance_schema.session_variables values ('a', 'b')
+  ! 1142 42000 INSERT command denied to user 'pf'@'localhost' for table 'session_variables'
+pf: use performance_schema
+  ! 1044 42000 Access denied for user 'pf'@'%' to database 'performance_schema'
+pf: use information_schema
+pf: use mysql
+  ! 1044 42000 Access denied for user 'pf'@'%' to database 'mysql'
+pf: create table information_schema.x (a int)
+  ! 1044 42000 Access denied for user 'pf'@'%' to database 'information_schema'
+pf: select * from information_schema.nosuch
+  ! 1109 42S02 Unknown table 'NOSUCH' in information_schema
+pf: show tables from performance_schema like 'zzz'
+  ! 1044 42000 Access denied for user 'pf'@'%' to database 'performance_schema'
+pf: show tables from information_schema like 'zzz'
+pf: show create table information_schema.nosuch
+  ! 1146 42S02 Table 'information_schema.NOSUCH' doesn't exist
+pf: select user, host, command from information_schema.processlist
+  | pf | localhost:62779 | Query
+  ? Warning 1287 'INFORMATION_SCHEMA.PROCESSLIST' is deprecated and will be removed in a future release. Please use performance_schema.processlist instead
+pf: select user, host, command from performance_schema.processlist
+  | pf | localhost:62779 | Query
+root: describe information_schema.user_attributes
+  | USER | char(32) | NO |  |  | 
+  | HOST | char(255) | NO |  |  | 
+  | ATTRIBUTE | longtext | YES |  | NULL | 
+root: describe information_schema.applicable_roles
+  | USER | varchar(97) | YES |  | NULL | 
+  | HOST | varchar(256) | YES |  | NULL | 
+  | GRANTEE | varchar(97) | YES |  | NULL | 
+  | GRANTEE_HOST | varchar(256) | YES |  | NULL | 
+  | ROLE_NAME | varchar(255) | YES |  | NULL | 
+  | ROLE_HOST | varchar(256) | YES |  | NULL | 
+  | IS_GRANTABLE | varchar(3) | NO |  |  | 
+  | IS_DEFAULT | varchar(3) | YES |  | NULL | 
+  | IS_MANDATORY | varchar(3) | NO |  |  | 
+root: describe information_schema.enabled_roles
+  | ROLE_NAME | varchar(255) | YES |  | NULL | 
+  | ROLE_HOST | varchar(255) | YES |  | NULL | 
+  | IS_DEFAULT | varchar(3) | YES |  | NULL | 
+  | IS_MANDATORY | varchar(3) | NO |  |  | 
+root: describe information_schema.administrable_role_authorizations
+  | USER | varchar(97) | YES |  | NULL | 
+  | HOST | varchar(256) | YES |  | NULL | 
+  | GRANTEE | varchar(97) | YES |  | NULL | 
+  | GRANTEE_HOST | varchar(256) | YES |  | NULL | 
+  | ROLE_NAME | varchar(255) | YES |  | NULL | 
+  | ROLE_HOST | varchar(256) | YES |  | NULL | 
+  | IS_GRANTABLE | varchar(3) | NO |  |  | 
+  | IS_DEFAULT | varchar(3) | YES |  | NULL | 
+  | IS_MANDATORY | varchar(3) | NO |  |  | 
+root: describe information_schema.role_table_grants
+  | GRANTOR | varchar(97) | YES |  | NULL | 
+  | GRANTOR_HOST | varchar(256) | YES |  | NULL | 
+  | GRANTEE | char(32) | NO |  |  | 
+  | GRANTEE_HOST | char(255) | NO |  |  | 
+  | TABLE_CATALOG | varchar(3) | NO |  |  | 
+  | TABLE_SCHEMA | char(64) | NO |  |  | 
+  | TABLE_NAME | char(64) | NO |  |  | 
+  | PRIVILEGE_TYPE | set('Select','Insert','Update','Delete','Create','Drop','Grant','References','Index','Alter','Create View','Show view','Trigger') | NO |  |  | 
+  | IS_GRANTABLE | varchar(3) | NO |  |  | 
+root: describe information_schema.role_column_grants
+  | GRANTOR | varchar(97) | YES |  | NULL | 
+  | GRANTOR_HOST | varchar(256) | YES |  | NULL | 
+  | GRANTEE | char(32) | NO |  |  | 
+  | GRANTEE_HOST | char(255) | NO |  |  | 
+  | TABLE_CATALOG | varchar(3) | NO |  |  | 
+  | TABLE_SCHEMA | char(64) | NO |  |  | 
+  | TABLE_NAME | char(64) | NO |  |  | 
+  | COLUMN_NAME | char(64) | NO |  |  | 
+  | PRIVILEGE_TYPE | set('Select','Insert','Update','References') | NO |  |  | 
+  | IS_GRANTABLE | varchar(3) | NO |  |  | 
+root: describe information_schema.role_routine_grants
+  | GRANTOR | varchar(97) | YES |  | NULL | 
+  | GRANTOR_HOST | varchar(256) | YES |  | NULL | 
+  | GRANTEE | char(32) | NO |  |  | 
+  | GRANTEE_HOST | char(255) | NO |  |  | 
+  | SPECIFIC_CATALOG | varchar(3) | NO |  |  | 
+  | SPECIFIC_SCHEMA | char(64) | NO |  |  | 
+  | SPECIFIC_NAME | char(64) | NO |  |  | 
+  | ROUTINE_CATALOG | varchar(3) | NO |  |  | 
+  | ROUTINE_SCHEMA | char(64) | NO |  |  | 
+  | ROUTINE_NAME | char(64) | NO |  |  | 
+  | PRIVILEGE_TYPE | set('Execute','Alter Routine','Grant') | NO |  |  | 
+  | IS_GRANTABLE | varchar(3) | NO |  |  | 
+root: describe information_schema.user_privileges
+  | GRANTEE | varchar(292) | NO |  |  | 
+  | TABLE_CATALOG | varchar(512) | NO |  |  | 
+  | PRIVILEGE_TYPE | varchar(64) | NO |  |  | 
+  | IS_GRANTABLE | varchar(3) | NO |  |  | 
+root: describe information_schema.table_privileges
+  | GRANTEE | varchar(292) | NO |  |  | 
+  | TABLE_CATALOG | varchar(512) | NO |  |  | 
+  | TABLE_SCHEMA | varchar(64) | NO |  |  | 
+  | TABLE_NAME | varchar(64) | NO |  |  | 
+  | PRIVILEGE_TYPE | varchar(64) | NO |  |  | 
+  | IS_GRANTABLE | varchar(3) | NO |  |  | 
+root: grant r1 to pf with admin option
+root: grant select on app.t to r1
+root: grant select (a), update (b) on app.par to r1
+  ! 1054 42S22 Unknown column 'b' in 'par'
+root: set default role r1 to pf
+pf+: select * from information_schema.applicable_roles
+  | pf | % | pf | % | r1 | % | YES | YES | NO
+pf: select * from information_schema.enabled_roles
+  | r1 | % | YES | NO
+pf: select * from information_schema.administrable_role_authorizations
+  | pf | % | pf | % | r1 | % | YES | YES | NO
+pf: select * from information_schema.role_table_grants
+  | root | localhost | r1 | % | def | app | t | Select | NO
+pf: select * from information_schema.role_column_grants
+pf: select * from information_schema.user_privileges
+  | 'pf'@'%' | def | USAGE | NO
+pf: select * from information_schema.table_privileges
+pf: select * from information_schema.user_attributes
+  | pf | % | NULL
+pf: select current_role(), current_user(), user() like 'pf@%'
+  | `r1`@`%` | pf@% | 1
+pf: show grants
+  | GRANT USAGE ON *.* TO `pf`@`%`
+  | GRANT INSERT, DELETE ON `a%`.* TO `pf`@`%`
+  | GRANT SELECT ON `app`.`t` TO `pf`@`%`
+  | GRANT `r1`@`%` TO `pf`@`%` WITH ADMIN OPTION
+pf: show grants for r1
+  ! 1142 42000 SELECT command denied to user 'pf'@'localhost' for table 'user'
+pf: show grants for current_user() using r1
+  | GRANT USAGE ON *.* TO `pf`@`%`
+  | GRANT INSERT, DELETE ON `a%`.* TO `pf`@`%`
+  | GRANT SELECT ON `app`.`t` TO `pf`@`%`
+  | GRANT `r1`@`%` TO `pf`@`%` WITH ADMIN OPTION
+pf: show create user pf
+  | CREATE USER `pf`@`%` IDENTIFIED WITH 'caching_sha2_password' DEFAULT ROLE `r1`@`%` REQUIRE NONE PASSWORD EXPIRE DEFAULT ACCOUNT UNLOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT PASSWORD REQUIRE CURRENT DEFAULT
+root: show grants for r1
+  | GRANT USAGE ON *.* TO `r1`@`%`
+  | GRANT INSERT, DELETE ON `a%`.* TO `r1`@`%`
+  | GRANT SELECT ON `app`.`t` TO `r1`@`%`
+root: revoke if exists insert on app.t from r1
+  ? Warning 1147 There is no such grant defined for user 'r1' on host '%' on table 't'
+root: revoke if exists nosuch from r1
+  ? Warning 3523 Unknown authorization ID `nosuch`@`%`
+root: revoke if exists nosuch from r1 ignore unknown user
+  ? Warning 3523 Unknown authorization ID `nosuch`@`%`
+root: revoke r1 from nobody ignore unknown user
+  ? Warning 3162 Authorization ID nobody does not exist.
+root: revoke all privileges, grant option from nobody
+  ! 1269 HY000 Can't revoke all privileges for one or more of the requested users
+root: revoke all privileges, grant option from r1
+root: show grants for r1
+  | GRANT USAGE ON *.* TO `r1`@`%`
+root: show grants for pf
+  | GRANT USAGE ON *.* TO `pf`@`%`
+  | GRANT `r1`@`%` TO `pf`@`%` WITH ADMIN OPTION
+root: drop role r1, nosuch
+  ! 1396 HY000 Operation DROP ROLE failed for 'nosuch'@'%'
+root: drop user r1
+root: show grants for pf
+  | GRANT USAGE ON *.* TO `pf`@`%`
+root: create user upper@'EXAMPLE.Com', `Upper`@'%'
+root: show grants for upper@'example.com'
+  | GRANT USAGE ON *.* TO `upper`@`example.com`
+root: show grants for 'upper'@'%'
+  ! 1141 42000 There is no such grant defined for user 'upper' on host '%'
+root: set role none
+root: select @@global.partial_revokes, @@global.mandatory_roles, @@global.activate_all_roles_on_login
+  | 0 |  | 0
+root: set session partial_revokes = 1
+  ! 1229 HY000 Variable 'partial_revokes' is a GLOBAL variable and should be set with SET GLOBAL
+root: set global mandatory_roles = 'a b'
+root: set global mandatory_roles = 'r9@`x`, `r 8`'
+root: select @@global.mandatory_roles
+  | r9@`x`, `r 8`
+root: set global mandatory_roles = default

@@ -32,7 +32,7 @@ impl engine::Engine for Mysql {
     type Database = Served;
 
     async fn open(&self, id: &str, _: Arc<Connections>) -> anyhow::Result<Served> {
-        Ok(Served(mysql_engine::Engine::open(Options { store: self.store.clone(), tenant: format!("mysql/{id}") }).await?))
+        Ok(Served(mysql_engine::Engine::open(Options { store: self.store.clone(), tenant: format!("mysql/{id}"), directory: None }).await?))
     }
 }
 

@@ -1,6 +1,7 @@
 //! information_schema, and what applications read of `mysql` and `performance_schema`: tables whose
 //! rows are made from the catalog and the session when a statement names them.
 
+use crate::access::rights::Rights;
 use crate::catalog::{DefaultValue, Index, IndexKind, Relation, Schema, Table, keys};
 use crate::ddl;
 use crate::error::from_store;
@@ -75,7 +76,11 @@ impl Session {
                 false => Error::unsupported(format!("the table {}.{}", name.schema, name.name)),
             });
         };
-        let made = if own { self.rows_of(&t.name).await? } else { self.system_rows(t) };
+        let made = match crate::access::table(&self.accounts, &self.rights, t) {
+            Some(rows) => rows,
+            None if own => self.rows_of(&t.name).await?,
+            None => self.system_rows(t),
+        };
         let types = t.columns.iter().map(|c| c.ty.to_type()).collect::<Result<Vec<_>>>()?;
         let mut env = self.env();
         let mut rows = Vec::with_capacity(made.len());
@@ -95,33 +100,14 @@ impl Session {
         Ok(Relation::Made(t.clone(), Arc::new(rows)))
     }
 
-    /// The rows of `mysql`'s and `performance_schema`'s tables. Most are empty: there are no other
-    /// users than a session's own to be seen, and nothing is instrumented.
+    /// The rows of `mysql`'s and `performance_schema`'s tables. Most are empty: nothing is
+    /// instrumented.
     fn system_rows(&self, t: &Table) -> Vec<Row> {
         let pairs = |list: Vec<(&'static str, String)>| list.into_iter().map(|(name, v)| vec![s(name), s(v)]).collect();
         let login = self.login();
-        let full = login.access == crate::api::Access::Full;
         match (t.schema.as_str(), t.name.as_str()) {
-            ("mysql", "user") => {
-                let row = t.columns.iter().map(|c| match c.name.as_str() {
-                    "Host" => s("%"),
-                    "User" => s(&login.user),
-                    "Select_priv" | "Show_view_priv" | "Show_db_priv" => s("Y"),
-                    // Users and the server itself are roll's to manage.
-                    "Reload_priv" | "Shutdown_priv" | "File_priv" | "Super_priv" | "Repl_slave_priv" | "Repl_client_priv" | "Create_user_priv"
-                    | "Create_tablespace_priv" | "Create_role_priv" | "Drop_role_priv" | "Grant_priv" => s("N"),
-                    name if name.ends_with("_priv") => s(if full { "Y" } else { "N" }),
-                    "plugin" => s("caching_sha2_password"),
-                    "password_expired" | "account_locked" => s("N"),
-                    // The hash is nobody's to read.
-                    _ if c.nullable => Value::Null,
-                    _ if c.ty.kind == "int" => n(0),
-                    _ => s(""),
-                }).collect();
-                vec![row]
-            }
-            ("performance_schema", "session_variables") => pairs(self.vars.all(false)),
-            ("performance_schema", "global_variables") => pairs(self.vars.all(true)),
+            ("performance_schema", "session_variables") => pairs(self.variables(false)),
+            ("performance_schema", "global_variables") => pairs(self.variables(true)),
             ("performance_schema", "session_status" | "global_status") => pairs(self.status_values()),
             ("performance_schema", "session_connect_attrs") => login.attributes.iter().enumerate()
                 .map(|(at, (name, v))| vec![n(login.connection_id as u64), s(name), s(v), n(at as u64)]).collect(),
@@ -133,11 +119,15 @@ impl Session {
         }
     }
 
-    /// Every relation of every schema, with the schemas.
+    /// The relations of every schema that the session may know of, with the schemas.
     async fn everything(&self) -> Result<Vec<(Schema, Vec<Relation>)>> {
         let mut out = Vec::new();
         for schema in self.engine.catalog.schemas().await? {
-            let relations = self.engine.catalog.relations(&schema.name).await?;
+            if !self.rights.enters(&schema.name) {
+                continue;
+            }
+            let mut relations = self.engine.catalog.relations(&schema.name).await?;
+            relations.retain(|r| self.rights.sees_table(&Name { schema: schema.name.clone(), name: r.name().into() }));
             out.push((schema, relations));
         }
         Ok(out)
@@ -148,7 +138,7 @@ impl Session {
         match table {
             "SCHEMATA" => {
                 out.push(vec![s("def"), s("information_schema"), s("utf8mb3"), s("utf8mb3_general_ci"), Value::Null, s("NO")]);
-                for schema in self.engine.catalog.schemas().await? {
+                for schema in self.engine.catalog.schemas().await?.into_iter().filter(|s| self.rights.sees_schema(&s.name)) {
                     let c = Collation::by_id(schema.collation).unwrap_or(Collation::DEFAULT);
                     out.push(vec![s("def"), s(&schema.name), s(c.charset().name()), s(c.name()), Value::Null, s("NO")]);
                 }
@@ -175,21 +165,22 @@ impl Session {
                 }
             }
             "COLUMNS" => {
+                let rights = self.rights.clone();
                 for t in TABLES.iter() {
-                    columns(t, &mut out)?;
+                    columns(t, &rights, &mut out)?;
                 }
                 let mut views = Vec::new();
                 for (_, relations) in self.everything().await? {
                     for r in relations {
                         match r {
-                            Relation::Table(t) => columns(&t, &mut out)?,
+                            Relation::Table(t) => columns(&t, &rights, &mut out)?,
                             Relation::View(v) => views.push(v),
                             Relation::Made(..) => {}
                         }
                     }
                 }
                 for t in self.all_view_tables(views).await? {
-                    columns(&t, &mut out)?;
+                    columns(&t, &rights, &mut out)?;
                 }
             }
             "STATISTICS" => self.each_index(&mut out, |t, i, out| {
@@ -266,8 +257,9 @@ impl Session {
                 for (_, relations) in self.everything().await? {
                     for r in &relations {
                         if let Relation::View(v) = r {
+                            let shown = self.rights.sees_view(&Name { schema: v.schema.clone(), name: v.name.clone() });
                             out.push(vec![
-                                s("def"), s(&v.schema), s(&v.name), s(&v.query), s(v.check_option.as_deref().unwrap_or("NONE")), s("NO"), s(&v.definer),
+                                s("def"), s(&v.schema), s(&v.name), s(if shown { &v.query } else { "" }), s(v.check_option.as_deref().unwrap_or("NONE")), s("NO"), s(&v.definer),
                                 s(if v.invoker { "INVOKER" } else { "DEFINER" }), s("utf8mb4"), s("utf8mb4_0900_ai_ci"),
                             ]);
                         }
@@ -297,18 +289,6 @@ impl Session {
             }
             // There are none of these: triggers, events and stored programs aren't supported, and
             // statistics and files are roll's own matter.
-            // A user's access is for all schemas alike.
-            "SCHEMA_PRIVILEGES" | "TABLE_PRIVILEGES" | "COLUMN_PRIVILEGES" => {}
-            "USER_PRIVILEGES" => {
-                const FULL: [&str; 20] = [
-                    "SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "PROCESS", "REFERENCES", "INDEX", "ALTER", "SHOW DATABASES", "CREATE TEMPORARY TABLES",
-                    "LOCK TABLES", "EXECUTE", "CREATE VIEW", "SHOW VIEW", "CREATE ROUTINE", "ALTER ROUTINE", "EVENT", "TRIGGER",
-                ];
-                let full = self.login().access == crate::api::Access::Full;
-                let grantee = format!("'{}'@'%'", self.login().user);
-                let its = FULL.iter().filter(|p| full || matches!(**p, "SELECT" | "SHOW VIEW" | "SHOW DATABASES"));
-                out.extend(its.map(|p| vec![s(&grantee), s("def"), s(p), s("NO")]));
-            }
             "PROCESSLIST" => {
                 let database = self.database().map_or(Value::Null, s);
                 out.push(vec![n(self.login().connection_id as u64), s(&self.login().user), s(&self.login().host), database, s("Query"), n(0), s("executing"), Value::Null]);
@@ -372,8 +352,13 @@ impl Session {
 }
 
 /// `information_schema.columns`' rows of a table.
-fn columns(t: &Table, out: &mut Vec<Row>) -> Result<()> {
+fn columns(t: &Table, rights: &Rights, out: &mut Vec<Row>) -> Result<()> {
+    let name = Name { schema: t.schema.clone(), name: t.name.clone() };
     for (at, c) in t.columns.iter().enumerate() {
+        let may = rights.column_shown(&name, &c.name);
+        if may.is_empty() {
+            continue;
+        }
         let ty = c.ty.to_type()?;
         let textual = ty.is_string() && !ty.is_binary() || matches!(ty.kind, Kind::Enum | Kind::Set);
         let sql = ty.sql();
@@ -409,7 +394,7 @@ fn columns(t: &Table, out: &mut Vec<Row>) -> Result<()> {
             s("def"), s(&t.schema), s(&t.name), s(&c.name), n(at as u64 + 1), default, yes(c.nullable), s(data_type),
             opt(characters.map(n)), opt(bytes.map(n)), opt(precision.map(n)), opt(scale.map(n)), opt(digits.map(n)),
             if textual { s(ty.charset().name()) } else { Value::Null }, if textual { s(ty.collation.name()) } else { Value::Null },
-            s(sql), s(key), s(extra), s("select,insert,update,references"), s(&c.comment),
+            s(sql), s(key), s(extra), s(may.names().collect::<Vec<_>>().join(",").to_lowercase()), s(&c.comment),
             s(c.generated.as_ref().map_or("", |g| &g.expr)), Value::Null,
         ]);
     }

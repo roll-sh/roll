@@ -133,6 +133,11 @@ A wake for one commit and back to sleep is three PUTs and a GET: $15.40 a millio
 that died at once take 127 ms and share one fence. If 2 in 100 uploads take 250 ms, p99 is about
 165 ms: a slow segment is sent a second time after 100 ms (277 ms without).
 
+### Users of roll mysql
+
+[mysql-users.md](mysql-users.md): who logs in and how, where passwords are and are not, who may do
+what, and what each crate does for it.
+
 ## Rules for the code
 
 - Rust edition 2024; dependencies in the root `Cargo.toml`; crypto from `roll-crypto`, TLS providers

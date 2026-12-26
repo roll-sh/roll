@@ -72,7 +72,7 @@ impl Session {
         let mut held = Vec::with_capacity(all.len());
         for (n, mode) in all {
             if OWN.iter().any(|o| o.eq_ignore_ascii_case(&n.schema)) {
-                return Err(Error::new(1044, format!("Access denied for user '{}'@'%' to database '{}'", self.login.user, n.schema)));
+                return Err(self.rights.no_schema(&n.schema));
             }
             held.push(self.lock_name(n, mode).await?);
         }
@@ -98,7 +98,7 @@ impl Session {
     async fn create_schema(&mut self, name: &str, options: &[DatabaseOption], if_not_exists: bool) -> Result<u64> {
         ddl::check_name(name).map_err(|e| if e.code == 1103 { Error::new(1102, format!("Incorrect database name '{name}'")) } else { e })?;
         if name.contains('/') || OWN.iter().any(|o| o.eq_ignore_ascii_case(name)) {
-            return Err(Error::new(1044, format!("Access denied for user '{}'@'%' to database '{name}'", self.login.user)));
+            return Err(self.rights.no_schema(name));
         }
         let _held = self.lock_name(Name { schema: name.into(), name: String::new() }, Mode::Alone).await?;
         if self.engine.catalog.schema(name).await?.is_some() {
@@ -219,7 +219,7 @@ impl Session {
                 // `CREATE TABLE … SELECT`: what the query answers are columns too.
                 let answers = match &c.query {
                     Some(q) => {
-                        let columns = self.bind_view(&env, q).await?.0;
+                        let columns = self.bind_view(&env, q, crate::bind::Naming::Read).await?.0;
                         self.statement_ended(&Ok(())).await?;
                         columns
                     }

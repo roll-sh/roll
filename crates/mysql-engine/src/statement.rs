@@ -3,7 +3,7 @@
 use crate::api::{Change, Column, ColumnFlags, Done, Sink};
 use crate::bind::change::{Insert, Target};
 use crate::bind::rules::Rules;
-use crate::bind::{Binder, Bound, Fail, Relations, Resolved, Settings};
+use crate::bind::{Binder, Bound, Fail, Naming, Reader, Relations, Resolved, Settings};
 use crate::catalog::{Relation, Table};
 use crate::dml::{self, Changed, OnDuplicate};
 use crate::error::from_store;
@@ -44,6 +44,8 @@ impl Session {
     }
 
     async fn dispatch(&mut self, s: &ast::Statement, text: &[u8], params: &Params, more: bool, sink: &mut dyn Sink) -> Result<()> {
+        self.renew_rights().await?;
+        self.rights.allow(&s.kind, self.database.as_deref())?;
         match &s.kind {
             S::Query(q) => {
                 if q.into.is_some() {
@@ -168,8 +170,11 @@ impl Session {
             S::Kill { query, id } => {
                 let (v, ty) = self.values(std::slice::from_ref(id), params).await?.pop().expect("one value");
                 let n = mysql_types::cast::to_i64(&v, &ty, &mut self.env())?;
-                let found = u32::try_from(n).ok().and_then(|n| self.engine.killer(n));
-                let k = found.ok_or_else(|| Error::new(1094, format!("Unknown thread id: {n}")))?;
+                let found = u32::try_from(n).ok().and_then(|n| self.engine.connected(n));
+                let (k, whose) = found.ok_or_else(|| Error::new(1094, format!("Unknown thread id: {n}")))?;
+                if whose != self.rights.who && !self.rights.has_one_of("CONNECTION_ADMIN, SUPER") {
+                    return Err(Error::new(1095, format!("You are not owner of thread {n}")));
+                }
                 if *query { k.kill_query() } else { k.kill_connection() }
                 self.ok(more, sink).await
             }
@@ -188,10 +193,14 @@ impl Session {
                 sink.done(&done).await
             }
 
-            // Users are made through roll's API, where a password is only ever shown once.
             S::CreateUser(_) | S::AlterUser(_) | S::DropUser { .. } | S::RenameUser(_) | S::CreateRole { .. } | S::DropRole { .. }
             | S::SetRole(_) | S::SetDefaultRole { .. } | S::SetPassword(_) | S::Grant(_) | S::Revoke(_) => {
-                Err(Error::new(1227, "Access denied; users of this database are managed in roll (the dashboard, `roll mysql` or the API), not in SQL"))
+                if !matches!(s.kind, S::SetRole(_)) {
+                    self.may_write()?;
+                    self.commit().await?;
+                }
+                self.change_accounts(&s.kind).await?;
+                self.ok(more, sink).await
             }
             S::Flush { .. } => self.ok(more, sink).await,
             S::Unsupported(what) => Err(Error::unsupported(what)),
@@ -232,10 +241,13 @@ impl Session {
     }
 
     async fn bind_with(&mut self, env: &Env, params: &Params, mode: Mode, what: What<'_>, mut relations: Relations) -> Result<Meant> {
+        let reader = Reader { rights: self.rights.clone(), known: self.accounts.clone(), asker: self.explaining.then(|| self.rights.clone()) };
         loop {
             let missing = {
                 let vars = &self.vars;
+                let accounts = &self.accounts.settings;
                 let system = |scope, name: &str| match name.to_ascii_lowercase().as_str() {
+                    name if crate::access::is_setting(name) && scope != Some(ast::Scope::Session) => Ok(accounts.value(name)),
                     "warning_count" => Ok(count(self.warnings.count)),
                     "error_count" => Ok(count(self.warnings.kept.iter().filter(|w| w.level == mysql_types::error::Level::Error).count() as u64)),
                     "last_insert_id" | "identity" => Ok(count(self.last_insert_id)),
@@ -244,6 +256,7 @@ impl Session {
                 };
                 let settings = Settings {
                     env,
+                    reader: &reader,
                     database: self.database.as_deref(),
                     only_full_group_by: vars.has_mode("ONLY_FULL_GROUP_BY"),
                     user_vars: &self.user_vars,
@@ -413,6 +426,8 @@ impl Session {
         if matches!(parsed.statement.kind, S::Prepare { .. } | S::Execute { .. } | S::Deallocate(_)) {
             return Err(Error::new(1295, "This command is not supported in the prepared statement protocol yet"));
         }
+        self.renew_rights().await?;
+        self.rights.allow(&parsed.statement.kind, self.database.as_deref())?;
         let mut columns = vec![];
         if let S::Query(q) = &parsed.statement.kind {
             let env = self.env();
@@ -519,8 +534,8 @@ impl Session {
     }
 
     /// A view's columns, and what its names are.
-    pub(crate) async fn bind_view(&mut self, env: &Env, q: &ast::Query) -> Result<(Vec<Output>, Resolved)> {
-        match self.bind(env, &[], Mode::Use, What::View(q)).await? {
+    pub(crate) async fn bind_view(&mut self, env: &Env, q: &ast::Query, naming: Naming) -> Result<(Vec<Output>, Resolved)> {
+        match self.bind(env, &[], Mode::Use, What::View(q, naming)).await? {
             Meant::View(columns, found) => Ok((columns, found)),
             _ => unreachable!("a view was bound"),
         }
@@ -658,6 +673,17 @@ impl Session {
                 self.vars.set(None, "collation_connection", Some((&Value::str(name), &ty)), &mut env).map(|_| ())
             }
             SetItem::Variable { base: Some(b), name, .. } => Err(Error::new(1193, format!("Unknown system variable '{}.{}'", b.name, name.name))),
+            SetItem::Variable { scope: Some(ast::Scope::Global | ast::Scope::Persist | ast::Scope::PersistOnly), base: None, name, value } if crate::access::is_setting(&name.name) => {
+                let given = match value.as_ref().map(|e| (&e.kind, e)) {
+                    None => None,
+                    Some((ast::ExprKind::Column(c), _)) if c.table.is_none() => Some(c.name.name.clone()),
+                    Some((_, e)) => {
+                        let (v, ty) = self.values(std::slice::from_ref(e), params).await?.pop().expect("one value");
+                        Some(value::text(&v, &ty, &mysql_types::Zone::utc()).map_or(String::new(), |b| String::from_utf8_lossy(&b).into_owned()))
+                    }
+                };
+                self.set_account_setting(&name.name, given.as_deref()).await
+            }
             SetItem::Variable { scope, base: None, name, value } => {
                 let given = match value {
                     None => None,
@@ -765,7 +791,8 @@ pub(crate) enum What<'a> {
     Update(&'a ast::Update),
     Delete(&'a ast::Delete),
     Rules(&'a Arc<Table>),
-    View(&'a ast::Query),
+    /// Only what it answers, and what its names are.
+    View(&'a ast::Query, Naming),
 }
 
 /// What it became.
@@ -784,8 +811,12 @@ impl What<'_> {
             What::Insert(i) => Meant::Insert(b.insert(i)?),
             What::Update(u) => Meant::Target(b.update(u)?),
             What::Delete(d) => Meant::Target(b.delete(d)?),
-            What::Rules(t) => Meant::Rules(b.rules(t)?),
-            What::View(q) => {
+            What::Rules(t) => {
+                b.naming = Naming::Free;
+                Meant::Rules(b.rules(t)?)
+            }
+            What::View(q, naming) => {
+                b.naming = naming;
                 b.resolved = Some(Resolved::default());
                 let columns = b.query(q)?.columns;
                 Meant::View(columns, b.resolved.take().unwrap_or_default())

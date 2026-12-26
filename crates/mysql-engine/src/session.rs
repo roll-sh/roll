@@ -1,5 +1,7 @@
 //! One connection: its database, variables, prepared statements and transaction.
 
+use crate::access::account::{Account, Known, Who, full, read_only};
+use crate::access::rights::Rights;
 use crate::api::{Access, Asleep, Awake, Column, Done, Killer, Login, Param, Prepared, Sink, Status, StoredVariable};
 use crate::engine::Engine;
 use crate::error::{from_parser, from_store};
@@ -9,7 +11,7 @@ use crate::vars::Vars;
 use kv_store::{Isolation, Savepoint, Tx, TxOptions};
 use mysql_types::{Charset, Collation, Decimal, Env, Error, Kind, Result, Type, Value, Warnings};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -19,6 +21,9 @@ const MAX_PREPARED: usize = 16_382;
 pub struct Session {
     pub(crate) engine: Arc<Engine>,
     pub(crate) login: Login,
+    /// What it may do, as the accounts were at [`Known::version`]: looked at before each statement.
+    pub(crate) rights: Arc<Rights>,
+    pub(crate) accounts: Arc<Known>,
     pub(crate) database: Option<String>,
     pub(crate) killer: Killer,
     pub(crate) vars: Vars,
@@ -32,6 +37,8 @@ pub struct Session {
     pub(crate) last_insert_id: u64,
     pub(crate) found_rows: u64,
     pub(crate) row_count: i64,
+    /// While EXPLAIN binds: views are seen through only by who may.
+    pub(crate) explaining: bool,
     /// The last statement's, for SHOW WARNINGS.
     pub(crate) warnings: Warnings,
 }
@@ -61,6 +68,7 @@ impl Session {
     pub(crate) async fn start(engine: Arc<Engine>, login: Login) -> Result<Session> {
         let database = login.database.clone();
         let mut s = Session::fresh(engine, login);
+        s.log_in().await?;
         if let Some(name) = database {
             s.use_database(&name).await?;
         }
@@ -69,7 +77,10 @@ impl Session {
 
     fn fresh(engine: Arc<Engine>, login: Login) -> Session {
         let killer = Killer::default();
-        engine.enter(login.connection_id, killer.clone());
+        let who = login.who();
+        engine.enter(login.connection_id, killer.clone(), who.clone());
+        // Nothing, until the accounts were read.
+        let rights = Arc::new(Rights::fixed(Account { who, ..Account::default() }.into(), &login.host));
         let mut vars = Vars::default();
         if let Some(c) = Collation::by_id(login.collation) {
             if c.charset().is_ascii_based() {
@@ -78,13 +89,15 @@ impl Session {
         }
         let user_locks = UserLocks::new(engine.user_locks.clone(), login.connection_id);
         Session {
-            engine, locked: Vec::new(), user_locks, login, database: None, killer, vars, user_vars: HashMap::new(), transaction: Transaction::default(),
-            prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, warnings: Warnings::default(),
+            engine, rights, accounts: Arc::default(), locked: Vec::new(), user_locks, login, database: None, killer, vars, user_vars: HashMap::new(), transaction: Transaction::default(),
+            prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, explaining: false, warnings: Warnings::default(),
         }
     }
 
     pub(crate) async fn wake(engine: Arc<Engine>, asleep: Asleep) -> Result<Session> {
         let mut s = Session::fresh(engine, asleep.login);
+        s.log_in().await?;
+        s.take_roles(asleep.roles);
         s.vars = Vars::from_stored(asleep.variables);
         s.database = asleep.database;
         s.user_vars = asleep.user_variables.into_iter().map(|(n, v)| (n, v.wake())).collect();
@@ -180,6 +193,8 @@ impl Session {
 
     /// `COM_INIT_DB`, and `USE`.
     pub async fn use_database(&mut self, name: &str) -> Result<()> {
+        self.renew_rights().await?;
+        self.rights.into_schema(name)?;
         let held = self.lock_name(Name { schema: name.into(), name: String::new() }, Mode::Use).await?;
         let collation = match name.to_ascii_lowercase().as_str() {
             "information_schema" => Collation::by_name("utf8mb3_general_ci")?,
@@ -209,7 +224,8 @@ impl Session {
         *self = Session::fresh(engine, login);
         // The connection is the same: who holds its killer still can.
         self.killer = killer.clone();
-        self.engine.enter(self.login.connection_id, killer);
+        self.engine.enter(self.login.connection_id, killer, self.login.who());
+        self.log_in().await?;
         if let Some(name) = database {
             self.use_database(&name).await?;
         }
@@ -261,6 +277,7 @@ impl Session {
         }
         Ok(Asleep {
             login: self.login.clone(),
+            roles: self.rights.roles.clone(),
             database: self.database.clone(),
             variables: self.vars.to_stored(),
             user_variables: self.user_vars.iter().map(|(n, (v, ty))| (n.clone(), StoredVariable::of(v, ty))).collect(),
@@ -316,8 +333,11 @@ impl Session {
         let i = &mut env.info;
         i.connection_id = self.login.connection_id as u64;
         i.user = format!("{}@{}", self.login.user, self.login.host);
-        i.current_user = format!("{}@%", self.login.user);
-        i.current_role = "NONE".into();
+        i.current_user = self.rights.who.plain();
+        i.current_role = match self.rights.roles.is_empty() {
+            true => "NONE".into(),
+            false => self.rights.roles.iter().map(Who::to_string).collect::<Vec<_>>().join(","),
+        };
         i.database = self.database.clone();
         i.version = crate::VERSION.into();
         i.last_insert_id = self.last_insert_id;
@@ -331,10 +351,61 @@ impl Session {
         self.warnings.push(mysql_types::error::Level::Error, e.code, e.message.clone());
     }
 
-    pub(crate) fn may_write(&self) -> Result<()> {
-        if self.login.access != Access::Full {
-            return Err(Error::new(1142, format!("command denied to user '{}'@'{}': it may only read", self.login.user, self.login.host)));
+    // -- whose session it is
+
+    /// The account, with the roles it has at a login. 1045 when it is gone since its password was
+    /// checked. A connection that isn't let in is over: it has no second try.
+    async fn log_in(&mut self) -> Result<()> {
+        self.admit().await.inspect_err(|_| self.killer.kill_connection())
+    }
+
+    async fn admit(&mut self) -> Result<()> {
+        self.look_up().await?;
+        let a = self.rights.account();
+        if matches!(self.login.access, Access::Account { .. }) {
+            if a.locked {
+                return Err(Error::new(3118, format!("Access denied for user '{}'@'{}'. Account is locked.", self.login.user, self.login.host)));
+            }
+            let since = now_micros() / 1000 - a.password_ms;
+            if a.expired || a.lifetime_days.is_some_and(|d| d > 0 && since > d as i64 * 86_400_000) {
+                return Err(Error::new(1862, "Your password has expired. To log in you must change it using a client that supports expired passwords."));
+            }
         }
+        self.take_roles(self.accounts.roles_at_login(a));
+        Ok(())
+    }
+
+    /// The accounts as they are now, when they changed.
+    pub(crate) async fn renew_rights(&mut self) -> Result<()> {
+        if self.engine.accounts.version() == self.accounts.version {
+            return Ok(());
+        }
+        // Without its account it is over; what couldn't be read is asked again by the next statement.
+        self.look_up().await.inspect_err(|e| if e.code == 1045 { self.killer.kill_connection() })
+    }
+
+    async fn look_up(&mut self) -> Result<()> {
+        let known = self.engine.accounts.known().await?;
+        let who = self.login.who();
+        let account = match &self.login.access {
+            Access::Full => Account { who, grants: full(), ..Account::default() }.into(),
+            Access::ReadOnly => Account { who, grants: read_only(), ..Account::default() }.into(),
+            Access::Account { id, .. } => {
+                let found = known.get(&who).filter(|a| a.managed.map_or(a.id, |at| at as u64) == *id);
+                found.cloned().ok_or_else(|| self.rights.no_server())?
+            }
+        };
+        self.rights = Rights::new(&known, &account, self.rights.roles.clone(), &self.login.host).into();
+        self.accounts = known;
+        Ok(())
+    }
+
+    /// SET ROLE. A role that was revoked since stays named, and gives nothing.
+    pub(crate) fn take_roles(&mut self, roles: BTreeSet<Who>) {
+        self.rights = Rights::new(&self.accounts, self.rights.account(), roles, &self.login.host).into();
+    }
+
+    pub(crate) fn may_write(&self) -> Result<()> {
         if self.transaction.read_only && self.in_transaction() {
             return Err(Error::new(1792, "Cannot execute statement in a READ ONLY transaction."));
         }

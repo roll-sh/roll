@@ -13,7 +13,10 @@ mod query;
 pub mod rules;
 mod window;
 
-use crate::catalog::{Relation, same_name};
+use crate::access::account::{Account, Known, Who, full};
+use crate::access::privilege::Privileges;
+use crate::access::rights::Rights;
+use crate::catalog::{Relation, View, same_name};
 use crate::names::Name;
 use crate::plan::{Aggregate, Expr, ExprKind, Output, Query, Source, Subquery, Window};
 use crate::typing::{self, Typing};
@@ -40,11 +43,53 @@ pub type Bound<T> = Result<T, Fail>;
 #[derive(Clone, Copy)]
 pub struct Settings<'a> {
     pub env: &'a Env,
+    pub reader: &'a Reader,
     pub database: Option<&'a str>,
     pub only_full_group_by: bool,
     pub user_vars: &'a HashMap<String, (Value, Type)>,
     /// A system variable's value now: 1193 for a name that is none.
     pub system: &'a (dyn Fn(Option<ast::Scope>, &str) -> Result<(Value, Type), Error> + Sync),
+}
+
+/// Whose rights names are bound with: the session's, and inside a view its definer's.
+pub struct Reader {
+    pub rights: Arc<Rights>,
+    pub known: Arc<Known>,
+    /// In EXPLAIN, which shows what is behind a view: whoever asks, who may read all of that too.
+    pub asker: Option<Arc<Rights>>,
+}
+
+impl Reader {
+    /// Who reads what a view reads. 1449 when the definer is gone, and 1045 for those who couldn't
+    /// have made it run as another.
+    fn inside(&self, v: &View) -> Result<Reader, Error> {
+        let rights = if v.invoker { self.rights.clone() } else {
+            let who = Who::parse(&v.definer);
+            let account = match self.known.get(&who) {
+                Some(a) => a.clone(),
+                // Users come from a control plane that isn't there: any of them had it all.
+                None if !self.known.complete => Account { who, grants: full(), ..Account::default() }.into(),
+                None if self.rights.has_one_of("SUPER, SET_ANY_DEFINER") => return Err(Error::new(1449, format!("The user specified as a definer ({}) does not exist", who.quoted()))),
+                None => return Err(self.rights.no_server()),
+            };
+            Arc::new(Rights::new(&self.known, &account, self.known.roles_at_login(&account), ""))
+        };
+        Ok(Reader { rights, known: self.known.clone(), asker: self.asker.clone() })
+    }
+}
+
+/// What naming a table in FROM asks for.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Naming {
+    /// Nothing: a definition's own expressions, and a view's columns for who may see the view.
+    Free,
+    /// SELECT, on the table or on each column that is read.
+    Read,
+    /// Anything one may do with rows, for the query of a new view: what it reads is asked of its
+    /// definer, whenever it is used.
+    Any,
+    /// The one table an UPDATE or DELETE changes.
+    Change(Privileges),
 }
 
 /// The relations read so far. `None`: there is none of that name.
@@ -84,6 +129,7 @@ pub struct Binder<'a> {
     views: u32,
     /// Things met so far that may differ at every evaluation (`RAND()`, `@a := 1`).
     varying: usize,
+    pub naming: Naming,
     /// Kept for a view, which is stored with its names in full.
     pub resolved: Option<Resolved>,
 }
@@ -132,6 +178,9 @@ enum Phase {
 
 /// A table in FROM.
 struct Table {
+    /// Of a table of the catalog whose columns are to be asked about one by one: the reader has
+    /// SELECT on some of them at most.
+    asks: Option<Name>,
     schema: Option<String>,
     alias: String,
     columns: Vec<Column>,
@@ -154,7 +203,7 @@ struct Column {
 
 impl<'a> Binder<'a> {
     pub fn new(settings: Settings<'a>, relations: &'a Relations, params: &'a [(Value, Type)]) -> Binder<'a> {
-        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, varying: 0, resolved: None }
+        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, varying: 0, naming: Naming::Read, resolved: None }
     }
 
     fn block(&mut self) -> &mut Block {
@@ -196,6 +245,7 @@ impl<'a> Binder<'a> {
                 }
             }
             let Some((table, column)) = find(&self.blocks[at], name, clause)? else { continue };
+            self.may_read(&self.blocks[at].tables[table], column)?;
             let t = &self.blocks[at].tables[table];
             let c = &t.columns[column];
             let (slot, ty, nullable) = (t.first_slot + column, c.ty.clone(), c.nullable || t.optional);
@@ -217,8 +267,54 @@ impl<'a> Binder<'a> {
                 _ => unreachable!("a column is a slot"),
             });
         }
+        // Who may not read all of a table isn't told which columns it has.
+        if clause != "having clause" {
+            for n in self.blocks.iter().rev().flat_map(|b| &b.tables).filter_map(|t| t.asks.as_ref()) {
+                self.settings.reader.rights.column(n, &name.name.name, Privileges::SELECT)?;
+            }
+        }
         Err(unknown_column(name, clause).into())
     }
+
+    /// Before anything is said of a table that a query names, its being there too.
+    fn may_name(&self, n: &Name) -> Bound<()> {
+        let r = self.settings.reader;
+        match self.naming {
+            Naming::Free => return Ok(()),
+            Naming::Read => drop(r.rights.some_of(n, Privileges::SELECT)?),
+            Naming::Any => r.rights.some_data(n)?,
+            Naming::Change(p) => drop(r.rights.some_of(n, p)?),
+        }
+        match &r.asker {
+            Some(a) if self.views > 0 && a.some_of(n, Privileges::SELECT).is_err() => Err(behind_view().into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// The table, when its columns are to be asked about.
+    fn asks(&self, n: &Name) -> Option<Name> {
+        let may = |r: &Rights| r.reads(n);
+        let r = self.settings.reader;
+        (self.naming != Naming::Free && !(may(&r.rights) && (self.views == 0 || r.asker.as_deref().is_none_or(may)))).then(|| n.clone())
+    }
+
+    fn may_read(&self, t: &Table, column: usize) -> Bound<()> {
+        let Some(n) = &t.asks else { return Ok(()) };
+        let r = self.settings.reader;
+        let c = &t.columns[column].name;
+        match self.naming {
+            Naming::Any => r.rights.some_data_in(n, c)?,
+            _ => r.rights.column(n, c, Privileges::SELECT)?,
+        }
+        match &r.asker {
+            Some(a) if self.views > 0 && a.column(n, c, Privileges::SELECT).is_err() => Err(behind_view().into()),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn behind_view() -> Error {
+    Error::new(1345, "EXPLAIN/SHOW can not be issued; lacking privileges for underlying table")
 }
 
 impl Binder<'_> {

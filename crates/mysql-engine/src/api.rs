@@ -30,6 +30,17 @@ pub struct Login {
     pub attributes: BTreeMap<String, String>,
 }
 
+impl Login {
+    /// The account it is of.
+    pub(crate) fn who(&self) -> crate::access::account::Who {
+        let host = match &self.access {
+            Access::Account { host, .. } => host,
+            _ => "%",
+        };
+        crate::access::account::Who::new(&self.user, host)
+    }
+}
+
 /// The client's capabilities that change what a statement does or answers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientOptions {
@@ -45,15 +56,20 @@ pub struct ClientOptions {
     pub local_files: bool,
 }
 
-/// What a user may do. Users are made through `/v1/mysql` (docs/mysql/http-api.md), not in SQL, and
-/// `mysql-server` checks their passwords against the catalog there: no database wakes for it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Whose privileges a session has (docs/databases/mysql-users.md). `mysql-server` checked the password
+/// against the control plane's catalog already: no database wakes for a wrong one.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Access {
+    /// All that a customer may do, and nothing the database's accounts say: roll's own requests.
     Full,
-    /// Reads every schema and writes none: 1142 for the rest.
+    /// Reads every schema and writes none, whatever the accounts say.
     #[default]
     ReadOnly,
+    /// An account's of the database: the login's user at this host. `id` is the
+    /// [`LoginRecord`](crate::LoginRecord)'s, or for a user of the API when it was made
+    /// ([`Managed::created_ms`](crate::Managed)): an account that has gone since lets nobody in.
+    Account { host: String, id: u64 },
 }
 
 /// A result's column, with everything a column definition packet has.
@@ -298,6 +314,9 @@ pub enum Awake {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Asleep {
     pub login: Login,
+    /// The roles that were active.
+    #[serde(default)]
+    pub(crate) roles: std::collections::BTreeSet<crate::access::account::Who>,
     pub(crate) database: Option<String>,
     /// Session variables that differ from the global ones, as SQL text values.
     pub(crate) variables: BTreeMap<String, Option<String>>,

@@ -70,7 +70,7 @@ col: show columns from app.t
 col: show create table app.t
   ! 1142 42000 SHOW command denied to user 'col'@'localhost' for table 't'
 col: show index from app.t
-  | t | 0 | PRIMARY | 1 | a | A | 2 | NULL | NULL |  | BTREE |  |  | YES | NULL
+  | t | 0 | PRIMARY | 1 | a | A | 1 | NULL | NULL |  | BTREE |  |  | YES | NULL
 col: describe app.t c
 col: show tables from app
   | t
@@ -161,14 +161,15 @@ root: create procedure app.pinv() sql security invoker select a from app.t
 root: grant execute on procedure app.pd to viewer
 root: grant execute on procedure app.pinv to viewer
 viewer: call app.pd()
-  ! 1312 0A000 PROCEDURE app.pd can't return a result set in the given context
+  | 1
+  | 2
 viewer: call app.pinv()
-  ! 1312 0A000 PROCEDURE app.pinv can't return a result set in the given context
+  ! 1142 42000 SELECT command denied to user 'viewer'@'localhost' for table 't'
 viewer: show create procedure app.pd
   | pd | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | NULL | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
 own: create procedure app.mine() select a from app.t
 own: call app.mine()
-  ! 1312 0A000 PROCEDURE app.mine can't return a result set in the given context
+  ! 1142 42000 SELECT command denied to user 'own'@'localhost' for table 't'
 own: show create procedure app.mine
   | mine | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | CREATE DEFINER=`own`@`%` PROCEDURE `mine`()\nselect a from app.t | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
 own: create definer = root@localhost procedure app.mine2() select 1

@@ -122,7 +122,7 @@ impl Binder<'_> {
         let columns = q.columns.clone();
         let inner_reads = !matches!(q.root.op, Op::Set { .. });
         let mut b = Block { width, ..Block::default() };
-        b.tables.push(Table { schema: None, alias: String::new(), columns: columns.iter().map(Column::of).collect(), first_slot: 0, optional: false });
+        b.tables.push(Table { asks: None, schema: None, alias: String::new(), columns: columns.iter().map(Column::of).collect(), first_slot: 0, optional: false });
         self.blocks.push(b);
         let bound = (|| -> Bound<_> {
             let mut by = Vec::new();
@@ -351,6 +351,9 @@ impl Binder<'_> {
                 if b.tables.is_empty() {
                     return Err(Error::new(1096, "No tables used").into());
                 }
+                for t in star.iter().map(|(t, _)| *t).collect::<BTreeSet<_>>() {
+                    self.may_read_all(&b.tables[t])?;
+                }
                 out.extend(star.iter().map(|&(t, c)| b.tables[t].item(c)));
                 return Ok(());
             };
@@ -359,9 +362,19 @@ impl Binder<'_> {
                 let full = schema.as_ref().map_or(String::new(), |s| format!("{}.", s.name));
                 return Err(Error::new(1051, format!("Unknown table '{full}{}'", t.name)).into());
             };
+            self.may_read_all(found)?;
             out.extend((0..found.columns.len()).filter(|c| !found.columns[*c].hidden).map(|c| found.item(c)));
         }
         Ok(())
+    }
+
+    /// `*`: each column of it.
+    fn may_read_all(&self, t: &Table) -> Bound<()> {
+        let Some(n) = &t.asks else { return Ok(()) };
+        if self.naming == Naming::Any {
+            return (0..t.columns.len()).try_for_each(|c| self.may_read(t, c));
+        }
+        Ok(self.settings.reader.rights.every_column(n, t.columns.iter().map(|c| c.name.as_str()), Privileges::SELECT)?)
     }
 
     /// GROUP BY's names are the tables' columns, and then the select list's.
@@ -412,8 +425,11 @@ impl Binder<'_> {
                 }
             }
             for i in items.iter_mut() {
-                if let Item::Table { alias, lock: its, .. } = i {
+                if let Item::Table { alias, table, lock: its, .. } = i {
                     if l.of.is_empty() || l.of.iter().any(|n| n.name.name == *alias) {
+                        if lock.exclusive && self.naming != Naming::Free {
+                            self.settings.reader.rights.lock_rows(&crate::family::name_of(table))?;
+                        }
                         *its = Some(lock);
                     }
                 }
@@ -491,6 +507,9 @@ impl Binder<'_> {
                 let (mut l, mut r) = (left_star, right_star);
                 for name in &shared {
                     let (a, b) = (self.shared(&mut l, name)?, self.shared(&mut r, name)?);
+                    for (t, c) in [a, b] {
+                        self.may_read(&self.blocks.last().unwrap().tables[t], c)?;
+                    }
                     let (x, y) = (self.at(a), self.at(b));
                     on.push(self.types.compare(crate::plan::Compare::Eq, x, y)?);
                     let (kept, gone) = if keep_right { (b, a) } else { (a, b) };
@@ -571,6 +590,7 @@ impl Binder<'_> {
             }
         }
         let name = self.name(&n.name)?;
+        self.may_name(&name)?;
         let relation = match self.relations.get(&name) {
             Some(Some(r)) => r.clone(),
             Some(None) => return Err(Error::new(1146, format!("Table '{}.{}' doesn't exist", name.schema, name.name)).into()),
@@ -584,12 +604,16 @@ impl Binder<'_> {
         match &*relation {
             Relation::Table(t) => {
                 let table = Arc::new(t.clone());
+                let asks = self.asks(&name);
                 let slots = self.add_table(&table, alias.clone(), Some(name.schema))?;
+                self.block().tables.last_mut().unwrap().asks = asks;
                 let hints = n.index_hints.clone();
                 Ok(self.item(items, Item::Table { table, alias, first_slot: slots.start, lock: None, hints, key_slot: None }))
             }
             Relation::Made(t, rows) => {
+                let asks = self.asks(&name);
                 let slots = self.add_table(&Arc::new(t.clone()), alias, Some(name.schema))?;
+                self.block().tables.last_mut().unwrap().asks = asks;
                 Ok(self.item(items, Item::Rows { slots, rows: rows.clone() }))
             }
             Relation::View(v) => {
@@ -601,8 +625,18 @@ impl Binder<'_> {
                     return Err(Error::new(1462, format!("`{}`.`{}` contains view recursion", name.schema, name.name)).into());
                 }
                 // A view sees nothing of the statement that names it.
-                let mut inside = Binder::new(self.settings, self.relations, &[]);
+                let free = self.naming == Naming::Free;
+                if !free && self.settings.reader.asker.as_ref().is_some_and(|a| !a.sees_view(&name)) {
+                    return Err(behind_view().into());
+                }
+                let reader;
+                let settings = if free { self.settings } else {
+                    reader = self.settings.reader.inside(v)?;
+                    Settings { reader: &reader, ..self.settings }
+                };
+                let mut inside = Binder::new(settings, self.relations, &[]);
                 inside.views = self.views + 1;
+                inside.naming = if free { Naming::Free } else { Naming::Read };
                 let bound = inside.nested(&q);
                 for m in inside.missing {
                     if !self.missing.contains(&m) {
@@ -616,12 +650,15 @@ impl Binder<'_> {
                         self.missing.extend(more);
                         return Ok((Tree::Item(usize::MAX), vec![]));
                     }
+                    Err(Fail::Error(e)) if e.code == 1345 => return Err(e.into()),
                     Err(Fail::Error(_)) => return Err(Error::new(1356, invalid_view(&name)).into()),
                 };
                 let names: Vec<Ident> = v.columns.iter().map(|c| Ident { name: c.clone(), span: Default::default() }).collect();
                 let q = renamed(q, &names)?;
                 let columns = q.columns.iter().map(Column::of).collect();
+                let asks = self.asks(&name);
                 let slots = self.add(Some(name.schema), alias, columns)?;
+                self.block().tables.last_mut().unwrap().asks = asks;
                 Ok(self.item(items, Item::Derived { slots, query: Arc::new(q), lateral: false }))
             }
         }
@@ -718,7 +755,7 @@ impl Binder<'_> {
         }
         let slots = b.width..b.width + columns.len();
         b.width = slots.end;
-        b.tables.push(Table { schema, alias, columns, first_slot: slots.start, optional: false });
+        b.tables.push(Table { asks: None, schema, alias, columns, first_slot: slots.start, optional: false });
         Ok(slots)
     }
 }

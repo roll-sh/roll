@@ -58,6 +58,7 @@ const SWITCH: &str = "index_merge=on,index_merge_union=on,index_merge_sort_union
 
 /// By name.
 static VARS: &[Var] = &[
+    var("activate_all_roles_on_login", "OFF", Bool, Global),
     var("auto_increment_increment", "1", Int(1, 65535), Both),
     var("auto_increment_offset", "1", Int(1, 65535), Both),
     var("autocommit", "ON", Bool, Both),
@@ -110,6 +111,7 @@ static VARS: &[Var] = &[
     var("long_query_time", "10.000000", Text, Both),
     var("lower_case_file_system", "OFF", Fixed, ReadOnly),
     var("lower_case_table_names", "0", Fixed, ReadOnly),
+    var("mandatory_roles", "", Text, Global),
     var("max_allowed_packet", "67108864", Fixed, Both),
     var("max_connections", "151", Int(1, 100000), Global),
     var("max_error_count", "1024", Int(0, 65535), Both),
@@ -126,6 +128,7 @@ static VARS: &[Var] = &[
     var("optimizer_search_depth", "62", Int(0, 62), Both),
     var("optimizer_switch", SWITCH, Text, Both),
     var("optimizer_trace", "enabled=off,one_line=off", Fixed, Both),
+    var("partial_revokes", "OFF", Bool, Global),
     var("performance_schema", "OFF", Fixed, ReadOnly),
     var("port", "3306", Fixed, ReadOnly),
     var("print_identified_with_as_hex", "OFF", Bool, Both),

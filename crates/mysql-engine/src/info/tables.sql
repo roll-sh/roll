@@ -383,3 +383,73 @@ CREATE TABLE COLUMN_PRIVILEGES (
   `PRIVILEGE_TYPE` varchar(64) COLLATE utf8mb3_general_ci NOT NULL,
   `IS_GRANTABLE` varchar(3) COLLATE utf8mb3_general_ci NOT NULL
 );
+CREATE TABLE USER_ATTRIBUTES (
+  `USER` char(32) COLLATE utf8mb3_bin NOT NULL,
+  `HOST` char(255) COLLATE ascii_general_ci NOT NULL,
+  `ATTRIBUTE` longtext COLLATE utf8mb4_bin
+);
+CREATE TABLE APPLICABLE_ROLES (
+  `USER` varchar(97) COLLATE utf8mb3_general_ci,
+  `HOST` varchar(256) COLLATE utf8mb3_general_ci,
+  `GRANTEE` varchar(97) COLLATE utf8mb3_general_ci,
+  `GRANTEE_HOST` varchar(256) COLLATE utf8mb3_general_ci,
+  `ROLE_NAME` varchar(255) COLLATE utf8mb3_general_ci,
+  `ROLE_HOST` varchar(256) COLLATE utf8mb3_general_ci,
+  `IS_GRANTABLE` varchar(3) COLLATE utf8mb3_general_ci NOT NULL,
+  `IS_DEFAULT` varchar(3) COLLATE utf8mb3_general_ci,
+  `IS_MANDATORY` varchar(3) COLLATE utf8mb3_general_ci NOT NULL
+);
+CREATE TABLE ADMINISTRABLE_ROLE_AUTHORIZATIONS (
+  `USER` varchar(97) COLLATE utf8mb3_general_ci,
+  `HOST` varchar(256) COLLATE utf8mb3_general_ci,
+  `GRANTEE` varchar(97) COLLATE utf8mb3_general_ci,
+  `GRANTEE_HOST` varchar(256) COLLATE utf8mb3_general_ci,
+  `ROLE_NAME` varchar(255) COLLATE utf8mb3_general_ci,
+  `ROLE_HOST` varchar(256) COLLATE utf8mb3_general_ci,
+  `IS_GRANTABLE` varchar(3) COLLATE utf8mb3_general_ci NOT NULL,
+  `IS_DEFAULT` varchar(3) COLLATE utf8mb3_general_ci,
+  `IS_MANDATORY` varchar(3) COLLATE utf8mb3_general_ci NOT NULL
+);
+CREATE TABLE ENABLED_ROLES (
+  `ROLE_NAME` varchar(255) COLLATE utf8mb3_general_ci,
+  `ROLE_HOST` varchar(255) COLLATE utf8mb3_general_ci,
+  `IS_DEFAULT` varchar(3) COLLATE utf8mb3_general_ci,
+  `IS_MANDATORY` varchar(3) COLLATE utf8mb3_general_ci NOT NULL
+);
+CREATE TABLE ROLE_TABLE_GRANTS (
+  `GRANTOR` varchar(97) COLLATE utf8mb3_general_ci,
+  `GRANTOR_HOST` varchar(256) COLLATE utf8mb3_general_ci,
+  `GRANTEE` char(32) COLLATE utf8mb3_bin NOT NULL,
+  `GRANTEE_HOST` char(255) COLLATE ascii_general_ci NOT NULL,
+  `TABLE_CATALOG` varchar(3) COLLATE utf8mb3_general_ci NOT NULL,
+  `TABLE_SCHEMA` char(64) COLLATE utf8mb3_bin NOT NULL,
+  `TABLE_NAME` char(64) COLLATE utf8mb3_bin NOT NULL,
+  `PRIVILEGE_TYPE` set('Select','Insert','Update','Delete','Create','Drop','Grant','References','Index','Alter','Create View','Show view','Trigger') COLLATE utf8mb3_general_ci NOT NULL,
+  `IS_GRANTABLE` varchar(3) COLLATE utf8mb3_general_ci NOT NULL
+);
+CREATE TABLE ROLE_COLUMN_GRANTS (
+  `GRANTOR` varchar(97) COLLATE utf8mb3_general_ci,
+  `GRANTOR_HOST` varchar(256) COLLATE utf8mb3_general_ci,
+  `GRANTEE` char(32) COLLATE utf8mb3_bin NOT NULL,
+  `GRANTEE_HOST` char(255) COLLATE ascii_general_ci NOT NULL,
+  `TABLE_CATALOG` varchar(3) COLLATE utf8mb3_general_ci NOT NULL,
+  `TABLE_SCHEMA` char(64) COLLATE utf8mb3_bin NOT NULL,
+  `TABLE_NAME` char(64) COLLATE utf8mb3_bin NOT NULL,
+  `COLUMN_NAME` char(64) COLLATE utf8mb3_general_ci NOT NULL,
+  `PRIVILEGE_TYPE` set('Select','Insert','Update','References') COLLATE utf8mb3_general_ci NOT NULL,
+  `IS_GRANTABLE` varchar(3) COLLATE utf8mb3_general_ci NOT NULL
+);
+CREATE TABLE ROLE_ROUTINE_GRANTS (
+  `GRANTOR` varchar(97) COLLATE utf8mb3_general_ci,
+  `GRANTOR_HOST` varchar(256) COLLATE utf8mb3_general_ci,
+  `GRANTEE` char(32) COLLATE utf8mb3_bin NOT NULL,
+  `GRANTEE_HOST` char(255) COLLATE ascii_general_ci NOT NULL,
+  `SPECIFIC_CATALOG` varchar(3) COLLATE utf8mb3_general_ci NOT NULL,
+  `SPECIFIC_SCHEMA` char(64) COLLATE utf8mb3_bin NOT NULL,
+  `SPECIFIC_NAME` char(64) COLLATE utf8mb3_general_ci NOT NULL,
+  `ROUTINE_CATALOG` varchar(3) COLLATE utf8mb3_general_ci NOT NULL,
+  `ROUTINE_SCHEMA` char(64) COLLATE utf8mb3_bin NOT NULL,
+  `ROUTINE_NAME` char(64) COLLATE utf8mb3_general_ci NOT NULL,
+  `PRIVILEGE_TYPE` set('Execute','Alter Routine','Grant') COLLATE utf8mb3_general_ci NOT NULL,
+  `IS_GRANTABLE` varchar(3) COLLATE utf8mb3_general_ci NOT NULL
+);

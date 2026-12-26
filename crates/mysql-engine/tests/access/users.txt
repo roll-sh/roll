@@ -24,23 +24,22 @@ root: select user, host from mysql.user where user = 'alice'
   | alice | %
 root: create user carol identified by 'secret1' password expire
 root: create user erin identified by 'secret2' account lock comment 'the third'
-root: create user frank attribute '{"team": "blue"}' require ssl with max_user_connections 5 max_queries_per_hour 10 password expire interval 30 day password history 3 password reuse interval 7 day password require current failed_login_attempts 3 password_lock_time 2
-  ! 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'require ssl with max_user_connections 5 max_queries_per_hour 10 password expire ' at line 1
+root: create user frank require ssl with max_user_connections 5 max_queries_per_hour 10 password expire interval 30 day password history 3 password reuse interval 7 day password require current failed_login_attempts 3 password_lock_time 2 attribute '{"team": "blue"}'
 root: show create user frank
-  ! 1396 HY000 Operation SHOW CREATE USER failed for 'frank'@'%'
+  | CREATE USER `frank`@`%` IDENTIFIED WITH 'caching_sha2_password' REQUIRE SSL WITH MAX_QUERIES_PER_HOUR 10 MAX_USER_CONNECTIONS 5 PASSWORD EXPIRE INTERVAL 30 DAY ACCOUNT UNLOCK PASSWORD HISTORY 3 PASSWORD REUSE INTERVAL 7 DAY PASSWORD REQUIRE CURRENT FAILED_LOGIN_ATTEMPTS 3 PASSWORD_LOCK_TIME 2 ATTRIBUTE '{"team": "blue"}'
 root: show create user bob@localhost
   | CREATE USER `bob`@`localhost` IDENTIFIED WITH 'caching_sha2_password' REQUIRE NONE PASSWORD EXPIRE DEFAULT ACCOUNT UNLOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT PASSWORD REQUIRE CURRENT DEFAULT
 root: alter user frank require none with max_user_connections 0 max_queries_per_hour 0 password expire never account lock
-  ! 1396 HY000 Operation ALTER USER failed for 'frank'@'%'
 root: show create user frank
-  ! 1396 HY000 Operation SHOW CREATE USER failed for 'frank'@'%'
+  | CREATE USER `frank`@`%` IDENTIFIED WITH 'caching_sha2_password' REQUIRE NONE WITH MAX_QUERIES_PER_HOUR 0 MAX_USER_CONNECTIONS 0 PASSWORD EXPIRE NEVER ACCOUNT LOCK PASSWORD HISTORY 3 PASSWORD REUSE INTERVAL 7 DAY PASSWORD REQUIRE CURRENT FAILED_LOGIN_ATTEMPTS 3 PASSWORD_LOCK_TIME 2 ATTRIBUTE '{"team": "blue"}'
 root: alter user frank comment 'hi'
-  ! 1396 HY000 Operation ALTER USER failed for 'frank'@'%'
 root: select * from information_schema.user_attributes where user in ('erin', 'frank')
   | erin | % | {"comment": "the third"}
+  | frank | % | {"team": "blue", "comment": "hi"}
 root: select user, host, account_locked, password_expired, password_lifetime, max_user_connections, ssl_type, user_attributes from mysql.user where user in ('carol', 'erin', 'frank')
   | carol | % | N | Y | NULL | 0 |  | NULL
   | erin | % | Y | N | NULL | 0 |  | {"metadata": {"comment": "the third"}}
+  | frank | % | Y | N | 0 | 0 |  | {"metadata": {"team": "blue", "comment": "hi"}, "Password_locking": {"failed_login_attempts": 3, "password_lock_time_days": 2}}
 root: alter user nobody account lock
   ! 1396 HY000 Operation ALTER USER failed for 'nobody'@'%'
 root: alter user if exists nobody account lock
@@ -85,7 +84,6 @@ root: alter user user() comment 'me'
 root: alter user root@localhost comment null
   ! 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'null' at line 1
 root: drop user erin, frank, caroline, robert@localhost, dave@'192.168.1.0/255.255.255.0', ''@localhost
-  ! 1396 HY000 Operation DROP USER failed for 'frank'@'%'
 root: drop role reader, writer
 root: create user a1 identified by 'x' default role nosuch
   ! 3162 HY000 Authorization ID `nosuch`@`%` does not exist.

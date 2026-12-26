@@ -10,6 +10,10 @@
 //! An [`Engine`] is one open database server of a tenant's: all of its schemas. A [`Session`] is one
 //! connection. Behaviour comes from the reference manual and from asking a real 8.4.13 server.
 
+#[cfg(test)]
+extern crate self as mysql_engine;
+
+mod access;
 mod alter;
 mod api;
 mod bind;
@@ -37,6 +41,7 @@ mod vars;
 mod views;
 mod walk;
 
+pub use access::account::{Directory, LoginRecord, Managed, ROLL, Verifier};
 pub use api::{
     Access, Asleep, Awake, Change, ClientOptions, Column, ColumnFlags, Done, Killer, Login, Param, Prepared, Sink, Status,
 };

@@ -1,0 +1,374 @@
+//! Users and privileges against what a MySQL 8.4.13 answered: `tests/access/*.txt`, which
+//! `record.py` there played on a real one. What roll answers otherwise is in `differs.txt` there,
+//! with why; `ROLL_ACCESS=write` writes the list anew, to be read before it is kept.
+
+#[path = "../../tests/support/mod.rs"]
+#[allow(clippy::duplicate_mod)]
+mod support;
+
+use super::account::{Account, LoginRecord, Managed, Verifier, Who, root};
+use crate::api::{Access, ClientOptions, Login};
+use crate::session::Session;
+use crate::{Directory, Engine};
+use async_trait::async_trait;
+use mysql_types::error::Level;
+use mysql_types::{Error, Result};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use support::{Server, Text};
+
+/// A control plane's records, as `mysql-control` keeps them.
+#[derive(Default)]
+struct Records {
+    logins: Mutex<Vec<LoginRecord>>,
+    managed: Mutex<Vec<Managed>>,
+}
+
+#[async_trait]
+impl Directory for Records {
+    async fn managed(&self) -> Result<Vec<Managed>> {
+        Ok(self.managed.lock().unwrap().clone())
+    }
+
+    async fn put(&self, login: LoginRecord) -> Result<()> {
+        let mut all = self.logins.lock().unwrap();
+        let before = all.iter().find(|l| l.id == login.id).map_or(Verifier::None, |l| l.verifier);
+        all.retain(|l| l.id != login.id && (&l.user, &l.host) != (&login.user, &login.host));
+        let verifier = if login.verifier == Verifier::Unchanged { before } else { login.verifier };
+        all.push(LoginRecord { verifier, ..login });
+        Ok(())
+    }
+
+    async fn remove(&self, id: u64) -> Result<()> {
+        self.logins.lock().unwrap().retain(|l| l.id != id);
+        Ok(())
+    }
+}
+
+/// A server whose `root@localhost` has what a real one's has.
+async fn with_root(records: &Arc<Records>) -> Server {
+    let s = Server::start_with(Some(records.clone())).await;
+    let mut d = s.engine.accounts.change().await.unwrap();
+    let who = Who::new("root", "localhost");
+    d.new.accounts.insert(who.clone(), Account { who, id: 1, grants: root(), ..Account::default() }.into());
+    d.commit().await.unwrap();
+    s
+}
+
+async fn log_in(engine: &Arc<Engine>, user: &str, database: Option<&str>) -> Result<Session> {
+    static NEXT: AtomicU32 = AtomicU32::new(1000);
+    let known = engine.accounts.known().await?;
+    let its: Vec<LoginRecord> = known.accounts.values().filter(|a| a.who.user == user).map(|a| LoginRecord {
+        id: a.managed.map_or(a.id, |at| at as u64), user: user.into(), host: a.who.host.clone(), verifier: Verifier::None, locked: a.locked, require_tls: false, max_connections: 0,
+    }).collect();
+    let Some(a) = LoginRecord::choose(&its, "127.0.0.1".parse().unwrap()) else {
+        return Err(Error::new(1045, format!("Access denied for user '{user}'@'localhost' (using password: YES)")));
+    };
+    engine.connect(Login {
+        connection_id: NEXT.fetch_add(1, Ordering::Relaxed),
+        user: user.into(),
+        host: "localhost".into(),
+        access: Access::Account { host: a.host.clone(), id: a.id },
+        database: database.map(Into::into),
+        collation: 255,
+        options: ClientOptions::default(),
+        attributes: BTreeMap::new(),
+    }).await
+}
+
+/// An answer as the recordings have it.
+async fn answer(s: &mut Session, sql: &str) -> Vec<String> {
+    let mut sink = Text::default();
+    let failed = s.execute(sql.as_bytes(), &mut sink).await.err();
+    let mut out: Vec<String> = sink.lines.iter().filter(|l| !l.starts_with("ok ")).map(|l| format!("| {}", l.replace('|', " | ").replace('\n', "\\n"))).collect();
+    match failed {
+        Some(e) => out.push(said(&e)),
+        None => out.extend(s.warnings.kept.iter().filter(|w| w.level != Level::Error).map(|w| {
+            format!("? {} {} {}", if w.level == Level::Note { "Note" } else { "Warning" }, w.code, w.message)
+        })),
+    }
+    out
+}
+
+fn said(e: &Error) -> String {
+    format!("! {} {} {}", e.code, e.sqlstate(), e.message)
+}
+
+/// Nobody has an empty password here, and rows without an order have none.
+fn same(sql: &str, mut a: Vec<String>, mut b: Vec<String>) -> bool {
+    let sql = sql.to_lowercase();
+    if sql.starts_with("select") && !sql.contains("order by") {
+        a.sort();
+        b.sort();
+    }
+    let plain = |v: Vec<String>| v.into_iter().map(|l| l.trim_end().replace("(using password: NO)", "(using password: YES)")).collect::<Vec<_>>();
+    plain(a) == plain(b)
+}
+
+/// The lines of a script, each with its answer.
+fn script(text: &str) -> Vec<(String, Vec<String>)> {
+    let mut out: Vec<(String, Vec<String>)> = vec![];
+    for l in text.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+        match l.strip_prefix("  ") {
+            Some(a) => out.last_mut().expect("an answer follows its line").1.push(a.into()),
+            None => out.push((l.into(), vec![])),
+        }
+    }
+    out
+}
+
+async fn play(name: &str, text: &str) -> Vec<(String, Vec<String>, Vec<String>)> {
+    let s = with_root(&Arc::default()).await;
+    let mut sessions: HashMap<String, Session> = HashMap::new();
+    let mut out = vec![];
+    for (line, theirs) in script(text) {
+        let (who, sql) = line.split_once(": ").expect("who: statement");
+        let key = who.trim_end_matches('+').to_string();
+        if who.ends_with('+') || !sessions.contains_key(&key) {
+            let (user, db) = key.split_once('/').map_or((&key[..], None), |(u, d)| (u, Some(d)));
+            match log_in(&s.engine, user, db).await {
+                Ok(new) => drop(sessions.insert(key.clone(), new)),
+                Err(e) => {
+                    out.push((format!("{name} {line}"), theirs, vec![said(&e)]));
+                    continue;
+                }
+            }
+        }
+        let ours = answer(sessions.get_mut(&key).unwrap(), sql).await;
+        out.push((format!("{name} {line}"), theirs, ours));
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn users_and_privileges_are_the_servers() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/access");
+    let mut plays = vec![];
+    for name in ["grants", "users", "roles", "columns", "partial", "meta", "denied", "more"] {
+        let text = std::fs::read_to_string(dir.join(format!("{name}.txt"))).unwrap();
+        plays.push(tokio::spawn(async move { play(name, &text).await }));
+    }
+    let known: HashMap<String, Vec<String>> = script(&std::fs::read_to_string(dir.join("differs.txt")).unwrap_or_default()).into_iter().collect();
+    let (mut wrong, mut list) = (vec![], String::new());
+    let (mut lines, mut differ) = (0, 0);
+    let mut seen = BTreeSet::new();
+    for p in plays {
+        let mut times: HashMap<String, u32> = HashMap::new();
+        for (line, theirs, ours) in p.await.unwrap() {
+            lines += 1;
+            let n = times.entry(line.clone()).or_default();
+            *n += 1;
+            let line = if *n > 1 { format!("{line} #{n}") } else { line };
+            let sql = line.split_once(": ").unwrap().1.to_string();
+            if same(&sql, theirs.clone(), ours.clone()) {
+                continue;
+            }
+            differ += 1;
+            seen.insert(line.clone());
+            list += &format!("{line}\n{}", ours.iter().map(|l| format!("  {}\n", l.trim_end())).collect::<String>());
+            if known.get(&line).is_none_or(|k| !same(&sql, k.clone(), ours.clone())) {
+                wrong.push(format!("{line}\n  theirs: {}\n  ours:   {}", theirs.join("\n          "), ours.join("\n          ")));
+            }
+        }
+    }
+    eprintln!("{lines} lines, {differ} differ from the server's");
+    if std::env::var("ROLL_ACCESS").is_ok_and(|v| v == "write") {
+        std::fs::write(dir.join("differs.txt"), list).unwrap();
+        eprintln!("{}", wrong.join("\n"));
+        return;
+    }
+    let gone: Vec<_> = known.keys().filter(|k| !seen.contains(*k)).collect();
+    assert!(gone.is_empty(), "these are the server's by now: take them out of differs.txt: {gone:#?}");
+    assert!(wrong.is_empty(), "{} lines:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Statements of every kind the parser knows, and what is said to a user who may do nothing. `0`: it
+/// is theirs to do. No code at all: allowed as far as privileges go, but there is no such thing here.
+const EVERY_KIND: &[(&str, Option<u16>)] = &[
+    ("SELECT * FROM app.t", Some(1142)), ("SELECT 1 INTO OUTFILE '/tmp/x'", Some(1227)), ("SELECT 1", Some(0)),
+    ("INSERT INTO app.t VALUES (1, 2)", Some(1142)), ("REPLACE INTO app.t VALUES (1, 2)", Some(1142)), ("UPDATE app.t SET b = 1", Some(1142)),
+    ("DELETE FROM app.t", Some(1142)), ("LOAD DATA INFILE '/etc/passwd' INTO TABLE app.t", Some(1045)), ("LOAD DATA LOCAL INFILE 'x' INTO TABLE app.t", Some(1142)),
+    ("DO 1", Some(0)), ("CALL app.p()", Some(1370)), ("HANDLER app.t OPEN", Some(1142)),
+    ("CREATE DATABASE other", Some(1044)), ("ALTER DATABASE app COLLATE utf8mb4_bin", Some(1044)), ("DROP DATABASE app", Some(1044)),
+    ("CREATE TABLE app.n (a INT)", Some(1142)), ("ALTER TABLE app.t ADD c INT", Some(1142)), ("DROP TABLE app.t", Some(1142)), ("TRUNCATE TABLE app.t", Some(1142)),
+    ("RENAME TABLE app.t TO app.u", Some(1142)), ("CREATE INDEX i ON app.t (b)", Some(1142)), ("DROP INDEX i ON app.t", Some(1142)),
+    ("CREATE VIEW app.w AS SELECT 1", Some(1142)), ("ALTER VIEW app.v AS SELECT 1", Some(1142)), ("DROP VIEW app.v", Some(1142)),
+    ("CREATE TRIGGER app.g BEFORE INSERT ON app.t FOR EACH ROW SET NEW.b = 1", Some(1142)), ("DROP TRIGGER app.g", None),
+    ("CREATE PROCEDURE app.p() SELECT 1", Some(1044)), ("ALTER PROCEDURE app.p COMMENT 'x'", Some(1370)), ("DROP PROCEDURE app.p", Some(1370)),
+    ("CREATE EVENT app.e ON SCHEDULE EVERY 1 DAY DO SELECT 1", Some(1044)), ("ALTER EVENT app.e DISABLE", Some(1044)), ("DROP EVENT app.e", Some(1044)),
+    ("CREATE USER x", Some(1227)), ("ALTER USER other ACCOUNT LOCK", Some(1227)), ("DROP USER other", Some(1227)), ("RENAME USER other TO x", Some(1227)),
+    ("CREATE ROLE x", Some(1227)), ("DROP ROLE other", Some(1227)), ("SET ROLE other", Some(3530)), ("SET DEFAULT ROLE NONE TO other", Some(1227)),
+    ("SET PASSWORD FOR other = 'x'", Some(1044)), ("GRANT SELECT ON app.t TO nobody", Some(1142)), ("REVOKE SELECT ON app.t FROM other", Some(1142)),
+    ("BEGIN", Some(0)), ("COMMIT", Some(0)), ("ROLLBACK", Some(0)), ("SAVEPOINT a", Some(0)), ("ROLLBACK TO a", Some(1305)), ("RELEASE SAVEPOINT a", Some(1305)),
+    ("SET GLOBAL TRANSACTION READ ONLY", Some(1227)), ("SET TRANSACTION READ ONLY", Some(0)), ("XA RECOVER", Some(1401)), ("LOCK TABLES app.t READ", Some(1044)), ("UNLOCK TABLES", Some(0)),
+    ("SET GLOBAL sql_mode = ''", Some(1227)), ("SET GLOBAL partial_revokes = 1", Some(1227)), ("SET SESSION sql_log_bin = 0", Some(1227)), ("SET @a = 1", Some(0)),
+    ("USE app", Some(1044)), ("PREPARE s FROM 'SELECT * FROM app.t'", Some(1142)), ("PREPARE s FROM 'DROP TABLE app.t'", Some(1142)), ("EXECUTE s", Some(1243)),
+    ("DEALLOCATE PREPARE s", Some(1243)), ("KILL 1", Some(1095)),
+    ("SHOW TABLES FROM app", Some(1044)), ("SHOW CREATE TABLE app.t", Some(1142)), ("SHOW GRANTS FOR other", Some(1142)), ("SHOW CREATE USER other", Some(1044)),
+    ("EXPLAIN SELECT * FROM app.t", Some(1142)), ("DESCRIBE app.t", Some(1142)), ("HELP 'x'", None),
+    ("ANALYZE TABLE app.t", Some(1142)), ("CHECK TABLE app.t", Some(1142)), ("FLUSH PRIVILEGES", Some(1227)), ("FLUSH TABLES", Some(1227)),
+    ("SIGNAL SQLSTATE '45000'", None), ("GET DIAGNOSTICS @a = NUMBER", None), ("SHUTDOWN", None), ("INSTALL PLUGIN x SONAME 'x'", None),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_kind_of_statement_asks_for_what_it_needs() {
+    let s = with_root(&Arc::default()).await;
+    let mut admin = log_in(&s.engine, "root", None).await.unwrap();
+    for sql in ["CREATE DATABASE app", "CREATE TABLE app.t (a INT PRIMARY KEY, b INT)", "CREATE VIEW app.v AS SELECT a FROM app.t", "CREATE USER nobody, other"] {
+        assert_eq!(answer(&mut admin, sql).await, [""; 0], "{sql}");
+    }
+    let mut nobody = log_in(&s.engine, "nobody", None).await.unwrap();
+    let mut kinds = BTreeSet::new();
+    for (sql, code) in EVERY_KIND {
+        let sql = sql.replace("KILL 1", &format!("KILL {}", admin.login().connection_id));
+        let kind = format!("{:?}", mysql_parser::parse(sql.as_bytes(), &Default::default()).unwrap().statement.kind);
+        kinds.insert(kind.split(|c: char| !c.is_alphanumeric()).next().unwrap().to_string());
+        let got = nobody.execute(sql.as_bytes(), &mut Text::default()).await.map_or_else(|e| e.code, |_| 0);
+        assert_eq!(got, code.unwrap_or(1235), "{sql}");
+    }
+    // The parser's own list of them.
+    let source = include_str!("../../../mysql-parser/src/ast/mod.rs");
+    let all: BTreeSet<String> = source.split("pub enum StatementKind {").nth(1).unwrap().split("\n}").next().unwrap().lines()
+        .filter(|l| l.starts_with("    ") && l[4..].starts_with(|c: char| c.is_ascii_uppercase()))
+        .map(|l| l.trim().split(|c: char| !c.is_alphanumeric()).next().unwrap().to_string()).collect();
+    let missing: Vec<_> = all.difference(&kinds).collect();
+    // Only a stored program has these, which has no text of its own to say here.
+    assert_eq!(missing, ["Program"], "say what a user without privileges is told");
+    assert!(answer(&mut admin, "SELECT * FROM app.t").await.is_empty(), "nothing was done");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_user_has_what_a_customer_may_have() {
+    let records = Arc::new(Records::default());
+    records.managed.lock().unwrap().extend([
+        Managed { name: "app".into(), read_only: false, created_ms: 5 }, Managed { name: "reader".into(), read_only: true, created_ms: 6 },
+    ]);
+    let s = Server::start_with(Some(records.clone())).await;
+    let mut app = log_in(&s.engine, "app", None).await.unwrap();
+    let code = async |s: &mut Session, sql: &str| s.execute(sql.as_bytes(), &mut Text::default()).await.map_or_else(|e| e.code, |_| 0);
+    for (sql, want) in [
+        ("CREATE DATABASE app", 0), ("CREATE TABLE app.t (a INT)", 0), ("INSERT INTO app.t VALUES (1)", 0), ("CREATE VIEW app.v AS SELECT * FROM app.t", 0),
+        ("CREATE USER shop IDENTIFIED BY 'correct horse battery'", 0), ("GRANT ALL ON app.* TO shop WITH GRANT OPTION", 0), ("GRANT ALL ON `%`.* TO shop", 0), ("CREATE ROLE r", 0),
+        ("GRANT r TO shop", 0), ("SET GLOBAL partial_revokes = 1", 0), ("SET GLOBAL partial_revokes = 0", 0),
+        // Files, the server itself, replication, and what a managed MySQL keeps too.
+        ("SELECT 1 INTO OUTFILE '/tmp/x'", 1227), ("LOAD DATA INFILE '/etc/passwd' INTO TABLE app.t", 1045), ("GRANT FILE ON *.* TO shop", 1045), ("GRANT ALL ON *.* TO shop", 1045),
+        ("GRANT SUPER ON *.* TO shop", 1045), ("GRANT SYSTEM_USER ON *.* TO shop", 1227), ("GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO shop", 1227),
+        ("SET GLOBAL max_connections = 5", 1227), ("SET PERSIST sql_mode = ''", 1227), ("SHOW BINARY LOGS", 1227), ("SHOW REPLICA STATUS", 1227),
+        ("CREATE TABLE app.d (a INT) DATA DIRECTORY = '/tmp'", 1045),
+        // Its name and password are the API's.
+        ("ALTER USER app IDENTIFIED BY 'correct horse battery'", 1396), ("SET PASSWORD = 'correct horse battery'", 1396), ("DROP USER reader", 1396),
+        ("RENAME USER reader TO writer", 1396), ("ALTER USER reader ACCOUNT LOCK", 1396), ("DROP USER roll", 1396), ("CREATE USER 'roll'@'10.%'", 1396),
+    ] {
+        assert_eq!(code(&mut app, sql).await, want, "{sql}");
+    }
+    let mut reader = log_in(&s.engine, "reader", None).await.unwrap();
+    for (sql, want) in [("SELECT * FROM app.v", 0), ("INSERT INTO app.t VALUES (2)", 1142), ("CREATE USER x", 1227), ("SHOW CREATE VIEW app.v", 0)] {
+        assert_eq!(code(&mut reader, sql).await, want, "{sql}");
+    }
+    // What SQL grants to a user of the API goes when that user does.
+    assert_eq!(code(&mut app, "GRANT INSERT ON app.t TO reader").await, 0);
+    assert_eq!(code(&mut reader, "INSERT INTO app.t VALUES (2)").await, 0);
+    records.managed.lock().unwrap()[1].created_ms = 7;
+    s.engine.users_changed();
+    assert_eq!(code(&mut reader, "SELECT 1").await, 1045, "a session of the one before");
+    let mut reader = log_in(&s.engine, "reader", None).await.unwrap();
+    assert_eq!(code(&mut reader, "INSERT INTO app.t VALUES (2)").await, 1142);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_password_is_only_the_control_planes_and_never_shown() {
+    let records = Arc::new(Records::default());
+    let s = with_root(&records).await;
+    let mut root = log_in(&s.engine, "root", None).await.unwrap();
+    let one = |user: &str| records.logins.lock().unwrap().iter().find(|l| l.user == user).cloned();
+    let run = async |s: &mut Session, sql: &str| assert_eq!(answer(s, sql).await, [""; 0], "{sql}");
+    run(&mut root, "CREATE USER shop@'10.%' IDENTIFIED BY 'correct horse battery' REQUIRE SSL WITH MAX_USER_CONNECTIONS 5").await;
+    run(&mut root, "CREATE USER bare").await;
+    let shop = one("shop").unwrap();
+    let Verifier::Is(kept) = shop.verifier else { panic!("a password was given") };
+    assert_eq!(kept, super::password::verifier(b"correct horse battery", "shop").unwrap());
+    assert!(shop.require_tls && shop.max_connections == 5 && shop.host == "10.%");
+    assert!(one("bare").unwrap().verifier == Verifier::None, "without a password nobody logs in");
+
+    let hex = kept.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    for sql in ["SHOW CREATE USER shop@'10.%'", "SELECT * FROM mysql.user", "SHOW GRANTS FOR shop@'10.%'"] {
+        let shown = answer(&mut root, sql).await.join("\n").to_lowercase();
+        assert!(shown.contains("shop") && !shown.contains(&hex) && !shown.contains("horse"), "{shown}");
+    }
+    assert!(!format!("{shop:?}").to_lowercase().contains(&hex));
+
+    // A new name keeps the password, a lock closes it, and a drop leaves nothing.
+    run(&mut root, "RENAME USER shop@'10.%' TO store").await;
+    assert!(one("shop").is_none() && one("store").unwrap().verifier == shop.verifier);
+    run(&mut root, "ALTER USER store ACCOUNT LOCK").await;
+    assert!(one("store").unwrap().locked);
+    run(&mut root, "ALTER USER store ACCOUNT UNLOCK IDENTIFIED BY 'another horse battery'").await;
+    run(&mut root, "ALTER USER store IDENTIFIED BY 'another horse battery'").await;
+    assert!(one("store").unwrap().verifier != shop.verifier);
+    run(&mut root, "DROP USER store").await;
+    assert!(one("store").is_none());
+
+    for (sql, code) in [
+        ("CREATE USER w IDENTIFIED BY 'short'", 1819), ("CREATE USER w IDENTIFIED BY 'Password-2026'", 1819), ("CREATE USER w IDENTIFIED WITH mysql_native_password BY 'x'", 1524),
+        ("CREATE USER w IDENTIFIED WITH caching_sha2_password AS 'x'", 1235),
+    ] {
+        assert_eq!(root.execute(sql.as_bytes(), &mut Text::default()).await.unwrap_err().code, code, "{sql}");
+    }
+    assert!(one("w").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_of_an_account_is_felt_at_once_and_stays() {
+    let s = with_root(&Arc::default()).await;
+    let mut root = log_in(&s.engine, "root", None).await.unwrap();
+    let code = async |s: &mut Session, sql: &str| s.execute(sql.as_bytes(), &mut Text::default()).await.map_or_else(|e| e.code, |_| 0);
+    for sql in ["CREATE DATABASE app", "CREATE TABLE app.t (a INT)", "CREATE USER a, b", "CREATE ROLE r", "GRANT SELECT ON app.* TO r", "GRANT r TO a", "GRANT INSERT ON app.t TO b"] {
+        assert_eq!(code(&mut root, sql).await, 0, "{sql}");
+    }
+    let mut a = log_in(&s.engine, "a", None).await.unwrap();
+    let mut b = log_in(&s.engine, "b", None).await.unwrap();
+    assert_eq!(code(&mut a, "SET ROLE r").await, 0);
+    assert_eq!(code(&mut a, "SELECT * FROM app.t").await, 0);
+    // Asleep it keeps its roles.
+    let mut a = s.engine.wake(a.sleep().map_err(|_| ()).unwrap(), log_in(&s.engine, "a", None).await.unwrap().login().access.clone()).await.unwrap();
+    assert_eq!(code(&mut a, "SELECT * FROM app.t").await, 0);
+    assert_eq!(code(&mut root, "REVOKE SELECT ON app.* FROM r").await, 0);
+    assert_eq!(code(&mut a, "SELECT * FROM app.t").await, 1142);
+    assert_eq!(code(&mut b, "INSERT INTO app.t VALUES (1)").await, 0);
+
+    // A drop ends the sessions there are, and one asleep doesn't wake as whoever has the name next.
+    let access = a.login().access.clone();
+    let asleep = a.sleep().map_err(|_| ()).unwrap();
+    assert_eq!(code(&mut root, "DROP USER a, b").await, 0);
+    assert_eq!(code(&mut b, "SELECT 1").await, 1927);
+    assert_eq!(code(&mut root, "CREATE USER a").await, 0);
+    assert_eq!(s.engine.wake(asleep, access).await.err().unwrap().code, 1045);
+
+    assert_eq!(code(&mut root, "GRANT SELECT ON app.t TO a").await, 0);
+    drop(root);
+    let s = s.restart().await;
+    let mut a = log_in(&s.engine, "a", None).await.unwrap();
+    assert_eq!(answer(&mut a, "SELECT * FROM app.t").await, ["| 1"]);
+    assert_eq!(answer(&mut a, "SHOW GRANTS").await, ["| GRANT USAGE ON *.* TO `a`@`%`", "| GRANT SELECT ON `app`.`t` TO `a`@`%`"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_gives_more_than_they_have() {
+    let s = with_root(&Arc::default()).await;
+    let mut root = log_in(&s.engine, "root", None).await.unwrap();
+    let code = async |s: &mut Session, sql: &str| s.execute(sql.as_bytes(), &mut Text::default()).await.map_or_else(|e| e.code, |_| 0);
+    for sql in [
+        "CREATE DATABASE hr", "CREATE TABLE hr.pay (a INT)", "CREATE USER boss, friend", "SET GLOBAL partial_revokes = 1",
+        "GRANT SELECT ON *.* TO boss WITH GRANT OPTION", "REVOKE SELECT ON hr.* FROM boss",
+    ] {
+        assert_eq!(code(&mut root, sql).await, 0, "{sql}");
+    }
+    let mut boss = log_in(&s.engine, "boss", None).await.unwrap();
+    for (sql, want) in [("SELECT * FROM hr.pay", 1142), ("GRANT SELECT ON hr.* TO friend", 1044), ("GRANT SELECT ON *.* TO friend", 0), ("GRANT INSERT ON *.* TO boss", 1045)] {
+        assert_eq!(code(&mut boss, sql).await, want, "{sql}");
+    }
+    let mut friend = log_in(&s.engine, "friend", None).await.unwrap();
+    assert_eq!(code(&mut friend, "SELECT * FROM hr.pay").await, 1142);
+}

@@ -1,5 +1,6 @@
 //! One tenant's database server, loaded.
 
+use crate::access::account::{Accounts, Directory, Who};
 use crate::api::{Access, Asleep, Killer, Login};
 use crate::catalog::store::Catalog;
 use crate::error::from_store;
@@ -17,17 +18,21 @@ pub struct Options {
     pub store: Arc<Store>,
     /// The tenant in the log: `mysql/<id>`. It exists already ([`Store::create`]).
     pub tenant: String,
+    /// The control plane's side of the database's users. Without one there are no passwords for users
+    /// made in SQL, and the logins that come are all its own ([`Access::Full`], [`Access::ReadOnly`]).
+    pub directory: Option<Arc<dyn Directory>>,
 }
 
 pub struct Engine {
     tenant: String,
     pub(crate) db: Db,
     pub(crate) catalog: Catalog,
+    pub(crate) accounts: Accounts,
     pub(crate) names: Arc<Names>,
     /// GET_LOCK's names, which have nothing to do with tables'.
     pub(crate) user_locks: Arc<Names>,
     /// The connected sessions, for KILL and the process list.
-    sessions: Mutex<HashMap<u32, Killer>>,
+    sessions: Mutex<HashMap<u32, (Killer, Who)>>,
     opened: std::time::Instant,
 }
 
@@ -36,7 +41,8 @@ impl Engine {
     pub async fn open(options: Options) -> Result<Arc<Engine>> {
         let db = options.store.open(&options.tenant).await.map_err(from_store)?;
         let catalog = Catalog::new(db.clone());
-        Ok(Arc::new(Engine { tenant: options.tenant, db, catalog, names: Arc::default(), user_locks: Arc::default(), sessions: Mutex::default(), opened: std::time::Instant::now() }))
+        let accounts = Accounts::new(db.clone(), options.directory);
+        Ok(Arc::new(Engine { tenant: options.tenant, db, catalog, accounts, names: Arc::default(), user_locks: Arc::default(), sessions: Mutex::default(), opened: std::time::Instant::now() }))
     }
 
     /// Seconds since it was loaded.
@@ -62,6 +68,12 @@ impl Engine {
         Session::wake(self.clone(), asleep).await
     }
 
+    /// The control plane's users changed (one was made or deleted): they are read again. Sessions of
+    /// one that is gone end with their next statement; `mysql-server` closes those asleep.
+    pub fn users_changed(&self) {
+        self.accounts.forget();
+    }
+
     /// The connections with a session here, awake.
     pub fn connections(&self) -> usize {
         self.sessions.lock().unwrap().len()
@@ -70,7 +82,7 @@ impl Engine {
     /// The killer of a connection (`COM_PROCESS_KILL` goes through [`Session::execute`]'s KILL,
     /// which checks privileges; this is for the server's own shutdown).
     pub fn killer(&self, connection_id: u32) -> Option<Killer> {
-        self.sessions.lock().unwrap().get(&connection_id).cloned()
+        self.sessions.lock().unwrap().get(&connection_id).map(|(k, _)| k.clone())
     }
 
     /// Store everything and let go. Sessions must have ended or gone to sleep; statements of one
@@ -84,14 +96,25 @@ impl Engine {
         self.db.gone().await
     }
 
-    pub(crate) fn enter(&self, connection_id: u32, killer: Killer) {
-        self.sessions.lock().unwrap().insert(connection_id, killer);
+    pub(crate) fn enter(&self, connection_id: u32, killer: Killer, who: Who) {
+        self.sessions.lock().unwrap().insert(connection_id, (killer, who));
+    }
+
+    /// Whose a connection is.
+    pub(crate) fn connected(&self, connection_id: u32) -> Option<(Killer, Who)> {
+        self.sessions.lock().unwrap().get(&connection_id).cloned()
+    }
+
+    /// End the sessions of accounts that are gone or locked, but for the one that did it.
+    pub(crate) fn end_sessions(&self, of: &[Who], except: u32) {
+        let sessions = self.sessions.lock().unwrap();
+        sessions.iter().filter(|(id, (_, who))| **id != except && of.contains(who)).for_each(|(_, (k, _))| k.kill_connection());
     }
 
     /// A session ended. Its id may have another session by now (`COM_RESET_CONNECTION`).
     pub(crate) fn leave(&self, connection_id: u32, killer: &Killer) {
         let mut sessions = self.sessions.lock().unwrap();
-        if sessions.get(&connection_id).is_some_and(|k| k.is(killer)) {
+        if sessions.get(&connection_id).is_some_and(|(k, _)| k.is(killer)) {
             sessions.remove(&connection_id);
         }
     }

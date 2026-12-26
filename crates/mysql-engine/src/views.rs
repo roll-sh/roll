@@ -2,7 +2,7 @@
 //! the session and whatever columns its tables get later.
 
 use crate::api::Sink;
-use crate::bind::Resolved;
+use crate::bind::{Naming, Resolved};
 use crate::catalog::{Column, Relation, Table, View};
 use crate::ddl;
 use crate::error::from_parser;
@@ -98,6 +98,10 @@ impl Session {
     pub(crate) async fn create_view(&mut self, v: &ast::CreateView, altered: bool) -> Result<u64> {
         let name = self.full_name(&v.name)?;
         ddl::check_name(&name.name)?;
+        let definer = self.rights.definer(v.definer.as_ref(), &self.accounts)?;
+        if self.accounts.complete && self.accounts.get(&definer).is_none() && definer != self.rights.who {
+            self.warnings.push(mysql_types::error::Level::Note, 1449, format!("The user specified as a definer ({}) does not exist", definer.quoted()));
+        }
         let _held = self.lock_names(std::slice::from_ref(&name)).await?;
         self.schema(&name.schema).await?;
         let version = match self.engine.catalog.relation(&name.schema, &name.name).await?.as_deref() {
@@ -118,7 +122,7 @@ impl Session {
             return Err(Error::new(1350, "View's SELECT contains a 'INTO' clause"));
         }
         let env = self.env();
-        let (columns, found) = self.bind_view(&env, &v.query).await?;
+        let (columns, found) = self.bind_view(&env, &v.query, Naming::Any).await?;
         let mut q = (*v.query).clone();
         walk::names(&mut q, &mut Freeze { found: &found, schema: self.database.as_deref() });
         mysql_parser::view::canonical(&mut q);
@@ -135,7 +139,7 @@ impl Session {
                 Some(ast::ViewAlgorithm::TempTable) => "TEMPTABLE",
                 _ => "UNDEFINED",
             }.into(),
-            definer: format!("{}@%", self.login().user),
+            definer: definer.plain(),
             invoker: v.security == Some(ast::Security::Invoker),
             check_option: v.check_option.map(|c| if c == ast::CheckOption::Local { "LOCAL" } else { "CASCADED" }.into()),
             version,
@@ -153,7 +157,7 @@ impl Session {
     pub(crate) async fn view_columns(&mut self, v: &View) -> Result<Vec<Output>> {
         let env = self.env();
         let q = parse(&v.query)?;
-        let mut columns = self.bind_view(&env, &q).await?.0;
+        let mut columns = self.bind_view(&env, &q, Naming::Free).await?.0;
         for (c, n) in columns.iter_mut().zip(&v.columns) {
             c.name = n.clone();
         }

@@ -1,0 +1,156 @@
+# roll mysql's users and privileges
+
+MySQL's own model, as 8.4 has it: users and roles, GRANT and REVOKE at every level, partial revokes,
+definers. The code is `crates/mysql-engine/src/access/`. What a real 8.4.13 answers is recorded in
+`crates/mysql-engine/tests/access/*.txt` and played against roll by the tests there.
+`differs.txt` lists each line that roll answers otherwise.
+
+## Two kinds of users
+
+| | Made by | Its name and password | What it may do |
+| --- | --- | --- | --- |
+| **A user of the API** (managed) | `/v1/mysql`, the dashboard, `roll mysql` | only changed there | what `full` or `read_only` gives, and what GRANT and REVOKE change of it since |
+| **A user made in SQL** | `CREATE USER` | `ALTER USER`, `RENAME USER`, `DROP USER` | what it was granted |
+
+- A user of the API is `name@%`. `ALTER USER … IDENTIFIED BY`, `SET PASSWORD`, `DROP USER`, `RENAME USER`
+  and a change of its login options answer 1396 and say where to do it.
+- `roll@%` is in every database: requests over the HTTP API run as it, and so does what they make.
+  Nobody logs in as it, and nobody can make a user called `roll`.
+- Roles are accounts, as in MySQL. A role has no password.
+
+## Where what is
+
+| What | Where | Why there |
+| --- | --- | --- |
+| Accounts, grants, roles, `partial_revokes`, `mandatory_roles`, `activate_all_roles_on_login` | the database's own store, one entry an account | views and routines run as their definers in a branch and after a restore too |
+| What checks a password, by the account's id | the control plane's catalog, **and nowhere else** | a wrong password is refused without waking the database, and no copy, branch or old state of the data has a password in it |
+| Users of the API | the control plane's catalog | they are made without waking the database |
+
+The engine asks for the second and third through `mysql_engine::Directory`.
+
+**Branches** have the accounts and privileges of their parent and none of its passwords: nobody logs in
+as one until `ALTER USER … IDENTIFIED BY` gives it a password. **A restore** has the accounts and
+privileges of then and today's passwords: a password that was replaced because it leaked doesn't come
+back. An account made since has a record and no account, so nobody gets in; one dropped since has an
+account and no record, so nobody gets in either.
+
+## Logging in
+
+1. `mysql-server` finds the user's records in the control plane's catalog: for a name the user of the
+   API and those made in SQL, one a host. `LoginRecord::choose` takes the narrowest host that fits the
+   client's address. No name is looked up: `localhost` is a client on the same machine.
+2. It checks the password in the one fast exchange of `caching_sha2_password`. An unknown user, a
+   wrong host, a missing or wrong password and a locked account look the same.
+3. The engine gets `Access::Account { host, id }`. It looks the account up again and refuses one that is
+   gone (1045), locked (3118) or expired (1862). So a record that is out of date can keep somebody
+   out, and never let somebody in.
+
+A session looks at the accounts' version before each statement: a GRANT, REVOKE, DROP or a role's
+change counts for the next statement of everybody. That is sooner than MySQL, where global privileges
+wait for the next connection.
+
+**Connections that end:**
+
+- `DROP USER` and `ACCOUNT LOCK` end the account's sessions that are awake, at once. One asleep is
+  refused when it wakes. (MySQL leaves both open.)
+- Deleting a user of the API: the control plane calls `Node::disconnect(db, Some(user))`, and
+  `Engine::users_changed()` if the database is loaded.
+- A new password ends nothing, as in MySQL and as [http-api.md](../mysql/http-api.md) says. A session
+  asleep is checked against the account's id, not its password.
+
+## Passwords
+
+roll keeps `SHA256(SHA256(password))` and nothing else. It is never shown, logged or returned:
+`mysql.user.authentication_string` is empty, `SHOW CREATE USER` has no `AS '…'`, and its `Debug` is a
+dot.
+
+It isn't the password, and doesn't log anybody in by itself: a login proves `SHA256(password)`, which
+can't be had from it. There are two reasons to keep it secret:
+
+- It is fast to compute, so whoever has it can try billions of passwords a second on it. That is
+  nothing against the 170 random bits of roll's own passwords, and enough for one a person thought of.
+- With it and one login seen on the wire, `SHA256(password)` follows, and with that anybody can log in.
+
+So a password given in SQL has to be worth trying: `access/password.rs` refuses, with MySQL's 1819,
+
+- fewer than 12 characters, or more than 256;
+- fewer than 20 of only one or two kinds (lower case, upper case, digits, others);
+- one with fewer than six different characters, with the user's name in it, or that is a word guessers
+  begin with (`Password-2026`).
+
+`IDENTIFIED WITH … AS 'hash'`, `RANDOM PASSWORD`, a second password (`RETAIN CURRENT PASSWORD`), more than
+one factor and other plugins are refused by name. A user made without a password exists, for a definer
+or a role, and nobody logs in as it. MySQL would let anybody in.
+
+## Who decides
+
+`Rights::allow` has every kind of statement in one `match` without a "rest": a kind that is new in the
+parser doesn't compile until somebody says what it needs, and a test says one of each kind as a user
+who may do nothing. It runs first, so a refusal doesn't tell whether a table is there. What a query
+names is asked about by the binder, with the same `Rights`, before the table is looked up, and
+column by column where the user has no more.
+
+- **A view** is read with its definer's rights (its account's grants and default roles), or the
+  reader's with `SQL SECURITY INVOKER`. EXPLAIN of a view asks for SHOW VIEW and for all that is behind
+  it.
+- **Stored programs** ask `Rights::routine` for a call, and run with `Rights::new` of the definer, as
+  `bind::Reader::inside` does for a view. A maker's `DEFINER =` goes through `Rights::definer`.
+- **Lists** (`SHOW`, information_schema, `mysql.*`) have what the user may see and no more.
+- **Nobody gives more than they have**: GRANT asks for the privilege WITH GRANT OPTION at that level, and
+  a schema that is closed to the giver by a partial revoke stays closed to who receives it.
+
+## What a customer has
+
+`full`, which the first user has, is every privilege but these. Each is refused with what a managed
+MySQL says:
+
+| Not there | Statement | Answer |
+| --- | --- | --- |
+| FILE | `SELECT … INTO OUTFILE`, `LOAD DATA INFILE`, `DATA DIRECTORY` | 1227, 1045 |
+| SHUTDOWN, SUPER, SYSTEM_VARIABLES_ADMIN | `SHUTDOWN`, `SET GLOBAL`, `SET PERSIST` | 1227 |
+| REPLICATION SLAVE, REPLICATION CLIENT, the binlog's | `SHOW BINARY LOGS`, `SHOW REPLICA STATUS` | 1227 |
+| CREATE TABLESPACE, BACKUP_ADMIN, CLONE_ADMIN and the like | their statements | 1227, 1235 |
+| SYSTEM_USER | changing an account that has it | 1227 |
+
+So `GRANT ALL ON *.* TO x` answers 1045, as it does on every managed MySQL: `` GRANT ALL ON `%`.* TO x ``
+or ALL on a schema works. The three settings about accounts can be set by who has ROLE_ADMIN.
+
+Whoever has CREATE USER can give any user made in SQL a new password, and so become it, as in MySQL.
+Users of the API are safe from that.
+
+## What differs from MySQL
+
+- Changes count at once, and dropping or locking ends connections (above).
+- Who granted what and when isn't kept: `Grantor` is empty, `Timestamp` is 1970.
+- Refused, by name: anonymous users, proxy users, limits per hour, password history and reuse,
+  `FAILED_LOGIN_ATTEMPTS`, `REQUIRE X509` and certificates' subjects, `GRANT … AS`.
+- At most 1,000 accounts in a database, and 1 MiB of grants for one.
+
+## What each part does
+
+**`wire` (mysql-server)**
+
+- `Catalog::lookup(db, user)` answers all records of that name, and `LoginRecord::choose` picks by the
+  client's address (from the PROXY header, where there is one).
+- A record whose verifier is none, or that is locked, is a wrong password. `require_tls` on a plain
+  connection too. `max_connections` is for that account, 0 for no limit of its own.
+- Carry `host` and `id` (`Start`, `Resume`) to `Access::Account`, for users of the API with
+  `host: "%"` and `id: created_ms`. `Access::Full` and `ReadOnly` are only for roll's own requests.
+- `Options::directory` is the control plane's, made for that database.
+- A user's name may have a dot in it: take what follows the last one for a database only when it looks
+  like an id (`my-` and 12 characters).
+
+**`control` (mysql-control)**
+
+- A table of records: database, `id`, user, host, verifier, locked, `require_tls`, `max_connections`. `Directory::put`
+  replaces what has the same `id` or the same user and host, and keeps the verifier for
+  `Verifier::Unchanged`. A branch starts without records. A restore keeps them. Deleting the database
+  deletes them.
+- `Directory::managed` is the list of the API's users with `created_ms`. A branch's has its parent's too,
+  as they were made there, though nobody logs in as them (no password, not in the API's list): a view
+  that one of them made is read as that user.
+- `name: "roll"` is refused, and a name that a user made in SQL has at `%` is `exists`.
+- `/query` connects as `ROLL` with `Access::Full` or `Access::ReadOnly`.
+- After a user is made or deleted: `Engine::users_changed()` where the database is loaded, and
+  `disconnect` for a deleted one.
+- docs/mysql/README.md and http-api.md say that `CREATE USER` is refused: that goes with this.

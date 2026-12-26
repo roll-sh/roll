@@ -29,7 +29,7 @@ class Client:
         self.s = socket.create_connection((host, port))
         self.f = self.s.makefile("rb")
         self.packet()
-        caps = 0x1 | 0x200 | 0x8000 | 0x80000 | 0x1000000 | (8 if db else 0)
+        caps = 0x1 | 0x200 | 0x8000 | 0x80000 | 0x1000000 | 0x20000 | (8 if db else 0)
         self.seq = 1
         self.send(struct.pack("<IIB23x", caps, 1 << 24, 255) + user.encode() + b"\0" + b"\0" + (db.encode() + b"\0" if db else b"") + b"caching_sha2_password\0")
         p = self.packet()
@@ -49,22 +49,35 @@ class Client:
     def error(self, p):
         return f"! {struct.unpack_from('<H', p, 1)[0]} {p[4:9].decode()} {p[9:].decode()}"
 
+    def more(self, ok):
+        at = 1
+        for _ in range(2):
+            at += {0xFC: 3, 0xFD: 4, 0xFE: 9}.get(ok[at], 1)
+        return bool(ok[at] & 8)
+
     def query(self, sql):
         self.seq = 0
         self.send(b"\3" + sql.encode())
+        out, more = [], True
+        while more:
+            answer, more = self.result()
+            out += answer
+        return out
+
+    def result(self):
         p = self.packet()
         if p[0] == 0xFF:
-            return [self.error(p)]
+            return [self.error(p)], False
         if p[0] == 0:
-            return []
+            return [], self.more(p)
         columns = [self.packet() for _ in range(p[0])]
         out = []
         while True:
             p = self.packet()
             if p[0] == 0xFF:
-                return out + [self.error(p)]
+                return out + [self.error(p)], False
             if p[0] == 0xFE and len(p) < 0xFFFFFF:
-                return out
+                return out, self.more(p)
             row, at = [], 0
             for _ in columns:
                 v, at = lenenc(p, at)
@@ -75,6 +88,7 @@ def fresh(root):
     for u in root.query("select concat(quote(user),'@',quote(host)) from mysql.user where user not like 'mysql.%' and user<>'root'"):
         assert not root.query("drop user " + u[2:])
     for d in root.query("select schema_name from information_schema.schemata where schema_name not in ('mysql','sys','information_schema','performance_schema','t')"):
+        root.query(f"alter database `{d[2:]}` read only = 0")
         assert not root.query(f"drop database `{d[2:]}`")
     for v in ("partial_revokes=default", "mandatory_roles=default", "activate_all_roles_on_login=default"):
         root.query("set global " + v)
