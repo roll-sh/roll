@@ -240,11 +240,13 @@ CREATE TABLE performance_schema.events_statements_summary_by_digest (
 );
 CREATE TABLE performance_schema.global_status (
   `VARIABLE_NAME` varchar(64) COLLATE utf8mb4_0900_ai_ci NOT NULL,
-  `VARIABLE_VALUE` varchar(1024) COLLATE utf8mb4_0900_ai_ci
+  `VARIABLE_VALUE` varchar(1024) COLLATE utf8mb4_0900_ai_ci,
+  PRIMARY KEY (`VARIABLE_NAME`)
 );
 CREATE TABLE performance_schema.global_variables (
   `VARIABLE_NAME` varchar(64) COLLATE utf8mb4_0900_ai_ci NOT NULL,
-  `VARIABLE_VALUE` varchar(1024) COLLATE utf8mb4_0900_ai_ci
+  `VARIABLE_VALUE` varchar(1024) COLLATE utf8mb4_0900_ai_ci,
+  PRIMARY KEY (`VARIABLE_NAME`)
 );
 CREATE TABLE performance_schema.metadata_locks (
   `OBJECT_TYPE` varchar(64) COLLATE utf8mb4_0900_ai_ci NOT NULL,
@@ -257,7 +259,10 @@ CREATE TABLE performance_schema.metadata_locks (
   `LOCK_STATUS` varchar(32) COLLATE utf8mb4_0900_ai_ci NOT NULL,
   `SOURCE` varchar(64) COLLATE utf8mb4_0900_ai_ci,
   `OWNER_THREAD_ID` bigint unsigned,
-  `OWNER_EVENT_ID` bigint unsigned
+  `OWNER_EVENT_ID` bigint unsigned,
+  PRIMARY KEY (`OBJECT_INSTANCE_BEGIN`),
+  KEY `OBJECT_TYPE` (`OBJECT_TYPE`, `OBJECT_SCHEMA`, `OBJECT_NAME`, `COLUMN_NAME`),
+  KEY `OWNER_THREAD_ID` (`OWNER_THREAD_ID`, `OWNER_EVENT_ID`)
 );
 CREATE TABLE performance_schema.persisted_variables (
   `VARIABLE_NAME` varchar(64) COLLATE utf8mb4_0900_ai_ci NOT NULL,
@@ -272,21 +277,32 @@ CREATE TABLE performance_schema.processlist (
   `TIME` bigint,
   `STATE` varchar(64) COLLATE utf8mb4_0900_ai_ci,
   `INFO` longtext COLLATE utf8mb4_0900_ai_ci,
-  `EXECUTION_ENGINE` enum('PRIMARY','SECONDARY') COLLATE utf8mb4_0900_ai_ci
+  `EXECUTION_ENGINE` enum('PRIMARY','SECONDARY') COLLATE utf8mb4_0900_ai_ci,
+  PRIMARY KEY (`ID`)
 );
 CREATE TABLE performance_schema.session_connect_attrs (
   `PROCESSLIST_ID` bigint unsigned NOT NULL,
   `ATTR_NAME` varchar(32) COLLATE utf8mb4_bin NOT NULL,
   `ATTR_VALUE` varchar(1024) COLLATE utf8mb4_bin,
-  `ORDINAL_POSITION` int
+  `ORDINAL_POSITION` int,
+  PRIMARY KEY (`PROCESSLIST_ID`, `ATTR_NAME`)
+);
+CREATE TABLE performance_schema.session_account_connect_attrs (
+  `PROCESSLIST_ID` bigint unsigned NOT NULL,
+  `ATTR_NAME` varchar(32) COLLATE utf8mb4_bin NOT NULL,
+  `ATTR_VALUE` varchar(1024) COLLATE utf8mb4_bin,
+  `ORDINAL_POSITION` int,
+  PRIMARY KEY (`PROCESSLIST_ID`, `ATTR_NAME`)
 );
 CREATE TABLE performance_schema.session_status (
   `VARIABLE_NAME` varchar(64) COLLATE utf8mb4_0900_ai_ci NOT NULL,
-  `VARIABLE_VALUE` varchar(1024) COLLATE utf8mb4_0900_ai_ci
+  `VARIABLE_VALUE` varchar(1024) COLLATE utf8mb4_0900_ai_ci,
+  PRIMARY KEY (`VARIABLE_NAME`)
 );
 CREATE TABLE performance_schema.session_variables (
   `VARIABLE_NAME` varchar(64) COLLATE utf8mb4_0900_ai_ci NOT NULL,
-  `VARIABLE_VALUE` varchar(1024) COLLATE utf8mb4_0900_ai_ci
+  `VARIABLE_VALUE` varchar(1024) COLLATE utf8mb4_0900_ai_ci,
+  PRIMARY KEY (`VARIABLE_NAME`)
 );
 CREATE TABLE performance_schema.threads (
   `THREAD_ID` bigint unsigned NOT NULL,
@@ -312,7 +328,14 @@ CREATE TABLE performance_schema.threads (
   `MAX_CONTROLLED_MEMORY` bigint unsigned NOT NULL,
   `TOTAL_MEMORY` bigint unsigned NOT NULL,
   `MAX_TOTAL_MEMORY` bigint unsigned NOT NULL,
-  `TELEMETRY_ACTIVE` enum('YES','NO') COLLATE utf8mb4_0900_ai_ci NOT NULL
+  `TELEMETRY_ACTIVE` enum('YES','NO') COLLATE utf8mb4_0900_ai_ci NOT NULL,
+  PRIMARY KEY (`THREAD_ID`),
+  KEY `PROCESSLIST_ID` (`PROCESSLIST_ID`),
+  KEY `THREAD_OS_ID` (`THREAD_OS_ID`),
+  KEY `NAME` (`NAME`),
+  KEY `PROCESSLIST_ACCOUNT` (`PROCESSLIST_USER`, `PROCESSLIST_HOST`),
+  KEY `PROCESSLIST_HOST` (`PROCESSLIST_HOST`),
+  KEY `RESOURCE_GROUP` (`RESOURCE_GROUP`)
 );
 CREATE TABLE performance_schema.user_variables_by_thread (
   `THREAD_ID` bigint unsigned NOT NULL,

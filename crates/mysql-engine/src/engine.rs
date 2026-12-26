@@ -1,14 +1,16 @@
 //! One tenant's database server, loaded.
 
 use crate::api::{Access, Asleep, Killer, Login};
+use crate::processes::{Processes, Sleepers};
+use crate::status::Status;
 use crate::catalog::store::Catalog;
 use crate::error::from_store;
 use crate::names::Names;
 use crate::session::Session;
 use kv_store::{Db, Store};
 use mysql_types::Result;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 /// What an engine is opened with.
 #[derive(Clone)]
@@ -17,6 +19,8 @@ pub struct Options {
     pub store: Arc<Store>,
     /// The tenant in the log: `mysql/<id>`. It exists already ([`Store::create`]).
     pub tenant: String,
+    /// Its connections that sleep, for the process list and KILL. `None`: there are none.
+    pub sleepers: Option<Arc<dyn Sleepers>>,
 }
 
 pub struct Engine {
@@ -26,9 +30,8 @@ pub struct Engine {
     pub(crate) names: Arc<Names>,
     /// GET_LOCK's names, which have nothing to do with tables'.
     pub(crate) user_locks: Arc<Names>,
-    /// The connected sessions, for KILL and the process list.
-    sessions: Mutex<HashMap<u32, Killer>>,
-    opened: std::time::Instant,
+    pub(crate) processes: Processes,
+    pub(crate) status: Status,
 }
 
 impl Engine {
@@ -36,12 +39,13 @@ impl Engine {
     pub async fn open(options: Options) -> Result<Arc<Engine>> {
         let db = options.store.open(&options.tenant).await.map_err(from_store)?;
         let catalog = Catalog::new(db.clone());
-        Ok(Arc::new(Engine { tenant: options.tenant, db, catalog, names: Arc::default(), user_locks: Arc::default(), sessions: Mutex::default(), opened: std::time::Instant::now() }))
-    }
-
-    /// Seconds since it was loaded.
-    pub(crate) fn uptime(&self) -> u64 {
-        self.opened.elapsed().as_secs()
+        Ok(Arc::new(Engine {
+            tenant: options.tenant, db, catalog,
+            names: Arc::new(Names::new("Waiting for table metadata lock")),
+            user_locks: Arc::new(Names::new("User lock")),
+            processes: Processes::new(options.sleepers),
+            status: Status::default(),
+        }))
     }
 
     pub fn tenant(&self) -> &str {
@@ -51,6 +55,7 @@ impl Engine {
     /// A new session of a user whose password was checked. 1049 and 1044 for a database that isn't
     /// there or isn't the user's.
     pub async fn connect(self: &Arc<Self>, login: Login) -> Result<Session> {
+        self.processes.started.fetch_add(1, Ordering::Relaxed);
         Session::start(self.clone(), login).await
     }
 
@@ -64,13 +69,13 @@ impl Engine {
 
     /// The connections with a session here, awake.
     pub fn connections(&self) -> usize {
-        self.sessions.lock().unwrap().len()
+        self.processes.awake()
     }
 
     /// The killer of a connection (`COM_PROCESS_KILL` goes through [`Session::execute`]'s KILL,
     /// which checks privileges; this is for the server's own shutdown).
     pub fn killer(&self, connection_id: u32) -> Option<Killer> {
-        self.sessions.lock().unwrap().get(&connection_id).cloned()
+        self.processes.killer(connection_id)
     }
 
     /// Store everything and let go. Sessions must have ended or gone to sleep; statements of one
@@ -82,17 +87,5 @@ impl Engine {
     /// Resolves once another node took the database over: let this engine go.
     pub async fn gone(&self) {
         self.db.gone().await
-    }
-
-    pub(crate) fn enter(&self, connection_id: u32, killer: Killer) {
-        self.sessions.lock().unwrap().insert(connection_id, killer);
-    }
-
-    /// A session ended. Its id may have another session by now (`COM_RESET_CONNECTION`).
-    pub(crate) fn leave(&self, connection_id: u32, killer: &Killer) {
-        let mut sessions = self.sessions.lock().unwrap();
-        if sessions.get(&connection_id).is_some_and(|k| k.is(killer)) {
-            sessions.remove(&connection_id);
-        }
     }
 }

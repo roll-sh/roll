@@ -98,6 +98,8 @@ fn value(r: &mut Rng, c: &Column, nullable: bool) -> String {
         (_, "DOUBLE" | "FLOAT") => r.word("0|1|1.5|-2.25|0.125|1024|3|3"),
         (Num, _) => r.word("0|1|1.50|-2.25|0.10|99999.99|3|10.01"),
         (_, "ENUM") => r.word("'a'|'b'|'c'"),
+        // (No accents: MySQL groups by a CHAR and a TEXT as if 'é' and 'e' weren't equal.)
+        (_, "CHAR") => r.word("'a'|'A'|'b'|'B'|'b'|''|'abc'|'ABC'|'abd'|'10'|'2'|'a b'|'E'|'zz'"),
         (Str, _) => r.word("'a'|'A'|'b'|'B'|'b'|''|'abc'|'ABC'|'abd'|'10'|'2'|'a b'|'é'|'e'|'E'|'c%d'|'zz'"),
         (Time, "DATE") => r.word("'2024-02-29'|'2024-01-31'|'2023-12-31'|'1999-01-31'|'2024-02-29'"),
         (Time, "DATETIME") if c.ty.ends_with("(3)") => r.word("'2024-02-29 12:00:00.123'|'2024-01-01 00:00:00.999'|'1999-01-31 01:02:03'"),
