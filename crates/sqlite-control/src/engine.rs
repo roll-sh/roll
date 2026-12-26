@@ -11,7 +11,7 @@ use sqlite_server::{Caller, Databases, Refused, Server};
 use sqlite_store::Store;
 use sqlite_worker::{Awake, Db, PAGE, Pool, Who};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 use tenant_control::{Catalog, Control, Database, Error, Fut, Payer, Result, Usage, Used, count};
