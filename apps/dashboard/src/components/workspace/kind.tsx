@@ -1,9 +1,11 @@
-import { Boxes, Cable, Database, GitBranch, Inbox, ListChecks, Package, Server, TextSearch, Waves, Zap, type LucideIcon } from "lucide-react";
+import { Boxes, Cable, Cylinder, Database, Feather, GitBranch, Inbox, ListChecks, Package, Server, TextSearch, Waves, Zap, type LucideIcon } from "lucide-react";
 import type { ResourceKind } from "@/lib/workspace-api";
 
 export const KIND_ICON: Record<ResourceKind, LucideIcon> = {
   postgres: Database,
   redis: Zap,
+  sqlite: Feather,
+  mysql: Cylinder,
   nosql: Boxes,
   search: TextSearch,
   stream: Waves,
@@ -19,6 +21,8 @@ export const KIND_ICON: Record<ResourceKind, LucideIcon> = {
 export const KIND_FAMILY: Record<ResourceKind, "data" | "build" | "messaging" | "platform"> = {
   postgres: "data",
   redis: "data",
+  sqlite: "data",
+  mysql: "data",
   nosql: "data",
   search: "data",
   bucket: "data",

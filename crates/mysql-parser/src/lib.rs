@@ -11,7 +11,13 @@
 //! `character_set_client` has its statements converted before they come here.
 
 pub mod ast;
+mod builtins;
 mod error;
+mod keywords;
+mod lexer;
+mod parser;
+pub mod print;
+pub mod view;
 
 pub use error::ParseError;
 
@@ -30,7 +36,8 @@ pub struct Mode {
     pub high_not_precedence: bool,
     /// `REAL` is FLOAT, not DOUBLE.
     pub real_as_float: bool,
-    /// The highest tree the parser makes. A recursive walk of one has a stack this many calls deep.
+    /// The highest tree the parser makes: expressions in expressions, queries, statements. A recursive
+    /// walk of one has a stack this many calls deep. (Long lists, AND, OR and UNION aren't high.)
     pub max_depth: u32,
 }
 
@@ -61,6 +68,13 @@ pub struct Parsed {
 /// Parses the first statement of `sql`. A server that takes several in one text runs this one, then
 /// parses `sql[next..]`: a syntax error stops only the statements from it on.
 pub fn parse(sql: &[u8], mode: &Mode) -> Result<Parsed, ParseError> {
-    let _ = (sql, mode);
-    Err(ParseError::unsupported("the parser (not written yet)"))
+    parser::parse(sql, mode)
+}
+
+/// Calls `f`, which goes one level deeper into something, on more stack if little is left: levels are
+/// bounded ([`Mode::max_depth`]), but what is left of a worker's 2 MiB when we are called isn't known.
+fn deeper<T>(f: impl FnOnce() -> T) -> T {
+    // More than any one level takes, unoptimised.
+    const LEFT: usize = 192 << 10;
+    stacker::maybe_grow(LEFT, 4 << 20, f)
 }

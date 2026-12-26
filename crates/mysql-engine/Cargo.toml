@@ -11,4 +11,12 @@ kv-store = { path = "../kv-store" }
 mysql-parser = { path = "../mysql-parser" }
 mysql-types = { path = "../mysql-types" }
 anyhow.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

@@ -22,9 +22,9 @@ pub enum ExprKind {
     /// `@@name`, `@@global.name`, `@@session.cache.name` (`base` is `cache`).
     SystemVar { scope: Option<Scope>, base: Option<Ident>, name: Ident },
 
-    /// Two or more, none of them an `And` itself unless it was in parentheses.
+    /// Two or more, none of them an `And` itself.
     And(Vec<Expr>),
-    /// Two or more, none of them an `Or` itself unless it was in parentheses.
+    /// Two or more, none of them an `Or` itself.
     Or(Vec<Expr>),
     Not(Box<Expr>),
     Unary { op: UnaryOp, expr: Box<Expr> },
@@ -159,6 +159,7 @@ impl BinaryOp {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CastType {
     Binary(Option<u64>),
+    /// `charset`, when there is one, is [`Charset::Named`]; `binary` would make it `Binary`.
     Char { length: Option<u64>, charset: Option<Charset> },
     Signed,
     Unsigned,

@@ -54,7 +54,7 @@ const where = (env: string | null | undefined, called: (slug: string) => string)
 /** "an admin in Production". */
 export const roleIn = (a: { role: ElevationRole; environment?: string | null }, called: (slug: string) => string) => `${a.role === "admin" ? "an admin" : "a developer"} in ${where(a.environment, called)}`;
 const DOES: Record<string, string> = { deploy: "Deploys", write: "Changes", reveal: "Reads" };
-const ONE: Record<string, string> = { apps: "one app", redis: "one database", search: "one cluster", tasks: "one task server" };
+const ONE: Record<string, string> = { apps: "one app", redis: "one database", sqlite: "one database", mysql: "one database", search: "one cluster", tasks: "one task server" };
 /** "Deploys one app in Production". rolld says which one only by its id. */
 const thingSaid = (t: OneThing, called: (slug: string) => string) => `${DOES[t.action] ?? "Manages"} ${ONE[t.product] ?? "one thing"}${t.environment ? ` in ${called(t.environment)}` : ""}`;
 /** "Admin in Production until 15:05", in somebody's row. */

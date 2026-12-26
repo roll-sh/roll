@@ -1,0 +1,137 @@
+//! What a connection needs of the engine behind it.
+
+use crate::peers::Connections;
+use crate::results::Results;
+use mysql_proto::Value;
+use mysql_proto::response::{Change, Column};
+use std::borrow::Cow;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// MySQL's way of saying no: a number, an SQLSTATE and a message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SqlError {
+    pub code: u16,
+    pub state: Cow<'static, str>,
+    pub message: String,
+}
+
+impl SqlError {
+    pub fn new(code: u16, state: &'static str, message: impl Into<String>) -> SqlError {
+        SqlError { code, state: state.into(), message: message.into() }
+    }
+}
+
+impl std::fmt::Display for SqlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ERROR {} ({}): {}", self.code, self.state, self.message)
+    }
+}
+
+impl std::error::Error for SqlError {}
+
+/// Opens databases.
+pub trait Engine: Send + Sync + 'static {
+    type Database: Database;
+
+    /// Load the database `id`. `connections` are those of it this node serves (for KILL and SHOW
+    /// PROCESSLIST).
+    fn open(&self, id: &str, connections: Arc<Connections>) -> impl Future<Output = anyhow::Result<Self::Database>> + Send;
+}
+
+/// A loaded database.
+pub trait Database: Send + Sync + 'static {
+    type Session: Session;
+
+    fn start(&self, start: Start<'_>) -> impl Future<Output = Result<Self::Session, SqlError>> + Send;
+
+    /// The session [`Session::sleep`] made `state` of, on this node or another.
+    fn wake(&self, start: Start<'_>, state: &[u8]) -> impl Future<Output = Result<Self::Session, SqlError>> + Send;
+
+    /// Write what isn't written yet and give the database up. Every session is gone by now.
+    fn close(&self) -> impl Future<Output = anyhow::Result<()>> + Send;
+
+    /// Resolves when storage says another node has taken the database over: nothing more can be
+    /// committed here.
+    fn lost(&self) -> impl Future<Output = ()> + Send;
+}
+
+/// Who a session is for.
+#[derive(Clone, Copy, Debug)]
+pub struct Start<'a> {
+    pub connection_id: u32,
+    pub user: &'a str,
+    /// The engine refuses every write.
+    pub read_only: bool,
+    pub peer: SocketAddr,
+    /// TLS is on.
+    pub secure: bool,
+    /// Of [`mysql_proto::cap`]: FOUND_ROWS, IGNORE_SPACE, INTERACTIVE and LOCAL_FILES change what a
+    /// session does.
+    pub capabilities: u32,
+    /// The collation's id the client starts with. Not when waking.
+    pub charset: u16,
+    /// The current database to start in. Not when waking.
+    pub schema: Option<&'a str>,
+}
+
+/// Ends the statement that runs now with error 1317, from any thread. Starting a statement clears
+/// one that came too late.
+pub type Interrupt = Arc<dyn Fn() + Send + Sync>;
+
+/// The session variables a connection obeys, and the state it reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Settings {
+    pub wait_timeout: Duration,
+    pub net_write_timeout: Duration,
+    pub max_allowed_packet: usize,
+    /// Of [`mysql_proto::status`].
+    pub status: u16,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Prepared {
+    pub id: u32,
+    pub params: Vec<Column>,
+    pub columns: Vec<Column>,
+    pub warnings: u16,
+}
+
+/// A table's column, and its default as text.
+pub type Field = (Column, Option<Vec<u8>>);
+
+/// One client's session. Dropping it rolls back what is open.
+pub trait Session: Send + Sized + 'static {
+    fn settings(&self) -> Settings;
+
+    fn interrupt(&self) -> Interrupt;
+
+    /// Run `sql` (in the client's character set): with `multi`, every statement of it until one
+    /// fails. Each result says in its status whether another follows
+    /// ([`mysql_proto::status::MORE_RESULTS`]).
+    fn query(&mut self, sql: &[u8], multi: bool, out: &mut Results<'_>) -> impl Future<Output = Result<(), SqlError>> + Send;
+
+    fn prepare(&mut self, sql: &[u8]) -> impl Future<Output = Result<Prepared, SqlError>> + Send;
+
+    /// `statement` is one [`Session::prepare`] made and `params` as many as it has.
+    fn execute(&mut self, statement: u32, params: &[Value<'_>], out: &mut Results<'_>) -> impl Future<Output = Result<(), SqlError>> + Send;
+
+    /// Forget a prepared statement.
+    fn close(&mut self, statement: u32);
+
+    fn use_schema(&mut self, name: &[u8]) -> impl Future<Output = Result<Vec<Change>, SqlError>> + Send;
+
+    /// `COM_FIELD_LIST`: a table's columns whose names are LIKE `pattern` (all, if empty), with
+    /// their defaults as text.
+    fn columns(&mut self, table: &[u8], pattern: &[u8]) -> impl Future<Output = Result<Vec<Field>, SqlError>> + Send;
+
+    /// `COM_RESET_CONNECTION`: as a new session, the current database aside.
+    fn reset(&mut self) -> impl Future<Output = Result<(), SqlError>> + Send;
+
+    /// Everything the session is, as a small value: its variables, the current database, prepared
+    /// statements (their ids stay). The session itself comes back when something is open that
+    /// can't be put away: a transaction, a temporary table, a lock.
+    fn sleep(self) -> impl Future<Output = Result<Vec<u8>, Self>> + Send;
+}
