@@ -217,6 +217,20 @@ The host names the database through TLS's server name. A client that sends none 
 An idle connection stays open and costs nothing: the database sleeps under it, and the next query
 wakes it.
 
+`SHOW PROCESSLIST` and `KILL` know the database's connections on the server it is on now. When a
+database moves to another server, its idle connections stay where they are until they send something,
+and then follow it. Until then they aren't in the list, and `KILL` with such an id says
+`Unknown thread id` (1094) and why.
+
+What limits a connection:
+
+- `wait_timeout` and `interactive_timeout` are at most a day (8 hours unless set). A client that
+  vanished without closing its connection is noticed within about two minutes, and its locks and its
+  transaction go with it.
+- The connections of a database share 256 MB for what they keep between and during statements: the
+  statement's own text, user variables, prepared statements, parameters sent ahead, names of locks.
+  What doesn't fit is refused with error 1041, and the connection goes on.
+
 ## Who may do what
 
 The actions are roll-access's (docs/permissions.md). A member of a database's project

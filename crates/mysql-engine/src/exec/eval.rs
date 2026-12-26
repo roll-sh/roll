@@ -1,10 +1,10 @@
 //! The value of a bound expression for a row.
 
+use crate::kept::UserVars;
 use crate::plan::{By, Compare, Expr, ExprKind, StoredCall};
 use crate::userlocks::LockCall;
 use mysql_types::{Env, Error, Row, Type, Value, value};
 use std::cmp::Ordering;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Why an expression has no value yet.
@@ -34,7 +34,7 @@ pub struct Answer {
 /// One block's surroundings while it runs.
 pub struct Scope<'a> {
     pub env: &'a mut Env,
-    pub user_vars: &'a mut HashMap<String, (Value, Type)>,
+    pub user_vars: &'a mut UserVars,
     /// The rows of the enclosing blocks, the next one out last.
     pub outer: &'a [Row],
     /// By subquery. The executor empties those that aren't `once` at each row.
@@ -63,7 +63,7 @@ impl Scope<'_> {
             ExprKind::UserVar(name) => self.user_vars.get(name).map_or(Value::Null, |(v, _)| v.clone()),
             ExprKind::AssignUserVar(name, value) => {
                 let v = self.eval(value, row)?;
-                self.user_vars.insert(name.clone(), (v.clone(), value.ty.clone()));
+                self.user_vars.insert(name.clone(), (v.clone(), value.ty.clone()))?;
                 v
             }
             // NULL unless one side decides. A side that decides ends it: the rest isn't evaluated.

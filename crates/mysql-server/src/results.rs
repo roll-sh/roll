@@ -243,7 +243,7 @@ impl Stash {
             let rest = self.rows.split_off(self.rows.len().min(BLOCK));
             let block = std::mem::replace(&mut self.rows, rest);
             let len = block.len();
-            self.failed = match self.disk.write(block).await {
+            self.failed = match self.disk.write(block, &self.of.cursor_blocks).await {
                 Ok(Some(b)) => {
                     self.blocks.push_back((b, len));
                     continue;
