@@ -36,7 +36,7 @@ impl Tuning {
     pub const DEFAULT: Self = Self {
         clock: || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64),
         window: 4,
-        burst: (5000.0, 2500.0),
+        burst: (500.0, 250.0),
         patience: Duration::from_millis(100),
         swaps: 2,
         block: 256,
