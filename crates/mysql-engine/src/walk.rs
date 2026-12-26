@@ -12,21 +12,72 @@ pub fn deeper<T>(f: impl FnOnce() -> T) -> T {
     stacker::maybe_grow(384 << 10, 4 << 20, f)
 }
 
+/// Trees higher than this get a stack for all their levels at once ([`tall`]): cloning, comparing and
+/// dropping them are the compiler's code, which asks for none.
+const TALL: u32 = 32;
+/// Enough for the highest tree there can be, unoptimised.
+const TALL_STACK: usize = 24 << 20;
+/// What a statement and its large steps should have before them, whatever called them.
+const STEP_STACK: usize = 1 << 20;
+/// The highest tree kept in a definition: a view is part of other statements, whose height isn't its own.
+const KEPT: u32 = 64;
+
+/// 1436 for a definition whose tree is too high to be kept.
+pub fn check_kept(height: u32) -> Result<(), mysql_types::Error> {
+    if height > KEPT {
+        return Err(mysql_types::Error::new(1436, format!("Thread stack overrun: a definition may nest {KEPT} levels")));
+    }
+    Ok(())
+}
+
+/// Calls `f`, which takes a tree of this height apart.
+pub fn tall<T>(height: u32, f: impl FnOnce() -> T) -> T {
+    if height > TALL { stacker::maybe_grow(TALL_STACK, TALL_STACK + (4 << 20), f) } else { f() }
+}
+
 /// A future that polls others inside it to any depth: a plan's steps, cascades. Without it a query of
 /// some nested joins ends a worker's stack, and with it the whole process.
-pub struct Deep<'s, T>(pub BoxFuture<'s, T>);
+pub struct Deep<'s, T> {
+    /// `None` once it is dropped.
+    inner: Option<BoxFuture<'s, T>>,
+    /// What it needs before it, and what it is given when there is less.
+    stack: (usize, usize),
+}
+
+/// One level of something that nests.
+pub fn nested<'s, T>(f: impl Future<Output = T> + Send + 's) -> Deep<'s, T> {
+    Deep { inner: Some(Box::pin(f)), stack: (384 << 10, 4 << 20) }
+}
+
+/// A future too large for what may be left of a stack: a statement, and each of its large steps.
+pub fn deep<'s, T>(f: impl Future<Output = T> + Send + 's) -> Deep<'s, T> {
+    Deep { inner: Some(Box::pin(f)), stack: (STEP_STACK, 8 << 20) }
+}
+
+/// A future that owns a tree of this height.
+pub fn owning<'s, T>(height: u32, f: impl Future<Output = T> + Send + 's) -> Deep<'s, T> {
+    let stack = if height > TALL { (TALL_STACK, TALL_STACK + (8 << 20)) } else { (STEP_STACK, 8 << 20) };
+    Deep { inner: Some(Box::pin(f)), stack }
+}
 
 impl<T> Future for Deep<'_, T> {
     type Output = T;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
-        deeper(|| self.0.as_mut().poll(cx))
+        let (least, more) = self.stack;
+        let inner = self.inner.as_mut().expect("polled before it is dropped");
+        stacker::maybe_grow(least, more, || inner.as_mut().poll(cx))
     }
 }
 
-/// A future too large for what may be left of a stack: a statement, and each of its large steps.
-pub fn deep<'s, T>(f: impl Future<Output = T> + Send + 's) -> Deep<'s, T> {
-    Deep(Box::pin(f))
+/// A statement that is cancelled is dropped where it stands, with all it holds.
+impl<T> Drop for Deep<'_, T> {
+    fn drop(&mut self) {
+        let (least, more) = self.stack;
+        if let Some(inner) = self.inner.take() {
+            stacker::maybe_grow(least, more, || drop(inner));
+        }
+    }
 }
 
 /// The expressions right under this one. A subquery is a world of its own: only what stands

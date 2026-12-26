@@ -26,6 +26,10 @@ impl Server {
 
     /// With so much to work in. The files go where the store's are.
     pub async fn with(options: WorkOptions) -> Server {
+        Server::on(options, StoreOptions::default()).await
+    }
+
+    pub async fn on(options: WorkOptions, store: StoreOptions) -> Server {
         let dir = Arc::new(tempfile::tempdir().unwrap());
         let spill = dir.path().join("spill");
         std::fs::create_dir(&spill).unwrap();
@@ -33,7 +37,7 @@ impl Server {
         let objects = Objects::new(&StorageConfig::Local(dir.path().into())).unwrap();
         // Nothing is gained here by letting commits wait for each other.
         let log = Log::start("test", objects, LogConfig { min_gap: Duration::ZERO, ..LogConfig::default() }).await.unwrap();
-        let store = Store::new(log, StoreOptions::default()).unwrap();
+        let store = Store::new(log, store).unwrap();
         store.create(TENANT, Duration::from_secs(3600)).await.unwrap();
         let engine = Engine::open(Options { store: store.clone(), tenant: TENANT.into(), work: work.clone(), sleepers: None }).await.unwrap();
         let s = Server { engine, store, work, _dir: dir };

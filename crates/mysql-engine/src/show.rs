@@ -256,7 +256,7 @@ impl Session {
         let name = Name { schema: String::new(), name: "show".into() };
         let mut table = Table::NONE;
         (table.name, table.next_column, table.columns) = (name.name.clone(), made.len() as u32, made);
-        let relations = [(name, Some(Arc::new(Relation::Made(table, Arc::new(rows)))))].into();
+        let relations = [(name, Some(Arc::new(Relation::Made(Arc::new(table), Arc::new(rows)))))].into();
         let from = ast::NamedTable { name: ast::ObjectName { schema: Some(ident("")), name: ident("show") }, partitions: vec![], alias: None, index_hints: vec![] };
         let select = ast::Select {
             hints: vec![], options: Default::default(), items: vec![ast::SelectItem::Wildcard { schema: None, table: None, span }],
@@ -295,8 +295,8 @@ impl Session {
 
     async fn table_named(&mut self, name: &ast::ObjectName) -> Result<Table> {
         match &*self.relation_named(&self.full_name(name)?).await? {
-            Relation::Table(t) => Ok(t.clone()),
-            Relation::Made(t, _) => Ok(t.clone()),
+            Relation::Table(t) => Ok((**t).clone()),
+            Relation::Made(t, _) => Ok((**t).clone()),
             Relation::View(v) => {
                 let t = self.view_table(v).await;
                 self.statement_ended(&t).await?;

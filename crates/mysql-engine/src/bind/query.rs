@@ -11,6 +11,9 @@ use std::ops::Range;
 /// Its names are the same in any case.
 const INFORMATION: &str = "information_schema";
 
+/// The highest expression of a derived table that is taken into the query around it.
+const MERGED: usize = 24;
+
 /// Views in views: more is one that names itself.
 const MAX_VIEWS: u32 = 64;
 
@@ -29,7 +32,10 @@ impl Binder<'_> {
         let ctes = self.ctes.len();
         let out = walk::deeper(|| self.with(q));
         self.ctes.truncate(ctes);
-        out
+        match out {
+            Ok((q, _)) if q.depth > crate::plan::DEEPEST => Err(Error::new(1473, "Too high level of nesting for select").into()),
+            out => out,
+        }
     }
 
     fn with(&mut self, q: &ast::Query) -> Bound<(Query, BTreeSet<usize>)> {
@@ -113,7 +119,7 @@ impl Binder<'_> {
                 }).collect::<Vec<_>>();
                 let rows = first.root.rows + rest.iter().map(|(_, _, q)| q.root.rows).sum::<f64>();
                 let root = Node { op: Op::Set { first, rest }, rows, cost: rows };
-                self.ordered(Query { plain: None, root, width: 0, columns, subqueries: Arc::from([]) }, reads, order, limit)
+                self.ordered(Query::new(root, 0, columns, Arc::from([])), reads, order, limit)
             }
         }
     }
@@ -148,10 +154,11 @@ impl Binder<'_> {
             // Its expressions number their own subqueries: it stays a query of its own.
             let rows = q.root.rows;
             let op = Op::Set { first: Arc::new(q), rest: vec![] };
-            q = Query { plain: None, root: Node { op, rows, cost: rows }, width: 0, columns, subqueries: Arc::from([]) };
+            q = Query::new(Node { op, rows, cost: rows }, 0, columns, Arc::from([]));
         }
         q.subqueries = b.subqueries.into();
         q.root = planner::sort_and_limit(q.root, by, limit);
+        q.measure();
         let mut reads = reads;
         reads.extend(b.reads);
         Ok((q, reads))
@@ -172,21 +179,21 @@ impl Binder<'_> {
             let columns = exprs.iter().enumerate().map(|(i, e)| Output::plain(format!("column_{i}"), e)).collect();
             reads.extend(b.reads);
             let one = Node { op: Op::One, rows: 1.0, cost: 0.0 };
-            arms.push(Query { plain: None, root: planner::project(one, exprs), width: 0, columns, subqueries: b.subqueries.into() });
+            arms.push(Query::new(planner::project(one, exprs), 0, columns, b.subqueries.into()));
         }
         let columns = one_shape(&mut arms, self.types)?;
         let mut arms = arms.into_iter().map(Arc::new);
         let first = arms.next().unwrap();
         let rest: Vec<_> = arms.map(|q| (SetOp::Union, true, q)).collect();
         let n = (rest.len() + 1) as f64;
-        Ok((Query { plain: None, root: Node { op: Op::Set { first, rest }, rows: n, cost: n }, width: 0, columns, subqueries: Arc::from([]) }, reads))
+        Ok((Query::new(Node { op: Op::Set { first, rest }, rows: n, cost: n }, 0, columns, Arc::from([])), reads))
     }
 
     fn select(&mut self, s: &ast::Select, order: &[ast::OrderItem], limit: Option<&ast::Limit>, locking: &[ast::Locking]) -> Bound<(Query, BTreeSet<usize>)> {
         self.blocks.push(Block::default());
         let out = self.select_in(s, order, limit, locking);
         let b = self.blocks.pop().unwrap();
-        out.map(|(root, columns, plain)| (Query { plain, root, width: b.width, columns, subqueries: b.subqueries.into() }, b.reads))
+        out.map(|(root, columns, plain)| (Query { plain, ..Query::new(root, b.width, columns, b.subqueries.into()) }, b.reads))
     }
 
     fn select_in(&mut self, s: &ast::Select, order: &[ast::OrderItem], limit: Option<&ast::Limit>, locking: &[ast::Locking]) -> Bound<(Node, Vec<Output>, Option<Arc<Plain>>)> {
@@ -313,6 +320,8 @@ impl Binder<'_> {
         let simple = !groups && !s.options.distinct && !s.options.straight_join && windows.is_empty() && having.is_empty() && by.is_empty() && limit.is_none();
         let alone = b.subqueries.is_empty() && b.reads.is_empty() && self.varying == varying && from.tree.is_some()
             && from.items.iter().all(|i| matches!(i, Item::Table { lock: None, .. } | Item::Derived { lateral: false, .. } | Item::Working { .. } | Item::Rows { .. }));
+        // (Expressions taken in stand inside others: they may not be high themselves.)
+        let alone = alone && exprs.iter().chain(from.conditions()).all(|e| e.height() <= MERGED);
         let plain = (simple && alone && !self.changing).then(|| Arc::new(Plain { from: from.clone(), exprs: exprs.clone() }));
 
         let planner::Planned { mut node, ordered } = planner::join(from);
@@ -639,17 +648,18 @@ impl Binder<'_> {
                         return Err(Error::new(1176, format!("Key '{}' doesn't exist in table '{alias}'", i.name)).into());
                     }
                 }
-                let table = Arc::new(t.clone());
+                let table = t.clone();
                 let slots = self.add_table(&table, alias.clone(), Some(name.schema))?;
                 let hints = n.index_hints.clone();
                 Ok(self.item(items, Item::Table { table, alias, first_slot: slots.start, lock: None, hints, key_slot: None }))
             }
             Relation::Made(t, rows) => {
-                let slots = self.add_table(&Arc::new(t.clone()), alias, Some(name.schema))?;
+                let slots = self.add_table(t, alias, Some(name.schema))?;
                 Ok(self.item(items, Item::Rows { slots, rows: rows.clone() }))
             }
             Relation::View(v) => {
                 let parsed = mysql_parser::parse(v.query.as_bytes(), &mysql_parser::Mode::default()).map_err(crate::error::from_parser)?;
+                walk::check_kept(parsed.height)?;
                 let ast::StatementKind::Query(q) = parsed.statement.kind else {
                     return Err(Error::new(1356, invalid_view(&name)).into());
                 };
@@ -715,7 +725,7 @@ impl Binder<'_> {
         let columns = base.columns.clone();
         let rows = base.root.rows * 10.0;
         let op = Op::Recursive { base: Arc::new(base), step: Arc::new(step), distinct: !s.rest[split].all, id };
-        Ok(Some((Query { plain: None, root: Node { op, rows, cost: rows }, width: 0, columns, subqueries: Arc::from([]) }, reads)))
+        Ok(Some((Query::new(Node { op, rows, cost: rows }, 0, columns, Arc::from([])), reads)))
     }
 
     /// Bind a derived table: it sees the block's tables only when it is LATERAL.

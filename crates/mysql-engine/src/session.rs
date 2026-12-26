@@ -1,5 +1,6 @@
 //! One connection: its database, variables, prepared statements and transaction.
 
+use crate::walk::{owning, tall};
 use crate::api::{Access, Asleep, Awake, Column, Done, Killer, Login, Param, Prepared, Sink, Status, StoredVariable};
 use crate::engine::Engine;
 use crate::error::{from_parser, from_store};
@@ -10,6 +11,7 @@ use crate::table_locks::TableLocks;
 use crate::temporary::Temporary;
 use crate::userlocks::UserLocks;
 use crate::vars::Vars;
+use mysql_parser::ast;
 use kv_store::{Isolation, Savepoint, Tx, TxOptions};
 use mysql_types::{Charset, Collation, Decimal, Env, Error, Kind, Result, Type, Value, Warnings};
 use std::borrow::Cow;
@@ -31,6 +33,8 @@ pub struct Session {
     pub(crate) vars: Vars,
     pub(crate) user_vars: HashMap<String, (Value, Type)>,
     pub(crate) transaction: Transaction,
+    /// The store ended the last one, which nobody used for long: the next statement is told.
+    lost: bool,
     pub(crate) locked: TableLocks,
     pub(crate) user_locks: UserLocks,
     pub(crate) temporary: Temporary,
@@ -55,6 +59,8 @@ pub(crate) struct Transaction {
     pub savepoints: Vec<(String, Savepoint)>,
     /// Definitions it uses: they stay as they are until it ends.
     pub names: Vec<Held>,
+    /// It changed rows, or locked them: not to be forgotten without a word.
+    pub holds: bool,
     /// When its first query took the snapshot that all of them read.
     pub snapshot_at: Option<Instant>,
     /// `SET TRANSACTION`, for the next one only.
@@ -88,7 +94,7 @@ impl Session {
         }
         let user_locks = UserLocks::new(engine.user_locks.clone(), login.connection_id);
         Session {
-            engine, me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), login, database: None, killer, vars, user_vars: HashMap::new(), transaction: Transaction::default(),
+            engine, me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), login, database: None, killer, vars, user_vars: HashMap::new(), transaction: Transaction::default(), lost: false,
             prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, warnings: Warnings::default(), text: Default::default(),
         }
     }
@@ -102,10 +108,12 @@ impl Session {
         s.user_vars = asleep.user_variables.into_iter().map(|(n, v)| (n, v.wake())).collect();
         for (id, name, text) in asleep.prepared {
             // It was parsed once: how many parameters it has is in the text.
-            let params = mysql_parser::parse(text.as_bytes(), &s.parser()).map(|p| p.params).map_err(from_parser)?;
+            let params = mysql_parser::parse(text.as_bytes(), &s.parser()).map(|p| (p.params, tall(p.height, || drop(p.statement))).0).map_err(from_parser)?;
             s.prepared.insert(id, Statement { name, text, params });
         }
         s.next_statement = asleep.next_statement;
+        (s.transaction.begun, s.transaction.read_only, s.lost) = (asleep.begun, asleep.read_only, asleep.lost);
+        s.transaction.next = (asleep.next.0.map(|n| level(&n)), asleep.next.1);
         (s.last_insert_id, s.found_rows, s.row_count) = (asleep.last_insert_id, asleep.found_rows, asleep.row_count);
         Ok(s)
     }
@@ -119,6 +127,7 @@ impl Session {
         let mut at = 0;
         loop {
             let parsed = mysql_parser::parse(&sql[at..], &self.parser()).map_err(from_parser).inspect_err(|e| self.note(e))?;
+            let height = parsed.height;
             if parsed.params > 0 {
                 return Err(Error::new(1064, "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '?' at line 1"));
             }
@@ -131,8 +140,10 @@ impl Session {
             if at > 0 || parsed.next.is_some() {
                 self.me.statement(&text);
             }
-            self.run(&parsed.statement, &text, &[], parsed.next.is_some(), sink).await?;
-            match parsed.next {
+            let next = parsed.next;
+            let run = async { let parsed = parsed; self.run(&parsed.statement, &text, &[], next.is_some(), sink).await };
+            owning(height, run).await?;
+            match next {
                 Some(next) => at += next,
                 None => return Ok(()),
             }
@@ -188,7 +199,7 @@ impl Session {
         let parsed = mysql_parser::parse(&text, &self.parser()).map_err(from_parser)?;
         let params: Vec<(Value, Type)> = params.into_iter().map(|p| (p.value, p.ty)).collect();
         // It can't PREPARE or EXECUTE itself again: the parser takes neither as a statement's text here.
-        self.run(&parsed.statement, &text, &params, false, sink).await
+        owning(parsed.height, async { let parsed = parsed; self.run(&parsed.statement, &text, &params, false, sink).await }).await
     }
 
     /// `COM_STMT_CLOSE`: no answer, and no error for an id that isn't there.
@@ -275,7 +286,8 @@ impl Session {
 
     /// Let the database go, if nothing holds it ([`Session::awake`]): the small value that
     /// [`Engine::wake`] makes a session of again. The session back otherwise.
-    pub fn sleep(self) -> Result<Asleep, Box<(Awake, Session)>> {
+    pub fn sleep(mut self) -> Result<Asleep, Box<(Awake, Session)>> {
+        self.forget_ended();
         if let Some(why) = self.awake() {
             return Err(Box::new((why, self)));
         }
@@ -286,6 +298,10 @@ impl Session {
             user_variables: self.user_vars.iter().map(|(n, (v, ty))| (n.clone(), StoredVariable::of(v, ty))).collect(),
             prepared: self.prepared.iter().map(|(id, s)| (*id, s.name.clone(), s.text.clone())).collect(),
             next_statement: self.next_statement,
+            begun: self.transaction.begun,
+            read_only: self.transaction.read_only,
+            next: (self.transaction.next.0.map(|i| level_name(i).to_string()), self.transaction.next.1),
+            lost: self.lost,
             counts: self.counts.clone(),
             last_insert_id: self.last_insert_id,
             found_rows: self.found_rows,
@@ -296,11 +312,32 @@ impl Session {
     /// Why it can't sleep now.
     pub fn awake(&self) -> Option<Awake> {
         match () {
-            _ if self.in_transaction() => Some(Awake::Transaction),
+            // (BEGIN alone holds nothing: that it was said goes to sleep with the session.)
+            _ if self.transaction.tx.is_some() || !self.transaction.names.is_empty() => Some(Awake::Transaction),
             _ if !self.locked.is_empty() => Some(Awake::LockTables),
             _ if !self.temporary.is_empty() => Some(Awake::TemporaryTable),
             _ if !self.user_locks.is_empty() => Some(Awake::UserLock),
             _ => None,
+        }
+    }
+
+    /// A transaction the store ended lets go of what else it held: definitions that others wait for, and
+    /// the database itself. A session in one of `autocommit = 0` that only read goes on without a word,
+    /// as it would after hours in the server: clients leave those open all day.
+    fn forget_ended(&mut self) {
+        if self.transaction.tx.as_ref().is_some_and(|t| t.is_ended()) {
+            let told = self.transaction.begun || self.transaction.holds;
+            self.roll_back();
+            self.lost |= told;
+        }
+    }
+
+    /// The error of a lost transaction, once: for whatever comes next but ROLLBACK.
+    pub(crate) fn check_lost(&mut self, s: &ast::StatementKind) -> Result<()> {
+        self.forget_ended();
+        match std::mem::take(&mut self.lost) {
+            true if !matches!(s, ast::StatementKind::Rollback(_)) => Err(from_store(kv_store::Error::Ended("it was idle for too long"))),
+            _ => Ok(()),
         }
     }
 
@@ -336,8 +373,11 @@ impl Session {
 
     /// A statement's settings, its clock and its warnings.
     pub(crate) fn env(&self) -> Env {
-        let mut env = Env { now_utc: now_micros(), cancelled: Some(self.killer.flag()), ..Env::default() };
-        self.vars.apply(&mut env);
+        let mut env = self.vars.env();
+        if env.now_utc == 0 {
+            env.now_utc = now_micros();
+        }
+        env.cancelled = Some(self.killer.flag());
         let i = &mut env.info;
         i.connection_id = self.login.connection_id as u64;
         i.user = format!("{}@{}", self.login.user, self.login.host);
@@ -378,12 +418,7 @@ impl Session {
         if self.transaction.tx.is_some() {
             return Ok(());
         }
-        let level = match self.vars.text("transaction_isolation")?.as_deref() {
-            Some("READ-UNCOMMITTED") => Isolation::ReadUncommitted,
-            Some("READ-COMMITTED") => Isolation::ReadCommitted,
-            Some("SERIALIZABLE") => Isolation::Serializable,
-            _ => Isolation::RepeatableRead,
-        };
+        let level = level(&self.vars.text("transaction_isolation")?.unwrap_or_default());
         let (isolation, read_only) = std::mem::take(&mut self.transaction.next);
         let options = TxOptions {
             isolation: isolation.unwrap_or(level),
@@ -424,6 +459,20 @@ impl Session {
 
     pub(crate) fn done(&self, more: bool) -> Done {
         Done { warnings: self.warnings.count.min(u16::MAX as u64) as u16, status: Status { more_results: more, ..self.status() }, ..Done::default() }
+    }
+}
+
+/// An isolation level by the name `transaction_isolation` has for it.
+fn level(name: &str) -> Isolation {
+    [Isolation::ReadUncommitted, Isolation::ReadCommitted, Isolation::Serializable].into_iter().find(|i| level_name(*i) == name).unwrap_or(Isolation::RepeatableRead)
+}
+
+fn level_name(i: Isolation) -> &'static str {
+    match i {
+        Isolation::ReadUncommitted => "READ-UNCOMMITTED",
+        Isolation::ReadCommitted => "READ-COMMITTED",
+        Isolation::RepeatableRead => "REPEATABLE-READ",
+        Isolation::Serializable => "SERIALIZABLE",
     }
 }
 

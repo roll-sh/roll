@@ -15,7 +15,7 @@ use crate::exec::work::Charge;
 use crate::exec::{Block, Cx};
 use crate::plan::Expr;
 use crate::rows::Rows;
-use crate::walk::Deep;
+use crate::walk::{Deep, nested};
 use bytes::Bytes;
 use kv_store::{ScanOptions, Span};
 use mysql_parser::ast::MatchMode;
@@ -339,11 +339,12 @@ struct Postings {
     rows: HashMap<Box<[u8]>, (usize, Vec<u64>)>,
 }
 
-type Ranks = HashMap<Box<[u8]>, f32>;
+/// What makes a row's rank, in the order the server adds it up: the last digit of a sum depends on it.
+type Ranks = HashMap<Box<[u8]>, Vec<f32>>;
 
 /// Run a search: once for a statement.
 pub fn find<'s>(s: &'s Search, cx: &'s mut Cx<'_>, block: &'s mut Block, row: &'s [Value]) -> Deep<'s, Result<Found>> {
-    Deep(Box::pin(async move {
+    nested(async move {
         let against = block.value(cx, &s.against, row).await?;
         let rows = Rows::new(s.table.clone())?;
         let ngram = s.table.indexes[s.index].ngram;
@@ -378,12 +379,13 @@ pub fn find<'s>(s: &'s Search, cx: &'s mut Cx<'_>, block: &'s mut Block, row: &'
             ranks = ranked(&term, &rows, s.index, total, cx, &mut charge).await?;
         }
         let order = ordered(&ranks);
+        let ranks = ranks.into_iter().map(|(k, r)| (k, r.iter().sum())).collect();
         Ok(Found { ranks, order, _charge: charge })
-    }))
+    })
 }
 
 fn ordered(ranks: &Ranks) -> Vec<Box<[u8]>> {
-    let mut all: Vec<(&Box<[u8]>, f32)> = ranks.iter().map(|(k, r)| (k, *r)).collect();
+    let mut all: Vec<(&Box<[u8]>, f32)> = ranks.iter().map(|(k, r)| (k, r.iter().sum())).collect();
     all.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     all.into_iter().map(|(k, _)| k.clone()).collect()
 }
@@ -525,7 +527,7 @@ impl Ranker {
                 for key in having_all(words, &self.known) {
                     if self.is_there(&key, words, *within) {
                         let mut seen = HashSet::new();
-                        let rank = indexed.iter().filter(|w| seen.insert(&w.1)).map(|w| self.rank(&w.1, false, &key)).sum::<f32>();
+                        let rank = indexed.iter().filter(|w| seen.insert(&w.1)).map(|w| self.rank(&w.1, false, &key)).collect();
                         out.insert(key, rank);
                     }
                 }
@@ -537,7 +539,7 @@ impl Ranker {
 
     fn word(&self, word: &str, prefix: bool) -> Ranks {
         let Some(p) = self.known.get(&(word.to_string(), prefix)) else { return Ranks::new() };
-        p.rows.keys().map(|k| (k.clone(), self.rank(word, prefix, k))).collect()
+        p.rows.keys().map(|k| (k.clone(), vec![self.rank(word, prefix, k)])).collect()
     }
 
     fn rank(&self, word: &str, prefix: bool, key: &[u8]) -> f32 {
@@ -556,19 +558,19 @@ impl Ranker {
                 let mut out = Ranks::new();
                 for (sign, found) in of(|s| matches!(s, Sign::None | Sign::More | Sign::Less)) {
                     for (k, r) in found {
-                        *out.entry(k).or_insert(0.0) += r + weight(sign);
+                        add(out.entry(k).or_default(), &r, sign);
                     }
                 }
                 out
             }
             Some((_, mut out)) => {
                 for (_, found) in must {
-                    out.retain(|k, r| found.get(k).map(|more| *r += more).is_some());
+                    out.retain(|k, r| found.get(k).map(|more| add(r, more, Sign::Must)).is_some());
                 }
                 for (sign, found) in of(|s| matches!(s, Sign::None | Sign::More | Sign::Less)) {
                     for (k, r) in &mut out {
                         if let Some(more) = found.get(k) {
-                            *r += more + weight(sign);
+                            add(r, more, sign);
                         }
                     }
                 }
@@ -624,12 +626,13 @@ impl Ranker {
     }
 }
 
-fn weight(s: Sign) -> f32 {
-    match s {
-        Sign::More => 1.0,
-        Sign::Less => -1.0,
-        _ => 0.0,
+fn add(to: &mut Vec<f32>, more: &[f32], sign: Sign) {
+    match sign {
+        Sign::More => to.push(1.0),
+        Sign::Less => to.push(-1.0),
+        _ => {}
     }
+    to.extend(more);
 }
 
 #[cfg(test)]

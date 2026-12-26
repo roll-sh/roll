@@ -320,7 +320,7 @@ pub fn unnest(f: &mut From, subqueries: &[crate::plan::Subquery]) {
         let one = crate::typing::column(0, to.ty.clone(), to.nullable);
         // Its values, each once.
         let node = distinct(project(derived(s.query.clone()), vec![one]), 1);
-        let q = Query { plain: None, root: Node { rows, ..node }, width: 1, columns: vec![to.clone()], subqueries: Arc::from([]) };
+        let q = Query::new(Node { rows, ..node }, 1, vec![to.clone()], Arc::from([]));
         f.items.push(Item::Derived { slots: slot..slot + 1, query: Arc::new(q), lateral: false });
         let right = crate::typing::column(slot, to.ty.clone(), to.nullable);
         let on = Expr { kind: ExprKind::Compare(Compare::Eq, Box::new(a.clone()), Box::new(right), by.clone()), ..c.clone() };
@@ -902,9 +902,9 @@ impl Ask<'_> {
         Some(out)
     }
 
-    /// [`Rows::covers`]
+    /// [`crate::rows::covers`]
     fn covers(&self, index: usize) -> bool {
-        Rows::new(self.table.clone()).is_ok_and(|r| r.covers(index, self.columns))
+        crate::rows::covers(self.table, index, self.columns)
     }
 }
 

@@ -236,11 +236,11 @@ pub struct View {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Relation {
-    Table(Table),
+    Table(Arc<Table>),
     View(View),
     /// A table made for one statement, with its rows: information_schema's.
     #[serde(skip)]
-    Made(Table, Arc<Vec<mysql_types::Row>>),
+    Made(Arc<Table>, Arc<Vec<mysql_types::Row>>),
 }
 
 const KINDS: [(Kind, &str); 25] = [

@@ -329,6 +329,15 @@ pub struct Asleep {
     /// By id: the text, and the name `PREPARE` gave.
     pub(crate) prepared: Vec<(u32, Option<String>, String)>,
     pub(crate) next_statement: u32,
+    /// BEGIN was said, and nothing since; and what SET TRANSACTION said of the next one.
+    #[serde(default)]
+    pub(crate) begun: bool,
+    #[serde(default)]
+    pub(crate) read_only: bool,
+    #[serde(default)]
+    pub(crate) next: (Option<String>, Option<bool>),
+    #[serde(default)]
+    pub(crate) lost: bool,
     #[serde(default)]
     pub(crate) counts: crate::status::Counts,
     pub(crate) last_insert_id: u64,

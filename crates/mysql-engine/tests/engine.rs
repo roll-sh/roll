@@ -508,7 +508,7 @@ fn ordinary_statements_need_little_stack() {
                     let inner = if queries { open.to_string() } else { open.trim_start_matches("SELECT ").to_string() };
                     let q = format!("{}{}{middle}{}", if queries { "" } else { "SELECT " }, inner.repeat(n), close.repeat(n));
                     let is = c.run(&q).await;
-                    assert!(is == "1" || ["1436 ", "1064 "].iter().any(|e| is.starts_with(e)) || open.contains(" + ") && is == n.to_string(), "{n} {open}: {}", &is[..is.len().min(200)]);
+                    assert!(is == "1" || ["1436 ", "1473 ", "1064 "].iter().any(|e| is.starts_with(e)) || open.contains(" + ") && is == n.to_string(), "{n} {open}: {}", &is[..is.len().min(200)]);
                 }
             }
             (twice, list, left)
@@ -533,4 +533,37 @@ async fn rows_are_locked_by_the_index_that_finds_them() {
         assert!(b.run("UPDATE t SET n = 9 WHERE k = 20").await.starts_with("1205 "), "{locks}");
         a.run("ROLLBACK").await;
     }
+}
+
+/// A client that leaves its transaction open and goes away for the day.
+#[tokio::test]
+async fn a_forgotten_transaction_lets_its_database_and_others_go() {
+    let forgets = kv_store::StoreOptions { tx_idle: std::time::Duration::from_millis(200), ..Default::default() };
+    let s = Server::on(WorkOptions::default(), forgets).await;
+    let (mut a, mut b) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    let nap = async |mut c: support::Client| {
+        for _ in 0..100 {
+            match c.0.sleep() {
+                Ok(asleep) => return support::Client(s.engine.wake(asleep, Access::Full).await.unwrap()),
+                Err(back) => c.0 = back.1,
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("it never sleeps");
+    };
+    a.run("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1); BEGIN").await;
+    // BEGIN alone holds nothing, and is still there afterwards.
+    a = nap(a).await;
+    assert_eq!(a.run("INSERT INTO t VALUES (2); ROLLBACK; SELECT * FROM t").await, "ok 1\nok 0\n1");
+    // One that wrote: its locks go, and it is told once.
+    a.run("BEGIN; INSERT INTO t VALUES (3)").await;
+    a = nap(a).await;
+    b.run("SET lock_wait_timeout = 1").await;
+    assert_eq!(b.run("ALTER TABLE t ADD n INT").await, "ok 0");
+    assert!(a.run("COMMIT").await.starts_with("1213 "));
+    assert_eq!(a.run("SELECT * FROM t").await, "1|NULL");
+    // One that only read, in a session without autocommit.
+    a.run("SET autocommit = 0; SELECT * FROM t").await;
+    a = nap(a).await;
+    assert_eq!(a.run("SELECT * FROM t").await, "1|NULL");
 }

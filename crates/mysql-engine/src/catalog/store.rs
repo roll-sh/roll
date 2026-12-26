@@ -63,7 +63,7 @@ impl Catalog {
         if let Relation::Table(t) = &mut r {
             let mut stats: Stats = self.read(&keys::stats(t.id)).await?.unwrap_or_default();
             stats.rows = row_estimate(&self.db, t).await?;
-            t.stats = Some(Arc::new(stats));
+            Arc::make_mut(t).stats = Some(Arc::new(stats));
             self.counts.lock().unwrap().insert(t.id, (Instant::now(), 0));
         }
         let r = Arc::new(r);
@@ -85,7 +85,7 @@ impl Catalog {
         if rows.abs_diff(stats.rows) * 5 <= stats.rows {
             return Ok(r);
         }
-        let new = Arc::new(Relation::Table(Table { stats: Some(Arc::new(Stats { rows, ..(**stats).clone() })), ..t.clone() }));
+        let new = Arc::new(Relation::Table(Arc::new(Table { stats: Some(Arc::new(Stats { rows, ..(**stats).clone() })), ..(**t).clone() })));
         self.replace(schema, name, &r, &new);
         Ok(new)
     }
@@ -114,7 +114,7 @@ impl Catalog {
         tx.commit().await.map_err(from_store)?;
         let known = self.relations.lock().unwrap().get(&t.schema).and_then(|s| s.get(&t.name)).cloned();
         if let Some(old) = known.filter(|r| matches!(&**r, Relation::Table(o) if o.id == t.id && o.version == t.version)) {
-            let new = Arc::new(Relation::Table(Table { stats: Some(Arc::new(stats)), ..t.clone() }));
+            let new = Arc::new(Relation::Table(Arc::new(Table { stats: Some(Arc::new(stats)), ..t.clone() })));
             self.replace(&t.schema, &t.name, &old, &new);
         }
         Ok(())
@@ -219,7 +219,7 @@ impl Change<'_> {
         if old.is_none_or(|o| o.id != t.id || new_index(o)) {
             self.moved.push(name_of(&t));
         }
-        self.put(t.schema.clone(), t.name.clone(), Relation::Table(t)).await
+        self.put(t.schema.clone(), t.name.clone(), Relation::Table(Arc::new(t))).await
     }
 
     pub async fn put_view(&mut self, v: View) -> Result<()> {

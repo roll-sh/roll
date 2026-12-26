@@ -58,7 +58,7 @@ impl Binder<'_> {
         let made = self.json_columns(&j.columns, &mut columns, 1)?;
         let table = Arc::new(JsonTable { path: json_path(&j.path)?, columns: made, width: columns.len() });
         let root = Node { op: Op::JsonTable { doc, table }, rows: 2.0, cost: 1.0 };
-        let query = Query { plain: None, root, width: columns.len(), columns, subqueries: b.subqueries.into() };
+        let query = Query::new(root, columns.len(), columns, b.subqueries.into());
         self.derived_item(renamed(query, &[])?, b.reads, j.alias.name.clone(), items)
     }
 

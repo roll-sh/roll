@@ -128,17 +128,7 @@ impl Rows {
         Ok([&self.indexes[0].span.start[..], suffix].concat())
     }
 
-    /// Does the index have all of these columns, their values and not only their sort keys?
-    pub fn covers(&self, index: usize, columns: &[usize]) -> bool {
-        let clustered = &self.indexes[0].parts;
-        let hidden = self.table.clustered().kind == IndexKind::Hidden;
-        columns.iter().all(|c| {
-            self.indexes[index].parts.iter().any(|(at, p)| at == c && p.prefix.is_none())
-                || !hidden && clustered.iter().any(|(at, p)| at == c && codec::key_holds_value(p))
-        })
-    }
-
-    /// Fill `columns` of `row` from an entry that [`Rows::covers`] them.
+    /// Fill `columns` of `row` from an entry that [`covers`] them.
     pub fn decode_entry(&self, index: usize, key: &[u8], value: &Bytes, columns: &[usize], row: &mut [Value]) -> Result<()> {
         let e = &self.indexes[index];
         let (suffix, kept) = split(key, value)?;
@@ -171,6 +161,20 @@ impl Rows {
         }
         Ok(())
     }
+}
+
+/// Does the index have all of these columns (places in a statement's row), their values and not only
+/// their sort keys?
+pub fn covers(table: &Table, index: usize, columns: &[usize]) -> bool {
+    let holds = |p: &IndexPart, at: usize| {
+        let c = &table.columns[at];
+        p.column == c.id && c.ty.to_type().is_ok_and(|ty| codec::key_holds_value(&KeyPart { ty, prefix: p.prefix, desc: p.desc }))
+    };
+    let clustered = table.clustered();
+    columns.iter().all(|c| {
+        table.indexes[index].parts.iter().any(|p| p.column == table.columns[*c].id && p.prefix.is_none())
+            || clustered.kind != IndexKind::Hidden && clustered.parts.iter().any(|p| holds(p, *c))
+    })
 }
 
 impl Entries {
@@ -250,12 +254,12 @@ mod tests {
             let (k, v) = t.entry(index, &row, &key).unwrap();
             assert_eq!(t.key_of_entry(&k, &v).unwrap(), key);
             let columns: &[usize] = if index == 1 { &[0, 1] } else { &[0, 1, 2] };
-            assert!(t.covers(index, columns));
+            assert!(covers(&t.table, index, columns));
             let mut back = vec![Value::Null; 3];
             t.decode_entry(index, &k, &Bytes::from(v), columns, &mut back).unwrap();
             assert_eq!(back, row);
         }
-        assert!(!t.covers(1, &[2]));
+        assert!(!covers(&t.table, 1, &[2]));
     }
 
     #[test]

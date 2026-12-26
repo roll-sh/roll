@@ -7,7 +7,8 @@
 use mysql_parser::Mode;
 use mysql_parser::ast::Scope;
 use mysql_types::{Charset, Collation, Env, Error, Kind, Result, Type, Value, Zone};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{LazyLock, OnceLock};
 
 struct Var {
     name: &'static str,
@@ -281,8 +282,9 @@ static VARS: &[Var] = &[
 ];
 
 fn find(name: &str) -> Result<&'static Var> {
-    let lower = name.to_ascii_lowercase();
-    VARS.iter().find(|v| v.name == lower).ok_or_else(|| Error::new(1193, format!("Unknown system variable '{name}'")))
+    static BY_NAME: LazyLock<HashMap<&'static str, &'static Var>> = LazyLock::new(|| VARS.iter().map(|v| (v.name, v)).collect());
+    let found = BY_NAME.get(name).or_else(|| BY_NAME.get(&*name.to_ascii_lowercase()));
+    found.copied().ok_or_else(|| Error::new(1193, format!("Unknown system variable '{name}'")))
 }
 
 /// Kept among the variables, but none: the collation of `character_set_results`, when SET NAMES or the
@@ -293,12 +295,14 @@ const RESULTS: &str = "\0results";
 #[derive(Clone, Default)]
 pub struct Vars {
     changed: BTreeMap<&'static str, Option<String>>,
+    /// What they mean to a statement, until one of them changes.
+    settled: OnceLock<(Env, Mode)>,
 }
 
 impl Vars {
     /// What went to sleep. Names a later release hasn't got are left out.
     pub fn from_stored(stored: BTreeMap<String, Option<String>>) -> Vars {
-        Vars { changed: stored.into_iter().filter_map(|(n, v)| Some((if n == RESULTS { RESULTS } else { find(&n).ok()?.name }, v))).collect() }
+        Vars { settled: OnceLock::new(), changed: stored.into_iter().filter_map(|(n, v)| Some((if n == RESULTS { RESULTS } else { find(&n).ok()?.name }, v))).collect() }
     }
 
     pub fn to_stored(&self) -> BTreeMap<String, Option<String>> {
@@ -346,6 +350,7 @@ impl Vars {
 
     /// `SET name = value`; `None` is DEFAULT. Says what it is now, for clients that track it.
     pub fn set(&mut self, scope: Option<Scope>, name: &str, value: Option<(&Value, &Type)>, env: &mut Env) -> Result<Option<String>> {
+        self.settled = OnceLock::new();
         let v = find(name)?;
         if v.scope == ReadOnly {
             return Err(Error::new(1238, format!("Variable '{}' is a read only variable", v.name)));
@@ -392,6 +397,7 @@ impl Vars {
 
     /// `SET NAMES`, and what a handshake asks for.
     pub fn set_names(&mut self, c: Collation) {
+        self.settled = OnceLock::new();
         for n in ["character_set_client", "character_set_connection", "character_set_results"] {
             self.changed.insert(n, Some(c.charset().name().into()));
         }
@@ -401,6 +407,7 @@ impl Vars {
 
     /// The current database's collation is the server's to say.
     pub fn set_database(&mut self, c: Collation) {
+        self.settled = OnceLock::new();
         self.changed.insert("character_set_database", Some(c.charset().name().into()));
         self.changed.insert("collation_database", Some(c.name().into()));
     }
@@ -419,11 +426,16 @@ impl Vars {
 
     /// How texts are parsed.
     pub fn parser(&self, ignore_space: bool) -> Mode {
+        let mode = self.settled().1.clone();
+        Mode { ignore_space: ignore_space || mode.ignore_space, ..mode }
+    }
+
+    fn mode(&self) -> Mode {
         Mode {
             ansi_quotes: self.has_mode("ANSI_QUOTES"),
             no_backslash_escapes: self.has_mode("NO_BACKSLASH_ESCAPES"),
             pipes_as_concat: self.has_mode("PIPES_AS_CONCAT"),
-            ignore_space: ignore_space || self.has_mode("IGNORE_SPACE"),
+            ignore_space: self.has_mode("IGNORE_SPACE"),
             high_not_precedence: self.has_mode("HIGH_NOT_PRECEDENCE"),
             real_as_float: self.has_mode("REAL_AS_FLOAT"),
             ..Mode::default()
@@ -447,8 +459,20 @@ impl Vars {
         Some(said.unwrap_or(Collation::default_of(cs)))
     }
 
-    /// The settings evaluation reads.
-    pub fn apply(&self, env: &mut Env) {
+    fn settled(&self) -> &(Env, Mode) {
+        self.settled.get_or_init(|| {
+            let mut env = Env::default();
+            self.apply(&mut env);
+            (env, self.mode())
+        })
+    }
+
+    /// The settings evaluation reads. Its clock is at 0 unless `timestamp` says what time it is.
+    pub fn env(&self) -> Env {
+        self.settled().0.clone()
+    }
+
+    fn apply(&self, env: &mut Env) {
         env.mode = mysql_types::env::SqlMode {
             strict: self.has_mode("STRICT_TRANS_TABLES") || self.has_mode("STRICT_ALL_TABLES"),
             no_zero_date: self.has_mode("NO_ZERO_DATE"),

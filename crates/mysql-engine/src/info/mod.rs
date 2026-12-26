@@ -115,7 +115,7 @@ impl Session {
             }).collect::<Result<Row>>()?;
             rows.push(row);
         }
-        Ok(Relation::Made(t.clone(), Arc::new(rows)))
+        Ok(Relation::Made(Arc::new(t.clone()), Arc::new(rows)))
     }
 
     /// The rows of `mysql`'s and `performance_schema`'s tables. Most are empty: there are no other

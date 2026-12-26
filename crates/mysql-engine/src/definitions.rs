@@ -127,7 +127,7 @@ impl Session {
         }
         self.schema(&n.schema).await?;
         match self.engine.catalog.relation(&n.schema, &n.name).await?.as_deref() {
-            Some(Relation::Table(t)) => Ok(t.clone()),
+            Some(Relation::Table(t)) => Ok((**t).clone()),
             Some(Relation::View(_)) => Err(Error::new(1347, format!("'{}.{}' is not BASE TABLE", n.schema, n.name))),
             Some(Relation::Made(..)) | None => Err(Error::new(1146, format!("Table '{}.{}' doesn't exist", n.schema, n.name))),
         }
@@ -494,7 +494,7 @@ impl Session {
                 return Err(Error::new(1146, format!("Table '{}.{}' doesn't exist", from.schema, from.name)));
             };
             let r = match r {
-                Relation::Table(t) => Relation::Table(Table { schema: to.schema.clone(), name: to.name.clone(), version: t.version + 1, ..t }),
+                Relation::Table(t) => Relation::Table(std::sync::Arc::new(Table { schema: to.schema.clone(), name: to.name.clone(), version: t.version + 1, ..(*t).clone() })),
                 Relation::View(v) if from.schema == to.schema => Relation::View(View { name: to.name.clone(), version: v.version + 1, ..v }),
                 _ => return Err(Error::new(1450, format!("Changing schema from '{}' to '{}' is not allowed.", from.schema, to.schema))),
             };
@@ -502,7 +502,7 @@ impl Session {
         }
         for r in there.values_mut().flatten() {
             if let Relation::Table(t) = r {
-                moved(t, &moves);
+                moved(std::sync::Arc::make_mut(t), &moves);
             }
         }
         let mut c = self.engine.catalog.change()?;
@@ -515,11 +515,10 @@ impl Session {
         for (n, r) in there {
             match r {
                 None | Some(Relation::Made(..)) => c.forget(&n.schema, &n.name).await?,
-                Some(Relation::Table(t)) if moves.iter().any(|(_, to)| *to == n) => c.put_table(t, None).await?,
+                Some(Relation::Table(t)) if moves.iter().any(|(_, to)| *to == n) => c.put_table((*t).clone(), None).await?,
                 // A child stays where it is.
-                Some(Relation::Table(mut t)) => {
-                    t.version += 1;
-                    let old = t.clone();
+                Some(Relation::Table(old)) => {
+                    let t = Table { version: old.version + 1, ..(*old).clone() };
                     c.put_table(t, Some(&old)).await?;
                 }
                 Some(Relation::View(v)) => c.put_view(v).await?,

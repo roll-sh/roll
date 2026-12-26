@@ -43,8 +43,9 @@ impl Session {
         t.id = change.new_table_id().await?;
         change.mark_temporary(t.id, true).await?;
         change.commit().await?;
+        let t = Arc::new(t);
         self.temporary.0.insert(name, Arc::new(Relation::Table(t.clone())));
-        Ok(Arc::new(t))
+        Ok(t)
     }
 
     /// The table of a name, if there is one, with its rows.

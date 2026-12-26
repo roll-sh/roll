@@ -279,7 +279,7 @@ impl Binder<'_> {
         self.all_found()?;
         // Only how many there are counts here: each slot is a column.
         let column = Output { name: String::new(), ty: Type::new(mysql_types::Kind::Null), nullable: true, source: None };
-        let query = Query { plain: None, root, width: b.width, columns: vec![column; b.width], subqueries: b.subqueries.into() };
+        let query = Query::new(root, b.width, vec![column; b.width], b.subqueries.into());
         if let Some(t) = tables.iter().find(|t| query.reads_in_subquery(t.table.id)) {
             return Err(reads_target(&t.table).into());
         }
@@ -320,7 +320,7 @@ impl Binder<'_> {
             None => Err(Fail::Missing(vec![n])),
             Some(None) => Err(Error::new(1146, format!("Table '{}.{}' doesn't exist", n.schema, n.name)).into()),
             Some(Some(r)) => match &**r {
-                Relation::Table(t) => Ok(Arc::new(t.clone())),
+                Relation::Table(t) => Ok(t.clone()),
                 Relation::View(_) => Err(Error::unsupported("changing rows through a view").into()),
                 Relation::Made(..) => Err(Error::new(1044, format!("Access denied to database '{}'", n.schema)).into()),
             },

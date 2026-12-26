@@ -1,6 +1,6 @@
 //! One statement: what kind it is, the transaction around it, and its answer.
 
-use crate::walk::{Deep, deep, deeper};
+use crate::walk::{Deep, deep, deeper, owning};
 use crate::api::{Change, Column, ColumnFlags, Done, Sink};
 use crate::bind::change::{Insert, Target};
 use crate::bind::rules::Rules;
@@ -37,7 +37,10 @@ impl Session {
             }
             self.text = (text.to_vec(), s.span.start);
             self.count_statement(&s.kind);
-            let out = deep(self.dispatch(s, text, params, more, sink)).await;
+            let out = match self.check_lost(&s.kind) {
+                Ok(()) => deep(self.dispatch(s, text, params, more, sink)).await,
+                Err(e) => Err(e),
+            };
             if let Err(e) = &out {
                 self.note(e);
                 self.row_count = -1;
@@ -414,6 +417,7 @@ impl Session {
         let results = self.vars.results();
         let columns = columns(&plan, results);
         self.takes_snapshot();
+        self.transaction.holds |= !q.locking.is_empty();
         let tx = self.transaction.tx.as_ref().expect("just opened");
         let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, &self.engine.work);
         cx.locks = Some(&mut self.user_locks);
@@ -428,6 +432,10 @@ impl Session {
     /// What PREPARE answers: how many parameters, and the columns.
     pub(crate) async fn describe(&mut self, text: &[u8]) -> Result<(u32, Vec<Column>)> {
         let parsed = mysql_parser::parse(text, &self.parser()).map_err(crate::error::from_parser)?;
+        owning(parsed.height, self.described(parsed)).await
+    }
+
+    async fn described(&mut self, parsed: mysql_parser::Parsed) -> Result<(u32, Vec<Column>)> {
         if parsed.next.is_some() {
             return Err(Error::new(1064, "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near ';' at line 1"));
         }
@@ -510,6 +518,7 @@ impl Session {
 
         self.open_transaction()?;
         let tx = self.transaction.tx.as_ref().expect("just opened");
+        self.transaction.holds = true;
         let start = tx.statement();
         let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, &self.engine.work);
         cx.locks = Some(&mut self.user_locks);
@@ -586,7 +595,7 @@ impl Session {
                     seen.insert(n.clone(), changes);
                     let mode = if changes { Mode::Write } else { Mode::Use };
                     if let Some(Relation::Table(other)) = self.load(&n, mode).await?.as_deref() {
-                        next.push((Arc::new(other.clone()), changes));
+                        next.push((other.clone(), changes));
                     }
                 }
             }
@@ -607,6 +616,8 @@ impl Session {
         match out {
             Ok(_) if alone => return self.commit().await,
             Err(e) if alone || matches!(e.code, 1213 | 1053) => self.roll_back(),
+            // Nothing was read or written yet: what it looked at is nobody's again.
+            _ if self.transaction.tx.is_none() => self.transaction.names.clear(),
             _ => {}
         }
         Ok(())

@@ -160,7 +160,12 @@ pub struct Query {
     /// The columns it answers, from slot 0 on. The row may have more after them (sort keys).
     pub columns: Vec<Output>,
     pub subqueries: Arc<[Subquery]>,
+    /// How many steps lie in one another in it, those of the queries inside it too.
+    pub depth: usize,
 }
+
+/// More is refused: common tables that each name the one before nest without a high tree.
+pub const DEEPEST: usize = 600;
 
 #[derive(Clone, Debug)]
 pub struct Subquery {
@@ -393,6 +398,16 @@ pub enum Edge {
 }
 
 impl Query {
+    pub fn new(root: Node, width: usize, columns: Vec<Output>, subqueries: Arc<[Subquery]>) -> Query {
+        let mut q = Query { plain: None, root, width, columns, subqueries, depth: 0 };
+        q.measure();
+        q
+    }
+
+    pub fn measure(&mut self) {
+        self.depth = 1 + self.subqueries.iter().map(|s| s.query.depth).max().unwrap_or(0).max(self.root.depth());
+    }
+
     /// A subquery of it reads this table as it goes: one read into a table of its own first doesn't count.
     pub fn reads_in_subquery(&self, table: u32) -> bool {
         self.subqueries.iter().any(|s| s.query.reads(table))
@@ -404,6 +419,18 @@ impl Query {
 }
 
 impl Node {
+    fn depth(&self) -> usize {
+        1 + match &self.op {
+            Op::Scan(_) | Op::One | Op::Nothing | Op::Rows { .. } | Op::JsonTable { .. } | Op::Working { .. } => 0,
+            Op::Derived { query, .. } => query.depth,
+            Op::Recursive { base, step, .. } => base.depth.max(step.depth),
+            Op::Filter { input, .. } | Op::Project { input, .. } | Op::Aggregate { input, .. } | Op::Window { input, .. }
+            | Op::Distinct { input, .. } | Op::Sort { input, .. } | Op::Limit { input, .. } => input.depth(),
+            Op::NestedLoop { left, right, .. } | Op::HashJoin { left, right, .. } => left.depth().max(right.depth()),
+            Op::Set { first, rest } => rest.iter().map(|(_, _, q)| q.depth).max().unwrap_or(0).max(first.depth),
+        }
+    }
+
     fn reads(&self, table: u32) -> bool {
         match &self.op {
             Op::Scan(s) => s.table.id == table,
@@ -484,6 +511,10 @@ impl Expr {
     /// This expression and everything under it. Its height is the parser's to bound.
     pub fn any(&self, f: &mut impl FnMut(&Expr) -> bool) -> bool {
         f(self) || self.children().into_iter().any(|c| c.any(f))
+    }
+
+    pub fn height(&self) -> usize {
+        1 + self.children().into_iter().map(Expr::height).max().unwrap_or(0)
     }
 
     /// The slots of the block's own row it reads.
