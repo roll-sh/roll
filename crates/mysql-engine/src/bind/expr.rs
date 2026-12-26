@@ -50,6 +50,7 @@ impl Binder<'_> {
                 let mut ty = self.settings.user_vars.get(&name).map_or(Type::varchar(65_532, Collation::BINARY), |(_, t)| t.clone());
                 match ty.kind {
                     Kind::BigInt => ty.length = 21,
+                    Kind::Decimal => ty = Type::decimal(65, 30),
                     Kind::LongText => ty.length = 50_331_645,
                     _ => {}
                 }
@@ -121,7 +122,7 @@ impl Binder<'_> {
             }
             A::InList { expr, list, not } => {
                 let found = if let A::Row(_) = expr.kind {
-                    let pairs = list.iter().map(|r| self.compare(Compare::Eq, expr, r)).collect::<Bound<Vec<_>>>()?;
+                    let pairs = list.iter().map(|r| self.compare_in(Compare::Eq, expr, r, true)).collect::<Bound<Vec<_>>>()?;
                     if pairs.len() == 1 { pairs.into_iter().next().unwrap() } else { logic(ExprKind::Or, pairs) }
                 } else {
                     let (a, list) = (self.expr(expr)?, self.exprs(list)?);
@@ -283,6 +284,7 @@ impl Binder<'_> {
         let mut asked = Vec::with_capacity(columns.len());
         for c in columns {
             let (t, n) = find(b, c, clause)?.ok_or_else(|| unknown_column(c, clause))?;
+            self.may_read(&b.tables[t], n)?;
             let source = b.tables[t].columns[n].source.as_ref().filter(|_| at.is_none_or(|a| a == t)).ok_or_else(none)?;
             at = Some(t);
             asked.push(source.table.columns[source.column].id);
@@ -419,6 +421,10 @@ impl Binder<'_> {
 
     /// `a op b`, where both may be rows.
     fn compare(&mut self, op: Compare, a: &ast::Expr, b: &ast::Expr) -> Bound<Expr> {
+        self.compare_in(op, a, b, false)
+    }
+
+    fn compare_in(&mut self, op: Compare, a: &ast::Expr, b: &ast::Expr, listed: bool) -> Bound<Expr> {
         use ast::ExprKind as A;
         match (&a.kind, &b.kind) {
             (A::Row(l), A::Row(r)) => {
@@ -426,7 +432,7 @@ impl Binder<'_> {
                     return Err(Error::new(1241, format!("Operand should contain {} column(s)", l.len())).into());
                 }
                 let pairs = l.iter().zip(r).map(|(x, y)| Ok((self.expr(x)?, self.expr(y)?))).collect::<Bound<Vec<_>>>()?;
-                Ok(self.types.compare_rows(op, pairs)?)
+                Ok(self.types.compare_rows(op, pairs, listed)?)
             }
             // A row beside a subquery of one row: `= ANY` says the same but for two rows (1242).
             (A::Row(l), _) | (_, A::Row(l)) if !matches!((&a.kind, &b.kind), (A::Subquery(_), _) | (_, A::Subquery(_))) => {
@@ -495,6 +501,11 @@ impl Binder<'_> {
 
     /// A stored function.
     fn stored(&mut self, name: &ast::ObjectName, args: Vec<Expr>, written: &[ast::Expr]) -> Bound<Expr> {
+        if let Some((code, what)) = &self.refuses {
+            let quoted = crate::show::quoted;
+            let schema = name.schema.as_ref().map_or(String::new(), |s| format!("{}.", quoted(&s.name)));
+            return Err(Error::new(*code, format!("{what}: {schema}{}.", quoted(&name.name.name))).into());
+        }
         let n = self.name(name)?;
         if self.naming != Naming::Free {
             self.settings.reader.rights.routine(true, &n, Privileges::EXECUTE)?;
@@ -503,7 +514,7 @@ impl Binder<'_> {
         let routine = match self.settings.functions.get(&key) {
             Some(Some(r)) => r.clone(),
             Some(None) => return Err(Error::new(1305, format!("FUNCTION {}.{} does not exist", n.schema, n.name)).into()),
-            None => return Err(Fail::Missing(vec![key])),
+            None => return Err(Fail::Missing(vec![Called { name: key, shared: false }])),
         };
         if routine.params.len() != args.len() {
             return Err(wrong_arguments(&routine, args.len()).into());

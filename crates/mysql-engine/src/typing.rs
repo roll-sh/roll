@@ -89,7 +89,10 @@ fn arg(e: &Expr) -> Arg {
 impl Typing<'_> {
     /// A function or an operator. One of constants alone is a constant, unless it fails: then it
     /// fails (or not) when a row gets there.
-    pub fn call(self, name: &str, args: Vec<Expr>) -> Result<Expr> {
+    pub fn call(self, name: &str, mut args: Vec<Expr>) -> Result<Expr> {
+        if let ("nullif" | "strcmp", [a, b]) = (name, &mut args[..]) {
+            self.years(a, b);
+        }
         let bound = func::resolve(name, args.iter().map(arg).collect(), self.env)?;
         let constants = args.iter().map(|a| match &a.kind {
             ExprKind::Const(v) => Some(v.clone()),
@@ -99,10 +102,10 @@ impl Typing<'_> {
         if let (Some(values), Volatility::Immutable) = (constants, bound.volatility()) {
             let mut env = self.env.clone();
             env.warnings.clear();
-            if let Ok(v) = bound.eval(&values, &mut env) {
-                if env.warnings.count == 0 {
-                    return Ok(Expr { nullable: nullable || v.is_null(), kind: ExprKind::Const(v), ty, strength });
-                }
+            if let Ok(v) = bound.eval(&values, &mut env)
+                && env.warnings.count == 0
+            {
+                return Ok(Expr { nullable: nullable || v.is_null(), kind: ExprKind::Const(v), ty, strength });
             }
         }
         Ok(Expr { kind: ExprKind::Call { function: Function(Arc::new(bound)), args }, ty, nullable, strength })
@@ -166,9 +169,23 @@ impl Typing<'_> {
         Ok(truth(ExprKind::Compare(op, Box::new(a), Box::new(b), by), nullable))
     }
 
+    /// A constant beside a column of years is a year, `1` as 2001, if it can be.
+    fn year(self, e: &mut Expr, beside: &Expr) {
+        if let (ExprKind::Const(v), ExprKind::Slot(_) | ExprKind::Outer(..), Kind::Year) = (&e.kind, &beside.kind, beside.ty.kind)
+            && let Some(y) = cast::year_beside(v, &e.ty, self.env) {
+                *e = constant(Value::UInt(y), Type::new(Kind::Year));
+            }
+    }
+
+    fn years(self, a: &mut Expr, b: &mut Expr) {
+        self.year(b, a);
+        self.year(a, b);
+    }
+
     /// `date = '2024-01-01'` and `int = '5'`: a text beside a column of dates or integers compares as
     /// what it says, when it says that and nothing else.
-    fn fit(self, e: Expr, beside: &Expr) -> Expr {
+    fn fit(self, mut e: Expr, beside: &Expr) -> Expr {
+        self.year(&mut e, beside);
         let (ExprKind::Const(Value::Bytes(text)), ExprKind::Slot(_)) = (&e.kind, &beside.kind) else { return e };
         if !e.ty.is_string() || !e.ty.charset().is_ascii_based() || !text.is_ascii() {
             return e;
@@ -180,14 +197,18 @@ impl Typing<'_> {
             let ty = if day && ty.kind == Kind::Date { Type::new(Kind::Date) } else { Type::temporal(Kind::DateTime, p.fsp) };
             return constant(Value::DateTime(p.value), ty);
         }
-        if ty.is_integer() && ty.kind != Kind::Year && ty.kind != Kind::Bit {
+        if ty.is_integer() && !matches!(ty.kind, Kind::Year | Kind::Bit) {
             let n = std::str::from_utf8(text).ok().filter(|t| t.len() <= 15).and_then(|t| t.parse::<i64>().ok());
             return n.map_or(e, |n| constant(Value::Int(n), Type::int(Kind::BigInt, false)));
         }
         e
     }
 
-    pub fn compare_rows(self, op: Compare, pairs: Vec<(Expr, Expr)>) -> Result<Expr> {
+    /// `(a, b) op (c, d)`; `listed` when it is one row of an IN's list.
+    pub fn compare_rows(self, op: Compare, mut pairs: Vec<(Expr, Expr)>, listed: bool) -> Result<Expr> {
+        if !listed {
+            pairs.iter_mut().for_each(|(a, b)| self.years(a, b));
+        }
         let nullable = op != Compare::NullSafeEq && pairs.iter().any(|(a, b)| a.nullable || b.nullable);
         let pairs = pairs.into_iter()
             .map(|(a, b)| self.by(&a, &b, op.sql()).map(|by| (a, b, by)))
@@ -195,7 +216,16 @@ impl Typing<'_> {
         Ok(truth(ExprKind::CompareRows(op, pairs), nullable))
     }
 
-    pub fn in_list(self, a: Expr, list: Vec<Expr>) -> Result<Expr> {
+    pub fn in_list(self, a: Expr, mut list: Vec<Expr>) -> Result<Expr> {
+        // Years are found in a list of one, or of constants that are all exact, or all neither exact nor integers.
+        let known = |e: &&Expr| !matches!(e.kind, ExprKind::Const(Value::Null));
+        let all = |f: fn(&Expr) -> bool| list.iter().filter(known).all(f);
+        if list.len() == 1
+            || all(|e| matches!(e.kind, ExprKind::Const(Value::Decimal(_))))
+            || all(|e| matches!(e.kind, ExprKind::Const(_)) && !e.ty.is_integer() && e.ty.kind != Kind::Decimal)
+        {
+            list.iter_mut().for_each(|e| self.year(e, &a));
+        }
         let nullable = a.nullable || list.iter().any(|e| e.nullable);
         self.common(&std::iter::once(&a).chain(&list).collect::<Vec<_>>(), " IN ")?;
         let list: Vec<_> = list.into_iter().map(|b| {
@@ -230,7 +260,8 @@ impl Typing<'_> {
     }
 
     /// `(left…) op ANY or ALL (query)`, whose columns are `right`.
-    pub fn quantified(self, op: Compare, all: bool, left: Vec<Expr>, right: &[Expr], query: usize) -> Result<Expr> {
+    pub fn quantified(self, op: Compare, all: bool, mut left: Vec<Expr>, right: &[Expr], query: usize) -> Result<Expr> {
+        left.iter_mut().zip(right).for_each(|(a, b)| self.year(a, b));
         // An empty answer decides without a value; one that isn't can meet a NULL.
         let nullable = left.iter().chain(right).any(|e| e.nullable);
         let left = left.into_iter().zip(right).map(|(a, b)| self.by(&a, b, op.sql()).map(|by| (a, by))).collect::<Result<_>>()?;
@@ -239,7 +270,7 @@ impl Typing<'_> {
 
     pub fn case(self, operand: Option<Expr>, whens: Vec<(Expr, Expr)>, otherwise: Option<Expr>) -> Result<Expr> {
         let results = || whens.iter().map(|(_, r)| r).chain(&otherwise);
-        let ty = self.unify(results(), "case")?;
+        let ty = self.unify(results(), "case")?.computed();
         let nullable = otherwise.is_none() || results().any(|r| r.nullable);
         let strength = results().map(|r| r.strength).min().unwrap_or(Coercibility::Ignorable);
         let otherwise = otherwise.map(Box::new);
@@ -283,6 +314,14 @@ impl Typing<'_> {
         let strength = Arg::of(ty.clone()).coercibility;
         // A text that is no date casts to NULL.
         let nullable = e.nullable || ty.is_temporal() || ty.kind == Kind::Json;
+        // (A time becomes a date today, and a timestamp in the session's zone: not once for all.)
+        if let ExprKind::Const(v) = &e.kind && !matches!(e.ty.kind, Kind::Time | Kind::Timestamp) {
+            let mut env = self.env.clone();
+            env.warnings.clear();
+            if let Ok(v) = cast::cast(v, &e.ty, &ty, &mut env) && env.warnings.count == 0 {
+                return Ok(Expr { nullable, kind: ExprKind::Const(v), ty, strength });
+            }
+        }
         Ok(Expr { kind: ExprKind::Cast(Box::new(e)), ty, nullable, strength })
     }
 

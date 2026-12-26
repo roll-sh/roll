@@ -145,7 +145,7 @@ impl Scope<'_> {
             ExprKind::Case { whens, otherwise } => {
                 for (when, then) in whens {
                     if self.truth(when, row)? == Some(true) {
-                        return self.eval_as(then, &e.ty, row);
+                        return self.chosen(then, &e.ty, row);
                     }
                 }
                 return self.or_null(otherwise, &e.ty, row);
@@ -155,7 +155,7 @@ impl Scope<'_> {
                 for (when, by, then) in whens {
                     let y = self.eval(when, row)?;
                     if self.compare(Compare::Eq, &x, &y, by)? == Some(true) {
-                        return self.eval_as(then, &e.ty, row);
+                        return self.chosen(then, &e.ty, row);
                     }
                 }
                 return self.or_null(otherwise, &e.ty, row);
@@ -310,8 +310,19 @@ impl Scope<'_> {
         Ok(mysql_types::cast::cast(&v, &e.ty, ty, self.env)?)
     }
 
+    /// What CASE chose, as its type. A number keeps the digits it has beyond those it shows: a quotient's.
+    fn chosen(&mut self, e: &Expr, ty: &Type, row: &[Value]) -> Out {
+        if ty.kind != mysql_types::Kind::Decimal {
+            return self.eval_as(e, ty, row);
+        }
+        Ok(match self.eval(e, row)? {
+            Value::Null => Value::Null,
+            v => Value::Decimal(mysql_types::cast::to_decimal(&v, &e.ty, self.env)?),
+        })
+    }
+
     fn or_null(&mut self, e: &Option<Box<Expr>>, ty: &Type, row: &[Value]) -> Out {
-        e.as_ref().map_or(Ok(Value::Null), |e| self.eval_as(e, ty, row))
+        e.as_ref().map_or(Ok(Value::Null), |e| self.chosen(e, ty, row))
     }
 
     fn compare(&mut self, op: Compare, a: &Value, b: &Value, by: &By) -> Out<Option<bool>> {

@@ -25,7 +25,7 @@ impl Session {
         match s {
             Show::Databases(f) => {
                 let mut names: Vec<String> = self.engine.catalog.schemas().await?.into_iter().map(|s| s.name).filter(|n| self.rights.sees_schema(n)).collect();
-                names.push("information_schema".into());
+                names.extend(crate::info::LISTED.map(Into::into));
                 names.sort();
                 let title = match f {
                     Some(ShowFilter::Like(p)) => format!("Database ({})", String::from_utf8_lossy(p)),
@@ -35,11 +35,7 @@ impl Session {
                 self.filtered(&[text_column(&title, 64)], rows, f.as_ref(), more, sink).await
             }
             Show::Tables { full, schema, filter, .. } => {
-                let own = schema.as_ref().map(|s| &s.name).or(self.database.as_ref()).filter(|s| crate::info::is_system(s)).cloned();
-                let schema = match own.clone() {
-                    Some(s) => s,
-                    None => self.schema_of(schema.as_ref()).await?,
-                };
+                let schema = self.schema_of(schema.as_ref()).await?;
                 let mut title = format!("Tables_in_{schema}");
                 if let Some(ShowFilter::Like(p)) = filter {
                     let _ = write!(title, " ({})", String::from_utf8_lossy(p));
@@ -48,18 +44,13 @@ impl Session {
                 if *full {
                     columns.push(text_column("Table_type", 11));
                 }
-                let kind = if schema.eq_ignore_ascii_case("information_schema") { "SYSTEM VIEW" } else { "BASE TABLE" };
-                let mut names: Vec<&str> = own.iter().flat_map(|s| crate::info::tables_of(s)).collect();
-                names.sort_unstable();
-                let own = names.into_iter().map(|t| if *full { vec![text(t), text(kind)] } else { vec![text(t)] });
-                let seen = |r: &&Relation| self.rights.sees_table(&Name { schema: schema.clone(), name: r.name().into() });
-                let rows = own.chain(self.engine.catalog.relations(&schema).await?.iter().filter(seen).map(|r| {
-                    let mut row = vec![text(r.name())];
-                    if *full {
-                        row.push(text(if matches!(r, Relation::Table(_)) { "BASE TABLE" } else { "VIEW" }));
-                    }
-                    row
-                })).collect();
+                let mut found: Vec<(String, &str)> = crate::info::tables_of(&schema);
+                if !crate::info::is_system(&schema) {
+                    let its = self.engine.catalog.relations(&schema).await?;
+                    found.extend(its.iter().map(|r| (r.name().to_string(), if matches!(r, Relation::Table(_)) { "BASE TABLE" } else { "VIEW" })));
+                }
+                found.retain(|(name, _)| self.rights.sees_table(&Name { schema: schema.clone(), name: name.clone() }));
+                let rows = found.iter().map(|(name, kind)| if *full { vec![text(name), text(kind)] } else { vec![text(name)] }).collect();
                 self.filtered(&columns, rows, filter.as_ref(), more, sink).await
             }
             Show::Columns { full, table, filter, .. } => {
@@ -247,7 +238,9 @@ impl Session {
     async fn table_seen(&mut self, name: &ast::ObjectName) -> Result<Table> {
         let mut t = self.table_named(name).await?;
         let n = self.full_name(name)?;
-        t.columns.retain(|c| !self.rights.column_shown(&n, &c.name).is_empty());
+        if !self.rights.is_own(&n) {
+            t.columns.retain(|c| !self.rights.column_shown(&n, &c.name).is_empty());
+        }
         Ok(t)
     }
 
@@ -293,7 +286,7 @@ impl Session {
         let name = Name { schema: String::new(), name: "show".into() };
         let mut table = Table::NONE;
         (table.name, table.next_column, table.columns) = (name.name.clone(), made.len() as u32, made);
-        let relations = [(name, Some(Arc::new(Relation::Made(Arc::new(table), Arc::new(rows)))))].into();
+        let relations = [(crate::bind::Called { name, shared: false }, Some(Arc::new(Relation::Made(Arc::new(table), Arc::new(rows)))))].into();
         let from = ast::NamedTable { name: ast::ObjectName { schema: Some(ident("")), name: ident("show") }, partitions: vec![], alias: None, index_hints: vec![] };
         let select = ast::Select {
             hints: vec![], options: Default::default(), items: vec![ast::SelectItem::Wildcard { schema: None, table: None, span }],
@@ -306,11 +299,13 @@ impl Session {
 
     async fn schema_of(&self, name: Option<&ast::Ident>) -> Result<String> {
         let name = match (name, &self.database) {
-            (Some(n), _) => n.name.clone(),
+            (Some(n), _) => crate::access::named::canonical(&n.name).into(),
             (None, Some(d)) => d.clone(),
             (None, None) => return Err(Error::new(1046, "No database selected")),
         };
-        self.engine.catalog.schema(&name).await?.ok_or_else(|| unknown_database(&name))?;
+        if !crate::info::is_system(&name) {
+            self.engine.catalog.schema(&name).await?.ok_or_else(|| unknown_database(&name))?;
+        }
         Ok(name)
     }
 

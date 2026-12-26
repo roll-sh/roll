@@ -208,7 +208,7 @@ impl Binder<'_> {
             // A table whose rows decide which of its rows there are isn't changed through the view.
             let mut read = Read::default();
             s.filter.iter().for_each(|f| walk::expr(&mut f.clone(), &mut read));
-            let of = |n: &ast::ObjectName, t: &catalog::Table| n.name.name == t.name && n.schema.as_ref().is_none_or(|s| s.name == t.schema);
+            let of = |n: &ast::ObjectName, t: &catalog::Table| n.name.name == t.name && n.schema.as_ref().is_none_or(|s| canonical(&s.name) == t.schema);
             let its = |t: &Table| t.columns.first().and_then(|c| c.source.as_ref()).is_some_and(|s| read.0.iter().any(|n| of(n, &s.table)));
             updatable &= !made.tables.iter().any(its);
         }

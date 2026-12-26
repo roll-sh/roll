@@ -446,7 +446,7 @@ impl Binder<'_> {
                 out.extend(star.iter().map(|&(t, c)| b.tables[t].item(c)));
                 return Ok(());
             };
-            let its = |x: &&Table| !x.hidden && x.alias == t.name && schema.as_ref().is_none_or(|s| x.schema.as_ref() == Some(&s.name));
+            let its = |x: &&Table| !x.hidden && x.alias == t.name && schema.as_ref().is_none_or(|s| x.schema.as_deref() == Some(canonical(&s.name)));
             let Some(found) = b.tables.iter().find(its) else {
                 let full = schema.as_ref().map_or(String::new(), |s| format!("{}.", s.name));
                 return Err(Error::new(1051, format!("Unknown table '{full}{}'", t.name)).into());
@@ -730,12 +730,13 @@ impl Binder<'_> {
         let name = self.name(&n.name)?;
         self.may_name(&name)?;
         self.may_use(&name, &alias, false)?;
-        let relation = match self.relations.get(&name) {
+        let called = self.called(&name);
+        let relation = match self.relations.get(&called) {
             Some(Some(r)) => r.clone(),
             Some(None) => return Err(Error::new(1146, format!("Table '{}.{}' doesn't exist", name.schema, name.name)).into()),
             None => {
-                if !self.missing.contains(&name) {
-                    self.missing.push(name);
+                if !self.missing.contains(&called) {
+                    self.missing.push(called);
                 }
                 return Ok((Tree::Item(usize::MAX), vec![]));
             }

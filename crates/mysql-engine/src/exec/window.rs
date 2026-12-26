@@ -2,7 +2,7 @@
 
 use super::sort::{Sorter, compare};
 use super::spill::{Kept, List, Reader};
-use super::{Block, Cx, one_key};
+use super::{Block, Cx, one_key, stored};
 use crate::plan::{Edge, Expr, Order, Window, WindowFunction, WindowKind};
 use crate::typing;
 use mysql_types::agg::{State, Window as Ranking};
@@ -98,7 +98,12 @@ impl WindowFunction {
 async fn give(mut rows: Vec<Asked>, w: &Window, out: &mut List, cx: &mut Cx<'_>) -> Result<()> {
     for (n, f) in w.functions.iter().enumerate() {
         let values = partition(&rows, &w.order, n, f, cx).await?;
-        for (a, v) in rows.iter_mut().zip(values) {
+        let ty = match &f.kind {
+            WindowKind::Aggregate(a) => &a.func.as_ref().expect("a function").0.ty,
+            WindowKind::Ranking(_, _, ty) => ty,
+        };
+        for (a, mut v) in rows.iter_mut().zip(values) {
+            stored(&mut v, ty);
             a.row[f.slot] = v;
         }
     }

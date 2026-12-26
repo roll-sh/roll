@@ -88,7 +88,7 @@ impl Session {
     }
 
     /// ALTER TABLE of one. Its rows are copied whatever changes, as on MySQL; a new name is only that.
-    pub(crate) async fn alter_temporary(&mut self, name: Name, old: Table, a: &ast::AlterTable) -> Result<u64> {
+    pub(crate) async fn alter_temporary(&mut self, name: Name, to: Option<Name>, old: Table, a: &ast::AlterTable) -> Result<u64> {
         use ast::{AlterAction as A, AlterAlgorithm};
         if let Some(what) = match a.algorithm {
             Some(AlterAlgorithm::Instant) => Some("INSTANT"),
@@ -110,8 +110,8 @@ impl Session {
         env.writing = true;
         let copying = ast::AlterTable { algorithm: Some(AlterAlgorithm::Copy), ..a.clone() };
         let mut cx = crate::ddl::Context { env: &mut env, collation: Collation::by_id(schema.collation).unwrap_or(Collation::DEFAULT), now_ms: crate::session::now_micros() / 1000 };
-        let mut x = crate::alter::alter(&old, &copying, Some(&name.schema), &mut cx)?;
-        let to = x.rename.take().unwrap_or_else(|| name.clone());
+        let mut x = crate::alter::alter(&old, &copying, &name.schema, &mut cx)?;
+        let to = to.unwrap_or_else(|| name.clone());
         if to != name && self.temporary.get(&to).is_some() {
             return Err(Error::new(1050, format!("Table '{}' already exists", to.name)));
         }

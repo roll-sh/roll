@@ -580,6 +580,67 @@ async fn a_forgotten_transaction_lets_its_database_and_others_go() {
     assert_eq!(a.run("SELECT * FROM t").await, "1|NULL");
 }
 
+/// As the server answers them: `1` beside a column of years is 2001, in most places and not in all.
+#[tokio::test]
+async fn a_constant_beside_a_column_of_years_is_a_year() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (y YEAR, i INT, KEY (y)); INSERT INTO t VALUES (0, 0), (1999, 10), (2001, 1), (2002, 2), (2069, 69)").await;
+    for (which, years) in [
+        ("y = 1", "2001"),
+        ("2 <= y", "2002,2069"),
+        ("y > '1.4'", "2002,2069"),
+        ("y = 0.5", "2001"),
+        ("y = 1.9e0", "2001"),
+        ("y > 100", "1999,2001,2002,2069"),
+        ("y = 0", "0000"),
+        ("y <= '0'", "0000,1999"),
+        ("y = i", "0000"),
+        ("y = CAST('1' AS CHAR)", "2001"),
+        ("y BETWEEN y AND 1", "0000,1999,2001"),
+        ("y BETWEEN i AND 3", "0000,1999,2001,2002"),
+        ("i BETWEEN 1 AND y", "1999,2001,2002,2069"),
+        ("(y, i) = (1, 1)", "2001"),
+        ("(y, i) IN ((1, 1), (2, 2))", "-"),
+        ("y IN (1)", "2001"),
+        ("y IN (1, 2)", "-"),
+        ("y IN ('1', '2', NULL)", "2001,2002"),
+        ("y IN (1.4, 1.5)", "2001,2002"),
+        ("NULLIF(y, 1) IS NULL", "2001"),
+        ("i = 1 AND 0.5 = ANY (SELECT y FROM t)", "2001"),
+        ("CASE y WHEN 1 THEN 1 END", "-"),
+    ] {
+        let got = c.run(&format!("SELECT COALESCE(GROUP_CONCAT(y ORDER BY y), '-') FROM t WHERE {which}")).await;
+        assert_eq!(got, years, "{which}");
+    }
+    assert_eq!(c.run("PREPARE p FROM 'SELECT y FROM t WHERE y = ?'; SET @a = 1; EXECUTE p USING @a").await.lines().last(), Some("2001"));
+}
+
+/// What is computed with a quotient has the digits it doesn't show; a row that is kept hasn't.
+#[tokio::test]
+async fn a_quotient_keeps_its_digits_until_it_is_stored() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT); INSERT INTO t VALUES (1)").await;
+    for (e, value) in [
+        ("6 * CASE WHEN id = 2 THEN 1 ELSE id / 0.75 END", "8.0000"),
+        ("6 * IFNULL(id / 0.75, 1)", "8.0000"),
+        ("6 * MAX(id / 0.75)", "8.0000"),
+        ("6 * (SELECT id / 0.75)", "8.0000"),
+        ("6 * ROUND(id / 0.75, 9)", "7.9998"),
+        ("6 * MAX(id / 0.75) OVER ()", "7.9998"),
+        ("(SELECT 6 * v FROM (SELECT id / 0.75 v FROM t) d)", "8.0000"),
+        ("(SELECT 6 * v FROM (SELECT DISTINCT id / 0.75 v FROM t) d)", "7.9998"),
+        ("(SELECT 6 * v FROM (SELECT id / 0.75 v FROM t UNION ALL SELECT 1) d LIMIT 1)", "7.9998"),
+    ] {
+        assert_eq!(c.run(&format!("SELECT {e} FROM t")).await, value, "{e}");
+    }
+    // Only a query's own results are: a table's columns that UPDATE reads stay as they are.
+    c.run("CREATE TABLE p (id INT, price DECIMAL(10,2), n INT); INSERT INTO p VALUES (1, 1.50, 0); UPDATE p SET n = 1").await;
+    assert_eq!(c.run("SELECT price, n FROM p").await, "1.50|1");
+}
+
+
 /// The newest rows of a join and the ends of an index are read, and no more than that.
 #[tokio::test]
 async fn a_few_rows_in_order_are_read_without_the_others() {

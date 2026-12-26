@@ -61,6 +61,8 @@ pub struct Session {
     pub(crate) explaining: bool,
     /// The last statement's, for SHOW WARNINGS.
     pub(crate) warnings: Warnings,
+    /// The running statement's names, as its rights were asked about.
+    pub(crate) named: crate::access::named::Named,
     /// The running statement's text, and where it stood in the client's.
     pub(crate) text: (Vec<u8>, u32),
     tally: Arc<Tally>,
@@ -132,7 +134,7 @@ impl Session {
         let kept = || Kept::new(engine.room.clone());
         Session {
             texts: kept(), rest: kept(), user_vars: UserVars::new(engine.room.clone()), rows_before: 0, engine, rights, accounts: Arc::default(), me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(), lost: false,
-            prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, explaining: false, warnings: Warnings::default(), text: Default::default(), tally: Arc::default(),
+            prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, explaining: false, warnings: Warnings::default(), named: Default::default(), text: Default::default(), tally: Arc::default(),
         }
     }
 
@@ -163,6 +165,7 @@ impl Session {
             // Those it makes are the session's afterwards.
             temporary: self.temporary.clone(),
             lost: false,
+            named: Default::default(),
             text: self.text.clone(),
             programs: state,
             prepared: BTreeMap::new(),
@@ -326,10 +329,12 @@ impl Session {
     /// `COM_INIT_DB`, and `USE`.
     pub async fn use_database(&mut self, name: &str) -> Result<()> {
         self.renew_rights().await?;
-        self.rights.into_schema(name)?;
+        let name = crate::access::named::canonical(name);
+        self.rights.may_enter(name)?;
         let held = self.lock_name(Name { schema: name.into(), name: String::new() }, Mode::Use).await?;
-        let collation = match name.to_ascii_lowercase().as_str() {
+        let collation = match name {
             "information_schema" => Collation::by_name("utf8mb3_general_ci")?,
+            own if crate::info::is_system(own) => Collation::DEFAULT,
             _ => {
                 let schema = self.engine.catalog.schema(name).await?.ok_or_else(|| unknown_database(name))?;
                 Collation::by_id(schema.collation).unwrap_or(Collation::DEFAULT)
@@ -540,7 +545,7 @@ impl Session {
 
     /// The connections it may know of.
     pub(crate) fn processes(&self) -> Vec<Process> {
-        self.engine.processes.seen_by(&self.login.user, self.rights.has_one_of("PROCESS"))
+        self.engine.processes.seen_by(&self.login, self.rights.has_one_of("PROCESS"))
     }
 
     /// The account, with the roles it has at a login. 1045 when it is gone since its password was
@@ -599,13 +604,19 @@ impl Session {
     /// Before anything is changed, whoever's rights it is changed with: a request that only reads
     /// writes nothing through a view's function either.
     pub(crate) fn may_write(&self) -> Result<()> {
-        if self.login.access == Access::ReadOnly {
-            return Err(Error::new(1142, format!("command denied to user '{}'@'{}': it may only read", self.login.user, self.login.host)));
-        }
+        self.may_change()?;
         if self.transaction.read_only && self.in_transaction() {
             return Err(Error::new(1792, "Cannot execute statement in a READ ONLY transaction."));
         }
         Ok(())
+    }
+
+    /// The same, of what isn't rows: accounts' settings, which no transaction has.
+    pub(crate) fn may_change(&self) -> Result<()> {
+        match self.login.access == Access::ReadOnly {
+            true => Err(Error::new(1142, format!("command denied to user '{}'@'{}': it may only read", self.login.user, self.login.host))),
+            false => Ok(()),
+        }
     }
 
     // -- the transaction
