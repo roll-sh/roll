@@ -4,13 +4,25 @@
 //! index's, a statistics object's, a materialized view's), and whoever runs the command, autovacuum's superuser
 //! included, didn't. So each such operation is, as a whole and per table, in an `AsOwner`: the current user is the
 //! owner, in a security-restricted operation, with search_path `pg_catalog, pg_temp`
-//! (SetUserIdAndSecContext(relowner, SECURITY_RESTRICTED_OPERATION), NewGUCNestLevel, RestrictSearchPath). What
-//! computes the owner's expressions asks for one, so that a command can't forget it.
+//! (SetUserIdAndSecContext(relowner, SECURITY_RESTRICTED_OPERATION), NewGUCNestLevel, RestrictSearchPath).
+//!
+//! It covers what the owner's expressions are BOUND to as well as what they compute: an SQL function's body is bound
+//! with the expression that calls it, and a name in it found by the caller's search_path is the caller's function,
+//! run as the owner. So commands work in a context made inside the operation (`Ddl::as_owner`, `Operation`), and
+//! refuse an index expression that wasn't bound there (`check_bound_as_owner`).
+//!
+//! What a mere reader needs computed (a size, a search structure) isn't an operation of the owner's at all:
+//! `exec::derive`.
 
+use super::state::SessionState;
+use crate::catalog::{Catalog, Table};
 use crate::error::{Error, Result, code};
+use crate::exec::ExecCtx;
+use crate::sql::binder::Binder;
 use crate::sql::expr::Expr;
 use crate::sql::plan::BoundIndex;
-use super::state::SessionState;
+use crate::types::Value;
+use std::sync::Arc;
 
 /// The operation, until it is dropped: then the user, the settings and the restrictions are the caller's again.
 #[must_use]
@@ -21,13 +33,6 @@ pub struct AsOwner<'a> {
 }
 
 impl<'a> AsOwner<'a> {
-    /// For what computes the values of `indexes` of `owner`'s table on its own account (None: they are columns,
-    /// nobody's functions).
-    pub fn for_indexes<'i>(sess: &'a SessionState, owner: u32, indexes: impl IntoIterator<Item = &'i BoundIndex>) -> Option<AsOwner<'a>> {
-        let own = |ix: &BoundIndex| ix.predicate.is_some() || ix.keys.iter().any(|k| !matches!(k, Expr::Col(..)));
-        indexes.into_iter().any(own).then(|| AsOwner::new(sess, owner))
-    }
-
     pub fn new(sess: &'a SessionState, owner: u32) -> AsOwner<'a> {
         sess.definer.borrow_mut().push(owner);
         crate::scoped::checkpoint("session::definer");
@@ -47,6 +52,61 @@ impl Drop for AsOwner<'_> {
             d.pop();
         }
     }
+}
+
+/// The owner's index values in a command that does something else as its caller (a table's rewrite: the new rows are
+/// the caller's to compute): each is bound and computed in the operation, entered for it.
+pub struct Operation<'a> {
+    owner: u32,
+    caller: &'a ExecCtx<'a>,
+    /// Made inside the operation.
+    ctx: ExecCtx<'a>,
+}
+
+impl<'a> Operation<'a> {
+    pub fn new(caller: &'a ExecCtx<'a>, owner: u32) -> Operation<'a> {
+        let _owner = AsOwner::new(caller.sess, owner);
+        Operation { owner, caller, ctx: caller.refreshed() }
+    }
+
+    /// The indexes of `t` as `cat` has them.
+    pub fn bound_indexes(&self, t: &Arc<Table>, cat: Arc<Catalog>) -> Result<Vec<BoundIndex>> {
+        let _owner = AsOwner::new(self.ctx.sess, self.owner);
+        let mut b = Binder::new(&self.ctx, Vec::new());
+        b.cat = cat;
+        b.bound_indexes(t)
+    }
+
+    /// `ix`'s values of `row` (None: it leaves the row out).
+    pub fn index_values(&self, ix: &BoundIndex, row: &[Value]) -> Result<Option<Vec<Value>>> {
+        if columns_only(ix) {
+            return crate::exec::dml::index_values(ix, row, &self.ctx);
+        }
+        let _owner = AsOwner::new(self.ctx.sess, self.owner);
+        check_bound_as_owner(ix, &self.ctx)?;
+        let r = crate::exec::dml::index_values(ix, row, &self.ctx);
+        self.ctx.take_input_notices();
+        self.caller.notices.borrow_mut().append(&mut self.ctx.notices.borrow_mut());
+        r
+    }
+}
+
+/// Nothing of the owner's to compute.
+pub fn columns_only(ix: &BoundIndex) -> bool {
+    ix.predicate.is_none() && ix.keys.iter().all(|k| matches!(k, Expr::Col(..)))
+}
+
+/// Whether what `ctx` binds has its names looked up as an operation of an owner's has them.
+pub fn binds_as_owner(ctx: &ExecCtx) -> bool {
+    ctx.sess.security_restricted() && ctx.sess.settings.borrow().is_restricted() && !ctx.path_stale()
+}
+
+/// A command computes the owner's expressions as the owner, from what was bound as the owner, or not at all.
+pub fn check_bound_as_owner(ix: &BoundIndex, ctx: &ExecCtx) -> Result<()> {
+    if columns_only(ix) || (ix.as_owner && ctx.sess.security_restricted()) {
+        return Ok(());
+    }
+    Err(crate::error::internal(format!("index {} is computed outside its owner's operation", ix.index.oid)))
 }
 
 /// DefineRelation's: a security-restricted operation makes no temporary relation. It would stay in front of the

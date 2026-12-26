@@ -75,7 +75,7 @@ const NAMESPACE_CLASS: u32 = 2615;
 const TYPE_CLASS: u32 = 1247;
 const PROC_CLASS: u32 = 1255;
 const FDW_CLASS: u32 = 2328;
-const ROLE_CLASS: u32 = 1260;
+pub(crate) const ROLE_CLASS: u32 = 1260;
 /// pg_auth_members (role memberships, shared).
 pub(super) const AUTH_MEMBERS_CLASS: u32 = 1261;
 
@@ -233,6 +233,11 @@ impl<'c, 'a> LatestReads<'c, 'a> {
         };
         LatestReads((reads && ctx.txn.borrow_mut().begin_latest_reads()).then_some(ctx))
     }
+
+    /// Until it drops, what is committed now is read.
+    fn now(ctx: &'c ExecCtx<'a>) -> Self {
+        LatestReads(ctx.txn.borrow_mut().begin_latest_reads().then_some(ctx))
+    }
 }
 
 impl Drop for LatestReads<'_, '_> {
@@ -317,6 +322,20 @@ impl Drop for SessionLocks {
             self.db.locks.release(&k, self.owner, m);
         }
     }
+}
+
+/// shdepLockAndCheckObject: role `oid`, which an object of the transaction is to refer to, is locked
+/// against DROP ROLE, and still there. (Not one that initdb made.)
+pub(crate) fn lock_role(ctx: &ExecCtx, oid: u32) -> Result<()> {
+    if oid < crate::catalog::FIRST_USER_OID {
+        return Ok(());
+    }
+    let key = crate::txn::locks::object_key(0, ROLE_CLASS, oid, 0);
+    ctx.sess.cluster.lock_shared(&mut ctx.txn.borrow_mut(), &key, crate::txn::locks::LockMode::AccessShare)?;
+    if ctx.txn.borrow().with_catalog(|c| c.roles.contains_key(&oid)) {
+        return Ok(());
+    }
+    Err(Error::new(code::UNDEFINED_OBJECT, format!("role {oid} was concurrently dropped")))
 }
 
 pub(crate) struct Ddl<'c, 'a> {
@@ -406,6 +425,41 @@ pub(crate) struct Ddl<'c, 'a> {
     pub vacuumed: Option<(u32, crate::exec::sizing::VacuumReport, Option<crate::exec::sizing::VacuumReport>)>,
     /// The rows the last ANALYZE's sample takes at most (acquire_sample_rows' targrows).
     pub targrows: usize,
+}
+
+/// The command `$from` is, with the context `$ctx`.
+macro_rules! moved {
+    ($from:expr, $ctx:expr, $sql:expr) => {
+        Ddl {
+            ctx: $ctx,
+            sql: $sql,
+            lock_nowait: std::mem::take(&mut $from.lock_nowait),
+            cat: std::mem::take(&mut $from.cat),
+            synced: $from.synced.clone(),
+            params: std::mem::take(&mut $from.params),
+            param_domains: std::mem::take(&mut $from.param_domains),
+            typed_cascade: std::mem::take(&mut $from.typed_cascade),
+            altering_attributes: std::mem::take(&mut $from.altering_attributes),
+            seq_oids: std::mem::take(&mut $from.seq_oids),
+            only: std::mem::take(&mut $from.only),
+            rewrites: std::mem::take(&mut $from.rewrites),
+            rewrite_why: std::mem::take(&mut $from.rewrite_why),
+            laid_out: std::mem::take(&mut $from.laid_out),
+            laid_out_rows: std::mem::take(&mut $from.laid_out_rows),
+            type_rebuilds: std::mem::take(&mut $from.type_rebuilds),
+            type_built: std::mem::take(&mut $from.type_built),
+            stat_rebuilds: std::mem::take(&mut $from.stat_rebuilds),
+            creating_foreign: std::mem::take(&mut $from.creating_foreign),
+            defer_generated: std::mem::take(&mut $from.defer_generated),
+            defer_defaults: std::mem::take(&mut $from.defer_defaults),
+            merge_notices: std::mem::take(&mut $from.merge_notices),
+            combined_types: std::mem::take(&mut $from.combined_types),
+            attaching: std::mem::take(&mut $from.attaching),
+            measured_xmin: std::mem::take(&mut $from.measured_xmin),
+            vacuumed: std::mem::take(&mut $from.vacuumed),
+            targrows: std::mem::take(&mut $from.targrows),
+        }
+    };
 }
 
 impl<'c, 'a> Ddl<'c, 'a> {
@@ -767,8 +821,10 @@ impl<'c, 'a> Ddl<'c, 'a> {
     /// Store the edited catalog in the transaction.
     fn save(&mut self) -> Result<()> {
         self.reserve_names()?;
-        self.lock_references()?;
+        // (Before the references are locked: a new object gets rights by default privileges here, and those of
+        // one that is gone go.)
         self.prepare_save()?;
+        self.lock_references()?;
         self.cat.dodge_array_type_names_since(&self.synced);
         self.check_new_type_usage()?;
         self.store(TxnState::set_catalog_from)
@@ -792,8 +848,11 @@ impl<'c, 'a> Ddl<'c, 'a> {
     /// Lock database object (`class`, `oid`) in `mode` (LockDatabaseObject; a role's
     /// is a shared object's, LockSharedObject) until the transaction ends.
     pub(super) fn lock_object(&self, class: u32, oid: u32, mode: crate::txn::locks::LockMode) -> Result<()> {
-        let db = if matches!(class, ROLE_CLASS | AUTH_MEMBERS_CLASS | 1262 | 1213 | 6100) { 0 } else { self.ctx.sess.db.oid };
-        let key = crate::txn::locks::object_key(db, class, oid, 0);
+        if matches!(class, ROLE_CLASS | AUTH_MEMBERS_CLASS | 1262 | 1213 | 6100) {
+            let key = crate::txn::locks::object_key(0, class, oid, 0);
+            return self.ctx.sess.cluster.lock_shared(&mut self.ctx.txn.borrow_mut(), &key, mode);
+        }
+        let key = crate::txn::locks::object_key(self.ctx.sess.db.oid, class, oid, 0);
         self.ctx
             .txn
             .borrow_mut()
@@ -929,7 +988,6 @@ impl<'c, 'a> Ddl<'c, 'a> {
                 add(TYPE_CLASS, f.arg_domains.get(i).copied().flatten().unwrap_or_else(|| ty(t)));
             }
             add(TYPE_CLASS, f.ret_domain.unwrap_or_else(|| ty(&f.ret)));
-            add(ROLE_CLASS, f.owner);
             if f.sql_body.is_some() {
                 for (class, o, _) in crate::catalog::depend::sql_body_refs(self.ctx, &before, f) {
                     if class == PROC_CLASS {
@@ -1004,6 +1062,18 @@ impl<'c, 'a> Ddl<'c, 'a> {
             }
             add(FDW_CLASS, sv.fdw);
         }
+        // (A role: whatever refers to one, an owner, an ACL, a policy, a membership. The owner's too who
+        // makes it, whom another session may be dropping.)
+        let roles = self.cat.roles_since(&before);
+        #[cfg(debug_assertions)]
+        if self.cat.tables.len() + self.cat.acls.len() < 300 {
+            let (was, now) = (before.role_references(), self.cat.role_references());
+            let new = now.difference(&was).find(|d| !roles.contains(&d.4));
+            debug_assert!(new.is_none(), "a reference to a role that roles_since leaves out: {new:?}");
+        }
+        for role in roles {
+            add(ROLE_CLASS, role);
+        }
         // (Types made with this command's objects, a table's row type, aren't others'.)
         let mut refs: Vec<(u32, u32)> = refs
             .into_iter()
@@ -1036,34 +1106,41 @@ impl<'c, 'a> Ddl<'c, 'a> {
                 PROC_CLASS => c.functions.contains_key(&oid),
                 FDW_CLASS => c.fdws.contains_key(&oid),
                 crate::catalog::depend::REL => c.relation_place(oid).is_some(),
-                ROLE_CLASS => c.roles.contains_key(&oid),
                 _ => true,
             };
+            if class == ROLE_CLASS {
+                self.check_role(&before, oid)?;
+                continue;
+            }
             // (Dropped by another transaction since this command read it, before or while its lock was
             // waited for. One this command makes isn't in `synced` yet.)
             if !exists(&now) && exists(&self.synced) {
-                return Err(match class {
-                    ROLE_CLASS => Error::new(
-                        code::UNDEFINED_OBJECT,
-                        format!("role {oid} was concurrently dropped"),
+                return Err(Error::new(
+                    code::UNDEFINED_OBJECT,
+                    format!(
+                        "referenced {} was concurrently dropped",
+                        match class {
+                            NAMESPACE_CLASS => "schema",
+                            TYPE_CLASS => "type",
+                            PROC_CLASS => "function",
+                            crate::catalog::depend::REL => "relation",
+                            _ => "foreign-data wrapper",
+                        }
                     ),
-                    _ => Error::new(
-                        code::UNDEFINED_OBJECT,
-                        format!(
-                            "referenced {} was concurrently dropped",
-                            match class {
-                                NAMESPACE_CLASS => "schema",
-                                TYPE_CLASS => "type",
-                                PROC_CLASS => "function",
-                                crate::catalog::depend::REL => "relation",
-                                _ => "foreign-data wrapper",
-                            }
-                        ),
-                    ),
-                });
+                ));
             }
         }
         Ok(())
+    }
+
+    /// shdepLockAndCheckObject's check of role `oid`, locked: there still, or made by this command
+    /// (`before`: the catalog it began with).
+    fn check_role(&self, before: &Catalog, oid: u32) -> Result<()> {
+        let made = self.cat.roles.contains_key(&oid) && !before.roles.contains_key(&oid);
+        if made || self.ctx.txn.borrow().with_catalog(|c| c.roles.contains_key(&oid)) {
+            return Ok(());
+        }
+        Err(Error::new(code::UNDEFINED_OBJECT, format!("role {oid} was concurrently dropped")))
     }
 
     /// USAGE on a type a command stores (aclcheck_error_type): `ty`, or domain `domain`.
@@ -1686,9 +1763,22 @@ impl<'c, 'a> Ddl<'c, 'a> {
         Ok(found.unwrap())
     }
 
-    /// See `session::maintain`.
-    fn as_owner_of(&self, t: &Table) -> AsOwner<'a> {
-        AsOwner::new(self.ctx.sess, t.owner)
+    /// Runs `f`, this command's work on what `owner` owns, as its owner (`session::maintain`): what `f` binds and what
+    /// it runs, both. (`f` has a context made inside the operation. The command's own resolves names by the caller's
+    /// search_path: the body of an owner's SQL function bound there called what the caller has under its names.)
+    fn as_owner<R>(&mut self, owner: u32, f: impl for<'x> FnOnce(&mut Ddl<'x, 'x>) -> R) -> R {
+        let caller = self.ctx;
+        let _owner = AsOwner::new(caller.sess, owner);
+        let ctx = caller.resynced();
+        let mut d = moved!(self, &ctx, self.sql);
+        let r = f(&mut d);
+        *self = moved!(d, caller, self.sql);
+        ctx.take_input_notices();
+        caller.notices.borrow_mut().append(&mut ctx.notices.borrow_mut());
+        if ctx.processed.get() != 0 {
+            caller.processed.set(ctx.processed.get());
+        }
+        r
     }
 
     fn rv_schema(rv: &pb::RangeVar) -> Option<&str> {

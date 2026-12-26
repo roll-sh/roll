@@ -19,9 +19,9 @@
 use super::ExecCtx;
 use super::dml::index_values;
 use super::scan::decode_table_row;
-use crate::session::maintain::AsOwner;
 use crate::catalog::Table;
 use crate::error::Result;
+use crate::sql::expr::Expr;
 use crate::sql::plan::BoundIndex;
 use crate::storage::keys::{encode_index_value, index_prefix, prefix_end};
 use crate::txn::watch::State;
@@ -1069,6 +1069,38 @@ fn unpredicated(bix: &BoundIndex) -> BoundIndex {
     BoundIndex { predicate: None, col_list: std::sync::OnceLock::new(), ..bix.clone() }
 }
 
+/// The index `bix`'s structure places every row by: without its predicate, and only where the keys are the same whoever
+/// computes them (`derive`).
+fn placed_by(t: &Table, bix: &BoundIndex, ctx: &ExecCtx) -> Option<BoundIndex> {
+    match bix.keys.iter().all(|k| matches!(k, Expr::Col(..))) {
+        true => Some(unpredicated(bix)),
+        false => super::derive::keys_of(t, bix, ctx).map(|b| unpredicated(&b)),
+    }
+}
+
+/// Whether index `index` of `table` has a structure now (for tests).
+#[doc(hidden)]
+pub fn has_structure_for_test(db: &crate::txn::Database, table: u32, index: u32) -> bool {
+    let st = db.watch.state(table, crate::txn::watch::slot(index, false));
+    st.is_some_and(|st| {
+        let g = st.lock();
+        !g.is::<TooBig>() && !g.is::<()>()
+    })
+}
+
+/// How long a wait for another session goes on before it looks at the statement's cancel and timeouts.
+pub(super) const WAIT: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Structure `st`, once whoever makes it or adds to it is done: a wait the reader's cancel and timeouts end.
+pub(super) fn held<'a>(st: &'a State, ctx: &ExecCtx) -> Result<parking_lot::MutexGuard<'a, Box<dyn std::any::Any + Send>>> {
+    loop {
+        if let Some(g) = st.try_lock_for(WAIT) {
+            return Ok(g);
+        }
+        ctx.check_now()?;
+    }
+}
+
 /// A committed row as the log has it, with its out-of-line values put back
 /// (`storage::toast`: they are written once under keys of their own, so the logged row's
 /// pointers still name its values). None: one is gone already (the row is then read by
@@ -1090,9 +1122,10 @@ fn row_values(t: &Table, bix: &BoundIndex, bytes: &[u8], ctx: &ExecCtx) -> Optio
 /// Index `bix`'s structure, up to date with every commit (None: it can't have one).
 fn structure<P: Placing>(t: &Table, bix: &BoundIndex, sh: &Shape, ctx: &ExecCtx) -> Result<Option<State>> {
     let db = &ctx.sess.db;
-    let fp = fingerprint(bix);
+    let Some(nopred) = placed_by(t, bix, ctx) else { return Ok(None) };
+    let fp = fingerprint(&nopred);
     if let Some(st) = db.watch.state(t.oid, crate::txn::watch::slot(bix.index.oid, false)) {
-        let mut g = st.lock();
+        let mut g = held(&st, ctx)?;
         if g.downcast_ref::<TooBig>().is_some_and(|b| b.0 == fp) {
             return Ok(None);
         }
@@ -1100,9 +1133,6 @@ fn structure<P: Placing>(t: &Table, bix: &BoundIndex, sh: &Shape, ctx: &ExecCtx)
             && p.fingerprint() == fp
             && let Some(writes) = db.watch.pending(t.oid, crate::txn::watch::slot(bix.index.oid, false), &st)
         {
-            let nopred = unpredicated(bix);
-            // (Others' rows, read for whichever query comes first.)
-            let _owner = AsOwner::for_indexes(ctx.sess, t.owner, [&nopred]);
             for (k, v) in writes {
                 p.written();
                 if let Some(v) = v {
@@ -1116,11 +1146,11 @@ fn structure<P: Placing>(t: &Table, bix: &BoundIndex, sh: &Shape, ctx: &ExecCtx)
             }
         }
     }
-    build::<P>(t, bix, sh, fp, ctx)
+    build::<P>(t, &nopred, sh, fp, ctx)
 }
 
 /// Builds index `bix`'s structure: registered (so every commit after is logged for it),
-/// then the table's rows read as of a time every commit before is visible at.
+/// then the table's rows read as of a time every commit before is visible at. (`bix`: `placed_by`'s.)
 fn build<P: Placing>(t: &Table, bix: &BoundIndex, sh: &Shape, fp: String, ctx: &ExecCtx) -> Result<Option<State>> {
     let db = &ctx.sess.db;
     let st: State = Arc::new(parking_lot::Mutex::new(Box::new(())));
@@ -1135,17 +1165,15 @@ fn build<P: Placing>(t: &Table, bix: &BoundIndex, sh: &Shape, fp: String, ctx: &
     }
     let pin = db.store.pin_visible();
     let mut p = P::make(sh.clone(), fp, pin.ts);
-    let nopred = unpredicated(bix);
     let start = index_prefix(t.oid, 0);
     let end = prefix_end(&start);
     let budget = budget(ctx);
-    let _owner = AsOwner::for_indexes(ctx.sess, t.owner, [&nopred]);
     let read = (|| -> Result<bool> {
         let mut n = 0usize;
         for r in db.store.scan(&start, &end, pin.ts) {
             let (k, v) = r?;
             ctx.check()?;
-            p.add(&k[8..], row_values(t, &nopred, &v, ctx).as_deref());
+            p.add(&k[8..], row_values(t, bix, &v, ctx).as_deref());
             n += 1;
             if P::ROW_CAP && (p.full() || (n.is_multiple_of(65536) && p.heap_bytes() > budget)) {
                 return Ok(false);
@@ -1472,8 +1500,7 @@ fn own_rows(t: &Table, bix: &BoundIndex, sh: &Shape, q: &Query, ctx: &ExecCtx) -
         (Own { pos, ..own }, new)
     };
     let mut own = own;
-    let nopred = unpredicated(bix);
-    let _owner = AsOwner::for_indexes(ctx.sess, t.owner, [&nopred]);
+    let Some(nopred) = placed_by(t, bix, ctx) else { return Ok(None) };
     for (k, now, before) in new {
         for v in [now, before].into_iter().flatten() {
             own.grid.add(&k[8..], row_values(t, &nopred, &v, ctx).as_deref());

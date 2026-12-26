@@ -1,0 +1,139 @@
+> CREATE EXTENSION fuzzystrmatch
+-- CREATE EXTENSION
+
+> SELECT w, metaphone(w, 20), metaphone(w, 4), metaphone(w, 1)
+>   FROM unnest(ARRAY['', ' ', '123', 'a', 'aeon', 'aerial', 'gnome', 'knight', 'pneumatic', 'wrack', 'who', 'when', 'wa', 'wb', 'Xavier', 'xx', ' x',
+>     'lamb', 'amber', 'tomb', 'bobby', 'cia', 'special', 'science', 'scia', 'city', 'chaos', 'chrome', 'school', 'schwa', 'aschwa', 'back', 'accident', 'cc',
+>     'edge', 'edgy', 'dgya', 'badge', 'adder', 'gem', 'egg', 'eggy', 'agn', 'signed', 'agner', 'align', 'gh', 'laugh', 'bough', 'though', 'haught', 'hugh', 'night', 'berghof', 'aghast',
+>     'aha', 'ahead', 'shah', 'asia', 'fusion', 'ship', 'miss', 'nation', 'tia', 'match', 'attic', 'thumb', 'tth', 'queen', 'vivid', 'away', 'yes', 'by', 'exact', 'zebra', 'pizza',
+>     'phone', 'O''Brien', 'mb s', 'a-gn-e', 'naïve', 'gné', 'Ça', 'Я', '日本語', 'Thompson'])
+>        WITH ORDINALITY AS t(w, i) ORDER BY i
+w:text | metaphone:text | metaphone:text | metaphone:text
+ |  |  | 
+  |  |  | 
+123 |  |  | 
+a | A | A | A
+aeon | EN | EN | E
+aerial | ERL | ERL | E
+gnome | NM | NM | N
+knight | NFT | NFT | N
+pneumatic | NMTK | NMTK | N
+wrack | RK | RK | R
+who | H | H | H
+when | HN | HN | H
+wa | W | W | W
+wb | B | B | B
+Xavier | SFR | SFR | S
+xx | S | S | S
+ x | S | S | S
+lamb | LM | LM | L
+amber | AMR | AMR | A
+tomb | TM | TM | T
+bobby | BB | BB | B
+cia | X | X | X
+special | SPXL | SPXL | S
+science | SNS | SNS | S
+scia | SX | SX | S
+city | ST | ST | S
+chaos | XS | XS | X
+chrome | KRM | KRM | K
+school | SKL | SKL | S
+schwa | XW | XW | X
+aschwa | AXW | AXW | A
+back | BK | BK | B
+accident | AKSTNT | AKST | A
+cc | KK | KK | K
+edge | EJ | EJ | E
+edgy | EJ | EJ | E
+dgya | JY | JY | J
+badge | BJ | BJ | B
+adder | ATR | ATR | A
+gem | JM | JM | J
+egg | EK | EK | E
+eggy | EK | EK | E
+agn | AN | AN | A
+signed | SNT | SNT | S
+agner | AKNR | AKNR | A
+align | ALN | ALN | A
+gh | F | F | F
+laugh | LF | LF | L
+bough | B | B | B
+though | 0 | 0 | 0
+haught | HT | HT | H
+hugh | HF | HF | H
+night | NFT | NFT | N
+berghof | BRF | BRF | B
+aghast | AFST | AFST | A
+aha | AH | AH | A
+ahead | AHT | AHT | A
+shah | X | X | X
+asia | AX | AX | A
+fusion | FXN | FXN | F
+ship | XP | XP | X
+miss | MS | MS | M
+nation | NXN | NXN | N
+tia | X | X | X
+match | MTX | MTX | M
+attic | ATK | ATK | A
+thumb | 0M | 0M | 0
+tth | T | T | T
+queen | KN | KN | K
+vivid | FFT | FFT | F
+away | AW | AW | A
+yes | YS | YS | Y
+by | B | B | B
+exact | EKSKT | EKSK | E
+zebra | SBR | SBR | S
+pizza | PS | PS | P
+phone | FN | FN | F
+O'Brien | OBRN | OBRN | O
+mb s | MS | MS | M
+a-gn-e | AN | AN | A
+naïve | NF | NF | N
+gné | N | N | N
+Ça | A | A | A
+Я |  |  | 
+日本語 |  |  | 
+Thompson | 0MPSN | 0MPS | 0
+-- SELECT 86
+
+> SELECT metaphone(NULL, 4), metaphone('a', NULL)
+metaphone:text | metaphone:text
+NULL | NULL
+-- SELECT 1
+
+> SELECT metaphone('', 0), metaphone('', 256)
+metaphone:text | metaphone:text
+ | 
+-- SELECT 1
+
+> SELECT metaphone('abc', 0)
+ERROR 2200F: output cannot be empty string
+
+> SELECT metaphone('123', -1)
+ERROR 2200F: output cannot be empty string
+
+> SELECT metaphone('abc', 256)
+ERROR 22023: output exceeds the maximum length of 255 bytes
+
+> SELECT metaphone(repeat('a', 256), 4)
+ERROR 22023: argument exceeds the maximum length of 255 bytes
+
+> SELECT metaphone(repeat('é', 128), 0)
+ERROR 22023: argument exceeds the maximum length of 255 bytes
+
+> SELECT length(metaphone(repeat('xat', 85), 255))
+length:int4
+254
+-- SELECT 1
+
+> WITH g(s) AS (SELECT unnest(string_to_array('a,e,i,o,u,y,b,c,d,f,g,h,j,k,l,m,n,p,q,r,s,t,v,w,x,z,ae,gn,gned,kn,pn,wr,wh,mb,cia,ch,chr,sch,schw,sce,tch,dg,dge,dgy,gh,agh,bagh,dough,haagh,sh,sio,sia,th,tth,tia,tio,ph,ck,''é, ,-', ','))),
+>      w(s) AS (SELECT a.s || b.s FROM g a, g b UNION ALL SELECT a.s || c.s || b.s FROM g a, g b, (VALUES ('a'), ('ie'), ('s'), ('g'), ('c'), (' ')) c(s))
+> SELECT count(*), md5(string_agg(metaphone(s, 40), ',' ORDER BY s COLLATE "C")), md5(string_agg(metaphone(s, 3), ',' ORDER BY s COLLATE "C")) FROM w
+count:int8 | md5:text | md5:text
+26047 | 6da04069af6b279178f6de85740d66aa | d66438f25350ef4f96e741dc5e9e7ab5
+-- SELECT 1
+
+> DROP EXTENSION fuzzystrmatch
+-- DROP EXTENSION
+

@@ -1283,6 +1283,9 @@ pub struct BoundIndex {
     /// row, without walking the expressions again. (Empty when made: a copy with other keys
     /// or predicate, `search::unpredicated`, starts empty too.)
     pub col_list: std::sync::OnceLock<Vec<usize>>,
+    /// Bound inside an operation of the table's owner (`session::maintain`), the names in its functions looked up as
+    /// there: the owner's commands compute it.
+    pub as_owner: bool,
 }
 
 /// (Without `col_list`: whether the cache is filled yet says nothing of the plan, and plans

@@ -43,7 +43,7 @@ impl Binder<'_, '_> {
         let saved = std::mem::take(&mut self.perms);
         let r = self.bound_indexes_inner(t, false);
         self.perms = saved;
-        r
+        r.map(|v| self.bound_as_owner(v))
     }
 
     /// `bound_indexes`, INVALID ones too (to build them).
@@ -51,7 +51,23 @@ impl Binder<'_, '_> {
         let saved = std::mem::take(&mut self.perms);
         let r = self.bound_indexes_inner(t, true);
         self.perms = saved;
-        r
+        r.map(|v| self.bound_as_owner(v))
+    }
+
+    /// `bound_indexes_all`, of index `oid` alone: another of the table's may not bind.
+    pub(crate) fn bound_index(&mut self, t: &Arc<Table>, oid: u32) -> Result<Option<BoundIndex>> {
+        let mut only = (**t).clone();
+        only.indexes.retain(|i| *i == oid);
+        only.pkey_index = only.pkey_index.filter(|i| *i == oid);
+        Ok(self.bound_indexes_all(&Arc::new(only))?.pop())
+    }
+
+    /// `BoundIndex::as_owner` of the indexes just bound.
+    fn bound_as_owner(&self, mut v: Vec<BoundIndex>) -> Vec<BoundIndex> {
+        if crate::session::maintain::binds_as_owner(self.ctx) {
+            v.iter_mut().for_each(|b| b.as_owner = true);
+        }
+        v
     }
 
     fn bound_indexes_inner(&mut self, t: &Arc<Table>, invalid: bool) -> Result<Vec<BoundIndex>> {
@@ -134,6 +150,7 @@ impl Binder<'_, '_> {
                 predicate,
                 constraint,
                 col_list: std::sync::OnceLock::new(),
+                as_owner: false,
             });
         }
         Ok(out)

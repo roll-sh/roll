@@ -1094,17 +1094,28 @@ fn qualify_text(text: &str, log: &RefLog, cat: &Catalog, search_path: &[String])
         }
     }
     for &(loc, class, oid) in &log.literals {
-        if class == crate::catalog::depend::REL
-            && let Some((schema, name, _)) = rel_names(cat, oid)
+        use crate::catalog::{depend, tsearch::TsKind};
+        let ts = |kind| cat.ts_ident(kind, oid).map(|(ns, name)| (cat.schema_name(ns).to_string(), name));
+        let named = match class {
+            depend::REL => rel_names(cat, oid).map(|(schema, name, _)| (schema, name)),
+            depend::PROC => func_names(cat, oid),
+            depend::TSCONFIG if oid >= crate::catalog::FIRST_USER_OID => ts(TsKind::Config),
+            depend::TSDICT if oid >= crate::catalog::FIRST_USER_OID => ts(TsKind::Dict),
+            _ => None,
+        };
+        if let Some((schema, name)) = named
             && let Some(p) = t.pos(loc)
             && let Some((start, end, value)) = literal_at(text, p)
-            && !value.contains('.')
         {
-            edits.push(Edit {
-                start,
-                end,
-                text: quote_literal(&qualified(&schema, &name)),
-            });
+            // (A regprocedure's argument types stay as they are.)
+            let args = value.find('(').unwrap_or(value.len());
+            if !value[..args].contains('.') {
+                edits.push(Edit {
+                    start,
+                    end,
+                    text: quote_literal(&format!("{}{}", qualified(&schema, &name), &value[args..])),
+                });
+            }
         }
     }
     if edits.is_empty() {
@@ -2132,6 +2143,54 @@ impl Ddl<'_, '_> {
         q(a) == q(b)
     }
 
+    /// Index `ix` of `t` with the names in its expressions and predicate qualified (`qualify_names`), those `old`
+    /// had aside. None: nothing to qualify.
+    fn qualified_index(
+        &self,
+        cat: &Arc<Catalog>,
+        t: &Arc<crate::catalog::Table>,
+        old: Option<&crate::catalog::Index>,
+        ix: &crate::catalog::Index,
+    ) -> Result<Option<crate::catalog::Index>> {
+        let mut nix = ix.clone();
+        let mut changed = false;
+        for (i, c) in ix.columns.iter().enumerate() {
+            if let IndexKey::Expr(e) = &c.key
+                && old
+                    .and_then(|o| o.columns.get(i))
+                    .is_none_or(|x| !matches!(&x.key, IndexKey::Expr(p) if p == e))
+                && let Some(q) = self.qualified_table_expr(cat, t, e, Clause::IndexExpr, None)?
+                && let Some(IndexKey::Expr(cur)) = nix.columns.get_mut(i).map(|c| &mut c.key)
+            {
+                *cur = q;
+                changed = true;
+            }
+        }
+        if let Some(p) = ix.predicate.as_deref()
+            && old.is_none_or(|o| o.predicate.as_deref() != Some(p))
+            && let Some(q) = self.qualified_table_expr(cat, t, p, Clause::Check, None)?
+        {
+            nix.predicate = Some(q);
+            changed = true;
+        }
+        Ok(changed.then_some(nix))
+    }
+
+    /// The names in index `oid`'s expressions qualified now, not at the statement's end: it is about to be computed
+    /// as the table's owner, who looks names up elsewhere (`Ddl::as_owner`).
+    pub(super) fn qualify_index(&mut self, oid: u32) -> Result<()> {
+        let Some(ix) = self.cat.index(oid).cloned() else { return Ok(()) };
+        if ix.predicate.is_none() && !ix.columns.iter().any(|c| matches!(c.key, IndexKey::Expr(_))) {
+            return Ok(());
+        }
+        let Some(t) = self.cat.index_table(ix.table) else { return Ok(()) };
+        let cat = Arc::new(self.cat.clone());
+        if let Some(q) = self.qualified_index(&cat, &t, None, &ix)? {
+            self.cat.put_index(q);
+        }
+        Ok(())
+    }
+
     /// The expressions this statement stored (those `before` doesn't have) with the
     /// relations, functions, types and reg* literals they name without a schema qualified,
     /// so they keep naming the same objects under any search path, as Postgres's stored
@@ -2211,28 +2270,7 @@ impl Ddl<'_, '_> {
             let Some(t) = cat.index_table(ix.table) else {
                 continue;
             };
-            let mut nix = (**ix).clone();
-            let mut changed = false;
-            for (i, c) in ix.columns.iter().enumerate() {
-                if let IndexKey::Expr(e) = &c.key
-                    && old
-                        .and_then(|o| o.columns.get(i))
-                        .is_none_or(|x| !matches!(&x.key, IndexKey::Expr(p) if p == e))
-                    && let Some(q) = self.qualified_table_expr(&cat, &t, e, Clause::IndexExpr, None)?
-                    && let Some(IndexKey::Expr(cur)) = nix.columns.get_mut(i).map(|c| &mut c.key)
-                {
-                    *cur = q;
-                    changed = true;
-                }
-            }
-            if let Some(p) = ix.predicate.as_deref()
-                && old.is_none_or(|o| o.predicate.as_deref() != Some(p))
-                && let Some(q) = self.qualified_table_expr(&cat, &t, p, Clause::Check, None)?
-            {
-                nix.predicate = Some(q);
-                changed = true;
-            }
-            if changed {
+            if let Some(nix) = self.qualified_index(&cat, &t, old.map(|o| &**o), ix)? {
                 indexes.push(nix);
             }
         }

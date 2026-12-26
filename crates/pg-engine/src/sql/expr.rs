@@ -447,6 +447,18 @@ pub struct XmlExpr {
     pub target: DataType,
 }
 
+/// Whether the body of an SQL function that is one simple SELECT is immutable once its own calls are inlined (None:
+/// another body).
+pub fn body_immutable(p: &crate::sql::plan::Plan) -> Option<bool> {
+    use crate::sql::plan::Plan;
+    match p {
+        Plan::One => Some(true),
+        Plan::Project { input, exprs } => Some(body_immutable(input)? && exprs.iter().all(Expr::is_immutable_after_planning)),
+        Plan::Limit { input, .. } | Plan::Context { input, .. } => body_immutable(input),
+        _ => None,
+    }
+}
+
 impl Expr {
     /// The expression a value of the row outside stands for: `Outer(1, k)` of type `ty` under a
     /// join (or in a sub-select) that passes `params`. (Of another type in a checked build, it is
@@ -942,24 +954,13 @@ impl Expr {
     /// contain_mutable_functions_after_planning: as `is_immutable`, but a SQL function call
     /// the planner inlines counts as its body, not its declared volatility.
     pub fn is_immutable_after_planning(&self) -> bool {
-        fn plan_ok(p: &crate::sql::plan::Plan) -> Option<bool> {
-            use crate::sql::plan::Plan;
-            match p {
-                Plan::One => Some(true),
-                Plan::Project { input, exprs } => {
-                    Some(plan_ok(input)? && exprs.iter().all(Expr::is_immutable_after_planning))
-                }
-                Plan::Limit { input, .. } | Plan::Context { input, .. } => plan_ok(input),
-                _ => None,
-            }
-        }
         let mut ok = true;
         self.walk(&mut |e| match e {
             // (Its arguments are walked as the subquery's params.)
             Expr::Subquery(s)
                 if s.func.is_some() && s.call.as_ref().is_some_and(|c| c.inline) =>
             {
-                ok &= plan_ok(&s.plan).unwrap_or(s.func == Some('i'));
+                ok &= body_immutable(&s.plan).unwrap_or(s.func == Some('i'));
             }
             e => ok &= e.is_immutable_self(),
         });

@@ -334,6 +334,12 @@ impl Drop for Opening<'_> {
     }
 }
 
+/// What `Engine::claim_open` found.
+enum Claim<'a> {
+    Open(Arc<Database>),
+    Mine(Opening<'a>),
+}
+
 /// A test's hold on one point of the engine ("open <database>": where a database's open
 /// starts; "shared catalog commit": a commit of the cluster-wide catalogs, `shared_lock`
 /// just taken; "relation lock <name> <mode>": a DDL command about to lock a relation in
@@ -389,6 +395,8 @@ pub struct Engine {
     /// Held while committing catalog changes, so the cluster-wide catalogs change one
     /// transaction at a time and reach every open database in order.
     shared_lock: Mutex<()>,
+    /// Locks on roles and other shared objects, across the databases.
+    shared_objects: Arc<crate::txn::sharedlocks::SharedLocks>,
     /// The newest version of the cluster-wide catalogs whose commit has returned (or is
     /// about to: every open database has it by then, `sync_open`). A database whose copy is
     /// at least this new misses no change a client was told of (`ensure_synced`).
@@ -723,6 +731,7 @@ impl Engine {
                 unlogged_reset: Mutex::new(unlogged_reset),
                 reopenable: Condvar::new(),
                 shared_lock: Mutex::new(()),
+                shared_objects: Default::default(),
                 shared_acked: AtomicU64::new(0),
                 shared_history: Mutex::new(Default::default()),
                 oids,
@@ -916,20 +925,14 @@ impl Engine {
         }
     }
 
-    /// The open database for `entry`, opening (and on first use bootstrapping) it; once its
-    /// store has finished closing, if it is closing. The open itself (its files read, its
-    /// WAL replayed, its prepared transactions recovered) runs outside the lock, the
-    /// database marked as being opened: a connection to it waits for that one open, and a
-    /// connection to any other database doesn't. (PostgreSQL's backends start in their own
-    /// database, never waiting for another's. The lock held through the open made every
-    /// connection to the server wait for one database's recovery.)
-    fn open_db(&self, entry: &DbEntry) -> Result<Arc<Database>> {
+    /// Database `entry`, if it is open; else this thread's turn to open it.
+    fn claim_open(&self, entry: &DbEntry) -> Result<Claim<'_>> {
         {
             let mut open = self.open.lock();
             loop {
                 if let Some(db) = open.dbs.get(&entry.oid) {
                     if !db.store.fenced() {
-                        return Ok(db.clone());
+                        return Ok(Claim::Open(db.clone()));
                     }
                     // A fenced store must be replayed, even with idle closing
                     // disabled. Don't displace a session still winding down.
@@ -962,12 +965,31 @@ impl Engine {
             }
             open.opening.insert(entry.oid, None);
         }
-        let _opening = Opening { engine: self, oid: entry.oid };
+        Ok(Claim::Mine(Opening { engine: self, oid: entry.oid }))
+    }
+
+    /// The open database for `entry`, opening (and on first use bootstrapping) it; once its
+    /// store has finished closing, if it is closing. The open itself (its files read, its
+    /// WAL replayed, its prepared transactions recovered) runs outside the lock, the
+    /// database marked as being opened: a connection to it waits for that one open, and a
+    /// connection to any other database doesn't. (PostgreSQL's backends start in their own
+    /// database, never waiting for another's. The lock held through the open made every
+    /// connection to the server wait for one database's recovery.)
+    fn open_db(&self, entry: &DbEntry) -> Result<Arc<Database>> {
+        let _opening = match self.claim_open(entry)? {
+            Claim::Open(db) => return Ok(db),
+            Claim::Mine(o) => o,
+        };
         let db = self.open_closed(entry)?;
         self.settle_shared(&db)?;
         info!(database = %entry.name, "opened database");
         // (Open from here; `_opening` goes after it, and wakes those waiting.)
-        self.open.lock().dbs.insert(entry.oid, db.clone());
+        self.shared_objects.opened(&db, || {
+            self.open.lock().dbs.insert(entry.oid, db.clone());
+        });
+        if self.twophase.in_database(entry.oid) > 0 {
+            self.twophase.hold_shared(&db, &self.shared_objects);
+        }
         Ok(db)
     }
 
@@ -1069,6 +1091,109 @@ impl Engine {
         }
     }
 
+    /// `Cluster::commit_in` of a transaction whose catalog is `cat`.
+    fn commit_changed(&self, txn: &mut Txn, cat: Arc<Catalog>) -> Result<u64> {
+        // A transaction whose copy of the shared catalogs is current and unchanged commits
+        // without the shared lock: racing DDL commits of databases' own objects
+        // (`pg_restore -j`) took turns under it for the whole commit, WAL write and catalog
+        // merge included. (A shared change committed meanwhile is published onto the
+        // database's current catalog, which this commit's catalog is merged onto.)
+        {
+            let (version, has_shared, dbs) = {
+                let r = self.registry.lock();
+                (r.shared_version, r.shared.is_some(), r.databases.iter().map(|d| d.oid).collect::<BTreeSet<u32>>())
+            };
+            if !has_shared
+                || (cat.shared_stamp.0 == version && SharedCatalog::extract(&cat, &dbs).hash() == cat.shared_stamp.1)
+            {
+                return txn.commit_in();
+            }
+        }
+        let _g = self.shared_lock.lock();
+        hold_at(|| "shared catalog commit".into());
+        let (version, shared, dbs) = {
+            let r = self.registry.lock();
+            (
+                r.shared_version,
+                r.shared.clone(),
+                r.databases.iter().map(|d| d.oid).collect::<BTreeSet<u32>>(),
+            )
+        };
+        let Some(shared) = shared else {
+            return txn.commit_in();
+        };
+        let mut mine = SharedCatalog::extract(&cat, &dbs);
+        let changed = mine.hash() != cat.shared_stamp.1;
+        let stale = cat.shared_stamp.0 != version;
+        if stale {
+            // Another database changed the shared catalogs since this transaction's DDL
+            // started: keep their changes, and merge this one's into them.
+            if changed {
+                let base = self
+                    .shared_history
+                    .lock()
+                    .iter()
+                    .find(|h| h.0 == cat.shared_stamp.0)
+                    .map(|h| h.1.clone())
+                    // (The history starts with the process. A recovered prepared transaction
+                    // brings the catalog its DDL started from.)
+                    .or_else(|| {
+                        let b = txn.catalog_base().filter(|b| b.shared_stamp == cat.shared_stamp)?;
+                        Some(Arc::new(SharedCatalog::extract(&b, &dbs)))
+                    });
+                let merged = match base {
+                    Some(b) => SharedCatalog::merged(&b, &mine, &shared),
+                    None => Err(Error::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update")),
+                };
+                mine = merged.inspect_err(|_| txn.refused())?;
+            } else {
+                let mut c: Catalog = (*cat).clone();
+                shared.apply(&mut c, &dbs, version);
+                txn.replace_catalog(c, true)?;
+                return txn.commit_in();
+            }
+        } else if !changed {
+            return txn.commit_in();
+        }
+        let mut c: Catalog = (*cat).clone();
+        mine.apply(&mut c, &dbs, version + 1);
+        txn.replace_catalog(c, stale)?;
+        let (db, hash) = (txn.db.oid, mine.hash());
+        // The registry says what is coming before the database commits it: killed in between, the
+        // next start asks the database. (A role was lost there, and a table made with it was
+        // left to an owner that isn't one.)
+        let noted = {
+            let mut r = self.registry.lock();
+            Self::may_change(&r).and_then(|()| {
+                r.changing = Some(Changing { db, version: version + 1, hash, tries: 0 });
+                self.save(&r).inspect_err(|_| r.changing = None)
+            })
+        };
+        if let Err(e) = noted {
+            txn.refused();
+            return Err(e);
+        }
+        hold_at(|| "role change its database hasn't committed".into());
+        let ts = txn.commit_in().inspect_err(|e| {
+            if e.uncertain_ts == 0 {
+                self.registry.lock().changing = None;
+            }
+        })?;
+        hold_at(|| "role change before the registry has it".into());
+        {
+            let mut r = self.registry.lock();
+            self.register(&mut r, &shared, mine);
+            // (Not written, the next start finds it as it was noted.)
+            if let Err(e) = self.save(&r) {
+                warn!(error = %e, "saving shared catalogs failed");
+            }
+        }
+        self.sync_open(Some(db));
+        // (Every open database has it: the client is told now.)
+        self.shared_acked.fetch_max(version + 1, Ordering::AcqRel);
+        Ok(ts)
+    }
+
     /// The registry's cluster-wide catalogs, `was`, are now `new`, their next version: the one
     /// `changing` told of.
     fn register(&self, r: &mut Registry, was: &SharedCatalog, new: SharedCatalog) {
@@ -1127,6 +1252,61 @@ impl Engine {
     /// `open_db`'s open of a database nobody has open (`OpenDbs::opening` says this thread
     /// opens it), without the open-databases lock.
     fn open_closed(&self, entry: &DbEntry) -> Result<Arc<Database>> {
+        // CheckMyDatabase: its default collation must open (ICU rules may not).
+        let locale = DbDefault::open(entry.locale()).map_err(Error::fatal)?;
+        let db = self.open_store(entry)?;
+        db.set_locale(Arc::new(locale));
+        db.set_oids(self.oids.clone());
+        db.set_xids(self.xids.clone());
+        db.set_twophase(self.twophase.clone());
+        // (Its counters go on from its last close's; from here `db_stats` reads them from
+        // the database being opened.)
+        {
+            let mut open = self.open.lock();
+            if let Some(kept) = open.kept.remove(&entry.oid) {
+                *db.pgstat.lock() = kept;
+            }
+            open.opening.insert(entry.oid, Some(db.clone()));
+        }
+        {
+            let mut s = db.pgstat.lock();
+            s.fixed = self.stats.clone();
+            s.av = Some(crate::autovacuum::Hook::new(&self.autovacuum, entry.oid));
+        }
+        db.set_repl(self.repl.clone());
+        self.repl.attach(&db);
+        // After a crash, unlogged relations come back empty (before prepared transactions
+        // take their locks again).
+        let mut reset = Vec::new();
+        // Opening serializes retries. Keep the marker until prepared
+        // recovery has also filtered its writes to the reset relations.
+        if self.unlogged_reset.lock().contains(&entry.oid) {
+            reset = db.reset_unlogged()?;
+            if !reset.is_empty() {
+                info!(database = %entry.name, relations = reset.len(), "reset unlogged relations");
+            }
+        }
+        // Its prepared transactions, with their locks, before any session can see it (less
+        // their writes to the relations just reset).
+        if db.recover_prepared(&reset)? == 0 {
+            let mut r = self.registry.lock();
+            if r.prepared_dbs.remove(&entry.oid) {
+                let _ = self.save(&r);
+            }
+        }
+        self.unlogged_reset.lock().remove(&entry.oid);
+        // (The change stream's floors hold back for the prepared ones' ids, running now.)
+        self.repl.opened(&db);
+        // The models its last clean close kept (valid until the next one; dropped now if
+        // there was none).
+        crate::exec::sizing::kept::open(&db, &reset)?;
+        crate::exec::sizing::kept::build_in_background(db.clone());
+        Ok(db)
+    }
+
+    /// The first of it: the database's store and its catalog. Enough to read that, and for a database whose
+    /// default collation doesn't open all there is.
+    fn open_store(&self, entry: &DbEntry) -> Result<Arc<Database>> {
         hold_at(|| format!("open {}", entry.name));
         let store = Store::open(&self.db_dir(entry.oid), self.store_options(entry.oid))?;
         // Commits without session settings use the server's command line
@@ -1177,54 +1357,6 @@ impl Engine {
                 warn!(error = %e, "could not signal sessions after a storage failure");
             }
         }));
-        // CheckMyDatabase: its default collation must open (ICU rules may not).
-        let locale = DbDefault::open(entry.locale()).map_err(Error::fatal)?;
-        db.set_locale(Arc::new(locale));
-        db.set_oids(self.oids.clone());
-        db.set_xids(self.xids.clone());
-        db.set_twophase(self.twophase.clone());
-        // (Its counters go on from its last close's; from here `db_stats` reads them from
-        // the database being opened.)
-        {
-            let mut open = self.open.lock();
-            if let Some(kept) = open.kept.remove(&entry.oid) {
-                *db.pgstat.lock() = kept;
-            }
-            open.opening.insert(entry.oid, Some(db.clone()));
-        }
-        {
-            let mut s = db.pgstat.lock();
-            s.fixed = self.stats.clone();
-            s.av = Some(crate::autovacuum::Hook::new(&self.autovacuum, entry.oid));
-        }
-        db.set_repl(self.repl.clone());
-        self.repl.attach(&db);
-        // After a crash, unlogged relations come back empty (before prepared transactions
-        // take their locks again).
-        let mut reset = Vec::new();
-        // Opening serializes retries. Keep the marker until prepared
-        // recovery has also filtered its writes to the reset relations.
-        if self.unlogged_reset.lock().contains(&entry.oid) {
-            reset = db.reset_unlogged()?;
-            if !reset.is_empty() {
-                info!(database = %entry.name, relations = reset.len(), "reset unlogged relations");
-            }
-        }
-        // Its prepared transactions, with their locks, before any session can see it (less
-        // their writes to the relations just reset).
-        if db.recover_prepared(&reset)? == 0 {
-            let mut r = self.registry.lock();
-            if r.prepared_dbs.remove(&entry.oid) {
-                let _ = self.save(&r);
-            }
-        }
-        self.unlogged_reset.lock().remove(&entry.oid);
-        // (The change stream's floors hold back for the prepared ones' ids, running now.)
-        self.repl.opened(&db);
-        // The models its last clean close kept (valid until the next one; dropped now if
-        // there was none).
-        crate::exec::sizing::kept::open(&db, &reset)?;
-        crate::exec::sizing::kept::build_in_background(db.clone());
         Ok(db)
     }
 
@@ -3122,109 +3254,34 @@ impl Cluster for Engine {
         Some(dir_size(&self.db_dir(e.oid)) as i64)
     }
 
+    fn lock_shared(&self, txn: &mut crate::txn::TxnState, key: &[u8], mode: crate::txn::locks::LockMode) -> Result<()> {
+        self.shared_objects.lock(txn, key, mode)?;
+        if mode > crate::txn::locks::LockMode::RowExclusive {
+            // (A transaction of another database let its lock go as that committed, and what it did to
+            // the cluster-wide catalogs is on its way into this one.)
+            drop(self.shared_lock.lock());
+            txn.accept_catalog()?;
+        }
+        Ok(())
+    }
+
     fn commit_in(&self, txn: &mut Txn) -> Result<u64> {
+        // (Dropped before a build that locks them held it off: what it made would be nobody's.)
+        if let Some(r) = txn.needs_roles.iter().find(|r| !txn.db.with_catalog(|c| c.roles.contains_key(r))) {
+            return Err(Error::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update")
+                .detail(format!("Role {r}, which the prepared transaction refers to, was dropped.")));
+        }
         let Some(cat) = txn.changed_catalog().filter(|_| !txn.publish) else {
             return txn.commit_in();
         };
-        // A transaction whose copy of the shared catalogs is current and unchanged commits
-        // without the shared lock: racing DDL commits of databases' own objects
-        // (`pg_restore -j`) took turns under it for the whole commit, WAL write and catalog
-        // merge included. (A shared change committed meanwhile is published onto the
-        // database's current catalog, which this commit's catalog is merged onto.)
-        {
-            let (version, has_shared, dbs) = {
-                let r = self.registry.lock();
-                (r.shared_version, r.shared.is_some(), r.databases.iter().map(|d| d.oid).collect::<BTreeSet<u32>>())
-            };
-            if !has_shared
-                || (cat.shared_stamp.0 == version && SharedCatalog::extract(&cat, &dbs).hash() == cat.shared_stamp.1)
-            {
-                return txn.commit_in();
-            }
+        // (Its locks in the other databases go once those have what it changed; not if it goes on,
+        // prepared.)
+        let holds = std::mem::take(&mut txn.shared_holds);
+        let r = self.commit_changed(txn, cat);
+        if r.is_err() {
+            txn.shared_holds = holds;
         }
-        let _g = self.shared_lock.lock();
-        hold_at(|| "shared catalog commit".into());
-        let (version, shared, dbs) = {
-            let r = self.registry.lock();
-            (
-                r.shared_version,
-                r.shared.clone(),
-                r.databases.iter().map(|d| d.oid).collect::<BTreeSet<u32>>(),
-            )
-        };
-        let Some(shared) = shared else {
-            return txn.commit_in();
-        };
-        let mut mine = SharedCatalog::extract(&cat, &dbs);
-        let changed = mine.hash() != cat.shared_stamp.1;
-        let stale = cat.shared_stamp.0 != version;
-        if stale {
-            // Another database changed the shared catalogs since this transaction's DDL
-            // started: keep their changes, and merge this one's into them.
-            if changed {
-                let base = self
-                    .shared_history
-                    .lock()
-                    .iter()
-                    .find(|h| h.0 == cat.shared_stamp.0)
-                    .map(|h| h.1.clone())
-                    // (The history starts with the process. A recovered prepared transaction
-                    // brings the catalog its DDL started from.)
-                    .or_else(|| {
-                        let b = txn.catalog_base().filter(|b| b.shared_stamp == cat.shared_stamp)?;
-                        Some(Arc::new(SharedCatalog::extract(&b, &dbs)))
-                    });
-                let merged = match base {
-                    Some(b) => SharedCatalog::merged(&b, &mine, &shared),
-                    None => Err(Error::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update")),
-                };
-                mine = merged.inspect_err(|_| txn.refused())?;
-            } else {
-                let mut c: Catalog = (*cat).clone();
-                shared.apply(&mut c, &dbs, version);
-                txn.replace_catalog(c, true)?;
-                return txn.commit_in();
-            }
-        } else if !changed {
-            return txn.commit_in();
-        }
-        let mut c: Catalog = (*cat).clone();
-        mine.apply(&mut c, &dbs, version + 1);
-        txn.replace_catalog(c, stale)?;
-        let (db, hash) = (txn.db.oid, mine.hash());
-        // The registry says what is coming before the database commits it: killed in between, the
-        // next start asks the database. (A role was lost there, and a table made with it was
-        // left to an owner that isn't one.)
-        let noted = {
-            let mut r = self.registry.lock();
-            Self::may_change(&r).and_then(|()| {
-                r.changing = Some(Changing { db, version: version + 1, hash, tries: 0 });
-                self.save(&r).inspect_err(|_| r.changing = None)
-            })
-        };
-        if let Err(e) = noted {
-            txn.refused();
-            return Err(e);
-        }
-        hold_at(|| "role change its database hasn't committed".into());
-        let ts = txn.commit_in().inspect_err(|e| {
-            if e.uncertain_ts == 0 {
-                self.registry.lock().changing = None;
-            }
-        })?;
-        hold_at(|| "role change before the registry has it".into());
-        {
-            let mut r = self.registry.lock();
-            self.register(&mut r, &shared, mine);
-            // (Not written, the next start finds it as it was noted.)
-            if let Err(e) = self.save(&r) {
-                warn!(error = %e, "saving shared catalogs failed");
-            }
-        }
-        self.sync_open(Some(db));
-        // (Every open database has it: the client is told now.)
-        self.shared_acked.fetch_max(version + 1, Ordering::AcqRel);
-        Ok(ts)
+        r
     }
 
     fn opened_databases(&self) -> Vec<Arc<Database>> {
@@ -3249,15 +3306,36 @@ impl Cluster for Engine {
         db.map(|db| crate::exec::pgstat::db_entry(&db))
     }
 
-    fn other_databases(&self, current: u32) -> Vec<(u32, String, Arc<Database>)> {
+    fn other_databases(&self, current: u32, look: &mut dyn FnMut(u32, &str, Option<&Arc<Database>>)) {
         let entries = self.registry.lock().databases.clone();
-        let mut out = Vec::new();
-        for e in entries.iter().filter(|e| e.oid != current) {
-            match self.open_db(e) {
-                Ok(db) => out.push((e.oid, e.name.clone(), db)),
-                Err(err) => warn!(database = %e.name, error = %err, "opening database failed"),
+        // (Not one that a DROP DATABASE didn't finish.)
+        for mut e in entries.into_iter().filter(|e| e.oid != current && !e.options().is_invalid()) {
+            loop {
+                let err = match self.open_db(&e) {
+                    Ok(db) => break look(e.oid, &e.name, Some(&db)),
+                    Err(err) => err,
+                };
+                // (Nobody can connect to one whose default collation doesn't open, but its catalog can be read.
+                // Open to nobody else, and closed after the look.)
+                match self.claim_open(&e) {
+                    Ok(Claim::Open(db)) => break look(e.oid, &e.name, Some(&db)),
+                    Ok(Claim::Mine(_opening)) => {
+                        if let Ok(db) = self.open_store(&e) {
+                            break look(e.oid, &e.name, Some(&db));
+                        }
+                    }
+                    Err(_) => {}
+                }
+                // (Dropped since the list was read, or being dropped: it has nothing. Renamed: again.)
+                match self.registry.lock().databases.iter().find(|d| d.oid == e.oid && !d.options().is_invalid()) {
+                    Some(now) if now.name != e.name => e = now.clone(),
+                    Some(_) => {
+                        warn!(database = %e.name, error = %err, "opening database failed");
+                        break look(e.oid, &e.name, None);
+                    }
+                    None => break,
+                }
             }
         }
-        out
     }
 }

@@ -92,9 +92,7 @@ impl Ddl<'_, '_> {
             .table
             .as_ref()
             .ok_or_else(|| crate::error::internal("policy without table"))?;
-        let t = self.policy_table(rv)?;
         let cmd = policy_cmd(&s.cmd_name);
-        let roles = self.policy_roles(&s.roles)?;
         if s.with_check.is_some() && matches!(cmd, 'r' | 'd') {
             return Err(Error::new(
                 code::SYNTAX_ERROR,
@@ -107,6 +105,9 @@ impl Ddl<'_, '_> {
                 "only WITH CHECK expression allowed for INSERT",
             ));
         }
+        // (The roles, then the table: one that isn't there is an error without a wait for the table.)
+        let roles = self.policy_roles(&s.roles)?;
+        let t = self.policy_table(rv)?;
         let name = crate::catalog::truncate_ident(&s.policy_name);
         if self
             .cat
@@ -166,10 +167,12 @@ impl Ddl<'_, '_> {
             .table
             .as_ref()
             .ok_or_else(|| crate::error::internal("policy without table"))?;
+        // (As CREATE POLICY: the roles, then the table.)
+        let roles = if s.roles.is_empty() { None } else { Some(self.policy_roles(&s.roles)?) };
         let t = self.policy_table(rv)?;
         let mut p = (*self.find_policy(&t, &s.policy_name)?).clone();
-        if !s.roles.is_empty() {
-            p.roles = self.policy_roles(&s.roles)?;
+        if let Some(roles) = roles {
+            p.roles = roles;
         }
         if s.with_check.is_some() && matches!(p.cmd, 'r' | 'd') {
             return Err(Error::new(

@@ -4,7 +4,6 @@
 //! CLUSTER also rewrites a table in index order.
 
 use super::Ddl;
-use crate::session::maintain::AsOwner;
 use crate::catalog::{Index, RelStats, Relation, Table, relsize};
 use crate::error::{Error, Result, code};
 use crate::sql::binder::ast::{const_str, def_arg_str, inner, ival, sval, with_pos};
@@ -209,7 +208,7 @@ impl Ddl<'_, '_> {
                     }
                     // postgres_fdw samples the remote table (and sets its pg_class counts).
                     if crate::ext::postgres_fdw::scan::is_postgres_fdw(&self.cat, &t) {
-                        self.analyze_columns(&self.as_owner_of(&t), &t, &[], false)?;
+                        self.as_owner(t.owner, |d| d.analyze_columns(&t, &[], false))?;
                         self.save()?;
                     }
                     // file_fdw's AnalyzeForeignTable runs with the relations below.
@@ -413,7 +412,7 @@ impl Ddl<'_, '_> {
                         continue;
                     }
                     if analyze && !vacuum && crate::ext::file_fdw::is_file_table(&self.cat, &r) {
-                        self.analyze_columns(&self.as_owner_of(&r), &r, &cols, false)?;
+                        self.as_owner(r.owner, |d| d.analyze_columns(&r, &cols, false))?;
                         // fileAnalyzeForeignTable: the file's pages, the rows it has.
                         let tuples = crate::ext::file_fdw::read_all(&r, self.ctx)?.len() as f64;
                         let pages = crate::ext::file_fdw::estimate(&r, 0, self.ctx).map_or(1.0, |s| s.pages);
@@ -497,231 +496,233 @@ impl Ddl<'_, '_> {
                     }
                 };
                 // (vacuum_rel, do_analyze_rel.)
-                let owner = self.as_owner_of(&r);
-                // (do_analyze_rel's vac_open_indexes.)
-                if analyze && !vacuum {
-                    for i in r.indexes.iter().chain(&r.pkey_index) {
-                        self.note_lock(*i, super::table::lockmode::ACCESS_SHARE)?;
-                    }
-                }
-                if r.partkey.is_none() {
-                    // (dead_items_alloc: a temporary table with two indexes or more isn't
-                    // vacuumed in parallel.)
-                    if vacuum
-                        && !full
-                        && nworkers > 0
-                        && r.temporary
-                        && r.indexes.len() + usize::from(r.pkey_index.is_some()) > 1
-                    {
-                        self.ctx.notice(crate::session::warning(
-                            code::WARNING,
-                            format!(
-                                "disabling parallel option of vacuum on \"{}\" --- cannot vacuum temporary tables in parallel",
-                                r.name
-                            ),
-                        ));
-                    }
-                    // VACUUM FULL rewrites the table and rebuilds its indexes.
-                    let started = std::time::Instant::now();
-                    let ms = |s: std::time::Instant| s.elapsed().as_secs_f64() * 1000.0;
-                    if vacuum && full {
-                        // (Its indexes' rebuilds report no CREATE INDEX progress.)
-                        let sess = self.ctx.sess;
-                        let _progress = super::idxprogress::command(&sess.index_progress, 0);
-                        // PROCESS_MAIN false: only the TOAST table gets new files.
-                        if process_main {
-                            // (copy_table_data's report: what it left out and kept of the
-                            // old heap, and its pages.)
-                            let before = if verbose {
-                                self.send_rewrite_start(&r, None);
-                                let pages = match crate::exec::sizing::heap_blocks(&r, self.ctx)? {
-                                    Some(b) => b as i64,
-                                    None => self.cat.relstats.get(&r.oid).map_or(0, |s| s.pages.max(0) as i64),
-                                };
-                                Some((pages, crate::exec::sizing::dead_counts(&r, self.ctx)?, super::vacreport::Began::now()))
-                            } else {
-                                None
-                            };
-                            let native = self.native_files(&r);
-                            let kept = self.measure_rewritten(&owner, &r, None)?;
-                            if let Some((pages, dead, began)) = before {
-                                self.send_rewrite_end(&r, pages, dead, kept, &began);
-                            }
-                            self.rebuild_vacuum_indexes(&owner, &r, native)?;
-                            self.rebuild_invalid_indexes(&r, false)?;
-                            crate::exec::pgstat::io_rewrite(self.ctx, r.oid);
-                        } else if process_toast && r.toast != 0 {
-                            self.cat.new_filenode(r.toast);
-                            self.cat.new_filenode(r.toast + 1);
+                self.as_owner(r.owner, |d| -> Result<()> {
+                    // (do_analyze_rel's vac_open_indexes.)
+                    if analyze && !vacuum {
+                        for i in r.indexes.iter().chain(&r.pkey_index) {
+                            d.note_lock(*i, super::table::lockmode::ACCESS_SHARE)?;
                         }
-                    } else {
-                        // PROCESS_MAIN false: only the TOAST table is vacuumed.
-                        let mut live = None;
-                        // pg_stat_progress_vacuum: scanning the heap, then final cleanup.
-                        let progress = self.ctx.sess.progress.clone();
-                        let _ended = vacuum.then(|| {
-                            progress.start(crate::session::state::Progress::VACUUM, r.oid);
-                            progress.set(0, 1);
-                            let pages = self.cat.relstats.get(&r.oid).map_or(0, |s| s.pages.max(0));
-                            progress.set(1, pages as i64);
-                            let indexes = r.indexes.len() + usize::from(r.pkey_index.is_some());
-                            progress.set(8, indexes as i64);
-                            super::analyze::ProgressEnd(&progress)
-                        });
-                        // (Old enough by its relfrozenxid or relminmxid: aggressive too.)
-                        let aggressive = aggressive || (vacuum && self.aged(&r));
-                        crate::exec::sizing::set_vacuum_skip_aggressive(freeze, skip_pages, aggressive);
-                        let report = (verbose && vacuum).then(|| {
-                            let schema = self.cat.schema_name(r.schema).to_string();
+                    }
+                    if r.partkey.is_none() {
+                        // (dead_items_alloc: a temporary table with two indexes or more isn't
+                        // vacuumed in parallel.)
+                        if vacuum
+                            && !full
+                            && nworkers > 0
+                            && r.temporary
+                            && r.indexes.len() + usize::from(r.pkey_index.is_some()) > 1
+                        {
+                            d.ctx.notice(crate::session::warning(
+                                code::WARNING,
+                                format!(
+                                    "disabling parallel option of vacuum on \"{}\" --- cannot vacuum temporary tables in parallel",
+                                    r.name
+                                ),
+                            ));
+                        }
+                        // VACUUM FULL rewrites the table and rebuilds its indexes.
+                        let started = std::time::Instant::now();
+                        let ms = |s: std::time::Instant| s.elapsed().as_secs_f64() * 1000.0;
+                        if vacuum && full {
+                            // (Its indexes' rebuilds report no CREATE INDEX progress.)
+                            let sess = d.ctx.sess;
+                            let _progress = super::idxprogress::command(&sess.index_progress, 0);
+                            // PROCESS_MAIN false: only the TOAST table gets new files.
                             if process_main {
-                                self.vacuuming_info(&schema, &r.name, aggressive);
-                            }
-                            (schema, super::vacreport::Began::now())
-                        });
-                        self.vacuumed = None;
-                        if vacuum && process_main {
-                            self.vacuum_am_indexes(&r)?;
-                        }
-                        if process_main || !vacuum {
-                            live = Some(self.measure(&r, vacuum)?);
-                        }
-                        // (The table's store files holding dead entries a compaction marked,
-                        // `Store::mark_dead`, aren't written again here: those entries are
-                        // unreadable already, and their space goes back with the next compaction
-                        // meeting the file or the store's reclaim on pressure or idleness, as
-                        // PostgreSQL's VACUUM leaves its freed space in the table's pages.)
-                        // lazy_truncate_heap's AccessExclusiveLock is WAL-logged for hot
-                        // standbys (LogAccessExclusiveLock), which gives the VACUUM's
-                        // transaction an id: btree pages it deleted are recyclable once it
-                        // is past.
-                        let truncated = self.vacuumed.as_ref().is_some_and(|(oid, m, t)| {
-                            *oid == r.oid
-                                && (m.heap.pages < m.heap.rel_pages
-                                    || t.as_ref().is_some_and(|t| t.heap.pages < t.heap.rel_pages))
-                        });
-                        if vacuum {
-                            progress.set(0, 6);
-                        }
-                        if vacuum {
-                            // vac_update_relstats: the table's pg_class row, in place.
-                            self.ctx.txn.borrow_mut().inplace_lock_catalog_row(1259, r.oid)?;
-                            let first = crate::txn::xids::FIRST_NORMAL_XID;
-                            let frozen = |d: &Self, oid: u32| d.cat.frozen_xids.get(&oid).copied().unwrap_or(first);
-                            let frozen_before = (frozen(self, r.oid), frozen(self, r.toast));
-                            let cutoff = self.recent_xmin();
-                            self.advance_frozen_xid(&r, freeze, process_main, process_toast)?;
-                            let minmxid = self.advance_min_mxid(&r, process_main, process_toast);
-                            // (Given after the cutoffs it took at its start.)
-                            if truncated {
-                                self.ctx.txn.borrow_mut().xid();
-                            }
-                            if let Some((schema, began)) = report {
-                                let advanced = |d: &Self, oid: u32, old: u64| {
-                                    let new = frozen(d, oid);
-                                    (new > old).then_some((old, new))
+                                // (copy_table_data's report: what it left out and kept of the
+                                // old heap, and its pages.)
+                                let before = if verbose {
+                                    d.send_rewrite_start(&r, None);
+                                    let pages = match crate::exec::sizing::heap_blocks(&r, d.ctx)? {
+                                        Some(b) => b as i64,
+                                        None => d.cat.relstats.get(&r.oid).map_or(0, |s| s.pages.max(0) as i64),
+                                    };
+                                    Some((pages, crate::exec::sizing::dead_counts(&r, d.ctx)?, super::vacreport::Began::now()))
+                                } else {
+                                    None
                                 };
-                                let delay = progress.params[10].load(std::sync::atomic::Ordering::Relaxed);
-                                let (main, toast) = match self.vacuumed.take() {
-                                    Some((oid, m, t)) if oid == r.oid => (Some(m), t),
-                                    _ => (None, None),
-                                };
+                                let native = d.native_files(&r);
+                                let kept = d.measure_rewritten(&r, None)?;
+                                if let Some((pages, dead, began)) = before {
+                                    d.send_rewrite_end(&r, pages, dead, kept, &began);
+                                }
+                                d.rebuild_vacuum_indexes(&r, native)?;
+                                d.rebuild_invalid_indexes(&r, false)?;
+                                crate::exec::pgstat::io_rewrite(d.ctx, r.oid);
+                            } else if process_toast && r.toast != 0 {
+                                d.cat.new_filenode(r.toast);
+                                d.cat.new_filenode(r.toast + 1);
+                            }
+                        } else {
+                            // PROCESS_MAIN false: only the TOAST table is vacuumed.
+                            let mut live = None;
+                            // pg_stat_progress_vacuum: scanning the heap, then final cleanup.
+                            let progress = d.ctx.sess.progress.clone();
+                            let _ended = vacuum.then(|| {
+                                progress.start(crate::session::state::Progress::VACUUM, r.oid);
+                                progress.set(0, 1);
+                                let pages = d.cat.relstats.get(&r.oid).map_or(0, |s| s.pages.max(0));
+                                progress.set(1, pages as i64);
+                                let indexes = r.indexes.len() + usize::from(r.pkey_index.is_some());
+                                progress.set(8, indexes as i64);
+                                super::analyze::ProgressEnd(&progress)
+                            });
+                            // (Old enough by its relfrozenxid or relminmxid: aggressive too.)
+                            let aggressive = aggressive || (vacuum && d.aged(&r));
+                            crate::exec::sizing::set_vacuum_skip_aggressive(freeze, skip_pages, aggressive);
+                            let report = (verbose && vacuum).then(|| {
+                                let schema = d.cat.schema_name(r.schema).to_string();
                                 if process_main {
-                                    let f = advanced(self, r.oid, frozen_before.0);
-                                    self.vacuumed_info(r.oid, &schema, &r.name, main.as_ref(), cutoff, f, minmxid.0, delay, &began);
+                                    d.vacuuming_info(&schema, &r.name, aggressive);
+                                }
+                                (schema, super::vacreport::Began::now())
+                            });
+                            d.vacuumed = None;
+                            if vacuum && process_main {
+                                d.vacuum_am_indexes(&r)?;
+                            }
+                            if process_main || !vacuum {
+                                live = Some(d.measure(&r, vacuum)?);
+                            }
+                            // (The table's store files holding dead entries a compaction marked,
+                            // `Store::mark_dead`, aren't written again here: those entries are
+                            // unreadable already, and their space goes back with the next compaction
+                            // meeting the file or the store's reclaim on pressure or idleness, as
+                            // PostgreSQL's VACUUM leaves its freed space in the table's pages.)
+                            // lazy_truncate_heap's AccessExclusiveLock is WAL-logged for hot
+                            // standbys (LogAccessExclusiveLock), which gives the VACUUM's
+                            // transaction an id: btree pages it deleted are recyclable once it
+                            // is past.
+                            let truncated = d.vacuumed.as_ref().is_some_and(|(oid, m, t)| {
+                                *oid == r.oid
+                                    && (m.heap.pages < m.heap.rel_pages
+                                        || t.as_ref().is_some_and(|t| t.heap.pages < t.heap.rel_pages))
+                            });
+                            if vacuum {
+                                progress.set(0, 6);
+                            }
+                            if vacuum {
+                                // vac_update_relstats: the table's pg_class row, in place.
+                                d.ctx.txn.borrow_mut().inplace_lock_catalog_row(1259, r.oid)?;
+                                let first = crate::txn::xids::FIRST_NORMAL_XID;
+                                let frozen = |d: &Ddl, oid: u32| d.cat.frozen_xids.get(&oid).copied().unwrap_or(first);
+                                let frozen_before = (frozen(d, r.oid), frozen(d, r.toast));
+                                let cutoff = d.recent_xmin();
+                                d.advance_frozen_xid(&r, freeze, process_main, process_toast)?;
+                                let minmxid = d.advance_min_mxid(&r, process_main, process_toast);
+                                // (Given after the cutoffs it took at its start.)
+                                if truncated {
+                                    d.ctx.txn.borrow_mut().xid();
+                                }
+                                if let Some((schema, began)) = report {
+                                    let advanced = |d: &Ddl, oid: u32, old: u64| {
+                                        let new = frozen(d, oid);
+                                        (new > old).then_some((old, new))
+                                    };
+                                    let delay = progress.params[10].load(std::sync::atomic::Ordering::Relaxed);
+                                    let (main, toast) = match d.vacuumed.take() {
+                                        Some((oid, m, t)) if oid == r.oid => (Some(m), t),
+                                        _ => (None, None),
+                                    };
+                                    if process_main {
+                                        let f = advanced(d, r.oid, frozen_before.0);
+                                        d.vacuumed_info(r.oid, &schema, &r.name, main.as_ref(), cutoff, f, minmxid.0, delay, &began);
+                                    }
+                                    if process_toast && r.toast != 0 {
+                                        let name = r.toast_relname(false);
+                                        d.vacuuming_info("pg_toast", &name, aggressive);
+                                        let f = advanced(d, r.toast, frozen_before.1);
+                                        let began = super::vacreport::Began::now();
+                                        d.vacuumed_info(r.toast, "pg_toast", &name, toast.as_ref(), cutoff, f, minmxid.1, 0, &began);
+                                    }
+                                }
+                                // pgstat_report_vacuum, of the table and of its TOAST table.
+                                if let Some(live) = live {
+                                    let pages = crate::exec::sizing::modelled_blocks(r.oid, d.ctx)
+                                        .unwrap_or(0) as i64;
+                                    crate::exec::pgstat::count_io(d.ctx, "relation", "vacuum", "reads", pages.max(1));
+                                    crate::exec::pgstat::count_io(d.ctx, "relation", "vacuum", "reuses", 1);
+                                    crate::exec::pgstat::report_vacuum(d.ctx, r.oid, live as i64, crate::exec::sizing::take_vacuum_kept(r.oid, &d.ctx.sess.db), ms(started));
                                 }
                                 if process_toast && r.toast != 0 {
-                                    let name = r.toast_relname(false);
-                                    self.vacuuming_info("pg_toast", &name, aggressive);
-                                    let f = advanced(self, r.toast, frozen_before.1);
-                                    let began = super::vacreport::Began::now();
-                                    self.vacuumed_info(r.toast, "pg_toast", &name, toast.as_ref(), cutoff, f, minmxid.1, 0, &began);
+                                    crate::exec::pgstat::report_vacuum(d.ctx, r.toast, 0, 0, 0.0);
                                 }
                             }
-                            // pgstat_report_vacuum, of the table and of its TOAST table.
-                            if let Some(live) = live {
-                                let pages = crate::exec::sizing::modelled_blocks(r.oid, self.ctx)
-                                    .unwrap_or(0) as i64;
-                                crate::exec::pgstat::count_io(self.ctx, "relation", "vacuum", "reads", pages.max(1));
-                                crate::exec::pgstat::count_io(self.ctx, "relation", "vacuum", "reuses", 1);
-                                crate::exec::pgstat::report_vacuum(self.ctx, r.oid, live as i64, crate::exec::sizing::take_vacuum_kept(r.oid, &self.ctx.sess.db), ms(started));
+                        }
+                        if analyze {
+                            let started = std::time::Instant::now();
+                            let began = verbose.then(|| {
+                                d.analyzing_info(&r, false);
+                                super::vacreport::Began::now()
+                            });
+                            let read = d.analyze_columns(&r, &cols, false)?;
+                            let live = match read {
+                                Some(n) => n,
+                                None => d.count_rows(&r)?,
+                            } as i64;
+                            // acquire_sample_rows' deadrows: the dead and recently dead versions
+                            // and dead line pointers in the heap model (the whole table, as a full
+                            // sample reads it).
+                            // (A table too big to model: what pg_stat counts dead.)
+                            let dead = crate::exec::sizing::analyze_dead_rows(r.oid, d.ctx)?
+                                .map_or_else(|| crate::exec::pgstat::dead_now(d.ctx, r.oid), |d| d as i64);
+                            if let Some(began) = began {
+                                let targrows = d.targrows;
+                                d.sample_info(&r, targrows, Some(live as u64))?;
+                                d.analyzed_info(&r, &began);
                             }
-                            if process_toast && r.toast != 0 {
-                                crate::exec::pgstat::report_vacuum(self.ctx, r.toast, 0, 0, 0.0);
-                            }
+                            crate::exec::pgstat::report_analyze(
+                                d.ctx,
+                                r.oid,
+                                live,
+                                dead,
+                                cols.is_empty(),
+                                false,
+                                ms(started),
+                            );
                         }
                     }
-                    if analyze {
-                        let started = std::time::Instant::now();
-                        let began = verbose.then(|| {
-                            self.analyzing_info(&r, false);
-                            super::vacreport::Began::now()
-                        });
-                        let read = self.analyze_columns(&owner, &r, &cols, false)?;
-                        let live = match read {
-                            Some(n) => n,
-                            None => self.count_rows(&r)?,
-                        } as i64;
-                        // acquire_sample_rows' deadrows: the dead and recently dead versions
-                        // and dead line pointers in the heap model (the whole table, as a full
-                        // sample reads it).
-                        // (A table too big to model: what pg_stat counts dead.)
-                        let dead = crate::exec::sizing::analyze_dead_rows(r.oid, self.ctx)?
-                            .map_or_else(|| crate::exec::pgstat::dead_now(self.ctx, r.oid), |d| d as i64);
-                        if let Some(began) = began {
-                            let targrows = self.targrows;
-                            self.sample_info(&r, targrows, Some(live as u64))?;
-                            self.analyzed_info(&r, &began);
+                    if !analyze {
+                        return Ok(());
+                    }
+                    analyzed.push(r.oid);
+                    // An inheritance parent without children any more: relhassubclass goes
+                    // (acquire_inherited_sample_rows finds none).
+                    let had_children = d.cat.class_has_subclass.contains(&r.oid);
+                    if d.cat.children(r.oid).is_empty() {
+                        d.cat.class_has_subclass.remove(&r.oid);
+                    }
+                    // Statistics over the whole tree below a partitioned table or a parent.
+                    let tree = r.partkey.is_some() || !d.cat.children(r.oid).is_empty();
+                    if verbose && (tree && !d.cat.children(r.oid).is_empty() || had_children && r.partkey.is_none()) {
+                        d.analyzing_info(&r, true);
+                        let began = super::vacreport::Began::now();
+                        if tree {
+                            d.analyze_columns(&r, &cols, true)?;
                         }
-                        crate::exec::pgstat::report_analyze(
-                            self.ctx,
+                        d.inherited_sample_info(&r)?;
+                        d.analyzed_info(&r, &began);
+                    } else if tree {
+                        d.analyze_columns(&r, &cols, true)?;
+                    }
+                    if r.partkey.is_some() {
+                        crate::exec::pgstat::report_analyze(d.ctx, r.oid, 0, 0, cols.is_empty(), true, 0.0);
+                        let mut tuples = 0.0;
+                        for leaf in d.cat.leaves(r.oid) {
+                            tuples += d.count_rows(&leaf)? as f64;
+                        }
+                        d.cat.relstats.insert(
                             r.oid,
-                            live,
-                            dead,
-                            cols.is_empty(),
-                            false,
-                            ms(started),
+                            RelStats {
+                                pages: -1,
+                                tuples,
+                                allvisible: 0,
+                                allfrozen: 0,
+                            },
                         );
                     }
-                }
-                if !analyze {
-                    continue;
-                }
-                analyzed.push(r.oid);
-                // An inheritance parent without children any more: relhassubclass goes
-                // (acquire_inherited_sample_rows finds none).
-                let had_children = self.cat.class_has_subclass.contains(&r.oid);
-                if self.cat.children(r.oid).is_empty() {
-                    self.cat.class_has_subclass.remove(&r.oid);
-                }
-                // Statistics over the whole tree below a partitioned table or a parent.
-                let tree = r.partkey.is_some() || !self.cat.children(r.oid).is_empty();
-                if verbose && (tree && !self.cat.children(r.oid).is_empty() || had_children && r.partkey.is_none()) {
-                    self.analyzing_info(&r, true);
-                    let began = super::vacreport::Began::now();
-                    if tree {
-                        self.analyze_columns(&owner, &r, &cols, true)?;
-                    }
-                    self.inherited_sample_info(&r)?;
-                    self.analyzed_info(&r, &began);
-                } else if tree {
-                    self.analyze_columns(&owner, &r, &cols, true)?;
-                }
-                if r.partkey.is_some() {
-                    crate::exec::pgstat::report_analyze(self.ctx, r.oid, 0, 0, cols.is_empty(), true, 0.0);
-                    let mut tuples = 0.0;
-                    for leaf in self.cat.leaves(r.oid) {
-                        tuples += self.count_rows(&leaf)? as f64;
-                    }
-                    self.cat.relstats.insert(
-                        r.oid,
-                        RelStats {
-                            pages: -1,
-                            tuples,
-                            allvisible: 0,
-                            allfrozen: 0,
-                        },
-                    );
-                }
+                    Ok(())
+                })?;
             }
         }
         // The system catalogs named, or every one in a database-wide ANALYZE the role may
@@ -1134,7 +1135,7 @@ impl Ddl<'_, '_> {
 
     /// VACUUM FULL runs expressions as the owner in index order. A native
     /// build already evaluates its predicate and keys during the heap scan.
-    fn rebuild_vacuum_indexes(&mut self, _: &AsOwner, t: &Arc<Table>, mut native: Vec<(u32, (u32, u32))>) -> Result<()> {
+    fn rebuild_vacuum_indexes(&mut self, t: &Arc<Table>, mut native: Vec<(u32, (u32, u32))>) -> Result<()> {
         let indexes = self.binder().bound_indexes(t)?;
         let blocks = crate::exec::sizing::heap_blocks_known(t, &self.cat, &self.ctx.sess.db)
             .flatten()
@@ -1283,7 +1284,7 @@ impl Ddl<'_, '_> {
 
     /// A rewritten table (VACUUM FULL, CLUSTER): heap and every index measured afresh,
     /// nothing all-visible yet.
-    fn measure_rewritten(&mut self, _: &AsOwner, t: &Table, order: Option<&[Vec<u8>]>) -> Result<f64> {
+    fn measure_rewritten(&mut self, t: &Table, order: Option<&[Vec<u8>]>) -> Result<f64> {
         self.measure_rewritten_laid(t, order, false, None)
     }
 
@@ -1602,15 +1603,13 @@ impl Ddl<'_, '_> {
 
     /// Rewrite a table in the order of one of its indexes, which becomes its clustered one.
     fn cluster_rel(&mut self, t: &Arc<Table>, ix: &Index, verbose: bool) -> Result<()> {
-        let owner = self.as_owner_of(t);
-        self.cluster_rel_inner(&owner, t, ix, verbose)?;
-        drop(owner);
+        self.as_owner(t.owner, |d| d.cluster_rel_inner(t, ix, verbose))?;
         // (finish_heap_swap's reindex_relation opens the table again with ShareLock: a lock
         // the transaction holds besides its AccessExclusiveLock, pg_locks shows it.)
         self.note_lock(t.oid, super::table::lockmode::SHARE)
     }
 
-    fn cluster_rel_inner(&mut self, _: &AsOwner, t: &Arc<Table>, ix: &Index, verbose: bool) -> Result<()> {
+    fn cluster_rel_inner(&mut self, t: &Arc<Table>, ix: &Index, verbose: bool) -> Result<()> {
         // (Its indexes' rebuilds report no CREATE INDEX progress: reindex_relation's.)
         let sess = self.ctx.sess;
         let _progress = super::idxprogress::command(&sess.index_progress, 0);
@@ -2224,7 +2223,11 @@ impl Ddl<'_, '_> {
         let heap_modelled = modelled.is_some();
         if let Some(only) = indexes {
             let table = Arc::new(t.clone());
-            let all = self.binder().bound_indexes(&table)?;
+            // (One index built: another whose functions name what isn't found is none of its concern.)
+            let all = match only {
+                Some(_) => crate::exec::derive::indexes_for_one(&mut self.binder(), &table, self.ctx)?,
+                None => self.binder().bound_indexes(&table)?,
+            };
             for bix in all.iter().cloned() {
                 if only.is_some_and(|o| o != bix.index.oid) {
                     continue;
@@ -2302,13 +2305,6 @@ impl Ddl<'_, '_> {
             self.cat.frozen_xids.get(&t.oid).copied().unwrap_or(crate::txn::xids::FIRST_NORMAL_XID)
         });
         let mut oldest_xmin = u64::MAX;
-        // (One index's expressions computed for every row in one security-restricted
-        // operation, as its build computes them: `IndexScope`. Entered per row, that was
-        // most of a 10,000-row expression index's build.)
-        let _scope = match &ixs[..] {
-            [ix] => Some(super::table::IndexScope::enter(&ix.bix, self)),
-            _ => None,
-        };
         // (And the TOAST table's: the oldest xmin past its frozen one of a row with values
         // out of line, which only a row past TOAST_TUPLE_THRESHOLD can have.)
         let toast_frozen = frozen.filter(|_| t.toast != 0).map(|_| {
