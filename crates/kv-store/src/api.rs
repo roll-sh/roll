@@ -1,0 +1,307 @@
+//! The types mysql-engine speaks to the store with.
+
+use bytes::Bytes;
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// A commit's place in its database's history: the log position of its frame.
+pub type Version = tenant_log::Lsn;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// 1205. The statement is to be rolled back ([`crate::Tx::rollback_to`]), the transaction lives.
+    #[error("Lock wait timeout exceeded; try restarting transaction")]
+    LockWaitTimeout,
+    /// 1213. The transaction was rolled back already and its locks are gone.
+    #[error("Deadlock found when trying to get lock; try restarting transaction")]
+    Deadlock,
+    /// 3572: `NOWAIT` met a lock.
+    #[error("Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.")]
+    NoWait,
+    /// 1206. The statement is to be rolled back.
+    #[error("The total number of locks exceeds the lock table size")]
+    TooManyLocks,
+    /// The transaction wrote more than the node lets one spill. It is to be rolled back.
+    #[error("the transaction is too large: more than {0} bytes of changes")]
+    TooLarge(u64),
+    /// The transaction was ended from outside (idle for too long): rolled back, its locks gone.
+    #[error("the transaction was rolled back: {0}")]
+    Ended(&'static str),
+    /// The transaction was committed or rolled back before.
+    #[error("the transaction is over")]
+    Finished,
+    /// Transactions are open: [`crate::Db::close`] refuses.
+    #[error("{0} transactions are open")]
+    Busy(usize),
+    /// The database was closed, or its log failed or was taken over by another node: drop it and
+    /// open it again (where it lives now). A commit answered with this may or may not have
+    /// happened.
+    #[error("the database is closed here: {0}")]
+    Gone(String),
+    #[error(transparent)]
+    Log(#[from] tenant_log::Error),
+    #[error(transparent)]
+    Storage(#[from] anyhow::Error),
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// The node's settings: one [`crate::Store`] a process, its caches and limits shared by every
+/// open database.
+#[derive(Clone, Debug)]
+pub struct StoreOptions {
+    /// Decoded blocks, indexes and filters in memory, for all databases together.
+    pub cache_bytes: usize,
+    /// Pieces of objects on local disk, for all databases together. `None`: no disk cache.
+    pub disk_cache: Option<(PathBuf, u64)>,
+    /// A database writes its memory out once it holds this much.
+    pub memtable_bytes: usize,
+    /// All databases' unflushed memory: over it, the largest is written out.
+    pub memtables_bytes: usize,
+    /// A transaction's changes in memory; more spill to `spill_dir`.
+    pub tx_memory: usize,
+    /// Where large transactions spill. `None`: a transaction is refused at `tx_memory`.
+    pub spill_dir: Option<PathBuf>,
+    /// The most one transaction may spill.
+    pub spill_bytes: u64,
+    /// The most record locks one transaction may hold.
+    pub max_locks: usize,
+    /// A transaction that nothing asked for this long is rolled back.
+    pub tx_idle: Duration,
+    /// Values from this size live outside the tree, and are read only when asked for.
+    pub large_value: usize,
+}
+
+impl Default for StoreOptions {
+    fn default() -> Self {
+        Self {
+            cache_bytes: 256 << 20,
+            disk_cache: None,
+            memtable_bytes: 16 << 20,
+            memtables_bytes: 256 << 20,
+            tx_memory: 8 << 20,
+            spill_dir: None,
+            spill_bytes: 16 << 30,
+            max_locks: 1 << 20,
+            tx_idle: Duration::from_secs(600),
+            large_value: 32 << 10,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Isolation {
+    ReadUncommitted,
+    ReadCommitted,
+    #[default]
+    RepeatableRead,
+    Serializable,
+}
+
+#[derive(Clone, Debug)]
+pub struct TxOptions {
+    pub isolation: Isolation,
+    /// `innodb_lock_wait_timeout`.
+    pub lock_wait: Duration,
+}
+
+impl Default for TxOptions {
+    fn default() -> Self {
+        Self { isolation: Isolation::default(), lock_wait: Duration::from_secs(50) }
+    }
+}
+
+/// The keys of one index: `start <= key < end`. Gaps end at its ends (InnoDB's supremum). Keys
+/// that begin with a zero byte are the store's own: an index's `start` begins with another.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub start: Bytes,
+    pub end: Bytes,
+}
+
+impl Span {
+    /// Every key that begins with `prefix` (which isn't all 0xff).
+    pub fn prefix(prefix: impl Into<Bytes>) -> Self {
+        let start: Bytes = prefix.into();
+        let mut end = start.to_vec();
+        while end.last() == Some(&0xff) {
+            end.pop();
+        }
+        *end.last_mut().expect("a prefix that has a successor") += 1;
+        Self { start, end: end.into() }
+    }
+}
+
+/// `from <= key < to`. The key after `k` in byte order is `k` and a zero byte: append one to
+/// exclude `from`, or to include `to`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyRange {
+    pub from: Bytes,
+    pub to: Bytes,
+}
+
+impl KeyRange {
+    pub fn new(from: impl Into<Bytes>, to: impl Into<Bytes>) -> Self {
+        Self { from: from.into(), to: to.into() }
+    }
+
+    /// Only `key`.
+    pub fn point(key: impl Into<Bytes>) -> Self {
+        let from: Bytes = key.into();
+        let to = after(&from);
+        Self { from, to }
+    }
+}
+
+impl From<Span> for KeyRange {
+    fn from(s: Span) -> Self {
+        Self { from: s.start, to: s.end }
+    }
+}
+
+/// The first key after `key` in byte order.
+pub fn after(key: &[u8]) -> Bytes {
+    let mut k = Vec::with_capacity(key.len() + 1);
+    k.extend_from_slice(key);
+    k.push(0);
+    k.into()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Direction {
+    #[default]
+    Forward,
+    Backward,
+}
+
+/// A consistent read of a range.
+#[derive(Clone, Debug, Default)]
+pub struct ScanOptions {
+    pub direction: Direction,
+    /// Roughly how many rows will be asked for: less is read ahead. 0: all of them.
+    pub limit_hint: usize,
+    /// Leave values empty: large ones aren't fetched.
+    pub keys_only: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LockMode {
+    /// `FOR SHARE`
+    Shared,
+    /// `FOR UPDATE`, UPDATE, DELETE
+    Exclusive,
+}
+
+/// What to do about a row another transaction has locked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OnLocked {
+    #[default]
+    Wait,
+    /// [`Error::NoWait`]
+    NoWait,
+    SkipLocked,
+}
+
+/// A read that locks what it visits, and sees the newest committed rows (and its own changes)
+/// whatever the transaction's snapshot. What is locked is what InnoDB locks: with REPEATABLE
+/// READ and SERIALIZABLE each visited record and the gap before it, and the gap after the
+/// last; with the others only the records. Where no key fits between the range's end and a
+/// record there is no gap to lock: a whole key of a unique index ([`KeyRange::point`]) that is found
+/// is locked alone.
+#[derive(Clone, Debug)]
+pub struct LockScan {
+    /// The index scanned.
+    pub index: Span,
+    pub range: KeyRange,
+    pub direction: Direction,
+    pub mode: LockMode,
+    pub on_locked: OnLocked,
+    /// For UPDATE at READ COMMITTED: a row someone else has locked is given as last committed
+    /// with [`LockedRow::locked`] false instead of waiting. If it matches, call
+    /// [`crate::LockCursor::lock_current`]; if not, go on.
+    pub semi_consistent: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LockedRow {
+    pub key: Bytes,
+    pub value: Bytes,
+    /// False only with [`LockScan::semi_consistent`].
+    pub locked: bool,
+}
+
+/// What an insert found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Inserted {
+    Yes,
+    /// The key has a row, now locked as asked; this is its value. Nothing was written.
+    Duplicate(Bytes),
+}
+
+/// How an insert locks the row it finds under its key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DuplicateLock {
+    /// Exclusive for REPLACE and ON DUPLICATE KEY UPDATE, else shared.
+    pub mode: LockMode,
+    /// With the gap before it: InnoDB does so in secondary indexes, at every isolation level.
+    pub gap: bool,
+}
+
+/// InnoDB's table locks. An id is the engine's: a table's, or a metadata lock's, all of them
+/// watched by the same deadlock detection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TableLock {
+    IntentionShared,
+    IntentionExclusive,
+    Shared,
+    Exclusive,
+}
+
+/// A place in a transaction to go back to: a SAVEPOINT, or the start of a statement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Savepoint(pub(crate) u64);
+
+/// How much a range holds, from the indexes alone (old versions included).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Estimate {
+    pub rows: u64,
+    pub bytes: u64,
+}
+
+/// Rows of a scan. Keys share one buffer, values point into the blocks they were read from.
+#[derive(Clone, Debug, Default)]
+pub struct Batch {
+    pub(crate) keys: Vec<u8>,
+    /// Where each key ends in `keys`.
+    pub(crate) ends: Vec<u32>,
+    pub(crate) values: Vec<Bytes>,
+}
+
+impl Batch {
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    pub fn key(&self, i: usize) -> &[u8] {
+        let from = if i == 0 { 0 } else { self.ends[i - 1] as usize };
+        &self.keys[from..self.ends[i] as usize]
+    }
+
+    pub fn value(&self, i: usize) -> &Bytes {
+        &self.values[i]
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&[u8], &Bytes)> {
+        (0..self.len()).map(|i| (self.key(i), self.value(i)))
+    }
+
+    pub(crate) fn push(&mut self, key: &[u8], value: Bytes) {
+        self.keys.extend_from_slice(key);
+        self.ends.push(self.keys.len() as u32);
+        self.values.push(value);
+    }
+}

@@ -28,6 +28,7 @@ A file that is copied or ported says so at its top. When you add one, keep its n
 | libpg_query's deparser (ported) | `crates/pg-engine/src/sql/deparse` | BSD-3-Clause, [text](licenses/libpg-query.txt) |
 | libxml2 2.13 (ported) | `crates/pg-engine/src/types/xml` | MIT, [text](licenses/libxml2.txt) |
 | libxslt 1.1.43 (ported) | `crates/pg-engine/src/ext/xslt` | MIT, [text](licenses/libxslt.txt) |
+| sqlite-vec 0.1.9 | `crates/sqlite-worker/vendor/sqlite-vec` | MIT or Apache-2.0, [text](licenses/sqlite-vec.txt) |
 | crossbeam-skiplist (patched) | `vendor/crossbeam-skiplist` | MIT or Apache-2.0, texts beside it |
 | kafka-protocol (patched) | `vendor/kafka-protocol` | MIT or Apache-2.0, texts beside it |
 | russh (patched) | `vendor/russh` | Apache-2.0 |
@@ -41,6 +42,7 @@ A file that is copied or ported says so at its top. When you add one, keep its n
 | Lucene's dictionaries, from IPADIC, mecab-ko-dic and others; dict_uk's Ukrainian dictionary | `crates/search-analysis/src` (sources in `docs/search/architecture.md`, "Language analysis data") | Apache-2.0, and IPADIC's terms in [Lucene's notice](licenses/lucene-notice.txt) |
 | ICU's dictionaries, normalization data and break rules | `crates/search-analysis/src/icu/data` | Unicode-3.0, [text](licenses/icu.txt) |
 | Unicode's and ICU's character data; ICU 78.1 itself, which the build downloads | `crates/pg-engine/src/types`, `crates/pg-icu` | Unicode-3.0, [text](licenses/icu.txt) |
+| Unicode's collation tables (UCA 4.0.0, 5.2.0, 9.0.0) and case data | `crates/mysql-types/src/data` | Unicode-3.0, [text](licenses/icu.txt) |
 | IANA time zone database 2026d | `crates/pg-engine/src/types/tz/zoneinfo.bin.zst` | public domain |
 | PostgreSQL's stop words, sample dictionaries and `unaccent.rules` | `crates/pg-engine/src/types/tsearch/data` | PostgreSQL, [text](licenses/postgresql.txt); the stop words are Snowball's |
 | Public Suffix List | `crates/roll-secrets/assets`, `crates/search-es/assets` | MPL-2.0, [text](licenses/mpl-2.0.txt) |

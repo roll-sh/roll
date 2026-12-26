@@ -1,0 +1,1126 @@
+//! Conversions: what an expression does to its arguments, `CAST`, and storing into a column.
+//!
+//! Reading (`to_*`) never fails for a bad value: it warns and takes what it can, as MySQL does.
+//! `store` is an assignment: `sql_mode` and [`Env::writing`] decide between an error and a warning.
+
+use crate::collation::Collation;
+use crate::decimal::Decimal;
+use crate::env::Env;
+use crate::error::{Error, Level, Result};
+use crate::json::Json;
+use crate::temporal::{self, DateTime, MAX_TIME, MICROS, Time, days_in_month};
+use crate::types::{Kind, NOT_FIXED, Type};
+use crate::value::{Value, text, timestamp_local};
+use bytes::Bytes;
+use std::borrow::Cow;
+use std::sync::Arc;
+
+/// A string's characters as a message shows them.
+pub fn shown(b: &[u8], t: &Type) -> String {
+    let s = t.charset().decode_lossy(b);
+    let mut s: String = if t.is_binary() { b.iter().map(|&x| if x.is_ascii() { (x as char).to_string() } else { format!("\\x{x:02X}") }).collect() } else { s.into_owned() };
+    if s.chars().count() > 128 {
+        s = s.chars().take(128).collect();
+    }
+    s
+}
+
+/// A string's bytes as ASCII, to read numbers and dates from.
+fn ascii<'a>(b: &'a [u8], t: &Type) -> Cow<'a, [u8]> {
+    if t.charset().is_ascii_based() { Cow::Borrowed(b) } else { Cow::Owned(t.charset().iter(b).map(|c| if c.is_ascii() { c as u8 } else { 0xff }).collect()) }
+}
+
+fn trim(b: &[u8]) -> &[u8] {
+    b.trim_ascii()
+}
+
+/// The length of the number at the start of `s` (which has no leading space).
+fn number_len(s: &[u8]) -> usize {
+    let digits = |from: usize| s[from.min(s.len())..].iter().take_while(|b| b.is_ascii_digit()).count();
+    let mut i = matches!(s.first(), Some(b'+' | b'-')) as usize;
+    let whole = digits(i);
+    i += whole;
+    let mut frac = 0;
+    if s.get(i) == Some(&b'.') {
+        frac = digits(i + 1);
+        if whole + frac > 0 {
+            i += 1 + frac;
+        }
+    }
+    if whole + frac == 0 {
+        return 0;
+    }
+    if matches!(s.get(i), Some(b'e' | b'E')) {
+        let sign = matches!(s.get(i + 1), Some(b'+' | b'-')) as usize;
+        let n = digits(i + 1 + sign);
+        if n > 0 {
+            i += 1 + sign + n;
+        }
+    }
+    i
+}
+
+/// The double at the start of a text, and whether all of the text was read.
+pub fn parse_real(b: &[u8]) -> (f64, bool) {
+    let s = b.trim_ascii_start();
+    let n = number_len(s);
+    let v = std::str::from_utf8(&s[..n]).ok().and_then(|t| t.parse::<f64>().ok()).unwrap_or(0.0);
+    let v = if v.is_infinite() { f64::MAX.copysign(v) } else { v };
+    (v, n > 0 && trim(&s[n..]).is_empty())
+}
+
+/// The integer at the start of a text (its digits only: `1.9` is 1), and whether all was read.
+/// Past 64 bits it is the nearest end, and not all was read.
+fn parse_int(b: &[u8]) -> (i128, bool) {
+    let s = b.trim_ascii_start();
+    let sign = matches!(s.first(), Some(b'+' | b'-')) as usize;
+    let n = s[sign..].iter().take_while(|c| c.is_ascii_digit()).count();
+    let v = s[sign..sign + n].iter().fold(0i128, |v, c| (v * 10 + (c - b'0') as i128).min(1 << 100));
+    let v = if s.first() == Some(&b'-') { -v } else { v };
+    let clamped = v.clamp(i64::MIN as i128, u64::MAX as i128);
+    (clamped, n > 0 && v == clamped && trim(&s[sign + n..]).is_empty())
+}
+
+fn incorrect(env: &mut Env, what: &str, b: &[u8], t: &Type) -> Result<()> {
+    let s = shown(b, t);
+    env.strict(1292, format!("Truncated incorrect {what} value: '{s}'"))
+}
+
+/// The number an `x'…'` literal's last eight bytes are.
+fn literal_number(b: &[u8]) -> u64 {
+    b[b.len().saturating_sub(8)..].iter().fold(0, |n, x| n << 8 | *x as u64)
+}
+
+/// A number as the arithmetic of doubles sees it. NULL is 0: ask [`Value::is_null`] first.
+pub fn to_f64(v: &Value, t: &Type, env: &mut Env) -> Result<f64> {
+    Ok(match v {
+        Value::Null => 0.0,
+        Value::Int(n) => *n as f64,
+        Value::UInt(n) if matches!(t.kind, Kind::Enum | Kind::Set) => *n as f64,
+        Value::UInt(n) => *n as f64,
+        Value::Real(r) => *r,
+        Value::Decimal(d) => d.to_f64(),
+        Value::DateTime(_) | Value::Timestamp(_) | Value::Time(_) => to_decimal(v, t, env)?.to_f64(),
+        Value::Bytes(b) if t.literal_bits => literal_number(b) as f64,
+        Value::Bytes(b) => {
+            let (r, all) = parse_real(&ascii(b, t));
+            if !all {
+                incorrect(env, "DOUBLE", b, t)?;
+            }
+            r
+        }
+        Value::Json(j) => match &**j {
+            Json::Bool(b) => *b as u8 as f64,
+            Json::String(s) => {
+                let (r, all) = parse_real(s.as_bytes());
+                if !all {
+                    env.strict(3156, "Invalid JSON value for CAST to DOUBLE from column json at row 1")?;
+                }
+                r
+            }
+            j => match j.number() {
+                Some(n) => n.as_f64(),
+                None => {
+                    env.strict(3156, "Invalid JSON value for CAST to DOUBLE from column json at row 1")?;
+                    0.0
+                }
+            },
+        },
+    })
+}
+
+pub fn to_decimal(v: &Value, t: &Type, env: &mut Env) -> Result<Decimal> {
+    Ok(match v {
+        Value::Null => Decimal::ZERO,
+        Value::Int(n) => (*n).into(),
+        Value::UInt(n) => (*n).into(),
+        Value::Decimal(d) => *d,
+        Value::Real(r) => Decimal::from_f64(*r).unwrap_or_else(|| if *r < 0.0 { Decimal::max(65, 0).neg() } else { Decimal::max(65, 0) }),
+        Value::DateTime(d) if t.kind == Kind::Date => d.date_number().into(),
+        Value::DateTime(_) | Value::Timestamp(_) => {
+            let d = local(v, env);
+            Decimal::from_i128(d.number() as i128 * MICROS as i128 + d.micros as i128, 6).truncate(t.scale).unwrap_or(Decimal::ZERO)
+        }
+        Value::Time(x) => {
+            let us = (x.0 % MICROS) as i128;
+            Decimal::from_i128(x.number() as i128 * MICROS as i128 + us, 6).truncate(t.scale).unwrap_or(Decimal::ZERO)
+        }
+        Value::Bytes(b) if t.literal_bits => literal_number(b).into(),
+        Value::Bytes(b) => {
+            let a = ascii(b, t);
+            let s = a.trim_ascii_start();
+            let (d, n) = match Decimal::parse_clamped(s) {
+                Some((d, n, over)) => (d, if over { 0 } else { n }),
+                None => (Decimal::ZERO, 0),
+            };
+            if n == 0 || !trim(&s[n..]).is_empty() {
+                incorrect(env, "DECIMAL", b, t)?;
+            }
+            d
+        }
+        Value::Json(j) => match &**j {
+            Json::Bool(b) => (*b as i64).into(),
+            Json::Int(n) => (*n).into(),
+            Json::UInt(n) => (*n).into(),
+            Json::Decimal(d) => *d,
+            Json::Double(r) => Decimal::from_f64(*r).unwrap_or(Decimal::ZERO),
+            Json::String(s) => to_decimal(&Value::str(s), &Type::varchar(0, Collation::DEFAULT), env)?,
+            _ => {
+                env.strict(3156, "Invalid JSON value for CAST to DECIMAL from column json at row 1")?;
+                Decimal::ZERO
+            }
+        },
+    })
+}
+
+/// A whole number between the ends of BIGINT and BIGINT UNSIGNED. Fractions round (doubles to the
+/// even one, decimals away from zero); a text gives its leading digits.
+pub fn to_i128(v: &Value, t: &Type, env: &mut Env) -> Result<i128> {
+    Ok(match v {
+        Value::Null => 0,
+        Value::Int(n) => *n as i128,
+        Value::UInt(n) => *n as i128,
+        Value::Real(r) => {
+            let x = r.round_ties_even();
+            let (lo, hi) = (i64::MIN as i128, u64::MAX as i128);
+            let n = (x as i128).clamp(lo, hi);
+            if x < lo as f64 || x > hi as f64 {
+                env.strict(1292, format!("Truncated incorrect INTEGER value: '{}'", crate::value::real_text(*r)))?;
+            }
+            n
+        }
+        Value::Decimal(_) | Value::DateTime(_) | Value::Timestamp(_) | Value::Time(_) => {
+            let d = to_decimal(v, t, env)?;
+            let n = d.to_i128().unwrap_or(if d.is_negative() { i128::MIN } else { i128::MAX });
+            let c = n.clamp(i64::MIN as i128, u64::MAX as i128);
+            if c != n {
+                env.strict(1292, format!("Truncated incorrect DECIMAL value: '{d}'"))?;
+            }
+            c
+        }
+        Value::Bytes(b) if t.literal_bits => literal_number(b) as i128,
+        Value::Bytes(b) => {
+            let (n, all) = parse_int(&ascii(b, t));
+            if !all {
+                incorrect(env, "INTEGER", b, t)?;
+            }
+            n
+        }
+        Value::Json(j) => match &**j {
+            Json::Bool(b) => *b as i128,
+            Json::Int(n) => *n as i128,
+            Json::UInt(n) => *n as i128,
+            Json::Double(r) => to_i128(&Value::Real(*r), &Type::double(), env)?,
+            Json::Decimal(d) => to_i128(&Value::Decimal(*d), &Type::decimal(65, d.scale()), env)?,
+            Json::String(s) => to_i128(&Value::str(s), &Type::varchar(0, Collation::DEFAULT), env)?,
+            _ => {
+                env.strict(3156, "Invalid JSON value for CAST to INTEGER from column json at row 1")?;
+                0
+            }
+        },
+    })
+}
+
+/// As a signed argument of a function (a position, a count): clamped to BIGINT.
+pub fn to_i64(v: &Value, t: &Type, env: &mut Env) -> Result<i64> {
+    Ok(to_i128(v, t, env)?.min(i64::MAX as i128) as i64)
+}
+
+/// A condition: NULL is `None`.
+pub fn to_bool(v: &Value, t: &Type, env: &mut Env) -> Result<Option<bool>> {
+    Ok(Some(match v {
+        Value::Null => return Ok(None),
+        Value::Int(n) => *n != 0,
+        Value::UInt(n) => *n != 0,
+        Value::Real(r) => *r != 0.0,
+        Value::Decimal(d) => !d.is_zero(),
+        Value::DateTime(d) => !d.is_zero(),
+        Value::Timestamp(x) => *x != 0,
+        Value::Time(x) => x.0 != 0,
+        Value::Json(j) => match &**j {
+            Json::Bool(b) => *b,
+            j => !matches!(j.number(), Some(n) if n.as_f64() == 0.0),
+        },
+        Value::Bytes(_) => to_f64(v, t, env)? != 0.0,
+    }))
+}
+
+/// A value's text in its own character set (`collation_connection`'s for what isn't a string).
+/// NULL is empty.
+pub fn to_text(v: &Value, t: &Type, env: &Env) -> Bytes {
+    let b = text(v, t, &env.zone).unwrap_or_default();
+    let ascii = !(t.is_string() || matches!(t.kind, Kind::Enum | Kind::Set | Kind::Geometry | Kind::Bit));
+    let cs = env.collation.charset();
+    if !ascii {
+        return b;
+    }
+    if t.kind == Kind::Json || !cs.is_ascii_based() {
+        return Bytes::from(crate::charset::Charset::Utf8mb4.convert(&b, if t.kind == Kind::Json { crate::charset::Charset::Utf8mb4 } else { cs }).0);
+    }
+    b
+}
+
+/// The collation [`to_text`]'s result has.
+pub fn text_collation(t: &Type, env: &Env) -> Collation {
+    match t.kind {
+        _ if t.is_string() || matches!(t.kind, Kind::Enum | Kind::Set | Kind::Geometry) => t.collation,
+        Kind::Bit => Collation::BINARY,
+        Kind::Json => Collation::UTF8MB4_BIN,
+        _ => env.collation,
+    }
+}
+
+/// A value's text in `c`'s character set. 3854 when it can't hold a character.
+pub fn to_collation(v: &Value, t: &Type, c: Collation, env: &mut Env) -> Result<Bytes> {
+    let b = to_text(v, t, env);
+    let from = text_collation(t, env).charset();
+    let to = c.charset();
+    if from == to || to == crate::charset::Charset::Binary || from.is_ascii_based() && to.is_ascii_based() && b.is_ascii() {
+        return Ok(b);
+    }
+    let (out, lost) = from.convert(&b, to);
+    if lost {
+        return Err(Error::new(3854, format!("Cannot convert string '{}' from {} to {}", hex_shown(&b), from.name(), to.name())));
+    }
+    Ok(Bytes::from(out))
+}
+
+/// Up to six bytes as messages show those that aren't text: `\xE9a`.
+fn hex_shown(b: &[u8]) -> String {
+    let mut s: String = b.iter().take(6).map(|&x| if (32..127).contains(&x) { (x as char).to_string() } else { format!("\\x{x:02X}") }).collect();
+    if b.len() > 6 {
+        s.push_str("...");
+    }
+    s
+}
+
+fn local(v: &Value, env: &Env) -> DateTime {
+    match v {
+        Value::DateTime(d) => *d,
+        Value::Timestamp(t) => timestamp_local(*t, &env.zone),
+        _ => DateTime::ZERO,
+    }
+}
+
+/// Whether `sql_mode` lets a date be: zero parts, and days a month hasn't got.
+fn allowed(d: &DateTime, env: &Env) -> bool {
+    if d.is_zero_date() {
+        return !env.mode.no_zero_date || !d.is_zero();
+    }
+    if d.has_zero_part() {
+        return !env.mode.no_zero_in_date && d.month <= 12 && d.day <= 31;
+    }
+    d.day as u32 <= if env.mode.allow_invalid_dates { 31 } else { days_in_month(d.year as u32, d.month as u32) }
+}
+
+/// The date and time a value means. `None` with a warning when it means none.
+pub fn to_datetime(v: &Value, t: &Type, env: &mut Env) -> Result<Option<DateTime>> {
+    datetime_for(v, t, "datetime", env)
+}
+
+/// [`to_datetime`], where what's after the value is a wrong `kind`.
+fn datetime_for(v: &Value, t: &Type, kind: &str, env: &mut Env) -> Result<Option<DateTime>> {
+    match read_datetime(v, t, env) {
+        Some((d, truncated)) => {
+            if truncated {
+                let s = shown(&to_text(v, t, env), t);
+                env.warn(1292, format!("Truncated incorrect {kind} value: '{s}'"));
+            }
+            Ok(Some(d))
+        }
+        None if v.is_null() => Ok(None),
+        None => {
+            let s = shown(&to_text(v, t, env), t);
+            env.strict(1292, format!("Incorrect datetime value: '{s}'"))?;
+            Ok(None)
+        }
+    }
+}
+
+/// For a comparison with a date: what isn't one is an error (1525). `kind` is the date's type.
+pub fn to_datetime_checked(v: &Value, t: &Type, kind: Kind, env: &mut Env) -> Result<DateTime> {
+    let kind = if kind == Kind::Date { "DATE" } else { "DATETIME" };
+    match read_datetime(v, t, env) {
+        Some((d, truncated)) => {
+            if truncated {
+                let s = shown(&to_text(v, t, env), t);
+                env.warn(1292, format!("Incorrect {kind} value: '{s}'"));
+            }
+            Ok(d)
+        }
+        None => Err(Error::new(1525, format!("Incorrect {kind} value: '{}'", shown(&to_text(v, t, env), t)))),
+    }
+}
+
+fn from_parsed(text: &[u8], env: &mut Env) -> Option<(DateTime, bool)> {
+    let p = temporal::parse_datetime(text)?;
+    if let Some((at, is, should)) = p.odd {
+        let s = String::from_utf8_lossy(text).into_owned();
+        env.warn(4095, format!("Delimiter '{is}' in position {at} in datetime value '{s}' at row {} is deprecated. Prefer the standard '{should}'.", env.row));
+    }
+    if !allowed(&p.value, env) {
+        return None;
+    }
+    let d = match p.offset {
+        Some(o) if !p.value.has_zero_part() => {
+            let utc = crate::zone::unix_micros(&p.value) - o as i64 * MICROS;
+            env.zone.to_local(utc)
+        }
+        Some(_) => return None,
+        None => p.value,
+    };
+    Some((d, p.truncated))
+}
+
+/// The value as a date and time, and whether something after it was ignored.
+fn read_datetime(v: &Value, t: &Type, env: &mut Env) -> Option<(DateTime, bool)> {
+    match v {
+        Value::Null => None,
+        Value::DateTime(_) | Value::Timestamp(_) => Some((local(v, env), false)),
+        // A time is of today.
+        Value::Time(x) => DateTime::from_linear(env.now().date_part().linear() + x.0).map(|d| (d, false)),
+        Value::Bytes(b) => from_parsed(&ascii(b, t), env),
+        Value::Int(n) => number_datetime(u64::try_from(*n).ok()?, 0, env),
+        Value::UInt(n) => number_datetime(*n, 0, env),
+        Value::Decimal(_) | Value::Real(_) => {
+            let d = match v {
+                Value::Real(r) => Decimal::from_f64(*r)?,
+                Value::Decimal(d) => *d,
+                _ => return None,
+            };
+            if d.is_negative() {
+                return None;
+            }
+            let micros = d.round(6).ok()?.to_scaled(6)?;
+            number_datetime(u64::try_from(micros / MICROS as i128).ok()?, (micros % MICROS as i128) as u32, env)
+        }
+        Value::Json(j) => match &**j {
+            Json::Date(d) | Json::DateTime(d) => Some((*d, false)),
+            Json::Time(x) => read_datetime(&Value::Time(*x), t, env),
+            Json::String(s) => from_parsed(s.as_bytes(), env),
+            _ => None,
+        },
+    }
+}
+
+fn number_datetime(n: u64, micros: u32, env: &Env) -> Option<(DateTime, bool)> {
+    let mut d = temporal::datetime_of_number(n)?;
+    d.micros = micros;
+    allowed(&d, env).then_some((d, false))
+}
+
+/// The TIME a value means. `None` with a warning when it means none; past 838 hours, the end.
+pub fn to_time(v: &Value, t: &Type, env: &mut Env) -> Result<Option<Time>> {
+    match read_time(v, t, env) {
+        Some((x, truncated)) => {
+            let c = Time(x.0.clamp(-MAX_TIME, MAX_TIME));
+            if truncated || c != x {
+                let s = shown(&to_text(v, t, env), t);
+                env.warn(1292, format!("Truncated incorrect time value: '{s}'"));
+            }
+            Ok(Some(c))
+        }
+        None if v.is_null() => Ok(None),
+        None => {
+            let s = shown(&to_text(v, t, env), t);
+            env.strict(1292, format!("Truncated incorrect time value: '{s}'"))?;
+            Ok(None)
+        }
+    }
+}
+
+fn read_time(v: &Value, t: &Type, env: &Env) -> Option<(Time, bool)> {
+    match v {
+        Value::Null => None,
+        Value::Time(x) => Some((*x, false)),
+        Value::DateTime(_) | Value::Timestamp(_) => Some((Time(local(v, env).time_part()), false)),
+        Value::Bytes(b) => temporal::parse_time(&ascii(b, t)).map(|p| (p.value, p.truncated)),
+        Value::Int(n) => temporal::time_of_number(*n).map(|x| (x, false)),
+        Value::UInt(n) => temporal::time_of_number(i64::try_from(*n).ok()?).map(|x| (x, false)),
+        Value::Decimal(_) | Value::Real(_) => {
+            let d = match v {
+                Value::Real(r) => Decimal::from_f64(*r)?,
+                Value::Decimal(d) => *d,
+                _ => return None,
+            };
+            let micros = d.round(6).ok()?.to_scaled(6)?;
+            let whole = temporal::time_of_number(i64::try_from(micros / MICROS as i128).ok()?)?;
+            Some((Time(whole.0 + (micros % MICROS as i128) as i64), false))
+        }
+        Value::Json(j) => match &**j {
+            Json::Time(x) => Some((*x, false)),
+            Json::DateTime(d) => Some((Time(d.time_part()), false)),
+            Json::Date(_) => Some((Time(0), false)),
+            Json::String(s) => temporal::parse_time(s.as_bytes()).map(|p| (p.value, p.truncated)),
+            _ => None,
+        },
+    }
+}
+
+/// An SQL value as a JSON scalar (no parsing: a text is a JSON string).
+pub fn to_json_scalar(v: &Value, t: &Type, env: &mut Env) -> Result<Arc<Json>> {
+    Ok(Arc::new(match v {
+        Value::Null => Json::Null,
+        Value::Int(n) => Json::Int(*n),
+        Value::UInt(n) => match t.kind {
+            Kind::Bit => Json::Opaque(16, crate::value::bit_bytes(*n, t.length)),
+            Kind::Enum | Kind::Set => {
+                let b = to_text(v, t, env);
+                Json::string(t.charset().decode_lossy(&b))
+            }
+            Kind::Year => Json::Opaque(13, to_text(v, t, env)),
+            _ => Json::UInt(*n),
+        },
+        Value::Real(r) => Json::Double(*r),
+        Value::Decimal(d) => Json::Decimal(*d),
+        Value::DateTime(d) if t.kind == Kind::Date => Json::Date(*d),
+        Value::DateTime(_) | Value::Timestamp(_) => Json::DateTime(local(v, env)),
+        Value::Time(x) => Json::Time(*x),
+        Value::Json(j) => return Ok(j.clone()),
+        Value::Bytes(b) if t.is_binary() => Json::Opaque(protocol_type(t), b.clone()),
+        Value::Bytes(b) if t.kind == Kind::Geometry => Json::Opaque(255, b.clone()),
+        Value::Bytes(b) => Json::string(t.charset().decode_lossy(b)),
+    }))
+}
+
+/// The protocol's number of a binary string type.
+fn protocol_type(t: &Type) -> u8 {
+    match t.kind {
+        Kind::Char => 254,
+        Kind::VarChar => 15,
+        Kind::TinyText => 249,
+        Kind::MediumText => 250,
+        Kind::LongText => 251,
+        _ => 252,
+    }
+}
+
+/// `CAST(text AS JSON)` and storing into a JSON column: a text is parsed.
+pub fn to_json(v: &Value, t: &Type, env: &mut Env) -> Result<Arc<Json>> {
+    match v {
+        Value::Bytes(b) if t.is_binary() => {
+            let _ = b;
+            Err(Error::new(3144, "Cannot create a JSON value from a string with CHARACTER SET 'binary'."))
+        }
+        Value::Bytes(b) if t.is_string() => Json::parse(&t.charset().decode_lossy(b)).map(Arc::new),
+        _ => to_json_scalar(v, t, env),
+    }
+}
+
+/// How many characters a type's text takes at most.
+pub fn text_width(t: &Type) -> u32 {
+    match t.kind {
+        Kind::Null => 0,
+        Kind::Decimal => t.length + (t.scale > 0) as u32 + (!t.unsigned) as u32 + (t.length == t.scale as u32) as u32,
+        Kind::Bit => t.length.div_ceil(8),
+        Kind::TinyText | Kind::Text | Kind::MediumText | Kind::LongText => t.length / t.charset().max_len(),
+        _ => t.length,
+    }
+}
+
+/// The string type a result of `bytes` bytes has: TEXT kinds by their capacity.
+pub fn text_type(bytes: u32, c: Collation) -> Type {
+    let (kind, length) = match bytes {
+        0..=255 => (Kind::TinyText, 255),
+        256..=65_535 => (Kind::Text, 65_535),
+        65_536..=16_777_215 => (Kind::MediumText, 16_777_215),
+        _ => (Kind::LongText, u32::MAX),
+    };
+    Type::string(kind, length, c)
+}
+
+/// `CAST(v AS to)`, and the conversion of results that must be of one type. NULL stays.
+pub fn cast(v: &Value, from: &Type, to: &Type, env: &mut Env) -> Result<Value> {
+    if v.is_null() {
+        return Ok(Value::Null);
+    }
+    Ok(match to.kind {
+        Kind::Null => Value::Null,
+        _ if to.is_integer() && to.kind != Kind::Year && to.kind != Kind::Bit => {
+            let n = to_i128(v, from, env)?;
+            if to.unsigned {
+                if n < 0 && matches!(v, Value::Bytes(_)) {
+                    env.warn(1105, "Cast to unsigned converted negative integer to its positive complement");
+                }
+                Value::UInt(n as u64)
+            } else {
+                if n > i64::MAX as i128 && matches!(v, Value::Bytes(_)) {
+                    env.warn(1105, "Cast to signed converted positive out-of-range integer to its negative complement");
+                }
+                Value::Int(n as i64)
+            }
+        }
+        Kind::Year => {
+            let n = match read_datetime(v, from, env) {
+                Some((d, _)) if from.is_temporal() => d.year as i128,
+                _ => to_i128(v, from, env)?,
+            };
+            match year_of(n, matches!(v, Value::Bytes(_))) {
+                Some(y) => Value::UInt(y),
+                None => {
+                    env.warn(1292, format!("Truncated incorrect YEAR value: '{n}'"));
+                    Value::Null
+                }
+            }
+        }
+        Kind::Bit => Value::UInt(to_i128(v, from, env)? as u64),
+        Kind::Decimal => {
+            let d = to_decimal(v, from, env)?;
+            let r = d.round(to.scale).unwrap_or(d);
+            if r.fits(to.length, to.scale) && !(to.unsigned && r.is_negative()) {
+                Value::Decimal(r)
+            } else {
+                let what = shown(&to_text(v, from, env), from);
+                env.strict(1264, format!("Out of range value for column '{what}' at row {}", env.row))?;
+                Value::Decimal(clamp_decimal(&r, to))
+            }
+        }
+        Kind::Float => Value::Real(to_f64(v, from, env)? as f32 as f64),
+        Kind::Double => Value::Real(to_f64(v, from, env)?),
+        Kind::Date => match datetime_for(v, from, "date", env)? {
+            Some(d) => Value::DateTime(d.date_part()),
+            None => Value::Null,
+        },
+        Kind::DateTime => match to_datetime(v, from, env)? {
+            Some(d) => d.round(to.scale, env.mode.time_truncate_fractional).map_or(Value::Null, Value::DateTime),
+            None => Value::Null,
+        },
+        Kind::Timestamp => match (v, to_datetime(v, from, env)?) {
+            (Value::Timestamp(_), _) => v.clone(),
+            (_, Some(d)) if d.is_zero() => Value::Timestamp(0),
+            (_, Some(d)) => Value::Timestamp(env.zone.to_utc(&d).0),
+            _ => Value::Null,
+        },
+        Kind::Time => match to_time(v, from, env)? {
+            Some(x) => Value::Time(Time(x.round(to.scale, env.mode.time_truncate_fractional).0.clamp(-MAX_TIME, MAX_TIME))),
+            None => Value::Null,
+        },
+        Kind::Json => Value::Json(to_json(v, from, env).map_err(|e| in_function(e, "cast_as_json"))?),
+        Kind::Geometry => match v {
+            Value::Bytes(_) => v.clone(),
+            _ => return Err(Error::new(1416, "Cannot get geometry object from data you send to the GEOMETRY field")),
+        },
+        Kind::Enum | Kind::Set => store(v, from, to, "", env)?,
+        _ => {
+            let b = convert_lossy(v, from, to.collation, env)?;
+            let limit = if to.is_blob() { b.len() } else { to.charset().offset(&b, to.length as usize) };
+            let mut out = b;
+            if limit < out.len() {
+                let what = if to.is_binary() { format!("BINARY({})", to.length) } else { format!("CHAR({})", to.length) };
+                incorrect(env, &what, &out, to)?;
+                out = out.slice(..limit);
+            }
+            // CAST(x AS BINARY(n)) fills up with zero bytes; CHAR(n) doesn't fill up.
+            if to.is_binary() && to.kind == Kind::Char && out.len() < to.length as usize {
+                if to.length as usize > env.max_allowed_packet {
+                    env.warn(1301, format!("Result of cast_as_binary() was larger than max_allowed_packet ({}) - truncated", env.max_allowed_packet));
+                    return Ok(Value::Null);
+                }
+                let mut p = out.to_vec();
+                p.resize(to.length as usize, 0);
+                out = Bytes::from(p);
+            }
+            Value::Bytes(out)
+        }
+    })
+}
+
+/// 3140 of a JSON text, with the function's name: "… in argument 1 to function f."
+pub fn in_function(mut e: Error, name: &str) -> Error {
+    if e.code == 3140 {
+        let at = e.message.find('"').unwrap_or(0);
+        e = Error::new(3141, format!("Invalid JSON text in argument 1 to function {name}: {}", &e.message[at..]));
+    }
+    e
+}
+
+/// `CONVERT(x USING cs)`: what the character set hasn't got becomes `?`.
+pub fn convert_lossy(v: &Value, from: &Type, to: Collation, env: &mut Env) -> Result<Bytes> {
+    let b = to_text(v, from, env);
+    let cs = text_collation(from, env).charset();
+    if cs == to.charset() || to == Collation::BINARY {
+        return Ok(b);
+    }
+    let (out, lost) = cs.convert(&b, to.charset());
+    if lost && cs == crate::charset::Charset::Binary {
+        env.strict(1300, format!("Invalid {} character string: '{}'", to.charset().name(), hex_plain(&b)))?;
+        return Ok(Bytes::from(out[..to.charset().valid_len(&out)].to_vec()));
+    }
+    Ok(Bytes::from(out))
+}
+
+fn hex_plain(b: &[u8]) -> String {
+    let mut s: String = b.iter().take(6).map(|x| format!("{x:02X}")).collect();
+    if b.len() > 6 {
+        s.push_str("...");
+    }
+    s
+}
+
+/// 1901 to 2155 and 0; one or two digits are 1970 to 2069 (0 as a number is 0000, as text 2000).
+fn year_of(n: i128, text: bool) -> Option<u64> {
+    match n {
+        0 if text => Some(2000),
+        0 => Some(0),
+        1..=69 => Some(n as u64 + 2000),
+        70..=99 => Some(n as u64 + 1900),
+        1901..=2155 => Some(n as u64),
+        _ => None,
+    }
+}
+
+fn clamp_decimal(d: &Decimal, t: &Type) -> Decimal {
+    let max = Decimal::max(t.length, t.scale);
+    match (d.is_negative(), t.unsigned) {
+        (true, true) => Decimal::from_i128(0, t.scale),
+        (true, false) => max.neg(),
+        _ => max,
+    }
+}
+
+/// Assigns `v` to column `name`: INSERT, UPDATE, and a changed column type's old values. The result is
+/// a value of `to`. NULL stays (NOT NULL is the table's concern).
+pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Result<Value> {
+    if v.is_null() {
+        return Ok(Value::Null);
+    }
+    if let (Value::Bytes(b), true, true) = (v, from.literal_bits, to.is_numeric()) {
+        return store(&Value::UInt(literal_number(b)), &Type::int(Kind::BigInt, true), to, name, env);
+    }
+    let at = |env: &Env| format!("for column '{name}' at row {}", env.row);
+    let range = |env: &mut Env| {
+        let m = format!("Out of range value {}", at(env));
+        env.strict(1264, m)
+    };
+    let cut = |env: &mut Env| {
+        let m = format!("Data truncated {}", at(env));
+        env.strict(1265, m)
+    };
+    let note = |env: &mut Env| {
+        let m = format!("Data truncated {}", at(env));
+        env.warnings.push(Level::Note, 1265, m);
+    };
+    Ok(match to.kind {
+        Kind::Null => Value::Null,
+        Kind::TinyInt | Kind::SmallInt | Kind::MediumInt | Kind::Int | Kind::BigInt => {
+            let n = match v {
+                Value::Int(n) => *n as i128,
+                Value::UInt(n) => *n as i128,
+                Value::Bytes(b) => {
+                    let a = ascii(b, from);
+                    let s = a.trim_ascii_start();
+                    let len = number_len(s);
+                    if len == 0 {
+                        let m = format!("Incorrect integer value: '{}' {}", shown(b, from), at(env));
+                        env.strict(1366, m)?;
+                        0
+                    } else {
+                        if !trim(&s[len..]).is_empty() {
+                            cut(env)?;
+                        }
+                        match Decimal::parse_clamped(&s[..len]) {
+                            Some((d, _, _)) => whole(&d),
+                            None => 0,
+                        }
+                    }
+                }
+                Value::Real(r) => r.round_ties_even() as i128,
+                Value::Json(_) => json_number(v, from, "INTEGER", name, env)?.round().clamp(-1e30, 1e30) as i128,
+                _ => whole(&to_decimal(v, from, env)?),
+            };
+            let (lo, hi) = to.int_range();
+            let c = n.clamp(lo as i128, hi as i128);
+            if c != n {
+                range(env)?;
+            }
+            if to.unsigned { Value::UInt(c as u64) } else { Value::Int(c as i64) }
+        }
+        Kind::Year => {
+            let (n, text) = match v {
+                Value::Bytes(b) => {
+                    let (n, all) = parse_int(&ascii(b, from));
+                    if !all {
+                        let m = format!("Incorrect integer value: '{}' {}", shown(b, from), at(env));
+                        env.strict(1366, m)?;
+                    }
+                    (n, trim(b).len() < 4)
+                }
+                Value::DateTime(_) | Value::Timestamp(_) => (local(v, env).year as i128, false),
+                _ => (to_i128(v, from, env)?, false),
+            };
+            match year_of(n, text) {
+                Some(y) => Value::UInt(y),
+                None => {
+                    range(env)?;
+                    Value::UInt(0)
+                }
+            }
+        }
+        Kind::Bit => {
+            let n = match v {
+                Value::Bytes(b) => {
+                    let sig = b.iter().skip_while(|x| **x == 0).count();
+                    if sig > 8 { None } else { Some(b[b.len() - sig..].iter().fold(0u64, |n, x| n << 8 | *x as u64)) }
+                }
+                _ => Some(to_i128(v, from, env)? as u64),
+            };
+            let max = to.int_range().1;
+            match n.filter(|n| *n <= max) {
+                Some(n) => Value::UInt(n),
+                None => {
+                    let m = format!("Data too long {}", at(env));
+                    env.strict(1406, m)?;
+                    Value::UInt(max)
+                }
+            }
+        }
+        Kind::Float | Kind::Double => {
+            let mut r = match v {
+                Value::Bytes(b) => {
+                    let (r, all) = parse_real(&ascii(b, from));
+                    if !all {
+                        cut(env)?;
+                    }
+                    r
+                }
+                Value::Json(_) => json_number(v, from, "DOUBLE", name, env)?,
+                _ => to_f64(v, from, env)?,
+            };
+            if to.unsigned && r < 0.0 {
+                range(env)?;
+                r = 0.0;
+            }
+            if to.scale != NOT_FIXED {
+                let p = 10f64.powi(to.scale as i32);
+                let rounded = (r * p).round_ties_even() / p;
+                let max = 10f64.powi(to.length as i32 - to.scale as i32) - 1.0 / p;
+                r = rounded.clamp(-max, max);
+                if r != rounded {
+                    range(env)?;
+                }
+            }
+            if to.kind == Kind::Float {
+                if r.abs() > f32::MAX as f64 {
+                    range(env)?;
+                    r = (f32::MAX as f64).copysign(r);
+                }
+                r = r as f32 as f64;
+            }
+            Value::Real(r)
+        }
+        Kind::Decimal => {
+            let d = match v {
+                Value::Bytes(b) => {
+                    let a = ascii(b, from);
+                    let s = a.trim_ascii_start();
+                    match Decimal::parse_clamped(s) {
+                        Some((d, _, true)) => {
+                            range(env)?;
+                            return Ok(Value::Decimal(clamp_decimal(&d, to)));
+                        }
+                        Some((d, n, false)) => {
+                            if !trim(&s[n..]).is_empty() {
+                                cut(env)?;
+                            }
+                            d
+                        }
+                        None => {
+                            let m = format!("Incorrect decimal value: '{}' {}", shown(b, from), at(env));
+                            env.strict(1366, m)?;
+                            Decimal::ZERO
+                        }
+                    }
+                }
+                Value::Json(_) => to_json_decimal(v, from, name, env)?,
+                _ => to_decimal(v, from, env)?,
+            };
+            let r = d.round(to.scale).unwrap_or(d);
+            if to.unsigned && r.is_negative() || !r.fits(to.length, to.scale) {
+                range(env)?;
+                return Ok(Value::Decimal(clamp_decimal(&r, to)));
+            }
+            if r != d {
+                note(env);
+            }
+            Value::Decimal(r)
+        }
+        Kind::Date | Kind::DateTime | Kind::Timestamp => {
+            let what = match to.kind {
+                Kind::Date => "date",
+                _ => "datetime",
+            };
+            let zero = |to: &Type| if to.kind == Kind::Timestamp { Value::Timestamp(0) } else { Value::DateTime(DateTime::ZERO) };
+            let bad = |env: &mut Env| -> Result<()> {
+                let s = shown(&to_text(v, from, env), from);
+                let m = format!("Incorrect {what} value: '{s}' {}", at(env));
+                env.strict(1292, m)
+            };
+            if let (Value::Timestamp(x), Kind::Timestamp) = (v, to.kind) {
+                return Ok(Value::Timestamp(round_micros(*x, to.scale, env.mode.time_truncate_fractional)));
+            }
+            let Some((d, truncated)) = read_datetime(v, from, env) else {
+                bad(env)?;
+                return Ok(zero(to));
+            };
+            if truncated {
+                cut(env)?;
+            }
+            if to.kind == Kind::Date {
+                if d.time_part() != 0 && !matches!(v, Value::Time(_)) {
+                    note(env);
+                }
+                return Ok(Value::DateTime(d.date_part()));
+            }
+            let Some(d) = d.round(to.scale, env.mode.time_truncate_fractional) else {
+                bad(env)?;
+                return Ok(zero(to));
+            };
+            if to.kind == Kind::DateTime {
+                return Ok(Value::DateTime(d));
+            }
+            if d.is_zero() {
+                return Ok(Value::Timestamp(0));
+            }
+            let (utc, exists) = env.zone.to_utc(&d);
+            // 1970-01-01 00:00:01 to 2038-01-19 03:14:07.999999 in UTC.
+            if d.has_zero_part() || !(MICROS..(1i64 << 31) * MICROS).contains(&utc) {
+                bad(env)?;
+                return Ok(Value::Timestamp(0));
+            }
+            if !exists {
+                bad(env)?;
+            }
+            Value::Timestamp(utc)
+        }
+        Kind::Time => {
+            let Some((x, truncated)) = read_time(v, from, env) else {
+                let s = shown(&to_text(v, from, env), from);
+                let m = format!("Incorrect time value: '{s}' {}", at(env));
+                env.strict(1292, m)?;
+                return Ok(Value::Time(Time(0)));
+            };
+            if truncated {
+                cut(env)?;
+            }
+            if from.has_date() && local(v, env).date_part() != DateTime::ZERO {
+                note(env);
+            }
+            let r = x.round(to.scale, env.mode.time_truncate_fractional);
+            let c = Time(r.0.clamp(-MAX_TIME, MAX_TIME));
+            if c != r {
+                range(env)?;
+            }
+            Value::Time(c)
+        }
+        Kind::Enum => {
+            let members = to.members.as_deref().unwrap_or(&[]);
+            let n = match v {
+                Value::Int(_) | Value::UInt(_) | Value::Real(_) | Value::Decimal(_) if !matches!(from.kind, Kind::Enum | Kind::Set) => {
+                    let n = to_i128(v, from, env)?;
+                    if n >= 1 && n <= members.len() as i128 { Some(n as u64) } else { None }
+                }
+                _ => {
+                    let b = convert_lossy(v, from, to.collation, env)?;
+                    let cs = to.charset();
+                    let end = trimmed(&b, cs);
+                    members.iter().position(|m| to.collation.eq(m, &b[..end])).map(|i| i as u64 + 1).or_else(|| {
+                        // A number in quotes is a member's place when no member reads so.
+                        let n: u64 = std::str::from_utf8(&ascii(&b, to)).ok()?.parse().ok()?;
+                        (1..=members.len() as u64).contains(&n).then_some(n)
+                    })
+                }
+            };
+            match n {
+                Some(n) => Value::UInt(n),
+                None => {
+                    cut(env)?;
+                    Value::UInt(0)
+                }
+            }
+        }
+        Kind::Set => {
+            let members = to.members.as_deref().unwrap_or(&[]);
+            let all = if members.len() >= 64 { u64::MAX } else { (1 << members.len()) - 1 };
+            let (bits, ok) = match v {
+                Value::Int(_) | Value::UInt(_) | Value::Real(_) | Value::Decimal(_) if !matches!(from.kind, Kind::Enum | Kind::Set) => {
+                    let n = to_i128(v, from, env)? as u64;
+                    (n & all, n & !all == 0)
+                }
+                _ => {
+                    let b = convert_lossy(v, from, to.collation, env)?;
+                    set_bits(&b, to, members, all)
+                }
+            };
+            if !ok {
+                cut(env)?;
+            }
+            Value::UInt(bits)
+        }
+        Kind::Json => {
+            if from.is_string() || !matches!(v, Value::Json(_)) {
+                let j = to_json(v, from, env).map_err(|mut e| {
+                    if e.code == 3140 {
+                        e.message.pop();
+                        e.message.push_str(&format!(" in value for column '{name}'."));
+                    }
+                    e
+                })?;
+                Value::Json(j)
+            } else {
+                v.clone()
+            }
+        }
+        Kind::Geometry => match v {
+            Value::Bytes(_) if from.kind == Kind::Geometry => v.clone(),
+            _ => return Err(Error::new(1416, "Cannot get geometry object from data you send to the GEOMETRY field")),
+        },
+        _ => Value::Bytes(store_string(v, from, to, name, env)?),
+    })
+}
+
+fn whole(d: &Decimal) -> i128 {
+    d.to_i128().unwrap_or(if d.is_negative() { i128::MIN } else { i128::MAX })
+}
+
+fn round_micros(x: i64, fsp: u8, truncate: bool) -> i64 {
+    Time(x).round(fsp, truncate).0
+}
+
+fn json_number(v: &Value, from: &Type, what: &str, name: &str, env: &mut Env) -> Result<f64> {
+    let Value::Json(j) = v else { return to_f64(v, from, env) };
+    match &**j {
+        Json::Bool(b) => Ok(*b as u8 as f64),
+        Json::String(s) => {
+            let (r, all) = parse_real(s.as_bytes());
+            if !all {
+                env.strict(3156, format!("Invalid JSON value for CAST to {what} from column {name} at row {}", env.row))?;
+            }
+            Ok(r)
+        }
+        j => match j.number() {
+            Some(n) => Ok(n.as_f64()),
+            None => {
+                env.strict(3156, format!("Invalid JSON value for CAST to {what} from column {name} at row {}", env.row))?;
+                Ok(0.0)
+            }
+        },
+    }
+}
+
+fn to_json_decimal(v: &Value, from: &Type, name: &str, env: &mut Env) -> Result<Decimal> {
+    match v {
+        Value::Json(j) if j.number().is_some() || matches!(**j, Json::Bool(_)) => to_decimal(v, from, env),
+        _ => Ok(Decimal::from_f64(json_number(v, from, "DECIMAL", name, env)?).unwrap_or(Decimal::ZERO)),
+    }
+}
+
+/// The end of a string without the spaces it ends with.
+fn trimmed(b: &[u8], cs: crate::charset::Charset) -> usize {
+    let mut space = Vec::new();
+    cs.push(' ', &mut space);
+    let mut end = b.len();
+    while end >= space.len() && b[..end].ends_with(&space) {
+        end -= space.len();
+    }
+    end
+}
+
+fn set_bits(b: &[u8], t: &Type, members: &[Arc<[u8]>], all: u64) -> (u64, bool) {
+    if b.is_empty() {
+        return (0, true);
+    }
+    let cs = t.charset();
+    let mut comma = Vec::new();
+    cs.push(',', &mut comma);
+    let (mut bits, mut ok) = (0, true);
+    let mut rest = b;
+    loop {
+        let cut = memchr::memmem::find(rest, &comma).unwrap_or(rest.len());
+        let one = &rest[..cut];
+        match members.iter().position(|m| t.collation.eq(m, &one[..trimmed(one, cs)])) {
+            Some(i) => bits |= 1 << i,
+            None => ok = false,
+        }
+        if cut == rest.len() {
+            break;
+        }
+        rest = &rest[cut + comma.len()..];
+    }
+    if !ok && bits == 0 {
+        // A number in quotes is the bits themselves.
+        if let Some(n) = std::str::from_utf8(b).ok().and_then(|s| s.parse::<u64>().ok()) {
+            return (n & all, n & !all == 0);
+        }
+    }
+    (bits, ok)
+}
+
+fn store_string(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Result<Bytes> {
+    let b = to_text(v, from, env);
+    let (cs, target) = (text_collation(from, env).charset(), to.charset());
+    let mut out = b.clone();
+    if cs != target && target != crate::charset::Charset::Binary {
+        let (conv, lost) = cs.convert(&b, target);
+        if lost {
+            let bad = first_lost(&b, cs, target);
+            let m = format!("Incorrect string value: '{}' for column '{name}' at row {}", hex_shown(&b[bad..]), env.row);
+            env.strict(1366, m)?;
+        }
+        out = Bytes::from(conv);
+    } else if cs == target {
+        let ok = target.valid_len(&out);
+        if ok < out.len() {
+            let m = format!("Incorrect string value: '{}' for column '{name}' at row {}", hex_shown(&out[ok..]), env.row);
+            env.strict(1366, m)?;
+            out = out.slice(..ok);
+        }
+    }
+    let limit = if to.is_blob() {
+        let max = to.length as usize;
+        if out.len() <= max { out.len() } else { max - (max - target.valid_len(&out[..max])) }
+    } else {
+        target.offset(&out, to.length as usize)
+    };
+    if limit < out.len() {
+        let spaces_only = !to.is_binary() && trimmed(&out, target) <= limit;
+        if spaces_only {
+            if to.kind != Kind::Char {
+                let m = format!("Data truncated for column '{name}' at row {}", env.row);
+                env.warnings.push(Level::Note, 1265, m);
+            }
+        } else {
+            let (code, m) = if env.writing && env.mode.strict {
+                (1406, format!("Data too long for column '{name}' at row {}", env.row))
+            } else {
+                (1265, format!("Data truncated for column '{name}' at row {}", env.row))
+            };
+            env.strict(code, m)?;
+        }
+        out = out.slice(..limit);
+    }
+    if to.kind == Kind::Char {
+        if to.is_binary() {
+            if out.len() < to.length as usize {
+                let mut p = out.to_vec();
+                p.resize(to.length as usize, 0);
+                return Ok(Bytes::from(p));
+            }
+        } else if !env.mode.pad_char_to_full_length {
+            // CHAR comes back without the spaces it was filled up with.
+            let end = trimmed(&out, target);
+            return Ok(out.slice(..end));
+        }
+    }
+    Ok(out)
+}
+
+fn first_lost(b: &[u8], from: crate::charset::Charset, to: crate::charset::Charset) -> usize {
+    let mut at = 0;
+    while at < b.len() {
+        match from.next(&b[at..]) {
+            Some((c, n)) if to.push(c, &mut Vec::new()) => at += n,
+            _ => return at,
+        }
+    }
+    0
+}
