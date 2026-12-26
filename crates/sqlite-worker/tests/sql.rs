@@ -137,7 +137,7 @@ async fn random_statements_answer_as_in_plain_sqlite() {
             }
             assert_eq!(c.state().autocommit, real.is_autocommit(), "seed {seed}, statement {i}: {sql}");
             if let Ok(a) = &ours
-                && a.ran.rows_written > 0
+                && a.ran.changes > 0
             {
                 assert_eq!(a.ran.changes, real.changes(), "{sql}");
                 assert_eq!(a.ran.last_insert_rowid, one(&mut c, "SELECT last_insert_rowid()").await.as_i64(), "{sql}");
