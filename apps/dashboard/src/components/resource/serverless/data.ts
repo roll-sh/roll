@@ -219,11 +219,14 @@ export function useDatabase(p: Product, ref: string, may: Can) {
   return { heard: own, page, lost };
 }
 
-/** Says that it's deleted, with the way back. */
+/** Says that it's deleted, with the way back. `done`: what else has to be as it was. */
 export function offerBack(p: Product, d: Pick<Db, "id" | "name">, done: () => unknown) {
   const back = () =>
     void p.api.undelete(d.id).then(
-      () => (void done(), showNotice({ text: `${d.name} is back` })),
+      async () => {
+        await done();
+        showNotice({ text: `${d.name} is back` });
+      },
       (e) => noticeFailed(`Couldn't bring ${d.name} back`, e),
     );
   showNotice({ text: `${d.name} is deleted`, action: { label: "Bring it back", run: back } });
