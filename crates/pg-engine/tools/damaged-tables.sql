@@ -1,6 +1,7 @@
 -- Tables that two concurrent transactions' DDL damaged before `txn/catmerge.rs` merged a table's
 -- changes by what they are: run it in each database, as a superuser. It only reads (every row of every
--- table, several times). No rows and no warnings: nothing found.
+-- table, several times). No rows and no warnings: nothing found, in what it looks at (the end of
+-- this comment says what it doesn't).
 --
 --   twice      a column is there twice: both transactions changed it. The later one is the extra: the
 --              rows hold nothing in it but what was written since.
@@ -32,6 +33,8 @@
 --              that waited for another session's UPDATE of the row wrote back what it had read before: that
 --              UPDATE is lost, and its values are what the index still holds. Read them from it before REINDEX:
 --              SET enable_seqscan = off; SET enable_bitmapscan = off; SELECT col FROM t WHERE col IS NOT NULL.
+--              Or CREATE INDEX CONCURRENTLY or REINDEX CONCURRENTLY built it, before cand/a371-7, while others wrote the
+--              table: the rows are right then, and REINDEX is all it needs (`missing` and `entries` too).
 --   outside    rows in a partition that its bounds don't let in: written by one that didn't know them.
 --   orphans    rows whose foreign key refers to no row. (Before cand/a370-5 a DELETE or UPDATE of the
 --              referenced row didn't find them through an index on a char(n) or an ICU collation's text.)
@@ -50,6 +53,13 @@
 --
 -- What leaves no trace: columns of one type that changed places without a NOT NULL of their own, and
 -- values lost to a new column's default or NULL. Compare those with what the application wrote.
+--
+-- NOT LOOKED AT is not the same as not damaged. VACUUM the database first: without it the planner takes another index
+-- for many. What an index holds is read of btree indexes only. One the planner still takes another for (two of the
+-- same columns, say) is named in a NOTICE with the REINDEX that makes it right. So is every hash, hnsw and ivfflat
+-- index: those can lack rows too if they were built CONCURRENTLY while others wrote the table (before cand/a371-7;
+-- hnsw and ivfflat before cand/a371-9), and nothing here can tell. GIN, GiST, SP-GiST and BRIN indexes aren't looked at
+-- either, and needn't be for that: their scans read the table's rows. Nor are the indexes of temporary and of TOAST tables.
 SELECT 'twice' AS found, attrelid::regclass AS table, quote_ident(attname) AS column,
        'positions ' || string_agg(attnum::text, ', ' ORDER BY attnum) AS detail
 FROM pg_attribute a JOIN pg_class c ON c.oid = attrelid
@@ -121,9 +131,13 @@ BEGIN
 END $$;
 
 DO $$
-DECLARE i record; keys text; cond text; n bigint; m bigint; a numeric; b numeric; plan json;
+DECLARE i record; keys text; cond text; n bigint; m bigint; a numeric; b numeric; plan json; cols text; way text; names text;
 BEGIN
-  FOR i IN SELECT x.indexrelid::regclass AS ix, x.indrelid::regclass AS t, c.relname AS name, x.indisunique AS uniq, x.indnullsnotdistinct AS nnd, c.relkind = 'I' AS parted,
+  FOR i IN SELECT x.indexrelid::regclass AS ix, x.indrelid::regclass AS t, amname FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid JOIN pg_am a ON a.oid = c.relam
+           WHERE x.indexrelid >= 16384 AND c.relkind = 'i' AND amname IN ('hash', 'hnsw', 'ivfflat') AND indisvalid AND c.relpersistence <> 't' ORDER BY 1 LOOP
+    RAISE NOTICE 'not looked at: % of %, a % index. If it was built CONCURRENTLY: REINDEX INDEX %;', i.ix, i.t, i.amname, i.ix;
+  END LOOP;
+  FOR i IN SELECT x.indexrelid::regclass AS ix, x.indnatts AS natts, x.indrelid::regclass AS t, c.relname AS name, x.indisunique AS uniq, x.indnullsnotdistinct AS nnd, c.relkind = 'I' AS parted,
                   x.indnkeyatts AS n, x.indexrelid AS oid, x.indkey[0] AS first, coalesce(pg_get_expr(indpred, indrelid), 'true') AS pred
            FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid JOIN pg_am a ON a.oid = c.relam
            WHERE x.indexrelid >= 16384 AND (c.relkind = 'i' OR c.relkind = 'I' AND indisunique) AND amname = 'btree' AND indisvalid AND indisready
@@ -139,14 +153,25 @@ BEGIN
       END IF;
     END IF;
     CONTINUE WHEN i.first = 0 OR i.parted;
-    -- (How many rows, and what they hold in the index's first column: an index-only scan says what the entries do.)
-    cond := format('SELECT count(*), sum(hashtextextended(%3$s::text, 0)::numeric) FROM %1$s WHERE (%2$s) AND %3$s IS NOT NULL', i.t, i.pred, pg_get_indexdef(i.oid, 1, false));
-    EXECUTE cond INTO n, a;
-    PERFORM set_config('enable_indexscan', 'on', true), set_config('enable_indexonlyscan', 'on', true), set_config('enable_seqscan', 'off', true);
+    -- (How many rows, and what they hold in the index's columns: an index-only scan says what the entries do. In the
+    -- index's order and without a sort, so that no index of fewer or other columns is taken.)
+    SELECT string_agg(pg_get_indexdef(i.oid, k, false), ', '), string_agg('c' || k, ', '),
+           string_agg(CASE WHEN k <= i.n THEN format('%s%s%s', pg_get_indexdef(i.oid, k, false), CASE WHEN pg_index_column_has_property(i.ix, k, 'desc') THEN ' DESC' ELSE '' END,
+                                                     CASE WHEN pg_index_column_has_property(i.ix, k, 'nulls_first') THEN ' NULLS FIRST' ELSE ' NULLS LAST' END) END, ', ')
+      INTO cols, names, way FROM generate_series(1, i.natts) k WHERE (SELECT indkey[k - 1] FROM pg_index WHERE indexrelid = i.oid) <> 0;
+    cond := format('SELECT count(*), sum(hashtextextended(ROW(%s)::text, 0)::numeric) FROM (SELECT %s FROM %s WHERE (%s) AND %s IS NOT NULL', names, cols, i.t, i.pred, pg_get_indexdef(i.oid, 1, false));
+    EXECUTE format('%s OFFSET 0) x(%s)', cond, names) INTO n, a;
+    cond := format('%s ORDER BY %s OFFSET 0) x(%s)', cond, way, names);
+    m := NULL;
+    PERFORM set_config('enable_indexscan', 'on', true), set_config('enable_indexonlyscan', 'on', true), set_config('enable_seqscan', 'off', true), set_config('enable_sort', 'off', true);
     EXECUTE 'EXPLAIN (FORMAT JSON) ' || cond INTO plan;
-    -- (Another index may be the cheaper one for it: this one is then not looked at.)
-    CONTINUE WHEN position(format('"Index Name": "%s"', i.name) IN plan::text) = 0;
-    EXECUTE cond INTO m, b;
+    IF position(format('"Index Name": %s', to_json(i.name::text)) IN plan::text) = 0 THEN
+      RAISE NOTICE 'not looked at: % of %, another index stands in for it (not after a VACUUM, maybe). REINDEX INDEX %;', i.ix, i.t, i.ix;
+    ELSE
+      EXECUTE cond INTO m, b;
+    END IF;
+    PERFORM set_config('enable_sort', 'on', true);
+    CONTINUE WHEN m IS NULL;
     IF m < n THEN
       RAISE WARNING 'missing: % of %: % rows of %', i.ix, i.t, m, n;
     ELSIF m > n THEN
@@ -190,7 +215,7 @@ BEGIN
     BEGIN
       EXECUTE 'EXPLAIN (FORMAT JSON) ' || q INTO plan;
       IF NOT jsonb_path_exists(plan::jsonb, '$.** ? (@."Index Name" == $ix && @."Index Cond" like_regex " = ")', jsonb_build_object('ix', i.name)) THEN
-        RAISE NOTICE 'entries: % of % not looked at: another index is cheaper for its keys', i.ix, i.t;
+        RAISE NOTICE 'entries: % of % not looked at: another index is cheaper for its keys. REINDEX INDEX %;', i.ix, i.t, i.ix;
         CONTINUE;
       END IF;
       EXECUTE q INTO n;

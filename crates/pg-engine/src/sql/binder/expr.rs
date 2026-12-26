@@ -4676,6 +4676,10 @@ impl Binder<'_, '_> {
     ) -> Result<(Arc<Plan>, Vec<OutCol>, Vec<Expr>)> {
         let ((plan, cols), params) =
             crate::stack::guard(|| self.in_level(|b| b.bind_select_node(n)))?;
+        #[cfg(debug_assertions)]
+        if !self.deparse {
+            crate::sql::paths::deepen::assert_numbered(&plan, &params);
+        }
         Ok((Arc::new(plan), cols, params))
     }
 

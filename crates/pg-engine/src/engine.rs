@@ -2156,7 +2156,7 @@ impl Engine {
                             Self::change_catalog(db, "an index kept as it was", |c| {
                                 c.unbuilt_indexes.remove(oid);
                                 if let Some(ix) = c.index(*oid).map(|ix| (**ix).clone()) {
-                                    c.put_index(crate::catalog::Index { valid: true, not_ready: false, ..ix });
+                                    c.put_index(crate::catalog::Index { valid: true, not_ready: false, dead: false, ..ix });
                                 }
                             })?;
                             warn!(database = %db.name, index = %n, error = %e.message, detail = ?e.detail, "index kept as it was: it could not be built again. That matters only if a function it calls compares enums or char(n) values inside an array, a row or a range: then mend what the error says ({FIND_NAMES}) and REINDEX it");

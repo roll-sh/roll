@@ -6557,15 +6557,6 @@ impl Binder<'_, '_> {
             let l = self.bind_from_item(j.larg.as_deref().unwrap(), locking);
             self.unscanned -= lnever as u32;
             let (mut lp, lscope, mut lparams) = l?;
-            // (Values of the queries around only: read as they are, as the ON clause reads its.)
-            let around = |e: &Expr| {
-                let mut fine = true;
-                e.walk(&mut |x| fine &= !matches!(x, Expr::Col(..) | Expr::Subquery(_)) && !matches!(x, Expr::Outer(1, k, _) if *k >= OUTER_ITEM_MARK));
-                fine && !e.is_volatile()
-            };
-            if !self.deparse && !lparams.is_empty() && lparams.iter().all(around) && !crate::sql::plan::deferred_lateral(&lp) {
-                crate::sql::paths::deepen::without(&mut lp, &std::mem::take(&mut lparams));
-            }
             let mut visible = lscope.clone();
             // (A RIGHT / FULL join's right side can't reference its left one.)
             if matches!(kind, JoinKind::Right | JoinKind::Full) {
@@ -6593,7 +6584,7 @@ impl Binder<'_, '_> {
             self.unscanned += rnever as u32;
             let r = self.bind_from_item(j.rarg.as_deref().unwrap(), locking);
             self.unscanned -= rnever as u32;
-            let (rp, rscope, rparams) = r?;
+            let (mut rp, rscope, mut rparams) = r?;
             // The right side's references to them: the item's parameters after the left
             // side's, renumbered; with them, the enclosing query's values it reads come
             // through the item's parameters too (the join the item is the right side of
@@ -6603,6 +6594,16 @@ impl Binder<'_, '_> {
                 e.walk(&mut |x| hit |= matches!(x, Expr::Outer(1, k, _) if *k >= OUTER_ITEM_MARK));
                 hit
             });
+            // (Values of the queries around only: read as they are, as the ON clause reads its. Not where the right side reads an item
+            // further left: the join runs in a row passed to it then, and these come through that as well.)
+            let around = |e: &Expr| {
+                let mut fine = true;
+                e.walk(&mut |x| fine &= !matches!(x, Expr::Col(..) | Expr::Subquery(_)) && !matches!(x, Expr::Outer(1, k, _) if *k >= OUTER_ITEM_MARK));
+                fine && !e.is_volatile()
+            };
+            if !reads_items && !self.deparse && !lparams.is_empty() && lparams.iter().all(around) && !crate::sql::plan::deferred_lateral(&lp) {
+                crate::sql::paths::deepen::without(&mut lp, &std::mem::take(&mut lparams));
+            }
             // (Where the item has parameters, whatever it reads of the enclosing query comes
             // through them, its ON clause's values too, below.)
             fn slotted(e: Expr, params: &mut Vec<Expr>, outer_vals: &[Expr]) -> Expr {
@@ -6623,6 +6624,13 @@ impl Binder<'_, '_> {
                     })
                 })
                 .unwrap()
+            }
+            // (Either side too that reads the enclosing row by itself, a join whose ON clause does, say: no list of its own till now.)
+            if reads_items && lparams.is_empty() {
+                lparams = listed(&mut lp);
+            }
+            if !lparams.is_empty() && rparams.is_empty() {
+                rparams = listed(&mut rp);
             }
             let rparams: Vec<Expr> = if reads_items || !lparams.is_empty() {
                 rparams.into_iter().map(|e| slotted(e, &mut lparams, &outer_vals)).collect()
@@ -7254,7 +7262,13 @@ fn reassociate_lateral(left: Plan, item: Plan, params: Vec<Expr>) -> std::result
     else {
         return Err(Box::new((left, item, params)));
     };
-    if meta.from_call.is_some() || params.is_empty() {
+    // (A right side's hash key can't read `left`'s row.)
+    let keyed = hash.as_ref().is_some_and(|(_, rk)| rk.iter().any(Expr::has_outer_refs));
+    // (Nor is an item flattened that reads anything but what it is passed: asked before a value is changed.)
+    let known = |p: &Plan| {
+        crate::sql::paths::deepen::read_when_run(p).iter().all(|(k, t)| params.get(*k).is_some_and(|e| Expr::stands_for(e, t)))
+    };
+    if meta.from_call.is_some() || params.is_empty() || keyed || !known(&l) || rparams.is_empty() && !known(&r) {
         return Err(Box::new((
             left,
             Plan::Join { kind, left: l, right: r, cond, hash, params: rparams, nleft: nl, nright: nr, meta },
@@ -7262,7 +7276,11 @@ fn reassociate_lateral(left: Plan, item: Plan, params: Vec<Expr>) -> std::result
         )));
     }
     let na = width(&left);
-    let lp = if crate::exec::reads_enclosing(&l, 0) { params.clone() } else { Vec::new() };
+    // (What each side reads of the item's row by itself, a clause pushed down into it say: the enclosing query's values by their own
+    // places, or passed to it if one is `left`'s.)
+    let (mut l, mut r) = (l, r);
+    let lp = passed_on(Arc::make_mut(&mut l), &params);
+    let direct = if rparams.is_empty() { passed_on(Arc::make_mut(&mut r), &params) } else { Vec::new() };
     let inner = Plan::Join {
         kind: JoinKind::Inner,
         left: Arc::new(left),
@@ -7284,10 +7302,13 @@ fn reassociate_lateral(left: Plan, item: Plan, params: Vec<Expr>) -> std::result
         })
         .unwrap()
     };
-    let rparams: Vec<Expr> = rparams.into_iter().map(lift).collect();
-    let cond = cond.map(|c| c.shift_cols(na as isize));
-    let hash = hash.map(|(lk, rk)| (lk.into_iter().map(|e| e.shift_cols(na as isize)).collect(), rk));
+    let rparams: Vec<Expr> = if rparams.is_empty() { direct } else { rparams.into_iter().map(lift).collect() };
+    // (Its clauses read the values passed to it as well: over the joined row those are `left`'s, or the enclosing query's.)
+    let cond = cond.map(lift);
+    let hash = hash.map(|(lk, rk)| (lk.into_iter().map(lift).collect(), rk));
     let mut meta = meta;
+    meta.ec_written = std::mem::take(&mut meta.ec_written).into_iter().map(lift).collect();
+    meta.on_written = std::mem::take(&mut meta.on_written).into_iter().map(lift).collect();
     meta.kept = meta.kept.iter().map(|c| c + na).collect();
     meta.pushed = meta.pushed.iter().map(|c| c + na).collect();
     Ok(Plan::Join {
@@ -7301,6 +7322,28 @@ fn reassociate_lateral(left: Plan, item: Plan, params: Vec<Expr>) -> std::result
         nright: nr,
         meta,
     })
+}
+
+/// The values of the enclosing row plan `p` reads by itself, as the list of an item that is passed them: it reads that from now on.
+fn listed(p: &mut Plan) -> Vec<Expr> {
+    crate::sql::paths::deepen::listed(p).into_iter().map(|(k, t)| Expr::Outer(1, k, t)).collect()
+}
+
+/// Plan `p`, which reads the row its item is passed (`params`), where that row is gone: the parameters it needs from now on, none when
+/// all it read are the enclosing query's values, which it then reads itself.
+fn passed_on(p: &mut Plan, params: &[Expr]) -> Vec<Expr> {
+    use crate::sql::paths::deepen;
+    // (None: a value of a row that went before, in a clause kept as it was written, which nothing runs: `reassociate_lateral` asked.)
+    let read = deepen::listed(p);
+    let vals: Vec<Option<&Expr>> = read.iter().map(|(k, t)| params.get(*k).filter(|e| Expr::stands_for(e, t))).collect();
+    if vals.iter().flatten().any(|e| !matches!(e, Expr::Outer(1, ..))) {
+        return vals.iter().zip(&read).map(|(e, (_, t))| e.cloned().unwrap_or(Expr::Const(Value::Null, t.clone()))).collect();
+    }
+    deepen::placed(p, &|i| match vals[i] {
+        Some(Expr::Outer(_, k, _)) => *k,
+        _ => read[i].0,
+    });
+    Vec::new()
 }
 
 /// A FROM item left of a join, as its right side's LATERAL references read it before the
