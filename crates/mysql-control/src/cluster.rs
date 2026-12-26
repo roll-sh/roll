@@ -323,6 +323,53 @@ mod tests {
         [&(body.len() as u32).to_le_bytes()[..], &body].concat()
     }
 
+    /// Lost, held by another node, given back so that nothing is written down of it any more, and taken
+    /// again: that is another stay, however alike the two leases look.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lease_that_is_back_isnt_the_one_that_was_lost() {
+        use roll_cluster::{ClusterConfig, Memory, MemoryStore};
+        let store = MemoryStore::new();
+        let join = async |name: &'static str| {
+            let backend = Box::new(Memory::new(store.clone()));
+            let cfg = ClusterConfig::for_tests(name, format!("http://{name}"), b"a secret of the cluster".to_vec());
+            tokio::task::spawn_blocking(move || Cluster::join(backend, cfg)).await.unwrap().unwrap()
+        };
+        let (a, b) = (join("a").await, join("b").await);
+        // Whoever asks first may not be where the key belongs: taken outright.
+        let take = async |c: &Arc<Cluster>| {
+            let c = c.clone();
+            loop {
+                let c = c.clone();
+                if tokio::task::spawn_blocking(move || c.acquire(&key("my-1"))).await.unwrap().unwrap().is_some() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let until = async |what: &str, is: &dyn Fn() -> bool| {
+            let done = async { while !is() { tokio::time::sleep(Duration::from_millis(5)).await } };
+            tokio::time::timeout(Duration::from_secs(10), done).await.unwrap_or_else(|_| panic!("{what}"));
+        };
+        take(&a).await;
+        let first = Leases(a.clone()).claim("my-1").await.ok().unwrap();
+        assert!(first.holds());
+        a.fault_freeze(true);
+        until("it runs out", &|| !a.owns(&key("my-1"))).await;
+        assert!(!first.holds());
+        take(&b).await;
+        let second = Leases(b.clone()).claim("my-1").await.ok().unwrap();
+        assert!(second.holds() && !first.holds());
+        b.retire(&key("my-1"));
+        // Still: it is being handed over.
+        assert!(second.holds());
+        drop(second);
+        until("it is given back", &|| !b.owns(&key("my-1"))).await;
+        a.fault_freeze(false);
+        take(&a).await;
+        assert!(a.owns(&key("my-1")));
+        assert!(!first.holds(), "another node may have written in between");
+    }
+
     #[tokio::test]
     async fn a_login_from_another_node_counts_once_and_only_where_it_was_sent() {
         let resume = Resume::receive(&mut &login()[..]).await.unwrap();
