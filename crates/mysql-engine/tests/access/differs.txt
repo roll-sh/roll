@@ -2,11 +2,10 @@
 # On purpose (docs/databases/mysql-users.md):
 # - a weak password is refused (1819), and what of a user's options isn't kept, by name (1235);
 # - what changes of an account is felt at once, by those who are connected too;
-# - who granted what isn't kept, and there are no proxy users.
+# - who granted what isn't kept, and there are no proxy users;
+# - mysql isn't among the databases that are shown, and there is no sys.
 # Not there yet, so that this list gets shorter with them:
-# - stored programs, triggers and events, and grants on them;
-# - changes of rows through a view; mysql, performance_schema and sys among the databases that are shown;
-# - keys of the system's tables in DESCRIBE; EXPLAIN's note; the deprecation of PROCESSLIST.
+# - EXPLAIN's note; anonymous users; CHECKSUM TABLE and HELP.
 grants root: grant proxy on bob@localhost to alice
   ! 1235 42000 This version of MySQL doesn't yet support 'proxy users'
 grants root: grant proxy on ''@'' to alice with grant option

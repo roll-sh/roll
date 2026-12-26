@@ -101,25 +101,54 @@ dblog/t/<tenant>/b/<child>              a branch was made from it
 
 roll sqlite's rule: **everything a client or a worker can make rolld hold is counted against one budget, by
 whoever holds it, until it's let go; every wait has one deadline that nothing extends.** A budget
-(`sqlite_worker::Budget`) has three bounds, so that neither one database nor one owner with many of
-them takes what others need. Over a bound the answer is 503 `busy` with `Retry-After`, before anything
-runs. Nothing is kept for a database that holds nothing.
+(`sqlite_worker::Budget`) has three bounds, for the node, an owner and a database. Over a bound the answer
+is 503 `busy` with `Retry-After`, before anything runs. Nothing is kept for a database that holds nothing.
 
 | Budget | Node | Owner | Database | Where |
 | --- | ---: | ---: | ---: | --- |
-| Bytes in rolld: bodies, values, queued messages, rows, answers not read yet | 1 GiB | 512 MiB | 256 MiB | `sqlite_worker::Config::memory` |
-| Workers: databases in use | 512 | 128 | 4 (1 and those just ending) | `sqlite_worker::Config::workers` |
-| Requests being served | 1,024 | 256 | 128 | `sqlite_server::Config::requests` |
-| Streams of Hrana over HTTP, those between two requests too | 8,192 | 2,048 | 1,024 | `streams` |
-| WebSockets | 50,000 | 10,000 | 5,000 | `sockets` |
-| WebSockets that haven't said who they are | 2,000 | | | `strangers`: 16 KB each |
+| Bytes in rolld for clients, all together | 1 GiB | 512 MiB | 256 MiB | `sqlite_worker::Config::memory`, which `Room` splits: |
+| … what they sent: bodies, values, queued messages, stored SQL | 415 MiB | 104 MiB | 64 MiB | the rest |
+| … answers up to 128 KiB, until the client has them | 128 MiB | 32 MiB | 32 MiB | an eighth |
+| … answers up to 4 MiB | 128 MiB | 32 MiB | 16 MiB | an eighth |
+| … larger answers | 7 | 1 | 1 | a quarter, but 2 at least |
+| … between rolld and workers: pages, copies of SQL | 128 MiB | 32 MiB | 16 MiB | an eighth |
+| Workers: databases in use | 512 | 64 | 4 (1 and those just ending) | `workers` |
+| Requests being served, until their answer is read | 4,096 | 256 | 128 | `sqlite_server::Config::requests` |
+| Streams of Hrana over HTTP, those between two requests too | 8,192 | 1,024 | 1,024 | `streams` |
+| WebSockets | 50,000 | 5,000 | 5,000 | `sockets` |
+| WebSockets that haven't said who they are | 2,000 | | | `strangers`: 16 KB each; one more ends the oldest |
+
+- **A few owners don't fill a node.** The more an owner holds, the less of the node is open to them. Who holds
+  more than a sixteenth of their share can fill it to one half, who holds more than a 256th to three quarters,
+  and the last quarter is for the rest: if each takes all it gets, hundreds of owners until a small request is
+  refused (`a_few_owners_never_fill_a_node`). Owners it takes, each with all it gets, until a new one is refused:
+
+  | The node's bytes for clients | a request of 16 MiB | then 1 MiB | then 64 KiB |
+  | --- | ---: | ---: | ---: |
+  | 316 MiB (4 GB of memory) | 1 | 9 | 134 |
+  | 666 MiB (8 GB) | 2 | 17 | 257 |
+  | 1 GiB | 2 | 19 | 279 |
+
+- **An answer has room before it's made.** 128 KiB when its statement starts, or it's `busy` and nothing ran.
+  Before it grows beyond that it waits in turn for room of the next size, no longer than the statement may run;
+  without it only its own connection ends. Who waits holds only what is smaller, so nobody waits for each other:
+  requests, then answers from small to large, then what moves.
+- **One way in.** `sqlite_server::Intake::enter` gives a request its place, reads its body counted and in time,
+  and keeps the place until the answer is read. The server's routes do the same by themselves; whatever reads a
+  request before them, or serves these databases beside them, goes through it.
+
+**What isn't known is said to be**: once a commit was handed to the log, every error is `uncertain` (500, no
+`Retry-After`): it may be stored, also if another node has the database now. "Try again" is only said where nothing
+was handed over. And a stream asks `sqlite_server::Database::lease` just before each answer, or piece of a cursor's, goes
+out: if this node didn't have the same lease since the stream's first connection, it says `uncertain`, and a
+WebSocket is closed (1012) so that its client connects again.
 
 **The owner is who pays**: the account (a person or an org) whose project is the database's home, asked when the
 database is opened (`tenant_control::Control::payer`). So a thousand databases of one account share one part of the
 node. The account's plan gives it a quarter of the owner's column (`free`), half (`pro`) or all of it, and never less
 than one database may have. A database that no account pays for, such as the operator's, is its own owner.
 
-**The first two rows are for a large node; rolld sizes them by its memory** (`rolld/src/databases.rs`, `Room`): both
+**The bytes and the workers are for a large node; rolld sizes them by its memory** (`rolld/src/databases.rs`, `Room`): both
 products together may hold about a third of it, whatever clients ask.
 
 | Memory of the node | Bytes for clients: node, owner, database | Workers: node, owner | Each cache (pages, blocks, unflushed commits) | roll mysql's sorts |
@@ -140,8 +169,8 @@ and no such limit by address, for any product's HTTP.
 
 | One of them | Bound |
 | --- | --- |
-| Request body, WebSocket message | 32 MiB, of which values take at most 64 MiB in memory |
-| Answer, its column names and errors counted | 32 MiB (`/query` cuts it short and says so); a row 48 MiB |
+| Request body, WebSocket message | 32 MiB, and its values and statements 24 MiB more in memory |
+| Answer, its column names and errors counted | 32 MiB (`/query` cuts it short and says so), a row too |
 | Queue of a WebSocket | 32 MiB and one message, then it isn't read |
 | Worker (`Limits`) | 32 connections, SQLite's heap 128 MiB, page cache 32 MiB, a statement 4 MiB, a value 16 MiB, a transaction 4 GiB |
 
@@ -149,17 +178,19 @@ and no such limit by address, for any product's HTTP.
 | --- | --- |
 | Hello on a WebSocket | 10 s after it opened |
 | A request's body, or a WebSocket's message | 30 s after it began |
+| A WebSocket that stored SQL and asks for nothing | 60 s, then it's closed. Others may be silent |
 | A statement | 30 s; then it's told to stop, and 2 s later its worker is ended: a function that runs on in one step (a long LIKE) hears nothing else |
 | All statements of a request, or a cursor | 120 s |
 | The write lock in an interactive transaction | 5 s without a request, 30 s in all, within a request too |
 | A write that waits for the one before it | 5 s |
-| A piece of an answer that a client doesn't read | 30 s |
+| An answer that a client reads slowly | 30 s for a piece of 64 KiB, 120 s for all of it |
 | Object storage's acknowledgement | 30 s, then the answer is that it isn't known |
-| Import of SQL (it holds the write lock) | 5 min |
+| Import of SQL (it holds the write lock) | 5 min until its commit, which then runs to its end |
 | Import of a SQLite file, a dump | 1 h |
 
 A worker is never believed: rolld counts its rows as it decodes them and ends one that says more than
-the answer may take, that commits for a read-only request, or that doesn't stop. It can make no thread,
+the answer may take, that commits for a read-only request, or that doesn't stop. What it says a request cost is
+billed up to 1,000 rows for each microsecond the request took, more than SQLite can read. It can make no thread,
 process, file or connection, and when the node's memory ends the kernel picks a worker, not rolld.
 An imported SQLite file is looked at by SQLite in such a worker before it's committed (whole up to
 256 MiB, its schema beyond).
@@ -167,7 +198,10 @@ An imported SQLite file is looked at by SQLite in such a worker before it's comm
 ### What a node needs
 
 - **Threads.** A worker is one process with 37 threads (one for each connection it may have, and a few), made
-  when it starts, since it can make none later. A node needs `37 × workers` beside rolld's own: 2,200 on the
+  when it starts: the filter that keeps a tenant's code from making threads can't let through only some, and one
+  thread's right to make them is every thread's that shares its memory. rolld starts no more workers than three
+  quarters of the tasks the system allows it make (`pids.max` of its control groups, `RLIMIT_NPROC`, the
+  kernel's), and says so in its log: systemd's default `TasksMax` can be 4,915, which is 99 workers. A node needs `37 × workers` beside rolld's own: 2,200 on the
   fleet's 4 GB nodes (59 workers), 19,000 with the 512 of a large one. What bounds them is the container's pids
   limit, its user's `nproc`, and the kernel's `threads-max`, which grows with memory (about 31,000 at 4 GB). The
   fleet's task (deploy/cloud/aws/roll-cloud.yaml) sets no pids limit, and only `nofile` among its ulimits. A
@@ -191,8 +225,10 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
 - **What a transaction may know of before it's stored**: a plain read sees what is stored, and what the
   transaction was let to by a lock. Whatever ends a transaction (COMMIT, ROLLBACK, the error of a
   deadlock) is answered when all it saw is stored; its own commit comes after that in the log
-  anyway. So a client is never told of a row, or of its absence, that a crash could take back,
-  except in the middle of a transaction that the crash ends too.
+  anyway. If that is lost (another node took the database over), the answer is that the connection
+  ends, never what the statement had found. So a client is not told of a row, or of its absence, that
+  a crash could take back. The exceptions: in the middle of a transaction, which the crash ends too,
+  and at READ UNCOMMITTED, which reads what nobody has committed.
 - **Tables a job works on are its alone** (`Tree::claimed`), chosen and claimed in one step. A dropped
   range is forgotten when no table, claimed ones included, may still have its rows.
 - **Small things live in the manifest**: tables up to 16 KiB, and the indexes of others while they fit in
@@ -207,6 +243,11 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
   from deleted index entries (REPLACE, and gaps inherited from a rolled back insert).
   A scan reads, and then locks: the step that gives a lock checks again that nobody has written or
   committed anything where the scan found nothing (`Ask::relies_on`).
+- **What one database can take from the others of its node** is bounded: 16 GiB of 64 for its large
+  transactions on disk, 64 MiB for its locks, keys included, and 64 MiB of commits that aren't in
+  tables yet, after which its own commits wait. When the node has 512 MiB of those, only databases
+  with more than their share wait, so one whose uploads hang holds up nobody else. (An upload that
+  hangs ends with the storage client's timeout, and is tried again.)
 - A transaction nobody uses for ten minutes is rolled back (`StoreOptions::tx_idle`): it would keep the
   database awake, and old versions of its rows.
 

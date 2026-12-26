@@ -91,6 +91,12 @@ fn literal_number(b: &[u8]) -> u64 {
     b[b.len().saturating_sub(8)..].iter().fold(0, |n, x| n << 8 | *x as u64)
 }
 
+/// The number that a date's or a time's text is: its digits.
+fn undated(b: &[u8]) -> Value {
+    let marks = |(at, c): &(usize, u8)| !(matches!(c, b':' | b' ') || *c == b'-' && *at > 0);
+    Value::bytes(b.iter().copied().enumerate().filter(marks).map(|x| x.1).collect::<Vec<u8>>())
+}
+
 /// A number as the arithmetic of doubles sees it. NULL is 0: ask [`Value::is_null`] first.
 pub fn to_f64(v: &Value, t: &Type, env: &mut Env) -> Result<f64> {
     Ok(match v {
@@ -102,6 +108,7 @@ pub fn to_f64(v: &Value, t: &Type, env: &mut Env) -> Result<f64> {
         Value::Decimal(d) => d.to_f64(),
         Value::DateTime(_) | Value::Timestamp(_) | Value::Time(_) => to_decimal(v, t, env)?.to_f64(),
         Value::Bytes(b) if t.literal_bits => literal_number(b) as f64,
+        Value::Bytes(b) if t.dated => return to_f64(&undated(b), &Type { dated: false, ..t.clone() }, env),
         Value::Bytes(b) => {
             let (r, all) = parse_real(&ascii(b, t));
             if !all && !b.is_empty() {
@@ -146,6 +153,7 @@ pub fn to_decimal(v: &Value, t: &Type, env: &mut Env) -> Result<Decimal> {
             Decimal::from_i128(x.number() as i128 * MICROS as i128 + us, 6).truncate(t.scale).unwrap_or(Decimal::ZERO)
         }
         Value::Bytes(b) if t.literal_bits => literal_number(b).into(),
+        Value::Bytes(b) if t.dated => return to_decimal(&undated(b), &Type { dated: false, ..t.clone() }, env),
         Value::Bytes(b) => {
             let a = ascii(b, t);
             let s = a.trim_ascii_start();
@@ -192,6 +200,7 @@ pub fn to_i128(v: &Value, t: &Type, env: &mut Env) -> Result<i128> {
             c
         }
         Value::Bytes(b) if t.literal_bits => literal_number(b) as i128,
+        Value::Bytes(b) if t.dated => return to_i128(&undated(b), &Type { dated: false, ..t.clone() }, env),
         Value::Bytes(b) => {
             let (n, all) = parse_int(&ascii(b, t));
             if !all {

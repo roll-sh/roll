@@ -4,11 +4,11 @@
 //! what is stored, for as long as the lock is held.
 
 use super::programs::Kind;
-use super::{Event, Relation, Routine, Schema, Stats, Table, View, keys};
+use super::{Event, Index, IndexKind, Relation, Routine, Schema, Stats, Table, View, keys};
 use crate::error::from_store;
 use crate::family::{name_of, parent_of};
 use crate::names::Name;
-use crate::upkeep::{row_estimate, sample};
+use crate::upkeep::{GLANCE, SAMPLE, row_estimate, sample};
 use kv_store::{Db, KeyRange, ScanOptions, Span, Tx, TxOptions};
 use mysql_types::{Error, Result};
 use serde::Serialize;
@@ -65,6 +65,7 @@ impl Catalog {
         if let Relation::Table(t) = &mut r {
             let mut stats: Stats = self.read(&keys::stats(t.id)).await?.unwrap_or_default();
             stats.rows = row_estimate(&self.db, t).await?;
+            stats = self.looked_at(t, stats).await?;
             Arc::make_mut(t).stats = Some(Arc::new(stats));
             self.counts.lock().unwrap().insert(t.id, (Instant::now(), 0));
         }
@@ -87,8 +88,30 @@ impl Catalog {
         if rows.abs_diff(stats.rows) * 5 <= stats.rows {
             return Ok(r);
         }
-        let new = Arc::new(Relation::Table(Arc::new(Table { stats: Some(Arc::new(Stats { rows, ..(**stats).clone() })), ..(**t).clone() })));
+        let new = Arc::new(Relation::Table(Arc::new(Table { stats: Some(Arc::new(self.looked_at(t, Stats { rows, ..(**stats).clone() }).await?)), ..(**t).clone() })));
         self.replace(schema, name, &r, &new);
+        Ok(new)
+    }
+
+    /// What is known of a table's indexes, found anew when it is twice as large as it was then, or half:
+    /// nobody has to say ANALYZE TABLE for a plan that fits.
+    async fn looked_at(&self, t: &Table, stats: Stats) -> Result<Stats> {
+        let sorted = |i: &Index| !matches!(i.kind, IndexKind::Hidden | IndexKind::FullText);
+        let fits = stats.sampled > 0 && stats.sampled / 2 <= stats.rows && stats.rows / 2 <= stats.sampled
+            && t.indexes.iter().filter(|i| sorted(i)).all(|i| stats.distinct.contains_key(&i.id));
+        if stats.rows < 100 || fits {
+            return Ok(stats);
+        }
+        let new = sample(&self.db, t, GLANCE).await?;
+        // Kept for the next time the database is loaded. Nothing waits for it, or needs it.
+        let bytes = serde_json::to_vec(&new).map_err(|e| broken(&e.to_string()))?;
+        let (db, key) = (self.db.clone(), keys::stats(t.id));
+        tokio::spawn(async move {
+            let Ok(tx) = db.begin(TxOptions::default()) else { return };
+            if tx.load(key.into(), Some(bytes.into())).await.is_ok() {
+                let _ = tx.commit().await;
+            }
+        });
         Ok(new)
     }
 
@@ -109,7 +132,7 @@ impl Catalog {
 
     /// ANALYZE TABLE. Its name is locked for use.
     pub async fn analyze(&self, t: &Table) -> Result<()> {
-        let stats = sample(&self.db, t).await?;
+        let stats = sample(&self.db, t, SAMPLE).await?;
         let tx = self.db.begin(TxOptions::default()).map_err(from_store)?;
         let bytes = serde_json::to_vec(&stats).map_err(|e| broken(&e.to_string()))?;
         tx.load(keys::stats(t.id).into(), Some(bytes.into())).await.map_err(from_store)?;
@@ -180,7 +203,7 @@ impl Catalog {
         // A transaction of its own: the user's must not get its snapshot from a look at a name.
         let tx = self.db.begin(TxOptions::default()).map_err(from_store)?;
         let found = tx.get(key).await.map_err(from_store)?;
-        tx.rollback().await;
+        tx.rollback().await.map_err(from_store)?;
         found.map(|b| parse(&b)).transpose()
     }
 
@@ -197,7 +220,7 @@ impl Catalog {
                 out.push(parse(v)?);
             }
         }
-        tx.rollback().await;
+        tx.rollback().await.map_err(from_store)?;
         Ok(out)
     }
 

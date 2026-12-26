@@ -8,9 +8,9 @@ pub mod ws;
 
 use crate::Config;
 use crate::room::Counted;
-use crate::stream::{Asked, Batch, Condition, Entry, Failure, Run, Step, Stream};
+use crate::stream::{Asked, Batch, Condition, Entry, Failure, Run, Step, Stream, both};
 use serde::Deserialize;
-use sqlite_worker::{Budget, Column, Description, Hold, Ran, Value, Who, row_size};
+use sqlite_worker::{Budget, Column, Description, Hold, Ran, Value, Who};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -132,6 +132,17 @@ pub struct StmtResult {
     pub held: Option<Hold>,
 }
 
+impl Response {
+    /// What counts it.
+    fn held(&mut self) -> Option<Hold> {
+        match self {
+            Response::Execute(r) => r.held.take(),
+            Response::Batch(steps) => steps.iter_mut().filter_map(|s| s.as_mut()?.as_mut().ok()?.held.take()).fold(None, |all, one| both(all, Some(one))),
+            _ => None,
+        }
+    }
+}
+
 /// A statement ran, and its answer is lost: not an error that says to try again.
 fn untold() -> Failure {
     Failure::new("ANSWER_LOST", "this ran, but the node had no room for its answer")
@@ -184,13 +195,13 @@ async fn serve(stream: &mut Stream, request: Request, cfg: &Config) -> Result<Re
             }
         }
         Request::Sequence { sql, sql_id } => {
-            let sql = text(sql, sql_id, &stream.stored)?;
-            stream.sequence(sql.to_string(), cfg).await?;
+            let sql = text(sql, sql_id, &stream.stored)?.to_string();
+            stream.sequence(sql, cfg).await?;
             Response::Sequence
         }
         Request::Describe { sql, sql_id } => {
-            let sql = text(sql, sql_id, &stream.stored)?;
-            Response::Describe(stream.describe(sql.to_string(), cfg).await?)
+            let sql = text(sql, sql_id, &stream.stored)?.to_string();
+            Response::Describe(stream.describe(sql, cfg).await?)
         }
         Request::StoreSql { sql_id, sql } => {
             stream.store(sql_id, sql)?;
@@ -211,15 +222,13 @@ async fn gather(mut run: Run, stream: &mut Stream, cfg: &Config) -> Result<Vec<O
     let (mut at, mut start) = (0, std::time::Instant::now());
     while let Some(entry) = run.next(stream, cfg).await {
         match entry {
-            Entry::Begin { step, columns } => {
+            Entry::Begin { step, columns, held } => {
                 (at, start) = (step as usize, std::time::Instant::now());
-                results[at] = Some(Ok(StmtResult { columns, held: Some(stream.hold(0)?), ..Default::default() }));
+                results[at] = Some(Ok(StmtResult { columns, held, ..Default::default() }));
             }
-            Entry::Row(row) => {
+            Entry::Row(row, held) => {
                 if let Some(Ok(r)) = &mut results[at] {
-                    if let Some(held) = &mut r.held {
-                        held.grow(row_size(&row)).map_err(crate::Refused::from)?;
-                    }
+                    r.held = both(r.held.take(), Some(held));
                     r.rows.push(row);
                 }
             }

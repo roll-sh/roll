@@ -130,7 +130,7 @@ fn nullif_type(c: &mut Call, env: &Env) -> Result<()> {
     // Of a date, a time and a year: its text.
     if c.ty.is_temporal() || c.ty.kind == Kind::Year {
         let n = cast::text_width(c.arg(0));
-        c.ty = Type::varchar(n, env.collation);
+        c.ty = Type { dated: c.ty.is_temporal(), ..Type::varchar(n, env.collation) };
     }
     c.collation = c.ty.collation;
     if c.arg(0).is_string() && k != Collation::BINARY && k.charset() != c.ty.charset() {

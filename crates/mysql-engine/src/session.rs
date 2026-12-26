@@ -317,6 +317,7 @@ impl Session {
         let held = self.lock_name(Name { schema: name.into(), name: String::new() }, Mode::Use).await?;
         let collation = match name.to_ascii_lowercase().as_str() {
             "information_schema" => Collation::by_name("utf8mb3_general_ci")?,
+            own if crate::info::is_system(own) => Collation::DEFAULT,
             _ => {
                 let schema = self.engine.catalog.schema(name).await?.ok_or_else(|| unknown_database(name))?;
                 Collation::by_id(schema.collation).unwrap_or(Collation::DEFAULT)
@@ -336,8 +337,9 @@ impl Session {
 
     /// `COM_RESET_CONNECTION`: as if just connected, without another login.
     pub async fn reset(&mut self) -> Result<()> {
-        self.roll_back().await;
+        let ended = self.roll_back().await;
         self.drop_all_temporary().await;
+        ended?;
         let (login, engine) = (self.login.clone(), self.engine.clone());
         // The current database is the one thing that stays.
         let database = self.database.clone();
@@ -463,7 +465,8 @@ impl Session {
 
     /// The connection closed: roll back, let locks and temporary tables go.
     pub async fn end(mut self) {
-        self.roll_back().await;
+        // There is nobody to tell.
+        let _ = self.roll_back().await;
         self.drop_all_temporary().await;
     }
 
@@ -635,14 +638,16 @@ impl Session {
 
     /// Of a nested session it's nothing: the statement around it fails too, and ends what there is.
     /// Answered when what the transaction saw is stored: an error may be about a row that isn't yet.
-    pub(crate) async fn roll_back(&mut self) {
+    /// An error here (1053) takes the place of the statement's: that row may be lost.
+    pub(crate) async fn roll_back(&mut self) -> Result<()> {
         if self.programs.nested.is_none()
             && let Some(tx) = self.end_transaction().tx
             // Else the last one to let go of it rolls it back.
             && let Some(tx) = Arc::into_inner(tx)
         {
-            tx.rollback().await;
+            tx.rollback().await.map_err(from_store)?;
         }
+        Ok(())
     }
 
     fn end_transaction(&mut self) -> Transaction {

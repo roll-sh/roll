@@ -327,7 +327,7 @@ async fn an_insert_into_the_own_gap_is_no_deadlock() {
 
 #[tokio::test]
 async fn gap_locks_count_too() {
-    let (_b, _s, db) = database(StoreOptions { max_locks: 100, ..Default::default() }).await;
+    let (_b, _s, db) = database(StoreOptions { lock_bytes: 20_000, ..Default::default() }).await;
     let tx = begin(&db);
     for n in 0..5000 {
         tx.load(key(n * 2), Some("row".into())).await.unwrap();
@@ -338,7 +338,7 @@ async fn gap_locks_count_too() {
     for n in 0..5000 {
         refused |= tx.get_locked(&index(), &key(n * 2 + 1), LockMode::Exclusive, OnLocked::Wait).await.is_err();
     }
-    assert!(refused, "5,000 gaps are locked where 100 locks are allowed");
+    assert!(refused, "5,000 gaps are locked in 20 KB");
 }
 
 #[tokio::test]

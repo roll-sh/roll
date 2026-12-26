@@ -68,6 +68,8 @@ pub struct Type {
     pub members: Option<Arc<[Arc<[u8]>]>>,
     /// An `x'…'` or `b'…'` literal (a VARBINARY): its bytes are a number where one is wanted.
     pub literal_bits: bool,
+    /// The text of a date or a time, NULLIF's: a number is made of its digits, `10:20:30` is 102030.
+    pub dated: bool,
 }
 
 impl Type {
@@ -93,7 +95,7 @@ impl Type {
             Kind::Null | Kind::VarChar | Kind::Enum | Kind::Set => (0, 0),
         };
         // A YEAR column is filled up to four digits; one that was computed isn't.
-        Type { kind, unsigned: kind == Kind::Year || kind == Kind::Bit, zerofill: kind == Kind::Year, length, scale, collation: Collation::BINARY, members: None, literal_bits: false }
+        Type { kind, unsigned: kind == Kind::Year || kind == Kind::Bit, zerofill: kind == Kind::Year, length, scale, collation: Collation::BINARY, members: None, literal_bits: false, dated: false }
     }
 
     pub fn int(kind: Kind, unsigned: bool) -> Type {

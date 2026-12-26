@@ -1,0 +1,108 @@
+>>> 5d7e730e s1 CREATE TABLE s (y INT, c VARCHAR(5), p VARCHAR(5), n INT, d DECIMAL(6,2))
+  ok 0
+>>> 7791aa20 s1 INSERT INTO s VALUES (2023, 'fi', 'pc', 10, 1.5), (2023, 'fi', 'tv', 5, 2), (2023, 'in', 'pc', 7, NU
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> aa618af9 s1 SELECT y, SUM(n) FROM s GROUP BY y WITH ROLLUP
+# y long(11) charset 63 binary
+# SUM(n) newdecimal(33) charset 63 binary
+  = y | SUM(n)
+  2023 | 22
+  2024 | 4
+  \N | 26
+  rows 3
+>>> ffe90421 s1 SELECT y, c, SUM(n), COUNT(*), SUM(d) FROM s GROUP BY y, c WITH ROLLUP
+# y long(11) charset 63 binary
+# c var_string(20,31) charset 255
+# SUM(n) newdecimal(33) charset 63 binary
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(d) newdecimal(30,2) charset 63 binary
+  = y | c | SUM(n) | COUNT(*) | SUM(d)
+  2023 | \N | 22 | 3 | 3.50
+  2023 | fi | 15 | 2 | 3.50
+  2023 | in | 7 | 1 | \N
+  2024 | \N | 3 | 1 | 4.00
+  2024 | \N | 4 | 2 | 4.25
+  2024 | fi | 1 | 1 | 0.25
+  \N | \N | 26 | 5 | 7.75
+  rows 7
+>>> 730a8959 s1 SELECT y, c, p, SUM(n), GROUPING(y), GROUPING(c), GROUPING(p), GROUPING(y, c, p) FROM s GROUP BY y, 
+# y long(11) charset 63 binary
+# c var_string(20,31) charset 255
+# p var_string(20,31) charset 255
+# SUM(n) newdecimal(33) charset 63 binary
+# GROUPING(y) longlong(21) charset 63 binary
+# GROUPING(c) longlong(21) charset 63 binary
+# GROUPING(p) longlong(21) charset 63 binary
+# GROUPING(y, c, p) longlong(21) charset 63 binary
+  = y | c | p | SUM(n) | GROUPING(y) | GROUPING(c) | GROUPING(p) | GROUPING(y, c, p)
+  2023 | \N | \N | 22 | 0 | 1 | 1 | 3
+  2023 | fi | \N | 15 | 0 | 0 | 1 | 1
+  2023 | fi | pc | 10 | 0 | 0 | 0 | 0
+  2023 | fi | tv | 5 | 0 | 0 | 0 | 0
+  2023 | in | \N | 7 | 0 | 0 | 1 | 1
+  2023 | in | pc | 7 | 0 | 0 | 0 | 0
+  2024 | \N | \N | 3 | 0 | 0 | 1 | 1
+  2024 | \N | \N | 4 | 0 | 1 | 1 | 3
+  2024 | \N | pc | 3 | 0 | 0 | 0 | 0
+  2024 | fi | \N | 1 | 0 | 0 | 1 | 1
+  2024 | fi | pc | 1 | 0 | 0 | 0 | 0
+  \N | \N | \N | 26 | 1 | 1 | 1 | 7
+  rows 12
+>>> 698af2f8 s1 SELECT y, c, SUM(n) FROM s GROUP BY y, c WITH ROLLUP HAVING GROUPING(c) = 1 ORDER BY GROUPING(y), y
+# y longlong(11) charset 63
+# c var_string(20) charset 255
+# SUM(n) newdecimal(33) charset 63
+  = y | c | SUM(n)
+  2023 | \N | 22
+  2024 | \N | 4
+  \N | \N | 26
+  rows 3
+>>> b149793a s1 SELECT IF(GROUPING(c), 'all', c) AS c, AVG(n), MIN(d), MAX(d) FROM s GROUP BY c WITH ROLLUP ORDER BY
+# c var_string(20) charset 255
+# AVG(n) newdecimal(16,4) charset 63
+# MIN(d) newdecimal(8,2) charset 63
+# MAX(d) newdecimal(8,2) charset 63
+  = c | AVG(n) | MIN(d) | MAX(d)
+  \N | 3.0000 | 4.00 | 4.00
+  fi | 5.3333 | 0.25 | 2.00
+  in | 7.0000 | \N | \N
+  all | 5.2000 | 0.25 | 4.00
+  rows 4
+  warning 1052 Column 'c' in group statement is ambiguous
+>>> 4776f119 s1 SELECT y, SUM(n) FROM s GROUP BY y WITH ROLLUP LIMIT 1
+# y long(11) charset 63 binary
+# SUM(n) newdecimal(33) charset 63 binary
+  = y | SUM(n)
+  2023 | 22
+  rows 1
+>>> 406c701c s1 SELECT y, GROUPING(y) FROM s GROUP BY y
+  error 1111 HY000 Invalid use of group function
+>>> 97ba1569 s1 SELECT y, GROUPING(n) FROM s GROUP BY y WITH ROLLUP
+  error 3602 HY000 Argument #1 of GROUPING function is not in GROUP BY
+>>> e112881f s1 SELECT y + 1 AS z, COUNT(DISTINCT c) FROM s GROUP BY z WITH ROLLUP
+# z longlong(12) charset 63 binary
+# COUNT(DISTINCT c) longlong(21) charset 63 not_null binary
+  = z | COUNT(DISTINCT c)
+  2024 | 2
+  2025 | 1
+  \N | 2
+  rows 3
+>>> 076df7ca s1 SELECT SUM(n) FROM s WHERE y = 1 GROUP BY y WITH ROLLUP
+# SUM(n) newdecimal(33) charset 63 binary
+  = SUM(n)
+  rows 0
+>>> a09b04dc s1 SELECT DISTINCT SUM(n) > 5 FROM s GROUP BY y, c WITH ROLLUP
+# SUM(n) > 5 long(1) charset 63
+  = SUM(n) > 5
+  0
+  1
+  rows 2
+>>> bcf5061f s1 SELECT y, SUM(n), RANK() OVER (ORDER BY SUM(n) DESC) FROM s GROUP BY y WITH ROLLUP ORDER BY 3
+# y longlong(11) charset 63
+# SUM(n) newdecimal(33) charset 63
+# RANK() OVER (ORDER BY SUM(n) DESC) longlong(21) charset 63 not_null unsigned
+  = y | SUM(n) | RANK() OVER (ORDER BY SUM(n) DESC)
+  \N | 26 | 1
+  2023 | 22 | 2
+  2024 | 4 | 3
+  rows 3

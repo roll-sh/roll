@@ -151,16 +151,13 @@ struct Job {
 /// A thread's stack, for the deepest expression allowed.
 const STACK: usize = 16 << 20;
 
-/// How many threads there are: a few more than rolld uses, for those whose last connection is just closing.
-fn thread_count(limits: &Limits) -> u32 {
-    limits.connections + 4
-}
-
-/// All the threads there will ever be: `confine::lock` lets nobody make another. Those without a connection wait, and cost little.
+/// All the threads there will ever be: `confine::lock` lets nobody make another. (Not one by one as connections come: whichever
+/// thread could still make them shares its memory with a tenant's code, which would make them through it, without end.) Those
+/// without a connection wait. They cost little but their number, which [`crate::Pool`] keeps within what the system allows.
 fn threads(limits: &Limits) -> Option<mpsc::Sender<Job>> {
     let (jobs, todo) = mpsc::channel::<Job>();
     let todo = Arc::new(Mutex::new(todo));
-    for _ in 0..thread_count(limits) {
+    for _ in 0..limits.servers() {
         let todo = todo.clone();
         let thread = std::thread::Builder::new().stack_size(STACK).spawn(move || {
             loop {

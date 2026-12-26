@@ -538,7 +538,7 @@ impl Accounts {
                     }
                 }
             }
-            tx.rollback().await;
+            tx.rollback().await.map_err(from_store)?;
             for m in &managed {
                 let a = managed_or_known(m, &known);
                 known.accounts.insert(a.who.clone(), a);
