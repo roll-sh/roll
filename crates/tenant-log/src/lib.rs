@@ -408,10 +408,22 @@ impl Tenant {
     /// The product stored its frames up to `state.covered` in objects of its own: from now on they
     /// are replayed from there. The objects must be in object storage already.
     pub async fn advance(&self, state: State) -> Result<()> {
+        self.advance_to(state, false).await
+    }
+
+    /// Like [`Tenant::advance`], for a state with `refs` that frames after it name. As long as such a
+    /// frame can be replayed, so can this state, and what it refers to stays: the history always
+    /// keeps it, where it otherwise leaves out states that are close together.
+    pub async fn advance_kept(&self, state: State) -> Result<()> {
+        self.advance_to(state, true).await
+    }
+
+    async fn advance_to(&self, state: State, keep: bool) -> Result<()> {
         self.durable(state.covered).await?;
         let mut held = self.held.lock().await;
         let (mut m, fresh) = self.current(&held)?;
         m.advance(self.log().objects(), self.id(), state).await?;
+        m.keep = keep;
         self.write(&mut held, m).await?;
         self.claim.written(fresh, held.m.state.covered);
         Ok(())
@@ -425,9 +437,17 @@ impl Tenant {
 
     /// Wait for everything appended, write the manifest and forget the tenant.
     pub async fn close(self) -> Result<()> {
+        self.close_with(None).await
+    }
+
+    /// Like [`Tenant::advance`] and then [`Tenant::close`], in one write of the manifest.
+    pub async fn close_with(self, state: Option<State>) -> Result<()> {
         self.durable(self.claim.appended()?).await?;
         let mut held = self.held.lock().await;
         let (mut m, _) = self.current(&held)?;
+        if let Some(state) = state {
+            m.advance(self.log().objects(), self.id(), state).await?;
+        }
         m.runs.clear();
         m.trim(now_ms());
         m.settle(self.log().objects(), self.id(), Lsn::MAX).await?;
