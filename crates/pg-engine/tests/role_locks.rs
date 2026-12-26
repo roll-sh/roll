@@ -283,3 +283,33 @@ fn a_role_is_not_dropped_beside_a_database_that_does_not_open() {
     drop(a);
     e.shutdown();
 }
+
+/// A database dropped or renamed while DROP ROLE goes through them all is no reason to refuse it.
+/// (Several come and go: opening one, it finds the next of its list gone.)
+#[test]
+fn a_role_is_dropped_beside_databases_that_come_and_go() {
+    const COME: [&str; 5] = [
+        "CREATE DATABASE d1; DROP DATABASE d1",
+        "CREATE DATABASE d2; DROP DATABASE d2",
+        "CREATE DATABASE d3; DROP DATABASE d3",
+        "CREATE DATABASE d4; ALTER DATABASE d4 RENAME TO e4; DROP DATABASE e4",
+        "CREATE DATABASE d5; ALTER DATABASE d5 RENAME TO e5; DROP DATABASE e5",
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path());
+    let a = Client::new(&e, 1, "postgres");
+    let others: Vec<Client> = (2..7).map(|pid| Client::new(&e, pid, "postgres")).collect();
+    others.iter().zip(COME).for_each(|(b, sql)| b.send(sql));
+    for round in 0..150 {
+        assert_eq!(a.q("CREATE ROLE r1; DROP ROLE r1"), "", "round {round}");
+        for (b, sql) in others.iter().zip(COME) {
+            if let Ok(r) = b.got.try_recv() {
+                assert_eq!(r, "", "round {round}: {sql}");
+                b.send(sql);
+            }
+        }
+    }
+    others.iter().for_each(|b| assert_eq!(b.get(), ""));
+    drop((a, others));
+    e.shutdown();
+}

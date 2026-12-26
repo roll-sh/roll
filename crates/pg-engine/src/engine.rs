@@ -3284,9 +3284,28 @@ impl Cluster for Engine {
         let entries = self.registry.lock().databases.clone();
         let mut out = Vec::new();
         // (Not one that a DROP DATABASE didn't finish.)
-        for e in entries.iter().filter(|e| e.oid != current && !e.options().is_invalid()) {
-            let db = self.open_db(e).inspect_err(|err| warn!(database = %e.name, error = %err, "opening database failed"));
-            out.push((e.oid, e.name.clone(), db.ok()));
+        for mut e in entries.into_iter().filter(|e| e.oid != current && !e.options().is_invalid()) {
+            let db = loop {
+                let err = match self.open_db(&e) {
+                    Ok(db) => break Some(db),
+                    Err(err) => err,
+                };
+                // (Dropped since the list was read, or being dropped: it has nothing. Renamed: again.)
+                match self.registry.lock().databases.iter().find(|d| d.oid == e.oid && !d.options().is_invalid()) {
+                    Some(now) if now.name != e.name => e = now.clone(),
+                    Some(_) => {
+                        warn!(database = %e.name, error = %err, "opening database failed");
+                        break None;
+                    }
+                    None => {
+                        e.oid = 0;
+                        break None;
+                    }
+                }
+            };
+            if e.oid != 0 {
+                out.push((e.oid, e.name, db));
+            }
         }
         out
     }
