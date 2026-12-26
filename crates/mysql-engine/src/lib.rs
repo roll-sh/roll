@@ -10,17 +10,41 @@
 //! An [`Engine`] is one open database server of a tenant's: all of its schemas. A [`Session`] is one
 //! connection. Behaviour comes from the reference manual and from asking a real 8.4.13 server.
 
+mod alter;
 mod api;
+mod bind;
 mod catalog;
+mod ddl;
+mod definitions;
+mod dml;
 mod engine;
 mod error;
+mod exec;
+mod explain;
+mod family;
+mod info;
 mod names;
+mod processes;
+mod plan;
+mod planner;
+mod rows;
 mod session;
+mod show;
+mod statement;
+mod status;
+mod table_locks;
+mod typing;
+mod upkeep;
+mod userlocks;
+mod vars;
+mod views;
+mod walk;
 
 pub use api::{
     Access, Asleep, Awake, Change, ClientOptions, Column, ColumnFlags, Done, Killer, Login, Param, Prepared, Sink, Status,
 };
 pub use engine::{Engine, Options};
+pub use processes::{Process, Sleepers};
 pub use session::Session;
 
 /// What `SELECT VERSION()` and the handshake say.

@@ -44,7 +44,7 @@
   ok 0
 >>> 0766dd8b s2 SELECT table_name, table_type, table_comment FROM information_schema.tables WHERE table_schema = DAT
 # TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
-# TABLE_TYPE string(44) charset 255 not_null multiple_key binary enum no_default_value
+# TABLE_TYPE string(44) charset 255 not_null binary enum no_default_value
 # TABLE_COMMENT var_string(8192,31) charset 255
   = TABLE_NAME | TABLE_TYPE | TABLE_COMMENT
   rows 0
@@ -74,7 +74,7 @@
   ok 0
 >>> ec6a7a0d s4 SELECT table_name, table_type, table_comment FROM information_schema.tables WHERE table_schema = DAT
 # TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
-# TABLE_TYPE string(44) charset 255 not_null multiple_key binary enum no_default_value
+# TABLE_TYPE string(44) charset 255 not_null binary enum no_default_value
 # TABLE_COMMENT var_string(8192,31) charset 255
   = TABLE_NAME | TABLE_TYPE | TABLE_COMMENT
   rows 0
@@ -409,7 +409,7 @@
   shopapp_item_cat_id_01cd1ff4_fk_shopapp_cat_id | cat_id | shopapp_cat | id | FOREIGN KEY
   rows 17
 >>> d5f1596d s8 SELECT table_collation FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name
-# TABLE_COLLATION var_string(256) charset 255 unique_key no_default_value
+# TABLE_COLLATION var_string(256) charset 255 no_default_value
   = TABLE_COLLATION
   utf8mb4_0900_ai_ci
   rows 1
@@ -517,7 +517,7 @@
   shopapp_item_cat_id_01cd1ff4_fk_shopapp_cat_id | cat_id | shopapp_cat | id | FOREIGN KEY
   rows 17
 >>> d4f157da s8 SELECT table_collation FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name
-# TABLE_COLLATION var_string(256) charset 255 unique_key no_default_value
+# TABLE_COLLATION var_string(256) charset 255 no_default_value
   = TABLE_COLLATION
   utf8mb4_0900_ai_ci
   rows 1

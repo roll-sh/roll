@@ -2,6 +2,7 @@
 
 use crate::peers::Connections;
 use crate::results::Results;
+use futures::future::BoxFuture;
 use mysql_proto::Value;
 use mysql_proto::response::{Change, Column};
 use std::borrow::Cow;
@@ -36,8 +37,8 @@ impl std::error::Error for SqlError {}
 pub trait Engine: Send + Sync + 'static {
     type Database: Database;
 
-    /// Load the database `id`. `connections` are those of it this node serves (for KILL and SHOW
-    /// PROCESSLIST).
+    /// Load the database `id`. `connections` are those of it this node serves: whose sessions sleep,
+    /// the engine can't know otherwise.
     fn open(&self, id: &str, connections: Arc<Connections>) -> impl Future<Output = anyhow::Result<Self::Database>> + Send;
 }
 
@@ -66,8 +67,10 @@ pub struct Start<'a> {
     /// The engine refuses every write.
     pub read_only: bool,
     pub peer: SocketAddr,
-    /// TLS is on.
-    pub secure: bool,
+    /// TLS's version and cipher suite, as OpenSSL names them.
+    pub tls: Option<&'a (String, String)>,
+    /// What the client says of itself. Not when waking.
+    pub attributes: &'a [(String, String)],
     /// Of [`mysql_proto::cap`]: FOUND_ROWS, IGNORE_SPACE, INTERACTIVE and LOCAL_FILES change what a
     /// session does.
     pub capabilities: u32,
@@ -102,11 +105,15 @@ pub struct Prepared {
 /// A table's column, and its default as text.
 pub type Field = (Column, Option<Vec<u8>>);
 
-/// One client's session. Dropping it rolls back what is open.
+/// One client's session, over with [`Session::end`] or [`Session::sleep`].
 pub trait Session: Send + Sized + 'static {
     fn settings(&self) -> Settings;
 
     fn interrupt(&self) -> Interrupt;
+
+    /// Resolves once a KILL of the engine's own ended this connection. A statement that ran then fails
+    /// with 1927, except the KILL itself if it was the connection's own (1317).
+    fn killed(&self) -> BoxFuture<'static, ()>;
 
     /// Run `sql` (in the client's character set): with `multi`, every statement of it until one
     /// fails. Each result says in its status whether another follows
@@ -134,4 +141,7 @@ pub trait Session: Send + Sized + 'static {
     /// statements (their ids stay). The session itself comes back when something is open that
     /// can't be put away: a transaction, a temporary table, a lock.
     fn sleep(self) -> impl Future<Output = Result<Vec<u8>, Self>> + Send;
+
+    /// The client is gone, or somebody else now: roll back, let locks and temporary tables go.
+    fn end(self) -> impl Future<Output = ()> + Send;
 }

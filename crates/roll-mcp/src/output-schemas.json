@@ -5873,6 +5873,1372 @@
   },
   "type": "object"
  },
+ "mysql_create_branch": {
+  "properties": {
+   "connection": {
+    "properties": {
+     "host": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "port": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "schema": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "tls": {
+      "type": [
+       "boolean",
+       "null"
+      ]
+     }
+    },
+    "type": [
+     "object",
+     "null"
+    ]
+   },
+   "created_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "deleted_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "history_days": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "id": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "last_used_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "name": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "parent_at_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "parent_id": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "protected": {
+    "type": [
+     "boolean",
+     "null"
+    ]
+   },
+   "purge_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "region": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "size_bytes": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "user": {
+    "properties": {
+     "access": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "created_ms": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "login": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "name": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "password": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "password_ms": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "url": {
+      "type": [
+       "string",
+       "null"
+      ]
+     }
+    },
+    "type": [
+     "object",
+     "null"
+    ]
+   }
+  },
+  "type": "object"
+ },
+ "mysql_create_database": {
+  "properties": {
+   "connection": {
+    "properties": {
+     "host": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "port": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "schema": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "tls": {
+      "type": [
+       "boolean",
+       "null"
+      ]
+     }
+    },
+    "type": [
+     "object",
+     "null"
+    ]
+   },
+   "created_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "deleted_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "history_days": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "id": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "last_used_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "name": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "parent_at_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "parent_id": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "protected": {
+    "type": [
+     "boolean",
+     "null"
+    ]
+   },
+   "purge_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "region": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "size_bytes": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "user": {
+    "properties": {
+     "access": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "created_ms": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "login": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "name": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "password": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "password_ms": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "url": {
+      "type": [
+       "string",
+       "null"
+      ]
+     }
+    },
+    "type": [
+     "object",
+     "null"
+    ]
+   }
+  },
+  "type": "object"
+ },
+ "mysql_create_user": {
+  "properties": {
+   "access": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "created_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "login": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "name": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "password": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "password_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "url": {
+    "type": [
+     "string",
+     "null"
+    ]
+   }
+  },
+  "type": "object"
+ },
+ "mysql_delete_database": {
+  "properties": {
+   "connection": {
+    "properties": {
+     "host": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "port": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "schema": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "tls": {
+      "type": [
+       "boolean",
+       "null"
+      ]
+     }
+    },
+    "type": [
+     "object",
+     "null"
+    ]
+   },
+   "created_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "deleted_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "history_days": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "id": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "last_used_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "name": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "parent_at_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "parent_id": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "protected": {
+    "type": [
+     "boolean",
+     "null"
+    ]
+   },
+   "purge_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "region": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "size_bytes": {
+    "type": [
+     "number",
+     "null"
+    ]
+   }
+  },
+  "type": "object"
+ },
+ "mysql_delete_user": {
+  "properties": {
+   "deleted": {
+    "type": [
+     "string",
+     "null"
+    ]
+   }
+  },
+  "type": "object"
+ },
+ "mysql_get_database": {
+  "properties": {
+   "branches": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "connection": {
+    "properties": {
+     "host": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "port": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "schema": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "tls": {
+      "type": [
+       "boolean",
+       "null"
+      ]
+     }
+    },
+    "type": [
+     "object",
+     "null"
+    ]
+   },
+   "created_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "deleted_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "history_days": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "id": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "last_used_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "name": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "parent_at_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "parent_id": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "protected": {
+    "type": [
+     "boolean",
+     "null"
+    ]
+   },
+   "purge_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "region": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "restorable_from_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "size_bytes": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "users": {
+    "items": {},
+    "type": [
+     "array",
+     "null"
+    ]
+   }
+  },
+  "type": "object"
+ },
+ "mysql_list_branches": {
+  "properties": {
+   "items": {
+    "items": {
+     "properties": {
+      "connection": {
+       "properties": {
+        "host": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "port": {
+         "type": [
+          "number",
+          "null"
+         ]
+        },
+        "schema": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "tls": {
+         "type": [
+          "boolean",
+          "null"
+         ]
+        }
+       },
+       "type": [
+        "object",
+        "null"
+       ]
+      },
+      "created_ms": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "deleted_ms": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "history_days": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "id": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "last_used_ms": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "name": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "parent_at_ms": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "parent_id": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "protected": {
+       "type": [
+        "boolean",
+        "null"
+       ]
+      },
+      "purge_ms": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "region": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "size_bytes": {
+       "type": [
+        "number",
+        "null"
+       ]
+      }
+     },
+     "type": [
+      "object",
+      "null"
+     ]
+    },
+    "type": [
+     "array",
+     "null"
+    ]
+   }
+  },
+  "type": "object"
+ },
+ "mysql_list_databases": {
+  "properties": {
+   "items": {
+    "items": {
+     "properties": {
+      "connection": {
+       "properties": {
+        "host": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "port": {
+         "type": [
+          "number",
+          "null"
+         ]
+        },
+        "schema": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "tls": {
+         "type": [
+          "boolean",
+          "null"
+         ]
+        }
+       },
+       "type": [
+        "object",
+        "null"
+       ]
+      },
+      "created_ms": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "deleted_ms": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "history_days": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "id": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "last_used_ms": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "name": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "parent_at_ms": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "parent_id": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "protected": {
+       "type": [
+        "boolean",
+        "null"
+       ]
+      },
+      "purge_ms": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "region": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "size_bytes": {
+       "type": [
+        "number",
+        "null"
+       ]
+      }
+     },
+     "type": [
+      "object",
+      "null"
+     ]
+    },
+    "type": [
+     "array",
+     "null"
+    ]
+   }
+  },
+  "type": "object"
+ },
+ "mysql_list_users": {
+  "properties": {
+   "items": {
+    "items": {
+     "properties": {
+      "access": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "created_ms": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "login": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "name": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "password_ms": {
+       "type": [
+        "number",
+        "null"
+       ]
+      }
+     },
+     "type": [
+      "object",
+      "null"
+     ]
+    },
+    "type": [
+     "array",
+     "null"
+    ]
+   }
+  },
+  "type": "object"
+ },
+ "mysql_restore": {
+  "properties": {
+   "database": {
+    "properties": {
+     "connection": {
+      "properties": {
+       "host": {
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "port": {
+        "type": [
+         "number",
+         "null"
+        ]
+       },
+       "schema": {
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "tls": {
+        "type": [
+         "boolean",
+         "null"
+        ]
+       }
+      },
+      "type": [
+       "object",
+       "null"
+      ]
+     },
+     "created_ms": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "deleted_ms": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "history_days": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "id": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "last_used_ms": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "name": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "parent_at_ms": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "parent_id": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "protected": {
+      "type": [
+       "boolean",
+       "null"
+      ]
+     },
+     "purge_ms": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "region": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "size_bytes": {
+      "type": [
+       "number",
+       "null"
+      ]
+     }
+    },
+    "type": [
+     "object",
+     "null"
+    ]
+   },
+   "previous": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "restored_to_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   }
+  },
+  "type": "object"
+ },
+ "mysql_undelete_database": {
+  "properties": {
+   "connection": {
+    "properties": {
+     "host": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "port": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "schema": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "tls": {
+      "type": [
+       "boolean",
+       "null"
+      ]
+     }
+    },
+    "type": [
+     "object",
+     "null"
+    ]
+   },
+   "created_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "deleted_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "history_days": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "id": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "last_used_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "name": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "parent_at_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "parent_id": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "protected": {
+    "type": [
+     "boolean",
+     "null"
+    ]
+   },
+   "purge_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "region": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "size_bytes": {
+    "type": [
+     "number",
+     "null"
+    ]
+   }
+  },
+  "type": "object"
+ },
+ "mysql_update_database": {
+  "properties": {
+   "connection": {
+    "properties": {
+     "host": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "port": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "schema": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "tls": {
+      "type": [
+       "boolean",
+       "null"
+      ]
+     }
+    },
+    "type": [
+     "object",
+     "null"
+    ]
+   },
+   "created_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "deleted_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "history_days": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "id": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "last_used_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "name": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "parent_at_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "parent_id": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "protected": {
+    "type": [
+     "boolean",
+     "null"
+    ]
+   },
+   "purge_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "region": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "size_bytes": {
+    "type": [
+     "number",
+     "null"
+    ]
+   }
+  },
+  "type": "object"
+ },
+ "mysql_usage": {
+  "properties": {
+   "by_day": {
+    "items": {
+     "properties": {
+      "day": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "queries": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "rows_read": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "rows_written": {
+       "type": [
+        "number",
+        "null"
+       ]
+      }
+     },
+     "type": [
+      "object",
+      "null"
+     ]
+    },
+    "type": [
+     "array",
+     "null"
+    ]
+   },
+   "cost": {
+    "properties": {
+     "rows_read_usd": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "rows_written_usd": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "storage_usd": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "total_usd": {
+      "type": [
+       "number",
+       "null"
+      ]
+     }
+    },
+    "type": [
+     "object",
+     "null"
+    ]
+   },
+   "days": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "id": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "queries": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "rows_read": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "rows_written": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "storage_bytes": {
+    "type": [
+     "number",
+     "null"
+    ]
+   }
+  },
+  "type": "object"
+ },
  "nosql_activity": {
   "properties": {
    "clients": {
@@ -18090,6 +19456,1221 @@
    "signed_at": {},
    "through": {},
    "unchained": {
+    "type": [
+     "number",
+     "null"
+    ]
+   }
+  },
+  "type": "object"
+ },
+ "sqlite_create_branch": {
+  "properties": {
+   "auth": {
+    "properties": {
+     "access": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "created_ms": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "expires_ms": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "hint": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "id": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "last_used_ms": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "name": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "token": {
+      "type": [
+       "string",
+       "null"
+      ]
+     }
+    },
+    "type": [
+     "object",
+     "null"
+    ]
+   },
+   "created_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "deleted_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "history_days": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "http_url": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "id": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "last_used_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "name": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "parent_at_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "parent_id": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "protected": {
+    "type": [
+     "boolean",
+     "null"
+    ]
+   },
+   "purge_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "region": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "size_bytes": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "url": {
+    "type": [
+     "string",
+     "null"
+    ]
+   }
+  },
+  "type": "object"
+ },
+ "sqlite_create_database": {
+  "properties": {
+   "auth": {
+    "properties": {
+     "access": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "created_ms": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "expires_ms": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "hint": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "id": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "last_used_ms": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "name": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "token": {
+      "type": [
+       "string",
+       "null"
+      ]
+     }
+    },
+    "type": [
+     "object",
+     "null"
+    ]
+   },
+   "created_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "deleted_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "history_days": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "http_url": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "id": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "last_used_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "name": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "parent_at_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "parent_id": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "protected": {
+    "type": [
+     "boolean",
+     "null"
+    ]
+   },
+   "purge_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "region": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "size_bytes": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "url": {
+    "type": [
+     "string",
+     "null"
+    ]
+   }
+  },
+  "type": "object"
+ },
+ "sqlite_create_token": {
+  "properties": {
+   "access": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "created_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "expires_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "hint": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "id": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "last_used_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "name": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "token": {
+    "type": [
+     "string",
+     "null"
+    ]
+   }
+  },
+  "type": "object"
+ },
+ "sqlite_delete_database": {
+  "properties": {
+   "created_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "deleted_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "history_days": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "http_url": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "id": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "last_used_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "name": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "parent_at_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "parent_id": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "protected": {
+    "type": [
+     "boolean",
+     "null"
+    ]
+   },
+   "purge_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "region": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "size_bytes": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "url": {
+    "type": [
+     "string",
+     "null"
+    ]
+   }
+  },
+  "type": "object"
+ },
+ "sqlite_get_database": {
+  "properties": {
+   "branches": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "created_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "deleted_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "history_days": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "http_url": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "id": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "last_used_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "name": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "parent_at_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "parent_id": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "protected": {
+    "type": [
+     "boolean",
+     "null"
+    ]
+   },
+   "purge_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "region": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "restorable_from_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "size_bytes": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "tokens": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "url": {
+    "type": [
+     "string",
+     "null"
+    ]
+   }
+  },
+  "type": "object"
+ },
+ "sqlite_list_branches": {
+  "properties": {
+   "items": {
+    "items": {
+     "properties": {
+      "created_ms": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "deleted_ms": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "history_days": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "http_url": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "id": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "last_used_ms": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "name": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "parent_at_ms": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "parent_id": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "protected": {
+       "type": [
+        "boolean",
+        "null"
+       ]
+      },
+      "purge_ms": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "region": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "size_bytes": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "url": {
+       "type": [
+        "string",
+        "null"
+       ]
+      }
+     },
+     "type": [
+      "object",
+      "null"
+     ]
+    },
+    "type": [
+     "array",
+     "null"
+    ]
+   }
+  },
+  "type": "object"
+ },
+ "sqlite_list_databases": {
+  "properties": {
+   "items": {
+    "items": {
+     "properties": {
+      "created_ms": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "deleted_ms": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "history_days": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "http_url": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "id": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "last_used_ms": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "name": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "parent_at_ms": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "parent_id": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "protected": {
+       "type": [
+        "boolean",
+        "null"
+       ]
+      },
+      "purge_ms": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "region": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "size_bytes": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "url": {
+       "type": [
+        "string",
+        "null"
+       ]
+      }
+     },
+     "type": [
+      "object",
+      "null"
+     ]
+    },
+    "type": [
+     "array",
+     "null"
+    ]
+   }
+  },
+  "type": "object"
+ },
+ "sqlite_list_tokens": {
+  "properties": {
+   "items": {
+    "items": {
+     "properties": {
+      "access": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "created_ms": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "expires_ms": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "hint": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "id": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "last_used_ms": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "name": {
+       "type": [
+        "string",
+        "null"
+       ]
+      }
+     },
+     "type": [
+      "object",
+      "null"
+     ]
+    },
+    "type": [
+     "array",
+     "null"
+    ]
+   }
+  },
+  "type": "object"
+ },
+ "sqlite_restore": {
+  "properties": {
+   "database": {
+    "properties": {
+     "created_ms": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "deleted_ms": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "history_days": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "http_url": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "id": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "last_used_ms": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "name": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "parent_at_ms": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "parent_id": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "protected": {
+      "type": [
+       "boolean",
+       "null"
+      ]
+     },
+     "purge_ms": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "region": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "size_bytes": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "url": {
+      "type": [
+       "string",
+       "null"
+      ]
+     }
+    },
+    "type": [
+     "object",
+     "null"
+    ]
+   },
+   "previous": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "restored_to_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   }
+  },
+  "type": "object"
+ },
+ "sqlite_revoke_token": {
+  "properties": {
+   "revoked": {
+    "type": [
+     "string",
+     "null"
+    ]
+   }
+  },
+  "type": "object"
+ },
+ "sqlite_undelete_database": {
+  "properties": {
+   "created_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "deleted_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "history_days": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "http_url": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "id": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "last_used_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "name": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "parent_at_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "parent_id": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "protected": {
+    "type": [
+     "boolean",
+     "null"
+    ]
+   },
+   "purge_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "region": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "size_bytes": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "url": {
+    "type": [
+     "string",
+     "null"
+    ]
+   }
+  },
+  "type": "object"
+ },
+ "sqlite_update_database": {
+  "properties": {
+   "created_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "deleted_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "history_days": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "http_url": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "id": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "last_used_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "name": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "parent_at_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "parent_id": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "protected": {
+    "type": [
+     "boolean",
+     "null"
+    ]
+   },
+   "purge_ms": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "region": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "size_bytes": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "url": {
+    "type": [
+     "string",
+     "null"
+    ]
+   }
+  },
+  "type": "object"
+ },
+ "sqlite_usage": {
+  "properties": {
+   "by_day": {
+    "items": {
+     "properties": {
+      "day": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "queries": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "rows_read": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "rows_written": {
+       "type": [
+        "number",
+        "null"
+       ]
+      }
+     },
+     "type": [
+      "object",
+      "null"
+     ]
+    },
+    "type": [
+     "array",
+     "null"
+    ]
+   },
+   "cost": {
+    "properties": {
+     "rows_read_usd": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "rows_written_usd": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "storage_usd": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "total_usd": {
+      "type": [
+       "number",
+       "null"
+      ]
+     }
+    },
+    "type": [
+     "object",
+     "null"
+    ]
+   },
+   "days": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "id": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "queries": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "rows_read": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "rows_written": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "storage_bytes": {
     "type": [
      "number",
      "null"

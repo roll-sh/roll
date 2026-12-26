@@ -1,0 +1,73 @@
+//! roll sqlite on two nodes in one process: a request that reaches either runs where its database is
+//! served, and what a database is served by moves when that node goes.
+
+mod common;
+
+sqlite_worker::test_worker!();
+
+use axum::http::StatusCode;
+use common::{Node, Shared};
+use roll_cluster::{Cluster, ClusterConfig, Memory, MemoryStore};
+use serde_json::{Value, json};
+use tenant_control::Engine as _;
+use std::sync::Arc;
+use std::time::Duration;
+
+async fn join(shared: &Shared, store: &MemoryStore, name: &'static str) -> (Node, Arc<Cluster>) {
+    let node = shared.node(name).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let backend = Box::new(Memory::new(store.clone()));
+    let cluster = tokio::task::spawn_blocking(move || Cluster::join(backend, ClusterConfig::for_tests(name, url, b"sqlite cluster test secret".to_vec()))).await.unwrap().unwrap();
+    node.sqlite.control.join(cluster.clone());
+    let internal = sqlite_control::api::router(node.sqlite.clone())
+        .layer(axum::middleware::from_fn_with_state(cluster.clone(), roll_cluster::accept_forwarded))
+        .merge(sqlite_control::data::internal_router(node.sqlite.clone()));
+    tokio::spawn(async move { axum::serve(listener, internal).await });
+    (node, cluster)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_through_any_node_runs_on_the_databases_owner() {
+    let (shared, store) = (Shared::new("sqlite_cluster"), MemoryStore::new());
+    let (a, cluster_a) = join(&shared, &store, "node-a").await;
+    let (b, cluster_b) = join(&shared, &store, "node-b").await;
+
+    let mut databases = Vec::new();
+    for i in 0..12 {
+        let d = a.ok("POST", "/v1/sqlite/databases", json!({ "name": format!("d{i}") })).await;
+        databases.push((d["id"].as_str().unwrap().to_string(), d["auth"]["token"].as_str().unwrap().to_string()));
+    }
+    for (id, token) in &databases {
+        // Through either node, by the data API and the control API: always the same open database.
+        let q = format!("/v1/sqlite/databases/{id}/query");
+        a.ok("POST", &q, json!({ "sql": "CREATE TABLE t (a)" })).await;
+        for (node, n) in [(&a, 1), (&b, 2)] {
+            assert_eq!(node.data(token, "INSERT INTO t VALUES (1)").await.0, StatusCode::OK);
+            assert_eq!(node.data(token, "SELECT COUNT(*) FROM t").await.1["results"][0]["rows"][0][0], n);
+        }
+        b.ok("POST", &q, json!({ "sql": "INSERT INTO t VALUES (1)" })).await;
+        assert!(a.sqlite.engine.is_open(id) != b.sqlite.engine.is_open(id), "it is open on one node");
+    }
+    assert!(a.sqlite.engine.open_now() > 0 && b.sqlite.engine.open_now() > 0, "one node has them all");
+
+    // Making and listing databases, and a request without a live token, take no lease.
+    let held = || store_leases(&cluster_a) + store_leases(&cluster_b);
+    let before = held();
+    let d = b.ok("POST", "/v1/sqlite/databases", json!({ "name": "unused" })).await;
+    let id = d["id"].as_str().unwrap();
+    b.ok("GET", &format!("/v1/sqlite/databases/{id}"), Value::Null).await;
+    assert_eq!(a.data("rlsq_wrong", "SELECT 1").await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(held(), before);
+
+    // A node that leaves hands its databases over with everything it acknowledged.
+    tokio::time::timeout(Duration::from_secs(20), cluster_a.drain(Duration::from_secs(10))).await.unwrap();
+    for (id, token) in &databases {
+        assert_eq!(b.data(token, "SELECT COUNT(*) FROM t").await.1["results"][0]["rows"][0][0], 3);
+        assert!(b.sqlite.engine.is_open(id));
+    }
+}
+
+fn store_leases(c: &Cluster) -> usize {
+    c.owned().iter().filter(|(k, _)| k.starts_with("sqlite:db:")).count()
+}

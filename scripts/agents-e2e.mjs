@@ -58,7 +58,7 @@ async function listening(what, c, fn, ms) {
 }
 
 /** rolld's listeners (`LISTENERS` in `crates/rolld/tests/common`). */
-const LISTENERS = ["api", "proxy", "redis", "redis-http", "kafka", "s3", "storage-api", "queues-amqp", "queues-management", "queues-stomp", "queues-web-stomp", "queues-mqtt", "queues-web-mqtt", "queues-stream", "queues-http", "nosql-cql", "nosql-cql-shard-aware", "nosql-alternator", "nosql-rest", "search-http", "apps-listen", "previews-smtp"];
+const LISTENERS = ["api", "proxy", "redis", "redis-http", "sqlite", "mysql", "kafka", "s3", "storage-api", "queues-amqp", "queues-management", "queues-stomp", "queues-web-stomp", "queues-mqtt", "queues-web-mqtt", "queues-stream", "queues-http", "nosql-cql", "nosql-cql-shard-aware", "nosql-alternator", "nosql-rest", "search-http", "apps-listen", "previews-smtp"];
 
 /** rolld as `crates/rolld/tests/common` starts it: every listener on `127.0.0.1:0` and
  * `--addr-file`; its API's URL once it has written its addresses. */

@@ -49,6 +49,18 @@ async fn a_database_unloads_under_its_idle_connections_and_wakes_with_a_query() 
     assert_eq!(a.ask(b"\x16begin").await[1], 3);
 }
 
+/// Sleeping costs a database nothing, so what it may leave in memory has an end.
+#[tokio::test]
+async fn sessions_that_hold_too_much_arent_kept_asleep() {
+    let s = server(Config { asleep_bytes: 100_000, ..quick() }, None).await;
+    let (mut a, mut b) = (Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-1").await);
+    a.query(&format!("set {}", "x".repeat(60_000))).await.unwrap();
+    asleep(&s).await;
+    b.query(&format!("set {}", "x".repeat(60_000))).await.unwrap();
+    assert_eq!(b.recv().await, None);
+    assert_eq!(a.query("get").await.unwrap()[0].len(), 60_000);
+}
+
 #[tokio::test]
 async fn a_transaction_or_a_cursor_keeps_the_session_awake() {
     let s = server(quick(), None).await;
@@ -105,7 +117,7 @@ async fn a_node_that_stops_ends_what_must_end() {
     running.command(b"\x03sleep 15000").await;
     open.query("begin").await.unwrap();
     soon.command(b"\x03sleep 200").await;
-    while open.query("list").await.unwrap()[0].matches(":Query:sleep").count() < 2 {}
+    while open.query("list").await.unwrap()[0].matches("sleep").count() < 2 {}
     let node = s.node.clone();
     let stop = tokio::spawn(async move { node.shutdown().await });
     assert_eq!(idle.recv().await, None);
@@ -221,10 +233,35 @@ async fn a_connection_follows_its_database_from_node_to_node() {
     assert_eq!(c.query("get").await.unwrap()[0], "kept");
     assert_eq!(opened("b"), 2);
 
-    // Storage says somebody else has it: nothing is written any more, and who used it is closed.
+    // Storage says somebody else has it: nothing is written any more, and who used it is closed. (The
+    // transaction keeps it loaded until then.)
+    c.query("begin").await.unwrap();
     let closed = counts["b"].closed.load(SeqCst);
-    counts["b"].lost.notify_waiters();
+    counts["b"].lost.cancel();
     assert_eq!(c.recv().await, None);
     until("it is dropped", || nodes["b"].loaded() == 0).await;
     assert_eq!(counts["b"].closed.load(SeqCst), closed);
+}
+
+/// The engine's store rolls back what nobody uses for ten minutes: the session sleeps then.
+#[tokio::test]
+async fn a_forgotten_transaction_lets_its_database_go_once_it_is_over() {
+    let s = server(quick(), None).await;
+    let mut c = Client::connect(s.addr, "app.my-1").await;
+    c.query("begin 200").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(s.node.loaded(), 0, "2.3 s after its transaction was over (sleep_after is 60 ms)");
+}
+
+/// What pools ask to see whether a connection works neither wakes a session nor keeps one awake.
+#[tokio::test]
+async fn pings_dont_keep_a_database_loaded() {
+    let s = server(quick(), None).await;
+    let mut c = Client::connect(s.addr, "app.my-1").await;
+    c.query("set 1").await.unwrap();
+    for _ in 0..60 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(c.ask(b"\x0e").await[0], 0);
+    }
+    assert_eq!((s.node.loaded(), s.counts.closed.load(SeqCst)), (0, 1), "after 1.5 s of nothing but pings (sleep_after is 60 ms)");
 }

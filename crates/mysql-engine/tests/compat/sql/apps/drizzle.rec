@@ -28,13 +28,13 @@
   = TABLE_CATALOG | TABLE_SCHEMA | TABLE_NAME | COLUMN_NAME | ORDINAL_POSITION | COLUMN_DEFAULT | IS_NULLABLE | DATA_TYPE | CHARACTER_MAXIMUM_LENGTH | CHARACTER_OCTET_LENGTH | NUMERIC_PRECISION | NUMERIC_SCALE | DATETIME_PRECISION | CHARACTER_SET_NAME | COLLATION_NAME | COLUMN_TYPE | COLUMN_KEY | EXTRA | PRIVILEGES | COLUMN_COMMENT | GENERATION_EXPRESSION | SRS_ID
   rows 0
 >>> 2ef1ea91 s1 select * from INFORMATION_SCHEMA.STATISTICS WHERE INFORMATION_SCHEMA.STATISTICS.TABLE_SCHEMA = 'driz
-# TABLE_CATALOG var_string(256) charset 255 not_null unique_key binary no_default_value
+# TABLE_CATALOG var_string(256) charset 255 not_null binary no_default_value
 # TABLE_SCHEMA var_string(256) charset 255 not_null binary no_default_value
 # TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
 # NON_UNIQUE longlong(2) charset 63 not_null binary
 # INDEX_SCHEMA var_string(256) charset 255 not_null binary no_default_value
 # INDEX_NAME var_string(256,31) charset 255
-# SEQ_IN_INDEX long(10) charset 63 not_null pri_key unsigned no_default_value
+# SEQ_IN_INDEX long(10) charset 63 not_null unsigned no_default_value
 # COLUMN_NAME var_string(256,31) charset 255
 # COLLATION var_string(4,31) charset 255
 # CARDINALITY longlong(21) charset 63 binary
@@ -67,7 +67,7 @@
   = TABLE_SCHEMA | TABLE_NAME | CONSTRAINT_NAME | COLUMN_NAME | REFERENCED_TABLE_SCHEMA | REFERENCED_TABLE_NAME | REFERENCED_COLUMN_NAME | UPDATE_RULE | DELETE_RULE
   rows 0
 >>> d9f32844 s1 select * from INFORMATION_SCHEMA.VIEWS WHERE table_schema = 'drizzle'
-# TABLE_CATALOG var_string(256) charset 255 not_null unique_key binary no_default_value
+# TABLE_CATALOG var_string(256) charset 255 not_null binary no_default_value
 # TABLE_SCHEMA var_string(256) charset 255 not_null binary no_default_value
 # TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
 # VIEW_DEFINITION blob(4294967295,31) charset 255 binary
@@ -75,8 +75,8 @@
 # IS_UPDATABLE string(12) charset 255 binary enum
 # DEFINER var_string(1152) charset 255 binary
 # SECURITY_TYPE var_string(28,31) charset 255 binary
-# CHARACTER_SET_CLIENT var_string(256) charset 255 not_null unique_key no_default_value
-# COLLATION_CONNECTION var_string(256) charset 255 not_null unique_key no_default_value
+# CHARACTER_SET_CLIENT var_string(256) charset 255 not_null no_default_value
+# COLLATION_CONNECTION var_string(256) charset 255 not_null no_default_value
   = TABLE_CATALOG | TABLE_SCHEMA | TABLE_NAME | VIEW_DEFINITION | CHECK_OPTION | IS_UPDATABLE | DEFINER | SECURITY_TYPE | CHARACTER_SET_CLIENT | COLLATION_CONNECTION
   rows 0
 >>> 8cebd71e s1 SELECT tc.table_name, tc.constraint_name, cc.check_clause FROM information_schema.table_constraints 
@@ -135,13 +135,13 @@
   def | drizzle | users | updated_at | 8 | now() | YES | timestamp | \N | \N | \N | \N | 0 | \N | \N | timestamp |  | DEFAULT_GENERATED on update CURRENT_TIMESTAMP | select,insert,update,references |  |  | \N
   rows 14
 >>> 3ac0e5d4 s2 select * from INFORMATION_SCHEMA.STATISTICS WHERE INFORMATION_SCHEMA.STATISTICS.TABLE_SCHEMA = 'driz
-# TABLE_CATALOG var_string(256) charset 255 not_null unique_key binary no_default_value
+# TABLE_CATALOG var_string(256) charset 255 not_null binary no_default_value
 # TABLE_SCHEMA var_string(256) charset 255 not_null binary no_default_value
 # TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
 # NON_UNIQUE longlong(2) charset 63 not_null binary
 # INDEX_SCHEMA var_string(256) charset 255 not_null binary no_default_value
 # INDEX_NAME var_string(256,31) charset 255
-# SEQ_IN_INDEX long(10) charset 63 not_null pri_key unsigned no_default_value
+# SEQ_IN_INDEX long(10) charset 63 not_null unsigned no_default_value
 # COLUMN_NAME var_string(256,31) charset 255
 # COLLATION var_string(4,31) charset 255
 # CARDINALITY longlong(21) charset 63 binary
@@ -180,7 +180,7 @@
   drizzle | posts | posts_user_id_users_id_fk | user_id | drizzle | users | id | NO ACTION | CASCADE
   rows 1
 >>> 9c1b90fd s2 select * from INFORMATION_SCHEMA.VIEWS WHERE table_schema = 'drizzle'
-# TABLE_CATALOG var_string(256) charset 255 not_null unique_key binary no_default_value
+# TABLE_CATALOG var_string(256) charset 255 not_null binary no_default_value
 # TABLE_SCHEMA var_string(256) charset 255 not_null binary no_default_value
 # TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
 # VIEW_DEFINITION blob(4294967295,31) charset 255 binary
@@ -188,8 +188,8 @@
 # IS_UPDATABLE string(12) charset 255 binary enum
 # DEFINER var_string(1152) charset 255 binary
 # SECURITY_TYPE var_string(28,31) charset 255 binary
-# CHARACTER_SET_CLIENT var_string(256) charset 255 not_null unique_key no_default_value
-# COLLATION_CONNECTION var_string(256) charset 255 not_null unique_key no_default_value
+# CHARACTER_SET_CLIENT var_string(256) charset 255 not_null no_default_value
+# COLLATION_CONNECTION var_string(256) charset 255 not_null no_default_value
   = TABLE_CATALOG | TABLE_SCHEMA | TABLE_NAME | VIEW_DEFINITION | CHECK_OPTION | IS_UPDATABLE | DEFINER | SECURITY_TYPE | CHARACTER_SET_CLIENT | COLLATION_CONNECTION
   rows 0
 >>> 6fdbc449 s2 SELECT tc.table_name, tc.constraint_name, cc.check_clause FROM information_schema.table_constraints 

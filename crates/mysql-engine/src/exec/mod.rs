@@ -7,10 +7,12 @@
 pub mod aggregate;
 pub mod eval;
 mod scan;
+mod window;
 
 use crate::api::Killer;
 use crate::plan::{self, HashKey, Join, Limit, Node, Op, Order, Query, SetOp};
 use aggregate::Groups;
+use crate::userlocks::{LockCall, UserLocks};
 use eval::{Answer, Scope, Stop};
 use futures::future::BoxFuture;
 use kv_store::Tx;
@@ -30,6 +32,10 @@ pub struct Cx<'a> {
     pub env: &'a mut Env,
     pub user_vars: &'a mut HashMap<String, (Value, Type)>,
     pub killer: &'a Killer,
+    /// The session's GET_LOCKs.
+    pub locks: Option<&'a mut UserLocks>,
+    /// A SLEEP that is killed answers 1 and the statement goes on: one of no table, which has one row.
+    pub naps: bool,
     /// Plain reads lock what they read (SERIALIZABLE in a transaction).
     pub lock_reads: bool,
     pub memory: Memory,
@@ -58,7 +64,7 @@ impl Memory {
         Ok(())
     }
 
-    fn row(&mut self, row: &[Value]) -> Result<()> {
+    pub fn row(&mut self, row: &[Value]) -> Result<()> {
         self.take(row_size(row))
     }
 
@@ -74,7 +80,7 @@ fn row_size(row: &[Value]) -> usize {
 impl<'a> Cx<'a> {
     pub fn new(tx: &'a Tx, env: &'a mut Env, user_vars: &'a mut HashMap<String, (Value, Type)>, killer: &'a Killer, limit: usize) -> Cx<'a> {
         Cx {
-            tx, env, user_vars, killer, lock_reads: false, memory: Memory { used: 0, limit }, max_recursion: 1000,
+            tx, env, user_vars, killer, locks: None, naps: false, lock_reads: false, memory: Memory { used: 0, limit }, max_recursion: 1000,
             outer: Vec::new(), results: HashMap::new(), working: HashMap::new(),
         }
     }
@@ -96,22 +102,22 @@ impl<'a> Cx<'a> {
 }
 
 /// A query at work.
-pub struct Run<'q> {
-    root: Cursor<'q>,
-    block: Block<'q>,
+pub struct Run {
+    root: Cursor,
+    block: Block,
     width: usize,
 }
 
 /// A block's subqueries, and what they answered for the row it is at.
-pub struct Block<'q> {
-    subqueries: &'q [plan::Subquery],
+pub struct Block {
+    subqueries: Arc<[plan::Subquery]>,
     answers: Vec<Option<Answer>>,
 }
 
-impl<'q> Run<'q> {
-    pub fn new(q: &'q Query) -> Run<'q> {
-        let block = Block { subqueries: &q.subqueries, answers: vec![None; q.subqueries.len()] };
-        Run { root: Cursor::new(&q.root, vec![Value::Null; q.width]), block, width: q.columns.len() }
+impl Run {
+    pub fn new(q: &Query) -> Run {
+        let block = Block::new(q.subqueries.clone());
+        Run { root: Cursor::new(Arc::new(q.root.clone()), vec![Value::Null; q.width]), block, width: q.columns.len() }
     }
 
     /// The next rows, at least one; `None` at the end.
@@ -123,21 +129,47 @@ impl<'q> Run<'q> {
     }
 }
 
-impl Block<'_> {
+/// What is asked about a row: one expression's value, or whether all of some hold.
+#[derive(Clone, Copy)]
+enum Ask<'a> {
+    Value(&'a plan::Expr),
+    All(&'a [plan::Expr]),
+}
+
+impl Block {
+    fn new(subqueries: Arc<[plan::Subquery]>) -> Block {
+        Block { answers: vec![None; subqueries.len()], subqueries }
+    }
+
     /// Evaluate for a row, running the subqueries it comes to.
-    async fn with<T>(&mut self, cx: &mut Cx<'_>, row: &[Value], mut f: impl FnMut(&mut Scope) -> Result<T, Stop>) -> Result<T> {
-        for (a, s) in self.answers.iter_mut().zip(self.subqueries) {
+    async fn ask(&mut self, cx: &mut Cx<'_>, what: Ask<'_>, row: &[Value]) -> Result<Value> {
+        for (a, s) in self.answers.iter_mut().zip(self.subqueries.iter()) {
             if !s.once {
                 *a = None;
             }
         }
+        let mut locks = Vec::new();
         loop {
-            let mut scope = Scope { env: &mut *cx.env, user_vars: &mut *cx.user_vars, outer: &cx.outer, answers: &self.answers };
-            match f(&mut scope) {
+            let mut scope = Scope { env: &mut *cx.env, user_vars: &mut *cx.user_vars, outer: &cx.outer, answers: &self.answers, locks: &locks, locks_met: 0 };
+            let out = match what {
+                Ask::Value(e) => scope.eval(e, row),
+                Ask::All(on) => scope.all(on, row).map(Value::bool),
+            };
+            match out {
                 Ok(v) => return Ok(v),
                 Err(Stop::Failed(e)) => return Err(e),
+                Err(Stop::Lock(call, name, seconds)) => {
+                    let Some(all) = &mut cx.locks else { return Err(Error::unsupported("a user lock here")) };
+                    locks.push(match all.call(call, name, seconds, cx.killer).await {
+                        Err(e) if e.code == 1317 && call == LockCall::Sleep && cx.naps && !cx.killer.connection_killed() => {
+                            cx.killer.begin();
+                            Value::Int(1)
+                        }
+                        answer => answer?,
+                    });
+                }
                 Err(Stop::Needs(n)) => {
-                    let s = &self.subqueries[n];
+                    let s = self.subqueries[n].clone();
                     cx.outer.push(row.to_vec());
                     let rows = cx.all(&s.query).await;
                     cx.outer.pop();
@@ -152,31 +184,28 @@ impl Block<'_> {
     }
 
     async fn all_hold(&mut self, cx: &mut Cx<'_>, on: &[plan::Expr], row: &[Value]) -> Result<bool> {
-        if on.is_empty() {
-            return Ok(true);
-        }
-        self.with(cx, row, |s| s.all(on, row)).await
+        Ok(on.is_empty() || self.ask(cx, Ask::All(on), row).await? == Value::Int(1))
     }
 
     async fn values(&mut self, cx: &mut Cx<'_>, exprs: &[plan::Expr], row: &[Value]) -> Result<Row> {
         let mut out = Vec::with_capacity(exprs.len());
         for e in exprs {
-            out.push(self.with(cx, row, |s| s.eval(e, row)).await?);
+            out.push(self.ask(cx, Ask::Value(e), row).await?);
         }
         Ok(out)
     }
 
     async fn value(&mut self, cx: &mut Cx<'_>, e: &plan::Expr, row: &[Value]) -> Result<Value> {
-        self.with(cx, row, |s| s.eval(e, row)).await
+        self.ask(cx, Ask::Value(e), row).await
     }
 }
 
 /// Expressions beside a query: what INSERT and UPDATE give their columns.
-pub struct Expressions<'q>(Block<'q>);
+pub struct Expressions(Block);
 
-impl<'q> Expressions<'q> {
-    pub fn new(subqueries: &'q [plan::Subquery]) -> Expressions<'q> {
-        Expressions(Block { subqueries, answers: vec![None; subqueries.len()] })
+impl Expressions {
+    pub fn new(subqueries: Arc<[plan::Subquery]>) -> Expressions {
+        Expressions(Block::new(subqueries))
     }
 
     pub async fn value(&mut self, cx: &mut Cx<'_>, e: &plan::Expr, row: &[Value]) -> Result<Value> {
@@ -185,58 +214,64 @@ impl<'q> Expressions<'q> {
 }
 
 /// A node at work. `base` is the row its leaves begin with.
-struct Cursor<'q> {
-    node: &'q Node,
+struct Cursor {
+    node: Arc<Node>,
     base: Row,
-    state: State<'q>,
+    state: State,
 }
 
-enum State<'q> {
+enum State {
     /// Nothing done yet.
     New,
     Done,
-    Scan(Box<ScanCursor<'q>>),
+    Scan(Box<ScanCursor>),
     /// Rows made already, given out from here.
     Ready(std::vec::IntoIter<Row>),
     /// One input whose rows go through.
-    Over(Box<Cursor<'q>>),
-    Loop(Box<Loop<'q>>),
-    Hash(Box<Hash<'q>>),
-    Distinct(Box<Cursor<'q>>, HashSet<Vec<u8>>),
-    Limit { input: Box<Cursor<'q>>, skip: u64, left: u64 },
+    Over(Box<Cursor>),
+    Loop(Box<Loop>),
+    Hash(Box<Hash>),
+    Distinct(Box<Cursor>, HashSet<Vec<u8>>),
+    Limit { input: Box<Cursor>, skip: u64, left: u64 },
     /// UNION ALL: its arms one after the other.
-    Arms(VecDeque<Run<'q>>),
+    Arms(VecDeque<Run>),
 }
 
-struct Loop<'q> {
-    left: Cursor<'q>,
+struct Loop {
+    left: Cursor,
     rows: VecDeque<Row>,
     /// The left row, its matches, and whether there was one.
-    at: Option<(Row, Cursor<'q>, bool)>,
+    at: Option<(Row, Cursor, bool)>,
 }
 
-struct Hash<'q> {
-    left: Cursor<'q>,
+struct Hash {
+    left: Cursor,
     /// The right rows by key.
     table: HashMap<Vec<u8>, Vec<Row>>,
     /// The slots the right side fills.
     slots: Vec<std::ops::Range<usize>>,
 }
 
-impl<'q> Cursor<'q> {
-    fn new(node: &'q Node, base: Row) -> Cursor<'q> {
+impl Cursor {
+    fn new(node: Arc<Node>, base: Row) -> Cursor {
         Cursor { node, base, state: State::New }
     }
 
-    fn input(&self, node: &'q Node) -> Box<Cursor<'q>> {
-        Box::new(Cursor::new(node, self.base.clone()))
+    fn input(&self, node: &Arc<Node>) -> Box<Cursor> {
+        Box::new(Cursor::new(node.clone(), self.base.clone()))
+    }
+
+    /// The base row with each of `rows` from a slot on.
+    fn placed(&self, first: usize, rows: &[Row]) -> Vec<Row> {
+        rows.iter().map(|r| {
+            let mut row = self.base.clone();
+            row[first..first + r.len()].clone_from_slice(r);
+            row
+        }).collect()
     }
 
     /// The next rows, at least one; `None` at the end, and after it.
-    fn next<'s>(&'s mut self, cx: &'s mut Cx<'_>, block: &'s mut Block<'q>) -> BoxFuture<'s, Result<Option<Vec<Row>>>>
-    where
-        'q: 's,
-    {
+    fn next<'s>(&'s mut self, cx: &'s mut Cx<'_>, block: &'s mut Block) -> BoxFuture<'s, Result<Option<Vec<Row>>>> {
         Box::pin(async move {
             if let State::New = self.state {
                 self.state = self.start(cx, block).await?;
@@ -249,7 +284,7 @@ impl<'q> Cursor<'q> {
         })
     }
 
-    async fn drain(&mut self, cx: &mut Cx<'_>, block: &mut Block<'q>) -> Result<Vec<Row>> {
+    async fn drain(&mut self, cx: &mut Cx<'_>, block: &mut Block) -> Result<Vec<Row>> {
         let mut out = Vec::new();
         while let Some(rows) = self.next(cx, block).await? {
             cx.killer.check()?;
@@ -261,13 +296,13 @@ impl<'q> Cursor<'q> {
         Ok(out)
     }
 
-    async fn start(&mut self, cx: &mut Cx<'_>, block: &mut Block<'q>) -> Result<State<'q>> {
-        let ready = |rows: Vec<Row>| Ok(State::Ready(rows.into_iter()));
-        match &self.node.op {
+    async fn start(&mut self, cx: &mut Cx<'_>, block: &mut Block) -> Result<State> {
+        let node = self.node.clone();
+        match &node.op {
             Op::One => ready(vec![self.base.clone()]),
             Op::Nothing => Ok(State::Done),
-            Op::Scan(s) => Ok(State::Scan(Box::new(ScanCursor::open(s, &self.base, cx, block).await?))),
-            Op::Rows { first_slot, rows } => ready(rows.iter().map(|r| placed(&self.base, *first_slot, r.clone())).collect()),
+            Op::Scan(s) => Ok(State::Scan(Box::new(ScanCursor::open(s.clone(), &self.base, cx, block).await?))),
+            Op::Rows { first_slot, rows } => ready(self.placed(*first_slot, rows)),
             Op::Derived { slots, query, lateral } => {
                 let key = Arc::as_ptr(query) as usize;
                 let rows = match cx.results.get(&key) {
@@ -286,11 +321,11 @@ impl<'q> Cursor<'q> {
                         rows
                     }
                 };
-                ready(rows.iter().map(|r| placed(&self.base, slots.start, r.clone())).collect())
+                ready(self.placed(slots.start, &rows))
             }
             Op::Working { slots, id } => {
                 let rows = cx.working.get(id).cloned().unwrap_or_default();
-                ready(rows.iter().map(|r| placed(&self.base, slots.start, r.clone())).collect())
+                ready(self.placed(slots.start, &rows))
             }
             Op::Filter { input, .. } | Op::Project { input, .. } => Ok(State::Over(self.input(input))),
             Op::NestedLoop { left, .. } => Ok(State::Loop(Box::new(Loop { left: *self.input(left), rows: VecDeque::new(), at: None }))),
@@ -299,7 +334,7 @@ impl<'q> Cursor<'q> {
                 let mut input = self.input(right);
                 while let Some(rows) = input.next(cx, block).await? {
                     for r in rows {
-                        if let Some(key) = hash_of(cx, block, keys, |k| &k.right, &r).await? {
+                        if let Some(key) = hash_of(cx, block, keys, Side::Right, &r).await? {
                             cx.memory.row(&r)?;
                             cx.memory.take(key.len())?;
                             table.entry(key).or_default().push(r);
@@ -330,7 +365,11 @@ impl<'q> Cursor<'q> {
                 }
                 ready(groups.finish(cx.env)?)
             }
-            Op::Window { .. } => Err(Error::unsupported("window functions")),
+            Op::Window { input, windows } => {
+                let mut input = self.input(input);
+                let rows = input.drain(cx, block).await?;
+                ready(window::run(windows, rows, cx, block).await?)
+            }
             Op::Distinct { input, .. } => Ok(State::Distinct(self.input(input), HashSet::new())),
             Op::Sort { input, by, top } => {
                 let keep = match top {
@@ -364,20 +403,8 @@ impl<'q> Cursor<'q> {
             }
             Op::Recursive { base, step, distinct, id } => {
                 let types: Vec<Type> = base.columns.iter().map(|c| c.ty.clone()).collect();
-                let mut seen = HashSet::new();
-                let mut fresh = |rows: Vec<Row>| -> Result<Vec<Row>> {
-                    if !*distinct {
-                        return Ok(rows);
-                    }
-                    let mut out = Vec::new();
-                    for r in rows {
-                        if seen.insert(row_key(&r, &types)?) {
-                            out.push(r);
-                        }
-                    }
-                    Ok(out)
-                };
-                let mut round = fresh(cx.all(base).await?)?;
+                let mut seen = distinct.then(HashSet::new);
+                let mut round = unseen(cx.all(base).await?, &mut seen, &types)?;
                 let mut all = Vec::new();
                 let mut rounds = 0;
                 while !round.is_empty() {
@@ -393,7 +420,7 @@ impl<'q> Cursor<'q> {
                         Some(b) => cx.working.insert(*id, b),
                         None => cx.working.remove(id),
                     };
-                    round = fresh(next?)?;
+                    round = unseen(next?, &mut seen, &types)?;
                     all.extend(Arc::unwrap_or_clone(now));
                 }
                 ready(all)
@@ -401,8 +428,9 @@ impl<'q> Cursor<'q> {
         }
     }
 
-    async fn step(&mut self, cx: &mut Cx<'_>, block: &mut Block<'q>) -> Result<Option<Vec<Row>>> {
-        match (&mut self.state, &self.node.op) {
+    async fn step(&mut self, cx: &mut Cx<'_>, block: &mut Block) -> Result<Option<Vec<Row>>> {
+        let node = self.node.clone();
+        match (&mut self.state, &node.op) {
             (State::New, _) => unreachable!("started before"),
             (State::Done, _) => Ok(None),
             (State::Ready(rows), _) => {
@@ -439,7 +467,7 @@ impl<'q> Cursor<'q> {
                 while let Some(rows) = input.next(cx, block).await? {
                     let mut out = Vec::new();
                     for r in rows {
-                        let key = self_describing_key(&r[..*columns], self.node)?;
+                        let key = self_describing_key(&r[..*columns], &node)?;
                         if !seen.contains(&key) {
                             cx.memory.take(key.len() + 48)?;
                             seen.insert(key);
@@ -480,18 +508,9 @@ impl<'q> Cursor<'q> {
     }
 
     /// The input's rows in order; only the first `keep` when no more are wanted.
-    async fn sorted(&self, input: &'q Node, by: &'q [Order], keep: usize, cx: &mut Cx<'_>, block: &mut Block<'q>) -> Result<Vec<Row>> {
+    async fn sorted(&self, input: &Arc<Node>, by: &[Order], keep: usize, cx: &mut Cx<'_>, block: &mut Block) -> Result<Vec<Row>> {
         let mut input = self.input(input);
         let mut rows: Vec<(Row, Row)> = Vec::new();
-        let sort = |rows: &mut Vec<(Row, Row)>| {
-            rows.sort_by(|(a, _), (b, _)| {
-                let each = by.iter().zip(a.iter().zip(b)).map(|(o, (a, b))| {
-                    let c = order(a, b, &o.expr.ty);
-                    if o.desc { c.reverse() } else { c }
-                });
-                each.into_iter().find(|c| c.is_ne()).unwrap_or(std::cmp::Ordering::Equal)
-            });
-        };
         while let Some(batch) = input.next(cx, block).await? {
             cx.killer.check()?;
             for r in batch {
@@ -505,20 +524,20 @@ impl<'q> Cursor<'q> {
             }
             // Twice what is wanted and a batch: sorting then costs a few comparisons for each row.
             if rows.len() > keep.saturating_mul(2).saturating_add(4 * BATCH) {
-                sort(&mut rows);
+                sort(&mut rows, by);
                 for (k, r) in rows.drain(keep..) {
                     cx.memory.give(&[k, r]);
                 }
             }
         }
-        sort(&mut rows);
+        sort(&mut rows, by);
         rows.truncate(keep);
         Ok(rows.into_iter().map(|(_, r)| r).collect())
     }
 }
 
-impl<'q> Loop<'q> {
-    async fn next(&mut self, right: &'q Node, kind: Join, on: &'q [plan::Expr], cx: &mut Cx<'_>, block: &mut Block<'q>) -> Result<Option<Vec<Row>>> {
+impl Loop {
+    async fn next(&mut self, right: &Arc<Node>, kind: Join, on: &[plan::Expr], cx: &mut Cx<'_>, block: &mut Block) -> Result<Option<Vec<Row>>> {
         let mut out = Vec::new();
         loop {
             cx.killer.check()?;
@@ -530,7 +549,7 @@ impl<'q> Loop<'q> {
                     }
                 }
                 let left = self.rows.pop_front().expect("a batch isn't empty");
-                let cursor = Cursor::new(right, left.clone());
+                let cursor = Cursor::new(right.clone(), left.clone());
                 self.at = Some((left, cursor, false));
                 continue;
             };
@@ -569,13 +588,13 @@ impl<'q> Loop<'q> {
     }
 }
 
-impl<'q> Hash<'q> {
-    async fn next(&mut self, kind: Join, keys: &'q [HashKey], on: &'q [plan::Expr], cx: &mut Cx<'_>, block: &mut Block<'q>) -> Result<Option<Vec<Row>>> {
+impl Hash {
+    async fn next(&mut self, kind: Join, keys: &[HashKey], on: &[plan::Expr], cx: &mut Cx<'_>, block: &mut Block) -> Result<Option<Vec<Row>>> {
         while let Some(rows) = self.left.next(cx, block).await? {
             cx.killer.check()?;
             let mut out = Vec::new();
             for left in rows {
-                let found = match hash_of(cx, block, keys, |k| &k.left, &left).await? {
+                let found = match hash_of(cx, block, keys, Side::Left, &left).await? {
                     Some(key) => self.table.get(&key).map_or(&[][..], |v| v),
                     None => &[],
                 };
@@ -608,17 +627,40 @@ impl<'q> Hash<'q> {
     }
 }
 
-/// `base` with `values` from a slot on.
-fn placed(base: &Row, first: usize, values: Row) -> Row {
-    let mut row = base.clone();
-    row.splice(first..first + values.len(), values);
-    row
+/// Rows behind their sort keys, in order. Equal ones stay as they came.
+fn sort(rows: &mut [(Row, Row)], by: &[Order]) {
+    rows.sort_by(|(a, _), (b, _)| {
+        let mut each = by.iter().zip(a.iter().zip(b)).map(|(o, (a, b))| {
+            let c = order(a, b, &o.expr.ty);
+            if o.desc { c.reverse() } else { c }
+        });
+        each.find(|c| c.is_ne()).unwrap_or(std::cmp::Ordering::Equal)
+    });
+}
+
+fn ready(rows: Vec<Row>) -> Result<State> {
+    Ok(State::Ready(rows.into_iter()))
+}
+
+/// The rows that weren't there before, when that counts.
+fn unseen(rows: Vec<Row>, seen: &mut Option<HashSet<Vec<u8>>>, types: &[Type]) -> Result<Vec<Row>> {
+    let Some(seen) = seen else { return Ok(rows) };
+    let mut out = Vec::new();
+    for r in rows {
+        if seen.insert(row_key(&r, types)?) {
+            out.push(r);
+        }
+    }
+    Ok(out)
 }
 
 /// The slots a node's leaves fill.
 fn filled(n: &Node, out: &mut Vec<std::ops::Range<usize>>) {
     match &n.op {
-        Op::Scan(s) => out.push(s.first_slot..s.first_slot + s.table.columns.len()),
+        Op::Scan(s) => {
+            out.push(s.first_slot..s.first_slot + s.table.columns.len());
+            out.extend(s.key_slot.map(|k| k..k + 1));
+        }
         Op::Rows { first_slot, rows } => out.push(*first_slot..first_slot + rows.first().map_or(0, |r| r.len())),
         Op::Derived { slots, .. } | Op::Working { slots, .. } => out.push(slots.clone()),
         Op::Filter { input, .. } => filled(input, out),
@@ -630,26 +672,33 @@ fn filled(n: &Node, out: &mut Vec<std::ops::Range<usize>>) {
     }
 }
 
-async fn limits(cx: &mut Cx<'_>, block: &mut Block<'_>, l: &Limit) -> Result<(u64, u64)> {
-    let mut one = async |e: &plan::Expr| -> Result<u64> {
-        match block.value(cx, e, &[]).await? {
-            Value::Int(n) if n >= 0 => Ok(n as u64),
-            Value::UInt(n) => Ok(n),
-            _ => Err(Error::new(1210, "Incorrect arguments to LIMIT")),
-        }
-    };
-    let skip = match &l.offset {
-        Some(o) => one(o).await?,
-        None => 0,
-    };
-    Ok((skip, one(&l.count).await?))
+async fn limits(cx: &mut Cx<'_>, block: &mut Block, l: &Limit) -> Result<(u64, u64)> {
+    let mut out = [0, 0];
+    for (n, e) in out.iter_mut().zip([l.offset.as_ref(), Some(&l.count)]) {
+        let Some(e) = e else { continue };
+        *n = match block.value(cx, e, &[]).await? {
+            Value::Int(n) if n >= 0 => n as u64,
+            Value::UInt(n) => n,
+            _ => return Err(Error::new(1210, "Incorrect arguments to LIMIT")),
+        };
+    }
+    Ok((out[0], out[1]))
+}
+
+#[derive(Clone, Copy)]
+enum Side {
+    Left,
+    Right,
 }
 
 /// The key of a row's side of a hash join; `None` when a NULL in it can't match.
-async fn hash_of<'q>(cx: &mut Cx<'_>, block: &mut Block<'_>, keys: &'q [HashKey], side: impl Fn(&'q HashKey) -> &'q plan::Expr, row: &[Value]) -> Result<Option<Vec<u8>>> {
+async fn hash_of(cx: &mut Cx<'_>, block: &mut Block, keys: &[HashKey], side: Side, row: &[Value]) -> Result<Option<Vec<u8>>> {
     let mut out = Vec::new();
     for k in keys {
-        let e = side(k);
+        let e = match side {
+            Side::Left => &k.left,
+            Side::Right => &k.right,
+        };
         let v = block.value(cx, e, row).await?;
         if v.is_null() {
             if !k.null_safe {
@@ -711,14 +760,7 @@ fn combine(op: SetOp, all: bool, left: Vec<Row>, right: Vec<Row>, types: &[Type]
         if all {
             return Ok(rows.collect());
         }
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        for r in rows {
-            if seen.insert(row_key(&r, types)?) {
-                out.push(r);
-            }
-        }
-        return Ok(out);
+        return unseen(rows.collect(), &mut Some(HashSet::new()), types);
     }
     let mut counts: HashMap<Vec<u8>, usize> = HashMap::new();
     for r in &right {

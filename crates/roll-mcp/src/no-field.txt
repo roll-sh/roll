@@ -96,3 +96,5 @@ POST /v1/search/clusters reindex_whitelist             outside hosts the cluster
 PATCH /v1/search/clusters/{id} reindex_whitelist       outside hosts the cluster's reindex may fetch from roll's network: a person's call, or the migration's, which adds the one host it reached
 POST /v1/apps/services/{id}/environments/{env}/deploys expect_vars                 roll's gate sets it for a service's own deploy (docs/mcp.md, "A service's own deploy"); an agent sending it only narrows
 POST /v1/apps/services/{id}/environments/{env}/redeploy expect_vars                roll's gate sets it for a service's own deploy (docs/mcp.md, "A service's own deploy"); an agent sending it only narrows
+POST /v1/sqlite/databases/{id}/query read_only          sqlite_query sends it, sqlite_execute doesn't: which tool is called says it
+POST /v1/mysql/databases/{id}/query read_only          mysql_query sends it, mysql_execute doesn't: which tool is called says it

@@ -1,6 +1,6 @@
 # Using roll over MCP
 
-roll runs serverless Postgres, Redis, storage, streams, queues, tasks, NoSQL, source control
+roll runs serverless Postgres, SQLite, MySQL, Redis, storage, streams, queues, tasks, NoSQL, source control
 (roll code), coding agents, secrets, apps, previews and search, grouped into workspace projects.
 
 ## Before you act
@@ -13,10 +13,11 @@ can use at all; a tool being listed doesn't mean every resource is allowed.
 ## Tools
 
 - Named `<product>_<verb>`. Ids are each product's own: Postgres projects `prj_…`, Redis
-  databases `rdb_…`, streams `st_…`, buckets by name, repos `owner/name`.
+  databases `rdb_…`, SQLite `sq-…`, MySQL `my-…`, streams `st_…`, buckets by name, repos `owner/name`.
 - Each tool is one request to roll's API with your token, decided by the same rules as the API and
   the CLI.
-- `postgres_query` is read-only; `postgres_execute` changes data.
+- `postgres_query` is read-only; `postgres_execute` changes data. SQLite and
+  MySQL have the same pair.
 - Credentials come back as `[redacted]` unless your connection may reveal them.
 - A secret tagged `sensitive` is never returned to a person or a token: reading it is `403`, and a
   list of values names it in `withheld`. Only running services get it. That's expected, not a

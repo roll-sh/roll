@@ -97,6 +97,8 @@ export const RESERVED_NAMES = [
   "databases",
   "postgres",
   "redis",
+  "sqlite",
+  "mysql",
   "queues",
   "tasks",
   "streams",

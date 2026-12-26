@@ -1,0 +1,120 @@
+//! An engine on a directory, and its answers as text.
+#![allow(dead_code)]
+
+use async_trait::async_trait;
+use kv_store::{Store, StoreOptions};
+use mysql_engine::{Access, ClientOptions, Column, Done, Engine, Login, Options, Session, Sink};
+use mysql_types::{Result, Value, Zone, value};
+use pg_storage::{Objects, StorageConfig};
+use std::sync::Arc;
+use std::time::Duration;
+use tenant_log::{Log, LogConfig};
+
+pub struct Server {
+    pub engine: Arc<Engine>,
+    pub store: Arc<Store>,
+    _dir: Arc<tempfile::TempDir>,
+}
+
+const TENANT: &str = "mysql/my-test";
+
+impl Server {
+    pub async fn start() -> Server {
+        let dir = Arc::new(tempfile::tempdir().unwrap());
+        let objects = Objects::new(&StorageConfig::Local(dir.path().into())).unwrap();
+        // Nothing is gained here by letting commits wait for each other.
+        let log = Log::start("test", objects, LogConfig { min_gap: Duration::ZERO, ..LogConfig::default() }).await.unwrap();
+        let store = Store::new(log, StoreOptions::default()).unwrap();
+        store.create(TENANT, Duration::from_secs(3600)).await.unwrap();
+        let engine = Engine::open(Options { store: store.clone(), tenant: TENANT.into(), sleepers: None }).await.unwrap();
+        let s = Server { engine, store, _dir: dir };
+        s.connect(None).await.run("CREATE DATABASE test").await;
+        s
+    }
+
+    /// The database unloaded and loaded again.
+    pub async fn restart(self) -> Server {
+        self.engine.close().await.unwrap();
+        let engine = Engine::open(Options { store: self.store.clone(), tenant: TENANT.into(), sleepers: None }).await.unwrap();
+        Server { engine, store: self.store, _dir: self._dir }
+    }
+
+    pub async fn connect(&self, database: Option<&str>) -> Client {
+        self.connect_as(database, Access::Full).await
+    }
+
+    pub async fn connect_as(&self, database: Option<&str>, access: Access) -> Client {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        let login = Login {
+            connection_id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            user: "app".into(),
+            host: "localhost".into(),
+            access,
+            database: database.map(Into::into),
+            collation: 255,
+            options: ClientOptions { multi_statements: true, ..ClientOptions::default() },
+            ..Login::default()
+        };
+        Client(self.engine.connect(login).await.unwrap())
+    }
+}
+
+pub struct Client(pub Session);
+
+impl Client {
+    /// Every answer of a text, one line each: rows as `a|b`, a change as `ok 2` (and `id 5`), an
+    /// error as `1062 Duplicate entry …`.
+    pub async fn run(&mut self, sql: &str) -> String {
+        let mut sink = Text::default();
+        // The server spawns its connections.
+        fn sent<F: Future + Send>(f: F) -> F {
+            f
+        }
+        if let Err(e) = sent(self.0.execute(sql.as_bytes(), &mut sink)).await {
+            sink.lines.push(format!("{} {}", e.code, e.message));
+        }
+        sink.lines.join("\n")
+    }
+
+    /// The names of the columns a query answers.
+    pub async fn columns(&mut self, sql: &str) -> Vec<Column> {
+        let mut sink = Text::default();
+        self.0.execute(sql.as_bytes(), &mut sink).await.unwrap();
+        sink.columns
+    }
+}
+
+#[derive(Default)]
+pub struct Text {
+    pub lines: Vec<String>,
+    pub columns: Vec<Column>,
+}
+
+#[async_trait]
+impl Sink for Text {
+    async fn columns(&mut self, columns: &[Column]) -> Result<()> {
+        self.columns = columns.to_vec();
+        Ok(())
+    }
+
+    async fn rows(&mut self, rows: &[Vec<Value>]) -> Result<()> {
+        for r in rows {
+            assert_eq!(r.len(), self.columns.len(), "a value for every column");
+            let text = r.iter().zip(&self.columns).map(|(v, c)| match value::text(v, &c.ty, &Zone::utc()) {
+                Some(b) => String::from_utf8_lossy(&b).into_owned(),
+                None => "NULL".into(),
+            });
+            self.lines.push(text.collect::<Vec<_>>().join("|"));
+        }
+        Ok(())
+    }
+
+    async fn done(&mut self, done: &Done) -> Result<()> {
+        if self.columns.is_empty() {
+            let id = if done.last_insert_id > 0 { format!(" id {}", done.last_insert_id) } else { String::new() };
+            self.lines.push(format!("ok {}{id}", done.affected_rows));
+        }
+        self.columns.clear();
+        Ok(())
+    }
+}

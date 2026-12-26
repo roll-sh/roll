@@ -2,7 +2,7 @@
 
 use super::sys;
 use super::vfs::{self, Connection};
-use crate::wire::{self, Bounds, Column, Description, Done, FromWorker, Ran, SqlError, State, Statement, Value};
+use crate::wire::{self, Bounds, Column, Description, Done, FromWorker, Ran, SqlError, State, Statement, Value, columns_size, row_size};
 use libsqlite3_sys as ffi;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::time::{Duration, Instant};
@@ -84,6 +84,7 @@ impl Sql {
             }
         }
         this.connection().tenant = true;
+        this.connection().running.open(db);
         Ok(this)
     }
 
@@ -107,20 +108,19 @@ impl Sql {
     pub fn sequence(&self, sql: &str, b: &Bounds, fresh: bool) -> Result<Done, SqlError> {
         self.begin(Some(b), fresh);
         let text = no_nul(sql)?;
-        let mut rest = text.as_c_str();
+        let mut at = 0;
         let mut all = Ran::default();
-        loop {
-            let (prepared, tail) = self.prepare(rest)?;
-            let Some(prepared) = prepared else {
-                if tail.is_empty() {
-                    break;
-                }
-                rest = tail;
-                continue;
-            };
-            let ran = self.run(&prepared, &Statement::default(), b)?;
-            all = Ran { rows_read: all.rows_read + ran.rows_read, rows_written: all.rows_written + ran.rows_written, ..ran };
-            rest = tail;
+        while at < text.as_bytes().len() {
+            // (A short statement never looks at the time, but there may be many.)
+            if self.connection().stop() {
+                return Err(self.error(ffi::SQLITE_INTERRUPT));
+            }
+            let (prepared, next) = self.prepare(&text, at)?;
+            at = next;
+            if let Some(prepared) = prepared {
+                let ran = self.run(&prepared, &Statement::default(), b)?;
+                all = Ran { rows_read: all.rows_read + ran.rows_read, rows_written: all.rows_written + ran.rows_written, ..ran };
+            }
         }
         Ok(Done::Ran(all))
     }
@@ -129,9 +129,10 @@ impl Sql {
         self.begin(None, false);
         let text = no_nul(sql)?;
         let s = self.single(&text)?;
-        let params = (1..=unsafe { sys::bind_parameter_count(s.0) }).map(|i| unsafe { sys::text(sys::bind_parameter_name(s.0, i)) }).collect();
+        let params: Vec<_> = (1..=unsafe { sys::bind_parameter_count(s.0) }).map(|i| unsafe { sys::text(sys::bind_parameter_name(s.0, i)) }).collect();
+        let columns = self.columns(&s, params.iter().map(|p| 8 + p.as_deref().map_or(0, str::len)).sum())?;
         let (is_explain, is_readonly) = unsafe { (sys::stmt_isexplain(s.0) != 0, sys::stmt_readonly(s.0) != 0) };
-        Ok(Done::Described(Description { params, columns: self.columns(&s), is_explain, is_readonly }))
+        Ok(Done::Described(Description { params, columns, is_explain, is_readonly }))
     }
 
     /// After every request, whatever came of it.
@@ -145,6 +146,7 @@ impl Sql {
         let c = self.connection();
         c.deadline = Instant::now() + b.map_or(Duration::from_secs(10), |b| Duration::from_millis(b.time_ms));
         (c.error, c.pragma) = (None, None);
+        c.read_only = b.is_none_or(|b| b.read_only);
         if fresh {
             unsafe { sys::set_last_insert_rowid(self.db, 0) };
         }
@@ -157,30 +159,32 @@ impl Sql {
         self.run(&prepared, s, b)
     }
 
-    /// The next statement of a text, if there is one before its end, and what follows it.
-    fn prepare<'a>(&self, sql: &'a CStr) -> Result<(Option<Prepared>, &'a CStr), SqlError> {
+    /// The statement of a text that begins at `at`, if there is one before its end, and where it ends.
+    fn prepare(&self, sql: &CStr, at: usize) -> Result<(Option<Prepared>, usize), SqlError> {
         let (mut s, mut tail) = (std::ptr::null_mut(), std::ptr::null());
+        let rest = &sql.to_bytes_with_nul()[at..];
         // (Its length says that it ends in a NUL: then the limit is for each statement, not for the whole text.)
-        let n = sql.to_bytes_with_nul().len().try_into().map_err(|_| refuse(ffi::SQLITE_TOOBIG, "the SQL is too long"))?;
-        let rc = unsafe { sys::prepare_v3(self.db, sql.as_ptr(), n, 0, &mut s, &mut tail) };
+        let n = rest.len().try_into().map_err(|_| refuse(ffi::SQLITE_TOOBIG, "the SQL is too long"))?;
+        let rc = unsafe { sys::prepare_v3(self.db, rest.as_ptr() as *const c_char, n, 0, &mut s, &mut tail) };
         if rc != ffi::SQLITE_OK {
             return Err(self.error(rc));
         }
-        let tail = if tail.is_null() { c"" } else { unsafe { CStr::from_ptr::<'a>(tail) } };
-        Ok(((!s.is_null()).then(|| Prepared(s)), tail))
+        let end = if tail.is_null() { sql.count_bytes() } else { tail as usize - sql.as_ptr() as usize };
+        Ok(((!s.is_null()).then(|| Prepared(s)), end))
     }
 
     /// The only statement of a text.
     fn single(&self, sql: &CStr) -> Result<Prepared, SqlError> {
-        let (first, mut tail) = self.prepare(sql)?;
+        let (first, mut at) = self.prepare(sql, 0)?;
         let first = first.ok_or_else(|| refuse(ffi::SQLITE_ERROR, "there is no SQL statement"))?;
         let pragma = self.connection().pragma.take();
-        while tail.to_bytes().iter().any(|c| !c.is_ascii_whitespace() && *c != b';') {
-            let (more, rest) = self.prepare(tail)?;
+        // (Comments may follow it.)
+        while sql.to_bytes()[at..].iter().any(|c| !c.is_ascii_whitespace() && *c != b';') {
+            let (more, end) = self.prepare(sql, at)?;
             if more.is_some() {
                 return Err(refuse(ffi::SQLITE_ERROR, "one statement at a time: send several as a batch"));
             }
-            tail = rest;
+            at = end;
         }
         self.connection().pragma = pragma;
         Ok(first)
@@ -222,12 +226,16 @@ impl Sql {
         }
     }
 
-    fn columns(&self, p: &Prepared) -> Vec<Column> {
+    /// The names of a statement's columns, unless they're too long together with `other` bytes.
+    fn columns(&self, p: &Prepared, other: usize) -> Result<Vec<Column>, SqlError> {
         let pragma = self.connection().pragma.take();
+        let mut length = other;
         (0..unsafe { sys::column_count(p.0) })
             .map(|i| unsafe {
                 // (SQLite names the column of a PRAGMA that the file answered after the answer.)
-                Column { name: pragma.clone().or_else(|| sys::text(sys::column_name(p.0, i))).unwrap_or_default(), decltype: sys::text(sys::column_decltype(p.0, i)) }
+                let c = Column { name: pragma.clone().or_else(|| sys::text(sys::column_name(p.0, i))).unwrap_or_default(), decltype: sys::text(sys::column_decltype(p.0, i)) };
+                length += 16 + c.name.len() + c.decltype.as_deref().map_or(0, str::len);
+                if length > wire::MAX_NAMES { Err(refuse(ffi::SQLITE_TOOBIG, "the names of the answer's columns are too long: give them shorter ones with AS")) } else { Ok(c) }
             })
             .collect()
     }
@@ -245,56 +253,21 @@ impl Sql {
             return Err(refuse(ffi::SQLITE_READONLY, "attempt to write a readonly database"));
         }
         let before = unsafe { sys::total_changes64(self.db) };
-        let (mut rows, mut waiting, mut sent, mut first, mut truncated) = (vec![], 0, 0u64, true, false);
-        loop {
-            let rc = self.step(p);
-            if rc != ffi::SQLITE_ROW && rc != ffi::SQLITE_DONE {
-                return Err(self.error(rc));
-            }
-            if s.want_rows && std::mem::take(&mut first) {
-                let columns = self.columns(p);
-                if !columns.is_empty() {
-                    self.send(&FromWorker::Columns(columns))?;
-                }
-            }
-            if rc == ffi::SQLITE_DONE {
-                break;
-            }
-            if !s.want_rows {
-                continue;
-            }
-            let row = self.row(p)?;
-            let size = row.iter().map(Value::size).sum::<usize>();
-            sent += size as u64;
-            if sent > b.answer_bytes {
-                if !b.truncate {
-                    if !readonly {
-                        // What it wrote is undone: an error must not leave it there.
-                        unsafe { sys::interrupt(self.db) };
-                        self.step(p);
-                    }
-                    return Err(refuse(ffi::SQLITE_TOOBIG, format!("the answer is larger than {} MB: ask for fewer rows", b.answer_bytes >> 20)));
-                }
-                truncated = true;
-                break;
-            }
-            rows.push(row);
-            waiting += size;
-            if waiting >= FRAME {
-                self.send(&FromWorker::Rows { rows: std::mem::take(&mut rows), version: self.connection().version })?;
-                waiting = 0;
-            }
-        }
+        let mut rows = vec![];
+        let pulled = self.pull(p, s, b, readonly, &mut rows);
         let (rows_read, entries) = unsafe { (sys::rows_read(p.0).max(0) as u64, if readonly { 0 } else { sys::index_rows(p.0).max(0) as u64 }) };
+        self.connection().cost.rows_read += rows_read;
+        let truncated = pulled?;
         // (Ends a statement that has more rows, and commits what it wrote.)
         let rc = unsafe { sys::reset(p.0) };
         if rc != ffi::SQLITE_OK {
             return Err(self.error(rc));
         }
         if !rows.is_empty() {
-            self.send(&FromWorker::Rows { rows, version: self.connection().version })?;
+            self.send_rows(&rows)?;
         }
         let changed = (unsafe { sys::total_changes64(self.db) } - before).max(0) as u64;
+        self.connection().cost.rows_written += changed + entries;
         Ok(Ran {
             changes: if changed > 0 { unsafe { sys::changes64(self.db) as u64 } } else { 0 },
             last_insert_rowid: unsafe { sys::last_insert_rowid(self.db) },
@@ -302,6 +275,49 @@ impl Sql {
             rows_written: changed + entries,
             truncated,
         })
+    }
+
+    /// Step a statement to its end and send its rows, all but the last few. True: there were more than `b` lets through.
+    fn pull(&self, p: &Prepared, s: &Statement, b: &Bounds, readonly: bool, rows: &mut Vec<u8>) -> Result<bool, SqlError> {
+        let (mut sent, mut first) = (0u64, true);
+        loop {
+            let rc = self.step(p);
+            if rc != ffi::SQLITE_ROW && rc != ffi::SQLITE_DONE {
+                return Err(self.error(rc));
+            }
+            if s.want_rows && std::mem::take(&mut first) {
+                let columns = self.columns(p, 0)?;
+                sent += columns_size(&columns) as u64;
+                if !columns.is_empty() && (sent <= b.answer_bytes || b.truncate) {
+                    self.send(&FromWorker::Columns(columns))?;
+                }
+            }
+            if rc == ffi::SQLITE_DONE {
+                return Ok(false);
+            }
+            if !s.want_rows {
+                continue;
+            }
+            let row = self.row(p)?;
+            let size = row_size(&row);
+            sent += size as u64;
+            if sent > b.answer_bytes || size > wire::MAX_ROW {
+                if !b.truncate || size > wire::MAX_ROW {
+                    if !readonly {
+                        // What it wrote is undone: an error must not leave it there.
+                        unsafe { sys::interrupt(self.db) };
+                        self.step(p);
+                    }
+                    return Err(refuse(ffi::SQLITE_TOOBIG, if size > wire::MAX_ROW { format!("a row is larger than {} MB", wire::MAX_ROW >> 20) } else { format!("the answer is larger than {} MB: ask for fewer rows", b.answer_bytes >> 20) }));
+                }
+                return Ok(true);
+            }
+            wire::put_row(rows, &row);
+            if rows.len() >= FRAME {
+                self.send_rows(rows)?;
+                rows.clear();
+            }
+        }
     }
 
     fn row(&self, p: &Prepared) -> Result<Vec<Value>, SqlError> {
@@ -335,6 +351,11 @@ impl Sql {
             .collect()
     }
 
+    fn send_rows(&self, rows: &[u8]) -> Result<(), SqlError> {
+        let c = self.connection();
+        wire::send_raw(&mut &*c.socket, &FromWorker::Rows { version: c.version }, rows).map_err(|e| refuse(ffi::SQLITE_INTERRUPT, e.to_string()))
+    }
+
     fn send(&self, message: &FromWorker) -> Result<(), SqlError> {
         wire::send(&mut &*self.connection().socket, message).map_err(|e| refuse(ffi::SQLITE_INTERRUPT, e.to_string()))
     }
@@ -342,11 +363,19 @@ impl Sql {
     /// What went wrong, in SQLite's words unless there are better ones.
     fn error(&self, rc: c_int) -> SqlError {
         let c = self.connection();
-        let code = if self.db.is_null() { rc } else { unsafe { sys::extended_errcode(self.db) } };
-        let code = if code == ffi::SQLITE_OK { rc } else { code };
+        let code = match if self.db.is_null() { rc } else { unsafe { sys::extended_errcode(self.db) } } {
+            _ if rc == ffi::SQLITE_INTERRUPT => rc,
+            // (A statement that was stopped as it read a page. A commit that failed is never called that.)
+            ffi::SQLITE_IOERR_READ if c.stop() => {
+                c.error = None;
+                ffi::SQLITE_INTERRUPT
+            }
+            ffi::SQLITE_OK => rc,
+            code => code,
+        };
         let message = match (c.error.take(), code & 0xff) {
             (Some(message), _) => message,
-            (None, ffi::SQLITE_INTERRUPT) if Instant::now() >= c.deadline => "the statement ran longer than it may".into(),
+            (None, ffi::SQLITE_INTERRUPT) if c.stop() => "the statement ran longer than it may".into(),
             (None, ffi::SQLITE_NOMEM) => format!("out of memory: a database's statements have {} MB together", c.shared.limits.heap_bytes >> 20),
             _ => unsafe { sys::text(sys::errmsg(self.db)) }.unwrap_or_default(),
         };
@@ -357,6 +386,7 @@ impl Sql {
 impl Drop for Sql {
     fn drop(&mut self) {
         // (Rolls back what's open. Every statement is finalized by now.)
+        self.connection().running.open(std::ptr::null_mut());
         unsafe {
             sys::close(self.db);
             drop(Box::from_raw(self.connection));

@@ -2,19 +2,19 @@
 
 use crate::engine::{Database, Engine};
 use crate::io::Io;
-use crate::peers::{ByDatabase, Why};
+use crate::logins::Logins;
+use crate::peers::{ByDatabase, Limits, Why};
+use crate::scratch::Scratch;
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use mysql_proto::auth::Secret;
 use parking_lot::Mutex;
-use roll_crypto::legacy::{OaepSha1Key, Protects};
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{OnceCell, Semaphore};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
@@ -23,6 +23,8 @@ pub struct Config {
     pub version: String,
     /// What follows a database's id in its host name (`mysql.eu.example.com`).
     pub domain: Option<String>,
+    /// The database of clients that name none: a server for just one.
+    pub default_database: Option<String>,
     pub require_tls: bool,
     /// A session with nothing open sleeps after this long without a command.
     pub sleep_after: Duration,
@@ -30,8 +32,10 @@ pub struct Config {
     pub unload_after: Duration,
     /// For everything up to the password.
     pub handshake_timeout: Duration,
-    /// Clients logging in at once; more are turned away.
+    /// Clients logging in at once; when one more comes, the oldest is turned away.
     pub max_handshakes: usize,
+    /// Of those, from one network (an IPv4 address, an IPv6 /64); its others wait for their turn.
+    pub max_handshakes_each: usize,
     /// How long statements and transactions may go on when their database moves to another node or
     /// this one stops.
     pub grace: Duration,
@@ -39,7 +43,15 @@ pub struct Config {
     pub spread: Duration,
     /// The rows one database's open cursors may hold on this node's disk.
     pub cursor_bytes: u64,
-    /// Where cursors' files go (they have no name, and end with the process).
+    /// What the sleeping sessions of one database may hold in this node's memory (variables, prepared
+    /// statements); the connection of one that goes over it closes.
+    pub asleep_bytes: u64,
+    /// What the connections of one database may hold in this node's memory: commands that aren't whole
+    /// yet, parameters sent ahead, cursors' buffers, sleeping sessions.
+    pub memory_bytes: u64,
+    /// The rows all cursors of the node may hold on its disk.
+    pub scratch_bytes: u64,
+    /// Where the file they are in goes (it has no name, and ends with the process).
     pub scratch: PathBuf,
 }
 
@@ -48,14 +60,19 @@ impl Default for Config {
         Config {
             version: "8.4.13".into(),
             domain: None,
+            default_database: None,
             require_tls: false,
             sleep_after: Duration::from_secs(10),
             unload_after: Duration::from_secs(5),
             handshake_timeout: Duration::from_secs(10),
             max_handshakes: 1024,
+            max_handshakes_each: 64,
             grace: Duration::from_secs(10),
             spread: Duration::from_secs(2),
             cursor_bytes: 1 << 30,
+            asleep_bytes: 64 << 20,
+            memory_bytes: 256 << 20,
+            scratch_bytes: 8 << 30,
             scratch: std::env::temp_dir(),
         }
     }
@@ -198,30 +215,25 @@ pub struct Node<E: Engine> {
     owner: OnceLock<Arc<dyn Owner>>,
     loaded: Mutex<HashMap<String, Arc<Slot<E>>>>,
     pub(crate) peers: Arc<ByDatabase>,
-    pub(crate) handshakes: Semaphore,
-    pub(crate) hashing: Semaphore,
-    rsa: OnceCell<OaepSha1Key>,
+    pub(crate) logins: Logins,
+    /// Cursors' rows.
+    pub(crate) disk: Arc<Scratch>,
     /// The node is stopping.
     pub(crate) stopping: CancellationToken,
-    pub(crate) started: Instant,
-    pub(crate) questions: AtomicU64,
 }
 
 impl<E: Engine> Node<E> {
     pub fn new(cfg: Config, catalog: Arc<dyn Catalog>, engine: E) -> Arc<Node<E>> {
         Arc::new(Node {
-            handshakes: Semaphore::new(cfg.max_handshakes),
-            hashing: Semaphore::new(4),
+            logins: Logins::new(cfg.max_handshakes, cfg.max_handshakes_each),
+            disk: Arc::new(Scratch::new(cfg.scratch.clone(), cfg.scratch_bytes)),
+            peers: Arc::new(ByDatabase::new(Limits { memory: cfg.memory_bytes, asleep: cfg.asleep_bytes, cursors: cfg.cursor_bytes })),
             cfg,
             engine,
             catalog,
             owner: OnceLock::new(),
             loaded: Mutex::default(),
-            peers: Arc::default(),
-            rsa: OnceCell::new(),
             stopping: CancellationToken::new(),
-            started: Instant::now(),
-            questions: AtomicU64::new(0),
         })
     }
 
@@ -422,13 +434,6 @@ impl<E: Engine> Node<E> {
     /// The database's connections on this node.
     pub fn connections(&self, id: &str) -> usize {
         self.peers.get(id).map_or(0, |c| c.count())
-    }
-
-    /// The key clients without TLS send their password under; made when the first one asks.
-    pub(crate) async fn rsa_key(&self) -> anyhow::Result<&OaepSha1Key> {
-        self.rsa
-            .get_or_try_init(|| async { tokio::task::spawn_blocking(|| OaepSha1Key::generate(Protects::MysqlRsa)).await?.map_err(anyhow::Error::msg) })
-            .await
     }
 
     /// Accept connections on `listener` for good, each served here: a node on its own. In a

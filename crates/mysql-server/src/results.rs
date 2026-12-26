@@ -3,16 +3,17 @@
 
 use crate::engine::SqlError;
 use crate::io::{Broken, Input, Output};
-use crate::peers::Connections;
+use crate::peers::{Connections, Share};
+use crate::scratch::{BLOCK, Block, Scratch};
 use bytes::Bytes;
 use mysql_proto::response::{self, Column, Ok as Done};
 use mysql_proto::{Cursor, cap, status, value};
-use std::path::PathBuf;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{Mutex, Notify};
+use tokio::time::Instant;
 
 /// The client isn't there any more: nobody wants the rest of the results.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,12 +84,20 @@ impl<'c> Results<'c> {
         }
     }
 
-    /// One row, which `fill` writes.
-    pub fn row(&mut self, fill: impl FnOnce(&mut Vec<u8>)) {
-        match &mut self.cursor {
-            Some(stash) => stash.push(fill),
-            None => self.out.packets.packet(fill),
+    /// One row, which `fill` writes; nothing of it stays if that fails.
+    pub fn row<E>(&mut self, fill: impl FnOnce(&mut Vec<u8>) -> Result<(), E>) -> Result<(), E> {
+        if let Some(stash) = &mut self.cursor {
+            return stash.push(fill);
         }
+        let packets = &mut self.out.packets;
+        let (at, seq) = (packets.out.len(), packets.seq);
+        let mut r = Ok(());
+        packets.packet(|o| r = fill(o));
+        if r.is_err() {
+            packets.out.truncate(at);
+            packets.seq = seq;
+        }
+        r
     }
 
     /// Wait until there is room for more rows: at once, or when the client has taken those before.
@@ -110,25 +119,55 @@ impl<'c> Results<'c> {
         }
     }
 
-    /// `LOAD DATA LOCAL`: ask the client for the file `name`. Only of a client that said it sends
-    /// files ([`cap::LOCAL_FILES`]).
-    pub async fn local_file(&mut self, name: &str) -> Result<LocalFile<'_, 'c>, Gone> {
+    /// `LOAD DATA LOCAL`: ask the client for the file `name`, which [`Results::file_chunk`] reads.
+    /// Only of a client that said it sends files ([`cap::LOCAL_FILES`]).
+    pub async fn open_file(&mut self, name: &[u8]) -> Result<(), Gone> {
         self.out.packets.packet(|o| response::local_file(o, name));
         self.out.flush().await?;
         self.listener.notify_one();
         let mut input = self.input.lock().await;
         input.packets.seq = self.out.packets.seq;
         input.frames = self.out.frames;
-        drop(input);
         self.file = true;
-        Ok(LocalFile { results: self })
+        Ok(())
+    }
+
+    /// The file's next bytes; `None` at its end.
+    pub async fn file_chunk(&mut self) -> Result<Option<Bytes>, Gone> {
+        if !self.file {
+            return Ok(None);
+        }
+        let mut input = self.input.lock().await;
+        let chunk = tokio::select! {
+            c = input.recv(self.max_packet, Instant::now() + Duration::from_secs(120)) => c,
+            _ = self.out.close.cancelled() => Err(Broken::Gone),
+        };
+        match chunk {
+            Ok(c) if c.is_empty() => {
+                self.file = false;
+                self.out.answer(input.packets.seq, input.frames);
+                Ok(None)
+            }
+            Ok(c) => Ok(Some(c)),
+            Err(_) => {
+                self.file = false;
+                self.out.gone = true;
+                Err(Gone)
+            }
+        }
+    }
+
+    /// The connection was killed: nothing more is sent.
+    pub(crate) fn give_up(self) {
+        self.out.packets.out.clear();
+        self.out.gone = true;
     }
 
     /// The statement is over: write its error, if it has one. Returns the cursor it left open.
     pub(crate) async fn finish(mut self, r: Result<(), SqlError>) -> Option<Stash> {
         while self.file {
             // The client sends all of its file, whatever became of the statement.
-            if (LocalFile { results: &mut self }).chunk().await.is_err() {
+            if self.file_chunk().await.is_err() {
                 return None;
             }
         }
@@ -152,111 +191,87 @@ impl<'c> Results<'c> {
     }
 }
 
-/// A file the client is sending.
-pub struct LocalFile<'r, 'c> {
-    results: &'r mut Results<'c>,
-}
-
-impl LocalFile<'_, '_> {
-    /// Its next bytes; `None` at its end.
-    pub async fn chunk(&mut self) -> Result<Option<Bytes>, Gone> {
-        let r = &mut *self.results;
-        if !r.file {
-            return Ok(None);
-        }
-        let mut input = r.input.lock().await;
-        let chunk = tokio::select! {
-            c = input.recv(r.max_packet, Duration::from_secs(30)) => c,
-            _ = r.out.close.cancelled() => Err(Broken::Gone),
-        };
-        match chunk {
-            Ok(c) if c.is_empty() => {
-                r.file = false;
-                r.out.answer(input.packets.seq, input.frames);
-                Ok(None)
-            }
-            Ok(c) => Ok(Some(c)),
-            Err(_) => {
-                r.file = false;
-                r.out.gone = true;
-                Err(Gone)
-            }
-        }
-    }
-}
-
-/// The rows of a cursor: in memory, or in a file without a name once they are many. MySQL makes a
+/// The rows of a cursor: a few in memory, the others in blocks of the node's disk. MySQL makes a
 /// temporary table of them too.
 pub(crate) struct Stash {
-    /// Rows with their lengths in front, from `at` on.
+    /// Rows with their lengths in front, from `at` on. The last of them may go on in the next block.
     rows: Vec<u8>,
     at: usize,
-    file: Option<tokio::fs::File>,
-    directory: PathBuf,
-    /// Counted in the database's cursor bytes, at most `max` of them.
+    blocks: VecDeque<(Block, usize)>,
+    disk: Arc<Scratch>,
+    /// Counted among the database's cursor bytes.
     bytes: u64,
-    max: u64,
+    over: bool,
     of: Arc<Connections>,
+    share: Share,
     failed: Option<SqlError>,
 }
 
-const IN_MEMORY: usize = 256 << 10;
+/// As much stays in memory.
+const SMALL: usize = 16 << 10;
 
 impl Stash {
-    pub fn new(directory: PathBuf, max: u64, of: Arc<Connections>) -> Stash {
-        Stash { rows: Vec::new(), at: 0, file: None, directory, bytes: 0, max, of, failed: None }
+    pub fn new(disk: Arc<Scratch>, of: &Arc<Connections>) -> Stash {
+        Stash { rows: Vec::new(), at: 0, blocks: VecDeque::new(), disk, bytes: 0, over: false, of: of.clone(), share: Share::new(of), failed: None }
     }
 
-    fn push(&mut self, fill: impl FnOnce(&mut Vec<u8>)) {
+    fn push<E>(&mut self, fill: impl FnOnce(&mut Vec<u8>) -> Result<(), E>) -> Result<(), E> {
         let start = self.rows.len();
         self.rows.extend_from_slice(&[0; 4]);
-        fill(&mut self.rows);
+        if let Err(e) = fill(&mut self.rows) {
+            self.rows.truncate(start);
+            return Err(e);
+        }
         let len = self.rows.len() - start;
         self.rows[start..start + 4].copy_from_slice(&((len - 4) as u32).to_le_bytes());
         self.bytes += len as u64;
-        self.of.cursor_bytes.fetch_add(len as u64, Ordering::Relaxed);
+        self.over |= !self.of.cursor_grows(len as u64);
+        Ok(())
     }
 
+    /// Put whole blocks on the disk; the last one too when `all`.
     async fn spill(&mut self, all: bool) -> Result<(), Gone> {
+        if self.over {
+            self.failed.get_or_insert_with(|| no_room(format!("The open cursors of this database hold over {} MB of rows: fetch without a cursor, or fewer rows", self.of.most_cursor_bytes() >> 20)));
+        } else if !self.share.set(self.rows.capacity()) {
+            self.failed.get_or_insert_with(|| self.share.full());
+        }
         if self.failed.is_some() {
             return Err(Gone);
         }
-        if self.of.cursor_bytes.load(Ordering::Relaxed) > self.max {
-            self.failed = Some(SqlError::new(1114, "HY000", format!("The open cursors of this database hold over {} MB of rows: fetch without a cursor, or fewer rows", self.max >> 20)));
+        while self.rows.len() >= BLOCK || all && !self.rows.is_empty() {
+            let rest = self.rows.split_off(self.rows.len().min(BLOCK));
+            let block = std::mem::replace(&mut self.rows, rest);
+            let len = block.len();
+            self.failed = match self.disk.write(block).await {
+                Ok(Some(b)) => {
+                    self.blocks.push_back((b, len));
+                    continue;
+                }
+                Ok(None) => Some(no_room("There is no room for more cursors just now: fetch without one".into())),
+                Err(e) => {
+                    tracing::warn!(error = %e, "a cursor's rows couldn't be written");
+                    Some(SqlError::new(3, "HY000", "Error writing a cursor's rows"))
+                }
+            };
             return Err(Gone);
         }
-        if self.rows.len() < IN_MEMORY && !(all && self.file.is_some()) {
-            return Ok(());
-        }
-        let r = async {
-            if self.file.is_none() {
-                self.file = Some(tokio::fs::File::from_std(tempfile::tempfile_in(&self.directory)?));
-            }
-            let file = self.file.as_mut().expect("just made");
-            file.write_all(&self.rows).await?;
-            file.flush().await
-        }
-        .await;
-        if let Err(e) = r {
-            tracing::warn!(error = %e, "a cursor's file couldn't be written");
-            self.failed = Some(SqlError::new(3, "HY000", "Error writing a cursor's rows"));
-            return Err(Gone);
-        }
-        self.rows.clear();
         Ok(())
     }
 
     async fn finish(&mut self) -> Result<(), SqlError> {
-        let spilled = self.spill(true).await;
-        if let Some(e) = self.failed.take() {
-            return Err(e);
-        }
-        if spilled.is_ok()
-            && let Some(f) = &mut self.file
-        {
-            f.rewind().await.map_err(read_error)?;
-        }
-        Ok(())
+        let all = !self.blocks.is_empty() || self.rows.len() > SMALL;
+        let _ = self.spill(all).await;
+        self.rest();
+        self.failed.take().map_or(Ok(()), Err)
+    }
+
+    /// Until the next fetch it holds no more than it has to.
+    pub fn rest(&mut self) {
+        self.rows.drain(..self.at);
+        self.at = 0;
+        self.rows.shrink_to_fit();
+        let _ = self.share.set(self.rows.capacity());
     }
 
     /// The next row; `None` after the last.
@@ -268,20 +283,23 @@ impl Stash {
                 self.at = from + len;
                 return Ok(Some(&self.rows[from..from + len]));
             }
-            let Some(f) = &mut self.file else { return Ok(None) };
+            let Some((block, len)) = self.blocks.pop_front() else { return Ok(None) };
             self.rows.drain(..self.at);
             self.at = 0;
-            self.rows.reserve(IN_MEMORY);
-            if f.read_buf(&mut self.rows).await.map_err(read_error)? == 0 {
-                return Ok(None);
+            let more = block.read(len).await.map_err(|e| {
+                tracing::warn!(error = %e, "a cursor's rows couldn't be read");
+                SqlError::new(2, "HY000", "Error reading a cursor's rows")
+            })?;
+            if !self.share.set(self.rows.len() + more.len()) {
+                return Err(self.share.full());
             }
+            self.rows.extend_from_slice(&more);
         }
     }
 }
 
-fn read_error(e: std::io::Error) -> SqlError {
-    tracing::warn!(error = %e, "a cursor's file couldn't be read");
-    SqlError::new(2, "HY000", "Error reading a cursor's rows")
+fn no_room(message: String) -> SqlError {
+    SqlError::new(1114, "HY000", message)
 }
 
 impl Drop for Stash {

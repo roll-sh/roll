@@ -348,6 +348,7 @@ impl roll_edge::http::Observe for EdgeAccess {
             Host::Tasks => Some("tasks"),
             Host::S3 { .. } => Some("storage"),
             Host::Nosql(_) => Some("nosql"),
+            Host::Sqlite(_) => Some("sqlite"),
             Host::Mq(_) => Some("queues"),
             Host::Search(_) => Some("search"),
             Host::Preview(_) => Some("preview"),
@@ -355,7 +356,7 @@ impl roll_edge::http::Observe for EdgeAccess {
             Host::Oci => Some("packages"),
             // A model gateway's public address: the host names the owner, so only this is logged.
             Host::Gateway(_) => Some("gateway"),
-            Host::Dashboard | Host::Api | Host::Git | Host::Pg(_) | Host::Site(_) | Host::Origin | Host::Unknown => None,
+            Host::Dashboard | Host::Api | Host::Git | Host::Pg(_) | Host::Mysql(_) | Host::Site(_) | Host::Origin | Host::Unknown => None,
         };
         let (route, product) = match (routed, by_host) {
             (Some(r), Some(p)) => (r, p),

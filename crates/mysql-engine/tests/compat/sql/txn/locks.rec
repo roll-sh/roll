@@ -1,0 +1,273 @@
+>>> 3b02f534 s1 CREATE TABLE t (id INT PRIMARY KEY, k INT, u INT UNIQUE, KEY (k))
+  ok 0
+>>> 72ab63e4 s1 INSERT INTO t VALUES (10, 10, 10), (20, 20, 20), (30, 30, 30)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 389f18f1 s1 BEGIN
+  ok 0
+>>> b8480558 s1 INSERT INTO t VALUES (40, 40, 40)
+  ok 1
+>>> 7901b95e s2 INSERT INTO t VALUES (40, 0, 0)
+  waits
+>>> dd529370 s1 ROLLBACK
+  ok 0
+>>> 8b7079fd s2 
+  ok 1
+>>> 0689e58d s2 DELETE FROM t WHERE id = 40
+  ok 1
+>>> 379f175e s1 BEGIN
+  ok 0
+>>> 1ebb79cd s1 INSERT INTO t VALUES (41, 41, 41)
+  ok 1
+>>> 337f4647 s2 INSERT INTO t VALUES (42, 0, 41)
+  waits
+>>> 083a63e9 s1 COMMIT
+  ok 0
+>>> 8a70786a s2 
+  error 1062 23000 Duplicate entry '41' for key 't.u'
+>>> 369f15cb s1 BEGIN
+  ok 0
+>>> b1646049 s1 SELECT * FROM t WHERE k = 20 FOR UPDATE
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# k long(11) charset 63 multiple_key part_key from test.t
+# u long(11) charset 63 unique_key part_key from test.t
+  = id | k | u
+  20 | 20 | 20
+  rows 1
+>>> 01a8dbe1 s2 INSERT INTO t VALUES (21, 25, 21)
+  waits
+>>> 29770201 s3 INSERT INTO t VALUES (50, 50, 50)
+  ok 1
+>>> 073a6256 s1 COMMIT
+  ok 0
+>>> 897076d7 s2 
+  ok 1
+>>> 359f1438 s1 BEGIN
+  ok 0
+>>> 85323952 s1 SELECT * FROM t WHERE id = 25 FOR UPDATE
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# k long(11) charset 63 multiple_key part_key from test.t
+# u long(11) charset 63 unique_key part_key from test.t
+  = id | k | u
+  rows 0
+>>> 3d9aeade s2 INSERT INTO t VALUES (26, 26, 26)
+  waits
+>>> de529503 s1 ROLLBACK
+  ok 0
+>>> 88707544 s2 
+  ok 1
+>>> d31d70c0 s1 SET TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> 3c9f1f3d s1 BEGIN
+  ok 0
+>>> 65cd3cbc s1 SELECT * FROM t WHERE id = 27 FOR UPDATE
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# k long(11) charset 63 multiple_key part_key from test.t
+# u long(11) charset 63 unique_key part_key from test.t
+  = id | k | u
+  rows 0
+>>> 19a9da94 s2 INSERT INTO t VALUES (27, 27, 27)
+  ok 1
+>>> ae6bea90 s1 SELECT * FROM t WHERE id = 27
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# k long(11) charset 63 multiple_key part_key from test.t
+# u long(11) charset 63 unique_key part_key from test.t
+  = id | k | u
+  27 | 27 | 27
+  rows 1
+>>> 063a60c3 s1 COMMIT
+  ok 0
+>>> 3b9f1daa s1 BEGIN
+  ok 0
+>>> 14080c52 s1 SELECT * FROM t WHERE id = 10 FOR SHARE
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# k long(11) charset 63 multiple_key part_key from test.t
+# u long(11) charset 63 unique_key part_key from test.t
+  = id | k | u
+  10 | 10 | 10
+  rows 1
+>>> ae866221 s2 SELECT * FROM t WHERE id = 10 LOCK IN SHARE MODE
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# k long(11) charset 63 multiple_key part_key from test.t
+# u long(11) charset 63 unique_key part_key from test.t
+  = id | k | u
+  10 | 10 | 10
+  rows 1
+>>> 3446e3d5 s2 UPDATE t SET k = 11 WHERE id = 10
+  waits
+>>> 053a5f30 s1 COMMIT
+  ok 0
+>>> 877073b1 s2 
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 121682e5 s1 SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE
+  ok 0
+>>> 3a9f1c17 s1 BEGIN
+  ok 0
+>>> 594d1058 s1 SELECT k FROM t WHERE id = 20
+# k long(11) charset 63 multiple_key part_key from test.t
+  = k
+  20
+  rows 1
+>>> 0008fca9 s2 UPDATE t SET k = 21 WHERE id = 20
+  waits
+>>> 0c3a6a35 s1 COMMIT
+  ok 0
+>>> 8670721e s2 
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 2d87f311 s1 SET SESSION TRANSACTION ISOLATION LEVEL READ UNCOMMITTED
+  ok 0
+>>> 4e48e030 s2 BEGIN
+  ok 0
+>>> 158c3ea8 s2 UPDATE t SET k = 99 WHERE id = 30
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> eca31869 s1 SELECT k FROM t WHERE id = 30
+# k long(11) charset 63 multiple_key part_key from test.t
+  = k
+  99
+  rows 1
+>>> 841e7283 s2 ROLLBACK
+  ok 0
+>>> eba316d6 s1 SELECT k FROM t WHERE id = 30
+# k long(11) charset 63 multiple_key part_key from test.t
+  = k
+  30
+  rows 1
+>>> 072acbeb s1 SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  ok 0
+>>> 399f1a84 s1 BEGIN
+  ok 0
+>>> 83be05c1 s2 UPDATE t SET k = 1 WHERE id = 30
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> eaa31543 s1 SELECT k FROM t WHERE id = 30
+# k long(11) charset 63 multiple_key part_key from test.t
+  = k
+  1
+  rows 1
+>>> d5907bb0 s2 UPDATE t SET k = 2 WHERE id = 30
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> e9a313b0 s1 SELECT k FROM t WHERE id = 30
+# k long(11) charset 63 multiple_key part_key from test.t
+  = k
+  1
+  rows 1
+>>> 2cb7bea1 s1 SELECT k FROM t WHERE id = 30 FOR SHARE
+# k long(11) charset 63 multiple_key part_key from test.t
+  = k
+  2
+  rows 1
+>>> 53d24958 s1 UPDATE t SET u = 31 WHERE k = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 3c144812 s1 SELECT k, u FROM t WHERE id = 30
+# k long(11) charset 63 multiple_key part_key from test.t
+# u long(11) charset 63 unique_key part_key from test.t
+  = k | u
+  2 | 31
+  rows 1
+>>> 0b3a68a2 s1 COMMIT
+  ok 0
+>>> 4e0d036c s1 START TRANSACTION WITH CONSISTENT SNAPSHOT
+  ok 0
+>>> 023768ab s2 UPDATE t SET k = 3 WHERE id = 30
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> f0a31eb5 s1 SELECT k FROM t WHERE id = 30
+# k long(11) charset 63 multiple_key part_key from test.t
+  = k
+  2
+  rows 1
+>>> 0a3a670f s1 COMMIT
+  ok 0
+>>> 4f0d04ff s1 START TRANSACTION WITH CONSISTENT SNAPSHOT
+  ok 0
+>>> 3f5cd27f s2 ALTER TABLE t ADD COLUMN z INT DEFAULT 7, ALGORITHM=INPLACE
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> efa31d22 s1 SELECT k FROM t WHERE id = 30
+  error 1412 HY000 Table definition has changed, please retry transaction
+>>> 093a657c s1 COMMIT
+  ok 0
+>>> 1402ff0c s1 SELECT * FROM t WHERE id = 30
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# k long(11) charset 63 multiple_key part_key from test.t
+# u long(11) charset 63 unique_key part_key from test.t
+# z long(11) charset 63 from test.t
+  = id | k | u | z
+  30 | 3 | 31 | 7
+  rows 1
+>>> 309f0c59 s1 BEGIN
+  ok 0
+>>> 97b2165c s1 SELECT COUNT(*) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  8
+  rows 1
+>>> ec0c2e85 s2 ALTER TABLE t DROP COLUMN z
+  waits
+>>> c1321cc3 s3 SELECT COUNT(*) FROM t
+  waits
+>>> 103a7081 s1 COMMIT
+  ok 0
+>>> 8570708b s2 
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 996e46da s3 
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  8
+  rows 1
+>>> e34daf70 s1 LOCK TABLES t READ
+  ok 0
+>>> 98b217ef s1 SELECT COUNT(*) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  8
+  rows 1
+>>> 89953d7e s1 INSERT INTO t VALUES (60, 60, 60)
+  error 1099 HY000 Table 't' was locked with a READ lock and can't be updated
+>>> f185d4e3 s2 SELECT COUNT(*) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  8
+  rows 1
+>>> a4289611 s2 INSERT INTO t VALUES (61, 61, 61)
+  waits
+>>> 5170328d s1 UNLOCK TABLES
+  ok 0
+>>> 84706ef8 s2 
+  ok 1
+>>> 5ff0ed83 s1 LOCK TABLES t WRITE
+  ok 0
+>>> b002bc63 s1 CREATE TABLE other (a INT)
+  error 1100 HY000 Table 'other' was not locked with LOCK TABLES
+>>> 129f59de s1 SELECT * FROM mysql.nope
+  error 1100 HY000 Table 'nope' was not locked with LOCK TABLES
+>>> 6a98aed6 s2 SELECT COUNT(*) FROM t
+  waits
+>>> 56ec9e5d s1 
+  left
+>>> 83706d65 s2 
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  9
+  rows 1
+>>> e8638189 s2 SELECT GET_LOCK('l', 0), IS_USED_LOCK('l') = CONNECTION_ID()
+# GET_LOCK('l', 0) longlong(1) charset 63 binary
+# IS_USED_LOCK('l') = CONNECTION_ID() longlong(1) charset 63 binary
+  = GET_LOCK('l', 0) | IS_USED_LOCK('l') = CONNECTION_ID()
+  1 | 1
+  rows 1
+>>> 48b5ce35 s3 SELECT GET_LOCK('l', 0), IS_FREE_LOCK('l'), RELEASE_LOCK('l')
+# GET_LOCK('l', 0) longlong(1) charset 63 binary
+# IS_FREE_LOCK('l') longlong(1) charset 63 binary
+# RELEASE_LOCK('l') longlong(1) charset 63 binary
+  = GET_LOCK('l', 0) | IS_FREE_LOCK('l') | RELEASE_LOCK('l')
+  0 | 0 | 0
+  rows 1
+>>> e3b48635 s3 SELECT GET_LOCK('l', 10)
+  waits
+>>> 91dc7202 s2 SELECT RELEASE_ALL_LOCKS()
+# RELEASE_ALL_LOCKS() longlong(21) charset 63 not_null unsigned binary
+  = RELEASE_ALL_LOCKS()
+  1
+  rows 1
+>>> 9a6e486d s3 
+# GET_LOCK('l', 10) longlong(1) charset 63 binary
+  = GET_LOCK('l', 10)
+  1
+  rows 1

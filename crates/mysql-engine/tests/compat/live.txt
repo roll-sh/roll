@@ -1,0 +1,21 @@
+2026-12-26, engine at 6e68555c55, on the example `serve` with RUST_MIN_STACK=256M. With the usual 2 MiB (debug build) the process
+aborts on a duplicate key in EXECUTE, on phpMyAdmin's database list and on deep queries.
+
+TypeORM                 works
+knex, Sequelize         works
+GORM                    works
+Rails (Active Record)   works
+Laravel                 works
+phpMyAdmin              every page answers 200; what is on them wasn't looked at
+WordPress               works but for tags: SELECT DISTINCT ... ORDER BY another column is 3065
+mysqldump, mysql, ...   stop at triggers, SQL_NOTES=0, HELP
+Django                  stops: HAVING with an aggregate of an unselected column is 1054
+Drizzle                 stops: the same
+SQLAlchemy              stops: the same
+Prisma                  stops at `db push`: ORDER BY a select alias is 1052
+Metabase                not shown: its driver asks about TLS, which the example server doesn't have (it works on MySQL)
+
+go-sql-driver           the same but for the metadata of `?`
+mysql2                  the same but for 1049 where MySQL has 1044
+PyMySQL                 stops at CREATE TEMPORARY TABLE; mysql-connector-python comes after it
+MySQL Connector/J       doesn't connect: @@license is unknown (every Java program)

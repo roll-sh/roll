@@ -1,0 +1,191 @@
+//! `/v1/mysql` over HTTP requests to the router in this process, and who the users let in. The
+//! engine here answers what the test told it to: SQL has its tests in mysql-engine.
+
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::StatusCode;
+use mysql_control::sql::{Answer, Query, Rows, Value as Sql, refused};
+use mysql_control::users::Access;
+use mysql_control::{Address, Engine, Mysql, PRODUCT};
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tenant_control::{Catalog, Database, Fut, Result, Usage};
+use tenant_log::{At, Log, State};
+use tower::ServiceExt;
+
+/// Answers each statement with the rows of the first entry whose text it contains, and keeps what
+/// it was asked.
+#[derive(Default)]
+struct Told {
+    log: Option<Arc<Log>>,
+    rows: Vec<(&'static str, Vec<Vec<Sql>>)>,
+    asked: Mutex<Vec<(String, Query)>>,
+    ended: Mutex<Vec<String>>,
+}
+
+impl tenant_control::Engine for Told {
+    fn create<'a>(&'a self, tenant: &'a str, keep: Duration) -> Fut<'a, Result<()>> {
+        Box::pin(async move { Ok(self.log.as_ref().unwrap().create(tenant, State::default(), keep).await?) })
+    }
+    fn branch<'a>(&'a self, from: &'a str, to: &'a str, at: At, keep: Duration) -> Fut<'a, Result<()>> {
+        Box::pin(async move { Ok(self.log.as_ref().unwrap().branch(from, to, at, keep).await?) })
+    }
+    fn close<'a>(&'a self, _: &'a str) -> Fut<'a, anyhow::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn is_open(&self, _: &str) -> bool {
+        false
+    }
+    fn forget(&self, c: &code_sql::Conn<'_>, id: &str) -> code_sql::Result<()> {
+        mysql_control::users::forget(c, id)
+    }
+}
+
+impl Engine for Told {
+    fn run<'a>(&'a self, d: &'a Database, q: Query) -> Fut<'a, Result<Answer>> {
+        Box::pin(async move {
+            self.asked.lock().unwrap().push((d.id.clone(), q.clone()));
+            let mut results = Vec::new();
+            for (n, s) in q.statements.iter().enumerate() {
+                let rows = self.rows.iter().find(|(part, _)| s.sql.contains(part)).ok_or_else(|| refused(format!("nothing told for {}", s.sql), 1146, "42S02", n))?;
+                results.push(Rows { rows: rows.1.clone(), ..Default::default() });
+            }
+            Ok(Answer { results, ms: 0.0 })
+        })
+    }
+    fn end_user<'a>(&'a self, id: &'a str, user: &'a str) -> Fut<'a, ()> {
+        Box::pin(async move { self.ended.lock().unwrap().push(format!("{user}.{id}")) })
+    }
+    fn info(&self) -> Value {
+        json!({ "mysql_version": "8.4.13", "limits": { "max_statement_ms": 30_000 } })
+    }
+}
+
+struct Node {
+    _dir: tempfile::TempDir,
+    mysql: Arc<Mysql>,
+    told: Arc<Told>,
+}
+
+impl Node {
+    async fn start(address: Address, rows: Vec<(&'static str, Vec<Vec<Sql>>)>) -> Node {
+        let dir = tempfile::tempdir().unwrap();
+        let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("mysql.db")), "mysql_control").unwrap();
+        let catalog = Catalog::open(db, PRODUCT).unwrap();
+        let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap();
+        let log = Log::start("test", objects, Default::default()).await.unwrap();
+        let told = Arc::new(Told { log: Some(log.clone()), rows, ..Default::default() });
+        let mysql = Mysql::new(catalog.clone(), Usage::new(catalog), log, told.clone(), "local", address).unwrap();
+        Node { _dir: dir, mysql, told }
+    }
+
+    async fn call(&self, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+        let body = if body.is_null() { Body::empty() } else { Body::from(body.to_string()) };
+        let req = Request::builder().method(method).uri(path).body(body).unwrap();
+        let r = mysql_control::api::router(self.mysql.clone()).oneshot(req).await.unwrap();
+        let status = r.status();
+        (status, serde_json::from_slice(&axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap()).unwrap_or(Value::Null))
+    }
+
+    async fn ok(&self, method: &str, path: &str, body: Value) -> Value {
+        let (status, v) = self.call(method, path, body).await;
+        assert!(status.is_success(), "{method} {path}: {status} {v}");
+        v
+    }
+}
+
+fn shared() -> Address {
+    Address::Shared { host: "127.0.0.1".into(), port: 3306, tls: false }
+}
+
+fn verifier(password: &str) -> [u8; 32] {
+    use roll_crypto::sha2::{Digest, Sha256};
+    Sha256::digest(Sha256::digest(password.as_bytes())).as_slice().try_into().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_is_let_in_by_its_password_until_it_changes() {
+    let n = Node::start(Address::Domain("mysql.eu.roll.sh".into()), vec![]).await;
+    let d = n.ok("POST", "/v1/mysql/databases", json!({ "name": "shop" })).await;
+    let id = d["id"].as_str().unwrap();
+    let password = d["user"]["password"].as_str().unwrap();
+    assert_eq!(d["user"]["url"], format!("mysql://app:{password}@{id}.mysql.eu.roll.sh:3306/app"));
+    assert_eq!(d["connection"], json!({ "host": format!("{id}.mysql.eu.roll.sh"), "port": 3306, "tls": true, "schema": "app" }));
+    let login = |user: &str| n.mysql.users.login(id, user).unwrap();
+    assert_eq!(login("app").unwrap().verifier, verifier(password));
+    assert_eq!(login("app").unwrap().database.id, id);
+    assert!(n.mysql.users.login("my-other", "app").unwrap().is_none());
+
+    let users = format!("/v1/mysql/databases/{id}/users");
+    let r = n.ok("POST", &users, json!({ "name": "report", "access": "read_only" })).await;
+    assert_eq!((login("report").unwrap().access, &r["login"]), (Access::ReadOnly, &json!("report")));
+    assert_eq!(n.call("POST", &users, json!({ "name": "report" })).await.1["code"], "exists");
+    assert_eq!(n.call("POST", &users, json!({ "name": "a.b" })).await.1["code"], "invalid");
+    let new = n.ok("POST", &format!("{users}/report/password"), Value::Null).await;
+    assert_ne!(new["password"], r["password"]);
+    assert_eq!(login("report").unwrap().verifier, verifier(new["password"].as_str().unwrap()));
+    let detail = n.ok("GET", &format!("/v1/mysql/databases/{id}"), Value::Null).await;
+    assert_eq!((detail["users"][1]["name"].as_str(), detail["users"][1].get("password")), (Some("report"), None));
+
+    n.ok("DELETE", &format!("{users}/report"), Value::Null).await;
+    assert!(login("report").is_none());
+    assert_eq!(*n.told.ended.lock().unwrap(), [format!("report.{id}")]);
+    n.ok("DELETE", &format!("/v1/mysql/databases/{id}"), Value::Null).await;
+    assert!(login("app").is_none(), "a deleted database lets nobody in");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_branch_has_a_password_of_its_own_and_none_of_the_parents_users() {
+    let n = Node::start(shared(), vec![]).await;
+    let d = n.ok("POST", "/v1/mysql/databases", json!({ "name": "main" })).await;
+    let id = d["id"].as_str().unwrap();
+    assert!(d["user"]["url"].as_str().unwrap().contains(&format!("//app.{id}:rlmy_")), "{d}");
+    n.ok("POST", &format!("/v1/mysql/databases/{id}/users"), json!({ "name": "extra" })).await;
+    let b = n.ok("POST", &format!("/v1/mysql/databases/{id}/branches"), json!({ "name": "try" })).await;
+    assert_eq!((&b["name"], &b["parent_id"]), (&json!("try"), &json!(id)));
+    assert_ne!(b["user"]["password"], d["user"]["password"]);
+    let users = n.ok("GET", &format!("/v1/mysql/databases/{}/users", b["id"].as_str().unwrap()), Value::Null).await;
+    assert_eq!(users.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queries_run_in_app_and_the_schema_is_put_together() {
+    let t = |s: &str| Sql::Text(s.into());
+    let n = Node::start(
+        shared(),
+        vec![
+            ("SELECT 1", vec![vec![Sql::Integer(1)]]),
+            (".schemata", vec![vec![t("app")]]),
+            (".tables", vec![vec![t("app"), t("a`b"), t("BASE TABLE"), t("")], vec![t("app"), t("v"), t("VIEW"), t("VIEW")]]),
+            (".columns", vec![vec![t("app"), t("a`b"), t("id"), t("bigint"), t("NO"), Sql::Null, t("auto_increment"), t("PRI"), t("")]]),
+            (
+                ".statistics",
+                vec![
+                    vec![t("app"), t("a`b"), t("PRIMARY"), Sql::Integer(0), t("BTREE"), t("id")],
+                    vec![t("app"), t("a`b"), t("two"), Sql::Integer(1), t("BTREE"), t("x")],
+                    vec![t("app"), t("a`b"), t("two"), Sql::Integer(1), t("BTREE"), Sql::Null],
+                ],
+            ),
+            (".key_column_usage", vec![vec![t("app"), t("a`b"), t("fk"), t("x"), t("app"), t("c"), t("id"), t("NO ACTION"), t("CASCADE")]]),
+            ("SHOW CREATE TABLE `app`.`a``b`", vec![vec![t("a`b"), t("CREATE TABLE …")]]),
+            ("SHOW CREATE TABLE `app`.`v`", vec![vec![t("v"), t("CREATE VIEW …"), t("utf8mb4")]]),
+        ],
+    )
+    .await;
+    let d = n.ok("POST", "/v1/mysql/databases", json!({ "name": "a" })).await;
+    let one = format!("/v1/mysql/databases/{}", d["id"].as_str().unwrap());
+    n.ok("POST", &format!("{one}/query"), json!({ "sql": "SELECT 1" })).await;
+    assert_eq!(n.told.asked.lock().unwrap()[0].1.schema.as_deref(), Some("app"));
+    let (status, e) = n.call("POST", &format!("{one}/query"), json!({ "sql": "SELECT 2" })).await;
+    assert_eq!((status, &e["code"], &e["errno"], &e["sqlstate"]), (StatusCode::BAD_REQUEST, &json!("sql"), &json!(1146), &json!("42S02")));
+    assert_eq!(n.call("POST", &format!("{one}/query"), json!({ "sql": "SELECT 1", "params": { "a": 1 } })).await.1["code"], "invalid");
+
+    let s = n.ok("GET", &format!("{one}/schema?schema=app"), Value::Null).await;
+    assert!(n.told.asked.lock().unwrap().iter().skip(2).all(|(_, q)| q.read_only));
+    let table = &s["tables"][0];
+    assert_eq!((&s["schemas"], &table["kind"], &table["sql"], &s["tables"][1]["kind"]), (&json!(["app"]), &json!("table"), &json!("CREATE TABLE …"), &json!("view")));
+    assert_eq!(table["columns"][0], json!({ "name": "id", "type": "bigint", "nullable": false, "default": null, "extra": "auto_increment", "key": "PRI", "comment": "" }));
+    assert_eq!(table["indexes"][1], json!({ "name": "two", "unique": false, "type": "BTREE", "columns": ["x", null] }));
+    assert_eq!(table["foreign_keys"][0]["on_delete"], "CASCADE");
+}

@@ -184,7 +184,7 @@ fn param<'a>(c: &mut Cursor<'a>, t: ParamType) -> Result<Value<'a>, BadExecute> 
         ty::DOUBLE => Value::Double(f64::from_le_bytes(c.array()?)),
         ty::DATE | ty::DATETIME | ty::TIMESTAMP => {
             let len = c.u8()? as usize;
-            if !matches!(len, 0 | 4 | 7 | 11) {
+            if !matches!(len, 0 | 4 | 7 | 11) || t.kind == ty::DATE && len > 4 {
                 return Err(BadExecute::Malformed);
             }
             let mut b = [0; 11];
@@ -210,7 +210,7 @@ fn param<'a>(c: &mut Cursor<'a>, t: ParamType) -> Result<Value<'a>, BadExecute> 
         }
         ty::DECIMAL | ty::NEWDECIMAL => Value::Decimal(c.lenenc_bytes()?),
         k if text_type(k) => Value::Text(c.lenenc_bytes()?),
-        ty::BIT | ty::TINY_BLOB..=ty::BLOB | ty::GEOMETRY => Value::Blob(c.lenenc_bytes()?),
+        ty::TINY_BLOB..=ty::BLOB | ty::GEOMETRY => Value::Blob(c.lenenc_bytes()?),
         _ => return Err(BadExecute::Arguments),
     })
 }
@@ -275,6 +275,11 @@ mod tests {
             assert_eq!(hex::encode(&out[2..]), *want, "{value:?}");
             let types = [ParamType { kind: *kind, unsigned: *unsigned }];
             let mut c = Cursor(&out[2..]);
+            if *kind == ty::BIT {
+                // No parameter can be one.
+                assert_eq!(params(&mut c, &[0], &types, |_| None), Err(BadExecute::Arguments));
+                continue;
+            }
             assert_eq!(params(&mut c, &[0], &types, |_| None), Ok(vec![*value]));
             assert!(c.is_empty());
             for cut in 0..out.len() - 2 {

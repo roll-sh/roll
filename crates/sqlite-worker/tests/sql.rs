@@ -17,7 +17,7 @@ async fn open(change: impl FnOnce(&mut Config)) -> Arc<Db> {
     let mut cfg = Config::new(Program::test());
     cfg.warm = Duration::ZERO;
     change(&mut cfg);
-    Db::open(&Pool::new(cfg), common::database().await).unwrap()
+    Db::open(&Pool::new(cfg), common::database().await, |_| {}).unwrap()
 }
 
 async fn run(c: &mut Conn, sql: &str) -> Result<Answer, SqlError> {
@@ -298,7 +298,7 @@ async fn large_transactions() {
 
 #[tokio::test]
 async fn a_connection_leaves_nothing_to_the_next() {
-    let db = open(|c| c.connections = 1).await;
+    let db = open(|c| c.limits.connections = 1).await;
     let mut c = db.connect().await.unwrap();
     c.sequence("CREATE TABLE t(n INTEGER PRIMARY KEY); INSERT INTO t VALUES (41); CREATE TEMP TABLE mine(n); PRAGMA foreign_keys = OFF; BEGIN; INSERT INTO t VALUES (42);".into(), BOUNDS).await.unwrap();
     drop(c);

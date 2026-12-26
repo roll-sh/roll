@@ -4,8 +4,8 @@ use crate::common::*;
 use mysql_proto::{auth, cap};
 use mysql_server::Config;
 use std::sync::atomic::Ordering::SeqCst;
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
-use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 
 #[tokio::test]
@@ -98,8 +98,8 @@ async fn old_clients_plain_ones_and_silent_ones_are_told() {
 }
 
 #[tokio::test]
-async fn connections_and_logins_are_limited() {
-    let s = server(Config { max_handshakes: 2, ..quick() }, None).await;
+async fn a_databases_connections_are_limited() {
+    let s = server(quick(), None).await;
     *s.users.max_connections.lock() = Some(2);
     let (_a, b) = (Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-1").await);
     let e = Client::with(TcpStream::connect(s.addr).await.unwrap(), CAPS, "app.my-1", None).await.err().unwrap();
@@ -109,16 +109,6 @@ async fn connections_and_logins_are_limited() {
     drop(b);
     until("the place is free", || s.node.connections("my-1") == 1).await;
     Client::connect(s.addr, "app.my-1").await;
-
-    let mut waiting = Vec::new();
-    for _ in 0..2 {
-        let mut c = TcpStream::connect(s.addr).await.unwrap();
-        c.read_u8().await.unwrap();
-        waiting.push(c);
-    }
-    let mut c = Client { io: TcpStream::connect(s.addr).await.unwrap(), seq: 0, id: 0, caps: CAPS };
-    // Before the greeting there is no SQLSTATE.
-    assert_eq!(error(&c.recv().await.unwrap()), (1040, "Too many connections".into()));
 }
 
 #[tokio::test]
@@ -136,7 +126,87 @@ async fn com_change_user_logs_in_again() {
     let ok = c.recv().await.unwrap();
     assert!(ok.ends_with(b"\x01\x05\x04shop"), "{ok:?}");
     assert_eq!(c.query("get").await.unwrap(), ["", "shop", "reader", "true"]);
-    assert_eq!(c.query("list").await.unwrap(), ["reader:Query:list"]);
+    assert_eq!(c.query("list").await.unwrap(), ["list"]);
+    assert_eq!(s.counts.ended.load(SeqCst), 1);
     assert_eq!(error(&change(&mut c, "app", "wrong").await).0, 1045);
     assert_eq!(c.recv().await, None);
+}
+
+/// The error that ends a login. The password itself was right, which the client is told first.
+async fn refusal(c: &mut Client) -> u16 {
+    let r = c.recv().await.unwrap();
+    let r = if r == [1, 3] { c.recv().await.unwrap() } else { r };
+    let code = error(&r).0;
+    assert_eq!(c.recv().await, None);
+    code
+}
+
+/// Who is deleted while the client takes its time to answer doesn't get in.
+#[tokio::test]
+async fn a_user_deleted_during_its_login_stays_out() {
+    let s = server(quick(), None).await;
+    let mut c = Client { io: TcpStream::connect(s.addr).await.unwrap(), seq: 0, id: 0, caps: CAPS };
+    c.recv().await.unwrap();
+    c.send(&login(CAPS, "reader.my-1", b"x", None, "dialog")).await;
+    let ask = c.recv().await.unwrap();
+    // What the control plane does when a user is deleted.
+    s.users.gone.lock().push("reader".into());
+    s.node.disconnect("my-1", Some("reader"));
+    c.send(&scramble(PASSWORD, &ask[ask.len() - 21..ask.len() - 1])).await;
+    assert_eq!(refusal(&mut c).await, 1045);
+}
+
+/// The same through COM_CHANGE_USER.
+#[tokio::test]
+async fn a_user_deleted_during_com_change_user_stays_out() {
+    let s = server(quick(), None).await;
+    let mut c = Client::connect(s.addr, "app.my-1").await;
+    let ask = c.ask(b"\x11reader\0\0\0\xff\0caching_sha2_password\0\0").await;
+    s.users.gone.lock().push("reader".into());
+    s.node.disconnect("my-1", Some("reader"));
+    c.send(&scramble(PASSWORD, &ask[ask.len() - 21..ask.len() - 1])).await;
+    assert_eq!(refusal(&mut c).await, 1045);
+}
+
+/// Whose password is another by the time the session starts has to give the new one.
+#[tokio::test]
+async fn a_password_changed_during_a_login_isnt_enough() {
+    let s = server(quick(), None).await;
+    let mut c = Client::connect(s.addr, "app.my-1").await;
+    let ask = c.ask(b"\x11reader\0\0\0\xff\0caching_sha2_password\0\0").await;
+    *s.users.password.lock() = Some("another".into());
+    c.send(&scramble(PASSWORD, &ask[ask.len() - 21..ask.len() - 1])).await;
+    assert_eq!(refusal(&mut c).await, 1045);
+}
+
+/// KILL, a deleted user, an evicted database end a connection in the middle of COM_CHANGE_USER too.
+#[tokio::test]
+async fn a_connection_changing_its_user_can_be_closed() {
+    let s = server(quick(), None).await;
+    let mut c = Client::connect(s.addr, "app.my-1").await;
+    c.ask(b"\x11reader\0\0\0\xff\0caching_sha2_password\0\0").await;
+    s.node.disconnect("my-1", None);
+    until("it is closed, and the database unloaded", || s.node.connections("my-1") == 0 && s.node.loaded() == 0).await;
+}
+
+/// Whoever has one IPv6 address has 2^64 of them.
+#[tokio::test]
+async fn one_ipv6_network_cant_keep_everybody_else_out() {
+    let s = server(Config { max_handshakes: 8, max_handshakes_each: 2, ..quick() }, None).await;
+    let open = |from: String| {
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let (node, peer) = (s.node.clone(), from.parse::<SocketAddr>().unwrap());
+        tokio::spawn(async move { node.accept(Box::new(server), peer, None).await.is_some() });
+        Client { io: client, seq: 0, id: 0, caps: CAPS }
+    };
+    let mut held = Vec::new();
+    for i in 1..=8 {
+        held.push(open(format!("[2001:db8:1:1::{i}]:1000")));
+    }
+    // Two have their turn, and the others wait for one.
+    for c in &mut held[..2] {
+        c.recv().await.unwrap();
+    }
+    let first = open("198.51.100.7:1000".into()).recv().await.unwrap();
+    assert_eq!(first[0], 10, "somebody else is refused: {:?}", error(&first));
 }
