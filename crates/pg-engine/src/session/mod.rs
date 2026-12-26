@@ -1298,10 +1298,14 @@ impl Session {
                 self.state.settings.borrow_mut().abort_level();
                 self.top_aborted = !self.txn.as_ref().is_some_and(|t| t.borrow().in_savepoint());
             }
+            let first = self.status == TxnStatus::InBlock;
             self.status = TxnStatus::Failed;
             if let Some(t) = &self.txn
                 && let Ok(mut t) = t.try_borrow_mut()
             {
+                if first {
+                    t.end_aborted_ids();
+                }
                 t.release_aborted_locks();
             }
         } else {

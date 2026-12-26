@@ -49772,6 +49772,10 @@ by an UPDATE waiting for a row of one that maintains it). Without 1's second hal
 - **hnsw and ivfflat lacked the rows written during the build**: validation skipped native access methods. Each changed row is marked updated and its value inserted (`Validate::Native`): a scan checks such a row
   against its value and returns it once, so an entry more does no harm.
 - CREATE INDEX CONCURRENTLY builds at a snapshot from after its first wait: two rows with one value that a writer it waits for removes don't fail it.
+- `pg_index.indislive` is stored (`Index::dead`): an index a canceled drop left unmaintained isn't live, and REINDEX TABLE / SCHEMA / DATABASE and LIKE INCLUDING INDEXES pass it by (REINDEX TABLE made it valid again).
+- A unique index's validation holds its keys' locks for 50 ms at most, then commits (`LOCKED` in `validate_entries`): a writer adding one of them waited for a batch of up to 131,072 rows. Its checks after the first never
+  queue behind other writers either (`Dirty::Partial`), which could have ended in a deadlock.
+- ALTER TABLE .. REPLICA IDENTITY made an unmaintained index count as maintained when its mark changed.
 - OPEN: `pg_index.indislive` isn't stored, so an index a canceled drop left unmaintained shows as live (18.6: not).
 
 ## `p IS NULL` through a GiST index of more than one page (agent 371, cand/a371-10, 2026-12-26; found by rv-a371-5)
@@ -49837,3 +49841,17 @@ A GiST index that has no model (a box, a tsvector, two columns, some range types
 Open: rolled back insertions leave pages in 18.6's pending list, not in the model; after a VACUUM 18.6 keeps the freed pages (23 where the model has 15);
 a serializable search of a GIN index makes the whole model each time (`gin_ssi_pages`); SP-GiST on text has no search structure (5 to 10 ms
 at 20,000 rows, 18.6 0.1).
+Three refused transactions on one row with a VACUUM between hung every later statement on the table (`prev_of` went round in circles); cured with it: spec roll-aborted-chain.
+Open, each with 18.6's answer: a failed REPEATABLE READ block keeps its snapshot until the ROLLBACK, so VACUUM leaves what died since (18.6 lets it go at the error), and a snapshot it exported can still be
+imported (55000); a failed SERIALIZABLE writer makes a READ ONLY DEFERRABLE one wait until its ROLLBACK (it goes on); BEGIN ISOLATION LEVEL inside a savepoint is accepted (25001).
+
+## An aborted transaction stays aborted, however many aborted since (agent 371, cand/a371-14, 2026-12-26; found by rv-a371-12)
+
+`Xids` remembered 65,536 aborted ids; an older one read as committed. The heap models name an aborted writer until its page is pruned, so after that many aborts (one PL/pgSQL loop with an EXCEPTION block, or an
+application that rolls back often) a VACUUM and some inserts gave places out twice: a GiST search found 750 of 800 rows. `txn/aborted.rs` keeps every one since the start, at most a bit an id (18.6's pg_xact: two), a
+run of them in nothing. Nothing is freed before the restart: who still names an old id isn't known. Ids from before the start read as committed as before: no model names one (a crash's models are made from the
+rows, kept ones hold no ids), but `pg_xact_status` of an aborted one is wrong there (18.6: aborted). Who asks about old ids: the heap models' `Vis`, `estpages` (slots used again) and `pg_xact_status`; SSI and logical
+decoding have lists of their own.
+- A statement the failed block refuses no longer ends the ids again (13 ms each after 10,000 released savepoints), and ending many takes the lock once (`Xids::finish_all`).
+- ROLLBACK TO ends the ids before it lets the row locks go, as an error does.
+Golden a371_old_aborts.

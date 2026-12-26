@@ -1,6 +1,7 @@
 //! Databases and transactions: snapshots over the MVCC store, buffered writes, row locks,
 //! savepoints, sequences, and transactional catalog changes.
 
+mod aborted;
 pub(crate) mod catmerge;
 mod bulklocks;
 mod wkey;
@@ -5326,6 +5327,16 @@ impl TxnState {
         self.locked_at = self.locked_at.min(self.catalog_version());
         // Locks taken after the savepoint are released, as Postgres does for subtransactions:
         // what DDL read under them goes too (`DdlReads`).
+        // The subtransaction and those under it abort; the savepoint starts a new one. (The ids
+        // first: `end_aborted_ids`.)
+        let aborted: Vec<u64> = self.savepoints[i..]
+            .iter_mut()
+            .flat_map(|sp| std::mem::take(&mut sp.committed).into_iter().chain([sp.xid]))
+            .filter(|&x| x != 0)
+            .collect();
+        if !aborted.is_empty() {
+            self.db.xids().finish_all(aborted.iter().copied(), false);
+        }
         self.rollback_rewrites(i + 1, self.savepoints[i].est_undo_len);
         self.release_locks_above(i, journal_len);
         if let Some(d) = &mut self.ddl_reads {
@@ -5343,18 +5354,8 @@ impl TxnState {
         for nest in (i + 2..=self.savepoints.len() + 1).rev() {
             self.pgstat.end_subxact(nest, false);
         }
-        // The subtransaction and those under it abort; the savepoint starts a new one.
-        let xids = self.db.xids().clone();
-        let aborted: Vec<u64> = self.savepoints[i..]
-            .iter_mut()
-            .flat_map(|sp| std::mem::take(&mut sp.committed).into_iter().chain([sp.xid]))
-            .filter(|&x| x != 0)
-            .collect();
         self.subxid_cache.retain(|x| !aborted.contains(x));
         self.report_subxacts();
-        for x in aborted {
-            xids.finish(x, false);
-        }
         self.savepoints[i].xid = 0;
         self.savepoints[i].lock_id = self.db.next_txn.fetch_add(1, Ordering::Relaxed);
         self.savepoints[i].lock_ids.clear();
@@ -5955,20 +5956,25 @@ impl TxnState {
         });
     }
 
-    /// An error aborted the running (sub)transaction (AbortTransaction /
-    /// AbortSubTransaction): it has aborted for everyone, and its locks go, now, not when the block is
-    /// rolled back. (The ids first, as ProcArrayEndTransaction comes before the locks' release: whoever
-    /// gets a row's lock next must not take what this one wrote for the row's newest version.)
-    pub fn release_aborted_locks(&mut self) {
-        let xids = self.db.xids();
+    /// An error aborted the running (sub)transaction (AbortTransaction / AbortSubTransaction): it
+    /// has aborted for everyone now, not when the block is rolled back. Before its locks go
+    /// (`release_aborted_locks`), as ProcArrayEndTransaction comes before their release: whoever gets
+    /// a row's lock next must not take what this one wrote for the row's newest version. (Once:
+    /// a statement the failed block refuses ends nothing.)
+    pub fn end_aborted_ids(&mut self) {
         let ids = match self.savepoints.last() {
             Some(sp) => (&sp.committed, sp.xid),
             None => (&self.sub_committed, self.xid),
         };
         // (They stay here for the rollback, which ends them again: no difference.)
-        for &x in ids.0.iter().chain([&ids.1]).filter(|&&x| x != 0) {
-            xids.finish(x, false);
+        let mut ids = ids.0.iter().copied().chain([ids.1]).filter(|&x| x != 0).peekable();
+        if ids.peek().is_some() {
+            self.db.xids().finish_all(ids, false);
         }
+    }
+
+    /// The locks of the (sub)transaction an error aborted go now, not when the block is rolled back.
+    pub fn release_aborted_locks(&mut self) {
         self.rollback_rewrites(self.savepoints.len(), self.savepoints.last().map_or(0, |sp| sp.est_undo_len));
         match self.savepoints.len().checked_sub(1) {
             Some(i) => {
