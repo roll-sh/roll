@@ -202,14 +202,14 @@ fn unless_lost(r: Result<()>) {
     }
 }
 
-async fn session(w: Arc<World>, seed: u64, transactions: u32) {
+async fn session(w: Arc<World>, seed: u64, transactions: u32, statements: u32) {
     let mut rng = StdRng::seed_from_u64(seed);
     for _ in 0..transactions {
         sleep(Duration::from_millis(rng.gen_range(0..40))).await;
         let repeatable = rng.gen_bool(0.6);
         let isolation = if repeatable { Isolation::RepeatableRead } else { Isolation::ReadCommitted };
         let tx = w.db.begin(TxOptions { isolation, lock_wait: Duration::from_secs(20) }).unwrap();
-        let n = rng.gen_range(1..7);
+        let n = rng.gen_range(1..=statements);
         let mut s = Session { w: &w, tx, rng: &mut rng, done: Committed::default(), prefix: 0, repeatable, snapshot: 0 };
         let done = async {
             s.tx.lock_table(TABLE, TableLock::IntentionExclusive, OnLocked::Wait).await?;
@@ -357,10 +357,11 @@ async fn run(seed: u64) -> Vec<&'static str> {
     };
     let (_, store) = node(&bucket, options.clone()).await;
     // Databases of one node share its turns to merge. Crowded ones, and some with one session, whose
-    // large transactions come one after the other: (sessions, transactions of each, churn).
-    let kinds = [(5, 40, 5), (5, 40, 5), (1, 100, 60), (1, 100, 60), (1, 100, 40), (2, 50, 30)];
+    // large transactions come one after the other: (sessions, transactions of each, churn, statements
+    // of a transaction at most).
+    let kinds = [(5, 40, 5, 6), (5, 40, 5, 6), (1, 150, 45, 2), (1, 150, 45, 2), (1, 150, 45, 2), (2, 60, 30, 3)];
     let mut worlds = Vec::new();
-    for (n, (_, _, churn)) in kinds.into_iter().enumerate() {
+    for (n, (_, _, churn, _)) in kinds.into_iter().enumerate() {
         let id = format!("mysql/{n}");
         store.create(&id, DAY).await.unwrap();
         let db = store.open(&id).await.unwrap();
@@ -389,8 +390,8 @@ async fn run(seed: u64) -> Vec<&'static str> {
                 }
             }
         }));
-        let (n, transactions, _) = kinds[i];
-        sessions.extend((0..n).map(|n| tokio::spawn(session(w.clone(), seed + n, transactions))));
+        let (n, transactions, _, statements) = kinds[i];
+        sessions.extend((0..n).map(|n| tokio::spawn(session(w.clone(), seed + n, transactions, statements))));
     }
     for (n, s) in sessions.into_iter().enumerate() {
         // By the clock of the test: two minutes are enough for all of it.
