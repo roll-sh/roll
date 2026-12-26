@@ -24,8 +24,11 @@ pub struct S3 {
     pub got: AtomicU64,
     pub puts: AtomicU64,
     pub put: AtomicU64,
-    /// Bytes written under `dblog/seg/`: the log.
+    /// Bytes written under `dblog/seg/` and in how many objects: the log.
     pub logged: AtomicU64,
+    pub segments: AtomicU64,
+    /// Of a thousand requests for a database's own objects, so many fail; a write may have happened.
+    pub failing: AtomicU64,
 }
 
 impl std::fmt::Display for S3 {
@@ -42,6 +45,11 @@ impl S3 {
     /// Requests and bytes since the last call: gets, bytes got, puts, bytes put.
     pub fn take(&self) -> [u64; 4] {
         [&self.gets, &self.got, &self.puts, &self.put].map(|c| c.swap(0, Relaxed))
+    }
+
+    fn check(&self, key: &Path) -> Result<()> {
+        let fails = key.as_ref().contains("/o/") && rand::random::<u64>() % 1000 < self.failing.load(Relaxed);
+        if fails { Err(Error::Generic { store: "test", source: "the network".into() }) } else { Ok(()) }
     }
 
     async fn wait(&self, bytes: u64) {
@@ -64,9 +72,13 @@ impl ObjectStore for S3 {
         self.put.fetch_add(n, Relaxed);
         if to.as_ref().starts_with("dblog/seg") {
             self.logged.fetch_add(n, Relaxed);
+            self.segments.fetch_add(1, Relaxed);
         }
         self.wait(n).await;
-        self.inner.put_opts(to, body, opts).await
+        self.check(to)?;
+        let r = self.inner.put_opts(to, body, opts).await;
+        self.check(to)?;
+        r
     }
     async fn put_multipart_opts(&self, to: &Path, opts: PutMultipartOptions) -> Result<Box<dyn MultipartUpload>> {
         self.puts.fetch_add(2, Relaxed);
@@ -78,6 +90,7 @@ impl ObjectStore for S3 {
         let n = r.as_ref().map_or(0, |r| r.range.end - r.range.start);
         self.got.fetch_add(n, Relaxed);
         self.wait(n).await;
+        self.check(from)?;
         r
     }
     fn delete_stream(&self, paths: BoxStream<'static, Result<Path>>) -> BoxStream<'static, Result<Path>> {

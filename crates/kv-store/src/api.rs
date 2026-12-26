@@ -68,6 +68,11 @@ pub struct StoreOptions {
     pub max_locks: usize,
     /// A transaction that nothing asked for this long is rolled back.
     pub tx_idle: Duration,
+    /// Roughly how large a table gets in object storage. A database's first level gets eight times
+    /// as large, each other one ten times the one before.
+    pub table_bytes: usize,
+    /// Roughly how much is read, unpacked, for one row.
+    pub block_bytes: usize,
     /// Values from this size live outside the tree, and are read only when asked for.
     pub large_value: usize,
 }
@@ -84,6 +89,8 @@ impl Default for StoreOptions {
             spill_bytes: 16 << 30,
             max_locks: 1 << 20,
             tx_idle: Duration::from_secs(600),
+            table_bytes: 32 << 20,
+            block_bytes: 32 << 10,
             large_value: 32 << 10,
         }
     }
@@ -297,11 +304,5 @@ impl Batch {
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (&[u8], &Bytes)> {
         (0..self.len()).map(|i| (self.key(i), self.value(i)))
-    }
-
-    pub(crate) fn push(&mut self, key: &[u8], value: Bytes) {
-        self.keys.extend_from_slice(key);
-        self.ends.push(self.keys.len() as u32);
-        self.values.push(value);
     }
 }

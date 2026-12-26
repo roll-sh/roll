@@ -57,6 +57,7 @@ functions! {
     "roll_sqlite3_vec" vec(db: *mut sqlite3) -> c_int;
     "roll_sqlite3_only_vfs" only_vfs(vfs: *mut sqlite3_vfs) -> c_int;
     "roll_sqlite3_rows_read" rows_read(s: *mut sqlite3_stmt) -> i64;
+    "roll_sqlite3_index_rows" index_rows(s: *mut sqlite3_stmt) -> i64;
     "roll_sqlite3_create_function_v2" create_function(db: *mut sqlite3, name: *const c_char, args: c_int, f: Function) -> c_int;
     "roll_sqlite3_value_text" value_text(v: *mut sqlite3_value) -> *const u8;
     "roll_sqlite3_result_text" result_text(c: *mut sqlite3_context, z: *const c_char, n: c_int);

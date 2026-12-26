@@ -4,7 +4,7 @@ import { Switch } from "@/components/agents/ui/switch";
 import { confirmAction } from "@/components/confirm-dialog";
 import type { ServerlessChange } from "@/lib/serverless-api";
 import { useKnown } from "@/lib/known";
-import { workspace } from "@/lib/workspace-store";
+import { loadWorkspace, workspace } from "@/lib/workspace-store";
 import { usePageAddress } from "../address";
 import { CopyButton } from "../copy";
 import { PlaceTools } from "../named";
@@ -38,7 +38,7 @@ function useChange(kept: Kept, after?: () => Promise<void>) {
 
 export function Settings() {
   const kept = useKept();
-  const { card, close, remove, usedBy } = useOpenCard();
+  const { card, project, close, remove, usedBy } = useOpenCard();
   const { product, db, root, all, can, pick, again } = usePage();
   const { value: info } = useInfo(product);
   const own = db.id === root.id;
@@ -85,7 +85,9 @@ export function Settings() {
                       says={`What connects to it can't any more.${branches ? ` ${branches === 1 ? "Its branch stays" : `Its ${branches} branches stay`}.` : ""}${own && usedBy.length ? ` ${lists.format(usedBy.map((u) => u.name))} ${usedBy.length === 1 ? "uses" : "use"} it.` : ""}`}
                       done={async () => {
                         await product.api.remove(db.id);
-                        offerBack(product, db, own ? () => {} : again);
+                        const spot = project.resources.find((r) => r.kind === product.kind && r.ref === card.ref);
+                        // Its card was taken off with it, and goes where it was.
+                        offerBack(product, db, own ? () => (spot ? workspace.place(project.id, product.kind, card.ref, spot.x, spot.y) : Promise.resolve()).then(loadWorkspace) : again);
                         if (!own) {
                           pick(root);
                           return again();

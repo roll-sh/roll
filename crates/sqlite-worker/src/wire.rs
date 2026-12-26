@@ -138,7 +138,7 @@ pub struct Ran {
     pub last_insert_rowid: i64,
     /// Rows SQLite looked at.
     pub rows_read: u64,
-    /// Rows inserted, updated or deleted, by triggers and foreign keys too.
+    /// Rows inserted, updated or deleted, by triggers and foreign keys too, and their entries in indexes.
     pub rows_written: u64,
     /// There were more rows than `answer_bytes` hold.
     pub truncated: bool,

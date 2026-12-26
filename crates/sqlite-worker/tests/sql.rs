@@ -1,9 +1,10 @@
 //! SQL in a worker answers as plain SQLite does, whichever of a database's connections runs it.
 
+mod common;
+
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rusqlite::types::ValueRef;
-use sqlite_worker::store::Db as Store;
 use sqlite_worker::*;
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,11 +13,11 @@ test_worker!();
 
 const BOUNDS: Bounds = Bounds { read_only: false, time_ms: 20_000, answer_bytes: 32 << 20, truncate: false };
 
-fn open(change: impl FnOnce(&mut Config)) -> Arc<Db> {
+async fn open(change: impl FnOnce(&mut Config)) -> Arc<Db> {
     let mut cfg = Config::new(Program::test());
     cfg.warm = Duration::ZERO;
     change(&mut cfg);
-    Db::open(&Pool::new(cfg), Store::memory(Duration::ZERO)).unwrap()
+    Db::open(&Pool::new(cfg), common::database().await).unwrap()
 }
 
 async fn run(c: &mut Conn, sql: &str) -> Result<Answer, SqlError> {
@@ -114,7 +115,7 @@ async fn random_statements_answer_as_in_plain_sqlite() {
             c.limits.cache_bytes = 64 * PAGE as u64;
             c.limits.connection_cache_bytes = 16 * PAGE as u64;
             c.limits.stage_bytes = 8 * PAGE as u64;
-        });
+        }).await;
         let real = rusqlite::Connection::open_in_memory().unwrap();
         let mut c = db.connect().await.unwrap();
         for sql in [
@@ -136,7 +137,7 @@ async fn random_statements_answer_as_in_plain_sqlite() {
             }
             assert_eq!(c.state().autocommit, real.is_autocommit(), "seed {seed}, statement {i}: {sql}");
             if let Ok(a) = &ours
-                && a.ran.rows_written > 0
+                && a.ran.changes > 0
             {
                 assert_eq!(a.ran.changes, real.changes(), "{sql}");
                 assert_eq!(a.ran.last_insert_rowid, one(&mut c, "SELECT last_insert_rowid()").await.as_i64(), "{sql}");
@@ -169,7 +170,7 @@ impl AsInt for Value {
 
 #[tokio::test]
 async fn values_come_back_exactly() {
-    let db = open(|_| {});
+    let db = open(|_| {}).await;
     let mut c = db.connect().await.unwrap();
     let blob: Vec<u8> = (0..100_000u32).map(|n| (n * 7) as u8).collect();
     let values = vec![Value::Null, int(i64::MIN), int(i64::MAX), Value::Real(0.1), Value::Real(f64::INFINITY), text(""), text("é\u{1f980}"), Value::Blob(vec![]), Value::Blob(blob)];
@@ -193,7 +194,7 @@ async fn values_come_back_exactly() {
 
 #[tokio::test]
 async fn extensions_are_there() {
-    let db = open(|_| {});
+    let db = open(|_| {}).await;
     let mut c = db.connect().await.unwrap();
     c.sequence(
         "CREATE VIRTUAL TABLE docs USING fts5(body); INSERT INTO docs VALUES ('the quick fox'), ('a lazy dog');
@@ -216,7 +217,7 @@ async fn extensions_are_there() {
 
 #[tokio::test]
 async fn readers_keep_their_snapshot_and_writers_take_turns() {
-    let db = open(|c| c.limits.lock_wait_ms = 300);
+    let db = open(|c| c.limits.lock_wait_ms = 300).await;
     let (mut a, mut b) = (db.connect().await.unwrap(), db.connect().await.unwrap());
     run(&mut a, "CREATE TABLE t(n)").await.unwrap();
     run(&mut a, "INSERT INTO t VALUES (1)").await.unwrap();
@@ -244,7 +245,7 @@ async fn readers_keep_their_snapshot_and_writers_take_turns() {
     waited.unwrap();
     assert_eq!(one(&mut a, "SELECT group_concat(n) FROM t").await, text("7,4"));
     // Many at once: none is lost, none fails.
-    let db = open(|_| {});
+    let db = open(|_| {}).await;
     run(&mut db.connect().await.unwrap(), "CREATE TABLE t(n)").await.unwrap();
     let mut all = tokio::task::JoinSet::new();
     for _ in 0..12 {
@@ -266,7 +267,7 @@ async fn large_transactions() {
     let db = open(|c| {
         c.limits.stage_bytes = 1 << 20;
         c.limits.transaction_bytes = 40 << 20;
-    });
+    }).await;
     let mut c = db.connect().await.unwrap();
     run(&mut c, "CREATE TABLE t(id INTEGER PRIMARY KEY, b BLOB)").await.unwrap();
     let fill = |n: u32| format!("WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < {n}) INSERT INTO t(b) SELECT randomblob(1000) FROM s");
@@ -284,9 +285,11 @@ async fn large_transactions() {
     let e = run(&mut c, &fill(60_000)).await.unwrap_err();
     assert_eq!((code_name(e.code), e.message.as_str()), ("SQLITE_FULL", "the transaction changes more than 40 MB: do it in smaller ones"));
     assert_eq!(one(&mut c, "SELECT count(*) FROM t").await, int(12000));
+    c.settle().await.unwrap();
     let before = db.store().snapshot().unwrap().pages();
     run(&mut c, "DELETE FROM t WHERE id > 100").await.unwrap();
     run(&mut c, "VACUUM").await.unwrap();
+    c.settle().await.unwrap();
     let after = db.store().snapshot().unwrap().pages();
     assert!(before > 3000 && after < 60, "{before} pages, then {after}");
     assert_eq!(one(&mut other, "SELECT count(*) FROM t").await, int(100));
@@ -295,7 +298,7 @@ async fn large_transactions() {
 
 #[tokio::test]
 async fn a_connection_leaves_nothing_to_the_next() {
-    let db = open(|c| c.connections = 1);
+    let db = open(|c| c.connections = 1).await;
     let mut c = db.connect().await.unwrap();
     c.sequence("CREATE TABLE t(n INTEGER PRIMARY KEY); INSERT INTO t VALUES (41); CREATE TEMP TABLE mine(n); PRAGMA foreign_keys = OFF; BEGIN; INSERT INTO t VALUES (42);".into(), BOUNDS).await.unwrap();
     drop(c);
@@ -312,7 +315,7 @@ async fn a_connection_leaves_nothing_to_the_next() {
 
 #[tokio::test]
 async fn what_is_read_and_written_is_counted() {
-    let db = open(|_| {});
+    let db = open(|_| {}).await;
     let mut c = db.connect().await.unwrap();
     run(&mut c, "CREATE TABLE t(id INTEGER PRIMARY KEY, n)").await.unwrap();
     let ran = run(&mut c, "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 500) INSERT INTO t(n) SELECT i FROM s").await.unwrap().ran;
@@ -320,6 +323,21 @@ async fn what_is_read_and_written_is_counted() {
     assert_eq!(run(&mut c, "SELECT * FROM t WHERE n = 7").await.unwrap().ran.rows_read, 500);
     assert_eq!(run(&mut c, "SELECT * FROM t WHERE id = 7").await.unwrap().ran.rows_read, 1);
     assert_eq!(run(&mut c, "SELECT * FROM t WHERE id BETWEEN 10 AND 19").await.unwrap().ran.rows_read, 10);
+    // An index's entries are written too: one for each row, also when the row moves in it.
+    assert_eq!(run(&mut c, "CREATE INDEX by_n ON t(n)").await.unwrap().ran.rows_written, 500);
+    for (sql, written) in [
+        ("INSERT INTO t(n) VALUES (1000), (1001)", 4),
+        ("UPDATE t SET n = n + 5000 WHERE id <= 10", 20),
+        ("DELETE FROM t WHERE id > 490", 24),
+        ("CREATE TABLE w(k PRIMARY KEY, v) WITHOUT ROWID", 0),
+        ("INSERT INTO w SELECT DISTINCT id % 10, 0 FROM t", 10),
+        ("UPDATE w SET v = 1 WHERE k < 5", 5),
+        ("CREATE TRIGGER tr AFTER INSERT ON w BEGIN INSERT INTO t(n) VALUES (new.k); END", 0),
+        ("INSERT INTO w VALUES (77, 0)", 3),
+    ] {
+        assert_eq!(run(&mut c, sql).await.unwrap().ran.rows_written, written, "{sql}");
+    }
+    assert_eq!(one(&mut c, "SELECT sqlite_version()").await, text(sqlite_version()));
     let short = Bounds { answer_bytes: 200, truncate: true, ..BOUNDS };
     let a = c.execute(Statement::new("SELECT * FROM t", vec![]), short).await.unwrap();
     assert!(a.ran.truncated && a.rows.len() < 20, "{} rows", a.rows.len());
