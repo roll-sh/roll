@@ -224,7 +224,9 @@ enum Val {
 }
 
 impl NativeMovFn {
-    /// Recognizes `[return] MovingFunctions.<fn>(args)[;]`.
+    /// Recognizes `[return] MovingFunctions.<fn>(args)[;]`, its calls nested at most
+    /// [`MAX_NESTING`] deep: a script that nests deeper goes to the script engine, which has its
+    /// own limits.
     pub fn parse(src: &str) -> Option<NativeMovFn> {
         let mut s = src.trim();
         if let Some(r) = s.strip_prefix("return")
@@ -233,7 +235,7 @@ impl NativeMovFn {
             s = r.trim_start();
         }
         let s = s.trim_end().trim_end_matches(';').trim_end();
-        let mut p = P { b: s.as_bytes(), i: 0 };
+        let mut p = P { b: s.as_bytes(), i: 0, depth: 0 };
         let e = p.expr()?;
         p.ws();
         if p.i != p.b.len() {
@@ -347,9 +349,13 @@ fn eval(e: &Expr, values: &[f64], params: &Json) -> Result<Val> {
     })
 }
 
+/// How deep calls nest in a script that's evaluated here (reading and evaluating one recurses).
+const MAX_NESTING: usize = 16;
+
 struct P<'a> {
     b: &'a [u8],
     i: usize,
+    depth: usize,
 }
 
 impl P<'_> {
@@ -437,9 +443,10 @@ impl P<'_> {
                     return None;
                 }
                 let f = self.ident()?;
-                if !self.eat(b'(') {
+                if !self.eat(b'(') || self.depth == MAX_NESTING {
                     return None;
                 }
+                self.depth += 1;
                 let mut args = Vec::new();
                 if !self.eat(b')') {
                     loop {
@@ -453,6 +460,7 @@ impl P<'_> {
                         return None;
                     }
                 }
+                self.depth -= 1;
                 Some(Expr::Call(f, args))
             }
             _ => None,
@@ -485,6 +493,12 @@ mod tests {
         let f = NativeMovFn::parse("MovingFunctions.stdDev(values, MovingFunctions.unweightedAvg(values))").unwrap();
         assert_eq!(f.eval(&[1.0, 3.0], &Json::obj()).unwrap(), 1.0);
         assert!(NativeMovFn::parse("values[0] * 2").is_none());
+        // Calls nest only so deep here; beside one another they don't add up.
+        let nested = |n: usize| format!("{}values{}", "MovingFunctions.max(".repeat(n), ")".repeat(n));
+        assert!(NativeMovFn::parse(&nested(MAX_NESTING)).is_some());
+        assert!(NativeMovFn::parse(&nested(MAX_NESTING + 1)).is_none());
+        assert!(NativeMovFn::parse(&nested(200_000)).is_none());
+        assert!(NativeMovFn::parse(&format!("MovingFunctions.holt({})", vec!["MovingFunctions.max(values)"; 100].join(", "))).is_some());
         assert!(NativeMovFn::parse("MovingFunctions.holtWinters(values, 0.3, 0.1, 0.1, 2, false)").is_some());
     }
 }
