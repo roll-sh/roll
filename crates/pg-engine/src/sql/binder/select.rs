@@ -94,7 +94,7 @@ impl Binder<'_, '_> {
     pub(crate) fn bind_select_node(&mut self, n: &Node) -> Result<(Plan, Vec<OutCol>)> {
         match inner(n) {
             Some(NodeEnum::SelectStmt(s)) => self.bind_select_stmt(s),
-            Some(NodeEnum::InsertStmt(_) | NodeEnum::UpdateStmt(_) | NodeEnum::DeleteStmt(_))
+            Some(NodeEnum::InsertStmt(_) | NodeEnum::UpdateStmt(_) | NodeEnum::DeleteStmt(_) | NodeEnum::MergeStmt(_))
                 if let Some(r) = self.cte_rewritten(n)? =>
             {
                 Ok(r)
@@ -4731,7 +4731,7 @@ impl Binder<'_, '_> {
         let implicit = named.as_ref().is_some_and(|a| !a.written);
         let implicit_schema = named.as_ref().and_then(|a| a.schema).map(str::to_string);
         let implicit_cols = named.as_ref().is_some_and(|a| a.implicit_cols);
-        let written = if implicit { None } else { alias.clone() };
+        let written = ast::shown_alias(rv);
         let colnames = rv
             .alias
             .as_ref()
@@ -5006,7 +5006,7 @@ impl Binder<'_, '_> {
                 self.virtual_columns(&t, &mut rel)?;
                 rel.src = Some(rv.location);
                 if implicit {
-                    rel.shown = Some(t.name.clone());
+                    rel.shown = Some(written.clone().unwrap_or_else(|| t.name.clone()));
                 }
                 for c in &mut rel.cols {
                     c.src = Some(rv.location);
@@ -5097,7 +5097,7 @@ impl Binder<'_, '_> {
                             .collect(),
                     ));
                 }
-                let shown = if implicit { t.name.clone() } else { name.clone() };
+                let shown = if implicit { written.clone().unwrap_or_else(|| t.name.clone()) } else { name.clone() };
                 let mut plan =
                     if rv.inh && (!self.cat.children(t.oid).is_empty() || t.partkey.is_some()) {
                         self.expand_inheritance(scan, &shown)?
@@ -5311,6 +5311,8 @@ impl Binder<'_, '_> {
                         plan
                     }
                 };
+                // (A view shows by the name its query's relation was made with.)
+                let subquery = named.as_ref().and_then(|a| a.shown).map_or_else(|| name.clone(), str::to_string);
                 let mut rel = derived_rel(&name, &cols, 0);
                 if mat_sys {
                     rel.sys_col = v.storage.as_ref().map(|t| t.columns.len());
@@ -5336,7 +5338,7 @@ impl Binder<'_, '_> {
                     rel.schema = Some(self.cat.schema_name(v.schema).to_string());
                 } else if implicit {
                     rel.schema = implicit_schema.clone();
-                    rel.shown = Some(v.name.clone());
+                    rel.shown = Some(written.clone().unwrap_or_else(|| v.name.clone()));
                 }
                 self.note_rel_ref(rv.location, v.oid, super::refs::RelUse::From, rv.alias.is_some());
                 // A security barrier: the statement's leaky quals stay above its query.
@@ -5349,7 +5351,7 @@ impl Binder<'_, '_> {
                 {
                     Plan::Barrier {
                         input: Arc::new(plan),
-                        alias: name.clone(),
+                        alias: subquery.clone(),
                         cols: rel.cols.iter().filter(|c| !c.hidden).map(|c| c.name.clone()).collect(),
                         secure: true,
                         path: None,
@@ -5373,7 +5375,7 @@ impl Binder<'_, '_> {
                     };
                     Plan::Barrier {
                         input: Arc::new(plan),
-                        alias: name.clone(),
+                        alias: subquery.clone(),
                         cols: rel.cols.iter().filter(|c| !c.hidden).map(|c| c.name.clone()).collect(),
                         secure: false,
                         path: None,

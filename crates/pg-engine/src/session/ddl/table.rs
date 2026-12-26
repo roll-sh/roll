@@ -8743,6 +8743,7 @@ impl Ddl<'_, '_> {
                 self.require_rel_priv(child.oid, crate::catalog::acl::TRUNCATE, false)?;
                 self.note_lock(child.oid, lockmode::ACCESS_EXCLUSIVE)?;
                 self.notice(format!("truncate cascades to table \"{}\"", child.name));
+                self.not_in_use(child.oid, "TRUNCATE", &child.name)?;
                 tables.push(child);
             }
         }
@@ -8751,6 +8752,14 @@ impl Ddl<'_, '_> {
         self.refresh_after_locks(&locked)?;
         let tables: Vec<Arc<Table>> =
             tables.into_iter().map(|t| self.cat.tables.get(&t.oid).cloned().unwrap_or(t)).collect();
+        if s.restart_seqs {
+            // (Before a trigger runs or a row goes: object_ownercheck of every sequence.)
+            for oid in tables.iter().flat_map(|t| self.owned_seqs(t.oid)).collect::<Vec<u32>>() {
+                if let Some(q) = self.cat.sequences.get(&oid).cloned() {
+                    self.require_owner(q.owner, "sequence", &q.name)?;
+                }
+            }
+        }
         // BEFORE TRUNCATE triggers of every table fire first, AFTER ones once all are empty.
         use crate::catalog::trigger_type as tt;
         let mut trigs = Vec::with_capacity(tables.len());
@@ -11230,29 +11239,23 @@ fn rename_column_in_query(sql: &str, old: &str, new: &str) -> Result<String> {
     let mut tree = pb::ParseResult { version: crate::sql::binder::ast::parse_version(), stmts };
     // (Walking, deparsing and dropping the tree recurse as deep as it goes.)
     crate::stack::with_headroom(crate::stack::tree_headroom(sql.len()), move || {
-        rename_column_refs(&mut tree, old, new);
-        pg_query::deparse(&tree, Default::default())
+        rename_column_refs(&mut tree, old, new)?;
+        pg_query::deparse(&tree, Default::default()).map_err(|e| crate::error::internal(format!("deparse: {e}")))
     })
-    .map_err(|e| crate::error::internal(format!("deparse: {e}")))
 }
 
 /// Rename the column references `…old` in `tree`.
-fn rename_column_refs(tree: &mut pb::ParseResult, old: &str, new: &str) {
-    // SAFETY: the pointers come from `tree`, which outlives this loop and isn't otherwise
-    // touched while they're used.
-    unsafe {
-        for (node, _, _) in tree.nodes_mut() {
-            if let pg_query::NodeMut::ColumnRef(c) = node {
-                let c = &mut *c;
-                if let Some(last) = c.fields.last_mut()
-                    && let Some(NodeEnum::String(s)) = last.node.as_mut()
-                    && s.sval == old
-                {
-                    s.sval = new.to_string();
-                }
+fn rename_column_refs(tree: &mut pb::ParseResult, old: &str, new: &str) -> Result<()> {
+    for n in tree.stmts.iter_mut().filter_map(|s| s.stmt.as_deref_mut()) {
+        crate::sql::binder::ast::each_column_ref(n, &mut |c| {
+            if let Some(NodeEnum::String(s)) = c.fields.last_mut().and_then(|l| l.node.as_mut())
+                && s.sval == old
+            {
+                s.sval = new.to_string();
             }
-        }
+        })?;
     }
+    Ok(())
 }
 
 /// User columns can't take a system column's name.

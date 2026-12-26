@@ -467,7 +467,7 @@ fn returning_reads_old_new(n: &Node) -> bool {
     for e in &rc.exprs {
         let mut e = e.clone();
         let hit = std::cell::Cell::new(false);
-        map_colrefs(&mut e, &|fields| {
+        let read = map_colrefs(&mut e, &|fields| {
             if fields.len() == 2
                 && let Some(NodeEnum::String(s)) = fields[0].node.as_ref()
                 && (s.sval == "old" || s.sval == "new")
@@ -475,7 +475,7 @@ fn returning_reads_old_new(n: &Node) -> bool {
                 hit.set(true);
             }
         });
-        found |= hit.get();
+        found |= hit.get() || read.is_err();
     }
     found
 }
@@ -506,9 +506,12 @@ fn returning_with_old_new(
     let refname = rv
         .alias
         .as_ref()
-        .map_or_else(|| rv.relname.clone(), |a| a.aliasname.clone());
+        .map_or_else(|| rv.relname.clone(), |a| ast::alias_name(a).name.to_string());
     let names: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
     let base = rc.exprs.clone();
+    if base.iter().any(|e| map_colrefs(&mut e.clone(), &|_| {}).is_err()) {
+        return false;
+    }
     for (q, kind) in [
         (RULE_OLD, pb::ReturningOptionKind::ReturningOptionOld),
         (RULE_NEW, pb::ReturningOptionKind::ReturningOptionNew),
@@ -523,7 +526,7 @@ fn returning_with_old_new(
             if let Some(NodeEnum::ResTarget(rt)) = e.node.as_mut()
                 && let Some(val) = rt.val.as_deref_mut()
             {
-                map_colrefs(val, &|fields| {
+                let _ = map_colrefs(val, &|fields| {
                     let qual = |f: &mut Vec<Node>| {
                         f.insert(0, ast::mk(NodeEnum::String(pb::String { sval: q.to_string() })));
                     };
@@ -740,18 +743,12 @@ impl Binder<'_, '_> {
                 && let Some((oid, ..)) = rule_relation(&self.cat, rv, &self.ctx.search_path)
             {
                 // The relation, or the view an updatable view is written through, with rules.
-                let mut with_rules = None;
-                if !firing_rules(&self.cat, self.ctx, oid, None).is_empty() {
-                    with_rules = Some(rv.relname.clone());
-                } else if let Some(v) = self.cat.views.get(&oid).cloned()
-                    && !v.materialized
-                    && let Ok(vb) = self.view_update_layer(&v, false, false, true)?
-                    && let Some(iv) = self.cat.views.get(&vb.base.oid)
-                    && !firing_rules(&self.cat, self.ctx, iv.oid, None).is_empty()
-                {
-                    with_rules = Some(iv.name.clone());
-                }
+                let with_rules = match firing_rules(&self.cat, self.ctx, oid, None).is_empty() {
+                    false => Some(rv.relname.clone()),
+                    true => self.ruled_under(oid, None)?,
+                };
                 if let Some(name) = with_rules {
+                    super::dml::merge_whens(s)?;
                     return Err(Error::new(
                         code::FEATURE_NOT_SUPPORTED,
                         format!("cannot execute MERGE on relation \"{name}\""),
@@ -770,7 +767,21 @@ impl Binder<'_, '_> {
             return Ok(None);
         };
         let rules = firing_rules(&self.cat, self.ctx, oid, Some(tg.event));
+        let conflict_ruled = |products: bool| {
+            matches!(inner(n), Some(NodeEnum::InsertStmt(s)) if s.on_conflict_clause.is_some())
+                && (products || self.cat.rules.values().any(|r| r.table == oid && r.event == '2'))
+        };
+        let refused = || {
+            Error::new(
+                code::FEATURE_NOT_SUPPORTED,
+                "INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules",
+            )
+        };
         if rules.is_empty() {
+            // (Not of an updatable view: the relation under it is asked.)
+            if !is_view && conflict_ruled(false) {
+                return Err(refused());
+            }
             // An updatable view over a view with rules: the statement on that view
             // (rewriteTargetView), whose rules then apply.
             if let Some(n2) = self.through_view(n, &tg, oid)? {
@@ -781,7 +792,11 @@ impl Binder<'_, '_> {
                     _ => acl::DELETE,
                 };
                 self.require_rel(oid, privs);
-                return self.rewrite(&n2, src);
+                let (n2, through) = n2;
+                let saved = std::mem::replace(&mut self.written_through, through);
+                let r = self.rewrite(&n2, src);
+                self.written_through = saved;
+                return r;
             }
             return Ok(None);
         }
@@ -810,19 +825,11 @@ impl Binder<'_, '_> {
                 "INSERT ... SELECT rule actions are not supported for queries having data-modifying statements in WITH",
             ));
         }
-        if let Some(NodeEnum::InsertStmt(s)) = inner(n)
-            && s.on_conflict_clause.is_some()
-            && (products
-                || self
-                    .cat
-                    .rules
-                    .values()
-                    .any(|r| r.table == oid && r.event == '2'))
-        {
-            return Err(Error::new(
-                code::FEATURE_NOT_SUPPORTED,
-                "INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules",
-            ));
+        // (A view that is updated through, no DO INSTEAD rule without a condition in the way, isn't meant: the
+        // conflict is the relation's under it.)
+        let through = is_view && !rules.iter().any(|r| r.instead && r.qual.is_none());
+        if !through && conflict_ruled(products) {
+            return Err(refused());
         }
         if products && self.rule_events.contains(&(oid, tg.event)) {
             return Err(Error::new(
@@ -837,7 +844,7 @@ impl Binder<'_, '_> {
             .rv
             .alias
             .as_ref()
-            .map_or_else(|| tg.rv.relname.clone(), |a| a.aliasname.clone());
+            .map_or_else(|| tg.rv.relname.clone(), |a| ast::alias_name(a).name.to_string());
         // The statement's rows, as the actions see them.
         let mut full: Option<RuleSource> = None;
         let (w_refs, has_from) = match inner(n) {
@@ -1015,10 +1022,27 @@ impl Binder<'_, '_> {
         Ok(Some(pieces))
     }
 
+    /// The first relation under view `oid`, down the automatically updatable views, that has rules (for `event`,
+    /// or any), if a write comes to it: a view with an INSTEAD OF trigger takes it.
+    fn ruled_under(&mut self, mut oid: u32, event: Option<char>) -> Result<Option<String>> {
+        while let Some(v) = self.cat.views.get(&oid).cloned() {
+            let taken = event.as_ref().map_or(['2', '3', '4'].as_slice(), std::slice::from_ref).iter().any(|e| self.view_has_instead_trigger(oid, *e));
+            if v.materialized || taken {
+                break;
+            }
+            let Ok(vb) = self.view_update_layer(&v, false, false, true)? else { break };
+            if !firing_rules(&self.cat, self.ctx, vb.base.oid, event).is_empty() {
+                return Ok(Some(vb.base.name.clone()));
+            }
+            oid = vb.base.oid;
+        }
+        Ok(None)
+    }
+
     /// `rewriteTargetView` for an automatically updatable view `oid` whose relation is a
     /// view with rules for the event: the statement written against that view (the view's
     /// WHERE added, its columns renamed to the ones under them). None otherwise.
-    fn through_view(&mut self, n: &Node, tg: &Target, oid: u32) -> Result<Option<Node>> {
+    fn through_view(&mut self, n: &Node, tg: &Target, oid: u32) -> Result<Option<(Node, WrittenThrough)>> {
         let Some(v) = self.cat.views.get(&oid).cloned() else {
             return Ok(None);
         };
@@ -1055,7 +1079,8 @@ impl Binder<'_, '_> {
                 None => return Ok(None),
             },
         };
-        if firing_rules(&self.cat, self.ctx, iv_oid, Some(tg.event)).is_empty() {
+        // (Or a view over one with rules: the statement on it is rewritten in turn.)
+        if firing_rules(&self.cat, self.ctx, iv_oid, Some(tg.event)).is_empty() && self.ruled_under(iv_oid, Some(tg.event))?.is_none() {
             return Ok(None);
         }
         let Some(NodeEnum::SelectStmt(q)) = ast::parse_stmt(&v.query)?.node else {
@@ -1072,7 +1097,7 @@ impl Binder<'_, '_> {
             .rv
             .alias
             .as_ref()
-            .map_or_else(|| tg.rv.relname.clone(), |a| a.aliasname.clone());
+            .map_or_else(|| tg.rv.relname.clone(), |a| ast::alias_name(a).name.to_string());
         let map = &vb.layers[0].1;
         let under = |name: &str| -> Option<String> {
             let k = v.columns.iter().position(|c| c.0 == name)?;
@@ -1084,12 +1109,37 @@ impl Binder<'_, '_> {
             relname: iv_name.clone(),
             inh: true,
             relpersistence: "p".into(),
-            alias: from.alias.clone(),
+            // (By the name the statement has for the view, so that what reads it anywhere still does; it
+            // shows as the view's query has it.)
+            alias: Some(ast::implicit_alias(
+                self.cat.schema_name(v.schema),
+                &refname,
+                Some(&iv_ref),
+            )),
             location: -1,
             ..Default::default()
         };
-        // The view's WHERE, over the relation under it as the view names it.
-        let vwhere = q.where_clause.as_deref().cloned();
+        let failed = std::cell::RefCell::new(None);
+        let keep = |r: Result<()>| {
+            if let Err(e) = r {
+                failed.borrow_mut().get_or_insert(e);
+            }
+        };
+        // The view's check option (rewriteTargetView): asked of the new rows, its columns the relation's under
+        // it; so are those of the views above. With a cascaded one above, this view has one too.
+        let mut through = self.written_through.clone();
+        let checked = through.cascaded || v.check_option.is_some();
+        through.cascaded |= v.check_option.as_deref() == Some("cascaded");
+        // The view's WHERE, its columns the target's.
+        let vwhere = q.where_clause.as_deref().cloned().map(|mut w| {
+            let name = |s: &str| ast::mk(NodeEnum::String(pb::String { sval: s.to_string() }));
+            keep(map_colrefs(&mut w, &|fields| match fields.len() {
+                1 if matches!(fields[0].node, Some(NodeEnum::String(_))) => fields.insert(0, name(&refname)),
+                2 if matches!(&fields[0].node, Some(NodeEnum::String(s)) if s.sval == iv_ref) => fields[0] = name(&refname),
+                _ => {}
+            }));
+            w
+        });
         let and = |a: Option<Box<Node>>, b: Option<Node>| -> Option<Box<Node>> {
             match (a, b) {
                 (Some(a), Some(b)) => Some(Box::new(ast::mk(NodeEnum::BoolExpr(Box::new(
@@ -1112,18 +1162,27 @@ impl Binder<'_, '_> {
             .collect();
         // References qualified by the view's name now qualified by the relation's; OLD and
         // NEW in RETURNING keep theirs.
+        // (By the view's schema too, when it has no alias. A column the view computes isn't one of the
+        // relation's, which may have another of that name.)
+        let schema = self.cat.schema_name(v.schema).to_string();
+        let unaliased = tg.rv.alias.is_none();
+        let same_cols = v.columns.len() == iv_live.len()
+            && renames.len() == v.columns.len()
+            && renames.iter().zip(&iv_live).all(|((c, u), ic)| c == u && u == ic);
+        let computed = std::cell::Cell::new(false);
+        let conflicts = matches!(inner(n), Some(NodeEnum::InsertStmt(s)) if s.on_conflict_clause.is_some());
         let rename = |n: &mut Node| {
-            map_colrefs(n, &|fields| {
+            keep(map_colrefs(n, &|fields| {
+                if fields.len() == 3 && unaliased && ast::sval(&fields[0]) == Some(schema.as_str()) && ast::sval(&fields[1]) == Some(refname.as_str()) {
+                    fields.remove(0);
+                }
                 let k = fields.len().wrapping_sub(1);
                 let ours = match fields.len() {
                     1 => true,
                     2 => match fields[0].node.as_mut() {
-                        Some(NodeEnum::String(s)) if s.sval == refname => {
-                            s.sval = iv_ref.clone();
-                            true
-                        }
+                        Some(NodeEnum::String(s)) if s.sval == refname => true,
                         Some(NodeEnum::String(s)) => {
-                            s.sval.eq_ignore_ascii_case("old") || s.sval.eq_ignore_ascii_case("new")
+                            s.sval.eq_ignore_ascii_case("old") || s.sval.eq_ignore_ascii_case("new") || conflicts && s.sval == "excluded"
                         }
                         _ => false,
                     },
@@ -1134,26 +1193,87 @@ impl Binder<'_, '_> {
                     && let Some((_, u)) = renames.iter().find(|(c, _)| *c == s.sval)
                 {
                     s.sval = u.clone();
+                } else if ours && !same_cols {
+                    let name = ast::sval(&fields[k]);
+                    let whole = k == 0 && name == Some(refname.as_str());
+                    if whole || name.is_some_and(|s| v.columns.iter().any(|c| c.0 == s)) {
+                        computed.set(true);
+                    }
                 }
-            })
+            }))
         };
-        // RETURNING only when the view's columns are those under it, in order (a `*` there
-        // expands to the relation's).
-        let same_cols = v.columns.len() == iv_live.len()
-            && renames.len() == v.columns.len()
-            && renames.iter().zip(&iv_live).all(|((c, u), ic)| c == u && u == ic);
-        if !tg.returning.is_empty() && !same_cols {
-            return Ok(None);
-        }
-        let rename_returning = |list: &mut Vec<Node>| {
-            for t in list {
-                if let Some(NodeEnum::ResTarget(rt)) = t.node.as_mut()
-                    && let Some(val) = rt.val.as_deref_mut()
+        // RETURNING's columns keep the view's names, and a `*` is its columns.
+        let rename_returning = |list: &mut Vec<Node>, others: bool| {
+            let mut out = Vec::with_capacity(list.len());
+            for mut t in list.drain(..) {
+                let Some(NodeEnum::ResTarget(rt)) = t.node.as_mut() else { continue };
+                let fields = match rt.val.as_deref().and_then(inner) {
+                    Some(NodeEnum::ColumnRef(c)) => c.fields.clone(),
+                    _ => Vec::new(),
+                };
+                let star = matches!(fields.last().and_then(inner), Some(NodeEnum::AStar(_)));
+                let of = fields.len().checked_sub(2).and_then(|k| ast::sval(&fields[k]));
+                if star && !same_cols && (of.is_none() || of.is_some_and(|q| q == refname || q == "old" || q == "new")) {
+                    if of.is_none() && others || renames.len() < v.columns.len() {
+                        computed.set(true);
+                    }
+                    let q = ast::mk(NodeEnum::String(pb::String { sval: of.unwrap_or(&refname).to_string() }));
+                    out.extend(renames.iter().map(|(c, u)| {
+                        let col = ast::mk(NodeEnum::String(pb::String { sval: u.clone() }));
+                        ast::mk(NodeEnum::ResTarget(Box::new(pb::ResTarget {
+                            name: c.clone(),
+                            val: Some(Box::new(ast::mk(NodeEnum::ColumnRef(pb::ColumnRef { fields: vec![q.clone(), col], location: -1 })))),
+                            location: -1,
+                            ..Default::default()
+                        })))
+                    }));
+                    continue;
+                }
+                if rt.name.is_empty()
+                    && let Some(c) = fields.last().and_then(ast::sval)
                 {
+                    rt.name = c.to_string();
+                }
+                if let Some(val) = rt.val.as_deref_mut() {
                     rename(val);
                 }
+                out.push(t);
             }
+            *list = out;
         };
+        // What a view's column takes by default (build_column_default at the view).
+        let default = |name: &str| -> Result<Option<Node>> {
+            let k = v.columns.iter().position(|c| c.0 == name);
+            k.and_then(|k| v.defaults.get(k)?.as_deref()).map(ast::parse_expr).transpose()
+        };
+        let is_default = |n: &Node| matches!(inner(n), Some(NodeEnum::SetToDefault(_)));
+        // A SET list: its columns those under the view's, their values too. Whether each has one.
+        let assigned = |list: &mut Vec<Node>| -> Result<bool> {
+            for t in list {
+                let Some(NodeEnum::ResTarget(rt)) = t.node.as_mut() else { continue };
+                let Some(u) = under(&rt.name) else { return Ok(false) };
+                if rt.val.as_deref().is_some_and(is_default) && rt.indirection.is_empty() {
+                    let null = || ast::mk(NodeEnum::AConst(pb::AConst { isnull: true, location: -1, val: None }));
+                    rt.val = Some(Box::new(default(&rt.name)?.unwrap_or_else(null)));
+                } else if let Some(val) = rt.val.as_deref_mut() {
+                    rename(val);
+                }
+                rt.name = u;
+            }
+            Ok(true)
+        };
+        for (_, cond) in &mut through.checks {
+            rename(cond);
+        }
+        if checked && let Some(w) = q.where_clause.as_deref() {
+            let mut own = w.clone();
+            keep(map_colrefs(&mut own, &|fields| {
+                if fields.len() == 2 && ast::sval(&fields[0]) == Some(iv_ref.as_str()) {
+                    fields.remove(0);
+                }
+            }));
+            through.checks.push((v.name.clone(), own));
+        }
         let mut node = n.clone();
         match node.node.as_mut() {
             Some(NodeEnum::InsertStmt(s)) => {
@@ -1161,7 +1281,8 @@ impl Binder<'_, '_> {
                     let width = match s.select_stmt.as_deref().and_then(inner) {
                         Some(NodeEnum::SelectStmt(sel)) => match sel.values_lists.first().and_then(inner) {
                             Some(NodeEnum::List(l)) => l.items.len(),
-                            _ => sel.target_list.len(),
+                            _ if has_star(sel) => self.select_width(sel, s.with_clause.as_ref())?,
+                            _ => first_arm(sel).target_list.len(),
                         },
                         _ => 0,
                     };
@@ -1175,6 +1296,45 @@ impl Binder<'_, '_> {
                         })
                         .collect()
                 };
+                // (A row takes the view's defaults, for DEFAULT and for the columns not given.)
+                let mut names = names;
+                let mut missing = Vec::new();
+                for (c, _) in &v.columns {
+                    if !names.contains(c)
+                        && let Some(d) = default(c)?
+                    {
+                        missing.push((c.clone(), d));
+                    }
+                }
+                match s.select_stmt.as_deref_mut().and_then(|n| n.node.as_mut()) {
+                    Some(NodeEnum::SelectStmt(sel)) if !sel.values_lists.is_empty() => {
+                        for row in &mut sel.values_lists {
+                            let Some(NodeEnum::List(l)) = row.node.as_mut() else { continue };
+                            for (item, name) in l.items.iter_mut().zip(&names) {
+                                if is_default(item)
+                                    && let Some(d) = default(name)?
+                                {
+                                    *item = d;
+                                }
+                            }
+                            l.items.extend(missing.iter().map(|m| m.1.clone()));
+                        }
+                    }
+                    None if !missing.is_empty() => {
+                        let row = pb::List { items: missing.iter().map(|m| m.1.clone()).collect() };
+                        s.select_stmt = Some(Box::new(ast::mk(NodeEnum::SelectStmt(Box::new(pb::SelectStmt {
+                            values_lists: vec![ast::mk(NodeEnum::List(row))],
+                            ..Default::default()
+                        })))));
+                    }
+                    // (Computed for each of its rows, after them all.)
+                    Some(NodeEnum::SelectStmt(sel)) if !missing.is_empty() => {
+                        let sel = std::mem::take(&mut **sel);
+                        *sel_of(s) = with_columns(sel, missing.iter().map(|m| m.1.clone()).collect());
+                    }
+                    _ => {}
+                }
+                names.extend(missing.into_iter().map(|m| m.0));
                 let mut cols = Vec::new();
                 for name in &names {
                     let Some(u) = under(name) else {
@@ -1187,29 +1347,38 @@ impl Binder<'_, '_> {
                     }))));
                 }
                 s.cols = cols;
+                if let Some(c) = s.on_conflict_clause.as_deref_mut() {
+                    if let Some(i) = c.infer.as_deref_mut() {
+                        for e in &mut i.index_elems {
+                            let Some(NodeEnum::IndexElem(e)) = e.node.as_mut() else { continue };
+                            if !e.name.is_empty() {
+                                let Some(u) = under(&e.name) else { return Ok(None) };
+                                e.name = u;
+                            }
+                            e.expr.as_deref_mut().into_iter().for_each(&rename);
+                        }
+                        i.where_clause.as_deref_mut().into_iter().for_each(&rename);
+                    }
+                    if !assigned(&mut c.target_list)? {
+                        return Ok(None);
+                    }
+                    c.where_clause.as_deref_mut().into_iter().for_each(&rename);
+                }
                 if let Some(r) = s.returning_clause.as_mut() {
-                    rename_returning(&mut r.exprs);
+                    rename_returning(&mut r.exprs, false);
                 }
                 s.relation = Some(target);
             }
             Some(NodeEnum::UpdateStmt(s)) => {
-                for t in &mut s.target_list {
-                    if let Some(NodeEnum::ResTarget(rt)) = t.node.as_mut() {
-                        let Some(u) = under(&rt.name) else {
-                            return Ok(None);
-                        };
-                        rt.name = u;
-                        if let Some(val) = rt.val.as_deref_mut() {
-                            rename(val);
-                        }
-                    }
+                if !assigned(&mut s.target_list)? {
+                    return Ok(None);
                 }
                 if let Some(w) = s.where_clause.as_deref_mut() {
                     rename(w);
                 }
                 s.where_clause = and(s.where_clause.take(), vwhere);
                 if let Some(r) = s.returning_clause.as_mut() {
-                    rename_returning(&mut r.exprs);
+                    rename_returning(&mut r.exprs, !s.from_clause.is_empty());
                 }
                 s.relation = Some(target);
             }
@@ -1219,13 +1388,37 @@ impl Binder<'_, '_> {
                 }
                 s.where_clause = and(s.where_clause.take(), vwhere);
                 if let Some(r) = s.returning_clause.as_mut() {
-                    rename_returning(&mut r.exprs);
+                    rename_returning(&mut r.exprs, !s.using_clause.is_empty());
                 }
                 s.relation = Some(target);
             }
             _ => return Ok(None),
         }
-        Ok(Some(node))
+        if let Some(e) = failed.take() {
+            return Err(e);
+        }
+        if computed.get() {
+            return Err(crate::error::unsupported(format!(
+                "a computed column or the whole row of view \"{}\" in a write to a relation with rules",
+                v.name
+            )));
+        }
+        Ok(Some((node, through)))
+    }
+
+    /// How many columns a query has.
+    fn select_width(&self, sel: &pb::SelectStmt, with: Option<&pb::WithClause>) -> Result<usize> {
+        let mut sel = sel.clone();
+        if let Some(w) = with {
+            match &mut sel.with_clause {
+                Some(own) => own.ctes.splice(0..0, w.ctes.iter().cloned()).for_each(drop),
+                none => *none = Some(w.clone()),
+            }
+        }
+        let mut b = Binder::new(self.ctx, self.params.clone());
+        b.cat = self.cat.clone();
+        b.unplanned = true;
+        Ok(b.bind_statement(&ast::mk(NodeEnum::SelectStmt(Box::new(sel))))?.cols.len())
     }
 
     fn view_has_instead_trigger(&self, oid: u32, event: char) -> bool {
@@ -1291,6 +1484,8 @@ impl Binder<'_, '_> {
     ) -> Result<Vec<Piece>> {
         let saved_src = self.rule_src.replace(source);
         let saved_reach = self.leave_statement();
+        // (Another statement: no check option is its.)
+        let saved_through = std::mem::take(&mut self.written_through);
         let saved_as = self.check_as.replace(owner);
         let mut lvl = Level::new();
         lvl.barrier = true;
@@ -1309,6 +1504,7 @@ impl Binder<'_, '_> {
         })();
         self.levels.pop();
         self.check_as = saved_as;
+        self.written_through = saved_through;
         self.back_in_statement(saved_reach);
         self.rule_src = saved_src;
         r.map_err(strip_position)
@@ -2063,6 +2259,72 @@ impl Binder<'_, '_> {
     }
 }
 
+/// See `Binder::written_through`.
+#[derive(Clone, Default)]
+pub(crate) struct WrittenThrough {
+    /// Each view's name and WHERE, the outermost first, over the columns of the relation written now.
+    checks: Vec<(String, Node)>,
+    /// One of them has WITH CASCADED CHECK OPTION: the views under it are checked too.
+    pub cascaded: bool,
+}
+
+impl WrittenThrough {
+    pub fn checks(&self) -> Vec<(String, Node)> {
+        self.checks.clone()
+    }
+}
+
+/// The leftmost query of a set operation, whose columns are the whole's.
+pub(super) fn first_arm(mut s: &pb::SelectStmt) -> &pb::SelectStmt {
+    while let Some(l) = s.larg.as_deref() {
+        s = l;
+    }
+    s
+}
+
+/// Whether a query's select list has a `*` (or it is a TABLE or VALUES one, below a set operation).
+pub(super) fn has_star(s: &pb::SelectStmt) -> bool {
+    let s = first_arm(s);
+    !s.values_lists.is_empty()
+        || s.target_list.iter().any(|t| {
+            let Some(NodeEnum::ResTarget(rt)) = inner(t) else { return false };
+            let fields = match rt.val.as_deref().and_then(inner) {
+                Some(NodeEnum::ColumnRef(c)) => &c.fields,
+                Some(NodeEnum::AIndirection(i)) => &i.indirection,
+                _ => return false,
+            };
+            matches!(fields.last().and_then(inner), Some(NodeEnum::AStar(_)))
+        })
+}
+
+/// An INSERT's query.
+fn sel_of(s: &mut pb::InsertStmt) -> &mut pb::SelectStmt {
+    match s.select_stmt.as_deref_mut().and_then(|n| n.node.as_mut()) {
+        Some(NodeEnum::SelectStmt(sel)) => sel,
+        _ => unreachable!("an INSERT .. SELECT"),
+    }
+}
+
+/// `s` with `more` columns, computed for each of its rows.
+fn with_columns(mut s: pb::SelectStmt, more: Vec<Node>) -> pb::SelectStmt {
+    let item = |val: Node| ast::mk(NodeEnum::ResTarget(Box::new(pb::ResTarget { val: Some(Box::new(val)), location: -1, ..Default::default() })));
+    // (In its own select list, where a literal keeps no type of its own, unless rows are told apart by it.)
+    if s.larg.is_none() && s.distinct_clause.is_empty() && s.group_clause.is_empty() && s.having_clause.is_none() && s.values_lists.is_empty() {
+        s.target_list.extend(more.into_iter().map(item));
+        return s;
+    }
+    let star = ast::mk(NodeEnum::ColumnRef(pb::ColumnRef { fields: vec![ast::mk(NodeEnum::AStar(pb::AStar {}))], location: -1 }));
+    pb::SelectStmt {
+        target_list: std::iter::once(star).chain(more).map(item).collect(),
+        from_clause: vec![ast::mk(NodeEnum::RangeSubselect(Box::new(pb::RangeSubselect {
+            subquery: Some(Box::new(ast::mk(NodeEnum::SelectStmt(Box::new(s))))),
+            alias: Some(pb::Alias { aliasname: "*SELECT*".into(), colnames: Vec::new() }),
+            ..Default::default()
+        })))],
+        ..Default::default()
+    }
+}
+
 impl Binder<'_, '_> {
     /// Bind a stored rule's condition and actions (for what they refer to).
     pub(crate) fn rule_refs(&mut self, r: &Rule) -> Result<()> {
@@ -2083,38 +2345,8 @@ impl Binder<'_, '_> {
 }
 
 /// Apply `f` to the fields of every column reference in `n`.
-fn map_colrefs(n: &mut Node, f: &dyn Fn(&mut Vec<Node>)) {
-    let mut tree = pg_query::ParseResult::new(
-        pb::ParseResult {
-            version: 0,
-            stmts: vec![pb::RawStmt {
-                stmt: Some(Box::new(ast::mk(NodeEnum::SelectStmt(Box::new(pb::SelectStmt {
-                    where_clause: Some(Box::new(n.clone())),
-                    ..Default::default()
-                }))))),
-                ..Default::default()
-            }],
-        },
-        String::new(),
-    );
-    // SAFETY: the pointers come from `tree`, which outlives the loop.
-    unsafe {
-        for (node, _, _) in tree.protobuf.nodes_mut() {
-            if let pg_query::NodeMut::ColumnRef(c) = node {
-                f(&mut (*c).fields);
-            }
-        }
-    }
-    if let Some(NodeEnum::SelectStmt(s)) = tree
-        .protobuf
-        .stmts
-        .pop()
-        .and_then(|s| s.stmt)
-        .and_then(|s| s.node)
-        && let Some(w) = s.where_clause
-    {
-        *n = *w;
-    }
+fn map_colrefs(n: &mut Node, f: &dyn Fn(&mut Vec<Node>)) -> Result<()> {
+    ast::each_column_ref(n, &mut |c| f(&mut c.fields))
 }
 
 /// A statement's WITH clause.

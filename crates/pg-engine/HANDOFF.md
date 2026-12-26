@@ -42228,6 +42228,20 @@ Golden a365_policy_params (four kinds of policy, 19 statements each). Golden a36
 Left, plans only: a clause equal to a policy's qual shows once here, twice in 18.6; under a policy with a volatile function EXISTS stays a SubPlan. The engine builds a GIN index's structure in
 the first statement that reads it, and the index's function runs there (cand/a369-0g2).
 
+## Rules any number of views down (agent 365, cand/a365-39, 2026-12-26)
+
+- **A write two views above a relation with rules skipped them**: a DO INSTEAD NOTHING on DELETE let the row be deleted. `through_view` (rewriteTargetView for such a view, in the parsed text) looked at
+  the relation right under the view only (`ruled_under`). MERGE is refused however far down. One view above, the rules were left out without a word when RETURNING named
+  columns the view has in another order.
+- The rewritten statement keeps what the views say: the check options of all of them (`Binder::written_through`; they were lost), their defaults for a new row and for SET .. = DEFAULT, their names in
+  RETURNING, ON CONFLICT and `excluded`. It reads the relation by the view's name and shows it as the view's query does (`ast::implicit_alias` with `shown`). ON CONFLICT is refused
+  by the rules of the relation in the end, not by those of a view it goes through.
+- Renaming in the parsed tree goes to every column reference (`ast::each_column_ref`, which counts what it sees against the tree): the library's walk leaves out a sub-link's left side, `CASE x WHEN`,
+  ARRAY, subscripts, IS TRUE, COLLATE, FILTER. A renamed column in CREATE STATISTICS' expressions kept its old name there.
+- **`INSERT INTO view SELECT * FROM t` was refused** ("more expressions than target columns"): a `*` counted as one column.
+Refused for now (0A000): a column the view computes, or its whole row, in such a write. Open: a RETURNING rule asked for a column of the statement's USING / FROM (42703), a name in a
+sub-select isn't told from one of its own relations, a sub-select in a ruled statement's WHERE stays a SubPlan where 18.6 joins it. Golden a365_rules_below: 750 writes.
+
 ## Which row-security policies a write is under (agent 365, cand/a365-31, 2026-12-25)
 
 `tests/sql/a365_row_security.sql` is the table of get_row_security_policies: every policy has a bit of a column for USING and one for

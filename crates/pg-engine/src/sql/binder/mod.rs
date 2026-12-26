@@ -1073,6 +1073,8 @@ pub struct Binder<'b, 'a> {
     /// Binding an INSERT's rows for its relation's rules: the relation (a view too) is
     /// written as itself.
     pub(crate) rule_target: Option<u32>,
+    /// The check options of the views a statement was rewritten through, down to a relation with rules.
+    pub(crate) written_through: rules::WrittenThrough,
     /// CREATE RULE's check of an action: views are written as themselves, and no rules
     /// apply.
     pub(crate) rule_validate: bool,
@@ -1214,6 +1216,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             rule_src: None,
             rule_events: Vec::new(),
             rule_target: None,
+            written_through: Default::default(),
             rule_validate: false,
             view_lock: false,
             pushed_lock: None,
