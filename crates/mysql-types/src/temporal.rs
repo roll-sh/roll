@@ -25,7 +25,7 @@ pub struct DateTime {
 pub struct Time(pub i64);
 
 pub fn is_leap(year: u32) -> bool {
-    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400))
 }
 
 pub fn days_in_month(year: u32, month: u32) -> u32 {
@@ -224,8 +224,9 @@ fn push_fraction(s: &mut String, micros: u32, fsp: u8) {
 }
 
 impl Time {
+    /// Hours past a million are a million: past the end all the same.
     pub fn new(neg: bool, hours: u32, minutes: u32, seconds: u32, micros: u32) -> Time {
-        let t = (hours as i64 * 3600 + minutes as i64 * 60 + seconds as i64) * MICROS + micros as i64;
+        let t = (hours.min(1_000_000) as i64 * 3600 + minutes as i64 * 60 + seconds as i64) * MICROS + micros as i64;
         Time(if neg { -t } else { t })
     }
 
@@ -291,10 +292,7 @@ fn space(b: u8) -> bool {
 /// Digits of a fraction as microseconds: (micros, digits read, whether it rounds up a microsecond).
 fn fraction(s: &[u8]) -> (u32, usize, bool) {
     let n = s.iter().take_while(|b| b.is_ascii_digit()).count();
-    let mut v = 0;
-    for i in 0..6 {
-        v = v * 10 + if i < n { (s[i] - b'0') as u32 } else { 0 };
-    }
+    let v = s[..n].iter().map(|d| (d - b'0') as u32).chain(std::iter::repeat(0)).take(6).fold(0, |v, d| v * 10 + d);
     (v, n, n > 6 && s[6] >= b'5')
 }
 
@@ -402,12 +400,11 @@ fn finish_datetime(s: &[u8], mut i: usize, p: [u32; 6], four: bool, has_time: bo
         i += 1 + n;
     }
     let mut offset = None;
-    if has_time && matches!(s.get(i), Some(b'+' | b'-')) {
-        if let Some(o) = parse_offset(&s[i..]) {
+    if has_time && matches!(s.get(i), Some(b'+' | b'-'))
+        && let Some(o) = parse_offset(&s[i..]) {
             offset = Some(o);
             i = s.len();
         }
-    }
     let year = if four { p[0] } else { two_digit_year(p[0]) };
     // 00-00-00 is the zero date, not the year 2000.
     let year = if !four && p[0] == 0 && p[1] == 0 && p[2] == 0 { 0 } else { year };
@@ -459,11 +456,10 @@ pub fn parse_time(text: &[u8]) -> Option<Parsed<Time>> {
         return None;
     }
     // Long enough to be a DATETIME, and it is one.
-    if !neg && s.len() - i >= 12 {
-        if let Some(p) = parse_datetime(&s[i..]).filter(|p| p.has_time) {
+    if !neg && s.len() - i >= 12
+        && let Some(p) = parse_datetime(&s[i..]).filter(|p| p.has_time) {
             return Some(Parsed { value: Time(p.value.time_part()), truncated: p.truncated, fsp: p.fsp, has_time: true, offset: p.offset, odd: p.odd });
         }
-    }
     let number = |i: &mut usize| {
         let n = s[*i..].iter().take_while(|b| b.is_ascii_digit()).count();
         let v = s[*i..*i + n].iter().fold(0u64, |v, b| (v * 10 + (b - b'0') as u64).min(u32::MAX as u64));
@@ -545,7 +541,7 @@ pub fn time_of_number(n: i64) -> Option<Time> {
     let a = n.unsigned_abs();
     if a > 9_999_999 {
         // A DATETIME as a number: its time.
-        return datetime_of_number(a).filter(|_| n > 0 && a >= 10_000_000_000).map(|d| Time(d.time_part()));
+        return datetime_of_number(a).filter(|d| n > 0 && a >= 10_000_000_000 && !d.has_zero_part()).map(|d| Time(d.time_part()));
     }
     let (h, m, s) = ((a / 10_000) as u32, (a / 100 % 100) as u32, (a % 100) as u32);
     (m < 60 && s < 60).then(|| Time::new(n < 0, h, m, s, 0))

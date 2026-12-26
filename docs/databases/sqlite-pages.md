@@ -27,6 +27,15 @@
 
 A session that only read costs one more PUT at its close. "Our own time" is one run of each, with two other measurements running beside it.
 
+**A scan of a sleeping database.** sqlite-worker's `how_long_a_wake_up_takes` (real SQLite in its process, a table of 60,000 rows whose pages lie between an index's, 11 MB, 30 ms a request, release build, the same machine):
+
+| | time | requests |
+| --- | --- | --- |
+| each run of pages asked for after the last came (before) | 1.2 to 2.8 s | 22 to 96 GET, mostly over 80 |
+| read ahead | 0.2 to 1.4 s, mostly under 0.7 s | 10 to 18 GET |
+
+Of that, waiting for object storage is about 0.2 s: in virtual time a like scan of 4,000 pages takes under seven round trips and 14 GETs. The rest is the machine's: without any latency the first scan of a process took 0.3 to 1 s there and the second 0.1 s. A scan is followed through the b-tree's inner pages, 16 pages ahead at first and up to 2,048 (8 MiB), in requests of up to 512 pages. On their way at once is at most a quarter of the node's page memory, and for one database a quarter of that (64 and 16 MiB by default). The first point read makes no more requests than before (3 to 6 GET).
+
 **What a small commit uploads.** The pages real SQLite changes in a table of 100,000 rows with an index, 400 commits of each kind, each uploaded alone:
 
 | commit | pages changed | whole pages | LZ4 pages | our frame | our upload |
