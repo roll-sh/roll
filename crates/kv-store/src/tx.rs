@@ -248,20 +248,22 @@ impl TxInner {
             }
             Verdict::Deadlock => {
                 self.end(Over::Deadlock);
-                self.settle().await;
+                self.settle().await?;
                 Err(Error::Deadlock)
             }
             Verdict::Gone => Err(self.db.gone_error()),
         }
     }
 
-    /// The transaction is over: wait until what it saw is stored. (If it never is, the database is
-    /// gone, as everybody will be told.)
-    async fn settle(&self) {
+    /// The transaction is over: wait until what it saw is stored. [`Error::Gone`]: it may never be,
+    /// and nothing that was found in it may be told.
+    async fn settle(&self) -> Result<()> {
         let saw = self.saw.load(Acquire);
-        if saw > self.db.visible() {
-            let _ = self.db.stored(saw).await;
-        }
+        if saw > self.db.visible() { self.db.stored(saw).await } else { Ok(()) }
+    }
+
+    pub fn spilled(&self) -> u64 {
+        self.state.lock().writes.disk_bytes()
     }
 
     /// Its own change of `key`.
@@ -341,22 +343,22 @@ impl TxInner {
     async fn write(&self, key: Bytes, value: Value) -> Result<()> {
         self.tally.written.fetch_add(1, Relaxed);
         let options = &self.db.store.options;
-        let (rows, n, disk) = {
+        let (rows, n) = {
             let mut st = self.state.lock();
             st.writes.put(key, value);
             if st.writes.bytes() <= options.tx_memory {
                 return Ok(());
             }
-            (st.writes.sorted(), st.writes.n, st.writes.disk_bytes())
+            (st.writes.sorted(), st.writes.n)
         };
         if options.spill_dir.is_none() {
             return Err(Error::TooLarge(options.tx_memory as u64));
         }
-        if disk > options.spill_bytes {
+        if self.db.spilled() > options.spill_bytes {
             return Err(Error::TooLarge(options.spill_bytes));
         }
         if self.db.store.cache.spilled.load(Relaxed) > options.spill_bytes_all {
-            return Err(Error::TooLarge(disk));
+            return Err(Error::NoRoom);
         }
         let keys = rows.iter().map(|r| r.0.clone()).collect();
         let run = writes::spill(self.db.store.clone(), rows).await?;
@@ -705,15 +707,25 @@ impl Tx {
     /// was committed and the transaction is rolled back.
     pub async fn commit(self) -> Result<Version> {
         let tx = self.0.clone();
+        match self.commit_it().await {
+            // That it failed, or that there was nothing to commit any more, is an answer too.
+            Err(e) if !matches!(e, Error::Gone(_)) => {
+                tx.end(Over::Finished);
+                tx.settle().await?;
+                Err(e)
+            }
+            r => r,
+        }
+    }
+
+    async fn commit_it(self) -> Result<Version> {
+        let tx = self.0.clone();
         let call = tx.call()?;
         let db = tx.db.clone();
         if !self.has_writes() {
-            let saw = tx.saw.load(Acquire);
             drop(call);
             tx.end(Over::Finished);
-            if saw > db.visible() {
-                db.stored(saw).await?;
-            }
+            tx.settle().await?;
             return Ok(db.visible());
         }
         db.ready().await?;
@@ -742,7 +754,8 @@ impl Tx {
                 Ok(lsn)
             })
             .await
-            .map_err(anyhow::Error::from)?;
+            // It broke off, nobody knows where.
+            .unwrap_or_else(|e| Err(db.fail(&format!("a large commit: {e}"))));
         };
         let commit = Commit { rows, drops: ranges, tables: Vec::new() };
         let body = commit.encode()?;
@@ -757,10 +770,11 @@ impl Tx {
 
     /// Undone, and its locks gone, at once, also if this isn't waited for. Returns when what the
     /// transaction saw is stored: a statement may have failed because of a row (a duplicate) that
-    /// isn't yet, and whoever is told so has to find it.
-    pub async fn rollback(self) {
+    /// isn't yet, and whoever is told so has to find it. [`Error::Gone`]: that row may be lost, so
+    /// this has to be the answer, not what the statement found.
+    pub async fn rollback(self) -> Result<()> {
         self.0.end(Over::Finished);
-        self.0.settle().await;
+        self.0.settle().await
     }
 }
 

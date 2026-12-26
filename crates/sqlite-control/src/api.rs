@@ -136,7 +136,8 @@ struct DumpQuery {
 async fn dump(State(s): Me, Path(id): Path<String>, Params(q): Params<DumpQuery>) -> Result<Response> {
     let d = s.control.catalog.live(&id)?;
     let format = q.format.unwrap_or_default();
-    let mut r = sqlite_server::dump(&s.engine.db(&d.id).await?, format).await.into_response();
+    let db = s.engine.db(&d.id).await?;
+    let mut r = sqlite_server::dump(&db, format).await.into_response();
     // A name is letters, digits, `-` and `_`.
     let name = format!("attachment; filename=\"{}.{}\"", d.name, if format == DumpFormat::Sql { "sql" } else { "db" });
     if r.status().is_success() && let Ok(v) = HeaderValue::from_str(&name) {
