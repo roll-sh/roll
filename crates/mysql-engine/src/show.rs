@@ -149,7 +149,11 @@ impl Session {
             Show::CountWarnings | Show::CountErrors => {
                 let errors = self.warnings.kept.iter().filter(|w| w.level == Level::Error).count() as u64;
                 let (name, n) = if matches!(s, Show::CountErrors) { ("@@session.error_count", errors) } else { ("@@session.warning_count", self.warnings.count) };
-                self.table(&[int_column(name)], vec![vec![Value::UInt(n)]], more, sink).await
+                // (Beside its row the answer says nothing of them.)
+                let count = std::mem::take(&mut self.warnings.count);
+                let answered = self.table(&[int_column(name)], vec![vec![Value::UInt(n)]], more, sink).await;
+                self.warnings.count = count;
+                answered
             }
             Show::Charsets(f) => {
                 let mut all: Vec<Charset> = Charset::all().collect();

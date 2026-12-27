@@ -94,12 +94,6 @@ impl Engine {
         self.db.meter(f)
     }
 
-    /// So many bytes more came from the database's clients, and went to them.
-    pub fn traffic(&self, received: u64, sent: u64) {
-        self.status.received.fetch_add(received, std::sync::atomic::Ordering::Relaxed);
-        self.status.sent.fetch_add(sent, std::sync::atomic::Ordering::Relaxed);
-    }
-
     /// What an earlier life of the engine left behind goes, beside the first session's work.
     fn sweep_soon(self: &Arc<Self>) {
         if self.sweeps.swap(true, std::sync::atomic::Ordering::AcqRel) {

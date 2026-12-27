@@ -1,7 +1,7 @@
 //! `/v1/mysql` (docs/mysql/http-api.md), beside what [`tenant_control::api::routes`] serves.
 
 use crate::sql::{Answer, Params as SqlParams, Query, QueryBody, Rows, Statement, Value as Sql};
-use crate::users::{Access, MAX_USERS, NewUser, User, Users, no_such};
+use crate::users::{Access, Login, MAX_USERS, NewUser, User, Users, no_such};
 use crate::{Address, Mysql, SCHEMA, USER};
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::StatusCode;
@@ -61,6 +61,24 @@ async fn info(State(s): Me) -> Json<Value> {
     }))
 }
 
+/// Where a node hears from another that a user's connections are to end.
+const END_USER: &str = "/internal/mysql/end-user";
+
+pub(crate) fn end_user(login: &Login) -> axum::extract::Request {
+    let body = serde_json::to_vec(login).expect("a login is JSON");
+    axum::http::Request::post(END_USER).header("content-type", "application/json").body(body.into()).expect("a path of ours")
+}
+
+/// The internal API's part, for requests signed by a node of the cluster.
+pub fn internal_router(s: Arc<Mysql>) -> Router {
+    let end = async |State(s): Me, axum::Json(login): axum::Json<Login>| s.engine.end_user(&login).await;
+    let r = Router::new().route(END_USER, post(end)).with_state(s.clone());
+    match s.control.cluster() {
+        Some(c) => r.layer(axum::middleware::from_fn_with_state(c.clone(), roll_cluster::require_signed)),
+        None => r,
+    }
+}
+
 /// `201` with the database, and its first user.
 fn made(s: &Mysql, d: &Database) -> Result<Response> {
     let user = s.users.create(&d.id, USER, Access::Full)?;
@@ -99,7 +117,7 @@ async fn create_user(State(s): Me, Path(id): Path<String>, Body(b): Body<UserBod
     Users::check_name(&b.name)?;
     // A role, or in a branch a user that its parent made in SQL, is an account of the database's alone.
     if !s.users.knows(&id, &b.name)? {
-        let asked = Statement { sql: "SELECT COUNT(*) FROM information_schema.USER_ATTRIBUTES WHERE USER = ? AND HOST = '%'".into(), params: SqlParams::Positions(vec![Sql::Text(b.name.clone())]) };
+        let asked = Statement { sql: "SELECT COUNT(*) FROM information_schema.USER_ATTRIBUTES WHERE USER = ?".into(), params: SqlParams::Positions(vec![Sql::Text(b.name.clone())]) };
         let there = accounts(&s, &id, asked).await?;
         if there.results.first().and_then(|r| r.rows.first()?.first()).is_some_and(|n| *n != Sql::Integer(0)) {
             return Err(Error::conflict("exists", format!("the database has a user or a role {} already, made in SQL: DROP USER or DROP ROLE frees the name", b.name)));
@@ -117,9 +135,10 @@ async fn new_password(State(s): Me, Path((id, user)): Path<(String, String)>, ex
     if roll_auth::Grant::on(&ext).is_some() && !reveals {
         return Err(Error::Forbidden(format!("a new password for {user} is a credential: it needs reveal allowed on the database as well as admin")));
     }
+    let login = s.users.login(&id, &user)?;
     let new = if s.users.is_of_sql(&id, &user)? {
         // (By the database: it knows when the password was set, and that it hasn't expired.)
-        let password = roll_auth::credentials::new_secret(roll_auth::credentials::MYSQL_PASSWORD_PREFIX);
+        let password = crate::users::new_password();
         if !of_account(&s, &id, &user, |who| format!("ALTER USER {who} IDENTIFIED BY '{password}'")).await? {
             return Err(no_such(&user));
         }
@@ -127,11 +146,12 @@ async fn new_password(State(s): Me, Path((id, user)): Path<(String, String)>, ex
     } else {
         s.users.rotate(&id, &user)?
     };
-    s.engine.end_user(&id, name_of(&user)).await;
+    s.engine.end_user(&login).await;
     Ok(Json(new))
 }
 
 async fn delete_user(State(s): Me, Path((id, user)): Path<(String, String)>) -> Result<Json<Value>> {
+    let login = s.users.login(&id, &user)?;
     if s.users.is_of_sql(&id, &user)? {
         of_account(&s, &id, &user, |who| format!("DROP USER {who}")).await?;
         s.users.forget_login(&id, &user)?;
@@ -139,7 +159,7 @@ async fn delete_user(State(s): Me, Path((id, user)): Path<(String, String)>) -> 
         s.users.delete(&id, &user)?;
         s.engine.users_changed(&id).await;
     }
-    s.engine.end_user(&id, name_of(&user)).await;
+    s.engine.end_user(&login).await;
     Ok(Json(json!({ "deleted": user })))
 }
 
@@ -160,11 +180,6 @@ async fn of_account(s: &Mysql, id: &str, user: &str, sql: impl FnOnce(String) ->
         }
         Err(e) => Err(e),
     }
-}
-
-/// What a user logs in as: one made in SQL is called `name@host` here.
-fn name_of(user: &str) -> &str {
-    user.rsplit_once('@').map_or(user, |(name, _)| name)
 }
 
 /// SQL makes users too, with passwords the caller chose, who stay when the caller's token is gone: that

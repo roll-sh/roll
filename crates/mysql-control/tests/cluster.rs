@@ -23,7 +23,8 @@ async fn join(shared: &Shared, store: &MemoryStore, name: &'static str) -> (Node
     handlers.register(mysql_control::cluster::PRODUCT, node.front.handler());
     let internal = mysql_control::api::router(node.mysql.clone())
         .layer(axum::middleware::from_fn_with_state(cluster.clone(), roll_cluster::accept_forwarded))
-        .merge(router(Signer::new(SECRET).unwrap(), handlers));
+        .merge(router(Signer::new(SECRET).unwrap(), handlers))
+        .merge(mysql_control::api::internal_router(node.mysql.clone()));
     tokio::spawn(async move { axum::serve(listener, internal).await });
     (node, cluster)
 }
@@ -63,6 +64,19 @@ async fn a_client_of_any_node_is_served_by_the_owner_and_follows_its_database() 
         all.push((id, on_b, on_a));
     }
     assert!(all.iter().any(|d| d.2) && all.iter().any(|d| !d.2), "one node has them all");
+
+    // One that leaked ends them too, found on the node that doesn't serve the database. (In a transaction: a
+    // session that falls asleep is asked for its password anyway.)
+    let (id, url) = a.create("leaked").await;
+    let mut thief = a.connect(&url).await.unwrap();
+    thief.query_drop("BEGIN").await.unwrap();
+    thief.query_drop("CREATE TEMPORARY TABLE mine (a INT)").await.unwrap();
+    let other = if a.engine.node.is_loaded(&id) { &b } else { &a };
+    let password = url.split(':').nth(2).unwrap().split('@').next().unwrap();
+    assert_eq!(other.mysql.revoke_leaked(password).unwrap().as_deref(), Some(id.as_str()));
+    let ended = async { while thief.query_drop("DO 1").await.is_ok() { tokio::time::sleep(Duration::from_millis(20)).await } };
+    tokio::time::timeout(Duration::from_secs(5), ended).await.expect("the thief's connection ends");
+    assert!(a.connect(&url).await.is_err());
 
     // A new password ends the connections of the old one, whichever node they came in through.
     let (id, url) = a.create("rotated").await;

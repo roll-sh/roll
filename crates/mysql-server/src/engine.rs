@@ -57,9 +57,6 @@ pub trait Database: Send + Sync + 'static {
     /// Resolves when storage says another node has taken the database over: nothing more can be
     /// committed here.
     fn lost(&self) -> impl Future<Output = ()> + Send;
-
-    /// So many bytes more came from its clients, and went to them.
-    fn traffic(&self, _received: u64, _sent: u64) {}
 }
 
 /// Who a session is for.
@@ -84,8 +81,8 @@ pub struct Start<'a> {
     pub schema: Option<&'a str>,
 }
 
-/// Ends the statement that runs now with error 1317, from any thread. Starting a statement clears
-/// one that came too late.
+/// Ends the statement that runs now with error 1317 or 1927, from any thread, and all that is still to
+/// come of it: the connection is over, or its client gone.
 pub type Interrupt = Arc<dyn Fn() + Send + Sync>;
 
 /// The session variables a connection obeys, and the state it reports.
@@ -128,6 +125,12 @@ pub trait Session: Send + Sized + 'static {
 
     /// `statement` is one [`Session::prepare`] made and `params` as many as it has.
     fn execute(&mut self, statement: u32, params: &[Value<'_>], out: &mut Results<'_>) -> impl Future<Output = Result<(), SqlError>> + Send;
+
+    /// What checks the user's password from now on, if the session has changed it since this was asked last.
+    fn new_password(&mut self) -> Option<[u8; 32]>;
+
+    /// So many bytes more came from the client, and went to it.
+    fn traffic(&mut self, received: u64, sent: u64);
 
     /// Forget a prepared statement.
     fn close(&mut self, statement: u32);

@@ -5,7 +5,7 @@ use axum::body::Body;
 use axum::extract::Request;
 use axum::http::StatusCode;
 use mysql_control::sql::{Answer, Query, Rows, Value as Sql, refused};
-use mysql_control::users::Access;
+use mysql_control::users::{Access, Login};
 use mysql_engine::Verifier;
 use mysql_control::{Address, Engine, Mysql, PRODUCT};
 use serde_json::{Value, json};
@@ -66,8 +66,8 @@ impl Engine for Told {
     fn users_changed<'a>(&'a self, _: &'a str) -> Fut<'a, ()> {
         Box::pin(async {})
     }
-    fn end_user<'a>(&'a self, id: &'a str, user: &'a str) -> Fut<'a, ()> {
-        Box::pin(async move { self.ended.lock().unwrap().push(format!("{user}.{id}")) })
+    fn end_user<'a>(&'a self, l: &'a Login) -> Fut<'a, ()> {
+        Box::pin(async move { self.ended.lock().unwrap().push(format!("{}.{}", l.user, l.db)) })
     }
     fn info(&self) -> Value {
         json!({ "mysql_version": "8.4.13", "limits": { "max_statement_ms": 30_000 } })
