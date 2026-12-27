@@ -241,7 +241,7 @@ impl Session {
         let mut at = 0;
         let mut tree = Kept::new(self.engine.room.clone());
         loop {
-            let parsed = parse_shared(&sql.slice(at..), &self.parser(), &mut tree);
+            let parsed = self.parsed(&mut tree, |mode, tree| parse_shared(&sql.slice(at..), mode, tree)).await?;
             let parsed = parsed.map_err(|e| from_parser_in(e, self.database())).inspect_err(|e| {
                 self.warnings = self.fresh_warnings();
                 self.note(e)
@@ -269,6 +269,20 @@ impl Session {
                 None => return Ok(()),
             }
         }
+    }
+
+    /// Parse, and if there is no room for the tree just now, once there is.
+    pub(crate) async fn parsed(&self, tree: &mut Kept, parse: impl Fn(&mysql_parser::Mode, &mut Kept) -> std::result::Result<mysql_parser::Parsed, mysql_parser::ParseError>) -> Result<std::result::Result<mysql_parser::Parsed, mysql_parser::ParseError>> {
+        let mode = self.parser();
+        let mut out = parse(&mode, tree);
+        for _ in 0..4 {
+            if !matches!(&out, Err(e) if e.code == 1041) || !tree.wait(&self.killer).await? {
+                break;
+            }
+            out = parse(&mode, tree);
+        }
+        tree.enough();
+        Ok(out)
     }
 
     /// `COM_STMT_PREPARE`.
@@ -348,7 +362,7 @@ impl Session {
         copy.set(if text.len() > LONG { text.len() } else { 0 })?;
         let text = Bytes::copy_from_slice(text.as_bytes());
         let mut tree = Kept::new(self.engine.room.clone());
-        let parsed = parse_shared(&text, &self.parser(), &mut tree).map_err(from_parser)?;
+        let parsed = self.parsed(&mut tree, |mode, tree| parse_shared(&text, mode, tree)).await?.map_err(from_parser)?;
         let params: Vec<(Value, Type)> = params.into_iter().map(|p| (p.value, p.ty)).collect();
         // It can't PREPARE or EXECUTE itself again: the parser takes neither as a statement's text here.
         owning(parsed.height, async { let parsed = parsed; self.run(&parsed.statement, text, &params, false, sink).await }).await

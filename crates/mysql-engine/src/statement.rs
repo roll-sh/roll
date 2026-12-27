@@ -736,7 +736,7 @@ impl Session {
     /// What PREPARE answers: how many parameters, and the columns.
     pub(crate) async fn describe(&mut self, text: &[u8]) -> Result<(u32, Vec<Column>)> {
         let mut tree = Kept::new(self.engine.room.clone());
-        let parsed = crate::kept::parse(text, &self.parser(), &mut tree).map_err(crate::error::from_parser)?;
+        let parsed = self.parsed(&mut tree, |mode, tree| crate::kept::parse(text, mode, tree)).await?.map_err(crate::error::from_parser)?;
         owning(parsed.height, self.described(parsed)).await
     }
 

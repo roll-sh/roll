@@ -2,6 +2,8 @@
 //! may hold together. What a statement can make as large as it likes (variables, prepared statements,
 //! names of locks, savepoints) has to find room before it is kept; the rest is counted afterwards.
 
+use crate::api::Killer;
+use crate::exec::place::All;
 use budget::{Full, Hold, Who};
 use bytes::Bytes;
 use mysql_types::{Error, Result, Type, Value};
@@ -26,11 +28,49 @@ pub struct Kept {
     /// `None`: nobody limits it.
     hold: Option<Hold>,
     bytes: usize,
+    /// How much it was to be when there was no room for it; and what was waited for then ([`Kept::wait`]).
+    refused: usize,
+    spare: Option<Hold>,
+    /// It is a part of what the running statement holds.
+    place: Option<(Killer, All)>,
 }
+
+/// So much is counted whether there is room or not: a name, a number, a short text. A session isn't refused them
+/// because others' statements have the memory for a moment.
+const LITTLE: usize = 4 << 10;
 
 impl Kept {
     pub fn new(room: Option<Arc<dyn Room>>) -> Kept {
-        Kept { hold: room.map(|r| r.hold()), bytes: 0 }
+        Kept { hold: room.map(|r| r.hold()), bytes: 0, refused: 0, spare: None, place: None }
+    }
+
+    /// Of the statement that the killer ends: a place that is kept for that is kept for this too.
+    pub(crate) fn of(engine: &crate::engine::Engine, killer: &Killer) -> Kept {
+        let mut k = Kept::new(engine.room.clone());
+        k.place = Some((killer.clone(), engine.held.clone()));
+        k
+    }
+
+    /// There was no room for it: wait until there is for more than it was to be, holding nothing. Whether there is.
+    pub(crate) async fn wait(&mut self, killer: &Killer) -> Result<bool> {
+        self.is(0);
+        self.spare = None;
+        let wanted = std::mem::take(&mut self.refused);
+        let Some(hold) = &self.hold else { return Ok(false) };
+        let most = hold.of_database().0;
+        if wanted == 0 || wanted >= most {
+            return Ok(false);
+        }
+        // Not nearly all, if it can be: sessions keep something, and nobody passes who waits.
+        let n = (wanted * 4).min((most / 2).max(wanted / 4 * 5)).min(most);
+        let until = tokio::time::Instant::now() + crate::exec::place::LONG;
+        self.spare = killer.wait("Waiting for memory", std::pin::pin!(hold.wait_more(n, until))).await?.ok();
+        Ok(self.spare.is_some())
+    }
+
+    /// What was waited for and isn't needed goes back.
+    pub(crate) fn enough(&mut self) {
+        self.spare = None;
     }
 
     pub fn bytes(&self) -> usize {
@@ -40,7 +80,24 @@ impl Kept {
     /// It is to be `bytes`. 1041 if there is no room for them, and nothing changed.
     pub fn set(&mut self, bytes: usize) -> Result<()> {
         if let (Some(h), true) = (&mut self.hold, bytes > self.bytes) {
-            h.grow(bytes - self.bytes).map_err(no_memory)?;
+            let mut n = bytes - self.bytes;
+            if let Some(spare) = &mut self.spare {
+                let part = spare.split(n);
+                n -= part.size();
+                h.join(part);
+            }
+            let grown = match &self.place {
+                Some((killer, all)) => killer.place().grow(h, n, Some(all)),
+                None => h.grow(n),
+            };
+            if let Err(full) = grown {
+                if bytes > LITTLE || self.place.is_some() {
+                    self.refused = bytes;
+                    self.is(self.bytes);
+                    return Err(no_memory(full));
+                }
+                h.must_grow(n);
+            }
         }
         self.is(bytes);
         Ok(())
@@ -53,8 +110,20 @@ impl Kept {
             match bytes.checked_sub(h.size()) {
                 Some(0) => {}
                 Some(more) => h.must_grow(more),
-                None => h.shrink_to(bytes),
+                None => match &self.place {
+                    Some((killer, all)) => killer.place().give(h, h.size() - bytes, Some(all)),
+                    None => h.shrink_to(bytes),
+                },
             }
+        }
+    }
+}
+
+/// The place has it back.
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if self.place.is_some() {
+            self.is(0);
         }
     }
 }
