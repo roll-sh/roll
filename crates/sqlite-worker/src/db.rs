@@ -216,6 +216,10 @@ impl Db {
                 None => {
                     let w = Arc::new(self.pool.take(&self.who).await?);
                     let mut s = self.state.lock();
+                    // (It may have been closed meanwhile. From here on `close` ends this one too.)
+                    if s.closed {
+                        return Err(Error::Closed);
+                    }
                     let newest = s.snapshots.values().next_back().expect("there is always one");
                     let _ = w.order(Order::Start { version: newest.version(), pages: newest.pages() }, None);
                     s.idle.clear();
@@ -228,7 +232,11 @@ impl Db {
                 s.next += 1;
                 s.next
             };
-            match worker.connect(id) {
+            let socket = worker.connect(id);
+            if self.state.lock().closed {
+                return Err(Error::Closed);
+            }
+            match socket {
                 Ok(socket) => return Ok(Link { id, requests: 0, socket: BufReader::with_capacity(16 << 10, socket), worker }),
                 Err(_) if again => again = false,
                 Err(e) => return Err(Error::Start(e)),
