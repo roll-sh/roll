@@ -10,7 +10,7 @@ use crate::plan::{Access, Aggregate, Compare, Expr, ExprKind, HashKey, Join, Key
 use crate::partitions::{Chosen, Function, Known, Wanted, few, follows};
 use mysql_parser::ast::{IndexHint, IndexHintKind};
 use mysql_types::compare::As;
-use mysql_types::{Kind, Value};
+use mysql_types::{Kind, Result, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, Range};
 use std::sync::{Arc, Mutex};
@@ -241,9 +241,11 @@ fn implied(conditions: &mut Vec<Expr>) {
 /// Takes the tables of plain derived tables into the block, in place of what they would have made.
 /// What it returns for a slot of such a table is to stand wherever the slot was read; `kept` are
 /// slots that must stay (a subquery reads them by number).
-pub fn merge(f: &mut From, kept: &BTreeSet<usize>) -> BTreeMap<usize, Expr> {
+///
+/// `copies` is asked for room before an expression is copied, for so many nodes.
+pub fn merge(f: &mut From, kept: &BTreeSet<usize>, copies: &impl Fn(usize) -> Result<()>) -> Result<BTreeMap<usize, Expr>> {
     let mut out = BTreeMap::new();
-    let Some(tree) = f.tree.take() else { return out };
+    let Some(tree) = f.tree.take() else { return Ok(out) };
     let mut optional = BTreeSet::new();
     outer_items(&tree, false, &mut optional);
     let mut trees: BTreeMap<usize, Tree> = BTreeMap::new();
@@ -286,6 +288,7 @@ pub fn merge(f: &mut From, kept: &BTreeSet<usize>) -> BTreeMap<usize, Expr> {
         let Some(t) = &plain.from.tree else { continue };
         trees.insert(i, placed(t, base, &moved));
         f.filter.extend(plain.from.filter.iter().map(&moved));
+        copies(plain.exprs.iter().chain(&plain.from.filter).map(Expr::nodes).sum())?;
         for (s, e) in columns.zip(&plain.exprs) {
             let mut e = moved(e);
             e.nullable |= optional.contains(&i);
@@ -294,12 +297,22 @@ pub fn merge(f: &mut From, kept: &BTreeSet<usize>) -> BTreeMap<usize, Expr> {
     }
     f.tree = Some(replace(tree, &mut trees));
     if !out.is_empty() {
+        copies(growth(f.conditions(), &out))?;
         f.filter.iter_mut().for_each(|e| put(e, &out));
         if let Some(t) = &mut f.tree {
             put_in_tree(t, &out);
         }
     }
-    out
+    Ok(out)
+}
+
+/// The nodes that [`put`] would copy into these.
+pub fn growth<'e>(of: impl IntoIterator<Item = &'e Expr>, with: &BTreeMap<usize, Expr>) -> usize {
+    if with.is_empty() {
+        return 0;
+    }
+    let sizes: BTreeMap<usize, usize> = with.iter().map(|(s, e)| (*s, e.nodes())).collect();
+    of.into_iter().flat_map(|e| e.slots()).filter_map(|s| sizes.get(&s)).filter(|n| **n > 1).sum()
 }
 
 impl From {

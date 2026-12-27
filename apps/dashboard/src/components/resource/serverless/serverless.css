@@ -59,6 +59,9 @@
   font-size: 12.5px;
   text-wrap: pretty;
 }
+/* Nothing can be written: from a day on, or now. */
+.sv-cost > p[data-full] { color: var(--fg); }
+.sv-cost > p[data-full="now"] { color: var(--danger); }
 
 /* What stands under the code says something. Only what went wrong is red. */
 .rd-code.sv-code p {
