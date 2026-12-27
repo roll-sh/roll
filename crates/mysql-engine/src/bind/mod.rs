@@ -247,6 +247,8 @@ struct Table {
     /// The same, when its columns are to be asked about one by one: the reader has SELECT on some of
     /// them at most.
     asks: Option<Name>,
+    /// By these names then, where a statement gave its columns others: the new row of an INSERT.
+    asks_by: Option<Arc<Columns>>,
     schema: Option<String>,
     alias: String,
     columns: Arc<Columns>,
@@ -430,7 +432,7 @@ impl<'a> Binder<'a> {
     fn may_read(&self, t: &Table, column: usize) -> Bound<()> {
         let Some(n) = &t.asks else { return Ok(()) };
         let r = self.settings.reader;
-        let c = &t.columns[column].name;
+        let c = &t.asks_by.as_ref().unwrap_or(&t.columns)[column].name;
         match self.naming {
             Naming::Any => r.rights.some_data_in(n, c)?,
             _ => r.rights.column(n, c, Privileges::SELECT)?,
