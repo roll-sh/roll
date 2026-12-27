@@ -4,7 +4,7 @@ use super::{By, MOST, Once, Part, Partition, Partitioning, Said, not_managed};
 use crate::api::Sink;
 use crate::bind::rules::Rules;
 use crate::catalog::store::Change;
-use crate::catalog::{Relation, Table, same_name};
+use crate::catalog::{IndexKind, Relation, Table, same_name};
 use crate::dml::Writer;
 use crate::error::from_store;
 use crate::exec::{Cx, Expressions};
@@ -513,6 +513,7 @@ impl Session {
         let mut expressions = Expressions::new(Arc::from([]));
         let all: Vec<usize> = (0..other.columns.len()).collect();
         let out = Span::prefix(super::prefix(old.id, old.clustered().id, id));
+        let numbers = self.engine.db.counter(old.id as u64 | crate::statement::HIDDEN).await.map_err(from_store)?;
         for (range, a, b) in [(out, &from, &to), (back.indexes[0].span.clone(), &back, &into)] {
             let goes_in = std::ptr::eq(b, &into);
             let w = Writer::new(b, &cx);
@@ -532,7 +533,12 @@ impl Session {
                             return Err(Error::new(1737, "Found a row that does not match the partition"));
                         }
                     }
-                    let key = b.key_again(&row, key)?;
+                    // A row without a key is known by its number, in all of its table: the other partitions may have it.
+                    let key = if goes_in && old.clustered().kind == IndexKind::Hidden {
+                        b.key(&row, Some(numbers.take(1, 1, 1, u64::MAX).ok_or_else(|| Error::new(1114, format!("The table '{}' is full", old.name)))?))?
+                    } else {
+                        b.key_again(&row, key)?
+                    };
                     if let Err(d) = w.insert(&row, key, LockMode::Shared).await? {
                         return Err(w.duplicate(&d, &row, cx.env));
                     }
