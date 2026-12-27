@@ -40,17 +40,42 @@ fn check(t: &Table, e: &ast::Expr) -> Result<()> {
     if !crate::walk::any(e, &mut |e| matches!(e.kind, E::Column(_))) {
         return Err(Error::new(1486, "Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed"));
     }
-    allowed(t, e, false)
+    allowed(t, e, None)
 }
 
-fn allowed(t: &Table, e: &ast::Expr, zoned: bool) -> Result<()> {
-    let ok = match &e.kind {
-        E::Literal(_) => true,
-        E::Column(c) => match t.column(&c.name.name) {
+/// The columns a function gives the same for whoever asks, and whenever, by their types. `None`: any.
+fn same_for_all(e: &ast::Expr) -> Option<&'static [&'static str]> {
+    use ast::IntervalUnit as U;
+    const DAYS: &[&str] = &["date", "datetime"];
+    const TIMES: &[&str] = &["time", "datetime"];
+    match &e.kind {
+        E::Func { name, .. } => match name.name.name.as_str() {
+            "datediff" | "day" | "dayofmonth" | "dayofweek" | "dayofyear" | "month" | "quarter" | "to_days" | "to_seconds" | "weekday" | "year" | "yearweek" => Some(DAYS),
+            "hour" | "microsecond" | "minute" | "second" | "time_to_sec" => Some(TIMES),
             // Which day a moment is on depends on who asks; its number of seconds doesn't.
-            Some(c) if c.ty.kind == "timestamp" && !zoned => {
-                return Err(Error::new(1486, "Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed"));
-            }
+            "unix_timestamp" => Some(&["timestamp"]),
+            _ => None,
+        },
+        E::Extract { unit, .. } => Some(match unit {
+            U::Year | U::Quarter | U::Month | U::Day | U::YearMonth => DAYS,
+            // Which week it is is a setting of the session's.
+            U::Week => &[],
+            U::DayHour | U::DayMinute | U::DaySecond | U::DayMicrosecond => &["datetime"],
+            _ => TIMES,
+        }),
+        _ => None,
+    }
+}
+
+fn allowed(t: &Table, e: &ast::Expr, asks: Option<&[&str]>) -> Result<()> {
+    let varies = || Err(Error::new(1486, "Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed"));
+    let ok = match &e.kind {
+        // (Of anything else a function of dates makes a date as the session does.)
+        k if asks.is_some() && !matches!(k, E::Column(_)) => return varies(),
+        E::Literal(_) => true,
+        E::Column(c) => match (t.column(&c.name.name), asks) {
+            (Some(c), Some(kinds)) if !kinds.contains(&&*c.ty.kind) => return varies(),
+            (Some(c), None) if c.ty.kind == "timestamp" => return varies(),
             _ => true,
         },
         E::Unary { op: UnaryOp::Neg, .. } | E::Extract { .. } => true,
@@ -61,8 +86,7 @@ fn allowed(t: &Table, e: &ast::Expr, zoned: bool) -> Result<()> {
     if !ok {
         return Err(Error::new(1564, "This partition function is not allowed"));
     }
-    let zoned = matches!(&e.kind, E::Func { name, .. } if name.name.name == "unix_timestamp");
-    crate::walk::children(e).into_iter().try_for_each(|e| allowed(t, e, zoned))
+    crate::walk::children(e).into_iter().try_for_each(|c| allowed(t, c, same_for_all(e)))
 }
 
 fn by(t: &Table, p: &PartitionBy) -> Result<By> {
@@ -391,6 +415,7 @@ impl Session {
         let engine = self.engine.clone();
         let mut change = engine.catalog.change()?;
         if !moved.is_empty() {
+            self.engine.has_room(&old.name)?;
             self.place_again(&change, old, &new, &rules, &moved).await?;
         }
         for id in gone.into_iter().chain(moved) {
@@ -435,6 +460,7 @@ impl Session {
 
     /// `EXCHANGE PARTITION p WITH TABLE t`: the rows of each become the other's.
     async fn exchange(&mut self, old: &Table, p: &Partitioning, partition: &str, with: &ast::ObjectName, validate: bool) -> Result<()> {
+        self.engine.has_room(&old.name)?;
         let name = self.full_name(with)?;
         let other = match self.temporary.get(&name).is_some() {
             true => return Err(Error::new(1733, format!("Table to exchange with partition is temporary: '{}'", name.name))),
