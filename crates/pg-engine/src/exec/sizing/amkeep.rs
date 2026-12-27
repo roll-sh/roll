@@ -18,7 +18,7 @@
 //! nobody else's), for itself.
 
 use super::*;
-use crate::catalog::ginsim::{GinIndex, tid_code};
+use crate::catalog::ginsim::tid_code;
 use crate::exec::derive;
 use crate::txn::watch::{State, slot};
 use std::hash::BuildHasher;
@@ -42,8 +42,7 @@ struct For {
 
 struct GinKept {
     this: For,
-    /// (None: an index the model doesn't cover.)
-    model: Option<GinIndex>,
+    model: GinMade,
     /// It was made of the rows as of then.
     ts: u64,
     /// The rows it was made of, and those written since that aren't in it.
@@ -59,11 +58,26 @@ pub(super) fn fastupdate(bix: &BoundIndex) -> bool {
 /// with it, if the tuple there is still that row's and its writer's. (A version that went in frozen names
 /// nobody.) A row without (one an engine before 2026-12-24 altered) is found by its writer.
 pub(super) fn written_at(heap: &Heap, k: &[u8], val: &[u8], v: &Vis) -> Option<Tid> {
-    let xmin = crate::exec::scan::row_xmin(val).ok()?;
-    let its = |x: u64| x == xmin || x < crate::txn::xids::FIRST_NORMAL_XID;
-    match crate::exec::scan::stored_tid(val) {
-        Some(tid) => (heap.tuple(tid).is_some_and(|t| its(t.xmin)) && heap.key_at(tid) == Some(k)).then_some(tid),
-        None => heap.locate_seen(k, v, &its),
+    Writer::of(val)?.at(heap, k, v)
+}
+
+/// What `written_at` takes of a stored row: its writer, and the TID stored with it.
+#[derive(Clone, Copy)]
+pub(super) struct Writer(u64, Option<Tid>);
+
+impl Writer {
+    pub(super) fn of(val: &[u8]) -> Option<Writer> {
+        Some(Writer(crate::exec::scan::row_xmin(val).ok()?, crate::exec::scan::stored_tid(val)))
+    }
+
+    /// `written_at` of the row of key `k`.
+    pub(super) fn at(self, heap: &Heap, k: &[u8], v: &Vis) -> Option<Tid> {
+        let Writer(xmin, tid) = self;
+        let its = |x: u64| x == xmin || x < crate::txn::xids::FIRST_NORMAL_XID;
+        match tid {
+            Some(tid) => (heap.tuple(tid).is_some_and(|t| its(t.xmin)) && heap.key_at(tid) == Some(k)).then_some(tid),
+            None => heap.locate_seen(k, v, &its),
+        }
     }
 }
 
@@ -78,7 +92,7 @@ fn entries_of(t: &Table, bix: &BoundIndex, rows: Vec<(&Vec<u8>, &bytes::Bytes)>,
         .iter()
         .map(|(k, val)| Some(((*k).clone(), crate::exec::search::spliced(&ctx.sess.db, k, (*val).clone())?)))
         .collect::<Option<Vec<_>>>()?;
-    let made = derive::values_of(t, bix, &read, ctx, |vals| gist_entry_key(bix, vals.first()).ok()?.map(|k| sum(&k))).ok()??;
+    let made = derive::values_of(t, bix, &read, ctx, |_, vals| gist_entry_key(bix, vals.first()).ok()?.map(|k| sum(&k))).ok()??;
     Some(rows.into_iter().zip(made).map(|((k, v), m)| ((k.clone(), v.clone()), m)).collect())
 }
 
@@ -165,7 +179,6 @@ pub(super) fn gin_sizes(t: &Arc<Table>, bix: &BoundIndex, indexes: &[BoundIndex]
         history: db.relfiles.of(t.oid).read().gin_built.get(&index).map_or(0, |h| h.len() as u64),
         form: derive::form(t, &bix.index, ctx),
     };
-    let sizes = |g: &GinIndex| (g.nblocks(), g.stats());
     if let Some(st) = db.watch.state(t.oid, slot(index, true)) {
         let mut g = crate::exec::search::held(&st, ctx)?;
         if let Some(k) = g.downcast_mut::<GinKept>()
@@ -173,7 +186,7 @@ pub(super) fn gin_sizes(t: &Arc<Table>, bix: &BoundIndex, indexes: &[BoundIndex]
             && let Some(w) = db.watch.pending_to(t.oid, slot(index, true), &st, k.ts, u64::MAX)
         {
             match k.follow(t, bix, w, ctx) {
-                Ok(true) => return Ok(Some(k.model.as_ref().map(sizes))),
+                Ok(true) => return Ok(Some(k.sizes())),
                 Ok(false) => {}
                 Err(e) => {
                     // (The writes it took off the log aren't all in it.)
@@ -188,14 +201,17 @@ pub(super) fn gin_sizes(t: &Arc<Table>, bix: &BoundIndex, indexes: &[BoundIndex]
     let mut g = crate::exec::search::held(&st, ctx)?;
     let pin = registered(t, index, &st, ctx)?;
     let start = index_prefix(t.oid, 0);
-    let made = db.store.scan(&start, &prefix_end(&start), pin.ts).collect::<Result<Vec<_>>>().and_then(|raw| Ok((raw.len(), gin_model_of(t, bix, raw, ctx)?)));
+    let mut rows = 0;
+    let raw = db.store.scan(&start, &prefix_end(&start), pin.ts).inspect(|_| rows += 1);
+    let made = gin_model_of(t, bix, raw, ctx);
     match made {
-        Ok((rows, mut model)) => {
-            if let Some(m) = &mut model {
+        Ok(mut model) => {
+            if let GinMade::Model(m) = &mut model {
                 m.forget_entries();
             }
-            let n = model.as_ref().map(sizes);
-            *g = Box::new(GinKept { this, model, ts: pin.ts, rows, missing: 0 });
+            let kept = GinKept { this, model, ts: pin.ts, rows, missing: 0 };
+            let n = kept.sizes();
+            *g = Box::new(kept);
             Ok(Some(n))
         }
         Err(e) => {
@@ -206,9 +222,26 @@ pub(super) fn gin_sizes(t: &Arc<Table>, bix: &BoundIndex, indexes: &[BoundIndex]
 }
 
 impl GinKept {
+    fn sizes(&self) -> Option<GinSizes> {
+        match &self.model {
+            // (The rows written since are like those before.)
+            GinMade::About(pages) => Some(((*pages as f64 * (self.rows + self.missing) as f64 / self.rows.max(1) as f64) as u64, None)),
+            m => m.sizes(),
+        }
+    }
+
     /// The writes `w` are committed: false when the model has to be made again.
     fn follow(&mut self, t: &Arc<Table>, bix: &BoundIndex, w: Written, ctx: &ExecCtx) -> Result<bool> {
-        let Some(model) = &mut self.model else { return Ok(true) };
+        let model = match &mut self.model {
+            GinMade::Not => return Ok(true),
+            // (Made again by VACUUM, whose history is another, and where the table has doubled: it reads as many
+            // rows as a model takes.)
+            GinMade::About(_) => {
+                self.missing += w.len();
+                return Ok(self.missing <= self.rows);
+            }
+            GinMade::Model(m) => m,
+        };
         if w.is_empty() {
             return Ok(true);
         }
@@ -239,17 +272,17 @@ impl GinKept {
             read.push((k.clone(), val));
         }
         let (ty, opclass) = (bix.keys[0].ty(), bix.index.columns.first().map_or(0, |c| c.opclass));
-        let of = |vals: Vec<Value>| vals.first().and_then(|val| gin_keys(val, &ty, opclass));
+        let of = |_, vals: Vec<Value>| vals.first().and_then(|val| gin_keys(val, &ty, opclass));
         let Some(keys) = derive::values_of(t, bix, &read, ctx, of)? else {
-            self.model = None;
+            self.model = GinMade::Not;
             return Ok(true);
         };
         for ((code, ..), keys) in rows.into_iter().zip(keys) {
             if let Some(keys) = keys {
                 model.insert_pending(keys, code);
+                model.forget_entries();
             }
         }
-        model.forget_entries();
         Ok(true)
     }
 }
@@ -393,8 +426,7 @@ fn with_gist<R>(t: &Arc<Table>, bix: &BoundIndex, indexes: &[BoundIndex], ctx: &
     let mut g = crate::exec::search::held(&st, ctx)?;
     let pin = registered(t, index, &st, ctx)?;
     let start = index_prefix(t.oid, 0);
-    let made = db.store.scan(&start, &prefix_end(&start), pin.ts).collect::<Result<Vec<_>>>();
-    match made.and_then(|raw| gist_model_from(t, bix, indexes, |_| Ok(raw), ctx)) {
+    match gist_model_from(t, bix, indexes, |_| db.store.scan(&start, &prefix_end(&start), pin.ts), ctx) {
         Ok((model, Follows { history, ops, tids, sums, exact })) => {
             let model = gist_model(model);
             let fresh = match model.as_ref() {
