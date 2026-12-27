@@ -388,6 +388,11 @@ rolld writes two metrics a minute (namespace `RollCloud`, dimension `service` = 
 - **`GarbageStoppedHours`**: for how long something hasn't been collected ([garbage.md](garbage.md)). A pass that
   failed because of storage counts from its first failure, so only a day of it is worth waking anybody for.
 
+And in the log, **"what is stored of it is damaged"**, an error line of a database that can't be opened (`tenant_log::is_damage`: an
+object that is missing, a manifest that can't be read, a gap in the log). Its clients hear 503, "try again", as in an outage, and
+trying again doesn't help. **One database that can't be opened for more than ten minutes while others can is damage, not an
+outage**, whatever the line says.
+
 **Proposed alarms.** They aren't in `deploy/cloud/aws/roll-alerts.yaml`, which deploys, until the products are on
 the fleet:
 

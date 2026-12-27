@@ -177,4 +177,7 @@ async fn three_nodes_while_storage_is_away() {
     assert!(odd.is_empty(), "{odd:?}");
     all.iter().for_each(|(k, (n, most))| eprintln!("{k:40} {n:6}  at most {most:?}"));
     asked("after it");
+    let landed = shared.storage.landed.load(SeqCst);
+    assert!(landed > 0, "no write landed without an answer");
+    eprintln!("{landed} writes landed that were refused");
 }

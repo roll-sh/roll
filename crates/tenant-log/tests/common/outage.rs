@@ -7,7 +7,8 @@ use object_store::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 
-/// A way to storage. While it's [`Outage::away`] every request is refused at once, and nothing of it happened.
+/// A way to storage. While it's [`Asked::away`] every request is refused at once, and nothing of it happened, but for the first few
+/// writes: those land, and only their answer is lost.
 #[derive(Debug)]
 pub struct Outage {
     inner: Arc<dyn ObjectStore>,
@@ -18,13 +19,19 @@ pub struct Outage {
 #[derive(Debug, Default)]
 pub struct Asked {
     away: AtomicBool,
+    /// So many writes land yet though they're refused, and so many did.
+    lands: AtomicU64,
+    pub landed: AtomicU64,
     pub reads: AtomicU64,
     pub writes: AtomicU64,
     pub others: AtomicU64,
 }
 
+const LAND: u64 = 6;
+
 impl Asked {
     pub fn away(&self, yes: bool) {
+        self.lands.store(if yes { LAND } else { 0 }, SeqCst);
         self.away.store(yes, SeqCst);
     }
 
@@ -58,7 +65,11 @@ impl Outage {
 #[async_trait::async_trait]
 impl ObjectStore for Outage {
     async fn put_opts(&self, to: &Path, body: PutPayload, opts: PutOptions) -> Result<PutResult> {
-        self.all.asks(&self.all.writes)?;
+        let refused = self.all.asks(&self.all.writes);
+        if refused.is_err() && self.all.lands.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok() && self.inner.put_opts(to, body.clone(), opts.clone()).await.is_ok() {
+            self.all.landed.fetch_add(1, SeqCst);
+        }
+        refused?;
         self.inner.put_opts(to, body, opts).await
     }
     async fn put_multipart_opts(&self, to: &Path, opts: PutMultipartOptions) -> Result<Box<dyn MultipartUpload>> {

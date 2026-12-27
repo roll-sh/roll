@@ -399,10 +399,7 @@ fn awake(db: &Arc<Db>) -> Result<Awake> {
 fn unopened(id: &str, e: sqlite_store::Error) -> Error {
     use sqlite_store::Error as E;
     match e {
-        E::Storage(_) => {
-            tracing::warn!(id, error = %e, "a database can't be opened: storage failed");
-            Error::Busy(tenant_control::UNOPENED.into())
-        }
+        E::Storage(why) => tenant_control::unopened(id, &why),
         E::Unknown => stored(E::Fenced),
         e => stored(e),
     }
