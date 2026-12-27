@@ -57,5 +57,6 @@ async fn the_go_client() {
 async fn the_python_clients() {
     let Some(python) = there("ROLL_TEST_PYTHON") else { return };
     let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/python/client.py");
-    tokio::join!(run(python.clone(), &[script, "libsql"], "http"), run(python.clone(), &[script, "turso_serverless"], "http"));
+    let (libsql, turso) = ([script, "libsql"], [script, "turso_serverless"]);
+    tokio::join!(run(python.clone(), &libsql, "http"), run(python, &turso, "http"));
 }

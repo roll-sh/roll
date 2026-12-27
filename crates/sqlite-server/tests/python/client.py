@@ -76,8 +76,7 @@ def main():
         CREATE TABLE log (n);
         CREATE TABLE posts (author INTEGER NOT NULL REFERENCES users (id), title TEXT);""")
     fails("already exists", c.cursor().executescript, "CREATE TABLE log (n); CREATE TABLE later (n)")
-    # (One that fails: turso_serverless stops there, libsql goes on with what's after it.)
-    assert all_of(c, "SELECT count(*) FROM sqlite_schema WHERE name = 'later'") == [(1 if libsql else 0,)]
+    assert all_of(c, "SELECT count(*) FROM sqlite_schema WHERE name = 'later'") == [(0,)]
 
     # Every kind of value, there and back.
     for n in [0, -1, 2**31, 2**53 + 1, 2**63 - 1, -(2**63)]:

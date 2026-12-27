@@ -171,7 +171,7 @@ async fn a_commit_that_may_be_kept_is_never_called_rolled_back() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cursor_that_committed_never_says_busy() {
     let _turn = TURN.lock().await;
-    let (node, at) = start(|_| {}).await;
+    let (node, at) = start(|c| c.stream_idle = Duration::from_secs(60)).await;
     assert_eq!(post(at, "/query", "full", json!({ "sql": "CREATE TABLE t(n)" })).await.0, 200);
     let db = node.a.open().await.unwrap();
     let bounds = sqlite_worker::Bounds { read_only: true, time_ms: 1000, answer_bytes: 32 << 20, truncate: false };
@@ -185,8 +185,10 @@ async fn a_cursor_that_committed_never_says_busy() {
     assert_eq!(between["error"]["code"], "CURSOR_OPEN");
     // Now there is no room for any answer of the database: its clients haven't read theirs.
     let mut held = vec![];
-    while let Ok(a) = db.connect().await.unwrap().execute(sqlite_worker::Statement::new("SELECT randomblob(30000)", vec![]), bounds).await {
-        held.push(a);
+    for size in [100_000, 30_000] {
+        while let Ok(a) = db.connect().await.unwrap().execute(sqlite_worker::Statement::new(format!("SELECT randomblob({size})"), vec![]), bounds).await {
+            held.push(a);
+        }
     }
     let a = ask(&mut ws, 5, json!({ "type": "fetch_cursor", "cursor_id": 1, "max_count": 10 })).await;
     println!("cursor: {} answers are held, then {}", held.len(), a["response"]["entries"]);

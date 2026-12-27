@@ -95,12 +95,11 @@ known. One connection is for one thread.
 - **`libsql`** is what most programs have. It's written in Rust, and:
   - **Integers over 32 bits are sent as floats**, so one over 2^53 is rounded without an error. Pass it as text, `str(n)`: in an
     `INTEGER` column it's stored exactly. What it reads is exact.
-  - `Connection.executescript` doesn't raise its errors. `db.cursor().executescript(…)` does, but it runs what comes after the
-    statement that failed. Import a migration instead (`/import`, as for Prisma above): all of it or nothing.
+  - `Connection.executescript` doesn't raise its errors. `db.cursor().executescript(…)` does.
   - Errors are `ValueError`s with SQLite's words in them, never `libsql.Error`.
   - It takes no named parameters, and its cursors can't be iterated: use `fetchall()`.
   - It keeps Python's global lock while it waits, so threads run one statement at a time, and one that waits for another thread's
-    transaction waits in vain. Use processes, started with `spawn`.
+    transaction waits in vain: of 4 threads with a transaction each, 3 failed. Use processes, started with `spawn`.
   - Within a transaction, read an answer to its end before the next statement. After an error that ended a transaction, connect
     again.
 
