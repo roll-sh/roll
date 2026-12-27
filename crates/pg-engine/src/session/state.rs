@@ -493,8 +493,9 @@ pub struct SessionState {
     /// Tables whose triggers are running (the statement firing them has them open):
     /// CheckTableNotInUse refuses DDL on them.
     pub in_use: RefCell<Vec<u32>>,
-    /// The tables of the portals whose SELECT is bound and waits for its Execute, while another statement runs.
-    pub bound_rels: RefCell<Vec<u32>>,
+    /// The SELECTs of the other portals there are, while a statement runs: bound, run in part or to the end (their executors are
+    /// open until the portal goes).
+    pub portal_reads: RefCell<Vec<Arc<crate::sql::binder::BoundQuery>>>,
     /// Above 0: notices are collected, not sent as they are raised (code that looks at or
     /// drops what a step raised: `hold_notices`).
     pub notice_hold: Cell<u32>,
@@ -658,7 +659,7 @@ impl SessionState {
             frames: RefCell::new(Vec::new()),
             system_user: None,
             in_use: RefCell::new(Vec::new()),
-            bound_rels: RefCell::new(Vec::new()),
+            portal_reads: RefCell::new(Vec::new()),
             notice_hold: Cell::new(0),
             remote: RefCell::new(Default::default()),
             peer: Cell::new(None),
@@ -687,13 +688,15 @@ impl SessionState {
     }
 
     /// CheckTableNotInUse: `stmt` can't change a table the session's running statements (or
-    /// open cursors, or portals bound) use.
-    pub fn check_not_in_use(&self, oid: u32, stmt: &str, name: &str) -> Result<()> {
+    /// open cursors, or other portals) use. `parted`: it is a partitioned one, which no plan opens, only its partitions.
+    pub fn check_not_in_use(&self, oid: u32, parted: bool, stmt: &str, name: &str) -> Result<()> {
         let cursor = self
             .cursors
             .try_borrow()
             .is_ok_and(|c| c.values().any(|c| c.lazy.is_some() && c.rels.contains(&oid)));
-        if cursor || self.in_use.borrow().contains(&oid) || self.bound_rels.borrow().contains(&oid) {
+        if cursor || self.in_use.borrow().contains(&oid) 
+            || !parted && self.portal_reads.borrow().iter().any(|bq| bq.perms.locks.iter().any(|l| l.0 == oid))
+        {
             return Err(crate::error::Error::new(
                 crate::error::code::OBJECT_IN_USE,
                 format!(
@@ -740,7 +743,7 @@ impl SessionState {
         self.settings.borrow_mut().clear_restricted();
         self.frames.borrow_mut().clear();
         self.in_use.borrow_mut().clear();
-        self.bound_rels.borrow_mut().clear();
+        self.portal_reads.borrow_mut().clear();
         *self.copy_progress.borrow_mut() = None;
         self.in_vacuum.set(false);
         self.index_progress.set(1);
