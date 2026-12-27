@@ -143,6 +143,8 @@ fn a_dead_nodes_keys_move_to_their_preferred_live_node(kind: Kind) {
     for k in &keys {
         let want = placement::rendezvous(k, ["b", "c"]).unwrap();
         assert_eq!(record(&b, k), Some((want.to_string(), 2)), "{k} went to its preferred live node");
+        let new = if want == "b" { &b } else { &c };
+        assert_eq!(new.unheld(k), Some(false), "a may still be finishing something for {k}");
     }
     assert_eq!(b.stats().takeovers + c.stats().takeovers, keys.len() as u64, "{:?} {:?}", b.stats(), c.stats());
 }
@@ -212,9 +214,11 @@ fn draining_hands_everything_over(kind: Kind) {
     for k in &a_keys {
         let want = placement::rendezvous(k, ["b", "c"]).unwrap();
         assert_eq!(record(&nodes["b"], k), Some((want.to_string(), 2)), "{k}");
+        assert_eq!(nodes[want].unheld(k), Some(false), "{k}: handed over, which says nothing of what a still does");
     }
     for k in keys.iter().filter(|k| !a_keys.contains(k)) {
         assert_eq!(record(&nodes["b"], k).unwrap().1, 1, "{k} didn't move");
+        assert!(nodes.values().any(|n| n.unheld(k) == Some(true)), "{k}: nobody had it before");
     }
     let s = a.stats();
     assert_eq!((s.handoffs, s.handoff_failures), (a_keys.len() as u64, 0), "{s:?}");
@@ -268,7 +272,7 @@ fn a_pinned_node_id_waits_for_its_previous_incarnation(kind: Kind) {
     a1.fault_freeze(true);
     let a2 = env.join("a");
     assert!(eventually(Duration::from_secs(15), || a2.owns("k")));
-    assert_eq!(a2.epoch("k"), Some(2), "a new incarnation is a new holder");
+    assert_eq!((a2.epoch("k"), a2.unheld("k")), (Some(2), Some(false)), "a new incarnation is a new holder");
     assert!(!a1.owns("k"));
 
     a1.fault_freeze(false);

@@ -108,10 +108,15 @@ impl Store {
 
     /// Take a database over, here. What the log holds after the last flush is replayed.
     pub async fn open(self: &Arc<Self>, id: &str) -> Result<Db> {
+        self.open_claiming(id, false).await
+    }
+
+    /// The same. `claim`: whoever had it may still have it open ([`tenant_log::Log::open_claiming`]).
+    pub async fn open_claiming(self: &Arc<Self>, id: &str, claim: bool) -> Result<Db> {
         let mut early = None;
         let Opened { tenant, state, mut replay } = self
             .log
-            .open_with(id, |s| {
+            .open_claiming(id, claim, |s| {
                 // The indexes come while the tenant is being taken over: a round trip less.
                 let levels = Levels::load(&s.state, s.covered, &self.cache);
                 if let Ok(l) = &levels {
@@ -762,8 +767,19 @@ impl DbInner {
         Some((what, was, Claim { db: self, ids }))
     }
 
+    /// Returns when it is being closed, or can't go on.
+    async fn closing(&self) {
+        let told = self.gone_now.notified();
+        tokio::pin!(told);
+        told.as_mut().enable();
+        if !self.is_gone.load(Acquire) {
+            told.await;
+        }
+    }
+
     /// Write frozen memtables to tables, oldest first. With `flushing` held. False: there was no memory for it
-    /// `within` that time, and what isn't written is in the log.
+    /// `within` that time, and what isn't written is in the log. (`None`: as long as it takes, unless the
+    /// database is closed: then it's for [`Db::close`] to write.)
     async fn write_out(&self, within: Option<Duration>) -> Result<bool> {
         // Small runs that came just before go along: they are in the manifest, in memory.
         let next = |t: &Tree| {
@@ -782,7 +798,12 @@ impl DbInner {
                 let tenant = self.tenant()?;
                 let turn = self.store.work.flush(f.mem.bytes());
                 let turn = match within {
-                    None => turn.await,
+                    // Whoever closes the database waits for this flush, and would wait for its turn too.
+                    None => tokio::select! {
+                        biased;
+                        () = self.closing() => return Err(self.gone_error()),
+                        turn = turn => turn,
+                    },
                     Some(d) => match tokio::time::timeout(d, turn).await {
                         Ok(turn) => turn,
                         Err(_) => return Ok(false),

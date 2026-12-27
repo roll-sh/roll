@@ -4,10 +4,9 @@
 mod common;
 
 use common::*;
-use mysql_server::{Config, tls_acceptor};
+use mysql_server::Config;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering::SeqCst};
 use std::time::Duration;
 
@@ -51,15 +50,7 @@ async fn connect(addr: SocketAddr, tls: Option<tokio_rustls::TlsConnector>, db: 
             c.io.into_std().unwrap()
         }
         Some(connector) => {
-            // The SSLRequest, by hand.
-            let mut c = Client { io: socket, seq: 0, id: 0, caps: CAPS | mysql_proto::cap::SSL };
-            let (_, nonce) = greeting(&c.recv().await.unwrap());
-            let login = login(c.caps, &user, &scramble(PASSWORD, &nonce), Some("shop"), "caching_sha2_password");
-            c.send(&login[..32]).await;
-            let stream = connector.connect(format!("my-{db}.mysql.localhost").try_into().unwrap(), c.io).await.unwrap();
-            let mut c = Client { io: stream, seq: c.seq, id: 0, caps: c.caps };
-            c.send(&login).await;
-            assert_eq!((c.recv().await.unwrap(), c.recv().await.unwrap()[0]), (vec![1, 3], 0));
+            let mut c = with_tls(socket, connector, &user, Some("shop")).await;
             c.query(ask).await.unwrap();
             c.io.into_inner().0.into_std().unwrap()
         }
@@ -68,13 +59,8 @@ async fn connect(addr: SocketAddr, tls: Option<tokio_rustls::TlsConnector>, db: 
 
 async fn measure(connections: usize, databases: usize, tls: bool) -> f64 {
     let (acceptor, connector) = if tls {
-        use tokio_rustls::rustls;
-        let ck = rcgen::generate_simple_self_signed(vec!["*.mysql.localhost".into()]).unwrap();
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(ck.cert.der().clone()).unwrap();
-        let provider = roll_tls::provider(rustls::crypto::ring::default_provider);
-        let client = rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth();
-        (Some(tls_acceptor(ck.cert.pem().as_bytes(), ck.signing_key.serialize_pem().as_bytes()).unwrap()), Some(tokio_rustls::TlsConnector::from(Arc::new(client))))
+        let (acceptor, connector) = tls_ends();
+        (Some(acceptor), Some(connector))
     } else {
         (None, None)
     };
@@ -104,5 +90,5 @@ async fn sleeping_connections_cost_little_and_keep_nothing_loaded() {
     let tls = measure(1000, 100, true).await;
     println!("1,000 connections over TLS: {tls:.0} bytes each");
     // Allocators and the kernel's side (not counted) need some of the 16 KB.
-    assert!(plain < 5120.0 && tls < 12_800.0, "{plain:.0} and {tls:.0} bytes");
+    assert!(plain < 4096.0 && tls < 12_000.0, "{plain:.0} and {tls:.0} bytes");
 }
