@@ -271,6 +271,8 @@ async fn users_made_in_sql_log_in_as_their_account() {
     assert_eq!(one.query("SELECT COUNT(*) FROM d.t").await.unwrap_err().0, 1045);
     assert_eq!(as_user("first.last").await.err().unwrap().0, 1045);
     a.query(&format!("ALTER USER 'first.last' IDENTIFIED BY '{made}'")).await.unwrap();
+    drop(one);
+    until("only `app` is there", || node.connections("my-1") == 1).await;
     // Who changes their own password stays, and wakes with the new one; their other connection doesn't.
     let (mut one, mut two) = (as_user("first.last").await.unwrap(), as_user("first.last").await.unwrap());
     until("all sleep", || node.loaded() == 0).await;

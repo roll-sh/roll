@@ -167,11 +167,10 @@ async fn real(cfg: Config) -> std::net::SocketAddr {
     addr
 }
 
-/// Connections, each running one 20 MB statement, under a limit of 128 MB: how many run, and the MB there
-/// are of them. (Who is refused has a second to read why, and is still a connection until then.)
-async fn running(byte: bool) -> (usize, isize) {
+/// Connections, each running one 20 MB statement, under a limit of 128 MB: how many run. (Who is refused
+/// has a second to read why, and is still a connection until then.)
+async fn running(byte: bool) -> usize {
     let s = server(Config { memory: Budget::new(bytes(128 << 20)), ..quick() }, None).await;
-    let before = LIVE.load(SeqCst);
     let mut all = Vec::new();
     for _ in 0..12 {
         let mut c = Client::connect(s.addr, "app.my-1").await;
@@ -191,9 +190,7 @@ async fn running(byte: bool) -> (usize, isize) {
         all.push(c);
     }
     until("who was refused is gone", || s.node.connections("my-1") == s.counts.running.lock().len()).await;
-    // (Its list of what runs has each text once more.)
-    let n = s.counts.running.lock().len();
-    (n, (LIVE.load(SeqCst) - before) / MB)
+    s.counts.running.lock().len()
 }
 
 /// A command counts for as long as it is held, not until the next byte comes.
@@ -201,8 +198,8 @@ async fn running(byte: bool) -> (usize, isize) {
 fn a_running_statements_text_stays_counted() {
     alone(async {
         let (plain, byte) = (running(false).await, running(true).await);
-        println!("20 MB statements that run at once under 128 MB, and the MB there are: {plain:?}; with one more byte sent each: {byte:?}");
-        for (n, _) in [plain, byte] {
+        println!("20 MB statements that run at once under 128 MB: {plain}; with one more byte sent each: {byte}");
+        for n in [plain, byte] {
             assert!((3..=6).contains(&n), "{n} of them, {} MB", n * 20);
         }
     });
