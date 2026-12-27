@@ -19,6 +19,26 @@ products are named. (Taking a product off `ROLL_PRODUCTS` again is safe: its car
   (`rolld supervise`): try a swap with MySQL clients connected.
 - Nodes need 8 GB, and the room of README.md, "What a node needs". None of it was tried on an instance.
 
+## The bucket's rule for unfinished uploads
+
+Before roll sqlite is switched on. It sends large layers in parts, and a node that is killed in the middle leaves parts
+that nothing lists, nothing collects and everybody pays for ([production-bucket.md](production-bucket.md)).
+
+- The rule: end unfinished uploads after **one day**, **only under `dblog/t/sqlite/`**. Never for the whole bucket:
+  customers of roll storage hold uploads open in it for as long as they like. It goes beside the bucket's other rules in
+  `deploy/cloud/aws/roll-cloud.yaml`. Don't set it with `put-bucket-lifecycle-configuration`: that replaces all of the
+  bucket's rules by those it's given.
+- Check that it's set. This only reads:
+
+  ```
+  aws s3api get-bucket-lifecycle-configuration --bucket <bucket> \
+    --query "Rules[?AbortIncompleteMultipartUpload].{rule: ID, status: Status, prefix: Filter.Prefix, days: AbortIncompleteMultipartUpload.DaysAfterInitiation}"
+  ```
+
+  One of the answers has the prefix `dblog/t/sqlite/`, 1 day, and `Enabled`. None has another prefix that customers' uploads
+  are under, or no prefix at all.
+- roll mysql needs none: it and the log send each object in one request.
+
 ## Who can reach them from that day
 
 - **A token with a rule for every product (`*`)** covers both at once, as it covers whatever product comes.
