@@ -45,7 +45,7 @@ pub(crate) fn expr_volatile_deep(e: &Expr) -> bool {
 mod mergeappend;
 pub use mergeappend::{PartOrder, count_members, partition_order, plan_ordered_append};
 mod rowmarks;
-pub use rowmarks::{Copies, KeptCopies, has_ctes, level_scans, locks_rows, pinned, pulled_up, with_rows};
+pub use rowmarks::{Copies, KeptCopies, level_scans, locks_rows, pinned, pulled_up, with_rows};
 pub(crate) use rowmarks::{OWN_LOCK, PUSHED_LEVEL};
 pub(crate) mod sublinkcopy;
 pub(crate) use sublinkcopy::make_copy as make_subquery_copy;
@@ -5836,7 +5836,7 @@ impl Planner<'_, '_> {
             let mut parts = Vec::new();
             crate::sql::binder::optimize::conjuncts(pred.clone(), &mut parts);
             let secured = Some(crate::sql::binder::optimize::level_secured(input));
-            *pred = Expr::And(crate::sql::binder::optimize::order_qual_clauses(parts, secured, self.ctx));
+            *pred = Expr::And(crate::sql::binder::optimize::order_qual_clauses(parts, secured, true, self.ctx));
         }
     }
 
@@ -6182,6 +6182,9 @@ impl Planner<'_, '_> {
         if let Plan::Barrier { input, secure: false, .. } = p {
             let dirs = self.group_dirs.take();
             self.group_sort_lim.take();
+            // (A lock of this level's went into it only if it has one: none goes into an IN's sub-select.)
+            let own = OWN_LOCK.get() && rowmarks::locks_rows(input);
+            let _own = crate::scoped::set(&OWN_LOCK, own, "rowmarks::OWN_LOCK");
             let removed = plan_level_ordered(self.ctx, take(input), needed, lim, dirs);
             self.removed.set(self.removed.get() + removed);
             return;
@@ -8708,6 +8711,7 @@ impl Planner<'_, '_> {
                     names: Default::default(),
                     qual: false,
                     tlist: false,
+                    joined: Default::default(),
                 }))
             })
             .collect();

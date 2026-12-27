@@ -213,6 +213,9 @@ async fn publish_commits_and_pushes_the_thread_branch() {
     assert_eq!(sh(remote.path(), &["rev-parse", "refs/heads/roll/feature"]).trim(), published.commit);
     assert_eq!(sh(remote.path(), &["log", "-1", "--format=%s", "roll/feature"]).trim(), "Add the feature");
     assert!(git::publish(&wt, "roll/other", "x", None, None).await.is_err());
+    // Pushed by address, which git notes nowhere: roll does, for its look at a sandbox.
+    let by_address = git::publish(&wt, "roll/feature", "", Some(&grant(remote.path().to_str().unwrap())), None).await.unwrap();
+    assert_eq!(sh(p, &["rev-parse", "refs/roll/pushed/roll/feature"]).trim(), by_address.commit);
 
     // The machine's settings name who commits: that wins over the repository's git config.
     std::fs::write(wt.join("more.txt"), "more\n").unwrap();

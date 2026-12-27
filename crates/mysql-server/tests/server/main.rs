@@ -10,3 +10,4 @@ mod compressed;
 mod hostile;
 mod login;
 mod real;
+mod stopped;

@@ -34,7 +34,7 @@ fn by_name(c: &FnCtx, v: &Value) -> Result<Rel> {
         _ => return Err(Error::new(code::SYNTAX_ERROR, "improper relation name (too many dotted names)")),
     };
     let cat = c.exec.catalog();
-    match cat.lookup(schema, name, &c.exec.sess.search_path())? {
+    match cat.lookup(schema, name, &c.exec.search_path)? {
         Some(r) => relinfo::open(&cat, r.oid()),
         None => Err(crate::catalog::no_such_relation(schema, name)),
     }

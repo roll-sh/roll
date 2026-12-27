@@ -318,7 +318,7 @@ impl Ddl<'_, '_> {
         for tn in [stn, ttn] {
             match self.type_name_oid(tn) {
                 Ok(o) => oids.push(o),
-                Err(e) if missing_ok => {
+                Err(e) if missing_ok && e.code != code::INSUFFICIENT_PRIVILEGE => {
                     let msg = if e.code == code::UNDEFINED_SCHEMA {
                         e.message.replace(" does not exist", " does not exist, skipping")
                     } else {
@@ -483,15 +483,7 @@ impl Ddl<'_, '_> {
     /// CREATE CONVERSION.
     pub(super) fn create_conversion(&mut self, s: &pb::CreateConversionStmt) -> Result<String> {
         let parts = names(&s.conversion_name);
-        let (schema, name) = match parts.as_slice() {
-            [.., sc, n] => (self.cat.schema_oid(sc)?, crate::catalog::truncate_ident(n)),
-            [n] => (
-                self.cat.creation_schema(self.search_path())?,
-                crate::catalog::truncate_ident(n),
-            ),
-            [] => return Err(crate::error::internal("conversion name")),
-        };
-        self.require_schema_create(schema)?;
+        let (schema, name) = self.creation_target(&parts)?;
         let enc = |n: &str, what: &str| {
             crate::types::encnames::encoding_id(n).ok_or_else(|| {
                 Error::new(
@@ -871,7 +863,7 @@ impl Ddl<'_, '_> {
                 };
                 let ty = match self.type_name_oid(tn) {
                     Ok(t) => t,
-                    Err(_) if missing_ok => {
+                    Err(e) if missing_ok && e.code != code::INSUFFICIENT_PRIVILEGE => {
                         return skip(
                             self,
                             format!("type \"{}\" does not exist", names(&tn.names).join(".")),

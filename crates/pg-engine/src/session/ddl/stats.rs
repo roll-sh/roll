@@ -37,7 +37,7 @@ impl Ddl<'_, '_> {
         // A composite type's or TOAST table's relation (not ANALYZE's kinds).
         if looked.is_none() {
             let sc = match Self::rv_schema(rv) {
-                Some(s) => self.cat.schema_by_name(s).map(|x| x.oid),
+                Some(s) => self.search_path().namespace(&self.cat, s)?,
                 None => self.cat.creation_schema(self.search_path()).ok(),
             };
             if let Some(sc) = sc {
@@ -234,12 +234,10 @@ impl Ddl<'_, '_> {
                     ),
                 )
             }
-            [n] => (
-                self.creation_schema()?,
-                crate::catalog::truncate_ident(n),
-            ),
-            [.., sc, n] => (self.cat.schema_oid(sc)?, crate::catalog::truncate_ident(n)),
+            parts => self.creation_target_unchecked(parts)?,
         };
+        // (Before the name is looked for: whether it is taken is told to who may make one.)
+        self.require_schema_create(schema)?;
         if self
             .cat
             .statistics
@@ -258,7 +256,6 @@ impl Ddl<'_, '_> {
                 format!("statistics object \"{name}\" already exists"),
             ));
         }
-        self.require_schema_create(schema)?;
         let oid = self.cat.alloc_oid();
         sorted.dedup();
         let st = StatExt {
@@ -303,9 +300,6 @@ impl Ddl<'_, '_> {
             [n] => (None, n.as_str()),
             [] => return Ok(None),
         };
-        if let Some(sc) = schema {
-            self.require_schema_usage(sc)?;
-        }
         let found = match self.cat.find_statistics(schema, name, self.search_path()) {
             Err(e) if missing_ok && e.code == code::UNDEFINED_SCHEMA => None,
             r => r?,

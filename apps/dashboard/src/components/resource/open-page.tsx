@@ -16,11 +16,13 @@ import { onDemand } from "../on-demand";
 import { Address, askedOf, cardHref, openHref } from "./address";
 import { cardOfAddress, Coming } from "./coming";
 import { opensPage, type PageCard } from "./page";
+import { CardSidebar } from "./side";
 import { whereIs } from "./where";
 
 const ResourcePages = onDemand(() => import("./pages").then((m) => m.ResourcePages));
 const AddToProject = onDemand(() => import("./add-to-project").then((m) => m.AddToProject));
 const none: WorkspaceProject[] = [];
+const nothing: ReadonlyMap<string, PageCard> = new Map();
 const NOWHERE = "Not in a project";
 
 /** `/dashboard/open/<kind>/<ref>`: opens it wherever it is now, on its project's canvas or by itself. */
@@ -73,7 +75,7 @@ export function OpenPage({ kind, of }: { kind: string; of: string }) {
   const view = coming ? undefined : at?.view;
   useTitle(coming || view ? null : (unread ?? "Not found"));
   return (
-    <AppShell bleed crumb={coming ? <SkeletonCrumb /> : view ? NOWHERE : (unread ?? "Not found")}>
+    <AppShell bleed sidebar={<CardSidebar address={address} id="" cards={coming || view ? undefined : nothing} />} crumb={coming ? <SkeletonCrumb /> : view ? NOWHERE : (unread ?? "Not found")}>
       {coming ? (
         shows && <Coming address={address} id="" />
       ) : view ? (

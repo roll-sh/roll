@@ -41,7 +41,7 @@ const WITH_TABS = "6.25rem";
  * a pull request's or an issue's comments docks beside the page (the page makes room from 1200 px; narrower, it floats over the page),
  * and links to bots open it rather than leaving.
  */
-export function PublicShell({ crumb, search, tabs, flush = false, explore = true, repo = false, children }: { /** A repository's page: its own greys and colours (globals.css, `[data-repo-page]`). */ repo?: boolean; crumb?: ReactNode; search?: ReactNode; tabs?: ReactNode; /** The way to Explore, beside the search; off on Explore itself. */ explore?: boolean; /** The page is a workspace as tall as the window: nothing under it, so its panes never ride up over a footer. */ flush?: boolean; children: ReactNode }) {
+export function PublicShell({ back, crumb, search, tabs, flush = false, explore = true, repo = false, children }: { /** Where in the dashboard somebody came from. */ back?: { name: string; href: string } | null; /** A repository's page: its own greys and colours (globals.css, `[data-repo-page]`). */ repo?: boolean; crumb?: ReactNode; search?: ReactNode; tabs?: ReactNode; /** The way to Explore, beside the search; off on Explore itself. */ explore?: boolean; /** The page is a workspace as tall as the window: nothing under it, so its panes never ride up over a footer. */ flush?: boolean; children: ReactNode }) {
   const { state } = useMarkState();
   const viewer = useViewer();
   const signedIn = viewer.status === "signed_in";
@@ -85,7 +85,7 @@ export function PublicShell({ crumb, search, tabs, flush = false, explore = true
               </Link>
             )}
             {search}
-            <HeaderAccount />
+            <HeaderAccount back={back} />
           </div>
         </div>
         {tabs && <div className={`${PAGE} @container/bar flex h-11 items-end gap-4 print:hidden`}>{tabs}</div>}

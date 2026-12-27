@@ -7,6 +7,9 @@
 //! ROLL_COMPAT=verify ROLL_COMPAT_URL=…    the real server again: every answer as recorded
 //! ROLL_COMPAT=check                       roll mysql, in this process: right, or in pending.txt
 //! ROLL_COMPAT=accept                      the same, then writes pending.txt and STATUS.md
+//! ROLL_COMPAT=params ROLL_COMPAT_URL=…    both servers, each statement prepared and its literals as parameters
+//! ROLL_COMPAT_NUMBERS=doubles             how those send numbers: typed as Go and Java, texts as PHP, doubles as Node's
+//!                                         older drivers (MySQL refuses those in a LIMIT)
 //! ROLL_COMPAT_URL=a,b,c                   several servers share the scripts: faster
 //! ROLL_COMPAT_ONLY=ddl/                   only scripts whose path contains one of these (a,b)
 //! ```
@@ -17,11 +20,14 @@
 
 #[path = "compat/ours.rs"]
 mod ours;
+#[path = "compat/params.rs"]
+mod params;
 #[path = "compat/script.rs"]
 mod script;
 #[path = "compat/target.rs"]
 mod target;
 
+use params::Numbers;
 use script::{Kind, Statement};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
@@ -61,7 +67,7 @@ enum Slot {
 }
 
 /// Plays a script on a server that `target::reset` has just emptied.
-async fn play(url: &str, statements: &[Statement]) -> Vec<Reply> {
+async fn play(url: &str, statements: &[Statement], numbers: Option<Numbers>) -> Vec<Reply> {
     let said = |s: &str| Reply { text: format!("  {s}\n"), meta: String::new() };
     let mut sessions: HashMap<String, Slot> = HashMap::new();
     let mut out = Vec::new();
@@ -101,7 +107,18 @@ async fn play(url: &str, statements: &[Statement]) -> Vec<Reply> {
                 };
                 let s = s.clone();
                 tokio::spawn(async move {
-                    let reply = session.run(&s.sql, &s.volatile, s.ordered, s.unasked).await;
+                    let mut why = String::new();
+                    let given = s.with.clone().map(|values| (s.sql.clone(), values));
+                    if let Some((sql, values)) = given.or_else(|| params::parameters(&s.sql, numbers?)) {
+                        match session.execute(&sql, values, &s.volatile, s.ordered).await {
+                            Ok(reply) if numbers.is_none() => return (session, reply),
+                            Ok(reply) => return (session, Reply { text: format!("{}  prepared: {sql}\n", reply.text), ..reply }),
+                            // (Where a parameter can't be, both ask the statement as it is.)
+                            Err(e) => why = format!("  not prepared: {e}\n"),
+                        }
+                    }
+                    let mut reply = session.run(&s.sql, &s.volatile, s.ordered, s.unasked).await;
+                    reply.text += &why;
                     (session, reply)
                 })
             }
@@ -165,6 +182,25 @@ fn recorded(path: &Path, statements: &[Statement]) -> Result<Vec<Reply>, String>
         return Err("the script changed after its record".into());
     }
     Ok(record.into_iter().map(|r| r.1).collect())
+}
+
+/// The lines of `before_on.txt`: `script, script | what`.
+fn before_on() -> Vec<(Vec<String>, String)> {
+    let text = std::fs::read_to_string(root().join("before_on.txt")).unwrap();
+    let line = |l: &str| {
+        let (scripts, what) = l.split_once(" | ").unwrap_or_else(|| panic!("before_on.txt: {l}"));
+        (scripts.split(", ").map(str::to_string).collect(), what.to_string())
+    };
+    text.lines().filter(|l| !l.starts_with('#') && !l.is_empty()).map(line).collect()
+}
+
+#[test]
+fn what_is_to_be_right_is_asked_by_a_script() {
+    for (scripts, what) in before_on() {
+        for s in scripts {
+            assert!(root().join("sql").join(&s).with_extension("sql").exists(), "{s}: {what}");
+        }
+    }
 }
 
 #[test]
@@ -288,7 +324,7 @@ type Played = (String, PathBuf, Vec<Statement>, Vec<Reply>);
 
 /// Every script's answers. Each server takes the next script when it is done with one; without
 /// servers each script gets an engine of its own.
-async fn played(urls: Option<&str>) -> Vec<Played> {
+async fn played(urls: Option<&str>, numbers: Option<Numbers>) -> Vec<Played> {
     // The longest first, so that none is left to one server at the end.
     let mut all = scripts();
     all.sort_by_key(|(_, path)| std::fs::metadata(path).unwrap().len());
@@ -307,11 +343,11 @@ async fn played(urls: Option<&str>) -> Vec<Played> {
                 let replies = match &server {
                     Some(url) => {
                         target::reset(url).await.expect("an empty server");
-                        play(url, &statements).await
+                        play(url, &statements, numbers).await
                     }
                     None => {
                         let ours = ours::Server::start().await;
-                        play(&ours.url, &statements).await
+                        play(&ours.url, &statements, numbers).await
                     }
                 };
                 out.push((name, path, statements, replies));
@@ -366,11 +402,14 @@ impl Wrong {
 #[tokio::test(flavor = "multi_thread")]
 async fn answers_are_the_real_servers() {
     let Ok(mode) = std::env::var("ROLL_COMPAT") else { return };
-    assert!(["record", "verify", "check", "accept"].contains(&mode.as_str()), "ROLL_COMPAT={mode}");
+    assert!(["record", "verify", "check", "accept", "params"].contains(&mode.as_str()), "ROLL_COMPAT={mode}");
     let url = std::env::var("ROLL_COMPAT_URL").ok();
     assert!(url.is_some() || mode == "check" || mode == "accept", "ROLL_COMPAT_URL: the real server");
+    if mode == "params" {
+        return as_parameters(&url.expect("ROLL_COMPAT_URL: the real server")).await;
+    }
     let (mut wrong, mut totals) = (Vec::new(), BTreeMap::new());
-    for (name, path, statements, replies) in played(url.as_deref()).await {
+    for (name, path, statements, replies) in played(url.as_deref(), None).await {
         if mode == "record" {
             std::fs::write(path.with_extension("rec"), write_record(&statements, &replies)).unwrap();
             continue;
@@ -419,6 +458,59 @@ async fn answers_are_the_real_servers() {
     assert!(right.is_empty(), "right now, take them out of pending.txt (ROLL_COMPAT=accept): {right:?}");
 }
 
+/// The scripts again, prepared and with parameters, on both servers: nothing is recorded, what differs is printed.
+async fn as_parameters(url: &str) {
+    let numbers = std::env::var("ROLL_COMPAT_NUMBERS").unwrap_or("typed".into());
+    let numbers = Numbers::named(&numbers).unwrap_or_else(|| panic!("ROLL_COMPAT_NUMBERS={numbers}"));
+    let (real, ours) = (played(Some(url), Some(numbers)).await, played(None, Some(numbers)).await);
+    let pending = std::fs::read_to_string(root().join("pending.txt")).unwrap_or_default();
+    let (mut asked, mut known, mut more, mut causes) = (0, 0, 0, BTreeMap::<String, Vec<String>>::new());
+    for ((name, _, statements, was), (_, _, _, is)) in real.into_iter().zip(ours) {
+        for ((s, was), is) in statements.into_iter().zip(was).zip(is) {
+            if !was.text.contains("  prepared: ") && !is.text.contains("  prepared: ") {
+                continue;
+            }
+            asked += 1;
+            // (What MySQL refuses as a parameter and roll takes isn't wrong, but the script goes on otherwise.)
+            let refused = |r: &Reply| r.text.contains("  not prepared: ") || r.text.contains("Incorrect arguments to mysqld_stmt_execute");
+            if refused(&was) && !refused(&is) {
+                more += 1;
+                break;
+            }
+            if loose(&plain(&was.text)) == loose(&plain(&is.text)) {
+                continue;
+            }
+            // (Wrong without parameters too.)
+            if pending.contains(&format!("{name} {} answer", s.id)) {
+                known += 1;
+                continue;
+            }
+            let w = Wrong { script: name.clone(), id: s.id, part: "answer", sql: s.sql, was, is };
+            causes.entry(w.cause()).or_default().push(format!("{}: {}\nMySQL\n{}here\n{}", w.script, w.sql, w.was.text, w.is.text));
+        }
+    }
+    let mut causes: Vec<_> = causes.into_iter().collect();
+    causes.sort_by_key(|(_, of)| std::cmp::Reverse(of.len()));
+    let wrong: usize = causes.iter().map(|(_, of)| of.len()).sum();
+    println!("{asked} statements with parameters ({numbers:?}), {wrong} differ, {known} more as without parameters; {more} scripts left where only MySQL refuses one");
+    for (cause, of) in causes {
+        println!("== {} x {cause}\n{}", of.len(), of.join("\n"));
+    }
+}
+
+/// Without how many decimals a number has, and an error's words.
+fn loose(text: &str) -> String {
+    let number = |word: &str| match word.split_once('.') {
+        Some((_, after)) if !after.is_empty() && after.bytes().all(|b| b.is_ascii_digit()) => word.trim_end_matches('0').trim_end_matches('.').to_string(),
+        _ => word.to_string(),
+    };
+    let line = |l: &str| match l.strip_prefix("  error ") {
+        Some(e) => format!("  error {}", e.split(' ').next().unwrap()),
+        None => l.split(' ').map(number).collect::<Vec<_>>().join(" "),
+    };
+    text.lines().filter(|l| !l.starts_with("  = ")).map(line).collect::<Vec<_>>().join("\n")
+}
+
 /// STATUS.md: what is wrong, by how many applications it stops.
 fn status(wrong: &[Wrong], totals: &BTreeMap<String, usize>) -> String {
     let mut out = String::from(
@@ -438,7 +530,7 @@ fn status(wrong: &[Wrong], totals: &BTreeMap<String, usize>) -> String {
     causes.sort_by_key(|c| std::cmp::Reverse((c.0, c.1, c.2)));
     for (apps, all, n, cause, first) in causes {
         let sql: String = first.sql.split_whitespace().collect::<Vec<_>>().join(" ").replace('|', "\\|").chars().take(110).collect();
-        let _ = writeln!(out, "| {apps} | {all} | {n} | {} | {}: `{sql}` |", cause.replace('|', "\\|"), first.script);
+        let _ = writeln!(out, "| {apps} | {all} | {n} | {} | {}: `{sql}` |", cause.replace('|', "\\|").replace('\n', ""), first.script);
     }
     let sum = |apps: bool| {
         let of: usize = totals.iter().filter(|(n, _)| n.starts_with("apps/") == apps).map(|(_, t)| t).sum();
@@ -446,6 +538,14 @@ fn status(wrong: &[Wrong], totals: &BTreeMap<String, usize>) -> String {
         format!("{} of {of} answers right ({} of them with other column definitions)", of - bad("answer"), bad("columns"))
     };
     let _ = write!(out, "\n## Scripts\n\nApplications: {}. Areas: {}.\n", sum(true), sum(false));
+    // What has to be right before roll mysql is switched on, each with the scripts that ask it.
+    out.push_str("\n## Before it is switched on\n\nWhat applications meet first comes first (`before_on.txt`).\n\n| still wrong | of | what | asked by |\n| ---: | ---: | --- | --- |\n");
+    for (scripts, what) in before_on() {
+        let of = |n: &str| scripts.iter().any(|s| s == n);
+        let left = wrong.iter().filter(|w| w.part == "answer" && of(&w.script)).count();
+        let asked: usize = totals.iter().filter(|(n, _)| of(n)).map(|(_, t)| t).sum();
+        let _ = writeln!(out, "| {left} | {asked} | {what} | {} |", scripts.join(", "));
+    }
     // What was written down by hand: the applications' wrong answers one by one, `apps/run.sh check` and
     // `drivers/run.sh` against mysql-server, `random.rs` at length.
     for (file, title) in [

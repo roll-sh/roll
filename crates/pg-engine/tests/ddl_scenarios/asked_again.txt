@@ -21,6 +21,8 @@ S: CREATE TABLE q(id int PRIMARY KEY, state text, tries int)
 S: INSERT INTO q SELECT i, 'new', 0 FROM generate_series(1, 5) i
 S: CREATE TABLE mq(g int); INSERT INTO mq VALUES (1),(2); CREATE TABLE ms(id int, h int); INSERT INTO ms VALUES (1,1),(2,2); CREATE TABLE mlim(lo int, hi int); INSERT INTO mlim VALUES (1,1),(2,9)
 S: CREATE TABLE fu(id int, g int, w int); INSERT INTO fu VALUES (1,1,5),(2,2,50),(3,1,5)
+S: CREATE TABLE e(k int, m text, n int); INSERT INTO e VALUES (1,'was',1),(2,'was',2),(2,'is',3),(3,'c',4)
+S: CREATE FUNCTION same(b boolean) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT b'; CREATE FUNCTION ek(text) RETURNS TABLE (k int) LANGUAGE sql STABLE AS 'SELECT e.k FROM e WHERE e.m = $1'
 F: SELECT tableoid::regclass, * FROM t ORDER BY id, amount
 == UPDATE with a table beside another column
 s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
@@ -2531,4 +2533,733 @@ s1: BEGIN
 s1: UPDATE t SET amount = 2 WHERE id = 1
 s2: SET ROLE rvo
 s2: SELECT * FROM w ORDER BY id FOR UPDATE
+s1: COMMIT
+== UPDATE, an IN with DISTINCT, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT DISTINCT e.k FROM e WHERE e.m = t.note) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with DISTINCT, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT DISTINCT e.k FROM e WHERE e.m = t.note) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with a LIMIT, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note ORDER BY e.n LIMIT 1) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with a LIMIT, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note ORDER BY e.n LIMIT 1) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with GROUP BY, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note GROUP BY e.k HAVING count(*) > 0) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with GROUP BY, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note GROUP BY e.k HAVING count(*) > 0) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with a UNION, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note UNION SELECT 7) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with a UNION, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note UNION SELECT 7) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with max, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k + 1 = ANY (SELECT max(e.k) FROM e WHERE e.m = t.note) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with max, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k + 1 = ANY (SELECT max(e.k) FROM e WHERE e.m = t.note) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with a WITH, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (WITH c AS MATERIALIZED (SELECT e.k FROM e WHERE e.m = t.note) SELECT k FROM c) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with a WITH, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (WITH c AS MATERIALIZED (SELECT e.k FROM e WHERE e.m = t.note) SELECT k FROM c) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with DISTINCT and another operator, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k < ANY (SELECT DISTINCT e.k FROM e WHERE e.m = t.note) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with DISTINCT and another operator, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k < ANY (SELECT DISTINCT e.k FROM e WHERE e.m = t.note) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with OR false, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE (t.k IN (SELECT e.k FROM e WHERE e.m = t.note) OR false) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with OR false, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE (t.k IN (SELECT e.k FROM e WHERE e.m = t.note) OR false) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with two NOTs, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE NOT (t.k NOT IN (SELECT e.k FROM e WHERE e.m = t.note)) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with two NOTs, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE NOT (t.k NOT IN (SELECT e.k FROM e WHERE e.m = t.note)) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with = true, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE (EXISTS (SELECT 1 FROM e WHERE e.m = t.note AND e.k = t.k)) = true RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with = true, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE (EXISTS (SELECT 1 FROM e WHERE e.m = t.note AND e.k = t.k)) = true RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with neither, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with neither, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note) RETURNING id, k, amount, note
+s1: COMMIT
+== DELETE, an IN with DISTINCT, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: DELETE FROM t WHERE t.k IN (SELECT DISTINCT e.k FROM e WHERE e.m = t.note) RETURNING id, k, note
+s1: COMMIT
+== DELETE, an IN with DISTINCT, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: DELETE FROM t WHERE t.k IN (SELECT DISTINCT e.k FROM e WHERE e.m = t.note) RETURNING id, k, note
+s1: COMMIT
+== DELETE, an IN with a LIMIT, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: DELETE FROM t WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note ORDER BY e.n LIMIT 1) RETURNING id, k, note
+s1: COMMIT
+== DELETE, an IN with a LIMIT, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: DELETE FROM t WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note ORDER BY e.n LIMIT 1) RETURNING id, k, note
+s1: COMMIT
+== DELETE, an IN with GROUP BY, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: DELETE FROM t WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note GROUP BY e.k HAVING count(*) > 0) RETURNING id, k, note
+s1: COMMIT
+== DELETE, an IN with GROUP BY, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: DELETE FROM t WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note GROUP BY e.k HAVING count(*) > 0) RETURNING id, k, note
+s1: COMMIT
+== DELETE, an IN with a UNION, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: DELETE FROM t WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note UNION SELECT 7) RETURNING id, k, note
+s1: COMMIT
+== DELETE, an IN with a UNION, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: DELETE FROM t WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note UNION SELECT 7) RETURNING id, k, note
+s1: COMMIT
+== DELETE, an IN with max, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: DELETE FROM t WHERE t.k + 1 = ANY (SELECT max(e.k) FROM e WHERE e.m = t.note) RETURNING id, k, note
+s1: COMMIT
+== DELETE, an IN with max, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: DELETE FROM t WHERE t.k + 1 = ANY (SELECT max(e.k) FROM e WHERE e.m = t.note) RETURNING id, k, note
+s1: COMMIT
+== DELETE, an IN with a WITH, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: DELETE FROM t WHERE t.k IN (WITH c AS MATERIALIZED (SELECT e.k FROM e WHERE e.m = t.note) SELECT k FROM c) RETURNING id, k, note
+s1: COMMIT
+== DELETE, an IN with a WITH, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: DELETE FROM t WHERE t.k IN (WITH c AS MATERIALIZED (SELECT e.k FROM e WHERE e.m = t.note) SELECT k FROM c) RETURNING id, k, note
+s1: COMMIT
+== DELETE, an IN with DISTINCT and another operator, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: DELETE FROM t WHERE t.k < ANY (SELECT DISTINCT e.k FROM e WHERE e.m = t.note) RETURNING id, k, note
+s1: COMMIT
+== DELETE, an IN with DISTINCT and another operator, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: DELETE FROM t WHERE t.k < ANY (SELECT DISTINCT e.k FROM e WHERE e.m = t.note) RETURNING id, k, note
+s1: COMMIT
+== DELETE, an IN with OR false, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: DELETE FROM t WHERE (t.k IN (SELECT e.k FROM e WHERE e.m = t.note) OR false) RETURNING id, k, note
+s1: COMMIT
+== DELETE, an IN with OR false, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: DELETE FROM t WHERE (t.k IN (SELECT e.k FROM e WHERE e.m = t.note) OR false) RETURNING id, k, note
+s1: COMMIT
+== DELETE, an IN with two NOTs, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: DELETE FROM t WHERE NOT (t.k NOT IN (SELECT e.k FROM e WHERE e.m = t.note)) RETURNING id, k, note
+s1: COMMIT
+== DELETE, an IN with two NOTs, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: DELETE FROM t WHERE NOT (t.k NOT IN (SELECT e.k FROM e WHERE e.m = t.note)) RETURNING id, k, note
+s1: COMMIT
+== DELETE, an IN with = true, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: DELETE FROM t WHERE (EXISTS (SELECT 1 FROM e WHERE e.m = t.note AND e.k = t.k)) = true RETURNING id, k, note
+s1: COMMIT
+== DELETE, an IN with = true, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: DELETE FROM t WHERE (EXISTS (SELECT 1 FROM e WHERE e.m = t.note AND e.k = t.k)) = true RETURNING id, k, note
+s1: COMMIT
+== DELETE, an IN with neither, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: DELETE FROM t WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note) RETURNING id, k, note
+s1: COMMIT
+== DELETE, an IN with neither, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: DELETE FROM t WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note) RETURNING id, k, note
+s1: COMMIT
+== MERGE, an IN with DISTINCT, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: MERGE INTO t USING q ON q.id = t.id AND t.k IN (SELECT DISTINCT e.k FROM e WHERE e.m = t.note) WHEN MATCHED THEN UPDATE SET amount = amount + 1000
+s1: COMMIT
+== MERGE, an IN with DISTINCT, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: MERGE INTO t USING q ON q.id = t.id AND t.k IN (SELECT DISTINCT e.k FROM e WHERE e.m = t.note) WHEN MATCHED THEN UPDATE SET amount = amount + 1000
+s1: COMMIT
+== MERGE, an IN with a LIMIT, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: MERGE INTO t USING q ON q.id = t.id AND t.k IN (SELECT e.k FROM e WHERE e.m = t.note ORDER BY e.n LIMIT 1) WHEN MATCHED THEN UPDATE SET amount = amount + 1000
+s1: COMMIT
+== MERGE, an IN with a LIMIT, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: MERGE INTO t USING q ON q.id = t.id AND t.k IN (SELECT e.k FROM e WHERE e.m = t.note ORDER BY e.n LIMIT 1) WHEN MATCHED THEN UPDATE SET amount = amount + 1000
+s1: COMMIT
+== MERGE, an IN with DISTINCT and another operator, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: MERGE INTO t USING q ON q.id = t.id AND t.k < ANY (SELECT DISTINCT e.k FROM e WHERE e.m = t.note) WHEN MATCHED THEN UPDATE SET amount = amount + 1000
+s1: COMMIT
+== MERGE, an IN with DISTINCT and another operator, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: MERGE INTO t USING q ON q.id = t.id AND t.k < ANY (SELECT DISTINCT e.k FROM e WHERE e.m = t.note) WHEN MATCHED THEN UPDATE SET amount = amount + 1000
+s1: COMMIT
+== MERGE, an IN with OR false, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: MERGE INTO t USING q ON q.id = t.id AND (t.k IN (SELECT e.k FROM e WHERE e.m = t.note) OR false) WHEN MATCHED THEN UPDATE SET amount = amount + 1000
+s1: COMMIT
+== MERGE, an IN with OR false, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: MERGE INTO t USING q ON q.id = t.id AND (t.k IN (SELECT e.k FROM e WHERE e.m = t.note) OR false) WHEN MATCHED THEN UPDATE SET amount = amount + 1000
+s1: COMMIT
+== MERGE, an IN with two NOTs, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: MERGE INTO t USING q ON q.id = t.id AND NOT (t.k NOT IN (SELECT e.k FROM e WHERE e.m = t.note)) WHEN MATCHED THEN UPDATE SET amount = amount + 1000
+s1: COMMIT
+== MERGE, an IN with two NOTs, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: MERGE INTO t USING q ON q.id = t.id AND NOT (t.k NOT IN (SELECT e.k FROM e WHERE e.m = t.note)) WHEN MATCHED THEN UPDATE SET amount = amount + 1000
+s1: COMMIT
+== MERGE, an IN with = true, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: MERGE INTO t USING q ON q.id = t.id AND (EXISTS (SELECT 1 FROM e WHERE e.m = t.note AND e.k = t.k)) = true WHEN MATCHED THEN UPDATE SET amount = amount + 1000
+s1: COMMIT
+== MERGE, an IN with = true, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: MERGE INTO t USING q ON q.id = t.id AND (EXISTS (SELECT 1 FROM e WHERE e.m = t.note AND e.k = t.k)) = true WHEN MATCHED THEN UPDATE SET amount = amount + 1000
+s1: COMMIT
+== MERGE, an IN with neither, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: MERGE INTO t USING q ON q.id = t.id AND t.k IN (SELECT e.k FROM e WHERE e.m = t.note) WHEN MATCHED THEN UPDATE SET amount = amount + 1000
+s1: COMMIT
+== MERGE, an IN with neither, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: MERGE INTO t USING q ON q.id = t.id AND t.k IN (SELECT e.k FROM e WHERE e.m = t.note) WHEN MATCHED THEN UPDATE SET amount = amount + 1000
+s1: COMMIT
+== FOR UPDATE, an IN with a join, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: SELECT id, k, note FROM t WHERE t.k IN (SELECT e.k FROM e JOIN e e2 ON e2.k = e.k WHERE e2.m = t.note) ORDER BY id FOR UPDATE
+s1: COMMIT
+== FOR UPDATE, an IN with a join, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: SELECT id, k, note FROM t WHERE t.k IN (SELECT e.k FROM e JOIN e e2 ON e2.k = e.k WHERE e2.m = t.note) ORDER BY id FOR UPDATE
+s1: COMMIT
+== FOR UPDATE, an IN with a join, locks what it returns
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s0: UPDATE t SET note = 'none' WHERE id = 2
+s1: BEGIN
+s1: SELECT id FROM t WHERE t.k IN (SELECT e.k FROM e JOIN e e2 ON e2.k = e.k WHERE e2.m = t.note) ORDER BY id FOR UPDATE
+s2: SELECT id FROM t ORDER BY id FOR UPDATE SKIP LOCKED
+s1: COMMIT
+== FOR UPDATE, an EXISTS with a join, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: SELECT id, k, note FROM t WHERE EXISTS (SELECT 1 FROM e JOIN e e2 ON e2.k = e.k WHERE e.m = t.note AND e2.k = t.k) ORDER BY id FOR UPDATE
+s1: COMMIT
+== FOR UPDATE, an EXISTS with a join, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: SELECT id, k, note FROM t WHERE EXISTS (SELECT 1 FROM e JOIN e e2 ON e2.k = e.k WHERE e.m = t.note AND e2.k = t.k) ORDER BY id FOR UPDATE
+s1: COMMIT
+== FOR UPDATE, an EXISTS with a join, locks what it returns
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s0: UPDATE t SET note = 'none' WHERE id = 2
+s1: BEGIN
+s1: SELECT id FROM t WHERE EXISTS (SELECT 1 FROM e JOIN e e2 ON e2.k = e.k WHERE e.m = t.note AND e2.k = t.k) ORDER BY id FOR UPDATE
+s2: SELECT id FROM t ORDER BY id FOR UPDATE SKIP LOCKED
+s1: COMMIT
+== a queue read by two workers, an IN with a join
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'),(4,9,40,'was')
+s1: BEGIN
+s1: SELECT id FROM t WHERE t.k IN (SELECT e.k FROM e JOIN e e2 ON e2.k = e.k WHERE e2.m = t.note) ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED
+s2: UPDATE t SET note = 'taken' WHERE id = (SELECT id FROM t WHERE t.k IN (SELECT e.k FROM e JOIN e e2 ON e2.k = e.k WHERE e2.m = t.note) ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id
+s3: SELECT id FROM t WHERE id > 2 ORDER BY id FOR UPDATE NOWAIT
+s1: COMMIT
+== FOR UPDATE of an inherited table that reads its ctid locks what it returns
+s0: CREATE TABLE t(id int, k int, amount int, note text); CREATE TABLE tk(y int) INHERITS (t); INSERT INTO t VALUES (1,1,10,'was'),(2,9,20,'was'); INSERT INTO tk VALUES (3,2,30,'was'),(4,9,40,'was')
+s1: BEGIN
+s1: SELECT t.id, t.tableoid::regclass FROM t JOIN e ON e.k = t.k AND e.m = t.note WHERE t.ctid IS NOT NULL ORDER BY 1 FOR UPDATE OF t
+s2: SELECT id FROM t ORDER BY id FOR UPDATE SKIP LOCKED
+s1: COMMIT
+== an IN with an EXISTS that reads the row, beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e WHERE EXISTS (SELECT 1 FROM e x WHERE x.m = t.note AND x.k = e.k)) RETURNING id, k, amount, note
+s1: COMMIT
+== MERGE into a partitioned table, an IN with an EXISTS that reads the row, beside another column
+s0: CREATE TABLE t(id int, k int, amount int, note text) PARTITION BY LIST (k); CREATE TABLE t1 PARTITION OF t FOR VALUES IN (1); CREATE TABLE t2 PARTITION OF t DEFAULT; INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: MERGE INTO t USING q ON q.id = t.id AND t.k IN (SELECT e.k FROM e WHERE EXISTS (SELECT 1 FROM e x WHERE x.m = t.note AND x.k = e.k)) WHEN MATCHED THEN UPDATE SET amount = amount + 1000
+s1: COMMIT
+== FOR UPDATE, an IN with an EXISTS that reads the row, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: SELECT id, k, note FROM t WHERE t.k IN (SELECT e.k FROM e WHERE EXISTS (SELECT 1 FROM e x WHERE x.m = t.note AND x.k = e.k)) ORDER BY id FOR UPDATE
+s1: COMMIT
+== UPDATE, an IN with a LEFT JOIN, the condition above it, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e LEFT JOIN e x ON x.n = e.n + 1 WHERE e.m = t.note) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with a LEFT JOIN, the condition above it, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e LEFT JOIN e x ON x.n = e.n + 1 WHERE e.m = t.note) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with a LEFT JOIN that reads the row, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e LEFT JOIN e x ON x.n = e.n AND x.m = t.note WHERE e.n < 9) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with a LEFT JOIN that reads the row, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e LEFT JOIN e x ON x.n = e.n AND x.m = t.note WHERE e.n < 9) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with an EXISTS that reads the row alone, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e WHERE EXISTS (SELECT 1 FROM e x WHERE x.m = t.note)) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with an EXISTS that reads the row alone, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e WHERE EXISTS (SELECT 1 FROM e x WHERE x.m = t.note)) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with the row's own value, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT t.k FROM e WHERE e.n = t.id AND EXISTS (SELECT 1 FROM e x WHERE x.n = t.id))
+s1: COMMIT
+== UPDATE, an IN with the row's own value, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT t.k FROM e WHERE e.n = t.id AND EXISTS (SELECT 1 FROM e x WHERE x.n = t.id))
+s1: COMMIT
+== UPDATE, an IN with CASE WHEN true, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE CASE WHEN true THEN t.k IN (SELECT DISTINCT e.k FROM e WHERE e.m = t.note) ELSE false END RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with CASE WHEN true, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE CASE WHEN true THEN t.k IN (SELECT DISTINCT e.k FROM e WHERE e.m = t.note) ELSE false END RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with a function around it, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE same(t.k IN (SELECT e.k FROM e WHERE e.m = t.note)) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with a function around it, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE same(t.k IN (SELECT e.k FROM e WHERE e.m = t.note)) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with a WITH, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (WITH c AS (SELECT * FROM e) SELECT c.k FROM c WHERE c.m = t.note) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with a WITH, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (WITH c AS (SELECT * FROM e) SELECT c.k FROM c WHERE c.m = t.note) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with a UNION ALL, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note UNION ALL SELECT e.k + 50 FROM e) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with a UNION ALL, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note UNION ALL SELECT e.k + 50 FROM e) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with a DISTINCT FROM sub-select, the condition above it, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT y.k FROM (SELECT DISTINCT k, m FROM e) y WHERE y.m = t.note) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with a DISTINCT FROM sub-select, the condition above it, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT y.k FROM (SELECT DISTINCT k, m FROM e) y WHERE y.m = t.note) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an EXISTS with a join in its FROM that reads the row, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE EXISTS (SELECT 1 FROM e JOIN e x ON x.n = e.n AND e.m = t.note WHERE e.k = t.k) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an EXISTS with a join in its FROM that reads the row, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE EXISTS (SELECT 1 FROM e JOIN e x ON x.n = e.n AND e.m = t.note WHERE e.k = t.k) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an EXISTS with a function of the row in its FROM, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE EXISTS (SELECT 1 FROM ek(t.note) y WHERE y.k = t.k) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an EXISTS with a function of the row in its FROM, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE EXISTS (SELECT 1 FROM ek(t.note) y WHERE y.k = t.k) RETURNING id, k, amount, note
+s1: COMMIT
+== FOR UPDATE, an IN with a LEFT JOIN, the condition above it, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: SELECT id, k, note FROM t WHERE t.k IN (SELECT e.k FROM e LEFT JOIN e x ON x.n = e.n + 1 WHERE e.m = t.note) ORDER BY id FOR UPDATE
+s1: COMMIT
+== FOR UPDATE, an IN with a LEFT JOIN, the condition above it, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: SELECT id, k, note FROM t WHERE t.k IN (SELECT e.k FROM e LEFT JOIN e x ON x.n = e.n + 1 WHERE e.m = t.note) ORDER BY id FOR UPDATE
+s1: COMMIT
+== FOR UPDATE, an IN with a LEFT JOIN that reads the row, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: SELECT id, k, note FROM t WHERE t.k IN (SELECT e.k FROM e LEFT JOIN e x ON x.n = e.n AND x.m = t.note WHERE e.n < 9) ORDER BY id FOR UPDATE
+s1: COMMIT
+== FOR UPDATE, an IN with a LEFT JOIN that reads the row, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: SELECT id, k, note FROM t WHERE t.k IN (SELECT e.k FROM e LEFT JOIN e x ON x.n = e.n AND x.m = t.note WHERE e.n < 9) ORDER BY id FOR UPDATE
+s1: COMMIT
+== FOR UPDATE, an IN with an EXISTS that reads the row alone, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: SELECT id, k, note FROM t WHERE t.k IN (SELECT e.k FROM e WHERE EXISTS (SELECT 1 FROM e x WHERE x.m = t.note)) ORDER BY id FOR UPDATE
+s1: COMMIT
+== FOR UPDATE, an IN with the row's own value, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: SELECT id, k, note FROM t WHERE t.k IN (SELECT t.k FROM e WHERE e.n = t.id AND EXISTS (SELECT 1 FROM e x WHERE x.n = t.id)) ORDER BY id FOR UPDATE
+s1: COMMIT
+== FOR UPDATE, an IN with the row's own value, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: SELECT id, k, note FROM t WHERE t.k IN (SELECT t.k FROM e WHERE e.n = t.id AND EXISTS (SELECT 1 FROM e x WHERE x.n = t.id)) ORDER BY id FOR UPDATE
+s1: COMMIT
+== FOR UPDATE, an IN with CASE WHEN true, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: SELECT id, k, note FROM t WHERE CASE WHEN true THEN t.k IN (SELECT DISTINCT e.k FROM e WHERE e.m = t.note) ELSE false END ORDER BY id FOR UPDATE
+s1: COMMIT
+== FOR UPDATE, an IN with CASE WHEN true, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: SELECT id, k, note FROM t WHERE CASE WHEN true THEN t.k IN (SELECT DISTINCT e.k FROM e WHERE e.m = t.note) ELSE false END ORDER BY id FOR UPDATE
+s1: COMMIT
+== FOR UPDATE, an IN with a function around it, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: SELECT id, k, note FROM t WHERE same(t.k IN (SELECT e.k FROM e WHERE e.m = t.note)) ORDER BY id FOR UPDATE
+s1: COMMIT
+== FOR UPDATE, an IN with a function around it, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: SELECT id, k, note FROM t WHERE same(t.k IN (SELECT e.k FROM e WHERE e.m = t.note)) ORDER BY id FOR UPDATE
+s1: COMMIT
+== FOR UPDATE, an IN with a WITH, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: SELECT id, k, note FROM t WHERE t.k IN (WITH c AS (SELECT * FROM e) SELECT c.k FROM c WHERE c.m = t.note) ORDER BY id FOR UPDATE
+s1: COMMIT
+== FOR UPDATE, an IN with a UNION ALL, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: SELECT id, k, note FROM t WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note UNION ALL SELECT e.k + 50 FROM e) ORDER BY id FOR UPDATE
+s1: COMMIT
+== FOR UPDATE, an IN with a UNION ALL, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: SELECT id, k, note FROM t WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note UNION ALL SELECT e.k + 50 FROM e) ORDER BY id FOR UPDATE
+s1: COMMIT
+== FOR UPDATE, an IN with a DISTINCT FROM sub-select, the condition above it, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: SELECT id, k, note FROM t WHERE t.k IN (SELECT y.k FROM (SELECT DISTINCT k, m FROM e) y WHERE y.m = t.note) ORDER BY id FOR UPDATE
+s1: COMMIT
+== FOR UPDATE, an IN with a DISTINCT FROM sub-select, the condition above it, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: SELECT id, k, note FROM t WHERE t.k IN (SELECT y.k FROM (SELECT DISTINCT k, m FROM e) y WHERE y.m = t.note) ORDER BY id FOR UPDATE
+s1: COMMIT
+== FOR UPDATE, an EXISTS with a join in its FROM that reads the row, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: SELECT id, k, note FROM t WHERE EXISTS (SELECT 1 FROM e JOIN e x ON x.n = e.n AND e.m = t.note WHERE e.k = t.k) ORDER BY id FOR UPDATE
+s1: COMMIT
+== FOR UPDATE, an EXISTS with a join in its FROM that reads the row, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: SELECT id, k, note FROM t WHERE EXISTS (SELECT 1 FROM e JOIN e x ON x.n = e.n AND e.m = t.note WHERE e.k = t.k) ORDER BY id FOR UPDATE
+s1: COMMIT
+== FOR UPDATE, an EXISTS with a function of the row in its FROM, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: SELECT id, k, note FROM t WHERE EXISTS (SELECT 1 FROM ek(t.note) y WHERE y.k = t.k) ORDER BY id FOR UPDATE
+s1: COMMIT
+== FOR UPDATE, an EXISTS with a function of the row in its FROM, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: SELECT id, k, note FROM t WHERE EXISTS (SELECT 1 FROM ek(t.note) y WHERE y.k = t.k) ORDER BY id FOR UPDATE
+s1: COMMIT
+== UPDATE, an IN with a condition beside an EXISTS, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note AND EXISTS (SELECT 1 FROM e x WHERE x.k = e.k)) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with a condition beside an EXISTS, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note AND EXISTS (SELECT 1 FROM e x WHERE x.k = e.k)) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with a condition beside a NOT EXISTS, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note AND NOT EXISTS (SELECT 1 FROM e x WHERE x.k = e.k + 40)) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with a condition beside a NOT EXISTS, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note AND NOT EXISTS (SELECT 1 FROM e x WHERE x.k = e.k + 40)) RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with a cast around it, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE (t.k IN (SELECT DISTINCT e.k FROM e WHERE e.m = t.note))::bool RETURNING id, k, amount, note
+s1: COMMIT
+== UPDATE, an IN with a cast around it, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: UPDATE t SET amount = amount + 1000 WHERE (t.k IN (SELECT DISTINCT e.k FROM e WHERE e.m = t.note))::bool RETURNING id, k, amount, note
+s1: COMMIT
+== FOR UPDATE, an IN with a condition beside an EXISTS, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: SELECT id, k, note FROM t WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note AND EXISTS (SELECT 1 FROM e x WHERE x.k = e.k)) ORDER BY id FOR UPDATE
+s1: COMMIT
+== FOR UPDATE, an IN with a condition beside a NOT EXISTS, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: SELECT id, k, note FROM t WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note AND NOT EXISTS (SELECT 1 FROM e x WHERE x.k = e.k + 40)) ORDER BY id FOR UPDATE
+s1: COMMIT
+== FOR UPDATE, an IN with a cast around it, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+s2: SELECT id, k, note FROM t WHERE (t.k IN (SELECT DISTINCT e.k FROM e WHERE e.m = t.note))::bool ORDER BY id FOR UPDATE
+s1: COMMIT
+== FOR UPDATE, an IN with a cast around it, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s1: BEGIN
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+s2: SELECT id, k, note FROM t WHERE (t.k IN (SELECT DISTINCT e.k FROM e WHERE e.m = t.note))::bool ORDER BY id FOR UPDATE
 s1: COMMIT

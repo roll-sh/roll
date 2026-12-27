@@ -22,6 +22,7 @@ mod libc;
 #[rustfmt::skip]
 mod tables;
 
+use crate::catalog::names::SearchPath;
 use crate::error::{Error, Result, code};
 use crate::types::Value;
 use crate::types::regex::Strategy;
@@ -1020,7 +1021,7 @@ pub fn nondeterministic_search_error() -> Error {
 pub fn exists(cat: &crate::catalog::Catalog, names: &[String]) -> bool {
     match names {
         [name] => def_by_name(cat, name).is_some(),
-        [_, ..] => resolve(cat, &[], names).is_some(),
+        [_, ..] => resolve(cat, &SearchPath::engine([]), names).is_ok_and(|d| d.is_some()),
         [] => false,
     }
 }
@@ -1028,9 +1029,9 @@ pub fn exists(cat: &crate::catalog::Catalog, names: &[String]) -> bool {
 /// `get_collation_oid`: a (possibly schema-qualified) collation name through the search path.
 pub fn resolve(
     cat: &crate::catalog::Catalog,
-    search_path: &[String],
+    search_path: &SearchPath,
     names: &[String],
-) -> Option<CollationDef> {
+) -> Result<Option<CollationDef>> {
     let in_schema = |ns: u32, name: &str| -> Option<CollationDef> {
         if ns == crate::catalog::PG_CATALOG_OID
             && let Some(d) = static_by_name(name)
@@ -1042,14 +1043,12 @@ pub fn resolve(
             .find(|d| d.namespace == ns && d.name == name)
             .map(|d| (**d).clone())
     };
-    match names {
-        [name] => cat
-            .effective_path(search_path)
-            .into_iter()
-            .find_map(|ns| in_schema(ns, name)),
-        [.., schema, name] => in_schema(cat.schema_by_name(schema)?.oid, name),
-        [] => None,
-    }
+    let (schema, name) = match names {
+        [name] => (None, name),
+        [.., schema, name] => (Some(schema.as_str()), name),
+        [] => return Ok(None),
+    };
+    Ok(search_path.schemas_for(cat, schema)?.into_iter().find_map(|ns| in_schema(ns, name)))
 }
 
 /// The "does not exist" error of a collation name.

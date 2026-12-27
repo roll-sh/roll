@@ -14,8 +14,8 @@ const n = (x: number) => x.toLocaleString("en-US");
 function Fact({ value, label, title }: { value: string; label: string; title?: string }) {
   return (
     <div className="min-w-0" title={title}>
-      <dd className="font-mono text-[15px] tabular-nums">{value}</dd>
-      <dt className="text-[11.5px] text-subtle">{label}</dt>
+      <dd className="text-[17px] font-medium tracking-[-0.02em] tabular-nums">{value}</dd>
+      <dt className="text-[12.5px] text-muted">{label}</dt>
     </div>
   );
 }
@@ -26,7 +26,7 @@ export function CiHealth({ repo, green, counters }: { repo: string; green: Green
   if (!green?.green && spared === 0) return null;
   const commit = green?.green;
   return (
-    <section aria-label="Where it stands" className="flex flex-wrap items-center justify-between gap-x-10 gap-y-4 rounded-xl border border-line bg-panel px-5 py-4">
+    <section aria-label="Where it stands" className="flex flex-wrap items-center justify-between gap-x-10 gap-y-4">
       {commit && (
         <div className="flex min-w-0 gap-2.5">
           {green.broken.length > 0 ? <CircleAlert className="mt-0.5 size-4 shrink-0 text-danger" strokeWidth={1.5} /> : <CircleCheck className="mt-0.5 size-4 shrink-0 text-ok" strokeWidth={1.5} />}

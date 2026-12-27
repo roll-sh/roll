@@ -71,7 +71,7 @@ function Back({ start, end }: { start: number; end: number }) {
               disabled={!!busy?.says || moment.off}
               onClick={() => {
                 setDraft({ from: branch, at });
-                go({ place: null });
+                go({ place: "branches" });
               }}
             >
               <GitBranch />

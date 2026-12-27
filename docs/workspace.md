@@ -87,7 +87,7 @@ in it are made of the same header, search, row and foot (`pick-row.tsx`): a row 
 quiet note, and what a click does is said only on the row under the pointer.
 
 What's there already opens as its page over the canvas (`components/resource/`), the project's
-secrets too. Only Postgres opens in the sheet at the right (`inspector.tsx`), beside its card.
+secrets too.
 
 ### Repositories
 

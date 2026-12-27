@@ -20,8 +20,9 @@ import { WatchButton } from "./watch";
 
 const ConnectDialog = lazy(() => import("./connect-dialog"));
 
-const raised =
-  "flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-line bg-panel px-2.5 text-[12.5px] text-muted transition-colors duration-150 hover:border-line-2 hover:text-fg";
+const button =
+  "flex shrink-0 items-center gap-1.5 border border-line bg-panel px-2.5 text-[12.5px] text-muted transition-colors duration-150 hover:border-line-2 hover:text-fg";
+const raised = `${button} h-7 rounded-md`;
 
 /**
  * The repo in the header's crumbs, the page's one name for it: `owner / repo`, whether the world
@@ -159,15 +160,15 @@ function Clone({ repo }: { repo: Repo }) {
 }
 
 /** How a change opens: push a branch (or ask the API); roll opens it and lands it. */
-function NewChange({ repo }: { repo: Repo }) {
+/** `inside`: in the dashboard's top row, which on a phone has no room for it (the pull requests say the same). */
+export function NewChange({ repo, inside = false }: { repo: Repo; inside?: boolean }) {
   const branch = "my-change";
   return (
     <Dropdown
-      className={raised}
+      className={inside ? `flex h-8 shrink-0 items-center gap-2 rounded-lg px-2 text-[13px] text-muted transition-colors duration-150 hover:bg-fg/[0.06] hover:text-fg @max-[56rem]/rp:w-8 @max-[56rem]/rp:justify-center @max-[56rem]/rp:px-0 @max-[47.5rem]/rp:size-10 @max-[30rem]/rp:hidden` : raised}
       label={
         <>
-          <GitPullRequestCreate className="size-3.5" /> <span className="@max-[60rem]/bar:hidden">New pull request</span>
-          <span className="sr-only @min-[60rem]/bar:hidden">New pull request</span>
+          <GitPullRequestCreate className="size-3.5" /> <span className={inside ? "@max-[56rem]/rp:sr-only" : "@max-[60rem]/bar:sr-only"}>New pull request</span>
         </>
       }
     >

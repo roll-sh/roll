@@ -6,6 +6,7 @@ import { subscribe, type Change, type ChangesetSummary, type CiView, type Queue,
 import { beganEarlier, forgetAsks } from "@/lib/html-asks";
 import { ahead, Looking, setKnown, useKnown, type Heard } from "@/lib/known";
 import type { Logo } from "@/lib/logos";
+import { viewerHome } from "@/lib/repo-data";
 import { ApiError, callQuiet } from "@/lib/roll-api";
 import { headOf, type Broken } from "./landings";
 
@@ -29,11 +30,19 @@ export const far = { pulls: 200, commits: 500 };
 
 /** What the overview shows first. Four plain reads of the repository, which wake nothing and are written nowhere. */
 export function repoAhead(ref: string) {
-  ahead(pathOf(ref));
+  ahead(pathOf(ref), async () => {
+    const repo = await callQuiet<Repo>(pathOf(ref));
+    if (repo.head) ahead(homeOf(ref), () => viewerHome(repo));
+    return repo;
+  });
   ahead(openPath(ref), () => pulls(openPath(ref)));
   ahead(landedPath(ref, near.pulls), () => pulls(landedPath(ref, near.pulls)));
   ahead(logPath(ref, near.commits), () => commits(logPath(ref, near.commits)));
 }
+
+const homeOf = (ref: string) => `${pathOf(ref)}#home`;
+/** Its files and README on the default branch, and the latest release. */
+export const useHome = (ref: string, repo: Repo | undefined) => useKnown(repo && headOf(repo) ? homeOf(ref) : null, { every: 300_000, read: () => viewerHome(repo!) });
 
 export type Repository = ReturnType<typeof useRepository>;
 /** Everything the overview reads, asked again when the repository says that something happened. */

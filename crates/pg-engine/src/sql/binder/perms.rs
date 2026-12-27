@@ -460,34 +460,6 @@ impl Binder<'_, '_> {
         }
     }
 
-    /// USAGE on an explicitly named schema (name lookups through it fail otherwise).
-    pub(crate) fn check_schema_usage(&self, schema: &str, loc: i32) -> Result<()> {
-        let Some(s) = self.cat.schema_by_name(schema) else {
-            return Ok(());
-        };
-        let me = self.ctx.current_user();
-        if self.cat.is_superuser(me) {
-            return Ok(());
-        }
-        // pg_namespace_aclcheck: the session's own temporary schema (`pg_temp`) is usable.
-        if schema == "pg_temp" || s.name == self.ctx.sess.temp_schema() {
-            return Ok(());
-        }
-        let (p, _) = self
-            .cat
-            .obj_mask(ObjKind::Schema, s.oid, me, self.ctx.db_owner());
-        if p & acl::USAGE == 0 {
-            return Err(super::ast::with_pos(
-                Error::new(
-                    code::INSUFFICIENT_PRIVILEGE,
-                    format!("permission denied for schema {schema}"),
-                ),
-                loc,
-            ));
-        }
-        Ok(())
-    }
-
     /// Check what the bound statement needs, as the current user.
     pub fn check_perms(&self) -> Result<()> {
         check(&self.perms, self.ctx)

@@ -80,9 +80,21 @@ enum Adds {
     Rows,
 }
 
+/// A UNION ALL, in FROM or of an IN: PostgreSQL merges its arms into the query without a mark (pull_up_simple_union_all), and a recheck
+/// reads them again whole.
+fn union_all(p: &Plan) -> bool {
+    match p {
+        Plan::Append { inh: None, pw: None, .. } => true,
+        Plan::SetOp { kind, all, .. } => *all && *kind == crate::sql::plan::SetOpKind::Union,
+        Plan::Barrier { input, secure: false, .. } | Plan::Project { input, .. } => union_all(input),
+        _ => false,
+    }
+}
+
 /// Whether `p` is a source of no table's rows to a level `key` goes through with `adds`: it isn't looked into.
 fn opaque(p: &Plan, adds: Adds) -> bool {
     match p {
+        p if adds == Adds::Rows && union_all(p) => false,
         Plan::Values { .. }
         | Plan::FunctionScan { .. }
         | Plan::PlCall { .. }
@@ -425,20 +437,14 @@ pub fn with_rows(plan: &Plan) -> Option<(Plan, RowMarks)> {
 
 /// Whether a sub-select of the level's WHERE clause was made a join of it (pull_up_sublinks).
 pub fn pulled_up(source: &Plan) -> bool {
+    fn unique(p: &Plan) -> bool {
+        matches!(p, Plan::Distinct { .. }) || matches!(p, Plan::Project { input, .. } if unique(input))
+    }
     match source {
         Plan::Join { kind: JoinKind::Semi, .. } => true,
-        Plan::Join { left, right, .. } => [left, right].into_iter().any(|p| matches!(&**p, Plan::Distinct { .. }) || pulled_up(p)),
+        Plan::Join { left, right, .. } => [left, right].into_iter().any(|p| unique(p) || pulled_up(p)),
         Plan::Filter { input, .. } | Plan::Project { input, .. } | Plan::Sort { input, .. } | Plan::Context { input, .. } => pulled_up(input),
         Plan::With { body, .. } => pulled_up(body),
-        _ => false,
-    }
-}
-
-/// Whether the level has CTEs of its own.
-pub fn has_ctes(p: &Plan) -> bool {
-    match p {
-        Plan::With { .. } => true,
-        Plan::Filter { input, .. } | Plan::Project { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Context { input, .. } => has_ctes(input),
         _ => false,
     }
 }
@@ -488,6 +494,7 @@ fn copied_up(input: &Arc<Plan>) -> Option<(Arc<Plan>, Copies)> {
 pub fn pinned(plan: &Plan, copies: &Copies, row: &[crate::types::Value]) -> Plan {
     fn go(p: &Plan, adds: Adds, copies: &mut std::slice::Iter<'_, RowCopy>, row: &[crate::types::Value]) -> Plan {
         match p {
+            p if adds == Adds::Rows && union_all(p) => p.clone(),
             p if opaque(p, adds) => {
                 let ncols = crate::sql::binder::plan_width(p);
                 let Some(c) = (ncols > 0).then(|| copies.next()).flatten() else { return p.clone() };
@@ -697,6 +704,7 @@ fn key(p: &Plan, adds: Adds) -> Option<Keyed> {
             (p, map, vec![key])
         }
         Plan::One | Plan::Empty { .. } => (p.clone(), ident(w), Vec::new()),
+        p if adds == Adds::Rows && union_all(p) => (p.clone(), ident(w), Vec::new()),
         // Sources of no table's rows (a subquery planned apart, a function, VALUES, a CTE): nothing to lock or
         // re-read; their rows as they were joined, to recheck a locked row beside.
         p if opaque(p, adds) => {
@@ -707,7 +715,8 @@ fn key(p: &Plan, adds: Adds) -> Option<Keyed> {
         // itself takes a lock): like a semi join's inner side, its relations' reference marks
         // are nothing to lock (Postgres's HashAggregate carries their ctids through
         // ungrouped, for EvalPlanQual), so the level's rows are locked above the join.
-        Plan::Distinct { input, on: None, .. } if !has_marks(input) => (p.clone(), ident(w), Vec::new()),
+        // (Grouped on some of its columns too, the inner side a join: the others are passed through.)
+        Plan::Distinct { input, .. } if !has_marks(input) => (p.clone(), ident(w), Vec::new()),
         Plan::Filter { input, pred } => {
             let (i, map, keys) = key(input, adds)?;
             let pred = remap(pred, &map);
@@ -762,7 +771,11 @@ fn key(p: &Plan, adds: Adds) -> Option<Keyed> {
             )
         }
         Plan::ProjectSet { input, exprs, srfs } => {
-            let (i, map, keys) = key(input, adds)?;
+            let (i, mut map, keys) = key(input, adds)?;
+            // (What the functions return comes after the input's columns.)
+            let (was, now) = (crate::sql::binder::plan_width(input), crate::sql::binder::plan_width(&i));
+            map.extend(map.len()..was);
+            map.extend((0..srfs.len()).map(|j| now + j));
             let mut out: Vec<Expr> = exprs.iter().map(|e| remap(e, &map)).collect();
             let srfs = srfs
                 .iter()
@@ -846,14 +859,27 @@ fn key(p: &Plan, adds: Adds) -> Option<Keyed> {
             inh: inh @ Some(_),
             ..
         } => {
-            let mut out = Vec::with_capacity(inputs.len());
-            let mut first: Option<(Vec<usize>, Key)> = None;
+            let mut members = Vec::with_capacity(inputs.len());
             for i in inputs {
                 let (p, map, mut keys) = key(i, adds)?;
                 if keys.len() != 1 {
                     return None;
                 }
-                let k = keys.pop().unwrap();
+                members.push((i, p, map, keys.pop().unwrap()));
+            }
+            // (One row for them all: a parent's own scan has its key before the system columns read, a child's, behind the
+            // projection to the parent's columns, after them. The columns as they were, then the key.)
+            let same = members.windows(2).all(|m| m[0].2 == m[1].2 && m[0].3.col == m[1].3.col);
+            let mut out = Vec::with_capacity(inputs.len());
+            let mut first: Option<(Vec<usize>, Key)> = None;
+            for (i, mut p, mut map, mut k) in members {
+                if !same {
+                    let types = super::analyzejoins::col_types(&p);
+                    let mut exprs: Vec<Expr> = map.iter().take(w).map(|&c| Expr::Col(c, types.get(c).cloned().unwrap_or(DataType::Unknown))).collect();
+                    exprs.push(Expr::Col(k.col, DataType::Bytea));
+                    (map, k.col) = (ident(w), w);
+                    p = Plan::Project { input: Arc::new(p), exprs };
+                }
                 match &mut first {
                     Some((m, f)) if *m != map || f.col != k.col || f.lock != k.lock => return None,
                     Some((_, f)) => {
@@ -888,8 +914,10 @@ fn key(p: &Plan, adds: Adds) -> Option<Keyed> {
             nright,
             meta,
         } => {
-            // (The row a semi join finds has a mark as well.)
-            let found = adds == Adds::Rows && *kind == JoinKind::Semi;
+            // (The row a semi join finds has a mark as well. One that compares nothing with its other side, an EXISTS that reads the
+            // statement's row alone, is a sub-plan in PostgreSQL: asked again.)
+            let tied = cond.is_some() || hash.is_some() || !params.is_empty();
+            let found = adds == Adds::Rows && *kind == JoinKind::Semi && tied;
             let semi = matches!(kind, JoinKind::Semi | JoinKind::Anti) && !found;
             let (l, lmap, lkeys) = key(left, adds)?;
             // (A semi / anti join returns no row of its inner side.)

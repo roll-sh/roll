@@ -36,9 +36,6 @@ pub struct Cursor {
     pub keys: Option<(u32, Vec<Arc<[u8]>>)>,
     /// A streamed cursor keeps only the key at its current position.
     current_key: Option<Arc<[u8]>>,
-    /// The first multi-scan key identifies duplicate locking references independently
-    /// of whether earlier rows have been discarded.
-    multi_reference: Option<Arc<[u8]>>,
     /// The executor's position: 0 = before the first row, k = on row k, rows.len()+1 = after
     /// the last (once the query is known to be done).
     pub pos: usize,
@@ -79,10 +76,11 @@ pub struct Cursor {
     pub rels: Vec<u32>,
     /// Its query locks rows (FOR UPDATE / SHARE).
     pub row_marks: bool,
-    /// Without row locks, when its plan as PostgreSQL builds it decides it (a sort, an
-    /// Append: `explain::cursor_plan`): the tables `WHERE CURRENT OF` finds a row of, once
-    /// per scan (search_plan_tree).
+    /// Without row locks: the tables `WHERE CURRENT OF` finds a row of, once per scan (search_plan_tree): `direct_scans`,
+    /// or by the plan as PostgreSQL builds it where that decides (a sort, an Append: `explain::cursor_plan`).
     pub simple: Option<Vec<u32>>,
+    /// `marked_tables` of its plan.
+    marks: Vec<u32>,
     /// `rows` are in the order a btree scan started afresh backward from the end reads them
     /// (`restart_scan`), reversed.
     turned: bool,
@@ -687,7 +685,6 @@ impl Cursor {
             plain: false,
             keys: key_table.map(|t| (t, Vec::new())),
             current_key: None,
-            multi_reference: None,
             pos: 0,
             portal_pos: 0,
             at_start: true,
@@ -708,6 +705,7 @@ impl Cursor {
             rels: Vec::new(),
             row_marks: false,
             simple: None,
+            marks: Vec::new(),
             turned: false,
             paged: None,
         };
@@ -731,6 +729,8 @@ impl Cursor {
         c.projected = lazy.project.is_some();
         c.plain = lazy.project.is_none() && lazy.qual.is_none() && !lazy.fill;
         c.rerun = scroll && c.plain && lazy.coerce.is_none() && replayable(&lazy.plan);
+        c.marks = marked_tables(&lazy.plan);
+        c.simple = if c.marks.is_empty() { direct_scans(&lazy.plan) } else { None };
         c.lazy = Some(lazy);
         c
     }
@@ -750,9 +750,6 @@ impl Cursor {
                 }
                 None => Arc::from(&[][..]),
             };
-            if self.multi_reference.is_none() && key.starts_with(&MULTI_KEY) {
-                self.multi_reference = Some(key.clone());
-            }
             keys.push(key);
         }
         self.rows.push(r);
@@ -859,9 +856,6 @@ impl Cursor {
                     keys[i] = multi_key(&a.items)
                 }
                 _ => {}
-            }
-            if self.multi_reference.is_none() && keys[i].starts_with(&MULTI_KEY) {
-                self.multi_reference = Some(keys[i].clone());
             }
         }
         let r = ex.coerce(r, ctx)?;
@@ -1465,7 +1459,6 @@ impl Cursor {
         Ok(())
     }
 
-    /// The storage key of the current row in `table` (`WHERE CURRENT OF`).
     /// The storage key of the row the cursor is on, for `WHERE CURRENT OF` in a scan of
     /// `table` (execCurrentOf); None when that row is another member's of the inheritance
     /// tree the cursor reads.
@@ -1476,84 +1469,44 @@ impl Cursor {
         table_name: &str,
         cat: &crate::catalog::Catalog,
     ) -> Result<Option<Arc<[u8]>>> {
+        let refused = |what: String| Err(Error::new(code::INVALID_CURSOR_STATE, format!("cursor \"{name}\" {what}")));
         // A holdable cursor's rows are a store once its transaction has committed; a failed
         // portal has no executor either (execCurrentOf: no QueryDesc).
         if (self.hold && self.lazy.is_none()) || self.failed {
-            return Err(Error::new(
-                code::INVALID_CURSOR_STATE,
-                format!("cursor \"{name}\" is held from a previous transaction"),
-            ));
+            return refused("is held from a previous transaction".into());
         }
-        let not_simple = || {
-            Error::new(
-                code::INVALID_CURSOR_STATE,
-                if self.row_marks {
-                    format!(
-                        "cursor \"{name}\" does not have a FOR UPDATE/SHARE reference to table \"{table_name}\""
-                    )
-                } else {
-                    format!(
-                        "cursor \"{name}\" is not a simply updatable scan of table \"{table_name}\""
-                    )
-                },
-            )
-        };
-        let Some((t, keys)) = &self.keys else {
-            return Err(not_simple());
-        };
-        if let Some(simple) = &self.simple
-            && simple.iter().filter(|o| **o == table).count() != 1
-        {
-            return Err(not_simple());
+        // (Of this table itself, not of its tree: a partition the plan left out is an error, one that didn't
+        // give the row isn't.)
+        let locked = !self.marks.is_empty();
+        let references = self.marks.iter().filter(|o| **o == table).count();
+        if references > 1 {
+            return refused(format!("has multiple FOR UPDATE/SHARE references to table \"{table_name}\""));
         }
-        // Several locking scans (`marked_keyed_plan`): the one of this table.
-        let of_table = |k: &[u8]| {
-            k.get(..4).is_some_and(|b| {
-                let o = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
-                o == table || cat.inheritors(o).contains(&table) || cat.inheritors(table).contains(&o)
-            })
+        let found = match (&self.keys, &self.simple) {
+            (None, _) => None,
+            (Some((_, keys)), _) if locked => (references == 1).then_some(keys),
+            (Some((_, keys)), Some(scans)) => (scans.iter().filter(|o| **o == table).count() == 1).then_some(keys),
+            (Some((t, keys)), None) => (*t == table || cat.inheritors(*t).contains(&table)).then_some(keys),
         };
-        if *t == 0 {
-            let marked = |k: &[u8]| split_multi_key(k).into_iter().filter(|x| of_table(x)).count();
-            match self.multi_reference.as_ref().map(|k| marked(k)) {
-                Some(0) => return Err(not_simple()),
-                None | Some(1) => {}
-                Some(_) => {
-                    return Err(Error::new(
-                        code::INVALID_CURSOR_STATE,
-                        format!(
-                            "cursor \"{name}\" has multiple FOR UPDATE/SHARE references to table \"{table_name}\""
-                        ),
-                    ));
-                }
-            }
-        // (A plan that decided it, `simple`, found the table's scan: an Append's member.)
-        } else if self.simple.is_none() && *t != table && !cat.inheritors(*t).contains(&table) {
-            return Err(not_simple());
-        }
+        let Some(keys) = found else {
+            return match locked {
+                true => refused(format!("does not have a FOR UPDATE/SHARE reference to table \"{table_name}\"")),
+                false => refused(format!("is not a simply updatable scan of table \"{table_name}\"")),
+            };
+        };
         if self.pos == 0 || self.pos > self.produced() {
-            return Err(Error::new(
-                code::INVALID_CURSOR_STATE,
-                format!("cursor \"{name}\" is not positioned on a row"),
-            ));
+            return refused("is not positioned on a row".into());
         }
         let key = if self.pos <= self.base {
             self.current_key.clone().ok_or_else(|| crate::error::internal("missing cursor current key"))?
         } else {
             keys[self.pos - 1 - self.base].clone()
         };
-        let key: Arc<[u8]> = if key.starts_with(&MULTI_KEY) {
-            match split_multi_key(&key).into_iter().find(|k| of_table(k)) {
-                Some(k) => Arc::from(k),
-                None => return Err(not_simple()),
-            }
-        } else {
-            key
-        };
-        let of = key
-            .get(..4)
-            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
-        Ok((of.is_none_or(|o| o == table)).then_some(key))
+        let of_table = |k: &[u8]| k.get(..4).is_none_or(|b| b == table.to_be_bytes());
+        Ok(match key.starts_with(&MULTI_KEY) {
+            true => split_multi_key(&key).into_iter().find(|k| of_table(k)).map(Arc::from),
+            false => of_table(&key).then_some(key),
+        })
     }
 }
 
@@ -2338,6 +2291,47 @@ pub fn check_read_only(s: &pb::DeclareCursorStmt) -> Result<()> {
         return Ok(());
     };
     Err(Error::new(code, msg).detail(format!("{detail} cursors must be READ ONLY.")))
+}
+
+/// The tables whose rows `plan` locks, once per reference (es_rowmarks of those that take a lock): each member of an
+/// inheritance tree the plan reads.
+fn marked_tables(plan: &Plan) -> Vec<u32> {
+    fn go(p: &Plan, out: &mut Vec<u32>) {
+        match p {
+            Plan::LockRows { input, marks, .. } => {
+                out.extend(marks.iter().filter(|m| m.lock.is_some()).flat_map(|m| m.tables.iter().map(|t| t.oid)));
+                go(input, out);
+            }
+            Plan::Scan(s) if s.mark.is_some() => out.push(s.table.oid),
+            Plan::Filter { input, .. }
+            | Plan::Project { input, .. }
+            | Plan::Sort { input, .. }
+            | Plan::Limit { input, .. }
+            | Plan::Barrier { input, .. }
+            | Plan::Context { input, .. }
+            | Plan::With { body: input, .. } => go(input, out),
+            Plan::Append { inputs, .. } => inputs.iter().for_each(|p| go(p, out)),
+            Plan::Join { left, right, .. } => {
+                go(left, out);
+                go(right, out);
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    go(plan, &mut out);
+    out
+}
+
+/// The tables `plan` scans, once per scan, when nothing but an Append, a filter, a target list or a LIMIT is over them
+/// (search_plan_tree); None for another plan.
+fn direct_scans(plan: &Plan) -> Option<Vec<u32>> {
+    match plan {
+        Plan::Scan(s) => Some(vec![s.table.oid]),
+        Plan::Filter { input, .. } | Plan::Project { input, .. } | Plan::Limit { input, .. } | Plan::Barrier { input, .. } => direct_scans(input),
+        Plan::Append { inputs, .. } => Some(inputs.iter().map(|p| direct_scans(p)).collect::<Option<Vec<_>>>()?.concat()),
+        _ => None,
+    }
 }
 
 /// Whether a query locks the rows it reads: a LockRows node or a scan with a row mark.

@@ -1,6 +1,6 @@
 import { createFileRoute, notFound, redirect, useRouter } from "@tanstack/react-router";
 import type { ReactNode } from "react";
-import { CircleCheck, CircleDot, CircleSlash, GitPullRequest, LoaderCircle, type LucideIcon } from "lucide-react";
+import { GitPullRequest } from "lucide-react";
 import { ConversationView } from "@/components/bots/comments";
 import { MilestoneField } from "@/components/code/milestone-field";
 import { MuteToggle } from "@/components/code/mute-toggle";
@@ -8,10 +8,13 @@ import { BlockedByField } from "@/components/code/blocked-by";
 import { DelegateField } from "@/components/bots/delegate-field";
 import { GoalStrip, useGoal } from "@/components/bots/goal-strip";
 import { useConversation } from "@/components/bots/use-conversation";
-import { EditableBody, EditableTitle, IssueClose, LabelsField, PriorityField } from "@/components/code/edit-in-place";
+import { EditableBody, EditableTitle, LabelsField } from "@/components/code/edit-in-place";
+import { IssueClose } from "@/components/code/issue-close";
+import { PriorityField } from "@/components/code/priority-field";
 import { codeApi } from "@/lib/code-api";
 import { goalHref } from "@/lib/bot-goal";
 import { SourceBadge } from "@/components/code/shared";
+import { StateIcon } from "@/components/code/work-marks";
 import { Link } from "@/components/link";
 import { changeHref } from "@/components/repo/paths";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
@@ -21,13 +24,7 @@ import { or404 } from "@/lib/public-pages";
 import { ago } from "@/lib/time";
 import { canChange, useViewer } from "@/lib/viewer";
 
-const STATE: Record<WorkItem["state"], { label: string; icon: LucideIcon }> = {
-  open: { label: "Open", icon: CircleDot },
-  claimed: { label: "In progress", icon: LoaderCircle },
-  review: { label: "In review", icon: GitPullRequest },
-  done: { label: "Done", icon: CircleCheck },
-  closed: { label: "Closed", icon: CircleSlash },
-};
+const STATE: Record<WorkItem["state"], string> = { open: "To do", claimed: "In progress", review: "In review", done: "Done", closed: "Closed" };
 
 /**
  * One issue (`/{owner}/{repo}/work/{number}`), read by anyone who can read the repo: its
@@ -67,7 +64,6 @@ function IssuePage() {
   const bots = conv.state.status !== "absent";
   // A lead's goal: its strip above the comments, and the lead's comment links to the team view.
   const goal = useGoal(w.id, signedIn && conv.state.status === "ready");
-  const { label, icon: Icon } = STATE[w.state];
   // Its writers change it where it's shown (GitHub's, Linear's), then the page reads it again.
   const update = async (patch: Parameters<typeof codeApi.updateWork>[1]) => {
     await codeApi.updateWork(w.id, patch);
@@ -83,8 +79,8 @@ function IssuePage() {
           </h1>
         </EditableTitle>
         <div className="mt-3 flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-[13px] text-muted">
-          <span className="inline-flex h-6 items-center gap-1.5 rounded-full border border-line-2 px-2.5 text-[12px] text-fg/85">
-            <Icon className="size-3.5" />
+          <span className="inline-flex h-7 items-center gap-1.5 rounded-full border border-line-2 pr-3 pl-1.5 text-[12.5px] text-fg/85">
+            <StateIcon state={w.state} />
             {w.state === "closed" && w.duplicate_of ? (
               <>
                 Closed as duplicate of{" "}
@@ -93,7 +89,7 @@ function IssuePage() {
                 </Link>
               </>
             ) : (
-              label
+              STATE[w.state]
             )}
           </span>
           <span>
@@ -107,7 +103,7 @@ function IssuePage() {
             ) : (
               <>opened {ago(w.created_at, now)}</>
             )}
-            {w.updated_at - w.created_at > 60 && <> · updated {ago(w.updated_at, now)}</>}
+            {w.updated_at - w.created_at > 60 && <>, updated {ago(w.updated_at, now)}</>}
           </span>
           {w.source !== "native" && <SourceBadge source={w.source} url={w.github_url} />}
           {writer && (
@@ -124,7 +120,7 @@ function IssuePage() {
 
       <div className="grid gap-10 lg:grid-cols-[minmax(0,1fr)_17rem]">
         <div className="min-w-0 space-y-8">
-          <section className="rounded-xl border border-line bg-panel px-6 py-5">
+          <section>
             <EditableBody repo={w.repo} value={w.body} canEdit={writer} onSave={(body) => update({ body })} className="text-[14px]" />
           </section>
           {goal && <GoalStrip goal={goal} viewer={handle} />}
