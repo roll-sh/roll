@@ -1686,6 +1686,85 @@ async fn a_database_that_takes_no_writes() {
     assert_eq!(c.run("INSERT INTO t VALUES (5, 5); ALTER TABLE t ADD n INT; DROP TABLE t; CREATE USER x").await, "ok 1\nok 0\nok 0\nok 0");
 }
 
+/// An index is asked for numbers of another type than its column's, and finds what a look at every row finds: at bounds
+/// between two values, beyond the type's ends, and past 2^53, where several integers are one double.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_finds_numbers_of_every_type() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    let types = ["TINYINT", "TINYINT UNSIGNED", "SMALLINT", "MEDIUMINT", "INT", "INT UNSIGNED", "BIGINT", "BIGINT UNSIGNED", "DECIMAL(8,1)", "DECIMAL(30,10)", "DECIMAL(20,0)", "FLOAT", "DOUBLE", "YEAR"];
+    let values = ["0", "1", "2", "3", "4", "-1", "-3", "126", "127", "-128", "255", "2.5", "0.1", "0.3", "2147483647", "4294967295", "9007199254740991", "9007199254740992", "9007199254740993", "9007199254740994", "-9007199254740993", "9223372036854775807", "9223372036854775806", "-9223372036854775808", "18446744073709551615", "99999999999"];
+    let constants = [
+        "3e0", "2.5e0", "-0e0", "0e0", "1e30", "-1e30", "1e-300", "-1e-300", "1e300", "126.5e0", "127.5e0", "-128.4e0", "-128.6e0", "0.1e0", "0.3e0", "0.30000000000000004e0", "-0.4e0", "255.4e0", "4294967295e0",
+        "9007199254740991e0", "9007199254740992e0", "9007199254740994e0", "-9007199254740992e0", "9223372036854775807e0", "-9223372036854775808e0", "18446744073709551615e0", "3.0", "2.5", "-0.4", "9007199254740993.0", "9007199254740992.5", "99999999999", "99999999999.5", "1e40",
+        "18446744073709551616", "'3'", "'3.0'", "'2.5'", "'3e0'", "'3x'", "'9007199254740993'", "'9007199254740993.0'", "TRUE", "NULL",
+    ];
+    let mut wrong = String::new();
+    for ty in types {
+        // Each value by itself, and the column first and second in an index.
+        c.run(&format!("DROP TABLE IF EXISTS t; CREATE TABLE t (id INT PRIMARY KEY, a {ty}, one INT, KEY a (a), KEY d (a DESC), KEY b (one, a)); SET sql_mode = ''; INSERT INTO t VALUES {}; INSERT INTO t VALUES (99, NULL, 1); SET sql_mode = DEFAULT",
+            values.iter().enumerate().map(|(n, v)| format!("({n}, {v}, 1)")).collect::<Vec<_>>().join(", "))).await;
+        for v in constants {
+            c.run(&format!("SET @v = {v}")).await;
+            let ops = ["=", "<=>", "<", "<=", ">", ">="].map(|op| format!("a {op} #"));
+            for cond in ops.into_iter().chain(["a IN (#, 1)", "a IN (3e0, #, 3)", "a BETWEEN # AND 126.5e0", "a BETWEEN 0.5 AND #", "a > # AND a < 9007199254740993"].map(String::from)) {
+                for v in [v, "@v"] {
+                    let cond = cond.replace('#', v);
+                    let mut found = Vec::new();
+                    for (hint, first) in [("IGNORE INDEX (a, d, b)", ""), ("FORCE INDEX (a)", ""), ("FORCE INDEX (d)", ""), ("FORCE INDEX (b)", "one = 1e0 AND ")] {
+                        found.push(c.run(&format!("SELECT id FROM t {hint} WHERE {first}{cond} ORDER BY id")).await);
+                    }
+                    if found.iter().any(|f| *f != found[0]) {
+                        wrong += &format!("{ty}: {cond} ({v}): {found:?}\n");
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.lines().count(), wrong.lines().take(40).collect::<Vec<_>>().join("\n"));
+}
+
+/// And it keeps no other row from others. As many as 8.4.13 locks, or one more at a bound.
+#[tokio::test(flavor = "multi_thread")]
+async fn numbers_of_another_type_lock_their_rows() {
+    let s = Server::start().await;
+    let (mut c, mut other) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    c.run("CREATE TABLE i (id INT PRIMARY KEY, o INT, u INT UNSIGNED, b BIGINT, m DECIMAL(8,1), w DECIMAL(30,10), f FLOAT, a INT, c INT, KEY (o), KEY (u), KEY (b), KEY (m), KEY (w), KEY (f), KEY (a, c)); INSERT INTO i SELECT n, n % 100, n % 100, n % 100, n % 100 + 0.5, n % 100 + 0.5, n % 100 + 0.5, n % 10, n % 100 FROM (WITH RECURSIVE x AS (SELECT 1 n UNION ALL SELECT n + 1 FROM x WHERE n < 1000) SELECT n FROM x) d; ANALYZE TABLE i; SET @i = 3, @t = '3', @d = 3e0, @m = 3.0").await;
+    let mut wrong = String::new();
+    for (cond, most) in [
+        ("id = 3e0", 1), ("id <=> 3e0", 1), ("id IN (3e0, 7)", 2), ("id > 995.5e0", 5), ("id < 3e0", 3), ("id BETWEEN 2.5e0 AND 5.5e0", 4), ("id = 3.5e0", 0), ("id = 1e30", 0), ("o = 3e0", 10), ("o = 3.0", 10), ("o = 3.5", 0), ("o IN (3.0, 4)", 20), ("o > 97.5", 20), ("u = 3e0", 10), ("u = -1e0", 0),
+        ("b = 3e0", 10), ("b IN (3e0, 7)", 20), ("b = 9007199254740993e0", 0), ("b > 97.5e0", 20), ("m = 3.5e0", 10), ("m IN (3.5e0, 4.5)", 20), ("w = 3.5e0", 10), ("w > 98.4e0", 20), ("f = 3.5e0", 10), ("f = 3.5", 10), ("a = 3e0 AND c = 13e0", 10), ("a = 3 AND c > 80.5e0", 21), ("a = 3e0 AND c IN (13e0, 23)", 20),
+        ("o = @i", 10), ("o = @t", 10), ("o = @d", 10), ("o = @m", 10), ("id = @i", 1), ("b = @t", 10), ("o = '3.0'", 10), ("o = SQRT(9)", 10), ("NOT o > 1e0", 21),
+    ] {
+        for q in [format!("SELECT id FROM i WHERE {cond} FOR UPDATE"), format!("UPDATE i SET c = c + 1 WHERE {cond}"), format!("DELETE FROM i WHERE {cond}")] {
+            let said = c.run(&format!("BEGIN; {q}")).await;
+            let locked = 1000 - other.run("SELECT id FROM i FOR UPDATE SKIP LOCKED").await.lines().count();
+            c.run("ROLLBACK").await;
+            if locked > most {
+                wrong += &format!("{q}: {locked} locked, not {most} ({})\n", said.lines().next().unwrap_or(""));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+    // One that the statement gives a value is another at each row.
+    assert_eq!(c.run("SET @n = 0; SELECT id FROM i WHERE id = @n + 1 AND (@n := @n + 1) < 4 ORDER BY id").await, "1\n2\n3");
+}
+
+/// EXISTS asks for a row, and evaluates nothing of the select list. An error of a CAST names the column. (As 8.4.13.)
+#[tokio::test]
+async fn exists_evaluates_no_select_list() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (a INT, b INT); INSERT INTO t VALUES (1, 1), (2147483647, 2), (2147483647, 2); CREATE TABLE u (a INT); INSERT INTO u VALUES (1)").await;
+    for q in ["SELECT CAST(a AS DECIMAL(12,3)) FROM t", "SELECT DISTINCT CAST(a AS DECIMAL(12,3)) FROM t ORDER BY 1 LIMIT 1", "SELECT CAST(a AS DECIMAL(12,3)) FROM t GROUP BY a", "SELECT (SELECT a FROM t) FROM t"] {
+        assert_eq!(c.run(&format!("BEGIN; DELETE FROM u WHERE EXISTS ({q}); SHOW WARNINGS; ROLLBACK")).await, "ok 1", "{q}");
+    }
+    assert_eq!(c.run("SELECT EXISTS (SELECT a FROM t LIMIT 0), EXISTS (SELECT a FROM t WHERE a = 5), EXISTS (SELECT a FROM t LIMIT 1 OFFSET 3), EXISTS (SELECT nosuch FROM t)").await, "1054 Unknown column 'nosuch' in 'field list'");
+    assert_eq!(c.run("SELECT EXISTS (SELECT a FROM t LIMIT 0), EXISTS (SELECT a FROM t WHERE a = 5), EXISTS (SELECT a FROM t LIMIT 1 OFFSET 3)").await, "0 0 0");
+    assert_eq!(c.run("CREATE TABLE v AS SELECT CAST(a AS DECIMAL(12,3)) x FROM t").await, "1264 Out of range value for column 'x' at row 1");
+    assert_eq!(c.run("UPDATE t SET b = CAST(a AS DECIMAL(12,3)) > 5").await, "1264 Out of range value for column '(null)' at row 1");
+}
+
 /// What a locking read with a LIMIT keeps from others: never more than what its narrowest condition finds, however the
 /// rows are ordered, and nothing of a queue that has no job left. How many 8.4.13 locks is the last number; fewer is as good.
 #[tokio::test(flavor = "multi_thread")]
@@ -1710,7 +1789,7 @@ async fn an_empty_queue_locks_nobodys_rows() {
                 wrong += &format!("{level}: {q}: {} locked, not {most}\n", all - free);
             }
         }
-        for (all, left, q, most) in [(300, 0, "UPDATE q SET state = 'mine' WHERE state = 'new' ORDER BY id LIMIT 1", 0), (300, 0, "DELETE FROM q WHERE state = 'new' ORDER BY id LIMIT 1", 0), (300, 0, "SELECT id FROM q WHERE state = 'new' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED", 0), (300, 1, "UPDATE q SET state = 'mine' WHERE state = 'new' ORDER BY id LIMIT 1", 1), (300, 3, "DELETE FROM q WHERE state = 'new' ORDER BY id LIMIT 1", 3)] {
+        for (all, left, q, most) in [(300, 0, "UPDATE q SET state = 'mine' WHERE state = 'new' ORDER BY id LIMIT 1", 0), (300, 0, "DELETE FROM q WHERE state = 'new' ORDER BY id LIMIT 1", 0), (300, 0, "SELECT id FROM q WHERE state = 'new' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED", 0), (300, 1, "UPDATE q SET state = 'mine' WHERE state = 'new' ORDER BY id LIMIT 1", 1), (300, 3, "DELETE FROM q WHERE state = 'new' ORDER BY id LIMIT 1", 3), (300, 60, "SELECT id FROM q WHERE state = 'new' ORDER BY id LIMIT 1 FOR UPDATE", 60)] {
             c.run(&format!("UPDATE q SET state = 'new' WHERE id > {}", 300 - left)).await;
             c.run(&format!("BEGIN; {q}")).await;
             let free = other.run("SELECT id FROM q FOR UPDATE SKIP LOCKED").await.lines().count();

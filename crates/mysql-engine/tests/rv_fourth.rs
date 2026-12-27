@@ -2,6 +2,9 @@
 //! index, LIMIT, and CHECK TABLE. Each test that fails is a finding.
 //!
 //! `cargo test --profile fleet -p mysql-engine --test rv_fourth -- --test-threads=1 --nocapture`
+//!
+//! It takes over twenty minutes in debug, so not there.
+#![cfg(not(debug_assertions))]
 
 mod support;
 

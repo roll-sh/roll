@@ -10,7 +10,7 @@ use crate::plan::{Access, Aggregate, Compare, Expr, ExprKind, HashKey, Join, Key
 use crate::partitions::{Chosen, Function, Known, Wanted, few, follows};
 use mysql_parser::ast::{IndexHint, IndexHintKind};
 use mysql_types::compare::As;
-use mysql_types::{Kind, Value};
+use mysql_types::{Kind, Type, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, Range};
 use std::sync::{Arc, Mutex};
