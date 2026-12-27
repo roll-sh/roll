@@ -8972,20 +8972,21 @@ fn derived_collation(t: &Table, e: &Expr) -> Option<String> {
     Some(result_collation(&colls, e).map_or_else(|| ty.default_collation().unwrap_or("default").to_string(), |c| c.0))
 }
 
-/// The first COLLATE written in the operands (an explicit collation, which wins).
+/// The first COLLATE written in the operands (an explicit collation, which wins), else an inlined function's parameter's.
 fn written_collation(ops: &[&Expr]) -> Option<String> {
-    let mut out = None;
+    use crate::sql::binder::{IMPLICIT_COLLATE, PARAM_COLLATE};
+    let (mut out, mut param) = (None, None);
     for e in ops {
         e.walk(&mut |x| {
             if let Expr::Collate(_, c, l) = x
-                && *l != crate::sql::binder::IMPLICIT_COLLATE
-                && out.is_none()
+                && *l != IMPLICIT_COLLATE
             {
-                out = Some(c.clone());
+                let to = if *l == PARAM_COLLATE { &mut param } else { &mut out };
+                to.get_or_insert_with(|| c.clone());
             }
         });
     }
-    out
+    out.or(param)
 }
 
 /// IndexCollMatchesExprColl: a clause on index column `col` is the index's only when the

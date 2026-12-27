@@ -1080,15 +1080,20 @@ fn clause_collation(colls: &[Option<String>], a: &Expr, b: &Expr) -> Option<Stri
     if !a.ty().collatable() {
         return None;
     }
-    let mut implicit = None;
+    let (mut implicit, mut param) = (None, None);
     for e in [a, b] {
+        // (An inlined function's parameter's goes before the column's.)
+        if let Expr::Collate(_, c, crate::sql::binder::PARAM_COLLATE) = e {
+            param = param.or(Some(c.clone()));
+            continue;
+        }
         match result_collation(colls, e) {
             Some((c, true)) => return Some(c),
             Some((c, false)) => implicit = implicit.or(Some(c)),
             None => {}
         }
     }
-    Some(implicit.unwrap_or_else(|| a.ty().default_collation().unwrap_or("default").to_string()))
+    Some(param.or(implicit).unwrap_or_else(|| a.ty().default_collation().unwrap_or("default").to_string()))
 }
 
 /// The collation equality `c` compares under, by name: its operator's (the binder derived it), else, where that has none (the
@@ -1127,6 +1132,7 @@ pub(crate) fn result_collation(colls: &[Option<String>], e: &Expr) -> Option<(St
         return None;
     }
     let made_of: Vec<&Expr> = match e {
+        Expr::Collate(_, c, crate::sql::binder::PARAM_COLLATE) => return Some((c.clone(), false)).filter(|(c, _)| c != "default"),
         Expr::Collate(x, c, l) if *l == crate::sql::binder::IMPLICIT_COLLATE => {
             return Some((c.clone(), false)).filter(|(c, _)| c != "default").or_else(|| result_collation(colls, x));
         }

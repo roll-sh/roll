@@ -1405,7 +1405,7 @@ fn sql_fn_call(
         }
     }
     let child = ctx.child(&vals);
-    let (p, exprs) = crate::session::bind_call_typed(&child, &call, &types)?;
+    let (p, exprs, coll) = crate::session::bind_call_typed(&child, &call, &types)?;
     let modes: Vec<char> = p.all_params().into_iter().map(|x| x.2).collect();
     let values = exprs
         .iter()
@@ -1415,7 +1415,7 @@ fn sql_fn_call(
             _ => crate::sql::expr::eval(e, &[], &child),
         })
         .collect::<Result<Vec<_>>>()?;
-    let r = call_procedure(&child, &p, values, true);
+    let r = call_procedure(&child, &p, values, coll.as_deref(), true);
     ctx.notices.borrow_mut().extend(child.notices.borrow_mut().drain(..));
     r.map(|_| ())
 }
@@ -1567,6 +1567,7 @@ pub fn call_procedure(
     ctx: &ExecCtx,
     f: &Function,
     args: Vec<Value>,
+    coll: Option<&str>,
     atomic: bool,
 ) -> Result<Option<Row>> {
     ctx.in_function(false, || {
@@ -1574,7 +1575,7 @@ pub fn call_procedure(
             if f.language == "plpgsql" {
                 mark_loaded(ctx);
             }
-            call_procedure_in(ctx, f, args, atomic)
+            call_procedure_in(ctx, f, args, coll, atomic)
         })
     })
 }
@@ -1583,6 +1584,7 @@ fn call_procedure_in(
     ctx: &ExecCtx,
     f: &Function,
     args: Vec<Value>,
+    coll: Option<&str>,
     atomic: bool,
 ) -> Result<Option<Row>> {
     let inputs: Vec<Value> = args
@@ -1592,7 +1594,7 @@ fn call_procedure_in(
         .map(|(v, _)| v)
         .collect();
     if f.language == "plpgsql" {
-        let rows = call_routine(ctx, f, inputs, atomic, None)?;
+        let rows = call_routine(ctx, f, inputs, atomic, coll)?;
         return Ok((!f.out_cols.is_empty()).then(|| rows.into_iter().next().unwrap_or_default()));
     }
     // SQL: the body, bound over the arguments (an empty one does nothing).
@@ -1606,7 +1608,7 @@ fn call_procedure_in(
         } else {
             f.ret.clone()
         };
-        let rows = call_sql(ctx, &fx, inputs, None)?;
+        let rows = call_sql(ctx, &fx, inputs, coll)?;
         return Ok((!f.out_cols.is_empty()).then(|| match rows.into_iter().next() {
             Some(r) if !r.is_empty() => r,
             _ => vec![Value::Null; f.out_cols.len()],
@@ -1619,21 +1621,10 @@ fn call_procedure_in(
     let ctx = resynced.as_ref().unwrap_or(caller);
     let frame = crate::sql::binder::sql_fn_frame(f, crate::error::SqlFnAt::Statement(1));
     let r = ctx.sess.framed(frame, |_| {
-        let consts: Vec<Expr> = inputs
-            .into_iter()
-            .zip(&f.args)
-            .map(|(v, (_, t))| Expr::Const(v, t.clone()))
-            .collect();
+        let consts = crate::sql::binder::argument_values(&inputs, f.args.iter().map(|a| &a.1), coll);
         let (plan, cols, _) = body_locked(ctx, |b| b.bind_user_body(f, &consts))?;
-        let values: Vec<Value> = consts
-            .iter()
-            .map(|e| match e {
-                Expr::Const(v, _) => v.clone(),
-                _ => Value::Null,
-            })
-            .collect();
         let started = std::time::Instant::now();
-        let rows = ctx.routine_command(|| ctx.with_outer(Rc::new(values), || collect(&plan, ctx, None)))?;
+        let rows = ctx.routine_command(|| ctx.with_outer(Rc::new(inputs), || collect(&plan, ctx, None)))?;
         sql_fn_pgss(ctx, f, f.body.trim().trim_end_matches(';').trim_end(), rows.len() as u64, started);
         if f.out_cols.is_empty() {
             return Ok(None);
@@ -4991,12 +4982,12 @@ impl<'c, 'a> Interp<'c, 'a> {
                 return run_do(&self.cx(), &body, self.atomic).map(|_| 0);
             }
             NodeEnum::CallStmt(c) => {
-                let (f, args) = crate::session::bind_call(&self.cx(), c, params)?;
+                let (f, args, coll) = crate::session::bind_call(&self.cx(), c, params)?;
                 let values = args
                     .iter()
                     .map(|e| eval(e, &[], &self.cx()))
                     .collect::<Result<Vec<_>>>()?;
-                call_procedure(&self.cx(), &f, values, self.atomic)?;
+                call_procedure(&self.cx(), &f, values, coll.as_deref(), self.atomic)?;
                 return Ok(0);
             }
             NodeEnum::VariableSetStmt(v) => {
@@ -5171,12 +5162,12 @@ impl<'c, 'a> Interp<'c, 'a> {
                             }
                             Some(NodeEnum::DoStmt(d)) => run_do(&child, &do_body(d)?, self.atomic)?,
                             Some(NodeEnum::CallStmt(c)) => {
-                                let (f, args) = crate::session::bind_call(&child, c, &[])?;
+                                let (f, args, coll) = crate::session::bind_call(&child, c, &[])?;
                                 let values = args
                                     .iter()
                                     .map(|e| eval(e, &[], &child))
                                     .collect::<Result<Vec<_>>>()?;
-                                call_procedure(&child, &f, values, self.atomic)?;
+                                call_procedure(&child, &f, values, coll.as_deref(), self.atomic)?;
                             }
                             Some(n) => return Ok((Vec::new(), Vec::new(), spi_utility(&child, n, &types)?)),
                             None => {}
@@ -5288,7 +5279,8 @@ impl<'c, 'a> Interp<'c, 'a> {
             .notices
             .borrow_mut()
             .extend(child.notices.borrow_mut().drain(..));
-        let out = call_procedure(&self.cx(), &f, r?, self.atomic)?;
+        let coll = b.routine_collation(&f, &args)?;
+        let out = call_procedure(&self.cx(), &f, r?, coll.as_deref(), self.atomic)?;
         if let Some(row) = out {
             let cols: Vec<OutCol> = f
                 .out_cols

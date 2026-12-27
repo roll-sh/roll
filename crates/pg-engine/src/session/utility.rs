@@ -1020,7 +1020,7 @@ impl Session {
     ) -> Result<QueryResult> {
         let atomic = self.atomic();
         self.with_ctx(params, |ctx| {
-            let (f, args) = if types.len() == params.len() {
+            let (f, args, coll) = if types.len() == params.len() {
                 bind_call_typed(ctx, c, types)?
             } else {
                 bind_call(ctx, c, params)?
@@ -1035,7 +1035,7 @@ impl Session {
                     _ => eval(e, &[], ctx),
                 })
                 .collect::<Result<Vec<_>>>()?;
-            match crate::plpgsql::call_procedure(ctx, &f, values, atomic)? {
+            match crate::plpgsql::call_procedure(ctx, &f, values, coll.as_deref(), atomic)? {
                 Some(row) => Ok(QueryResult::rows(
                     f.out_cols
                         .iter()
@@ -1433,12 +1433,15 @@ fn show_name(name: &str) -> String {
     }
 }
 
-/// Resolve a CALL's procedure and bind its arguments (one per parameter, OUT ones included).
+/// A CALL's procedure, its arguments (one per parameter, OUT ones included) and its input collation (None: the default).
+pub(crate) type BoundCall = (Arc<crate::catalog::Function>, Vec<crate::sql::expr::Expr>, Option<String>);
+
+/// Resolve a CALL's procedure and bind its arguments.
 pub(crate) fn bind_call(
     ctx: &crate::exec::ExecCtx,
     c: &pb::CallStmt,
     params: &[Value],
-) -> Result<(Arc<crate::catalog::Function>, Vec<crate::sql::expr::Expr>)> {
+) -> Result<BoundCall> {
     bind_call_typed(
         ctx,
         c,
@@ -1454,7 +1457,7 @@ pub(crate) fn bind_call_typed(
     ctx: &crate::exec::ExecCtx,
     c: &pb::CallStmt,
     params: &[DataType],
-) -> Result<(Arc<crate::catalog::Function>, Vec<crate::sql::expr::Expr>)> {
+) -> Result<BoundCall> {
     let fc = c
         .funccall
         .as_deref()
@@ -1477,10 +1480,11 @@ pub(crate) fn bind_call_typed(
         let mut b = Binder::new(ctx, params.to_vec());
         // The arguments are evaluated when it runs (an output argument's never is).
         b.unplanned = true;
-        let r = b
+        let (f, args) = b
             .resolve_routine(schema, name, &fc.args, fc.func_variadic, fc.location, true)?
             .expect("CALL resolves or fails");
-        Ok((r, b.perms))
+        let coll = b.routine_collation(&f, &args)?;
+        Ok(((f, args, coll), b.perms))
     };
     let (r, perms) = crate::sql::binder::perms::locked(ctx, bind(ctx)?, |m| &m.1, bind)?;
     crate::sql::binder::perms::check(&perms, ctx)?;
