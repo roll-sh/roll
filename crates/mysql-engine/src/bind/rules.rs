@@ -205,7 +205,7 @@ impl Binder<'_> {
         walk::check_kept(parsed.height)?;
         let StatementKind::Do(list) = &parsed.statement.kind else { return Err(Error::new(1033, "Incorrect information in the catalog: an expression").into()) };
         // (Nor does a view that is being made note its names: places in this text are others in its own.)
-        let (locals, text, resolved) = (self.settings.locals.take(), std::mem::replace(&mut self.settings.text, (&[], 0)), self.resolved.take());
+        let (locals, text, resolved) = (self.settings.locals.take(), std::mem::take(&mut self.settings.text), self.resolved.take());
         let bound = self.during(clause, Phase::Input, |b| b.expr(&list[0]));
         (self.settings.locals, self.settings.text, self.resolved) = (locals, text, resolved);
         bound

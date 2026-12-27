@@ -91,10 +91,10 @@ impl Finder<'_> {
     }
 
     fn from(&mut self, t: &TableRef, s: &Select) {
-        crate::walk::deeper(|| self.from_here(t, s))
+        crate::walk::deeper(|| self.table_here(t, s))
     }
 
-    fn from_here(&mut self, t: &TableRef, s: &Select) {
+    fn table_here(&mut self, t: &TableRef, s: &Select) {
         match &t.kind {
             TableRefKind::Table(n) if n.name.name.name.eq_ignore_ascii_case(self.table) => {
                 let alias = n.alias.as_ref().map_or(&n.name.name.name, |a| &a.name);

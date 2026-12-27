@@ -234,7 +234,7 @@ impl Binder<'_> {
             return Err(Error::unsupported("SQL_CALC_FOUND_ROWS").into());
         }
         let mut from = From::default();
-        let star = self.from_clause(&s.from, &mut from)?;
+        let star = self.tables_of(&s.from, &mut from)?;
         from.filter.append(&mut self.block().filter);
         self.lock_items(locking, &mut from.items)?;
 
@@ -420,7 +420,7 @@ impl Binder<'_> {
     }
 
     /// The tables between commas, joined; and the columns `*` has of them, in order.
-    pub(super) fn from_clause(&mut self, tables: &[ast::TableRef], from: &mut From) -> Bound<Vec<(usize, usize)>> {
+    pub(super) fn tables_of(&mut self, tables: &[ast::TableRef], from: &mut From) -> Bound<Vec<(usize, usize)>> {
         let mut star = Vec::new();
         for t in tables {
             let (tree, visible) = self.table_ref(t, &mut from.items)?;
@@ -496,15 +496,13 @@ impl Binder<'_> {
 
     /// GROUP BY's names are the tables' columns, and then the select list's.
     fn group_name(&mut self, e: &ast::Expr, items: &[ListItem]) -> Bound<ast::Expr> {
-        if let ast::ExprKind::Column(name) = &e.kind {
-            if name.table.is_none() && find(self.blocks.last().unwrap(), name, "group statement")?.is_none() {
-                if let Some(i) = items.iter().find(|i| same_name(&i.name, &name.name.name)) {
-                    if self.groups(&i.ast) {
-                        return Err(cant_group(&i.name).into());
-                    }
-                    return Ok(i.ast.clone());
-                }
+        if let ast::ExprKind::Column(name) = &e.kind
+            && name.table.is_none() && find(self.blocks.last().unwrap(), name, "group statement")?.is_none()
+            && let Some(i) = items.iter().find(|i| same_name(&i.name, &name.name.name)) {
+            if self.groups(&i.ast) {
+                return Err(cant_group(&i.name).into());
             }
+            return Ok(i.ast.clone());
         }
         Ok(e.clone())
     }
@@ -733,27 +731,25 @@ impl Binder<'_> {
 
     fn named(&mut self, n: &ast::NamedTable, items: &mut Vec<Item>) -> Bound<(Tree, Vec<(usize, usize)>)> {
         let alias = n.alias.as_ref().map_or(&n.name.name.name, |a| &a.name).clone();
-        if n.name.schema.is_none() {
-            if let Some(cte) = self.ctes.iter().rev().find(|c| same_name(&c.name, &n.name.name.name)) {
-                let what = cte.what.clone();
-                if let Some(r) = &mut self.resolved {
-                    r.ctes.insert(Resolved::key(n.name.name.span));
-                }
-                if !n.partitions.is_empty() {
-                    return Err(super::partitions::not_partitioned());
-                }
-                return match what {
-                    CteIs::Query(query) => {
-                        let columns = query.columns.iter().map(Column::of).collect();
-                        let slots = self.add(None, alias, columns)?;
-                        Ok(self.item(items, Item::Derived { slots, query, lateral: false }))
-                    }
-                    CteIs::Working(id, columns) => {
-                        let slots = self.add(None, alias, columns.iter().map(Column::of).collect())?;
-                        Ok(self.item(items, Item::Working { slots, id }))
-                    }
-                };
+        if n.name.schema.is_none() && let Some(cte) = self.ctes.iter().rev().find(|c| same_name(&c.name, &n.name.name.name)) {
+            let what = cte.what.clone();
+            if let Some(r) = &mut self.resolved {
+                r.ctes.insert(Resolved::key(n.name.name.span));
             }
+            if !n.partitions.is_empty() {
+                return Err(super::partitions::not_partitioned());
+            }
+            return match what {
+                CteIs::Query(query) => {
+                    let columns = query.columns.iter().map(Column::of).collect();
+                    let slots = self.add(None, alias, columns)?;
+                    Ok(self.item(items, Item::Derived { slots, query, lateral: false }))
+                }
+                CteIs::Working(id, columns) => {
+                    let slots = self.add(None, alias, columns.iter().map(Column::of).collect())?;
+                    Ok(self.item(items, Item::Working { slots, id }))
+                }
+            };
         }
         let name = self.name(&n.name)?;
         self.may_name(&name)?;

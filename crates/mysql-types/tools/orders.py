@@ -2,7 +2,9 @@
 """Asks a MySQL server how each collation of utf8mb4 and utf8mb3 orders tests/orders/words.txt.
 
     orders.py HOST PORT NAMES > tests/orders/orders.txt     NAMES: a file with a collation in each line
+    orders.py HOST PORT NAMES east.txt > tests/orders/east-orders.txt   the same of Japanese and Chinese words
     orders.py words > tests/orders/words.txt                makes the words, always the same ones
+    orders.py east > tests/orders/east.txt
 
 A line is a collation, and the MD5 of: the words' numbers in its order; their WEIGHT_STRINGs; for each word and
 the part beside it whether they are equal, LIKE '%part%', LOCATE and REPLACE; UPPER and LOWER of the words.
@@ -39,8 +41,30 @@ def words():
         part = "".join(like(c) for c in w[a:a + d.randint(1, 3)])
         print(f"{w}\t{part}".replace("\t\t", "\t").replace(" ", "·") if "\t" not in w else f"{w.replace(chr(9), '·')}\t{part.replace(chr(9), '·')}".replace(" ", "·"))
 
+def east():
+    d = random.Random(20261228)
+    kana = [chr(c) for c in (*range(0x3041, 0x3097), *range(0x30A1, 0x30FB), *range(0xFF66, 0xFF9E))]
+    marks = list("ーーゝゞヽヾｰﾞﾟ゛゜") + ["\u3099", "\u309a"]
+    common = [chr(c) for c in range(0x4E00, 0x9FD6)]
+    rare = [chr(c) for r in (range(0x3400, 0x4DB6), range(0x20000, 0x2A6D7), range(0x2A700, 0x2CEA2), range(0xF900, 0xFAD9), range(0x2F800, 0x2FA1E), range(0x2F00, 0x2FD6), range(0x3220, 0x33FF), range(0x3105, 0x312E)) for c in r]
+    others = list("aZé1 -々〆ヿゟ〇、。「」한αжⅣ①Ａａ") + ["重庆", "沈阳", "藏文", "重", "阳", "ê̄", "ê̌", "ḿ", "m̌", "m̀", "n̄", "ǹ", "ň", "\U00017000", "\U0001f600", "\U00030000"]
+    def piece():
+        return d.choice(d.choices([kana, marks, common, rare, others], [30, 14, 30, 14, 12])[0])
+    out = [*others, *marks, *kana[::7], *common[::400], *rare[::1500]]
+    while len(out) < 2500:
+        w = "".join(piece() for _ in range(d.randint(1, 5)))
+        # (A mark at the start: the server takes the text's last character for the one before it, on all levels but the first.)
+        if w[0] not in marks:
+            out.append(w)
+    for w in dict.fromkeys(out):
+        a = d.randrange(len(w))
+        # Now and then the same kana of the other kind.
+        part = "".join(chr(ord(c) + d.choice([0, 0, 96])) if "ぁ" <= c <= "ゖ" else c for c in w[a:a + d.randint(1, 3)])
+        print(f"{w}\t{part}".replace(" ", "·"))
+
 def ask():
-    host, port, names = sys.argv[1:]
+    host, port, names = sys.argv[1:4]
+    file = sys.argv[4] if len(sys.argv) > 4 else "words.txt"
     names = open(names).read().split()
     sys.path.insert(0, HERE)
     argv, sys.argv = sys.argv, ["record", host, port]
@@ -55,8 +79,8 @@ def ask():
     for s in ("SET NAMES utf8mb4", "SET SESSION group_concat_max_len = 100000000, sql_mode = ''", "DROP DATABASE IF EXISTS orders", "CREATE DATABASE orders", "USE orders"):
         q(s)
     lit = lambda s: "'" + s.replace("·", " ").replace("\\", "\\\\").replace("'", "''") + "'"
-    lines = [l.rstrip("\n").split("\t") for l in open(f"{HERE}/../tests/orders/words.txt", encoding="utf-8")]
-    for set_ in ("utf8mb4", "utf8mb3"):
+    lines = [l.rstrip("\n").split("\t") for l in open(f"{HERE}/../tests/orders/{file}", encoding="utf-8")]
+    for set_ in ("utf8mb4", "utf8mb3") if file == "words.txt" else ("utf8mb4",):
         q(f"CREATE TABLE {set_} (id INT PRIMARY KEY, w VARCHAR(40), p VARCHAR(20)) CHARSET {set_} COLLATE {set_}_bin")
         for i in range(0, len(lines), 1000):
             q(f"INSERT INTO {set_} VALUES " + ",".join(f"({i + n}, {lit(w)}, {lit(p)})" for n, (w, p) in enumerate(lines[i:i + 1000])))
@@ -69,4 +93,4 @@ def ask():
         print(n, *(x.decode() for x in row), flush=True)
     q("DROP DATABASE orders")
 
-words() if sys.argv[1:] == ["words"] else ask()
+words() if sys.argv[1:] == ["words"] else east() if sys.argv[1:] == ["east"] else ask()

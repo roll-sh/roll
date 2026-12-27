@@ -434,7 +434,7 @@ impl Change<'_> {
         self.parents.iter().for_each(|p| drop(children.remove(p)));
         drop(children);
         let mut moved = self.catalog.moved.lock().unwrap();
-        self.moved.into_iter().for_each(|n| drop(moved.insert(n, Instant::now())));
+        moved.extend(self.moved.into_iter().map(|n| (n, Instant::now())));
         drop(moved);
         let mut routines = self.catalog.routines.lock().unwrap();
         self.routines.iter().for_each(|n| drop(routines.remove(n)));
