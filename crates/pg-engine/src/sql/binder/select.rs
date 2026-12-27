@@ -4798,11 +4798,8 @@ impl Binder<'_, '_> {
             let cols: Vec<OutCol> = v.columns.iter().map(|(name, ty)| OutCol::new(name, ty.clone())).collect();
             return Ok((Plan::Empty { ncols: cols.len(), cols: None, info: None }, cols));
         }
-        let look = v.query.look()?;
-        // A view reading ctid / xmin / …: its tables' scans carry them.
-        self.want_sys |= look.mentions_sys_column();
         // (What its names mean is its own table's, whatever it is read from.)
-        let (node, mode) = look.apart();
+        let (node, mode) = v.query.look()?.apart();
         self.with_mode(mode, |b| b.bind_view_query_in(v, &node)).0
     }
 
@@ -4811,6 +4808,8 @@ impl Binder<'_, '_> {
         lvl.barrier = true;
         self.levels.push(lvl);
         let saved_reach = self.leave_statement();
+        // A view reading ctid / xmin / …: its tables' scans carry them.
+        self.names_sys(node, Some(v.query.sql.len()));
         // The view's query reads its tables with the view owner's privileges; with
         // security_invoker, the current user's (even inside another view).
         if v.option("security_barrier") {
@@ -5143,8 +5142,8 @@ impl Binder<'_, '_> {
                         implicit_schema.clone()
                     },
                 );
-                self.want_sys |= self.virtual_reads_tableoid(&t);
-                self.virtual_columns(&t, &mut rel, self.want_sys.then_some(t.columns.len()))?;
+                let mut sys = self.want_sys || self.virtual_reads_tableoid(&t);
+                self.virtual_columns(&t, &mut rel, sys.then_some(t.columns.len()))?;
                 rel.src = Some(rv.location);
                 if implicit {
                     rel.shown = Some(written.clone().unwrap_or_else(|| t.name.clone()));
@@ -5196,12 +5195,8 @@ impl Binder<'_, '_> {
                             0
                         },
                 );
-                if !self.want_sys && self.policies_read_sys(&t) && self.rls_enabled(&t)? {
-                    self.want_sys = true;
-                }
-                if self.want_sys {
-                    rel.sys_col = Some(t.columns.len());
-                }
+                sys = sys || self.policies_read_sys(&t) && self.rls_enabled(&t)?;
+                rel.sys_col = sys.then_some(t.columns.len());
                 let scan = ScanPlan {
                     table: t.clone(),
                     index: None,
@@ -5212,7 +5207,7 @@ impl Binder<'_, '_> {
                     mark,
                     lock_order,
                     limit: None,
-                    sys: self.want_sys,
+                    sys,
                     alias: written.clone(),
                     current_of: None,
                     sample: None,
@@ -5266,12 +5261,11 @@ impl Binder<'_, '_> {
                         Plan::Scan(Box::new(scan))
                     };
                 // Row-level security: SELECT policies (for FOR UPDATE / SHARE after UPDATE's).
-                self.rls_sys = rel.sys_col;
                 let (cmd, also) = match mark {
                     Some(_) => (super::rls::UPDATE, Some(super::rls::SELECT)),
                     None => (super::rls::SELECT, None),
                 };
-                if let Some(levels) = self.rls_using(&t, cmd, also)? {
+                if let Some(levels) = self.rls_using(&t, cmd, also, rel.sys_col)? {
                     plan = super::optimize::add_rls_filter(&self.cat, plan, levels);
                 }
                 Ok((plan, rel))

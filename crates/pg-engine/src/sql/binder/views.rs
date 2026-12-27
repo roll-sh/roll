@@ -463,6 +463,8 @@ impl Binder<'_, '_> {
         lvl.scope = Scope { rels: vec![ScopeRel { target: true, ..rel }] };
         self.levels.push(lvl);
         let saved_reach = self.leave_statement();
+        // (Of sub-selects in it: the relation written has them where it reads one, `reads_sys`.)
+        self.names_sys(query, Some(v.query.sql.len()));
         // (What it reads of the relation is the view's to read: noted, whatever is of the statement's target.)
         let saved_target = (self.target_read, self.target_refs.take(), std::mem::take(&mut self.target_noted));
         let r = (|| -> Result<_> {
