@@ -165,6 +165,11 @@ impl Perms {
         ctx.txn.borrow().own_since(self.over.get().version)
     }
 
+    /// Whether it was bound over the very catalog the statement reads.
+    pub fn over_this(&self, ctx: &ExecCtx) -> bool {
+        self.over.get().version == ctx.catalog_version()
+    }
+
     /// Whether it changes a relation's rows.
     fn writes(&self) -> bool {
         self.locks.iter().any(|l| l.1 >= LockMode::RowExclusive)
@@ -933,37 +938,55 @@ pub fn lock_named_relations(perms: &Perms, ctx: &ExecCtx) -> Result<()> {
     lock_some(perms, ctx, perms.named_locks)
 }
 
+/// What a text names, for `lock_written`: a level's WITH and FROM before its other clauses, as parse analysis takes them.
+struct Written {
+    ctes: Vec<String>,
+    /// Schema and name, and the mode of a statement's target.
+    named: Vec<(String, String, Option<LockMode>)>,
+    mode: LockMode,
+    /// The levels whose FROM was looked at, by address: the walk comes to it once more.
+    seen: std::collections::HashSet<usize>,
+}
+
+impl Written {
+    fn look(&mut self, n: &pg_query::protobuf::Node) {
+        use pg_query::NodeEnum as N;
+        crate::sql::nodewalk::any(n, &mut |n| {
+            match super::ast::inner(n) {
+                Some(N::CommonTableExpr(c)) => self.ctes.push(c.ctename.clone()),
+                Some(N::RangeVar(rv)) => self.named.push((rv.schemaname.clone(), rv.relname.clone(), None)),
+                Some(N::SelectStmt(s)) => {
+                    if !s.locking_clause.is_empty() {
+                        self.mode = LockMode::RowShare;
+                    }
+                    self.first(&**s as *const _ as usize, None, s.with_clause.as_ref(), &s.from_clause);
+                }
+                Some(N::InsertStmt(s)) => self.first(&**s as *const _ as usize, s.relation.as_ref(), s.with_clause.as_ref(), &[]),
+                Some(N::UpdateStmt(s)) => self.first(&**s as *const _ as usize, s.relation.as_ref(), s.with_clause.as_ref(), &s.from_clause),
+                Some(N::DeleteStmt(s)) => self.first(&**s as *const _ as usize, s.relation.as_ref(), s.with_clause.as_ref(), &s.using_clause),
+                Some(N::MergeStmt(s)) => self.first(&**s as *const _ as usize, s.relation.as_ref(), s.with_clause.as_ref(), &[]),
+                _ => {}
+            }
+            false
+        });
+    }
+
+    fn first(&mut self, level: usize, target: Option<&pg_query::protobuf::RangeVar>, with: Option<&pg_query::protobuf::WithClause>, from: &[pg_query::protobuf::Node]) {
+        if self.seen.insert(level) {
+            with.into_iter().flat_map(|w| &w.ctes).for_each(|c| self.look(c));
+            self.named.extend(target.map(|rv| (rv.schemaname.clone(), rv.relname.clone(), Some(LockMode::RowExclusive))));
+            from.iter().for_each(|f| self.look(f));
+        }
+    }
+}
+
 /// Lock what the text of `stmt` names, as parse analysis does relation by relation before it looks at their columns: a
 /// statement whose analysis failed waits for them before it says so. True: that let in another catalog, to be analyzed
 /// with. (The first that isn't there ends it, as there.)
 pub fn lock_written(stmt: &pg_query::protobuf::Node, ctx: &ExecCtx) -> Result<bool> {
-    use pg_query::NodeEnum as N;
-    let (mut ctes, mut named, mut mode) = (Vec::new(), Vec::new(), LockMode::AccessShare);
-    crate::sql::nodewalk::any(stmt, &mut |n| {
-        let target = match super::ast::inner(n) {
-            Some(N::CommonTableExpr(c)) => {
-                ctes.push(c.ctename.clone());
-                None
-            }
-            Some(N::SelectStmt(s)) => {
-                if !s.locking_clause.is_empty() {
-                    mode = LockMode::RowShare;
-                }
-                None
-            }
-            Some(N::RangeVar(rv)) => {
-                named.push((rv.schemaname.clone(), rv.relname.clone(), None));
-                None
-            }
-            Some(N::InsertStmt(s)) => s.relation.as_ref(),
-            Some(N::UpdateStmt(s)) => s.relation.as_ref(),
-            Some(N::DeleteStmt(s)) => s.relation.as_ref(),
-            Some(N::MergeStmt(s)) => s.relation.as_ref(),
-            _ => None,
-        };
-        named.extend(target.map(|rv| (rv.schemaname.clone(), rv.relname.clone(), Some(LockMode::RowExclusive))));
-        false
-    });
+    let mut w = Written { ctes: Vec::new(), named: Vec::new(), mode: LockMode::AccessShare, seen: Default::default() };
+    w.look(stmt);
+    let Written { ctes, named, mode, .. } = w;
     let mut p = Perms::default();
     let cat = ctx.catalog();
     for (schema, name, of) in named.into_iter().filter(|x| !x.0.is_empty() || !ctes.contains(&x.1)) {
