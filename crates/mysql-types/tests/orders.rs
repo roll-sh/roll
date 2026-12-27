@@ -1,9 +1,11 @@
 //! Each collation of utf8mb4 and utf8mb3 beside a MySQL 8.4.13 (tools/orders.py): how it orders some
-//! thousand words, their weights, what is equal, LIKE, LOCATE and REPLACE, and both cases.
+//! thousand words, their weights, what is equal, LIKE, LOCATE and REPLACE, and both cases; Japanese and Chinese
+//! beside it over words of their own, too.
 //!
 //! And that no order changes once it is out: indexes are kept in it. `tests/orders/keys.txt` has a sum of
 //! each collation's keys, and `ROLL_KEYS=add` only adds those that aren't there.
 
+use mysql_types::codec::{KeyPart, Prefix, encode_key};
 use mysql_types::collation::Like;
 use mysql_types::func::{Arg, resolve};
 use mysql_types::{Collation, Env, Kind, Type, Value};
@@ -40,8 +42,8 @@ fn hex(b: &[u8]) -> String {
 }
 
 /// The words, and beside each a part of it, the letters now and then in another case or without accent.
-fn words() -> Vec<(String, String)> {
-    let all = std::fs::read_to_string(file("words.txt")).unwrap().replace('\u{b7}', " ");
+fn words(of: &str) -> Vec<(String, String)> {
+    let all = std::fs::read_to_string(file(of)).unwrap().replace('\u{b7}', " ");
     all.lines().map(|l| l.split_once('\t').map(|(w, p)| (w.into(), p.into())).unwrap()).collect()
 }
 
@@ -73,10 +75,14 @@ fn ours(c: Collation, words: &[(String, String)]) -> [String; 4] {
 #[test]
 fn shown() {
     let Ok(name) = std::env::var("ROLL_ORDER") else { return };
-    let (c, words) = (Collation::by_name(&name).unwrap(), words());
+    let (c, words) = (Collation::by_name(&name).unwrap(), words(&std::env::var("ROLL_WORDS").unwrap_or("words.txt".into())));
     for (n, (w, p)) in words.iter().enumerate() {
         println!("{name}|{n}|{}|{}|{}|{}", compared(c, w, p).join("|"), hex(&c.weight_string(w.as_bytes())), hex(&c.upper(w.as_bytes())), hex(&c.lower(w.as_bytes())));
     }
+}
+
+fn is_eastern(c: Collation) -> bool {
+    c.name().contains("_ja_") || c.name().contains("_zh_")
 }
 
 fn unicodes() -> impl Iterator<Item = Collation> {
@@ -85,14 +91,16 @@ fn unicodes() -> impl Iterator<Item = Collation> {
 
 #[test]
 fn every_order_is_the_servers() {
-    let (words, theirs) = (words(), std::fs::read_to_string(file("orders.txt")).unwrap());
-    let theirs: BTreeMap<&str, Vec<&str>> = theirs.lines().map(|l| l.split_once(' ').unwrap()).map(|(n, l)| (n, l.split(' ').collect())).collect();
     let mut wrong = Vec::new();
-    for c in unicodes() {
-        let (is, was) = (ours(c, &words), &theirs[c.name()]);
-        for (n, what) in ["order", "weights", "comparisons", "cases"].iter().enumerate() {
-            if is[n] != was[n] {
-                wrong.push(format!("{}: {what}", c.name()));
+    for (of, orders) in [("words.txt", "orders.txt"), ("east.txt", "east-orders.txt")] {
+        let (words, theirs) = (words(of), std::fs::read_to_string(file(orders)).unwrap());
+        let theirs: BTreeMap<&str, Vec<&str>> = theirs.lines().map(|l| l.split_once(' ').unwrap()).map(|(n, l)| (n, l.split(' ').collect())).collect();
+        for c in unicodes().filter(|c| of == "words.txt" || theirs.contains_key(c.name())) {
+            let (is, was) = (ours(c, &words), &theirs[c.name()]);
+            for (n, what) in ["order", "weights", "comparisons", "cases"].iter().enumerate() {
+                if is[n] != was[n] {
+                    wrong.push(format!("{of} in {}: {what}", c.name()));
+                }
             }
         }
     }
@@ -101,11 +109,12 @@ fn every_order_is_the_servers() {
 
 #[test]
 fn no_order_changes_once_it_is_out() {
-    let words = words();
+    let (words, east) = (words("words.txt"), words("east.txt"));
     let mut kept = std::fs::read_to_string(file("keys.txt")).unwrap_or_default();
     let known: BTreeMap<String, String> = kept.lines().map(|l| l.split_once(' ').unwrap()).map(|(n, k)| (n.into(), k.into())).collect();
     for c in unicodes() {
-        let sum = md5(&words.iter().map(|w| { let mut k = Vec::new(); c.sort_key(w.0.as_bytes(), &mut k); hex(&k) }).collect::<Vec<_>>().join(","));
+        let own: &[_] = if is_eastern(c) { &east } else { &[] };
+        let sum = md5(&words.iter().chain(own).map(|w| { let mut k = Vec::new(); c.sort_key(w.0.as_bytes(), &mut k); hex(&k) }).collect::<Vec<_>>().join(","));
         match known.get(c.name()) {
             Some(was) => assert_eq!(*was, sum, "{}: kept indexes are in the order it had. It needs another version of its keys, and those indexes to be made anew", c.name()),
             None if std::env::var("ROLL_KEYS").is_ok_and(|m| m == "add") => writeln!(kept, "{} {sum}", c.name()).unwrap(),
@@ -117,13 +126,32 @@ fn no_order_changes_once_it_is_out() {
     }
 }
 
+/// An index of a column's first letters finds what comparing the whole texts finds.
+#[test]
+fn an_index_of_first_weights_is_in_the_order_of_whole_texts() {
+    let all = [words("words.txt"), words("east.txt")];
+    for c in Collation::all().iter().copied().filter(|c| c.charset().name().starts_with("utf8mb") || c.name().starts_with("latin1")) {
+        let mut its: Vec<Vec<u8>> = all[..1 + is_eastern(c) as usize].iter().flatten().map(|(w, _)| c.charset().encode(w)).collect();
+        its.sort_by(|a, b| c.compare(a, b));
+        for n in 1..4 {
+            let part = KeyPart { ty: Type::string(Kind::VarChar, 40, c), prefix: Some(Prefix::Weights(n)), desc: false };
+            let key = |w: &Vec<u8>| { let mut k = Vec::new(); encode_key(&Value::bytes(w.clone()), &part, &mut k).unwrap(); k };
+            for (a, b) in its.iter().zip(&its[1..]) {
+                let (x, y) = (key(a), key(b));
+                assert!(if c.eq(a, b) { x == y } else { x <= y }, "{}({n}): {:?} and {:?}", c.name(), String::from_utf8_lossy(a), String::from_utf8_lossy(b));
+            }
+        }
+    }
+}
+
 /// LIKE 'ab%' reads a range of an index: none that matches is outside of it, in any language.
 #[test]
 fn what_begins_alike_has_keys_that_begin_alike() {
-    let words = words();
+    let all = [words("words.txt"), words("east.txt")];
     let (mut matched, mut useful) = (0, 0);
     for c in Collation::all().iter().copied().filter(|c| c.charset().name().starts_with("utf8mb") || c.name().starts_with("latin1")) {
         let bytes = |s: &str| c.charset().encode(s);
+        let words = all[..1 + is_eastern(c) as usize].concat();
         let keys: Vec<(Vec<u8>, Vec<u8>)> = words.iter().map(|(w, _)| bytes(w)).map(|w| { let mut k = Vec::new(); c.sort_key(&w, &mut k); (w, k) }).collect();
         for (n, (w, _)) in words.iter().enumerate().step_by(7) {
             // Its first letters as they are, and in the other case.
@@ -133,7 +161,7 @@ fn what_begins_alike_has_keys_that_begin_alike() {
                 let like = Like::new(&bytes(&format!("{p}%")), Some('\\'), c);
                 assert_eq!(like.prefix(), (bytes(&p), false));
                 let mut from = Vec::new();
-                c.prefix_key(&bytes(&p), &mut from);
+                c.prefix_key(&bytes(&p), usize::MAX, &mut from);
                 useful += !from.is_empty() as usize;
                 for (w, key) in keys.iter().skip(n % 40).step_by(40).chain([&keys[n]]) {
                     if like.matches(w) {

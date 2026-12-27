@@ -526,7 +526,7 @@ impl Vars {
 
     /// How texts are parsed.
     pub fn parser(&self, ignore_space: bool) -> Mode {
-        let mode = self.settled().1.clone();
+        let mode = self.settled().1;
         Mode { ignore_space: ignore_space || mode.ignore_space, ..mode }
     }
 

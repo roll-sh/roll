@@ -7,7 +7,7 @@ use crate::plan::{self, Access, ExprKind, Scan, Wait};
 use crate::rows::{Rows, Wanted};
 use bytes::Bytes;
 use kv_store::{Cursor, Direction, Isolation, KeyRange, LockCursor, LockMode, LockScan, OnLocked, ScanOptions};
-use mysql_types::codec::{KeyPart, encode_key};
+use mysql_types::codec::{KeyPart, encode_beginning, encode_key};
 use mysql_types::{Env, Error, Kind, Result, Row, Type, Value, Zone, cast};
 use std::cmp::Ordering;
 use std::collections::VecDeque;
@@ -387,21 +387,9 @@ fn prefix(head: &[u8], parts: &[(usize, KeyPart)], values: &[Value], exprs: &[pl
 
 /// The entries under `prefix` whose next part, a text, begins with this one.
 fn beginning(prefix: Vec<u8>, part: &KeyPart, text: &[u8]) -> kv_store::Span {
-    let text = part.prefix.map_or(text, |n| &text[..part.ty.charset().offset(text, n as usize)]);
-    let mut own = Vec::new();
-    part.ty.collation.prefix_key(text, &mut own);
-    // As `encode_key` has a text: not NULL, a zero followed by 255, and all of it the other way round if it descends.
-    let mut key = vec![1];
-    for x in own {
-        key.push(x);
-        if x == 0 {
-            key.push(0xff);
-        }
-    }
-    if part.desc {
-        key.iter_mut().for_each(|b| *b = !*b);
-    }
-    kv_store::Span::prefix([prefix, key].concat())
+    let mut key = prefix;
+    encode_beginning(text, part, &mut key);
+    kv_store::Span::prefix(key)
 }
 
 /// The range of the entries that begin with `from`, for those that begin with `to`.
@@ -414,13 +402,18 @@ fn under(r: &KeyRange, from: &[u8], to: &[u8]) -> KeyRange {
     KeyRange { from: side(&r.from), to: side(&r.to) }
 }
 
-/// The entries under `prefix` whose next part is within the bounds: a value, its type, and whether
-/// it is in the range itself. NULL is in none.
-fn range(prefix: Vec<u8>, part: Option<&KeyPart>, low: Option<(Value, &Type, bool)>, high: Option<(Value, &Type, bool)>, env: &mut Env) -> Result<Option<KeyRange>> {
+/// A bound of a range: a value, its type, and whether it is in the range itself.
+type Edge<'a> = Option<(Value, &'a Type, bool)>;
+
+/// The bytes of one, and whether it is in the range; none where there's no bound.
+type EdgeKey = Option<(Vec<u8>, bool)>;
+
+/// The entries under `prefix` whose next part is within the bounds. NULL is in none.
+fn range(prefix: Vec<u8>, part: Option<&KeyPart>, low: Edge<'_>, high: Edge<'_>, env: &mut Env) -> Result<Option<KeyRange>> {
     let all = kv_store::Span::prefix(prefix.clone());
     let Some(part) = part.filter(|_| low.is_some() || high.is_some()) else { return Ok(Some(all.into())) };
     // The bytes before every entry of a value, and those after them.
-    let mut edge = |b: Option<(Value, &Type, bool)>, is_low: bool| -> Result<Option<Option<(Vec<u8>, bool)>>> {
+    let mut edge = |b: Edge<'_>, is_low: bool| -> Result<Option<EdgeKey>> {
         let Some((v, ty, included)) = b else { return Ok(Some(None)) };
         if v.is_null() {
             return Ok(None);

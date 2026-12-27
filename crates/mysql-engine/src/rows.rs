@@ -13,7 +13,7 @@
 use crate::catalog::{Index, IndexKind, IndexPart, Table, keys};
 use bytes::Bytes;
 use kv_store::Span;
-use mysql_types::codec::{self, KeyPart};
+use mysql_types::codec::{self, KeyPart, Prefix};
 use mysql_types::{Error, Result, Type, Value, Work};
 use std::sync::Arc;
 
@@ -200,12 +200,16 @@ impl Rows {
     }
 }
 
+fn key_part(ty: Type, p: &IndexPart, unique: bool) -> KeyPart {
+    KeyPart { ty, prefix: p.prefix.map(if unique { Prefix::Characters } else { Prefix::Weights }), desc: p.desc }
+}
+
 /// Does the index have all of these columns (places in a statement's row), their values and not only
 /// their sort keys?
 pub fn covers(table: &Table, index: usize, columns: &[usize]) -> bool {
     let holds = |p: &IndexPart, at: usize| {
         let c = &table.columns[at];
-        p.column == c.id && c.ty.to_type().is_ok_and(|ty| codec::key_holds_value(&KeyPart { ty, prefix: p.prefix, desc: p.desc }))
+        p.column == c.id && c.ty.to_type().is_ok_and(|ty| codec::key_holds_value(&key_part(ty, p, false)))
     };
     let clustered = table.clustered();
     columns.iter().all(|c| {
@@ -218,7 +222,7 @@ impl Entries {
     fn new(table: &Table, i: &Index, types: &[Type]) -> Result<Entries> {
         let part = |p: &IndexPart| {
             let at = table.columns.iter().position(|c| c.id == p.column).ok_or_else(|| Error::new(1033, "Incorrect information in the catalog: an index of a column that isn't there"))?;
-            Ok((at, KeyPart { ty: types[at].clone(), prefix: p.prefix, desc: p.desc }))
+            Ok((at, key_part(types[at].clone(), p, i.is_unique())))
         };
         let parts = i.parts.iter().map(part).collect::<Result<Vec<_>>>()?;
         let kept: Vec<usize> = (0..parts.len()).filter(|n| parts[*n].1.prefix.is_none() && !codec::key_holds_value(&parts[*n].1)).collect();

@@ -175,7 +175,7 @@ fn needs(old: &Table, x: &Altered, action: &A, a: &ast::AlterTable, checks: bool
             let recollated = b.collation != t.collation && b.charset() == t.charset() && !indexed(before);
             let same = alter::same_storage(&b, &Type { collation: b.collation, ..t.clone() }) && (b.collation == t.collation || recollated);
             // The length of a value takes one byte, or two.
-            let short = |t: &Type| t.length * t.charset().max_len() as u32 <= 255;
+            let short = |t: &Type| t.length * t.charset().max_len() <= 255;
             if !same || b.kind == Kind::VarChar && short(&b) != short(&t) || before.auto_increment != after.auto_increment {
                 (Level::Copy, Some(RETYPES), None)
             } else if before.generated != after.generated || !d.checks.is_empty() {
@@ -484,7 +484,7 @@ impl<'a> Maker<'a> {
     /// 1062 when two rows gave one entry: then there are fewer than were written. `made` sees them all,
     /// `from` the old rows; what `made` changes isn't kept.
     pub async fn no_twins(&self, cx: &mut Cx<'_>, from: &Tx, made: &Tx, count: &[u64]) -> Result<()> {
-        for index in 0..self.to.indexes.len() {
+        for (index, count) in count.iter().enumerate().take(self.to.indexes.len()) {
             if !self.made.contains(&index) || index > 0 && !self.to.indexes[index].unique {
                 continue;
             }
@@ -499,7 +499,7 @@ impl<'a> Maker<'a> {
                 there += batch.len() as u64;
                 tokio::task::yield_now().await;
             }
-            if there != count[index] {
+            if there != *count {
                 return Err(self.twin(cx, from, made, index).await?);
             }
         }
@@ -648,6 +648,7 @@ impl Session {
 
     /// Everything ALTER TABLE makes, while others use the table as `lock` lets them. When it returns
     /// they don't any more, and all that is left to do is to put the definition and commit.
+    #[allow(clippy::too_many_arguments, reason = "one caller, each another thing")]
     pub(crate) async fn make_beside<'c>(&self, engine: &'c Engine, name: &Name, old: &Table, x: &mut Altered, rules: &Rules, lock: Mode, env: &mut Env, held: &mut Vec<Held>) -> Result<(Change<'c>, u64)> {
         engine.catalog.sweep().await?;
         let mut change = engine.catalog.change()?;

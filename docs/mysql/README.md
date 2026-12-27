@@ -204,26 +204,36 @@ Where MySQL's answer is a limit of how it is built, and nobody can rely on it:
 - `DELETE c, p FROM c JOIN p …` deletes every row that the join finds. Where `c` refers to `p` with `ON DELETE SET NULL`,
   MySQL deletes the first child and its parent, the cascade sets the other children's reference to NULL, and they stay
   in the table: of three children of one parent two are left, and it says 2 rows. Here it's 4, and none is left.
+- `NULLIF(f(), x)` calls `f` once. MySQL calls it a second time for the answer when the two differ, so that the answer
+  can be `x` after all.
+- An index of a column's first characters (`KEY (name(5))`) changes no answer. With one, MySQL misses rows where the whole
+  texts compare otherwise than what the index has of them: 'Straße' for `name = 'Strasse'`, and in a collation with
+  accents 'az' for `name > 'áb'`. (A unique one is as in MySQL for `=`, and serves no range in Unicode's collations.)
 
 ## Collations
 
 `utf8mb4` and `utf8mb3` have MySQL's collations but for those below, with its names, numbers and padding. A language's own
 (`utf8mb4_german2_ci`, `utf8mb4_sv_0900_ai_ci`) are the common table and what the language changes of it: rules in the
-syntax of Unicode's CLDR (`mysql-types/tools/languages.txt`), from which `languages.py` makes 7 KB of data. A language's
-table is made when one of its collations is first used, once for the node, and is a few kilobytes.
+syntax of Unicode's CLDR (`mysql-types/tools/languages.txt`), from which `languages.py` makes 22 KB of data. Japanese and
+Chinese also have a list of the characters, 6,355 and 41,336 of them, from CLDR 33.1: 12 KB and 99 KB. A language's table
+is made when one of its collations is first used, once for the node: a few kilobytes, 0.1 MB for Japanese and 0.3 MB for
+Chinese.
 
 `mysql-types/tests/orders.rs` holds each of them against MySQL 8.4.13 over 2,500 words: their order, weights, `=`, `LIKE`,
-`LOCATE`, `REPLACE` and both cases.
+`LOCATE`, `REPLACE` and both cases. Japanese and Chinese have 2,300 more words of their own, and every character's weight
+was compared.
 
 **An order doesn't change once it is out**, as indexes are kept in it: `tests/orders/keys.txt` has a sum of each
 collation's keys, and a test fails when one is another. Whoever has to change one gives its keys a version, which an
 index has from when it was made (none is the first), and makes the older ones anew.
 
 Where two or three characters are one letter (`ch` in Czech, `dzs` in Hungarian), texts are ordered by the letter, and LIKE
-goes by the characters, as in MySQL: `'ch' LIKE 'c%'` holds. A script that comes first (Cyrillic in Russian) is moved in front
+goes by the characters, as in MySQL: `'ch' LIKE 'c%'` holds, and `'あ' LIKE 'ア'` also in `ja_0900_as_cs_ks`, whose `=` tells
+them apart. (One thing isn't MySQL's: a Japanese text that begins with ー or ゝ. There MySQL takes the text's last character
+for the one before the mark where accents and forms are compared.) A script that comes first (Cyrillic in Russian) is moved in front
 of the others.
 
-Not there yet, and refused with 1235: Japanese (`ja_0900`) and Chinese (`zh_0900`), `utf8mb3_general_mysql500_ci` and
+Not there yet, and refused with 1235: `utf8mb3_general_mysql500_ci` and
 `utf8mb3_tolower_ci`; the languages' collations of ucs2, utf16 and utf32; and the character sets big5, cp932, eucjpms, euckr,
 gb18030, gb2312, gbk, sjis, swe7, tis620 and ujis.
 
@@ -337,7 +347,7 @@ one budget holds everything that clients make the node keep in memory:
 
 | What | Counted |
 | --- | --- |
-| A command | from its first byte until its statement is over. One over 64 KB waits for its turn before it's read on: those of a database together have a quarter of its part, a larger one goes alone, and after 10 s it's read without a turn if there is room. Only what has arrived counts, and a client that stops or is slow keeps no place for the rest |
+| A command | from its first byte until its statement is over. One over 64 KB waits for its turn before it's read on: those of a database together have a quarter of its part, a larger one goes alone, and after 10 s it's read without a turn if there is room. Only what has arrived counts, a client that is slow keeps no place for the rest, and one that sends nothing for 2 s keeps none |
 | The statement's tree and plan | while it is parsed, by what each token becomes: it is refused before it is there |
 | What it sorts, groups, joins and keeps | in steps of 256 KB; with 32 MB, or when a quarter of the database's part is left, it goes to disk |
 | Rows on their way to a client that reads slowly, cursors' buffers | until they are sent |
@@ -386,7 +396,9 @@ one asks for more stack as it goes (`walk.rs`, `deeper` in mysql-parser):
   error 1473, as in MySQL.
 - Anything else nests 256 levels: error 1436 beyond. MySQL takes thousands of an expression's. Conditions with `AND` and
   `OR`, `UNION`s and lists aren't deep, however long they are; a chain of `+` or of `CONCAT(CONCAT(…` is.
-- Stored programs call one another 300 levels deep (1436), cascades are 15 (3008), JSON documents 100 (3157).
+- Stored programs call one another 300 levels deep (1436), cascades are 15 (3008). A JSON document has at most 100
+  arrays and objects in one another (3157), whatever makes it. MySQL has the same limit, but looks when one is stored,
+  sent or kept: `JSON_DEPTH(JSON_ARRAY(j))` of the deepest `j` is 102 there and 3157 here.
 
 Whoever writes a walk through a tree gives it such a call on each level. What a call asks for is twice what is used until
 the next one: with `ROLL_STACK=tight` in a debug build each gets a stack of half of that, and one that needs more ends there.
@@ -492,7 +504,7 @@ limit is looked up by the call itself, and needs no free thread.
 | `JSON_CONTAINS`, `JSON_OVERLAPS` | (a + b) × log b for numbers and strings; a × b for objects and arrays in arrays, in steps | |
 | `JSON_SET` and its like | the paths, and what moves behind an element that comes or goes | |
 | `JSON_EXTRACT` | what it finds, once for each path | |
-| `REGEXP` and its functions, a JSON schema's patterns | text × places in the pattern. Up to 8 million of these the `regex` crate searches, which can't be ended: under about 100 ms at its worst. A pattern whose whole automaton fits in 64 KB (`error`, `timeout after [0-9]+ ms`; not one with `\b`), asked where it matches and not what its groups are, it searches in up to 32 MB: 10 MB took 13 to 50 ms. Beyond, the same automaton is followed in steps, about 50 ms for each MB for short ones | a pattern has 64 KB at most and takes 8 MB compiled, counted as memory |
+| `REGEXP` and its functions, a JSON schema's patterns | text × places in the pattern. Up to 8 million of these the `regex` crate searches, which can't be ended: under about 100 ms at its worst. A pattern whose whole automaton fits in 64 KB (`error`, `timeout after [0-9]+ ms`; with `\b` only in a text that is all ASCII, 14 ms for `\berror\b` and half a second otherwise), asked where it matches and not what its groups are, it searches in up to 32 MB: 10 MB took 13 to 50 ms. Beyond, the same automaton is followed in steps, about 50 ms for each MB for short ones | a pattern has 64 KB at most and takes 8 MB compiled, counted as memory |
 | those that look around or refer back | 10 million tries and 32 for each byte of the text, then 3699 | |
 | `JSON_SCHEMA_VALID` | a million schemas applied to values, 200 in one another | |
 | `AES_ENCRYPT`, `AES_DECRYPT`, `COMPRESS`, `UNCOMPRESS` | the text, in steps; `cfb1` enciphers eight blocks for each byte | |
