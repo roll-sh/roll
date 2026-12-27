@@ -321,9 +321,10 @@ impl<E: Engine> Node<E> {
                     if self.engine.is_current(id, &lease.db).await {
                         return Ok(lease);
                     }
-                    let leaving = lease.leaving.clone();
+                    // On a task of its own too: it isn't left half closed.
+                    let (node, slot, leaving) = (self.clone(), slot.clone(), lease.leaving.clone());
                     drop(lease);
-                    self.let_go(&slot, leaving, "its data is elsewhere now").await;
+                    let _ = tokio::spawn(async move { node.let_go(&slot, leaving, "its data is elsewhere now").await }).await;
                 }
                 State::Open { .. } => {
                     // Moving away. Once it is gone, ask where it is now.
