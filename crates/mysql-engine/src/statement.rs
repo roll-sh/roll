@@ -724,6 +724,9 @@ impl Session {
             _ => unreachable!("bound as what it is"),
         };
         self.programs.may_change(&tables)?;
+        if !matches!(s.kind, S::Delete(_)) {
+            self.engine.has_room(tables.first().map_or("", |t| &t.name))?;
+        }
         let family = deep(self.family(env, tables)).await?;
         let mut counters = (None, None);
         if let Meant::Insert(i) = &meant {
