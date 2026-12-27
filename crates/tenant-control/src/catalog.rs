@@ -4,6 +4,7 @@
 use crate::{DAY_MS, Day, Error, Product, RECOVER_DAYS, Result, Used};
 use code_sql::{Db, OptionalExtension, Row, now_ms, params};
 use serde::Serialize;
+use tenant_log::Kept;
 
 /// A database, as every node knows it.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -309,14 +310,14 @@ impl Catalog {
 
     /// What a collection of garbage found: of each tenant named here, the bytes that others need and it doesn't,
     /// and who pays for them. Tenants of another product are that one's to take.
-    pub fn keep(&self, found: &[(String, Vec<(String, u64)>)]) -> Result<()> {
+    pub fn keep(&self, found: &[Kept]) -> Result<()> {
         let mine = format!("{}/", self.product.name);
-        let found: Vec<_> = found.iter().filter(|(of, _)| of.starts_with(&mine)).collect();
+        let found: Vec<_> = found.iter().filter(|k| k.of.starts_with(&mine)).collect();
         if found.is_empty() {
             return Ok(());
         }
         self.db.write(|c| {
-            for (of, by) in &found {
+            for Kept { of, by } in &found {
                 let mut payers = c.query("SELECT payer FROM kept WHERE made_by = ?1", [of], |r| r.get::<_, String>(0))?;
                 c.execute("DELETE FROM kept WHERE made_by = ?1", [of])?;
                 for (payer, bytes) in by {

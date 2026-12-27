@@ -1,0 +1,1052 @@
+>>> 8aef52e4 s1 CREATE TABLE p (id INT PRIMARY KEY, v INT, x INT)
+  ok 0
+>>> 456ebc36 s1 INSERT INTO p (id, v, x) VALUES (1, 1, 1), (2, 2, 2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 4cc87849 s1 CREATE TABLE k (id INT PRIMARY KEY, v INT, x INT, KEY (v))
+  ok 0
+>>> b5138901 s1 INSERT INTO k (id, v, x) VALUES (1, 1, 1), (2, 2, 2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 5aeb90ab s1 CREATE TABLE c (id INT PRIMARY KEY, v INT, x INT, at TIMESTAMP(6) NULL ON UPDATE CURRENT_TIMESTAMP(6
+  ok 0
+>>> a0c900a9 s1 INSERT INTO c (id, v, x) VALUES (1, 1, 1), (2, 2, 2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 91796840 s1 CREATE TABLE t (id INT PRIMARY KEY, v INT, x INT)
+  ok 0
+>>> bc5d5502 s1 INSERT INTO t (id, v, x) VALUES (1, 1, 1), (2, 2, 2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> dd952b96 s1 CREATE TABLE l (id INT PRIMARY KEY, v INT, x INT, y TEXT)
+  ok 0
+>>> 9129a36a s1 INSERT INTO l (id, v, x) VALUES (1, 1, 1), (2, 2, 2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 937e1356 s1 CREATE TRIGGER tb BEFORE UPDATE ON t FOR EACH ROW SET @b = NEW.x
+  ok 0
+>>> 4864c807 s1 CREATE TRIGGER ta AFTER UPDATE ON t FOR EACH ROW SET @a = NEW.x
+  ok 0
+>>> 088a0861 s1 CREATE TABLE q (id INT PRIMARY KEY)
+  ok 0
+>>> 746510a6 s1 INSERT INTO q VALUES (1)
+  ok 1
+>>> 389f18f1 s1 BEGIN
+  ok 0
+>>> 910b0e59 s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 1
+  2 | 2
+  rows 2
+>>> 686acc15 s2 UPDATE p SET x = 1, v = 11 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 31db32b6 s1 UPDATE p SET v = 11 WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 900b0cc6 s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 1
+  2 | 2
+  rows 2
+>>> dd529370 s1 ROLLBACK
+  ok 0
+>>> 379f175e s1 BEGIN
+  ok 0
+>>> 8f0b0b33 s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 11
+  2 | 2
+  rows 2
+>>> c387e9da s2 UPDATE p SET x = 1, v = 12 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> bf3a8a84 s1 UPDATE p SET v = 12 WHERE v = 12
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 8e0b09a0 s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 11
+  2 | 2
+  rows 2
+>>> de529503 s1 ROLLBACK
+  ok 0
+>>> 369f15cb s1 BEGIN
+  ok 0
+>>> 950b14a5 s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 12
+  2 | 2
+  rows 2
+>>> 3b6f1027 s2 UPDATE p SET x = 1, v = 13 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 0ffba65c s1 UPDATE p SET v = 13 WHERE id = 1 AND v = 13
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 940b1312 s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 12
+  2 | 2
+  rows 2
+>>> df529696 s1 ROLLBACK
+  ok 0
+>>> 359f1438 s1 BEGIN
+  ok 0
+>>> 930b117f s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 13
+  2 | 2
+  rows 2
+>>> aae1036c s2 UPDATE p SET x = 1, v = 14 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 377f426d s1 UPDATE p SET x = 1, v = 14 WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 920b0fec s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 13
+  2 | 2
+  rows 2
+>>> e0529829 s1 ROLLBACK
+  ok 0
+>>> 3c9f1f3d s1 BEGIN
+  ok 0
+>>> 990b1af1 s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 14
+  2 | 2
+  rows 2
+>>> 15e6f921 s2 UPDATE p SET x = 1, v = 15 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 63d72d03 s1 UPDATE p SET x = x + 1, v = 15 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 980b195e s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 15
+  2 | 2
+  rows 2
+>>> e15299bc s1 ROLLBACK
+  ok 0
+>>> 3b9f1daa s1 BEGIN
+  ok 0
+>>> b7656742 s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 15
+  2 | 2
+  rows 2
+>>> 609ac536 s2 UPDATE p SET x = 1, v = 16 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> eee7bdf2 s1 UPDATE p SET x = x WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> b86568d5 s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 15
+  2 | 2
+  rows 2
+>>> e2529b4f s1 ROLLBACK
+  ok 0
+>>> 3a9f1c17 s1 BEGIN
+  ok 0
+>>> b565641c s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 16
+  2 | 2
+  rows 2
+>>> e40a38c3 s2 UPDATE p SET x = 1, v = 17 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> b0a0d502 s1 UPDATE p SET v = v WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> b66565af s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 16
+  2 | 2
+  rows 2
+>>> e3529ce2 s1 ROLLBACK
+  ok 0
+>>> 399f1a84 s1 BEGIN
+  ok 0
+>>> b36560f6 s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 17
+  2 | 2
+  rows 2
+>>> cfef8be8 s2 UPDATE p SET x = 1, v = 18 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 90fef44d s1 UPDATE p SET v = v + 0 WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> b4656289 s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 17
+  2 | 2
+  rows 2
+>>> e4529e75 s1 ROLLBACK
+  ok 0
+>>> 309f0c59 s1 BEGIN
+  ok 0
+>>> b1655dd0 s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 18
+  2 | 2
+  rows 2
+>>> 3e53329d s2 UPDATE p SET x = 1, v = 19 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 07015a7d s1 UPDATE p SET v = 19 WHERE id = 1 AND x > 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> b2655f63 s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 18
+  2 | 2
+  rows 2
+>>> e552a008 s1 ROLLBACK
+  ok 0
+>>> 2f9f0ac6 s1 BEGIN
+  ok 0
+>>> bf6573da s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 19
+  2 | 2
+  rows 2
+>>> 1b9dbddd s2 UPDATE p SET x = 1, v = 20 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 8a94a7f6 s1 UPDATE p SET v = 20
+  ok 1 Rows matched: 2  Changed: 1  Warnings: 0
+>>> c065756d s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 19
+  2 | 20
+  rows 2
+>>> e652a19b s1 ROLLBACK
+  ok 0
+>>> fd71e22a s1 BEGIN
+  ok 0
+>>> 316255b9 s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 20
+  2 | 2
+  rows 2
+>>> 6c7a3f28 s2 UPDATE p SET x = 1, v = 21 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> c2f03ecb s1 UPDATE p SET v = 21 ORDER BY id LIMIT 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 30625426 s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 20
+  2 | 2
+  rows 2
+>>> 2f00df49 s1 ROLLBACK
+  ok 0
+>>> fe71e3bd s1 BEGIN
+  ok 0
+>>> 2f625293 s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 21
+  2 | 2
+  rows 2
+>>> 43dbf4af s2 UPDATE p SET x = 1, v = 22 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 5d7fbd37 s1 UPDATE p SET x = 1 WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 2e625100 s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 21
+  2 | 2
+  rows 2
+>>> 2e00ddb6 s1 ROLLBACK
+  ok 0
+>>> fb71df04 s1 BEGIN
+  ok 0
+>>> 35625c05 s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 22
+  2 | 2
+  rows 2
+>>> 669056a2 s2 UPDATE p SET x = 1, v = 23 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> c55825ea s1 UPDATE p SET id = 1 WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 34625a72 s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 22
+  2 | 2
+  rows 2
+>>> 2d00dc23 s1 ROLLBACK
+  ok 0
+>>> fc71e097 s1 BEGIN
+  ok 0
+>>> 336258df s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 23
+  2 | 2
+  rows 2
+>>> f02d6149 s2 UPDATE p SET x = 1, v = 24 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 36837cbe s1 UPDATE IGNORE p SET v = 24 WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 3262574c s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 23
+  2 | 2
+  rows 2
+>>> 2c00da90 s1 ROLLBACK
+  ok 0
+>>> f971dbde s1 BEGIN
+  ok 0
+>>> 39626251 s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 24
+  2 | 2
+  rows 2
+>>> 666a3f34 s2 UPDATE p SET x = 1, v = 25 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> a2d8e06b s1 UPDATE p JOIN q ON q.id = p.id SET p.v = 25
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 386260be s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 24
+  2 | 2
+  rows 2
+>>> 3300e595 s1 ROLLBACK
+  ok 0
+>>> fa71dd71 s1 BEGIN
+  ok 0
+>>> 2b600db0 s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 25
+  2 | 2
+  rows 2
+>>> c3ac6ccb s2 UPDATE p SET x = 1, v = 26 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 9d19a20a s1 INSERT INTO p (id, v, x) VALUES (1, 0, 0) ON DUPLICATE KEY UPDATE v = 26
+  ok 0
+>>> 2c600f43 s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 25
+  2 | 2
+  rows 2
+>>> 3200e402 s1 ROLLBACK
+  ok 0
+>>> f771d8b8 s1 BEGIN
+  ok 0
+>>> 2d6010d6 s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 26
+  2 | 2
+  rows 2
+>>> 3a47e25e s2 UPDATE p SET x = 1, v = 27 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 476d0072 s1 SELECT * FROM p WHERE id = 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+# x long(11) charset 63 from test.p
+  = id | v | x
+  1 | 27 | 1
+  rows 1
+>>> 2e601269 s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 26
+  2 | 2
+  rows 2
+>>> 3100e26f s1 ROLLBACK
+  ok 0
+>>> f871da4b s1 BEGIN
+  ok 0
+>>> 2f6013fc s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 27
+  2 | 2
+  rows 2
+>>> e0331555 s2 UPDATE p SET x = 1, v = 28 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 003ff58a s1 SELECT * FROM p WHERE id = 1 FOR SHARE
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+# x long(11) charset 63 from test.p
+  = id | v | x
+  1 | 28 | 1
+  rows 1
+>>> 3060158f s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 27
+  2 | 2
+  rows 2
+>>> 3000e0dc s1 ROLLBACK
+  ok 0
+>>> f571d592 s1 BEGIN
+  ok 0
+>>> 31601722 s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 28
+  2 | 2
+  rows 2
+>>> 17f904a0 s2 UPDATE p SET x = 1, v = 29 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 99186f37 s1 DELETE FROM p WHERE id = 1 AND v = 0
+  ok 0
+>>> 326018b5 s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 28
+  2 | 2
+  rows 2
+>>> 3700ebe1 s1 ROLLBACK
+  ok 0
+>>> f671d725 s1 BEGIN
+  ok 0
+>>> 33601a48 s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 29
+  2 | 2
+  rows 2
+>>> 145d6f16 s2 UPDATE p SET x = 1, v = 30 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 7242ff25 s1 UPDATE p SET v = 30 WHERE id = 1 AND v = 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 34601bdb s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 29
+  2 | 2
+  rows 2
+>>> 3600ea4e s1 ROLLBACK
+  ok 0
+>>> f76f9a21 s1 BEGIN
+  ok 0
+>>> d9962a9c s1 SELECT id, v FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v long(11) charset 63 multiple_key part_key from test.k
+  = id | v
+  1 | 1
+  2 | 2
+  rows 2
+>>> fc33c3e4 s2 UPDATE k SET x = 1, v = 31 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> ac984d91 s1 UPDATE k SET v = 31 WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> da962c2f s1 SELECT id, v FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v long(11) charset 63 multiple_key part_key from test.k
+  = id | v
+  1 | 1
+  2 | 2
+  rows 2
+>>> 35032752 s1 ROLLBACK
+  ok 0
+>>> f66f988e s1 BEGIN
+  ok 0
+>>> db962dc2 s1 SELECT id, v FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v long(11) charset 63 multiple_key part_key from test.k
+  = id | v
+  1 | 31
+  2 | 2
+  rows 2
+>>> d34756bb s2 UPDATE k SET x = 1, v = 32 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> b048a3d5 s1 UPDATE k SET v = 32 WHERE v = 32
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> dc962f55 s1 SELECT id, v FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v long(11) charset 63 multiple_key part_key from test.k
+  = id | v
+  1 | 31
+  2 | 2
+  rows 2
+>>> 360328e5 s1 ROLLBACK
+  ok 0
+>>> f56f96fb s1 BEGIN
+  ok 0
+>>> d5962450 s1 SELECT id, v FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v long(11) charset 63 multiple_key part_key from test.k
+  = id | v
+  1 | 32
+  2 | 2
+  rows 2
+>>> da549ece s2 UPDATE k SET x = 1, v = 33 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 07c9f873 s1 UPDATE k SET v = 33 WHERE id = 1 AND v = 33
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d69625e3 s1 SELECT id, v FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v long(11) charset 63 multiple_key part_key from test.k
+  = id | v
+  1 | 32
+  2 | 2
+  rows 2
+>>> 3303242c s1 ROLLBACK
+  ok 0
+>>> f46f9568 s1 BEGIN
+  ok 0
+>>> d7962776 s1 SELECT id, v FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v long(11) charset 63 multiple_key part_key from test.k
+  = id | v
+  1 | 33
+  2 | 2
+  rows 2
+>>> f49732cd s2 UPDATE k SET x = 1, v = 34 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 8b6f1d50 s1 UPDATE k SET x = 1, v = 34 WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d8962909 s1 SELECT id, v FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v long(11) charset 63 multiple_key part_key from test.k
+  = id | v
+  1 | 33
+  2 | 2
+  rows 2
+>>> 340325bf s1 ROLLBACK
+  ok 0
+>>> fb6fa06d s1 BEGIN
+  ok 0
+>>> e1963734 s1 SELECT id, v FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v long(11) charset 63 multiple_key part_key from test.k
+  = id | v
+  1 | 34
+  2 | 2
+  rows 2
+>>> 86dbcd58 s2 UPDATE k SET x = 1, v = 35 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 119d7542 s1 UPDATE k SET x = x + 1, v = 35 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> e29638c7 s1 SELECT id, v FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v long(11) charset 63 multiple_key part_key from test.k
+  = id | v
+  1 | 35
+  2 | 2
+  rows 2
+>>> 31032106 s1 ROLLBACK
+  ok 0
+>>> fa6f9eda s1 BEGIN
+  ok 0
+>>> 396774cd s1 SELECT id, v FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v long(11) charset 63 multiple_key part_key from test.k
+  = id | v
+  1 | 35
+  2 | 2
+  rows 2
+>>> e96bb71f s2 UPDATE k SET x = 1, v = 36 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> d838ab2d s1 UPDATE k SET x = x WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 3867733a s1 SELECT id, v FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v long(11) charset 63 multiple_key part_key from test.k
+  = id | v
+  1 | 35
+  2 | 2
+  rows 2
+>>> 32032299 s1 ROLLBACK
+  ok 0
+>>> f96f9d47 s1 BEGIN
+  ok 0
+>>> b83ff144 s1 SELECT id, v FROM c ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+# v long(11) charset 63 from test.c
+  = id | v
+  1 | 1
+  2 | 2
+  rows 2
+>>> ad0d8eea s2 UPDATE c SET x = 1, v = 37 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 4f462eef s1 UPDATE c SET v = 37 WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> b93ff2d7 s1 SELECT id, v FROM c ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+# v long(11) charset 63 from test.c
+  = id | v
+  1 | 1
+  2 | 2
+  rows 2
+>>> 2f031de0 s1 ROLLBACK
+  ok 0
+>>> f86f9bb4 s1 BEGIN
+  ok 0
+>>> ba3ff46a s1 SELECT id, v FROM c ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+# v long(11) charset 63 from test.c
+  = id | v
+  1 | 37
+  2 | 2
+  rows 2
+>>> 316cef99 s2 UPDATE c SET x = 1, v = 38 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 32c15bad s1 UPDATE c SET v = 38 WHERE v = 38
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> bb3ff5fd s1 SELECT id, v FROM c ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+# v long(11) charset 63 from test.c
+  = id | v
+  1 | 37
+  2 | 2
+  rows 2
+>>> 30031f73 s1 ROLLBACK
+  ok 0
+>>> ef6f8d89 s1 BEGIN
+  ok 0
+>>> b43feaf8 s1 SELECT id, v FROM c ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+# v long(11) charset 63 from test.c
+  = id | v
+  1 | 38
+  2 | 2
+  rows 2
+>>> bcf482c4 s2 UPDATE c SET x = 1, v = 39 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 8a93e427 s1 UPDATE c SET v = 39 WHERE id = 1 AND v = 39
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> b53fec8b s1 SELECT id, v FROM c ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+# v long(11) charset 63 from test.c
+  = id | v
+  1 | 38
+  2 | 2
+  rows 2
+>>> 3d0333ea s1 ROLLBACK
+  ok 0
+>>> ee6f8bf6 s1 BEGIN
+  ok 0
+>>> b63fee1e s1 SELECT id, v FROM c ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+# v long(11) charset 63 from test.c
+  = id | v
+  1 | 39
+  2 | 2
+  rows 2
+>>> ed2e98b0 s2 UPDATE c SET x = 1, v = 40 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 7dedf24d s1 UPDATE c SET x = 1, v = 40 WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> b73fefb1 s1 SELECT id, v FROM c ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+# v long(11) charset 63 from test.c
+  = id | v
+  1 | 39
+  2 | 2
+  rows 2
+>>> 3e03357d s1 ROLLBACK
+  ok 0
+>>> 716c8898 s1 BEGIN
+  ok 0
+>>> b03fe4ac s1 SELECT id, v FROM c ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+# v long(11) charset 63 from test.c
+  = id | v
+  1 | 40
+  2 | 2
+  rows 2
+>>> bc34c065 s2 UPDATE c SET x = 1, v = 41 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 3c8378db s1 UPDATE c SET x = x + 1, v = 41 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> b13fe63f s1 SELECT id, v FROM c ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+# v long(11) charset 63 from test.c
+  = id | v
+  1 | 41
+  2 | 2
+  rows 2
+>>> 3b056f5b s1 ROLLBACK
+  ok 0
+>>> 726c8a2b s1 BEGIN
+  ok 0
+>>> 86ab61a5 s1 SELECT id, v FROM c ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+# v long(11) charset 63 from test.c
+  = id | v
+  1 | 41
+  2 | 2
+  rows 2
+>>> f774c3ea s2 UPDATE c SET x = 1, v = 42 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> c9e91cb5 s1 UPDATE c SET x = x WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 85ab6012 s1 SELECT id, v FROM c ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+# v long(11) charset 63 from test.c
+  = id | v
+  1 | 41
+  2 | 2
+  rows 2
+>>> 3a056dc8 s1 ROLLBACK
+  ok 0
+>>> 736c8bbe s1 BEGIN
+  ok 0
+>>> f439b02d s1 SELECT id, v FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 from test.t
+  = id | v
+  1 | 1
+  2 | 2
+  rows 2
+>>> 6cba5d18 s2 UPDATE t SET x = 1, v = 43 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 201be943 s1 UPDATE t SET v = 43 WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> f339ae9a s1 SELECT id, v FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 from test.t
+  = id | v
+  1 | 1
+  2 | 2
+  rows 2
+>>> 3d057281 s1 ROLLBACK
+  ok 0
+>>> 746c8d51 s1 BEGIN
+  ok 0
+>>> f239ad07 s1 SELECT id, v FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 from test.t
+  = id | v
+  1 | 43
+  2 | 2
+  rows 2
+>>> cd86567b s2 UPDATE t SET x = 1, v = 44 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> ac17101a s1 UPDATE t SET v = 44 WHERE v = 44
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> f139ab74 s1 SELECT id, v FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 from test.t
+  = id | v
+  1 | 43
+  2 | 2
+  rows 2
+>>> 3c0570ee s1 ROLLBACK
+  ok 0
+>>> 756c8ee4 s1 BEGIN
+  ok 0
+>>> f039a9e1 s1 SELECT id, v FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 from test.t
+  = id | v
+  1 | 44
+  2 | 2
+  rows 2
+>>> 0763958e s2 UPDATE t SET x = 1, v = 45 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 25cc2770 s1 UPDATE t SET v = 45 WHERE id = 1 AND v = 45
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> ef39a84e s1 SELECT id, v FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 from test.t
+  = id | v
+  1 | 44
+  2 | 2
+  rows 2
+>>> 3f0575a7 s1 ROLLBACK
+  ok 0
+>>> 766c9077 s1 BEGIN
+  ok 0
+>>> ee39a6bb s1 SELECT id, v FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 from test.t
+  = id | v
+  1 | 45
+  2 | 2
+  rows 2
+>>> 76d17a79 s2 UPDATE t SET x = 1, v = 46 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 6204d98c s1 UPDATE t SET x = 1, v = 46 WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> ed39a528 s1 SELECT id, v FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 from test.t
+  = id | v
+  1 | 45
+  2 | 2
+  rows 2
+>>> 3e057414 s1 ROLLBACK
+  ok 0
+>>> 776c920a s1 BEGIN
+  ok 0
+>>> ec39a395 s1 SELECT id, v FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 from test.t
+  = id | v
+  1 | 46
+  2 | 2
+  rows 2
+>>> dc7998a4 s2 UPDATE t SET x = 1, v = 47 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 486e2382 s1 UPDATE t SET x = x + 1, v = 47 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> eb39a202 s1 SELECT id, v FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 from test.t
+  = id | v
+  1 | 47
+  2 | 2
+  rows 2
+>>> 410578cd s1 ROLLBACK
+  ok 0
+>>> 786c939d s1 BEGIN
+  ok 0
+>>> 8dcdf59e s1 SELECT id, v FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 from test.t
+  = id | v
+  1 | 47
+  2 | 2
+  rows 2
+>>> be633e57 s2 UPDATE t SET x = 1, v = 48 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 285eda3e s1 UPDATE t SET x = x WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 8ecdf731 s1 SELECT id, v FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 from test.t
+  = id | v
+  1 | 47
+  2 | 2
+  rows 2
+>>> 4005773a s1 ROLLBACK
+  ok 0
+>>> 696c7c00 s1 BEGIN
+  ok 0
+>>> db4349b5 s1 SELECT id, v FROM l ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.l
+# v long(11) charset 63 from test.l
+  = id | v
+  1 | 1
+  2 | 2
+  rows 2
+>>> 27812452 s2 UPDATE l SET x = 1, v = 49 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> cbe81191 s1 UPDATE l SET v = 49 WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> da434822 s1 SELECT id, v FROM l ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.l
+# v long(11) charset 63 from test.l
+  = id | v
+  1 | 1
+  2 | 2
+  rows 2
+>>> 330562c3 s1 ROLLBACK
+  ok 0
+>>> 6a6c7d93 s1 BEGIN
+  ok 0
+>>> d943468f s1 SELECT id, v FROM l ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.l
+# v long(11) charset 63 from test.l
+  = id | v
+  1 | 49
+  2 | 2
+  rows 2
+>>> 31039480 s2 UPDATE l SET x = 1, v = 50 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> e4f82544 s1 UPDATE l SET v = 50 WHERE v = 50
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d84344fc s1 SELECT id, v FROM l ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.l
+# v long(11) charset 63 from test.l
+  = id | v
+  1 | 49
+  2 | 2
+  rows 2
+>>> 32056130 s1 ROLLBACK
+  ok 0
+>>> 7b7de177 s1 BEGIN
+  ok 0
+>>> d7434369 s1 SELECT id, v FROM l ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.l
+# v long(11) charset 63 from test.l
+  = id | v
+  1 | 50
+  2 | 2
+  rows 2
+>>> 918be4b5 s2 UPDATE l SET x = 1, v = 51 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> de051c5c s1 UPDATE l SET v = 51 WHERE id = 1 AND v = 51
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d64341d6 s1 SELECT id, v FROM l ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.l
+# v long(11) charset 63 from test.l
+  = id | v
+  1 | 50
+  2 | 2
+  rows 2
+>>> 4107b764 s1 ROLLBACK
+  ok 0
+>>> 7a7ddfe4 s1 BEGIN
+  ok 0
+>>> d5434043 s1 SELECT id, v FROM l ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.l
+# v long(11) charset 63 from test.l
+  = id | v
+  1 | 51
+  2 | 2
+  rows 2
+>>> 45c867fa s2 UPDATE l SET x = 1, v = 52 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> de978c6b s1 UPDATE l SET x = 1, v = 52 WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d4433eb0 s1 SELECT id, v FROM l ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.l
+# v long(11) charset 63 from test.l
+  = id | v
+  1 | 51
+  2 | 2
+  rows 2
+>>> 4207b8f7 s1 ROLLBACK
+  ok 0
+>>> 7d7de49d s1 BEGIN
+  ok 0
+>>> e343564d s1 SELECT id, v FROM l ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.l
+# v long(11) charset 63 from test.l
+  = id | v
+  1 | 52
+  2 | 2
+  rows 2
+>>> b47a2a47 s2 UPDATE l SET x = 1, v = 53 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> d818b705 s1 UPDATE l SET x = x + 1, v = 53 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> e24354ba s1 SELECT id, v FROM l ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.l
+# v long(11) charset 63 from test.l
+  = id | v
+  1 | 53
+  2 | 2
+  rows 2
+>>> 4307ba8a s1 ROLLBACK
+  ok 0
+>>> 7c7de30a s1 BEGIN
+  ok 0
+>>> a9ea7456 s1 SELECT id, v FROM l ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.l
+# v long(11) charset 63 from test.l
+  = id | v
+  1 | 53
+  2 | 2
+  rows 2
+>>> be29010c s2 UPDATE l SET x = 1, v = 54 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> c3967246 s1 UPDATE l SET x = x WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> aaea75e9 s1 SELECT id, v FROM l ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.l
+# v long(11) charset 63 from test.l
+  = id | v
+  1 | 53
+  2 | 2
+  rows 2
+>>> 4407bc1d s1 ROLLBACK
+  ok 0
+>>> 777ddb2b s1 BEGIN
+  ok 0
+>>> 3571668f s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 30
+  2 | 2
+  rows 2
+>>> b2d59da8 s2 UPDATE p SET v = 500
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 099b7015 s1 UPDATE p SET v = 500 WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 347164fc s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 30
+  2 | 2
+  rows 2
+>>> 9d1b4c44 s2 UPDATE p SET v = 501 WHERE id = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 377169b5 s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 30
+  2 | 2
+  rows 2
+>>> 083a63e9 s1 COMMIT
+  ok 0
+>>> 36716822 s1 SELECT id, v FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 500
+  2 | 501
+  rows 2
+>>> 767dd998 s1 BEGIN
+  ok 0
+>>> 089b6e82 s1 UPDATE p SET v = 500 WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 6f65c1f6 s2 SELECT id FROM p WHERE id = 1 FOR SHARE NOWAIT
+  error 3572 HY000 Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+>>> 3d07b118 s1 ROLLBACK
+  ok 0

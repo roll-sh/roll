@@ -1,0 +1,2161 @@
+>>> 3d5ca72a s1 CREATE TABLE t (id INT PRIMARY KEY, v INT, x INT, y INT, KEY v (v), KEY yv (y, v), UNIQUE KEY u (y, 
+  ok 0
+>>> 0e90ae11 s1 DELETE FROM t
+  ok 0
+>>> 789dd7fa s1 INSERT INTO t VALUES (1, 1, 1, 1), (2, 5, 5, 5)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 389f18f1 s1 BEGIN
+  ok 0
+>>> 66dc0da8 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# x long(11) charset 63 from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | x | y
+  1 | 1 | 1 | 1
+  2 | 5 | 5 | 5
+  rows 2
+>>> 38044eff s2 UPDATE t SET v = 2 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> e6786407 s1 UPDATE t SET x = 5 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> f077d26e s1 SELECT COUNT(*), MIN(v), MAX(v) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MIN(v) long(11) charset 63 binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MIN(v) | MAX(v)
+  2 | 2 | 5
+  rows 1
+>>> 8b721b14 s1 SELECT id, v, y FROM t FORCE INDEX (PRIMARY) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> 81698118 s1 SELECT id, v, y FROM t FORCE INDEX (v) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> 793ecc19 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> de6ce1e7 s1 SELECT id, v, y FROM t FORCE INDEX (u) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> 581f8ba3 s1 SELECT id FROM t WHERE v BETWEEN 2 AND 4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> 083a63e9 s1 COMMIT
+  ok 0
+>>> 783eca86 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> 0d90ac7e s1 DELETE FROM t
+  ok 2
+>>> 799dd98d s1 INSERT INTO t VALUES (1, 1, 1, 1), (2, 5, 5, 5)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 379f175e s1 BEGIN
+  ok 0
+>>> 67dc0f3b s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# x long(11) charset 63 from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | x | y
+  1 | 1 | 1 | 1
+  2 | 5 | 5 | 5
+  rows 2
+>>> 37044d6c s2 UPDATE t SET v = 2 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> acfd8670 s1 UPDATE t SET x = x + 5
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> f177d401 s1 SELECT COUNT(*), MIN(v), MAX(v) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MIN(v) long(11) charset 63 binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MIN(v) | MAX(v)
+  2 | 2 | 5
+  rows 1
+>>> 8c721ca7 s1 SELECT id, v, y FROM t FORCE INDEX (PRIMARY) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> 826982ab s1 SELECT id, v, y FROM t FORCE INDEX (v) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> 773ec8f3 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> dd6ce054 s1 SELECT id, v, y FROM t FORCE INDEX (u) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> 571f8a10 s1 SELECT id FROM t WHERE v BETWEEN 2 AND 4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> 073a6256 s1 COMMIT
+  ok 0
+>>> 763ec760 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> 0c90aaeb s1 DELETE FROM t
+  ok 2
+>>> 769dd4d4 s1 INSERT INTO t VALUES (1, 1, 1, 1), (2, 5, 5, 5)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 369f15cb s1 BEGIN
+  ok 0
+>>> 68dc10ce s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# x long(11) charset 63 from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | x | y
+  1 | 1 | 1 | 1
+  2 | 5 | 5 | 5
+  rows 2
+>>> 3a045225 s2 UPDATE t SET v = 2 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 1ccbe824 s1 UPDATE t SET v = 4 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> ee77cf48 s1 SELECT COUNT(*), MIN(v), MAX(v) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MIN(v) long(11) charset 63 binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MIN(v) | MAX(v)
+  2 | 4 | 5
+  rows 1
+>>> 8d721e3a s1 SELECT id, v, y FROM t FORCE INDEX (PRIMARY) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 4 | 1
+  2 | 5 | 5
+  rows 2
+>>> 8369843e s1 SELECT id, v, y FROM t FORCE INDEX (v) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 4 | 1
+  2 | 5 | 5
+  rows 2
+>>> 7d3ed265 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 4 | 1
+  2 | 5 | 5
+  rows 2
+>>> e06ce50d s1 SELECT id, v, y FROM t FORCE INDEX (u) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 4 | 1
+  2 | 5 | 5
+  rows 2
+>>> 5a1f8ec9 s1 SELECT id FROM t WHERE v BETWEEN 2 AND 4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> 063a60c3 s1 COMMIT
+  ok 0
+>>> 7c3ed0d2 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 4 | 1
+  2 | 5 | 5
+  rows 2
+>>> 0b90a958 s1 DELETE FROM t
+  ok 2
+>>> 779dd667 s1 INSERT INTO t VALUES (1, 1, 1, 1), (2, 5, 5, 5)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 359f1438 s1 BEGIN
+  ok 0
+>>> 69dc1261 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# x long(11) charset 63 from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | x | y
+  1 | 1 | 1 | 1
+  2 | 5 | 5 | 5
+  rows 2
+>>> 39045092 s2 UPDATE t SET v = 2 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 35e413ca s1 DELETE FROM t WHERE id = 2
+  ok 1
+>>> ef77d0db s1 SELECT COUNT(*), MIN(v), MAX(v) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MIN(v) long(11) charset 63 binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MIN(v) | MAX(v)
+  1 | 1 | 1
+  rows 1
+>>> 8e721fcd s1 SELECT id, v, y FROM t FORCE INDEX (PRIMARY) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  rows 1
+>>> 846985d1 s1 SELECT id, v, y FROM t FORCE INDEX (v) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  rows 1
+>>> 7b3ecf3f s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  rows 1
+>>> df6ce37a s1 SELECT id, v, y FROM t FORCE INDEX (u) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  rows 1
+>>> 591f8d36 s1 SELECT id FROM t WHERE v BETWEEN 2 AND 4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 053a5f30 s1 COMMIT
+  ok 0
+>>> 7a3ecdac s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  rows 1
+>>> 1290b45d s1 DELETE FROM t
+  ok 1
+>>> 749dd1ae s1 INSERT INTO t VALUES (1, 1, 1, 1), (2, 5, 5, 5)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 3c9f1f3d s1 BEGIN
+  ok 0
+>>> 6adc13f4 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# x long(11) charset 63 from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | x | y
+  1 | 1 | 1 | 1
+  2 | 5 | 5 | 5
+  rows 2
+>>> 340448b3 s2 UPDATE t SET v = 2 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> dc665603 s1 INSERT INTO t VALUES (1, 0, 0, 0) ON DUPLICATE KEY UPDATE x = 5
+  ok 2
+>>> f477d8ba s1 SELECT COUNT(*), MIN(v), MAX(v) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MIN(v) long(11) charset 63 binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MIN(v) | MAX(v)
+  2 | 2 | 5
+  rows 1
+>>> 877214c8 s1 SELECT id, v, y FROM t FORCE INDEX (PRIMARY) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> 85698764 s1 SELECT id, v, y FROM t FORCE INDEX (v) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> 813ed8b1 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> da6cdb9b s1 SELECT id, v, y FROM t FORCE INDEX (u) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> 5c1f91ef s1 SELECT id FROM t WHERE v BETWEEN 2 AND 4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> 0c3a6a35 s1 COMMIT
+  ok 0
+>>> 803ed71e s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> 1190b2ca s1 DELETE FROM t
+  ok 2
+>>> 759dd341 s1 INSERT INTO t VALUES (1, 1, 1, 1), (2, 5, 5, 5)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 3b9f1daa s1 BEGIN
+  ok 0
+>>> 6bdc1587 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# x long(11) charset 63 from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | x | y
+  1 | 1 | 1 | 1
+  2 | 5 | 5 | 5
+  rows 2
+>>> 33044720 s2 UPDATE t SET v = 2 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 370a9d51 s1 REPLACE INTO t VALUES (1, 2, 6, 1)
+  ok 2
+>>> f577da4d s1 SELECT COUNT(*), MIN(v), MAX(v) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MIN(v) long(11) charset 63 binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MIN(v) | MAX(v)
+  2 | 2 | 5
+  rows 1
+>>> 8872165b s1 SELECT id, v, y FROM t FORCE INDEX (PRIMARY) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> 866988f7 s1 SELECT id, v, y FROM t FORCE INDEX (v) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> 00d91c82 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> d96cda08 s1 SELECT id, v, y FROM t FORCE INDEX (u) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> 5b1f905c s1 SELECT id FROM t WHERE v BETWEEN 2 AND 4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> 0b3a68a2 s1 COMMIT
+  ok 0
+>>> 01d91e15 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> 1090b137 s1 DELETE FROM t
+  ok 2
+>>> 729dce88 s1 INSERT INTO t VALUES (1, 1, 1, 1), (2, 5, 5, 5)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 3a9f1c17 s1 BEGIN
+  ok 0
+>>> 6cdc171a s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# x long(11) charset 63 from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | x | y
+  1 | 1 | 1 | 1
+  2 | 5 | 5 | 5
+  rows 2
+>>> 3eb8aa67 s2 UPDATE t SET v = v + 1
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> e5786274 s1 UPDATE t SET x = 5 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> f277d594 s1 SELECT COUNT(*), MIN(v), MAX(v) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MIN(v) long(11) charset 63 binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MIN(v) | MAX(v)
+  2 | 2 | 5
+  rows 1
+>>> 897217ee s1 SELECT id, v, y FROM t FORCE INDEX (PRIMARY) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> 87698a8a s1 SELECT id, v, y FROM t FORCE INDEX (v) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> fed9195c s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> dc6cdec1 s1 SELECT id, v, y FROM t FORCE INDEX (u) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> 5e1f9515 s1 SELECT id FROM t WHERE v BETWEEN 2 AND 4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> 0a3a670f s1 COMMIT
+  ok 0
+>>> ffd91aef s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 6 | 5
+  rows 2
+>>> 0f90afa4 s1 DELETE FROM t
+  ok 2
+>>> 739dd01b s1 INSERT INTO t VALUES (1, 1, 1, 1), (2, 5, 5, 5)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 399f1a84 s1 BEGIN
+  ok 0
+>>> 6ddc18ad s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# x long(11) charset 63 from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | x | y
+  1 | 1 | 1 | 1
+  2 | 5 | 5 | 5
+  rows 2
+>>> 3db8a8d4 s2 UPDATE t SET v = v + 1
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> adfd8803 s1 UPDATE t SET x = x + 5
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> f377d727 s1 SELECT COUNT(*), MIN(v), MAX(v) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MIN(v) long(11) charset 63 binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MIN(v) | MAX(v)
+  2 | 2 | 6
+  rows 1
+>>> 8a721981 s1 SELECT id, v, y FROM t FORCE INDEX (PRIMARY) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 6 | 5
+  rows 2
+>>> 88698c1d s1 SELECT id, v, y FROM t FORCE INDEX (v) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 6 | 5
+  rows 2
+>>> fcd91636 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 6 | 5
+  rows 2
+>>> db6cdd2e s1 SELECT id, v, y FROM t FORCE INDEX (u) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 6 | 5
+  rows 2
+>>> 5d1f9382 s1 SELECT id FROM t WHERE v BETWEEN 2 AND 4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> 093a657c s1 COMMIT
+  ok 0
+>>> fdd917c9 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 6 | 5
+  rows 2
+>>> 0690a179 s1 DELETE FROM t
+  ok 2
+>>> 709dcb62 s1 INSERT INTO t VALUES (1, 1, 1, 1), (2, 5, 5, 5)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 309f0c59 s1 BEGIN
+  ok 0
+>>> 5edc0110 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# x long(11) charset 63 from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | x | y
+  1 | 1 | 1 | 1
+  2 | 5 | 5 | 5
+  rows 2
+>>> 40b8ad8d s2 UPDATE t SET v = v + 1
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 1dcbe9b7 s1 UPDATE t SET v = 4 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> e877c5d6 s1 SELECT COUNT(*), MIN(v), MAX(v) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MIN(v) long(11) charset 63 binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MIN(v) | MAX(v)
+  2 | 4 | 5
+  rows 1
+>>> 83720e7c s1 SELECT id, v, y FROM t FORCE INDEX (PRIMARY) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 4 | 1
+  2 | 5 | 5
+  rows 2
+>>> 79697480 s1 SELECT id, v, y FROM t FORCE INDEX (v) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 4 | 1
+  2 | 5 | 5
+  rows 2
+>>> fad91310 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 4 | 1
+  2 | 5 | 5
+  rows 2
+>>> d66cd54f s1 SELECT id, v, y FROM t FORCE INDEX (u) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 4 | 1
+  2 | 5 | 5
+  rows 2
+>>> 601f983b s1 SELECT id FROM t WHERE v BETWEEN 2 AND 4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> 103a7081 s1 COMMIT
+  ok 0
+>>> fbd914a3 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 4 | 1
+  2 | 6 | 5
+  rows 2
+>>> 05909fe6 s1 DELETE FROM t
+  ok 2
+>>> 719dccf5 s1 INSERT INTO t VALUES (1, 1, 1, 1), (2, 5, 5, 5)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 2f9f0ac6 s1 BEGIN
+  ok 0
+>>> 5fdc02a3 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# x long(11) charset 63 from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | x | y
+  1 | 1 | 1 | 1
+  2 | 5 | 5 | 5
+  rows 2
+>>> 3fb8abfa s2 UPDATE t SET v = v + 1
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 36e4155d s1 DELETE FROM t WHERE id = 2
+  ok 1
+>>> e977c769 s1 SELECT COUNT(*), MIN(v), MAX(v) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MIN(v) long(11) charset 63 binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MIN(v) | MAX(v)
+  1 | 1 | 1
+  rows 1
+>>> 8472100f s1 SELECT id, v, y FROM t FORCE INDEX (PRIMARY) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  rows 1
+>>> 7a697613 s1 SELECT id, v, y FROM t FORCE INDEX (v) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  rows 1
+>>> 08d9291a s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  rows 1
+>>> d56cd3bc s1 SELECT id, v, y FROM t FORCE INDEX (u) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  rows 1
+>>> 5f1f96a8 s1 SELECT id FROM t WHERE v BETWEEN 2 AND 4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 0f3a6eee s1 COMMIT
+  ok 0
+>>> 09d92aad s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  rows 1
+>>> a8bf3eca s1 DELETE FROM t
+  ok 1
+>>> 307dc487 s1 INSERT INTO t VALUES (1, 1, 1, 1), (2, 5, 5, 5)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> fd71e22a s1 BEGIN
+  ok 0
+>>> 8a6bae51 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# x long(11) charset 63 from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | x | y
+  1 | 1 | 1 | 1
+  2 | 5 | 5 | 5
+  rows 2
+>>> 3ab8a41b s2 UPDATE t SET v = v + 1
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> db665470 s1 INSERT INTO t VALUES (1, 0, 0, 0) ON DUPLICATE KEY UPDATE x = 5
+  ok 2
+>>> 50a30923 s1 SELECT COUNT(*), MIN(v), MAX(v) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MIN(v) long(11) charset 63 binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MIN(v) | MAX(v)
+  2 | 2 | 5
+  rows 1
+>>> aea301b5 s1 SELECT id, v, y FROM t FORCE INDEX (PRIMARY) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> e7189a01 s1 SELECT id, v, y FROM t FORCE INDEX (v) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> 7ad60af9 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> f6653d6c s1 SELECT id, v, y FROM t FORCE INDEX (u) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> 46a67060 s1 SELECT id FROM t WHERE v BETWEEN 2 AND 4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> c6e8e692 s1 COMMIT
+  ok 0
+>>> 79d60966 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 6 | 5
+  rows 2
+>>> a9bf405d s1 DELETE FROM t
+  ok 2
+>>> 2f7dc2f4 s1 INSERT INTO t VALUES (1, 1, 1, 1), (2, 5, 5, 5)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> fe71e3bd s1 BEGIN
+  ok 0
+>>> 896bacbe s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# x long(11) charset 63 from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | x | y
+  1 | 1 | 1 | 1
+  2 | 5 | 5 | 5
+  rows 2
+>>> 39b8a288 s2 UPDATE t SET v = v + 1
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 360a9bbe s1 REPLACE INTO t VALUES (1, 2, 6, 1)
+  ok 2
+>>> 4fa30790 s1 SELECT COUNT(*), MIN(v), MAX(v) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MIN(v) long(11) charset 63 binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MIN(v) | MAX(v)
+  2 | 2 | 5
+  rows 1
+>>> ada30022 s1 SELECT id, v, y FROM t FORCE INDEX (PRIMARY) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> e618986e s1 SELECT id, v, y FROM t FORCE INDEX (v) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> 78d607d3 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> f7653eff s1 SELECT id, v, y FROM t FORCE INDEX (u) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> 47a671f3 s1 SELECT id FROM t WHERE v BETWEEN 2 AND 4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> c7e8e825 s1 COMMIT
+  ok 0
+>>> 77d60640 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 6 | 5
+  rows 2
+>>> a6bf3ba4 s1 DELETE FROM t
+  ok 2
+>>> 327dc7ad s1 INSERT INTO t VALUES (1, 1, 1, 1), (2, 5, 5, 5)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> fb71df04 s1 BEGIN
+  ok 0
+>>> 886bab2b s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# x long(11) charset 63 from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | x | y
+  1 | 1 | 1 | 1
+  2 | 5 | 5 | 5
+  rows 2
+>>> aba473cd s2 UPDATE t SET y = 9, v = 3 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> e878672d s1 UPDATE t SET x = 5 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 52a30c49 s1 SELECT COUNT(*), MIN(v), MAX(v) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MIN(v) long(11) charset 63 binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MIN(v) | MAX(v)
+  2 | 3 | 5
+  rows 1
+>>> aca2fe8f s1 SELECT id, v, y FROM t FORCE INDEX (PRIMARY) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 3 | 9
+  2 | 5 | 5
+  rows 2
+>>> e51896db s1 SELECT id, v, y FROM t FORCE INDEX (v) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 3 | 9
+  2 | 5 | 5
+  rows 2
+>>> 7ed61145 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 3 | 9
+  2 | 5 | 5
+  rows 2
+>>> f8654092 s1 SELECT id, v, y FROM t FORCE INDEX (u) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 3 | 9
+  2 | 5 | 5
+  rows 2
+>>> 48a67386 s1 SELECT id FROM t WHERE v BETWEEN 2 AND 4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> c4e8e36c s1 COMMIT
+  ok 0
+>>> 7dd60fb2 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 3 | 9
+  2 | 5 | 5
+  rows 2
+>>> a7bf3d37 s1 DELETE FROM t
+  ok 2
+>>> 317dc61a s1 INSERT INTO t VALUES (1, 1, 1, 1), (2, 5, 5, 5)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> fc71e097 s1 BEGIN
+  ok 0
+>>> 876ba998 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# x long(11) charset 63 from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | x | y
+  1 | 1 | 1 | 1
+  2 | 5 | 5 | 5
+  rows 2
+>>> aaa4723a s2 UPDATE t SET y = 9, v = 3 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> aefd8996 s1 UPDATE t SET x = x + 5
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 51a30ab6 s1 SELECT COUNT(*), MIN(v), MAX(v) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MIN(v) long(11) charset 63 binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MIN(v) | MAX(v)
+  2 | 3 | 5
+  rows 1
+>>> aba2fcfc s1 SELECT id, v, y FROM t FORCE INDEX (PRIMARY) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 3 | 9
+  2 | 5 | 5
+  rows 2
+>>> e4189548 s1 SELECT id, v, y FROM t FORCE INDEX (v) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 3 | 9
+  2 | 5 | 5
+  rows 2
+>>> 7cd60e1f s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 3 | 9
+  2 | 5 | 5
+  rows 2
+>>> f9654225 s1 SELECT id, v, y FROM t FORCE INDEX (u) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 3 | 9
+  2 | 5 | 5
+  rows 2
+>>> 49a67519 s1 SELECT id FROM t WHERE v BETWEEN 2 AND 4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> c5e8e4ff s1 COMMIT
+  ok 0
+>>> 7bd60c8c s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 3 | 9
+  2 | 5 | 5
+  rows 2
+>>> a4bf387e s1 DELETE FROM t
+  ok 2
+>>> 2c7dbe3b s1 INSERT INTO t VALUES (1, 1, 1, 1), (2, 5, 5, 5)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> f971dbde s1 BEGIN
+  ok 0
+>>> 8e6bb49d s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# x long(11) charset 63 from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | x | y
+  1 | 1 | 1 | 1
+  2 | 5 | 5 | 5
+  rows 2
+>>> a9a470a7 s2 UPDATE t SET y = 9, v = 3 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 1ecbeb4a s1 UPDATE t SET v = 4 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 54a30f6f s1 SELECT COUNT(*), MIN(v), MAX(v) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MIN(v) long(11) charset 63 binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MIN(v) | MAX(v)
+  2 | 4 | 5
+  rows 1
+>>> aaa2fb69 s1 SELECT id, v, y FROM t FORCE INDEX (PRIMARY) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 4 | 9
+  2 | 5 | 5
+  rows 2
+>>> eb18a04d s1 SELECT id, v, y FROM t FORCE INDEX (v) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 4 | 9
+  2 | 5 | 5
+  rows 2
+>>> 82d61791 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 4 | 9
+  2 | 5 | 5
+  rows 2
+>>> f2653720 s1 SELECT id, v, y FROM t FORCE INDEX (u) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 4 | 9
+  2 | 5 | 5
+  rows 2
+>>> 4aa676ac s1 SELECT id FROM t WHERE v BETWEEN 2 AND 4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> c2e8e046 s1 COMMIT
+  ok 0
+>>> 81d615fe s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 4 | 9
+  2 | 5 | 5
+  rows 2
+>>> a5bf3a11 s1 DELETE FROM t
+  ok 2
+>>> 2b7dbca8 s1 INSERT INTO t VALUES (1, 1, 1, 1), (2, 5, 5, 5)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> fa71dd71 s1 BEGIN
+  ok 0
+>>> 8d6bb30a s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# x long(11) charset 63 from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | x | y
+  1 | 1 | 1 | 1
+  2 | 5 | 5 | 5
+  rows 2
+>>> a8a46f14 s2 UPDATE t SET y = 9, v = 3 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 33e410a4 s1 DELETE FROM t WHERE id = 2
+  ok 1
+>>> 53a30ddc s1 SELECT COUNT(*), MIN(v), MAX(v) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MIN(v) long(11) charset 63 binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MIN(v) | MAX(v)
+  1 | 1 | 1
+  rows 1
+>>> a9a2f9d6 s1 SELECT id, v, y FROM t FORCE INDEX (PRIMARY) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  rows 1
+>>> ea189eba s1 SELECT id, v, y FROM t FORCE INDEX (v) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  rows 1
+>>> 74d3c2f0 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  rows 1
+>>> f36538b3 s1 SELECT id, v, y FROM t FORCE INDEX (u) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  rows 1
+>>> 4ba6783f s1 SELECT id FROM t WHERE v BETWEEN 2 AND 4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> c3e8e1d9 s1 COMMIT
+  ok 0
+>>> 75d3c483 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 3 | 9
+  rows 1
+>>> a2bf3558 s1 DELETE FROM t
+  ok 1
+>>> 2e7dc161 s1 INSERT INTO t VALUES (1, 1, 1, 1), (2, 5, 5, 5)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> f771d8b8 s1 BEGIN
+  ok 0
+>>> 8c6bb177 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# x long(11) charset 63 from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | x | y
+  1 | 1 | 1 | 1
+  2 | 5 | 5 | 5
+  rows 2
+>>> a7a46d81 s2 UPDATE t SET y = 9, v = 3 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> de665929 s1 INSERT INTO t VALUES (1, 0, 0, 0) ON DUPLICATE KEY UPDATE x = 5
+  ok 2
+>>> 56a31295 s1 SELECT COUNT(*), MIN(v), MAX(v) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MIN(v) long(11) charset 63 binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MIN(v) | MAX(v)
+  2 | 3 | 5
+  rows 1
+>>> a8a2f843 s1 SELECT id, v, y FROM t FORCE INDEX (PRIMARY) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 3 | 9
+  2 | 5 | 5
+  rows 2
+>>> e9189d27 s1 SELECT id, v, y FROM t FORCE INDEX (v) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 3 | 9
+  2 | 5 | 5
+  rows 2
+>>> 76d3c616 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 3 | 9
+  2 | 5 | 5
+  rows 2
+>>> f4653a46 s1 SELECT id, v, y FROM t FORCE INDEX (u) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 3 | 9
+  2 | 5 | 5
+  rows 2
+>>> 4ca679d2 s1 SELECT id FROM t WHERE v BETWEEN 2 AND 4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> c0e8dd20 s1 COMMIT
+  ok 0
+>>> 77d3c7a9 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 3 | 9
+  2 | 5 | 5
+  rows 2
+>>> a3bf36eb s1 DELETE FROM t
+  ok 2
+>>> 2d7dbfce s1 INSERT INTO t VALUES (1, 1, 1, 1), (2, 5, 5, 5)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> f871da4b s1 BEGIN
+  ok 0
+>>> 8b6bafe4 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# x long(11) charset 63 from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | x | y
+  1 | 1 | 1 | 1
+  2 | 5 | 5 | 5
+  rows 2
+>>> a6a46bee s2 UPDATE t SET y = 9, v = 3 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 350a9a2b s1 REPLACE INTO t VALUES (1, 2, 6, 1)
+  ok 2
+>>> 55a31102 s1 SELECT COUNT(*), MIN(v), MAX(v) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MIN(v) long(11) charset 63 binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MIN(v) | MAX(v)
+  2 | 2 | 5
+  rows 1
+>>> a7a2f6b0 s1 SELECT id, v, y FROM t FORCE INDEX (PRIMARY) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> e8189b94 s1 SELECT id, v, y FROM t FORCE INDEX (v) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> 78d3c93c s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> f5653bd9 s1 SELECT id, v, y FROM t FORCE INDEX (u) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> 4da67b65 s1 SELECT id FROM t WHERE v BETWEEN 2 AND 4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> c1e8deb3 s1 COMMIT
+  ok 0
+>>> 79d3cacf s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> a0bf3232 s1 DELETE FROM t
+  ok 2
+>>> 287db7ef s1 INSERT INTO t VALUES (1, 1, 1, 1), (2, 5, 5, 5)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> f571d592 s1 BEGIN
+  ok 0
+>>> 826ba1b9 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# x long(11) charset 63 from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | x | y
+  1 | 1 | 1 | 1
+  2 | 5 | 5 | 5
+  rows 2
+>>> 7e1b95f8 s2 DELETE FROM t WHERE id = 1
+  ok 1
+>>> e778659a s1 UPDATE t SET x = 5 WHERE id = 1
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 58a315bb s1 SELECT COUNT(*), MIN(v), MAX(v) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MIN(v) long(11) charset 63 binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MIN(v) | MAX(v)
+  2 | 1 | 5
+  rows 1
+>>> b6a30e4d s1 SELECT id, v, y FROM t FORCE INDEX (PRIMARY) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  2 | 5 | 5
+  rows 2
+>>> df188d69 s1 SELECT id, v, y FROM t FORCE INDEX (v) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  2 | 5 | 5
+  rows 2
+>>> 7ad3cc62 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  2 | 5 | 5
+  rows 2
+>>> fe654a04 s1 SELECT id, v, y FROM t FORCE INDEX (u) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  2 | 5 | 5
+  rows 2
+>>> 4ea67cf8 s1 SELECT id FROM t WHERE v BETWEEN 2 AND 4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> cee8f32a s1 COMMIT
+  ok 0
+>>> 7bd3cdf5 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  2 | 5 | 5
+  rows 1
+>>> a1bf33c5 s1 DELETE FROM t
+  ok 1
+>>> 277db65c s1 INSERT INTO t VALUES (1, 1, 1, 1), (2, 5, 5, 5)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> f671d725 s1 BEGIN
+  ok 0
+>>> 816ba026 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# x long(11) charset 63 from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | x | y
+  1 | 1 | 1 | 1
+  2 | 5 | 5 | 5
+  rows 2
+>>> 7f1b978b s2 DELETE FROM t WHERE id = 1
+  ok 1
+>>> affd8b29 s1 UPDATE t SET x = x + 5
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 57a31428 s1 SELECT COUNT(*), MIN(v), MAX(v) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MIN(v) long(11) charset 63 binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MIN(v) | MAX(v)
+  2 | 1 | 5
+  rows 1
+>>> b5a30cba s1 SELECT id, v, y FROM t FORCE INDEX (PRIMARY) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  2 | 5 | 5
+  rows 2
+>>> de188bd6 s1 SELECT id, v, y FROM t FORCE INDEX (v) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  2 | 5 | 5
+  rows 2
+>>> 7cd3cf88 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  2 | 5 | 5
+  rows 2
+>>> ff654b97 s1 SELECT id, v, y FROM t FORCE INDEX (u) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  2 | 5 | 5
+  rows 2
+>>> 4fa67e8b s1 SELECT id FROM t WHERE v BETWEEN 2 AND 4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> cfe8f4bd s1 COMMIT
+  ok 0
+>>> 7dd3d11b s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  2 | 5 | 5
+  rows 1
+>>> a2bcf6c1 s1 DELETE FROM t
+  ok 1
+>>> 9e7622ec s1 INSERT INTO t VALUES (1, 1, 1, 1), (2, 5, 5, 5)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> f76f9a21 s1 BEGIN
+  ok 0
+>>> 106ebfda s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# x long(11) charset 63 from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | x | y
+  1 | 1 | 1 | 1
+  2 | 5 | 5 | 5
+  rows 2
+>>> 801b991e s2 DELETE FROM t WHERE id = 1
+  ok 1
+>>> 1fcbecdd s1 UPDATE t SET v = 4 WHERE id = 1
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> de9b99e8 s1 SELECT COUNT(*), MIN(v), MAX(v) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MIN(v) long(11) charset 63 binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MIN(v) | MAX(v)
+  2 | 1 | 5
+  rows 1
+>>> b4a549be s1 SELECT id, v, y FROM t FORCE INDEX (PRIMARY) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  2 | 5 | 5
+  rows 2
+>>> ed1ae20a s1 SELECT id, v, y FROM t FORCE INDEX (v) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  2 | 5 | 5
+  rows 2
+>>> 7ee51bcf s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  2 | 5 | 5
+  rows 2
+>>> 886cdf07 s1 SELECT id, v, y FROM t FORCE INDEX (u) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  2 | 5 | 5
+  rows 2
+>>> d8ae11fb s1 SELECT id FROM t WHERE v BETWEEN 2 AND 4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> c0e69e89 s1 COMMIT
+  ok 0
+>>> 7de51a3c s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  2 | 5 | 5
+  rows 1
+>>> a1bcf52e s1 DELETE FROM t
+  ok 1
+>>> 9f76247f s1 INSERT INTO t VALUES (1, 1, 1, 1), (2, 5, 5, 5)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> f66f988e s1 BEGIN
+  ok 0
+>>> 116ec16d s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# x long(11) charset 63 from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | x | y
+  1 | 1 | 1 | 1
+  2 | 5 | 5 | 5
+  rows 2
+>>> 811b9ab1 s2 DELETE FROM t WHERE id = 1
+  ok 1
+>>> 34e41237 s1 DELETE FROM t WHERE id = 2
+  ok 1
+>>> df9b9b7b s1 SELECT COUNT(*), MIN(v), MAX(v) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MIN(v) long(11) charset 63 binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MIN(v) | MAX(v)
+  1 | 1 | 1
+  rows 1
+>>> b5a54b51 s1 SELECT id, v, y FROM t FORCE INDEX (PRIMARY) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  rows 1
+>>> ee1ae39d s1 SELECT id, v, y FROM t FORCE INDEX (v) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  rows 1
+>>> 80e51ef5 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  rows 1
+>>> 876cdd74 s1 SELECT id, v, y FROM t FORCE INDEX (u) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  rows 1
+>>> d7ae1068 s1 SELECT id FROM t WHERE v BETWEEN 2 AND 4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> bfe69cf6 s1 COMMIT
+  ok 0
+>>> 7fe51d62 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  rows 0
+>>> a0bcf39b s1 DELETE FROM t
+  ok 0
+>>> a0762612 s1 INSERT INTO t VALUES (1, 1, 1, 1), (2, 5, 5, 5)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> f56f96fb s1 BEGIN
+  ok 0
+>>> 0e6ebcb4 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# x long(11) charset 63 from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | x | y
+  1 | 1 | 1 | 1
+  2 | 5 | 5 | 5
+  rows 2
+>>> 821b9c44 s2 DELETE FROM t WHERE id = 1
+  ok 1
+>>> dd665796 s1 INSERT INTO t VALUES (1, 0, 0, 0) ON DUPLICATE KEY UPDATE x = 5
+  ok 1
+>>> e09b9d0e s1 SELECT COUNT(*), MIN(v), MAX(v) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MIN(v) long(11) charset 63 binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MIN(v) | MAX(v)
+  2 | 0 | 5
+  rows 1
+>>> b2a54698 s1 SELECT id, v, y FROM t FORCE INDEX (PRIMARY) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 0 | 0
+  2 | 5 | 5
+  rows 2
+>>> eb1adee4 s1 SELECT id, v, y FROM t FORCE INDEX (v) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 0 | 0
+  2 | 5 | 5
+  rows 2
+>>> 7ae51583 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 0 | 0
+  2 | 5 | 5
+  rows 2
+>>> 8a6ce22d s1 SELECT id, v, y FROM t FORCE INDEX (u) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 0 | 0
+  2 | 5 | 5
+  rows 2
+>>> daae1521 s1 SELECT id FROM t WHERE v BETWEEN 2 AND 4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> bee69b63 s1 COMMIT
+  ok 0
+>>> 79e513f0 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 0 | 0
+  2 | 5 | 5
+  rows 2
+>>> 9fbcf208 s1 DELETE FROM t
+  ok 2
+>>> a17627a5 s1 INSERT INTO t VALUES (1, 1, 1, 1), (2, 5, 5, 5)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> f46f9568 s1 BEGIN
+  ok 0
+>>> 0f6ebe47 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# x long(11) charset 63 from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | x | y
+  1 | 1 | 1 | 1
+  2 | 5 | 5 | 5
+  rows 2
+>>> 831b9dd7 s2 DELETE FROM t WHERE id = 1
+  ok 1
+>>> 340a9898 s1 REPLACE INTO t VALUES (1, 2, 6, 1)
+  ok 1
+>>> e19b9ea1 s1 SELECT COUNT(*), MIN(v), MAX(v) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MIN(v) long(11) charset 63 binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MIN(v) | MAX(v)
+  2 | 2 | 5
+  rows 1
+>>> b3a5482b s1 SELECT id, v, y FROM t FORCE INDEX (PRIMARY) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> ec1ae077 s1 SELECT id, v, y FROM t FORCE INDEX (v) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> 7ce518a9 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> 896ce09a s1 SELECT id, v, y FROM t FORCE INDEX (u) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> d9ae138e s1 SELECT id FROM t WHERE v BETWEEN 2 AND 4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> bde699d0 s1 COMMIT
+  ok 0
+>>> 7be51716 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> a6bcfd0d s1 DELETE FROM t
+  ok 2
+>>> 9a761ca0 s1 INSERT INTO t VALUES (1, 1, 1, 1), (2, 5, 5, 5)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> fb6fa06d s1 BEGIN
+  ok 0
+>>> 0c6eb98e s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# x long(11) charset 63 from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | x | y
+  1 | 1 | 1 | 1
+  2 | 5 | 5 | 5
+  rows 2
+>>> 0ecac1fd s2 INSERT INTO t VALUES (7, 7, 7, 7)
+  ok 1
+>>> e2785dbb s1 UPDATE t SET x = 5 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> e29ba034 s1 SELECT COUNT(*), MIN(v), MAX(v) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MIN(v) long(11) charset 63 binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MIN(v) | MAX(v)
+  2 | 1 | 5
+  rows 1
+>>> b8a5500a s1 SELECT id, v, y FROM t FORCE INDEX (PRIMARY) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  2 | 5 | 5
+  rows 2
+>>> e91adbbe s1 SELECT id, v, y FROM t FORCE INDEX (v) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  2 | 5 | 5
+  rows 2
+>>> 86e52867 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  2 | 5 | 5
+  rows 2
+>>> 846cd8bb s1 SELECT id, v, y FROM t FORCE INDEX (u) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  2 | 5 | 5
+  rows 2
+>>> dcae1847 s1 SELECT id FROM t WHERE v BETWEEN 2 AND 4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> c4e6a4d5 s1 COMMIT
+  ok 0
+>>> 85e526d4 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  2 | 5 | 5
+  7 | 7 | 7
+  rows 3
+>>> a5bcfb7a s1 DELETE FROM t
+  ok 3
+>>> 9b761e33 s1 INSERT INTO t VALUES (1, 1, 1, 1), (2, 5, 5, 5)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> fa6f9eda s1 BEGIN
+  ok 0
+>>> 0d6ebb21 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# x long(11) charset 63 from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | x | y
+  1 | 1 | 1 | 1
+  2 | 5 | 5 | 5
+  rows 2
+>>> 0dcac06a s2 INSERT INTO t VALUES (7, 7, 7, 7)
+  ok 1
+>>> b0fd8cbc s1 UPDATE t SET x = x + 5
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> e39ba1c7 s1 SELECT COUNT(*), MIN(v), MAX(v) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MIN(v) long(11) charset 63 binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MIN(v) | MAX(v)
+  3 | 1 | 7
+  rows 1
+>>> b9a5519d s1 SELECT id, v, y FROM t FORCE INDEX (PRIMARY) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  2 | 5 | 5
+  7 | 7 | 7
+  rows 3
+>>> ea1add51 s1 SELECT id, v, y FROM t FORCE INDEX (v) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  2 | 5 | 5
+  7 | 7 | 7
+  rows 3
+>>> 78e2d3c6 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  2 | 5 | 5
+  7 | 7 | 7
+  rows 3
+>>> 836cd728 s1 SELECT id, v, y FROM t FORCE INDEX (u) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  2 | 5 | 5
+  7 | 7 | 7
+  rows 3
+>>> dbae16b4 s1 SELECT id FROM t WHERE v BETWEEN 2 AND 4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> c3e6a342 s1 COMMIT
+  ok 0
+>>> 79e2d559 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  2 | 5 | 5
+  7 | 7 | 7
+  rows 3
+>>> a4bcf9e7 s1 DELETE FROM t
+  ok 3
+>>> 9c761fc6 s1 INSERT INTO t VALUES (1, 1, 1, 1), (2, 5, 5, 5)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> f96f9d47 s1 BEGIN
+  ok 0
+>>> 0a6eb668 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# x long(11) charset 63 from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | x | y
+  1 | 1 | 1 | 1
+  2 | 5 | 5 | 5
+  rows 2
+>>> 0ccabed7 s2 INSERT INTO t VALUES (7, 7, 7, 7)
+  ok 1
+>>> 18cbe1d8 s1 UPDATE t SET v = 4 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> e49ba35a s1 SELECT COUNT(*), MIN(v), MAX(v) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MIN(v) long(11) charset 63 binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MIN(v) | MAX(v)
+  2 | 4 | 5
+  rows 1
+>>> b6a54ce4 s1 SELECT id, v, y FROM t FORCE INDEX (PRIMARY) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 4 | 1
+  2 | 5 | 5
+  rows 2
+>>> e71ad898 s1 SELECT id, v, y FROM t FORCE INDEX (v) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 4 | 1
+  2 | 5 | 5
+  rows 2
+>>> 76e2d0a0 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 4 | 1
+  2 | 5 | 5
+  rows 2
+>>> 866cdbe1 s1 SELECT id, v, y FROM t FORCE INDEX (u) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 4 | 1
+  2 | 5 | 5
+  rows 2
+>>> deae1b6d s1 SELECT id FROM t WHERE v BETWEEN 2 AND 4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> c2e6a1af s1 COMMIT
+  ok 0
+>>> 77e2d233 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 4 | 1
+  2 | 5 | 5
+  7 | 7 | 7
+  rows 3
+>>> a3bcf854 s1 DELETE FROM t
+  ok 3
+>>> 9d762159 s1 INSERT INTO t VALUES (1, 1, 1, 1), (2, 5, 5, 5)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> f86f9bb4 s1 BEGIN
+  ok 0
+>>> 0b6eb7fb s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# x long(11) charset 63 from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | x | y
+  1 | 1 | 1 | 1
+  2 | 5 | 5 | 5
+  rows 2
+>>> 0bcabd44 s2 INSERT INTO t VALUES (7, 7, 7, 7)
+  ok 1
+>>> 31e40d7e s1 DELETE FROM t WHERE id = 2
+  ok 1
+>>> e59ba4ed s1 SELECT COUNT(*), MIN(v), MAX(v) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MIN(v) long(11) charset 63 binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MIN(v) | MAX(v)
+  1 | 1 | 1
+  rows 1
+>>> b7a54e77 s1 SELECT id, v, y FROM t FORCE INDEX (PRIMARY) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  rows 1
+>>> e81ada2b s1 SELECT id, v, y FROM t FORCE INDEX (v) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  rows 1
+>>> 7ce2da12 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  rows 1
+>>> 856cda4e s1 SELECT id, v, y FROM t FORCE INDEX (u) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  rows 1
+>>> ddae19da s1 SELECT id FROM t WHERE v BETWEEN 2 AND 4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> c1e6a01c s1 COMMIT
+  ok 0
+>>> 7de2dba5 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  7 | 7 | 7
+  rows 2
+>>> 9abcea29 s1 DELETE FROM t
+  ok 2
+>>> a6762f84 s1 INSERT INTO t VALUES (1, 1, 1, 1), (2, 5, 5, 5)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> ef6f8d89 s1 BEGIN
+  ok 0
+>>> 086eb342 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# x long(11) charset 63 from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | x | y
+  1 | 1 | 1 | 1
+  2 | 5 | 5 | 5
+  rows 2
+>>> 0acabbb1 s2 INSERT INTO t VALUES (7, 7, 7, 7)
+  ok 1
+>>> e0665c4f s1 INSERT INTO t VALUES (1, 0, 0, 0) ON DUPLICATE KEY UPDATE x = 5
+  ok 2
+>>> d69b8d50 s1 SELECT COUNT(*), MIN(v), MAX(v) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MIN(v) long(11) charset 63 binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MIN(v) | MAX(v)
+  2 | 1 | 5
+  rows 1
+>>> aca53d26 s1 SELECT id, v, y FROM t FORCE INDEX (PRIMARY) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  2 | 5 | 5
+  rows 2
+>>> e51ad572 s1 SELECT id, v, y FROM t FORCE INDEX (v) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  2 | 5 | 5
+  rows 2
+>>> 7ae2d6ec s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  2 | 5 | 5
+  rows 2
+>>> 806cd26f s1 SELECT id, v, y FROM t FORCE INDEX (u) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  2 | 5 | 5
+  rows 2
+>>> d0ae0563 s1 SELECT id FROM t WHERE v BETWEEN 2 AND 4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> c8e6ab21 s1 COMMIT
+  ok 0
+>>> 7be2d87f s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 1 | 1
+  2 | 5 | 5
+  7 | 7 | 7
+  rows 3
+>>> 99bce896 s1 DELETE FROM t
+  ok 3
+>>> a7763117 s1 INSERT INTO t VALUES (1, 1, 1, 1), (2, 5, 5, 5)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> ee6f8bf6 s1 BEGIN
+  ok 0
+>>> 096eb4d5 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# x long(11) charset 63 from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | x | y
+  1 | 1 | 1 | 1
+  2 | 5 | 5 | 5
+  rows 2
+>>> 09caba1e s2 INSERT INTO t VALUES (7, 7, 7, 7)
+  ok 1
+>>> 3b0aa39d s1 REPLACE INTO t VALUES (1, 2, 6, 1)
+  ok 2
+>>> d79b8ee3 s1 SELECT COUNT(*), MIN(v), MAX(v) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MIN(v) long(11) charset 63 binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MIN(v) | MAX(v)
+  2 | 2 | 5
+  rows 1
+>>> ada53eb9 s1 SELECT id, v, y FROM t FORCE INDEX (PRIMARY) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> e61ad705 s1 SELECT id, v, y FROM t FORCE INDEX (v) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> 80e2e05e s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> 7f6cd0dc s1 SELECT id, v, y FROM t FORCE INDEX (u) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  rows 2
+>>> cfae03d0 s1 SELECT id FROM t WHERE v BETWEEN 2 AND 4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> c7e6a98e s1 COMMIT
+  ok 0
+>>> 81e2e1f1 s1 SELECT id, v, y FROM t FORCE INDEX (yv) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# y long(11) charset 63 multiple_key part_key from test.t
+  = id | v | y
+  1 | 2 | 1
+  2 | 5 | 5
+  7 | 7 | 7
+  rows 3
