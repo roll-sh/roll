@@ -2843,6 +2843,51 @@ async fn the_whole_projects_grid_names_only_what_its_reader_may_read() {
     assert_eq!(p["names"], 6, "as many as the rows: {p}");
 }
 
+/// Whoever reads the target may read the values there afterwards, so a copy asks for `reveal` where
+/// they come from, and is a read of them there: in its audit log, its reach and its last reads.
+#[tokio::test]
+async fn a_person_copies_only_what_they_may_open_and_the_source_records_it() {
+    let api = Api::new().await;
+    for (env, key, value) in [("production", "LIVE_KEY", "example-live"), ("development", "DEV_KEY", "example-dev"), ("development", "OTHER", "example-other")] {
+        api.set(env, key, value).await;
+    }
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 1 }))).await;
+    api.member("cat", "developer", None).await;
+    let copy = |from: &str, to: &str| format!("/environments/{to}/promote?from={from}");
+    for body in [json!({ "keys": ["LIVE_KEY"] }), json!({ "keys": ["LIVE_KEY"], "dry_run": true })] {
+        let (s, e) = api.as_member("cat", Method::POST, &copy("production", "staging"), Some(body)).await;
+        assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("forbidden")), "{e}");
+    }
+    let staging = api.ok(Method::GET, "/environments/staging/secrets", None).await;
+    assert!(!staging.to_string().contains("LIVE_KEY"), "{staging}");
+
+    let reads = |rows: Value| -> Vec<Value> { rows.as_array().unwrap().iter().filter(|r| r["action"] == "secrets.export").map(|r| json!([r["actor"], r["path"], r["keys"], r["summary"]])).collect() };
+    let (s, e) = api.as_member("cat", Method::POST, &copy("development", "staging"), Some(json!({ "keys": ["DEV_KEY"], "dry_run": true }))).await;
+    assert_eq!(s, StatusCode::OK, "{e}");
+    assert!(reads(api.ok(Method::GET, "/audit?env=development", None).await).is_empty(), "a plan copies nothing");
+    let (s, e) = api.as_member("cat", Method::POST, &copy("development", "staging"), Some(json!({ "keys": ["DEV_KEY"] }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{e}");
+    let copied = json!(["usr_cat", "/", ["DEV_KEY"], "copied 1 value to staging"]);
+    assert_eq!(reads(api.ok(Method::GET, "/audit?env=development", None).await), std::slice::from_ref(&copied));
+    let reach = api.ok(Method::GET, "/environments/development/reach?path=/&key=DEV_KEY", None).await;
+    assert_eq!((reach["readers"][0]["actor"].as_str(), reach["readers"][0]["reads"].as_i64()), (Some("usr_cat"), Some(1)), "{reach}");
+    assert_eq!(api.ok(Method::GET, "/environments/development/reach?path=/&key=OTHER", None).await["readers"], json!([]));
+
+    // Into an environment that needs approval the values leave with the change request.
+    api.member("bob", "admin", None).await;
+    let (s, r) = api.as_member("bob", Method::POST, &copy("development", "production"), Some(json!({ "keys": ["OTHER"] }))).await;
+    assert!(s.is_success() && r["request"]["id"].is_string(), "{s} {r}");
+    let asked = json!(["usr_bob", "/", ["OTHER"], "copied 1 value to production"]);
+    assert_eq!(reads(api.ok(Method::GET, "/audit?env=development", None).await), [asked.clone(), copied.clone()]);
+
+    // Again, nothing leaves: that request is the answer, and staging has the value.
+    let (s, again) = api.as_member("bob", Method::POST, &copy("development", "production"), Some(json!({ "keys": ["OTHER"] }))).await;
+    assert!(s.is_success() && again["request"]["id"] == r["request"]["id"], "{s} {again}");
+    let (s, same) = api.as_member("cat", Method::POST, &copy("development", "staging"), Some(json!({ "keys": ["DEV_KEY"] }))).await;
+    assert!(s.is_success() && same["change"].is_null(), "{s} {same}");
+    assert_eq!(reads(api.ok(Method::GET, "/audit?env=development", None).await), [asked, copied]);
+}
+
 #[tokio::test]
 async fn protected_environments_take_change_requests_that_another_principal_approves() {
     let api = Api::new().await;
@@ -3512,6 +3557,117 @@ async fn a_rule_for_previews_reaches_each_previews_own_environment() {
     assert!(s.is_success(), "{s} {e}");
     let reach = async |env: &str| api.ok(Method::GET, &format!("/environments/{env}/reach?path=/"), None).await["identities"].as_array().unwrap().len();
     assert_eq!((reach("pv-12").await, reach("staging").await), (1, 0));
+}
+
+#[tokio::test]
+async fn going_back_asks_what_the_same_change_by_hand_asks() {
+    let api = Api::new().await;
+    api.set("production", "DB_PASSWORD", "example-prod").await;
+    api.set("development", "KEPT", "one").await;
+    let seq = || async { api.ok(Method::GET, "/environments/development/changes?limit=1", None).await[0]["seq"].as_i64().unwrap() };
+    let set = async |key: &str, body: Value| api.ok(Method::PUT, &format!("/environments/development/secrets/{key}"), Some(body)).await;
+    // A developer: reads and writes development, and nothing else.
+    let dev = api.token(json!({ "name": "dev", "environments": ["development"], "actions": ["read", "reveal", "write"] }));
+    let back = |to: i64| api.req(Method::POST, "/environments/development/rollback", Some(json!({ "to": to })), Some(dev.as_str()));
+    let refused = |(s, e): (StatusCode, Value), why: &str| assert!(s == StatusCode::FORBIDDEN && e["error"].as_str().unwrap().contains(why), "{s} {e}");
+    let values = || async { api.values("development", "/").await["values"].clone() };
+
+    // A key added since would be deleted, which they may not do.
+    let start = seq().await;
+    set("ADDED", json!({ "value": "example" })).await;
+    set("KEPT", json!({ "value": "two" })).await;
+    // What History and Activity show of it.
+    let changes = || async { api.ok(Method::GET, "/environments/development/changes", None).await };
+    let went_back = || async { api.ok(Method::GET, "/audit?env=development&action=secrets.rollback", None).await.as_array().unwrap().len() };
+    let before = changes().await;
+    refused(back(start).await, "ADDED (delete)");
+    assert_eq!(values().await, json!({ "ADDED": "example", "KEPT": "two" }), "refused whole");
+    assert_eq!((changes().await, went_back().await), (before, 0), "no change, and no line that says it went back");
+    // Where only a value goes back, they go back as before.
+    assert_eq!(back(start + 1).await.0, StatusCode::CREATED);
+    assert_eq!(went_back().await, 1);
+    assert_eq!(values().await["KEPT"], "one");
+
+    // A link somebody took out comes back only with who may link it.
+    api.ok(Method::PUT, &format!("/v1/workspace/projects/{}/resources/bucket/assets", api.project), Some(json!({ "x": 0, "y": 0 }))).await;
+    let link = json!({ "link": { "kind": "bucket", "ref": "assets", "field": "url", "mode": "live" } });
+    set("BUCKET_URL", link).await;
+    let linked = seq().await;
+    set("BUCKET_URL", json!({ "comment": "the shop's pictures" })).await;
+    assert_eq!(back(linked).await.0, StatusCode::CREATED, "its note is a write: the link stays");
+    let row = api.ok(Method::GET, "/environments/development/secrets/BUCKET_URL", None).await;
+    assert_eq!((row["comment"].as_str(), row["link"]["ref"].as_str()), (Some(""), Some("assets")));
+    set("BUCKET_URL", json!({ "value": "https://example.com", "link": null })).await;
+    refused(back(linked).await, "BUCKET_URL (admin, to link it again)");
+
+    // So does a reference into an environment whose values they can't open.
+    set("DB", json!({ "value": "${production.DB_PASSWORD}" })).await;
+    let referred = seq().await;
+    set("DB", json!({ "comment": "the shop's database" })).await;
+    assert_eq!(back(referred).await.0, StatusCode::CREATED, "its value stays, so nothing is asked of it");
+    set("DB", json!({ "value": "example-dev" })).await;
+    refused(back(referred).await, "DB (reveal, on what its value references)");
+    assert_eq!(values().await["DB"], "example-dev");
+
+    // Each key is named with what it takes; one they can't see is only counted.
+    let (_, all) = back(start).await;
+    assert!(["ADDED (delete)", "BUCKET_URL (delete)", "DB (delete)"].iter().all(|k| all["error"].as_str().unwrap().contains(k)), "{all}");
+    let blind = api.token(json!({ "name": "blind", "environments": ["development"], "actions": ["reveal", "write"] }));
+    let (s, e) = api.req(Method::POST, "/environments/development/rollback", Some(json!({ "to": start })), Some(blind.as_str())).await;
+    assert!(s == StatusCode::FORBIDDEN && e["error"].as_str().unwrap().contains("3 keys an admin has to do") && !e.to_string().contains("ADDED"), "{s} {e}");
+
+    // An opt-in for one of roll's uses is an admin's to take back too.
+    let plain = seq().await;
+    set("KEPT", json!({ "tags": ["use-apps-dns"] })).await;
+    refused(back(plain).await, "KEPT (admin, for its tags)");
+
+    // Whoever may do each of these still goes all the way back.
+    api.ok(Method::POST, "/environments/development/rollback", Some(json!({ "to": start }))).await;
+    assert_eq!(values().await, json!({ "KEPT": "one" }));
+
+    // An admin for a time goes back past an added key while it lasts, and not after.
+    api.member("vic", "developer", None).await;
+    let vic = |to: i64| api.as_member("vic", Method::POST, "/environments/development/rollback", Some(json!({ "to": to })));
+    let admin = roll_auth::roles::elevation_rules(&api.project, roll_auth::roles::Role::Admin, Some("development"));
+    api.gate.elevated.lock().unwrap().insert("usr_vic".into(), admin);
+    let start = seq().await;
+    set("ADDED", json!({ "value": "example" })).await;
+    let (s, r) = vic(start).await;
+    assert_eq!(s, StatusCode::CREATED, "while it lasts: {r}");
+    assert_eq!(values().await, json!({ "KEPT": "one" }));
+    set("ADDED", json!({ "value": "example" })).await;
+    api.gate.elevated.lock().unwrap().clear();
+    refused(vic(start).await, "ADDED (delete)");
+    assert_eq!(values().await, json!({ "ADDED": "example", "KEPT": "one" }));
+}
+
+#[tokio::test]
+async fn a_request_that_deletes_or_links_isnt_applied_once_its_author_no_longer_may() {
+    let api = Api::new().await;
+    for who in ["cat", "bob"] {
+        api.member(who, "admin", None).await;
+    }
+    api.ok(Method::PUT, &format!("/v1/workspace/projects/{}/resources/bucket/assets", api.project), Some(json!({ "x": 0, "y": 0 }))).await;
+    api.set("production", "GONE", "example").await;
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 1 }))).await;
+    let link = json!({ "kind": "bucket", "ref": "assets", "field": "url", "mode": "live" });
+    let mut asked = vec![];
+    for op in [json!({ "op": "delete", "key": "GONE" }), json!({ "op": "set", "key": "BUCKET_URL", "link": link })] {
+        let (s, r) = api.as_member("cat", Method::POST, "/environments/production/requests", Some(json!({ "ops": [op] }))).await;
+        assert_eq!(s, StatusCode::CREATED, "{r}");
+        let at = format!("/environments/production/requests/{}", r["id"].as_str().unwrap());
+        let (_, r) = api.as_member("bob", Method::POST, &format!("{at}/review"), Some(json!({ "verdict": "approve" }))).await;
+        assert_eq!(r["state"], "approved", "{r}");
+        asked.push(at);
+    }
+    // A developer of production writes there through requests, and neither deletes nor links.
+    let me = format!("/v1/workspace/projects/{}/members/usr_cat", api.project);
+    assert_eq!(api.call(Method::PATCH, &me, Some(json!({ "role": "developer", "environments": ["production"] }))).await.0, StatusCode::OK);
+    for at in asked {
+        let (s, e) = api.as_member("bob", Method::POST, &format!("{at}/apply"), None).await;
+        assert!(s == StatusCode::CONFLICT && e["code"] == "stale" && e["error"].as_str().unwrap().contains("usr_cat"), "{s} {e}");
+    }
+    assert_eq!(api.values("production", "/").await["values"], json!({ "GONE": "example" }));
 }
 
 #[tokio::test]
@@ -4793,9 +4949,11 @@ async fn insights_show_when_each_key_was_last_read_and_changed() {
     let sent = api.sent.0.lock().unwrap().clone();
     assert_eq!(sent.len(), 1, "one reminder a day");
     let findings: Vec<(&str, &str)> = sent[0]["findings"].as_array().unwrap().iter().map(|f| (f["issue"].as_str().unwrap(), f["key"].as_str().unwrap())).collect();
-    // Every finding there, worst first: USED's value is in staging too.
-    assert_eq!(findings, [("exposed", "USED"), ("expiring", "CERT"), ("stale", "USED")]);
-    assert!(sent[0]["text"].as_str().unwrap().starts_with("roll secrets: production has 1 exposed: USED (also in staging); 1 expiring: CERT (expires "), "{}", sent[0]["text"]);
+    // Every finding there, worst first. USED's value is in staging too, which is for whoever may open
+    // both, and nobody knows who reads a channel.
+    assert_eq!(findings, [("expiring", "CERT"), ("stale", "USED")]);
+    assert!(sent[0]["text"].as_str().unwrap().starts_with("roll secrets: production has 1 expiring: CERT (expires "), "{}", sent[0]["text"]);
+    assert!(!sent[0].to_string().contains("staging"), "{}", sent[0]);
     assert!(!sent[0].to_string().contains("\"u\"") && !sent[0].to_string().contains("\"c2\""), "names, never values");
 
     // A credential anyone could guess is flagged, to whoever may reveal it.
@@ -4929,6 +5087,244 @@ async fn a_plain_key_is_not_exposed() {
     assert_eq!(api.values("staging", "/").await["plain"], json!(["APP_NAME"]));
     let (s, _) = api.call(Method::PUT, "/environments/staging/secrets/APP_NAME", Some(json!({ "tags": ["plain", "sensitive"] }))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+/// What roll says of a value goes by what each may open, not by the values: a developer, a viewer, a
+/// token that writes production but opens only development, and one that opens production but not
+/// development ask everything that compares values. Whoever may open both is told where the value also is.
+#[tokio::test]
+async fn what_is_said_of_a_value_goes_by_what_the_caller_may_open() {
+    /// `v` without what differs between two projects anyway: times, ids, what's made from them, and
+    /// a value's fingerprint (only whether it's told).
+    fn plain(v: Value) -> Value {
+        let ours = |k: &str| k == "at" || k.ends_with("_at") || ["id", "project", "source_stamp", "reads_since"].contains(&k);
+        match v {
+            Value::Object(m) => m.into_iter().filter(|(k, _)| !ours(k)).map(|(k, v)| if k.ends_with("fp") { (k, json!(v != "" && !v.is_null())) } else { (k, plain(v)) }).collect::<serde_json::Map<_, _>>().into(),
+            Value::Array(a) => a.into_iter().map(plain).collect::<Vec<_>>().into(),
+            v => v,
+        }
+    }
+    /// What each of them is answered with `pin` and `license` set in development.
+    async fn answers(pin: &str, license: &str) -> (Api, Vec<(String, String)>) {
+        let api = Api::new().await;
+        let sensitive = |value: &str| Some(json!({ "value": value, "tags": ["sensitive"] }));
+        api.set("production", "ADMIN_PIN", "FAKE-pin-4711").await;
+        api.ok(Method::PUT, "/environments/production/secrets/APP_PIN?path=/app", Some(json!({ "value": "FAKE-pin-4711" }))).await;
+        api.ok(Method::PUT, "/environments/production/secrets/SIGNING_KEY", sensitive("FAKE-license-7")).await;
+        api.ok(Method::PUT, "/environments/staging/secrets/LICENSE_KEY", sensitive("FAKE-license-7")).await;
+        api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 1, "notify_url": "https://hooks.example/daily" }))).await;
+        api.ok(Method::PUT, "/required", Some(json!([{ "key": "NOT_SET_YET" }]))).await;
+        api.member("bob", "developer", None).await;
+        api.member("vic", "viewer", None).await;
+        api.member("cat", "admin", None).await;
+        let rule = |envs: &[&str], actions: &[roll_secrets::Action]| roll_secrets::access::rule(&api.project, Some(envs.iter().map(|e| e.to_string()).collect()), None, actions);
+        use roll_secrets::Action::{Read, Reveal, Write};
+        let ci = api.gate.grant_rules("ci", roll_auth::scope::Scope(vec![rule(&["development"], &[Read, Reveal, Write]), rule(&["production"], &[Read, Write])]), None).0;
+        let prod = api.gate.issue("prod", rule(&["production"], &[Read, Reveal]), None);
+        for (key, value) in [("LOGIN_PIN", pin), ("LICENSE_KEY", license), ("APP_PIN?path=/app", pin)] {
+            let (s, w) = api.as_member("bob", Method::PUT, &format!("/environments/development/secrets/{key}"), Some(json!({ "value": value }))).await;
+            assert_eq!(s, StatusCode::OK, "{w}");
+        }
+        let mut out = vec![];
+        let mut said = |who: &str, what: &str, (s, v): (StatusCode, Value)| out.push((format!("{who} {what}"), format!("{s} {}", plain(v))));
+        for path in ["/health", "/environments/production/insights", "/environments/staging/insights", "/compare?from=development&to=production", "/compare?from=development&to=production&path=/app", "/compare?from=development&to=staging", "/grid", "/grid?path=/app", "/environments/production/secrets", "/v1/secrets/findings"] {
+            let full = if path.starts_with("/v1/") { path.to_string() } else { format!("/v1/secrets/projects/{}{path}", api.project) };
+            for who in ["bob", "vic"] {
+                said(who, path, api.signed_in(who, false, Method::GET, &full, None).await);
+            }
+            for (who, token) in [("ci", &ci), ("prod", &prod)] {
+                said(who, path, api.req(Method::GET, path, None, Some(token)).await);
+            }
+        }
+        let bob = |method: Method, path: &'static str, body: Value| api.as_member("bob", method, path, Some(body));
+        let (to_staging, back) = ("/environments/staging/promote?from=development", "/environments/development/promote?from=staging");
+        for (path, body) in [(to_staging, json!({ "dry_run": true })), (to_staging, json!({ "dry_run": true, "keys": ["LICENSE_KEY"] })), (back, json!({ "dry_run": true })), (back, json!({ "dry_run": true, "keys": ["LICENSE_KEY"] }))] {
+            said("bob", &format!("{path} {body}"), bob(Method::POST, path, body).await);
+        }
+        let to_production = "/environments/production/promote?from=development";
+        for body in [json!({ "path": "/app", "dry_run": true }), json!({ "path": "/app" })] {
+            said("ci", &format!("promote {body}"), api.req(Method::POST, to_production, Some(body), Some(&ci)).await);
+        }
+        // Who may open both copies bob's value: bob reads that request's keys.
+        api.ok(Method::POST, to_production, Some(json!({ "path": "/app" }))).await;
+        for who in ["bob", "vic"] {
+            let mut of = api.as_member(who, Method::GET, "/environments/production/requests", None).await;
+            of.1.as_array_mut().unwrap().sort_by_key(|r| r["by"].as_str().unwrap().starts_with("token:"));
+            said(who, "requests", of);
+        }
+        let set = |key: &str, value: &str| json!({ "ops": [{ "op": "set", "key": key, "value": value }] });
+        said("bob", "request", bob(Method::POST, "/environments/staging/requests", set("LICENSE_KEY", license)).await);
+        said("ci", "request", api.req(Method::POST, "/environments/production/requests", Some(set("ADMIN_PIN", pin)), Some(&ci)).await);
+        // Whoever reads production's channel needn't be in the project at all.
+        let s = api.secrets.clone();
+        tokio::task::spawn_blocking(move || (s.sweep().unwrap(), s.sweep().unwrap())).await.unwrap();
+        let daily = api.sent.0.lock().unwrap().iter().find(|n| n["findings"].is_array()).cloned().unwrap();
+        said("channel", "daily", (StatusCode::OK, daily));
+        (api, out)
+    }
+    let (_, other) = answers("FAKE-pin-0001", "FAKE-license-1").await;
+    let (api, equal) = answers("FAKE-pin-4711", "FAKE-license-7").await;
+    for (o, e) in other.iter().zip(&equal) {
+        assert_eq!(o, e, "answered by the value");
+    }
+    assert!(equal.iter().all(|(_, a)| !a.contains("\"exposed\"") && !a.contains("also in")), "{equal:?}");
+    assert!(equal.iter().all(|(who, a)| !who.contains("promote") || a.starts_with("20")), "{equal:?}");
+    // Who may open it in both is told, as before; never of a sensitive one.
+    let exposed = |found: &Value| found.as_array().unwrap().iter().filter(|f| f["issue"] == "exposed").map(|f| f["key"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(exposed(&api.ok(Method::GET, "/health", None).await), ["ADMIN_PIN", "APP_PIN"]);
+    let (_, found) = api.as_member("cat", Method::GET, "/health", None).await;
+    assert_eq!(exposed(&found), ["ADMIN_PIN", "APP_PIN"]);
+    let keys = api.ok(Method::GET, "/environments/production/insights", None).await["keys"].clone();
+    let copies: Vec<(&str, &Value)> = keys.as_array().unwrap().iter().map(|k| (k["key"].as_str().unwrap(), &k["exposed_in"])).collect();
+    assert_eq!(copies, [("ADMIN_PIN", &json!(["development"])), ("SIGNING_KEY", &json!([]))]);
+}
+
+/// Another secret, moved over a sensitive one, can stand there with the version it had. Going back
+/// writes the older one again, whatever the two hold.
+#[tokio::test]
+async fn going_back_past_a_move_writes_the_older_value_again() {
+    async fn back(over: &str) -> (StatusCode, Value) {
+        let api = Api::new().await;
+        api.member("cat", "admin", None).await;
+        let cat = |method: Method, path: &'static str, body: Value| api.as_member("cat", method, path, Some(body));
+        let at_b = "/environments/development/secrets/LICENSE?path=/b";
+        api.ok(Method::PUT, at_b, Some(json!({ "value": "FAKE-license-7", "tags": ["sensitive"] }))).await;
+        let (s, w) = cat(Method::PUT, "/environments/development/secrets/LICENSE?path=/a", json!({ "value": over, "tags": ["sensitive"], "comment": "for the build" })).await;
+        assert_eq!(s, StatusCode::OK, "{w}");
+        let (s, noted) = cat(Method::PUT, at_b, json!({ "comment": "for the build" })).await;
+        assert_eq!(s, StatusCode::OK, "{noted}");
+        let over = json!({ "ops": [{ "op": "move", "key": "LICENSE", "path": "/a", "to": "/b", "replace": true }] });
+        let (s, moved) = cat(Method::POST, "/environments/development/changes", over).await;
+        assert!(s.is_success(), "{moved}");
+        let mut said = cat(Method::POST, "/environments/development/rollback", json!({ "to": noted["change"]["seq"] })).await;
+        assert!(said.1["change"].is_object(), "{}", said.1);
+        for at in ["at", "id"] {
+            said.1["change"].as_object_mut().unwrap().remove(at);
+        }
+        said
+    }
+    assert_eq!(back("FAKE-license-1").await, back("FAKE-license-7").await);
+}
+
+/// A promote sent back with every stamp its plan showed goes through, whatever the plan left out (a
+/// managed link on both sides, keys a token doesn't reach). One that's repeated, as CI does every
+/// night, answers the request that already waits for the same copy; after that one is applied,
+/// there's nothing to do until something changes.
+#[tokio::test]
+async fn a_repeated_promote_asks_once_and_a_plan_goes_through_whole() {
+    let api = Api::new().await;
+    api.member("lead", "admin", None).await;
+    api.ok(Method::PUT, &format!("/v1/workspace/projects/{}/resources/bucket/assets", api.project), Some(json!({ "x": 0, "y": 0 }))).await;
+    let link = json!({ "link": { "kind": "bucket", "ref": "assets", "field": "access_key_id", "mode": "managed" } });
+    for env in ["development", "staging", "production"] {
+        api.ok(Method::PUT, &format!("/environments/{env}/secrets/BUCKET_KEY?path=/linked"), Some(link.clone())).await;
+        for key in ["SAME", "OTHER"] {
+            api.set(env, key, "FAKE-same").await;
+        }
+        api.ok(Method::PUT, &format!("/environments/{env}/secrets/LICENSE"), Some(json!({ "value": "FAKE-license", "tags": ["sensitive"] }))).await;
+    }
+    api.set("development", "MOVED", "FAKE-moved-1").await;
+    api.ok(Method::PUT, "/environments/development/secrets/PLAIN?path=/linked", Some(json!({ "value": "FAKE-plain" }))).await;
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 1 }))).await;
+    let stamps = |plan: &Value| -> Value { plan["rows"].as_array().unwrap().iter().map(|r| (r["key"].as_str().unwrap().to_string(), r["source_stamp"].clone())).collect::<serde_json::Map<_, _>>().into() };
+    let shown = |plan: &Value| plan["rows"].as_array().unwrap().iter().map(|r| r["key"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+
+    // The managed link differs on both sides by design, and no plan lists it.
+    let linked = "/environments/staging/promote?from=development";
+    let plan = api.ok(Method::POST, linked, Some(json!({ "path": "/linked", "dry_run": true }))).await;
+    assert_eq!(shown(&plan), ["PLAIN"], "{plan}");
+    let p = api.ok(Method::POST, linked, Some(json!({ "path": "/linked", "expect": stamps(&plan) }))).await;
+    assert_eq!(p["items"].as_array().map(Vec::len), Some(1), "{p}");
+
+    // CI opens development and writes production, whose values it can't see.
+    use roll_secrets::Action::{Read, Reveal, Write};
+    let rule = |env: &str, actions: &[roll_secrets::Action]| roll_secrets::access::rule(&api.project, Some(vec![env.into()]), None, actions);
+    let ci = api.gate.grant_rules("ci", roll_auth::scope::Scope(vec![rule("development", &[Read, Reveal, Write]), rule("production", &[Read, Write])]), None).0;
+    let promote = "/environments/production/promote?from=development";
+    let nightly = || async {
+        let (s, plan) = api.req(Method::POST, promote, Some(json!({ "dry_run": true })), Some(&ci)).await;
+        assert_eq!(s, StatusCode::OK, "{plan}");
+        let (s, p) = api.req(Method::POST, promote, Some(json!({ "expect": stamps(&plan) })), Some(&ci)).await;
+        assert!(s.is_success(), "{p}");
+        let (s, again) = api.req(Method::POST, promote, Some(json!({})), Some(&ci)).await;
+        assert!(s.is_success(), "{again}");
+        assert_eq!(p["request"]["id"], again["request"]["id"], "with a plan or without");
+        (shown(&plan), p["request"]["id"].as_str().map(String::from))
+    };
+    let open = || async { api.ok(Method::GET, "/environments/production/requests?state=open", None).await.as_array().unwrap().len() };
+    // What it can't see might differ: all of it, once.
+    let (all, first) = nightly().await;
+    assert_eq!(all, ["LICENSE", "MOVED", "OTHER", "SAME"]);
+    assert_eq!((nightly().await, open().await), ((all.clone(), first.clone()), 1));
+    // A new value is another request.
+    api.set("development", "MOVED", "FAKE-moved-2").await;
+    let (_, second) = nightly().await;
+    assert!(second.is_some() && second != first, "{first:?} {second:?}");
+    assert_eq!(nightly().await.1, second);
+    let id = second.unwrap();
+    let (s, r) = api.as_member("lead", Method::POST, &format!("/environments/production/requests/{id}/review"), Some(json!({ "verdict": "approve" }))).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    api.ok(Method::POST, &format!("/environments/production/requests/{id}/apply"), None).await;
+    assert_eq!(nightly().await, (vec![], None), "all of it is there");
+    assert_eq!(api.values("production", "/").await["values"]["MOVED"], "FAKE-moved-2");
+    // Only what somebody touched since, on either side.
+    api.set("development", "OTHER", "FAKE-other-2").await;
+    assert_eq!(nightly().await.0, ["OTHER"]);
+
+    // Naming them asks for no more: what's there stays out, and a request that waits is answered.
+    let named = |keys: Value| {
+        let (api, ci) = (&api, &ci);
+        async move {
+            let (s, p) = api.req(Method::POST, promote, Some(json!({ "keys": keys })), Some(ci)).await;
+            assert!(s.is_success(), "{p}");
+            p["request"].clone()
+        }
+    };
+    assert_eq!(named(json!(["LICENSE", "SAME"])).await, Value::Null);
+    let asked = named(json!(["LICENSE", "OTHER"])).await;
+    assert_eq!(asked["items"].as_array().unwrap().iter().map(|i| i["key"].as_str().unwrap()).collect::<Vec<_>>(), ["OTHER"]);
+    assert_eq!(named(json!(["LICENSE", "OTHER"])).await["id"], asked["id"]);
+    // Approved, it's still the answer; once its approval ran out nobody could apply it, so another is.
+    let at = format!("/environments/production/requests/{}", asked["id"].as_str().unwrap());
+    let (_, r) = api.as_member("lead", Method::POST, &format!("{at}/review"), Some(json!({ "verdict": "approve" }))).await;
+    assert_eq!(r["state"], "approved", "{r}");
+    assert_eq!(named(json!(["OTHER"])).await["id"], asked["id"]);
+    let mut old = r["reviews"].clone();
+    old[0]["at"] = json!(old[0]["at"].as_i64().unwrap() - 8 * 86_400_000);
+    api.db.write(|c| c.execute("UPDATE requests SET reviews = ? WHERE id = ?", code_sql::params![old.to_string(), asked["id"].as_str().unwrap()])).unwrap();
+    let another = named(json!(["OTHER"])).await;
+    assert!(another["id"].is_string() && another["id"] != asked["id"], "{another}");
+    assert_eq!(named(json!(["OTHER"])).await["id"], another["id"], "and that one is asked once");
+}
+
+/// Writing or copying a value that's there already changes nothing, a sensitive one too: no new
+/// version, and the digest its watchers follow stays. Going back to another version of a sensitive
+/// one is a change.
+#[tokio::test]
+async fn a_value_that_is_there_already_is_no_change_and_going_back_to_a_sensitive_one_is() {
+    let api = Api::new().await;
+    let body = |v: &str| Some(json!({ "value": v, "tags": ["sensitive"] }));
+    api.ok(Method::PUT, "/environments/staging/secrets/KEY", body("FAKE-one")).await;
+    let first = api.ok(Method::PUT, "/environments/development/secrets/KEY", body("FAKE-one")).await["change"]["seq"].clone();
+    let digest = async || api.ok(Method::GET, "/environments/development/digest", None).await["digest"].clone();
+    let before = digest().await;
+    let ci = api.token(json!({ "environments": ["development"], "actions": ["read", "write"] }));
+    let (s, w) = api.req(Method::PUT, "/environments/development/secrets/KEY", body("FAKE-one"), Some(&ci)).await;
+    assert!(s.is_success() && w["change"].is_null(), "{w}");
+    let promote = "/environments/development/promote?from=staging";
+    let plan = api.ok(Method::POST, promote, Some(json!({ "dry_run": true }))).await;
+    let expect = json!({ "KEY": plan["rows"][0]["source_stamp"] });
+    for copy in [json!({}), json!({ "keys": ["KEY"] }), json!({ "expect": expect })] {
+        let (s, w) = api.call(Method::POST, &format!("/v1/secrets/projects/{}{promote}", api.project), Some(copy)).await;
+        assert!(s.is_success() && w["change"].is_null(), "{w}");
+    }
+    assert_eq!(digest().await, before);
+
+    for v in ["FAKE-two", "FAKE-one"] {
+        api.ok(Method::PUT, "/environments/development/secrets/KEY", body(v)).await;
+    }
+    let back = api.ok(Method::POST, "/environments/development/rollback", Some(json!({ "to": first }))).await;
+    assert!(back["change"].is_object(), "{back}");
 }
 
 #[tokio::test]
@@ -8698,6 +9094,34 @@ async fn a_request_about_a_moved_key_tells_nothing_of_a_sensitive_one() {
             assert!(next.to_string().contains(&fp), "another key under that name isn't closed: {next}");
         }
     }
+}
+
+#[tokio::test]
+async fn going_back_to_what_is_there_writes_nothing_and_a_move_is_logged_as_one() {
+    let api = Api::new().await;
+    api.ok(Method::PUT, &format!("/v1/workspace/projects/{}/resources/bucket/assets", api.project), Some(json!({ "x": 0, "y": 0 }))).await;
+    let link = json!({ "kind": "bucket", "ref": "assets", "field": "secret_access_key", "mode": "managed" });
+    api.ok(Method::PUT, "/environments/staging/secrets/BUCKET_KEY", Some(json!({ "link": link }))).await;
+    let to = api.set("staging", "DB_URL", "example-db").await["change"]["seq"].clone();
+    // A credential rotated since isn't a difference: going back keeps the one it has.
+    api.ok(Method::POST, "/environments/staging/secrets/BUCKET_KEY/rotate", None).await;
+    let log = async || (api.ok(Method::GET, "/environments/staging/changes", None).await, api.ok(Method::GET, "/audit?env=staging&action=secrets.rollback", None).await);
+    let before = log().await;
+    let r = api.ok(Method::POST, "/environments/staging/rollback", Some(json!({ "to": to }))).await;
+    assert_eq!((r["change"].clone(), r["items"].clone()), (Value::Null, json!([])), "{r}");
+    assert_eq!(log().await, before, "no change and no log line");
+
+    api.ok(Method::POST, "/environments/staging/changes", Some(json!({ "ops": [{ "op": "move", "key": "DB_URL", "to": "/payments" }, { "op": "set", "key": "NEW", "value": "example" }] }))).await;
+    let said = api.ok(Method::GET, "/audit?env=staging&key=DB_URL", None).await[0]["summary"].as_str().unwrap().to_string();
+    assert!(said.ends_with(" 1 added, 1 moved (DB_URL)"), "{said}");
+
+    // Its history says from where only to who may read that folder too.
+    let payments = api.token(json!({ "environments": ["staging"], "paths": ["/payments"], "actions": ["read"] }));
+    let history = "/environments/staging/secrets/DB_URL/versions?path=/payments";
+    let (s, seen) = api.req(Method::GET, history, None, Some(&payments)).await;
+    assert_eq!((s, &seen[0]["what"]), (StatusCode::OK, &json!(["moved"])), "{seen}");
+    assert_eq!(api.ok(Method::GET, history, None).await[0]["what"], json!(["moved from /"]));
+    assert_eq!(api.req(Method::GET, "/environments/staging/changes", None, Some(&payments)).await.0, StatusCode::FORBIDDEN);
 }
 
 /// A key moved over another takes its history along, and going back to before that move still brings

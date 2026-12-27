@@ -2471,6 +2471,12 @@ impl Secrets {
             if v.is_empty() {
                 return Err(Error::NotFound(format!("no secret {key} in {slug}:{path}")));
             }
+            // A move names the folder the key came from only to who may read that folder too. (A whole
+            // change takes a read of the whole environment, so there it always does.)
+            let moved = |w: String| {
+                let elsewhere = w.strip_prefix("moved from ").is_some_and(|from| !caller.allows(Action::Read, &Scope::at(project, slug, from).key(key)));
+                if elsewhere { "moved".to_string() } else { w }
+            };
             // A version's fingerprint only where the caller may reveal the key, as its row in
             // the list shows one ([`Caller::sees`]). None of a key that's sensitive now, nor of a
             // version written while it was or before (an older one holds the same value).
@@ -2478,7 +2484,7 @@ impl Secrets {
             Ok(v.into_iter()
                 .map(|(v, closed)| {
                     let shown = caller.sees_key(project, slug, &path, key, now_sensitive || closed);
-                    Version { fp: v.fp.filter(|_| shown), ..v }
+                    Version { fp: v.fp.filter(|_| shown), what: v.what.into_iter().map(moved).collect(), ..v }
                 })
                 .collect())
         })

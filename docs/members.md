@@ -93,7 +93,7 @@ Concretely, for roll secrets:
 | --- | --- | --- | --- |
 | names, versions, history, audit log | yes | yes | yes |
 | values (`reveal`) | no (D2) | in its environments (D3) | everywhere (D4) |
-| set, change, rollback, promote into | no | in its environments; a protected environment opens a change request | yes |
+| set, change, rollback (unless it deletes a key or brings a link back), promote into | no | in its environments; a protected environment opens a change request | yes |
 | delete secrets, environments | no | no | yes |
 | protection, approvals, syncs, links, tokens, identities, sinks, purge | no | no | yes |
 | review a change request | no | no | yes, or when named as an approver |

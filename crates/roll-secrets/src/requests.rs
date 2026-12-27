@@ -37,6 +37,11 @@ struct StoredOp {
     /// A delete's `retire_now` ([`crate::Op::Delete`]): what its reviewers approve.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     retire_now: bool,
+    /// A promote's: the row it copies, its id and version ([`crate::write::Promotion::copies`]).
+    /// Whether two promotes copy the same, or an applied one brought this already, is told from
+    /// it and never from a value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    copies: Option<String>,
 }
 
 /// Never the value an op carries.
@@ -53,6 +58,7 @@ impl std::fmt::Debug for StoredOp {
             .field("link", &self.link)
             .field("expires_at", &self.expires_at)
             .field("retire_now", &self.retire_now)
+            .field("copies", &self.copies)
             .finish()
     }
 }
@@ -492,8 +498,11 @@ fn load(c: &Conn<'_>, env: &EnvRow, id: &str) -> Result<RequestRow> {
     c.query_row(&format!("SELECT {COLUMNS} FROM requests WHERE id = ? AND env_id = ?"), [id, &env.id], request_row).optional()?.ok_or_else(|| Error::NotFound(format!("no request {id}")))
 }
 
-/// What `items` would do to `env`, from fingerprints (a request's diff).
-pub(crate) fn plan(c: &Conn<'_>, dek: &Dek, env: &EnvRow, items: &[Item]) -> Result<Vec<ItemDiff>> {
+/// What `items` would do to `env`, from fingerprints (a request's diff), as `caller` may know it: a
+/// value set over one it can't see is `changed`. `copied`: a promote's into an environment that
+/// takes requests, where every key that's there is, whoever opens it; who may see both sides has
+/// their fingerprints.
+pub(crate) fn plan(c: &Conn<'_>, dek: &Dek, env: &EnvRow, items: &[Item], copied: bool, caller: &Caller) -> Result<Vec<ItemDiff>> {
     let mut out = vec![];
     for i in items {
         #[allow(clippy::type_complexity)]
@@ -525,7 +534,10 @@ pub(crate) fn plan(c: &Conn<'_>, dek: &Dek, env: &EnvRow, items: &[Item]) -> Res
                     None => (vec!["added".to_string()], fp),
                     Some((cfp, ccomment, ctags, clink, cexp, cstate)) => {
                         let mut w = vec![];
-                        if fp.as_ref().is_some_and(|f| f != cfp) {
+                        // Sensitive there, or once this lands.
+                        let sensitive = crate::names::sensitive(&from_json::<Vec<String>>(ctags)) || tags.as_ref().is_some_and(|t| crate::names::sensitive(t));
+                        let unseen = value.is_some() && (copied || !caller.sees_key(&env.project_id, &env.slug, &i.path, &i.key, sensitive));
+                        if unseen || fp.as_ref().is_some_and(|f| f != cfp) {
                             w.push("changed".to_string());
                         }
                         if comment.as_ref().is_some_and(|x| x != ccomment) {
@@ -556,6 +568,52 @@ pub(crate) fn plan(c: &Conn<'_>, dek: &Dek, env: &EnvRow, items: &[Item]) -> Res
         }
     }
     Ok(out)
+}
+
+/// The newest change of each shared key `path` of `env_id` holds or held.
+fn written(c: &Conn<'_>, env_id: &str, path: &str) -> Result<BTreeMap<String, i64>> {
+    Ok(c.query("SELECT key, MAX(seq) FROM versions WHERE env_id = ? AND path = ? AND owner = '' GROUP BY key", [env_id, path], |r| Ok((r.get(0)?, r.get(1)?)))?.into_iter().collect())
+}
+
+/// What applied promotes brought to `path` of `env_id` that nothing changed since: each key with
+/// the row it's a copy of. A nightly promote has nothing to do there, and that's told from
+/// versions, so also to a caller who can't see the value.
+pub(crate) fn brought(c: &Conn<'_>, env_id: &str, path: &str) -> Result<BTreeSet<(String, String)>> {
+    let applied: Vec<(Vec<u8>, i64)> = c.query("SELECT ops, COALESCE(applied_seq, base_seq) FROM requests WHERE env_id = ? AND path = ? AND state = 'applied' ORDER BY at DESC, id DESC LIMIT 50", [env_id, path], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    if applied.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let written = written(c, env_id, path)?;
+    let mut out = BTreeSet::new();
+    for (ops, seq) in applied {
+        for o in serde_json::from_slice::<Vec<StoredOp>>(&ops).unwrap_or_default() {
+            if let Some(from) = o.copies
+                && written.get(&o.key).is_some_and(|s| *s <= seq)
+            {
+                out.insert((o.key, from));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `author`'s requests that already wait for exactly what this promote `copies` into `path`,
+/// newest first: the same rows of the same keys, none changed there since. A promote
+/// that's repeated answers one rather than asking its approvers again.
+fn waiting(c: &Conn<'_>, env: &EnvRow, path: &str, copies: &BTreeMap<String, String>, author: &str) -> Result<Vec<RequestRow>> {
+    if copies.is_empty() {
+        return Ok(vec![]);
+    }
+    let open = c.query(&format!("SELECT {COLUMNS} FROM requests WHERE env_id = ? AND path = ? AND person = ? AND state IN ('open', 'approved') ORDER BY at DESC, id DESC LIMIT 50"), [env.id.as_str(), path, author], request_row)?;
+    if open.is_empty() {
+        return Ok(vec![]);
+    }
+    let written = written(c, &env.id, path)?;
+    let same = |r: &RequestRow| {
+        let ops: Vec<StoredOp> = serde_json::from_slice(&r.ops).unwrap_or_default();
+        ops.len() == copies.len() && ops.iter().all(|o| o.copies.is_some() && o.copies.as_ref() == copies.get(&o.key) && written.get(&o.key).is_none_or(|s| *s <= r.base_seq))
+    };
+    Ok(open.into_iter().filter(same).collect())
 }
 
 impl Secrets {
@@ -737,7 +795,7 @@ impl Secrets {
         let items = items(&path, &b.ops, caller)?;
         self.check_items(project, slug, &items, caller)?;
         let expect = crate::write::expectations(&b.ops)?;
-        self.open_request_hooked(project, slug, &path, message, items, &expect, b.if_seq, caller, &|_, _| Ok(()))
+        self.open_request_hooked(project, slug, &path, message, items, &expect, b.if_seq, &BTreeMap::new(), caller, &|_, _| Ok(()))
     }
 
     /// Open a request for `items` (a batch's, or a promotion's into a protected environment).
@@ -745,9 +803,11 @@ impl Secrets {
     /// it's based on (applying it later needs the environment unchanged since). `hook` runs with
     /// the request's id in the transaction that opens it (it may run again when the write retries:
     /// database only). `if_seq`: a batch's, the environment unchanged since that change (409
-    /// `stale` otherwise), as a direct change checks.
+    /// `stale` otherwise), as a direct change checks. `copies`: a promote's
+    /// ([`crate::write::Promotion::copies`]); a request that already waits for exactly that is
+    /// answered instead, without `hook`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn open_request_hooked(&self, project: &str, slug: &str, path: &str, message: String, items: Vec<Item>, expect: &[(usize, i64)], if_seq: Option<i64>, caller: &Caller, hook: &dyn Fn(&Conn<'_>, &str) -> Result<()>) -> Result<Request> {
+    pub(crate) fn open_request_hooked(&self, project: &str, slug: &str, path: &str, message: String, items: Vec<Item>, expect: &[(usize, i64)], if_seq: Option<i64>, copies: &BTreeMap<String, String>, caller: &Caller, hook: &dyn Fn(&Conn<'_>, &str) -> Result<()>) -> Result<Request> {
         // A personal value is no part of a change request. A request shows its reviewers what
         // they approve, and a personal value's key is its person's alone; and there's nothing to
         // approve, since no one else and no runtime ever reads it (`write::own_alone`: it's
@@ -793,8 +853,8 @@ impl Secrets {
             .iter()
             .enumerate()
             .map(|(n, i)| match &i.action {
-                ItemAction::Delete { retire_now } => StoredOp { path: i.path.clone(), key: i.key.clone(), owner: i.owner.clone(), delete: true, value: None, comment: None, tags: None, link: None, expires_at: None, moved_from: None, replace: false, retire_now: *retire_now },
-                ItemAction::Move { from, replace } => StoredOp { path: i.path.clone(), key: i.key.clone(), owner: i.owner.clone(), delete: false, value: None, comment: None, tags: None, link: None, expires_at: None, moved_from: Some(from.clone()), replace: *replace, retire_now: false },
+                ItemAction::Delete { retire_now } => StoredOp { path: i.path.clone(), key: i.key.clone(), owner: i.owner.clone(), delete: true, value: None, comment: None, tags: None, link: None, expires_at: None, moved_from: None, replace: false, retire_now: *retire_now, copies: None },
+                ItemAction::Move { from, replace } => StoredOp { path: i.path.clone(), key: i.key.clone(), owner: i.owner.clone(), delete: false, value: None, comment: None, tags: None, link: None, expires_at: None, moved_from: Some(from.clone()), replace: *replace, retire_now: false, copies: None },
                 ItemAction::Set { value, comment, tags, link, expires_at, .. } => StoredOp {
                     path: i.path.clone(),
                     key: i.key.clone(),
@@ -808,6 +868,7 @@ impl Secrets {
                     moved_from: None,
                     replace: false,
                     retire_now: false,
+                    copies: copies.get(&i.key).cloned(),
                 },
             })
             .collect();
@@ -816,15 +877,19 @@ impl Secrets {
         // stand is looked up first, outside the write.
         caller.prime_lasting(project)?;
         let author = self.approver_of(caller);
+        let spent = self.no_longer_approved(project, slug, &path, copies, &author)?;
         self.db.write(|c| {
             let env = envs::by_slug(c, project, slug)?;
             crate::write::check_versions(c, &env.id, &all, expect)?;
+            if let Some(r) = waiting(c, &env, &path, copies, &author)?.into_iter().find(|r| !spent.contains(&r.id)) {
+                return view(c, &env, r, &st, caller);
+            }
             if let Some(s) = if_seq
                 && crate::write::last_seq(c, &env.id)? > s
             {
                 return Err(Error::Conflict("stale", format!("{} changed after #{s}", env.slug)));
             }
-            let diff = plan(c, &dek, &env, &items)?;
+            let diff = plan(c, &dek, &env, &items, !copies.is_empty(), caller)?;
             if diff.is_empty() {
                 return Err(Error::BadRequest("the request changes nothing".into()));
             }
@@ -852,6 +917,23 @@ impl Secrets {
             mail_approvers(c, &env, &row, &author, &st, now)?;
             view(c, &env, row, &st, caller)
         })
+    }
+
+    /// Which of the approved requests a repeated promote would be answered with ([`waiting`]) can't
+    /// be applied any more, since their approvals ran out or an approver may no longer decide it
+    /// (asked as [`Secrets::apply_request`] does): that promote opens a new one instead.
+    fn no_longer_approved(&self, project: &str, slug: &str, path: &str, copies: &BTreeMap<String, String>, author: &str) -> Result<BTreeSet<String>> {
+        let found = self.db.read(|c| {
+            let env = envs::by_slug(c, project, slug)?;
+            waiting(c, &env, path, copies, author)?.into_iter().filter(|r| r.state == "approved").map(|r| request_gates(c, &env, &r).map(|g| (r, g))).collect::<Result<Vec<_>>>()
+        })?;
+        let applies = |r: &RequestRow, gates: &[crate::folder_policy::Gate]| {
+            let reviews: Vec<Review> = from_json(&r.reviews);
+            let mut st = self.standing(project, slug, Some((gates, &reviews)));
+            st.people = self.people(r);
+            crate::folder_policy::satisfied(gates, &reviews, r.author(&st), &st)
+        };
+        Ok(found.into_iter().filter(|(r, gates)| !applies(r, gates)).map(|(r, _)| r.id).collect())
     }
 
     /// A reference request `id` adds into an environment that asks for approved reveals (a value
@@ -1168,6 +1250,21 @@ impl Secrets {
         let delete = r.action.as_deref() == Some(DELETE_ENVIRONMENT);
         let ops: Vec<StoredOp> = if delete { vec![] } else { serde_json::from_slice(&r.ops).map_err(|_| Error::Internal("a request's operations aren't JSON".into()))? };
         let mut needs: Vec<(Action, Scope<'_>)> = ops.iter().flat_map(|o| std::iter::once(o.path.as_str()).chain(o.moved_from.as_deref()).map(move |p| (Action::Write, Scope::at(project, slug, p).key(&o.key)))).collect();
+        // And what else opening it asked (`Secrets::check_items`): what a delete, a move or a link
+        // takes goes with the role too.
+        for o in &ops {
+            let at = Scope::at(project, slug, &o.path).key(&o.key);
+            if o.delete || o.replace {
+                needs.push((Action::Delete, at));
+            }
+            if matches!(o.link, Some(Some(_))) {
+                needs.push((Action::Admin, at));
+            }
+            if let Some(from) = &o.moved_from {
+                let there = Scope::at(project, slug, from).key(&o.key);
+                needs.extend([(Action::Reveal, there), (Action::Delete, there)]);
+            }
+        }
         if delete {
             needs.push((Action::Delete, Scope::env(project, slug)));
         }
