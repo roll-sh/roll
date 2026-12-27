@@ -40,7 +40,12 @@ fn check(t: &Table, e: &ast::Expr) -> Result<()> {
     if !crate::walk::any(e, &mut |e| matches!(e.kind, E::Column(_))) {
         return Err(Error::new(1486, "Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed"));
     }
-    allowed(t, e, None)
+    let blob = |ty: Type| ty.is_blob() || ty.kind == Kind::Json;
+    if crate::walk::any(e, &mut |e| matches!(&e.kind, E::Column(c) if t.column(&c.name.name).and_then(|c| c.ty.to_type().ok()).is_some_and(blob))) {
+        return Err(Error::new(1502, "A BLOB field is not allowed in partition function"));
+    }
+    // (A column alone is refused for its type, where it is.)
+    if matches!(e.kind, E::Column(_)) { Ok(()) } else { allowed(t, e, None) }
 }
 
 /// The columns a function gives the same for whoever asks, and whenever, by their types. `None`: any.

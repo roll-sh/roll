@@ -62,7 +62,7 @@ impl Binder<'_> {
             match (by, name(a)) {
                 (Method::Key { .. }, _) if ty.is_blob() || matches!(ty.kind, Kind::Json | Kind::Geometry) => return Err(error(1502, "A BLOB field is not allowed in partition function")),
                 (Method::Key { .. }, _) => {}
-                _ if ty.is_integer() && !matches!(ty.kind, Kind::Bit | Kind::Enum | Kind::Set) => {}
+                _ if ty.is_integer() && (!matches!(ty.kind, Kind::Bit | Kind::Enum | Kind::Set) || alone && ty.kind == Kind::Bit) => {}
                 (_, Some(_)) if !alone && (days || ty.is_string() && !ty.is_blob()) => {}
                 (_, Some(n)) => return Err(not_allowed(n)),
                 (_, None) => return Err(error(1491, "The PARTITION function returns the wrong type")),

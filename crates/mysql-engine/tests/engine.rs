@@ -1438,9 +1438,9 @@ async fn a_full_database_reads_and_makes_room() {
 async fn an_index_has_its_languages_order() {
     let s = Server::start().await;
     let mut c = s.connect(Some("test")).await;
-    let words = ["a", "ä", "ae", "az", "å", "æ", "b", "i", "I", "ı", "İ", "in", "ıs", "l", "ł", "lz", "n", "ñ", "nz", "ña", "o", "ö", "oe", "ø", "s", "ß", "ss", "š", "ü", "ue", "y", "z", "ž", "ż", "za", "zz", "ơ", "ô", "ố", "á"];
+    let words = ["a", "ä", "ae", "az", "å", "æ", "b", "i", "I", "ı", "İ", "in", "ıs", "l", "ł", "lz", "n", "ñ", "nz", "ña", "o", "ö", "oe", "ø", "s", "ß", "ss", "š", "ü", "ue", "y", "z", "ž", "ż", "za", "zz", "ơ", "ô", "ố", "á", "c", "ch", "cH", "cz", "h", "ccs", "cs", "dz", "dzs", "ж", "я"];
     let rows: Vec<String> = words.iter().enumerate().map(|(n, w)| format!("({n}, '{w}'), ({}, '{w}x')", n + 100)).collect();
-    for collation in ["utf8mb4_german2_ci", "utf8mb4_spanish_ci", "utf8mb4_swedish_ci", "utf8mb4_turkish_ci", "utf8mb4_polish_ci", "utf8mb3_estonian_ci", "utf8mb4_de_pb_0900_ai_ci", "utf8mb4_tr_0900_as_cs", "utf8mb4_sv_0900_as_cs", "utf8mb4_vi_0900_ai_ci", "utf8mb4_lt_0900_as_cs"] {
+    for collation in ["utf8mb4_german2_ci", "utf8mb4_spanish_ci", "utf8mb4_swedish_ci", "utf8mb4_turkish_ci", "utf8mb4_polish_ci", "utf8mb3_estonian_ci", "utf8mb4_de_pb_0900_ai_ci", "utf8mb4_tr_0900_as_cs", "utf8mb4_sv_0900_as_cs", "utf8mb4_vi_0900_ai_ci", "utf8mb4_lt_0900_as_cs", "utf8mb4_czech_ci", "utf8mb4_hu_0900_as_cs", "utf8mb4_ru_0900_ai_ci"] {
         c.run(&format!("DROP TABLE IF EXISTS t; CREATE TABLE t (id INT PRIMARY KEY, w VARCHAR(9) COLLATE {collation}, KEY w (w)); INSERT INTO t VALUES {}", rows.join(", "))).await;
         let mut asked = vec!["SELECT id FROM t {} ORDER BY w, id".to_string(), "SELECT MIN(id), COUNT(*) FROM t {} GROUP BY w ORDER BY MIN(id)".to_string(), "SELECT COUNT(DISTINCT w) FROM t {}".to_string()];
         for w in words {

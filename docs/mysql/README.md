@@ -201,7 +201,7 @@ Where MySQL's answer is a limit of how it is built, and nobody can rely on it:
 
 `utf8mb4` and `utf8mb3` have MySQL's collations but for those below, with its names, numbers and padding. A language's own
 (`utf8mb4_german2_ci`, `utf8mb4_sv_0900_ai_ci`) are the common table and what the language changes of it: rules in the
-syntax of Unicode's CLDR (`mysql-types/tools/languages.txt`), from which `languages.py` makes 5 KB of data. A language's
+syntax of Unicode's CLDR (`mysql-types/tools/languages.txt`), from which `languages.py` makes 6 KB of data. A language's
 table is made when one of its collations is first used, once for the node, and is a few kilobytes.
 
 `mysql-types/tests/orders.rs` holds each of them against MySQL 8.4.13 over 2,500 words: their order, weights, `=`, `LIKE`,
@@ -211,9 +211,12 @@ table is made when one of its collations is first used, once for the node, and i
 collation's keys, and a test fails when one is another. Whoever has to change one gives its keys a version, which an
 index has from when it was made (none is the first), and makes the older ones anew.
 
-Not there yet, and refused with 1235: languages with letters of two characters (Czech, Slovak, Danish, Norwegian, Hungarian,
-Croatian, Serbian, Bosnian, traditional Spanish, the old Lithuanian), those that put another script first (Russian, Bulgarian,
-Mongolian), Japanese, Chinese, the old Persian and Sinhala; and the character sets big5, cp932, eucjpms, euckr, gb18030, gb2312, gbk,
+Where two or three characters are one letter (`ch` in Czech, `dzs` in Hungarian), texts are ordered by the letter, and LIKE
+goes by the characters, as in MySQL: `'ch' LIKE 'c%'` holds. A script that comes first (Cyrillic in Russian) is moved in front
+of the others.
+
+Not there yet, and refused with 1235: Danish of Unicode 9 (`da_0900`; the old `danish_ci` is there), Japanese, Chinese, the old
+Persian and Sinhala; and the character sets big5, cp932, eucjpms, euckr, gb18030, gb2312, gbk,
 sjis, swe7, tis620 and ujis.
 
 ## Transactions nobody uses

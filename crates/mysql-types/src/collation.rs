@@ -254,25 +254,53 @@ impl Collation {
     /// Appends a key whose byte order is this collation's. Equal strings have equal keys. The key
     /// is no string of the collation: nothing gets the text back from it.
     pub fn sort_key(self, s: &[u8], out: &mut Vec<u8>) {
+        self.first_level(s, true, out);
+        if let Order::Uca(v, levels) = self.0.order {
+            for l in 1..levels {
+                out.extend_from_slice(&[0, 0]);
+                Weights::new(Uca::get(v), self.charset(), s, l).for_each(|w| out.extend_from_slice(&(w as u16).to_be_bytes()));
+            }
+        }
+    }
+
+    /// What the [`Collation::sort_key`] of every text begins with that begins with this, or with what LIKE takes
+    /// for it: in another case, say. Less than its own key where what comes next may change its end.
+    pub fn prefix_key(self, prefix: &[u8], out: &mut Vec<u8>) {
+        self.first_level(&prefix[..self.settled(prefix)], false, out);
+    }
+
+    /// How much of a text's beginning has its weights whatever comes next, and however it's written: up to where a
+    /// letter of several characters is or may begin.
+    fn settled(self, s: &[u8]) -> usize {
+        let Order::Uca(v, _) = self.0.order else { return s.len() };
+        let uca = Uca::get(v);
+        let cs = self.charset();
+        let mut at = 0;
+        while at < s.len() {
+            let begins = |letter: &[u32]| cs.iter(&s[at..]).zip(letter).all(|(c, &l)| char::from_u32(l).is_some_and(|l| self.same_char(c, l)));
+            if uca.several().any(begins) {
+                break;
+            }
+            at += cs.step(&s[at..]);
+        }
+        at.min(s.len())
+    }
+
+    /// `whole`: with its end, where spaces at the end don't count.
+    fn first_level(self, s: &[u8], whole: bool, out: &mut Vec<u8>) {
         let cs = self.charset();
         let space = self.space();
+        let padded = |weights: &mut dyn Iterator<Item = u32>, put: &dyn Fn(u32, &mut Vec<u8>), out: &mut Vec<u8>| padded(weights, space, whole, put, out);
         let put1 = |w: u32, out: &mut Vec<u8>| out.push(w as u8);
         let put2 = |w: u32, out: &mut Vec<u8>| out.extend_from_slice(&(w as u16).to_be_bytes());
         let put3 = |w: u32, out: &mut Vec<u8>| out.extend_from_slice(&w.to_be_bytes()[1..]);
         match self.0.order {
             Order::Bytes if !self.0.pad => out.extend_from_slice(s),
-            Order::Bytes if cs.min_len() == 1 => padded(s.iter().map(|&b| b as u32), space, put1, out),
-            Order::Bytes | Order::CodePoints => padded(cs.iter(s).map(|c| c as u32), space, put3, out),
-            Order::Weights(t) => padded(s.iter().map(|&b| t[b as usize] as u32), space, put1, out),
-            Order::General => padded(cs.iter(s).map(general), space, put2, out),
-            Order::Uca(v, levels) => {
-                for l in 0..levels {
-                    if l > 0 {
-                        out.extend_from_slice(&[0, 0]);
-                    }
-                    padded(Weights::new(Uca::get(v), cs, s, l), if l == 0 { space } else { None }, put2, out);
-                }
-            }
+            Order::Bytes if cs.min_len() == 1 => padded(&mut s.iter().map(|&b| b as u32), &put1, out),
+            Order::Bytes | Order::CodePoints => padded(&mut cs.iter(s).map(|c| c as u32), &put3, out),
+            Order::Weights(t) => padded(&mut s.iter().map(|&b| t[b as usize] as u32), &put1, out),
+            Order::General => padded(&mut cs.iter(s).map(general), &put2, out),
+            Order::Uca(v, _) => padded(&mut Weights::new(Uca::get(v), cs, s, 0), &put2, out),
         }
     }
 
@@ -397,7 +425,8 @@ impl Collation {
                 }
                 compared += needle.len();
                 work.step(1 + needle.len() / 4)?;
-                if compared > patience + 16 * (start - from) {
+                // (Not with letters of several characters: the sum of two places isn't their text's.)
+                if compared > patience + 16 * (start - from) && self.adds_up() {
                     return self.search_by_sums(hay, needle, start, work);
                 }
             }
@@ -405,6 +434,11 @@ impl Collation {
             work.step(1)?;
         }
         Ok(None)
+    }
+
+    /// Whether a text's weights are those of its characters, one after the other.
+    fn adds_up(self) -> bool {
+        !matches!(self.0.order, Order::Uca(v, _) if Uca::get(v).several().next().is_some())
     }
 
     /// Where a place that ends within a character ends: for Unicode's collations before that character.
@@ -768,8 +802,8 @@ fn by_weight(mut a: impl Iterator<Item = u32>, mut b: impl Iterator<Item = u32>,
 
 /// Writes weights so that a string sorts as if spaces without end followed it. Trailing spaces are
 /// dropped; every other space is followed by a byte that says how what comes after its run compares
-/// to a space (1 less, 3 more), and the end is a space with a 2.
-fn padded(weights: impl Iterator<Item = u32>, space: Option<u32>, put: impl Fn(u32, &mut Vec<u8>), out: &mut Vec<u8>) {
+/// to a space (1 less, 3 more), and the end is a space with a 2 (`whole`).
+fn padded(weights: impl Iterator<Item = u32>, space: Option<u32>, whole: bool, put: impl Fn(u32, &mut Vec<u8>), out: &mut Vec<u8>) {
     let Some(space) = space else {
         weights.for_each(|w| put(w, out));
         return;
@@ -787,8 +821,10 @@ fn padded(weights: impl Iterator<Item = u32>, space: Option<u32>, put: impl Fn(u
         held = 0;
         put(w, out);
     }
-    put(space, out);
-    out.push(2);
+    if whole {
+        put(space, out);
+        out.push(2);
+    }
 }
 
 /// Compares the ASCII both begin with: how much of it has equal primary weights, or the order when
@@ -846,7 +882,21 @@ impl Iterator for Weights<'_> {
             let (c, n) = self.charset.next(self.rest).unwrap_or(('\u{fffd}', self.charset.step(self.rest)));
             self.rest = &self.rest[n..];
             self.at = 0;
-            self.elements = self.uca.elements(c as u32);
+            let mut ahead = self.charset.iter(self.rest);
+            let mut next = Vec::new();
+            let letter = self.uca.letter(c as u32, |n| {
+                while next.len() <= n {
+                    next.push(ahead.next().map(u32::from));
+                }
+                next[n]
+            });
+            self.elements = match letter {
+                Some((its, more)) => {
+                    self.rest = &self.rest[self.charset.offset(self.rest, more)..];
+                    its
+                }
+                None => self.uca.elements(c as u32),
+            };
         }
     }
 }

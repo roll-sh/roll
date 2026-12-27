@@ -1,7 +1,8 @@
 # The languages' collations as rules: what each changes of its base table, in the syntax of Unicode's CLDR
 # (UTS #35, part 5). tools/languages.py makes src/data/languages.z from them.
 #
-# Those of Unicode 9.0.0 (`0900`) are CLDR 30's own, common/collation/*.xml, licence Unicode-3.0 (licenses/icu.txt).
+# Those of Unicode 9.0.0 (`0900`) are CLDR 30's own, common/collation/*.xml, licence Unicode-3.0 (licenses/icu.txt), but that the server has `aa`
+# beside `å` in Norwegian as in Danish (CLDR: `<<aa`), and Latin's, which are written after the old one.
 # Those of the older tables have one level, where `<<` and `<<<` say the same; they were written for this file
 # after CLDR's, with the letters that a MySQL 8.4.13 orders otherwise than its base table.
 #
@@ -11,33 +12,51 @@
 # An index's keys are made from these: a language that is here keeps its order. The test
 # `every_order_is_as_recorded` fails when one changes.
 
+400 croatian   245 213  &C<č<<<Č<ć<<<Ć &D<dž<<<ǆ<<<Dž<<<ǅ<<<DŽ<<<Ǆ<đ<<<Đ &L<lj<<<ǉ<<<lJ<<<Lj<<<ǈ<<<LJ<<<Ǉ &N<nj<<<ǌ<<<nJ<<<Nj<<<ǋ<<<NJ<<<Ǌ &S<š<<<Š &Z<ž<<<Ž
+400 czech      234 202  &C<č<<<Č &H<ch<<<Ch<<<CH &R<ř<<<Ř &S<š<<<Š &Z<ž<<<Ž
+400 danish     235 203  &Y<<ü<<<Ü<<ű<<<Ű &Z<ä<<<Ä<<æ<<<Æ<ö<<<Ö<<ø<<<Ø<<ő<<<Ő<å<<<Å<<aa<<<Aa<<<AA
 400 esperanto  241 209  &C<ĉ<<<Ĉ &G<ĝ<<<Ĝ &H<ĥ<<<Ĥ &J<ĵ<<<Ĵ &S<ŝ<<<Ŝ &U<ŭ<<<Ŭ
 400 estonian   230 198  &S<š<<<Š<z<<<Z<ž<<<Ž &W<õ<<<Õ<ä<<<Ä<ö<<<Ö<ü<<<Ü
 400 german2    244 212  &AE<<ä<<<Ä<<æ<<<Æ &OE<<ö<<<Ö &UE<<ü<<<Ü
 400 hungarian  242 210  &O<ö<<<Ö<<ő<<<Ő &U<ü<<<Ü<<ű<<<Ű
 400 icelandic  225 193  &A<á<<<Á &D<ð<<<Ð &E<é<<<É &I<í<<<Í &O<ó<<<Ó &U<ú<<<Ú &Y<ý<<<Ý &Z<þ<<<Þ<ä<<<Ä<<æ<<<Æ<ö<<<Ö<<ø<<<Ø<å<<<Å
 400 latvian    226 194  &C<č<<<Č &G<ģ<<<Ģ &I<y<<<Y &K<ķ<<<Ķ &L<ļ<<<Ļ &N<ņ<<<Ņ &R<ŗ<<<Ŗ &S<š<<<Š &Z<ž<<<Ž
+400 lithuanian 236 204  &C<<ch<<<Ch<<<CH<č<<<Č &I<<y<<<Y &S<š<<<Š &Z<ž<<<Ž
 400 polish     229 197  &A<ą<<<Ą &C<ć<<<Ć &E<ę<<<Ę &L<ł<<<Ł &N<ń<<<Ń &O<ó<<<Ó &S<ś<<<Ś &Z<ź<<<Ź<ż<<<Ż
 400 roman      239 207  &I<<j<<<J &V<<u<<<U
 400 romanian   227 195  &A<ă<<<Ă<â<<<Â &I<î<<<Î &S<ş<<<Ş<<ș<<<Ș &T<ţ<<<Ţ<<ț<<<Ț
+400 slovak     237 205  &A<ä<<<Ä &C<č<<<Č &H<ch<<<Ch<<<CH &O<ô<<<Ô &S<š<<<Š &Z<ž<<<Ž
 400 slovenian  228 196  &C<č<<<Č &S<š<<<Š &Z<ž<<<Ž
 400 spanish    231 199  &N<ñ<<<Ñ
+400 spanish2   238 206  &C<ch<<<Ch<<<CH &L<ll<<<Ll<<<LL &N<ñ<<<Ñ
 400 swedish    232 200  &Y<<ü<<<Ü &Z<å<<<Å<ä<<<Ä<<æ<<<Æ<ö<<<Ö<<ø<<<Ø
 400 turkish    233 201  &C<ç<<<Ç &G<ğ<<<Ğ &H<ı<<<I &O<ö<<<Ö &S<ş<<<Ş &U<ü<<<Ü
 400 vietnamese 247 215  &A<ă<<<Ă<<ắ<<<Ắ<<ằ<<<Ằ<<ẳ<<<Ẳ<<ẵ<<<Ẵ<<ặ<<<Ặ<â<<<Â<<ấ<<<Ấ<<ầ<<<Ầ<<ẩ<<<Ẩ<<ẫ<<<Ẫ<<ậ<<<Ậ &D<đ<<<Đ &E<ê<<<Ê<<ế<<<Ế<<ề<<<Ề<<ể<<<Ể<<ễ<<<Ễ<<ệ<<<Ệ &O<ô<<<Ô<<ố<<<Ố<<ồ<<<Ồ<<ổ<<<Ổ<<ỗ<<<Ỗ<<ộ<<<Ộ<ơ<<<Ơ<<ớ<<<Ớ<<ờ<<<Ờ<<ở<<<Ở<<ỡ<<<Ỡ<<ợ<<<Ợ &U<ư<<<Ư<<ứ<<<Ứ<<ừ<<<Ừ<<ử<<<Ử<<ữ<<<Ữ<<ự<<<Ự
 
+900 bg         318 319  [reorder Cyrl]
+900 bs         316 317  [reorder Latn Cyrl] &C<č<<<Č<ć<<<Ć &D<dž<<<ǆ<<<Dž<<<ǅ<<<DŽ<<<Ǆ<đ<<<Đ &L<lj<<<ǉ<<<Lj<<<ǈ<<<LJ<<<Ǉ &N<nj<<<ǌ<<<Nj<<<ǋ<<<NJ<<<Ǌ &S<š<<<Š &Z<ž<<<Ž
+900 cs         266 289  &C<č<<<Č &H<ch<<<cH<<<Ch<<<CH &R<ř<<<Ř &S<š<<<Š &Z<ž<<<Ž
 900 de_pb      256 279  &AE<<ä<<<Ä &OE<<ö<<<Ö &UE<<ü<<<Ü
 900 eo         273 296  &C<ĉ<<<Ĉ &G<ĝ<<<Ĝ &H<ĥ<<<Ĥ &J<ĵ<<<Ĵ &S<ŝ<<<Ŝ &U<ŭ<<<Ŭ
 900 es         263 286  &N<ñ<<<Ñ
+900 es_trad    270 293  &N<ñ<<<Ñ &C<ch<<<Ch<<<CH &l<ll<<<Ll<<<LL
 900 et         262 285  &[before 1]T<š<<<Š<z<<<Z<ž<<<Ž &[before 1]X<õ<<<Õ<ä<<<Ä<ö<<<Ö<ü<<<Ü
 900 gl         320 321  &N<ñ<<<Ñ
+900 hr         275 298  [reorder Latn Cyrl] &C<č<<<Č<ć<<<Ć &D<dž<<<ǆ<<<Dž<<<ǅ<<<DŽ<<<Ǆ<đ<<<Đ &L<lj<<<ǉ<<<Lj<<<ǈ<<<LJ<<<Ǉ &N<nj<<<ǌ<<<Nj<<<ǋ<<<NJ<<<Ǌ &S<š<<<Š &Z<ž<<<Ž
+900 hu         274 297  &C<cs<<<Cs<<<CS &D<dz<<<Dz<<<DZ &DZ<dzs<<<Dzs<<<DZS &G<gy<<<Gy<<<GY &L<ly<<<Ly<<<LY &N<ny<<<Ny<<<NY &S<sz<<<Sz<<<SZ &T<ty<<<Ty<<<TY &Z<zs<<<Zs<<<ZS &O<ö<<<Ö<<ő<<<Ő &U<ü<<<Ü<<ű<<<Ű &cs<<<ccs/cs &Cs<<<Ccs/cs &CS<<<CCS/CS &dz<<<ddz/dz &Dz<<<Ddz/dz &DZ<<<DDZ/DZ &dzs<<<ddzs/dzs &Dzs<<<Ddzs/dzs &DZS<<<DDZS/DZS &gy<<<ggy/gy &Gy<<<Ggy/gy &GY<<<GGY/GY &ly<<<lly/ly &Ly<<<Lly/ly &LY<<<LLY/LY &ny<<<nny/ny &Ny<<<Nny/ny &NY<<<NNY/NY &sz<<<ssz/sz &Sz<<<Ssz/sz &SZ<<<SSZ/SZ &ty<<<tty/ty &Ty<<<Tty/ty &TY<<<TTY/TY &zs<<<zzs/zs &Zs<<<Zzs/zs &ZS<<<ZZS/ZS
 900 is         257 280  &[before 1]b<á<<<Á &d<<đ<<<Đ<ð<<<Ð &[before 1]f<é<<<É &[before 1]j<í<<<Í &[before 1]p<ó<<<Ó &[before 1]v<ú<<<Ú &[before 1]z<ý<<<Ý &[before 1]ǀ<æ<<<Æ<<ä<<<Ä<ö<<<Ö<<ø<<<Ø<å<<<Å
 900 la         271 294  &I<<j<<<J &V<<u<<<U
 900 lt         268 291  &A<<ą<<<Ą &C<č<<<Č &E<<ę<<<Ę<<ė<<<Ė &I<<į<<<Į<<y<<<Y &S<š<<<Š &U<<ų<<<Ų<<ū<<<Ū &Z<ž<<<Ž
 900 lv         258 281  &[before 1]D<č<<<Č &[before 1]H<ģ<<<Ģ &I<<y<<<Y &[before 1]L<ķ<<<Ķ &[before 1]M<ļ<<<Ļ &[before 1]O<ņ<<<Ņ &[before 1]S<ŗ<<<Ŗ &[before 1]T<š<<<Š &[before 1]Ʒ<ž<<<Ž
+900 mn_cyrl    322 323  [reorder Cyrl Mong]
+900 nb         310 311  &D<<đ<<<Đ<<ð<<<Ð &t<<<þ/h &T<<<Þ/H &Y<<ü<<<Ü<<ű<<<Ű &[before 1]ǀ<æ<<<Æ<<ä<<<Ä<ø<<<Ø<<ö<<<Ö<<ő<<<Ő<<œ<<<Œ<å<<<Å<<<aa<<<Aa<<<AA
+900 nn         312 313  &D<<đ<<<Đ<<ð<<<Ð &t<<<þ/h &T<<<Þ/H &Y<<ü<<<Ü<<ű<<<Ű &[before 1]ǀ<æ<<<Æ<<ä<<<Ä<ø<<<Ø<<ö<<<Ö<<ő<<<Ő<<œ<<<Œ<å<<<Å<<<aa<<<Aa<<<AA
 900 pl         261 284  &A<ą<<<Ą &C<ć<<<Ć &E<ę<<<Ę &L<ł<<<Ł &N<ń<<<Ń &O<ó<<<Ó &S<ś<<<Ś &Z<ź<<<Ź<ż<<<Ż
 900 ro         259 282  &A<ă<<<Ă<â<<<Â &I<î<<<Î &S<ş=ș<<<Ş=Ș &T<ţ=ț<<<Ţ=Ț
+900 ru         306 307  [reorder Cyrl]
+900 sk         269 292  &A<ä<<<Ä &C<č<<<Č &H<ch<<<cH<<<Ch<<<CH &O<ô<<<Ô &R<ř<<<Ř &S<š<<<Š &Z<ž<<<Ž
 900 sl         260 283  &C<č<<<Č<ć<<<Ć &D<đ<<<Đ &S<š<<<Š &Z<ž<<<Ž
+900 sr_latn    314 315  [reorder Latn Cyrl] &C<č<<<Č<ć<<<Ć &D<dž<<<ǆ<<<Dž<<<ǅ<<<DŽ<<<Ǆ<đ<<<Đ &L<lj<<<ǉ<<<Lj<<<ǈ<<<LJ<<<Ǉ &N<nj<<<ǌ<<<Nj<<<ǋ<<<NJ<<<Ǌ &S<š<<<Š &Z<ž<<<Ž
 900 sv         264 287  &D<<đ<<<Đ<<ð<<<Ð &t<<<þ/h &T<<<Þ/H &Y<<ü<<<Ü<<ű<<<Ű &[before 1]ǀ<å<<<Å<ä<<<Ä<<æ<<<Æ<<ę<<<Ę<ö<<<Ö<<ø<<<Ø<<ő<<<Ő<<œ<<<Œ<<ô<<<Ô
 900 tr         265 288  &C<ç<<<Ç &G<ğ<<<Ğ &[before 1]i<ı<<<I &i<<<İ &O<ö<<<Ö &S<ş<<<Ş &U<ü<<<Ü
 900 vi         277 300  &̀<<̉<<̃<<́<<̣ &a<ă<<<Ă<â<<<Â &d<đ<<<Đ &e<ê<<<Ê &o<ô<<<Ô<ơ<<<Ơ &u<ư<<<Ư

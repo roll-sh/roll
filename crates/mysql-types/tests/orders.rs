@@ -116,3 +116,33 @@ fn no_order_changes_once_it_is_out() {
         std::fs::write(file("keys.txt"), kept).unwrap();
     }
 }
+
+/// LIKE 'ab%' reads a range of an index: none that matches is outside of it, in any language.
+#[test]
+fn what_begins_alike_has_keys_that_begin_alike() {
+    let words = words();
+    let (mut matched, mut useful) = (0, 0);
+    for c in Collation::all().iter().copied().filter(|c| c.charset().name().starts_with("utf8mb") || c.name().starts_with("latin1")) {
+        let bytes = |s: &str| c.charset().encode(s);
+        let keys: Vec<(Vec<u8>, Vec<u8>)> = words.iter().map(|(w, _)| bytes(w)).map(|w| { let mut k = Vec::new(); c.sort_key(&w, &mut k); (w, k) }).collect();
+        for (n, (w, _)) in words.iter().enumerate().step_by(7) {
+            // Its first letters as they are, and in the other case.
+            let first: String = w.chars().take(1 + n % 3).collect();
+            for p in [first.clone(), first.to_uppercase(), first.to_lowercase(), format!("{first} ")] {
+                let p = p.replace(['%', '_'], "");
+                let like = Like::new(&bytes(&format!("{p}%")), Some('\\'), c);
+                assert_eq!(like.prefix(), (bytes(&p), false));
+                let mut from = Vec::new();
+                c.prefix_key(&bytes(&p), &mut from);
+                useful += !from.is_empty() as usize;
+                for (w, key) in keys.iter().skip(n % 40).step_by(40).chain([&keys[n]]) {
+                    if like.matches(w) {
+                        matched += 1;
+                        assert!(key.starts_with(&from), "{}: '{p}%' finds {:?}, whose key isn't in its range", c.name(), String::from_utf8_lossy(w));
+                    }
+                }
+            }
+        }
+    }
+    assert!(matched > 50_000 && useful > 80_000, "{matched} matches, {useful} ranges");
+}

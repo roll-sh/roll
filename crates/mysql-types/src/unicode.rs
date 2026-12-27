@@ -35,6 +35,12 @@ impl Pages {
         self.blocks[*page as usize][(c & 255) as usize] = v;
     }
 
+    /// The code points that have an entry.
+    fn set_ones(&self) -> impl Iterator<Item = u32> {
+        let pages = (0u32..).zip(&self.index).filter(|(_, block)| **block != 0);
+        pages.flat_map(|(page, _)| page << 8..(page + 1) << 8).filter(|c| self.get(*c) != NONE)
+    }
+
     fn get(&self, c: u32) -> u32 {
         self.blocks[self.index[(c >> 8) as usize] as usize][(c & 255) as usize]
     }
@@ -81,8 +87,12 @@ pub struct Language {
     pub name: String,
     pub base: Version,
     pub ids: [u16; 2],
+    /// Where a script comes before others: primary weights from one to another move by so much.
+    moves: Vec<(u16, u16, i16)>,
     /// By code point.
     changed: Vec<(u32, Vec<Ce>)>,
+    /// Letters of several characters, `ch`.
+    several: Vec<(Vec<u32>, Vec<Ce>)>,
     uca: OnceLock<Uca>,
 }
 
@@ -101,8 +111,11 @@ pub static LANGUAGES: LazyLock<Vec<Language>> = LazyLock::new(|| {
         let name = (0..r.u8()).map(|_| r.u8() as char).collect();
         let base = if r.u16() == 900 { Version::V900 } else { Version::V400 };
         let ids = [r.u16(), r.u16()];
-        let changed = (0..r.u16()).map(|_| (r.u32(), (0..r.u8()).map(|_| [r.u16(), r.u16(), r.u16()]).collect())).collect();
-        Language { name, base, ids, changed, uca: OnceLock::new() }
+        let moves = (0..r.u8()).map(|_| (r.u16(), r.u16(), r.u16() as i16)).collect();
+        let ces = |r: &mut Reader| (0..r.u8()).map(|_| [r.u16(), r.u16(), r.u16()]).collect();
+        let changed = (0..r.u16()).map(|_| (r.u32(), ces(&mut r))).collect();
+        let several = (0..r.u16()).map(|_| ((0..r.u8()).map(|_| r.u32()).collect(), ces(&mut r))).collect();
+        Language { name, base, ids, moves, changed, several, uca: OnceLock::new() }
     }).collect()
 });
 
@@ -117,8 +130,16 @@ pub struct Uca {
     ces: Vec<Ce>,
     /// Primary weights of ASCII, for the fast paths.
     pub ascii: [u16; 128],
-    /// Of a language: whose table this one's changes are of, and where they are in `ces`.
-    of: Option<(&'static Uca, Vec<(u32, u32)>)>,
+    of: Option<Own>,
+}
+
+/// Of a language: whose table its changes are of, and where they are in [`Uca::ces`].
+#[derive(Debug)]
+struct Own {
+    base: &'static Uca,
+    changed: Vec<(u32, u32)>,
+    /// The longest first.
+    several: Vec<(&'static [u32], u32)>,
 }
 
 static UCA400: LazyLock<Uca> = LazyLock::new(|| Uca::load(Version::V400, include_bytes!("data/uca400.z")));
@@ -151,13 +172,27 @@ impl Uca {
         }
     }
 
-    fn with(l: &Language) -> Uca {
+    fn with(l: &'static Language) -> Uca {
         let base = Uca::get(l.base);
         let mut u = Uca { version: l.base, single: Pages { index: vec![], blocks: vec![] }, ces: Vec::new(), ascii: base.ascii, of: None };
-        let mut own = Vec::with_capacity(l.changed.len());
-        for (c, ces) in &l.changed {
-            own.push((*c, (u.ces.len() as u32) << 8 | ces.len() as u32));
+        let mut put = |u: &mut Uca, ces: &[Ce]| {
             u.ces.extend(ces);
+            ((u.ces.len() - ces.len()) as u32) << 8 | ces.len() as u32
+        };
+        let mut all: Vec<(u32, Vec<Ce>)> = l.changed.clone();
+        if !l.moves.is_empty() {
+            let by = |p: u16| l.moves.iter().find(|m| (m.0..=m.1).contains(&p)).map(|m| m.2);
+            for c in base.single.set_ones().filter(|c| l.changed.binary_search_by_key(c, |o| o.0).is_err()) {
+                let its = base.at(base.single.get(c));
+                if its.iter().any(|e| by(e[0]).is_some()) {
+                    all.push((c, its.iter().map(|e| [e[0].wrapping_add_signed(by(e[0]).unwrap_or(0)), e[1], e[2]]).collect()));
+                }
+            }
+            all.sort_by_key(|o| o.0);
+        }
+        let mut changed = Vec::with_capacity(all.len());
+        for (c, ces) in &all {
+            changed.push((*c, put(&mut u, ces)));
             if let Some(a) = u.ascii.get_mut(*c as usize) {
                 let mut its = ces.iter().map(|e| e[0]).filter(|&p| p != 0);
                 *a = match (its.next(), its.next()) {
@@ -166,7 +201,11 @@ impl Uca {
                 };
             }
         }
-        u.of = Some((base, own));
+        let mut several: Vec<_> = l.several.iter().map(|(s, ces)| (&s[..], put(&mut u, ces))).collect();
+        several.sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
+        // (They all begin with one of ASCII's.)
+        several.iter().for_each(|(s, _)| u.ascii[s[0] as usize] = SEVERAL);
+        u.of = Some(Own { base, changed, several });
         u
     }
 
@@ -200,11 +239,23 @@ impl Uca {
         &self.ces[from..from + (place & 255) as usize]
     }
 
+    /// The letters of several characters.
+    pub fn several(&self) -> impl Iterator<Item = &'static [u32]> {
+        self.of.iter().flat_map(|o| o.several.iter().map(|s| s.0))
+    }
+
+    /// The letter that `c` begins with what comes next: its elements, and how many of those it takes.
+    pub fn letter(&self, c: u32, mut next: impl FnMut(usize) -> Option<u32>) -> Option<(Elements<'_>, usize)> {
+        let own = self.of.as_ref().filter(|o| !o.several.is_empty())?;
+        let (s, place) = own.several.iter().find(|(s, _)| s[0] == c && s[1..].iter().enumerate().all(|(n, x)| next(n) == Some(*x)))?;
+        Some((Elements::Table(self.at(*place)), s.len() - 1))
+    }
+
     pub fn elements(&self, c: u32) -> Elements<'_> {
-        if let Some((base, own)) = &self.of {
-            return match own.binary_search_by_key(&c, |o| o.0) {
-                Ok(i) => Elements::Table(self.at(own[i].1)),
-                Err(_) => base.elements(c),
+        if let Some(own) = &self.of {
+            return match own.changed.binary_search_by_key(&c, |o| o.0) {
+                Ok(i) => Elements::Table(self.at(own.changed[i].1)),
+                Err(_) => own.base.elements(c),
             };
         }
         // The oldest table's collations know only the first plane.
