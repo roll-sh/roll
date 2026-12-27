@@ -21,6 +21,9 @@ use mysql_types::{Coercibility, Type, Value};
 use std::ops::{Bound, Range};
 use std::sync::Arc;
 
+/// What a copy of an expression counts for each of its [`Expr::nodes`]: itself, and what its lists and its call take.
+pub const NODE: usize = 2 * size_of::<Expr>();
+
 /// A bound expression: every name is a slot, every node has its type.
 #[derive(Debug, PartialEq)]
 pub struct Expr {
@@ -618,6 +621,11 @@ impl Expr {
     /// This expression and everything under it. Its height is the parser's to bound.
     pub fn any(&self, f: &mut impl FnMut(&Expr) -> bool) -> bool {
         f(self) || self.children().into_iter().any(|c| deeper(|| c.any(f)))
+    }
+
+    /// How many expressions it is made of, itself too.
+    pub fn nodes(&self) -> usize {
+        1 + self.children().into_iter().map(|c| deeper(|| c.nodes())).sum::<usize>()
     }
 
     pub fn height(&self) -> usize {
