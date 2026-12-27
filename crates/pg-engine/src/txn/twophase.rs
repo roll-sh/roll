@@ -490,13 +490,17 @@ pub(super) fn emptied(b: &[u8]) -> Result<Vec<u8>> {
     Ok(e.0)
 }
 
+/// How far past the id the server starts with one handed out before can be. (The counter is saved ahead by 1,024, but a save
+/// that fails is only logged, and ids go on.)
+const IDS_AHEAD: u64 = 1 << 24;
+
 /// The ids of the subtransactions of a prepared transaction, from its state record.
 ///
-/// `next`: the id the server hands out next, as far as it knows. They were handed out after the transaction's own and before
-/// that. A higher number is no id but damage, and taken for one it would move the counter of all databases (`recover_running`).
+/// `next`: the id the server hands out next, as far as it knows. They were handed out after the transaction's own. A number far
+/// past that is no id but damage, and taken for one it would move the counter of all databases by as much (`recover_running`).
 pub(super) fn sub_ids(info: &Info, b: &[u8], next: u64) -> Result<Vec<u64>> {
     let subs = begun(&mut Dec::new(b))?.2;
-    let ids = info.xid + 1..next.max(info.xid).saturating_add(super::xids::RESERVED);
+    let ids = info.xid + 1..next.max(info.xid).saturating_add(IDS_AHEAD);
     if subs.iter().any(|x| !ids.contains(x)) {
         return Err(corrupt());
     }
@@ -1687,8 +1691,8 @@ mod tests {
         let mut e2 = Enc::default();
         e2.u64(sub);
         let i = b.windows(8).position(|w| w == &e2.0[..]).unwrap();
-        // (The last is what the server is started with: far below what an id can be, but none it has handed out.)
-        for bad in [info.xid, 0, u64::MAX, next + super::super::xids::RESERVED, next + 1_000_000] {
+        // (The last is what the server is started with: far enough past the saved counter too, which is ahead of `next`.)
+        for bad in [info.xid, 0, u64::MAX, next + IDS_AHEAD, next + 2 * IDS_AHEAD] {
             let mut enc = Enc::default();
             enc.u64(bad);
             let mut b = b.to_vec();
@@ -1701,6 +1705,36 @@ mod tests {
         drop(e);
         let settings = vec![("wal_level".into(), "logical".into())];
         assert!(Engine::open(EngineOptions { data_dir: dir.path().into(), max_prepared_transactions: 5, settings, ..Default::default() }).is_err());
+    }
+
+    /// The id counter's saves failed for a while (the data directory couldn't be written), then the server ended: it starts with
+    /// ids it has handed out long ago, and a transaction prepared since is whole.
+    #[test]
+    fn a_prepared_transaction_far_past_the_saved_counter() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = open(dir.path());
+        let mut s = connect(&e, 1);
+        s.query("CREATE TABLE t (i int)").unwrap();
+        let saved = s.state.db.xids().next();
+        let subs = |n| format!("BEGIN; {}", "SAVEPOINT s; INSERT INTO t VALUES (1); RELEASE s; ".repeat(n));
+        s.query(&format!("{}; COMMIT; {}; PREPARE TRANSACTION 'late'", subs(1500), subs(3000))).unwrap();
+        let next = s.state.db.xids().next();
+        assert!(next > saved + 4500);
+        drop(s);
+        e.shutdown();
+        drop(e);
+        let file = dir.path().join("databases.json");
+        let mut r: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert!(r["next_xid"].as_u64().unwrap() >= next);
+        r["next_xid"] = saved.into();
+        std::fs::write(&file, serde_json::to_vec(&r).unwrap()).unwrap();
+        let e = open(dir.path());
+        let mut s = connect(&e, 1);
+        assert!(s.state.db.xids().next() >= next);
+        s.query("COMMIT PREPARED 'late'").unwrap();
+        assert_eq!(get(&mut s, "SELECT count(*) FROM t"), "4500");
+        drop(s);
+        e.shutdown();
     }
 
     /// The statistics a prepared ANALYZE wrote, or ALTER TYPE dropped, are its COMMIT PREPARED's

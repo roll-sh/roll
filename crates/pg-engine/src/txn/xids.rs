@@ -13,10 +13,6 @@ pub const FIRST_NORMAL_XID: u64 = 3;
 /// Where a new cluster's ids start: Postgres's initdb leaves the next id (and the frozen
 /// horizon, datfrozenxid) here, its own transactions frozen and their status gone.
 pub const INITDB_XID: u64 = 745;
-
-/// How many ids are reserved at once: the counter saved is ahead of those handed out, or behind them by one reservation at
-/// most, when the server ends as it is being saved.
-pub const RESERVED: u64 = 1024;
 /// How many of the newest ids' states `status` reads without the state's mutex (`Recent`).
 const RECENT: usize = 4096;
 
@@ -370,7 +366,7 @@ impl Xids {
             // stays.)
             debug_assert_eq!(Self::xmin_now(&s), self.run_now.load(std::sync::atomic::Ordering::Relaxed));
             let reserve = (s.next > s.reserved).then(|| {
-                s.reserved = s.next + RESERVED;
+                s.reserved = s.next + 1024;
                 s.reserved
             });
             (x, reserve)
