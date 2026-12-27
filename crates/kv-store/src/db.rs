@@ -26,8 +26,10 @@ use tokio::time::Instant;
 const BACKLOG_PIECES: usize = 512;
 /// A database closes without a flush while its log holds no more bytes than this.
 const ASLEEP: u64 = 64 << 10;
-/// How long a database that closes waits for memory to write its last commits out. Without it, who opens it next
-/// reads them from the log.
+/// How long a database that closes waits for memory to write its last commits out. Without it they stay frames of
+/// the log, which the close keeps for the tenant, beyond 32 KiB in objects of its own (4 MiB each, about). The
+/// next wake reads those too, once: more than [`ASLEEP`] of them doesn't rest, so that wake's close writes the
+/// tables, also if it only read. From then on a wake that only reads writes nothing again.
 const LAST_TURN: Duration = Duration::from_secs(2);
 /// What a merge for drops has to end before its database closes.
 const LAST_MERGE: Duration = Duration::from_secs(3);

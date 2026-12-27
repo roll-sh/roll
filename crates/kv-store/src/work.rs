@@ -13,7 +13,8 @@
 //! against a part for the slow, half as much as all others together, and its turn is the next one's. That
 //! is better than a share for each database: one alone may use all there is, and it also helps when many
 //! databases' uploads hang. If so many do that the slow ones' part is full too, storage as a whole is in
-//! trouble, and the others wait. So the most there ever is, is one and a half times `work_bytes`.
+//! trouble, and the others wait. Who stepped aside stays there until its work is done, also when its upload
+//! ends a moment later: it never asks for memory again, so there is nothing it could wait for. So the most there ever is, is one and a half times `work_bytes`.
 
 use crate::StoreOptions;
 use std::time::Duration;
