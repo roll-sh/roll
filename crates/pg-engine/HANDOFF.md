@@ -50349,3 +50349,6 @@ it elsewhere, so z2.x was taken for z1.x and handed up by a scan that hasn't it.
 - Golden a162_stats_dead counts rows of the transactions not flushed yet: a pause of a second flushed them. It flushes them itself now.
 - The farm runs `selfjoins`, and one shard asks its queries mostly inside functions (`FARM_FN`).
 Golden a371_copy_commit; logical_apply's test of CopyDone.
+**GRANT and REVOKE on the system schemas** (a369-0y, 2026-12-27). On information_schema and pg_catalog both start from initdb's rights (`acl::initial_acl`):
+PUBLIC's USAGE stays until it is revoked, and a revoke takes effect. A database where USAGE on one of them was granted to a role before this has stored that
+schema's rights without PUBLIC's: GRANT USAGE .. TO PUBLIC puts them back (golden `a369_system_schemas`).
