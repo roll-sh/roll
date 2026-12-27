@@ -6978,6 +6978,7 @@ fn rewritten_estimated(t: &Table, order: Option<&[Vec<u8>]>, ctx: &ExecCtx) -> R
     let mut from = start;
     let mut i = 0;
     loop {
+        ctx.check()?;
         let mut batch: Vec<(Vec<u8>, Tid)> = Vec::new();
         let mut next = None;
         for r in ctx.txn.borrow().scan(&from, &end) {

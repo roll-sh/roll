@@ -215,7 +215,7 @@ pub fn values_of<T>(
         ctx.check()?;
         // (A model is a guess at a size: one that can't be made fails no statement. A cancel does.)
         let vals = match super::dml::index_values(bix, &super::scan::decode_table_row(t, b)?, ctx) {
-            Err(e) if computing_failed(&e, ctx) => return Ok(None),
+            Err(e) if computing_failed(&e) => return Ok(None),
             v => v?,
         };
         out.push(match vals {
@@ -231,10 +231,10 @@ pub fn values_of<T>(
 
 /// Whether `e` is of an index's own function or expression, computed for rows the statement didn't ask for. A cancel, a
 /// timeout, a shutdown and no memory or disk are the statement's.
-fn computing_failed(e: &crate::error::Error, ctx: &ExecCtx) -> bool {
+fn computing_failed(e: &crate::error::Error) -> bool {
     match &e.code[..2] {
         "53" | "58" => false,
-        "57" | "40" | "XX" => e.context.is_some() && ctx.check_now().is_ok(),
+        "57" | "40" | "XX" => e.context.is_some() && e.raised.is_none(),
         _ => true,
     }
 }

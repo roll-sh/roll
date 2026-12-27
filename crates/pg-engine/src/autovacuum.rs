@@ -13,6 +13,7 @@
 //! SKIP_LOCKED, so the statistics are a manual ANALYZE's; a lock request that conflicts with
 //! the worker's cancels it (`LockManager::acquire`), as the deadlock checker does.
 
+use crate::cancel::Cancel;
 use crate::engine::Engine;
 use crate::session::state::Cluster;
 use parking_lot::{Condvar, Mutex};
@@ -82,7 +83,7 @@ impl Params {
 struct Running {
     /// Set to make the worker stop after its current table (with its session canceled).
     stop: Arc<AtomicBool>,
-    cancel: Option<Arc<AtomicBool>>,
+    cancel: Option<Arc<Cancel>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -255,7 +256,7 @@ impl Launcher {
                 .filter_map(|r| {
                     r.stop.store(true, Ordering::SeqCst);
                     if let Some(c) = &r.cancel {
-                        c.store(true, Ordering::SeqCst);
+                        c.ask();
                         crate::txn::locks::interrupt(c);
                     }
                     r.thread.take()
@@ -287,7 +288,7 @@ impl Launcher {
         if let Some(r) = st.running.get(&db) {
             r.stop.store(true, Ordering::SeqCst);
             if let Some(c) = &r.cancel {
-                c.store(true, Ordering::SeqCst);
+                c.ask();
                 crate::txn::locks::interrupt(c);
             }
         }
@@ -355,7 +356,7 @@ impl Launcher {
                 db.pgstat.lock().tables.get(&w.rel).map_or(0, |t| t.autovacuum_count + t.autoanalyze_count)
             };
             let before = count(&database);
-            sess.cancel.store(false, Ordering::SeqCst);
+            sess.cancel.forget();
             let now = crate::types::datetime::Clock::system().now;
             e.set_activity(pid, |a| {
                 a.state = "active".into();
@@ -391,12 +392,12 @@ impl Launcher {
     }
 
     /// The worker's session can be canceled through `cancel` from now on.
-    fn set_cancel(&self, db: u32, cancel: &Arc<AtomicBool>) {
+    fn set_cancel(&self, db: u32, cancel: &Arc<Cancel>) {
         let mut st = self.st.lock();
         if let Some(r) = st.running.get_mut(&db) {
             r.cancel = Some(cancel.clone());
             if r.stop.load(Ordering::SeqCst) {
-                cancel.store(true, Ordering::SeqCst);
+                cancel.ask();
                 crate::txn::locks::interrupt(cancel);
             }
         }

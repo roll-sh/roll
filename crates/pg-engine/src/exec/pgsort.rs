@@ -11,11 +11,41 @@ use std::cmp::Ordering;
 pub struct Cmp<'a, T> {
     f: &'a mut dyn FnMut(&T, &T) -> crate::error::Result<Ordering>,
     pub err: Option<crate::error::Error>,
+    look: Option<&'a (dyn Look + 'a)>,
+}
+
+/// Whether the statement a sort is part of goes on (CHECK_FOR_INTERRUPTS in each round of
+/// qsort_tuple).
+pub trait Look {
+    fn look(&self) -> crate::error::Result<()>;
+}
+
+impl Look for super::ExecCtx<'_> {
+    fn look(&self) -> crate::error::Result<()> {
+        self.check_now()
+    }
 }
 
 impl<'a, T> Cmp<'a, T> {
     pub fn new(f: &'a mut dyn FnMut(&T, &T) -> crate::error::Result<Ordering>) -> Self {
-        Cmp { f, err: None }
+        Cmp { f, err: None, look: None }
+    }
+
+    /// The sort ends early, with the error in `err`, when `ctx`'s statement is to end.
+    pub fn stops(mut self, ctx: &'a (dyn Look + 'a)) -> Self {
+        self.look = Some(ctx);
+        self
+    }
+
+    /// Whether a round over `n` items is worth its work (a short one asks nothing).
+    fn go_on(&mut self, n: usize) -> bool {
+        if n >= 1000
+            && self.err.is_none()
+            && let Some(l) = self.look
+        {
+            self.err = l.look().err();
+        }
+        self.err.is_none()
     }
 
     fn cmp(&mut self, a: &T, b: &T) -> i32 {
@@ -69,6 +99,9 @@ fn qsort_range<T>(v: &mut [T], mut a: usize, mut n: usize, cmp: &mut Cmp<T>) {
                     pl -= 1;
                 }
             }
+            return;
+        }
+        if !cmp.go_on(n) {
             return;
         }
         let mut presorted = true;

@@ -2096,8 +2096,6 @@ fn message_loop(
         if let Some(r) = &c.reads {
             r.fetch_add(1, Ordering::Release);
         }
-        // (Whether this read waits for the client: nothing of the message is buffered.)
-        let waits = c.rd.buffer().is_empty();
         // (An idle session keeps a small body allocation at most.)
         if raw.capacity() > 8192 {
             raw = Vec::new();
@@ -2131,7 +2129,7 @@ fn message_loop(
         };
         // (The message's work runs in a frame of its own, gone while the session waits for
         // the next message: `dispatch`.)
-        if let Next::End = dispatch(c, s, pid, terminated, &act, t, waits, &raw, &mut skipping, &mut last_stmt)? {
+        if let Next::End = dispatch(c, s, pid, terminated, &act, t, &raw, &mut skipping, &mut last_stmt)? {
             return Ok(());
         }
     }
@@ -2157,20 +2155,16 @@ fn dispatch(
     terminated: &AtomicBool,
     act: &Act,
     t: u8,
-    waits: bool,
     raw: &[u8],
     skipping: &mut bool,
     last_stmt: &mut Option<String>,
 ) -> std::io::Result<Next> {
     s.notifications_busy();
-    // A cancel that came while the session waited for this message cancels nothing
-    // (ProcessInterrupts ignores QueryCancelPending while DoingCommandRead, which it
-    // only sees if the read waits); one that came while it worked on the messages before
-    // this one, already buffered, cancels the statement it runs next. (Cleared before
-    // the check: a termination sets `terminated` before the cancel flag.)
-    if waits {
-        s.cancel.store(false, Ordering::Relaxed);
-    }
+    // A cancel that comes when no message is worked on cancels nothing, one that came too late for the message
+    // before this one either, also if this one was sent by then (PostgresMain's CHECK_FOR_INTERRUPTS after each
+    // read, under DoingCommandRead: 18.6 runs the next statement of a pipeline). (Before the check: a termination
+    // sets `terminated` before it asks.)
+    s.cancel.forget();
     if terminated.load(Ordering::Relaxed) {
         return Ok(Next::End);
     }
@@ -3077,12 +3071,9 @@ fn outcome(c: &mut Conn, s: &mut Session, o: Outcome, formats: &[i16], last: boo
                 c.maybe_flush()?;
                 // A cancel while the rows go out stops them, as the executor's
                 // CHECK_FOR_INTERRUPTS would.
-                if s.cancel.load(Ordering::Relaxed) {
+                if let Err(e) = s.cancel.check(None) {
                     s.on_error();
-                    return Err(Error::new(
-                        code::QUERY_CANCELED,
-                        "canceling statement due to user request",
-                    ));
+                    return Err(e);
                 }
             }
             if let Some(e) = out.error {

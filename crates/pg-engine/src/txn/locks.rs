@@ -17,11 +17,12 @@
 //!   `xact_key`) until it ends; waiting for a transaction is a ShareLock request on it.
 
 use super::bulklocks::{BulkLocks, Placed, row_tag, untag};
+use crate::cancel::Cancel;
 use crate::error::{Error, Result, code};
 use parking_lot::{Condvar, Mutex};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// A heavyweight lock mode (lockdefs.h), in Postgres's order.
@@ -139,7 +140,7 @@ pub enum WaitPolicy {
 /// How a wait may end other than by the lock being granted.
 pub struct Waits<'a> {
     pub policy: WaitPolicy,
-    pub cancel: &'a AtomicBool,
+    pub cancel: &'a Cancel,
     pub lock_timeout: Option<Duration>,
     /// When the statement times out (statement_timeout).
     pub deadline: Option<Instant>,
@@ -154,7 +155,7 @@ pub fn transaction_timeout() -> Error {
 }
 
 impl<'a> Waits<'a> {
-    pub fn new(policy: WaitPolicy, cancel: &'a AtomicBool) -> Self {
+    pub fn new(policy: WaitPolicy, cancel: &'a Cancel) -> Self {
         Waits {
             policy,
             cancel,
@@ -167,12 +168,12 @@ impl<'a> Waits<'a> {
 
     /// Why a wait that began at `start` ends now without what it waits for: canceled, or out of time.
     pub fn refused(&self, start: Instant, now: Instant) -> Option<Error> {
-        if self.cancel.load(Ordering::Relaxed) {
-            Some(Error::new(code::QUERY_CANCELED, "canceling statement due to user request"))
+        if self.cancel.due() {
+            Some(self.cancel.error(self.deadline))
         } else if self.lock_timeout.is_some_and(|t| now >= start + t) {
             Some(Error::new(code::LOCK_NOT_AVAILABLE, "canceling statement due to lock timeout"))
         } else if self.deadline.is_some_and(|d| now >= d) {
-            Some(Error::new(code::QUERY_CANCELED, "canceling statement due to statement timeout"))
+            Some(self.cancel.error(self.deadline))
         } else {
             self.txn_deadline.is_some_and(|d| now >= d).then(transaction_timeout)
         }
@@ -693,7 +694,7 @@ struct State {
     /// they had in the lists, or read the table after its end.
     excl_watched: HashMap<u32, Vec<u64>>,
     /// Autovacuum workers' backends, with what cancels each one's work.
-    autovacuum: HashMap<u64, std::sync::Arc<AtomicBool>>,
+    autovacuum: HashMap<u64, std::sync::Arc<Cancel>>,
     /// Relation keys with a strong lock held or awaited, counted in `strong` (the fast path's
     /// partitions: `FastPath::strong`).
     strong_keys: std::collections::HashSet<Vec<u8>>,
@@ -772,10 +773,10 @@ impl State {
 static SLEEPING: std::sync::LazyLock<Mutex<HashMap<usize, Arc<Condvar>>>> =
     std::sync::LazyLock::new(Default::default);
 
-/// A cancel or terminate request set `flag`: wake its backend if it waits for a lock or
+/// A cancel or terminate request came (`Cancel::ask`): wake its backend if it waits for a lock or
 /// sleeps (`latch_sleep`).
-pub fn interrupt(flag: &AtomicBool) {
-    let key = flag as *const AtomicBool as usize;
+pub fn interrupt(flag: &Cancel) {
+    let key = flag as *const Cancel as usize;
     if let Some(cv) = SLEEPING.lock().get(&key) {
         cv.notify_one();
     }
@@ -793,12 +794,12 @@ pub fn interrupt(flag: &AtomicBool) {
 type Latch = Arc<(Mutex<()>, Condvar)>;
 static LATCHES: std::sync::LazyLock<Mutex<HashMap<usize, Vec<Latch>>>> = std::sync::LazyLock::new(Default::default);
 
-/// Sleep up to `d`, ending at once when a cancel or terminate request sets `flag`: pg_sleep's
+/// Sleep up to `d`, ending at once when a cancel or terminate request comes: pg_sleep's
 /// WaitLatch on MyLatch, which the request's signal sets. (A poll would let a request that
 /// comes in its last interval go unnoticed: the statement ends, and the next message read
 /// discards the request, as ProcessInterrupts does while DoingCommandRead.)
-pub fn latch_sleep(flag: &AtomicBool, d: Duration) {
-    let key = flag as *const AtomicBool as usize;
+pub fn latch_sleep(flag: &Cancel, d: Duration) {
+    let key = flag as *const Cancel as usize;
     let latch: Latch = Arc::new((Mutex::new(()), Condvar::new()));
     LATCHES.lock().entry(key).or_default().push(latch.clone());
     struct Registered(usize, Latch);
@@ -815,7 +816,7 @@ pub fn latch_sleep(flag: &AtomicBool, d: Duration) {
     }
     let _registered = Registered(key, latch.clone());
     let mut g = latch.0.lock();
-    if !flag.load(Ordering::Relaxed) {
+    if !flag.due() {
         latch.1.wait_for(&mut g, d);
     }
 }
@@ -1239,7 +1240,7 @@ impl LockManager {
                     && h.mode.conflicts_with(mode)
                     && let Some(c) = s.autovacuum.get(&h.proc)
                 {
-                    c.store(true, Ordering::Relaxed);
+                    c.ask();
                     interrupt(c);
                 }
             }
@@ -1270,7 +1271,7 @@ impl LockManager {
                 SLEEPING.lock().remove(&self.0);
             }
         }
-        let flag = w.cancel as *const AtomicBool as usize;
+        let flag = w.cancel as *const Cancel as usize;
         SLEEPING.lock().insert(flag, cv.clone());
         let _sleeping = Sleeping(flag);
         // What the statement said so far reaches the client before it waits.
@@ -1291,10 +1292,10 @@ impl LockManager {
                 s.waiters.remove(&proc);
                 // A cancel that came while it slept was Postgres's interrupt of the wait, before
                 // the grant: the lock goes back.
-                if w.cancel.load(Ordering::Relaxed) {
+                if w.cancel.due() {
                     drop(s);
                     self.release(key, owner, mode);
-                    return Err(Error::new(code::QUERY_CANCELED, "canceling statement due to user request"));
+                    return Err(w.cancel.error(w.deadline));
                 }
                 return Ok(true);
             }
@@ -1406,7 +1407,7 @@ impl LockManager {
 
     /// Release one count of `owner`'s hold of `mode`.
     /// Backend `proc` is an autovacuum worker whose work `cancel` cancels (None: no more).
-    pub fn set_autovacuum(&self, proc: u64, cancel: Option<std::sync::Arc<AtomicBool>>) {
+    pub fn set_autovacuum(&self, proc: u64, cancel: Option<std::sync::Arc<Cancel>>) {
         let mut s = self.state.lock();
         match cancel {
             Some(c) => s.autovacuum.insert(proc, c),
@@ -2667,7 +2668,7 @@ mod entry_tests {
     fn enter(l: &LockManager, owner: u64, seen: Option<u64>) -> Option<usize> {
         let row = owner.to_be_bytes();
         let key = excl_entry_key(1, &row);
-        let none = AtomicBool::new(false);
+        let none = Cancel::default();
         l.acquire(&key, owner, owner, LockMode::Exclusive, &Waits::new(WaitPolicy::NoWait, &none), &String::new).unwrap();
         let kh = KeyHolder { holder: owner, xid: owner, token: None, row: None, stored: None, row_key: None };
         match seen {
