@@ -14,7 +14,7 @@ use crate::catalog::{Index, IndexKind, IndexPart, Table, keys};
 use bytes::Bytes;
 use kv_store::Span;
 use mysql_types::codec::{self, KeyPart};
-use mysql_types::{Error, Result, Type, Value};
+use mysql_types::{Error, Result, Type, Value, Work};
 use std::sync::Arc;
 
 /// A table with what reading and writing it needs worked out once.
@@ -89,13 +89,13 @@ impl Rows {
 
     /// Fill `columns` (places in a statement's row, rising) of `row`.
     pub fn decode(&self, stored: &Bytes, columns: &[usize], row: &mut [Value]) -> Result<()> {
-        self.fill(stored, &self.wanted(columns), row)
+        self.fill(stored, &self.wanted(columns), row, &mut Work::default())
     }
 
     /// [`Rows::decode`] for one row of many.
-    pub fn fill(&self, stored: &Bytes, wanted: &Wanted, row: &mut [Value]) -> Result<()> {
+    pub fn fill(&self, stored: &Bytes, wanted: &Wanted, row: &mut [Value], work: &mut Work) -> Result<()> {
         let mut values = Vec::with_capacity(wanted.ids.len());
-        codec::decode(stored, &self.stored, &wanted.ids, &mut values)?;
+        codec::decode_with(stored, &self.stored, &wanted.ids, &mut values, work)?;
         for (c, v) in wanted.places.iter().zip(values) {
             row[*c] = match v {
                 Some(v) => v,
@@ -164,7 +164,7 @@ impl Rows {
     }
 
     /// Fill `columns` of `row` from an entry that [`covers`] them.
-    pub fn decode_entry(&self, index: usize, key: &[u8], value: &Bytes, columns: &[usize], row: &mut [Value]) -> Result<()> {
+    pub fn decode_entry(&self, index: usize, key: &[u8], value: &Bytes, columns: &[usize], row: &mut [Value], work: &mut Work) -> Result<()> {
         let e = &self.indexes[index];
         let (suffix, kept) = split(key, value)?;
         let mut missing: Vec<usize> = columns.to_vec();
@@ -183,7 +183,7 @@ impl Rows {
         if !e.kept.is_empty() {
             let mut values = Vec::with_capacity(e.kept.len());
             let all: Vec<usize> = (0..e.kept.len()).collect();
-            codec::decode(&value.slice_ref(kept), &e.kept_types, &all, &mut values)?;
+            codec::decode_with(&value.slice_ref(kept), &e.kept_types, &all, &mut values, work)?;
             for (p, v) in e.kept.iter().zip(values) {
                 more = take(e.parts[*p].0, v, row);
             }
@@ -291,7 +291,7 @@ mod tests {
             let columns: &[usize] = if index == 1 { &[0, 1] } else { &[0, 1, 2] };
             assert!(covers(&t.table, index, columns));
             let mut back = vec![Value::Null; 3];
-            t.decode_entry(index, &k, &Bytes::from(v), columns, &mut back).unwrap();
+            t.decode_entry(index, &k, &Bytes::from(v), columns, &mut back, &mut Work::default()).unwrap();
             assert_eq!(back, row);
         }
         assert!(!covers(&t.table, 1, &[2]));

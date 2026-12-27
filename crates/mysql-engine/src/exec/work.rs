@@ -4,9 +4,10 @@
 //! steps, so that a row costs no lock, and gives it back when it is over. An operator that can goes to
 //! disk before a limit is met; one that can't fails its statement.
 
+use crate::api::Killer;
 use crate::kept::{Room, no_memory};
 use budget::{Hold, Share, Who};
-use mysql_types::{Error, Result, Row, Value};
+use mysql_types::{Error, Host, Result, Row, Value};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -76,6 +77,30 @@ pub struct Budget {
 impl Budget {
     pub fn new(work: Arc<Work>, room: Option<Arc<dyn Room>>) -> Arc<Budget> {
         Arc::new(Budget { work, room, memory: AtomicUsize::new(0), disk: AtomicU64::new(0), taken: Mutex::default(), has: AtomicUsize::new(0), has_disk: AtomicU64::new(0), short: AtomicBool::new(false) })
+    }
+
+    /// So much more, or nothing and an error.
+    pub(crate) fn take(&self, bytes: usize) -> Result<()> {
+        let mine = self.memory.fetch_add(bytes, Relaxed) + bytes;
+        let most = self.work.options.statement_most;
+        let full = if mine > most {
+            Err(Error::new(1041, format!("Out of memory; the statement needs more than the {} MB one may have", most >> 20)))
+        } else if mine > self.has.load(Relaxed) {
+            self.grow(mine)
+        } else {
+            Ok(())
+        };
+        if full.is_err() {
+            self.memory.fetch_sub(bytes, Relaxed);
+        }
+        full
+    }
+
+    pub(crate) fn give(&self, bytes: usize) {
+        let left = self.memory.fetch_sub(bytes, Relaxed) - bytes;
+        if self.has.load(Relaxed) > left + 16 * STEP {
+            self.shrink();
+        }
     }
 
     /// Have room for `bytes` in all.
@@ -149,13 +174,9 @@ impl Charge {
     }
 
     pub fn add(&mut self, bytes: usize) -> Result<()> {
-        let o = &self.budget.work.options;
+        self.budget.take(bytes)?;
         self.bytes += bytes;
-        let mine = self.budget.memory.fetch_add(bytes, Relaxed) + bytes;
-        if mine > o.statement_most {
-            return Err(Error::new(1041, format!("Out of memory; the statement needs more than the {} MB one may have", o.statement_most >> 20)));
-        }
-        if mine > self.budget.has.load(Relaxed) { self.budget.grow(mine) } else { Ok(()) }
+        Ok(())
     }
 
     pub fn row(&mut self, row: &[Value]) -> Result<()> {
@@ -171,10 +192,7 @@ impl Charge {
     pub fn give(&mut self, bytes: usize) {
         let bytes = bytes.min(self.bytes);
         self.bytes -= bytes;
-        let left = self.budget.memory.fetch_sub(bytes, Relaxed) - bytes;
-        if self.budget.has.load(Relaxed) > left + 16 * STEP {
-            self.budget.shrink();
-        }
+        self.budget.give(bytes);
     }
 
     pub fn clear(&mut self) {
@@ -185,6 +203,27 @@ impl Charge {
 impl Drop for Charge {
     fn drop(&mut self) {
         self.clear();
+    }
+}
+
+/// What evaluation takes of its statement: crate `mysql_types`, "work". It lives as long as the last value
+/// that was made in it.
+pub(crate) struct Evaluation {
+    pub budget: Arc<Budget>,
+    pub killer: Killer,
+}
+
+impl Host for Evaluation {
+    fn take(&self, bytes: usize) -> Result<()> {
+        self.budget.take(bytes)
+    }
+
+    fn give(&self, bytes: usize) {
+        self.budget.give(bytes);
+    }
+
+    fn tick(&self) -> Result<()> {
+        self.killer.check()
     }
 }
 

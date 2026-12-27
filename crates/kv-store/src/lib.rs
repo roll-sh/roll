@@ -28,6 +28,7 @@ mod db;
 mod locks;
 mod mem;
 mod merge;
+mod room;
 mod table;
 mod tree;
 mod tx;

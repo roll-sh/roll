@@ -81,7 +81,7 @@ fn take(b: &mut &[u8]) -> Option<Value> {
         return Some(match tag {
             4 => Value::Decimal(Decimal::parse(x)?.0),
             8 => Value::bytes(x.to_vec()),
-            _ => Value::Json(Arc::new(Json::decode(x)?)),
+            _ => Value::Json(Arc::new(Json::decode(x)?.into())),
         });
     }
     let x: [u8; 8] = cut(b, 8)?.try_into().ok()?;
@@ -349,7 +349,7 @@ mod tests {
                 Value::Null, Value::Int(-n), Value::UInt(u64::MAX), Value::Real(-0.5), Value::Decimal(Decimal::parse(b"-12.340").unwrap().0),
                 Value::DateTime(DateTime::date(2024, 2, 29)), Value::Timestamp(n), Value::Time(Time(-1)), Value::str("text"),
                 // Now and then one larger than what is read at once.
-                Value::bytes(vec![7; if n % 50 == 3 { 200_000 } else { 0 }]), Value::Json(Arc::new(Json::Array(vec![Json::Int(n), Json::Null]))),
+                Value::bytes(vec![7; if n % 50 == 3 { 200_000 } else { 0 }]), Value::Json(Arc::new(Json::Array(vec![Json::Int(n), Json::Null]).into())),
             ]
         };
         {

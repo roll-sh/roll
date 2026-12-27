@@ -279,6 +279,7 @@ impl Session {
             self.take_roles(roles);
             return Ok(());
         }
+        self.may_change_accounts()?;
         // What roll made runs as its own user, whatever a customer gives and takes.
         if let Some(who) = accounts_in(s).into_iter().map(|a| named(a, &me)).find(|w| w.user == ROLL) {
             return Err(Error::new(1396, format!("Operation failed for {}: this user is roll's own", who.quoted())));
@@ -370,9 +371,9 @@ impl Session {
             S::Revoke(r) => self.revoke(&mut d, r, &me)?,
             _ => unreachable!("a statement about accounts"),
         }
-        // Whose connections must go with them.
+        // Whose connections must go with them: a password that is changed may have been in other hands.
         let end: Vec<Who> = d.old.accounts.iter().filter(|(who, a)| {
-            d.new.accounts.get(*who).is_none_or(|n| n.id != a.id || n.locked && !a.locked)
+            d.new.accounts.get(*who).is_none_or(|n| n.id != a.id || n.locked && !a.locked || n.password_ms != a.password_ms)
         }).map(|(who, _)| who.clone()).collect();
         d.commit().await?;
         engine.processes.end(&end, self.login().connection_id);
@@ -737,6 +738,7 @@ impl Session {
 
     /// `SET GLOBAL partial_revokes = …` and the others that are about accounts; `None` is DEFAULT.
     pub(crate) async fn set_account_setting(&mut self, name: &str, value: Option<&str>) -> Result<()> {
+        self.may_change_accounts()?;
         let engine = self.engine.clone();
         let mut d = engine.accounts.change().await?;
         let on = || match value.map(str::to_ascii_uppercase).as_deref() {

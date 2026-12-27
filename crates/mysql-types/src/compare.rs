@@ -6,7 +6,7 @@ use crate::decimal::Decimal;
 use crate::env::Env;
 use crate::error::{Error, Result};
 use crate::func::Arg;
-use crate::json::Json;
+use crate::json::Doc;
 use crate::types::{Kind, NOT_FIXED, Type};
 use crate::value::{Value, timestamp_local};
 use std::cmp::Ordering;
@@ -275,7 +275,7 @@ fn year_side(v: &Value, t: &Type, env: &mut Env) -> Result<i128> {
     if t.is_temporal() { Ok(cast::to_datetime(v, t, env)?.map_or(0, |d| d.year as i128)) } else { cast::to_i128(v, t, env) }
 }
 
-fn json_side(v: &Value, t: &Type, env: &mut Env) -> Result<std::sync::Arc<Json>> {
+fn json_side(v: &Value, t: &Type, env: &mut Env) -> Result<std::sync::Arc<Doc>> {
     match v {
         Value::Json(j) => Ok(j.clone()),
         _ => cast::to_json_scalar(v, t, env),

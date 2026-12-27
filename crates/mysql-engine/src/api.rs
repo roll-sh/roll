@@ -69,6 +69,9 @@ pub struct ClientOptions {
 pub enum Access {
     /// All that a customer may do, and nothing the database's accounts say: roll's own requests.
     Full,
+    /// As `Full`, but nothing about accounts: a request of roll's for somebody who may write and may not
+    /// decide who else gets in. Holds whatever the text runs, and whoever's rights a program has.
+    Data,
     /// Reads every schema and writes none, whatever the accounts say.
     #[default]
     ReadOnly,
@@ -221,7 +224,7 @@ pub struct Killer(Arc<KillState>);
 #[derive(Default)]
 struct KillState {
     /// The statement running now. Evaluation reads it between its bounded steps.
-    query: Arc<AtomicBool>,
+    query: AtomicBool,
     /// It was its time that ended it: `max_execution_time`.
     late: AtomicBool,
     connection: AtomicU8,
@@ -274,10 +277,6 @@ impl Killer {
             killer.0.late.store(true, Ordering::Release);
             killer.kill_query();
         }))
-    }
-
-    pub(crate) fn flag(&self) -> Arc<AtomicBool> {
-        self.0.query.clone()
     }
 
     pub(crate) fn check(&self) -> Result<()> {

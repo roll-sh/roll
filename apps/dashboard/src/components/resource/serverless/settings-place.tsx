@@ -208,7 +208,7 @@ function Logins({ kept }: { kept: Kept }) {
                   <b>{login.name}</b>
                   <span className="ls-less">{login.about}</span>
                   <span className="ls-gap" />
-                  <span>{ACCESS.find(([a]) => a === login.access)![1]}</span>
+                  <span>{ACCESS.find(([a]) => a === login.access)?.[1] ?? "As granted in SQL"}</span>
                   {renew && can.manage && (
                     <button
                       type="button"

@@ -524,6 +524,7 @@ ddl/programs_more 7d76811d columns
 ddl/programs_more a2649f1b columns
 ddl/programs_more c06965b8 columns
 ddl/programs_more c753e274 columns
+ddl/programs_more d2ae18d4 answer
 ddl/programs_more f1933bfc answer
 ddl/programs_more f2648db0 columns
 ddl/programs_more f2933d8f answer

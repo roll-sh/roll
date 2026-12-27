@@ -180,12 +180,16 @@ impl<'c> Results<'c> {
 
     /// The connection was killed: nothing more is sent.
     pub(crate) fn give_up(self) {
+        self.out.beside = 0;
         self.out.packets.out.clear();
         self.out.gone = true;
     }
 
     /// The statement is over: write its error, if it has one. Returns the cursor it left open.
     pub(crate) async fn finish(mut self, r: Result<(), SqlError>) -> Option<Stash> {
+        // The rows are gone, whatever became of them.
+        self.out.beside = 0;
+        let _ = self.out.count();
         while self.file {
             // The client sends all of its file, whatever became of the statement.
             if self.file_chunk().await.is_err() {

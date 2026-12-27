@@ -152,7 +152,8 @@ async fn node(log: LogConfig) -> (Arc<Node<Mysql>>, Arc<kv_store::Store>, Socket
     let bucket = pg_storage::Objects::over(Arc::new(object_store::memory::InMemory::new()), "memory");
     let store = kv_store::Store::new(Log::start("bench", bucket, log).await.unwrap(), Default::default()).unwrap();
     store.create("mysql/my-1", Duration::from_secs(3600)).await.unwrap();
-    let node = Node::new(Config { sleep_after: Duration::from_secs(60), ..Config::default() }, Arc::new(Users::default()), Mysql { store: store.clone(), work: mysql_engine::Work::new(mysql_engine::WorkOptions::new(std::env::temp_dir())).unwrap() });
+    let users = Arc::new(Users::default());
+    let node = Node::new(Config { sleep_after: Duration::from_secs(60), ..Config::default() }, users.clone(), mysql(store.clone(), &users));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(node.clone().serve_listener(listener, None));

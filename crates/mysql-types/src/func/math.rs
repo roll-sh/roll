@@ -252,7 +252,7 @@ fn bit_count(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 }
 
 fn crc32(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
-    Ok(Value::UInt(crc32fast::hash(&cast::to_text(&a[0], c.arg(0), env)) as u64))
+    Ok(Value::UInt(crc32fast::hash(&cast::text_of(&a[0], c.arg(0), env)?) as u64))
 }
 
 fn scaled(c: &Call, x: f64, units: &[(f64, &str)], whole: &str) -> Value {

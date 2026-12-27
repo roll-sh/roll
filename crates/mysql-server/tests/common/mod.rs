@@ -3,7 +3,8 @@
 #![allow(dead_code)]
 
 use futures::future::BoxFuture;
-use mysql_proto::auth::Secret;
+use mysql_engine::Verifier;
+use mysql_proto::auth;
 use mysql_proto::response::{Change, Column, Ok as Done};
 use mysql_proto::{Cursor, Value, Writer, cap, status, ty, value};
 use mysql_server::*;
@@ -82,7 +83,7 @@ impl FakeDb {
             counts: self.counts.clone(),
             connections: self.connections.clone(),
             user: start.user.into(),
-            read_only: start.read_only,
+            read_only: start.user == "reader",
             schema: String::new(),
             variable: String::new(),
             transaction: false,
@@ -369,9 +370,10 @@ impl Session for FakeSession {
     }
 }
 
-/// `app` and `reader` of any database whose id starts with `my-`.
-#[derive(Default)]
+/// `app` and `reader` of any database whose id starts with `my-` (there is no `my-other`), and whoever SQL
+/// makes there.
 pub struct Users {
+    pub local: Arc<LocalUsers>,
     pub lookups: AtomicUsize,
     pub gone: Mutex<Vec<String>>,
     /// Everybody's password; [`PASSWORD`] if there is none.
@@ -381,15 +383,34 @@ pub struct Users {
     pub owner: Mutex<Option<String>>,
 }
 
-impl Catalog for Users {
-    fn lookup<'a>(&'a self, db: &'a str, user: &'a str) -> BoxFuture<'a, anyhow::Result<Option<Account>>> {
-        self.lookups.fetch_add(1, Ordering::SeqCst);
-        let known = db.starts_with("my-") && ["app", "reader"].contains(&user) && !self.gone.lock().iter().any(|g| g == user);
-        let secret = Secret::digests(self.password.lock().as_deref().unwrap_or(PASSWORD));
-        let max_connections = self.max_connections.lock().unwrap_or(20_000);
-        let who = self.owner.lock().as_ref().map(|o| budget::Who::new(o, db));
-        Box::pin(async move { Ok(known.then_some(Account { secret, read_only: user == "reader", who, max_connections })) })
+impl Default for Users {
+    fn default() -> Users {
+        let local = LocalUsers::new([("app", PASSWORD, false), ("reader", PASSWORD, true)]);
+        Users { local, lookups: AtomicUsize::new(0), gone: Mutex::default(), password: Mutex::default(), max_connections: Mutex::default(), owner: Mutex::default() }
     }
+}
+
+impl Catalog for Users {
+    fn lookup<'a>(&'a self, db: &'a str, user: &'a str) -> BoxFuture<'a, anyhow::Result<Known>> {
+        self.lookups.fetch_add(1, Ordering::SeqCst);
+        let mut known = self.local.known(db, user);
+        if !db.starts_with("my-") || db == "my-other" || self.gone.lock().iter().any(|g| g == user) {
+            known.logins.clear();
+        }
+        if let Some(p) = self.password.lock().as_deref() {
+            known.logins.iter_mut().for_each(|l| l.verifier = Verifier::Is(auth::verifier(p)));
+        }
+        known.max_connections = self.max_connections.lock().unwrap_or(20_000);
+        known.who = self.owner.lock().as_ref().map(|o| budget::Who::new(o, db));
+        Box::pin(async move { Ok(known) })
+    }
+}
+
+/// The real engine, for a node whose users are `users`.
+pub fn mysql(store: Arc<kv_store::Store>, users: &Users) -> Mysql {
+    let local = users.local.clone();
+    let work = mysql_engine::Work::new(mysql_engine::WorkOptions::new(std::env::temp_dir())).unwrap();
+    Mysql { store, work, directory: Box::new(move |db| local.directory(db)) }
 }
 
 pub struct Server {
@@ -481,16 +502,25 @@ impl Client {
     pub async fn connect(addr: SocketAddr, user: &str) -> Client {
         Client::with(TcpStream::connect(addr).await.unwrap(), CAPS, user, None).await.unwrap()
     }
+
+    /// With a password of one's own; the error's packet if that fails.
+    pub async fn log_in(addr: SocketAddr, user: &str, password: &str) -> Result<Client, Vec<u8>> {
+        Client::with_password(TcpStream::connect(addr).await.unwrap(), CAPS, user, None, password).await
+    }
 }
 
 impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Client<S> {
     /// Log in with the right password; the error's packet if that fails.
     pub async fn with(io: S, caps: u32, user: &str, schema: Option<&str>) -> Result<Client<S>, Vec<u8>> {
+        Client::with_password(io, caps, user, schema, PASSWORD).await
+    }
+
+    async fn with_password(io: S, caps: u32, user: &str, schema: Option<&str>, password: &str) -> Result<Client<S>, Vec<u8>> {
         let mut c = Client { io, seq: 0, id: 0, caps };
         let g = c.recv().await.unwrap();
         let (id, nonce) = greeting(&g);
         c.id = id;
-        c.send(&login(caps, user, &scramble(PASSWORD, &nonce), schema, "caching_sha2_password")).await;
+        c.send(&login(caps, user, &scramble(password, &nonce), schema, "caching_sha2_password")).await;
         let r = c.recv().await.unwrap();
         if r != [1, 3] {
             return Err(r);

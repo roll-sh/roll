@@ -37,7 +37,9 @@ crates:
 What `mysql-control` decides:
 
 - **Users live in roll's catalog, not in the database**, so that a wrong password is refused without
-  waking it. `CREATE USER` and `GRANT` in SQL are errors that say so.
+  waking it. Those made with `CREATE USER` are in the
+  same table, with what checks their password and nothing else; what they may do is in the database
+  ([mysql-users.md](../databases/mysql-users.md)).
 - **Passwords are roll's own**, 170 random bits. Only `SHA256(SHA256(password))` is kept, what
   `caching_sha2_password` checks a login with, so a lost one is replaced, never read.
 - A branch starts with a user and password of its own and none of its parent's; a restore keeps
@@ -230,7 +232,9 @@ one budget holds everything that clients make the node keep in memory:
 | What it sorts, groups, joins and keeps | in steps of 256 KB; with 32 MB, or when a quarter of the database's part is left, it goes to disk |
 | Rows on their way to a client that reads slowly, cursors' buffers | until they are sent |
 | Variables, prepared statements, names of locks, savepoints | before they are kept |
-| A transaction's changes in memory (8 MB at most, then disk), temporary tables' definitions, warnings | after each statement |
+| A transaction's changes in memory | with each row, in steps of 64 KB, until they are committed and stored; with 8 MB they go to disk; with 256 KB when a quarter of the database's part is left, and with 64 KB when nothing is |
+| Row locks | before each is given, for the whole database, 64 MB at most (1206) |
+| Temporary tables' definitions, warnings | after each statement |
 
 | Budget | Node | Owner | Database | Where |
 | --- | ---: | ---: | ---: | --- |
@@ -240,8 +244,9 @@ one budget holds everything that clients make the node keep in memory:
 | Disk for cursors | 8 GiB | 1 GiB | 1 GiB | `cursors` |
 | Disk for statements | 64 GiB | 24 GiB | 24 GiB | `mysql_engine::WorkOptions::disk` |
 
-rolld sizes them by the node (`Room` in `rolld/src/databases.rs`): with 4 GB the memory is 237 MB for the node and 96 MB for
-an owner or a database.
+rolld sizes them by the node (`Room` in `rolld/src/databases.rs`): with 8 GB, the least it starts on, the memory is 500 MB
+for the node, 125 MB for an account and 96 MB for one of its databases. A plan's part (`free` a quarter, `pro` half)
+counts for both, down to 32 MB, which any database has.
 
 - Over a bound the statement gets error 1041 (1114 for disk) and the connection goes on. A command that finds no room
   while it is still coming in ends its connection after the same error.
@@ -315,6 +320,38 @@ Laravel, Metabase, WordPress, phpMyAdmin, Connector/J and others, on small table
 0.04 to 0.11 ms in the median of each application, and 1.4 ms at most: 5,900 characters of Connector/J's about
 `information_schema.COLUMNS`. (It was 9.3 ms before the rows of tables nobody asked about were left out.) What would
 reopen it: real statements whose planning alone takes over about 5 ms.
+
+### What a function may take
+
+A few words of SQL make a call that needs gigabytes or minutes. Two things hold for every built-in
+function (`mysql-types`, `work.rs`):
+
+**Memory is asked for first.** Whatever builds a value of 1 KB or more takes that much from its statement
+before it does. A result and a document hold their part until the last copy is dropped, and give it back
+then. When there is no more the statement ends with 1041. The bounds are the statement's (256 MB for what
+its functions hold, and as much for what its operators do), and with all others those of its database,
+its owner and the node. A result over `max_allowed_packet` is NULL with 1301, as MySQL has it. A document
+is counted as it is in memory, which is up to thirty times its text.
+
+Not counted: what is less than 1 KB, a text read as a number or a date, the error message that quotes a
+value, and a document's text on its way to the client, one value at a time.
+
+**Time is counted in steps**, and every so many of them (a few milliseconds) the statement is asked
+whether it goes on: `KILL`, and a time limit, end a call in the middle.
+
+| | Grows with | |
+| --- | --- | --- |
+| `LOCATE`, `INSTR`, `POSITION` | text + needle | in every collation |
+| `LIKE`, `JSON_SEARCH` | text × the longest part between two `%` that has a `_` in it; without `_`, text + pattern | |
+| `REPLACE`, `SUBSTRING_INDEX`, `FIND_IN_SET`, `TRIM` | text + pattern | |
+| `JSON_CONTAINS`, `JSON_OVERLAPS` | (a + b) × log b for numbers and strings; a × b for objects and arrays in arrays, in steps | |
+| `JSON_SET` and its like | the paths, and what moves behind an element that comes or goes | |
+| `JSON_EXTRACT` | what it finds, once for each path | |
+| `REGEXP` and its functions | text × places in the pattern; not in steps up to 2^30 of these (a few seconds), after that by the matcher that counts | a pattern takes 8 MB at most |
+| those that look around or refer back | 10 million tries and 32 for each byte of the text, then 3699 | |
+| `JSON_SCHEMA_VALID` | a million schemas applied to values, 200 in one another | |
+| `AES_ENCRYPT`, `AES_DECRYPT`, `COMPRESS`, `UNCOMPRESS` | the text, in steps; `cfb1` enciphers eight blocks for each byte | |
+| `AES_*` with `pbkdf2_hmac` | 65,535 rounds at most | |
 
 ## Tests
 

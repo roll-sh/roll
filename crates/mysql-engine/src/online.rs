@@ -388,7 +388,7 @@ impl<'a> Maker<'a> {
             }
             None => {
                 let mut row = vec![Value::Null; self.to.types.len()];
-                self.to.fill(stored, &self.wanted, &mut row)?;
+                self.to.fill(stored, &self.wanted, &mut row, &mut cx.env.work)?;
                 (row, key.to_vec())
             }
         };
@@ -407,7 +407,7 @@ impl<'a> Maker<'a> {
     async fn copied(&self, c: &Copy<'_>, cx: &mut Cx<'_>, stored: &Bytes) -> Result<Row> {
         let (from, to) = (&self.from, &self.to);
         let mut before = vec![Value::Null; from.types.len()];
-        from.fill(stored, &self.wanted, &mut before)?;
+        from.fill(stored, &self.wanted, &mut before, &mut cx.env.work)?;
         let mut row = Vec::with_capacity(to.types.len());
         for ((column, ty), source) in to.table.columns.iter().zip(to.types.iter()).zip(&c.sources) {
             row.push(match source {
