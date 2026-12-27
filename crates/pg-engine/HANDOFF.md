@@ -42337,6 +42337,14 @@ Golden a365_view_chains.
 - Open: a hash join whose inner side has no rows doesn't read the outer side's first row, which 18.6 has read before the build where that side starts sooner than the other is hashed: an error there is lost. Reading it cured 286 of 52,000 random joins and gave 80 others an error 18.6 doesn't raise, nearly all where our plan isn't 18.6's.
 Golden a365_with_fails.
 
+## How far a SQL function's statement runs (agent 365, cand/a365-55, 2026-12-27)
+
+- **A set-returning one in FROM runs to its end once its first row is asked for** (ExecMakeTableFunctionResult's tuplestore; `ContextNode::whole`, on disk past work_mem): under a LIMIT, an EXISTS or a cursor it stopped with them, so that what it writes, and an error in a later row, was missing.
+  One whose body is put in place of its call (STABLE, IMMUTABLE) is read as far as it is needed, now also where the call stands alone: the one row of no columns beside it is no join.
+- **In a select list it runs row by row** (fmgr_sql's lazyEval; `Set::Lazy`), begun when its first row is computed, after the calls before it: it ran to its end. One that writes itself (INSERT .. RETURNING) runs to its end there too.
+- Open: the last of several statements runs to its end in a select list (18.6: row by row), and for a function that gives no set (18.6: its first row).
+Golden a365_set_functions.
+
 ## What is computed once, and what a plan run again keeps (agent 365, cand/a365-46, 2026-12-27)
 
 **A volatile key compared with another value of itself; a function that writes called once for each outer row.** Two halves of one question, what 18.6 evaluates once:

@@ -1,0 +1,42 @@
+-- A SQL function's last statement: a set-returning one in FROM runs to its end once its first row is asked for, in a select list row by row, as far as it is read; one that gives no set stops at its first row.
+CREATE SCHEMA a365_sf; SET search_path = a365_sf; SET client_min_messages = notice; CREATE TABLE t(i int); CREATE SEQUENCE sq;
+CREATE FUNCTION w(k int) RETURNS int LANGUAGE plpgsql AS $$BEGIN INSERT INTO t VALUES (k); RETURN k; END$$;
+CREATE FUNCTION n() RETURNS text LANGUAGE sql AS $$WITH d AS (DELETE FROM a365_sf.t RETURNING 1) SELECT count(*) || ' written' FROM d$$;
+CREATE FUNCTION vs(n int) RETURNS SETOF int LANGUAGE sql AS $$SELECT w(g) FROM generate_series(1,n) g$$;
+CREATE FUNCTION ss(n int) RETURNS SETOF int LANGUAGE sql STABLE AS $$SELECT w(g) FROM generate_series(1,n) g$$;
+CREATE FUNCTION vt(n int) RETURNS TABLE(a int, b int) LANGUAGE sql AS $$SELECT w(g), g FROM generate_series(1,n) g$$;
+CREATE FUNCTION v1(n int) RETURNS int LANGUAGE sql AS $$SELECT w(g) FROM generate_series(1,n) g$$;
+CREATE FUNCTION s1(n int) RETURNS int LANGUAGE sql STABLE AS $$SELECT w(g) FROM generate_series(1,n) g$$;
+CREATE FUNCTION v2(n int) RETURNS SETOF int LANGUAGE sql AS $$SELECT w(0); SELECT w(g) FROM generate_series(1,n) g$$;
+CREATE FUNCTION v12(n int) RETURNS int LANGUAGE sql AS $$SELECT w(0); SELECT w(g) FROM generate_series(1,n) g$$;
+CREATE FUNCTION vi(n int) RETURNS SETOF int LANGUAGE sql AS $$INSERT INTO t SELECT generate_series(1,n) RETURNING i$$;
+CREATE FUNCTION vi1(n int) RETURNS int LANGUAGE sql AS $$INSERT INTO t SELECT generate_series(1,n) RETURNING i$$;
+CREATE FUNCTION vv(n int) RETURNS void LANGUAGE sql AS $$SELECT w(g) FROM generate_series(1,n) g$$;
+CREATE FUNCTION vd(n int) RETURNS SETOF int LANGUAGE sql SECURITY DEFINER AS $$SELECT w(g) FROM generate_series(1,n) g$$;
+CREATE FUNCTION vb(n int) RETURNS SETOF int LANGUAGE sql BEGIN ATOMIC SELECT w(g) FROM generate_series(1,n) g; END;
+CREATE FUNCTION ve(n int) RETURNS SETOF int LANGUAGE sql AS $$SELECT 10 / (g - 3) FROM generate_series(1,n) g$$;
+CREATE FUNCTION e1(n int) RETURNS int LANGUAGE sql AS $$SELECT 10 / (g - 3) FROM generate_series(1,n) g$$;
+CREATE FUNCTION ps(n int) RETURNS SETOF int LANGUAGE plpgsql AS $$BEGIN FOR i IN 1..n LOOP RETURN NEXT w(i); END LOOP; END$$;
+-- in FROM
+SELECT * FROM vs(5) LIMIT 1; SELECT n(); SELECT * FROM ss(5) LIMIT 1; SELECT n(); SELECT * FROM vt(5) LIMIT 1; SELECT n(); SELECT * FROM v2(5) LIMIT 1; SELECT n(); SELECT * FROM vi(5) LIMIT 1; SELECT n(); SELECT * FROM vd(5) LIMIT 1; SELECT n(); SELECT * FROM vb(5) LIMIT 1; SELECT n(); SELECT * FROM ps(5) LIMIT 1; SELECT n(); SELECT * FROM ve(5) LIMIT 1;
+SELECT * FROM v1(5); SELECT n(); SELECT * FROM s1(5); SELECT n(); SELECT * FROM vi1(5); SELECT n(); SELECT * FROM vv(5); SELECT n(); SELECT * FROM e1(5);
+SELECT * FROM vs(5) WITH ORDINALITY LIMIT 1; SELECT n(); SELECT EXISTS (SELECT * FROM vs(5)); SELECT n(); SELECT 1 IN (SELECT * FROM vs(5)); SELECT n(); SELECT (SELECT * FROM vs(5) LIMIT 1) AS one; SELECT n();
+SELECT * FROM generate_series(1,2) g, LATERAL vs(g + 2) LIMIT 1; SELECT n(); SELECT * FROM generate_series(1,2) g, vs(3) LIMIT 1; SELECT n(); SELECT * FROM vs(3) a JOIN vs(4) b ON a = b LIMIT 1; SELECT n(); SELECT * FROM vs(2) UNION ALL SELECT * FROM vs(3) LIMIT 1; SELECT n(); SELECT * FROM vs(0); SELECT * FROM vs(5) LIMIT 0; SELECT n();
+SELECT * FROM (SELECT * FROM vs(5) OFFSET 0) x LIMIT 1; SELECT n(); WITH q AS MATERIALIZED (SELECT * FROM vs(5)) SELECT * FROM q LIMIT 1; SELECT n();
+BEGIN; DECLARE c CURSOR FOR SELECT * FROM vs(5); FETCH 2 FROM c; SELECT n(); FETCH ALL FROM c; SELECT n(); COMMIT;
+-- in a select list
+SELECT vs(5) LIMIT 1; SELECT n(); SELECT ss(5) LIMIT 1; SELECT n(); SELECT vt(5) LIMIT 1; SELECT n(); SELECT vi(5) LIMIT 1; SELECT n(); SELECT vd(5) LIMIT 1; SELECT n(); SELECT vb(5) LIMIT 1; SELECT n(); SELECT ps(5) LIMIT 1; SELECT n(); SELECT ve(5) LIMIT 1; SELECT ve(5) LIMIT 2; SELECT ve(5) LIMIT 3;
+SELECT vs(5), vs(2) LIMIT 1; SELECT n(); SELECT vs(3), ps(3) LIMIT 2; SELECT n(); SELECT vs(vs(3)) LIMIT 2; SELECT n(); SELECT vs(5) + 1 LIMIT 2; SELECT n(); SELECT vs(3) FROM generate_series(1,2) LIMIT 4; SELECT n(); SELECT EXISTS (SELECT vs(5)); SELECT n(); SELECT (SELECT vs(5) LIMIT 1); SELECT n(); SELECT vs(3), generate_series(1,2); SELECT n(); SELECT vs(2), n(); SELECT n();
+BEGIN; DECLARE c CURSOR FOR SELECT vs(5); FETCH 2 FROM c; SELECT n(); FETCH ALL FROM c; SELECT n(); COMMIT; BEGIN; DECLARE c CURSOR FOR SELECT vi(5); FETCH 2 FROM c; SELECT n(); FETCH ALL FROM c; SELECT n(); COMMIT;
+-- not SETOF
+SELECT v1(5); SELECT n(); SELECT s1(5); SELECT n(); SELECT vi1(5); SELECT n(); SELECT e1(5); SELECT v1(0); SELECT n(); SELECT v1(5) FROM generate_series(1,3); SELECT n(); SELECT 1 WHERE v1(5) = 1; SELECT n(); SELECT coalesce(v1(5), 1); SELECT n();
+CREATE FUNCTION inner_l() RETURNS int LANGUAGE sql AS $$SELECT * FROM vs(5) LIMIT 1$$; SELECT inner_l(); SELECT n(); CREATE FUNCTION inner_s() RETURNS int LANGUAGE sql AS $$SELECT vs(5)$$; SELECT inner_s(); SELECT n(); CREATE FUNCTION chain(n int) RETURNS SETOF int LANGUAGE sql AS $$SELECT * FROM vs(n)$$; SELECT * FROM chain(5) LIMIT 1; SELECT n(); SELECT chain(5) LIMIT 1; SELECT n();
+-- Calls beside one another begin in their order, each when its first row is needed; NULL to a strict one.
+CREATE FUNCTION st(k int) RETURNS SETOF int LANGUAGE sql STRICT AS $$SELECT w(g) FROM generate_series(1,k) g$$; SELECT vs(2), ps(2); SELECT i FROM t; SELECT n(); SELECT ps(2), vs(2); SELECT i FROM t; SELECT n(); SELECT st(NULL), 1; SELECT st(NULL), generate_series(1,2); SELECT * FROM st(NULL); SELECT n();
+SELECT vs(g) FROM generate_series(0,3) g; SELECT n(); SELECT g, vs(g) FROM generate_series(1,3) g LIMIT 2; SELECT n(); SELECT count(*) FROM (SELECT vs(3) FROM generate_series(1,2)) x; SELECT n(); SELECT x FROM (SELECT vs(3) x) q WHERE x = 2; SELECT n(); SELECT vs(3) ORDER BY 1 DESC LIMIT 1; SELECT n(); SELECT DISTINCT vs(3) % 2 LIMIT 1; SELECT n();
+INSERT INTO t SELECT vs(2); SELECT i FROM t; SELECT n(); CREATE TABLE ct AS SELECT vs(2) x, ps(1) y; SELECT * FROM ct; SELECT n();
+-- What stands beside a set is computed once more when the set is found at its end, a function of any volatility.
+CREATE FUNCTION told(k int) RETURNS int LANGUAGE plpgsql STABLE AS $$BEGIN RAISE NOTICE 'told %', k; RETURN k; END$$; CREATE FUNCTION plain(k int) RETURNS int LANGUAGE sql STABLE AS $$SELECT $1 + 1$$; SELECT told(g), generate_series(1,2) FROM generate_series(1,2) g; SELECT told(g) + 1, vs(1), plain(g) FROM generate_series(1,2) g; SELECT n(); SELECT told(g), generate_series(1,0) FROM generate_series(1,2) g; SELECT told(7), generate_series(1,2);
+-- More rows than work_mem holds.
+SET work_mem = '64kB'; CREATE FUNCTION many(n int) RETURNS TABLE(a int, b text) LANGUAGE sql AS $$SELECT g, repeat('x', 100) || g FROM generate_series(1,n) g$$; SELECT count(*), sum(a), max(length(b)) FROM many(5000); SELECT * FROM many(5000) OFFSET 4999; SELECT count(*) FROM many(3000) x JOIN many(3000) y USING (a);
+SET client_min_messages = error; DROP SCHEMA a365_sf CASCADE;
