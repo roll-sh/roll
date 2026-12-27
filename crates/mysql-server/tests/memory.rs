@@ -1040,7 +1040,9 @@ mod turns {
             assert!((6..=12).contains(&most) && held < 16 << 20, "{most} at once with {held} bytes, where their packets may have 12 MB");
             // One that is larger than that goes alone.
             let (large, small) = tokio::join!(send(s.addr, 10, 17 << 20), send(s.addr, 10, 1 << 20));
-            assert_eq!((large[0], small[0]), (0, 0));
+            for (size, p) in [(17, large), (1, small)] {
+                assert!(p.first() == Some(&0), "{size} MB, with {} held: {:?}", memory.held(), error(&p));
+            }
             until("nothing is held", || memory.held() < 1 << 20).await;
         });
     }
