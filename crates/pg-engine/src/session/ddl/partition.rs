@@ -108,6 +108,30 @@ pub(super) fn partkey_columns(columns: &[crate::catalog::IndexColumn]) -> Vec<(u
     columns.iter().filter_map(of).collect()
 }
 
+/// Whether key expression `node` is a column as it is written, but for casts.
+fn bare_column(node: &pb::Node) -> bool {
+    match inner(node) {
+        Some(NodeEnum::ColumnRef(_)) => true,
+        Some(NodeEnum::TypeCast(c)) => c.arg.as_deref().is_some_and(bare_column),
+        _ => false,
+    }
+}
+
+/// The collation `e` derives over `t`'s row (exprCollation), and whether a COLLATE in it says so: that goes before a column's, and a
+/// column's own before the default one.
+fn bound_collation(t: &Table, e: &Expr) -> (Option<String>, bool) {
+    match e {
+        Expr::Collate(_, name, _) => (Some(name.clone()), true),
+        Expr::Col(i, ty) if ty.collatable() => (t.columns.get(*i).and_then(|c| c.collation.clone()).or_else(|| ty.default_collation().map(str::to_string)), false),
+        e if !e.ty().collatable() => (None, false),
+        e => {
+            let below: Vec<_> = e.children().into_iter().map(|c| bound_collation(t, c)).filter(|c| c.0.is_some()).collect();
+            let own = |c: &&(Option<String>, bool)| c.0.as_deref() != Some("default");
+            below.iter().find(|c| c.1).or_else(|| below.iter().find(own)).cloned().unwrap_or_default()
+        }
+    }
+}
+
 impl Ddl<'_, '_> {
     /// PARTITION BY: the key of a new partitioned table (ComputePartitionAttrs).
     pub(super) fn partition_spec(
@@ -172,7 +196,15 @@ impl Ddl<'_, '_> {
                     opclass,
                 }
             } else {
-                let node = pe.expr.as_deref().unwrap();
+                // (A COLLATE on top is the key's collation, and what is under it the key.)
+                let mut node = pe.expr.as_deref().unwrap();
+                let mut collation = collation;
+                while let Some(NodeEnum::CollateClause(c)) = inner(node) {
+                    // (Bound for its errors.)
+                    self.binder().bind_over_table(&ta, node, Clause::PartitionKey).map_err(|e| e.without_position())?;
+                    collation = collation.or_else(|| names(&c.collname).last().cloned());
+                    node = c.arg.as_deref().unwrap();
+                }
                 let mut b = self.binder();
                 // transformPartitionSpec's parse state has no query text: no positions.
                 let e = b
@@ -197,7 +229,8 @@ impl Ddl<'_, '_> {
                     ));
                 }
                 match e {
-                    Expr::Col(i, ty) => PartKeyCol {
+                    // (A column in parentheses. Not a call that is inlined to one: the key depends on its function.)
+                    Expr::Col(i, ty) if bare_column(node) => PartKeyCol {
                         col: Some(i),
                         expr: None,
                         ty,
@@ -236,9 +269,16 @@ impl Ddl<'_, '_> {
                                 "cannot use constant expression as partition key",
                             ));
                         }
+                        let sql = ast::deparse_expr(node)?;
+                        let own = bound_collation(&ta, &e).0.unwrap_or_else(|| "default".into());
+                        let said = crate::catalog::partition::expression_collation(&ta, &sql);
+                        // (Written down where the text says another; for a hash, which older builds' tables have under the default one.)
+                        if collation.is_none() && e.ty().collatable() && (own != said || strategy == PartStrategy::Hash && own != "default") {
+                            collation = Some(own);
+                        }
                         PartKeyCol {
                             col: None,
-                            expr: Some(ast::deparse_expr(node)?),
+                            expr: Some(sql),
                             ty: e.ty(),
                             collation,
                             opclass,

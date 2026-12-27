@@ -3608,15 +3608,16 @@ fn pg_get_partkeydef(a: &[Value], c: &FnCtx) -> Result<Value> {
                 _ => String::new(),
             };
             // Shown when it isn't the key column's (expression's) own collation.
-            let own = match k.col {
-                Some(i) => t.columns[i].collation.as_deref().unwrap_or(match &t.columns[i].ty {
-                    T::Name => "C",
-                    _ => "default",
+            let own = match (k.col, &k.expr) {
+                (Some(i), _) => t.columns[i].collation.clone().unwrap_or_else(|| match &t.columns[i].ty {
+                    T::Name => "C".into(),
+                    _ => "default".into(),
                 }),
-                None => "default",
+                (None, Some(e)) => crate::catalog::partition::expression_collation(t, e),
+                _ => "default".into(),
             };
             if let Some(coll) = &k.collation
-                && coll != own
+                && *coll != own
             {
                 s.push_str(&format!(" COLLATE {}", quote_ident(coll)));
             }
