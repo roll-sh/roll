@@ -333,7 +333,7 @@ impl Binder<'_> {
             self.place_keys(&mut f.items)?;
             let parts = self.part_values(&f.items)?;
             put_parts(&mut f, &parts, self.types);
-            by.iter_mut().for_each(|o| put_part(&mut o.expr, &parts, self.types));
+            by.iter_mut().for_each(|o| drop(put_part(&mut o.expr, &parts)));
             let b = self.block();
             let width = b.width;
             let mut tables = Vec::with_capacity(changed.len());

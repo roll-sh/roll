@@ -324,6 +324,14 @@ impl Binder<'_> {
         let (mut keys, mut aggregates) = (std::mem::take(&mut b.keys), std::mem::take(&mut b.aggregates));
         let mut windows = std::mem::take(&mut b.windows);
 
+        if !groups && !s.options.distinct && windows.is_empty() {
+            for o in &by {
+                if let ExprKind::Slot(at) = o.expr.kind {
+                    put_part(&mut exprs[at], &parts);
+                }
+            }
+        }
+
         // Everything that reads a row of the join: what stands over groups reads theirs.
         let merged = planner::merge(&mut from, &b.lent);
         let mut over: Vec<&mut Expr> = keys.iter_mut().chain(aggregates.iter_mut().flat_map(|a| a.exprs_mut())).collect();
@@ -331,7 +339,6 @@ impl Binder<'_> {
             over.extend(exprs.iter_mut().chain(&mut having).chain(windows.iter_mut().flat_map(|w| w.exprs_mut())));
         }
         over.iter_mut().for_each(|e| planner::put(e, &merged));
-        over.iter_mut().for_each(|e| put_part(e, &parts, types));
         put_parts(&mut from, &parts, types);
         planner::unnest(&mut from, &b.subqueries);
         from.used = over.iter().map(|e| &**e).chain(from.conditions()).flat_map(|e| e.slots()).chain(b.lent.iter().copied()).filter(|s| *s < from.width).collect();

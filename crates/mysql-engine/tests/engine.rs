@@ -1036,3 +1036,31 @@ async fn constants_beside_columns() {
         assert_eq!(c.run(&format!("SELECT c FROM u UNION SELECT {made}")).await, "a\nb", "{made}");
     }
 }
+
+/// An index of an expression changes no answer: not of a row that isn't there, nor of a moment in another time
+/// zone, nor of what is computed further.
+#[tokio::test]
+async fn an_index_of_an_expression_changes_no_answer() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("SET time_zone = '+00:00'; CREATE TABLE p (id INT PRIMARY KEY, nick VARCHAR(20), t TIMESTAMP NULL, d DECIMAL(10, 2), n INT); CREATE TABLE q (id INT PRIMARY KEY); INSERT INTO q VALUES (1), (2), (3)").await;
+    c.run("INSERT INTO p VALUES (1, 'ann', '2024-03-01 23:30:00', 10, 3), (2, NULL, '2024-03-02 10:00:00', 20, 3), (4, 'x', '2024-03-03 01:00:00', 100, 3)").await;
+    for keys in ["", "ALTER TABLE p ADD KEY ((IFNULL(nick, 'nobody'))), ADD KEY ((d / n)), ADD g VARCHAR(20) AS (IFNULL(nick, 'nobody')), ADD KEY (g)", "CREATE INDEX kd ON p ((DATE(t))); CREATE INDEX kh ON p ((HOUR(t)))"] {
+        c.run("SET time_zone = '+00:00'").await;
+        c.run(keys).await;
+        c.run("SET time_zone = '+09:00'").await;
+        for (q, is) in [
+            ("SELECT q.id, IFNULL(p.nick, 'nobody') FROM q LEFT JOIN p ON p.id = q.id ORDER BY q.id", "1|ann\n2|nobody\n3|nobody"),
+            ("SELECT q.id FROM q LEFT JOIN p ON p.id = q.id WHERE IFNULL(p.nick, 'nobody') = 'nobody' ORDER BY q.id", "2\n3"),
+            ("SELECT q.id, IFNULL(p.nick, 'nobody') FROM q LEFT JOIN p ON p.id = q.id ORDER BY IFNULL(p.nick, 'nobody'), q.id", "1|ann\n2|nobody\n3|nobody"),
+            ("SELECT id FROM p WHERE IFNULL(nick, 'nobody') = 'nobody'", "2"),
+            ("SELECT IFNULL(nick, 'nobody') FROM p ORDER BY IFNULL(nick, 'nobody')", "ann\nnobody\nx"),
+            ("SELECT SUM(d / n * n) = 130 FROM p", "1"),
+            ("SELECT id, DATE(t), HOUR(t) FROM p ORDER BY id", "1|2024-03-02|8\n2|2024-03-02|19\n4|2024-03-03|10"),
+            ("SELECT id FROM p WHERE DATE(t) = '2024-03-02' ORDER BY id", "1\n2"),
+            ("SELECT id FROM p WHERE HOUR(t) = 8", "1"),
+        ] {
+            assert_eq!(c.run(q).await, is, "{q} after {keys:?}");
+        }
+    }
+}
