@@ -108,10 +108,15 @@ impl Store {
 
     /// Take a database over, here. What the log holds after the last flush is replayed.
     pub async fn open(self: &Arc<Self>, id: &str) -> Result<Db> {
+        self.open_claiming(id, false).await
+    }
+
+    /// The same. `claim`: whoever had it may still have it open ([`tenant_log::Log::open_claiming`]).
+    pub async fn open_claiming(self: &Arc<Self>, id: &str, claim: bool) -> Result<Db> {
         let mut early = None;
         let Opened { tenant, state, mut replay } = self
             .log
-            .open_with(id, |s| {
+            .open_claiming(id, claim, |s| {
                 // The indexes come while the tenant is being taken over: a round trip less.
                 let levels = Levels::load(&s.state, s.covered, &self.cache);
                 if let Ok(l) = &levels {

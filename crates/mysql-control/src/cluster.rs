@@ -207,6 +207,7 @@ impl Front {
         let cluster = match cluster {
             Some(c) => {
                 node.set_owner(Arc::new(Leases(c.clone())));
+                engine.join(c.clone());
                 let signer = Signer::new(&String::from_utf8_lossy(&c.config().secret))?;
                 let seal = Seal::new(&c.config().secret);
                 Some(Member { cluster: c, signer, seal })

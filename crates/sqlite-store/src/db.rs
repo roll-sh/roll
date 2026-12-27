@@ -114,10 +114,10 @@ pub(crate) enum How {
 }
 
 impl Db {
-    pub(crate) async fn open(store: Arc<Store>, id: &str) -> Result<Db> {
+    pub(crate) async fn open(store: Arc<Store>, id: &str, claim: bool) -> Result<Db> {
         // What the first reads need is on its way while the log still takes the database over.
         let mut early = None;
-        let mut opened = store.log.open_with(id, |state| early = Some((state.clone(), begin(&store, state)))).await?;
+        let mut opened = store.log.open_claiming(id, claim, |state| early = Some((state.clone(), begin(&store, state)))).await?;
         let Begun { mut stack, tasks, ready } = match early {
             Some((state, begun)) if state == opened.state => begun?,
             // Its last owner stored another one at that very moment.

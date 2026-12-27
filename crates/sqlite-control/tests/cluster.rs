@@ -189,6 +189,40 @@ async fn what_a_dead_node_had_open_is_put_in_order() {
     assert!(!b.sqlite.engine.is_open(unused["id"].as_str().unwrap()), "nothing sweeps the databases nobody had open");
 }
 
+/// A lease that moved doesn't say that its old holder is done. The new one opens the database without being asked to, claiming
+/// its log, and from then on nobody else can still write to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_database_that_moved_is_claimed_by_its_new_node() {
+    let (shared, store) = (Shared::new("sqlite_claim"), MemoryStore::new());
+    let (a, cluster_a) = join(&shared, &store, "node-a").await;
+    let (b, cluster_b) = join(&shared, &store, "node-b").await;
+    let until = async |what: &str, done: &dyn Fn() -> bool| {
+        let wait = async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), wait).await.unwrap_or_else(|_| panic!("{what}"));
+    };
+    until("they find each other", &|| cluster_a.nodes().len() == 2 && cluster_b.nodes().len() == 2).await;
+    // One that belongs on the second node, and is on the first.
+    let (key, token) = loop {
+        let d = a.ok("POST", "/v1/sqlite/databases", json!({ "name": "d" })).await;
+        let key = tenant_control::lease_key(sqlite_control::PRODUCT, d["id"].as_str().unwrap());
+        if cluster_a.preferred(&key).is_some_and(|n| n.id == "node-b") && cluster_a.acquire(&key).unwrap().is_some() {
+            break (key, d["auth"]["token"].as_str().unwrap().to_string());
+        }
+    };
+    assert_eq!(cluster_a.unheld(&key), Some(true), "nobody had it");
+    let (status, said) = a.data(&token, "CREATE TABLE t (a)").await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    cluster_a.handoff(&key);
+    until("it moves", &|| cluster_b.owns(&key)).await;
+    until("its new node opens and claims it", &|| cluster_b.unheld(&key) == Some(true)).await;
+    let (status, said) = b.data(&token, "SELECT COUNT(*) FROM t").await;
+    assert_eq!(said["results"][0]["rows"][0][0], 0, "{status} {said}");
+}
+
 fn store_leases(c: &Cluster) -> usize {
     c.owned().iter().filter(|(k, _)| k.starts_with("sqlite:db:")).count()
 }

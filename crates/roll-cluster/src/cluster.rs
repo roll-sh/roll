@@ -1174,6 +1174,13 @@ impl Cluster {
         self.inner.state.lock().held.get(key).map(|h| h.tenure.unheld.load(Ordering::Acquire))
     }
 
+    /// [`Guard::settle`] for whoever has no guard, but knows the stay it did that in ([`Cluster::tenure`]).
+    pub fn settle(&self, key: &str, tenure: u64) {
+        if let Some(h) = self.inner.state.lock().held.get(key).filter(|h| h.tenure.number == tenure) {
+            h.tenure.unheld.store(true, Ordering::Release);
+        }
+    }
+
     /// This node itself may have left something unfinished for `key`: takes back what [`Guard::settle`] said.
     pub fn unsettle(&self, key: &str) {
         if let Some(h) = self.inner.state.lock().held.get(key) {

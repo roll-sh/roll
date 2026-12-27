@@ -265,7 +265,10 @@ impl Engine {
         let opening = async {
             // (The place is held here, so this looks it up.)
             let payer = self.payer(id);
-            let store = self.store.open(&d.tenant).await.map_err(stored)?;
+            let store = self.store.open_claiming(&d.tenant, guard.as_ref().is_some_and(|g| !g.unheld())).await.map_err(stored)?;
+            if let Some(g) = &guard {
+                g.settle();
+            }
             let was = size_of(&store).unwrap_or_default();
             let db = self.over(id, &payer, store)?;
             Ok(Open { was, db, asked: Arc::default(), tenant: d.tenant, payer, payer_until: Instant::now() + PAYERS, lease })
