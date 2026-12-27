@@ -14,7 +14,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-const VERSION: u8 = 4;
+const VERSION: u8 = 5;
 /// A command of the largest `max_allowed_packet` (1 GB) isn't worth moving: such a connection
 /// closes instead.
 const MAX: usize = 96 << 20;
@@ -102,6 +102,7 @@ impl Resume {
                 o.push(1);
                 put_lenenc_bytes(&mut o, state);
                 put_lenenc(&mut o, settings.wait_timeout.as_secs());
+                put_lenenc(&mut o, settings.net_read_timeout.as_secs());
                 put_lenenc(&mut o, settings.net_write_timeout.as_secs());
                 put_lenenc(&mut o, settings.max_allowed_packet as u64);
                 o.extend_from_slice(&settings.status.to_le_bytes());
@@ -150,6 +151,7 @@ impl Resume {
             let state = c.lenenc_bytes()?.to_vec();
             let settings = Settings {
                 wait_timeout: Duration::from_secs(c.lenenc()?),
+                net_read_timeout: Duration::from_secs(c.lenenc()?),
                 net_write_timeout: Duration::from_secs(c.lenenc()?),
                 max_allowed_packet: c.lenenc()? as usize,
                 status: c.u16()?,
@@ -226,7 +228,7 @@ mod tests {
             plain: BytesMut::from(&b"xy"[..]),
             raw: BytesMut::new(),
         };
-        let settings = Settings { wait_timeout: Duration::from_secs(28800), net_write_timeout: Duration::from_secs(60), max_allowed_packet: 64 << 20, status: 2 };
+        let settings = Settings { wait_timeout: Duration::from_secs(28800), net_read_timeout: Duration::from_secs(30), net_write_timeout: Duration::from_secs(60), max_allowed_packet: 64 << 20, status: 2 };
         let types = vec![ParamType { kind: 8, unsigned: true }, ParamType { kind: 253, unsigned: false }];
         let asleep = Resume { who: None, tls: None, session: Rest::Asleep { state: vec![9; 300], settings, statements: vec![(1, 2, types), (5, 0, vec![])], forgotten: vec![3, 4] }, command: Bytes::from_static(b"\x03select 1"), ..new.clone() };
         for r in [new, asleep] {

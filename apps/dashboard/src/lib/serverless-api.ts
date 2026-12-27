@@ -33,6 +33,8 @@ export interface ServerlessDb {
 export interface ServerlessDetail {
   /** Null: its history couldn't be read just now. */
   restorable_from_ms: number | null;
+  /** When its history gets shorter, and to what: its account stores too much with it. */
+  shorter?: { from_ms: number; history_ms: number } | null;
   branches: number;
 }
 export interface ServerlessPricing {

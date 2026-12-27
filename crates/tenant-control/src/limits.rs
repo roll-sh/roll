@@ -146,8 +146,8 @@ impl Allowance {
         if adds == Adds::Copy {
             return Ok(());
         }
-        if held.bare_bytes >= l.all_bytes() {
-            return refuse(format!("this account's roll {product} databases store {} with the deleted ones, which count for some days more: the {plan} plan has room for {} with them", size(held.bare_bytes), size(l.all_bytes())));
+        if held.all_bytes >= l.all_bytes() {
+            return refuse(format!("this account's roll {product} databases store {} with their history and the deleted ones, which count for some days more: the {plan} plan has room for {} with those", size(held.all_bytes), size(l.all_bytes())));
         }
         if held.stored_bytes >= l.stored_bytes {
             return refuse(format!("the {plan} plan stores {} in roll {product}, and this account's databases there store {}: delete what isn't needed, or change the plan", size(l.stored_bytes), size(held.stored_bytes)));
@@ -284,11 +284,11 @@ mod tests {
         // A restore of an account that has all its databases makes none, and one that is full may go back.
         assert!(one_more(held(100, 0, 600 * MB), Adds::Copy).is_ok() && one_more(held(99, 300, 600 * MB), Adds::Undeleted).is_ok());
         assert!(!free.may_grow(held(0, 0, 500 * MB)));
-        // Deleting helps at once, up to a point: the trash is there for some days more, and then nothing new is made.
-        // What is there grows all the same, and history gets shorter first.
+        // Deleting helps at once, up to a point: history and the trash are there for some days more, and then nothing new is
+        // made. What is there grows all the same.
         let with = |bare_bytes, all_bytes| Held { bare_bytes, all_bytes, ..held(1, 1, 0) };
-        assert!(one_more(with(1_499 * MB, 9_000 * MB), Adds::Database).is_ok() && free.may_grow(with(1_500 * MB, 9_000 * MB)));
-        assert!(one_more(with(1_500 * MB, 1_500 * MB), Adds::Database).unwrap_err().to_string().contains("store 1.5 GB with the deleted ones"));
+        assert!(one_more(with(0, 1_499 * MB), Adds::Database).is_ok() && free.may_grow(with(1_500 * MB, 9_000 * MB)));
+        assert!(one_more(with(0, 1_500 * MB), Adds::Database).unwrap_err().to_string().contains("store 1.5 GB with their history and the deleted ones"));
         assert!(one_more(with(1_500 * MB, 1_500 * MB), Adds::Copy).is_ok());
         assert!(free.crowded(with(0, 1_500 * MB)) && !free.crowded(with(0, 1_499 * MB)) && !of("pro").crowded(with(0, 499 * GB)));
         assert!(none.one_more(PRODUCT, held(1 << 40, 0, i64::MAX), Adds::Database).is_ok() && none.may_grow(held(0, 0, i64::MAX)));

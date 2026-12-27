@@ -35,6 +35,9 @@ export function Past() {
         </button>
       </PlaceTools>
       <div className="rd-past pg-back">
+        {db.shorter && (
+          <p className="rd-quiet sv-shorter">{`From ${when(db.shorter.from_ms / 1000)} it goes back only ${days(db.shorter.history_ms / 86_400_000)}: ${full} Make room or change the plan before then, and nothing is lost.`}</p>
+        )}
         {!!db.history_ms && <p className="rd-quiet sv-shorter">{`Less than the ${days(db.history_days)} it is set to: ${full} It goes back further again when there is room.`}</p>}
         {!db.history_days ? (
           <Say title="Its history isn't kept">{`${db.name} can't go back to an earlier moment. Settings has how long its history is kept.`}</Say>
