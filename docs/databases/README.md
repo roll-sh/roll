@@ -577,9 +577,18 @@ roll's own accounts have no limit, and neither has a rolld without billing.
 - **All of it together** (history, and the trash) may be ten times as much stored, three times on the free plan. Past that
   **new databases and branches are refused** until some of it is over, and nothing else: no write, no restore. What is in
   the trash stays for all of its days, and history for as long as it was set to.
-- **Not switched on: a shorter history at that bound** (`crates/tenant-control/src/history.rs`, `CUTS`). It would let go of
-  the oldest history of an account that stores too much. What is cut is gone for good, so it stays off until it was
-  reviewed again.
+- **Not switched on: a shorter history past that bound** (`Cuts::NOW` in `crates/tenant-control/src/history.rs`). What is
+  cut is gone for good, and it is somebody's way back, so it stays off until a review has read it again. Its rules are
+  proposed:
+  - **The last day always stays**, for every plan, whatever is stored.
+  - **Seven days pass first**, from when the account was found past its bound: because its plan got smaller, or because it
+    stores more by itself. From the first day a database says when its history gets shorter and how far it goes back
+    then (`shorter`). If there is room again before, nothing happened.
+  - Then all of its databases go back 14 days at most, or 7, 5, 3, 2 or 1: the first with which the account is below its
+    bound. If none gets it there, nothing is cut.
+  - A database in the trash keeps its whole history for its seven days.
+  - Once there is room, or somebody else pays, a database keeps as much as it is set to again. What was cut doesn't come
+    back.
 - SQLite keeps the pages of what was deleted for what comes next, and is as large as before: the same database goes on
   in them. `VACUUM` gives them back to the account's others.
 - Past either, a new database or a branch is refused with 409 `limit_reached`, which says which limit and which

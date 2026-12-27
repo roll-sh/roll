@@ -122,6 +122,7 @@ interface Database {
 
 interface DatabaseDetail extends Database {
   restorable_from_ms: number | null; // null: its history couldn't be read just now
+  shorter: { from_ms: number; history_ms: number } | null; // its history gets shorter then, to this: its account stores too much with it
   branches: number;
   users: User[];
 }

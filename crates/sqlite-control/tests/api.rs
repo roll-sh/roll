@@ -631,8 +631,8 @@ async fn an_account_with_too_much_history_has_less_of_it() {
     assert_eq!(history().await, Value::Null);
     let (status, no) = n.call("POST", "/v1/sqlite/databases", json!({ "name": "b" })).await;
     assert_eq!((status, &no["code"]), (StatusCode::CONFLICT, &json!("limit_reached")), "{no}");
-    c.cut_history(true);
-    // (All of it is younger than the shortest history there is.)
+    // (All of it is minutes old at most.)
+    c.cut_history(Some(tenant_control::Cuts { grace_ms: 0, reach: vec![0] }));
     c.housekeeping().await.unwrap();
     assert_eq!(history().await, 0);
     rewrite().await;

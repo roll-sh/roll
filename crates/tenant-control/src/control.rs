@@ -2,7 +2,7 @@
 
 use crate::catalog::no_such;
 use crate::limits::{Adds, Allowance, Allowances, For, Standing};
-use crate::{Catalog, Charge, DAY_MS, Database, Error, HISTORY_DAYS, MAX_HISTORY_DAYS, Page, Payers, Prices, Product, Result, Usage, check_name, random_name};
+use crate::{Catalog, Charge, Cuts, DAY_MS, Database, Error, HISTORY_DAYS, MAX_HISTORY_DAYS, Page, Payers, Prices, Product, Result, Usage, check_name, random_name};
 use code_sql::now_ms;
 use parking_lot::Mutex;
 use roll_cluster::Cluster;
@@ -101,7 +101,8 @@ pub struct Control {
     paid_by: OnceLock<PaidBy>,
     allowances: OnceLock<Allowances>,
     pub(crate) payers: OnceLock<Payers>,
-    pub(crate) cuts: std::sync::atomic::AtomicBool,
+    /// When and how far history is cut, if it is.
+    pub(crate) cuts: Mutex<Option<Cuts>>,
     pub(crate) charges: OnceLock<(Prices, Charge)>,
     /// Whether an account's databases may grow, and until when that is good to know.
     grows: Mutex<HashMap<String, (bool, Instant)>>,
@@ -128,7 +129,7 @@ impl Control {
             }));
             Self {
                 catalog, log, usage, engine, region: region.to_string(), cluster: OnceLock::new(), on_branch: OnceLock::new(), on_purged: OnceLock::new(),
-                in_project: OnceLock::new(), paid_by: OnceLock::new(), allowances: OnceLock::new(), payers: OnceLock::new(), cuts: crate::history::CUTS.into(), charges: OnceLock::new(), grows: Mutex::default(),
+                in_project: OnceLock::new(), paid_by: OnceLock::new(), allowances: OnceLock::new(), payers: OnceLock::new(), cuts: Mutex::new(Cuts::NOW), charges: OnceLock::new(), grows: Mutex::default(),
             }
         })
     }
@@ -450,7 +451,7 @@ impl Control {
         self.catalog.update(&d)?;
         // A restore may have put its data elsewhere meanwhile, with the history it had.
         let now = self.catalog.live(id)?;
-        if now.tenant != d.tenant {
+        if (&now.tenant, now.history_days, now.history_ms) != (&d.tenant, d.history_days, d.history_ms) {
             self.log.set_retention(&now.tenant, kept(&now)).await?;
         }
         Ok(d)
@@ -509,7 +510,9 @@ impl Control {
                 break;
             }
         }
-        self.shorten().await?;
+        if let Err(e) = self.shorten().await {
+            tracing::warn!(product = self.product().name, error = %e, "how far back databases go couldn't be looked at; trying again in an hour");
+        }
         if self.catalog.garbage_due()? {
             let began = code_sql::now_ms();
             let done = self.log.collect_garbage().await;
