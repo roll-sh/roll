@@ -585,7 +585,7 @@ pub async fn run(api: &Api, json_out: bool, a: Sandbox) -> anyhow::Result<()> {
                     body.insert(k.into(), json!(v));
                 }
             }
-            let idle = sleep_after.map(|t| anyhow::Ok(u64::from(seconds(&t)?.div_ceil(60)))).transpose()?;
+            let idle = sleep_after.map(|t| anyhow::Ok(seconds(&t)?.div_ceil(60))).transpose()?;
             if temporary {
                 body.insert("temporary".into(), json!({ "idle_minutes": idle.unwrap_or(TEMPORARY) }));
             } else {
