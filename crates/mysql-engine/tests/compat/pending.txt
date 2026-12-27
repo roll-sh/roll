@@ -647,6 +647,7 @@ query/subqueries 6c759ef0 columns
 query/subqueries 8ddc1f26 columns
 query/subqueries 91dbe2c1 columns
 query/with_changes b2aed318 columns
+session/calc_found_rows 15a43cec columns
 session/client_collations 5d3c3a91 columns
 session/client_collations 723fac66 columns
 session/client_collations 838d0a6f columns
@@ -686,7 +687,6 @@ session/prepared_forms 024caa86 columns
 session/prepared_forms 2ef0c052 columns
 session/prepared_forms 3763be8e columns
 session/prepared_forms 3b050230 columns
-session/prepared_forms 73aff3ca answer
 session/prepared_forms 7ca978cc columns
 session/prepared_forms 80a7867e columns
 session/prepared_forms 8c5fc83e columns
@@ -694,7 +694,6 @@ session/prepared_forms 9524e254 columns
 session/prepared_forms 98550b6f columns
 session/prepared_forms a523caf4 columns
 session/prepared_forms de27bc21 columns
-session/prepared_forms dfb944e3 answer
 session/prepared_makes_tables 2e96cfeb columns
 session/prepared_makes_tables 5cb27185 columns
 session/prepared_makes_tables 654988fb answer

@@ -15,7 +15,7 @@ use std::ops::Range;
 
 /// The highest column of a view that is taken into its reader; and of one whose rows are changed, which can't be a table
 /// of its own instead.
-const HIGHEST: usize = 128;
+const HIGHEST: usize = 512;
 const HIGHEST_CHANGED: usize = 1_000;
 /// The size of a column that would be too large. A view whose rows are changed can't be a table of its own instead: its
 /// other columns are there, and this one is refused to whoever reads it.

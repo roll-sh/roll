@@ -102,7 +102,12 @@ fn on_a_small_stack(f: impl FnOnce() + Send + 'static) {
 /// Everything that can hold itself, nested as deep as the parser goes and far beyond.
 #[test]
 fn depth_is_an_error_not_an_overflow() {
-    on_a_small_stack(|| {
+    // The most of what takes three, two and one levels each, one more, and parentheses alone. (Where each level gets a
+    // stack of its own they are slow, and those between say nothing more.)
+    const MOST: &[usize] = &[84, 126, 254, 256, 1_000];
+    const ALL: &[usize] = &[1, 20, 40, 60, 84, 85, 100, 126, 127, 128, 200, 253, 254, 255, 256, 257, 300, 1_000, 1_030, 20_000];
+    let depths = if std::env::var_os("ROLL_STACK").is_some() { MOST } else { ALL };
+    on_a_small_stack(move || {
         let nested: &[(&str, &str, &str, &str)] = &[
             ("SELECT ", "(", "1", ")"),
             ("SELECT ", "-", "1", ""),
@@ -145,7 +150,7 @@ fn depth_is_an_error_not_an_overflow() {
             ("", "EXPLAIN ", "SELECT 1", ""),
         ];
         for (start, open, middle, close) in nested {
-            for depth in [1, 20, 40, 60, 84, 85, 100, 126, 127, 128, 200, 253, 254, 255, 256, 257, 300, 1_000, 1_030, 20_000] {
+            for &depth in depths {
                 let end = if start.contains("JSON_TABLE") { ") x" } else { "" };
                 let sql = format!("{start}{}{middle}{}{end}", open.repeat(depth), close.repeat(depth));
                 match parse(sql.as_bytes(), &Mode::default()) {

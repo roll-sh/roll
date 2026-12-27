@@ -47,6 +47,8 @@ pub struct Session {
     pub(crate) executes: &'static str,
     /// What the parameters of the statement just described are, as far as somebody says so.
     pub(crate) described: BTreeMap<u32, Type>,
+    /// What is old in the running text was warned of when it was prepared.
+    pub(crate) said: bool,
     /// Of the file that is being loaded.
     pub(crate) rows_before: u64,
     /// While the rows of one INSERT go in some at a time.
@@ -157,7 +159,7 @@ impl Session {
         let user_locks = UserLocks::new(engine.user_locks.clone(), login.connection_id, engine.room.clone());
         let kept = || Kept::new(engine.room.clone());
         Session {
-            texts: kept(), rest: kept(), grown: Grown::new(engine.room.clone(), killer.clone(), engine.held.clone()), user_vars: UserVars::new(engine.room.clone()), executes: "EXECUTE", described: BTreeMap::new(), rows_before: 0, among: None, engine, rights, accounts: Arc::default(), me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(), lost: false,
+            texts: kept(), rest: kept(), grown: Grown::new(engine.room.clone(), killer.clone(), engine.held.clone()), user_vars: UserVars::new(engine.room.clone()), executes: "EXECUTE", described: BTreeMap::new(), said: false, rows_before: 0, among: None, engine, rights, accounts: Arc::default(), me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(), lost: false,
             prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, explaining: false, warnings: Warnings::default(), counts_before: (0, 0), counts_now: (0, 0), named: Default::default(), text: Default::default(), tally: Arc::default(), storing: false, new_password: None,
         }
     }
@@ -182,6 +184,7 @@ impl Session {
             counts: self.counts.clone(),
             vars: self.vars.clone(),
             user_vars: UserVars::default(), executes: "EXECUTE", described: BTreeMap::new(),
+            user_vars: UserVars::default(), executes: "EXECUTE", said: false,
             rows_before: 0,
             among: None,
             // Begun: none of its statements ends the transaction.
@@ -303,7 +306,7 @@ impl Session {
     }
 
     /// `bytes` of a statement's text, counted in `kept`, once there is room.
-    async fn count_text(&self, kept: &mut Kept, bytes: usize) -> Result<()> {
+    pub(crate) async fn count_text(&self, kept: &mut Kept, bytes: usize) -> Result<()> {
         if bytes > LONG && let Err(e) = kept.set(bytes) {
             if !self.waits_for_room(kept, 1).await? {
                 return Err(e);
@@ -337,8 +340,15 @@ impl Session {
         let _busy = self.begin_command("Prepare", sql)?;
         self.count("stmt_prepare");
         let text = self.statement_text(sql).into_owned();
-        let (params, columns) = self.describe(&text).await?;
-        let id = self.keep(None, text, params)?;
+        // It has warnings of its own, those of the statement before are gone.
+        self.warnings = self.fresh_warnings();
+        self.counts_before = std::mem::take(&mut self.counts_now);
+        let made = match self.describe(&text).await {
+            Ok((params, columns)) => self.keep(None, text, params).map(|id| (id, params, columns)),
+            Err(e) => Err(e),
+        };
+        let (id, params, columns) = made.inspect_err(|e| self.note(e))?;
+        self.counts_now = self.counts();
         // A driver may send what it is told here: mysql2 for Node sends whole numbers as integers where one is asked for,
         // and as doubles where it is told of texts.
         let text = Type::varchar(16_383, self.vars.collation("collation_connection"));
@@ -356,7 +366,7 @@ impl Session {
             };
             Column { schema: String::new(), table: String::new(), org_table: String::new(), name: "?".into(), org_name: String::new(), ty, length, collation: 63, decimals, flags: ColumnFlags(flags) }
         };
-        Ok(Prepared { id, params: (0..params).map(param).collect(), columns, warnings: 0 })
+        Ok(Prepared { id, params: (0..params).map(param).collect(), columns, warnings: self.counts_now.0.min(u16::MAX as u64) as u16 })
     }
 
     pub(crate) fn keep(&mut self, name: Option<String>, text: Vec<u8>, params: u32) -> Result<u32> {
@@ -428,9 +438,13 @@ impl Session {
             self.as_written(&mut params, &mut converted).await?;
         }
         // It can't PREPARE or EXECUTE itself again: the parser takes neither as a statement's text here.
-        let around = std::mem::replace(&mut self.executes, by);
+        let around = (self.executes, self.said);
+        // (Of a query. The names in others are looked at when they run.)
+        (self.executes, self.said) = (by, matches!(parsed.statement.kind, mysql_parser::ast::StatementKind::Query(_)));
+        // Its own part, as of any other text: positions are counted from where it begins.
+        let text = text.slice_ref(parsed.statement.span.of(&text));
         let ran = owning(parsed.height, async { let parsed = parsed; self.run(&parsed.statement, text, &params, false, sink).await }).await;
-        self.executes = around;
+        (self.executes, self.said) = around;
         ran
     }
 

@@ -242,6 +242,8 @@ pub struct Query {
     pub subqueries: Arc<[Subquery]>,
     /// How many steps lie in one another in it, those of the queries inside it too.
     pub depth: usize,
+    /// SQL_CALC_FOUND_ROWS: it gives all rows, of which so many are passed over and so many are the answer.
+    pub counts: Option<(u64, u64)>,
 }
 
 /// More is refused: common tables that each name the one before nest without a high tree.
@@ -615,7 +617,7 @@ pub enum Edge {
 
 impl Query {
     pub fn new(root: Node, width: usize, columns: Vec<Output>, subqueries: Arc<[Subquery]>) -> Query {
-        let mut q = Query { plain: None, root, width, columns, subqueries, depth: 0 };
+        let mut q = Query { plain: None, root, width, columns, subqueries, depth: 0, counts: None };
         q.measure();
         q
     }
