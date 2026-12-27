@@ -50333,3 +50333,8 @@ OPEN: UPDATE, DELETE and MERGE with a sequence in FROM / USING, or in an IN or E
 **WHERE CURRENT OF over a tree** (a370-23, 2026-12-27; `Cursor::current_key`, execCurrentOf). A FOR UPDATE cursor over a partitioned table was refused for each partition but the first ("does not have a FOR UPDATE/SHARE reference to table"); in PL/pgSQL one without FOR UPDATE too.
 `Cursor::marks` are the tables the plan locks, once per reference (`marked_tables`), `simple` those it scans: a member that isn't there (left out by pruning) is an error, one that didn't give the row no match. Golden `a370_current_of`.
 Open: a cursor over a sub-select that has the FOR UPDATE itself gives no key (`marked_keyed_plan` doesn't go below a Barrier): refused, 18.6 takes it.
+
+## The columns kept for an equality a constant took the place of, of a semi join in a group (agent 368, cand/a368-35, 2026-12-27)
+
+`FROM t a1 JOIN w a2 ON a2.x = a1.x AND EXISTS (.. u z1 WHERE z1.id = a1.x) WHERE a2.x IN (SELECT z2.x FROM u z2 WHERE z2.id = 4 AND z2.x = 1)` was XX000 on a checked build: "an index-only scan of u gives column x". `JoinMeta::kept` counts a semi join's right side after its left; the group has
+it elsewhere, so z2.x was taken for z1.x and handed up by a scan that hasn't it. Nothing read it. Golden `a368_semi_kept_columns`.

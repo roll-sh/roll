@@ -11412,10 +11412,13 @@ impl Planner<'_, '_> {
             meta.ord_alt_start = crate::sql::plan::FdwAlt(start.map(Arc::new));
         }
         // The columns of equalities turned into constants stay needed up to the join.
+        // (Of a semi or anti join in a group of more, only its left side's: the numbers past it are the join's own, not the
+        // group's, where its right side's columns are elsewhere. Those are kept up to it already, `kept_at`.)
         let kept: Vec<usize> = match &*p {
-            Plan::Join { meta, .. } => meta
+            Plan::Join { kind, meta, nleft, .. } => meta
                 .kept
                 .iter()
+                .filter(|&&c| !general || c < *nleft || !matches!(kind, JoinKind::Semi | JoinKind::Anti))
                 .filter_map(|c| layout.iter().position(|g| g == c))
                 .collect(),
             _ => Vec::new(),
