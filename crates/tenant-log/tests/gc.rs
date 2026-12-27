@@ -716,3 +716,79 @@ async fn a_bill_after_damage(key: &str, damaged: Option<&str>) {
     log.objects().put(key, was).await.unwrap();
     assert_eq!(pass().await.expect("said again").by[0].0, "kv/y");
 }
+
+/// A tenant that sleeps with a state, and one before it that its history keeps for an hour.
+async fn asleep_with_history(log: &Arc<Log>) {
+    log.create("kv/a", state(0, &[]), Duration::from_secs(3600)).await.unwrap();
+    let t = log.open("kv/a").await.unwrap().tenant;
+    say(&t, "one").await;
+    // (So close to the one before, it's only kept if that is asked for.)
+    let key = t.new_key("layer");
+    log.objects().put(&key, bytes(&"x".repeat(1000))).await.unwrap();
+    t.advance_kept(state(1, &[&key])).await.unwrap();
+    say(&t, "two").await;
+    layer(log, &t, 2).await;
+    t.close().await.unwrap();
+    log.flush().await.unwrap();
+}
+
+/// Its history grows old while it sleeps. Whoever counts what it stores hears of it, and once more, since the first
+/// time may have been lost; then nothing is said, and nothing asked for, any more.
+#[tokio::test]
+async fn a_sleeping_tenant_whose_history_got_shorter_is_told_with_what_it_stores() {
+    let b = Bucket::new(20, Faults::default());
+    let quarantine = Duration::from_secs(1000);
+    let log = node("n", &b, quarantine).await;
+    asleep_with_history(&log).await;
+    let before = log.stored_bytes("kv/a").await.unwrap().0;
+    later(quarantine);
+    assert_eq!(log.collect_garbage().await.unwrap().shorter, [], "it is an hour old before it goes");
+    later(Duration::from_secs(3600));
+    let first = log.collect_garbage().await.unwrap().shorter;
+    let now = log.stored_bytes("kv/a").await.unwrap().0;
+    assert!(now + 1000 <= before, "{now} of {before}");
+    assert_eq!(first, [("kv/a".to_string(), now)]);
+    assert_eq!(log.collect_garbage().await.unwrap().shorter, []);
+    let c = {
+        later(quarantine);
+        log.collect_garbage().await.unwrap()
+    };
+    assert_eq!(c.shorter, first, "once more");
+    for _ in 0..4 {
+        later(quarantine);
+        assert_eq!(log.collect_garbage().await.unwrap().shorter, []);
+    }
+    assert_eq!(log.collect_garbage().await.unwrap().next_ms, None);
+    // Nor when a pass looks at it for another reason.
+    log.set_retention("kv/a", LONG).await.unwrap();
+    log.flush().await.unwrap();
+    later(quarantine);
+    assert_eq!(log.collect_garbage().await.unwrap().shorter, []);
+}
+
+/// Somebody changes the manifest while a pass is about to make it shorter: that one stays, and nothing is said of
+/// what isn't so.
+#[tokio::test]
+async fn a_history_that_did_not_get_shorter_after_all_is_not_told() {
+    let b = Bucket::new(21, Faults::default());
+    let slow = b.another();
+    let quarantine = Duration::from_secs(1000);
+    let (log, late) = (node("n", &b, quarantine).await, node("m", &slow, quarantine).await);
+    asleep_with_history(&log).await;
+    let before = log.stored_bytes("kv/a").await.unwrap().0;
+    later(Duration::from_secs(4600));
+    slow.hold(Some("kv/a/manifest"));
+    let (c, ()) = futures::join!(late.collect_garbage(), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        log.set_retention("kv/a", LONG).await.unwrap();
+        slow.hold(None);
+    });
+    assert_eq!(c.unwrap().shorter, []);
+    // (But for the digits of the retention.)
+    assert!(log.stored_bytes("kv/a").await.unwrap().0.abs_diff(before) < 10);
+    log.flush().await.unwrap();
+    later(quarantine);
+    for (_, own) in log.collect_garbage().await.unwrap().shorter {
+        assert_eq!(own, log.stored_bytes("kv/a").await.unwrap().0);
+    }
+}
