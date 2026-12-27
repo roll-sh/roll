@@ -1,0 +1,307 @@
+> CREATE TABLE aa_u (id int PRIMARY KEY, k int, d numeric, s text)
+-- CREATE TABLE
+
+> INSERT INTO aa_u VALUES (1, 1, 1.0, 'a'), (2, 1, 1.00, 'b'), (3, 2, 2, NULL), (4, NULL, NULL, 'a'), (5, 9, 9, 'c')
+-- INSERT 0 5
+
+> CREATE TABLE aa_i (id int PRIMARY KEY, x int, d numeric, s text)
+-- CREATE TABLE
+
+> INSERT INTO aa_i SELECT i, nullif(i % 7, 6), (i % 5)::numeric, chr(96 + i % 5) FROM generate_series(1, 60) i
+-- INSERT 0 60
+
+> CREATE TABLE aa_f (k int, x int, d numeric, s text)
+-- CREATE TABLE
+
+> INSERT INTO aa_f SELECT 1 + i % 2, i % 4, i % 3, chr(97 + i % 3) FROM generate_series(1, 12) i
+-- INSERT 0 12
+
+> INSERT INTO aa_f VALUES (2, NULL, NULL, NULL)
+-- INSERT 0 1
+
+> ANALYZE aa_u, aa_i, aa_f
+-- ANALYZE
+
+> CREATE SEQUENCE aa_s
+-- CREATE SEQUENCE
+
+> CREATE FUNCTION aa_tick(int) RETURNS int LANGUAGE plpgsql VOLATILE AS 'BEGIN PERFORM nextval(''aa_s''); RETURN $1; END'
+-- CREATE FUNCTION
+
+> SELECT u.id, (SELECT count(*) FROM aa_i i WHERE i.x IN (SELECT f.x FROM aa_f f WHERE f.k = u.k)) FROM aa_u u ORDER BY 1
+id:int4 | count:int8
+1 | 17
+2 | 17
+3 | 18
+4 | 0
+5 | 0
+-- SELECT 5
+
+> SELECT u.id, (SELECT count(*) FROM aa_i i WHERE i.x + 0 IN (SELECT f.x FROM aa_f f WHERE f.k = u.k) OR i.id < 0) FROM aa_u u ORDER BY 1
+id:int4 | count:int8
+1 | 17
+2 | 17
+3 | 18
+4 | 0
+5 | 0
+-- SELECT 5
+
+> SELECT u.id, (SELECT count(*) || '/' || count(b.id) FROM aa_i i LEFT JOIN aa_i b ON b.id = i.id AND b.x IN (SELECT f.x FROM aa_f f WHERE f.k = u.k)) FROM aa_u u ORDER BY 1
+id:int4 | ?column?:text
+1 | 60/17
+2 | 60/17
+3 | 60/18
+4 | 60/0
+5 | 60/0
+-- SELECT 5
+
+> SELECT u.id, (SELECT count(*) FROM aa_i i WHERE i.x IN (SELECT f.x FROM aa_f f)) FROM aa_u u ORDER BY 1
+id:int4 | count:int8
+1 | 35
+2 | 35
+3 | 35
+4 | 35
+5 | 35
+-- SELECT 5
+
+> SELECT u.id, (SELECT count(*) FROM aa_i i WHERE i.x + 0 IN (SELECT f.x FROM aa_f f) OR i.id < 0) FROM aa_u u ORDER BY 1
+id:int4 | count:int8
+1 | 35
+2 | 35
+3 | 35
+4 | 35
+5 | 35
+-- SELECT 5
+
+> SELECT u.id, (SELECT count(*) || '/' || count(b.id) FROM aa_i i LEFT JOIN aa_i b ON b.id = i.id AND b.x IN (SELECT f.x FROM aa_f f)) FROM aa_u u ORDER BY 1
+id:int4 | ?column?:text
+1 | 60/35
+2 | 60/35
+3 | 60/35
+4 | 60/35
+5 | 60/35
+-- SELECT 5
+
+> SELECT u.id, (SELECT count(*) FROM aa_i i WHERE i.x NOT IN (SELECT f.x FROM aa_f f WHERE f.k = u.k)) FROM aa_u u ORDER BY 1
+id:int4 | count:int8
+1 | 35
+2 | 35
+3 | 0
+4 | 60
+5 | 60
+-- SELECT 5
+
+> SELECT u.id, (SELECT count(*) FROM aa_i i WHERE i.x + 0 NOT IN (SELECT f.x FROM aa_f f WHERE f.k = u.k) OR i.id < 0) FROM aa_u u ORDER BY 1
+id:int4 | count:int8
+1 | 35
+2 | 35
+3 | 0
+4 | 60
+5 | 60
+-- SELECT 5
+
+> SELECT u.id, (SELECT count(*) || '/' || count(b.id) FROM aa_i i LEFT JOIN aa_i b ON b.id = i.id AND b.x NOT IN (SELECT f.x FROM aa_f f WHERE f.k = u.k)) FROM aa_u u ORDER BY 1
+id:int4 | ?column?:text
+1 | 60/35
+2 | 60/35
+3 | 60/0
+4 | 60/60
+5 | 60/60
+-- SELECT 5
+
+> SELECT u.id, (SELECT count(*) FROM aa_i i WHERE i.x NOT IN (SELECT f.x FROM aa_f f)) FROM aa_u u ORDER BY 1
+id:int4 | count:int8
+1 | 0
+2 | 0
+3 | 0
+4 | 0
+5 | 0
+-- SELECT 5
+
+> SELECT u.id, (SELECT count(*) FROM aa_i i WHERE i.x + 0 NOT IN (SELECT f.x FROM aa_f f) OR i.id < 0) FROM aa_u u ORDER BY 1
+id:int4 | count:int8
+1 | 0
+2 | 0
+3 | 0
+4 | 0
+5 | 0
+-- SELECT 5
+
+> SELECT u.id, (SELECT count(*) || '/' || count(b.id) FROM aa_i i LEFT JOIN aa_i b ON b.id = i.id AND b.x NOT IN (SELECT f.x FROM aa_f f)) FROM aa_u u ORDER BY 1
+id:int4 | ?column?:text
+1 | 60/0
+2 | 60/0
+3 | 60/0
+4 | 60/0
+5 | 60/0
+-- SELECT 5
+
+> SELECT u.id, (SELECT string_agg(coalesce((i.x IN (SELECT f.x FROM aa_f f WHERE f.k = u.k))::text, '-'), '' ORDER BY i.id) FROM aa_i i WHERE i.id < 9) FROM aa_u u ORDER BY 1
+id:int4 | string_agg:text
+1 | falsetruefalsefalsefalse-truefalse
+2 | falsetruefalsefalsefalse-truefalse
+3 | true-true----true
+4 | falsefalsefalsefalsefalsefalsefalsefalse
+5 | falsefalsefalsefalsefalsefalsefalsefalse
+-- SELECT 5
+
+> SELECT u.id, (SELECT string_agg(coalesce((i.x NOT IN (SELECT f.x FROM aa_f f WHERE f.k = u.k))::text, '-'), '' ORDER BY i.id) FROM aa_i i WHERE i.id < 9) FROM aa_u u ORDER BY 1
+id:int4 | string_agg:text
+1 | truefalsetruetruetrue-falsetrue
+2 | truefalsetruetruetrue-falsetrue
+3 | false-false----false
+4 | truetruetruetruetruetruetruetrue
+5 | truetruetruetruetruetruetruetrue
+-- SELECT 5
+
+> SELECT u.id, (SELECT count(*) FROM aa_i i WHERE (i.d IN (SELECT f.d FROM aa_f f WHERE f.d = u.d)) IS TRUE) FROM aa_u u ORDER BY 1
+id:int4 | count:int8
+1 | 12
+2 | 12
+3 | 12
+4 | 0
+5 | 0
+-- SELECT 5
+
+> SELECT u.id, (SELECT count(*) FROM aa_i i WHERE (i.s IN (SELECT f.s FROM aa_f f WHERE f.s = u.s)) IS TRUE) FROM aa_u u ORDER BY 1
+id:int4 | count:int8
+1 | 12
+2 | 12
+3 | 0
+4 | 12
+5 | 12
+-- SELECT 5
+
+> SELECT u.id, (SELECT count(*) FROM aa_i i WHERE (i.x + u.id IN (SELECT f.x + u.k FROM aa_f f)) IS NOT FALSE) FROM aa_u u ORDER BY 1
+id:int4 | count:int8
+1 | 60
+2 | 60
+3 | 60
+4 | 60
+5 | 60
+-- SELECT 5
+
+> SELECT u.id, (SELECT count(*) FROM aa_i i WHERE (10 / (i.id - 5) IN (SELECT f.x FROM aa_f f WHERE f.k = u.id + 90)) IS TRUE) FROM aa_u u ORDER BY 1
+id:int4 | count:int8
+1 | 0
+2 | 0
+3 | 0
+4 | 0
+5 | 0
+-- SELECT 5
+
+> SELECT u.id, (SELECT count(*) FROM aa_i i WHERE (10 / (i.id - 5) IN (SELECT f.x FROM aa_f f WHERE f.k = u.k)) IS TRUE) FROM aa_u u WHERE u.id = 1
+ERROR 22012: division by zero
+
+> SELECT u.id, (SELECT sum((SELECT count(*) FROM aa_i i WHERE i.id < 20 AND (i.x IN (SELECT f.x FROM aa_f f WHERE f.k = u.k AND f.x <> v.k)) IS TRUE)) FROM aa_u v) FROM aa_u u ORDER BY 1
+id:int4 | sum:numeric
+1 | 17
+2 | 17
+3 | 18
+4 | 0
+5 | 0
+-- SELECT 5
+
+> WITH c AS MATERIALIZED (SELECT f.x, f.k FROM aa_f f) SELECT u.id, (SELECT count(*) FROM aa_i i WHERE (i.x IN (SELECT c.x FROM c WHERE c.k = u.k)) IS TRUE) FROM aa_u u ORDER BY 1
+id:int4 | count:int8
+1 | 17
+2 | 17
+3 | 18
+4 | 0
+5 | 0
+-- SELECT 5
+
+> SELECT u.id, (WITH c AS MATERIALIZED (SELECT f.x FROM aa_f f WHERE f.k = u.k) SELECT count(*) FROM aa_i i WHERE (i.x IN (SELECT c.x FROM c)) IS TRUE) FROM aa_u u ORDER BY 1
+id:int4 | count:int8
+1 | 17
+2 | 17
+3 | 18
+4 | 0
+5 | 0
+-- SELECT 5
+
+> SELECT u.id, l.n FROM aa_u u LEFT JOIN LATERAL (SELECT count(*) n FROM aa_i i WHERE (i.x IN (SELECT f.x FROM aa_f f WHERE f.k = u.k)) IS TRUE) l ON true ORDER BY 1
+id:int4 | n:int8
+1 | 17
+2 | 17
+3 | 18
+4 | 0
+5 | 0
+-- SELECT 5
+
+> SELECT u.id, (SELECT count(*) FROM aa_i i WHERE (i.x IN (SELECT aa_tick(f.x) FROM aa_f f WHERE f.k = u.k)) IS TRUE) FROM aa_u u ORDER BY 1
+id:int4 | count:int8
+1 | 17
+2 | 17
+3 | 18
+4 | 0
+5 | 0
+-- SELECT 5
+
+> SELECT nextval('aa_s')
+nextval:int8
+20
+-- SELECT 1
+
+> SELECT u.id, (SELECT count(*) FROM aa_i i WHERE (i.x IN (SELECT aa_tick(f.x) FROM aa_f f)) IS TRUE) FROM aa_u u ORDER BY 1
+id:int4 | count:int8
+1 | 35
+2 | 35
+3 | 35
+4 | 35
+5 | 35
+-- SELECT 5
+
+> SELECT nextval('aa_s')
+nextval:int8
+34
+-- SELECT 1
+
+> SET plan_cache_mode = force_generic_plan
+-- SET
+
+> PREPARE aa_q(int) AS SELECT u.id, (SELECT count(*) FROM aa_i i WHERE (i.x IN (SELECT f.x FROM aa_f f WHERE f.k = u.k AND f.x < $1)) IS TRUE) FROM aa_u u ORDER BY 1
+-- PREPARE
+
+> EXECUTE aa_q(2)
+id:int4 | count:int8
+1 | 8
+2 | 8
+3 | 9
+4 | 0
+5 | 0
+-- SELECT 5
+
+> EXECUTE aa_q(4)
+id:int4 | count:int8
+1 | 17
+2 | 17
+3 | 18
+4 | 0
+5 | 0
+-- SELECT 5
+
+> INSERT INTO aa_f VALUES (9, 5, 5, 'e')
+-- INSERT 0 1
+
+> EXECUTE aa_q(9)
+id:int4 | count:int8
+1 | 17
+2 | 17
+3 | 18
+4 | 0
+5 | 8
+-- SELECT 5
+
+> DEALLOCATE aa_q
+-- DEALLOCATE
+
+> DROP TABLE aa_u, aa_i, aa_f
+-- DROP TABLE
+
+> DROP FUNCTION aa_tick(int)
+-- DROP FUNCTION
+
+> DROP SEQUENCE aa_s
+-- DROP SEQUENCE
+

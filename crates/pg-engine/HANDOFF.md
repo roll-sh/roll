@@ -50425,3 +50425,8 @@ where 18.6 raises. The check that an index-only scan has the columns read of it 
 
 `(SELECT count(*) FROM big a WHERE a.g = f.i AND a.g = a.id)`, or the same under a row-security policy `g = id`, read the whole table for every row of f: the class gives `id = f.i`, which the index on id answers, but classes with values of the row around are made when the
 level around is planned (`subplan_classes`), after the scan's path was chosen. The path is chosen again then, with the columns the level reads. Golden `a368_class_index`.
+
+## An IN over values of the queries around only reads its rows once for each of those (agent 368, cand/a368-37, 2026-12-27)
+
+`(SELECT count(*) FROM orders o JOIN items i ON .. AND i.prod NOT IN (SELECT f.prod FROM favs f WHERE f.user_id = u.id))` ran the sub-select for every row of items: only one that takes nothing at all was kept as a set. `ExecCtx::any_hashed` keeps the set for the rows around it was made for (its chgParam;
+by the parameters' values where those alone decide), and is asked before the rows are read. Inside a correlated sub-select a plain `IN (SELECT ..)` is a set too, no longer searched row by row. Not: several columns, ALL, an ordering operator. Golden `a368_any_around`.
