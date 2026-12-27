@@ -145,6 +145,28 @@ pub const OPERATIONS: &[&str] = &[
     "DescribeContinuousBackups",
 ];
 
+/// Whether an operation changes nothing, so it runs on a read-only database too. Reads are
+/// named: an operation that isn't here is refused there.
+pub fn reads_only(op: &str) -> bool {
+    matches!(
+        op,
+        "DescribeTable"
+            | "GetItem"
+            | "ListTables"
+            | "Scan"
+            | "DescribeEndpoints"
+            | "BatchGetItem"
+            | "Query"
+            | "ListTagsOfResource"
+            | "DescribeTimeToLive"
+            | "ListStreams"
+            | "DescribeStream"
+            | "GetShardIterator"
+            | "GetRecords"
+            | "DescribeContinuousBackups"
+    )
+}
+
 /// A request being executed.
 pub struct Request<'a> {
     pub op: &'a str,

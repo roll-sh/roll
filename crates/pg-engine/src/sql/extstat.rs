@@ -8,6 +8,7 @@ use crate::types::{DataType, Value};
 use crate::exec::ExecCtx;
 use crate::sql::costs::{self, VarRef};
 use crate::sql::expr::Expr;
+use crate::sql::func::FuncDef;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -390,14 +391,16 @@ pub struct ExtSel<'s, 'c> {
     ctx: &'s ExecCtx<'c>,
     est: &'s costs::Est<'s>,
     ncols: usize,
+    table: &'s Table,
     stats: Vec<StatInfo>,
 }
 
 impl<'s, 'c> ExtSel<'s, 'c> {
-    pub fn new(ctx: &'s ExecCtx<'c>, est: &'s costs::Est<'s>, t: &Arc<Table>) -> Self {
+    pub fn new(ctx: &'s ExecCtx<'c>, est: &'s costs::Est<'s>, t: &'s Arc<Table>) -> Self {
         let any = ctx.catalog().statistics.values().any(|s| s.table == t.oid);
         ExtSel {
             ctx,
+            table: t,
             est,
             ncols: t.columns.len(),
             stats: if any {
@@ -487,6 +490,13 @@ impl<'s, 'c> ExtSel<'s, 'c> {
         self.compatible_internal(e, cols, exprs)
     }
 
+    /// Whether the operator's function may see the values of the list's columns it is given: one that isn't
+    /// leakproof only those the user may read, all of them (no policies, and SELECT on them).
+    fn sees(&self, op: &FuncDef, args: &[Expr]) -> bool {
+        let cols: Vec<usize> = args.iter().flat_map(Expr::columns).collect();
+        costs::all_readable(self.table, &cols) || crate::sql::binder::optimize::leakproof_call(&self.ctx.catalog(), op, &args.iter().collect::<Vec<_>>())
+    }
+
     fn compatible_internal(
         &self,
         e: &Expr,
@@ -514,13 +524,13 @@ impl<'s, 'c> ExtSel<'s, 'c> {
                 let Some((x, ..)) = opclause_args(args) else {
                     return false;
                 };
-                if !SCALAR_RESTS.contains(&oprrest(d)) {
+                if !SCALAR_RESTS.contains(&oprrest(d)) || !self.sees(d, args) {
                     return false;
                 }
                 operand(x, cols, exprs)
             }
             Expr::ArrayOp { left, right, op, .. } => {
-                if array_consts(right).is_none() || !SCALAR_RESTS.contains(&oprrest(op)) {
+                if array_consts(right).is_none() || !SCALAR_RESTS.contains(&oprrest(op)) || !self.sees(op, std::slice::from_ref(&**left)) {
                     return false;
                 }
                 operand(strip_relabel(left), cols, exprs)
@@ -529,6 +539,7 @@ impl<'s, 'c> ExtSel<'s, 'c> {
                 if items.is_empty()
                     || !items.iter().all(|(i, _)| matches!(strip_relabel(i), Expr::Const(..)))
                     || !SCALAR_RESTS.contains(&oprrest(&items[0].1))
+                    || !self.sees(&items[0].1, std::slice::from_ref(&**x))
                 {
                     return false;
                 }

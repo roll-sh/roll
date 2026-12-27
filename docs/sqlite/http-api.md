@@ -147,7 +147,7 @@ interface Usage {
   rows_written: number;              // rows inserted, updated or deleted, and their index entries
   commits: number;                   // transactions that wrote
   wakes: number;                     // times it was opened from object storage
-  storage_bytes: number;             // now: data and kept history, not what it shares with its parent
+  storage_bytes: number;             // now: data and kept history. Not what it shares with its parent, until that is gone for good
   by_day: { day: string /* "2026-12-26", UTC */; queries: number; rows_read: number; rows_written: number; commits: number; wakes: number }[]; // days without use are left out
   cost: { storage_usd: number; rows_read_usd: number; rows_written_usd: number; total_usd: number };
 }
@@ -253,6 +253,6 @@ The actions are roll-access's (docs/permissions.md). A member of a database's pr
 | --- | --- |
 | `read` | the lists, one database, its branches, token list, usage and schema; `query` with `read_only: true`; `dump` |
 | `write` | create, branch, change, undelete, `import`; any other `query` |
-| `delete` | delete, restore; a `query` that says `DROP`; `import` of SQL text (with `write`) |
+| `delete` | delete, restore; a `query` that says `DROP` (with `write`); `import` of SQL text (with `write`) |
 | `reveal` | make a token (one with full access needs `write` too). Creating a database or a branch answers its first token only to a caller who may `reveal` too: for another, `auth.token` is `"[redacted]"` |
 | `admin` | revoke a token; `protected` |

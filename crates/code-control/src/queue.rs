@@ -241,6 +241,7 @@ impl Code {
         {
             out.push(Blocker::new("ci", format!("the merge queue is {}", t.said())));
         }
+        out.extend(self.strict_blocker(r, c, settings));
         out.extend(self.review_blockers(r, c, reads));
         out.extend(self.bot_blocker(r, c, reads));
         out.extend(self.leak_blockers(r, c, reads));
@@ -331,7 +332,8 @@ impl Code {
                         Some(Blocker::new("visual", format!("{n} {} it touched {} taken by its preview's run: someone must accept {} as not taken", if n == 1 { "story" } else { "stories" }, if n == 1 { "wasn't" } else { "weren't" }, if n == 1 { "it" } else { "them" })))
                     }
                     // A flow that failed where main's same steps didn't: a broken flow, not a picture.
-                    "changed" if let Some((flow, inn, failed)) = v.flow_failed() => Some(Blocker::new("visual", format!("its flow {flow}{inn} failed at {failed}, where main's doesn't: fix it, or someone else accepts it on its preview"))),
+                    // At which step, not why: a blocker is for every reader.
+                    "changed" if let Some((flow, inn, failed)) = v.flow_failed() => Some(Blocker::new("visual", format!("its flow {flow}{inn} failed at {}, where main's doesn't: fix it, or someone else accepts it on its preview", crate::preview_readers::at_step(failed)))),
                     "changed" => Some(Blocker::new("visual", format!("its pages differ from {} by {:.1}%: someone must accept them on its preview", v.branch, v.percent.max(0.1)))),
                     "accepted" if own(v.by.as_deref()) => Some(Blocker::new("visual", "its visual change was accepted by its own author: someone else must accept it")),
                     "refused" => Some(Blocker::new("visual", format!("{} refused its visual change: push again, or someone accepts it on its preview", v.by.as_deref().unwrap_or("someone")))),
@@ -353,7 +355,8 @@ impl Code {
                 let broke: Vec<String> = e.main_on_change.as_ref().map(|m| m.broke.iter().take(3).map(|(path, status, _)| format!("{path} ({})", if *status == 0 { "no answer".to_string() } else { status.to_string() })).collect()).unwrap_or_default();
                 match e.rehearsal.as_ref().filter(|_| current) {
                     None | Some(crate::model::PreviewRehearsal { ok: None, .. }) => Some(Blocker::new("release", "its release hasn't been rehearsed on today's data at its head yet")),
-                    Some(crate::model::PreviewRehearsal { ok: Some(false), error, .. }) => Some(Blocker::new("release", format!("its release failed on today's data: {}", error.as_deref().unwrap_or("see its preview")))),
+                    // The preview has what the release said.
+                    Some(crate::model::PreviewRehearsal { ok: Some(false), .. }) => Some(Blocker::new("release", "its release failed on today's data: see its preview")),
                     Some(_) if !broke.is_empty() => Some(Blocker::new("release", format!("main's code breaks on its migrated data: {}: expand first, contract in a later change", broke.join(", ")))),
                     Some(_) => None,
                 }
@@ -888,6 +891,8 @@ impl Code {
                 continue;
             };
             let c = self.change_view(c)?;
+            // A blocker throws it out, so this doesn't leave anything to try again.
+            self.prepare_review_fully(&r, &c).await;
             if let Err(blockers) = self.mergeable(&r, &c).await
                 && blockers.iter().any(|b| !queue_wide(&b.kind))
             {
@@ -1208,7 +1213,7 @@ impl Code {
     async fn runs_on(&self, r: &RepoRow, settings: &Settings, cs: &ChangesetId, check: &str, stage: Stage, trusted: bool) -> anyhow::Result<RunsNow> {
         let Some(runner) = self.runner.read().clone() else { return Ok(RunsNow::Unknown) };
         let only: BTreeSet<String> = [check.to_string()].into();
-        let job = Job { repo: r, settings, stage, cs: *cs, trusted, change: None, base: None, only: Some(&only), probe: true, changes: &[], rerun: None };
+        let job = Job { repo: r, settings, stage, cs: *cs, trusted, change: None, base: None, only: Some(&only), probe: true, changes: &[], rerun: None, look: false };
         let timeout = Duration::from_secs(settings.queue.timeout_s);
         let Ok(Ok(checks)) = tokio::time::timeout(timeout, self.ci_check(&job, &*runner, &|| true, &|_| {})).await else { return Ok(RunsNow::Unknown) };
         Ok(if checks.iter().any(|k| k.name == check && k.ran() && !k.decision.as_ref().is_some_and(|d| d.unrunnable)) { RunsNow::Runs } else { RunsNow::Not })
@@ -1287,7 +1292,7 @@ impl Code {
         }
         // The tip is green only when its result was whole and nothing in it was excused.
         if green {
-            self.db.set_last_green(&r.id, &cs_id(&tip))?;
+            self.set_green(r, &tip)?;
         }
         self.db.touch_repo(&r.id)?;
         Ok(true)
@@ -1390,7 +1395,7 @@ impl Code {
             for name in required.iter().filter(|n| !declared.contains(*n)) {
                 let k = match under.removed.and_then(|m| m.get(name)) {
                     Some(Removal { credited: true, why, .. }) => {
-                        let d = crate::model::Decision { kind: crate::model::DecisionKind::Removed, reason: why.clone(), from: None, stage: None, retried: false, errored: false, unrunnable: false, run: None, from_run: None, from_runner: None };
+                        let d = crate::model::Decision { kind: crate::model::DecisionKind::Removed, reason: why.clone(), from: None, stage: None, retried: false, errored: false, unrunnable: false, run: None, from_run: None, from_runner: None, used: None, audit: false };
                         Check { name: name.clone(), status: CheckStatus::Skipped, source: "runner".into(), url: None, summary: Some(why.clone()), started_at: None, finished_at: Some(now()), decision: Some(d), diagnosis: None }
                     }
                     Some(Removal { credited: false, why, .. }) => failure(name.clone(), format!("required by the merge queue (the default branch declares it): {why}")),
@@ -1400,7 +1405,7 @@ impl Code {
                 absent.push(k);
             }
         }
-        let job = Job { repo: r, settings, stage: under.stage, cs: *cs, trusted: under.trusted, change: None, base: under.base, only: run_only.as_ref(), probe: under.probe, changes: under.changes, rerun: None };
+        let job = Job { repo: r, settings, stage: under.stage, cs: *cs, trusted: under.trusted, change: None, base: under.base, only: run_only.as_ref(), probe: under.probe, changes: under.changes, rerun: None, look: false };
         let timeout = Duration::from_secs(settings.queue.timeout_s);
         let mut incomplete = false;
         let mut checks = match tokio::time::timeout(timeout, self.ci_check(&job, &*runner, &|| true, &report)).await {
@@ -1638,7 +1643,7 @@ impl Code {
 
 /// A check roll couldn't run (its side, never the tree's): it excuses, accuses and passes nothing.
 fn errored(name: &str, summary: String) -> Check {
-    let decision = crate::model::Decision { kind: crate::model::DecisionKind::Run, reason: summary.clone(), from: None, stage: None, retried: false, errored: true, unrunnable: false, run: None, from_run: None, from_runner: None };
+    let decision = crate::model::Decision { kind: crate::model::DecisionKind::Run, reason: summary.clone(), from: None, stage: None, retried: false, errored: true, unrunnable: false, run: None, from_run: None, from_runner: None, used: None, audit: false };
     Check { name: name.into(), status: CheckStatus::Failure, source: "runner".into(), url: None, summary: Some(summary), started_at: None, finished_at: Some(now()), decision: Some(decision), diagnosis: None }
 }
 

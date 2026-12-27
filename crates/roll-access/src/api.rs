@@ -280,6 +280,25 @@ pub(crate) fn operator_only(access: &Access, ext: &Extensions, what: &str) -> cr
     }
 }
 
+/// [`operator_only`] for a change to who gets in, what decides about tokens or where the record
+/// goes: an admin's session makes it only while it proved who it is lately ([`lately`]).
+pub(crate) fn operator_lately(access: &Access, ext: &Extensions, what: &str) -> crate::Result<()> {
+    operator_only(access, ext, what)?;
+    lately(ext, what)
+}
+
+/// Sudo mode (docs/accounts.md) for a session: 403 `reauth_required` unless it proved who it is in
+/// the last two hours (`SignedIn::fresh_until`, read by the gate together with the session). The
+/// operator's token has no session and passes.
+pub(crate) fn lately(ext: &Extensions, what: &str) -> crate::Result<()> {
+    match ext.get::<roll_auth::SignedIn>() {
+        Some(u) if !u.fresh_at(code_sql::now_ms()) => {
+            Err(Error::ReauthRequired(format!("confirm it's you first (on your account page, or GET /v1/accounts/me/reauth): to {what}, sign in or confirm it's you in the last two hours")))
+        }
+        _ => Ok(()),
+    }
+}
+
 async fn me(State(a): S, ext: Extensions) -> crate::Result<Json<Value>> {
     Ok(Json(match who(&a, &ext)? {
         // A signed-in admin acts as the operator, and is still who they are (what they approved).
@@ -303,7 +322,7 @@ async fn me(State(a): S, ext: Extensions) -> crate::Result<Json<Value>> {
         }
         // What a user's tokens can reach: what their session can (docs/accounts.md).
         // `approve_people`: what in their tokens waits for an admin (the builder and consent say so first).
-        Who::User(u) => json!({ "kind": "user", "user": { "id": u.user, "handle": u.handle }, "reach": USER_REACH, "approve_people": a.policy_now().approve_people, "locked": a.config.locked }),
+        Who::User(u) => json!({ "kind": "user", "user": { "id": u.user, "handle": u.handle }, "reach": USER_REACH, "approve_people": a.policy_now()?.approve_people, "locked": a.config.locked }),
     }))
 }
 
@@ -408,7 +427,7 @@ async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Res
     }
     let now = code_sql::now_ms();
     let at = crate::parse_at(c.at.as_deref(), now)?;
-    let policy = a.policy_now();
+    let policy = a.policy_now()?;
     let with = crate::decide::With { policy: &policy, quotas: true, unusual: true, rules_of: None };
     use crate::decide::Subject;
     let subject = match (&who, &c.token, c.rules.clone()) {
@@ -648,7 +667,9 @@ async fn checkup(State(a): S, ext: Extensions) -> crate::Result<Json<Value>> {
     let who = who(&a, &ext)?;
     // Whoever sees every token also sees the reseal after a deployment-key rotation (`reseal.rs`):
     // whether what roll-access keeps sealed still needs the previous key. `null` without a key.
+    // And the policy's entries that don't do what they say.
     let whole = who.mine().is_none();
+    let policy = a.policy_now()?;
     let (found, reseal) = blocking(a.clone(), move |a| {
         let reseal = if whole {
             a.resealed()?.map(|r| {
@@ -680,6 +701,7 @@ async fn checkup(State(a): S, ext: Extensions) -> crate::Result<Json<Value>> {
     let mut out = json!({ "computed_at": found.computed_at, "tokens": found.rows });
     if whole {
         out["reseal"] = json!(reseal);
+        out["policy"] = json!(crate::never_match::policy(&policy));
     }
     Ok(Json(out))
 }
@@ -700,7 +722,7 @@ pub(crate) struct CheckupRows {
 /// query per token) is the token's last stored check ([`Access::checkup_scan`]), when it's still
 /// live with the rules it was checked with.
 pub(crate) fn checkup_rows(a: &Access, who: &Who) -> crate::Result<CheckupRows> {
-    let policy = a.policy_now();
+    let policy = a.policy_now()?;
     let now = code_sql::now_ms();
     let counts = a.store.network_counts()?;
     let machines: std::collections::HashMap<String, crate::store::ListedClient> = a.store.machine_clients()?.into_iter().map(|c| (c.grant_id.clone(), c)).collect();
@@ -846,11 +868,12 @@ impl Access {
         }
         // A product's own token for its caller names no rate: the policy's cap is set on it.
         let mut new = new;
-        new.rate_per_minute = self.within_rate(new.rate_per_minute);
+        new.rate_per_minute = self.within_rate(new.rate_per_minute)?;
         self.create_for(ext, new).await
     }
 
     async fn create_for(self: &Arc<Self>, ext: &Extensions, mut new: NewGrant) -> crate::Result<(crate::store::Grant, String)> {
+        crate::never_match::check(&new.rules, &Scope::default())?;
         // Sudo mode (docs/accounts.md): a token made from a person's session (theirs, or an
         // admin's acting as the operator) needs a recent proof, so a stolen cookie can't mint a
         // long-lived token. One a token makes is within that token; the operator's has no session.
@@ -866,7 +889,7 @@ impl Access {
         // token makes is within that token, which was approved).
         // A decoy allows nothing, so nothing about it waits for an admin.
         let asker = match &who {
-            Who::User(u) if !new.decoy && self.policy_now().needs_approval(&new.rules, new.ask_otherwise) => Some(u.handle.clone()),
+            Who::User(u) if !new.decoy && self.policy_now()?.needs_approval(&new.rules, new.ask_otherwise) => Some(u.handle.clone()),
             _ => None,
         };
         new.pending = asker.is_some();
@@ -894,7 +917,7 @@ impl Access {
         }
         // A decoy allows nothing, so it isn't asked for a rate: it gets the cap.
         if new.decoy {
-            new.rate_per_minute = self.within_rate(new.rate_per_minute);
+            new.rate_per_minute = self.within_rate(new.rate_per_minute)?;
         }
         self.meets_policy(&new.rules, new.expires_at, new.rate_per_minute)?;
         let made = blocking(self.clone(), move |a| a.store.create(&new, GrantKind::Token, &by, None, user.as_deref())).await?;
@@ -1036,6 +1059,9 @@ async fn update(State(a): S, ext: Extensions, Path(id): Path<String>, body: axum
     if target.pending && (change.rules.is_some() || change.ask_otherwise.is_some()) {
         return Err(Error::Conflict("it waits for an admin's approval: its rules can't change until they decide (revoke it and make another)".into()));
     }
+    if let Some(rules) = &change.rules {
+        crate::never_match::check(rules, &target.rules)?;
+    }
     let person = matches!(who, Who::User(_));
     let who_handle = match &who {
         Who::User(u) => Some(u.handle.clone()),
@@ -1071,7 +1097,7 @@ async fn update(State(a): S, ext: Extensions, Path(id): Path<String>, body: axum
     };
     let again = person
         && (change.rules.is_some() || change.ask_otherwise.is_some())
-        && a.policy_now().needs_approval(change.rules.as_ref().unwrap_or(&target.rules), change.ask_otherwise.unwrap_or(target.ask_otherwise));
+        && a.policy_now()?.needs_approval(change.rules.as_ref().unwrap_or(&target.rules), change.ask_otherwise.unwrap_or(target.ask_otherwise));
     let mut change = change;
     if again {
         change.pending = Some(true);
@@ -1357,8 +1383,11 @@ async fn approvals(State(a): S, ext: Extensions, Query(q): Query<ApprovalsQuery>
         let mut list: Vec<_> = a.store.approvals(state.as_deref(), grants.as_deref(), limit)?.into_iter().map(|x| a.gated(x)).collect();
         // A person also sees what roll's policy names them to approve.
         if let Some(user) = me.filter(|_| state.as_deref().is_none_or(|s| s == "pending")) {
-            let named: Vec<_> = a.store.approvals(Some("pending"), None, 200)?.into_iter().filter(|x| a.names_approver(x, &user) && !list.iter().any(|l| l.id == x.id)).map(|x| a.gated(x)).collect();
-            list.extend(named);
+            for x in a.store.approvals(Some("pending"), None, 200)? {
+                if a.names_approver(&x, &user)? && !list.iter().any(|l| l.id == x.id) {
+                    list.push(a.gated(x));
+                }
+            }
             list.sort_by_key(|x| std::cmp::Reverse(x.created_at));
             list.truncate(limit);
         }
@@ -1419,7 +1448,7 @@ async fn may_decide(a: &Arc<Access>, ext: &Extensions, id: &str) -> crate::Resul
             // Their own tokens', those roll's policy names them to approve, and their own
             // elevation (which someone else approves: decided, it says so).
             let own_elevation = found.grant_id == crate::store::session_of(&u.user);
-            if own_elevation || grants_of(a, &u.user).await?.contains(&found.grant_id) || a.names_approver(&found, &u.user) { Ok(u.user) } else { Err(Error::NotFound(format!("no approval {id}"))) }
+            if own_elevation || grants_of(a, &u.user).await?.contains(&found.grant_id) || a.names_approver(&found, &u.user)? { Ok(u.user) } else { Err(Error::NotFound(format!("no approval {id}"))) }
         }
     }
 }
@@ -1440,7 +1469,7 @@ async fn approval(State(a): S, ext: Extensions, Path(id): Path<String>, Query(q)
         Who::User(_) => false,
     };
     let not_mine = match who.mine() {
-        Some(user) => found.grant_id != crate::store::session_of(user) && !grants_of(&a, user).await?.contains(&found.grant_id) && !a.names_approver(&found, user),
+        Some(user) => found.grant_id != crate::store::session_of(user) && !grants_of(&a, user).await?.contains(&found.grant_id) && !a.names_approver(&found, user)?,
         None => false,
     };
     if hidden || not_mine {
@@ -1496,10 +1525,11 @@ async fn approve(State(a): S, ext: Extensions, Path(id): Path<String>, body: axu
     let factor = proved_factor(&a, &ext, &id, ap.proof.as_ref()).await?;
     let decided = blocking(a.clone(), move |a| a.decide(&id, true, &by, None, factor)).await?;
     a.changed(&decided);
-    // Checked again now it's decided: a gate added meanwhile means it was approved once. A
+    // Checked again now it's decided: a gate added meanwhile, or a policy that can't be read now,
+    // means it was approved once. A
     // remembered rule was set by this approval, the one with the proof; the requests it lets
     // through later ask nobody.
-    if let Some((grant, rules, until)) = remembered.filter(|_| decided.state == "approved" && a.policy().gates(&decided).is_empty()) {
+    if let Some((grant, rules, until)) = remembered.filter(|_| decided.state == "approved" && a.policy_stored().is_ok_and(|p| p.gates(&decided).is_empty())) {
         let apr = decided.id.clone();
         blocking(a.clone(), move |a| a.store.remember(&grant, &rules, until, &apr)).await?;
     }
@@ -1610,7 +1640,7 @@ async fn remembered(a: &Arc<Access>, id: &str, remember: Option<&str>) -> crate:
     }
     // What needs several people is approved once each time: a rule for a while would let the next
     // ones through with fewer.
-    if let Some(g) = a.policy().gates(&found).first() {
+    if let Some(g) = a.policy_stored()?.gates(&found).first() {
         return Err(Error::BadRequest(format!("roll's policy asks {} people to approve this: approve it once", g.approvals)));
     }
     // About one resource, as a rule would name it: not something new, not several links at once.
@@ -1677,7 +1707,7 @@ async fn remembered(a: &Arc<Access>, id: &str, remember: Option<&str>) -> crate:
     // it, so the next call doesn't ask about half of it.
     let mut rules = vec![rule];
     let lends = catalog::find(&found.method, &found.route, &found.path).is_some_and(|f| f.row.product != "secrets");
-    for own in other_rules(a, &found, &grant) {
+    for own in other_rules(a, &found, &grant)? {
         if let Some(why) = never_kept(&own, lends, until) {
             return Err(Error::BadRequest(why.into()));
         }
@@ -1685,7 +1715,7 @@ async fn remembered(a: &Arc<Access>, id: &str, remember: Option<&str>) -> crate:
             return Err(Error::BadRequest(format!("this request can't be remembered ({p}): approve it once")));
         }
         // What roll's policy asks several people for (or asks again) is approved once each time.
-        if a.policy().asks_again(&own) {
+        if a.policy_stored()?.asks_again(&own) {
             return Err(Error::BadRequest(format!("roll's policy asks again for {} on {}: approve it once", own.actions.keys().map(|a| a.as_str()).collect::<Vec<_>>().join(", "), own.product)));
         }
         rules.push(own);
@@ -1710,15 +1740,15 @@ async fn remembered(a: &Arc<Access>, id: &str, remember: Option<&str>) -> crate:
 /// worked out again from the token as it is now): none for what the token allows already, its
 /// temporary rules included, nor for what names no resource of its own (something new), which as a
 /// rule would reach every one.
-fn other_rules(a: &Access, found: &crate::store::Approval, grant: &crate::store::Grant) -> Vec<roll_auth::scope::Rule> {
-    let policy = a.policy_now();
+fn other_rules(a: &Access, found: &crate::store::Approval, grant: &crate::store::Grant) -> crate::Result<Vec<roll_auth::scope::Rule>> {
+    let policy = a.policy_now()?;
     let now = grant.effective_rules(code_sql::now_ms(), |r| policy.asks_again(r));
-    found
+    Ok(found
         .others()
         .filter(|r| matches!(r.resources, roll_auth::scope::Resources::Some(_)))
         .filter(|r| !now.covers(&roll_auth::scope::Scope(vec![(*r).clone()])))
         .cloned()
-        .collect()
+        .collect())
 }
 
 /// Why `rule`, something an approval covers besides what it's about, isn't remembered until then:
@@ -1856,6 +1886,7 @@ async fn request_access(State(a): S, ext: Extensions, Json(r): Json<AccessReques
     if let Some(p) = roll_auth::scope::Scope(vec![rule.clone()]).problems().first() {
         return Err(Error::BadRequest(format!("this can't be a rule: {p}")));
     }
+    crate::never_match::check(&Scope(vec![rule.clone()]), &grant.rules)?;
     let request_hash = crate::hash(&format!("access request\n{}\n{}", serde_json::to_string(&rule).unwrap_or_default(), r.for_));
     // The same request again is the one already waiting.
     let (a2, gid, h2) = (a.clone(), grant.id.clone(), request_hash.clone());
@@ -1870,7 +1901,7 @@ async fn request_access(State(a): S, ext: Extensions, Json(r): Json<AccessReques
     let args = json!({ "for": r.for_, "reason": reason });
     let (env, path, index) = (r.environment.clone(), r.path.clone(), r.index.clone());
     let (product, action, g2) = (r.product.clone(), r.action.as_str().to_string(), grant.clone());
-    let wait_ms = a.policy_now().approval_wait_ms(&product, &action, env.as_deref());
+    let wait_ms = a.policy_now()?.approval_wait_ms(&product, &action, env.as_deref());
     let asked = blocking(a.clone(), move |a| {
         a.store.ask(crate::store::Ask {
             grant: &g2,
@@ -1881,7 +1912,7 @@ async fn request_access(State(a): S, ext: Extensions, Json(r): Json<AccessReques
             route: "/v1/access/requests",
             path: "/v1/access/requests",
             query: None,
-            summary,
+            summary: crate::one_line(&summary),
             args,
             tool: None,
             request_hash,
@@ -1921,7 +1952,7 @@ async fn notify(State(a): S, ext: Extensions) -> crate::Result<Json<Value>> {
 }
 
 async fn set_notify(State(a): S, ext: Extensions, Json(v): Json<Value>) -> crate::Result<Json<Value>> {
-    operator_only(&a, &ext, "choose where approvals go")?;
+    operator_lately(&a, &ext, "choose where approvals go")?;
     let chat = &v["chat"];
     let short = |v: &Value| v.as_str().is_some_and(|i| i.len() <= 64 && !i.is_empty());
     let id = |v: &Value| short(v) && v.as_str().is_some_and(|i| i.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)));
@@ -1971,7 +2002,7 @@ async fn sinks(State(a): S, ext: Extensions) -> crate::Result<Json<Value>> {
 }
 
 async fn create_sink(State(a): S, ext: Extensions, body: axum::body::Bytes) -> crate::Result<Response> {
-    operator_only(&a, &ext, "send the audit log somewhere")?;
+    operator_lately(&a, &ext, "send the audit log somewhere")?;
     let n: crate::sinks::NewSink = serde_json::from_slice(&body).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?;
     let by = actor(&ext);
     let (sink, secret) = blocking(a, move |a| a.create_sink(n, &by)).await?;
@@ -1987,46 +2018,63 @@ async fn retry_sink(State(a): S, ext: Extensions, Path(id): Path<String>) -> cra
 /// An admin skips the batch a failed sink holds (a receiver that refuses it for good): it never
 /// gets those rows. The operator's alone, and audited as a change (`skip_sink_batch`).
 async fn skip_sink(State(a): S, ext: Extensions, Path(id): Path<String>) -> crate::Result<Json<Value>> {
-    operator_only(&a, &ext, "skip an audit sink's batch")?;
+    operator_lately(&a, &ext, "skip an audit sink's batch")?;
     let skipped = blocking(a, move |a| a.skip_sink(&id)).await?;
     Ok(Json(json!({ "skipped": skipped })))
 }
 
 async fn delete_sink(State(a): S, ext: Extensions, Path(id): Path<String>) -> crate::Result<StatusCode> {
-    operator_only(&a, &ext, "stop sending the audit log")?;
+    operator_lately(&a, &ext, "stop sending the audit log")?;
     blocking(a, move |a| a.delete_sink(&id)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// The operator's rules for every grant: `{max_days, require_expiry}`.
 async fn policy(State(a): S) -> crate::Result<Json<Value>> {
-    Ok(Json(json!(blocking(a, |a| Ok(a.policy())).await?)))
+    Ok(Json(json!(blocking(a, |a| a.policy_followed()).await?)))
 }
 
 async fn set_policy(State(a): S, ext: Extensions, Json(mut p): Json<crate::Policy>) -> crate::Result<Json<Value>> {
-    operator_only(&a, &ext, "set roll's token policy")?;
+    operator_lately(&a, &ext, "set roll's token policy")?;
     if let Some(problem) = p.problems() {
         return Err(Error::BadRequest(problem));
     }
+    let break_glass = roll_auth::Operator::on(&ext) && ext.get::<roll_auth::SignedIn>().is_none() && roll_auth::Grant::on(&ext).is_none();
+    // What's stored now, never what this server read before: without it nobody can tell whether a
+    // guardrail goes. One no server understands is replaced with the operator's own token.
+    let was = match blocking(a.clone(), |a| a.policy_followed()).await {
+        Err(Error::Code(_, crate::POLICY_UNREADABLE, _)) if break_glass => crate::Policy::default(),
+        r => r?,
+    };
+    // A repo it names is that repo from here on, whatever it's called later (follow.rs).
+    let before = was.repos.clone();
+    let mut p = blocking(a.clone(), move |a| {
+        a.follow_new(&mut p, &before);
+        Ok(p)
+    })
+    .await?;
+    if let Some(problem) = p.untold_guardrail(&was) {
+        return Err(Error::BadRequest(problem));
+    }
+    crate::never_match::check_policy(&p, &was)?;
     // When reviews were turned on is roll's to say: kept while they stay on, now when they start.
-    let was = blocking(a.clone(), |a| Ok(a.policy())).await?;
     if let Some(r) = p.reviews.as_mut() {
-        r.since = was.reviews.and_then(|w| w.since).or(Some(code_sql::now_ms()));
+        r.since = was.reviews.as_ref().and_then(|w| w.since).or(Some(code_sql::now_ms()));
     }
     // Guardrails bind admins, so an admin (or whoever holds their session) only adds them: taking
     // one away, changing one, or exempting admins is the operator's own token's, as break-glass.
-    let break_glass = roll_auth::Operator::on(&ext) && ext.get::<roll_auth::SignedIn>().is_none() && roll_auth::Grant::on(&ext).is_none();
-    if !break_glass && p.loosens_guardrails(&blocking(a.clone(), |a| Ok(a.policy())).await?) {
+    // Read again: looking up a repo may have taken seconds, and one may have been added meanwhile.
+    if !break_glass && p.loosens_guardrails(&blocking(a.clone(), |a| a.policy_stored()).await?) {
         return Err(Error::Forbidden("only the operator's own token (ROLL_ADMIN_TOKEN) removes or changes a guardrail, or exempts admins from them: an admin can add guardrails".into()));
     }
     // With no accounts, only the operator's token decides: a rule must name it.
     if a.people.get().is_none() && p.approval_rules.iter().any(|r| r.approvers.is_none()) {
         return Err(Error::BadRequest("roll has no accounts here, so only the operator's token decides: an approval rule names its approvers (\"operator\")".into()));
     }
-    let v = json!(p);
-    blocking(a.clone(), move |a| a.store.set_setting("policy", &v)).await?;
+    let v = p.clone();
+    blocking(a.clone(), move |a| a.store.set_policy(&v, None)).await?;
     // This node sees it at once; the others within seconds.
-    let _ = blocking(a, |a| Ok(a.policy())).await;
+    a.keep_policy(p.clone());
     Ok(Json(json!(p)))
 }
 
@@ -2060,7 +2108,7 @@ async fn activity(State(a): S, ext: Extensions, Query(q): Query<ActivityQuery>) 
 /// for a leak, the checkup's news about one).
 async fn alerts(State(a): S, ext: Extensions, Query(q): Query<AlertsQuery>) -> crate::Result<Json<Value>> {
     let theirs = who(&a, &ext)?.mine().map(str::to_string);
-    // The newest few (the access page): oldest first, the caller's own.
+    // The newest few (the Connections page): oldest first, the caller's own.
     if let Some(n) = q.last {
         if q.after.is_some() || q.latest.is_some() || !(1..=100).contains(&n) {
             return Err(Error::BadRequest("last is 1-100, alone".into()));
@@ -2310,7 +2358,7 @@ async fn client(State(a): S, ext: Extensions, Path(id): Path<String>) -> crate::
         out["logo"] = json!(logo);
     }
     // The consent screen says so before a person fills it in.
-    if !a.policy_now().allows_client(&c) {
+    if !a.policy_now()?.allows_client(&c) {
         out["not_allowed"] = json!(crate::evaluate::CLIENT_NOT_ALLOWED);
     }
     Ok(Json(out))

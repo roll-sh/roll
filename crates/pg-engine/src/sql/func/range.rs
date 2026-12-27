@@ -298,11 +298,16 @@ fn subdiff(a: &[Value], _: &FnCtx) -> Result<Value> {
             Value::Int8(i) => *i as f64,
             Value::Date(d) => *d as f64,
             Value::Numeric(n) => n.to_f64(),
-            Value::Timestamp(t) | Value::Timestamptz(t) => *t as f64 / 1_000_000.0,
+            Value::Timestamp(t) | Value::Timestamptz(t) => *t as f64,
             v => v.as_f64().unwrap_or(0.0),
         }
     };
-    Ok(Value::Float8(f(&a[0]) - f(&a[1])))
+    // (Subtracted in the type's own units, then made a float8 or seconds: rounded once.)
+    Ok(Value::Float8(match (&a[0], &a[1]) {
+        (Value::Numeric(x), Value::Numeric(y)) => x.sub(y).to_f64(),
+        (Value::Timestamp(_) | Value::Timestamptz(_), _) => (f(&a[0]) - f(&a[1])) / 1_000_000.0,
+        (x, y) => f(x) - f(y),
+    }))
 }
 
 // ── multirange operators ──

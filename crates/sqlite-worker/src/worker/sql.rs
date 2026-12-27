@@ -9,13 +9,13 @@ use std::time::{Duration, Instant};
 
 /// PRAGMAs a tenant may use besides those the file answers (`vfs::ANSWERED`): about the database, ...
 const TELLING: &[&str] = &[
-    "application_id", "auto_vacuum", "collation_list", "compile_options", "data_version", "database_list", "encoding", "foreign_key_check", "foreign_key_list", "freelist_count", "function_list",
+    "application_id", "collation_list", "compile_options", "data_version", "database_list", "foreign_key_check", "foreign_key_list", "freelist_count", "function_list",
     "incremental_vacuum", "index_info", "index_list", "index_xinfo", "integrity_check", "module_list", "optimize", "page_count", "pragma_list", "quick_check", "schema_version", "table_info", "table_list", "table_xinfo",
     "user_version", "wal_checkpoint",
 ];
-/// ... and about the connection only.
+/// ... and about the connection only: whatever SQLite sets on it while it prepares the PRAGMA, though it may be the database's in the end.
 const SETTING: &[&str] = &[
-    "analysis_limit", "automatic_index", "busy_timeout", "case_sensitive_like", "cell_size_check", "defer_foreign_keys", "foreign_keys", "full_column_names", "ignore_check_constraints", "legacy_alter_table", "recursive_triggers",
+    "analysis_limit", "auto_vacuum", "automatic_index", "busy_timeout", "case_sensitive_like", "cell_size_check", "defer_foreign_keys", "encoding", "foreign_keys", "full_column_names", "ignore_check_constraints", "legacy_alter_table", "recursive_triggers",
     "reverse_unordered_selects", "secure_delete", "short_column_names",
 ];
 
@@ -96,14 +96,16 @@ impl Sql {
     }
 
     /// Run a statement and send its rows.
-    pub fn execute(&self, s: &Statement, b: &Bounds, fresh: Option<Counts>) -> Result<Done, SqlError> {
+    pub fn execute(&self, s: &Statement, b: &Bounds, fresh: Option<Counts>, most: u32) -> Result<Done, SqlError> {
         self.begin(Some(b), fresh);
+        self.at_most(most);
         self.one(s, b).map(Done::Ran)
     }
 
     /// Run every statement of a text, up to the first that fails.
-    pub fn sequence(&self, sql: &str, b: &Bounds, fresh: Option<Counts>) -> Result<Done, SqlError> {
+    pub fn sequence(&self, sql: &str, b: &Bounds, fresh: Option<Counts>, most: u32) -> Result<Done, SqlError> {
         self.begin(Some(b), fresh);
+        self.at_most(most);
         let text = no_nul(sql)?;
         let mut at = 0;
         let mut all = Ran::default();
@@ -140,11 +142,20 @@ impl Sql {
         State { autocommit: unsafe { sys::get_autocommit(self.db) } != 0, writing: c.writing(), session: c.session, counts, version: c.version }
     }
 
+    fn at_most(&self, pages: u32) {
+        let c = self.connection();
+        if c.most != pages {
+            c.most = pages;
+            unsafe { sys::max_pages(self.db, pages) };
+        }
+    }
+
     fn begin(&self, b: Option<&Bounds>, fresh: Option<Counts>) {
         let c = self.connection();
         c.deadline = Instant::now() + b.map_or(Duration::from_secs(10), |b| Duration::from_millis(b.time_ms));
         (c.error, c.pragma) = (None, None);
-        c.read_only = b.is_none_or(|b| b.read_only);
+        // (What is only described doesn't run.)
+        c.read_only = b.is_some_and(|b| b.read_only);
         if let Some(c) = fresh {
             unsafe { sys::set_counts(self.db, c.last_insert_rowid, c.changes, c.total_changes) };
         }
@@ -376,6 +387,7 @@ impl Sql {
             (Some(message), _) => message,
             (None, ffi::SQLITE_INTERRUPT) if c.stop() => "the statement ran longer than it may".into(),
             (None, ffi::SQLITE_NOMEM) => format!("out of memory: a database's statements have {} MB together", c.shared.limits.heap_bytes >> 20),
+            (None, ffi::SQLITE_FULL) if c.most < c.shared.limits.max_pages => wire::FULL.into(),
             _ => unsafe { sys::text(sys::errmsg(self.db)) }.unwrap_or_default(),
         };
         SqlError { code, message }
@@ -430,6 +442,11 @@ unsafe extern "C" fn on_authorize(p: *mut c_void, action: c_int, a: *const c_cha
             }
             let main = schema.as_deref().is_none_or(|s| s.eq_ignore_ascii_case("main"));
             let allowed = if vfs::ANSWERED.contains(&name) { main } else { TELLING.contains(&name) || SETTING.contains(&name) } && !(name == "schema_version" && b.is_some());
+            // (It's for a later VACUUM, and SQLite says nothing.)
+            if name == "auto_vacuum" && b.is_some() && c.read_only {
+                c.error = Some("attempt to write a readonly database".into());
+                return ffi::SQLITE_DENY;
+            }
             if !allowed {
                 c.error = Some(format!("PRAGMA {name}{} can't be used here", if b.is_some() { " = …" } else { "" }));
             }

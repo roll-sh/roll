@@ -177,7 +177,9 @@ async fn silence(node: &Node, sql: &str) -> (Duration, Duration, String) {
     longest.store(0, Relaxed);
     let mut s = node.session(Some("test")).await;
     let began = Instant::now();
-    let said = run(&mut s, sql).await;
+    // On the one worker there is, which what takes long may hand on; the test itself has a thread of its own.
+    let asked = sql.to_string();
+    let said = tokio::spawn(async move { run(&mut s, &asked).await }).await.unwrap();
     let took = began.elapsed();
     tokio::time::sleep(Duration::from_millis(5)).await;
     beat.abort();
@@ -187,13 +189,17 @@ async fn silence(node: &Node, sql: &str) -> (Duration, Duration, String) {
 }
 
 /// On one thread, as each statement has one of the node's two.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_statement_gives_way_to_others() {
     let n = Node::start().await;
     let mut s = n.session(Some("test")).await;
     run(&mut s, &format!("CREATE TABLE t (id INT PRIMARY KEY, k INT); SET cte_max_recursion_depth = 100000; INSERT INTO t {} SELECT n, n FROM q", numbers(2000))).await;
+    let wide: Vec<String> = (0..1000).map(|n| format!("a_column_{n} INT")).collect();
+    run(&mut s, &format!("CREATE TABLE w (id INT PRIMARY KEY, {})", wide.join(", "))).await;
+    let subqueries: Vec<String> = (0..3000).map(|n| format!("(SELECT a_column_{} FROM w WHERE id = {n})", n % 1000)).collect();
     let mut worst = Duration::ZERO;
     for q in [
+        format!("SELECT COALESCE({})", subqueries.join(", ")),
         "SELECT COUNT(*) FROM t a, t b".to_string(),
         "SET max_execution_time = 100; SELECT COUNT(*) FROM t a, t b WHERE a.k + b.k = 7".to_string(),
         format!("SET cte_max_recursion_depth = 100000; {} SELECT COUNT(*), MAX(s) FROM (SELECT SUM(n) OVER (ORDER BY n ROWS BETWEEN 10000 PRECEDING AND CURRENT ROW) AS s FROM q) x", numbers(20000)),
@@ -335,4 +341,14 @@ async fn nothing_panics() {
     let mut s = node.session(Some("test")).await;
     let after = run(&mut s, "SELECT * FROM t").await;
     assert!(bad.is_empty(), "{}\nafterwards: {after}", bad.join("\n"));
+}
+
+/// Many texts made of each of many rows, and very many of one: small ones that are much together.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_values_of_a_row() {
+    let n = Node::start().await;
+    let list: Vec<String> = (0..4000).map(|i| format!("REPEAT(CHAR(65 + n % 26), {})", 900 + i % 50)).collect();
+    let (rows, ..) = peak(&n, &format!("{} SELECT {} FROM q", numbers(200), list.join(", "))).await;
+    let (arrays, ..) = peak(&n, &format!("SET cte_max_recursion_depth = 1000000; {} SELECT JSON_LENGTH(JSON_ARRAYAGG(n)) FROM q", numbers(300_000))).await;
+    assert!(rows < MOST && arrays < MOST, "200 rows of 4,000 texts take {rows} MB, an array of 300,000 numbers {arrays} MB");
 }

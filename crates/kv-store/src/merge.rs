@@ -77,6 +77,8 @@ pub struct RunHead {
     rows: Range<usize>,
     /// Blocks to read at once when one isn't in memory.
     window: usize,
+    /// It grows to so much.
+    most: usize,
     keep: bool,
     /// Of a transaction's own: versions are its changes' numbers. The numbers undone since.
     own: Option<Arc<Vec<(u64, u64)>>>,
@@ -109,9 +111,18 @@ impl Head {
             block: None,
             rows: 0..0,
             window: window.clamp(1, MAX_WINDOW),
+            most: MAX_WINDOW,
             keep: true,
             own: None,
         })
+    }
+
+    /// Everything of it is read once, `window` blocks at a time, and none of it stays in the cache.
+    pub fn for_all_of_it(mut self, window: usize) -> Self {
+        if let Head::Run(r) = &mut self {
+            (r.window, r.most, r.keep) = (window, window, false);
+        }
+        self
     }
 
     /// A run a transaction spilled, without the changes numbered in `undone`.
@@ -129,15 +140,11 @@ impl Head {
         Self::mem(mem.clone(), &Bytes::new(), &to, false, 1024)
     }
 
-    /// For compaction: leaves the cache alone.
-    pub fn whole_run(run: Run) -> Self {
+    /// For compaction: leaves the cache alone, and reads `window` blocks at a time.
+    pub fn whole_run(run: Run, window: usize) -> Self {
         let from = run.first().map_or_else(Bytes::new, |t| t.meta.first.clone());
         let to = run.last().map_or_else(Bytes::new, |t| crate::after(&t.meta.last));
-        let mut h = Self::run(run, &from, &to, false, 64);
-        if let Head::Run(r) = &mut h {
-            r.keep = false;
-        }
-        h
+        Self::run(run, &from, &to, false, window).for_all_of_it(window)
     }
 
     /// It has no row at hand, and may have more.
@@ -251,7 +258,7 @@ impl RunHead {
                         if self.backward {
                             got.reverse();
                         }
-                        self.window = (self.window * 2).min(MAX_WINDOW);
+                        self.window = (self.window * 2).min(self.most);
                         self.ahead = got.into();
                         self.ahead.pop_front().expect("at least one was asked for")
                     }

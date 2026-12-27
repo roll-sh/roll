@@ -15,7 +15,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -37,7 +37,7 @@ pub struct Catalog {
     /// The last table id given to anybody.
     given_id: Mutex<u32>,
     /// Temporary tables that a crash left are gone.
-    pub swept: AtomicBool,
+    pub swept: tokio::sync::OnceCell<()>,
     /// When a table got other rows or a new index, by name: a snapshot from before hasn't got them. Kept
     /// for as long as the engine is open, which is as long as a transaction can be.
     moved: Mutex<HashMap<Name, Instant>>,
@@ -47,7 +47,7 @@ pub struct Catalog {
 
 impl Catalog {
     pub fn new(db: Db) -> Catalog {
-        Catalog { db, schemas: Mutex::default(), relations: Mutex::default(), children: Mutex::default(), routines: Mutex::default(), counts: Mutex::default(), swept: AtomicBool::new(false), changes: AtomicU64::new(0), given_id: Mutex::new(0), moved: Mutex::default() }
+        Catalog { db, schemas: Mutex::default(), relations: Mutex::default(), children: Mutex::default(), routines: Mutex::default(), counts: Mutex::default(), swept: Default::default(), changes: AtomicU64::new(0), given_id: Mutex::new(0), moved: Mutex::default() }
     }
 
     pub async fn schema(&self, name: &str) -> Result<Option<Arc<Schema>>> {
@@ -332,8 +332,7 @@ impl Change<'_> {
 
     pub async fn drop_table(&mut self, t: &Table) -> Result<()> {
         self.link(t, false).await?;
-        self.drop_rows(t)?;
-        self.tx.load(keys::stats(t.id).into(), None).await.map_err(from_store)?;
+        self.drop_rows(t).await?;
         self.forget(&t.schema, &t.name).await
     }
 
@@ -347,13 +346,28 @@ impl Change<'_> {
         self.write(keys::unfinished(table, index), there.then_some(&(table, index))).await
     }
 
+    /// One of the two notes is there, whatever this process believes.
+    pub async fn is_marked(&self, key: Vec<u8>) -> Result<bool> {
+        Ok(self.tx.get(&key).await.map_err(from_store)?.is_some())
+    }
+
     /// A table is as good as new to a snapshot from before, whatever changed.
     pub fn made_anew(&mut self, n: Name) {
         self.moved.push(n);
     }
 
+    /// What was counted of a table whose id nobody will use again: its rows, and the numbers it gave.
+    pub async fn drop_counts(&self, table: u32) -> Result<()> {
+        self.tx.load(keys::stats(table).into(), None).await.map_err(from_store)?;
+        for counter in [table as u64, table as u64 | crate::statement::HIDDEN] {
+            self.tx.drop_counter(counter).await.map_err(from_store)?;
+        }
+        Ok(())
+    }
+
     /// Every row and index entry of a table whose id nobody will use again.
-    pub fn drop_rows(&self, t: &Table) -> Result<()> {
+    pub async fn drop_rows(&self, t: &Table) -> Result<()> {
+        self.drop_counts(t.id).await?;
         for i in &t.indexes {
             self.drop_index(t.id, i.id)?;
         }

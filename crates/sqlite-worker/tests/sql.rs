@@ -11,7 +11,7 @@ use std::time::Duration;
 
 test_worker!();
 
-const BOUNDS: Bounds = Bounds { read_only: false, time_ms: 20_000, answer_bytes: 32 << 20, truncate: false };
+const BOUNDS: Bounds = Bounds { read_only: false, time_ms: 60_000, answer_bytes: 32 << 20, truncate: false };
 
 async fn open(change: impl FnOnce(&mut Config)) -> Arc<Db> {
     let mut cfg = Config::new(Program::test());
@@ -320,12 +320,70 @@ async fn a_connection_leaves_nothing_to_the_next() {
     c.go_on_from(counts);
     assert_eq!(one(&mut c, all).await, text("50 1 1"));
     // Every setting stays with who made it.
-    for setting in ["analysis_limit = 7", "recursive_triggers = 1", "busy_timeout = 1"] {
+    for setting in ["analysis_limit = 7", "recursive_triggers = 1", "busy_timeout = 1", "encoding = 'UTF-8'", "auto_vacuum = FULL"] {
         run(&mut c, &format!("PRAGMA {setting}")).await.unwrap();
         assert!(c.state().session, "{setting}");
         drop(c);
         c = db.connect().await.unwrap();
     }
+    // (That one is for the next VACUUM. Of a reader it's refused, but not when somebody only asks what it is.)
+    let reads = Bounds { read_only: true, ..BOUNDS };
+    assert!(c.execute(Statement::new("PRAGMA auto_vacuum = FULL", vec![]), reads).await.is_err());
+    drop(c);
+    let mut c = db.connect().await.unwrap();
+    c.describe("PRAGMA auto_vacuum = FULL".into()).await.unwrap();
+    drop(c);
+    let mut c = db.connect().await.unwrap();
+    run(&mut c, "VACUUM").await.unwrap();
+    assert_eq!(one(&mut c, "PRAGMA auto_vacuum").await, int(0));
+    // And one is for a database without tables.
+    let db = open(|c| c.limits.connections = 1).await;
+    let mut c = db.connect().await.unwrap();
+    let _ = run(&mut c, "PRAGMA encoding = 'UTF-16le'").await;
+    drop(c);
+    let mut c = db.connect().await.unwrap();
+    run(&mut c, "CREATE TABLE t(n)").await.unwrap();
+    assert_eq!(one(&mut c, "PRAGMA encoding").await, text("UTF-8"));
+}
+
+/// A database that may not grow any further is still there for all that doesn't make it larger.
+#[tokio::test]
+async fn a_database_that_may_not_grow() {
+    let db = open(|_| {}).await;
+    let (mut c, mut other) = (db.connect().await.unwrap(), db.connect().await.unwrap());
+    let fill = |n: u32| format!("WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < {n}) INSERT INTO t(b) SELECT randomblob(1000) FROM s");
+    c.sequence(format!("CREATE TABLE t(id INTEGER PRIMARY KEY, b); CREATE INDEX i ON t(b); CREATE TABLE u(n); {}", fill(2000)), BOUNDS).await.unwrap();
+    // (`snapshot` is of what is stored.)
+    c.settle().await.unwrap();
+    let pages = db.store().snapshot().unwrap().pages();
+    // (Said again and again it isn't more each time.)
+    for _ in 0..3 {
+        db.may_grow(false);
+        for c in [&mut c, &mut other] {
+            let e = run(c, &fill(500)).await.unwrap_err();
+            assert_eq!((code_name(e.code), e.message.starts_with("the database may not grow any further")), ("SQLITE_FULL", true), "{e}");
+        }
+        while run(&mut c, "INSERT INTO t(b) VALUES (randomblob(3000))").await.is_ok() {}
+    }
+    assert!(run(&mut c, "CREATE TABLE more AS SELECT * FROM t").await.is_err());
+    other.settle().await.unwrap();
+    let now = db.store().snapshot().unwrap().pages();
+    assert!(pages < now && now <= pages + 16, "{pages} pages, then {now}");
+    assert_eq!(one(&mut other, "SELECT count(*) FROM t WHERE id <= 2000").await, int(2000));
+    run(&mut other, "UPDATE t SET b = 1 WHERE id = 1").await.unwrap();
+    for i in 0..10 {
+        run(&mut c, &format!("DELETE FROM t WHERE id % 10 = {i} AND id > 100")).await.unwrap();
+    }
+    run(&mut c, "DROP TABLE u").await.unwrap();
+    // What was freed can be used.
+    run(&mut other, &fill(1000)).await.unwrap();
+    other.settle().await.unwrap();
+    let now = db.store().snapshot().unwrap().pages();
+    assert!(now <= pages + 16, "{pages} pages, then {now}");
+    run(&mut c, "VACUUM").await.unwrap();
+    assert_eq!(one(&mut c, "PRAGMA integrity_check").await, text("ok"));
+    db.may_grow(true);
+    run(&mut c, &fill(3000)).await.unwrap();
 }
 
 /// Once a database is closed nothing is answered from it, also on a connection that was open: it may be another one's data now.
@@ -339,6 +397,36 @@ async fn a_closed_database_answers_nobody() {
         assert!(matches!(c.execute(Statement::new("SELECT 1", vec![]), BOUNDS).await, Err(Error::Lost(_))));
         assert!(matches!(db.connect().await, Err(Error::Closed)));
     }
+}
+
+/// The same of a connection that was being made meanwhile, while its process began.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_made_during_a_close_answers_nothing() {
+    let mut cfg = Config::new(Program::test());
+    cfg.warm = Duration::ZERO;
+    let pool = Pool::new(cfg);
+    let (mut closed, mut lost) = (0, 0);
+    for ms in 0..40 {
+        let store = common::database().await;
+        let db = Db::open(&pool, store.clone(), |_| {}).unwrap();
+        let connects = tokio::spawn({
+            let db = db.clone();
+            async move { db.connect().await }
+        });
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+        db.close();
+        store.close_soon().await.unwrap();
+        match connects.await.unwrap() {
+            Err(Error::Closed) => closed += 1,
+            Err(e) => panic!("after {ms} ms: {e}"),
+            Ok(mut c) => {
+                let said = c.execute(Statement::new("SELECT 1", vec![]), BOUNDS).await;
+                assert!(matches!(said, Err(Error::Lost(_))), "after {ms} ms: {said:?}");
+                lost += 1;
+            }
+        }
+    }
+    println!("close: {closed} weren't connected, {lost} were and heard nothing");
 }
 
 #[tokio::test]

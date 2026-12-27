@@ -111,6 +111,10 @@ pub struct SessionConfig {
     /// from the web goes through roll's tools, which lower its turn first; docs/code/bots.md, "Its
     /// own sandbox"). Claude: WebFetch and WebSearch disallowed; Codex: its web search off.
     pub no_web: bool,
+    /// The provider's own memory is off, reading and writing (every session of a roll bot): what a
+    /// bot remembers is roll's to keep (docs/code/bots.md §7.8). Claude: auto memory off; Codex:
+    /// its memories off; ACP agents: Grok's memory off.
+    pub no_memory: bool,
 }
 
 /// Where a forked session's conversation comes from.

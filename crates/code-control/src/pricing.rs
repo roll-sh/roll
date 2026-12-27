@@ -55,6 +55,11 @@ impl Rate {
     }
 }
 
+/// What `ms` at `hourly` nano-dollars come to.
+pub fn over(hourly: i64, ms: i64) -> i64 {
+    div_round(ms.max(0) as i128 * hourly.max(0) as i128, MS_PER_HOUR)
+}
+
 /// An amount charged: the provider's cost and roll's price, in nano-dollars.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Amount {

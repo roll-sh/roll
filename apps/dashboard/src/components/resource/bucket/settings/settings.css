@@ -28,8 +28,8 @@
 .bs-to span { overflow: hidden; text-overflow: ellipsis; }
 .bs-to small { min-width: 0; overflow: hidden; color: var(--subtle); font-size: 12px; flex-shrink: 20; }
 .bs-late[data-bad] { color: var(--danger); }
-/* A name is read before who made it. */
-.ls-line > .bs-below[data-wide] { flex-shrink: 20; }
+/* A name is read before who made it, which goes on below. */
+.ls-line > .bs-below[data-wide] { flex-shrink: 20; padding: 11px 0; white-space: normal; text-wrap: pretty; }
 /* On a phone nothing of these is cut either: it goes on below. */
 @container rp (width < 480px) {
   .ls-line > :is(.bs-file, .bs-late) { padding: 11px 0; overflow-wrap: anywhere; text-align: left; white-space: normal; }

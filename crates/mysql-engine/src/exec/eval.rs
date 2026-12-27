@@ -4,10 +4,10 @@ use super::work::Charge;
 use super::{hashes, key_part};
 use crate::fulltext::{Found, Search};
 use crate::kept::UserVars;
-use crate::plan::{By, Compare, Expr, ExprKind, StoredCall, Subquery};
+use crate::plan::{By, Compare, Expr, ExprKind, StoredCall, Subquery, Takes};
 use crate::userlocks::LockCall;
 use mysql_types::func::Volatility;
-use mysql_types::{Env, Error, Row, Type, Value, value};
+use mysql_types::{Env, Error, Row, Type, Value, cast, value};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -15,8 +15,8 @@ use std::sync::Arc;
 /// Why an expression has no value yet.
 #[derive(Debug)]
 pub enum Stop {
-    /// The answer of this subquery of the block is missing: run it, then evaluate again.
-    Needs(usize, Want),
+    /// The answers of these subqueries of the block are missing: run them, one after the other, then evaluate again.
+    Needs(Vec<(usize, Want)>),
     /// What this MATCH finds isn't known yet.
     Search(Arc<Search>),
     /// A lock is to be taken or let go of: its answer is added to [`Scope::done`].
@@ -78,8 +78,38 @@ impl Scope<'_> {
         match &e.kind {
             ExprKind::Const(v) => Ok(v.clone()),
             ExprKind::Slot(n) => Ok(row[*n].clone()),
+            // (Thousands may stand in one expression, which is evaluated anew as each of them is answered.)
+            ExprKind::Scalar(n) if let Some(Answer::Rows(rows, _)) = &self.answers[*n] && rows.len() < 2 => Ok(rows.first().map_or(Value::Null, |r| r[0].clone())),
             _ => crate::walk::deeper(|| self.eval_here(e, row)),
         }
+    }
+
+    /// Which argument the first one of IF or ELT chooses. (The function says again what is wrong with it.)
+    fn chooses(&mut self, takes: Takes, first: &Value, ty: &Type) -> Out<i64> {
+        let warned = (self.env.warnings.kept.len(), self.env.warnings.count);
+        let n = match takes {
+            Takes::If => 2 - (cast::to_bool(first, ty, self.env)? == Some(true)) as i64,
+            _ if first.is_null() => 0,
+            _ => cast::to_i64(first, ty, self.env)?,
+        };
+        self.env.warnings.kept.truncate(warned.0);
+        self.env.warnings.count = warned.1;
+        Ok(n)
+    }
+
+    /// Of a call that takes all of its arguments. Those that come next and are subqueries themselves are run at once
+    /// with the one that is missing, or each of thousands would begin the expression anew. What stands between
+    /// them may set a variable that they read, and ends it.
+    fn and_those_after(&self, mut wanted: Vec<(usize, Want)>, args: &[Expr]) -> Vec<(usize, Want)> {
+        for a in args {
+            match a.kind {
+                ExprKind::Const(_) | ExprKind::Slot(_) => {}
+                ExprKind::Scalar(n) if self.answers[n].is_none() => wanted.push((n, Want::Rows(2))),
+                ExprKind::Scalar(_) => {}
+                _ => break,
+            }
+        }
+        wanted
     }
 
     fn eval_here(&mut self, e: &Expr, row: &[Value]) -> Out {
@@ -110,7 +140,12 @@ impl Scope<'_> {
             ExprKind::IsTrue(a) => truth(Some(self.truth(a, row)? == Some(true))),
             ExprKind::IsFalse(a) => truth(Some(self.truth(a, row)? == Some(false))),
             ExprKind::Compare(op, a, b, by) => {
-                let (x, y) = (self.eval(a, row)?, self.eval(b, row)?);
+                let x = self.eval(a, row)?;
+                // The other side isn't asked for then.
+                if x.is_null() && *op != Compare::NullSafeEq {
+                    return Ok(Value::Null);
+                }
+                let y = self.eval(b, row)?;
                 truth(self.compare(*op, &x, &y, by)?)
             }
             ExprKind::CompareRows(op, pairs) => {
@@ -163,8 +198,29 @@ impl Scope<'_> {
             ExprKind::Cast(a) => return self.eval_as(a, &e.ty, row),
             ExprKind::Call { function, args } => {
                 let mut values = Vec::with_capacity(args.len());
-                for a in args {
-                    values.push(self.eval(a, row)?);
+                // The only one after the first, of those that choose one.
+                let mut chosen = None;
+                for (n, a) in args.iter().enumerate() {
+                    if n == 1 && matches!(function.1, Takes::If | Takes::Nth) {
+                        chosen = Some(self.chooses(function.1, &values[0], &args[0].ty)?);
+                    }
+                    if chosen.is_some_and(|c| c != n as i64) {
+                        values.push(Value::Null);
+                        continue;
+                    }
+                    let v = match self.eval(a, row) {
+                        Err(Stop::Needs(wanted)) if function.1 == Takes::All && matches!(a.kind, ExprKind::Scalar(_)) => return Err(Stop::Needs(self.and_those_after(wanted, &args[n + 1..]))),
+                        v => v?,
+                    };
+                    match function.1 {
+                        Takes::ToNull if v.is_null() => return Ok(Value::Null),
+                        Takes::ToValue if !v.is_null() => {
+                            values.push(v);
+                            values.resize(args.len(), Value::Null);
+                            break;
+                        }
+                        _ => values.push(v),
+                    }
                 }
                 if function.0.volatility() != Volatility::Volatile {
                     return Ok(own(function.0.eval(&values, self.env)?, &values));
@@ -242,7 +298,7 @@ impl Scope<'_> {
                 let (a, by) = &left[0];
                 let v = self.eval(a, row)?;
                 let answers = self.answers;
-                let Some(Answer::Set(set)) = &answers[*query] else { return Err(Stop::Needs(*query, Want::Set(by.clone()))) };
+                let Some(Answer::Set(set)) = &answers[*query] else { return Err(Stop::Needs(vec![(*query, Want::Set(by.clone()))])) };
                 if set.keys.is_empty() && !set.null {
                     return Ok(truth(Some(false)));
                 }
@@ -371,7 +427,7 @@ impl Scope<'_> {
     fn answer(&self, n: usize, rows: usize) -> Out<Arc<[Row]>> {
         match &self.answers[n] {
             Some(Answer::Rows(r, _)) => Ok(r.clone()),
-            _ => Err(Stop::Needs(n, Want::Rows(rows))),
+            _ => Err(Stop::Needs(vec![(n, Want::Rows(rows))])),
         }
     }
 }

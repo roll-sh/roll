@@ -28,6 +28,9 @@ pub enum Error {
     Late(String),
     #[error("{0}")]
     Busy(String),
+    /// Nothing ran: the database is another node's.
+    #[error("the database is on another node now; try again")]
+    Elsewhere,
     /// It may have been done. Never with a word of trying again.
     #[error("{0}")]
     Uncertain(String),
@@ -52,7 +55,7 @@ impl Error {
             Error::Conflict { code, .. } => (StatusCode::CONFLICT, code),
             Error::TooLarge(_) => (StatusCode::PAYLOAD_TOO_LARGE, "too_large"),
             Error::Late(_) => (StatusCode::REQUEST_TIMEOUT, "timeout"),
-            Error::Busy(_) => (StatusCode::SERVICE_UNAVAILABLE, "busy"),
+            Error::Busy(_) | Error::Elsewhere => (StatusCode::SERVICE_UNAVAILABLE, "busy"),
             Error::Uncertain(_) => (StatusCode::INTERNAL_SERVER_ERROR, "uncertain"),
             Error::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
         }
@@ -83,7 +86,7 @@ impl IntoResponse for Error {
             // Its text can name keys and hosts of the deployment: the log has it.
             Error::Internal(e) => {
                 tracing::error!(error = format!("{e:#}"), "a database's control request failed");
-                "something went wrong inside roll; try again".to_string()
+                "something went wrong inside roll, and what was asked for may have been done or not: look before you ask again".to_string()
             }
             e => e.to_string(),
         };

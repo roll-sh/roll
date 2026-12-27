@@ -13,9 +13,10 @@ pub mod users;
 use serde_json::{Value, json};
 use sql::{Answer, Query};
 use std::sync::Arc;
+use std::time::Duration;
 use tenant_control::{Catalog, Control, Database, Fut, Product, Result, Usage};
 use tenant_log::Log;
-use users::Users;
+use users::{Login, Users};
 
 pub const PRODUCT: Product = Product { name: "mysql", id_prefix: "my-" };
 /// What a new database holds: one of MySQL's own databases, and a user with full access.
@@ -27,21 +28,10 @@ pub const USER: &str = "app";
 /// database's owner only.
 pub trait Engine: tenant_control::Engine {
     fn run<'a>(&'a self, d: &'a Database, q: Query) -> Fut<'a, Result<Answer>>;
-    /// End the connections of a user that was changed or deleted: they are what it was.
-    fn end_user<'a>(&'a self, id: &'a str, user: &'a str) -> Fut<'a, ()>;
+    /// End the connections of a user that was changed or deleted: they are what it was. Those on this node.
+    fn end_user<'a>(&'a self, login: &'a Login) -> Fut<'a, ()>;
     /// The users made through the API are others now: the database learns it if it is open.
     fn users_changed<'a>(&'a self, id: &'a str) -> Fut<'a, ()>;
-    /// Drop a user that was made in SQL (`name@host`), as DROP USER does, with its account and its login.
-    fn drop_user<'a>(&'a self, d: &'a Database, user: &'a str) -> Fut<'a, Result<()>> {
-        Box::pin(async move {
-            let (name, host) = user.rsplit_once('@').unwrap_or((user, "%"));
-            // (Backticks quote whatever the session's sql_mode says.)
-            let quoted = |s: &str| format!("`{}`", s.replace('`', "``"));
-            let drop = sql::Statement::new(format!("DROP USER {}@{}", quoted(name), quoted(host)));
-            self.run(d, Query { statements: vec![drop], read_only: false, accounts: true, schema: None }).await?;
-            Ok(())
-        })
-    }
     /// What [`api`]'s info says of it: `mysql_version` and `limits`.
     fn info(&self) -> Value;
 }
@@ -92,6 +82,54 @@ impl Mysql {
         let users = Users::open(catalog.clone(), address.clone())?;
         let control = Control::new(catalog, log, usage, engine.clone(), region);
         Ok(Arc::new(Self { control, users, engine, address }))
+    }
+
+    /// A password was found where anyone reads it: nobody logs in with it any more, and who came in with it
+    /// goes, on whichever node they are. Answers which databases it opened.
+    pub fn revoke_leaked(self: &Arc<Self>, password: &str) -> Result<Option<String>> {
+        let opened = self.users.revoke_leaked(password)?;
+        if opened.is_empty() {
+            return Ok(None);
+        }
+        let mut of: Vec<_> = opened.iter().map(|l| l.db.clone()).collect();
+        of.dedup();
+        let me = self.clone();
+        let end = async move {
+            for l in opened {
+                me.end_everywhere(&l).await;
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => drop(rt.spawn(end)),
+            Err(_) => tracing::error!(db = of.join(", "), "a leaked password was replaced, and the connections it opened may go on: revoked outside the server"),
+        }
+        Ok(Some(of.join(", ")))
+    }
+
+    /// End a user's connections where their sessions are awake: on the node that serves the database. One
+    /// that is asleep, or moves meanwhile, shows its password again when it wakes. No lease is taken for it.
+    async fn end_everywhere(&self, login: &Login) {
+        self.engine.end_user(login).await;
+        let Some(cluster) = self.control.cluster() else { return };
+        let key = tenant_control::lease_key(PRODUCT, &login.db);
+        for attempt in 0..8 {
+            let (c, k) = (cluster.clone(), key.clone());
+            match tokio::task::spawn_blocking(move || c.lease_record(&k)).await {
+                Ok(Ok(None)) => return,
+                Ok(Ok(Some((node, _)))) if node == cluster.node_id() => return self.engine.end_user(login).await,
+                Ok(Ok(Some((node, _)))) => {
+                    if let Some(node) = cluster.nodes().into_iter().find(|n| n.id == node)
+                        && cluster.forward(&node, api::end_user(login), 0).await.status().is_success()
+                    {
+                        return;
+                    }
+                }
+                Ok(Err(e)) => tracing::warn!(db = login.db, error = %e, "whose a database is couldn't be read"),
+                Err(_) => {}
+            }
+            tokio::time::sleep(Duration::from_millis(100 << attempt)).await;
+        }
+        tracing::error!(db = login.db, user = login.user, "a leaked password was replaced, and the connections it opened may go on: the database's node didn't answer");
     }
 }
 

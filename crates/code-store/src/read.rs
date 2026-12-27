@@ -1,5 +1,6 @@
 //! Reads: refs, trees, files, history, diffs, git objects for serving fetches, stats.
 
+use crate::far::{self, Far};
 use crate::git::{self, Kind, TreeEntry};
 use crate::ids::{ChangesetId, Oid};
 use crate::model::{FileChange, Mode, Signature};
@@ -12,6 +13,10 @@ use futures::{StreamExt, TryStreamExt};
 use serde::Serialize;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::path::Path;
+
+/// The most files and folders a checkout has, and the most its files hold together.
+const MAX_CHECKOUT_ENTRIES: usize = 1_000_000;
+const MAX_CHECKOUT_BYTES: u64 = 8 << 30;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct RefInfo {
@@ -171,38 +176,32 @@ const DIFF_READS: usize = 16;
 /// How long [`Store::unified_diffs`] compares for: files after that are left out, like large ones.
 const DIFF_TIME: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// One file's unified diff. Two sides too different to compare ([`crate::apart`]) have none, or
-/// with `whole` all of the old side removed and all of the new one added.
+/// One file's unified diff. Two sides too different to compare have none, or with `whole` all of the
+/// old side removed and all of the new one added. Without `whole` it's in bounded time ([`far`]).
 fn patch(d: &FileDiff, old: &[u8], new: &[u8], whole: bool) -> Option<String> {
     if git::is_binary(old) || git::is_binary(new) {
         return Some(format!("Binary files a/{0} and b/{0} differ\n", d.path));
     }
-    let compared = crate::apart::comparable(old, new);
-    if !compared && !whole {
-        return None;
-    }
-    let (old, new) = (String::from_utf8_lossy(old), String::from_utf8_lossy(new));
-    let a = if d.old_oid.is_some() { format!("a/{}", d.path) } else { "/dev/null".into() };
-    let b = if d.new_oid.is_some() { format!("b/{}", d.path) } else { "/dev/null".into() };
-    if !compared {
-        // The names as diffy writes them: quoted where they'd break a line.
-        let names = diffy::DiffOptions::new().set_original_filename(a).set_modified_filename(b).create_patch("", "\n").to_string();
-        let names = names.split_once("\n@@ ").map_or("", |(n, _)| n);
-        let mut out = format!("{names}\n@@ -1,{} +1,{} @@\n", old.split_inclusive('\n').count(), new.split_inclusive('\n').count());
-        for (sign, side) in [('-', &old), ('+', &new)] {
-            for l in side.split_inclusive('\n') {
-                out.push(sign);
-                out.push_str(l);
-            }
-            if !side.ends_with('\n') {
-                out.push_str("\n\\ No newline at end of file\n");
-            }
-        }
-        return Some(out);
-    }
+    let (was, now) = (String::from_utf8_lossy(old), String::from_utf8_lossy(new));
+    let (was_lines, now_lines): (Vec<&str>, Vec<&str>) = (was.split_inclusive('\n').collect(), now.split_inclusive('\n').collect());
+    let far = match whole {
+        false => far::compare(&was_lines, &now_lines),
+        true if crate::apart::comparable(old, new) => Far::Near,
+        true => Far::Over,
+    };
     let mut opts = diffy::DiffOptions::new();
-    opts.set_original_filename(a).set_modified_filename(b);
-    Some(opts.create_patch(&old, &new).to_string())
+    opts.set_original_filename(if d.old_oid.is_some() { format!("a/{}", d.path) } else { "/dev/null".into() });
+    opts.set_modified_filename(if d.new_oid.is_some() { format!("b/{}", d.path) } else { "/dev/null".into() });
+    let changes = match far {
+        Far::Near => return Some(opts.create_patch(&was, &now).to_string()),
+        Far::Changes(changes) => changes,
+        Far::Over if whole => vec![(0..was_lines.len(), 0..now_lines.len())],
+        Far::Over => return None,
+    };
+    // The names as diffy writes them: quoted where they'd break a line.
+    let names = opts.create_patch("", "\n").to_string();
+    let names = names.split_once("\n@@ ").map_or("", |(n, _)| n);
+    Some(format!("{names}\n{}", far::hunks(&was_lines, &now_lines, &changes)))
 }
 
 /// How often each line is in `a`.
@@ -348,6 +347,21 @@ impl Store {
         // Directories first, then by name.
         out.sort_by(|a, b| (a.kind != EntryKind::Dir).cmp(&(b.kind != EntryKind::Dir)).then_with(|| a.name.cmp(&b.name)));
         Ok(Some(out))
+    }
+
+    /// The names in the directory at `path` ("" = root); `None` if it isn't a directory there.
+    /// Reads trees only (no sizes), so asking about many paths costs their directories.
+    pub fn names(&self, repo: &str, cs: &ChangesetId, path: &str) -> anyhow::Result<Option<std::collections::BTreeSet<String>>> {
+        let overlay = Overlay::default();
+        let root = self.root_tree(repo, cs)?;
+        let tree = match path {
+            "" => root,
+            p => match self.lookup_str(repo, root, p, &overlay)? {
+                Some(e) if e.is_tree() => e.oid,
+                _ => return Ok(None),
+            },
+        };
+        Ok(Some(self.load_tree(repo, &tree, &overlay)?.iter().map(|e| e.name().to_string()).collect()))
     }
 
     /// Past the folder whose tree is `tree`: the run of folders each holding only a folder (GitHub's
@@ -609,18 +623,29 @@ impl Store {
 
     /// Files that differ between two changesets' trees.
     pub fn compare(&self, repo: &str, base: &ChangesetId, head: &ChangesetId) -> anyhow::Result<Vec<FileDiff>> {
-        self.compare_trees(repo, Some(self.root_tree(repo, base)?), head)
+        self.compare_trees(repo, Some(self.root_tree(repo, base)?), head, None)
+    }
+
+    /// [`compare`](Self::compare), or `None` when what differs takes more than `bytes`
+    /// ([`crate::change_bytes`]): it stops there.
+    pub fn compare_within(&self, repo: &str, base: &ChangesetId, head: &ChangesetId, bytes: usize) -> anyhow::Result<Option<Vec<FileDiff>>> {
+        match self.compare_trees(repo, Some(self.root_tree(repo, base)?), head, Some(bytes)) {
+            Ok(diffs) => Ok(Some(diffs)),
+            Err(e) if e.is::<crate::tree::Past>() => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Every file of a changeset's tree, as added: a compare against the empty tree.
     pub fn compare_to_empty(&self, repo: &str, head: &ChangesetId) -> anyhow::Result<Vec<FileDiff>> {
-        self.compare_trees(repo, None, head)
+        self.compare_trees(repo, None, head, None)
     }
 
-    fn compare_trees(&self, repo: &str, base: Option<Oid>, head: &ChangesetId) -> anyhow::Result<Vec<FileDiff>> {
+    fn compare_trees(&self, repo: &str, base: Option<Oid>, head: &ChangesetId, within: Option<usize>) -> anyhow::Result<Vec<FileDiff>> {
         let b = self.root_tree(repo, head)?;
         Ok(self
-            .diff_trees(repo, base, Some(b), &Overlay::default())?
+            .diff_trees_within(repo, base, Some(b), &Overlay::default(), within)?
+            .files
             .into_iter()
             .map(|c| file_diff(c.path, c.old.as_ref(), c.new.as_ref().and_then(|e| e.file_mode().map(|m| (m, e.oid)))))
             .collect())
@@ -634,7 +659,7 @@ impl Store {
     }
 
     /// The unified diff of each of `files`, in their order; `None` for one with a side over `max`
-    /// bytes, or too different to compare ([`crate::apart`], [`DIFF_TIME`] for all). The files are
+    /// bytes, or too different to compare ([`far`], [`DIFF_TIME`] for all). The files are
     /// read [`DIFF_READS`] at a time (each read is a round trip to object storage) and diffed one by
     /// one off the async threads. Each diff holds a clone of `keep` to its end: it goes on when the
     /// caller doesn't.
@@ -697,15 +722,21 @@ impl Store {
     }
 
     /// Write the tree of a changeset into `dir`, which must be new or empty (for checks and
-    /// previews). Submodules become empty directories.
+    /// previews). Submodules become empty directories. A revision past a checkout's
+    /// limits is refused.
     pub async fn materialize(&self, repo: &str, cs: &ChangesetId, dir: &Path) -> anyhow::Result<u64> {
         let root = self.root_tree(repo, cs)?;
         tokio::fs::create_dir_all(dir).await?;
         let mut stack = vec![(root, dir.to_path_buf())];
         let mut files = 0;
+        let (mut written, mut bytes) = (0, 0);
         let overlay = Overlay::default();
         while let Some((tree, at)) = stack.pop() {
             let entries = self.load_tree(repo, &tree, &overlay)?;
+            written += entries.len();
+            if written > MAX_CHECKOUT_ENTRIES {
+                return Err(crate::invalid(format!("this revision has more than {MAX_CHECKOUT_ENTRIES} files and folders: too many to check out")));
+            }
             for e in entries.iter() {
                 let p = at.join(e.name());
                 // Every path is created once into a fresh directory. One that already exists
@@ -723,6 +754,10 @@ impl Store {
                     Some(mode) => {
                         let data = self.get_blob(repo, &e.oid).await?.ok_or_else(|| anyhow::anyhow!("blob {} missing", e.oid))?;
                         files += 1;
+                        bytes += data.len() as u64;
+                        if bytes > MAX_CHECKOUT_BYTES {
+                            return Err(crate::invalid(format!("this revision's files are more than {} GiB together: too much to check out", MAX_CHECKOUT_BYTES >> 30)));
+                        }
                         if mode == Mode::Symlink {
                             #[cfg(unix)]
                             {

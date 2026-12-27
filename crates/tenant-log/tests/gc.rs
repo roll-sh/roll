@@ -1,16 +1,32 @@
-//! What is kept, for whom, and what goes. The quarantine is zero where nothing else is going on.
+//! What is kept, for whom, and what goes. The quarantine is zero where nothing else is going on. Where it
+//! matters it's long, and goes by when a test says so ([`later`]), not when the machine finds the time.
 
 mod common;
 
 use common::*;
+use std::cell::Cell;
 use std::sync::Arc;
 use std::time::Duration;
 use tenant_log::*;
 
 const LONG: Duration = Duration::from_secs(7 * 86_400);
 
+thread_local! {
+    /// How far the wall clock of this test is ahead (ms). Each has a thread of its own.
+    static AHEAD: Cell<i64> = const { Cell::new(0) };
+}
+
+fn later(by: Duration) {
+    AHEAD.set(AHEAD.get() + by.as_millis() as i64);
+}
+
+async fn start(name: &str, objects: pg_storage::Objects, cfg: LogConfig) -> Arc<Log> {
+    Tuning { clock: || (Tuning::DEFAULT.clock)() + AHEAD.get(), ..Tuning::DEFAULT }.set();
+    Log::start(name, objects, cfg).await.unwrap()
+}
+
 async fn node(name: &str, b: &Arc<Bucket>, quarantine: Duration) -> Arc<Log> {
-    Log::start(name, b.objects(), LogConfig { quarantine, ..quick() }).await.unwrap()
+    start(name, b.objects(), LogConfig { quarantine, ..quick() }).await
 }
 
 async fn say(t: &Tenant, what: &str) -> Lsn {
@@ -122,23 +138,23 @@ async fn a_branch_outlives_its_parent_and_pays_for_what_only_it_needs() {
 #[tokio::test]
 async fn what_is_dropped_or_not_named_yet_stays_for_the_quarantine() {
     let b = Bucket::new(4, Faults::default());
-    let log = node("n", &b, Duration::from_millis(400)).await;
+    let log = node("n", &b, Duration::from_secs(400)).await;
     log.create("kv/a", state(0, &[]), Duration::ZERO).await.unwrap();
     let t = log.open("kv/a").await.unwrap().tenant;
     let early = t.new_key("layer");
     log.objects().put(&early, bytes("x")).await.unwrap();
     assert_eq!(log.collect_garbage().await.unwrap().gone, 0);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    later(Duration::from_secs(300));
     say(&t, "one").await;
     t.advance(state(1, &[&early])).await.unwrap();
     say(&t, "two").await;
     layer(&log, &t, 2).await;
     // Longer ago than the quarantine a pass saw that nobody needed it. But since then somebody did.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    later(Duration::from_secs(200));
     log.collect_garbage().await.unwrap();
     assert!(log.objects().exists(&early).await.unwrap());
     for _ in 0..2 {
-        tokio::time::sleep(Duration::from_millis(450)).await;
+        later(Duration::from_secs(450));
         log.collect_garbage().await.unwrap();
     }
     assert!(!log.objects().exists(&early).await.unwrap());
@@ -190,7 +206,7 @@ async fn an_object_nobody_ever_named_goes_with_its_handle() {
 async fn a_log_is_kept_for_a_tenant_whose_owner_died_before_its_first_frame_there() {
     let b = Bucket::new(7, Faults::default());
     let first = b.another();
-    let (one, two) = (Log::start("n1", first.objects(), LogConfig { quarantine: Duration::ZERO, ..quick() }).await.unwrap(), node("n2", &b, Duration::ZERO).await);
+    let (one, two) = (start("n1", first.objects(), LogConfig { quarantine: Duration::ZERO, ..quick() }).await, node("n2", &b, Duration::ZERO).await);
     let mut open = Vec::new();
     for id in ["kv/taken", "kv/busy", "kv/left"] {
         one.create(id, state(0, &[]), Duration::ZERO).await.unwrap();
@@ -235,8 +251,8 @@ async fn a_log_is_kept_for_a_tenant_whose_owner_died_before_its_first_frame_ther
 async fn a_deletion_is_noticed_by_a_pass_that_ran_while_it_was_under_way() {
     let b = Bucket::new(9, Faults::default());
     let first = b.another();
-    let quarantine = Duration::from_secs(1);
-    let one = Log::start("n1", first.objects(), LogConfig { quarantine, ..quick() }).await.unwrap();
+    let quarantine = Duration::from_secs(1000);
+    let one = start("n1", first.objects(), LogConfig { quarantine, ..quick() }).await;
     let two = node("n2", &b, quarantine).await;
     one.create("kv/a", state(0, &[]), Duration::ZERO).await.unwrap();
     // It is noted, and not done yet.
@@ -249,7 +265,7 @@ async fn a_deletion_is_noticed_by_a_pass_that_ran_while_it_was_under_way() {
     first.hold(None);
     let _one = deleting.await.unwrap().unwrap();
     for _ in 0..12 {
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        later(quarantine / 4);
         two.collect_garbage().await.unwrap();
     }
     assert_eq!(two.objects().list("dblog/").await.unwrap().iter().filter(|(k, _)| !k.contains("/gc/")).count(), 0);
@@ -259,7 +275,7 @@ async fn a_deletion_is_noticed_by_a_pass_that_ran_while_it_was_under_way() {
 async fn parents_and_branches_deleted_together_leave_nothing_even_if_passes_die() {
     let b = Bucket::new(8, Faults::default());
     let dying = b.another();
-    let other = Log::start("m", dying.objects(), LogConfig { quarantine: Duration::ZERO, ..quick() }).await.unwrap();
+    let other = start("m", dying.objects(), LogConfig { quarantine: Duration::ZERO, ..quick() }).await;
     dying.hold(Some("dblog/gc"));
     let log = node("n", &b, Duration::ZERO).await;
     // Whichever a pass comes to first.
@@ -286,7 +302,7 @@ async fn parents_and_branches_deleted_together_leave_nothing_even_if_passes_die(
 async fn an_early_segment(quarantine: Duration) {
     let b = Bucket::new(10, Faults::default());
     let cfg = LogConfig { quarantine, ..quick() };
-    let log = Log::start("n", b.objects(), cfg).await.unwrap();
+    let log = start("n", b.objects(), cfg).await;
     for id in ["kv/a", "kv/busy"] {
         log.create(id, state(0, &[]), Duration::ZERO).await.unwrap();
     }
@@ -311,12 +327,12 @@ async fn an_early_segment(quarantine: Duration) {
     let end = say(&busy, "end").await;
     busy.advance(state(end, &[])).await.unwrap();
     for _ in 0..5 {
-        tokio::time::sleep(quarantine * 11 / 10).await;
+        later(quarantine * 11 / 10);
         log.collect_garbage().await.unwrap();
     }
     // Everything of `a` was acknowledged, and it is still open.
     drop(a);
-    let next = Log::start("m", b.objects(), LogConfig { quarantine, ..quick() }).await.unwrap();
+    let next = start("m", b.objects(), LogConfig { quarantine, ..quick() }).await;
     let mut o = next.open("kv/a").await.expect("opened");
     let mut has = Vec::new();
     while let Some(f) = futures::StreamExt::next(&mut o.replay).await {
@@ -334,7 +350,7 @@ async fn an_acknowledged_frame_in_an_early_segment_stays() {
 /// The same with a quarantine that is waited for.
 #[tokio::test]
 async fn an_acknowledged_frame_in_an_early_segment_stays_beyond_the_quarantine() {
-    an_early_segment(Duration::from_secs(2)).await;
+    an_early_segment(Duration::from_secs(2000)).await;
 }
 
 /// A day of a node that writes without a break is 1.7 million segments.
@@ -529,7 +545,7 @@ async fn an_upload_that_arrives_after_its_segment_was_collected_is_garbage_like_
 #[tokio::test]
 async fn a_segment_is_looked_at_once_more_before_it_goes() {
     let b = Bucket::new(16, Faults::default());
-    let quarantine = Duration::from_secs(1);
+    let quarantine = Duration::from_secs(1000);
     let log = node("n", &b, quarantine).await;
     log.create("kv/a", state(0, &[]), Duration::ZERO).await.unwrap();
     let t = log.open("kv/a").await.unwrap().tenant;
@@ -543,12 +559,160 @@ async fn a_segment_is_looked_at_once_more_before_it_goes() {
     let collector = node("m", &b, quarantine).await;
     for _ in 0..2 {
         collector.collect_garbage().await.unwrap();
-        tokio::time::sleep(quarantine * 6 / 10).await;
+        later(quarantine * 6 / 10);
     }
     log.objects().put(key, was).await.unwrap();
     for _ in 0..3 {
         collector.collect_garbage().await.unwrap();
-        tokio::time::sleep(quarantine * 6 / 10).await;
+        later(quarantine * 6 / 10);
     }
     assert_eq!(texts(&mut collector.open("kv/a").await.unwrap()).await, ["a", "b", "c", "d"]);
+}
+
+/// A pass writes down what goes, and dies before it goes. The next one deletes it, though the index over
+/// it stays: a later segment of its block is needed.
+#[tokio::test]
+async fn segments_go_after_a_pass_that_died_while_their_index_stays() {
+    let b = Bucket::new(17, Faults::default());
+    let quarantine = Duration::from_secs(1000);
+    let log = node("n", &b, quarantine).await;
+    log.create("kv/a", state(0, &[]), Duration::ZERO).await.unwrap();
+    let t = log.open("kv/a").await.unwrap().tenant;
+    for part in 0..2 {
+        let mut last = 0;
+        for i in 0..150 {
+            last = say(&t, &i.to_string()).await;
+        }
+        if part == 0 {
+            t.advance(state(last, &[])).await.unwrap();
+        }
+    }
+    for _ in 0..1000 {
+        if count(&log, "dblog/idx/").await > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let there = count(&log, "dblog/seg/").await;
+    assert_eq!((there > 280, count(&log, "dblog/idx/").await), (true, 1));
+    let dying = b.another();
+    let dies = node("m", &dying, quarantine).await;
+    for _ in 0..2 {
+        assert_eq!(dies.collect_garbage().await.unwrap().gone, 0);
+        later(quarantine * 6 / 10);
+    }
+    dying.hold(Some("/0000000000000001.zst"));
+    assert!(tokio::time::timeout(Duration::from_millis(200), dies.collect_garbage()).await.is_err());
+    assert_eq!(count(&log, "dblog/seg/").await, there);
+    // They wait for a quarantine as if they had been found only now.
+    let next = node("o", &b, quarantine).await;
+    let (mut gone, mut last) = (0, None);
+    for _ in 0..4 {
+        let c = next.collect_garbage().await.unwrap();
+        gone += c.gone;
+        last = c.next_ms;
+        later(quarantine * 6 / 10);
+    }
+    assert!(gone > 100, "{gone} gone, and the next pass at {last:?}");
+    assert_eq!((count(&log, "dblog/seg/").await as u64, count(&log, "dblog/idx/").await), (there as u64 - gone, 1));
+    assert_eq!(last, None);
+}
+
+/// A restore leaves the live database as a branch of what it was, and that is purged. Whoever still needs its
+/// objects pays for them, once: the oldest, and when that goes the next.
+#[tokio::test]
+async fn somebody_pays_for_what_is_kept_for_branches() {
+    let b = Bucket::new(18, Faults::default());
+    let log = node("n", &b, Duration::ZERO).await;
+    log.create("kv/a", state(0, &[]), LONG).await.unwrap();
+    let t = log.open("kv/a").await.unwrap().tenant;
+    say(&t, "1").await;
+    layer(&log, &t, 1).await;
+    t.close().await.unwrap();
+    // Passes until there is nothing more to do: the last that was said of `kv/a`.
+    let told = async || {
+        let mut by = None;
+        for _ in 0..6 {
+            tokio::time::sleep(Duration::from_millis(3)).await;
+            let c = log.collect_garbage().await.unwrap();
+            by = c.kept.into_iter().find(|k| k.of == "kv/a").map(|k| k.by).or(by);
+        }
+        by
+    };
+    log.branch("kv/a", "kv/z", At::Now, LONG).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    log.branch("kv/z", "kv/b", At::Now, LONG).await.unwrap();
+    log.delete("kv/a").await.unwrap();
+    log.flush().await.unwrap();
+    let there = async || log.objects().list("dblog/t/kv/a/").await.unwrap().iter().filter(|(k, _)| k.contains("/o/") || k.contains("/h/")).map(|o| o.1).sum::<u64>();
+    let first = told().await.unwrap();
+    assert!(there().await >= 1000);
+    assert_eq!(first, [("kv/z".to_string(), there().await)]);
+    log.delete("kv/z").await.unwrap();
+    log.flush().await.unwrap();
+    assert_eq!(told().await.unwrap(), [("kv/b".to_string(), there().await)]);
+    log.delete("kv/b").await.unwrap();
+    log.flush().await.unwrap();
+    assert_eq!((told().await.unwrap(), there().await), (vec![], 0));
+}
+
+/// Nobody hears of a bill, and the next pass can't tell, because something is damaged. Once that is put right
+/// it's said.
+#[tokio::test]
+async fn a_bill_is_said_once_a_manifest_can_be_read_again() {
+    a_bill_after_damage("dblog/t/kv/y/manifest.json", Some("not a manifest")).await;
+}
+
+/// The same if a pass could tell, but wrongly: a branch that its parent doesn't know of.
+#[tokio::test]
+async fn a_bill_is_said_once_a_parent_knows_its_branch_again() {
+    a_bill_after_damage("dblog/t/kv/z/b/kv/y", None).await;
+}
+
+async fn a_bill_after_damage(key: &str, damaged: Option<&str>) {
+    let b = Bucket::new(19, Faults::default());
+    let log = node("n", &b, Duration::ZERO).await;
+    log.create("kv/a", state(0, &[]), LONG).await.unwrap();
+    let t = log.open("kv/a").await.unwrap().tenant;
+    say(&t, "1").await;
+    layer(&log, &t, 1).await;
+    t.close().await.unwrap();
+    log.branch("kv/a", "kv/z", At::Now, LONG).await.unwrap();
+    log.delete("kv/a").await.unwrap();
+    log.flush().await.unwrap();
+    let pass = async || {
+        later(Duration::from_secs(1));
+        let c = log.collect_garbage().await.unwrap();
+        c.kept.into_iter().find(|k| k.of == "kv/a")
+    };
+    let mut first = None;
+    for _ in 0..10 {
+        first = pass().await.or(first);
+    }
+    assert_eq!(first.unwrap().by[0].0, "kv/z");
+    // It changes, by a branch that goes, and that is said to nobody.
+    log.branch("kv/z", "kv/y", At::Now, LONG).await.unwrap();
+    log.delete("kv/z").await.unwrap();
+    log.flush().await.unwrap();
+    let mut said = None;
+    for _ in 0..10 {
+        said = pass().await;
+        if said.is_some() {
+            break;
+        }
+    }
+    assert_eq!(said.unwrap().by[0].0, "kv/y");
+    // So that the branch is looked at.
+    log.set_retention("kv/y", LONG * 2).await.unwrap();
+    log.flush().await.unwrap();
+    let was = log.objects().get(key).await.unwrap().unwrap();
+    match damaged {
+        Some(d) => log.objects().put(key, bytes(d)).await.unwrap(),
+        None => log.objects().delete(key).await.unwrap(),
+    }
+    for _ in 0..3 {
+        assert_eq!(pass().await, None);
+    }
+    log.objects().put(key, was).await.unwrap();
+    assert_eq!(pass().await.expect("said again").by[0].0, "kv/y");
 }

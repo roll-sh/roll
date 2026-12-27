@@ -52,6 +52,7 @@ export const Route = createFileRoute("/$owner/$repo/changes/$number")({
 const ChangeManage = lazy(() => import("@/components/repo/change-manage"));
 // A preview's panel (its flows, checks and endpoints) loads with a pull request that has one.
 const PreviewEnvironmentView = lazy(() => import("@/components/code/preview-environment").then((m) => ({ default: m.PreviewEnvironmentView })));
+const TeardownFailed = lazy(() => import("@/components/code/preview-environment").then((m) => ({ default: m.TeardownFailed })));
 
 function ChangePage() {
   const repo = Route.useRouteContext().repo.full_name;
@@ -152,7 +153,7 @@ function ChangeView() {
                   <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading the revisions…" /></div>
                 )
               ) : (
-                <DiffViewer lineLinks followLinks={!pickWaiting && !pick} files={diff.files} review={threads ? { threads } : undefined} viewedScope={c.id} at={{ repo, rev: diff.head, base: diff.merge_base ?? diff.base }} />
+                <DiffViewer lineLinks followLinks={!pickWaiting && !pick} files={diff.files} rest={() => import("@/lib/repo-data").then((d) => d.compareFiles(repo, diff.base, diff.head))} review={threads ? { threads } : undefined} viewedScope={c.id} at={{ repo, rev: diff.head, base: diff.merge_base ?? diff.base }} />
               )}
               <Truncated diff={span ? part.diff : diff} />
             </div>
@@ -211,13 +212,10 @@ function Aside({ repo, change: c, status, checks }: { repo: string; change: Chan
         <h2 className="flex items-center justify-between text-[13px] font-semibold">
           Checks <ChecksSummary checks={c.checks} />
         </h2>
-        {checks.length === 0 ? (
-          <p className="mt-2 text-[12px] text-subtle">No checks reported.</p>
-        ) : (
-          <div className="mt-2">
-            <ChangeChecks change={c} rows={checks} writer={false} />
-          </div>
-        )}
+        {checks.length === 0 && <p className="mt-2 text-[12px] text-subtle">No checks reported.</p>}
+        <div className="mt-2">
+          <ChangeChecks change={c} rows={checks} writer={false} />
+        </div>
       </section>
       {c.state !== "landed" && c.state !== "closed" && (
         <section>
@@ -229,7 +227,13 @@ function Aside({ repo, change: c, status, checks }: { repo: string; change: Chan
       )}
       <section>
         <h2 className="text-[13px] font-semibold">Preview</h2>
-        {!p ? (
+        {!p && c.preview_teardown ? (
+          <div className="mt-2">
+            <Suspense fallback={<p className="text-[12px] text-subtle">Loading what its teardown said…</p>}>
+              <TeardownFailed said={c.preview_teardown} />
+            </Suspense>
+          </div>
+        ) : !p ? (
           <p className="mt-2 text-[12px] text-subtle">No preview for this pull request.</p>
         ) : p.environment ? (
           <div className="mt-2">

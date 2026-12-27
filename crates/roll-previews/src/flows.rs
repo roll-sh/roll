@@ -304,6 +304,66 @@ impl FlowFailure {
     }
 }
 
+/// The most characters of a page's step that failed (its reason) that are kept.
+pub const WHY_MAX: usize = 200;
+/// The most of the path a page was at that a browser's script says, and of its own error.
+const PATH_SAID: usize = 100;
+const ERROR_SAID: usize = 150;
+
+/// `why` a flow's step failed, without the words it quotes when they hold something its run types
+/// (`typed`: a test account's name, a password, of whatever length): a reason is read by whoever
+/// reads the change, and masks leave out what's under 6 characters. roll's own words stay, and the
+/// step's number says which words they were. A reason that was cut may end inside such a word, so
+/// it isn't compared: only roll's own words of it stay.
+pub fn why_untyped(why: String, typed: &[&str]) -> String {
+    if typed.iter().all(|t| t.trim().is_empty()) {
+        return why;
+    }
+    // What a step on an element says after its selector (shot.js, browsers.js).
+    const SAID: [&str; 6] = [
+        "nothing matched",
+        "nothing shown matches",
+        "still shown",
+        "nothing to type into",
+        "its value wasn't kept; give one in the flow",
+        "it isn't shown at a phone's size (390 px wide); the flow was recorded at a desktop's",
+    ];
+    const BROKE: &str = "the page broke while it was taken";
+    let long = |s: &str, max: usize| s.encode_utf16().count() >= max;
+    let mut cut = why.chars().count() >= WHY_MAX;
+    let (own, quoted) = if let Some(error) = why.strip_prefix(BROKE) {
+        cut |= long(error.trim_start_matches(": "), ERROR_SAID);
+        (BROKE.to_string(), error)
+    } else {
+        let Some((kind, quoted)) = why.split_once(' ') else { return why };
+        let own = match kind {
+            "text" => "the text it expects isn't on the page".to_string(),
+            "path" => {
+                cut |= quoted.rsplit_once(": it's ").is_none_or(|(_, now)| long(now, PATH_SAID));
+                "it's on another path than the one it expects".to_string()
+            }
+            "click" | "type" | "press" | "present" | "absent" => match SAID.iter().find(|s| quoted.strip_suffix(**s).is_some_and(|q| q.ends_with(": "))) {
+                Some(said) => format!("{kind}: {said}"),
+                None => format!("{kind}: it couldn't be done"),
+            },
+            _ => return why,
+        };
+        (own, quoted)
+    };
+    // An app may write what it was sent otherwise: in capitals, escaped in its path, or with other
+    // signs between its words (`ada-lovelace`).
+    let plain = percent_encoding::percent_decode_str(quoted).decode_utf8_lossy().to_lowercase();
+    let quoted = quoted.to_lowercase();
+    let words = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+    let (plain_words, quoted_words) = (words(&plain), words(&quoted));
+    let holds = |t: &&str| {
+        let t = t.trim().to_lowercase();
+        let w = words(&t);
+        !t.is_empty() && (quoted.contains(&t) || plain.contains(&t) || !w.is_empty() && (quoted_words.contains(&w) || plain_words.contains(&w)))
+    };
+    if cut || typed.iter().any(holds) { own } else { why }
+}
+
 /// How a flow went on a change's preview, against main's replay of the same steps
 /// (`visual_review.flows`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -802,6 +862,35 @@ pub fn results(pages: &[crate::PageCheck]) -> Vec<FlowResult> {
 
 #[cfg(test)]
 mod tests {
+    /// What a flow types is in no reason it failed for, however short it is (a mask leaves out
+    /// under 6 characters); a reason without it stays as it was.
+    #[test]
+    fn a_reason_never_quotes_what_its_flow_types() {
+        let typed = ["ada", "1234", "Ada Lovelace", ""];
+        for (why, said) in [
+            ("text \"Welcome, Ada\" isn't on the page", "the text it expects isn't on the page"),
+            ("path is /u/ada: it's /login", "it's on another path than the one it expects"),
+            ("path is /orders: it's /u/1234", "it's on another path than the one it expects"),
+            ("path is /orders: it's /u/ada%20lovelace", "it's on another path than the one it expects"),
+            ("present [title=\"ada: hi\"]: nothing shown matches", "present: nothing shown matches"),
+            ("text \"Order placed\" isn't on the page", "text \"Order placed\" isn't on the page"),
+            ("path is /orders: it's /cart", "path is /orders: it's /cart"),
+            ("click #pay: nothing matched", "click #pay: nothing matched"),
+            ("its 20 s were up", "its 20 s were up"),
+            ("path is /orders: it's /u/ada-lovelace", "it's on another path than the one it expects"),
+            ("the page broke while it was taken: no page at /u/ada", "the page broke while it was taken"),
+            ("the page broke while it was taken: Target closed", "the page broke while it was taken: Target closed"),
+        ] {
+            assert_eq!(super::why_untyped(why.into(), &typed), said);
+        }
+        // Cut, a reason may end inside what was typed: none of its words stay.
+        let kept = |why: String| why.chars().take(super::WHY_MAX).collect::<String>();
+        let long = "x".repeat(190);
+        assert_eq!(super::why_untyped(kept(format!("click #{long}ada: nothing matched")), &["adalovelace"]), "click: it couldn't be done");
+        assert_eq!(super::why_untyped(kept(format!("text \"{long}adalovelace\" isn't on the page")), &["adalovelace"]), "the text it expects isn't on the page");
+        assert_eq!(super::why_untyped(format!("path is /u: it's /{}ada", "x".repeat(96)), &["adalovelace"]), "it's on another path than the one it expects");
+    }
+
     /// A password field the recorder couldn't name still ends a flow there (signing in is
     /// `checks.login`'s): the cleaner keeps it unnamed, and nothing after it is a step.
     #[test]

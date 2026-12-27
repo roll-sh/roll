@@ -468,7 +468,7 @@ impl Parser<'_> {
                 }
                 self.first_piece = first;
                 let name = "utf8mb3".to_owned();
-                Literal::String { value, charset: Some(Ident { name, span: Span::new(token.start, token.start + 1) }) }
+                Literal::String { value: value.into(), charset: Some(Ident { name, span: Span::new(token.start, token.start + 1) }) }
             }
             Tok::Hex | Tok::Bit => self.binary_literal(None),
             Tok::Introducer(name) => {
@@ -502,14 +502,20 @@ impl Parser<'_> {
     }
 
     /// Neighbouring strings, as one.
-    fn strings(&mut self) -> Res<Vec<u8>> {
+    fn strings(&mut self) -> Res<Bytes> {
+        let piece = self.piece(self.tok);
+        if let Some(piece) = piece.filter(|_| self.peek(1) != Tok::String) {
+            self.advance();
+            self.first_piece = piece.len();
+            return Ok(piece);
+        }
         let mut value = self.string()?;
         let first = value.len();
         while self.at(Tok::String) {
             value.extend(self.string()?);
         }
         self.first_piece = first;
-        Ok(value)
+        Ok(value.into())
     }
 
     fn binary_literal(&mut self, charset: Option<Ident>) -> Literal {
@@ -521,12 +527,12 @@ impl Parser<'_> {
         if token.kind == Tok::Hex {
             let (odd, pairs) = digits.split_at(digits.len() % 2);
             let value = odd.iter().map(digit).chain(pairs.chunks(2).map(|p| digit(&p[0]) << 4 | digit(&p[1])));
-            return Literal::Hex { value: value.collect(), charset };
+            return Literal::Hex { value: value.collect::<Vec<u8>>().into(), charset };
         }
         let (odd, bytes) = digits.split_at(digits.len() % 8);
         let byte = |bits: &[u8]| bits.iter().fold(0, |n, b| n << 1 | digit(b));
         let first = (!odd.is_empty()).then(|| byte(odd));
-        let value = first.into_iter().chain(bytes.chunks(8).map(byte)).collect();
+        let value = first.into_iter().chain(bytes.chunks(8).map(byte)).collect::<Vec<u8>>().into();
         Literal::Bit { value, bits: digits.len() as u32, charset }
     }
 
@@ -573,7 +579,7 @@ impl Parser<'_> {
         let span = expr.span;
         let kind = match (kind, expr.kind) {
             (Some(kind), ExprKind::Literal(Literal::String { value, charset: None })) => {
-                ExprKind::Literal(Literal::Temporal { kind, value })
+                ExprKind::Literal(Literal::Temporal { kind, value: value.into() })
             }
             (_, other) => other,
         };
@@ -600,7 +606,7 @@ impl Parser<'_> {
         self.advance();
         let path = self.tok.start;
         let value = self.string()?;
-        let path = Expr { kind: ExprKind::Literal(Literal::String { value, charset: None }), span: self.since(path) };
+        let path = Expr { kind: ExprKind::Literal(Literal::String { value: value.into(), charset: None }), span: self.since(path) };
         let extract = call("json_extract", vec![column, path]);
         self.grow()?;
         if arrow == Tok::Arrow {

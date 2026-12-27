@@ -222,7 +222,49 @@ fn split_token(token: &str) -> Result<(&str, &str)> {
     token.split_once('\n').context("malformed part token")
 }
 
+/// Aborts the multipart uploads of `bucket` begun before `before_ms` (Unix ms) whose key starts with
+/// `under`: their parts take room and no listing of objects shows them. Only ever one folder: the
+/// bucket's other uploads, roll storage's customers' (`s3/…`) among them, are neither asked for nor
+/// touched. One that can't be aborted is left for the next time. Returns how many went.
+pub async fn abort_uploads(client: &Client, bucket: &str, under: &str, before_ms: i64) -> Result<usize> {
+    anyhow::ensure!(under.len() > 1 && under.ends_with('/') && !under.starts_with('/') && !under.starts_with("s3/"), "not a folder of its own: {under:?}");
+    let (mut aborted, mut key_marker, mut id_marker) = (0, None, None);
+    loop {
+        let page = client
+            .list_multipart_uploads()
+            .bucket(bucket)
+            .prefix(under)
+            .set_key_marker(key_marker.take())
+            .set_upload_id_marker(id_marker.take())
+            .send()
+            .await
+            .map_err(|e| err("listing multipart uploads", e))?;
+        for u in page.uploads() {
+            let (Some(key), Some(id), Some(begun)) = (u.key(), u.upload_id(), u.initiated().and_then(|t| t.to_millis().ok())) else { continue };
+            // A service that doesn't know the prefix answers every upload.
+            if !key.starts_with(under) || begun >= before_ms {
+                continue;
+            }
+            match client.abort_multipart_upload().bucket(bucket).key(key).upload_id(id).send().await {
+                Ok(_) => aborted += 1,
+                Err(e) if status(&e) == Some(404) => {}
+                Err(e) => tracing::warn!(key, error = %err("aborting a multipart upload", e), "left for the next time"),
+            }
+        }
+        if !page.is_truncated().unwrap_or(false) || page.next_key_marker().is_none() {
+            return Ok(aborted);
+        }
+        key_marker = page.next_key_marker().map(str::to_string);
+        id_marker = page.next_upload_id_marker().map(str::to_string);
+    }
+}
+
 impl S3Backend {
+    /// [`abort_uploads`] in this backend's bucket, `under` below its prefix.
+    pub async fn abort_uploads(&self, under: &str, before_ms: i64) -> Result<usize> {
+        abort_uploads(&self.client, &self.bucket, &self.full(under), before_ms).await
+    }
+
     pub async fn new(bucket: &str, region: Option<&str>, endpoint: Option<&str>, prefix: Option<&str>, storage_class: Option<&str>) -> Result<Self> {
         let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
         if let Some(r) = region {

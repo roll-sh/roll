@@ -57,6 +57,7 @@ pub mod identities;
 pub mod insights;
 pub mod leaks;
 pub mod leak_alerts;
+pub mod moves;
 pub mod links;
 pub mod names;
 pub mod transit;
@@ -82,6 +83,7 @@ mod spool_drain;
 pub mod cutoff;
 pub mod refs;
 mod notices;
+mod never;
 pub mod notifications;
 mod purge;
 mod requests;
@@ -381,6 +383,11 @@ pub enum Error {
     /// answers its `session_only` rows.
     #[error("{0}")]
     NeedsSession(String),
+    /// 403 `policy_never`: a guardrail of roll's policy (docs/permissions.md, "Guardrails") is about
+    /// something the call takes in, which only roll secrets could tell. The body and code are the
+    /// gate's for the same guardrail.
+    #[error("{0}")]
+    PolicyNever(String, Box<serde_json::Value>),
     /// 403 `step_up_required`: a signed-in person's session that hasn't proved who it is lately
     /// (sudo mode, docs/accounts.md), on what an environment's step-up guards (docs/secrets.md,
     /// "Step-up"). Confirming it's them (`POST /v1/accounts/me/reauth`) and asking again does it.
@@ -411,6 +418,11 @@ pub enum Error {
     /// 503: no deployment key, or a KMS that didn't answer.
     #[error("{0}")]
     Unavailable(String),
+    /// 503 `unavailable`: whether someone may still use a resource couldn't be looked up just now
+    /// (roll-access or the workspace didn't answer). It's no "no": nothing was given and nothing
+    /// ended for good on it, and asking again is all it takes.
+    #[error("{0}: try again")]
+    Unread(String),
     /// 423 `kms_denied`: a customer-managed key refused (revoked, disabled, deleted). Never an
     /// outage: `roll run --fallback` doesn't start from its file on it.
     #[error("{0}")]
@@ -632,6 +644,8 @@ pub struct Secrets {
     scan_candidates: std::sync::Mutex<leaks::Candidates>,
     /// Hours the purge waits for an audit sink behind on a closed project (deleted.rs).
     purge_sink_grace_hours: std::sync::atomic::AtomicU32,
+    /// When this node last looked for what a resource's move left open (moves.rs).
+    moved_at: std::sync::atomic::AtomicI64,
     /// rolld's ACME client for publicly trusted certificates (public_certs.rs), once it says.
     public_ca: std::sync::OnceLock<Arc<dyn public_certs::PublicCa>>,
     /// Where people's notifications go, once rolld says (notifications.rs).
@@ -850,6 +864,9 @@ impl Secrets {
         // Who a dynamic lease was issued to (the caller's principal; `consumer` is a name it chose):
         // a reader may end its own leases, not another's.
         db.add_column("leases", "issued_by", "TEXT")?;
+        // 1: made while its resource was at home in the project whose key it is, so another home
+        // ends it (moves.rs). 0: made otherwise. Null: before roll kept it.
+        db.add_column("leases", "homed", "INTEGER")?;
         // A deleted project (deleted.rs): when, by whom, its recovery window's end, its closing
         // digest, and its purge (then only its key and registries wait for revocations).
         db.add_column("projects", "forgotten_at", "INTEGER")?;
@@ -1334,7 +1351,7 @@ impl Secrets {
             }
             Ok(())
         })?;
-        Ok(Secrets { db, stand, keys: opts.keyring, gate_keys, key_refused, audit_required: Default::default(), key_source: opts.key_source, workspace, links, syncs: opts.syncs, deliver: opts.deliver, grants: opts.grants, people: opts.people, workloads: opts.workloads, gateway_links: opts.gateways, unwrap: unwrap.clone(), open: opts.open, trust_forwarded_for: opts.trust_forwarded_for, web_url: opts.web_url, outside: opts.outside, directory: opts.directory, github: opts.github, oidc: Default::default(), logins: Default::default(), answers: Default::default(), reads_per_minute: read::READS_PER_MINUTE.into(), code_refs: Default::default(), reach_holders: Default::default(), sts: opts.sts.clone(), clouds: opts.clouds, public_api, aws_server_id: Default::default(), crls, live_fps: Default::default(), issuer_keys: Default::default(), issuer_rotate_days: issuer::ROTATE_DAYS.into(), audit_keys: Default::default(), audit_rotate_days: audit_key::ROTATE_DAYS.into(), digests: Default::default(), health_cache: Default::default(), counters: Default::default(), acme: Default::default(), recorder: Default::default(), spool: Default::default(), spool_home: Default::default(), region_reads: Default::default(), validity: Default::default(), bound_hosts: Default::default(), uses: Default::default(), delete_window_days: deleted::WINDOW_DAYS.into(), rekey_grace_ms: data_keys::GRACE_MS.into(), sync_hold_ms: syncs::HOLD_MS.into(), lasting_uses: Default::default(), machines_max: identities::CHAINS_MAX.into(), scan_candidates: std::sync::Mutex::new(leaks::Candidates { minute: leaks::TOKEN_SCAN_CANDIDATES_PER_MINUTE, hour: leaks::TOKEN_SCAN_CANDIDATES_PER_HOUR }), purge_sink_grace_hours: deleted::SINK_GRACE_HOURS.into(), notifier: Default::default(), public_ca: Default::default(), behind_proxy: opts.trust_forwarded_for.into() })
+        Ok(Secrets { db, stand, keys: opts.keyring, gate_keys, key_refused, audit_required: Default::default(), key_source: opts.key_source, workspace, links, syncs: opts.syncs, deliver: opts.deliver, grants: opts.grants, people: opts.people, workloads: opts.workloads, gateway_links: opts.gateways, unwrap: unwrap.clone(), open: opts.open, trust_forwarded_for: opts.trust_forwarded_for, web_url: opts.web_url, outside: opts.outside, directory: opts.directory, github: opts.github, oidc: Default::default(), logins: Default::default(), answers: Default::default(), reads_per_minute: read::READS_PER_MINUTE.into(), code_refs: Default::default(), reach_holders: Default::default(), sts: opts.sts.clone(), clouds: opts.clouds, public_api, aws_server_id: Default::default(), crls, live_fps: Default::default(), issuer_keys: Default::default(), issuer_rotate_days: issuer::ROTATE_DAYS.into(), audit_keys: Default::default(), audit_rotate_days: audit_key::ROTATE_DAYS.into(), digests: Default::default(), health_cache: Default::default(), counters: Default::default(), acme: Default::default(), recorder: Default::default(), spool: Default::default(), spool_home: Default::default(), region_reads: Default::default(), validity: Default::default(), bound_hosts: Default::default(), uses: Default::default(), delete_window_days: deleted::WINDOW_DAYS.into(), rekey_grace_ms: data_keys::GRACE_MS.into(), sync_hold_ms: syncs::HOLD_MS.into(), lasting_uses: Default::default(), machines_max: identities::CHAINS_MAX.into(), scan_candidates: std::sync::Mutex::new(leaks::Candidates { minute: leaks::TOKEN_SCAN_CANDIDATES_PER_MINUTE, hour: leaks::TOKEN_SCAN_CANDIDATES_PER_HOUR }), purge_sink_grace_hours: deleted::SINK_GRACE_HOURS.into(), moved_at: Default::default(), notifier: Default::default(), public_ca: Default::default(), behind_proxy: opts.trust_forwarded_for.into() })
     }
 
     pub fn links(&self) -> &Links {

@@ -79,6 +79,8 @@ async fn every_control_plane_route_needs_the_operator_token() {
         ("ROLL_ADMIN_TOKEN", TOKEN.to_string()),
         ("ROLL_DASHBOARD_ORIGIN", DASHBOARD.to_string()),
         ("RUST_LOG", "warn,rolld::auth=debug".to_string()),
+        // Every product, those that aren't released too.
+        ("ROLL_PRODUCTS", "postgres,redis,streams,tasks,storage,nosql,queues,code,apps,search,packages,sqlite,mysql".to_string()),
         ("ROLL_EDGE", "1".to_string()),
         ("ROLL_EDGE_DOMAIN", "roll.test".to_string()),
         ("ROLL_EDGE_SITE_DOMAIN", "rollsite.test".to_string()),
@@ -600,6 +602,8 @@ async fn every_control_plane_route_needs_the_operator_token() {
         ("/v1/code/agents/connect", "machines' relay link: machine tokens"),
         ("/v1/code/ci/connect", "CI runners' link: runner tokens"),
         ("/v1/code/ci/jobs/", "a CI runner's own calls about its jobs: its runner token, and the attempt's grant for the tree"),
+        ("/v1/code/ci/machines/", "roll's own CI machines: each one's own token, for its link and its jobs' trees"),
+        ("/v1/code/ci/actions/", "machines of GitHub Actions jobs: each one's own token, for its task and its job's cache, and the signed URLs of that cache"),
         ("/v1/code/agents/login", "device login: its own codes"),
         ("/v1/code/agents/shares/{id}", "public shares"),
         ("/v1/code/mcp", "roll code's own MCP server: grants use /v1/mcp"),
@@ -919,10 +923,16 @@ async fn sign_in_invited(http: &reqwest::Client, api: &str, outbox: &std::path::
     set.split(';').next().unwrap().to_string()
 }
 
+/// The stack rolld's threads get in [`mcp_search_with_a_project_token`]: less than the 2 MiB they
+/// have. An agent's MCP call goes through roll's API twice (the call, then the request it makes),
+/// so its futures nest deep. When this test fails with "overflowed its stack" in
+/// rolld's stderr, box what grew (`Box::pin`) rather than raise this.
+const SMALL_STACK: usize = 1536 * 1024;
+
 /// A person's token for one of their projects works roll search through `/v1/mcp`, scoped by
 /// the gate with search's real resolver: it makes a cluster in that project, bulk-indexes and
 /// queries it, and gets the gate's 403 on their cluster in another project; `tools/list` shows it
-/// search's tools only.
+/// search's tools only. All of it on threads with [`SMALL_STACK`].
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_search_with_a_project_token() {
     let home = tempfile::tempdir().unwrap();
@@ -931,6 +941,7 @@ async fn mcp_search_with_a_project_token() {
         ("ROLL_DASHBOARD_ORIGIN", DASHBOARD.to_string()),
         ("ROLL_PRODUCTS", "search".to_string()),
         ("ROLL_ACCOUNTS_OUTBOX", home.path().join("outbox").display().to_string()),
+        ("RUST_MIN_STACK", SMALL_STACK.to_string()),
     ];
     let mut cmd = rolld(home.path(), &[], &env);
     let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
@@ -1184,6 +1195,173 @@ async fn a_narrowed_token_pages_past_services_it_cant_read() {
     assert_eq!(page(TOKEN, None).await, (200, vec![theirs.clone()], Some(theirs.clone())));
 }
 
+/// A repo is one whatever the case it's spelled in, and with `.git` too, as roll code finds it:
+/// a guardrail on it, by its name or by the project it's in, holds every spelling a request uses
+/// (roll code's routes, git, a service built from it, an owner of agents), and one written in
+/// another spelling holds too. A refusal names the repo as it was asked for, so it doesn't tell
+/// a token that reaches neither which of two names is a repo. A name the repo was moved away
+/// from opens nothing over git, where a guardrail on its new name was never asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guardrail_holds_a_repo_in_any_spelling() {
+    let home = tempfile::tempdir().unwrap();
+    let env = vec![("ROLL_ADMIN_TOKEN", TOKEN.to_string()), ("ROLL_DASHBOARD_ORIGIN", DASHBOARD.to_string()), ("ROLL_PRODUCTS", "code,apps".to_string())];
+    let mut cmd = rolld(home.path(), &[], &env);
+    let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
+    let mut child = cmd.stdout(Stdio::null()).spawn().expect("rolld starts");
+    let api = started.addrs(&mut child).await.url("api");
+    let _d = Rolld(child);
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
+    let up = std::time::Instant::now();
+    while !http.get(format!("{api}/v1/info")).bearer_auth(TOKEN).send().await.is_ok_and(|r| r.status().is_success()) {
+        assert!(up.elapsed() < Duration::from_secs(60), "rolld didn't answer:\n{}", started.tail());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let call = |bearer: &str, method: &str, path: &str, body: serde_json::Value| {
+        let req = http.request(method.parse().unwrap(), format!("{api}{path}")).bearer_auth(bearer).json(&body);
+        async move {
+            let r = req.send().await.unwrap();
+            (r.status().as_u16(), r.json::<serde_json::Value>().await.unwrap_or_default())
+        }
+    };
+    let none = serde_json::json!({});
+    for (path, body) in [
+        ("/v1/orgs", serde_json::json!({ "name": "acme" })),
+        ("/v1/code/repos", serde_json::json!({ "owner": "acme", "name": "Site", "visibility": "private" })),
+        ("/v1/code/repos", serde_json::json!({ "owner": "acme", "name": "Shop", "visibility": "private" })),
+    ] {
+        let (s, v) = call(TOKEN, "POST", path, body).await;
+        assert_eq!(s, 201, "{path}: {v}");
+    }
+    let (s, project) = call(TOKEN, "POST", "/v1/workspace/projects", serde_json::json!({ "name": "shop" })).await;
+    assert!(s < 300, "{project}");
+    let project = project["id"].as_str().unwrap().to_string();
+    // The canvas has the repo in a spelling of its own.
+    let (s, v) = call(TOKEN, "PUT", &format!("/v1/workspace/projects/{project}/resources/repo/acme%2FSHOP"), serde_json::json!({ "x": 0, "y": 0 })).await;
+    assert!(s < 300, "{v}");
+    let (s, v) = call(TOKEN, "PUT", "/v1/access/policy", serde_json::json!({ "never": [
+        { "product": "code", "resources": [{ "id": "Acme/Site" }], "actions": ["read", "write", "deploy"] },
+        { "product": "code", "resources": [{ "project": project }], "actions": ["write"] },
+        { "product": "agents", "resources": [{ "id": "acme" }], "actions": ["read"] },
+    ] })).await;
+    assert_eq!(s, 200, "{v}");
+    let token = |rules: serde_json::Value| {
+        let made = call(TOKEN, "POST", "/v1/access/tokens", serde_json::json!({ "name": "t", "rules": rules }));
+        async move { made.await.1["token"].as_str().expect("a token").to_string() }
+    };
+    let wide = token(serde_json::json!([{ "product": "*", "resources": "*", "actions": { "read": "allow", "write": "allow", "deploy": "allow", "delete": "allow", "admin": "allow" } }])).await;
+    let work = serde_json::json!({ "title": "from a token" });
+    let source = |repo: &str| serde_json::json!({ "source": { "kind": "repo", "repo": repo } });
+    let cases = [
+        ("GET", "/v1/code/repos/acme/Site".to_string(), &none),
+        ("GET", "/v1/code/repos/acme/site".to_string(), &none),
+        ("GET", "/v1/code/repos/ACME/SITE.git".to_string(), &none),
+        ("POST", "/v1/code/repos/ACME/site/work".to_string(), &work),
+        ("GET", "/git/ACME/site.git/info/refs?service=git-receive-pack".to_string(), &none),
+        ("POST", "/git/Acme/site/git-receive-pack".to_string(), &none),
+        ("POST", "/v1/apps/plan".to_string(), &source("ACME/site.git")),
+        ("POST", "/v1/code/repos/acme/Shop/work".to_string(), &work),
+        ("POST", "/v1/code/repos/ACME/shop.git/work".to_string(), &work),
+        ("GET", "/v1/code/agents/ACME/machines".to_string(), &none),
+    ];
+    for (method, path, body) in cases {
+        let (s, v) = call(&wide, method, &path, body.clone()).await;
+        assert_eq!((s, v["code"].as_str()), (403, Some("policy_never")), "{method} {path}: {v}");
+    }
+    let (s, repos) = call(&wide, "GET", "/v1/code/repos", none.clone()).await;
+    assert!(s == 200 && !repos.to_string().contains("acme/Site") && repos.to_string().contains("acme/Shop"), "the list leaves it out: {repos}");
+    // A token for another repo: the refusal is the same words for one that's there and one that isn't.
+    let other = token(serde_json::json!([{ "product": "code", "resources": [{ "id": "acme/shop" }], "actions": { "read": "allow" } }])).await;
+    assert_eq!(call(&other, "GET", "/v1/code/repos/acme/Shop", none.clone()).await.0, 200, "its own, as stored");
+    let (_, v) = call(TOKEN, "PUT", "/v1/access/policy", none.clone()).await;
+    for asked in ["ACME/SITE", "ACME/NOPE"] {
+        let (s, e) = call(&other, "GET", &format!("/v1/code/repos/{asked}"), none.clone()).await;
+        assert_eq!((s, e["needs"]["resource"].as_str()), (403, Some(asked)), "{e} (policy: {v})");
+    }
+    let (s, v) = call(TOKEN, "PATCH", "/v1/code/repos/acme/Shop", serde_json::json!({ "name": "fresh" })).await;
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = call(TOKEN, "PUT", "/v1/access/policy", serde_json::json!({ "never": [{ "product": "code", "resources": [{ "id": "acme/fresh" }], "actions": ["read"] }] })).await;
+    assert_eq!(s, 200, "{v}");
+    for name in ["fresh", "Shop"] {
+        let r = http.get(format!("{api}/git/acme/{name}.git/info/refs?service=git-upload-pack")).bearer_auth(&wide).send().await.unwrap();
+        let (s, said) = (r.status().as_u16(), r.text().await.unwrap());
+        assert!(s == 403 && (name == "fresh" || !said.contains("fresh")), "{name}: {s} {said}");
+    }
+}
+
+/// A guardrail that names a repo is about that repo: renamed, moved to another owner or its org
+/// renamed, it stays held, at once, and the policy says its new name. A repo that takes the old
+/// name isn't held, also when the policy is written back as it was read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guardrail_goes_with_its_repo_and_not_with_the_name() {
+    let home = tempfile::tempdir().unwrap();
+    let env = vec![("ROLL_ADMIN_TOKEN", TOKEN.to_string()), ("ROLL_PRODUCTS", "code".to_string())];
+    let mut cmd = rolld(home.path(), &[], &env);
+    let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
+    let mut child = cmd.stdout(Stdio::null()).spawn().expect("rolld starts");
+    let api = started.addrs(&mut child).await.url("api");
+    let _d = Rolld(child);
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
+    let up = std::time::Instant::now();
+    while !http.get(format!("{api}/v1/info")).bearer_auth(TOKEN).send().await.is_ok_and(|r| r.status().is_success()) {
+        assert!(up.elapsed() < Duration::from_secs(60), "rolld didn't answer:\n{}", started.tail());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let call = |bearer: &str, method: &str, path: &str, body: serde_json::Value| {
+        let req = http.request(method.parse().unwrap(), format!("{api}{path}")).bearer_auth(bearer).json(&body);
+        async move {
+            let r = req.send().await.unwrap();
+            (r.status().as_u16(), r.json::<serde_json::Value>().await.unwrap_or_default())
+        }
+    };
+    let operator = |method: &'static str, path: &'static str, body: serde_json::Value| {
+        let done = call(TOKEN, method, path, body);
+        async move {
+            let (s, v) = done.await;
+            assert!(s < 300, "{method} {path}: {s} {v}");
+            v
+        }
+    };
+    let site = serde_json::json!({ "owner": "acme", "name": "Site", "visibility": "private" });
+    for org in ["acme", "beta"] {
+        operator("POST", "/v1/orgs", serde_json::json!({ "name": org })).await;
+    }
+    operator("POST", "/v1/code/repos", site.clone()).await;
+    operator("PUT", "/v1/access/policy", serde_json::json!({ "never": [{ "product": "code", "resources": [{ "id": "acme/site" }], "actions": ["write"] }] })).await;
+    let made = operator("POST", "/v1/access/tokens", serde_json::json!({ "name": "t", "rules": [{ "product": "*", "resources": "*", "actions": { "read": "allow", "write": "allow" } }] })).await;
+    let token = made["token"].as_str().expect("a token").to_string();
+    let writes = |repo: &'static str| {
+        let done = call(&token, "POST", &format!("/v1/code/repos/{repo}/work"), serde_json::json!({ "title": "from a token" }));
+        async move {
+            let (s, v) = done.await;
+            assert!(s < 300 || (s, v["code"].as_str()) == (403, Some("policy_never")), "{repo}: {s} {v}");
+            s < 300
+        }
+    };
+    let none = || serde_json::json!({});
+    let named = || async {
+        let p = operator("GET", "/v1/access/policy", none()).await;
+        (p["never"][0]["resources"][0]["id"].as_str().unwrap_or_default().to_string(), p)
+    };
+    assert!(!writes("acme/Site").await);
+
+    operator("PATCH", "/v1/code/repos/acme/Site", serde_json::json!({ "name": "shop" })).await;
+    assert!(!writes("acme/shop").await, "on its next request");
+    // Somebody takes the old name.
+    operator("POST", "/v1/code/repos", site).await;
+    let (name, policy) = named().await;
+    assert_eq!(name, "acme/shop");
+    assert_eq!((writes("acme/Site").await, writes("acme/shop").await), (true, false));
+    operator("PUT", "/v1/access/policy", policy).await;
+    assert_eq!((writes("acme/Site").await, writes("acme/shop").await), (true, false), "written back as it was read");
+
+    operator("POST", "/v1/code/repos/acme/shop/transfer", serde_json::json!({ "owner": "beta" })).await;
+    assert!(!writes("beta/shop").await, "at another owner");
+    assert_eq!(named().await.0, "beta/shop");
+    operator("PATCH", "/v1/orgs/beta", serde_json::json!({ "name": "gamma" })).await;
+    assert!(!writes("gamma/shop").await, "its owner renamed");
+    assert_eq!(named().await.0, "gamma/shop");
+}
+
 /// A token for the default storage account's bucket never reaches the same name in another
 /// account, however the request names that account: the gate decides by the account storage acts
 /// in (one reader, `roll_auth::account_named`), so an empty `X-Roll-Account` beside `?account=`
@@ -1254,6 +1432,25 @@ async fn a_default_account_bucket_token_never_reaches_another_accounts_bucket() 
     for (path, headers) in [("/v1/storage/buckets".to_string(), vec![]), (format!("/v1/storage/buckets?account={other}"), vec![]), ("/v1/storage/buckets".into(), vec![("x-roll-account", other.clone())])] {
         let (status, body) = call(get.clone(), path.clone(), headers).await;
         assert!(status == 200 && !body.contains("payroll"), "{path}: {status} {body}");
+    }
+    // The default account named by its id is the default account: a guardrail on its bucket holds
+    // however the request says so.
+    let info: serde_json::Value = http.get(format!("{api}/v1/storage")).bearer_auth(TOKEN).send().await.unwrap().json().await.unwrap();
+    let home = info["default_account_id"].as_str().unwrap_or_else(|| panic!("{info}")).to_string();
+    let r = http.post(format!("{api}/v1/storage/buckets")).bearer_auth(TOKEN).json(&serde_json::json!({ "name": "logs" })).send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    let never = serde_json::json!({ "never": [{ "product": "storage", "resources": [{ "id": "logs" }], "actions": ["read"] }] });
+    let r = http.put(format!("{api}/v1/access/policy")).bearer_auth(TOKEN).json(&never).send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    let every = serde_json::json!([{ "product": "storage", "resources": "*", "actions": { "read": "allow" } }]);
+    let r = http.post(format!("{api}/v1/access/tokens")).bearer_auth(TOKEN).json(&serde_json::json!({ "name": "every-bucket", "rules": every })).send().await.unwrap();
+    let every = r.json::<serde_json::Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    for (query, header) in [(String::new(), None), (format!("?account={home}"), None), (String::new(), Some(&home))] {
+        let mut req = http.get(format!("{api}/v1/storage/buckets/logs/objects{query}")).bearer_auth(&every);
+        if let Some(h) = header {
+            req = req.header("x-roll-account", h);
+        }
+        assert_eq!(req.send().await.unwrap().status(), 403, "{query} {header:?}");
     }
 }
 
@@ -1856,6 +2053,14 @@ async fn a_member_reaches_the_projects_databases_and_services_as_their_role_allo
     assert_eq!(does(bob, M::POST, "/v1/redis/databases".into(), Some(serde_json::json!({ "name": "locked", "protected": true })), Some(&project)).await.0, 403);
     assert_eq!(does(bob, M::PATCH, path.clone(), Some(serde_json::json!({ "protected": false })), None).await.0, 403);
     assert_eq!(does(bob, M::POST, format!("{path}/password"), Some(serde_json::json!({})), None).await.0, 403);
+    // Nor empties it, and a body the gate can't read is refused before the database sees it.
+    assert_eq!(command(bob, &["FLUSHALL"]).await.0, 403);
+    for (method, route, body) in [(M::POST, format!("{path}/command"), r#"{"command":["FLUSHALL"],"x":1e999}"#), (M::PATCH, path.clone(), r#"{"protected":true,"x":1e999}"#)] {
+        let (cookie, csrf) = &people[bob];
+        let r = http.request(method, format!("{api}{route}")).header("cookie", cookie).header("origin", DASHBOARD).header("x-roll-csrf", csrf).header("content-type", "application/json").body(body).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 400, "{route} {body}");
+    }
+    assert_eq!(command(cy, &["GET", "k"]).await, (200, serde_json::json!({ "result": "v" })));
     // Protected by an admin: the developer reads it, and nothing that writes to it.
     let (s, v) = does(ada, M::PATCH, path.clone(), Some(serde_json::json!({ "protected": true })), None).await;
     assert_eq!((s, v["protected"].as_bool()), (200, Some(true)), "{v}");
@@ -2600,6 +2805,79 @@ async fn an_admins_own_bot_works_in_rolls_own_repos() {
     let r = operator(reqwest::Method::PATCH, &format!("/v1/accounts/users/{}", session["user"]["id"].as_str().unwrap()), serde_json::json!({ "admin": false })).await.unwrap();
     assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
     assert_eq!(access().await, serde_json::json!([]), "no longer an admin: roll's own is no longer hers");
+}
+
+/// An agent signs its person up with roll's own command line (docs/accounts.md, "Signing up from an
+/// agent"): `--email` returns at once, the mailed code makes the account and lets the CLI in with
+/// full access, and it works from then on. Over a real rolld: accounts and access meet only there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_signs_its_person_up_and_is_connected() {
+    let home = tempfile::tempdir().unwrap();
+    let outbox = home.path().join("outbox");
+    let env = vec![
+        ("ROLL_ADMIN_TOKEN", TOKEN.to_string()),
+        ("ROLL_DASHBOARD_ORIGIN", DASHBOARD.to_string()),
+        ("ROLL_PRODUCTS", "code".to_string()),
+        ("ROLL_ACCOUNTS_OUTBOX", outbox.display().to_string()),
+    ];
+    let mut cmd = rolld(home.path(), &[], &env);
+    let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
+    let mut child = cmd.stdout(Stdio::null()).spawn().expect("rolld starts");
+    let api = started.addrs(&mut child).await.url("api");
+    let _d = Rolld(child);
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let up = std::time::Instant::now();
+    while !http.get(format!("{api}/v1/info")).bearer_auth(TOKEN).send().await.is_ok_and(|r| r.status().is_success()) {
+        assert!(up.elapsed() < Duration::from_secs(60), "rolld didn't answer");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let policy = http.put(format!("{api}/v1/accounts/domain-policy")).bearer_auth(TOKEN).json(&serde_json::json!({ "domains": ["roll.sh"], "open": true, "beta": false })).send().await.unwrap();
+    assert_eq!(policy.status(), 200, "{}", policy.text().await.unwrap());
+
+    // The CLI's own device request, as `roll login --email` makes it.
+    let meta: serde_json::Value = http.get(format!("{api}/.well-known/oauth-authorization-server")).send().await.unwrap().json().await.unwrap();
+    let ask = async |client: &str| -> serde_json::Value {
+        let form = format!("client_id={client}&scope=developer");
+        http.post(meta["device_authorization_endpoint"].as_str().unwrap()).header("content-type", "application/x-www-form-urlencoded").body(form).send().await.unwrap().json().await.unwrap()
+    };
+    let cli = meta["roll_cli_client_id"].as_str().unwrap();
+    let device = ask(cli).await;
+    let start: serde_json::Value = http
+        .post(format!("{api}/v1/accounts/agent/start"))
+        .json(&serde_json::json!({ "email": "ada@roll.sh", "user_code": device["user_code"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut code = None;
+    for _ in 0..200 {
+        code = std::fs::read_dir(&outbox)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+            .filter_map(|e| serde_json::from_slice::<serde_json::Value>(&std::fs::read(e.path()).ok()?).ok())
+            .find_map(|m| m["subject"].as_str().filter(|s| s.contains("code to set up roll")).map(|s| s[..6].to_string()));
+        if code.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let r = http.post(format!("{api}/v1/accounts/agent/verify")).json(&serde_json::json!({ "challenge": start["challenge"], "code": code.expect("a mail with the code") })).send().await.unwrap();
+    let (status, said) = (r.status(), r.text().await.unwrap());
+    assert_eq!(status, 200, "{said}");
+
+    // Its next poll has the tokens, and they're the person's, with full access.
+    let form = format!("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&device_code={}&client_id={cli}", device["device_code"].as_str().unwrap());
+    let tokens: serde_json::Value = http.post(meta["token_endpoint"].as_str().unwrap()).header("content-type", "application/x-www-form-urlencoded").body(form).send().await.unwrap().json().await.unwrap();
+    let access = tokens["access_token"].as_str().unwrap_or_else(|| panic!("{tokens}"));
+    let me: serde_json::Value = http.get(format!("{api}/v1/access")).bearer_auth(access).send().await.unwrap().json().await.unwrap();
+    assert_eq!(me["grant"]["rules"][0]["actions"]["admin"], "allow", "{me}");
+    assert!(me["grant"]["expires_at"].is_number() && me["grant"]["pending"] != true, "{me}");
+    let made = http.post(format!("{api}/v1/workspace/projects")).bearer_auth(access).json(&serde_json::json!({ "name": "shop" })).send().await.unwrap();
+    assert!(made.status().is_success(), "{}", made.text().await.unwrap());
 }
 
 /// docs/permissions.md, "Cutting a person off": an admin's cut-off ends the person's roll code

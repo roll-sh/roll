@@ -1,5 +1,10 @@
 //! Expressions that an index has: of a functional index, or of a generated column in one. Where a query
-//! says such an expression, the column stands for it, and the planner finds the index.
+//! compares such an expression or sorts by it, the column stands for it, and the planner finds the index.
+//!
+//! The column holds what the expression was when the row was written. So it stands only where that is what
+//! the expression is now, whoever asks: not for a row that an outer join misses (`IFNULL(x, 0)` is 0 there, the
+//! column NULL), not for a moment, which every session has in its own time zone, and not inside another
+//! expression, where a quotient has more digits than a column keeps.
 
 use super::*;
 use crate::planner::{From, Item};
@@ -13,6 +18,9 @@ impl Binder<'_> {
         let mut out = Vec::new();
         for i in items {
             let Item::Table { table, first_slot, .. } = i else { continue };
+            if self.block().tables.iter().any(|t| t.optional && t.merged.is_none() && t.first_slot == *first_slot) {
+                continue;
+            }
             let has = |c: &crate::catalog::Column| c.generated.is_some() && table.indexes.iter().any(|i| i.parts.iter().any(|p| p.column == c.id));
             if !table.columns.iter().any(has) {
                 continue;
@@ -25,8 +33,8 @@ impl Binder<'_> {
                     let mut e = self.kept(&g.expr, "functional index")?;
                     // One of another type is changed on its way into the column.
                     let ty = c.ty.to_type()?;
-                    let alike = e.ty.kind == ty.kind && e.ty.unsigned == ty.unsigned && e.ty.scale == ty.scale && e.ty.length <= ty.length && (!ty.is_string() || e.ty.collation == ty.collation);
-                    if matches!(e.kind, ExprKind::Const(_) | ExprKind::Slot(_)) || !alike {
+                    let alike = alike(&e.ty, &ty) && e.ty.length <= ty.length;
+                    if matches!(e.kind, ExprKind::Const(_) | ExprKind::Slot(_)) || !alike || varies(&e) {
                         continue;
                     }
                     e.change(&mut |e| if let ExprKind::Slot(n) = &mut e.kind { *n += first_slot });
@@ -41,30 +49,54 @@ impl Binder<'_> {
     }
 }
 
-pub(super) fn put_parts(from: &mut From, parts: &[Part], types: typing::Typing<'_>) {
-    from.conditions_mut().into_iter().for_each(|e| put_part(e, parts, types));
+fn alike(a: &Type, b: &Type) -> bool {
+    a.kind == b.kind && a.unsigned == b.unsigned && a.scale == b.scale && (!a.is_string() || a.collation == b.collation)
 }
 
-pub(super) fn put_part(e: &mut Expr, parts: &[Part], types: typing::Typing<'_>) {
-    if parts.is_empty() {
-        return;
+/// Its value depends on who asks, or has more digits than a column of its type.
+fn varies(e: &Expr) -> bool {
+    e.any(&mut |e| match &e.kind {
+        // (A time is of the day it is asked on, where a date is made of it.)
+        ExprKind::Slot(_) => matches!(e.ty.kind, Kind::Timestamp | Kind::Time),
+        ExprKind::Call { function, args } => match function.0.name() {
+            "/" | "from_unixtime" => true,
+            "week" => args.len() == 1,
+            _ => false,
+        },
+        _ => false,
+    })
+}
+
+pub(super) fn put_parts(from: &mut From, parts: &[Part], types: typing::Typing<'_>) {
+    if !parts.is_empty() {
+        from.conditions_mut().into_iter().for_each(|e| put_compared(e, parts, types));
     }
-    let put = |e: &mut Expr| match parts.iter().find(|(p, _)| same(p, e)) {
+}
+
+/// The whole of an expression that rows are sorted by.
+pub(super) fn put_part(e: &mut Expr, parts: &[Part]) -> bool {
+    match parts.iter().find(|(p, _)| alike(&p.ty, &e.ty) && same(p, e)) {
         Some((_, slot)) => {
             e.kind = ExprKind::Slot(*slot);
             true
         }
         None => false,
-    };
+    }
+}
+
+/// The sides of the comparisons in a condition.
+fn put_compared(e: &mut Expr, parts: &[Part], types: typing::Typing<'_>) {
+    let put = |e: &mut Expr| put_part(e, parts);
     e.change(&mut |e| {
         // A constant beside a column is read as the column's type: an index can be asked for it then.
         let again = match &mut e.kind {
             ExprKind::Compare(op, a, b, _) => (put(a) | put(b)).then(|| types.compare(*op, (**a).clone(), (**b).clone())),
             ExprKind::In(a, list, _) => put(a).then(|| types.in_list((**a).clone(), list.iter().map(|(e, _)| e.clone()).collect())),
-            _ => {
-                put(e);
+            ExprKind::IsNull(a) => {
+                put(a);
                 None
             }
+            _ => None,
         };
         if let Some(Ok(new)) = again {
             *e = new;

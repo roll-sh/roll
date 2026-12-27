@@ -517,7 +517,11 @@ fn cast_value_here(
         (Value::Xid8(x), T::Xid) => Value::Oid(*x as u32),
         (Value::Bool(b), T::Int4) => Value::Int4(*b as i32),
         (Value::Int4(i), T::Bool) => Value::Bool(*i != 0),
-        (Value::Int4(i), T::Char) => Value::Char(*i as u8),
+        // i4tochar
+        (Value::Int4(i), T::Char) => match i8::try_from(*i) {
+            Ok(c) => Value::Char(c as u8),
+            Err(_) => bail!(NUMERIC_VALUE_OUT_OF_RANGE, "\"char\" out of range"),
+        },
         (Value::Char(c), T::Int4) => Value::Int4(*c as i8 as i32),
         // to floats
         (Value::Int2(_) | Value::Int4(_) | Value::Int8(_), T::Float4) => {
@@ -562,11 +566,14 @@ fn cast_value_here(
         (Value::Money(c), T::Numeric(m)) => {
             Value::numeric(Numeric::from_parts((*c).into(), 2).apply_typmod(*m)?)
         }
-        (Value::Int4(_) | Value::Int8(_), T::Money) => Value::Money(v.as_i64().unwrap() * 100),
+        // int4_cash, int8_cash (int8mul), numeric_cash (numeric_int8)
+        (Value::Int4(_) | Value::Int8(_), T::Money) => {
+            Value::Money(v.as_i64().unwrap().checked_mul(100).ok_or_else(|| int_range_error(&T::Int8))?)
+        }
         (Value::Numeric(n), T::Money) => Value::Money(
             n.mul(&Numeric::from_i64(100))
                 .to_i64_round()
-                .ok_or_else(|| err!(NUMERIC_VALUE_OUT_OF_RANGE, "money out of range"))?,
+                .ok_or_else(|| int_range_error(&T::Int8))?,
         ),
         // oids
         (
@@ -585,7 +592,9 @@ fn cast_value_here(
             | T::Regcollation,
         ) => {
             let i = v.as_i64().unwrap();
-            if i < i32::MIN as i64 || i > u32::MAX as i64 {
+            // (i8tooid; an int4's bits are the oid's.)
+            let least = if matches!(v, Value::Int8(_)) { 0 } else { i32::MIN as i64 };
+            if i < least || i > u32::MAX as i64 {
                 bail!(NUMERIC_VALUE_OUT_OF_RANGE, "OID out of range");
             }
             Value::Oid(i as u32)

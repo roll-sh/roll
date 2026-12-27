@@ -410,8 +410,9 @@ impl Identity {
                 Decision::None => {}
             }
         }
-        for p in self.boundaries.iter().chain(&self.session_policies) {
-            match p.decide(action, resource, cond) {
+        let boundaries = self.boundaries.iter().map(|p| p.decide(action, resource, cond));
+        for decision in boundaries.chain(self.session_policies.iter().map(|p| p.decide_session(action, resource, cond))) {
+            match decision {
                 Decision::Deny => return IdVerdict { deny: true, ..Default::default() },
                 Decision::Allow => {}
                 Decision::None => v.bounded = false,

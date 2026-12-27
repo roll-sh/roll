@@ -272,14 +272,27 @@ impl LoginRecord {
     }
 }
 
-/// Exact ones first, then networks, then patterns, the longest beginning first.
-fn host_order(host: &str) -> (u8, std::cmp::Reverse<usize>) {
-    match wildness(host) {
-        0 if host.is_empty() => (3, std::cmp::Reverse(0)),
-        0 if host.contains('/') => (1, std::cmp::Reverse(0)),
-        0 => (0, std::cmp::Reverse(0)),
-        n => (2, std::cmp::Reverse(n)),
-    }
+/// Exact ones first, then networks, the smallest first (`/8` before a mask written out), then patterns, the
+/// longest beginning first. Of two that begin alike the server takes the one made first or last; here it is
+/// always the same, and `%` alone, which it has last, is.
+fn host_order(host: &str) -> (u8, std::cmp::Reverse<(usize, &str)>) {
+    let (kind, narrow) = match (wildness(host), network(host)) {
+        _ if host.is_empty() => (4, 0),
+        (_, Some((_, bits))) => (1 + host.split_once('/').is_some_and(|h| h.1.contains('.')) as u8, bits.count_ones() as usize),
+        (0, None) => (0, 0),
+        (n, None) => (3, n),
+    };
+    (kind, std::cmp::Reverse((narrow, host)))
+}
+
+/// `10.0.0.0/8` or `10.0.0.0/255.0.0.0`: its address and mask.
+fn network(host: &str) -> Option<(u32, u32)> {
+    let (net, mask) = host.split_once('/')?;
+    let bits = match mask.parse::<u32>() {
+        Ok(n) if n <= 32 => u32::MAX.checked_shl(32 - n).unwrap_or(0),
+        _ => mask.parse::<Ipv4Addr>().ok()?.to_bits(),
+    };
+    Some((net.parse::<Ipv4Addr>().ok()?.to_bits(), bits))
 }
 
 /// No address is looked up as a name: a client on this machine is `localhost`, any other its address.
@@ -291,15 +304,8 @@ fn host_fits(host: &str, from: IpAddr) -> bool {
     if host == "localhost" {
         return from.is_loopback();
     }
-    if let (Some((net, mask)), IpAddr::V4(ip)) = (host.split_once('/'), from) {
-        let bits = match mask.parse::<u32>() {
-            Ok(n) if n <= 32 => u32::MAX.checked_shl(32 - n).unwrap_or(0),
-            _ => match mask.parse::<Ipv4Addr>() {
-                Ok(m) => m.to_bits(),
-                Err(_) => return false,
-            },
-        };
-        return net.parse::<Ipv4Addr>().is_ok_and(|net| ip.to_bits() & bits == net.to_bits());
+    if host.contains('/') {
+        return matches!((network(host), from), (Some((net, bits)), IpAddr::V4(ip)) if ip.to_bits() & bits == net);
     }
     host.parse::<IpAddr>().map_or_else(|_| fits(host, &from.to_string()), |h| h.to_canonical() == from)
 }
@@ -626,6 +632,14 @@ impl Draft<'_> {
         });
     }
 
+    /// The new password of the account `id`, if this gives it one.
+    pub fn password_of(&self, id: u64) -> Option<[u8; 32]> {
+        self.put.iter().find(|l| l.id == id).and_then(|l| match l.verifier {
+            Verifier::Is(v) => Some(v),
+            _ => None,
+        })
+    }
+
     /// Store it. Whatever fails between the two stores lets nobody in: a login needs the control
     /// plane's record and the account it names, so a record comes before its account and goes after.
     pub async fn commit(mut self) -> Result<()> {
@@ -707,6 +721,25 @@ mod tests {
         assert_eq!(host("172.31.0.1"), "172.16.0.0/12");
         assert_eq!(host("127.0.0.1"), "localhost");
         assert_eq!(host("2001:db8::1"), "%");
+        // Of networks the smallest, in whatever order they come.
+        let mut nets = ["10.0.0.0/8", "10.1.0.0/255.255.0.0", "10.1.0.0/16", "10.1.2.0/24", "10.%"].map(record);
+        for _ in 0..nets.len() {
+            nets.rotate_left(1);
+            let host = |from: &str| LoginRecord::choose(&nets, from.parse().unwrap()).unwrap().host.clone();
+            assert_eq!([host("10.1.2.3"), host("10.1.3.3"), host("10.2.3.4")], ["10.1.2.0/24", "10.1.0.0/16", "10.0.0.0/8"]);
+        }
+        // The real server's order, in which each was dropped when it had been the one.
+        let order = ["127.1.2.3", "127.1.2.3/32", "127.1.2.0/24", "127.0.0.0/8", "127.1.2.3/255.255.255.255", "127.0.0.0/255.0.0.0", "127.1.2.%", "127.1.%.3", "127.1.%", "127.%", "%.3", "%", ""];
+        for back in [false, true] {
+            let mut left: Vec<LoginRecord> = order.map(record).into();
+            if back {
+                left.reverse();
+            }
+            for host in order {
+                assert_eq!(LoginRecord::choose(&left, "127.1.2.3".parse().unwrap()).unwrap().host, host);
+                left.retain(|r| r.host != host);
+            }
+        }
         assert!(LoginRecord::choose(&all[1..], "8.8.8.8".parse().unwrap()).is_none());
         assert!(!format!("{:?}", all[0]).contains('7'), "a verifier isn't shown");
     }

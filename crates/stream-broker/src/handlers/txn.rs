@@ -141,7 +141,7 @@ pub fn offset_commit(ctx: Ctx, req: TxnOffsetCommitRequest) -> Handled {
         });
         let at = now();
         let mut rows = Vec::new();
-        let topics = req
+        let mut topics: Vec<_> = req
             .topics
             .into_iter()
             .map(|t| {
@@ -172,8 +172,12 @@ pub fn offset_commit(ctx: Ctx, req: TxnOffsetCommitRequest) -> Handled {
                 TxnOffsetCommitResponseTopic::default().with_name(t.name).with_partitions(partitions)
             })
             .collect();
-        if !rows.is_empty() {
-            ctx.b.groups.stage_txn_offsets(&ctx.stream.id, &req.group_id, req.producer_id.0, rows);
+        if !rows.is_empty()
+            && let Err(e) = ctx.b.txns.stage_offsets(&ctx.b, &ctx.stream.id, &req.transactional_id, req.producer_id.0, req.producer_epoch, &req.group_id, &rows).await
+        {
+            for p in topics.iter_mut().flat_map(|t| &mut t.partitions).filter(|p| p.error_code == 0) {
+                p.error_code = fenced(e, ctx.version, 2);
+            }
         }
         ResponseKind::TxnOffsetCommit(TxnOffsetCommitResponse::default().with_topics(topics))
     })

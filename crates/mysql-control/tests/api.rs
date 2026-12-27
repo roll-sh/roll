@@ -5,7 +5,7 @@ use axum::body::Body;
 use axum::extract::Request;
 use axum::http::StatusCode;
 use mysql_control::sql::{Answer, Query, Rows, Value as Sql, refused};
-use mysql_control::users::Access;
+use mysql_control::users::{Access, Login};
 use mysql_engine::Verifier;
 use mysql_control::{Address, Engine, Mysql, PRODUCT};
 use serde_json::{Value, json};
@@ -52,6 +52,11 @@ impl Engine for Told {
             self.asked.lock().unwrap().push((d.id.clone(), q.clone()));
             let mut results = Vec::new();
             for (n, s) in q.statements.iter().enumerate() {
+                // (Nobody has an account that only the database knows.)
+                if s.sql.contains("USER_ATTRIBUTES") {
+                    results.push(Rows { rows: vec![vec![Sql::Integer(0)]], ..Default::default() });
+                    continue;
+                }
                 let rows = self.rows.iter().find(|(part, _)| s.sql.contains(part)).ok_or_else(|| refused(format!("nothing told for {}", s.sql), 1146, "42S02", n))?;
                 results.push(Rows { rows: rows.1.clone(), ..Default::default() });
             }
@@ -61,8 +66,8 @@ impl Engine for Told {
     fn users_changed<'a>(&'a self, _: &'a str) -> Fut<'a, ()> {
         Box::pin(async {})
     }
-    fn end_user<'a>(&'a self, id: &'a str, user: &'a str) -> Fut<'a, ()> {
-        Box::pin(async move { self.ended.lock().unwrap().push(format!("{user}.{id}")) })
+    fn end_user<'a>(&'a self, l: &'a Login) -> Fut<'a, ()> {
+        Box::pin(async move { self.ended.lock().unwrap().push(format!("{}.{}", l.user, l.db)) })
     }
     fn info(&self) -> Value {
         json!({ "mysql_version": "8.4.13", "limits": { "max_statement_ms": 30_000 } })
@@ -211,7 +216,7 @@ async fn queries_run_in_app_and_the_schema_is_put_together() {
 async fn users_made_in_sql_are_the_same_records() {
     use mysql_control::users::Logins;
     use mysql_engine::{Directory, LoginRecord};
-    let n = Node::start(shared(), vec![("DROP USER", vec![])]).await;
+    let n = Node::start(shared(), vec![("DROP USER", vec![]), ("ALTER USER", vec![])]).await;
     let d = n.ok("POST", "/v1/mysql/databases", json!({ "name": "shop" })).await;
     let id = d["id"].as_str().unwrap();
     let users = format!("/v1/mysql/databases/{id}/users");
@@ -231,14 +236,11 @@ async fn users_made_in_sql_are_the_same_records() {
     let taken = sql.put(LoginRecord { id: 9, user: "app".into(), host: "%".into(), ..record(Verifier::None, false) }).await;
     assert_eq!(taken.unwrap_err().code, 1396);
 
+    // It is changed and dropped where its account is, which tells the record.
     let new = n.ok("POST", &format!("{users}/ann@%25/password"), Value::Null).await;
-    let (_, ann) = n.mysql.users.records(id, "ann").unwrap().unwrap();
-    assert!(ann[0].verifier == Verifier::Is(verifier(new["password"].as_str().unwrap())) && ann[0].id == 8);
-
-    // It is dropped where its account is.
+    assert_eq!(n.told.asked.lock().unwrap().last().unwrap().1.statements[0].sql, format!("ALTER USER `ann`@`%` IDENTIFIED BY '{}'", new["password"].as_str().unwrap()));
     n.ok("DELETE", &format!("{users}/ann@%25"), Value::Null).await;
     assert_eq!(n.told.asked.lock().unwrap().last().unwrap().1.statements[0].sql, "DROP USER `ann`@`%`");
-    sql.remove(8).await.unwrap();
     assert_eq!(n.ok("GET", &users, Value::Null).await.as_array().unwrap().len(), 2);
 
     n.ok("POST", &users, json!({ "name": "report" })).await;

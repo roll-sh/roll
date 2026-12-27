@@ -13,6 +13,7 @@ pub mod deadletter;
 pub mod delayed;
 pub mod error;
 pub mod exchange;
+pub mod gate;
 pub mod log;
 pub mod message;
 pub mod meta;

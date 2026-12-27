@@ -3,6 +3,7 @@
 //! names of locks, savepoints) has to find room before it is kept; the rest is counted afterwards.
 
 use budget::{Full, Hold, Who};
+use bytes::Bytes;
 use mysql_types::{Error, Result, Type, Value};
 use std::collections::HashMap;
 use std::ops::Deref;
@@ -105,18 +106,38 @@ fn size(name: &str, v: &Value) -> usize {
 /// (tests/memory.rs of mysql-server measures it.)
 const WITH_PLAN: usize = 3;
 /// A longer text counts itself too: the statement at work has a copy.
-const LONG: usize = 64 << 10;
+pub const LONG: usize = 64 << 10;
 
 /// Parse the first statement of `sql`, what becomes of it counted in `tree` for as long as the statement
 /// runs.
 pub fn parse(sql: &[u8], mode: &mysql_parser::Mode, tree: &mut Kept) -> std::result::Result<mysql_parser::Parsed, mysql_parser::ParseError> {
+    // Of the first statement's length only this much is known, but it needs no parsing: one too long for its
+    // copy is refused before.
+    let least = memchr::memchr(b';', sql).unwrap_or(sql.len());
+    let least = if least > LONG { least } else { 0 };
+    let refused = |e: Error| mysql_parser::ParseError { code: e.code, sqlstate: "HY000", message: e.message };
     tree.is(0);
-    let parsed = crate::walk::roomy(sql.len(), || mysql_parser::parse_within(sql, mode, &mut |n| tree.set(tree.bytes() + n * WITH_PLAN).is_ok()))?;
+    tree.set(least).map_err(refused)?;
+    let parsed = crate::walk::roomy(sql.len(), || mysql_parser::parse_within(sql, mode, &mut room(tree)))?;
     let text = parsed.statement.span.of(sql).len();
-    if text > LONG {
-        tree.set(tree.bytes() + text).map_err(|e| mysql_parser::ParseError { code: e.code, sqlstate: "HY000", message: e.message })?;
-    }
+    tree.set(tree.bytes() - least + if text > LONG { text } else { 0 }).map_err(refused)?;
     Ok(parsed)
+}
+
+/// The bytes of literals are there once for all that is made of them.
+fn room(tree: &mut Kept) -> impl FnMut(usize, usize) -> bool {
+    |n, literals| tree.set(tree.bytes() + n * WITH_PLAN + literals).is_ok()
+}
+
+/// [`parse`] of a text that is shared, and counted, by whoever has it: long strings are parts of it.
+pub fn parse_shared(sql: &Bytes, mode: &mysql_parser::Mode, tree: &mut Kept) -> std::result::Result<mysql_parser::Parsed, mysql_parser::ParseError> {
+    tree.is(0);
+    crate::walk::roomy(sql.len(), || mysql_parser::parse_shared(sql, mode, &mut room(tree)))
+}
+
+/// Some rows of a long INSERT ([`mysql_parser::rows`]), counted in `tree` as a statement of them alone.
+pub fn rows(sql: &Bytes, mode: &mysql_parser::Mode, most: usize, tree: &mut Kept) -> std::result::Result<(Vec<Vec<mysql_parser::ast::Expr>>, usize), mysql_parser::ParseError> {
+    crate::walk::roomy(sql.len(), || mysql_parser::rows(sql, mode, most, &mut room(tree)))
 }
 
 #[cfg(test)]

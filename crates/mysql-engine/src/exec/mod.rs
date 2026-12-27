@@ -11,6 +11,7 @@ mod join;
 mod scan;
 mod sort;
 pub mod spill;
+pub mod turns;
 mod window;
 pub mod work;
 
@@ -39,6 +40,18 @@ pub use scan::{Place, place};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// Sort in one piece, and let others have the thread meanwhile. (Rows of ORDER BY go to a thread of their own.)
+fn sort_by<T>(all: &mut [T], work: &mut mysql_types::Work, mut compare: impl FnMut(&T, &T) -> std::cmp::Ordering) -> Result<()> {
+    let mut ended = Ok(());
+    all.sort_by(|a, b| {
+        if ended.is_ok() {
+            ended = work.step(16);
+        }
+        compare(a, b)
+    });
+    ended
+}
 
 /// Rows a cursor gives at once, about.
 pub const BATCH: usize = 256;
@@ -91,6 +104,7 @@ impl<'a> Cx<'a> {
         if self.since.elapsed() >= SLICE {
             tokio::task::yield_now().await;
             self.since = Instant::now();
+            self.env.work.rested();
         }
         Ok(())
     }
@@ -207,10 +221,10 @@ impl Block {
             // What is evaluated again warns again.
             let warned = (cx.env.warnings.kept.len(), cx.env.warnings.count);
             let mut scope = Scope { env: &mut *cx.env, user_vars: &mut *cx.user_vars, outer: &cx.outer, answers: &self.answers, subqueries: &self.subqueries, searches: &cx.searches, done: &mut done, met: 0 };
-            let out = match what {
+            let out = crate::walk::ahead(|| match what {
                 Ask::Value(e) => scope.eval(e, row),
                 Ask::All(on) => scope.all(on, row).map(Value::bool),
-            };
+            });
             let stop = match out {
                 Ok(v) => return Ok(v),
                 Err(Stop::Failed(e)) => return Err(e),
@@ -234,13 +248,13 @@ impl Block {
                     done.push(cx.call(&call, args).await?);
                 }
                 Stop::Search(s) => drop(self.search(cx, &s, row).await?),
-                Stop::Needs(n, want) => {
+                Stop::Needs(wanted) => for (n, want) in wanted {
                     let query = self.subqueries[n].query.clone();
                     cx.outer.push(row.to_vec());
                     let answer = answer(cx, &query, want).await;
                     cx.outer.pop();
                     self.answers[n] = Some(answer?);
-                }
+                },
             }
         }
     }
@@ -307,6 +321,8 @@ enum State {
     Groups(Box<Grouping>),
     /// One input whose rows go through.
     Over(Box<Cursor>),
+    /// With the rows of the input's batch that are still to be made into others.
+    Made(Box<Cursor>, std::vec::IntoIter<Row>),
     Loop(Box<Loop>),
     Hash(Box<Hash>),
     /// `None` once the input has ended.
@@ -395,7 +411,8 @@ impl Cursor {
                     None => State::Done,
                 })
             }
-            Op::Filter { input, .. } | Op::Project { input, .. } => Ok(State::Over(self.input(input))),
+            Op::Filter { input, .. } => Ok(State::Over(self.input(input))),
+            Op::Project { input, .. } => Ok(State::Made(self.input(input), Vec::new().into_iter())),
             Op::NestedLoop { left, .. } => Ok(State::Loop(Box::new(Loop::new(*self.input(left))))),
             Op::HashJoin { left, right, keys, .. } => {
                 let (left, right) = (*self.input(left), *self.input(right));
@@ -549,11 +566,28 @@ impl Cursor {
                 }
                 Ok(None)
             }
-            (State::Over(input), Op::Project { exprs, .. }) => {
-                let Some(rows) = input.next(cx, block).await? else { return Ok(None) };
-                let mut out = Vec::with_capacity(rows.len());
-                for r in rows {
-                    out.push(block.values(cx, exprs, &r).await?);
+            (State::Made(input, rest), Op::Project { exprs, .. }) => {
+                if rest.len() == 0 {
+                    let Some(rows) = input.next(cx, block).await? else { return Ok(None) };
+                    *rest = rows.into_iter();
+                }
+                // What is made of a few small rows may be large, and one of them by itself.
+                let (mut out, mut charge, mut bytes) = (Vec::with_capacity(rest.len()), cx.charge(), 0);
+                while bytes < BATCH_BYTES {
+                    let Some(r) = rest.next() else { break };
+                    let mut row = Vec::with_capacity(exprs.len());
+                    charge.add(exprs.len() * size_of::<Value>())?;
+                    bytes += exprs.len() * size_of::<Value>();
+                    for e in exprs {
+                        let v = block.ask(cx, Ask::Value(e), &r).await?;
+                        let size = v.heap_size();
+                        if size > 0 {
+                            charge.add(size)?;
+                            bytes += size;
+                        }
+                        row.push(v);
+                    }
+                    out.push(row);
                 }
                 Ok(Some(out))
             }

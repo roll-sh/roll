@@ -4,7 +4,8 @@ Serverless SQLite: real SQLite (the public-domain library), as many small databa
 HTTP. A database is made in a moment, costs what it stores while nobody uses it, and can go back to
 any moment of its last days.
 
-It isn't on roll.sh yet: it waits for a security review of its own. A rolld of your own runs it.
+It isn't on roll.sh yet: it waits for a security review of its own. A rolld of your own runs it when
+`ROLL_PRODUCTS` names `sqlite`: no other setting starts it.
 
 ```sh
 roll sqlite create shop            # prints DATABASE_URL and DATABASE_AUTH_TOKEN
@@ -42,6 +43,8 @@ What `sqlite-control` decides:
   someone else has a name, and an agent never waits for one to be free.
 - **Tokens** are 170 random bits, stored hashed, and looked up on every request: a revoked one is
   refused from the next request on. A request without a live token takes no lease and wakes nothing.
+  A WebSocket's opening handshake may come without one, since libSQL's clients say it in their first message. It
+  takes nothing that counts for the database or its account, but does take the database's lease.
 - **Deleting** moves a database to the trash for 7 days. One being made is in the trash until its
   data is stored, so what a crash leaves half made is purged like any deleted one.
 - **Restoring in place** makes a branch of the moment and swaps the two databases' data in one
@@ -70,5 +73,6 @@ seconds after the database closed. Two nodes that both believe they own one can'
 
 ## Tests
 
-`pnpm test:sqlite`. The control plane's are in `sqlite-control/tests/api.rs`,
-`tenant-control` tests what it shares.
+`pnpm test:sqlite`. The control plane's are in `sqlite-control/tests/api.rs`, what holds whichever
+way a request comes in, on two nodes, is in its `ways.rs`, other people's clients are in
+`sqlite-server/tests/clients.rs`, and `tenant-control` tests what it shares.

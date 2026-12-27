@@ -179,7 +179,13 @@ impl<E: Engine> Node<E> {
         wire.output.answer(seq, frames);
         let input = wire.input.get_mut();
         (input.plain, input.raw) = (plain, raw);
-        let entry = match self.peers.of(&db, who).add(id, (&user, account), close, max_connections as usize, most as usize) {
+        // One whose session comes along had its place where it was, and is in the middle of its work: it isn't
+        // refused here for those who logged in meanwhile.
+        let (max, of_account) = match session {
+            Rest::New { .. } => (max_connections as usize, most as usize),
+            Rest::Asleep { .. } => (usize::MAX, 0),
+        };
+        let entry = match self.peers.of(&db, who).add(id, (&user, account), close, max, of_account) {
             Ok(entry) => entry,
             Err(e) => {
                 wire.output.packets.packet(|o| response::error(o, e.code, Some(&e.state), &e.message));
@@ -213,7 +219,10 @@ impl<E: Engine> Node<E> {
             if !matches!(next, Next::Go) {
                 return Box::pin(conn.over(next)).await;
             }
-            next = match conn.idle().await {
+            conn.entry.handle.idle(Some(conn.used));
+            let came = conn.idle().await;
+            conn.entry.handle.idle(None);
+            next = match came {
                 Next::Go => Box::pin(conn.command()).await,
                 over => over,
             };
@@ -459,7 +468,7 @@ impl<E: Engine> Conn<E> {
             return Err(Stop::Close(Some(denied(&self.user, self.peer, true))));
         };
         (self.most, self.max_connections) = (account.most, account.max_connections);
-        self.entry.of.belongs_to(account.who);
+        self.entry.of.belongs_to(self.node.catalog.payer(&self.db).await);
         let closed = self.entry.handle.close.clone();
         let opened = tokio::select! {
             biased;
@@ -544,8 +553,8 @@ impl<E: Engine> Conn<E> {
         }
         drop(payload);
         let went = &mut self.wire.output.went;
-        match &self.life {
-            Life::Awake { lease, .. } => lease.traffic(std::mem::take(&mut self.wire.input.get_mut().came), std::mem::take(went)),
+        match &mut self.life {
+            Life::Awake { session, .. } => session.traffic(std::mem::take(&mut self.wire.input.get_mut().came), std::mem::take(went)),
             _ => self.wire.output.tenure = None,
         }
         self.wire.shrink(false);
@@ -659,7 +668,11 @@ impl<E: Engine> Conn<E> {
 
     /// Take over what the last command changed in the session.
     fn settled(&mut self) {
-        if let Life::Awake { session, .. } = &self.life {
+        if let Life::Awake { session, .. } = &mut self.life {
+            // It is asked for again when the session wakes.
+            if let Some(verifier) = session.new_password() {
+                self.stamp = auth::stamp(&verifier);
+            }
             let settings = session.settings();
             self.obey(settings);
         }
@@ -705,7 +718,7 @@ impl<E: Engine> Conn<E> {
             } => match never {},
         };
         let r = match (r, handle.why()) {
-            (Err(e), Some(Why::Shutdown)) if e.code == 1317 => Err(shutdown()),
+            (Err(e), Some(Why::Shutdown)) if e.code == 1317 || e.code == CONNECTION_KILLED => Err(shutdown()),
             (Err(e), why) if e.code == CONNECTION_KILLED || e.code == 1317 && why == Some(Why::Killed) => {
                 results.give_up();
                 handle.runs(None);

@@ -247,6 +247,8 @@ pub fn router(code: Arc<Code>) -> Router {
         .merge(crate::review::api::routes())
         .merge(crate::ci::api::routes())
         .merge(crate::ci_runners::api::routes())
+        .merge(crate::ci_runners::hosted::link::routes())
+        .merge(crate::ci_runners::actions::api::routes(&code))
         .merge(crate::ai::api::routes())
         .merge(crate::agents::api::routes())
         .merge(crate::bots::api::routes())
@@ -804,14 +806,16 @@ async fn blob(
     Ok(resp)
 }
 
-/// A file's `Cache-Control`: a full changeset id never changes what it points at; a private repo's
-/// bytes are only ever the reader's browser's to keep, never a shared cache's (a CDN's key holds no
-/// cookie).
+/// A file's `Cache-Control`: a full changeset id never changes what it points at, so a browser that
+/// read it may keep it. Who may read it does change: a shared cache asks again after a minute, and
+/// never answers with an older copy while roll doesn't answer it, so a repo made private is closed
+/// there too. A private repo's bytes are only ever the reader's browser's to keep, never a shared
+/// cache's (a CDN's key holds no cookie).
 fn blob_cache(r: &RepoRow, rev: &str) -> HeaderValue {
     let immutable = rev.trim_start_matches("cs_").len() == 64;
     let public = r.visibility == crate::model::Visibility::Public;
     HeaderValue::from_static(match (public, immutable) {
-        (true, true) => "public, max-age=31536000, immutable",
+        (true, true) => "public, max-age=31536000, s-maxage=60, proxy-revalidate, immutable",
         (true, false) => "no-cache",
         (false, true) => "private, max-age=31536000, immutable",
         (false, false) => "private, no-cache",
@@ -1224,7 +1228,8 @@ async fn list_changes(
     let filter = crate::db::ChangeFilter { states: &states, before: q.before, q: q.q.as_deref(), author, label, review_requested, draft: q.draft, assignee, unassigned, milestone, sort, offset };
     code.settings(&r).await;
     let list = code.db.change_page(&r.id, &filter, limit)?;
-    Ok(Json(code.changes_view(&r, list).await?))
+    let list = code.changes_view(&r, list).await?;
+    Ok(Json(list.into_iter().map(|c| code.seen_by(&caller, &r, c)).collect()))
 }
 
 async fn create_change(
@@ -1255,7 +1260,7 @@ async fn change_by_number(
     code.settings(&r).await;
     code.prepare_review(&r, &c).await;
     code.prepare_leaks(&r, &c).await;
-    Ok(Json(code.change_view(c)?))
+    Ok(Json(code.seen_by(&caller, &r, code.change_view(c)?)))
 }
 
 async fn get_change(State(code): S, caller: Caller, Path(id): Path<String>) -> Result<Json<Change>> {
@@ -1263,7 +1268,7 @@ async fn get_change(State(code): S, caller: Caller, Path(id): Path<String>) -> R
     code.settings(&r).await;
     code.prepare_review(&r, &c).await;
     code.prepare_leaks(&r, &c).await;
-    Ok(Json(code.change_or_404(&id)?))
+    Ok(Json(code.seen_by(&caller, &r, code.change_or_404(&id)?)))
 }
 
 #[derive(Deserialize)]
@@ -1649,8 +1654,10 @@ async fn events(State(code): S, caller: Caller, parts: Parts, Path((owner, repo)
         Err(resp) => return Ok(*resp),
     };
     let repo_id = r.id.clone();
-    // A draft release is its writers' until it's published: a reader's stream never carries one.
+    // A draft release is its writers' until it's published: a reader's stream never carries one, nor
+    // what of a preview is its writers' (`Code::seen_by`).
     let writer = code.check_write(&caller, &r).is_ok();
+    let public = r.visibility == crate::model::Visibility::Public;
     let landed = futures::stream::unfold((code.store.subscribe(&r.id), code.clone()), |(mut rx, code)| async move {
         loop {
             match rx.recv().await {
@@ -1667,7 +1674,12 @@ async fn events(State(code): S, caller: Caller, parts: Parts, Path((owner, repo)
     let control = futures::stream::unfold((code.subscribe(), repo_id), move |(mut rx, repo_id)| async move {
         loop {
             match rx.recv().await {
-                Ok(e) if e.repo_id == repo_id && (writer || !(e.kind == "release" && e.data["release"]["draft"] == true)) => return Some(((e.kind, e.data), (rx, repo_id))),
+                Ok(mut e) if e.repo_id == repo_id && (writer || !(e.kind == "release" && e.data["release"]["draft"] == true)) => {
+                    if !writer && matches!(e.kind, "change" | "preview") {
+                        crate::preview_readers::hide_in_event(&mut e.data, public);
+                    }
+                    return Some(((e.kind, e.data), (rx, repo_id)));
+                }
                 Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => return None,
             }

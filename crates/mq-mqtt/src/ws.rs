@@ -1,10 +1,11 @@
 //! MQTT over WebSocket (RabbitMQ's Web MQTT plugin): binary frames on `ws_path`, subprotocol
 //! `mqtt`, bridged to the regular connection handler through an in-memory pipe.
 
-use crate::{Config, Stream, serve_connection};
+use crate::{Config, Stream, session};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use mq_core::Broker;
+use mq_core::transport::early::Early;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -57,6 +58,7 @@ pub async fn serve_ws_connection<S: Stream>(broker: Arc<Broker>, stream: S, peer
         }
         Ok(resp)
     };
+    let (stream, signed_in) = Early::new(stream);
     let ws = tokio::time::timeout(config.login_timeout, tokio_tungstenite::accept_hdr_async(stream, callback)).await??;
     let (mut tx, mut rx) = ws.split();
     let (ours, theirs) = tokio::io::duplex(64 * 1024);
@@ -89,7 +91,7 @@ pub async fn serve_ws_connection<S: Stream>(broker: Arc<Broker>, stream: S, peer
         }
         anyhow::Ok(())
     });
-    let r = serve_connection(broker, theirs, peer, local, tls, config).await;
+    let r = session::run(broker, theirs, peer, local, tls, config, || signed_in.now()).await;
     let _ = tokio::time::timeout(Duration::from_secs(5), down).await;
     up.abort();
     r

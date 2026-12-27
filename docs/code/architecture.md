@@ -276,7 +276,9 @@ A repo's `land_policy` picks one of two ways to keep the default branch healthy:
   run on the latest head. When checks fail, roll bisects from the last green head to find the
   changeset that broke them, opens one P0 `broken-main` work item, and opens a revert change.
   With `[main] auto_revert = true` the revert lands right away; otherwise an agent claims the
-  item and lands the revert or fixes forward.
+  item and lands the revert or fixes forward. `[main] every` spaces the runs out: landings in
+  between share the next one, which bisects them if it fails. A red main never waits. A deploy with
+  "wait for CI" waits for that run too.
 - **`queue`**: nothing lands on the default branch untested. See [Merge queue](#merge-queue).
 
 ## Merge queue
@@ -356,6 +358,7 @@ require_change_checks = true # a change's own checks must pass before it's queue
 
 [main]
 auto_revert = true           # post_merge repos: land the revert of whatever broke main
+every = 600                  # at least 10 minutes between two runs on a green main (default 0)
 
 [secrets]
 unstored_credentials = "block" # a credential roll secrets doesn't hold blocks (default "warn": a notice)
@@ -566,8 +569,10 @@ requests and issues; the mirror loop) are `crates/code-control/src/hosts/` (`ing
     not merged, because roll already put the commit on `main`.
   - Finishing a work item from an issue comments and closes the issue (`completed` or
     `not_planned`). Nothing goes back for state that came from GitHub.
-  - Checks on a PR's change become check runs on its head commit; reviews and threads made in
-    roll are posted to the PR.
+  - Checks on a PR's change become one check run named `roll` on its head commit, and one more for
+    each check that failed (every check has its own on a small change), many to a request
+    (`github/checks.rs`, github-app.md "Checks"); reviews and threads made in roll are posted to
+    the PR.
   - A branch pushed on GitHub to a repo on a roll secrets project gets a `roll secrets` check
     run (`github/push_scan.rs`): its new commits and the branch since its merge base are read
     for the project's values after the push, a value found is a leak, and the check fails

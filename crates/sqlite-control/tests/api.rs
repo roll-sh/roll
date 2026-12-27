@@ -8,6 +8,7 @@ sqlite_worker::test_worker!();
 use axum::http::StatusCode;
 use common::{Node, now_ms};
 use serde_json::{Value, json};
+use tenant_control::Engine as _;
 
 async fn count(n: &Node, id: &str) -> Value {
     n.ok("POST", &format!("/v1/sqlite/databases/{id}/query"), json!({ "sql": "SELECT COUNT(*) FROM t" })).await["results"][0]["rows"][0][0].clone()
@@ -336,4 +337,113 @@ async fn a_wake_that_only_reads_stores_nothing() {
     // What it stores is still counted, from when it was written.
     n.sqlite.control.usage.flush().await;
     assert!(n.ok("GET", &format!("{one}/usage"), Value::Null).await["storage_bytes"].as_i64().unwrap() > 0);
+}
+
+/// A restore whose last step was done and not confirmed (the control plane's own database went away just then), and one that took
+/// so long that its copy is about to be purged: the database keeps its data, what was restored or what it had.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_nobody_can_tell_the_outcome_of_loses_nothing() {
+    for done in [true, false] {
+        let n = Node::start().await;
+        let d = n.ok("POST", "/v1/sqlite/databases", json!({ "name": "a" })).await;
+        let id = d["id"].as_str().unwrap();
+        let one = format!("/v1/sqlite/databases/{id}");
+        n.ok("POST", &format!("{one}/query"), json!({ "statements": [{ "sql": "CREATE TABLE t (a)" }, { "sql": "INSERT INTO t VALUES (1)" }] })).await;
+        let then = now_ms();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        n.ok("POST", &format!("{one}/query"), json!({ "sql": "INSERT INTO t VALUES (2)" })).await;
+        let catalog = n.sqlite.control.catalog.clone();
+        n.sqlite.control.on_branch(Box::new(move |d, copy| {
+            if done {
+                assert!(catalog.swap(d, copy).unwrap());
+            } else {
+                catalog.sql().execute("UPDATE databases SET purge_ms = 1 WHERE id = ?1", code_sql::params![copy.id]).unwrap();
+            }
+            Ok(())
+        }));
+        let (status, e) = n.call("POST", &format!("{one}/restore"), json!({ "at_ms": then })).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{e}");
+        n.sqlite.control.housekeeping().await.unwrap();
+        assert_eq!(count(&n, id).await, json!(if done { 1 } else { 2 }));
+        let left = n.ok("GET", "/v1/sqlite/databases?deleted=true", Value::Null).await;
+        assert_eq!(left.as_array().unwrap().len(), done as usize, "{left}");
+        if done {
+            let was = left[0]["id"].as_str().unwrap();
+            n.ok("POST", &format!("/v1/sqlite/databases/{was}/undelete"), Value::Null).await;
+            assert_eq!(count(&n, was).await, json!(2));
+        }
+    }
+}
+
+/// Every stored byte is on one bill: a restored database's past is in the trash with it, and what is kept of a
+/// purged one is its branches' to pay, as the collection of garbage finds.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_stored_is_on_one_databases_bill() {
+    let mut shared = common::Shared::new("sqlite_bill");
+    shared.log.quarantine = std::time::Duration::from_secs(3);
+    let n = shared.node("test").await;
+    let d = n.ok("POST", "/v1/sqlite/databases", json!({ "name": "a" })).await;
+    let id = d["id"].as_str().unwrap();
+    let one = format!("/v1/sqlite/databases/{id}");
+    let stored = async |id: &str| n.ok("GET", &format!("/v1/sqlite/databases/{id}/usage"), Value::Null).await["storage_bytes"].as_i64().unwrap();
+    n.ok("POST", &format!("{one}/query"), json!({ "statements": [{ "sql": "CREATE TABLE t (a)" }, { "sql": "INSERT INTO t VALUES (randomblob(3000000))" }] })).await;
+    let then = now_ms();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    // (It's open: what it takes is only known when it closes, in the middle of the restore.)
+    let was = n.ok("POST", &format!("{one}/restore"), json!({ "at_ms": then })).await["previous"].as_str().unwrap().to_string();
+    let past = stored(&was).await;
+    assert!(stored(id).await == 0 && past > 3_000_000, "{past}");
+
+    // It is purged, and the restored one still needs its rows.
+    let catalog = &n.sqlite.control.catalog;
+    let collect = async || {
+        // (Not only once a day.)
+        catalog.sql().execute("DELETE FROM jobs WHERE name = 'garbage'", ()).unwrap();
+        n.sqlite.control.housekeeping().await.unwrap()
+    };
+    catalog.sql().execute("UPDATE databases SET purge_ms = 1 WHERE id = ?1", [&was]).unwrap();
+    let paid = async {
+        while stored(id).await < 3_000_000 {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            collect().await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(40), paid).await.expect("somebody pays for it");
+    let kept = stored(id).await;
+    assert!(kept <= past, "{kept} of {past}");
+    // What it stores itself comes on top, and stays when nothing is kept for it any more.
+    n.ok("POST", &format!("{one}/query"), json!({ "sql": "INSERT INTO t VALUES (randomblob(100000))" })).await;
+    n.sqlite.engine.close(id).await.unwrap();
+    n.sqlite.control.usage.flush().await;
+    let both = stored(id).await;
+    assert!(both > kept + 100_000, "{both}");
+    let of: String = catalog.sql().query_row("SELECT made_by FROM kept", (), |r| r.get(0)).unwrap();
+    catalog.keep(&[tenant_log::Kept { of: "mysql/my-x".into(), by: vec![("mysql/my-y".into(), 9)] }, tenant_log::Kept { of, by: vec![] }]).unwrap();
+    assert_eq!(stored(id).await, both - kept);
+}
+
+/// A node whose clock is ahead purges nothing that was undeleted on another at the last moment; and once it has begun nobody
+/// undeletes what is going.
+#[tokio::test]
+async fn what_is_undeleted_just_in_time_stays() {
+    let n = Node::start().await;
+    let d = n.ok("POST", "/v1/sqlite/databases", json!({ "name": "a" })).await;
+    let (id, token) = (d["id"].as_str().unwrap(), d["auth"]["token"].as_str().unwrap());
+    let (one, catalog) = (format!("/v1/sqlite/databases/{id}"), &n.sqlite.control.catalog);
+    assert_eq!(n.data(token, "CREATE TABLE t (a)").await.0, 200);
+    n.ok("DELETE", &one, Value::Null).await;
+    // (As housekeeping finds it.)
+    let due = catalog.find(id).unwrap().unwrap();
+    n.ok("POST", &format!("{one}/undelete"), Value::Null).await;
+    assert!(!catalog.condemn(&due, due.purge_ms.unwrap()).unwrap());
+    // Deleted again, it has all of its days.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    n.ok("DELETE", &one, Value::Null).await;
+    assert!(!catalog.condemn(&due, due.purge_ms.unwrap()).unwrap());
+    let due = catalog.find(id).unwrap().unwrap();
+    assert!(catalog.condemn(&due, due.purge_ms.unwrap()).unwrap());
+    assert_eq!(n.call("POST", &format!("{one}/undelete"), Value::Null).await.0, StatusCode::NOT_FOUND);
+    // (One that couldn't be purged at once is the next time.)
+    n.sqlite.control.housekeeping().await.unwrap();
+    assert!(catalog.find(id).unwrap().is_none());
 }

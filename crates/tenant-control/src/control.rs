@@ -8,7 +8,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
-use tenant_log::{At, Log};
+use tenant_log::{At, Kept, Log};
 
 pub type Fut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -56,6 +56,11 @@ pub struct Payer {
     pub account: String,
     /// How much of that its plan gives it, in percent.
     pub percent: u8,
+}
+
+/// Database `id` as its own payer.
+fn alone(id: &str) -> Payer {
+    Payer { account: id.to_string(), percent: 100 }
 }
 
 /// The payer of database `id`; `None` for one that no account pays for (the operator's).
@@ -142,12 +147,15 @@ impl Control {
     /// Who pays for database `id`. One that nobody pays for, or whose payer can't be found just now,
     /// is on its own, with what one database may have.
     pub fn payer(&self, id: &str) -> Payer {
-        let found = self.paid_by.get().map_or(Ok(None), |f| f(id));
-        let found = found.unwrap_or_else(|e| {
+        self.find_payer(id).unwrap_or_else(|e| {
             tracing::warn!(id, error = %e, "finding who pays for a database failed: it's counted by itself");
-            None
-        });
-        found.unwrap_or_else(|| Payer { account: id.to_string(), percent: 100 })
+            alone(id)
+        })
+    }
+
+    /// The same for a database whose payer is known already, and stays that if this fails.
+    pub fn find_payer(&self, id: &str) -> std::result::Result<Payer, String> {
+        Ok(self.paid_by.get().map_or(Ok(None), |f| f(id))?.unwrap_or_else(|| alone(id)))
     }
 
     pub(crate) fn project_databases(&self, project: &str) -> Result<Vec<String>> {
@@ -173,6 +181,7 @@ impl Control {
         let now = now_ms();
         self.catalog.insert(&Database { deleted_ms: Some(now), purge_ms: Some(now + MAKING_MS), ..d.clone() })?;
         if let Err(e) = data.await {
+            // (Also what may still arrive in storage, minutes later: `Log::delete` leaves it no place.)
             self.purge(&d).await;
             return Err(e);
         }
@@ -181,16 +190,19 @@ impl Control {
 
     /// Give up on a database that was just made. What can't be undone now, housekeeping does.
     async fn purge(&self, d: &Database) {
-        if let Err(e) = self.purge_now(d).await {
+        if let Err(e) = self.purge_now(d, i64::MAX).await {
             tracing::warn!(id = d.id, error = %e, "undoing a database that couldn't be made failed; it is purged later");
         }
     }
 
-    async fn purge_now(&self, d: &Database) -> Result<()> {
-        match self.log.delete(&d.tenant).await {
-            Ok(()) | Err(tenant_log::Error::NotFound(_)) => {}
-            Err(e) => return Err(e.into()),
+    /// `due_ms`: only if its time in the trash ends then at the latest.
+    async fn purge_now(&self, d: &Database, due_ms: i64) -> Result<()> {
+        // Another node's clock may be behind: somebody may have undeleted it there just now. From here on nobody can.
+        if !self.catalog.condemn(d, due_ms)? {
+            return Ok(());
         }
+        // Only once storage has answered that is it gone, whatever becomes of requests on their way.
+        self.log.delete(&d.tenant).await?;
         self.catalog.forget(&d.id, |c| self.engine.forget(c, &d.id))?;
         if let Some(f) = self.on_purged.get() {
             f(&d.id);
@@ -223,8 +235,16 @@ impl Control {
         d.protected = s.protected.unwrap_or(false);
         let (tenant, keep) = (d.tenant.clone(), history(d.history_days));
         let d = self.make(d, async { self.engine.create(&tenant, keep).await }).await?;
-        self.catalog.undelete(&d.id)?;
+        self.made(&d)?;
         Ok(d)
+    }
+
+    /// What was made is there from now on.
+    fn made(&self, d: &Database) -> Result<()> {
+        match self.catalog.undelete(&d.id)? {
+            true => Ok(()),
+            false => Err(Error::Busy(format!("making {} took too long, and it was given up: nothing is left of it; try again", d.name))),
+        }
     }
 
     /// A copy of `d` as it was at `at_ms` (now without one), still in the trash.
@@ -250,7 +270,7 @@ impl Control {
             self.purge(&b).await;
             return Err(Error::Internal(anyhow::anyhow!("the branch couldn't go in its parent's project, so it wasn't made: {e}")));
         }
-        self.catalog.undelete(&b.id)?;
+        self.made(&b)?;
         Ok(b)
     }
 
@@ -261,12 +281,14 @@ impl Control {
         let copy = self.copy(&d, suffixed(&d.name, "-before-restore"), Some(at_ms)).await?;
         // At home beside it, so that who may undelete it can.
         let placed = self.on_branch.get().map_or(Ok(()), |f| f(&d, &copy)).map_err(|e| Error::Internal(anyhow::anyhow!("nothing was restored: {e}")));
-        let swapped = placed.and_then(|()| self.catalog.swap(&d, &copy));
-        if !matches!(swapped, Ok(true)) {
+        if let Err(e) = placed {
             self.purge(&copy).await;
-            return swapped.and(Err(Error::Busy(format!("{} was changed by another restore just now; look at it, then try again", d.name))));
+            return Err(e);
         }
-        // It is done: from here on requests find the restored data. Whoever still has the old open
+        // (From here on the copy may be the database's data, also after an error: nothing is purged by what was read before. The
+        // copy's row says what it holds, and housekeeping deletes that.)
+        let swapped = self.catalog.swap(&d, &copy);
+        // Once it's done requests find the restored data. Whoever still has the old open
         // lets it go: this node now, and one that wrongly believes it owns the database when it
         // next writes, since opening the old data here refuses it.
         if let Err(e) = self.engine.close(&d.id).await {
@@ -276,6 +298,16 @@ impl Control {
             && let Err(e) = self.log.fence(&d.tenant).await
         {
             tracing::warn!(id, error = %e, "taking over what a database was before its restore failed");
+        }
+        // (That close said what the old data takes, under the id it had.)
+        self.usage.flush().await;
+        if matches!(swapped, Ok(true))
+            && let Err(e) = self.catalog.restored(&d.id, &copy.id)
+        {
+            tracing::warn!(id, error = %e, "moving what a database stored before its restore to the deleted one's bill failed");
+        }
+        if !swapped? {
+            return Err(Error::Busy(format!("{} was changed by another restore just now, or this one took too long: nothing was restored; look at it, then try again", d.name)));
         }
         Ok((self.catalog.live(id)?, copy.id))
     }
@@ -334,15 +366,23 @@ impl Control {
     }
 
     /// Purge what has been in the trash long enough, and collect garbage if anything was written.
-    /// Asks only the catalog when there is nothing to do.
-    pub async fn housekeeping(&self) -> Result<()> {
+    /// Asks only the catalog when there is nothing to do. Answers who pays for what is kept for branches
+    /// ([`Catalog::keep`]), as far as that was found now: both products' tenants are among them.
+    pub async fn housekeeping(&self) -> Result<Vec<Kept>> {
+        // One that can't be purged now stays until the next time, and is in nobody's way.
+        let mut failed = 0;
         loop {
-            let due = self.catalog.due(100)?;
-            if due.is_empty() {
-                break;
+            // (They are the oldest.)
+            let (before, most) = (failed, 100 + failed);
+            let due = self.catalog.due(most)?;
+            for d in due.iter().skip(before) {
+                if let Err(e) = self.purge_now(d, d.purge_ms.unwrap_or(0)).await {
+                    tracing::warn!(id = d.id, error = %e, "purging a deleted database failed; trying again in an hour");
+                    failed += 1;
+                }
             }
-            for d in &due {
-                self.purge_now(d).await?;
+            if due.len() < most {
+                break;
             }
         }
         if self.catalog.garbage_due()? {
@@ -355,10 +395,13 @@ impl Control {
             for why in &c.held {
                 tracing::error!(why, "garbage of roll sqlite or roll mysql stays until someone has looked: docs/databases/garbage.md");
             }
+            // (If it can't be written, the collection isn't over, and is done again in an hour.)
+            self.catalog.keep(&c.kept)?;
             self.catalog.collected(began, c.next_ms, c.held.is_empty())?;
             tracing::info!(product = self.product().name, objects = c.gone, held = c.held.len(), "garbage collected");
+            return Ok(c.kept);
         }
-        Ok(())
+        Ok(Vec::new())
     }
 }
 
@@ -376,8 +419,16 @@ pub fn spawn_housekeeping(controls: Vec<Arc<Control>>) {
                 {
                     break;
                 }
-                if let Err(e) = c.housekeeping().await {
-                    tracing::warn!(product = c.product().name, error = %e, "housekeeping failed; trying again in an hour");
+                match c.housekeeping().await {
+                    // (One it can't be written for now is told again by the next collection.)
+                    Ok(kept) => {
+                        for other in controls.iter().filter_map(Weak::upgrade).filter(|o| !Arc::ptr_eq(o, &c)) {
+                            if let Err(e) = other.catalog.keep(&kept) {
+                                tracing::warn!(product = other.product().name, error = %e, "who pays for what branches keep couldn't be written");
+                            }
+                        }
+                    }
+                    Err(e) => tracing::warn!(product = c.product().name, error = %e, "housekeeping failed; trying again in an hour"),
                 }
             }
         }

@@ -3,11 +3,12 @@
 //! subprotocols are negotiated.
 
 use crate::Config;
-use crate::conn::serve_connection;
+use crate::conn;
 use anyhow::Context as _;
 use bytes::Bytes;
 use futures_util::{Sink, Stream};
 use mq_core::Broker;
+use mq_core::transport::early::Early;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -42,13 +43,14 @@ pub async fn serve_ws_listener(broker: Arc<Broker>, listener: TcpListener, confi
         let (broker, config) = (broker.clone(), config.clone());
         tokio::spawn(async move {
             let path = config.ws_path.clone();
+            let (socket, signed_in) = Early::new(socket);
             let accept = tokio_tungstenite::accept_hdr_async(socket, move |req: &Request, resp: Response| handshake(&path, req, resp));
             let ws = match tokio::time::timeout(Duration::from_secs(10), accept).await {
                 Ok(Ok(ws)) => ws,
                 Ok(Err(e)) => return debug!(%peer, error = %e, "web-stomp handshake failed"),
                 Err(_) => return debug!(%peer, "web-stomp handshake timed out"),
             };
-            if let Err(e) = serve_connection(broker, WsIo { ws, rbuf: Bytes::new() }, peer, local, false, config).await {
+            if let Err(e) = conn::run(broker, WsIo { ws, rbuf: Bytes::new() }, peer, local, false, config, || signed_in.now()).await {
                 debug!(%peer, error = %e, "web-stomp connection ended");
             }
         });

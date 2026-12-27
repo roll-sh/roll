@@ -32,6 +32,8 @@ old page is deleted.
   - Everything the first screen needs is in `before`, by the card's `ref`, and by what its address says (`asked`,
     only there when an address opens the page). The `useKnown` of
     the same path finds the answer or waits for the one on its way; it doesn't ask twice.
+  - The paths it asks are in `lib/first-asks.ts` too, for whoever asks before the page's code is here: the HTML of
+    its address, and a press on its card. Change both together (first-asks.test.tsx).
   - Ask for a second thing only when its address really needs the first answer. Then ask for it in `before`
     too, where the first answer arrives. Often the page's address has a name the server takes as well as the
     id: `numbersSoon` asks by that, and hands the answer over once the id is known (`postgres/data.ts`).

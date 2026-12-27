@@ -8,7 +8,7 @@
 
 TARGET=${CARGO_TARGET_DIR:-target}
 PKGS=(-p agent-proto -p agent-host -p model-gateway
-      -p code-sql -p roll-cluster -p code-store -p code-git -p code-github -p code-forge -p code-index -p code-review -p code-chat -p code-control -p code-preview -p roll-fetch -p roll-workspace -p roll-previews -p roll-intercept
+      -p code-sql -p roll-cluster -p code-store -p code-git -p code-github -p code-forge -p code-index -p code-review -p code-chat -p code-control -p code-preview -p ci-watch -p roll-fetch -p roll-workspace -p roll-previews -p roll-intercept
       -p roll-auth -p roll-access -p roll-mcp -p roll-net -p roll-accounts -p roll-secrets -p roll-secrets-ref -p roll-secrets-wrap -p roll-tls -p roll-seal -p roll-crypto -p roll-debug-scan -p roll-region
       -p oci-proto -p packages-control
       -p tenant-log -p tenant-control -p sqlite-store -p sqlite-worker -p sqlite-server -p sqlite-control
@@ -19,7 +19,7 @@ CLIPPY_PKGS=("${PKGS[@]:0:${#PKGS[@]}-2}")
 
 # The web part, the same in both gates and sharing one stamp: typecheck (TypeScript 7, ~3 s; Vite's
 # build doesn't type check, so this is the only check), the dashboard's vitest and the desktop's.
-WEB_PATHS=(apps/dashboard/src apps/dashboard/test apps/dashboard/package.json apps/dashboard/vite.config.ts apps/dashboard/vitest.config.mts apps/dashboard/tsconfig.json
+WEB_PATHS=(apps/dashboard/src apps/dashboard/test apps/dashboard/package.json apps/dashboard/vite.config.ts apps/dashboard/chunks.ts apps/dashboard/card-code.ts apps/dashboard/vitest.config.mts apps/dashboard/tsconfig.json
            apps/desktop/src apps/desktop/test apps/desktop/package.json apps/desktop/tsconfig.json apps/desktop/vitest.config.ts
            packages/brand/src packages/brand/package.json package.json pnpm-workspace.yaml pnpm-lock.yaml scripts/typecheck.mjs scripts/lib/gate.sh)
 

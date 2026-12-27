@@ -6,6 +6,7 @@ use axum::body::Body;
 use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::Response;
+use s3_server::cluster::Asked;
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -107,10 +108,12 @@ pub(crate) fn object_path(rest: &str) -> ApiResult<(String, String)> {
 
 pub(crate) async fn dispatch(api: Arc<Api>, peer: Option<IpAddr>, req: Request) -> Response {
     let (mut parts, body) = req.into_parts();
+    let asked = parts.extensions.remove::<Asked>().is_some();
     // From the CDN: the shared secret checked; then anonymous or a signed URL's token, never a
     // caller's key (what the edge keeps must not depend on who first asked for it).
     let cdn = match api.server.cdn.origin_request(&parts.method, &mut parts.headers) {
         Ok(c) => c,
+        Err(_) if asked => return Asked::answer(false),
         Err(e) => return ApiError::denied(e.message).real().into_response_for(false),
     };
     if cdn {
@@ -127,6 +130,9 @@ pub(crate) async fn dispatch(api: Arc<Api>, peer: Option<IpAddr>, req: Request) 
         query.retain(|(k, _)| k != "apikey");
     }
     let r = Req { api: api.clone(), method: parts.method.clone(), path: path.trim_start_matches('/').to_string(), mount, query, headers: parts.headers, peer, cdn };
+    if asked {
+        return Asked::answer(sign::known(&r).await);
+    }
     let head = r.method == Method::HEAD;
     let origin = s3_store::Origin { source_ip: peer.map(|p| p.to_string()), request_id: Some(request_id()), ..Default::default() };
     let result = if cdn && !crate::cdn::routable(&r.method, &r.path) {

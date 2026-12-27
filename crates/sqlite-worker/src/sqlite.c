@@ -80,6 +80,13 @@ W(void*, sqlite3_malloc64, (sqlite3_uint64 n), (n))
 int roll_sqlite3_db_config(sqlite3 *db, int op, int on){ return sqlite3_db_config(db, op, on, (int*)0); }
 int roll_sqlite3_vec(sqlite3 *db){ return sqlite3_vec_init(db, 0, &sqlite3Apis); }
 
+/* The most pages the database may have. What it has already stays, also if that's more. */
+void roll_sqlite3_max_pages(sqlite3 *db, unsigned int most){
+  sqlite3_mutex_enter(db->mutex);
+  sqlite3BtreeMaxPageCount(db->aDb[0].pBt, most);
+  sqlite3_mutex_leave(db->mutex);
+}
+
 /* The connection has a new user, whose counts these are. */
 void roll_sqlite3_set_counts(sqlite3 *db, sqlite3_int64 rowid, sqlite3_int64 changes, sqlite3_int64 total){
   db->lastRowid = rowid;

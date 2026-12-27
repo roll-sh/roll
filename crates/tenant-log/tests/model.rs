@@ -1,6 +1,9 @@
 //! Nodes that crash, linger and take tenants from each other, branches, states, retention and
 //! garbage collection, all at once on a storage that is slow and loses answers, against a plain list
-//! of what each tenant was told is stored. Time is virtual. Seeds: `TENANT_LOG_SEEDS=<first>..<end>`.
+//! of what each tenant was told is stored. Time is virtual, and a seed says all that happens
+//! (`a_seed_is_the_same_twice`). Seeds: `TENANT_LOG_SEEDS=<first>..<end>`. One that fails leaves its whole
+//! record in `TENANT_LOG_RECORDS` (a directory), whose first line says whether data was lost, and the
+//! others go on.
 
 mod common;
 
@@ -9,13 +12,14 @@ use rand::rngs::StdRng;
 use rand::seq::IteratorRandom;
 use rand::{Rng, SeedableRng};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 use tenant_log::*;
 use tokio::task::{LocalSet, spawn_local};
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 
 const QUARANTINE: Duration = Duration::from_secs(120);
 
@@ -37,9 +41,9 @@ struct Truth {
 
 impl Truth {
     fn store(&mut self, who: &str, lsn: Lsn, what: &str) {
-        assert!(self.tried.get(&lsn).is_some_and(|t| t.contains(what)), "{who}: frame {lsn} is {what}, which nobody appended");
+        assert!(self.tried.get(&lsn).is_some_and(|t| t.contains(what)), "{LOST}: {who}: frame {lsn} is {what}, which nobody appended");
         let had = self.stored.entry(lsn).or_insert_with(|| what.into());
-        assert_eq!(had, what, "{who}: frame {lsn} was stored as something else");
+        assert_eq!(had, what, "{LOST}: {who}: frame {lsn} was stored as something else");
     }
 }
 
@@ -52,14 +56,17 @@ struct Db {
 }
 
 struct Node {
+    name: String,
     log: Arc<Log>,
     bucket: Arc<Bucket>,
-    open: RefCell<HashMap<String, Rc<Db>>>,
+    open: RefCell<BTreeMap<String, Rc<Db>>>,
 }
 
 struct World {
     /// Storage answers 409 to a create that meets another, as S3 does.
     conflicts: bool,
+    /// What a node has given up on may still arrive, as in life.
+    late: bool,
     rng: RefCell<StdRng>,
     bucket: Arc<Bucket>,
     nodes: RefCell<Vec<Rc<Node>>>,
@@ -69,32 +76,67 @@ struct World {
     asked: RefCell<Vec<String>>,
     /// Tenants that stay open and untouched for some quarantines, while others write and garbage
     /// is collected.
-    held: RefCell<HashSet<String>>,
+    held: RefCell<BTreeSet<String>>,
     counts: RefCell<BTreeMap<&'static str, usize>>,
+    /// Who pays for what a tenant leaves, by what the passes said last.
+    paid: RefCell<BTreeMap<String, u64>>,
 }
 
 thread_local! {
     /// How far the wall clock of whoever is asked next is from the true time (ms). Set at each step.
     static SKEW: Cell<i64> = const { Cell::new(0) };
+    /// When the seed that this thread runs began, its random numbers, and all that happened.
+    static BEGAN: Cell<Option<Instant>> = const { Cell::new(None) };
+    static RANDOM: RefCell<Option<StdRng>> = const { RefCell::new(None) };
+    static RECORD: RefCell<String> = const { RefCell::new(String::new()) };
+    /// What was wrong. A seed goes on after what isn't about data, to see whether data is lost too.
+    static WRONG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// What a message about lost data begins with, and one of an error that nothing explains.
+const LOST: &str = "LOST DATA";
+const MAYBE: &str = "MAYBE LOST DATA";
+
+fn true_ms() -> i64 {
+    1_800_000_000_000 + BEGAN.get().map_or(0, |b| b.elapsed().as_millis() as i64)
 }
 
 /// No two nodes have the same time, and none has it exactly: up to two seconds off either way.
 fn skewed_ms() -> i64 {
-    virtual_ms() + SKEW.get()
+    true_ms() + SKEW.get()
+}
+
+fn random() -> u64 {
+    RANDOM.with_borrow_mut(|r| r.as_mut().expect("a seed is running").r#gen())
+}
+
+fn record(what: impl std::fmt::Display) {
+    RECORD.with_borrow_mut(|r| *r += &format!("{:>9} {what}\n", true_ms() - 1_800_000_000_000));
+}
+
+fn wrong(what: String) {
+    record(format!("WRONG: {what}"));
+    WRONG.with_borrow_mut(|w| w.push(what));
 }
 
 /// An error is the storage's, or a bug.
 fn expected(what: &str, e: &Error) {
+    record(format!("{what}: {e:?}"));
     if let Error::Storage(e) = e {
         let text = format!("{e:#} {e:?}");
         let fine = ["the network", "no answer about", "took too long", "over and over", "changes faster", "changes too fast", "being collected elsewhere", "is lost"];
-        assert!(fine.iter().any(|f| text.contains(f)), "{what}: {text}");
+        assert!(fine.iter().any(|f| text.contains(f)), "{MAYBE}: {what}: {text}");
     }
 }
 
 impl World {
     fn count(&self, what: &'static str) {
+        record(what);
         *self.counts.borrow_mut().entry(what).or_default() += 1;
+    }
+
+    fn heard(&self, c: &Collected) {
+        self.paid.borrow_mut().extend(c.kept.iter().map(|k| (k.of.clone(), k.by.iter().map(|b| b.1).sum())));
     }
 
     fn chance(&self, p: f64) -> bool {
@@ -109,7 +151,8 @@ impl World {
         let bucket = self.bucket.another();
         bucket.conflicts.store(self.conflicts, std::sync::atomic::Ordering::Relaxed);
         let cfg = LogConfig { min_gap: Duration::from_millis(20), quarantine: QUARANTINE, ..Default::default() };
-        Rc::new(Node { log: Log::start(&format!("n{i}"), bucket.objects(), cfg).await.unwrap(), bucket, open: Default::default() })
+        record(format!("n{i} starts"));
+        Rc::new(Node { name: format!("n{i}"), log: Log::start(&format!("n{i}"), if self.late { bucket.late() } else { bucket.objects() }, cfg).await.unwrap(), bucket, open: Default::default() })
     }
 
     fn node(&self) -> Rc<Node> {
@@ -149,7 +192,7 @@ impl World {
             Ok(o) => o,
             Err(e) => {
                 expected("open", &e);
-                assert!(!matches!(e, Error::NotFound(_)) || self.truth.borrow()[&id].deleted, "{id} is gone");
+                assert!(!matches!(e, Error::NotFound(_)) || self.truth.borrow()[&id].deleted, "{LOST}: {id} is gone");
                 return None;
             }
         };
@@ -164,13 +207,13 @@ impl World {
             if raw.is_none() && self.truth.borrow()[&id].deleted {
                 return None;
             }
-            content.extend(serde_json::from_slice::<Vec<String>>(&raw.unwrap_or_else(|| panic!("{id} needs {key}"))).unwrap());
+            content.extend(serde_json::from_slice::<Vec<String>>(&raw.unwrap_or_else(|| panic!("{LOST}: {id} needs {key}, which is gone"))).unwrap());
         }
-        assert_eq!(content.len() as u64, o.state.covered, "{id}");
+        assert_eq!(content.len() as u64, o.state.covered, "{LOST}: {id}: its state");
         while let Some(f) = futures::StreamExt::next(&mut o.replay).await {
             match f {
                 Ok(f) => {
-                    assert_eq!(f.lsn, content.len() as u64 + 1);
+                    assert_eq!(f.lsn, content.len() as u64 + 1, "{LOST}: {id}: the next frame");
                     content.push(String::from_utf8(f.payload.to_vec()).unwrap());
                 }
                 Err(e) => {
@@ -182,7 +225,7 @@ impl World {
             }
         }
         for (lsn, what) in &before {
-            assert_eq!(content.get(*lsn as usize - 1), Some(what), "{id}: opened without frame {lsn}, which was acknowledged; has {}", content.len());
+            assert_eq!(content.get(*lsn as usize - 1), Some(what), "{LOST}: {id}: opened without frame {lsn}, which was acknowledged; has {}", content.len());
         }
         let mut truth = self.truth.borrow_mut();
         let t = truth.get_mut(&id).unwrap();
@@ -278,11 +321,11 @@ impl World {
                 self.truth.borrow_mut().insert(to.clone(), t);
                 let Some(db) = self.open(node, to.clone()).await else { return };
                 let n = db.content.borrow().len() as u64;
-                assert!(end == Lsn::MAX || n == end, "{to}: branched at {end}, has {n}");
+                assert!(end == Lsn::MAX || n == end, "{LOST}: {to}: branched at {end}, has {n}");
                 self.truth.borrow_mut().get_mut(&to).unwrap().floor = n;
             }
-            Err(Error::OutOfHistory(_)) => assert!(matches!(at, At::Lsn(l) if !now.keeps_history || l < now.floor), "{from}: no {at:?}"),
-            Err(Error::NotFound(_)) => assert!(now.deleted, "{from} is gone"),
+            Err(Error::OutOfHistory(_)) => assert!(matches!(at, At::Lsn(l) if !now.keeps_history || l < now.floor), "{LOST}: {from}: no {at:?}"),
+            Err(Error::NotFound(_)) => assert!(now.deleted, "{LOST}: {from} is gone"),
             Err(_) if now.deleted => {}
             Err(e) => expected("branch", &e),
         }
@@ -302,12 +345,12 @@ impl World {
             self.truth.borrow_mut().get_mut(&id).unwrap().tried.entry(lsn).or_default().insert(what.clone());
             if db.tenant.append(&[what.as_bytes()]).is_ok() {
                 db.content.borrow_mut().push(what);
-                assert!(db.tenant.durable(lsn).await.is_err(), "{id}: {lsn} was acknowledged after the tenant was fenced");
+                assert!(db.tenant.durable(lsn).await.is_err(), "{LOST}: {id}: {lsn} was acknowledged after the tenant was fenced");
             }
         }
         // It takes nothing from the tenant.
         let truth = self.truth.borrow();
-        assert!(before.iter().all(|(l, what)| truth[&id].stored.get(l) == Some(what)));
+        assert!(before.iter().all(|(l, what)| truth[&id].stored.get(l) == Some(what)), "{LOST}: {id}: by a fence");
     }
 
     /// More history than it had, never less: what can still be gone back to stays right.
@@ -341,6 +384,7 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
     let crashes = rng.gen_range(0..4u32);
     let w = Rc::new(World {
         conflicts: seed % 2 == 1,
+        late: seed / 4 % 2 == 1,
         rng: RefCell::new(rng),
         bucket: Bucket::new(seed, faults),
         nodes: Default::default(),
@@ -349,6 +393,7 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
         asked: Default::default(),
         held: Default::default(),
         counts: Default::default(),
+        paid: Default::default(),
     });
     for i in 0..3 {
         let n = w.start(i).await;
@@ -365,7 +410,9 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
             // A dead node's answer never comes.
             match timeout(Duration::from_secs(60), gc.node().log.collect_garbage()).await {
                 Ok(Ok(c)) => {
-                    assert_eq!(c.held, Vec::<String>::new());
+                    assert_eq!(c.held, Vec::<String>::new(), "{MAYBE}: the collector found lists that don't agree");
+                    gc.heard(&c);
+                    record(format!("collected {}, next {:?}", c.gone, c.next_ms.map(|at| at - true_ms())));
                     *gc.counts.borrow_mut().entry("collected").or_default() += c.gone as usize
                 }
                 Ok(Err(e)) => expected("collect", &e),
@@ -403,13 +450,16 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
         }
         let (w2, node) = (w.clone(), w.node());
         let Some(id) = w.some_tenant() else { continue };
-        busy.push(match w.below(100) {
+        let what = w.below(100);
+        record(format!("step {step}: {what} on {} with {id}", node.name));
+        busy.push(match what {
             0..=8 => spawn_local(async move { _ = w2.open(node, id).await }),
             // Someone wants to be sure that nobody else writes to it any more.
             9 => spawn_local(async move { w2.fence(node, id).await }),
             10 => spawn_local(async move { w2.retain(node, id).await }),
-            // A node stands still, longer than a fence of its log may be there, and goes on.
-            11 if w.below(30) == 0 => {
+            // A node stands still, longer than a fence of its log may be there, and goes on. Where writes arrive
+            // late that is most of what makes them late.
+            11 if w.late && w.below(2) == 0 || w.below(30) == 0 => {
                 node.bucket.hold(Some("dblog/"));
                 w.count("paused");
                 let w3 = w.clone();
@@ -442,6 +492,7 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
                 let i = w.below(3);
                 w.count("crash");
                 let new = w.start(i).await;
+                record(format!("n{i} dies"));
                 let old = std::mem::replace(&mut w.nodes.borrow_mut()[i], new);
                 old.bucket.die();
                 old.open.borrow_mut().clear();
@@ -480,12 +531,21 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
     let asked = w.asked.take();
     let half_made: Vec<String> = asked.into_iter().filter(|id| !w.truth.borrow().contains_key(id)).collect();
     for id in half_made {
-        let _ = last.log.delete(&id).await;
+        if let Err(e) = last.log.delete(&id).await {
+            wrong(format!("GARBAGE: {id}, which was perhaps never made, can't be deleted: {e:?}"));
+        }
     }
     let ids: Vec<String> = w.truth.borrow().iter().filter(|(_, t)| !t.deleted).map(|(id, _)| id.clone()).collect();
     for id in &ids {
-        w.open(last.clone(), id.clone()).await.unwrap_or_else(|| panic!("{id} can't be opened"));
-        w.close(last.clone(), id.clone()).await;
+        w.open(last.clone(), id.clone()).await.unwrap_or_else(|| panic!("{MAYBE}: {id} can't be opened"));
+        // Nobody else is there any more, and storage answers.
+        let db = Rc::try_unwrap(last.open.borrow_mut().remove(id).unwrap()).ok().expect("nobody has it");
+        if let Err(e) = db.tenant.close().await {
+            wrong(format!("{MAYBE}: {id} can't be closed: {e:?}"));
+        }
+        if let Err(e) = last.log.fence(id).await {
+            wrong(format!("{MAYBE}: {id} can't be fenced: {e:?}"));
+        }
         assert!(last.log.stored_bytes(id).await.unwrap().1 > 0);
     }
     // And nothing is left behind that nobody needs: no segment, no index.
@@ -493,19 +553,25 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
     // branches are gone, but not for nothing.
     let mut idle = 0;
     loop {
+        let began = true_ms();
         let c = last.log.collect_garbage().await.unwrap();
-        assert_eq!(c.held, Vec::<String>::new());
-        let Some(at) = c.next_ms.filter(|at| *at < virtual_ms() + 1_000_000_000) else { break };
-        sleep(Duration::from_millis((at - virtual_ms()).max(1000) as u64)).await;
+        assert_eq!(c.held, Vec::<String>::new(), "{MAYBE}: the collector found lists that don't agree");
+        w.heard(&c);
+        let book = last.log.objects().get("dblog/gc/book.zst").await.unwrap().map_or("none".into(), |b| String::from_utf8_lossy(&zstd::decode_all(&b[..]).unwrap()).to_string());
+        record(format!("pass: {} gone, next in {:?} ms, book {book}", c.gone, c.next_ms.map(|at| at - began)));
+        let Some(at) = c.next_ms.filter(|at| *at < began + 1_000_000_000) else { break };
+        sleep(Duration::from_millis((at - true_ms()).max(1000) as u64)).await;
         idle = if c.gone == 0 { idle + 1 } else { 0 };
         if idle > 12 {
-            let book = last.log.objects().get("dblog/gc/book.zst").await.unwrap().unwrap();
-            panic!("passes ask for more and delete nothing: {}", String::from_utf8_lossy(&zstd::decode_all(&book[..]).unwrap()));
+            wrong("GARBAGE: passes ask for more and delete nothing".into());
+            break;
         }
     }
     let left = last.log.objects().list("dblog/").await.unwrap();
     let shared: Vec<_> = left.iter().filter(|(k, _)| k.starts_with("dblog/seg/") || k.starts_with("dblog/idx/")).collect();
-    assert!(shared.is_empty(), "left: {shared:?}");
+    if !shared.is_empty() {
+        wrong(format!("GARBAGE: left: {shared:?}"));
+    }
     // Of a deleted tenant only what a branch still comes from is remembered.
     let truth = w.truth.borrow().clone();
     let mut remembered: HashSet<String> = HashSet::new();
@@ -518,7 +584,9 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
     }
     let deleted: Vec<_> = truth.iter().filter(|(id, t)| t.deleted && !remembered.contains(*id)).map(|(id, _)| format!("dblog/t/{id}/manifest.json")).collect();
     let left_over: Vec<_> = left.iter().filter(|(k, _)| deleted.contains(k)).collect();
-    assert!(left_over.is_empty(), "deleted, and still there: {left_over:?}");
+    if !left_over.is_empty() {
+        wrong(format!("GARBAGE: deleted, and still there: {left_over:?}"));
+    }
     // Nor an object, if every node lived to tell of it: what isn't named by something is garbage.
     if !w.counts.borrow().contains_key("crash") {
         let mut all = String::new();
@@ -528,34 +596,99 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
             all += &String::from_utf8_lossy(&zstd::decode_all(&raw[..]).unwrap_or(raw.to_vec()));
         }
         let lost: Vec<_> = left.iter().map(|(k, _)| k).filter(|k| k.contains("/o/") || k.contains("/h/")).filter(|k| !all.contains(k.as_str())).collect();
-        assert!(lost.is_empty(), "nobody needs {lost:?}");
+        if !lost.is_empty() {
+            wrong(format!("GARBAGE: nobody needs {lost:?}"));
+        }
+    }
+    // All that a deleted tenant still has there is on somebody's bill, once.
+    if !w.counts.borrow().contains_key("crash") {
+        for (id, _) in truth.iter().filter(|(_, t)| t.deleted) {
+            let there: u64 = left.iter().filter(|(k, _)| k.starts_with(&format!("dblog/t/{id}/o/")) || k.starts_with(&format!("dblog/t/{id}/h/"))).map(|o| o.1).sum();
+            let paid = w.paid.borrow().get(id).copied().unwrap_or(0);
+            if there != paid {
+                wrong(format!("BILL: {there} bytes are kept of {id}, and {paid} are paid for"));
+            }
+        }
     }
     for id in ids {
-        w.open(last.clone(), id.clone()).await.unwrap_or_else(|| panic!("{id} can't be opened after the collection"));
+        w.open(last.clone(), id.clone()).await.unwrap_or_else(|| panic!("{MAYBE}: {id} can't be opened after the collection"));
     }
     for (id, t) in w.truth.borrow().iter() {
         for (lsn, what) in &t.never {
-            assert_ne!(t.stored.get(lsn), Some(what), "{id}: frame {lsn} is stored, and was told not to be");
+            assert_ne!(t.stored.get(lsn), Some(what), "{LOST}: {id}: frame {lsn} is stored, and was told not to be");
         }
+    }
+    for what in std::mem::take(&mut *w.bucket.late.lock()) {
+        w.count(what);
     }
     w.counts.borrow().clone()
 }
 
+/// Runs a seed: all that happened, and what was wrong. A panic in a task is wrong too, if nobody waits for it.
+fn play(seed: u64) -> (BTreeMap<&'static str, usize>, String, Vec<String>) {
+    Tuning { clock: skewed_ms, random, window: 4, patience: Duration::from_millis(60), answer: Duration::from_secs(5), block: 8, inline: 200, object: 2000, inline_state: 60, base_gap: 1500, reach: 3, book: 30_000, fold: 6, swaps: 2, burst: (30.0, 15.0) }.set();
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let usual = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |p| {
+            if BEGAN.get().is_none() {
+                return usual(p);
+            }
+            let text = p.payload_as_str().unwrap_or("a panic that says nothing");
+            wrong(format!("{text} ({})", p.location().map_or(String::new(), |l| l.to_string())));
+        }));
+    });
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
+    BEGAN.set(Some(rt.block_on(async { Instant::now() })));
+    SKEW.set(0);
+    RANDOM.set(Some(StdRng::seed_from_u64(!seed)));
+    let counts = catch_unwind(AssertUnwindSafe(|| LocalSet::new().block_on(&rt, run(seed)))).unwrap_or_default();
+    let done = (counts, RECORD.take(), WRONG.take());
+    drop(rt);
+    // What the runtime still dropped isn't the next seed's.
+    BEGAN.set(None);
+    RECORD.take();
+    WRONG.take();
+    done
+}
+
 fn seeds(part: u64) {
-    Tuning { clock: skewed_ms, window: 4, patience: Duration::from_millis(60), answer: Duration::from_secs(5), block: 8, inline: 200, object: 2000, inline_state: 60, base_gap: 1500, reach: 3, book: 30_000, fold: 6, swaps: 2, burst: (30.0, 15.0) }.set();
     let (first, end) = match std::env::var("TENANT_LOG_SEEDS").ok().as_deref().and_then(|s| s.split_once("..")) {
         Some((a, b)) => (a.parse().unwrap(), b.parse().unwrap()),
         None => (0, 24),
     };
+    let records = std::env::var("TENANT_LOG_RECORDS").unwrap_or(env!("CARGO_TARGET_TMPDIR").into());
+    let commit = std::env::var("TENANT_LOG_COMMIT").unwrap_or("not said".into());
     let mut all: BTreeMap<&str, usize> = BTreeMap::new();
+    let (mut passed, mut failed) = (0, Vec::new());
     for seed in (first..end).filter(|s| s % 4 == part) {
-        println!("seed {seed}: TENANT_LOG_SEEDS={seed}..{}", seed + 1);
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
-        for (k, n) in LocalSet::new().block_on(&rt, run(seed)) {
+        let (counts, record, wrong) = play(seed);
+        for (k, n) in counts {
             *all.entry(k).or_default() += n;
         }
+        // The worst first.
+        let Some(worst) = wrong.iter().min_by_key(|w| (!w.starts_with(LOST), !w.starts_with(MAYBE))) else {
+            passed += 1;
+            continue;
+        };
+        let kind = if worst.starts_with(LOST) || worst.starts_with(MAYBE) { "" } else { "no data lost that was looked at: " };
+        let head = format!("{kind}{worst}\nseed {seed}, commit {commit}");
+        println!("FAILED seed {seed}: {}", head.lines().next().unwrap().chars().take(300).collect::<String>());
+        std::fs::write(format!("{records}/model-{seed}.txt"), format!("{head}\n\n{}\n\n{record}", wrong.join("\n"))).unwrap();
+        failed.push(seed);
     }
-    println!("{all:?}");
+    println!("RESULT part {part} of {first}..{end}: {passed} passed, {} failed {failed:?}; {all:?}", failed.len());
+    assert!(failed.is_empty(), "records of {failed:?} in {records}");
+}
+
+/// Without this a seed that failed says nothing.
+#[test]
+fn a_seed_is_the_same_twice() {
+    for seed in [3, 100_568] {
+        let (one, two) = (play(seed).1, play(seed).1);
+        let differ = one.lines().zip(two.lines()).position(|(a, b)| a != b);
+        assert!(one == two, "seed {seed}, from line {differ:?} on: {:?}", differ.map(|n| (one.lines().nth(n), two.lines().nth(n))));
+    }
 }
 
 #[test]

@@ -14,7 +14,9 @@ are listed in [architecture.md](architecture.md#http-api-v1code).
 - Every answer carries `Cache-Control: private, no-cache` unless its route says otherwise: a CDN in
   front caches by a URL's extension and keys on no cookie, so nothing a session reads may be a
   shared cache's. A public repo's blob at a full changeset id is `public, max-age=31536000,
-  immutable` (a private repo's `private, …`).
+  s-maxage=60, proxy-revalidate, immutable`: a browser that read it may keep it, a shared cache asks
+  again after a minute, so one made private is closed there too (a private repo's `private,
+  max-age=31536000, immutable`).
 
 ## Info and names
 
@@ -235,7 +237,7 @@ PATCH  /v1/code/repos/{owner}/{repo} {name?, description?, visibility?, land_pol
        is a 400 that changes nothing of the patch
 DELETE /v1/code/repos/{owner}/{repo} → 204
 POST   /v1/code/repos/{owner}/{repo}/transfer {owner} → Repo   the repo moves to another owner (an org, docs/orgs.md): who
-       manages both (403 otherwise, and to agent tokens), 400 no `owner`, 404 no such owner, 409 the name is taken there;
+       manages both owners (403 otherwise, to who only has `admin` on the org's repos, and to agent tokens), 400 no `owner`, 404 no such owner, 409 the name is taken there;
        the old name answers 301 as a rename's does. Its history, changes and work items go with it
 PUT    /v1/code/repos/{owner}/{repo}/star → 204        the caller stars the repo; again is the same
 DELETE /v1/code/repos/{owner}/{repo}/star → 204        and unstars it; not starred is the same
@@ -257,7 +259,7 @@ GET    /v1/code/search?q=&kinds=&limit= → {results: [{id /* chg_… | wi_… *
        recently updated first (`limit` 1-50, default 20); a scoped token keeps only its repos' results.
        `kinds` (comma-separated `changes`, `work`, `files`; default `changes,work`): `files` adds files whose content
        holds `q` (3+ characters) from each repo's index on its owner (the 200 most recently changed repos, 5 matches
-       each, 1 s each, 3 s in all), interleaved by repo; every repo not searched is in `skipped`.
+       each, 1 s each, 3 s in all), interleaved by repo; a repo not searched, or out of time with nothing found, is in `skipped`.
        roll's `search` tool (ChatGPT's deep research); docs/code/search.md
 GET    /v1/code/documents/{id} → {id, title, text, url, metadata: {kind, repo, number, state, author?, branch?,
                                    work_item?, labels?, priority?, changes?, github_url?}, repo, outside}
@@ -559,13 +561,15 @@ Check   = {name, status: "queued" | "running" | "success" | "failure" | "cancell
            diagnosis?: {what, cause, look_at: [{path, why}] /* 5 at most */, model}
              /* a model's read of a failed runner check on a trusted change, with the owner's reviewer on: advice only */}
 Preview = {state: "creating" | "running" | "sleeping" | "failed", url: string | null,
-           postgres: {project_id, branch_id} | null, redis: {db_id, parent_id? /* the database it's a copy of, roll code's own previews */} | null, error: string | null, created_at,
+           postgres: {project_id, branch_id} | null, redis: {db_id, parent_id? /* the database it's a copy of, roll code's own previews */} | null,
+           error: string | null /* why it failed, with what the app printed last; to who can't write to the repo: "This preview failed. People who can write to the repository see why.", or "Not all of this preview worked. …" while it runs */, created_at,
            environment?: {id /* pv_… */, slug, state /* roll previews' Preview.state */,
+                          open?: true /* anybody with its address opens it (access: public). On a public repo, while it isn't, who can't write to the repo reads what its pages say only as that it's so and how many: no flow's why, no text diff's lines, no first or help of a page_a11y issue, pages[].step empty. slower_routes' grew is never there for them */,
                           services: [{name, url, state}], resources: [{kind, parent, ref: string | null, data?: "none" | "masked" | "real" /* what of the parent's data it gets; real: as it is */}],
                           sleeping_usd_month, active_usd_hour, dashboard_url: string | null,
                           github: {comment, status, deployment},
                           head?: string /* the changeset it's for: statuses are about it (after pushes that touched only ignored paths its services run an earlier one) */,
-                          schema_changes?: string[] /* "+ …"/"- …": its Postgres schema against the parents' */,
+                          schema_changes?: string[] /* "+ …"/"- …": its Postgres schema against the parents'; on a public repo, to who can't write to it, "…" for each value (a default, a check, an enum's labels) */,
                           schema_risks?: string[] /* what in them would hurt production when it lands */,
                           schema_overlaps?: [branch, tables[]][] /* other open changes whose schema changes touch the same tables */,
                           release_checks?: "check" | "required" /* the project's rule for its release at each head */,
@@ -575,7 +579,7 @@ Preview = {state: "creating" | "running" | "sleeping" | "failed", url: string | 
                           expires_at?: number /* ms: when it goes (its TTL, or a keep, running out), once a day away */,
                           browser_checks?: [{service, name, state}] /* production's browser checks on this head: pending, passed or failed */,
                           browser_checks_read?: true /* they were read at this head (absent: not yet, which a required rule waits for; read and empty: production has none) */,
-                          served_secrets?: [{key, path}] /* its secret values its pages serve: names and where, never values */,
+                          served_secrets?: [{key, path}] /* its secret values its pages serve: names and where, never values; on a public repo, to who can't write to it, both empty */,
                           skipped?: {pages, stories, first_stories} /* what its screenshot run left out: pages past a run's ten, stories it didn't take (ids are its code's) */,
                           browser_checks_rule?: "check" | "required" /* the project's rule: the roll/browser-checks status; required also a blocker */,
                           sign_off?: {state: 'pending' | 'nobody' | 'waiting' | 'signed', required: boolean, head, signed?: string[], waiting?: string[]} /* the project's sign_off rule (roll previews' "A sign-off from the people you name"): the roll/sign-off status, who signed off on its preview at head and who is still asked, by roll handle */,
@@ -613,6 +617,7 @@ Change  = {id, repo_id, repo /* full name */, number /* per-repo, from 1 */, tit
            draft: bool,
            labels: string[] /* a GitHub pull request's, or set with PATCH; roll previews reads "preview" and "no-preview" */,
            checks: Check[], preview: Preview | null,
+           preview_teardown?: string /* what the project's teardown said when it failed as the preview went; to who can't write to the repo: "People who can write to the repository see why." */,
            landed_as: string | null, conflict: {paths, head} | null,
            ended_at?: number /* when it landed or was closed (set once as it ends, absent while open and on changes that ended before it was kept) */,
            ended_by?: string /* who closed or landed it by hand, by their name now (absent for an agent, the queue, the server) */,
@@ -635,6 +640,7 @@ Blocker   = {kind: "state" | "draft" | "untrusted" | "checks" | "settings" /* qu
                    | "secret_unstored" /* a notice, or a blocker with roll.toml's [secrets] unstored_credentials = "block": it adds a credential
                                           roll secrets doesn't hold (kind, path and line, never the value; the first 20, then one counting the rest);
                                           one its provider said is revoked or invalid (validity.result "invalid") stays a notice */
+                   | "strict" /* it touches a path roll.toml's [ci] strict protects, and a check hasn't passed on its head */
                    /* more may come: show unknown kinds by message */,
              message,
              key?: string, environments?: string[] /* secret_leak, secret_missing: the roll secrets key and where */,
@@ -793,11 +799,12 @@ Queue = {repo /* full name */, policy: "post_merge" | "queue",
                           changes: number[] /* the batch's change numbers, in landing order */, said}
                   /* roll couldn't run a check (its runner, or a base that couldn't answer): retried, a batch
                      past the bound halved, never blamed on a change; over when a batch lands or ejects one */}
-Ci    = {repo, counters: {ran, skipped, reused, tested_tree, deferred, retried,
-                         saved_ms /* the avoided runs at each check's average */, since: number | null},
+Ci    = {repo, counters: {ran, skipped, reused, tested_tree, deferred, retried, audited, audit_wrong,
+                         saved_ms /* the avoided runs at each check's average */,
+                         saved_nanos: number | null /* that time at what the repo has paid for a run's; null: nothing */, since: number | null},
          checks: [{name, runs, failures, flakes, mean_ms, flaky: bool, last_main_pass: string | null,
                    prefixes: [{prefix, runs, failures}] /* most failures first, 20 at most */}],
-         rules: {select: "all" | "auto", reuse_hours, checks: {[name]: {paths: string[], needs: string[], reuse: bool}}},
+         rules: {select: "all" | "auto", reuse_hours, strict: string[], second_look: "ask" | "auto", checks: {[name]: {paths: string[], needs: string[], reuse: bool}}},
          error: string | null,
          trouble: [{scope: "queue" | "main", state: "retrying" | "stalled", check, attempt, of, why, since, changes: number[] /* queue only */, said}],
          problems: string[] /* paths patterns that name nothing on the default branch (their checks always run) or match no file there */}    /* docs/code/ci-decisions.md */
@@ -825,6 +832,18 @@ GET  /v1/code/changes/{id}/runs?all= → ChangeRuns
                                     readers; the change's runs at its current head (every head's with all=true), newest
                                     first, and the failed ones' summaries: which check failed and why in one call
 GET  /v1/code/repos/{owner}/{repo}/ci/runs/{number} → Run        readers; 404 when there's no such run
+GET  /v1/code/repos/{owner}/{repo}/green → Green             readers; the default branch's newest commit where everything passed, and where new work starts
+GET  /v1/code/changes/{id}/receipt → Receipt                  readers; what was checked on its head and what wasn't (docs/code/proofs.md)
+POST /v1/code/changes/{id}/second-look {what: "old_tests" | "new_tests"} → 202 SecondLook
+                                    writers; look again at its head (proofs.md, "A second look"): its old tests on its new
+                                    code, or tests roll writes. The one already there is answered; a failed one runs
+                                    again. 409 for a landed or closed change; 403 for a fork's; 422 when there's nothing
+                                    to look at or the repo's model features are off (new_tests)
+POST /v1/code/changes/{id}/second-look/{look}/verdict {test: number /* its place in the look's tests, from 0 */, right: bool} → SecondLook
+                                    writers who are people (never an agent token): was the finding right?
+GET  /v1/code/repos/{owner}/{repo}/ci/starter → CiStarter     readers; checks for a repo that declares none, read from its GitHub Actions jobs or its manifests; nothing is applied
+GET  /v1/code/repos/{owner}/{repo}/ci/estimate → CiEstimate   readers; of the default branch's last landings, how many needed each check; nothing runs
+GET  /v1/code/repos/{owner}/{repo}/ci/runs/{number}/files → RunFiles   readers; 404 when there's no such run
 GET  /v1/code/repos/{owner}/{repo}/ci/runs/{number}/log?offset=&limit=&tail= → LogPiece
                                     readers; bytes [offset, offset + limit) of the masked log (limit default 65,536,
                                     at most 1,048,576), or the last `tail` bytes (at most 1,048,576); 400 with both
@@ -861,6 +880,7 @@ RunStatus = "queued" | "running" | "success" | "failure" | "skipped" | "cancelle
 RunStage  = "change" /* a change's head */ | "queue" /* a batch's tip, a bisecting step, a change's deferred check */
           | "main" /* the default branch after a landing, and finding the culprit of a red one */
           | "probe" /* roll asking whether a check runs on the base at all: roll's cost */
+          | "look" /* a second look at a change */
 Run = {repo /* full name */, number, check, stage: RunStage,
        change: {id, number: number | null} | null /* the change it ran for (stage change) */,
        changes: number[] /* the change numbers the tree was for: the change's, a batch's in landing order */,
@@ -871,13 +891,15 @@ Run = {repo /* full name */, number, check, stage: RunStage,
                   retry_of: number | null /* a flaky retry: the run it retried */,
                   rerun_by: string | null /* who asked for it to run again */},
        status: RunStatus,
+       waits_for: string | null /* what it waits for before it starts, in words: the plan's vCPUs, or room on
+                                   roll's machines */,
        outcome: null /* not ended */ | {kind: "passed" | "failed" | "timed_out" | "out_of_memory" | "couldnt_run"
                                             | "cancelled" | "lost" /* its node went away before it ended */
                                             | "not_run" /* decided without running, or blocked */,
                                       exit_code: number | null,
                                       whose: "roll" | "spec" | null /* couldnt_run: roll's failure, or its roll.toml's */,
                                       about: "image" | "secrets" | "size" | "table" | null /* spec: the part of its table */,
-                                      stopped_by: string | null /* cancelled: who; "roll" when roll stopped waiting */},
+                                      stopped_by: string | null /* cancelled: who; "roll" when roll stopped waiting, "a newer push" or "closing the change" when its head no longer counts */},
        summary: string | null /* the end of its output (masked), as the change's check */,
        warm: {warm: bool, why: string} | null /* on the repo's kept state or a fresh copy, and why */,
        node: string | null /* "local", or the cluster node */,
@@ -894,26 +916,83 @@ Run = {repo /* full name */, number, check, stage: RunStage,
                                              free_kind: FreeKind | null},
        created_at, started_at: number | null, finished_at: number | null}
 FreeKind = "no_rates" /* it ran on a node with no runner rates set */ | "roll" /* roll's failure */
-         | "probe" /* roll ran it on the base */ | "unrunnable" /* what its roll.toml asks for can't run */
+         | "probe" /* roll ran it on the base */ | "audit" /* roll ran it to test a pass that would have stood */ | "unrunnable" /* what its roll.toml asks for can't run */
          | "stopped" /* stopped or cancelled before its job started */
          | "not_run" /* skipped, reused, tested tree, deferred, blocked, removed */ | "lost" /* its node went away */
          | "own_runner" /* it ran on the owner's own runner (docs/code/ci-runners.md) */
-Money = {cost_nanos /* what the runner's provider charged, nano-dollars */, markup_nanos, price_nanos /* cost + markup */,
-         cost_usd, markup_usd, price_usd /* the same in dollars, to the micro-dollar */}
+Money = {price_nanos /* nano-dollars, exact */, price_usd /* the same in dollars, to the micro-dollar */}
 RunList    = {repo, runs: Run[], next_before: number | null /* pass as before= for the next page */}
 ChangeRuns = {repo, change /* number */, id, head, runs: Run[],
               failed: [{run, check, outside: bool, summary: string | null, log_bytes}]}
+Green      = {repo, branch, green: Commit | null /* everything passed there */, head: Commit | null,
+              behind: number | null /* landings after green */, broken: [{number, title, since}] /* open broken-main issues */,
+              start: Commit | null /* the head; green while the branch is broken */}
+             where Commit = {changeset, git: string | null, summary: string | null}
+             git serves green as refs/green/<branch>, read-only: `git fetch <url> refs/green/main`
+Receipt    = {repo, change /* number */, id, head, said /* in a line or two */,
+              settled: bool /* no check still to end, none failed */,
+              checks: [{name, source, status, how: "ran" | "still_valid" /* an earlier pass that holds here */
+                                                 | "not_affected" | "failed" | "running" | "later" | "not_run",
+                        why: string | null, run: number | null,
+                        passed: {run, changeset, stage, at, ms} | null /* still_valid: the run whose pass holds */,
+                        ms: number | null, files: number | null /* how many it used; null: not followed */,
+                        always_runs: string | null /* why its pass can't stand for a later head */,
+                        audit: bool /* roll ran it to test its own answer */}],
+              unknown: [{check, why}] /* passes whose files aren't known: no file is "unchecked" while there's one */,
+              unchecked /* how many */,
+              files: [{path, state: "checked" | "unchecked" | "no_code" /* prose, pictures */ | "removed" | "unknown",
+                       checked_by: string[]}] | null /* unchecked first, 1,000 at most; null: can't be listed in full */,
+              files_total: number | null,
+              audits: {checked, wrong, one_in, since: number | null} /* the repo's */,
+              risk: {level: "low" | "medium" | "high", reasons: string[] /* most telling first */},
+              tests: {edited: string[], removed: string[]} /* existing tests the change edits or removes */,
+              second_look: {mode: "ask" | "auto" /* [ci] second_look */, looks: SecondLook[] /* at this head */,
+                            judged, right /* findings people judged lately in the repo */,
+                            paused: bool /* too few were right: roll writes no tests by itself */},
+              preview: {url: string | null, against /* the branch compared with */, new_errors,
+                        errors: [{service, title? /* not on a public repo for a caller who can't write to it */}],
+                        slower_routes: [{name, p50_ms, main_p50_ms}],
+                        replay: PreviewReplay | null} | null /* null while it wasn't compared */}
+PreviewReplay = {asked, differs /* requests asked of its preview and main's, and how many answered differently */,
+                 differ: [{service, method, path, status /* 0: no answer */, main_status,
+                           removed?: string[] /* fields main's JSON answer has and this one hasn't */}] /* 10 at most; empty on a public repo
+                           for a caller who can't write to it */}
+SecondLook = {id, what: "old_tests" | "new_tests", state: "running" | "done" | "failed", changeset, asked_by,
+              created_at, finished_at: number | null, error: string | null,
+              result: null | {said /* in one line */, found: bool /* something for a person to look at */,
+                              files?: string[], checks?: [{check, state: "passed" | "failed" | "couldnt_run",
+                                                           run: number | null, output: string | null}] /* old_tests */,
+                              model?, tests?: [{path, check, command, checks /* in a sentence */, content,
+                                                state: "found" | "set_aside" | "passed" | "unusable",
+                                                why: string | null, output: string | null,
+                                                before: number | null, after: number | null /* the runs */,
+                                                right: bool | null /* what a person said */}] /* new_tests */}}
+CiStarter  = {repo, base /* a change's `base` */, declares: bool /* it has checks already */,
+              checks: [{name, image, setup: string | null, run, from /* the file it comes from */}],
+              left_out: [{what, why}], files: {[path]: {content}} | null /* a change's `files` */}
+CiEstimate = {repo, head: string | null, landings /* looked at, 200 at most */, cut_short: bool /* there are more */,
+              since: number | null, declares: bool /* false: the checks are ones changes ran */,
+              checks: [{name, known: bool /* false: never watched passing, left out of the totals */,
+                        needed: number | null /* landings that needed it */, mean_ms: number | null,
+                        always_runs: string | null, from_run: number | null /* the pass it goes by */}],
+              every: {runs, ms} /* every known check on every landing */, needed: {runs, ms},
+              saved_nanos: number | null /* the difference at what the repo has paid for run time; null: nothing */}
+RunFiles   = {repo, run, of /* the run that used them: this one, or whose pass stands for it */,
+              known: bool /* false: the lists are null */, read: string[] | null, looked: string[] | null /* asked about, not read */,
+              listed: string[] | null /* directories */, absent: string[] | null /* looked for, not in the tree */,
+              network: string[] | null, always_runs: string | null}
 LogPiece   = {repo, run, offset, next, size /* bytes so far */, done: bool /* the run ended */, cut: bool,
               outside: bool /* a fork's text: MCP's lockdown withholds it */, text}
-CiUsage = {owner, repo: string | null, month, markup_percent,
+CiUsage = {owner, repo: string | null, month,
            repos: [UsageAmounts & {repo, checks: [UsageAmounts & {check}]}],
-           totals: UsageAmounts}
+           totals: UsageAmounts,
+           plan: null /* this server bills nobody */ | {free_minutes /* a month, a 2 vCPU / 8 GB check's */, used_minutes /* this month */,
+                  vcpus: number | null /* at once; null: no limit */, stops: bool /* checks stop after the free minutes */}}
 UsageAmounts = Money & {runs /* charged to the owner */, not_run /* decided without running, or blocked by a need: free */,
                         free_runs /* ran or tried at no charge to the owner: roll's failures, probes */,
-                        free: {no_rates, roll, probe, unrunnable, stopped, own_runner /* free_runs by why (FreeKind) */,
+                        free: {no_rates, roll, probe, audit, unrunnable, stopped, own_runner /* free_runs by why (FreeKind) */,
                                unrecorded /* counted before roll kept why */},
-                        preparing_ms, running_ms, billed_ms /* the owner's runs */,
-                        roll_cost_nanos /* what roll's own failures and probes cost roll */}
+                        preparing_ms, running_ms, billed_ms /* the owner's runs */}
 ```
 
 Repo `stats.queue_depth` (and `GET /v1/code`'s) counts changes waiting for the lander and in the
@@ -982,7 +1061,11 @@ POST /v1/code/ci/jobs/{job}/{attempt}/claim {seal_key} → Start
                                    the answer holds the attempt's grant, its env (no secret value) and `sealed_env`: the
                                    values of a secrets environment the repo lets this runner receive, read now, sealed to
                                    the claim's `seal_key` (the claiming process's public key, X25519 base64url;
-                                   agent_proto::seal, context `roll-ci-job:{job}:{attempt}`). 400 without a seal_key;
+                                   agent_proto::seal, context `roll-ci-job:{job}:{attempt}`). With `watch` {setup, run}
+                                   (a trusted job of a repo that records what its checks use), the runner runs those two
+                                   under roll's watcher in place of `run`: the same commands, the setup's files told apart
+                                   from the check's; one that can't, or runs with `--no-watch`, runs `run` and reports
+                                   nothing, and that pass is never reused. 400 without a seal_key;
                                    409 when it isn't waiting for that attempt or another runner took it; 503 when it
                                    couldn't start in time
 POST /v1/code/ci/jobs/{job}/{attempt}/renew → {cancel: bool, lease_ms}
@@ -991,20 +1074,68 @@ POST /v1/code/ci/jobs/{job}/{attempt}/output?seq=N  (raw bytes, at most 1 MiB) �
                                    numbered from 1; a number sent again is answered and not taken twice; 409 before
                                    the attempt started (nothing is taken before the run's log is armed with its
                                    values), out of order, or once it isn't live
+POST /v1/code/ci/jobs/{job}/{attempt}/used  (the watcher's report, gzip, at most 4 MiB) → {taken: true}
+                                   which files the job's check used, when `Start.watch` asked for it, before its end
+                                   (docs/code/ci-runners.md, "What its watcher says"). Unpacked within a bound and taken
+                                   whole or not at all: 400 otherwise; 409 for an attempt that isn't live
 POST /v1/code/ci/jobs/{job}/{attempt}/ended {end, prepare_ms, run_ms} → {taken: true} | {taken: false, already: true}
                                    taken once; the same attempt's end again is answered, never counted; 409 for an
                                    attempt that isn't live (its lease lapsed, it was cancelled)
-GET  /v1/code/ci/jobs/{job}/{attempt}/tree → application/gzip (a roll_fetch bundle, no env), streamed
-                                   only with the attempt's grant (Bearer rlg_…), while it runs, before its deadline, at
+GET  /v1/code/ci/jobs/{job}/{attempt}/tree?have= → application/gzip (a roll_fetch bundle, no env), streamed
+                                   `?have=<changeset>`: a tree of the repo the runner still holds. The answer is then only the
+                                   difference from it, when that's small (`x-roll-tree-delta: 1`). A tree is packed once
+                                   for everyone who asks. Only with the attempt's grant (Bearer rlg_…), while it runs, before its deadline, at
                                    most twice per attempt; 401 otherwise (the runner's own token included; nothing is spent
                                    for a grant that doesn't open it); 503 while the node holds as many tree answers as it
-                                   may (4), or the owner does (2), or packs as many as it may (2): nothing spent, try again.
+                                   may (128), or the owner does (64), or packs as many as it may (2): nothing spent, try again.
                                    An answer ends 10 minutes after it began, in an error if it wasn't read to its end
 
 Every call above but the link's upgrade spends the runner's budget on the node (20 calls a second,
 200 at once; output also 4 MiB a second; renewals a budget of their own, 5 a second, 20 at once):
 past it, 429 with Retry-After. A runner's links open at most every 2 s per node (429 otherwise); a
 newer link replaces an older one on another node at the older one's next ping (4409).
+
+roll's own machines for checks (docs/code/ci-hosted.md): each one's own token (rlcm_…), on its repo's owner
+(`/v1/code/ci/machines/` is a routed prefix). Not for anyone else to call.
+GET  /v1/code/ci/machines/{machine}/connect   WebSocket: a hello up, then numbered binary pieces (output, used, ended);
+                                   LinkFrame down (welcome, start, stop, took, forget, rest, ping). 401 without that
+                                   machine's token; 409 while it's told to sleep
+GET  /v1/code/ci/machines/{machine}/trees/{changeset}?have= → application/gzip
+                                   as a job's tree above, for a changeset one of its jobs runs on; 404 for any other
+```
+
+### GitHub Actions on roll
+
+How it works is in [ci-actions.md](ci-actions.md).
+
+```
+GET /v1/code/owners/{owner}/ci/actions → ActionsOnRoll        those who manage the owner (not agent tokens); 404 to others
+PUT /v1/code/owners/{owner}/ci/actions {on: bool, installation_id?: number} → ActionsOnRoll
+                                   jobs of that GitHub organisation that say `runs-on: roll` (or roll-1, roll-4, roll-8, roll-16)
+                                   run on roll's machines, or don't any more: jobs going end where they are.
+                                   `installation_id` when several are connected. 409 for a personal account
+                                   (GitHub shares runners in organisations only) or none connected; 503 where
+                                   roll has no machines for it. Audited `ci.actions_on`, `ci.actions_off`
+
+ActionsOnRoll = {available: bool, unavailable_because: string | null,
+                 organisations: {installation_id: number, account: string, organisation: bool, on: bool,
+                                 problem: string | null /* what GitHub refused, in words */}[],
+                 sizes: {label /* what runs-on says */, vcpus, memory_gb, nanos_per_minute /* USD / 1e9 */,
+                         running /* machines with a job */, starting}[],
+                 vcpu_limit: number | null /* at once, from the plan, roll's own checks counted too; null: no limit */,
+                 refused_because: string | null /* why its jobs wait at GitHub: free minutes, spend cap */,
+                 waits_for_room: bool /* some wait because roll's machines are full: they go in turn */,
+                 cache_bytes: number, cache_limit_bytes: number}
+```
+
+A job's machine calls these with its own token (rlca_…), and nobody else:
+
+```
+POST /v1/code/ci/actions/machines/{machine}/task → {jit} | 204   its GitHub runner's config; held until it's known, 45 s at
+                                   most (204: ask again). 401 once the machine isn't wanted
+POST /v1/code/ci/actions/machines/{machine}/done → 204          its runner ended: the machine is deleted
+POST /v1/code/ci/actions/cache/…                                GitHub's cache service (v2) for its job
+POST /v1/code/ci/actions/ci-cache/open                          where the cache's bytes go to and come from
 ```
 
 ## Reviews
@@ -1296,15 +1427,18 @@ GET   /v1/code/changes/{id}/ai-jobs → Job[]                                   
 GET   /v1/code/repos/{owner}/{repo}/learnings → Learning[]
 POST  /v1/code/repos/{owner}/{repo}/learnings {text, path?} → 201 Learning          writers
 DELETE /v1/code/repos/{owner}/{repo}/learnings/{id} → 204                           writers; 404 unknown
-GET   /v1/code/repos/{owner}/{repo}/search?q=&regex=&case=&path=&limit=&rev=&context= →
-      {matches: [{path, line, text, before?: string[], after?: string[] /* with context=1-3: the lines around it */}], files_scanned, truncated,
+GET   /v1/code/repos/{owner}/{repo}/search?q=&regex=&case=&path=&limit=&rev=&context=&after= →
+      {matches: [{path, line, text, before?: string[], after?: string[] /* with context=1-3: the lines around it */}], files_scanned,
+       truncated /* it stopped before it had looked at every file: there may be more */, next: string | null /* then: where it goes on */,
        head: string | null /* the indexed head (default branch) */,
        rev: string | null /* the changeset searched (cs_…): link results here */,
        overlay: null | {base /* the indexed head */, files /* files of `rev` that differ, searched directly */}}
       literal and case-insensitive by default; `path` is a glob; `limit` 1-500 (default 100); 400 bad regex;
       `rev` (a branch, change head, changeset or commit; 404 unknown) searches that revision: files that differ
       from the default head are searched at `rev` (deleted ones drop out), the index answers for the rest.
-      Matches are sorted by path, then line.
+      Matches are sorted by path, then line. A search answers after about two seconds with what it has: with
+      `truncated: true`, no matches doesn't mean there are none. `after` (an answer's `next`, with the same other
+      parameters) goes on from there; 400 for one that isn't. Files over 1 MB aren't searched.
 GET   /v1/code/repos/{owner}/{repo}/symbols/{name} →
       {name, head: string | null /* the indexed head (default branch) */, definitions: [{name, path, line, kind}],
        references: [{path, count, lines: number[] /* its first few */}], definitions_truncated, references_truncated}
@@ -1584,6 +1718,8 @@ POST   /v1/code/agents/{owner}/bots/{handle}/schedules ScheduledAskInput → 201
        bot, 5 of them one person's), 413 `too_large` (16 KiB).
 PATCH  /v1/code/agents/{owner}/bots/{handle}/schedules/{id} Partial<ScheduledAskInput> → ScheduledAsk
        admin, as a person: the editor becomes its maker; turning it on clears `note`. A bot's turn: only its person's own (404 others).
+       `rev` (the one it was read at): 409 `stale` when it changed since. A paused routine (`untrusted`) whose person saves
+       words of their own with it, in their session, is confirmed by that (bots.md §5.12).
 DELETE /v1/code/agents/{owner}/bots/{handle}/schedules/{id} → 204                     admin, a bot's turn (its person's own); a run under way stops
 POST   /v1/code/agents/{owner}/bots/{handle}/schedules/{id}/run {key} → 201 Turn      admin: runs it now (200 and the same turn for the same `key`).
        409 `schedule_off` when its maker can no longer manage the bot: it turns off, and `note` says why.
@@ -1749,7 +1885,7 @@ Turn    = {id /* btn_… */, session, seq, origin: "mention" | "chat" | "schedul
                                                still going then is "stopped"; at most 16); [] while it runs (`live.agents` has them)
                                                and for a turn that started none. As private as the turn */,
            model: string | null, state: "queued" | "dispatching" | "running" | "waiting" | "held" | "stopping" | "done" | "failed" | "stopped" | "refused",
-           reason: string | null /* no_report, needs_input, stopped, turn_minutes, home_refused, clone_failed; and the credential's and the limits' (Settings, below) */,
+           reason: string | null /* no_report, needs_input, stopped, turn_minutes, home_refused, clone_failed, agent_no_checkout; and the credential's and the limits' (Settings, below) */,
            reason_text: string | null /* the words its end or hold showed (a chat has no tracking comment); null for a plain done
                                         (its time is ended_at − started_at); never "below": "It needs an answer to go on.",
                                         "It reported that it couldn't finish." */,
@@ -2138,7 +2274,7 @@ GET /v1/code/owners/{owner}/bots/{handle}/activity?before= → PublicActivity[] 
 ## Events (SSE)
 
 `GET /v1/code/repos/{owner}/{repo}/events` sends the event types `landed`, `change`, `work`, `check`,
-`preview`, `queue`, `review`, `thread`, `push`, `budget`, `masking`, `comment`, `bot`, `bot_request` and `release`. Repo webhooks get the same events with the same data.
+`preview`, `queue`, `review`, `thread`, `push`, `budget`, `masking`, `comment`, `bot`, `bot_request`, `release` and `green`. Repo webhooks get the same events with the same data.
 A `bot` event is a bot's session in the repo moving: `{action: "session.opened" | "turn.queued" | "turn.started" | "turn.held" | "turn.finished" | "session.stopped" | "session.ended",
 bot: PublicBot, session: SessionSummary, turn: Turn | null}`; a `bot_request` event is one of its requests: `{action: "opened" | "answered" | "expired" | "withdrawn",
 bot: PublicBot, session: SessionSummary, request: BotRequest}`. Each is promised in the write that made the change and read once it committed, so it's the
@@ -2152,16 +2288,19 @@ A `release` event is `{action: "published" | "created" /* a draft saved */ | "ed
 promised in the write that made it; a deleted release is as it was, its tag kept. A draft's events
 (saved, edited, deleted) go to webhooks and automations and to its writers' streams, never to a
 reader's.
+A `green` event is `{branch, changeset, git: string | null, was: string | null}`: everything passed on a newer commit of the
+default branch (it never goes back). A deploy that should skip a broken `main` waits for this one instead of `landed`.
 A `budget` event is `{budget: {project, project_name, percent /* 80, 100 */, spent_usd_month, max_usd_month, action /* "notify" | "sleep": what the project does at 100% */, lifted? /* "raised" | "notify" | "month": a spent budget holds its previews asleep no longer; percent is then the share spent now */},
 dashboard_url}`: the repo's workspace project's previews passed that share of their monthly budget
 (docs/previews.md). A `masking` event is `{masking: {project, project_name, resources: [{resource,
 columns}]}, dashboard_url}`: how many columns of each of the project's parents its previews masked by
 default (they look like people's data and the rules don't name them), each column counted once
 (docs/previews.md, "Safe by default"); never their names (the repo's readers may not read the
-resource's schema): the dashboard names them. A `preview` event is `{change, preview}`, with `preview: null` once it's gone; a
+resource's schema): the dashboard names them. A `preview` event is `{change, preview}`, with `preview: null` once it's gone
+(a reader's stream has what a reader's `Change` has: never why a preview or its teardown failed); a
 preview environment that went with the project's `teardown` failing adds `teardown` (what the job
-said: its exit code and its output's tail, the change's code's words), and the pull request's
-comment says so too. `became` lists what the update reached that the change's preview wasn't
+said: its exit code and its output's tail, the change's code's words), the change has it as
+`preview_teardown`, and the pull request's comment says that it failed and links to the change. `became` lists what the update reached that the change's preview wasn't
 already at, at that head: `ready` (up; once a push, and again only after it went down, never when
 it wakes from sleep or its screenshot or cost changes), `failed` (once a push: its retries stay
 failed) and `visual_change` (a visual change waits for a review). It's absent when there's nothing new, so an automation that posts "the preview is
@@ -2851,7 +2990,8 @@ GET    /v1/code/agents/{owner}/automations/runs?automation=&status=&before=&limi
 GET    /v1/code/agents/{owner}/automations/runs/{run} → RunDetail {run, event}
        (a run for an issue someone who can't push opened, on a trigger that takes `anyone`'s,
        `trusted_author: false` in its data: `event.data` and `run.event` carry `outside: true`, and
-       so does each such run's `event` in the runs lists, for MCP's lockdown)
+       so does each such run's `event` in the runs lists, for MCP's lockdown). The owner's bot that can't
+       write to the event's repo reads a preview in it as on the change: that it failed, not why
 GET    /v1/code/agents/{owner}/automations/notices?before=&limit= → [Notice]
        the notify steps' notices, newest first (the newest 200 per owner are kept), 50 by default, at most
        200; `before` a notice's `at` (the next page). For a dashboard that wasn't open when they came.

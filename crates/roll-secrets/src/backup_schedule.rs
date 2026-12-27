@@ -3,7 +3,7 @@
 //! every so often, read back to check it's whole, and the oldest beyond `keep` deleted. roll never
 //! holds the key that opens one: only the recipient's secret key does (`roll secrets restore`).
 
-use crate::access::{Action, Caller, Everything, Scope};
+use crate::access::{Action, Caller, Everything, Scope, Takes};
 use crate::{Error, Result, Secrets, audit};
 use code_sql::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -120,7 +120,7 @@ impl Secrets {
     /// only while they still may. It reads as them until it's stopped, so it's lasting access to
     /// every environment that asks for approved reveals, each its own approval, never a look's.
     pub fn set_backup_schedule(&self, project: &str, n: NewBackupSchedule, caller: &Caller) -> Result<BackupSchedule> {
-        caller.need(Action::Admin, &Scope::whole(project))?;
+        caller.need(Action::Admin, &Scope::whole(project).takes(Takes::All))?;
         caller.need_ungated(Action::Reveal, &Scope::whole(project))?;
         let by = self.maker_of(caller)?;
         let keys = crate::backup::carries_keys(caller);

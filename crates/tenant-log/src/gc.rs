@@ -7,13 +7,13 @@
 use crate::manifest::{self, Manifest, Place, Run, TENANTS, child_key, keys_in, made_ms, manifest_key, now_ms, parse_key};
 use crate::ranges::Ranges;
 use crate::segment::{self, Entry, Fence, Index, Note, index_key, segment_key};
-use crate::tuning::tuning;
-use crate::{Collected, Error, Result};
+use crate::tuning::{HashMap, HashSet, tuning};
+use crate::{Collected, Error, Kept, Result};
 use anyhow::Context;
 use futures::{StreamExt, TryStreamExt};
 use pg_storage::{ObjectVersion, Objects};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 /// What the passes know. Swapped by each: of two at a time one gives up before it deletes anything.
@@ -33,6 +33,9 @@ struct Book {
     /// What the last pass was about to delete, segments and indexes aside. If it died on the way, the next
     /// one judges these again.
     doomed: BTreeSet<String>,
+    /// Of whom the last pass said who pays, or couldn't. The next one says it again.
+    #[serde(default)]
+    told: BTreeSet<String>,
 }
 
 /// What a pass deletes.
@@ -178,12 +181,23 @@ impl Held {
     }
 }
 
+/// Who pays for what a tenant doesn't need itself.
+enum Bill {
+    Said(Kept),
+    /// Nothing was ever branched from it.
+    Nobody,
+    /// It can't be told as long as something is held back.
+    Unknown,
+}
+
 /// Manifests as they were when the pass first asked for them.
 struct Manifests<'a> {
     objects: &'a Objects,
     read: HashMap<String, Option<(Manifest, ObjectVersion)>>,
     /// What a tenant and all that was branched from it need. None: it can't be told.
     needs: HashMap<String, Option<HashSet<String>>>,
+    /// What the log's own objects that hold keys name.
+    lists: HashMap<String, Vec<String>>,
     held: Held,
 }
 
@@ -205,7 +219,7 @@ impl Manifests<'_> {
     /// Not more of them in memory than belongs there.
     fn forget(&mut self) {
         if self.read.len() > 1000 {
-            (self.read, self.needs) = Default::default();
+            (self.read, self.needs, self.lists) = Default::default();
         }
     }
 
@@ -213,11 +227,13 @@ impl Manifests<'_> {
         self.read.get(id)?.as_ref()
     }
 
-    /// What was branched from the tenant and is still there, if only for what was branched from that.
+    /// What was branched from the tenant and is still there, if only for what was branched from that. The note of
+    /// one that never came to be may have a manifest too, by [`crate::Log::delete`]: that names no parent, and
+    /// nobody has to wait for it.
     async fn children(&mut self, id: &str) -> Result<Vec<String>> {
         let children: Vec<String> = self.objects.list(&child_key(id, "")).await?.iter().filter_map(|(k, _)| Some(parse_key(k)?.2.to_string())).collect();
         self.load(children.iter().cloned()).await?;
-        Ok(children.into_iter().filter(|c| self.get(c).is_some() || self.held.tenants.contains_key(c)).collect())
+        Ok(children.into_iter().filter(|c| self.get(c).is_some_and(|(m, _)| m.parent.as_deref() == Some(id)) || self.held.tenants.contains_key(c)).collect())
     }
 
     /// Whoever a tenant shares objects with knows of it.
@@ -236,11 +252,15 @@ impl Manifests<'_> {
         let objects = self.objects;
         let mut next: Vec<String> = keys.into_iter().filter(|k| seen.insert(k.clone())).collect();
         while !next.is_empty() {
-            let read = futures::stream::iter(next.into_iter().filter(|k| manifest::lists(k))).map(|k| async move { Ok::<_, Error>((objects.get(&k).await?, k)) });
-            let mut found = Vec::new();
+            let (known, new): (Vec<String>, Vec<String>) = next.into_iter().filter(|k| manifest::lists(k)).partition(|k| self.lists.contains_key(k));
+            let mut found: Vec<String> = known.iter().flat_map(|k| &self.lists[k]).cloned().collect();
+            let read = futures::stream::iter(new).map(|k| async move { Ok::<_, Error>((objects.get(&k).await?, k)) });
             for (raw, k) in read.buffer_unordered(AT_ONCE).try_collect::<Vec<_>>().await? {
                 match raw.map(|raw| keys_in(&k, &raw)) {
-                    Some(Ok(keys)) => found.extend(keys),
+                    Some(Ok(keys)) => {
+                        found.extend(keys.iter().cloned());
+                        self.lists.insert(k, keys);
+                    }
                     Some(Err(e)) => {
                         self.held.tenant(id, format!("it needs {k}, which is unreadable: {e}"));
                         return Ok(false);
@@ -258,7 +278,7 @@ impl Manifests<'_> {
 
     async fn needs(&mut self, id: &str) -> Result<Option<&HashSet<String>>> {
         if !self.needs.contains_key(id) {
-            let (mut keys, mut next, mut all) = (HashSet::new(), vec![id.to_string()], true);
+            let (mut keys, mut next, mut all) = (HashSet::default(), vec![id.to_string()], true);
             while let Some(id) = next.pop() {
                 self.load([id.clone()]).await?;
                 all &= !self.held.tenants.contains_key(&id);
@@ -274,9 +294,58 @@ impl Manifests<'_> {
         Ok(self.needs[id].as_ref())
     }
 
+    /// The keys that `id` itself needs. None: it can't be told.
+    async fn own(&mut self, id: &str) -> Result<Option<HashSet<String>>> {
+        self.load([id.to_string()]).await?;
+        let named = self.get(id).map_or(Vec::new(), |(m, _)| m.keys());
+        let mut keys = HashSet::default();
+        let told = !self.held.tenants.contains_key(id) && self.follow(id, named, &mut keys).await?;
+        Ok(told.then_some(keys))
+    }
+
+    /// Who pays for the objects of `id` that it doesn't need itself.
+    async fn pay(&mut self, id: &str) -> Result<Bill> {
+        self.load([id.to_string()]).await?;
+        let mut kept = Kept { of: id.into(), by: Vec::new() };
+        let Some((m, _)) = self.get(id) else { return Ok(if self.held.tenants.contains_key(id) { Bill::Unknown } else { Bill::Said(kept) }) };
+        if m.deleted_ms.is_none() && !m.branched {
+            return Ok(Bill::Nobody);
+        }
+        let Some(own) = self.own(id).await? else { return Ok(Bill::Unknown) };
+        let (mut heirs, mut next) = (Vec::new(), vec![id.to_string()]);
+        while let Some(of) = next.pop() {
+            for child in self.children(&of).await? {
+                let Some((m, _)) = self.get(&child) else { return Ok(Bill::Unknown) };
+                if m.deleted_ms.is_none() {
+                    heirs.push((m.created_ms, child.clone()));
+                }
+                if m.branched {
+                    next.push(child);
+                }
+            }
+        }
+        if !heirs.is_empty() {
+            let listed = self.objects.list(&format!("{TENANTS}{id}/")).await?;
+            let mut left: Vec<(String, u64)> = listed.into_iter().filter(|(k, _)| parse_key(k).is_some_and(|k| k.1 == "o" || k.1 == "h") && !own.contains(k)).collect();
+            heirs.sort();
+            for (_, heir) in heirs {
+                if left.is_empty() {
+                    break;
+                }
+                let Some(needs) = self.own(&heir).await? else { return Ok(Bill::Unknown) };
+                let (its, others): (Vec<_>, Vec<_>) = left.into_iter().partition(|(k, _)| needs.contains(k));
+                left = others;
+                if !its.is_empty() {
+                    kept.by.push((heir, its.iter().map(|(_, bytes)| bytes).sum()));
+                }
+            }
+        }
+        Ok(Bill::Said(kept))
+    }
+
     /// Whose objects may be needed by someone who can't tell, or isn't known to need them.
     async fn kept(&mut self) -> Result<HashSet<String>> {
-        let (mut kept, mut next): (HashSet<String>, Vec<String>) = (HashSet::new(), self.held.tenants.keys().cloned().collect());
+        let (mut kept, mut next): (HashSet<String>, Vec<String>) = (HashSet::default(), self.held.tenants.keys().cloned().collect());
         while let Some(id) = next.pop() {
             if kept.insert(id.clone()) {
                 self.load([id.clone()]).await?;
@@ -397,6 +466,10 @@ impl Reader<'_> {
             if !mine.indexes.read.contains(b) && self.room() {
                 self.bytes += book.take(index.notes, quarantine);
                 mine.indexes.read.add(b, b);
+            }
+            // Its notes are the segments' too, also of one that was to go in a pass that died, or that wasn't
+            // listed yet when the index was read.
+            if mine.indexes.read.contains(b) {
                 mine.segments.read.add(of_block(b).0, of_block(b).1);
             }
         }
@@ -491,7 +564,7 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
         objects.list_each(prefix, of).await?;
     }
     book.logs.retain(|l, _| logs.contains_key(l));
-    let mut reader = Reader { objects, named: HashMap::new(), held: Held::default(), bytes: book.bytes() };
+    let mut reader = Reader { objects, named: HashMap::default(), held: Held::default(), bytes: book.bytes() };
     for (log, (segments, indexes)) in &logs {
         let go = reader.log(log, segments, indexes, &mut book, now, quarantine).await?;
         if !go.0.is_empty() || !go.1.is_empty() {
@@ -506,7 +579,9 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
     }
 
     // Keys whose time is over, by whose they are: only it and its branches can need them.
-    let mut manifests = Manifests { objects, read: HashMap::new(), needs: HashMap::new(), held };
+    let mut manifests = Manifests { objects, read: HashMap::default(), needs: HashMap::default(), lists: HashMap::default(), held };
+    // Whose objects this pass judges.
+    let mut judged: BTreeSet<String> = BTreeSet::new();
     // Those of the last pass once more: it may not have got to them.
     let repeated = std::mem::take(&mut book.doomed);
     let mut due: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -527,6 +602,7 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
     });
     for (owner, keys) in due {
         manifests.forget();
+        judged.insert(owner.clone());
         for key in keys {
             let Some(needs) = manifests.needs(&owner).await? else {
                 book.drop(key, now);
@@ -535,7 +611,7 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
             if needs.contains(&key) {
                 continue;
             }
-            let mut all = HashSet::from([key.clone()]);
+            let mut all = HashSet::from_iter([key.clone()]);
             // It may name others, which were needed only for it. It's gone if an earlier pass got so far.
             if manifest::lists(&key)
                 && let Some(raw) = objects.get(&key).await?
@@ -548,6 +624,7 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
             }
             for k in all {
                 let Some((owner, ..)) = parse_key(&k) else { continue };
+                judged.insert(owner.into());
                 match manifests.needs(owner).await? {
                     Some(needs) if needs.contains(&k) => {}
                     Some(_) => _ = doomed.keys.insert(k),
@@ -575,6 +652,7 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
                 book.look(&id, at + quarantine, false);
                 continue;
             }
+            judged.insert(id.clone());
             let children = if m.branched { manifests.children(&id).await? } else { Vec::new() };
             let Some(needs) = manifests.needs(&id).await?.cloned() else {
                 book.look(&id, now, false);
@@ -619,7 +697,7 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
             for k in std::mem::take(&mut m.dropped) {
                 book.drop(k, now);
             }
-            m.made = rand::random();
+            m.made = (tuning().random)();
             shorter.push((id.clone(), m.clone(), version));
             // It may not come to that: see again.
             book.look(&id, now + quarantine.max(1), false);
@@ -633,10 +711,22 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
         book.look(&id, now, false);
     }
 
+
     let wrong: Vec<(String, String)> = manifests.read.iter().filter_map(|(id, m)| Some((id, m.as_ref()?.0.keys().into_iter().find(|k| doomed.keys.contains(k))?))).map(|(id, k)| (id.clone(), k)).collect();
     for (id, k) in wrong {
         manifests.held.tenant(&id, format!("it needs {k}, which its owner doesn't know"));
     }
+    // After that: this may forget manifests.
+    let mut paid = Vec::new();
+    for id in std::mem::take(&mut book.told).union(&judged) {
+        manifests.forget();
+        match manifests.pay(id).await? {
+            Bill::Said(kept) => paid.push(kept),
+            Bill::Nobody => {}
+            Bill::Unknown => _ = book.told.insert(id.clone()),
+        }
+    }
+    book.told.extend(judged);
     // Whoever can't be told about is looked at in every pass, and nothing that it may need goes.
     let kept = manifests.kept().await?;
     let of = |key: &str| parse_key(key).is_some_and(|k| kept.contains(k.0));
@@ -645,6 +735,8 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
     for k in stay {
         book.drop(k, now);
     }
+    let (unsure, paid): (Vec<Kept>, Vec<Kept>) = paid.into_iter().partition(|k| kept.contains(&k.of));
+    book.told.extend(unsure.into_iter().map(|k| k.of));
     removed.retain(|(_, manifest)| !of(manifest));
     shorter.retain(|(id, ..)| !kept.contains(id));
     for id in manifests.held.tenants.keys() {
@@ -676,7 +768,7 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
         objects.delete_all(rest.into_iter()).await?;
         objects.delete(&manifest).await?;
     }
-    Ok(Collected { gone, next_ms, held })
+    Ok(Collected { gone, next_ms, held, kept: paid })
 }
 
 impl Doomed {

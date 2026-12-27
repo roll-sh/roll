@@ -2,13 +2,16 @@
 //! `sqlite_server`'s, which asks [`crate::engine`] for the database its token opens.
 //!
 //! Behind the edge a request is refused before it takes a lease or wakes anything unless it carries
-//! a live token of the database its host names. The one exception is a WebSocket: libSQL sends the
-//! token as its first message, so the owner checks it then.
+//! a live token of the database its host names. The one exception is a WebSocket's opening handshake: libSQL
+//! sends the token as its first message, so the owner checks it then. Until then it takes nothing of the
+//! database's or its account's: a place among the node's sockets that haven't said who they are
+//! (`sqlite_server::Config::strangers`), and the database's lease, which goes back once it's idle.
 
 use crate::Sqlite;
 use axum::Router;
+use axum::body::HttpBody;
 use axum::extract::{OriginalUri, Request, State};
-use axum::http::{HeaderValue, StatusCode, Uri, header};
+use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 use std::sync::Arc;
@@ -52,10 +55,17 @@ async fn run(api: Router, req: Request) -> Response {
     }
 }
 
+/// Whether it's a WebSocket's opening handshake, and nothing else: it has no body that anybody would wait for.
+fn opens_a_socket(req: &Request) -> bool {
+    req.method() == Method::GET && req.uri().path() == "/" && roll_cluster::is_upgrade(req.headers()) && req.body().is_end_stream()
+}
+
 async fn serve(State((s, api)): State<Front>, mut req: Request) -> Response {
     let host = req.uri().host().or_else(|| req.headers().get(header::HOST)?.to_str().ok());
     let named = s.address.names(host);
-    let id = match (roll_auth::bearer(req.headers()), named) {
+    let token = roll_auth::bearer(req.headers());
+    let stranger = token.is_none();
+    let id = match (token, named) {
         // One address on a node of its own: the server finds the database by the token.
         (_, None) if s.control.cluster().is_none() => return run(api, req).await,
         (Some(token), named) => match s.tokens().check(token) {
@@ -64,7 +74,7 @@ async fn serve(State((s, api)): State<Front>, mut req: Request) -> Response {
             Ok(_) => return refused(StatusCode::UNAUTHORIZED, "unauthorized", "this token doesn't open this database: it is wrong, revoked or expired"),
             Err(e) => return e.into_response(),
         },
-        (None, Some(id)) if roll_cluster::is_upgrade(req.headers()) => match s.control.catalog.live(&id) {
+        (None, Some(id)) if opens_a_socket(&req) => match s.control.catalog.live(&id) {
             Ok(_) => id,
             Err(_) => return refused(StatusCode::NOT_FOUND, "not_found", "no such database"),
         },
@@ -79,5 +89,8 @@ async fn serve(State((s, api)): State<Front>, mut req: Request) -> Response {
         req.extensions_mut().insert(OriginalUri(own));
         run(api, req).await
     };
-    s.counted(&id, tenant_control::KEPT, req, |req| run_on_owner(&s.control, &id, req, here)).await
+    if stranger {
+        return run_on_owner(&s.control, &id, req, here).await;
+    }
+    s.counted(&id, s.engine.cfg.body_bytes, req, |req| run_on_owner(&s.control, &id, req, here)).await
 }

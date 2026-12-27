@@ -31,15 +31,22 @@ pub(crate) fn express_token<'a>(headers: &'a axum::http::HeaderMap, query: &'a [
 }
 
 /// The key `access_key_id` names, with `token` its session token if the request has one.
-/// S3 Express session tokens are refused here (see [`resolve_as`]).
+/// S3 Express session tokens are refused here (see [`resolve_as`]), and the CDN's key is unknown: it
+/// signs links to files, never a form or a call (`crate::cdn::check_key`).
 pub(crate) fn resolve(store: &Store, access_key_id: &str, token: Option<&str>) -> Result<AccessKey, S3Error> {
+    if access_key_id == crate::cdn::CDN_KEY_ID {
+        return Err(unknown(access_key_id));
+    }
     resolve_as(store, access_key_id, token, false)
+}
+
+fn unknown(access_key_id: &str) -> S3Error {
+    S3Error::new(Code::InvalidAccessKeyId).with("AWSAccessKeyId", access_key_id.to_string())
 }
 
 /// [`resolve`], with `express`: whether `token` came as `x-amz-s3session-token`. An S3 Express
 /// session's token works only there, and only an S3 Express session's does.
 pub(crate) fn resolve_as(store: &Store, access_key_id: &str, token: Option<&str>, express: bool) -> Result<AccessKey, S3Error> {
-    let unknown = || S3Error::new(Code::InvalidAccessKeyId).with("AWSAccessKeyId", access_key_id.to_string());
     match token {
         Some(t) if is_temporary_key_id(access_key_id) => {
             let k = store.session_key(access_key_id, t).map_err(session_error)?;
@@ -51,7 +58,7 @@ pub(crate) fn resolve_as(store: &Store, access_key_id: &str, token: Option<&str>
         Some(_) => Err(S3Error::new(Code::InvalidToken)),
         None => match store.access_key(access_key_id) {
             Ok(Some(k)) if k.active => Ok(k),
-            Ok(_) => Err(unknown()),
+            Ok(_) => Err(unknown(access_key_id)),
             Err(e) => {
                 tracing::warn!(error = %e, "looking up an access key failed");
                 Err(store_error(e))

@@ -42,6 +42,8 @@ pub struct Bucket {
     /// So many writes get no answer, ever, and don't happen.
     pub hangs: std::sync::atomic::AtomicUsize,
     creating: Mutex<std::collections::HashSet<String>>,
+    /// What became of writes that arrived after their sender had given up on them ([`Late`]).
+    pub late: Arc<Mutex<Vec<&'static str>>>,
 }
 
 impl std::fmt::Display for Bucket {
@@ -52,16 +54,16 @@ impl std::fmt::Display for Bucket {
 
 impl Bucket {
     pub fn new(seed: u64, faults: Faults) -> Arc<Self> {
-        Arc::new(Self { inner: Arc::new(InMemory::new()), faults: Arc::new(Mutex::new(faults)), rng: Mutex::new(StdRng::seed_from_u64(seed)), dead: Default::default(), hold: Default::default(), conflicts: Default::default(), hangs: Default::default(), creating: Default::default() })
+        Arc::new(Self { inner: Arc::new(InMemory::new()), faults: Arc::new(Mutex::new(faults)), rng: Mutex::new(StdRng::seed_from_u64(seed)), dead: Default::default(), hold: Default::default(), conflicts: Default::default(), hangs: Default::default(), creating: Default::default(), late: Default::default() })
     }
 
     /// The same objects over a connection of its own, which can [`Bucket::die`].
     pub fn another(&self) -> Arc<Self> {
         let rng = StdRng::seed_from_u64(self.rng.lock().r#gen());
-        Arc::new(Self { inner: self.inner.clone(), faults: self.faults.clone(), rng: Mutex::new(rng), dead: Default::default(), hold: Default::default(), conflicts: Default::default(), hangs: Default::default(), creating: Default::default() })
+        Arc::new(Self { inner: self.inner.clone(), faults: self.faults.clone(), rng: Mutex::new(rng), dead: Default::default(), hold: Default::default(), conflicts: Default::default(), hangs: Default::default(), creating: Default::default(), late: self.late.clone() })
     }
 
-    /// Writes and lists of this connection whose key has `what` in it wait until it's `None`.
+    /// Writes, lists and deletions of this connection whose key has `what` in it wait until it's `None`.
     pub fn hold(&self, what: Option<&str>) {
         self.hold.send_replace(what.map(String::from));
     }
@@ -82,9 +84,13 @@ impl Bucket {
         }
     }
 
-    /// One view of it, for one node.
+    /// One view of it, for one node. With `LATE=1` as in life: see [`Late`].
     pub fn objects(self: &Arc<Self>) -> Objects {
-        Objects::over(self.clone(), "test bucket")
+        if std::env::var_os("LATE").is_some() { self.late() } else { Objects::over(self.clone(), "test bucket") }
+    }
+
+    pub fn late(self: &Arc<Self>) -> Objects {
+        Objects::over(Arc::new(Late(self.clone())), "test bucket")
     }
 
     /// To the bucket: half the time of a request.
@@ -123,6 +129,27 @@ impl Bucket {
         .boxed()
     }
 
+    /// What a write that came late found there.
+    async fn met(&self, key: &Path, sent: &Bytes, stored: bool) -> &'static str {
+        let there = match self.inner.get_opts(key, GetOptions::default()).await {
+            Ok(r) => r.bytes().await.unwrap(),
+            Err(_) => return "late: gone",
+        };
+        if stored || there == *sent {
+            return if stored { "late: stored" } else { "late: there already" };
+        }
+        if !key.as_ref().ends_with("/manifest.json") {
+            return "late: after a fence";
+        }
+        let read = |raw: &[u8]| serde_json::from_slice::<serde_json::Value>(raw).unwrap();
+        let (there, sent) = (read(&there), read(sent));
+        match () {
+            _ if !there["deleted_ms"].is_null() => "late: after a delete",
+            _ if there["epoch"].as_u64() > sent["epoch"].as_u64() => "late: after a takeover",
+            _ => "late: after another write",
+        }
+    }
+
     fn fails(&self, p: f64) -> bool {
         p > 0.0 && self.rng.lock().gen_bool(p)
     }
@@ -134,6 +161,57 @@ struct OnItsWay<'a>(&'a Bucket, &'a str);
 impl Drop for OnItsWay<'_> {
     fn drop(&mut self) {
         self.0.creating.lock().remove(self.1);
+    }
+}
+
+/// (Review rv-log.) A write whose sender has given up on it goes on: the bytes are on their way, and may
+/// land long after. Without this, dropping the future takes the request back, which nobody can.
+#[derive(Debug)]
+pub struct Late(Arc<Bucket>);
+
+impl std::fmt::Display for Late {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "test bucket")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Late {
+    async fn put_opts(&self, location: &Path, payload: PutPayload, opts: PutOptions) -> Result<PutResult> {
+        let (b, to, sender) = (self.0.clone(), location.clone(), Arc::new(()));
+        let waits = Arc::downgrade(&sender);
+        let r = tokio::spawn(async move {
+            let r = b.put_opts(&to, payload.clone(), opts).await;
+            if waits.strong_count() == 0 {
+                let what = b.met(&to, &Bytes::from(payload), r.is_ok()).await;
+                b.late.lock().push(what);
+            }
+            r
+        })
+        .await;
+        drop(sender);
+        r.expect("a write")
+    }
+    async fn put_multipart_opts(&self, location: &Path, opts: PutMultipartOptions) -> Result<Box<dyn MultipartUpload>> {
+        self.0.put_multipart_opts(location, opts).await
+    }
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+        self.0.get_opts(location, options).await
+    }
+    fn delete_stream(&self, locations: BoxStream<'static, Result<Path>>) -> BoxStream<'static, Result<Path>> {
+        self.0.delete_stream(locations)
+    }
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.0.list(prefix)
+    }
+    fn list_with_offset(&self, prefix: Option<&Path>, offset: &Path) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.0.list_with_offset(prefix, offset)
+    }
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        self.0.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
+        self.0.copy_opts(from, to, options).await
     }
 }
 
@@ -190,7 +268,17 @@ impl ObjectStore for Bucket {
     }
 
     fn delete_stream(&self, locations: BoxStream<'static, Result<Path>>) -> BoxStream<'static, Result<Path>> {
-        self.inner.delete_stream(locations)
+        let hold = self.hold.subscribe();
+        let held = move |l: Result<Path>| {
+            let mut hold = hold.clone();
+            async move {
+                if let Ok(key) = &l {
+                    let _ = hold.wait_for(|h| h.as_ref().is_none_or(|h| !key.as_ref().contains(h.as_str()))).await;
+                }
+                l
+            }
+        };
+        self.inner.delete_stream(locations.then(held).boxed())
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {

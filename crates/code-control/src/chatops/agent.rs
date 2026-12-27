@@ -668,7 +668,7 @@ async fn look(code: &Arc<Code>, f: &mut Follower<'_>, turn: &str, t: &Turn) -> S
         match super::mark(code, &key) {
             None if open.iter().any(|o| o.id == r.id) => {
                 f.close(want).await?;
-                let card = request_card(r);
+                let card = request_card(&code.config.web_url, r);
                 let m = Message { channel: t.channel.clone(), text: card.text(), blocks: Some(wire::blocks::request(&card)), thread_ts: Some(t.thread_ts.clone()) };
                 let posted = f.at.client.post_message(f.at.token, &m).await.map_err(failed)?;
                 super::set_mark(code, &key, &posted.ts);
@@ -725,15 +725,29 @@ fn ending(code: &Code, turn: &str, streamed: &str, lead: bool) -> Vec<(Piece, Ma
 
 // ── the bot's requests ──
 
-/// A request's card: its options as buttons, or one that opens a box for words.
-fn request_card(r: &crate::bots::requests::RequestRow) -> RequestCard {
+/// Where a person answers a request in roll.
+fn answered_in(web: &str) -> String {
+    format!("{}/dashboard/bots/inbox", web.trim_end_matches('/'))
+}
+
+/// A request's card: its options as buttons, or one that opens a box for words. An approval the
+/// card can't show whole has no yes on it, only where to see it: nobody approves what they couldn't
+/// read.
+fn request_card(web: &str, r: &crate::bots::requests::RequestRow) -> RequestCard {
     let p = &r.payload;
     let title = p["title"].as_str().filter(|t| !t.trim().is_empty()).unwrap_or("The bot asks").to_string();
-    let detail = p["body"].as_str().filter(|b| !b.trim().is_empty()).map(|b| b.chars().take(1_500).collect());
+    let mut detail = p["body"].as_str().filter(|b| !b.trim().is_empty()).map(str::to_string);
+    for (said, key) in [("Environment", "environment"), ("Folder", "folder"), ("For the session", "for_session")] {
+        if let (Some(d), Some(v)) = (&mut detail, p["data"][key].as_str()) {
+            d.push_str(&format!("\n\n{said}: {v}"));
+        }
+    }
     let mut choices: Vec<Choice> = p["options"]
         .as_array()
         .into_iter()
         .flatten()
+        // What a yes for the session lets through is said, or it isn't offered here (`super::cards`).
+        .filter(|o| o["id"] != "accept_for_session" || p["data"]["for_session"].is_string())
         .filter_map(|o| {
             let id = o["id"].as_str()?;
             let style = if o["primary"] == true { ChoiceStyle::Primary } else { ChoiceStyle::Default };
@@ -743,7 +757,21 @@ fn request_card(r: &crate::bots::requests::RequestRow) -> RequestCard {
     if r.kind != "credential" {
         choices.push(Choice { label: "Answer in words".into(), value: format!("rb:{}:~", r.id), style: if choices.is_empty() { ChoiceStyle::Primary } else { ChoiceStyle::Default } });
     }
-    RequestCard { title, detail, kind: RequestKind::Approval { choices } }
+    let mut card = RequestCard { title, detail, kind: RequestKind::Approval { choices } };
+    // An agent's or the platform's ask says whether it's shown whole: one from an older roll doesn't,
+    // so it counts as not.
+    let unsaid = r.kind == "approval" && (p["data"]["for"] == "thread" || p["data"]["for"] == "platform") && p["data"]["partial"] != false;
+    // A plan's card counts its issues: what they are is in roll.
+    if r.kind == "plan" || unsaid || !card.is_whole() {
+        let start = code_chat::card::start_of(&card.detail.take().unwrap_or_default());
+        card.detail = Some(format!("Not all of it is shown here. Open it in roll to see it, and answer there: {}\n\n{start}", answered_in(web)));
+        if r.kind != "question"
+            && let RequestKind::Approval { choices } = &mut card.kind
+        {
+            choices.retain(|c| parse_value(&c.value).is_some_and(|(_, option)| matches!(option, "decline" | "revise" | "~")));
+        }
+    }
+    card
 }
 
 fn answered_card(r: &crate::bots::requests::RequestRow, by: &str, answer: &str) -> RequestCard {
@@ -795,6 +823,14 @@ pub(super) async fn pressed(code: &Arc<Code>, client: &Client, token: &str, inst
         };
     }
     let label = r.payload["options"].as_array().and_then(|l| l.iter().find(|o| o["id"] == option)).and_then(|o| o["label"].as_str()).unwrap_or(option).to_string();
+    // A card from an older roll has a yes on it whatever it shows.
+    let card = request_card(&code.config.web_url, &r);
+    let given = r.payload["options"].as_array().is_some_and(|l| l.iter().any(|o| o["id"] == option));
+    if given && r.state == "open" && !matches!(&card.kind, RequestKind::Approval { choices } if choices.iter().any(|c| parse_value(&c.value) == Some((request, option)))) {
+        let tell = format!("This card doesn't show all of what it does. Open it in roll to see it, and answer there: {}", answered_in(&code.config.web_url));
+        let _ = client.post_ephemeral(token, p.channel, p.user, &tell).await;
+        return Handled::Done;
+    }
     let to = Answering { code, client, token, person: &person, user: p.user, name: p.user_name, channel: p.channel, ts: p.ts };
     to.answer(&r, json!({ "option": option }), &label).await
 }
@@ -978,5 +1014,38 @@ mod tests {
         assert_eq!(parse_value("rb:brq_1:accept"), Some(("brq_1", "accept")));
         assert_eq!(parse_value("r:card:d0"), None);
         assert_eq!(pieces_of(&"x".repeat(PIECE_MAX + 1)).len(), 2);
+    }
+
+    #[test]
+    fn a_bots_card_has_a_yes_only_when_it_shows_all_of_it() {
+        let offered = |kind: &str, body: String, data: Value| {
+            let options = ["accept", "accept_for_session", "decline"].map(|id| json!({ "id": id, "label": id }));
+            let r = crate::bots::requests::RequestRow {
+                id: "brq_1".into(),
+                session: "bse_1".into(),
+                turn: None,
+                kind: kind.into(),
+                for_user: None,
+                payload: json!({ "title": "Run ls", "body": body, "options": options, "data": data }),
+                state: "open".into(),
+                answer: None,
+                answer_turn: None,
+                answered_by: None,
+                deadline: None,
+                on_deadline: None,
+                created_at: 0,
+                answered_at: None,
+            };
+            let RequestKind::Approval { choices } = request_card("https://roll.sh", &r).kind else { panic!() };
+            choices.iter().filter_map(|c| parse_value(&c.value).map(|(_, o)| o.to_string())).collect::<Vec<_>>()
+        };
+        let ls = || "```\nls\n```".to_string();
+        assert_eq!(offered("approval", ls(), json!({ "for": "thread", "partial": false, "for_session": "ls *" })), ["accept", "accept_for_session", "decline", "~"]);
+        // The session's yes isn't said, one from an older roll, one that says it's cut, one too long, a plan.
+        assert_eq!(offered("approval", ls(), json!({ "for": "thread", "partial": false })), ["accept", "decline", "~"]);
+        assert_eq!(offered("approval", ls(), json!({ "for": "thread" })), ["decline", "~"]);
+        assert_eq!(offered("approval", ls(), json!({ "for": "platform", "partial": true })), ["decline", "~"]);
+        assert_eq!(offered("approval", "a".repeat(4_000), json!({ "for": "thread", "partial": false })), ["decline", "~"]);
+        assert_eq!(offered("plan", ls(), json!({})), ["decline", "~"]);
     }
 }

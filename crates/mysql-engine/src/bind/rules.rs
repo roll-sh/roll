@@ -43,8 +43,29 @@ const IN_DEFAULTS: &str = "connection_id curdate current_role current_user curti
     statement_digest statement_digest_text sysdate unix_timestamp user utc_date utc_time utc_timestamp uuid uuid_short";
 const IN_CHECKS: &str = "random_bytes statement_digest statement_digest_text sysdate";
 
-pub(super) fn is_query(e: &ast::ExprKind) -> bool {
-    matches!(e, ast::ExprKind::Subquery(_) | ast::ExprKind::Exists(_) | ast::ExprKind::InQuery { .. } | ast::ExprKind::Quantified { .. })
+/// A subquery that says something of a variable.
+fn names_a_variable(e: &ast::Expr) -> bool {
+    struct Variables(bool);
+    impl walk::Names for Variables {
+        fn column(&mut self, _: &mut ast::ColumnName) {}
+        fn table(&mut self, _: &mut ast::NamedTable) {}
+        fn items(&mut self, _: &mut Vec<ast::SelectItem>) {}
+        fn join(&mut self, _: &mut ast::Join) {}
+        fn variable(&mut self) {
+            self.0 = true;
+        }
+    }
+    let mut found = Variables(false);
+    walk::expr(&mut e.clone(), &mut found);
+    found.0
+}
+
+/// 3769 for a column's default with a subquery, which is said before anything is looked for.
+pub fn check_default(c: &ast::ColumnDef) -> Result<(), Error> {
+    use ast::ExprKind as A;
+    let Some(ast::ColumnDefault::Expr(e)) = &c.default else { return Ok(()) };
+    let is_query = |e: &ast::Expr| matches!(e.kind, A::Subquery(_) | A::Exists(_) | A::InQuery { .. } | A::Quantified { .. });
+    if walk::any(e, &mut { is_query }) && !names_a_variable(e) { Err(Definition::Default(c.name.name.clone()).nothing_else()) } else { Ok(()) }
 }
 
 impl Definition {
@@ -79,22 +100,25 @@ impl Definition {
     }
 
     /// What else than a function may stand there, before it is bound.
-    pub fn takes(&self, e: &ast::ExprKind) -> Result<(), Error> {
+    pub fn takes(&self, e: &ast::Expr) -> Result<(), Error> {
         use ast::ExprKind as A;
-        match e {
-            A::UserVar(_) | A::AssignUserVar { .. } | A::SystemVar { .. } => Err(match self {
-                Definition::Part(_) => self.nothing_else(),
-                Definition::Default(c) | Definition::Generated(c) => Error::new(3772, format!("Default value expression of column '{c}' cannot refer user or system variables.")),
+        let is_query = |e: &A| matches!(e, A::Subquery(_) | A::Exists(_) | A::InQuery { .. } | A::Quantified { .. });
+        match &e.kind {
+            k if matches!(k, A::UserVar(_) | A::AssignUserVar { .. } | A::SystemVar { .. }) || is_query(k) && names_a_variable(e) => Err(match self {
+                Definition::Default(c) | Definition::Generated(c) | Definition::Part(c) => Error::new(3772, format!("Default value expression of column '{c}' cannot refer user or system variables.")),
                 Definition::Check(_) => Error::new(3816, format!("{} cannot refer to a user or system variable.", self.starts())),
             }),
             A::Param(_) => Err(self.nothing_else()),
             A::Match { .. } => Err(self.disallowed("match")),
             A::Values(_) => Err(self.disallowed("values")),
-            // (Those that say so themselves; functions: `calls`; and subqueries, once they are bound.)
-            A::Subquery(_) | A::Exists(_) | A::InQuery { .. } | A::Quantified { .. } | A::Aggregate(_) | A::Window(_) | A::Func { .. } => Ok(()),
+            // What a subquery names isn't looked for: whether it is there would be told to anybody.
+            k if is_query(k) => Err(self.nothing_else()),
+            // (Those that say so themselves; and functions: `calls`.)
+            A::Aggregate(_) | A::Window(_) | A::Func { .. } => Ok(()),
             A::Literal(_) | A::Column(_) | A::And(_) | A::Or(_) | A::Not(_) | A::Unary { .. } | A::Binary { .. } | A::IsNull { .. } | A::IsTruth { .. } | A::Between { .. }
             | A::InList { .. } | A::Like { .. } | A::MemberOf { .. } | A::Row(_) | A::Case { .. } | A::Cast { .. } | A::ConvertUsing { .. } | A::Collate { .. } | A::DateAdd { .. }
             | A::TimestampDiff { .. } | A::Extract { .. } | A::GetFormat { .. } | A::Trim { .. } | A::Char { .. } | A::WeightString { .. } | A::JsonValue(_) | A::Default(_) => Ok(()),
+            A::UserVar(_) | A::AssignUserVar { .. } | A::SystemVar { .. } | A::Subquery(_) | A::Exists(_) | A::InQuery { .. } | A::Quantified { .. } => unreachable!("above"),
         }
     }
 
@@ -173,13 +197,18 @@ impl Binder<'_> {
         Ok(out)
     }
 
-    /// An expression kept as text.
+    /// An expression kept as text. It is the table's: a program's variables aren't in sight, and nothing of it
+    /// stands in the statement.
     pub(super) fn kept(&mut self, text: &str, clause: &'static str) -> Bound<Expr> {
         let sql = format!("DO {text}");
         let parsed = mysql_parser::parse(sql.as_bytes(), &mysql_parser::Mode::default()).map_err(crate::error::from_parser)?;
         walk::check_kept(parsed.height)?;
         let StatementKind::Do(list) = &parsed.statement.kind else { return Err(Error::new(1033, "Incorrect information in the catalog: an expression").into()) };
-        self.during(clause, Phase::Input, |b| b.expr(&list[0]))
+        // (Nor does a view that is being made note its names: places in this text are others in its own.)
+        let (locals, text, resolved) = (self.settings.locals.take(), std::mem::replace(&mut self.settings.text, (&[], 0)), self.resolved.take());
+        let bound = self.during(clause, Phase::Input, |b| b.expr(&list[0]));
+        (self.settings.locals, self.settings.text, self.resolved) = (locals, text, resolved);
+        bound
     }
 }
 

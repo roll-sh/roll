@@ -89,6 +89,20 @@ fn parts(name: &str) -> (&str, &str) {
     name.rsplit_once('@').unwrap_or((name, "%"))
 }
 
+/// One of a database's accounts, as its connections are known by.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Login {
+    pub db: String,
+    pub user: String,
+    /// [`LoginRecord::id`].
+    pub account: u64,
+}
+
+/// One of roll's own.
+pub(crate) fn new_password() -> String {
+    roll_auth::credentials::new_secret(roll_auth::credentials::MYSQL_PASSWORD_PREFIX)
+}
+
 #[derive(Clone)]
 pub struct Users {
     catalog: Catalog,
@@ -119,20 +133,32 @@ impl Users {
         NewUser { url: self.address.url(db, parts(&about.name).0, &password), about, password }
     }
 
-    pub fn create(&self, db: &str, name: &str, access: Access) -> Result<NewUser> {
-        self.catalog.live(db)?;
+    /// Whether a new user can be called `name`, by its letters alone.
+    pub fn check_name(name: &str) -> Result<()> {
         if name.is_empty() || name.len() > 32 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
             return Err(Error::Invalid("name: 1-32 letters, digits, '-' or '_'".into()));
         }
         if name == ROLL {
             return Err(Error::Invalid(format!("name: {ROLL} is what requests over the API run as")));
         }
-        let password = roll_auth::credentials::new_secret(roll_auth::credentials::MYSQL_PASSWORD_PREFIX);
+        Ok(())
+    }
+
+    /// (Names that only the database's own accounts have aren't seen here: [`crate::api`] asks it.)
+    pub fn create(&self, db: &str, name: &str, access: Access) -> Result<NewUser> {
+        self.catalog.live(db)?;
+        Self::check_name(name)?;
+        let password = new_password();
         let now = now_ms();
         let made = self.catalog.sql().write(|c| {
             let n: i64 = c.query_row("SELECT COUNT(*) FROM logins WHERE db_id = ?1 AND access IS NOT NULL AND inherited = 0", [db], |r| r.get(0))?;
             if n >= MAX_USERS {
                 return Ok(None);
+            }
+            // One made in SQL at a narrower host would take this one's place there.
+            let of_sql: i64 = c.query_row("SELECT COUNT(*) FROM logins WHERE db_id = ?1 AND name = ?2 AND access IS NULL", [db, name], |r| r.get(0))?;
+            if of_sql > 0 {
+                return Ok(Some(0));
             }
             // (A name the branch only has from its parent is free.)
             c.execute("DELETE FROM logins WHERE db_id = ?1 AND name = ?2 AND inherited = 1", [db, name])?;
@@ -150,19 +176,37 @@ impl Users {
         }
     }
 
-    /// A new password for `name`, one made in SQL too; the old one is refused from the next connection on.
+    /// Whether anybody is or was `name` here: a user, or in a branch one of its parent's.
+    pub fn knows(&self, db: &str, name: &str) -> Result<bool> {
+        let sql = "SELECT COUNT(*) FROM logins WHERE db_id = ?1 AND name = ?2 AND host = '%'";
+        Ok(self.catalog.sql().query_row(sql, [db, name], |r| r.get::<_, i64>(0))? > 0)
+    }
+
+    /// A new password for `name`, made through the API; the old one is refused from the next connection on.
     pub fn rotate(&self, db: &str, name: &str) -> Result<NewUser> {
         self.catalog.live(db)?;
         let (user, host) = parts(name);
-        let password = roll_auth::credentials::new_secret(roll_auth::credentials::MYSQL_PASSWORD_PREFIX);
+        let password = new_password();
         let done = self.catalog.sql().execute(
-            "UPDATE logins SET verifier = ?4, password_ms = ?5 WHERE db_id = ?1 AND name = ?2 AND host = ?3 AND inherited = 0",
+            "UPDATE logins SET verifier = ?4, password_ms = ?5 WHERE db_id = ?1 AND name = ?2 AND host = ?3 AND access IS NOT NULL AND inherited = 0",
             params![db, user, host, verifier(&password), now_ms()],
         )?;
         if done == 0 {
             return Err(no_such(name));
         }
+        self.with(db, name, password)
+    }
+
+    /// `name` and the password it has just got.
+    pub(crate) fn with(&self, db: &str, name: &str, password: String) -> Result<NewUser> {
         Ok(self.shown(db, self.find(db, name)?, password))
+    }
+
+    pub fn login(&self, db: &str, name: &str) -> Result<Login> {
+        let (user, host) = parts(name);
+        let sql = "SELECT id FROM logins WHERE db_id = ?1 AND name = ?2 AND host = ?3 AND inherited = 0";
+        let id: Option<i64> = self.catalog.sql().query_row(sql, [db, user, host], |r| r.get(0)).optional()?;
+        Ok(Login { db: db.into(), user: user.into(), account: id.ok_or_else(|| no_such(name))? as u64 })
     }
 
     fn find(&self, db: &str, name: &str) -> Result<User> {
@@ -177,8 +221,8 @@ impl Users {
         Ok(self.catalog.sql().query(&sql, [db], |r| self.user(db, r))?)
     }
 
-    /// Whether `name` was made in SQL: its account is in the database, and is dropped there
-    /// ([`crate::Engine::drop_user`]), which deletes its login too.
+    /// Whether `name` was made in SQL: its account is in the database, and is changed and dropped there, which
+    /// changes its login too.
     pub fn is_of_sql(&self, db: &str, name: &str) -> Result<bool> {
         Ok(self.find(db, name)?.access.is_none())
     }
@@ -189,6 +233,14 @@ impl Users {
             0 => Err(no_such(name)),
             _ => Ok(()),
         }
+    }
+
+    /// The login of one made in SQL whose account the database hasn't (any more): it was dropped just now, or a
+    /// restore went back to before it was made. It would stand in the way of a wider one of the same name.
+    pub fn forget_login(&self, db: &str, name: &str) -> Result<()> {
+        let (user, host) = parts(name);
+        self.catalog.sql().execute("DELETE FROM logins WHERE db_id = ?1 AND name = ?2 AND host = ?3 AND access IS NULL AND inherited = 0", [db, user, host])?;
+        Ok(())
     }
 
     /// Everything that may let `user` into database `db`, one for each host; [`LoginRecord::choose`] picks by
@@ -222,14 +274,14 @@ impl Users {
         Ok(())
     }
 
-    /// Give the user of a password that was found where anyone reads it another one, which nobody
-    /// knows. Answers the database it opened.
-    pub fn revoke_leaked(&self, password: &str) -> Result<Option<String>> {
-        let (old, new) = (verifier(password), verifier(&roll_auth::credentials::new_secret(roll_auth::credentials::MYSQL_PASSWORD_PREFIX)));
+    /// Give whoever has a password that was found where anyone reads it another one, which nobody knows.
+    /// Answers whom it let in. Their connections are still open: [`crate::Mysql::revoke_leaked`].
+    pub(crate) fn revoke_leaked(&self, password: &str) -> Result<Vec<Login>> {
+        let (old, new) = (verifier(password), verifier(&new_password()));
         Ok(self.catalog.sql().write(|c| {
-            let db: Option<String> = c.query_row("SELECT db_id FROM logins WHERE verifier = ?1", [&old], |r| r.get(0)).optional()?;
+            let of = c.query("SELECT db_id, name, id FROM logins WHERE verifier = ?1 ORDER BY db_id", [&old], |r| Ok(Login { db: r.get(0)?, user: r.get(1)?, account: r.get::<_, i64>(2)? as u64 }))?;
             c.execute("UPDATE logins SET verifier = ?2, password_ms = ?3 WHERE verifier = ?1", params![old, new, now_ms()])?;
-            Ok::<_, code_sql::Error>(db)
+            Ok::<_, code_sql::Error>(of)
         })?)
     }
 }
@@ -257,13 +309,14 @@ impl Directory for Logins {
     async fn put(&self, l: LoginRecord) -> mysql_types::Result<()> {
         let (id, now) = (l.id as i64, now_ms());
         let kept = self.users.catalog.sql().write(|c| {
-            let of_api: bool = c.query_row("SELECT COUNT(*) FROM logins WHERE db_id = ?1 AND name = ?2 AND host = ?3 AND access IS NOT NULL", [&self.db, &l.user, &l.host], |r| Ok(r.get::<_, i64>(0)? > 0))?;
-            // Made there since the engine last read them.
-            if of_api {
-                return Ok(false);
-            }
+            let of_api: bool = c.query_row("SELECT COUNT(*) FROM logins WHERE db_id = ?1 AND name = ?2 AND access IS NOT NULL", [&self.db, &l.user], |r| Ok(r.get::<_, i64>(0)? > 0))?;
             let was: Option<(Option<String>, i64, i64)> =
                 c.query_row("SELECT verifier, created_ms, password_ms FROM logins WHERE db_id = ?1 AND id = ?2 AND access IS NULL", params![self.db, id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+            // The API made one of that name since the engine last read them. (One that was there before can be
+            // changed still.)
+            if of_api && was.is_none() {
+                return Ok(false);
+            }
             let (before, created, changed) = was.unwrap_or((None, now, now));
             let (verifier, changed) = match l.verifier {
                 Verifier::Unchanged => (before, changed),
@@ -288,7 +341,7 @@ impl Directory for Logins {
     }
 }
 
-fn no_such(name: &str) -> Error {
+pub(crate) fn no_such(name: &str) -> Error {
     Error::NotFound(format!("no user {name}"))
 }
 
