@@ -42335,6 +42335,7 @@ Golden a365_view_chains.
   a count of 0, nothing inserted, every row deleted by a NOT IN over it. The WITH gives its error to every reader now. Whatever is read by several nodes and can fail has to do the same.
 - A cancel, a timeout and want of memory or disk (57, 53, 58, XX) are never dropped there.
 - A hash join whose inner side has no rows reads the outer side's first row all the same where 18.6 reads it before the build (`reads_outer_first`): an error there was lost with it.
+  (`read_first`, also of a Hash Right Semi Join; the scan's row, without what a sub-select in place of its name computes of it.)
 Golden a365_with_fails.
 
 ## What is computed once, and what a plan run again keeps (agent 365, cand/a365-46, 2026-12-27)

@@ -131,6 +131,64 @@ count:int8
 0
 -- SELECT 1
 
+> CREATE TABLE a AS SELECT g k, g % 5 v FROM generate_series(1,20) g
+-- SELECT 20
+
+> CREATE TABLE b AS SELECT g k, g % 3 v FROM generate_series(3,15) g
+-- SELECT 13
+
+> CREATE TABLE c(k int, v int)
+-- CREATE TABLE
+
+> INSERT INTO c VALUES (1,0),(2,1),(NULL,2)
+-- INSERT 0 3
+
+> ANALYZE a, b, c
+-- ANALYZE
+
+> CREATE VIEW vb AS SELECT k, 10 / v AS v FROM b
+-- CREATE VIEW
+
+> SELECT x.k, x.v, y.k FROM vb x JOIN (SELECT k FROM a WHERE k > 100000) y ON x.k = y.k
+k:int4 | v:int4 | k:int4
+-- SELECT 0
+
+> SELECT x.k, x.v FROM (SELECT k, 1 / (v - v) AS v FROM b WHERE v > 1) x WHERE EXISTS (SELECT 1 FROM b q WHERE q.k > 100000 AND q.k = x.k)
+k:int4 | v:int4
+-- SELECT 0
+
+> SELECT x.k, x.v FROM vb x WHERE x.k IN (SELECT k FROM a WHERE k > 100000)
+k:int4 | v:int4
+-- SELECT 0
+
+> SET enable_mergejoin = off
+-- SET
+
+> SET enable_nestloop = off
+-- SET
+
+> WITH w0 AS MATERIALIZED (SELECT k, 1 / (v - v) AS v FROM a) SELECT count(*) FROM (SELECT k, v FROM c WHERE k > 100000) x WHERE x.k IN (SELECT k FROM w0)
+ERROR 22012: division by zero
+
+> WITH w0 AS MATERIALIZED (SELECT k, 1 / (v - v) AS v FROM a) DELETE FROM b WHERE (SELECT count(*) FROM (SELECT k, v FROM c WHERE k > 100000) x WHERE x.k IN (SELECT k FROM w0)) = 0
+ERROR 22012: division by zero
+
+> SELECT count(*) FROM b
+count:int8
+13
+-- SELECT 1
+
+> WITH w0 AS MATERIALIZED (SELECT k, 1 / (v - v) AS v FROM a WHERE k > 99) SELECT count(*) FROM (SELECT k, v FROM c WHERE k > 100000) x WHERE x.k IN (SELECT k FROM w0)
+count:int8
+0
+-- SELECT 1
+
+> RESET enable_mergejoin
+-- RESET
+
+> RESET enable_nestloop
+-- RESET
+
 > WITH q AS MATERIALIZED (SELECT DISTINCT three(i) x FROM five) SELECT count(*) FROM (SELECT i x FROM five WHERE i > 9) a JOIN q b USING (x)
 count:int8
 0
