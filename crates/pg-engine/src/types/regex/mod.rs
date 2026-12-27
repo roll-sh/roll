@@ -218,10 +218,10 @@ fn with_enough_stack<T: Send>(big: bool, f: impl Fn() -> T + Send + Sync) -> (T,
 // Where Postgres's regex code says INTERRUPT (CHECK_FOR_INTERRUPTS), a pending query cancel
 // or an expired statement_timeout fails the statement; the engine stops and reports it.
 
-/// What a running pattern checks: the session's cancel flag and the statement deadline.
+/// What a running pattern checks: the session's cancel requests and the statement deadline.
 #[derive(Clone)]
 pub struct Interrupts {
-    pub cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub cancel: Option<Arc<crate::cancel::Cancel>>,
     pub deadline: Option<std::time::Instant>,
 }
 
@@ -261,19 +261,10 @@ pub(crate) fn interrupt() -> R<()> {
     let err = INTERRUPTS.with(|x| {
         let x = x.borrow();
         let i = x.as_ref()?;
-        if i.cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
-            return Some(Error::new(
-                code::QUERY_CANCELED,
-                "canceling statement due to user request",
-            ));
+        match &i.cancel {
+            Some(c) => c.check(i.deadline).err(),
+            None => crate::cancel::check_timeout(i.deadline).err(),
         }
-        if i.deadline.is_some_and(|d| std::time::Instant::now() > d) {
-            return Some(Error::new(
-                code::QUERY_CANCELED,
-                "canceling statement due to statement timeout",
-            ));
-        }
-        None
     });
     match err {
         Some(e) => {

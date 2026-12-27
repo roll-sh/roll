@@ -19,6 +19,7 @@ pub mod unchanged;
 pub mod watch;
 pub mod xids;
 
+use crate::cancel::Cancel;
 use crate::catalog::{Catalog, Sequence, persist};
 use crate::error::{Error, Result, code};
 use crate::storage::{SnapshotPin, Store};
@@ -728,7 +729,7 @@ impl Database {
         self: &Arc<Self>,
         isolation: Isolation,
         read_only: bool,
-        cancel: Arc<AtomicBool>,
+        cancel: Arc<Cancel>,
     ) -> Txn {
         self.begin_in(isolation, read_only, cancel, None, None)
     }
@@ -739,7 +740,7 @@ impl Database {
         self: &Arc<Self>,
         isolation: Isolation,
         read_only: bool,
-        cancel: Arc<AtomicBool>,
+        cancel: Arc<Cancel>,
         pin_slot: Option<Arc<crate::storage::PinSlot>>,
         xmin_slot: Option<Arc<xids::XminSlot>>,
     ) -> Txn {
@@ -1438,7 +1439,7 @@ pub struct TxnState {
     /// The last speculative insertion token handed out (`begin_speculative`).
     spec_token: u32,
     savepoints: Vec<Savepoint>,
-    pub cancel: Arc<AtomicBool>,
+    pub cancel: Arc<Cancel>,
     pub lock_timeout: Option<Duration>,
     /// deadlock_timeout: how long a lock wait lasts before checking for a deadlock.
     pub deadlock_timeout: Duration,
@@ -6269,15 +6270,16 @@ impl TxnState {
         }
     }
 
-    /// CHECK_FOR_INTERRUPTS: a cancel, or the transaction's timeout (which ends the session).
-    pub fn check_cancel(&self) -> Result<()> {
-        if self.cancel.load(Ordering::Relaxed) {
-            return Err(Error::new(
-                code::QUERY_CANCELED,
-                "canceling statement due to user request",
-            ));
-        }
-        if self.txn_deadline.is_some_and(|d| Instant::now() >= d) {
+    /// CHECK_FOR_INTERRUPTS: a cancel, the statement's timeout (`deadline`), or the transaction's (which ends
+    /// the session).
+    pub fn check_cancel(&self, deadline: Option<Instant>) -> Result<()> {
+        Self::cancelled(&self.cancel, deadline, self.txn_deadline)
+    }
+
+    /// `check_cancel` for who holds the session's requests and transaction_timeout's end themselves.
+    pub(crate) fn cancelled(cancel: &Cancel, deadline: Option<Instant>, txn_deadline: Option<Instant>) -> Result<()> {
+        cancel.check(deadline)?;
+        if txn_deadline.is_some_and(|d| Instant::now() >= d) {
             return Err(locks::transaction_timeout());
         }
         Ok(())

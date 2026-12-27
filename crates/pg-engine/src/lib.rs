@@ -5,6 +5,7 @@
 
 pub mod auth;
 pub mod autovacuum;
+pub mod cancel;
 pub mod catalog;
 pub mod engine;
 pub mod ext;

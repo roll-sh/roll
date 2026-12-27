@@ -289,7 +289,7 @@ struct Backend {
     key: CancelKey,
     database: u32,
     instance: Option<u64>,
-    cancel: Option<Arc<AtomicBool>>,
+    cancel: Option<Arc<crate::cancel::Cancel>>,
     /// A client backend's socket, and whether its thread waits in a read for the client.
     socket: Option<(Arc<TcpStream>, Arc<AtomicBool>)>,
     terminated: Arc<AtomicBool>,
@@ -1593,7 +1593,7 @@ impl Engine {
             let mut txn = db.begin(
                 Isolation::ReadCommitted,
                 false,
-                Arc::new(AtomicBool::new(false)),
+                Arc::default(),
             );
             txn.publish = true;
             txn.set_catalog_from(c, &cur)?;
@@ -1802,7 +1802,7 @@ impl Engine {
         let reads = match self.backends.lock().get(&pid) {
             Some(b) if b.key.len > 0 && b.key.bytes() == key => {
                 let Some(c) = b.cancel.as_ref() else { return };
-                c.store(true, Ordering::Relaxed);
+                c.ask();
                 crate::txn::locks::interrupt(c);
                 if !matches!(b.activity.lock().state.as_str(), "active" | "fastpath function call") {
                     return;
@@ -1830,7 +1830,7 @@ impl Engine {
     fn terminate(b: &Backend) {
         b.terminated.store(true, Ordering::SeqCst);
         if let Some(c) = &b.cancel {
-            c.store(true, Ordering::Relaxed);
+            c.ask();
             crate::txn::locks::interrupt(c);
         }
         // A read waiting for the client wakes when the socket's reading side shuts; only that
@@ -2346,7 +2346,7 @@ impl Engine {
             let from = db.catalog();
             let mut c: Catalog = (*from).clone();
             f(&mut c);
-            let mut txn = db.begin(Isolation::ReadCommitted, false, Arc::new(AtomicBool::new(false)));
+            let mut txn = db.begin(Isolation::ReadCommitted, false, Arc::default());
             txn.set_catalog_from(c, &from)?;
             match txn.commit() {
                 Ok(_) => return Ok(()),
@@ -2469,7 +2469,7 @@ impl Engine {
             let from = db.catalog();
             let mut c: Catalog = (*from).clone();
             c.storage_format = format;
-            let mut txn = db.begin(Isolation::ReadCommitted, false, Arc::new(AtomicBool::new(false)));
+            let mut txn = db.begin(Isolation::ReadCommitted, false, Arc::default());
             txn.set_catalog_from(c, &from)?;
             match txn.commit() {
                 Ok(_) => return Ok(()),
@@ -2559,7 +2559,7 @@ impl Engine {
     /// again on a serialization failure; then count it (for tests).
     fn upgrade_batch(db: &Arc<Database>, f: &mut dyn FnMut(&mut Txn) -> Result<()>) -> Result<()> {
         for _ in 0..20 {
-            let mut txn = db.begin(Isolation::ReadCommitted, false, Arc::new(AtomicBool::new(false)));
+            let mut txn = db.begin(Isolation::ReadCommitted, false, Arc::default());
             f(&mut txn)?;
             match txn.commit() {
                 Ok(_) => {
@@ -2669,7 +2669,7 @@ impl Engine {
 
         // 1. Stage the rows in heap order.
         let done = {
-            let txn = db.begin(Isolation::ReadCommitted, false, Arc::new(AtomicBool::new(false)));
+            let txn = db.begin(Isolation::ReadCommitted, false, Arc::default());
             txn.get(&staged)?.is_some()
         };
         if !done {
@@ -3513,7 +3513,7 @@ impl Cluster for Engine {
         match self.backends.lock().get(&pid) {
             Some(b) => {
                 if let Some(c) = &b.cancel {
-                    c.store(true, Ordering::Relaxed);
+                    c.ask();
                     crate::txn::locks::interrupt(c);
                 }
                 true
@@ -3797,6 +3797,10 @@ impl Cluster for Engine {
         let db = open.dbs.get(&oid).or(open.opening.get(&oid).and_then(Option::as_ref)).cloned();
         drop(open);
         db.map(|db| crate::exec::pgstat::db_entry(&db))
+    }
+
+    fn terminated(&self, pid: i32) -> bool {
+        self.backends.lock().get(&pid).is_some_and(|b| b.terminated.load(Ordering::SeqCst))
     }
 
     fn other_databases(&self, current: u32, look: &mut dyn FnMut(u32, &str, Option<&Arc<Database>>)) {

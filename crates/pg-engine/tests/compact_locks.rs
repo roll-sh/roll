@@ -234,7 +234,7 @@ fn cancel_first_waiter_then_release_compact_holder() {
         waits_on(&observer, 4, 3); // Heavyweight tuple lock of the first waiter.
         assert!(ok(&mut observer, "SELECT id FROM t WHERE id = 4500 FOR UPDATE SKIP LOCKED").is_empty());
         assert_eq!(q(&mut observer, "SELECT id FROM t WHERE id = 4500 FOR UPDATE NOWAIT"), Err("55P03".into()));
-        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        cancel.ask();
         pg_engine::txn::locks::interrupt(&cancel);
         assert_eq!(first.join().unwrap(), Err("57014".into()));
         waits_on(&observer, 4, 1); // The next waiter took the tuple lock and rechecked.

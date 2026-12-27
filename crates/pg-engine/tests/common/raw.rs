@@ -41,6 +41,17 @@ impl Raw {
         self.s.write_all(messages).unwrap();
     }
 
+    /// A read that gets nothing for so long fails the test, instead of waiting for ever.
+    pub fn patience(&self, limit: std::time::Duration) {
+        self.s.set_read_timeout(Some(limit)).unwrap();
+    }
+
+    /// Messages in one write, so that the server has them all when it reads the first.
+    pub fn send_together(&mut self, messages: &[(u8, &[u8])]) {
+        let all: Vec<u8> = messages.iter().flat_map(|(t, b)| [&[*t][..], &(b.len() as i32 + 4).to_be_bytes(), b].concat()).collect();
+        self.s.write_all(&all).unwrap();
+    }
+
     pub fn query(&mut self, sql: &str) -> Vec<String> {
         self.send(b'Q', format!("{sql}\0").as_bytes());
         self.read()
@@ -139,10 +150,11 @@ impl Raw {
 
     /// The next message, if one comes within `wait` (its type and body).
     pub fn next_within(&mut self, wait: std::time::Duration) -> Option<(u8, Vec<u8>)> {
+        let patience = self.s.read_timeout().unwrap();
         self.s.set_read_timeout(Some(wait)).unwrap();
         let mut t = [0u8; 1];
         let got = self.s.read(&mut t);
-        self.s.set_read_timeout(None).unwrap();
+        self.s.set_read_timeout(patience).unwrap();
         match got {
             Ok(1) => {}
             _ => return None,

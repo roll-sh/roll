@@ -83,7 +83,7 @@ impl Held {
 
     /// Take it in `db` at once, if nothing there is in the way.
     fn take_now(&self, db: &Arc<Database>) {
-        let none = AtomicBool::new(false);
+        let none = crate::cancel::Cancel::default();
         let nowait = Waits::new(WaitPolicy::NoWait, &none);
         match db.locks.acquire(&self.key, self.owner, self.proc.load(Ordering::Acquire), self.mode, &nowait, &String::new) {
             Ok(_) => self.dbs.lock().push(Arc::downgrade(db)),

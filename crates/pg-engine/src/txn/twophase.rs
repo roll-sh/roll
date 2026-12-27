@@ -18,7 +18,6 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 /// GIDSIZE: a gid is shorter than this, in bytes.
 pub const GIDSIZE: usize = 200;
@@ -863,7 +862,7 @@ impl crate::txn::TxnState {
         }
         self._pin = None;
         self.xmin = None;
-        self.cancel = Arc::new(AtomicBool::new(false));
+        self.cancel = Arc::default();
         self.lock_timeout = None;
         self.deadline = None;
         self.lo_descs.clear();
@@ -940,7 +939,7 @@ impl super::TxnState {
 pub(super) fn recover(db: &Arc<Database>, info: &Info, b: &[u8]) -> Result<Txn> {
     let mut d = Dec::new(b);
     let (iso, read_only, subs) = begun(&mut d)?;
-    let mut t = db.begin(iso, read_only, Arc::new(AtomicBool::new(false)));
+    let mut t = db.begin(iso, read_only, Arc::default());
     t._pin = None;
     t.xid = info.xid;
     t.prepared = true;
@@ -965,7 +964,7 @@ pub(super) fn recover(db: &Arc<Database>, info: &Info, b: &[u8]) -> Result<Txn> 
         t.record(k, v, false);
     }
     let id = t.id;
-    let none = AtomicBool::new(false);
+    let none = crate::cancel::Cancel::default();
     let nowait = Waits::new(WaitPolicy::NoWait, &none);
     for _ in 0..d.u64()? {
         let k = d.bytes()?.to_vec();

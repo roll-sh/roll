@@ -1446,6 +1446,18 @@ impl CopyReader<'_> {
                     e
                 }
             })?;
+            // (A cancel or a timeout may have come while the client sent nothing: 18.6 sees it once it has the
+            // next line.)
+            ctx.check_now().map_err(|e| {
+                let data = [&self.pending[..], chunk.as_deref().unwrap_or_default()].concat();
+                let mut lines = data.split(|b| *b == b'\n');
+                let raw = lines.next().filter(|_| chunk.is_some() && !self.c.format.binary);
+                e.in_frames(&[crate::error::Frame::Copy {
+                    table: self.c.table.name.as_str().into(),
+                    line: self.st.phys_lines + 1,
+                    raw: raw.map(|l| CopyRaw::from(&*String::from_utf8_lossy(l.strip_suffix(b"\r").unwrap_or(l)))),
+                }])
+            })?;
             let parsed = match chunk {
                 Some(chunk) => {
                     self.pending.extend_from_slice(&chunk);

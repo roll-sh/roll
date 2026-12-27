@@ -1318,6 +1318,7 @@ impl Node for LockRowsNode {
         use super::epq::Test;
         use super::scan::{Locked, Xltw, lock_row};
         'rows: loop {
+            ctx.check()?;
             let Some(row) = self.node.next(ctx)? else {
                 return Ok(None);
             };
@@ -1434,6 +1435,7 @@ impl Node for CatalogLockNode {
         use crate::sql::plan::Wait;
         use crate::txn::locks::WaitPolicy;
         loop {
+            ctx.check()?;
             let Some(row) = self.input.next(ctx)? else {
                 return Ok(None);
             };
@@ -4173,6 +4175,7 @@ impl Node for ProjectNode {
         }
         let mut k = 0;
         while k < n && self.next(ctx)?.is_some() {
+            ctx.check()?;
             k += 1;
         }
         Ok(k)
@@ -4272,6 +4275,7 @@ struct ProjectSetNode {
 impl Node for ProjectSetNode {
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
         loop {
+            ctx.check()?;
             if self.cur.is_none() {
                 let Some(row) = self.input.next(ctx)? else {
                     return Ok(None);
@@ -4609,10 +4613,10 @@ pub fn sort_rows_bounded(
             }
             Ok(Ordering::Equal)
         };
-        if let Some(order) = super::fastsort::order(rows.len(), keys, |i, k| &rows[i][cols[k]], |i| &rows[i], bound) {
-            return Ok(super::fastsort::permute(rows, &order));
+        if let Some(order) = super::fastsort::order(rows.len(), keys, |i, k| &rows[i][cols[k]], |i| &rows[i], bound, ctx)? {
+            return super::fastsort::permute(rows, &order, ctx);
         }
-        let mut cmp = super::pgsort::Cmp::new(&mut f);
+        let mut cmp = super::pgsort::Cmp::new(&mut f).stops(ctx);
         let sorted = super::pgsort::tuplesort(rows, bound, &mut cmp);
         if let Some(e) = cmp.err {
             return Err(e);
@@ -4623,9 +4627,9 @@ pub fn sort_rows_bounded(
     for r in rows {
         keyed.push((key_values(keys, &r, ctx)?, r));
     }
-    if let Some(order) = super::fastsort::order(keyed.len(), keys, |i, k| &keyed[i].0[k], |i| &keyed[i].1, bound) {
+    if let Some(order) = super::fastsort::order(keyed.len(), keys, |i, k| &keyed[i].0[k], |i| &keyed[i].1, bound, ctx)? {
         let rows: Vec<Row> = keyed.into_iter().map(|(_, r)| r).collect();
-        return Ok(super::fastsort::permute(rows, &order));
+        return super::fastsort::permute(rows, &order, ctx);
     }
     let mut f = |a: &(Vec<Value>, Row), b: &(Vec<Value>, Row)| -> Result<Ordering> {
         for (i, k) in keys.iter().enumerate() {
@@ -4637,7 +4641,7 @@ pub fn sort_rows_bounded(
         }
         Ok(Ordering::Equal)
     };
-    let mut cmp = super::pgsort::Cmp::new(&mut f);
+    let mut cmp = super::pgsort::Cmp::new(&mut f).stops(ctx);
     let sorted = super::pgsort::tuplesort(keyed, bound, &mut cmp);
     if let Some(e) = cmp.err {
         return Err(e);
@@ -4723,7 +4727,7 @@ fn sort_input_bounded(
         }
         Ok(Ordering::Equal)
     };
-    let mut cmp = super::pgsort::Cmp::new(&mut f);
+    let mut cmp = super::pgsort::Cmp::new(&mut f).stops(ctx);
     let mut sort = super::pgsort::Bounded::new(bound);
     // (The key vector of a row discarded at once serves the next.)
     let mut spare = Vec::with_capacity(keys.len());
@@ -4969,8 +4973,8 @@ impl IncrSortNode {
                 true
             }
         };
-        let mut cf = super::pgsort::Cmp::new(&mut full);
-        let mut cs = super::pgsort::Cmp::new(&mut suffix);
+        let mut cf = super::pgsort::Cmp::new(&mut full).stops(ctx);
+        let mut cs = super::pgsort::Cmp::new(&mut suffix).stops(ctx);
         let mut stats = super::pgsort::IncrStats::default();
         // (Under EXPLAIN ANALYZE: each sort's memory, from its tuples' lengths.)
         let tup = self.tup.as_ref().filter(|_| ctx.instrumented());
@@ -5498,6 +5502,7 @@ pub(super) fn sort_stored_column(
         return Ok(None);
     }
     while let Some(b) = input.next_stored_batch(ctx)? {
+        ctx.check()?;
         for data in b.rows() {
             sort.put_integer_column(data, col, ctx)?;
         }
@@ -5729,6 +5734,7 @@ impl SortNode {
         }
         STORED_SORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         while let Some(b) = input.next_stored_batch(ctx)? {
+            ctx.check()?;
             for data in b.rows() {
                 if !s.put_stored(data, ctx)? {
                     s.put_made(crate::storage::row::decode_row(data)?, ctx)?;
@@ -5762,6 +5768,7 @@ impl SortNode {
         STORED_SORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let byval = s.datum_byval();
         while let Some(b) = input.next_stored_batch(ctx)? {
+            ctx.check()?;
             for data in b.rows() {
                 if !s.put_stored_datum(data, byval, ctx)? {
                     s.put_made_datum(crate::storage::row::decode_row(data)?, ctx)?;
@@ -6494,6 +6501,7 @@ impl<K: DistinctKey> HashedDistinct<K> {
 impl<K: DistinctKey> HashedRows for HashedDistinct<K> {
     fn next_row(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
         loop {
+            ctx.check()?;
             if let Some(g) = self.emit.next() {
                 return Ok(Some(std::mem::take(&mut self.firsts[g])));
             }
@@ -6576,7 +6584,7 @@ fn sort_rows_by(rows: &mut [Row], cols: &[usize], plan: &Plan, ctx: &ExecCtx) ->
     // (Postgres's quicksort: rows with equal keys in the order its Sort leaves them.)
     let f: &mut dyn FnMut(&Row, &Row) -> Result<Ordering> =
         if keys.iter().all(|k| k.using.is_none() && !k.expr.is_bpchar()) { &mut by_value } else { &mut by_key };
-    let mut cmp = super::pgsort::Cmp::new(f);
+    let mut cmp = super::pgsort::Cmp::new(f).stops(ctx);
     super::pgsort::pg_qsort(rows, &mut cmp);
     match cmp.err {
         Some(e) => Err(e),
@@ -6870,6 +6878,7 @@ impl Node for UniqueNode {
         }
         let Some(sorted) = self.sorted.as_mut() else { return Ok(None) };
         while let Some(r) = sorted.next(ctx)? {
+            ctx.check()?;
             let k = super::agg::group_key(&r, &self.norms);
             if self.prev.as_ref() == Some(&k) {
                 continue;
@@ -7066,6 +7075,7 @@ impl SortedSetOpNode {
                 let mut sized = Some(allowed);
                 let mut rows = Vec::new();
                 while let Some(r) = node.next(ctx)? {
+                    ctx.check()?;
                     if let Some(allowed) = sized
                         && (rows.len() + 1).is_multiple_of(SAMPLE)
                     {
@@ -7850,6 +7860,7 @@ struct AppendNode {
 impl Node for AppendNode {
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
         loop {
+            ctx.check()?;
             if self.cur.is_none() {
                 let Some(p) = self.inputs.get(self.i) else {
                     if self.dml {
@@ -8344,6 +8355,7 @@ impl MaterialNode {
         }
         store.put(r, None, ctx)?;
         while let Some(r) = node.next(ctx)? {
+            ctx.check()?;
             store.put(r, None, ctx)?;
         }
         if let Some(rows) = store.take_rows() {
@@ -8512,6 +8524,7 @@ impl NestLoopNode {
     /// The inner node read again for the outer row whose parameters are `p`: rescanned,
     /// or opened (the first time, or when it can't rescan).
     fn open_inner(&mut self, p: &Rc<Row>, ctx: &ExecCtx) -> Result<()> {
+        ctx.check_start()?;
         if let Some(n) = self.inner.as_mut()
             && ctx.with_outer_again(p.clone(), self.passed.as_ref(), || n.rescan(ctx))?
         {
@@ -8642,6 +8655,7 @@ impl NestLoopNode {
                     }
                     let mut out = Vec::new();
                     while let Some(r) = n.next(ctx)? {
+                        ctx.check()?;
                         out.push(r);
                     }
                     Ok(Some(out))
@@ -8663,6 +8677,7 @@ impl NestLoopNode {
                 n.read_whole(ctx);
                 let mut out = Vec::new();
                 while let Some(r) = n.next(ctx)? {
+                    ctx.check()?;
                     out.push(r);
                 }
                 Ok((out, n))
@@ -8823,6 +8838,7 @@ impl NestLoopNode {
                 let mut est = 0i64;
                 let mut rows = Vec::new();
                 while let Some(r) = node.next(ctx)? {
+                    ctx.check()?;
                     if (rows.len() + 1).is_multiple_of(SAMPLE) {
                         let t = super::workmem::minimal_tuple_len_cols(&r, &types, need.as_deref(), ctx);
                         est += SAMPLE as i64 * (super::workmem::maxalign(t) + 16);
@@ -10025,8 +10041,13 @@ impl HashJoinNode {
 
     /// The build failed with `e`: as ExecHashJoin, which would have read the outer side
     /// first, nothing when that has no row (the inner side never ran), else the error (the
-    /// outer side's own first, if it fails).
+    /// outer side's own first, if it fails). A cancel, a timeout or a deadlock is the statement's, whoever
+    /// met it: dropped here, a sub-plan with an empty outer side went on from outer row to outer row.
     fn outer_empty_or(&mut self, e: crate::error::Error, ctx: &ExecCtx) -> Result<Option<super::pipe::Item>> {
+        ctx.check_now()?;
+        if e.code.starts_with("57") || e.code.starts_with("40") {
+            return Err(e);
+        }
         match self.left.next(ctx)? {
             None => Ok(None),
             Some(_) => Err(e),
@@ -11381,6 +11402,7 @@ impl RightSemiNode {
         ctx.statement(|| {
             let mut node = open_need(&self.left, self.lneed.clone(), ctx)?;
             while let Some(r) = node.next(ctx)? {
+                ctx.check()?;
                 let k = eval_all(&self.lkeys, &r, ctx)?;
                 if !self.anti && k.iter().any(Value::is_null) {
                     continue;
@@ -11850,6 +11872,7 @@ impl RecursiveNode {
 impl Node for RecursiveNode {
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
         loop {
+            ctx.check()?;
             if let Some(base) = self.base.as_mut() {
                 match base.next(ctx)? {
                     Some(r) => match self.keep(r, ctx) {
@@ -11873,15 +11896,7 @@ impl Node for RecursiveNode {
                 ctx.work.borrow_mut().remove(&self.id);
                 return Ok(None);
             }
-            ctx.txn.borrow().check_cancel()?;
-            if let Some(d) = ctx.deadline
-                && std::time::Instant::now() > d
-            {
-                return Err(Error::new(
-                    code::QUERY_CANCELED,
-                    "canceling statement due to statement timeout",
-                ));
-            }
+            ctx.check_now()?;
             // (The intermediate table becomes the working one; the old working table,
             // cleared, the next intermediate.)
             if let Some(a) = self.acct.as_deref_mut() {
