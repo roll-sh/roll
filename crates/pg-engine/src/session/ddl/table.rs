@@ -1497,26 +1497,7 @@ impl Ddl<'_, '_> {
     /// the schema has (the table's own constraints included).
     fn choose_constraint_index_name(&self, t: &Table, base: &crate::catalog::ObjectName) -> String {
         // (`choose_rel_name`: those other transactions gave meanwhile too.)
-        let used = |n: &str| {
-            self.cat.name_taken(t.schema, n)
-                || t.constraints.iter().any(|c| c.name == n)
-                // (The tables map's index of the schema's constraint names: `relindex`.)
-                || self.cat.tables.ix().con_names.contains_key(&(t.schema, n.to_string()))
-        };
-        debug_assert_eq!(
-            base.choose(used),
-            base.choose(|n: &str| {
-                self.cat.name_taken(t.schema, n)
-                    || t.constraints.iter().any(|c| c.name == n)
-                    || self
-                        .cat
-                        .tables
-                        .values()
-                        .any(|x| x.schema == t.schema && x.constraints.iter().any(|c| c.name == n))
-            }),
-            "constraint name index"
-        );
-        base.choose(|n| used(n) || self.name_elsewhere(t.schema, n))
+        base.choose(|n| self.cat.name_taken(t.schema, n) || self.constraint_named(t.schema, Some(t), n) || self.name_elsewhere(t.schema, n))
     }
 
     /// The sequence behind a serial or identity column.
@@ -2961,11 +2942,27 @@ impl Ddl<'_, '_> {
         Ok(())
     }
 
-    /// `{table}_{cols}_{suffix}`, unique among the table's constraints (and relation names,
-    /// for index-backed ones).
+    /// ChooseConstraintName: `{table}_{cols}_{suffix}`, unique among the schema's constraints.
     pub(super) fn constraint_name(&self, t: &Table, cols: &[&str], suffix: &str) -> String {
-        Catalog::object_name(&t.name, cols, suffix)
-            .choose(|n| t.constraints.iter().any(|c| c.name == n))
+        Catalog::object_name(&t.name, cols, suffix).choose(|n| self.constraint_named(t.schema, Some(t), n))
+    }
+
+    /// ConstraintNameExists: whether a table or a domain of schema `schema` has a constraint `name`; `t`: a table being made or
+    /// changed, as it is now.
+    pub(super) fn constraint_named(&self, schema: u32, t: Option<&Table>, name: &str) -> bool {
+        let has = |t: &Table| t.constraints.iter().filter(|c| c.name == name).count();
+        if t.is_some_and(|t| has(t) > 0) || self.cat.domains.values().any(|d| d.schema == schema && d.constraint_names().any(|n| n == name)) {
+            return true;
+        }
+        // (The tables map's index of the schema's constraint names: `relindex`.)
+        let all = self.cat.tables.ix().con_names.get(&(schema, name.to_string())).map_or(0, |n| *n as usize);
+        let before = t.and_then(|t| self.cat.tables.get(&t.oid)).filter(|t| t.schema == schema).map_or(0, |t| has(t));
+        debug_assert_eq!(
+            all,
+            self.cat.tables.values().filter(|x| x.schema == schema).map(|x| has(x)).sum::<usize>(),
+            "constraint name index"
+        );
+        all > before
     }
 
     pub(super) fn bind_check(&self, t: &Table, sql: &str) -> Result<Expr> {
@@ -6166,17 +6163,6 @@ impl Ddl<'_, '_> {
                 if !c.indexname.is_empty() {
                     return self.add_index_constraint(t, c);
                 }
-                // A check constraint may merge into an inherited one of the same name.
-                // ... and a not-null one into the column's own (AdjustNotNullInheritance).
-                let nn_col = (c.contype == pb::ConstrType::ConstrNotnull as i32)
-                    .then(|| names(&c.keys).first().and_then(|n| t.column_index(n)))
-                    .flatten();
-                let merges = |x: &Constraint| {
-                    (c.contype == pb::ConstrType::ConstrCheck as i32
-                        && !x.islocal
-                        && matches!(x.kind, ConstraintKind::Check { .. }))
-                        || matches!(x.kind, ConstraintKind::NotNull { column } if Some(column) == nn_col)
-                };
                 // An index-backed one's name is its index's: a relation of the name is the
                 // clash reported.
                 if !c.conname.is_empty()
@@ -6191,11 +6177,10 @@ impl Ddl<'_, '_> {
                         format!("relation \"{}\" already exists", c.conname),
                     ));
                 }
-                // (A CHECK's expression is read first: `apply_pending`. So is a NOT NULL's column.)
-                let read_first = c.contype == pb::ConstrType::ConstrCheck as i32 || c.contype == pb::ConstrType::ConstrNotnull as i32 && nn_col.is_none();
-                if !c.conname.is_empty()
-                    && !read_first
-                    && t.constraints.iter().any(|x| x.name == c.conname && !merges(x))
+                // (A CHECK's expression is read first, and it may merge into an inherited one; a NOT NULL's column is, and what it
+                // has: `apply_pending`.)
+                let read_first = [pb::ConstrType::ConstrCheck as i32, pb::ConstrType::ConstrNotnull as i32].contains(&c.contype);
+                if !c.conname.is_empty() && !read_first && t.constraints.iter().any(|x| x.name == c.conname)
                 {
                     return Err(Error::new(
                         code::DUPLICATE_OBJECT,
@@ -7613,7 +7598,7 @@ impl Ddl<'_, '_> {
         }
         // Re-validate constraints with the new type (made anew from their text: errors
         // carry no position).
-        self.check_rewritten_rows(&t)?;
+        self.check_rewritten_rows(&t, &[idx])?;
         Ok(t)
     }
 
@@ -7636,7 +7621,7 @@ impl Ddl<'_, '_> {
                 Ok(out)
             })?;
         }
-        self.check_rewritten_rows(t)
+        self.check_rewritten_rows(t, &columns)
     }
 
     /// Whether `old`'s stored rows and index entries are `new`'s as they are, byte for byte,
@@ -7675,26 +7660,27 @@ impl Ddl<'_, '_> {
         crate::sql::binder::table_rules(&Arc::new(t), self.ctx)
     }
 
-    /// Check the constraints bound over the new types after the rewrite.
-    fn check_rewritten_rows(&self, t: &Table) -> Result<()> {
-        let mut rules = self.row_checks(t).map_err(|e| e.without_position())?;
-        // rewrite_rows checked each valid NOT NULL already. Keep the scan when
-        // there is anything else to recheck, including an unvalidated NOT NULL.
-        if rules.rls_checks.is_empty() && rules.checks.is_empty() && rules.view_checks.is_empty()
-            && rules.domain_checks.iter().all(Option::is_none)
-            && !t.constraints.iter().any(|c| !c.validated && matches!(c.kind, ConstraintKind::NotNull { .. }))
-        {
+    /// `columns` of `t` have new types: their domains, and the valid CHECK constraints on them, made anew over those types,
+    /// are checked (ATPostAlterTypeCleanup). (The rewrite has checked the valid NOT NULLs. The others aren't looked at: a
+    /// NOT VALID one's rows may be bad, and a function may say something else by now.)
+    fn check_rewritten_rows(&self, t: &Table, columns: &[usize]) -> Result<()> {
+        let rules = self.row_checks(t).map_err(|e| e.without_position())?;
+        if t.is_foreign() {
             return Ok(());
         }
-        // Keep domain, RLS and NOT NULL errors as they are. Table CHECKs
-        // run last, with the same diagnostics as VALIDATE CONSTRAINT.
-        let checks = std::mem::take(&mut rules.checks);
+        let valid = |name: &str| t.constraints.iter().any(|c| c.validated && c.name == name && matches!(c.kind, ConstraintKind::Check { .. }));
+        let checks: Vec<_> = rules.checks.iter().filter(|(name, e)| valid(name) && e.columns().iter().any(|c| columns.contains(c))).collect();
+        let domains: Vec<_> = columns.iter().filter_map(|&i| rules.domain_checks[i].as_ref().map(|d| (i, d))).collect();
+        if checks.is_empty() && domains.is_empty() {
+            return Ok(());
+        }
         for (_, row) in self.table_rows(t)? {
-            crate::exec::dml::check_row(&rules, &row, self.ctx)?;
-            if t.foreign.is_none() {
-                for (name, expr) in &checks {
-                    self.check_existing_row(t, &row, name, expr)?;
-                }
+            for (i, d) in &domains {
+                d.check(&row[*i], self.ctx)?;
+            }
+            // (With the diagnostics of VALIDATE CONSTRAINT.)
+            for (name, expr) in &checks {
+                self.check_existing_row(t, &row, name, expr)?;
             }
         }
         Ok(())

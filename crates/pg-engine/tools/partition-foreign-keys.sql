@@ -1,7 +1,7 @@
 -- Foreign keys of partitioned tables that some partition doesn't have: run it in each database. It only reads catalogs.
 --
--- Before cand/a364-77fk a foreign key given with a new column (ALTER TABLE <partitioned table> ADD COLUMN c .. REFERENCES ..)
--- reached the table and not its partitions. The partitions hold the rows, so nothing checked them: INSERT and UPDATE took values the
+-- Before the version of the engine that brought this file, a foreign key given with a new column (ALTER TABLE <partitioned table>
+-- ADD COLUMN c .. REFERENCES ..) reached the table and not its partitions. The partitions hold the rows, so nothing checked them: INSERT and UPDATE took values the
 -- referenced table doesn't have. (Its DELETE and UPDATE were checked.) A key added by ADD FOREIGN KEY to a column that was
 -- there, or written in CREATE TABLE, reached them all. A new build enforces such a key only once it is made again. So:
 --   1. Run the query in the column "rows it would refuse". Correct or delete what it finds.

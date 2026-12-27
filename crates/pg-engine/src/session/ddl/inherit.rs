@@ -1170,6 +1170,9 @@ impl Ddl<'_, '_> {
                 self.cat.put_table(child.into_table());
                 continue;
             }
+            if child.constraints.iter().any(|c| c.name == name) {
+                return Err(Error::new(code::DUPLICATE_OBJECT, format!("constraint \"{name}\" for relation \"{cname}\" already exists")));
+            }
             if valid {
                 self.check_not_null(&child, i)?;
             }
