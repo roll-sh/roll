@@ -107,11 +107,27 @@ impl Mem {
         from < to && self.map.range::<MemKey, _>(range).any(|e| e.key().version > since)
     }
 
-    /// About how many rows a range has: counted up to a limit, then guessed.
-    pub fn estimate(&self, from: &Bytes, to: &Bytes) -> (u64, u64) {
-        let n = self.batch(from, to, false, 1024).len();
-        let len = self.map.len().max(1);
-        let rows = if n < 1024 { n } else { len };
-        (rows as u64, (self.bytes() / len * rows) as u64)
+    /// How many rows a range has now, and about their bytes. More than `most` entries aren't looked at: guessed then, between
+    /// what was seen and all there is in here, other tables too.
+    /// Rows of the tables below that were changed or deleted in here are counted there as well: only reading them would tell.
+    pub fn estimate(&self, from: &Bytes, to: &Bytes, most: usize) -> (u64, u64) {
+        if from >= to {
+            return (0, 0);
+        }
+        let range = (Bound::Included(MemKey { key: from.clone(), version: u64::MAX }), Bound::Excluded(MemKey { key: to.clone(), version: u64::MAX }));
+        let (mut seen, mut rows, mut last) = (0, 0, None::<crossbeam_skiplist::map::Entry<'_, MemKey, Value>>);
+        for e in self.map.range::<MemKey, _>(range) {
+            // A key's newest version comes first, and says whether there is a row.
+            if last.as_ref().is_none_or(|l| l.key().key != e.key().key) {
+                rows += usize::from(!matches!(e.value(), Value::Delete));
+                last = Some(e);
+            }
+            seen += 1;
+            if seen >= most {
+                rows += (self.map.len().saturating_sub(seen) * rows / seen) / 2;
+                break;
+            }
+        }
+        (rows as u64, (self.bytes() / self.map.len().max(1) * rows) as u64)
     }
 }

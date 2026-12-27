@@ -11,6 +11,9 @@ GORM                    works
 Rails (Active Record)   works
 Laravel                 works
 WordPress               works
+WooCommerce, Yoast SEO, Redirection, WP Statistics (engine of ce6b5a45fa)
+                        work: the same output as on MySQL, line by line
+Hibernate 7.4           works (engine of b10a254620), with statements as texts and prepared on the server
 phpMyAdmin              works; 17 of 26 pages say the same as on MySQL, all those of a database or table among them. The 8 about the
                         server list what each has, such as its own users, engines and variables. The export
                         page wasn't tested: the script's request fails on MySQL too

@@ -9,10 +9,10 @@ import { ADVICE, foundIn, judge, type Advice as One, type Found, type Item, type
 import { Asleep } from "./asleep";
 import { BranchMenu } from "./branch-menu";
 import { useDb } from "./data";
-import { calledOf } from "./dialect";
 import { useAsked, useCompute } from "./read";
 import { ReadAgain } from "./read-again";
 import { look } from "./run";
+import { calledOf } from "./tables";
 import "./advice.css";
 
 /** What would make it faster, smaller or safer. It only reads: what to do about it opens in SQL, and somebody runs it there. */

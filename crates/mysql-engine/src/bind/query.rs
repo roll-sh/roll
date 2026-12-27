@@ -266,7 +266,7 @@ impl Binder<'_> {
         self.lock_items(locking, &mut from.items)?;
 
         if let Some(f) = &s.filter {
-            let e = self.during("where clause", Phase::Input, |b| b.expr(f))?;
+            let e = self.during("where clause", Phase::Input, |b| b.truth(f))?;
             conjuncts(e, &mut from.filter);
         }
 
@@ -323,7 +323,7 @@ impl Binder<'_> {
 
         let mut having = Vec::new();
         if let Some(h) = &s.having {
-            conjuncts(self.during("having clause", phase, |b| b.expr(h))?, &mut having);
+            conjuncts(self.during("having clause", phase, |b| b.truth(h))?, &mut having);
         }
 
         // What ORDER BY sorts by is a column of the answer, or one more after them.
@@ -574,6 +574,7 @@ impl Binder<'_> {
                     Ok(typing::constant(Value::UInt(n), Type::int(Kind::BigInt, true)))
                 }
                 ast::ExprKind::Param(n) => {
+                    self.described.insert(*n, params::whole(true));
                     let v = match self.params.get(*n as usize) {
                         Some((v, _)) => v,
                         None if self.settings.executes == PREPARE => &Value::Null,
@@ -591,6 +592,9 @@ impl Binder<'_> {
     /// An expression where only an integer can be: see [`whole`].
     pub(super) fn integer(&mut self, e: &ast::Expr) -> Bound<Expr> {
         let mut out = self.expr(e)?;
+        if let ast::ExprKind::Param(n) = e.kind {
+            self.described.insert(n, params::whole(false));
+        }
         if let (ast::ExprKind::Param(_), ExprKind::Const(v)) = (&e.kind, &out.kind) && !v.is_null() {
             let v = whole(v, self.settings.executes)?;
             out = typing::constant(v.clone(), Type::int(Kind::BigInt, matches!(v, Value::UInt(_))));
@@ -694,7 +698,7 @@ impl Binder<'_> {
                     }
                     Some(JoinOn::On(e)) => {
                         let hidden = self.hide(0..start);
-                        let bound = self.during("on clause", Phase::Input, |b| b.expr(e));
+                        let bound = self.during("on clause", Phase::Input, |b| b.truth(e));
                         self.show(hidden);
                         conjuncts(bound?, &mut on);
                         vec![]
@@ -1023,7 +1027,7 @@ impl Column {
 }
 
 impl Output {
-    fn plain(name: String, e: &Expr) -> Output {
+    pub(crate) fn plain(name: String, e: &Expr) -> Output {
         Output { name, ty: e.ty.clone(), strength: e.strength, nullable: e.nullable, source: None }
     }
 }
@@ -1108,11 +1112,14 @@ pub(super) fn whole(v: &Value, by: &str) -> Result<Value, Error> {
             let b = b.trim_ascii_start();
             let b = b.strip_prefix(b"+").unwrap_or(b);
             let digits = b.iter().take_while(|c| c.is_ascii_digit()).count();
-            match std::str::from_utf8(&b[..digits]) {
-                Ok("") if !b.starts_with(b"-") => Ok(Value::UInt(0)),
-                Ok(n) => n.parse().map(Value::UInt).map_err(|_| wrong()),
-                Err(_) => Err(wrong()),
-            }
+            // One below 0 or past the end is as large as can be: all rows.
+            let below = b.starts_with(b"-") && b[1..].iter().take_while(|c| c.is_ascii_digit()).any(|c| *c != b'0');
+            Ok(Value::UInt(match std::str::from_utf8(&b[..digits]) {
+                _ if below => u64::MAX,
+                Ok("") => 0,
+                Ok(n) => n.parse().unwrap_or(u64::MAX),
+                Err(_) => 0,
+            }))
         }
         _ => Err(wrong()),
     }
@@ -1128,7 +1135,7 @@ fn limit_of(v: &Value, by: &str) -> Result<u64, Error> {
     match whole(v, by)? {
         Value::Null => Ok(0),
         Value::UInt(n) => Ok(n),
-        Value::Int(n) => u64::try_from(n).map_err(|_| Error::new(1690, format!("unsigned integer value is out of range in '{by}'"))),
+        Value::Int(n) => u64::try_from(n).map_err(|_| Error::new(1690, format!("{} integer value is out of range in '{by}'", if by == "EXECUTE" { "unsigned" } else { "signed" }))),
         _ => unreachable!("an integer"),
     }
 }

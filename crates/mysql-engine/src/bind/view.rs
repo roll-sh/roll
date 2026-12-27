@@ -184,6 +184,7 @@ impl Binder<'_> {
     /// Why a view couldn't be bound: what it names isn't loaded yet, or isn't there any more.
     fn absent(&mut self, e: Fail, name: &Name) -> Bound<(Tree, Vec<(usize, usize)>)> {
         match e {
+            Fail::Open(ty) => Err(Fail::Open(ty)),
             Fail::Missing(more) => {
                 more.into_iter().for_each(|m| if !self.missing.contains(&m) { self.missing.push(m) });
                 Ok((Tree::Item(usize::MAX), vec![]))

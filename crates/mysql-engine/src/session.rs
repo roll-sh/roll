@@ -3,7 +3,7 @@
 use crate::access::account::{Account, Known, ROLL, Who, full, read_only};
 use crate::access::rights::Rights;
 use crate::walk::{owning, tall};
-use crate::api::{Access, Asleep, Awake, Column, Done, Killer, Login, Param, Prepared, Sink, Status, StoredVariable};
+use crate::api::{Access, Asleep, Awake, Column, ColumnFlags, Done, Killer, Login, Param, Prepared, Sink, Status, StoredVariable};
 use crate::engine::Engine;
 use crate::exec;
 use crate::error::{from_parser, from_parser_in, from_store};
@@ -21,7 +21,7 @@ use bytes::Bytes;
 use mysql_parser::ast;
 use kv_store::{InUse, Isolation, Savepoint, Tally, Tx, TxOptions, Used};
 use mysql_types::error::{Level, Warning};
-use mysql_types::{Charset, Collation, Decimal, Env, Error, Kind, Result, Type, Value, Warnings};
+use mysql_types::{Charset, Collation, Decimal, Env, Error, Kind, Result, Type, Value, Warnings, cast};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -45,6 +45,8 @@ pub struct Session {
     pub(crate) user_vars: UserVars,
     /// What runs the prepared statement: `EXECUTE`, or the protocol's `mysqld_stmt_execute`.
     pub(crate) executes: &'static str,
+    /// What the parameters of the statement just described are, as far as somebody says so.
+    pub(crate) described: BTreeMap<u32, Type>,
     /// What is old in the running text was warned of when it was prepared.
     pub(crate) said: bool,
     /// Of the file that is being loaded.
@@ -157,7 +159,7 @@ impl Session {
         let user_locks = UserLocks::new(engine.user_locks.clone(), login.connection_id, engine.room.clone());
         let kept = || Kept::new(engine.room.clone());
         Session {
-            texts: kept(), rest: kept(), grown: Grown::new(engine.room.clone(), killer.clone(), engine.held.clone()), user_vars: UserVars::new(engine.room.clone()), executes: "EXECUTE", said: false, rows_before: 0, among: None, engine, rights, accounts: Arc::default(), me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(), lost: false,
+            texts: kept(), rest: kept(), grown: Grown::new(engine.room.clone(), killer.clone(), engine.held.clone()), user_vars: UserVars::new(engine.room.clone()), executes: "EXECUTE", described: BTreeMap::new(), said: false, rows_before: 0, among: None, engine, rights, accounts: Arc::default(), me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(), lost: false,
             prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, explaining: false, warnings: Warnings::default(), counts_before: (0, 0), counts_now: (0, 0), named: Default::default(), text: Default::default(), tally: Arc::default(), storing: false, new_password: None,
         }
     }
@@ -181,7 +183,7 @@ impl Session {
             tally: self.tally.clone(),
             counts: self.counts.clone(),
             vars: self.vars.clone(),
-            user_vars: UserVars::default(), executes: "EXECUTE", said: false,
+            user_vars: UserVars::default(), executes: "EXECUTE", described: BTreeMap::new(), said: false,
             rows_before: 0,
             among: None,
             // Begun: none of its statements ends the transaction.
@@ -346,12 +348,24 @@ impl Session {
         };
         let (id, params, columns) = made.inspect_err(|e| self.note(e))?;
         self.counts_now = self.counts();
-        let param = || {
-            // The server says VAR_STRING of a parameter it can't type better; clients send what they have.
-            let ty = Type::varchar(0, self.vars.collation("collation_connection"));
-            Column { schema: String::new(), table: String::new(), org_table: String::new(), name: "?".into(), org_name: String::new(), ty, length: 0, collation: 63, decimals: 31, flags: Default::default() }
+        // A driver may send what it is told here: mysql2 for Node sends whole numbers as integers where one is asked for,
+        // and as doubles where it is told of texts.
+        let text = Type::varchar(16_383, self.vars.collation("collation_connection"));
+        let described = std::mem::take(&mut self.described);
+        let param = |n: u32| {
+            let ty = described.get(&n).filter(|t| !t.is_string()).unwrap_or(&text).clone();
+            let (length, decimals, flags) = match ty.kind {
+                Kind::BigInt => (21, 0, ColumnFlags::BINARY | if ty.unsigned { ColumnFlags::UNSIGNED } else { 0 }),
+                Kind::Decimal => (67, 30, ColumnFlags::BINARY),
+                Kind::Double => (23, 31, ColumnFlags::BINARY),
+                Kind::Json => (u32::MAX - 3, 31, ColumnFlags::BINARY),
+                Kind::Year | Kind::Bit => (if ty.kind == Kind::Bit { 64 } else { 4 }, 0, ColumnFlags::BINARY | ColumnFlags::UNSIGNED),
+                _ if ty.is_temporal() => (cast::text_width(&ty) * 4, ty.scale, ColumnFlags::BINARY),
+                _ => (65_532, 31, ColumnFlags::BINARY),
+            };
+            Column { schema: String::new(), table: String::new(), org_table: String::new(), name: "?".into(), org_name: String::new(), ty, length, collation: 63, decimals, flags: ColumnFlags(flags) }
         };
-        Ok(Prepared { id, params: (0..params).map(|_| param()).collect(), columns, warnings: self.counts_now.0.min(u16::MAX as u64) as u16 })
+        Ok(Prepared { id, params: (0..params).map(param).collect(), columns, warnings: self.counts_now.0.min(u16::MAX as u64) as u16 })
     }
 
     pub(crate) fn keep(&mut self, name: Option<String>, text: Vec<u8>, params: u32) -> Result<u32> {
@@ -899,6 +913,17 @@ impl Session {
 
     pub(crate) fn done(&self, more: bool) -> Done {
         Done { warnings: self.warnings.count.min(u16::MAX as u64) as u16, status: Status { more_results: more, ..self.status() }, ..Done::default() }
+    }
+}
+
+impl Session {
+    /// The level of the transaction, or of the one that the next statement begins.
+    pub(crate) fn level_now(&self) -> Result<Isolation> {
+        let t = &self.transaction;
+        Ok(match t.tx.as_ref().map(|tx| tx.isolation()).or(t.next.0) {
+            Some(level) => level,
+            None => level(&self.vars.text("transaction_isolation")?.unwrap_or_default()),
+        })
     }
 }
 

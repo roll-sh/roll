@@ -2,7 +2,7 @@ import { formatCount } from "@/lib/format-count";
 import { formatBytes } from "@/lib/roll-api";
 import type { GridRow } from "../grid";
 import { dateAt } from "../trace";
-import { calledOf, word } from "./dialect";
+import { calledOf, word } from "./tables";
 
 /**
  * What would make a database faster, smaller or safer, from Postgres' catalogs and what it counted. No React.

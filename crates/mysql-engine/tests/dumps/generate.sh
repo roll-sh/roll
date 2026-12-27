@@ -3,9 +3,9 @@
 # away after. Needs Docker, and a few minutes for the images. The dumps hold our data alone.
 set -euo pipefail
 cd "$(dirname "$0")"
-N=roll-dumps-$$; docker network create $N > /dev/null; trap 'docker rm -f $N-db $N-pma > /dev/null 2>&1 || true; docker network rm $N > /dev/null || true' EXIT
+N=roll-dumps-$$; docker network create $N > /dev/null; trap 'docker rm -fv $N-db $N-pma > /dev/null 2>&1 || true; docker network rm $N > /dev/null || true' EXIT
 start() { # image, then the server's arguments
-  docker rm -f $N-db > /dev/null 2>&1 || true
+  docker rm -fv $N-db > /dev/null 2>&1 || true
   docker run -d --name $N-db --network $N --memory 1g --cpus 1 --tmpfs /var/lib/mysql -v "$PWD/source.sql:/source.sql:ro" -e MYSQL_ROOT_PASSWORD=x -e MYSQL_ROOT_HOST=% "$@" > /dev/null
   CLIENT=mysql; DUMP=mysqldump
   case $1 in mariadb*) CLIENT=mariadb; DUMP=mariadb-dump ;; esac
