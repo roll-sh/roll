@@ -954,6 +954,82 @@ count:int8
 3000
 -- SELECT 1
 
+> CREATE FUNCTION three(int) RETURNS int LANGUAGE plpgsql AS $$BEGIN IF $1 = 3 THEN RAISE EXCEPTION 'three'; END IF; RETURN $1; END$$
+-- CREATE FUNCTION
+
+> CREATE TABLE five AS SELECT g i FROM generate_series(1,5) g
+-- SELECT 5
+
+> ANALYZE five
+-- ANALYZE
+
+> CREATE FUNCTION threes() RETURNS SETOF int LANGUAGE sql AS $$SELECT three(i) FROM five$$
+-- CREATE FUNCTION
+
+> TRUNCATE t
+-- TRUNCATE TABLE
+
+> WITH q AS (SELECT DISTINCT 6 / (i - 3) x FROM five) SELECT count(*) FROM q a JOIN q b USING (x)
+ERROR 22012: division by zero
+
+> WITH q AS (SELECT 6 / (i - 3) x, count(*) c FROM five GROUP BY 1) SELECT a.x, b.c FROM q a JOIN q b ON a.x = b.x
+ERROR 22012: division by zero
+
+> WITH q AS MATERIALIZED (SELECT * FROM threes() x) SELECT count(*) FROM q a JOIN q b USING (x)
+ERROR P0001: three
+CONTEXT: PL/pgSQL function three(integer) line 1 at RAISE
+CONTEXT: SQL function "threes" statement 1
+
+> WITH q AS MATERIALIZED (SELECT DISTINCT three(i) x FROM five) INSERT INTO t SELECT a.x FROM q a JOIN q b USING (x)
+ERROR P0001: three
+CONTEXT: PL/pgSQL function three(integer) line 1 at RAISE
+
+> SELECT count(*) FROM t
+count:int8
+0
+-- SELECT 1
+
+> WITH q AS MATERIALIZED (SELECT DISTINCT three(i) x FROM five) SELECT * FROM q a LEFT JOIN q b USING (x)
+ERROR P0001: three
+CONTEXT: PL/pgSQL function three(integer) line 1 at RAISE
+
+> WITH q AS MATERIALIZED (SELECT three(i) x FROM five) SELECT (SELECT count(*) FROM q), (SELECT max(x) FROM q)
+ERROR P0001: three
+CONTEXT: PL/pgSQL function three(integer) line 1 at RAISE
+
+> WITH q AS MATERIALIZED (SELECT DISTINCT three(i) x FROM five) SELECT count(*) FROM (SELECT 1 x WHERE false) a JOIN q b USING (x)
+count:int8
+0
+-- SELECT 1
+
+> WITH q AS (INSERT INTO t SELECT three(i) FROM five RETURNING i) SELECT count(*) FROM q a JOIN q b USING (i)
+ERROR P0001: three
+CONTEXT: PL/pgSQL function three(integer) line 1 at RAISE
+
+> SELECT count(*) FROM t
+count:int8
+0
+-- SELECT 1
+
+> WITH RECURSIVE q AS (SELECT 1 x UNION ALL SELECT three(x + 1) FROM q WHERE x < 5) SELECT count(*) FROM q a JOIN q b USING (x)
+ERROR P0001: three
+CONTEXT: PL/pgSQL function three(integer) line 1 at RAISE
+
+> SELECT count(*) FROM threes() a JOIN threes() b ON a = b
+ERROR P0001: three
+CONTEXT: PL/pgSQL function three(integer) line 1 at RAISE
+CONTEXT: SQL function "threes" statement 1
+
+> SELECT count(*) FROM five a JOIN threes() b ON a.i = b
+ERROR P0001: three
+CONTEXT: PL/pgSQL function three(integer) line 1 at RAISE
+CONTEXT: SQL function "threes" statement 1
+
+> SELECT count(*) FROM threes() a JOIN five b ON a = b.i
+ERROR P0001: three
+CONTEXT: PL/pgSQL function three(integer) line 1 at RAISE
+CONTEXT: SQL function "threes" statement 1
+
 > SET client_min_messages = error
 -- SET
 

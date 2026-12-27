@@ -688,6 +688,7 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                 definer: *definer,
                 whole,
                 rest: None,
+                failed: None,
             })
         }
         // create_gating_plan: the quals that read no column of the row (pseudoconstant) run
@@ -12019,6 +12020,8 @@ struct ContextNode {
     whole: Option<Vec<crate::types::DataType>>,
     /// Its rows not given yet, once it ran.
     rest: Option<Rest>,
+    /// What it failed with as it ran to its end: what it gives whenever it is asked again.
+    failed: Option<crate::error::Error>,
 }
 
 enum Rest {
@@ -12060,18 +12063,13 @@ fn sql_fn_frame(scan: bool) -> usize {
 
 impl Node for ContextNode {
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+        if let Some(e) = &self.failed {
+            return Err(e.clone());
+        }
         if let Some(types) = self.whole.take() {
-            let mut store = super::tuplestore::Tuplestore::new(types, false, ctx);
-            while let Some(r) = self.step(ctx)? {
-                store.put(r, None, ctx)?;
-            }
-            self.rest = Some(match store.take_rows() {
-                Some(rows) => Rest::Mem(rows.into_iter()),
-                None => {
-                    let slot = store.reader();
-                    Rest::Disk(Box::new(store), slot)
-                }
-            });
+            let ran = self.to_end(types, ctx);
+            self.failed = ran.as_ref().err().cloned();
+            self.rest = Some(ran?);
         }
         match &mut self.rest {
             None => self.step(ctx),
@@ -12082,6 +12080,21 @@ impl Node for ContextNode {
 }
 
 impl ContextNode {
+    /// All the rows of the function's statement, of `types`.
+    fn to_end(&mut self, types: Vec<crate::types::DataType>, ctx: &ExecCtx) -> Result<Rest> {
+        let mut store = super::tuplestore::Tuplestore::new(types, false, ctx);
+        while let Some(r) = self.step(ctx)? {
+            store.put(r, None, ctx)?;
+        }
+        Ok(match store.take_rows() {
+            Some(rows) => Rest::Mem(rows.into_iter()),
+            None => {
+                let slot = store.reader();
+                Rest::Disk(Box::new(store), slot)
+            }
+        })
+    }
+
     /// The next row of the function's statement, run as the function.
     fn step(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
         let _as_owner = crate::plpgsql::DefinerGuard::of(ctx, self.definer);
