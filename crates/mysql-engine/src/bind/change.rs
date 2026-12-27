@@ -358,6 +358,12 @@ impl Binder<'_> {
                 *lock = Some(Lock { exclusive: true, wait: Wait::Yes });
                 tables.push(Changing { table: table.clone(), first_slot: place, key_slot: key, check });
             }
+            // The others of the join stay as they are read, at every level.
+            for i in &mut f.items {
+                if let Item::Table { lock, .. } = i {
+                    lock.get_or_insert(Lock { exclusive: false, wait: Wait::Yes });
+                }
+            }
             for (name, alias) in &written {
                 self.may_use(name, alias, true)?;
             }

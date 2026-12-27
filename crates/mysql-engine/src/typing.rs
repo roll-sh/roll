@@ -110,6 +110,7 @@ impl Typing<'_> {
         if let ("nullif" | "strcmp", [a, b]) = (name, &mut args[..]) {
             self.years(a, b);
             if name == "nullif" {
+                self.as_stored(b, a);
                 self.literal(b, a, None, Beside::One)?;
                 self.literal(a, b, None, Beside::One)?;
             }
@@ -196,7 +197,7 @@ impl Typing<'_> {
     /// one, and a statement that changes something takes no text for a number that isn't one. `column` is the name
     /// of what it stands beside, if that is a column. A parameter's value isn't written: nobody asks this of it.
     pub fn literal(self, e: &mut Expr, beside: &Expr, column: Option<&str>, at: Beside) -> Result<()> {
-        if at == Beside::One {
+        if at == Beside::One && column.is_some() {
             self.as_stored(e, beside);
         }
         let (ExprKind::Const(v @ Value::Bytes(_)), true) = (&e.kind, e.ty.is_string()) else { return Ok(()) };

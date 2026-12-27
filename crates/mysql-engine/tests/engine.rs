@@ -1055,12 +1055,47 @@ async fn an_index_of_an_expression_changes_no_answer() {
             ("SELECT q.id, IFNULL(p.nick, 'nobody') FROM q LEFT JOIN p ON p.id = q.id ORDER BY IFNULL(p.nick, 'nobody'), q.id", "1|ann\n2|nobody\n3|nobody"),
             ("SELECT id FROM p WHERE IFNULL(nick, 'nobody') = 'nobody'", "2"),
             ("SELECT IFNULL(nick, 'nobody') FROM p ORDER BY IFNULL(nick, 'nobody')", "ann\nnobody\nx"),
-            ("SELECT SUM(d / n * n) = 130 FROM p", "1"),
+            ("SELECT SUM(d / n * n) FROM p", "130.000000"),
             ("SELECT id, DATE(t), HOUR(t) FROM p ORDER BY id", "1|2024-03-02|8\n2|2024-03-02|19\n4|2024-03-03|10"),
             ("SELECT id FROM p WHERE DATE(t) = '2024-03-02' ORDER BY id", "1\n2"),
             ("SELECT id FROM p WHERE HOUR(t) = 8", "1"),
         ] {
             assert_eq!(c.run(q).await, is, "{q} after {keys:?}");
+        }
+    }
+}
+
+/// What 8.4.13 answers. A program's SELECT never locks; what else it computes reads as the statement around it does.
+#[tokio::test]
+async fn reads_of_programs_lock_as_the_statement_around_them() {
+    let s = Server::start().await;
+    let (mut c, mut other) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    c.run("CREATE TABLE a (id INT PRIMARY KEY, v INT); INSERT INTO a VALUES (1, 1), (2, 2); CREATE TABLE g (id INT, w INT); CREATE TABLE h (id INT PRIMARY KEY, w INT); INSERT INTO h VALUES (1, 1); CREATE TABLE tt (id INT, w INT)").await;
+    for made in [
+        "CREATE FUNCTION f() RETURNS INT READS SQL DATA RETURN (SELECT COUNT(*) FROM a)",
+        "CREATE FUNCTION fi() RETURNS INT READS SQL DATA BEGIN DECLARE n INT; SELECT COUNT(*) INTO n FROM a; RETURN n; END",
+        "CREATE FUNCTION fif() RETURNS INT READS SQL DATA BEGIN IF (SELECT COUNT(*) FROM a) > 1 THEN RETURN 1; END IF; RETURN 0; END",
+        "CREATE PROCEDURE pi() BEGIN DECLARE n INT; SELECT COUNT(*) INTO n FROM a; END",
+        "CREATE PROCEDURE ps() BEGIN DECLARE n INT; SET n = (SELECT COUNT(*) FROM a); END",
+        "CREATE PROCEDURE pd() BEGIN DECLARE n INT DEFAULT (SELECT COUNT(*) FROM a); END",
+        "CREATE PROCEDURE pself() BEGIN SELECT f(); END",
+        "CREATE TRIGGER t1 BEFORE INSERT ON tt FOR EACH ROW SET NEW.w = (SELECT COUNT(*) FROM a)",
+    ] {
+        assert_eq!(c.0.one(made).await, "ok 0", "{made}");
+    }
+    // At REPEATABLE READ, and below it.
+    for (sql, whole, below) in [
+        ("SET @n = f()", true, true), ("SET @n = fi()", false, false), ("DO fif()", true, true), ("SELECT f()", false, false), ("SELECT fif()", false, false),
+        ("INSERT INTO g VALUES (f(), 1)", true, true), ("INSERT INTO g VALUES (fi(), 1)", false, false), ("INSERT INTO g VALUES ((SELECT COUNT(*) FROM a), 1)", true, true),
+        ("INSERT INTO g SELECT f(), 1", true, false), ("INSERT INTO g SELECT id, v FROM a", true, false), ("INSERT INTO tt VALUES (1, 1)", true, true),
+        ("UPDATE h SET w = f()", true, false), ("UPDATE h SET w = (SELECT COUNT(*) FROM a)", true, false), ("UPDATE h, a SET h.w = a.v WHERE h.id = a.id", true, true),
+        ("DELETE FROM h WHERE w = f()", true, true), ("CALL pi()", false, false), ("CALL ps()", true, true), ("CALL pd()", true, true), ("CALL pself()", false, false),
+    ] {
+        for level in ["REPEATABLE READ", "READ COMMITTED", "READ UNCOMMITTED"] {
+            c.run(&format!("SET SESSION TRANSACTION ISOLATION LEVEL {level}; BEGIN; {sql}")).await;
+            let free = other.run("SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT").await == "1";
+            assert_eq!(!free, if level.starts_with("REP") { whole } else { below }, "{sql} at {level}");
+            c.run("ROLLBACK").await;
         }
     }
 }

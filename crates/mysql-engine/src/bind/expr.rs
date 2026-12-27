@@ -30,14 +30,9 @@ impl Binder<'_> {
     /// A value: one column. A row is only good for comparisons.
     pub(super) fn expr(&mut self, e: &ast::Expr) -> Bound<Expr> {
         if let Some(d) = &self.definition {
-            d.takes(&e.kind)?;
+            d.takes(e)?;
         }
-        let made = walk::deeper(|| self.expr_here(e))?;
-        // (What is in a subquery says so before it does.)
-        if let (Some(d), true) = (&self.definition, rules::is_query(&e.kind)) {
-            return Err(d.nothing_else().into());
-        }
-        Ok(made)
+        walk::deeper(|| self.expr_here(e))
     }
 
     fn expr_here(&mut self, e: &ast::Expr) -> Bound<Expr> {
@@ -262,7 +257,7 @@ impl Binder<'_> {
                 }
                 let mut e = self.function(name, args)?;
                 // `a || b` stands where `a` does. It can only be NULL when they can, which CONCAT() doesn't say.
-                if name.name.name == "concat" && args.len() == 2 && args[0].span == name.name.span {
+                if name.name.name == "concat" && args.len() == 2 && name.name.span.end > 0 && args[0].span == name.name.span {
                     match &e.kind {
                         ExprKind::Const(v) => e.nullable = v.is_null(),
                         ExprKind::Call { args, .. } => e.nullable = args.iter().any(|a| a.nullable),

@@ -452,7 +452,7 @@ impl Session {
             having: None, windows: vec![], span: Default::default(),
         };
         let q = ast::Query { with: None, body: ast::QueryBody::Select(Box::new(select)), order_by: vec![], limit: None, locking: vec![], into: None, span: Default::default() };
-        let (mut rows, columns) = self.small_query_as(&q, params, Relations::new(), usize::MAX, self.programs.locals().is_none()).await?;
+        let (mut rows, columns) = self.small_query_as(&q, params, Relations::new(), usize::MAX, self.programs.nested.as_ref().is_none_or(|n| n.locks)).await?;
         let row = rows.pop().expect("a query of no table has a row");
         Ok(row.into_iter().zip(columns.into_iter().map(|c| c.ty)).collect())
     }
@@ -487,8 +487,9 @@ impl Session {
         self.small_query_as(q, params, relations, enough, false).await
     }
 
-    /// `sets`: for a client's SET or DO, whose reads aren't a SELECT's: they lock the rows, shared, and
-    /// take no snapshot.
+    /// `sets`: for SET, DO, and what a procedure computes, whose reads aren't a SELECT's: they lock the rows,
+    /// shared and at every level, and take no snapshot. In a function or a trigger it is as the statement around
+    /// it reads.
     async fn small_query_as(&mut self, q: &ast::Query, params: &Params, relations: Relations, enough: usize, sets: bool) -> Result<(Vec<Row>, Vec<Output>)> {
         let mut env = self.env();
         let out = self.small_query_with(q, params, relations, enough, sets, &mut env).await;
@@ -509,7 +510,8 @@ impl Session {
         let start = begun(tx, nested);
         let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, &self.engine);
         cx.locks = Some(&mut self.user_locks);
-        cx.lock_reads = self.transaction.begun && tx.isolation() == Isolation::Serializable || sets && tx.isolation() != Isolation::ReadUncommitted;
+        cx.lock_reads = self.transaction.begun && tx.isolation() == Isolation::Serializable || sets;
+        Session::reads_as(&mut inner, cx.lock_reads);
         cx.max_recursion = self.vars.number("cte_max_recursion_depth");
         cx.inner = inner.as_deref_mut();
         // Rows it locked stay so: the transaction isn't to be forgotten.
@@ -614,6 +616,7 @@ impl Session {
         cx.locks = Some(&mut self.user_locks);
         cx.naps = matches!(&q.body, ast::QueryBody::Select(s) if s.from.is_empty());
         cx.lock_reads = self.transaction.begun && tx.isolation() == Isolation::Serializable;
+        Session::reads_as(&mut inner, cx.lock_reads);
         cx.max_recursion = self.vars.number("cte_max_recursion_depth");
         cx.inner = inner.as_deref_mut();
         let start = begun(tx, nested);
@@ -728,13 +731,14 @@ impl Session {
         let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, &self.engine);
         cx.locks = Some(&mut self.user_locks);
         cx.max_recursion = max_recursion;
-        // What it reads to change others stays as it is until it is stored: no snapshot, but locks. At
-        // READ COMMITTED only DELETE does so.
-        cx.lock_reads = match tx.isolation() {
-            Isolation::RepeatableRead | Isolation::Serializable => true,
-            Isolation::ReadCommitted => matches!(s.kind, S::Delete(_)),
-            Isolation::ReadUncommitted => false,
+        // What it reads to change others stays as it is until it is stored: no snapshot, but locks. Below
+        // REPEATABLE READ an UPDATE's subqueries and INSERT … SELECT don't.
+        cx.lock_reads = matches!(tx.isolation(), Isolation::RepeatableRead | Isolation::Serializable) || match &s.kind {
+            S::Delete(_) => true,
+            S::Insert(i) => !matches!(i.source, ast::InsertSource::Query(_)),
+            _ => false,
         };
+        Session::reads_as(&mut inner, cx.lock_reads);
         cx.inner = inner.as_deref_mut();
         let out = match (&meant, &s.kind) {
             (Meant::Insert(b), S::Insert(i)) => {

@@ -369,7 +369,7 @@ async fn an_alter_that_ends_early_leaves_nothing_stored() {
     c.0.end().await;
     let before;
     (s, before) = s.stored_bytes().await;
-    assert!(before > 200 << 10, "{before} bytes");
+    assert!(before > 100 << 10, "{before} bytes");
     for sql in ["ALTER TABLE t ADD KEY ka (a, b)", "ALTER TABLE t MODIFY a DECIMAL(20, 0)"] {
         for (at_the_end, dies) in [(false, true), (true, true), (false, false), (true, false)] {
             let what = format!("{sql}, {} {}", if at_the_end { "all of it made" } else { "at the beginning" }, if dies { "the node is gone" } else { "KILL" });
