@@ -281,7 +281,6 @@ denied nob: explain select 1
   | 1 | SIMPLE | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | No tables used
 denied nob: explain for connection 1
   ! 1235 42000 This version of MySQL doesn't yet support 'EXPLAIN FOR CONNECTION'
-denied nob: help 'select'
 denied nob: shutdown
   ! 1235 42000 This version of MySQL doesn't yet support 'SHUTDOWN'
 denied nob: restart

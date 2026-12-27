@@ -61,3 +61,11 @@ Known, and left as they are (whoever finds them again needn't report them):
     it with a GROUP BY.
   - GREATEST(s, ?) of two texts that are equal but for case or accents: the last there, the first here.
   - LIMIT ? with the text '-1' (or one too large): all rows there, 1210 here.
+  - NOT (NOT (x <> ANY (...))), and every other comparison with ANY or ALL under two NOTs: MySQL answers another question (7 = ALL of 0, 1, 5 is
+    true there). Held against the logic of three values, 222 of its 3,840 answers are wrong and none of ours.
+  - d BETWEEN ? AND '2023-12-31 23:59:59.6' of a DATE, prepared: MySQL rounds the end to the next day and finds that too; here it doesn't.
+  - d = ? of a DATE or DATETIME, prepared, with '2024-02-30': MySQL finds the rows with NULL, here none is found.
+  - d NOT IN (?, ?) of a DATE, prepared, with what is no date ('', '0', '2024') finds nothing on both. MySQL finds rows if the other value has a
+    time of day ('2023-12-31 23:59:59.6'); here it stays nothing. Written into the text both find them.
+  - SELECT COALESCE(e, NULL) r ... UNION SELECT NULL ORDER BY r of an ENUM or SET (IF and CASE beside NULL too): MySQL sorts by the member's
+    position there, though it sorts the same expression as a text without the UNION. Here it's a text in both.

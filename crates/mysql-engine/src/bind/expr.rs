@@ -153,7 +153,7 @@ impl Binder<'_> {
                 negate(sure(ExprKind::IsNull(Box::new(a))), *not)
             }
             A::IsTruth { expr, value, not } => {
-                let a = Box::new(self.expr(expr)?);
+                let a = Box::new(self.truth(expr)?);
                 negate(sure(match value {
                     Some(true) => ExprKind::IsTrue(a),
                     Some(false) => ExprKind::IsFalse(a),
@@ -175,7 +175,7 @@ impl Binder<'_> {
                 } else {
                     let text = Type::varchar(0, self.types.env.collation);
                     let all: Vec<&ast::Expr> = std::iter::once(&**expr).chain(list).collect();
-                    self.sits = Sits::Several;
+                    self.sits = if list.len() == 1 { Sits::One } else { Sits::Several };
                     let mut bound = self.operands(&all, text, By::First)?;
                     let mut a = bound.remove(0);
                     // Among numbers a text that is none is an error only when a row gets to it.
@@ -425,13 +425,13 @@ impl Binder<'_> {
         Ok(typing::of(ExprKind::Const(value), ty, true))
     }
 
-    /// NOT, and what the server makes of it: the comparison turned round has the same NULLs.
     /// CASE's parts. What it answers is bound first where there are parameters: it may be open.
     #[allow(clippy::type_complexity)]
     fn cases(&mut self, operand: Option<&ast::Expr>, whens: &[(ast::Expr, ast::Expr)], otherwise: Option<&ast::Expr>, wanted: Option<Type>) -> Bound<(Option<Expr>, Vec<(Expr, Expr)>, Option<Expr>)> {
         if !self.has_params {
             let of = operand.map(|o| self.expr(o)).transpose()?;
-            let made = whens.iter().map(|(a, b)| Ok((self.expr(a)?, self.expr(b)?))).collect::<Bound<Vec<_>>>()?;
+            let asked = |s: &mut Self, a| if operand.is_some() { s.expr(a) } else { s.truth(a) };
+            let made = whens.iter().map(|(a, b)| Ok((asked(self, a)?, self.expr(b)?))).collect::<Bound<Vec<_>>>()?;
             return Ok((of, made, otherwise.map(|o| self.expr(o)).transpose()?));
         }
         let text = Type::varchar(0, self.types.env.collation);
@@ -448,6 +448,7 @@ impl Binder<'_> {
         Ok((of, asked.into_iter().zip(answers).collect(), last))
     }
 
+    /// NOT, and what the server makes of it: the comparison turned round has the same NULLs.
     fn not(&mut self, a: &ast::Expr) -> Bound<Expr> {
         let a = self.truth(a)?;
         Ok(negate(a, true))
@@ -562,7 +563,11 @@ impl Binder<'_> {
                 self.sits = Sits::One;
                 let (mut x, mut y) = self.pair(a, b)?;
                 self.literals((a, &mut x), (b, &mut y), Beside::One)?;
-                Ok(self.types.compare(op, x, y)?)
+                // A parameter that is no date or no time is NULL to all but this: it isn't the same as one either.
+                let none = |e: &ast::Expr, x: &Expr| matches!((&e.kind, &x.kind), (A::Param(n), ExprKind::Const(Value::Null)) if self.params.get(*n as usize).is_some_and(|(v, _)| !v.is_null()));
+                let never = op == Compare::NullSafeEq && (none(a, &x) || none(b, &y));
+                let e = self.types.compare(op, x, y)?;
+                Ok(if never { Expr { kind: ExprKind::Const(Value::Int(0)), ..e } } else { e })
             }
         }
     }
@@ -576,11 +581,18 @@ impl Binder<'_> {
             ast::ExprKind::Column(c) if !local(e) => Some(c.name.name.clone()),
             _ => None,
         };
+        let varies = |e: &ast::Expr| matches!(e.kind, ast::ExprKind::UserVar(_)) || local(e);
         if said(a.0) {
             self.types.literal(a.1, b.1, column(b.0).as_deref(), at)?;
         }
         if said(b.0) {
             self.types.literal(b.1, a.1, column(a.0).as_deref(), at)?;
+        }
+        if !varies(a.0) {
+            self.types.as_counted(a.1, b.1);
+        }
+        if !varies(b.0) {
+            self.types.as_counted(b.1, a.1);
         }
         Ok(())
     }

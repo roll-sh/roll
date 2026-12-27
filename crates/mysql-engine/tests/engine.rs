@@ -3,7 +3,8 @@
 
 mod support;
 
-use mysql_engine::{Access, Awake};
+use mysql_engine::{Access, Awake, Param};
+use mysql_types::{Kind, Type, Value};
 use support::Server;
 
 #[tokio::test]
@@ -2243,6 +2244,127 @@ async fn an_empty_queue_locks_nobodys_rows() {
     assert!(wrong.is_empty(), "{wrong}");
 }
 
+/// A text beside a number asks the index for the number it begins with, so that only the row found is locked, as in 8.4.13.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_that_is_not_quite_a_number_locks_one_row() {
+    let s = Server::start().await;
+    let (mut c, mut other) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, i INT, b BIGINT, KEY (i), KEY (b)); INSERT INTO t VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3), (4, -1, -1), (5, 0, 0), (6, 6, 9007199254740992), (7, 7, 9007199254740993), (8, NULL, NULL); ANALYZE TABLE t").await;
+    let mut wrong = String::new();
+    for column in ["id", "i", "b"] {
+        for (text, op) in ["", "2 ", " 2", "2abc", "é", "2.5x", "-1 "].into_iter().flat_map(|t| [(t, "="), (t, "<=>")]) {
+            let at = format!("{column} {op} '{text}'");
+            let there = c.run(&format!("SELECT id FROM t IGNORE INDEX (i, b) WHERE {at}")).await.lines().filter(|l| l.parse::<i64>().is_ok()).count();
+            let found = c.run(&format!("BEGIN; SELECT id FROM t WHERE {at} ORDER BY id FOR UPDATE")).await.lines().filter(|l| l.parse::<i64>().is_ok()).count();
+            let free = other.run("SELECT id FROM t FORCE INDEX (PRIMARY) FOR UPDATE SKIP LOCKED").await.lines().count();
+            c.run("ROLLBACK").await;
+            if found != there || 8 - free != found {
+                wrong += &format!("{at}: {found} found, not {there}, and {} locked\n", 8 - free);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// Past 2^53 two integers are the same double. One that is written or sent (as Node sends each number) beside a column is
+/// compared exactly all the same (in a list too, where 8.4.13 finds 5 as well when it's written); and a parameter that is no date or time is the same as nothing, not even as NULL.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_double_beside_a_large_number_is_exact_and_what_is_no_date_is_nothing() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, b BIGINT, KEY (b), u BIGINT UNSIGNED, d DECIMAL(20,3), KEY (d), n BIGINT, dt DATETIME, KEY (dt), da DATE, ti TIME, KEY (ti)); INSERT INTO t VALUES (1, 1, 1, 1, 1, '2024-01-01', '2024-01-01', '00:00:01'), (5, 9007199254740993, 9007199254740993, 9007199254740993, 9007199254740993, '2024-01-05', '2024-01-05', '00:00:00'), (6, 9007199254740992, 9007199254740992, 9007199254740992, 9007199254740992, NULL, NULL, NULL), (7, 3, 3, 2.5, 3, '2024-01-07', '2024-01-07', '23:00:00'), (8, NULL, NULL, 0.1, NULL, NULL, NULL, '00:00:02')").await;
+    c.run("SET @r = 9007199254740992e0, @x = 'x', @half = 2.5e0").await;
+    let mut wrong = String::new();
+    for (at, with, theirs) in [
+        ("b = 9007199254740992e0", "", "6"), ("n = 9007199254740992e0", "", "6"), ("u = 9007199254740992e0", "", "6"), ("d = 9007199254740992e0", "", "6"), ("b > 9007199254740992e0", "", "5"), ("n > 9007199254740992e0", "", "5"), ("n < 9007199254740993e0", "", "1 7"), ("d > 9007199254740992e0", "", "5"),
+        ("n IN (9007199254740992e0, 1)", "", "1 6"), ("d IN (9007199254740992e0, 1)", "", "1 6"), ("n BETWEEN 9007199254740992e0 AND 9007199254740992e0", "", "6"), ("d BETWEEN 9007199254740992e0 AND 9007199254740992e0", "", "6"), ("n + 0 = 9007199254740992e0", "", "5 6"), ("n <=> 9007199254740992e0", "", "6"), ("d = 0.1e0", "", "8"),
+        ("n = @r", "", "5 6"), ("b = ?", "@r", "6"), ("b > ?", "@r", "5"), ("d = ?", "@r", "6"), ("b IN (?, 1)", "@r", "1 6"), ("d = ?", "@half", "7"), ("b > ?", "@half", "5 6 7"), ("b = ?", "@half", ""),
+        ("dt <=> ?", "@x", ""), ("NOT dt <=> ?", "@x", "1 5 6 7 8"), ("NOT dt = ?", "@x", ""), ("dt <> ?", "@x", ""), ("dt IN (?, '2024-01-01')", "@x", "1"), ("da <=> ?", "@x", ""), ("ti <=> ?", "@x", ""), ("NOT ti <=> ?", "@x", "1 5 6 7 8"), ("ti = ?", "@x", ""), ("ti > ?", "@x", ""), ("dt <=> ?", "@nothing", "6 8"),
+        ("dt = NULL", "", ""), ("dt <=> NULL", "", "6 8"), ("b <=> NULL", "", "8"),
+    ] {
+        let sql = format!("SELECT id FROM t WHERE {at} ORDER BY id");
+        let said = match with {
+            "" => c.run(&sql).await,
+            with => c.run(&format!("PREPARE p FROM \"{sql}\"; EXECUTE p USING {with}")).await,
+        };
+        let ours = said.lines().filter(|l| l.parse::<i64>().is_ok()).collect::<Vec<_>>().join(" ");
+        if ours != theirs {
+            wrong += &format!("{at} {with}: {said}, not {theirs}\n");
+        }
+    }
+    for (sql, theirs) in [
+        ("DELETE FROM t WHERE ti = 'abc'", "1292 Incorrect time value: 'abc' for column 'ti' at row 1"), ("PREPARE p FROM 'DELETE FROM t WHERE ti = ?'; EXECUTE p USING @x", "1292 Truncated incorrect time value: 'x'"), ("PREPARE p FROM 'DELETE FROM t WHERE ti > ?'; EXECUTE p USING @x", "1292 Truncated incorrect time value: 'x'"),
+        ("PREPARE p FROM 'DELETE FROM t WHERE ti IN (?, 1)'; EXECUTE p USING @x", "1292 Truncated incorrect time value: 'x'"), ("PREPARE p FROM 'DELETE FROM t WHERE b = ?'; EXECUTE p USING @r", "ok 1"),
+    ] {
+        let said = c.run(&format!("BEGIN; {sql}")).await;
+        c.run("ROLLBACK").await;
+        if !said.ends_with(theirs) {
+            wrong += &format!("{sql}: {said}, not {theirs}\n");
+        }
+    }
+    // A day that its month hasn't got lies after the last one, beside a TIMESTAMP and as the one value of a list too.
+    c.run("CREATE TABLE k (id INT PRIMARY KEY, d DATE, s TIMESTAMP NULL, KEY (s)); INSERT INTO k VALUES (1, '2024-02-29', '2024-02-29'), (2, '2024-01-01', '2024-01-01'), (3, '2024-03-01', '2024-03-01'), (4, NULL, NULL); SET @f = '2024-02-30', @n = 20240230, @e = ''").await;
+    for (at, with, theirs) in [("s < ?", "@f", "1 2"), ("s < ?", "@n", "1 2"), ("s > ?", "@f", "3"), ("s <> ?", "@f", "1 2 3"), ("d NOT IN (?)", "@f", "1 2 3"), ("d IN (?)", "@f", ""), ("d <=> ?", "@e", ""), ("d < ?", "@f", "1 2")] {
+        let said = c.run(&format!("PREPARE p FROM 'SELECT id FROM k WHERE {at} ORDER BY id'; EXECUTE p USING {with}")).await;
+        let ours = said.lines().filter(|l| l.parse::<i64>().is_ok()).collect::<Vec<_>>().join(" ");
+        if ours != theirs {
+            wrong += &format!("{at} {with}: {said}, not {theirs}\n");
+        }
+    }
+    // A sum that is stored in a text has the digits of what was sent, where a SELECT has thirty.
+    c.run("CREATE TABLE s (v VARCHAR(20), d DECIMAL(20,3)); INSERT INTO s VALUES (NULL, 1.5); SET @a = '2.5', @b = '2', @c = '1e1', @z = '2.0', @i = 2, @n = 2.5, @two = '2abc'").await;
+    for (sum, with, theirs) in [("? + 1", "@a", "3.5"), ("? + 1", "@b", "3"), ("? + 1", "@c", "11"), ("? + 1", "@z", "3.0"), ("? + 1", "@i", "3"), ("? + 1", "@n", "3.5"), ("? * 2", "@a", "5.0"), ("d + ?", "@a", "4.000"), ("d + ?", "@i", "3.500")] {
+        let said = c.run(&format!("PREPARE p FROM 'UPDATE s SET v = {sum}'; EXECUTE p USING {with}; SELECT v FROM s")).await;
+        if said.lines().last() != Some(theirs) {
+            wrong += &format!("v = {sum} {with}: {said}, not {theirs}\n");
+        }
+    }
+    // Of a text that begins with a time a query takes that.
+    let time = c.run("PREPARE p FROM 'SELECT id FROM t WHERE ti = ?'; EXECUTE p USING @two").await;
+    if !time.lines().any(|l| l == "8") {
+        wrong += &format!("ti = '2abc': {time}\n");
+    }
+    // A date among other things beside a text is the text it is.
+    c.run("CREATE TABLE v (id INT PRIMARY KEY, v VARCHAR(30)); INSERT INTO v VALUES (1, '1'), (2, '2024-01-02'), (3, '2024-01-02 00:00:00'), (4, '20240102'), (6, 'x'), (7, NULL), (8, '2024-1-2'); SET @d = TIMESTAMP'2024-01-02 00:00:00', @a = DATE'2024-01-02'").await;
+    for (at, with, theirs) in [
+        ("v IN (TIMESTAMP'2024-01-02 00:00:00', 1)", "", "1 3"), ("v IN (DATE'2024-01-02', 1)", "", "1 2"), ("v NOT IN (DATE'2024-01-02', 1)", "", "3 4 6 8"), ("v IN (DATE'2024-01-02', DATE'2024-01-03')", "", "2 3 4 8"), ("v IN (DATE'2024-01-02', NULL)", "", "2 3 4 8"), ("v IN (?, 1)", "@d", "1 3"), ("v IN (?, 1)", "@a", "1 2"), ("v IN (?, '1')", "@d", "1 3"),
+    ] {
+        let sql = format!("SELECT id FROM v WHERE {at} ORDER BY id");
+        let said = if with.is_empty() { c.run(&sql).await } else { c.run(&format!("PREPARE p FROM \"{sql}\"; EXECUTE p USING {with}")).await };
+        let ours = said.lines().filter(|l| l.parse::<i64>().is_ok()).collect::<Vec<_>>().join(" ");
+        if ours != theirs {
+            wrong += &format!("{at} {with}: {said}, not {theirs}\n");
+        }
+    }
+    // Nothing equals NULL: no row is locked on the way to that.
+    let mut other = s.connect(Some("test")).await;
+    c.run("BEGIN; SELECT id FROM t WHERE dt = NULL FOR UPDATE").await;
+    let free = other.run("SELECT id FROM t FORCE INDEX (PRIMARY) FOR UPDATE SKIP LOCKED").await;
+    assert!(wrong.is_empty() && free.lines().count() == 5, "{wrong}{free}");
+}
+
+/// CASE, IF and NULLIF make a text of an ENUM, and its position where a number is asked for; others only the text.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chosen_enum_is_its_position_beside_a_number() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE e (id INT PRIMARY KEY, e ENUM('z','b','a'), s SET('q','p')); INSERT INTO e VALUES (1, 'z', 'p'), (2, 'b', 'q,p'), (3, 'a', 'q'), (4, NULL, NULL)").await;
+    let mut wrong = String::new();
+    for (e, theirs) in [
+        ("(CASE WHEN id < 9 THEN e END) + 0", "1,2,3,-"), ("(CASE WHEN id < 3 THEN e ELSE 'b' END) + 0", "1,2,0,0"), ("(CASE id WHEN 4 THEN 'x' ELSE e END) + 0", "1,2,3,0"), ("IF(id < 9, e, NULL) + 0", "1,2,3,-"), ("IF(id < 9, s, NULL) + 0", "2,3,1,-"), ("NULLIF(e, 'x') + 0", "1,2,3,-"), ("NULLIF(e, 'b') + 0", "1,-,3,-"),
+        ("COALESCE(e, NULL) + 0", "0,0,0,-"), ("COALESCE(e, 'q') + 0", "0,0,0,0"), ("ABS(IF(id < 9, e, NULL))", "1,2,3,-"), ("CAST(IF(id < 9, e, NULL) AS UNSIGNED)", "0,0,0,-"), ("GREATEST(e, 'a') + 0", "0,0,0,-"), ("(SELECT x.e FROM e x WHERE x.id = e.id) + 0", "0,0,0,-"), ("IF(id < 9, CASE WHEN id < 9 THEN e END, NULL) + 0", "1,2,3,-"),
+        ("IF(id < 9, e, NULL)", "z,b,a,-"), ("(CASE WHEN id < 9 THEN e END) = 2", "0,1,0,-"), ("COALESCE(e, 'q') = 2", "0,0,0,0"), ("IF(IF(id < 9, e, NULL), 'yes', 'no')", "yes,yes,yes,no"),
+        ("CASE WHEN IF(id < 9, e, NULL) THEN 'yes' ELSE 'no' END", "yes,yes,yes,no"), ("IF(id < 9, e, NULL) AND 1", "1,1,1,-"), ("NOT IF(id < 9, e, NULL)", "0,0,0,-"), ("IF(id < 9, e, NULL) IS TRUE", "1,1,1,0"), ("IF(id < 9, e, NULL) XOR 0", "1,1,1,-"),
+    ] {
+        let said = c.run(&format!("SELECT GROUP_CONCAT(IFNULL({e}, '-') ORDER BY id) FROM e")).await;
+        if said.lines().next() != Some(theirs) {
+            wrong += &format!("{e}: {said}, not {theirs}\n");
+        }
+    }
+    let sums = c.run("SELECT SUM(IF(id < 9, e, NULL)), SUM(CASE WHEN id < 9 THEN e END), SUM(COALESCE(e, 'q')), SUM(NULLIF(e, 'x')) FROM e").await;
+    assert!(wrong.is_empty() && sums.starts_with("6|6|0|6"), "{wrong}{sums}");
+}
+
 /// A worker's change doesn't wait for a job of another queue that somebody has locked, though it is the first in the order
 /// asked for: 8.4.13 goes by the index of the queue. (Its SELECT ... FOR UPDATE goes in order there, and waits.)
 #[tokio::test(flavor = "multi_thread")]
@@ -2285,4 +2407,64 @@ async fn a_cast_out_of_range_ends_a_change() {
         }
     }
     assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// `SQL_CALC_FOUND_ROWS` where the client doesn't send the text: what MySQL 8.4.13 answered. (`compat`'s
+/// `session/calc_found_rows` has the rest.)
+#[tokio::test]
+async fn found_rows_are_counted_in_prepared_statements_and_programs() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1), (2), (3), (4), (5), (6)").await;
+    let p = c.0.prepare(b"SELECT SQL_CALC_FOUND_ROWS id FROM t WHERE id > ? ORDER BY id LIMIT ?, ?").await.unwrap();
+    assert_eq!((p.params.len(), p.columns.len(), p.warnings), (3, 1, 1));
+    assert!(c.run("SHOW WARNINGS").await.contains("1287|SQL_CALC_FOUND_ROWS is deprecated"));
+    for (after, skip, limit, rows, found) in [(1, 1, 2, "3\n4", 5), (4, 0, 9, "5\n6", 2), (0, 9, 1, "", 6), (0, 0, 0, "", 6), (9, 0, 1, "", 0)] {
+        let int = |n: i64| Param { value: Value::Int(n), ty: Type::int(Kind::BigInt, false) };
+        let mut out = support::Text::default();
+        c.0.execute_prepared(p.id, vec![int(after), int(skip), int(limit)], &mut out).await.unwrap();
+        assert_eq!(c.run("SHOW WARNINGS").await, "");
+        assert_eq!((out.lines.join("\n").as_str(), c.run("SELECT FOUND_ROWS()").await), (rows, found.to_string()), "{after} {skip} {limit}");
+    }
+    c.run("CREATE PROCEDURE p(o INT, l INT) BEGIN SELECT SQL_CALC_FOUND_ROWS id FROM t ORDER BY id LIMIT o, l; SELECT FOUND_ROWS(); END").await;
+    assert_eq!(c.run("CALL p(1, 2)").await, "2\n3\n6\nok 0");
+    c.run("CREATE PROCEDURE q() BEGIN DECLARE a INT; DECLARE c CURSOR FOR SELECT SQL_CALC_FOUND_ROWS id FROM t ORDER BY id LIMIT 2; OPEN c; FETCH c INTO a; FETCH c INTO a; CLOSE c; SELECT a, FOUND_ROWS(); END").await;
+    assert_eq!(c.run("CALL q()").await, "2|6\nok 0");
+    c.run("CREATE FUNCTION f() RETURNS INT READS SQL DATA BEGIN DECLARE a INT; SELECT SQL_CALC_FOUND_ROWS id INTO a FROM t ORDER BY id LIMIT 1; RETURN FOUND_ROWS(); END").await;
+    assert_eq!(c.run("SELECT f()").await, "6");
+    // It says nothing of a view, whose LIMIT stays.
+    assert_eq!(c.run("CREATE VIEW v AS SELECT SQL_CALC_FOUND_ROWS id FROM t ORDER BY id LIMIT 2; SELECT * FROM v; SELECT FOUND_ROWS()").await, "ok 0\n1\n2\n2");
+    assert!(c.run("EXPLAIN SELECT SQL_CALC_FOUND_ROWS id FROM t LIMIT 1").await.starts_with("1|SIMPLE|t|"));
+    // Refused, never without their LIMIT.
+    for sql in ["INSERT INTO t SELECT SQL_CALC_FOUND_ROWS id + 10 FROM t LIMIT 1", "CREATE TABLE u AS SELECT SQL_CALC_FOUND_ROWS id FROM t LIMIT 1", "(SELECT SQL_CALC_FOUND_ROWS id FROM t LIMIT 4) LIMIT 1"] {
+        assert!(c.run(sql).await.starts_with("1235 "), "{sql}");
+    }
+}
+
+/// A long INSERT of literals is read some rows at a time out of its own text, also where that is prepared and doesn't
+/// begin at its first byte.
+#[tokio::test]
+async fn a_long_prepared_insert_begins_after_a_comment() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(100))").await;
+    let rows = (1..=1_500).map(|i| format!("({i}, '{}')", "x".repeat(60))).collect::<Vec<_>>().join(", ");
+    let p = c.0.prepare(format!("\n  /* by an application that says so */ INSERT INTO t VALUES {rows} -- and more").as_bytes()).await.unwrap();
+    let mut out = support::Text::default();
+    c.0.execute_prepared(p.id, vec![], &mut out).await.unwrap();
+    assert_eq!(c.run("SELECT COUNT(*), SUM(id), SUM(LENGTH(s)) FROM t").await, "1500|1125750|90000");
+}
+
+/// A condition on a view finds its index however long the sums in it are, as in MySQL.
+#[tokio::test]
+async fn views_of_long_sums_keep_their_index() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    let sum = vec!["n"; 200].join(" + ");
+    c.run(&format!("CREATE TABLE t (id INT PRIMARY KEY, k INT, n INT, KEY (k)); INSERT INTO t VALUES (1, 1, 1), (2, 1, 2), (3, 2, 3); CREATE VIEW a AS SELECT id, k, {sum} AS s FROM t; CREATE VIEW b AS SELECT id, k, s + 1 AS s FROM a")).await;
+    for (sql, rows, key) in [("SELECT s FROM a WHERE id = 2", "400", "PRIMARY"), ("SELECT s FROM b WHERE id = 2", "401", "PRIMARY"), ("SELECT s FROM b WHERE k = 2", "601", "k"), ("SELECT x.s FROM t JOIN b x ON x.id = t.k WHERE t.id = 3", "401", "PRIMARY")] {
+        assert_eq!(c.run(sql).await, rows, "{sql}");
+        let plan = c.run(&format!("EXPLAIN {sql}")).await;
+        assert!(!plan.contains("derived") && plan.lines().last().unwrap().contains(&format!("|{key}|")), "{sql}: {plan}");
+    }
 }

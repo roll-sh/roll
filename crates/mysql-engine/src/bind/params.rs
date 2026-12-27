@@ -54,7 +54,7 @@ fn beside(ty: &Type, text: Type) -> Type {
     match ty.kind {
         Kind::Year | Kind::Bit | Kind::Json | Kind::Date => ty.clone(),
         Kind::Time => Type::temporal(Kind::Time, 6),
-        Kind::DateTime | Kind::Timestamp => Type::temporal(Kind::DateTime, 6),
+        Kind::DateTime | Kind::Timestamp => Type::temporal(ty.kind, 6),
         Kind::Decimal => exact(),
         Kind::Float | Kind::Double => double(),
         _ if ty.is_integer() && !ty.literal_bits => whole(ty.unsigned),
@@ -119,7 +119,8 @@ impl Binder<'_> {
 
     /// What MySQL says at prepare that each parameter is.
     fn says(&mut self, n: u32, ty: &Type) {
-        self.described.insert(n, ty.clone());
+        let ty = if ty.kind == Kind::Timestamp { Type::temporal(Kind::DateTime, ty.scale) } else { ty.clone() };
+        self.described.insert(n, ty);
     }
 
     /// Parameter `n`, now that its type is known.
@@ -138,6 +139,9 @@ impl Binder<'_> {
         if want.has_date() && sits != Sits::Free && !self.skipped {
             return self.day(at, sent(), want, sits);
         }
+        if want.kind == Kind::Time && sits != Sits::Free && !self.skipped {
+            return self.time(at, sent());
+        }
         if !matches!(want.kind, Kind::BigInt | Kind::Decimal | Kind::Double) {
             return Ok(sent());
         }
@@ -151,6 +155,19 @@ impl Binder<'_> {
                 return if self.skipped { Ok(self.types.cast(sent(), want.clone())?) } else { Err(Error::new(1292, message).into()) };
             }
             self.note(at, 1292, message);
+        }
+        if self.stored && let Value::Decimal(d) = &made {
+            let digits = match v {
+                Value::Decimal(d) => d.scale(),
+                Value::Bytes(b) => Decimal::parse(b.trim_ascii()).map_or(0, |(d, _)| d.scale()),
+                _ => 0,
+            }.min(30);
+            let d = d.round(digits).unwrap_or(*d);
+            return Ok(typing::constant(Value::Decimal(d), Type::decimal(65, digits)));
+        }
+        // Compared, a double and a date are the number they are. (Node sends each number as a double.)
+        if sits != Sits::Free && want.kind != Kind::Double && let Some((made, ty)) = self.types.exactly(&made, &made_ty, want) {
+            return Ok(typing::constant(made, ty));
         }
         Ok(typing::constant(made, made_ty))
     }
@@ -187,6 +204,14 @@ impl Binder<'_> {
         if let (Sits::One, Some(n)) = (sits, std::str::from_utf8(&digits).ok().and_then(|s| s.parse::<i64>().ok())) {
             let e = typing::constant(Value::Int(n), typing::int_type(digits.len() as u32));
             if self.types.is_after_a_day(&e) {
+                // (Only a parameter has one beside a TIMESTAMP too: the end of the last day.)
+                if want.kind == Kind::Timestamp && let Some(mut d) = u64::try_from(n).ok().and_then(mysql_types::temporal::datetime_of_number) {
+                    while d.day > 1 && !d.is_real() {
+                        d.day -= 1;
+                    }
+                    (d.hour, d.minute, d.second, d.micros) = (23, 59, 59, 999_999);
+                    return Ok(typing::constant(Value::DateTime(d), Type::temporal(Kind::DateTime, 6)));
+                }
                 return Ok(e);
             }
         }
@@ -196,6 +221,35 @@ impl Binder<'_> {
         }
         self.note(at, 1292, message);
         Ok(typing::constant(Value::Null, Type::temporal(Kind::DateTime, 0)))
+    }
+
+    /// A parameter that is compared with a time: of a date its own.
+    fn time(&mut self, at: ast::Span, sent: Expr) -> Bound<Expr> {
+        let ExprKind::Const(v) = &sent.kind else { return Ok(sent) };
+        let mut env = self.types.env.clone();
+        env.writing = false;
+        env.warnings.clear();
+        let ty = Type::temporal(Kind::Time, 6);
+        if matches!(v, Value::DateTime(_) | Value::Timestamp(_)) {
+            return Ok(typing::constant(cast::cast(v, &sent.ty, &ty, &mut env)?, ty));
+        }
+        let Value::Bytes(b) = v else { return Ok(sent) };
+        if !sent.ty.is_string() || sent.ty.literal_bits {
+            return Ok(sent);
+        }
+        let made = cast::to_time(v, &sent.ty, &mut env)?.filter(|_| !b.is_empty());
+        let changes = self.types.env.writing && self.types.env.mode.strict;
+        // (Of a date's text it reads the beginning, and a change takes that.)
+        let day = || cast::to_datetime_checked(v, &sent.ty, Kind::DateTime, true, &mut self.types.env.clone()).is_ok();
+        if made.is_some() && (env.warnings.count == 0 || changes && day()) {
+            return Ok(sent);
+        }
+        let message = format!("Truncated incorrect time value: '{}'", String::from_utf8_lossy(&cast::to_text(v, &sent.ty, &env)));
+        if changes {
+            return Err(Error::new(1292, message).into());
+        }
+        self.note(at, 1292, message);
+        Ok(typing::constant(made.map_or(Value::Null, Value::Time), ty))
     }
 
     /// What is still open gets this type.
@@ -224,7 +278,8 @@ impl Binder<'_> {
 
     /// A condition.
     pub(super) fn truth(&mut self, e: &ast::Expr) -> Bound<Expr> {
-        self.expr_as(e, &whole(false))
+        let e = self.expr_as(e, &whole(false))?;
+        Ok(self.types.as_position(e)?)
     }
 
     /// Operands of one operation, in their order. Open itself when all of them are: `default` then.
@@ -353,7 +408,21 @@ impl Binder<'_> {
             self.says(n, &ty);
             return Ok(e);
         }
-        self.expr_as(e, to)
+        self.stored = to.is_string() && is_sum(e);
+        let bound = self.expr_as(e, to);
+        self.stored = false;
+        bound
+    }
+}
+
+/// Sums and products of what stands there, and of nothing that is a text on the way.
+fn is_sum(e: &ast::Expr) -> bool {
+    use ast::{BinaryOp::*, ExprKind as A, UnaryOp};
+    match &e.kind {
+        A::Param(_) | A::Literal(_) | A::Column(_) => true,
+        A::Unary { op: UnaryOp::Neg, expr } => crate::walk::deeper(|| is_sum(expr)),
+        A::Binary { op: Add | Sub | Mul, left, right } => crate::walk::deeper(|| is_sum(left) && is_sum(right)),
+        _ => false,
     }
 }
 

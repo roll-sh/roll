@@ -243,6 +243,14 @@ Not there yet, and refused with 1235: `utf8mb3_general_mysql500_ci` and
 `utf8mb3_tolower_ci`; the languages' collations of ucs2, utf16 and utf32; and the character sets big5, cp932, eucjpms, euckr,
 gb18030, gb2312, gbk, sjis, swe7, tis620 and ujis.
 
+## SQL_CALC_FOUND_ROWS
+
+`FOUND_ROWS()` after it is the number of rows without the LIMIT, prepared and in stored programs too. It's an option of a
+statement's first SELECT; error 1234 anywhere else, as in MySQL. Refused with 1235, where MySQL takes it: in
+`INSERT ... SELECT` and `CREATE TABLE ... SELECT`, and in parentheses that have clauses of their own
+(`(SELECT SQL_CALC_FOUND_ROWS ... LIMIT 4) LIMIT 1`). All rows are made, as there: a second query with `COUNT(*)` is
+often cheaper.
+
 ## Transactions nobody uses
 
 An open transaction keeps its database loaded, and keeps others from changing its tables' definitions. MySQL lets
@@ -412,8 +420,9 @@ one asks for more stack as it goes (`walk.rs`, `deeper` in mysql-parser):
 - Anything else nests 256 levels, in a view, a program or a table's definition too: error 1436 beyond. Conditions with
   `AND` and `OR`, `UNION`s and lists aren't deep, however long they are; a chain of `+` or of `CONCAT(CONCAT(…` is.
 - A view's columns take the place of their names in what reads it, so that conditions on them find an index. Where views
-  build on each other that can double with each. One whose columns would be over 128 levels high, or of over 4,000 parts
-  that other views brought, is read as a table of its own instead. Every copy is counted first: error 1041 without room.
+  build on each other that can double with each. One whose columns would be over 512 levels high, or of over 4,000 parts
+  that other views brought, is read as a table of its own instead, whole: a condition finds no index there, as MySQL's
+  would. Every copy is counted first: error 1041 without room.
 - Stored programs call one another 300 levels deep (1436), cascades are 15 (3008). A JSON document has at most 100
   arrays and objects in one another (3157), whatever makes it. MySQL has the same limit, but looks when one is stored,
   sent or kept: `JSON_DEPTH(JSON_ARRAY(j))` of the deepest `j` is 102 there and 3157 here.
@@ -512,7 +521,8 @@ asked of 8.4.13, over the protocol and with `EXECUTE … USING`, which do the sa
 
 **Not the same**: a statement that ran once with a double is one of doubles from then on in MySQL, also for the texts and
 integers of later runs. Here each run is by itself. And a number written as a text in the statement (`b + '1'`) is a double
-in both.
+in both. A change that compares a text column with a date (`DELETE … WHERE v = ?` with a date) goes through here; MySQL
+refuses it with 1292 when any row it reads has a text that is no date. The rows found are the same.
 
 ### What a function may take
 
