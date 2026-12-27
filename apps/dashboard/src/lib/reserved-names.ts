@@ -18,7 +18,7 @@ export const RESERVED_NAMES = [
   // roll packages: a package's page (`/packages/<owner>/<name>`) and the registry (`/v2/…`).
   "packages",
   "v2",
-  // The feed (`/feed`): trending repositories and people, and a signed-in person's own.
+  // Kept beside `explore` (below), which is what the page is called.
   "feed",
   "install.sh",
   "install.ps1",

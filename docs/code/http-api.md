@@ -181,6 +181,52 @@ to 9999, or `day` that isn't a number, is a 400.
   bounded: runs are looked for among the owner's 5,000 most recently changed mirrored records,
   the reviewer's usage over the 30 days.
 
+### Explore
+
+What's moving on roll, and a person's own feed: how each is ranked, and why, is [feed.md](feed.md).
+Nothing here names a repo its caller can't read. Timestamps are Unix seconds.
+
+```
+GET /v1/code/trending?window=day|week|month&language=&topic=&limit= → {
+  window, computed_at: number,
+  items: {rank: number, repo: Repo, stars_gained, landings, contributors: number,
+          daily: number[],          // stars a day over the window, oldest first (24 hours for `day`)
+          people: Owner[]}[],       // up to 3 who landed in it in the window, most landings first
+  languages: string[],              // the main languages in the window's whole list, most repos first
+  recent: Repo[]}                   // public repos made or active last, 12 at most: only while there are fewer
+                                    // than 8 to rank and nothing is filtered. They aren't trending: say so
+    for everyone, anonymous too: public repos only. `window` is a week when left out (400 for another word), `limit`
+    25 (at most 100). `language` is a main language, `topic` a topic, any case. Worked out every five minutes
+GET /v1/code/trending/people?window=&limit= → {window, computed_at,
+    items: {rank, owner: Owner, followers_gained, landings: number,
+            repo: Repo | null,      // their public repo that gained the most stars
+            viewer_follows: boolean}[]}
+    for everyone too
+GET /v1/code/feed?cursor=&limit= → {items: FeedItem[], next: string | null, as_of: number,
+                                    cold: boolean}   // nobody followed and nothing starred: only suggestions
+    FeedItem {id: string,           // the same on every page and every read of the same thing
+              at: number,           // the newest thing it rolls up; a person's landings are known by their day
+              kind: "starred" | "created" | "opened" | "landed" | "released" | "followed" | "suggested",
+              actors: Owner[],      // who did it, 10 at most; [] for a repo's own day, a release and a suggestion
+              repos: Repo[],        // what it's about, 3 at most
+              owners: Owner[],      // followed: who was, 3 at most
+              count: number,        // opened: pull requests; landed: a person's changes, or (no actors) a repo's
+                                    // pull requests; otherwise how many repos or people there are, shown or not
+              changes: {number, title}[],         // opened, landed: the newest of them, 3 at most
+              release: {tag, name: string} | null, // released
+              reason: {kind: "following" | "starred" | "contributed" | "similar" | "language" | "topic"
+                             | "trending" | "recent",
+                       detail: string}}   // the person, repo, language or topic it names; "" for the last two
+    `limit` 30 (at most 100), 300 items in all. `next` is the next page's `cursor`: it continues the same list. A
+    cursor over a week old, or not one of these, is a 400
+GET /v1/code/feed/suggestions → {repos: {repo: Repo, reason}[], people: {owner: Owner, reason}[]}   6 of each at most
+POST /v1/code/feed/hide {repo: "owner/name"} | {owner: "name"} → 204   not in this person's feed or suggestions again;
+    again is the same. 400 for neither or both, 404 for one they can't see
+```
+
+The feed, its suggestions and hiding are a person's (their own token or session): 401 without one, 403
+`not_a_person` for the admin token, an org's, an agent's or a review app's.
+
 ## Repos
 
 ```

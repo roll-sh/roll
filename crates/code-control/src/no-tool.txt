@@ -284,6 +284,11 @@ DELETE /v1/code/work/{id}/reactions/{emoji}                                     
 PUT /v1/code/work/{id}/comments/{cid}/reactions/{emoji}                         a person's reaction, in the dashboard
 DELETE /v1/code/work/{id}/comments/{cid}/reactions/{emoji}                      a person taking back their reaction, in the dashboard
 POST /v1/code/changes/{id}/suggestions/apply                                    a person's batch in the dashboard; an agent applies one at a time with apply_suggestion
+GET /v1/code/trending                                                           the Explore page: what's trending is for people to look at
+GET /v1/code/trending/people                                                    the Explore page: who's trending is for people to look at
+GET /v1/code/feed                                                               a person's own feed, in the dashboard
+GET /v1/code/feed/suggestions                                                   a person's own feed, in the dashboard
+POST /v1/code/feed/hide                                                         a person choosing what their own feed leaves out, in the dashboard
 GET /v1/code/inbox/count                                                        the dashboard's unread count of a person's own inbox
 POST /v1/code/inbox/read                                                        a person marking their own inbox read, in the dashboard
 POST /v1/code/inbox/done                                                        a person marking their own inbox done, in the dashboard

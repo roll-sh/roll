@@ -287,6 +287,11 @@ thing but not do it, 404 one who can't see it (docs/code/http-api.md).
 | `DELETE /v1/code/work/{id}/reactions/{emoji}` | 204, 400, 403, 404 | `bots.rs::reactions_on_issues_pull_requests_and_comments`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `PUT /v1/code/work/{id}/comments/{cid}/reactions/{emoji}` | 204, 400, 403, 404 | `bots.rs::reactions_on_issues_pull_requests_and_comments`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `DELETE /v1/code/work/{id}/comments/{cid}/reactions/{emoji}` | 204, 400, 403, 404 | `bots.rs::reactions_on_issues_pull_requests_and_comments`, `routes.rs::bad_tokens_are_401_on_every_route` |
+| `GET /v1/code/trending` | 200 for everyone, public repos only; 400 an unknown window, 401 (a bad token) | `api.rs::the_feed_is_a_persons_own_and_trending_is_everyones`, `routes.rs::statuses_of_every_route`, `routes.rs::bad_tokens_are_401_on_every_route` |
+| `GET /v1/code/trending/people` | 200 for everyone; 400 an unknown window, 401 (a bad token) | `api.rs::the_feed_is_a_persons_own_and_trending_is_everyones`, `routes.rs::statuses_of_every_route`, `routes.rs::bad_tokens_are_401_on_every_route` |
+| `GET /v1/code/feed` | 200, 400 a cursor that isn't one, 401, 403 anyone who isn't a person | `api.rs::the_feed_is_a_persons_own_and_trending_is_everyones`, `routes.rs::statuses_of_every_route`, `routes.rs::bad_tokens_are_401_on_every_route` |
+| `GET /v1/code/feed/suggestions` | 200, 401, 403 anyone who isn't a person | `api.rs::the_feed_is_a_persons_own_and_trending_is_everyones`, `routes.rs::statuses_of_every_route`, `routes.rs::bad_tokens_are_401_on_every_route` |
+| `POST /v1/code/feed/hide` | 204 (again too), 400 none or both, 401, 403 anyone who isn't a person, 404 | `api.rs::the_feed_is_a_persons_own_and_trending_is_everyones`, `routes.rs::statuses_of_every_route`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `GET /v1/code/me/changes` | 200 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `mcp.rs::what_needs_a_person_and_what_an_issue_waits_on`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `GET /v1/code/me/work` | 200 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `mcp.rs::what_needs_a_person_and_what_an_issue_waits_on`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `GET /v1/code/inbox/count` | 200 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `routes.rs::bad_tokens_are_401_on_every_route` |
@@ -2695,7 +2700,8 @@ jsdom (`vitest.config.mts` projects `node` and `dom`, setup in `src/test/`).
 | live rate, pulse throttle, feed batching | `src/lib/live-rate.test.ts` |
 | diff parsing and split pairing | `src/lib/diff.test.ts` |
 | highlighting: language mapping, token classes, limits; a file's outline (what it defines, a document's headings) read in the same pass | `src/lib/highlight.test.ts` |
-| the feed page's logic: the tab a viewer opens on (For you only signed in), the window and language in the address and back, an item's sentence (who, what, roll-ups) and why it's there | `src/lib/feed-api.test.ts` |
+| Explore's logic: the view each place opens on (For you only on a person's Home), the window and language in the address and back, a public link's view on their Home, an item's sentence (who, what, roll-ups, a landing's day), why it's there, what hiding it hides, pages without a repeat | `src/lib/feed-api.test.ts` |
+| Explore is a tab of a person's own Home and not of an org's | `src/components/workspace/home-bar.test.tsx` |
 | git proxy: target URL, header allowlist, forwarding headers, streaming body, dropped response headers, 401 passthrough, 502 | `src/lib/git-proxy.test.ts` |
 | sign-in token storage and events; the token goes to the other products' APIs only while it's rolld's operator token; a 401 sends to `/signin` only when the session says nobody is signed in (a signed-in admin's refused background call never loops them through it); a person's sign-in forgets an operator token and keeps a roll code token | `src/lib/code-token.test.ts` |
 | where `/signin` goes next: `return_to` only as a path on the dashboard's own origin, as a browser resolves it (`//host`, `/\host`, a tab or newline before `/host` go to `/dashboard`) | `src/lib/return-to.test.ts` |
