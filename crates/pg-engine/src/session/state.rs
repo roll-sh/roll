@@ -50,8 +50,8 @@ pub trait Cluster: Send + Sync {
     /// Microseconds since 2000-01-01 when the server started.
     fn start_time(&self) -> i64;
     fn database_size(&self, name: &str) -> Option<i64>;
-    /// The owner (role name) of database `name`.
-    fn database_owner(&self, _name: &str) -> Option<String> {
+    /// Who owns database `name` for a catalog that doesn't say, as in `databases`: whoever CREATE DATABASE gave it to.
+    fn database_owner(&self, _name: &str) -> Option<u32> {
         None
     }
     /// pg_database.datminmxid of database `oid` in its own MultiXactIds, with the bound it puts
@@ -95,6 +95,11 @@ pub trait Cluster: Send + Sync {
     /// has no sessions).
     fn opened_databases(&self) -> Vec<Arc<Database>> {
         Vec::new()
+    }
+    /// The databases whose lock managers may have a wait: the open ones, and one that was closing for want of sessions when
+    /// a lock on a role went to it. (That wait keeps it; without it, who waited there wasn't in pg_locks at all.)
+    fn locking_databases(&self) -> Vec<Arc<Database>> {
+        self.opened_databases()
     }
     /// Backend `pid` waits for `event` (wait_event_type, wait_event) now, or no longer.
     fn set_wait(&self, _pid: i32, _event: Option<(&'static str, &'static str)>) {}
@@ -414,6 +419,8 @@ pub struct SessionState {
     /// The search path less the schemas a role may not use (`exec::usable_path`), for the
     /// catalog version, role, database owner and path it was worked out for.
     pub usable_path_memo: std::cell::RefCell<Option<UsablePath>>,
+    /// Plans of SELECT ... FOR UPDATE as they run (`rowmarks::KeptCopies`).
+    pub row_copies: std::cell::RefCell<crate::sql::paths::KeptCopies>,
     /// The failing statement committed part of its work in transactions of its own (a
     /// CREATE INDEX CONCURRENTLY whose build failed leaves the index, INVALID): its
     /// implicit transaction commits when it fails.
@@ -617,6 +624,7 @@ impl SessionState {
             temp_used: std::cell::Cell::new(false),
             temp_ns: std::cell::Cell::new(false),
             usable_path_memo: Default::default(),
+            row_copies: Default::default(),
             commit_on_error: std::cell::Cell::new(false),
             temp_ever: std::cell::Cell::new(false),
             overexplain: std::cell::Cell::new(false),
@@ -813,10 +821,7 @@ impl SessionState {
         if let Some(owner) = cat.databases.get(&self.db.oid).and_then(|d| d.owner) {
             return owner;
         }
-        self.cluster
-            .database_owner(&self.database)
-            .and_then(|n| cat.role_by_name(&n).map(|r| r.oid))
-            .unwrap_or(crate::catalog::BOOTSTRAP_SUPERUSER_OID)
+        self.cluster.database_owner(&self.database).unwrap_or(crate::catalog::BOOTSTRAP_SUPERUSER_OID)
     }
 
     /// The cluster's databases as `cat` has them: (oid, name, owner).

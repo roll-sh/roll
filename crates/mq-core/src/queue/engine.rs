@@ -8,13 +8,14 @@
 //! A dead-lettered message leaves its queue once the next one has it ([`super::letters`]).
 
 use super::config::DeadLetterStrategy;
-use super::letters::{Arrived, Handed, Letters};
+use super::letters::{Arrived, Handed, Letters, OUT, OUT_BYTES};
 use super::*;
 use crate::deadletter::{self, Reason};
 use crate::error::{ACCESS_REFUSED, AmqpError};
 use crate::gate::{Gate, Pass};
 use crate::log::{Durable, Log};
 use crate::message::Message;
+use crate::pace::{OVER_LENGTH, Pace};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Weak;
@@ -33,6 +34,10 @@ pub trait QueueHost: Send + Sync + 'static {
     fn gate(&self) -> Gate {
         Gate::default()
     }
+    /// How fast they may be.
+    fn pace(&self) -> Arc<Pace> {
+        Arc::default()
+    }
     /// The queue deleted itself (auto-delete, `x-expires`) or was deleted.
     fn queue_removed(&self, name: &str);
 }
@@ -45,6 +50,8 @@ const CONSUMER_TIMEOUT_CHECK: Duration = Duration::from_secs(5);
 /// otherwise cost a log write per ack.
 const SETTLE_DELAY: Duration = Duration::from_millis(10);
 const SETTLE_GROUP: usize = 512;
+/// How often a queue with letters on their way brings its numbers up to date.
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
 
 // ── log records ──
 
@@ -172,6 +179,7 @@ pub(crate) struct Engine {
     me: Weak<QueueHandle>,
     host: Arc<dyn QueueHost>,
     gate: Gate,
+    pace: Arc<Pace>,
     /// The gate was shut when last asked: look again when it opens.
     shut: bool,
     /// Dead letters that haven't arrived yet. Only a queue that has some pays for this.
@@ -254,10 +262,11 @@ pub async fn spawn(meta: QueueMeta, config: QueueConfig, log: Option<Arc<dyn Log
     let (tx, rx) = mpsc::channel(MAILBOX);
     let shared = Arc::new(QueueShared::default());
     let handle = Arc::new(QueueHandle::new(meta.clone(), config.kind, shared.clone(), tx).with_settle_lane());
-    let gate = host.gate();
+    let (gate, pace) = (host.gate(), host.pace());
     let mut engine = Engine {
         shut: gate.pass().is_none(),
         gate,
+        pace,
         letters: None,
         meta,
         config,
@@ -570,9 +579,13 @@ impl Engine {
             d = d.min(due);
         }
         if !self.shut
-            && let Some(due) = self.letters.as_ref().and_then(|l| l.due())
+            && let Some(due) = self.letters.as_ref().and_then(|l| l.due(self.pace.why() != 0))
         {
             d = d.min(due);
+        }
+        // Whoever looks at the queue sees why they wait.
+        if self.letters.as_ref().is_some_and(|l| l.len() > l.stuck()) {
+            d = d.min(now + LOOK_AGAIN);
         }
         if let Some(exp) = self.config.expires
             && self.consumers.is_empty()
@@ -837,13 +850,14 @@ impl Engine {
         }
         // reject-publish decides at publish time from the ready count.
         if matches!(self.config.overflow, Overflow::RejectPublish | Overflow::RejectPublishDlx) && self.over_limit(1, msg.size() as u64) {
+            let refused = if self.full_for_now(msg.size() as u64) { PublishResult::Failed } else { PublishResult::Rejected };
             if self.config.overflow == Overflow::RejectPublishDlx {
                 let e = self.entry(self.next_seq, msg, 0);
                 self.next_seq += 1;
                 self.bury(e, Reason::MaxLen);
             }
             self.shared.dropped.fetch_add(1, Ordering::Relaxed);
-            self.finish_publish(confirm, reply, PublishResult::Rejected, false);
+            self.finish_publish(confirm, reply, refused, false);
             return;
         }
         let seq = self.next_seq;
@@ -882,6 +896,14 @@ impl Engine {
         let n = self.ready.len() as u64 + kept.map_or(0, |l| l.len()) + extra;
         let b = self.ready_bytes + kept.map_or(0, |l| l.bytes()) + extra_bytes;
         self.config.max_length.is_some_and(|m| n > m) || self.config.max_length_bytes.is_some_and(|m| b > m)
+    }
+
+    /// Whether only letters that can still leave are in the way: there's room once they've left, so
+    /// a letter that comes back is sent again and not dropped.
+    fn full_for_now(&self, size: u64) -> bool {
+        let about_to_leave = self.letters.as_ref().is_some_and(|l| l.moving());
+        let over = |n: u64, limit: Option<u64>| limit.is_some_and(|m| n > m);
+        about_to_leave && !over(self.ready.len() as u64 + 1, self.config.max_length) && !over(self.ready_bytes + size, self.config.max_length_bytes)
     }
 
     /// While letters have been tried in vain for a while, no more of them stay than the queue itself
@@ -1462,6 +1484,14 @@ impl Engine {
 
     /// A message left the queue for good.
     fn forget(&mut self, seq: u64, msg: &Message) {
+        self.shared.gone.fetch_add(1, Ordering::Relaxed);
+        self.shared.gone_bytes.fetch_add(msg.size() as u64, Ordering::Relaxed);
+        self.let_go(seq, msg);
+    }
+
+    /// A message isn't here any more. Dead letters on their first step are only counted by those who
+    /// published them.
+    fn let_go(&mut self, seq: u64, msg: &Message) {
         if let Some(idx) = self.persisted.remove(&seq) {
             self.live_idx.remove(&idx);
             self.pending_settles.push(seq);
@@ -1507,8 +1537,9 @@ impl Engine {
     /// Send the letters whose turn it is.
     fn send_letters(&mut self) {
         let keep = self.keeps_letters();
+        let held = self.pace.why() != 0;
         let Some(letters) = self.letters.as_deref_mut() else { return };
-        if letters.due().is_none_or(|at| at > Instant::now()) {
+        if letters.due(held).is_none_or(|at| at > Instant::now()) {
             return;
         }
         let Some(dlx) = self.config.dead_letter_exchange.clone() else {
@@ -1524,7 +1555,7 @@ impl Engine {
         };
         let rk = self.config.dead_letter_routing_key.as_deref();
         let mut out = Vec::new();
-        while letters.due().is_some_and(|at| at <= Instant::now())
+        while letters.due(false).is_some_and(|at| at <= Instant::now())
             && let Some(l) = letters.send()
         {
             let msg = Arc::new(deadletter::dead_letter(&l.entry.msg, &self.meta.name, l.reason, &dlx, rk));
@@ -1540,13 +1571,12 @@ impl Engine {
         let (Some(letters), Some(dlx)) = (self.letters.as_deref_mut(), self.config.dead_letter_exchange.clone()) else { return };
         let Some(pass) = self.gate.pass() else { return };
         let rk = self.config.dead_letter_routing_key.as_deref();
-        let nobody = mpsc::unbounded_channel().0;
         let out: Vec<Handed> = letters
             .give_up()
             .into_iter()
             .map(|(e, reason, at)| {
                 let msg = Arc::new(deadletter::dead_letter(&e.msg, &self.meta.name, reason, &dlx, rk));
-                Handed { msg, at, tries: 1, keep: false, tell: super::letters::Tell::new(e.seq, &nobody) }
+                Handed { msg, at, tries: 1, keep: false, tell: letters.tell(e.seq) }
             })
             .collect();
         if !out.is_empty() {
@@ -1555,12 +1585,18 @@ impl Engine {
     }
 
     fn letter_arrived(&mut self, seq: u64, a: Arrived) {
-        let taken = !a.at.is_empty();
+        let (taken, gone) = (!a.at.is_empty(), a.gone);
+        self.shared.made.fetch_add(a.made, Ordering::Relaxed);
+        self.shared.made_bytes.fetch_add(a.made_bytes, Ordering::Relaxed);
         if let Some(e) = self.letters.as_deref_mut().and_then(|l| l.arrived(seq, a)) {
             if taken {
                 self.shared.dead_lettered.fetch_add(1, Ordering::Relaxed);
             }
-            self.forget(seq, &e.msg);
+            if gone {
+                self.forget(seq, &e.msg);
+            } else {
+                self.let_go(seq, &e.msg);
+            }
         }
     }
 
@@ -1591,6 +1627,9 @@ impl Engine {
             c.spec.sink.cancelled(&c.spec.tag);
         }
         // Its last letters leave now: there's no queue any more for them to stay in.
+        if let Some(l) = &self.letters {
+            l.delete();
+        }
         self.send_the_rest();
         self.letters = None;
         self.ready.clear();
@@ -1611,6 +1650,15 @@ impl Engine {
         self.shared.available.notify_waiters();
     }
 
+    /// What its letters wait for, if not for the queues they go to ([`QueueShared::waits`]).
+    fn waits(&self) -> u64 {
+        let Some(l) = self.letters.as_ref().filter(|l| l.len() > l.stuck()) else { return 0 };
+        let why = self.pace.why();
+        let over = |n: u64, limit: Option<u64>, out: u64| limit.is_some_and(|m| n > m.max(out));
+        let long = over(l.len(), self.config.max_length, OUT as u64) || over(l.bytes(), self.config.max_length_bytes, OUT_BYTES);
+        if why != 0 && long { why | OVER_LENGTH } else { why }
+    }
+
     fn publish_stats(&self) {
         let s = &self.shared;
         s.ready.store(self.ready.len() as u64, Ordering::Relaxed);
@@ -1619,6 +1667,8 @@ impl Engine {
         s.unacked_bytes.store(self.unacked_bytes, Ordering::Relaxed);
         s.leaving.store(self.leaving(), Ordering::Relaxed);
         s.stuck.store(self.letters.as_ref().map_or(0, |l| l.stuck()), Ordering::Relaxed);
+        s.leaving_bytes.store(self.letters.as_ref().map_or(0, |l| l.bytes()), Ordering::Relaxed);
+        s.waits.store(self.waits(), Ordering::Relaxed);
         s.consumers.store(self.consumers.len() as u64, Ordering::Relaxed);
         if !self.ready.is_empty() {
             s.available.notify_waiters();
@@ -1710,6 +1760,29 @@ mod tests {
         (ConfirmTicket::new(move |ok| {
             let _ = tx.send(ok);
         }), rx)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn letters_wait_behind_others_only_while_those_can_still_leave() {
+        let mut l = Letters::new();
+        for seq in 0..OUT as u64 + 1 {
+            l.push(Entry { seq, msg: persistent("letter"), prio: 0, expires_ms: None, delivery_count: 0, redelivered: false, size: 1 }, Reason::Expired);
+        }
+        for _ in 0..20 {
+            if l.stuck() == OUT as u64 {
+                break;
+            }
+            assert!(l.moving());
+            // Each comes back at once: nobody took it.
+            while l.send().is_some() {}
+            while let Some((seq, a)) = l.next_answer() {
+                assert!(l.arrived(seq, a).is_none());
+            }
+            tokio::time::advance(Duration::from_secs(60)).await;
+        }
+        assert!(l.stuck() == OUT as u64 && !l.moving(), "the last one has no turn");
+        assert!(l.arrived(0, Arrived { done: true, ..Arrived::default() }).is_some());
+        assert!(l.moving(), "it has now");
     }
 
     #[tokio::test]

@@ -54,6 +54,16 @@ const POST: &[&str] = &[
 /// The most calls one embedding makes with a pre-process that takes one text a call (Bedrock's).
 pub const MAX_CALLS: usize = 32;
 
+/// The most bytes one call's body, URL and headers take once their placeholders are filled in:
+/// what a provider's answer may have.
+const MAX_FILLED: usize = http::MAX_RESPONSE;
+
+/// What a call's request is charged to the breaker under.
+const BREAKER_LABEL: &str = "<ml_connector>";
+
+/// How much of a body that isn't JSON its error quotes.
+const MAX_QUOTED: usize = 16 * 1024;
+
 /// A connector's calls a minute when nothing lowers it (the `custom` service's default), per
 /// connector (its key: every model on it shares the limit), through the inference client's
 /// limiter.
@@ -353,26 +363,32 @@ fn plain_text(v: &Value) -> String {
 }
 
 /// Fills `${<prefix>NAME}` from `values`; placeholders with no value are left as written.
-fn fill(template: &str, prefix: &str, values: &dyn Fn(&str) -> Option<String>) -> String {
+/// `left`: the bytes the call may still take ([`MAX_FILLED`]).
+fn fill(template: &str, prefix: &str, values: &dyn Fn(&str) -> Option<String>, left: &mut usize) -> EsResult<String> {
     let open = format!("${{{prefix}");
-    let mut out = String::with_capacity(template.len());
+    let mut out = String::new();
+    let mut push = |s: &str| {
+        *left = left.checked_sub(s.len()).ok_or_else(|| iae(format!("the connector's request is larger than [{MAX_FILLED}] bytes with its parameters filled in")))?;
+        out.push_str(s);
+        EsResult::Ok(())
+    };
     let mut rest = template;
     while let Some(i) = rest.find(&open) {
-        out.push_str(&rest[..i]);
+        push(&rest[..i])?;
         let after = &rest[i + open.len()..];
         match after.find('}').and_then(|end| values(&after[..end]).map(|v| (end, v))) {
             Some((end, v)) => {
-                out.push_str(&v);
+                push(&v)?;
                 rest = &after[end + 1..];
             }
             None => {
-                out.push_str(&open);
+                push(&open)?;
                 rest = after;
             }
         }
     }
-    out.push_str(rest);
-    out
+    push(rest)?;
+    Ok(out)
 }
 
 /// What a predict call gives the connector: the call's own `parameters`, over the connector's.
@@ -413,14 +429,22 @@ pub async fn predict(cluster: &Cluster, c: &Connector, input: Input<'_>, timeout
     for given in calls {
         let mut params = c.parameters.clone();
         params.extend(given);
-        let body = fill(&c.body, "parameters.", &|k| params.get(k).map(body_text));
+        let mut left = MAX_FILLED;
+        let body = fill(&c.body, "parameters.", &|k| params.get(k).map(body_text), &mut left)?;
+        // Until the provider has answered: what's sent and the client's copy of it, and the
+        // body's tree while it's checked.
+        let mut held = crate::breaker::Reservation::new(cluster.breakers.request(cluster, &cluster.state()));
+        held.add(2 * body.len() as u64, BREAKER_LABEL)?;
+        let tree = crate::api::remote::tree_cost(body.as_bytes());
+        held.add(tree, BREAKER_LABEL)?;
         if crate::json::parse(body.as_bytes()).ok().flatten().is_none() {
-            return Err(iae(format!("Invalid payload: {body}")));
+            return Err(iae(format!("Invalid payload: {}", &body[..body.floor_char_boundary(MAX_QUOTED)])));
         }
+        held.release(tree);
         // The URL and headers: the connector's own parameters and its credential only.
         let stored = |k: &str| c.parameters.get(k).map(plain_text);
         let secret = |k: &str| cred.get(k).map(plain_text);
-        let url = fill(&fill(&c.url, "parameters.", &stored), "credential.", &secret);
+        let url = fill(&fill(&c.url, "parameters.", &stored, &mut left)?, "credential.", &secret, &mut left)?;
         if url.contains("${") {
             return Err(iae(format!("the connector's URL [{}] names a parameter or credential it doesn't have", c.url)));
         }
@@ -429,8 +453,9 @@ pub async fn predict(cluster: &Cluster, c: &Connector, input: Input<'_>, timeout
             headers.push(("content-type".into(), "application/json".into()));
         }
         for (k, v) in &c.headers {
-            headers.push((k.clone(), fill(&fill(&plain_text(v), "parameters.", &stored), "credential.", &secret)));
+            headers.push((k.clone(), fill(&fill(&plain_text(v), "parameters.", &stored, &mut left)?, "credential.", &secret, &mut left)?));
         }
+        held.add(2 * (MAX_FILLED - left - body.len()) as u64, BREAKER_LABEL)?;
         let bytes = body.into_bytes();
         if c.sigv4 {
             headers.extend(sign(&url, &bytes, &c.parameters, &cred)?);
@@ -514,9 +539,10 @@ mod tests {
         let mut p = Map::new();
         p.insert("input".into(), Value::Arr(vec!["<a&b='c'=>".into(), "é\u{2028}\t/".into()]));
         p.insert("model".into(), "<m&=>é/".into());
-        let body = fill("{ \"input\": ${parameters.input}, \"model\": \"${parameters.model}\", \"x\": ${parameters.nope} }", "parameters.", &|k| p.get(k).map(body_text));
+        let filled = |template: &str, p: &Map| fill(template, "parameters.", &|k| p.get(k).map(body_text), &mut 10_000).unwrap();
+        let body = filled("{ \"input\": ${parameters.input}, \"model\": \"${parameters.model}\", \"x\": ${parameters.nope} }", &p);
         assert_eq!(body, "{ \"input\": [\"<a&b='c'=>\",\"é\\u2028\\t/\"], \"model\": \"<m&=>\\u00E9\\/\", \"x\": ${parameters.nope} }");
         p.insert("model".into(), "m\"2".into());
-        assert_eq!(fill("\"${parameters.model}\"", "parameters.", &|k| p.get(k).map(body_text)), "\"m\\\"2\"");
+        assert_eq!(filled("\"${parameters.model}\"", &p), "\"m\\\"2\"");
     }
 }

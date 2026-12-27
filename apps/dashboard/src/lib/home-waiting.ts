@@ -321,7 +321,7 @@ export interface InviteAsk {
 }
 
 /** Home's pill for each invite still to accept (`pending`): it goes to the invites page, where
- *  the email's link accepts it (the token is only in the email). */
+ *  it's answered (a project's by the email's link while the server takes nothing else). */
 export function invitePills(invites: InviteAsk[]): Attention[] {
   return invites
     .filter((i) => i.state === "pending")

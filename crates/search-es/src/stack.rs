@@ -16,6 +16,9 @@
 
 use std::cell::Cell;
 
+use search_codec::automaton::room;
+use search_index::query::patterns;
+
 /// Below this much free stack, the next level runs on a new thread. Generous because debug
 /// frames of the big parsers run to tens of KiB and a level may span several of them.
 pub const RED_ZONE: usize = 256 * 1024;
@@ -69,17 +72,25 @@ fn grow<R, F: FnOnce() -> R>(f: F) -> R {
     // thread-local references) across a level.
     unsafe impl<T> Send for AssertSend<T> {}
     let job = AssertSend(f);
-    // The request's dialect follows the work onto the continuation thread, and so does the CPU
-    // sink it's charged to (`search_index::cpu`).
+    // The request's dialect follows the work onto the continuation thread, and so do the CPU
+    // sink it's charged to (`search_index::cpu`), the room its automata are counted in and the
+    // search whose patterns they are.
     let opensearch = crate::opensearch::active();
     let sink = search_index::cpu::current();
+    let room = room::current();
+    let search = patterns::Scope::current();
     let out = std::thread::scope(|s| {
         let handle = std::thread::Builder::new()
             .name("search-deep".into())
             .stack_size(GROWN)
             .spawn_scoped(s, move || {
                 let job = job;
-                search_index::cpu::charge(sink, || AssertSend(crate::opensearch::with(opensearch, job.0)))
+                let _patterns = patterns::Scope::adopt(search);
+                let counted = || match room {
+                    Some(r) => room::within(r, job.0),
+                    None => (job.0)(),
+                };
+                search_index::cpu::charge(sink, || AssertSend(crate::opensearch::with(opensearch, counted)))
             })
             .expect("spawning a thread for deeply nested input");
         match handle.join() {
@@ -156,6 +167,27 @@ mod tests {
         if let Some(left) = left {
             assert!(left > 512 * 1024 && left <= GROWN, "{left}");
         }
+    }
+
+    /// A request's automata are counted where its other work is, on the continuation too.
+    #[test]
+    fn the_room_of_automata_crosses_the_continuation() {
+        struct Unasked;
+        impl room::Room for Unasked {
+            fn open(&self) -> Box<dyn room::Account> {
+                unreachable!()
+            }
+        }
+        assert!(room::within(std::sync::Arc::new(Unasked), || grow(room::is_open)));
+        assert!(!grow(room::is_open));
+    }
+
+    /// And a search asks for a pattern there as it does here.
+    #[test]
+    fn the_patterns_of_a_search_cross_the_continuation() {
+        let _search = patterns::Scope::enter();
+        let here = patterns::wildcard("a*", false).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&here, &grow(|| patterns::wildcard("a*", false).unwrap())));
     }
 
     #[test]

@@ -79,6 +79,8 @@ pub struct Sender {
     /// When the last standby status update came (timestamptz microseconds).
     pub reply_time: Option<i64>,
     pub slot: String,
+    /// wal_sender_timeout (ms; 0: none).
+    pub timeout: u64,
 }
 
 /// The cluster's replication state.
@@ -92,7 +94,13 @@ pub struct Repl {
     pub commit_ts: Option<commit_ts::CommitTs>,
     /// The open databases, by oid (to switch their change capture on and off).
     dbs: Mutex<HashMap<u32, Weak<Database>>>,
+    /// Held while the slots there are decide a database's change capture (`capture`, `slots_changed`).
+    capturing: Mutex<()>,
     pub senders: Mutex<Vec<Sender>>,
+    /// The server shuts down: walsenders end once their clients have everything (`drain`).
+    pub draining: std::sync::atomic::AtomicBool,
+    /// When that wait is given up (`hurry`).
+    give_up: Mutex<Option<std::time::Instant>>,
 }
 
 impl Repl {
@@ -105,8 +113,42 @@ impl Repl {
             origins,
             commit_ts: None,
             dbs: Mutex::new(HashMap::new()),
+            capturing: Mutex::new(()),
             senders: Mutex::new(Vec::new()),
+            draining: Default::default(),
+            give_up: Mutex::new(None),
         }
+    }
+
+    /// The server shuts down, its sessions over: every walsender sends what was committed, waits
+    /// until its client has confirmed it (WalSndDone) and ends. Clients that hang don't keep the
+    /// server: given up once none of them has got or confirmed anything for wal_sender_timeout (a
+    /// walsender blocked in a write doesn't see its own; a minute where it is off), or as `hurry`
+    /// says. Their slots keep what they haven't confirmed.
+    pub fn drain(&self) {
+        use std::time::{Duration, Instant};
+        self.draining.store(true, Ordering::SeqCst);
+        let at = |s: &Repl| s.senders.lock().iter().map(|x| (x.pid, x.sent_lsn, x.flush_lsn)).collect::<Vec<_>>();
+        let limit = self.senders.lock().iter().map(|x| if x.timeout == 0 { 60_000 } else { x.timeout }).max().unwrap_or(0);
+        let (mut seen, mut moved) = (at(self), Instant::now());
+        while !seen.is_empty() {
+            if moved.elapsed() > Duration::from_millis(limit) || self.give_up.lock().is_some_and(|t| Instant::now() >= t) {
+                tracing::warn!(walsenders = seen.len(), "shutting down with changes its subscribers haven't confirmed");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+            let now = at(self);
+            if now != seen {
+                (seen, moved) = (now, Instant::now());
+            }
+        }
+    }
+
+    /// `drain` waits no longer than this from now on (a fast shutdown).
+    pub fn hurry(&self, within: std::time::Duration) {
+        let t = std::time::Instant::now() + within;
+        let mut g = self.give_up.lock();
+        *g = Some(g.map_or(t, |x| x.min(t)));
     }
 
     pub fn with_commit_ts(mut self, on: bool) -> Repl {
@@ -153,14 +195,27 @@ impl Repl {
         self.dbs.lock().values().filter_map(Weak::upgrade).collect()
     }
 
+    /// Transactions of `db` that get an id from now on log their changes: a logical slot is being
+    /// made (it is among the slots already, `creating`).
+    pub fn capture(&self, db: &Database) {
+        let _one = self.capturing.lock();
+        db.log.capture.store(true, Ordering::SeqCst);
+    }
+
     /// Database `oid`'s slots changed: capture follows, and what no slot needs any more is
     /// removed.
     pub fn slots_changed(&self, oid: u32) {
         let Some(db) = self.open_db(oid) else { return };
-        let slots = self.slots.logical_in(oid);
-        if slots.is_empty() {
-            db.log.capture.store(false, Ordering::SeqCst);
-        }
+        let slots = {
+            // (The last slot's drop beside a new one's making: `capture` comes after this, or
+            // this finds the new one.)
+            let _one = self.capturing.lock();
+            let slots = self.slots.logical_in(oid);
+            if slots.is_empty() {
+                db.log.capture.store(false, Ordering::SeqCst);
+            }
+            slots
+        };
         db.log.wake();
         let upto = if slots.is_empty() {
             u64::MAX

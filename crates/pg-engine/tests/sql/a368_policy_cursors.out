@@ -1,0 +1,1296 @@
+> DROP ROLE IF EXISTS sc_u, sc_o
+NOTICE 00000: role "sc_u" does not exist, skipping
+NOTICE 00000: role "sc_o" does not exist, skipping
+-- DROP ROLE
+
+> CREATE ROLE sc_u
+-- CREATE ROLE
+
+> CREATE ROLE sc_o
+-- CREATE ROLE
+
+> CREATE FUNCTION sc_may(text) RETURNS bool LANGUAGE plpgsql STABLE COST 100 AS 'BEGIN RETURN $1 = ''me''; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION sc_tell(int) RETURNS bool LANGUAGE plpgsql COST 0.0001 AS 'BEGIN RETURN 1 / (CASE WHEN $1 > 10 THEN 0 ELSE 1 END) = 1; END'
+-- CREATE FUNCTION
+
+> CREATE TABLE sc_g (id int PRIMARY KEY)
+-- CREATE TABLE
+
+> INSERT INTO sc_g SELECT generate_series(1, 10)
+-- INSERT 0 10
+
+> CREATE TABLE sc_cheap (id int PRIMARY KEY, own text, x int)
+-- CREATE TABLE
+
+> INSERT INTO sc_cheap SELECT i, CASE WHEN i <= 10 THEN 'me' ELSE 'other' END, i FROM generate_series(1, 20) i
+-- INSERT 0 20
+
+> ALTER TABLE sc_cheap ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY p0 ON sc_cheap TO sc_u USING (id <= 10)
+-- CREATE POLICY
+
+> CREATE POLICY o ON sc_cheap TO sc_o USING (id > 0)
+-- CREATE POLICY
+
+> CREATE VIEW sc_vcheap AS SELECT * FROM sc_cheap
+-- CREATE VIEW
+
+> ALTER VIEW sc_vcheap OWNER TO sc_o
+-- ALTER VIEW
+
+> CREATE TABLE sc_costly (id int PRIMARY KEY, own text, x int)
+-- CREATE TABLE
+
+> INSERT INTO sc_costly SELECT i, CASE WHEN i <= 10 THEN 'me' ELSE 'other' END, i FROM generate_series(1, 20) i
+-- INSERT 0 20
+
+> ALTER TABLE sc_costly ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY p0 ON sc_costly TO sc_u USING (sc_may(own))
+-- CREATE POLICY
+
+> CREATE POLICY o ON sc_costly TO sc_o USING (id > 0)
+-- CREATE POLICY
+
+> CREATE VIEW sc_vcostly AS SELECT * FROM sc_costly
+-- CREATE VIEW
+
+> ALTER VIEW sc_vcostly OWNER TO sc_o
+-- ALTER VIEW
+
+> CREATE TABLE sc_eq (id int PRIMARY KEY, own text, x int)
+-- CREATE TABLE
+
+> INSERT INTO sc_eq SELECT i, CASE WHEN i <= 10 THEN 'me' ELSE 'other' END, i FROM generate_series(1, 20) i
+-- INSERT 0 20
+
+> ALTER TABLE sc_eq ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY p0 ON sc_eq TO sc_u USING (own = 'me')
+-- CREATE POLICY
+
+> CREATE POLICY o ON sc_eq TO sc_o USING (('me' = own))
+-- CREATE POLICY
+
+> CREATE VIEW sc_veq AS SELECT * FROM sc_eq
+-- CREATE VIEW
+
+> ALTER VIEW sc_veq OWNER TO sc_o
+-- ALTER VIEW
+
+> CREATE TABLE sc_sub (id int PRIMARY KEY, own text, x int)
+-- CREATE TABLE
+
+> INSERT INTO sc_sub SELECT i, CASE WHEN i <= 10 THEN 'me' ELSE 'other' END, i FROM generate_series(1, 20) i
+-- INSERT 0 20
+
+> ALTER TABLE sc_sub ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY p0 ON sc_sub TO sc_u USING (EXISTS (SELECT 1 FROM sc_g g WHERE g.id = sc_sub.id))
+-- CREATE POLICY
+
+> CREATE POLICY o ON sc_sub TO sc_o USING (id > 0)
+-- CREATE POLICY
+
+> CREATE VIEW sc_vsub AS SELECT * FROM sc_sub
+-- CREATE VIEW
+
+> ALTER VIEW sc_vsub OWNER TO sc_o
+-- ALTER VIEW
+
+> CREATE TABLE sc_two (id int PRIMARY KEY, own text, x int)
+-- CREATE TABLE
+
+> INSERT INTO sc_two SELECT i, CASE WHEN i <= 10 THEN 'me' ELSE 'other' END, i FROM generate_series(1, 20) i
+-- INSERT 0 20
+
+> ALTER TABLE sc_two ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY p0 ON sc_two TO sc_u USING (own = 'me')
+-- CREATE POLICY
+
+> CREATE POLICY p1 ON sc_two AS RESTRICTIVE TO sc_u USING ('me' = own AND sc_may(own))
+-- CREATE POLICY
+
+> CREATE POLICY o ON sc_two TO sc_o USING (id > 0)
+-- CREATE POLICY
+
+> CREATE VIEW sc_vtwo AS SELECT * FROM sc_two
+-- CREATE VIEW
+
+> ALTER VIEW sc_vtwo OWNER TO sc_o
+-- ALTER VIEW
+
+> GRANT ALL ON ALL TABLES IN SCHEMA public TO sc_u, sc_o
+-- GRANT
+
+> ANALYZE
+-- ANALYZE
+
+> SET ROLE sc_u
+-- SET
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c CURSOR FOR SELECT id FROM sc_cheap WHERE sc_tell(id)
+-- DECLARE CURSOR
+
+> FETCH 2 FROM c
+id:int4
+1
+2
+-- FETCH 2
+
+> FETCH ALL FROM c
+id:int4
+10
+3
+4
+5
+6
+7
+8
+9
+-- FETCH 8
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c SCROLL CURSOR FOR SELECT id FROM sc_cheap WHERE sc_tell(id)
+-- DECLARE CURSOR
+
+> FETCH 2 FROM c
+id:int4
+1
+2
+-- FETCH 2
+
+> FETCH BACKWARD 1 FROM c
+id:int4
+1
+-- FETCH 1
+
+> FETCH LAST FROM c
+id:int4
+10
+-- FETCH 1
+
+> FETCH ABSOLUTE 2 FROM c
+id:int4
+2
+-- FETCH 1
+
+> FETCH ALL FROM c
+id:int4
+10
+3
+4
+5
+6
+7
+8
+9
+-- FETCH 8
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c CURSOR FOR SELECT id, 10 / x FROM sc_cheap WHERE sc_tell(id) AND own = 'me' AND x > 2
+-- DECLARE CURSOR
+
+> FETCH 2 FROM c
+id:int4 | ?column?:int4
+3 | 3
+4 | 2
+-- FETCH 2
+
+> FETCH ALL FROM c
+id:int4 | ?column?:int4
+10 | 1
+5 | 2
+6 | 1
+7 | 1
+8 | 1
+9 | 1
+-- FETCH 6
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c SCROLL CURSOR FOR SELECT id, 10 / x FROM sc_cheap WHERE sc_tell(id) AND own = 'me' AND x > 2
+-- DECLARE CURSOR
+
+> FETCH 2 FROM c
+id:int4 | ?column?:int4
+3 | 3
+4 | 2
+-- FETCH 2
+
+> FETCH BACKWARD 1 FROM c
+id:int4 | ?column?:int4
+3 | 3
+-- FETCH 1
+
+> FETCH LAST FROM c
+id:int4 | ?column?:int4
+10 | 1
+-- FETCH 1
+
+> FETCH ABSOLUTE 2 FROM c
+id:int4 | ?column?:int4
+4 | 2
+-- FETCH 1
+
+> FETCH ALL FROM c
+id:int4 | ?column?:int4
+10 | 1
+5 | 2
+6 | 1
+7 | 1
+8 | 1
+9 | 1
+-- FETCH 6
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c CURSOR FOR SELECT id FROM sc_cheap WHERE sc_tell(id) LIMIT 4 OFFSET 1
+-- DECLARE CURSOR
+
+> FETCH 2 FROM c
+id:int4
+2
+3
+-- FETCH 2
+
+> FETCH ALL FROM c
+id:int4
+4
+5
+-- FETCH 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c SCROLL CURSOR FOR SELECT id FROM sc_cheap WHERE sc_tell(id) LIMIT 4 OFFSET 1
+-- DECLARE CURSOR
+
+> FETCH 2 FROM c
+id:int4
+2
+3
+-- FETCH 2
+
+> FETCH BACKWARD 1 FROM c
+id:int4
+2
+-- FETCH 1
+
+> FETCH LAST FROM c
+id:int4
+5
+-- FETCH 1
+
+> FETCH ABSOLUTE 2 FROM c
+id:int4
+3
+-- FETCH 1
+
+> FETCH ALL FROM c
+id:int4
+4
+5
+-- FETCH 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c CURSOR FOR SELECT id FROM sc_cheap WHERE sc_tell(id) FOR UPDATE
+-- DECLARE CURSOR
+
+> FETCH 3 FROM c
+id:int4
+1
+2
+3
+-- FETCH 3
+
+> UPDATE sc_cheap SET x = 0 WHERE CURRENT OF c
+-- UPDATE 1
+
+> SELECT id, x FROM sc_cheap WHERE x = 0 AND sc_tell(id)
+id:int4 | x:int4
+3 | 0
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c CURSOR FOR SELECT id FROM sc_costly WHERE sc_tell(id)
+-- DECLARE CURSOR
+
+> FETCH 2 FROM c
+id:int4
+1
+2
+-- FETCH 2
+
+> FETCH ALL FROM c
+id:int4
+10
+3
+4
+5
+6
+7
+8
+9
+-- FETCH 8
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c SCROLL CURSOR FOR SELECT id FROM sc_costly WHERE sc_tell(id)
+-- DECLARE CURSOR
+
+> FETCH 2 FROM c
+id:int4
+1
+2
+-- FETCH 2
+
+> FETCH BACKWARD 1 FROM c
+id:int4
+1
+-- FETCH 1
+
+> FETCH LAST FROM c
+id:int4
+10
+-- FETCH 1
+
+> FETCH ABSOLUTE 2 FROM c
+id:int4
+2
+-- FETCH 1
+
+> FETCH ALL FROM c
+id:int4
+10
+3
+4
+5
+6
+7
+8
+9
+-- FETCH 8
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c CURSOR FOR SELECT id, 10 / x FROM sc_costly WHERE sc_tell(id) AND own = 'me' AND x > 2
+-- DECLARE CURSOR
+
+> FETCH 2 FROM c
+id:int4 | ?column?:int4
+3 | 3
+4 | 2
+-- FETCH 2
+
+> FETCH ALL FROM c
+id:int4 | ?column?:int4
+10 | 1
+5 | 2
+6 | 1
+7 | 1
+8 | 1
+9 | 1
+-- FETCH 6
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c SCROLL CURSOR FOR SELECT id, 10 / x FROM sc_costly WHERE sc_tell(id) AND own = 'me' AND x > 2
+-- DECLARE CURSOR
+
+> FETCH 2 FROM c
+id:int4 | ?column?:int4
+3 | 3
+4 | 2
+-- FETCH 2
+
+> FETCH BACKWARD 1 FROM c
+id:int4 | ?column?:int4
+3 | 3
+-- FETCH 1
+
+> FETCH LAST FROM c
+id:int4 | ?column?:int4
+10 | 1
+-- FETCH 1
+
+> FETCH ABSOLUTE 2 FROM c
+id:int4 | ?column?:int4
+4 | 2
+-- FETCH 1
+
+> FETCH ALL FROM c
+id:int4 | ?column?:int4
+10 | 1
+5 | 2
+6 | 1
+7 | 1
+8 | 1
+9 | 1
+-- FETCH 6
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c CURSOR FOR SELECT id FROM sc_costly WHERE sc_tell(id) LIMIT 4 OFFSET 1
+-- DECLARE CURSOR
+
+> FETCH 2 FROM c
+id:int4
+2
+3
+-- FETCH 2
+
+> FETCH ALL FROM c
+id:int4
+4
+5
+-- FETCH 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c SCROLL CURSOR FOR SELECT id FROM sc_costly WHERE sc_tell(id) LIMIT 4 OFFSET 1
+-- DECLARE CURSOR
+
+> FETCH 2 FROM c
+id:int4
+2
+3
+-- FETCH 2
+
+> FETCH BACKWARD 1 FROM c
+id:int4
+2
+-- FETCH 1
+
+> FETCH LAST FROM c
+id:int4
+5
+-- FETCH 1
+
+> FETCH ABSOLUTE 2 FROM c
+id:int4
+3
+-- FETCH 1
+
+> FETCH ALL FROM c
+id:int4
+4
+5
+-- FETCH 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c CURSOR FOR SELECT id FROM sc_costly WHERE sc_tell(id) FOR UPDATE
+-- DECLARE CURSOR
+
+> FETCH 3 FROM c
+id:int4
+1
+2
+3
+-- FETCH 3
+
+> UPDATE sc_costly SET x = 0 WHERE CURRENT OF c
+-- UPDATE 1
+
+> SELECT id, x FROM sc_costly WHERE x = 0 AND sc_tell(id)
+id:int4 | x:int4
+3 | 0
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c CURSOR FOR SELECT id FROM sc_eq WHERE sc_tell(id)
+-- DECLARE CURSOR
+
+> FETCH 2 FROM c
+id:int4
+1
+2
+-- FETCH 2
+
+> FETCH ALL FROM c
+id:int4
+10
+3
+4
+5
+6
+7
+8
+9
+-- FETCH 8
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c SCROLL CURSOR FOR SELECT id FROM sc_eq WHERE sc_tell(id)
+-- DECLARE CURSOR
+
+> FETCH 2 FROM c
+id:int4
+1
+2
+-- FETCH 2
+
+> FETCH BACKWARD 1 FROM c
+id:int4
+1
+-- FETCH 1
+
+> FETCH LAST FROM c
+id:int4
+10
+-- FETCH 1
+
+> FETCH ABSOLUTE 2 FROM c
+id:int4
+2
+-- FETCH 1
+
+> FETCH ALL FROM c
+id:int4
+10
+3
+4
+5
+6
+7
+8
+9
+-- FETCH 8
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c CURSOR FOR SELECT id, 10 / x FROM sc_eq WHERE sc_tell(id) AND own = 'me' AND x > 2
+-- DECLARE CURSOR
+
+> FETCH 2 FROM c
+id:int4 | ?column?:int4
+3 | 3
+4 | 2
+-- FETCH 2
+
+> FETCH ALL FROM c
+id:int4 | ?column?:int4
+10 | 1
+5 | 2
+6 | 1
+7 | 1
+8 | 1
+9 | 1
+-- FETCH 6
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c SCROLL CURSOR FOR SELECT id, 10 / x FROM sc_eq WHERE sc_tell(id) AND own = 'me' AND x > 2
+-- DECLARE CURSOR
+
+> FETCH 2 FROM c
+id:int4 | ?column?:int4
+3 | 3
+4 | 2
+-- FETCH 2
+
+> FETCH BACKWARD 1 FROM c
+id:int4 | ?column?:int4
+3 | 3
+-- FETCH 1
+
+> FETCH LAST FROM c
+id:int4 | ?column?:int4
+10 | 1
+-- FETCH 1
+
+> FETCH ABSOLUTE 2 FROM c
+id:int4 | ?column?:int4
+4 | 2
+-- FETCH 1
+
+> FETCH ALL FROM c
+id:int4 | ?column?:int4
+10 | 1
+5 | 2
+6 | 1
+7 | 1
+8 | 1
+9 | 1
+-- FETCH 6
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c CURSOR FOR SELECT id FROM sc_eq WHERE sc_tell(id) LIMIT 4 OFFSET 1
+-- DECLARE CURSOR
+
+> FETCH 2 FROM c
+id:int4
+2
+3
+-- FETCH 2
+
+> FETCH ALL FROM c
+id:int4
+4
+5
+-- FETCH 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c SCROLL CURSOR FOR SELECT id FROM sc_eq WHERE sc_tell(id) LIMIT 4 OFFSET 1
+-- DECLARE CURSOR
+
+> FETCH 2 FROM c
+id:int4
+2
+3
+-- FETCH 2
+
+> FETCH BACKWARD 1 FROM c
+id:int4
+2
+-- FETCH 1
+
+> FETCH LAST FROM c
+id:int4
+5
+-- FETCH 1
+
+> FETCH ABSOLUTE 2 FROM c
+id:int4
+3
+-- FETCH 1
+
+> FETCH ALL FROM c
+id:int4
+4
+5
+-- FETCH 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c CURSOR FOR SELECT id FROM sc_eq WHERE sc_tell(id) FOR UPDATE
+-- DECLARE CURSOR
+
+> FETCH 3 FROM c
+id:int4
+1
+2
+3
+-- FETCH 3
+
+> UPDATE sc_eq SET x = 0 WHERE CURRENT OF c
+-- UPDATE 1
+
+> SELECT id, x FROM sc_eq WHERE x = 0 AND sc_tell(id)
+id:int4 | x:int4
+3 | 0
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c CURSOR FOR SELECT id FROM sc_sub WHERE sc_tell(id)
+-- DECLARE CURSOR
+
+> FETCH 2 FROM c
+id:int4
+1
+2
+-- FETCH 2
+
+> FETCH ALL FROM c
+id:int4
+10
+3
+4
+5
+6
+7
+8
+9
+-- FETCH 8
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c SCROLL CURSOR FOR SELECT id FROM sc_sub WHERE sc_tell(id)
+-- DECLARE CURSOR
+
+> FETCH 2 FROM c
+id:int4
+1
+2
+-- FETCH 2
+
+> FETCH BACKWARD 1 FROM c
+id:int4
+1
+-- FETCH 1
+
+> FETCH LAST FROM c
+id:int4
+10
+-- FETCH 1
+
+> FETCH ABSOLUTE 2 FROM c
+id:int4
+2
+-- FETCH 1
+
+> FETCH ALL FROM c
+id:int4
+10
+3
+4
+5
+6
+7
+8
+9
+-- FETCH 8
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c CURSOR FOR SELECT id, 10 / x FROM sc_sub WHERE sc_tell(id) AND own = 'me' AND x > 2
+-- DECLARE CURSOR
+
+> FETCH 2 FROM c
+id:int4 | ?column?:int4
+3 | 3
+4 | 2
+-- FETCH 2
+
+> FETCH ALL FROM c
+id:int4 | ?column?:int4
+10 | 1
+5 | 2
+6 | 1
+7 | 1
+8 | 1
+9 | 1
+-- FETCH 6
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c SCROLL CURSOR FOR SELECT id, 10 / x FROM sc_sub WHERE sc_tell(id) AND own = 'me' AND x > 2
+-- DECLARE CURSOR
+
+> FETCH 2 FROM c
+id:int4 | ?column?:int4
+3 | 3
+4 | 2
+-- FETCH 2
+
+> FETCH BACKWARD 1 FROM c
+id:int4 | ?column?:int4
+3 | 3
+-- FETCH 1
+
+> FETCH LAST FROM c
+id:int4 | ?column?:int4
+10 | 1
+-- FETCH 1
+
+> FETCH ABSOLUTE 2 FROM c
+id:int4 | ?column?:int4
+4 | 2
+-- FETCH 1
+
+> FETCH ALL FROM c
+id:int4 | ?column?:int4
+10 | 1
+5 | 2
+6 | 1
+7 | 1
+8 | 1
+9 | 1
+-- FETCH 6
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c CURSOR FOR SELECT id FROM sc_sub WHERE sc_tell(id) LIMIT 4 OFFSET 1
+-- DECLARE CURSOR
+
+> FETCH 2 FROM c
+id:int4
+2
+3
+-- FETCH 2
+
+> FETCH ALL FROM c
+id:int4
+4
+5
+-- FETCH 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c SCROLL CURSOR FOR SELECT id FROM sc_sub WHERE sc_tell(id) LIMIT 4 OFFSET 1
+-- DECLARE CURSOR
+
+> FETCH 2 FROM c
+id:int4
+2
+3
+-- FETCH 2
+
+> FETCH BACKWARD 1 FROM c
+id:int4
+2
+-- FETCH 1
+
+> FETCH LAST FROM c
+id:int4
+5
+-- FETCH 1
+
+> FETCH ABSOLUTE 2 FROM c
+id:int4
+3
+-- FETCH 1
+
+> FETCH ALL FROM c
+id:int4
+4
+5
+-- FETCH 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c CURSOR FOR SELECT id FROM sc_sub WHERE sc_tell(id) FOR UPDATE
+-- DECLARE CURSOR
+
+> FETCH 3 FROM c
+id:int4
+1
+2
+3
+-- FETCH 3
+
+> UPDATE sc_sub SET x = 0 WHERE CURRENT OF c
+-- UPDATE 1
+
+> SELECT id, x FROM sc_sub WHERE x = 0 AND sc_tell(id)
+id:int4 | x:int4
+3 | 0
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c CURSOR FOR SELECT id FROM sc_two WHERE sc_tell(id)
+-- DECLARE CURSOR
+
+> FETCH 2 FROM c
+id:int4
+1
+2
+-- FETCH 2
+
+> FETCH ALL FROM c
+id:int4
+10
+3
+4
+5
+6
+7
+8
+9
+-- FETCH 8
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c SCROLL CURSOR FOR SELECT id FROM sc_two WHERE sc_tell(id)
+-- DECLARE CURSOR
+
+> FETCH 2 FROM c
+id:int4
+1
+2
+-- FETCH 2
+
+> FETCH BACKWARD 1 FROM c
+id:int4
+1
+-- FETCH 1
+
+> FETCH LAST FROM c
+id:int4
+10
+-- FETCH 1
+
+> FETCH ABSOLUTE 2 FROM c
+id:int4
+2
+-- FETCH 1
+
+> FETCH ALL FROM c
+id:int4
+10
+3
+4
+5
+6
+7
+8
+9
+-- FETCH 8
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c CURSOR FOR SELECT id, 10 / x FROM sc_two WHERE sc_tell(id) AND own = 'me' AND x > 2
+-- DECLARE CURSOR
+
+> FETCH 2 FROM c
+id:int4 | ?column?:int4
+3 | 3
+4 | 2
+-- FETCH 2
+
+> FETCH ALL FROM c
+id:int4 | ?column?:int4
+10 | 1
+5 | 2
+6 | 1
+7 | 1
+8 | 1
+9 | 1
+-- FETCH 6
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c SCROLL CURSOR FOR SELECT id, 10 / x FROM sc_two WHERE sc_tell(id) AND own = 'me' AND x > 2
+-- DECLARE CURSOR
+
+> FETCH 2 FROM c
+id:int4 | ?column?:int4
+3 | 3
+4 | 2
+-- FETCH 2
+
+> FETCH BACKWARD 1 FROM c
+id:int4 | ?column?:int4
+3 | 3
+-- FETCH 1
+
+> FETCH LAST FROM c
+id:int4 | ?column?:int4
+10 | 1
+-- FETCH 1
+
+> FETCH ABSOLUTE 2 FROM c
+id:int4 | ?column?:int4
+4 | 2
+-- FETCH 1
+
+> FETCH ALL FROM c
+id:int4 | ?column?:int4
+10 | 1
+5 | 2
+6 | 1
+7 | 1
+8 | 1
+9 | 1
+-- FETCH 6
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c CURSOR FOR SELECT id FROM sc_two WHERE sc_tell(id) LIMIT 4 OFFSET 1
+-- DECLARE CURSOR
+
+> FETCH 2 FROM c
+id:int4
+2
+3
+-- FETCH 2
+
+> FETCH ALL FROM c
+id:int4
+4
+5
+-- FETCH 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c SCROLL CURSOR FOR SELECT id FROM sc_two WHERE sc_tell(id) LIMIT 4 OFFSET 1
+-- DECLARE CURSOR
+
+> FETCH 2 FROM c
+id:int4
+2
+3
+-- FETCH 2
+
+> FETCH BACKWARD 1 FROM c
+id:int4
+2
+-- FETCH 1
+
+> FETCH LAST FROM c
+id:int4
+5
+-- FETCH 1
+
+> FETCH ABSOLUTE 2 FROM c
+id:int4
+3
+-- FETCH 1
+
+> FETCH ALL FROM c
+id:int4
+4
+5
+-- FETCH 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c CURSOR FOR SELECT id FROM sc_two WHERE sc_tell(id) FOR UPDATE
+-- DECLARE CURSOR
+
+> FETCH 3 FROM c
+id:int4
+1
+2
+3
+-- FETCH 3
+
+> UPDATE sc_two SET x = 0 WHERE CURRENT OF c
+-- UPDATE 1
+
+> SELECT id, x FROM sc_two WHERE x = 0 AND sc_tell(id)
+id:int4 | x:int4
+3 | 0
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> EXPLAIN (COSTS OFF) SELECT * FROM sc_eq a JOIN sc_veq b ON b.id = a.id
+QUERY PLAN:text
+Seq Scan on sc_eq
+  Filter: (own = 'me'::text)
+-- EXPLAIN
+
+> SELECT count(*) FROM sc_eq a JOIN sc_veq b ON b.id = a.id WHERE sc_tell(a.id) AND a.own = 'me'
+count:int8
+10
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT * FROM sc_veq a JOIN sc_eq b ON b.id = a.id
+QUERY PLAN:text
+Seq Scan on sc_eq
+  Filter: (own = 'me'::text)
+-- EXPLAIN
+
+> SELECT count(*) FROM sc_veq a JOIN sc_eq b ON b.id = a.id WHERE sc_tell(a.id) AND a.own = 'me'
+count:int8
+10
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT * FROM sc_two a JOIN sc_vtwo b ON b.id = a.id
+QUERY PLAN:text
+Seq Scan on sc_two
+  Filter: ((id > 0) AND (own = 'me'::text) AND sc_may(own))
+-- EXPLAIN
+
+> SELECT count(*) FROM sc_two a JOIN sc_vtwo b ON b.id = a.id WHERE sc_tell(a.id) AND a.own = 'me'
+count:int8
+10
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT * FROM sc_two a JOIN sc_two b ON b.id = a.id
+QUERY PLAN:text
+Seq Scan on sc_two b
+  Filter: ((own = 'me'::text) AND sc_may(own))
+-- EXPLAIN
+
+> SELECT count(*) FROM sc_two a JOIN sc_two b ON b.id = a.id WHERE sc_tell(a.id) AND a.own = 'me'
+count:int8
+10
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT * FROM sc_veq a JOIN sc_veq b ON b.id = a.id
+QUERY PLAN:text
+Seq Scan on sc_eq
+  Filter: (own = 'me'::text)
+-- EXPLAIN
+
+> SELECT count(*) FROM sc_veq a JOIN sc_veq b ON b.id = a.id WHERE sc_tell(a.id) AND a.own = 'me'
+count:int8
+10
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT * FROM sc_costly a JOIN sc_vcostly b ON b.id = a.id
+QUERY PLAN:text
+Seq Scan on sc_costly
+  Filter: ((id > 0) AND sc_may(own))
+-- EXPLAIN
+
+> SELECT count(*) FROM sc_costly a JOIN sc_vcostly b ON b.id = a.id WHERE sc_tell(a.id) AND a.own = 'me'
+count:int8
+10
+-- SELECT 1
+
+> RESET ROLE
+-- RESET
+
+> DROP VIEW sc_vcheap, sc_vcostly, sc_veq, sc_vsub, sc_vtwo
+-- DROP VIEW
+
+> DROP TABLE sc_cheap, sc_costly, sc_eq, sc_sub, sc_two, sc_g
+-- DROP TABLE
+
+> DROP FUNCTION sc_may(text), sc_tell(int)
+-- DROP FUNCTION
+
+> DROP ROLE sc_u, sc_o
+-- DROP ROLE
+

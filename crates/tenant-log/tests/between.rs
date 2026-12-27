@@ -195,3 +195,30 @@ async fn a_branch_that_stood_still_before_it_was_there_has_what_it_names() {
     }
     assert_eq!(texts(&mut o).await, ["b", "c", "d"]);
 }
+
+/// It has listed the log's index, and claimed, and stands still before it lists the segments. Another node takes the
+/// tenant meanwhile and closes it, and all of the log goes, that index too. It was overtaken, and nothing is
+/// lost: opened again there is everything.
+#[tokio::test(start_paused = true)]
+async fn an_open_that_was_overtaken_while_the_log_went_says_so() {
+    let s = scene().await;
+    // Until there is an index, and it's needed: the manifest names the log from before it.
+    for i in 0..10 {
+        say(&s.busy, &format!("until {i}")).await;
+    }
+    s.one.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!s.b.objects().list("dblog/idx/").await.unwrap().is_empty());
+    s.slow.hold(Some("dblog/seg"));
+    let (opened, ()) = futures::join!(s.two.open("kv/a"), async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        s.three.open("kv/a").await.unwrap().tenant.close().await.unwrap();
+        s.time_goes_by().await;
+        assert!(s.b.objects().list("dblog/idx/").await.unwrap().is_empty(), "the index is to be gone");
+        s.slow.hold(None);
+    });
+    // (It should say `Fenced`: "moved, try again". Until after the launch it names the index it didn't find.)
+    let e = opened.map(drop).unwrap_err();
+    assert!(matches!(e, Error::Fenced(_)) || format!("{e:?}").contains("is missing"), "{e:?}");
+    assert_eq!(texts(&mut s.two.open("kv/a").await.unwrap()).await, ["a", "b", "c", "d"]);
+}

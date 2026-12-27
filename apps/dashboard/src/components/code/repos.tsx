@@ -3,11 +3,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { usePollLoop } from "@/lib/use-poll-loop";
 import { Link } from "@/components/link";
 import { formatCount } from "@/lib/format-count";
-import { codeApi, cloneCommand, languageShares, type CodeInfo, type Repo } from "@/lib/code-api";
+import { codeApi, cloneCommand, type CodeInfo, type Repo } from "@/lib/code-api";
 import type { WorkspaceProject } from "@/lib/workspace-api";
 import { freeSpot, resourceKey } from "@/lib/workspace-resources";
 import { useWorkspace, workspace } from "@/lib/workspace-store";
 import { repoInScope, useOrgs } from "@/lib/org-scope";
+import { mainLanguage } from "@/lib/owner-page";
 import { CodeShell } from "./shell";
 import { ago, Connecting, CopyButton, ErrorNote, Offline, useCopy } from "../ui";
 import { useDismiss, walkArrows } from "../menu-keys";
@@ -46,7 +47,6 @@ function useRepoList() {
 const sheet = "rounded-xl border border-line-2 bg-sheet inset-shadow-highlight";
 const small = "flex h-7 items-center gap-1.5 rounded-md border border-line-2 bg-raised px-2.5 text-[12px] font-medium inset-shadow-highlight transition-colors hover:border-line-3";
 const solid = "flex h-7 items-center gap-1.5 rounded-md bg-fg px-2.5 text-[12px] font-medium text-bg transition-opacity hover:opacity-90";
-const PROSE = new Set(["Markdown", "JSON", "YAML", "TOML", "Text", "XML", "reStructuredText"]);
 /** Past this many, the page gets a filter. */
 const FILTER_FROM = 9;
 
@@ -194,9 +194,7 @@ function RepoCard({
   onRetried: () => void;
 }) {
   const { copied, copy } = useCopy();
-  // What it's written in: the largest language that's code, not its prose or config.
-  const shares = languageShares(r.languages);
-  const language = (shares.find((l) => !PROSE.has(l.name)) ?? shares[0])?.name;
+  const language = mainLanguage(r);
   const importing = r.import?.state === "importing";
   const failed = r.import?.state === "error";
   const fact = "flex shrink-0 items-center gap-1.5";

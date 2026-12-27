@@ -24,6 +24,9 @@ class Schema:
             o += [f"CREATE INDEX ON {t} ({c})" for c in r.sample(["a", "b", "c, a", "b, c"], r.choice([0, 0, 1, 2]))]
             if r.random() < .5:
                 o.append(f"ANALYZE {t}")
+        if r.random() < .5:
+            # (Each column of a type of its own: a value read by another's number is an error of the checked build, deepen::assert_numbered.)
+            o = [q.replace("a int, b int, c int", "a int, b bigint, c smallint") for q in o]
         return o
 
 

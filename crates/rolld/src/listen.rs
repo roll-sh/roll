@@ -22,24 +22,47 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use tokio::net::{TcpListener, TcpSocket};
 
-/// The API's listener. The load balancer's health checks (`/healthz`) come in on it with a PROXY
-/// protocol header in front, everyone else's requests without one.
-pub struct Api(pub TcpListener);
+/// The API's listener, until `drain` stops it: then it lets go of the socket and takes nothing
+/// more, and what it took is counted on `drain` until it ends. The load balancer's health checks
+/// (`/healthz`) come in on it with a PROXY protocol header in front, everyone else's requests
+/// without one.
+pub struct Api {
+    socket: Option<(TcpListener, roll_edge::drain::Listening)>,
+    drain: roll_edge::Drain,
+}
+
+impl Api {
+    pub fn new(listener: TcpListener, drain: roll_edge::Drain) -> Self {
+        Self { socket: Some((listener, drain.listening())), drain }
+    }
+}
 
 impl axum::serve::Listener for Api {
     type Io = roll_edge::proxy_protocol::SkipHeader<tokio::net::TcpStream>;
     type Addr = SocketAddr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        let (tcp, peer) = axum::serve::Listener::accept(&mut self.0).await;
-        // No Nagle: a WebSocket's small frames (a gateway's `open`, roll code's events) would
-        // otherwise wait for the peer's delayed ACK.
-        let _ = tcp.set_nodelay(true);
-        (roll_edge::proxy_protocol::SkipHeader::new(tcp), peer)
+        if let Some((listener, _)) = &mut self.socket {
+            tokio::select! {
+                biased;
+                _ = self.drain.refusing() => {}
+                (tcp, peer) = axum::serve::Listener::accept(listener) => {
+                    // No Nagle: a WebSocket's small frames (a gateway's `open`, roll code's events)
+                    // would otherwise wait for the peer's delayed ACK.
+                    let _ = tcp.set_nodelay(true);
+                    return (roll_edge::proxy_protocol::SkipHeader::new(tcp).counted(self.drain.opened()), peer);
+                }
+            }
+        }
+        self.socket = None;
+        std::future::pending().await
     }
 
     fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        self.0.local_addr()
+        match &self.socket {
+            Some((listener, _)) => listener.local_addr(),
+            None => Err(std::io::ErrorKind::NotConnected.into()),
+        }
     }
 }
 

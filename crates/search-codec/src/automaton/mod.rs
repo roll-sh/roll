@@ -17,12 +17,16 @@
 //!   i.e. optimal-string-alignment distance) after an exact prefix.
 //! - [`Dfa::wildcard`] implements Lucene's `WildcardQuery` syntax.
 //! - [`regexp`] parses Lucene's `RegExp` syntax (with its flags) into the same NFA.
+//!
+//! What building and keeping them takes is counted by whoever opens a [`room`] for it.
 
 mod casefold;
 mod cp;
 pub mod dfa;
 pub mod nfa;
 pub mod regexp;
+pub mod room;
+pub mod steps;
 
 pub use dfa::{Budget, Dfa, TooComplex};
 

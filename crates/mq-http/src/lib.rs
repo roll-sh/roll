@@ -204,7 +204,8 @@ async fn follow_webhooks(api: Weak<HttpApi>, mut events: tokio::sync::broadcast:
     }
 }
 
-/// The broker draining (shutdown, rolling upgrade) ends long-polls, streams and webhooks.
+/// The broker draining (shutdown, rolling upgrade) ends long-polls, streams and webhooks. Other
+/// requests go on being answered: the edge in front still has connections to bring some.
 async fn watch_drain(api: Weak<HttpApi>) {
     let Some((broker, mut stop)) = api.upgrade().map(|a| (a.broker.clone(), a.stop_rx())) else { return };
     loop {
@@ -269,7 +270,7 @@ async fn awake(State(api): State<Arc<HttpApi>>, req: axum::extract::Request, nex
     next.run(req).await
 }
 
-/// Bind `config.listen` and serve until [`HttpApi::shutdown`].
+/// Bind `config.listen` and serve ([`serve_api`]).
 pub async fn serve(broker: Arc<Broker>, config: Config) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(config.listen).await.with_context(|| format!("bind {}", config.listen))?;
     serve_listener(broker, listener, config).await
@@ -281,14 +282,14 @@ pub async fn serve_listener(broker: Arc<Broker>, listener: tokio::net::TcpListen
     serve_api(api, listener).await
 }
 
-/// Serve a started [`HttpApi`] on a bound listener until it shuts down.
+/// Serve a started [`HttpApi`] on a bound listener, through its shutdown too: ending would read as
+/// the listener failing, and whoever runs it stops on its own schedule.
 pub async fn serve_api(api: Arc<HttpApi>, listener: tokio::net::TcpListener) -> anyhow::Result<()> {
     let addr = listener.local_addr()?;
     info!(%addr, "http messaging api listening");
     api.broker.listeners.write().push(mq_core::broker::Listener { protocol: "http".into(), port: addr.port(), ip_address: addr.ip().to_string() });
-    let mut stop = api.stop_rx();
     let app = router(api).into_make_service_with_connect_info::<SocketAddr>();
-    let r = axum::serve(listener, app).with_graceful_shutdown(async move { push::stopped(&mut stop).await }).await;
+    let r = axum::serve(listener, app).await;
     if let Err(e) = &r {
         warn!(error = %e, "http messaging api stopped");
     }

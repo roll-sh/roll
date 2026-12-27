@@ -227,6 +227,9 @@ fn queue_json(c: &QueuesControl, q: &QueueRef, dlqs: &HashSet<String>) -> Value 
     let leaving = s.leaving.load(Ordering::Relaxed);
     if leaving > 0 {
         v["messages_leaving"] = leaving.into();
+        if let Some(why) = mq_core::pace::reason(s) {
+            v["messages_leaving_wait"] = why.into();
+        }
     }
     v
 }

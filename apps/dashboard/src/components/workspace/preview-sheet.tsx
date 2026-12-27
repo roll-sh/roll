@@ -521,6 +521,12 @@ export function PreviewSheet({
                 . A rule in the masking settings, or <code className="font-mono text-[12.5px]">keep</code>, says otherwise.
               </p>
             )}
+            {p.masks_kept && p.masks_kept.length > 0 && (
+              <p className="mb-1.5 text-[13px] break-words text-soft">
+                Hidden as in the database, which hides more of these than the masking rules:{" "}
+                <span className="font-mono text-[12.5px] text-fg">{p.masks_kept.map((m) => m.column).join(", ")}</span>. To show more in the next preview, change it on the database.
+              </p>
+            )}
             {p.resources.length ? (
               <div className="rounded-xl border border-line-2 bg-raised inset-shadow-highlight">
                 {p.resources.map((r) => {

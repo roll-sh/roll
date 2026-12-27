@@ -585,17 +585,40 @@ fn timestamp_range(q: &Value) -> Option<Value> {
 /// A `where` condition as a query: `(query, exact)`, where `exact` means the query keeps
 /// exactly the rows the condition does. `None` when no superset query exists. Text fields
 /// stay in memory (their comparisons are on the whole value, the index has tokens).
+/// Recurses once per level of `e` (bounded by the parser's expression depth), never along a
+/// chain.
 fn to_dsl(e: &Expr, fields: &Fields) -> Option<(Value, bool)> {
+    crate::stack::maybe_grow(|| to_dsl_at(e, fields))
+}
+
+/// The operands of a chain of `op` (`and` or `or`), in order.
+fn operands(e: &Expr, op: Op) -> Vec<&Expr> {
+    let (mut out, mut todo) = (Vec::new(), vec![e]);
+    while let Some(e) = todo.pop() {
+        match &e.kind {
+            E::Bin(o, a, b) if *o == op => todo.extend([&**b, &**a]),
+            _ => out.push(e),
+        }
+    }
+    out
+}
+
+fn to_dsl_at(e: &Expr, fields: &Fields) -> Option<(Value, bool)> {
     match &e.kind {
-        E::Bin(Op::And, a, b) => match (to_dsl(a, fields), to_dsl(b, fields)) {
-            (Some((x, ex)), Some((y, ey))) => Some((crate::obj! { "bool" => crate::obj! { "filter" => crate::arr![x, y] } }, ex && ey)),
-            (Some((x, _)), None) | (None, Some((x, _))) => Some((x, false)),
-            (None, None) => None,
-        },
-        E::Bin(Op::Or, a, b) => {
-            let (x, ex) = to_dsl(a, fields)?;
-            let (y, ey) = to_dsl(b, fields)?;
-            Some((crate::obj! { "bool" => crate::obj! { "should" => crate::arr![x, y], "minimum_should_match" => 1 } }, ex && ey))
+        E::Bin(Op::And, ..) => {
+            let parts: Vec<_> = operands(e, Op::And).into_iter().map(|x| to_dsl(x, fields)).collect();
+            let exact = parts.iter().all(|p| matches!(p, Some((_, true))));
+            let mut qs: Vec<Value> = parts.into_iter().flatten().map(|(q, _)| q).collect();
+            match qs.len() {
+                0 | 1 => qs.pop().map(|q| (q, exact)),
+                _ => Some((crate::obj! { "bool" => crate::obj! { "filter" => Value::Arr(qs) } }, exact)),
+            }
+        }
+        E::Bin(Op::Or, ..) => {
+            let parts = operands(e, Op::Or).into_iter().map(|x| to_dsl(x, fields)).collect::<Option<Vec<_>>>()?;
+            let exact = parts.iter().all(|(_, x)| *x);
+            let qs = parts.into_iter().map(|(q, _)| q).collect();
+            Some((crate::obj! { "bool" => crate::obj! { "should" => Value::Arr(qs), "minimum_should_match" => 1 } }, exact))
         }
         E::Not(x) => match to_dsl(x, fields)? {
             (q, true) => Some((crate::obj! { "bool" => crate::obj! { "must_not" => crate::arr![q] } }, true)),
@@ -731,10 +754,28 @@ async fn scan(cluster: &Cluster, target: &str, indices: &[String], query: &Value
 
 /// The `search` command's terms as a query: comparisons and free text as `query_string`
 /// syntax, time modifiers as ranges on `@timestamp`.
+/// Recurses as [`to_dsl`] does.
 fn search_query(s: &Search) -> EsResult<Value> {
+    crate::stack::maybe_grow(|| search_query_at(s))
+}
+
+/// The queries of a chain of `and`s (or of `or`s), in order.
+fn search_operands(s: &Search, and: bool) -> EsResult<Value> {
+    let (mut out, mut todo) = (Vec::new(), vec![s]);
+    while let Some(s) = todo.pop() {
+        match s {
+            Search::And(a, b) if and => todo.extend([&**b, &**a]),
+            Search::Or(a, b) if !and => todo.extend([&**b, &**a]),
+            _ => out.push(search_query(s)?),
+        }
+    }
+    Ok(Value::Arr(out))
+}
+
+fn search_query_at(s: &Search) -> EsResult<Value> {
     Ok(match s {
-        Search::And(a, b) => crate::obj! { "bool" => crate::obj! { "filter" => crate::arr![search_query(a)?, search_query(b)?] } },
-        Search::Or(a, b) => crate::obj! { "bool" => crate::obj! { "should" => crate::arr![search_query(a)?, search_query(b)?], "minimum_should_match" => 1 } },
+        Search::And(..) => crate::obj! { "bool" => crate::obj! { "filter" => search_operands(s, true)? } },
+        Search::Or(..) => crate::obj! { "bool" => crate::obj! { "should" => search_operands(s, false)?, "minimum_should_match" => 1 } },
         Search::Not(a) => crate::obj! { "bool" => crate::obj! { "must_not" => crate::arr![search_query(a)?] } },
         Search::Earliest(t) => crate::obj! { "range" => crate::obj! { "@timestamp" => crate::obj! { "gte" => time_modifier(t) } } },
         Search::Latest(t) => crate::obj! { "range" => crate::obj! { "@timestamp" => crate::obj! { "lte" => time_modifier(t) } } },
@@ -833,6 +874,8 @@ pub enum C {
     And(Box<C>, Box<C>),
     Or(Box<C>, Box<C>),
     Xor(Box<C>, Box<C>),
+    /// `x >= lo AND x <= hi`, with `x` read once.
+    Between(Box<C>, Box<C>, Box<C>),
     In(Box<C>, Vec<C>, bool),
     IsNull(Box<C>, bool),
     Call(&'static func::Def, Vec<C>, Vec<Ty>),
@@ -982,7 +1025,7 @@ fn compile_at(e: &Expr, sc: &Scope<'_>) -> EsResult<Typed> {
         }
         E::Between(x, lo, hi, not) => {
             let (x, lo, hi) = (compile(x, sc)?, compile(lo, sc)?, compile(hi, sc)?);
-            let c = C::And(Box::new(C::Cmp(Op::Ge, Box::new(x.c.clone()), Box::new(lo.c))), Box::new(C::Cmp(Op::Le, Box::new(x.c), Box::new(hi.c))));
+            let c = C::Between(Box::new(x.c), Box::new(lo.c), Box::new(hi.c));
             Typed { c: if *not { C::Not(Box::new(c)) } else { c }, ty: Ty::Bool }
         }
         E::IsNull(x, not) => {
@@ -1128,11 +1171,11 @@ fn eval_at(c: &C, row: &[Val]) -> EsResult<Val> {
             Val::Bool(b) => Val::Bool(!b),
             _ => Val::Null,
         },
-        C::And(a, b) => match (eval(a, row)?.as_bool(), eval(b, row)?.as_bool()) {
-            (Some(false), _) | (_, Some(false)) => Val::Bool(false),
-            (Some(true), Some(true)) => Val::Bool(true),
-            _ => Val::Null,
-        },
+        C::And(a, b) => both(eval(a, row)?.as_bool(), eval(b, row)?.as_bool()),
+        C::Between(x, lo, hi) => {
+            let x = eval(x, row)?;
+            both(compare(Op::Ge, &x, &eval(lo, row)?).as_bool(), compare(Op::Le, &x, &eval(hi, row)?).as_bool())
+        }
         C::Or(a, b) => match (eval(a, row)?.as_bool(), eval(b, row)?.as_bool()) {
             (Some(true), _) | (_, Some(true)) => Val::Bool(true),
             (Some(false), Some(false)) => Val::Bool(false),
@@ -1177,6 +1220,15 @@ fn eval_at(c: &C, row: &[Val]) -> EsResult<Val> {
         C::Cast(x, from, to) => func::cast(eval(x, row)?, *from, *to),
         C::Span(x, len, unit, ty) => span(eval(x, row)?, *len, unit, *ty),
     })
+}
+
+/// `AND`: false when either side is, null when it can't tell.
+fn both(a: Option<bool>, b: Option<bool>) -> Val {
+    match (a, b) {
+        (Some(false), _) | (_, Some(false)) => Val::Bool(false),
+        (Some(true), Some(true)) => Val::Bool(true),
+        _ => Val::Null,
+    }
 }
 
 /// Comparison with PPL's coercions: numbers numerically, a string against a number as a
@@ -2198,6 +2250,23 @@ mod tests {
         assert_eq!(arith_type(Op::Div, Ty::Int, Ty::Int, true), Ty::Int);
         assert_eq!(arith_type(Op::Div, Ty::Int, Ty::Int, false), Ty::Double);
         assert_eq!(arith_type(Op::Add, Ty::Float, Ty::Int, true), Ty::Float);
+    }
+
+    #[test]
+    fn between_reads_its_operand_once() {
+        let s = Settings { size_limit: 10, legacy: true, now: NaiveDateTime::default(), src: Arc::from("") };
+        let cols = [Col { name: "n".into(), ty: Ty::Int, hidden: false }];
+        let answers = |cond: &str| -> Vec<Option<bool>> {
+            let q = super::super::parser::parse(&format!("source=t | where {cond}")).unwrap();
+            let Cmd::Where(e) = &q.cmds[0] else { panic!() };
+            let c = compile(e, &Scope { cols: &cols, fields: &Fields::default(), s: &s }).unwrap();
+            assert_eq!(c.ty, Ty::Bool);
+            [Val::Int(1), Val::Int(2), Val::Int(5), Val::Null].iter().map(|n| eval(&c.c, std::slice::from_ref(n)).unwrap().as_bool()).collect()
+        };
+        assert_eq!(answers("n between 2 and 4"), [Some(false), Some(true), Some(false), None]);
+        assert_eq!(answers("n not between 2 and 4"), [Some(true), Some(false), Some(true), None]);
+        assert_eq!(answers("n + 1 between 2 and n * 2"), [Some(true), Some(true), Some(true), None]);
+        assert_eq!(answers("n between null and 2"), [None, None, Some(false), None]);
     }
 
     #[test]

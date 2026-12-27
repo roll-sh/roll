@@ -1,0 +1,69 @@
+> create type inr as (a int, r regclass, c cidr)
+-- CREATE TYPE
+
+> create type rr as range (subtype = inr)
+-- CREATE TYPE
+
+> create type cr as range (subtype = cidr)
+-- CREATE TYPE
+
+> create type gr as range (subtype = regclass)
+-- CREATE TYPE
+
+> create type vr as range (subtype = int2vector)
+-- CREATE TYPE
+
+> create type nr as range (subtype = numeric)
+-- CREATE TYPE
+
+> create type br as range (subtype = bit(3))
+-- CREATE TYPE
+
+> create domain dc as cidr
+-- CREATE DOMAIN
+
+> create type dr as range (subtype = dc)
+-- CREATE TYPE
+
+> create table t (r rr, c cr, g gr, v vr, d dr, ca cr[], ga gr[], cm cr_multirange, m gr_multirange)
+-- CREATE TABLE
+
+> insert into t values (rr(row(1,'pg_class','1.2.3.4')::inr, null), cr('1.2.3.4', '1.2.3.5'), gr('pg_type', 'pg_class'), vr('1 2', '1 3'), dr('1.2.3.4', null), array[cr('1.2.3.4', null)], array[gr('pg_type', null)], cr_multirange(cr('1.2.3.4', null)), gr_multirange(gr('pg_type', null)))
+-- INSERT 0 1
+
+> select * from t
+r:user | c:user | g:user | v:user | d:user | ca:user | ga:user | cm:user | m:user
+["(1,pg_class,1.2.3.4/32)",) | [1.2.3.4/32,1.2.3.5/32) | [pg_type,pg_class) | ["1 2","1 3") | [1.2.3.4/32,) | {"[1.2.3.4/32,)"} | {"[pg_type,)"} | {[1.2.3.4/32,)} | {[pg_type,)}
+-- SELECT 1
+
+> select cr('1.2.3.4', '1.2.3.5') q, gr('pg_type', 'pg_class') g, array[gr('pg_type', null)] ga, row(cr('1.2.3.4', null)) ro, to_json(cr('1.2.3.4', null)) js, format('%s', gr('pg_type', null)) f, lower(gr('pg_type', null)) l, vr('1 2', '1 3') v
+q:user | g:user | ga:user | ro:record | js:json | f:text | l:regclass | v:user
+[1.2.3.4/32,1.2.3.5/32) | [pg_type,pg_class) | {"[pg_type,)"} | ("[1.2.3.4/32,)") | "[1.2.3.4/32,)" | [pg_type,) | pg_type | ["1 2","1 3")
+-- SELECT 1
+
+> create table t2 (like t)
+-- CREATE TABLE
+
+> insert into t2 select * from t
+-- INSERT 0 1
+
+> select count(*) from t join t2 using (r, c)
+count:int8
+1
+-- SELECT 1
+
+> select array_to_string(array[ca, ca], $$ $$), array_to_json(ga, true), to_jsonb(gr($$pg_type$$, null)), string_agg(m::text, $$,$$), range_agg(g) from t group by ca, ga
+array_to_string:text | array_to_json:json | to_jsonb:jsonb | string_agg:text | range_agg:user
+[1.2.3.4/32,) [1.2.3.4/32,) | ["[pg_type,)"] | "[pg_type,)" | {[pg_type,)} | {[pg_type,pg_class)}
+-- SELECT 1
+
+> select unnest(ga), unnest(m) from t
+unnest:user | unnest:user
+[pg_type,) | [pg_type,)
+-- SELECT 1
+
+> copy t to stdout
+copy:text
+["(1,pg_class,1.2.3.4/32)",)	[1.2.3.4/32,1.2.3.5/32)	[pg_type,pg_class)	["1 2","1 3")	[1.2.3.4/32,)	{"[1.2.3.4/32,)"}	{"[pg_type,)"}	{[1.2.3.4/32,)}	{[pg_type,)}
+-- COPY 1
+

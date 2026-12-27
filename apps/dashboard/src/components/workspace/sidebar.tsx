@@ -59,7 +59,7 @@ export function Sidebar({ onSearch }: { onSearch: (from: HTMLElement) => void })
       </div>
 
       <nav aria-label="Main" className="flex shrink-0 flex-col gap-0.5">
-        <SideLink href="/dashboard" icon={<House className="size-4" />} active={pathname === "/dashboard"}>
+        <SideLink href="/dashboard" icon={<House className="size-4" />} active={pathname === "/dashboard" || pathname === "/dashboard/explore"}>
           Home
         </SideLink>
         <InboxLink active={pathname === "/dashboard/inbox"} />

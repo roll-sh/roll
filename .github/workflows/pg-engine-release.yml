@@ -1,0 +1,79 @@
+# roll's Postgres engine (`roll-engine`, crates/pg-engine) for the fleet: built for its nodes
+# (arm64), tried as roll postgres runs it, and put in the data bucket under its SHA-256
+# (releases/pg-engine/<sha256>), where a node fetches it (crates/rolld/src/pg_engine.rs).
+#
+# Run by hand after a change to the engine: nothing runs a new build until its hash is in
+# crates/rolld/src/pg-engine.json (the run's summary has the line), which ships as any commit does.
+name: pg-engine release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: pg-engine-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: vars.AWS_DEPLOY_ROLE_ARN != ''
+    runs-on: ubuntu-24.04-arm
+    environment: production
+    timeout-minutes: 240
+    env:
+      AWS_REGION: us-east-1
+      ROLL_CLOUD_STACK: roll-cloud
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Swap
+        run: |
+          if [ "$(swapon --show=SIZE --bytes --noheadings | awk '{s += $1} END {print s + 0}')" -lt 8000000000 ]; then
+            sudo fallocate -l 12G /swapfile.roll
+            sudo chmod 600 /swapfile.roll
+            sudo mkswap /swapfile.roll >/dev/null
+            sudo swapon /swapfile.roll
+          fi
+      - name: Build tools
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends libclang-dev mold
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Build
+        run: |
+          RUSTFLAGS="-C link-arg=-fuse-ld=mold" cargo build --locked --profile fleet -p pg-engine --bin roll-engine
+          strip --strip-debug -o "$RUNNER_TEMP/roll-engine" target/fleet/roll-engine
+          ls -l "$RUNNER_TEMP/roll-engine"
+          # The nodes' image is Debian trixie (glibc 2.41).
+          readelf --version-info "$RUNNER_TEMP/roll-engine" | awk -F 'GLIBC_' '
+            /Name: GLIBC_/ { split($2, v, "."); if (v[1]+0 > 2 || (v[1]+0 == 2 && v[2]+0 > 41)) bad=1 }
+            END { exit bad }'
+      - name: Try it as roll postgres runs it
+        run: |
+          export ROLL_ENGINE_BIN=$RUNNER_TEMP/roll-engine
+          ROUNDS=30 cargo test --locked -p pg-remote -- --test-threads=1
+          ROLL_E2E=1 ROLL_E2E_TMP=/tmp/e2e cargo test --locked -p pg-control --test e2e --test cluster -- --test-threads=2
+      # Only now: a build that takes longer than the role's session needs no credentials.
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+      - name: Publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          bucket=$(aws cloudformation describe-stacks --stack-name "$ROLL_CLOUD_STACK" --query "Stacks[0].Outputs[?OutputKey=='DataBucket'].OutputValue" --output text)
+          sha=$(sha256sum "$RUNNER_TEMP/roll-engine" | cut -d' ' -f1)
+          aws s3 cp --only-show-errors "$RUNNER_TEMP/roll-engine" "s3://$bucket/releases/pg-engine/$sha"
+          {
+            echo "crates/rolld/src/pg-engine.json:"
+            echo '```json'
+            echo "{ \"commit\": \"$GITHUB_SHA\", \"aarch64\": \"$sha\" }"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"

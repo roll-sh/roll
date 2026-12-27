@@ -28,13 +28,49 @@ impl roll_workspace::People for People {
     }
 }
 
+/// As [`People`], with bob's account disabled while it says so.
+#[derive(Default)]
+struct BobDisabled(std::sync::atomic::AtomicBool);
+
+impl roll_workspace::People for BobDisabled {
+    fn person(&self, user: &str) -> Option<roll_workspace::Person> {
+        People.person(user).filter(|_| user != "usr_bob" || !self.0.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    fn user_by_handle(&self, handle: &str) -> Option<String> {
+        People.user_by_handle(handle)
+    }
+
+    fn address(&self, user: &str) -> Result<Option<String>, String> {
+        People.address(user)
+    }
+}
+
+/// As [`People`], with bob's account at another address while it says so.
+#[derive(Default)]
+struct BobMoves(std::sync::atomic::AtomicBool);
+
+impl roll_workspace::People for BobMoves {
+    fn person(&self, user: &str) -> Option<roll_workspace::Person> {
+        let mut p = People.person(user)?;
+        if user == "usr_bob" && self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            p.email = Some("bob@second.example".into());
+        }
+        Some(p)
+    }
+}
+
 impl Api {
     fn new() -> Api {
+        Api::with(Arc::new(People))
+    }
+
+    fn with(people: Arc<dyn roll_workspace::People>) -> Api {
         let dir = tempfile::tempdir().unwrap();
         let target = code_sql::Target::Sqlite(dir.path().join("workspace.db"));
         let db = code_sql::Db::open_or_test(&target, "workspace").unwrap();
         let ws = Arc::new(roll_workspace::Workspace::new(db).unwrap());
-        ws.set_people(Arc::new(People));
+        ws.set_people(people);
         ws.set_web_url("https://roll.example");
         // The sequencer, as rolld runs it on the lease's holder (a node on its own holds it).
         ws.run_feed_jobs(Arc::new(|| true));
@@ -894,6 +930,49 @@ async fn members_are_invited_changed_and_removed() {
     let t = inv["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
     let (s, _) = api.call_as(Some("usr_bob"), Method::POST, &format!("/v1/workspace/invites/{t}/decline"), None).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
+}
+
+/// docs/members.md, "Invite and accept": whoever is invited answers it from their list, by its id. To
+/// anybody else that id is one that doesn't exist, whatever is wrong with the invite.
+#[tokio::test]
+async fn an_invite_is_answered_by_its_id_only_by_whom_its_for() {
+    let api = Api::new();
+    let (_, p) = api.call_as(Some("usr_ada"), Method::POST, "/v1/workspace/projects", Some(json!({ "name": "pay" }))).await;
+    let at = format!("/v1/workspace/projects/{}/invites", p["id"].as_str().unwrap());
+    for who in ["bob", "dan"] {
+        assert_eq!(api.call_as(Some("usr_ada"), Method::POST, &at, Some(json!({ "email": format!("{who}@example.com"), "role": "developer" }))).await.0, StatusCode::CREATED);
+    }
+    // Fay's was made with a token that has been revoked since.
+    let ci = Arc::new(Revocable::default());
+    api.ws.set_grants(ci.clone());
+    let mut req = axum::http::Request::builder().method(Method::POST).uri(&at).header("content-type", "application/json").body(axum::body::Body::from(json!({ "email": "fay@example.com", "role": "admin" }).to_string())).unwrap();
+    req.extensions_mut().insert(roll_auth::Grants::grant(&*ci, "tok_ci").unwrap());
+    assert_eq!(api.router.clone().oneshot(req).await.unwrap().status(), StatusCode::CREATED);
+    *ci.0.lock().unwrap() = true;
+
+    let theirs = async |who: &str| {
+        let (_, list) = api.call_as(Some(who), Method::GET, "/v1/workspace/invites", None).await;
+        assert_eq!(list.as_array().unwrap().len(), 1, "{who}: {list}");
+        // Fay's came from a token of nobody's.
+        assert_eq!(list[0].get("inviter"), Some(&if who == "usr_fay" { Value::Null } else { json!("ada") }), "{list}");
+        list[0]["id"].as_str().unwrap().to_string()
+    };
+    let does = async |who: &str, id: &str, what: &str| api.call_as(Some(who), Method::POST, &format!("/v1/workspace/invites/{id}/{what}"), None).await;
+    let (bob, dan, fay) = (theirs("usr_bob").await, theirs("usr_dan").await, theirs("usr_fay").await);
+
+    let none = does("usr_carol", "pin_nobodys", "accept").await;
+    assert_eq!(none.0, StatusCode::NOT_FOUND);
+    for id in [&bob, &fay] {
+        for what in ["accept", "decline"] {
+            assert_eq!(does("usr_carol", id, what).await, none, "carol learns nothing of somebody else's invite: {what}");
+        }
+    }
+    assert_eq!(does("usr_fay", &fay, "accept").await.0, StatusCode::FORBIDDEN, "whoever invited fay may give no role any more");
+    let (s, m) = does("usr_bob", &bob, "accept").await;
+    assert_eq!((s, m["user"].as_str(), m["role"].as_str()), (StatusCode::OK, Some("usr_bob"), Some("developer")), "{m}");
+    assert_eq!(does("usr_bob", &bob, "accept").await, none, "used once");
+    assert_eq!(does("usr_dan", &dan, "decline").await.0, StatusCode::NO_CONTENT);
+    assert_eq!(does("usr_dan", &dan, "accept").await, none);
 }
 
 /// `workspace-members`: every project a person made before members makes them its owner.
@@ -1768,6 +1847,124 @@ async fn an_org_invite_is_resent_with_a_fresh_link_and_the_old_one_stops() {
     let token = again["url"].as_str().unwrap().split("org_invite=").nth(1).unwrap().to_string();
     let (s, m) = api.call_as(cat, Method::POST, &format!("/v1/org-invites/{token}/accept"), None).await;
     assert_eq!((s, m["role"].as_str()), (StatusCode::OK, Some("member")), "{m}");
+}
+
+/// Taken out of a project or an org, nobody comes back by an invite that was still open, whatever role
+/// it gives, also when their account was disabled at the time. One made afterwards works.
+#[tokio::test]
+async fn who_is_taken_out_doesnt_come_back_by_an_open_invite() {
+    let bob_disabled = Arc::new(BobDisabled::default());
+    let api = Api::with(bob_disabled.clone());
+    let (ann, bob, cat) = (Some("usr_ann"), Some("usr_bob"), Some("usr_cat"));
+    let disable = |on: bool| bob_disabled.0.store(on, std::sync::atomic::Ordering::SeqCst);
+    let out = async |path: String| assert_eq!(api.call_as(cat, Method::DELETE, &path, None).await.0, StatusCode::NO_CONTENT, "{path}");
+
+    let (_, p) = api.call_as(ann, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "shop" }))).await;
+    let shop = format!("/v1/workspace/projects/{}", p["id"].as_str().unwrap());
+    let invite = async |who: &str, role: &str| {
+        let (s, i) = api.call_as(ann, Method::POST, &format!("{shop}/invites"), Some(json!({ "email": format!("{who}@example.com"), "role": role }))).await;
+        assert_eq!(s, StatusCode::CREATED, "{i}");
+        i["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string()
+    };
+    let accept = async |who, token: String| api.call_as(who, Method::POST, &format!("/v1/workspace/invites/{token}/accept"), None).await.0;
+    assert_eq!(accept(cat, invite("cat", "admin").await).await, StatusCode::OK);
+    assert_eq!(accept(bob, invite("bob", "developer").await).await, StatusCode::OK);
+    // More than cat, an admin, may give or revoke.
+    let open = invite("bob", "owner").await;
+    out(format!("{shop}/members/usr_bob")).await;
+    assert_eq!(accept(bob, open).await, StatusCode::NOT_FOUND);
+    assert_eq!(accept(bob, invite("bob", "developer").await).await, StatusCode::OK, "one made afterwards");
+    let open = invite("bob", "developer").await;
+    disable(true);
+    out(format!("{shop}/members/usr_bob")).await;
+    disable(false);
+    assert_eq!(accept(bob, open).await, StatusCode::NOT_FOUND, "disabled while taken out");
+
+    // An org's invites name an address or a person: one of each can be open.
+    api.call_as(ann, Method::POST, "/v1/orgs", Some(json!({ "name": "acme" }))).await;
+    let invite = async |to: Value| {
+        let (s, i) = api.call_as(ann, Method::POST, "/v1/orgs/acme/invites", Some(to)).await;
+        assert_eq!(s, StatusCode::CREATED, "{i}");
+        i["id"].as_str().unwrap().to_string()
+    };
+    let accept = async |who, id: String| api.call_as(who, Method::POST, &format!("/v1/org-invites/{id}/accept"), None).await.0;
+    assert_eq!(accept(cat, invite(json!({ "handle": "cat", "role": "admin" })).await).await, StatusCode::OK);
+    let by_handle = invite(json!({ "handle": "bob", "role": "member" })).await;
+    assert_eq!(accept(bob, invite(json!({ "email": "bob@example.com", "role": "member" })).await).await, StatusCode::OK);
+    let by_address = invite(json!({ "email": "bob@example.com", "role": "owner" })).await;
+    out("/v1/orgs/acme/members/usr_bob".into()).await;
+    assert_eq!((accept(bob, by_handle).await, accept(bob, by_address).await), (StatusCode::NOT_FOUND, StatusCode::NOT_FOUND));
+    assert_eq!(accept(bob, invite(json!({ "handle": "bob", "role": "member" })).await).await, StatusCode::OK, "one made afterwards");
+}
+
+/// Somebody whose role was lowered doesn't get the old one back by an older invite: not as a member, and
+/// not by leaving first. In a project and in an org.
+#[tokio::test]
+async fn an_older_invite_gives_no_role_back_that_was_lowered() {
+    let api = Api::new();
+    let (ann, bob) = (Some("usr_ann"), Some("usr_bob"));
+    let (_, p) = api.call_as(ann, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "shop" }))).await;
+    api.call_as(ann, Method::POST, "/v1/orgs", Some(json!({ "name": "acme" }))).await;
+    for (at, answer, param, lower) in [
+        (format!("/v1/workspace/projects/{}", p["id"].as_str().unwrap()), "/v1/workspace/invites", "token=", "viewer"),
+        ("/v1/orgs/acme".into(), "/v1/org-invites", "org_invite=", "member"),
+    ] {
+        let invite = async || {
+            let (s, i) = api.call_as(ann, Method::POST, &format!("{at}/invites"), Some(json!({ "email": "bob@example.com", "role": "admin" }))).await;
+            assert_eq!(s, StatusCode::CREATED, "{i}");
+            i["url"].as_str().unwrap().split(param).nth(1).unwrap().to_string()
+        };
+        let accept = async |token: String| api.call_as(bob, Method::POST, &format!("{answer}/{token}/accept"), None).await.0;
+        assert_eq!(accept(invite().await).await, StatusCode::OK, "{at}");
+        let older = invite().await;
+        let (s, m) = api.call_as(ann, Method::PATCH, &format!("{at}/members/usr_bob"), Some(json!({ "role": lower }))).await;
+        assert_eq!((s, m["role"].as_str()), (StatusCode::OK, Some(lower)), "{m}");
+
+        assert_eq!(accept(older.clone()).await, StatusCode::CONFLICT, "{at}: still a member");
+        let (_, members) = api.call_as(ann, Method::GET, &format!("{at}/members"), None).await;
+        assert_eq!(members.as_array().unwrap().iter().find(|m| m["user"] == "usr_bob").unwrap()["role"], lower, "{members}");
+
+        assert_eq!(api.call_as(bob, Method::DELETE, &format!("{at}/members/me"), None).await.0, StatusCode::NO_CONTENT, "{at}");
+        assert_eq!(accept(older).await, StatusCode::NOT_FOUND, "{at}: left, and not back by it");
+        assert_eq!(accept(invite().await).await, StatusCode::OK, "{at}: a new one works");
+    }
+}
+
+/// An invite from before somebody left brings them back by no way: here it's to an address their
+/// account didn't have while they left, so leaving couldn't end it. In a project and in an org.
+#[tokio::test]
+async fn an_invite_from_before_somebody_left_doesnt_bring_them_back() {
+    let bob_moves = Arc::new(BobMoves::default());
+    let api = Api::with(bob_moves.clone());
+    let (ann, bob) = (Some("usr_ann"), Some("usr_bob"));
+    let (_, p) = api.call_as(ann, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "shop" }))).await;
+    api.call_as(ann, Method::POST, "/v1/orgs", Some(json!({ "name": "acme" }))).await;
+    for (at, answer, param) in [
+        (format!("/v1/workspace/projects/{}", p["id"].as_str().unwrap()), "/v1/workspace/invites", "token="),
+        ("/v1/orgs/acme".into(), "/v1/org-invites", "org_invite="),
+    ] {
+        let invite = async || {
+            let (s, i) = api.call_as(ann, Method::POST, &format!("{at}/invites"), Some(json!({ "email": "bob@example.com", "role": "admin" }))).await;
+            assert_eq!(s, StatusCode::CREATED, "{i}");
+            i["url"].as_str().unwrap().split(param).nth(1).unwrap().to_string()
+        };
+        let accept = async |token: String| api.call_as(bob, Method::POST, &format!("{answer}/{token}/accept"), None).await.0;
+        let waiting = async || api.call_as(bob, Method::GET, answer, None).await.1.as_array().unwrap().len();
+        assert_eq!(accept(invite().await).await, StatusCode::OK, "{at}");
+        let older = invite().await;
+        assert_eq!(waiting().await, 1, "{at}");
+        // Times are in milliseconds, and leaving is later than the invite.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        bob_moves.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(api.call_as(bob, Method::DELETE, &format!("{at}/members/me"), None).await.0, StatusCode::NO_CONTENT, "{at}");
+        bob_moves.0.store(false, std::sync::atomic::Ordering::SeqCst);
+
+        assert_eq!(waiting().await, 0, "{at}: nothing to press that would fail");
+        assert_eq!(accept(older).await, StatusCode::NOT_FOUND, "{at}");
+        let new = invite().await;
+        assert_eq!(waiting().await, 1, "{at}: a new one");
+        assert_eq!(accept(new).await, StatusCode::OK, "{at}: a new one");
+    }
 }
 
 /// Moving a project out of an org (docs/orgs.md, "Transfer"): to the org owner or admin asking,

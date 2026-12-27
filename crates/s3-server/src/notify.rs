@@ -17,6 +17,7 @@
 //! oldest), and every record carries S3's per-key `sequencer`.
 
 use crate::Server;
+use crate::sends::{Takes, takes_replica};
 use bytes::Bytes;
 use futures::StreamExt;
 use futures::future::BoxFuture;
@@ -612,7 +613,18 @@ impl Notifier {
     async fn handle(&self, ev: &PendingEvent) -> Result<bool, Failure> {
         match ev.kind.as_str() {
             REPLICATE => {
-                let outcome = if s3_store::events::is_external(ev) { self.external.replicate(ev).await } else { self.store.replicate(ev).await.map_err(|e| e.to_string()) };
+                let outcome = if s3_store::events::is_external(ev) {
+                    self.external.replicate(ev).await
+                } else {
+                    // The destination says whether it takes it, each time (`sends.rs`).
+                    match takes_replica(&self.store, ev) {
+                        Ok(Takes::Yes(id)) => self.store.replicate(ev, Some(&id)).await,
+                        Ok(Takes::Nobody) => self.store.replicate(ev, None).await,
+                        Ok(Takes::No(why)) => self.store.refuse_replica(ev, &why).await,
+                        Err(e) => Err(e),
+                    }
+                    .map_err(|e| e.to_string())
+                };
                 let rule = serde_json::from_str::<s3_store::ReplicateTask>(&ev.body).map(|t| t.rule).unwrap_or_default();
                 match outcome {
                     Ok(Replicated::Failed(why)) => {

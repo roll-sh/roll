@@ -3,6 +3,7 @@
 
 use crate::compute::{clone_dir, container_name, has_cluster};
 use crate::control::{Control, ControlError, Result};
+use crate::engine::prefix;
 use crate::ids::{new_id, now};
 use crate::store::{BaseImage, Branch, Endpoint, EndpointState, LocalState, Project};
 use bytes::Bytes;
@@ -122,7 +123,7 @@ impl Control {
             let name = format!("{}-online", ids_ms());
             let key = base_key(branch_id, &format!("{name}.tar.zst"));
             let started = std::time::Instant::now();
-            let info = self.driver.basebackup_upload(&ep.id, &project.password, project.pg_version, &self.objects, &key).await?;
+            let info = self.driver.docker("A base backup")?.basebackup_upload(&ep.id, &project.password, project.pg_version, &self.objects, &key).await?;
             let base = BaseImage {
                 id: new_id("base"),
                 branch_id: branch_id.into(),
@@ -158,6 +159,7 @@ impl Control {
         let key = base_key(&branch.id, &format!("{name}.tar.zst"));
         let info = self
             .driver
+            .docker("A snapshot")?
             .snapshot_upload(
                 &self.branch_path(branch),
                 project.pg_version,
@@ -312,6 +314,7 @@ impl Control {
         let started = std::time::Instant::now();
         let bytes = self
             .driver
+            .docker("A base image")?
             .restore_download(
                 dest,
                 project.pg_version,
@@ -415,6 +418,9 @@ impl Control {
         let parent = self.branch_in(project_id, &parent_id)?;
         let ep = self.store.endpoint_for_branch(&branch.id)?.ok_or_else(|| ControlError::NotFound("primary endpoint".into()))?;
         let parent_ep = self.store.endpoint_for_branch(&parent.id)?.ok_or_else(|| ControlError::NotFound("parent endpoint".into()))?;
+        if self.driver.engine().is_some() {
+            return self.reset_fork(&branch, &ep, &parent, &parent_ep, schema_only).await;
+        }
         // The parent's state, into a fresh directory, while the branch keeps serving its old
         // data: on failure nothing changed.
         let name = new_id(&branch.id);
@@ -443,7 +449,7 @@ impl Control {
             let emptied = if recover {
                 Err(ControlError::Invalid("a structure-only reset needs a local parent".into()))
             } else {
-                self.driver.empty_offline(&dir, project.pg_version, &self.config.image(project.pg_version)).await.map_err(Into::into)
+                self.driver.docker("A structure-only branch")?.empty_offline(&dir, project.pg_version, &self.config.image(project.pg_version)).await.map_err(Into::into)
             };
             if let Err(e) = emptied {
                 let _ = std::fs::remove_dir_all(&dir);
@@ -491,7 +497,14 @@ impl Control {
             .endpoint_for_branch(&branch.id)?
             .ok_or_else(|| ControlError::NotFound("primary endpoint".into()))?;
         // Resolve before touching anything so a bad target changes nothing.
-        let point = self.resolve(&branch.id, target)?;
+        let until = match self.driver.engine() {
+            Some(_) => Some(self.moment(&branch, target).await?),
+            None => None,
+        };
+        let point = match until {
+            Some(_) => None,
+            None => self.resolve(&branch.id, target)?,
+        };
         let target = match point {
             Some((tli, lsn)) => Target::Lsn { timeline: Some(tli), lsn },
             None => Target::Latest,
@@ -517,11 +530,16 @@ impl Control {
 
         let lock = self.lock(&ep.id);
         let held = lock.lock().await;
-        let old = self.branch_path(&branch);
-        // On failure nothing changed: the branch still points at its old data.
-        self.restore_fresh(&branch, &project, target).await?;
-        let _ = std::fs::remove_dir_all(&old);
-        let _ = std::fs::remove_dir_all(self.config.spool_dir(&branch.id));
+        match until {
+            Some(until) => pg_remote::rewind(&self.objects, &prefix(branch.dir_name()), until).await?,
+            None => {
+                let old = self.branch_path(&branch);
+                // On failure nothing changed: the branch still points at its old data.
+                self.restore_fresh(&branch, &project, target).await?;
+                let _ = std::fs::remove_dir_all(&old);
+                let _ = std::fs::remove_dir_all(self.config.spool_dir(&branch.id));
+            }
+        }
         drop(held);
         // Finish recovery now rather than on the first connection.
         self.ensure_running(&ep.id).await?;
@@ -551,6 +569,10 @@ impl Control {
         }
         if branch.local_state == LocalState::Evicted {
             return Ok(());
+        }
+        if self.driver.engine().is_some() {
+            // A stopped engine's data is nowhere else already.
+            return Ok(self.store.set_local_state(branch_id, LocalState::Evicted)?);
         }
         self.stop_receiver(branch_id).await;
         let dir = self.branch_path(&branch);
@@ -603,12 +625,18 @@ impl Control {
     }
 
     pub async fn object_bytes(&self, branch_id: &str) -> Result<u64> {
+        if self.driver.engine().is_some() {
+            return self.stored_bytes(branch_id).await;
+        }
         Ok(self.objects.list(&branch_prefix(branch_id)).await?.iter().map(|(_, s)| s).sum())
     }
 
     pub async fn history(&self, branch_id: &str) -> Result<History> {
         let branch = self.store.branch(branch_id)?.ok_or_else(|| ControlError::NotFound(branch_id.into()))?;
         let project = self.project_or_404(&branch.project_id)?;
+        if self.driver.engine().is_some() {
+            return self.engine_history(&branch, &project).await;
+        }
         let bases = self.store.bases(branch_id)?;
         let position = self.store.wal_position(branch_id)?;
         let running = self

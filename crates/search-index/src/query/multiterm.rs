@@ -25,9 +25,11 @@ use std::sync::Arc;
 use search_codec::automaton::{Automaton, Dfa, Prefix};
 use search_codec::{NO_MORE_DOCS, PostingsCursor, PostingsFlags, TermState, TermsIter, TermsReader};
 
+use crate::buffer::MAX_TERM_LENGTH;
 use crate::error::{Error, Result};
 use crate::query::basic::{BoostQuery, ConstScorer, ConstantScoreQuery, SetScorer, explain_const};
 use crate::query::boolean::{BooleanQuery, Occur};
+use crate::query::patterns;
 use crate::query::term::{TermQuery, term_text};
 use crate::schema::Schema;
 use crate::search::scorers::DisjunctionScorer;
@@ -75,6 +77,30 @@ impl RewriteMethod {
     }
 }
 
+/// Whether a match that has at least `bytes` bytes, but for `edits` characters left out or
+/// made shorter, is longer than any term an index holds ([`MAX_TERM_LENGTH`]): it is none of
+/// them, whatever they are.
+pub fn past_every_term(bytes: usize, edits: u32) -> bool {
+    bytes > MAX_TERM_LENGTH + char::MAX.len_utf8() * edits as usize
+}
+
+/// The bytes everything a wildcard `pattern` matches has at least; 0 for one with anything
+/// after a `*` (it may be refused as too complex, which building it tells).
+fn least_bytes(pattern: &str) -> usize {
+    let (mut bytes, mut open) = (0, false);
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' => open = true,
+            _ if open => return 0,
+            '?' => bytes += 1,
+            '\\' => bytes += chars.next().unwrap_or(c).len_utf8(),
+            _ => bytes += c.len_utf8(),
+        }
+    }
+    bytes
+}
+
 /// Which terms a multi-term query matches.
 #[derive(Clone)]
 pub enum TermsMatcher {
@@ -107,6 +133,8 @@ impl std::fmt::Debug for TermsMatcher {
 /// A query matching every term accepted by a [`TermsMatcher`].
 #[derive(Clone, Debug)]
 pub struct MultiTermQuery {
+    /// The field whose terms it matches; `u32::MAX` when it's asked about values no index holds
+    /// as terms (a runtime field's, a user's names), which can be longer than any.
     pub field: u32,
     pub matcher: TermsMatcher,
     pub rewrite: RewriteMethod,
@@ -122,41 +150,21 @@ impl MultiTermQuery {
         // Lucene's `WildcardQuery.toAutomaton` concatenates one automaton per character, and
         // `Operations.concatenate` of none is the empty language: `""` matches nothing, not
         // the empty term.
-        let aut = if pattern.is_empty() {
-            Dfa::empty()
-        } else {
-            Dfa::wildcard(pattern, case_insensitive, search_codec::automaton::dfa::DEFAULT_WORK_LIMIT)
-                .map_err(|e| Error::es("too_complex_to_determinize_exception", e.to_string(), 400))?
-        };
+        let none = pattern.is_empty() || (field != u32::MAX && past_every_term(pattern.len(), 0) && past_every_term(least_bytes(pattern), 0));
+        let aut = if none { Arc::new(Dfa::empty()) } else { patterns::wildcard(pattern, case_insensitive)? };
         Ok(MultiTermQuery {
             field,
-            matcher: TermsMatcher::Automaton { aut: Arc::new(aut), desc: pattern.to_string() },
+            matcher: TermsMatcher::Automaton { aut, desc: pattern.to_string() },
             rewrite: RewriteMethod::default(),
         })
     }
 
     /// A Lucene regular expression with `flags` (`regexp::ALL` = Elasticsearch's default).
     pub fn regexp(field: u32, pattern: &str, flags: u32, case_insensitive: bool, max_determinized_states: u32) -> Result<MultiTermQuery> {
-        // Bound the unrolled size before building anything (repetitions multiply).
-        if crate::util::regex_size::estimated_states(pattern) > crate::util::regex_size::MAX_EXPANDED_STATES {
-            return Err(Error::es(
-                "too_complex_to_determinize_exception",
-                format!(
-                    "Determinizing automaton would result in more than {max_determinized_states} states: the regular expression [{pattern}] expands to too many states"
-                ),
-                400,
-            ));
-        }
-        let aut = search_codec::automaton::regexp::compile(pattern, flags, case_insensitive, max_determinized_states)
-            .map_err(|e| match e {
-                search_codec::automaton::regexp::RegexpError::TooComplex(t) => {
-                    Error::es("too_complex_to_determinize_exception", t.to_string(), 400)
-                }
-                other => Error::illegal(other.to_string()),
-            })?;
+        let aut = patterns::regexp(pattern, flags, case_insensitive, max_determinized_states)?;
         Ok(MultiTermQuery {
             field,
-            matcher: TermsMatcher::Automaton { aut: Arc::new(aut), desc: format!("/{pattern}/") },
+            matcher: TermsMatcher::Automaton { aut, desc: format!("/{pattern}/") },
             rewrite: RewriteMethod::default(),
         })
     }
@@ -164,10 +172,11 @@ impl MultiTermQuery {
     /// Lucene's `FuzzyQuery` (`max_edits` ≤ 2); rewrite defaults to
     /// `top_terms_blended_freqs_{max_expansions}`.
     pub fn fuzzy(field: u32, term: &str, max_edits: u32, prefix_len: usize, max_expansions: usize, transpositions: bool) -> MultiTermQuery {
-        let aut = Dfa::levenshtein(term, max_edits.min(2), prefix_len, transpositions);
+        let none = field != u32::MAX && past_every_term(term.len(), max_edits.min(2));
+        let aut = if none { Arc::new(Dfa::empty()) } else { patterns::fuzzy(term, max_edits.min(2), prefix_len, transpositions) };
         MultiTermQuery {
             field,
-            matcher: TermsMatcher::Fuzzy { term: term.to_string(), max_edits: max_edits.min(2), prefix_len, transpositions, aut: Arc::new(aut) },
+            matcher: TermsMatcher::Fuzzy { term: term.to_string(), max_edits: max_edits.min(2), prefix_len, transpositions, aut },
             rewrite: RewriteMethod::TopTermsBlendedFreqs(max_expansions),
         }
     }
@@ -662,4 +671,29 @@ pub fn collect_terms(m: &MultiTermQuery, s: &Searcher) -> Result<Vec<Vec<u8>>> {
         _ => m.collect_all(s, Some(s.limits().max_clause_count))?,
     };
     Ok(terms.into_iter().map(|t| t.0).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What is longer than any term matches none of a field's; asked about other values, it
+    /// matches what it says.
+    #[test]
+    fn a_pattern_longer_than_a_term_matches_none() {
+        let long = "a".repeat(MAX_TERM_LENGTH);
+        let over = format!("{long}a");
+        let matches = |field, pattern: &str, value: &str| MultiTermQuery::wildcard(field, pattern, false).unwrap().matches_term(value.as_bytes());
+        assert!(matches(1, &long, &long));
+        assert!(!matches(1, &over, &over));
+        assert!(matches(u32::MAX, &over, &over));
+        // What a pattern stands for counts, not how it is written.
+        assert!(matches(1, &"\\a".repeat(MAX_TERM_LENGTH), &long));
+        assert!(matches(1, &format!("{long}***"), &long));
+        assert_eq!(least_bytes(r"a?é\*\\\*"), 7);
+        assert_eq!(least_bytes(r"a\é**"), 3);
+        assert_eq!(least_bytes("a*b"), 0);
+        // Two characters left out of a word, or shorter in the term, are eight bytes at most.
+        assert!(past_every_term(MAX_TERM_LENGTH + 9, 2) && !past_every_term(MAX_TERM_LENGTH + 8, 2));
+    }
 }

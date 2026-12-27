@@ -88,8 +88,8 @@ it("isn't offered again once it's declined", async () => {
 });
 
 /** A link opened signed out keeps its invite while its person signs in: sign-in comes back to
- *  this page without the token (it's out of the address bar), and a project's invite can only be
- *  answered from its link. Offered once, then forgotten. */
+ *  this page without the token (it's out of the address bar), and an older server takes only the
+ *  link for an answer. Offered once, then forgotten. */
 it("keeps a link's invite through signing in", async () => {
   workspace.myInvites.mockResolvedValue([waiting]);
   orgs.myInvites.mockResolvedValue([]);
@@ -106,6 +106,43 @@ it("keeps a link's invite through signing in", async () => {
   expect(await screen.findByRole("status")).toHaveTextContent("You're in.");
   expect(workspace.accept).toHaveBeenCalledWith("rlv_project");
   expect(sessionStorage.getItem("roll.invite-link")).toBeNull();
+});
+
+it("answers a project's invite from the list, and asks for its link where the server takes nothing else", async () => {
+  session.status = "signed_in";
+  orgs.myInvites.mockResolvedValue([]);
+  const docs = { ...waiting, id: "pin_2", project: "prj_2", project_name: "docs", role: "developer", inviter: null };
+  workspace.myInvites.mockResolvedValue([{ ...waiting, inviter: "maya" }, docs]);
+  workspace.decline.mockReset().mockResolvedValue(undefined);
+  workspace.accept.mockReset().mockResolvedValue({ project: "prj_1" });
+  const { unmount } = render(<Invites />);
+  expect(await screen.findByText("From maya. You can look around, and change nothing.")).toBeInTheDocument();
+  expect(screen.getByText("You can build here, but not change Production.")).toBeInTheDocument();
+  expect(screen.queryByText(/link/)).toBeNull();
+  fireEvent.click(screen.getAllByRole("button", { name: "Decline" })[1]);
+  await vi.waitFor(() => expect(workspace.decline).toHaveBeenCalledWith("pin_2"));
+  await vi.waitFor(() => expect(screen.getAllByRole("button", { name: "Accept" })[0]).toBeEnabled());
+  fireEvent.click(screen.getAllByRole("button", { name: "Accept" })[0]);
+  expect(await screen.findByRole("status")).toHaveTextContent("You're in.");
+  expect(workspace.accept).toHaveBeenCalledWith("pin_1");
+  unmount();
+
+  workspace.myInvites.mockResolvedValue([waiting]);
+  render(<Invites />);
+  expect(await screen.findByText("Open the link in the mail to answer")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Accept" })).toBeNull();
+});
+
+it("reads the list again when an invite in it turns out to be over", async () => {
+  session.status = "signed_in";
+  orgs.myInvites.mockResolvedValue([]);
+  workspace.myInvites.mockResolvedValueOnce([{ ...waiting, inviter: "maya" }]).mockResolvedValue([]);
+  workspace.decline.mockReset().mockRejectedValue(Object.assign(new Error("this invite was used, revoked or has expired"), { status: 404 }));
+  render(<Invites />);
+  fireEvent.click(await screen.findByRole("button", { name: "Decline" }));
+  expect(await screen.findByText("No invites waiting.")).toBeInTheDocument();
+  expect(screen.getByText(/this invite was used, revoked or has expired/)).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Decline" })).toBeNull();
 });
 
 /** A dead link while another invite waits: what the page names is what they get, or they're told the link is dead. */

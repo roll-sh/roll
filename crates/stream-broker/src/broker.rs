@@ -35,6 +35,8 @@ pub struct Broker {
     pub plain: PlainCache,
     /// Connections that haven't signed in yet.
     pub(crate) sign_ins: Arc<SignIns>,
+    /// What's open here with a stream's key, to end when the key is deleted.
+    pub open: crate::open::Open,
     pub(crate) remote: RemoteCache,
     /// Memory for the tail caches of every open partition.
     pub tail_budget: Arc<TailBudget>,
@@ -345,6 +347,7 @@ impl Broker {
             txns: Txns::default(),
             plain: PlainCache::default(),
             sign_ins: Arc::default(),
+            open: Default::default(),
             streams: RwLock::default(),
             flush_tx,
             flush_rx: Mutex::new(Some(flush_rx)),
@@ -590,9 +593,23 @@ impl Broker {
         Ok((cred, secret))
     }
 
-    /// The stream an authenticated SASL user belongs to.
-    pub fn credential(&self, username: &str) -> Option<Credential> {
-        self.store.credential(username).ok().flatten()
+    /// Deletes a stream's API key and ends what's open with it. Whether there was one.
+    pub fn delete_key(&self, stream: &Stream, username: &str) -> Result<bool> {
+        let was = self.store.delete_credential(&stream.id, username).map_err(KafkaError::internal)?;
+        if was {
+            self.open.key_deleted(&stream.id, username);
+        }
+        Ok(was)
+    }
+
+    /// The key `username` names, and with it the stream it belongs to. An error isn't "no such key":
+    /// the catalog can't be asked, and whoever signs in is to try again.
+    pub fn credential(&self, username: &str) -> anyhow::Result<Option<Credential>> {
+        // Postgres takes no NUL in a text and would answer an error: no key has one.
+        if username.contains('\0') {
+            return Ok(None);
+        }
+        self.store.credential(username)
     }
 
     // ── topics ──

@@ -808,6 +808,10 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
     if ctx.gone_rels.borrow().contains(&s.table.oid) {
         return Ok(Box::new(super::nodes::VecNode::new(Vec::new())));
     }
+    #[cfg(debug_assertions)]
+    if s.secured.is_some() {
+        crate::sql::binder::optimize::check_security_order(&ctx.catalog(), s)?;
+    }
     if s.table.foreign.is_some() {
         return open_foreign(s, need, ctx);
     }
@@ -1704,7 +1708,11 @@ fn begin_scan(s: &ScanPlan, ranges: &[(Vec<u8>, Vec<u8>)], begin: Begin, ctx: &E
                     }
                     _ => ctx.txn.borrow_mut().predicate_lock(ix.oid, None),
                 }
-                ssi.read_entries(me, ix.oid, ranges)?;
+                let quals = match &s.access {
+                    Access::Index { quals, .. } => &quals[..],
+                    _ => &[],
+                };
+                ssi_index_read(me, ix, quals, ranges, ctx)?;
             }
             Some(_) => {}
         }
@@ -1812,6 +1820,7 @@ fn ssi_bitmap_index(
     let table = Arc::new(t.clone());
     let prefix = index_prefix(t.oid, ix.id);
     super::sizing::heap_blocks(t, ctx)?;
+    let mut size = 0;
     let pages = match ix.method.as_str() {
         "btree" => super::sizing::btree_leaf_pages(t.oid, ix.oid, &prefix, ranges, &ctx.sess.db),
         "hash" => hash_buckets(&table, ix, b, ctx)?,
@@ -1827,7 +1836,10 @@ fn ssi_bitmap_index(
             }
             match indexes.iter().find(|bx| bx.index.oid == ix.oid) {
                 Some(bix) if !vals.is_empty() => {
-                    super::sizing::gin_ssi_pages(&table, bix, &indexes, &vals, false, ctx)?
+                    super::sizing::gin_ssi_pages(&table, bix, &indexes, &vals, false, ctx)?.map(|(ps, n)| {
+                        size = n;
+                        ps
+                    })
                 }
                 _ => None,
             }
@@ -1843,14 +1855,39 @@ fn ssi_bitmap_index(
         }
         _ => ctx.txn.borrow_mut().predicate_lock(ix.oid, None),
     }
-    if ix.method == "gin" {
-        if let Some(ps) = &pages {
-            ctx.sess.db.ssi.read_pages(me, ix.oid, ps)?;
-        }
-    } else {
-        ctx.sess.db.ssi.read_entries(me, ix.oid, ranges)?;
+    if ix.method == "gin"
+        && let Some(ps) = &pages
+    {
+        ctx.sess.db.ssi.read_pages(me, ix.oid, ps, size)?;
     }
-    Ok(())
+    ssi_index_read(me, ix, quals, ranges, ctx)
+}
+
+/// The conflicts out of an index scan `me` begins to the concurrent transactions whose new
+/// entries it meets: those in its ranges, or, for an index read by its rows (`reads_entries`),
+/// the rows its conditions hold for (all of them without conditions, or with one that can't be
+/// told here). Its SIRead lock was taken before: one added later meets that.
+fn ssi_index_read(me: u64, ix: &Index, quals: &[crate::sql::plan::IndexQual], ranges: &[(Vec<u8>, Vec<u8>)], ctx: &ExecCtx) -> Result<()> {
+    let ssi = &ctx.sess.db.ssi;
+    if reads_entries(ix) {
+        return ssi.read_entries(me, ix.oid, ranges);
+    }
+    let mut met: Vec<u64> = Vec::new();
+    for (writer, row) in ssi.rows_added(me, ix.oid) {
+        if met.last() != Some(&writer) && row.is_none_or(|row| quals.iter().all(|q| eval_bool(&q.orig, &row, ctx).unwrap_or(true))) {
+            met.push(writer);
+        }
+    }
+    if met.is_empty() { Ok(()) } else { ssi.met(me, met) }
+}
+
+/// `ssi_index_read` of a scan by distance (a GiST or SP-GiST KNN scan, an extension's index),
+/// which SIRead-locked the whole index `ix`: it may meet any row added there.
+fn ssi_whole_index_read(me: u64, ix: u32, ranges: &[(Vec<u8>, Vec<u8>)], ctx: &ExecCtx) -> Result<()> {
+    let ssi = &ctx.sess.db.ssi;
+    ssi.read_entries(me, ix, ranges)?;
+    let writers: Vec<u64> = ssi.rows_added(me, ix).into_iter().map(|(w, _)| w).collect();
+    if writers.is_empty() { Ok(()) } else { ssi.met(me, writers) }
 }
 
 /// The buckets a hash index scan reads (_hash_first locks each one's primary page): one
@@ -4657,7 +4694,7 @@ impl ScanNode {
         if let Some((ix, ranges)) = am.lock.take() {
             let me = ctx.txn.borrow().id;
             ctx.txn.borrow_mut().predicate_lock(ix, None);
-            ctx.sess.db.ssi.read_entries(me, ix, &ranges)?;
+            ssi_whole_index_read(me, ix, &ranges, ctx)?;
         }
         let searches = p.searches;
         am.begin(p, &self.plan.table, &orderbys, ctx)?;
@@ -7070,36 +7107,41 @@ fn scan_row_rest(plan: &ScanPlan, key: &[u8], bytes: &[u8], mut row: Row, ctx: &
         row.push(Value::Bytea(Arc::from(key)));
     }
     if plan.sys {
-        let xmin = row_xmin(bytes)?;
-        let mut sys = sys_values(key, xmin, 0, plan.table.oid);
-        // The heap TID the version was written at, when it was modelled, and the
-        // command id its tuple header holds (cmin and cmax both read t_cid) and its raw
-        // xmax (a deleter's, an updater's, a locker's or a MultiXactId).
-        let modelled = match stored_tid(bytes) {
-            Some((b, o)) => {
-                sys[0] = Value::Tid(b, o);
-                super::sizing::raw_cid(plan.table.oid, (b, o), &ctx.sess.db).map(|(c, xmax)| {
-                    sys[2] = Value::Oid(c);
-                    sys[3] = Value::Oid(xmax as u32);
-                    sys[4] = Value::Oid(c);
-                })
-            }
-            // (Too big to model: where its estimate placed it, for a table keyed by row ids.)
-            None => {
-                let (b, o) = shown_tid(plan.table.oid, key, bytes, ctx);
-                sys[0] = Value::Tid(b, o);
-                None
-            }
-        };
-        // (Too big to model: a lock's xmax is kept apart.)
-        if modelled.is_none()
-            && let Some(x) = super::sizing::estlocks::xmax_of(plan.table.oid, key, xmin, &ctx.sess.db)
-        {
-            sys[3] = Value::Oid(x.raw as u32);
-        }
-        row.extend(sys);
+        row.extend(version_sys(plan.table.oid, key, bytes, ctx)?);
     }
     Ok(row)
+}
+
+/// The system columns of the version `bytes` of table `t`'s row `key`.
+pub(crate) fn version_sys(t: u32, key: &[u8], bytes: &[u8], ctx: &ExecCtx) -> Result<[Value; NUM_SYS_COLS]> {
+    let xmin = row_xmin(bytes)?;
+    let mut sys = sys_values(key, xmin, 0, t);
+    // The heap TID the version was written at, when it was modelled, and the
+    // command id its tuple header holds (cmin and cmax both read t_cid) and its raw
+    // xmax (a deleter's, an updater's, a locker's or a MultiXactId).
+    let modelled = match stored_tid(bytes) {
+        Some((b, o)) => {
+            sys[0] = Value::Tid(b, o);
+            super::sizing::raw_cid(t, (b, o), &ctx.sess.db).map(|(c, xmax)| {
+                sys[2] = Value::Oid(c);
+                sys[3] = Value::Oid(xmax as u32);
+                sys[4] = Value::Oid(c);
+            })
+        }
+        // (Too big to model: where its estimate placed it, for a table keyed by row ids.)
+        None => {
+            let (b, o) = shown_tid(t, key, bytes, ctx);
+            sys[0] = Value::Tid(b, o);
+            None
+        }
+    };
+    // (Too big to model: a lock's xmax is kept apart.)
+    if modelled.is_none()
+        && let Some(x) = super::sizing::estlocks::xmax_of(t, key, xmin, &ctx.sess.db)
+    {
+        sys[3] = Value::Oid(x.raw as u32);
+    }
+    Ok(sys)
 }
 
 /// EvalPlanQual (a LockRows rechecking a row a concurrent update changed): the scan returns
@@ -11052,7 +11094,7 @@ fn begin_index(ix: u32, lock: Option<&[(Vec<u8>, Vec<u8>)]>, ctx: &ExecCtx) -> R
     if let Some(ranges) = lock {
         let me = ctx.txn.borrow().id;
         ctx.txn.borrow_mut().predicate_lock(ix, None);
-        ctx.sess.db.ssi.read_entries(me, ix, ranges)?;
+        ssi_whole_index_read(me, ix, ranges, ctx)?;
     }
     if super::pgstat::scan_counts(ctx) {
         super::pgstat::count_index_scan(ctx, ix);
@@ -11224,7 +11266,8 @@ impl GistKeys {
                 ctx.txn.borrow_mut().predicate_lock_page(self.index, *p);
             }
             let me = ctx.txn.borrow().id;
-            ctx.sess.db.ssi.read_pages(me, self.index, &pages)?;
+            let size = self.model.model.as_ref().as_ref().map_or(0, |(g, _)| g.nblocks());
+            ctx.sess.db.ssi.read_pages(me, self.index, &pages, size)?;
         }
         match err {
             Some(e) => Err(e),
