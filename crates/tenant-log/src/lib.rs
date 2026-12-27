@@ -253,6 +253,11 @@ pub enum Error {
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+/// It isn't storage's fault, nor what is stored: another time it goes ([`pg_storage::Passing`]).
+fn passing(why: String) -> Error {
+    Error::Storage(pg_storage::Passing(why).into())
+}
+
 #[derive(Clone, Debug)]
 pub struct LogConfig {
     /// The least time between the starts of two uploads while commits keep coming, on average: a node
@@ -423,7 +428,7 @@ impl Log {
                         tokio::time::sleep(Duration::from_millis(50 << tries)).await;
                         continue;
                     }
-                    Ok(None) => return Err(Error::Storage(anyhow::anyhow!("{id} is being opened over and over"))),
+                    Ok(None) => return Err(passing(format!("{id} is being opened over and over"))),
                     Err(e) => return Err(e.into()),
                 }
             };
@@ -445,7 +450,7 @@ impl Log {
                 }
                 tries += 1;
                 if tries >= 100 {
-                    return Err(Error::Storage(anyhow::anyhow!("{id} is being opened over and over")));
+                    return Err(passing(format!("{id} is being opened over and over")));
                 }
                 continue;
             }
@@ -508,7 +513,7 @@ impl Log {
             reader::join(&mut m.pieces, end, read?)?;
             return Ok(m);
         }
-        Err(Error::Storage(anyhow::anyhow!("{id} changes faster than it can be read")))
+        Err(passing(format!("{id} changes faster than it can be read")))
     }
 
     /// A new tenant with `from`'s state at `at`: only a manifest is written (and a note beside
@@ -549,7 +554,7 @@ impl Log {
             stored = Some(version);
         }
         self.objects().delete(&key).await?;
-        Err(Error::Storage(anyhow::anyhow!("{from} changes faster than a branch can be made")))
+        Err(passing(format!("{from} changes faster than a branch can be made")))
     }
 
     /// Whether the manifest of `id` names all of `keys`, or lists of the log's own that it names do.
@@ -625,7 +630,7 @@ impl Log {
             }
             let keys = found.as_ref().map_or(Vec::new(), Manifest::keys);
             let noted = self.note(Note { tenant: id.into(), ms: now_ms(), keys, search: false });
-            noted.await.map_err(|_| anyhow::anyhow!("the log of {} is lost", self.name()))?;
+            noted.await.map_err(|_| passing(format!("the log of {} is lost", self.name())))?;
             let gone = || Manifest { deleted_ms: Some(now_ms()), ..Manifest::new(Known::default(), 0, 0) };
             if found.is_none() {
                 if self.objects().put_new(&manifest::manifest_key(id), gone().json()?).await?.is_some() {
@@ -662,7 +667,7 @@ impl Log {
                 return Ok(());
             }
         }
-        Err(Error::Storage(anyhow::anyhow!("the manifest of {id} changes too fast")))
+        Err(passing(format!("the manifest of {id} changes too fast")))
     }
 
     /// Delete what no manifest references. One node at a time; the products call it only after
