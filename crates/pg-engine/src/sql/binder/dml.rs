@@ -2782,6 +2782,16 @@ impl Binder<'_, '_> {
                     ));
                 }
                 let cursor = self.cursor_name(&c.cursor_name);
+                // (A partitioned table itself, by ONLY or without partitions, has no scan that could ask for the cursor.)
+                let no_scan = match &plan {
+                    Plan::Scan(s) => s.table.partkey.is_some(),
+                    Plan::Join { .. } => false,
+                    _ => t.partkey.is_some() && self.cat.inheritors(t.oid).iter().all(|o| self.cat.table(*o).is_none_or(|p| p.partkey.is_some())),
+                };
+                if no_scan {
+                    let never = Expr::Const(Value::Bool(false), DataType::Bool);
+                    return Ok((Plan::Filter { input: Arc::new(plan), pred: never }, recheck));
+                }
                 if !set_current_of(&mut plan, t.oid, cursor) {
                     return Err(crate::error::unsupported("WHERE CURRENT OF with FROM"));
                 }
