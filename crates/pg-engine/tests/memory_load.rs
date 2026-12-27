@@ -542,6 +542,39 @@ fn index_models_keep_to_their_limit() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A search by an index whose structure is past its limit reads the rows, and one by many key ranges or candidates reads those: a few at a time, not a
+/// list of them all.
+#[test]
+fn a_search_holds_a_few_rows_at_a_time() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = common::engine_session(common::open_store(dir.path()), "rows");
+    // (6,000 rows of 12 kB that don't compress: 72 MB. A search wants none of them, a few, or all with a condition beside it that leaves a few.)
+    s.query("CREATE EXTENSION pg_trgm; CREATE FUNCTION rnd(int, int) RETURNS text LANGUAGE sql AS 'SELECT string_agg(md5(($1 * 1000 + g)::text), '''') FROM generate_series(1, $2 / 32) g'").unwrap();
+    s.query("CREATE TABLE r AS SELECT g id, ARRAY[rnd(g, 2000), rnd(g + 10000, 2000), rnd(g + 20000, 2000), 'k' || g % 1000, 'all'] a, 'all ' || rnd(g + 100000, 6000) t FROM generate_series(1, 6000) g").unwrap();
+    s.query("CREATE INDEX r_a ON r USING gin (a); CREATE INDEX r_t ON r USING gin (t gin_trgm_ops); CREATE INDEX r_b ON r USING brin (id); ANALYZE r; SET enable_seqscan = off").unwrap();
+    let mut wrong = Vec::new();
+    for limit in [4 << 20, 0] {
+        pg_engine::exec::search::BUDGET_FOR_TEST.store(limit, Relaxed);
+        for (find, found) in [("a @> ARRAY['k7']", "6"), ("a @> ARRAY['none']", "0"), ("t LIKE '%all %' AND id < 5", "4"), ("id > 0 AND t = 'none'", "0"), ("a && ARRAY['all'] AND id < 9", "8")] {
+            // (The first search makes the structure, or gives it up.)
+            for turn in 0..2 {
+                let before = CUR.load(Relaxed);
+                PEAK.store(before, Relaxed);
+                let n = s.query(&format!("SELECT count(*)::text FROM r WHERE {find}")).unwrap().pop().unwrap().rows;
+                let peak = PEAK.load(Relaxed).saturating_sub(before) as f64 / MB;
+                assert_eq!(format!("{n:?}").matches(&format!("\"{found}\"")).count(), 1, "{find}: {n:?}");
+                eprintln!("limit {limit}, {find}, search {turn}: {peak:.0} MB");
+                if turn == 1 && peak > 32.0 {
+                    wrong.push(format!("limit {limit}, {find}: {peak:.0} MB"));
+                }
+            }
+        }
+    }
+    pg_engine::exec::search::BUDGET_FOR_TEST.store(0, Relaxed);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A build, and the model of what it built, end at a timeout and a cancel wherever they are.
 #[test]
 fn an_index_builds_model_ends_at_a_cancel() {
