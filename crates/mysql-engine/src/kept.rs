@@ -46,8 +46,12 @@ impl Kept {
     /// Of the statement that the killer ends: a place that is kept for that is kept for this too, and others know that
     /// it goes when the statement does.
     pub(crate) fn of(engine: &crate::engine::Engine, killer: &Killer) -> Kept {
-        let mut k = Kept::new(engine.room.clone());
-        k.place = Some((killer.clone(), engine.held.clone()));
+        Kept::in_place(engine.room.clone(), killer, engine.held.clone())
+    }
+
+    pub(crate) fn in_place(room: Option<Arc<dyn Room>>, killer: &Killer, all: All) -> Kept {
+        let mut k = Kept::new(room);
+        k.place = Some((killer.clone(), all));
         k
     }
 

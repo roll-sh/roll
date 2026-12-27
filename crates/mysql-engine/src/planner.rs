@@ -711,27 +711,27 @@ fn item_node(f: &From, i: usize, conditions: Vec<Expr>, known: &BTreeSet<usize>,
             }
             let allowed = |n: usize| usable(table, n, hints);
             let forced = hints.iter().any(|h| h.kind == IndexHintKind::Force);
-            let mut best: Option<Choice> = None;
-            for n in (0..table.indexes.len()).filter(|n| allowed(*n)) {
-                let Some(c) = ask.choice(n) else { continue };
-                // FORCE INDEX: a scan of the table only when nothing else can be.
-                if forced && n == 0 && matches!(c.access, Access::Full) {
-                    continue;
-                }
-                // Rows that are read to be locked are locked one and all, so a condition that an index
-                // can ask for always is: nobody else waits for rows it isn't about.
-                // (But for one that is read in the order asked for until a LIMIT has its rows: the next job of a queue.)
-                let whole = |c: &Choice| lock.is_some() && matches!(c.access, Access::Full) && !c.stops;
-                if best.as_ref().is_none_or(|b| (whole(&c), c.cost) < (whole(b), b.cost)) {
-                    best = Some(c);
-                }
+            let mut choices: Vec<Choice> = (0..table.indexes.len()).filter(|n| allowed(*n)).filter_map(|n| ask.choice(n)).collect();
+            // FORCE INDEX: a scan of the table only when nothing else can be.
+            if forced {
+                choices.retain(|c| c.index != 0 || !matches!(c.access, Access::Full));
             }
+            // Rows that are read to be locked are locked one and all, so the way that locks the fewest is taken: a
+            // condition that an index can ask for, or the order that a LIMIT ends early (the next job of a queue), if
+            // so few rows are passed on the way there. And nobody waits for rows it isn't about.
+            let about = choices.iter().filter(|c| !matches!(c.access, Access::Full)).map(|c| c.reads).fold(f64::INFINITY, f64::min);
+            let locks = |c: &Choice| match f.limit.filter(|_| c.stops) {
+                Some(l) => (c.reads * l / about.min(c.reads).max(1.0)).min(c.reads),
+                None => c.reads,
+            };
+            let key = |c: &Choice| if lock.is_some() { (locks(c), matches!(c.access, Access::Full) && !c.stops, c.cost) } else { (0.0, false, c.cost) };
+            let mut best = choices.into_iter().reduce(|a, b| if key(&b) < key(&a) { b } else { a });
             // A FULLTEXT index is the way to the rows it finds, whatever else there is.
             let search = conditions.iter().position(|c| matches!(&c.kind, ExprKind::Match(k, _) if key_slot.is_some_and(|s| k.kind == ExprKind::Slot(s))));
             if let Some(ExprKind::Match(_, s)) = search.map(|n| &conditions[n].kind) {
                 let answered = vec![search.expect("just found")];
                 let rows = (ask.table_rows() * 0.01).max(1.0);
-                best = Some(Choice { index: 0, access: Access::Found(s.clone()), covering: true, reverse: false, rows: rows * ask.passes(&answered), answered, cost: rows * SEEK, stops: false });
+                best = Some(Choice { index: 0, access: Access::Found(s.clone()), covering: true, reverse: false, rows: rows * ask.passes(&answered), answered, cost: rows * SEEK, stops: false, reads: rows });
             }
             let c = best.unwrap_or_else(|| ask.whole());
             let filter = conditions.iter().enumerate().filter(|(n, _)| !c.answered.contains(n)).map(|(_, e)| e.clone()).collect();
@@ -798,13 +798,15 @@ struct Choice {
     cost: f64,
     /// In the order asked for, and no more of it are read than a LIMIT wants.
     stops: bool,
+    /// About how many rows it reads if it goes on to its end.
+    reads: f64,
 }
 
 impl Ask<'_> {
     fn whole(&self) -> Choice {
         let rows = self.read_rows();
         let (_, reverse) = self.order_of(0, 0).unwrap_or((false, false));
-        Choice { index: 0, access: Access::Full, covering: true, reverse, answered: vec![], rows: rows * self.passes(&[]), cost: rows + WHOLE, stops: false }
+        Choice { index: 0, access: Access::Full, covering: true, reverse, answered: vec![], rows: rows * self.passes(&[]), cost: rows + WHOLE, stops: false, reads: rows }
     }
 
     fn table_rows(&self) -> f64 {
@@ -1003,7 +1005,7 @@ impl Ask<'_> {
             } else if !self.order.is_empty() {
                 cost += rows * rows.log2().max(1.0) * 0.1;
             }
-            return Some(Choice { index, access: Access::Full, covering, reverse, answered: vec![], rows: out, cost, stops: ordered && self.limit.is_some() });
+            return Some(Choice { index, access: Access::Full, covering, reverse, answered: vec![], rows: out, cost, stops: ordered && self.limit.is_some(), reads: rows });
         }
         // Conditions a unique key answers, `<=>` of a NULL apart, find one row.
         let whole_key = |fixed: usize| i.is_unique() && fixed == parts.len() && parts.iter().all(|p| p.prefix.is_none()) && !null_safe.contains(&true);
@@ -1051,7 +1053,7 @@ impl Ask<'_> {
         } else if !self.order.is_empty() {
             cost += found * found.log2().max(1.0) * 0.1;
         }
-        Some(Choice { index, access, covering, reverse, rows: (found * self.passes(&answered)).max(0.01), answered, cost, stops: ordered && self.limit.is_some() })
+        Some(Choice { index, access, covering, reverse, rows: (found * self.passes(&answered)).max(0.01), answered, cost, stops: ordered && self.limit.is_some(), reads: found })
     }
 
     /// `column LIKE pattern`, when the pattern says what the column begins with, in the order of its keys. The

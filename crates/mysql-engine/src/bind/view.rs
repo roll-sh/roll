@@ -150,7 +150,6 @@ impl Binder<'_> {
             Err(e) => return self.absent(e, &name),
         };
         self.varying += inside.varying;
-        self.shows |= inside.shows;
         self.locks |= inside.locks;
         let names: Vec<Ident> = v.columns.iter().map(|c| Ident { name: c.clone(), span: Default::default() }).collect();
         let q = renamed(q, &names)?;

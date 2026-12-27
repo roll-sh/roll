@@ -92,6 +92,10 @@ impl Place {
         self.long.store(false, Relaxed);
     }
 
+    pub fn is_taken(&self) -> bool {
+        self.taken.load(Relaxed)
+    }
+
     pub fn long(&self) {
         self.long.store(true, Relaxed);
     }

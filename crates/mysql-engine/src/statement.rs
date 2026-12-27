@@ -85,8 +85,19 @@ impl Session {
     }
 
     async fn run_allowed(&mut self, s: &ast::Statement, text: &[u8], params: &Params, more: bool, sink: &mut dyn Sink) -> Result<()> {
-        if self.programs.nested.is_some() && programs::steps::commits(&s.kind) {
-            return Err(programs::ends_transaction());
+        if self.programs.nested.is_some() {
+            if programs::steps::commits(&s.kind) {
+                return Err(programs::ends_transaction());
+            }
+            // The statement around a function that only reads and computes can begin again; not after anything else.
+            let quiet = match &s.kind {
+                S::Query(q) => !matches!(&q.into, Some(ast::SelectInto::Vars(v)) if v.iter().any(|v| matches!(v, ast::IntoVar::User(_)))),
+                S::Set(items) => items.iter().all(|i| matches!(i, SetItem::Variable { scope: None, base, name, .. } if self.programs.has(base.as_ref(), name))),
+                _ => false,
+            };
+            if !quiet {
+                self.killer.place().no_way_back();
+            }
         }
         match &s.kind {
             S::Query(q) => match &q.into {
@@ -397,10 +408,6 @@ impl Session {
                     Ok(out) => {
                         let notes = std::mem::take(&mut b.notes);
                         let locks = b.locks;
-                        // What it does shows elsewhere than in its rows: a variable, a lock, a function's own.
-                        if !own && b.shows {
-                            self.killer.place().no_way_back();
-                        }
                         drop(b);
                         self.transaction.holds |= locks;
                         if !own && !functions.is_empty() {
@@ -528,9 +535,32 @@ impl Session {
     /// shared and at every level, and take no snapshot. In a function or a trigger it is as the statement around
     /// it reads.
     async fn small_query_as(&mut self, q: &ast::Query, params: &Params, relations: Relations, enough: usize, sets: bool) -> Result<(Vec<Row>, Vec<Output>)> {
-        let mut env = self.env();
-        let out = self.small_query_with(q, params, relations, enough, sets, &mut env).await;
-        self.keep_env(env);
+        // It may be a part of a statement that has a place already.
+        if self.programs.nested.is_some() || self.killer.place().is_taken() {
+            let mut env = self.env();
+            let out = self.small_query_with(q, params, relations, enough, sets, &mut env).await;
+            self.keep_env(env);
+            self.statement_ended(&out).await?;
+            return out;
+        }
+        let (mut tries, counted, said) = (0, self.tally.used(), self.warnings.clone());
+        let out = loop {
+            self.takes_place();
+            let mut env = self.env();
+            let out = self.small_query_with(q, params, relations.clone(), enough, sets, &mut env).await;
+            let Some(wanted) = self.may_begin_again(&out, tries) else {
+                self.keep_env(env);
+                break out;
+            };
+            tries += 1;
+            self.tally.back_to(counted);
+            let ready = self.start_over(&out, wanted, tries).await;
+            self.warnings = said.clone();
+            if let Err(e) = ready {
+                break Err(e);
+            }
+        };
+        self.leaves_place();
         self.statement_ended(&out).await?;
         out
     }

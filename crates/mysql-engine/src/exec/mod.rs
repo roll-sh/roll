@@ -227,11 +227,14 @@ impl Block {
         loop {
             // What is evaluated again warns again.
             let warned = (cx.env.warnings.kept.len(), cx.env.warnings.count);
-            let mut scope = Scope { env: &mut *cx.env, user_vars: &mut *cx.user_vars, outer: &cx.outer, answers: &self.answers, subqueries: &self.subqueries, searches: &cx.searches, done: &mut done, met: 0 };
+            let mut scope = Scope { env: &mut *cx.env, user_vars: &mut *cx.user_vars, outer: &cx.outer, answers: &self.answers, subqueries: &self.subqueries, searches: &cx.searches, done: &mut done, met: 0, shows: false };
             let out = crate::walk::ahead(|| match what {
                 Ask::Value(e) => scope.eval(e, row),
                 Ask::All(on) => scope.all(on, row).map(Value::bool),
             });
+            if scope.shows {
+                cx.killer.place().no_way_back();
+            }
             let stop = match out {
                 Ok(v) => return Ok(v),
                 Err(Stop::Failed(e)) => return Err(e),
@@ -243,6 +246,9 @@ impl Block {
                 Stop::Failed(e) => return Err(e),
                 Stop::Lock(call, name, seconds) => {
                     let Some(all) = &mut cx.locks else { return Err(Error::unsupported("a user lock here")) };
+                    if call != LockCall::Sleep {
+                        cx.killer.place().no_way_back();
+                    }
                     done.push(match all.call(call, name, seconds, cx.killer).await {
                         Err(e) if e.code == 1317 && call == LockCall::Sleep && cx.naps && !cx.killer.connection_killed() => {
                             cx.killer.begin();

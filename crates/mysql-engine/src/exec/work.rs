@@ -361,9 +361,9 @@ mod tests {
         let (mut x, mut y, mut z) = (Charge::new(&one), Charge::new(&two), Charge::new(&three));
         x.add(100).unwrap();
         assert_eq!((all.held(), work.used()), (STEP, (STEP, 0)));
-        x.add(5 * MB).unwrap();
+        x.add(4 * MB).unwrap();
         assert!(!x.is_full());
-        y.add(MB).unwrap();
+        y.add(2 * MB).unwrap();
         // A quarter of the database's is left: time to go to disk, and what does gives its part back.
         assert!(y.is_full());
         assert_eq!(y.add(2 * MB).unwrap_err().code, 1041);
