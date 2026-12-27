@@ -83,7 +83,7 @@ impl IntoResponse for Error {
             // Its text can name keys and hosts of the deployment: the log has it.
             Error::Internal(e) => {
                 tracing::error!(error = format!("{e:#}"), "a database's control request failed");
-                "something went wrong inside roll; try again".to_string()
+                "something went wrong inside roll, and what was asked for may have been done or not: look before you ask again".to_string()
             }
             e => e.to_string(),
         };

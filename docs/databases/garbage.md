@@ -10,7 +10,8 @@ else is collected as usual.
 
 - An error in the log of the node that did it, once for each and pass: `garbage of roll sqlite or
   roll mysql stays until someone has looked`, with `why`. Set an alarm on that line.
-- `Catalog::garbage_stopped_ms` says since when, on any node. It's over with the first pass that
+- `Catalog::garbage_stopped_ms` says since when, on any node, and the metric `GarbageStoppedHours` for how
+  long (README.md, "What to watch"). It's over with the first pass that
   leaves nothing alone. A pass that fails because storage does counts too, so let an alarm on this one
   wait for a day.
 

@@ -66,8 +66,35 @@ async fn x1_exchange_of_tables_without_a_key() {
     step("DO 0", "SELECT COUNT(*) FROM p", "29").await;
     step("INSERT INTO o VALUES (4, 3), (5, 3), (6, 3)", "SELECT COUNT(*) FROM o", "6").await;
     step("INSERT INTO p VALUES (50, 3), (51, 3), (52, 3)", "SELECT COUNT(*) FROM p", "32").await;
+    // Rows of both tables may have one number, in two partitions: now they come into one.
+    step("UPDATE p SET id = id - 1000 WHERE id BETWEEN 2001 AND 2004", "SELECT COUNT(*) FROM p", "32").await;
+    step("UPDATE p SET id = id - 900 WHERE id BETWEEN 1001 AND 1004", "SELECT COUNT(*) FROM p", "32").await;
     step("ALTER TABLE p REORGANIZE PARTITION p0, p1 INTO (PARTITION all_of_them VALUES LESS THAN MAXVALUE)", "SELECT COUNT(*) FROM p", "32").await;
     step("ALTER TABLE p REMOVE PARTITIONING", "SELECT COUNT(*) FROM p", "32").await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The same of partitions by a hash, one of which was exchanged and then joined with others.
+#[tokio::test(flavor = "multi_thread")]
+async fn x6_fewer_partitions_after_an_exchange() {
+    let s = Server::start().await;
+    let mut wrong = Vec::new();
+    for (exchanged, change) in [(true, "COALESCE PARTITION 3"), (true, "ADD PARTITION PARTITIONS 1"), (true, "REMOVE PARTITIONING"), (true, "PARTITION BY KEY (id) PARTITIONS 2"), (true, "MODIFY v BIGINT"), (false, "COALESCE PARTITION 3"), (false, "ADD PARTITION PARTITIONS 1")] {
+        let mut c = s.connect(Some("test")).await;
+        all(&mut c, "DROP TABLE IF EXISTS p, o; CREATE TABLE p (id INT, v INT, KEY id (id)) PARTITION BY HASH (id) PARTITIONS 4; CREATE TABLE o (id INT, v INT, KEY id (id));
+            INSERT INTO p VALUES (1, 1), (2, 1), (3, 1), (5, 1), (6, 1), (7, 1), (9, 1); INSERT INTO o VALUES (4, 2), (8, 2), (12, 2), (16, 2), (20, 2), (24, 2), (28, 2)").await;
+        if exchanged {
+            all(&mut c, "ALTER TABLE p EXCHANGE PARTITION p0 WITH TABLE o").await;
+        } else {
+            all(&mut c, "INSERT INTO p SELECT * FROM o").await;
+        }
+        let said = [c.run(&format!("ALTER TABLE p {change}")).await, c.run("INSERT INTO p VALUES (4, 3), (1, 3), (2, 3)").await];
+        let there = c.run("SELECT COUNT(*), SUM(id) FROM p").await;
+        println!("exchanged {exchanged}, {change}: {said:?}; {there}");
+        if said.iter().any(|s| failed(s)) || there != "17|152" {
+            wrong.push(format!("exchanged {exchanged}, {change}: {said:?}; there are {there}"));
+        }
+    }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
