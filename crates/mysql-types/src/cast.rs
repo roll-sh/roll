@@ -995,8 +995,9 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
                 _ => "datetime",
             };
             let zero = |to: &Type| if to.kind == Kind::Timestamp { Value::Timestamp(0) } else { Value::DateTime(DateTime::ZERO) };
+            let strict = env.writing && env.mode.strict;
             let bad = |env: &mut Env| -> Result<()> {
-                if !(env.writing && env.mode.strict) {
+                if !strict {
                     // Something like a date is out of range; anything else is cut off.
                     let like = match v {
                         Value::Bytes(b) => temporal::parse_datetime(&ascii(b, from)).is_some(),
@@ -1023,16 +1024,19 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
                 return Ok(zero(to));
             };
             if truncated {
-                cut(env)?;
+                if strict { bad(env)? } else { cut(env)? }
             }
             if to.kind == Kind::Date {
                 // 23:59:59.9 is the next day.
                 let whole = d.round(0, env.mode.time_truncate_fractional).unwrap_or(d);
-                if from.is_temporal() && from.kind != Kind::Time && d.time_part() != 0 {
-                    let m = format!("Incorrect date value: '{}' {}", whole.text(0), at(env));
-                    env.warnings.push(Level::Note, 1292, m);
-                } else if d.time_part() != 0 && !matches!(v, Value::Time(_)) {
-                    note(env);
+                if whole.time_part() != 0 && !matches!(v, Value::Time(_)) {
+                    if strict {
+                        let text = if from.is_temporal() { whole.text(0) } else { shown(&to_text(v, from, env), from) };
+                        let m = format!("Incorrect date value: '{text}' {}", at(env));
+                        env.warnings.push(Level::Note, 1292, m);
+                    } else if !truncated {
+                        note(env);
+                    }
                 }
                 return Ok(Value::DateTime(whole.date_part()));
             }
