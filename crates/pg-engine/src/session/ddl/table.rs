@@ -2832,9 +2832,12 @@ impl Ddl<'_, '_> {
                     .detail("The exclusion operator must be related to the index operator class for the constraint."));
             }
         }
-        if x.period.is_none() {
-            self.check_exclusion_partkey(t, &parts.columns, &x.ops)?;
-        }
+        let what = match x.period {
+            Some('p') => "PRIMARY KEY",
+            Some(_) => "UNIQUE",
+            None => "EXCLUDE",
+        };
+        self.check_exclusion_partkey(t, &parts.columns, &x.ops, what)?;
         let name = match x.name {
             Some(n) => {
                 if t.constraints.iter().any(|c| c.name == n) {
@@ -2909,7 +2912,7 @@ impl Ddl<'_, '_> {
             nulls_not_distinct: false,
             predicate: parts.predicate,
             method: method.into(),
-            valid: true,
+            valid: !(self.only && t.partkey.is_some() && !self.cat.partitions(t.oid).is_empty()),
             options,
             parent: 0,
             clustered: false,
@@ -2941,12 +2944,18 @@ impl Ddl<'_, '_> {
         } else {
             crate::exec::sizing::index_created(t.oid, ix_oid, crate::exec::sizing::models_build(&index.method), self.ctx);
         }
+        // (Partitions get theirs, not under ONLY: DefineIndex.)
+        for p in if self.only { Vec::new() } else { self.cat.partitions(t.oid) } {
+            let Some(part) = self.cat.tables.get(&p).cloned() else { continue };
+            let part = self.clone_index(t, &index, (*part).clone(), true)?;
+            self.cat.put_table(part);
+        }
         Ok(())
     }
 
     /// Existing rows must not conflict with each other under a new exclusion constraint. (As the table's owner:
     /// IndexCheckExclusion is in index_build.)
-    fn validate_exclusion(&self, t: &Table, ix_oid: u32, name: &str) -> Result<()> {
+    pub(super) fn validate_exclusion(&self, t: &Table, ix_oid: u32, name: &str) -> Result<()> {
         let ta = Arc::new(t.clone());
         let mut b = self.binder();
         b.cat = Arc::new(self.cat.clone());

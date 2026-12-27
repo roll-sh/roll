@@ -173,17 +173,30 @@ impl Binder<'_, '_> {
                             let mut out = Vec::with_capacity(n);
                             for (i, op) in ops.iter().enumerate() {
                                 let ty = keys[i].ty();
-                                out.push(self.binop(
-                                    op,
-                                    Expr::Col(i, ty.clone()),
-                                    Expr::Col(n + i, ty),
-                                    -1,
-                                )?);
+                                let left = Expr::Col(i, ty.clone());
+                                // (index_create's collation: the index column's own, else the key's.)
+                                let coll = match (&ix.columns[i].collation, &ix.columns[i].key) {
+                                    _ if !ty.collatable() => None,
+                                    (Some(c), _) => Some(c.clone()),
+                                    (None, IndexKey::Column(c)) => t.columns[*c].collation.clone(),
+                                    (None, IndexKey::Expr(_)) => derived_collation(t, &keys[i]).0,
+                                };
+                                let left = match coll.filter(|c| c != "default") {
+                                    Some(c) => Expr::Collate(Box::new(left), c, -1),
+                                    None => left,
+                                };
+                                out.push(self.binop(op, left, Expr::Col(n + i, ty), -1)?);
                             }
                             Some(out)
                         }
                         _ => None,
                     };
+                    // (Equal strings of other bytes have other places in the search structures, and in entries `key_colls` has no collation for.)
+                    let by_bytes = |e: &Expr| match e {
+                        Expr::Call(d, args, _) => d.coll.as_ref().is_none_or(|c| c.deterministic) && !matches!(args[0].ty(), DataType::Bpchar(n) if n < 0),
+                        _ => true,
+                    };
+                    let exact = exclusion.iter().flatten().map(by_bytes).collect();
                     let leading_eq = matches!(&con.kind, ConstraintKind::Exclusion { ops, .. } if ops.first().is_some_and(|o| o == "="));
                     Some(Arc::new(IndexConstraint {
                         oid: con.oid,
@@ -191,6 +204,7 @@ impl Binder<'_, '_> {
                         deferral: con.deferral(),
                         exclusion,
                         leading_eq,
+                        exact,
                         without_overlaps: con.without_overlaps(),
                     }))
                 }
@@ -3981,6 +3995,21 @@ pub(crate) fn column_key_colls(
 
 /// The collation of an index expression without a COLLATE clause of its own (as far as it
 /// isn't the default): a COLLATE in it, else the one collation of its collatable columns.
+/// The collation of `e`, over `t`'s row, and whether a COLLATE in it says so: that goes before a column's, and a column's own before
+/// the default one. (Not `expr_collation`, which index entries are keyed by: it has none where two differ.)
+fn derived_collation(t: &Table, e: &Expr) -> (Option<String>, bool) {
+    match e {
+        Expr::Collate(_, name, _) => (Some(name.clone()), true),
+        Expr::Col(i, ty) if ty.collatable() => (t.columns.get(*i).and_then(|c| c.collation.clone()), false),
+        e if !e.ty().collatable() => (None, false),
+        e => {
+            let below: Vec<_> = e.children().into_iter().map(|c| derived_collation(t, c)).filter(|c| c.0.is_some()).collect();
+            let own = |c: &&(Option<String>, bool)| c.0.as_deref() != Some("default");
+            below.iter().find(|c| c.1).or_else(|| below.iter().find(own)).cloned().unwrap_or_default()
+        }
+    }
+}
+
 fn expr_collation(t: &Table, k: &Expr) -> Option<String> {
     let mut e = k;
     loop {

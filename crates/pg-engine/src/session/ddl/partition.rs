@@ -108,6 +108,16 @@ pub(super) fn partkey_columns(columns: &[crate::catalog::IndexColumn]) -> Vec<(u
     columns.iter().filter_map(of).collect()
 }
 
+/// Partition key column `i` of `t` (None: an expression) isn't in the constraint, a `what`.
+fn uncovered(t: &Table, i: Option<usize>, what: &str) -> Error {
+    match i {
+        None => Error::new(code::FEATURE_NOT_SUPPORTED, format!("unsupported {what} constraint with partition key definition"))
+            .detail(format!("{what} constraints cannot be used when partition keys include expressions.")),
+        Some(i) => Error::new(code::FEATURE_NOT_SUPPORTED, "unique constraint on partitioned table must include all partitioning columns")
+            .detail(format!("{what} constraint on table \"{}\" lacks column \"{}\" which is part of the partition key.", t.name, t.columns[i].name)),
+    }
+}
+
 impl Ddl<'_, '_> {
     /// PARTITION BY: the key of a new partitioned table (ComputePartitionAttrs).
     pub(super) fn partition_spec(
@@ -1646,12 +1656,17 @@ impl Ddl<'_, '_> {
     /// it or none: a unique or exclusion one covers `t`'s own partition key.
     fn check_copied_partkey(&self, t: &Table, unique: bool, con: Option<&crate::catalog::Constraint>, columns: &[crate::catalog::IndexColumn]) -> Result<()> {
         use crate::catalog::ConstraintKind as K;
-        if t.partkey.is_none() || con.is_some_and(|c| c.period.is_some()) {
+        if t.partkey.is_none() {
             return Ok(());
         }
+        let what = match con.and_then(|c| c.period) {
+            Some('p') => "PRIMARY KEY",
+            Some(_) => "UNIQUE",
+            None => "EXCLUDE",
+        };
         match con.map(|c| &c.kind) {
             Some(K::PrimaryKey { .. }) => self.check_unique_partkey(t, &partkey_columns(columns), "PRIMARY KEY"),
-            Some(K::Exclusion { ops, .. }) => self.check_exclusion_partkey(t, columns, ops),
+            Some(K::Exclusion { ops, .. }) => self.check_exclusion_partkey(t, columns, ops, what),
             _ if unique => self.check_unique_partkey(t, &partkey_columns(columns), "UNIQUE"),
             _ => Ok(()),
         }
@@ -1701,9 +1716,8 @@ impl Ddl<'_, '_> {
                 {
                     crate::catalog::Catalog::object_name(&t.name, &[], "pkey")
                 }
-                Some(c)
-                    if matches!(c.kind, ConstraintKind::Exclusion { .. }) && c.period.is_none() =>
-                {
+                // (ChooseIndexName: a UNIQUE .. WITHOUT OVERLAPS that is copied has exclusion operators.)
+                Some(c) if matches!(c.kind, ConstraintKind::Exclusion { .. }) => {
                     crate::catalog::Catalog::object_name(&t.name, &refs, "excl")
                 }
                 Some(_) => crate::catalog::Catalog::object_name(&t.name, &refs, "key"),
@@ -1976,9 +1990,8 @@ impl Ddl<'_, '_> {
                 {
                     crate::catalog::Catalog::object_name(&part.name, &[], "pkey")
                 }
-                Some(c)
-                    if matches!(c.kind, ConstraintKind::Exclusion { .. }) && c.period.is_none() =>
-                {
+                // (ChooseIndexName: a UNIQUE .. WITHOUT OVERLAPS that is copied has exclusion operators.)
+                Some(c) if matches!(c.kind, ConstraintKind::Exclusion { .. }) => {
                     crate::catalog::Catalog::object_name(&part.name, &refs, "excl")
                 }
                 Some(_) => crate::catalog::Catalog::object_name(&part.name, &refs, "key"),
@@ -2052,6 +2065,9 @@ impl Ddl<'_, '_> {
                     self.relayout(&old, &part)?;
                 } else {
                     self.build_index(&part, &ix)?;
+                    if matches!(pcon.as_ref().map(|c| &c.kind), Some(ConstraintKind::Exclusion { .. })) {
+                        self.as_owner(part.owner, |d| d.validate_exclusion(&part, oid, &ix.name))?;
+                    }
                 }
             }
             oid
@@ -2091,78 +2107,59 @@ impl Ddl<'_, '_> {
         self.cat.opclass_info(class).map_or(0, |c| self.cat.opfamily_member(c.family, c.intype, c.intype, equal))
     }
 
+    /// The collation column `i` of `t` compares under where `given` is written, by name.
+    fn column_collation(&self, t: &Table, i: usize, given: &Option<String>) -> String {
+        given.clone().or_else(|| t.columns[i].collation.clone()).unwrap_or_else(|| "default".into())
+    }
+
     /// A unique index or constraint on a partitioned table must contain the partition key, each column (of `cols`: its number,
     /// operator class and collation) compared as the partition key compares it: else equal keys lie in two partitions.
     pub(super) fn check_unique_partkey(&self, t: &Table, cols: &[(usize, u32, Option<String>)], what: &str) -> Result<()> {
         let Some(key) = &t.partkey else { return Ok(()) };
         let am = key.strategy.class_method();
-        let coll = |given: &Option<String>, i: usize| given.clone().or_else(|| t.columns[i].collation.clone()).unwrap_or_else(|| "default".into());
         let covers = |k: &crate::catalog::partition::PartKeyCol, i: usize, (c, class, given): &(usize, u32, Option<String>)| {
             let ty = &t.columns[i].ty;
             let eq = self.class_equality(am, k.class_in(&self.cat, key.strategy), ty);
-            *c == i && (eq == 0 || eq == self.class_equality(403, *class, ty)) && (!ty.collatable() || coll(&k.collation, i) == coll(given, i))
+            *c == i
+                && (eq == 0 || eq == self.class_equality(403, *class, ty))
+                && (!ty.collatable() || self.column_collation(t, i, &k.collation) == self.column_collation(t, i, given))
         };
         for k in &key.cols {
             match k.col {
-                None => {
-                    return Err(Error::new(
-                        code::FEATURE_NOT_SUPPORTED,
-                        format!("unsupported {what} constraint with partition key definition"),
-                    )
-                    .detail(format!(
-                        "{what} constraints cannot be used when partition keys include expressions."
-                    )));
-                }
-                Some(i) if !cols.iter().any(|c| covers(k, i, c)) => {
-                    return Err(Error::new(code::FEATURE_NOT_SUPPORTED, "unique constraint on partitioned table must include all partitioning columns")
-                        .detail(format!("{what} constraint on table \"{}\" lacks column \"{}\" which is part of the partition key.", t.name, t.columns[i].name)));
-                }
-                _ => {}
+                Some(i) if cols.iter().any(|c| covers(k, i, c)) => {}
+                i => return Err(uncovered(t, i, what)),
             }
         }
         Ok(())
     }
 
-    /// DefineIndex: an exclusion constraint on a partitioned table compares each partition
-    /// key column by its equality operator.
-    pub(super) fn check_exclusion_partkey(
-        &self,
-        t: &Table,
-        columns: &[crate::catalog::IndexColumn],
-        ops: &[String],
-    ) -> Result<()> {
+    /// DefineIndex: an exclusion constraint on a partitioned table, or a key WITHOUT OVERLAPS (`what`), compares each partition
+    /// key column by the partition key's `=` and collation.
+    pub(super) fn check_exclusion_partkey(&self, t: &Table, columns: &[crate::catalog::IndexColumn], ops: &[String], what: &str) -> Result<()> {
         let Some(key) = &t.partkey else { return Ok(()) };
+        let am = key.strategy.class_method();
         for k in &key.cols {
             let Some(i) = k.col else {
-                return self.check_unique_partkey(t, &[], "EXCLUDE");
+                return Err(uncovered(t, k.col, what));
             };
-            let mut found = false;
-            for (j, c) in columns.iter().enumerate() {
-                if !matches!(c.key, crate::catalog::IndexKey::Column(ci) if ci == i) {
-                    continue;
-                }
-                let op = ops.get(j).map_or("", String::as_str);
-                if op == "=" {
-                    found = true;
-                    break;
-                }
+            let ty = &t.columns[i].ty;
+            let same = |c: &&(usize, &crate::catalog::IndexColumn)| {
+                matches!(c.1.key, crate::catalog::IndexKey::Column(ci) if ci == i)
+                    && (!ty.collatable() || self.column_collation(t, i, &k.collation) == self.column_collation(t, i, &c.1.collation))
+            };
+            let cols: Vec<_> = columns.iter().enumerate().collect();
+            let Some((j, _)) = cols.iter().find(same) else {
+                return Err(uncovered(t, k.col, what));
+            };
+            let op = ops.get(*j).map_or("", String::as_str);
+            let oid = crate::sql::func::resolve_binop(op, ty, ty).map_or(0, |r| crate::sql::func::oper_row(op, &r.def).oid);
+            let eq = self.class_equality(am, k.class_in(&self.cat, key.strategy), ty);
+            if oid != eq && (eq != 0 || op != "=") {
+                let op = op.strip_suffix(')').and_then(|o| o.rsplit_once('.')).map_or(op, |o| o.1);
                 return Err(Error::new(
                     code::FEATURE_NOT_SUPPORTED,
-                    format!(
-                        "cannot match partition key to index on column \"{}\" using non-equal operator \"{op}\"",
-                        t.columns[i].name
-                    ),
+                    format!("cannot match partition key to index on column \"{}\" using non-equal operator \"{op}\"", t.columns[i].name),
                 ));
-            }
-            if !found {
-                return Err(Error::new(
-                    code::FEATURE_NOT_SUPPORTED,
-                    "unique constraint on partitioned table must include all partitioning columns",
-                )
-                .detail(format!(
-                    "EXCLUDE constraint on table \"{}\" lacks column \"{}\" which is part of the partition key.",
-                    t.name, t.columns[i].name
-                )));
             }
         }
         Ok(())

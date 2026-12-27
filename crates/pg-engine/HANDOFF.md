@@ -50288,3 +50288,11 @@ A type's made default class (json) is written down too when the table is made, b
 
 **A partition key's class says its operators** (a370-26, 2026-12-27; `partition::key_operators`, get_partition_operator): in pg_get_partition_constraintdef and in the CHECK that DETACH .. CONCURRENTLY leaves, which had the type's `<` and so refused the partition's own rows.
 A key in byte order (`partition::pattern_keys`) is pruned by `~<~` and its like and by `=`, not by `<`. Not by a made class's other operators: 18.6 prunes by them, here every partition is read. Tests: tests/locale/a370_pattern_order, a370_pattern_keys.
+**Exclusion constraints on partitioned tables and under collations** (a370-29, 2026-12-27; found by rv-a370-1b; as old as each feature). Three holes let rows in that conflict:
+- ADD EXCLUDE, and ADD UNIQUE or PRIMARY KEY .. WITHOUT OVERLAPS, on a partitioned table that has partitions gave none of them the constraint. Each gets its own now (`exclusion_constraint` calls `clone_index`, which
+  validates the partition's rows; ATTACH too). Under ONLY the index stays invalid until each partition's is attached.
+- Their operators compared without a collation: under a nondeterministic one 'a' went in beside 'A'. The binder gives them the index column's (`IndexConstraint`), and `exact` says of each operator whether the search structure,
+  and a GiST index's entries, both by the strings' bytes, can serve the check. Where none can (EXCLUDE USING gist (x WITH =) alone, x under such a collation or a bpchar without a length), each row written reads the table;
+  a btree or hash index has entries by the collation.
+- The rule that they compare each partition key column by the partition key's `=` and collation (`check_exclusion_partkey`, DefineIndex) wasn't asked of a key WITHOUT OVERLAPS, didn't know collations, and took any operator named `=`.
+A constraint made before stays as it is: `tools/damaged-tables.sql` lists partitions without it (`partition`) and rows that conflict (`conflict`); DROP and ADD makes it anew. Golden `a370_exclusion_partitions`.

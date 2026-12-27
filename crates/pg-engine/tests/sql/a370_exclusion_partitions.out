@@ -1,0 +1,505 @@
+> create extension btree_gist
+-- CREATE EXTENSION
+
+> create collation ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> create collation de (provider = icu, locale = 'en-US')
+-- CREATE COLLATION
+
+> create view cons as select conrelid::regclass::text t, conname, contype, pg_get_constraintdef(oid) d, conparentid <> 0 p, conislocal l, coninhcount i, (select indisvalid from pg_index where indexrelid = conindid) v from pg_constraint where contype in ('x', 'p', 'u') and connamespace = 'public'::regnamespace order by 1, 2
+-- CREATE VIEW
+
+> create table a (a int, k int) partition by list (a)
+-- CREATE TABLE
+
+> create table a1 partition of a for values in (1)
+-- CREATE TABLE
+
+> create table a2 partition of a for values in (2) partition by list (k)
+-- CREATE TABLE
+
+> create table a21 partition of a2 default
+-- CREATE TABLE
+
+> insert into a values (2, 7), (2, 7)
+-- INSERT 0 2
+
+> alter table a add exclude using gist (a with =, k with =)
+ERROR 23P01: could not create exclusion constraint "a21_a_k_excl"
+DETAIL: Key (a, k)=(2, 7) conflicts with key (a, k)=(2, 7).
+OBJECTS: schema=public table=a21 constraint=a21_a_k_excl
+
+> delete from a
+-- DELETE 2
+
+> alter table a add exclude using gist (a with =, k with =)
+-- ALTER TABLE
+
+> insert into a values (1, 5), (2, 5)
+-- INSERT 0 2
+
+> insert into a values (1, 5)
+ERROR 23P01: conflicting key value violates exclusion constraint "a1_a_k_excl"
+DETAIL: Key (a, k)=(1, 5) conflicts with existing key (a, k)=(1, 5).
+OBJECTS: schema=public table=a1 constraint=a1_a_k_excl
+
+> insert into a values (2, 5)
+ERROR 23P01: conflicting key value violates exclusion constraint "a21_a_k_excl"
+DETAIL: Key (a, k)=(2, 5) conflicts with existing key (a, k)=(2, 5).
+OBJECTS: schema=public table=a21 constraint=a21_a_k_excl
+
+> insert into a21 values (2, 5)
+ERROR 23P01: conflicting key value violates exclusion constraint "a21_a_k_excl"
+DETAIL: Key (a, k)=(2, 5) conflicts with existing key (a, k)=(2, 5).
+OBJECTS: schema=public table=a21 constraint=a21_a_k_excl
+
+> select * from cons
+t:text | conname:name | contype:char | d:text | p:bool | l:bool | i:int2 | v:bool
+a | a_a_k_excl | x | EXCLUDE USING gist (a WITH =, k WITH =) | f | t | 0 | t
+a1 | a1_a_k_excl | x | EXCLUDE USING gist (a WITH =, k WITH =) | t | f | 1 | t
+a2 | a2_a_k_excl | x | EXCLUDE USING gist (a WITH =, k WITH =) | t | f | 1 | t
+a21 | a21_a_k_excl | x | EXCLUDE USING gist (a WITH =, k WITH =) | t | f | 1 | t
+-- SELECT 4
+
+> create table a3 partition of a for values in (3)
+-- CREATE TABLE
+
+> insert into a values (3, 1), (3, 1)
+ERROR 23P01: conflicting key value violates exclusion constraint "a3_a_k_excl"
+DETAIL: Key (a, k)=(3, 1) conflicts with existing key (a, k)=(3, 1).
+OBJECTS: schema=public table=a3 constraint=a3_a_k_excl
+
+> create table a4 (a int, k int)
+-- CREATE TABLE
+
+> insert into a4 values (4, 1), (4, 1)
+-- INSERT 0 2
+
+> alter table a attach partition a4 for values in (4)
+ERROR 23P01: could not create exclusion constraint "a4_a_k_excl"
+DETAIL: Key (a, k)=(4, 1) conflicts with key (a, k)=(4, 1).
+OBJECTS: schema=public table=a4 constraint=a4_a_k_excl
+
+> delete from a4
+-- DELETE 2
+
+> alter table a attach partition a4 for values in (4)
+-- ALTER TABLE
+
+> create table a5 (a int, k int, constraint own exclude using gist (a with =, k with =))
+-- CREATE TABLE
+
+> alter table a attach partition a5 for values in (5)
+-- ALTER TABLE
+
+> create table b0 (a int, r int4range, constraint own2 unique (a, r without overlaps))
+-- CREATE TABLE
+
+> create table bp (a int, r int4range, unique (a, r without overlaps)) partition by list (a)
+-- CREATE TABLE
+
+> alter table bp attach partition b0 for values in (1)
+-- ALTER TABLE
+
+> select * from cons where t ~ '^(a5|b)'
+t:text | conname:name | contype:char | d:text | p:bool | l:bool | i:int2 | v:bool
+a5 | own | x | EXCLUDE USING gist (a WITH =, k WITH =) | t | f | 1 | t
+b0 | own2 | u | UNIQUE (a, r WITHOUT OVERLAPS) | t | f | 1 | t
+bp | bp_a_r_key | u | UNIQUE (a, r WITHOUT OVERLAPS) | f | t | 0 | t
+-- SELECT 3
+
+> select count(*) from cons
+count:int8
+9
+-- SELECT 1
+
+> alter table a drop constraint a_a_k_excl
+-- ALTER TABLE
+
+> select count(*) from cons
+count:int8
+2
+-- SELECT 1
+
+> create table b (a int, r int4range) partition by list (a)
+-- CREATE TABLE
+
+> create table b1 partition of b for values in (1)
+-- CREATE TABLE
+
+> insert into b values (1, '[1,5)'), (1, '[2,6)')
+-- INSERT 0 2
+
+> alter table b add primary key (a, r without overlaps)
+ERROR 23P01: could not create exclusion constraint "b1_pkey"
+DETAIL: Key (a, r)=(1, [1,5)) conflicts with key (a, r)=(1, [2,6)).
+OBJECTS: schema=public table=b1 constraint=b1_pkey
+
+> delete from b where r = '[2,6)'
+-- DELETE 1
+
+> alter table b add primary key (a, r without overlaps)
+-- ALTER TABLE
+
+> insert into b values (1, '[4,9)')
+ERROR 23P01: conflicting key value violates exclusion constraint "b1_pkey"
+DETAIL: Key (a, r)=(1, [4,9)) conflicts with existing key (a, r)=(1, [1,5)).
+OBJECTS: schema=public table=b1 constraint=b1_pkey
+
+> insert into b values (1, null)
+ERROR 23502: null value in column "r" of relation "b1" violates not-null constraint
+DETAIL: Failing row contains (1, null).
+OBJECTS: schema=public table=b1 column=r
+
+> insert into b1 values (1, 'empty')
+ERROR 23514: empty WITHOUT OVERLAPS value found in column "r" in relation "b1"
+
+> select * from cons
+t:text | conname:name | contype:char | d:text | p:bool | l:bool | i:int2 | v:bool
+b | b_pkey | p | PRIMARY KEY (a, r WITHOUT OVERLAPS) | f | t | 0 | t
+b0 | own2 | u | UNIQUE (a, r WITHOUT OVERLAPS) | t | f | 1 | t
+b1 | b1_pkey | p | PRIMARY KEY (a, r WITHOUT OVERLAPS) | t | f | 1 | t
+bp | bp_a_r_key | u | UNIQUE (a, r WITHOUT OVERLAPS) | f | t | 0 | t
+-- SELECT 4
+
+> select attname, attnotnull from pg_attribute where attrelid = 'b1'::regclass and attnum > 0
+attname:name | attnotnull:bool
+a | t
+r | t
+-- SELECT 2
+
+> alter table b1 drop constraint b1_pkey
+ERROR 42P16: cannot drop inherited constraint "b1_pkey" of relation "b1"
+
+> create table c (a int, r int4range) partition by list (a)
+-- CREATE TABLE
+
+> create table c1 partition of c for values in (1)
+-- CREATE TABLE
+
+> alter table only c add constraint c_u unique (a, r without overlaps)
+-- ALTER TABLE
+
+> alter table c1 add constraint c1_u unique (a, r without overlaps)
+-- ALTER TABLE
+
+> select * from cons where t ~ '^c'
+t:text | conname:name | contype:char | d:text | p:bool | l:bool | i:int2 | v:bool
+c | c_u | u | UNIQUE (a, r WITHOUT OVERLAPS) | f | t | 0 | f
+c1 | c1_u | u | UNIQUE (a, r WITHOUT OVERLAPS) | f | t | 0 | t
+-- SELECT 2
+
+> alter index c_u attach partition c1_u
+-- ALTER INDEX
+
+> select * from cons where t ~ '^c'
+t:text | conname:name | contype:char | d:text | p:bool | l:bool | i:int2 | v:bool
+c | c_u | u | UNIQUE (a, r WITHOUT OVERLAPS) | f | t | 0 | t
+c1 | c1_u | u | UNIQUE (a, r WITHOUT OVERLAPS) | t | f | 1 | t
+-- SELECT 2
+
+> create table d (a int, k int, r int4range, x text) partition by list (k)
+-- CREATE TABLE
+
+> alter table d add unique (a, r without overlaps)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: UNIQUE constraint on table "d" lacks column "k" which is part of the partition key.
+
+> alter table d add unique (a, k, r without overlaps)
+-- ALTER TABLE
+
+> alter table d add primary key (a, r without overlaps)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: PRIMARY KEY constraint on table "d" lacks column "k" which is part of the partition key.
+
+> alter table d add exclude using gist (a with =, k with <>)
+ERROR 0A000: cannot match partition key to index on column "k" using non-equal operator "<>"
+
+> alter table d add exclude using gist (a with =, r with &&)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: EXCLUDE constraint on table "d" lacks column "k" which is part of the partition key.
+
+> alter table d add exclude using gist (a with =, k with operator(pg_catalog.=))
+-- ALTER TABLE
+
+> create table e (a int, r int4range) partition by range (r)
+-- CREATE TABLE
+
+> alter table e add unique (a, r without overlaps)
+ERROR 0A000: cannot match partition key to index on column "r" using non-equal operator "&&"
+
+> alter table e add exclude using gist (a with =, r with &&)
+ERROR 0A000: cannot match partition key to index on column "r" using non-equal operator "&&"
+
+> alter table e add exclude using gist (r with =)
+-- ALTER TABLE
+
+> create table f (a int, x text) partition by list (x)
+-- CREATE TABLE
+
+> alter table f add exclude using gist (a with =, x with =)
+-- ALTER TABLE
+
+> alter table f add exclude using gist (a with =, x collate ci with =)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: EXCLUDE constraint on table "f" lacks column "x" which is part of the partition key.
+
+> alter table f add exclude using gist (a with =, x collate de with =)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: EXCLUDE constraint on table "f" lacks column "x" which is part of the partition key.
+
+> alter table f add exclude using btree (x collate de with =, x with =)
+-- ALTER TABLE
+
+> create table g (a int, x text collate ci) partition by list (x collate "C")
+-- CREATE TABLE
+
+> alter table g add exclude using gist (x with =)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: EXCLUDE constraint on table "g" lacks column "x" which is part of the partition key.
+
+> alter table g add exclude using gist (x collate "C" with =)
+-- ALTER TABLE
+
+> create table h (a int) partition by list ((a + 1))
+-- CREATE TABLE
+
+> alter table h add exclude using gist (a with =)
+ERROR 0A000: unsupported EXCLUDE constraint with partition key definition
+DETAIL: EXCLUDE constraints cannot be used when partition keys include expressions.
+
+> create table i (a int, k int, r int4range, unique (a, r without overlaps), exclude using gist (a with =, k with =))
+-- CREATE TABLE
+
+> create table il (like i including all) partition by list (k)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: UNIQUE constraint on table "il" lacks column "k" which is part of the partition key.
+
+> create table ip (a int, k int, r int4range, unique (a, r without overlaps)) partition by list (a)
+-- CREATE TABLE
+
+> create table ip1 partition of ip for values in (1) partition by list (k)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: UNIQUE constraint on table "ip1" lacks column "k" which is part of the partition key.
+
+> create table ip2 (a int, k int, r int4range) partition by hash (k)
+-- CREATE TABLE
+
+> alter table ip attach partition ip2 for values in (2)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: UNIQUE constraint on table "ip2" lacks column "k" which is part of the partition key.
+
+> create table j (a int, x text collate ci, exclude using gist (a with =, x with =))
+-- CREATE TABLE
+
+> insert into j values (1, 'a')
+-- INSERT 0 1
+
+> insert into j values (1, 'A')
+ERROR 23P01: conflicting key value violates exclusion constraint "j_a_x_excl"
+DETAIL: Key (a, x)=(1, A) conflicts with existing key (a, x)=(1, a).
+OBJECTS: schema=public table=j constraint=j_a_x_excl
+
+> insert into j values (1, 'b'), (2, 'A')
+-- INSERT 0 2
+
+> update j set x = 'B' where x = 'a'
+ERROR 23P01: conflicting key value violates exclusion constraint "j_a_x_excl"
+DETAIL: Key (a, x)=(1, B) conflicts with existing key (a, x)=(1, b).
+OBJECTS: schema=public table=j constraint=j_a_x_excl
+
+> create table k (x text collate ci, r int4range, unique (x, r without overlaps))
+-- CREATE TABLE
+
+> insert into k values ('a', '[1,5)')
+-- INSERT 0 1
+
+> insert into k values ('A', '[2,6)')
+ERROR 23P01: conflicting key value violates exclusion constraint "k_x_r_key"
+DETAIL: Key (x, r)=(A, [2,6)) conflicts with existing key (x, r)=(a, [1,5)).
+OBJECTS: schema=public table=k constraint=k_x_r_key
+
+> insert into k values ('A', '[5,6)')
+-- INSERT 0 1
+
+> create table l (x text, exclude using btree (x collate ci with =))
+-- CREATE TABLE
+
+> insert into l values ('a')
+-- INSERT 0 1
+
+> insert into l values ('A')
+ERROR 23P01: conflicting key value violates exclusion constraint "l_x_excl"
+DETAIL: Key (x)=(A) conflicts with existing key (x)=(a).
+OBJECTS: schema=public table=l constraint=l_x_excl
+
+> create table m (x text collate ci, exclude using gist (x collate "C" with =))
+-- CREATE TABLE
+
+> insert into m values ('a'), ('A')
+-- INSERT 0 2
+
+> insert into m values ('a')
+ERROR 23P01: conflicting key value violates exclusion constraint "m_x_excl"
+DETAIL: Key (x)=(a) conflicts with existing key (x)=(a).
+OBJECTS: schema=public table=m constraint=m_x_excl
+
+> create table n (x text collate ci, exclude using hash (x with =))
+-- CREATE TABLE
+
+> insert into n values ('a')
+-- INSERT 0 1
+
+> insert into n values ('A') on conflict do nothing
+-- INSERT 0 0
+
+> insert into n values ('Á')
+-- INSERT 0 1
+
+> create table o (x text, exclude using gist ((x || 'z') with =))
+-- CREATE TABLE
+
+> insert into o values ('a'), ('A')
+-- INSERT 0 2
+
+> create table o2 (x text, exclude using gist ((lower(x) collate ci) with =))
+-- CREATE TABLE
+
+> insert into o2 values ('á')
+-- INSERT 0 1
+
+> insert into o2 values ('Á')
+ERROR 23P01: conflicting key value violates exclusion constraint "o2_lower_excl"
+DETAIL: Key (lower(x))=(á) conflicts with existing key (lower(x))=(á).
+OBJECTS: schema=public table=o2 constraint=o2_lower_excl
+
+> create table o3 (x text collate ci, y text, exclude using gist ((x || 'z') with =), exclude using btree ((y || x) with =, (y || (x collate "C")) with =))
+-- CREATE TABLE
+
+> insert into o3 values ('a', 'a')
+-- INSERT 0 1
+
+> insert into o3 values ('A', 'b')
+ERROR 23P01: conflicting key value violates exclusion constraint "o3_expr_excl"
+DETAIL: Key ((x || 'z'::text))=(Az) conflicts with existing key ((x || 'z'::text))=(az).
+OBJECTS: schema=public table=o3 constraint=o3_expr_excl
+
+> insert into o3 values ('ab', ''), ('b', 'A')
+-- INSERT 0 2
+
+> insert into o3 values ('b', 'a')
+ERROR 23P01: conflicting key value violates exclusion constraint "o3_expr_excl"
+DETAIL: Key ((x || 'z'::text))=(bz) conflicts with existing key ((x || 'z'::text))=(bz).
+OBJECTS: schema=public table=o3 constraint=o3_expr_excl
+
+> insert into o3 values ('', 'ab')
+ERROR 23P01: conflicting key value violates exclusion constraint "o3_expr_expr1_excl"
+DETAIL: Key ((y || x), (y || (x COLLATE "C")))=(ab, ab) conflicts with existing key ((y || x), (y || (x COLLATE "C")))=(ab, ab).
+OBJECTS: schema=public table=o3 constraint=o3_expr_expr1_excl
+
+> create table p (x text collate ci, y int)
+-- CREATE TABLE
+
+> insert into p values ('a', 1), ('A', 2)
+-- INSERT 0 2
+
+> alter table p add exclude using gist (x with =)
+ERROR 23P01: could not create exclusion constraint "p_x_excl"
+DETAIL: Key (x)=(a) conflicts with key (x)=(A).
+OBJECTS: schema=public table=p constraint=p_x_excl
+
+> alter table p add exclude using gist (x with =, y with =)
+-- ALTER TABLE
+
+> create table q (x bpchar, exclude using gist (x with =))
+-- CREATE TABLE
+
+> insert into q values ('a')
+-- INSERT 0 1
+
+> insert into q values ('a  ')
+ERROR 23P01: conflicting key value violates exclusion constraint "q_x_excl"
+DETAIL: Key (x)=(a  ) conflicts with existing key (x)=(a).
+OBJECTS: schema=public table=q constraint=q_x_excl
+
+> create table s (x text collate ci, y int, exclude using gist (x with <>, y with =))
+-- CREATE TABLE
+
+> insert into s values ('a', 1), ('A', 1)
+-- INSERT 0 2
+
+> insert into s values ('b', 1)
+ERROR 23P01: conflicting key value violates exclusion constraint "s_x_y_excl"
+DETAIL: Key (x, y)=(b, 1) conflicts with existing key (x, y)=(a, 1).
+OBJECTS: schema=public table=s constraint=s_x_y_excl
+
+> create table t (x text collate ci, exclude using gist (x with =) deferrable initially deferred)
+-- CREATE TABLE
+
+> begin
+-- BEGIN
+
+> insert into t values ('a'), ('A')
+-- INSERT 0 2
+
+> commit
+ERROR 23P01: conflicting key value violates exclusion constraint "t_x_excl"
+DETAIL: Key (x)=(A) conflicts with existing key (x)=(a).
+OBJECTS: schema=public table=t constraint=t_x_excl
+
+> begin
+-- BEGIN
+
+> insert into t values ('a'), ('A')
+-- INSERT 0 2
+
+> delete from t where x = 'a'
+-- DELETE 2
+
+> insert into t values ('A')
+-- INSERT 0 1
+
+> commit
+-- COMMIT
+
+> table t
+x:text
+A
+-- SELECT 1
+
+> create table u (a int, k int, r int4range, unique (a, r without overlaps)) partition by list (a)
+-- CREATE TABLE
+
+> create table u1 partition of u for values in (1)
+-- CREATE TABLE
+
+> create table u2 partition of u for values in (2) partition by range (k, a)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: UNIQUE constraint on table "u2" lacks column "k" which is part of the partition key.
+
+> create table v (a int, k int, x text) partition by range (a, k)
+-- CREATE TABLE
+
+> alter table v add exclude using gist (a with =, x with =)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: EXCLUDE constraint on table "v" lacks column "k" which is part of the partition key.
+
+> alter table v add exclude using gist (x with =, k with =)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: EXCLUDE constraint on table "v" lacks column "a" which is part of the partition key.
+
+> select conname from cons where t ~ '^u'
+conname:name
+u1_a_r_excl
+u_a_r_key
+-- SELECT 2
+
+> create table w (like k including all)
+-- CREATE TABLE
+
+> select conname from cons where t = 'w'
+conname:name
+w_x_r_excl
+-- SELECT 1
+

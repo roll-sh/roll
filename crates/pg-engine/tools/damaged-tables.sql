@@ -34,6 +34,11 @@
 --              dump and restore the table, or TRUNCATE and fill it: a new one refuses them.
 --              Or the index is by a btree operator class of yours, whose function builds before cand/a370-15
 --              didn't ask what a duplicate is: they took 5 beside -5 where it compares absolute values.
+--   conflict   rows that an exclusion constraint or a key WITHOUT OVERLAPS doesn't let stand beside each other. Builds
+--              before cand/a370-29 compared the texts of its columns without their collations ('a' beside 'A'), took it on a
+--              partitioned table without the partition key, and gave one added to a table that had partitions to none of
+--              them (`partition` lists those, and new rows go on conflicting). Change or remove rows until none is listed,
+--              then ALTER TABLE .. DROP CONSTRAINT and ADD it: one without the partition key is refused, as in PostgreSQL.
 --   missing    an index without some of the table's rows, for the same reason (REINDEX puts them in).
 --   stale      an index with entries of rows the table doesn't have, or with other values than the rows have.
 --              Before cand/a364-68 a foreign key's action (ON DELETE SET NULL, SET DEFAULT or CASCADE, ON UPDATE)
@@ -282,6 +287,36 @@ BEGIN
       -- (A function in it calls another without its schema: once more with the caller's search_path.)
       CONTINUE way WHEN pass = 1 AND SQLSTATE IN ('42883', '42P01', '42704', '42703');
       RAISE NOTICE 'not looked at: % of %: %', i.ix, i.t, SQLERRM;
+      EXIT way;
+    END; END LOOP;
+  END LOOP;
+END $$;
+
+DO $$
+DECLARE i record; keys text; same text; n bigint;
+BEGIN
+  FOR i IN SELECT k.conname, k.conrelid::regclass AS t, k.conexclop, x.indexrelid AS oid, x.indnkeyatts AS n, coalesce(pg_get_expr(indpred, indrelid), 'true') AS pred
+           FROM pg_constraint k JOIN pg_index x ON x.indexrelid = k.conindid JOIN pg_class c ON c.oid = k.conrelid
+           WHERE conexclop IS NOT NULL AND conparentid = 0 AND conrelid >= 16384 AND c.relpersistence <> 't'
+             -- (No other compares what has other bytes as equal, or has rows in several tables.)
+             AND (c.relkind = 'p' OR EXISTS (SELECT FROM pg_attribute WHERE attrelid = x.indexrelid AND atttypid = 'bpchar'::regtype AND atttypmod = -1)
+                  OR EXISTS (SELECT FROM pg_collation l WHERE l.oid = ANY(x.indcollation::oid[]) AND NOT collisdeterministic))
+           ORDER BY k.conrelid::regclass::text, conname LOOP
+    <<way>> FOR pass IN 1..2 LOOP BEGIN
+      PERFORM set_config('search_path', CASE pass WHEN 1 THEN 'pg_catalog, pg_temp' ELSE current_setting('damaged.path') END, true);
+      SELECT string_agg(format('(%s)%s AS c%s', pg_get_indexdef(i.oid, k, false), CASE WHEN l.oid IS NULL OR l.collname = 'default' THEN '' ELSE format(' COLLATE %I.%I', m.nspname, l.collname) END, k), ', '),
+             string_agg(format('a.c%s OPERATOR(%I.%s) b.c%1$s', k, n.nspname, p.oprname), ' AND ')
+        INTO keys, same
+        FROM generate_series(1, i.n) k JOIN pg_index x ON x.indexrelid = i.oid JOIN pg_operator p ON p.oid = i.conexclop[k] JOIN pg_namespace n ON n.oid = p.oprnamespace
+          LEFT JOIN pg_collation l ON l.oid = x.indcollation[k - 1] LEFT JOIN pg_namespace m ON m.oid = l.collnamespace;
+      EXECUTE format('WITH k AS MATERIALIZED (SELECT tableoid AS o, ctid AS r, %s FROM %s WHERE (%s)) SELECT count(*) FROM k a WHERE EXISTS (SELECT FROM k b WHERE (a.o, a.r) <> (b.o, b.r) AND %s)', keys, i.t, i.pred, same) INTO n;
+      IF n > 0 THEN
+        RAISE WARNING 'conflict: % of %: % rows', quote_ident(i.conname), i.t, n;
+      END IF;
+      EXIT way;
+    EXCEPTION WHEN OTHERS THEN
+      CONTINUE way WHEN pass = 1 AND SQLSTATE IN ('42883', '42P01', '42704', '42703');
+      RAISE NOTICE 'not looked at: % of %: %', quote_ident(i.conname), i.t, SQLERRM;
       EXIT way;
     END; END LOOP;
   END LOOP;

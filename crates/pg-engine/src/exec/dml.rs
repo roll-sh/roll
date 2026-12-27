@@ -1642,7 +1642,7 @@ pub fn exclusion_conflict(
     let by_value = bix.index.id != 0
         && match by_class {
             Some(by) => by.first().is_some_and(Option::is_none),
-            None => bix.constraint.as_ref().is_some_and(|c| c.leading_eq),
+            None => bix.constraint.as_ref().is_some_and(|c| c.leading_eq && (c.exact.first() != Some(&false) || matches!(bix.colls.first(), Some(Some(_))))),
         };
     'retry: loop {
         ctx.check()?;
@@ -1681,6 +1681,7 @@ pub fn exclusion_conflict(
             let conds: Vec<(usize, &str, Value)> = ops
                 .iter()
                 .enumerate()
+                .filter(|(i, _)| bix.constraint.as_ref().is_none_or(|c| c.exact.get(*i) != Some(&false)))
                 .filter_map(|(i, op)| match op {
                     crate::sql::expr::Expr::Call(def, args, _) if args.len() == 2 => Some((i, def.name, vals[i].clone())),
                     _ => None,
