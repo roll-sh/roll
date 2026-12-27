@@ -2694,7 +2694,11 @@ impl Binder<'_, '_> {
             secure.extend(above);
         }
         let mut recheck = Asked { secure: secure.clone(), quals: plain.clone().into_iter().collect() };
-        plan = super::optimize::add_view_security(&self.cat, plan, secure);
+        plan = match &view {
+            // (A view with INSTEAD OF triggers under a security barrier one.)
+            Some(_) => super::optimize::add_view_barriers(&self.cat, plan, secure),
+            None => super::optimize::add_view_security(&self.cat, plan, secure),
+        };
         if let Some(f) = plain {
             plan = self.dml_where(plan, f);
         }
@@ -3051,7 +3055,10 @@ impl Binder<'_, '_> {
         let mut visible = view.and_then(|v| v.filter());
         if let Some(v) = view {
             let (secure, plain) = v.filters_by_security();
-            tp = super::optimize::add_view_security(&self.cat, tp, secure);
+            tp = match &tview {
+                Some(_) => super::optimize::add_view_barriers(&self.cat, tp, secure),
+                None => super::optimize::add_view_security(&self.cat, tp, secure),
+            };
             if let Some(f) = plain {
                 tp = super::optimize::add_filter(&self.cat, tp, f);
             }

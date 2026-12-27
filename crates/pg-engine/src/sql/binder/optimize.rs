@@ -301,12 +301,75 @@ fn add_at_target(cat: &Catalog, plan: Plan, pred: Expr) -> Plan {
 
 /// The conditions of the security barrier views a statement writes through (innermost view
 /// first) over their relation's scan: security quals, a level a view, under the statement's own.
+/// (A scan orders its quals by their levels. Over anything else they'd be a filter like another,
+/// the statement's own free to go below it: a barrier each there, whoever asks.)
 pub fn add_view_security(cat: &Catalog, plan: Plan, secure: Vec<Expr>) -> Plan {
     if secure.is_empty() {
         return plan;
     }
+    fn scans(p: &Plan) -> bool {
+        match p {
+            Plan::Scan(_) => true,
+            Plan::Append { inputs, inh: Some(_), .. } => inputs.iter().all(|i| scans(i)),
+            Plan::Project { input, exprs } => scans(input) && !exprs.iter().any(Expr::is_volatile),
+            _ => false,
+        }
+    }
+    if !scans(&plan) {
+        return add_view_barriers(cat, plan, secure);
+    }
     mark_statement_rls();
     add_rls_filter(cat, plan, secure)
+}
+
+/// `add_view_security` where the relation written is itself a view, its rows made by its query. Each level
+/// is a barrier of its own (`Barrier` without a name, `view_levels`) above its conditions, those that read
+/// nothing of a row too: what comes after can't go below them, nor be asked before them, whatever stands
+/// below. Only a level whose conditions all went below a security barrier (leakproof ones) needs none.
+pub fn add_view_barriers(cat: &Catalog, mut plan: Plan, secure: Vec<Expr>) -> Plan {
+    if !secure.is_empty() {
+        mark_statement_rls();
+    }
+    for cond in secure {
+        plan = add_filter(cat, plan, cond);
+        if !matches!(plan, Plan::Barrier { secure: true, .. }) {
+            plan = Plan::Barrier {
+                input: Arc::new(plan),
+                alias: String::new(),
+                cols: Vec::new(),
+                secure: true,
+                path: None,
+                sorted: None,
+                rti: Default::default(),
+                copies: Vec::new(),
+            };
+        }
+    }
+    plan
+}
+
+/// Whether `p` is a level of `add_view_barriers`, no subquery of its own (EXPLAIN shows none).
+pub fn view_level(p: &Plan) -> bool {
+    matches!(p, Plan::Barrier { alias, secure: true, .. } if alias.is_empty())
+}
+
+/// The filter `pred` over `input`, the levels of `add_view_barriers` below it with it: PostgreSQL's one
+/// Subquery Scan, whose quals are in the order of their levels. None: no such level.
+pub fn view_levels(input: &Arc<Plan>, pred: &Expr) -> Option<(Arc<Plan>, Expr)> {
+    let (mut at, mut levels) = (input, vec![pred]);
+    while let Plan::Barrier { input: i, alias, secure: true, .. } = &**at
+        && alias.is_empty()
+        && let Plan::Filter { input: i, pred } = &**i
+    {
+        levels.push(pred);
+        at = i;
+    }
+    if levels.len() == 1 {
+        return None;
+    }
+    let mut parts = Vec::new();
+    levels.into_iter().rev().for_each(|l| conjuncts(l.clone(), &mut parts));
+    Some((at.clone(), Expr::And(parts)))
 }
 
 /// Add a relation's row-level security quals over its scan (security level 0), where they

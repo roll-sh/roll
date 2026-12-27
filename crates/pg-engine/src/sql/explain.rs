@@ -1437,6 +1437,8 @@ fn level_marks<'p>(p: &'p Plan, inner: bool, copy_inner: bool, semi: &mut Vec<us
                 semi.push(addr(p));
             }
         }
+        // (A level of the views a statement is written through: the view's rows below it.)
+        Plan::Barrier { input, .. } if super::binder::optimize::view_level(p) => level_marks(input, inner, copy_inner, semi, copies),
         Plan::FunctionScan { .. } | Plan::Values { .. } | Plan::CteScan { .. } | Plan::Barrier { .. } => {
             if !inner || copy_inner {
                 copies.push((addr(p), p));
@@ -4038,7 +4040,7 @@ fn assign_refnames_skip(
             // name of this level, its own relations named after this level's.)
             // (So does any FROM subquery whose Subquery Scan shows.)
             let sub_shown: Option<&Plan> = match p {
-                Plan::Filter { input, .. } if matches!(&**input, Plan::Barrier { secure: true, .. }) => Some(&**input),
+                Plan::Filter { input, .. } if matches!(&**input, Plan::Barrier { secure: true, alias, .. } if !alias.is_empty()) => Some(&**input),
                 Plan::Filter { input, .. } | Plan::Project { input, .. } if shown.contains_key(&addr(input)) => {
                     Some(&**input)
                 }
@@ -4073,6 +4075,7 @@ fn assign_refnames_skip(
             } else if sub_shown.is_none()
                 && let Plan::Barrier { input: bi, .. } = p
                 && !inline_barriers.contains(&addr(p))
+                && !super::binder::optimize::view_level(p)
             {
                 // (A subquery setrefs removes as trivial: its relations are named when
                 // setrefs reaches it, after the level's own, in plan order.)
@@ -6248,6 +6251,12 @@ impl Builder<'_, '_> {
         if let Plan::Context { input, .. } = &**p {
             return self.node(input);
         }
+        // (A level of the views a statement is written through: no subquery.)
+        if let Plan::Barrier { input, .. } = &**p
+            && super::binder::optimize::view_level(p)
+        {
+            return self.node(input);
+        }
         // (Calls of built-ins the engine runs as giving one row but pg_proc has returning
         // no set (json_populate_record, pg_stat_get_replication_slot): expressions of the
         // target list, no ProjectSet; a projection over them composed with them.)
@@ -7182,6 +7191,8 @@ impl Builder<'_, '_> {
                 Built::passthrough(n, names)
             }
             Plan::Filter { input, pred } => {
+                let levels = super::binder::optimize::view_levels(input, pred);
+                let (input, pred) = levels.as_ref().map_or((input, pred), |(i, p)| (i, p));
                 // (A HAVING: a partitionwise aggregation checks it in each partition.)
                 let saved = self.having.take();
                 if matches!(&**input, Plan::Agg { .. }) {

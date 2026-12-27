@@ -42302,6 +42302,15 @@ A list of conditions on a row ends at the first that isn't true, a NULL as well 
 conditions itself (`session/cursor.rs` `step_qual`) stops there too now, and so do policies' and view's checks of a written row, MERGE's, a partial index's predicate as it is built, and a foreign table's local conditions. **Whatever
 decides on a row asks `eval_bool`.** One expression to PostgreSQL, so `eval`: a CHECK constraint, an aggregate's FILTER, a publication's row filter, PL/pgSQL's conditions. Test: object_rights `a_policy_that_is_null_hides_its_row_from_a_cursor`.
 
+## Rules: the levels of the views above, and whose rights a condition reads with (agent 365, cand/a365-48, 2026-12-27)
+
+- **Through security barrier views to a view with rules, or with INSTEAD OF triggers**: the rows the rules' actions read (`modified_rows`) and the target's own (`bind_target`, MERGE's) come from that view's query, not a scan, and only a
+  scan orders its quals by security level. Each barrier's condition is below a barrier of its own over them now (`optimize::add_view_barriers`), around the target alone where the statement has FROM / USING items (`at_first`, over a table too); **one that
+  reads no column as well: safety never depends on what stands below**. Only a leakproof condition that went below a security barrier has none, and a scan orders its quals by level (`add_view_security`, which puts barriers over anything else). EXPLAIN shows the levels as 18.6's one Subquery Scan, its quals in their order (`view_levels`).
+- **A rule's condition reads with the rights of the rule's owner** (setRuleCheckAsUser), as its actions did: `bind_over_rels` takes the owner, for the rows an action reads and for the statement beside a conditional INSTEAD rule. Its
+  functions are called by whoever runs the statement. Making a rule only looks at the condition, as before.
+Golden a365_rule_levels; object_rights `a_barrier_over_any_view_with_rules_hides_its_rows`, `a_barrier_condition_without_columns_hides_every_row`, each with a control: the same writes must fail where the row is shown.
+
 ## Each call of a SQL function is a run of its own (agent 365, cand/a365-45, 2026-12-27)
 
 **The same number given out again, an account taken below zero.** The statement of a SQL function that isn't inlined (`Plan::Context`) runs in the context of the statement that calls it, and that keeps things by what the
