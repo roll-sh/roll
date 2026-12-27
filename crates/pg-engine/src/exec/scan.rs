@@ -1966,25 +1966,19 @@ pub fn column_end(t: &Table, col: usize, min: bool, count: bool, ctx: &ExecCtx) 
         return Ok(r);
     }
     ENDS_BY_ROWS.with(|n| n.set(n.get() + 1));
-    let start = index_prefix(t.oid, 0);
-    let end = prefix_end(&start);
-    let rows: Vec<(Vec<u8>, bytes::Bytes)> = {
-        let txn = ctx.txn.borrow();
-        let it = match ctx.snapshot().as_deref() {
-            Some(s) => txn.scan_snap(&start, &end, s),
-            None => txn.scan(&start, &end),
-        };
-        it.collect::<Result<_>>()?
-    };
+    let mut rows = Batches::table(t);
     let mut out: Option<Value> = None;
-    for (_, v) in rows {
-        let row = decode_table_row(t, &v)?;
-        let Some(x) = row.get(col).filter(|x| !x.is_null()) else {
-            continue;
-        };
-        let o = crate::exec::agg::cmp_rows(std::slice::from_ref(x), std::slice::from_ref(out.as_ref().unwrap_or(x)));
-        if out.is_none() || (if min { o.is_lt() } else { o.is_gt() }) {
-            out = Some(x.clone());
+    while let Some(batch) = rows.read(ctx)? {
+        for (_, v) in batch {
+            ctx.check()?;
+            let row = decode_table_row(t, &v)?;
+            let Some(x) = row.get(col).filter(|x| !x.is_null()) else {
+                continue;
+            };
+            let o = crate::exec::agg::cmp_rows(std::slice::from_ref(x), std::slice::from_ref(out.as_ref().unwrap_or(x)));
+            if out.is_none() || (if min { o.is_lt() } else { o.is_gt() }) {
+                out = Some(x.clone());
+            }
         }
     }
     Ok(out)
@@ -2484,33 +2478,26 @@ fn bitmap_keys(t: &Arc<Table>, q: &BitmapQual, cols: Option<&[bool]>, kept: &mut
                 }
                 _ => None,
             };
-            for (start, end) in ranges.iter().filter(|_| !exact) {
-                let entries: Vec<(Vec<u8>, bytes::Bytes)> = match &searched {
-                    Some(super::search::Found::Keys(keys) | super::search::Found::Exact(keys)) => {
-                        let rows = fetch_rows(keys, ctx)?;
-                        keys.iter().zip(rows).filter_map(|(k, r)| Some((k.clone(), r?))).collect()
-                    }
-                    // (BRIN: the rows of the key ranges its zones may hold in, and the
-                    // transaction's own writes.)
-                    Some(super::search::Found::Ranges(rs, own)) => {
-                        let mut out: Vec<(Vec<u8>, bytes::Bytes)> = Vec::new();
-                        let txn = ctx.txn.borrow();
-                        for (a, b) in rs {
-                            let it = match ctx.snapshot().as_deref() {
-                                Some(sn) => txn.scan_snap(a, b, sn),
-                                None => txn.scan(a, b),
-                            };
-                            for r in it {
-                                out.push(r?);
-                            }
-                        }
-                        drop(txn);
-                        let rows = fetch_rows(own, ctx)?;
-                        out.extend(own.iter().zip(rows).filter_map(|(k, r)| Some((k.clone(), r?))));
-                        out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                        out.dedup_by(|a, b| a.0 == b.0);
-                        out
-                    }
+            // (An index not read by its entries: the rows themselves, a batch at a time, as most of them may not be wanted; a
+            // turn of the loop for each batch. An index's entries: a turn for each range.)
+            let mut batches = (!secondary).then(|| match &searched {
+                Some(super::search::Found::Keys(keys) | super::search::Found::Exact(keys)) => Batches::keys(keys),
+                // (BRIN: the rows of the key ranges its zones may hold in, and the
+                // transaction's own writes.)
+                Some(super::search::Found::Ranges(rs, own)) => Batches::ranges(rs.clone(), own),
+                None => Batches::ranges(ranges.clone(), &[]),
+            });
+            let turns = match (exact, secondary) {
+                (true, _) => 0,
+                (_, true) => ranges.len(),
+                (_, false) => usize::MAX,
+            };
+            for (start, end) in ranges.iter().cycle().take(turns) {
+                let entries: Vec<(Vec<u8>, bytes::Bytes)> = match &mut batches {
+                    Some(b) => match b.read(ctx)? {
+                        Some(rows) => rows,
+                        None => break,
+                    },
                     None if bounds.skip.is_some() && index.method == "btree" => {
                         skip_entries(index, bounds.skip.as_deref().expect("a skip scan"), start, end, ctx)?
                     }
@@ -4155,6 +4142,83 @@ pub(super) fn fetch_rows(keys: &[Vec<u8>], ctx: &ExecCtx) -> Result<Vec<Option<b
     }
 }
 
+/// Rows of a table read a batch at a time, so that no more than one batch is held of those that aren't wanted.
+struct Batches<'a> {
+    /// Ranges of data keys not read yet, the next one last.
+    ranges: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Data keys not read yet, and how many of them to read next: fewer where the rows are big.
+    keys: &'a [Vec<u8>],
+    next: usize,
+}
+
+/// A batch's rows at most, and the bytes it ends at.
+const BATCH_ROWS: usize = 1024;
+const BATCH_BYTES: usize = 4 << 20;
+
+impl<'a> Batches<'a> {
+    fn ranges(mut ranges: Vec<(Vec<u8>, Vec<u8>)>, keys: &'a [Vec<u8>]) -> Batches<'a> {
+        ranges.reverse();
+        Batches { ranges, keys, next: 64 }
+    }
+
+    /// Every row of `t`.
+    fn table(t: &Table) -> Batches<'a> {
+        let start = index_prefix(t.oid, 0);
+        let end = prefix_end(&start);
+        Batches::ranges(vec![(start, end)], &[])
+    }
+
+    fn keys(keys: &'a [Vec<u8>]) -> Batches<'a> {
+        Batches::ranges(Vec::new(), keys)
+    }
+
+    /// The next rows (None: all are read), as the statement's snapshot sees them.
+    fn read(&mut self, ctx: &ExecCtx) -> Result<Option<Vec<(Vec<u8>, bytes::Bytes)>>> {
+        while let Some((from, end)) = self.ranges.last_mut() {
+            let (mut out, mut bytes) = (Vec::new(), 0);
+            let txn = ctx.txn.borrow();
+            let mut it = match ctx.snapshot().as_deref() {
+                Some(sn) => txn.scan_snap(from, end, sn),
+                None => txn.scan(from, end),
+            };
+            let more = loop {
+                if out.len() == BATCH_ROWS || bytes > BATCH_BYTES {
+                    break true;
+                }
+                let Some(r) = it.next() else { break false };
+                let r: (Vec<u8>, bytes::Bytes) = r?;
+                bytes += r.0.len() + r.1.len();
+                out.push(r);
+            };
+            drop(it);
+            drop(txn);
+            match out.last() {
+                // (On from just past the last key read.)
+                Some((last, _)) if more => {
+                    *from = last.clone();
+                    from.push(0);
+                }
+                _ => drop(self.ranges.pop()),
+            }
+            if !out.is_empty() {
+                return Ok(Some(out));
+            }
+        }
+        if self.keys.is_empty() {
+            return Ok(None);
+        }
+        let (part, rest) = self.keys.split_at(self.next.min(self.keys.len()));
+        self.keys = rest;
+        let out: Vec<_> = part.iter().cloned().zip(fetch_rows(part, ctx)?).filter_map(|(k, r)| Some((k, r?))).collect();
+        match out.iter().map(|r| r.1.len()).sum::<usize>() {
+            n if n > BATCH_BYTES => self.next = (self.next / 2).max(8),
+            n if n < BATCH_BYTES / 4 => self.next = (self.next * 2).min(BATCH_ROWS),
+            _ => {}
+        }
+        Ok(Some(out))
+    }
+}
+
 /// `fetch_rows` for a reader of the columns `cols` marks alone: rows of column blocks (storage
 /// format 5) are made of those, the others NULL (`Txn::get_sorted_snap_cols`).
 fn fetch_rows_cols(keys: &[Vec<u8>], cols: &[bool], ctx: &ExecCtx) -> Result<Vec<Option<bytes::Bytes>>> {
@@ -4608,9 +4672,12 @@ impl ScanNode {
             None => None,
         };
         let rows = match found {
-            Some(super::search::Found::Keys(keys) | super::search::Found::Exact(keys)) => rows_checked(&s.table, keys, quals, ctx)?,
+            Some(super::search::Found::Keys(keys) | super::search::Found::Exact(keys)) => rows_checked(Batches::keys(&keys), &s.table, quals, ctx)?,
             // (Its structure changed since it opened: no longer the snapshot's.)
-            _ => every_row_checked(&s.table, quals, ctx)?,
+            _ => {
+                SEARCHED_EVERY_ROW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                rows_checked(Batches::table(&s.table), &s.table, quals, ctx)?
+            }
         };
         if super::pgstat::scan_counts(ctx) {
             super::pgstat::count_index_scan(ctx, ix.oid);
@@ -11001,67 +11068,10 @@ fn search_conds(quals: &[crate::sql::plan::IndexQual], ctx: &ExecCtx) -> Option<
 
 /// The rows at `keys` (a search's) that `quals` hold for, in heap order (`heap_order`; in
 /// key order where the heap isn't modelled, as a sequential scan reads it).
-fn rows_checked(
-    t: &Arc<Table>,
-    keys: Vec<Vec<u8>>,
-    quals: &[crate::sql::plan::IndexQual],
-    ctx: &ExecCtx,
-) -> Result<Vec<(Vec<u8>, bytes::Bytes)>> {
-    let rows = fetch_rows(&keys, ctx)?;
+fn rows_checked(mut rows: Batches, t: &Arc<Table>, quals: &[crate::sql::plan::IndexQual], ctx: &ExecCtx) -> Result<Vec<(Vec<u8>, bytes::Bytes)>> {
     let need = super::need::of(quals.iter().map(|q| &q.orig));
     let mut out = Vec::new();
-    for (k, r) in keys.into_iter().zip(rows) {
-        let Some(bytes) = r else { continue };
-        let row = match &need {
-            Some(n) => decode_table_row_need(t, &bytes, n)?,
-            None => decode_table_row(t, &bytes)?,
-        };
-        let mut ok = true;
-        for q in quals {
-            if !eval_bool(&q.orig, &row, ctx)? {
-                ok = false;
-                break;
-            }
-        }
-        if ok {
-            out.push((k, bytes));
-        }
-    }
-    // (None: the heap isn't modelled, the rows stay in key order, which is the heap's then.)
-    let _ = heap_order(t, &mut out, false, ctx);
-    Ok(out)
-}
-
-/// Scans that read through a search structure as they began (`ScanNode::run_searched`), for tests.
-pub static SEARCHED_SCANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Searched scans that read every row as they began (`every_row_checked`), for tests.
-pub static SEARCHED_EVERY_ROW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Every row of `t` that `quals` hold for, in heap order: a searched scan's rows where its
-/// structure changed between its open and its first read (`ScanNode::run_searched`). Read a
-/// batch at a time, each checked as it comes: only the rows kept are held.
-fn every_row_checked(t: &Arc<Table>, quals: &[crate::sql::plan::IndexQual], ctx: &ExecCtx) -> Result<Vec<(Vec<u8>, bytes::Bytes)>> {
-    const BATCH: usize = 1024;
-    SEARCHED_EVERY_ROW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut from = index_prefix(t.oid, 0);
-    let end = prefix_end(&from);
-    let need = super::need::of(quals.iter().map(|q| &q.orig));
-    let mut out = Vec::new();
-    loop {
-        let batch: Vec<(Vec<u8>, bytes::Bytes)> = {
-            let txn = ctx.txn.borrow();
-            let it = match ctx.snapshot().as_deref() {
-                Some(sn) => txn.scan_snap(&from, &end, sn),
-                None => txn.scan(&from, &end),
-            };
-            it.take(BATCH).collect::<Result<_>>()?
-        };
-        let Some((last, _)) = batch.last() else { break };
-        // (The next batch from just past the last key read.)
-        from = last.clone();
-        from.push(0);
-        let full = batch.len() == BATCH;
+    while let Some(batch) = rows.read(ctx)? {
         for (k, bytes) in batch {
             ctx.check()?;
             let row = match &need {
@@ -11079,14 +11089,17 @@ fn every_row_checked(t: &Arc<Table>, quals: &[crate::sql::plan::IndexQual], ctx:
                 out.push((k, bytes));
             }
         }
-        if !full {
-            break;
-        }
     }
     // (None: the heap isn't modelled, the rows stay in key order, which is the heap's then.)
     let _ = heap_order(t, &mut out, false, ctx);
     Ok(out)
 }
+
+/// Scans that read through a search structure as they began (`ScanNode::run_searched`), for tests.
+pub static SEARCHED_SCANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Searched scans that read every row as they began (`run_searched`), for tests.
+pub static SEARCHED_EVERY_ROW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// GiST point_ops and KNN scans begun (`begin_index`), for tests.
 pub static INDEX_RUNS_BEGUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
