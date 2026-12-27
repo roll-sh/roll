@@ -656,10 +656,20 @@ async fn somebody_pays_for_what_is_kept_for_branches() {
     assert_eq!((told().await.unwrap(), there().await), (vec![], 0));
 }
 
-/// Nobody hears of a bill, and the next pass can't tell, because a manifest is damaged. Once that is put right
+/// Nobody hears of a bill, and the next pass can't tell, because something is damaged. Once that is put right
 /// it's said.
 #[tokio::test]
-async fn a_bill_is_said_once_it_can_be_told_again() {
+async fn a_bill_is_said_once_a_manifest_can_be_read_again() {
+    a_bill_after_damage("dblog/t/kv/y/manifest.json", Some("not a manifest")).await;
+}
+
+/// The same if a pass could tell, but wrongly: a branch that its parent doesn't know of.
+#[tokio::test]
+async fn a_bill_is_said_once_a_parent_knows_its_branch_again() {
+    a_bill_after_damage("dblog/t/kv/z/b/kv/y", None).await;
+}
+
+async fn a_bill_after_damage(key: &str, damaged: Option<&str>) {
     let b = Bucket::new(19, Faults::default());
     let log = node("n", &b, Duration::ZERO).await;
     log.create("kv/a", state(0, &[]), LONG).await.unwrap();
@@ -692,9 +702,14 @@ async fn a_bill_is_said_once_it_can_be_told_again() {
         }
     }
     assert_eq!(said.unwrap().by[0].0, "kv/y");
-    let key = "dblog/t/kv/y/manifest.json";
+    // So that the branch is looked at.
+    log.set_retention("kv/y", LONG * 2).await.unwrap();
+    log.flush().await.unwrap();
     let was = log.objects().get(key).await.unwrap().unwrap();
-    log.objects().put(key, bytes("not a manifest")).await.unwrap();
+    match damaged {
+        Some(d) => log.objects().put(key, bytes(d)).await.unwrap(),
+        None => log.objects().delete(key).await.unwrap(),
+    }
     for _ in 0..3 {
         assert_eq!(pass().await, None);
     }
