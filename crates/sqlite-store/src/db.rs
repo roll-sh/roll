@@ -267,6 +267,11 @@ impl Db {
         *self.0.core.stored.lock()
     }
 
+    /// What it needs of its own making by now, with so much history, though it's open ([`tenant_log::Tenant::stores_now`]).
+    pub fn own_now(&self, history: Duration) -> Option<u64> {
+        self.0.core.tenant.try_read().ok()?.as_ref()?.stores_now(history)
+    }
+
     async fn close_in(&self, hurry: bool) -> Result<()> {
         let core = &self.0.core;
         core.hurry.fetch_or(hurry, Relaxed);

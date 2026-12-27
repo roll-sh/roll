@@ -33,7 +33,7 @@ both databases share is [docs/databases/README.md](../databases/README.md).
 | `deleted` | 409 | the database is deleted: undelete it first |
 | `not_deleted` | 409 | undeleting a database that isn't deleted |
 | `not_empty` | 409 | importing a SQLite file into a database that has tables |
-| `limit_reached` | 409 | the account has as many databases, or stores as much, as its plan gives ([what an account may have](../databases/README.md#what-an-account-may-have)); `error` says which. Once it stores that much, a write is refused as `sql`, `SQLITE_FULL` |
+| `limit_reached` | 409 | the account has as many databases, or stores as much, as its plan gives ([what an account may have](../databases/README.md#what-an-account-may-have)); `error` says which. Once it stores that much, a write is refused as `sql`, `SQLITE_FULL`. Once it stores far more than that with its history, nothing is written: `SQLITE_READONLY` |
 | `spend_cap_reached` | 402 | making a database or a branch once the account reached its spend cap (never while there are no prices) |
 | `too_large` | 413 | a body or an answer over its limit |
 | `timeout` | 408 | the request's body took over 30 seconds to arrive: nothing ran |
@@ -49,6 +49,7 @@ both databases share is [docs/databases/README.md](../databases/README.md).
 | `PATCH /v1/sqlite/databases/{id}` | `{ name?, history_days?, protected? }` | `Database` |
 | `DELETE /v1/sqlite/databases/{id}` | | `Database` with `deleted_ms` and `purge_ms`. Its tokens stop working at once; it can be undeleted until `purge_ms` |
 | `POST /v1/sqlite/databases/{id}/undelete` | | `Database`; its tokens work again |
+| `DELETE /v1/sqlite/databases/{id}/trash` | | 204. For good, before its days are over: nobody can bring it back, and what it stored counts no more. Only a deleted database (409 `not_deleted`) |
 | `GET /v1/sqlite/databases/{id}/branches` | | `Database[]`: made from it, newest first (at most 200) |
 | `POST /v1/sqlite/databases/{id}/branches` | `{ name?: string /* default "<name>-branch" */, at_ms?: number /* default now */, token?: boolean /* default true */ }` | 201 as creating one. Nothing is copied, whatever its size |
 | `POST /v1/sqlite/databases/{id}/restore` | `{ at_ms: number }` | `Restored`: the database is as it was then, at the same address, with the same tokens |
@@ -154,7 +155,9 @@ interface Usage {
   by_day: { day: string /* "2026-12-26", UTC */; queries: number; rows_read: number; rows_written: number; commits: number; wakes: number }[]; // days without use are left out
   cost: { storage_usd: number; rows_read_usd: number; rows_written_usd: number; total_usd: number } | null; // null while there are no prices
   // What the account that pays for it has of roll sqlite, and may have. null: nothing limits it. Its data as it is now, without history.
-  account: { plan: string; databases: number; max_databases: number; stored_bytes: number; max_stored_bytes: number } | null;
+  account: { plan: string; databases: number; max_databases: number; stored_bytes: number; max_stored_bytes: number;
+             // With all history and the trash. Past `max_all_bytes` nothing new is made, and past `stops_at_bytes` nothing is written.
+             all_bytes: number; max_all_bytes: number; stops_at_bytes: number } | null;
 }
 
 // One statement, or several as one transaction (all of them, or none).
@@ -260,4 +263,4 @@ The actions are roll-access's (docs/permissions.md). A member of a database's pr
 | `write` | create, branch, change, undelete, `import`; any other `query` |
 | `delete` | delete, restore; a `query` that says `DROP` (with `write`); `import` of SQL text (with `write`) |
 | `reveal` | make a token (one with full access needs `write` too). Creating a database or a branch answers its first token only to a caller who may `reveal` too: for another, `auth.token` is `"[redacted]"` |
-| `admin` | revoke a token; `protected` |
+| `admin` | delete for good; revoke a token; `protected` |

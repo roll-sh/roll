@@ -15,7 +15,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
-use tenant_control::{Catalog, Control, Database, Error, Fut, Payer, Result, Usage, Used, count};
+use tenant_control::{Catalog, Control, Database, Error, Fut, Payer, Result, Room, SizeNow, Usage, Used, count};
 use tenant_log::At;
 use tokio::sync::Notify;
 
@@ -301,7 +301,7 @@ impl Engine {
         };
         let db = Db::open_of(&self.pool, who, store, meter).map_err(|e| Error::Busy(e.to_string()))?;
         if let Some(c) = self.control.get().and_then(Weak::upgrade) {
-            db.may_grow(c.may_grow(&payer.account));
+            tell(&db, c.room(&payer.account));
         }
         Ok(db)
     }
@@ -378,6 +378,12 @@ impl Engine {
     }
 }
 
+/// What a database may do from now on.
+fn tell(db: &Db, room: Room) {
+    db.may_grow(room.grows);
+    db.may_write(room.writes);
+}
+
 fn who(id: &str, payer: &Payer) -> Who {
     Who::new(&payer.account, id).with_percent(payer.percent)
 }
@@ -428,17 +434,17 @@ impl tenant_control::Engine for Engine {
         self.open.lock().contains_key(id)
     }
 
-    fn may_grow(&self, id: &str, yes: bool) {
+    fn room(&self, id: &str, room: Room) {
         self.look(id, |o| {
-            o.db.may_grow(yes);
+            tell(&o.db, room);
             Some(())
         });
     }
 
-    fn size_now(&self, id: &str) -> Option<(i64, i64)> {
+    fn size_now(&self, id: &str, keeps: Duration) -> Option<SizeNow> {
         self.look(id, |o| {
             let size = size_of(o.db.store())?;
-            Some((size, size - o.was))
+            Some(SizeNow { size, grown: size - o.was, own: o.db.store().own_now(keeps).map(count) })
         })
     }
 
