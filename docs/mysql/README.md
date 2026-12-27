@@ -426,6 +426,13 @@ one asks for more stack as it goes (`walk.rs`, `deeper` in mysql-parser):
   build on each other that can double with each. One whose columns would be over 512 levels high, or of over 4,000 parts
   that other views brought, is read as a table of its own instead, whole: a condition finds no index there, as MySQL's
   would. Every copy is counted first: error 1041 without room.
+- No text makes work that doubles with each level by how it is bound, planned or run: what a statement names several times
+  or compares with several things is made once (`BETWEEN`, `(a, b) IN (…)`, an item of the select list in GROUP BY, HAVING
+  and ORDER BY, a common table). `crates/mysql-engine/tests/doubling.rs` goes through every way to nest and says which
+  grow; `nothing_doubles_with_each_level` holds some of them in the gate. What still grows is what the text asks for: every
+  row of sixty tables with every other, and texts in texts (`QUOTE(QUOTE(…`, JSON as text), up to `max_allowed_packet`.
+- A statement ends about a second after KILL or `max_execution_time` at the latest, and lets other connections have the
+  thread meanwhile. A function goes through one long text in one piece: whether to end is asked before each.
 - Stored programs call one another 300 levels deep (1436), cascades are 15 (3008). A JSON document has at most 100
   arrays and objects in one another (3157), whatever makes it. MySQL has the same limit, but looks when one is stored,
   sent or kept: `JSON_DEPTH(JSON_ARRAY(j))` of the deepest `j` is 102 there and 3157 here.

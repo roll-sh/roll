@@ -1,0 +1,336 @@
+>>> c0e29689 s1 CREATE TABLE t (id INT PRIMARY KEY, n INT, s VARCHAR(10), d DATE, KEY (n))
+  ok 0
+>>> 30d90233 s1 INSERT INTO t VALUES (1, 10, 'a', '2020-01-01'), (2, 20, 'b', '2020-01-02'), (3, NULL, 'c', NULL), (
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 664fc26e s1 SET @c = 0
+  ok 0
+>>> 2fde4a15 s1 SELECT id FROM t FORCE INDEX (PRIMARY) WHERE (@c := @c + 1) BETWEEN 1 AND 100 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  rows 4
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 4d9cc0a5 s1 SELECT @c
+# @c longlong(21) charset 63 binary
+  = @c
+  4
+  rows 1
+>>> 674fc401 s1 SET @c = 0
+  ok 0
+>>> 78435b03 s1 SELECT id FROM t FORCE INDEX (PRIMARY) WHERE (@c := @c + 1) NOT BETWEEN 2 AND 3 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  4
+  rows 2
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 4c9cbf12 s1 SELECT @c
+# @c longlong(21) charset 63 binary
+  = @c
+  4
+  rows 1
+>>> 644fbf48 s1 SET @c = 0
+  ok 0
+>>> 4b2f71b9 s1 SELECT id, (id, (@c := @c + 1)) IN ((1, 1), (2, 3), (4, 4)) AS f FROM t FORCE INDEX (PRIMARY) ORDER 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# f longlong(1) charset 63 binary
+  = id | f
+  1 | 1
+  2 | 0
+  3 | 0
+  4 | 1
+  rows 4
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 4b9cbd7f s1 SELECT @c
+# @c longlong(21) charset 63 binary
+  = @c
+  4
+  rows 1
+>>> 654fc0db s1 SET @c = 0
+  ok 0
+>>> 0af52c62 s1 SELECT id, (id, (@c := @c + 1)) NOT IN ((1, 1), (2, NULL), (NULL, 3)) AS f FROM t FORCE INDEX (PRIMA
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# f longlong(1) charset 63 binary
+  = id | f
+  1 | 0
+  2 | \N
+  3 | \N
+  4 | 1
+  rows 4
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 4a9cbbec s1 SELECT @c
+# @c longlong(21) charset 63 binary
+  = @c
+  4
+  rows 1
+>>> 731c0881 s1 SELECT id, IFNULL(n, 5) + (SELECT MAX(id) FROM t) BETWEEN 14 AND 24 AS f FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# f longlong(1) charset 63 binary
+  = id | f
+  1 | 1
+  2 | 1
+  3 | 0
+  4 | 1
+  rows 4
+>>> 73b31226 s1 SELECT id, (SELECT n FROM t b WHERE b.id = a.id) BETWEEN 10 AND 15 AS f, (SELECT n FROM t b WHERE b.
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a (t.id)
+# f longlong(1) charset 63 binary
+# g longlong(1) charset 63 binary
+  = id | f | g
+  1 | 1 | \N
+  2 | 0 | 1
+  3 | \N | \N
+  4 | 0 | 1
+  rows 4
+>>> 8430ba7d s1 SELECT id, (n, (SELECT MAX(b.id) FROM t b WHERE b.n = a.n)) IN ((10, 1), (20, 4)) AS f FROM t a ORDE
+# id long(11) charset 63 pri_key no_default_value part_key from test.a (t.id)
+# f longlong(1) charset 63 binary
+  = id | f
+  1 | 1
+  2 | 1
+  3 | \N
+  4 | 1
+  rows 4
+>>> 60071f21 s1 SELECT id, (n, (SELECT MAX(b.id) FROM t b WHERE b.n = a.n)) NOT IN ((10, 1), (NULL, 4)) AS f FROM t 
+# id long(11) charset 63 pri_key no_default_value part_key from test.a (t.id)
+# f longlong(1) charset 63 binary
+  = id | f
+  1 | 0
+  2 | \N
+  3 | \N
+  4 | \N
+  rows 4
+>>> 513fe08c s1 SELECT id, ('2020-01-01', (SELECT MAX(b.id) FROM t b WHERE b.n = a.n)) IN ((d, 1), ('2020-1-1', 4)) 
+# id long(11) charset 63 pri_key no_default_value part_key from test.a (t.id)
+# f longlong(1) charset 63 binary
+  = id | f
+  1 | 1
+  2 | 0
+  3 | \N
+  4 | 0
+  rows 4
+>>> edcc540d s1 SELECT id, ('1', (SELECT 2)) IN ((id, 2), ('1', 3)) AS f, (1, (SELECT 2)) IN ((s, 2), (NULL, 2)) AS 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# f longlong(1) charset 63 not_null binary
+# g longlong(1) charset 63 binary
+  = id | f | g
+  1 | 1 | \N
+  2 | 0 | \N
+  3 | 0 | \N
+  4 | 0 | \N
+  rows 4
+  warning 1292 Truncated incorrect INTEGER value: 'a'
+  warning 1292 Truncated incorrect INTEGER value: 'b'
+  warning 1292 Truncated incorrect INTEGER value: 'c'
+>>> 014f6045 s1 SELECT id FROM t WHERE (d, (SELECT 1)) IN (('2020-1-2', 1), ('2020-02-01', 1)) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  4
+  rows 2
+>>> bc0e6842 s1 SELECT (1, (SELECT 1)) IN ((1, 2, 3), (1, 1))
+  error 1241 21000 Operand should contain 2 column(s)
+>>> 2b436b63 s1 SELECT (1, (SELECT 1)) IN (1, 2)
+  error 1241 21000 Operand should contain 2 column(s)
+>>> 2bce2711 s1 SELECT (SELECT MAX(b.id) FROM t b WHERE b.n = a.n) AS m, COUNT(*) FROM t a GROUP BY m ORDER BY m
+# m longlong(11) charset 63 num
+# COUNT(*) longlong(21) charset 63 not_null
+  = m | COUNT(*)
+  \N | 1
+  1 | 1
+  4 | 2
+  rows 3
+>>> f15c2787 s1 SELECT (SELECT MAX(b.id) FROM t b WHERE b.n = a.n) AS m, COUNT(*) FROM t a GROUP BY 1 HAVING m > 1 O
+# m longlong(11) charset 63 num
+# COUNT(*) longlong(21) charset 63 not_null
+  = m | COUNT(*)
+  4 | 2
+  rows 1
+>>> 5aad4c31 s1 SELECT (SELECT MAX(b.id) FROM t b WHERE b.n = a.n) AS m, COUNT(*) FROM t a GROUP BY m WITH ROLLUP HA
+# m longlong(20) charset 63
+# COUNT(*) longlong(21) charset 63 not_null
+  = m | COUNT(*)
+  \N | 1
+  4 | 2
+  \N | 4
+  rows 3
+>>> f879e41d s1 SELECT (SELECT MAX(b.id) FROM t b WHERE b.n = a.n) AS m, COUNT(*) FROM t a GROUP BY m HAVING m + 1 >
+# m longlong(11) charset 63 num
+# COUNT(*) longlong(21) charset 63 not_null
+  = m | COUNT(*)
+  4 | 2
+  rows 1
+>>> ee5ffb25 s1 SELECT (SELECT MAX(b.id) FROM t b WHERE b.n = a.n) + 1 AS m FROM t a HAVING m > 2 ORDER BY m, id
+# m longlong(12) charset 63
+  = m
+  5
+  5
+  rows 2
+>>> 84f9b867 s1 SELECT id, (SELECT MAX(b.id) FROM t b WHERE b.n = a.n) AS m FROM t a ORDER BY m DESC, id
+# id long(11) charset 63 no_default_value from test.a (t.id)
+# m longlong(11) charset 63
+  = id | m
+  2 | 4
+  4 | 4
+  1 | 1
+  3 | \N
+  rows 4
+>>> b8ea59f0 s1 SELECT DISTINCT (SELECT MAX(b.id) FROM t b WHERE b.n = a.n) AS m FROM t a ORDER BY m
+# m longlong(11) charset 63 num
+  = m
+  \N
+  1
+  4
+  rows 3
+>>> 903d4315 s1 SELECT (SELECT 5) AS n, COUNT(*) FROM t GROUP BY n ORDER BY n
+# n longlong(2) charset 63 not_null binary
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = n | COUNT(*)
+  5 | 1
+  5 | 1
+  5 | 2
+  rows 3
+  warning 1052 Column 'n' in group statement is ambiguous
+>>> 5726d2d7 s1 SELECT (SELECT 5) AS k, n + 1 AS k2 FROM t GROUP BY k, n + 1 ORDER BY k, n + 1
+# k longlong(2) charset 63 not_null binary
+# k2 longlong(12) charset 63 num
+  = k | k2
+  5 | \N
+  5 | 11
+  5 | 21
+  rows 3
+>>> 9dff0003 s1 SELECT SUM((SELECT 2)) AS a, COUNT(*) FROM t HAVING a > 3 ORDER BY a
+# a newdecimal(24) charset 63 binary
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = a | COUNT(*)
+  8 | 4
+  rows 1
+>>> 379416f2 s1 SELECT (SELECT 1) AS a FROM t HAVING a > 0 AND COUNT(*) > 0
+# a longlong(2) charset 63 not_null binary
+  = a
+  1
+  rows 1
+>>> 700fbed8 s1 SELECT (SELECT (SELECT MAX(a.id) + MAX(b.id) FROM t c LIMIT 1) FROM t b) FROM t a
+# (SELECT (SELECT MAX(a.id) + MAX(b.id) FROM t c LIMIT 1) FROM t b) longlong(12) charset 63 binary
+  = (SELECT (SELECT MAX(a.id) + MAX(b.id) FROM t c LIMIT 1) FROM t b)
+  8
+  rows 1
+>>> 20b3c9d6 s1 WITH c AS (SELECT id, n FROM t WHERE n > 5) SELECT x.id, y.id FROM c x JOIN c y ON x.n = y.n ORDER B
+# id long(11) charset 63 not_null no_default_value
+# id long(11) charset 63 not_null no_default_value
+  = id | id
+  1 | 1
+  2 | 2
+  2 | 4
+  4 | 2
+  4 | 4
+  rows 5
+>>> 676f4948 s1 WITH c AS (SELECT id, n FROM t), e AS (SELECT x.id, y.n FROM c x JOIN c y ON x.id = y.id), f AS (SEL
+# id long(11) charset 63 not_null no_default_value part_key from test.x (t.id)
+# n long(11) charset 63 from test.y (t.n)
+  = id | n
+  1 | 10
+  2 | 20
+  3 | \N
+  4 | 20
+  rows 4
+>>> 56c354de s1 SELECT id, (WITH c AS (SELECT MAX(id) AS m FROM t) SELECT x.m + y.m + a.id FROM c x, c y) AS f FROM 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a (t.id)
+# f longlong(13) charset 63 binary
+  = id | f
+  1 | 9
+  2 | 10
+  3 | 11
+  4 | 12
+  rows 4
+>>> df68bd38 s1 SELECT a.id, b.id, c.id FROM t a NATURAL RIGHT JOIN t b NATURAL RIGHT JOIN t c ORDER BY c.id
+# id long(11) charset 63 pri_key no_default_value part_key from test.a (t.id)
+# id long(11) charset 63 pri_key no_default_value part_key from test.b (t.id)
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c (t.id)
+  = id | id | id
+  1 | 1 | 1
+  2 | 2 | 2
+  \N | \N | 3
+  \N | \N | 4
+  rows 4
+>>> 943a784b s1 SELECT a.id, b.id, c.id, d.id FROM t a LEFT JOIN (t b LEFT JOIN (t c LEFT JOIN t d ON d.n = c.id) ON
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a (t.id)
+# id long(11) charset 63 pri_key no_default_value part_key from test.b (t.id)
+# id long(11) charset 63 pri_key no_default_value part_key from test.c (t.id)
+# id long(11) charset 63 pri_key no_default_value part_key from test.d (t.id)
+  = id | id | id | id
+  1 | 1 | 1 | \N
+  2 | 2 | 2 | \N
+  3 | 3 | \N | \N
+  4 | 4 | 2 | \N
+  rows 4
+>>> a2936472 s1 SELECT JSON_LENGTH(JSON_ARRAY(REPEAT('a', 40000000), REPEAT('b', 40000000)))
+# JSON_LENGTH(JSON_ARRAY(REPEAT('a', 40000000), REPEAT('b', 40000000))) longlong(21) charset 63 binary
+  = JSON_LENGTH(JSON_ARRAY(REPEAT('a', 40000000), REPEAT('b', 40000000)))
+  2
+  rows 1
+>>> 3a0b725a s1 SELECT JSON_OBJECT('a', REPEAT('a', 40000000), 'b', REPEAT('b', 40000000)) IS NULL
+# JSON_OBJECT('a', REPEAT('a', 40000000), 'b', REPEAT('b', 40000000)) IS NULL longlong(1) charset 63 not_null binary
+  = JSON_OBJECT('a', REPEAT('a', 40000000), 'b', REPEAT('b', 40000000)) IS NULL
+  0
+  rows 1
+>>> 51a2b95b s1 SET @j = CONCAT('[', REPEAT('1,', 100000), '1]')
+  ok 0
+>>> ac03b8c0 s1 SELECT JSON_LENGTH(JSON_SET(CAST(@j AS JSON), '$[0]', 5)), JSON_LENGTH(JSON_ARRAY(CAST(@j AS JSON), 
+# JSON_LENGTH(JSON_SET(CAST(@j AS JSON), '$[0]', 5)) longlong(21) charset 63 binary
+# JSON_LENGTH(JSON_ARRAY(CAST(@j AS JSON), 1)) longlong(21) charset 63 binary
+# JSON_LENGTH(JSON_MERGE_PRESERVE(CAST(@j AS JSON), CAST(@j AS JSON))) longlong(21) charset 63 binary
+  = JSON_LENGTH(JSON_SET(CAST(@j AS JSON), '$[0]', 5)) | JSON_LENGTH(JSON_ARRAY(CAST(@j AS JSON), 1)) | JSON_LENGTH(JSON_MERGE_PRESERVE(CAST(@j AS JSON), CAST(@j AS JSON)))
+  100001 | 2 | 200002
+  rows 1
+>>> a92f1fd7 s1 SELECT CAST(JSON_ARRAY(REPEAT('a', 40000000), REPEAT('b', 40000000)) AS CHAR) IS NULL
+# CAST(JSON_ARRAY(REPEAT('a', 40000000), REPEAT('b', 40000000)) AS CHAR) IS NULL longlong(1) charset 63 not_null binary
+  = CAST(JSON_ARRAY(REPEAT('a', 40000000), REPEAT('b', 40000000)) AS CHAR) IS NULL
+  1
+  rows 1
+  warning 1301 Result of json_array() was larger than max_allowed_packet (67108864) - truncated
+>>> 277de0d1 s1 SELECT LENGTH(CAST(JSON_ARRAY(REPEAT('"', 30000000)) AS CHAR))
+# LENGTH(CAST(JSON_ARRAY(REPEAT('"', 30000000)) AS CHAR)) longlong(10) charset 63 binary
+  = LENGTH(CAST(JSON_ARRAY(REPEAT('"', 30000000)) AS CHAR))
+  60000004
+  rows 1
+>>> 0f615752 s1 SELECT LENGTH(CAST(JSON_ARRAY(REPEAT('"', 40000000)) AS CHAR))
+# LENGTH(CAST(JSON_ARRAY(REPEAT('"', 40000000)) AS CHAR)) longlong(10) charset 63 binary
+  = LENGTH(CAST(JSON_ARRAY(REPEAT('"', 40000000)) AS CHAR))
+  \N
+  rows 1
+  warning 1301 Result of json_array() was larger than max_allowed_packet (67108864) - truncated
+>>> 964a4a5d s1 PREPARE s FROM 'SELECT id, (?, (SELECT MAX(b.id) FROM t b WHERE b.n = a.n)) IN ((n, 1), (20, ?), (?,
+  ok 0 Statement prepared
+>>> 1536f42f s1 SET @x = 20, @y = 4, @z = '10'
+  ok 0
+>>> 73701727 s1 EXECUTE s USING @x, @y, @z
+# id long(11) charset 63 pri_key no_default_value part_key from test.a (t.id)
+# f longlong(1) charset 63 binary
+  = id | f
+  1 | 0
+  2 | 1
+  3 | \N
+  4 | 1
+  rows 4
+>>> 173f4673 s1 PREPARE s FROM 'SELECT id FROM t WHERE (@c := @c + 1) BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> f7bde771 s1 SET @c = 0, @x = 1, @y = 100
+  ok 0
+>>> 6f4069e9 s1 EXECUTE s USING @x, @y
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  rows 4
+>>> 499cba59 s1 SELECT @c
+# @c longlong(21) charset 63 binary
+  = @c
+  4
+  rows 1
