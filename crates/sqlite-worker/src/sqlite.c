@@ -67,7 +67,6 @@ W(const char*, sqlite3_errmsg, (sqlite3 *db), (db))
 W(sqlite3_int64, sqlite3_changes64, (sqlite3 *db), (db))
 W(sqlite3_int64, sqlite3_total_changes64, (sqlite3 *db), (db))
 W(sqlite3_int64, sqlite3_last_insert_rowid, (sqlite3 *db), (db))
-V(sqlite3_set_last_insert_rowid, (sqlite3 *db, sqlite3_int64 v), (db, v))
 W(int, sqlite3_get_autocommit, (sqlite3 *db), (db))
 V(sqlite3_interrupt, (sqlite3 *db), (db))
 V(sqlite3_progress_handler, (sqlite3 *db, int n, int (*f)(void*), void *p), (db, n, f, p))
@@ -80,6 +79,13 @@ W(void*, sqlite3_malloc64, (sqlite3_uint64 n), (n))
 
 int roll_sqlite3_db_config(sqlite3 *db, int op, int on){ return sqlite3_db_config(db, op, on, (int*)0); }
 int roll_sqlite3_vec(sqlite3 *db){ return sqlite3_vec_init(db, 0, &sqlite3Apis); }
+
+/* The connection has a new user, whose counts these are. */
+void roll_sqlite3_set_counts(sqlite3 *db, sqlite3_int64 rowid, sqlite3_int64 changes, sqlite3_int64 total){
+  db->lastRowid = rowid;
+  db->nChange = changes;
+  db->nTotalChange = total;
+}
 
 /* The one file system there is from now on: SQLite's own are gone, by name too. */
 int roll_sqlite3_only_vfs(sqlite3_vfs *vfs){

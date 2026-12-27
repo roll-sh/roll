@@ -307,10 +307,38 @@ async fn a_connection_leaves_nothing_to_the_next() {
     assert_eq!(one(&mut c, "PRAGMA foreign_keys").await, int(1));
     assert_eq!(one(&mut c, "SELECT group_concat(n) FROM t").await, text("41"));
     assert_eq!(run(&mut c, "SELECT * FROM mine").await.unwrap_err().message, "no such table: mine");
-    // One that only read and wrote is used again, without its `last_insert_rowid()`.
+    // One that only read and wrote is used again, without what it counted.
     run(&mut c, "INSERT INTO t VALUES (50)").await.unwrap();
+    let (counts, all) = (c.state().counts, "SELECT last_insert_rowid() || ' ' || changes() || ' ' || total_changes()");
     drop(c);
-    assert_eq!(one(&mut db.connect().await.unwrap(), "SELECT last_insert_rowid()").await, int(0));
+    let mut c = db.connect().await.unwrap();
+    c.describe("SELECT 1".into()).await.unwrap();
+    assert_eq!((one(&mut c, all).await, c.state().counts), (text("0 0 0"), Counts::default()));
+    drop(c);
+    // Unless its user goes on from there.
+    let mut c = db.connect().await.unwrap();
+    c.go_on_from(counts);
+    assert_eq!(one(&mut c, all).await, text("50 1 1"));
+    // Every setting stays with who made it.
+    for setting in ["analysis_limit = 7", "recursive_triggers = 1", "busy_timeout = 1"] {
+        run(&mut c, &format!("PRAGMA {setting}")).await.unwrap();
+        assert!(c.state().session, "{setting}");
+        drop(c);
+        c = db.connect().await.unwrap();
+    }
+}
+
+/// Once a database is closed nothing is answered from it, also on a connection that was open: it may be another one's data now.
+#[tokio::test]
+async fn a_closed_database_answers_nobody() {
+    for _ in 0..10 {
+        let db = open(|_| {}).await;
+        let mut c = db.connect().await.unwrap();
+        run(&mut c, "BEGIN").await.unwrap();
+        db.close();
+        assert!(matches!(c.execute(Statement::new("SELECT 1", vec![]), BOUNDS).await, Err(Error::Lost(_))));
+        assert!(matches!(db.connect().await, Err(Error::Closed)));
+    }
 }
 
 #[tokio::test]
