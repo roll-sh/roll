@@ -1596,20 +1596,13 @@ fn map_index_columns(
         .collect()
 }
 
-/// The ChooseIndexColumnNames parts of an index: column names, or the function name (or
-/// "expr") of an expression.
+/// The ChooseIndexColumnNames parts of an index: column names, or the name FigureIndexColname gives an
+/// expression (`a::text` is `a`).
 pub(super) fn index_name_parts(t: &Table, ix: &crate::catalog::Index) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let keys = ix.columns.iter().map(|c| match &c.key {
         crate::catalog::IndexKey::Column(i) => t.columns[*i].name.clone(),
-        crate::catalog::IndexKey::Expr(e) => match ast::parse_expr(e).ok().as_ref().and_then(inner)
-        {
-            Some(NodeEnum::FuncCall(f)) => names(&f.funcname)
-                .last()
-                .cloned()
-                .unwrap_or_else(|| "expr".into()),
-            _ => "expr".into(),
-        },
+        crate::catalog::IndexKey::Expr(e) => ast::parse_expr(e).ok().as_ref().and_then(crate::sql::binder::figure_index_colname).unwrap_or_else(|| "expr".into()),
     });
     for n in keys.chain(ix.include.iter().map(|i| t.columns[*i].name.clone())) {
         let mut cur = n.clone();

@@ -749,6 +749,31 @@ impl Catalog {
             .cloned()
     }
 
+    /// How an exclusion constraint's operator `op` over two of type `ty` is written (generate_operator_name): with its
+    /// schema where `search_path` finds another one of the name first. `own`: `exclusion_operator`.
+    pub fn exclusion_op_shown(&self, own: Option<&super::Operator>, op: &str, ty: &crate::types::DataType, search_path: &[String]) -> String {
+        let schema = own.map_or(super::PG_CATALOG_OID, |o| o.schema);
+        match self.operator_schema(op, ty, own.is_none(), search_path) == Some(schema) {
+            true => op.into(),
+            false => format!("OPERATOR({}.{op})", super::quote_ident(self.schema_name(schema))),
+        }
+    }
+
+    /// The operator `op` over two of type `ty` made in schema `schema`.
+    pub fn made_operator(&self, op: &str, ty: &crate::types::DataType, schema: &str) -> Option<&std::sync::Arc<super::Operator>> {
+        self.operators.values().find(|o| {
+            o.name == op && o.right.same_base(ty) && o.left.as_ref().is_some_and(|l| l.same_base(ty)) && self.schema_name(o.schema) == schema
+        })
+    }
+
+    /// The first schema of `search_path` with an operator `op` over two of type `ty`. `cast`: pg_catalog's counts too where
+    /// it is for another type `ty` is cast to, as text's `=` for a varchar (one for the type itself goes before it).
+    pub fn operator_schema(&self, op: &str, ty: &crate::types::DataType, cast: bool, search_path: &[String]) -> Option<u32> {
+        let made = |s: u32| self.operators.values().any(|o| o.schema == s && o.name == op && o.right.same_base(ty) && o.left.as_ref().is_some_and(|l| l.same_base(ty)));
+        let builtin = || crate::sql::func::resolve_binop(op, ty, ty).is_ok_and(|r| cast || r.def.args.iter().all(|a| a.same_base(ty)));
+        self.routine_path(search_path).into_iter().find(|s| if *s == super::PG_CATALOG_OID { builtin() } else { made(*s) })
+    }
+
     /// Whether an index's keys are one for two values its exclusion constraint's `=` (`exclusion_operator`) finds equal, as
     /// far as the operator goes: it is pg_catalog's or the type's own, not one a made operator class brings (`5 = -5`).
     pub fn equal_has_key(&self, method: &str, opclass: u32, ty: &crate::types::DataType) -> bool {

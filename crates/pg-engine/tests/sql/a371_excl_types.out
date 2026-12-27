@@ -1,0 +1,308 @@
+> CREATE EXTENSION btree_gist
+-- CREATE EXTENSION
+
+> CREATE TABLE nr(k int, r numrange, EXCLUDE USING gist (k WITH =, r WITH &&))
+-- CREATE TABLE
+
+> INSERT INTO nr SELECT 1, numrange(i, i + 1) FROM generate_series(1, 1500) i
+-- INSERT 0 1500
+
+> INSERT INTO nr VALUES (1, '[5.5,5.6)')
+ERROR 23P01: conflicting key value violates exclusion constraint "nr_k_r_excl"
+DETAIL: Key (k, r)=(1, [5.5,5.6)) conflicts with existing key (k, r)=(1, [5,6)).
+OBJECTS: schema=public table=nr constraint=nr_k_r_excl
+
+> INSERT INTO nr VALUES (1, '[1501,1501.00000000000000000001)'), (1, '(1501.00000000000000000001,1501.00000000000000000002]'), (2, '[5.5,5.6)')
+-- INSERT 0 3
+
+> INSERT INTO nr VALUES (1, '[1501.00000000000000000002,)')
+ERROR 23P01: conflicting key value violates exclusion constraint "nr_k_r_excl"
+DETAIL: Key (k, r)=(1, [1501.00000000000000000002,)) conflicts with existing key (k, r)=(1, (1501.00000000000000000001,1501.00000000000000000002]).
+OBJECTS: schema=public table=nr constraint=nr_k_r_excl
+
+> INSERT INTO nr VALUES (1, '[NaN,NaN]'), (1, 'empty'), (1, 'empty')
+-- INSERT 0 3
+
+> INSERT INTO nr VALUES (1, '[Infinity,)')
+ERROR 23P01: conflicting key value violates exclusion constraint "nr_k_r_excl"
+DETAIL: Key (k, r)=(1, [Infinity,)) conflicts with existing key (k, r)=(1, [NaN,NaN]).
+OBJECTS: schema=public table=nr constraint=nr_k_r_excl
+
+> SELECT count(*) FROM nr WHERE r && '[7.5,9)'
+count:int8
+2
+-- SELECT 1
+
+> SELECT count(*) FROM nr WHERE r @> 7.5
+count:int8
+1
+-- SELECT 1
+
+> SELECT count(*) FROM nr WHERE r <@ '[7,9.5)'
+count:int8
+4
+-- SELECT 1
+
+> CREATE TABLE mr(r int4multirange, EXCLUDE USING gist (r WITH &&))
+-- CREATE TABLE
+
+> INSERT INTO mr SELECT int4multirange(int4range(i * 10, i * 10 + 2), int4range(i * 10 + 5, i * 10 + 7)) FROM generate_series(1, 1000) i
+-- INSERT 0 1000
+
+> INSERT INTO mr VALUES ('{[13,15), [17,20)}'), ('{}'), ('{}')
+-- INSERT 0 3
+
+> INSERT INTO mr VALUES ('{[3,5), [26,27)}')
+ERROR 23P01: conflicting key value violates exclusion constraint "mr_r_excl"
+DETAIL: Key (r)=({[3,5),[26,27)}) conflicts with existing key (r)=({[20,22),[25,27)}).
+OBJECTS: schema=public table=mr constraint=mr_r_excl
+
+> INSERT INTO mr VALUES ('{[3,5), [28,30)}'), ('{[10003,)}')
+ERROR 23P01: conflicting key value violates exclusion constraint "mr_r_excl"
+DETAIL: Key (r)=({[10003,)}) conflicts with existing key (r)=({[10000,10002),[10005,10007)}).
+OBJECTS: schema=public table=mr constraint=mr_r_excl
+
+> INSERT INTO mr VALUES ('{[20000,20001)}')
+-- INSERT 0 1
+
+> SELECT count(*) FROM mr WHERE r -|- '[12,13)'::int4range
+count:int8
+1
+-- SELECT 1
+
+> SELECT count(*) FROM mr WHERE r @> 25
+count:int8
+1
+-- SELECT 1
+
+> CREATE TYPE tr AS RANGE (subtype = time)
+-- CREATE TYPE
+
+> CREATE TABLE ow(room int, r tr, EXCLUDE USING gist (room WITH =, r WITH &&))
+-- CREATE TABLE
+
+> INSERT INTO ow SELECT i / 100, tr('08:00'::time + i % 100 * interval '5 minutes', '08:05'::time + i % 100 * interval '5 minutes') FROM generate_series(0, 1999) i
+-- INSERT 0 2000
+
+> INSERT INTO ow VALUES (7, '[09:01,09:02)')
+ERROR 23P01: conflicting key value violates exclusion constraint "ow_room_r_excl"
+DETAIL: Key (room, r)=(7, [09:01:00,09:02:00)) conflicts with existing key (room, r)=(7, [09:00:00,09:05:00)).
+OBJECTS: schema=public table=ow constraint=ow_room_r_excl
+
+> INSERT INTO ow VALUES (7, '[16:20,)')
+-- INSERT 0 1
+
+> INSERT INTO ow VALUES (7, '[23:00,23:01)')
+ERROR 23P01: conflicting key value violates exclusion constraint "ow_room_r_excl"
+DETAIL: Key (room, r)=(7, [23:00:00,23:01:00)) conflicts with existing key (room, r)=(7, [16:20:00,)).
+OBJECTS: schema=public table=ow constraint=ow_room_r_excl
+
+> CREATE TABLE nt(n inet, EXCLUDE USING gist (n inet_ops WITH &&))
+-- CREATE TABLE
+
+> INSERT INTO nt SELECT ('10.' || i / 250 || '.' || i % 250 || '.0/24')::inet FROM generate_series(0, 1499) i
+-- INSERT 0 1500
+
+> INSERT INTO nt VALUES ('10.3.17.77')
+ERROR 23P01: conflicting key value violates exclusion constraint "nt_n_excl"
+DETAIL: Key (n)=(10.3.17.77) conflicts with existing key (n)=(10.3.17.0/24).
+OBJECTS: schema=public table=nt constraint=nt_n_excl
+
+> INSERT INTO nt VALUES ('::ffff:10.3.17.77'), ('fe80::/64'), ('fe80:0:0:1::1'), ('10.6.0.0/16')
+-- INSERT 0 4
+
+> INSERT INTO nt VALUES ('fe80::1')
+ERROR 23P01: conflicting key value violates exclusion constraint "nt_n_excl"
+DETAIL: Key (n)=(fe80::1) conflicts with existing key (n)=(fe80::/64).
+OBJECTS: schema=public table=nt constraint=nt_n_excl
+
+> INSERT INTO nt VALUES ('fe80:0:0:1::/64')
+ERROR 23P01: conflicting key value violates exclusion constraint "nt_n_excl"
+DETAIL: Key (n)=(fe80:0:0:1::/64) conflicts with existing key (n)=(fe80:0:0:1::1).
+OBJECTS: schema=public table=nt constraint=nt_n_excl
+
+> SELECT count(*) FROM nt WHERE n << '10.3.0.0/16'
+count:int8
+250
+-- SELECT 1
+
+> SELECT count(*) FROM nt WHERE n >>= '10.3.17.77'
+count:int8
+1
+-- SELECT 1
+
+> SELECT n FROM nt WHERE n = '10.3.17.0/24'
+n:inet
+10.3.17.0/24
+-- SELECT 1
+
+> CREATE TABLE np(n inet, EXCLUDE USING spgist (n WITH &&))
+-- CREATE TABLE
+
+> INSERT INTO np SELECT n FROM nt
+-- INSERT 0 1504
+
+> INSERT INTO np VALUES ('10.3.17.77')
+ERROR 23P01: conflicting key value violates exclusion constraint "np_n_excl"
+DETAIL: Key (n)=(10.3.17.77) conflicts with existing key (n)=(10.3.17.0/24).
+OBJECTS: schema=public table=np constraint=np_n_excl
+
+> CREATE SCHEMA am
+-- CREATE SCHEMA
+
+> CREATE FUNCTION am.eq(int, int) RETURNS bool LANGUAGE sql IMMUTABLE STRICT AS 'SELECT abs($1) OPERATOR(pg_catalog.=) abs($2)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION am.lt(int, int) RETURNS bool LANGUAGE sql IMMUTABLE STRICT AS 'SELECT abs($1) < abs($2)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION am.cmp(int, int) RETURNS int LANGUAGE sql IMMUTABLE STRICT AS 'SELECT btint4cmp(abs($1), abs($2))'
+-- CREATE FUNCTION
+
+> CREATE OPERATOR am.= (LEFTARG = int, RIGHTARG = int, FUNCTION = am.eq, COMMUTATOR = OPERATOR(am.=))
+-- CREATE OPERATOR
+
+> CREATE OPERATOR am.< (LEFTARG = int, RIGHTARG = int, FUNCTION = am.lt)
+-- CREATE OPERATOR
+
+> CREATE OPERATOR CLASS am.by_abs FOR TYPE int USING btree AS OPERATOR 1 am.<, OPERATOR 3 am.=, FUNCTION 1 am.cmp(int, int)
+-- CREATE OPERATOR CLASS
+
+> CREATE TABLE oa(i int, j int, EXCLUDE USING btree (i am.by_abs WITH =))
+ERROR 42809: operator =(integer,integer) is not a member of operator family "by_abs"
+DETAIL: The exclusion operator must be related to the index operator class for the constraint.
+
+> CREATE TABLE oa(i int, j int, EXCLUDE USING btree (i am.by_abs WITH OPERATOR(pg_catalog.=)))
+ERROR 42809: operator =(integer,integer) is not a member of operator family "by_abs"
+DETAIL: The exclusion operator must be related to the index operator class for the constraint.
+
+> CREATE TABLE oa(i int, j int, EXCLUDE USING btree (i am.by_abs WITH OPERATOR(am.=), j WITH =))
+-- CREATE TABLE
+
+> SELECT conexclop::regoperator[], pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'oa'::regclass
+conexclop:2209 | pg_get_constraintdef:text
+{"am.=(integer,integer)","=(integer,integer)"} | EXCLUDE USING btree (i am.by_abs WITH OPERATOR(am.=), j WITH =)
+-- SELECT 1
+
+> SET search_path = am, public, pg_catalog
+-- SET
+
+> SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'oa'::regclass
+pg_get_constraintdef:text
+EXCLUDE USING btree (i by_abs WITH =, j WITH OPERATOR(pg_catalog.=))
+-- SELECT 1
+
+> CREATE TABLE public.ob(i int, EXCLUDE USING btree (i by_abs WITH =))
+-- CREATE TABLE
+
+> CREATE TABLE public.oc(i int, EXCLUDE USING btree (i WITH =))
+ERROR 42809: operator am.=(integer,integer) is not a member of operator family "integer_ops"
+DETAIL: The exclusion operator must be related to the index operator class for the constraint.
+
+> CREATE TABLE public.oc(i int, EXCLUDE USING btree (i WITH OPERATOR(am.=)))
+ERROR 42809: operator am.=(integer,integer) is not a member of operator family "integer_ops"
+DETAIL: The exclusion operator must be related to the index operator class for the constraint.
+
+> CREATE TABLE public.oc(i int, EXCLUDE USING btree (i WITH OPERATOR(pg_catalog.=)))
+-- CREATE TABLE
+
+> RESET search_path
+-- RESET
+
+> SELECT conrelid::regclass, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid IN (SELECT oid FROM pg_class WHERE relname IN ('ob', 'oc')) ORDER BY 1
+conrelid:regclass | pg_get_constraintdef:text
+ob | EXCLUDE USING btree (i am.by_abs WITH OPERATOR(am.=))
+oc | EXCLUDE USING btree (i WITH =)
+-- SELECT 2
+
+> CREATE TABLE public.od(i int, EXCLUDE USING gist (i WITH OPERATOR(am.=)))
+ERROR 42809: operator am.=(integer,integer) is not a member of operator family "gist_int4_ops"
+DETAIL: The exclusion operator must be related to the index operator class for the constraint.
+
+> CREATE TABLE public.od(i int, EXCLUDE USING gist (i WITH OPERATOR(public.=)))
+ERROR 42883: operator does not exist: integer public.= integer
+HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+
+> CREATE TABLE public.od(i int, EXCLUDE USING gist (i WITH OPERATOR(pg_catalog.=)))
+-- CREATE TABLE
+
+> CREATE TABLE public.od2(i int, EXCLUDE USING btree (i am.by_abs WITH OPERATOR(public.=)))
+ERROR 42883: operator does not exist: integer public.= integer
+HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+
+> CREATE TABLE public.od2(i int, EXCLUDE USING gist (i WITH <->))
+ERROR 42809: operator public.<->(integer,integer) is not a member of operator family "gist_int4_ops"
+DETAIL: The exclusion operator must be related to the index operator class for the constraint.
+
+> CREATE EXTENSION citext
+-- CREATE EXTENSION
+
+> CREATE TABLE oe(c citext, EXCLUDE USING btree (c WITH =))
+-- CREATE TABLE
+
+> SELECT conexclop::regoperator[], pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'oe'::regclass
+conexclop:2209 | pg_get_constraintdef:text
+{"=(citext,citext)"} | EXCLUDE USING btree (c WITH =)
+-- SELECT 1
+
+> SET search_path = pg_catalog
+-- SET
+
+> SELECT conexclop::regoperator[], pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'public.oe'::regclass
+conexclop:2209 | pg_get_constraintdef:text
+{"public.=(public.citext,public.citext)"} | EXCLUDE USING btree (c WITH OPERATOR(public.=))
+-- SELECT 1
+
+> RESET search_path
+-- RESET
+
+> CREATE TABLE pe(w int, a varchar, b int) PARTITION BY LIST (w)
+-- CREATE TABLE
+
+> CREATE TABLE pe1 PARTITION OF pe FOR VALUES IN (1)
+-- CREATE TABLE
+
+> ALTER TABLE pe ADD EXCLUDE USING gist (w WITH =, ((a::text)) WITH =, lower(a) WITH =, (b + 1) WITH <>, (coalesce(a, 'x')) WITH =)
+-- ALTER TABLE
+
+> CREATE TABLE pe2 PARTITION OF pe FOR VALUES IN (2)
+-- CREATE TABLE
+
+> CREATE INDEX ON pe ((a::text), (b::int8), upper(a))
+-- CREATE INDEX
+
+> SELECT c.relname, (SELECT string_agg(attname, ' ' ORDER BY attnum) FROM pg_attribute WHERE attrelid = c.oid) FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid WHERE i.indrelid IN ('pe'::regclass, 'pe1'::regclass, 'pe2'::regclass) ORDER BY 1
+relname:name | string_agg:text
+pe1_a_b_upper_idx | a b upper
+pe1_w_a_lower_expr_coalesce_excl | w a lower expr coalesce
+pe2_a_b_upper_idx | a b upper
+pe2_w_a_lower_expr_coalesce_excl | w a lower expr coalesce
+pe_a_b_upper_idx | a b upper
+pe_w_a_lower_expr_coalesce_excl | w a lower expr coalesce
+-- SELECT 6
+
+> DROP TABLE pe
+-- DROP TABLE
+
+> DROP TABLE nr, mr, ow, nt, np, oa, ob, oc, od, oe
+-- DROP TABLE
+
+> DROP TYPE tr
+-- DROP TYPE
+
+> DROP EXTENSION citext
+-- DROP EXTENSION
+
+> DROP EXTENSION btree_gist
+-- DROP EXTENSION
+
+> DROP SCHEMA am CASCADE
+NOTICE 00000: drop cascades to 6 other objects
+DETAIL: drop cascades to function am.eq(integer,integer)
+DETAIL: drop cascades to function am.lt(integer,integer)
+DETAIL: drop cascades to function am.cmp(integer,integer)
+DETAIL: drop cascades to operator am.=(integer,integer)
+DETAIL: drop cascades to operator am.<(integer,integer)
+DETAIL: drop cascades to operator family am.by_abs for access method btree
+-- DROP SCHEMA
+

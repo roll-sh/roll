@@ -145,6 +145,8 @@ pub(super) struct PendingExclusion {
     /// IndexElem nodes, with their operators.
     elems: Vec<pb::Node>,
     ops: Vec<String>,
+    /// The schema each operator is written with (`OPERATOR(s.=)`).
+    op_schemas: Vec<Option<String>>,
     including: Vec<pb::Node>,
     predicate: Option<pb::Node>,
     options: Vec<pb::Node>,
@@ -1721,6 +1723,7 @@ impl Ddl<'_, '_> {
             name,
             method: "gist".into(),
             elems,
+            op_schemas: vec![None; ops.len()],
             ops,
             including: c.including.clone(),
             predicate: None,
@@ -1783,6 +1786,7 @@ impl Ddl<'_, '_> {
             C::ConstrExclusion => {
                 let mut elems = Vec::new();
                 let mut ops = Vec::new();
+                let mut op_schemas = Vec::new();
                 for x in &c.exclusions {
                     let Some(NodeEnum::List(pair)) = inner(x) else {
                         continue;
@@ -1796,6 +1800,7 @@ impl Ddl<'_, '_> {
                     elems.push(elem.clone());
                     let op = names(&op.items);
                     self.search_path().may_name(&self.cat, &op)?;
+                    op_schemas.push(op.iter().rev().nth(1).cloned());
                     ops.push(op.last().cloned().unwrap_or_default());
                 }
                 Pending::Exclusion(Box::new(PendingExclusion {
@@ -1807,6 +1812,7 @@ impl Ddl<'_, '_> {
                     },
                     elems,
                     ops,
+                    op_schemas,
                     including: c.including.clone(),
                     predicate: c.where_clause.as_deref().cloned(),
                     options: c.options.clone(),
@@ -2761,49 +2767,59 @@ impl Ddl<'_, '_> {
         }
         // WITHOUT OVERLAPS: the operators come from the opclasses (always `=` and `&&`).
         let checked_ops = if x.period.is_some() { &[][..] } else { &x.ops[..] };
-        for ((op, ty), col) in checked_ops.iter().zip(&parts.key_types).zip(&parts.columns) {
-            let res = crate::sql::func::resolve_binop(op, ty, ty)?;
-            // (An extension's type has its own.)
-            let own = self.cat.type_operator(ty, op).map(|o| (o.oid, o.schema));
-            let shown = match own {
-                // (Named under the restricted search_path an index is made with.)
-                Some((_, s)) => format!("{}.{op}({1},{1})", self.cat.schema_name(s), self.cat.format_type(&ty.without_typmod(), None, &[])),
-                None => format!("{op}({},{})", res.arg_types[0].display(), res.arg_types[1].display()),
+        for (((op, ty), col), schema) in checked_ops.iter().zip(&parts.key_types).zip(&parts.columns).zip(&x.op_schemas) {
+            // compatible_oper_opid: the operator the name stands for, one over the type itself before one it is cast for.
+            let made = match schema {
+                Some(s) if s == "pg_catalog" => None,
+                Some(s) => match self.cat.made_operator(op, ty, s) {
+                    Some(o) => Some(o),
+                    None => {
+                        let shown = self.cat.format_type(&ty.without_typmod(), None, &self.ctx.search_path);
+                        return Err(Error::new(code::UNDEFINED_FUNCTION, format!("operator does not exist: {shown} {s}.{op} {shown}"))
+                            .hint("No operator matches the given name and argument types. You might need to add explicit type casts."));
+                    }
+                },
+                None => self.cat.operator_schema(op, ty, false, &self.ctx.search_path).and_then(|s| self.cat.made_operator(op, ty, self.cat.schema_name(s))),
             };
-            if !exclusion_commutative(op) {
+            let (oid, shown, commutes) = match made {
+                // (Named under the restricted search_path an index is made with.)
+                Some(o) => {
+                    let ty = self.cat.format_type(&ty.without_typmod(), None, &[]);
+                    (o.oid, format!("{}.{op}({ty},{ty})", self.cat.schema_name(o.schema)), o.commutator == o.oid)
+                }
+                None => {
+                    let res = crate::sql::func::resolve_binop(op, ty, ty)?;
+                    (crate::sql::func::oper_row(op, &res.def).oid, format!("{op}({},{})", res.arg_types[0].display(), res.arg_types[1].display()), exclusion_commutative(op))
+                }
+            };
+            if !commutes {
                 return Err(Error::new(
                     code::WRONG_OBJECT_TYPE,
                     format!("operator {shown} is not commutative"),
                 )
                 .detail("Only commutative operators can be used in exclusion constraints."));
             }
-            let not_member = |family: &str| {
-                Error::new(code::WRONG_OBJECT_TYPE, format!("operator {shown} is not a member of operator family \"{family}\""))
-                    .detail("The exclusion operator must be related to the index operator class for the constraint.")
-            };
             // (citext falls to btree_gist's class for text, which has text's operators.)
-            if let Some((own, _)) = own
-                && let Some(c) = self.cat.key_opclass(method, col.opclass, ty)
-                && !self.cat.opmembers.values().any(|m| m.family == c.family && !m.func && m.object == own)
-            {
-                return Err(not_member(self.cat.opfamilies.get(&c.family).map_or(c.name.as_str(), |f| f.name.as_str())));
+            // (A search operator: `<->` orders.)
+            let has = |family: u32| self.cat.opmembers.values().any(|m| m.family == family && !m.func && m.sortfamily == 0 && m.object == oid);
+            let opclass = if col.opclass != 0 { col.opclass } else { system::default_opclass(am, ty) };
+            let (member, family) = match self.cat.key_opclass(method, col.opclass, ty) {
+                Some(c) => (has(c.family), self.cat.opfamilies.get(&c.family).map_or(c.name.as_str(), |f| f.name.as_str())),
+                None => {
+                    let Some(&(_, _, opcname, family, ..)) = system::OPCLASSES.iter().find(|c| c.0 == opclass) else {
+                        continue;
+                    };
+                    let name = system::OPFAMILIES.iter().find(|f| f.0 == family).map_or(opcname, |f| f.2);
+                    (has(family) || made.is_none() && exclusion_op_in_family(method, opcname, op), name)
+                }
+            };
+            if !member {
+                return Err(Error::new(code::WRONG_OBJECT_TYPE, format!("operator {shown} is not a member of operator family \"{family}\""))
+                    .detail("The exclusion operator must be related to the index operator class for the constraint."));
             }
-            let opclass = if col.opclass != 0 {
-                col.opclass
-            } else {
-                system::default_opclass(am, ty)
-            };
-            let Some(&(_, _, opcname, family, ..)) =
-                system::OPCLASSES.iter().find(|c| c.0 == opclass)
-            else {
-                continue;
-            };
-            if !exclusion_op_in_family(method, opcname, op) {
-                let fname = system::OPFAMILIES
-                    .iter()
-                    .find(|f| f.0 == family)
-                    .map_or(opcname, |f| f.2);
-                return Err(not_member(fname));
+            // (The constraint keeps the name: the class's, or the type's, of that name must be this one.)
+            if self.cat.exclusion_operator(method, col.opclass, ty, op).map(|o| o.oid) != made.map(|o| o.oid) {
+                return Err(crate::error::unsupported(format!("an exclusion constraint by operator {shown} over type {}", self.cat.format_type(&ty.without_typmod(), None, &[]))));
             }
         }
         if x.period.is_none() {
