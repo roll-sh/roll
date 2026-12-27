@@ -247,8 +247,10 @@ fn types_of_a_refused_execute_are_counted() {
 /// Long data in many small parameters.
 #[test]
 fn long_data_counts_what_it_takes() {
-    alone(async {
-        let s = server(Config { memory: Budget::new(bytes(1 << 20)), ..quick() }, None).await;
+    // Where there is room for them, and where there isn't.
+    for mb in [16, 1] {
+    alone(async move {
+        let s = server(Config { memory: Budget::new(bytes(mb << 20)), ..quick() }, None).await;
         let mut c = Client::connect(s.addr, "app.my-1").await;
         let params = 60_000u32;
         c.command(&[b"\x16echo ".as_slice(), &vec![b'?'; params as usize]].concat()).await;
@@ -270,7 +272,7 @@ fn long_data_counts_what_it_takes() {
         assert_eq!(c.ask(b"\x0e").await[0], 0);
         let kept = LIVE.load(SeqCst) - before;
         println!("60,000 parameters of one byte take {kept} bytes, counted as 60,000");
-        assert!(kept < MB, "{kept} bytes, counted as 60,000");
+        assert!(kept < if mb == 1 { MB } else { 16 * MB }, "{kept} bytes, counted as 60,000");
 
         // The execute finds each of them, and none by looking through all.
         let mut body = vec![0x17, 1, 0, 0, 0, 0, 1, 0, 0, 0];
@@ -279,10 +281,16 @@ fn long_data_counts_what_it_takes() {
         body.extend(std::iter::repeat_n([0xfc, 0], params as usize).flatten());
         let began = Instant::now();
         c.command(&body).await;
-        assert_ne!(c.recv().await.unwrap()[0], 0xff);
+        let said = c.recv().await.unwrap();
+        if mb == 1 {
+            assert_eq!(error(&said).0, 1041);
+            return;
+        }
+        assert_ne!(said[0], 0xff, "{:?}", error(&said));
         println!("60,000 parameters sent ahead are found in {:?}", began.elapsed());
         assert!(began.elapsed() < Duration::from_secs(if cfg!(debug_assertions) { 10 } else { 1 }), "{:?}", began.elapsed());
     });
+    }
 }
 
 /// The statements an awake session has prepared.
