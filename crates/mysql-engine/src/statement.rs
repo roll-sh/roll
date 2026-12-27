@@ -635,9 +635,9 @@ impl Session {
         self.statement_ended(out).await?;
         self.warnings = self.fresh_warnings();
         self.killer.place().end();
-        // The memory first: whoever has a turn runs, and waits for nobody.
+        // The memory first: whoever has a turn runs, and waits for nobody. (The statement's tree stays.)
         if wanted > 0 {
-            self.larger_place(wanted, tries).await?;
+            self.larger_place(wanted.saturating_sub(self.killer.place().has()).max(1), tries).await?;
         }
         let place = self.killer.place();
         if place.is_long() && !place.take_turn(&self.engine.turns, self.engine.work.turns(), &self.killer).await? {
@@ -646,7 +646,8 @@ impl Session {
         Ok(())
     }
 
-    async fn larger_place(&mut self, wanted: usize, tries: u32) -> Result<()> {
+    /// A place for more than `wanted` beside what it holds: 1041 if there can't be one, or not in time.
+    pub(crate) async fn larger_place(&self, wanted: usize, tries: u32) -> Result<()> {
         let place = self.killer.place();
         let Some(room) = &self.engine.room else { return Ok(()) };
         let hold = room.hold();
@@ -656,11 +657,11 @@ impl Session {
         let (most, all) = loop {
             let (most, held) = hold.of_database();
             let others = held.saturating_sub(self.engine.held.load(std::sync::atomic::Ordering::Relaxed));
-            let all = most.saturating_sub(others);
+            let all = most.saturating_sub(others + place.has());
             if all > wanted {
                 break (most, all);
             }
-            if most <= wanted || looks == 60 {
+            if most <= wanted || looks == 10 {
                 return Err(crate::kept::no_memory(budget::Full::Database));
             }
             looks += 1;
@@ -735,7 +736,7 @@ impl Session {
 
     /// What PREPARE answers: how many parameters, and the columns.
     pub(crate) async fn describe(&mut self, text: &[u8]) -> Result<(u32, Vec<Column>)> {
-        let mut tree = Kept::new(self.engine.room.clone());
+        let mut tree = Kept::of(&self.engine, &self.killer);
         let parsed = self.parsed(&mut tree, |mode, tree| crate::kept::parse(text, mode, tree)).await?.map_err(crate::error::from_parser)?;
         owning(parsed.height, self.described(parsed)).await
     }

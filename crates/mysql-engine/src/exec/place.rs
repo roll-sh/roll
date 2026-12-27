@@ -135,6 +135,16 @@ impl Place {
         Some(self.wanted.load(Relaxed)).filter(|n| *n > 0)
     }
 
+    /// What it holds now.
+    pub fn has(&self) -> usize {
+        self.has.load(Relaxed)
+    }
+
+    /// Its transaction has locks: it doesn't wait for long.
+    pub fn is_brief(&self, brief: bool) {
+        self.brief.store(brief, Relaxed);
+    }
+
     /// How long it may wait for a place.
     pub fn patience(&self) -> Duration {
         if self.brief.load(Relaxed) { BRIEF } else { LONG }

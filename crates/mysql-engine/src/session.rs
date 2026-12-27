@@ -233,8 +233,8 @@ impl Session {
     /// client may send them; the first error ends the text and is returned (what ran before it
     /// stays done). Dropping the future cancels the statement and rolls it back.
     pub async fn execute(&mut self, sql: &[u8], sink: &mut dyn Sink) -> Result<()> {
-        let mut copy = Kept::new(self.engine.room.clone());
-        copy.set(if sql.len() > LONG { sql.len() } else { 0 }).inspect_err(|e| self.note(e))?;
+        let mut copy = Kept::of(&self.engine, &self.killer);
+        self.count_text(&mut copy, sql.len()).await.inspect_err(|e| self.note(e))?;
         self.execute_shared(Bytes::copy_from_slice(sql), sink).await
     }
 
@@ -242,17 +242,15 @@ impl Session {
     /// statements are parts of it.
     pub async fn execute_shared(&mut self, sql: Bytes, sink: &mut dyn Sink) -> Result<()> {
         let _busy = self.begin_command("Query", &sql)?;
-        let mut other = Kept::new(self.engine.room.clone());
+        let mut other = Kept::of(&self.engine, &self.killer);
         let converted = match self.statement_text(&sql) {
             Cow::Borrowed(_) => None,
             Cow::Owned(text) => Some(Bytes::from(text)),
         };
-        if let Some(text) = converted.as_ref().filter(|t| t.len() > LONG) {
-            other.set(text.len()).inspect_err(|e| self.note(e))?;
-        }
+        self.count_text(&mut other, converted.as_ref().map_or(0, Bytes::len)).await.inspect_err(|e| self.note(e))?;
         let sql = converted.unwrap_or(sql);
         let mut at = 0;
-        let mut tree = Kept::new(self.engine.room.clone());
+        let mut tree = Kept::of(&self.engine, &self.killer);
         loop {
             let parsed = self.parsed(&mut tree, |mode, tree| parse_shared(&sql.slice(at..), mode, tree)).await?;
             let parsed = parsed.map_err(|e| from_parser_in(e, self.database())).inspect_err(|e| {
@@ -287,15 +285,44 @@ impl Session {
     /// Parse, and if there is no room for the tree just now, once there is.
     pub(crate) async fn parsed(&self, tree: &mut Kept, parse: impl Fn(&mysql_parser::Mode, &mut Kept) -> std::result::Result<mysql_parser::Parsed, mysql_parser::ParseError>) -> Result<std::result::Result<mysql_parser::Parsed, mysql_parser::ParseError>> {
         let mode = self.parser();
-        let mut out = parse(&mode, tree);
-        for _ in 0..4 {
-            if !matches!(&out, Err(e) if e.code == 1041) || !tree.wait(&self.killer).await? {
-                break;
+        for tries in 1.. {
+            let out = parse(&mode, tree);
+            if tries > 3 || !matches!(&out, Err(e) if e.code == 1041) || !self.waits_for_room(tree, tries).await? {
+                self.has_room_enough();
+                return Ok(out);
             }
-            out = parse(&mode, tree);
         }
-        tree.enough();
-        Ok(out)
+        unreachable!("it returns")
+    }
+
+    /// `bytes` of a statement's text, counted in `kept`, once there is room.
+    async fn count_text(&self, kept: &mut Kept, bytes: usize) -> Result<()> {
+        if bytes > LONG && let Err(e) = kept.set(bytes) {
+            if !self.waits_for_room(kept, 1).await? {
+                return Err(e);
+            }
+            let out = kept.set(bytes);
+            self.has_room_enough();
+            return out;
+        }
+        Ok(())
+    }
+
+    /// `kept` had no room: a place is kept for it, unless it is part of a program's statement.
+    async fn waits_for_room(&self, kept: &mut Kept, tries: u32) -> Result<bool> {
+        let wanted = kept.give_up();
+        if wanted == 0 || self.programs.nested.is_some() {
+            return Ok(false);
+        }
+        self.killer.place().is_brief(self.transaction.begun && self.transaction.holds);
+        self.larger_place(wanted, tries).await.map(|()| true)
+    }
+
+    /// What of that isn't needed goes back.
+    fn has_room_enough(&self) {
+        if self.programs.nested.is_none() {
+            self.killer.place().end();
+        }
     }
 
     /// `COM_STMT_PREPARE`.
@@ -371,10 +398,10 @@ impl Session {
             return Err(Error::new(1210, format!("Incorrect arguments to {by}")));
         }
         let text = s.text.clone();
-        let mut copy = Kept::new(self.engine.room.clone());
-        copy.set(if text.len() > LONG { text.len() } else { 0 })?;
+        let mut copy = Kept::of(&self.engine, &self.killer);
+        self.count_text(&mut copy, text.len()).await?;
         let text = Bytes::copy_from_slice(text.as_bytes());
-        let mut tree = Kept::new(self.engine.room.clone());
+        let mut tree = Kept::of(&self.engine, &self.killer);
         let parsed = self.parsed(&mut tree, |mode, tree| parse_shared(&text, mode, tree)).await?.map_err(from_parser)?;
         let params: Vec<(Value, Type)> = params.into_iter().map(|p| (p.value, p.ty)).collect();
         // It can't PREPARE or EXECUTE itself again: the parser takes neither as a statement's text here.
