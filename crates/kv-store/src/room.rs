@@ -9,7 +9,9 @@ pub type Room = Arc<dyn Fn() -> Hold + Send + Sync>;
 
 /// How a transaction's holds grow by so much, when its statement has a say in that: it may have memory kept for it.
 #[derive(Clone)]
-pub struct Grow(pub Arc<dyn Fn(&mut Hold, usize) -> Result<(), Full> + Send + Sync>);
+pub struct Grow(pub Arc<Grows>);
+
+type Grows = dyn Fn(&mut Hold, usize) -> Result<(), Full> + Send + Sync;
 
 impl std::fmt::Debug for Grow {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

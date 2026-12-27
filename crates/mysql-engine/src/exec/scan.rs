@@ -392,6 +392,54 @@ fn beginning(prefix: Vec<u8>, part: &KeyPart, text: &[u8]) -> kv_store::Span {
     kv_store::Span::prefix(key)
 }
 
+/// The ranges of an index that an access reads when all it is asked for is constant; `None` when it isn't, or the table
+/// is in partitions. For the planner, which wants to know how much there is.
+pub fn constant_ranges(table: &Arc<crate::catalog::Table>, index: usize, access: &Access, env: &mut Env) -> Option<Vec<KeyRange>> {
+    if table.partitioning.is_some() {
+        return None;
+    }
+    let rows = Rows::new(table.clone()).ok()?;
+    let e = &rows.indexes[index];
+    let mut each = |list: &[plan::Expr]| list.iter().map(|x| crate::partitions::constant(x, env)).collect::<Option<Vec<Value>>>();
+    let mut given: Vec<(&[plan::Expr], Vec<Value>, Option<&plan::KeyRange>)> = Vec::new();
+    match access {
+        Access::Points(points) => for p in points { given.push((p, each(p)?, None)) },
+        Access::Ranges(list) => for r in list { given.push((&r.prefix, each(&r.prefix)?, Some(r))) },
+        Access::Full | Access::Found(_) => return None,
+    }
+    let mut out = Vec::with_capacity(given.len());
+    for (exprs, values, r) in given {
+        let Some(k) = prefix(&e.span.start, &e.parts, &values, exprs, r.map_or(&[][..], |r| &r.null_safe), env).ok()? else { continue };
+        let Some(r) = r else {
+            out.push(kv_store::Span::prefix(k).into());
+            continue;
+        };
+        let part = e.parts.get(r.prefix.len()).map(|(_, p)| p);
+        if let (Some(like), Some(part)) = (&r.like, part) {
+            let ExprKind::Call { function, args } = &like.kind else { return None };
+            let mut its = vec![Value::Null];
+            for a in &args[1..] {
+                its.push(crate::partitions::constant(a, env)?);
+            }
+            if let Some(text) = function.0.begins(&its, env).ok()? {
+                out.push(beginning(k, part, &text).into());
+            }
+            continue;
+        }
+        let mut bounds = [None, None];
+        for (to, b) in bounds.iter_mut().zip([&r.low, &r.high]) {
+            if let Bound::Included(x) | Bound::Excluded(x) = b {
+                *to = Some((crate::partitions::constant(x, env)?, &x.ty, matches!(b, Bound::Included(_))));
+            }
+        }
+        let [low, high] = bounds;
+        out.extend(range(k, part, low, high, env).ok()?);
+    }
+    out.sort_by(|a, b| a.from.cmp(&b.from));
+    out.dedup();
+    Some(out)
+}
+
 /// The range of the entries that begin with `from`, for those that begin with `to`.
 fn under(r: &KeyRange, from: &[u8], to: &[u8]) -> KeyRange {
     let side = |k: &Bytes| match k.strip_prefix(from) {
