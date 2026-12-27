@@ -128,6 +128,8 @@ pub struct Connection {
     pub read_only: bool,
     /// The most pages that the database may have now.
     pub most: u32,
+    /// A write transaction may begin.
+    pub write: bool,
     /// How long a write waits for the write lock.
     pub lock_wait: Duration,
     /// SQLite is running a statement: SQL it prepares now is its own.
@@ -163,7 +165,7 @@ impl Connection {
     pub fn new(id: u64, socket: Arc<UnixStream>, shared: Arc<Shared>, running: Arc<Running>) -> Self {
         let (lock_wait, most) = (Duration::from_millis(shared.limits.lock_wait_ms), shared.limits.max_pages);
         Connection {
-            id, socket, shared, running, deadline: Instant::now() + Duration::from_secs(60), read_only: false, most, lock_wait, stepping: false, tenant: false, session: false, error: None, pragma: None, cost: Default::default(), version: 0,
+            id, socket, shared, running, deadline: Instant::now() + Duration::from_secs(60), read_only: false, most, write: true, lock_wait, stepping: false, tenant: false, session: false, error: None, pragma: None, cost: Default::default(), version: 0,
             lock: ffi::SQLITE_LOCK_NONE, snapshot: None, pages: 0, dirty: HashMap::new(), staged: HashSet::new(), writer: false, again: false, expected: 0, window: 1,
         }
     }
@@ -419,6 +421,10 @@ impl Connection {
             self.begin();
         }
         if level >= ffi::SQLITE_LOCK_RESERVED && self.lock < ffi::SQLITE_LOCK_RESERVED {
+            if !self.write {
+                self.error = Some(crate::wire::NO_WRITES.into());
+                return ffi::SQLITE_READONLY;
+            }
             if !self.writer && !self.wait_to_write() {
                 return ffi::SQLITE_BUSY;
             }
