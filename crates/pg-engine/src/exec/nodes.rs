@@ -6274,7 +6274,7 @@ fn distinct_presort(plan: &Arc<Plan>, ctx: &ExecCtx) -> Option<BoxNode> {
 
 /// "<" of type `ty` under collation `name` (a nondeterministic DISTINCT's column's order).
 fn lt_under(ty: &crate::types::DataType, name: &str, ctx: &ExecCtx) -> Option<Arc<crate::sql::func::FuncDef>> {
-    let c = crate::types::collation::for_strings(crate::types::collation::by_name(&ctx.catalog(), name)?, ty)?;
+    let c = crate::types::collation::by_name(&ctx.catalog(), name)?;
     let lt = crate::sql::func::resolve_binop("<", ty, ty).ok()?.def;
     Some(Arc::new(crate::sql::func::FuncDef { coll: Some(c), ..(*lt).clone() }))
 }
