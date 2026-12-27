@@ -378,7 +378,7 @@ async fn read_file(db: &Arc<Db>, body: Body) -> Result<(Rewrite, u32), Refused> 
             let mut pages = vec![];
             for _ in 0..whole {
                 let page = have.split_to(PAGE).freeze();
-                count = count.checked_add(1).filter(|n| *n <= db.limits().max_pages).ok_or_else(|| Refused::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "the file is larger than a database may be"))?;
+                count = count.checked_add(1).filter(|n| *n <= db.most_pages()).ok_or_else(|| Refused::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "the file is larger than a database may be"))?;
                 if count == 1 {
                     // (Its header is made whole once the file's length is known.)
                     check_header(&page)?;

@@ -126,6 +126,8 @@ pub struct Connection {
     pub deadline: Instant,
     /// The request may not write.
     pub read_only: bool,
+    /// The most pages that the database may have now.
+    pub most: u32,
     /// How long a write waits for the write lock.
     pub lock_wait: Duration,
     /// SQLite is running a statement: SQL it prepares now is its own.
@@ -159,9 +161,9 @@ const OK: c_int = ffi::SQLITE_OK;
 
 impl Connection {
     pub fn new(id: u64, socket: Arc<UnixStream>, shared: Arc<Shared>, running: Arc<Running>) -> Self {
-        let lock_wait = Duration::from_millis(shared.limits.lock_wait_ms);
+        let (lock_wait, most) = (Duration::from_millis(shared.limits.lock_wait_ms), shared.limits.max_pages);
         Connection {
-            id, socket, shared, running, deadline: Instant::now() + Duration::from_secs(60), read_only: false, lock_wait, stepping: false, tenant: false, session: false, error: None, pragma: None, cost: Default::default(), version: 0,
+            id, socket, shared, running, deadline: Instant::now() + Duration::from_secs(60), read_only: false, most, lock_wait, stepping: false, tenant: false, session: false, error: None, pragma: None, cost: Default::default(), version: 0,
             lock: ffi::SQLITE_LOCK_NONE, snapshot: None, pages: 0, dirty: HashMap::new(), staged: HashSet::new(), writer: false, again: false, expected: 0, window: 1,
         }
     }
@@ -484,7 +486,7 @@ impl Connection {
             "mmap_size" => Some(Some("0".into())),
             "wal_autocheckpoint" => Some(Some("1000".into())),
             "journal_size_limit" => Some(Some("-1".into())),
-            "max_page_count" => Some(Some(self.shared.limits.max_pages.to_string())),
+            "max_page_count" => Some(Some(self.most.to_string())),
             "synchronous" => quiet("2"),
             "cache_size" => quiet("-2000"),
             "temp_store" => quiet("2"),

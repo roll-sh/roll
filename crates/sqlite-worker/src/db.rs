@@ -10,6 +10,7 @@ use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -81,6 +82,8 @@ pub struct Db {
     pool: Arc<Pool>,
     /// For whom what it takes is counted ([`Db::counts_for`]).
     who: Mutex<Who>,
+    /// The most pages it may have now ([`Db::may_grow`]).
+    most: AtomicU32,
     store: store::Db,
     slots: Arc<Semaphore>,
     state: Mutex<In>,
@@ -118,6 +121,13 @@ struct In {
     closed: bool,
 }
 
+impl In {
+    /// The database's size.
+    fn pages(&self) -> u32 {
+        self.snapshots.values().next_back().expect("there is always one").pages()
+    }
+}
+
 /// A connection in the worker.
 struct Link {
     id: u64,
@@ -144,7 +154,7 @@ impl Db {
         let newest = store.snapshot()?;
         let state = In { worker: None, idle: vec![], snapshots: BTreeMap::from([(newest.version(), newest)]), next: 1, users: 0, awake: 0, last_used: Instant::now(), closed: false };
         let slots = Arc::new(Semaphore::new(pool.cfg.limits.connections as usize));
-        Ok(Arc::new(Db { pool: pool.clone(), who: Mutex::new(who), store, slots, state: Mutex::new(state), starting: Arc::default(), commits: Default::default(), used: Notify::new(), meter: Box::new(meter) }))
+        Ok(Arc::new(Db { pool: pool.clone(), who: Mutex::new(who), most: AtomicU32::new(pool.cfg.limits.max_pages), store, slots, state: Mutex::new(state), starting: Arc::default(), commits: Default::default(), used: Notify::new(), meter: Box::new(meter) }))
     }
 
     /// For whom what this database takes is held.
@@ -170,6 +180,23 @@ impl Db {
     /// Count pages that were read for a client without SQLite: a dump.
     pub fn read_pages(&self, pages: usize) {
         (self.meter)(Used { rows_read: pages as u64 * ROWS_A_PAGE, ..Used::default() });
+    }
+
+    /// Whether it may get larger than it is. If not, SQLite says `SQLITE_FULL` to what needs more pages; reads, deletes and drops go
+    /// on, and what those free can be written again. From the next statement on, for as long as this is open.
+    pub fn may_grow(&self, grow: bool) {
+        let max = self.limits().max_pages;
+        if grow {
+            self.most.store(max, Relaxed);
+        } else if self.most_pages() == max {
+            // (A delete may need a page before it frees some.)
+            self.most.store(self.state.lock().pages().saturating_add(16).min(max - 1), Relaxed);
+        }
+    }
+
+    /// The most pages it may have now.
+    pub fn most_pages(&self) -> u32 {
+        self.most.load(Relaxed)
     }
 
     pub fn limits(&self) -> &crate::Limits {
@@ -324,6 +351,10 @@ impl Db {
         let max = self.pool.cfg.limits.max_pages;
         if count == 0 || count > max {
             return Ok(Err(format!("the database would be larger than {} MB", (max as u64 * PAGE as u64) >> 20)));
+        }
+        // (SQLite said so already, unless it's not itself any more.)
+        if count > self.most_pages() && count > self.state.lock().pages() {
+            return Ok(Err(wire::FULL.into()));
         }
         let (writer, pages) = match (writer, images(pages, raw, count)) {
             (Ok(w), Ok(p)) => (w, p),
@@ -615,13 +646,13 @@ impl Conn {
         self.room = usize::try_from(bounds.answer_bytes).unwrap_or(usize::MAX);
         self.need(FRAME, Instant::now() + self.user.0.pool.cfg.wait).await?;
         let fresh = std::mem::take(&mut self.fresh);
-        self.request(ToWorker::Execute { statement, bounds, fresh }, bounds).await
+        self.request(ToWorker::Execute { statement, bounds, fresh, most: self.user.0.most_pages() }, bounds).await
     }
 
     /// Run every statement of a text; the first that fails ends it.
     pub async fn sequence(&mut self, sql: String, bounds: Bounds) -> Result<Ran, Error> {
         let fresh = std::mem::take(&mut self.fresh);
-        self.request(ToWorker::Sequence { sql, bounds, fresh }, bounds).await?;
+        self.request(ToWorker::Sequence { sql, bounds, fresh, most: self.user.0.most_pages() }, bounds).await?;
         match self.done().await? {
             Done::Ran(ran) => Ok(ran),
             Done::Described(_) => Err(self.lose()),
