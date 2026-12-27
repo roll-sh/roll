@@ -6,6 +6,10 @@ SELECT SQL_CALC_FOUND_ROWS id FROM t WHERE n > ? ORDER BY id LIMIT ?;
 SELECT FOUND_ROWS();
 -- with: 1, 0
 SELECT id, LAG(n, ?, ?) OVER (ORDER BY id) l FROM t ORDER BY id;
+-- with: '1', '0'
+SELECT id, LAG(n, ?, ?) OVER (ORDER BY id) l FROM t ORDER BY id;
+-- with: '2'
+SELECT id, NTH_VALUE(n, ?) OVER (ORDER BY id) l FROM t ORDER BY id;
 -- with: 1, '0'
 SELECT id, LEAD(n, ?, ?) OVER (ORDER BY id) l FROM t ORDER BY id;
 -- with: 2
