@@ -21,6 +21,9 @@ use std::sync::{Arc, Mutex};
 #[derive(Default)]
 pub struct Looks {
     asked: Mutex<Vec<(Vec<kv_store::KeyRange>, Option<Looked>)>>,
+    /// Of a query. A change passes rows in order only where that locks fewer: the server asks an index for the ones that
+    /// fit, so it never waits for a row of another queue that somebody has locked. A query of its does.
+    query: bool,
     /// The transaction lets go of rows that don't fit (READ COMMITTED): passing them keeps nobody else from them.
     lets_go: bool,
 }
@@ -33,8 +36,8 @@ pub struct Looked {
 }
 
 impl Looks {
-    pub fn new(lets_go: bool) -> Looks {
-        Looks { asked: Mutex::default(), lets_go }
+    pub fn new(query: bool, lets_go: bool) -> Looks {
+        Looks { asked: Mutex::default(), query, lets_go }
     }
 
     /// So many; `None` the first time.
@@ -839,16 +842,17 @@ fn item_node(f: &From, i: usize, conditions: Vec<Expr>, known: &BTreeSet<usize>,
                 about = counted.iter().map(hold).reduce(f64::min);
             }
             let narrow = choices.iter().any(|c| !full(c));
-            let lets_go = f.looks.as_ref().is_some_and(|(looks, _)| looks.lets_go);
+            let (query, lets_go) = f.looks.as_ref().map_or((false, false), |(looks, _)| (looks.query, looks.lets_go));
             let asked = choices.iter().filter(|c| !c.stops).map(|c| c.reads).reduce(f64::min).unwrap_or(f64::MAX);
             let locks = |c: &Choice| match (f.limit.filter(|_| c.stops), about) {
                 (Some(l), Some(about)) => {
                     let worst = (c.reads - about.min(c.reads) + l).min(c.reads);
-                    match lets_go && worst <= 3.0 * asked {
+                    match query {
                         // It takes time to pass rows, but no locks: as long as that isn't much more than the other way.
-                        true => l.min(worst),
+                        true if lets_go && worst <= 3.0 * asked => l.min(worst),
                         // Where it is about the same at worst, it is mostly less.
-                        false => worst * 0.9,
+                        true => worst * 0.9,
+                        false => worst,
                     }
                 }
                 (Some(l), None) if !narrow => l.min(c.reads),

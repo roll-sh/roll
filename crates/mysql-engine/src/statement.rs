@@ -374,7 +374,8 @@ impl Session {
         // Nor does LOCK TABLES say anything of what one is made of: `SHOW FIELDS FROM v` with `v` locked.
         let unlocked = TableLocks::default();
         let grown = self.grown.mark();
-        let (looks, mut looked) = (Arc::new(crate::planner::Looks::new(matches!(self.level_now()?, Isolation::ReadCommitted | Isolation::ReadUncommitted))), false);
+        let lets_go = matches!(self.level_now()?, Isolation::ReadCommitted | Isolation::ReadUncommitted);
+        let (looks, mut looked) = (Arc::new(crate::planner::Looks::new(matches!(what, What::Query(_)), lets_go)), false);
         let mut assigns = false;
         loop {
             for ranges in looks.wanted() {

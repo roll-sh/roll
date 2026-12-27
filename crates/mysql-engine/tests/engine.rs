@@ -2243,6 +2243,30 @@ async fn an_empty_queue_locks_nobodys_rows() {
     assert!(wrong.is_empty(), "{wrong}");
 }
 
+/// A worker's change doesn't wait for a job of another queue that somebody has locked, though it is the first in the order
+/// asked for: 8.4.13 goes by the index of the queue. (Its SELECT ... FOR UPDATE goes in order there, and waits.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_doesnt_wait_for_a_job_of_another_queue() {
+    let s = Server::start().await;
+    let (mut c, mut other) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    let mut wrong = String::new();
+    for of in [2, 20] {
+        c.run(&format!("CREATE TABLE j (id INT PRIMARY KEY, q VARCHAR(9), at INT, tries INT DEFAULT 0, KEY (q), KEY (at)); INSERT INTO j (id, q, at) SELECT n, IF(n % {of} = 1, 'mail', 'sms'), n FROM (WITH RECURSIVE s AS (SELECT 0 n UNION ALL SELECT n + 1 FROM s WHERE n < 399) SELECT n FROM s) d; ANALYZE TABLE j")).await;
+        c.run("BEGIN; SELECT id FROM j WHERE id = 0 FOR UPDATE").await;
+        for level in ["REPEATABLE READ", "READ COMMITTED"] {
+            for sql in ["UPDATE j SET tries = 1 WHERE q = 'mail' ORDER BY at LIMIT 1", "DELETE FROM j WHERE q = 'mail' ORDER BY at LIMIT 1"] {
+                let said = other.run(&format!("SET innodb_lock_wait_timeout = 1; SET SESSION TRANSACTION ISOLATION LEVEL {level}; BEGIN; {sql}")).await;
+                other.run("ROLLBACK").await;
+                if !said.ends_with("ok 1") {
+                    wrong += &format!("one of {of}, {level}: {sql}: {said}\n");
+                }
+            }
+        }
+        c.run("ROLLBACK; DROP TABLE j").await;
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
 /// A number that a CAST can't hold is an error of whatever changes rows, wherever the CAST stands.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cast_out_of_range_ends_a_change() {
