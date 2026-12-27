@@ -10,6 +10,7 @@ use crate::error::{EsError, EsResult};
 use crate::json::{Map, Number, Value};
 use crate::obj;
 use crate::query::{Token, XParser};
+use search_index::query::multiterm::past_every_term;
 use search_index::spell::{SpellOptions, StringDistance, SuggestMode, SuggestSort};
 
 fn f(m: &Map, k: &str) -> Option<f64> {
@@ -548,6 +549,8 @@ fn completion_suggest(targets: &[Target], prefix: &str, c: &Map, opts: &super::h
             (edits, prefix_len, min_len, transpositions)
         });
         let results = match fuzzy_params {
+            // Nothing suggested is as long as that.
+            Some((edits, ..)) if past_every_term(key.len(), edits as u32) => Vec::new(),
             Some((edits, prefix_len, min_len, transpositions)) if key.len() > prefix_len && key.len() >= min_len => {
                 let text = String::from_utf8_lossy(&key).into_owned();
                 let aut = search_codec::automaton::dfa::Dfa::levenshtein(&text, edits as u32, prefix_len, transpositions);

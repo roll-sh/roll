@@ -270,6 +270,9 @@ ranked in the README's [Next](README.md#next), item 37.
   whatever the field's format (`date_numeric_query_value.json`), OpenSearch 3.9.0 reads its
   digits through the field's format, so `gte: 2019` on a default date field is the year 2019
   and a `yyyy-MM-dd` field refuses `3` (`os_date_numeric_query_value.json`).
+- A `terms` query's bitmap (`"value_type": "bitmap"`): roll counts its numbers against
+  `index.max_terms_count` (at most 10,000,000 of them, however high it's set), and refuses one
+  whose runs overlap or aren't sorted.
 - Index State Management (`_plugins/_ism/*` and `_opendistro/_ism/*`): policy CRUD with the
   plugin's normalized form, sequence-number concurrency and every validation message,
   `ism_template` conflicts and auto-management of new indices and backing indices, and
@@ -277,7 +280,8 @@ ranked in the README's [Next](README.md#next), item 37.
   `os_ism.json` (115 steps from a fresh OpenSearch 3.9.0). Every cluster state change is
   swept like the plugin's coordinator (resized, restored, rolled-over and data stream indices
   are managed or released; templates apply to indices created after their last update;
-  exclusion patterns; the restricted config index), templates are validated and conflict
+  exclusion patterns; the restricted config index), templates are validated (a pattern over 255
+  bytes is refused too, roll's own bound: an index's name is no longer) and conflict
   checked by pattern-automaton intersection, explain-all and the policy list honour
   `size`/`from`/`sortField`/`sortOrder`/`queryString` with the plugin's errors, and the action
   parsers' validations match (`os_fixes_r4.json`, 363 steps). Policies run: a job scheduler
@@ -2759,6 +2763,12 @@ Checked against Elasticsearch 9.5.5 (captures in
   budget). Stored `_tasks` results hold at most 64 MiB per cluster on `request` and the node's
   budget (a by-query result keeps its first 100 `failures`, with `failures_truncated` counting
   the rest).
+- What a search's `terms` queries hold beyond their request (a looked-up document and its values,
+  a bitmap's numbers, a `flattened` field's key before each value) is charged to `request` until
+  the search is answered.
+- What matching a wildcard, a regular expression, a fuzzy word or a term in any case takes is
+  charged to `request` before it's built and until the search is answered, in a query, a
+  suggester and ES|QL's `LIKE` and `RLIKE`.
 - roll's differences in the `request` breaker, because one node serves many clusters:
   - everything charged to it (aggregations, ES|QL, kept results and contexts, buffered
     `_msearch` responses, snapshot transfers) is also charged to the node's budget, which only

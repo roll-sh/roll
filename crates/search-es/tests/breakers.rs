@@ -173,6 +173,59 @@ async fn esql_trips_the_request_breaker_and_gives_its_memory_back() {
     assert_eq!(at(&stats, "nodes.*.breakers.request.estimated_size_in_bytes").as_i64(), Some(0), "{stats:?}");
 }
 
+/// What a wildcard, a regular expression or a fuzzy word takes to match is charged, in a query
+/// and in a suggester, and given back once the search is answered.
+#[tokio::test]
+async fn a_searchs_automata_are_charged_until_its_answered() {
+    let c = Cluster::open(ClusterConfig::new("automata"), Arc::new(MemoryStore::new())).await.unwrap();
+    call(&c, "PUT", "/docs", Some(br#"{"mappings":{"properties":{"k":{"type":"keyword"},"c":{"type":"completion"}}}}"#)).await;
+    let (s, v) = call(&c, "POST", "/docs/_doc?refresh=true", Some(br#"{"k":"elasticsearch","c":"elasticsearch"}"#)).await;
+    assert_eq!(s, 201, "{v:?}");
+    let search = async |body: &str| call(&c, "POST", "/docs/_search?request_cache=false", Some(body.as_bytes())).await;
+    for limit in ["null", "\"1kb\""] {
+        let body = format!(r#"{{"persistent":{{"indices.breaker.request.limit":{limit}}}}}"#);
+        assert_eq!(call(&c, "PUT", "/_cluster/settings", Some(body.as_bytes())).await.0, 200);
+        assert_eq!(search(r#"{"query":{"term":{"k":"elasticsearch"}}}"#).await.0, 200);
+        for body in [
+            r#"{"query":{"fuzzy":{"k":{"value":"elasticsaerch","fuzziness":2}}}}"#,
+            r#"{"query":{"wildcard":{"k":"elastic*r?h"}}}"#,
+            r#"{"query":{"bool":{"filter":{"regexp":{"k":"elastic(search|al)"}}}}}"#,
+            r#"{"query":{"term":{"k":{"value":"ElasticSearch","case_insensitive":true}}}}"#,
+            r#"{"query":{"query_string":{"query":"k:elasticsaerch~2","lenient":true}}}"#,
+            r#"{"suggest":{"s":{"text":"elasticsaerch","term":{"field":"k"}}}}"#,
+            r#"{"suggest":{"s":{"prefix":"elasticsaer","completion":{"field":"c","fuzzy":{"fuzziness":2}}}}}"#,
+        ] {
+            let (s, v) = search(body).await;
+            match limit {
+                "null" => assert!(s == 200 && v.to_json().contains("\"elasticsearch\""), "{body}: {s} {v:?}"),
+                _ => assert!(s == 429 && v.to_json().contains("data for [<automaton>] would be"), "{body}: {s} {v:?}"),
+            }
+        }
+    }
+    let (_, stats) = call(&c, "GET", "/_nodes/stats/breaker?filter_path=nodes.*.breakers.request", None).await;
+    assert_eq!(at(&stats, "nodes.*.breakers.request.estimated_size_in_bytes").as_i64(), Some(0), "{stats:?}");
+}
+
+/// A percolate there was no room for leaves nothing behind: the next one finds its matches.
+#[tokio::test]
+async fn a_percolate_without_room_is_whole_the_next_time() {
+    let c = Cluster::open(ClusterConfig::new("percolated"), Arc::new(MemoryStore::new())).await.unwrap();
+    call(&c, "PUT", "/alerts", Some(br#"{"mappings":{"properties":{"q":{"type":"percolator"},"k":{"type":"keyword"}}}}"#)).await;
+    let stored = br#"{"q":{"query_string":{"query":"k:elastic*r?h","lenient":true}}}"#;
+    let (s, v) = call(&c, "POST", "/alerts/_doc?refresh=true", Some(stored)).await;
+    assert_eq!(s, 201, "{v:?}");
+    let body = br#"{"query":{"percolate":{"field":"q","document":{"k":"elasticsearch"}}}}"#;
+    for (limit, matches) in [("\"4kb\"", None), ("null", Some(1))] {
+        let set = format!(r#"{{"persistent":{{"indices.breaker.request.limit":{limit}}}}}"#);
+        assert_eq!(call(&c, "PUT", "/_cluster/settings", Some(set.as_bytes())).await.0, 200);
+        let (s, v) = call(&c, "POST", "/alerts/_search?request_cache=false", Some(body)).await;
+        match matches {
+            None => assert!(s == 429 && v.to_json().contains("data for [<automaton>] would be"), "{s} {v:?}"),
+            some => assert_eq!((s, at(&v, "hits.total.value").as_i64()), (200, some), "{v:?}"),
+        }
+    }
+}
+
 /// A `-1` request limit on a cluster of a node with `node`'s budget, held to 1gb (far above the
 /// node's budget: only the node can refuse), with 15,000 distinct keywords in `ids` (their terms
 /// aggregation needs more than 512 KiB: 50,000 of them tripped 2 MiB).

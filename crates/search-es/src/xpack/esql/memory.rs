@@ -91,6 +91,15 @@ impl Memory {
         }
     }
 
+    /// Runs `f` with the automata it builds charged to the query's breaker
+    /// ([`crate::breaker::charging_automata`]).
+    pub fn charging_automata<T>(&self, f: impl FnOnce() -> T) -> EsResult<T> {
+        match &self.0 {
+            Some(a) => crate::breaker::charging_automata(|| a.request.clone(), f),
+            None => Ok(f()),
+        }
+    }
+
     /// A structure of `bytes`, charged under `label` until the [`Held`] drops.
     pub fn hold(&self, bytes: usize, label: &'static str) -> EsResult<Held> {
         let mut h = Held { mem: self.clone(), bytes: 0, label };
