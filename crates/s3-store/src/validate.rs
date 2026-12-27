@@ -43,11 +43,11 @@ pub fn bucket_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Bucket names starting with this are code previews' hostnames on the user-content domain
-/// (`chg-<id>.roll.site`), which serves buckets at `<bucket>.roll.site` too: no bucket may take
+/// Bucket names starting with these are previews' hostnames on the user-content domain (code's
+/// `chg-<id>.roll.site`, sandboxes' `sbx-<machine>-<port>.roll.site`), which serves buckets at `<bucket>.roll.site` too: no bucket may take
 /// one. (Only roll's own buckets: names of buckets elsewhere, such as replication targets, are
 /// S3's to judge.)
-pub const PREVIEW_PREFIX: &str = "chg-";
+pub const PREVIEW_PREFIXES: [&str; 2] = ["chg-", "sbx-"];
 
 /// Bucket names starting with this are roll apps' own (the build layer cache), in the
 /// deployment's own account: no other account may take one first, or the name would be theirs.
@@ -57,8 +57,8 @@ pub const APPS_PREFIX: &str = "roll-apps-";
 /// branched) in the deployment's own account (`own`) or another: S3's rules are checked by the
 /// caller; this is roll's own reservation.
 pub fn new_bucket_name(name: &str, own: bool) -> Result<()> {
-    if name.starts_with(PREVIEW_PREFIX) {
-        return Err(StoreError::InvalidBucketName(format!("{name:?}: names starting with {PREVIEW_PREFIX} are reserved (code previews)")));
+    if let Some(p) = PREVIEW_PREFIXES.iter().find(|p| name.starts_with(**p)) {
+        return Err(StoreError::InvalidBucketName(format!("{name:?}: names starting with {p} are reserved (previews)")));
     }
     if !own && name.starts_with(APPS_PREFIX) {
         return Err(StoreError::InvalidBucketName(format!("{name:?}: names starting with {APPS_PREFIX} are reserved (roll apps)")));
@@ -237,7 +237,7 @@ mod tests {
             assert!(bucket_name(bad).is_err(), "{bad}");
         }
         // Previews' hostnames are reserved for new buckets only.
-        assert!(bucket_name("chg-1a2b").is_ok() && new_bucket_name("chg-1a2b", true).is_err());
+        assert!(bucket_name("chg-1a2b").is_ok() && new_bucket_name("chg-1a2b", true).is_err() && new_bucket_name("sbx-7f3k-3000", true).is_err());
         assert!(new_bucket_name("chgx", false).is_ok() && new_bucket_name("my-chg-1", false).is_ok());
         // roll apps' names are the deployment's own account's alone.
         assert!(new_bucket_name("roll-apps-build-layers", true).is_ok() && new_bucket_name("roll-apps-build-layers", false).is_err());

@@ -35,6 +35,7 @@ pub mod api;
 pub mod billing;
 pub mod docker;
 pub mod machines;
+pub mod ports;
 mod reconcile;
 pub mod store;
 mod wake;

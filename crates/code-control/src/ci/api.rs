@@ -144,10 +144,12 @@ impl Code {
         let usage = self.ci_usage_of(&r.owner_id, &name);
         let number = self.db.create_ci_runs(&r.id, &usage, std::slice::from_ref(&new))?.into_iter().next().ok_or_else(|| Error::Internal(anyhow::anyhow!("no record made")))?;
         self.db.audit(&r.id, &by, "ci_rerun", &json!({ "run": number, "of": row.number, "check": row.check, "change": c.id }))?;
+        // Read before the run starts: what's answered is its record, queued.
+        let made = self.db.ci_run(&r.id, number);
         let code = self.clone();
         let (repo, check) = (r.clone(), row.check.clone());
         tokio::spawn(async move { code.rerun_now(repo, c, cs, check, by, number).await });
-        let made = self.db.ci_run(&r.id, number)?.ok_or_else(|| Error::NotFound(format!("run {number}")))?;
+        let made = made?.ok_or_else(|| Error::NotFound(format!("run {number}")))?;
         Ok(self.run_view(r, &made))
     }
 

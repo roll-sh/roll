@@ -18,11 +18,9 @@
 //!   previous owner's writes fail from then on (`nosql_storage::manifest::Fenced`).
 
 use crate::control::Control;
-use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::StatusCode;
 use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use nosql_server::conn::{Accepted, Io};
@@ -74,17 +72,11 @@ impl Residence for Held {
     }
 }
 
-/// How long a request waits for a database that's moving: a lease, two sweeps and a margin.
-fn ride_out(cluster: &Cluster) -> Duration {
-    let c = cluster.config();
-    c.lease_ttl + c.sweep_every * 2 + Duration::from_secs(1)
-}
-
 impl nosql_server::Fleet for NosqlFleet {
     fn locate<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Located> {
         Box::pin(async move {
             let key = key(id);
-            let deadline = tokio::time::Instant::now() + ride_out(&self.cluster);
+            let deadline = tokio::time::Instant::now() + self.cluster.ride_out();
             loop {
                 let wait = match self.cluster.route_async(&key).await {
                     Ok(Route::Local(g)) => return Located::Here(Box::new(Held(g))),
@@ -247,18 +239,6 @@ fn db_in_path(path: &str) -> Option<&str> {
     (!id.is_empty()).then_some(id)
 }
 
-/// Request bodies up to this size are kept so a request can be routed again.
-const RETRY_BODY: usize = 4 << 20;
-
-/// How long to wait before routing again, if `resp` says nothing ran.
-fn unavailable_for(resp: &Response) -> Option<Duration> {
-    if resp.status() != StatusCode::SERVICE_UNAVAILABLE {
-        return None;
-    }
-    let ms = resp.headers().get("x-roll-code-unavailable")?.to_str().ok()?.parse::<u64>().ok()?;
-    Some(Duration::from_millis(ms))
-}
-
 /// Middleware on `/v1/nosql` (in a cluster): requests about one database run on its owner.
 /// Global routes (the list, creating, info) run where they arrive, as does a database that
 /// doesn't exist (its 404).
@@ -266,56 +246,7 @@ pub async fn route(State(control): State<Arc<Control>>, req: Request, next: Next
     let Some(cluster) = control.cluster().cloned() else { return next.run(req).await };
     let Some(named) = db_in_path(req.uri().path()) else { return next.run(req).await };
     let Ok(d) = control.get(&urlencoding::decode(named).map(|s| s.into_owned()).unwrap_or_else(|_| named.to_string())) else { return next.run(req).await };
-    dispatch(&cluster, &key(&d.id), req, move |req| next.run(req)).await
-}
-
-/// Run `req` on the owner of `key`, riding out moves for about a lease when its body is small
-/// enough to send again. `local` runs it here.
-async fn dispatch<F, Fut>(cluster: &Arc<Cluster>, key: &str, req: Request, local: F) -> Response
-where
-    F: FnOnce(Request) -> Fut + Clone,
-    Fut: Future<Output = Response>,
-{
-    if let Some(from) = req.extensions().get::<roll_cluster::Forwarded>().map(|f| f.node.clone()) {
-        // Never back to where it came from: the two nodes disagree for a moment.
-        if let Ok(Route::Forward(n)) = cluster.route_async(key).await
-            && n.id == from
-        {
-            cluster.forget(key);
-            return roll_cluster::unavailable(Duration::from_millis(50));
-        }
-    }
-    let run = |local: F| move |req: Request, guard: Guard| async move {
-        let resp = local(req).await;
-        drop(guard);
-        resp
-    };
-    let small = http_body::Body::size_hint(req.body()).exact().is_some_and(|n| n <= RETRY_BODY as u64);
-    if roll_cluster::hops(&req) > 0 || !small {
-        return cluster.dispatch(key, req, run(local)).await;
-    }
-    let (parts, body) = req.into_parts();
-    let body = match axum::body::to_bytes(body, RETRY_BODY).await {
-        Ok(b) => b,
-        Err(e) => return (StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({ "error": format!("reading the request body: {e}") }))).into_response(),
-    };
-    let deadline = tokio::time::Instant::now() + ride_out(cluster);
-    loop {
-        let req = Request::from_parts(parts.clone(), Body::from(body.clone()));
-        let resp = cluster.dispatch(key, req, run(local.clone())).await;
-        let wait = match unavailable_for(&resp) {
-            Some(w) => w,
-            None if resp.status() == StatusCode::LOOP_DETECTED => {
-                cluster.forget(key);
-                Duration::from_millis(50)
-            }
-            None => return resp,
-        };
-        if tokio::time::Instant::now() + wait >= deadline {
-            return resp;
-        }
-        tokio::time::sleep(wait.min(cluster.config().max_retry_wait).max(Duration::from_millis(20))).await;
-    }
+    cluster.dispatch_waiting(&key(&d.id), req, move |req| next.run(req)).await
 }
 
 /// Where forwarded Alternator requests arrive on the owner.
@@ -357,7 +288,7 @@ async fn route_alternator(State(control): State<Arc<Control>>, req: Request, nex
     parts.uri = format!("{ALTERNATOR_INTERNAL}{path}{query}").parse().unwrap_or(original.clone());
     parts.extensions.remove::<axum::extract::OriginalUri>();
     let req = Request::from_parts(parts, body);
-    dispatch(&cluster, &key(&spec.id), req, move |mut req: Request| {
+    cluster.dispatch_waiting(&key(&spec.id), req, move |mut req: Request| {
         *req.uri_mut() = original;
         next.run(req)
     })

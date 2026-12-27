@@ -227,12 +227,15 @@ impl Lazy {
                 Some((plan, exprs)) => (plan, Some(exprs)),
                 None => ((*self.plan).clone(), None),
             };
-            if let Some((scan, qual, limit)) = split_qual(&plan, false) {
+            if let Some((scan, qual, limit)) = split_qual(&plan, false, ctx) {
                 self.qual = Some(qual);
                 self.qual_limit = limit;
                 self.project = exprs;
                 self.plan = Arc::new(scan);
-            } else if let Some(exprs) = exprs {
+            } else if let Some(exprs) = exprs
+                // (A volatile LIMIT stays in one place: it runs once.)
+                && !matches!(&plan, Plan::Limit { limit: Some(l), .. } if crate::sql::paths::expr_volatile_deep(l))
+            {
                 if let Plan::Limit { limit, .. } = &plan {
                     self.window = limit.clone();
                 }
@@ -413,6 +416,7 @@ fn split_target(plan: &Plan) -> Option<(Plan, Vec<Expr>)> {
 fn split_qual(
     plan: &Plan,
     under_limit: bool,
+    #[cfg_attr(not(debug_assertions), allow(unused))] ctx: &ExecCtx,
 ) -> Option<(Plan, Expr, Option<(Option<Expr>, Option<Expr>)>)> {
     let leaf = |p: &Plan| {
         matches!(p, Plan::FunctionScan { .. } | Plan::Values { .. })
@@ -425,8 +429,12 @@ fn split_qual(
                 && s.sample.is_none()
                 && (s.limit.is_none() || under_limit) =>
         {
+            #[cfg(debug_assertions)]
+            crate::sql::binder::optimize::check_security_order(&ctx.catalog(), s).ok()?;
             let mut s = s.clone();
+            // (Asked over the scan, in its order: the scan has no conditions left, a policy's neither.)
             let qual = s.filter.take()?;
+            s.secured = None;
             s.limit = None;
             Some((Plan::Scan(s), qual, None))
         }
@@ -440,7 +448,7 @@ fn split_qual(
             with_ties: None,
             sorted: _,
         } if !under_limit => {
-            let (scan, qual, _) = split_qual(input, true)?;
+            let (scan, qual, _) = split_qual(input, true, ctx)?;
             Some((scan, qual, Some((limit.clone(), offset.clone()))))
         }
         _ => None,
@@ -1003,10 +1011,8 @@ impl Cursor {
                     return Ok(None);
                 }
             }
-            if matches!(
-                crate::sql::expr::eval(qual, &self.rows[self.pos - 1], ctx)?,
-                Value::Bool(true)
-            ) {
+            // (As a scan checks them: the first that isn't true ends it, a NULL too.)
+            if crate::sql::expr::eval_bool(qual, &self.rows[self.pos - 1], ctx)? {
                 break;
             }
         }
@@ -1586,7 +1592,9 @@ fn keyed_scan(plan: &Plan) -> Option<(Plan, usize)> {
                 s.with_key = true;
                 let key = s.table.columns.len();
                 if s.sys {
-                    s.filter = s.filter.as_ref().map(|f| f.clone().remap_cols(&|i| if i >= key { i + 1 } else { i }));
+                    let shift = |f: &Expr| f.clone().remap_cols(&|i| if i >= key { i + 1 } else { i });
+                    s.filter = s.filter.as_ref().map(shift);
+                    s.secured = s.secured.as_ref().map(|l| std::sync::Arc::new(l.iter().map(|l| l.iter().map(shift).collect()).collect()));
                 }
                 let sys = s.sys;
                 Some((Plan::Scan(s), key, sys))
@@ -1716,6 +1724,7 @@ pub fn keyed_plan(plan: &Plan) -> Option<(Plan, u32)> {
                 let sh = s.sys.then_some(key);
                 if sh.is_some() {
                     s.filter = s.filter.as_ref().map(|f| fix(f, sh));
+                    s.secured = s.secured.as_ref().map(|l| std::sync::Arc::new(l.iter().map(|l| l.iter().map(|f| fix(f, sh)).collect()).collect()));
                     s.access = match &s.access {
                         crate::sql::plan::Access::Tid { quals, removed } => {
                             crate::sql::plan::Access::Tid {
@@ -1821,6 +1830,7 @@ pub fn keyed_plan(plan: &Plan) -> Option<(Plan, u32)> {
                         inh: inh.clone(),
                         alias: None,
                         pw: None,
+                        tree: None,
                     },
                     oid,
                     key,
@@ -2018,6 +2028,7 @@ fn marked_keyed_plan(plan: &Plan) -> Option<(Plan, u32)> {
                         inh: inh.clone(),
                         alias: None,
                         pw: None,
+                        tree: None,
                     },
                     map,
                     keys,

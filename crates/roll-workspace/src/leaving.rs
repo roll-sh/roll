@@ -4,8 +4,8 @@
 //!
 //! A thing is in its home; one with no home is in every project whose canvas it's on. A card of
 //! something at home elsewhere only shows it, so taking that card away takes nothing out. Taking the
-//! card off the home's own canvas does: a token's rules go by the canvas (`roll_access`'s
-//! `resource_with`). A service is in the project roll apps keeps it in and an MCP upstream only in
+//! card off the home's own canvas counts as leaving though a guardrail goes by the home too
+//! (`roll_auth::scope::Resource::home`): servers from before that went by the canvas alone. A service is in the project roll apps keeps it in and an MCP upstream only in
 //! its home, whatever canvas shows them.
 
 use crate::{Kind, Refusal, Result, Workspace};

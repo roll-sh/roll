@@ -1,0 +1,850 @@
+> create extension btree_gist
+-- CREATE EXTENSION
+
+> create role a370_lr
+-- CREATE ROLE
+
+> grant usage, create on schema public to a370_lr
+-- GRANT
+
+> create function st(who text, q text) returns text language plpgsql as $$ declare d text; m text; c text; begin execute 'set local role ' || who; begin execute q; m := 'no error'; exception when others then get stacked diagnostics d = pg_exception_detail, m = message_text, c = pg_exception_context; end; reset role; return m || ' | ' || coalesce(nullif(d, ''), '-'); end $$
+-- CREATE FUNCTION
+
+> create table un (a int primary key, b int unique, s text)
+-- CREATE TABLE
+
+> create unique index un_e on un (lower(s))
+-- CREATE INDEX
+
+> insert into un values (1, 1, 'Secret')
+-- INSERT 0 1
+
+> create table un2 (a int, b int, primary key (a, b))
+-- CREATE TABLE
+
+> insert into un2 values (1, 1)
+-- INSERT 0 1
+
+> create table ex (a int, b int, exclude using btree (a with =))
+-- CREATE TABLE
+
+> insert into ex values (1, 5)
+-- INSERT 0 1
+
+> create table ex2 (a int, b int, exclude using btree ((a + 1) with =))
+-- CREATE TABLE
+
+> insert into ex2 values (1, 5)
+-- INSERT 0 1
+
+> create table ck (a int check (a > 0), b int not null, c int, g int generated always as (c * 2) stored)
+-- CREATE TABLE
+
+> create table pk (a int primary key, b int)
+-- CREATE TABLE
+
+> create table fk (a int references pk, b int)
+-- CREATE TABLE
+
+> insert into pk values (1, 1), (2, 2)
+-- INSERT 0 2
+
+> insert into fk values (1, 1)
+-- INSERT 0 1
+
+> create table pk2 (a int, b int, primary key (a, b))
+-- CREATE TABLE
+
+> create table fk2 (a int, b int, foreign key (a, b) references pk2)
+-- CREATE TABLE
+
+> insert into pk2 values (1, 1)
+-- INSERT 0 1
+
+> insert into fk2 values (1, 1)
+-- INSERT 0 1
+
+> create table pt (a int, b int, c int) partition by range (a, b)
+-- CREATE TABLE
+
+> create table pt1 partition of pt for values from (0, 0) to (10, 0)
+-- CREATE TABLE
+
+> create table pe (a int, b int) partition by list ((a + 1))
+-- CREATE TABLE
+
+> create table pe1 partition of pe for values in (2)
+-- CREATE TABLE
+
+> create table sp (a int, b int) partition by list (a)
+-- CREATE TABLE
+
+> create table sp1 partition of sp for values in (1) partition by list (b)
+-- CREATE TABLE
+
+> create table sp11 partition of sp1 for values in (1)
+-- CREATE TABLE
+
+> create table base (a int, b int, c int)
+-- CREATE TABLE
+
+> insert into base values (1, 1, 1)
+-- INSERT 0 1
+
+> create view cv as select a, b from base where a > 0 with check option
+-- CREATE VIEW
+
+> create view cvo as select a, b, c from base where a > 0 with check option
+-- CREATE VIEW
+
+> create table du (a int, b int)
+-- CREATE TABLE
+
+> insert into du values (1, 7), (1, 8)
+-- INSERT 0 2
+
+> create domain dom as int check (value > 0)
+-- CREATE DOMAIN
+
+> create table defr (a int, b int, unique (a) deferrable initially deferred)
+-- CREATE TABLE
+
+> insert into defr values (1, 1)
+-- INSERT 0 1
+
+> create table defi (a int, b int, unique (a) deferrable)
+-- CREATE TABLE
+
+> insert into defi values (1, 1), (2, 2)
+-- INSERT 0 2
+
+> create table ovl (k int, r int4range, primary key (k, r without overlaps))
+-- CREATE TABLE
+
+> insert into ovl values (1, '[1,5)')
+-- INSERT 0 1
+
+> create table rls (a int primary key, b int check (b > 0))
+-- CREATE TABLE
+
+> insert into rls values (1, 1)
+-- INSERT 0 1
+
+> alter table rls enable row level security
+-- ALTER TABLE
+
+> create policy p on rls using (true) with check (true)
+-- CREATE POLICY
+
+> create policy p2 on rls as restrictive with check (b < 50)
+-- CREATE POLICY
+
+> create table rfk (a int primary key)
+-- CREATE TABLE
+
+> insert into rfk values (1), (2)
+-- INSERT 0 2
+
+> create table rfkc (a int references rfk, b int)
+-- CREATE TABLE
+
+> insert into rfkc values (1)
+-- INSERT 0 1
+
+> alter table rfk enable row level security
+-- ALTER TABLE
+
+> create policy p on rfk using (true)
+-- CREATE POLICY
+
+> alter table rfkc enable row level security
+-- ALTER TABLE
+
+> create policy p on rfkc using (true)
+-- CREATE POLICY
+
+> create view vw as select * from ck
+-- CREATE VIEW
+
+> create or replace function run(w text) returns table (n int, r text) language sql as $f$ select n::int, st('a370_lr', q) from unnest(array[
+>  'insert into un values (1, 9, ''x'')', 'insert into un values (9, 1, ''x'')', 'insert into un values (9, 9, ''SECRET'')', 'insert into un2 values (1, 1)', 'update un set a = 1 where true', 'insert into un values (1, 9, ''q'') on conflict (b) do nothing', 'insert into un values (1, 9, ''q'') on conflict (b) do update set s = ''z''',
+>  'insert into ex values (1, 2)', 'insert into ex2 values (1, 2)', 'insert into ovl values (1, ''[2,3)'')',
+>  'insert into ck values (-1, 2, 3)', 'insert into ck values (1, null, 3)', 'insert into ck (a, c) values (-1, 3)', 'insert into ck (b) values (null)', 'insert into vw (a, b) values (-1, 3)',
+>  'insert into fk values (7, 1)', 'insert into fk2 values (7, 1)', 'delete from pk', 'delete from pk2', 'update pk set a = 5 where true', 'insert into fk (b, a) values (3, 7)',
+>  'insert into pt values (50, 1, 9)', 'insert into pe values (5, 1)', 'insert into sp values (1, 9)', 'insert into sp values (3, 9)', 'insert into pt1 values (50, 1, 2)', 'insert into sp11 values (1, 9)',
+>  'insert into cv values (-1, 3)', 'insert into cvo values (-1, 3, 4)', 'update cv set a = -5 where true',
+>  'insert into defi values (1, 9)', 
+>  'insert into rls values (1, 2)', 'insert into rls values (3, -2)', 'insert into rls values (3, 99)', 'insert into rfkc values (77, 1)', 'delete from rfk',
+>  'merge into un using (values (1)) v(x) on false when not matched then insert values (1, 5, ''m'')', 'insert into un select 1, 2, ''w'''
+>  ]) with ordinality as x(q, n) where w is not null order by n $f$
+-- CREATE FUNCTION
+
+> grant insert, delete, update, maintain on all tables in schema public to a370_lr
+-- GRANT
+
+> select 'nothing', * from run('')
+?column?:text | n:int4 | r:text
+nothing | 1 | duplicate key value violates unique constraint "un_pkey" | -
+nothing | 10 | conflicting key value violates exclusion constraint "ovl_pkey" | Key conflicts with existing key.
+nothing | 11 | new row for relation "ck" violates check constraint "ck_a_check" | Failing row contains (a, b, c) = (-1, 2, 3).
+nothing | 12 | null value in column "b" of relation "ck" violates not-null constraint | Failing row contains (a, b, c) = (1, null, 3).
+nothing | 13 | null value in column "b" of relation "ck" violates not-null constraint | Failing row contains (a, c) = (-1, 3).
+nothing | 14 | null value in column "b" of relation "ck" violates not-null constraint | Failing row contains (b) = (null).
+nothing | 15 | new row for relation "ck" violates check constraint "ck_a_check" | Failing row contains (a, b) = (-1, 3).
+nothing | 16 | insert or update on table "fk" violates foreign key constraint "fk_a_fkey" | Key is not present in table "pk".
+nothing | 17 | insert or update on table "fk2" violates foreign key constraint "fk2_a_b_fkey" | Key is not present in table "pk2".
+nothing | 18 | update or delete on table "pk" violates foreign key constraint "fk_a_fkey" on table "fk" | Key is still referenced from table "fk".
+nothing | 19 | update or delete on table "pk2" violates foreign key constraint "fk2_a_b_fkey" on table "fk2" | Key is still referenced from table "fk2".
+nothing | 2 | duplicate key value violates unique constraint "un_b_key" | -
+nothing | 20 | duplicate key value violates unique constraint "pk_pkey" | -
+nothing | 21 | insert or update on table "fk" violates foreign key constraint "fk_a_fkey" | Key is not present in table "pk".
+nothing | 22 | no partition of relation "pt" found for row | -
+nothing | 23 | no partition of relation "pe" found for row | -
+nothing | 24 | no partition of relation "sp1" found for row | -
+nothing | 25 | no partition of relation "sp" found for row | -
+nothing | 26 | new row for relation "pt1" violates partition constraint | Failing row contains (a, b, c) = (50, 1, 2).
+nothing | 27 | new row for relation "sp11" violates partition constraint | Failing row contains (a, b) = (1, 9).
+nothing | 28 | new row violates check option for view "cv" | Failing row contains (a, b) = (-1, 3).
+nothing | 29 | new row violates check option for view "cvo" | Failing row contains (a, b, c) = (-1, 3, 4).
+nothing | 3 | duplicate key value violates unique constraint "un_e" | -
+nothing | 30 | new row violates check option for view "cv" | Failing row contains (a) = (-5).
+nothing | 31 | duplicate key value violates unique constraint "defi_a_key" | -
+nothing | 32 | duplicate key value violates unique constraint "rls_pkey" | -
+nothing | 33 | new row for relation "rls" violates check constraint "rls_b_check" | -
+nothing | 34 | new row violates row-level security policy "p2" for table "rls" | -
+nothing | 35 | insert or update on table "rfkc" violates foreign key constraint "rfkc_a_fkey" | Key is not present in table "rfk".
+nothing | 36 | update or delete on table "rfk" violates foreign key constraint "rfkc_a_fkey" on table "rfkc" | Key is still referenced from table "rfkc".
+nothing | 37 | duplicate key value violates unique constraint "un_pkey" | -
+nothing | 38 | duplicate key value violates unique constraint "un_pkey" | -
+nothing | 4 | duplicate key value violates unique constraint "un2_pkey" | -
+nothing | 5 | no error | -
+nothing | 6 | permission denied for table un | -
+nothing | 7 | permission denied for table un | -
+nothing | 8 | conflicting key value violates exclusion constraint "ex_a_excl" | Key conflicts with existing key.
+nothing | 9 | conflicting key value violates exclusion constraint "ex2_expr_excl" | Key conflicts with existing key.
+-- SELECT 38
+
+> set role a370_lr
+-- SET
+
+> begin
+-- BEGIN
+
+> insert into defr values (1, 9)
+-- INSERT 0 1
+
+> set constraints all immediate
+ERROR 23505: duplicate key value violates unique constraint "defr_a_key"
+OBJECTS: schema=public table=defr constraint=defr_a_key
+
+> rollback
+-- ROLLBACK
+
+> reset role
+-- RESET
+
+> grant select (a) on un, un2, ex, ex2, ck, pk, fk, pk2, fk2, pt, pe, sp, pt1, sp11, sp1, cv, cvo, base, defi, defr, rls, rfk, rfkc, vw to a370_lr
+-- GRANT
+
+> grant select (k) on ovl to a370_lr
+-- GRANT
+
+> select 'column a', * from run('')
+?column?:text | n:int4 | r:text
+column a | 1 | duplicate key value violates unique constraint "un_pkey" | Key (a)=(1) already exists.
+column a | 10 | conflicting key value violates exclusion constraint "ovl_pkey" | Key conflicts with existing key.
+column a | 11 | new row for relation "ck" violates check constraint "ck_a_check" | Failing row contains (a, b, c) = (-1, 2, 3).
+column a | 12 | null value in column "b" of relation "ck" violates not-null constraint | Failing row contains (a, b, c) = (1, null, 3).
+column a | 13 | null value in column "b" of relation "ck" violates not-null constraint | Failing row contains (a, c) = (-1, 3).
+column a | 14 | null value in column "b" of relation "ck" violates not-null constraint | Failing row contains (a, b) = (null, null).
+column a | 15 | new row for relation "ck" violates check constraint "ck_a_check" | Failing row contains (a, b) = (-1, 3).
+column a | 16 | insert or update on table "fk" violates foreign key constraint "fk_a_fkey" | Key (a)=(7) is not present in table "pk".
+column a | 17 | insert or update on table "fk2" violates foreign key constraint "fk2_a_b_fkey" | Key is not present in table "pk2".
+column a | 18 | update or delete on table "pk" violates foreign key constraint "fk_a_fkey" on table "fk" | Key (a)=(1) is still referenced from table "fk".
+column a | 19 | update or delete on table "pk2" violates foreign key constraint "fk2_a_b_fkey" on table "fk2" | Key is still referenced from table "fk2".
+column a | 2 | duplicate key value violates unique constraint "un_b_key" | -
+column a | 20 | duplicate key value violates unique constraint "pk_pkey" | Key (a)=(5) already exists.
+column a | 21 | insert or update on table "fk" violates foreign key constraint "fk_a_fkey" | Key (a)=(7) is not present in table "pk".
+column a | 22 | no partition of relation "pt" found for row | -
+column a | 23 | no partition of relation "pe" found for row | -
+column a | 24 | no partition of relation "sp1" found for row | -
+column a | 25 | no partition of relation "sp" found for row | Partition key of the failing row contains (a) = (3).
+column a | 26 | new row for relation "pt1" violates partition constraint | Failing row contains (a, b, c) = (50, 1, 2).
+column a | 27 | new row for relation "sp11" violates partition constraint | Failing row contains (a, b) = (1, 9).
+column a | 28 | new row violates check option for view "cv" | Failing row contains (a, b) = (-1, 3).
+column a | 29 | new row violates check option for view "cvo" | Failing row contains (a, b, c) = (-1, 3, 4).
+column a | 3 | duplicate key value violates unique constraint "un_e" | -
+column a | 30 | new row violates check option for view "cv" | Failing row contains (a) = (-5).
+column a | 31 | duplicate key value violates unique constraint "defi_a_key" | Key (a)=(1) already exists.
+column a | 32 | duplicate key value violates unique constraint "rls_pkey" | -
+column a | 33 | new row for relation "rls" violates check constraint "rls_b_check" | -
+column a | 34 | new row violates row-level security policy "p2" for table "rls" | -
+column a | 35 | insert or update on table "rfkc" violates foreign key constraint "rfkc_a_fkey" | Key is not present in table "rfk".
+column a | 36 | update or delete on table "rfk" violates foreign key constraint "rfkc_a_fkey" on table "rfkc" | Key is still referenced from table "rfkc".
+column a | 37 | duplicate key value violates unique constraint "un_pkey" | Key (a)=(1) already exists.
+column a | 38 | duplicate key value violates unique constraint "un_pkey" | Key (a)=(1) already exists.
+column a | 4 | duplicate key value violates unique constraint "un2_pkey" | -
+column a | 5 | no error | -
+column a | 6 | permission denied for table un | -
+column a | 7 | permission denied for table un | -
+column a | 8 | conflicting key value violates exclusion constraint "ex_a_excl" | Key (a)=(1) conflicts with existing key (a)=(1).
+column a | 9 | conflicting key value violates exclusion constraint "ex2_expr_excl" | Key conflicts with existing key.
+-- SELECT 38
+
+> set role a370_lr
+-- SET
+
+> begin
+-- BEGIN
+
+> insert into defr values (1, 9)
+-- INSERT 0 1
+
+> set constraints all immediate
+ERROR 23505: duplicate key value violates unique constraint "defr_a_key"
+DETAIL: Key (a)=(1) already exists.
+OBJECTS: schema=public table=defr constraint=defr_a_key
+
+> rollback
+-- ROLLBACK
+
+> reset role
+-- RESET
+
+> grant select (b) on un, un2, ex, ex2, ck, pk, fk, pk2, fk2, pt, pe, sp, pt1, sp11, sp1, cv, cvo, base, defi, defr, rls, rfkc, vw to a370_lr
+-- GRANT
+
+> grant select (r) on ovl to a370_lr
+-- GRANT
+
+> select 'a and b', * from run('')
+?column?:text | n:int4 | r:text
+a and b | 1 | duplicate key value violates unique constraint "un_pkey" | Key (a)=(1) already exists.
+a and b | 10 | conflicting key value violates exclusion constraint "ovl_pkey" | Key (k, r)=(1, [2,3)) conflicts with existing key (k, r)=(1, [1,5)).
+a and b | 11 | new row for relation "ck" violates check constraint "ck_a_check" | Failing row contains (a, b, c) = (-1, 2, 3).
+a and b | 12 | null value in column "b" of relation "ck" violates not-null constraint | Failing row contains (a, b, c) = (1, null, 3).
+a and b | 13 | null value in column "b" of relation "ck" violates not-null constraint | Failing row contains (a, b, c) = (-1, null, 3).
+a and b | 14 | null value in column "b" of relation "ck" violates not-null constraint | Failing row contains (a, b) = (null, null).
+a and b | 15 | new row for relation "ck" violates check constraint "ck_a_check" | Failing row contains (a, b) = (-1, 3).
+a and b | 16 | insert or update on table "fk" violates foreign key constraint "fk_a_fkey" | Key (a)=(7) is not present in table "pk".
+a and b | 17 | insert or update on table "fk2" violates foreign key constraint "fk2_a_b_fkey" | Key (a, b)=(7, 1) is not present in table "pk2".
+a and b | 18 | update or delete on table "pk" violates foreign key constraint "fk_a_fkey" on table "fk" | Key (a)=(1) is still referenced from table "fk".
+a and b | 19 | update or delete on table "pk2" violates foreign key constraint "fk2_a_b_fkey" on table "fk2" | Key (a, b)=(1, 1) is still referenced from table "fk2".
+a and b | 2 | duplicate key value violates unique constraint "un_b_key" | Key (b)=(1) already exists.
+a and b | 20 | duplicate key value violates unique constraint "pk_pkey" | Key (a)=(5) already exists.
+a and b | 21 | insert or update on table "fk" violates foreign key constraint "fk_a_fkey" | Key (a)=(7) is not present in table "pk".
+a and b | 22 | no partition of relation "pt" found for row | Partition key of the failing row contains (a, b) = (50, 1).
+a and b | 23 | no partition of relation "pe" found for row | -
+a and b | 24 | no partition of relation "sp1" found for row | Partition key of the failing row contains (b) = (9).
+a and b | 25 | no partition of relation "sp" found for row | Partition key of the failing row contains (a) = (3).
+a and b | 26 | new row for relation "pt1" violates partition constraint | Failing row contains (a, b, c) = (50, 1, 2).
+a and b | 27 | new row for relation "sp11" violates partition constraint | Failing row contains (a, b) = (1, 9).
+a and b | 28 | new row violates check option for view "cv" | Failing row contains (a, b) = (-1, 3).
+a and b | 29 | new row violates check option for view "cvo" | Failing row contains (a, b, c) = (-1, 3, 4).
+a and b | 3 | duplicate key value violates unique constraint "un_e" | -
+a and b | 30 | new row violates check option for view "cv" | Failing row contains (a, b) = (-5, 1).
+a and b | 31 | duplicate key value violates unique constraint "defi_a_key" | Key (a)=(1) already exists.
+a and b | 32 | duplicate key value violates unique constraint "rls_pkey" | -
+a and b | 33 | new row for relation "rls" violates check constraint "rls_b_check" | -
+a and b | 34 | new row violates row-level security policy "p2" for table "rls" | -
+a and b | 35 | insert or update on table "rfkc" violates foreign key constraint "rfkc_a_fkey" | Key is not present in table "rfk".
+a and b | 36 | update or delete on table "rfk" violates foreign key constraint "rfkc_a_fkey" on table "rfkc" | Key is still referenced from table "rfkc".
+a and b | 37 | duplicate key value violates unique constraint "un_pkey" | Key (a)=(1) already exists.
+a and b | 38 | duplicate key value violates unique constraint "un_pkey" | Key (a)=(1) already exists.
+a and b | 4 | duplicate key value violates unique constraint "un2_pkey" | Key (a, b)=(1, 1) already exists.
+a and b | 5 | no error | -
+a and b | 6 | duplicate key value violates unique constraint "un_pkey" | Key (a)=(1) already exists.
+a and b | 7 | duplicate key value violates unique constraint "un_pkey" | Key (a)=(1) already exists.
+a and b | 8 | conflicting key value violates exclusion constraint "ex_a_excl" | Key (a)=(1) conflicts with existing key (a)=(1).
+a and b | 9 | conflicting key value violates exclusion constraint "ex2_expr_excl" | Key conflicts with existing key.
+-- SELECT 38
+
+> grant select on all tables in schema public to a370_lr
+-- GRANT
+
+> select 'table', * from run('')
+?column?:text | n:int4 | r:text
+table | 1 | duplicate key value violates unique constraint "un_pkey" | Key (a)=(1) already exists.
+table | 10 | conflicting key value violates exclusion constraint "ovl_pkey" | Key (k, r)=(1, [2,3)) conflicts with existing key (k, r)=(1, [1,5)).
+table | 11 | new row for relation "ck" violates check constraint "ck_a_check" | Failing row contains (-1, 2, 3, 6).
+table | 12 | null value in column "b" of relation "ck" violates not-null constraint | Failing row contains (1, null, 3, 6).
+table | 13 | null value in column "b" of relation "ck" violates not-null constraint | Failing row contains (-1, null, 3, 6).
+table | 14 | null value in column "b" of relation "ck" violates not-null constraint | Failing row contains (null, null, null, null).
+table | 15 | new row for relation "ck" violates check constraint "ck_a_check" | Failing row contains (-1, 3, null, null).
+table | 16 | insert or update on table "fk" violates foreign key constraint "fk_a_fkey" | Key (a)=(7) is not present in table "pk".
+table | 17 | insert or update on table "fk2" violates foreign key constraint "fk2_a_b_fkey" | Key (a, b)=(7, 1) is not present in table "pk2".
+table | 18 | update or delete on table "pk" violates foreign key constraint "fk_a_fkey" on table "fk" | Key (a)=(1) is still referenced from table "fk".
+table | 19 | update or delete on table "pk2" violates foreign key constraint "fk2_a_b_fkey" on table "fk2" | Key (a, b)=(1, 1) is still referenced from table "fk2".
+table | 2 | duplicate key value violates unique constraint "un_b_key" | Key (b)=(1) already exists.
+table | 20 | duplicate key value violates unique constraint "pk_pkey" | Key (a)=(5) already exists.
+table | 21 | insert or update on table "fk" violates foreign key constraint "fk_a_fkey" | Key (a)=(7) is not present in table "pk".
+table | 22 | no partition of relation "pt" found for row | Partition key of the failing row contains (a, b) = (50, 1).
+table | 23 | no partition of relation "pe" found for row | Partition key of the failing row contains ((a + 1)) = (6).
+table | 24 | no partition of relation "sp1" found for row | Partition key of the failing row contains (b) = (9).
+table | 25 | no partition of relation "sp" found for row | Partition key of the failing row contains (a) = (3).
+table | 26 | new row for relation "pt1" violates partition constraint | Failing row contains (50, 1, 2).
+table | 27 | new row for relation "sp11" violates partition constraint | Failing row contains (1, 9).
+table | 28 | new row violates check option for view "cv" | Failing row contains (-1, 3, null).
+table | 29 | new row violates check option for view "cvo" | Failing row contains (-1, 3, 4).
+table | 3 | duplicate key value violates unique constraint "un_e" | Key (lower(s))=(secret) already exists.
+table | 30 | new row violates check option for view "cv" | Failing row contains (-5, 1, 1).
+table | 31 | duplicate key value violates unique constraint "defi_a_key" | Key (a)=(1) already exists.
+table | 32 | duplicate key value violates unique constraint "rls_pkey" | -
+table | 33 | new row for relation "rls" violates check constraint "rls_b_check" | -
+table | 34 | new row violates row-level security policy "p2" for table "rls" | -
+table | 35 | insert or update on table "rfkc" violates foreign key constraint "rfkc_a_fkey" | Key is not present in table "rfk".
+table | 36 | update or delete on table "rfk" violates foreign key constraint "rfkc_a_fkey" on table "rfkc" | Key is still referenced from table "rfkc".
+table | 37 | duplicate key value violates unique constraint "un_pkey" | Key (a)=(1) already exists.
+table | 38 | duplicate key value violates unique constraint "un_pkey" | Key (a)=(1) already exists.
+table | 4 | duplicate key value violates unique constraint "un2_pkey" | Key (a, b)=(1, 1) already exists.
+table | 5 | no error | -
+table | 6 | duplicate key value violates unique constraint "un_pkey" | Key (a)=(1) already exists.
+table | 7 | duplicate key value violates unique constraint "un_pkey" | Key (a)=(1) already exists.
+table | 8 | conflicting key value violates exclusion constraint "ex_a_excl" | Key (a)=(1) conflicts with existing key (a)=(1).
+table | 9 | conflicting key value violates exclusion constraint "ex2_expr_excl" | Key ((a + 1))=(2) conflicts with existing key ((a + 1))=(2).
+-- SELECT 38
+
+> alter table un enable row level security
+-- ALTER TABLE
+
+> create policy p on un using (true) with check (true)
+-- CREATE POLICY
+
+> alter table ex enable row level security
+-- ALTER TABLE
+
+> create policy p on ex using (true)
+-- CREATE POLICY
+
+> alter table ck enable row level security
+-- ALTER TABLE
+
+> create policy p on ck using (true)
+-- CREATE POLICY
+
+> alter table pk enable row level security
+-- ALTER TABLE
+
+> create policy p on pk using (true)
+-- CREATE POLICY
+
+> alter table fk enable row level security
+-- ALTER TABLE
+
+> create policy p on fk using (true)
+-- CREATE POLICY
+
+> alter table pt enable row level security
+-- ALTER TABLE
+
+> create policy p on pt using (true)
+-- CREATE POLICY
+
+> alter table sp enable row level security
+-- ALTER TABLE
+
+> create policy p on sp using (true)
+-- CREATE POLICY
+
+> alter table base enable row level security
+-- ALTER TABLE
+
+> create policy p on base using (true)
+-- CREATE POLICY
+
+> alter table defi enable row level security
+-- ALTER TABLE
+
+> create policy p on defi using (true)
+-- CREATE POLICY
+
+> alter table pk2 enable row level security
+-- ALTER TABLE
+
+> create policy p on pk2 using (true)
+-- CREATE POLICY
+
+> alter table ovl enable row level security
+-- ALTER TABLE
+
+> create policy p on ovl using (true)
+-- CREATE POLICY
+
+> select 'policies', * from run('')
+?column?:text | n:int4 | r:text
+policies | 1 | duplicate key value violates unique constraint "un_pkey" | -
+policies | 10 | conflicting key value violates exclusion constraint "ovl_pkey" | Key conflicts with existing key.
+policies | 11 | new row for relation "ck" violates check constraint "ck_a_check" | -
+policies | 12 | null value in column "b" of relation "ck" violates not-null constraint | -
+policies | 13 | null value in column "b" of relation "ck" violates not-null constraint | -
+policies | 14 | null value in column "b" of relation "ck" violates not-null constraint | -
+policies | 15 | new row for relation "ck" violates check constraint "ck_a_check" | -
+policies | 16 | insert or update on table "fk" violates foreign key constraint "fk_a_fkey" | Key is not present in table "pk".
+policies | 17 | insert or update on table "fk2" violates foreign key constraint "fk2_a_b_fkey" | Key (a, b)=(7, 1) is not present in table "pk2".
+policies | 18 | update or delete on table "pk" violates foreign key constraint "fk_a_fkey" on table "fk" | Key is still referenced from table "fk".
+policies | 19 | update or delete on table "pk2" violates foreign key constraint "fk2_a_b_fkey" on table "fk2" | Key is still referenced from table "fk2".
+policies | 2 | duplicate key value violates unique constraint "un_b_key" | -
+policies | 20 | duplicate key value violates unique constraint "pk_pkey" | -
+policies | 21 | insert or update on table "fk" violates foreign key constraint "fk_a_fkey" | Key is not present in table "pk".
+policies | 22 | no partition of relation "pt" found for row | -
+policies | 23 | no partition of relation "pe" found for row | Partition key of the failing row contains ((a + 1)) = (6).
+policies | 24 | no partition of relation "sp1" found for row | Partition key of the failing row contains (b) = (9).
+policies | 25 | no partition of relation "sp" found for row | -
+policies | 26 | new row for relation "pt1" violates partition constraint | Failing row contains (50, 1, 2).
+policies | 27 | new row for relation "sp11" violates partition constraint | Failing row contains (1, 9).
+policies | 28 | new row violates check option for view "cv" | -
+policies | 29 | new row violates check option for view "cvo" | -
+policies | 3 | duplicate key value violates unique constraint "un_e" | -
+policies | 30 | new row violates check option for view "cv" | -
+policies | 31 | duplicate key value violates unique constraint "defi_a_key" | -
+policies | 32 | duplicate key value violates unique constraint "rls_pkey" | -
+policies | 33 | new row for relation "rls" violates check constraint "rls_b_check" | -
+policies | 34 | new row violates row-level security policy "p2" for table "rls" | -
+policies | 35 | insert or update on table "rfkc" violates foreign key constraint "rfkc_a_fkey" | Key is not present in table "rfk".
+policies | 36 | update or delete on table "rfk" violates foreign key constraint "rfkc_a_fkey" on table "rfkc" | Key is still referenced from table "rfkc".
+policies | 37 | duplicate key value violates unique constraint "un_pkey" | -
+policies | 38 | duplicate key value violates unique constraint "un_pkey" | -
+policies | 4 | duplicate key value violates unique constraint "un2_pkey" | Key (a, b)=(1, 1) already exists.
+policies | 5 | no error | -
+policies | 6 | duplicate key value violates unique constraint "un_pkey" | -
+policies | 7 | duplicate key value violates unique constraint "un_pkey" | -
+policies | 8 | conflicting key value violates exclusion constraint "ex_a_excl" | Key conflicts with existing key.
+policies | 9 | conflicting key value violates exclusion constraint "ex2_expr_excl" | Key ((a + 1))=(2) conflicts with existing key ((a + 1))=(2).
+-- SELECT 38
+
+> create or replace function own(w text) returns table (n int, r text) language sql as $f$ select n::int, st('a370_lr', q) from unnest(array['create unique index on o1 (a)', 'create unique index on o1 ((a + 1))', 'alter table o1 add primary key (a)', 'alter table o1 add exclude using btree (a with =)', 'alter table o1 add check (a > 5)', 'alter table o1 add constraint nv check (a > 5) not valid; alter table o1 validate constraint nv', 'alter table o1 alter c set not null', 'alter table o1 add foreign key (a) references o2', 'alter table o1 add constraint nf foreign key (a) references o2 not valid; alter table o1 validate constraint nf', 'alter table op attach partition o1 for values in (4)', 'alter table op attach partition o1 default; create table op4 partition of op for values in (1)', 'alter table o1 alter a type dom using -a', 'alter table o1 add d int not null', 'reindex table o1', 'alter table o1 alter a type int using 7, add unique (a)', 'create table o9 as select * from o1; create unique index on o9 (a)', 'create materialized view om as select * from o1; create unique index on om (a)', 'alter table o2 alter a type int using 3', 'cluster o2 using o2_pkey']) with ordinality as x(q, n) where w is not null order by n $f$
+-- CREATE FUNCTION
+
+> create table o1 (a int, b int, c int)
+-- CREATE TABLE
+
+> insert into o1 values (1, 7), (1, 8)
+-- INSERT 0 2
+
+> create table o2 (a int primary key)
+-- CREATE TABLE
+
+> insert into o2 values (5), (6)
+-- INSERT 0 2
+
+> create table op (a int, b int, c int) partition by list (a)
+-- CREATE TABLE
+
+> alter table o1 owner to a370_lr
+-- ALTER TABLE
+
+> alter table o2 owner to a370_lr
+-- ALTER TABLE
+
+> alter table op owner to a370_lr
+-- ALTER TABLE
+
+> select 'owner', * from own('')
+NOTICE 00000: table "o1" has no indexes to reindex
+CONTEXT: SQL statement "reindex table o1"
+CONTEXT: PL/pgSQL function st(text,text) line 1 at EXECUTE
+CONTEXT: SQL function "own" statement 1
+?column?:text | n:int4 | r:text
+owner | 1 | could not create unique index "o1_a_idx" | Key (a)=(1) is duplicated.
+owner | 10 | partition constraint of relation "o1" is violated by some row | -
+owner | 11 | updated partition constraint for default partition "o1" would be violated by some row | -
+owner | 12 | value for domain dom violates check constraint "dom_check" | -
+owner | 13 | column "d" of relation "o1" contains null values | -
+owner | 14 | no error | -
+owner | 15 | could not create unique index "o1_a_key" | Key (a)=(7) is duplicated.
+owner | 16 | could not create unique index "o9_a_idx" | Key (a)=(1) is duplicated.
+owner | 17 | could not create unique index "om_a_idx" | Key (a)=(1) is duplicated.
+owner | 18 | could not create unique index "o2_pkey" | Key (a)=(3) is duplicated.
+owner | 19 | no error | -
+owner | 2 | could not create unique index "o1_expr_idx" | Key ((a + 1))=(2) is duplicated.
+owner | 3 | could not create unique index "o1_pkey" | Key (a)=(1) is duplicated.
+owner | 4 | could not create exclusion constraint "o1_a_excl" | Key (a)=(1) conflicts with key (a)=(1).
+owner | 5 | check constraint "o1_a_check" of relation "o1" is violated by some row | -
+owner | 6 | check constraint "nv" of relation "o1" is violated by some row | -
+owner | 7 | column "c" of relation "o1" contains null values | -
+owner | 8 | insert or update on table "o1" violates foreign key constraint "o1_a_fkey" | Key (a)=(1) is not present in table "o2".
+owner | 9 | insert or update on table "o1" violates foreign key constraint "nf" | Key (a)=(1) is not present in table "o2".
+-- SELECT 19
+
+> alter table o1 enable row level security
+-- ALTER TABLE
+
+> alter table o2 enable row level security
+-- ALTER TABLE
+
+> select 'owner, rls', * from own('')
+NOTICE 00000: table "o1" has no indexes to reindex
+CONTEXT: SQL statement "reindex table o1"
+CONTEXT: PL/pgSQL function st(text,text) line 1 at EXECUTE
+CONTEXT: SQL function "own" statement 1
+?column?:text | n:int4 | r:text
+owner, rls | 1 | could not create unique index "o1_a_idx" | Key (a)=(1) is duplicated.
+owner, rls | 10 | partition constraint of relation "o1" is violated by some row | -
+owner, rls | 11 | updated partition constraint for default partition "o1" would be violated by some row | -
+owner, rls | 12 | value for domain dom violates check constraint "dom_check" | -
+owner, rls | 13 | column "d" of relation "o1" contains null values | -
+owner, rls | 14 | no error | -
+owner, rls | 15 | could not create unique index "o1_a_key" | Key (a)=(7) is duplicated.
+owner, rls | 16 | could not create unique index "o9_a_idx" | Key (a)=(1) is duplicated.
+owner, rls | 17 | could not create unique index "om_a_idx" | Key (a)=(1) is duplicated.
+owner, rls | 18 | could not create unique index "o2_pkey" | Key (a)=(3) is duplicated.
+owner, rls | 19 | no error | -
+owner, rls | 2 | could not create unique index "o1_expr_idx" | Key ((a + 1))=(2) is duplicated.
+owner, rls | 3 | could not create unique index "o1_pkey" | Key (a)=(1) is duplicated.
+owner, rls | 4 | could not create exclusion constraint "o1_a_excl" | Key (a)=(1) conflicts with key (a)=(1).
+owner, rls | 5 | check constraint "o1_a_check" of relation "o1" is violated by some row | -
+owner, rls | 6 | check constraint "nv" of relation "o1" is violated by some row | -
+owner, rls | 7 | column "c" of relation "o1" contains null values | -
+owner, rls | 8 | insert or update on table "o1" violates foreign key constraint "o1_a_fkey" | Key (a)=(1) is not present in table "o2".
+owner, rls | 9 | insert or update on table "o1" violates foreign key constraint "nf" | Key (a)=(1) is not present in table "o2".
+-- SELECT 19
+
+> alter table o1 force row level security
+-- ALTER TABLE
+
+> alter table o2 force row level security
+-- ALTER TABLE
+
+> select 'owner, forced', * from own('') where n not in (8, 9)
+NOTICE 00000: table "o1" has no indexes to reindex
+CONTEXT: SQL statement "reindex table o1"
+CONTEXT: PL/pgSQL function st(text,text) line 1 at EXECUTE
+CONTEXT: SQL function "own" statement 1
+?column?:text | n:int4 | r:text
+owner, forced | 1 | could not create unique index "o1_a_idx" | Duplicate keys exist.
+owner, forced | 10 | partition constraint of relation "o1" is violated by some row | -
+owner, forced | 11 | updated partition constraint for default partition "o1" would be violated by some row | -
+owner, forced | 12 | value for domain dom violates check constraint "dom_check" | -
+owner, forced | 13 | column "d" of relation "o1" contains null values | -
+owner, forced | 14 | no error | -
+owner, forced | 15 | could not create unique index "o1_a_key" | Duplicate keys exist.
+owner, forced | 16 | no error | -
+owner, forced | 17 | no error | -
+owner, forced | 18 | could not create unique index "o2_pkey" | Duplicate keys exist.
+owner, forced | 19 | no error | -
+owner, forced | 2 | could not create unique index "o1_expr_idx" | Duplicate keys exist.
+owner, forced | 3 | could not create unique index "o1_pkey" | Duplicate keys exist.
+owner, forced | 4 | could not create exclusion constraint "o1_a_excl" | Key conflicts exist.
+owner, forced | 5 | check constraint "o1_a_check" of relation "o1" is violated by some row | -
+owner, forced | 6 | check constraint "nv" of relation "o1" is violated by some row | -
+owner, forced | 7 | column "c" of relation "o1" contains null values | -
+-- SELECT 17
+
+> revoke select on o1 from a370_lr
+-- REVOKE
+
+> alter table o1 disable row level security
+-- ALTER TABLE
+
+> select 'owner without SELECT', * from own('') where n < 5
+NOTICE 00000: table "o1" has no indexes to reindex
+CONTEXT: SQL statement "reindex table o1"
+CONTEXT: PL/pgSQL function st(text,text) line 1 at EXECUTE
+CONTEXT: SQL function "own" statement 1
+?column?:text | n:int4 | r:text
+owner without SELECT | 1 | could not create unique index "o1_a_idx" | Duplicate keys exist.
+owner without SELECT | 2 | could not create unique index "o1_expr_idx" | Duplicate keys exist.
+owner without SELECT | 3 | could not create unique index "o1_pkey" | Duplicate keys exist.
+owner without SELECT | 4 | could not create exclusion constraint "o1_a_excl" | Key conflicts exist.
+-- SELECT 4
+
+> create table m1 (a int, b int)
+-- CREATE TABLE
+
+> insert into m1 values (1, 7)
+-- INSERT 0 1
+
+> create materialized view mq as select * from m1
+-- SELECT 1
+
+> create unique index on mq (a)
+-- CREATE INDEX
+
+> insert into m1 values (1, 8)
+-- INSERT 0 1
+
+> alter table m1 owner to a370_lr
+-- ALTER TABLE
+
+> alter materialized view mq owner to a370_lr
+-- ALTER MATERIALIZED VIEW
+
+> select st('a370_lr', 'refresh materialized view mq'), st('a370_lr', 'refresh materialized view concurrently mq')
+st:text | st:text
+could not create unique index "mq_a_idx" | Key (a)=(1) is duplicated. | duplicate key value violates unique constraint "mq_a_idx" | Key (a)=(1) already exists.
+-- SELECT 1
+
+> revoke select on mq from a370_lr
+-- REVOKE
+
+> select st('a370_lr', 'refresh materialized view mq')
+st:text
+could not create unique index "mq_a_idx" | Duplicate keys exist.
+-- SELECT 1
+
+> create table f1 (a int, b int)
+-- CREATE TABLE
+
+> insert into f1 values (1, 7)
+-- INSERT 0 1
+
+> create table f2 (a int primary key)
+-- CREATE TABLE
+
+> insert into f2 values (5)
+-- INSERT 0 1
+
+> create table pp (a int primary key) partition by list (a)
+-- CREATE TABLE
+
+> create table pp1 partition of pp for values in (1)
+-- CREATE TABLE
+
+> create table rf (a int references pp)
+-- CREATE TABLE
+
+> insert into pp values (1)
+-- INSERT 0 1
+
+> insert into rf values (1)
+-- INSERT 0 1
+
+> alter table f1 owner to a370_lr
+-- ALTER TABLE
+
+> alter table f2 owner to a370_lr
+-- ALTER TABLE
+
+> alter table pp owner to a370_lr
+-- ALTER TABLE
+
+> alter table pp1 owner to a370_lr
+-- ALTER TABLE
+
+> alter table rf owner to a370_lr
+-- ALTER TABLE
+
+> create policy p on f1 using (true)
+-- CREATE POLICY
+
+> create policy p on f2 using (true)
+-- CREATE POLICY
+
+> create policy p on pp1 using (true)
+-- CREATE POLICY
+
+> create policy p on pp using (true)
+-- CREATE POLICY
+
+> create policy p on rf using (true)
+-- CREATE POLICY
+
+> select st('a370_lr', 'alter table f1 add foreign key (a) references f2'), st('a370_lr', 'alter table pp detach partition pp1')
+st:text | st:text
+insert or update on table "f1" violates foreign key constraint "f1_a_fkey" | Key (a)=(1) is not present in table "f2". | removing partition "pp1" violates foreign key constraint "rf_a_fkey_1" | Key (a)=(1) is still referenced from table "rf".
+-- SELECT 1
+
+> alter table f1 enable row level security
+-- ALTER TABLE
+
+> alter table f1 force row level security
+-- ALTER TABLE
+
+> select 'child', st('a370_lr', 'alter table f1 add foreign key (a) references f2')
+?column?:text | st:text
+child | insert or update on table "f1" violates foreign key constraint "f1_a_fkey" | Key is not present in table "f2".
+-- SELECT 1
+
+> alter table f2 enable row level security
+-- ALTER TABLE
+
+> alter table f2 force row level security
+-- ALTER TABLE
+
+> select 'both', st('a370_lr', 'alter table f1 add foreign key (a) references f2')
+?column?:text | st:text
+both | insert or update on table "f1" violates foreign key constraint "f1_a_fkey" | Key is not present in table "f2".
+-- SELECT 1
+
+> alter table f1 disable row level security
+-- ALTER TABLE
+
+> select 'parent', st('a370_lr', 'alter table f1 add foreign key (a) references f2')
+?column?:text | st:text
+parent | insert or update on table "f1" violates foreign key constraint "f1_a_fkey" | Key (a)=(1) is not present in table "f2".
+-- SELECT 1
+
+> alter table pp1 enable row level security
+-- ALTER TABLE
+
+> alter table pp1 force row level security
+-- ALTER TABLE
+
+> select 'part', st('a370_lr', 'alter table pp detach partition pp1')
+?column?:text | st:text
+part | removing partition "pp1" violates foreign key constraint "rf_a_fkey_1" | Key (a)=(1) is still referenced from table "rf".
+-- SELECT 1
+
+> alter table rf enable row level security
+-- ALTER TABLE
+
+> alter table rf force row level security
+-- ALTER TABLE
+
+> select 'part and referencing', st('a370_lr', 'alter table pp detach partition pp1')
+?column?:text | st:text
+part and referencing | removing partition "pp1" violates foreign key constraint "rf_a_fkey_1" | Key (a)=(1) is still referenced from table "rf".
+-- SELECT 1
+
+> select st('a370_lr', 'delete from pp')
+st:text
+update or delete on table "pp1" violates foreign key constraint "rf_a_fkey_1" on table "rf" | Key is still referenced from table "rf".
+-- SELECT 1
+
+> select st('a370_lr', 'delete from pp1')
+st:text
+update or delete on table "pp1" violates foreign key constraint "rf_a_fkey_1" on table "rf" | Key is still referenced from table "rf".
+-- SELECT 1
+
+> create table "Q t" ("A b" int unique, "c" int)
+-- CREATE TABLE
+
+> alter table "Q t" owner to a370_lr
+-- ALTER TABLE
+
+> insert into "Q t" values (1, 1)
+-- INSERT 0 1
+
+> select st('a370_lr', 'insert into "Q t" values (1, 2)')
+st:text
+duplicate key value violates unique constraint "Q t_A b_key" | Key ("A b")=(1) already exists.
+-- SELECT 1
+
+> select st('a370_lr', 'insert into "Q t" values (3, 1); create unique index on "Q t" (c)'), st('a370_lr', 'insert into "Q t" values (3, 1); create unique index on "Q t" (("A b" % 2))')
+st:text | st:text
+could not create unique index "Q t_c_idx" | Key (c)=(1) is duplicated. | could not create unique index "Q t_expr_idx" | Key (("A b" % 2))=(1) is duplicated.
+-- SELECT 1
+
+> create materialized view mv as select * from f1
+-- SELECT 1
+
+> insert into f1 values (1, 7)
+-- INSERT 0 1
+
+> create unique index on mv (a)
+-- CREATE INDEX
+
+> alter materialized view mv owner to a370_lr
+-- ALTER MATERIALIZED VIEW
+
+> select st('a370_lr', 'refresh materialized view mv'), st('a370_lr', 'refresh materialized view concurrently mv')
+st:text | st:text
+could not create unique index "mv_a_idx" | Key (a)=(1) is duplicated. | new data for materialized view "mv" contains duplicate rows without any null columns | Row: (1,7)
+-- SELECT 1
+
+> drop owned by a370_lr cascade
+-- DROP OWNED
+
+> drop role a370_lr
+-- DROP ROLE
+

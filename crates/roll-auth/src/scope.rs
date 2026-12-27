@@ -759,6 +759,9 @@ pub struct Resource {
     /// Other workspace projects it's in too (each user places resources in their own projects).
     /// Build a `Resource` with `..Default::default()` so fields like this one can be added.
     pub also_in: Vec<String>,
+    /// The workspace project it's at home in, whose canvas may not show it. Only what forbids reads
+    /// it (roll-access's guardrails): it never makes a rule match, so it never allows anything.
+    pub home: Home,
     pub environment: Option<String>,
     /// Whether `environment` is protected, as the product says (secrets: a protection policy; apps:
     /// `production`). `None`: not known, and then no `unprotected` rule matches.
@@ -794,6 +797,24 @@ pub struct Resource {
     /// missing is unknown, never "in no project" or "protected", so nothing is refused for it:
     /// the gate answers 503. A bot's turn's crossing holds on it.
     pub unread: bool,
+    /// Which project it's in is what couldn't be read (`unread` too): an entry of a guardrail that
+    /// names a project may be about it.
+    pub unplaced: bool,
+    /// What its path calls it couldn't be looked up (`unplaced` too): `id` may be another name of
+    /// something an entry names by its id.
+    pub unnamed: bool,
+}
+
+/// Where a resource is at home ([`Resource::home`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Home {
+    /// Nowhere, or nobody asked: it's read only while a guardrail names a project.
+    #[default]
+    Unsaid,
+    In(String),
+    /// It couldn't be read. Nothing but a guardrail that names a project may be about it for that,
+    /// so it isn't [`Resource::unread`].
+    Unread,
 }
 
 /// What a request takes in of a resource without naming it ([`Resource::spans`]): every environment
@@ -814,6 +835,7 @@ impl Resource {
 
 /// What a request is about.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Target {
     /// One resource.
     One(Resource),

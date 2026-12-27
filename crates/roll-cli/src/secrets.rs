@@ -334,7 +334,8 @@ pub enum Secrets {
         #[arg(long)]
         reveal: bool,
     },
-    /// Print a secret's value (references resolved; `--raw` for the stored text).
+    /// Print a secret's value (references resolved; `--raw` for the stored text). One that doesn't
+    /// resolve is an error, with nothing on stdout.
     Get {
         key: String,
         #[arg(long)]
@@ -2882,7 +2883,7 @@ pub enum Identities {
 pub struct Run {
     #[command(flatten)]
     pub at: AtArgs,
-    /// Run even if a reference doesn't resolve (it keeps its `${…}` text).
+    /// Run even if a key doesn't resolve (it's left unset).
     #[arg(long)]
     pub allow_unresolved: bool,
     /// Replace variables already set in this shell (default: the shell's value wins).
@@ -2991,6 +2992,20 @@ fn enc(s: &str) -> String {
     urlencoding::encode(s).into_owned()
 }
 
+/// What `export` reads of `…/values`.
+#[derive(serde::Deserialize)]
+struct Exported {
+    values: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    problems: Vec<ExportProblem>,
+}
+
+#[derive(serde::Deserialize)]
+struct ExportProblem {
+    key: String,
+    problem: String,
+}
+
 /// A client for one project's secrets.
 struct Client<'a> {
     api: &'a Api,
@@ -3042,6 +3057,15 @@ async fn project(api: &Api, given: Option<&str>) -> anyhow::Result<String> {
             let who = api.get("/v1/secrets/whoami").await?;
             who["project"].as_str().map(String::from).context("which project? pass -p <name>, set ROLL_PROJECT, or choose one for this folder: `roll secrets setup` (`-p <name>` names it)")
         }
+    }
+}
+
+/// One key's value as `…/value` answers it. A server from before a key that doesn't resolve was a
+/// 409 answers an empty text and why.
+fn resolved(key: &str, v: &Value) -> anyhow::Result<String> {
+    match v["problems"].as_array().and_then(|p| p.first()) {
+        Some(p) => bail!("{key} didn't resolve: {}", s(&p["problem"])),
+        None => Ok(s(&v["value"])),
     }
 }
 
@@ -3436,13 +3460,11 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
         }
         Secrets::Get { key, raw } => {
             let v = c.call(Method::GET, &format!("{env}/secrets/{}/value?{}&resolve={}", enc(&key), c.q(), !raw), None).await?;
+            let value = resolved(&key, &v)?;
             if json_out {
                 return print(&v);
             }
-            for p in v["problems"].as_array().into_iter().flatten() {
-                eprintln!("warning: {}", s(&p["problem"]));
-            }
-            println!("{}", s(&v["value"]));
+            println!("{value}");
         }
         Secrets::Totp { cmd: Some(TotpCmd::Verify { key }), .. } => {
             if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
@@ -4045,14 +4067,17 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             // shell and dotenv are loaded as this machine's environment (`eval` in a direnv
             // `.envrc`, direnv's `dotenv`, `set -a; .`, Node's `--env-file`), so they leave out
             // what steers its programs, as `roll run` does: rendered here from the JSON. docker is
-            // a container's environment, and json, yaml and kubernetes start nothing.
+            // a container's environment, and json, yaml and kubernetes start nothing. A key that
+            // doesn't resolve is a comment saying why, never `KEY=`, as rolld writes the others.
             let sourced = match format.as_str() {
                 "shell" | "sh" => Some(true),
                 "dotenv" | "env" => Some(false),
                 _ => None,
             };
-            let asked = if sourced.is_some() { "json" } else { format.as_str() };
-            let mut url = format!("{}{env}/values?{}&format={}", c.api.base, c.q(), enc(asked));
+            let mut url = format!("{}{env}/values?{}", c.api.base, c.q());
+            if sourced.is_none() {
+                url.push_str(&format!("&format={}", enc(&format)));
+            }
             for (k, v) in [("name", name), ("namespace", namespace), ("seq", change.map(|c| c.to_string())), ("at", at.map(|t| t.to_string()))] {
                 if let Some(v) = v {
                     url.push_str(&format!("&{k}={}", enc(&v)));
@@ -4067,17 +4092,27 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             crate::refuse_redirect(&c.api.base, &res)?;
             seen::saw(&c.api.base, &path, res.headers());
             let status = res.status();
+            let left_out = res.headers().get("roll-unresolved").and_then(|h| h.to_str().ok()).map(str::to_string);
             let text = zeroize::Zeroizing::new(res.text().await?);
             if !status.is_success() {
                 let e: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
                 bail!("{}", e["error"].as_str().unwrap_or(status.as_str()));
             }
             let Some(shell) = sourced else {
+                if let Some(keys) = left_out {
+                    eprintln!("note: left out, as they don't resolve: {keys}");
+                }
                 print!("{}", text.as_str());
                 return Ok(());
             };
-            let values: std::collections::BTreeMap<String, String> = serde_json::from_str(&text).map_err(|_| anyhow::anyhow!("rolld's values aren't a JSON object of strings"))?;
-            let mut vars: Vec<_> = values.into_iter().map(|(k, v)| (k, zeroize::Zeroizing::new(v))).collect();
+            let read: Exported = serde_json::from_str(&text).map_err(|_| anyhow::anyhow!("rolld's values aren't a JSON object of strings"))?;
+            let left_out: Vec<&ExportProblem> = read.problems.iter().filter(|p| !read.values.contains_key(&p.key)).collect();
+            for p in &left_out {
+                eprintln!("note: {} left out: {}", p.key, p.problem);
+            }
+            // After the values, so a key read back takes none of them as its comment.
+            let comments: String = left_out.iter().map(|p| roll_secrets_ref::left_out_comment(&p.key, &p.problem)).collect();
+            let mut vars: Vec<_> = read.values.into_iter().map(|(k, v)| (k, zeroize::Zeroizing::new(v))).collect();
             crate::sys::without_steering(&mut vars, |(k, _)| Some(k.as_str()), &allow);
             let mut out = zeroize::Zeroizing::new(String::with_capacity(text.len() * 2));
             for (k, v) in &vars {
@@ -4089,6 +4124,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 out.push_str(&quoted);
                 out.push('\n');
             }
+            out.push_str(&comments);
             print!("{}", out.as_str());
         }
         Secrets::Envs(e) => envs(&c, e, json_out).await?,
@@ -5605,7 +5641,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             let value = match &key {
                 Some(k) => {
                     let v = c.call(Method::GET, &format!("{env}/secrets/{}/value?{}", enc(k), c.q()), None).await?;
-                    s(&v["value"])
+                    resolved(k, &v)?
                 }
                 None => {
                     let v = read_secret("The value to share (one line; pipe it in for more)", false)?;

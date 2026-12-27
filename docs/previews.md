@@ -2222,8 +2222,9 @@ default) with the project's `env` overrides and the branched resources' URLs on 
   hour for a settled preview, at once for a deploy, a reset or a refresh), so a teardown that never happened
   leaves it for a day at most; roll secrets then deletes it and revokes its leases.
 - **Keys that don't resolve are said.** A reference to nothing, or to a protected value an
-  untrusted preview may not read, leaves the key out (a check would fail on it); the preview's
-  activity names those keys once, again whenever the set changes.
+  untrusted preview may not read, leaves the key out (a check would fail on it): it isn't set,
+  never set empty. The preview's activity names those keys and why once, again whenever the set
+  changes.
 - The environment is deleted with the preview.
 
 ## Schema changes
@@ -3650,6 +3651,21 @@ rotation"), `unopened` how many no key here opens.
         seconds. A mask request has the adapter's 600 s (below): a shape-keeping rule reaches
         it at about a quarter of the rows `hash` does. Masked bases pay it once a day, not
         once a preview.
+    - **Never more than the database shows**: a NoSQL database can hide columns itself
+      (`masking`, docs/nosql/contracts.md), and a branch of it hides that too wherever the
+      project's rule for the column (`keep` too) would show more of a value, by the function a
+      reset uses (`nosql_control::store::hide_too`: a mask that hides what both hide). So for a new preview, a reset one and a lasting environment's branch
+      (`Brancher::hide_as_parent`, in `Engine::mask_branch`, the one way to all three); what the
+      database hides and no rule names is hidden too. To show more, change the mask on the
+      database, where it's seen and recorded. The preview names the columns (`masks_kept`,
+      its activity), so does an environment (`data.branches[].masks_kept`), and saving such a rule
+      answers a line in `warnings`. The database's masks are read when the branch is masked: one
+      put there later comes with the next reset. One taken off there later stays on a preview
+      whose rules don't mask the column, until the preview is made again: a reset never takes a
+      mask off. A database whose masks can't be read fails it,
+      with nothing handed over
+      (`engine.rs::a_databases_own_mask_stays_where_a_rule_shows_more`,
+      `rolld/src/previews/data.rs::a_nosql_branch_shows_no_more_than_its_database`).
     - **Safe by default** (Tonic flags new sensitive columns, Neosync needs a rule for each): every
       Postgres, NoSQL and search parent branched with its rows (`branch` or `subset`; `schema`
       copies none), rules or not, has every column that looks like people's data (the
@@ -3808,8 +3824,8 @@ rotation"), `unopened` how many no key here opens.
     `branch`, as the rule being edited says, so switching one to `branch` shows them at once),
     and names those that look like people's data and have no mask yet, each with a rule
     (`mask::suggest`). A scoped token sees only the resources its grant lets it read
-    (`Grant::allows`, `read` on `postgres:<ref>` and the rest): column names are the product's
-    metadata. The promise: **a suggested rule never fails the masking**, since a failed mask fails
+    (`Grant::allows`, `read` on `postgres:<ref>` and the rest), and a person's own token only
+    those they read themselves too: column names are the product's metadata. The promise: **a suggested rule never fails the masking**, since a failed mask fails
     the whole preview and "Add all" applies every one.
     - What's read, and what isn't. At most 2,000 columns per resource (`SUGGEST_COLUMNS_MAX`),
       each resource for at most 10 s (`SUGGEST_READ_FOR`). A Postgres parent whose compute
@@ -7529,7 +7545,7 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/{id}/activity` | | `Activity[]`, newest first |
 | `GET /v1/previews/{id}/visitors` | | `[{who, last_at}]`: the last 8 people signed in to roll who opened it (`access: "team"`), by their handle, latest first; `last_at` is as of their session's last 5-minute recheck. Share links and the CI bypass aren't people and aren't listed |
 | `GET /v1/previews/projects/{project}/settings` | | `Settings` and `oauth_redirect_uri` (the project's stable OAuth callback, "OAuth callbacks"; also in the `PUT`'s answer, and ignored in its body); `replay_login.body` with every value that isn't a `$NAME` or a `roll://` reference as `"***"`, and `checks.login.steps` with every typed text that isn't a `$NAME` as `"***"`, for every caller. 409 when what's stored can't be read here, as for every route that goes by the rules |
-| `PUT /v1/previews/projects/{project}/settings` | `Settings` (partial; a check rule's old name `github.<key>` is read as `checks.<key>`, "Checks") | `Settings`, always in today's shape (the check rules under `checks`), `replay_login.body` and `checks.login.steps` masked as the GET's, plus `warnings: string[]` when the patch named a check rule both ways (`checks`'s is kept). A `"***"` typed by a step of `checks.login.steps` keeps what that selector's step typed before. 400 for a value that only looks like a reference (` roll://…`, `ROLL://…`) in `env`, `env_for` or `replay_login.body`, for a `"***"` in `replay_login.body`, for a `"***"` in `checks.login.steps` on a selector that typed no value before, for a pasted value with no `ROLL_SECRET_KEY`, and for a rule the runtime can't keep, naming it and why (`egress: "roll"` where no network can be closed, `visual_review: "required"` where no browser runs: "What a runtime can keep"; `egress_forks: "roll"` there is a `warnings` line instead: an approved fork's preview doesn't start); 409 when the rules stored now can't be read here (they're never saved over); 403 for a new or changed reference to an environment without the caller's reveal on its folder (`replay_login.body`'s: the base's too); 403 with roll secrets' `code` (`lasting_approval_required` with its `lasting`, `step_up_required`, `reveal_approval_required`) for a rule trusted previews now read in an environment whose reveals wait on approval, without its lasting approval ("Secrets"); `lasting_needed: Lasting[]` (with a `warnings` line) for such rules saved before that still wait on one |
+| `PUT /v1/previews/projects/{project}/settings` | `Settings` (partial; a check rule's old name `github.<key>` is read as `checks.<key>`, "Checks") | `Settings`, always in today's shape (the check rules under `checks`), `replay_login.body` and `checks.login.steps` masked as the GET's, plus `warnings: string[]` when the patch named a check rule both ways (`checks`'s is kept). A `"***"` typed by a step of `checks.login.steps` keeps what that selector's step typed before. 400 for a value that only looks like a reference (` roll://…`, `ROLL://…`) in `env`, `env_for` or `replay_login.body`, for a `"***"` in `replay_login.body`, for a `"***"` in `checks.login.steps` on a selector that typed no value before, for a pasted value with no `ROLL_SECRET_KEY`, and for a rule the runtime can't keep, naming it and why (`egress: "roll"` where no network can be closed, `visual_review: "required"` where no browser runs: "What a runtime can keep"; `egress_forks: "roll"` there is a `warnings` line instead, from the save that names it or makes it so: an approved fork's preview doesn't start); 409 when the rules stored now can't be read here (they're never saved over); 403 for a new or changed reference to an environment without the caller's reveal on its folder (`replay_login.body`'s: the base's too); 403 with roll secrets' `code` (`lasting_approval_required` with its `lasting`, `step_up_required`, `reveal_approval_required`) for a rule trusted previews now read in an environment whose reveals wait on approval, without its lasting approval ("Secrets"); `lasting_needed: Lasting[]` (with a `warnings` line) for such rules saved before that still wait on one |
 | `GET /v1/previews/projects/{project}/mask-suggestions` | | `{suggestions: [{resource, path, rule, why, carries}], unread: [{resource, why}]}`: columns of the project's Postgres, NoSQL and search resources (whatever their rule) that look like people's data and have no mask yet, with a rule their type and constraints take ("Masked columns", Suggestions), and the columns the rule is carried to (`carries`: the foreign keys that reference a key); `resource` is `masking`'s key (`postgres:<ref>`). At most 2,000 columns read per resource, each for at most 10 s; one asleep (not woken), not read in time, unreadable or with more columns is in `unread`, and so is one with columns that look like people's data under a name with a dot (no rule can name them; they fail what's masked by default, "Masked columns"). As the settings are: the operator and whoever sees the project; a scoped token only sees resources its grant lets it read |
 | `GET /v1/previews/projects/{project}/suggest` | | `{repos: [{repo, toml, why, base?}], why}`: for each repo the project stands for, the `[preview]` roll suggests from its default branch's files (roll apps' detector; nothing is run), `toml` `null` with `why` when nothing was detected, its `roll.toml` has a `[preview]` already, doesn't parse, or it builds from its own Dockerfile; `base` the head it read, where the change that adds it goes ("A repo without `[preview]`"). Top-level `why` when there's none at all: the project's previews run its roll apps services (`repos` empty), or it has no repo. Never a repo's own file. Read, as the settings are (roll MCP's `previews_suggest`) |
 | `GET /v1/previews/projects/{project}/seed-base` | | `SeedBaseCheck`: whether the saved rules' `seed.base` is on, and what would keep the project's previews from branching from a seeded base as the rules, the canvas and its repos' default branches stand now ("Seeded once, branched many", In the settings). `stops` empty says nothing is known to stop it, never that a preview will use it. Reads the project's repos' default branches (each seed input, 10 s a repo at most); makes, claims and wakes nothing. 404 for a project that isn't the caller's |
@@ -7600,6 +7616,7 @@ type Preview = {
   rehearsal?: { head: string; by: string; at: number; ok: boolean | null; ms: number | null; error: string | null } | null; // its release on today's data (POST …/rehearse)
   main_on_change?: { head: string; at: number; ms: number; pages: { service: string; path: string; status: number; main_status: number }[]; error: string | null } | null; // main's code on a copy of this head's migrated data (0: no answer)
   replay?: { head: string; by: string; at: number; ok: boolean | null; requests: { service: string; method: string; path: string; status: number; main_status: number; removed: string[]; added: string[]; signed_in: boolean; exercised: boolean }[]; error: string | null; copies_error?: string | null; sign_in?: { signed_in: boolean; why: string | null } | null } | null; // its recent GETs (and, with replay_writes, its kept writes) replayed against main's preview, on copies of both previews' data where it can, at its head; signed in first with replay_login (sign_in: whether, and why not; never the session); exercised false: both sides refused it (401 or 403)
+  masks_kept?: { resource: string; column: string }[]; // columns the rules show more of than their database does: what it hides stayed hidden
   masked_by_default?: { resource: string; column: string; why: string }[]; // columns masked as they look like people's data and no rule names them
   reaches?: "open" | "roll";
   visual_change?: { since: string; percent: number; phone_percent?: number | null } | null;

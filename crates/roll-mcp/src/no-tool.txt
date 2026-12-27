@@ -302,6 +302,7 @@ POST /v1/storage/iam                                                           a
 POST /v1/storage/keys                                                          answers or sets a credential
 * /v1/storage/replication-targets/{name}                                       sets a credential (a target's secret, kept sealed; no read answers it)
 POST /v1/storage/roles/{name}/sessions                                         answers or sets a credential (temporary credentials)
+GET /v1/storage/sends                                                          the operator's (settings that send one bucket's contents into another, in every account)
 POST /v1/storage/session-keys/rotate                                           answers or sets a credential
 POST /v1/streams/{s}/groups/{g}/commit                                         the data plane (clients' own protocol)
 DELETE /v1/streams/{s}/groups/{g}/consumers/{c}                                the data plane (clients' own protocol)

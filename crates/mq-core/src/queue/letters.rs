@@ -10,14 +10,16 @@ use super::engine::Entry;
 use crate::deadletter::Reason;
 use crate::message::MessageRef;
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 /// How many are on their way or wait for another try, and how many bytes of them. The rest wait
 /// for their turn, in the log as before.
-const OUT: usize = 1024;
-const OUT_BYTES: u64 = 64 << 20;
+pub(super) const OUT: usize = 1024;
+pub(super) const OUT_BYTES: u64 = 64 << 20;
 
 /// The longest a letter that couldn't leave waits for its next try. It starts at a second.
 const LONGEST_WAIT: Duration = Duration::from_secs(60);
@@ -37,18 +39,36 @@ pub struct Arrived {
     pub at: Vec<String>,
     /// Nothing is left to try.
     pub done: bool,
+    /// Copies that arrived this time, and their bytes, where those count ([`crate::pace`]).
+    pub made: u64,
+    pub made_bytes: u64,
+    /// Whether it counts as one that left its queue, once it's done.
+    pub gone: bool,
 }
 
 /// Tells who sent a message how far it came. Dropped, the message came nowhere.
 pub struct Tell {
     seq: u64,
     to: mpsc::UnboundedSender<(u64, Arrived)>,
+    /// Set once the queue it's in is deleted.
+    deleted: Option<Arc<AtomicBool>>,
     told: bool,
 }
 
 impl Tell {
     pub(crate) fn new(seq: u64, to: &mpsc::UnboundedSender<(u64, Arrived)>) -> Self {
-        Tell { seq, to: to.clone(), told: false }
+        Tell { seq, to: to.clone(), deleted: None, told: false }
+    }
+
+    /// Whether the message has nowhere to stay: its queue was deleted.
+    pub(crate) fn is_last(&self) -> bool {
+        self.deleted.as_ref().is_some_and(|d| d.load(Ordering::Acquire))
+    }
+
+    /// Whether anybody still wants to know. Once a queue has stopped here, its letters are for
+    /// whoever has it next.
+    pub(crate) fn heard(&self) -> bool {
+        !self.to.is_closed()
     }
 
     pub fn arrived(mut self, a: Arrived) {
@@ -96,6 +116,7 @@ pub(super) struct Letters {
     stuck: u64,
     to: mpsc::UnboundedSender<(u64, Arrived)>,
     answers: mpsc::UnboundedReceiver<(u64, Arrived)>,
+    deleted: Arc<AtomicBool>,
 }
 
 /// One to send now.
@@ -110,11 +131,26 @@ pub(super) struct Going<'a> {
 impl Letters {
     pub fn new() -> Box<Self> {
         let (to, answers) = mpsc::unbounded_channel();
-        Box::new(Letters { all: HashMap::new(), next: VecDeque::new(), again: BTreeSet::new(), bytes: 0, out_bytes: 0, stuck: 0, to, answers })
+        Box::new(Letters { all: HashMap::new(), next: VecDeque::new(), again: BTreeSet::new(), bytes: 0, out_bytes: 0, stuck: 0, to, answers, deleted: Arc::default() })
+    }
+
+    /// The queue is deleted: those on their way have nowhere to stay any more.
+    pub fn delete(&self) {
+        self.deleted.store(true, Ordering::Release);
+    }
+
+    pub fn tell(&self, seq: u64) -> Tell {
+        Tell { seq, to: self.to.clone(), deleted: Some(self.deleted.clone()), told: false }
     }
 
     pub fn len(&self) -> u64 {
         self.all.len() as u64
+    }
+
+    /// Whether some can still leave: they're on their way, or it's their turn next. Not once all
+    /// that are out have been tried in vain for a while, and the others wait behind them.
+    pub fn moving(&self) -> bool {
+        (self.all.len() - self.next.len()) as u64 > self.stuck || (self.room() && !self.next.is_empty())
     }
 
     pub fn bytes(&self) -> u64 {
@@ -140,8 +176,12 @@ impl Letters {
         self.all.len() - self.next.len() < OUT && self.out_bytes < OUT_BYTES
     }
 
-    /// When there's one to send, if no answer comes before.
-    pub fn due(&self) -> Option<Instant> {
+    /// When there's one to send, if no answer comes before. `held`: the vhost has to wait, and one
+    /// lot of them on its way is enough to know when that's over.
+    pub fn due(&self, held: bool) -> Option<Instant> {
+        if held && self.all.len() > self.next.len() + self.again.len() {
+            return None;
+        }
         if self.room() && !self.next.is_empty() {
             return Some(Instant::now());
         }
@@ -161,7 +201,8 @@ impl Letters {
         };
         let l = self.all.get_mut(&seq)?;
         l.tries += 1;
-        Some(Going { entry: &l.entry, reason: l.reason, at: l.at.clone(), tries: l.tries, tell: Tell::new(seq, &self.to) })
+        let tell = Tell { seq, to: self.to.clone(), deleted: Some(self.deleted.clone()), told: false };
+        Some(Going { entry: &l.entry, reason: l.reason, at: l.at.clone(), tries: l.tries, tell })
     }
 
     /// Wait for the next answer.
@@ -395,8 +436,9 @@ mod tests {
         until("the letter waits", || leaving(&q) == 1).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!((leaving(&q), q.shared.dead_lettered.load(Ordering::Relaxed)), (1, 0));
-        // It still takes a place, or a queue whose letters can't leave would grow for ever.
-        assert_eq!(put(&q, "three").await, PublishResult::Rejected);
+        // It still takes a place, or a queue whose letters can't leave would grow for ever. There's
+        // one again as soon as it leaves.
+        assert_eq!(put(&q, "three").await, PublishResult::Failed);
 
         full.store(false, Ordering::SeqCst);
         until("the letter leaves", || leaving(&q) == 0).await;

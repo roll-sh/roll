@@ -408,6 +408,21 @@ macro_rules! stored_fields {
             }
         }
 
+        /// A stored record's value as `one_json` gives an entry (a set's member has an empty one).
+        fn stored_one_json(tag: u8, v: &[u8]) -> Result<serde_json::Value> {
+            match tag {
+                $($mtag => serde_json::from_slice(v).map_err(|e| internal(format!("corrupt catalog: {} record: {e}", stringify!($m)))),)*
+                $($stag => Ok(serde_json::Value::Null),)*
+                _ => Err(internal(format!("corrupt catalog: unknown record tag {tag}"))),
+            }
+        }
+
+        /// The names of the maps and sets, by tag.
+        #[cfg(test)]
+        pub fn tag_names() -> Vec<(u8, &'static str, bool)> {
+            vec![$(($mtag, stringify!($m), false),)* $(($stag, stringify!($s), true),)*]
+        }
+
         /// Every record tag, ascending.
         fn all_tags() -> Vec<u8> {
             let mut t = vec![$($mtag,)* $($stag,)*];
@@ -691,6 +706,11 @@ pub fn copy_record(from: &Catalog, to: &mut Catalog, tag: u8, oid: u32) {
 /// Record (`tag`, `oid`) of `c` as JSON (None: none).
 pub fn record_json(c: &Catalog, tag: u8, oid: u32) -> Result<Option<serde_json::Value>> {
     one_json(c, tag, oid)
+}
+
+/// A stored record (None: no entry) as `record_json` gives it. (Not every record is JSON: a set's member is a key alone.)
+pub fn stored_json(tag: u8, v: Option<&[u8]>) -> Result<Option<serde_json::Value>> {
+    v.map(|v| stored_one_json(tag, v)).transpose()
 }
 
 /// The header record's fields as JSON.

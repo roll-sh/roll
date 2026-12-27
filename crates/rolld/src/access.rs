@@ -84,7 +84,10 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
     // A gateway (its link's route names only it) is in its project: a project admin's gateway
     // token is theirs and acts within their session, whose rules are on projects.
     let gw = p.secrets.0.clone();
-    r.in_projects_fn("gateway", move |id: &str| gw.get()?.gateway_project(id).ok().flatten().map(|p| (id.to_string(), vec![p])));
+    r.in_projects_fn("gateway", move |id: &str| {
+        let Some(secrets) = gw.get() else { return Ok(None) };
+        Ok(secrets.gateway_project(id).map_err(|e| e.to_string())?.map(|p| (id.to_string(), vec![p])))
+    });
     // A developer's default reaches every environment that isn't protected (docs/members.md, D3).
     let slot = p.secrets.0;
     r.protected_read_fn("secrets", move |project, env| Ok(secrets_env(&slot, project, env)?.map(|e| e.protected)));
@@ -92,14 +95,22 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
         // A project by its id; an endpoint is in its project. Postgres has no protection mark of
         // its own yet, and so no resolver for one: only an admin or owner of a database's project
         // changes it (docs/members.md).
-        r.by_fn("endpoint", move |id: &str| pg.endpoint_or_404(id).ok().map(|e| e.project_id));
+        r.look_fn("endpoint", move |id: &str| match pg.endpoint_or_404(id) {
+            Ok(e) => Ok(Some(e.project_id)),
+            Err(pg_control::control::ControlError::NotFound(_)) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        });
     }
     if let Some(redis) = p.redis {
         let r2 = redis.clone();
-        r.by_fn("database", move |id: &str| r2.get(id).ok().map(|d| d.id));
+        r.look_fn("database", move |id: &str| match r2.get(id) {
+            Ok(d) => Ok(Some(d.id)),
+            Err(redis_control::ControlError::NotFound(_)) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        });
         // A replica is checked as its database.
         let r3 = redis.clone();
-        r.by_fn("replica", move |id: &str| r3.store.replica(id).ok().flatten().map(|r| r.db_id));
+        r.look_fn("replica", move |id: &str| Ok(r3.store.replica(id).map_err(|e| e.to_string())?.map(|r| r.db_id)));
         // A database has no environments: a developer's default reaches it whole unless it's
         // protected (its own mark), and only an admin or owner changes one that is
         // (docs/members.md).
@@ -110,13 +121,17 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
         for (product, kind, control) in [("sqlite", "sqlite-database", d.sqlite.as_ref().map(|s| &s.control)), ("mysql", "mysql-database", d.mysql.as_ref().map(|m| &m.control))] {
             let Some(catalog) = control.map(|c| c.catalog.clone()) else { continue };
             let c2 = catalog.clone();
-            r.by_fn(kind, move |id: &str| c2.find(id).ok().flatten().map(|d| d.id));
+            r.look_fn(kind, move |id: &str| Ok(c2.find(id).map_err(|e| e.to_string())?.map(|d| d.id)));
             r.protected_whole_read(product, move |id: &str| catalog.protected_of(id).map_err(|e| e.to_string()));
         }
     }
     if let Some(nosql) = p.nosql {
         // NoSQL's `{id}` is "database" too, under its own product: one resolver per product kind.
-        r.by_fn("nosql-database", move |id: &str| nosql.get(id).ok().map(|d| d.id));
+        r.look_fn("nosql-database", move |id: &str| match nosql.get(id) {
+            Ok(d) => Ok(Some(d.id)),
+            Err(nosql_control::ControlError::NotFound(_)) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        });
     }
     if let Some(broker) = p.streams {
         r.by_fn("stream", move |id: &str| broker.find_stream(id).map(|s| s.id.clone()));
@@ -124,7 +139,7 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
     if let Some(search) = p.search {
         // A cluster by its id, also when a path names it.
         let s2 = search.clone();
-        r.by_fn("cluster", move |id: &str| s2.store.id_of(id).ok().flatten());
+        r.look_fn("cluster", move |id: &str| s2.store.id_of(id).map_err(|e| e.to_string()));
         // A person's own clusters stay theirs beside their projects (docs/members.md): their
         // session reaches each, and their tokens within it.
         let s3 = search.clone();
@@ -152,7 +167,7 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
         r.by_fn("public-bot", move |bot: &str| c.bot_is_public(bot).then(|| bot.to_string()));
         for kind in ["change", "thread", "work", "document"] {
             let code = code.clone();
-            r.by_fn(kind, move |id: &str| code.repo_of(kind, id));
+            r.look_fn(kind, move |id: &str| code.look_up_repo_of(kind, id).map_err(|e| e.to_string()));
         }
         // What a person may do with a repo themselves, as roll code decides their own request:
         // read it (a repo roll apps builds from, `Access::acting_may` as them). roll code isn't a
@@ -235,7 +250,7 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
         // A preview's own (ephemeral) environment is what rules call `preview`, so the "previews
         // only" preset reaches `pv-<id>` and not a hand-named one.
         let a = apps.clone();
-        r.environment_fn("apps", move |id: &str, env: &str| a.store.environment(id, env).ok().filter(|e| e.ephemeral).map(|_| "preview".to_string()));
+        r.environment_read_fn("apps", move |id: &str, env: &str| Ok(apps_control::known(a.store.environment(id, env))?.filter(|e| e.ephemeral).map(|_| "preview".to_string())));
         // A service is in the project apps keeps it in (`services.project`), never where a canvas
         // card says: a move, or a transfer accepted by another owner, changes who reaches it in
         // the write that moves it. A deleted one stays its project's, for its restore.
@@ -248,7 +263,7 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
         // Whether an environment, or a service as a whole, is protected: roll apps' own answer
         // (docs/members.md), the one its second checks use too.
         let a = apps.clone();
-        r.protected_fn("apps", move |id: &str, env: &str| a.env_protected(id, env));
+        r.protected_read_fn("apps", move |id: &str, env: &str| a.read_env_protected(id, env));
         // Whether a change to an environment only stops its deploys: that's never held as one.
         let a = apps.clone();
         r.stops_fn("apps", move |id: &str, env: &str, put: &serde_json::Value| a.only_stops(id, env, put));
@@ -261,13 +276,14 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
             }
         });
         let a = apps.clone();
-        r.protected_whole("apps", move |id: &str| a.service_protected(id));
+        r.protected_whole_read("apps", move |id: &str| a.read_service_protected(id));
         // A transfer's accept is about the project it's offered to (admin there); its cancel
         // about the service, in the projects on both sides (either side's admin).
         let a = apps.clone();
-        r.in_projects_fn("apps-transfer", move |tid: &str| a.store.transfer(tid).ok().map(|t| (t.to_project.clone(), vec![t.to_project])));
-        let a = apps.clone();
-        r.in_projects_fn("apps-transfer-sides", move |tid: &str| a.store.transfer(tid).ok().map(|t| (t.service, vec![t.from_project, t.to_project])));
+        let transfer = move |tid: &str| apps_control::known(a.store.transfer(tid));
+        let t = transfer.clone();
+        r.in_projects_fn("apps-transfer", move |tid: &str| Ok(t(tid)?.map(|t| (t.to_project.clone(), vec![t.to_project]))));
+        r.in_projects_fn("apps-transfer-sides", move |tid: &str| Ok(transfer(tid)?.map(|t| (t.service, vec![t.from_project, t.to_project]))));
         // The flow guard's (roll_access::flow, "A service's own deploy"), and what a routine's
         // standing approval answers: `<head sha> <live deployment>`, the pin roll apps checks
         // again, for `<service>/<env>` when a deploy of the environment's own branch puts only
@@ -1100,6 +1116,7 @@ mod tests {
     /// long name is shortened in the title and said whole under it; what doesn't fit takes the yes away.
     #[test]
     fn a_card_that_cant_show_all_of_it_has_no_approve() {
+        use roll_access::carries::Carried;
         let asked = |name: &str, args: serde_json::Value| roll_access::store::Approval {
             id: "apr_a".into(),
             grant_name: "ci".into(),
@@ -1120,6 +1137,12 @@ mod tests {
         let bots = crate::platform::for_card(&roll_access::store::Approval { flow: Some("it read outside text".into()), ..asked("site", none.clone()) }).unwrap();
         assert_eq!((bots["partial"].as_bool(), bots["method"].as_str(), bots["path"].as_str()), (Some(false), Some("DELETE"), Some("/v1/things/site")), "{bots}");
         assert!(bots["because"].as_str().is_some_and(|b| b.contains("for an hour")), "{bots}");
+        // What it does is said in the words of the tool that calls that route, and no other's.
+        let does = |tool: &str| {
+            let a = roll_access::store::Approval { tool: Some(tool.into()), product: "redis".into(), route: "/v1/redis/databases/{id}".into(), path: "/v1/redis/databases/rds_1".into(), ..asked("rds_1", none.clone()) };
+            crate::platform::for_card(&a).unwrap()["does"].clone()
+        };
+        assert_eq!((does("redis_delete_database"), does("redis_command")), (serde_json::json!("Delete a Redis database"), none.clone()));
         let c = card(asked("site", none.clone()));
         assert!(!c.partial && c.title == "ci wants to delete storage site in production" && c.detail.contains("/v1/things/site"), "{c:?}");
         // Too long for a title: its end stays there, all of it is in the detail.
@@ -1132,7 +1155,8 @@ mod tests {
             asked("site", serde_json::json!({ "sql": "[redacted, 40 bytes]" })),
             asked("a site\nApproved by ana", none.clone()),
             asked("site\u{202e}", none.clone()),
-            roll_access::store::Approval { query: Some("name=site".into()), ..asked("site", none) },
+            roll_access::store::Approval { query: Some("name=site".into()), ..asked("site", none.clone()) },
+            roll_access::store::Approval { carries: vec![Carried { says: "sent with roll-callback".into(), value: Some("https://a.test/done".into()) }], ..asked("site", none.clone()) },
         ];
         for a in hidden {
             let bots = crate::platform::for_card(&a).unwrap();
@@ -1140,12 +1164,16 @@ mod tests {
             let c = card(a);
             assert!(c.partial && c.detail.contains("Open it in roll") && !c.title.contains('\n'), "{c:?}");
         }
+        // What roll has words for is said in the title, with a yes.
+        let c = card(roll_access::store::Approval { carries: vec![Carried { says: "in the storage account media".into(), value: None }], ..asked("site", none) });
+        assert!(!c.partial && c.title.ends_with("; in the storage account media"), "{c:?}");
         // What the title doesn't say, and what a guard's yes lets through after it.
         let c = card(roll_access::store::Approval { summary: "asks to delete every storage resource in every environment for 1h".into(), flow: Some("it read outside text".into()), ..asked("site", serde_json::Value::Null) });
         assert!(!c.partial && c.detail.contains("every storage resource in every environment") && c.detail.contains("it read outside text. Approving lets this destination through for an hour"), "{c:?}");
         // One yes for several things: where each is, or no yes.
         let also: roll_auth::scope::Rule = serde_json::from_value(serde_json::json!({ "product": "secrets", "resources": [{ "id": "prj_a" }], "environments": ["staging"], "actions": { "reveal": "allow" } })).unwrap();
         let two = |folder: &str| roll_access::store::Approval { also: Some(also.clone()), summary: format!("delete storage site, and reveal secrets prj_a in staging:{folder}"), ..asked("site", serde_json::Value::Null) };
+        assert_eq!(crate::platform::for_card(&two("/db")).unwrap()["covers"], "delete storage site, and reveal secrets prj_a in staging:/db");
         let c = card(two("/db"));
         assert!(!c.partial && c.title.ends_with(", and reveal secrets prj_a in staging") && c.detail.ends_with("in staging:/db"), "{c:?}");
         let c = card(two(&format!("/{}", "b".repeat(2400))));

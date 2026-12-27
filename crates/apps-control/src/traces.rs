@@ -82,6 +82,11 @@ impl Apps {
 
     /// [`Apps::ingest_otlp`]'s export, unpacked, read and kept.
     fn read_otlp(&self, service: &str, env: &str, signal: Signal, json: bool, gzip: bool, body: &[u8]) -> Result<usize> {
+        // Taken and not kept, as what its instances print, while roll doesn't know which values to
+        // take out of it (it doesn't say which of them sent it).
+        if self.lives.lock().get(&crate::env_key(service, env)).is_some_and(|l| l.unkept()) {
+            return Ok(0);
+        }
         let mut raw = Vec::new();
         let body: &[u8] = if gzip {
             flate2::read::GzDecoder::new(body).take(MAX_BODY + 1).read_to_end(&mut raw).map_err(|e| Error::BadRequest(format!("its gzip: {e}")))?;

@@ -638,7 +638,8 @@ pub(crate) fn check_crossing(code: &Code, bot_id: &str, data: &Value) -> Result<
 }
 
 /// The card's answer: decide its approval in roll-access as the person who answered (`me`, their
-/// roll code owner, or the operator). 409 `answered` when it's no longer waiting there.
+/// roll code owner, or the operator). 409 `answered` when it's no longer waiting there, 409
+/// `see_it_in_roll` for a yes to one the card can't show whole: it's answered on the approvals page.
 pub(crate) fn decide(code: &Code, approval: &str, approve: bool, me: &str) -> Result<()> {
     let p = code.platform.get().ok_or_else(|| Error::Coded(409, "answered", "roll's platform isn't on here any more.".into()))?;
     // A signed-in admin acts as the operator in roll code, but decides as themselves: one with no
@@ -651,8 +652,9 @@ pub(crate) fn decide(code: &Code, approval: &str, approve: bool, me: &str) -> Re
         _ => me.to_string(),
     };
     let by = if me == super::OPERATOR { "operator".to_string() } else { p.account_of(&me).ok_or_else(|| Error::Forbidden("Your roll account can't decide this.".into()))? };
-    if p.approval(approval).is_none_or(|a| a["state"] != "pending") {
-        return Err(Error::Coded(409, "answered", "This was decided already, or it expired.".into()));
+    let asked = p.approval(approval).filter(|a| a["state"] == "pending").ok_or_else(|| Error::Coded(409, "answered", "This was decided already, or it expired.".into()))?;
+    if approve && asked["partial"] != false {
+        return Err(Error::Coded(409, "see_it_in_roll", "This card doesn't show all of it. Open the request to see it, and answer there.".into()));
     }
     p.decide(approval, approve, &by).map(|_| ()).map_err(|(status, code, msg)| {
         let code = match code.as_str() {
@@ -666,6 +668,8 @@ pub(crate) fn decide(code: &Code, approval: &str, approve: bool, me: &str) -> Re
 
 /// The most characters of a name a platform card shows.
 const MAX_CARD_NAME: usize = 64;
+/// The most characters of what a call sends its card holds; a call that sends more has no yes there.
+const MAX_CARD_ARGS: usize = 4096;
 
 /// `s` at most `n` characters, cut with `…`.
 fn cut(s: &str, n: usize) -> String {
@@ -714,26 +718,41 @@ impl Code {
         body.extend(because.map(str::to_string));
         // What it's bound to, as the approvals page shows it: the request's body with its secrets
         // redacted by roll-access, the bot's own words (data, in a fence no line closes).
-        if let Some(args) = approval.get("args").filter(|a| !a.is_null() && *a != &json!({})) {
-            let text = serde_json::to_string_pretty(args).unwrap_or_default();
-            let text: String = text.chars().take(4096).collect();
+        let args = approval.get("args").filter(|a| !a.is_null() && *a != &json!({}));
+        let sent = args.map(|a| serde_json::to_string_pretty(a).unwrap_or_default()).unwrap_or_default();
+        let size = sent.chars().count();
+        // Whether the card shows less than the request does: roll-access says, and so does its size.
+        let partial = approval["partial"] != false || size > MAX_CARD_ARGS;
+        if args.is_some() {
+            let text: String = sent.chars().take(MAX_CARD_ARGS).collect();
             let mut fence = "```".to_string();
             while text.contains(&fence) {
                 fence.push('`');
             }
             body.push(format!("What it sends:\n\n{fence}json\n{text}\n{fence}"));
+            if size > MAX_CARD_ARGS {
+                body.push(format!("Cut here: the first {MAX_CARD_ARGS} of {size} characters."));
+            }
         }
         let yes = match (approval["asked_because"]["kind"].as_str(), because) {
             (Some("access_request"), _) => "it may do this for as long as it says",
             (_, Some(_)) => "it runs, as you",
             _ => "it runs once, as you",
         };
-        body.push(format!("Approve: {yes}. Decline: nothing changes."));
+        body.push(match partial {
+            true => format!("Not all of it is shown here. Open it to see it, and answer there: {}/dashboard/access/approvals?id={id}", self.config.web_url.trim_end_matches('/')),
+            false => format!("Approve: {yes}. Decline: nothing changes."),
+        });
         let mut payload = json!({
             "title": format!("@{} asks to: {}", bot.handle, super::turn::first_line(summary, 150)),
             "body": body.join("\n\n"),
             "options": [{ "id": "approve", "label": "Approve", "primary": true }, { "id": "decline", "label": "Decline" }],
-            "data": { "for": "platform", "approval": id, "tool": approval["tool"], "product": approval["product"], "action": approval["action"], "resource": approval["resource"], "outside": outside, "partial": approval["partial"] != false },
+            "data": { "for": "platform", "approval": id, "tool": approval["tool"], "product": approval["product"], "action": approval["action"], "resource": approval["resource"], "outside": outside, "partial": partial,
+                // The call itself, for its card: what it does in words, its route and path, and what it
+                // sends as it leaves roll (null, with its size, when that's too long for a card).
+                // `carries`: the headers that change what it does (`roll_access::carries`).
+                "call": { "does": approval["does"], "method": approval["method"], "route": approval["route"], "path": approval["path"], "args": args.filter(|_| size <= MAX_CARD_ARGS), "size": size,
+                    "covers": approval["covers"], "because": approval["because"], "carries": approval["carries"] } },
         });
         // What it makes or changes, by name (roll-access's `turns::named`: never a value): "Create
         // Redis cache in project Shop · production".
@@ -752,6 +771,11 @@ impl Code {
             payload["body"] = json!(body.join("\n\n"));
             payload["options"] = json!([{ "id": format!("space:{name}"), "label": label, "primary": true }, { "id": "decline", "label": "Don't" }]);
             payload["data"]["place"] = json!({ "to": to });
+            payload["data"]["into"] = json!(there);
+        }
+        // Nobody says yes to what they weren't shown: only the approvals page, which shows it, takes it.
+        if partial && let Some(options) = payload["options"].as_array_mut() {
+            options.retain(|o| o["id"] == "decline");
         }
         let deadline = approval["expires_at"].as_i64().map(|ms| ms / 1000);
         if let Err(e) = super::requests::approval(self, &session, &t.id, &t.principal, &payload, deadline, &format!("platform:{id}")) {

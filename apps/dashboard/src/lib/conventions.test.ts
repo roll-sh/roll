@@ -239,6 +239,7 @@ it("a field marked invalid names what says why (aria-describedby)", () => {
 // Every app route without a parameter is one of its pages, or says here why not.
 const NOT_IN_PALETTE: Record<string, string> = {
   "/dashboard/apps/alerts": "an alert message's Acknowledge link: it needs ?project=&alert=",
+  "/dashboard/agents/visit": "a person's visit to a sandbox's preview, opened from its address",
   "/dashboard/apps/visit": "a gated environment's sign-in, opened from its URL",
   "/dashboard/queues/queues": "a queue host's old address, which only leads on",
   "/dashboard/previews/note": "a note's popup, opened from a preview",

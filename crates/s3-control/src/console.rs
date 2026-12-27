@@ -61,7 +61,7 @@ fn unavailable() -> Response {
     err(503, "ServiceUnavailable", "The S3 API isn't connected to the control plane.")
 }
 
-fn peer(ext: &axum::http::Extensions) -> Option<IpAddr> {
+pub(crate) fn peer(ext: &axum::http::Extensions) -> Option<IpAddr> {
     ext.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip())
 }
 
@@ -71,7 +71,7 @@ fn bearer(h: &HeaderMap) -> Option<&str> {
     scheme.eq_ignore_ascii_case("bearer").then(|| token.trim()).filter(|t| !t.is_empty())
 }
 
-fn user_agent(h: &HeaderMap) -> Option<&str> {
+pub(crate) fn user_agent(h: &HeaderMap) -> Option<&str> {
     h.get("user-agent").and_then(|v| v.to_str().ok())
 }
 
@@ -185,6 +185,13 @@ fn patch_action(field: &str, v: &Value) -> &'static str {
         ("notifications", _) => "s3:PutBucketNotification",
         ("replication", _) => "s3:PutReplicationConfiguration",
         ("public", _) => "s3:PutBucketAcl",
+        // The setting it changes.
+        ("send_to_new", _) => match v["kind"].as_str() {
+            Some("logging") => "s3:PutBucketLogging",
+            Some("replication") => "s3:PutReplicationConfiguration",
+            Some("inventory") => "s3:PutInventoryConfiguration",
+            _ => "s3:PutBucketConfiguration",
+        },
         _ => "s3:PutBucketConfiguration",
     }
 }

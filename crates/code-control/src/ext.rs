@@ -321,7 +321,8 @@ pub trait Platform: Send + Sync {
     /// Decide approval `id` as the person `by` (`usr_…`, or `operator`). The approval as roll-access
     /// answers it, or (status, code, message).
     fn decide(&self, id: &str, approve: bool, by: &str) -> Result<serde_json::Value, (u16, String, String)>;
-    /// An approval as it is now.
+    /// An approval as it is now, as its card shows it: `partial` says whether that's less than the
+    /// request does.
     fn approval(&self, id: &str) -> Option<serde_json::Value>;
     /// The approvals roll-access holds pending for a grant (docs/code/bots.md §5.12): a turn's
     /// end gives each its card, whatever roll code was told.

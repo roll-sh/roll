@@ -70,6 +70,8 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> Io for T {}
 pub struct Hop {
     /// The stream the connection authenticated as.
     pub stream: String,
+    /// The key it signed in with, so deleting the key ends the connection on the owner.
+    pub key: Option<String>,
     /// The client.
     pub peer: SocketAddr,
     /// The broker address the client was told (the tenant hostname it connected with).

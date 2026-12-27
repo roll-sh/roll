@@ -8,6 +8,10 @@
 /// Largest Unicode scalar value.
 pub const MAX_CP: u32 = 0x10FFFF;
 
+/// What the lists of one state take at least once it has a transition: a list starts with room
+/// for four.
+const STATE_RANGES: usize = 4 * std::mem::size_of::<(u32, u32, u32)>();
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct NState {
     pub accept: bool,
@@ -24,6 +28,8 @@ pub struct Nfa {
     pub(crate) start: u32,
     /// Every transition added so far ([`Nfa::edges`]).
     edges: usize,
+    /// How much of [`Nfa::heap_bytes`] a build has counted.
+    pub(super) counted: usize,
 }
 
 impl Nfa {
@@ -97,6 +103,19 @@ impl Nfa {
     /// what a construction budget reads on every step.
     pub fn edges(&self) -> usize {
         self.edges
+    }
+
+    /// About what a chain of `states` states takes, one character apart: what is asked for
+    /// before one as long as its text is made.
+    pub(super) fn chain_bytes(states: usize) -> usize {
+        states.saturating_mul(2 * std::mem::size_of::<NState>() + STATE_RANGES)
+    }
+
+    /// About what it takes, from its sizes alone (what a build counts as it grows).
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.states.capacity() * std::mem::size_of::<NState>()
+            + self.states.len() * STATE_RANGES
+            + self.edges * std::mem::size_of::<(u32, u32, u32)>()
     }
 
     /// Number of transitions (ranges plus epsilons).

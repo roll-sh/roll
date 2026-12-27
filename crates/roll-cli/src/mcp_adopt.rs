@@ -339,7 +339,7 @@ fn describe(p: &Proposal) -> String {
     crate::mcp_upstream::seen(&format!("{what}{cred}{note}"))
 }
 
-fn ask(question: &str) -> anyhow::Result<bool> {
+pub(crate) fn ask(question: &str) -> anyhow::Result<bool> {
     use std::io::{BufRead, Write};
     eprint!("{question} [y/N] ");
     std::io::stderr().flush()?;

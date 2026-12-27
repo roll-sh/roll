@@ -222,6 +222,12 @@ const MASK_RULES: &str = "rules-v1";
 static RULES_NOW: Mutex<Option<(String, String)>> = Mutex::new(None);
 /// What the fake made and revoked for `logs` links, in order.
 static MINTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// `goes-…` resources that were deleted, or don't answer.
+static GONE: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+/// Those that aren't there for the next reading only: up a moment after roll is.
+static LATE: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+/// Those that refuse the next reading and never answer one after it.
+static HANGS: Mutex<Vec<(&str, bool)>> = Mutex::new(Vec::new());
 /// While set, a `logs` link waits (a while at most) for a second one to reach the provider too,
 /// so two requests racing to make one link both get there whatever the machine's load.
 /// The options each link was made with (a search key's indices and access).
@@ -324,7 +330,24 @@ impl apps_control::integrations::Resources for FakeResources {
     }
 
     async fn link_vars(&self, kind: apps_control::model::LinkKind, r#ref: &str) -> anyhow::Result<Vec<(String, String)>> {
+        let late = {
+            let mut l = LATE.lock();
+            let n = l.len();
+            l.retain(|g| *g != r#ref);
+            l.len() < n
+        } || {
+            let hangs = HANGS.lock().iter_mut().find(|(g, _)| *g == r#ref).map(|(_, asked)| std::mem::replace(asked, true));
+            if hangs == Some(true) {
+                std::future::pending::<()>().await;
+            }
+            hangs.is_some()
+        };
         match (kind.as_str(), r#ref) {
+            // As a product's client says it: what went wrong, and under it where.
+            (k, r) if late || GONE.lock().contains(&r) => Err(anyhow::anyhow!("connecting to 10.0.0.7:6379: refused").context(format!("no {k} {r}"))),
+            ("search", "logs") => Ok(vec![("ELASTICSEARCH_URL".into(), "https://logs.search.roll.test".into())]),
+            ("redis", r) if r.starts_with("goes-") => Ok(vec![("REDIS_URL".into(), format!("redis://default:pw@{r}.redis.roll.test:6379"))]),
+            ("search", r) if r.starts_with("goes-") => Ok(vec![("ELASTICSEARCH_URL".into(), format!("https://{r}.search.roll.test"))]),
             ("postgres", "main") => Ok(vec![("DATABASE_URL".into(), "postgres://app:pw@db.roll.test:5432/main".into())]),
             ("postgres", "orders") => Ok(vec![("DATABASE_URL".into(), format!("postgres://app:{}@db.roll.test:5432/orders", orders_pw()))]),
             ("redis", "cache") => Ok(vec![("REDIS_URL".into(), "redis://default:rd-pw-cache@redis.roll.test:6379".into())]),
@@ -397,6 +420,9 @@ impl apps_control::integrations::Resources for FakeResources {
     }
 
     async fn link(&self, kind: apps_control::model::LinkKind, r#ref: &str, service: &str, options: &apps_control::integrations::LinkOptions) -> anyhow::Result<Option<apps_control::integrations::Minted>> {
+        if kind == apps_control::model::LinkKind::Search && r#ref.starts_with("goes-") {
+            return Ok(Some(apps_control::integrations::Minted { vars: vec![("ELASTICSEARCH_API_KEY".into(), "its-own-key".into())], kept: "key:goes".into() }));
+        }
         LINK_OPTIONS.lock().push(serde_json::Value::Object(options.clone()));
         if (kind.as_str(), r#ref) != ("search", "logs") {
             return Ok(None);
@@ -446,6 +472,10 @@ impl apps_control::integrations::Resources for FakeResources {
             *n -= 1;
             anyhow::bail!("the product is down");
         }
+        // (Another test compares what was made and revoked.)
+        if key == "goes" {
+            return Ok(());
+        }
         MINTED.lock().push(format!("unlink {key}"));
         Ok(())
     }
@@ -478,11 +508,11 @@ impl apps_control::integrations::Resources for FakeResources {
         Ok(Some(apps_control::integrations::Branch::Made(apps_control::integrations::Minted { vars: vec![("DATABASE_URL".into(), format!("postgres://branch:own@db.roll.test:5432/{ref}?branch={name}"))], kept: kept.to_string() })))
     }
 
-    fn mask_digest(&self, project: &str, kind: apps_control::model::LinkKind, _ref: &str) -> Option<String> {
+    fn mask_digest(&self, project: &str, kind: apps_control::model::LinkKind, _ref: &str) -> anyhow::Result<Option<String>> {
         if let Some((_, now)) = RULES_NOW.lock().as_ref().filter(|(p, _)| p == project) {
-            return Some(now.clone());
+            return Ok(Some(now.clone()));
         }
-        (kind == apps_control::model::LinkKind::Postgres).then(|| MASK_RULES.to_string())
+        Ok((kind == apps_control::model::LinkKind::Postgres).then(|| MASK_RULES.to_string()))
     }
 
     async fn unbranch(&self, _kind: apps_control::model::LinkKind, _ref: &str, kept: &str) -> anyhow::Result<()> {
@@ -4270,6 +4300,22 @@ async fn an_environment_with_its_own_data_gets_a_branch_of_each_database() {
     assert_eq!(ours(), [format!("branch main {name}"), format!("unbranch {name}")]);
 }
 
+/// What rolld's gate is told of an environment or a service that couldn't be read is that it couldn't:
+/// never "there's no such thing", and never whether it's protected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_service_that_cant_be_read_is_neither_gone_nor_unprotected() {
+    let w = world().await;
+    let (svc, _) = image_service(&w, "orders", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap();
+    assert_eq!((w.apps.read_env_protected(id, "staging"), w.apps.read_service_protected(id)), (Ok(Some(false)), Ok(Some(true))));
+    assert_eq!((w.apps.read_env_protected("svc_none", "staging"), w.apps.read_service_protected("svc_none")), (Ok(None), Ok(None)));
+    let db = code_sql::Db::open_sqlite(&w._dir.path().join("apps.db"), code_sql::SqliteOptions { readers: 1, cache_kib: 1024 }).unwrap();
+    db.write(|c| -> code_sql::Result<()> { c.execute("ALTER TABLE environments RENAME TO away", ())?; Ok(()) }).unwrap();
+    let away = (w.apps.read_env_protected(id, "staging"), w.apps.read_service_protected(id), apps_control::known(w.apps.store.environment(id, "staging")).is_err());
+    db.write(|c| -> code_sql::Result<()> { c.execute("ALTER TABLE away RENAME TO environments", ())?; Ok(()) }).unwrap();
+    assert!(away.0.is_err() && away.1.is_err() && away.2, "{away:?}");
+}
+
 /// A new environment's data is its own unless sharing production's is asked for (Railway's,
 /// Render's, Supabase's default; review 34, product gap 1: a staging migration that drops a
 /// column dropped production's). A service with no data linked makes one with no branch; the
@@ -4735,6 +4781,63 @@ async fn a_push_nothing_tested_is_tried_on_a_few_requests_first() {
     assert_eq!(pushed("d4d4d4d4d4d4").await, ("active".into(), false, String::new()));
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     visitors.await.unwrap();
+}
+
+/// A deploy keyed like one of roll's own (a landing's, a push's, …) would be taken for the push it
+/// names: refused. A push whose checks passed and that still can't be deployed an hour later is a
+/// failed deploy that says why, and no longer waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_is_deployed_whatever_keys_its_callers_send() {
+    use apps_control::integrations::Ci;
+    let w = world().await;
+    let (_, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "site", "source": {"kind": "repo", "repo": "acme/site"} }))).await;
+    let id = svc["id"].as_str().unwrap_or_else(|| panic!("{svc}")).to_string();
+    assert_eq!(settled(&w, &id, "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await["status"], "active");
+    let base = format!("/v1/apps/services/{id}/environments/production");
+    let keyed = |route: &'static str, key: &'static str| {
+        let (api, base) = (w.api.clone(), base.clone());
+        async move {
+            let req = Request::post(format!("{base}/{route}")).header("content-type", "application/json").header("idempotency-key", key).body(Body::from("{}")).unwrap();
+            let resp = api.oneshot(req).await.unwrap();
+            let st = resp.status();
+            (st, serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap())
+        }
+    };
+    for route in ["deploys", "redeploy"] {
+        for key in ["landing:2", "git:production:b2b2b2b2b2b2", "git-tag:production:v1:b2b2b2b2b2b2", "base:dep_1:sha256:b2", "secrets:b2:dep_1"] {
+            let (st, e) = keyed(route, key).await;
+            assert!(st == StatusCode::BAD_REQUEST && e.to_string().contains("roll's own"), "{route} {key}: {st} {e}");
+        }
+    }
+    // What roll's own GitHub Action, previews and gateway send isn't among them.
+    for key in ["github:acme/site:1:1:production", "redeploy:k1:dep_1", "mcp-b2b2", "app:landing:2"] {
+        let (st, d) = keyed("redeploy", key).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{key}: {d}");
+        settled(&w, &id, "production", d["id"].as_str().unwrap()).await;
+    }
+    w.code.push("b2b2b2b2b2b2", "second", &[("server.js", "v2")]);
+    get_until(&w.api, &base, |e| e["active"]["revision"] == "b2b2b2b2b2b2").await;
+    // One that can't be queued though its checks passed (its landing's key is another deploy's).
+    call(&w.api, "PUT", &base, Some(json!({"wait_for_ci": true}))).await;
+    *w.code.ci.lock() = Some(Ci::Pending);
+    w.code.push("c3c3c3c3c3c3", "third", &[("server.js", "v3")]);
+    get_until(&w.api, &base, |e| e["waiting_for_ci"] == "c3c3c3c3c3c3").await;
+    let by = apps_control::model::By { trigger: apps_control::model::Trigger::Manual, actor: None };
+    let other = w.apps.deploy(&id, "production", json!({"revision": "a1a1a1a1a1a1"}), by, None, Some("landing:3")).await.unwrap();
+    assert_eq!(settled(&w, &id, "production", &other.id).await["status"], "active");
+    *w.code.ci.lock() = Some(Ci::Passed);
+    let now = code_sql::now_ms();
+    w.apps.settle_ci_waits(now).await;
+    assert_eq!(call(&w.api, "GET", &base, None).await.1["waiting_for_ci"], "c3c3c3c3c3c3", "tried again meanwhile");
+    w.apps.settle_ci_waits(now + 3_700_000).await;
+    let (_, env) = call(&w.api, "GET", &base, None).await;
+    assert!(env["waiting_for_ci"].is_null(), "{env}");
+    let last = settled(&w, &id, "production", env["latest"]["id"].as_str().unwrap()).await;
+    assert_eq!((&last["status"], &last["revision"], &env["active"]["revision"]), (&json!("failed"), &json!("c3c3c3c3c3c3"), &json!("a1a1a1a1a1a1")), "{last}");
+    assert!(last["error"].as_str().is_some_and(|e| e.contains("couldn't be deployed for an hour") && e.ends_with("Deploy it again")), "{last}");
+    // Deployed again by hand, it goes out.
+    let (_, d) = call(&w.api, "POST", &format!("{base}/deploys"), Some(json!({"revision": "c3c3c3c3c3c3"}))).await;
+    assert_eq!(settled(&w, &id, "production", d["id"].as_str().unwrap()).await["status"], "active");
 }
 
 /// A volume is backed up to object storage and restored from it, the environment asleep
@@ -7292,6 +7395,17 @@ async fn a_copy_that_follows_its_source_is_cut_over_step_by_step_and_a_cancel_dr
     assert_eq!(FOLLOWS.lock().len(), 2, "the subscription stays: {:?}", FOLLOWS.lock());
     FOLLOWS.lock().truncate(1);
 
+    // Another of its links can't be read: refused before anything stops, since by the time the
+    // redeploy stopped on it there would be no way back.
+    assert_eq!(call(&w.api, "PUT", &format!("/v1/apps/services/{id}/links/redis/goes-g"), Some(json!({}))).await.0, StatusCode::OK);
+    GONE.lock().push("goes-g");
+    let (st, e) = call(&w.api, "POST", &format!("{copy}/{job_id}/cutover"), Some(json!({}))).await;
+    assert!(st == StatusCode::CONFLICT && e.to_string().contains("REDIS_URL of the link to redis goes-g") && e.to_string().contains("Nothing was stopped"), "{st} {e}");
+    GONE.lock().retain(|g| *g != "goes-g");
+    let row = w.apps.store.environment(&id, "production").unwrap();
+    assert!(row.maintenance.is_none() && !row.paused);
+    assert_eq!(call(&w.api, "GET", &format!("{copy}/{job_id}"), None).await.1["state"], "following");
+
     // The cutover, step by step. The source's WAL moves meanwhile with only the server's own
     // records (no transaction started): that's still quiet.
     w.fake.copy_source_wal_only.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -7370,6 +7484,42 @@ async fn a_copy_that_follows_its_source_is_cut_over_step_by_step_and_a_cancel_dr
     assert!(served(), "redeployed and served again");
     assert_eq!(FOLLOWS.lock().last().unwrap(), &format!("unsubscribe orders {}", w.fake.copies.lock().iter().rev().find_map(|s| s.vars.iter().find(|(n, _)| n == "ROLL_COPY_SLOT").map(|(_, v)| v.clone())).unwrap()));
     assert_eq!(call(&w.api, "GET", &format!("{copy}/{job_id}"), None).await.0, StatusCode::NOT_FOUND, "nothing left of the follow");
+
+    // The same with that link gone by then: it stays paused, and whoever resumes it by hand
+    // starts nothing on the old database, neither what was loaded nor the stopped instance that
+    // was made with its address.
+    let old = json!({"set": {"DATABASE_URL": "postgres://old:s3cr3t-old@93.184.216.34:6543/shop", "FAKE_ECHO": "DATABASE_URL"}});
+    assert_eq!(call(&w.api, "PATCH", &format!("{env}/variables"), Some(old)).await.0, StatusCode::OK);
+    let (_, d) = call(&w.api, "POST", &format!("{env}/redeploy"), Some(json!({}))).await;
+    assert_eq!(settled(&w, &id, "production", d["id"].as_str().unwrap()).await["status"], "active");
+    let at = host(&svc["environments"][0]["url"]);
+    let (_, on) = visit_deployment(&w, &at, d["id"].as_str().unwrap()).await;
+    assert!(on["vars"]["DATABASE_URL"].as_str().unwrap().contains("s3cr3t-old"), "{on}");
+    let (_, job) = call(&w.api, "POST", &copy, Some(follow.clone())).await;
+    let job_id = job["id"].as_str().unwrap().to_string();
+    assert_eq!(ended(job_id.clone()).await.0["status"], "succeeded");
+    assert!(w.apps.store.copy_follow_cutover(&job_id, "cut_dead3").unwrap() && w.apps.store.copy_follow_stopped(&job_id, "cut_dead3", 7).unwrap());
+    stopped();
+    w.apps.live(&id, "production").set_paused(true);
+    w.apps.live(&id, "production").sleep().await;
+    assert!(w.apps.store.copy_follow_cut_over(&job_id, "cut_dead3").unwrap());
+    GONE.lock().push("goes-g");
+    now += 120_000;
+    w.apps.cron_pass(now).await;
+    for _ in 0..500 {
+        if recovered("failed").await > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!((recovered("failed").await, recovered("redeployed").await), (1, 1));
+    let row = w.apps.store.environment(&id, "production").unwrap();
+    assert!(row.paused && row.maintenance.is_some(), "stopped until somebody mends the link");
+    GONE.lock().retain(|g| *g != "goes-g");
+    let (st, e) = call(&w.api, "PUT", &env, Some(json!({"paused": false, "maintenance": false, "scheduled": true}))).await;
+    assert_eq!(st, StatusCode::OK, "{e}");
+    let (st, on) = visit(&w, &at, "/").await;
+    assert_eq!((st, &on["vars"]["DATABASE_URL"]), (StatusCode::OK, &json!(format!("postgres://app:{}@db.roll.test:5432/orders", orders_pw()))), "{on}");
 
     // A third, canceled once its source is gone for good: only the slot is left, the service
     // isn't deleted while it is, and forgetting it (nothing else) lets the delete through.
@@ -10064,6 +10214,14 @@ async fn a_rollback_with_its_data_rewinds_each_database_as_the_caller() {
     let (st, e) = as_person("usr_ada", format!("{base}/rollback"), json!({"data": true})).await;
     assert!(st == StatusCode::CONFLICT && e["error"].as_str().unwrap().contains("neighbour/production uses it too"), "{st} {e}");
     assert_eq!(call(&w.api, "DELETE", &format!("/v1/apps/services/{other}/links/postgres/main"), None).await.0, StatusCode::NO_CONTENT);
+    // Nor while the deploy would stop on another link: the databases would be rewound by then.
+    assert_eq!(call(&w.api, "PUT", &format!("/v1/apps/services/{id}/links/search/goes-h"), Some(json!({}))).await.0, StatusCode::OK);
+    GONE.lock().push("goes-h");
+    let (st, e) = as_person("usr_ada", format!("{base}/rollback"), json!({"data": true})).await;
+    assert!(st == StatusCode::CONFLICT && e.to_string().contains("the link to search goes-h") && e.to_string().contains("Nothing was changed"), "{st} {e}");
+    assert!(REWOUND.lock().is_empty() && !w.apps.store.environment(&id, "production").unwrap().paused);
+    GONE.lock().retain(|g| *g != "goes-h");
+    assert_eq!(call(&w.api, "DELETE", &format!("/v1/apps/services/{id}/links/search/goes-h"), None).await.0, StatusCode::NO_CONTENT);
     // Ada may: each database rewound as her, then the image, then out of maintenance.
     REWIND_HOLD.store(true, Ordering::SeqCst);
     let (st, r) = as_person("usr_ada", format!("{base}/deploys/{}/rollback", d1["id"].as_str().unwrap()), json!({"data": true})).await;
@@ -11424,6 +11582,157 @@ async fn a_roll_reference_variable_reads_its_environments_secret() {
     // Roll's binding is in the audit trail as roll's (no actor), naming the variable and the person.
     let trail = call(&w.api, "GET", &format!("/v1/apps/services/{id}/activity"), None).await.1;
     assert!(trail.as_array().unwrap().iter().any(|e| e["kind"] == "audit.variables.bound" && e["data"]["variable"] == "MINE" && e["data"]["person"] == "usr_ada" && e["data"]["actor"].is_null()), "{trail}");
+}
+
+/// A link whose resource can't be read stops the deploy, naming the variables and the link, and
+/// what's live goes on with what it has: with none of its variables, and with only the
+/// credentials the link made for itself (half a link). Another link isn't rotated meanwhile. One
+/// whose variables the service sets itself stops nothing, nor does one that was unlinked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deploy_without_a_links_variables_stops_and_whats_live_stays() {
+    let w = world().await;
+    let (svc, _) = image_service(&w, "api", json!({"port": 80, "min_instances": 1})).await;
+    let (id, at) = (svc["id"].as_str().unwrap().to_string(), host(&svc["environments"][0]["url"]));
+    let base = format!("/v1/apps/services/{id}/environments/production");
+    let set = |body: Value| {
+        let (api, path) = (w.api.clone(), format!("{base}/variables"));
+        async move { assert!(call(&api, "PATCH", &path, Some(body)).await.0.is_success()) }
+    };
+    let deploy = || async {
+        let (_, d) = call(&w.api, "POST", &format!("{base}/redeploy"), Some(json!({}))).await;
+        settled(&w, &id, "production", d["id"].as_str().unwrap_or_else(|| panic!("{d}"))).await
+    };
+    for link in ["redis/goes-a", "search/goes-b"] {
+        let (st, l) = call(&w.api, "PUT", &format!("/v1/apps/services/{id}/links/{link}"), Some(json!({}))).await;
+        assert_eq!(st, StatusCode::OK, "{l}");
+    }
+    set(json!({"set": {"FAKE_ECHO": "REDIS_URL,ELASTICSEARCH_URL,ELASTICSEARCH_API_KEY"}})).await;
+    let good = deploy().await;
+    assert_eq!(good["status"], "active", "{good}");
+    let live = good["id"].as_str().unwrap().to_string();
+    let has = json!({"REDIS_URL": "redis://default:pw@goes-a.redis.roll.test:6379", "ELASTICSEARCH_URL": "https://goes-b.search.roll.test", "ELASTICSEARCH_API_KEY": "its-own-key"});
+    assert_eq!(visit_deployment(&w, &at, &live).await.1["vars"], has);
+
+    for (gone, says) in [("goes-a", "REDIS_URL of the link to redis goes-a couldn't be read: no redis goes-a"), ("goes-b", "the variables of the link to search goes-b couldn't be read: no search goes-b")] {
+        GONE.lock().push(gone);
+        let d = deploy().await;
+        assert_eq!(d["status"], "failed", "{d}");
+        assert!(d["error"].as_str().is_some_and(|e| e.contains(says) && e.contains("Nothing was put live")), "{d}");
+        assert!(!d.to_string().contains("10.0.0.7"), "never where it was looked for: {d}");
+        let (st, body) = visit(&w, &at, "/").await;
+        assert_eq!((st, &body["deployment"], &body["vars"]), (StatusCode::OK, &json!(live), &has), "what's live has what it had: {body}");
+        // Nor is a new key made for the other link: every deploy with it would stop.
+        if gone == "goes-a" {
+            let (st, r) = call(&w.api, "POST", &format!("/v1/apps/services/{id}/links/search/goes-b/rotate"), Some(json!({}))).await;
+            assert!(st == StatusCode::CONFLICT && r.to_string().contains(says) && r.to_string().contains("Nothing was rotated"), "{st} {r}");
+        }
+        GONE.lock().retain(|g| *g != gone);
+    }
+
+    GONE.lock().extend(["goes-a", "goes-b"]);
+    set(json!({"set": {"REDIS_URL": "redis://my-own:6379"}})).await;
+    assert_eq!(call(&w.api, "DELETE", &format!("/v1/apps/services/{id}/links/search/goes-b"), None).await.0, StatusCode::NO_CONTENT);
+    let d = deploy().await;
+    assert_eq!(d["status"], "active", "its own value and no link: nothing is missing: {d}");
+    assert_eq!(visit_deployment(&w, &at, d["id"].as_str().unwrap()).await.1["vars"], json!({"REDIS_URL": "redis://my-own:6379"}));
+    GONE.lock().retain(|g| !["goes-a", "goes-b"].contains(g));
+}
+
+/// A server that restarts while a live deployment's variables can't be read takes nothing down:
+/// what runs is kept and goes on answering, the environment says why, a restart that couldn't
+/// start it again is refused, and what sleeps isn't started without them; once they can be read
+/// the next request starts it. A resource that went after its app went live keeps nobody asleep:
+/// the app starts without that link's variables, and is replaced once they can be read. One that's
+/// only up a moment after roll is read again first, so its app never starts without them; one that
+/// never answers is waited for a few seconds, no more, visitors who leave meanwhile leave nothing
+/// waiting, and it's asked anew once it answers again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_while_variables_cant_be_read_takes_nothing_down() {
+    let mut w = world_with(|c| (c.live.read_again, c.live.read_within) = (Duration::from_millis(20), Duration::from_secs(7))).await;
+    let mut made = Vec::new();
+    for (name, min) in [("up", 1), ("asleep", 0), ("linked", 0), ("late", 0), ("hung", 0)] {
+        let (svc, _) = image_service(&w, name, json!({"port": 80, "min_instances": min})).await;
+        let id = svc["id"].as_str().unwrap().to_string();
+        let base = format!("/v1/apps/services/{id}/environments/production");
+        if let Some(to) = [("linked", "goes-c"), ("late", "goes-d"), ("hung", "goes-f")].iter().find(|(n, _)| *n == name).map(|(_, r)| r) {
+            assert_eq!(call(&w.api, "PUT", &format!("/v1/apps/services/{id}/links/redis/{to}"), Some(json!({}))).await.0, StatusCode::OK);
+        }
+        assert!(call(&w.api, "PATCH", &format!("{base}/variables"), Some(json!({"set": {"FAKE_ECHO": "GREETING,REDIS_URL", "GREETING": "hello"}}))).await.0.is_success());
+        let (_, d) = call(&w.api, "POST", &format!("{base}/redeploy"), Some(json!({}))).await;
+        assert_eq!(settled(&w, &id, "production", d["id"].as_str().unwrap()).await["status"], "active");
+        made.push((id, base, host(&svc["environments"][0]["url"]), d["id"].as_str().unwrap().to_string()));
+    }
+    let [up, asleep, linked, late, hung]: [_; 5] = made.try_into().unwrap();
+    let running = |w: &World, id: &str| w.fake.instances(id).into_iter().filter(|(_, _, s)| *s == FakeState::Running).map(|(n, _, _)| n).collect::<Vec<_>>();
+    let (_, body) = visit_deployment(&w, &up.2, &up.3).await;
+    let was = body["instance"].as_str().unwrap().to_string();
+    // A reference nobody can read any more, and a database that was deleted.
+    let missing = std::collections::BTreeMap::from([("OTHER".to_string(), "roll://production/missing".to_string())]);
+    for id in [&up.0, &asleep.0] {
+        w.apps.store.change_variables(id, "production", &missing, &[], &Default::default()).unwrap();
+    }
+    GONE.lock().push("goes-c");
+    LATE.lock().push("goes-d");
+    HANGS.lock().push(("goes-f", false));
+    w.restart().await;
+    // The new process takes each as its keeper or a visit asks for it.
+    for (id, _, at, _) in [&up, &asleep, &linked, &late, &hung] {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        // (Nobody stays for the one that hangs.)
+        let stays = Duration::from_millis(if *id == hung.0 { 100 } else { 30_000 });
+        while !w.apps.owns(id) && Instant::now() < deadline {
+            let _ = tokio::time::timeout(stays, visit(&w, at, "/")).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    let tasks = || tokio::runtime::Handle::current().metrics().num_alive_tasks();
+    let before = tasks();
+    let left = futures::future::join_all((0..200).map(|_| tokio::time::timeout(Duration::from_millis(50), visit(&w, &hung.2, "/")))).await;
+    assert!(left.iter().all(|v| v.is_err()), "nobody had an answer yet");
+    assert!(tasks() < before + 50, "{before} tasks before, {} once they left", tasks());
+
+    let e = get_until(&w.api, &up.1, |e| e["notices"].as_array().is_some_and(|n| n.iter().any(|n| n.as_str().unwrap().contains("what runs is kept")))).await;
+    assert!(e["notices"].to_string().contains("OTHER (roll://production/missing)"), "{e}");
+    assert!(e["notices"].to_string().contains("isn't kept until"), "nor is what it prints: {e}");
+    let live = w.apps.load_live(&up.0, "production").await.unwrap();
+    assert!(live.built_within(-1, 1), "a rotation waits for it: it may hold any credential there was");
+    let (st, body) = visit(&w, &up.2, "/").await;
+    assert_eq!((st, &body["instance"], &body["vars"]["GREETING"]), (StatusCode::OK, &json!(was), &json!("hello")), "{body}");
+    let (st, r) = call(&w.api, "POST", &format!("{}/restart", up.1), None).await;
+    assert!(st == StatusCode::CONFLICT && r.to_string().contains("OTHER"), "{st} {r}");
+    assert!(running(&w, &up.0).contains(&was), "still up");
+    assert_eq!(visit(&w, &asleep.2, "/").await.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(running(&w, &asleep.0).is_empty(), "never without its variables");
+    let (st, body) = visit(&w, &linked.2, "/").await;
+    assert_eq!((st, &body["vars"]), (StatusCode::OK, &json!({"GREETING": "hello"})), "{body}");
+    assert_eq!(visit(&w, &late.2, "/").await.0, StatusCode::OK);
+    for (name, _, _) in w.fake.instances(&late.0) {
+        assert!(w.fake.spec(&name).unwrap().vars.iter().any(|(k, _)| k == "REDIS_URL"), "{name} was made without its database");
+    }
+    let (st, body) = tokio::time::timeout(Duration::from_secs(20), visit(&w, &hung.2, "/")).await.expect("nobody waits for a product that never answers");
+    assert_eq!((st, &body["vars"]), (StatusCode::OK, &json!({"GREETING": "hello"})), "{body}");
+    HANGS.lock().retain(|(g, _)| *g != "goes-f");
+
+    for id in [&up.0, &asleep.0] {
+        w.apps.store.change_variables(id, "production", &Default::default(), &["OTHER".into()], &Default::default()).unwrap();
+    }
+    GONE.lock().retain(|g| *g != "goes-c");
+    let mut now = code_sql::now_ms();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        now += 61_000;
+        w.apps.cron_pass(now).await;
+        let (a, l, h) = (visit(&w, &asleep.2, "/").await, visit(&w, &linked.2, "/").await, visit(&w, &hung.2, "/").await);
+        let quiet = call(&w.api, "GET", &up.1, None).await.1["notices"].is_null();
+        let has = |v: &(StatusCode, Value), r: &str| v.1["vars"]["REDIS_URL"] == format!("redis://default:pw@{r}.redis.roll.test:6379");
+        if quiet && a.0 == StatusCode::OK && has(&l, "goes-c") && has(&h, "goes-f") {
+            assert_eq!(a.1["vars"]["GREETING"], "hello", "{a:?}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "asleep: {a:?}, linked: {l:?}, hung: {h:?}, up quiet: {quiet}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(running(&w, &up.0).contains(&was), "what ran all along was never replaced");
 }
 
 /// roll secrets as the env store, roll apps' side: a deploy asks to move the environment's
@@ -14754,6 +15063,9 @@ impl apps_control::integrations::SecretSource for FakeVault {
         self.0.lock().push(format!("end {project}/{env}"));
         Ok(())
     }
+    async fn may_reveal(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &[(&str, apps_control::integrations::Reveal<'_>)]) -> anyhow::Result<bool> {
+        Ok(true)
+    }
 }
 
 /// Keys a closed environment uses without seeing them (roll secrets' placeholders): its
@@ -14922,6 +15234,70 @@ async fn a_closed_environment_uses_its_keys_without_seeing_them() {
         assert!(call(&w.api, "DELETE", &format!("/v1/apps/services/{svc}/environments/staging"), None).await.0.is_success());
     }
     assert!(vault.0.lock().contains(&format!("end {}/staging", w.project)), "{:?}", vault.0.lock());
+}
+
+/// A closed environment whose linked database is gone moves to its next interception CA too: not
+/// at once (what runs has the database's address, what it would move to hasn't, and it may be
+/// back in a moment), without a failed deploy, and before the CA it trusts ends, since every
+/// call its keys are for would fail then. Once the database is back, what runs without it is
+/// replaced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_environment_whose_database_is_gone_moves_before_its_ca_ends() {
+    let vault = Arc::new(FakeVault(Default::default(), Mutex::new("FAKECA".into())));
+    let v2 = vault.clone();
+    let w = world_full(|c| c.live.read_again = Duration::from_millis(20), false, move |d| d.secrets = v2).await;
+    let (svc, _) = image_service(&w, "api", json!({"port": 80, "min_instances": 1})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let base = format!("/v1/apps/services/{id}/environments/staging");
+    assert_eq!(call(&w.api, "PUT", &format!("/v1/apps/services/{id}/links/redis/goes-e"), Some(json!({}))).await.0, StatusCode::OK);
+    // (The resources' stand-in branches only Postgres: this one shares production's Redis.)
+    assert_eq!(call(&w.api, "PUT", &base, Some(json!({"data": "none"}))).await.0, StatusCode::OK);
+    let mut req = Request::builder().method("PUT").uri(&base).header("content-type", "application/json").body(Body::from(json!({"egress": {"mode": "roll", "hosts": ["api.stripe.com"]}}).to_string())).unwrap();
+    req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, fresh_until: 0, session: "ses_1".into() });
+    assert!(w.api.clone().oneshot(req).await.unwrap().status().is_success());
+    let (_, d) = call(&w.api, "POST", &format!("{base}/deploys"), Some(json!({}))).await;
+    assert_eq!(settled(&w, &id, "staging", d["id"].as_str().unwrap()).await["status"], "active");
+    // What the live deployment's running instances were made with.
+    let running = || {
+        let live = w.apps.live(&id, "staging").template().map(|t| t.deployment.clone());
+        w.fake.instances(&id).into_iter().filter(|(_, d, s)| Some(d) == live.as_ref() && *s == FakeState::Running).filter_map(|(n, ..)| w.fake.spec(&n)).collect::<Vec<_>>()
+    };
+    let has = |s: &apps_control::runtime::InstanceSpec, what: &str| s.vars.iter().any(|(k, _)| k == what);
+    let trusts = |s: &apps_control::runtime::InstanceSpec, ca: &str| s.files.iter().any(|(p, c)| p == apps_control::deploy::INTERCEPT_CA && c.contains(ca));
+    let until = async |what: &str, ok: &dyn Fn(&[apps_control::runtime::InstanceSpec]) -> bool, pass: Option<i64>| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut now = pass;
+        while !ok(&running()) {
+            assert!(Instant::now() < deadline, "{what}");
+            if let Some(n) = &mut now {
+                *n += 61_000;
+                w.apps.cron_pass(*n).await;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    until("closed, with its database", &|r| r.len() == 1 && has(&r[0], "REDIS_URL") && trusts(&r[0], "FAKECA"), None).await;
+
+    GONE.lock().push("goes-e");
+    *vault.1.lock() = "FAKECA2".into();
+    let deploys = || async { call(&w.api, "GET", &format!("{base}/deploys"), None).await.1.as_array().unwrap().len() };
+    let start = code_sql::now_ms() + 61_000;
+    for minutes in [0, 11, 22] {
+        w.apps.cron_pass(start + minutes * 60_000).await;
+    }
+    assert_eq!(deploys().await, 1, "no move yet, and none that failed");
+    let said = get_until(&w.api, &format!("{base}/logs?q=don%27t%20move%20to%20the%20next%20yet"), |l| l.as_array().is_some_and(|a| !a.is_empty())).await;
+    assert!(said.as_array().unwrap().len() == 1 && said.to_string().contains("REDIS_URL of the link to redis goes-e"), "said once: {said}");
+    assert!(has(&running()[0], "REDIS_URL"), "what runs has what it had");
+
+    // Its CA lives a day: in its last hour the move is made without the database's address.
+    let last = start + 23 * 3_600_000 + 30 * 60_000;
+    w.apps.cron_pass(last).await;
+    until("moved to the next CA", &|r| r.iter().any(|s| trusts(s, "FAKECA2")), None).await;
+    assert!(running().iter().all(|s| !has(s, "REDIS_URL") && has(s, "STRIPE_KEY")));
+    assert_eq!(deploys().await, 2);
+    GONE.lock().retain(|g| *g != "goes-e");
+    until("replaced once its database is back", &|r| !r.is_empty() && r.iter().all(|s| has(s, "REDIS_URL") && trusts(s, "FAKECA2")), Some(last)).await;
 }
 
 /// A closed network's code chooses how often it connects to a host its keys are bound to: at
@@ -15844,8 +16220,22 @@ impl apps_control::integrations::LinkMakers for DeploysBut {
     async fn reaches(&self, _: &apps_control::integrations::Acting, _: &str, _: &str, _: &str) -> bool {
         true
     }
-    async fn deploys(&self, person: &str, _: &str, _: &str) -> bool {
-        person != self.0
+    async fn deploys(&self, person: &str, _: &str, _: &str) -> anyhow::Result<bool> {
+        Ok(person != self.0)
+    }
+}
+
+/// Link makers that can't say who may deploy until told they can (roll-access not up yet).
+struct DeploysLater(Arc<std::sync::atomic::AtomicBool>);
+
+#[async_trait]
+impl apps_control::integrations::LinkMakers for DeploysLater {
+    async fn reaches(&self, _: &apps_control::integrations::Acting, _: &str, _: &str, _: &str) -> bool {
+        true
+    }
+    async fn deploys(&self, _: &str, _: &str, _: &str) -> anyhow::Result<bool> {
+        anyhow::ensure!(self.0.load(std::sync::atomic::Ordering::SeqCst), "not up yet");
+        Ok(true)
     }
 }
 
@@ -15910,6 +16300,51 @@ async fn a_developers_deployment_is_held_once_a_link_makes_its_environment_prote
             assert!(!w.fake.spec(&name).unwrap().vars.iter().any(|(k, _)| k == "DATABASE_URL"), "{name} got production's DATABASE_URL");
         }
     }
+}
+
+/// Whether its person may still deploy there can't be told as roll starts again: that's no
+/// refusal. What runs is kept and nothing is held, and once it can be told the environment has its
+/// variables.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deployment_whose_maker_cant_be_checked_yet_isnt_held() {
+    let mut w = world_with(|c| (c.live.read_again, c.live.read_within) = (Duration::from_millis(20), Duration::from_secs(7))).await;
+    let (svc, _) = image_service(&w, "api", json!({"port": 80, "min_instances": 1})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let staging = format!("/v1/apps/services/{id}/environments/staging");
+    assert_eq!(call(&w.api, "PUT", &staging, Some(json!({"data": "none"}))).await.0, StatusCode::OK);
+    let d = person_deploys(&w, &id, "staging", "usr_dev").await;
+    let fake = w.fake.clone();
+    let running = || fake.instances(&id).into_iter().filter(|(_, dep, st)| *dep == d && *st == FakeState::Running).map(|(n, _, _)| n).collect::<Vec<_>>();
+    let before = running();
+    assert!(!before.is_empty(), "staging runs");
+    assert_eq!(call(&w.api, "PUT", &format!("/v1/apps/services/{id}/links/postgres/main"), Some(json!({}))).await.0, StatusCode::OK);
+    let up = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let makers = DeploysLater(up.clone());
+    w.restart_with(|a| a.set_link_makers(Arc::new(makers))).await;
+    let tpl = loaded_again(&w, &id, "staging").await.template().unwrap();
+    assert!(!tpl.held && tpl.unread.as_ref().is_some_and(|u| !u.starts), "not held, and nothing new starts yet");
+    assert!(!tpl.spec.vars.iter().any(|(k, _)| k == "DATABASE_URL"), "nor has it staging's variables");
+    assert_eq!(running(), before, "the running instance is kept");
+    let env = call(&w.api, "GET", &staging, None).await.1;
+    assert!(env["held_why"].is_null() && env["held_after"].is_null(), "{env}");
+    assert!(env["notices"].to_string().contains("can't be checked right now"), "it says why: {env}");
+
+    // Handed over: read again at once, not at the next minute's pass (a new
+    // process's first comes after ten seconds).
+    up.store(true, std::sync::atomic::Ordering::SeqCst);
+    w.apps.read_unread_now();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let tpl = w.apps.load_live(&id, "staging").await.unwrap().template().unwrap();
+        if tpl.unread.is_none() {
+            assert!(!tpl.held && tpl.spec.vars.iter().any(|(k, _)| k == "DATABASE_URL"), "what starts now has its variables");
+            break;
+        }
+        assert!(Instant::now() < deadline, "never read again: {:?}", tpl.unread);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let env = call(&w.api, "GET", &staging, None).await.1;
+    assert!(env["held_why"].is_null() && env["held_after"].is_null(), "no hold is left: {env}");
 }
 
 /// Only an environment that became protected after its person deployed it is held: production,

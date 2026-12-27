@@ -188,6 +188,7 @@ fn as_row<'a>(e: &'a AuditEvent, rule: Option<&'a Value>) -> access::Row<'a> {
         user: e.user.as_deref(),
         connection: e.connection.as_deref(),
         rule,
+        outcome: e.outcome.as_deref(),
     }
 }
 
@@ -229,7 +230,7 @@ pub(crate) const CHAIN_COLUMNS: &str = "seq, hash, digest";
 pub(crate) fn chain_row(r: &code_sql::Row<'_>) -> code_sql::Result<ChainRow> {
     let event = audit_row(r)?;
     let rule = r.get::<_, Option<String>>(20)?.and_then(|j| serde_json::from_str(&j).ok());
-    Ok(ChainRow { event, rule, seq: r.get(21)?, hash: r.get(22)?, digest: r.get(23)? })
+    Ok(ChainRow { event, rule, seq: r.get(22)?, hash: r.get(23)?, digest: r.get(24)? })
 }
 
 /// The head: (seq, hash, start, mac).
@@ -262,14 +263,14 @@ pub(crate) fn append(c: &Conn<'_>, key: &AuditKey, rows: &[(&AuditEvent, Option<
     }
     let start = start.unwrap_or(was_start);
     let mut hash = prev;
-    let mut args: Vec<code_sql::Value> = Vec::with_capacity(rows.len() * 24);
+    let mut args: Vec<code_sql::Value> = Vec::with_capacity(rows.len() * 25);
     for ((e, digest), seq) in rows.iter().zip(first..) {
         let rule = e.rule.as_ref().and_then(|r| serde_json::to_value(r).ok());
         hash = chain::link_bytes(&hash, &access::canonical(&as_row(e, rule.as_ref()), seq, *digest));
         args.extend(crate::store::audit_values(e));
         args.extend([code_sql::Value::Int(seq), code_sql::Value::Text(hash.clone()), digest.map_or(code_sql::Value::Null, |d| code_sql::Value::Text(d.into()))]);
     }
-    let marks = format!("({})", vec!["?"; 24].join(", "));
+    let marks = format!("({})", vec!["?"; 25].join(", "));
     c.wake("roll_access_sinks");
     c.execute(&format!("INSERT INTO audit ({}, {CHAIN_COLUMNS}) VALUES {}", crate::store::AUDIT_FIELDS, vec![marks.as_str(); rows.len()].join(", ")), args.as_slice())?;
     let tag = intact.then(|| key.mac(&head_msg(last, &hash, start)));
@@ -389,6 +390,7 @@ fn digest_event(now: i64, through: i64, gap: bool) -> AuditEvent {
         user: None,
         connection: None,
         rule: None,
+        outcome: None,
     }
 }
 

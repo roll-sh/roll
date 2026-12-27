@@ -370,10 +370,7 @@ async fn create(State(x): State<Ctx>, Path(id): Path<String>, parts: Parts, body
         }
         // As the caller: `reveal` on the folder (a protected environment's rules, never a
         // sensitive key), audited.
-        let (value, problems) = x.secrets.reveal(&project, &s.environment, &path, &s.key, true, &caller)?;
-        if let Some(p) = problems.first() {
-            return Err(bad(format!("{} didn't resolve: {}", s.key, p.problem)));
-        }
+        let value = x.secrets.reveal(&project, &s.environment, &path, &s.key, true, &caller)?;
         if value.expose().is_empty() {
             return Err(bad(format!("{} is empty in {}:{path}", s.key, s.environment)));
         }

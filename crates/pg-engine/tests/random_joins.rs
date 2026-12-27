@@ -13,6 +13,7 @@ mod common;
 
 use common::{engine_session, open_store};
 use pg_engine::session::Session;
+use pg_engine::types::Value;
 
 /// A small generator (splitmix64): a seed's queries are the same everywhere.
 struct Rng(u64);
@@ -293,4 +294,41 @@ fn random_joins_agree_whatever_plan_runs_them() {
     });
     // (Queries that find nothing compare nothing.)
     assert!(found > 8 * QUERIES / 3, "only {found} queries had rows");
+}
+
+/// PostgreSQL 18.6 answers these wrong, and the engine must not follow it: `t.id` is a key, so the LEFT JOIN to `t` adds
+/// nothing and is removed, and with it 18.6 loses the clause `s.x = p.x` (every row of `p` comes out). So these rows are
+/// written here, not recorded from 18.6. They are its own once the key is dropped, and 18.7's with it.
+#[test]
+fn a_removed_left_join_leaves_the_clauses_above_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = engine_session(open_store(dir.path()), "removed");
+    for q in [
+        "CREATE TABLE p (id int, x int)",
+        "INSERT INTO p VALUES (1, 1), (2, 2), (3, 3), (4, NULL), (5, 0), (6, 1), (7, 2)",
+        "CREATE TABLE t (id int PRIMARY KEY)",
+        "INSERT INTO t SELECT generate_series(1, 8)",
+    ] {
+        s.query(q).unwrap();
+    }
+    let cases: [(&str, &[i32]); 4] = [
+        ("SELECT p.id FROM (p LEFT JOIN t ON t.id = p.id) LEFT JOIN (SELECT 2 x) s ON true WHERE s.x = p.x ORDER BY 1", &[2, 7]),
+        ("SELECT p.id FROM (p LEFT JOIN t ON t.id = p.id) LEFT JOIN (SELECT 2 x) s ON p.id < 7 WHERE s.x = p.x ORDER BY 1", &[2]),
+        (
+            "SELECT (SELECT count(*)::int FROM (p FULL JOIN t ON t.id = p.id) LEFT JOIN LATERAL (SELECT v + 1 x) s ON p.id <> 6 \
+             WHERE s.x = p.x) FROM generate_series(0, 1) v ORDER BY v",
+            &[1, 2],
+        ),
+        (
+            "DELETE FROM p USING (p o LEFT JOIN t ON t.id = o.id) LEFT JOIN (SELECT 2 x) s ON true \
+             WHERE s.x = o.x AND p.id = o.id RETURNING p.id",
+            &[2, 7],
+        ),
+    ];
+    for (sql, want) in cases {
+        let r = s.query(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        let mut got: Vec<Value> = r.last().unwrap().rows.iter().map(|r| r[0].clone()).collect();
+        got.sort_by_key(|v| format!("{v:?}"));
+        assert_eq!(got, want.iter().map(|v| Value::Int4(*v)).collect::<Vec<_>>(), "{sql}");
+    }
 }

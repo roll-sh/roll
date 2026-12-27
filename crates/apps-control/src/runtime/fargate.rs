@@ -786,6 +786,19 @@ impl Runtime for Fargate {
         Some(super::Adopted { addr, paused: false, started_at })
     }
 
+    /// Each start is a new task, its environment written from the spec kept here.
+    fn starts_as_made(&self) -> bool {
+        false
+    }
+
+    async fn start_from(&self, spec: &InstanceSpec) {
+        if let Some(i) = self.instances.lock().get_mut(&spec.name) {
+            i.spec = spec.clone();
+            // It may name the secret of a login that's another now.
+            i.task_def.clear();
+        }
+    }
+
     async fn release(&self, name: &str) {
         self.found.lock().remove(name);
         if let Some(arn) = self.instances.lock().remove(name).and_then(|i| i.task).map(|t| t.arn) {

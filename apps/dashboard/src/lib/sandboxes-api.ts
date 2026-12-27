@@ -396,6 +396,10 @@ export function createSandboxesApi(
     update: async (owner: string, id: string) => (await call(sandboxD, "POST", `${base(owner)}/${enc(id)}/update`))!,
     /** A larger disk now, and how large it may get by itself; what isn't given stays. */
     disk: async (owner: string, id: string, to: { gb?: number; max_gb?: number }) => (await call(sandboxD, "POST", `${base(owner)}/${enc(id)}/disk`, to))!,
+    /** Whether anyone with its address may open `port`, or only the owner's people. */
+    sharePort: async (owner: string, id: string, port: number, to: boolean) => (await call(sandboxD, "PUT", `${base(owner)}/${enc(id)}/ports/${port}`, { public: to }))!,
+    /** A one-use ticket to `to`, a page of a sandbox's preview, as whoever is signed in: the URL that opens it. */
+    visit: async (to: string, state: string) => (await call(obj<{ url: string }>({ url: str }), "POST", "/v1/code/sandboxes/visit", { to, state }))!,
     stop: async (owner: string, id: string) => (await call(sandboxD, "POST", `${base(owner)}/${enc(id)}/stop`))!,
     /** `null` once it's gone (204); the sandbox, `deleting`, while the backend is still at it (202). */
     remove: (owner: string, id: string) => call(sandboxD, "DELETE", `${base(owner)}/${enc(id)}`),

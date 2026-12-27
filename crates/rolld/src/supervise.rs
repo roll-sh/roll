@@ -464,6 +464,12 @@ fn field(text: &str, key: &str) -> Option<u64> {
     text.lines().find_map(|l| l.strip_prefix(key)?.trim_start_matches(':').split_whitespace().next()?.parse().ok())
 }
 
+/// The file cache in a container's `memory.stat`, all of which the kernel takes back for a process
+/// that needs memory: active or not, it isn't in the way of a second build. (tmpfs isn't in these.)
+fn cached(stat: &str, prefix: &str) -> u64 {
+    ["inactive_file", "active_file"].iter().filter_map(|k| field(stat, &format!("{prefix}{k}"))).sum()
+}
+
 /// MiB of memory free for another process: the instance's (`MemAvailable`) or, when the container
 /// has a hard limit, what's left under it (its reclaimable page cache counted as free), whichever is
 /// less. None where the kernel doesn't say (not Linux).
@@ -473,12 +479,12 @@ fn free_memory_mb() -> Option<u64> {
     let cgroup = match std::fs::read_to_string("/sys/fs/cgroup/memory.max") {
         Ok(max) => max.trim().parse::<u64>().ok().and_then(|max| {
             let used = read_u64("/sys/fs/cgroup/memory.current")?;
-            let cache = std::fs::read_to_string("/sys/fs/cgroup/memory.stat").ok().and_then(|s| field(&s, "inactive_file")).unwrap_or(0);
+            let cache = std::fs::read_to_string("/sys/fs/cgroup/memory.stat").ok().map_or(0, |s| cached(&s, ""));
             Some(max.saturating_sub(used.saturating_sub(cache)))
         }),
         Err(_) => read_u64("/sys/fs/cgroup/memory/memory.limit_in_bytes").filter(|max| *max < 1 << 60).and_then(|max| {
             let used = read_u64("/sys/fs/cgroup/memory/memory.usage_in_bytes")?;
-            let cache = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.stat").ok().and_then(|s| field(&s, "total_inactive_file")).unwrap_or(0);
+            let cache = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.stat").ok().map_or(0, |s| cached(&s, "total_"));
             Some(max.saturating_sub(used.saturating_sub(cache)))
         }),
     }
@@ -524,7 +530,7 @@ fn sha256_sync(path: &Path) -> std::io::Result<String> {
     Ok(hex(&h.finalize()))
 }
 
-async fn sha256_file(path: &Path) -> anyhow::Result<String> {
+pub(crate) async fn sha256_file(path: &Path) -> anyhow::Result<String> {
     let path = path.to_path_buf();
     Ok(tokio::task::spawn_blocking(move || sha256_sync(&path)).await??)
 }
@@ -1239,6 +1245,13 @@ impl Supervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_containers_file_cache_is_free_memory() {
+        let stat = "anon 340000000\nfile 400000100\nshmem 100\ninactive_file 100000000\nactive_file 300000000\n";
+        assert_eq!(cached(stat, ""), 400_000_000);
+        assert_eq!(cached("active_file 1\ntotal_inactive_file 2\ntotal_active_file 3\n", "total_"), 5);
+    }
 
     fn d(serve: &str, next: Option<&str>) -> Desired {
         Desired { image: "img".into(), serve: serve.into(), next: next.map(Into::into), ..Default::default() }

@@ -914,22 +914,30 @@ impl Code {
     /// The repo (`owner/name`) a change, review thread or work item is in: what roll's permission
     /// evaluator checks a scoped token's rules against (docs/permissions.md, "Resources").
     pub fn repo_of(&self, kind: &str, id: &str) -> Option<String> {
+        self.look_up_repo_of(kind, id).ok().flatten()
+    }
+
+    /// [`Code::repo_of`]; `Err`: it couldn't be read, which is never "in none".
+    pub fn look_up_repo_of(&self, kind: &str, id: &str) -> Result<Option<String>> {
         // "owner/repo#N" names its repo.
         if let Some((repo, _)) = id.split_once('#') {
-            return Some(repo.to_string());
+            return Ok(Some(repo.to_string()));
         }
         let repo_id = match kind {
-            "change" => self.db.change(id).ok()??.repo_id,
-            "thread" => self.readable_thread(&Caller::Admin, id).ok()?.0.id,
-            "work" => self.db.work(id).ok()??.repo_id,
+            "change" => self.db.change(id)?.map(|c| c.repo_id),
+            "thread" => match self.db.thread(id)? {
+                Some(t) => self.db.change(&t.change)?.map(|c| c.repo_id),
+                None => None,
+            },
+            "work" => self.db.work(id)?.map(|w| w.repo_id),
             // `GET /v1/code/documents/{id}`: a change or a work item, by its id's prefix.
-            "document" if id.starts_with("chg_") => self.db.change(id).ok()??.repo_id,
-            "document" if id.starts_with("wi_") => self.db.work(id).ok()??.repo_id,
-            "document" if id.starts_with("f.") => id.split('.').nth(1)?.to_string(),
-            _ => return None,
+            "document" if id.starts_with("chg_") => self.db.change(id)?.map(|c| c.repo_id),
+            "document" if id.starts_with("wi_") => self.db.work(id)?.map(|w| w.repo_id),
+            "document" if id.starts_with("f.") => id.split('.').nth(1).map(str::to_string),
+            _ => None,
         };
-        let r = self.db.repo_by_id(&repo_id).ok()??;
-        Some(format!("{}/{}", r.owner, r.name))
+        let Some(repo_id) = repo_id else { return Ok(None) };
+        Ok(self.db.repo_by_id(&repo_id)?.map(|r| format!("{}/{}", r.owner, r.name)))
     }
 
     /// A repo's default branch, for `owner/name` (a scoped token's push to it is `deploy`).

@@ -8,13 +8,14 @@
 //! `refresh=false` the reload report is left out.
 
 use crate::error::{EsError, EsResult};
-use crate::json::locate::{Seg, Target, key_location, locate};
+use crate::json::locate::{Seg, Target, Way, key_location};
 use crate::json::{Map, Value};
 use crate::meta::ClusterState;
 use crate::meta::names::time_based_id;
 use crate::meta::synonyms::{self, SynonymSet};
 use crate::obj;
 use crate::rest::{Ctx, Reply};
+use std::cell::RefCell;
 use std::sync::Arc;
 
 fn token_name(v: &Value) -> &'static str {
@@ -30,6 +31,7 @@ fn token_name(v: &Value) -> &'static str {
 
 struct Parser<'a> {
     raw: &'a [u8],
+    way: RefCell<Way>,
 }
 
 /// A parsed rule (`id`, `synonyms`), or the error with where the enclosing parser reports it.
@@ -37,7 +39,7 @@ type RuleResult = Result<(Option<String>, String), (EsError, (usize, usize))>;
 
 impl Parser<'_> {
     fn at(&self, path: &[Seg]) -> (usize, usize) {
-        locate(self.raw, path, Target::Value).unwrap_or((1, 1))
+        self.way.borrow_mut().locate(self.raw, path, Target::Value).unwrap_or((1, 1))
     }
 
     fn xparse(&self, (l, c): (usize, usize), msg: String) -> EsError {
@@ -292,7 +294,7 @@ pub async fn put_set(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let refresh = ctx.bool_param("refresh", true)?;
     let append = ctx.bool_param("append", false)?;
     let body = parse_body(ctx)?;
-    let parser = Parser { raw: ctx.raw_json().unwrap_or(b"") };
+    let parser = Parser { raw: ctx.raw_json().unwrap_or(b""), way: RefCell::default() };
     let rules = parser.set(&body).map_err(|e| failed_to_parse(ctx, e))?;
     validate_rules(&rules)?;
     let set_id = id.clone();
@@ -397,7 +399,7 @@ pub async fn put_rule(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let rule_id = ctx.path_param("rule_id").unwrap_or_default().to_string();
     let refresh = ctx.bool_param("refresh", true)?;
     let body = parse_body(ctx)?;
-    let parser = Parser { raw: ctx.raw_json().unwrap_or(b"") };
+    let parser = Parser { raw: ctx.raw_json().unwrap_or(b""), way: RefCell::default() };
     let (_, text) = parser.rule("synonyms", &body, &[], false).map_err(|(e, _)| failed_to_parse(ctx, e))?;
     validate_rules(&[(None, text.clone())])?;
     let sid = set_id.clone();

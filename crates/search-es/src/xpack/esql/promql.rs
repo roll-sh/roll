@@ -16,7 +16,8 @@
 //! `start`/`end`/`buckets` and expressions that aren't aggregated (their `_timeseries`
 //! column).
 
-use super::parser::{BinOp, Cmd, Expr, ExprKind, Named, Param, parse_error};
+use super::memory::value_heap;
+use super::parser::{BinOp, Cmd, Copied, Expr, ExprKind, Named, Param, copies_too_much, parse_error};
 use super::value::V;
 use crate::error::{EsError, EsResult};
 
@@ -246,6 +247,7 @@ struct P<'a> {
     params: &'a [(Option<String>, Param)],
     /// Functions and aggregations around the expression being parsed.
     depth: usize,
+    copied: Copied,
 }
 
 /// Functions and aggregations nested in one another: parsing recurses once per level, and a
@@ -278,11 +280,20 @@ impl P<'_> {
         Err(parse_error(self.src, at, &format!("mismatched input '{}' expecting '{op}'", if found.is_empty() { "<EOF>" } else { found })))
     }
 
-    fn param(&self, name: &str, at: usize) -> EsResult<V> {
+    fn param(&mut self, name: &str, at: usize) -> EsResult<V> {
+        let params = self.params;
         let found = match name.parse::<usize>() {
-            Ok(n) => n.checked_sub(1).and_then(|i| self.params.get(i)),
-            Err(_) => self.params.iter().find(|(k, _)| k.as_deref() == Some(name)),
+            Ok(n) => n.checked_sub(1).and_then(|i| params.get(i)),
+            Err(_) => params.iter().find(|(k, _)| k.as_deref() == Some(name)),
         };
+        let held = match found {
+            Some((_, Param::Value(v))) => value_heap(v),
+            Some((_, Param::Identifier(s) | Param::Pattern(s))) => s.len(),
+            None => 0,
+        };
+        if !self.copied.take(held) {
+            return Err(copies_too_much(self.src, at));
+        }
         match found {
             Some((_, Param::Value(v))) => Ok(v.clone()),
             Some((_, Param::Identifier(s) | Param::Pattern(s))) => Ok(V::Str(s.clone())),
@@ -397,7 +408,7 @@ impl P<'_> {
 /// The commands `src[start..end]` (a `PROMQL` command) stands for.
 pub fn desugar(src: &str, start: usize, end: usize, params: &[(Option<String>, Param)]) -> EsResult<Vec<Cmd>> {
     let toks = lex(src, start + "PROMQL".len(), end)?;
-    let mut p = P { src, toks, i: 0, params, depth: 0 };
+    let mut p = P { src, toks, i: 0, params, depth: 0, copied: Copied::default() };
     let (mut index, mut step) = (None, None);
     let mut name = None;
     // Settings (`index=test`), then `name=(expression)` or the expression.

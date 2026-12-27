@@ -1,11 +1,12 @@
-# The feed and trending
+# Explore: the feed and trending
 
-`/feed` is where a person lands to see what's moving: a feed built from who they follow and what
-they star ("For you"), the repositories gaining attention fastest ("Trending"), and the people
-behind them. Anonymous visitors get Trending; the personal feed needs a person.
+Where a person sees what's moving. Signed in, it's the **Explore** tab of their own Home
+(`/dashboard/explore`): what the people they follow did and what moved in the repos they star, with
+trending repositories and people to follow beside it. It's a person's, so an org's Home has no such
+tab. Signed out, it's the public page `/explore`: trending repositories and people.
 
-Status: the dashboard page is built against this contract. The server side (`code-control`) is
-not built yet; when it is, the routes below move into `docs/code/http-api.md`.
+The routes are in [http-api.md](http-api.md#explore); the code is `crates/code-control/src/feed/`:
+`rank.rs` (the ranking, pure functions), `trending.rs`, `for_you.rs`.
 
 ## What it's built from
 
@@ -16,11 +17,12 @@ own transaction:
 | --- | --- |
 | a person starred a repo, and when | `stars` |
 | a person follows an owner, and when | `follows` |
-| landings, pull requests opened and reviews, per person, repo and day | `contributions` |
-| a repo's languages (bytes), topics, age, visibility | `repos`, `repo_topics` |
+| a person's landings (and their agents'), per repo and day | `contributions` |
+| pull requests opened and landed, and releases | `changes`, `releases` |
+| a repo's languages (bytes), topics, age, visibility | `repo_summaries`, `repo_topics`, `repos` |
 
-Two small tables are added: `trending` (the computed lists, below) and `feed_hidden` (what a person
-asked not to see). Nothing here runs in the lander: landing stays O(change).
+One small table is added, `feed_hidden` (what a person asked not to see). Nothing here runs in the
+lander: landing stays O(change).
 
 ## Trending
 
@@ -34,53 +36,63 @@ For a window `W` (`day` 24 h, `week` 7 d, `month` 30 d) and each repo with a sta
    that starred two hundred repos today, counts for little. A star from the repo's owner or a member
    of its organisation counts 0.
 2. **Surprise against the repo's own baseline.** `B` is its mean stars per window over the four
-   windows before this one. `z = (S − B) / √(B + 3)`. A repo that goes from 2 stars a week to 40
+   windows before this one, times 0.42: what a steady stream of stars decays to by step 1, so the two
+   are in the same measure. `z = (S − B) / √(B + 3)`. A repo that goes from 2 stars a week to 40
    scores far above one that goes from 2,000 to 2,100: trending is acceleration, not size.
 3. **Work happening.** `A = ln(1 + people who landed in W) + 0.4 · ln(1 + landings in W)`. Distinct
    people count more than volume, so one bot landing all day doesn't lift a repo.
 4. **Freshness.** `F = 1 + 0.5 · 2^(−repo_age_days / 14)`: a new repo gets up to 1.5×.
 
-`score = F · (max(z, 0) + 0.6 · √S + 0.5 · A)`
+`score = F · (max(z, 0) + 0.6 · ln(1 + S) + 0.5 · A)`
 
 A repo is listed only with `Σ w(p) ≥ 1.5` (two real people starred it) or two people landing in it;
-archived and empty repos are left out. Ties go to the newer last star. No owner has more than three
+empty repos are left out. Ties go to the one with more stars. No owner has more than three
 repos in the first 25. `language` filters on the repo's main language, `topic` on its topics.
 
 People trend the same way, on followers gained (weighted and decayed as stars are, against their
-own baseline) plus `ln(1 + landings in W)`.
+own baseline) and their landings in public repos: listed with a weight of 1.5, or three landings.
 
-**Computing it.** One aggregate over `stars` and `contributions` for the last five windows, on the
-node that holds the lease `code:trending` (a single node: a timer), at most every five minutes per
-window. The result is written to `trending` (`window`, `rank`, `repo`, `score`, `stars_gained`,
-`landings`, `contributors`, `daily`, `computed_at`) and every node answers from it with one indexed
-read. A repo that went private or was deleted since is dropped when the list is read.
+**A quiet week.** With fewer than eight repos to rank, the answer also carries `recent`: public repos
+made or active last, two an owner at most. The page shows them under their own name, never as
+trending.
+
+**Computing it.** A few aggregates over indexed columns (`stars.at`, `follows.at`,
+`contributions.day`) for the last five windows, on whichever node is asked, at most every five
+minutes a window, one computation at a time. An answer up to an hour old is served while the next is
+worked out. Nothing is shared between nodes: they read the same rows. What the list names is read
+again on every request, so a repo that went private or was deleted since is gone at once.
 
 ## For you
 
 Three sets of candidates, each bounded, all from the last 14 days:
 
-1. **Your network** (≤ 500): what the people you follow did: starred a repo, created one, opened pull
-   requests, landed them, followed someone.
-2. **Your repos** (≤ 300): landings in repos you starred or contributed to, a day at a time.
-3. **Discovery** (≤ 60): repos you haven't starred and don't own, scored
+1. **Your network** (≤ 500): what the people you follow did: starred a repo, created one, opened a pull
+   request (one that landed is told as landed, one that was closed isn't told), landed, followed someone. An org's part is the repos it creates.
+2. **Your repos** (≤ 700): pull requests landed, a day at a time, and releases, in repos you starred
+   (≤ 300) or landed in (≤ 100) and in the repos of orgs you follow (≤ 300). Your own landings aren't
+   news to you, and a day someone you follow already has isn't told twice.
+3. **Discovery** (≤ 60): public repos you haven't starred, don't own, don't land in and that nothing
+   above tells of, among the ones
+   people like you starred, the trending and the recently active, scored
    `0.5 · co + 0.3 · content + 0.2 · trend`:
    - `co` (people like you): for each person `u` who starred something you starred,
      `overlap(u) = |stars(u) ∩ yours| / √(|stars(u)| · |yours|)`; a repo's `co` is
      `Σ overlap(u) / √stars(repo)` over its starrers. The division keeps the few repos everybody
      starred from winning every time.
    - `content`: the cosine between your interests and the repo. Your interests are the languages
-     (by share of bytes) and topics (weighted by rarity) of what you starred and landed in.
+     (by share of the code: Markdown, JSON, YAML and TOML say nothing) and topics (weighted by rarity) of what you starred, own and landed in.
    - `trend`: the repo's trending score this week, scaled to 0..1.
 
 Every event is scored `affinity · kind · decay · novelty`:
 
 - **affinity**: 1 for someone you follow, +0.5 if you starred one of their repos, +0.5 if you both
-  landed in the same repo; for a repo's own events, 1 if you starred it, 1.5 if you landed in it.
-- **kind**: created a repo 1.4, landed `ln(1 + n)`, opened a pull request 0.9, starred 0.8,
+  landed in the same repo; for a repo's own events, 1 if you starred it or follow its org, 1.5 if you
+  landed in it.
+- **kind**: released 1.6, created a repo 1.4, landed `ln(1 + n)`, opened a pull request 0.9, starred 0.8,
   followed 0.5, a discovery 0.7.
 - **decay**: `1 / (1 + age_hours / 12)^1.3`, measured from the feed's `as_of`.
-- **novelty**: 0.3 when it's about a repo you already starred ("ada starred X"); 0 for your own
-  actions and for anything in `feed_hidden`.
+- **novelty**: 0.3 for "ada starred X" when you starred X too, and for someone followed whom you
+  follow; 0 for your own actions, someone starring their own repo and anything in `feed_hidden`.
 
 Then, in order:
 
@@ -94,54 +106,14 @@ Then, in order:
    writes `feed_hidden`.
 
 **Pages are stable.** The ranking is a pure function of the rows and `as_of`; the cursor carries
-`as_of` and an offset, so page two is the continuation of page one however long it took to ask.
+`as_of` and an offset, so page two is the continuation of page one.
 
-**Privacy.** Every repo in an item is one the caller reads (`Code::repo_views`, as `starred` does):
+**Privacy.** Every repo in an item is one the caller reads now (`Code::can_read`, as `starred` does):
 what a followed person did in a private repo you can't read isn't there, not even as a count.
 
-**Nothing to go on.** With no follows and no stars the feed is trending repos (in the languages of
-the person's own repos when they have any), people to follow, and `cold: true` so the page can say
-what would make it personal.
-
-## HTTP
-
-Timestamps are Unix seconds, as in the rest of roll code's API.
-
-```
-GET /v1/code/trending?window=day|week|month&language=<name>&topic=<topic>&limit=<n> → Trending
-    everyone, anonymous included. limit 25, at most 100. 400 for an unknown window.
-    Trending { window, computed_at, items: TrendingRepo[],
-               languages: string[] /* main languages in this window's list, by count */ }
-    TrendingRepo { rank, repo: Repo, stars_gained, landings, contributors,
-                   daily: number[]   /* stars a day over the window, oldest first; hours for day */,
-                   people: Owner[]   /* up to 3 who landed in it in the window, most landings first */ }
-
-GET /v1/code/trending/people?window=day|week|month&limit=<n> → TrendingPeople
-    TrendingPeople { window, computed_at, items: TrendingPerson[] }
-    TrendingPerson { rank, owner: Owner, followers_gained, landings,
-                     repo: Repo | null /* their public repo that gained the most */,
-                     viewer_follows: boolean }
-
-GET /v1/code/feed?cursor=<cursor>&limit=<n> → Feed
-    a person only (a session or their own token): 401 anonymous, 403 for an org's, agent's or review
-    app's token. limit 30, at most 100.
-    Feed { items: FeedItem[], next: string | null, as_of: number, cold: boolean }
-    FeedItem { id, at: number /* the newest thing it rolls up */,
-               kind: "starred" | "created" | "opened" | "landed" | "followed" | "suggested",
-               actors: Owner[]   /* who did it; empty for a repo's own landings and for suggested */,
-               repos: Repo[]     /* what it's about */,
-               owners: Owner[]   /* followed: who was followed */,
-               count: number     /* opened, landed: how many pull requests; otherwise 0 */,
-               reason: { kind: "following" | "starred" | "contributed" | "similar" | "language"
-                               | "topic" | "trending",
-                         detail: string /* the person, repo, language or topic it names */ } }
-
-GET /v1/code/feed/suggestions → { repos: {repo: Repo, reason}[], people: {owner: Owner, reason}[] }
-    a person only. Six of each at most: the best discoveries, and people followed by those you follow.
-
-POST /v1/code/feed/hide {repo?: "owner/name", owner?: "name"} → 204
-    a person only. Exactly one of the two; 400 otherwise. Idempotent.
-```
+**Nothing to go on.** With no follows and no stars the feed is the discoveries alone (closest to the
+languages and topics of the person's own repos, when they have any), and `cold: true` so the page can
+say what would make it personal.
 
 ## Tests
 
@@ -149,4 +121,4 @@ POST /v1/code/feed/hide {repo?: "owner/name", owner?: "name"} → 204
   functions, with fixed rows
 - over HTTP, with the auth matrix and that a private repo never shows: `code-control/tests/api.rs`,
   `routes.rs`
-- the page's logic (tabs, filters, an item's sentence): `apps/dashboard/src/lib/feed-api.test.ts`
+- the page's logic (views, filters, an item's sentence): `apps/dashboard/src/lib/feed-api.test.ts`

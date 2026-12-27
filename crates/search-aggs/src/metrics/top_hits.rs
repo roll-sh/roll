@@ -245,7 +245,7 @@ impl Internal for TopHits {
         Err(AggError::illegal_argument(format!("path not supported for [{name}]: {}", crate::internal::java_list(path))))
     }
     fn ram_bytes(&self) -> usize {
-        64 + self.hits.len() * 256
+        64 + self.hits.iter().map(|h| 256 + h.json.heap_bytes()).sum::<usize>()
     }
 }
 
@@ -469,9 +469,15 @@ impl Aggregator for TopHitsAgg {
 
     fn build(&mut self, owning: &[u32]) -> Result<Vec<AggValue>> {
         let mut out = Vec::with_capacity(owning.len());
+        let mut held = self.tracker.reserved() as usize;
         for &o in owning {
             let b = self.buckets.get_mut(o as usize).and_then(Option::take);
-            out.push(self.build_one(b)?);
+            let v = self.build_one(b)?;
+            if let AggValue::TopHits(t) = &v {
+                held += t.hits.iter().map(|h| h.json.heap_bytes()).sum::<usize>();
+                self.tracker.ensure(held)?;
+            }
+            out.push(v);
         }
         Ok(out)
     }

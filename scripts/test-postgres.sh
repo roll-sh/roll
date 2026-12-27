@@ -10,7 +10,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-PATHS=(crates/pg-proxy crates/pg-storage crates/pg-control crates/rolld crates/roll-cli deploy/postgres
+PATHS=(crates/pg-proxy crates/pg-storage crates/pg-remote crates/pg-control crates/rolld crates/roll-cli deploy/postgres
        Cargo.toml Cargo.lock scripts/test-postgres.sh .github/workflows/postgres.yml)
 STAMP=target/.test-postgres.hash
 
@@ -36,10 +36,12 @@ if [[ $e2e_only == 0 ]]; then
     exit 0
   fi
 
-  CRATES=(-p pg-proxy -p pg-storage -p pg-control -p rolld -p roll-cli)
+  CRATES=(-p pg-proxy -p pg-storage -p pg-remote -p pg-control -p rolld -p roll-cli)
   cargo build "${CRATES[@]}"
   cargo clippy "${CRATES[@]}" --all-targets -- -D warnings
   cargo test "${CRATES[@]}" --lib --bins
+  # A made-up engine. A real one, here and in pg-control's e2e and cluster tests: ROLL_ENGINE_BIN.
+  cargo test -p pg-remote --test remote
 fi
 
 if [[ $unit_only == 0 ]]; then

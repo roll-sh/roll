@@ -673,6 +673,7 @@ pub(crate) fn open_pit_for(ctx: &Ctx, mut req: SearchRequest, ka: Duration, inde
     }
     let n = targets.len();
     if let Some(f) = &filter {
+        let _patterns = search_index::query::patterns::Scope::enter();
         let mut kept = Vec::with_capacity(targets.len());
         for t in targets {
             let searcher = t.searcher()?;

@@ -1013,7 +1013,12 @@ fn cmd_name(c: &Cmd) -> &'static str {
 }
 
 /// An expression in Calcite's `RexNode` notation (`>($1, 1)`).
+/// Recurses once per level of `e`, a chain's included.
 fn rex_expr(e: &Expr, pos: &dyn Fn(&str) -> usize) -> String {
+    crate::stack::maybe_grow(|| rex_expr_at(e, pos))
+}
+
+fn rex_expr_at(e: &Expr, pos: &dyn Fn(&str) -> usize) -> String {
     match &e.kind {
         E::Field(f) => format!("${}", pos(f)),
         E::Lit(v, _) => match v {

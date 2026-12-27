@@ -66,6 +66,7 @@ fn expand(
         inh: Some(refname.to_string()),
         alias: None,
         pw: None,
+        tree: None,
     })
 }
 
