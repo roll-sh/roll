@@ -1,0 +1,290 @@
+> set timezone = 'UTC'
+-- SET
+
+> create collation ci(provider=icu,locale='und-u-ks-level2',deterministic=false)
+-- CREATE COLLATION
+
+> create table t(id int, c bpchar, d char(4), x text)
+-- CREATE TABLE
+
+> insert into t values (1,'a','a','ab'),(2,'a ','a ','a'),(3,'b','b','A')
+-- INSERT 0 3
+
+> select count(*) from t where c = 'a'::bpchar and c = 'a '::bpchar
+count:int8
+2
+-- SELECT 1
+
+> select count(*) from t where 'a  ' = c and c = 'a'
+count:int8
+2
+-- SELECT 1
+
+> select count(*) from t where c = 'a' and c = 'b'
+count:int8
+0
+-- SELECT 1
+
+> select count(*) from t where d = 'a' and d = 'a  '::bpchar
+count:int8
+2
+-- SELECT 1
+
+> explain (costs off) select * from t where c = 'a' and c = 'b'
+QUERY PLAN:text
+Result
+  One-Time Filter: false
+-- EXPLAIN
+
+> select count(*) from t join t u on t.c = u.c where t.c = 'a' and u.c = 'a '
+count:int8
+4
+-- SELECT 1
+
+> select c from t where x > '' group by c having c = 'a' and c = 'a  '
+c:bpchar
+a
+-- SELECT 1
+
+> update t set id = id + 10 where c = 'a' and c = 'a ' returning id
+id:int4
+11
+12
+-- UPDATE 2
+
+> begin
+-- BEGIN
+
+> delete from t where c = 'a ' and c = 'a'
+-- DELETE 2
+
+> rollback
+-- ROLLBACK
+
+> select id from t where x::varchar(1) = 'a' and x = 'ab'
+id:int4
+11
+-- SELECT 1
+
+> select count(*) from t where x::varchar(1) = 'a'::bpchar and x::varchar(1) = 'a '::bpchar
+count:int8
+2
+-- SELECT 1
+
+> create table k(c bpchar check (c = 'a'), x text collate ci check (x = 'a'), n numeric check (n::numeric(5,1) = 1.4))
+-- CREATE TABLE
+
+> insert into k values ('a ', 'A', 1.42)
+-- INSERT 0 1
+
+> set constraint_exclusion = on
+-- SET
+
+> select count(*) from k where c = 'a '
+count:int8
+1
+-- SELECT 1
+
+> select count(*) from k where c = 'b'
+count:int8
+0
+-- SELECT 1
+
+> select count(*) from k where x = 'A'
+count:int8
+1
+-- SELECT 1
+
+> select count(*) from k where n = 1.42
+count:int8
+1
+-- SELECT 1
+
+> select count(*) from k where n::numeric(5,1) = 1.5
+count:int8
+0
+-- SELECT 1
+
+> explain (costs off) select * from k where c = 'b'
+QUERY PLAN:text
+Result
+  One-Time Filter: false
+-- EXPLAIN
+
+> reset constraint_exclusion
+-- RESET
+
+> create table l(x text) partition by list (x)
+-- CREATE TABLE
+
+> create table l1 partition of l for values in ('ab')
+-- CREATE TABLE
+
+> create table l2 partition of l default
+-- CREATE TABLE
+
+> insert into l values ('ab'), ('a'), ('a '), ('b')
+-- INSERT 0 4
+
+> select x::varchar(1), count(*) from l where x::varchar(1) = 'a' group by 1
+x:varchar | count:int8
+a | 3
+-- SELECT 1
+
+> select count(*) from l where x::char(1) = 'a'
+count:int8
+3
+-- SELECT 1
+
+> select count(*) from l where x::bpchar = 'a'
+count:int8
+2
+-- SELECT 1
+
+> select count(*) from l where x::varchar = 'ab'
+count:int8
+1
+-- SELECT 1
+
+> explain (costs off) select * from l where x::varchar = 'ab'
+QUERY PLAN:text
+Seq Scan on l1 l
+  Filter: (x = 'ab'::text)
+-- EXPLAIN
+
+> explain (costs off) select * from l where x = 'ab'::varchar
+QUERY PLAN:text
+Seq Scan on l1 l
+  Filter: (x = 'ab'::text)
+-- EXPLAIN
+
+> create table h(v varchar(9)) partition by hash (v)
+-- CREATE TABLE
+
+> create table h0 partition of h for values with (modulus 2, remainder 0)
+-- CREATE TABLE
+
+> create table h1 partition of h for values with (modulus 2, remainder 1)
+-- CREATE TABLE
+
+> insert into h select 'v' || g from generate_series(1, 20) g
+-- INSERT 0 20
+
+> insert into h values ('a'), ('a ')
+-- INSERT 0 2
+
+> select count(*) from h where v = 'a'::bpchar
+count:int8
+2
+-- SELECT 1
+
+> select count(*) from h where v = 'a'
+count:int8
+1
+-- SELECT 1
+
+> select count(*) from h where v::varchar(1) = 'v'
+count:int8
+20
+-- SELECT 1
+
+> select count(*) from h where v::text = 'v7'
+count:int8
+1
+-- SELECT 1
+
+> explain (costs off) select * from h where v::text = 'v7'
+QUERY PLAN:text
+Seq Scan on h1 h
+  Filter: ((v)::text = 'v7'::text)
+-- EXPLAIN
+
+> create table r(ts timestamp) partition by range (ts)
+-- CREATE TABLE
+
+> create table r1 partition of r for values from (minvalue) to ('2020-01-01 10:00:00.2')
+-- CREATE TABLE
+
+> create table r2 partition of r for values from ('2020-01-01 10:00:00.2') to (maxvalue)
+-- CREATE TABLE
+
+> insert into r values ('2020-01-01 10:00:00.4'), ('2020-01-01 10:00:00')
+-- INSERT 0 2
+
+> select count(*) from r where ts::timestamp(0) = '2020-01-01 10:00:00'
+count:int8
+2
+-- SELECT 1
+
+> select count(*) from r where ts::timestamp(3) < '2020-01-01 10:00:00.4'
+count:int8
+1
+-- SELECT 1
+
+> explain (costs off) select * from r where ts::timestamp(6) = '2020-01-01 10:00:00.4'
+QUERY PLAN:text
+Seq Scan on r2 r
+  Filter: ((ts)::timestamp(6) without time zone = '2020-01-01 10:00:00.4'::timestamp without time zone)
+-- EXPLAIN
+
+> create table f(f float8) partition by list (f)
+-- CREATE TABLE
+
+> create table f1 partition of f for values in (1.1)
+-- CREATE TABLE
+
+> create table f2 partition of f default
+-- CREATE TABLE
+
+> insert into f values (1.1), (2)
+-- INSERT 0 2
+
+> select count(*) from f where f::float4 = 1.1::float4
+count:int8
+1
+-- SELECT 1
+
+> select count(*) from f where f = 1.1
+count:int8
+1
+-- SELECT 1
+
+> select count(*) from f where f = 2::float4
+count:int8
+1
+-- SELECT 1
+
+> create table i(i int) partition by list (i)
+-- CREATE TABLE
+
+> create table i1 partition of i for values in (1)
+-- CREATE TABLE
+
+> create table i2 partition of i default
+-- CREATE TABLE
+
+> insert into i values (1), (2)
+-- INSERT 0 2
+
+> select count(*) from i where i = 1::int8
+count:int8
+1
+-- SELECT 1
+
+> explain (costs off) select * from i where i = 1::int8
+QUERY PLAN:text
+Seq Scan on i1 i
+  Filter: (i = '1'::bigint)
+-- EXPLAIN
+
+> select count(*) from i where i::numeric(3,-1) = 0
+count:int8
+2
+-- SELECT 1
+
+> drop table t, k, l, h, r, f, i
+-- DROP TABLE
+
+> drop collation ci
+-- DROP COLLATION
+
