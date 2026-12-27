@@ -596,3 +596,41 @@ async fn segments_go_after_a_pass_that_died_while_their_index_stays() {
     assert_eq!((count(&log, "dblog/seg/").await as u64, count(&log, "dblog/idx/").await), (there as u64 - gone, 1));
     assert_eq!(last, None);
 }
+
+/// A restore leaves the live database as a branch of what it was, and that is purged. Whoever still needs its
+/// objects pays for them, once: the oldest, and when that goes the next.
+#[tokio::test]
+async fn somebody_pays_for_what_is_kept_for_branches() {
+    let b = Bucket::new(18, Faults::default());
+    let log = node("n", &b, Duration::ZERO).await;
+    log.create("kv/a", state(0, &[]), LONG).await.unwrap();
+    let t = log.open("kv/a").await.unwrap().tenant;
+    say(&t, "1").await;
+    layer(&log, &t, 1).await;
+    t.close().await.unwrap();
+    // Passes until there is nothing more to do: the last that was said of `kv/a`.
+    let told = async || {
+        let mut by = None;
+        for _ in 0..6 {
+            tokio::time::sleep(Duration::from_millis(3)).await;
+            let c = log.collect_garbage().await.unwrap();
+            by = c.kept.into_iter().find(|k| k.of == "kv/a").map(|k| k.by).or(by);
+        }
+        by
+    };
+    log.branch("kv/a", "kv/z", At::Now, LONG).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    log.branch("kv/z", "kv/b", At::Now, LONG).await.unwrap();
+    log.delete("kv/a").await.unwrap();
+    log.flush().await.unwrap();
+    let there = async || log.objects().list("dblog/t/kv/a/").await.unwrap().iter().filter(|(k, _)| k.contains("/o/") || k.contains("/h/")).map(|o| o.1).sum::<u64>();
+    let first = told().await.unwrap();
+    assert!(there().await >= 1000);
+    assert_eq!(first, [("kv/z".to_string(), there().await)]);
+    log.delete("kv/z").await.unwrap();
+    log.flush().await.unwrap();
+    assert_eq!(told().await.unwrap(), [("kv/b".to_string(), there().await)]);
+    log.delete("kv/b").await.unwrap();
+    log.flush().await.unwrap();
+    assert_eq!((told().await.unwrap(), there().await), (vec![], 0));
+}

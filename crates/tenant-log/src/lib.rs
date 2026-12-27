@@ -297,6 +297,18 @@ pub struct Collected {
     /// What it left alone, and will until a person has looked, each with why
     /// (docs/databases/garbage.md). A hundred at most.
     pub held: Vec<String>,
+    /// Who pays for what a tenant doesn't need itself any more: news of those this pass looked at, and once
+    /// more of those the last one did, in case nobody heard it. What was said of others still holds.
+    pub kept: Vec<Kept>,
+}
+
+/// Objects of a tenant that is deleted, or has branches, which only branches need.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Kept {
+    pub of: String,
+    /// Bytes by tenant, each object on one: the oldest there is of those branched from `of`, at any depth, that
+    /// need it. Empty: nothing is kept for others.
+    pub by: Vec<(String, u64)>,
 }
 
 /// Requests made to object storage, for metering and the budget's tests.

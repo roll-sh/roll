@@ -78,6 +78,8 @@ struct World {
     /// is collected.
     held: RefCell<BTreeSet<String>>,
     counts: RefCell<BTreeMap<&'static str, usize>>,
+    /// Who pays for what a tenant leaves, by what the passes said last.
+    paid: RefCell<BTreeMap<String, u64>>,
 }
 
 thread_local! {
@@ -131,6 +133,10 @@ impl World {
     fn count(&self, what: &'static str) {
         record(what);
         *self.counts.borrow_mut().entry(what).or_default() += 1;
+    }
+
+    fn heard(&self, c: &Collected) {
+        self.paid.borrow_mut().extend(c.kept.iter().map(|k| (k.of.clone(), k.by.iter().map(|b| b.1).sum())));
     }
 
     fn chance(&self, p: f64) -> bool {
@@ -387,6 +393,7 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
         asked: Default::default(),
         held: Default::default(),
         counts: Default::default(),
+        paid: Default::default(),
     });
     for i in 0..3 {
         let n = w.start(i).await;
@@ -404,6 +411,7 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
             match timeout(Duration::from_secs(60), gc.node().log.collect_garbage()).await {
                 Ok(Ok(c)) => {
                     assert_eq!(c.held, Vec::<String>::new(), "{MAYBE}: the collector found lists that don't agree");
+                    gc.heard(&c);
                     record(format!("collected {}, next {:?}", c.gone, c.next_ms.map(|at| at - true_ms())));
                     *gc.counts.borrow_mut().entry("collected").or_default() += c.gone as usize
                 }
@@ -548,6 +556,7 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
         let began = true_ms();
         let c = last.log.collect_garbage().await.unwrap();
         assert_eq!(c.held, Vec::<String>::new(), "{MAYBE}: the collector found lists that don't agree");
+        w.heard(&c);
         let book = last.log.objects().get("dblog/gc/book.zst").await.unwrap().map_or("none".into(), |b| String::from_utf8_lossy(&zstd::decode_all(&b[..]).unwrap()).to_string());
         record(format!("pass: {} gone, next in {:?} ms, book {book}", c.gone, c.next_ms.map(|at| at - began)));
         let Some(at) = c.next_ms.filter(|at| *at < began + 1_000_000_000) else { break };
@@ -589,6 +598,16 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
         let lost: Vec<_> = left.iter().map(|(k, _)| k).filter(|k| k.contains("/o/") || k.contains("/h/")).filter(|k| !all.contains(k.as_str())).collect();
         if !lost.is_empty() {
             wrong(format!("GARBAGE: nobody needs {lost:?}"));
+        }
+    }
+    // All that a deleted tenant still has there is on somebody's bill, once.
+    if !w.counts.borrow().contains_key("crash") {
+        for (id, _) in truth.iter().filter(|(_, t)| t.deleted) {
+            let there: u64 = left.iter().filter(|(k, _)| k.starts_with(&format!("dblog/t/{id}/o/")) || k.starts_with(&format!("dblog/t/{id}/h/"))).map(|o| o.1).sum();
+            let paid = w.paid.borrow().get(id).copied().unwrap_or(0);
+            if there != paid {
+                wrong(format!("BILL: {there} bytes are kept of {id}, and {paid} are paid for"));
+            }
         }
     }
     for id in ids {
