@@ -2165,6 +2165,15 @@ async fn a_parameter_has_the_type_of_what_stands_beside_it() {
     }
 }
 
+/// Connector/J asks for the words, as Hibernate starts. (The numbers are 8.4.13's.)
+#[tokio::test]
+async fn the_servers_words() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    assert_eq!(c.run("SELECT COUNT(*), SUM(RESERVED), MIN(WORD), MAX(WORD) FROM information_schema.KEYWORDS").await, "734|262|ACCESSIBLE|ZONE");
+    assert_eq!(c.run("SELECT WORD, RESERVED FROM information_schema.KEYWORDS WHERE WORD IN ('SELECT', 'NAME', 'RANK') ORDER BY WORD").await, "NAME|0\nRANK|1\nSELECT|1");
+}
+
 /// EXISTS asks for a row, and evaluates nothing of the select list. (As 8.4.13.)
 #[tokio::test]
 async fn exists_evaluates_no_select_list() {
