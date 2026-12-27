@@ -1636,6 +1636,21 @@ impl Ddl<'_, '_> {
             .collect()
     }
 
+    /// What DefineIndex asks of an index that table `t` gets from another one (its parent's, LIKE's) with constraint `con` behind
+    /// it or none: a unique or exclusion one covers `t`'s own partition key.
+    fn check_copied_partkey(&self, t: &Table, unique: bool, con: Option<&crate::catalog::Constraint>, columns: &[crate::catalog::IndexColumn]) -> Result<()> {
+        use crate::catalog::ConstraintKind as K;
+        if t.partkey.is_none() || con.is_some_and(|c| c.period.is_some()) {
+            return Ok(());
+        }
+        match con.map(|c| &c.kind) {
+            Some(K::PrimaryKey { .. }) => self.check_unique_partkey(t, &partkey_columns(columns), "PRIMARY KEY"),
+            Some(K::Exclusion { ops, .. }) => self.check_exclusion_partkey(t, columns, ops),
+            _ if unique => self.check_unique_partkey(t, &partkey_columns(columns), "UNIQUE"),
+            _ => Ok(()),
+        }
+    }
+
     /// CREATE TABLE (LIKE src INCLUDING INDEXES): a copy of each of `src`'s indexes (and
     /// the constraints behind them), named as if created on `t`.
     pub(super) fn like_indexes(
@@ -1658,6 +1673,7 @@ impl Ddl<'_, '_> {
                 .find(|c| c.kind.index() == Some(six.oid))
                 .cloned();
             let columns = map_index_columns(src, &t, &six.columns);
+            self.check_copied_partkey(&t, six.unique, scon.as_ref(), &columns)?;
             let include: Vec<usize> = six
                 .include
                 .iter()
@@ -1936,23 +1952,8 @@ impl Ddl<'_, '_> {
                         ),
                     ));
                 }
-                if part.partkey.is_some() && c.period.is_none() {
-                    match &c.kind {
-                        ConstraintKind::PrimaryKey { .. } | ConstraintKind::Unique { .. } => {
-                            let cols = partkey_columns(&columns);
-                            self.check_unique_partkey(
-                                &part,
-                                &cols,
-                                if is_pk { "PRIMARY KEY" } else { "UNIQUE" },
-                            )?;
-                        }
-                        ConstraintKind::Exclusion { ops, .. } => {
-                            self.check_exclusion_partkey(&part, &columns, ops)?;
-                        }
-                        _ => {}
-                    }
-                }
             }
+            self.check_copied_partkey(&part, pix.unique, pcon.as_ref(), &columns)?;
             let refs = index_name_parts(
                 &part,
                 &Index {
