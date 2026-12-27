@@ -15,6 +15,7 @@ import { Portrait } from "../repo/avatar";
 import { envName } from "../resource/service/words";
 import { signOutHere } from "../sign-out-here";
 import { btn, Connecting, EmptyPanel, ErrorNote, panel, primary } from "../ui";
+import { ProjectIcon } from "./project-icon";
 import { list as listed, repoName, youMay } from "./team/words";
 
 const when = (ms: number) => new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric" });
@@ -38,13 +39,16 @@ const OVER: Record<string, [title: string, why: string]> = {
   used: ["This invite was used already", "If that was you, sign in and the project is there."],
 };
 
+/** The server takes this invite's id for an answer. An older one takes only its link, and doesn't say who sent it. */
+const byId = (i: Invite) => i.inviter !== undefined;
+
 type Joined = { kind: "project"; project: string } | { kind: "org"; org: string };
 
 /**
  * Invites to projects (docs/members.md) and organisations (docs/orgs.md) for the signed-in person.
  * A project invite's link lands here with `?token=`, an org's with `?org_invite=`: accepting takes
- * this session, signed in as the invited person. Org invites waiting for them can be answered here
- * by their id too; a project's only from its link.
+ * this session, signed in as the invited person. Those waiting for them can be answered here by
+ * their id too; a project's only from its link while the server doesn't take its id.
  */
 export function Invites({ token: linked, orgToken: orgLinked }: { token?: string; orgToken?: string }) {
   const session = useSession();
@@ -93,11 +97,10 @@ export function Invites({ token: linked, orgToken: orgLinked }: { token?: string
 
   const load = useCallback(() => {
     setFailed(false);
-    workspaceApi.myInvites().then(setList, () => setFailed(true));
-    orgsApi.myInvites().then(setOrgList, () => setFailed(true));
+    return Promise.all([workspaceApi.myInvites().then(setList, () => setFailed(true)), orgsApi.myInvites().then(setOrgList, () => setFailed(true))]);
   }, []);
   useEffect(() => {
-    if (signedIn) load();
+    if (signedIn) void load();
   }, [signedIn, load]);
 
   const answer = async (key: string, link: boolean, fn: () => Promise<Joined | null>) => {
@@ -106,12 +109,13 @@ export function Invites({ token: linked, orgToken: orgLinked }: { token?: string
     try {
       const j = await fn();
       if (j) setJoined(j);
-      load();
+      await load();
     } catch (e) {
-      if (link && (e as { status?: number }).status === 404) {
-        setGone(true);
-        load();
-      } else setError((e as Error).message);
+      const ended = (e as { status?: number }).status === 404;
+      if (link && ended) setGone(true);
+      else setError((e as Error).message);
+      // One that's over goes from the list, and no button works on the old one meanwhile.
+      if (ended) await load();
     }
     setBusy(null);
   };
@@ -305,7 +309,30 @@ export function Invites({ token: linked, orgToken: orgLinked }: { token?: string
                   </span>
                 </li>
               ))}
-              {shown.map((i) => (
+              {shown.map((i) => byId(i) ? (
+                <li key={i.id} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3 text-[13px]">
+                  <ProjectIcon project={{ id: i.project, name: i.project_name, icon: null }} />
+                  <span className="min-w-0 flex-1 font-medium [overflow-wrap:anywhere] max-sm:basis-[calc(100%-2.25rem)]">
+                    {i.project_name}
+                  </span>
+                  <span className="text-muted">as {i.role}</span>
+                  <span className="font-mono text-[12px] text-subtle">until {when(i.expires_at)}</span>
+                  {/* On a phone the buttons stand below what they answer. */}
+                  <span className="flex gap-2 max-sm:order-1 max-sm:w-full">
+                    <button className={accept} disabled={busy !== null} onClick={() => project(true, i.id)}>
+                      {busy === `p:${i.id}` ? <span className="shimmer">Joining…</span> : "Accept"}
+                    </button>
+                    <button className={btn} disabled={busy !== null} onClick={() => project(false, i.id)}>
+                      Decline
+                    </button>
+                  </span>
+                  <p className="w-full pl-9 text-[12px] text-pretty text-muted [overflow-wrap:anywhere] max-sm:pl-0">
+                    {i.inviter && `From ${i.inviter}. `}
+                    {youMay(i, usual, envName, i.repos)}
+                    {i.code_left_out && " The code isn't part of this invite."}
+                  </p>
+                </li>
+              ) : (
                 <li key={i.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-3 text-[13px]">
                   <span className="min-w-0 flex-1 font-medium [overflow-wrap:anywhere] max-sm:basis-full">
                     {i.project_name}
@@ -317,7 +344,7 @@ export function Invites({ token: linked, orgToken: orgLinked }: { token?: string
                 </li>
               ))}
             </ul>
-            {shown.length > 0 && <p className="border-t border-line px-4 py-2.5 text-[12px] text-muted">No mail? Ask whoever invited you for a new link.</p>}
+            {shown.some((i) => !byId(i)) && <p className="border-t border-line px-4 py-2.5 text-[12px] text-muted">No mail? Ask whoever invited you for a new link.</p>}
           </section>
         ))}
     </div>
