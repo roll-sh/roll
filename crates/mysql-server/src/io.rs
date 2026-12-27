@@ -304,7 +304,10 @@ pub(crate) struct Output {
     pub packets: Writer,
     pub frames: u8,
     pub compression: Option<Algorithm>,
+    /// What was collected, as frames, until all of them went.
     framed: Vec<u8>,
+    /// So much went of what is going: of `framed`, or of `packets` without compression.
+    sent: usize,
     /// A client that takes nothing for this long is gone.
     pub patience: Duration,
     /// Whether it is.
@@ -327,35 +330,42 @@ pub(crate) struct Output {
 }
 
 impl Output {
-    /// Send everything collected.
+    /// Send everything collected. A statement that is stopped drops this wherever it waits for the client: what went
+    /// by then is kept count of with each write, and the next flush goes on from there.
     pub async fn flush(&mut self) -> Result<(), crate::Gone> {
         if self.gone || self.lost {
             return Err(crate::Gone);
         }
-        if !self.packets.out.is_empty() && !self.is_ours() {
+        if !(self.packets.out.is_empty() && self.framed.is_empty()) && !self.is_ours() {
             return Err(crate::Gone);
         }
-        let mut data = &self.packets.out[..];
-        if let Some(algorithm) = self.compression {
-            self.framed.clear();
-            compress::encode(algorithm, &mut self.frames, data, &mut self.framed);
-            data = &self.framed;
+        loop {
+            // Frames have numbers: they are made once, and all of them go before the next.
+            if let Some(algorithm) = self.compression && self.framed.is_empty() {
+                compress::encode(algorithm, &mut self.frames, &self.packets.out, &mut self.framed);
+                self.packets.out.clear();
+            }
+            let data = if self.compression.is_some() { &mut self.framed } else { &mut self.packets.out };
+            while self.sent < data.len() {
+                let Some(n @ 1..) = taken(self.w.write(&data[self.sent..]), &self.close, self.patience, &self.link).await else {
+                    self.gone = true;
+                    return Err(crate::Gone);
+                };
+                self.sent += n;
+                self.went += n as u64;
+            }
+            data.clear();
+            self.sent = 0;
+            if self.packets.out.is_empty() {
+                break;
+            }
         }
-        while !data.is_empty() {
-            let Some(sent @ 1..) = taken(self.w.write(data), &self.close, self.patience, &self.link).await else {
-                self.gone = true;
-                return Err(crate::Gone);
-            };
-            self.went += sent as u64;
-            data = &data[sent..];
-        }
+        self.unsent = self.packets.seq;
         // (TLS has taken the last tens of kilobytes of it, and they may still be here.)
         if taken(self.w.flush(), &self.close, self.patience, &self.link).await.is_none() {
             self.gone = true;
             return Err(crate::Gone);
         }
-        self.packets.out.clear();
-        self.unsent = self.packets.seq;
         for b in [&mut self.packets.out, &mut self.framed] {
             if b.capacity() > LARGE {
                 *b = Vec::new();
@@ -365,11 +375,24 @@ impl Output {
         Ok(())
     }
 
+    /// Where the next packet begins, and its number.
+    pub fn end(&self) -> (usize, u8) {
+        (self.packets.out.len(), self.packets.seq)
+    }
+
+    /// Take back what was collected since the [`Output::end`] was `end`. What has begun to go stays.
+    pub fn cut(&mut self, (at, seq): (usize, u8)) {
+        if (self.sent..=self.packets.out.len()).contains(&at) {
+            self.packets.out.truncate(at);
+            self.packets.seq = seq;
+        }
+    }
+
     /// Count what waits to be sent.
     pub fn count(&mut self) -> Result<(), Full> {
         let n = self.packets.out.capacity().max(self.packets.out.len());
         // Compressed, it is there twice.
-        let n = if self.compression.is_some() { 2 * n } else { n };
+        let n = if self.compression.is_some() { n + n.max(self.framed.len()) } else { n };
         self.share.as_mut().map_or(Ok(()), |s| s.set(if n + self.beside <= LARGE { 0 } else { n + self.beside }))
     }
 
@@ -388,8 +411,12 @@ impl Output {
     }
 
     /// Whether the database was lost before all of an answer was sent. What is left of it is taken back:
-    /// an error may follow in its place.
+    /// an error may follow in its place. But not in the middle of a packet: then nothing more goes.
     pub fn take_lost(&mut self) -> bool {
+        if self.lost && (self.sent > 0 || !self.framed.is_empty()) {
+            self.gone = true;
+            return false;
+        }
         if self.lost {
             self.packets.out.clear();
             self.packets.seq = self.unsent;
@@ -429,7 +456,7 @@ impl Wire {
         let (r, w) = tokio::io::split(io);
         Wire {
             input: Mutex::new(Input { r, raw: BytesMut::new(), plain: BytesMut::new(), packets: Packets::default(), frames: 0, compression: None, share: None, taken: 0, runs: 0, whole: [0; 2], place: None, lapses: None, quiet: QUIET, came: 0 }),
-            output: Output { w, packets: Writer::default(), frames: 0, compression: None, framed: Vec::new(), patience: Duration::from_secs(60), link: Link::default(), close, gone: false, share: None, tenure: None, lost: false, unsent: 0, beside: 0, went: 0 },
+            output: Output { w, packets: Writer::default(), frames: 0, compression: None, framed: Vec::new(), sent: 0, patience: Duration::from_secs(60), link: Link::default(), close, gone: false, share: None, tenure: None, lost: false, unsent: 0, beside: 0, went: 0 },
         }
     }
 
@@ -496,4 +523,48 @@ impl Wire {
 pub(crate) struct Unread {
     pub raw: BytesMut,
     pub plain: BytesMut,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::future::BoxFuture;
+    use std::sync::Arc;
+
+    struct Gone;
+
+    impl Tenure for Gone {
+        fn ending(&self) -> BoxFuture<'static, ()> {
+            Box::pin(std::future::pending())
+        }
+
+        fn holds(&self) -> bool {
+            false
+        }
+    }
+
+    /// A database is lost while an answer is on its way: an error follows what went, but not half a packet.
+    #[tokio::test]
+    async fn no_error_follows_half_a_packet() {
+        for (compression, room, follows) in [(None, 3000, true), (None, 10, false), (Some(Algorithm::Zlib), 10, false)] {
+            let (mut client, server) = tokio::io::duplex(room);
+            let mut wire = Wire::new(Box::new(server), CancellationToken::new());
+            wire.compress(compression);
+            let output = &mut wire.output;
+            output.packets.packet(|o| o.extend_from_slice(b"some that isn't sent in one piece"));
+            let went = tokio::time::timeout(Duration::from_millis(20), output.flush()).await.is_ok();
+            assert_eq!(went, follows);
+            output.packets.packet(|o| o.extend_from_slice(b"more"));
+            let tenure: Arc<dyn Tenure> = Arc::new(Gone);
+            output.tenure = Some(Arc::downgrade(&tenure));
+            assert!(output.flush().await.is_err() && !output.is_ours());
+            assert_eq!(output.take_lost(), follows);
+            output.packets.packet(|o| o.extend_from_slice(b"an error"));
+            assert_eq!(output.flush().await.is_ok(), follows);
+            drop(wire);
+            let mut got = Vec::new();
+            client.read_to_end(&mut got).await.unwrap();
+            assert!(if follows { got.ends_with(b"\x08\0\0\x01an error") && !got.ends_with(b"morean error") } else { got.len() == room }, "{got:?}");
+        }
+    }
 }

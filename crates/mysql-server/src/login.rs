@@ -111,9 +111,11 @@ impl<E: Engine> Node<E> {
         let offered = cap::SERVER | if tls.is_some() { cap::SSL } else { 0 };
         let mut greeting = Writer::default();
         greeting.packet(|o| Greeting { version: &self.cfg.version, connection_id: id, nonce: &nonce, capabilities: offered, charset: CHARSET }.encode(o));
-        let first = io.as_mut().ok_or(None)?;
-        first.write_all(&greeting.out).await.map_err(|_| None)?;
-        first.flush().await.map_err(|_| None)?;
+        // (Out of `io` meanwhile: no error can follow half a greeting.)
+        let mut greets = io.take().ok_or(None)?;
+        greets.write_all(&greeting.out).await.map_err(|_| None)?;
+        greets.flush().await.map_err(|_| None)?;
+        let first = io.insert(greets);
         *seq = Some(1);
         let mut answer = first_packet(first, 1).await?;
         *seq = Some(2);
