@@ -1517,6 +1517,10 @@ fn collation_depends(cat: &Catalog, scope: Option<&Scope>, out: &mut Out) {
             out.add((TYPE, d.array_oid, 0), (COLLATION, oid, 0), 'n');
         }
     }
+    // (RangeCreate.)
+    for r in cat.ranges.values().filter(|r| cat.collations.contains_key(&r.collation)) {
+        out.add((TYPE, r.oid, 0), (COLLATION, r.collation, 0), 'n');
+    }
     for c in cat.composites.values() {
         for (i, (f, _)) in c.fields.iter().enumerate() {
             if let Some(oid) = user(&c.collations.get(f).cloned()) {
