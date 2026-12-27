@@ -3306,6 +3306,9 @@ impl Binder<'_, '_> {
         def: Arc<func::FuncDef>,
         args: &[Expr],
     ) -> Arc<func::FuncDef> {
+        if !self.deparse && orders_citext(&def, args) {
+            return self.citext_collated(def, args);
+        }
         let c_def = func::string::c_ctype_variant(&def);
         let needs = needs_collation(&def, args);
         let sensitive = crate::types::collation::sensitive(&def);
@@ -3355,6 +3358,27 @@ impl Binder<'_, '_> {
             });
         }
         def
+    }
+
+    /// `def`, which orders citext values (`orders_citext`), as it runs over `args`: under their collation, said where it or the
+    /// database's default one (which a call that names none runs under) doesn't sort by bytes.
+    fn citext_collated(&self, def: Arc<FuncDef>, args: &[Expr]) -> Arc<FuncDef> {
+        let mut coll = super::Coll::None;
+        for a in args {
+            match self.collation_of(a).and_then(|c| coll.clone().merge(c)) {
+                Ok(c) => coll = c,
+                Err(_) => return def,
+            }
+        }
+        let of = |name: &str| crate::types::collation::by_name(&self.cat, name);
+        match coll {
+            super::Coll::Implicit(c) | super::Coll::Explicit(c, _) => {
+                let by_bytes = |c: &crate::types::collation::Collation| c.bytewise() && c.deterministic;
+                let coll = of(&c).filter(|c| !by_bytes(c) || of("default").is_some_and(|d| !by_bytes(&d)));
+                Arc::new(FuncDef { coll, ..(*def).clone() })
+            }
+            _ => Arc::new(FuncDef { imp: indeterminate::<0>, srf: None, ..(*def).clone() }),
+        }
     }
 
     fn row_compare(&mut self, op: &str, ls: Vec<Expr>, rs: Vec<Expr>, loc: i32) -> Result<Expr> {
@@ -7215,7 +7239,7 @@ impl Binder<'_, '_> {
                         ..crate::sql::plan::UserAgg::as_builtin()
                     },
                 ),
-                None => (def, self.user_agg(&u, &a2, &arg_types, &res.ret, loc)?),
+                None => (def, self.user_agg(&u, &d2, &a2, &arg_types, &res.ret, loc)?),
             };
             return Ok(AggCall {
                 def,
@@ -7379,19 +7403,19 @@ impl Binder<'_, '_> {
         }
     }
 
-    /// A user-defined aggregate's transition and final functions for a call with arguments of
-    /// `arg_types` and result `ret` (polymorphic types resolved).
-    fn user_agg(
-        &mut self,
-        u: &crate::catalog::Function,
-        args: &[Expr],
-        arg_types: &[DataType],
-        ret: &DataType,
-        loc: i32,
-    ) -> Result<crate::sql::plan::UserAgg> {
-        // (Its functions run under the collation the call's arguments derive, aggcollid: over the state and the arguments, which
-        // are no columns of this level.)
-        let coll = self.derived_name(args);
+    /// A user-defined aggregate's transition and final functions for a call over `direct` and `args`, of `arg_types`, with result
+    /// `ret` (polymorphic types resolved). They run under the call's collation (aggcollid).
+    fn user_agg(&mut self, u: &crate::catalog::Function, direct: &[Expr], args: &[Expr], arg_types: &[DataType], ret: &DataType, loc: i32) -> Result<crate::sql::plan::UserAgg> {
+        let coll = self.derived_name(&[direct, args].concat()).filter(|c| c != "default");
+        // (The state and the arguments are columns of no table: in a level of their own, or the table's columns of those numbers
+        // lend them their collations.)
+        let levels = std::mem::replace(&mut self.levels, vec![super::Level::new()]);
+        let r = self.user_agg_under(u, coll, arg_types, ret, loc);
+        self.levels = levels;
+        r
+    }
+
+    fn user_agg_under(&mut self, u: &crate::catalog::Function, coll: Option<String>, arg_types: &[DataType], ret: &DataType, loc: i32) -> Result<crate::sql::plan::UserAgg> {
         let col = |i: usize, t: &DataType| match &coll {
             Some(c) if t.collatable() => Expr::Collate(Box::new(Expr::Col(i, t.clone())), c.clone(), super::IMPLICIT_COLLATE),
             _ => Expr::Col(i, t.clone()),
@@ -7618,7 +7642,8 @@ impl Binder<'_, '_> {
             func::Ret::Fixed(t) => t.clone(),
             _ => ret.clone(),
         };
-        Ok((Expr::Call(def.clone(), args, ty), def.strict))
+        let strict = def.strict;
+        Ok((Expr::Call(self.input_collation_def(def.clone(), &args), args, ty), strict))
     }
 
     /// `ORDER BY x USING op` with a made operator `op` over x's type: whether it sorts
@@ -11221,6 +11246,15 @@ fn window_sigs() -> &'static func::Registry {
         r.func_ret("nth_value", vec![AnyElement, Int4], func::Ret::Poly, dummy);
         r
     })
+}
+
+/// Whether `def` is one of the functions and operators that order citext values (citextcmp's callers: the others go by bytes),
+/// alone or in arrays (`k < ANY(array)` has the element's operator over both).
+fn orders_citext(def: &func::FuncDef, args: &[Expr]) -> bool {
+    matches!(
+        def.name,
+        "<" | "<=" | ">" | ">=" | "citext_lt" | "citext_le" | "citext_gt" | "citext_ge" | "citext_cmp" | "citext_larger" | "citext_smaller" | "btarraycmp" | "array_larger" | "array_smaller"
+    ) && args.iter().all(|a| crate::types::collation::citext(&a.ty()))
 }
 
 /// What a call of `def` over `args` needs a collation for (`check_collation_set`'s

@@ -16,7 +16,7 @@ mod amcheck;
 pub(crate) mod bloom;
 pub(crate) mod binary;
 mod btree;
-mod citext;
+pub(crate) mod citext;
 mod cube;
 pub mod dblink;
 pub mod fdw;
