@@ -551,6 +551,17 @@ async fn an_open_database_knows_its_size() {
     let gets = log.stats();
     let near = |n: u64| (850_000..1_050_000).contains(&n);
     assert!(near(db.size_now()), "in memory: {}", db.size_now());
+    // Another table that is dropped before it was ever written out.
+    let tx = begin(&db);
+    for n in 0..1000 {
+        tx.load([&[2u8][..], &n.to_be_bytes()].concat().into(), Some(noise(n, 1000))).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    assert!(db.size_now() > 1_800_000, "with it: {}", db.size_now());
+    let tx = begin(&db);
+    tx.drop_range(&Span::prefix(vec![2])).unwrap();
+    tx.commit().await.unwrap();
+    assert!(near(db.size_now()), "without it: {}", db.size_now());
     db.flush().await.unwrap();
     assert!(near(db.size_now()), "in tables: {}", db.size_now());
     assert_eq!(log.stats().gets, gets.gets);

@@ -84,8 +84,8 @@ impl Tree {
         let ours: Vec<&Arc<Table>> = written.filter(|t| !self.drops.iter().any(|d| d.has_all_of(t))).collect();
         let tables: u64 = ours.iter().map(|t| t.meta.size).sum();
         let large: u64 = large_sizes(ours.iter().copied()).values().sum();
-        let rows = self.mem.row_bytes() + self.frozen.iter().map(|f| f.mem.row_bytes()).sum::<usize>();
-        tables + large + rows as u64
+        let rows = |m: &Mem| m.row_bytes().saturating_sub(self.drops.iter().map(|d| m.row_bytes_of(&d.from, &d.to, d.version)).sum());
+        tables + large + (rows(&self.mem) + self.frozen.iter().map(|f| rows(&f.mem)).sum::<usize>()) as u64
     }
 
     /// `l` are the tables from now on, without what nobody sees.
