@@ -404,8 +404,9 @@ impl Session {
                     only_full_group_by: vars.has_mode("ONLY_FULL_GROUP_BY"),
                     user_vars: &self.user_vars,
                     executes: self.executes,
-                    // (A function may give one a value.)
-                    given: !assigns && functions.is_empty(),
+                    // (A function may give one a value, and so may a trigger: of any table that a change names. A
+                    // cascade fires none. Whatever is still unknown is bound once more.)
+                    given: !assigns && functions.is_empty() && (matches!(what, What::Query(_)) || !relations.values().flatten().any(|r| matches!(&**r, Relation::Table(t) if !t.triggers.is_empty()))),
                     system: &system,
                     locked: if own { &unlocked } else { &self.locked },
                     temporary: &self.temporary,

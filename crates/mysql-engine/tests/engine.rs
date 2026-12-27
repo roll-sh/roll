@@ -1751,6 +1751,29 @@ async fn numbers_of_another_type_lock_their_rows() {
     assert_eq!(c.run("SELECT id FROM i WHERE id = @n + 1 AND (@n := @n + 1) < 4 ORDER BY id").await, "1\n2\n3");
 }
 
+/// A user variable is what it is at each row, where a trigger or a function changes it meanwhile. (As 8.4.13.)
+#[tokio::test]
+async fn a_trigger_changes_the_variable_a_statement_reads() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, n INT, d INT); CREATE VIEW v AS SELECT * FROM t; CREATE TABLE plain (id INT PRIMARY KEY, d INT)").await;
+    c.run("CREATE FUNCTION bump() RETURNS INT NO SQL BEGIN SET @a = @a + 1; RETURN @a; END").await;
+    c.run("CREATE TRIGGER u BEFORE UPDATE ON t FOR EACH ROW SET @a = @a + 1").await;
+    c.run("CREATE TRIGGER i BEFORE INSERT ON t FOR EACH ROW BEGIN DECLARE x INT; SET x = bump(); END").await;
+    let rows = "INSERT INTO t VALUES (1, 1, 0), (2, 2, 0), (3, 3, 0)";
+    for (q, left) in [
+        ("UPDATE t SET d = @a WHERE n >= @a ORDER BY id", "1|1\n2|2\n3|3"), ("UPDATE v SET d = @a ORDER BY id", "1|1\n2|2\n3|3"), ("INSERT INTO t VALUES (4, 4, @a), (5, 5, @a)", "1|0\n2|0\n3|0\n4|1\n5|2"),
+        ("INSERT INTO t SELECT id + 3, n, @a FROM t ORDER BY id", "1|0\n2|0\n3|0\n4|1\n5|2\n6|3"), ("REPLACE INTO t VALUES (1, 1, @a), (2, 2, @a)", "1|1\n2|2\n3|0"),
+    ] {
+        c.run(&format!("DELETE FROM t; {rows}")).await;
+        c.run("SET @a = 1").await;
+        c.run(q).await;
+        assert_eq!(c.run("SELECT id, d FROM t ORDER BY id").await, left, "{q}");
+    }
+    c.run("SET @a = 0; INSERT INTO plain VALUES (1, 0), (2, 0)").await;
+    assert_eq!(c.run("SELECT id, @a, bump(), @a FROM plain ORDER BY id").await, "1|0|1|1\n2|1|2|2");
+}
+
 /// EXISTS asks for a row, and evaluates nothing of the select list. (As 8.4.13.)
 #[tokio::test]
 async fn exists_evaluates_no_select_list() {
