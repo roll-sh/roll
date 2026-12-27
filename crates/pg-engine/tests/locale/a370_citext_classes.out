@@ -1,0 +1,246 @@
+> CREATE DATABASE locale_ctc LOCALE_PROVIDER icu ICU_LOCALE 'en-US' TEMPLATE template0
+-- CREATE DATABASE
+
+> \c locale_ctc
+
+> CREATE EXTENSION citext
+-- CREATE EXTENSION
+
+> CREATE TABLE w AS SELECT v::citext, i FROM unnest('{a,A,b,B,c,Z,_}'::text[]) WITH ORDINALITY x(v, i)
+-- SELECT 7
+
+> CREATE FUNCTION ct_cmp(citext, citext) RETURNS int LANGUAGE internal IMMUTABLE STRICT AS 'bttextcmp'
+-- CREATE FUNCTION
+
+> CREATE OPERATOR CLASS ct_ops FOR TYPE citext USING btree AS OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 ct_cmp(citext, citext)
+-- CREATE OPERATOR CLASS
+
+> CREATE FUNCTION cp_cmp(citext, citext) RETURNS int LANGUAGE internal IMMUTABLE STRICT AS 'bttext_pattern_cmp'
+-- CREATE FUNCTION
+
+> CREATE OPERATOR CLASS cp_ops FOR TYPE citext USING btree AS OPERATOR 1 ~<~, OPERATOR 2 ~<=~, OPERATOR 3 =, OPERATOR 4 ~>=~, OPERATOR 5 ~>~, FUNCTION 1 cp_cmp(citext, citext)
+-- CREATE OPERATOR CLASS
+
+> CREATE TABLE lct (k citext, n int) PARTITION BY LIST (k ct_ops)
+-- CREATE TABLE
+
+> CREATE TABLE lct1 PARTITION OF lct FOR VALUES IN ('a', 'B')
+-- CREATE TABLE
+
+> CREATE TABLE lct2 PARTITION OF lct FOR VALUES IN ('A', 'b')
+-- CREATE TABLE
+
+> CREATE TABLE lct3 PARTITION OF lct DEFAULT
+-- CREATE TABLE
+
+> CREATE TABLE rct (k citext, n int) PARTITION BY RANGE (k ct_ops)
+-- CREATE TABLE
+
+> CREATE TABLE rct1 PARTITION OF rct FOR VALUES FROM (MINVALUE) TO ('b')
+-- CREATE TABLE
+
+> CREATE TABLE rct2 PARTITION OF rct FOR VALUES FROM ('b') TO (MAXVALUE)
+-- CREATE TABLE
+
+> INSERT INTO lct SELECT v, i FROM w
+-- INSERT 0 7
+
+> INSERT INTO rct SELECT v, i FROM w
+-- INSERT 0 7
+
+> SELECT 'lct', string_agg(right(tableoid::regclass::text, 1), '' ORDER BY n) FROM lct UNION ALL SELECT 'rct', string_agg(right(tableoid::regclass::text, 1), '' ORDER BY n) FROM rct
+?column?:text | string_agg:text
+lct | 1221333
+rct | 1122221
+-- SELECT 2
+
+> SELECT string_agg(v || (SELECT count(*) FROM lct WHERE k = v)::text || (SELECT count(*) FROM rct WHERE k = v)::text, ' ' ORDER BY i) FROM w
+string_agg:text
+a12 A12 b12 B12 c11 Z11 _11
+-- SELECT 1
+
+> CREATE TABLE lcp (k citext, n int) PARTITION BY LIST (k cp_ops)
+-- CREATE TABLE
+
+> CREATE TABLE lcp1 PARTITION OF lcp FOR VALUES IN ('a', 'B')
+-- CREATE TABLE
+
+> CREATE TABLE lcp2 PARTITION OF lcp FOR VALUES IN ('A', 'b')
+-- CREATE TABLE
+
+> CREATE TABLE lcp3 PARTITION OF lcp DEFAULT
+-- CREATE TABLE
+
+> CREATE TABLE rcp (k citext, n int) PARTITION BY RANGE (k cp_ops)
+-- CREATE TABLE
+
+> CREATE TABLE rcp1 PARTITION OF rcp FOR VALUES FROM (MINVALUE) TO ('b')
+-- CREATE TABLE
+
+> CREATE TABLE rcp2 PARTITION OF rcp FOR VALUES FROM ('b') TO (MAXVALUE)
+-- CREATE TABLE
+
+> INSERT INTO lcp SELECT v, i FROM w
+-- INSERT 0 7
+
+> INSERT INTO rcp SELECT v, i FROM w
+-- INSERT 0 7
+
+> SELECT 'lcp', string_agg(right(tableoid::regclass::text, 1), '' ORDER BY n) FROM lcp UNION ALL SELECT 'rcp', string_agg(right(tableoid::regclass::text, 1), '' ORDER BY n) FROM rcp
+?column?:text | string_agg:text
+lcp | 1221333
+rcp | 1121211
+-- SELECT 2
+
+> SELECT string_agg(v || (SELECT count(*) FROM lcp WHERE k = v)::text || (SELECT count(*) FROM rcp WHERE k = v)::text, ' ' ORDER BY i) FROM w
+string_agg:text
+a12 A12 b11 B11 c11 Z11 _11
+-- SELECT 1
+
+> CREATE TABLE mct (k citext COLLATE "C", n int) PARTITION BY LIST (k ct_ops)
+-- CREATE TABLE
+
+> CREATE TABLE mct1 PARTITION OF mct FOR VALUES IN ('a', 'B')
+-- CREATE TABLE
+
+> CREATE TABLE mct2 PARTITION OF mct FOR VALUES IN ('A', 'b')
+-- CREATE TABLE
+
+> CREATE TABLE mct3 PARTITION OF mct DEFAULT
+-- CREATE TABLE
+
+> CREATE TABLE sct (k citext COLLATE "C", n int) PARTITION BY RANGE (k ct_ops)
+-- CREATE TABLE
+
+> CREATE TABLE sct1 PARTITION OF sct FOR VALUES FROM (MINVALUE) TO ('b')
+-- CREATE TABLE
+
+> CREATE TABLE sct2 PARTITION OF sct FOR VALUES FROM ('b') TO (MAXVALUE)
+-- CREATE TABLE
+
+> INSERT INTO mct SELECT v, i FROM w
+-- INSERT 0 7
+
+> INSERT INTO sct SELECT v, i FROM w
+-- INSERT 0 7
+
+> SELECT 'mct', string_agg(right(tableoid::regclass::text, 1), '' ORDER BY n) FROM mct UNION ALL SELECT 'sct', string_agg(right(tableoid::regclass::text, 1), '' ORDER BY n) FROM sct
+?column?:text | string_agg:text
+mct | 1221333
+sct | 1121211
+-- SELECT 2
+
+> SELECT string_agg(v || (SELECT count(*) FROM mct WHERE k = v)::text || (SELECT count(*) FROM sct WHERE k = v)::text, ' ' ORDER BY i) FROM w
+string_agg:text
+a12 A12 b11 B11 c11 Z11 _11
+-- SELECT 1
+
+> \c postgres
+
+> CREATE DATABASE locale_ctp LOCALE 'C' TEMPLATE template0
+-- CREATE DATABASE
+
+> \c locale_ctp
+
+> CREATE EXTENSION citext
+-- CREATE EXTENSION
+
+> CREATE TABLE w AS SELECT v::citext, i FROM unnest('{a,A,b,B,c,Z,_}'::text[]) WITH ORDINALITY x(v, i)
+-- SELECT 7
+
+> CREATE FUNCTION ct_cmp(citext, citext) RETURNS int LANGUAGE internal IMMUTABLE STRICT AS 'bttextcmp'
+-- CREATE FUNCTION
+
+> CREATE OPERATOR CLASS ct_ops FOR TYPE citext USING btree AS OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 ct_cmp(citext, citext)
+-- CREATE OPERATOR CLASS
+
+> CREATE FUNCTION cp_cmp(citext, citext) RETURNS int LANGUAGE internal IMMUTABLE STRICT AS 'bttext_pattern_cmp'
+-- CREATE FUNCTION
+
+> CREATE OPERATOR CLASS cp_ops FOR TYPE citext USING btree AS OPERATOR 1 ~<~, OPERATOR 2 ~<=~, OPERATOR 3 =, OPERATOR 4 ~>=~, OPERATOR 5 ~>~, FUNCTION 1 cp_cmp(citext, citext)
+-- CREATE OPERATOR CLASS
+
+> CREATE TABLE lct (k citext, n int) PARTITION BY LIST (k ct_ops)
+-- CREATE TABLE
+
+> CREATE TABLE lct1 PARTITION OF lct FOR VALUES IN ('a', 'B')
+-- CREATE TABLE
+
+> CREATE TABLE lct2 PARTITION OF lct FOR VALUES IN ('A', 'b')
+-- CREATE TABLE
+
+> CREATE TABLE lct3 PARTITION OF lct DEFAULT
+-- CREATE TABLE
+
+> CREATE TABLE rct (k citext, n int) PARTITION BY RANGE (k ct_ops)
+-- CREATE TABLE
+
+> CREATE TABLE rct1 PARTITION OF rct FOR VALUES FROM (MINVALUE) TO ('b')
+-- CREATE TABLE
+
+> CREATE TABLE rct2 PARTITION OF rct FOR VALUES FROM ('b') TO (MAXVALUE)
+-- CREATE TABLE
+
+> INSERT INTO lct SELECT v, i FROM w
+-- INSERT 0 7
+
+> INSERT INTO rct SELECT v, i FROM w
+-- INSERT 0 7
+
+> SELECT 'lct', string_agg(right(tableoid::regclass::text, 1), '' ORDER BY n) FROM lct UNION ALL SELECT 'rct', string_agg(right(tableoid::regclass::text, 1), '' ORDER BY n) FROM rct
+?column?:text | string_agg:text
+lct | 1221333
+rct | 1121211
+-- SELECT 2
+
+> SELECT string_agg(v || (SELECT count(*) FROM lct WHERE k = v)::text || (SELECT count(*) FROM rct WHERE k = v)::text, ' ' ORDER BY i) FROM w
+string_agg:text
+a12 A12 b11 B11 c11 Z11 _11
+-- SELECT 1
+
+> CREATE TABLE lcp (k citext, n int) PARTITION BY LIST (k cp_ops)
+-- CREATE TABLE
+
+> CREATE TABLE lcp1 PARTITION OF lcp FOR VALUES IN ('a', 'B')
+-- CREATE TABLE
+
+> CREATE TABLE lcp2 PARTITION OF lcp FOR VALUES IN ('A', 'b')
+-- CREATE TABLE
+
+> CREATE TABLE lcp3 PARTITION OF lcp DEFAULT
+-- CREATE TABLE
+
+> CREATE TABLE rcp (k citext, n int) PARTITION BY RANGE (k cp_ops)
+-- CREATE TABLE
+
+> CREATE TABLE rcp1 PARTITION OF rcp FOR VALUES FROM (MINVALUE) TO ('b')
+-- CREATE TABLE
+
+> CREATE TABLE rcp2 PARTITION OF rcp FOR VALUES FROM ('b') TO (MAXVALUE)
+-- CREATE TABLE
+
+> INSERT INTO lcp SELECT v, i FROM w
+-- INSERT 0 7
+
+> INSERT INTO rcp SELECT v, i FROM w
+-- INSERT 0 7
+
+> SELECT 'lcp', string_agg(right(tableoid::regclass::text, 1), '' ORDER BY n) FROM lcp UNION ALL SELECT 'rcp', string_agg(right(tableoid::regclass::text, 1), '' ORDER BY n) FROM rcp
+?column?:text | string_agg:text
+lcp | 1221333
+rcp | 1121211
+-- SELECT 2
+
+> SELECT string_agg(v || (SELECT count(*) FROM lcp WHERE k = v)::text || (SELECT count(*) FROM rcp WHERE k = v)::text, ' ' ORDER BY i) FROM w
+string_agg:text
+a12 A12 b11 B11 c11 Z11 _11
+-- SELECT 1
+
+> \c postgres
+
+> DROP DATABASE locale_ctc
+-- DROP DATABASE
+
+> DROP DATABASE locale_ctp
+-- DROP DATABASE
+

@@ -49658,8 +49658,6 @@ the stored entries instead. Test `tests/index_functions.rs`.
 
 **A prepared transaction's catalog records** (a364-73, 2026-12-27). Its state record has the records it changed and what they were (`twophase::catalog_records`).
 Not every one is JSON: a member of a set (`persist.rs`, `sets:`; class_has_triggers ..) is a key with an empty value. `catmerge::recovered` read them all as
-JSON: after a prepared DROP TABLE of a table with a trigger the server didn't start. Read a stored record by `persist::stored_json`, which knows each tag's
-form from the table of fields. **A new map or set needs a line in `twophase::tests::KINDS`** (a statement that writes it), else the test fails and names it.
 One that can't be read (a364-74) shuts its own database only, and only where the start knows which ids it has (`verified_records`, `sub_ids`; else the server
 doesn't start). `TwoPhase::shut` keeps all of that database's prepared transactions without a `Txn`: listed, their identifiers taken, their ids running in
 `Xids`, so nobody's snapshot, horizon or pg_xact_status passes them. `claim_open` refuses the database with why, and doesn't try again before the next start.
@@ -50430,3 +50428,19 @@ never did (`needs_collation` didn't name them), so they were wrong under `COLLAT
 Known: `tsvector_cmp` returns 1 where 18.6 returns 31 (the sign is right). Test: locale's bytes.sql.
 **A SQL function's parameters have the call's collation** (a370-32, 2026-12-27) also where it isn't inlined because it has several statements or a SET clause (`call_sql`, `plpgsql::constants`), and a LANGUAGE internal one's. A SQL-standard body (RETURN, BEGIN ATOMIC) was bound when the function
 was made: its parameters have their types' or domains' collations, whatever the call's (`own_collations`). Golden `a370_function_collations`.
+JSON: after a prepared DROP TABLE of a table with a trigger the server didn't start. Read a stored record into a catalog (`persist::apply_record`, which knows
+each tag's form), then compare: its JSON lacks the fields made since it was written. **A new map or set needs a line in `twophase::tests::KINDS`** (a statement that writes it), else the test fails and names it.
+Known, older (rv-a370-1b, 2026-12-27): citext's `<` doesn't follow an ICU default collation ('ä' < 'b' is false, 18.6 true). A range type over a domain with a collation ignores it (`pg_range.rngcollation` says default).
+WHERE CURRENT OF: UPDATE or DELETE ONLY of a partitioned table is an error (18.6: no row); a DELETE from one without partitions and a cursor over a sub-select with OFFSET 0 are refused; a FOR UPDATE cursor over a UNION ALL view isn't.
+**What an older build would misread** (a370-12, 2026-12-26). The new hash of partitions (a370-9) and the order of some classes (`partition::col_reordered`) put rows where a build before doesn't look, and nothing told it: a class whose function is in C
+(citext_pattern_ops, in a database whose default collation isn't by bytes), which those didn't call, and one whose function is Postgres's bttextcmp or bpcharcmp under another name, which they called under the database's default collation, not the key's.
+text_pattern_ops, varchar_pattern_ops and bpchar_pattern_ops too, where the key's collation isn't by bytes: such keys went by it. They go by bytes now, as the operators do since a371-22.
+`Catalog::partition_new_places` names those tables; while there is one, the header says `persist::PLACES_FORMAT`, which such a build refuses. Every other database stays in `CATALOG_FORMAT`. In memory a catalog always has that.
+Tables made by builds between d3b33c6f7e and this one are named at the first login (`Engine::mark_new_places`, once: `Catalog::places_checked`, which a build that doesn't know it drops). Whether such a table's rows are where the class has them is asked there too,
+not only below index key format 5: a build with that format that still followed the type can have had the directory in between. If not, it stays in the order before: every partition is read, and new rows follow the old ones.
+A transaction such a build prepared marks or unmarks its tables when it is committed here (`catmerge::recovered`), and what the first login says of its tables isn't a change that keeps it from committing (`catmerge::looked_at`). The set is shared by a catalog's copies (`SharedSet`): DDL pays nothing for it.
+What such a build only prepared is looked at too, each row by itself (`Engine::prepared_in_place`: the builds of the last days knew some classes, those before didn't). A partitioned table made in such a transaction starts out in the order before (`catmerge::recovered`) and the first login after each start looks at it (`place_prepared`, `Txn::unplaced`).
+A citext key by a made class over bttextcmp or bttext_pattern_cmp compares the values' text (`citext_as_text`), not as citext, which folds case. By text_pattern_ops itself it still goes in citext's order (18.6: by bytes).
+Also different since 53402a8fe5, not marked: an expression index over a hash function of a composite, array or range, or over a geometric distance, holds what the build that wrote it computed (REINDEX).
+The same in a database whose default collation isn't by bytes for what was computed with `~<~` and its like: an expression index, a partial index's predicate (REINDEX), a stored generated column, a materialized view.
+An older build says "unknown record tag 108" where it finds the mark in a transaction this one prepared, instead of naming the format.

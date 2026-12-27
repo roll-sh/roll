@@ -1265,3 +1265,127 @@ fn an_older_hash_table_with_renamed_labels_and_empty_ones() {
         assert_eq!(scans, if t == "part" { 4 } else { 1 }, "{t}");
     }
 }
+
+/// Partitions by citext_pattern_ops, by text_pattern_ops and by a made class of the latter's function in a database whose default
+/// collation is ICU's: builds before ordered them as the type does, not by bytes. Such a table stays so after the upgrade, its new rows too: a value there already isn't taken again.
+/// And from a build with this index key format that still ordered them so.
+#[test]
+fn partitions_an_older_build_ordered_by_the_type_keep_that_order() {
+    for this_key_format in [false, true] {
+        for (ty, class) in [("citext", "citext_pattern_ops"), ("text", "text_pattern_ops"), ("text", "made_ops"), ("citext", "cited_ops")] {
+            partitions_of_an_older_build(this_key_format, ty, class);
+        }
+    }
+}
+
+fn partitions_of_an_older_build(this_key_format: bool, ty: &str, class: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let table = |t: &str| {
+        format!(
+            "CREATE TABLE {t} (k {ty}, n int) PARTITION BY RANGE (k {class}); \
+             CREATE TABLE {t}_a PARTITION OF {t} FOR VALUES FROM (MINVALUE) TO ('a_b'); CREATE TABLE {t}_b PARTITION OF {t} FOR VALUES FROM ('a_b') TO (MAXVALUE); \
+             INSERT INTO {t} VALUES ('a1', 1), ('A_', 2), ('a-b', 3), ('~', 4), ('z', 5)"
+        )
+    };
+    {
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query("CREATE DATABASE icu LOCALE_PROVIDER icu ICU_LOCALE 'en-US' TEMPLATE template0").unwrap();
+        let mut s = engine.connect(2, "icu", "postgres", "t").unwrap();
+        s.query("CREATE EXTENSION citext").unwrap();
+        s.query(
+            "CREATE FUNCTION made_cmp(text, text) RETURNS int LANGUAGE internal IMMUTABLE STRICT AS 'bttext_pattern_cmp'; \
+             CREATE OPERATOR CLASS made_ops FOR TYPE text USING btree AS OPERATOR 1 ~<~, OPERATOR 2 ~<=~, OPERATOR 3 =, OPERATOR 4 ~>=~, OPERATOR 5 ~>~, \
+             FUNCTION 1 made_cmp(text, text); \
+             CREATE FUNCTION cited_cmp(citext, citext) RETURNS int LANGUAGE internal IMMUTABLE STRICT AS 'bttext_pattern_cmp'; \
+             CREATE OPERATOR CLASS cited_ops FOR TYPE citext USING btree AS OPERATOR 1 ~<~, OPERATOR 2 ~<=~, OPERATOR 3 =, OPERATOR 4 ~>=~, OPERATOR 5 ~>~, \
+             FUNCTION 1 cited_cmp(citext, citext)",
+        )
+        .unwrap();
+        pg_engine::storage::keys::with_legacy_index_keys(|| s.query(&table("old"))).unwrap();
+        s.query(&table("new")).unwrap();
+        // (citext's keys are of now: those builds made them so.)
+        s.query("ALTER TABLE old ADD PRIMARY KEY (k); ALTER TABLE new ADD PRIMARY KEY (k)").unwrap();
+        let mut at = |t: &str| rows(&mut s, &format!("SELECT string_agg(right(tableoid::regclass::text, 1), '' ORDER BY n) FROM {t}"));
+        assert_eq!((at("old"), at("new")), (vec![r#"Text("babab")"#.to_string()], vec![r#"Text("aaabb")"#.to_string()]));
+    }
+    match this_key_format {
+        true => engine.forget_new_places_for_test("icu").unwrap(),
+        false => engine.set_index_key_format_for_test("icu", 4).unwrap(),
+    }
+    engine.shutdown();
+    drop(engine);
+    let engine = open(dir.path());
+    let mut s = engine.connect(3, "icu", "postgres", "t").unwrap();
+    assert_eq!(rows(&mut s, "SELECT string_agg(partrelid::regclass::text, ' ') FROM pg_partitioned_table WHERE array_length(partclass::oid[], 1) > partnatts"), [r#"Text("old")"#]);
+    // (By that class 'a5' and 'A5' are two keys, for PostgreSQL too: it asks in one partition only.)
+    let by_bytes = ty == "text" || class == "cited_ops";
+    for t in ["old", "new"] {
+        for v in if by_bytes { ["a1", "A_", "a-b", "~", "z"] } else { ["A1", "a_", "A-B", "~", "Z"] } {
+            assert_eq!(s.query(&format!("INSERT INTO {t} VALUES ('{v}', 9)")).unwrap_err().code, "23505", "{t} {v}");
+            assert_eq!(rows(&mut s, &format!("SELECT count(*) FROM {t} WHERE k = '{v}'")), ["Int8(1)"], "{t} {v}");
+        }
+        s.query(&format!("INSERT INTO {t} VALUES ('a5', 6)")).unwrap();
+        assert_eq!(s.query(&format!("INSERT INTO {t} VALUES ('{}', 7)", if by_bytes { "a5" } else { "A5" })).unwrap_err().code, "23505");
+        assert_eq!(rows(&mut s, &format!("SELECT string_agg(n::text, ' ' ORDER BY n) FROM {t} WHERE k ~<~ 'a_b'")), [r#"Text("1 2 3 6")"#], "{t} {class}");
+    }
+}
+
+/// What a build that ordered such partitions by the type only prepared: rows, a table, a partition. Nothing of it is there to be looked
+/// at when the database is opened, so what it goes into stays in the order before; a table it doesn't touch follows its class.
+#[test]
+fn what_an_older_build_prepared_for_such_partitions_is_found() {
+    for class in ["text_pattern_ops", "made_ops"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = open_with(dir.path(), 8, &[]);
+        let parts = |t: &str| format!("CREATE TABLE {t}_a PARTITION OF {t} FOR VALUES FROM (MINVALUE) TO ('a_b'); CREATE TABLE {t}_b PARTITION OF {t} FOR VALUES FROM ('a_b') TO (MAXVALUE)");
+        let table = |t: &str| format!("CREATE TABLE {t} (k text, n int) PARTITION BY RANGE (k {class})");
+        let fill = |t: &str| format!("INSERT INTO {t} VALUES ('a1', 1), ('A_', 2), ('a-b', 3), ('~', 4), ('z', 5)");
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query("CREATE DATABASE icu LOCALE_PROVIDER icu ICU_LOCALE 'en-US' TEMPLATE template0").unwrap();
+        let mut s = engine.connect(2, "icu", "postgres", "t").unwrap();
+        s.query(
+            "CREATE FUNCTION made_cmp(text, text) RETURNS int LANGUAGE internal IMMUTABLE STRICT AS 'bttext_pattern_cmp'; \
+             CREATE OPERATOR CLASS made_ops FOR TYPE text USING btree AS OPERATOR 1 ~<~, OPERATOR 2 ~<=~, OPERATOR 3 =, OPERATOR 4 ~>=~, OPERATOR 5 ~>~, \
+             FUNCTION 1 made_cmp(text, text)",
+        )
+        .unwrap();
+        s.query(&format!("{}; {}; {}; {}; {}; CREATE TABLE other (i int)", table("rows"), parts("rows"), table("parts"), table("free"), parts("free"))).unwrap();
+        // (Tables that hold rows already, attached where that build has such rows.)
+        s.query(&format!("{}; CREATE TABLE att_a (k text, n int); CREATE TABLE att_b (k text, n int); INSERT INTO att_a VALUES ('A_', 2), ('~', 4); INSERT INTO att_b VALUES ('a1', 1), ('a-b', 3), ('z', 5)", table("att"))).unwrap();
+        // (And a DEFAULT partition with rows, beside which another is made.)
+        s.query(&format!("{}; CREATE TABLE def_a PARTITION OF def DEFAULT; INSERT INTO def VALUES ('A_', 2), ('~', 4)", table("def"))).unwrap();
+        engine.forget_new_places_for_test("icu").unwrap();
+        for (gid, sql) in [
+            ("rows", fill("rows")),
+            ("parts", format!("{}; {}", parts("parts"), fill("parts"))),
+            ("made", format!("{}; {}; {}", table("made"), parts("made"), fill("made"))),
+            ("att", "ALTER TABLE att ATTACH PARTITION att_a FOR VALUES FROM (MINVALUE) TO ('a_b'); ALTER TABLE att ATTACH PARTITION att_b FOR VALUES FROM ('a_b') TO (MAXVALUE)".into()),
+            ("def", "CREATE TABLE def_b PARTITION OF def FOR VALUES FROM ('a_b') TO (MAXVALUE); INSERT INTO def VALUES ('a1', 1), ('a-b', 3), ('z', 5)".into()),
+            ("other", "INSERT INTO other VALUES (1)".into()),
+        ] {
+            pg_engine::storage::keys::with_legacy_index_keys(|| s.query(&format!("BEGIN; {sql}; PREPARE TRANSACTION '{gid}'"))).unwrap();
+        }
+        // (Twice: what was found out is kept, and the table the transaction makes is told each time.)
+        for _ in 0..2 {
+            drop(s);
+            engine.shutdown();
+            drop(engine);
+            engine = open_with(dir.path(), 8, &[]);
+            s = engine.connect(1, "icu", "postgres", "t").unwrap();
+        }
+        for gid in ["rows", "parts", "made", "att", "def", "other"] {
+            s.query(&format!("COMMIT PREPARED '{gid}'")).unwrap();
+        }
+        // (Keys of now, as those builds made them.)
+        s.query(&format!("{}; {}", fill("free"), ["rows", "parts", "made", "att", "def", "free"].map(|t| format!("ALTER TABLE {t} ADD PRIMARY KEY (k)")).join("; "))).unwrap();
+        let at = |s: &mut Session, t: &str| rows(s, &format!("SELECT string_agg(right(tableoid::regclass::text, 1), '' ORDER BY n) FROM {t}"));
+        for (t, places) in [("rows", "babab"), ("parts", "babab"), ("made", "babab"), ("att", "babab"), ("def", "babab"), ("free", "aaabb")] {
+            assert_eq!(at(&mut s, t), [format!("Text({places:?})")], "{t} {class}");
+            for v in ["a1", "A_", "a-b", "~", "z"] {
+                assert_eq!(rows(&mut s, &format!("SELECT count(*) FROM {t} WHERE k = '{v}'")), ["Int8(1)"], "{t} {v} {class}");
+                assert_eq!(s.query(&format!("INSERT INTO {t} VALUES ('{v}', 9)")).unwrap_err().code, "23505", "{t} {v} {class}");
+            }
+        }
+    }
+}

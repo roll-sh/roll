@@ -2115,6 +2115,51 @@ pub struct ExtensionInfo {
     pub requires: Vec<u32>,
 }
 
+/// A set of oids most DDL leaves alone: a catalog's copies share it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SharedSet(Arc<std::collections::BTreeSet<u32>>);
+
+impl SharedSet {
+    fn none(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn insert(&mut self, oid: u32) -> bool {
+        !self.0.contains(&oid) && Arc::make_mut(&mut self.0).insert(oid)
+    }
+
+    pub fn remove(&mut self, oid: &u32) -> bool {
+        self.0.contains(oid) && Arc::make_mut(&mut self.0).remove(oid)
+    }
+
+    pub fn extend(&mut self, oids: impl IntoIterator<Item = u32>) {
+        oids.into_iter().for_each(|oid| {
+            self.insert(oid);
+        });
+    }
+
+    pub fn clear(&mut self) {
+        *self = SharedSet::default();
+    }
+}
+
+impl Catalog {
+    /// Name the partitioned tables whose rows go where a build before doesn't look (`partition_new_places`).
+    pub fn look_at_places(&mut self) {
+        let places: Vec<u32> = self.tables.values().filter(|t| partition::new_places(self, t)).map(|t| t.oid).collect();
+        self.partition_new_places.extend(places);
+        self.places_checked = true;
+    }
+}
+
+impl std::ops::Deref for SharedSet {
+    type Target = std::collections::BTreeSet<u32>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 /// (The maps with an entry per relation or function are shared by a catalog's copies until
 /// one changes them, `Arc::make_mut`: a DDL statement copies the catalog a few times, which
 /// grew with the catalog.)
@@ -2144,6 +2189,15 @@ pub struct Catalog {
     /// (`partition::key_collations`), which finds every row; making the table again ends that.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub partition_old_order: std::collections::BTreeSet<u32>,
+    /// Partitioned tables whose rows builds before looked for in other partitions than this one puts
+    /// them in (`partition::new_places`): the catalog is stored in a format those refuse
+    /// (`persist::PLACES_FORMAT`).
+    #[serde(default, skip_serializing_if = "SharedSet::none")]
+    pub partition_new_places: SharedSet,
+    /// Whether every table was looked at for that (`Engine::mark_new_places`). (A build that doesn't know
+    /// the field leaves it out as it stores the catalog.)
+    #[serde(default)]
+    pub places_checked: bool,
     /// The table storage format the database's rows are in (`storage::keys::
     /// STORAGE_FORMAT`; 0: before it was recorded, primary-keyed tables keyed by the key's
     /// values). Opening a database of an older one re-keys those tables' rows.
@@ -2552,6 +2606,7 @@ impl Catalog {
             index_key_format: crate::storage::keys::INDEX_KEY_FORMAT,
             storage_format: crate::storage::keys::STORAGE_FORMAT,
             catalog_format: persist::CATALOG_FORMAT,
+            places_checked: true,
             ..Default::default()
         };
         for (oid, name) in [
@@ -4039,6 +4094,9 @@ impl Catalog {
         if t.rowtype == 0 {
             (t.rowtype, t.rowarray) = self.alloc_rowtype();
         }
+        if t.partkey.is_some() && partition::new_places(self, &t) {
+            self.partition_new_places.insert(t.oid);
+        }
         match self.tables.get(&t.oid) {
             None => self.class_moved(t.oid),
             Some(old) if class_row_changes(old, &t) => self.class_moved(t.oid),
@@ -4801,6 +4859,7 @@ impl Catalog {
         self.class_order.remove(&oid);
         self.class_has_triggers.remove(&oid);
         self.partition_old_order.remove(&oid);
+        self.partition_new_places.remove(&oid);
         self.remove_name(t.schema, &t.name);
         self.relstats.remove(&oid);
         self.colstats.remove(&oid);

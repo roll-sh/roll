@@ -8842,7 +8842,8 @@ impl Binder<'_, '_> {
             DataType::Int8 if void => Some(Value::Int8(0)),
             _ => None,
         };
-        let call = Expr::Call(Arc::new(d), coerced.clone(), fdef.ret.clone());
+        let d = self.input_collation_def(Arc::new(d), &coerced);
+        let call = Expr::Call(d, coerced.clone(), fdef.ret.clone());
         Ok(match zero {
             Some(z) => {
                 let value = Expr::Coalesce(vec![call, Expr::Const(z, fdef.ret.clone())], fdef.ret.clone());
@@ -10303,10 +10304,10 @@ fn needs_collation(def: &func::FuncDef, args: &[Expr]) -> Option<func::FnImpl> {
     if def.srf.is_some() || !args.iter().any(|a| stringy(&a.ty())) {
         return None;
     }
-    Some(match def.name {
+    Some(match func::opfuncs::operator(def.name) {
         "=" | "<>" | "<" | "<=" | ">" | ">=" | "^@" | "strpos" | "position" | "replace"
-        | "split_part" | "starts_with" | "text_larger" | "text_smaller" | "bttextcmp"
-        | "btnamecmp" | "btnametextcmp" | "bttextnamecmp" | "bpcharcmp" => indeterminate::<0>,
+        | "split_part" | "starts_with" | "text_larger" | "text_smaller" | "bpchar_larger" | "bpchar_smaller"
+        | "bttextcmp" | "btnamecmp" | "btnametextcmp" | "bttextnamecmp" | "bpcharcmp" => indeterminate::<0>,
         "upper" => indeterminate::<1>,
         "lower" | "casefold" => indeterminate::<2>,
         "initcap" => indeterminate::<3>,
