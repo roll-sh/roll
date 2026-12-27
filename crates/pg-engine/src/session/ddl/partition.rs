@@ -160,7 +160,7 @@ impl Ddl<'_, '_> {
             self.search_path().may_name(&self.cat, &collation)?;
             let collation = collation.last().cloned();
             let opclass = names(&pe.opclass).last().cloned();
-            let key = if !pe.name.is_empty() {
+            let mut key = if !pe.name.is_empty() {
                 let Some(i) = t.column_index(&pe.name) else {
                     if crate::exec::scan::SYS_COLS
                         .iter()
@@ -194,6 +194,7 @@ impl Ddl<'_, '_> {
                     ty: t.columns[i].ty.clone(),
                     collation,
                     opclass,
+                    class: 0,
                 }
             } else {
                 // (A COLLATE on top is the key's collation, and what is under it the key.)
@@ -236,6 +237,7 @@ impl Ddl<'_, '_> {
                         ty,
                         collation,
                         opclass,
+                        class: 0,
                     },
                     e => {
                         // Generated columns are computed after rows are routed.
@@ -282,6 +284,7 @@ impl Ddl<'_, '_> {
                             ty: e.ty(),
                             collation,
                             opclass,
+                            class: 0,
                         }
                     }
                 }
@@ -309,8 +312,7 @@ impl Ddl<'_, '_> {
             // ResolveOpClass.
             let opc_parts = names(&pe.opclass);
             if !opc_parts.is_empty() {
-                let am = if strategy == PartStrategy::Hash { 405 } else { 403 };
-                let Some(c) = self.cat.find_opclass(am, &opc_parts, self.search_path())? else {
+                let Some(c) = self.cat.find_opclass(strategy.class_method(), &opc_parts, self.search_path())? else {
                     return Err(Error::new(
                         code::UNDEFINED_OBJECT,
                         format!(
@@ -333,6 +335,12 @@ impl Ddl<'_, '_> {
                         ),
                     ));
                 }
+                key.class = c.oid;
+            } else if let Some(c) = self.cat.opclasses.get(&self.cat.default_opclass(strategy.class_method(), &key.ty))
+                && self.cat.class_in_user_code(c)
+            {
+                // (A made default class, named here too: the type's may be another one later.)
+                (key.class, key.opclass) = (c.oid, Some(c.name.clone()));
             }
             // (Every btree class there is has been seen to; money, bit and tsvector have no hash one.)
             if (strategy == PartStrategy::Hash || !key_type_ok(&key.ty))
@@ -2129,16 +2137,11 @@ impl Ddl<'_, '_> {
     /// operator class and collation) compared as the partition key compares it: else equal keys lie in two partitions.
     pub(super) fn check_unique_partkey(&self, t: &Table, cols: &[(usize, u32, Option<String>)], what: &str) -> Result<()> {
         let Some(key) = &t.partkey else { return Ok(()) };
-        let am = if key.strategy == PartStrategy::Hash { 405 } else { 403 };
+        let am = key.strategy.class_method();
         let coll = |given: &Option<String>, i: usize| given.clone().or_else(|| t.columns[i].collation.clone()).unwrap_or_else(|| "default".into());
         let covers = |k: &crate::catalog::partition::PartKeyCol, i: usize, (c, class, given): &(usize, u32, Option<String>)| {
             let ty = &t.columns[i].ty;
-            // (By its name alone the oldest made class is meant: `btree_support_function`.)
-            let by = k.opclass.as_ref().map_or(0, |n| {
-                let made = self.cat.opclasses.values().find(|c| c.method == am && &c.name == n).map(|c| c.oid);
-                made.or_else(|| crate::catalog::system::OPCLASSES.iter().find(|c| c.1 == am && c.2 == n).map(|c| c.0)).unwrap_or(0)
-            });
-            let eq = self.class_equality(am, by, ty);
+            let eq = self.class_equality(am, k.class_in(&self.cat, key.strategy), ty);
             *c == i && (eq == 0 || eq == self.class_equality(403, *class, ty)) && (!ty.collatable() || coll(&k.collation, i) == coll(given, i))
         };
         for k in &key.cols {
