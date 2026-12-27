@@ -220,6 +220,12 @@ pub fn varstr_cmp(a: &[u8], b: &[u8]) -> i32 {
     {
         return c.cmp(x, y) as i32;
     }
+    memcmp(a, b)
+}
+
+/// memcmp and then the lengths, whatever any collation says: the first differing bytes'
+/// difference, else the shorter string first.
+pub fn memcmp(a: &[u8], b: &[u8]) -> i32 {
     match a.iter().zip(b).find(|(x, y)| x != y) {
         Some((x, y)) => *x as i32 - *y as i32,
         None => match a.len().cmp(&b.len()) {
