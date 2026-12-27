@@ -5788,6 +5788,8 @@ impl Builder<'_, '_> {
     }
 
     fn subquery(&mut self, s: &Subquery, cols: &[Name]) {
+        // (In the filter of a Merge Append's member: its Sort isn't the member's.)
+        let _g = crate::scoped::set(&MERGE_MEMBERS, false, "explain::MERGE_MEMBERS.subquery");
         let block_start = self.events.len();
         let params: Vec<String> = s
             .params
@@ -23352,6 +23354,8 @@ pub fn estimate_serial(plan: &Arc<Plan>, ctx: &ExecCtx) -> PlanEstimate {
 }
 
 fn estimate_in(plan: &Arc<Plan>, ctx: &ExecCtx, sublevel: bool, parallel: bool) -> PlanEstimate {
+    // (Asked for while another plan is built: this one is no Merge Append's member there.)
+    let _g = crate::scoped::set(&MERGE_MEMBERS, false, "explain::MERGE_MEMBERS.estimate");
     let o = estimate_options();
     let mut b = estimate_builder(plan, ctx, &o);
     if !parallel {

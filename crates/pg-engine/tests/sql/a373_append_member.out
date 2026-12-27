@@ -83,3 +83,72 @@ id:int4
 4
 -- SELECT 6
 
+> CREATE TABLE c (id int, y int, z int)
+-- CREATE TABLE
+
+> INSERT INTO c SELECT g % 60, g % 13, g FROM generate_series(1, 2000) g
+-- INSERT 0 2000
+
+> CREATE INDEX ON c (id)
+-- CREATE INDEX
+
+> CREATE TABLE p (id int, y int) PARTITION BY RANGE (id)
+-- CREATE TABLE
+
+> CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (50)
+-- CREATE TABLE
+
+> CREATE TABLE p2 PARTITION OF p DEFAULT
+-- CREATE TABLE
+
+> INSERT INTO p SELECT g, g % 9 FROM generate_series(1, 200) g
+-- INSERT 0 200
+
+> CREATE INDEX ON p (y)
+-- CREATE INDEX
+
+> ANALYZE c, p
+-- ANALYZE
+
+> EXPLAIN SELECT id, y FROM p WHERE y < (SELECT c.z FROM c WHERE c.y > p.y ORDER BY c.id, c.y LIMIT 1) ORDER BY y LIMIT 3
+QUERY PLAN:text
+Limit  (cost=0.30..20.44 rows=3 width=8)
+  ->  Merge Append  (cost=0.30..443.53 rows=66 width=8)
+        Sort Key: p.y
+        ->  Index Scan using p1_y_idx on p1 p_1  (cost=0.14..114.69 rows=16 width=8)
+              Filter: (y < (SubPlan 1))
+              SubPlan 1
+                ->  Limit  (cost=1.92..2.08 rows=1 width=12)
+                      ->  Incremental Sort  (cost=1.92..108.13 rows=667 width=12)
+                            Sort Key: c.id, c.y
+                            Presorted Key: c.id
+                            ->  Index Scan using c_id_idx on c  (cost=0.28..95.26 rows=667 width=12)
+                                  Filter: (y > p_1.y)
+        ->  Index Scan using p2_y_idx on p2 p_2  (cost=0.14..328.17 rows=50 width=8)
+              Filter: (y < (SubPlan 1))
+-- EXPLAIN
+
+> SELECT id, y FROM p WHERE y < (SELECT c.z FROM c WHERE c.y > p.y ORDER BY c.id, c.y LIMIT 1) ORDER BY y, id LIMIT 3
+id:int4 | y:int4
+9 | 0
+18 | 0
+27 | 0
+-- SELECT 3
+
+> EXPLAIN SELECT id, y FROM p WHERE y < (SELECT c.z FROM c ORDER BY c.id, c.y LIMIT 1) ORDER BY y LIMIT 3
+QUERY PLAN:text
+Limit  (cost=2.30..3.11 rows=3 width=8)
+  InitPlan 1
+    ->  Limit  (cost=1.94..2.01 rows=1 width=12)
+          ->  Incremental Sort  (cost=1.94..126.46 rows=2000 width=12)
+                Sort Key: c.id, c.y
+                Presorted Key: c.id
+                ->  Index Scan using c_id_idx on c  (cost=0.28..90.26 rows=2000 width=12)
+  ->  Merge Append  (cost=0.30..18.11 rows=66 width=8)
+        Sort Key: p.y
+        ->  Index Scan using p1_y_idx on p1 p_1  (cost=0.14..8.42 rows=16 width=8)
+              Index Cond: (y < (InitPlan 1).col1)
+        ->  Index Scan using p2_y_idx on p2 p_2  (cost=0.14..9.02 rows=50 width=8)
+              Index Cond: (y < (InitPlan 1).col1)
+-- EXPLAIN
+
