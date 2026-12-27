@@ -193,7 +193,8 @@ fn the_parser_reads_what_the_server_reads() {
             let mode = modes.entry(s.session.clone()).or_default();
             let refused = was.text.strip_prefix("  error 1064 42000 ").map(str::trim_end);
             // (FULLTEXT's own language has syntax errors of its own, when it runs.)
-            let refused = refused.filter(|e| !e.starts_with("syntax error, unexpected"));
+            // (And what a table may not be partitioned by is the engine's to say.)
+            let refused = refused.filter(|e| !["syntax error, unexpected", "Constant, random or timezone-dependent"].iter().any(|s| e.starts_with(s)));
             let ours = mysql_parser::parse(s.sql.as_bytes(), mode).err();
             let said = ours.map(|e| target::escape(e.message.as_bytes()));
             read += 1;

@@ -1,17 +1,15 @@
-2026-12-27, engine of c3e52b5f0a: 5,642 statements over random schemas (seeds from 81000 and 82000 as customers write them, 83000 anything
-the grammar allows), 766 of them writes. 2,154 queries answered rows, 146,248 in all. MySQL has its binary log on, as by default.
-21 differ (0.4%); 6 more aren't counted, as MySQL answers them differently itself (optimizer off, no secondary indexes).
+2026-12-27, engine of 4fc45df5c1: 6,103 statements over random schemas (seeds from 91000 and 92000 as customers write them, 93000 and five
+older ones anything the grammar allows), 822 of them writes. 2,044 queries answered rows, 84,250 in all. MySQL has its binary log on.
+8 differ (0.1%); 5 more aren't counted, as MySQL answers them differently itself (optimizer off, no secondary indexes).
 After every write all tables are compared, and each index of ours with its table: no index disagreed. Ours without its secondary indexes never
 answered differently.
 
-  4  WRONG ROWS: a date beside a number that is no date (20240230: 3), IN with constants of several types (1)
-  2  a row that refers to itself is deleted where its foreign key says RESTRICT
-  4  1412 after another connection's ALTER: ours goes on where the rows stayed as they were (docs/mysql, "What a transaction sees")
-  5  1525, 1292: a malformed constant in IN or BETWEEN, and which error comes first
-  4  collations: 1267 or 1271 is missing
+  0  wrong rows, but for the one with a BIT inside CONCAT_WS, which UNION takes for another text
   2  how many decimals IF and CASE show
-
-Two connections change the same rows in a fifth of the writes, since a row disappeared that way. Not to be compared with earlier runs.
+  1  DELETE IGNORE stops at 1292, which IGNORE makes a warning
+  1  1267 is missing
+  1  1412 after another connection's ALTER: ours goes on where the rows stayed as they were (docs/mysql, "What a transaction sees")
+  2  known or not determined: a BIT in CASE, which of 'e' and 'é' stands for their group
 
 Known, and left as they are (whoever finds them again needn't report them):
   - IF or CASE between a BIT and a number: MySQL sends the raw bytes and calls them DECIMAL, ours sends the number, which a client can read.
