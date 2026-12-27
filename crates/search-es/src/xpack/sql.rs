@@ -7,7 +7,7 @@
 //! in memory. `SHOW TABLES`, `SHOW COLUMNS`/`DESCRIBE` and `SHOW FUNCTIONS` are supported.
 
 use super::esql::exec::{self, Table};
-use super::esql::parser::{BinOp, Cmd, Expr, ExprKind, Named, Query, SortKey};
+use super::esql::parser::{BinOp, Cmd, Copied, Expr, ExprKind, Named, Query, SortKey};
 use super::esql::value::{DataType, V, Warnings};
 use crate::error::{EsError, EsResult};
 use crate::json::{Map, Value};
@@ -129,6 +129,7 @@ struct P<'a> {
     next_param: usize,
     /// Nesting of the expression being parsed ([`P::nest`]).
     depth: usize,
+    copied: Copied,
 }
 
 /// `SqlParser.MAX_EXPRESSION_DEPTH`, as its pre-scan counts it ([`prescan`]), and whatever else
@@ -170,6 +171,13 @@ const SELECT_ITEM_START: &str = "'ALL', 'ANALYZE', 'ANALYZED', 'CASE', 'CAST', '
 const RESERVED: &[&str] = &["FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "AS", "AND", "OR", "NOT", "BY", "ASC", "DESC", "IS", "NULL", "LIKE", "RLIKE", "IN", "BETWEEN", "WHEN", "THEN", "ELSE", "END", "NULLS", "FETCH", "OFFSET"];
 
 impl P<'_> {
+    /// Counts a copy of `bytes` for what stands at `at`.
+    fn copy(&mut self, bytes: usize, at: usize) -> EsResult<()> {
+        if !self.copied.take(bytes) {
+            return Err(parsing(self.src, at, &format!("SQL statement repeats more than [{}] bytes of its expressions and names", Copied::MAX)));
+        }
+        Ok(())
+    }
     fn peek(&self) -> &T {
         &self.t[self.i].0
     }
@@ -361,6 +369,7 @@ impl P<'_> {
             let lo = self.add()?;
             self.expect_kw("AND")?;
             let hi = self.add()?;
+            self.copy(l.bytes, start)?;
             let e = bin(BinOp::And, bin(BinOp::Gte, l.clone(), lo), bin(BinOp::Lte, l, hi));
             return Ok(if neg { let (start, end) = (e.start, e.end); Expr::new(ExprKind::Not(Box::new(e)), start, end) } else { e });
         }
@@ -694,7 +703,7 @@ fn sql_like(pattern: &str, text: &str) -> bool {
 fn parse_with(src: &str, params: &[V]) -> EsResult<Stmt> {
     let t = lex(src)?;
     prescan(src, &t)?;
-    let mut p = P { src, t, i: 0, params, next_param: 0, depth: 0 };
+    let mut p = P { src, t, i: 0, params, next_param: 0, depth: 0, copied: Copied::default() };
     if p.eat_kw("SHOW") {
         if p.eat_kw("TABLES") {
             let like = if p.eat_kw("LIKE") {
@@ -828,12 +837,14 @@ fn parse_with(src: &str, params: &[V]) -> EsResult<Stmt> {
             if let ExprKind::Col(c) = &g.kind
                 && let Some((a, e)) = items.iter().find(|(a, _)| a.as_deref() == Some(c.as_str()))
             {
+                p.copy(e.bytes, g.start)?;
                 by.push(Named { name: a.clone().unwrap_or_default(), expr: e.clone() });
                 continue;
             }
             // A group named by a select alias takes that name.
-            let alias = items.iter().find(|(_, e)| src[e.start..e.end] == src[g.start..g.end]).and_then(|(a, _)| a.clone());
-            by.push(Named { name: alias.unwrap_or_else(|| name_of(&None, g)), expr: g.clone() });
+            let alias = items.iter().find(|(_, e)| src[e.start..e.end] == src[g.start..g.end]).and_then(|(a, _)| a.as_ref());
+            p.copy(alias.map_or(0, String::len), g.start)?;
+            by.push(Named { name: alias.cloned().unwrap_or_else(|| name_of(&None, g)), expr: g.clone() });
         }
         for (a, e) in &items {
             let n = name_of(a, e);

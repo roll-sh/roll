@@ -3553,11 +3553,14 @@ the rest are skipped by the tests' own prerequisites.
     parsing, parentheses (every `(`, `FORK`'s included) plus each run of `NOT`s and signs may
     nest 300 levels in ES|QL (Elasticsearch's own limit), 150 in SQL and 50 in EQL
     (Elasticsearch allows 250 in both). Whatever else nests in an expression is held to the
-    same number as it parses. ES|QL also bounds the expression tree's height at 300 (an
-    operator chain is as tall as it is long).
+    same number as it parses; there `NOT (` is two levels. ES|QL also bounds the expression
+    tree's height at 300 (an operator chain is as tall as it is long).
   - **SQL and EQL operator chains:** Elasticsearch doesn't bound these. roll allows trees up to
     1,000 levels (SQL) and 1,000 chained operators in one expression (EQL), because the trees
     are walked and dropped recursively.
+  - **SQL and ES|QL copies:** what a statement repeats as it's parsed may take 16 MiB together
+    (roll's own): the left side of `BETWEEN` and of a list of `LIKE` or `RLIKE` patterns, a
+    `SELECT` alias that's grouped by (its name too), a parameter used again.
   - **ES|QL subqueries and views:** these nest at most 16 levels, and one query splices at
     most 1,000 views (roll's own).
   - **PPL:** the same count with 50 levels, 1,000 chained operators per expression, 1,000 terms

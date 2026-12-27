@@ -333,7 +333,9 @@ impl Verifier<'_> {
     /// Resolves fields (unknown optional fields become `null`), checks types, and returns the
     /// rewritten expression with its type.
     fn resolve(&mut self, e: &Expr) -> EsResult<(Expr, Option<SType>)> {
-        let mut out = e.clone();
+        // What holds others gets its resolved ones below; what's a problem refuses the query.
+        let kind = if matches!(e.kind, ExprKind::Lit(_) | ExprKind::Field { .. }) { e.kind.clone() } else { ExprKind::Lit(Lit::Null) };
+        let mut out = Expr { kind, start: e.start, end: e.end };
         let ty = match &e.kind {
             ExprKind::Lit(l) => Some(match l {
                 Lit::Null => SType::Null,

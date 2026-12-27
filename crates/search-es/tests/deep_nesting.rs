@@ -341,6 +341,41 @@ fn long_flat_conditions_run() {
     }
 }
 
+/// An operand that stands in several conditions (`BETWEEN`'s, a list of patterns') means the same
+/// in each.
+#[test]
+fn between_and_pattern_lists_choose_their_rows() {
+    let mut reqs = vec![("PUT", "/lists".to_string(), r#"{"mappings":{"properties":{"k":{"type":"keyword"},"n":{"type":"long"}}}}"#.to_string())];
+    for (n, k) in ["a1", "b2", "ab3", "c4", "d5"].iter().enumerate() {
+        reqs.push(("PUT", format!("/lists/_doc/{n}?refresh=true"), format!(r#"{{"k":"{k}","n":{}}}"#, n + 1)));
+    }
+    let made = reqs.len();
+    let sql = [
+        ("n BETWEEN 2 AND 4", "[]", "[[2],[3],[4]]"),
+        ("n NOT BETWEEN 2 AND 4", "[]", "[[1],[5]]"),
+        ("n * 2 BETWEEN 3 AND 6", "[]", "[[2],[3]]"),
+        ("n BETWEEN ? AND ?", "[2,3]", "[[2],[3]]"),
+        ("(n BETWEEN 1 AND 3) = (n BETWEEN 2 AND 5)", "[]", "[[2],[3]]"),
+    ];
+    let esql = [
+        (r#"k LIKE ("a*", "?2")"#, "[]", "[[1],[2],[3]]"),
+        (r#"k NOT LIKE ("a*", "?2")"#, "[]", "[[4],[5]]"),
+        (r#"k RLIKE ("a.*", "c[0-9]")"#, "[]", "[[1],[3],[4]]"),
+        (r#"TO_UPPER(k) LIKE ("A*", "C4")"#, "[]", "[[1],[3],[4]]"),
+        (r#"(k LIKE ("a*", "b*")) == (n < 3)"#, "[]", "[[1],[2],[4],[5]]"),
+        ("k LIKE (?a, ?b) AND n != ?n AND n < ?n + 10", r#"[{"a":"a*"},{"b":"?2"},{"n":1}]"#, "[[2],[3]]"),
+    ];
+    let request = |path: &str, q: String, params: &str| ("POST", path.to_string(), format!("{{\"query\":{},\"params\":{params}}}", Value::Str(q).to_json()));
+    reqs.extend(sql.iter().map(|(c, params, _)| request("/_sql", format!("SELECT n FROM lists WHERE {c} ORDER BY n"), params)));
+    reqs.push(request("/_sql", "SELECT n % 2 AS m, COUNT(*) AS c FROM lists GROUP BY m ORDER BY m".to_string(), "[]"));
+    reqs.extend(esql.iter().map(|(c, params, _)| request("/_query", format!("FROM lists | WHERE {c} | SORT n | KEEP n"), params)));
+    let r = run_in(search_es::Dialect::Elasticsearch, reqs);
+    let want = sql.iter().map(|x| ("rows", x.2)).chain([("rows", "[[0,2],[1,3]]")]).chain(esql.iter().map(|x| ("values", x.2)));
+    for (i, ((s, v), (rows, want))) in r[made..].iter().zip(want).enumerate() {
+        assert_eq!((*s, v.get(rows).map(Value::to_json)), (200, Some(want.to_string())), "#{i}: {}", v.to_json());
+    }
+}
+
 /// A query at the limit runs, highlighted and explained; one level more is a 400 that names the
 /// limit.
 #[test]
