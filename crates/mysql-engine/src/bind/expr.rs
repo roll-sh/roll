@@ -4,6 +4,7 @@ use super::*;
 use crate::catalog::{DefaultValue, ProgramKind};
 use crate::plan::{self, Compare, Order, StoredCall};
 use crate::userlocks::LockCall;
+use crate::typing::Beside;
 use crate::{typing, walk};
 use bytes::Bytes;
 use mysql_parser::ast::{AggregateFunc, BinaryOp, Literal, UnaryOp};
@@ -30,14 +31,9 @@ impl Binder<'_> {
     /// A value: one column. A row is only good for comparisons.
     pub(super) fn expr(&mut self, e: &ast::Expr) -> Bound<Expr> {
         if let Some(d) = &self.definition {
-            d.takes(&e.kind)?;
+            d.takes(e)?;
         }
-        let made = walk::deeper(|| self.expr_here(e))?;
-        // (What is in a subquery says so before it does.)
-        if let (Some(d), true) = (&self.definition, rules::is_query(&e.kind)) {
-            return Err(d.nothing_else().into());
-        }
-        Ok(made)
+        walk::deeper(|| self.expr_here(e))
     }
 
     fn expr_here(&mut self, e: &ast::Expr) -> Bound<Expr> {
@@ -126,7 +122,9 @@ impl Binder<'_> {
                 }), *not)
             }
             A::Between { expr, low, high, not } => {
-                let (a, l, h) = (self.expr(expr)?, self.expr(low)?, self.expr(high)?);
+                let (mut a, mut l, mut h) = (self.expr(expr)?, self.expr(low)?, self.expr(high)?);
+                self.literals((expr, &mut a), (low, &mut l), Beside::Between)?;
+                self.literals((expr, &mut a), (high, &mut h), Beside::Between)?;
                 negate(self.types.between(a, l, h)?, *not)
             }
             A::InList { expr, list, not } => {
@@ -134,8 +132,12 @@ impl Binder<'_> {
                     let pairs = list.iter().map(|r| self.compare_in(Compare::Eq, expr, r, true)).collect::<Bound<Vec<_>>>()?;
                     if pairs.len() == 1 { pairs.into_iter().next().unwrap() } else { logic(ExprKind::Or, pairs) }
                 } else {
-                    let (a, list) = (self.expr(expr)?, self.exprs(list)?);
-                    self.types.in_list(a, list)?
+                    let (mut a, mut bound) = (self.expr(expr)?, self.exprs(list)?);
+                    let at = if list.len() == 1 { Beside::One } else { Beside::Several };
+                    for (e, written) in bound.iter_mut().zip(list) {
+                        self.literals((expr, &mut a), (written, e), at)?;
+                    }
+                    self.types.in_list(a, bound)?
                 };
                 negate(found, *not)
             }
@@ -165,10 +167,15 @@ impl Binder<'_> {
                 sure(ExprKind::Exists(n))
             }
             A::Case { operand, whens, otherwise } => {
-                let operand = operand.as_ref().map(|o| self.expr(o)).transpose()?;
-                let whens = whens.iter().map(|(a, b)| Ok((self.expr(a)?, self.expr(b)?))).collect::<Bound<Vec<_>>>()?;
+                let mut of = operand.as_ref().map(|o| self.expr(o)).transpose()?;
+                let mut made = whens.iter().map(|(a, b)| Ok((self.expr(a)?, self.expr(b)?))).collect::<Bound<Vec<_>>>()?;
+                if let (Some(written), Some(o)) = (operand, &mut of) {
+                    for ((e, _), (when, _)) in made.iter_mut().zip(whens) {
+                        self.literals((written, o), (when, e), Beside::Between)?;
+                    }
+                }
                 let otherwise = otherwise.as_ref().map(|o| self.expr(o)).transpose()?;
-                self.types.case(operand, whens, otherwise)?
+                self.types.case(of, made, otherwise)?
             }
 
             A::Cast { array: true, .. } => return Err(Error::unsupported("CAST-ing data to array of values").into()),
@@ -251,7 +258,17 @@ impl Binder<'_> {
                 if name.schema.is_none() && name.name.name.eq_ignore_ascii_case("grouping") {
                     return self.grouping(args);
                 }
-                self.function(name, args)?
+                // `a || b` begins where `a` does. It can only be NULL when they can, which CONCAT() doesn't say.
+                let bars = name.name.name == "concat" && args.len() == 2 && e.span.end > 0 && args[0].span.start == e.span.start;
+                let mut e = self.function(name, args)?;
+                if bars {
+                    match &e.kind {
+                        ExprKind::Const(v) => e.nullable = v.is_null(),
+                        ExprKind::Call { args, .. } => e.nullable = args.iter().any(|a| a.nullable),
+                        _ => {}
+                    }
+                }
+                e
             }
             A::Aggregate(a) => self.aggregate(a)?,
             A::Window(w) => self.window_call(w)?,
@@ -446,7 +463,11 @@ impl Binder<'_> {
                 if l.len() != r.len() {
                     return Err(Error::new(1241, format!("Operand should contain {} column(s)", l.len())).into());
                 }
-                let pairs = l.iter().zip(r).map(|(x, y)| Ok((self.expr(x)?, self.expr(y)?))).collect::<Bound<Vec<_>>>()?;
+                let mut pairs = l.iter().zip(r).map(|(x, y)| Ok((self.expr(x)?, self.expr(y)?))).collect::<Bound<Vec<_>>>()?;
+                let at = if listed { Beside::Several } else { Beside::One };
+                for ((x, y), (a, b)) in pairs.iter_mut().zip(l.iter().zip(r)) {
+                    self.literals((a, x), (b, y), at)?;
+                }
                 Ok(self.types.compare_rows(op, pairs, listed)?)
             }
             // A row beside a subquery of one row: `= ANY` says the same but for two rows (1242).
@@ -455,10 +476,29 @@ impl Binder<'_> {
             }
             (A::Row(_), _) | (_, A::Row(_)) => Err(Error::unsupported("a row compared with a subquery").into()),
             _ => {
-                let (a, b) = (self.expr(a)?, self.expr(b)?);
-                Ok(self.types.compare(op, a, b)?)
+                let (mut x, mut y) = (self.expr(a)?, self.expr(b)?);
+                self.literals((a, &mut x), (b, &mut y), Beside::One)?;
+                Ok(self.types.compare(op, x, y)?)
             }
         }
+    }
+
+    /// What is said of a constant beside another expression, of either of two. The values of parameters and of a
+    /// program's variables are constants here too, and none that the statement says.
+    fn literals(&self, a: (&ast::Expr, &mut Expr), b: (&ast::Expr, &mut Expr), at: Beside) -> Bound<()> {
+        let local = |e: &ast::Expr| matches!(&e.kind, ast::ExprKind::Column(c) if self.is_local(c));
+        let said = |e: &ast::Expr| !matches!(e.kind, ast::ExprKind::Param(_)) && !local(e);
+        let column = |e: &ast::Expr| match &e.kind {
+            ast::ExprKind::Column(c) if !local(e) => Some(c.name.name.clone()),
+            _ => None,
+        };
+        if said(a.0) {
+            self.types.literal(a.1, b.1, column(b.0).as_deref(), at)?;
+        }
+        if said(b.0) {
+            self.types.literal(b.1, a.1, column(a.0).as_deref(), at)?;
+        }
+        Ok(())
     }
 
     fn quantified(&mut self, op: Compare, all: bool, left: &ast::Expr, query: &ast::Query) -> Bound<Expr> {
@@ -606,14 +646,14 @@ impl Binder<'_> {
         self.block().collecting = false;
         let (args, order) = bound?;
         let func = self.types.collect(a.func, &args, a.separator.as_deref())?;
-        let (ty, nullable) = (func.ty.clone(), func.nullable);
+        let (ty, nullable, weight) = (func.ty.clone(), func.nullable, func.coercibility);
         let separator = a.separator.clone().unwrap_or_else(|| b",".to_vec());
         // Twice the same value changes nothing in these.
         let distinct = a.distinct && !matches!(a.func, AggregateFunc::Min | AggregateFunc::Max);
         let made = plan::Aggregate { func: Some(plan::Collect(std::sync::Arc::new(func))), grouping: vec![], distinct, args, order, separator, ty: ty.clone() };
         let b = self.block();
         let n = b.keys.len() + b.aggregate(made);
-        Ok(typing::column(n, ty, nullable))
+        Ok(typing::weighing(typing::column(n, ty, nullable), weight))
     }
 }
 

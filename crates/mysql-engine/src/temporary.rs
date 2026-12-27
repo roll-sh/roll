@@ -2,8 +2,8 @@
 //! their name. Their definitions are the session's; their rows are in the store, in the session's
 //! transactions, and go when it ends.
 //!
-//! The catalog knows their ids alone, so that what a crash leaves is dropped: when somebody next
-//! makes one, for then the store is written to anyway.
+//! The catalog knows their ids alone, so that what a crash leaves is dropped when the database is loaded
+//! next (`Catalog::sweep`).
 
 use crate::catalog::store::Change;
 use crate::catalog::{Relation, Table};
@@ -57,7 +57,7 @@ impl Session {
     pub(crate) async fn add_temporary(&mut self, name: Name, mut t: Table) -> Result<Arc<Table>> {
         self.rest.set(self.rest.bytes() + size(&t))?;
         let engine = self.engine.clone();
-        engine.catalog.sweep_temporary().await?;
+        engine.catalog.sweep().await?;
         let change = engine.catalog.change()?;
         t.id = change.new_table_id().await?;
         change.mark_temporary(t.id, true).await?;
@@ -131,8 +131,8 @@ impl Session {
             let (mut change, copied) = made?;
             change.mark_temporary(x.table.id, true).await?;
             forget(&mut change, &old).await?;
-            change.commit().await?;
             self.go_on_counting(&old, &x).await?;
+            change.commit().await?;
             copied
         };
         self.temporary.0.remove(&name);
@@ -158,17 +158,19 @@ fn size(t: &Table) -> usize {
 }
 
 async fn forget(change: &mut Change<'_>, t: &Table) -> Result<()> {
-    change.drop_rows(t)?;
+    change.drop_rows(t).await?;
     change.mark_temporary(t.id, false).await
 }
 
 impl crate::catalog::store::Catalog {
     /// Drop what sessions of an earlier life of the engine left: temporary tables, and what an ALTER TABLE
-    /// had made when it ended. Once in this one, before the first of either.
-    pub(crate) async fn sweep_temporary(&self) -> Result<()> {
-        if self.swept.swap(true, std::sync::atomic::Ordering::AcqRel) {
-            return Ok(());
-        }
+    /// had made when it ended. Once in this one, when the first session comes, and before anybody makes
+    /// either: those wait for it, or it would take theirs for leftovers. One that fails is tried again.
+    pub(crate) async fn sweep(&self) -> Result<()> {
+        self.swept.get_or_try_init(|| self.sweep_now()).await.map(|_| ())
+    }
+
+    async fn sweep_now(&self) -> Result<()> {
         let left: Vec<u32> = self.list(crate::catalog::keys::temporaries()).await?;
         let indexes: Vec<(u32, u32)> = self.list(crate::catalog::keys::all_unfinished()).await?;
         if left.is_empty() && indexes.is_empty() {
@@ -177,6 +179,7 @@ impl crate::catalog::store::Catalog {
         let change = self.change()?;
         for id in left {
             change.tx.drop_range(&kv_store::Span::prefix(crate::catalog::keys::table(id))).map_err(from_store)?;
+            change.tx.load(crate::catalog::keys::stats(id).into(), None).await.map_err(from_store)?;
             change.mark_temporary(id, false).await?;
         }
         for (table, index) in indexes {

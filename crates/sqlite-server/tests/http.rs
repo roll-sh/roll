@@ -147,7 +147,6 @@ async fn a_client_that_pauses_goes_on() {
     };
     let left = async |sql: &[&str]| pipeline(at, &J::Null, sql.iter().map(|sql| execute(sql)).collect()).await["baton"].clone();
     let long = "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 200) SELECT printf('%01000d', i) FROM s";
-    let long = format!("SELECT * FROM ({long})");
     let two = ["INSERT INTO t VALUES (1), (2)", "INSERT INTO t VALUES (3)"];
     let goes_on = [
         (left(&["SELECT * FROM t"]).await, [0, 0, 0]),
@@ -155,20 +154,22 @@ async fn a_client_that_pauses_goes_on() {
         (left(&two).await, [3, 1, 3]),
         (cursor(&left(&["BEGIN", two[0]]).await, &["COMMIT", "SELECT 1"]).await, [5, 2, 2]),
         // (Its name was said when it had only begun.)
-        (cursor(&left(&["DELETE FROM t WHERE n = 3"]).await, &[&long, "SELECT 1"]).await, [0, 1, 1]),
+        (cursor(&left(&["DELETE FROM t WHERE n = 3"]).await, &[long, "SELECT 1"]).await, [0, 1, 1]),
     ];
     let is_over = [
         left(&["BEGIN"]).await,
         left(&["SAVEPOINT a"]).await,
         left(&["PRAGMA foreign_keys = OFF"]).await,
         left(&["PRAGMA case_sensitive_like(1)", "SELECT 1"]).await,
+        left(&["PRAGMA auto_vacuum = FULL"]).await,
         left(&["CREATE TEMP TABLE mine(n)"]).await,
         left(&["CREATE TEMP VIEW mine AS SELECT 1"]).await,
         left(&["CREATE TEMP TRIGGER mine AFTER INSERT ON t BEGIN SELECT 1; END"]).await,
         cursor(&J::Null, &["PRAGMA foreign_keys = OFF", "SELECT 1"]).await,
         cursor(&J::Null, &["BEGIN", "SELECT 1"]).await,
         // (Its name was said before its second step ran.)
-        cursor(&J::Null, &[&long, "PRAGMA foreign_keys = OFF"]).await,
+        cursor(&J::Null, &[long, "PRAGMA foreign_keys = OFF"]).await,
+        cursor(&J::Null, &[long, "WITH a AS (SELECT 1) INSERT INTO t SELECT 5 FROM a"]).await,
         pipeline(at, &J::Null, json!([{ "type": "store_sql", "sql_id": 1, "sql": "SELECT 1" }])).await["baton"].clone(),
     ];
     tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -189,7 +190,7 @@ async fn a_client_that_pauses_goes_on() {
 /// The same on a WebSocket, whose streams give their connections back while nobody uses them.
 #[tokio::test]
 async fn a_socket_that_pauses_goes_on() {
-    let (_node, at) = start(|c| c.stream_idle = Duration::from_millis(500)).await;
+    let (node, at) = start(|c| c.stream_idle = Duration::from_millis(500)).await;
     query(at, json!({ "sql": "CREATE TABLE t(n)" })).await;
     let mut ws = socket(at, "full").await;
     hear(&mut ws).await;
@@ -199,6 +200,8 @@ async fn a_socket_that_pauses_goes_on() {
         assert_eq!(ask(&mut ws, 2, on(i, sql)).await["type"], "response_ok", "{sql}");
     }
     tokio::time::sleep(Duration::from_millis(1500)).await;
+    // (Nothing was open here, so the database may have been elsewhere.)
+    node.a.lease.store(2, Relaxed);
     let row = ask(&mut ws, 3, on(0, COUNTS)).await["response"]["result"]["rows"][0].clone();
     assert_eq!([&row[0]["value"], &row[1]["value"], &row[2]["value"]], ["2", "2", "2"]);
     for (i, code) in [(1, "STREAM_EXPIRED"), (2, "STREAM_EXPIRED"), (3, "TRANSACTION_CLOSED")] {
@@ -207,6 +210,34 @@ async fn a_socket_that_pauses_goes_on() {
         }
     }
     assert_eq!(query(at, json!({ "sql": "SELECT count(*) FROM t" })).await[0]["rows"], json!([[2]]));
+}
+
+/// A baton that was used is worth a stream beside the one it was, which keeps its transaction. One from within a transaction, and
+/// what nobody was given, is worth nothing.
+#[tokio::test]
+async fn an_old_or_made_up_baton_reaches_no_stream() {
+    let (node, at) = start(|c| c.writer_idle = Duration::from_secs(60)).await;
+    let first = pipeline(at, &J::Null, json!([execute("CREATE TABLE t(n)")])).await;
+    let second = pipeline(at, &first["baton"], json!([execute("BEGIN"), execute("INSERT INTO t VALUES (1)")])).await;
+    let a = pipeline(at, &first["baton"], json!([execute("SELECT count(*) FROM t"), execute("ROLLBACK")])).await;
+    assert_eq!((&a["results"][0]["response"]["result"]["rows"][0][0]["value"], &a["results"][1]["type"]), (&json!("0"), &json!("error")));
+    let third = pipeline(at, &second["baton"], json!([execute("INSERT INTO t VALUES (2)")])).await;
+    let refused = async |token: &str, baton: &J| {
+        let (status, e) = post(at, "/v3/pipeline", token, json!({ "baton": baton, "requests": [execute("COMMIT")] })).await;
+        assert_eq!((status, &e["code"]), (400, &json!("STREAM_EXPIRED")), "{token} {baton}: {e}");
+    };
+    refused("full", &second["baton"]).await;
+    refused("other", &third["baton"]).await;
+    refused("reader", &third["baton"]).await;
+    for made_up in ["", ".", "x", "x.1.2", "x.1.2.3.4", "x.a.b.c", "x.1.2.99999999999999999999", "x.5.-3.7", "x.0.2.1", "x.0.0.9223372036854775807", "x.0.0.-9223372036854775808"] {
+        refused("full", &json!(made_up)).await;
+    }
+    pipeline(at, &third["baton"], json!([execute("COMMIT")])).await;
+    // (The largest that is one. What is written is counted all the same.)
+    let before = node.a.written.load(Relaxed);
+    pipeline(at, &json!("x.9223372036854775807.1.9007199254740991"), json!([execute("INSERT INTO t VALUES (3), (4)")])).await;
+    assert_eq!(node.a.written.load(Relaxed) - before, 2);
+    assert_eq!(query(at, json!({ "sql": "SELECT group_concat(n) FROM t" })).await[0]["rows"], json!([["1,2,3,4"]]));
 }
 
 #[tokio::test]
@@ -314,6 +345,38 @@ async fn ask(ws: &mut Socket, id: i32, request: J) -> J {
     let a = hear(ws).await;
     assert_eq!(a["request_id"], id, "{a}");
     a
+}
+
+/// What a batch read is told only under the lease it was read under, also if it broke off and its stream has no connection any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_that_breaks_off_is_not_told_after_a_move() {
+    let (node, at) = start(|c| c.answer_bytes = 64 << 10).await;
+    query(at, json!({ "sql": "CREATE TABLE t(n)" })).await;
+    let step = |sql: &str| json!({ "stmt": { "sql": sql } });
+    let slow = "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 8000000) SELECT count(*) FROM s";
+    // It ends as it should, has more to say than there is room for, or loses its connection.
+    for (what, then) in [("whole", vec![]), ("too much", vec![step("SELECT 1"); 1000]), ("lost", vec![step("SELECT roll_probe('')")])] {
+        let steps = [vec![step("SELECT count(*) FROM t"), step(slow)], then].concat();
+        let batch = json!({ "type": "batch", "stream_id": 1, "batch": { "steps": steps } });
+        let mut ws = socket(at, "full").await;
+        hear(&mut ws).await;
+        ask(&mut ws, 1, json!({ "type": "open_stream", "stream_id": 1 })).await;
+        let request = json!({ "baton": null, "requests": [batch.clone(), { "type": "close" }] });
+        let answers = async { tokio::join!(post(at, "/v3/pipeline", "full", request), ask(&mut ws, 2, batch)) };
+        // Meanwhile other nodes have the database in between, and may change it.
+        let moves = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                node.a.lease.fetch_add(1, Relaxed);
+            }
+        };
+        let (http, on_ws) = tokio::select! {
+            answers = answers => answers,
+            () = moves => unreachable!(),
+        };
+        assert_eq!((http.0, &http.1["code"]), (500, &json!("uncertain")), "{what}: {}", http.1);
+        assert_eq!(on_ws["error"]["code"], "uncertain", "{what}, on a WebSocket: {on_ws}");
+    }
 }
 
 #[tokio::test]
