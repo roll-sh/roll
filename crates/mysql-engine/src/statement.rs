@@ -582,7 +582,7 @@ impl Session {
             env = self.env();
             tries += 1;
             self.tally.back_to(counted);
-            if let Err(e) = self.begin_again(&out, wanted, tries).await {
+            if let Err(e) = self.start_over(&out, wanted, tries).await {
                 break Err(e);
             }
         };
@@ -621,7 +621,7 @@ impl Session {
 
     /// Back to where the statement began, holding nothing, until there is a larger place for it: twice what it
     /// wanted, and then the largest there can be beside what sessions and transactions hold.
-    async fn begin_again<T>(&mut self, out: &Result<T>, wanted: usize, tries: u32) -> Result<()> {
+    async fn start_over<T>(&mut self, out: &Result<T>, wanted: usize, tries: u32) -> Result<()> {
         self.statement_ended(out).await?;
         self.warnings = self.fresh_warnings();
         let place = self.killer.place();
@@ -751,7 +751,7 @@ impl Session {
             env.writing = true;
             tries += 1;
             self.tally.back_to(counted);
-            if let Err(e) = self.begin_again(&out, wanted, tries).await {
+            if let Err(e) = self.start_over(&out, wanted, tries).await {
                 break Err(e);
             }
         };

@@ -76,7 +76,7 @@ pub struct Session {
     pub(crate) text: (Bytes, u32),
     /// What the names in it have made of it.
     pub(crate) grown: Grown,
-    tally: Arc<Tally>,
+    pub(crate) tally: Arc<Tally>,
 }
 
 /// The session's transaction: open from its first statement on.
