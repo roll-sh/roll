@@ -6,6 +6,7 @@ use crate::catalog::IndexKind;
 use crate::plan::{Access, Join, Node, Op, Query, Scan};
 use crate::session::Session;
 use crate::statement::{int_column, text_column};
+use crate::walk::deeper;
 use mysql_parser::ast::{self, ExplainFormat, ExplainWhat, StatementKind};
 use mysql_types::{Error, Result, Row, Value};
 use std::collections::HashSet;
@@ -109,7 +110,11 @@ impl Lines {
     }
 
     /// What stands over a table is said beside the first one read.
-    fn node(&mut self, n: &Node, id: u64, kind: &str, mut notes: Vec<&'static str>) {
+    fn node(&mut self, n: &Node, id: u64, kind: &str, notes: Vec<&'static str>) {
+        deeper(|| self.node_here(n, id, kind, notes))
+    }
+
+    fn node_here(&mut self, n: &Node, id: u64, kind: &str, mut notes: Vec<&'static str>) {
         match &n.op {
             Op::One => self.push(id, kind, Value::Null, "", vec![Value::Null; 4], None, "No tables used".into()),
             Op::Nothing => self.push(id, kind, Value::Null, "", vec![Value::Null; 4], None, "Impossible WHERE".into()),
@@ -225,6 +230,10 @@ impl Lines {
 
 /// `-> Filter: …  (cost=1.5 rows=3)`, a line for each step.
 fn tree(n: &Node, depth: usize, out: &mut String) {
+    deeper(|| tree_here(n, depth, out))
+}
+
+fn tree_here(n: &Node, depth: usize, out: &mut String) {
     let what = match &n.op {
         Op::One => "Rows fetched before execution".to_string(),
         Op::Nothing => "Zero rows (Impossible WHERE)".into(),

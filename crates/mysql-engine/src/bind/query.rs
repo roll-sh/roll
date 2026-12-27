@@ -1079,9 +1079,9 @@ fn names_table(b: &QueryBody, name: &str) -> bool {
     match b {
         QueryBody::Table(t) => t.schema.is_none() && same_name(&t.name.name, name),
         QueryBody::Values(_) => false,
-        QueryBody::Nested(q) => names_table(&q.body, name),
+        QueryBody::Nested(q) => walk::deeper(|| names_table(&q.body, name)),
         QueryBody::SetOperation(s) => names_table(&s.first, name) || s.rest.iter().any(|a| names_table(&a.body, name)),
-        QueryBody::Select(s) => s.from.iter().any(|t| ref_names(t, name)),
+        QueryBody::Select(s) => s.from.iter().any(|t| walk::deeper(|| ref_names(t, name))),
     }
 }
 
@@ -1090,7 +1090,7 @@ fn ref_names(t: &ast::TableRef, name: &str) -> bool {
         TableRefKind::Table(t) => t.name.schema.is_none() && same_name(&t.name.name.name, name),
         TableRefKind::Derived { query, .. } => names_table(&query.body, name),
         TableRefKind::JsonTable(_) => false,
-        TableRefKind::Join(j) => ref_names(&j.left, name) || ref_names(&j.right, name),
+        TableRefKind::Join(j) => [&j.left, &j.right].into_iter().any(|t| walk::deeper(|| ref_names(t, name))),
         TableRefKind::List(l) => l.iter().any(|t| ref_names(t, name)),
     }
 }
