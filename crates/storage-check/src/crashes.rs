@@ -209,6 +209,7 @@ pub async fn garbage(run: &Run) -> Result<()> {
     while began.elapsed() < Duration::from_secs(45) {
         let c = node.log.collect_garbage().await?;
         (passes, gone) = (passes + 1, gone + c.gone);
+        ensure!(c.held.is_empty(), "a pass wants somebody to look: {:?}", c.held);
         let Some(next) = c.next_ms else { break };
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as i64;
         tokio::time::sleep(Duration::from_millis((next - now).clamp(200, 5000) as u64)).await;

@@ -444,7 +444,7 @@ async fn a_drop_between_neighbours_is_carried_out_once() {
 #[tokio::test]
 async fn what_was_dropped_goes_though_nothing_follows() {
     // (rows of a neighbour in the same table, somebody still reads from before the drop, closed at once)
-    for (neighbours, reads, hurry) in [(0, false, true), (0, false, false), (0, true, false), (10, false, true), (10, false, false), (10, true, false)] {
+    for (neighbours, reads, hurry) in [(0u32, false, true), (0, false, false), (0, true, false), (10, false, true), (10, false, false), (10, true, false)] {
         let what = format!("neighbours {neighbours}, reads {reads}, hurry {hurry}");
         let bucket = Bucket::new(1, Faults::default());
         let (log, store) = node(&bucket, StoreOptions::default()).await;
