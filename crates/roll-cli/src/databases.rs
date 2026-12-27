@@ -215,12 +215,10 @@ impl Product {
     /// The id of the database called `db`: an id, or a name only one of them has.
     async fn id(self, api: &Api, db: &str, deleted: bool) -> anyhow::Result<String> {
         let prefix = if self == Product::Sqlite { "sq-" } else { "my-" };
-        let found: Vec<Value> = self.list(api, Some(db), deleted).await?.into_iter().filter(|d| d["id"] == db || d["name"] == db).collect();
-        match found.as_slice() {
-            [d] => Ok(s(&d["id"])),
-            [] if db.starts_with(prefix) => Ok(db.to_string()),
-            [] => bail!("no {}database called {db}", if deleted { "deleted " } else { "" }),
-            many => bail!("{} databases are called {db}: name one by its id ({})", many.len(), many.iter().map(|d| s(&d["id"])).collect::<Vec<_>>().join(", ")),
+        match the_one(db, self.list(api, Some(db), deleted).await?)? {
+            Some(d) => Ok(s(&d["id"])),
+            None if db.starts_with(prefix) => Ok(db.to_string()),
+            None => bail!("no {}database called {db}", if deleted { "deleted " } else { "" }),
         }
     }
 
@@ -237,6 +235,16 @@ impl Product {
             }
         }
     }
+}
+
+/// Which of them `db` is, an id or a name.
+fn the_one(db: &str, all: Vec<Value>) -> anyhow::Result<Option<Value>> {
+    let mut found: Vec<Value> = all.into_iter().filter(|d| d["id"] == db || d["name"] == db).collect();
+    if found.len() > 1 {
+        let ids = found.iter().map(|d| format!("{}{}", s(&d["id"]), if d["deleted_ms"].is_null() { "" } else { ", deleted" })).collect::<Vec<_>>();
+        bail!("{} databases are called {db}: name one by its id ({})", found.len(), ids.join("; "));
+    }
+    Ok(found.pop())
 }
 
 fn enc(v: &str) -> String {
@@ -443,13 +451,14 @@ async fn shared(p: Product, api: &Api, as_json: bool, cmd: Shared) -> anyhow::Re
             show(as_json, api.call(Method::PATCH, &p.one(&id), Some(Value::Object(body))).await?, row)
         }
         Shared::Delete { db, forever: true } => {
-            let id = match p.id(api, &db, false).await {
-                Ok(id) => {
-                    api.call(Method::DELETE, &p.one(&id), None).await?;
-                    id
-                }
-                Err(e) => p.id(api, &db, true).await.map_err(|_| e)?,
-            };
+            // Nobody can take it back: a name is to mean one database only, those in the trash among them.
+            let mut all = p.list(api, Some(&db), false).await?;
+            all.extend(p.list(api, Some(&db), true).await?);
+            let Some(d) = the_one(&db, all)? else { bail!("no database called {db}, nor a deleted one") };
+            let id = s(&d["id"]);
+            if d["deleted_ms"].is_null() {
+                api.call(Method::DELETE, &p.one(&id), None).await?;
+            }
             api.call(Method::DELETE, &format!("{}/trash", p.one(&id)), None).await?;
             show(as_json, json!({ "id": id }), |_| println!("deleted {db} for good"))
         }
@@ -693,6 +702,18 @@ mod tests {
         assert_eq!(moment("1766700000000").unwrap(), 1_766_700_000_000);
         assert!(moment("1766700000").is_err() && moment("2w").is_err() && moment("x").is_err());
         assert_eq!(cell(&json!("a\u{1b}[2J\nb")), "a [2J b");
+    }
+
+    #[test]
+    fn a_name_that_several_databases_have_is_none_of_them() {
+        let d = |id: &str, name: &str, deleted_ms: Value| json!({ "id": id, "name": name, "deleted_ms": deleted_ms });
+        let live = [d("sq-a", "shop", Value::Null), d("sq-b", "shop2", Value::Null)];
+        let with_trash = [&live[..], &[d("sq-c", "shop", json!(5)), d("sq-d", "old", json!(5))]].concat();
+        let is = |db: &str, of: &[Value]| the_one(db, of.to_vec()).map(|d| d.map(|d| s(&d["id"])));
+        assert_eq!(is("shop", &live).unwrap().as_deref(), Some("sq-a"));
+        assert_eq!(is("shop", &with_trash).unwrap_err().to_string(), "2 databases are called shop: name one by its id (sq-a; sq-c, deleted)");
+        assert_eq!((is("sq-c", &with_trash).unwrap().as_deref(), is("old", &with_trash).unwrap().as_deref()), (Some("sq-c"), Some("sq-d")));
+        assert_eq!(is("sho", &with_trash).unwrap(), None);
     }
 
     #[test]
