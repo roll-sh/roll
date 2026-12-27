@@ -246,6 +246,22 @@ products together may hold up to two fifths of it, whatever clients ask. Beside 
 | 8 GB | 666, 333, 166 MB | 125, 31 | 166 MB | 500, 125, 96 MB | 125 MB |
 | 16 GB | 1,024, 512, 256 MB | 250, 62 | 256 MB | 1,000, 250, 125 MB | 250 MB |
 
+**What is left, and what gives way first.** With everything above in use at once, 38% of a node of 8 GB is theirs (35% of 16 GB);
+rolld's test `what_a_node_gives_away_fits_it` holds that under 40%. The rest, 5 GB of 8, is for rolld's other products, the
+tenant log (64 MB on its way and 16 MB kept for closings), the kernel and its cache of files. Nothing reserves it: the bounds
+are on what the two databases take, not on what others do. When it gets tight, in this order:
+
+1. **Work goes to disk**: a statement's sorts and groups and a transaction's changes, once a quarter of their database's part is
+   left. That is slower, and nothing fails.
+2. **Work waits**: loads for their turn to write tables, commits of a database that is far behind with that, requests for room for
+   a larger answer.
+3. **Work is refused, before it begins**: `busy` in roll sqlite, error 1041 in roll mysql. Only the one that asks, and those who hold
+   most first.
+4. **The kernel ends a process**, if all of that was not enough: a worker of roll sqlite before rolld (`oom_score_adj`). Its
+   database is opened anew, and what was acknowledged is in object storage.
+
+The caches don't shrink: they are bounded, not elastic.
+
 A worker counts as 8 MB there, what one of a small database takes; it may take up to its `Limits`. If all that is on a
 4 GB node is in use at once, that is 1.3 GB beside the other products': **rolld doesn't start either product on a node
 with less than 8 GB** unless `ROLL_DATABASES_ON_SMALL_NODES=true` says so, and then warns. Of roll mysql's memory a plan's

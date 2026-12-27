@@ -105,6 +105,9 @@ fn short(x: f64) -> String {
 pub struct Trouble {
     /// 503 SlowDown, without asking storage. (Nobody can make S3 say that at will.)
     pub busy: f64,
+    /// 409 ConditionalRequestConflict, of conditional writes: S3 says so while another request for the key is
+    /// under way. Every other time that is an earlier attempt of the same write, which storage takes.
+    pub conflict: f64,
     /// Storage does it, and the answer is lost.
     pub lost: f64,
     /// Storage gets it two times at once.
@@ -142,8 +145,8 @@ pub struct Meter {
     pub answers: Mutex<BTreeMap<Answer, Seen>>,
     times: Mutex<BTreeMap<Kind, Vec<Duration>>>,
     pub trouble: Mutex<Trouble>,
-    /// Requests lost, refused and doubled on purpose.
-    pub made: [AtomicU64; 3],
+    /// Requests refused, unanswered, doubled and in conflict on purpose.
+    pub made: [AtomicU64; 4],
     spent: Notify,
     pub is_spent: AtomicBool,
     /// Something was stored under a version: the bucket keeps what is deleted.
@@ -346,6 +349,57 @@ impl Drop for Writing<'_> {
     }
 }
 
+/// What S3 says with a status, as it documents it.
+fn refusal(status: StatusCode) -> String {
+    let (code, message) = match status {
+        StatusCode::CONFLICT => ("ConditionalRequestConflict", "The conditional request cannot succeed due to a conflicting operation against this resource."),
+        _ => ("SlowDown", "Please reduce your request rate."),
+    };
+    format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>{code}</Code><Message>{message}</Message><RequestId>0</RequestId></Error>")
+}
+
+/// The answer to `r` is `status`, from a server that says nothing else: so it comes over HTTP like any other.
+/// (A client that only speaks TLS can't ask it, and gets the answer made here.)
+async fn refuse(http: &HttpClient, mut r: HttpRequest, status: StatusCode) -> Result<HttpResponse, HttpError> {
+    static SERVER: tokio::sync::OnceCell<Option<std::net::SocketAddr>> = tokio::sync::OnceCell::const_new();
+    let server = async { tokio::net::TcpListener::bind("127.0.0.1:0").await.ok().and_then(|l| Some((l.local_addr().ok()?, tokio::spawn(refuses(l)))).map(|s| s.0)) };
+    let at = if r.uri().scheme_str() == Some("http") { *SERVER.get_or_init(|| server).await } else { None };
+    let Some(at) = at else {
+        let made = http::Response::builder().status(status).header("content-type", "application/xml");
+        return Ok(made.body(HttpResponseBody::from(Bytes::from(refusal(status)))).expect("a status and a header"));
+    };
+    *r.uri_mut() = format!("http://{at}/{}", status.as_u16()).parse().expect("an address and a number");
+    r.headers_mut().remove("host");
+    http.execute(r).await
+}
+
+/// `PUT /<status>` is answered with that status, once its body is there.
+async fn refuses(listener: tokio::net::TcpListener) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    while let Ok((mut io, _)) = listener.accept().await {
+        tokio::spawn(async move {
+            let (mut got, mut head) = (Vec::new(), None);
+            while head.is_none() {
+                if io.read_buf(&mut got).await? == 0 {
+                    return Ok(());
+                }
+                head = got.windows(4).position(|w| w == b"\r\n\r\n").map(|at| at + 4);
+            }
+            let head = head.expect("just found");
+            let text = String::from_utf8_lossy(&got[..head]).to_ascii_lowercase();
+            let status = text.split(['/', ' ']).find_map(|w| w.parse::<u16>().ok()).unwrap_or(500);
+            let length = text.lines().find_map(|l| l.strip_prefix("content-length:")?.trim().parse::<usize>().ok());
+            let whole = |got: &[u8]| length.map_or_else(|| got.ends_with(b"0\r\n\r\n"), |n| got.len() >= head + n);
+            while !whole(&got) && io.read_buf(&mut got).await? > 0 {}
+            let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            let body = refusal(status);
+            let answer = format!("HTTP/1.1 {status}\r\ncontent-type: application/xml\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            io.write_all(answer.as_bytes()).await?;
+            io.shutdown().await
+        });
+    }
+}
+
 /// The client under every store of the run.
 #[derive(Clone, Debug)]
 pub struct Wire {
@@ -377,9 +431,13 @@ impl HttpService for Wire {
         let dice = if kind.writes() { rand::thread_rng().gen_range(0.0..1.0) } else { 1.0 };
         if dice < t.busy {
             m.made[0].fetch_add(1, SeqCst);
-            let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>SlowDown</Code><Message>Please reduce your request rate.</Message></Error>";
-            let r = http::Response::builder().status(StatusCode::SERVICE_UNAVAILABLE).header("content-type", "application/xml");
-            return Ok(r.body(HttpResponseBody::from(Bytes::from_static(body.as_bytes()))).expect("a status and a header"));
+            return refuse(http, r, StatusCode::SERVICE_UNAVAILABLE).await;
+        }
+        if matches!(kind, Kind::Create | Kind::Swap) && rand::thread_rng().gen_bool(t.conflict) {
+            if m.made[3].fetch_add(1, SeqCst) % 2 == 0 {
+                m.send(http, kind, r.clone()).await?;
+            }
+            return refuse(http, r, StatusCode::CONFLICT).await;
         }
         if dice < t.busy + t.lost {
             m.send(http, kind, r).await?;
