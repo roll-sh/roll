@@ -1,0 +1,780 @@
+> CREATE TABLE pn_u (id int PRIMARY KEY, k int, tenant int, t text)
+-- CREATE TABLE
+
+> INSERT INTO pn_u SELECT i, i, 1 + i % 2, CASE WHEN i = 3 THEN 'q' ELSE i::text END FROM generate_series(1, 6) i
+-- INSERT 0 6
+
+> CREATE TABLE pn_p (id int PRIMARY KEY)
+-- CREATE TABLE
+
+> INSERT INTO pn_p SELECT i FROM generate_series(1, 6) i
+-- INSERT 0 6
+
+> CREATE TABLE pn_c (id int, tenant int, w int, s text)
+-- CREATE TABLE
+
+> INSERT INTO pn_c VALUES (1, 1, 1, 'mine'), (2, 2, 2, 'SECRET2'), (3, 1, 2, 'SECRETw'), (4, 1, 1, 'also')
+-- INSERT 0 4
+
+> ANALYZE pn_u, pn_p, pn_c
+-- ANALYZE
+
+> CREATE FUNCTION pn_see(text) RETURNS bool LANGUAGE plpgsql STABLE COST 0.0001 AS 'BEGIN RAISE NOTICE ''saw %'', $1; RETURN false; END'
+-- CREATE FUNCTION
+
+> CREATE ROLE pn_r
+-- CREATE ROLE
+
+> GRANT ALL ON pn_u, pn_p, pn_c TO pn_r
+-- GRANT
+
+> ALTER TABLE pn_c ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY q ON pn_c USING (tenant = current_setting('pn.tenant')::int)
+-- CREATE POLICY
+
+> SET pn.tenant = 1
+-- SET
+
+> SET ROLE pn_r
+-- SET
+
+> SELECT u.id FROM pn_u u WHERE EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant)) ORDER BY 1
+id:int4
+2
+4
+6
+-- SELECT 3
+
+> SELECT u.id FROM pn_u u WHERE EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.s <> 'also')) ORDER BY 1
+id:int4
+2
+4
+6
+-- SELECT 3
+
+> SELECT u.id FROM pn_u u WHERE EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.id <> 4)) ORDER BY 1
+id:int4
+2
+4
+6
+-- SELECT 3
+
+> SELECT u.id FROM pn_u u WHERE NOT EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant)) ORDER BY 1
+id:int4
+1
+3
+5
+-- SELECT 3
+
+> SELECT u.id FROM pn_u u WHERE NOT EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.s <> 'also')) ORDER BY 1
+id:int4
+1
+3
+5
+-- SELECT 3
+
+> SELECT u.id FROM pn_u u WHERE NOT EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.id <> 4)) ORDER BY 1
+id:int4
+1
+3
+5
+-- SELECT 3
+
+> SELECT u.id FROM pn_u u WHERE EXISTS (SELECT 1 FROM pn_p z JOIN pn_p y ON y.id = z.id WHERE z.id = u.k AND NOT EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant)) ORDER BY 1
+id:int4
+1
+3
+5
+-- SELECT 3
+
+> SELECT u.id FROM pn_u u WHERE EXISTS (SELECT 1 FROM pn_p z JOIN pn_p y ON y.id = z.id WHERE z.id = u.k AND NOT EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.s <> 'also')) ORDER BY 1
+id:int4
+1
+3
+5
+-- SELECT 3
+
+> SELECT u.id FROM pn_u u WHERE EXISTS (SELECT 1 FROM pn_p z JOIN pn_p y ON y.id = z.id WHERE z.id = u.k AND NOT EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.id <> 4)) ORDER BY 1
+id:int4
+1
+3
+5
+-- SELECT 3
+
+> SELECT u.id, (SELECT count(*) FROM pn_p z WHERE z.id <= u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant)) FROM pn_u u ORDER BY 1
+id:int4 | count:int8
+1 | 0
+2 | 2
+3 | 0
+4 | 4
+5 | 0
+6 | 6
+-- SELECT 6
+
+> SELECT u.id, (SELECT count(*) FROM pn_p z WHERE z.id <= u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.s <> 'also')) FROM pn_u u ORDER BY 1
+id:int4 | count:int8
+1 | 0
+2 | 2
+3 | 0
+4 | 4
+5 | 0
+6 | 6
+-- SELECT 6
+
+> SELECT u.id, (SELECT count(*) FROM pn_p z WHERE z.id <= u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.id <> 4)) FROM pn_u u ORDER BY 1
+id:int4 | count:int8
+1 | 0
+2 | 2
+3 | 0
+4 | 4
+5 | 0
+6 | 6
+-- SELECT 6
+
+> SELECT u.id FROM pn_u u WHERE (EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant))) IS TRUE ORDER BY 1
+id:int4
+2
+4
+6
+-- SELECT 3
+
+> SELECT u.id FROM pn_u u WHERE (EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.s <> 'also'))) IS TRUE ORDER BY 1
+id:int4
+2
+4
+6
+-- SELECT 3
+
+> SELECT u.id FROM pn_u u WHERE (EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.id <> 4))) IS TRUE ORDER BY 1
+id:int4
+2
+4
+6
+-- SELECT 3
+
+> SELECT u.id FROM pn_u u WHERE EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND pn_see(q.s))) ORDER BY 1
+NOTICE 00000: saw mine
+CONTEXT: PL/pgSQL function pn_see(text) line 1 at RAISE
+NOTICE 00000: saw SECRETw
+CONTEXT: PL/pgSQL function pn_see(text) line 1 at RAISE
+NOTICE 00000: saw also
+CONTEXT: PL/pgSQL function pn_see(text) line 1 at RAISE
+id:int4
+-- SELECT 0
+
+> RESET ROLE
+-- RESET
+
+> ALTER POLICY q ON pn_c USING (tenant = w)
+-- ALTER POLICY
+
+> SET ROLE pn_r
+-- SET
+
+> SELECT u.id FROM pn_u u WHERE EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant)) ORDER BY 1
+id:int4
+1
+2
+3
+4
+5
+6
+-- SELECT 6
+
+> SELECT u.id FROM pn_u u WHERE EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.s <> 'also')) ORDER BY 1
+id:int4
+1
+2
+3
+4
+5
+6
+-- SELECT 6
+
+> SELECT u.id FROM pn_u u WHERE EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.id <> 4)) ORDER BY 1
+id:int4
+1
+2
+3
+4
+5
+6
+-- SELECT 6
+
+> SELECT u.id FROM pn_u u WHERE NOT EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant)) ORDER BY 1
+id:int4
+-- SELECT 0
+
+> SELECT u.id FROM pn_u u WHERE NOT EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.s <> 'also')) ORDER BY 1
+id:int4
+-- SELECT 0
+
+> SELECT u.id FROM pn_u u WHERE NOT EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.id <> 4)) ORDER BY 1
+id:int4
+-- SELECT 0
+
+> SELECT u.id FROM pn_u u WHERE EXISTS (SELECT 1 FROM pn_p z JOIN pn_p y ON y.id = z.id WHERE z.id = u.k AND NOT EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant)) ORDER BY 1
+id:int4
+-- SELECT 0
+
+> SELECT u.id FROM pn_u u WHERE EXISTS (SELECT 1 FROM pn_p z JOIN pn_p y ON y.id = z.id WHERE z.id = u.k AND NOT EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.s <> 'also')) ORDER BY 1
+id:int4
+-- SELECT 0
+
+> SELECT u.id FROM pn_u u WHERE EXISTS (SELECT 1 FROM pn_p z JOIN pn_p y ON y.id = z.id WHERE z.id = u.k AND NOT EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.id <> 4)) ORDER BY 1
+id:int4
+-- SELECT 0
+
+> SELECT u.id, (SELECT count(*) FROM pn_p z WHERE z.id <= u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant)) FROM pn_u u ORDER BY 1
+id:int4 | count:int8
+1 | 1
+2 | 2
+3 | 3
+4 | 4
+5 | 5
+6 | 6
+-- SELECT 6
+
+> SELECT u.id, (SELECT count(*) FROM pn_p z WHERE z.id <= u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.s <> 'also')) FROM pn_u u ORDER BY 1
+id:int4 | count:int8
+1 | 1
+2 | 2
+3 | 3
+4 | 4
+5 | 5
+6 | 6
+-- SELECT 6
+
+> SELECT u.id, (SELECT count(*) FROM pn_p z WHERE z.id <= u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.id <> 4)) FROM pn_u u ORDER BY 1
+id:int4 | count:int8
+1 | 1
+2 | 2
+3 | 3
+4 | 4
+5 | 5
+6 | 6
+-- SELECT 6
+
+> SELECT u.id FROM pn_u u WHERE (EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant))) IS TRUE ORDER BY 1
+id:int4
+1
+2
+3
+4
+5
+6
+-- SELECT 6
+
+> SELECT u.id FROM pn_u u WHERE (EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.s <> 'also'))) IS TRUE ORDER BY 1
+id:int4
+1
+2
+3
+4
+5
+6
+-- SELECT 6
+
+> SELECT u.id FROM pn_u u WHERE (EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.id <> 4))) IS TRUE ORDER BY 1
+id:int4
+1
+2
+3
+4
+5
+6
+-- SELECT 6
+
+> SELECT u.id FROM pn_u u WHERE EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND pn_see(q.s))) ORDER BY 1
+NOTICE 00000: saw mine
+CONTEXT: PL/pgSQL function pn_see(text) line 1 at RAISE
+NOTICE 00000: saw SECRET2
+CONTEXT: PL/pgSQL function pn_see(text) line 1 at RAISE
+NOTICE 00000: saw also
+CONTEXT: PL/pgSQL function pn_see(text) line 1 at RAISE
+id:int4
+-- SELECT 0
+
+> RESET ROLE
+-- RESET
+
+> ALTER POLICY q ON pn_c USING (tenant = 1 AND s <> 'also')
+-- ALTER POLICY
+
+> SET ROLE pn_r
+-- SET
+
+> SELECT u.id FROM pn_u u WHERE EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant)) ORDER BY 1
+id:int4
+2
+4
+6
+-- SELECT 3
+
+> SELECT u.id FROM pn_u u WHERE EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.s <> 'also')) ORDER BY 1
+id:int4
+2
+4
+6
+-- SELECT 3
+
+> SELECT u.id FROM pn_u u WHERE EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.id <> 4)) ORDER BY 1
+id:int4
+2
+4
+6
+-- SELECT 3
+
+> SELECT u.id FROM pn_u u WHERE NOT EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant)) ORDER BY 1
+id:int4
+1
+3
+5
+-- SELECT 3
+
+> SELECT u.id FROM pn_u u WHERE NOT EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.s <> 'also')) ORDER BY 1
+id:int4
+1
+3
+5
+-- SELECT 3
+
+> SELECT u.id FROM pn_u u WHERE NOT EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.id <> 4)) ORDER BY 1
+id:int4
+1
+3
+5
+-- SELECT 3
+
+> SELECT u.id FROM pn_u u WHERE EXISTS (SELECT 1 FROM pn_p z JOIN pn_p y ON y.id = z.id WHERE z.id = u.k AND NOT EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant)) ORDER BY 1
+id:int4
+1
+3
+5
+-- SELECT 3
+
+> SELECT u.id FROM pn_u u WHERE EXISTS (SELECT 1 FROM pn_p z JOIN pn_p y ON y.id = z.id WHERE z.id = u.k AND NOT EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.s <> 'also')) ORDER BY 1
+id:int4
+1
+3
+5
+-- SELECT 3
+
+> SELECT u.id FROM pn_u u WHERE EXISTS (SELECT 1 FROM pn_p z JOIN pn_p y ON y.id = z.id WHERE z.id = u.k AND NOT EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.id <> 4)) ORDER BY 1
+id:int4
+1
+3
+5
+-- SELECT 3
+
+> SELECT u.id, (SELECT count(*) FROM pn_p z WHERE z.id <= u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant)) FROM pn_u u ORDER BY 1
+id:int4 | count:int8
+1 | 0
+2 | 2
+3 | 0
+4 | 4
+5 | 0
+6 | 6
+-- SELECT 6
+
+> SELECT u.id, (SELECT count(*) FROM pn_p z WHERE z.id <= u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.s <> 'also')) FROM pn_u u ORDER BY 1
+id:int4 | count:int8
+1 | 0
+2 | 2
+3 | 0
+4 | 4
+5 | 0
+6 | 6
+-- SELECT 6
+
+> SELECT u.id, (SELECT count(*) FROM pn_p z WHERE z.id <= u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.id <> 4)) FROM pn_u u ORDER BY 1
+id:int4 | count:int8
+1 | 0
+2 | 2
+3 | 0
+4 | 4
+5 | 0
+6 | 6
+-- SELECT 6
+
+> SELECT u.id FROM pn_u u WHERE (EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant))) IS TRUE ORDER BY 1
+id:int4
+2
+4
+6
+-- SELECT 3
+
+> SELECT u.id FROM pn_u u WHERE (EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.s <> 'also'))) IS TRUE ORDER BY 1
+id:int4
+2
+4
+6
+-- SELECT 3
+
+> SELECT u.id FROM pn_u u WHERE (EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.id <> 4))) IS TRUE ORDER BY 1
+id:int4
+2
+4
+6
+-- SELECT 3
+
+> SELECT u.id FROM pn_u u WHERE EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND pn_see(q.s))) ORDER BY 1
+NOTICE 00000: saw mine
+CONTEXT: PL/pgSQL function pn_see(text) line 1 at RAISE
+NOTICE 00000: saw SECRETw
+CONTEXT: PL/pgSQL function pn_see(text) line 1 at RAISE
+id:int4
+-- SELECT 0
+
+> RESET ROLE
+-- RESET
+
+> ALTER POLICY q ON pn_c USING (tenant = w AND tenant = current_setting('pn.tenant')::int)
+-- ALTER POLICY
+
+> SET ROLE pn_r
+-- SET
+
+> SELECT u.id FROM pn_u u WHERE EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant)) ORDER BY 1
+id:int4
+2
+4
+6
+-- SELECT 3
+
+> SELECT u.id FROM pn_u u WHERE EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.s <> 'also')) ORDER BY 1
+id:int4
+2
+4
+6
+-- SELECT 3
+
+> SELECT u.id FROM pn_u u WHERE EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.id <> 4)) ORDER BY 1
+id:int4
+2
+4
+6
+-- SELECT 3
+
+> SELECT u.id FROM pn_u u WHERE NOT EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant)) ORDER BY 1
+id:int4
+1
+3
+5
+-- SELECT 3
+
+> SELECT u.id FROM pn_u u WHERE NOT EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.s <> 'also')) ORDER BY 1
+id:int4
+1
+3
+5
+-- SELECT 3
+
+> SELECT u.id FROM pn_u u WHERE NOT EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.id <> 4)) ORDER BY 1
+id:int4
+1
+3
+5
+-- SELECT 3
+
+> SELECT u.id FROM pn_u u WHERE EXISTS (SELECT 1 FROM pn_p z JOIN pn_p y ON y.id = z.id WHERE z.id = u.k AND NOT EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant)) ORDER BY 1
+id:int4
+1
+3
+5
+-- SELECT 3
+
+> SELECT u.id FROM pn_u u WHERE EXISTS (SELECT 1 FROM pn_p z JOIN pn_p y ON y.id = z.id WHERE z.id = u.k AND NOT EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.s <> 'also')) ORDER BY 1
+id:int4
+1
+3
+5
+-- SELECT 3
+
+> SELECT u.id FROM pn_u u WHERE EXISTS (SELECT 1 FROM pn_p z JOIN pn_p y ON y.id = z.id WHERE z.id = u.k AND NOT EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.id <> 4)) ORDER BY 1
+id:int4
+1
+3
+5
+-- SELECT 3
+
+> SELECT u.id, (SELECT count(*) FROM pn_p z WHERE z.id <= u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant)) FROM pn_u u ORDER BY 1
+id:int4 | count:int8
+1 | 0
+2 | 2
+3 | 0
+4 | 4
+5 | 0
+6 | 6
+-- SELECT 6
+
+> SELECT u.id, (SELECT count(*) FROM pn_p z WHERE z.id <= u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.s <> 'also')) FROM pn_u u ORDER BY 1
+id:int4 | count:int8
+1 | 0
+2 | 2
+3 | 0
+4 | 4
+5 | 0
+6 | 6
+-- SELECT 6
+
+> SELECT u.id, (SELECT count(*) FROM pn_p z WHERE z.id <= u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.id <> 4)) FROM pn_u u ORDER BY 1
+id:int4 | count:int8
+1 | 0
+2 | 2
+3 | 0
+4 | 4
+5 | 0
+6 | 6
+-- SELECT 6
+
+> SELECT u.id FROM pn_u u WHERE (EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant))) IS TRUE ORDER BY 1
+id:int4
+2
+4
+6
+-- SELECT 3
+
+> SELECT u.id FROM pn_u u WHERE (EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.s <> 'also'))) IS TRUE ORDER BY 1
+id:int4
+2
+4
+6
+-- SELECT 3
+
+> SELECT u.id FROM pn_u u WHERE (EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND q.id <> 4))) IS TRUE ORDER BY 1
+id:int4
+2
+4
+6
+-- SELECT 3
+
+> SELECT u.id FROM pn_u u WHERE EXISTS (SELECT 1 FROM pn_p z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM pn_c q WHERE q.tenant = u.tenant AND pn_see(q.s))) ORDER BY 1
+NOTICE 00000: saw mine
+CONTEXT: PL/pgSQL function pn_see(text) line 1 at RAISE
+NOTICE 00000: saw also
+CONTEXT: PL/pgSQL function pn_see(text) line 1 at RAISE
+id:int4
+-- SELECT 0
+
+> RESET ROLE
+-- RESET
+
+> SET ROLE pn_r
+-- SET
+
+> RESET ROLE
+-- RESET
+
+> CREATE TABLE lk_u (id int PRIMARY KEY, k int, v int)
+-- CREATE TABLE
+
+> INSERT INTO lk_u VALUES (1, 1, 1), (2, 2, 2), (3, 3, 0)
+-- INSERT 0 3
+
+> CREATE TABLE lk_g (id int, y int)
+-- CREATE TABLE
+
+> INSERT INTO lk_g VALUES (1, 1), (2, 2)
+-- INSERT 0 2
+
+> CREATE TABLE lk_z (id int)
+-- CREATE TABLE
+
+> INSERT INTO lk_z VALUES (1), (2), (3)
+-- INSERT 0 3
+
+> CREATE TABLE lk_c (id int, v int, w int, s int)
+-- CREATE TABLE
+
+> INSERT INTO lk_c VALUES (1, 1, 1, 5), (4, 2, 0, 0)
+-- INSERT 0 2
+
+> ANALYZE lk_u, lk_g, lk_z, lk_c
+-- ANALYZE
+
+> ALTER TABLE lk_c ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> GRANT ALL ON lk_u, lk_g, lk_z, lk_c TO pn_r
+-- GRANT
+
+> CREATE POLICY q ON lk_c USING (v = w)
+-- CREATE POLICY
+
+> SET ROLE pn_r
+-- SET
+
+> SELECT g.id, (SELECT count(*) FROM lk_u u WHERE EXISTS (SELECT 1 FROM lk_z z WHERE z.id = u.k AND NOT EXISTS (SELECT 1 FROM lk_c q WHERE q.v = u.v AND g.y > 0 AND 10 / q.s > 0))) FROM lk_g g ORDER BY 1
+id:int4 | count:int8
+1 | 2
+2 | 2
+-- SELECT 2
+
+> SELECT g.id, (SELECT count(*) FROM lk_u u WHERE EXISTS (SELECT 1 FROM lk_z z WHERE z.id = u.k AND NOT EXISTS (SELECT 1 FROM lk_c q WHERE q.v = u.v AND 10 / q.s > 0))) FROM lk_g g ORDER BY 1
+id:int4 | count:int8
+1 | 2
+2 | 2
+-- SELECT 2
+
+> SELECT g.id, (SELECT count(*) FROM lk_u u WHERE EXISTS (SELECT 1 FROM lk_z z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM lk_c q WHERE q.v = u.v AND g.y > 0 AND 10 / q.s > 0))) FROM lk_g g ORDER BY 1
+id:int4 | count:int8
+1 | 1
+2 | 1
+-- SELECT 2
+
+> SELECT g.id, (SELECT count(*) FROM lk_u u WHERE EXISTS (SELECT 1 FROM lk_z z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM lk_c q WHERE q.v = u.v AND 10 / q.s > 0))) FROM lk_g g ORDER BY 1
+id:int4 | count:int8
+1 | 1
+2 | 1
+-- SELECT 2
+
+> RESET ROLE
+-- RESET
+
+> ALTER POLICY q ON lk_c USING (v = current_setting('pn.tenant')::int)
+-- ALTER POLICY
+
+> SET ROLE pn_r
+-- SET
+
+> SELECT g.id, (SELECT count(*) FROM lk_u u WHERE EXISTS (SELECT 1 FROM lk_z z WHERE z.id = u.k AND NOT EXISTS (SELECT 1 FROM lk_c q WHERE q.v = u.v AND g.y > 0 AND 10 / q.s > 0))) FROM lk_g g ORDER BY 1
+id:int4 | count:int8
+1 | 2
+2 | 2
+-- SELECT 2
+
+> SELECT g.id, (SELECT count(*) FROM lk_u u WHERE EXISTS (SELECT 1 FROM lk_z z WHERE z.id = u.k AND NOT EXISTS (SELECT 1 FROM lk_c q WHERE q.v = u.v AND 10 / q.s > 0))) FROM lk_g g ORDER BY 1
+id:int4 | count:int8
+1 | 2
+2 | 2
+-- SELECT 2
+
+> SELECT g.id, (SELECT count(*) FROM lk_u u WHERE EXISTS (SELECT 1 FROM lk_z z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM lk_c q WHERE q.v = u.v AND g.y > 0 AND 10 / q.s > 0))) FROM lk_g g ORDER BY 1
+id:int4 | count:int8
+1 | 1
+2 | 1
+-- SELECT 2
+
+> SELECT g.id, (SELECT count(*) FROM lk_u u WHERE EXISTS (SELECT 1 FROM lk_z z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM lk_c q WHERE q.v = u.v AND 10 / q.s > 0))) FROM lk_g g ORDER BY 1
+id:int4 | count:int8
+1 | 1
+2 | 1
+-- SELECT 2
+
+> RESET ROLE
+-- RESET
+
+> ALTER POLICY q ON lk_c USING (id = v)
+-- ALTER POLICY
+
+> SET ROLE pn_r
+-- SET
+
+> SELECT g.id, (SELECT count(*) FROM lk_u u WHERE EXISTS (SELECT 1 FROM lk_z z WHERE z.id = u.k AND NOT EXISTS (SELECT 1 FROM lk_c q WHERE q.v = u.v AND g.y > 0 AND 10 / q.s > 0))) FROM lk_g g ORDER BY 1
+id:int4 | count:int8
+1 | 2
+2 | 2
+-- SELECT 2
+
+> SELECT g.id, (SELECT count(*) FROM lk_u u WHERE EXISTS (SELECT 1 FROM lk_z z WHERE z.id = u.k AND NOT EXISTS (SELECT 1 FROM lk_c q WHERE q.v = u.v AND 10 / q.s > 0))) FROM lk_g g ORDER BY 1
+id:int4 | count:int8
+1 | 2
+2 | 2
+-- SELECT 2
+
+> SELECT g.id, (SELECT count(*) FROM lk_u u WHERE EXISTS (SELECT 1 FROM lk_z z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM lk_c q WHERE q.v = u.v AND g.y > 0 AND 10 / q.s > 0))) FROM lk_g g ORDER BY 1
+id:int4 | count:int8
+1 | 1
+2 | 1
+-- SELECT 2
+
+> SELECT g.id, (SELECT count(*) FROM lk_u u WHERE EXISTS (SELECT 1 FROM lk_z z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM lk_c q WHERE q.v = u.v AND 10 / q.s > 0))) FROM lk_g g ORDER BY 1
+id:int4 | count:int8
+1 | 1
+2 | 1
+-- SELECT 2
+
+> RESET ROLE
+-- RESET
+
+> ALTER POLICY q ON lk_c USING (v = 1)
+-- ALTER POLICY
+
+> SET ROLE pn_r
+-- SET
+
+> SELECT g.id, (SELECT count(*) FROM lk_u u WHERE EXISTS (SELECT 1 FROM lk_z z WHERE z.id = u.k AND NOT EXISTS (SELECT 1 FROM lk_c q WHERE q.v = u.v AND g.y > 0 AND 10 / q.s > 0))) FROM lk_g g ORDER BY 1
+id:int4 | count:int8
+1 | 2
+2 | 2
+-- SELECT 2
+
+> SELECT g.id, (SELECT count(*) FROM lk_u u WHERE EXISTS (SELECT 1 FROM lk_z z WHERE z.id = u.k AND NOT EXISTS (SELECT 1 FROM lk_c q WHERE q.v = u.v AND 10 / q.s > 0))) FROM lk_g g ORDER BY 1
+id:int4 | count:int8
+1 | 2
+2 | 2
+-- SELECT 2
+
+> SELECT g.id, (SELECT count(*) FROM lk_u u WHERE EXISTS (SELECT 1 FROM lk_z z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM lk_c q WHERE q.v = u.v AND g.y > 0 AND 10 / q.s > 0))) FROM lk_g g ORDER BY 1
+id:int4 | count:int8
+1 | 1
+2 | 1
+-- SELECT 2
+
+> SELECT g.id, (SELECT count(*) FROM lk_u u WHERE EXISTS (SELECT 1 FROM lk_z z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM lk_c q WHERE q.v = u.v AND 10 / q.s > 0))) FROM lk_g g ORDER BY 1
+id:int4 | count:int8
+1 | 1
+2 | 1
+-- SELECT 2
+
+> RESET ROLE
+-- RESET
+
+> ALTER POLICY q ON lk_c USING (v = 1 AND w = 1)
+-- ALTER POLICY
+
+> SET ROLE pn_r
+-- SET
+
+> SELECT g.id, (SELECT count(*) FROM lk_u u WHERE EXISTS (SELECT 1 FROM lk_z z WHERE z.id = u.k AND NOT EXISTS (SELECT 1 FROM lk_c q WHERE q.v = u.v AND g.y > 0 AND 10 / q.s > 0))) FROM lk_g g ORDER BY 1
+id:int4 | count:int8
+1 | 2
+2 | 2
+-- SELECT 2
+
+> SELECT g.id, (SELECT count(*) FROM lk_u u WHERE EXISTS (SELECT 1 FROM lk_z z WHERE z.id = u.k AND NOT EXISTS (SELECT 1 FROM lk_c q WHERE q.v = u.v AND 10 / q.s > 0))) FROM lk_g g ORDER BY 1
+id:int4 | count:int8
+1 | 2
+2 | 2
+-- SELECT 2
+
+> SELECT g.id, (SELECT count(*) FROM lk_u u WHERE EXISTS (SELECT 1 FROM lk_z z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM lk_c q WHERE q.v = u.v AND g.y > 0 AND 10 / q.s > 0))) FROM lk_g g ORDER BY 1
+id:int4 | count:int8
+1 | 1
+2 | 1
+-- SELECT 2
+
+> SELECT g.id, (SELECT count(*) FROM lk_u u WHERE EXISTS (SELECT 1 FROM lk_z z WHERE z.id = u.k AND EXISTS (SELECT 1 FROM lk_c q WHERE q.v = u.v AND 10 / q.s > 0))) FROM lk_g g ORDER BY 1
+id:int4 | count:int8
+1 | 1
+2 | 1
+-- SELECT 2
+
+> RESET ROLE
+-- RESET
+
+> DROP TABLE lk_u, lk_g, lk_z, lk_c
+-- DROP TABLE
+
+> DROP TABLE pn_u, pn_p, pn_c
+-- DROP TABLE
+
+> DROP FUNCTION pn_see
+-- DROP FUNCTION
+
+> DROP ROLE pn_r
+-- DROP ROLE
+

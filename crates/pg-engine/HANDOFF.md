@@ -50684,3 +50684,18 @@ level around is planned (`subplan_classes`), after the scan's path was chosen. T
 
 `(SELECT count(*) FROM orders o JOIN items i ON .. AND i.prod NOT IN (SELECT f.prod FROM favs f WHERE f.user_id = u.id))` ran the sub-select for every row of items: only one that takes nothing at all was kept as a set. `ExecCtx::any_hashed` keeps the set for the rows around it was made for (its chgParam;
 by the parameters' values where those alone decide), and is asked before the rows are read. Inside a correlated sub-select a plain `IN (SELECT ..)` is a set too, no longer searched row by row. Not: several columns, ALL, an ordering operator. Golden `a368_any_around`.
+
+## An EXISTS over values of the queries around only is an InitPlan (agent 368, cand/a368-34, 2026-12-27)
+
+`(SELECT count(*) FROM h a, w b WHERE NOT EXISTS (SELECT 1 FROM u z WHERE z.x = g.id) AND 10 / (b.id - 2) + a.id > 0)`, g from the query around, became an anti join, and the division failed where 18.6 has asked the EXISTS before any row. convert_EXISTS_sublink_to_join wants a column of the very query the EXISTS stands in
+(contain_vars_of_level); `exists_join` took any value passed in. Golden `a368_exists_around`.
+Inside another EXISTS (`EXISTS (.. o WHERE o.user_id = u.id AND NOT EXISTS (.. b WHERE b.user_id = u.id))`) the inner one is no join of o's query; it joins u once the outer one is joined, as pull_up_sublinks goes on with a join's own conditions (`exists_join`, second pass; EXISTS only, not IN). **Open**: in a LATERAL item whose EXISTS reads the lateral row alone, 18.6 asks it in that row's own scan, ours in the item (same rows).
+The outer one may be over a join, a function or VALUES (`sub_join`): its `split` took a condition with any sub-select for a volatile one (`Expr::is_volatile`), and such an EXISTS, no join inside any more, ran once a row (found by agent 373; after a lock wait the rows were others too). It looks into the sub-select now, so
+`(SELECT max(..) .. = u.v) > 0` beside a join goes with the join's conditions as well.
+A planned LEFT JOIN whose sides were swapped has a projection over it, the condition without a column above that: it is brought below again.
+(contain_vars_of_level); `exists_join` took any value passed in. Golden `a368_exists_around`. **Open**: in a LATERAL item whose EXISTS reads the lateral row alone, 18.6 asks it in that row's own scan, ours in the item (same rows).
+Until that is decided its scan isn't given the classes with outer values (`subplan_classes`): of a policy `tenant = current_setting(..)` and `q.tenant = u.tenant` they made two clauses that read u, the pull-up took both into the join, and the scan, which puts a policy's clause back in its place, failed (XX000), or under a NOT EXISTS lost it and read the rows it hides (found by rv-a368-4). It waits,
+and gets them with the sub-select it is in, once the level around that is planned (`level_classes`). In a function's body no level around is planned: there it goes without. And `rhs_scan` makes no join's side of a scan that would lose a policy's
+clause, whatever took it there. Golden `a368_policy_nested_exists`.
+Until that is decided its scan isn't given the classes with outer values (`subplan_classes`): of a policy `tenant = current_setting(..)` and `q.tenant = u.tenant` they made two clauses that read u, the pull-up took both into the join, and the scan, which puts a policy's clause back in its place, failed (XX000; found by rv-a368-4). It waits,
+and gets them with the sub-select it is in, once the level around that is planned (`level_classes`). In a function's body no level around is planned: there it goes without. Golden `a368_policy_nested_exists`.

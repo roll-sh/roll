@@ -264,8 +264,22 @@ fn joined_quals(parts: Vec<Expr>, anti: bool) -> (Vec<Expr>, Vec<Expr>) {
     })
 }
 
-/// The scan as the right side of the join: its own quals only, its path chosen again.
-fn rhs_scan(s: &ScanPlan, filter: Option<Expr>) -> Plan {
+/// The scan as the right side of the join: its own quals only, its path chosen again. None: a clause of a policy's
+/// (`ScanPlan::secured`) would go with the join's. Whatever made it read the row around, the scan's other conditions
+/// would see the rows it hides, so the sub-select is no join then.
+fn rhs_scan(s: &ScanPlan, filter: Option<Expr>) -> Option<Plan> {
+    if let Some(levels) = &s.secured {
+        let parts = |f: &Option<Expr>| {
+            let mut parts = Vec::new();
+            f.iter().for_each(|f| conjuncts(f.clone(), &mut parts));
+            parts
+        };
+        let (had, has) = (parts(&s.filter), parts(&filter));
+        let on = |l: &[Expr], q: &Expr| l.iter().any(|x| x.same_as(q));
+        if levels.iter().flatten().any(|q| on(&had, q) && !on(&has, q)) {
+            return None;
+        }
+    }
     let mut s = s.clone();
     s.filter = filter;
     // (A LIMIT pushed into the scan went with the EXISTS's LIMIT.)
@@ -273,7 +287,7 @@ fn rhs_scan(s: &ScanPlan, filter: Option<Expr>) -> Plan {
     s.index = None;
     s.reverse = false;
     s.access = Access::Unplanned;
-    Plan::Scan(Box::new(s))
+    Some(Plan::Scan(Box::new(s)))
 }
 
 /// The subquery's one FROM item as a join's right side: a table scan, or the member scans
@@ -292,7 +306,7 @@ fn sub_rel(p: &Plan, anti: bool) -> Option<(Vec<Expr>, Plan, Vec<crate::types::D
     if let Some(s) = plain_scan(p) {
         let (corr, local) = split(s);
         let types = s.table.columns.iter().map(|c| c.ty.clone()).collect();
-        return Some((corr, rhs_scan(s, and_all(local)), types, s.limit.is_some()));
+        return Some((corr, rhs_scan(s, and_all(local))?, types, s.limit.is_some()));
     }
     // A system catalog: the same.
     if let Plan::SysScan { table, filter, alias, mark, .. } = p {
@@ -422,7 +436,7 @@ fn sub_rel(p: &Plan, anti: bool) -> Option<(Vec<Expr>, Plan, Vec<crate::types::D
                 None => s.table.columns[..w].iter().map(|c| c.ty.clone()).collect(),
             };
         }
-        let scan = rhs_scan(s, and_all(local));
+        let scan = rhs_scan(s, and_all(local))?;
         members.push(Arc::new(match proj {
             Some(exprs) => Plan::Project {
                 input: Arc::new(scan),
@@ -495,7 +509,7 @@ fn barrier_corr(p: &Plan) -> Option<(Vec<Expr>, Plan)> {
                 return None;
             }
             let (corr, local): (Vec<Expr>, Vec<Expr>) = parts.into_iter().partition(reads_outer);
-            Some((corr, rhs_scan(s, and_all(local))))
+            Some((corr, rhs_scan(s, and_all(local))?))
         }
         _ => None,
     }
@@ -526,7 +540,7 @@ fn sub_join(p: &Plan) -> Option<(Vec<Expr>, Plan)> {
         for q in parts {
             if clean(&q) || own_sublinks(&q) {
                 local.push(q);
-            } else if reads_outer(&q) && !deep_outer(&q) && !q.is_volatile() && joins_with_sublinks(&q) {
+            } else if reads_outer(&q) && !deep_outer(&q) && !crate::sql::explain::expr_volatile_deep(&q) && joins_with_sublinks(&q) {
                 out.push(q.shift_cols(off as isize));
             } else {
                 return None;
@@ -556,7 +570,7 @@ fn sub_join(p: &Plan) -> Option<(Vec<Expr>, Plan)> {
                     None => None,
                 };
                 Some(if out.len() > n {
-                    rhs_scan(s, local)
+                    rhs_scan(s, local)?
                 } else {
                     Plan::Scan(Box::new(s.clone()))
                 })
@@ -781,7 +795,7 @@ fn unparameterized(p: &Plan) -> Option<Plan> {
                     None => None,
                 };
                 Some(if moved.len() > n {
-                    rhs_scan(s, local)
+                    rhs_scan(s, local)?
                 } else {
                     p.clone()
                 })
@@ -1082,6 +1096,26 @@ fn exists_join(
             _ => break,
         }
     }
+    // (The sub-select is planned: an outer join whose sides were swapped has a projection over it that puts its columns back in order,
+    // and a condition over none of them stands above that. Below it, it is the join tree's again.)
+    let lowered = match p {
+        Plan::Filter { input, pred } => match &**input {
+            // (NULLs stand for the columns of a join that was taken out, `remove_useless_joins`.)
+            Plan::Project { input, exprs }
+                if exprs.iter().all(|e| matches!(e, Expr::Col(..) | Expr::Const(..)))
+                    && pred.columns().iter().all(|&c| matches!(exprs.get(c), Some(Expr::Col(..)))) =>
+            {
+                let at = |i: usize| match &exprs[i] {
+                    Expr::Col(c, _) => *c,
+                    _ => unreachable!(),
+                };
+                Some(Plan::Filter { input: input.clone(), pred: pred.clone().remap_cols(&at) })
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let p = lowered.as_ref().unwrap_or(p);
     // EXISTS over a semi / anti join whose right side doesn't read the left one (a NOT
     // EXISTS in the subquery's WHERE that reads only the outer query): that sublink joins
     // the outer query itself (pull_up_sublinks with the outer rels available), then the
@@ -1148,6 +1182,8 @@ fn exists_join(
     let (corr, rhs, _, scan_limited) = match rel {
         Some(x) => x,
         None => {
+            // (A join's WHERE holds such an EXISTS too, on one of its scans.)
+            let _g = crate::scoped::set(&EXISTS_SUBLINKS, true, "sublink::EXISTS_SUBLINKS");
             let (corr, rhs) = sub_join(p)?;
             (corr, rhs, Vec::new(), false)
         }
@@ -1155,8 +1191,14 @@ fn exists_join(
     if scan_limited && !limited {
         return None;
     }
-    // Uncorrelated: it stays an InitPlan. (A sub-select's own volatility counts.)
-    if corr.is_empty() || corr.iter().any(crate::sql::explain::expr_volatile_deep) {
+    // Uncorrelated: it stays an InitPlan. (A sub-select's own volatility counts.) So does one that is passed values of the
+    // queries around only: its WHERE has no column of the query it stands in (contain_vars_of_level(whereClause, 1)).
+    let of_level = |e: &Expr| {
+        let mut any = false;
+        e.walk(&mut |x| any |= matches!(x, Expr::Outer(1, k, _) if sub.params.get(*k).is_none_or(|p| !p.columns().is_empty())));
+        any
+    };
+    if !corr.iter().any(of_level) || corr.iter().any(crate::sql::explain::expr_volatile_deep) {
         return None;
     }
     let nleft = width(plan);
@@ -1187,6 +1229,35 @@ fn exists_join(
         .into_iter()
         .map(|e| outer_to_params(e.shift_cols(nleft as isize), &sub.params))
         .collect::<Option<_>>()?;
+    // (pull_up_sublinks_qual_recurse goes on with the join's own conditions: an EXISTS among them about its left side alone, which
+    // was no join inside the sub-select, joins that side now. Under an anti join only the right side is offered.)
+    let (mut left, mut cond) = (None, cond);
+    if !anti && cond.len() > 1 {
+        let mut rest = Vec::with_capacity(cond.len());
+        for e in cond {
+            let inner = match &e {
+                Expr::Subquery(s) if s.kind == SubqueryKind::Exists => Some((s, false)),
+                Expr::Not(x) => match &**x {
+                    Expr::Subquery(s) if s.kind == SubqueryKind::Exists => Some((s, true)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let cols = e.columns();
+            let joined = inner
+                .filter(|(s, _)| s.joined != Joined::No && !cols.is_empty() && cols.iter().all(|&c| c < nleft))
+                .and_then(|(s, anti)| exists_join(cat, left.as_ref().unwrap_or(plan), s, anti, &[]));
+            match joined {
+                Some(j) => left = Some(j),
+                None => rest.push(e),
+            }
+        }
+        cond = rest;
+    }
+    if cond.is_empty() {
+        return None;
+    }
+    let plan = left.as_ref().unwrap_or(plan);
     let nright = width(&rhs);
     // (A semi join's clauses are equivalence classes: one equating an outer column with a
     // column the subquery fixes to a constant fixes the outer one too, and goes.)
