@@ -1125,7 +1125,7 @@ impl Upgrade<'_, '_> {
             }
             for (name, def) in &mut n.checks {
                 let made = d.con_oids.iter().find(|c| c.0 == *name).map_or(d.oid, |c| c.1);
-                self.one(d.owner, made, &what, Shape::At(Place::Domain(&d.base)), def)?;
+                self.one(d.owner, made, &what, Shape::At(Place::Domain(&d.base, d.over())), def)?;
             }
             self.cat.domains.insert(n.oid, Arc::new(n));
         }

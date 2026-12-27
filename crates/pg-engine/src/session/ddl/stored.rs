@@ -1816,7 +1816,7 @@ impl Ddl<'_, '_> {
             }
             let mut nd = (*cur).clone();
             for (_, c) in nd.checks.iter_mut().filter(|(_, c)| hit_def(c)) {
-                if let Some(new) = self.follow_at(before, changes, Place::Domain(&d.base), Place::Domain(&cur.base), c)? {
+                if let Some(new) = self.follow_at(before, changes, Place::Domain(&d.base, d.over()), Place::Domain(&cur.base, cur.over()), c)? {
                     *c = new;
                 }
             }
@@ -2697,8 +2697,8 @@ impl Ddl<'_, '_> {
         let printed = |place: Place, d: &crate::catalog::Def| def_text(self.ctx, place, d, false);
         let mut out = Vec::new();
         for d in self.cat.domains.values() {
-            for (i, (_, c)) in d.checks.iter().enumerate().filter(|(_, c)| reads(Place::Domain(&d.base), &c.1)) {
-                out.push((RowReader::Domain(d.oid, i), printed(Place::Domain(&d.base), c)?));
+            for (i, (_, c)) in d.checks.iter().enumerate().filter(|(_, c)| reads(Place::Domain(&d.base, d.over()), &c.1)) {
+                out.push((RowReader::Domain(d.oid, i), printed(Place::Domain(&d.base, d.over()), c)?));
             }
         }
         for t in self.cat.tables.values().filter(|t| t.oid != own) {
@@ -2760,7 +2760,7 @@ impl Ddl<'_, '_> {
             match at {
                 RowReader::Domain(oid, i) => {
                     let Some(d) = self.cat.domains.get(&oid).cloned() else { continue };
-                    let new = self.store_printed(Place::Domain(&d.base), text)?;
+                    let new = self.store_printed(Place::Domain(&d.base, d.over()), text)?;
                     let mut d = (*d).clone();
                     d.checks[i].1 = new;
                     self.cat.domains.insert(oid, Arc::new(d));

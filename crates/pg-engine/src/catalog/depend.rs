@@ -983,7 +983,7 @@ fn derived_depends(ctx: &ExecCtx, cat: &Arc<Catalog>, scope: Option<&Scope>) -> 
         for (i, (_, sql)) in d.checks.iter().enumerate() {
             let con = (CONSTRAINT, domain_constraint_oid(d, i), 0);
             out.add(con, me, 'a');
-            for r in def_refs(ctx, cat, Place::Domain(&d.base), sql) {
+            for r in def_refs(ctx, cat, Place::Domain(&d.base, d.over()), sql) {
                 out.add(con, r, 'n');
             }
         }

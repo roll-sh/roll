@@ -2386,7 +2386,7 @@ pub(crate) fn print_at<'b, 'a>(
         let value = ["VALUE".to_string()];
         let operands = ["a".to_string(), "b".to_string()];
         let cols: &[String] = match place {
-            Place::Domain(_) => &value,
+            Place::Domain(..) => &value,
             Place::Exclude(_) => &operands,
             _ => &[],
         };

@@ -166,19 +166,21 @@ fn tree_here(b: &mut Binder, place: Place, n: &Node) -> Option<String> {
             rels.push(rel);
         }
     }
-    if let Place::Domain(base) = place {
+    if let Place::Domain(base, over) = place {
         // (VALUE is a CoerceToDomainValue of the base type.)
         let q = tr.q();
         let c = q.next_col;
         q.next_col += 1;
         let node = format!(
             "{{COERCETODOMAINVALUE :typeId {} :typeMod {} :collation {} :location -1}}",
-            base.oid(),
-            base.typmod(),
+            over.unwrap_or_else(|| base.oid()),
+            if over.is_some() { -1 } else { base.typmod() },
             type_collation(base)
         );
         q.domain_value = Some((c, node));
-        rels.push(derived_rel("", &[OutCol::new("value", base.clone())], c));
+        let mut value = OutCol::new("value", base.clone());
+        value.domain = over;
+        rels.push(derived_rel("", &[value], c));
     }
     tr.b.level().scope = Scope { rels };
     let e = tr
