@@ -1268,7 +1268,8 @@ fn pick(a: &[Value], c: &FnCtx, better: std::cmp::Ordering) -> Value {
             None => x.cmp_total(y),
         },
     };
-    let first = o == better || (o == Ordering::Equal && matches!(ty, T::Text | T::Bpchar(_) | T::Tid));
+    // (Of two equal ones text_larger takes the second, bpchar_larger the first.)
+    let first = o == better || (o == Ordering::Equal && matches!(ty, T::Bpchar(_) | T::Tid));
     if first { a[0].clone() } else { a[1].clone() }
 }
 
