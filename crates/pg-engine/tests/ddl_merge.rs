@@ -646,7 +646,8 @@ fn an_owners_revokes_leave_no_ring_of_grants() {
 }
 
 /// tools/damaged-tables.sql lists what doesn't come from the owner, a ring once, and its statements end it, none of them with
-/// an error: self grants and rings (left here by a membership that is gone), and a column's right by the table's option.
+/// an error: self grants and rings (left here by a membership that is gone), a column's right by the table's option, and a
+/// foreign data wrapper's, which can't be given to who isn't a superuser.
 #[test]
 fn damaged_tables_lists_rights_without_a_basis_and_what_ends_them() {
     let dir = tempfile::tempdir().unwrap();
@@ -655,11 +656,11 @@ fn damaged_tables_lists_rights_without_a_basis_and_what_ends_them() {
     for r in ["ann", "bob", "car", "dan", "vow", "grp"] {
         run(&mut c, &format!("CREATE ROLE {r}"));
     }
-    run(&mut c, "GRANT grp TO bob; CREATE TABLE x(a int, \"b c\" int); CREATE SCHEMA evil; CREATE FUNCTION evil.format(text, VARIADIC text[]) RETURNS text LANGUAGE sql AS 'SELECT NULL'; ALTER TABLE x OWNER TO ann");
+    run(&mut c, "GRANT grp TO bob; CREATE FOREIGN DATA WRAPPER w; CREATE TABLE x(a int, \"b c\" int); CREATE SCHEMA evil; CREATE FUNCTION evil.format(text, VARIADIC text[]) RETURNS text LANGUAGE sql AS 'SELECT NULL'; ALTER TABLE x OWNER TO ann");
     for (by, what, to) in [("ann", "SELECT, UPDATE", "bob, grp"), ("ann", "SELECT (\"b c\")", "bob, grp"), ("bob", "SELECT", "car, bob, dan"), ("bob", "UPDATE", "car"), ("bob", "SELECT (\"b c\")", "bob, dan"), ("dan", "SELECT", "car"), ("car", "SELECT, UPDATE", "vow")] {
         run(&mut c, &format!("SET ROLE {by}; GRANT {what} ON x TO {to} WITH GRANT OPTION; RESET ROLE"));
     }
-    run(&mut c, "SET ROLE bob; GRANT SELECT (a) ON x TO dan; SET ROLE ann; REVOKE ALL ON x FROM bob; RESET ROLE; REVOKE grp FROM bob; SET ROLE ann; REVOKE ALL ON x FROM grp; RESET ROLE; SET search_path = evil, public, pg_catalog");
+    run(&mut c, "SET ROLE bob; GRANT SELECT (a) ON x TO dan; SET ROLE ann; REVOKE ALL ON x FROM bob; GRANT UPDATE ON x TO bob; RESET ROLE; GRANT USAGE ON FOREIGN DATA WRAPPER w TO bob, grp WITH GRANT OPTION; SET ROLE bob; GRANT USAGE ON FOREIGN DATA WRAPPER w TO car; RESET ROLE; REVOKE ALL ON FOREIGN DATA WRAPPER w FROM bob; REVOKE grp FROM bob; SET ROLE ann; REVOKE ALL ON x FROM grp; RESET ROLE; REVOKE ALL ON FOREIGN DATA WRAPPER w FROM grp; SET search_path = evil, public, pg_catalog");
     let script = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tools/damaged-tables.sql")).unwrap();
     let rights = script.split("\\if :{?rights}").next().unwrap();
     let mut listed = || -> Vec<String> {
@@ -673,10 +674,11 @@ fn damaged_tables_lists_rights_without_a_basis_and_what_ends_them() {
     let found = listed();
     let what: Vec<&str> = found.iter().map(|l| l.split(": ").next().unwrap()).collect();
     assert_eq!(what, [
-        "SELECT on COLUMN public.x (\"b c\") for bob, granted by bob (with it go 1 more)",
+        "SELECT on COLUMN public.x (\"b c\") for bob, dan, granted by bob",
         "SELECT on COLUMN public.x (a) for dan, granted by bob",
-        "SELECT on TABLE public.x for bob, granted by bob (with it go 4 more)",
+        "SELECT on TABLE public.x for bob, car, dan, granted by bob (with it go 2 more)",
         "UPDATE on TABLE public.x for car, granted by bob (with it go 1 more)",
+        "USAGE on FOREIGN DATA WRAPPER w for car, granted by bob",
     ]);
     let ends: Vec<String> = found.iter().map(|l| l.split_once(": ").unwrap().1.to_string()).collect();
     let mut c2 = srv.connect("postgres");
@@ -684,7 +686,22 @@ fn damaged_tables_lists_rights_without_a_basis_and_what_ends_them() {
         run(&mut c2, sql);
     }
     assert_eq!(listed(), Vec::<String>::new());
-    assert_eq!(ask(&mut c2, "SELECT relacl, (SELECT count(attacl) FROM pg_attribute WHERE attrelid = c.oid) FROM pg_class c WHERE relname = 'x'"), "{ann=arwdDxtm/ann}|0");
+    assert_eq!(ask(&mut c2, "SELECT relacl, (SELECT count(attacl) FROM pg_attribute WHERE attrelid = c.oid) FROM pg_class c WHERE relname = 'x'"), "{ann=arwdDxtm/ann,bob=w/ann}|0", "bob keeps what the owner gave");
+    // The rest of it (indexes made on an empty table: a build has only pg_catalog on its path): a function that finds another by the caller's search_path only is no error, nor a broken one, and the
+    // indexes after it are looked at.
+    run(&mut c2, "CREATE FUNCTION public.g(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1 + 1'");
+    for (f, body) in [("f", "g($1)"), ("bad", "$1")] {
+        run(&mut c2, &format!("CREATE FUNCTION public.{f}(int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS 'BEGIN RETURN {body}; END'"));
+    }
+    run(&mut c2, "CREATE TABLE z(a int, s int GENERATED ALWAYS AS (f(a)) STORED); CREATE INDEX z1 ON z(f(a)); CREATE UNIQUE INDEX z2 ON z(a) WHERE f(a) > 3; CREATE INDEX z0 ON z(bad(a)); INSERT INTO z SELECT generate_series(1, 50)");
+    run(&mut c2, "CREATE OR REPLACE FUNCTION public.bad(int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS 'BEGIN RETURN nope($1); END'");
+    run(&mut c2, "VACUUM z");
+    let whole: Vec<&str> = script.lines().filter(|l| !l.trim_start().starts_with('\\')).collect();
+    let said: Vec<String> = c2.simple_query(&whole.join("\n")).unwrap().into_iter().filter_map(|e| match e {
+        Event::Error(f) | Event::Notice(f) => Some(f.message),
+        Event::Result { .. } => None,
+    }).collect();
+    assert_eq!(said, ["entries: z0 of z: function nope(integer) does not exist"]);
     drop((c, c2));
     engine.shutdown();
 }
