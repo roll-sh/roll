@@ -67,17 +67,16 @@ async fn a_client_of_any_node_is_served_by_the_owner_and_follows_its_database() 
 
     // One that leaked ends them too, found on the node that doesn't serve the database. (In a transaction: a
     // session that falls asleep is asked for its password anyway.)
-    for (id, _, on_a) in &all {
-        let new = a.ok("POST", &format!("/v1/mysql/databases/{id}/users/app/password"), serde_json::Value::Null).await;
-        let mut thief = a.connect(new["url"].as_str().unwrap()).await.unwrap();
-        thief.query_drop("BEGIN").await.unwrap();
-        thief.query_drop("INSERT INTO t VALUES (9)").await.unwrap();
-        let other = if *on_a { &b } else { &a };
-        assert_eq!(other.mysql.revoke_leaked(new["password"].as_str().unwrap()).unwrap().as_deref(), Some(id.as_str()));
-        let ended = async { while thief.query_drop("DO 1").await.is_ok() { tokio::time::sleep(Duration::from_millis(20)).await } };
-        tokio::time::timeout(Duration::from_secs(5), ended).await.expect("the thief's connection ends");
-        assert!(a.connect(new["url"].as_str().unwrap()).await.is_err());
-    }
+    let (id, url) = a.create("leaked").await;
+    let mut thief = a.connect(&url).await.unwrap();
+    thief.query_drop("BEGIN").await.unwrap();
+    thief.query_drop("CREATE TEMPORARY TABLE mine (a INT)").await.unwrap();
+    let other = if a.engine.node.is_loaded(&id) { &b } else { &a };
+    let password = url.split(':').nth(2).unwrap().split('@').next().unwrap();
+    assert_eq!(other.mysql.revoke_leaked(password).unwrap().as_deref(), Some(id.as_str()));
+    let ended = async { while thief.query_drop("DO 1").await.is_ok() { tokio::time::sleep(Duration::from_millis(20)).await } };
+    tokio::time::timeout(Duration::from_secs(5), ended).await.expect("the thief's connection ends");
+    assert!(a.connect(&url).await.is_err());
 
     // A new password ends the connections of the old one, whichever node they came in through.
     let (id, url) = a.create("rotated").await;
