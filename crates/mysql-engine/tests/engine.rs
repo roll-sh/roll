@@ -328,9 +328,19 @@ async fn a_statement_that_needs_too_much_fails_alone() {
     assert_eq!(c.run(&format!("{rows} SELECT COUNT(*) FROM r")).await, "3000");
 }
 
+/// Ends a statement when it is dropped. A test that fails while a long call goes on would wait for it: the
+/// runtime doesn't stop before its threads do.
+struct Ends(mysql_engine::Killer);
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        self.0.kill_query();
+    }
+}
+
 /// What functions make counts as their statement's memory, wherever it is evaluated, and goes with it. A
-/// call that takes long ends with its statement.
-#[tokio::test(flavor = "multi_thread")]
+/// call that takes long ends with its statement, and others go on beside it on the same worker thread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn functions_take_from_their_statement() {
     let s = Server::with(|o| o.statement_most = 8 << 20).await;
     let mut c = s.connect(Some("test")).await;
@@ -353,7 +363,10 @@ async fn functions_take_from_their_statement() {
     // One after the other they fit, and so do parts of one value.
     assert_eq!(c.run("SELECT LENGTH(REPEAT(id, 3000000)), LENGTH(REPEAT(id + 1, 3000000)), LENGTH(REPEAT(id + 2, 3000000)) FROM t").await, "3000000|3000000|3000000\n3000000|3000000|3000000");
 
-    let objects = |k: &str| list(&format!("{{\"{k}\":1}}"), 15_000);
+    // Ten thousand million pairs, and more characters than that: long on every machine.
+    let s = Server::start().await;
+    s.connect(Some("test")).await.run("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1)").await;
+    let objects = |k: &str| list(&format!("{{\"{k}\":1}}"), 100_000);
     for sql in [
         format!("SELECT JSON_OVERLAPS({}, {})", objects("a"), objects("b")),
         // (Each is the last one there.)
@@ -361,14 +374,57 @@ async fn functions_take_from_their_statement() {
         "SELECT REPEAT('a', 1000000) LIKE CONCAT('%', REPEAT('a', 30000), '_b%')".into(),
     ] {
         let (mut c, asked) = (s.connect(Some("test")).await, sql.clone());
-        let killer = c.0.killer();
+        let killer = Ends(c.0.killer());
         let running = tokio::spawn(async move { c.run(&asked).await });
+        let beat = tokio::spawn(async {
+            let (mut last, mut longest) = (std::time::Instant::now(), std::time::Duration::ZERO);
+            for _ in 0..100 {
+                tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+                longest = longest.max(last.elapsed());
+                last = std::time::Instant::now();
+            }
+            longest
+        });
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         assert!(!running.is_finished(), "{sql} is over too soon to say anything");
+        // (If it kept its thread, the beat would stand still until the call is over.)
+        let longest = tokio::time::timeout(std::time::Duration::from_secs(20), beat).await.expect("the call has the only thread").unwrap();
+        assert!(longest.as_millis() < 1000, "{sql} held its thread for {longest:?}");
         let began = std::time::Instant::now();
-        killer.kill_query();
+        drop(killer);
         assert!(running.await.unwrap().starts_with("1317 "), "{sql}");
         assert!(began.elapsed().as_secs() < 2, "{sql} went on for {:?}", began.elapsed());
+    }
+}
+
+/// With a long call for every worker thread, and more, others are answered, a time limit ends one of them, and
+/// so does KILL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn long_calls_leave_the_threads_to_others() {
+    let s = Server::start().await;
+    let list = |k: &str| format!("CONCAT('[', REPEAT('{{\"{k}\":1}},', 100000), '{{\"{k}\":1}}]')");
+    let long = format!("SELECT JSON_OVERLAPS({}, {})", list("a"), list("b"));
+    let mut calls = Vec::new();
+    for _ in 0..8 {
+        let (mut c, sql) = (s.connect(Some("test")).await, long.clone());
+        calls.push((Ends(c.0.killer()), tokio::spawn(async move { c.run(&sql).await })));
+    }
+    let mut other = s.connect(Some("test")).await;
+    let mut slowest = std::time::Duration::ZERO;
+    for _ in 0..60 {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let began = std::time::Instant::now();
+        assert_eq!(other.run("SELECT 1").await, "1");
+        slowest = slowest.max(began.elapsed());
+    }
+    assert!(slowest.as_millis() < 1000, "SELECT 1 took {slowest:?}");
+    let began = std::time::Instant::now();
+    assert!(other.run(&format!("SET max_execution_time = 200; {long}")).await.contains("3024 "));
+    assert!(began.elapsed().as_secs() < 5, "a limit of 0.2 s ended it after {:?}", began.elapsed());
+    assert!(calls.iter().all(|c| !c.1.is_finished()), "they are to go on meanwhile");
+    let running: Vec<_> = calls.into_iter().map(|(_, c)| c).collect();
+    for c in running {
+        assert!(c.await.unwrap().starts_with("1317 "));
     }
 }
 
@@ -653,10 +709,18 @@ async fn a_constant_beside_a_column_of_years_is_a_year() {
         ("NULLIF(y, 1) IS NULL", "2001"),
         ("i = 1 AND 0.5 = ANY (SELECT y FROM t)", "2001"),
         ("CASE y WHEN 1 THEN 1 END", "-"),
+        ("y = (SELECT 1)", "2001"),
+        ("(SELECT y) = 1", "2001"),
+        ("y IN (SELECT 1)", "2001"),
+        ("y <> ALL (SELECT 1)", "0000,1999,2002,2069"),
+        ("y IN (SELECT 1 UNION SELECT 5)", "-"),
+        ("y = (SELECT 1 LIMIT 0)", "-"),
     ] {
         let got = c.run(&format!("SELECT COALESCE(GROUP_CONCAT(y ORDER BY y), '-') FROM t WHERE {which}")).await;
         assert_eq!(got, years, "{which}");
     }
+    // One that was computed is a number.
+    assert_eq!(c.run("SELECT MAX(y) = 2001, MAX(y) = 1 FROM t WHERE y < 2002; SELECT y FROM t GROUP BY y HAVING MAX(y) = 1; SELECT y FROM t GROUP BY y HAVING y = 1").await, "1|0\n2001");
     assert_eq!(c.run("PREPARE p FROM 'SELECT y FROM t WHERE y = ?'; SET @a = 1; EXECUTE p USING @a").await.lines().last(), Some("2001"));
 }
 
@@ -1131,3 +1195,14 @@ async fn a_savepoint_from_before_the_first_read() {
     c.run("BEGIN; SAVEPOINT s; UPDATE u SET v = 2 WHERE id = 1; ROLLBACK TO s").await;
     assert_eq!(other.run("SELECT v FROM u WHERE id = 1 FOR UPDATE NOWAIT").await, "1");
 }
+/// Rows of a megabyte go from a query into a table a few at a time, however many there are.
+#[tokio::test]
+async fn large_rows_are_inserted_from_a_query() {
+    let s = Server::with(|o| o.statement_most = 32 << 20).await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, b LONGTEXT)").await;
+    let rows = "WITH RECURSIVE q AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM q WHERE n < 100)";
+    assert_eq!(c.run(&format!("INSERT INTO t {rows} SELECT n, REPEAT(CHAR(65 + n % 26), 1000000) FROM q")).await, "ok 100");
+    assert_eq!(c.run("SELECT COUNT(*), SUM(LENGTH(b)) FROM t").await, "100|100000000");
+}
+

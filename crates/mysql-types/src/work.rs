@@ -21,14 +21,22 @@ pub trait Host: Send + Sync {
     /// Before so many bytes are taken: the client's error when there isn't so much.
     fn take(&self, bytes: usize) -> Result<()>;
     fn give(&self, bytes: usize);
-    /// Now and then in a long call: an error ends it.
+    /// Now and then in a long call: an error ends it, and it may take a while when others go first.
     fn tick(&self) -> Result<()>;
+    /// The statement gave its thread to others just now.
+    fn rested(&self) {}
+    /// Before something that takes long and can't ask: others have the thread meanwhile.
+    fn aside(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
-/// A step is some nanoseconds of work: these are a few milliseconds.
-const EVERY: usize = 1 << 18;
-/// Smaller values aren't counted: a statement's text and tree take as much for each of them.
-pub const LARGE: usize = 1 << 10;
+/// A step is some nanoseconds of work, so these are a millisecond at most, and fifty in a debug build,
+/// where some steps take a microsecond.
+const EVERY: usize = 1 << 15;
+/// Smaller values aren't counted here: a call's own tree is about as large, and whoever keeps many of them
+/// counts its rows.
+pub const LARGE: usize = 256;
 
 /// For nobody, it counts nothing and never ends: constants in tests, what the server makes itself.
 #[derive(Default)]
@@ -68,6 +76,21 @@ impl Work {
     fn tick(&mut self) -> Result<()> {
         self.steps = 0;
         self.host.as_ref().map_or(Ok(()), |h| h.tick())
+    }
+
+    pub fn aside(&self) -> Result<()> {
+        self.host.as_ref().map_or(Ok(()), |h| h.aside())
+    }
+
+    pub fn rested(&self) {
+        if let Some(h) = &self.host {
+            h.rested();
+        }
+    }
+
+    /// Now, whatever was counted: after something that isn't in steps.
+    pub fn ask(&mut self) -> Result<()> {
+        self.tick()
     }
 
     /// Nothing yet: what is to grow.

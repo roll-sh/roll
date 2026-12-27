@@ -11,6 +11,7 @@ mod join;
 mod scan;
 mod sort;
 pub mod spill;
+pub mod turns;
 mod window;
 pub mod work;
 
@@ -91,6 +92,7 @@ impl<'a> Cx<'a> {
         if self.since.elapsed() >= SLICE {
             tokio::task::yield_now().await;
             self.since = Instant::now();
+            self.env.work.rested();
         }
         Ok(())
     }

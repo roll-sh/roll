@@ -51,6 +51,8 @@ pub struct Engine {
     pub(crate) user_locks: Arc<Names>,
     pub(crate) processes: Processes,
     pub(crate) room: Option<Arc<dyn Room>>,
+    /// Its function calls that take long.
+    pub(crate) turns: Arc<crate::exec::turns::Turns>,
     pub(crate) status: Status,
 }
 
@@ -82,6 +84,7 @@ impl Engine {
             user_locks: Arc::new(Names::new("User lock")),
             processes: Processes::new(options.sleepers),
             room: options.room,
+            turns: Arc::default(),
             status: Status::default(),
         }))
     }
