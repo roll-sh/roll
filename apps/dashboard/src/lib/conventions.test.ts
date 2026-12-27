@@ -370,6 +370,7 @@ const ENTRY_ALLOWED = new Set([
   "@/lib/head",
   "@/lib/prefetch",
   "@/lib/public-pages",
+  "@/lib/repo-in-project",
   "@/lib/roll-api",
   "@/lib/search",
   // roll code's early GETs and short ids, not its client (code-api.ts loads with the code pages).

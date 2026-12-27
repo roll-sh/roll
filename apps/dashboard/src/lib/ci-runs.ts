@@ -165,17 +165,18 @@ export function actionRefusal(e: unknown, action: "cancel" | "rerun"): string | 
 }
 
 export const STATUSES: RunStatus[] = ["queued", "running", "success", "failure", "skipped", "cancelled"];
+export const STATUS_LABEL: Record<RunStatus, string> = { queued: "Waiting", running: "Running", success: "Passed", failure: "Failed", skipped: "Skipped", cancelled: "Cancelled" };
 export const STAGES: RunStage[] = ["change", "queue", "main", "probe", "look"];
-export const STAGE_LABEL: Record<RunStage, string> = { change: "change", queue: "merge queue", main: "default branch", probe: "probe", look: "second look" };
+export const STAGE_LABEL: Record<RunStage, string> = { change: "On a pull request", queue: "In the queue", main: "After landing", probe: "Testing the base", look: "Second look" };
 
-/** What a run was for, in a few words: "change #12", "merge queue: #3, #4", "default branch". */
+/** What a run was for, in a few words: "pull request #12", "in the queue with #3, #4", "after #3 landed". */
 export function runFor(r: Pick<Run, "stage" | "change" | "changes">): string {
   const nums = r.changes.map((n) => `#${n}`).join(", ");
-  if (r.stage === "change") return r.change?.number ? `change #${r.change.number}` : nums ? `change ${nums}` : "a change";
-  if (r.stage === "queue") return nums ? `merge queue: ${nums}` : "merge queue";
+  if (r.stage === "change") return r.change?.number ? `pull request #${r.change.number}` : nums ? `pull request ${nums}` : "a pull request";
+  if (r.stage === "queue") return nums ? `in the queue with ${nums}` : "in the queue";
   if (r.stage === "look") return nums ? `second look at ${nums}` : "a second look";
-  if (r.stage === "main") return nums ? `default branch after ${nums}` : "default branch";
-  return "probe of the base";
+  if (r.stage === "main") return nums ? `after ${nums} landed` : "on the default branch";
+  return "to test the base";
 }
 
 /** A CI tab filter from the page's search params, as the API takes it (unknown values dropped). */

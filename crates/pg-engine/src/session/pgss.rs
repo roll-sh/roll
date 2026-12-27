@@ -200,7 +200,7 @@ impl Session {
                 let target = target_rel(n).and_then(|rv| {
                     let cat = self.state.db.catalog();
                     let schema = (!rv.schemaname.is_empty()).then_some(rv.schemaname.as_str());
-                    match cat.lookup(schema, &rv.relname, &self.state.search_path()).ok()?? {
+                    match cat.lookup(schema, &rv.relname, &self.state.lookup_path(&cat)).ok()?? {
                         crate::catalog::Relation::Table(t) => Some((t.oid, t.temporary)),
                         _ => None,
                     }

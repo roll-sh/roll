@@ -53,7 +53,7 @@ function untouched({ created_at, endpoint }: Branch, numbers: OrNone<Series> | u
 
 export function Overview() {
   const { card } = useOpenCard();
-  const { db, branch } = useDb();
+  const { db, branch, draft } = useDb();
   const { asked, go } = usePageAddress();
   const at = branchPath(card.ref, branch.id);
   const usual = useUsual(at, branch.created_at);
@@ -85,7 +85,7 @@ export function Overview() {
   const sizes = (own ? [branch] : db.branches).map((b) => b.storage_bytes);
   const stored = sizes.includes(null) ? "Stored" : `${formatBytes(sizes.reduce<number>((n, b) => n + b!, 0))} stored`;
 
-  if (db.branches.length === 1 && untouched(branch, numbers.value))
+  if (db.branches.length === 1 && !draft && untouched(branch, numbers.value))
     return (
       <div className="pg-overview">
         <First />

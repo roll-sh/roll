@@ -202,7 +202,7 @@ impl Ddl<'_, '_> {
         // The schema: as given (it must exist), the control file's (made if missing), or the
         // first of the search path.
         let mut schema_oid = match schema_name {
-            Some(s) => Some(self.cat.schema_oid(s)?),
+            Some(s) => Some(self.schema_named(s)?),
             None => None,
         };
         let schema = if let Some(cs) = &control.schema {
@@ -212,7 +212,7 @@ impl Ddl<'_, '_> {
                     format!("extension \"{}\" must be installed in schema \"{cs}\"", control.name),
                 ));
             }
-            schema_oid = match self.cat.schema_by_name(cs) {
+            schema_oid = match self.cat.schema_unchecked(cs) {
                 Some(sc) => Some(sc.oid),
                 None => {
                     let stmt = pb::CreateSchemaStmt {
@@ -220,7 +220,7 @@ impl Ddl<'_, '_> {
                         ..Default::default()
                     };
                     self.create_schema(&stmt)?;
-                    Some(self.cat.schema_oid(cs)?)
+                    Some(self.schema_named(cs)?)
                 }
             };
             cs.clone()
@@ -228,7 +228,7 @@ impl Ddl<'_, '_> {
             match schema_oid {
                 Some(o) => self.cat.schema_name(o).to_string(),
                 None => {
-                    let o = self.creation_schema().map_err(|_| {
+                    let o = self.default_schema().map_err(|_| {
                         Error::new(code::UNDEFINED_SCHEMA, "no schema has been selected to create in")
                     })?;
                     schema_oid = Some(o);
@@ -679,7 +679,7 @@ impl Ddl<'_, '_> {
             }
             O::ObjectSchema => {
                 let n = list().pop().unwrap_or_default();
-                (NAMESPACE, self.cat.schema_oid(&n)?)
+                (NAMESPACE, self.schema_named(&n)?)
             }
             O::ObjectType | O::ObjectDomain => {
                 let Some(NodeEnum::TypeName(tn)) = obj.and_then(inner) else {

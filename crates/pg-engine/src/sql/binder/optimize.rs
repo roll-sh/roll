@@ -476,7 +476,13 @@ fn leaks_itself(cat: &Catalog, e: &Expr, outer: bool, subs: bool) -> bool {
         // it reads of the queries around this one are Params) is an InitPlan's by then (SS_process_sublinks).
         Expr::Subquery(s) => match &s.call {
             Some(c) => !proof(c.def.oid) && reads(&s.params.iter().collect::<Vec<_>>()),
-            None => subs || matches!(s.kind, SK::Any | SK::All | SK::RowCompare) || reads(&s.params.iter().collect::<Vec<_>>()),
+            // (A row comparison's operators over its left side are a RowCompareExpr's then.)
+            None => {
+                subs
+                    || matches!(s.kind, SK::Any | SK::All)
+                    || reads(&s.params.iter().collect::<Vec<_>>())
+                    || s.kind == SK::RowCompare && (s.ops.len() != s.left.len() || s.ops.iter().zip(&s.left).any(|(op, l)| calls(op, &[l])))
+            }
         },
         // Not named by contain_leaked_vars_walker.
         Expr::Coalesce(..) | Expr::Xml(..) => true,
@@ -534,7 +540,11 @@ pub(crate) fn level_secured(p: &Plan) -> bool {
 /// a cheap leakproof one goes before the others whatever these cost; None: a HAVING's, which
 /// are no RestrictInfos (no level, no pseudoconstant). No security qual may be among them: a
 /// policy's are its relation's scan's.
-pub(crate) fn order_qual_clauses(quals: Vec<Expr>, secured: Option<bool>, ctx: &crate::exec::ExecCtx) -> Vec<Expr> {
+///
+/// `gating`: a clause of no column gates the node, which costs nothing a row. An outer join's own clauses don't
+/// (distribute_qual_to_rels marks none attached to one pseudoconstant): `l.i > h.id` comes before
+/// `10 / (g.id - 2) > 0`, g of the query around, and saves it from being asked.
+pub(crate) fn order_qual_clauses(quals: Vec<Expr>, secured: Option<bool>, gating: bool, ctx: &crate::exec::ExecCtx) -> Vec<Expr> {
     if quals.len() < 2 {
         return quals;
     }
@@ -553,12 +563,15 @@ pub(crate) fn order_qual_clauses(quals: Vec<Expr>, secured: Option<bool>, ctx: &
                 }
                 _ => {}
             });
-            let run = if sub { crate::sql::explain::subplan_costs(std::slice::from_ref(&q), ctx).1 } else { 0.0 };
-            let cost = match secured.is_some() && pseudo_constant(&q) {
+            let run = if sub { crate::sql::explain::subplan_costs(std::slice::from_ref(&q), &|_| false, ctx).1 } else { 0.0 };
+            let cost = match gating && pseudo_constant(&q) {
                 true => 0.0,
                 false => crate::sql::costs::qual_cost(&q) + user * crate::sql::costs::CPU_OPERATOR_COST + run,
             };
-            let above = secured == Some(true) && (cost >= 10.0 * crate::sql::costs::CPU_OPERATOR_COST || leaks(&cat, &q));
+            // (A value of the query around is a Param, a sub-select that takes nothing of the row an InitPlan's: they
+            // tell of no row. None of these is a policy's own clause, which its relation's scan has asked by now.)
+            let leaky = leaks_but(&cat, &q, false, false);
+            let above = secured == Some(true) && (cost >= 10.0 * crate::sql::costs::CPU_OPERATOR_COST || leaky);
             (above, cost, q)
         })
         .collect();
@@ -574,11 +587,11 @@ pub(crate) fn order_qual_clauses(quals: Vec<Expr>, secured: Option<bool>, ctx: &
 pub(crate) fn order_scan_quals(own: Vec<Expr>, joins: Vec<Expr>, scan_secured: bool, secured: bool, ctx: &crate::exec::ExecCtx) -> Vec<Expr> {
     let mut all = own;
     if (scan_secured || QUERY_RLS.get()) && !all.is_empty() {
-        all.extend(order_qual_clauses(joins, Some(secured), ctx));
+        all.extend(order_qual_clauses(joins, Some(secured), true, ctx));
         return all;
     }
     all.extend(joins);
-    order_qual_clauses(all, Some(secured), ctx)
+    order_qual_clauses(all, Some(secured), true, ctx)
 }
 
 /// Order a scan's quals as order_qual_clauses does: by security level (row-level security
@@ -1726,14 +1739,20 @@ pub(crate) fn push_into_level(cat: &Catalog, plan: Plan, parts: Vec<Expr>) -> Pl
                 keys,
             }
         }
+        // (A clause that reads no column isn't one of the subquery's: a One-Time Filter above.)
         Plan::Distinct { input, on, order, hashed, nondet } => {
+            let (above, below): (Vec<Expr>, Vec<Expr>) = parts.into_iter().partition(|p| p.columns().is_empty());
             let i = Arc::try_unwrap(input).unwrap_or_else(|a| (*a).clone());
-            Plan::Distinct {
-                input: Arc::new(push_into_level(cat, i, parts)),
+            let d = Plan::Distinct {
+                input: Arc::new(if below.is_empty() { i } else { push_into_level(cat, i, below) }),
                 on,
                 order,
                 hashed,
                 nondet,
+            };
+            match and_all(above) {
+                Some(p) => add_filter(cat, d, p),
+                None => d,
             }
         }
         Plan::Agg { input, groups, sets: None, aggs } if !groups.is_empty() => {

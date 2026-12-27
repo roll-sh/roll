@@ -71,6 +71,9 @@ export async function home(repo: Repo, rev: string) {
   return loadHome({ data: { repo: repo.full_name, rev } });
 }
 
+/** The same as whoever is looking, for its page in a project (components/resource/repo). */
+export const viewerHome = (repo: Repo) => read.readHome(viewerCode(), viewerReleases(), repo.full_name, repo.default_branch);
+
 export async function directory(repo: Repo, rev: string, path: string) {
   if (inBrowser(repo)) return read.readDirectory(viewerCode(), repo.full_name, rev, path);
   const { loadDirectory } = await import("./code-server");

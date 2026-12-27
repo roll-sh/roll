@@ -647,6 +647,25 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+pub fn no_such_schema(name: &str) -> Error {
+    Error::new(code::UNDEFINED_SCHEMA, format!("schema \"{name}\" does not exist"))
+}
+
+/// aclcheck_error of a schema.
+pub fn no_schema_right(name: &str) -> Error {
+    Error::new(code::INSUFFICIENT_PRIVILEGE, format!("permission denied for schema {name}"))
+}
+
+/// Where 18.6 looks a name up without a parser's state, a missing right on its schema has no position.
+pub fn right_without_position(e: Error) -> Error {
+    if e.code == code::INSUFFICIENT_PRIVILEGE { e.without_position() } else { e }
+}
+
+/// isTempNamespace: whether `name` is the temporary schema of the session on this thread.
+pub fn is_session_temp_schema(name: &str) -> bool {
+    name.starts_with("pg_temp") && SESSION_TEMP_SCHEMA.with(|t| t.borrow().as_deref() == Some(name))
+}
+
 /// The temporary schema `pg_temp` means on this thread (`set_session_temp_schema`).
 pub fn session_temp_schema() -> Option<String> {
     SESSION_TEMP_SCHEMA.with(|t| t.borrow().clone())
@@ -2408,6 +2427,8 @@ struct Lookups {
     detach_pending: std::sync::OnceLock<Vec<(u32, u32)>>,
     /// `renamed_toasts`'s answer.
     renamed_toasts: std::sync::OnceLock<Vec<(String, u32)>>,
+    /// (Role, schema): the role has USAGE on it through roles it is a member of (`names::may_use`).
+    usable: parking_lot::RwLock<std::collections::HashSet<(u32, u32)>>,
 }
 
 impl Clone for Lookups {
@@ -3050,7 +3071,10 @@ impl Catalog {
         }
     }
 
-    pub fn schema_by_name(&self, name: &str) -> Option<&Schema> {
+    /// A schema by its name, whatever the session's role may do with it: for the engine's own names, and
+    /// where 18.6 asks for no right (get_namespace_oid). An object a statement names is looked up through
+    /// `names::SearchPath::namespace`; the schema it makes one in, through `Ddl::schema_to_create_in`.
+    pub fn schema_unchecked(&self, name: &str) -> Option<&Schema> {
         // `pg_temp` is the running session's temporary schema.
         if name == "pg_temp"
             && let Some(t) = SESSION_TEMP_SCHEMA.with(|t| t.borrow().clone())
@@ -3072,12 +3096,6 @@ impl Catalog {
             return self.schemas.get(m.get(name)?);
         }
         self.schemas.values().find(|s| s.name == name)
-    }
-
-    pub fn schema_oid(&self, name: &str) -> Result<u32> {
-        self.schema_by_name(name)
-            .map(|s| s.oid)
-            .ok_or_else(|| err!(UNDEFINED_SCHEMA, "schema \"{name}\" does not exist"))
     }
 
     pub fn schema_name(&self, oid: u32) -> &str {
@@ -3104,10 +3122,10 @@ impl Catalog {
         &self,
         schema: Option<&str>,
         name: &str,
-        search_path: &[String],
+        search_path: &names::SearchPath,
     ) -> Result<Option<Relation>> {
         if let Some(s) = schema {
-            let soid = self.schema_oid(s)?;
+            let soid = search_path.namespace_oid(self, s)?;
             return Ok(self.relation_in(soid, name));
         }
         for s in self.effective_path(search_path) {
@@ -3138,13 +3156,11 @@ impl Catalog {
         &self,
         schema: Option<&str>,
         name: &str,
-        search_path: &[String],
-    ) -> Option<Relation> {
+        search_path: &names::SearchPath,
+    ) -> Result<Option<Relation>> {
         match schema {
-            Some(s) => self
-                .schema_by_name(s)
-                .and_then(|sc| self.relation_in(sc.oid, name)),
-            None => self.lookup(None, name, search_path).ok().flatten(),
+            Some(s) => Ok(search_path.namespace(self, s)?.and_then(|sc| self.relation_in(sc, name))),
+            None => self.lookup(None, name, search_path),
         }
     }
 
@@ -3155,7 +3171,7 @@ impl Catalog {
             out.push(PG_CATALOG_OID);
         }
         for s in search_path {
-            if let Some(sc) = self.schema_by_name(s) {
+            if let Some(sc) = self.schema_unchecked(s) {
                 out.push(sc.oid);
             }
         }
@@ -3177,7 +3193,7 @@ impl Catalog {
             if s == "pg_catalog" || s.starts_with("pg_temp") {
                 continue;
             }
-            if let Some(sc) = self.schema_by_name(s) {
+            if let Some(sc) = self.schema_unchecked(s) {
                 return Ok(sc.oid);
             }
         }
@@ -3254,11 +3270,11 @@ impl Catalog {
         &self,
         schema: Option<&str>,
         name: &str,
-        search_path: &[String],
+        search_path: &names::SearchPath,
     ) -> Result<Option<Arc<StatExt>>> {
         // (get_statistics_object_oid doesn't look in the temporary schema unless named.)
         let schemas: Vec<u32> = match schema {
-            Some(s) => vec![self.schema_oid(s)?],
+            Some(s) => vec![search_path.namespace_oid(self, s)?],
             None => self.routine_path(search_path),
         };
         Ok(schemas.iter().find_map(|sc| {
@@ -3323,6 +3339,8 @@ impl Catalog {
         (ix.unique || ix.primary)
             && (ix.valid || t.partkey.is_some())
             && ix.predicate.is_none()
+            // (By a made class its keys are unique under that class's `=`, not under the type's.)
+            && !ix.columns.iter().any(|c| self.made_order(c.opclass).is_some())
             && !t.constraints.iter().any(|c| c.deferrable && c.kind.index() == Some(ix.oid))
     }
 
@@ -4268,21 +4286,19 @@ impl Catalog {
         &self,
         schema: Option<&str>,
         name: &str,
-        search_path: &[String],
-    ) -> Option<(Arc<Table>, bool)> {
-        let path = match schema {
-            Some(s) => vec![self.schema_by_name(s)?.oid],
-            None => self.effective_path(search_path),
-        };
+        search_path: &names::SearchPath,
+    ) -> Result<Option<(Arc<Table>, bool)>> {
+        let path = search_path.schemas_for(self, schema)?;
         // (Rare: only names no other relation has get here.)
-        self.toasted()
+        Ok(self
+            .toasted()
             .filter(|t| path.contains(&self.toast_schema(t)))
             .find_map(|t| {
                 [false, true]
                     .into_iter()
                     .find(|&ix| t.toast_relname(ix) == name)
                     .map(|ix| (t.clone(), ix))
-            })
+            }))
     }
 
     /// The table a TOAST table or TOAST index belongs to: (table, is the index).
@@ -4512,7 +4528,7 @@ impl Catalog {
         let name = self
             .schema_name(t.schema)
             .replacen("pg_temp_", "pg_toast_temp_", 1);
-        self.schema_by_name(&name).map_or(PG_TOAST_OID, |s| s.oid)
+        self.schema_unchecked(&name).map_or(PG_TOAST_OID, |s| s.oid)
     }
 
     /// Give columns with a default or generation expression a pg_attrdef oid (as

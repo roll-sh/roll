@@ -52,7 +52,7 @@ describe("the app's context switcher", () => {
 
   it("shows every project, the context's own first, folds them away but for the one the viewer is in, and remembers the context", async () => {
     window.history.pushState({}, "", "/dashboard/projects/blog/previews");
-    render(<Sidebar onSearch={() => {}} />);
+    render(<Sidebar />);
     expect(projects()).toEqual(["/dashboard/projects/blog", "/dashboard/projects/shared", "/dashboard/projects/platform"]);
 
     fireEvent.click(screen.getByRole("button", { name: /Context: ada/ }));
@@ -69,7 +69,7 @@ describe("the app's context switcher", () => {
 
   it("lists another org's project where the viewer is, saying whose it is, and keeps the order they put the projects in", async () => {
     window.history.pushState({}, "", "/dashboard/projects/platform");
-    const { unmount } = render(<Sidebar onSearch={() => {}} />);
+    const { unmount } = render(<Sidebar />);
     // Still in their own context: the org's project says it's the org's.
     const platform = await screen.findByRole("link", { name: /^platform.*roll HQ$/ });
     expect(screen.getByRole("button", { name: /Context: ada/ })).toBeInTheDocument();
@@ -81,7 +81,7 @@ describe("the app's context switcher", () => {
     expect(projects()).toEqual(["/dashboard/projects/platform", "/dashboard/projects/blog", "/dashboard/projects/shared"]);
     unmount();
     window.history.pushState({}, "", "/");
-    render(<Sidebar onSearch={() => {}} />);
+    render(<Sidebar />);
     expect(projects()).toEqual(["/dashboard/projects/platform", "/dashboard/projects/blog", "/dashboard/projects/shared"]);
   });
 });

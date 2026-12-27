@@ -455,6 +455,11 @@ fn excl_alive(locks: &crate::exec::fasthash::HashMap<Vec<u8>, Entry>, owner: u64
     held(key) && (kh.holder == owner || held(&xact_key(kh.holder)))
 }
 
+/// Entries of `con` made after this many are kept when they end (`State::excl_watched`).
+fn excl_kept(watched: &HashMap<u32, Vec<u64>>, con: u32) -> u64 {
+    watched.get(&con).and_then(|w| w.iter().min().copied()).unwrap_or(u64::MAX)
+}
+
 /// A granted hold: one owner's (a transaction's or a session's) hold of one mode.
 #[derive(Clone, Debug)]
 struct Hold {
@@ -683,6 +688,10 @@ struct State {
     excl: HashMap<u32, HashMap<u64, ExclList>>,
     /// How many entries were made so far.
     excl_made: u64,
+    /// Who checks a constraint or unique index before entering (`watch_excl`): how many entries had been made when each read
+    /// the lists. One made later stays there when it ends, for its row may be there since they read the table; an earlier one
+    /// they had in the lists, or read the table after its end.
+    excl_watched: HashMap<u32, Vec<u64>>,
     /// Autovacuum workers' backends, with what cancels each one's work.
     autovacuum: HashMap<u64, std::sync::Arc<AtomicBool>>,
     /// Relation keys with a strong lock held or awaited, counted in `strong` (the fast path's
@@ -692,6 +701,48 @@ struct State {
 }
 
 impl State {
+    fn add_excl_entry(&mut self, con: u32, key: &[u8], row: &[u8], owner: u64, kh: KeyHolder) {
+        let State { locks, excl, excl_made, excl_watched, .. } = self;
+        *excl_made += 1;
+        let list = excl.entry(con).or_default().entry(owner).or_default();
+        // (An earlier try of the row's speculative insertion, given up.)
+        if let Some(i) = list.entries.iter().rposition(|(k, ..)| k == key).filter(|&i| list.entries[i].2.token.is_some()) {
+            list.entries.remove(i);
+        }
+        list.entries.push((key.to_vec(), row.to_vec(), kh, *excl_made));
+        // (Its ended entries dropped as the list doubles: amortized, not per entry.)
+        if list.entries.len() >= list.prune_at {
+            let kept = excl_kept(excl_watched, con);
+            list.entries.retain(|(k, _, kh, n)| *n > kept || excl_alive(locks, owner, k, kh));
+            list.prune_at = (list.entries.len() * 2).max(64);
+        }
+    }
+
+    fn excl_entries(&mut self, con: u32, me: u64) -> (u64, Vec<(Vec<u8>, KeyHolder)>) {
+        let State { locks, excl, excl_made, excl_watched, .. } = self;
+        let Some(by) = excl.get_mut(&con) else { return (*excl_made, Vec::new()) };
+        let kept = excl_kept(excl_watched, con);
+        let mut out = Vec::new();
+        by.retain(|&owner, list| {
+            if owner == me {
+                return true;
+            }
+            list.entries.retain(|(k, row, kh, n)| {
+                let alive = excl_alive(locks, owner, k, kh);
+                if alive {
+                    out.push((*n, (row.clone(), kh.clone())));
+                }
+                alive || *n > kept
+            });
+            !list.entries.is_empty()
+        });
+        if by.is_empty() {
+            excl.remove(&con);
+        }
+        out.sort_unstable_by_key(|(n, _)| *n);
+        (*excl_made, out.into_iter().map(|(_, e)| e).collect())
+    }
+
     /// A strong lock of relation `key` is held or asked for.
     fn mark_strong(&mut self, key: &[u8]) {
         if self.strong_keys.insert(key.to_vec()) {
@@ -1827,19 +1878,43 @@ impl LockManager {
     /// Exclusion constraint `con`'s entry for row `row` is in progress: lock `key`, just
     /// taken by `owner`, stands for it until its writer `kh` ends.
     pub fn add_excl_entry(&self, con: u32, key: &[u8], row: &[u8], owner: u64, kh: KeyHolder) {
+        self.state.lock().add_excl_entry(con, key, row, owner, kh);
+    }
+
+    /// `add_excl_entry` if no other transaction made one after the first `seen` entries of all; else those (ended ones
+    /// too, while somebody watches) and how many there are now. So of two writers of equal keys one enters and the other
+    /// knows of it, as under the lock of a btree's leaf page.
+    #[allow(clippy::type_complexity)]
+    pub fn add_excl_entry_after(&self, con: u32, key: &[u8], row: &[u8], owner: u64, kh: KeyHolder, seen: u64) -> Option<(u64, Vec<(Vec<u8>, KeyHolder)>)> {
         let mut s = self.state.lock();
-        let State { locks, excl, excl_made, .. } = &mut *s;
-        *excl_made += 1;
-        let list = excl.entry(con).or_default().entry(owner).or_default();
-        // (An earlier try of the row's speculative insertion, given up.)
-        if let Some(i) = list.entries.iter().rposition(|(k, ..)| k == key).filter(|&i| list.entries[i].2.token.is_some()) {
-            list.entries.remove(i);
+        let others = s.excl.get(&con).into_iter().flatten().filter(|(o, _)| **o != owner);
+        // (Each list is in the order its entries were made.)
+        let new: Vec<_> = others.flat_map(|(_, l)| l.entries.iter().rev().take_while(|e| e.3 > seen)).map(|(_, row, kh, _)| (row.clone(), kh.clone())).collect();
+        if !new.is_empty() {
+            return Some((s.excl_made, new));
         }
-        list.entries.push((key.to_vec(), row.to_vec(), kh, *excl_made));
-        // (Its ended entries dropped as the list doubles: amortized, not per entry.)
-        if list.entries.len() >= list.prune_at {
-            list.entries.retain(|(k, _, kh, _)| excl_alive(locks, owner, k, kh));
-            list.prune_at = (list.entries.len() * 2).max(64);
+        s.add_excl_entry(con, key, row, owner, kh);
+        None
+    }
+
+    /// `excl_entries`, and entries made after those stay in the lists when they end, until `unwatch_excl` with the same
+    /// number: one step, else the lists were never cleaned, everybody who reads them being such a one.
+    pub fn watch_excl(&self, con: u32, me: u64) -> (u64, Vec<(Vec<u8>, KeyHolder)>) {
+        let mut s = self.state.lock();
+        let (seen, entries) = s.excl_entries(con, me);
+        s.excl_watched.entry(con).or_default().push(seen);
+        (seen, entries)
+    }
+
+    pub fn unwatch_excl(&self, con: u32, seen: u64) {
+        let mut s = self.state.lock();
+        if let Some(w) = s.excl_watched.get_mut(&con) {
+            if let Some(i) = w.iter().position(|x| *x == seen) {
+                w.swap_remove(i);
+            }
+            if w.is_empty() {
+                s.excl_watched.remove(&con);
+            }
         }
     }
 
@@ -1864,24 +1939,9 @@ impl LockManager {
     /// ended writers' entries go.) In the order they were made,
     /// as an index scan meets them: of two that conflict with a new row its writer waits for the
     /// first. (By backend, it waited for the later one, whose session could be waiting for it.)
-    pub fn excl_entries(&self, con: u32, me: u64) -> Vec<(Vec<u8>, KeyHolder)> {
-        let mut s = self.state.lock();
-        let State { locks, excl, .. } = &mut *s;
-        let Some(by) = excl.get_mut(&con) else { return Vec::new() };
-        let mut out = Vec::new();
-        by.retain(|&owner, list| {
-            if owner == me {
-                return true;
-            }
-            list.entries.retain(|(k, _, kh, _)| excl_alive(locks, owner, k, kh));
-            out.extend(list.entries.iter().map(|(_, row, kh, n)| (*n, (row.clone(), kh.clone()))));
-            !list.entries.is_empty()
-        });
-        if by.is_empty() {
-            excl.remove(&con);
-        }
-        out.sort_unstable_by_key(|(n, _)| *n);
-        out.into_iter().map(|(_, e)| e).collect()
+    /// With them, how many entries were made so far (`add_excl_entry_after`).
+    pub fn excl_entries(&self, con: u32, me: u64) -> (u64, Vec<(Vec<u8>, KeyHolder)>) {
+        self.state.lock().excl_entries(con, me)
     }
 
     /// The in-progress entry another backend than `proc` holds unique key lock `key` for:
@@ -2596,5 +2656,72 @@ impl Dl<'_> {
             }
         }
         Some(ordering)
+    }
+}
+
+#[cfg(test)]
+mod entry_tests {
+    use super::*;
+
+    /// Transaction `owner` enters row `owner`; `seen`: only if nobody did since.
+    fn enter(l: &LockManager, owner: u64, seen: Option<u64>) -> Option<usize> {
+        let row = owner.to_be_bytes();
+        let key = excl_entry_key(1, &row);
+        let none = AtomicBool::new(false);
+        l.acquire(&key, owner, owner, LockMode::Exclusive, &Waits::new(WaitPolicy::NoWait, &none), &String::new).unwrap();
+        let kh = KeyHolder { holder: owner, xid: owner, token: None, row: None, stored: None, row_key: None };
+        match seen {
+            Some(seen) => l.add_excl_entry_after(1, &key, &row, owner, kh, seen).map(|(_, new)| new.len()),
+            None => {
+                l.add_excl_entry(1, &key, &row, owner, kh);
+                None
+            }
+        }
+    }
+
+    fn end(l: &LockManager, owner: u64) {
+        l.release_all(owner, [excl_entry_key(1, &owner.to_be_bytes())]);
+    }
+
+    fn kept(l: &LockManager) -> usize {
+        l.state.lock().excl.values().flatten().map(|(_, o)| o.entries.len()).sum()
+    }
+
+    /// An entry made since a writer read the lists is known to it although it ended; what ended before goes, whoever
+    /// watches. (Kept while anybody watched, none ever went: every writer does, and each read all of them.)
+    #[test]
+    fn ended_entries_stay_only_for_those_who_have_not_seen_them() {
+        let l = LockManager::default();
+        let (seen, others) = l.watch_excl(1, 1);
+        assert!(others.is_empty());
+        enter(&l, 2, None);
+        end(&l, 2);
+        assert_eq!(enter(&l, 1, Some(seen)), Some(1));
+        l.unwatch_excl(1, seen);
+        let (seen, others) = l.watch_excl(1, 1);
+        assert_eq!((others.len(), kept(&l)), (0, 0));
+        assert_eq!(enter(&l, 1, Some(seen)), None);
+        l.unwatch_excl(1, seen);
+        end(&l, 1);
+        for owner in 10..1000 {
+            let (seen, _) = l.watch_excl(1, owner);
+            assert_eq!(enter(&l, owner, Some(seen)), None);
+            l.unwatch_excl(1, seen);
+            end(&l, owner);
+            assert!(kept(&l) <= 1, "{owner}: {}", kept(&l));
+        }
+        // (Two who watch: what came after the earlier one is kept, and goes with it.)
+        let (a, _) = l.watch_excl(1, 1);
+        for owner in 2000..2010 {
+            enter(&l, owner, None);
+            end(&l, owner);
+        }
+        let (b, _) = l.watch_excl(1, 3);
+        assert_eq!((kept(&l), b - a), (10, 10));
+        l.unwatch_excl(1, a);
+        l.excl_entries(1, 3);
+        assert_eq!(kept(&l), 0);
+        l.unwatch_excl(1, b);
+        assert!(l.state.lock().excl_watched.is_empty());
     }
 }

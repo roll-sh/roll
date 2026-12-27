@@ -706,7 +706,7 @@ pub(crate) async fn route(State(code): State<Arc<Code>>, req: Request, next: Nex
     let small = http_body::Body::size_hint(req.body()).exact().is_some_and(|n| n <= RETRY_BODY);
     // A machine may take 30 s to answer a command. Holding the handoff that long turns away all the
     // owner's other requests, so past a short grace the command goes to the next holder instead,
-    // with its id: a daemon runs an id once. One whose body isn't kept can't be sent again, and
+    // with its id: a daemon runs an id once, and reading a run's output changes nothing. One whose body isn't kept can't be sent again, and
     // stays.
     let grace = (small && is_machine_command(req.uri().path())).then(|| cluster.config().handoff_timeout / 15);
     let local = move |code: Arc<Code>, next: Next| {
@@ -770,9 +770,10 @@ impl Answered {
     }
 }
 
-/// `POST …/agents/{owner}/machines/{machine}/commands`: its answer is the machine's to give.
+/// `POST …/agents/{owner}/machines/{machine}/commands`, and `GET …/sandboxes/{id}/runs/{run}`, which
+/// waits for a command's output: the answer is the machine's to give.
 fn is_machine_command(path: &str) -> bool {
-    matches!(path.trim_start_matches('/').split('/').collect::<Vec<_>>()[..], ["v1", "code", "agents", _, "machines", _, "commands"])
+    matches!(path.trim_start_matches('/').split('/').collect::<Vec<_>>()[..], ["v1", "code", "agents", _, "machines", _, "commands"] | ["v1", "code", "agents", _, "sandboxes", _, "runs", _])
 }
 
 /// Request bodies up to this size are kept so the request can be routed again.

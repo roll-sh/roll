@@ -517,7 +517,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
             d.contains("sval: \"pg_temp\"") || d.contains("schemaname: \"pg_temp\"");
         // (A statement naming one of the session's temporary tables uses it too.)
         let temp_rel = || {
-            let Some(t) = self.cat.schema_by_name("pg_temp").map(|s| s.oid) else {
+            let Some(t) = self.cat.schema_unchecked("pg_temp").map(|s| s.oid) else {
                 return false;
             };
             d.split("relname: \"")
@@ -539,7 +539,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
         }
         if !matches!(node, N::CreateStmt(_) | N::ViewStmt(_) | N::CreateSeqStmt(_))
             && names_temp
-            && self.cat.schema_by_name("pg_temp").is_none()
+            && self.cat.schema_unchecked("pg_temp").is_none()
         {
             // (LookupCreationNamespace: made for whoever may. A command on what is there just doesn't find it.)
             if matches!(
@@ -955,7 +955,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
         let known = |oid: u32| self.knew(oid);
         for (index, ns, name, mine) in &names {
             let taken = match *index {
-                NSPNAME => now.schema_by_name(name).is_some_and(|s| !known(s.oid)),
+                NSPNAME => now.schema_unchecked(name).is_some_and(|s| !known(s.oid)),
                 _ => now.relation_entry(*ns, name).is_some_and(|(kind, oid)| {
                     let rowtype = !matches!(kind, RelKind::Sequence | RelKind::Index);
                     // (Or one this command read only after it had looked for the name, once it
@@ -1627,7 +1627,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
         b
     }
 
-    fn search_path(&self) -> &[String] {
+    fn search_path(&self) -> &crate::catalog::names::SearchPath {
         &self.ctx.search_path
     }
 
@@ -1640,7 +1640,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
             _ => return false,
         };
         if let Some(s) = schema
-            && self.cat.schema_by_name(s).is_none()
+            && self.cat.schema_unchecked(s).is_none()
         {
             self.notice(format!("schema \"{s}\" does not exist, skipping"));
             return true;
@@ -1655,9 +1655,40 @@ impl<'c, 'a> Ddl<'c, 'a> {
         false
     }
 
+    /// LookupExplicitNamespace: a schema an object is looked up in by its qualified name.
+    fn schema_to_look_in(&self, name: &str) -> Result<u32> {
+        self.search_path().namespace_oid(&self.cat, name)
+    }
+
+    /// get_namespace_oid: a schema a statement names as itself, which takes no right on it. (Objects in it
+    /// are for `schema_to_look_in` and `schema_to_create_in`.)
+    fn schema_named(&self, name: &str) -> Result<u32> {
+        self.cat.schema_unchecked(name).map(|s| s.oid).ok_or_else(|| crate::catalog::no_such_schema(name))
+    }
+
+    /// Schema and name of a new object by its name as written (QualifiedNameGetCreationNamespace), the
+    /// role's right to make one there checked.
+    fn creation_target(&mut self, parts: &[String]) -> Result<(u32, String)> {
+        let (schema, name) = self.creation_target_unchecked(parts)?;
+        self.require_schema_create(schema)?;
+        Ok((schema, name))
+    }
+
+    /// `creation_target` for a statement that looks whether the name is taken before it asks for CREATE on
+    /// the schema: it calls `require_schema_create` itself.
+    fn creation_target_unchecked(&mut self, parts: &[String]) -> Result<(u32, String)> {
+        let schema = match parts {
+            [.., sc, _] if sc == "pg_temp" => self.temp_schema()?,
+            [.., sc, _] => self.schema_named(sc)?,
+            [_] => self.default_schema()?,
+            [] => return Err(crate::error::internal("object name")),
+        };
+        Ok((schema, crate::catalog::truncate_ident(&parts[parts.len() - 1])))
+    }
+
     /// Where an unqualified non-relation CREATE goes: the first schema of the path, which is
     /// the session's temporary schema when the path names `pg_temp` first.
-    fn creation_schema(&self) -> Result<u32> {
+    fn default_schema(&self) -> Result<u32> {
         let raw = self
             .ctx
             .sess
@@ -1667,7 +1698,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
             .unwrap_or_default();
         let first = crate::session::settings::parse_search_path(&raw, "");
         if first.first().is_some_and(|s| s == "pg_temp")
-            && let Some(t) = self.cat.schema_by_name("pg_temp")
+            && let Some(t) = self.cat.schema_unchecked("pg_temp")
         {
             return Ok(t.oid);
         }
@@ -1680,7 +1711,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
         let name = crate::catalog::truncate_ident(&rv.relname);
         if temp {
             if !rv.schemaname.is_empty() && rv.schemaname != "pg_temp" {
-                let schema = self.cat.schema_oid(&rv.schemaname)?;
+                let schema = self.schema_named(&rv.schemaname)?;
                 if !self.own_temp(schema) {
                     self.require_schema_create(schema)?;
                     self.not_others_temp(schema)?;
@@ -1699,7 +1730,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
         } else if rv.schemaname == "pg_temp" {
             self.temp_schema()?
         } else {
-            self.cat.schema_oid(&rv.schemaname)?
+            self.schema_named(&rv.schemaname)?
         };
         if rv.relpersistence == "u"
             && self
@@ -1758,7 +1789,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
         let toast = name.replacen("pg_temp_", "pg_toast_temp_", 1);
         let mut found = None;
         for n in [name, toast] {
-            if let Some(s) = self.cat.schema_by_name(&n) {
+            if let Some(s) = self.cat.schema_unchecked(&n) {
                 found = found.or(Some(s.oid));
                 continue;
             }
@@ -1803,8 +1834,8 @@ impl<'c, 'a> Ddl<'c, 'a> {
     }
 
     fn lookup(&self, rv: &pb::RangeVar) -> Result<Option<Relation>> {
-        if let Some(sc) = Self::rv_schema(rv) {
-            self.require_schema_usage(sc)?;
+        if rv.catalogname == crate::sql::binder::ast::BOUND_RELATION {
+            return self.cat.lookup(Self::rv_schema(rv), &rv.relname, &self.search_path().as_bound());
         }
         self.cat
             .lookup(Self::rv_schema(rv), &rv.relname, self.search_path())

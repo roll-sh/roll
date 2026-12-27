@@ -5,7 +5,7 @@ import { Link } from "@/components/link";
 import { codeApi, type TreeEntry } from "@/lib/code-api";
 import { Connecting } from "../loading";
 import { byKindThenName, EntryIcon } from "./entry-icon";
-import { Highlighted, loadPaths, matchPaths, type AllPaths } from "./finder";
+import { Highlighted, loadPaths, matchPaths, type AllPaths } from "./find-paths";
 import { blobHref, treeHref } from "./paths";
 
 /** Directories read so far, by `repo@rev:path`, `rev` the changeset the page read (a landing reads

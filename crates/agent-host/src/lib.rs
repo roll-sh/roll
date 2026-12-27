@@ -25,6 +25,7 @@ mod ports;
 pub mod provider;
 pub mod registry;
 pub mod relay;
+pub mod runs;
 pub mod store;
 pub mod terminal;
 pub mod tunnel;

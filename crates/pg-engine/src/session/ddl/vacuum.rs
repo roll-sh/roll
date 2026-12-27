@@ -327,7 +327,7 @@ impl Ddl<'_, '_> {
         }
         if rels.is_empty() {
             let temp = self.ctx.sess.temp_schema();
-            let mine = self.cat.schema_by_name(&temp).map(|s| s.oid);
+            let mine = self.cat.schema_unchecked(&temp).map(|s| s.oid);
             let mut all: Vec<Arc<Table>> = self
                 .cat
                 .tables

@@ -1,18 +1,16 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
 import { useReducedMotion } from "@roll/brand";
-import { ChevronRight, Copy, CornerDownLeft, Ellipsis, GitBranch, Moon, Plus, Power, RotateCcw, Table2, Trash2, X } from "lucide-react";
-import { Menu, MenuItem, MenuPopup, MenuTrigger } from "@/components/agents/ui/menu";
-import { copySecret } from "@/lib/clipboard";
+import { ChevronRight, Plus } from "lucide-react";
 import { formatBytes, type Branch } from "@/lib/roll-api";
 import type { Follow } from "../chart";
 import { Again, Still } from "../doing";
 import { useOpenCard } from "../open";
 import { none, SPAN, useNumbers, type Series, type Window } from "../numbers";
-import { begins, dateAt, momentAt, ticks } from "../trace";
+import { begins, ticks } from "../trace";
 import { CopyButton } from "../copy";
-import { why } from "../why";
 import { Named } from "./branch-menu";
-import { branchPath, calledBranch, keptFrom, notBack, parentOf, uriOf, useDb, type Draft } from "./data";
+import { awake, family, LaneMenu, momentOf, Naming, useNaming } from "./branch-parts";
+import { branchPath, calledBranch, keptFrom, notBack, parentOf, uriOf, useDb } from "./data";
 import { cents, since } from "./words";
 
 /** A stretch of a branch's life: its size, asleep (0), or not recorded. */
@@ -21,7 +19,6 @@ type Lane = { line: number; fork: number | null; label: number; width: number; p
 const PLACE = "draft";
 const FOLD = 30;
 
-const awake = (b: Branch) => !!b.endpoint && b.endpoint.state !== "suspended";
 const bornAt = (b: Branch) => b.created_at;
 
 function stepsOf(numbers: Series | undefined, b: Branch, end: number): Step[] {
@@ -40,20 +37,6 @@ function stepsOf(numbers: Series | undefined, b: Branch, end: number): Step[] {
     else found.push({ from: Math.max(from, born), to, cu: size });
   }
   return found;
-}
-
-/**
- * Parents above their children, the latest fork first: a line down to a branch then only passes
- * rows that begin to its right, so it never runs through a name that follows its own fork.
- */
-function family(branches: readonly Branch[]): Branch[] {
-  const ids = new Set(branches.map((b) => b.id));
-  const under = (id: string | null): Branch[] =>
-    branches
-      .filter((b) => (id ? b.parent_id === id : !b.parent_id || !ids.has(b.parent_id)))
-      .sort((a, z) => bornAt(z) - bornAt(a))
-      .flatMap((b) => [b, ...under(b.id)]);
-  return under(null);
 }
 
 const mix = (a: number, b: number, t: number) => a + (b - a) * t;
@@ -81,9 +64,8 @@ export function Lanes({ window, spent, gone, follow, sync }: { window: Window; /
   const branches = db.branches;
   const reduced = useReducedMotion();
   const [expanded, expand] = useState(false);
-  const [value, setValue] = useState("");
-  const [making, make] = useState(false);
-  const [refused, refuse] = useState("");
+  const naming = useNaming();
+  const { making, refused } = naming;
   const root = useRef<HTMLElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const timeline = useRef<HTMLDivElement>(null);
@@ -269,29 +251,14 @@ export function Lanes({ window, spent, gone, follow, sync }: { window: Window; /
     };
   });
 
-  const field = useRef<HTMLInputElement>(null);
+  // Once it stands where it belongs.
   useLayoutEffect(() => {
-    if (!draft) return;
-    setValue("");
-    refuse("");
-    setFresh("");
-    field.current?.focus({ preventScroll: true });
-    root.current?.querySelector(`[data-lane="${PLACE}"]`)?.scrollIntoView({ block: "nearest" });
-  }, [draft, setFresh]);
+    if (draft) root.current?.querySelector(`[data-lane="${PLACE}"]`)?.scrollIntoView({ block: "nearest" });
+  }, [draft]);
   useLayoutEffect(() => {
     if (fresh) root.current!.querySelector<HTMLButtonElement>(`[data-lane="${CSS.escape(fresh)}"] .rp-copy`)?.focus({ preventScroll: true });
   }, [fresh]);
 
-  async function create() {
-    const name = value.trim().replace(/^[-/]+|[-/]+$/g, "");
-    if (!name || !draft || making) return;
-    make(true);
-    const not = await page.create(name, draft);
-    make(false);
-    if (!not) return setDraft(null);
-    refuse(not);
-    requestAnimationFrame(() => field.current?.focus());
-  }
   function keys(e: KeyboardEvent<HTMLDivElement>) {
     const by = { ArrowDown: 1, ArrowUp: -1 }[e.key];
     const hits = [...e.currentTarget.querySelectorAll<HTMLButtonElement>(".pg-hit")];
@@ -382,53 +349,7 @@ export function Lanes({ window, spent, gone, follow, sync }: { window: Window; /
             <i hidden className="pg-marker" />
           </div>
           {visible.map(lane)}
-          {draft && (
-            <form
-              className="pg-lane pg-naming"
-              style={{ height: rowHeight }}
-              data-lane={PLACE}
-              onSubmit={(e) => {
-                e.preventDefault();
-                void create();
-              }}
-              onKeyDown={(e) => {
-                if (e.key !== "Escape") return;
-                e.stopPropagation();
-                e.preventDefault();
-                if (!making) setDraft(null);
-              }}
-              onBlur={(e) => {
-                if (!value && !making && !e.currentTarget.contains(e.relatedTarget)) setDraft(null);
-              }}
-            >
-              <div className="pg-name">
-                <input
-                  ref={field}
-                  aria-label="The branch's name"
-                  aria-invalid={!!refused}
-                  aria-describedby="pg-naming"
-                  autoComplete="off"
-                  spellCheck={false}
-                  placeholder="branch-name"
-                  readOnly={making}
-                  value={value}
-                  onChange={(e) => {
-                    refuse("");
-                    setValue(e.target.value.replace(/[^A-Za-z0-9_/.-]+/g, "-").slice(0, 64));
-                  }}
-                />
-                <button className="pg-small" type="submit" disabled={!value || making} aria-label="Make the branch">
-                  <CornerDownLeft />
-                </button>
-                <button className="pg-small" type="button" disabled={making} aria-label="Don't make it" onClick={() => setDraft(null)}>
-                  <X />
-                </button>
-                <span id="pg-naming" role="status" data-bad={refused ? "" : undefined}>
-                  {refused || (making ? "Making it" : madeFrom(draft))}
-                </span>
-              </div>
-            </form>
-          )}
+          <Naming of={naming} className="pg-lane pg-naming" inside="pg-name" style={{ height: rowHeight }} data-lane={PLACE} />
           {fold && (
             <button className="pg-fold" style={{ top: foldAt }} aria-expanded={expanded} onClick={() => expand(!expanded)}>
               <ChevronRight />
@@ -455,69 +376,5 @@ export function Lanes({ window, spent, gone, follow, sync }: { window: Window; /
         )}
       </div>
     </section>
-  );
-}
-
-/** "23:43" of today, else with its day. */
-const momentOf = (at: number) => momentAt(at).replace(dateAt(Date.now() / 1000) + ", ", "");
-const madeFrom = ({ from, empty, at }: Draft) => (empty ? `${from.name}'s tables, no rows` : `From ${from.name}${at === undefined ? "" : " at " + momentOf(at)}`);
-
-function LaneMenu({ branch: b }: { branch: Branch }) {
-  const { card, can } = useOpenCard();
-  const page = useDb();
-  const parent = parentOf(page.db, b);
-  const [copied, say] = useState("");
-  // All it has is for somebody who may do it.
-  if (!can.contents && !can.change) return null;
-  return (
-    <Menu onOpenChange={() => say("")}>
-      <MenuTrigger className="pg-small pg-more" aria-label={"Actions for " + calledBranch(b, page.db.branches)}>
-        <Ellipsis />
-      </MenuTrigger>
-      <MenuPopup align="start" className="w-60">
-        {can.contents && (
-          <MenuItem closeOnClick={false} onClick={() => void copySecret(uriOf(card.ref, b.id)).then(() => say("Copied"), (e) => say(why(e)))}>
-            <Copy />
-            {copied || "Copy connection string"}
-          </MenuItem>
-        )}
-        {can.change && (
-          <>
-            <MenuItem onClick={() => page.setDraft({ from: b })}>
-              <GitBranch />
-              New branch from here
-            </MenuItem>
-            <MenuItem onClick={() => page.setDraft({ from: b, empty: true })}>
-              <Table2 />
-              New branch without its rows
-            </MenuItem>
-            {b.endpoint &&
-              (awake(b) ? (
-                <MenuItem onClick={() => void page.sleep(b)}>
-                  <Moon />
-                  Put to sleep
-                </MenuItem>
-              ) : (
-                <MenuItem onClick={() => void page.wake(b)}>
-                  <Power />
-                  Wake
-                </MenuItem>
-              ))}
-            {parent && (
-              <MenuItem onClick={() => void page.reset(b)}>
-                <RotateCcw />
-                Reset to {parent.name}
-              </MenuItem>
-            )}
-            {b.parent_id && (
-              <MenuItem variant="destructive" onClick={() => void page.remove(b)}>
-                <Trash2 />
-                Delete
-              </MenuItem>
-            )}
-          </>
-        )}
-      </MenuPopup>
-    </Menu>
   );
 }

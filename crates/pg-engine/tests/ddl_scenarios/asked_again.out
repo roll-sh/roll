@@ -5258,3 +5258,1578 @@ s1: COMMIT
   s1 <- ok
   s2 <- ok
 F113
+== UPDATE, an IN with DISTINCT, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT DISTINCT e.k FROM e WHERE e.m = t.note) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|1|1010|gone ; 2|1|1020|was ; 3|2|1030|was
+F122= t|1|1|1010|gone ; t|2|1|1020|was ; t|3|2|1030|was
+== UPDATE, an IN with DISTINCT, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT DISTINCT e.k FROM e WHERE e.m = t.note) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|1020|was ; 3|2|1030|was
+F123= t|1|2|10|is ; t|2|1|1020|was ; t|3|2|1030|was
+== UPDATE, an IN with a LIMIT, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note ORDER BY e.n LIMIT 1) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|1|1010|gone ; 2|1|1020|was
+F124= t|1|1|1010|gone ; t|2|1|1020|was ; t|3|2|30|was
+== UPDATE, an IN with a LIMIT, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note ORDER BY e.n LIMIT 1) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|1020|was
+F125= t|1|2|10|is ; t|2|1|1020|was ; t|3|2|30|was
+== UPDATE, an IN with GROUP BY, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note GROUP BY e.k HAVING count(*) > 0) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|1|1010|gone ; 2|1|1020|was ; 3|2|1030|was
+F122
+== UPDATE, an IN with GROUP BY, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note GROUP BY e.k HAVING count(*) > 0) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|1020|was ; 3|2|1030|was
+F123
+== UPDATE, an IN with a UNION, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note UNION SELECT 7) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|1|1010|gone ; 2|1|1020|was ; 3|2|1030|was
+F122
+== UPDATE, an IN with a UNION, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note UNION SELECT 7) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|1020|was ; 3|2|1030|was
+F123
+== UPDATE, an IN with max, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k + 1 = ANY (SELECT max(e.k) FROM e WHERE e.m = t.note) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|1|1010|gone ; 2|1|1020|was
+F124
+== UPDATE, an IN with max, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k + 1 = ANY (SELECT max(e.k) FROM e WHERE e.m = t.note) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|1020|was
+F125
+== UPDATE, an IN with a WITH, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (WITH c AS MATERIALIZED (SELECT e.k FROM e WHERE e.m = t.note) SELECT k FROM c) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|1|1010|gone ; 2|1|1020|was ; 3|2|1030|was
+F122
+== UPDATE, an IN with a WITH, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (WITH c AS MATERIALIZED (SELECT e.k FROM e WHERE e.m = t.note) SELECT k FROM c) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|1020|was ; 3|2|1030|was
+F123
+== UPDATE, an IN with DISTINCT and another operator, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k < ANY (SELECT DISTINCT e.k FROM e WHERE e.m = t.note) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|1|1010|gone ; 2|1|1020|was
+F124
+== UPDATE, an IN with DISTINCT and another operator, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k < ANY (SELECT DISTINCT e.k FROM e WHERE e.m = t.note) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|1020|was
+F125
+== UPDATE, an IN with OR false, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE (t.k IN (SELECT e.k FROM e WHERE e.m = t.note) OR false) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|1020|was ; 3|2|1030|was
+F126= t|1|1|10|gone ; t|2|1|1020|was ; t|3|2|1030|was
+== UPDATE, an IN with OR false, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE (t.k IN (SELECT e.k FROM e WHERE e.m = t.note) OR false) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|2|1010|is ; 2|1|1020|was ; 3|2|1030|was
+F127= t|1|2|1010|is ; t|2|1|1020|was ; t|3|2|1030|was
+== UPDATE, an IN with two NOTs, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE NOT (t.k NOT IN (SELECT e.k FROM e WHERE e.m = t.note)) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|1020|was ; 3|2|1030|was
+F126
+== UPDATE, an IN with two NOTs, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE NOT (t.k NOT IN (SELECT e.k FROM e WHERE e.m = t.note)) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|2|1010|is ; 2|1|1020|was ; 3|2|1030|was
+F127
+== UPDATE, an IN with = true, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE (EXISTS (SELECT 1 FROM e WHERE e.m = t.note AND e.k = t.k)) = true RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|1020|was ; 3|2|1030|was
+F126
+== UPDATE, an IN with = true, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE (EXISTS (SELECT 1 FROM e WHERE e.m = t.note AND e.k = t.k)) = true RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|2|1010|is ; 2|1|1020|was ; 3|2|1030|was
+F127
+== UPDATE, an IN with neither, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|1020|was ; 3|2|1030|was
+F126
+== UPDATE, an IN with neither, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|1020|was ; 3|2|1030|was
+F123
+== DELETE, an IN with DISTINCT, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM t WHERE t.k IN (SELECT DISTINCT e.k FROM e WHERE e.m = t.note) RETURNING id, k, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|1|gone ; 2|1|was ; 3|2|was
+F10
+== DELETE, an IN with DISTINCT, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM t WHERE t.k IN (SELECT DISTINCT e.k FROM e WHERE e.m = t.note) RETURNING id, k, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|was ; 3|2|was
+F128= t|1|2|10|is
+== DELETE, an IN with a LIMIT, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM t WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note ORDER BY e.n LIMIT 1) RETURNING id, k, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|1|gone ; 2|1|was
+F15
+== DELETE, an IN with a LIMIT, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM t WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note ORDER BY e.n LIMIT 1) RETURNING id, k, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|was
+F129= t|1|2|10|is ; t|3|2|30|was
+== DELETE, an IN with GROUP BY, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM t WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note GROUP BY e.k HAVING count(*) > 0) RETURNING id, k, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|1|gone ; 2|1|was ; 3|2|was
+F10
+== DELETE, an IN with GROUP BY, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM t WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note GROUP BY e.k HAVING count(*) > 0) RETURNING id, k, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|was ; 3|2|was
+F128
+== DELETE, an IN with a UNION, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM t WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note UNION SELECT 7) RETURNING id, k, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|1|gone ; 2|1|was ; 3|2|was
+F10
+== DELETE, an IN with a UNION, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM t WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note UNION SELECT 7) RETURNING id, k, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|was ; 3|2|was
+F128
+== DELETE, an IN with max, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM t WHERE t.k + 1 = ANY (SELECT max(e.k) FROM e WHERE e.m = t.note) RETURNING id, k, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|1|gone ; 2|1|was
+F15
+== DELETE, an IN with max, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM t WHERE t.k + 1 = ANY (SELECT max(e.k) FROM e WHERE e.m = t.note) RETURNING id, k, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|was
+F129
+== DELETE, an IN with a WITH, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM t WHERE t.k IN (WITH c AS MATERIALIZED (SELECT e.k FROM e WHERE e.m = t.note) SELECT k FROM c) RETURNING id, k, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|1|gone ; 2|1|was ; 3|2|was
+F10
+== DELETE, an IN with a WITH, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM t WHERE t.k IN (WITH c AS MATERIALIZED (SELECT e.k FROM e WHERE e.m = t.note) SELECT k FROM c) RETURNING id, k, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|was ; 3|2|was
+F128
+== DELETE, an IN with DISTINCT and another operator, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM t WHERE t.k < ANY (SELECT DISTINCT e.k FROM e WHERE e.m = t.note) RETURNING id, k, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|1|gone ; 2|1|was
+F15
+== DELETE, an IN with DISTINCT and another operator, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM t WHERE t.k < ANY (SELECT DISTINCT e.k FROM e WHERE e.m = t.note) RETURNING id, k, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|was
+F129
+== DELETE, an IN with OR false, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM t WHERE (t.k IN (SELECT e.k FROM e WHERE e.m = t.note) OR false) RETURNING id, k, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|was ; 3|2|was
+F130= t|1|1|10|gone
+== DELETE, an IN with OR false, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM t WHERE (t.k IN (SELECT e.k FROM e WHERE e.m = t.note) OR false) RETURNING id, k, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|2|is ; 2|1|was ; 3|2|was
+F10
+== DELETE, an IN with two NOTs, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM t WHERE NOT (t.k NOT IN (SELECT e.k FROM e WHERE e.m = t.note)) RETURNING id, k, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|was ; 3|2|was
+F130
+== DELETE, an IN with two NOTs, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM t WHERE NOT (t.k NOT IN (SELECT e.k FROM e WHERE e.m = t.note)) RETURNING id, k, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|2|is ; 2|1|was ; 3|2|was
+F10
+== DELETE, an IN with = true, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM t WHERE (EXISTS (SELECT 1 FROM e WHERE e.m = t.note AND e.k = t.k)) = true RETURNING id, k, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|was ; 3|2|was
+F130
+== DELETE, an IN with = true, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM t WHERE (EXISTS (SELECT 1 FROM e WHERE e.m = t.note AND e.k = t.k)) = true RETURNING id, k, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|2|is ; 2|1|was ; 3|2|was
+F10
+== DELETE, an IN with neither, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM t WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note) RETURNING id, k, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|was ; 3|2|was
+F130
+== DELETE, an IN with neither, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM t WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note) RETURNING id, k, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|was ; 3|2|was
+F128
+== MERGE, an IN with DISTINCT, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: MERGE INTO t USING q ON q.id = t.id AND t.k IN (SELECT DISTINCT e.k FROM e WHERE e.m = t.note) WHEN MATCHED THEN UPDATE SET amount = amount + 1000
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F122
+== MERGE, an IN with DISTINCT, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: MERGE INTO t USING q ON q.id = t.id AND t.k IN (SELECT DISTINCT e.k FROM e WHERE e.m = t.note) WHEN MATCHED THEN UPDATE SET amount = amount + 1000
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F123
+== MERGE, an IN with a LIMIT, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: MERGE INTO t USING q ON q.id = t.id AND t.k IN (SELECT e.k FROM e WHERE e.m = t.note ORDER BY e.n LIMIT 1) WHEN MATCHED THEN UPDATE SET amount = amount + 1000
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F124
+== MERGE, an IN with a LIMIT, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: MERGE INTO t USING q ON q.id = t.id AND t.k IN (SELECT e.k FROM e WHERE e.m = t.note ORDER BY e.n LIMIT 1) WHEN MATCHED THEN UPDATE SET amount = amount + 1000
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F125
+== MERGE, an IN with DISTINCT and another operator, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: MERGE INTO t USING q ON q.id = t.id AND t.k < ANY (SELECT DISTINCT e.k FROM e WHERE e.m = t.note) WHEN MATCHED THEN UPDATE SET amount = amount + 1000
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F124
+== MERGE, an IN with DISTINCT and another operator, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: MERGE INTO t USING q ON q.id = t.id AND t.k < ANY (SELECT DISTINCT e.k FROM e WHERE e.m = t.note) WHEN MATCHED THEN UPDATE SET amount = amount + 1000
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F125
+== MERGE, an IN with OR false, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: MERGE INTO t USING q ON q.id = t.id AND (t.k IN (SELECT e.k FROM e WHERE e.m = t.note) OR false) WHEN MATCHED THEN UPDATE SET amount = amount + 1000
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F126
+== MERGE, an IN with OR false, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: MERGE INTO t USING q ON q.id = t.id AND (t.k IN (SELECT e.k FROM e WHERE e.m = t.note) OR false) WHEN MATCHED THEN UPDATE SET amount = amount + 1000
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F127
+== MERGE, an IN with two NOTs, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: MERGE INTO t USING q ON q.id = t.id AND NOT (t.k NOT IN (SELECT e.k FROM e WHERE e.m = t.note)) WHEN MATCHED THEN UPDATE SET amount = amount + 1000
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F126
+== MERGE, an IN with two NOTs, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: MERGE INTO t USING q ON q.id = t.id AND NOT (t.k NOT IN (SELECT e.k FROM e WHERE e.m = t.note)) WHEN MATCHED THEN UPDATE SET amount = amount + 1000
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F127
+== MERGE, an IN with = true, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: MERGE INTO t USING q ON q.id = t.id AND (EXISTS (SELECT 1 FROM e WHERE e.m = t.note AND e.k = t.k)) = true WHEN MATCHED THEN UPDATE SET amount = amount + 1000
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F126
+== MERGE, an IN with = true, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: MERGE INTO t USING q ON q.id = t.id AND (EXISTS (SELECT 1 FROM e WHERE e.m = t.note AND e.k = t.k)) = true WHEN MATCHED THEN UPDATE SET amount = amount + 1000
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F127
+== MERGE, an IN with neither, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: MERGE INTO t USING q ON q.id = t.id AND t.k IN (SELECT e.k FROM e WHERE e.m = t.note) WHEN MATCHED THEN UPDATE SET amount = amount + 1000
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F126
+== MERGE, an IN with neither, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: MERGE INTO t USING q ON q.id = t.id AND t.k IN (SELECT e.k FROM e WHERE e.m = t.note) WHEN MATCHED THEN UPDATE SET amount = amount + 1000
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F123
+== FOR UPDATE, an IN with a join, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: SELECT id, k, note FROM t WHERE t.k IN (SELECT e.k FROM e JOIN e e2 ON e2.k = e.k WHERE e2.m = t.note) ORDER BY id FOR UPDATE
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|was ; 3|2|was
+F131= t|1|1|10|gone ; t|2|1|20|was ; t|3|2|30|was
+== FOR UPDATE, an IN with a join, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: SELECT id, k, note FROM t WHERE t.k IN (SELECT e.k FROM e JOIN e e2 ON e2.k = e.k WHERE e2.m = t.note) ORDER BY id FOR UPDATE
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|was ; 3|2|was
+F132= t|1|2|10|is ; t|2|1|20|was ; t|3|2|30|was
+== FOR UPDATE, an IN with a join, locks what it returns
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: UPDATE t SET note = 'none' WHERE id = 2
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: SELECT id FROM t WHERE t.k IN (SELECT e.k FROM e JOIN e e2 ON e2.k = e.k WHERE e2.m = t.note) ORDER BY id FOR UPDATE
+  s1 <- 1 ; 3
+s2: SELECT id FROM t ORDER BY id FOR UPDATE SKIP LOCKED
+  s2 <- 2
+s1: COMMIT
+  s1 <- ok
+F133= t|1|1|10|was ; t|2|1|20|none ; t|3|2|30|was
+== FOR UPDATE, an EXISTS with a join, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: SELECT id, k, note FROM t WHERE EXISTS (SELECT 1 FROM e JOIN e e2 ON e2.k = e.k WHERE e.m = t.note AND e2.k = t.k) ORDER BY id FOR UPDATE
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|was ; 3|2|was
+F131
+== FOR UPDATE, an EXISTS with a join, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: SELECT id, k, note FROM t WHERE EXISTS (SELECT 1 FROM e JOIN e e2 ON e2.k = e.k WHERE e.m = t.note AND e2.k = t.k) ORDER BY id FOR UPDATE
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|was ; 3|2|was
+F132
+== FOR UPDATE, an EXISTS with a join, locks what it returns
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: UPDATE t SET note = 'none' WHERE id = 2
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: SELECT id FROM t WHERE EXISTS (SELECT 1 FROM e JOIN e e2 ON e2.k = e.k WHERE e.m = t.note AND e2.k = t.k) ORDER BY id FOR UPDATE
+  s1 <- 1 ; 3
+s2: SELECT id FROM t ORDER BY id FOR UPDATE SKIP LOCKED
+  s2 <- 2
+s1: COMMIT
+  s1 <- ok
+F133
+== a queue read by two workers, an IN with a join
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was'),(4,9,40,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: SELECT id FROM t WHERE t.k IN (SELECT e.k FROM e JOIN e e2 ON e2.k = e.k WHERE e2.m = t.note) ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED
+  s1 <- 1
+s2: UPDATE t SET note = 'taken' WHERE id = (SELECT id FROM t WHERE t.k IN (SELECT e.k FROM e JOIN e e2 ON e2.k = e.k WHERE e2.m = t.note) ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id
+  s2 <- 2
+s3: SELECT id FROM t WHERE id > 2 ORDER BY id FOR UPDATE NOWAIT
+  s3 <- 3 ; 4
+s1: COMMIT
+  s1 <- ok
+F134= t|1|1|10|was ; t|2|1|20|taken ; t|3|2|30|was ; t|4|9|40|was
+== FOR UPDATE of an inherited table that reads its ctid locks what it returns
+s0: CREATE TABLE t(id int, k int, amount int, note text); CREATE TABLE tk(y int) INHERITS (t); INSERT INTO t VALUES (1,1,10,'was'),(2,9,20,'was'); INSERT INTO tk VALUES (3,2,30,'was'),(4,9,40,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: SELECT t.id, t.tableoid::regclass FROM t JOIN e ON e.k = t.k AND e.m = t.note WHERE t.ctid IS NOT NULL ORDER BY 1 FOR UPDATE OF t
+  s1 <- 1|t ; 3|tk
+s2: SELECT id FROM t ORDER BY id FOR UPDATE SKIP LOCKED
+  s2 <- 2 ; 4
+s1: COMMIT
+  s1 <- ok
+F135= t|1|1|10|was ; t|2|9|20|was ; tk|3|2|30|was ; tk|4|9|40|was
+== an IN with an EXISTS that reads the row, beside another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e WHERE EXISTS (SELECT 1 FROM e x WHERE x.m = t.note AND x.k = e.k)) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|1|1010|gone ; 2|1|1020|was ; 3|2|1030|was
+F122
+== MERGE into a partitioned table, an IN with an EXISTS that reads the row, beside another column
+s0: CREATE TABLE t(id int, k int, amount int, note text) PARTITION BY LIST (k); CREATE TABLE t1 PARTITION OF t FOR VALUES IN (1); CREATE TABLE t2 PARTITION OF t DEFAULT; INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: MERGE INTO t USING q ON q.id = t.id AND t.k IN (SELECT e.k FROM e WHERE EXISTS (SELECT 1 FROM e x WHERE x.m = t.note AND x.k = e.k)) WHEN MATCHED THEN UPDATE SET amount = amount + 1000
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F136= t1|1|1|1010|gone ; t1|2|1|1020|was ; t2|3|2|1030|was
+== FOR UPDATE, an IN with an EXISTS that reads the row, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: SELECT id, k, note FROM t WHERE t.k IN (SELECT e.k FROM e WHERE EXISTS (SELECT 1 FROM e x WHERE x.m = t.note AND x.k = e.k)) ORDER BY id FOR UPDATE
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|was ; 3|2|was
+F132
+== UPDATE, an IN with a LEFT JOIN, the condition above it, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e LEFT JOIN e x ON x.n = e.n + 1 WHERE e.m = t.note) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|1020|was ; 3|2|1030|was
+F126
+== UPDATE, an IN with a LEFT JOIN, the condition above it, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e LEFT JOIN e x ON x.n = e.n + 1 WHERE e.m = t.note) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|1020|was ; 3|2|1030|was
+F123
+== UPDATE, an IN with a LEFT JOIN that reads the row, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e LEFT JOIN e x ON x.n = e.n AND x.m = t.note WHERE e.n < 9) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|1|1010|gone ; 2|1|1020|was ; 3|2|1030|was
+F122
+== UPDATE, an IN with a LEFT JOIN that reads the row, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e LEFT JOIN e x ON x.n = e.n AND x.m = t.note WHERE e.n < 9) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|1020|was ; 3|2|1030|was
+F123
+== UPDATE, an IN with an EXISTS that reads the row alone, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e WHERE EXISTS (SELECT 1 FROM e x WHERE x.m = t.note)) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|1020|was ; 3|2|1030|was
+F126
+== UPDATE, an IN with an EXISTS that reads the row alone, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e WHERE EXISTS (SELECT 1 FROM e x WHERE x.m = t.note)) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|1020|was ; 3|2|1030|was
+F123
+== UPDATE, an IN with the row's own value, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT t.k FROM e WHERE e.n = t.id AND EXISTS (SELECT 1 FROM e x WHERE x.n = t.id))
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F122
+== UPDATE, an IN with the row's own value, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT t.k FROM e WHERE e.n = t.id AND EXISTS (SELECT 1 FROM e x WHERE x.n = t.id))
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F127
+== UPDATE, an IN with CASE WHEN true, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE CASE WHEN true THEN t.k IN (SELECT DISTINCT e.k FROM e WHERE e.m = t.note) ELSE false END RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|1020|was ; 3|2|1030|was
+F126
+== UPDATE, an IN with CASE WHEN true, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE CASE WHEN true THEN t.k IN (SELECT DISTINCT e.k FROM e WHERE e.m = t.note) ELSE false END RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|2|1010|is ; 2|1|1020|was ; 3|2|1030|was
+F127
+== UPDATE, an IN with a function around it, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE same(t.k IN (SELECT e.k FROM e WHERE e.m = t.note)) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|1020|was ; 3|2|1030|was
+F126
+== UPDATE, an IN with a function around it, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE same(t.k IN (SELECT e.k FROM e WHERE e.m = t.note)) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|2|1010|is ; 2|1|1020|was ; 3|2|1030|was
+F127
+== UPDATE, an IN with a WITH, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (WITH c AS (SELECT * FROM e) SELECT c.k FROM c WHERE c.m = t.note) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|1|1010|gone ; 2|1|1020|was ; 3|2|1030|was
+F122
+== UPDATE, an IN with a WITH, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (WITH c AS (SELECT * FROM e) SELECT c.k FROM c WHERE c.m = t.note) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|1020|was ; 3|2|1030|was
+F123
+== UPDATE, an IN with a UNION ALL, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note UNION ALL SELECT e.k + 50 FROM e) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|1020|was ; 3|2|1030|was
+F126
+== UPDATE, an IN with a UNION ALL, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note UNION ALL SELECT e.k + 50 FROM e) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|2|1010|is ; 2|1|1020|was ; 3|2|1030|was
+F127
+== UPDATE, an IN with a DISTINCT FROM sub-select, the condition above it, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT y.k FROM (SELECT DISTINCT k, m FROM e) y WHERE y.m = t.note) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|1020|was ; 3|2|1030|was
+F126
+== UPDATE, an IN with a DISTINCT FROM sub-select, the condition above it, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT y.k FROM (SELECT DISTINCT k, m FROM e) y WHERE y.m = t.note) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|1020|was ; 3|2|1030|was
+F123
+== UPDATE, an EXISTS with a join in its FROM that reads the row, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE EXISTS (SELECT 1 FROM e JOIN e x ON x.n = e.n AND e.m = t.note WHERE e.k = t.k) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|1020|was ; 3|2|1030|was
+F126
+== UPDATE, an EXISTS with a join in its FROM that reads the row, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE EXISTS (SELECT 1 FROM e JOIN e x ON x.n = e.n AND e.m = t.note WHERE e.k = t.k) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|2|1010|is ; 2|1|1020|was ; 3|2|1030|was
+F127
+== UPDATE, an EXISTS with a function of the row in its FROM, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE EXISTS (SELECT 1 FROM ek(t.note) y WHERE y.k = t.k) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|1020|was ; 3|2|1030|was
+F126
+== UPDATE, an EXISTS with a function of the row in its FROM, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE EXISTS (SELECT 1 FROM ek(t.note) y WHERE y.k = t.k) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|2|1010|is ; 2|1|1020|was ; 3|2|1030|was
+F127
+== FOR UPDATE, an IN with a LEFT JOIN, the condition above it, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: SELECT id, k, note FROM t WHERE t.k IN (SELECT e.k FROM e LEFT JOIN e x ON x.n = e.n + 1 WHERE e.m = t.note) ORDER BY id FOR UPDATE
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|was ; 3|2|was
+F131
+== FOR UPDATE, an IN with a LEFT JOIN, the condition above it, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: SELECT id, k, note FROM t WHERE t.k IN (SELECT e.k FROM e LEFT JOIN e x ON x.n = e.n + 1 WHERE e.m = t.note) ORDER BY id FOR UPDATE
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|was ; 3|2|was
+F132
+== FOR UPDATE, an IN with a LEFT JOIN that reads the row, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: SELECT id, k, note FROM t WHERE t.k IN (SELECT e.k FROM e LEFT JOIN e x ON x.n = e.n AND x.m = t.note WHERE e.n < 9) ORDER BY id FOR UPDATE
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|1|gone ; 2|1|was ; 3|2|was
+F131
+== FOR UPDATE, an IN with a LEFT JOIN that reads the row, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: SELECT id, k, note FROM t WHERE t.k IN (SELECT e.k FROM e LEFT JOIN e x ON x.n = e.n AND x.m = t.note WHERE e.n < 9) ORDER BY id FOR UPDATE
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|was ; 3|2|was
+F132
+== FOR UPDATE, an IN with an EXISTS that reads the row alone, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: SELECT id, k, note FROM t WHERE t.k IN (SELECT e.k FROM e WHERE EXISTS (SELECT 1 FROM e x WHERE x.m = t.note)) ORDER BY id FOR UPDATE
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|was ; 3|2|was
+F131
+== FOR UPDATE, an IN with the row's own value, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: SELECT id, k, note FROM t WHERE t.k IN (SELECT t.k FROM e WHERE e.n = t.id AND EXISTS (SELECT 1 FROM e x WHERE x.n = t.id)) ORDER BY id FOR UPDATE
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|1|gone ; 2|1|was ; 3|2|was
+F131
+== FOR UPDATE, an IN with the row's own value, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: SELECT id, k, note FROM t WHERE t.k IN (SELECT t.k FROM e WHERE e.n = t.id AND EXISTS (SELECT 1 FROM e x WHERE x.n = t.id)) ORDER BY id FOR UPDATE
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|2|is ; 2|1|was ; 3|2|was
+F132
+== FOR UPDATE, an IN with CASE WHEN true, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: SELECT id, k, note FROM t WHERE CASE WHEN true THEN t.k IN (SELECT DISTINCT e.k FROM e WHERE e.m = t.note) ELSE false END ORDER BY id FOR UPDATE
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|was ; 3|2|was
+F131
+== FOR UPDATE, an IN with CASE WHEN true, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: SELECT id, k, note FROM t WHERE CASE WHEN true THEN t.k IN (SELECT DISTINCT e.k FROM e WHERE e.m = t.note) ELSE false END ORDER BY id FOR UPDATE
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|2|is ; 2|1|was ; 3|2|was
+F132
+== FOR UPDATE, an IN with a function around it, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: SELECT id, k, note FROM t WHERE same(t.k IN (SELECT e.k FROM e WHERE e.m = t.note)) ORDER BY id FOR UPDATE
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|was ; 3|2|was
+F131
+== FOR UPDATE, an IN with a function around it, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: SELECT id, k, note FROM t WHERE same(t.k IN (SELECT e.k FROM e WHERE e.m = t.note)) ORDER BY id FOR UPDATE
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|2|is ; 2|1|was ; 3|2|was
+F132
+== FOR UPDATE, an IN with a WITH, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: SELECT id, k, note FROM t WHERE t.k IN (WITH c AS (SELECT * FROM e) SELECT c.k FROM c WHERE c.m = t.note) ORDER BY id FOR UPDATE
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|was ; 3|2|was
+F132
+== FOR UPDATE, an IN with a UNION ALL, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: SELECT id, k, note FROM t WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note UNION ALL SELECT e.k + 50 FROM e) ORDER BY id FOR UPDATE
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|was ; 3|2|was
+F131
+== FOR UPDATE, an IN with a UNION ALL, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: SELECT id, k, note FROM t WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note UNION ALL SELECT e.k + 50 FROM e) ORDER BY id FOR UPDATE
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|2|is ; 2|1|was ; 3|2|was
+F132
+== FOR UPDATE, an IN with a DISTINCT FROM sub-select, the condition above it, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: SELECT id, k, note FROM t WHERE t.k IN (SELECT y.k FROM (SELECT DISTINCT k, m FROM e) y WHERE y.m = t.note) ORDER BY id FOR UPDATE
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|was ; 3|2|was
+F131
+== FOR UPDATE, an IN with a DISTINCT FROM sub-select, the condition above it, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: SELECT id, k, note FROM t WHERE t.k IN (SELECT y.k FROM (SELECT DISTINCT k, m FROM e) y WHERE y.m = t.note) ORDER BY id FOR UPDATE
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|was ; 3|2|was
+F132
+== FOR UPDATE, an EXISTS with a join in its FROM that reads the row, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: SELECT id, k, note FROM t WHERE EXISTS (SELECT 1 FROM e JOIN e x ON x.n = e.n AND e.m = t.note WHERE e.k = t.k) ORDER BY id FOR UPDATE
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|was ; 3|2|was
+F131
+== FOR UPDATE, an EXISTS with a join in its FROM that reads the row, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: SELECT id, k, note FROM t WHERE EXISTS (SELECT 1 FROM e JOIN e x ON x.n = e.n AND e.m = t.note WHERE e.k = t.k) ORDER BY id FOR UPDATE
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|2|is ; 2|1|was ; 3|2|was
+F132
+== FOR UPDATE, an EXISTS with a function of the row in its FROM, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: SELECT id, k, note FROM t WHERE EXISTS (SELECT 1 FROM ek(t.note) y WHERE y.k = t.k) ORDER BY id FOR UPDATE
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|was ; 3|2|was
+F131
+== FOR UPDATE, an EXISTS with a function of the row in its FROM, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: SELECT id, k, note FROM t WHERE EXISTS (SELECT 1 FROM ek(t.note) y WHERE y.k = t.k) ORDER BY id FOR UPDATE
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|2|is ; 2|1|was ; 3|2|was
+F132
+== UPDATE, an IN with a condition beside an EXISTS, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note AND EXISTS (SELECT 1 FROM e x WHERE x.k = e.k)) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|1|1010|gone ; 2|1|1020|was ; 3|2|1030|was
+F122
+== UPDATE, an IN with a condition beside an EXISTS, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note AND EXISTS (SELECT 1 FROM e x WHERE x.k = e.k)) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|1020|was ; 3|2|1030|was
+F123
+== UPDATE, an IN with a condition beside a NOT EXISTS, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note AND NOT EXISTS (SELECT 1 FROM e x WHERE x.k = e.k + 40)) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|1|1010|gone ; 2|1|1020|was ; 3|2|1030|was
+F122
+== UPDATE, an IN with a condition beside a NOT EXISTS, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note AND NOT EXISTS (SELECT 1 FROM e x WHERE x.k = e.k + 40)) RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|1020|was ; 3|2|1030|was
+F123
+== UPDATE, an IN with a cast around it, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE (t.k IN (SELECT DISTINCT e.k FROM e WHERE e.m = t.note))::bool RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|1|1010|gone ; 2|1|1020|was ; 3|2|1030|was
+F122
+== UPDATE, an IN with a cast around it, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET amount = amount + 1000 WHERE (t.k IN (SELECT DISTINCT e.k FROM e WHERE e.m = t.note))::bool RETURNING id, k, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|1020|was ; 3|2|1030|was
+F123
+== FOR UPDATE, an IN with a condition beside an EXISTS, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: SELECT id, k, note FROM t WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note AND EXISTS (SELECT 1 FROM e x WHERE x.k = e.k)) ORDER BY id FOR UPDATE
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|was ; 3|2|was
+F132
+== FOR UPDATE, an IN with a condition beside a NOT EXISTS, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: SELECT id, k, note FROM t WHERE t.k IN (SELECT e.k FROM e WHERE e.m = t.note AND NOT EXISTS (SELECT 1 FROM e x WHERE x.k = e.k + 40)) ORDER BY id FOR UPDATE
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|was ; 3|2|was
+F132
+== FOR UPDATE, an IN with a cast around it, as written, another column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET note = 'gone' WHERE id = 1
+  s1 <- ok
+s2: SELECT id, k, note FROM t WHERE (t.k IN (SELECT DISTINCT e.k FROM e WHERE e.m = t.note))::bool ORDER BY id FOR UPDATE
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|1|gone ; 2|1|was ; 3|2|was
+F131
+== FOR UPDATE, an IN with a cast around it, as written, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
+  s1 <- ok
+s2: SELECT id, k, note FROM t WHERE (t.k IN (SELECT DISTINCT e.k FROM e WHERE e.m = t.note))::bool ORDER BY id FOR UPDATE
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|was ; 3|2|was
+F132
