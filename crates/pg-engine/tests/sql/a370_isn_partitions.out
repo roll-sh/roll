@@ -1,0 +1,133 @@
+> create extension isn
+-- CREATE EXTENSION
+
+> create table p (k isbn) partition by range (k isbn_ops)
+-- CREATE TABLE
+
+> create table p1 partition of p for values from ('0-306-40615-2') to ('1-84356-028-3')
+-- CREATE TABLE
+
+> insert into p values ('0-393-04002-X'), ('0-306-40615-2')
+-- INSERT 0 2
+
+> insert into p values ('1-84356-028-3')
+ERROR 23514: no partition of relation "p" found for row
+DETAIL: Partition key of the failing row contains (k) = (1-84356-028-3).
+OBJECTS: schema=public table=p
+
+> select * from p order by k
+k:user
+0-306-40615-2
+0-393-04002-X
+-- SELECT 2
+
+> create table u (k isbn primary key, e ean13 unique)
+-- CREATE TABLE
+
+> insert into u values ('0-393-04002-X', '9780393040029')
+-- INSERT 0 1
+
+> insert into u values ('0-393-04002-X', null)
+ERROR 23505: duplicate key value violates unique constraint "u_pkey"
+DETAIL: Key (k)=(0-393-04002-X) already exists.
+OBJECTS: schema=public table=u constraint=u_pkey
+
+> select isbncmp('0-393-04002-X'::isbn, '0-306-40615-2'::isbn)
+ERROR 42883: function isbncmp(isbn, isbn) does not exist (at 8)
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+
+> create table l (k isbn) partition by list (k isbn_ops)
+-- CREATE TABLE
+
+> create table l1 partition of l for values in ('0-306-40615-2')
+-- CREATE TABLE
+
+> insert into l values ('0-306-40615-2')
+-- INSERT 0 1
+
+> select k, count(*) from u group by k order by k
+k:user | count:int8
+0-393-04002-X | 1
+-- SELECT 1
+
+> drop table l
+-- DROP TABLE
+
+> explain (costs off) select * from p where k = '0-306-40615-2'
+QUERY PLAN:text
+Seq Scan on p1 p
+  Filter: (k = '0-306-40615-2'::isbn)
+-- EXPLAIN
+
+> create function my_cmp(text, text) returns int language internal immutable strict as 'bttextcmp'
+-- CREATE FUNCTION
+
+> create operator class my_ops for type text using btree as operator 1 <, operator 2 <=, operator 3 =, operator 4 >=, operator 5 >, function 1 my_cmp(text, text)
+-- CREATE OPERATOR CLASS
+
+> create function my_bpcmp(bpchar, bpchar) returns int language internal immutable strict as 'bpcharcmp'
+-- CREATE FUNCTION
+
+> create operator class my_bp_ops for type bpchar using btree as operator 1 <, operator 2 <=, operator 3 =, operator 4 >=, operator 5 >, function 1 my_bpcmp(bpchar, bpchar)
+-- CREATE OPERATOR CLASS
+
+> create table t (k text collate "en-US-x-icu" primary key) partition by range (k my_ops)
+-- CREATE TABLE
+
+> create table t1 partition of t for values from (minvalue) to ('B')
+-- CREATE TABLE
+
+> create table t2 partition of t for values from ('B') to ('c')
+-- CREATE TABLE
+
+> create table t3 partition of t for values from ('c') to (maxvalue)
+-- CREATE TABLE
+
+> insert into t values ('a'), ('B'), ('b'), ('C'), ('_x'), ('Z'), ('é'), ('z')
+-- INSERT 0 8
+
+> select tableoid::regclass, k from t order by k
+tableoid:regclass | k:text
+t1 | _x
+t1 | a
+t1 | b
+t2 | B
+t3 | C
+t3 | é
+t3 | z
+t3 | Z
+-- SELECT 8
+
+> do $$ declare v text; begin foreach v in array array['a', 'B', 'b', 'C', '_x', 'Z', 'é', 'z'] loop begin insert into t values (v); raise notice '% taken twice', v; exception when unique_violation then null; end; end loop; end $$
+-- DO
+
+> select count(*) from t where k = 'B'
+count:int8
+1
+-- SELECT 1
+
+> create table b (k char(4) collate "en-US-x-icu" primary key) partition by range (k my_bp_ops)
+-- CREATE TABLE
+
+> create table b1 partition of b for values from (minvalue) to ('B')
+-- CREATE TABLE
+
+> create table b2 partition of b for values from ('B') to ('c')
+-- CREATE TABLE
+
+> create table b3 partition of b for values from ('c') to (maxvalue)
+-- CREATE TABLE
+
+> insert into b values ('a'), ('B'), ('b '), ('C'), ('_x'), ('z')
+-- INSERT 0 6
+
+> select tableoid::regclass, k from b order by k
+tableoid:regclass | k:bpchar
+b1 | _x  
+b1 | a   
+b1 | b   
+b2 | B   
+b3 | C   
+b3 | z   
+-- SELECT 6
+
