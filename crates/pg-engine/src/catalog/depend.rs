@@ -1627,7 +1627,7 @@ fn collation_depends(cat: &Catalog, scope: Option<&Scope>, out: &mut Out) {
         }
         // StorePartitionKey: each key's collation (written, or its column's).
         for k in t.partkey.iter().flat_map(|k| &k.cols) {
-            let coll = k.collation.clone().or_else(|| t.columns.get(k.col?)?.collation.clone());
+            let coll = k.ty.collatable().then(|| super::partition::key_collation(t, k));
             if let Some(oid) = user(&coll) {
                 out.add((REL, t.oid, 0), (COLLATION, oid, 0), 'n');
             }
