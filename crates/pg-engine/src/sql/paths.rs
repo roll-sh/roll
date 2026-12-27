@@ -912,6 +912,12 @@ fn call_operator(def: &FuncDef) -> u32 {
     crate::sql::func::oper_row(def.name, def).oid
 }
 
+/// `matches_key`, under a COLLATE or not: one naming the index's collation is a relabeling
+/// (whether it does: `collation_matches`).
+fn is_collated_key(e: &Expr, key: &Expr) -> bool {
+    matches_key(e, key) || matches!(key_operand(e), Expr::Collate(x, ..) if matches_key(x, key))
+}
+
 /// match_opclause_to_indexcol for an index whose column supports its operator family's
 /// operators (GiST, SP-GiST, GIN, BRIN): `key op value`, `value op key` when the
 /// commutator is in the family, and IS [NOT] NULL where the AM searches for nulls.
@@ -919,6 +925,13 @@ fn family_clause(ii: &IndexInfo, col: usize, qn: usize, q: &Expr) -> Option<ICla
     let key = &ii.keys[col];
     let ops = ii.fam_ops.get(col)?;
     let searchable = |oid: u32| oid != 0 && ops.iter().any(|(o, p, _)| *o == oid && *p == 's');
+    if let Expr::Call(_, args, _) = q
+        && let [a, b] = &args[..]
+        && !collation_matches(ii, col, &[a, b])
+    {
+        return None;
+    }
+    let is_key = |e: &Expr| is_collated_key(e, key);
     let mk = |expr: Expr, kind: Kind, value: Option<Expr>| IClause {
         col,
         qual: qn,
@@ -932,7 +945,7 @@ fn family_clause(ii: &IndexInfo, col: usize, qn: usize, q: &Expr) -> Option<ICla
         // text_starts_with_support: starts_with(key, prefix) as `key ^@ prefix` where the
         // family has ^@ (the function is still checked on each row).
         Expr::Call(def, args, ty) if def.name == "starts_with" && args.len() == 2 => {
-            if !matches_key(&args[0], key) || !scan_const(&args[1]) {
+            if !is_key(&args[0]) || !scan_const(&args[1]) {
                 return None;
             }
             let op = crate::sql::func::resolve_binop("^@", &DataType::Text, &DataType::Text)
@@ -941,6 +954,11 @@ fn family_clause(ii: &IndexInfo, col: usize, qn: usize, q: &Expr) -> Option<ICla
             if !searchable(call_operator(&op)) {
                 return None;
             }
+            // (Under the call's own collation.)
+            let op = match &def.coll {
+                Some(_) => Arc::new(FuncDef { coll: def.coll.clone(), ..(*op).clone() }),
+                None => op,
+            };
             let e = Expr::Call(op.clone(), vec![args[0].clone(), args[1].clone()], ty.clone());
             let mut c = mk(e, Kind::Op(op.name), Some(args[1].clone()));
             c.lossy = true;
@@ -949,10 +967,10 @@ fn family_clause(ii: &IndexInfo, col: usize, qn: usize, q: &Expr) -> Option<ICla
         Expr::Call(def, args, ty) if args.len() == 2 => {
             let (a, b) = (&args[0], &args[1]);
             let oid = ii.op_oid(def);
-            if matches_key(a, key) && scan_const(b) && searchable(oid) {
+            if is_key(a) && scan_const(b) && searchable(oid) {
                 return Some(mk(q.clone(), Kind::Op(def.name), Some(b.clone())));
             }
-            if matches_key(b, key) && scan_const(a) {
+            if is_key(b) && scan_const(a) {
                 let (com, cdef) = ii.commutator(def)?;
                 if searchable(com) {
                     let e = Expr::Call(cdef.clone(), vec![b.clone(), a.clone()], ty.clone());
@@ -1017,7 +1035,7 @@ fn match_clause(
     // order isn't theirs: no key range, the scan checks them on each row).
     if let Some(Some((_, ops))) = ii.order.get(col) {
         return match q {
-            Expr::Call(def, args, _) if args.len() == 2 && matches_key(&args[0], key) => {
+            Expr::Call(def, args, _) if args.len() == 2 && matches_key(&args[0], key) && collation_matches(ii, col, &[&args[0], &args[1]]) => {
                 let (_, s) = ops.iter().find(|(n, _)| n == def.name)?;
                 Some(IClause {
                     col,
@@ -1072,8 +1090,7 @@ fn match_clause(
                 && key_order_op(ii, col, def)
                 && collation_matches(ii, col, &[&args[0], &args[1]]) =>
         {
-            // (A COLLATE naming the index's collation is a relabeling.)
-            let coll_key = |e: &Expr| matches_key(e, key) || matches!(key_operand(e), Expr::Collate(x, ..) if matches_key(x, key));
+            let coll_key = |e: &Expr| is_collated_key(e, key);
             let (a, b) = (&args[0], &args[1]);
             if coll_key(a) && scan_const(b) && family(&b.ty()) == kty {
                 return Some(mk(q.clone(), Kind::Op(strat(def.name)), Some(b.clone())));
@@ -3525,13 +3542,15 @@ fn order_by_ops(ii: &IndexInfo, w: &Want) -> (Vec<PathKey>, Vec<Expr>) {
         if args.len() != 2 {
             break;
         }
+        // (match_clause_to_ordering_op: IndexCollMatchesExprColl.)
+        let collated = |col: usize| collation_matches(ii, col, &[&args[0], &args[1]]);
         // (An uncorrelated scalar sub-select is an InitPlan's Param to Postgres: a value fixed
         // for the scan, whatever the sub-select calls.)
         let initplan = |e: &Expr| {
             matches!(e, Expr::Subquery(s) if s.params.is_empty() && matches!(s.kind, crate::sql::expr::SubqueryKind::Scalar) && s.func.is_none())
         };
         let fixed = |e: &Expr| e.columns().is_empty() && (!e.is_volatile() || initplan(e));
-        for (col, key) in ii.keys.iter().enumerate() {
+        for (col, key) in ii.keys.iter().enumerate().filter(|(col, _)| collated(*col)) {
             let ops = &ii.fam_ops[col];
             let ordering = |oid: u32| {
                 oid != 0 && ops.iter().any(|(o, p, sf)| *o == oid && *p == 'o' && *sf != 0)
