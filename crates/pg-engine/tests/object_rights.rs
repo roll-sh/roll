@@ -165,3 +165,57 @@ fn compare(script: &Script) {
         panic!("differs (all of it: {}):\n{}", path(script, "actual").display(), shown.join("\n"));
     }
 }
+
+/// A policy that isn't true of a row, NULL as well as false, keeps it from everything else the statement asks: through a
+/// cursor of any kind too, however it moves. (A row whose policy is true is asked: the same reads fail then.)
+#[test]
+fn a_policy_that_is_null_hides_its_row_from_a_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = common::open_store(dir.path());
+    let mut s = common::engine_session(store.clone(), "cursors");
+    let mut run = |q: &str| s.query(q).map(|_| ()).map_err(|e| format!("{e:?}"));
+    for q in [
+        "CREATE ROLE reader; CREATE TABLE b (id int PRIMARY KEY, tenant int, x text, z int)",
+        "INSERT INTO b VALUES (1, 1, 'shown', 1), (2, 2, 'hidden', 0), (3, NULL, 'hidden', 0), (4, 1, 'shown', 1); ANALYZE b",
+        "ALTER TABLE b ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON b USING (tenant = current_setting('app.tenant', true)::int)",
+        "CREATE FUNCTION seen(text) RETURNS bool LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN IF $1 = 'hidden' THEN RAISE EXCEPTION 'a hidden row'; END IF; RETURN true; END $$",
+        "CREATE FUNCTION seen_cheap(text) RETURNS bool LANGUAGE plpgsql IMMUTABLE COST 0.0000001 AS $$ BEGIN IF $1 = 'hidden' THEN RAISE EXCEPTION 'a hidden row'; END IF; RETURN true; END $$",
+        "GRANT ALL ON b TO reader",
+    ] {
+        run(q).unwrap_or_else(|e| panic!("{q}: {e}"));
+    }
+    let mut reads = Vec::new();
+    for cond in ["seen(x)", "seen_cheap(x)", "1 / z > 0", "id > 0 AND seen(x)"] {
+        let q = format!("SELECT * FROM b WHERE {cond}");
+        for (kind, order) in [
+            ("CURSOR", ""), ("NO SCROLL CURSOR", ""), ("SCROLL CURSOR", ""), ("BINARY CURSOR", ""), ("CURSOR WITH HOLD", ""),
+            ("SCROLL CURSOR", " ORDER BY id"), ("SCROLL CURSOR", " LIMIT 5"), ("CURSOR", " FOR UPDATE"),
+        ] {
+            let moves = match kind.starts_with("SCROLL") {
+                true => "MOVE LAST FROM c; FETCH BACKWARD ALL FROM c; FETCH FIRST FROM c; FETCH ABSOLUTE 2 FROM c; FETCH RELATIVE -1 FROM c; MOVE FORWARD ALL FROM c; FETCH PRIOR FROM c",
+                false => "FETCH 1 FROM c; MOVE 1 FROM c; FETCH ALL FROM c",
+            };
+            reads.push(format!("BEGIN; DECLARE c {kind} FOR {q}{order}; {moves}; CLOSE c; COMMIT"));
+        }
+        reads.push(format!("BEGIN; DECLARE c CURSOR FOR {q}; FETCH 1 FROM c; UPDATE b SET z = z WHERE CURRENT OF c; MOVE ALL FROM c; ROLLBACK"));
+        reads.push(q);
+    }
+    run("SET ROLE reader").unwrap();
+    // The setting absent (every row's policy is NULL), then one tenant's (NULL for the row without one).
+    for set in ["", "SET app.tenant = 1"] {
+        run(set).unwrap();
+        for r in &reads {
+            // (No row to stand on.)
+            if set.is_empty() && r.contains("CURRENT OF") {
+                continue;
+            }
+            run(r).unwrap_or_else(|e| panic!("a hidden row was seen ({set}) by {r}: {e}"));
+        }
+    }
+    run("SET app.tenant = 2").unwrap();
+    for r in &reads {
+        let e = run(r).expect_err(&format!("a shown row wasn't read by {r}: it says nothing of hidden ones"));
+        assert!(e.contains("a hidden row") || e.contains("division by zero"), "{r}: {e}");
+        run("ROLLBACK").unwrap();
+    }
+}

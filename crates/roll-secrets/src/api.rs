@@ -139,6 +139,8 @@ pub fn router(s: Arc<Secrets>) -> Router {
         .route(&format!("{P}/health/reopen"), post(reopen_finding))
         .route(&format!("{P}/adopt"), post(adopt))
         .route("/v1/secrets/findings", get(all_health))
+        .route("/v1/secrets/moves/{kind}/{ref}", get(moves_stop))
+        .route(&format!("{K}/end"), post(end_login))
         .route(&format!("{P}/rotations"), get(rotations))
         .route(&format!("{P}/kms"), get(kms_key).put(set_kms_key).delete(unset_kms_key))
         .route(&format!("{P}/kms/rotate-data-key"), post(rotate_data_key))
@@ -249,6 +251,7 @@ pub fn status_of(e: &Error) -> (StatusCode, Option<&'static str>) {
         Error::Forbidden(_) => (StatusCode::FORBIDDEN, Some("forbidden")),
         Error::MakerUnreachable(_) => (StatusCode::FORBIDDEN, Some("maker_unreachable")),
         Error::NeedsSession(_) => (StatusCode::FORBIDDEN, Some("needs_session")),
+        Error::PolicyNever(..) => (StatusCode::FORBIDDEN, Some("policy_never")),
         Error::StepUpRequired(_) => (StatusCode::FORBIDDEN, Some("step_up_required")),
         Error::RevealApprovalRequired(_) => (StatusCode::FORBIDDEN, Some("reveal_approval_required")),
         Error::LastingApprovalRequired(..) => (StatusCode::FORBIDDEN, Some("lasting_approval_required")),
@@ -258,6 +261,7 @@ pub fn status_of(e: &Error) -> (StatusCode, Option<&'static str>) {
         Error::Conflict(code, _) => (StatusCode::CONFLICT, Some(*code)),
         Error::TooMany(_) => (StatusCode::TOO_MANY_REQUESTS, Some("rate_limited")),
         Error::Unavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, Some("no_key")),
+        Error::Unread(_) => (StatusCode::SERVICE_UNAVAILABLE, Some("unavailable")),
         Error::KeyDenied(_) => (StatusCode::LOCKED, Some("kms_denied")),
         Error::Frozen(_) => (StatusCode::LOCKED, Some("frozen")),
         Error::Link(_) | Error::Throttled(..) => (StatusCode::BAD_GATEWAY, Some("link")),
@@ -282,6 +286,9 @@ impl IntoResponse for Error {
             for (k, v) in ask.fields() {
                 body[k] = v;
             }
+        }
+        if let Error::PolicyNever(_, guardrail) = &self {
+            body["guardrail"] = (**guardrail).clone();
         }
         let mut r = (status, Json(body)).into_response();
         if let Error::Db(code_sql::Error::ReadOnly(_)) = self {
@@ -759,8 +766,9 @@ async fn delete_secret(State(s): S, Who(c): Who, Path((project, env, key)): Path
 
 async fn reveal(State(s): S, Who(c): Who, Path((project, env, key)): Path<(String, String, String)>, Query(q): Q) -> crate::Result<Response> {
     let resolve = flag(&q, "resolve", true);
-    let (value, problems) = blocking(s, move |s| s.reveal(&project, &env, &path_of(&q), &key, resolve, &c)).await?;
-    Ok(secret_response(ok(json!({ "value": value, "problems": problems }))))
+    let value = blocking(s, move |s| s.reveal(&project, &env, &path_of(&q), &key, resolve, &c)).await?;
+    // (`problems`: for a client from before a key that doesn't resolve was a 409.)
+    Ok(secret_response(ok(json!({ "value": value, "problems": [] }))))
 }
 
 /// A TOTP key's current code (docs/secrets.md, "TOTP keys").
@@ -887,8 +895,19 @@ async fn values(State(s): S, Who(c): Who, Path((project, env)): Path<(String, St
             ok(j)
         }
         Some(f) => {
-            let text = dotenv::format(&v.values, f, &manifest).map_err(Error::BadRequest)?;
-            ([(header::CONTENT_TYPE, f.content_type())], text.to_string()).into_response()
+            let text = dotenv::format(&v.values, &v.problems, f, &manifest).map_err(Error::BadRequest)?;
+            let mut r = ([(header::CONTENT_TYPE, f.content_type())], text.to_string()).into_response();
+            // The keys it leaves out, by name: JSON has no comments to say so in.
+            let mut names: Vec<&str> = dotenv::left_out(&v.values, &v.problems).map(|p| p.key.as_str()).collect();
+            let more = names.len().saturating_sub(UNRESOLVED_NAMES);
+            names.truncate(UNRESOLVED_NAMES);
+            let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+            if !names.is_empty()
+                && let Ok(h) = HeaderValue::from_str(&format!("{}{more}", names.join(", ")))
+            {
+                r.headers_mut().insert("roll-unresolved", h);
+            }
+            r
         }
     };
     // The digest it was read against: what a cache sends back as `If-None-Match`.
@@ -900,6 +919,9 @@ async fn values(State(s): S, Who(c): Who, Path((project, env)): Path<(String, St
     }
     Ok(secret_response(r))
 }
+
+/// The keys `Roll-Unresolved` names at most (a header has a size; the text has a line for each).
+const UNRESOLVED_NAMES: usize = 20;
 
 /// The most a delta read's claim may hold (`POST …/values/delta`): every key's name and stamp of a
 /// large folder (about 60 bytes a key). Past it a watcher reads the full set.
@@ -1812,6 +1834,18 @@ async fn scan_only(State(s): S, Who(c): Who, Path(project): Path<String>, b: Byt
     let ScanOnly { candidates, breakglass, pusher, refs } = body(&b)?;
     let push = crate::leaks::Push { breakglass, pusher, refs };
     Ok(ok(blocking(s, move |s| s.scan_only(&project, &candidates, &c, &push)).await?))
+}
+
+/// What stops once a resource moves to another project (docs/secrets.md, "When a resource moves").
+async fn moves_stop(State(s): S, Who(c): Who, Path((kind, r#ref)): Path<(String, String)>) -> crate::Result<Response> {
+    Ok(ok(blocking(s, move |s| s.moves_stop(&kind, &r#ref, &c)).await?))
+}
+
+/// End a login a move left open (one of roll's admins': docs/secrets.md, "When a resource moves").
+async fn end_login(State(s): S, Who(c): Who, Path((project, env, key)): Path<(String, String, String)>, Query(q): Q) -> crate::Result<Response> {
+    let path = path_of(&q);
+    let detail = blocking(s, move |s| s.end_login(&project, &env, &path, &key, &c)).await?;
+    Ok(ok(json!({ "detail": detail })))
 }
 
 async fn all_health(State(s): S, Who(c): Who) -> crate::Result<Response> {

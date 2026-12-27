@@ -6,7 +6,8 @@
 //! `request` and through it to the node's budget, and give it back when the request ends; a
 //! tenant's `request` limit is held to the operator's maximum. `_bulk`'s documents prepared
 //! ahead are charged while held and prepared no further when there's no room, never failing
-//! the request or counting a trip.
+//! the request or counting a trip. Hits, `_mget`'s documents and rendered buckets are charged
+//! until the answer is written.
 
 use search_es::json::{Value, parse};
 use search_es::{Cluster, ClusterConfig, EsRequest, MemoryStore};
@@ -172,6 +173,111 @@ async fn esql_trips_the_request_breaker_and_gives_its_memory_back() {
     assert_eq!(at(&stats, "nodes.*.breakers.request.estimated_size_in_bytes").as_i64(), Some(0), "{stats:?}");
 }
 
+/// What a wildcard, a regular expression or a fuzzy word takes to match is charged, in a query
+/// and in a suggester, and given back once the search is answered.
+#[tokio::test]
+async fn a_searchs_automata_are_charged_until_its_answered() {
+    let c = Cluster::open(ClusterConfig::new("automata"), Arc::new(MemoryStore::new())).await.unwrap();
+    call(&c, "PUT", "/docs", Some(br#"{"mappings":{"properties":{"k":{"type":"keyword"},"c":{"type":"completion"}}}}"#)).await;
+    let (s, v) = call(&c, "POST", "/docs/_doc?refresh=true", Some(br#"{"k":"elasticsearch","c":"elasticsearch"}"#)).await;
+    assert_eq!(s, 201, "{v:?}");
+    let search = async |body: &str| call(&c, "POST", "/docs/_search?request_cache=false", Some(body.as_bytes())).await;
+    for limit in ["null", "\"1kb\""] {
+        let body = format!(r#"{{"persistent":{{"indices.breaker.request.limit":{limit}}}}}"#);
+        assert_eq!(call(&c, "PUT", "/_cluster/settings", Some(body.as_bytes())).await.0, 200);
+        assert_eq!(search(r#"{"query":{"term":{"k":"elasticsearch"}}}"#).await.0, 200);
+        for body in [
+            r#"{"query":{"fuzzy":{"k":{"value":"elasticsaerch","fuzziness":2}}}}"#,
+            r#"{"query":{"wildcard":{"k":"elastic*r?h"}}}"#,
+            r#"{"query":{"bool":{"filter":{"regexp":{"k":"elastic(search|al)"}}}}}"#,
+            r#"{"query":{"term":{"k":{"value":"ElasticSearch","case_insensitive":true}}}}"#,
+            r#"{"query":{"query_string":{"query":"k:elasticsaerch~2","lenient":true}}}"#,
+            r#"{"size":0,"aggs":{"a":{"terms":{"field":"k","include":"elastic.*","exclude":".*-old"}}}}"#,
+            r#"{"suggest":{"s":{"text":"elasticsaerch","term":{"field":"k"}}}}"#,
+            r#"{"suggest":{"s":{"prefix":"elasticsaer","completion":{"field":"c","fuzzy":{"fuzziness":2}}}}}"#,
+        ] {
+            let (s, v) = search(body).await;
+            match limit {
+                "null" => assert!(s == 200 && v.to_json().contains("\"elasticsearch\""), "{body}: {s} {v:?}"),
+                _ => assert!(s == 429 && v.to_json().contains("data for [<automaton>] would be"), "{body}: {s} {v:?}"),
+            }
+        }
+    }
+    let (_, stats) = call(&c, "GET", "/_nodes/stats/breaker?filter_path=nodes.*.breakers.request", None).await;
+    assert_eq!(at(&stats, "nodes.*.breakers.request.estimated_size_in_bytes").as_i64(), Some(0), "{stats:?}");
+}
+
+/// The shards of a search share the DFA of its patterns, never that there was no room for it:
+/// each one asks for itself, and says so.
+#[tokio::test]
+async fn every_shard_without_room_for_a_pattern_says_so() {
+    let c = Cluster::open(ClusterConfig::new("patterned"), Arc::new(MemoryStore::new())).await.unwrap();
+    call(&c, "PUT", "/docs", Some(br#"{"settings":{"index.number_of_shards":3},"mappings":{"properties":{"k":{"type":"keyword"}}}}"#)).await;
+    for (id, k) in ["logs-a", "logs-old", "metrics-a", "traces-a"].iter().enumerate() {
+        let (s, v) = call(&c, "PUT", &format!("/docs/_doc/{id}?refresh=true"), Some(format!(r#"{{"k":"{k}"}}"#).as_bytes())).await;
+        assert_eq!(s, 201, "{v:?}");
+    }
+    let body = br#"{"size":0,"aggs":{"a":{"terms":{"field":"k","include":"(logs|metrics)-.*","exclude":".*-old","order":{"_key":"asc"}}}}}"#;
+    for (limit, room) in [("\"4kb\"", false), ("null", true)] {
+        let set = format!(r#"{{"persistent":{{"indices.breaker.request.limit":{limit}}}}}"#);
+        assert_eq!(call(&c, "PUT", "/_cluster/settings", Some(set.as_bytes())).await.0, 200);
+        let (s, v) = call(&c, "POST", "/docs/_search?request_cache=false", Some(body)).await;
+        let json = v.to_json();
+        if room {
+            let keys: Vec<_> = (0..3).filter_map(|i| at(&v, &format!("aggregations.a.buckets.{i}.key")).as_str()).collect();
+            assert_eq!((s, keys), (200, vec!["logs-a", "metrics-a"]), "{json}");
+        } else {
+            assert!(s == 429 && json.contains("data for [<automaton>] would be") && !json.contains("too_complex"), "{s} {json}");
+        }
+    }
+}
+
+/// A filter an aggregation had no room for leaves nothing behind either.
+#[tokio::test]
+async fn an_aggregations_filter_without_room_is_whole_the_next_time() {
+    let c = Cluster::open(ClusterConfig::new("filtered"), Arc::new(MemoryStore::new())).await.unwrap();
+    call(&c, "PUT", "/docs", Some(br#"{"settings":{"index.number_of_shards":1},"mappings":{"properties":{"k":{"type":"keyword"}}}}"#)).await;
+    // As many documents in one segment as it takes for its filters to be kept.
+    let docs: String = (0..10_000).map(|i| format!("{{\"index\":{{}}}}\n{{\"k\":\"{}\"}}\n", if i % 2 == 0 { "elasticsearch" } else { "lucene" })).collect();
+    assert_eq!(call(&c, "POST", "/docs/_bulk?refresh=true", Some(docs.as_bytes())).await.0, 200);
+    assert_eq!(call(&c, "POST", "/docs/_forcemerge?max_num_segments=1", None).await.0, 200);
+    let filter = r#"{"fuzzy":{"k":{"value":"elasticsaerch","fuzziness":2,"rewrite":"constant_score"}}}"#;
+    let agg = format!(r#"{{"size":0,"aggs":{{"a":{{"significant_terms":{{"field":"k","background_filter":{filter}}}}}}}}}"#);
+    let limit = async |to: &str| {
+        let body = format!(r#"{{"persistent":{{"indices.breaker.request.limit":{to}}}}}"#);
+        assert_eq!(call(&c, "PUT", "/_cluster/settings", Some(body.as_bytes())).await.0, 200);
+    };
+    limit("\"1kb\"").await;
+    for _ in 0..3 {
+        let (s, v) = call(&c, "POST", "/docs/_search?request_cache=false", Some(agg.as_bytes())).await;
+        assert!(s == 429 && v.to_json().contains("data for [<automaton>] would be"), "{s} {v:?}");
+    }
+    limit("null").await;
+    let (s, v) = call(&c, "POST", "/docs/_search?size=0&request_cache=false", Some(format!(r#"{{"query":{{"bool":{{"filter":{filter}}}}}}}"#).as_bytes())).await;
+    assert_eq!((s, at(&v, "hits.total.value").as_i64()), (200, Some(5_000)), "{v:?}");
+    assert_eq!(call(&c, "POST", "/docs/_search?request_cache=false", Some(agg.as_bytes())).await.0, 200);
+}
+
+/// A percolate there was no room for leaves nothing behind: the next one finds its matches.
+#[tokio::test]
+async fn a_percolate_without_room_is_whole_the_next_time() {
+    let c = Cluster::open(ClusterConfig::new("percolated"), Arc::new(MemoryStore::new())).await.unwrap();
+    call(&c, "PUT", "/alerts", Some(br#"{"mappings":{"properties":{"q":{"type":"percolator"},"k":{"type":"keyword"}}}}"#)).await;
+    let stored = br#"{"q":{"query_string":{"query":"k:elastic*r?h","lenient":true}}}"#;
+    let (s, v) = call(&c, "POST", "/alerts/_doc?refresh=true", Some(stored)).await;
+    assert_eq!(s, 201, "{v:?}");
+    let body = br#"{"query":{"percolate":{"field":"q","document":{"k":"elasticsearch"}}}}"#;
+    for (limit, matches) in [("\"4kb\"", None), ("null", Some(1))] {
+        let set = format!(r#"{{"persistent":{{"indices.breaker.request.limit":{limit}}}}}"#);
+        assert_eq!(call(&c, "PUT", "/_cluster/settings", Some(set.as_bytes())).await.0, 200);
+        let (s, v) = call(&c, "POST", "/alerts/_search?request_cache=false", Some(body)).await;
+        match matches {
+            None => assert!(s == 429 && v.to_json().contains("data for [<automaton>] would be"), "{s} {v:?}"),
+            some => assert_eq!((s, at(&v, "hits.total.value").as_i64()), (200, some), "{v:?}"),
+        }
+    }
+}
+
 /// A `-1` request limit on a cluster of a node with `node`'s budget, held to 1gb (far above the
 /// node's budget: only the node can refuse), with 15,000 distinct keywords in `ids` (their terms
 /// aggregation needs more than 512 KiB: 50,000 of them tripped 2 MiB).
@@ -195,10 +301,10 @@ async fn ids_cluster(name: &str, node: &Arc<search_es::breaker::MemoryBudget>) -
 
 const TERMS_IDS: &[u8] = br#"{"size":0,"aggs":{"ids":{"terms":{"field":"id","size":15000}}}}"#;
 
-/// The `[parent]` refusal a search gets when the node's budget refuses its aggregation (the
-/// reduce refuses it, so it's the search phase's cause).
+/// The `[parent]` refusal a search gets when the node's budget refuses its aggregation: the
+/// failure of every shard, or, when the reduce refuses it, the search phase's cause.
 fn parent_refusal(s: u16, v: &Value) -> &Value {
-    let cause = if at(v, "error.type").as_str() == Some("circuit_breaking_exception") { at(v, "error") } else { at(v, "error.caused_by") };
+    let cause = ["error", "error.caused_by", "error.failed_shards.0.reason"].into_iter().map(|p| at(v, p)).find(|c| at(c, "type").as_str() == Some("circuit_breaking_exception")).unwrap_or(&Value::Null);
     assert_eq!((s, at(cause, "type").as_str(), at(cause, "durability").as_str()), (429, Some("circuit_breaking_exception"), Some("TRANSIENT")), "{v:?}");
     assert!(at(cause, "reason").as_str().unwrap().starts_with("[parent] Data too large, data for ["), "{v:?}");
     cause
@@ -449,4 +555,72 @@ async fn clusters_share_the_nodes_cache_budget() {
         assert_eq!(call(c, "POST", "/r/_cache/clear", None).await.0, 200);
     }
     assert_eq!(caches.used(), 0);
+}
+
+/// The refusal of a search or its reduce, by the cluster's own `request` limit.
+fn request_refusal(s: u16, v: &Value) {
+    let cause = if at(v, "error.type").as_str() == Some("circuit_breaking_exception") { at(v, "error") } else { at(v, "error.caused_by") };
+    assert_eq!((s, at(cause, "type").as_str()), (429, Some("circuit_breaking_exception")), "{v:?}");
+    assert!(at(cause, "reason").as_str().unwrap().starts_with("[request] Data too large, data for ["), "{v:?}");
+}
+
+#[tokio::test]
+async fn answers_are_charged_while_they_are_built() {
+    let c = Cluster::open(ClusterConfig::new("answers"), Arc::new(MemoryStore::new())).await.unwrap();
+    call(&c, "PUT", "/docs", Some(br#"{"settings":{"number_of_shards":1},"mappings":{"dynamic":false,"properties":{"n":{"type":"integer"}}}}"#)).await;
+    let text = "a".repeat(200 << 10);
+    for n in 0..100 {
+        let (s, v) = call(&c, "PUT", &format!("/docs/_doc/{n}"), Some(format!(r#"{{"n":{n},"text":"{text}"}}"#).as_bytes())).await;
+        assert_eq!(s, 201, "{v:?}");
+    }
+    call(&c, "POST", "/docs/_refresh", None).await;
+    call(&c, "PUT", "/_cluster/settings", Some(br#"{"persistent":{"indices.breaker.request.limit":"6mb"}}"#)).await;
+    let used = async || at(&call(&c, "GET", "/_nodes/stats/breaker?filter_path=nodes.*.breakers.request", None).await.1, "nodes.*.breakers.request.estimated_size_in_bytes").as_i64();
+
+    // Hits: a page that fits (built here and on several threads), and one that doesn't.
+    for (size, source, fits) in [(10, true, true), (100, false, true), (100, true, false), (50, true, false)] {
+        let (s, v) = call(&c, "POST", "/docs/_search", Some(format!(r#"{{"size":{size},"_source":{source}}}"#).as_bytes())).await;
+        match fits {
+            true => assert_eq!((s, at(&v, "hits.hits").as_array().map(Vec::len)), (200, Some(size)), "{size}"),
+            false => request_refusal(s, &v),
+        }
+        assert_eq!(used().await, Some(0));
+    }
+    // `_msearch` keeps what its searches hold: each answer is under a MiB, all of them aren't.
+    let line = "{\"index\":\"docs\"}\n{\"size\":3}\n";
+    assert_eq!(call(&c, "POST", "/_msearch", Some(line.as_bytes())).await.0, 200);
+    let (s, v) = call(&c, "POST", "/_msearch", Some(line.repeat(11).as_bytes())).await;
+    request_refusal(s, &v);
+    // Documents.
+    let ids = |n: usize| format!(r#"{{"ids":[{}]}}"#, (0..n).map(|i| format!("\"{i}\"")).collect::<Vec<_>>().join(","));
+    let (s, v) = call(&c, "POST", "/docs/_mget", Some(ids(10).as_bytes())).await;
+    assert_eq!((s, at(&v, "docs").as_array().map(Vec::len)), (200, Some(10)));
+    let (s, v) = call(&c, "POST", "/docs/_mget", Some(ids(50).as_bytes())).await;
+    request_refusal(s, &v);
+    // Buckets, with what each prints.
+    let aggs = |note: usize| format!(r#"{{"size":0,"aggs":{{"n":{{"terms":{{"field":"n","size":100}},"aggs":{{"m":{{"max":{{"field":"n"}},"meta":{{"note":"{}"}}}}}}}}}}}}"#, "a".repeat(note));
+    let (s, v) = call(&c, "POST", "/docs/_search", Some(aggs(1000).as_bytes())).await;
+    assert_eq!((s, at(&v, "aggregations.n.buckets").as_array().map(Vec::len)), (200, Some(100)), "{v:?}");
+    assert_eq!(used().await, Some(0));
+}
+
+#[tokio::test]
+async fn an_aggregations_printed_texts_have_a_longest_length() {
+    let c = Cluster::open(ClusterConfig::new("texts"), Arc::new(MemoryStore::new())).await.unwrap();
+    call(&c, "PUT", "/docs", Some(br#"{"mappings":{"properties":{"n":{"type":"integer"}}}}"#)).await;
+    call(&c, "POST", "/docs/_doc?refresh=true", Some(br#"{"n":1}"#)).await;
+    for (length, status) in [(4096, 200), (4097, 400)] {
+        let t = format!("0{}", "a".repeat(length - 1));
+        for body in [
+            format!(r#"{{"max":{{"field":"n","format":"{t}"}}}}"#),
+            format!(r#"{{"range":{{"field":"n","ranges":[{{"key":"{t}","from":0}}]}}}}"#),
+        ] {
+            let kind = body[..12].to_string();
+            let (s, v) = call(&c, "POST", "/docs/_search", Some(format!(r#"{{"size":0,"aggs":{{"a":{body}}}}}"#).as_bytes())).await;
+            assert_eq!(s, status, "{kind} {length}");
+            if status == 400 {
+                assert_eq!(at(&v, "error.type").as_str(), Some("illegal_argument_exception"), "{kind}");
+            }
+        }
+    }
 }

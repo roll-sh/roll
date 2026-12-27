@@ -42,13 +42,18 @@ enum Tk {
     Tilde(Option<String>),
 }
 
-/// Groups nested in one another. Parsing and building the query recurse once per group, and a
-/// stack overflow aborts the whole node (Lucene's parser fails with the JVM's
-/// `StackOverflowError` somewhere past a few thousand): roll's own limit.
-const MAX_GROUP_DEPTH: usize = 300;
+/// How deep a `query_string`'s groups may nest, and in `simple_query_string` the queries built
+/// from it (every change between `+` and `|` is a level): roll's own limit. Every step of a
+/// search walks the query once per level (rewriting, scoring, highlighting, explaining,
+/// dropping it), so it's set by what those fit in half of a small stack, not by what parses.
+const MAX_GROUP_DEPTH: usize = 50;
 
 fn too_deep(q: &str) -> EsError {
-    parse_error(q, &format!("the query nests groups deeper than {MAX_GROUP_DEPTH} levels"))
+    parse_error(q, &format!("the query nests groups deeper than {MAX_GROUP_DEPTH} levels, put fewer groups inside one another"))
+}
+
+fn too_deep_simple(q: &str) -> EsError {
+    parse_error(q, &format!("the query nests deeper than {MAX_GROUP_DEPTH} levels, put fewer groups inside one another and change less often between [+] and [|]"))
 }
 
 /// `QueryParserBase.parse`: Lucene's `ParseException` (or `TokenMgrError`, for lexical
@@ -1212,8 +1217,11 @@ pub fn simple_query_string(ctx: &QueryCtx, s: &SimpleQueryString) -> EsResult<Qu
     let fields = text::hash_ordered(fields);
     let lenient = s.lenient.unwrap_or(!explicit);
     let flags = if s.flags == sqs_flags::ALL { i32::MAX } else { s.flags };
-    let mut sp = Simple { ctx, s, fields, lenient, flags, chars: s.query.chars().collect(), depth: 0 };
-    let q = if s.query.trim() == "*" { Some(arc(search_index::query::MatchAllQuery) as QueryRef) } else { sp.parse_range(0, sp.chars.len())? };
+    let mut sp = Simple { ctx, s, fields, lenient, flags, chars: s.query.chars().collect(), depth: 0, closes: Vec::new() };
+    if sp.on(F_PRECEDENCE) && sp.chars.contains(&'(') {
+        sp.closes = closing(&sp.chars, sp.on(F_ESCAPE));
+    }
+    let q = if s.query.trim() == "*" { Some(arc(search_index::query::MatchAllQuery) as QueryRef) } else { sp.parse_range(0, sp.chars.len())?.0 };
     let q = match q {
         Some(q) => q,
         None => return Ok(match_none("Matching no documents because no terms present")),
@@ -1225,10 +1233,30 @@ pub fn simple_query_string(ctx: &QueryCtx, s: &SimpleQueryString) -> EsResult<Qu
 struct SqState {
     index: usize,
     end: usize,
-    top: Option<QueryRef>,
+    top: Option<SqTree>,
+    /// Queries nested in `top`, itself not counted.
+    height: usize,
     current: Option<Occur>,
     previous: Option<Occur>,
     not: u32,
+    /// A quote without a closing one was read: no later one has one either.
+    unclosed_quote: bool,
+}
+
+/// What a range read so far makes.
+enum SqTree {
+    One(QueryRef),
+    /// The branches the last operator joined, which the same operator adds to.
+    Joined(BooleanQuery),
+}
+
+impl SqTree {
+    fn query(self) -> QueryRef {
+        match self {
+            SqTree::One(q) => q,
+            SqTree::Joined(b) => arc(b),
+        }
+    }
 }
 
 struct Simple<'c, 'q> {
@@ -1240,6 +1268,8 @@ struct Simple<'c, 'q> {
     chars: Vec<char>,
     /// Sub-queries around the one being parsed.
     depth: usize,
+    /// For each character, where the group it is in closes ([`closing`]).
+    closes: Vec<usize>,
 }
 
 const F_AND: i32 = 1;
@@ -1253,6 +1283,38 @@ const F_WHITESPACE: i32 = 1 << 7;
 const F_FUZZY: i32 = 1 << 8;
 const F_NEAR: i32 = 1 << 9;
 
+/// For each character, the parenthesis that closes the group it is in (`usize::MAX`: none
+/// does). An escaped parenthesis is text.
+fn closing(chars: &[char], escapes: bool) -> Vec<usize> {
+    let mut group = Vec::with_capacity(chars.len());
+    let mut close = vec![usize::MAX];
+    let mut open = vec![0];
+    let mut escaped = false;
+    for (i, &c) in chars.iter().enumerate() {
+        let here = *open.last().unwrap();
+        group.push(here);
+        if !escaped {
+            if c == '\\' && escapes {
+                escaped = true;
+                continue;
+            } else if c == '(' {
+                open.push(close.len());
+                close.push(usize::MAX);
+            } else if c == ')' {
+                close[here] = i;
+                open.pop();
+                if open.is_empty() {
+                    // it closes nothing: what follows is a new outermost group
+                    open.push(close.len());
+                    close.push(usize::MAX);
+                }
+            }
+        }
+        escaped = false;
+    }
+    group.into_iter().map(|g| close[g]).collect()
+}
+
 impl Simple<'_, '_> {
     fn on(&self, f: i32) -> bool {
         self.flags & f != 0
@@ -1260,9 +1322,10 @@ impl Simple<'_, '_> {
 
     /// Lucene's `SimpleQueryParser.parseSubQuery`: terms, phrases and sub-queries folded
     /// into a tree left to right; an explicit `+`/`|` applies to the next branch only, and a
-    /// change of operator wraps the tree so far as a clause of a new parent.
-    fn parse_range(&mut self, start: usize, end: usize) -> EsResult<Option<QueryRef>> {
-        let mut st = SqState { index: start, end, top: None, current: None, previous: None, not: 0 };
+    /// change of operator wraps the tree so far as a clause of a new parent. The query, and how
+    /// many are nested in it.
+    fn parse_range(&mut self, start: usize, end: usize) -> EsResult<(Option<QueryRef>, usize)> {
+        let mut st = SqState { index: start, end, top: None, height: 0, current: None, previous: None, not: 0, unclosed_quote: false };
         while st.index < st.end {
             let c = self.chars[st.index];
             if c == '(' && self.on(F_PRECEDENCE) {
@@ -1292,55 +1355,37 @@ impl Simple<'_, '_> {
             }
             st.not = 0;
         }
-        Ok(st.top)
+        Ok((st.top.map(SqTree::query), st.height))
     }
 
     fn consume_sub_query(&mut self, st: &mut SqState) -> EsResult<()> {
         st.index += 1;
         let start = st.index;
-        let mut depth = 1;
-        let mut escaped = false;
-        while st.index < st.end {
-            let c = self.chars[st.index];
-            if !escaped {
-                if c == '\\' && self.on(F_ESCAPE) {
-                    escaped = true;
-                    st.index += 1;
-                    continue;
-                } else if c == '(' {
-                    depth += 1;
-                } else if c == ')' {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                }
-            }
-            escaped = false;
-            st.index += 1;
-        }
-        if st.index == st.end {
+        let close = self.closes.get(start).copied().unwrap_or(usize::MAX);
+        if close >= st.end {
             // No closing parenthesis: the opening one is ignored.
-            st.index = start;
-        } else if st.index == start {
+        } else if close == start {
             st.current = None;
             st.index += 1;
         } else {
             if self.depth >= MAX_GROUP_DEPTH {
-                return Err(too_deep(&self.s.query));
+                return Err(too_deep_simple(&self.s.query));
             }
             self.depth += 1;
-            let sub = crate::stack::maybe_grow(|| self.parse_range(start, st.index));
+            let sub = crate::stack::maybe_grow(|| self.parse_range(start, close));
             self.depth -= 1;
-            let sub = sub?;
-            self.build_tree(st, sub);
-            st.index += 1;
+            let (sub, height) = sub?;
+            self.build_tree(st, sub, height)?;
+            st.index = close + 1;
         }
         Ok(())
     }
 
     fn consume_phrase(&mut self, st: &mut SqState) -> EsResult<()> {
         st.index += 1;
+        if st.unclosed_quote {
+            return Ok(());
+        }
         let start = st.index;
         let mut text = String::new();
         let mut escaped = false;
@@ -1367,6 +1412,7 @@ impl Simple<'_, '_> {
         // The slop is read only once the phrase is known to be closed (`consumePhrase`).
         if st.index == st.end {
             // No closing quote: the opening one is ignored.
+            st.unclosed_quote = true;
             st.index = start;
         } else if text.is_empty() {
             st.current = None;
@@ -1374,7 +1420,7 @@ impl Simple<'_, '_> {
         } else {
             let slop = if has_slop { self.parse_fuzziness(st) } else { 0 };
             let q = self.text_query(&text, true, slop)?;
-            self.build_tree(st, q);
+            self.build_tree(st, q, 0)?;
             st.index += 1;
         }
         Ok(())
@@ -1425,8 +1471,7 @@ impl Simple<'_, '_> {
         } else {
             self.text_query(&t, false, 0)?
         };
-        self.build_tree(st, q);
-        Ok(())
+        self.build_tree(st, q, 0)
     }
 
     /// `~N` after a term or phrase; `~` alone is 2, unparsable or negative is 0.
@@ -1451,29 +1496,39 @@ impl Simple<'_, '_> {
         text.parse::<i32>().unwrap_or(0).max(0)
     }
 
-    fn build_tree(&self, st: &mut SqState, branch: Option<QueryRef>) {
-        let Some(mut branch) = branch else { return };
+    /// Joins a branch, `height` queries nested in it, to the tree so far.
+    fn build_tree(&self, st: &mut SqState, branch: Option<QueryRef>, mut height: usize) -> EsResult<()> {
+        let Some(mut branch) = branch else { return Ok(()) };
         if st.not % 2 == 1 {
+            height += 1;
             branch = arc(BooleanQuery::new().add(Occur::MustNot, branch).add(Occur::Should, arc(search_index::query::MatchAllQuery)));
         }
+        if height > MAX_GROUP_DEPTH {
+            return Err(too_deep_simple(&self.s.query));
+        }
         match st.top.take() {
-            None => st.top = Some(branch),
+            None => (st.top, st.height) = (Some(SqTree::One(branch)), height),
             Some(top) => {
                 let default = if self.s.default_operator == Operator::And { Occur::Must } else { Occur::Should };
                 let op = *st.current.get_or_insert(default);
-                let parent = if st.previous != Some(op) {
-                    BooleanQuery::new().add(op, top)
-                } else {
-                    match top.as_any().downcast_ref::<BooleanQuery>() {
-                        Some(b) => b.clone(),
-                        None => BooleanQuery::new().add(op, top),
-                    }
+                let (parent, under) = match top {
+                    SqTree::Joined(b) if st.previous == Some(op) => (b, st.height),
+                    top => (BooleanQuery::new().add(op, top.query()), st.height + 1),
                 };
-                st.top = Some(arc(parent.add(op, branch)));
+                st.height = under.max(height + 1);
+                if st.height > MAX_GROUP_DEPTH {
+                    return Err(too_deep_simple(&self.s.query));
+                }
+                let max = self.ctx.searcher.limits().max_clause_count;
+                if parent.clauses.len() >= max {
+                    return Err(super::query::index_err(search_index::Error::too_many_clauses(max)));
+                }
+                st.top = Some(SqTree::Joined(parent.add(op, branch)));
                 st.previous = Some(op);
             }
         }
         st.current = None;
+        Ok(())
     }
 
     fn per_field(&self, f: &mut dyn FnMut(&str) -> EsResult<Option<QueryRef>>) -> EsResult<Option<QueryRef>> {
@@ -1575,6 +1630,23 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn groups_close_as_in_lucene() {
+        let at = |q: &str, escapes: bool| {
+            let chars: Vec<char> = q.chars().collect();
+            let close = closing(&chars, escapes);
+            (0..chars.len()).filter(|&i| chars[i] == '(').map(|i| (i, close.get(i + 1).copied().filter(|c| *c != usize::MAX))).collect::<Vec<_>>()
+        };
+        assert_eq!(at("(a (b) c) (d", true), vec![(0, Some(8)), (3, Some(5)), (10, None)]);
+        assert_eq!(at("a) (b", true), vec![(3, None)]);
+        assert_eq!(at("()", true), vec![(0, Some(1))]);
+        assert_eq!(at("(", true), vec![(0, None)]);
+        // an escaped one is text, also when it is the one asked about
+        assert_eq!(at(r"(a\) b)", true), vec![(0, Some(6))]);
+        assert_eq!(at(r"(a\) b)", false), vec![(0, Some(3))]);
+        assert_eq!(at(r"(a~\(b) c)", true), vec![(0, Some(6)), (4, Some(6))]);
+    }
 
     #[test]
     fn tokenizes_the_classic_syntax() {

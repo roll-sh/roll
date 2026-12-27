@@ -5497,7 +5497,7 @@ fn page_shots<'a>(asked: &[&String], said: &str, pngs: impl Iterator<Item = &'a 
                 text: s.text.and_then(|t| crate::page_text(&serde_json::json!({ "text": t }).to_string())),
                 unstable: s.unstable,
                 // A state's step that found nothing (the page's own words in it: one bounded line).
-                step: s.step.map(|t| t.chars().filter(|c| !c.is_control()).take(200).collect()),
+                step: s.step.map(|t| t.chars().filter(|c| !c.is_control()).take(crate::flows::WHY_MAX).collect()),
                 // Its failure was timing (as the browser saw the page): only with one.
                 timing: s.timing && step_at.is_some(),
                 // It failed at a page that asked to sign in: only with a failure.

@@ -95,6 +95,15 @@ const OTHERS: &[&str] = &[
     "ALTER TABLE pt0 ADD CONSTRAINT pk$ CHECK (b < 1000)",
     "ALTER STATISTICS st SET STATISTICS 1$",
     "ALTER STATISTICS st RENAME TO st$",
+    "ALTER SCHEMA sc OWNER TO ddl_merge_role",
+    "ALTER FUNCTION fn(int) OWNER TO ddl_merge_role",
+    "ALTER TYPE e OWNER TO ddl_merge_role",
+    "GRANT USAGE ON TYPE e TO ddl_merge_other WITH GRANT OPTION",
+    "REVOKE ALL ON TYPE e FROM PUBLIC",
+    "ALTER SERVER sv OWNER TO ddl_merge_role",
+    "ALTER SERVER sv OPTIONS (SET host 'h$')",
+    "GRANT USAGE ON FOREIGN SERVER sv TO ddl_merge_other",
+    "REVOKE USAGE ON FOREIGN SERVER sv FROM PUBLIC",
 ];
 
 /// Pairs that always run: what each guards isn't in the part of the rest that does.
@@ -102,6 +111,17 @@ const ALWAYS: &[(&str, &str)] = &[
     ("REVOKE ALL ON FUNCTION", "GRANT EXECUTE ON FUNCTION"),
     ("GRANT EXECUTE ON FUNCTION", "REVOKE ALL ON FUNCTION"),
     ("ALTER FUNCTION fn(int) SET search_path", "CREATE OR REPLACE FUNCTION"),
+    // (An ACL says who granted: beside a new owner it kept the old one's rights, which the new one's REVOKE didn't touch.)
+    ("ALTER SCHEMA sc OWNER", "GRANT USAGE ON SCHEMA"),
+    ("GRANT USAGE ON SCHEMA", "ALTER SCHEMA sc OWNER"),
+    ("ALTER FUNCTION fn(int) OWNER", "REVOKE ALL ON FUNCTION"),
+    ("REVOKE ALL ON FUNCTION", "ALTER FUNCTION fn(int) OWNER"),
+    ("ALTER FUNCTION fn(int) OWNER", "CREATE OR REPLACE FUNCTION"),
+    ("ALTER TYPE e OWNER", "GRANT USAGE ON TYPE"),
+    ("REVOKE ALL ON TYPE", "ALTER TYPE e OWNER"),
+    ("ALTER SERVER sv OWNER", "REVOKE USAGE ON FOREIGN SERVER"),
+    ("GRANT USAGE ON FOREIGN SERVER", "ALTER SERVER sv OWNER"),
+    ("ALTER SERVER sv OWNER", "ALTER SERVER sv OPTIONS"),
 ];
 
 /// Both do the same under no lock yet that lets the second see it was done (a364-51b).
@@ -115,7 +135,8 @@ const SETUP: &str = "CREATE TABLE r(x int PRIMARY KEY); INSERT INTO r SELECT gen
     CREATE TYPE e AS ENUM ('a', 'b', 'c'); CREATE TYPE ct AS (p int, q text, r int); CREATE DOMAIN d AS int CHECK (VALUE > 0); \
     CREATE FUNCTION fn(i int) RETURNS int LANGUAGE sql AS 'SELECT 0'; CREATE SCHEMA sc; CREATE PUBLICATION pb FOR TABLE t; \
     CREATE TABLE pt(a int, b int) PARTITION BY LIST (a); CREATE TABLE pt0 PARTITION OF pt FOR VALUES IN (0); INSERT INTO pt VALUES (0, 5); \
-    CREATE STATISTICS st (ndistinct) ON id, b FROM t";
+    CREATE STATISTICS st (ndistinct) ON id, b FROM t; \
+    CREATE FOREIGN DATA WRAPPER fw; CREATE SERVER sv FOREIGN DATA WRAPPER fw OPTIONS (host 'h'); GRANT USAGE ON FOREIGN SERVER sv TO PUBLIC";
 
 /// What `OTHERS` change.
 const OBJECTS: &[&str] = &[
@@ -123,8 +144,10 @@ const OBJECTS: &[&str] = &[
     "SELECT attnum, attname, atttypid::regtype, atttypmod, attisdropped FROM pg_attribute WHERE attrelid = (SELECT typrelid FROM pg_type WHERE typname = 'ct') ORDER BY 1",
     "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE contypid = 'd'::regtype ORDER BY 1",
     "SELECT typdefault FROM pg_type WHERE typname = 'd'",
-    "SELECT proconfig, proacl, prosrc FROM pg_proc WHERE proname = 'fn'",
-    "SELECT nspacl, obj_description(oid, 'pg_namespace') FROM pg_namespace WHERE nspname = 'sc'",
+    "SELECT proowner::regrole, proconfig, proacl, prosrc FROM pg_proc WHERE proname = 'fn'",
+    "SELECT typowner::regrole, typacl FROM pg_type WHERE typname = 'e'",
+    "SELECT srvowner::regrole, srvacl, srvoptions FROM pg_foreign_server",
+    "SELECT nspowner::regrole, nspacl, obj_description(oid, 'pg_namespace') FROM pg_namespace WHERE nspname = 'sc'",
     "SELECT defaclobjtype, defaclacl FROM pg_default_acl ORDER BY 1",
     "SELECT pubinsert, pubupdate, (SELECT string_agg(prrelid::regclass || coalesce(prattrs::text, ''), ' ' ORDER BY prrelid::regclass::text) FROM pg_publication_rel WHERE prpubid = p.oid) FROM pg_publication p",
     "SELECT attrelid::regclass, attnum, attname, attisdropped FROM pg_attribute WHERE attrelid IN (SELECT 'pt'::regclass UNION SELECT oid FROM pg_class WHERE relname ~ '^p[ty][0-9]') AND attnum > 0 ORDER BY 1::text, 2",
@@ -380,7 +403,7 @@ fn concurrent_changes_of_one_table_go_together_or_fail() {
     let dir = tempfile::tempdir().unwrap();
     let (engine, srv) = open(dir.path());
     let mut ctl = srv.connect("postgres");
-    run(&mut ctl, "CREATE ROLE ddl_merge_role");
+    run(&mut ctl, "CREATE ROLE ddl_merge_role; CREATE ROLE ddl_merge_other");
     run(&mut ctl, "CREATE DATABASE ddl_merge");
     let mut t = srv.connect("ddl_merge");
     run(&mut t, SETUP);
@@ -580,6 +603,255 @@ fn two_changes_of_the_clusters_catalogs_that_dont_go_together_leave_one() {
             for sql in ["ALTER DATABASE one OWNER TO postgres", "ALTER DATABASE two OWNER TO postgres", "ALTER TABLESPACE sx RENAME TO s1", "ALTER TABLESPACE sx RENAME TO s2",
                 "ALTER TABLESPACE s1 OWNER TO postgres", "REVOKE ALL ON DATABASE one FROM y", "REVOKE ALL ON PARAMETER log_statement FROM y", "REVOKE ALL ON PARAMETER log_statement FROM z", "DROP ROLE IF EXISTS x", "DROP ROLE IF EXISTS x", "DROP ROLE IF EXISTS y", "DROP ROLE IF EXISTS z"] {
                 let _ = ask(&mut ctl, sql);
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{} left broken:\n{}", failed.len(), failed.join("\n"));
+    drop(ctl);
+    engine.shutdown();
+}
+
+/// Two who each have an option from the owner may grant it to each other, straight or by way of a third. Once the owner has
+/// taken it back from both with CASCADE, what has no way left to the owner is gone; what another granted who has it from the
+/// owner stays. **Not as 18.6, on purpose**: there still_has counts the other's grant, so `bob=r*/car` and `car=r*/bob` stay
+/// for good and both read on. (Its dumps load all the same: a ring without the owner can't be loaded into 18.6 either.)
+#[test]
+fn an_owners_revokes_leave_no_ring_of_grants() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, srv) = open(dir.path());
+    let mut c = srv.connect("postgres");
+    run(&mut c, "CREATE ROLE ann; CREATE ROLE bob; CREATE ROLE car; CREATE ROLE dan; CREATE ROLE eve; CREATE ROLE vow");
+    const ACL: &str = "SELECT concat(relacl, (SELECT attacl FROM pg_attribute WHERE attrelid = c.oid AND attname = 'a')) FROM pg_class c WHERE relname = 'x'";
+    for (what, cols, own) in [("SELECT", "", "ann=arwdDxtm/ann,"), ("SELECT (a)", " (a)", "")] {
+        for (back, ring) in [(&[("car", "bob")][..], "bob=r*/car"), (&[("car", "vow"), ("vow", "bob")], "vow=r*/car,bob=r*/vow")] {
+            run(&mut c, "CREATE TABLE x(a int, b int); ALTER TABLE x OWNER TO ann");
+            for (by, to) in [("ann", "bob, car, dan"), ("bob", "car")].iter().chain(back).chain(&[("car", "dan")]) {
+                run(&mut c, &format!("SET ROLE {by}; GRANT {what} ON x TO {to} WITH GRANT OPTION; RESET ROLE"));
+            }
+            run(&mut c, &format!("SET ROLE dan; GRANT {what} ON x TO eve; RESET ROLE; SET ROLE ann; REVOKE ALL{cols} ON x FROM bob CASCADE; RESET ROLE"));
+            // (bob has it from car, who has it from ann.)
+            assert_eq!(ask(&mut c, ACL), format!("{{{own}car=r*/ann,dan=r*/ann,car=r*/bob,{ring},dan=r*/car,eve=r/dan}}"));
+            // (Without CASCADE it is refused: car's grants would go with it. 18.6 does it, and they stay by the ring.)
+            assert!(ask(&mut c, &format!("SET ROLE ann; REVOKE ALL{cols} ON x FROM car")).contains("dependent privileges exist"));
+            run(&mut c, &format!("SET ROLE ann; REVOKE ALL{cols} ON x FROM car CASCADE; RESET ROLE"));
+            assert_eq!(ask(&mut c, ACL), format!("{{{own}dan=r*/ann,eve=r/dan}}"));
+            for (who, may) in [("bob", false), ("car", false), ("vow", false), ("dan", true), ("eve", true)] {
+                assert_eq!(!ask(&mut c, &format!("SET ROLE {who}; SELECT a FROM x")).contains("permission denied"), may, "{who}, {what}");
+            }
+            run(&mut c, "RESET ROLE; DROP TABLE x");
+        }
+    }
+    drop(c);
+    engine.shutdown();
+}
+
+/// Another database's sessions see a database's new owner and its rights in one step, and its owner under a role's new name.
+/// (The owner came from the cluster's registry before the rights from the catalog; by a new name, it was the superuser.)
+#[test]
+fn a_databases_owner_and_rights_change_in_one_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, srv) = open(dir.path());
+    let mut ctl = srv.connect("postgres");
+    for sql in ["CREATE ROLE ann", "CREATE ROLE bob", "CREATE ROLE vow", "CREATE DATABASE owned OWNER ann", "CREATE DATABASE seen OWNER ann", "GRANT CREATE ON DATABASE owned TO vow"] {
+        run(&mut ctl, sql);
+    }
+    let mut beside = srv.connect("seen");
+    const SEEN: &str = "SELECT datname, datdba::regrole, datacl FROM pg_database WHERE datname IN ('owned', 'seen') ORDER BY 1";
+    const MAY: &str = "SET ROLE ann; SELECT pg_has_role('pg_database_owner', 'USAGE')";
+    let steps = [
+        ("ALTER DATABASE owned OWNER TO bob", "owned|bob|{=Tc/bob,bob=CTc/bob,vow=C/bob}\n    seen|ann|NULL"),
+        ("ALTER ROLE ann RENAME TO anna", "owned|bob|{=Tc/bob,bob=CTc/bob,vow=C/bob}\n    seen|anna|NULL"),
+        ("ALTER DATABASE owned OWNER TO vow", "owned|vow|{=Tc/vow,vow=CTc/vow}\n    seen|anna|NULL"),
+    ];
+    let mut was = ask(&mut beside, SEEN);
+    assert_eq!(was, "owned|ann|{=Tc/ann,ann=CTc/ann,vow=C/ann}\n    seen|ann|NULL");
+    for (k, (sql, after)) in steps.iter().enumerate() {
+        pg_engine::engine::hold_for_test(Some("shared catalogs of seen"));
+        std::thread::scope(|s| {
+            let h = s.spawn(|| run(&mut ctl, sql));
+            let end = Instant::now() + Duration::from_secs(30);
+            while pg_engine::engine::held_for_test() == 0 && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let (at, may) = (ask(&mut beside, SEEN), (k < 2).then(|| ask(&mut beside, MAY)));
+            pg_engine::engine::hold_for_test(None);
+            h.join().unwrap();
+            assert_eq!(at, was, "while {sql} commits");
+            assert!(may.is_none_or(|m| m == "t"), "seen is ann's while {sql} commits");
+        });
+        run(&mut beside, "RESET ROLE");
+        was = ask(&mut beside, SEEN);
+        assert_eq!(was, *after);
+    }
+    drop((ctl, beside));
+    engine.shutdown();
+}
+
+/// tools/damaged-tables.sql lists what doesn't come from the owner, a ring once, and its statements end it, none of them with
+/// an error: self grants and rings (left here by a membership that is gone), a column's right by the table's option, and a
+/// foreign data wrapper's, which can't be given to who isn't a superuser.
+#[test]
+fn damaged_tables_lists_rights_without_a_basis_and_what_ends_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, srv) = open(dir.path());
+    let mut c = srv.connect("postgres");
+    for r in ["ann", "bob", "car", "dan", "vow", "grp"] {
+        run(&mut c, &format!("CREATE ROLE {r}"));
+    }
+    run(&mut c, "GRANT grp TO bob; CREATE FOREIGN DATA WRAPPER w; CREATE TABLE x(a int, \"b c\" int); CREATE SCHEMA evil; CREATE FUNCTION evil.format(text, VARIADIC text[]) RETURNS text LANGUAGE sql AS 'SELECT NULL'; ALTER TABLE x OWNER TO ann");
+    for (by, what, to) in [("ann", "SELECT, UPDATE", "bob, grp"), ("ann", "SELECT (\"b c\")", "bob, grp"), ("bob", "SELECT", "car, bob, dan"), ("bob", "UPDATE", "car"), ("bob", "SELECT (\"b c\")", "bob, dan"), ("dan", "SELECT", "car"), ("car", "SELECT, UPDATE", "vow")] {
+        run(&mut c, &format!("SET ROLE {by}; GRANT {what} ON x TO {to} WITH GRANT OPTION; RESET ROLE"));
+    }
+    run(&mut c, "SET ROLE bob; GRANT SELECT (a) ON x TO dan; SET ROLE ann; REVOKE ALL ON x FROM bob; GRANT UPDATE ON x TO bob; RESET ROLE; GRANT USAGE ON FOREIGN DATA WRAPPER w TO bob, grp WITH GRANT OPTION; SET ROLE bob; GRANT USAGE ON FOREIGN DATA WRAPPER w TO car; RESET ROLE; REVOKE ALL ON FOREIGN DATA WRAPPER w FROM bob; REVOKE grp FROM bob; SET ROLE ann; REVOKE ALL ON x FROM grp; RESET ROLE; REVOKE ALL ON FOREIGN DATA WRAPPER w FROM grp; SET search_path = evil, public, pg_catalog");
+    let script = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tools/damaged-tables.sql")).unwrap();
+    let rights = script.split("\\if :{?rights}").next().unwrap();
+    let mut listed = || -> Vec<String> {
+        let r = c.simple_query(rights).unwrap();
+        let rows = r.iter().flat_map(|e| match e {
+            Event::Result { rows, .. } => rows.clone(),
+            e => panic!("{e:?}"),
+        });
+        rows.filter_map(|r| r[3].clone()).collect()
+    };
+    let found = listed();
+    let what: Vec<&str> = found.iter().map(|l| l.split(": ").next().unwrap()).collect();
+    assert_eq!(what, [
+        "SELECT on COLUMN public.x (\"b c\") for bob, dan, granted by bob",
+        "SELECT on COLUMN public.x (a) for dan, granted by bob",
+        "SELECT on TABLE public.x for bob, car, dan, granted by bob (with it go 2 more)",
+        "UPDATE on TABLE public.x for car, granted by bob (with it go 1 more)",
+        "USAGE on FOREIGN DATA WRAPPER w for car, granted by bob",
+    ]);
+    let ends: Vec<String> = found.iter().map(|l| l.split_once(": ").unwrap().1.to_string()).collect();
+    let mut c2 = srv.connect("postgres");
+    for sql in &ends {
+        run(&mut c2, sql);
+    }
+    assert_eq!(listed(), Vec::<String>::new());
+    assert_eq!(ask(&mut c2, "SELECT relacl, (SELECT count(attacl) FROM pg_attribute WHERE attrelid = c.oid) FROM pg_class c WHERE relname = 'x'"), "{ann=arwdDxtm/ann,bob=w/ann}|0", "bob keeps what the owner gave");
+    // The rest of it (indexes made on an empty table: a build has only pg_catalog on its path): a function that finds another by the caller's search_path only is no error, nor a broken one, and the
+    // indexes after it are looked at.
+    run(&mut c2, "CREATE FUNCTION public.g(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1 + 1'");
+    for (f, body) in [("f", "g($1)"), ("bad", "$1")] {
+        run(&mut c2, &format!("CREATE FUNCTION public.{f}(int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS 'BEGIN RETURN {body}; END'"));
+    }
+    run(&mut c2, "CREATE TABLE z(a int, s int GENERATED ALWAYS AS (f(a)) STORED); CREATE INDEX z1 ON z(f(a)); CREATE UNIQUE INDEX z2 ON z(a) WHERE f(a) > 3; CREATE INDEX z0 ON z(bad(a)); INSERT INTO z SELECT generate_series(1, 50)");
+    run(&mut c2, "CREATE OR REPLACE FUNCTION public.bad(int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS 'BEGIN RETURN nope($1); END'");
+    run(&mut c2, "VACUUM z");
+    let whole: Vec<&str> = script.lines().filter(|l| !l.trim_start().starts_with('\\')).collect();
+    let said: Vec<String> = c2.simple_query(&whole.join("\n")).unwrap().into_iter().filter_map(|e| match e {
+        Event::Error(f) | Event::Notice(f) => Some(f.message),
+        Event::Result { .. } => None,
+    }).collect();
+    assert_eq!(said, ["entries: z0 of z: function nope(integer) does not exist"]);
+    drop((c, c2));
+    engine.shutdown();
+}
+
+/// Rights on an object beside a change of who may grant them: whichever session commits last, whatever its transaction did
+/// in between, each right left comes from the owner, through whomever, and the new owner's REVOKE takes all.
+/// A new owner and the old one's GRANT or REVOKE go together, a database's and a tablespace's too, from another database.
+/// (They kept the old owner as grantor, or one who had just lost the option; two REVOKEs left two who each had it from the other.)
+#[test]
+fn rights_have_a_grantor_who_may_grant_them() {
+    const KINDS: &[(&str, &str, &str)] = &[
+        ("CREATE SCHEMA x", "SCHEMA x", "USAGE"),
+        ("CREATE FUNCTION x() RETURNS int LANGUAGE sql AS 'SELECT 1'", "FUNCTION x()", "EXECUTE"),
+        ("CREATE TYPE x AS ENUM ('a')", "TYPE x", "USAGE"),
+        ("CREATE DOMAIN x AS int", "TYPE x", "USAGE"),
+        ("CREATE SERVER x FOREIGN DATA WRAPPER w", "FOREIGN SERVER x", "USAGE"),
+        ("CREATE TABLE x(a int)", "TABLE x", "SELECT"),
+        ("CREATE DATABASE x OWNER ann", "DATABASE x", "CREATE"),
+        ("CREATE TABLESPACE x LOCATION ''", "TABLESPACE x", "CREATE"),
+    ];
+    const LEFT: &str = "WITH RECURSIVE o(id, owner, acl) AS (SELECT 1, nspowner, nspacl FROM pg_namespace WHERE nspname = 'x' UNION ALL SELECT 2, proowner, proacl FROM pg_proc WHERE proname = 'x'
+          UNION ALL SELECT 3, typowner, typacl FROM pg_type WHERE typname = 'x' UNION ALL SELECT 4, srvowner, srvacl FROM pg_foreign_server UNION ALL SELECT 5, relowner, relacl FROM pg_class WHERE relname = 'x'
+          UNION ALL SELECT 6, datdba, datacl FROM pg_database WHERE datname = 'x' UNION ALL SELECT 7, spcowner, spcacl FROM pg_tablespace WHERE spcname = 'x'),
+        a AS (SELECT id, owner, a.* FROM o, aclexplode(acl) a),
+        based(id, priv, who) AS (SELECT id, privilege_type, owner FROM a UNION SELECT a.id, priv, grantee FROM based b JOIN a ON a.id = b.id AND privilege_type = priv AND grantor = who AND is_grantable)
+        SELECT count(*) FROM a WHERE ";
+    let loose = format!("{LEFT} NOT EXISTS (SELECT FROM based b WHERE b.id = a.id AND priv = privilege_type AND who = grantor)");
+    let others = format!("{LEFT} grantee IN (0, 'ann'::regrole, 'vow'::regrole) AND owner = 'bob'::regrole");
+    let everybodys = format!("{LEFT} (grantee = 0 OR grantor <> owner) AND owner IN ('ann'::regrole, 'bob'::regrole)");
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, srv) = open(dir.path());
+    let mut ctl = srv.connect("postgres");
+    // (CREATE DATABASE isn't one of several. With OWNER, no catalog here has its owner until one sets it.)
+    let each = |c: &mut PgClient, all: &str| all.split("; ").for_each(|sql| run(c, sql));
+    each(&mut ctl, "CREATE ROLE ann; CREATE ROLE bob; CREATE ROLE vow; CREATE ROLE car; CREATE ROLE dan; CREATE FOREIGN DATA WRAPPER w; GRANT CREATE ON SCHEMA public TO ann, bob, vow, dan; CREATE DATABASE two; SET allow_in_place_tablespaces = on");
+    let mut failed = Vec::new();
+    for (made, name, right) in KINDS {
+        let alter = name.trim_start_matches("FOREIGN ");
+        let own = format!("ALTER {alter} OWNER TO");
+        // (What one does, and what the other does as a role.)
+        let pairs = [
+            (format!("{own} bob"), format!("SET ROLE ann; GRANT {right} ON {name} TO vow")),
+            (format!("{own} bob"), format!("SET ROLE ann; REVOKE ALL ON {name} FROM PUBLIC, vow")),
+            (format!("REVOKE GRANT OPTION FOR {right} ON {name} FROM vow"), format!("SET ROLE vow; GRANT {right} ON {name} TO bob")),
+            // (The option goes and the owner changes, or changes twice, in one transaction.)
+            (format!("REVOKE ALL ON {name} FROM vow CASCADE; {own} dan"), format!("SET ROLE vow; GRANT {right} ON {name} TO car")),
+            (format!("{own} dan; REVOKE ALL ON {name} FROM vow CASCADE"), format!("SET ROLE vow; GRANT {right} ON {name} TO car WITH GRANT OPTION")),
+            (format!("{own} vow; {own} dan"), format!("SET ROLE vow; GRANT {right} ON {name} TO car")),
+            // (Each of the two has the option from the other too.)
+            (format!("SET ROLE ann; REVOKE ALL ON {name} FROM vow CASCADE"), format!("SET ROLE ann; REVOKE ALL ON {name} FROM bob CASCADE")),
+        ];
+        for (one, other) in &pairs {
+            for first in [true, false] {
+                for between in ["", "SELECT 1", "CREATE TABLE zz(a int)", "COMMIT PREPARED 'r'"] {
+                    each(&mut ctl, &format!("{made}; {own} ann; GRANT {right} ON {name} TO vow WITH GRANT OPTION"));
+                    if other.ends_with("bob CASCADE") {
+                        each(&mut ctl, &format!("GRANT {right} ON {name} TO bob WITH GRANT OPTION; SET ROLE vow; GRANT {right} ON {name} TO bob WITH GRANT OPTION; SET ROLE bob; GRANT {right} ON {name} TO vow WITH GRANT OPTION; RESET ROLE"));
+                    }
+                    let shared = name.starts_with("DATABASE") || name.starts_with("TABLESPACE");
+                    let (mut a, mut b) = (srv.connect("postgres"), srv.connect(if shared && between != "SELECT 1" { "two" } else { "postgres" }));
+                    let (held, beside) = if first { (one, other) } else { (other, one) };
+                    run(&mut a, "BEGIN");
+                    for sql in held.split("; ") {
+                        run(&mut a, sql);
+                    }
+                    let prepared = between.starts_with("COMMIT");
+                    if prepared {
+                        run(&mut a, "PREPARE TRANSACTION 'r'");
+                    }
+                    run(&mut b, "SET lock_timeout = '100ms'");
+                    let mut said: Vec<String> = beside.split("; ").map(|sql| ask(&mut b, sql)).collect();
+                    said.extend([between, "COMMIT"].iter().filter(|s| !s.is_empty()).map(|sql| ask(&mut a, sql)));
+                    let _ = ask(&mut a, "ROLLBACK PREPARED 'r'");
+                    // (A table's owner changes under its lock.)
+                    let refused = said.iter().any(|r| r.contains("ERR"));
+                    if refused && one.contains("OWNER TO bob") && !name.starts_with("TABLE") {
+                        failed.push(format!("{held} // {beside} // {between}: not both: {said:?}"));
+                    }
+                    let left = ask(&mut ctl, &loose);
+                    let bob = one.contains("OWNER TO bob") && !ask(&mut ctl, &format!("SET ROLE bob; REVOKE ALL ON {name} FROM PUBLIC, ann, vow; RESET ROLE")).contains("ERR");
+                    let rest = ask(&mut ctl, &others);
+                    if left != "0" || bob && rest != "0" {
+                        failed.push(format!("{held} // {beside} // {between}: {left} without a grantor who may, {rest} after bob's REVOKE; {said:?}"));
+                    }
+                    drop((a, b));
+                    each(&mut ctl, &format!("DROP {alter}; DROP TABLE IF EXISTS zz"));
+                }
+            }
+        }
+    }
+    // An object nobody has granted anything on yet: what everybody has by default is revoked by one of them.
+    for (made, name, right) in KINDS.iter().filter(|k| k.1.starts_with("FUNCTION") || k.1.starts_with("TYPE")) {
+        let grant = format!("GRANT {right} ON {name} TO vow");
+        for held in [format!("ALTER {name} OWNER TO bob; {grant}"), format!("ALTER {name} OWNER TO bob"), grant.clone()] {
+            for (first, second) in [(held.as_str(), "REVOKE ALL ON {} FROM PUBLIC"), ("REVOKE ALL ON {} FROM PUBLIC", held.as_str())] {
+                run(&mut ctl, &format!("{made}; ALTER {name} OWNER TO ann"));
+                let (mut a, mut b) = (srv.connect("postgres"), srv.connect("postgres"));
+                run(&mut a, "BEGIN");
+                run(&mut a, &first.replace("{}", name));
+                run(&mut b, "SET lock_timeout = '100ms'");
+                let said = [ask(&mut b, &second.replace("{}", name)), ask(&mut a, "SELECT 1"), ask(&mut a, "COMMIT")];
+                let public = ask(&mut ctl, &everybodys);
+                let refused = said.iter().any(|r| r.contains("ERR"));
+                if !refused && public != "0" {
+                    failed.push(format!("{first} // {second} of {name}: {public} of everybody's rights, or the old owner's, are left; {said:?}"));
+                }
+                drop((a, b));
+                run(&mut ctl, &format!("DROP {name}"));
             }
         }
     }

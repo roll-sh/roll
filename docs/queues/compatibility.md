@@ -249,6 +249,12 @@ says otherwise.
   - RabbitMQ 4 offers it by default and maps it to `guest`.
   - roll offers only `PLAIN` and `AMQPLAIN`. This is deliberate, so that a broker reachable from a
     network never accepts unauthenticated logins.
+- **Messages that move by themselves have a pace.** RabbitMQ passes dead letters on as fast as it
+  can. roll slows them down once a vhost's go beyond 16 MB or 20,000 copies a second, or 2,000 of
+  messages that have moved before; none is dropped for it. Trying again through a queue with a TTL works as in
+  RabbitMQ, and a wave of up to 10,000 messages (80 MB) comes back at once. In a vhost that holds
+  250,000 messages or 256 MB, one that has moved before goes to several queues only as fast as
+  messages leave the vhost, 1,000 ahead of them at most.
 - **No credit-based flow control for publishers.**
   - A publisher that outruns its consumers builds a backlog, so latency grows. You can see this in
     the unthrottled quorum PerfTest run.

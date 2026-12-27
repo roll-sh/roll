@@ -11,7 +11,10 @@ use crate::rpc::{Offset, Peer, Push, PushHandler, Reply, Req};
 use crate::{Cluster, Decision, OwnedQueue, outcome_code};
 use bytes::{Bytes, BytesMut};
 use mq_core::cluster::QueueStart;
+use mq_core::gate::{Gate, Pass};
+use mq_core::pace::Pace;
 use mq_core::queue::engine::QueueHost;
+use mq_core::queue::letters::Handed;
 use mq_core::queue::stream::{Chunk, ChunkSink, ChunkSubscription, Entry, StreamCmd, StreamStats};
 use mq_core::queue::*;
 use mq_core::{AmqpError, FieldTable, Message};
@@ -52,6 +55,19 @@ pub(crate) struct RouterRef {
     pub ctl: mpsc::UnboundedSender<Ctl>,
     /// The owner's node, while the queue runs elsewhere.
     pub remote: Mutex<Option<Arc<Peer>>>,
+    /// How often in a row that node had no numbers for it.
+    pub missing: AtomicU32,
+}
+
+impl RouterRef {
+    /// That node has no numbers for the queue: it may have moved, and as long as nothing is sent
+    /// there, nothing else says so. It may also only not run there yet, so this is looked up less and
+    /// less often.
+    pub(crate) fn not_there(&self) {
+        if (self.missing.fetch_add(1, Ordering::Relaxed) + 1).is_power_of_two() {
+            let _ = self.ctl.send(Ctl::Retarget);
+        }
+    }
 }
 
 /// This node's tenure as the queue's owner: the lease's guard (a handoff waits for it), and the
@@ -289,8 +305,17 @@ struct RouterHost {
 }
 
 impl QueueHost for RouterHost {
-    fn republish(&self, exchange: String, msg: Message, from_queue: String) {
-        self.inner.republish(exchange, msg, from_queue);
+    fn letter_dropped(&self, exchange: &str, from_queue: &str, why: &str) {
+        self.inner.letter_dropped(exchange, from_queue, why);
+    }
+    fn hand_over(&self, exchange: String, letters: Vec<Handed>, from_queue: String, pass: Pass) {
+        self.inner.hand_over(exchange, letters, from_queue, pass);
+    }
+    fn gate(&self) -> Gate {
+        self.inner.gate()
+    }
+    fn pace(&self) -> Arc<Pace> {
+        self.inner.pace()
     }
     fn queue_removed(&self, name: &str) {
         self.shared.deleted.store(true, Ordering::Release);
@@ -343,7 +368,7 @@ impl Router {
             _ => (None, None),
         };
         let handle = Arc::new(handle);
-        let rref = Arc::new(RouterRef { key: key.clone(), handle: Arc::downgrade(&handle), ctl: ctl_tx.clone(), remote: Mutex::new(None) });
+        let rref = Arc::new(RouterRef { key: key.clone(), handle: Arc::downgrade(&handle), ctl: ctl_tx.clone(), remote: Mutex::new(None), missing: AtomicU32::new(0) });
         let host = start.host.clone();
         let mut r = Router {
             key,
@@ -713,7 +738,7 @@ impl Router {
         let _ = self.resolve(false).await;
     }
 
-    /// The lease is moving: pause deliveries, let in-flight acks land, stop the actor (its log
+    /// The lease is moving: pause deliveries, let in-flight acks and dead letters land, stop the actor (its log
     /// flushed and closed), then let go of the lease, so the next owner starts from everything
     /// this one confirmed. Consumers on other nodes are told to subscribe again.
     async fn release(&mut self) {
@@ -724,7 +749,9 @@ impl Router {
         };
         o.paused.store(true, Ordering::Release);
         let deadline = std::time::Instant::now() + Duration::from_millis(1500);
-        while o.inner.shared.unacked.load(Ordering::Relaxed) > 0 && std::time::Instant::now() < deadline {
+        let shared = &o.inner.shared;
+        let busy = || shared.unacked.load(Ordering::Relaxed) > 0 || shared.leaving.load(Ordering::Relaxed) > shared.stuck.load(Ordering::Relaxed);
+        while busy() && std::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         c.owned.write().remove(&self.key);
@@ -886,6 +913,7 @@ impl Router {
                             let res = match v["result"].as_str() {
                                 Some("rejected") => PublishResult::Rejected,
                                 Some("duplicate") => PublishResult::Duplicate,
+                                Some("failed") => PublishResult::Failed,
                                 _ => PublishResult::Accepted,
                             };
                             let _ = r.send(res);
@@ -1214,7 +1242,7 @@ fn drop_cmd(cmd: QueueCmd, meta: &QueueMeta) {
     let gone = || AmqpError::internal(format!("queue '{}' in vhost '{}' is unavailable (owner unreachable)", meta.name, meta.vhost));
     match cmd {
         QueueCmd::Publish { reply: Some(r), .. } => {
-            let _ = r.send(PublishResult::Rejected);
+            let _ = r.send(PublishResult::Failed);
         }
         QueueCmd::Consume { reply, .. } => {
             let _ = reply.send(Err(gone()));
@@ -1245,7 +1273,9 @@ fn drop_cmd(cmd: QueueCmd, meta: &QueueMeta) {
 }
 
 /// Counters a stats reply carries, in order.
-pub(crate) const STATS: usize = 11;
+pub(crate) const STATS: usize = 19;
+/// Those every version sends. The others came later.
+const FIRST_STATS: usize = 11;
 
 pub(crate) fn stats_of(s: &QueueShared) -> [u64; STATS] {
     [
@@ -1260,11 +1290,19 @@ pub(crate) fn stats_of(s: &QueueShared) -> [u64; STATS] {
         s.unacked_bytes.load(Ordering::Relaxed),
         s.log_bytes.load(Ordering::Relaxed),
         s.dead_lettered.load(Ordering::Relaxed),
+        s.leaving.load(Ordering::Relaxed),
+        s.stuck.load(Ordering::Relaxed),
+        s.leaving_bytes.load(Ordering::Relaxed),
+        s.waits.load(Ordering::Relaxed),
+        s.gone.load(Ordering::Relaxed),
+        s.gone_bytes.load(Ordering::Relaxed),
+        s.made.load(Ordering::Relaxed),
+        s.made_bytes.load(Ordering::Relaxed),
     ]
 }
 
 pub(crate) fn apply_stats(s: &QueueShared, v: &[u64]) {
-    if v.len() < STATS {
+    if v.len() < FIRST_STATS {
         return;
     }
     let was_empty = s.ready.load(Ordering::Relaxed) == 0;
@@ -1279,6 +1317,14 @@ pub(crate) fn apply_stats(s: &QueueShared, v: &[u64]) {
     s.unacked_bytes.store(v[8], Ordering::Relaxed);
     s.log_bytes.store(v[9], Ordering::Relaxed);
     s.dead_lettered.store(v[10], Ordering::Relaxed);
+    s.leaving.store(v.get(11).copied().unwrap_or(0), Ordering::Relaxed);
+    s.stuck.store(v.get(12).copied().unwrap_or(0), Ordering::Relaxed);
+    s.leaving_bytes.store(v.get(13).copied().unwrap_or(0), Ordering::Relaxed);
+    s.waits.store(v.get(14).copied().unwrap_or(0), Ordering::Relaxed);
+    s.gone.store(v.get(15).copied().unwrap_or(0), Ordering::Relaxed);
+    s.gone_bytes.store(v.get(16).copied().unwrap_or(0), Ordering::Relaxed);
+    s.made.store(v.get(17).copied().unwrap_or(0), Ordering::Relaxed);
+    s.made_bytes.store(v.get(18).copied().unwrap_or(0), Ordering::Relaxed);
     if was_empty && v[0] > 0 {
         s.available.notify_waiters();
     }

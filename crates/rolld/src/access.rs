@@ -51,6 +51,19 @@ fn secrets_env(slot: &std::sync::OnceLock<Arc<roll_secrets::Secrets>>, project: 
     }
 }
 
+/// roll code's repos by name and by their own ids, for the guardrails that name one.
+struct RepoNames(Arc<code_control::Code>);
+
+impl roll_access::follow::Repos for RepoNames {
+    fn called(&self, name: &str, renamed: bool) -> Result<Option<(String, String)>, String> {
+        self.0.repo_called(name, renamed).map_err(|e| e.to_string())
+    }
+
+    fn name(&self, id: &str) -> Result<Option<String>, String> {
+        self.0.repo_name(id).map_err(|e| e.to_string())
+    }
+}
+
 fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Resolvers {
     let mut r = Resolvers { workspace: Some(Arc::new(WorkspaceResolver(workspace))), ..Default::default() };
     let slot = p.secrets.0.clone();
@@ -70,7 +83,10 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
     // A gateway (its link's route names only it) is in its project: a project admin's gateway
     // token is theirs and acts within their session, whose rules are on projects.
     let gw = p.secrets.0.clone();
-    r.in_projects_fn("gateway", move |id: &str| gw.get()?.gateway_project(id).ok().flatten().map(|p| (id.to_string(), vec![p])));
+    r.in_projects_fn("gateway", move |id: &str| {
+        let Some(secrets) = gw.get() else { return Ok(None) };
+        Ok(secrets.gateway_project(id).map_err(|e| e.to_string())?.map(|p| (id.to_string(), vec![p])))
+    });
     // A developer's default reaches every environment that isn't protected (docs/members.md, D3).
     let slot = p.secrets.0;
     r.protected_read_fn("secrets", move |project, env| Ok(secrets_env(&slot, project, env)?.map(|e| e.protected)));
@@ -78,14 +94,22 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
         // A project by its id; an endpoint is in its project. Postgres has no protection mark of
         // its own yet, and so no resolver for one: only an admin or owner of a database's project
         // changes it (docs/members.md).
-        r.by_fn("endpoint", move |id: &str| pg.endpoint_or_404(id).ok().map(|e| e.project_id));
+        r.look_fn("endpoint", move |id: &str| match pg.endpoint_or_404(id) {
+            Ok(e) => Ok(Some(e.project_id)),
+            Err(pg_control::control::ControlError::NotFound(_)) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        });
     }
     if let Some(redis) = p.redis {
         let r2 = redis.clone();
-        r.by_fn("database", move |id: &str| r2.get(id).ok().map(|d| d.id));
+        r.look_fn("database", move |id: &str| match r2.get(id) {
+            Ok(d) => Ok(Some(d.id)),
+            Err(redis_control::ControlError::NotFound(_)) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        });
         // A replica is checked as its database.
         let r3 = redis.clone();
-        r.by_fn("replica", move |id: &str| r3.store.replica(id).ok().flatten().map(|r| r.db_id));
+        r.look_fn("replica", move |id: &str| Ok(r3.store.replica(id).map_err(|e| e.to_string())?.map(|r| r.db_id)));
         // A database has no environments: a developer's default reaches it whole unless it's
         // protected (its own mark), and only an admin or owner changes one that is
         // (docs/members.md).
@@ -93,7 +117,11 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
     }
     if let Some(nosql) = p.nosql {
         // NoSQL's `{id}` is "database" too, under its own product: one resolver per product kind.
-        r.by_fn("nosql-database", move |id: &str| nosql.get(id).ok().map(|d| d.id));
+        r.look_fn("nosql-database", move |id: &str| match nosql.get(id) {
+            Ok(d) => Ok(Some(d.id)),
+            Err(nosql_control::ControlError::NotFound(_)) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        });
     }
     if let Some(broker) = p.streams {
         r.by_fn("stream", move |id: &str| broker.find_stream(id).map(|s| s.id.clone()));
@@ -101,11 +129,11 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
     if let Some(search) = p.search {
         // A cluster by its id, also when a path names it.
         let s2 = search.clone();
-        r.by_fn("cluster", move |id: &str| s2.store.id_of(id).ok().flatten());
+        r.look_fn("cluster", move |id: &str| s2.store.id_of(id).map_err(|e| e.to_string()));
         // A person's own clusters stay theirs beside their projects (docs/members.md): their
         // session reaches each, and their tokens within it.
         let s3 = search.clone();
-        r.owned_fn("search", move |user: &str| s3.store.owned_ids(user).unwrap_or_default());
+        r.owned_fn("search", move |user: &str| s3.store.owned_ids(user).map_err(|e| e.to_string()));
         // And who owns one, for "who can" (roll_access::reach).
         let s4 = search.clone();
         r.owner_fn("search", move |id: &str| s4.store.owner_of(id).ok().flatten().flatten());
@@ -114,6 +142,7 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
         r.protected_whole_read("search", move |id: &str| search.store.protected_of(id).map_err(|e| e.to_string()));
     }
     if let Some(code) = p.code {
+        r.repos(RepoNames(code.clone()));
         let c = code.clone();
         r.by_fn("default-branch", move |repo: &str| c.default_branch_of(repo));
         // The flow guard's (roll_access::flow): a write to a public repo sends data out, and so
@@ -128,7 +157,7 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
         r.by_fn("public-bot", move |bot: &str| c.bot_is_public(bot).then(|| bot.to_string()));
         for kind in ["change", "thread", "work", "document"] {
             let code = code.clone();
-            r.by_fn(kind, move |id: &str| code.repo_of(kind, id));
+            r.look_fn(kind, move |id: &str| code.look_up_repo_of(kind, id).map_err(|e| e.to_string()));
         }
         // What a person may do with a repo themselves, as roll code decides their own request:
         // read it (a repo roll apps builds from, `Access::acting_may` as them). roll code isn't a
@@ -151,6 +180,11 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
     // metadata's owner has the store, so another node asks it (one signed hop); an answer that
     // doesn't come in time counts.
     if let Some(node) = p.storage {
+        let n = node.clone();
+        r.default_account_fn(move || {
+            let node = n.clone();
+            Box::pin(async move { node.default_account().await })
+        });
         let n = node.clone();
         r.check_fn("public-bucket", move |name: String| {
             let node = n.clone();
@@ -206,7 +240,7 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
         // A preview's own (ephemeral) environment is what rules call `preview`, so the "previews
         // only" preset reaches `pv-<id>` and not a hand-named one.
         let a = apps.clone();
-        r.environment_fn("apps", move |id: &str, env: &str| a.store.environment(id, env).ok().filter(|e| e.ephemeral).map(|_| "preview".to_string()));
+        r.environment_read_fn("apps", move |id: &str, env: &str| Ok(apps_control::known(a.store.environment(id, env))?.filter(|e| e.ephemeral).map(|_| "preview".to_string())));
         // A service is in the project apps keeps it in (`services.project`), never where a canvas
         // card says: a move, or a transfer accepted by another owner, changes who reaches it in
         // the write that moves it. A deleted one stays its project's, for its restore.
@@ -219,7 +253,7 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
         // Whether an environment, or a service as a whole, is protected: roll apps' own answer
         // (docs/members.md), the one its second checks use too.
         let a = apps.clone();
-        r.protected_fn("apps", move |id: &str, env: &str| a.env_protected(id, env));
+        r.protected_read_fn("apps", move |id: &str, env: &str| a.read_env_protected(id, env));
         // Whether a change to an environment only stops its deploys: that's never held as one.
         let a = apps.clone();
         r.stops_fn("apps", move |id: &str, env: &str, put: &serde_json::Value| a.only_stops(id, env, put));
@@ -232,13 +266,14 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
             }
         });
         let a = apps.clone();
-        r.protected_whole("apps", move |id: &str| a.service_protected(id));
+        r.protected_whole_read("apps", move |id: &str| a.read_service_protected(id));
         // A transfer's accept is about the project it's offered to (admin there); its cancel
         // about the service, in the projects on both sides (either side's admin).
         let a = apps.clone();
-        r.in_projects_fn("apps-transfer", move |tid: &str| a.store.transfer(tid).ok().map(|t| (t.to_project.clone(), vec![t.to_project])));
-        let a = apps.clone();
-        r.in_projects_fn("apps-transfer-sides", move |tid: &str| a.store.transfer(tid).ok().map(|t| (t.service, vec![t.from_project, t.to_project])));
+        let transfer = move |tid: &str| apps_control::known(a.store.transfer(tid));
+        let t = transfer.clone();
+        r.in_projects_fn("apps-transfer", move |tid: &str| Ok(t(tid)?.map(|t| (t.to_project.clone(), vec![t.to_project]))));
+        r.in_projects_fn("apps-transfer-sides", move |tid: &str| Ok(transfer(tid)?.map(|t| (t.service, vec![t.from_project, t.to_project]))));
         // The flow guard's (roll_access::flow, "A service's own deploy"), and what a routine's
         // standing approval answers: `<head sha> <live deployment>`, the pin roll apps checks
         // again, for `<service>/<env>` when a deploy of the environment's own branch puts only
@@ -333,6 +368,8 @@ pub fn open(args: &crate::Args, home: &std::path::Path, auth: &crate::auth::Auth
     // People's sessions from allowed networks only: the same client address the evaluator reads.
     let a = access.clone();
     auth.set_client_ip(Arc::new(move |req| roll_access::evaluate::client_ip(req, &a.config)));
+    // Which storage account is the default one, before a request needs it.
+    access.start_default_account();
     // A read region's replica (docs/secrets/multi-region.md) writes nothing: the home's nodes run
     // the work below. This node only decides requests.
     if crate::region::read_region(&args.region) {
@@ -436,6 +473,40 @@ pub fn open(args: &crate::Args, home: &std::path::Path, auth: &crate::auth::Auth
         }
     });
     Ok(access)
+}
+
+/// This server isn't put into service before it has read roll's policy once: `/healthz` (`drain`)
+/// fails until then, and the next build, held beside the one serving, waits for the answer to turn
+/// `true` before it says it's ready. So a build that can't understand the stored policy stops its
+/// release at the first node, with the build before it still serving, instead of answering 503 to
+/// everyone. Read once, it stays so: when a later read fails the last one stays in force
+/// (`Access::policy_now`), and no node leaves the load balancer for it. Which repos its guardrails
+/// name is waited for too, but for a minute at most: roll code's database never keeps a node away
+/// from everything else (`Access::names_first`).
+pub fn policy_first(access: &Arc<Access>, drain: Option<roll_edge::drain::Drain>) -> tokio::sync::watch::Receiver<bool> {
+    if let Some(d) = &drain {
+        d.set_waiting(Some("reading roll's policy"));
+    }
+    let (read, waits) = tokio::sync::watch::channel(false);
+    let access = access.clone();
+    tokio::spawn(async move {
+        loop {
+            let a = access.clone();
+            let error = match tokio::task::spawn_blocking(move || a.policy_stored()).await {
+                Ok(Ok(_)) => break,
+                Ok(Err(e)) => e.to_string(),
+                Err(e) => e.to_string(),
+            };
+            tracing::error!(%error, "not ready: this server can't read roll's policy, so it isn't put into service; it tries again in 5 s");
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
+        access.names_first().await;
+        if let Some(d) = &drain {
+            d.set_waiting(None);
+        }
+        read.send_replace(true);
+    });
+    waits
 }
 
 /// Audit sinks (roll_access::sinks): delivered through roll-net's private-address guard, without
@@ -750,25 +821,48 @@ struct ChatCards {
     web: String,
 }
 
-/// An approval as a chat card: who asks to do what, what would run, and the link.
+/// The longest title a card gets (Discord cuts at 256).
+const CARD_TITLE: usize = 250;
+
+/// An approval as a chat card: who asks to do what and where, what would run, and the link. A title
+/// too long is shortened, and said whole in the detail. One that shows less than the request does
+/// ([`roll_access::partial`]) says so and has no yes on it.
 fn card(web: &str, a: &roll_access::store::Approval) -> code_control::chatops::access::AccessCard {
-    let what = a.resource.as_deref().map_or_else(|| a.product.clone(), |r| format!("{} {r}", a.product));
-    let mut detail = format!("{} {}", a.method, a.route);
+    let title = roll_access::card_title(a);
+    let query = a.query.as_deref().map(|q| format!("?{q}")).unwrap_or_default();
+    let mut detail = format!("{} {}{query}", a.method, a.path);
     if let Some(t) = &a.tool {
         detail.push_str(&format!("  (MCP tool {t})"));
     }
-    if !a.args.is_null() {
-        let args = serde_json::to_string_pretty(&a.args).unwrap_or_default();
-        let cut: String = args.chars().take(1500).collect();
-        detail.push_str(&format!("\n{cut}"));
+    let partial = roll_access::partial(a);
+    // Before what the request wrote: what Slack or Discord cuts, it cuts at the end.
+    if partial {
+        detail.push_str("\nNot all of it is shown here. Open it in roll to see what it does:");
     }
     detail.push_str(&format!("\n{}/dashboard/access/approvals?id={}", web.trim_end_matches('/'), a.id));
+    let short = roll_access::shortened(&title, CARD_TITLE);
+    if short != title {
+        detail.push_str(&format!("\n{title}"));
+    }
+    // What the title leaves out: every resource when none is named, a folder, a key, and why a guard asks.
+    for said in [roll_access::says_all(a)].into_iter().chain(roll_access::because(a)).filter(|s| !s.is_empty()) {
+        detail.push_str(&format!("\n{said}"));
+    }
+    if !a.args.is_null() {
+        let args = serde_json::to_string_pretty(&a.args).unwrap_or_default();
+        let shown: String = args.chars().take(1500).collect();
+        detail.push_str(&format!("\n{shown}{}", if shown.len() < args.len() { "\n… (cut)" } else { "" }));
+    }
     let mention = |by: &str| by.strip_prefix("slack:").map_or(by.to_string(), |u| format!("<@{u}>"));
     // roll's policy asks several people: who has, and how many more.
     if a.state == "pending" && !a.gates.is_empty() {
         let more: usize = a.gates.iter().map(|g| usize::from(g.approvals).saturating_sub(g.approved)).sum();
         let by: Vec<String> = a.approved_by.iter().map(|b| mention(b)).collect();
-        let so_far = if by.is_empty() { String::new() } else { format!("Approved by {}; ", by.join(", ")) };
+        let so_far = match by.join(", ") {
+            s if s.is_empty() => s,
+            s if s.len() > 150 => format!("Approved by {} people; ", by.len()),
+            s => format!("Approved by {s}; "),
+        };
         detail = format!("{so_far}{more} more approval{} needed\n{detail}", if more == 1 { "" } else { "s" });
     }
     let approvers = if a.approved_by.is_empty() { a.decided_by.clone().unwrap_or_else(|| "someone".into()) } else { a.approved_by.join(", ") };
@@ -779,14 +873,12 @@ fn card(web: &str, a: &roll_access::store::Approval) -> code_control::chatops::a
         other => Some(("roll".into(), other.to_string())),
     };
     let decided = decided.map(|(by, what)| (by.split(", ").map(mention).collect::<Vec<_>>().join(", "), what));
-    // One yes for several actions: the title names each, as the page does.
-    let parts = a.parts();
-    let more: String = parts.iter().skip(1).map(|p| format!(", and {} {}{}{}", p.action, p.product, p.resource.map(|r| format!(" {r}")).unwrap_or_default(), p.environment.map(|e| format!(" in {e}")).unwrap_or_default())).collect();
     code_control::chatops::access::AccessCard {
         approval: a.id.clone(),
-        title: format!("{} wants to {} {what}{more}", a.grant_name, a.action),
+        title: short,
         detail,
-        destructive: parts.iter().any(|p| matches!(p.action, "delete" | "deploy")),
+        destructive: a.parts().iter().any(|p| matches!(p.action, "delete" | "deploy")),
+        partial,
         decided,
     }
 }
@@ -822,7 +914,8 @@ impl code_control::GrantReach for CodeReach {
     fn reader(&self, ext: &axum::http::Extensions) -> Option<code_control::ext::RepoCheck> {
         use roll_auth::scope::{Action, Outcome, Target};
         let grant = roll_auth::Grant::on(ext)?.scope.clone();
-        let policy = self.0.policy_now();
+        // Never read on this server: no repo is shown, as for one a guardrail might be about.
+        let Ok(policy) = self.0.policy_now() else { return Some(Box::new(|_: &str| false)) };
         let admin = ext.get::<roll_auth::SignedIn>().is_some_and(|p| p.admin);
         let guard = roll_access::guardrails::Guard::new(&policy, ext.get::<roll_auth::AgentCall>().is_some(), policy.exempt_admins && admin);
         let access = self.0.clone();
@@ -854,12 +947,17 @@ impl roll_previews::ports::Gate for PreviewsGate {
 pub struct CodeFlow(pub Arc<Access>);
 
 impl code_control::FlowPolicy for CodeFlow {
+    /// Once read it's always answered (`Access::policy_now`), so what follows is asked of a policy.
+    fn known(&self) -> bool {
+        self.0.policy_now().is_ok()
+    }
+
     fn on(&self) -> bool {
-        self.0.policy_now().flow_guard != roll_access::flow::FlowGuard::Off
+        self.0.policy_now().map_or(true, |p| p.flow_guard != roll_access::flow::FlowGuard::Off)
     }
 
     fn holds(&self, action: roll_auth::scope::Action) -> bool {
-        self.0.policy_now().flow_guard_acts.0.has(action)
+        self.0.policy_now().map_or(true, |p| p.flow_guard_acts.0.has(action))
     }
 
     fn about(&self, method: &str, path: &str, body: Option<&serde_json::Value>) -> Option<(&'static str, Vec<roll_auth::scope::Action>)> {
@@ -873,20 +971,20 @@ impl code_control::FlowPolicy for CodeFlow {
     }
 
     fn lockdown(&self) -> bool {
-        self.0.policy_now().mcp_lockdown
+        self.0.policy_now().map_or(true, |p| p.mcp_lockdown)
     }
 
     fn read_only(&self) -> bool {
-        self.0.policy_now().mcp_read_only
+        self.0.policy_now().map_or(true, |p| p.mcp_read_only)
     }
 
     fn require_grant(&self) -> bool {
-        self.0.policy_now().mcp_require_grant
+        self.0.policy_now().map_or(true, |p| p.mcp_require_grant)
     }
 
     fn agents_ask(&self, product: &str, action: roll_auth::scope::Action) -> bool {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
-        self.0.policy_now().agent_asks(product, action, None, Some(now))
+        self.0.policy_now().map_or(true, |p| p.agent_asks(product, action, None, Some(now)))
     }
 }
 
@@ -1004,6 +1102,74 @@ impl roll_mcp::ToolSet for CodeTools {
 
 #[cfg(test)]
 mod tests {
+    /// A chat card has Approve on it only when it shows who asks to do what, to which thing, where. A
+    /// long name is shortened in the title and said whole under it; what doesn't fit takes the yes away.
+    #[test]
+    fn a_card_that_cant_show_all_of_it_has_no_approve() {
+        use roll_access::carries::Carried;
+        let asked = |name: &str, args: serde_json::Value| roll_access::store::Approval {
+            id: "apr_a".into(),
+            grant_name: "ci".into(),
+            product: "storage".into(),
+            action: "delete".into(),
+            resource: Some(name.into()),
+            environment: Some("production".into()),
+            method: "DELETE".into(),
+            route: "/v1/things/{id}".into(),
+            path: format!("/v1/things/{name}"),
+            args,
+            state: "pending".into(),
+            ..Default::default()
+        };
+        let card = |a| super::card("https://roll.test", &roll_access::outward(a));
+        let none = serde_json::Value::Null;
+        // A bot's card is made of the same, with the path itself: the route names no thing in it.
+        let bots = crate::platform::for_card(&roll_access::store::Approval { flow: Some("it read outside text".into()), ..asked("site", none.clone()) }).unwrap();
+        assert_eq!((bots["partial"].as_bool(), bots["method"].as_str(), bots["path"].as_str()), (Some(false), Some("DELETE"), Some("/v1/things/site")), "{bots}");
+        assert!(bots["because"].as_str().is_some_and(|b| b.contains("for an hour")), "{bots}");
+        // What it does is said in the words of the tool that calls that route, and no other's.
+        let does = |tool: &str| {
+            let a = roll_access::store::Approval { tool: Some(tool.into()), product: "redis".into(), route: "/v1/redis/databases/{id}".into(), path: "/v1/redis/databases/rds_1".into(), ..asked("rds_1", none.clone()) };
+            crate::platform::for_card(&a).unwrap()["does"].clone()
+        };
+        assert_eq!((does("redis_delete_database"), does("redis_command")), (serde_json::json!("Delete a Redis database"), none.clone()));
+        let c = card(asked("site", none.clone()));
+        assert!(!c.partial && c.title == "ci wants to delete storage site in production" && c.detail.contains("/v1/things/site"), "{c:?}");
+        // Too long for a title: its end stays there, all of it is in the detail.
+        let name = format!("{}-live", "b".repeat(120));
+        let c = card(roll_access::store::Approval { grant_name: "g".repeat(150), ..asked(&name, none.clone()) });
+        assert!(!c.partial && c.title.chars().count() <= 250 && c.title.contains('…') && c.title.ends_with("-live in production") && c.detail.contains(&format!("delete storage {name} in production")), "{c:?}");
+        // What it can't show, or doesn't: no yes.
+        let hidden = [
+            asked("site", serde_json::json!({ "a": "x".repeat(1600), "force": true })),
+            asked("site", serde_json::json!({ "sql": "[redacted, 40 bytes]" })),
+            asked("a site\nApproved by ana", none.clone()),
+            asked("site\u{202e}", none.clone()),
+            roll_access::store::Approval { query: Some("name=site".into()), ..asked("site", none.clone()) },
+            roll_access::store::Approval { carries: vec![Carried { says: "sent with roll-callback".into(), value: Some("https://a.test/done".into()) }], ..asked("site", none.clone()) },
+        ];
+        for a in hidden {
+            let bots = crate::platform::for_card(&a).unwrap();
+            assert_eq!(bots["partial"], true, "a bot's card, whoever makes it, says so too: {bots}");
+            let c = card(a);
+            assert!(c.partial && c.detail.contains("Open it in roll") && !c.title.contains('\n'), "{c:?}");
+        }
+        // What roll has words for is said in the title, with a yes.
+        let c = card(roll_access::store::Approval { carries: vec![Carried { says: "in the storage account media".into(), value: None }], ..asked("site", none) });
+        assert!(!c.partial && c.title.ends_with("; in the storage account media"), "{c:?}");
+        // What the title doesn't say, and what a guard's yes lets through after it.
+        let c = card(roll_access::store::Approval { summary: "asks to delete every storage resource in every environment for 1h".into(), flow: Some("it read outside text".into()), ..asked("site", serde_json::Value::Null) });
+        assert!(!c.partial && c.detail.contains("every storage resource in every environment") && c.detail.contains("it read outside text. Approving lets this destination through for an hour"), "{c:?}");
+        // One yes for several things: where each is, or no yes.
+        let also: roll_auth::scope::Rule = serde_json::from_value(serde_json::json!({ "product": "secrets", "resources": [{ "id": "prj_a" }], "environments": ["staging"], "actions": { "reveal": "allow" } })).unwrap();
+        let two = |folder: &str| roll_access::store::Approval { also: Some(also.clone()), summary: format!("delete storage site, and reveal secrets prj_a in staging:{folder}"), ..asked("site", serde_json::Value::Null) };
+        assert_eq!(crate::platform::for_card(&two("/db")).unwrap()["covers"], "delete storage site, and reveal secrets prj_a in staging:/db");
+        let c = card(two("/db"));
+        assert!(!c.partial && c.title.ends_with(", and reveal secrets prj_a in staging") && c.detail.ends_with("in staging:/db"), "{c:?}");
+        let c = card(two(&format!("/{}", "b".repeat(2400))));
+        assert!(c.partial && c.detail.find("approvals?id=apr_a") < c.detail.find("staging:/b"), "{c:?}");
+    }
+
     #[test]
     fn code_tools_get_product_names() {
         assert_eq!(super::rename("search_code"), "code_search");

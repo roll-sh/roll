@@ -55,6 +55,13 @@ impl Orgs {
 pub trait OrgReach: Send + Sync {
     fn orgs(&self, user: &str) -> std::result::Result<Orgs, String>;
 
+    /// Whether `user` is still signed in with the session `session` (`ses_…`), and still roll's
+    /// admin where `admin` says they were: a sandbox's preview lets a browser in only so long
+    /// (`agents/sandbox/ports.rs`).
+    fn login_live(&self, _user: &str, _session: &str, _admin: bool) -> std::result::Result<bool, String> {
+        Ok(true)
+    }
+
     /// [`OrgReach::orgs`] of the person whose roll code owner is `code_owner` (`own_…`): a bot's
     /// asker or person (docs/code/bots.md §4.1), known to roll code only by their owner.
     fn orgs_of_owner(&self, _code_owner: &str) -> std::result::Result<Orgs, String> {
@@ -281,10 +288,15 @@ impl Code {
     }
 
     /// `POST /repos/{owner}/{repo}/transfer {owner}`: move a repo to another owner (an org) by
-    /// someone who manages both. Its name must be free there; the old full name redirects.
+    /// someone who manages both: `admin` on the repo alone (an org whose base permission is
+    /// `admin`) never takes it from its owner. Its name must be free there; the old full name
+    /// redirects.
     pub fn transfer_repo(&self, caller: &Caller, owner: &str, name: &str, to: &str) -> Result<RepoRow> {
         let r = self.writable(caller, owner, name)?;
         self.check_manage(caller, &r)?;
+        if !Self::manages(caller, &r.owner_id) {
+            return Err(Error::Forbidden(format!("only {}'s owners and admins move {} out of it", r.owner, r.name)));
+        }
         if to.is_empty() {
             return Err(Error::Invalid("owner is required".into()));
         }

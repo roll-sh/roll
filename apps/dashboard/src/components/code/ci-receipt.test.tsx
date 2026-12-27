@@ -50,6 +50,10 @@ it("says what its preview showed against main's", () => {
   expect(screen.getByText(/1 new error, 1 slower route, and 1 different answer in its preview/)).toBeTruthy();
   expect(screen.getByText("GET /cart")).toBeTruthy();
   expect(screen.getByText(/answers 500, was 200/)).toBeTruthy();
+  // To somebody who can't write to a public repo: how many, never which.
+  rerender(<PreviewNotes receipt={receipt({ preview: { ...preview, errors: [{ service: "web" }], slower_routes: [], replay: { asked: 6, differs: 1, differ: [] } } })} />);
+  expect(screen.getByText(/1 new error and 1 different answer in its preview/)).toBeTruthy();
+  expect(screen.queryByRole("list")).toBeNull();
   rerender(<PreviewNotes receipt={receipt({ preview: { ...preview, new_errors: 0, errors: [], slower_routes: [], replay: { asked: 6, differs: 0, differ: [] } } })} />);
   expect(screen.getByText(/the same 6 requests: the answers match/)).toBeTruthy();
   expect(screen.getByText(/No new errors and no slower routes/)).toBeTruthy();

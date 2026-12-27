@@ -61,6 +61,7 @@ impl Ddl<'_, '_> {
                 id,
                 valid: false,
                 not_ready: true,
+                dead: false,
                 primary: false,
                 parent: 0,
                 clustered: false,
@@ -195,7 +196,7 @@ impl Ddl<'_, '_> {
         wait(self, LockMode::AccessExclusive)?;
         for &(old, _) in &pairs {
             if let Some(o) = self.cat.indexes.get(&old).map(|x| (**x).clone()) {
-                self.cat.put_index(Index { not_ready: true, ..o });
+                self.cat.put_index(Index { not_ready: true, dead: true, ..o });
             }
         }
         self.next_phase(&relock)?;

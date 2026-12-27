@@ -189,6 +189,52 @@ async fn policy_documents_and_status() {
     assert_eq!(t.client.get_bucket_policy_status().bucket("pol").send().await.unwrap().policy_status().unwrap().is_public(), Some(true));
 }
 
+/// A policy that asks what roll can't answer isn't saved, and says which condition it is. One that's
+/// already stored goes on as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_roll_cant_decide_isnt_saved() {
+    let t = start().await;
+    bucket(&t, "asks").await;
+    let doc = |principal: serde_json::Value, resource: &str, condition: serde_json::Value| json!({"Version": "2012-10-17", "Statement": [{"Effect": "Deny", "Principal": principal, "Action": "s3:GetObject", "Resource": format!("arn:aws:s3:::asks/{resource}"), "Condition": condition}]}).to_string();
+    let save = |doc: String| t.client.put_bucket_policy().bucket("asks").policy(doc).send();
+    let service = json!({"Service": "logging.s3.amazonaws.com"});
+    let last = doc(json!("*"), "*", json!({"NumericGreaterThan": {"s3:signatureAge": 600000}}));
+    for ok in [
+        doc(json!("*"), "${aws:username}/*", json!({"StringEquals": {"aws:SourceVpce": "vpce-1", "login.example.com:aud": "app"}, "Null": {"s3:x-amz-acl": "true"}})),
+        doc(service, "*", json!({"StringEquals": {"aws:SomethingNew": "x"}})),
+        last.clone(),
+    ] {
+        save(ok).await.unwrap();
+    }
+    for (bad, says) in [
+        (doc(json!("*"), "*", json!({"NumericLessThan": {"s3:TlsVersion": "1.2"}})), "s3:TlsVersion"),
+        (doc(json!("*"), "*", json!({"StringEquals": {"s3:authTyp": "POST"}})), "s3:authTyp"),
+        (doc(json!("*"), "${aws:RequestedRegion}/*", json!({"Null": {"s3:prefix": "true"}})), "aws:RequestedRegion"),
+        (doc(json!("*"), "*", json!({"StringEquals": {"s3:signatureversion": "SigV2"}})), "AWS or AWS4-HMAC-SHA256"),
+        (doc(json!("*"), "*", json!({"NumericGreaterThan": {"s3:signatureAge": "10 minutes"}})), "a number"),
+    ] {
+        let e = save(bad.clone()).await.unwrap_err();
+        let message = e.as_service_error().and_then(|e| e.meta().message()).unwrap_or_default().to_string();
+        assert!(message.contains(says), "{message}");
+        assert_eq!(err(e), (400, "MalformedPolicy".into()), "{says}");
+        let e = s3_server::app::put_bucket_policy(&t.store, "asks", Some(&bad)).await.unwrap_err();
+        assert!(matches!(&e, s3_server::app::PolicyError::Invalid(m) if m.contains(says)), "{e:?}");
+        let now = t.client.get_bucket_policy().bucket("asks").send().await.unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(now.policy().unwrap()).unwrap(), serde_json::from_str::<serde_json::Value>(&last).unwrap(), "nothing is saved");
+    }
+    // Stored before roll checked this: its other statements still count, and it can have a branch.
+    put(&t, "asks", "closed", b"x").await;
+    let mut old: serde_json::Value = serde_json::from_str(&doc(json!("*"), "*", json!({"NumericLessThan": {"s3:TlsVersion": "1.2"}}))).unwrap();
+    old["Statement"].as_array_mut().unwrap().push(json!({"Effect": "Deny", "Principal": "*", "Action": "s3:GetObject", "Resource": "arn:aws:s3:::asks/closed"}));
+    let old = old.to_string();
+    let principals = s3_server::bucket_policy_principals(&t.store, &old).unwrap();
+    t.store.set_bucket_policy("asks", Some((&old, &principals))).await.unwrap();
+    branch(&t, "asks", "asks-branch").await;
+    for b in ["asks", "asks-branch"] {
+        assert_eq!(err(t.client.get_object().bucket(b).key("closed").send().await.unwrap_err()).1, "AccessDenied", "{b}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn policies_are_enforced() {
     let t = start().await;
@@ -756,6 +802,15 @@ async fn access_logs_are_delivered() {
     let listed = t.client.list_objects_v2().bucket("logs").prefix("p/").send().await.unwrap();
     let key = listed.contents()[0].key().unwrap();
     assert!(key.starts_with(&format!("p/{}/us-east-1/src/", t.store.account_id())), "{key}");
+    // Not to the next bucket of its name, until logging is set anew.
+    t.store.delete_bucket("logs", true).await.unwrap();
+    bucket(&t, "logs").await;
+    t.client.head_object().bucket("src").key("a.txt").send().await.unwrap();
+    assert_eq!(server.flush_access_logs().await, 0);
+    t.client.put_bucket_logging().bucket("src").bucket_logging_status(BucketLoggingStatus::builder().build()).send().await.unwrap();
+    t.client.put_bucket_logging().bucket("src").bucket_logging_status(enabled("again/", false)).send().await.unwrap();
+    t.client.head_object().bucket("src").key("a.txt").send().await.unwrap();
+    assert_eq!(server.flush_access_logs().await, 1);
     // Logging off.
     t.client.put_bucket_logging().bucket("src").bucket_logging_status(BucketLoggingStatus::builder().build()).send().await.unwrap();
     assert!(t.client.get_bucket_logging().bucket("src").send().await.unwrap().logging_enabled().is_none());

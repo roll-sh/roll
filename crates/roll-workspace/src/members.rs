@@ -109,6 +109,11 @@ pub const HOME_KINDS: [Kind; 7] = [Kind::Postgres, Kind::Redis, Kind::Stream, Ki
 /// account, or it's disabled.
 pub trait People: Send + Sync {
     fn person(&self, user: &str) -> Option<Person>;
+    /// `user`'s address, also while their account is disabled: it may be enabled again. An error
+    /// when it can't be looked up now. Default: as [`People::person`] has it.
+    fn address(&self, user: &str) -> std::result::Result<Option<String>, String> {
+        Ok(self.person(user).and_then(|p| p.email))
+    }
     /// The person whose handle is `handle` (`usr_…`), for an org invite by handle. Default: none.
     fn user_by_handle(&self, handle: &str) -> Option<String> {
         let _ = handle;
@@ -187,6 +192,8 @@ pub struct Actor {
     /// A person's token acts within their session too.
     pub session: Option<Rules>,
     pub ip: Option<String>,
+    /// What the request may not take out of the projects a guardrail names.
+    pub fixed: roll_auth::Fixed,
 }
 
 impl Actor {
@@ -280,6 +287,16 @@ pub struct Invite {
     pub project_name: String,
 }
 
+/// An invite as the person it's for reads it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct MyInvite {
+    #[serde(flatten)]
+    pub invite: Invite,
+    /// The handle of who sent it. `null`: nobody's token, one that has ended, or somebody who can't sign in any more. Always there:
+    /// the page offers Accept by the invite's id only where it is.
+    pub inviter: Option<String>,
+}
+
 /// One change to who is in a project, as roll's audit log records it.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct MemberEvent {
@@ -293,7 +310,9 @@ pub struct MemberEvent {
     /// event after its write. An org's (docs/orgs.md) are `org.create`, `org.update`, `org.rename`,
     /// `org.delete`, `org.invite`, `org.invite_revoke`, `org.accept`, `org.decline`, `org.role`,
     /// `org.visibility`, `org.remove`, `org.leave`, and `org.lost` (as `group.lost`: the org and its projects, for a
-    /// person removed, gone or demoted), with the org's id as `project`; and `project.transfer`.
+    /// person removed, gone or demoted, or a project that left the org) and `org.project_left`
+    /// (the project and the namespace it went to), with the org's id as `project`; and
+    /// `project.transfer`.
     pub action: String,
     pub project: String,
     pub actor: String,
@@ -369,6 +388,19 @@ pub(crate) fn record(c: &Conn<'_>, now: i64, action: &str, project: &str, actor:
     Ok(())
 }
 
+/// Whether `user` left `place` (a project or an org), or was taken out of it, after `since`: an
+/// invite from before that brings nobody back. Out of a group is not out of the place: an invite
+/// made to them beside the group stands. (`done` is there for the index, `member_events_due`.)
+pub(crate) fn out_since(c: &Conn<'_>, place: &str, user: &str, since: i64) -> Result<bool> {
+    let times: i64 = c.query_row(
+        "SELECT COUNT(*) FROM member_events WHERE done IN (0, 1) AND at > ? AND project_id = ? AND subject = ? \
+         AND action IN ('member.leave', 'member.remove', 'org.leave', 'org.remove') AND detail NOT LIKE '%\"group\":%'",
+        params![since, place, user],
+        |r| r.get(0),
+    )?;
+    Ok(times > 0)
+}
+
 /// A membership row: `(user, role, environments, added_by, added_at)`.
 type Row = (String, Role, Option<Vec<String>>, String, i64);
 
@@ -426,8 +458,8 @@ impl Workspace {
             }
             let session = roles::session_scope(&self.memberships_of(user).ok()?);
             Some(match grant {
-                Some(g) => Actor { id: by.into(), user: Some(user.into()), grant: Some(g), session: Some(session), ip: None },
-                None => Actor { id: by.into(), user: Some(user.into()), grant: Some(session), session: None, ip: None },
+                Some(g) => Actor { id: by.into(), user: Some(user.into()), grant: Some(g), session: Some(session), ..Default::default() },
+                None => Actor { id: by.into(), user: Some(user.into()), grant: Some(session), ..Default::default() },
             })
         };
         if by == "operator" {
@@ -464,6 +496,12 @@ impl Workspace {
     /// before a write: an account is another database's.
     pub(crate) fn handle(&self, user: &str) -> String {
         self.person(user).map_or_else(|| user.to_string(), |p| p.handle)
+    }
+
+    /// The address invites to `user` name, looked up before a write, as [`Workspace::handle`].
+    pub(crate) fn address(&self, user: &str) -> Result<Option<String>> {
+        let address = self.people.get().map_or(Ok(None), |p| p.address(user)).map_err(Error::Internal)?;
+        Ok(address.map(|a| a.to_ascii_lowercase()))
     }
 
     /// The owners of `project` who can sign in now.
@@ -616,11 +654,12 @@ impl Workspace {
     }
 
     /// Take `user` out of `project` (the actor must be able to give their role), or, when `user`
-    /// is the actor, leave it.
+    /// is the actor, leave it. Their open invites to it end too, whatever role they give.
     pub fn remove_member(&self, actor: &Actor, project: &str, user: &str) -> Result<()> {
         let leaving = actor.user.as_deref() == Some(user);
         let signing = self.signing_owners(project)?;
         let handle = self.handle(user);
+        let address = self.address(user)?;
         let now = self.db.now_ms()?;
         self.db.write(|c| {
             owner_of(c, actor.scope(), project)?;
@@ -645,6 +684,15 @@ impl Workspace {
             record(c, now, action, project, actor, Some(user), json!({ "role": role, "environments": envs }))?;
             let data = json!({ "user": user, "handle": handle, "role": role, "environments": envs, "reason": if leaving { "left" } else { "removed" } });
             events::emit(c, project, now, Event::MemberRemoved, user, &actor.id, data)?;
+            if let Some(address) = &address {
+                let open: Vec<(String, String, Option<String>)> =
+                    c.query("SELECT id, role, environments FROM project_invites WHERE project_id = ? AND email = ? AND state = 'pending' AND expires_at > ?", params![project, address, now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                for (id, role, envs) in open {
+                    c.execute("UPDATE project_invites SET state = 'revoked' WHERE id = ?", [id.as_str()])?;
+                    record(c, now, "member.invite_revoke", project, actor, Some(user), json!({ "invite": id, "why": "its person's membership ended" }))?;
+                    revoked(c, now, project, &id, &role, envs_of(envs), "revoked", &actor.id)?;
+                }
+            }
             Ok(())
         })?;
         self.run_events();
@@ -741,23 +789,41 @@ impl Workspace {
     }
 
     /// The pending invites for `user`'s address.
-    pub fn my_invites(&self, user: &str) -> Result<Vec<Invite>> {
+    pub fn my_invites(&self, user: &str) -> Result<Vec<MyInvite>> {
         let Some(email) = self.person(user).and_then(|p| p.email) else { return Ok(vec![]) };
         let now = self.db.now_ms()?;
-        self.db.read(|c| invite_rows(c, "i.email = ? AND i.state = 'pending' AND i.expires_at > ?", params![email.to_ascii_lowercase(), now]))
+        let invites = self.db.read(|c| {
+            let mut open = vec![];
+            for i in invite_rows(c, "i.email = ? AND i.state = 'pending' AND i.expires_at > ?", params![email.to_ascii_lowercase(), now])? {
+                if !out_since(c, &i.project, user, i.created_at)? {
+                    open.push(i);
+                }
+            }
+            Ok::<_, Error>(open)
+        })?;
+        Ok(invites.into_iter().map(|invite| MyInvite { inviter: self.sender(&invite.created_by), invite }).collect())
     }
 
-    /// Accept the invite `token` names, as `user`: only when it's for their address.
-    pub fn accept(&self, user: &str, token: &str, ip: Option<String>) -> Result<Member> {
-        let project = self.answer(user, token, ip, true)?;
+    /// The handle of the person behind `by` (as an invite keeps who made it), a token's person too.
+    fn sender(&self, by: &str) -> Option<String> {
+        let user = match by.strip_prefix("token:") {
+            Some(id) => self.grants.get()?.grant(id)?.user?.to_string(),
+            None => by.to_string(),
+        };
+        self.person(&user).map(|p| p.handle)
+    }
+
+    /// Accept the invite `key` names (its id or its token), as `user`: only when it's for their address.
+    pub fn accept(&self, user: &str, key: &str, ip: Option<String>) -> Result<Member> {
+        let project = self.answer(user, key, ip, true)?;
         self.members(Scope::All, &project, false)?.into_iter().find(|m| m.user == user).ok_or_else(|| not_found(&project))
     }
 
-    pub fn decline(&self, user: &str, token: &str, ip: Option<String>) -> Result<()> {
-        self.answer(user, token, ip, false).map(|_| ())
+    pub fn decline(&self, user: &str, key: &str, ip: Option<String>) -> Result<()> {
+        self.answer(user, key, ip, false).map(|_| ())
     }
 
-    fn answer(&self, user: &str, token: &str, ip: Option<String>, accept: bool) -> Result<String> {
+    fn answer(&self, user: &str, key: &str, ip: Option<String>, accept: bool) -> Result<String> {
         // The same answer for every way it can fail: an invite can't be used to learn who has an
         // account, or which addresses were invited.
         let gone = || Error::NotFound("this invite was used, revoked or has expired, or it's for another address".into());
@@ -765,47 +831,36 @@ impl Workspace {
         let handle = person.as_ref().map_or_else(|| user.to_string(), |p| p.handle.clone());
         let email = person.and_then(|p| p.email).ok_or_else(gone)?.to_ascii_lowercase();
         let now = self.db.now_ms()?;
+        // Whose it is comes first: an id is no secret, so nothing more is said about somebody else's.
+        let Some(found) = self.db.read(|c| pending(c, key))? else { return Err(gone()) };
+        if found.email != email || found.expires_at <= now {
+            return Err(gone());
+        }
         // Accepting gives the role the invite names: only while whoever invited may still give it
         // (removed, demoted, disabled, an admin no longer one, a token revoked: none of it stands).
-        let pending: Option<(String, String, Option<String>, String)> = self.db.read(|c| {
-            c.query_row("SELECT id, role, environments, created_by FROM project_invites WHERE token_hash = ? AND state = 'pending'", [hash_token(token)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()
-        })?;
-        let checked = match &pending {
-            Some((id, role, envs, by)) if accept => {
-                let project: String = self.db.read(|c| c.query_row("SELECT project_id FROM project_invites WHERE id = ?", [id.as_str()], |r| r.get(0)))?;
-                let inviter = self.inviter(by);
-                if inviter.as_ref().and_then(|a| a.user.as_deref()) == Some(user) {
-                    return Err(Error::Forbidden("an invite you made yourself can't be accepted: a project admin who isn't you invites you".into()));
-                }
-                let still = Role::parse(role).is_some_and(|r| inviter.is_some_and(|a| a.may_grant(&project, r, envs_of(envs.clone()).as_deref())));
-                if !still {
-                    return Err(Error::Forbidden("whoever invited you can no longer give this role: ask a project admin for a new invite".into()));
-                }
-                Some(id.clone())
+        if accept {
+            let inviter = self.inviter(&found.invited_by);
+            if inviter.as_ref().and_then(|a| a.user.as_deref()) == Some(user) {
+                return Err(Error::Forbidden("an invite you made yourself can't be accepted: a project admin who isn't you invites you".into()));
             }
-            _ => None,
-        };
+            let still = Role::parse(&found.role).is_some_and(|r| inviter.is_some_and(|a| a.may_grant(&found.project, r, envs_of(found.envs.clone()).as_deref())));
+            if !still {
+                return Err(Error::Forbidden("whoever invited you can no longer give this role: ask a project admin for a new invite".into()));
+            }
+        }
         let actor = Actor { id: user.into(), user: Some(user.into()), ip, ..Default::default() };
         let project = self.db.write(|c| {
-            let found = c
-                .query_row("SELECT id, project_id, role, environments, email, expires_at, created_by FROM project_invites WHERE token_hash = ? AND state = 'pending'", [hash_token(token)], |r| {
-                    Ok(Pending { id: r.get(0)?, project: r.get(1)?, role: r.get(2)?, envs: r.get(3)?, email: r.get(4)?, expires_at: r.get(5)?, invited_by: r.get(6)? })
-                })
-                .optional()?;
-            let Some(Pending { id, project, role, envs, email: invited, expires_at, invited_by }) = found else { return Err(gone()) };
-            if invited != email || expires_at <= now {
-                return Err(gone());
-            }
-            // The invite checked above, still the same one.
-            if accept && checked.as_deref() != Some(id.as_str()) {
-                return Err(gone());
-            }
+            // The invite checked above, still pending. Only its state ever changes.
+            let Some(Pending { id, project, role, envs, invited_by, created_at, .. }) = pending(c, &found.id)? else { return Err(gone()) };
             if !accept {
                 c.execute("UPDATE project_invites SET state = 'revoked', used_by = ?, used_at = ? WHERE id = ?", params![user, now, id])?;
                 record(c, now, "member.decline", &project, &actor, Some(user), json!({ "invite": id }))?;
                 let data = json!({ "invite": id, "role": role, "environments": envs_of(envs), "reason": "declined", "user": user, "handle": handle });
                 events::emit(c, &project, now, Event::InviteRevoked, &id, user, data)?;
                 return Ok(project);
+            }
+            if out_since(c, &project, user, created_at)? {
+                return Err(gone());
             }
             if role_of(c, &project, user)?.is_some() {
                 return Err(Error::Conflict("you're a member of this project already: an admin changes your role".into()));
@@ -860,6 +915,7 @@ impl Workspace {
         let now = self.db.now_ms()?;
         let changed = self.db.write(|c| {
             owner_of(c, actor.scope(), project)?;
+            crate::leaving::held(c, &actor.fixed, crate::Way::Home { project, kind, r#ref })?;
             let current: Option<String> = c.query_row("SELECT project_id FROM homes WHERE kind = ? AND ref = ?", [kind.as_str(), r#ref], |r| r.get(0)).optional()?;
             match current {
                 // Said again by the operator or its owner: a product acts on it again (a hand-over
@@ -1087,27 +1143,47 @@ impl Workspace {
         self.trusted_with(project, namespace, &self.owners_of(project).unwrap_or_default(), kind, r#ref)
     }
 
-    /// [`Workspace::trusted_by_members`] with the project's owners read already.
+    /// [`Workspace::trusted_by_members`] with the project's owners read already. A failed lookup is
+    /// a no.
     fn trusted_with(&self, project: &str, namespace: &str, project_owners: &[String], kind: Kind, r#ref: &str) -> bool {
+        self.trusted_read(project, namespace, project_owners, kind, r#ref).unwrap_or(false)
+    }
+
+    /// Its answer, or an error: a lookup failed and nothing else said yes.
+    fn trusted_read(&self, project: &str, namespace: &str, project_owners: &[String], kind: Kind, r#ref: &str) -> Result<bool> {
         let owners = self.owners.get();
+        let mut unread = None;
         // Its home, unless what's there is still a person's own (a home from before members, or
         // a hand-over not done yet): that grants nothing until it's settled. One owner lookup,
         // only for a resource at home in the project.
-        if roles::decisions::HOMES
-            && HOME_KINDS.contains(&kind)
-            && self.home_of(kind, r#ref).ok().flatten().as_deref() == Some(project)
-            && !owners.is_some_and(|o| o.has_person_owner(kind, r#ref))
-        {
-            return true;
+        if roles::decisions::HOMES && HOME_KINDS.contains(&kind) {
+            let homed = match self.home_of(kind, r#ref) {
+                Ok(home) if home.as_deref() == Some(project) => owners.map_or(Ok(true), |o| o.has_person_owner_read(kind, r#ref).map(|p| !p)),
+                Ok(_) => Ok(false),
+                Err(e) => Err(e),
+            };
+            match homed {
+                Ok(true) => return Ok(true),
+                Ok(false) => {}
+                Err(e) => unread = Some(e),
+            }
         }
-        let Some(owners) = owners else { return false };
-        // An org's project stands for the org's own resources (its repos, docs/orgs.md).
-        if namespace.starts_with(roles::ORG_PREFIX) && owners.trusts(namespace, kind, r#ref) {
-            return true;
+        if let Some(owners) = owners {
+            // An org's project stands for the org's own resources (its repos, docs/orgs.md).
+            let org = namespace.starts_with(roles::ORG_PREFIX).then(|| owners.trusts_read(namespace, kind, r#ref));
+            // The person who made the project as before members (an admin's project is the
+            // operator's, D9); another owner adds only what's their own, never all of an admin
+            // account's reach.
+            let people = project_owners.iter().map(|o| if o == namespace { owners.trusts_read(o, kind, r#ref) } else { owners.owns_read(o, kind, r#ref) });
+            for says in org.into_iter().chain(people) {
+                match says {
+                    Ok(true) => return Ok(true),
+                    Ok(false) => {}
+                    Err(e) => unread = Some(e),
+                }
+            }
         }
-        // The person who made the project as before members (an admin's project is the operator's,
-        // D9); another owner adds only what's their own, never all of an admin account's reach.
-        project_owners.iter().any(|o| if o == namespace { owners.trusts(o, kind, r#ref) } else { owners.owns(o, kind, r#ref) })
+        unread.map_or(Ok(false), Err)
     }
 
     /// What [`Workspace::trusts`] reads of `project` itself (its namespace and owners), read once
@@ -1122,6 +1198,11 @@ impl Workspace {
     /// [`Workspace::trusts`] on a project's [`TrustBasis`].
     pub fn trusts_on(&self, project: &str, basis: &TrustBasis, kind: Kind, r#ref: &str) -> bool {
         basis.namespace.is_empty() || self.trusted_with(project, &basis.namespace, &basis.owners, kind, r#ref)
+    }
+
+    /// [`Workspace::trusts_on`] for [`Workspace::trusts_read`]: a failed lookup is an error.
+    pub fn trusts_on_read(&self, project: &str, basis: &TrustBasis, kind: Kind, r#ref: &str) -> Result<bool> {
+        if basis.namespace.is_empty() { Ok(true) } else { self.trusted_read(project, &basis.namespace, &basis.owners, kind, r#ref) }
     }
 
     /// A product deleted `kind ref`: its home and its places on every canvas go, so nothing made
@@ -1249,6 +1330,16 @@ struct Pending {
     email: String,
     expires_at: i64,
     invited_by: String,
+    created_at: i64,
+}
+
+/// The pending invite `key` names: its id (`pin_…`) or its link's token (`rlv_…`).
+fn pending(c: &Conn<'_>, key: &str) -> Result<Option<Pending>> {
+    let (filter, value) = if key.starts_with("pin_") { ("id", key.to_string()) } else { ("token_hash", hash_token(key)) };
+    Ok(c.query_row(&format!("SELECT id, project_id, role, environments, email, expires_at, created_by, created_at FROM project_invites WHERE {filter} = ? AND state = 'pending'"), [value.as_str()], |r| {
+        Ok(Pending { id: r.get(0)?, project: r.get(1)?, role: r.get(2)?, envs: r.get(3)?, email: r.get(4)?, expires_at: r.get(5)?, invited_by: r.get(6)?, created_at: r.get(7)? })
+    })
+    .optional()?)
 }
 
 fn invite_rows(c: &Conn<'_>, filter: &str, p: impl code_sql::Params) -> Result<Vec<Invite>> {

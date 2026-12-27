@@ -217,6 +217,15 @@ impl Store {
         Ok(())
     }
 
+    /// The ids of what agents' commands (`agent:<name>`) made, as far back as receipts are kept.
+    pub fn made_by_agents(&self) -> anyhow::Result<std::collections::HashSet<String>> {
+        let db = self.db();
+        // Senders from `agent:` up to, not including, `agent;` (the next character).
+        let mut stmt = db.prepare("SELECT reply FROM receipts WHERE sender >= 'agent:' AND sender < 'agent;' AND reply IS NOT NULL")?;
+        let replies = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+        Ok(replies.iter().filter_map(|r| if let Ok(Reply::Created { id }) = serde_json::from_str(r) { Some(id) } else { None }).collect())
+    }
+
     /// Forgets receipts older than `before`; returns how many.
     pub fn prune_receipts(&self, before: u64) -> anyhow::Result<usize> {
         Ok(self.db().execute("DELETE FROM receipts WHERE at < ?1", [before as i64])?)

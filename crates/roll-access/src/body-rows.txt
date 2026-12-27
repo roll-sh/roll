@@ -1,0 +1,106 @@
+# Bodies as each product documents them (its http-api.md), and what the gate decides from each.
+# Every row of the catalogue its body decides has one here that decides it otherwise than an empty
+# body does (`every_row_a_body_decides_reads_its_products_body`).
+#
+# METHOD path | JSON body | the action, `with` what the request is besides, `and` what it needs too, what it lends or copies from,
+#   `in` the environment or project and the `folder` it names (`/` left out), `public` (it makes something public), `out` (it sends data out)
+POST /v1/endpoints/ep_1/query | {"sql": "select 1", "read_only": true} | read
+POST /v1/endpoints/ep_1/query | {"sql": "grant select on orders to app"} | admin, with write
+POST /v1/projects/prj_db/branches/main/app-role | {"rotate": true} | admin
+PATCH /v1/redis/databases/rds_1 | {"protected": true} | admin, with write
+PATCH /v1/redis/databases/rds_1 | {"name": "cache"} | write
+POST /v1/queues/vhosts/shop/credentials | {"user": "worker"} | admin
+POST /v1/redis/databases | {"name": "cache", "protected": true} | admin, with write
+POST /v1/redis/databases/rds_1/command | {"command": ["GET", "cart"]} | read
+POST /v1/redis/databases/rds_1/command | {"command": ["FLUSHALL"]} | delete
+POST /v1/redis/databases/rds_1/command | {"command": ["EVAL", "return 1", "0"]} | delete, with write
+POST /v1/redis/databases/rds_1/command | {"command": ["RESTORE", "cart", "0", "x"]} | admin, with write
+PATCH /v1/streams/st_1 | {"settings": {"retention_ms": 3600000}} | delete, with write
+PATCH /v1/streams/st_1/topics/orders | {"configs": {"retention.ms": "3600000"}} | delete, with write
+PATCH /v1/streams/st_1/topics/orders | {"partitions": 6} | write
+POST /v1/storage/buckets | {"name": "site", "public": true} | write, public
+POST /v1/storage/buckets | {"name": "logs"} | write
+PATCH /v1/storage/buckets/site | {"website": {"index_document": "index.html"}} | admin, public
+PATCH /v1/storage/buckets/site | {"public_access_block": {"block_public_policy": false}} | admin, public
+PATCH /v1/storage/buckets/site | {"public_access_block": null} | admin, public
+PATCH /v1/storage/buckets/site | {"replication": {"rules": [{"destination": "copy"}]}} | admin, out
+PATCH /v1/storage/buckets/site | {"notifications": {"configurations": [{"destination": "arn:aws:sqs:eu-west-1:1:q"}]}} | admin, out
+PATCH /v1/storage/buckets/site | {"notifications": {"configurations": [{"destination": "arn:roll:queues:shop:uploads"}]}} | admin
+PATCH /v1/storage/buckets/site | {"file_size_limit": "20MB"} | admin
+POST /v1/storage/buckets/site/presign | {"key": "a.txt", "method": "GET"} | reveal, and read, out
+POST /v1/storage/buckets/site/presign | {"key": "a.txt", "method": "PUT"} | reveal, and write
+POST /v1/storage/buckets/site/rules | {"preset": "public-read"} | admin, public
+POST /v1/storage/keys | {"name": "reader", "permission": "read"} | reveal
+POST /v1/storage/keys | {"name": "uploads", "permission": "write"} | admin, and write, and delete, and reveal
+POST /v1/storage/roles/uploader/sessions | {"permission": "read", "duration_s": 3600} | reveal
+POST /v1/storage/roles/uploader/sessions | {"duration_s": 3600} | admin, and write, and delete, and reveal
+POST /v1/storage/iam | {"Action": "ListUsers"} | read
+POST /v1/storage/iam | {"Action": "CreateUser", "UserName": "ana"} | admin
+POST /v1/storage/iam | {"Action": "CreateAccessKey", "UserName": "ana"} | admin, and reveal
+PATCH /v1/nosql/databases/ndb_1 | {"read_only": false} | admin, with write
+PATCH /v1/nosql/databases/ndb_1 | {"name": "events"} | write
+POST /v1/nosql/databases/ndb_1/cql | {"query": "SELECT * FROM app.users"} | read
+POST /v1/nosql/databases/ndb_1/cql | {"query": "DROP TABLE app.users"} | delete
+POST /v1/nosql/databases/ndb_1/cql | {"query": "INSERT INTO app.users (id) VALUES (1); TRUNCATE app.users"} | delete, with write
+POST /v1/search/clusters | {"name": "logs", "parent": "cl_1"} | write, write search cl_1
+POST /v1/search/clusters/cl_1/password | {"secret": {"environment": "staging", "key": "SEARCH_PASSWORD"}} | admin, write secret
+POST /v1/search/clusters/cl_1/keys | {"name": "reader", "access": "read"} | reveal
+POST /v1/search/clusters/cl_1/keys | {"name": "jobs", "access": "data"} | delete
+PUT /v1/search/clusters/cl_1/remotes/eu | {"cluster": "cl_2"} | admin, admin search cl_2
+POST /v1/search/clusters/cl_1/connectors/roll-postgres | {"project": "prj_db", "table": "orders", "index": "orders"} | write, reveal postgres prj_db
+PUT /v1/secrets/projects/prj_1/environments/staging/imports | [{"environment": "base", "path": "/"}] | write, from base
+PUT /v1/secrets/projects/prj_1/environments/staging/imports | [{"project": "prj_2", "environment": "base", "path": "/"}] | admin, with write
+POST /v1/secrets/projects/prj_1/environments/staging/import | {"dotenv": "A=1", "path": "/db", "replace": true} | delete, and write, folder /db
+POST /v1/secrets/projects/prj_1/environments/staging/diff | {"dotenv": "A=1", "path": "/db"} | reveal, folder /db
+POST /v1/secrets/projects/prj_1/environments/staging/resolve | {"path": "/db", "consumer": "web"} | reveal, folder /db
+POST /v1/secrets/projects/prj_1/shares | {"ciphertext": "b64", "from": {"environment": "staging", "path": "/db", "key": "PASSWORD"}} | reveal, in staging, folder /db
+POST /v1/secrets/projects/prj_1/cas/ca_1/sign | {"csr": "pem", "environment": "staging"} | write, in staging
+POST /v1/mcp/upstreams | {"name": "docs", "url": "https://mcp.example.com", "project": "prj_1"} | admin, in prj_1
+POST /v1/tasks/publish | {"topic": "orders", "body": "{}"} | write, write tasks-topic orders
+POST /v1/tasks/publish | {"url": "https://example.com/hook", "queue": "mail"} | write, write tasks-queue mail
+POST /v1/tasks/batch | [{"topic": "orders"}, {"topic": "orders"}, {"queue": "mail", "url": "https://example.com"}] | write, write tasks-topic orders, write tasks-queue mail
+POST /v1/tasks/schedules | {"id": "daily", "cron": "0 9 * * *", "publish": {"topic": "orders"}} | write, write tasks-topic orders, write tasks-schedule daily
+PATCH /v1/tasks/schedules/daily | {"publish": {"queue": "mail", "url": "https://example.com"}} | write, write tasks-queue mail
+POST /v1/apps/services | {"name": "web", "source": {"kind": "repo", "repo": "acme/web"}, "links": [{"kind": "redis", "ref": "rds_1"}], "run": {"push": [{"stream": "st_1", "topic": "orders"}]}} | deploy, reveal redis rds_1, read stream st_1, read repo acme/web
+POST /v1/apps/services | {"name": "web", "source": {"kind": "upload"}} | write
+POST /v1/apps/projects/prj_1/services | {"name": "worker", "source": {"kind": "repo", "repo": "acme/web"}, "build": {"submodule_repos": ["acme/lib"]}, "run": {"kind": "worker", "scale": {"stream": "st_1", "topic": "orders", "group": "worker"}}} | deploy, read stream st_1, read repo acme/web, read repo acme/lib
+PATCH /v1/apps/services/svc_1 | {"run": {"start": "node server.js"}} | deploy
+PATCH /v1/apps/services/svc_1 | {"run": {"min_instances": 2}} | write
+PATCH /v1/apps/services/svc_1 | {"source": {"kind": "repo", "repo": "acme/api"}} | deploy, read repo acme/api
+PATCH /v1/apps/services/svc_1 | {"run": {"push": [{"stream": "st_1", "topic": "orders", "dead_letter": "failed"}]}} | deploy, write stream st_1
+POST /v1/apps/projects/prj_1/notifications | {"kind": "slack", "url": "https://hooks.example.com/a"} | write
+POST /v1/apps/projects/prj_1/notifications | {"kind": "email", "to": "admins"} | admin, with write
+PATCH /v1/apps/projects/prj_1/notifications/ntf_1 | {"to": "members"} | admin
+POST /v1/apps/projects/prj_1/drains | {"bucket": "logs"} | reveal, write bucket logs
+PUT /v1/apps/services/svc_1/git-login | {"username": "deploy", "secret": "GIT_TOKEN"} | deploy
+PUT /v1/apps/services/svc_1/git-login | {"username": "deploy", "password": "p"} | write
+POST /v1/apps/services/svc_1/links/redis/rds_1/rotate | {"environment": "staging"} | admin
+POST /v1/apps/services/svc_1/links/redis/rds_1/rotate | {} | admin, and deploy
+PATCH /v1/apps/services/svc_1/environments/staging/template/queries/q_1 | {"query": "select 1"} | reveal, and admin
+PATCH /v1/apps/services/svc_1/environments/staging/template/queries/q_1 | {"name": "Orders"} | reveal
+PUT /v1/apps/services/svc_1/environments/staging | {"data": "none"} | admin, with write
+PUT /v1/apps/services/svc_1/environments/staging | {"variables_from": "base"} | write, from base
+PATCH /v1/apps/services/svc_1/environments/staging/variables | {"copy_from": "base", "copy": ["API_URL"]} | write, from base
+POST /v1/apps/services/svc_1/environments/staging/volume/backups/latest/restore | {"from": "base"} | delete, from base
+PUT /v1/apps/services/svc_1/environments/staging | {"snippets": [{"at": "head", "html": "<meta name=a>"}]} | write, out
+POST /v1/apps/services/svc_1/environments/staging/domains/shop.example/configure | {"cloudflare_token": "roll://staging/CLOUDFLARE_TOKEN"} | write, reveal secret
+POST /v1/apps/plan | {"repo": "acme/web"} | read, read repo acme/web
+POST /v1/apps/import | {"repo": "acme/web"} | read, read repo acme/web
+POST /v1/previews | {"project": "prj_1", "repo": "acme/web", "branch": "fix"} | write, in prj_1
+PUT /v1/previews/projects/prj_1/settings | {"access": "public"} | admin, public
+PUT /v1/previews/projects/prj_1/settings | {"masking": {"postgres:prj_db": {"public.users.email": "keep"}}} | admin, public
+POST /v1/code/repos | {"owner": "acme", "name": "web"} | write, public
+POST /v1/code/repos | {"owner": "acme", "name": "web", "visibility": "private"} | write
+POST /v1/code/repos | {"owner": "acme", "name": "web", "source": {"github": {"installation_id": 1, "owner": "acme", "repo": "web"}}, "visibility": "private"} | admin, with write
+PATCH /v1/code/repos/acme/web | {"visibility": "public"} | admin, public
+POST /v1/code/repos/acme/web/land | {"message": "Fix", "files": {}, "bypass": true} | admin, with deploy
+POST /v1/code/changes/ch_1/land | {"bypass": true} | admin, with deploy
+POST /v1/code/agents/acme/machines/mch_1/projects | {"id": "cmd_1", "repo": {"name": "web"}} | write, public
+POST /v1/code/agents/acme/machines/mch_1/projects | {"id": "cmd_1", "repo": {"name": "web", "visibility": "private"}} | write
+POST /v1/code/agents/acme/bots | {"handle": "rev", "visibility": "members"} | admin
+PATCH /v1/code/agents/acme/bots/rev | {"visibility": "public"} | admin, public
+POST /v1/code/agents/acme/bots/rev/memory | {"text": "Tests run in CI", "repo": "acme/web"} | write
+POST /v1/code/agents/acme/bots/rev/memory | {"text": "Tests run in CI"} | admin, with write
+POST /v1/code/agents/acme/automations | {"name": "Tell us", "steps": [{"kind": "webhook"}]} | write, out
+POST /v1/code/agents/acme/automations | {"name": "Tidy", "steps": [{"kind": "agent.settle"}]} | write
+PUT /v1/code/agents/acme/automations/aut_1 | {"name": "Tell us", "steps": [{"kind": "webhook"}]} | write, out

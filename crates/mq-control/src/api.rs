@@ -224,6 +224,13 @@ fn queue_json(c: &QueuesControl, q: &QueueRef, dlqs: &HashSet<String>) -> Value 
         v["first_offset"] = s.first_offset.load(Ordering::Relaxed).into();
         v["next_offset"] = s.next_offset.load(Ordering::Relaxed).into();
     }
+    let leaving = s.leaving.load(Ordering::Relaxed);
+    if leaving > 0 {
+        v["messages_leaving"] = leaving.into();
+        if let Some(why) = mq_core::pace::reason(s) {
+            v["messages_leaving_wait"] = why.into();
+        }
+    }
     v
 }
 
@@ -237,7 +244,11 @@ fn binding_json(b: &mq_core::exchange::Binding) -> Value {
     })
 }
 
+/// Where the message has been dead-lettered here. Headers it was sent with are only headers.
 fn x_death(msg: &Message) -> Option<Value> {
+    if msg.sent_deaths {
+        return None;
+    }
     let deaths = msg.props.header("x-death")?.as_array()?;
     let out: Vec<Value> = deaths
         .iter()

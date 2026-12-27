@@ -1105,7 +1105,7 @@ pub(super) fn held<'a>(st: &'a State, ctx: &ExecCtx) -> Result<parking_lot::Mute
 /// (`storage::toast`: they are written once under keys of their own, so the logged row's
 /// pointers still name its values). None: one is gone already (the row is then read by
 /// every scan, as a row it can't place).
-fn spliced(db: &crate::txn::Database, key: &[u8], v: bytes::Bytes) -> Option<bytes::Bytes> {
+pub(super) fn spliced(db: &crate::txn::Database, key: &[u8], v: bytes::Bytes) -> Option<bytes::Bytes> {
     if !crate::storage::toast::has_external(&v) {
         return Some(v);
     }

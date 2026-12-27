@@ -136,6 +136,9 @@ export interface Invite {
   /** `waiting_admin` only: since when. */
   waiting_since?: number;
   created_by: string;
+  /** Only in the list of the person it's for: the handle of who sent it, null when there's no person to name. A server that says it, null
+   * too, takes the invite's id for an answer. An older one takes only its link. */
+  inviter?: string | null;
   created_at: number;
   expires_at: number;
   /** The repositories it opens (docs/members.md, "The code with an invite"); left out for none. */
@@ -423,12 +426,13 @@ export const workspaceApi = {
   groups: () => call<Group[]>("GET", "/v1/workspace/groups"),
   /** The signed-in person's own pending invites. */
   myInvites: () => call<Invite[]>("GET", "/v1/workspace/invites"),
-  accept: (token: string) => call<Member & { repos?: AcceptedRepo[] }>("POST", `/v1/workspace/invites/${encodeURIComponent(token)}/accept`),
+  /** `invite`: its link's token, or its id where the list says `inviter`. */
+  accept: (invite: string) => call<Member & { repos?: AcceptedRepo[] }>("POST", `/v1/workspace/invites/${encodeURIComponent(invite)}/accept`),
   /** The signed-in person's shortcuts to what's in their orgs, newest first. */
   shortcuts: () => call<Shortcut[]>("GET", "/v1/workspace/shortcuts"),
   pin: (kind: Shortcut["kind"], ref: string) => call<Shortcut>("PUT", `/v1/workspace/shortcuts/${kind}/${encodeURIComponent(ref)}`),
   unpin: (kind: Shortcut["kind"], ref: string) => call<null>("DELETE", `/v1/workspace/shortcuts/${kind}/${encodeURIComponent(ref)}`),
-  decline: (token: string) => call<null>("POST", `/v1/workspace/invites/${encodeURIComponent(token)}/decline`),
+  decline: (invite: string) => call<null>("POST", `/v1/workspace/invites/${encodeURIComponent(invite)}/decline`),
 };
 
 /** What somebody may do now, and what they can't but could ask for. */

@@ -35,7 +35,6 @@ use code_sql::{OptionalExtension, params};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
-use tower::ServiceExt;
 
 /// Protocol versions this server speaks, newest first.
 pub const PROTOCOL_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -230,6 +229,9 @@ async fn handle(State(m): State<Mcp>, ext: axum::http::Extensions, uri: axum::ht
     };
     // The deployment's MCP policy holds this server as it holds roll's own /v1/mcp
     // (crate::mcp_policy): every caller but the operator's token, re-read on every request.
+    if !crate::mcp_policy::policy(&m.code).known() {
+        return http_error(StatusCode::SERVICE_UNAVAILABLE, "roll couldn't check its policy for this just now; try again");
+    }
     let conn = match crate::mcp_policy::Conn::of(&m.code, m.code.caller_and_token_id(bearer(&headers).as_deref()), lockdown) {
         Ok(c) => c,
         Err(why) => return http_error(StatusCode::UNAUTHORIZED, why),
@@ -2029,10 +2031,7 @@ impl Call<'_> {
         if let Some(ext) = self.extensions {
             req.extensions_mut().extend(ext.clone());
         }
-        let resp = match self.api.clone().oneshot(req).await {
-            Ok(r) => r,
-            Err(e) => match e {},
-        };
+        let resp = roll_auth::mcp::through_api(self.api.clone(), req).await;
         let status = resp.status();
         let content_type = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
         let outside = resp.headers().contains_key(roll_auth::lockdown::OUTSIDE_HEADER);

@@ -123,6 +123,7 @@ impl SessionRow<'_> {
             user: Some(self.by.user.clone()),
             connection: None,
             rule: None,
+            outcome: None,
         }
     }
 }
@@ -153,7 +154,8 @@ pub(crate) async fn witness(access: Arc<Access>, req: Request, next: Next, refus
     let original = req.extensions().get::<OriginalUri>().map_or_else(|| req.uri().clone(), |o| o.0.clone());
     let (mut parts, body) = req.into_parts();
     // What the route is about, as the catalogue has it for tokens: its product, the action its
-    // method takes (one a body decides isn't read here: no body is), and the resource its path
+    // method takes (one a body decides isn't read here: no body is; what a body only names beside
+    // it, `names_own`, leaves the action as it is), and the resource its path
     // names, resolved as a token's would be so `?resource=` finds both.
     let mut about: (Option<&'static str>, Option<&'static str>, Option<String>) = (None, None, None);
     let mut logged_route = route.clone();
@@ -172,7 +174,7 @@ pub(crate) async fn witness(access: Arc<Access>, req: Request, next: Next, refus
                 }
             }
         };
-        let action = (!row.needs_body() && matches!(row.act, catalog::Act::Is(_) | catalog::Act::ByMethod | catalog::Act::ProductionIf(_))).then(|| row.action_with(&method, &params, None, &parts.headers).as_str());
+        let action = ((!row.needs_body() || row.names_own()) && matches!(row.act, catalog::Act::Is(_) | catalog::Act::ByMethod | catalog::Act::ProductionIf(_))).then(|| row.action_with(&method, &params, None, &parts.headers).as_str());
         let (a, path, query, headers) = (access.clone(), original.path().to_string(), original.query().map(str::to_string), parts.headers.clone());
         let resource = tokio::task::spawn_blocking(move || describe(&target(&a, row, &path, &params, query.as_deref(), &headers, None, false))).await.ok().flatten();
         about = (Some(row.product), action, resource);
@@ -188,6 +190,21 @@ pub(crate) async fn witness(access: Arc<Access>, req: Request, next: Next, refus
     let row = SessionRow { by: &by, method: &method, route: &logged_route, product: about.0, action: about.1, resource: about.2, decision, status: res.status().as_u16(), args: None, ip, started, client: client.as_deref() };
     write(&access, row.event());
     res
+}
+
+/// At most this many names in one row ([`names`]).
+pub(crate) const MAX_NAMES: usize = 50;
+
+/// What a batch named, each once, as its one row keeps them (`args`): the first
+/// [`MAX_NAMES`], and how many `more` there were.
+pub(crate) fn names(row: &catalog::Row, mut all: Vec<String>) -> Value {
+    let more = all.len().saturating_sub(MAX_NAMES);
+    all.truncate(MAX_NAMES);
+    let mut out = json!({ "names": all.into_iter().map(|r| redact::resource(Some(row), r)).collect::<Vec<_>>() });
+    if more > 0 {
+        out["more"] = json!(more);
+    }
+    out
 }
 
 /// Products' own events ([`roll_auth::Audit`]) in the audit log, `source: "product"`: rolld hands
@@ -239,6 +256,7 @@ impl roll_auth::AuditLog for Products {
             user: by.user.clone(),
             connection: by.connection.as_deref().map(str::to_string),
             rule: None,
+            outcome: None,
         };
         write(&self.0, row);
     }

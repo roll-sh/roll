@@ -5,12 +5,15 @@ use crate::deadletter;
 use crate::delayed::Delayed;
 use crate::error::{ACCESS_REFUSED, AmqpError, NOT_FOUND, PRECONDITION_FAILED, Result};
 use crate::exchange::{Binding, Dest, DestKind, Exchange, ExchangeKind, ExchangeRef};
+use crate::gate::{Gate, Pass};
 use crate::message::{Message, MessageRef};
 use crate::meta::{self, kind};
+use crate::pace::{self, Goes, Hold, Pace};
 use crate::policy::{self, Target};
-use crate::queue::config::{QueueConfig, QueueType, declared_type};
+use crate::queue::config::{Overflow, QueueConfig, QueueType, declared_type};
 use crate::queue::engine::QueueHost;
-use crate::queue::{ConfirmTicket, ConnId, QueueMeta, QueueRef};
+use crate::queue::letters::{Arrived, Handed};
+use crate::queue::{ConfirmTicket, ConnId, PublishResult, QueueCmd, QueueMeta, QueueRef};
 use crate::value::{FieldTable, FieldValue};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -18,7 +21,8 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
-use tracing::{debug, warn};
+use tokio::sync::oneshot;
+use tracing::warn;
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
 pub struct VHostInfo {
@@ -43,6 +47,12 @@ pub struct VHostStats {
     pub published_bytes: AtomicU64,
     pub routed: AtomicU64,
     pub unroutable: AtomicU64,
+    /// Dead letters no queue took: the message is gone.
+    pub dead_letters_dropped: AtomicU64,
+    /// Unix ms of the last warning about them.
+    dead_letters_warned_ms: AtomicU64,
+    /// And about those a queue keeps because they can't leave.
+    dead_letters_kept_warned_ms: AtomicU64,
     pub returned: AtomicU64,
     pub confirmed: AtomicU64,
     pub delivered: AtomicU64,
@@ -77,6 +87,64 @@ struct Bucket {
 
 /// The longest a publisher waits off one overdraft (a huge message against a small budget).
 const MAX_THROTTLE_S: f64 = 5.0;
+
+/// How a message was sent on, and how many more the vhost holds by it.
+#[derive(Clone, Copy, Default)]
+struct Beyond {
+    goes: Goes,
+    more: usize,
+}
+
+/// A message somebody publishes goes to so many queues at once. For more of them, its copies count as
+/// the vhost's own ([`Pace`]).
+const COPIES: usize = 100;
+
+/// How often a message that waits looks whether its vhost or its queue stops.
+const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// How long a vhost that stops waits for messages already on their way between its queues.
+const LAST_MESSAGES: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A queue whose dead letters lead nowhere can drop thousands a second: one line says how many.
+const WARN_EVERY_MS: u64 = 60_000;
+
+/// Whether to warn about it again, when it was last done at `warned`.
+fn now_and_then(warned: &AtomicU64) -> bool {
+    let (now, last) = (crate::now_ms(), warned.load(Ordering::Relaxed));
+    now.saturating_sub(last) >= WARN_EVERY_MS && warned.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+}
+
+/// How long a queue has to store a message that waits elsewhere for that. Later it counts as not
+/// taken, and is sent again (RabbitMQ waits as long).
+const ARRIVES_WITHIN: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// After so many tries (15 seconds) a queue that's bound but can't be found is gone.
+const UNKNOWN_TRIES: u32 = 5;
+
+/// A message sent on, and the queues that haven't said yet whether they have it.
+struct SentOn {
+    msg: MessageRef,
+    at: Vec<String>,
+    asked: Vec<(String, QueueRef, oneshot::Receiver<bool>, oneshot::Receiver<PublishResult>)>,
+    /// Queues it's bound for that aren't here.
+    unknown: usize,
+    /// Those that were full.
+    refused: usize,
+    /// How it went, if the vhost holds a lot already.
+    beyond: Beyond,
+}
+
+/// BCC recipients must not see the header.
+fn without_bcc(msg: MessageRef) -> MessageRef {
+    if msg.props.header("BCC").is_none() {
+        return msg;
+    }
+    let mut p = msg.props.clone();
+    if let Some(h) = p.headers.as_mut() {
+        h.remove("BCC");
+    }
+    Arc::new(msg.with_props(&msg.exchange, &msg.routing_key, p))
+}
 
 impl Bucket {
     /// Take `n` from a bucket refilled at `rate`/s since `dt`; the wait it now owes, in seconds.
@@ -128,15 +196,50 @@ pub struct VHost {
     topo: tokio::sync::Mutex<()>,
     delayed: Mutex<HashMap<String, Arc<Delayed>>>,
     /// Exchange-level dedup caches (`x-message-deduplication` exchanges).
-    dedup: Mutex<HashMap<String, DedupCache>>,
+    dedup: Arc<Mutex<HashMap<String, DedupCache>>>,
     budget: Budget,
+    /// How fast its messages move by themselves.
+    pub(crate) pace: Arc<Pace>,
+    /// Shut while it's put together, closed when it stops.
+    pub(crate) gate: Gate,
     pub stats: VHostStats,
 }
 
+/// The duplicates that came while the first message was being stored. None once it is.
+type Waiting = Arc<Mutex<Option<Vec<ConfirmTicket>>>>;
+
+/// What an exchange has had, each with when it's forgotten.
 #[derive(Default)]
 struct DedupCache {
-    seen: HashMap<String, u64>,
-    order: VecDeque<String>,
+    seen: HashMap<String, (u64, Waiting)>,
+    order: VecDeque<(String, Waiting)>,
+}
+
+impl DedupCache {
+    fn add(&mut self, key: String, expires: u64, first: Waiting, size: usize) {
+        self.seen.insert(key.clone(), (expires, first.clone()));
+        self.order.push_back((key, first));
+        while self.order.len() > size {
+            if let Some((key, first)) = self.order.pop_front() {
+                self.unsee(&key, &first);
+            }
+        }
+    }
+
+    fn forget(&mut self, key: &str, first: &Waiting) {
+        self.unsee(key, first);
+        // It came not long ago.
+        if let Some(at) = self.order.iter().rposition(|(_, f)| Arc::ptr_eq(f, first)) {
+            self.order.remove(at);
+        }
+    }
+
+    /// Unless the same key has come again since.
+    fn unsee(&mut self, key: &str, first: &Waiting) {
+        if self.seen.get(key).is_some_and(|(_, f)| Arc::ptr_eq(f, first)) {
+            self.seen.remove(key);
+        }
+    }
 }
 
 impl std::fmt::Debug for VHost {
@@ -148,13 +251,25 @@ impl std::fmt::Debug for VHost {
 struct Host(Weak<VHost>);
 
 impl QueueHost for Host {
-    fn republish(&self, exchange: String, msg: Message, from_queue: String) {
+    fn letter_dropped(&self, exchange: &str, from_queue: &str, why: &str) {
+        if let Some(vh) = self.0.upgrade() {
+            vh.dead_letter_dropped(exchange, from_queue, why);
+        }
+    }
+    fn hand_over(&self, exchange: String, letters: Vec<Handed>, from_queue: String, pass: Pass) {
         let Some(vh) = self.0.upgrade() else { return };
         tokio::spawn(async move {
-            if let Err(e) = vh.publish_dead_letter(&exchange, msg, &from_queue).await {
-                debug!(vhost = %vh.name, %exchange, error = %e, "dead letter dropped");
-            }
+            vh.pass_on(&exchange, letters, &from_queue).await;
+            drop(pass);
         });
+    }
+
+    fn gate(&self) -> Gate {
+        self.0.upgrade().map_or_else(Gate::closed, |vh| vh.gate.clone())
+    }
+
+    fn pace(&self) -> Arc<Pace> {
+        self.0.upgrade().map(|vh| vh.pace.clone()).unwrap_or_default()
     }
 
     fn queue_removed(&self, name: &str) {
@@ -217,6 +332,7 @@ fn describe_arg(v: Option<&FieldValue>) -> String {
 
 impl VHost {
     pub(crate) fn new(broker: Weak<Broker>, info: VHostInfo) -> Arc<Self> {
+        let own = broker.upgrade().map(|b| b.config.vhost_own).unwrap_or_default();
         let vh = Arc::new_cyclic(|me| {
             let mut exchanges = HashMap::new();
             exchanges.insert(String::new(), Arc::new(Exchange::new("", ExchangeKind::Direct, true, false, false, FieldTable::new())));
@@ -238,10 +354,12 @@ impl VHost {
                 reverse: Mutex::default(),
                 topo: tokio::sync::Mutex::new(()),
                 delayed: Mutex::default(),
-                dedup: Mutex::default(),
+                dedup: Arc::default(),
                 // Idle since it loaded: a vhost woken by a connecting client must not look idle
                 // to the reaper before that client has registered.
                 budget: Budget::default(),
+                pace: Arc::new(Pace::new(own)),
+                gate: Gate::default(),
                 stats: VHostStats { last_active_ms: AtomicU64::new(crate::now_ms()), ..Default::default() },
             }
         });
@@ -254,29 +372,150 @@ impl VHost {
         let (rate, bytes) = self.broker.upgrade().map(|b| (b.config.vhost_publish_rate, b.config.vhost_publish_bytes_rate)).unwrap_or_default();
         let limits = &self.info.read().limits;
         let get = |k: &str, default: u64| limits.get(k).map(|v| (*v).max(0) as u64).unwrap_or(default);
-        self.budget.msgs.store(get("max-publish-rate", rate), Ordering::Relaxed);
-        self.budget.bytes.store(get("max-publish-bytes-rate", bytes), Ordering::Relaxed);
+        let (msgs, bytes) = (get("max-publish-rate", rate), get("max-publish-bytes-rate", bytes));
+        self.budget.msgs.store(msgs, Ordering::Relaxed);
+        self.budget.bytes.store(bytes, Ordering::Relaxed);
+        self.pace.publish_limits(msgs, bytes);
     }
 
     /// Wait until the vhost's publish budget covers `msgs` messages of `bytes` bytes (see
     /// [`Budget`]). Free without a budget. Every publish path goes through here.
     pub async fn throttle(&self, msgs: u64, bytes: u64) {
-        let (mr, br) = (self.budget.msgs.load(Ordering::Relaxed), self.budget.bytes.load(Ordering::Relaxed));
-        if mr == 0 && br == 0 {
-            return;
-        }
-        let wait = {
-            let mut b = self.budget.bucket.lock();
-            let now = std::time::Instant::now();
-            // A fresh bucket starts full.
-            let dt = b.at.map_or(1.0, |t| now.duration_since(t).as_secs_f64());
-            b.at = Some(now);
-            let b = &mut *b;
-            Bucket::take(&mut b.msgs, mr, dt, msgs).max(Bucket::take(&mut b.bytes, br, dt, bytes))
-        };
+        let wait = self.spend(msgs, bytes);
         if wait > 0.0 {
             self.stats.throttled_ms.fetch_add((wait * 1000.0) as u64, Ordering::Relaxed);
             tokio::time::sleep(std::time::Duration::from_secs_f64(wait)).await;
+        }
+    }
+
+    /// Take this from the publish budget, and say how long to wait then, in seconds.
+    fn spend(&self, msgs: u64, bytes: u64) -> f64 {
+        let (mr, br) = (self.budget.msgs.load(Ordering::Relaxed), self.budget.bytes.load(Ordering::Relaxed));
+        if mr == 0 && br == 0 {
+            return 0.0;
+        }
+        let mut b = self.budget.bucket.lock();
+        let now = std::time::Instant::now();
+        // A fresh bucket starts full.
+        let dt = b.at.map_or(1.0, |t| now.duration_since(t).as_secs_f64());
+        b.at = Some(now);
+        let b = &mut *b;
+        Bucket::take(&mut b.msgs, mr, dt, msgs).max(Bucket::take(&mut b.bytes, br, dt, bytes))
+    }
+
+    /// Why `l` can't go to these queues yet. If it can, its copies are counted, before they're made.
+    /// `more`: so many more messages the vhost holds then.
+    fn held_back(&self, l: &Handed, names: &[String]) -> Result<Beyond, Hold> {
+        let (size, again) = (l.msg.size(), deadletter::steps(&l.msg) > 1);
+        let last = l.tell.is_last();
+        let to: Vec<&String> = names.iter().filter(|n| !l.at.contains(n)).collect();
+        let copies = to.len();
+        if copies == 0 {
+            return Ok(Beyond::default());
+        }
+        let more = to.iter().filter(|n| self.keeps(n)).count().saturating_sub(1);
+        if last && self.gate.pass().is_none() {
+            // Its queue is gone and the vhost stops: it goes now, or never.
+            self.pace.count(copies, more, size, again);
+            return Ok(Beyond::default());
+        }
+        let mut goes = Goes::Freely;
+        let room = more == 0 || last || self.has_room(again);
+        let hold = self.pace.take(copies, more, size, again, || {
+            room || self.pace.beyond(more, size, || self.counts()).inspect(|g| goes = *g).is_some()
+        });
+        if let Some(hold) = hold {
+            return Err(hold);
+        }
+        // Whoever publishes waits for it, where that has a limit.
+        self.spend(copies as u64, (copies * size) as u64);
+        Ok(Beyond { goes, more })
+    }
+
+    /// Whether what this queue gets stays in the vhost's memory. A stream's is in its log.
+    fn keeps(&self, name: &str) -> bool {
+        self.queue(name).is_none_or(|q| q.kind != QueueType::Stream)
+    }
+
+    /// Whether a dead letter that has left its queue counts as one less there: not on its first
+    /// step, unless no queue has it.
+    fn is_gone(&self, msg: &Message, at: &[String]) -> bool {
+        deadletter::steps(msg) > 1 || !at.iter().any(|n| self.keeps(n))
+    }
+
+    /// What each queue has counted since it started.
+    fn counts(&self) -> Vec<(String, pace::Counts)> {
+        let of = |n: &AtomicU64| n.load(Ordering::Relaxed);
+        let queues = self.queues.read();
+        let kept = queues.iter().filter(|(_, q)| q.kind != QueueType::Stream);
+        kept.map(|(name, q)| (name.clone(), [of(&q.shared.gone), of(&q.shared.gone_bytes), of(&q.shared.made), of(&q.shared.made_bytes)])).collect()
+    }
+
+    /// Whether there's room for one message to become several: not while the server is short of
+    /// memory or disk, and for one that has moved before not while the vhost holds a lot already.
+    fn has_room(&self, again: bool) -> bool {
+        if self.broker.upgrade().is_some_and(|b| b.alarm.load(Ordering::Relaxed)) {
+            return false;
+        }
+        if !again {
+            return true;
+        }
+        let room = self.pace.has_room(|| self.holds_now());
+        if room {
+            self.pace.within();
+        }
+        room
+    }
+
+    /// The messages in all its queues, those on their way out included, and their bytes.
+    pub(crate) fn holds_now(&self) -> (u64, u64) {
+        let of = |n: &AtomicU64| n.load(Ordering::Relaxed);
+        // A stream's messages are in its log, not in memory.
+        self.queues.read().values().filter(|q| q.kind != QueueType::Stream).map(|q| &q.shared).fold((0, 0), |(n, bytes), s| {
+            (n + s.messages() + of(&s.leaving), bytes + of(&s.ready_bytes) + of(&s.unacked_bytes) + of(&s.leaving_bytes))
+        })
+    }
+
+    /// Wait that long. False if passing it on is no longer up to this server: the vhost stops, or
+    /// the queue it's in has.
+    async fn wait_out(&self, hold: Hold, l: &Handed) -> bool {
+        let until = tokio::time::Instant::now() + hold.wait;
+        loop {
+            tokio::time::sleep_until(until.min(tokio::time::Instant::now() + LOOK_AGAIN)).await;
+            if self.gate.pass().is_none() || !l.tell.heard() {
+                return l.tell.is_last();
+            }
+            if tokio::time::Instant::now() >= until {
+                return true;
+            }
+        }
+    }
+
+    /// For a publisher whose message goes to a lot of queues, or to one with more letters waiting
+    /// than it may hold itself: wait while `held` says so, but no longer than for its own limit.
+    async fn hold_publisher(&self, until: tokio::time::Instant, mut held: impl FnMut() -> Option<std::time::Duration>) {
+        let began = tokio::time::Instant::now();
+        while tokio::time::Instant::now() < until
+            && let Some(wait) = held()
+        {
+            tokio::time::sleep_until(until.min(tokio::time::Instant::now() + wait)).await;
+        }
+        let ms = began.elapsed().as_millis() as u64;
+        if ms > 0 {
+            self.stats.throttled_ms.fetch_add(ms, Ordering::Relaxed);
+        }
+    }
+
+    /// A message somebody publishes waits no longer than that, whatever queues it goes to.
+    fn holds_until(&self) -> tokio::time::Instant {
+        tokio::time::Instant::now() + std::time::Duration::from_secs_f64(MAX_THROTTLE_S)
+    }
+
+    /// Its letters wait, and are more than it may hold.
+    async fn letters_first(&self, q: &QueueRef, until: tokio::time::Instant) {
+        let over = || q.shared.waits.load(Ordering::Relaxed) & pace::OVER_LENGTH != 0;
+        if over() {
+            self.hold_publisher(until, || over().then_some(std::time::Duration::from_millis(50))).await;
         }
     }
 
@@ -628,7 +867,7 @@ impl VHost {
                 }
             }
         }
-        let _ = q.send(crate::queue::QueueCmd::Touch).await;
+        let _ = q.send(QueueCmd::Touch).await;
         // A round trip through the actor, so the counts include everything this connection
         // published before the declare (RabbitMQ answers declare-ok from the queue process).
         q.consumers().await;
@@ -643,8 +882,8 @@ impl VHost {
 
     pub async fn delete_queue(&self, name: &str, if_unused: bool, if_empty: bool, conn: Option<ConnId>) -> Result<u64> {
         let q = self.queue_for(name, conn)?;
-        let (reply, rx) = tokio::sync::oneshot::channel();
-        q.send(crate::queue::QueueCmd::Delete { if_unused, if_empty, reply }).await?;
+        let (reply, rx) = oneshot::channel();
+        q.send(QueueCmd::Delete { if_unused, if_empty, reply }).await?;
         let n = rx.await.map_err(|_| AmqpError::not_found(format!("queue '{name}' in vhost '{}'", self.name)))??;
         Ok(n)
     }
@@ -801,7 +1040,7 @@ impl VHost {
     pub async fn apply_policies(&self) {
         for q in self.queues() {
             if let Ok(config) = self.queue_config(q.kind, &q.meta.arguments, &q.meta.name) {
-                let _ = q.send(crate::queue::QueueCmd::Reconfigure { config: Box::new(config) }).await;
+                let _ = q.send(QueueCmd::Reconfigure { config: Box::new(config) }).await;
             }
         }
     }
@@ -877,7 +1116,8 @@ impl VHost {
 
     /// Publish to an exchange. Routing failures that RabbitMQ reports as errors (missing or
     /// internal exchange) come back as `Err`; unroutable messages come back with `routed == 0`.
-    pub async fn publish(&self, exchange: &str, msg: Message, confirm: Option<ConfirmTicket>) -> Result<PublishOutcome> {
+    pub async fn publish(&self, exchange: &str, msg: Message, mut confirm: Option<ConfirmTicket>) -> Result<PublishOutcome> {
+        let msg = msg.as_sent();
         let ex = self.exchange_or_404(exchange)?;
         if ex.internal {
             return Err(AmqpError::access_refused(format!("cannot publish to internal exchange '{exchange}' in vhost '{}'", self.name)));
@@ -898,56 +1138,69 @@ impl VHost {
                 return Ok(PublishOutcome { routed: 1, confirm: None });
             }
         }
-        if ex.kind == ExchangeKind::Dedup && self.exchange_duplicate(&ex, &msg) {
+        if ex.kind == ExchangeKind::Dedup && self.exchange_duplicate(&ex, &msg, &mut confirm) {
             return Ok(PublishOutcome { routed: 1, confirm });
         }
         self.publish_routed(&ex, msg, confirm).await
     }
 
-    fn exchange_duplicate(&self, ex: &Exchange, msg: &Message) -> bool {
+    /// Whether this exchange has had the message before. A duplicate of one that's still being
+    /// stored is answered with it; one that couldn't be stored is forgotten.
+    fn exchange_duplicate(&self, ex: &Exchange, msg: &Message, confirm: &mut Option<ConfirmTicket>) -> bool {
         let Some(v) = msg.props.header("x-deduplication-header") else { return false };
         let key = v.as_str().map(String::from).unwrap_or_else(|| v.to_json().to_string());
         let now = crate::now_ms();
         let ttl = msg.props.header("x-cache-ttl").and_then(|v| v.as_i64()).or_else(|| ex.args.get_i64("x-cache-ttl")).map(|v| v as u64);
         let size = ex.args.get_i64("x-cache-size").unwrap_or(100_000).max(1) as usize;
-        let mut caches = self.dedup.lock();
-        let c = caches.entry(ex.name.clone()).or_default();
-        if let Some(&expires) = c.seen.get(&key)
-            && expires > now
+        // Without a confirm nobody would send it again: it counts as had from the start.
+        let first = Waiting::new(Mutex::new(confirm.is_some().then(Vec::new)));
         {
-            return true;
-        }
-        c.seen.insert(key.clone(), ttl.map(|t| now + t).unwrap_or(u64::MAX));
-        c.order.push_back(key);
-        while c.order.len() > size {
-            if let Some(old) = c.order.pop_front() {
-                c.seen.remove(&old);
+            let mut caches = self.dedup.lock();
+            let c = caches.entry(ex.name.clone()).or_default();
+            if let Some((expires, first)) = c.seen.get(&key)
+                && *expires > now
+            {
+                if let Some(waiting) = first.lock().as_mut() {
+                    waiting.extend(confirm.take());
+                }
+                return true;
             }
+            c.add(key.clone(), ttl.map(|t| now + t).unwrap_or(u64::MAX), first.clone(), size);
+        }
+        if let Some(ticket) = confirm {
+            let (caches, exchange) = (self.dedup.clone(), ex.name.clone());
+            ticket.also(move |stored| {
+                if !stored && let Some(c) = caches.lock().get_mut(&exchange) {
+                    c.forget(&key, &first);
+                }
+                let waiting = first.lock().take();
+                for t in waiting.into_iter().flatten() {
+                    t.settle(stored);
+                }
+            });
         }
         false
     }
 
-    /// Route and enqueue (also used by delayed exchanges when a message is due).
-    pub(crate) async fn publish_routed(&self, ex: &ExchangeRef, msg: Message, confirm: Option<ConfirmTicket>) -> Result<PublishOutcome> {
+    /// Route and enqueue.
+    async fn publish_routed(&self, ex: &ExchangeRef, msg: Message, confirm: Option<ConfirmTicket>) -> Result<PublishOutcome> {
         let names = self.route(ex, &msg);
         if names.is_empty() {
             ex.stats.unroutable.fetch_add(1, Ordering::Relaxed);
             self.stats.unroutable.fetch_add(1, Ordering::Relaxed);
             return Ok(PublishOutcome { routed: 0, confirm });
         }
-        // BCC recipients must not see the header.
-        let msg = if msg.props.header("BCC").is_some() {
-            let mut p = msg.props.clone();
-            if let Some(h) = p.headers.as_mut() {
-                h.remove("BCC");
-            }
-            Arc::new(msg.with_props(&msg.exchange, &msg.routing_key, p))
-        } else {
-            Arc::new(msg)
-        };
+        let until = self.holds_until();
+        if names.len() > COPIES {
+            self.hold_publisher(until, || self.pace.wait()).await;
+            self.pace.count(names.len(), names.len(), msg.size(), false);
+            self.spend(names.len() as u64 - 1, (names.len() - 1) as u64 * msg.size() as u64);
+        }
+        let msg = without_bcc(Arc::new(msg));
         let mut routed = 0;
         for name in names {
             let Some(q) = self.queue(&name) else { continue };
+            self.letters_first(&q, until).await;
             let ticket = confirm.as_ref().map(|c| c.share());
             if q.publish(msg.clone(), ticket).await.is_ok() {
                 routed += 1;
@@ -958,34 +1211,230 @@ impl VHost {
         Ok(PublishOutcome { routed, confirm })
     }
 
-    async fn publish_dead_letter(&self, exchange: &str, msg: Message, from_queue: &str) -> Result<()> {
-        let ex = self.exchange_or_404(exchange)?;
-        // `from_queue` is in the history already, so cycles back to it are caught here too.
-        let _ = from_queue;
-        let names: Vec<String> = self.route(&ex, &msg).into_iter().filter(|q| !deadletter::is_cycle(&msg, q)).collect();
-        let msg = Arc::new(msg);
+    /// Send a message on to `names`, but not to those in `at`, which have it already. One whose
+    /// mailbox stays full counts as not having taken it.
+    async fn send_on(&self, names: Vec<String>, msg: MessageRef, at: Vec<String>, until: tokio::time::Instant) -> SentOn {
+        let mut s = SentOn { msg, at, asked: Vec::new(), unknown: 0, refused: 0, beyond: Beyond::default() };
+        let mut to = Vec::with_capacity(names.len());
         for name in names {
-            if let Some(q) = self.queue(&name) {
-                q.publish(msg.clone(), None).await?;
+            if s.at.contains(&name) {
+                continue;
+            }
+            let Some(q) = self.queue(&name) else {
+                s.unknown += 1;
+                continue;
+            };
+            to.push((name, q));
+        }
+        // One that hangs doesn't keep the others from getting it.
+        to.sort_by_key(|(_, q)| !q.has_room());
+        for (name, q) in to {
+            let (tx, stored) = oneshot::channel();
+            let ticket = ConfirmTicket::new(move |ok| {
+                let _ = tx.send(ok);
+            });
+            // One that's gone, or takes too long, lets go of its ticket, and that says no.
+            let (reply, says) = oneshot::channel();
+            let publish = QueueCmd::Publish { msg: s.msg.clone(), confirm: Some(ticket), reply: Some(reply) };
+            // After that nobody would hear that it has arrived.
+            if tokio::time::Instant::now() < until {
+                let _ = tokio::time::timeout_at(until, q.send(publish)).await;
+            }
+            s.asked.push((name, q, stored, says));
+        }
+        s
+    }
+
+    /// Wait until every queue it went to has it. `keep`: one that's full has to take it too.
+    /// Otherwise it's dropped there, as RabbitMQ does.
+    async fn stored(&self, s: &mut SentOn, keep: bool, until: tokio::time::Instant) -> bool {
+        let mut all = true;
+        for (name, q, stored, says) in std::mem::take(&mut s.asked) {
+            if matches!(tokio::time::timeout_at(until, stored).await, Ok(Ok(true))) {
+                s.at.push(name);
+                continue;
+            }
+            let refused = matches!(tokio::time::timeout_at(until, says).await, Ok(Ok(PublishResult::Rejected)));
+            if refused && !keep && self.may_refuse(&q) {
+                s.refused += 1;
+            } else {
+                all = false;
             }
         }
-        Ok(())
+        all
+    }
+
+    /// Whether this queue can refuse a message for want of room. (An older node also says
+    /// "rejected" for one it couldn't store.)
+    fn may_refuse(&self, q: &QueueRef) -> bool {
+        self.queue_config(q.kind, &q.meta.arguments, &q.meta.name).is_ok_and(|c| c.overflow != Overflow::DropHead)
+    }
+
+    /// Pass on dead letters that stay in `from_queue` until they've arrived.
+    async fn pass_on(&self, exchange: &str, letters: Vec<Handed>, from_queue: &str) {
+        let Some(ex) = self.exchange(exchange) else {
+            for l in letters {
+                self.leads_nowhere(exchange, from_queue, "the exchange doesn't exist", l);
+            }
+            return;
+        };
+        let mut until = tokio::time::Instant::now() + ARRIVES_WITHIN;
+        let mut sent = Vec::with_capacity(letters.len());
+        // While one of them waits for the vhost's pace.
+        let mut _waits = None;
+        for l in letters {
+            // The rest came nowhere this time: they're tried again.
+            if tokio::time::Instant::now() >= until {
+                break;
+            }
+            let found = self.route(&ex, &l.msg);
+            let matched = !found.is_empty();
+            // `from_queue` is in the history already, so cycles back to it are caught here too.
+            let names: Vec<String> = found.into_iter().filter(|q| !deadletter::is_cycle(&l.msg, q)).collect();
+            if names.is_empty() {
+                let why = if matched { "it would only go round in a circle" } else { "no queue is bound for it" };
+                self.leads_nowhere(exchange, from_queue, why, l);
+                continue;
+            }
+            let mut waited = false;
+            let beyond = loop {
+                let hold = match self.held_back(&l, &names) {
+                    Ok(beyond) => break beyond,
+                    Err(hold) => hold,
+                };
+                waited = true;
+                _waits = Some(self.pace.waits(hold.why));
+                // Those before it have left meanwhile.
+                self.have_arrived(exchange, from_queue, std::mem::take(&mut sent), until).await;
+                if !self.wait_out(hold, &l).await {
+                    return;
+                }
+                until = tokio::time::Instant::now() + ARRIVES_WITHIN;
+            };
+            if !waited {
+                _waits = None;
+            }
+            let mut s = self.send_on(names, l.msg.clone(), l.at.clone(), until).await;
+            s.beyond = beyond;
+            sent.push((l, s));
+        }
+        _waits = None;
+        self.have_arrived(exchange, from_queue, sent, until).await;
+    }
+
+    /// Tell how far each of these came.
+    async fn have_arrived(&self, exchange: &str, from_queue: &str, sent: Vec<(Handed, SentOn)>, until: tokio::time::Instant) {
+        for (l, mut s) in sent {
+            let stored = self.stored(&mut s, l.keep, until).await;
+            // A queue that's bound but isn't here: on another node it may only just have been made.
+            let gone = s.unknown > 0 && !l.keep && l.tries >= UNKNOWN_TRIES;
+            let done = stored && (s.unknown == 0 || gone);
+            if !done && l.keep {
+                self.dead_letter_kept(exchange, from_queue, "a queue it goes to didn't take it");
+            }
+            if done && s.at.is_empty() {
+                self.dead_letter_dropped(exchange, from_queue, if s.refused > 0 { "its queue is full" } else { "its queue is gone" });
+            }
+            let Beyond { goes, more } = s.beyond;
+            if goes == Goes::Counted {
+                self.pace.answered(more, l.msg.size());
+            }
+            let new = s.at.iter().filter(|n| !l.at.contains(n) && self.keeps(n)).count() as u64;
+            let made = match goes {
+                Goes::EvenSo => new.min(1),
+                Goes::Counted => new,
+                Goes::Freely if deadletter::steps(&l.msg) > 1 => new,
+                Goes::Freely => 0,
+            };
+            let left = goes != Goes::Freely || self.is_gone(&l.msg, &s.at);
+            l.tell.arrived(Arrived { at: s.at, done, made, made_bytes: made * l.msg.size() as u64, gone: left });
+        }
+    }
+
+    fn leads_nowhere(&self, exchange: &str, from_queue: &str, why: &str, l: Handed) {
+        if l.keep {
+            self.dead_letter_kept(exchange, from_queue, why);
+        } else if l.at.is_empty() {
+            self.dead_letter_dropped(exchange, from_queue, why);
+        }
+        let gone = self.is_gone(&l.msg, &l.at);
+        l.tell.arrived(Arrived { at: l.at, done: !l.keep, gone, ..Arrived::default() });
+    }
+
+    /// Send on what a delayed exchange held, in this order. The waiting is for the caller: it
+    /// goes on while the queues store it.
+    pub(crate) async fn send_due(self: &Arc<Self>, ex: &ExchangeRef, due: Vec<Handed>) {
+        let until = tokio::time::Instant::now() + ARRIVES_WITHIN;
+        let mut sent = Vec::with_capacity(due.len());
+        for l in due {
+            if tokio::time::Instant::now() >= until {
+                break;
+            }
+            let names = self.route(ex, &l.msg);
+            if names.is_empty() {
+                ex.stats.unroutable.fetch_add(1, Ordering::Relaxed);
+                self.stats.unroutable.fetch_add(1, Ordering::Relaxed);
+            }
+            // They don't wait here: the exchange does, before it sends the next.
+            let copies = names.iter().filter(|n| !l.at.contains(n)).count();
+            self.pace.count(copies, copies, l.msg.size(), false);
+            self.spend(copies as u64, (copies * l.msg.size()) as u64);
+            let s = self.send_on(names, without_bcc(l.msg.clone()), l.at.clone(), until).await;
+            sent.push((l, s));
+        }
+        let (vh, ex) = (self.clone(), ex.clone());
+        tokio::spawn(async move {
+            for (l, mut s) in sent {
+                let before = s.at.len();
+                let stored = vh.stored(&mut s, false, until).await;
+                let new = s.at.len() - before;
+                ex.stats.publish_out.fetch_add(new as u64, Ordering::Relaxed);
+                if new > 0 && l.tries == 1 {
+                    vh.stats.routed.fetch_add(1, Ordering::Relaxed);
+                }
+                l.tell.arrived(Arrived { done: stored && (s.unknown == 0 || l.tries >= UNKNOWN_TRIES), at: s.at, ..Arrived::default() });
+            }
+        });
+    }
+
+    fn dead_letter_kept(&self, exchange: &str, from_queue: &str, why: &str) {
+        if now_and_then(&self.stats.dead_letters_kept_warned_ms) {
+            warn!(vhost = %self.name, queue = %from_queue, %exchange, why, "a dead letter can't leave its queue; it's tried again");
+        }
+    }
+
+    fn dead_letter_dropped(&self, exchange: &str, from_queue: &str, why: &str) {
+        let dropped = self.stats.dead_letters_dropped.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(b) = self.broker.upgrade() {
+            b.dead_letters_dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        if now_and_then(&self.stats.dead_letters_warned_ms) {
+            warn!(vhost = %self.name, queue = %from_queue, %exchange, why, dropped, "dead letter dropped");
+        }
     }
 
     /// Publish straight to a queue by name (HTTP API, shovels, replay) via the default exchange.
     pub async fn publish_to_queue(&self, queue: &str, msg: MessageRef, confirm: Option<ConfirmTicket>) -> Result<()> {
         let q = self.queue(queue).ok_or_else(|| AmqpError::not_found(format!("queue '{queue}' in vhost '{}'", self.name)))?;
         self.throttle(1, msg.size() as u64).await;
+        self.letters_first(&q, self.holds_until()).await;
         q.publish(msg, confirm).await
     }
 
     pub async fn stop(&self) {
+        // Queues stop one after another: none may pass a message to one that has already.
+        self.close_gate().await;
         for q in self.queues() {
             q.stop().await;
         }
         for d in self.delayed.lock().drain() {
             d.1.stop();
         }
+    }
+
+    /// No message moves on by itself any more, and those on their way have had time to arrive.
+    pub(crate) async fn close_gate(&self) {
+        self.gate.close(LAST_MESSAGES).await;
     }
 
     /// Delete everything (the vhost is being deleted).
@@ -1006,7 +1455,11 @@ impl VHost {
                 let s = &q.shared;
                 let has_msgs = s.messages() > 0;
                 let timed = q.meta.arguments.get("x-message-ttl").is_some() || q.meta.arguments.get("x-expires").is_some();
-                s.consumers.load(Ordering::Relaxed) == 0 && !(timed && (has_msgs || q.meta.arguments.get("x-expires").is_some()))
+                // A dead letter that hasn't arrived is tried again. One that has been tried in vain for
+                // a while waits in the log until the vhost is used again.
+                // And so do those that wait for somebody to take messages out.
+                let moving = s.leaving.load(Ordering::Relaxed) > s.stuck.load(Ordering::Relaxed) && s.waits.load(Ordering::Relaxed) & pace::ROOM == 0;
+                s.consumers.load(Ordering::Relaxed) == 0 && !moving && !(timed && (has_msgs || q.meta.arguments.get("x-expires").is_some()))
                     && q.meta.exclusive_owner.is_none()
             })
     }

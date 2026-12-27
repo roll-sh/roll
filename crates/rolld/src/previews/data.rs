@@ -791,7 +791,36 @@ impl Brancher for Redis {
 
 // ── NoSQL ──
 
+/// A preview's branch has logins of its own: the preview's password opens the branch, and nothing else.
+/// One made before branches had them keeps the password its services run with until it's reset.
 pub struct Nosql(pub Api);
+
+impl Nosql {
+    /// Branch `d`, given logins of its own where it still opens with its parent's.
+    async fn own(&self, d: &Value) -> anyhow::Result<Branched> {
+        let id = s(&d["id"]).ok_or_else(|| anyhow::anyhow!("a database without an id"))?;
+        let given;
+        let d = if d.get("own_logins_at").is_some_and(Value::is_null) {
+            given = self.0.post(&format!("/v1/nosql/databases/{}/password", seg(&id)), json!({ "own_logins": true })).await?;
+            &given
+        } else {
+            d
+        };
+        // A server from before them says nothing about them: the preview's next pass asks again.
+        anyhow::ensure!(d["own_logins_at"].is_i64(), "NoSQL database {id} has no login of its own yet");
+        Ok(Branched::plain(id))
+    }
+
+    /// [`Nosql::own`] of a branch that was reset, whose services are started again after it. A server
+    /// from before them leaves it as it was.
+    async fn own_from_now(&self, branch: &str) -> anyhow::Result<Branched> {
+        let d = self.0.get(&format!("/v1/nosql/databases/{}", seg(branch))).await?;
+        if d.get("own_logins_at").is_some_and(Value::is_null) {
+            self.own(&d).await?;
+        }
+        Ok(Branched::plain(branch))
+    }
+}
 
 #[async_trait]
 impl Brancher for Nosql {
@@ -811,25 +840,32 @@ impl Brancher for Nosql {
 
     /// From the parent's history (`at`, unix seconds).
     async fn branch_at(&self, parent: &str, name: &str, mode: Mode, at: i64) -> anyhow::Result<Option<Branched>> {
-        let v = self.0.post(&format!("/v1/nosql/databases/{}/branches", seg(parent)), json!({ "name": name, "schema_only": mode == Mode::Schema, "at": at })).await?;
-        Ok(Some(Branched::plain(s(&v["id"]).ok_or_else(|| anyhow::anyhow!("a database without an id"))?)))
+        let v = self.0.post(&format!("/v1/nosql/databases/{}/branches", seg(parent)), json!({ "name": name, "schema_only": mode == Mode::Schema, "at": at, "own_logins": true })).await?;
+        self.own(&v).await.map(Some)
     }
 
     /// In place, to the parent as it was then (same id, endpoint and credentials).
     async fn reset_at(&self, _parent: &str, branch: &str, _kept: Option<&str>, _name: &str, _mode: Mode, at: i64) -> anyhow::Result<Option<Branched>> {
         self.0.post(&format!("/v1/nosql/databases/{}/reset", seg(branch)), json!({ "at": at })).await?;
-        Ok(Some(Branched::plain(branch)))
+        self.own_from_now(branch).await.map(Some)
     }
 
     async fn branch(&self, parent: &str, name: &str, mode: Mode) -> anyhow::Result<Branched> {
-        let body = json!({ "name": name, "schema_only": mode == Mode::Schema });
-        match self.0.post(&format!("/v1/nosql/databases/{}/branches", seg(parent)), body).await {
-            Ok(v) => Ok(Branched::plain(s(&v["id"]).ok_or_else(|| anyhow::anyhow!("a database without an id"))?)),
+        let path = format!("/v1/nosql/databases/{}/branches", seg(parent));
+        let body = json!({ "name": name, "schema_only": mode == Mode::Schema, "own_logins": true });
+        match self.0.post(&path, body.clone()).await {
+            Ok(v) => self.own(&v).await,
             Err(e) if conflict_is_ours(&e) => {
                 let d = self.0.get(&format!("/v1/nosql/databases/{}", seg(name))).await?;
                 let parent_id = self.0.get(&format!("/v1/nosql/databases/{}", seg(parent))).await?["id"].clone();
                 anyhow::ensure!(d["parent_id"] == parent_id, "a NoSQL database named {name} exists and isn't a branch of {parent}");
-                Ok(Branched::plain(s(&d["id"]).unwrap_or_default()))
+                // From before a crash, so nobody has it yet. Where only the structure is asked for, or
+                // that's what it holds, it's made again: the rules may have changed since.
+                if mode == Mode::Schema || d["schema_only"] == true {
+                    self.delete(parent, &s(&d["id"]).unwrap_or_default(), name).await?;
+                    return self.own(&self.0.post(&path, body).await?).await;
+                }
+                self.own(&d).await
             }
             Err(e) => Err(e),
         }
@@ -850,6 +886,15 @@ impl Brancher for Nosql {
         Ok(roll_previews::mask::nosql_key_masks(&schema, columns))
     }
 
+    async fn hide_as_parent(&self, parent: &str, columns: &mut std::collections::BTreeMap<String, String>) -> anyhow::Result<Vec<String>> {
+        let p = self.0.get(&format!("/v1/nosql/databases/{}", seg(parent))).await?;
+        let theirs = p["masking"].as_object().cloned().ok_or_else(|| anyhow::anyhow!("NoSQL database {parent} doesn't say what it masks"))?;
+        let mut all = columns.iter().map(|(c, f)| (c.clone(), json!(f))).collect();
+        let kept = nosql_control::store::hide_too(&mut all, theirs);
+        *columns = all.into_iter().filter_map(|(c, f)| s(&f).map(|f| (c, f))).collect();
+        Ok(kept)
+    }
+
     /// The parent's columns that can be masked (not a key's: `mask::nosql_columns`).
     async fn columns(&self, parent: &str, max: usize) -> anyhow::Result<Vec<roll_previews::mask::Column>> {
         let schema = self.0.get(&format!("/v1/nosql/databases/{}/schema", seg(parent))).await?;
@@ -859,14 +904,15 @@ impl Brancher for Nosql {
     /// NoSQL resets in place: same id, endpoint and credentials.
     async fn reset(&self, parent: &str, branch: &str, _kept: Option<&str>, name: &str, mode: Mode) -> anyhow::Result<Branched> {
         match self.0.post(&format!("/v1/nosql/databases/{}/reset", seg(branch)), json!({})).await {
-            Ok(_) => Ok(Branched::plain(branch)),
+            Ok(_) => self.own_from_now(branch).await,
             Err(e) if is_404(&e) => self.branch(parent, name, mode).await,
             Err(e) => Err(e),
         }
     }
 
     /// A branch of the preview's own database (an earlier push's data, a restore point), cut at
-    /// a whole second, `parent_at`: what [`Self::restore`] puts the branch back to. A NoSQL branch
+    /// a whole second, `parent_at`: what [`Self::restore`] puts the branch back to. It opens with
+    /// the preview's logins, which the same people have. A NoSQL branch
     /// inherits its parent's masking policy, so the copy reads masked as the preview's branch does
     /// (and goes when the rules change).
     async fn snapshot(&self, _parent: &str, branch: &str, name: &str) -> anyhow::Result<Option<Branched>> {
@@ -1912,6 +1958,140 @@ impl Brancher for Search {
 mod tests {
     use super::bucket_name;
 
+    /// A NoSQL branch left by a crash is taken over only if it holds what's asked for now: never
+    /// a whole copy where the project's rules say structure only, nor the other way round.
+    #[tokio::test]
+    async fn a_nosql_branch_found_again_holds_what_is_asked_for() {
+        use axum::http::StatusCode;
+        use axum::routing::{get, post};
+        use roll_previews::Mode;
+        use roll_previews::ports::Brancher as _;
+        use serde_json::{Value, json};
+        use std::sync::{Arc, Mutex};
+        // The branch that is there, if any, and how many were made.
+        let there: Arc<Mutex<(Option<Value>, u32)>> = Default::default();
+        let (t1, t2, t3) = (there.clone(), there.clone(), there.clone());
+        let app = axum::Router::new()
+            .route(
+                "/v1/nosql/databases/{id}",
+                get(move |axum::extract::Path(id): axum::extract::Path<String>| {
+                    let d = if id == "nparent" { Some(json!({ "id": "nparent" })) } else { t1.lock().unwrap().0.clone() };
+                    async move { d.map(axum::Json).ok_or(StatusCode::NOT_FOUND) }
+                })
+                .delete(move |axum::extract::Path(id): axum::extract::Path<String>| {
+                    let mut t = t2.lock().unwrap();
+                    assert_eq!(t.0.take().unwrap()["id"], id);
+                    async { StatusCode::NO_CONTENT }
+                }),
+            )
+            .route(
+                "/v1/nosql/databases/nparent/branches",
+                post(move |axum::Json(b): axum::Json<Value>| {
+                    let mut t = t3.lock().unwrap();
+                    let made = t.0.is_none().then(|| {
+                        t.1 += 1;
+                        t.0 = Some(json!({ "id": format!("nbranch{}", t.1), "name": b["name"], "parent_id": "nparent", "schema_only": b["schema_only"], "own_logins_at": 1 }));
+                        axum::Json(t.0.clone())
+                    });
+                    async move { made.ok_or(StatusCode::CONFLICT) }
+                }),
+            );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let nosql = super::Nosql(super::super::Api::new(addr));
+        for (left, asked, kept) in [(Mode::Branch, Mode::Branch, true), (Mode::Branch, Mode::Schema, false), (Mode::Schema, Mode::Branch, false), (Mode::Schema, Mode::Schema, false)] {
+            there.lock().unwrap().0 = None;
+            let first = nosql.branch("nparent", "pv-x", left).await.unwrap().r#ref;
+            let found = nosql.branch("nparent", "pv-x", asked).await.unwrap().r#ref;
+            assert_eq!(first == found, kept, "{left:?} then {asked:?}");
+            let d = there.lock().unwrap().0.clone().unwrap();
+            assert_eq!((d["id"].as_str(), d["schema_only"].as_bool()), (Some(found.as_str()), Some(asked == Mode::Schema)), "{left:?} then {asked:?}");
+        }
+    }
+    /// A preview's NoSQL branch is made with logins of its own, and one found after a crash gets them
+    /// before it's handed out. One from before branches had them keeps the password its services run
+    /// with, whatever pass comes by, until it's reset, and then never changes again.
+    #[tokio::test]
+    async fn a_nosql_branch_has_logins_of_its_own() {
+        use axum::extract::Path;
+        use axum::routing::{get, post};
+        use roll_previews::Mode;
+        use roll_previews::ports::Brancher as _;
+        use serde_json::{Value, json};
+        use std::sync::{Arc, Mutex};
+        // The branch as roll nosql has it, and what it was asked.
+        let there: Arc<Mutex<Value>> = Arc::new(Mutex::new(Value::Null));
+        let asked: Arc<Mutex<Vec<(&str, bool)>>> = Arc::default();
+        let (g, m, p) = (there.clone(), there.clone(), there.clone());
+        let (a, b, c) = (asked.clone(), asked.clone(), asked.clone());
+        let made = |own: bool| json!({ "id": "nb", "name": "pv-1", "parent_id": "np", "own_logins_at": own.then_some(5), "credentials": { "username": "cassandra@nb", "password": if own { "own" } else { "shared" } } });
+        let app = axum::Router::new()
+            .route(
+                "/v1/nosql/databases/{d}",
+                get(move |Path(d): Path<String>| {
+                    let v = if d == "np" { json!({ "id": "np", "name": "prod" }) } else { g.lock().unwrap().clone() };
+                    async move { axum::Json(v) }
+                }),
+            )
+            .route(
+                "/v1/nosql/databases/{d}/branches",
+                post(move |axum::Json(body): axum::Json<Value>| {
+                    let mut there = m.lock().unwrap();
+                    let taken = !there.is_null();
+                    a.lock().unwrap().push(("branch", body["own_logins"] == true));
+                    if !taken {
+                        *there = made(body["own_logins"] == true);
+                    }
+                    let v = there.clone();
+                    async move { if taken { (axum::http::StatusCode::CONFLICT, axum::Json(json!({ "error": "a database named pv-1 already exists" }))) } else { (axum::http::StatusCode::OK, axum::Json(v)) } }
+                }),
+            )
+            .route(
+                "/v1/nosql/databases/{d}/password",
+                post(move |axum::Json(body): axum::Json<Value>| {
+                    let own = body["own_logins"] == true;
+                    b.lock().unwrap().push(("password", own));
+                    *p.lock().unwrap() = made(own);
+                    async move { axum::Json(made(own)) }
+                }),
+            )
+            .route(
+                "/v1/nosql/databases/{d}/reset",
+                post(move || {
+                    c.lock().unwrap().push(("reset", false));
+                    async { axum::Json(json!({})) }
+                }),
+            );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let nosql = super::Nosql(super::super::Api::new(addr));
+        let took = || std::mem::take(&mut *asked.lock().unwrap());
+        let password = async || nosql.connect("np", "nb", None).await.unwrap().into_iter().find(|(k, _)| k == "CASSANDRA_PASSWORD").unwrap().1;
+
+        nosql.branch("np", "pv-1", Mode::Branch).await.unwrap();
+        assert_eq!((password().await.as_str(), took()), ("own", vec![("branch", true)]));
+        // Left by a server that knew nothing of them, before anybody had it.
+        *there.lock().unwrap() = made(false);
+        nosql.branch("np", "pv-1", Mode::Branch).await.unwrap();
+        assert_eq!((password().await.as_str(), took()), ("own", vec![("branch", true), ("password", true)]));
+        // A preview that runs: its passes leave its password alone, and its reset gives it its own, once.
+        *there.lock().unwrap() = made(false);
+        assert!(nosql.credentials("np", "nb", "pv-1").await.unwrap().is_none());
+        assert_eq!((password().await.as_str(), took()), ("shared", vec![]));
+        for asks in [vec![("reset", false), ("password", true)], vec![("reset", false)]] {
+            nosql.reset("np", "nb", None, "pv-1", Mode::Branch).await.unwrap();
+            assert_eq!((password().await.as_str(), took()), ("own", asks));
+        }
+        // From a server that doesn't know them yet: a new preview waits for one that does, and one that's
+        // reset keeps what it has.
+        there.lock().unwrap().as_object_mut().unwrap().remove("own_logins_at");
+        assert!(nosql.branch("np", "pv-1", Mode::Branch).await.is_err());
+        nosql.reset("np", "nb", None, "pv-1", Mode::Branch).await.unwrap();
+        assert_eq!(took(), [("branch", true), ("reset", false)]);
+    }
+
     /// A preview's search branch gives its services a data-only credential, never the branch's
     /// own login, and no link at all when roll search can't make one (or makes a wider one,
     /// revoked at once).
@@ -2160,6 +2340,38 @@ mod tests {
         assert_eq!(v, serde_json::json!({ "operator": true, "roll": true }));
         later.await.unwrap();
         assert!(api.get("/v1/projects/prj_x").await.is_err(), "other products still go over loopback");
+    }
+
+    /// Where a preview's rule shows more of a column than the database's own mask, what that hides
+    /// is hidden too, and the rest of what the database hides by now is hidden in the branch too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_nosql_branch_shows_no_more_than_its_database() {
+        use roll_previews::ports::Brancher as _;
+        use serde_json::json;
+        let home = tempfile::tempdir().unwrap();
+        let mut cfg = nosql_control::NosqlConfig::local(home.path().to_path_buf());
+        cfg.gc_interval = None;
+        let control = nosql_control::Control::new(cfg, nosql_storage::test_objects("previews-parents-mask")).await.unwrap();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = super::super::Api::new(l.local_addr().unwrap());
+        let router = nosql_control::api::router(control.clone());
+        tokio::spawn(async move { axum::serve(l, router).await });
+        let nosql = super::Nosql(api.clone());
+        let parent = super::s(&api.post("/v1/nosql/databases", json!({ "name": "shop" })).await.unwrap()["id"]).unwrap();
+        let branch = nosql.branch(&parent, "pv-1", roll_previews::Mode::Branch).await.unwrap().r#ref;
+        // Hidden on the database since: the branch doesn't have these yet.
+        let theirs = json!({ "app.users.email": "mask_default()", "app.users.name": "mask_inner(1, 1)", "app.users.phone": "mask_null()", "app.users.city": "mask_inner(2, 0)" });
+        api.call(axum::http::Method::PATCH, &format!("/v1/nosql/databases/{parent}"), Some(json!({ "masking": theirs }))).await.unwrap();
+
+        let rules = [("app.users.email", "mask_inner(0, 4)"), ("app.users.name", "mask_null()"), ("app.users.city", "mask_inner(0, 2)"), ("app.users.note", "mask_default()")];
+        let mut columns = rules.iter().map(|(c, f)| (c.to_string(), f.to_string())).collect();
+        let kept = nosql.hide_as_parent(&parent, &mut columns).await.unwrap();
+        assert_eq!(kept, ["app.users.city", "app.users.email", "app.users.phone"], "one end shown by each, more shown, and named by no rule");
+        nosql.mask(&parent, &branch, None, &columns, &[], &roll_previews::mask::Salt::new("salt")).await.unwrap();
+        let masked = api.get(&format!("/v1/nosql/databases/{branch}")).await.unwrap()["masking"].clone();
+        let hidden = json!({ "app.users.email": "mask_default()", "app.users.name": "mask_null()", "app.users.phone": "mask_null()", "app.users.city": "mask_inner(0, 0)", "app.users.note": "mask_default()" });
+        assert_eq!(masked, hidden, "the stricter rule stays");
+        assert!(nosql.hide_as_parent("nosql_gone", &mut columns).await.is_err(), "a database that can't be read isn't one that hides nothing");
     }
 
     async fn search_node(home: &std::path::Path, objects: &str) -> (std::sync::Arc<search_control::Control>, std::net::SocketAddr) {

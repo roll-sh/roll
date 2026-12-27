@@ -314,7 +314,14 @@ impl Inner {
                 return;
             }
         };
-        let sock = match tokio::time::timeout(CONNECT_WAIT, TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))).await {
+        let connect = async {
+            match TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await {
+                // Many dev servers listen on `localhost`, which may be `::1` alone.
+                Err(_) if matches!(target, TunnelTarget::Port(_)) => TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, port)).await,
+                r => r,
+            }
+        };
+        let sock = match tokio::time::timeout(CONNECT_WAIT, connect).await {
             Ok(Ok(s)) => s,
             _ => {
                 self.send(TunnelFrame::close(stream, &format!("{} isn't answering on its machine", target.label())));

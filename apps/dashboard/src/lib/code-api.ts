@@ -1029,14 +1029,14 @@ export interface Receipt {
     against: string;
     /** How many errors that preview doesn't have, and the most frequent. */
     new_errors: number;
-    errors: { service: string; title: string }[];
+    errors: { service: string; /** Missing on a public repo for somebody who can't write to it. */ title?: string }[];
     slower_routes: { name: string; p50_ms: number; main_p50_ms: number }[];
     /** The same requests asked of both; null when none were. */
     replay: PreviewReplay | null;
   } | null;
 }
 
-/** Requests a change's preview and main's served lately, asked of both again: how many both ran, and the ones answered differently (10 at most of `differs`; `status` 0: no answer; `removed`: fields main's JSON answer has and this one hasn't). */
+/** Requests a change's preview and main's served lately, asked of both again: how many both ran, and the ones answered differently (10 at most of `differs`, none on a public repo for somebody who can't write to it; `status` 0: no answer; `removed`: fields main's JSON answer has and this one hasn't). */
 export interface PreviewReplay {
   asked: number;
   differs: number;
@@ -1319,6 +1319,7 @@ export interface Preview {
   /** Branched roll Postgres (project + branch) and roll Redis database, when configured. */
   postgres: { project_id: string; branch_id: string } | null;
   redis: { db_id: string; parent_id?: string } | null;
+  /** Why it failed, with what the app printed last. Somebody who can't write to the repo gets a sentence saying so instead. */
   error: string | null;
   created_at: number;
   /** A preview environment of the change's workspace project (roll previews, docs/previews.md). */
@@ -1330,6 +1331,8 @@ export interface PreviewEnvironment {
   /** `pv_…`. */
   id: string;
   slug: string;
+  /** Anybody with its address opens it. On a public repo, while it isn't, who can't write there gets what its pages say only as that it's so, and how many. */
+  open?: boolean;
   state: "queued" | "awaiting_approval" | "creating" | "ready" | "sleeping" | "updating" | "failed" | "deleting";
   services: { name: string; url: string; state: string }[];
   /** `data`: what of the parent's data the preview gets (`real`: as it is, unmasked). */
@@ -1376,6 +1379,8 @@ export interface PreviewEnvironment {
   page_speed?: { ttfb_ms: number; fcp_ms: number | null; load_ms: number; bytes: number; before_load_ms: number | null; lcp_ms?: number | null; cls?: number | null };
   /** What went wrong while that page loaded (the page's own words). */
   page_health?: { errors: number; first_error: string | null; failed: number; first_failed: string | null };
+  /** Its secret values its pages serve, by name and where (never the value). Both are empty for whoever can't write to a public repo. */
+  served_secrets?: { key: string; path: string }[];
   /** How much its page differs from the project's preview of the default branch. */
   /** The branch its change is into, when that isn't the default branch: `base_change.branch` says which branch's preview it was compared with. */
   base_branch?: string;
@@ -1418,7 +1423,7 @@ export interface PreviewEnvironment {
   page_links?: { checked: number; broken: { path: string; status: number }[] };
   /** Its routes (from its traces) clearly slower than the same routes on main's preview; a name is the preview's code's words. */
   /** Its error groups main's preview doesn't have; a title is the preview's code's words. */
-  new_errors?: { branch: string; total: number; errors: { service: string; title: string }[] };
+  new_errors?: { branch: string; total: number; errors: { service: string; /** Missing on a public repo for somebody who can't write to it. */ title?: string }[] };
   replay?: PreviewReplay;
   slower_routes?: { branch: string; routes: { name: string; p50_ms: number; main_p50_ms: number; /** The span whose time grew most: [name, ms, main's ms]. */ grew?: [string, number, number]; budget_ms?: number }[] };
   page_a11y?: { issues: { kind: string; count: number; first: string | null; impact?: "minor" | "moderate" | "serious" | "critical" | null; help?: string | null }[]; lang: boolean; title: boolean; seo?: string[] };
@@ -1502,6 +1507,8 @@ export interface Change {
   review?: ReviewSummary;
   checks: Check[];
   preview: Preview | null;
+  /** What the project's teardown said when it failed as the preview went. Somebody who can't write to the repo gets a sentence saying so instead. */
+  preview_teardown?: string;
   /** The changeset it landed as, once landed. */
   landed_as: string | null;
   /** When it landed or was closed (absent while open, and on changes that ended before it was kept). */

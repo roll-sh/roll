@@ -153,6 +153,42 @@ message is never lost, and throughput rises with load instead of falling.
   publishes again. It can never lose a confirmed message.
 - **Acks** are written without waiting for an fsync. A lost ack means a redelivery, and the
   next durable write persists it.
+- **What a queue passes on by itself** (a message that ran out, fell due in a delayed exchange or
+  is over the queue's length) waits while its vhost is put together, and from the moment it stops
+  (`gate.rs`): the queue it leads to may not be there. It stays in the log until every queue and
+  binding is.
+- A dead-lettered message leaves its queue once every queue it goes to has it (`queue/letters.rs`),
+  and a message in an `x-delayed-message` exchange leaves that once it's due and stored. A write that
+  failed is tried again after a second, then less and less often, at least once a minute. After a
+  crash in between the message is in the first queue again, so it can arrive twice, or be handed out
+  there once more. Up to 1,024 per queue (or 64 MB) are on their way; the others wait in the log, and
+  the queue goes on meanwhile. Its vhost doesn't sleep with one on its way, but one that has been tried
+  in vain for about two minutes waits there until the vhost is next used. From then on the queue's
+  own length and size limits hold for its letters too: a `reject-publish` queue takes no more
+  messages once they fill it, any other gives up the oldest letters, logged and counted. Without a
+  limit they add to what's stored, like messages nobody reads.
+- **Messages that move by themselves have a pace** (`pace.rs`): dead letters, those that ran out and
+  delayed ones that fall due. Each copy counts before it's made. Over the pace a message stays in its
+  queue's log until its turn comes; none is dropped for it. Per vhost and node that's 20,000 copies
+  and 16 MB a second, with five seconds' worth at once; a copy of a message that has moved before
+  counts ten times, so what goes round does so 2,000 times a second. A vhost's own publish limits
+  hold for it too. While a vhost holds 250,000 messages or 256 MB, messages that have moved
+  before may become only 1,000 more by themselves (4 MB) than have left its queues meanwhile: each queue
+  counts what leaves it (`gone`) and the copies that other queues took of its letters (`made`), and
+  every node reads both. Once that's used up, one goes a minute, so nothing stands still for good. A
+  copy in a stream counts for neither: it's in a log, not in memory. The same holds for every
+  message while the server is short of memory or disk. The queue they wait in says so
+  (`messages_leaving_wait`). They take no room from messages that come in, but a message published to
+  a queue that has more of them than it may hold (and more than 1,024) waits too, up to five seconds.
+  If the queue is deleted, those that still wait are in memory until they've left.
+- A message that couldn't be stored isn't kept once its sender has been told so: it's sent again.
+  A duplicate (`x-message-deduplication`, on a queue or an exchange) is confirmed when the first one
+  is stored, and one that couldn't be stored makes nothing a duplicate.
+- A dead letter that leads nowhere or that a full queue refuses is dropped, as in RabbitMQ: it's
+  logged and counted. With `x-dead-letter-strategy: at-least-once` (a quorum queue with
+  `x-overflow: reject-publish`) it stays and is tried again. It counts towards the queue's length, and
+  the queue doesn't expire before it has left. With another queue type or overflow the strategy is
+  at-most-once, as in RabbitMQ.
 
 - classic and quorum queues share one engine; quorum adds delivery limits (default 20, like
   RabbitMQ 4), persists every message and tracks `x-delivery-count`.
@@ -175,7 +211,9 @@ Idle should cost nothing, at three levels:
   `--queues-vhost-publish-bytes-rate` by default, or its `max-publish-rate` and
   `max-publish-bytes-rate` limits). It is a token bucket one second deep that publishers may
   overdraw and then wait off, which slows the busy tenant's channels and, through TCP, its
-  clients, instead of everyone's.
+  clients, instead of everyone's. What its messages do by themselves counts too, and has a pace
+  without any limit set ("Queue engine"). So do the copies of a message published to more than 100
+  queues at once.
 - **A broker** with no client connections, no HTTP request in the last 10 s and no running
   shovel, federation link or webhook is *quiet* (`Broker::is_quiet`). Its background loops
   (rate samplers, metering, memory and disk alarms) park until a client arrives, so a quiet

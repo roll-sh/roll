@@ -450,12 +450,16 @@ pub struct PreviewRedis {
     pub parent_id: Option<String>,
 }
 
+/// What stands in place of the reason of a failure for who can read the repo but not write to it.
+pub const WHY_IS_FOR_WRITERS: &str = "People who can write to the repository see why.";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Preview {
     pub state: PreviewState,
     pub url: Option<String>,
     pub postgres: Option<PreviewPostgres>,
     pub redis: Option<PreviewRedis>,
+    /// Why it failed, with what the app printed last: only for who can write to the repo.
     pub error: Option<String>,
     pub created_at: i64,
     /// A preview environment of the change's workspace project (roll previews,
@@ -490,6 +494,12 @@ impl Preview {
             None => self.state == PreviewState::Failed,
         };
         failed.then(|| self.environment.as_ref().and_then(|e| e.head.as_deref()).unwrap_or(""))
+    }
+
+    /// What its `error` says to who can read the repo but not write to it ([`crate::Code::seen_by`]).
+    pub(crate) fn error_for_readers(&self) -> String {
+        let what = if self.failed_at().is_some() { "This preview failed." } else { "Not all of this preview worked." };
+        format!("{what} {WHY_IS_FOR_WRITERS}")
     }
 
     /// The head whose visual change waits for someone to accept it.
@@ -535,6 +545,11 @@ pub struct PreviewEnvironment {
     /// `updating`, `failed` or `deleting`.
     pub state: String,
     pub services: Vec<PreviewServiceLink>,
+    /// Whether anybody who has its address opens it (`access: public`). One that needs its link's
+    /// token or a sign-in isn't, nor one whose record doesn't say (from before 2026-12-25): what its
+    /// pages say then stays off a public repo ([`Preview::hide_values`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub open: bool,
     /// The page the change is about, a path of the first service's (roll previews checked it;
     /// still host text to whatever writes it somewhere): where the pull request's link lands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1074,7 +1089,7 @@ pub struct PreviewServedSecret {
 }
 
 /// Error groups the branch's preview doesn't have: how many, and the most frequent few. A title
-/// is the preview's code's words (untrusted, masked).
+/// is the preview's code's words (untrusted, masked), empty for who may be anybody.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PreviewNewErrors {
     pub branch: String,
@@ -1085,6 +1100,7 @@ pub struct PreviewNewErrors {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PreviewNewError {
     pub service: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub title: String,
 }
 
@@ -1595,6 +1611,11 @@ pub struct Change {
     pub labels: Vec<String>,
     pub checks: Vec<Check>,
     pub preview: Option<Preview>,
+    /// What the project's `teardown` said when it failed as the change's preview went (its exit code
+    /// and its output's tail, the change's code's words). Who can't write to the repo is only told
+    /// that it failed ([`WHY_IS_FOR_WRITERS`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_teardown: Option<String>,
     /// What holds it under its project's previews rules while it has no preview environment.
     #[serde(skip)]
     pub preview_hold: Option<PreviewHold>,

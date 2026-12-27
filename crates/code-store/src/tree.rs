@@ -3,8 +3,8 @@
 use crate::git::{self, TreeEntry};
 use crate::ids::Oid;
 use crate::model::{FileChange, Mode};
-use crate::path::RepoPath;
-use crate::{EMPTY_TREE, Store};
+use crate::path::{MAX_DEPTH, MAX_PATH, RepoPath};
+use crate::{EMPTY_TREE, Store, invalid};
 use bytes::Bytes;
 use code_sql::{OptionalExtension, params};
 use std::collections::{BTreeMap, HashMap};
@@ -50,6 +50,64 @@ pub(crate) struct Change {
     pub path: RepoPath,
     pub old: Option<TreeEntry>,
     pub new: Option<TreeEntry>,
+}
+
+/// The most entries one comparison looks at, both trees counted.
+const MAX_ENTRIES: usize = 4_000_000;
+/// The most one comparison's changes take ([`change_bytes`]), and what's added up from several:
+/// some 600,000 files.
+pub const MAX_CHANGES_BYTES: usize = 512 << 20;
+
+/// About what one changed file takes: its row and its path, here and in the changeset, and what
+/// applying it takes per folder.
+pub fn change_bytes(path: &RepoPath) -> usize {
+    512 + 2 * path.as_str().len() + 48 * path.components().count()
+}
+
+/// A comparison went past what its caller asked for ([`Store::compare_within`]).
+#[derive(Debug, thiserror::Error)]
+#[error("more differs than was asked for")]
+pub(crate) struct Past;
+
+/// What a comparison of two trees found.
+#[derive(Default)]
+pub(crate) struct Changes {
+    /// Where to stop before a comparison's own limits: these bytes, and an entry for every 64 of
+    /// them.
+    within: Option<usize>,
+    pub files: Vec<Change>,
+    /// Folders gone into.
+    pub folders: usize,
+    entries: usize,
+    /// What the files take ([`change_bytes`]).
+    pub bytes: usize,
+}
+
+impl Changes {
+    fn add(&mut self, c: Change) -> anyhow::Result<()> {
+        self.bytes += change_bytes(&c.path);
+        if self.within.is_some_and(|most| self.bytes > most) {
+            return Err(Past.into());
+        }
+        if self.bytes > MAX_CHANGES_BYTES {
+            return Err(too_many());
+        }
+        self.files.push(c);
+        Ok(())
+    }
+
+    fn folder(&mut self, entries: usize) -> anyhow::Result<()> {
+        self.folders += 1;
+        self.entries += 1 + entries;
+        if self.within.is_some_and(|most| self.entries > most / 64) {
+            return Err(Past.into());
+        }
+        if self.entries > MAX_ENTRIES { Err(too_many()) } else { Ok(()) }
+    }
+}
+
+fn too_many() -> anyhow::Error {
+    invalid("too many files differ at once: roll compares about 600,000 at a time")
 }
 
 impl Store {
@@ -222,11 +280,16 @@ impl Store {
     }
 
     /// File-level differences from `old` to `new` (None = empty), sorted by path. Subtrees
-    /// with equal ids are skipped without being read.
-    pub(crate) fn diff_trees(&self, repo: &str, old: Option<Oid>, new: Option<Oid>, overlay: &Overlay) -> anyhow::Result<Vec<Change>> {
-        let mut out = Vec::new();
+    /// with equal ids are skipped without being read. Refused past what one comparison may take.
+    pub(crate) fn diff_trees(&self, repo: &str, old: Option<Oid>, new: Option<Oid>, overlay: &Overlay) -> anyhow::Result<Changes> {
+        self.diff_trees_within(repo, old, new, overlay, None)
+    }
+
+    /// [`diff_trees`](Self::diff_trees), ending with [`Past`] once it takes more than `within`.
+    pub(crate) fn diff_trees_within(&self, repo: &str, old: Option<Oid>, new: Option<Oid>, overlay: &Overlay, within: Option<usize>) -> anyhow::Result<Changes> {
+        let mut out = Changes { within, ..Default::default() };
         self.diff_dir(repo, old, new, "", overlay, &mut out)?;
-        out.sort_by(|a, b| a.path.cmp(&b.path));
+        out.files.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(out)
     }
 
@@ -237,10 +300,14 @@ impl Store {
         new: Option<Oid>,
         prefix: &str,
         overlay: &Overlay,
-        out: &mut Vec<Change>,
+        out: &mut Changes,
     ) -> anyhow::Result<()> {
         if old == new {
             return Ok(());
+        }
+        // A folder keeps to a path's limits by itself: it may hold no file.
+        if prefix.len() > MAX_PATH || prefix.split('/').count() > MAX_DEPTH {
+            return Err(invalid(format!("a folder's path is at most {MAX_PATH} bytes and {MAX_DEPTH} folders deep")));
         }
         let load = |t: Option<Oid>| -> anyhow::Result<Arc<Vec<TreeEntry>>> {
             match t {
@@ -249,12 +316,12 @@ impl Store {
             }
         };
         let (a, b) = (load(old)?, load(new)?);
+        out.folder(a.len() + b.len())?;
         let amap: HashMap<&[u8], &TreeEntry> = a.iter().map(|e| (e.name.as_ref(), e)).collect();
         let bmap: HashMap<&[u8], &TreeEntry> = b.iter().map(|e| (e.name.as_ref(), e)).collect();
         let join = |name: &str| if prefix.is_empty() { name.to_string() } else { format!("{prefix}/{name}") };
-        let emit = |path: String, old: Option<&TreeEntry>, new: Option<&TreeEntry>, out: &mut Vec<Change>| -> anyhow::Result<()> {
-            out.push(Change { path: RepoPath::new(path)?, old: old.cloned(), new: new.cloned() });
-            Ok(())
+        let emit = |path: String, old: Option<&TreeEntry>, new: Option<&TreeEntry>, out: &mut Changes| -> anyhow::Result<()> {
+            out.add(Change { path: RepoPath::new(path).map_err(|e| invalid(e.to_string()))?, old: old.cloned(), new: new.cloned() })
         };
         for e in a.iter() {
             let other = bmap.get(e.name.as_ref()).copied();
@@ -299,29 +366,31 @@ impl Store {
         seen: &mut std::collections::HashSet<Oid>,
         out: &mut Vec<(Oid, crate::Kind)>,
     ) -> anyhow::Result<()> {
-        if old == Some(new) || !seen.insert(new) {
-            return Ok(());
-        }
-        out.push((new, crate::Kind::Tree));
         let overlay = Overlay::default();
-        let b = self.load_tree(repo, &new, &overlay)?;
-        let a = match old {
-            Some(o) => self.load_tree(repo, &o, &overlay)?,
-            None => Arc::new(Vec::new()),
-        };
-        let amap: HashMap<&[u8], &TreeEntry> = a.iter().map(|e| (e.name.as_ref(), e)).collect();
-        for e in b.iter() {
-            let prev = amap.get(e.name.as_ref()).copied();
-            // A gitlink names a foreign object. Unlike an ordinary file,
-            // it does not prove that the receiver already has these bytes.
-            if prev.is_some_and(|p| p.oid == e.oid && p.file_mode() != Some(Mode::Gitlink)) {
+        let mut stack = vec![(old, new)];
+        while let Some((old, new)) = stack.pop() {
+            if old == Some(new) || !seen.insert(new) {
                 continue;
             }
-            if e.is_tree() {
-                let old_sub = prev.filter(|p| p.is_tree()).map(|p| p.oid);
-                self.new_objects(repo, old_sub, e.oid, seen, out)?;
-            } else if e.file_mode() != Some(Mode::Gitlink) && seen.insert(e.oid) {
-                out.push((e.oid, crate::Kind::Blob));
+            out.push((new, crate::Kind::Tree));
+            let b = self.load_tree(repo, &new, &overlay)?;
+            let a = match old {
+                Some(o) => self.load_tree(repo, &o, &overlay)?,
+                None => Arc::new(Vec::new()),
+            };
+            let amap: HashMap<&[u8], &TreeEntry> = a.iter().map(|e| (e.name.as_ref(), e)).collect();
+            for e in b.iter() {
+                let prev = amap.get(e.name.as_ref()).copied();
+                // A gitlink names a foreign object. Unlike an ordinary file,
+                // it does not prove that the receiver already has these bytes.
+                if prev.is_some_and(|p| p.oid == e.oid && p.file_mode() != Some(Mode::Gitlink)) {
+                    continue;
+                }
+                if e.is_tree() {
+                    stack.push((prev.filter(|p| p.is_tree()).map(|p| p.oid), e.oid));
+                } else if e.file_mode() != Some(Mode::Gitlink) && seen.insert(e.oid) {
+                    out.push((e.oid, crate::Kind::Blob));
+                }
             }
         }
         Ok(())

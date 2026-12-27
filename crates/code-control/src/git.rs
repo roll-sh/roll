@@ -62,6 +62,11 @@ impl GitAdapter {
             Err(e) => Err(internal(e)),
         }
     }
+
+    /// Whether `path` is a name its repo was renamed or moved away from.
+    fn moved(&self, path: &str) -> bool {
+        path.split_once('/').is_some_and(|(owner, name)| matches!(self.code.find_repo(owner, name), Err(Error::Moved(_))))
+    }
 }
 
 fn internal(e: impl std::fmt::Display) -> GitError {
@@ -133,7 +138,13 @@ impl GitBackend for GitAdapter {
         }
         // rolld's gate decided this request for a scoped token (docs/permissions.md): fetch is code
         // read, push write, deploy to the default branch. It pushes as the token.
+        // It decided by the name in the URL, so a name the repo was moved away from opens nothing:
+        // the rules on its name now were never asked (the API's routes answer such a name 301).
+        // What it's called now isn't said: the gate didn't say this token may know.
         if let Some(c) = credentials.filter(|c| c.vouched) {
+            if self.moved(repo) {
+                return Err(GitError::Forbidden(format!("{repo} was renamed, and a token reaches a repo by the name it has now: point the remote at it (git remote set-url)")));
+            }
             self.repo(repo)?;
             return Ok(Some(c.username.clone()));
         }

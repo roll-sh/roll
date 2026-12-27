@@ -44,6 +44,10 @@ pub struct Hop {
     /// The client (from the PROXY header on the first node).
     pub client: SocketAddr,
     pub sni: Option<String>,
+    /// Who the connection signed in as on the first node, where the owner has to know (Kafka: the
+    /// key's name, never its secret). A node from before this field says nothing.
+    #[serde(default)]
+    pub login: Option<String>,
     /// Splices before this one: a node the tenant moved away from while the connection was on
     /// its way passes it on to the new owner, a bounded number of times.
     #[serde(default)]

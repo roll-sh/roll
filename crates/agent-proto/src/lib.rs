@@ -11,6 +11,13 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// The version `roll` says it is (`roll --version`, a machine's hello): a release's own, which
+/// release-cli.yml gives from the tag as `ROLL_RELEASE`, else the workspace's.
+pub const VERSION: &str = match option_env!("ROLL_RELEASE") {
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
 /// Version of the daemon ↔ relay protocol. The relay refuses a `hello` with a different major.
 pub const PROTOCOL: u32 = 1;
 
@@ -112,6 +119,12 @@ impl ProviderId {
     /// (docs/code/bots.md, "Its own sandbox"), so what it reads from the web goes through roll's
     /// tools, which lower it first.
     pub fn turns_web_off(&self) -> bool {
+        matches!(self.0.as_str(), "claude" | "codex")
+    }
+    /// Whether the daemon can start this provider without a checkout's own settings, hooks, MCP
+    /// servers and instructions (Claude Code and Codex): only these get a checkout from a roll bot
+    /// (docs/code/bots.md §7.1). Named one by one, so an agent nobody looked at is a no.
+    pub fn leaves_checkout_config(&self) -> bool {
         matches!(self.0.as_str(), "claude" | "codex")
     }
 }
@@ -1314,13 +1327,21 @@ pub mod feature {
     /// first. The relay sends an agent's fork, message or edit of a `full_access` thread only to a
     /// daemon that names it.
     pub const AGENT_CEILING: &str = "thread.agent_ceiling";
+    /// `thread.create`'s `guide`, and what it stands for: a roll bot's threads, the agents and forks
+    /// of its turns and theirs start without the checkout's own config, and only on a provider that
+    /// can ([`super::ProviderId::leaves_checkout_config`]). The relay sends a bot's threads, forks and
+    /// messages only to a daemon that names it (docs/code/bots.md §7.1).
+    pub const BOT_NO_PROJECT_CONFIG: &str = "bot.no_project_config";
+    /// Not a field: a bot's sessions run without their provider's own memory (docs/code/bots.md
+    /// §7.8).
+    pub const BOT_NO_MEMORY: &str = "bot.no_memory";
     /// It says what the machine is using (`DaemonFrame::Usage`).
     pub const USAGE: &str = "machine.usage";
     /// Not a field: it finds and clears what its tools can make again (`disk.look`,
     /// `disk.clear`). Only a daemon on Linux names it, so it isn't in [`ALL`].
     pub const DISK: &str = "machine.disk";
     /// Every feature this build's daemon has.
-    pub const ALL: &[&str] = &[BOT_MORE_MCP, BOT_RUNTIME_MODE, BOT_LOWER, AGENT_CEILING, USAGE];
+    pub const ALL: &[&str] = &[BOT_MORE_MCP, BOT_RUNTIME_MODE, BOT_LOWER, AGENT_CEILING, BOT_NO_PROJECT_CONFIG, BOT_NO_MEMORY, USAGE];
     /// Not a field: this daemon runs agents as a user of their own that can't read its data
     /// (docs/code/agents.md, "Two users"). Only a daemon that switched users names it, so it isn't
     /// in [`ALL`]; the relay lets a bot's turn run in `full_access` only where it's named.
@@ -2311,6 +2332,11 @@ pub enum Command {
         /// thread is that turn's, and `bot.lower` for the turn lowers it too.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bot_turn: Option<String>,
+        /// A roll bot made it (the relay sets it, never the caller): the project's own
+        /// instructions from its default branch, empty when there are none. Its provider starts
+        /// without the checkout's own config, as a bot's turn does, and is given these instead.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guide: Option<String>,
     },
     /// Start a roll bot's turn (docs/code/bots.md §5.2, §7.1): a thread as `thread.create`
     /// makes one, in its own worktree on `branch` (made from the project's HEAD when the
@@ -3155,7 +3181,7 @@ pub enum Delta {
 
 /// What a machine is using right now (docs/code/agents.md, "Usage"): sent every few seconds while
 /// it's connected, shown live and never stored.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachineUsage {
     /// Percent of all its CPUs since the last one (0 to 100).
     pub cpu: u8,
@@ -3167,6 +3193,22 @@ pub struct MachineUsage {
     /// What the daemon last cleared by itself as the disk was about to be full.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleared: Option<DiskFreed>,
+    /// What listens on a sandbox and may be a page to open (docs/code/agents.md, "Previews"),
+    /// lowest port first, at most [`MAX_PORTS`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<ListeningPort>,
+}
+
+/// Ports one [`MachineUsage`] names at most.
+pub const MAX_PORTS: usize = 32;
+
+/// A port something on the machine listens on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListeningPort {
+    pub port: u16,
+    /// The program that listens (`node`), at most 32 characters; empty when it can't be told.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
 }
 
 /// Room a sandbox's daemon made by itself (docs/code/agents.md, "Room on the disk").
@@ -3213,6 +3255,10 @@ impl MachineUsage {
         self.cpu = self.cpu.min(100);
         for g in [&mut self.memory, &mut self.disk].into_iter().flatten() {
             g.used = g.used.min(g.total);
+        }
+        self.ports.truncate(MAX_PORTS);
+        for p in &mut self.ports {
+            p.name = p.name.chars().filter(|c| !c.is_control()).take(32).collect();
         }
         self
     }
@@ -3411,6 +3457,14 @@ pub struct SandboxInfo {
     /// Its disk, where that can get larger (roll's own machines).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk: Option<SandboxDisk>,
+    /// Where what listens on its ports opens in a browser (docs/code/agents.md, "Previews"):
+    /// `https://sbx-<machine>-{port}.roll.site`, `{port}` being the port. Unset where the server
+    /// has no domain for them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+    /// The ports anyone with that address may open; the rest open only for its owner's people.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub public_ports: Vec<u16>,
 }
 
 /// A sandbox's disk: how large it is, and how large it gets by itself as it runs low

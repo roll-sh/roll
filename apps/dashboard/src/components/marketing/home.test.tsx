@@ -1,7 +1,8 @@
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
 import { MarkStateProvider } from "@/components/mark-state";
 import { PRODUCTS, productHref } from "@/lib/marketing";
+import { AgentSetup } from "./agent-setup";
 import { Bento } from "./bento";
 import { CiPrice } from "./ci-price";
 import { PreviewChat } from "./preview-chat";
@@ -14,6 +15,16 @@ test("the homepage lists every product together, starting with app hosting", () 
   const destinations = screen.getAllByRole("link").map((link) => link.getAttribute("href"));
   expect(destinations[0]).toBe(productHref("apps"));
   expect(destinations.sort()).toEqual(PRODUCTS.map((p) => productHref(p.slug)).sort());
+});
+
+test("the prompt for a coding agent is one click to copy", async () => {
+  const writeText = vi.fn((_: string) => Promise.resolve());
+  vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+  render(<AgentSetup className="" />);
+  fireEvent.click(screen.getByRole("button", { name: /Set up with AI/ }));
+  await waitFor(() => expect(screen.getByText("Prompt copied")).not.toHaveClass("invisible"));
+  expect(writeText).toHaveBeenCalledWith("Read https://roll.sh/SKILL.md and set me up on roll.");
+  vi.unstubAllGlobals();
 });
 
 test("asking the bot changes the preview once it has pushed, and it lands when you say so", () => {

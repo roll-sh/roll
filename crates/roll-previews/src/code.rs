@@ -263,8 +263,10 @@ impl CodeSource {
                 id: p.id.clone(),
                 slug: p.slug.clone(),
                 state: p.state.as_str().to_string(),
-                // What there is to open: a worker has no URL.
+                // As its pictures' links: `link` and `team` ask for something first.
+                open: s.access == crate::settings::Access::Public,
                 page: p.page.clone(),
+                // What there is to open: a worker has no URL.
                 services: p
                     .services
                     .iter()
@@ -857,14 +859,16 @@ impl Source for CodeSource {
 
     fn git_report_body(&self, p: &Preview, s: &Settings, deleted: Option<Option<&str>>) -> Option<crate::ports::GitReportBody> {
         let marker = format!("<!-- roll-preview:{} -->", p.id);
+        // Whether a repo that isn't roll code's is public isn't known here.
+        let anybody = code_control::github::CommentReaders::Anybody;
         if let Some(teardown) = deleted {
-            return Some(crate::ports::GitReportBody { state: None, description: String::new(), target_url: None, comment: code_control::github::preview_comment_for(None, &marker, teardown) });
+            return Some(crate::ports::GitReportBody { state: None, description: String::new(), target_url: None, comment: code_control::github::preview_comment_for(None, anybody, None, &marker, teardown.is_some()) });
         }
         let summary = self.summary(p, s);
         let (state, _, description) = code_control::github::preview_states(Some(&summary));
         let env = summary.environment.as_ref();
         let target_url = env.and_then(|e| e.services.first().map(|x| x.url.clone()).filter(|u| !u.is_empty())).or_else(|| env.and_then(|e| e.dashboard_url.clone()));
-        Some(crate::ports::GitReportBody { state: state.map(str::to_string), description, target_url, comment: code_control::github::preview_comment_for(Some(&summary), &marker, None) })
+        Some(crate::ports::GitReportBody { state: state.map(str::to_string), description, target_url, comment: code_control::github::preview_comment_for(Some(&summary), anybody, env.and_then(|e| e.dashboard_url.as_deref()), &marker, false) })
     }
 
     async fn forget(&self, p: &Preview, teardown: Option<&str>) {

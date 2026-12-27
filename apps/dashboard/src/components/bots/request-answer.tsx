@@ -10,7 +10,8 @@ import { errorText } from "@/lib/error-text";
 import { Busy } from "./session-parts";
 import { dropInboxItem } from "@/lib/bots-inbox";
 import { afterManage, afterPlaced, putTeamAnswer } from "@/lib/bots-team";
-import { isPlatformAsk, PlatformWords, useMayAnswer, WaitsFor } from "./platform-card";
+import { DecideThere, isPlatformAsk, OpenRequest, PlatformWords, useMayAnswer, WaitsFor } from "./platform-card";
+import { optionsOf } from "@/lib/bot-platform";
 
 /**
  * A bot's request answered in place, the one way everywhere it shows (Needs you, the session, the
@@ -25,7 +26,7 @@ export function answerError(e: unknown): string {
   if (e instanceof ApiError) {
     const code = (e.body as { code?: string } | null)?.code;
     // The server's own words say what to do: answer again once the home is back, or that it's gone.
-    if (code === "home_offline" || code === "not_sent" || code === "home_gone" || code === "bad_option") return e.message;
+    if (code === "home_offline" || code === "not_sent" || code === "home_gone" || code === "bad_option" || code === "see_it_in_roll") return e.message;
     if (code === "answered") return "Someone answered it already.";
     if (e.status === 410) return "It expired before it was answered.";
     if (e.status === 404) return "It isn't yours to answer any more.";
@@ -123,6 +124,9 @@ export function useAnswer(r: BotRequest, owner: string, onAnswered: (said: strin
   return { request: r, text, setText, busy, error, errorCode, answer, onKey };
 }
 
+/** What a yes is for is all in sight: a long line in a code block wraps, never scrolls away. */
+const whole = "[&_pre]:whitespace-pre-wrap";
+
 /**
  * What it asks. An approval is worded as what it is: what the bot wants to run (the command in
  * mono) or change (its files), and why it says it needs to; a bot's change to another bot that
@@ -151,7 +155,7 @@ export function RequestWords({ request: r, handle, owner, size = "card" }: { req
         <div className="min-w-0">
           <p className={`${head} font-medium text-pretty text-fg`}>{m.title}</p>
           {m.change && <p className="mt-0.5 text-[13px] text-muted">{m.change}</p>}
-          <Markdown source={r.body || "Nothing changes unless you approve."} className="mt-1 text-[12.5px] text-muted" />
+          <Markdown source={r.body || "Nothing changes unless you approve."} className={`mt-1 text-muted ${whole}`} />
         </div>
       </div>
     );
@@ -161,7 +165,7 @@ export function RequestWords({ request: r, handle, owner, size = "card" }: { req
     return (
       <>
         <p className={`${head} font-medium text-pretty text-fg`}>{r.title}</p>
-        {r.body && <Markdown source={r.body} className={`mt-1 text-[13px] text-muted`} />}
+        {r.body && <Markdown source={r.body} className={`mt-1 text-muted ${whole}`} />}
       </>
     );
   const asks = a.command ? `@${handle} wants to run` : a.files.length ? `@${handle} wants to change ${a.files.length === 1 ? "a file" : `${a.files.length} files`}` : `@${handle} asks to go ahead`;
@@ -227,10 +231,11 @@ export function RequestChoices({ answering: x, keys = false, after, size = "card
   };
   // A profile secret is saved from its own field, never by a bare "Save".
   // A connection is answered by signing in on its own card, never by a bare "Connected".
-  const go = r.options.map((o, i) => [o, i] as const).filter(([o]) => (!approval || !DENIALS.has(o.id)) && !(r.profile_secret && o.id === "saved") && !(r.profile_connect && o.id === "connected"));
+  const go = optionsOf(r).map((o, i) => [o, i] as const).filter(([o]) => (!approval || !DENIALS.has(o.id)) && !(r.profile_secret && o.id === "saved") && !(r.profile_connect && o.id === "connected"));
   const no = approval ? r.options.map((o, i) => [o, i] as const).filter(([o]) => DENIALS.has(o.id)) : [];
   return (
     <div className="flex flex-wrap items-center gap-2">
+      {isPlatformAsk(r) && <OpenRequest request={r} className={`inline-flex ${h} items-center rounded-lg text-[12.5px] font-medium transition outline-none focus-visible:ring-2 focus-visible:ring-accent/70 max-sm:min-h-9`} />}
       {go.map(([o, i]) => button(o, i))}
       {no.length > 0 && (
         <span role="group" aria-label="Deny" className="flex flex-wrap items-center gap-2 sm:ml-2 sm:border-l sm:border-line sm:pl-4">
@@ -256,6 +261,7 @@ export function RequestWordsBox({ answering: x, handle, className = "" }: { answ
     return x.error ? (
       <p role="alert" className="mt-2 text-[12px] text-danger">
         {x.error}
+        {r.platform && <DecideThere approval={r.platform.approval} code={x.errorCode} />}
       </p>
     ) : null;
   return (

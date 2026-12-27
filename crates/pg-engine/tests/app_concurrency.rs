@@ -431,6 +431,69 @@ fn notifications_in_commit_order() {
     on_engine(notify_order);
 }
 
+/// An imported snapshot (pg_dump with several jobs) sees its rows by every way to read them,
+/// whatever became of them between the export and the import, whoever searched and pruned since,
+/// and whether the exporter is still there. A GiST index gave 229 of 400 rows: the importer held
+/// back the xmin of the day it came, not the snapshot's.
+async fn imported_snapshot(t: Target) {
+    let one = |r: Vec<tokio_postgres::SimpleQueryMessage>| {
+        r.into_iter()
+            .find_map(|m| match m {
+                tokio_postgres::SimpleQueryMessage::Row(r) => Some((0..r.len()).map(|i| r.get(i).unwrap_or("").to_string()).collect::<Vec<_>>().join("|")),
+                _ => None,
+            })
+            .expect("a row")
+    };
+    let [a, i, w, o] = [t.connect().await, t.connect().await, t.connect().await, t.connect().await];
+    for (index, cond) in [("gist (p)", "p <@ box '((-1,-1),(99,99))'"), ("spgist (p)", "p <@ box '((-1,-1),(99,99))'"), ("btree (n)", "n >= 0")] {
+        for level in ["REPEATABLE READ", "READ COMMITTED"] {
+            for (stays, vacuum) in [(false, false), (true, false), (false, true), (true, true)] {
+                let what = format!("{index}, exporter {level}, stays {stays}, VACUUM {vacuum}");
+                o.batch_execute(&format!(
+                    "DROP TABLE IF EXISTS im; CREATE TABLE im (id int PRIMARY KEY, p point, n int) WITH (autovacuum_enabled = off, fillfactor = 60);
+                     INSERT INTO im SELECT g, point(g % 20, g / 20), 0 FROM generate_series(1, 400) g; CREATE INDEX ON im USING {index}; ANALYZE im"
+                ))
+                .await
+                .unwrap();
+                a.batch_execute(&format!("BEGIN ISOLATION LEVEL {level}; SELECT count(*) FROM im")).await.unwrap();
+                let id = one(a.simple_query("SELECT pg_export_snapshot()").await.unwrap());
+                a.batch_execute("SELECT 1").await.unwrap();
+                w.batch_execute("UPDATE im SET p = point(p[1], p[0] + 1), n = n + 1 WHERE id % 3 = 0").await.unwrap();
+                w.batch_execute("DELETE FROM im WHERE id % 7 = 0").await.unwrap();
+                w.batch_execute("INSERT INTO im SELECT g, point(1, 1), 0 FROM generate_series(501, 520) g").await.unwrap();
+                i.batch_execute(&format!("BEGIN ISOLATION LEVEL REPEATABLE READ; SET TRANSACTION SNAPSHOT '{id}'")).await.unwrap();
+                if !stays {
+                    a.batch_execute("COMMIT").await.unwrap();
+                }
+                // (Whoever finds an entry whose row is dead to everyone marks it so.)
+                o.batch_execute("SET enable_seqscan = off; SET enable_bitmapscan = off").await.unwrap();
+                for _ in 0..3 {
+                    o.batch_execute(&format!("SELECT count(*) FROM im WHERE {cond}")).await.unwrap();
+                }
+                if vacuum {
+                    o.batch_execute("VACUUM im").await.unwrap();
+                }
+                w.batch_execute("UPDATE im SET n = n + 1 WHERE id % 5 = 0").await.unwrap();
+                for by in ["enable_seqscan", "enable_indexscan"] {
+                    i.batch_execute(&format!("RESET ALL; SET enable_bitmapscan = off; SET {by} = off")).await.unwrap();
+                    for c in [cond, "id > 0"] {
+                        let got = one(i.simple_query(&format!("SELECT count(*), sum(n), sum(id) FROM im WHERE {c}")).await.unwrap());
+                        assert_eq!(got, "400|0|80200", "{what}: {by} off, {c}");
+                    }
+                }
+                i.batch_execute("RESET ALL; COMMIT").await.unwrap();
+                a.batch_execute(if stays { "COMMIT" } else { "SELECT 1" }).await.unwrap();
+            }
+        }
+    }
+    o.batch_execute("RESET ALL; DROP TABLE im").await.unwrap();
+}
+
+#[test]
+fn an_imported_snapshot_sees_its_rows() {
+    on_engine(imported_snapshot);
+}
+
 /// The same checks against a reference PostgreSQL (`APPCONC_REF`, `APPCONC_PASSWORD`): it
 /// makes a database `appconc` there and drops it at the end.
 #[test]
@@ -458,7 +521,8 @@ fn against_reference() {
         exclusion_on_conflict(t.clone()).await;
         serializable_transfers(t.clone()).await;
         advisory_leader(t.clone()).await;
-        notify_order(t).await;
+        notify_order(t.clone()).await;
+        imported_snapshot(t).await;
         admin.batch_execute("DROP DATABASE appconc WITH (FORCE)").await.unwrap();
     });
 }

@@ -238,6 +238,17 @@ pub const USER_MAX_GRANTS: usize = 100;
 /// exchanged child ([`Store::create_child`]) only until it ends, since it ends within the hour and
 /// nothing else would ever free its place.
 const COUNTED_GRANTS: &str = "revoked_at IS NULL AND kind <> 'workload' AND (parent IS NULL OR expires_at > ?)";
+
+/// The setting that says which repos the policy's guardrails name (follow.rs).
+const POLICY_REPOS: &str = "policy_repos";
+
+/// The policy and which repos its guardrails name, as they're stored: one read, so they belong together.
+fn policy_texts(c: &code_sql::Conn<'_>) -> Result<(Option<String>, Option<String>)> {
+    let mut all: std::collections::HashMap<String, String> =
+        c.query("SELECT key, value FROM settings WHERE key IN (?, ?)", ["policy", POLICY_REPOS], |r| Ok((r.get(0)?, r.get(1)?)))?.into_iter().collect();
+    Ok((all.remove("policy"), all.remove(POLICY_REPOS)))
+}
+
 /// Room for one more grant of `user`'s (`None`: no person's), inside the write that makes it:
 /// everyone's [`MAX_GRANTS`], and a person's [`USER_MAX_GRANTS`] or the policy's
 /// `max_tokens_per_person` when it's lower (docs/permissions.md, "Caps per person"), the policy
@@ -252,7 +263,9 @@ pub(crate) fn check_room(c: &code_sql::Conn<'_>, user: Option<&str>, now: i64) -
     let Some(u) = user else { return Ok(()) };
     let theirs: i64 = c.query_row(&format!("SELECT COUNT(*) FROM grants WHERE user_id = ? AND {COUNTED_GRANTS}"), params![u, now], |r| r.get(0))?;
     let policy: Option<String> = c.query_row("SELECT value FROM settings WHERE key = 'policy'", (), |r| r.get(0)).optional()?;
-    let cap = policy.and_then(|v| serde_json::from_str::<crate::Policy>(&v).ok()).and_then(|p| p.max_tokens_per_person);
+    // Its one field, so a policy a newer roll stored (which this one can't read whole) still caps.
+    let policy = policy.map(|v| serde_json::from_str::<Value>(&v)).transpose().map_err(|_| crate::guardrails::unsure())?;
+    let cap = policy.and_then(|p| p["max_tokens_per_person"].as_u64()).and_then(|n| u32::try_from(n).ok());
     if let Some(cap) = cap.filter(|n| (*n as usize) < USER_MAX_GRANTS)
         && theirs >= i64::from(cap)
     {
@@ -746,6 +759,9 @@ pub struct Approval {
     /// Why it asked (docs/permissions.md, "Why it asked"): none on approvals made before roll kept it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked_because: Option<crate::decided::AskedBecause>,
+    /// The headers that change what it does ([`crate::carries`]), which it's bound to too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub carries: Vec<crate::carries::Carried>,
 }
 
 /// One action an approval is for, on one resource.
@@ -847,6 +863,8 @@ pub struct Ask<'a> {
     pub unusual: Option<&'a str>,
     /// Why it asks ([`Approval::asked_because`]).
     pub asked_because: crate::decided::AskedBecause,
+    /// What it carries ([`Approval::carries`]).
+    pub carries: &'a [crate::carries::Carried],
 }
 
 /// An approved request runs within this long (and a decided one is shown this long).
@@ -891,6 +909,10 @@ pub struct AuditEvent {
     /// arguments missed a rule's constraint set (`Decided::Unmet`); other kinds of row have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<crate::decided::Decided>,
+    /// How the request ended, when its status doesn't say: roll's own short code
+    /// ([`roll_auth::Outcome`]), never what an upstream wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
 }
 
 /// The window [`Store::failure_jumps`] looks at, and how many server errors in it count.
@@ -988,7 +1010,7 @@ const PRUNE_BATCH: i64 = 5_000;
 const AUDIT_QUEUE: usize = 4_096;
 const AUDIT_BATCH: usize = 512;
 
-pub(crate) const AUDIT_FIELDS: &str = "id, at, grant_id, grant_name, source, tool, method, route, product, action, resource, decision, approval, status, args, ip, duration_ms, client, user_id, connection, rule";
+pub(crate) const AUDIT_FIELDS: &str = "id, at, grant_id, grant_name, source, tool, method, route, product, action, resource, decision, approval, status, args, ip, duration_ms, client, user_id, connection, rule, outcome";
 
 /// Text as a row may hold it: Postgres refuses a NUL (a path can carry `%00`).
 fn text(s: &str) -> code_sql::Value {
@@ -999,7 +1021,7 @@ fn opt(s: &Option<String>) -> code_sql::Value {
     s.as_deref().map_or(code_sql::Value::Null, text)
 }
 
-pub(crate) fn audit_values(e: &AuditEvent) -> [code_sql::Value; 21] {
+pub(crate) fn audit_values(e: &AuditEvent) -> [code_sql::Value; 22] {
     use code_sql::Value::{Int, Null};
     [
         text(&e.id),
@@ -1023,6 +1045,7 @@ pub(crate) fn audit_values(e: &AuditEvent) -> [code_sql::Value; 21] {
         opt(&e.user),
         opt(&e.connection),
         e.rule.as_ref().and_then(|r| serde_json::to_string(r).ok()).map_or(Null, code_sql::Value::Text),
+        opt(&e.outcome),
     ]
 }
 
@@ -1039,7 +1062,7 @@ fn write_audit(db: &Db, key: Option<&crate::audit_chain::AuditKey>, events: &[Au
             let append = |c: &code_sql::Conn<'_>| crate::audit_chain::append(c, key, &rows, None).map(drop);
             return if db.pg_schema().is_some() { db.write_with(code_sql::Isolation::ReadCommitted, append) } else { db.write_unsynced(append) };
         }
-        let marks = format!("({})", vec!["?"; 21].join(", "));
+        let marks = format!("({})", vec!["?"; 22].join(", "));
         let sql = format!("INSERT INTO audit ({AUDIT_FIELDS}) VALUES {}", vec![marks.as_str(); rows.len()].join(", "));
         let args: Vec<code_sql::Value> = rows.iter().flat_map(audit_values).collect();
         db.write_unsynced(|c| {
@@ -1202,7 +1225,7 @@ fn grant_row(r: &code_sql::Row<'_>) -> code_sql::Result<Grant> {
     })
 }
 
-pub(crate) const AUDIT_COLUMNS: &str = "id, at, grant_id, grant_name, source, tool, method, route, product, action, resource, decision, approval, status, args, ip, duration_ms, client, user_id, connection, rule";
+pub(crate) const AUDIT_COLUMNS: &str = "id, at, grant_id, grant_name, source, tool, method, route, product, action, resource, decision, approval, status, args, ip, duration_ms, client, user_id, connection, rule, outcome";
 
 pub(crate) fn audit_row(r: &code_sql::Row<'_>) -> code_sql::Result<AuditEvent> {
     let a: Option<String> = r.get(14)?;
@@ -1229,6 +1252,7 @@ pub(crate) fn audit_row(r: &code_sql::Row<'_>) -> code_sql::Result<AuditEvent> {
         connection: r.get(19)?,
         // A row this version can't read names no rule, rather than failing the page.
         rule: r.get::<_, Option<String>>(20)?.and_then(|j| serde_json::from_str(&j).ok()),
+        outcome: r.get(21)?,
     })
 }
 
@@ -1318,7 +1342,7 @@ fn also_kept(s: &str) -> Vec<roll_auth::scope::Rule> {
 }
 
 const APPROVAL_COLUMNS: &str =
-    "id, grant_id, grant_name, product, action, resource, method, route, path, summary, args, tool, state, reason, created_at, decided_at, decided_by, expires_at, request_hash, environment, scope_path, scope_index, approved_by, also, scope_key, flow, fresh_factors, unusual, asked_because, query";
+    "id, grant_id, grant_name, product, action, resource, method, route, path, summary, args, tool, state, reason, created_at, decided_at, decided_by, expires_at, request_hash, environment, scope_path, scope_index, approved_by, also, scope_key, flow, fresh_factors, unusual, asked_because, query, carries";
 
 fn approval_row(r: &code_sql::Row<'_>) -> code_sql::Result<Approval> {
     let args: Option<String> = r.get(10)?;
@@ -1357,6 +1381,7 @@ fn approval_row(r: &code_sql::Row<'_>) -> code_sql::Result<Approval> {
         unusual: r.get(27)?,
         asked_because: r.get::<_, Option<String>>(28)?.and_then(|s| serde_json::from_str(&s).ok()),
         query: r.get(29)?,
+        carries: r.get::<_, Option<String>>(30)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
     })
 }
 
@@ -1494,6 +1519,10 @@ impl Store {
         if !db.has_column("audit", "rule")? {
             db.add_column("audit", "rule", "TEXT")?;
         }
+        // How it ended, when its status doesn't say (`AuditEvent::outcome`): older rows have none.
+        if !db.has_column("audit", "outcome")? {
+            db.add_column("audit", "outcome", "TEXT")?;
+        }
         // What environment and path a request was about (a remembered approval keeps to them), and
         // who approved it so far (a policy can ask for several people).
         // ...and the route's own rule a lend's approval covers too (`also`).
@@ -1502,9 +1531,10 @@ impl Store {
         // ...and the fresh factor each approver proved, by approver (`fresh_factors`).
         // ...and why it asked (`asked_because`, JSON).
         // ...and the request's query string (`query`), which it was asked for too.
+        // ...and the headers that change what it does (`carries`, JSON).
         // ...and what a flow guard's yes lets through for the guard's hour (`flow_pass`: the call
         // it was asked for, kept when it asked, so spending it never decides what passes).
-        for col in ["environment", "scope_path", "scope_index", "approved_by", "also", "scope_key", "flow", "fresh_factors", "asked_because", "query", "flow_pass"] {
+        for col in ["environment", "scope_path", "scope_index", "approved_by", "also", "scope_key", "flow", "fresh_factors", "asked_because", "query", "carries", "flow_pass"] {
             if !db.has_column("approvals", col)? {
                 db.add_column("approvals", col, "TEXT")?;
             }
@@ -1717,8 +1747,36 @@ impl Store {
 
     /// A setting (JSON), by key: `notify` (where approvals are posted).
     pub fn setting(&self, key: &str) -> Result<Option<Value>> {
-        let v: Option<String> = self.db.read(|c| c.query_row("SELECT value FROM settings WHERE key = ?", [key], |r| r.get(0)).optional())?;
-        Ok(v.and_then(|v| serde_json::from_str(&v).ok()))
+        Ok(self.setting_text(key)?.and_then(|v| serde_json::from_str(&v).ok()))
+    }
+
+    /// [`Store::setting`] as it's stored, for one whose value nobody may take for none when it
+    /// can't be understood (the policy).
+    pub fn setting_text(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.db.read(|c| c.query_row("SELECT value FROM settings WHERE key = ?", [key], |r| r.get(0)).optional())?)
+    }
+
+    /// The policy as it's stored, and which repos its guardrails name (follow.rs), read together.
+    pub fn policy(&self) -> Result<(Option<String>, Option<String>)> {
+        self.db.read(policy_texts)
+    }
+
+    /// Store the policy and which repos its guardrails name, in one write. With `seen`, only while
+    /// both are stored as they were read then: what somebody wrote meanwhile stays.
+    pub fn set_policy(&self, p: &crate::Policy, seen: Option<(&str, Option<&str>)>) -> Result<()> {
+        let (policy, repos) = (json!(p).to_string(), json!(*p.repos).to_string());
+        self.db.write(|c| {
+            if let Some((policy, repos)) = seen {
+                let stored = policy_texts(c)?;
+                if (stored.0.as_deref(), stored.1.as_deref()) != (Some(policy), repos) {
+                    return Ok::<_, Error>(());
+                }
+            }
+            for (key, value) in [("policy", &policy), (POLICY_REPOS, &repos)] {
+                c.execute("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", params![key, value])?;
+            }
+            Ok(())
+        })
     }
 
     /// Claim `day` for a once-a-day job named `key`: true for the first caller of the day, on any
@@ -3078,7 +3136,7 @@ impl Store {
     /// this route's, about `resource` or what's under it (after `sep`).
     pub fn replay_rows(&self, since: i64, grants: Option<&[String]>, route: Option<(&str, &str, char)>, limit: usize) -> Result<Vec<crate::simulate::Replayed>> {
         let mut sql = String::from(
-            "SELECT id, at, grant_id, user_id, source, method, route, product, action, resource, decision FROM audit WHERE at >= ? AND source IN ('api', 'mcp', 'session') AND method <> '' AND product IS NOT NULL AND action IS NOT NULL",
+            "SELECT id, at, grant_id, user_id, source, method, route, product, action, resource, decision, CASE WHEN route LIKE '%/v1/tasks/batch' THEN args END FROM audit WHERE at >= ? AND source IN ('api', 'mcp', 'session') AND method <> '' AND product IS NOT NULL AND action IS NOT NULL",
         );
         let mut args: Vec<code_sql::Value> = vec![code_sql::Value::Int(since)];
         if let Some(ids) = grants {
@@ -3101,6 +3159,7 @@ impl Store {
         args.push(code_sql::Value::Int(limit as i64));
         Ok(self.db.read(|c| {
             c.query(&sql, args.as_slice(), |r| {
+                let args: Value = r.get::<_, Option<String>>(11)?.and_then(|a| serde_json::from_str(&a).ok()).unwrap_or_default();
                 Ok(crate::simulate::Replayed {
                     id: r.get(0)?,
                     at: r.get(1)?,
@@ -3113,6 +3172,8 @@ impl Store {
                     action: r.get(8)?,
                     resource: r.get(9)?,
                     decision: r.get(10)?,
+                    names: args["names"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect(),
+                    more: args["more"].as_u64().is_some(),
                 })
             })
         })?)
@@ -3639,6 +3700,7 @@ impl Store {
                     user: None,
                     connection: None,
                     rule: None,
+                    outcome: None,
                 });
                 Err(Error::OAuth("invalid_grant", "this refresh token was just used: use the tokens that answer gave".into()))
             }
@@ -3670,6 +3732,7 @@ impl Store {
                     user: None,
                     connection: None,
                     rule: None,
+                    outcome: None,
                 });
                 Err(Error::OAuth("invalid_grant", "this refresh token was already used, so the connection was revoked: connect again".into()))
             }
@@ -3717,7 +3780,7 @@ fn insert_approval(c: &code_sql::Conn<'_>, id: &str, a: &Ask<'_>, now: i64) -> R
         return Err(Error::TooMany("this token has 50 approvals waiting: decide some first".into()));
     }
     c.execute(
-        &format!("INSERT INTO approvals ({APPROVAL_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL, NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL, ?, ?, ?)"),
+        &format!("INSERT INTO approvals ({APPROVAL_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL, NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL, ?, ?, ?, ?)"),
         params![
             id,
             a.grant.id,
@@ -3744,7 +3807,8 @@ fn insert_approval(c: &code_sql::Conn<'_>, id: &str, a: &Ask<'_>, now: i64) -> R
             a.flow,
             a.unusual,
             serde_json::to_string(&a.asked_because).ok(),
-            a.query
+            a.query,
+            (!a.carries.is_empty()).then(|| serde_json::to_string(a.carries).ok()).flatten()
         ],
     )?;
     if let Some(pass) = a.flow_pass {

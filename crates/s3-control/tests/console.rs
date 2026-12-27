@@ -28,7 +28,7 @@ async fn start() -> T {
     tokio::spawn(async move { s3_server::serve(s3_listener, server).await.unwrap() });
     let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api = format!("http://127.0.0.1:{}", api_listener.local_addr().unwrap().port());
-    tokio::spawn(async move { axum::serve(api_listener, s3_control::api::router(control)).await.unwrap() });
+    tokio::spawn(async move { axum::serve(api_listener, s3_control::api::router(control).layer(axum::Extension(roll_auth::Unheld))).await.unwrap() });
     T { api, store, http: Client::new(), _dir: dir }
 }
 
@@ -115,7 +115,9 @@ async fn signed_in_users_act_as_themselves() {
     let accounts = t.call("GET", "/v1/storage/accounts", None, None).await.1;
     assert_eq!(accounts[0]["alias"], "dash-co", "the account view shows its alias");
 
-    // Signing in.
+    // Signing in. What anybody may send there is small.
+    let (s, _) = t.call("POST", "/v1/storage/console/signin", None, Some(json!({"account": "dash-co", "user": "alice", "password": "x".repeat(70 << 10)}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
     let (s, v) = t.call("POST", "/v1/storage/console/signin", None, Some(json!({"account": "dash-co", "user": "alice", "password": "wrong-Horse-9"}))).await;
     assert_eq!((s, v["code"].as_str()), (StatusCode::UNAUTHORIZED, Some("InvalidCredentials")));
     let (s, v) = t.call("POST", "/v1/storage/console/signin", None, Some(json!({"account": "dash-co", "user": "alice", "password": "Correct-Horse-9"}))).await;

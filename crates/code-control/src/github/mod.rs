@@ -28,7 +28,8 @@ pub(crate) mod reviews;
 pub(crate) mod sync;
 mod verdict;
 
-pub use notify::{preview_comment_for, preview_states};
+pub(crate) use notify::readers_on_host;
+pub use notify::{CommentReaders, preview_comment_for, preview_states};
 pub use reconcile::Reconciled;
 pub use sync::webhook;
 
@@ -463,6 +464,20 @@ pub(crate) fn marks(code: &Code, keys: &[String]) -> Result<std::collections::Ha
         out.extend(code.db.sql().query(&format!("SELECT key, value FROM github_marks WHERE key IN ({list})"), args, |r| Ok((r.get(0)?, r.get(1)?)))?);
     }
     Ok(out)
+}
+
+/// The mark that keeps what the teardown of a change's preview said when it failed.
+pub(crate) fn teardown_key(change: &str) -> String {
+    format!("pv-teardown:{change}")
+}
+
+/// What the teardown of a change's preview said when it failed, while the change has no preview
+/// (`Code::report_environment_gone`).
+pub(crate) fn failed_teardown(code: &Code, c: &crate::model::Change, reads: &crate::change_reads::Reads) -> Result<Option<String>> {
+    if c.preview.is_some() {
+        return Ok(None);
+    }
+    Ok(reads.mark(code, &teardown_key(&c.id))?.filter(|said| !said.is_empty()))
 }
 
 pub(crate) fn set_mark(code: &Code, key: &str, value: &str) -> Result<()> {

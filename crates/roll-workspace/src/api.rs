@@ -26,6 +26,8 @@ struct Caller {
     grant: Option<roll_auth::Grant>,
     session: Option<roll_auth::Grant>,
     ip: Option<String>,
+    /// What a guardrail keeps where it is, from rolld's gate.
+    fixed: roll_auth::Fixed,
 }
 
 impl<St: Send + Sync> FromRequestParts<St> for Caller {
@@ -38,6 +40,7 @@ impl<St: Send + Sync> FromRequestParts<St> for Caller {
             grant: roll_auth::Grant::on(ext).cloned(),
             session: roll_auth::SessionGrant::on(ext).cloned(),
             ip: ext.get::<roll_auth::ClientIp>().map(|c| c.0.to_string()),
+            fixed: roll_auth::Fixed::on(ext),
         })
     }
 }
@@ -65,7 +68,7 @@ impl Caller {
         };
         // An admin's session acts as the operator, everything.
         let grant = self.grant.as_ref().filter(|g| self.user().is_some() || g.kind != roll_auth::GrantKind::Session).map(|g| (*g.scope).clone());
-        Actor { id, user: self.user().map(str::to_string), grant, session: self.session.as_ref().map(|g| (*g.scope).clone()), ip: self.ip.clone() }
+        Actor { id, user: self.user().map(str::to_string), grant, session: self.session.as_ref().map(|g| (*g.scope).clone()), ip: self.ip.clone(), fixed: self.fixed.clone() }
     }
 
 
@@ -103,8 +106,8 @@ pub fn router(ws: Arc<Workspace>) -> Router {
         .route("/v1/workspace/groups/{group}/members/{user}", put(add_group_member).delete(remove_group_member))
         .route("/v1/workspace/roles", get(roles))
         .route("/v1/workspace/invites", get(my_invites))
-        .route("/v1/workspace/invites/{token}/accept", post(accept))
-        .route("/v1/workspace/invites/{token}/decline", post(decline))
+        .route("/v1/workspace/invites/{invite}/accept", post(accept))
+        .route("/v1/workspace/invites/{invite}/decline", post(decline))
         .route("/v1/workspace/projects/{id}/transfer", post(transfer))
         .route("/v1/workspace/shortcuts", get(shortcuts))
         .route("/v1/workspace/shortcuts/{kind}/{ref}", put(add_shortcut).delete(remove_shortcut))
@@ -300,7 +303,7 @@ async fn homes(State(ws): S, me: Caller, Path(id): Path<String>) -> crate::Resul
 async fn place(State(ws): S, me: Caller, Path((id, kind, r#ref)): Path<(String, String, String)>, b: Bytes) -> crate::Result<Response> {
     let kind = Kind::parse(&kind)?;
     let PlaceBody { x, y } = body(&b)?;
-    Ok(Json(blocking(ws, move |ws| ws.place(me.scope(), &id, kind, &r#ref, x, y)).await?).into_response())
+    Ok(Json(blocking(ws, move |ws| ws.place_unless(me.scope(), &id, kind, &r#ref, x, y, &me.fixed)).await?).into_response())
 }
 
 /// Only where cards stand: whoever may do this may not add, take off, rename or connect anything.
@@ -317,7 +320,7 @@ async fn arrange(State(ws): S, me: Caller, Path(id): Path<String>, b: Bytes) -> 
 
 async fn remove(State(ws): S, me: Caller, Path((id, kind, r#ref)): Path<(String, String, String)>) -> crate::Result<StatusCode> {
     let kind = Kind::parse(&kind)?;
-    blocking(ws, move |ws| ws.remove(me.scope(), &id, kind, &r#ref)).await?;
+    blocking(ws, move |ws| ws.remove_unless(me.scope(), &id, kind, &r#ref, &me.fixed)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -504,16 +507,17 @@ async fn my_invites(State(ws): S, me: Caller) -> crate::Result<Response> {
     Ok(Json(blocking(ws, move |ws| ws.my_invites(&user)).await?).into_response())
 }
 
-async fn accept(State(ws): S, me: Caller, Path(token): Path<String>) -> crate::Result<Response> {
+/// `{invite}` is its id (`pin_…`) or the link's token (`rlv_…`).
+async fn accept(State(ws): S, me: Caller, Path(invite): Path<String>) -> crate::Result<Response> {
     let user = me.session_person()?.to_string();
     let ip = me.ip.clone();
-    Ok(Json(blocking(ws, move |ws| ws.accept(&user, &token, ip)).await?).into_response())
+    Ok(Json(blocking(ws, move |ws| ws.accept(&user, &invite, ip)).await?).into_response())
 }
 
-async fn decline(State(ws): S, me: Caller, Path(token): Path<String>) -> crate::Result<StatusCode> {
+async fn decline(State(ws): S, me: Caller, Path(invite): Path<String>) -> crate::Result<StatusCode> {
     let user = me.session_person()?.to_string();
     let ip = me.ip.clone();
-    blocking(ws, move |ws| ws.decline(&user, &token, ip)).await?;
+    blocking(ws, move |ws| ws.decline(&user, &invite, ip)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

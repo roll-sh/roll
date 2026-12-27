@@ -35,6 +35,8 @@ pub struct Broker {
     pub plain: PlainCache,
     /// Connections that haven't signed in yet.
     pub(crate) sign_ins: Arc<SignIns>,
+    /// What's open here with a stream's key, to end when the key is deleted.
+    pub open: crate::open::Open,
     pub(crate) remote: RemoteCache,
     /// Memory for the tail caches of every open partition.
     pub tail_budget: Arc<TailBudget>,
@@ -345,6 +347,7 @@ impl Broker {
             txns: Txns::default(),
             plain: PlainCache::default(),
             sign_ins: Arc::default(),
+            open: Default::default(),
             streams: RwLock::default(),
             flush_tx,
             flush_rx: Mutex::new(Some(flush_rx)),
@@ -590,9 +593,23 @@ impl Broker {
         Ok((cred, secret))
     }
 
-    /// The stream an authenticated SASL user belongs to.
-    pub fn credential(&self, username: &str) -> Option<Credential> {
-        self.store.credential(username).ok().flatten()
+    /// Deletes a stream's API key and ends what's open with it. Whether there was one.
+    pub fn delete_key(&self, stream: &Stream, username: &str) -> Result<bool> {
+        let was = self.store.delete_credential(&stream.id, username).map_err(KafkaError::internal)?;
+        if was {
+            self.open.key_deleted(&stream.id, username);
+        }
+        Ok(was)
+    }
+
+    /// The key `username` names, and with it the stream it belongs to. An error isn't "no such key":
+    /// the catalog can't be asked, and whoever signs in is to try again.
+    pub fn credential(&self, username: &str) -> anyhow::Result<Option<Credential>> {
+        // Postgres takes no NUL in a text and would answer an error: no key has one.
+        if username.contains('\0') {
+            return Ok(None);
+        }
+        self.store.credential(username)
     }
 
     // ── topics ──
@@ -683,7 +700,6 @@ impl Broker {
             m.by_name.remove(&topic.name);
             m.by_id.remove(&topic.id);
         }
-        self.groups.topic_deleted(&stream.id, &topic.name);
         for p in topic.partitions() {
             p.log.lock().unwrap().take();
         }
@@ -985,16 +1001,16 @@ impl Broker {
 
     /// Upload everything that's due (or everything durable, with `force`). Returns chunks written.
     pub async fn upload_once(&self, force: bool) -> usize {
-        self.upload_partitions(self.loaded_partitions(), force).await
+        self.upload_partitions(self.loaded_partitions(), force, self.config.upload.concurrency).await
     }
 
     /// Upload everything one stream's open partitions hold (a handoff).
     pub async fn upload_stream(&self, s: &Arc<Stream>) -> usize {
         let jobs = self.loaded_partitions().into_iter().filter(|(st, _, _, _)| Arc::ptr_eq(st, s)).collect();
-        self.upload_partitions(jobs, true).await
+        self.upload_partitions(jobs, true, self.config.upload.concurrency).await
     }
 
-    async fn upload_partitions(&self, jobs: Vec<Loaded>, force: bool) -> usize {
+    async fn upload_partitions(&self, jobs: Vec<Loaded>, force: bool, at_once: usize) -> usize {
         let cfg = &self.config.upload;
         let jobs = jobs.into_iter().filter(|(_, _, p, _)| !p.uploading.load(Ordering::Acquire));
         let (min, age) = if force { (1, 0) } else { (cfg.min_bytes, cfg.max_age_ms) };
@@ -1013,7 +1029,7 @@ impl Broker {
             p.uploading.store(false, Ordering::Release);
             n
         });
-        futures::stream::iter(futs).buffer_unordered(cfg.concurrency.max(1)).collect::<Vec<_>>().await.into_iter().sum()
+        futures::stream::iter(futs).buffer_unordered(at_once.max(1)).collect::<Vec<_>>().await.into_iter().sum()
     }
 
     async fn upload(&self, s: &Stream, t: &Topic, p: &Partition, log: &Log, plan: &stream_log::UploadPlan) -> anyhow::Result<()> {
@@ -1215,7 +1231,8 @@ impl Broker {
             })
             .await;
         }
-        self.upload_once(true).await;
+        // Few at once: each holds its piece in memory, and at shutdown every product stores its rest.
+        self.upload_partitions(self.loaded_partitions(), true, self.config.upload.concurrency.min(4)).await;
         self.flush_usage();
     }
 }

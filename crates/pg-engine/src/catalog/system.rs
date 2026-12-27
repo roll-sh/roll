@@ -4318,7 +4318,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                     b(ix.valid),
                     b(ix.check_xmin != 0),
                     b(!ix.not_ready),
-                    b(true),
+                    b(!ix.dead),
                     b(ix.replident),
                     vector(DataType::Int2, cols.iter().map(|c| i2(*c)).collect()),
                     vector(

@@ -14,7 +14,9 @@ are listed in [architecture.md](architecture.md#http-api-v1code).
 - Every answer carries `Cache-Control: private, no-cache` unless its route says otherwise: a CDN in
   front caches by a URL's extension and keys on no cookie, so nothing a session reads may be a
   shared cache's. A public repo's blob at a full changeset id is `public, max-age=31536000,
-  immutable` (a private repo's `private, …`).
+  s-maxage=60, proxy-revalidate, immutable`: a browser that read it may keep it, a shared cache asks
+  again after a minute, so one made private is closed there too (a private repo's `private,
+  max-age=31536000, immutable`).
 
 ## Info and names
 
@@ -281,7 +283,7 @@ PATCH  /v1/code/repos/{owner}/{repo} {name?, description?, visibility?, land_pol
        is a 400 that changes nothing of the patch
 DELETE /v1/code/repos/{owner}/{repo} → 204
 POST   /v1/code/repos/{owner}/{repo}/transfer {owner} → Repo   the repo moves to another owner (an org, docs/orgs.md): who
-       manages both (403 otherwise, and to agent tokens), 400 no `owner`, 404 no such owner, 409 the name is taken there;
+       manages both owners (403 otherwise, to who only has `admin` on the org's repos, and to agent tokens), 400 no `owner`, 404 no such owner, 409 the name is taken there;
        the old name answers 301 as a rename's does. Its history, changes and work items go with it
 PUT    /v1/code/repos/{owner}/{repo}/star → 204        the caller stars the repo; again is the same
 DELETE /v1/code/repos/{owner}/{repo}/star → 204        and unstars it; not starred is the same
@@ -605,13 +607,15 @@ Check   = {name, status: "queued" | "running" | "success" | "failure" | "cancell
            diagnosis?: {what, cause, look_at: [{path, why}] /* 5 at most */, model}
              /* a model's read of a failed runner check on a trusted change, with the owner's reviewer on: advice only */}
 Preview = {state: "creating" | "running" | "sleeping" | "failed", url: string | null,
-           postgres: {project_id, branch_id} | null, redis: {db_id, parent_id? /* the database it's a copy of, roll code's own previews */} | null, error: string | null, created_at,
+           postgres: {project_id, branch_id} | null, redis: {db_id, parent_id? /* the database it's a copy of, roll code's own previews */} | null,
+           error: string | null /* why it failed, with what the app printed last; to who can't write to the repo: "This preview failed. People who can write to the repository see why.", or "Not all of this preview worked. …" while it runs */, created_at,
            environment?: {id /* pv_… */, slug, state /* roll previews' Preview.state */,
+                          open?: true /* anybody with its address opens it (access: public). On a public repo, while it isn't, who can't write to the repo reads what its pages say only as that it's so and how many: no flow's why, no text diff's lines, no first or help of a page_a11y issue, pages[].step empty. slower_routes' grew is never there for them */,
                           services: [{name, url, state}], resources: [{kind, parent, ref: string | null, data?: "none" | "masked" | "real" /* what of the parent's data it gets; real: as it is */}],
                           sleeping_usd_month, active_usd_hour, dashboard_url: string | null,
                           github: {comment, status, deployment},
                           head?: string /* the changeset it's for: statuses are about it (after pushes that touched only ignored paths its services run an earlier one) */,
-                          schema_changes?: string[] /* "+ …"/"- …": its Postgres schema against the parents' */,
+                          schema_changes?: string[] /* "+ …"/"- …": its Postgres schema against the parents'; on a public repo, to who can't write to it, "…" for each value (a default, a check, an enum's labels) */,
                           schema_risks?: string[] /* what in them would hurt production when it lands */,
                           schema_overlaps?: [branch, tables[]][] /* other open changes whose schema changes touch the same tables */,
                           release_checks?: "check" | "required" /* the project's rule for its release at each head */,
@@ -621,7 +625,7 @@ Preview = {state: "creating" | "running" | "sleeping" | "failed", url: string | 
                           expires_at?: number /* ms: when it goes (its TTL, or a keep, running out), once a day away */,
                           browser_checks?: [{service, name, state}] /* production's browser checks on this head: pending, passed or failed */,
                           browser_checks_read?: true /* they were read at this head (absent: not yet, which a required rule waits for; read and empty: production has none) */,
-                          served_secrets?: [{key, path}] /* its secret values its pages serve: names and where, never values */,
+                          served_secrets?: [{key, path}] /* its secret values its pages serve: names and where, never values; on a public repo, to who can't write to it, both empty */,
                           skipped?: {pages, stories, first_stories} /* what its screenshot run left out: pages past a run's ten, stories it didn't take (ids are its code's) */,
                           browser_checks_rule?: "check" | "required" /* the project's rule: the roll/browser-checks status; required also a blocker */,
                           sign_off?: {state: 'pending' | 'nobody' | 'waiting' | 'signed', required: boolean, head, signed?: string[], waiting?: string[]} /* the project's sign_off rule (roll previews' "A sign-off from the people you name"): the roll/sign-off status, who signed off on its preview at head and who is still asked, by roll handle */,
@@ -659,6 +663,7 @@ Change  = {id, repo_id, repo /* full name */, number /* per-repo, from 1 */, tit
            draft: bool,
            labels: string[] /* a GitHub pull request's, or set with PATCH; roll previews reads "preview" and "no-preview" */,
            checks: Check[], preview: Preview | null,
+           preview_teardown?: string /* what the project's teardown said when it failed as the preview went; to who can't write to the repo: "People who can write to the repository see why." */,
            landed_as: string | null, conflict: {paths, head} | null,
            ended_at?: number /* when it landed or was closed (set once as it ends, absent while open and on changes that ended before it was kept) */,
            ended_by?: string /* who closed or landed it by hand, by their name now (absent for an agent, the queue, the server) */,
@@ -991,11 +996,13 @@ Receipt    = {repo, change /* number */, id, head, said /* in a line or two */,
                             judged, right /* findings people judged lately in the repo */,
                             paused: bool /* too few were right: roll writes no tests by itself */},
               preview: {url: string | null, against /* the branch compared with */, new_errors,
-                        errors: [{service, title}], slower_routes: [{name, p50_ms, main_p50_ms}],
+                        errors: [{service, title? /* not on a public repo for a caller who can't write to it */}],
+                        slower_routes: [{name, p50_ms, main_p50_ms}],
                         replay: PreviewReplay | null} | null /* null while it wasn't compared */}
 PreviewReplay = {asked, differs /* requests asked of its preview and main's, and how many answered differently */,
                  differ: [{service, method, path, status /* 0: no answer */, main_status,
-                           removed?: string[] /* fields main's JSON answer has and this one hasn't */}] /* 10 at most */}
+                           removed?: string[] /* fields main's JSON answer has and this one hasn't */}] /* 10 at most; empty on a public repo
+                           for a caller who can't write to it */}
 SecondLook = {id, what: "old_tests" | "new_tests", state: "running" | "done" | "failed", changeset, asked_by,
               created_at, finished_at: number | null, error: string | null,
               result: null | {said /* in one line */, found: bool /* something for a person to look at */,
@@ -1757,6 +1764,8 @@ POST   /v1/code/agents/{owner}/bots/{handle}/schedules ScheduledAskInput → 201
        bot, 5 of them one person's), 413 `too_large` (16 KiB).
 PATCH  /v1/code/agents/{owner}/bots/{handle}/schedules/{id} Partial<ScheduledAskInput> → ScheduledAsk
        admin, as a person: the editor becomes its maker; turning it on clears `note`. A bot's turn: only its person's own (404 others).
+       `rev` (the one it was read at): 409 `stale` when it changed since. A paused routine (`untrusted`) whose person saves
+       words of their own with it, in their session, is confirmed by that (bots.md §5.12).
 DELETE /v1/code/agents/{owner}/bots/{handle}/schedules/{id} → 204                     admin, a bot's turn (its person's own); a run under way stops
 POST   /v1/code/agents/{owner}/bots/{handle}/schedules/{id}/run {key} → 201 Turn      admin: runs it now (200 and the same turn for the same `key`).
        409 `schedule_off` when its maker can no longer manage the bot: it turns off, and `note` says why.
@@ -1922,7 +1931,7 @@ Turn    = {id /* btn_… */, session, seq, origin: "mention" | "chat" | "schedul
                                                still going then is "stopped"; at most 16); [] while it runs (`live.agents` has them)
                                                and for a turn that started none. As private as the turn */,
            model: string | null, state: "queued" | "dispatching" | "running" | "waiting" | "held" | "stopping" | "done" | "failed" | "stopped" | "refused",
-           reason: string | null /* no_report, needs_input, stopped, turn_minutes, home_refused, clone_failed; and the credential's and the limits' (Settings, below) */,
+           reason: string | null /* no_report, needs_input, stopped, turn_minutes, home_refused, clone_failed, agent_no_checkout; and the credential's and the limits' (Settings, below) */,
            reason_text: string | null /* the words its end or hold showed (a chat has no tracking comment); null for a plain done
                                         (its time is ended_at − started_at); never "below": "It needs an answer to go on.",
                                         "It reported that it couldn't finish." */,
@@ -2027,8 +2036,17 @@ BotRequest  = {id /* brq_… */, session, turn: string | null, kind: "question" 
                          text: the flow guard asked, or it read an outsider's words */,
                          creates: boolean /* the call makes something */, name: string | null /* what it makes: the body's
                          name, at most 64 characters; never a field that holds a value */, project: string | null /* the
-                         project it goes in, by name */, environment: string | null} | null /* a call on roll's platform that asked its
-                         person (bots.md §5.14): approve or decline decides the approval in roll-access as them */,
+                         project it goes in, by name */, environment: string | null,
+                         partial: boolean /* the card shows less than the call does: `options` holds no yes, and it's answered on
+                         the approvals page */, call: {does: string | null /* what it does, in its tool's words */, method, route,
+                         path /* the route when the path holds more than names */, args /* what it sends, secrets hidden; null
+                         when that's nothing or too long for a card */, size /* of args, in characters */, covers: string |
+                         null /* all one yes covers, when that's more than the thing named */, because: string | null /* why a
+                         guard asks */, carries: {says: string, value?: "…"}[] | null /* the headers that change what
+                         it does (docs/permissions.md, "Approvals") */} | null, into: string | null /* the space it goes into, when that isn't the turn's
+                         own */} | null /* a call on roll's platform that asked its
+                         person (bots.md §5.14): approve or decline decides the approval in roll-access as them; an approve is
+                         409 `see_it_in_roll` once the approval shows less than the request does */,
                manage: {action: "delete" | "access" | "can_lead", bot: string | null /* the bot it would change: its handle (the one it
                         was asked with, once that bot is gone) */, by: string | null /* the bot that asks */,
                         lead: boolean | null /* can_lead: true to lead goals, false to stop; null otherwise */} | null
@@ -2333,10 +2351,11 @@ dashboard_url}`: the repo's workspace project's previews passed that share of th
 columns}]}, dashboard_url}`: how many columns of each of the project's parents its previews masked by
 default (they look like people's data and the rules don't name them), each column counted once
 (docs/previews.md, "Safe by default"); never their names (the repo's readers may not read the
-resource's schema): the dashboard names them. A `preview` event is `{change, preview}`, with `preview: null` once it's gone; a
+resource's schema): the dashboard names them. A `preview` event is `{change, preview}`, with `preview: null` once it's gone
+(a reader's stream has what a reader's `Change` has: never why a preview or its teardown failed); a
 preview environment that went with the project's `teardown` failing adds `teardown` (what the job
-said: its exit code and its output's tail, the change's code's words), and the pull request's
-comment says so too. `became` lists what the update reached that the change's preview wasn't
+said: its exit code and its output's tail, the change's code's words), the change has it as
+`preview_teardown`, and the pull request's comment says that it failed and links to the change. `became` lists what the update reached that the change's preview wasn't
 already at, at that head: `ready` (up; once a push, and again only after it went down, never when
 it wakes from sleep or its screenshot or cost changes), `failed` (once a push: its retries stay
 failed) and `visual_change` (a visual change waits for a review). It's absent when there's nothing new, so an automation that posts "the preview is
@@ -2502,7 +2521,7 @@ GET /v1/code/agents/{owner}/events?threads=…&after=<cursor> → SSE, events na
        event: machine          id: <cursor>   data: {type: "machine", cursor, machine: Machine}
        event: machine_removed  id: <cursor>   data: {type: "machine_removed", cursor, machine: mch_…}
        event: delta            (no id)        data: {type: "delta", machine, delta: Delta}
-       event: usage            (no id)        data: {type: "usage", machine, usage: {cpu, memory?, disk?, cleared? /* {at, bytes}: what its daemon last cleared by itself, as the disk was almost full */}}
+       event: usage            (no id)        data: {type: "usage", machine, usage: {cpu, memory?, disk?, cleared? /* {at, bytes}: what its daemon last cleared by itself, as the disk was almost full */, ports? /* a sandbox's: [{port, name?}], what listens there and may be a page */}}
                                               (what the machine is using now: `cpu` percent of all its
                                               CPUs, `memory` and `disk` {used, total} in bytes; every few
                                               seconds while it's connected, the newest wins)
@@ -2920,6 +2939,14 @@ POST   /v1/code/agents/{owner}/sandboxes/{id}/disk {gb?, max_gb? /* one of them 
        runs low (docs/code/agents.md, "Room on the disk"), at any time. What isn't given stays. 400 neither;
        404 unknown; 409 its disk can't change (disk_max_gb unset), it isn't running or it's changing state;
        422 smaller than it is, or past disk_limit_gb; 503 no room for it now
+PUT    /v1/code/agents/{owner}/sandboxes/{id}/ports/{port} {public: boolean} → Sandbox
+       Whether anyone with its address may open what runs on the port, or only the owner's people (as every port
+       starts; docs/code/agents.md, "Previews"). A person's: 403 for a bot. 400 port 0; 404 unknown; 409 at 32
+       shared ports; 503 without previews.
+POST   /v1/code/sandboxes/visit {to /* the page's URL */, state /* what the preview sent the browser here with */} → {url}
+       A one-use ticket to a page of a sandbox's preview, as the person signed in: url opens it, in the browser it
+       began in, within a minute. 400 not a preview's page; 401; 403 for a token; 404 no such sandbox, or one of an
+       owner they don't manage; 503 without previews.
 DELETE /v1/code/agents/{owner}/sandboxes/{id} → 204 the backend deleted it and its data, and its machine is
        revoked (machine_removed); 202 Sandbox ("deleting") while the backend is still at it (retried).
        Removing a sandbox's machine (DELETE …/machines/{machine}, or `roll agent logout` in it) deletes the
@@ -2949,6 +2976,8 @@ Sandbox = {id /* sbx_… */, name, machine /* mch_… */, size: Size, hourly?: S
            copy_of? /* the sandbox (sbx_…) it was made as a copy of */,
            disk_max_gb? /* how large its disk (size.disk_gb: what it is now) gets by itself; unset where it can't change */,
            disk_limit_gb? /* the largest its memory and plan allow */,
+           preview? /* where its ports open in a browser, with "{port}" for the port; unset without previews */,
+           public_ports: number[] /* those anyone with the address may open */,
            plan_limit?: PlanLimit /* the plan limit behind error, when it was one */}
 PlanLimit = {code: "limit_reached" | "rate_limited" /* 429s: tried again, no sooner than retry_after */
                    | "size_not_allowed" | "account_suspended" /* 403s */ | "spend_cap_reached" /* 402 */,
@@ -2957,7 +2986,8 @@ PlanLimit = {code: "limit_reached" | "rate_limited" /* 429s: tried again, no soo
              account? /* whose plan: org_… or usr_… */, retry_after? /* seconds */}
 SandboxInfo = {local? /* true: in this server's own Docker, as SandboxList.local */, size /* a Size name */, tier /* as Size.tier */, status /* as Sandbox.status */, hourly?: SandboxPrice,
                stopped_reason? /* as Sandbox.stopped_reason */,
-               disk?: {gb, max_gb} /* its size and what it grows to by itself, where that can change */}   (Machine.sandbox)
+               disk?: {gb, max_gb} /* its size and what it grows to by itself, where that can change */,
+               preview?, public_ports? /* as Sandbox's */}   (Machine.sandbox)
 Size = {name /* "standard" */, cpu, memory_gb, disk_gb, tier: "shared" | "vm" /* vm: a microVM with its own kernel (Docker
         runs natively), on the machines backend only; "shared" when a client reads one from before tiers */}
 SandboxPrice = {running: {price_usd /* an hour running */},
@@ -3026,7 +3056,8 @@ GET    /v1/code/agents/{owner}/automations/runs?automation=&status=&before=&limi
 GET    /v1/code/agents/{owner}/automations/runs/{run} → RunDetail {run, event}
        (a run for an issue someone who can't push opened, on a trigger that takes `anyone`'s,
        `trusted_author: false` in its data: `event.data` and `run.event` carry `outside: true`, and
-       so does each such run's `event` in the runs lists, for MCP's lockdown)
+       so does each such run's `event` in the runs lists, for MCP's lockdown). The owner's bot that can't
+       write to the event's repo reads a preview in it as on the change: that it failed, not why
 GET    /v1/code/agents/{owner}/automations/notices?before=&limit= → [Notice]
        the notify steps' notices, newest first (the newest 200 per owner are kept), 50 by default, at most
        200; `before` a notice's `at` (the next page). For a dashboard that wasn't open when they came.

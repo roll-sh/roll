@@ -486,20 +486,21 @@ impl SandboxBackend for Machines {
             body["own_users"] = ROLL_UID.into();
         }
         // Its Docker needs a bridge, and a GitHub job its `sudo`: only servers with roll's guest
-        // kernel take one.
-        let root = self.config.purpose != Purpose::Sandboxes;
-        if root {
+        // kernel take one. It runs on what the sandboxes on its server leave.
+        let ci = self.config.purpose != Purpose::Sandboxes;
+        if ci {
             body["root"] = true.into();
+            body["spare"] = true.into();
         }
         let a = self.call(Method::POST, "/v1/machines", &[], Some(&body), MAX_BODY).await?;
         if !a.status.is_success() {
             return Err(a.error());
         }
-        if root && a.body["root"] != true {
+        if ci && (a.body["root"] != true || a.body["spare"] != true) {
             if let Some(id) = a.body["id"].as_str() {
                 self.delete(check_id(id)?).await?;
             }
-            return Err(BackendError::Permanent("machines is older than roll CI's machines need (no root VMs)".into()));
+            return Err(BackendError::Permanent("machines is older than roll CI's machines need (no root or spare VMs)".into()));
         }
         if two_users && a.body["own_users"] != ROLL_UID && !self.one_user_service.swap(true, Ordering::Relaxed) {
             tracing::warn!("machines doesn't start an image's own users: new sandboxes run as one user, and bots there at auto_edit");

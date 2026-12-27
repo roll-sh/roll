@@ -132,6 +132,7 @@ async fn files_reach_the_provider_without_becoming_part_of_the_saved_prompt_or_c
         attachments: vec![screenshot(0), screenshot(1)],
         orchestrator: false,
         bot_turn: None,
+        guide: None,
     }).await;
     let Reply::Created { id } = reply else { panic!("thread.create: {reply:?}") };
     let session = fake.session(1).await;
@@ -533,6 +534,7 @@ async fn command_ids_are_idempotent() {
         attachments: Vec::new(),
         orchestrator: false,
         bot_turn: None,
+        guide: None,
     };
     let (a, b) = tokio::join!(
         w.host.run("same".into(), "owner".into(), create.clone()),
@@ -920,6 +922,7 @@ async fn accepting_a_plan_leaves_plan_mode() {
             attachments: Vec::new(),
             orchestrator: false,
             bot_turn: None,
+            guide: None,
         })
         .await
     else {
@@ -982,6 +985,7 @@ async fn a_completed_plan_is_ready_until_the_next_run() {
             attachments: Vec::new(),
             orchestrator: false,
             bot_turn: None,
+            guide: None,
         })
         .await
     else {
@@ -1229,6 +1233,7 @@ async fn a_checkout_an_agent_works_in_is_never_pulled_under_it() {
         attachments: Vec::new(),
         orchestrator: false,
         bot_turn: None,
+        guide: None,
     })
     .await
     {
@@ -1293,6 +1298,82 @@ async fn a_project_carries_its_logo_and_its_icon_setting_picks_another() {
         assert!(matches!(refused, Reply::Error(ReplyError { code: ErrorCode::Invalid, .. })), "{refused:?}");
     }
     assert_eq!(record(&state(&host).await).settings.icon, ProjectIcon::Auto);
+}
+
+/// A thread a bot made before the daemon kept that it did goes on without the checkout's own config
+/// after an update, and so does a fork of it: its command's receipt says who made it. A person's
+/// thread is as it was.
+#[tokio::test]
+async fn a_restart_marks_the_threads_bots_made_before() {
+    let codex = manual("codex", false);
+    let w = World::new(vec![codex.clone()]).await;
+    let create = Command::ThreadCreate {
+        project: w.project.clone(),
+        provider: ProviderId::codex(),
+        model: None,
+        effort: None,
+        options: Default::default(),
+        runtime_mode: RuntimeMode::AutoEdit,
+        interaction_mode: InteractionMode::Default,
+        worktree: false,
+        title: None,
+        prompt: None,
+        attachments: Vec::new(),
+        orchestrator: false,
+        bot_turn: None,
+        guide: None,
+    };
+    let made = |r: Reply| match r {
+        Reply::Created { id } => ThreadId(id),
+        r => panic!("{r:?}"),
+    };
+    let bots = made(w.host.run("b-1".into(), "agent:rev".into(), create.clone()).await);
+    let fork = made(w.run(Command::ThreadFork { thread: bots.clone(), at: None, worktree: false, runtime_mode: None, bot_turn: None }).await);
+    let turn = Command::BotStart {
+        project: Some(w.project.clone()),
+        provider: ProviderId::codex(),
+        model: None,
+        effort: None,
+        title: "@rev in acme/web".into(),
+        prompt: "Look at the change.".into(),
+        thread: None,
+        branch: "bot/rev/a1b2c3".into(),
+        mcp: Box::new(BotMcp { name: "roll".into(), url: "http://127.0.0.1:1/v1/code/mcp".into(), headers: Default::default() }),
+        more_mcp: Vec::new(),
+        isolated: true,
+        pool: None,
+        gateway: None,
+        lead: false,
+        agents: 0,
+        private_to: None,
+        runtime_mode: None,
+        turn: None,
+    };
+    let Reply::BotStarted { id, .. } = w.run(turn).await else { panic!("the bot's turn didn't start") };
+    let of_turn = made(w.run(Command::ThreadFork { thread: ThreadId(id), at: None, worktree: true, runtime_mode: None, bot_turn: None }).await);
+    let persons = made(w.run(create.clone()).await);
+    let broken = made(w.run(create).await);
+    w.host.shutdown().await;
+    let home = w.home.clone();
+    let World { host, dirs, .. } = w;
+    drop(host);
+    // As an older daemon left them.
+    let store = agent_host::store::Store::open(&home.join("agent.db")).unwrap();
+    for thread in [&bots, &fork, &of_turn] {
+        let mut state: serde_json::Value = store.thread_state(thread).unwrap().unwrap();
+        assert!(state.as_object_mut().unwrap().remove("guide").is_some(), "{state}");
+        store.put_thread_state(thread, &state).unwrap();
+    }
+    store.put_thread_state(&broken, &"no state").unwrap();
+    drop(store);
+    let codex = manual("codex", false);
+    let host = open(&home, vec![codex.clone()]).await;
+    for (n, (thread, isolated)) in [(&bots, true), (&fork, true), (&of_turn, true), (&persons, false)].into_iter().enumerate() {
+        let send = Command::MessageSend { thread: thread.clone(), text: "go on".into(), attachments: Vec::new(), mode: SendMode::Queue, bot_turn: None };
+        assert!(matches!(run(&host, send).await, Reply::Created { .. }));
+        assert_eq!(codex.session(n).await.config.isolated, isolated, "{thread}");
+    }
+    drop(dirs);
 }
 
 #[tokio::test]
@@ -1412,6 +1493,7 @@ async fn machine_settings_are_checked_stored_applied_and_reported_without_creden
         attachments: Vec::new(),
         orchestrator: false,
         bot_turn: None,
+        guide: None,
     };
     let ids = |info: &MachineInfo| info.providers.iter().map(|p| p.id.0.clone()).collect::<Vec<_>>();
 

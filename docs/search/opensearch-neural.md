@@ -206,7 +206,9 @@ Each is the stricter choice, or what the code shows the design assumed wrongly.
   deploy task. The newest 1,000 are kept.
 - **Bounds:** one document or request embeds at most 256 texts, and at most 32 with a
   pre-process that takes one text a call (Bedrock's). A connector calls at most 10,000 times a
-  minute per model.
+  minute per model. One call's body, URL and headers take at most 32 MB together with their
+  parameters filled in, charged to the `request` breaker until the provider answers; an
+  `Invalid payload` error quotes the first 16 KB of the body.
 - **`text_embedding`:**
   - A processor reads its texts where it runs. The vectors are written when its pipeline ends,
     before the next pipeline or the write. So a later processor in the same pipeline doesn't see

@@ -4,6 +4,9 @@
 //! transactions with rolled-back subtransactions, two-phase commit and disable_on_error. Checked against what PostgreSQL 18.6 subscribers do on the same
 //! streams (HANDOFF "Logical replication").
 
+#[path = "common/raw.rs"]
+mod raw;
+
 use pg_engine::engine::{Engine, EngineOptions};
 use pg_engine::server::{AuthMethod, ServerOptions};
 use pg_engine::session::Session;
@@ -751,5 +754,245 @@ fn finish_prepared_refuses_implicit_blocks() {
         }
         let error = x.p.query(&format!("{verb} PREPARED 'missing'")).unwrap_err();
         assert_eq!(error.code, "42704", "{error:?}");
+    }
+}
+
+/// A new logical slot waits for every transaction that has an id, the newest one too: what it
+/// wrote before is in neither the slot's snapshot nor its stream otherwise.
+#[test]
+fn a_new_slot_waits_for_the_newest_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path(), &[], &[("wal_level", "logical")]);
+    let mut o = e.connect(1, "postgres", "postgres", "t").unwrap();
+    let make = "SELECT count(*) FROM pg_create_logical_replication_slot('s', 'test_decoding')";
+    let kinds: [(&[&str], &str); 5] = [
+        (&["BEGIN", "INSERT INTO t VALUES (10)"], "COMMIT"),
+        (&["BEGIN", "SAVEPOINT a", "INSERT INTO t VALUES (10)", "RELEASE a", "SAVEPOINT b", "INSERT INTO t VALUES (11)"], "COMMIT"),
+        (&["BEGIN", "INSERT INTO t VALUES (10)", "PREPARE TRANSACTION 'g'"], "COMMIT PREPARED 'g'"),
+        (&["BEGIN", "TRUNCATE t"], "COMMIT"),
+        (&["BEGIN", "DELETE FROM t"], "ROLLBACK"),
+    ];
+    for (work, end) in kinds {
+        rows(&mut o, "DROP TABLE IF EXISTS t; CREATE TABLE t (i int); INSERT INTO t VALUES (1)");
+        let mut w = e.connect(2, "postgres", "postgres", "t").unwrap();
+        for sql in work {
+            rows(&mut w, sql);
+        }
+        let mut c = e.connect(3, "postgres", "postgres", "t").unwrap();
+        // It gives up as any wait for a lock does, and leaves nothing.
+        for (limit, code) in [("lock_timeout", "55P03"), ("statement_timeout", "57014")] {
+            rows(&mut c, &format!("SET {limit} = '50ms'"));
+            assert_eq!(c.query(make).unwrap_err().code, code, "{work:?}");
+            assert_eq!(rows(&mut o, "SELECT count(*) FROM pg_replication_slots"), ["[Int8(0)]"]);
+            rows(&mut c, &format!("RESET {limit}"));
+        }
+        let by = e.clone();
+        let made = std::thread::spawn(move || rows(&mut by.connect(4, "postgres", "postgres", "t").unwrap(), make));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!made.is_finished(), "a slot made beside {work:?}");
+        rows(&mut w, end);
+        assert_eq!(made.join().unwrap(), ["[Int8(1)]"]);
+        rows(&mut o, "SELECT pg_drop_replication_slot('s')");
+    }
+}
+
+/// A transaction's first write is in the change stream whichever way it goes in, rows copied
+/// as stored among them.
+#[test]
+fn first_writes_are_logged() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path(), &[], &[("wal_level", "logical")]);
+    let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
+    rows(&mut s, "CREATE TABLE f (i int, v text); CREATE TABLE t (i int, v text); INSERT INTO f SELECT g, 'v' || g FROM generate_series(1, 300) g");
+    rows(&mut s, "SELECT pg_create_logical_replication_slot('s', 'test_decoding')");
+    for (sql, n) in [
+        ("INSERT INTO t SELECT * FROM f", 300),
+        ("INSERT INTO t SELECT g, 'x' FROM generate_series(1, 40) g", 40),
+        ("INSERT INTO t VALUES (1, 'a'), (2, 'b')", 2),
+        ("UPDATE t SET v = 'c' WHERE i = 1", 3),
+        ("DELETE FROM t WHERE i = 2", 3),
+        ("BEGIN; SAVEPOINT a; INSERT INTO t SELECT * FROM f; ROLLBACK TO a; INSERT INTO t SELECT * FROM f WHERE i < 6; COMMIT", 5),
+        ("DELETE FROM t", 300 + 40 + 2 - 3 + 5),
+        ("CREATE TABLE u AS SELECT * FROM f", 300),
+    ] {
+        rows(&mut s, sql);
+        let got = rows(&mut s, "SELECT count(*) FROM pg_logical_slot_get_changes('s', NULL, NULL) WHERE data LIKE 'table%'");
+        assert_eq!(got, [format!("[Int8({n})]")], "{sql}");
+    }
+}
+
+/// Tables first copied beside writers: the copy and the changes after it make the
+/// publisher's table, whatever ran as a table's slot was made. Tables without a key too, one
+/// filled by each transaction's first write, one with its whole rows as its identity.
+#[test]
+fn first_copies_beside_writers() {
+    let mut x = pair();
+    rows(&mut x.p, "CREATE PUBLICATION p FOR ALL TABLES");
+    for t in 0..6 {
+        x.both(&format!("CREATE TABLE c{t} (id int PRIMARY KEY, n int DEFAULT 0)"));
+        rows(&mut x.p, &format!("INSERT INTO c{t} SELECT generate_series(1, 40)"));
+    }
+    x.both("CREATE TABLE src (i int, v text)");
+    rows(&mut x.p, "INSERT INTO src SELECT g, 'v' || g FROM generate_series(1, 3) g");
+    x.both("CREATE TABLE bare (i int, v text)");
+    x.both("CREATE TABLE whole (i int, v text)");
+    x.both("ALTER TABLE whole REPLICA IDENTITY FULL");
+    rows(&mut x.p, "INSERT INTO whole SELECT g % 8, 'w' || g FROM generate_series(1, 40) g");
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writers: Vec<_> = (0..4)
+        .map(|k| {
+            let (e, stop) = (x._pub_engine.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut s = e.connect(10 + k, "postgres", "postgres", "w").unwrap();
+                let mut i = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    i += 1;
+                    rows(&mut s, "INSERT INTO bare SELECT * FROM src");
+                    rows(&mut s, &format!("UPDATE whole SET v = v || 'x' WHERE i = {k} AND length(v) < 60"));
+                    rows(&mut s, "BEGIN");
+                    for t in 0..6 {
+                        rows(&mut s, &format!("UPDATE c{t} SET n = n + 1 WHERE id = {}", k * 10 + 1 + i % 10));
+                    }
+                    rows(&mut s, "COMMIT");
+                }
+            })
+        })
+        .collect();
+    x.subscribe("s", "p", "copy_data = true");
+    wait_for(&mut x.s, "SELECT count(*) FROM pg_subscription_rel WHERE srsubstate <> 'r'", &["[Int8(0)]".to_string()]);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    writers.into_iter().for_each(|w| w.join().unwrap());
+    for t in 0..6 {
+        x.same(&format!("SELECT * FROM c{t} ORDER BY id"));
+    }
+    x.same("SELECT i, v, count(*) FROM bare GROUP BY 1, 2 ORDER BY 1");
+    x.same("SELECT * FROM whole ORDER BY i, v");
+}
+
+/// A subscriber ends when it is told to while its subscription streams: its workers are no client
+/// sessions a smart shutdown waits for, and one that waits for a lock (a prepared transaction's,
+/// which nobody will give up) is interrupted. The next start applies what that one hadn't, once.
+#[test]
+fn a_streaming_subscriber_shuts_down() {
+    let mut x = pair();
+    x.both("CREATE TABLE t (id int PRIMARY KEY, n int)");
+    rows(&mut x.p, "INSERT INTO t SELECT g, 0 FROM generate_series(1, 10) g");
+    rows(&mut x.p, "CREATE PUBLICATION p FOR TABLE t");
+    x.subscribe("s", "p", "copy_data = true");
+    x.same("SELECT * FROM t ORDER BY id");
+    let kinds = "SELECT backend_type, count(*) FROM pg_stat_activity WHERE backend_type LIKE 'logical%apply%' GROUP BY 1";
+    wait_for(&mut x.s, kinds, &["[Text(\"logical replication apply worker\"), Int8(1)]".to_string()]);
+    assert_eq!(x._sub_engine.client_backends(), 0);
+    rows(&mut x.s, "BEGIN; UPDATE t SET n = 100 WHERE id = 1; PREPARE TRANSACTION 'g'");
+    rows(&mut x.p, "BEGIN; UPDATE t SET n = n + 1 WHERE id = 2; UPDATE t SET n = n + 1 WHERE id = 1; COMMIT");
+    wait_for(&mut x.s, "SELECT count(*) FROM pg_locks WHERE locktype = 'transactionid' AND NOT granted", &["[Int8(1)]".to_string()]);
+    let start = Instant::now();
+    x._sub_engine.shutdown();
+    assert!(start.elapsed() < Duration::from_secs(10), "ended after {:?}", start.elapsed());
+    let Pair { _dirs: dirs, _pub_engine: publisher, _sub_engine: old, mut p, s, port: _ } = x;
+    drop((s, old));
+    let subscriber = open(dirs.1.path(), &["127.0.0.1"], &[]);
+    let mut s = subscriber.connect(1, "postgres", "postgres", "t").unwrap();
+    rows(&mut s, "ROLLBACK PREPARED 'g'");
+    rows(&mut p, "UPDATE t SET n = n + 1 WHERE id > 8");
+    let all = "SELECT * FROM t ORDER BY id";
+    let want = rows(&mut p, all);
+    wait_for(&mut s, all, &want);
+    drop(s);
+    subscriber.shutdown();
+    publisher.shutdown();
+}
+
+/// A publisher that shuts down sends what it committed and waits until its subscriber has it.
+#[test]
+fn a_publisher_ends_once_its_subscriber_has_everything() {
+    let mut x = pair();
+    x.both("CREATE TABLE t (id int PRIMARY KEY, v text)");
+    rows(&mut x.p, "CREATE PUBLICATION p FOR TABLE t");
+    x.subscribe("s", "p", "copy_data = true");
+    rows(&mut x.p, "INSERT INTO t VALUES (0, 'first')");
+    x.same("SELECT * FROM t ORDER BY id");
+    assert_eq!(x._pub_engine.client_backends(), 0);
+    for i in 0..20 {
+        rows(&mut x.p, &format!("INSERT INTO t SELECT g, 'v' || g FROM generate_series({}, {}) g", i * 1000 + 1, (i + 1) * 1000));
+    }
+    let start = Instant::now();
+    x._pub_engine.shutdown();
+    assert!(start.elapsed() < Duration::from_secs(30), "ended after {:?}", start.elapsed());
+    assert_eq!(rows(&mut x.s, "SELECT count(*), max(id) FROM t"), ["[Int8(20001), Int4(20000)]"]);
+}
+
+/// The snapshot a slot's creation exports can be imported until the connection's next query, SQL
+/// or a replication command, or its end; it sees its rows whatever is written since, and holds
+/// VACUUM back no longer than that.
+#[test]
+fn a_slots_exported_snapshot_ends_with_the_next_query() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path(), &[], &[("wal_level", "logical")]);
+    let addr = pg_engine::server::spawn(e.clone(), "127.0.0.1:0", ServerOptions { auth: AuthMethod::Trust }).unwrap().to_string();
+    let mut o = e.connect(1, "postgres", "postgres", "t").unwrap();
+    rows(&mut o, "CREATE TABLE t (i int, n int); INSERT INTO t SELECT g, 0 FROM generate_series(1, 200) g");
+    rows(&mut o, "CREATE TABLE h (i int) WITH (autovacuum_enabled = off)");
+    for (k, end) in [Some("IDENTIFY_SYSTEM"), Some("SELECT 1"), Some("nonsense"), None].into_iter().enumerate() {
+        // (A walsender's connection: one more startup parameter behind the user's name.)
+        let mut r = raw::Raw::connect(&addr, "postgres\0replication\0database");
+        let made = r.query(&format!("CREATE_REPLICATION_SLOT s{k} LOGICAL test_decoding (SNAPSHOT 'export')"));
+        let name = made.iter().find_map(|m| m.strip_prefix("D ")?.split('|').nth(2)).unwrap_or_else(|| panic!("{made:?}")).to_string();
+        let import = format!("SET TRANSACTION SNAPSHOT '{name}'");
+        let sum = "SELECT count(*), sum(n) FROM t";
+        let want = rows(&mut o, sum);
+        for sql in ["UPDATE t SET n = n + 1", "UPDATE t SET n = n + 1", "VACUUM t"] {
+            rows(&mut o, sql);
+        }
+        let mut i = e.connect(5, "postgres", "postgres", "t").unwrap();
+        rows(&mut i, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+        rows(&mut i, &import);
+        assert_eq!(rows(&mut i, sum), want, "{end:?}");
+        rows(&mut i, "COMMIT");
+        match end {
+            Some(q) => drop(r.query(q)),
+            None => drop(r),
+        }
+        // (A closed connection is noticed a little later.)
+        let start = Instant::now();
+        loop {
+            rows(&mut i, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+            let got = i.query(&import).map(drop).map_err(|e| e.code);
+            rows(&mut i, "ROLLBACK");
+            if got == Err("42704") {
+                break;
+            }
+            assert!(end.is_none() && start.elapsed() < Duration::from_secs(20), "{end:?}: {got:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        rows(&mut o, "INSERT INTO h SELECT generate_series(1, 300); DELETE FROM h");
+        rows(&mut o, "VACUUM h");
+        assert_eq!(rows(&mut o, "SELECT pg_relation_size('h')"), ["[Int8(0)]"], "VACUUM held back after {end:?}");
+    }
+}
+
+/// A walsender whose client closed the connection while its new slot waited keeps no slot.
+#[test]
+fn a_slot_nobody_waits_for_any_more_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path(), &[], &[("wal_level", "logical")]);
+    let addr = pg_engine::server::spawn(e.clone(), "127.0.0.1:0", ServerOptions { auth: AuthMethod::Trust }).unwrap().to_string();
+    let mut o = e.connect(1, "postgres", "postgres", "t").unwrap();
+    rows(&mut o, "CREATE TABLE t (i int)");
+    // (Closed at once; as a driver does it, Terminate first; and with another query behind.)
+    for said in [None, Some((b'X', &b""[..])), Some((b'Q', &b"SELECT 1\0"[..]))] {
+        let mut w = e.connect(2, "postgres", "postgres", "t").unwrap();
+        rows(&mut w, "BEGIN; INSERT INTO t VALUES (1)");
+        let mut r = raw::Raw::connect(&addr, "postgres\0replication\0database");
+        r.send(b'Q', b"CREATE_REPLICATION_SLOT s LOGICAL test_decoding (SNAPSHOT 'export')\0");
+        let waits = "SELECT count(*) FROM pg_locks WHERE locktype = 'transactionid' AND NOT granted";
+        wait_for(&mut o, waits, &["[Int8(1)]".to_string()]);
+        if let Some((t, body)) = said {
+            r.send(t, body);
+        }
+        drop(r);
+        rows(&mut w, "COMMIT");
+        wait_for(&mut o, "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'walsender'", &["[Int8(0)]".to_string()]);
+        assert_eq!(rows(&mut o, "SELECT count(*) FROM pg_replication_slots"), ["[Int8(0)]"], "{said:?}");
     }
 }

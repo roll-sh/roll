@@ -21,6 +21,7 @@ pub mod git;
 pub mod logo;
 pub mod orchestrator;
 pub mod pool;
+mod ports;
 pub mod provider;
 pub mod registry;
 pub mod relay;

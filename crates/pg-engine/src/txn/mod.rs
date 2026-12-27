@@ -1,6 +1,7 @@
 //! Databases and transactions: snapshots over the MVCC store, buffered writes, row locks,
 //! savepoints, sequences, and transactional catalog changes.
 
+mod aborted;
 pub(crate) mod catmerge;
 mod bulklocks;
 mod wkey;
@@ -661,7 +662,10 @@ impl Database {
                 v = f.into();
                 self.store.commit(vec![(twophase::record_key(&info.gid), Some(v.clone()))], |_| Ok(()))?;
             }
-            let mut txn = twophase::recover(self, &info, &v)?;
+            let mut txn = twophase::recover(self, &info, &v).map_err(|mut e| {
+                e.message = format!("prepared transaction \"{}\" of database \"{}\" can't be read: {}", info.gid, self.name, e.message);
+                e
+            })?;
             crate::repl::log::recovered(self, &mut txn, &info.gid)?;
             tp.recovered(info, txn);
         }
@@ -1868,7 +1872,7 @@ impl TxnState {
                 self.snapshot_fixed = true;
                 self.take_snapshot();
                 if self.isolation == Isolation::Serializable {
-                    self.register_serializable()?;
+                    self.register_serializable(false)?;
                 }
             }
         } else {
@@ -2223,12 +2227,26 @@ impl TxnState {
         }
     }
 
-    /// GetSerializableTransactionSnapshot: SSI tracks it from its snapshot on (a DEFERRABLE
-    /// read-only one waits for a safe snapshot first: GetSafeSnapshot).
-    fn register_serializable(&mut self) -> Result<()> {
+    /// GetSerializableTransactionSnapshot: SSI tracks it from its snapshot on, which is taken as
+    /// it is registered (`ssi::Ssi::register`; `imported`: it has another's already). A DEFERRABLE
+    /// read-only one waits for a safe snapshot first: GetSafeSnapshot.
+    fn register_serializable(&mut self, imported: bool) -> Result<()> {
         let pid = locks::proc_of(self.id, self.lock_peer) as u32 as i32;
         loop {
-            self.sxact = self.db.ssi.register(self.id, pid, self.read_only, self.snapshot_ts);
+            crate::engine::hold_at(|| format!("serializable snapshot {pid}"));
+            let mut pin = None;
+            self.sxact = self.db.ssi.register(self.id, pid, self.read_only, || match imported {
+                true => self.snapshot_ts,
+                false => pin.insert(self.pin_visible()).ts,
+            });
+            if let Some(p) = pin {
+                self.snapshot_ts = p.ts;
+                // (What it wrote before its snapshot is checked from its beginning.)
+                if !self.wrote {
+                    self.start_ts = p.ts;
+                }
+                self._pin = Some(p);
+            }
             if !(self.sxact && self.read_only && self.deferrable) {
                 return Ok(());
             }
@@ -5198,6 +5216,11 @@ impl TxnState {
         self.db.store.changed_after(key, self.snapshot_ts)
     }
 
+    /// Whether its own DDL changed the catalog it sees.
+    pub fn has_own_catalog(&self) -> bool {
+        self.catalog.is_some()
+    }
+
     /// The open savepoints (subtransactions).
     pub fn savepoint_depth(&self) -> usize {
         self.savepoints.len()
@@ -5321,6 +5344,16 @@ impl TxnState {
         self.locked_at = self.locked_at.min(self.catalog_version());
         // Locks taken after the savepoint are released, as Postgres does for subtransactions:
         // what DDL read under them goes too (`DdlReads`).
+        // The subtransaction and those under it abort; the savepoint starts a new one. (The ids
+        // first: `end_aborted_ids`.)
+        let aborted: Vec<u64> = self.savepoints[i..]
+            .iter_mut()
+            .flat_map(|sp| std::mem::take(&mut sp.committed).into_iter().chain([sp.xid]))
+            .filter(|&x| x != 0)
+            .collect();
+        if !aborted.is_empty() {
+            self.db.xids().finish_all(aborted.iter().copied(), false);
+        }
         self.rollback_rewrites(i + 1, self.savepoints[i].est_undo_len);
         self.release_locks_above(i, journal_len);
         if let Some(d) = &mut self.ddl_reads {
@@ -5338,18 +5371,8 @@ impl TxnState {
         for nest in (i + 2..=self.savepoints.len() + 1).rev() {
             self.pgstat.end_subxact(nest, false);
         }
-        // The subtransaction and those under it abort; the savepoint starts a new one.
-        let xids = self.db.xids().clone();
-        let aborted: Vec<u64> = self.savepoints[i..]
-            .iter_mut()
-            .flat_map(|sp| std::mem::take(&mut sp.committed).into_iter().chain([sp.xid]))
-            .filter(|&x| x != 0)
-            .collect();
         self.subxid_cache.retain(|x| !aborted.contains(x));
         self.report_subxacts();
-        for x in aborted {
-            xids.finish(x, false);
-        }
         self.savepoints[i].xid = 0;
         self.savepoints[i].lock_id = self.db.next_txn.fetch_add(1, Ordering::Relaxed);
         self.savepoints[i].lock_ids.clear();
@@ -5648,6 +5671,7 @@ impl TxnState {
         let est_undo = &self.est_undo;
         let told = std::cell::Cell::new(false);
         let publish = self.publish;
+        let sxact = self.sxact.then_some(self.id);
         let check = |store: &Store, writes: &mut Vec<(Vec<u8>, Option<Bytes>)>| -> Result<()> {
             crate::storage::refuse_at("check")?;
             // Other DDL committed since this transaction's began: its catalog changes are
@@ -5708,7 +5732,7 @@ impl TxnState {
             // (Under the commit lock, before the writes are visible: `watch`. Range
             // deletions and linked runs change rows the writes don't list.)
             told.set(true);
-            db.watch.committing(writes);
+            db.watch.committing(writes, store.assigned_ts() + 1);
             for (k, _) in writes.iter().filter(|w| crate::storage::rdel::is_marker(&w.0)) {
                 db.watch.committing_table(TxnState::marker_table(k));
             }
@@ -5721,6 +5745,9 @@ impl TxnState {
                 crate::exec::sizing::estkeep::take_rewrites(db, cat, est_undo, writes);
             }
             crate::exec::sizing::estkeep::take(db, catalog.borrow().as_deref(), writes);
+            if let Some(id) = sxact {
+                db.ssi.committing(id, store.assigned_ts() + 1);
+            }
             crate::storage::refuse_at("checked")
         };
         let db2 = &self.db;
@@ -5859,6 +5886,9 @@ impl TxnState {
             }
         }
         self.release_locks();
+        if self.sxact {
+            crate::engine::hold_at(|| format!("serializable commit {}", locks::proc_of(self.id, self.lock_peer) as u32 as i32));
+        }
         match &result {
             Ok(ts) => self.ssi_finish(true, *ts),
             Err(_) => self.ssi_finish(false, 0),
@@ -5950,8 +5980,33 @@ impl TxnState {
         });
     }
 
-    /// An error aborted the running (sub)transaction (AbortTransaction /
-    /// AbortSubTransaction): its locks go now, not when the block is rolled back.
+    /// An error aborted the running (sub)transaction (AbortTransaction / AbortSubTransaction): it
+    /// has aborted for everyone now, not when the block is rolled back. Before its locks go
+    /// (`release_aborted_locks`), as ProcArrayEndTransaction comes before their release: whoever gets
+    /// a row's lock next must not take what this one wrote for the row's newest version. (Once:
+    /// a statement the failed block refuses ends nothing.)
+    pub fn end_aborted_ids(&mut self) {
+        let ids = match self.savepoints.last() {
+            Some(sp) => (&sp.committed, sp.xid),
+            None => (&self.sub_committed, self.xid),
+        };
+        // (They stay here for the rollback, which ends them again: no difference.)
+        let mut ids = ids.0.iter().copied().chain([ids.1]).filter(|&x| x != 0).peekable();
+        if ids.peek().is_some() {
+            self.db.xids().finish_all(ids, false);
+        }
+        if self.savepoints.is_empty() {
+            // The whole transaction: no snapshot of it holds VACUUM back or can be imported any
+            // more, and nobody waits for what it might still have written (ReleasePredicateLocks).
+            self.ssi_finish(false, 0);
+            self.xmin = None;
+            if self.exported {
+                self.db.xids().exports_over(self.db.instance, self.id);
+            }
+        }
+    }
+
+    /// The locks of the (sub)transaction an error aborted go now, not when the block is rolled back.
     pub fn release_aborted_locks(&mut self) {
         self.rollback_rewrites(self.savepoints.len(), self.savepoints.last().map_or(0, |sp| sp.est_undo_len));
         match self.savepoints.len().checked_sub(1) {
@@ -6017,6 +6072,11 @@ impl TxnState {
                 ts: self.snapshot_ts,
                 serializable: self.isolation == Isolation::Serializable,
                 read_only: self.read_only,
+                // (A READ COMMITTED transaction lets go of its own with the statement.)
+                xmin: Some(match &self.xmin {
+                    Some(x) => xids.register_as(x, None, Some(self.id)),
+                    None => xids.register_snapshot_of(Some(self.id)),
+                }),
                 pin: self.db.store.pin(self.snapshot_ts),
             },
         );
@@ -6026,9 +6086,11 @@ impl TxnState {
 
     /// Take the store state `ts` as this fresh REPEATABLE READ transaction's snapshot (a
     /// logical slot's consistent point: CREATE_REPLICATION_SLOT ... (SNAPSHOT 'use')).
-    pub fn use_snapshot(&mut self, ts: u64) {
-        self._pin = Some(self.db.store.pin(ts));
-        self.xmin = Some(self.db.with_xids(|x| x.register_snapshot_in(self.xmin_slot.as_ref(), Some(self.id))));
+    /// `xmin`: held back since before that point.
+    pub fn use_snapshot(&mut self, pin: crate::storage::SnapshotPin, xmin: &xids::SnapshotXmin) {
+        let ts = pin.ts;
+        self._pin = Some(pin);
+        self.xmin = Some(self.db.with_xids(|x| x.register_as(xmin, self.xmin_slot.as_ref(), Some(self.id))));
         self.snapshot_ts = ts;
         self.start_ts = ts;
         self.snapshot_fixed = true;
@@ -6061,15 +6123,19 @@ impl TxnState {
                 "cannot import a snapshot from a different database"
             );
         }
-        self._pin = Some(self.db.store.pin(ts));
-        self.xmin = Some(self.db.with_xids(|x| x.register_snapshot_in(self.xmin_slot.as_ref(), Some(self.id))));
+        // (ProcArrayInstallImportedXmin finds the exporter without a snapshot.)
+        let Some((xmin, pin)) = self.db.with_xids(|x| x.import(id, self.xmin_slot.as_ref(), Some(self.id), || self.db.store.pin(ts))) else {
+            bail!(OBJECT_NOT_IN_PREREQUISITE_STATE, "could not import the requested snapshot");
+        };
+        self._pin = Some(pin);
+        self.xmin = Some(xmin);
         self.snapshot_ts = ts;
         self.start_ts = ts;
         // (The transaction's snapshot is this one now: SSI tracks it from here.)
         self.snapshot_fixed = true;
         self.first_snapshot = true;
         if self.isolation == Isolation::Serializable {
-            self.register_serializable()?;
+            self.register_serializable(true)?;
         }
         Ok(())
     }

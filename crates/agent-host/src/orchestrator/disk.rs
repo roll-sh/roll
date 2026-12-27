@@ -14,7 +14,7 @@ pub(super) fn spawn_keeper(host: Weak<Host>) {
     const EVERY: Duration = Duration::from_secs(60);
     /// After a look with nothing to clear.
     const AGAIN_AFTER: Duration = Duration::from_secs(10 * 60);
-    if crate::user::env_var("IS_SANDBOX").as_deref() != Some("1") {
+    if !crate::ports::sandbox() {
         return;
     }
     tokio::spawn(async move {

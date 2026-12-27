@@ -292,6 +292,24 @@ impl Code {
         }
     }
 
+    /// The own id and the name now of the repo called `full_name`, for what keeps to a repo
+    /// whatever it's called (roll's guardrails). One that was renamed away from it is that repo
+    /// only when `renamed` asks so.
+    pub fn repo_called(&self, full_name: &str, renamed: bool) -> Result<Option<(String, String)>> {
+        let Some((owner, name)) = full_name.split_once('/') else { return Ok(None) };
+        let found = if renamed { self.find_repo_following(owner, name) } else { self.find_repo(owner, name) };
+        match found {
+            Ok(r) => Ok(Some((r.id.clone(), r.full_name()))),
+            Err(Error::NotFound(_) | Error::Moved(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// What the repo with this own id is called now (`None`: it's gone).
+    pub fn repo_name(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.db.repo_by_id(id)?.map(|r| r.full_name()))
+    }
+
     /// The change of `r` people call `#number`: the one its host's merge request `number` became,
     /// else the change roll numbered so, when that one isn't a merge request's (which goes by its
     /// host's number, never by roll's).
@@ -889,28 +907,37 @@ impl Code {
         };
         // How it lands: its own choice while the repo allows it, else the repo's default.
         c.land_method = Some(Self::land_method_of(r, &c));
+        c.preview_teardown = crate::github::failed_teardown(self, &c, reads)?;
         Ok(c)
     }
 
     /// The repo (`owner/name`) a change, review thread or work item is in: what roll's permission
     /// evaluator checks a scoped token's rules against (docs/permissions.md, "Resources").
     pub fn repo_of(&self, kind: &str, id: &str) -> Option<String> {
+        self.look_up_repo_of(kind, id).ok().flatten()
+    }
+
+    /// [`Code::repo_of`]; `Err`: it couldn't be read, which is never "in none".
+    pub fn look_up_repo_of(&self, kind: &str, id: &str) -> Result<Option<String>> {
         // "owner/repo#N" names its repo.
         if let Some((repo, _)) = id.split_once('#') {
-            return Some(repo.to_string());
+            return Ok(Some(repo.to_string()));
         }
         let repo_id = match kind {
-            "change" => self.db.change(id).ok()??.repo_id,
-            "thread" => self.readable_thread(&Caller::Admin, id).ok()?.0.id,
-            "work" => self.db.work(id).ok()??.repo_id,
+            "change" => self.db.change(id)?.map(|c| c.repo_id),
+            "thread" => match self.db.thread(id)? {
+                Some(t) => self.db.change(&t.change)?.map(|c| c.repo_id),
+                None => None,
+            },
+            "work" => self.db.work(id)?.map(|w| w.repo_id),
             // `GET /v1/code/documents/{id}`: a change or a work item, by its id's prefix.
-            "document" if id.starts_with("chg_") => self.db.change(id).ok()??.repo_id,
-            "document" if id.starts_with("wi_") => self.db.work(id).ok()??.repo_id,
-            "document" if id.starts_with("f.") => id.split('.').nth(1)?.to_string(),
-            _ => return None,
+            "document" if id.starts_with("chg_") => self.db.change(id)?.map(|c| c.repo_id),
+            "document" if id.starts_with("wi_") => self.db.work(id)?.map(|w| w.repo_id),
+            "document" if id.starts_with("f.") => id.split('.').nth(1).map(str::to_string),
+            _ => None,
         };
-        let r = self.db.repo_by_id(&repo_id).ok()??;
-        Some(format!("{}/{}", r.owner, r.name))
+        let Some(repo_id) = repo_id else { return Ok(None) };
+        Ok(self.db.repo_by_id(&repo_id)?.map(|r| format!("{}/{}", r.owner, r.name)))
     }
 
     /// A repo's default branch, for `owner/name` (a scoped token's push to it is `deploy`).
@@ -1000,6 +1027,21 @@ impl Code {
         self.change_view(c)
     }
 
+    /// `c` (`r`'s) as `caller` sees it: why its preview or its teardown failed holds what the app
+    /// printed and may name what roll.toml does, so only who can write to the repo reads it. In a
+    /// public repo nobody else reads its errors' text or its schema changes' values either.
+    pub(crate) fn seen_by(&self, caller: &Caller, r: &RepoRow, mut c: Change) -> Change {
+        if (c.preview.is_some() || c.preview_teardown.is_some()) && self.check_write(caller, r).is_err() {
+            if let Some(p) = c.preview.as_mut() {
+                p.hide_from_reader(r.visibility == Visibility::Public);
+            }
+            if let Some(said) = c.preview_teardown.as_mut() {
+                *said = WHY_IS_FOR_WRITERS.into();
+            }
+        }
+        c
+    }
+
     /// A change and its repo, if the caller can read the repo.
     pub fn readable_change(&self, caller: &Caller, id: &str) -> Result<(RepoRow, Change)> {
         let c = self.change_or_404(id)?;
@@ -1007,6 +1049,7 @@ impl Code {
         if !Self::can_read(caller, &r) {
             return Err(Error::NotFound(format!("change {id}")));
         }
+        let c = self.seen_by(caller, &r, c);
         Ok((r, c))
     }
 

@@ -2243,6 +2243,7 @@ dependencies = [
  "futures",
  "gh-scaleset",
  "hex",
+ "html5ever",
  "http-body 1.1.0",
  "http-body-util",
  "hyper 1.12.0",
@@ -6106,6 +6107,7 @@ name = "mq-stomp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "base64 0.22.1",
  "bytes",
  "futures",

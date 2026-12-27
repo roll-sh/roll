@@ -66,7 +66,7 @@ impl Access {
         Self::load_in(ctx.store(), bucket)
     }
 
-    fn load_in(store: &Store, bucket: Bucket) -> Result<Self, S3Error> {
+    pub(crate) fn load_in(store: &Store, bucket: Bucket) -> Result<Self, S3Error> {
         let settings = store.bucket_settings(&bucket.id).s3()?;
         // A stored policy was valid when it was put; if it no longer parses, deny rather than
         // silently drop it.
@@ -415,11 +415,18 @@ pub(crate) struct Cond<'a> {
 
 impl Cond<'_> {
     fn request_tags(&self) -> Option<Vec<(String, String)>> {
-        self.ctx.h("x-amz-tagging").map(|t| s3_proto::http::parse_query(t.trim()))
+        match &self.ctx.form {
+            Some(form) => s3_proto::xml::parse_tagging(crate::post::field(form, "tagging")?.as_bytes()).ok(),
+            None => self.ctx.h("x-amz-tagging").map(|t| s3_proto::http::parse_query(t.trim())),
+        }
     }
 }
 
 impl Context for Cond<'_> {
+    fn varies(&self, key: &str) -> bool {
+        self.key.is_some_and(|k| k.ends_with(crate::policy::ANY)) && (key.starts_with("s3:existingobjecttag/") || key == "roll:objectowner")
+    }
+
     fn values(&self, key: &str) -> Option<Vec<String>> {
         let ctx = self.ctx;
         if let Some(id) = self.who.identity()
@@ -447,9 +454,16 @@ impl Context for Cond<'_> {
             "s3:prefix" if self.prefix.is_some() => one(self.prefix.map(str::to_string)),
             "s3:prefix" | "s3:delimiter" | "s3:max-keys" => one(ctx.q(&key[3..]).map(str::to_string)),
             "s3:versionid" => one(ctx.q("versionId").map(str::to_string)),
-            "s3:signatureversion" => one(ctx.auth.as_ref().map(|_| "AWS4-HMAC-SHA256".to_string())),
-            "s3:authtype" => one(ctx.auth.as_ref().map(|_| if ctx.query.iter().any(|(k, _)| k.eq_ignore_ascii_case("X-Amz-Signature")) { "REST-QUERY-STRING" } else { "REST-HEADER" }.to_string())),
+            "s3:signatureversion" => one(ctx.auth.as_ref().map(|a| a.signature.version.to_string())),
+            "s3:authtype" => one(ctx.auth.as_ref().map(|a| a.signature.by.to_string())),
+            "s3:signatureage" => one(ctx.auth.as_ref().and_then(|a| a.signature.age_ms).map(|ms| ms.to_string())),
             "s3:requestobjecttagkeys" => self.request_tags().map(|t| t.into_iter().map(|(k, _)| k).collect()),
+            // Only what the signature says of the body, which it's then checked against: a presigned
+            // URL says that in its query, and a SigV2 request, a form and an anonymous one don't.
+            "s3:x-amz-content-sha256" => {
+                let covered = ctx.auth.as_ref().map(|a| a.verified.payload.as_str());
+                one(covered.filter(|p| ctx.h("x-amz-content-sha256").is_some_and(|h| h.trim().eq_ignore_ascii_case(p))).map(str::to_string))
+            }
             k if k.starts_with("s3:requestobjecttag/") => {
                 let name = &k["s3:requestobjecttag/".len()..];
                 self.request_tags()?.into_iter().find(|(t, _)| t.eq_ignore_ascii_case(name)).map(|(_, v)| vec![v])
@@ -459,7 +473,7 @@ impl Context for Cond<'_> {
                 let tags = self.tags.get_or_init(|| self.key.and_then(|key| ctx.store().get_tags(self.bucket, key).ok()));
                 tags.as_ref()?.iter().find(|(t, _)| t.eq_ignore_ascii_case(name)).map(|(_, v)| vec![v.clone()])
             }
-            k if k.starts_with("s3:x-amz-") => header(&k[3..]),
+            k if k.starts_with("s3:x-amz-") => one(ctx.asked(&k[3..]).map(str::to_string)),
             // The developer API's owner rules (`s3-api`): who wrote the object now at the key.
             "roll:objectowner" => {
                 let owner = self.owner.get_or_init(|| self.key.and_then(|key| ctx.store().get_object(self.bucket, key).ok()).map(|m| m.headers.owner.unwrap_or_default()));

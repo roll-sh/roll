@@ -152,6 +152,7 @@ search paths and prepared statements all rely on session state.
 | `s3.us-east-1.roll.site`, `<bucket>.s3.us-east-1.roll.site` | S3 API (path and virtual-host style) | DNS only |
 | `<bucket>.roll.site`, custom domains | public buckets and sites (the CDN Worker) | proxied |
 | `chg-<id>.roll.site` | code previews | proxied |
+| `sbx-<machine>-<port>.roll.site` | sandboxes' previews | proxied |
 | `origin.us-east-1.roll.sh` | the region's NLB, the target of every DNS-only record above | DNS only |
 
 - **roll.sh** is the product; **roll.site** serves only user content: anything a user uploaded
@@ -212,13 +213,19 @@ when `ROLL_EDGE=1` (without it rolld is unchanged).
   holding the `acme` singleton orders what's missing or within 30 days of expiry (backing off an
   hour after a failed order). `roll_edge::certs::Singleton` is the seam for roll-cluster's
   `singleton(name)`; rolld passes `LocalSingleton` until the merge.
-- **Healthy** (`/healthz` 200) once a certificate is loaded and until SIGTERM. Then, in this
+- **Healthy** (`/healthz` 200) once a certificate is loaded and roll's policy was read
+  (docs/permissions.md, "Guardrails"; a build that can't understand the stored one never is, and a
+  swap gives it up), then the repos its guardrails name are known, waited for a minute at most, and
+  until SIGTERM. A read that fails later changes nothing here. The
+  container's own check asks it too (`deploy/cloud/health.sh`), so a task that can't read the policy
+  after it starts is replaced whole, with the products that don't need one. On SIGTERM, in this
   order (`roll_edge::drain`), so a client moves once: `/healthz` fails at once; the public
   listeners keep accepting and serving for `ROLL_EDGE_DRAIN_DELAY` (40 s) while the NLB takes the
   node out, with the dashboard's server beside them until then, and each HTTP answer closes its
   connection (Cloudflare keeps busy ones for good; the NLB moves only new ones); they stop accepting (a late
-  connection would hang on the socket the supervisor holds, so the delay outlasts the NLB) and
-  keep-alive HTTP connections close after their request in flight; the products drain, each
+  connection would hang on the socket the supervisor holds, so the delay outlasts the NLB), and
+  the HTTP connections they took close with their next answer, the silent ones after 3 s (10 s in a
+  swap, where there is no delay); beside that the products drain, each
   closing its own tenants' connections gradually as it hands them off (Redis over 2 s, CQL over
   a second, queues over the 5–10 s after their queues moved, since their connections don't need to
   move); only then does the edge close the TCP connections still open, the ones no product
@@ -670,10 +677,10 @@ The contract between the stack, the image and rolld. Each setting is a flag with
 | `ROLL_DASHBOARD_ASSETS_BUCKET` (the dashboard container) | `ROLL_S3_BUCKET` | where a local miss under `/assets/` is looked up, at `dashboard/assets/<name>` (`ROLL_DASHBOARD_ASSETS_PREFIX`): another build's chunks during a roll. Unset: a miss is a 404 |
 | `ROLL_EDGE_DRAIN_DELAY` | `40` | seconds the public listeners keep serving after `/healthz` starts failing |
 | `ROLL_EDGE_ORIGIN_PULL` | `1` (the default outside dev mode) | Cloudflare's origin-pull certificate required on proxied hostnames |
-| `ROLL_DRAIN_TIMEOUT` | `90` | seconds a stopping node waits for its leases to move; `ROLL_CODE_DRAIN_TIMEOUT` stays an alias |
+| `ROLL_DRAIN_TIMEOUT` | `90` | seconds a stopping node waits for its leases to move, behind the edge 70 at most (`crates/rolld/src/last_flush.rs`); `ROLL_CODE_DRAIN_TIMEOUT` stays an alias |
 | `ROLL_LOG_FORMAT` | `json` | one JSON object per line, with access lines and metrics (see "Logs") |
 | `ROLL_QUEUES_USER`, `ROLL_QUEUES_PASSWORD` | `roll-admin`, generated in Secrets Manager | roll queues' admin login (guest/guest is refused behind the edge) |
-| `ROLL_CODE_PREVIEW_DOMAIN` | `roll.site` | previews answer on `chg-<id>.roll.site` |
+| `ROLL_CODE_PREVIEW_DOMAIN` | `roll.site` | previews answer on `chg-<id>.roll.site`, sandboxes' on `sbx-<machine>-<port>.roll.site` |
 | `ROLL_CODE_RUNNER` | `fargate` | where checks and previews run: `docker` (this host, the default) or `fargate` ("Isolated work") |
 | `ROLL_CODE_RUNNER_CONCURRENCY` | `16` | checks running at once from one node (each its own Fargate task; on Docker, containers packed within `ROLL_CODE_NODE_*` instead: docs/code/ci.md) |
 | `ROLL_CODE_FARGATE_CLUSTER`, `_SUBNETS`, `_SECURITY_GROUP` | the stack's cluster, isolated subnets (comma separated) and `IsolatedSecurityGroup` | where tasks run |
@@ -700,7 +707,10 @@ planes, WebSockets), 5432, 6379, 9092, 9042, 5671, 8883, 61614 and 5551, each to
 the node. The NLB's health check is `GET http://<node>:7070/healthz`: 200 while the node serves and
 isn't draining. It runs every 5 s and takes a node out after 2 failures, so a stopping node keeps
 serving for at least 15 s after `/healthz` starts failing before it closes listeners. The ECS stop
-timeout is 120 s (drain 90 + NLB 10–15 + margin), which also fits inside Spot's two-minute notice.
+timeout is 120 s, which also fits inside Spot's two-minute notice: 70 for the drain (the wait for
+the NLB included), about 20 for the last clients and requests, 12 for what the products still have
+to store, and 7 for audit rows and margin, after which the process ends itself. That leaves 10,
+since the 120 start before the process hears of the stop.
 
 The instances are the NLB's targets (an ECS service attaches at most five target groups; there are
 nine ports), registered by the instance group. Client IP preservation is off: client addresses
@@ -910,7 +920,7 @@ against it, then removes everything it created (all named `roll-cloud-e2e-*`).
   ("Isolated work", "Not done yet").
 - **Buckets on roll.site** are served by host (`<bucket>.roll.site/<key>`, the Worker's
   `ROLL_BUCKET_DOMAIN`) and by path on the zone (`roll.site/<bucket>/<key>`); set the deployment's
-  CDN `base_url` to `https://roll.site` so purges reach both. Bucket names starting `chg-` are
+  CDN `base_url` to `https://roll.site` so purges reach both. Bucket names starting `chg-` or `sbx-` are
   reserved for previews.
 - **Queues' confirm latency.** Queue logs are S3 Standard objects, group-committed per node: a
   publisher confirm waits about 73 ms p50 (240 ms p99) with S3's latency modelled at 25 ± 10 ms per

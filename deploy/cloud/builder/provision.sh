@@ -8,10 +8,12 @@
 #   provision.sh rotate [id]   a new push key: kept in Secrets Manager, given to the builder (it
 #                              stops, starts with it and keeps its disk), then the old key goes
 #   provision.sh reload <id>   this checkout's scripts on the builder (main's reach it by themselves)
-#   provision.sh stop          stops it (a stuck one: the next deploy's ensure starts it again)
+#   provision.sh unstick       stops it only if it does nothing: one that's compiling is late, not
+#                              stuck (the next deploy's ensure starts a stopped one again)
+#   provision.sh stop          stops it, whatever it does
 #
-# ensure prints one word: running, started, created or down (with status 1). The controller seals a
-# VM's env and never returns it.
+# ensure prints one word: running, started, created or down (with status 1); unstick prints busy or
+# stuck. The controller seals a VM's env and never returns it.
 set -euo pipefail
 cd "$(dirname "$0")"
 export AWS_REGION=us-east-1
@@ -29,6 +31,9 @@ machines() {
 }
 builders() { machines '?metadata.role=roll-main-builder' | jq -c '[.machines[] | select(.desired != "deleted")]'; }
 state() { machines "/$1" | jq -r .state; }
+# Whether machine $1 is on its way up and only waits for a host with room: the controller starts it
+# by itself once there is one, so it needs neither another start nor another machine in its place.
+waits_for_room() { machines "/$1" | jq -e '.desired == "running" and .error.code == "no_capacity"' >/dev/null; }
 # Until machine $1 is $2, or $3 seconds have passed.
 wait_state() {
   local end=$((SECONDS + $3))
@@ -68,7 +73,7 @@ create() {
 ensure() {
   local all id made
   all=$(builders)
-  if jq -e 'any(.[]; .state == "running" or .state == "creating")' <<<"$all" >/dev/null; then
+  if jq -e 'any(.[]; .state == "running" or .state == "creating" or (.desired == "running" and .error.code == "no_capacity"))' <<<"$all" >/dev/null; then
     # One that was replaced stays two days, for whoever looks into why it died.
     for id in $(jq -r '.[] | select(.state == "failed" and (.updated_at | sub("\\.[0-9]+"; "") | fromdateiso8601) < now - 172800) | .id' <<<"$all"); do
       machines "/$id" -X DELETE >/dev/null && log "deleted $id, failed two days ago"
@@ -78,7 +83,7 @@ ensure() {
   fi
   for id in $(jq -r '.[] | select(.state == "stopped" or .state == "failed") | .id' <<<"$all"); do
     log "$id is $(jq -r --arg id "$id" '.[] | select(.id == $id) | "\(.state) \(.error.message // "")"' <<<"$all"): starting it"
-    if machines "/$id/start" -X POST -d '{}' >/dev/null && wait_state "$id" running 45; then
+    if machines "/$id/start" -X POST -d '{}' >/dev/null && { wait_state "$id" running "${START_WAIT:-45}" || waits_for_room "$id"; }; then
       echo started
       return 0
     fi
@@ -150,7 +155,22 @@ stop() {
   done
 }
 
+# A builder that compiles uses whole cores; one whose loop died uses a fraction of one. The
+# controller has a new reading (`usage.cpu_ms`, over about ten seconds) every ten seconds or so.
+unstick() {
+  local n busy=3000
+  for n in 1 2 3; do
+    (( n == 1 )) || sleep "${LOOK_PAUSE:-12}"
+    if builders | jq -e --argjson busy "$busy" 'any(.[]; .state == "running" and (.usage.cpu_ms // 0) >= $busy)' >/dev/null; then
+      echo busy
+      return 0
+    fi
+  done
+  stop
+  echo stuck
+}
+
 case "${1:-}" in
-  ensure | create | rotate | reload | stop) "$@" ;;
-  *) sed -n '2,15p' "$0" >&2; exit 2 ;;
+  ensure | create | rotate | reload | unstick | stop) "$@" ;;
+  *) sed -n '2,18p' "${0##*/}" >&2; exit 2 ;;
 esac

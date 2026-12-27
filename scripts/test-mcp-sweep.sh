@@ -93,7 +93,8 @@ for name in api proxy redis redis-http kafka s3 storage-api queues-amqp queues-s
   previews-smtp apps-listen search-http; do
   flags+=(--$name $L:0)
 done
-"$bin" "${flags[@]}" > "$home/rolld.log" 2>&1 &
+# As rolld/tests/auth.rs starts it (SMALL_STACK).
+RUST_MIN_STACK=${RUST_MIN_STACK:-$((1536 * 1024))} "$bin" "${flags[@]}" > "$home/rolld.log" 2>&1 &
 pid=$!
 # The API's address once every listener is bound (rolld writes the file then).
 for _ in $(seq 120); do
@@ -108,8 +109,14 @@ for _ in $(seq 120); do
   sleep 1
 done
 
+# Whether rolld is still up, and nothing in its log ended one of its threads.
+sound() {
+  kill -0 "$pid" 2>/dev/null || { echo "mcp sweep: rolld went down" >&2; return 1; }
+  ! grep -E 'overflowed its stack|panicked at' "$home/rolld.log" >&2
+}
+
 mkdir -p target
-if python3 -I scripts/mcp-sweep.py "$api" "$home/token" $writes $verbose ${record[@]+"${record[@]}"} ${report[@]+"${report[@]}"}; then
+if python3 -I scripts/mcp-sweep.py "$api" "$home/token" $writes $verbose ${record[@]+"${record[@]}"} ${report[@]+"${report[@]}"} && sound; then
   if [[ ${#record[@]} -gt 0 ]]; then
     python3 -I scripts/mcp_output_schemas.py target/mcp-sweep-samples.json
   elif [[ ${#report[@]} == 0 ]]; then

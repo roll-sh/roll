@@ -6,6 +6,7 @@
 //! Full-text analysis (match family, multi_match, query_string) lives in [`super::text`].
 
 use super::text;
+use crate::breaker::SharedReservation;
 use crate::cluster::Cluster;
 use crate::engine::fields::{FieldInfo, FieldTable, IGNORED_FIELD, Kind, NESTED_PATH_FIELD, ROUTING_FIELD};
 use crate::error::{EsError, EsResult};
@@ -17,7 +18,7 @@ use search_codec::points::encode;
 use search_index::query::{
     BooleanQuery, BoostQuery, ConstantScoreQuery, DisMaxQuery, DocValuesRangeQuery, DocValuesTermsQuery, DvRange, FieldExistsQuery,
     MatchAllQuery, MatchNoneQuery, MultiTermQuery, Occur, PointInSetQuery, PointType, RewriteMethod,
-    TermQuery, ToParentQuery,
+    TermQuery, ToParentQuery, patterns,
 };
 use search_index::schema::ID_FIELD;
 use search_index::{QueryRef, Searcher};
@@ -173,6 +174,9 @@ pub struct QueryCtx<'a> {
     pub runtime_source: super::runtime::RuntimeSource,
     /// Constant-scoring join queries built so far (see [`super::join`]).
     pub constant_joins: std::cell::Cell<u32>,
+    /// What the queries built here hold beyond their size in the request. Whatever keeps one
+    /// longer than this context keeps a clone ([`super::ShardResult`], [`super::aggs::Lookup`]).
+    pub held: SharedReservation,
     /// The searched shard's document filters: `knn` queries take them as more pre-filters.
     pub filter: DocFilter,
     /// Converting the query of nested inner hits: `knn` queries become exact searches over
@@ -330,7 +334,8 @@ pub fn match_none(reason: &str) -> QueryRef {
 /// `QueryShardException` ("failed to create query: …") wrapping a conversion error
 /// (`SearchExecutionContext.toQuery` rethrows `QueryShardException`s and `ParsingException`s).
 pub fn shard_exception(idx: &IndexMeta, e: EsError) -> EsError {
-    if e.kind == "query_shard_exception" || e.kind == "parsing_exception" {
+    // No memory for the query now (429): nothing is wrong with it, and a client tries again.
+    if e.kind == "query_shard_exception" || e.kind == "parsing_exception" || e.status == 429 {
         return e;
     }
     let reason = format!("failed to create query: {}", e.reason());
@@ -371,6 +376,7 @@ impl<'a> QueryCtx<'a> {
             runtime_mappings: None,
             runtime_source: super::runtime::RuntimeSource::Ambient,
             constant_joins: std::cell::Cell::new(0),
+            held: SharedReservation::default(),
             filter: DocFilter::default(),
             exact_knn: std::cell::Cell::new(false),
             strict_unmapped: std::cell::Cell::new(false),
@@ -396,6 +402,12 @@ impl<'a> QueryCtx<'a> {
             Some(alias) => format!("{alias}:{}", self.idx.name),
             None => self.idx.name.clone(),
         }
+    }
+
+    /// This context for queries kept as long as those `held` is charged for.
+    pub fn holding(mut self, held: &SharedReservation) -> QueryCtx<'a> {
+        self.held = held.clone();
+        self
     }
 
     /// This context for a security filter (document level security: a role's, an API key's role
@@ -427,6 +439,7 @@ impl<'a> QueryCtx<'a> {
         // The owner's filter: a browser key's policy doesn't hold it (its `filter` is in it).
         c.owner.set(true);
         c.nested.replace(self.nested.borrow().clone());
+        c.held = self.held.clone();
         let scope = super::runtime::RuntimeScope::of_restriction(&self.cluster.scripts, self.cluster.state(), self.idx, table, self.shard as i32)?;
         c.runtime_source = super::runtime::RuntimeSource::Fixed(scope);
         c.restriction = true;
@@ -717,8 +730,18 @@ impl<'a> QueryCtx<'a> {
         Ok(())
     }
 
-    /// Converts a query (boost and `_name` applied).
+    /// Converts a query (boost and `_name` applied). The automata of all it's made of are
+    /// charged to the `request` breaker for as long as the query is kept, and what compiling
+    /// them takes counts for the whole search ([`patterns`]): once that is used up it fails,
+    /// though a lenient query goes on without a field whose pattern is too complex by itself.
     pub fn to_query(&self, q: &Query) -> EsResult<QueryRef> {
+        let _patterns = patterns::Scope::enter();
+        let out = crate::breaker::charging_automata(|| self.cluster.breakers.request(self.cluster, self.st), || self.convert(q))?;
+        patterns::check().map_err(index_err)?;
+        out
+    }
+
+    fn convert(&self, q: &Query) -> EsResult<QueryRef> {
         // OpenSearch's shard rewrite of a date range its shard's values all fall in: a new
         // `RangeQueryBuilder` without bounds (keeping boost and name, as
         // `AbstractQueryBuilder.rewrite` carries them over), which builds an `exists` query
@@ -922,7 +945,7 @@ impl<'a> QueryCtx<'a> {
             Q::Kql(k) => self.to_query(&super::kql::rewrite(self, k)?),
             Q::Wrapper(w) => {
                 let v = crate::json::parse(&w.source)?.unwrap_or(Value::Null);
-                let (inner, _) = crate::query::parse_query(&v, None, &[])?;
+                let (inner, _) = crate::query::parse_query_at(w.depth, &v, None, &[])?;
                 self.to_query(&inner)
             }
             other => super::extra::to_query(self, other),
@@ -988,9 +1011,8 @@ impl<'a> QueryCtx<'a> {
             // letters in any case among the decoded terms.
             let s = value_text(value);
             if case_insensitive {
-                let aut = search_codec::automaton::Dfa::wildcard(&escape_wildcard(&s), true, search_codec::automaton::dfa::DEFAULT_WORK_LIMIT)
-                    .map_err(|e| EsError::new(400, "too_complex_to_determinize_exception", e.to_string()))?;
-                let aut = Arc::new(super::version_field::Decoded::new(Arc::new(aut)));
+                let aut = patterns::wildcard(&escape_wildcard(&s), true).map_err(index_err)?;
+                let aut = Arc::new(super::version_field::Decoded::new(aut));
                 return Ok(arc(MultiTermQuery::automaton(n, aut, escape_wildcard(&s))));
             }
             return Ok(arc(TermQuery::new(n, super::version_field::encode(&s)?)));
@@ -1154,7 +1176,7 @@ impl<'a> QueryCtx<'a> {
     fn terms_query(&self, t: &crate::query::term_level::Terms) -> EsResult<QueryRef> {
         // Borrowed when the request lists the values (a 45,000-term list is not copied per
         // shard).
-        let mut values: std::borrow::Cow<'_, [Value]> = match (&t.values, &t.lookup) {
+        let values: std::borrow::Cow<'_, [Value]> = match (&t.values, &t.lookup) {
             (Some(v), _) => std::borrow::Cow::Borrowed(v.as_slice()),
             (None, Some(l)) => std::borrow::Cow::Owned(super::extra::terms_lookup(self, l)?),
             (None, None) => std::borrow::Cow::Owned(Vec::new()),
@@ -1162,41 +1184,52 @@ impl<'a> QueryCtx<'a> {
         if values.is_empty() {
             return Ok(match_none("No terms supplied for \"terms\" query."));
         }
-        if t.bitmap {
-            values = std::borrow::Cow::Owned(crate::opensearch::bitmap::terms(self, &t.field, &values)?);
-            if values.is_empty() {
-                return Ok(match_none("empty bitmap"));
-            }
-        }
         let max = self.idx.settings.get("index.max_terms_count").and_then(|v| v.parse::<usize>().ok()).unwrap_or(65536);
+        if t.bitmap {
+            return crate::opensearch::bitmap::query(self, &t.field, &values, max, |values| self.terms_of(t, values));
+        }
         if values.len() > max {
             return Err(EsError::illegal_argument(format!(
                 "The number of terms [{}] used in the Terms Query request has exceeded the allowed maximum of [{max}]. This maximum can be set by changing the [index.max_terms_count] index level setting.",
                 values.len()
             )));
         }
-        let Some(f) = self.field(&t.field) else { return self.unmapped_or_meta_term(&t.field, &values, false, "terms") };
+        if t.lookup.is_some() { self.looked_up_terms(t, &values) } else { self.terms_of(t, &values) }
+    }
+
+    /// `t` for a stored document's values. They aren't in the request: they're charged
+    /// ([`Self::held`]) while they're listed here, and so is what the query keeps of them.
+    fn looked_up_terms(&self, t: &crate::query::term_level::Terms, values: &[Value]) -> EsResult<QueryRef> {
+        let text = values.iter().filter_map(Value::as_str).map(str::len).sum::<usize>() as u64;
+        let listed = std::mem::size_of_val(values) as u64 + text;
+        let kept = values.len() as u64 * kept_per_value(self.indexed_field(&t.field).as_deref()) + 2 * text;
+        self.held.add(self.cluster, self.st, listed + kept, "<terms_lookup>")?;
+        let q = self.terms_of(t, values)?;
+        let none = q.as_any().is::<search_index::query::MatchNoneQuery>();
+        self.held.release(if none { listed + kept } else { listed });
+        Ok(q)
+    }
+
+    /// `t` for the values it was given, looked up or decoded.
+    fn terms_of(&self, t: &crate::query::term_level::Terms, values: &[Value]) -> EsResult<QueryRef> {
+        let Some(f) = self.field(&t.field) else { return self.unmapped_or_meta_term(&t.field, values, false, "terms") };
         if f.kind == Kind::AggregateMetric {
-            return super::aggregate_metric::terms(self, &f, &values, false);
+            return super::aggregate_metric::terms(self, &f, values, false);
         }
         match f.kind {
             Kind::Keyword | Kind::Version | Kind::Text | Kind::MatchOnlyText | Kind::SearchAsYouType | Kind::Flattened | Kind::CountedKeyword => {
                 if !f.index && !f.doc_values {
                     return Err(not_searchable(&f));
                 }
-                let terms: Vec<Vec<u8>> = values
-                    .iter()
-                    .map(|v| {
-                        let s = value_text(v);
-                        Ok(if f.kind.is_text() {
-                            s.into_bytes()
-                        } else if f.kind == Kind::Version {
-                            super::version_field::encode(&s)?
-                        } else {
-                            normalize(&f, &s).into_bytes()
-                        })
+                let terms = self.held_terms(values, |s| {
+                    Ok(if f.kind.is_text() {
+                        s.into_bytes()
+                    } else if f.kind == Kind::Version {
+                        super::version_field::encode(&s)?
+                    } else {
+                        normalize(&f, &s).into_bytes()
                     })
-                    .collect::<EsResult<_>>()?;
+                })?;
                 if f.index {
                     // Lucene's `TermInSetQuery` scores constantly by itself (its explanation is
                     // the query, not a `ConstantScore(…)` around it).
@@ -1216,7 +1249,8 @@ impl<'a> QueryCtx<'a> {
                 }
                 Ok(match_none("The \"terms\" query was rewritten to a \"match_none\" query."))
             }
-            Kind::Wildcard if !crate::opensearch::active() => Ok(super::extra::wildcard_terms(&f, values.iter().map(|v| wildcard_normalized(&f, &value_text(v))).collect())),
+            // Values that aren't in the request are one set too, not a pattern each.
+            Kind::Wildcard if t.bitmap || t.lookup.is_some() || !crate::opensearch::active() => Ok(super::extra::wildcard_terms(&f, self.held_terms(values, |s| Ok(wildcard_normalized(&f, &s)))?)),
             Kind::Boolean | Kind::Ip | Kind::Wildcard => {
                 let mut b = BooleanQuery::new();
                 for v in values.iter() {
@@ -1224,7 +1258,7 @@ impl<'a> QueryCtx<'a> {
                 }
                 Ok(arc(ConstantScoreQuery::new(arc(b))))
             }
-            k if k.is_numeric() || k.is_date() => super::range::numeric_terms(self, &f, &values),
+            k if k.is_numeric() || k.is_date() => super::range::numeric_terms(self, &f, values),
             _ => {
                 let mut b = BooleanQuery::new();
                 for v in values.iter() {
@@ -1233,6 +1267,26 @@ impl<'a> QueryCtx<'a> {
                 Ok(arc(ConstantScoreQuery::new(arc(b))))
             }
         }
+    }
+
+    /// The term `make` builds of each value's text. What the terms take beyond those texts (a
+    /// flattened field's key before each of them, what a normalizer adds) isn't in the request:
+    /// it's charged as they're built, twice (the filter cache's key holds them too), for as long
+    /// as [`Self::held`] is.
+    fn held_terms<T: AsRef<[u8]>>(&self, values: &[Value], make: impl Fn(String) -> EsResult<T>) -> EsResult<Vec<T>> {
+        let mut terms = Vec::with_capacity(values.len());
+        let mut more = 0;
+        for v in values {
+            let text = value_text(v);
+            let len = text.len();
+            let term = make(text)?;
+            more += 2 * term.as_ref().len().saturating_sub(len);
+            terms.push(term);
+            if more >= 4096 {
+                self.held.add(self.cluster, self.st, std::mem::take(&mut more) as u64, "<terms_query>")?;
+            }
+        }
+        Ok(terms)
     }
 
     /// `SearchIndexNameMatcher`: whether an `_index` pattern resolves (leniently, wildcards
@@ -1771,6 +1825,23 @@ fn wildcard_normalized(f: &FieldInfo, s: &str) -> String {
     }
 }
 
+/// What a `terms` query on `f` holds for each value besides its term's text, by what
+/// [`QueryCtx::terms_of`] builds for the field's kind.
+pub(crate) fn kept_per_value(f: Option<&FieldInfo>) -> u64 {
+    // One set: the point or the term, its text in the query's description, its place in the
+    // filter cache's key.
+    const IN_A_SET: u64 = 96;
+    // A clause each: its query and its weight, whose description names the field.
+    const A_CLAUSE: u64 = 1024;
+    match f {
+        Some(f) if f.kind.is_text() || f.kind.is_keyword_like() || f.kind == Kind::Flattened => IN_A_SET,
+        Some(f) if f.index && (f.kind.is_numeric() || f.kind.is_date()) => IN_A_SET,
+        Some(f) => A_CLAUSE + f.name.len() as u64,
+        // A meta field's set, or nothing.
+        None => IN_A_SET,
+    }
+}
+
 /// A keyword value through the field's normalizer (`normalize` for multi-term queries).
 pub fn normalize(f: &FieldInfo, s: &str) -> String {
     let v = match &f.normalizer {
@@ -1821,8 +1892,12 @@ fn ci_described(f: &FieldInfo, s: &str, q: QueryRef) -> QueryRef {
 }
 
 fn ci_term(field: u32, s: &str) -> EsResult<MultiTermQuery> {
-    let aut = search_codec::automaton::Dfa::term_case_insensitive(s, search_codec::automaton::dfa::DEFAULT_WORK_LIMIT)
-        .map_err(|e| EsError::new(400, "too_complex_to_determinize_exception", e.to_string()))?;
+    use search_codec::automaton::{Dfa, dfa::DEFAULT_WORK_LIMIT};
+    let aut = if search_index::query::multiterm::past_every_term(s.len(), 0) {
+        Dfa::empty()
+    } else {
+        Dfa::term_case_insensitive(s, DEFAULT_WORK_LIMIT).map_err(|e| EsError::new(400, "too_complex_to_determinize_exception", e.to_string()))?
+    };
     Ok(MultiTermQuery::automaton(field, Arc::new(aut), escape_wildcard(s)))
 }
 
@@ -1869,7 +1944,9 @@ pub fn calculate_msm(optional: i32, spec: &str) -> EsResult<i32> {
             let (n, rest) = part.split_once('<').ok_or_else(bad)?;
             let n: i32 = n.trim().parse().map_err(|_| bad())?;
             if optional > n {
-                result = calculate_msm(optional, rest)?;
+                // A condition's own value is a number or a percentage: like Elasticsearch, what
+                // follows another `<` isn't read.
+                result = calculate_msm(optional, rest.split('<').next().unwrap_or_default())?;
             } else {
                 break;
             }
@@ -1906,6 +1983,7 @@ mod tests {
         assert_eq!(calculate_msm(2, "200%").unwrap(), 4);
         assert_eq!(calculate_msm(2, "-5").unwrap(), 0);
         assert!(calculate_msm(2, "x").is_err());
+        assert_eq!(calculate_msm(5, "2<3<4").unwrap(), 3);
     }
 
     #[test]

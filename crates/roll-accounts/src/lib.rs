@@ -9,6 +9,7 @@
 //! - [`api::router`] serves `/v1/accounts`. [`Accounts::sessions`] is what rolld's gate
 //!   (`roll_auth::check`) resolves session cookies with.
 
+pub mod agents;
 mod alerts;
 pub mod api;
 pub mod audit;
@@ -577,6 +578,8 @@ pub struct Accounts {
     directory: std::sync::RwLock<Option<Arc<dyn scim_groups::Directory>>>,
     /// Where visitors' sign-ins go (rolld: roll apps' `access.sso`); none: there are none.
     visit_gate: std::sync::RwLock<Option<Arc<dyn oauth::VisitGate>>>,
+    /// Where an agent that signed its person up is let in (rolld: roll-access); none: none can.
+    devices: std::sync::RwLock<Option<Arc<dyn agents::Devices>>>,
     /// This node's reseal heartbeat (`reseal.rs`), while accounts runs.
     reseal_heartbeat: std::sync::OnceLock<roll_keyring::reseal::Heartbeat>,
 }
@@ -674,6 +677,11 @@ impl Accounts {
             db.add_column("email_codes", "browser_hash", "TEXT")?;
             db.add_column("email_codes", "return_to", "TEXT")?;
         }
+        // The device request a code lets in, when an agent asked for it (`agents.rs`): it's no
+        // browser's sign-in code, and theirs isn't one of these.
+        if !db.has_column("email_codes", "device")? {
+            db.add_column("email_codes", "device", "TEXT")?;
+        }
         // Which run holds an offboarding (renewed while its hooks run).
         if !db.has_column("account_offboardings", "claim")? {
             db.add_column("account_offboardings", "claim", "TEXT")?;
@@ -689,7 +697,7 @@ impl Accounts {
         }
         let doh = std::env::var("ROLL_ACCOUNTS_DOH").ok().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| "https://cloudflare-dns.com/dns-query".into());
         let txt: Arc<dyn sso::TxtLookup> = Arc::new(sso::Doh { client: sso_http.clone(), url: doh });
-        let accounts = Accounts { db, config, mailer, http, sso_http, sso_discovery: Default::default(), txt: std::sync::RwLock::new(txt), audit: Default::default(), owners, on_deleted: Default::default(), on_offboarded: Default::default(), on_sso_ended: Default::default(), sso_grant_locks: Default::default(), sudo_ms: std::sync::atomic::AtomicI64::new(sudo::SUDO_MS), offboarding_claim_ms: std::sync::atomic::AtomicI64::new(offboarding::CLAIM_MS), ssh_pruned: Default::default(), ssh_unverified_until: std::sync::atomic::AtomicI64::new(ssh_keys::UNVERIFIED_UNTIL_MS), directory: Default::default(), visit_gate: Default::default(), reseal_heartbeat: Default::default() };
+        let accounts = Accounts { db, config, mailer, http, sso_http, sso_discovery: Default::default(), txt: std::sync::RwLock::new(txt), audit: Default::default(), owners, on_deleted: Default::default(), on_offboarded: Default::default(), on_sso_ended: Default::default(), sso_grant_locks: Default::default(), sudo_ms: std::sync::atomic::AtomicI64::new(sudo::SUDO_MS), offboarding_claim_ms: std::sync::atomic::AtomicI64::new(offboarding::CLAIM_MS), ssh_pruned: Default::default(), ssh_unverified_until: std::sync::atomic::AtomicI64::new(ssh_keys::UNVERIFIED_UNTIL_MS), directory: Default::default(), visit_gate: Default::default(), devices: Default::default(), reseal_heartbeat: Default::default() };
         // Every node says which key it seals with, rotating or not.
         if let Some(h) = accounts.start_heartbeat() {
             let _ = accounts.reseal_heartbeat.set(h);
@@ -1450,6 +1458,29 @@ impl Accounts {
         self.email_challenge(challenge, email, None, None, None)
     }
 
+    /// Whether a mail may go to someone new at `email` now: `None` when nothing lets that address
+    /// in or too many went out lately, else whether they're asking to join the beta. Nobody added
+    /// them (their domain alone lets them in, or the beta takes anyone's name), so made-up addresses
+    /// cost mails: few an hour go out, and the counters such addresses leave are swept.
+    pub(crate) fn newcomer(&self, email: &str, policy: &domains::DomainPolicy, ip: Option<std::net::IpAddr>) -> Result<Option<bool>> {
+        if !policy.joins(email) && !policy.beta {
+            return Ok(None);
+        }
+        let hour_ago = self.db.now_ms()? - 60 * MINUTE;
+        self.db.write(|c| c.execute("DELETE FROM throttle WHERE (key LIKE 'send:%' OR key LIKE 'beta-from:%') AND since <= ?", [hour_ago]))?;
+        if policy.joins(email) {
+            return Ok(self.attempt("join-mails", JOIN_MAILS_PER_HOUR, 60 * MINUTE)?.then_some(false));
+        }
+        if self.beta_approved(email)? {
+            // An admin let this address in: it's as good as an invite.
+            return Ok(Some(false));
+        }
+        let from = ip.map(places::network_of);
+        // The network first: one that's past its own share uses up nobody else's.
+        let within = from.map_or(Ok(true), |n| self.attempt(&format!("beta-from:{n}"), BETA_MAILS_PER_NETWORK, 60 * MINUTE))? && self.attempt("beta-mails", BETA_MAILS_PER_HOUR, 60 * MINUTE)?;
+        Ok(within.then_some(true))
+    }
+
     /// `link`: the mail carries a sign-in link too, for the browser and the way back given.
     fn email_challenge(&self, challenge: &str, email: &str, invite: Option<&str>, link: Option<(Option<&str>, Option<&str>)>, ip: Option<std::net::IpAddr>) -> Result<Option<Mail>> {
         let email = normalize_email(email)?;
@@ -1469,29 +1500,13 @@ impl Accounts {
             },
             (None, None) => match self.invite_for(&email)? {
                 Some(inv) => (None, Some(inv)),
-                // Nobody added them: their domain alone lets them in, or the beta takes anyone's
-                // name, so made-up addresses cost mails. Few an hour go out, and the counters such
-                // addresses leave are swept.
-                None if policy.joins(&email) || policy.beta => {
-                    let hour_ago = self.db.now_ms()? - 60 * MINUTE;
-                    self.db.write(|c| c.execute("DELETE FROM throttle WHERE (key LIKE 'send:%' OR key LIKE 'beta-from:%') AND since <= ?", [hour_ago]))?;
-                    let within = if policy.joins(&email) {
-                        self.attempt("join-mails", JOIN_MAILS_PER_HOUR, 60 * MINUTE)?
-                    } else if self.beta_approved(&email)? {
-                        // An admin let this address in: it's as good as an invite.
-                        true
-                    } else {
-                        asking = true;
-                        let from = ip.map(places::network_of);
-                        // The network first: one that's past its own share uses up nobody else's.
-                        from.map_or(Ok(true), |n| self.attempt(&format!("beta-from:{n}"), BETA_MAILS_PER_NETWORK, 60 * MINUTE))? && self.attempt("beta-mails", BETA_MAILS_PER_HOUR, 60 * MINUTE)?
-                    };
-                    if !within {
-                        return Ok(None);
+                None => match self.newcomer(&email, &policy, ip)? {
+                    Some(new) => {
+                        asking = new;
+                        (None, None)
                     }
-                    (None, None)
-                }
-                None => return Ok(None),
+                    None => return Ok(None),
+                },
             },
         };
         if !self.attempt(&format!("send:{email}"), SENDS_PER_HOUR, 60 * MINUTE)? {
@@ -1544,19 +1559,27 @@ impl Accounts {
     /// was made now (`invite`: an admin added them; `joined`: their domain let them in; `beta`: an
     /// admin let them into the beta).
     pub fn email_verify(&self, challenge: &str, code: &str) -> Result<(String, Option<&'static str>)> {
+        let p = self.spend_code(challenge, code, false)?;
+        self.proved_address(&p.email, p.user, p.invite)
+    }
+
+    /// Check a challenge's code and use it up: what it proved. `agent`: a code an agent asked for
+    /// (`agents.rs`), or one a browser did; neither works as the other.
+    pub(crate) fn spend_code(&self, challenge: &str, code: &str, agent: bool) -> Result<Proved> {
+        let whose = if agent { "device IS NOT NULL" } else { "device IS NULL" };
         let now = self.db.now_ms()?;
         // A try is used up before the code is checked, in one write: guesses sent in parallel
         // can't share one.
         let row = self.db.write(|c| {
-            if c.execute("UPDATE email_codes SET attempts = attempts + 1 WHERE id = ? AND attempts < ? AND expires_at > ?", params![challenge, CODE_TRIES, now])? == 0 {
+            if c.execute(&format!("UPDATE email_codes SET attempts = attempts + 1 WHERE id = ? AND attempts < ? AND expires_at > ? AND {whose}"), params![challenge, CODE_TRIES, now])? == 0 {
                 return Ok(None);
             }
-            c.query_row("SELECT email, user_id, invite_id, code_hash FROM email_codes WHERE id = ?", [challenge], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?))
+            c.query_row("SELECT email, user_id, invite_id, code_hash, device FROM email_codes WHERE id = ?", [challenge], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?))
             })
             .optional()
         })?;
-        let Some((email, user, invite, hash)) = row else { return Err(Error::bad_code()) };
+        let Some((email, user, invite, hash, device)) = row else { return Err(Error::bad_code()) };
         // Counted against the person, the invite, or (someone joining by their domain) the
         // challenge itself: each exists.
         let key = format!("code:{}", user.as_deref().or(invite.as_deref()).unwrap_or(challenge));
@@ -1568,7 +1591,7 @@ impl Accounts {
             return Err(Error::bad_code());
         }
         self.forget(&key)?;
-        self.proved_address(&email, user, invite)
+        Ok(Proved { email, user, invite, device })
     }
 
     /// Open a sign-in mail's link. In the browser that asked for the mail (`browser`: its binding
@@ -1621,6 +1644,15 @@ impl Accounts {
             },
         }
     }
+}
+
+/// What a code that came back proved: the address, and whose or which invite's it was.
+pub(crate) struct Proved {
+    pub email: String,
+    pub user: Option<String>,
+    pub invite: Option<String>,
+    /// The device request it lets in, for an agent's.
+    pub device: Option<String>,
 }
 
 /// What opening a sign-in mail's link came to.

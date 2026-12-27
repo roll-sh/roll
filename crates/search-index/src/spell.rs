@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, HashSet};
 use search_codec::automaton::{Dfa, edit_distance};
 
 use crate::error::{Error, Result};
+use crate::query::multiterm::past_every_term;
 use crate::search::Searcher;
 
 /// When to suggest (`suggest_mode`).
@@ -135,6 +136,9 @@ impl Searcher {
         } else {
             term
         };
+        if past_every_term(term.len(), opts.max_edits) {
+            return Ok(Vec::new());
+        }
         let mut docfreq = self.term_stats(field, term.as_bytes()).doc_freq as i64;
         if opts.suggest_mode == SuggestMode::Missing && docfreq > 0 {
             return Ok(Vec::new());

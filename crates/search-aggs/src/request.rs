@@ -37,6 +37,8 @@ pub struct AggDef {
 #[derive(Debug)]
 pub struct PipelineDef {
     pub name: String,
+    /// `name`, shared by every result of the pipeline.
+    pub shared_name: Arc<str>,
     pub type_name: &'static str,
     pub meta: Option<Arc<Json>>,
     pub kind: crate::pipeline::PipelineKind,

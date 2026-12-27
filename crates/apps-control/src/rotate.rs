@@ -248,6 +248,8 @@ impl Apps {
         for env in &in_secrets {
             in_folders.push((env.clone(), self.key_to_rotate(service, kind, r#ref, env, who).await?));
         }
+        // And that every redeploy could go live: another link that's gone would stop them all.
+        self.would_deploy(service, &targets, (kind, r#ref)).await?;
         // Its entry commits with the change's first write (the swap, else roll secrets' first
         // rotation's retirement row), whatever the redeploys do next: which environments, never
         // a value; then what roll secrets didn't rotate.

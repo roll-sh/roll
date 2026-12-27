@@ -42,7 +42,7 @@ export function PolicyPanel({ removesGuardrails }: { removesGuardrails: boolean 
   // The fields typed into show the policy as it is again when an edit isn't saved.
   const [back, setBack] = useState(0);
   const [unread, setUnread] = useState<string | null>(null);
-  // Which lines match nothing is a mark on them: without it the page is the same.
+  // Which lines don't do what they say is a mark on them: without it the page is the same.
   const mark = () => accessApi.checkup().then((c) => setDead(c.policy ?? []), () => {});
   const read = async () => {
     void mark();
@@ -203,7 +203,7 @@ const NOBODY: Person[] = [];
 
 const capital = (t: string) => t.charAt(0).toUpperCase() + t.slice(1);
 
-/** The lines of one kind, each a sentence; one that protects nothing says so, and why. */
+/** The lines of one kind, each a sentence; one that holds nothing, or more than it says, is marked, with why. */
 function Lined({ lines, exact, remove }: { lines: { text: string; dead?: string; reason?: string }[]; /** Addresses, not sentences. */ exact?: boolean; remove?: (i: number) => void }) {
   if (!lines.length) return null;
   return (
@@ -215,7 +215,7 @@ function Lined({ lines, exact, remove }: { lines: { text: string; dead?: string;
             {l.reason && <span className="text-muted">. {l.reason}</span>}
             {l.dead && (
               <span className="mt-0.5 block text-[12.5px] text-muted">
-                <span className="text-danger">Matches nothing.</span> {capital(l.dead)}.
+                <span className="text-danger">Doesn&apos;t do what it says.</span> {capital(l.dead)}.
               </span>
             )}
           </span>

@@ -4,12 +4,18 @@
 //! the resulting log records are appended in one write (group commit), and only then are
 //! publisher confirms settled and messages delivered — so a delivered or confirmed persistent
 //! message is always durable.
+//!
+//! A dead-lettered message leaves its queue once the next one has it ([`super::letters`]).
 
+use super::config::DeadLetterStrategy;
+use super::letters::{Arrived, Handed, Letters, OUT, OUT_BYTES};
 use super::*;
 use crate::deadletter::{self, Reason};
 use crate::error::{ACCESS_REFUSED, AmqpError};
+use crate::gate::{Gate, Pass};
 use crate::log::{Durable, Log};
 use crate::message::Message;
+use crate::pace::{OVER_LENGTH, Pace};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Weak;
@@ -19,8 +25,19 @@ use tracing::warn;
 
 /// What a queue needs from its vhost.
 pub trait QueueHost: Send + Sync + 'static {
-    /// Republish a dead-lettered message through `exchange` (asynchronously).
-    fn republish(&self, exchange: String, msg: Message, from_queue: String);
+    /// Pass dead letters on through `exchange` (asynchronously), in this order, keeping `pass`
+    /// until each of them has told how far it came.
+    fn hand_over(&self, exchange: String, letters: Vec<Handed>, from_queue: String, pass: Pass);
+    /// A dead letter was given up: `from_queue` has no room to keep it.
+    fn letter_dropped(&self, _exchange: &str, _from_queue: &str, _why: &str) {}
+    /// When messages may be passed on.
+    fn gate(&self) -> Gate {
+        Gate::default()
+    }
+    /// How fast they may be.
+    fn pace(&self) -> Arc<Pace> {
+        Arc::default()
+    }
     /// The queue deleted itself (auto-delete, `x-expires`) or was deleted.
     fn queue_removed(&self, name: &str);
 }
@@ -33,13 +50,17 @@ const CONSUMER_TIMEOUT_CHECK: Duration = Duration::from_secs(5);
 /// otherwise cost a log write per ack.
 const SETTLE_DELAY: Duration = Duration::from_millis(10);
 const SETTLE_GROUP: usize = 512;
+/// How often a queue with letters on their way brings its numbers up to date.
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
 
 // ── log records ──
 
 pub(crate) enum Record {
     Enqueue { seq: u64, delivery_count: u32, msg: MessageRef },
     Settle { seqs: Vec<u64> },
-    Returned { seq: u64, delivery_count: u32 },
+    /// Back in the queue, or `leaving` it for good (`at-least-once`). That's an extra byte at the
+    /// end: a version that doesn't know it hands the message out again.
+    Returned { seq: u64, delivery_count: u32, leaving: Option<Reason> },
     /// A requeued message changed by AMQP 1.0's `modified` outcome: replaces the logged one.
     Modified { seq: u64, delivery_count: u32, msg: MessageRef },
 }
@@ -62,10 +83,13 @@ impl Record {
                     b.put_u64(*s);
                 }
             }
-            Record::Returned { seq, delivery_count } => {
+            Record::Returned { seq, delivery_count, leaving } => {
                 b.put_u8(3);
                 b.put_u64(*seq);
                 b.put_u32(*delivery_count);
+                if let Some(reason) = leaving {
+                    b.put_u8(reason.code());
+                }
             }
             Record::Modified { seq, delivery_count, msg } => {
                 b.reserve(13 + msg.encoded_len());
@@ -93,7 +117,11 @@ impl Record {
                 }
                 Record::Settle { seqs: (0..n).map(|_| b.get_u64()).collect() }
             }
-            3 => Record::Returned { seq: get_u64(&mut b)?, delivery_count: get_u32(&mut b)? },
+            3 => {
+                let seq = get_u64(&mut b)?;
+                let delivery_count = get_u32(&mut b)?;
+                Record::Returned { seq, delivery_count, leaving: get_u8(&mut b).ok().and_then(Reason::from_code) }
+            }
             4 => {
                 let seq = get_u64(&mut b)?;
                 let delivery_count = get_u32(&mut b)?;
@@ -107,14 +135,14 @@ impl Record {
 // ── state ──
 
 #[derive(Clone)]
-struct Entry {
-    seq: u64,
+pub(super) struct Entry {
+    pub(super) seq: u64,
     msg: MessageRef,
     prio: u8,
     expires_ms: Option<u64>,
     delivery_count: u32,
     redelivered: bool,
-    size: u64,
+    pub(super) size: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -150,6 +178,12 @@ pub(crate) struct Engine {
     shared: Arc<QueueShared>,
     me: Weak<QueueHandle>,
     host: Arc<dyn QueueHost>,
+    gate: Gate,
+    pace: Arc<Pace>,
+    /// The gate was shut when last asked: look again when it opens.
+    shut: bool,
+    /// Dead letters that haven't arrived yet. Only a queue that has some pays for this.
+    letters: Option<Box<Letters>>,
     /// Ready messages by (inverted priority, seq): the first entry is the head.
     ready: BTreeMap<(u8, u64), Entry>,
     unacked: HashMap<u64, Unacked>,
@@ -160,14 +194,19 @@ pub(crate) struct Engine {
     ready_bytes: u64,
     unacked_bytes: u64,
     log: Option<Arc<dyn Log>>,
-    /// seq → log index of its enqueue record, and the reverse (for compaction).
+    /// seq → log index of its enqueue record, and the reverse (for compaction). A message copied
+    /// forward keeps its old index here until the copy is durable: the log is cut by these.
     persisted: HashMap<u64, u64>,
     live_idx: BTreeMap<u64, u64>,
+    /// Copies forward that failed since the last that worked, and when to try again.
+    copy_failures: u32,
+    copy_after: Option<Instant>,
     pending_records: Vec<Record>,
     pending_seqs: Vec<Option<u64>>,
     /// Seqs whose enqueue record is in `pending_records`, and those of them that already left
     /// the queue (classic queues deliver before the flush): they get a settle once written.
     pending_enq: HashSet<u64>,
+    pending_new: Vec<New>,
     forgotten: Vec<u64>,
     pending_settles: Vec<u64>,
     /// When the oldest of `pending_settles` gets written even without other records.
@@ -190,22 +229,45 @@ pub(crate) struct Engine {
     zero_ttl: Vec<(u8, u64)>,
 }
 
+/// A message written for the first time.
+struct New {
+    prio: u8,
+    seq: u64,
+    /// Its sender hears whether it was stored.
+    told: bool,
+}
+
 /// A write on its way to disk and what waits for it.
 struct Inflight {
     durable: Durable,
     confirms: Vec<(ConfirmTicket, bool)>,
     replies: Vec<(oneshot::Sender<PublishResult>, PublishResult)>,
+    new: Vec<New>,
+    /// Messages this write copies forward: their seqs and the copies' log indices.
+    copies: Vec<(u64, u64)>,
 }
 
 /// Writes a classic queue may have waiting for fsync before it waits for the oldest.
 const MAX_INFLIGHT: usize = 64;
+
+/// How long a queue leaves its log alone after a copy forward failed. Doubles with each failure
+/// in a row, to about an hour: on a full disk every try takes more of it.
+#[cfg(not(test))]
+const COPY_AGAIN: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const COPY_AGAIN: Duration = Duration::from_millis(500);
 
 /// Start a queue actor, replaying its log first.
 pub async fn spawn(meta: QueueMeta, config: QueueConfig, log: Option<Arc<dyn Log>>, host: Arc<dyn QueueHost>) -> anyhow::Result<QueueRef> {
     let (tx, rx) = mpsc::channel(MAILBOX);
     let shared = Arc::new(QueueShared::default());
     let handle = Arc::new(QueueHandle::new(meta.clone(), config.kind, shared.clone(), tx).with_settle_lane());
+    let (gate, pace) = (host.gate(), host.pace());
     let mut engine = Engine {
+        shut: gate.pass().is_none(),
+        gate,
+        pace,
+        letters: None,
         meta,
         config,
         shared,
@@ -222,9 +284,12 @@ pub async fn spawn(meta: QueueMeta, config: QueueConfig, log: Option<Arc<dyn Log
         log,
         persisted: HashMap::new(),
         live_idx: BTreeMap::new(),
+        copy_failures: 0,
+        copy_after: None,
         pending_records: Vec::new(),
         pending_seqs: Vec::new(),
         pending_enq: HashSet::new(),
+        pending_new: Vec::new(),
         forgotten: Vec::new(),
         pending_settles: Vec::new(),
         settles_due: None,
@@ -252,6 +317,7 @@ impl Engine {
         let Some(log) = self.log.clone() else { return Ok(()) };
         let (first, next) = log.bounds();
         let mut live: BTreeMap<u64, (Entry, u64)> = BTreeMap::new();
+        let mut leaving: HashMap<u64, Reason> = HashMap::new();
         let mut at = first;
         while at < next {
             let batch = log.read(at, 4096, 32 << 20).await?;
@@ -268,11 +334,16 @@ impl Engine {
                     Record::Settle { seqs } => {
                         for s in seqs {
                             live.remove(&s);
+                            leaving.remove(&s);
                         }
                     }
-                    Record::Returned { seq, delivery_count } => {
+                    Record::Returned { seq, delivery_count, leaving: why } => {
                         if let Some((e, _)) = live.get_mut(&seq) {
                             e.delivery_count = delivery_count;
+                            match why {
+                                Some(why) => leaving.insert(seq, why),
+                                None => leaving.remove(&seq),
+                            };
                         }
                     }
                     Record::Modified { seq, delivery_count, msg } => {
@@ -290,6 +361,10 @@ impl Engine {
             self.next_seq = self.next_seq.max(seq + 1);
             self.persisted.insert(seq, idx);
             self.live_idx.insert(idx, seq);
+            if let Some(&reason) = leaving.get(&seq) {
+                self.letters.get_or_insert_with(Letters::new).push(e, reason);
+                continue;
+            }
             self.track_dedup(&e.msg, seq);
             self.ready_bytes += e.size;
             self.ready.insert((e.prio, seq), e);
@@ -319,16 +394,26 @@ impl Engine {
         enum Woke {
             Cmd(Option<QueueCmd>),
             Durable(anyhow::Result<()>),
+            Letter((u64, Arrived)),
             Settles,
             Timer,
+            Opened,
         }
-        let shared = self.shared.clone();
+        let (shared, gate) = (self.shared.clone(), self.gate.clone());
         loop {
             let deadline = self.next_deadline();
+            let shut = self.shut;
             let woke = {
+                let (inflight, letters) = (&mut self.inflight, &mut self.letters);
                 let oldest = async {
-                    match self.inflight.front_mut() {
+                    match inflight.front_mut() {
                         Some(f) => (&mut f.durable).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let answer = async {
+                    match letters {
+                        Some(l) => l.answer().await,
                         None => std::future::pending().await,
                     }
                 };
@@ -337,13 +422,21 @@ impl Engine {
                     _ = shared.settles.wake.notified() => Woke::Settles,
                     c = rx.recv() => Woke::Cmd(c),
                     r = oldest => Woke::Durable(r),
+                    a = answer => Woke::Letter(a),
+                    _ = gate.opened(), if shut => Woke::Opened,
                     _ = tokio::time::sleep_until(deadline) => Woke::Timer,
                 }
             };
             let cmd = match woke {
                 Woke::Cmd(c) => c,
                 Woke::Durable(r) => {
-                    self.settle_oldest(r);
+                    let failed = r.is_err();
+                    if self.settle_oldest(r) {
+                        self.cut_front().await;
+                    }
+                    if failed {
+                        self.publish_stats();
+                    }
                     continue;
                 }
                 Woke::Settles => {
@@ -354,7 +447,15 @@ impl Engine {
                     }
                     continue;
                 }
-                Woke::Timer => {
+                Woke::Letter((seq, a)) => {
+                    self.letter_arrived(seq, a);
+                    self.after_batch().await;
+                    if self.deleted || self.stopped {
+                        break;
+                    }
+                    continue;
+                }
+                Woke::Timer | Woke::Opened => {
                     self.on_timer();
                     self.after_batch().await;
                     if self.deleted || self.stopped {
@@ -384,8 +485,9 @@ impl Engine {
             }
         }
         if !self.deleted {
-            // A stopping queue keeps the acks it was sent.
+            // A stopping queue keeps the acks it was sent, and forgets the letters that arrived.
             self.take_settles().await;
+            self.take_answers();
             self.flush_all().await;
         }
         self.drain_inflight().await;
@@ -409,6 +511,10 @@ impl Engine {
     }
 
     async fn after_batch(&mut self) {
+        if self.shut && self.gate.pass().is_some() {
+            self.shut = false;
+        }
+        self.take_answers();
         // Classic queues hand messages to consumers before they are on disk, like RabbitMQ's:
         // publishers are still confirmed only once they are, so a crash can redeliver (the
         // publisher retries) but never loses a confirmed message. Quorum queues deliver only
@@ -424,6 +530,7 @@ impl Engine {
         self.expire_zero_ttl();
         self.enforce_limits();
         self.flush().await;
+        self.send_letters();
         self.maybe_compact().await;
         self.publish_stats();
     }
@@ -471,8 +578,19 @@ impl Engine {
         if let Some(due) = self.settles_due {
             d = d.min(due);
         }
+        if !self.shut
+            && let Some(due) = self.letters.as_ref().and_then(|l| l.due(self.pace.why() != 0))
+        {
+            d = d.min(due);
+        }
+        // Whoever looks at the queue sees why they wait.
+        if self.letters.as_ref().is_some_and(|l| l.len() > l.stuck()) {
+            d = d.min(now + LOOK_AGAIN);
+        }
         if let Some(exp) = self.config.expires
             && self.consumers.is_empty()
+            && !self.shut
+            && self.leaving() == 0
         {
             d = d.min(self.last_used + Duration::from_millis(exp));
         }
@@ -500,7 +618,13 @@ impl Engine {
             && self.consumers.is_empty()
             && self.last_used.elapsed() >= Duration::from_millis(exp)
         {
-            self.delete_self();
+            // Not before the vhost knows the queue (it would keep one that's gone), nor before
+            // its letters have arrived.
+            if self.gate.pass().is_none() {
+                self.shut = true;
+            } else if self.leaving() == 0 {
+                self.delete_self();
+            }
         }
     }
 
@@ -600,7 +724,7 @@ impl Engine {
                 self.drain_inflight().await;
                 let r = if if_unused && !self.consumers.is_empty() {
                     Err(AmqpError::precondition(format!("queue '{}' in vhost '{}' in use", self.meta.name, self.meta.vhost)))
-                } else if if_empty && !(self.ready.is_empty() && self.unacked.is_empty()) {
+                } else if if_empty && !(self.ready.is_empty() && self.unacked.is_empty() && (self.leaving() == 0 || !self.keeps_letters())) {
                     Err(AmqpError::precondition(format!("queue '{}' in vhost '{}' is not empty", self.meta.name, self.meta.vhost)))
                 } else {
                     let n = self.ready.len() as u64;
@@ -668,6 +792,7 @@ impl Engine {
                 let _ = reply.send(v);
             }
             QueueCmd::Stop { reply } => {
+                self.take_answers();
                 self.flush_all().await;
                 self.drain_inflight().await;
                 for c in self.consumers.drain(..) {
@@ -712,18 +837,27 @@ impl Engine {
     fn publish(&mut self, msg: MessageRef, confirm: Option<ConfirmTicket>, reply: Option<oneshot::Sender<PublishResult>>) {
         self.shared.last_activity_ms.store(crate::now_ms() as i64, Ordering::Relaxed);
         if let Some(k) = self.dedup_key(&msg)
-            && self.dedup.contains_key(&k)
+            && let Some(&first) = self.dedup.get(&k)
         {
+            // It's confirmed once the first one is stored: with that one's write, if it's under way.
+            if let Some(f) = self.inflight.iter_mut().find(|f| f.new.iter().any(|n| n.seq == first)) {
+                f.confirms.extend(confirm.map(|c| (c, true)));
+                f.replies.extend(reply.map(|r| (r, PublishResult::Duplicate)));
+                return;
+            }
             self.finish_publish(confirm, reply, PublishResult::Duplicate, true);
             return;
         }
         // reject-publish decides at publish time from the ready count.
         if matches!(self.config.overflow, Overflow::RejectPublish | Overflow::RejectPublishDlx) && self.over_limit(1, msg.size() as u64) {
+            let refused = if self.full_for_now(msg.size() as u64) { PublishResult::Failed } else { PublishResult::Rejected };
             if self.config.overflow == Overflow::RejectPublishDlx {
-                self.dead_letter(&msg, Reason::MaxLen);
+                let e = self.entry(self.next_seq, msg, 0);
+                self.next_seq += 1;
+                self.bury(e, Reason::MaxLen);
             }
             self.shared.dropped.fetch_add(1, Ordering::Relaxed);
-            self.finish_publish(confirm, reply, PublishResult::Rejected, false);
+            self.finish_publish(confirm, reply, refused, false);
             return;
         }
         let seq = self.next_seq;
@@ -735,6 +869,7 @@ impl Engine {
             self.pending_records.push(Record::Enqueue { seq, delivery_count: 0, msg });
             self.pending_seqs.push(Some(seq));
             self.pending_enq.insert(seq);
+            self.pending_new.push(New { prio: e.prio, seq, told: confirm.is_some() || reply.is_some() });
         }
         if self.is_zero_ttl(&e.msg) {
             self.zero_ttl.push((e.prio, seq));
@@ -755,21 +890,46 @@ impl Engine {
     }
 
     fn over_limit(&self, extra: u64, extra_bytes: u64) -> bool {
-        let n = self.ready.len() as u64 + extra;
-        let b = self.ready_bytes + extra_bytes;
+        // Letters that can't leave count too, or they'd pile up without an end. (Where the queue
+        // refuses nothing, `trim_letters` sees to it.)
+        let kept = self.letters.as_ref().filter(|l| self.config.overflow == Overflow::RejectPublish && (l.stuck() > 0 || self.keeps_letters()));
+        let n = self.ready.len() as u64 + kept.map_or(0, |l| l.len()) + extra;
+        let b = self.ready_bytes + kept.map_or(0, |l| l.bytes()) + extra_bytes;
         self.config.max_length.is_some_and(|m| n > m) || self.config.max_length_bytes.is_some_and(|m| b > m)
     }
 
+    /// Whether only letters that can still leave are in the way: there's room once they've left, so
+    /// a letter that comes back is sent again and not dropped.
+    fn full_for_now(&self, size: u64) -> bool {
+        let about_to_leave = self.letters.as_ref().is_some_and(|l| l.moving());
+        let over = |n: u64, limit: Option<u64>| limit.is_some_and(|m| n > m);
+        about_to_leave && !over(self.ready.len() as u64 + 1, self.config.max_length) && !over(self.ready_bytes + size, self.config.max_length_bytes)
+    }
+
+    /// While letters have been tried in vain for a while, no more of them stay than the queue itself
+    /// may hold. The oldest go first, as over its length.
+    fn trim_letters(&mut self) {
+        if self.config.overflow == Overflow::RejectPublish || self.letters.as_ref().is_none_or(|l| l.stuck() == 0) {
+            return;
+        }
+        let (length, bytes) = (self.config.max_length, self.config.max_length_bytes);
+        while let Some(e) = self.letters.as_deref_mut().and_then(|l| l.over(length, bytes)) {
+            self.shared.dropped.fetch_add(1, Ordering::Relaxed);
+            self.host.letter_dropped(self.config.dead_letter_exchange.as_deref().unwrap_or(""), &self.meta.name, "nobody takes them, and the queue is full of them");
+            self.forget(e.seq, &e.msg);
+        }
+    }
+
     fn enforce_limits(&mut self) {
+        self.trim_letters();
         if self.config.overflow != Overflow::DropHead {
             return;
         }
         while !self.ready.is_empty() && self.over_limit(0, 0) {
             let (_, e) = self.ready.pop_first().unwrap();
             self.ready_bytes -= e.size;
-            self.dead_letter(&e.msg, Reason::MaxLen);
+            self.bury(e, Reason::MaxLen);
             self.shared.dropped.fetch_add(1, Ordering::Relaxed);
-            self.forget(e.seq, &e.msg);
         }
     }
 
@@ -787,6 +947,7 @@ impl Engine {
         }
         let mut ok = true;
         self.pending_enq.clear();
+        let mut new = std::mem::take(&mut self.pending_new);
         if !self.pending_records.is_empty() {
             let records = std::mem::take(&mut self.pending_records);
             let seqs = std::mem::take(&mut self.pending_seqs);
@@ -813,7 +974,7 @@ impl Engine {
                     Ok((first, durable)) => {
                         let confirms = std::mem::take(&mut self.pending_confirms);
                         let replies = std::mem::take(&mut self.pending_replies);
-                        self.inflight.push_back(Inflight { durable, confirms, replies });
+                        self.inflight.push_back(Inflight { durable, confirms, replies, new: std::mem::take(&mut new), copies: Vec::new() });
                         Ok(first)
                     }
                     Err(e) => Err(e),
@@ -846,6 +1007,7 @@ impl Engine {
                     // Without durability we can't confirm; publishers get nacks and retry.
                     warn!(queue = %self.meta.name, error = %e, "log append failed");
                     self.forgotten.clear();
+                    self.take_back(new);
                     ok = false;
                 }
             }
@@ -854,7 +1016,26 @@ impl Engine {
             c.settle(success && ok);
         }
         for (r, res) in self.pending_replies.drain(..) {
-            let _ = r.send(if ok { res } else { PublishResult::Rejected });
+            let _ = r.send(if ok { res } else { PublishResult::Failed });
+        }
+    }
+
+    /// These couldn't be stored. One whose sender is told so isn't kept, it's sent again; and none
+    /// makes a duplicate of what comes next.
+    fn take_back(&mut self, new: Vec<New>) {
+        if self.config.dedup {
+            let seqs: HashSet<u64> = new.iter().map(|n| n.seq).collect();
+            self.dedup.retain(|_, seq| !seqs.contains(seq));
+            self.dedup_order.retain(|k| self.dedup.contains_key(k));
+        }
+        for n in new.into_iter().filter(|n| n.told) {
+            let Some(e) = self.ready.remove(&(n.prio, n.seq)) else { continue };
+            self.ready_bytes -= e.size;
+            // The write may land after all: then this undoes it.
+            self.pending_settles.push(n.seq);
+            if let Some(idx) = self.persisted.remove(&n.seq) {
+                self.live_idx.remove(&idx);
+            }
         }
     }
 
@@ -866,19 +1047,52 @@ impl Engine {
         self.flush().await;
     }
 
-    /// The oldest in-flight write finished: settle what waited for it.
-    fn settle_oldest(&mut self, r: anyhow::Result<()>) {
-        let Some(f) = self.inflight.pop_front() else { return };
+    /// The oldest in-flight write finished: settle what waited for it. True if messages were
+    /// copied forward by it, so the log may have a front to cut.
+    fn settle_oldest(&mut self, r: anyhow::Result<()>) -> bool {
+        let Some(f) = self.inflight.pop_front() else { return false };
+        if !f.copies.is_empty() {
+            // A write of its own: nobody waits for it.
+            return match r {
+                Ok(()) => {
+                    self.copied(f.copies);
+                    true
+                }
+                Err(e) => {
+                    self.copy_failed(&e);
+                    false
+                }
+            };
+        }
         if let Err(e) = &r {
             // Without durability we can't confirm; publishers get nacks and retry.
             warn!(queue = %self.meta.name, error = %e, "log append failed");
         }
         let ok = r.is_ok();
+        if !ok {
+            self.take_back(f.new);
+        }
         for (c, success) in f.confirms {
             c.settle(success && ok);
         }
         for (reply, res) in f.replies {
-            let _ = reply.send(if ok { res } else { PublishResult::Rejected });
+            let _ = reply.send(if ok { res } else { PublishResult::Failed });
+        }
+        false
+    }
+
+    /// Settle the writes that have finished already, without waiting for the others.
+    async fn settle_finished(&mut self) {
+        while let Some(f) = self.inflight.front_mut() {
+            let done = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(match f.durable.as_mut().poll(cx) {
+                    std::task::Poll::Ready(r) => Some(r),
+                    std::task::Poll::Pending => None,
+                })
+            })
+            .await;
+            let Some(r) = done else { break };
+            self.settle_oldest(r);
         }
     }
 
@@ -890,42 +1104,94 @@ impl Engine {
         }
     }
 
-    /// Drop log segments nobody needs, copying long-lived messages forward when they pin old
-    /// segments.
-    async fn maybe_compact(&mut self) {
-        let Some(log) = self.log.clone() else { return };
+    /// Drop the log segments before the oldest live message. False if that message is the log's
+    /// first entry, so there's nothing to drop.
+    async fn cut_front(&mut self) -> bool {
+        let Some(log) = self.log.clone() else { return true };
         let (first, next) = log.bounds();
         let oldest_live = self.live_idx.first_key_value().map(|(i, _)| *i).unwrap_or(next);
-        if oldest_live > first {
-            if let Ok(f) = log.truncate_prefix(oldest_live).await
-                && f != first
-            {
-                self.shared.log_bytes.store(log.bytes(), Ordering::Relaxed);
-            }
+        if oldest_live <= first {
+            return false;
+        }
+        if let Ok(f) = log.truncate_prefix(oldest_live).await
+            && f != first
+        {
+            self.shared.log_bytes.store(log.bytes(), Ordering::Relaxed);
+        }
+        true
+    }
+
+    /// Drop log segments nobody needs, copying long-lived messages forward when they pin old
+    /// segments. The copies are one more write in flight: the queue carries on, and what they
+    /// free is cut when they're durable ([`Engine::settle_oldest`]).
+    async fn maybe_compact(&mut self) {
+        self.settle_finished().await;
+        if self.cut_front().await {
             return;
         }
+        let Some(log) = self.log.clone() else { return };
         // Pinned: if the log is mostly garbage, rewrite the oldest live messages at the tail.
-        let live_bytes = self.ready_bytes + self.unacked_bytes;
+        let live_bytes = self.ready_bytes + self.unacked_bytes + self.letters.as_ref().map_or(0, |l| l.bytes());
         if log.bytes() < (64 << 20).max(live_bytes * 4) {
             return;
         }
+        let copying = self.inflight.iter().any(|f| !f.copies.is_empty());
+        if copying || self.copy_after.is_some_and(|t| Instant::now() < t) {
+            return;
+        }
+        let (first, next) = log.bounds();
         let horizon = first + (next - first) / 2;
-        let movers: Vec<u64> = self.live_idx.range(..horizon).map(|(_, s)| *s).collect();
-        for seq in movers {
-            let entry = self.ready.values().find(|e| e.seq == seq).cloned().or_else(|| self.unacked.get(&seq).map(|u| u.entry.clone()));
-            if let Some(e) = entry {
-                if let Some(old) = self.persisted.remove(&seq) {
-                    self.live_idx.remove(&old);
+        // Oldest first, and no further than the first that can't be copied: past it nothing
+        // would be freed.
+        let mut marks = Vec::new();
+        let (seqs, mut data): (Vec<u64>, Vec<Bytes>) = self
+            .live_idx
+            .range(..horizon)
+            .map_while(|(_, &seq)| {
+                let letter = self.letters.as_ref().and_then(|l| l.get(seq));
+                if let Some((e, reason)) = letter.filter(|_| self.keeps_letters()) {
+                    marks.push(Record::Returned { seq, delivery_count: e.delivery_count, leaving: Some(reason) }.encode());
                 }
-                self.pending_records.push(Record::Enqueue { seq, delivery_count: e.delivery_count, msg: e.msg });
-                self.pending_seqs.push(Some(seq));
-                self.pending_enq.insert(seq);
+                let e = letter.map(|(e, _)| e).or_else(|| self.ready.values().find(|e| e.seq == seq)).or_else(|| self.unacked.get(&seq).map(|u| &u.entry))?;
+                Some((seq, Record::Enqueue { seq, delivery_count: e.delivery_count, msg: e.msg.clone() }.encode()))
+            })
+            .unzip();
+        if seqs.is_empty() {
+            return;
+        }
+        // A copy starts afresh when the log is read again: say once more which are on their way out.
+        data.extend(marks);
+        match log.append_pipelined(data).await {
+            Ok((at, durable)) => {
+                let copies = seqs.into_iter().zip(at..).collect();
+                self.inflight.push_back(Inflight { durable, confirms: Vec::new(), replies: Vec::new(), new: Vec::new(), copies });
+                self.shared.log_bytes.store(log.bytes(), Ordering::Relaxed);
+            }
+            Err(e) => self.copy_failed(&e),
+        }
+    }
+
+    /// Copies are durable: from now on their messages are where the copies are.
+    fn copied(&mut self, copies: Vec<(u64, u64)>) {
+        for (seq, at) in copies {
+            // One that left the queue meanwhile has its settle behind the copy.
+            if let Some(idx) = self.persisted.get_mut(&seq) {
+                let old = std::mem::replace(idx, at);
+                self.live_idx.remove(&old);
+                self.live_idx.insert(at, seq);
             }
         }
-        self.flush().await;
-        let oldest_live = self.live_idx.first_key_value().map(|(i, _)| *i).unwrap_or(next);
-        let _ = log.truncate_prefix(oldest_live).await;
-        self.shared.log_bytes.store(log.bytes(), Ordering::Relaxed);
+        self.copy_failures = 0;
+        self.copy_after = None;
+    }
+
+    /// Copies didn't become durable, as far as anyone knows. Their messages stay where they were
+    /// and nothing is cut. If the copies land after all, a replay takes the last of each.
+    fn copy_failed(&mut self, e: &anyhow::Error) {
+        let wait = COPY_AGAIN * (1 << self.copy_failures.min(7));
+        self.copy_failures += 1;
+        self.copy_after = Some(Instant::now() + wait);
+        warn!(queue = %self.meta.name, vhost = %self.meta.vhost, error = %format!("{e:#}"), again_in_s = wait.as_secs(), "copying old messages forward failed; the log keeps its old end");
     }
 
     // ── delivery ──
@@ -1010,8 +1276,7 @@ impl Engine {
             let (_, e) = self.ready.pop_first()?;
             self.ready_bytes -= e.size;
             if e.expires_ms.is_some_and(|x| x < now_ms) {
-                self.dead_letter(&e.msg, Reason::Expired);
-                self.forget(e.seq, &e.msg);
+                self.bury(e, Reason::Expired);
                 continue;
             }
             return Some(e);
@@ -1064,8 +1329,7 @@ impl Engine {
             }
             let (_, e) = self.ready.pop_first().unwrap();
             self.ready_bytes -= e.size;
-            self.dead_letter(&e.msg, Reason::Expired);
-            self.forget(e.seq, &e.msg);
+            self.bury(e, Reason::Expired);
         }
     }
 
@@ -1078,8 +1342,7 @@ impl Engine {
         for key in std::mem::take(&mut self.zero_ttl) {
             if let Some(e) = self.ready.remove(&key) {
                 self.ready_bytes -= e.size;
-                self.dead_letter(&e.msg, Reason::Expired);
-                self.forget(e.seq, &e.msg);
+                self.bury(e, Reason::Expired);
             }
         }
     }
@@ -1144,8 +1407,7 @@ impl Engine {
             Outcome::Requeue => self.requeue(seq),
             Outcome::Reject => {
                 if let Some(u) = self.take_unacked(seq) {
-                    self.dead_letter(&u.entry.msg, Reason::Rejected);
-                    self.forget(seq, &u.entry.msg);
+                    self.bury(u.entry, Reason::Rejected);
                 }
             }
         }
@@ -1176,6 +1438,11 @@ impl Engine {
             u.entry.msg = Arc::new(msg.with_props(&msg.exchange, &msg.routing_key, props));
         }
         if m.undeliverable_here {
+            if !m.annotations.is_empty() && self.persisted.contains_key(&seq) {
+                // It stays in the log until it has arrived: as it's sent.
+                self.pending_records.push(Record::Modified { seq, delivery_count: u.entry.delivery_count, msg: u.entry.msg.clone() });
+                self.pending_seqs.push(None);
+            }
             return self.settle(seq, Outcome::Reject);
         }
         if m.delivery_failed {
@@ -1197,19 +1464,17 @@ impl Engine {
         let mut e = u.entry;
         if self.is_zero_ttl(&e.msg) {
             // Its TTL ran out while it was out: requeued messages expire (RabbitMQ).
-            self.dead_letter(&e.msg, Reason::Expired);
-            self.forget(seq, &e.msg);
+            self.bury(e, Reason::Expired);
             return;
         }
         e.delivery_count += 1;
         e.redelivered = true;
         if self.config.delivery_limit.is_some_and(|limit| e.delivery_count as u64 > limit) {
-            self.dead_letter(&e.msg, Reason::DeliveryLimit);
-            self.forget(seq, &e.msg);
+            self.bury(e, Reason::DeliveryLimit);
             return;
         }
         if self.config.kind == QueueType::Quorum && self.persisted.contains_key(&seq) {
-            self.pending_records.push(Record::Returned { seq, delivery_count: e.delivery_count });
+            self.pending_records.push(Record::Returned { seq, delivery_count: e.delivery_count, leaving: None });
             self.pending_seqs.push(None);
         }
         self.shared.redelivered.fetch_add(1, Ordering::Relaxed);
@@ -1219,12 +1484,24 @@ impl Engine {
 
     /// A message left the queue for good.
     fn forget(&mut self, seq: u64, msg: &Message) {
+        self.shared.gone.fetch_add(1, Ordering::Relaxed);
+        self.shared.gone_bytes.fetch_add(msg.size() as u64, Ordering::Relaxed);
+        self.let_go(seq, msg);
+    }
+
+    /// A message isn't here any more. Dead letters on their first step are only counted by those who
+    /// published them.
+    fn let_go(&mut self, seq: u64, msg: &Message) {
         if let Some(idx) = self.persisted.remove(&seq) {
             self.live_idx.remove(&idx);
             self.pending_settles.push(seq);
         } else if self.pending_enq.remove(&seq) {
             self.forgotten.push(seq);
         }
+        self.forget_dedup(seq, msg);
+    }
+
+    fn forget_dedup(&mut self, seq: u64, msg: &Message) {
         if let Some(k) = self.dedup_key(msg)
             && self.dedup.get(&k) == Some(&seq)
             && self.config.dedup_cache_size.is_none()
@@ -1233,13 +1510,101 @@ impl Engine {
         }
     }
 
-    fn dead_letter(&mut self, msg: &Message, reason: Reason) {
+    /// Let go of a message that's no longer ready or unacked: to the dead-letter exchange, if
+    /// there is one, or for good.
+    fn bury(&mut self, e: Entry, reason: Reason) {
+        if self.config.dead_letter_exchange.is_none() {
+            return self.forget(e.seq, &e.msg);
+        }
+        // It may lead back here, and it's no duplicate of itself.
+        self.forget_dedup(e.seq, &e.msg);
+        if self.keeps_letters() && (self.persisted.contains_key(&e.seq) || self.pending_enq.contains(&e.seq)) {
+            self.pending_records.push(Record::Returned { seq: e.seq, delivery_count: e.delivery_count, leaving: Some(reason) });
+            self.pending_seqs.push(None);
+        }
+        self.letters.get_or_insert_with(Letters::new).push(e, reason);
+    }
+
+    /// Dead letters stay until every queue took them. (`resolve` allows it only with an exchange.)
+    fn keeps_letters(&self) -> bool {
+        self.config.dead_letter_strategy == DeadLetterStrategy::AtLeastOnce
+    }
+
+    fn leaving(&self) -> u64 {
+        self.letters.as_ref().map_or(0, |l| l.len())
+    }
+
+    /// Send the letters whose turn it is.
+    fn send_letters(&mut self) {
+        let keep = self.keeps_letters();
+        let held = self.pace.why() != 0;
+        let Some(letters) = self.letters.as_deref_mut() else { return };
+        if letters.due(held).is_none_or(|at| at > Instant::now()) {
+            return;
+        }
         let Some(dlx) = self.config.dead_letter_exchange.clone() else {
+            // A policy took the exchange away: they go like any other message that's dropped.
+            for (e, ..) in letters.give_up() {
+                self.forget(e.seq, &e.msg);
+            }
             return;
         };
-        let dl = deadletter::dead_letter(msg, &self.meta.name, reason, &dlx, self.config.dead_letter_routing_key.as_deref());
-        self.shared.dead_lettered.fetch_add(1, Ordering::Relaxed);
-        self.host.republish(dlx, dl, self.meta.name.clone());
+        let Some(pass) = self.gate.pass() else {
+            self.shut = true;
+            return;
+        };
+        let rk = self.config.dead_letter_routing_key.as_deref();
+        let mut out = Vec::new();
+        while letters.due(false).is_some_and(|at| at <= Instant::now())
+            && let Some(l) = letters.send()
+        {
+            let msg = Arc::new(deadletter::dead_letter(&l.entry.msg, &self.meta.name, l.reason, &dlx, rk));
+            out.push(Handed { msg, at: l.at, tries: l.tries, keep, tell: l.tell });
+        }
+        if !out.is_empty() {
+            self.host.hand_over(dlx, out, self.meta.name.clone(), pass);
+        }
+    }
+
+    /// Send all that aren't on their way yet, and ask nothing about them.
+    fn send_the_rest(&mut self) {
+        let (Some(letters), Some(dlx)) = (self.letters.as_deref_mut(), self.config.dead_letter_exchange.clone()) else { return };
+        let Some(pass) = self.gate.pass() else { return };
+        let rk = self.config.dead_letter_routing_key.as_deref();
+        let out: Vec<Handed> = letters
+            .give_up()
+            .into_iter()
+            .map(|(e, reason, at)| {
+                let msg = Arc::new(deadletter::dead_letter(&e.msg, &self.meta.name, reason, &dlx, rk));
+                Handed { msg, at, tries: 1, keep: false, tell: letters.tell(e.seq) }
+            })
+            .collect();
+        if !out.is_empty() {
+            self.host.hand_over(dlx, out, self.meta.name.clone(), pass);
+        }
+    }
+
+    fn letter_arrived(&mut self, seq: u64, a: Arrived) {
+        let (taken, gone) = (!a.at.is_empty(), a.gone);
+        self.shared.made.fetch_add(a.made, Ordering::Relaxed);
+        self.shared.made_bytes.fetch_add(a.made_bytes, Ordering::Relaxed);
+        if let Some(e) = self.letters.as_deref_mut().and_then(|l| l.arrived(seq, a)) {
+            if taken {
+                self.shared.dead_lettered.fetch_add(1, Ordering::Relaxed);
+            }
+            if gone {
+                self.forget(seq, &e.msg);
+            } else {
+                self.let_go(seq, &e.msg);
+            }
+        }
+    }
+
+    /// The answers that are there already.
+    fn take_answers(&mut self) {
+        while let Some((seq, a)) = self.letters.as_deref_mut().and_then(Letters::next_answer) {
+            self.letter_arrived(seq, a);
+        }
     }
 
     fn purge(&mut self) -> u64 {
@@ -1261,9 +1626,16 @@ impl Engine {
         for c in self.consumers.drain(..) {
             c.spec.sink.cancelled(&c.spec.tag);
         }
+        // Its last letters leave now: there's no queue any more for them to stay in.
+        if let Some(l) = &self.letters {
+            l.delete();
+        }
+        self.send_the_rest();
+        self.letters = None;
         self.ready.clear();
         self.unacked.clear();
         self.pending_records.clear();
+        self.pending_new.clear();
         self.pending_settles.clear();
         self.settles_due = None;
         self.ready_bytes = 0;
@@ -1278,12 +1650,25 @@ impl Engine {
         self.shared.available.notify_waiters();
     }
 
+    /// What its letters wait for, if not for the queues they go to ([`QueueShared::waits`]).
+    fn waits(&self) -> u64 {
+        let Some(l) = self.letters.as_ref().filter(|l| l.len() > l.stuck()) else { return 0 };
+        let why = self.pace.why();
+        let over = |n: u64, limit: Option<u64>, out: u64| limit.is_some_and(|m| n > m.max(out));
+        let long = over(l.len(), self.config.max_length, OUT as u64) || over(l.bytes(), self.config.max_length_bytes, OUT_BYTES);
+        if why != 0 && long { why | OVER_LENGTH } else { why }
+    }
+
     fn publish_stats(&self) {
         let s = &self.shared;
         s.ready.store(self.ready.len() as u64, Ordering::Relaxed);
         s.unacked.store(self.unacked.len() as u64, Ordering::Relaxed);
         s.ready_bytes.store(self.ready_bytes, Ordering::Relaxed);
         s.unacked_bytes.store(self.unacked_bytes, Ordering::Relaxed);
+        s.leaving.store(self.leaving(), Ordering::Relaxed);
+        s.stuck.store(self.letters.as_ref().map_or(0, |l| l.stuck()), Ordering::Relaxed);
+        s.leaving_bytes.store(self.letters.as_ref().map_or(0, |l| l.bytes()), Ordering::Relaxed);
+        s.waits.store(self.waits(), Ordering::Relaxed);
         s.consumers.store(self.consumers.len() as u64, Ordering::Relaxed);
         if !self.ready.is_empty() {
             s.available.notify_waiters();
@@ -1308,7 +1693,15 @@ mod tests {
         mem: MemLog,
         open: watch::Sender<u32>,
         fail: std::sync::atomic::AtomicBool,
+        /// Pipelined writes fail before they have a place in the log.
+        refuse: std::sync::atomic::AtomicBool,
+        /// Claim to be large enough to compact.
+        heavy: std::sync::atomic::AtomicBool,
         started: std::sync::atomic::AtomicU32,
+    }
+
+    fn gated(segment_entries: u64) -> Arc<GatedLog> {
+        Arc::new(GatedLog { mem: MemLog::new(segment_entries), open: watch::channel(0).0, fail: false.into(), refuse: false.into(), heavy: false.into(), started: 0.into() })
     }
 
     #[async_trait]
@@ -1317,6 +1710,10 @@ mod tests {
             self.mem.append(entries).await
         }
         async fn append_pipelined(&self, entries: Vec<Bytes>) -> anyhow::Result<(u64, Durable)> {
+            if self.refuse.load(Ordering::Relaxed) {
+                self.started.fetch_add(1, Ordering::SeqCst);
+                anyhow::bail!("no room");
+            }
             let at = self.mem.append(entries).await?;
             let mut open = self.open.subscribe();
             let want = *open.borrow() + 1;
@@ -1340,7 +1737,7 @@ mod tests {
             self.mem.truncate_prefix(before).await
         }
         fn bytes(&self) -> u64 {
-            self.mem.bytes()
+            if self.heavy.load(Ordering::Relaxed) { 1 << 30 } else { self.mem.bytes() }
         }
         async fn destroy(&self) -> anyhow::Result<()> {
             self.mem.destroy().await
@@ -1349,7 +1746,7 @@ mod tests {
 
     struct NoHost;
     impl QueueHost for NoHost {
-        fn republish(&self, _: String, _: Message, _: String) {}
+        fn hand_over(&self, _: String, _: Vec<Handed>, _: String, _: Pass) {}
         fn queue_removed(&self, _: &str) {}
     }
 
@@ -1365,9 +1762,32 @@ mod tests {
         }), rx)
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn letters_wait_behind_others_only_while_those_can_still_leave() {
+        let mut l = Letters::new();
+        for seq in 0..OUT as u64 + 1 {
+            l.push(Entry { seq, msg: persistent("letter"), prio: 0, expires_ms: None, delivery_count: 0, redelivered: false, size: 1 }, Reason::Expired);
+        }
+        for _ in 0..20 {
+            if l.stuck() == OUT as u64 {
+                break;
+            }
+            assert!(l.moving());
+            // Each comes back at once: nobody took it.
+            while l.send().is_some() {}
+            while let Some((seq, a)) = l.next_answer() {
+                assert!(l.arrived(seq, a).is_none());
+            }
+            tokio::time::advance(Duration::from_secs(60)).await;
+        }
+        assert!(l.stuck() == OUT as u64 && !l.moving(), "the last one has no turn");
+        assert!(l.arrived(0, Arrived { done: true, ..Arrived::default() }).is_some());
+        assert!(l.moving(), "it has now");
+    }
+
     #[tokio::test]
     async fn classic_queues_keep_serving_while_a_write_is_in_flight() {
-        let log = Arc::new(GatedLog { mem: MemLog::new(1000), open: watch::channel(0).0, fail: false.into(), started: 0.into() });
+        let log = gated(1000);
         let meta = QueueMeta { name: "q".into(), vhost: "/".into(), durable: true, auto_delete: false, exclusive_owner: None, arguments: FieldTable::new(), created_at: 0 };
         let q = spawn(meta, QueueConfig::default(), Some(log.clone() as Arc<dyn Log>), Arc::new(NoHost)).await.unwrap();
 
@@ -1436,6 +1856,114 @@ mod tests {
         while log.bounds().1 < 2 {
             assert!(Instant::now() < deadline, "the ack never reached the log");
             tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    const BODIES: [&str; 6] = ["zero", "one", "two", "three", "four", "five"];
+
+    async fn open_on(kind: QueueType, log: Arc<dyn Log>) -> QueueRef {
+        let meta = QueueMeta { name: "q".into(), vhost: "/".into(), durable: true, auto_delete: false, exclusive_owner: None, arguments: FieldTable::new(), created_at: 0 };
+        spawn(meta, QueueConfig { kind, ..Default::default() }, Some(log), Arc::new(NoHost)).await.unwrap()
+    }
+
+    /// A queue with [`BODIES`] confirmed long ago, whose log has to copy the older half forward.
+    async fn pinned(kind: QueueType) -> (Arc<GatedLog>, QueueRef) {
+        let log = gated(1);
+        let written = BODIES.iter().zip(0..).map(|(&b, seq)| Record::Enqueue { seq, delivery_count: 0, msg: persistent(b) }.encode()).collect();
+        log.mem.append(written).await.unwrap();
+        log.heavy.store(true, Ordering::Relaxed);
+        let q = open_on(kind, log.clone()).await;
+        (log, q)
+    }
+
+    /// Everything a queue hands out that starts on what `log` holds before index `upto`.
+    async fn after_a_restart(kind: QueueType, log: &GatedLog, upto: u64) -> Vec<String> {
+        let left = log.mem.read(0, usize::MAX, usize::MAX).await.unwrap().into_iter().filter(|(i, _)| *i < upto).map(|(_, e)| e).collect();
+        let again = MemLog::new(1);
+        again.append(left).await.unwrap();
+        let q = open_on(kind, Arc::new(again)).await;
+        let mut out = Vec::new();
+        while let Some(d) = q.get(1, true).await.unwrap() {
+            out.push(String::from_utf8(d.msg.body.to_vec()).unwrap());
+        }
+        out
+    }
+
+    /// Give the queue something to do until `done`.
+    async fn busy_until(q: &QueueRef, what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "never: {what}");
+            q.peek(0, 1).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_copy_forward_cuts_nothing_and_is_tried_again_later() {
+        for kind in [QueueType::Classic, QueueType::Quorum] {
+            for refused in [true, false] {
+                let (log, q) = pinned(kind).await;
+                log.refuse.store(refused, Ordering::Relaxed);
+                log.fail.store(!refused, Ordering::Relaxed);
+                let tries = || log.started.load(Ordering::SeqCst);
+                busy_until(&q, "the copy", || tries() == 1).await;
+                log.open.send_modify(|n| *n += 1);
+
+                // Busy as it is, the queue doesn't try again at once, and all of it is still there:
+                // on disk without the copies, and with them if they landed after all.
+                for _ in 0..10 {
+                    q.peek(0, 1).await.unwrap();
+                }
+                assert_eq!((tries(), log.bounds().0), (1, 0), "{kind:?}");
+                assert_eq!(q.shared.ready.load(Ordering::Relaxed), 6);
+                assert_eq!(after_a_restart(kind, &log, 6).await, BODIES, "{kind:?}");
+                assert_eq!(after_a_restart(kind, &log, u64::MAX).await, BODIES, "{kind:?}");
+
+                // Later it works. A message acked in between stays gone.
+                log.refuse.store(false, Ordering::Relaxed);
+                log.fail.store(false, Ordering::Relaxed);
+                let d = q.get(1, false).await.unwrap().unwrap();
+                assert_eq!(&d.msg.body[..], b"zero");
+                q.settle(1, vec![d.seq], Outcome::Ack).await;
+                busy_until(&q, "the second try", || tries() == 2).await;
+                log.heavy.store(false, Ordering::Relaxed);
+                log.open.send_modify(|n| *n += 1);
+                busy_until(&q, "the cut", || log.bounds().0 >= 3).await;
+                assert_eq!(after_a_restart(kind, &log, u64::MAX).await, BODIES[1..], "{kind:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_between_a_copy_forward_and_its_answer_loses_nothing() {
+        for kind in [QueueType::Classic, QueueType::Quorum] {
+            let (log, q) = pinned(kind).await;
+            busy_until(&q, "the copy", || log.started.load(Ordering::SeqCst) == 1).await;
+            assert_eq!(log.bounds().1, 9, "three copies");
+
+            // The queue doesn't wait for them, and until they're durable nothing is cut.
+            let d = tokio::time::timeout(Duration::from_secs(2), q.get(1, false)).await.expect("the queue stands still").unwrap().unwrap();
+            assert_eq!(&d.msg.body[..], b"zero");
+            for _ in 0..10 {
+                q.peek(0, 1).await.unwrap();
+            }
+            assert_eq!(log.bounds().0, 0, "{kind:?}");
+            assert_eq!(after_a_restart(kind, &log, 6).await, BODIES, "{kind:?}");
+            assert_eq!(after_a_restart(kind, &log, u64::MAX).await, BODIES, "{kind:?}");
+
+            // Acked with its copy on the way, a message is gone from both places.
+            q.settle(1, vec![d.seq], Outcome::Ack).await;
+            busy_until(&q, "the ack in the log", || log.bounds().1 == 10).await;
+            log.heavy.store(false, Ordering::Relaxed);
+            log.open.send_modify(|n| *n += 1);
+            // With nothing else to do: the answer alone is enough.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while log.bounds().0 < 3 {
+                assert!(Instant::now() < deadline, "the front was never cut");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(after_a_restart(kind, &log, u64::MAX).await, BODIES[1..], "{kind:?}");
         }
     }
 }

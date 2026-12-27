@@ -321,7 +321,8 @@ pub trait Platform: Send + Sync {
     /// Decide approval `id` as the person `by` (`usr_…`, or `operator`). The approval as roll-access
     /// answers it, or (status, code, message).
     fn decide(&self, id: &str, approve: bool, by: &str) -> Result<serde_json::Value, (u16, String, String)>;
-    /// An approval as it is now.
+    /// An approval as it is now, as its card shows it: `partial` says whether that's less than the
+    /// request does.
     fn approval(&self, id: &str) -> Option<serde_json::Value>;
     /// The approvals roll-access holds pending for a grant (docs/code/bots.md §5.12): a turn's
     /// end gives each its card, whatever roll code was told.
@@ -367,6 +368,11 @@ pub trait Platform: Send + Sync {
 /// hold (the flow guard on, `flow_guard_acts` `delete`, nothing else) and a request's action is
 /// its method's.
 pub trait FlowPolicy: Send + Sync {
+    /// Whether this server has the policy at all: `false` while it never could read it, and then
+    /// the MCP server answers 503 rather than guess what it says.
+    fn known(&self) -> bool {
+        true
+    }
     /// The policy's `flow_guard` isn't `off`.
     fn on(&self) -> bool;
     /// `action` is one of the policy's `flow_guard_acts`.
@@ -464,6 +470,8 @@ pub trait AppsReach: Send + Sync {
     async fn environment(&self, person: &str, service: &str, env: &str) -> std::result::Result<serde_json::Value, String>;
     /// `GET /v1/apps/services/{service}` as `person`: the `Service`, or why they can't read it.
     async fn service(&self, person: &str, service: &str) -> std::result::Result<serde_json::Value, String>;
+    /// The name `GET /v1/workspace/projects/{project}` answers `person`, when they can read it.
+    async fn project_name(&self, person: &str, project: &str) -> Option<String>;
     /// How roll-access decides `rules` for a request of `person`'s (`POST /v1/access/check` with
     /// those rules, held within their session): `allow`, `ask` or `deny`.
     async fn check(&self, person: &str, rules: &serde_json::Value, method: &str, path: &str) -> std::result::Result<String, String>;

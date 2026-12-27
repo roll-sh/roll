@@ -166,6 +166,8 @@ pub(crate) struct Located<'a> {
     pub method: String,
     pub params: Vec<(String, String)>,
     pub query: Option<String>,
+    /// The storage account it names ([`crate::evaluate::storage_account`]).
+    pub account: Option<String>,
     pub body: Option<&'a Value>,
     pub target: Target,
     pub action: Action,
@@ -198,7 +200,7 @@ impl Access {
     /// Decide `req` for `subject` as the gate would at `at` (Unix ms): its end, its temporary rules
     /// and the rules' time windows for then; everything else as now. Read-only.
     pub async fn decide_as_gate(self: &Arc<Self>, subject: Subject, req: GateRequest<'_>, at: i64) -> Result<Decision> {
-        let policy = self.policy_now();
+        let policy = self.policy_now()?;
         let with = With { policy: &policy, quotas: true, unusual: true, rules_of: None };
         let held = match self.held(subject, at, &with).await? {
             Ok(h) => h,
@@ -214,7 +216,7 @@ impl Access {
     /// re-asks on every use; never cached. `read_only`: narrowed to reading, as a read-only
     /// secret's grant is ([`Access::grant_of_secret`]).
     pub async fn grant_now(self: &Arc<Self>, id: &str, read_only: bool) -> Result<Option<(roll_auth::Grant, Option<String>, bool)>> {
-        let policy = self.policy_now();
+        let policy = self.policy_now()?;
         let with = With { policy: &policy, quotas: false, unusual: false, rules_of: None };
         let mut held = match self.held(Subject::Grant(id.to_string()), code_sql::now_ms(), &with).await? {
             Ok(h) => h,
@@ -249,7 +251,7 @@ impl Access {
         }
         let s = secret.to_string();
         let Some(g) = blocking(self, move |a| a.store.by_secret(&s)).await? else { return Ok(None) };
-        if g.dpop_jkt.is_some() || g.mcp_only || self.standing(&g, code_sql::now_ms()) != crate::Standing::Honoured {
+        if g.dpop_jkt.is_some() || g.mcp_only || self.standing(&g, code_sql::now_ms())? != crate::Standing::Honoured {
             return Ok(None);
         }
         Ok(Some((g.id.clone(), g.read_only)))
@@ -309,7 +311,7 @@ impl Access {
                 .await?;
                 let (g, lineage) = found;
                 // As the gate takes it: honoured, or not at all.
-                match self.standing(&g, now) {
+                match self.standing(&g, now)? {
                     crate::Standing::Honoured => {}
                     crate::Standing::ClientChanged => return Ok(Err(Decision::said(Outcome::Ask, "the connection is held for its person: its client changed since they consented"))),
                     _ => return Ok(Err(Decision::deny("the token isn't honoured now (revoked, expired, not started, waiting for an admin, idle, a decoy, or its client isn't allowed)"))),
@@ -368,14 +370,23 @@ impl Access {
             return Ok(Err(Decision::deny("no grant can call this route: it's the operator's")));
         };
         let row = found.row;
-        let params = found.params.unwrap_or_default();
-        if !row.body_shape_ok(req.body) {
-            return Ok(Err(Decision::deny("the body isn't the JSON this route reads")));
-        }
-        // A folder or a storage account the gate refuses before deciding is refused here too.
-        if let Some(why) = crate::evaluate::bad_folder(row, uri.query()).or_else(|| crate::evaluate::storage_account(row, uri.query(), req.headers).err()) {
+        let mut params = found.params.unwrap_or_default();
+        row.read_headers(req.headers, &mut params);
+        if let Err(why) = row.check_body(req.body.filter(|_| row.reads_body())) {
             return Ok(Err(Decision::deny(why)));
         }
+        let about = if crate::evaluate::lends_bucket(row, &params, req.body) { "storage" } else { row.product };
+        if let Err(why) = self.learn_default_account(about).await {
+            return Ok(Err(Decision::deny(why)));
+        }
+        // A folder or a storage account the gate refuses before deciding is refused here too.
+        if let Some(why) = crate::evaluate::bad_folder(row, uri.query()) {
+            return Ok(Err(Decision::deny(why)));
+        }
+        let account = match crate::evaluate::storage_account(self, row, uri.query(), req.headers) {
+            Ok(account) => account,
+            Err(why) => return Ok(Err(Decision::deny(why))),
+        };
         // Decided as the gate decides: the request's headers (a create's `X-Roll-Project`), the
         // project a create's body names, the copy a body asks for.
         let (q, h, path) = (uri.query().map(str::to_string), req.headers.clone(), uri.path().to_string());
@@ -411,7 +422,7 @@ impl Access {
                 r.args = roll_auth::scope::Args::Checked(Arc::new(pin.met(arguments)));
             }
         }
-        Ok(Ok(Located { row, method, params, query: uri.query().map(str::to_string), body: req.body, target, action, raised, whole: true }))
+        Ok(Ok(Located { row, method, params, query: uri.query().map(str::to_string), account, body: req.body, target, action, raised, whole: true }))
     }
 
     /// The decision itself, the request located: the rules, the guardrails, a person's session,
@@ -443,13 +454,13 @@ impl Access {
         let target = &loc.target;
         let mut action = loc.action;
         let asked = action;
-        let more: Vec<Action> = if loc.whole { loc.raised.into_iter().chain(row.needs_too.zip(loc.body).map(|(f, b)| f(b)).unwrap_or_default()).collect() } else { Vec::new() };
+        let more: Vec<Action> = if loc.whole { loc.raised.into_iter().chain(row.needs_too.map(|f| f(loc.body.unwrap_or(&Value::Null))).unwrap_or_default()).collect() } else { Vec::new() };
         // The guardrails, as the gate holds the request: an admin's token passes them only when the
         // policy exempts admins; an agent's call meets the entries for agents too.
         let agent = agent && !session;
         let guard = crate::guardrails::Guard::new(policy, agent, policy.exempt_admins && held.admin);
         guard.check(target, action);
-        for m in &more {
+        for m in more.iter().filter(|m| catalog::held_before(row, **m)) {
             guard.check(target, *m);
         }
         // A person's session on a product people aren't members of: the gate lets it through, and
@@ -490,6 +501,11 @@ impl Access {
         // A copy from another environment decided: it's about that one alone.
         let mut copies = false;
         if loc.whole {
+            if outcome != Outcome::Deny {
+                crate::takes_out::check(self, &guard, row, &loc.method, &loc.params, loc.body).await;
+                // An answer that only goes without its credential is allowed all the same.
+                let _ = crate::opens::check(self, &guard, row, loc.account.as_deref(), loc.body, held.person).await;
+            }
             if let Some(c) = crate::evaluate::copy_outcome(self, row, &loc.params, target, (loc.body, loc.query.as_deref()), &scope, Some(&guard)).await
                 && crate::evaluate::rank(c.outcome) < crate::evaluate::rank(outcome)
             {
@@ -535,9 +551,13 @@ impl Access {
         let mut decided = if outcome == Outcome::Deny { None } else { decided_by(rule, &scope) };
         // The constraint sets the call's arguments missed that kept a stronger rule from deciding.
         let unmet = crate::decided::unmet(&scope, target, action, outcome);
+        if guard.unsure() && outcome != Outcome::Deny {
+            return Err(Error::Code(503, "unavailable", crate::guardrails::UNSURE.into()));
+        }
         if let Some((index, n)) = guard.hit() {
-            let outside = crate::guardrails::outside(n, target);
+            let outside = crate::guardrails::outside(n, target).filter(|_| guard.why_moved().is_none());
             let missed = outside.as_ref().map(|u| format!(": {}", u.words())).unwrap_or_default();
+            let more = n.holds_more().map(|m| format!(". {m}")).unwrap_or_default();
             let mut guardrail = json!({ "index": index, "text": n.text(), "entry": n });
             if let Some(u) = &outside {
                 guardrail["unmet"] = json!(u);
@@ -549,7 +569,7 @@ impl Access {
                 action: Some(action),
                 route: Some(route),
                 rule: Some(crate::guardrails::decided(index, n, decided, outside)),
-                ..Decision::deny(format!("roll's policy refuses this for everyone (guardrail never[{index}], {}){missed}", n.text()))
+                ..Decision::deny(format!("roll's policy refuses this for everyone (guardrail never[{index}], {}){missed}{more}", n.text()))
             });
         }
         // Daily quotas, as the gate counts them for the day `at` is in (nothing is counted here): a

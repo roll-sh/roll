@@ -27,6 +27,7 @@ pub mod lwt;
 pub mod masking;
 pub mod messages;
 pub mod mutation_fragments;
+mod passwords;
 pub mod prepare;
 pub mod rate_limit;
 pub mod response;

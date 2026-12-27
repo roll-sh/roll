@@ -581,6 +581,7 @@ impl Builder<'_, '_> {
                             inh: inh.clone(),
                             alias: None,
                             pw: None,
+                            tree: None,
                         })
                     }
                 })

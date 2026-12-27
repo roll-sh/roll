@@ -4,6 +4,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 
 pub const MAX_PATH: usize = 4096;
+/// The most folders a path has.
+pub const MAX_DEPTH: usize = 256;
 
 /// A validated file path inside a repository: no leading or trailing `/`, no empty, `.` or `..`
 /// components, no `.git` component (any case), no NUL.
@@ -15,6 +17,9 @@ impl RepoPath {
         let s = s.into();
         if s.is_empty() || s.len() > MAX_PATH {
             anyhow::bail!("path must be 1-{MAX_PATH} bytes");
+        }
+        if s.split('/').count() > MAX_DEPTH + 1 {
+            anyhow::bail!("path has more than {MAX_DEPTH} folders");
         }
         for c in s.split('/') {
             validate_component(c).map_err(|e| anyhow::anyhow!("invalid path {s:?}: {e}"))?;
@@ -37,7 +42,7 @@ impl RepoPath {
 
     pub fn join(&self, name: &str) -> anyhow::Result<RepoPath> {
         validate_component(name)?;
-        Ok(RepoPath(format!("{}/{}", self.0, name)))
+        RepoPath::new(format!("{}/{}", self.0, name))
     }
 
     /// True if `self` is `dir` or lies under it (`dir` empty matches everything).
@@ -100,6 +105,8 @@ mod tests {
         for bad in ["", "/a", "a/", "a//b", "../a", "a/./b", ".git/config", "x/.GIT/y", "a\0b"] {
             assert!(RepoPath::new(bad).is_err(), "{bad:?}");
         }
+        let deep = RepoPath::new(format!("{}x", "a/".repeat(MAX_DEPTH))).unwrap();
+        assert!(deep.join("y").is_err() && RepoPath::new(format!("a/{}", deep.as_str())).is_err());
         let p = RepoPath::new("src/lib/x.rs").unwrap();
         assert!(p.starts_with_dir("src"));
         assert!(p.starts_with_dir("src/lib/"));

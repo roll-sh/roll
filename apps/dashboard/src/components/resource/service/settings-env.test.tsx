@@ -23,6 +23,8 @@ it("says that an environment writes into Production's database, for as long as i
   expect(screen.queryByText(/What's tried here changes what customers see/)).toBeNull();
   screen.getByText(/Nothing Staging does reaches what customers see/);
   screen.getByText("A copy, with people's data masked");
+  rerender(<Its s={its({ data: { branches: [{ kind: "postgres", ref: "prj_1", masked: true, masks_kept: ["users.email"] }], failed: [], left_out: [] } })} />);
+  screen.getByText("A copy, with people's data masked. Hidden as in the database itself: users.email.");
 });
 
 it("gives an environment a full copy of what's protected only after a yes, and an empty one otherwise", async () => {

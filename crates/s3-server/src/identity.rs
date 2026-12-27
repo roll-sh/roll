@@ -410,8 +410,9 @@ impl Identity {
                 Decision::None => {}
             }
         }
-        for p in self.boundaries.iter().chain(&self.session_policies) {
-            match p.decide(action, resource, cond) {
+        let boundaries = self.boundaries.iter().map(|p| p.decide(action, resource, cond));
+        for decision in boundaries.chain(self.session_policies.iter().map(|p| p.decide_session(action, resource, cond))) {
+            match decision {
                 Decision::Deny => return IdVerdict { deny: true, ..Default::default() },
                 Decision::Allow => {}
                 Decision::None => v.bounded = false,
@@ -419,6 +420,11 @@ impl Identity {
         }
         v.allow |= self.is_root() || level;
         v
+    }
+
+    /// Which statement of its own policies refuses `action` on `resource`, if one does.
+    pub fn denied_by(&self, action: &str, resource: &str, cond: &dyn crate::policy::Context) -> Option<String> {
+        self.policies.iter().chain(&self.boundaries).chain(&self.session_policies).find_map(|p| p.denied_by(&Principal::Anonymous, action, resource, cond))
     }
 
     /// The condition keys an identity sets (`key` lowercase). `None`: not one of these;

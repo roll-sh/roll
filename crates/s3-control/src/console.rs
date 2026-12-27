@@ -21,7 +21,7 @@ use crate::api::JsonBody;
 use crate::control::Control;
 use axum::Json;
 use axum::body::Body;
-use axum::extract::{ConnectInfo, MatchedPath, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, MatchedPath, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -38,9 +38,12 @@ type AppState = Arc<Control>;
 #[derive(Clone)]
 pub(crate) struct Caller(pub Arc<Signed>);
 
+/// Largest body of a sign-in, which anybody may send.
+const MAX_SIGN_IN: usize = 64 << 10;
+
 pub(crate) fn routes() -> axum::Router<AppState> {
     axum::Router::new()
-        .route("/v1/storage/console/signin", post(signin))
+        .route("/v1/storage/console/signin", post(signin).layer(DefaultBodyLimit::max(MAX_SIGN_IN)))
         .route("/v1/storage/console/session", get(session))
         .route("/v1/storage/iam", post(iam))
 }
@@ -58,7 +61,7 @@ fn unavailable() -> Response {
     err(503, "ServiceUnavailable", "The S3 API isn't connected to the control plane.")
 }
 
-fn peer(ext: &axum::http::Extensions) -> Option<IpAddr> {
+pub(crate) fn peer(ext: &axum::http::Extensions) -> Option<IpAddr> {
     ext.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip())
 }
 
@@ -68,7 +71,7 @@ fn bearer(h: &HeaderMap) -> Option<&str> {
     scheme.eq_ignore_ascii_case("bearer").then(|| token.trim()).filter(|t| !t.is_empty())
 }
 
-fn user_agent(h: &HeaderMap) -> Option<&str> {
+pub(crate) fn user_agent(h: &HeaderMap) -> Option<&str> {
     h.get("user-agent").and_then(|v| v.to_str().ok())
 }
 
@@ -182,6 +185,13 @@ fn patch_action(field: &str, v: &Value) -> &'static str {
         ("notifications", _) => "s3:PutBucketNotification",
         ("replication", _) => "s3:PutReplicationConfiguration",
         ("public", _) => "s3:PutBucketAcl",
+        // The setting it changes.
+        ("send_to_new", _) => match v["kind"].as_str() {
+            Some("logging") => "s3:PutBucketLogging",
+            Some("replication") => "s3:PutReplicationConfiguration",
+            Some("inventory") => "s3:PutInventoryConfiguration",
+            _ => "s3:PutBucketConfiguration",
+        },
         _ => "s3:PutBucketConfiguration",
     }
 }

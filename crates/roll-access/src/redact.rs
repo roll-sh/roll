@@ -44,20 +44,50 @@ const MAX_KEY: usize = 64;
 /// `arguments`) is kept as its keys, each with its value's length.
 fn length_of(x: &Value) -> Value {
     if let Value::Object(o) = x {
-        return Value::Object(o.iter().take(MAX_ITEMS).map(|(k, v)| (cut_key(k), length_of_value(v))).collect());
+        let mut out: Map<String, Value> = o.iter().take(MAX_ITEMS).map(|(k, v)| (cut_key(k), length_of_value(v))).collect();
+        if o.len() > MAX_ITEMS {
+            out.insert(END.into(), more(o.len()));
+        }
+        return Value::Object(out);
     }
     length_of_value(x)
 }
 
+/// The key that stands for an object's fields past [`MAX_ITEMS`].
+const END: &str = "…";
+
+/// What stands for a list's or an object's end past [`MAX_ITEMS`], so nobody takes what's kept for all.
+fn more(all: usize) -> Value {
+    Value::String(format!("… ({} more)", all - MAX_ITEMS))
+}
+
+/// Whether `v` is that end, kept as it is when a kept value is walked again ([`outward`]).
+fn is_more(v: &Value) -> bool {
+    v.as_str().is_some_and(|s| s.starts_with("… (") && s.ends_with(" more)"))
+}
+
 fn cut_key(k: &str) -> String {
-    if k.len() <= MAX_KEY {
-        return k.to_string();
+    cut(k, MAX_KEY)
+}
+
+fn cut(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
     }
-    let mut end = MAX_KEY;
-    while !k.is_char_boundary(end) {
+    let mut end = max;
+    while !s.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}…", &k[..end])
+    format!("{}…", &s[..end])
+}
+
+/// A name of the row's own product ([`Row::names_own`]) is kept to this many bytes: more than any
+/// that exists has.
+const MAX_NAMED: usize = 200;
+
+/// What a request is about, as the log keeps it: a name a body gave can be as long as the body.
+pub(crate) fn resource(row: Option<&Row>, r: String) -> String {
+    if r.len() > MAX_NAMED && row.is_some_and(Row::names_own) { cut(&r, MAX_NAMED) } else { r }
 }
 
 fn length_of_value(x: &Value) -> Value {
@@ -80,10 +110,15 @@ fn walk(v: &Value, depth: usize, product: &str, named: &[&str], mode: Named) -> 
             }
             Value::String(format!("{}… ({} bytes)", &s[..end], s.len()))
         }
-        Value::Array(a) => Value::Array(a.iter().take(MAX_ITEMS).map(|x| walk(x, depth + 1, product, named, mode)).collect()),
+        Value::Array(a) => {
+            let all = a.len() <= MAX_ITEMS || a.len() == MAX_ITEMS + 1 && a.last().is_some_and(is_more);
+            let kept = a.iter().take(if all { a.len() } else { MAX_ITEMS }).map(|x| walk(x, depth + 1, product, named, mode));
+            Value::Array(kept.chain((!all).then(|| more(a.len()))).collect())
+        }
         Value::Object(o) => {
             let mut out = Map::new();
-            for (k, x) in o.iter().take(MAX_ITEMS) {
+            let all = o.len() <= MAX_ITEMS || o.len() == MAX_ITEMS + 1 && o.get(END).is_some_and(is_more);
+            for (k, x) in o.iter().take(if all { o.len() } else { MAX_ITEMS }) {
                 // A browser step that types (`{"type": [selector, text]}`: previews' states and runs)
                 // can type a password; a `type` that's a word stays.
                 let typing = k == "type" && x.is_array();
@@ -98,6 +133,9 @@ fn walk(v: &Value, depth: usize, product: &str, named: &[&str], mode: Named) -> 
                     walk(x, depth + 1, product, named, mode)
                 };
                 out.insert(k.clone(), kept);
+            }
+            if !all {
+                out.insert(END.into(), more(o.len()));
             }
             Value::Object(out)
         }
@@ -127,6 +165,45 @@ pub fn outward(method: &str, route: &str, path: &str, args: &mut Value) {
     }
 }
 
+/// Whether arguments as they leave roll ([`outward`]) say less than the request does: a length,
+/// `[redacted]`, something cut, a list or an object that may have lost its end ([`MAX_ITEMS`]), or a
+/// body that isn't JSON (its size alone).
+pub(crate) fn is_partial(v: &Value) -> bool {
+    let size = v.as_object().is_some_and(|o| o.len() == 1 && o.get("bytes").is_some_and(Value::is_number));
+    size || lost(v)
+}
+
+fn lost(v: &Value) -> bool {
+    let cut = |s: &str| s.contains('…') || s == REDACTED || s.starts_with("[redacted, ");
+    match v {
+        Value::String(s) => cut(s) || s.contains(":redacted@"),
+        Value::Array(a) => a.len() >= MAX_ITEMS || a.iter().any(lost),
+        Value::Object(o) => o.len() >= MAX_ITEMS || o.iter().any(|(k, x)| cut(k) || lost(x)),
+        _ => false,
+    }
+}
+
+/// What a chat card has room for of a request's arguments, as Slack counts them.
+const CARD_ARGS: usize = 1500;
+
+/// What it has room for of the request in all: Slack and Discord cut its detail at 3000. The rest is
+/// for the link and who approved so far.
+const CARD_ALL: usize = 2400;
+
+/// Whether arguments fit on a card whole, beside the `rest` it shows of the request: Slack writes `&`,
+/// `<`, `>` and a backtick longer.
+pub(crate) fn fits_a_card(v: &Value, rest: &[&str]) -> bool {
+    let room = |s: &str| s.chars().map(|c| if matches!(c, '&' | '<' | '>' | '`') { 5 } else { 1 }).sum::<usize>();
+    let args = room(&serde_json::to_string_pretty(v).unwrap_or_default());
+    args <= CARD_ARGS && args + rest.iter().map(|s| room(s)).sum::<usize>() <= CARD_ALL
+}
+
+/// Whether a request's path holds names only, so a card can show it: no value a caller put in it.
+pub(crate) fn path_of_names(path: &str) -> bool {
+    let name = |p: &str| p.len() <= 128 && p.contains(|c: char| c.is_ascii_alphabetic()) && p.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':' | b'$')) && roll_auth::credentials::kind_in(p).is_none();
+    path.split('/').all(|p| p.is_empty() || name(p) || p.len() < 10 && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// One line for the person deciding: "delete postgres prj_x (DELETE /v1/projects/{id}, tool postgres_delete_project)".
 pub fn summary(row: &Row, action: Action, method: &str, resource: Option<&str>, tool: Option<&str>) -> String {
     let what = resource.map_or_else(|| row.product.to_string(), |r| format!("{} {r}", row.product));
@@ -135,7 +212,7 @@ pub fn summary(row: &Row, action: Action, method: &str, resource: Option<&str>, 
 }
 
 /// A credential hidden: a URL keeps everything but its password (`postgres://roll:[redacted]@host`).
-fn hide(x: &Value) -> Value {
+pub(crate) fn hide(x: &Value) -> Value {
     match x {
         Value::String(s) => match url::Url::parse(s) {
             Ok(mut u) if u.password().is_some() => match u.set_password(Some("redacted")) {
@@ -189,6 +266,15 @@ pub fn fields(v: &mut Value, names: &[&str]) {
     }
 }
 
+/// Whether [`fields`] would find the field `name` somewhere in `v`.
+pub(crate) fn holds(v: &Value, name: &str) -> bool {
+    match v {
+        Value::Object(o) => o.iter().any(|(k, x)| (k == name && !x.is_null()) || holds(x, name)),
+        Value::Array(a) => a.iter().any(|x| holds(x, name)),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,6 +303,17 @@ mod tests {
             a,
             serde_json::json!({ "id": "c1", "password": REDACTED, "branches": [{ "password": REDACTED, "connection_uri": "postgres://roll:redacted@h:5432/main" }] })
         );
+    }
+
+    /// What a long list or a large object lost is said in its place, and stays so when it's walked again.
+    #[test]
+    fn what_a_long_list_lost_is_said() {
+        let sent = serde_json::json!({ "ids": (0..137).collect::<Vec<_>>(), "all": (0..100).collect::<Vec<_>>(), "map": (0..101).map(|i| (format!("k{i:03}"), i.into())).collect::<Map<_, _>>() });
+        let kept = value(&sent, "search");
+        assert_eq!((kept["ids"].as_array().unwrap().len(), &kept["ids"][100], &kept["map"][END]), (101, &"… (37 more)".into(), &"… (1 more)".into()));
+        assert_eq!(kept["all"], sent["all"]);
+        assert_eq!(value(&kept, "search"), kept);
+        assert!(is_partial(&kept));
     }
 
     /// A row's body field that can hold a value (apps' saved `query`, Redis' `command`): the audit and an approval

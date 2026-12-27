@@ -50,6 +50,7 @@ async fn publishing_in_a_repository_with_no_commits_makes_its_first_commit() {
         attachments: Vec::new(),
         orchestrator: false,
         bot_turn: None,
+        guide: None,
     };
 
     // An empty roll code repo, cloned: the relay's grant names the branch the first commit goes on
@@ -293,8 +294,30 @@ async fn a_lower_mode_reaches_a_running_turn_before_its_next_tool_call() {
         attachments: Vec::new(),
         orchestrator: false,
         bot_turn: Some("btn_t".into()),
+        guide: None,
     };
-    let Reply::Created { id } = w.run(turn_thread("pi")).await else { panic!() };
+    // With no checkout: Pi gets none from a bot (`a_bots_thread_gets_a_checkout_only_on_…`).
+    let start = Command::BotStart {
+        project: None,
+        provider: ProviderId("pi".into()),
+        model: None,
+        effort: None,
+        title: "@rev with @ana".into(),
+        prompt: "go".into(),
+        thread: None,
+        branch: String::new(),
+        mcp: Box::new(BotMcp { name: "roll".into(), url: "http://127.0.0.1:1/v1/code/mcp".into(), headers: Default::default() }),
+        more_mcp: Vec::new(),
+        isolated: true,
+        pool: None,
+        gateway: None,
+        lead: true,
+        agents: 0,
+        private_to: None,
+        runtime_mode: Some(RuntimeMode::FullAccess),
+        turn: Some("btn_t".into()),
+    };
+    let Reply::BotStarted { id, .. } = w.run(start).await else { panic!() };
     let capped = restarts.session(0).await;
     assert_eq!(capped.config.runtime_mode, RuntimeMode::AutoEdit, "Pi's web tools can't be turned off");
     assert_eq!(w.wait_thread(&ThreadId(id), |t| t.status == ThreadStatus::Running).await.runtime_mode, RuntimeMode::AutoEdit);
@@ -819,6 +842,7 @@ async fn non_git_projects_run_without_checkpoints_or_diffs() {
             attachments: Vec::new(),
             orchestrator: false,
             bot_turn: None,
+            guide: None,
         })
         .await;
     assert!(is_err(&worktree, ErrorCode::Invalid));
@@ -1258,6 +1282,7 @@ async fn model_options_reach_the_session_and_follow_the_model() {
             attachments: Vec::new(),
             orchestrator: false,
             bot_turn: None,
+            guide: None,
         })
         .await;
     let Reply::Created { id } = reply else { panic!("{reply:?}") };
@@ -1488,6 +1513,7 @@ async fn keep_changes_holds_a_published_thread_until_its_change_ends() {
         attachments: Vec::new(),
         orchestrator: false,
         bot_turn: None,
+        guide: None,
     };
     let Reply::Created { id: published } = w.run(create("Published")).await else { panic!() };
     let Reply::Created { id: quiet } = w.run(create("Quiet")).await else { panic!() };
@@ -1540,6 +1566,7 @@ async fn a_new_worktree_starts_at_the_last_green_commit_while_main_is_broken() {
             attachments: Vec::new(),
             orchestrator: false,
             bot_turn: None,
+            guide: None,
         };
         let reply = w.host.run_granted(id.into(), "owner".into(), create, grant(start)).await;
         let Reply::Created { id } = reply else { panic!("{reply:?}") };
@@ -1551,6 +1578,64 @@ async fn a_new_worktree_starts_at_the_last_green_commit_while_main_is_broken() {
     // The checkout has a commit of its own: that's where the person's work is.
     sh(&checkout, &["-c", "user.name=T", "-c", "user.email=t@e", "commit", "-q", "--allow-empty", "-m", "mine"]);
     assert_eq!(starts_at("own work", Some(&green)).await, head(&checkout));
+}
+
+/// A bot's own turn runs the project's setup script where its branch starts from the default
+/// branch, and not on another branch from roll: a bot may have written it (docs/code/bots.md §7.1).
+#[tokio::test]
+async fn a_bots_turn_sets_up_only_what_the_default_branch_says() {
+    use agent_host::Daemon;
+    let w = World::new(vec![FakeProvider::new("codex")]).await;
+    let src = tempfile::tempdir().unwrap();
+    git_repo(src.path());
+    sh(src.path(), &["checkout", "-q", "-b", "bot/a/x"]);
+    std::fs::write(src.path().join("package.json"), "{}\n").unwrap();
+    sh(src.path(), &["add", "."]);
+    sh(src.path(), &["commit", "-qm", "another bot's"]);
+    let theirs = sh(src.path(), &["rev-parse", "HEAD"]).trim().to_string();
+    sh(src.path(), &["checkout", "-q", "-"]);
+    sh(src.path(), &["clone", "-q", "--bare", ".", "app.git"]);
+    let url = src.path().join("app.git").to_string_lossy().into_owned();
+    let repo = RepoRef { owner: "acme".into(), repo: "app".into() };
+    let grant = || Some(CodeGrant { repo: repo.clone(), url: url.clone(), token: "rlg_t".into(), write: false, branch: None, expires_at: u64::MAX, github: None, start: None });
+    let dest = tempfile::tempdir().unwrap();
+    let add = Command::ProjectAdd { background: false, path: dest.path().join("app").to_string_lossy().into(), name: None, clone: Some(repo.clone()) };
+    let Reply::Created { id: project } = w.host.run_granted("add".into(), "owner".into(), add, grant()).await else { panic!() };
+    let project = ProjectId(project);
+    let install = ProjectScript { id: "setup".into(), name: "Install".into(), command: "true".into(), icon: ScriptIcon::Play, on_worktree: true };
+    let settings = ProjectSettings { scripts: vec![install], ..ProjectSettings::default() };
+    assert_eq!(w.run(Command::ProjectUpdate { project: project.clone(), name: None, settings: Some(settings) }).await, Reply::Ok);
+    let start = |branch: &str| Command::BotStart {
+        project: Some(project.clone()),
+        provider: ProviderId::codex(),
+        model: None,
+        effort: None,
+        title: "@b in acme/app".into(),
+        prompt: "Have a look.".into(),
+        thread: None,
+        branch: branch.into(),
+        mcp: Box::new(BotMcp { name: "roll".into(), url: "http://127.0.0.1:1/v1/code/mcp".into(), headers: Default::default() }),
+        more_mcp: Vec::new(),
+        isolated: true,
+        pool: None,
+        gateway: None,
+        lead: false,
+        agents: 0,
+        private_to: None,
+        runtime_mode: None,
+        turn: None,
+    };
+    let mut threads = Vec::new();
+    for branch in ["bot/a/x", "bot/b/new"] {
+        let reply = w.host.run_granted(branch.into(), "roll".into(), start(branch), grant()).await;
+        let Reply::BotStarted { id, .. } = reply else { panic!("{branch}: {reply:?}") };
+        threads.push(ThreadId(id));
+    }
+    let terminal = |s: &Records, thread: &ThreadId| s.live.values().any(|e| matches!(e, Entity::Terminal(t) if t.thread.as_ref() == Some(thread)));
+    w.wait("the setup script on a branch of the bot's own", |s| terminal(s, &threads[1]).then_some(())).await;
+    let s = w.state().await;
+    assert_eq!(s.thread(&threads[0]).unwrap().worktree.as_ref().unwrap().base, theirs, "it works on the other bot's branch");
+    assert!(!terminal(&s, &threads[0]), "nothing of another bot's runs unasked");
 }
 
 /// The child half of [`publish_falls_back_to_github_while_roll_is_down`]: runs only in the
@@ -1580,6 +1665,7 @@ async fn publish_to_github_child() {
         attachments: Vec::new(),
         orchestrator: false,
         bot_turn: None,
+        guide: None,
     };
     let Reply::Created { id: thread } = w.run(create).await else { panic!() };
     let thread = ThreadId(thread);
@@ -1692,6 +1778,61 @@ async fn a_leads_turn_gets_no_checkout() {
     assert_eq!(claude.session(0).await.config.cwd, t.cwd);
 }
 
+/// A roll bot's thread works in a checkout only on an agent that leaves the checkout's own settings
+/// and hooks out (docs/code/bots.md §7.1): on any other its first run and its next fail, saying what
+/// to use, with no session started; it isn't switched to one either. A person's thread runs on any.
+#[tokio::test]
+async fn a_bots_thread_gets_a_checkout_only_on_an_agent_that_leaves_its_config_out() {
+    use agent_host::Daemon;
+    let codex = manual("codex", Capabilities::default());
+    let pi = manual("pi", Capabilities::default());
+    let w = World::new(vec![codex.clone(), pi.clone()]).await;
+    let create = |provider: &str, prompt: Option<&str>| Command::ThreadCreate {
+        project: w.project.clone(),
+        provider: ProviderId(provider.into()),
+        model: None,
+        effort: None,
+        options: Default::default(),
+        runtime_mode: RuntimeMode::AutoEdit,
+        interaction_mode: InteractionMode::Default,
+        worktree: false,
+        title: None,
+        prompt: prompt.map(String::from),
+        attachments: Vec::new(),
+        orchestrator: false,
+        bot_turn: None,
+        guide: None,
+    };
+    let Reply::Created { id } = w.host.run("b-1".into(), "agent:rev".into(), create("pi", Some("go"))).await else { panic!("thread.create") };
+    let refused = ThreadId(id);
+    for n in 1..=2 {
+        w.wait_thread(&refused, |t| t.run_count == n && t.active_run.is_none()).await;
+        let s = w.state().await;
+        let run = s.runs(&refused).pop().unwrap();
+        let said = format!("{:?} {run:?}", s.thread(&refused).unwrap());
+        assert!(run.status == RunStatus::Failed && said.contains("use Claude Code or Codex"), "{said}");
+        if n == 1 {
+            w.send(&refused, "and now?", SendMode::Queue).await;
+        }
+    }
+    let Reply::Created { id } = w.host.run("b-2".into(), "agent:rev".into(), create("codex", None)).await else { panic!("thread.create") };
+    let switch = Command::ThreadConfigure {
+        thread: ThreadId(id),
+        title: None,
+        provider: Some(ProviderId("pi".into())),
+        model: None,
+        effort: None,
+        options: None,
+        runtime_mode: None,
+        interaction_mode: None,
+        bot_turn: None,
+    };
+    assert!(is_err(&w.run(switch).await, ErrorCode::Invalid));
+    assert!(pi.sessions().is_empty(), "never started for the bot");
+    w.thread("pi", Some("go"), false).await;
+    pi.session(0).await;
+}
+
 /// A roll bot's turn's words go only to its own threads (`message.send`'s `bot_turn`, which roll's
 /// relay sets): never into another turn's thread, nor one that's no turn's (docs/code/bots.md, "Its
 /// own sandbox").
@@ -1713,6 +1854,7 @@ async fn a_bots_turn_messages_only_its_own_threads() {
         attachments: Vec::new(),
         orchestrator: false,
         bot_turn: turn.map(String::from),
+        guide: None,
     };
     let made = |r: Reply| match r {
         Reply::Created { id } => ThreadId(id),
@@ -1796,6 +1938,7 @@ async fn a_full_access_ceiling_is_ignored_where_agents_run_as_the_daemon() {
         attachments: Vec::new(),
         orchestrator: false,
         bot_turn: turn.clone(),
+        guide: None,
     };
     let Reply::Created { id } = w.run(create).await else { panic!("thread.create") };
     let thread = ThreadId(id);
@@ -1823,6 +1966,7 @@ async fn a_full_access_ceiling_is_ignored_where_agents_run_as_the_daemon() {
         attachments: Vec::new(),
         orchestrator: false,
         bot_turn: Some("btn_1".into()),
+        guide: None,
     };
     let Reply::Created { id } = w.host.run_framed("ceil-3".into(), "agent:rev".into(), create, None, full).await else { panic!("thread.create") };
     assert_eq!(w.state().await.thread(&ThreadId(id)).unwrap().runtime_mode, RuntimeMode::AutoEdit);

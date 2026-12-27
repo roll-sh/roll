@@ -15,7 +15,7 @@ use crate::{Caller, Code, Error, Result, hash_token};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -38,6 +38,8 @@ pub fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/agents/{owner}/sandboxes/{id}/stop", post(stop))
         .route("/v1/code/agents/{owner}/sandboxes/{id}/update", post(update))
         .route("/v1/code/agents/{owner}/sandboxes/{id}/disk", post(disk))
+        .route("/v1/code/agents/{owner}/sandboxes/{id}/ports/{port}", put(super::ports::share))
+        .route("/v1/code/sandboxes/visit", post(super::ports::visit))
 }
 
 /// The inventory a bot in a manager's chat may inspect. Its env never leaves the server, nor
@@ -63,6 +65,9 @@ fn sandbox_summary(code: &Code, s: &SandboxRow) -> Value {
         "last_active_at": s.last_active_at,
         "project": s.project,
         "copy_of": s.copy_of,
+        // Where its ports open in a browser (`{port}` for the port), and those anyone may open.
+        "preview": code.preview_address(&s.machine_id),
+        "public_ports": s.public_ports,
         // How large its disk gets by itself, and at most; null where it can't change.
         "disk_max_gb": s.disk_max_gb,
         "disk_limit_gb": s.disk_max_gb.map(|_| code.sandbox_disk_limit(s)),
@@ -70,7 +75,7 @@ fn sandbox_summary(code: &Code, s: &SandboxRow) -> Value {
 }
 
 /// Keep the owner's billing and secret configuration out of the inventory shared with a bot.
-fn sandbox_json(code: &Code, s: &SandboxRow) -> Value {
+pub(super) fn sandbox_json(code: &Code, s: &SandboxRow) -> Value {
     let mut v = sandbox_summary(code, s);
     v["secrets_by"] = json!(s.secrets_by);
     v["secrets_dropped"] = json!(s.secrets_dropped);
@@ -342,7 +347,7 @@ async fn create(State(code): S, caller: Caller, ext: axum::http::Extensions, hea
 }
 
 /// The owner's live sandbox `id`.
-fn find(code: &Code, owner_id: &str, id: &str) -> Result<SandboxRow> {
+pub(super) fn find(code: &Code, owner_id: &str, id: &str) -> Result<SandboxRow> {
     store::sandbox(code.db.sql(), id)?.filter(|s| s.owner_id == owner_id && s.deleted_at.is_none()).ok_or_else(|| Error::NotFound(format!("sandbox {id}")))
 }
 
@@ -389,12 +394,13 @@ async fn update(State(code): S, caller: Caller, Path((owner, id)): Path<(String,
     if let Some(bot) = caller.bot() {
         return chat::propose(&code, bot, &o, Action::Update { id }).map(IntoResponse::into_response);
     }
-    Ok(update_image(&code, &o.id, &id, None).await?.into_response())
+    Ok(update_image(&code, &o.id, &id, None, Some(&code.bot_actor(&caller))).await?.into_response())
 }
 
-/// Move the sandbox to the backend's current image (`expected`: only if that's still it). Also a
-/// bot's turn's, for the bot's own sandbox while nothing runs on it (`bots::home_update`).
-pub(crate) async fn update_image(code: &Code, owner_id: &str, id: &str, expected: Option<&str>) -> Result<Json<Value>> {
+/// Move the sandbox to the backend's current image (`expected`: only if that's still it), for `by`,
+/// a person. Also a bot's turn's (`by` is `None`), for the bot's own sandbox while nothing runs on
+/// it (`bots::home_update`).
+pub(crate) async fn update_image(code: &Code, owner_id: &str, id: &str, expected: Option<&str>, by: Option<&str>) -> Result<Json<Value>> {
     let lock = code.sandboxes.lock(id);
     let _one = lock.lock().await;
     let mut s = find(code, owner_id, id)?;
@@ -426,6 +432,9 @@ pub(crate) async fn update_image(code: &Code, owner_id: &str, id: &str, expected
         actual = b.update_image(backend_id, &s.spec(), running && !refresh).await.map_err(failed)?;
         if running {
             code.agents.touch(&s.machine_id);
+        }
+        if let Some(by) = by {
+            crate::bots::home_update::updated_by(code, by, &s, &actual.name);
         }
     }
     if s.image.as_ref() != Some(&actual.name) || s.image_pending() != actual.pending {

@@ -219,10 +219,11 @@ relay ↔ daemon   binary: a forwarded stream's frame     docs/code/bots.md §6.
 ```
 
 **Forwarded ports.** Binary frames carry streams between two machines of one owner, to one of two
-targets: the org's pool (docs/code/bots.md §6.3, "the relay-forwarded port") and the owner's model
+targets a machine may ask for: the org's pool (docs/code/bots.md §6.3, "the relay-forwarded port") and the owner's model
 gateway (docs/code/gateway.md, "Reachability"), org or person (`agent_proto::tunnel`): a kind
 byte, a stream id (u32, big-endian, each side's own), then `open` (JSON `{"target": "pool"}` or
-`{"target": "gateway"}`, at most 1 KiB; no port or address can be named), `opened`, `data` (1 byte to 16 KiB), `window`
+`{"target": "gateway"}`, at most 1 KiB; a machine can name no port or address: `{"target": {"port": 3000}}` is the
+relay's own, to a sandbox, "Previews" under Sandboxes), `opened`, `data` (1 byte to 16 KiB), `window`
 (credit back, u32), `end` (half-close) or `close` (a reason, at most 256 bytes). Each direction of
 a stream has 256 KiB of credit: a side never has more unacknowledged data out, and the relay closes
 a stream that goes past it. The relay forwards frames without reading what they carry, decides
@@ -234,7 +235,8 @@ restarts; answers `forward`) and `forward.close {forward}`; the commands route r
 **Usage.** While it's connected, a daemon says what its machine is using every `usage_every` seconds
 (3): its CPU since the last one, memory, and the disk its home is on (`agent_proto::MachineUsage`,
 `agent-host/src/usage.rs`). In a container with limits of its own (cgroup v2) it's the container's,
-of its limits; else the machine's. The relay bounds the numbers and passes them to the owner's event
+of its limits; else the machine's. A sandbox's says what listens on it too (`ports`, "Previews" under
+Sandboxes). The relay bounds the numbers and passes them to the owner's event
 streams (`usage`, no cursor): it stores nothing, and they never count as activity, so an idle sandbox
 still falls asleep. A machine's card shows them (`components/agents/machine-usage.tsx`) once its
 daemon names `machine.usage` among its features; an older one shows none until it's updated.
@@ -288,16 +290,21 @@ among them gives its waiters an `internal` error at once (not the timeout), and 
 keeps the records that parse. The daemon reconnects with jittered backoff (1 s doubling to 30 s).
 **Features.** A command field a daemon doesn't know is dropped without a word (serde skips it), so a
 field whose loss changes what a run can do is named in `hello`'s `features` (agent-proto `feature`:
-`bot.more_mcp`, `bot.runtime_mode`, `bot.lower`, `thread.agent_ceiling`), and the relay sends it
+`bot.more_mcp`, `bot.runtime_mode`, `bot.lower`, `thread.agent_ceiling`, `bot.no_project_config`), and the relay sends it
 only to a daemon that named it. `bot.lower` names a command and the turn a thread is (`bot.start`'s
 `turn`, `thread.create`'s and `thread.fork`'s `bot_turn`): the daemon lowers a roll bot's turn's
 threads itself, running ones before their next tool call, so roll gives a bot's turn `full_access`
 only on a daemon that names it (docs/code/bots.md, "Its own sandbox"). `isolated` is no field: a
 daemon names it only when agents run as their own user ("Two users"), and a bot's turn gets
-`full_access` only on a daemon that named it too. A new
+`full_access` only on a daemon that named it too. `bot.no_project_config` says the daemon keeps the
+checkout's own config out of the threads a bot starts (`thread.create`'s `guide`) and their forks:
+those, and words into them, go only to a daemon whose hello on that link names it
+(docs/code/bots.md §7.1). `bot.no_memory` is no field: a daemon that
+names it runs a bot's sessions without their provider's own memory (docs/code/bots.md §7.8). A new
 such field adds its name there, in `feature::ALL`, and a check before the relay sends it (a bot's
 turn: docs/code/bots.md §5.14, "An older home", which moves the bot's own sandbox to the current
-image and tells a person's machine what to run). `version` is the crate's and says nothing.
+image and tells a person's machine what to run). `version` is the release's
+(`agent_proto::VERSION`) and decides nothing.
 Before a fleet sleep the relay requests a reconnect (1012) so a checkpoint can capture the daemon
 between connections. In the sandbox image the daemon also samples wall time every 200 ms. After
 a gap of at least 3 s it redials immediately, even if the old socket still looks open and the
@@ -924,7 +931,12 @@ server (`docs/orchestration-v2/orchestrator-mcp-server.md` there), ported in
 - Installing: `curl -fsSL https://roll.sh/install.sh | sh` (`apps/dashboard/public/install.sh`)
   installs the `roll` CLI from the GitHub releases of roll-sh/roll into `~/.local/bin`, checking
   its SHA-256. Releases are built by `.github/workflows/release-cli.yml` on a `cli-v*` tag (Linux
-  and macOS, x86_64 and aarch64).
+  and macOS, x86_64 and aarch64), and say the tag's version (`agent_proto::VERSION`): in
+  `roll --version` and on the machine's page. Any other build says the workspace's.
+- **Updating** a computer is the same line again. A running agent keeps the roll it started with
+  until it restarts, so what's running isn't stopped: `roll agent service install` restarts one in
+  the background, and one in a terminal is stopped and started again. install.sh says so. A
+  sandbox isn't updated this way: its image is built from main (`agent-image.yml`).
 - **Connect your computer** (the Add a machine dialog) is one command to paste:
   `curl -fsSL https://roll.sh/install.sh | sh -s -- rli_… [--api …]` (Windows:
   `$env:ROLL_AGENT_CODE="rli_…"; irm https://roll.sh/install.ps1 | iex`, which runs the same in WSL,
@@ -1786,7 +1798,8 @@ from the first time its daemon connects: a sandbox that never reaches roll is ne
   one, which takes longer than an ordinary wake. It waits while a thread there is under way or
   waiting on someone, or a terminal is open (that memory is someone's work), and it doesn't retry an
   image that failed to load. A gateway that never sleeps is updated by hand (docs/code/gateway.md,
-  "Update the gateway").
+  "Update the gateway"). A bot's own sandbox (docs/code/bots.md, "Its own sandbox") is moved the same
+  way, once: while its daemon's last hello doesn't name `bot.no_memory`.
 - **Copies.** A new sandbox can start as a copy of one the owner has (`copy_of`; **Make copies…** in
   its ⋯ menu makes up to twenty at once, `build-2`, `build-3`…), so ten of them start with the same
   checkouts, tools and finished builds. Only on roll's machines, once a server that's up can do it
@@ -2066,6 +2079,32 @@ on the server meanwhile.
   relay has acknowledged them (`relay::DRAIN`, 3 s); commands that come meanwhile aren't run (the
   relay sends them again on the next link). A request answered after the wake resumes the
   conversation ("Requests across a restart", in the domain model).
+
+**Previews** (`sandbox/ports.rs`, `agent-host/src/ports.rs`). What an agent or a person starts on a
+sandbox opens in a browser at `https://sbx-<machine>-<port>.<preview domain>`
+(`Config::sandbox_preview_url`; `roll.site` in the cloud, `preview.localhost` on one's own server).
+Nothing to set up, and the sandbox opens no port to the internet: the relay carries each request
+over the link its daemon keeps open.
+
+- **On the card**: the daemon says what listens on it with its usage (`MachineUsage.ports`), read
+  from the kernel's own table (nothing is probed), each by its program's name (`vite`,
+  `next-server`). Not databases and other things that aren't pages, nor ports from 32768 up, which
+  tools take for themselves; those open too when their address is typed. A click opens it
+  (`components/agents/sandbox-ports.tsx`).
+- **Who gets in**: people signed in to roll who manage the owner. A page load without a session of
+  that address goes to `/dashboard/agents/visit`, which gets a one-use ticket (a minute, bound to
+  that browser) for a host-only cookie of 12 hours. It ends within seconds of signing out of roll or
+  of leaving the owner. roll's own session never reaches a preview's host. The card's lock shares
+  one port with anyone who has the link (`public_ports`), and takes it back at once; bots can't.
+- **The app reads it's on localhost**: `Host`, `Origin` and `Referer` say `http://localhost:<port>`,
+  and a redirect or an allowed origin there comes back as the address, so a dev server that refuses
+  other hosts needs no setting. Live reload works (WebSockets), and no body is capped.
+- **Sleep**: opening a page wakes a sandbox that's asleep and keeps it up, and so does what isn't a
+  browser (a webhook). What the page asks for by itself counts for an hour after someone opened it; a page that
+  reloads itself and live reload's socket never do, so a forgotten tab doesn't keep it running (and
+  charged for). That tab says the sandbox is asleep, with a link that wakes it. One its owner stopped
+  isn't woken.
+- One sandbox answers 40 requests at once (more wait their turn) and holds 32 WebSockets.
 
 **Logging providers in.** The owner signs the providers in from the machine's card, without a
 terminal in the way (`components/agents/sign-in.tsx`, `lib/agents-login.ts`): "Sign in to Claude

@@ -1704,6 +1704,10 @@ export interface SandboxInfo {
   stopped_reason?: StopReason;
   /** Its disk, where that can get larger: what it is, and what it grows to by itself. */
   disk?: SandboxDisk;
+  /** Where its ports open in a browser, with `{port}` for the port; unset where the server has no previews. */
+  preview?: string;
+  /** Ports anyone with their address may open; every other is its owner's people's. */
+  public_ports?: number[];
 }
 
 export interface SandboxDisk {
@@ -1791,6 +1795,8 @@ export type Command =
       orchestrator?: boolean;
       /** The roll bot's turn whose token made it (the relay sets it): `bot.lower` reaches it. */
       bot_turn?: string;
+      /** A roll bot made it (the relay sets it): the project's instructions from its default branch. */
+      guide?: string;
     }
   /**
    * A roll bot's turn (docs/code/bots.md §5.2): only roll's relay sends it (the commands route
@@ -2087,6 +2093,14 @@ export interface MachineUsage {
   disk?: Gauge;
   /** What its daemon last cleared by itself as the disk was about to be full. */
   cleared?: DiskFreed;
+  /** What listens on a sandbox and may be a page to open. */
+  ports?: ListeningPort[];
+}
+
+export interface ListeningPort {
+  port: number;
+  /** The program, when its daemon can tell (`vite`). */
+  name?: string;
 }
 
 export interface DiskFreed {
@@ -3112,6 +3126,8 @@ export const machineD = obj<Machine>({
       hourly: optional(sandboxPriceD),
       stopped_reason: optional(literal("idle", "owner")),
       disk: optional(obj<SandboxDisk>({ gb: int, max_gb: int })),
+      preview: optional(str),
+      public_ports: optional(array(int)),
     }),
   ),
   appearance: withDefault(
@@ -3164,6 +3180,7 @@ export const commandD: Decoder<Command> = tagged("type", {
       attachments: optional(array(attachmentD)),
       orchestrator: optional(bool),
       bot_turn: optional(str),
+      guide: optional(str),
     }),
   ),
   "bot.start": cmd<"bot.start">(
@@ -3358,7 +3375,7 @@ const jsonObjectD: Decoder<Record<string, unknown>> = (v, p) => {
 };
 
 const gaugeD = obj<Gauge>({ used: int, total: int });
-const machineUsageD = obj<MachineUsage>({ cpu: int, memory: optional(gaugeD), disk: optional(gaugeD), cleared: optional(obj<DiskFreed>({ at: int, bytes: int })) });
+const machineUsageD = obj<MachineUsage>({ cpu: int, memory: optional(gaugeD), disk: optional(gaugeD), cleared: optional(obj<DiskFreed>({ at: int, bytes: int })), ports: optional(array(obj<ListeningPort>({ port: int, name: optional(str) }))) });
 export const streamEventD: Decoder<StreamEvent> = tagged("type", {
   entity: obj<Mirrored>(mirroredFields),
   machine: obj<{ cursor: number; machine: Machine }>({ cursor: int, machine: machineD }),

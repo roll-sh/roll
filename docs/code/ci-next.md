@@ -58,7 +58,7 @@ Each of these needs something only the owner can give.
 | | What | It needs |
 |---|---|---|
 | 1.1 | Turn on `ChecksWatched` and see a hosted check's second run come back "still valid" | a change to production on AWS |
-| 1.3 | Turn on roll's machines for checks and GitHub Actions | two machines keys, the new guest kernel on the servers, and the App's "Self-hosted runners" permission |
+| 1.3 | Turn on roll's machines for checks and GitHub Actions | two machines keys, the servers' new version (its guest kernel, and CI [beside the sandboxes](ci-hosted.md#on-the-servers-the-sandboxes-run-on)), and the App's "Self-hosted runners" permission |
 | 1.4 | The GitHub Actions cache | a bucket that doesn't charge for reads |
 | 5.4 | A speed benchmark against other runners | 1.3; every † source below read in full before it's quoted |
 | 6.3 | A `roll.toml` for roll itself, beside GitHub Actions, until both agree for two weeks | a decision to run it |

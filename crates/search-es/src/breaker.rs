@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 pub use search_aggs::memory::MemoryBudget;
+use search_codec::automaton::room;
 
 use crate::api::nodes::NodeMetrics;
 use crate::cluster::Cluster;
@@ -307,6 +308,25 @@ impl Breakers {
     }
 }
 
+/// A [`Reservation`] on the `request` breaker its holders share, for memory that outlives who
+/// charged it: given back when the last of them is dropped. Without a charge it takes nothing.
+#[derive(Clone, Default)]
+pub struct SharedReservation(Arc<parking_lot::Mutex<Option<Reservation>>>);
+
+impl SharedReservation {
+    /// [`Reservation::add`].
+    pub fn add(&self, cluster: &Cluster, st: &ClusterState, bytes: u64, label: &str) -> crate::error::EsResult<()> {
+        self.0.lock().get_or_insert_with(|| Reservation::new(cluster.breakers.request(cluster, st))).add(bytes, label)
+    }
+
+    /// [`Reservation::release`].
+    pub fn release(&self, bytes: u64) {
+        if let Some(r) = self.0.lock().as_mut() {
+            r.release(bytes);
+        }
+    }
+}
+
 /// Bytes reserved on a breaker, given back when dropped (a request's accounting is released
 /// when it finishes, however it finishes).
 pub struct Reservation {
@@ -339,6 +359,130 @@ impl Drop for Reservation {
     fn drop(&mut self) {
         self.budget.release(self.bytes);
     }
+}
+
+/// Runs `f` with the automata it builds (of wildcards, regular expressions and fuzzy words)
+/// charged to `budget`: what one takes to build before it's built, then its tables for as long
+/// as it's kept. A refusal is Elasticsearch's `circuit_breaking_exception`, whatever `f` made of
+/// the automaton it didn't get. Inside another call, the outer one charges and answers with it;
+/// this one only fails, so nothing made without room is run or kept in between.
+pub fn charging_automata<T>(budget: impl FnOnce() -> Arc<MemoryBudget>, f: impl FnOnce() -> T) -> crate::error::EsResult<T> {
+    if room::is_open() {
+        let out = f();
+        if room::refused() {
+            return Err(crate::error::EsError::new(429, "circuit_breaking_exception", "[request] Data too large"));
+        }
+        return Ok(out);
+    }
+    let refused = Refusal::default();
+    let out = room::within(Arc::new(AutomatonRoom { budget: budget(), refused: refused.clone() }), f);
+    let refusal = refused.lock().take();
+    refusal.map_or(Ok(out), Err)
+}
+
+/// The first automaton's refusal.
+type Refusal = Arc<parking_lot::Mutex<Option<crate::error::EsError>>>;
+
+struct AutomatonRoom {
+    budget: Arc<MemoryBudget>,
+    refused: Refusal,
+}
+
+impl room::Room for AutomatonRoom {
+    fn open(&self) -> Box<dyn room::Account> {
+        Box::new(AutomatonAccount { held: Reservation::new(self.budget.clone()), refused: self.refused.clone() })
+    }
+
+    fn refused(&self) -> bool {
+        self.refused.lock().is_some()
+    }
+}
+
+struct AutomatonAccount {
+    held: Reservation,
+    refused: Refusal,
+}
+
+impl room::Account for AutomatonAccount {
+    fn hold(&mut self, bytes: usize) -> bool {
+        let bytes = bytes as u64;
+        if bytes <= self.held.bytes {
+            self.held.release(self.held.bytes - bytes);
+            return true;
+        }
+        match self.held.add(bytes - self.held.bytes, "<automaton>") {
+            Ok(()) => true,
+            Err(e) => {
+                self.refused.lock().get_or_insert(e);
+                false
+            }
+        }
+    }
+}
+
+/// The memory an answer holds, charged to the `request` breaker while its hits, documents or
+/// buckets are built, from however many threads build them, and given back when this (or the
+/// [`Reservation`] it becomes) drops. The breaker is asked a MiB at a time, as
+/// Elasticsearch's fetch phase does (`search.memory_accounting_buffer_size`): a smaller answer
+/// never asks it.
+pub struct AnswerMemory {
+    label: &'static str,
+    /// Counted and not charged yet; below 0, charged and not held any more.
+    uncharged: std::sync::atomic::AtomicI64,
+    charged: parking_lot::Mutex<Reservation>,
+    refused: parking_lot::Mutex<Option<crate::error::EsError>>,
+}
+
+impl AnswerMemory {
+    const STEP: i64 = 1 << 20;
+
+    pub fn new(budget: Arc<MemoryBudget>, label: &'static str) -> AnswerMemory {
+        AnswerMemory { label, uncharged: Default::default(), charged: parking_lot::Mutex::new(Reservation::new(budget)), refused: Default::default() }
+    }
+
+    /// Counts `bytes` more (below 0: fewer), failing with Elasticsearch's
+    /// `circuit_breaking_exception` when there's no room for them.
+    pub fn count(&self, bytes: i64) -> crate::error::EsResult<()> {
+        let uncharged = self.uncharged.fetch_add(bytes, Ordering::Relaxed).saturating_add(bytes);
+        if uncharged.saturating_abs() < Self::STEP {
+            return Ok(());
+        }
+        let mut charged = self.charged.lock();
+        if let Some(e) = self.refusal() {
+            return Err(e);
+        }
+        let due = self.uncharged.swap(0, Ordering::Relaxed);
+        if due < 0 {
+            charged.release(due.unsigned_abs());
+            return Ok(());
+        }
+        charged.add(due as u64, self.label).inspect_err(|e| *self.refused.lock() = Some(e.clone()))
+    }
+
+    /// The breaker's refusal, once it refused: the whole answer's failure, not one shard's.
+    pub fn refusal(&self) -> Option<crate::error::EsError> {
+        self.refused.lock().clone()
+    }
+
+    /// The bytes counted so far.
+    pub fn counted(&self) -> i64 {
+        self.charged().saturating_add(self.uncharged.load(Ordering::Relaxed))
+    }
+
+    /// The bytes charged so far (none for an answer under a MiB).
+    pub fn charged(&self) -> i64 {
+        self.charged.lock().bytes as i64
+    }
+
+    /// What was charged, to hold for longer than the answer takes to build.
+    pub fn into_reservation(self) -> Reservation {
+        self.charged.into_inner()
+    }
+}
+
+/// What a built hit holds, without its `inner_hits` (counted as they're built).
+pub fn hit_bytes(hit: &crate::json::Map) -> i64 {
+    hit.iter().filter(|(k, _)| k.as_str() != "inner_hits").map(|(k, v)| (size_of::<String>() + k.len() + json_bytes(v)) as i64).sum()
 }
 
 /// `TransportMultiSearchAction.estimateActualBytes`: what a buffered `_msearch` item costs

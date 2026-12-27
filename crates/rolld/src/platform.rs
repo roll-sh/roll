@@ -137,12 +137,12 @@ impl code_control::Platform for BotPlatform {
     }
 
     fn approval(&self, id: &str) -> Option<Value> {
-        self.access.store.approval(id).ok().and_then(|a| serde_json::to_value(&a).ok())
+        self.access.store.approval(id).ok().as_ref().and_then(for_card)
     }
 
     fn pending(&self, grant: &str) -> Vec<Value> {
         let grants = [grant.to_string()];
-        self.access.store.approvals(Some("pending"), Some(&grants), 50).unwrap_or_default().iter().filter_map(|a| serde_json::to_value(a).ok()).collect()
+        self.access.store.approvals(Some("pending"), Some(&grants), 50).unwrap_or_default().iter().filter_map(for_card).collect()
     }
 
     fn set_standing(&self, grant: &str, standing: &Value) -> Result<(), String> {
@@ -212,19 +212,48 @@ impl roll_mcp::gateway::TurnBots for GatewayBots {
     }
 }
 
+/// An approval as roll code makes a bot's card of it and decides from it: as it leaves roll (a body
+/// field that can hold a value only as its length), whether that shows less than the request does,
+/// and what the card says of it: what the call does, the thing it makes, its project and environment
+/// (never a value), what else one yes covers, and why a guard asks.
+pub(crate) fn for_card(approval: &roll_access::store::Approval) -> Option<Value> {
+    let outward = roll_access::outward(approval.clone());
+    let named = roll_access::turns::named(&outward);
+    let partial = roll_access::partial(&outward);
+    let (does, covers, because) = (does(&outward), covers(&outward), roll_access::because(&outward));
+    let mut v = serde_json::to_value(outward).ok()?;
+    v["partial"] = partial.into();
+    v["because"] = serde_json::json!(because);
+    v["named"] = serde_json::to_value(named).unwrap_or_default();
+    v["does"] = does.into();
+    v["covers"] = covers.into();
+    Some(v)
+}
+
+/// What the call does, in its tool's own words ("Run a Redis command"): only when the tool calls the
+/// very route the approval is for.
+fn does(a: &roll_access::store::Approval) -> Option<&'static str> {
+    let tool = roll_mcp::tools::by_name(a.tool.as_deref()?)?;
+    // The two name a path's parts differently (`{database}`, `{id}`).
+    let shape = |p: &str| p.split('/').map(|s| if s.starts_with('{') { "{}".to_string() } else { s.to_string() }).collect::<Vec<_>>();
+    (tool.method == a.method && shape(tool.path) == shape(&a.route)).then_some(tool.title)
+}
+
+/// The whole of what one yes covers, where that's more than the one thing the card names: other
+/// actions or resources with it, one folder, index or key, or a rule asked for a while.
+fn covers(a: &roll_access::store::Approval) -> Option<String> {
+    let more = a.others().next().is_some() || a.scope_path.is_some() || a.scope_index.is_some() || a.scope_key.is_some() || a.asked_because.as_ref().is_some_and(|b| b.kind == roll_access::decided::AskKind::AccessRequest);
+    // Without the call its line ends with: "(DELETE /v1/…, tool …)".
+    more.then(|| a.summary.rsplit_once(" (").filter(|(_, call)| call.starts_with(&a.method)).map_or(a.summary.as_str(), |(said, _)| said).to_string())
+}
+
 /// roll-access's grant events, told to roll code (it ignores what isn't a bot's turn's grant).
 pub struct BotGrantEvents(pub Weak<code_control::Code>);
 
 impl roll_access::turns::GrantEvents for BotGrantEvents {
     fn asked(&self, approval: &roll_access::store::Approval) {
         let Some(code) = self.0.upgrade() else { return };
-        // As it leaves roll (a card in a chat, as a chat approval's): a body field that can hold a
-        // value only as its length.
-        let outward = roll_access::outward(approval.clone());
-        let named = roll_access::turns::named(&outward);
-        let Ok(mut v) = serde_json::to_value(outward) else { return };
-        // What the card names: the thing it makes, its project and environment, never a value.
-        v["named"] = serde_json::to_value(named).unwrap_or_default();
+        let Some(v) = for_card(approval) else { return };
         tokio::task::spawn_blocking(move || code.platform_asked(&v));
     }
 

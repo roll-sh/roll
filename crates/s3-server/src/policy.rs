@@ -21,16 +21,40 @@
 //! differently: an allow naming the requester itself isn't bounded by its session policies or
 //! permissions boundary, one naming its role is, and one naming its account needs the account's
 //! identity policies to allow too (unless the requester is the account's root).
-//! `Service` and `Federated` principals are accepted (log-delivery policies use them) and never
-//! match an S3 request.
+//! `Service` principals match only what roll writes itself as that service (an inventory report,
+//! as `s3.amazonaws.com`: `sends.rs`); neither they nor `Federated` ones match an S3 request.
 //!
 //! **Evaluation**: a matching `Deny` wins; otherwise a matching `Allow` allows; otherwise the
 //! policy has no say. Missing condition keys make a condition false, except for the negated
-//! operators, `…IfExists` and `Null`, as in IAM.
+//! operators, `…IfExists` and `Null`, as in IAM. In a session policy, a condition on something roll
+//! can't answer never makes an `Allow` match, and never keeps a `Deny` from matching
+//! ([`Policy::decide_session`]).
 
 use s3_proto::{Code, S3Error};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::net::IpAddr;
+
+/// As a resource's last character: every key that goes on from there. An `Allow` is about it only
+/// when it's about all of them, a `Deny` when it's about one. (A real key that ends in it is held to
+/// the same, so it's never allowed more.)
+pub(crate) const ANY: char = char::MAX;
+
+/// What a policy is asked about.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum On<'a> {
+    One(&'a str),
+    /// Everything that starts so ([`ANY`]).
+    All(&'a str),
+    /// Some of what starts so: an `Allow` needs to be about one, a `Deny` about all.
+    Part(&'a str),
+}
+
+impl<'a> On<'a> {
+    fn of(resource: &'a str) -> Self {
+        resource.strip_suffix(ANY).map_or(On::One(resource), On::All)
+    }
+}
 
 /// Largest policy document S3 accepts.
 pub(crate) const MAX_POLICY_BYTES: usize = 20 * 1024;
@@ -68,7 +92,7 @@ enum Principals {
     Anyone,
     /// `app`: roles of the storage developer API's callers (`{"App": "authenticated"}`, `anon`,
     /// a JWT's own `role`, or `*` for any of them; `s3-api`).
-    Some { aws: Vec<String>, canonical: Vec<String>, federated: Vec<String>, app: Vec<String> },
+    Some { aws: Vec<String>, canonical: Vec<String>, service: Vec<String>, federated: Vec<String>, app: Vec<String> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,14 +165,25 @@ impl Op {
         matches!(self, StringNotEquals | StringNotEqualsIgnoreCase | StringNotLike | NumericNotEquals | DateNotEquals | NotIpAddress | ArnNotEquals | ArnNotLike)
     }
 
+    /// How it compares, when its values are patterns.
+    fn pattern(self) -> Option<fn(&[Place], &str) -> bool> {
+        match self {
+            Op::StringLike | Op::StringNotLike => Some(matches),
+            // IAM: `ArnEquals` and `ArnLike` behave identically, and so do their opposites.
+            Op::ArnEquals | Op::ArnLike | Op::ArnNotEquals | Op::ArnNotLike => Some(arn_matches),
+            _ => None,
+        }
+    }
+
     /// One request value against one policy value (before negation).
     fn test(self, have: &str, want: &str) -> bool {
         use Op::*;
+        if let Some(matches) = self.pattern() {
+            return matches(&places(want).collect::<Vec<_>>(), have);
+        }
         match self {
             StringEquals | StringNotEquals => have == want,
             StringEqualsIgnoreCase | StringNotEqualsIgnoreCase => have.eq_ignore_ascii_case(want),
-            StringLike | StringNotLike | ArnLike | ArnNotLike => wildcard(want, have, false),
-            ArnEquals | ArnNotEquals => have == want,
             NumericEquals | NumericNotEquals | NumericLessThan | NumericLessThanEquals | NumericGreaterThan | NumericGreaterThanEquals => {
                 let (Ok(h), Ok(w)) = (have.trim().parse::<f64>(), want.trim().parse::<f64>()) else { return false };
                 match self {
@@ -171,6 +206,7 @@ impl Op {
             }
             Bool => have.eq_ignore_ascii_case(want),
             IpAddress | NotIpAddress => ip_in(have, want),
+            StringLike | StringNotLike | ArnEquals | ArnLike | ArnNotEquals | ArnNotLike => unreachable!("compared as patterns"),
             Null => unreachable!("Null is decided on presence"),
         }
     }
@@ -222,17 +258,48 @@ struct Condition {
     vars: bool,
 }
 
+/// One place of a pattern. A `*` or `?` stands for others only where the policy itself has it: what a
+/// variable brings in is the caller's, and only ever itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    /// `*`: any run of characters.
+    Run,
+    /// `?`: any one.
+    One,
+    Is(char),
+}
+
+/// A pattern as the policy has it.
+fn places(s: &str) -> impl Iterator<Item = Place> + '_ {
+    s.chars().map(|c| match c {
+        '*' => Place::Run,
+        '?' => Place::One,
+        c => Place::Is(c),
+    })
+}
+
+/// What a pattern reads as, for the operators that know no wildcards.
+fn text(p: &[Place]) -> String {
+    let of = |p: &Place| match p {
+        Place::Run => '*',
+        Place::One => '?',
+        Place::Is(c) => *c,
+    };
+    p.iter().map(of).collect()
+}
+
 /// Substitute IAM policy variables: `${key}` with the request's value of the condition key,
-/// `${key, 'default'}` with a default, `${*}`, `${?}` and `${$}` with those characters. `None`
-/// when a variable has no value (what it's in then matches nothing, as in IAM).
-fn expand(s: &str, ctx: &dyn Context) -> Option<String> {
-    let mut out = String::with_capacity(s.len());
+/// `${key, 'default'}` with a default (a pattern of the policy's own), `${*}`, `${?}` and `${$}` with
+/// those characters. `None` when a variable has no value (what it's in then matches nothing, as in
+/// IAM).
+fn expand(s: &str, ctx: &dyn Context) -> Option<Vec<Place>> {
+    let mut out = Vec::with_capacity(s.len());
     let mut rest = s;
     while let Some(i) = rest.find("${") {
-        out.push_str(&rest[..i]);
+        out.extend(places(&rest[..i]));
         let after = &rest[i + 2..];
         let Some(j) = after.find('}') else {
-            out.push_str(&rest[i..]);
+            out.extend(places(&rest[i..]));
             return Some(out);
         };
         let inner = &after[..j];
@@ -242,12 +309,15 @@ fn expand(s: &str, ctx: &dyn Context) -> Option<String> {
         };
         let v = match key {
             "*" | "?" | "$" => Some(key.to_string()),
-            k => ctx.values(&k.to_ascii_lowercase()).and_then(|v| v.into_iter().next()).or_else(|| default.map(str::to_string)),
+            k => ctx.values(&k.to_ascii_lowercase()).and_then(|v| v.into_iter().next()),
         };
-        out.push_str(&v?);
+        match v {
+            Some(v) => out.extend(v.chars().map(Place::Is)),
+            None => out.extend(places(default?)),
+        }
         rest = &after[j + 1..];
     }
-    out.push_str(rest);
+    out.extend(places(rest));
     Some(out)
 }
 
@@ -278,14 +348,12 @@ impl Condition {
             return self.if_exists || self.op.negated() || self.set == SetOp::ForAllValues;
         };
         // Policy variables in the values (a value whose variable is missing matches nothing).
-        let expanded: Vec<String>;
-        let values: &[String] = if self.vars && self.values.iter().any(|v| v.contains("${")) {
-            expanded = self.values.iter().filter_map(|v| expand(v, ctx)).collect();
-            &expanded
-        } else {
-            &self.values
+        let expanded: Option<Vec<Vec<Place>>> = (self.vars && self.values.iter().any(|v| v.contains("${"))).then(|| self.values.iter().filter_map(|v| expand(v, ctx)).collect());
+        let matches_one = |h: &str| match (&expanded, self.op.pattern()) {
+            (Some(all), Some(matches)) => all.iter().any(|w| matches(w, h)),
+            (Some(all), None) => all.iter().any(|w| self.op.test(h, &text(w))),
+            (None, _) => self.values.iter().any(|w| self.op.test(h, w)),
         };
-        let matches_one = |h: &str| values.iter().any(|w| self.op.test(h, w));
         let positive = |h: &str| if self.op.negated() { !matches_one(h) } else { matches_one(h) };
         match self.set {
             SetOp::Single => have.first().is_some_and(|h| positive(h)),
@@ -297,6 +365,7 @@ impl Condition {
 
 #[derive(Clone, Debug, PartialEq)]
 struct Statement {
+    sid: Option<String>,
     effect: Effect,
     principal: Option<Principals>,
     not_principal: Option<Principals>,
@@ -337,6 +406,9 @@ pub(crate) struct Requester {
     /// A storage developer API caller's role (`anon`, `authenticated`, or its JWT's `role`):
     /// what `App` principals name.
     pub app_role: Option<String>,
+    /// roll itself, writing as this AWS service (it has no account): what `Service` principals
+    /// name.
+    pub service: Option<String>,
 }
 
 impl Principal {
@@ -384,11 +456,17 @@ impl Verdict {
 pub(crate) trait Context {
     /// The values of a condition key (lowercase), `None` when the request doesn't have it.
     fn values(&self, key: &str) -> Option<Vec<String>>;
+
+    /// Whether a condition key's value is another one for each object, where many are asked about
+    /// at once ([`On::All`]): a `Deny` that depends on it may then hold, an `Allow` may not.
+    fn varies(&self, _key: &str) -> bool {
+        false
+    }
 }
 
 impl Principals {
     fn matches(&self, who: &Principal) -> Option<Via> {
-        let Principals::Some { aws, canonical, federated, app } = self else { return Some(Via::Direct) };
+        let Principals::Some { aws, canonical, service, federated, app } = self else { return Some(Via::Direct) };
         let r = match who {
             Principal::Known(r) => r,
             Principal::Anonymous => return aws.iter().any(|a| a == "*").then_some(Via::Direct),
@@ -402,7 +480,7 @@ impl Principals {
                 see(Via::Direct);
             } else if r.role.as_deref() == Some(a.as_str()) {
                 see(Via::Role);
-            } else if *a == r.account || *a == root_arn {
+            } else if !r.account.is_empty() && (*a == r.account || *a == root_arn) {
                 see(account);
             }
         }
@@ -414,6 +492,9 @@ impl Principals {
             }
         }
         if r.federated.as_ref().is_some_and(|f| federated.contains(f)) {
+            see(Via::Direct);
+        }
+        if r.service.as_ref().is_some_and(|s| service.contains(s)) {
             see(Via::Direct);
         }
         if r.app_role.as_ref().is_some_and(|role| app.iter().any(|a| a == "*" || a == role)) {
@@ -480,6 +561,7 @@ fn principals(v: &Value) -> Result<Principals, S3Error> {
         Value::Object(m) if !m.is_empty() => {
             let mut aws = Vec::new();
             let mut canonical = Vec::new();
+            let mut service = Vec::new();
             let mut federated = Vec::new();
             let mut app = Vec::new();
             for (k, v) in m {
@@ -499,8 +581,8 @@ fn principals(v: &Value) -> Result<Principals, S3Error> {
                         }
                         canonical.extend(vals.into_iter().map(|c| c.to_ascii_lowercase()));
                     }
-                    // Accepted, never matches a roll request.
-                    "Service" => {}
+                    // What roll writes as an AWS service; never an S3 request.
+                    "Service" => service.extend(vals),
                     // OIDC providers (web identities in trust policies).
                     "Federated" => federated.extend(vals),
                     // Developer API roles (`s3-api`); they never match an S3 request.
@@ -513,7 +595,7 @@ fn principals(v: &Value) -> Result<Principals, S3Error> {
                     _ => return Err(malformed("Invalid principal in policy")),
                 }
             }
-            Ok(Principals::Some { aws, canonical, federated, app })
+            Ok(Principals::Some { aws, canonical, service, federated, app })
         }
         _ => Err(malformed("Invalid principal in policy")),
     }
@@ -715,11 +797,13 @@ impl Policy {
                     return Err(malformed(format!("Unknown field {k}")));
                 }
             }
+            let mut named = None;
             if let Some(sid) = m.get("Sid") {
                 let sid = sid.as_str().ok_or_else(|| malformed("Sid must be a string"))?;
                 if !sid.is_empty() && !sids.insert(sid.to_string()) {
                     return Err(malformed("Statement IDs (SID) in a single policy must be unique"));
                 }
+                named = Some(sid.to_string()).filter(|s| !s.is_empty());
             }
             let effect = match m.get("Effect").and_then(Value::as_str) {
                 Some("Allow") => Effect::Allow,
@@ -794,7 +878,11 @@ impl Policy {
                     let op = Op::parse(base).ok_or_else(|| malformed(format!("Invalid Condition type : {op_name}")))?;
                     let block = block.as_object().filter(|b| !b.is_empty()).ok_or_else(|| malformed(format!("Invalid Condition block for {op_name}")))?;
                     for (key, vals) in block {
-                        let values = condition_values(vals)?;
+                        let mut values = condition_values(vals)?;
+                        // AWS's own examples write `REST-query-string`.
+                        if key.eq_ignore_ascii_case("s3:authType") {
+                            values.iter_mut().filter(|v| !v.contains("${")).for_each(|v| v.make_ascii_uppercase());
+                        }
                         if op == Op::IpAddress || op == Op::NotIpAddress {
                             for v in &values {
                                 if v.parse::<ipnet::IpNet>().is_err() && v.parse::<IpAddr>().is_err() {
@@ -809,16 +897,61 @@ impl Policy {
                     }
                 }
             }
-            statements.push(Statement { effect, principal, not_principal, action, not_action, resource, not_resource, conditions, vars });
+            statements.push(Statement { sid: named, effect, principal, not_principal, action, not_action, resource, not_resource, conditions, vars });
         }
         Ok(Self { statements })
     }
 
-    /// The policy's say on `who` doing `action` on `resource` (an ARN).
+    /// Whether roll can decide everything the policy asks, checked as one is saved: a condition on
+    /// something roll never knows would be false (or true) for every request, and nobody would see.
+    /// A stored policy is read as it is.
+    pub(crate) fn decidable(&self) -> Result<(), S3Error> {
+        self.decidable_for(|_| vec![Asked::Bucket])
+    }
+
+    /// [`Policy::decidable`] for an identity policy: what a statement asks of the services roll
+    /// serves. One only about other services' actions decides nothing here.
+    pub(crate) fn decidable_identity(&self) -> Result<(), S3Error> {
+        self.decidable_for(Statement::asked)
+    }
+
+    /// [`Policy::decidable`] for a role's trust policy, which only STS reads.
+    pub(crate) fn decidable_trust(&self) -> Result<(), S3Error> {
+        self.decidable_for(|_| vec![Asked::Sts])
+    }
+
+    fn decidable_for(&self, asked: impl Fn(&Statement) -> Vec<Asked>) -> Result<(), S3Error> {
+        for s in &self.statements {
+            // Only for AWS's services, which never ask roll for anything.
+            if matches!(&s.principal, Some(Principals::Some { aws, canonical, federated, app, .. }) if [aws, canonical, federated, app].iter().all(|p| p.is_empty())) {
+                continue;
+            }
+            for by in asked(s) {
+                for c in &s.conditions {
+                    c.decidable(by)?;
+                }
+                let texts = s.resource.iter().chain(&s.not_resource).flatten().chain(s.conditions.iter().flat_map(|c| &c.values));
+                if let Some(k) = texts.filter(|_| s.vars).flat_map(|t| variables(t)).find(|k| !by.knows(&k.to_ascii_lowercase())) {
+                    return Err(by.unknown(&k));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The policy's say on `who` doing `action` on `resource` (an ARN, which may end in [`ANY`]).
     pub(crate) fn evaluate(&self, who: &Principal, action: &str, resource: &str, ctx: &dyn Context) -> Verdict {
+        self.evaluate_on(who, action, On::of(resource), ctx)
+    }
+
+    pub(crate) fn evaluate_on(&self, who: &Principal, action: &str, on: On<'_>, ctx: &dyn Context) -> Verdict {
+        self.evaluate_as(who, action, on, ctx, None)
+    }
+
+    fn evaluate_as(&self, who: &Principal, action: &str, on: On<'_>, ctx: &dyn Context, strict: Option<Asked>) -> Verdict {
         let mut v = Verdict::default();
         for s in &self.statements {
-            let Some(via) = s.applies(who, action, resource, ctx) else { continue };
+            let Some(via) = s.applies(who, action, on, ctx, strict) else { continue };
             match s.effect {
                 Effect::Deny => {
                     v.deny = true;
@@ -830,16 +963,30 @@ impl Policy {
         v
     }
 
+    /// The statement [`Policy::evaluate`] refuses for, as a person finds it in the document: its
+    /// `Sid`, else which one it is.
+    pub(crate) fn denied_by(&self, who: &Principal, action: &str, resource: &str, ctx: &dyn Context) -> Option<String> {
+        let (i, s) = self.statements.iter().enumerate().find(|(_, s)| s.effect == Effect::Deny && s.applies(who, action, On::of(resource), ctx, None).is_some())?;
+        Some(s.sid.as_ref().map_or_else(|| format!("statement {}", i + 1), |sid| format!("statement \"{sid}\"")))
+    }
+
     /// An identity policy's say (no principals): Deny, Allow or nothing.
     pub(crate) fn decide(&self, action: &str, resource: &str, ctx: &dyn Context) -> Decision {
         self.evaluate(&Principal::Anonymous, action, resource, ctx).decision()
+    }
+
+    /// [`Policy::decide`] for a session policy. Apps send those themselves, so one that asks
+    /// something roll can't answer isn't refused: its `Allow` doesn't match then, and its `Deny`
+    /// does, as if the answer were the strictest one.
+    pub(crate) fn decide_session(&self, action: &str, resource: &str, ctx: &dyn Context) -> Decision {
+        self.evaluate_as(&Principal::Anonymous, action, On::of(resource), ctx, Some(Asked::by(action))).decision()
     }
 
     /// The statements (by index, in document order) that apply to `who` doing `action` on
     /// `resource`, and whether each is a `Deny`: what [`Policy::evaluate`] decided from (the
     /// policy simulator's `MatchedStatements`).
     pub(crate) fn matching(&self, who: &Principal, action: &str, resource: &str, ctx: &dyn Context) -> Vec<(usize, bool)> {
-        self.statements.iter().enumerate().filter(|(_, s)| s.applies(who, action, resource, ctx).is_some()).map(|(i, s)| (i, s.effect == Effect::Deny)).collect()
+        self.statements.iter().enumerate().filter(|(_, s)| s.applies(who, action, On::of(resource), ctx, None).is_some()).map(|(i, s)| (i, s.effect == Effect::Deny)).collect()
     }
 
     /// The condition keys (as spelled) of the statements about `action` on `resource`, and the
@@ -855,8 +1002,8 @@ impl Policy {
                     _ => false,
                 };
                 let resource_ok = match (&s.resource, &s.not_resource) {
-                    (Some(r), _) => r.iter().any(|p| p.contains("${") || s.resource_matches(p, resource, ctx)),
-                    (None, Some(nr)) => !nr.iter().any(|p| !p.contains("${") && s.resource_matches(p, resource, ctx)),
+                    (Some(r), _) => r.iter().any(|p| p.contains("${") || s.resource_matches(p, resource, None, ctx)),
+                    (None, Some(nr)) => !nr.iter().any(|p| !p.contains("${") && s.resource_matches(p, resource, None, ctx)),
                     _ => false,
                 };
                 if !action_ok || !resource_ok {
@@ -921,7 +1068,168 @@ impl Policy {
     }
 }
 
+/// What a condition is asked about: roll's services answer different keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Asked {
+    /// A bucket's or an access point's own policy.
+    Bucket,
+    /// An identity's policy, on S3 requests, IAM calls and STS calls.
+    S3,
+    Iam,
+    Sts,
+}
+
+impl Asked {
+    /// Whose request `action` is.
+    fn by(action: &str) -> Self {
+        let service = action.split(':').next().unwrap_or_default();
+        [Self::Iam, Self::Sts].into_iter().find(|by| by.services().iter().any(|s| service.eq_ignore_ascii_case(s))).unwrap_or(Self::S3)
+    }
+
+    fn services(self) -> &'static [&'static str] {
+        match self {
+            Self::Bucket | Self::S3 => &["s3", "s3express"],
+            Self::Iam => &["iam"],
+            Self::Sts => &["sts"],
+        }
+    }
+
+    /// Whether a request here has `key` (lowercase), or rightly doesn't, as on AWS.
+    fn knows(self, key: &str) -> bool {
+        // An STS call's own, which no other request has.
+        let call = matches!(key, "sts:externalid" | "sts:rolesessionname" | "sts:sourceidentity");
+        match self {
+            Self::Bucket => known(key),
+            Self::S3 => known(key) || call,
+            // `iam:PassRole`'s, asked when a bucket is made to send into another (`sends.rs`).
+            Self::Iam => (known(key) || call || key == "iam:passedtoservice") && key != "aws:referer",
+            Self::Sts => {
+                (known(key) || call) && key != "aws:referer"
+                    || key == "aws:tagkeys"
+                    || key.strip_prefix("aws:requesttag/").is_some_and(|tag| !tag.is_empty())
+                    || crate::sts::saml::ATTRIBUTE_KEYS.iter().any(|(_, k)| *k == key)
+            }
+        }
+    }
+
+    fn unknown(self, key: &str) -> S3Error {
+        let of = match self {
+            Self::Bucket => "",
+            Self::S3 => " for S3 requests",
+            Self::Iam => " for IAM calls",
+            Self::Sts => " for STS calls",
+        };
+        malformed(format!("Policy has an invalid condition key: roll can't check {key}{of}, so the policy wouldn't do what it says. Leave that condition out, or use one of the keys in roll's S3 compatibility page."))
+    }
+}
+
+/// The condition keys (lowercase) a request here has, or rightly doesn't have, as on AWS: what a
+/// policy can ask. The values are `access.rs`'s (`Cond`), `identity.rs`'s and the access points'.
+fn known(key: &str) -> bool {
+    const KEYS: &[&str] = &[
+        "aws:currenttime",
+        "aws:epochtime",
+        "aws:federatedprovider",
+        "aws:multifactorauthage",
+        "aws:multifactorauthpresent",
+        "aws:principalaccount",
+        "aws:principalarn",
+        "aws:principalisawsservice",
+        "aws:principaltype",
+        "aws:referer",
+        "aws:resourceaccount",
+        "aws:securetransport",
+        "aws:sourceidentity",
+        "aws:sourceip",
+        "aws:tokenissuetime",
+        "aws:useragent",
+        "aws:userid",
+        "aws:username",
+        "roll:objectowner",
+        "s3:accesspointnetworkorigin",
+        "s3:authtype",
+        "s3:dataaccesspointaccount",
+        "s3:dataaccesspointarn",
+        "s3:delimiter",
+        "s3:max-keys",
+        "s3:prefix",
+        "s3:requestobjecttagkeys",
+        "s3:resourceaccount",
+        "s3:signatureage",
+        "s3:signatureversion",
+        "s3:versionid",
+        "s3express:sessionmode",
+        "saml:aud",
+        "saml:iss",
+        "saml:namequalifier",
+        "saml:sub",
+        "saml:sub_type",
+        // Never there, as on AWS for a request that comes from no VPC, no AWS service and no
+        // organization.
+        "aws:calledvia",
+        "aws:calledviafirst",
+        "aws:calledvialast",
+        "aws:principalorgid",
+        "aws:principalorgpaths",
+        "aws:principalservicename",
+        "aws:principalservicenameslist",
+        "aws:resourceorgid",
+        "aws:resourceorgpaths",
+        "aws:sourceaccount",
+        "aws:sourcearn",
+        "aws:sourceorgid",
+        "aws:sourceorgpaths",
+        "aws:sourceowner",
+        "aws:sourcevpc",
+        "aws:sourcevpce",
+        "aws:vpcsourceip",
+    ];
+    const NAMED: [&str; 5] = ["aws:principaltag/", "jwt:", "s3:existingobjecttag/", "s3:requestobjecttag/", "s3:x-amz-"];
+    KEYS.contains(&key)
+        || NAMED.iter().any(|p| key.strip_prefix(p).is_some_and(|name| !name.is_empty()))
+        // A web identity's: `<provider>:sub`, the provider a host, maybe with a port and a path.
+        || key.rsplit_once(':').is_some_and(|(provider, claim)| matches!(claim, "sub" | "aud") && provider.contains(['.', ':', '/']))
+}
+
 impl Condition {
+    /// See [`Policy::decidable`].
+    fn decidable(&self, by: Asked) -> Result<(), S3Error> {
+        if !by.knows(&self.key) {
+            return Err(by.unknown(&self.name));
+        }
+        let fixed = crate::auth::Signature::values_of(&self.key);
+        for v in self.given() {
+            let why = match (self.misfit(v), fixed) {
+                (_, Some(can)) if !can.iter().any(|have| self.op.test(have, v)) => format!("it can only be {}", can.join(" or ")),
+                (Some(why), _) => why.into(),
+                _ => continue,
+            };
+            return Err(malformed(format!("Policy has an invalid condition value: {} can't be compared with {v:?}, {why}.", self.name)));
+        }
+        Ok(())
+    }
+
+    /// The values written out in the policy, to compare the request's with.
+    fn given(&self) -> impl Iterator<Item = &String> {
+        self.values.iter().filter(|v| self.op != Op::Null && !(self.vars && v.contains("${")))
+    }
+
+    /// What `v` would have to be for the operator to compare it, when it isn't.
+    fn misfit(&self, v: &str) -> Option<&'static str> {
+        use Op::*;
+        match self.op {
+            NumericEquals | NumericNotEquals | NumericLessThan | NumericLessThanEquals | NumericGreaterThan | NumericGreaterThanEquals if v.trim().parse::<f64>().is_err() => Some("it must be a number"),
+            DateEquals | DateNotEquals | DateLessThan | DateLessThanEquals | DateGreaterThan | DateGreaterThanEquals if parse_date(v).is_none() => Some("it must be a date like 2026-01-31T00:00:00Z"),
+            _ => None,
+        }
+    }
+
+    /// Whether roll has no answer to it: a key or a variable it doesn't know, or a value it can't
+    /// compare with.
+    fn unanswered(&self, by: Asked) -> bool {
+        !by.knows(&self.key) || (self.vars && self.values.iter().any(|v| asks_unknown(v, by))) || self.given().any(|v| self.misfit(v).is_some())
+    }
+
     /// Whether the condition limits a statement to fixed principals or networks.
     fn restricts(&self) -> bool {
         const FIXED: [&str; 11] = [
@@ -942,15 +1250,43 @@ impl Condition {
         }
         match self.op {
             Op::IpAddress => self.key == "aws:sourceip" && self.values.iter().all(|v| v.parse::<ipnet::IpNet>().map_or(true, |n| n.prefix_len() >= if n.addr().is_ipv4() { 8 } else { 32 })),
-            Op::StringEquals | Op::StringEqualsIgnoreCase | Op::ArnEquals => FIXED.contains(&self.key.as_str()),
-            Op::StringLike | Op::ArnLike => FIXED.contains(&self.key.as_str()) && self.values.iter().all(|v| !v.contains(['*', '?'])),
+            Op::StringEquals | Op::StringEqualsIgnoreCase => FIXED.contains(&self.key.as_str()),
+            Op::StringLike | Op::ArnEquals | Op::ArnLike => FIXED.contains(&self.key.as_str()) && self.values.iter().all(|v| !v.contains(['*', '?'])),
             _ => false,
         }
     }
 }
 
+/// Whether a policy variable in `text` stands for something roll doesn't know.
+fn asks_unknown(text: &str, by: Asked) -> bool {
+    variables(text).iter().any(|k| !by.knows(&k.to_ascii_lowercase()))
+}
+
 impl Statement {
-    fn applies(&self, who: &Principal, action: &str, resource: &str, ctx: &dyn Context) -> Option<Via> {
+    /// The services of roll's whose requests the statement can be about.
+    fn asked(&self) -> Vec<Asked> {
+        // Mostly about services that aren't roll's, by keys of theirs, so what they ask isn't
+        // checked. `sends.rs` asks for the first; roll has no call for the second.
+        const NEVER: [&str; 2] = ["iam:PassRole", "iam:CreateServiceLinkedRole"];
+        let about = |by: &Asked| match (&self.action, &self.not_action) {
+            (Some(a), _) => a.iter().any(|p| {
+                let service = p.split(':').next().unwrap_or_default();
+                p == "*" || !NEVER.iter().any(|n| p.eq_ignore_ascii_case(n)) && by.services().iter().any(|s| service.eq_ignore_ascii_case(s))
+            }),
+            (None, Some(na)) => !na.iter().any(|p| p == "*") && !by.services().iter().all(|s| na.iter().any(|p| p.eq_ignore_ascii_case(&format!("{s}:*")))),
+            _ => false,
+        };
+        [Asked::S3, Asked::Iam, Asked::Sts].into_iter().filter(about).collect()
+    }
+
+    /// `strict`: what roll can't answer counts against the requester ([`Policy::decide_session`]).
+    fn applies(&self, who: &Principal, action: &str, on: On<'_>, ctx: &dyn Context, strict: Option<Asked>) -> Option<Via> {
+        // Of many keys: whether it's enough that it's about one of them.
+        let (resource, one) = match on {
+            On::One(r) => (r, None),
+            On::All(r) => (r, Some(self.effect == Effect::Deny)),
+            On::Part(r) => (r, Some(self.effect == Effect::Allow)),
+        };
         let via = match (&self.principal, &self.not_principal) {
             (Some(p), _) => p.matches(who),
             (None, Some(np)) => np.matches(who).is_none().then_some(Via::Direct),
@@ -961,64 +1297,165 @@ impl Statement {
             (None, Some(na)) => !na.iter().any(|p| wildcard(p, action, true)),
             _ => false,
         };
+        if !action_ok {
+            return None;
+        }
+        let deny = self.effect == Effect::Deny;
+        let unknown = |p: &str| self.vars && strict.is_some_and(|by| asks_unknown(p, by));
         let resource_ok = match (&self.resource, &self.not_resource) {
-            (Some(r), _) => r.iter().any(|p| self.resource_matches(p, resource, ctx)),
-            (None, Some(nr)) => !nr.iter().any(|p| self.resource_matches(p, resource, ctx)),
+            (Some(r), _) => r.iter().any(|p| if unknown(p) { deny } else { self.resource_matches(p, resource, one, ctx) }),
+            // It's about what these leave: about one key unless they take all, about all unless
+            // they take one.
+            (None, Some(nr)) => !nr.iter().any(|p| if unknown(p) { !deny } else { self.resource_matches(p, resource, one.map(|o| !o), ctx) }),
             _ => false,
         };
-        (action_ok && resource_ok && self.conditions.iter().all(|c| c.holds(ctx))).then_some(via)
+        let holds = |c: &Condition| {
+            if strict.is_some_and(|by| c.unanswered(by)) { deny } else { one.filter(|_| ctx.varies(&c.key)).unwrap_or_else(|| c.holds(ctx)) }
+        };
+        (resource_ok && self.conditions.iter().all(holds)).then_some(via)
     }
 }
 
 impl Statement {
-    /// A resource pattern, its policy variables substituted.
-    fn resource_matches(&self, pattern: &str, resource: &str, ctx: &dyn Context) -> bool {
+    /// A resource pattern, its policy variables substituted. `one`: as [`resource_matches`].
+    fn resource_matches(&self, pattern: &str, resource: &str, one: Option<bool>, ctx: &dyn Context) -> bool {
         if self.vars && pattern.contains("${") {
-            return expand(pattern, ctx).is_some_and(|p| resource_matches(&p, resource));
+            return expand(pattern, ctx).is_some_and(|p| resource_matches(&p, resource, one));
         }
-        resource_matches(pattern, resource)
+        resource_matches(&places(pattern).collect::<Vec<_>>(), resource, one)
     }
 }
 
-fn resource_matches(pattern: &str, resource: &str) -> bool {
-    if pattern == "*" {
+/// Whether `pattern` is about `resource`; with `one`, about what starts with it: one such name
+/// (`true`), or every one.
+fn resource_matches(pattern: &[Place], resource: &str, one: Option<bool>) -> bool {
+    if pattern == [Place::Run] {
         return true;
     }
     // The partition is whatever the client wrote; ours is always `aws`.
-    let normalize = |s: &str| s.splitn(3, ':').nth(2).map(str::to_string).unwrap_or_else(|| s.to_string());
-    wildcard(&normalize(pattern), &normalize(resource), false)
+    let colon = pattern.iter().enumerate().filter(|(_, p)| **p == Place::Is(':')).nth(1);
+    let pattern = &pattern[colon.map_or(0, |(i, _)| i + 1)..];
+    let resource = resource.splitn(3, ':').nth(2).unwrap_or(resource);
+    match one {
+        None => matches(pattern, resource),
+        Some(one) => matches_from(pattern, resource, one),
+    }
+}
+
+/// [`matches`] for the names that start with `stem`: whether `pattern` matches one of them, or
+/// (without `one`) all.
+///
+/// Every place in the pattern a name read so far can have come to is one bit, so a pattern full of `*`
+/// costs no more than another of its length: a replication configuration asks this for a thousand rules.
+fn matches_from(pattern: &[Place], stem: &str, one: bool) -> bool {
+    let mut p = pattern.to_vec();
+    // Several `*` in a row say what one says.
+    p.dedup_by(|b, a| *a == Place::Run && *b == Place::Run);
+    // The places are 0 to `p.len()`, its end.
+    let words = p.len() / 64 + 1;
+    let set = |bits: &mut [u64], i: usize| bits[i / 64] |= 1 << (i % 64);
+    // The places with a `*`, with a `?`, and with each character of `stem`.
+    let (mut stars, mut any) = (vec![0u64; words], vec![0u64; words]);
+    let mut of: HashMap<char, Vec<u64>> = stem.chars().map(|c| (c, Vec::new())).collect();
+    for (i, c) in p.iter().enumerate() {
+        match c {
+            Place::Run => set(&mut stars, i),
+            Place::One => set(&mut any, i),
+            Place::Is(c) => {
+                if let Some(bits) = of.get_mut(c) {
+                    if bits.is_empty() {
+                        bits.resize(words, 0);
+                    }
+                    set(bits, i);
+                }
+            }
+        }
+    }
+    // A `*` may take nothing, so its place is also the next one.
+    let pass = |at: &mut [u64]| {
+        let mut carry = 0;
+        for (a, s) in at.iter_mut().zip(&stars) {
+            let on = *a & s;
+            *a |= on << 1 | carry;
+            carry = on >> 63;
+        }
+    };
+    // One more character: a `*` stays where it is, `?` and the character itself go on. `None`: a
+    // character that only `*` and `?` take.
+    let step = |at: &mut [u64], c: Option<&[u64]>| {
+        let mut carry = 0;
+        for i in 0..words {
+            let on = at[i] & (any[i] | c.map_or(0, |c| c[i]));
+            at[i] = at[i] & stars[i] | on << 1 | carry;
+            carry = on >> 63;
+        }
+        pass(at);
+    };
+    let mut at = vec![0u64; words];
+    at[0] = 1;
+    pass(&mut at);
+    for c in stem.chars() {
+        step(&mut at, of.get(&c).map(Vec::as_slice).filter(|b| !b.is_empty()));
+        if at.iter().all(|w| *w == 0) {
+            return false;
+        }
+    }
+    if one {
+        return true;
+    }
+    // Every length, as far as a pattern can tell them apart or a key can go.
+    (0..=p.len().clamp(1, 1024)).all(|_| {
+        let ends = at[p.len() / 64] >> (p.len() % 64) & 1 == 1;
+        step(&mut at, None);
+        ends
+    })
+}
+
+/// An ARN against a condition's, as IAM compares them: each of the six parts between the colons by
+/// itself (the last one may hold more colons), so a wildcard stays within its part. What isn't written
+/// in six parts (`*`, `arn:aws:iam::*`) is compared as a whole.
+fn arn_matches(pattern: &[Place], arn: &str) -> bool {
+    let p: Vec<&[Place]> = pattern.splitn(6, |c| *c == Place::Is(':')).collect();
+    if p.len() < 6 {
+        return matches(pattern, arn);
+    }
+    let a: Vec<&str> = arn.splitn(6, ':').collect();
+    a.len() == 6 && p.iter().zip(&a).all(|(p, a)| matches(p, a))
 }
 
 /// IAM wildcards: `*` any run of characters, `?` any one.
 pub(crate) fn wildcard(pattern: &str, value: &str, ignore_case: bool) -> bool {
-    let (p, v): (Vec<char>, Vec<char>) = if ignore_case {
-        (pattern.to_lowercase().chars().collect(), value.to_lowercase().chars().collect())
-    } else {
-        (pattern.chars().collect(), value.chars().collect())
-    };
+    if ignore_case {
+        return wildcard(&pattern.to_lowercase(), &value.to_lowercase(), false);
+    }
+    matches(&places(pattern).collect::<Vec<_>>(), value)
+}
+
+fn matches(p: &[Place], value: &str) -> bool {
+    let v: Vec<char> = value.chars().collect();
     // Iterative matching with backtracking to the last `*` (linear in practice).
     let (mut i, mut j) = (0usize, 0usize);
     let (mut star, mut mark) = (None::<usize>, 0usize);
     while j < v.len() {
-        if i < p.len() && (p[i] == '?' || p[i] == v[j]) {
-            i += 1;
-            j += 1;
-        } else if i < p.len() && p[i] == '*' {
-            star = Some(i);
-            mark = j;
-            i += 1;
-        } else if let Some(s) = star {
-            i = s + 1;
-            mark += 1;
-            j = mark;
-        } else {
-            return false;
+        match p.get(i) {
+            Some(Place::Run) => {
+                star = Some(i);
+                mark = j;
+                i += 1;
+            }
+            Some(w) if *w == Place::One || *w == Place::Is(v[j]) => {
+                i += 1;
+                j += 1;
+            }
+            _ => {
+                let Some(s) = star else { return false };
+                i = s + 1;
+                mark += 1;
+                j = mark;
+            }
         }
     }
-    while i < p.len() && p[i] == '*' {
-        i += 1;
-    }
-    i == p.len()
+    p[i..].iter().all(|w| *w == Place::Run)
 }
 
 /// The S3 actions policies may name (IAM's list for the `s3` service).
@@ -1144,6 +1581,61 @@ mod tests {
         }
     }
 
+    /// About every key under a prefix: an `Allow` must cover them all, a `Deny` only touch one.
+    #[test]
+    fn every_key_under_a_prefix() {
+        for (pattern, stem, one, all) in [
+            ("b/*", "b/logs/", true, true),
+            ("b/logs/*", "b/logs/", true, true),
+            ("b/logs/a*", "b/logs/", true, false),
+            ("b/logs/*.gz", "b/logs/", true, false),
+            ("b/logs/?*", "b/logs/", true, false),
+            ("b/logs/??", "b/logs/", true, false),
+            ("b/lo?s*", "b/logs/", true, true),
+            ("b/*s/*?", "b/logs/x", true, true),
+            ("b/other/*", "b/logs/", false, false),
+            ("b", "b/logs/", false, false),
+            ("b/logs/2026", "b/logs/", true, false),
+            ("b/**", "b/logs/", true, true),
+            ("b/l**s/*", "b/logs/", true, true),
+            ("*", "b/logs/", true, true),
+            ("b/logs/", "b/logs/", true, false),
+            ("b/logs", "b/logs/", false, false),
+            ("", "", true, false),
+        ] {
+            let p: Vec<Place> = places(pattern).collect();
+            assert_eq!((matches_from(&p, stem, true), matches_from(&p, stem, false)), (one, all), "{pattern} {stem}");
+        }
+
+        let p = |s: serde_json::Value| Policy::parse_identity(serde_json::json!({"Version": "2012-10-17", "Statement": s}).to_string().as_bytes(), 4096).unwrap();
+        let every = format!("arn:aws:s3:::b/logs/{ANY}");
+        let says = |p: &Policy| p.decide("s3:PutObject", &every, &req(&[]));
+        let allow = serde_json::json!({"Effect": "Allow", "Action": "s3:*", "Resource": "arn:aws:s3:::b/*"});
+        assert_eq!(says(&p(allow.clone())), Decision::Allow);
+        assert_eq!(says(&p(serde_json::json!({"Effect": "Allow", "Action": "s3:*", "Resource": "arn:aws:s3:::b/logs/a*"}))), Decision::None);
+        assert_eq!(says(&p(serde_json::json!({"Effect": "Allow", "Action": "s3:*", "NotResource": "arn:aws:s3:::b/logs/a*"}))), Decision::None);
+        let denied = p(serde_json::json!([allow, {"Sid": "Keep", "Effect": "Deny", "Action": "s3:*", "Resource": "arn:aws:s3:::b/logs/2025/*"}]));
+        assert_eq!(says(&denied), Decision::Deny);
+        assert_eq!(denied.denied_by(&Principal::Anonymous, "s3:PutObject", &every, &req(&[])).as_deref(), Some("statement \"Keep\""));
+        assert_eq!(denied.evaluate_on(&Principal::Anonymous, "s3:PutObject", On::Part("arn:aws:s3:::b/logs/"), &req(&[])).decision(), Decision::Allow, "the rest of them");
+        let elsewhere = p(serde_json::json!([allow, {"Effect": "Deny", "Action": "s3:*", "NotResource": "arn:aws:s3:::b/logs/*"}]));
+        assert_eq!(says(&elsewhere), Decision::Allow);
+
+        // One that depends on the object may be about some of them.
+        struct Tagged;
+        impl Context for Tagged {
+            fn values(&self, _: &str) -> Option<Vec<String>> {
+                None
+            }
+            fn varies(&self, key: &str) -> bool {
+                key.starts_with("s3:existingobjecttag/")
+            }
+        }
+        let locked = p(serde_json::json!([allow, {"Effect": "Deny", "Action": "s3:*", "Resource": "*", "Condition": {"StringEquals": {"s3:ExistingObjectTag/locked": "yes"}}}]));
+        assert_eq!(locked.decide("s3:PutObject", &every, &Tagged), Decision::Deny);
+        assert_eq!(locked.decide("s3:PutObject", "arn:aws:s3:::b/logs/x", &req(&[])), Decision::Allow);
+    }
+
     const ACCOUNT: &str = "123456789012";
 
     fn key_c(id: &str, canonical: &str) -> Principal {
@@ -1164,6 +1656,50 @@ mod tests {
         Principal::Known(Box::new(Requester { account: ACCOUNT.into(), account_canonical: "a".repeat(64), direct: vec![session.into()], role: Some(role.into()), ..Default::default() }))
     }
 
+    /// What roll can't answer in a session policy opens nothing, and stops no Deny.
+    #[test]
+    fn session_policies_are_strict() {
+        let policy = |effect: &str, resource: &str, condition: serde_json::Value| {
+            let all = serde_json::json!({"Effect": "Allow", "Action": "*", "Resource": "*"});
+            let one = serde_json::json!({"Effect": effect, "Action": "*", "Resource": resource, "Condition": condition});
+            let statements = if effect == "Deny" { vec![all, one] } else { vec![one] };
+            Policy::parse_identity(serde_json::json!({"Version": "2012-10-17", "Statement": statements}).to_string().as_bytes(), 2048).unwrap()
+        };
+        let r = req(&[("aws:username", "alice"), ("s3:prefix", "a/"), ("aws:sourceip", "203.0.113.9")]);
+        let get = |p: &Policy| p.decide_session("s3:GetObject", "arn:aws:s3:::home/alice/a.txt", &r);
+        for unanswered in [
+            serde_json::json!({"StringNotEquals": {"aws:RequestedRegion": "eu-west-1"}}),
+            serde_json::json!({"StringEqualsIfExists": {"aws:RequestedRegion": "eu-west-1"}}),
+            serde_json::json!({"ForAllValues:StringEquals": {"aws:TagKeys": "team"}}),
+            serde_json::json!({"Null": {"aws:RequestTag/team": "true"}}),
+            serde_json::json!({"Bool": {"aws:ViaAWSService": "false"}, "NotIpAddress": {"aws:SourceIp": "10.0.0.0/8"}}),
+            serde_json::json!({"StringNotEquals": {"aws:username": "${aws:RequestedRegion}"}}),
+            serde_json::json!({"NumericNotEquals": {"s3:max-keys": "many"}}),
+        ] {
+            assert_eq!(get(&policy("Allow", "*", unanswered.clone())), Decision::None, "{unanswered}");
+            assert_eq!(get(&policy("Deny", "*", unanswered.clone())), Decision::Deny, "{unanswered}");
+        }
+        let anywhere = "arn:aws:s3:::home/${aws:RequestedRegion, 'alice'}/*";
+        let any = serde_json::json!({"Null": {"aws:username": "false"}});
+        assert_eq!(get(&policy("Allow", anywhere, any.clone())), Decision::None);
+        assert_eq!(get(&policy("Deny", anywhere, any)), Decision::Deny);
+        // What it can answer decides as ever, a key the request doesn't have too.
+        for (holds, condition) in [
+            (true, serde_json::json!({"StringNotEquals": {"aws:PrincipalTag/team": "red"}})),
+            (true, serde_json::json!({"StringEquals": {"aws:username": "alice"}})),
+            (false, serde_json::json!({"StringEquals": {"aws:SourceVpce": "vpce-1"}})),
+            // Another condition says no already.
+            (false, serde_json::json!({"Bool": {"aws:ViaAWSService": "false"}, "NotIpAddress": {"aws:SourceIp": "203.0.113.0/24"}})),
+        ] {
+            assert_eq!(get(&policy("Deny", "*", condition.clone())), if holds { Decision::Deny } else { Decision::Allow }, "{condition}");
+        }
+        // Tags are asked of STS calls only.
+        let tagged = policy("Allow", "*", serde_json::json!({"StringEquals": {"aws:RequestTag/team": "red"}}));
+        let call = req(&[("aws:requesttag/team", "red")]);
+        assert_eq!(tagged.decide_session("sts:AssumeRole", "arn:aws:iam::123456789012:role/r", &call), Decision::Allow);
+        assert_eq!(tagged.decide_session("iam:CreateUser", "arn:aws:iam::123456789012:user/u", &call), Decision::None);
+    }
+
     #[test]
     fn policy_variables() {
         let p = Policy::parse_identity(
@@ -1180,6 +1716,35 @@ mod tests {
         assert_eq!(p.decide("s3:ListBucket", "arn:aws:s3:::home", &req(&[("aws:username", "alice"), ("s3:prefix", "bob/")])), Decision::None);
         assert_eq!(p.decide("s3:ListBucket", "arn:aws:s3:::home", &req(&[("s3:prefix", "none/x")])), Decision::Allow, "the default");
         assert_eq!(p.decide("s3:GetObject", "arn:aws:s3:::home/x/a.txt", &req(&[])), Decision::None, "no username: no match");
+        // A `*` or `?` the request brings, or `${*}` and `${?}`, is the character and no wildcard.
+        for (named, open) in [("*", "home/bob/a.txt"), ("b?b", "home/bob/a.txt"), ("*", "home//a.txt")] {
+            let who = req(&[("aws:username", named), ("s3:prefix", "bob/")]);
+            assert_eq!(p.decide("s3:GetObject", &format!("arn:aws:s3:::{open}"), &who), Decision::None, "{named}");
+            assert_eq!(p.decide("s3:GetObject", &format!("arn:aws:s3:::home/{named}/a.txt"), &who), Decision::Allow, "its own");
+            assert_eq!(p.decide("s3:ListBucket", "arn:aws:s3:::home", &who), Decision::None, "{named}");
+            // About every key under a folder too.
+            assert_eq!(p.decide("s3:GetObject", &format!("arn:aws:s3:::home/bob/{ANY}"), &who), Decision::None, "{named}");
+        }
+        let only = Policy::parse_identity(
+            br#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::home/${*}/${?}*"},
+                {"Effect":"Allow","Action":"s3:ListBucket","Resource":"*","Condition":{"StringEquals":{"s3:prefix":"a${*}${?}${$}"}}}]}"#,
+            4096,
+        )
+        .unwrap();
+        for (key, says) in [("*/?x", Decision::Allow), ("*/?", Decision::Allow), ("bob/?x", Decision::None), ("*/bx", Decision::None)] {
+            assert_eq!(only.decide("s3:GetObject", &format!("arn:aws:s3:::home/{key}"), &req(&[])), says, "{key}");
+        }
+        assert_eq!(only.decide("s3:ListBucket", "arn:aws:s3:::home", &req(&[("s3:prefix", "a*?$")])), Decision::Allow);
+        for op in ["ArnEquals", "ArnLike"] {
+            let own = Policy::parse_identity(
+                serde_json::json!({"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "s3:ListBucket", "Resource": "*", "Condition": {op: {"aws:PrincipalArn": "arn:aws:iam::*:user/${aws:username}"}}}]}).to_string().as_bytes(),
+                4096,
+            )
+            .unwrap();
+            let says = |named: &str| own.decide("s3:ListBucket", "arn:aws:s3:::home", &req(&[("aws:username", named), ("aws:principalarn", "arn:aws:iam::111122223333:user/alice")]));
+            assert_eq!((says("alice"), says("ali*"), says("bob")), (Decision::Allow, Decision::None, Decision::None), "{op}");
+        }
         // 2008-10-17 policies have no variables.
         let old = Policy::parse_identity(br#"{"Version":"2008-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"arn:aws:s3:::home/${aws:username}/*"}]}"#, 4096).unwrap();
         assert_eq!(old.decide("s3:GetObject", "arn:aws:s3:::home/alice/a.txt", &alice), Decision::None);
@@ -1207,6 +1772,12 @@ mod tests {
         let web = Principal::Known(Box::new(Requester { account: ACCOUNT.into(), federated: Some("arn:aws:iam::123456789012:oidc-provider/x.example".into()), ..Default::default() }));
         assert_eq!(t.evaluate(&web, "sts:AssumeRoleWithWebIdentity", "arn:aws:iam::123456789012:role/r", &r).allow, Some(Via::Direct));
         assert_eq!(t.evaluate(&user, "sts:AssumeRoleWithWebIdentity", "arn:aws:iam::123456789012:role/r", &r).allow, None);
+        // What roll writes as an AWS service: its own name, and no account's.
+        let service = Principal::Known(Box::new(Requester { service: Some("s3.amazonaws.com".into()), ..Default::default() }));
+        assert_eq!(via(serde_json::json!({"Service": "s3.amazonaws.com"}), &service), Some(Via::Direct));
+        assert_eq!(via(serde_json::json!({"Service": "logging.s3.amazonaws.com"}), &service), None);
+        assert_eq!(via(serde_json::json!({"AWS": [ACCOUNT, "arn:aws:iam:::root"]}), &service), None);
+        assert_eq!(via(serde_json::json!({"Service": "s3.amazonaws.com"}), &user), None, "nobody asks as a service");
         assert!(Policy::parse_trust(br#"{"Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRole","Resource":"*"}]}"#, 4096).is_err(), "no Resource in a trust policy");
         assert!(Policy::parse_trust(br#"{"Statement":[{"Effect":"Allow","Action":"sts:AssumeRole"}]}"#, 4096).is_err(), "a principal is required");
     }
@@ -1235,6 +1806,91 @@ mod tests {
         assert!(!wildcard("arn:aws:s3:::bkt/*", "arn:aws:s3:::bkt", false));
         assert!(wildcard("*a*b*", "xxaxxbxx", false));
         assert!(!wildcard("*a*b", "xxaxxbxxc", false));
+    }
+
+    /// A key may hold any character: a pattern covers what's under it whatever the names are.
+    #[test]
+    fn patterns_cover_every_name() {
+        for (pattern, value, says) in [
+            ("private/*", "private/*x", true),
+            ("private/*", "private/**", true),
+            ("private/*", "private/a*b", true),
+            ("private/*", "private/*", true),
+            ("*/x", "*a/x", true),
+            ("private/?*", "private/**x", true),
+            ("private/a?c*", "private/a*c*d", true),
+            ("private/*?", "private/*", true),
+            ("private/*.gz", "private/*x", false),
+            ("private/?", "private/*x", false),
+            ("private/*", "public/*x", false),
+        ] {
+            assert_eq!(wildcard(pattern, value, false), says, "{pattern} {value}");
+            assert_eq!(wildcard(&pattern.to_uppercase(), value, true), says, "{pattern} {value}");
+        }
+
+        let bucket = policy(serde_json::json!({"Statement": [
+            {"Effect": "Allow", "Principal": "*", "Action": "s3:*", "Resource": ["arn:aws:s3:::bkt", "arn:aws:s3:::bkt/*"]},
+            {"Effect": "Deny", "Principal": "*", "Action": "s3:*", "Resource": ["arn:aws:s3:::bkt/private/*", "arn:aws:s3:::bkt/key?/*"]},
+        ]}));
+        let user = Policy::parse_identity(
+            br#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":"s3:*","Resource":"*"},
+                {"Effect":"Deny","Action":"s3:*","Resource":["arn:aws:s3:::bkt/private/*","arn:aws:s3:::bkt/key?/*"]},
+                {"Effect":"Deny","Action":"s3:ListBucket","Resource":"arn:aws:s3:::bkt","Condition":{"StringNotLike":{"s3:prefix":"open/*"}}},
+                {"Effect":"Deny","Action":"s3:ListBucketVersions","Resource":"arn:aws:s3:::bkt","Condition":{"StringLike":{"s3:prefix":"private/*"}}}]}"#,
+            4096,
+        )
+        .unwrap();
+        for (key, says) in [("private/x", Decision::Deny), ("private/*x", Decision::Deny), ("private/**", Decision::Deny), ("private/a*b", Decision::Deny), ("key1/*x", Decision::Deny), ("open/*x", Decision::Allow)] {
+            let on = format!("arn:aws:s3:::bkt/{key}");
+            assert_eq!(bucket.eval(&Principal::Anonymous, &acct(), "s3:GetObject", &on, &req(&[])), says, "{key}");
+            assert_eq!(user.decide("s3:GetObject", &on, &req(&[])), says, "{key}");
+        }
+        for (prefix, one, other) in [("open/x", Decision::Allow, Decision::Allow), ("open/*x", Decision::Allow, Decision::Allow), ("private/*x", Decision::Deny, Decision::Deny)] {
+            let asked = req(&[("s3:prefix", prefix)]);
+            assert_eq!(user.decide("s3:ListBucket", "arn:aws:s3:::bkt", &asked), one, "{prefix}");
+            assert_eq!(user.decide("s3:ListBucketVersions", "arn:aws:s3:::bkt", &asked), other, "{prefix}");
+        }
+    }
+
+    /// `ArnEquals` and `ArnLike` say the same, and so do their opposites.
+    #[test]
+    fn arns_in_conditions() {
+        let app = "arn:aws:iam::111122223333:role/app-one";
+        for (want, have, says) in [
+            (app, app, true),
+            ("arn:aws:iam::111122223333:role/App-one", app, false),
+            ("arn:aws:iam::111122223333:role/app-*", app, true),
+            ("arn:aws:iam::111122223333:role/app-on?", app, true),
+            ("arn:aws:iam::111122223333:role/app-?", app, false),
+            ("arn:aws:iam::*:role/app-one", app, true),
+            ("arn:aws:iam::444455556666:*", app, false),
+            // Each part by itself; the last may hold colons.
+            ("arn:aws:*::111122223333:role/app-one", app, true),
+            ("arn:aws:iam:*:111122223333:role/app-one", app, true),
+            ("arn:aws:iam::*:two", "arn:aws:iam::111122223333:one:two", false),
+            ("arn:aws:iam::111122223333:*", "arn:aws:iam::111122223333:one:two", true),
+            // Not written in six parts.
+            ("*", app, true),
+            ("arn:aws:iam::*", app, true),
+            ("arn:aws:s3::*", app, false),
+        ] {
+            for op in [Op::ArnEquals, Op::ArnLike, Op::ArnNotEquals, Op::ArnNotLike] {
+                assert_eq!(op.test(have, want), says, "{op:?} {want} {have}");
+            }
+        }
+
+        let role = |name: &str| req(&[("aws:principalarn", &format!("arn:aws:iam::111122223333:role/{name}"))]);
+        for (is, isnt) in [("ArnEquals", "ArnNotEquals"), ("ArnLike", "ArnNotLike")] {
+            let p = policy(serde_json::json!({"Statement": [
+                {"Effect": "Allow", "Principal": "*", "Action": "s3:*", "Resource": "arn:aws:s3:::bkt/*"},
+                {"Effect": "Deny", "Principal": "*", "Action": "s3:PutObject", "Resource": "arn:aws:s3:::bkt/*", "Condition": {is: {"aws:PrincipalArn": "arn:aws:iam::111122223333:role/temp-*"}}},
+                {"Effect": "Deny", "Principal": "*", "Action": "s3:DeleteObject", "Resource": "arn:aws:s3:::bkt/*", "Condition": {isnt: {"aws:PrincipalArn": "arn:aws:iam::111122223333:role/ops-*"}}},
+            ]}));
+            let says = |action: &str, name: &str| p.eval(&Principal::Anonymous, &acct(), action, OBJ, &role(name));
+            assert_eq!((says("s3:PutObject", "temp-1"), says("s3:PutObject", "ops-1")), (Decision::Deny, Decision::Allow), "{is}");
+            assert_eq!((says("s3:DeleteObject", "temp-1"), says("s3:DeleteObject", "ops-1")), (Decision::Deny, Decision::Allow), "{isnt}");
+        }
     }
 
     #[test]
@@ -1390,6 +2046,11 @@ mod tests {
         assert!(!public(serde_json::json!({"StringEquals": {"aws:SourceVpc": "vpc-1"}})));
         assert!(public(serde_json::json!({"StringLike": {"aws:SourceVpc": "vpc-*"}})));
         assert!(public(serde_json::json!({"StringEquals": {"s3:prefix": "x"}})));
+        for op in ["ArnEquals", "ArnLike"] {
+            assert!(!public(serde_json::json!({op: {"aws:SourceArn": "arn:aws:s3:::one"}})), "{op}");
+            assert!(public(serde_json::json!({op: {"aws:SourceArn": "arn:aws:s3:::*"}})), "{op}");
+            assert!(public(serde_json::json!({op: {"aws:SourceArn": ["arn:aws:s3:::one", "arn:aws:s3:::tw?"]}})), "{op}");
+        }
         let deny = policy(serde_json::json!({"Statement": {"Effect": "Deny", "Principal": "*", "Action": "s3:*", "Resource": "arn:aws:s3:::bkt/*"}}));
         assert!(!deny.is_public());
     }

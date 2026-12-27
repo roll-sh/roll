@@ -285,6 +285,14 @@ fn quoted(q: char, first: &str, next: &[&str]) -> Result<(String, usize), &'stat
     }
 }
 
+/// The line an export has for a key that didn't resolve, instead of `KEY=`: a comment naming it and
+/// why. One line whatever `why` holds (a break in it would start a line of the file's own), for every
+/// format `#` starts a comment in (dotenv, shell, Docker's env file, YAML).
+pub fn left_out_comment(key: &str, why: &str) -> String {
+    let line = |c: char| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c };
+    format!("# {} left out: {}\n", key.chars().map(line).collect::<String>(), why.chars().take(300).map(line).collect::<String>().trim_end())
+}
+
 /// A value as a shell word (`--format shell`): single quotes, `'` written `'\''`.
 pub fn shell_value(v: &str) -> String {
     format!("'{}'", v.replace('\'', "'\\''"))

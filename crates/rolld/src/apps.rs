@@ -1167,7 +1167,11 @@ impl Resources for RollResources {
                 // What roll previews masked in it (names only, counted) and under which rules:
                 // what `Store::env_protected` reads against `Self::mask_digest` now.
                 let m = engine.masked_branch(project, b.kind(), r#ref, name, mode).await?;
-                (m.branched, Some(serde_json::json!({ "fields": m.masked.len(), "rules": m.digest })))
+                let mut masked = serde_json::json!({ "fields": m.masked.len(), "rules": m.digest });
+                if !m.masks_kept.is_empty() {
+                    masked["kept"] = m.masks_kept.into();
+                }
+                (m.branched, Some(masked))
             }
             None if self.previews_here => anyhow::bail!("roll previews hasn't started yet, and a branch's data mode and masks are the project's previews settings"),
             None => (b.branch(r#ref, name, roll_previews::Mode::Branch).await?, None),
@@ -1194,12 +1198,16 @@ impl Resources for RollResources {
     }
 
     /// The digest of the rules a branch of the resource is masked under now: roll previews' own
-    /// [`roll_previews::Engine::mask_digest`]. None (roll previews away, its settings unread, or
-    /// an empty digest: nothing masks such a branch) means no branch of it counts as masked.
-    fn mask_digest(&self, project: &str, kind: LinkKind, r#ref: &str) -> Option<String> {
-        let engine = self.previews.get()?;
-        let k = self.brancher(kind)?.kind();
-        engine.mask_digest(project, k, r#ref).ok().filter(|d| !d.is_empty())
+    /// [`roll_previews::Engine::mask_digest`]. None (a node without roll previews, or an empty
+    /// digest: nothing masks such a branch) means no branch of it counts as masked. `Err`: not
+    /// known now (roll previews starts after roll apps, or its settings couldn't be read).
+    fn mask_digest(&self, project: &str, kind: LinkKind, r#ref: &str) -> anyhow::Result<Option<String>> {
+        let Some(engine) = self.previews.get() else {
+            anyhow::ensure!(!self.previews_here, "roll previews is still starting");
+            return Ok(None);
+        };
+        let Some(k) = self.brancher(kind).map(|b| b.kind()) else { return Ok(None) };
+        Ok(Some(engine.mask_digest(project, k, r#ref)?).filter(|d| !d.is_empty()))
     }
 
     async fn unbranch(&self, kind: LinkKind, r#ref: &str, kept: &str) -> anyhow::Result<()> {
@@ -2199,11 +2207,11 @@ impl apps_control::integrations::LinkMakers for LinkMakers {
         access.acting_may(acting, agent, "POST", &path, None).await
     }
 
-    /// As their own deploy there would be decided now. Without roll-access, nobody's but the
-    /// operator's: a person's deployment then gets no variables of a protected environment.
-    async fn deploys(&self, person: &str, service: &str, env: &str) -> bool {
-        let Some(access) = self.0.get().cloned() else { return false };
-        access.acting_may(person, false, "POST", &format!("/v1/apps/services/{service}/environments/{env}/deploys"), None).await
+    /// As their own deploy there would be decided now. `Err`: roll-access isn't up yet (rolld
+    /// hands it over after roll apps started), or couldn't decide it.
+    async fn deploys(&self, person: &str, service: &str, env: &str) -> anyhow::Result<bool> {
+        let Some(access) = self.0.get().cloned() else { anyhow::bail!("roll is still starting") };
+        Ok(access.try_acting_may(person, false, "POST", &format!("/v1/apps/services/{service}/environments/{env}/deploys"), None).await?)
     }
 }
 
@@ -2572,5 +2580,16 @@ mod tests {
         assert_eq!(r.link_vars(LinkKind::Tasks, "shop").await.unwrap().len(), 1);
         r.unlink(LinkKind::Tasks, "shop", &m.kept).await.unwrap();
         assert_eq!(*seen.lock().unwrap(), [r#"key shop "roll apps svc_a""#, "deleted shop key_9"]);
+    }
+
+    /// roll apps starts before roll-access and roll previews are handed to it: what it asks them
+    /// until then has no answer, never a no it would keep.
+    #[tokio::test]
+    async fn what_isnt_up_yet_gives_no_answer() {
+        use apps_control::integrations::LinkMakers as _;
+        assert!(LinkMakers(Default::default()).deploys("usr_a", "svc_a", "staging").await.is_err());
+        let of = |previews_here| RollResources { postgres: None, redis: None, api: (String::new(), None, reqwest::Client::new()), products: crate::secrets::Api::default(), branches: None, search_guard: None, access: Default::default(), previews: Default::default(), previews_here };
+        assert!(of(true).mask_digest("prj_a", LinkKind::Postgres, "db").is_err());
+        assert_eq!(of(false).mask_digest("prj_a", LinkKind::Postgres, "db").unwrap(), None, "a node without roll previews");
     }
 }

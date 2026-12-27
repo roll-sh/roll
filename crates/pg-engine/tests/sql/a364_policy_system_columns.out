@@ -1,0 +1,261 @@
+> CREATE ROLE a364_sys
+-- CREATE ROLE
+
+> CREATE FUNCTION say(text) RETURNS bool LANGUAGE plpgsql AS 'BEGIN RAISE NOTICE ''%'', $1; RETURN true; END'
+-- CREATE FUNCTION
+
+> CREATE TABLE t (id int PRIMARY KEY, v int)
+-- CREATE TABLE
+
+> CREATE TABLE p (id int PRIMARY KEY, v int) PARTITION BY RANGE (id)
+-- CREATE TABLE
+
+> CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (5)
+-- CREATE TABLE
+
+> CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (5) TO (50)
+-- CREATE TABLE
+
+> INSERT INTO t VALUES (1, 10), (2, 20)
+-- INSERT 0 2
+
+> INSERT INTO p VALUES (1, 1), (7, 7)
+-- INSERT 0 2
+
+> ALTER TABLE t ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> ALTER TABLE p ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY a ON t USING (say(format('t using %s %s %s %s %s', id, ctid, xmin IS NOT NULL, xmax = '4294967295', tableoid::regclass)))
+>   WITH CHECK (say(format('t check %s %s %s %s %s', id, ctid, xmin, xmax = '4294967295', tableoid::regclass)))
+-- CREATE POLICY
+
+> CREATE POLICY a ON p USING (say(format('p using %s %s %s %s %s', id, ctid, xmin IS NOT NULL, xmax = '4294967295', tableoid::regclass)))
+>   WITH CHECK (say(format('p check %s %s %s %s %s', id, ctid, xmin, xmax = '4294967295', tableoid::regclass)))
+-- CREATE POLICY
+
+> CREATE VIEW w WITH (security_invoker) AS SELECT id, v FROM t WHERE v < 1000
+-- CREATE VIEW
+
+> CREATE VIEW ww WITH (security_invoker, security_barrier) AS SELECT id, v FROM w WHERE id < 100
+-- CREATE VIEW
+
+> GRANT ALL ON t, p, w, ww TO a364_sys
+-- GRANT
+
+> SET ROLE a364_sys
+-- SET
+
+> UPDATE t SET v = v + 1 WHERE id = 1 RETURNING id
+NOTICE 00000: t using 1 (0,1) t f t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: t check 1 (4294967295,0) 128 t t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: t using 1 (4294967295,0) t t t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+id:int4
+1
+-- UPDATE 1
+
+> UPDATE t SET v = v + 1 WHERE id = 1
+NOTICE 00000: t using 1 (0,3) t f t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: t check 1 (4294967295,0) 128 t t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: t using 1 (4294967295,0) t t t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+-- UPDATE 1
+
+> INSERT INTO t VALUES (3, 3) RETURNING id
+NOTICE 00000: t check 3 (4294967295,0) 128 t t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: t using 3 (4294967295,0) t t t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+id:int4
+3
+-- INSERT 0 1
+
+> INSERT INTO t VALUES (3, 5) ON CONFLICT (id) DO UPDATE SET v = 7 RETURNING id
+NOTICE 00000: t check 3 (4294967295,0) 128 t t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: t using 3 (4294967295,0) t t t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: t using 3 (0,5) t f t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: t check 3 (4294967295,0) 128 t t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: t using 3 (4294967295,0) t t t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+id:int4
+3
+-- INSERT 0 1
+
+> MERGE INTO t USING (VALUES (1), (9)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET v = 5 WHEN NOT MATCHED THEN INSERT VALUES (9, 9)
+NOTICE 00000: t using 1 (0,4) t f t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: t using 1 (0,4) t f t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: t check 1 (4294967295,0) 128 t t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: t using 1 (4294967295,0) t t t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: t check 9 (4294967295,0) 128 t t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+-- MERGE 2
+
+> UPDATE p SET v = 3 WHERE id = 1 RETURNING *
+NOTICE 00000: p using 1 (0,1) t f p1
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: p check 1 (4294967295,0) 128 t p1
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: p using 1 (4294967295,0) t t p1
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+id:int4 | v:int4
+1 | 3
+-- UPDATE 1
+
+> UPDATE p SET id = 9 WHERE id = 1 RETURNING *
+NOTICE 00000: p using 1 (0,2) t f p1
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: p check 9 (4294967295,0) 128 t p2
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: p using 9 (4294967295,0) t t p2
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+id:int4 | v:int4
+9 | 3
+-- UPDATE 1
+
+> MERGE INTO p USING (VALUES (7)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET v = 1
+NOTICE 00000: p using 7 (0,1) t f p2
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: p using 7 (0,1) t f p2
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: p check 7 (4294967295,0) 128 t p2
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: p using 7 (4294967295,0) t t p2
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+-- MERGE 1
+
+> UPDATE w SET v = v + 1 WHERE id = 1 RETURNING *
+NOTICE 00000: t using 1 (0,7) t f t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: t check 1 (4294967295,0) 128 t t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: t using 1 (4294967295,0) t t t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+id:int4 | v:int4
+1 | 6
+-- UPDATE 1
+
+> UPDATE ww SET v = v + 1 WHERE id = 1 RETURNING *
+NOTICE 00000: t using 1 (0,9) t f t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: t check 1 (4294967295,0) 128 t t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: t using 1 (4294967295,0) t t t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+id:int4 | v:int4
+1 | 7
+-- UPDATE 1
+
+> UPDATE w SET v = 1 FROM p WHERE p.id = w.id + 8 RETURNING w.*, p.id
+NOTICE 00000: t using 2 (0,2) t f t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: p using 9 (0,2) t f p2
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: p using 7 (0,3) t f p2
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: t using 3 (0,6) t f t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: t using 9 (0,8) t f t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: t using 1 (0,10) t f t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: t check 1 (4294967295,0) 128 t t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: t using 1 (4294967295,0) t t t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+id:int4 | v:int4 | id:int4
+1 | 1 | 9
+-- UPDATE 1
+
+> DELETE FROM ww USING p WHERE p.id = ww.id + 7 RETURNING ww.*
+NOTICE 00000: t using 1 (0,11) t f t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: p using 9 (0,2) t f p2
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: p using 7 (0,3) t f p2
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: t using 2 (0,2) t f t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: t using 3 (0,6) t f t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: t using 9 (0,8) t f t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+id:int4 | v:int4
+2 | 20
+-- DELETE 1
+
+> MERGE INTO ww USING (VALUES (1)) j(i) ON i = id WHEN MATCHED THEN UPDATE SET v = 6
+NOTICE 00000: t using 1 (0,11) t f t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: t using 1 (0,11) t f t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: t check 1 (4294967295,0) 128 t t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+NOTICE 00000: t using 1 (4294967295,0) t t t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+-- MERGE 1
+
+> SELECT * FROM ww WHERE id = 1 FOR UPDATE
+NOTICE 00000: t using 1 (0,12) t f t
+CONTEXT: PL/pgSQL function say(text) line 1 at RAISE
+id:int4 | v:int4
+1 | 6
+-- SELECT 1
+
+> UPDATE w SET v = 1 WHERE xmin IS NOT NULL
+ERROR 42703: column "xmin" does not exist (at 26)
+
+> RESET ROLE
+-- RESET
+
+> DROP POLICY a ON t
+-- DROP POLICY
+
+> CREATE POLICY a ON t USING (tableoid = 't'::regclass AND xmin IS NOT NULL)
+-- CREATE POLICY
+
+> SET ROLE a364_sys
+-- SET
+
+> UPDATE t SET v = v + 1 RETURNING *
+id:int4 | v:int4
+1 | 7
+3 | 8
+9 | 10
+-- UPDATE 3
+
+> UPDATE w SET v = v + 1 RETURNING *
+id:int4 | v:int4
+1 | 8
+3 | 9
+9 | 11
+-- UPDATE 3
+
+> INSERT INTO w VALUES (4, 4) RETURNING *
+id:int4 | v:int4
+4 | 4
+-- INSERT 0 1
+
+> RESET ROLE
+-- RESET
+
+> DROP OWNED BY a364_sys
+-- DROP OWNED
+
+> DROP ROLE a364_sys
+-- DROP ROLE
+

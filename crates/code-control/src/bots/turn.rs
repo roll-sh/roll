@@ -813,10 +813,11 @@ impl Code {
                     |r| r.get::<_, bool>(0),
                 )?;
             // A card of this turn still waiting (make the org, approve the deploy, where it goes) is
-            // what it needs: its answer wakes the bot, and a second card would ask again.
+            // what it needs: its answer wakes the bot, and a second card would ask again. One it asked
+            // for from a change or an issue is in its person's chat.
             let carded = c.query_row(
-                "SELECT EXISTS (SELECT 1 FROM bot_requests WHERE turn_id = ? AND state = 'open' AND kind <> 'question')",
-                [t.id.as_str()],
+                "SELECT EXISTS (SELECT 1 FROM bot_requests WHERE state = 'open' AND kind <> 'question' AND (turn_id = ?1 OR substr(key, 1, length(?2)) = ?2))",
+                [t.id.clone(), super::manage::asked_by(&t.id)],
                 |r| r.get::<_, bool>(0),
             )?;
             if s.subject_kind == "chat" {
@@ -1233,6 +1234,14 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         };
         return refused(code, &t, "no_access", format!("@{} can't reach {} within @{who}'s rights. {fix}.", bot.handle, repo.full_name()));
     }
+    // Work on an issue or a change needs a checkout, which only some agents get (§7.1); a chat goes
+    // on without one.
+    if !chat
+        && !rights.planning_only()
+        && let Some(text) = super::checkout::turn_refused(&bot.handle, &ProviderId(bot.provider.clone()), &code.fixer(&bot.owner_id, true))
+    {
+        return refused(code, &t, "agent_no_checkout", text);
+    }
     // An issue that waits for others holds until they're done (§6.6, row 19).
     if !bot.can_lead
         && let Some(text) = super::goals::blocked_text(code, &s.id).map_err(retry)?
@@ -1365,7 +1374,8 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         code.db.sql().execute("UPDATE bot_turns SET state = 'dispatching', reason = NULL, reason_text = NULL, resume_at = NULL WHERE id = ? AND state = 'held'", [t.id.as_str()]).map_err(retry)?;
     }
     // 4. Planning a goal gets no checkout. A manager in a person's chat works like any other bot.
-    let mut checkout = repo.as_ref().filter(|_| !rights.planning_only());
+    // An agent that can't leave the checkout's own settings and hooks out gets none either (§7.1).
+    let mut checkout = repo.as_ref().filter(|_| !rights.planning_only() && ProviderId(bot.provider.clone()).leaves_checkout_config());
     let project = match checkout {
         None => None,
         Some(r) => match project_on(code, ctx, &m, r, &caller, &t).await? {
@@ -1394,7 +1404,7 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         (Some(_), Some(b)) if !b.is_empty() => b.to_string(),
         (Some(repo), _) => {
             let change = (s.subject_kind == "change").then(|| code.db.change(&s.subject_id).ok().flatten()).flatten();
-            match change.and_then(|c| c.branch).filter(|b| rights.may_push(code, repo, &code_store::full_ref(b))) {
+            match change.filter(|c| c.trusted && !c.outside).and_then(|c| c.branch).filter(|b| rights.may_push(code, repo, &code_store::full_ref(b))) {
                 Some(b) => b,
                 None => own,
             }
@@ -1426,8 +1436,10 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     // Agents it may start on its home (docs/code/bots.md, "Agents a bot starts"): the owner's
     // setting, read now. A turn with no checkout starts none.
     let agents = if checkout.is_none() { 0 } else { super::credential::owner_settings(code.db.sql(), &bot.owner_id).map_err(retry)?.agents_per_turn.clamp(0, super::credential::AGENTS_MAX) };
+    let renewed = super::home_update::renewed(code, &bot, &t, &m).map_err(retry)?;
     let ask = super::prompt::Ask {
         agents,
+        renewed,
         platform: platform.as_ref(),
         outdated: outdated.as_deref(),
         rights: &rights,

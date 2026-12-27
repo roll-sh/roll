@@ -64,7 +64,9 @@ Other settings:
   the gateway's hot-object cache. `0` turns a tier off. Entries are keyed by blob, so they're
   never stale; see [architecture](architecture.md#gateway-cache-s3-serversrccachers).
 - `ROLL_CDN_ORIGIN_SECRET`: the secret the Cloudflare Worker (`apps/cdn-worker`) sends in
-  `X-Roll-CDN-Auth`; without it CDN requests are refused. The rest of the CDN (hostname, zone,
+  `X-Roll-CDN-Auth`; without it CDN requests are refused. The Worker's other secrets
+  (`roll storage cdn --worker`) open private files: keep them like passwords
+  ([what each one opens](api.md)). The rest of the CDN (hostname, zone,
   API token, routes) is set with `roll storage cdn` or `PATCH /v1/storage/cdn`, a bucket's
   with `roll storage update <bucket> --cdn mutable|immutable|off`; see
   [architecture](architecture.md#cdn-cloudflare).
@@ -101,6 +103,10 @@ export AWS_REGION=us-east-1
 ```
 
 Any region works: roll accepts the region in the request's signature as it is.
+
+With an access token, a key that can write needs full access to storage (`write`, `delete`, `reveal`
+and `admin`): if making one is refused, ask an admin for a token with full access, or make a key that
+only reads with `--permission read`.
 
 ### aws cli
 
@@ -330,11 +336,11 @@ The same as S3 Standard list prices (us-east-1):
 
 ## Limits
 
-These are the same as S3 (roll reserves bucket names starting `chg-` too, and `roll-apps-` outside the deployment's own account):
+These are the same as S3 (roll reserves bucket names starting `chg-` and `sbx-` too, and `roll-apps-` outside the deployment's own account):
 
 | limit | value |
 |---|---|
-| bucket name | 3–63 characters: lowercase letters, digits, `-` and `.`; not starting `chg-` (code previews' hostnames), nor `roll-apps-` outside the default account (roll apps' own buckets) |
+| bucket name | 3–63 characters: lowercase letters, digits, `-` and `.`; not starting `chg-` or `sbx-` (code's and sandboxes' previews' hostnames), nor `roll-apps-` outside the default account (roll apps' own buckets) |
 | key | up to 1024 bytes (UTF-8) |
 | user metadata (`x-amz-meta-*`) | 2 KB |
 | single `PUT` | 5 GiB |

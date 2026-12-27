@@ -11,6 +11,9 @@
 #   wrangler secret put ROLL_CDN_PRESIGN_SECRET  # and its secret (SigV4 presigned URLs)
 #
 # `GET /v1/storage/cdn/worker?secrets=true` (or `roll storage cdn --worker`) prints them all.
+# Keep them like passwords: whoever has ROLL_CDN_JWT_SECRET can open any file of every bucket,
+# whoever has ROLL_CDN_PRESIGN_SECRET any file of the buckets with the CDN on. roll can't change
+# either one yet.
 
 name = "roll-cdn"
 main = "src/index.ts"
@@ -55,11 +58,11 @@ ROLL_ROUTES = '''
 
 # roll cloud (docs/cloud/README.md, "Hostnames"): `pnpm exec wrangler deploy --env production`
 # (in this directory). Public buckets and sites on <bucket>.roll.site; roll code's previews
-# (chg-<id>.roll.site) share the zone and go to the origin untouched (ROLL_PASS_HOSTS). The S3
+# (chg-<id>.roll.site) and sandboxes' (sbx-<machine>-<port>.roll.site) share the zone and go to the origin untouched (ROLL_PASS_HOSTS). The S3
 # API (s3.us-east-1.roll.site, *.s3.us-east-1.roll.site) is DNS only, so this Worker never sees it.
 # deploy/cloud/cloudflare/zones.json lists the same routes. Buckets are served by host
 # (<bucket>.roll.site/<key>) and by path on the zone itself (roll.site/<bucket>/<key>: roll's
-# CDN base_url); bucket names starting chg- are reserved for previews. Environments don't
+# CDN base_url); bucket names starting chg- or sbx- are reserved for previews. Environments don't
 # inherit vars, so they're all here again.
 [env.production]
 name = "roll-cdn"
@@ -68,7 +71,7 @@ routes = [{ pattern = "*.roll.site/*", zone_name = "roll.site" }, { pattern = "r
 [env.production.vars]
 ROLL_ORIGIN = "https://s3.us-east-1.roll.site"
 ROLL_API_ORIGIN = "https://api.roll.sh"
-ROLL_PASS_HOSTS = "chg-*.roll.site"
+ROLL_PASS_HOSTS = "chg-*.roll.site, sbx-*.roll.site"
 ROLL_BUCKET_DOMAIN = "roll.site"
 ROLL_CDN_DEFAULT_TTL = "60"
 ROLL_CDN_MAX_CACHE_BYTES = "536870912"

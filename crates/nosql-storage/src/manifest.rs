@@ -19,7 +19,7 @@
 //! **Fencing.** `manifest.json` is only ever replaced with a compare-and-swap on the version
 //! its writer last read or wrote ([`swap_manifest`]; S3 `If-Match`), and created only where
 //! there is none (`If-None-Match: *`). Opening a database is such a swap (it bumps
-//! [`Manifest::fence`]), so once a node has opened a database, every manifest write of a node
+//! [`Manifest::fence`] and marks it with a random [`Manifest::opening`]), so once a node has opened a database, every manifest write of a node
 //! that opened it before fails with [`Fenced`]: two nodes that both believe they own a database
 //! can't both commit to it, whatever their leases say.
 
@@ -102,6 +102,10 @@ pub fn snapshot_key(db: &str, name: &str) -> String {
 /// A snapshot's description ([`crate::db::Database::put_snapshot_info`]); not a manifest.
 pub fn snapshot_info_key(db: &str, name: &str) -> String {
     format!("nosql/db/{db}/snapshot-info/{name}.json")
+}
+
+pub fn log_prefix(node: &str) -> String {
+    format!("nosql/log/{node}/")
 }
 
 pub fn segment_key(node: &str, seq: u64) -> String {
@@ -228,8 +232,7 @@ pub struct Manifest {
     pub history_floor: u64,
     #[serde(default)]
     pub origin: Option<Origin>,
-    /// How many times the database was opened (each open is a compare-and-swap that bumps it):
-    /// which tenure wrote this.
+    /// How many times the database was opened (each open is a compare-and-swap that bumps it).
     #[serde(default)]
     pub fence: u64,
     /// Since when a structure-only branch is known to be without its parent's rows: when it was
@@ -244,6 +247,11 @@ pub struct Manifest {
     /// then is it gone from here ([`Database::login_stored`](crate::db::Database::login_stored)).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login: Option<Login>,
+    /// The opening that wrote this: random, so two that claim a database at the same moment never
+    /// write the same bytes, and a writer whose answer was lost knows its own. `None` in one
+    /// nobody has opened yet, and from versions of roll before this.
+    #[serde(default)]
+    pub opening: Option<String>,
 }
 
 /// A role and the hash of the password it signs in with.
@@ -251,11 +259,15 @@ pub struct Manifest {
 pub struct Login {
     pub role: String,
     pub hash: String,
+    /// The others' go: no role but this one keeps the password this state gives it. It's a copy that
+    /// doesn't share its original's logins.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own: bool,
 }
 
 impl std::fmt::Debug for Login {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Login").field("role", &self.role).finish_non_exhaustive()
+        f.debug_struct("Login").field("role", &self.role).field("own", &self.own).finish_non_exhaustive()
     }
 }
 
@@ -346,6 +358,8 @@ pub async fn swap_manifest(objects: &Objects, db: &str, m: &Manifest, history: b
     #[cfg(test)]
     crate::failpoint::turn(&key).await;
     let Some(v) = objects.put_if(&key, raw, expected).await? else { return Err(Fenced { db: db.to_string() }.into()) };
+    #[cfg(test)]
+    crate::failpoint::check(&format!("answer:{key}"))?;
     if history {
         put_version(objects, db, m).await?;
     }
@@ -396,6 +410,15 @@ pub async fn manifest_at(objects: &Objects, db: &str, current: &Manifest, at_ms:
                 lo = mid + 1;
             }
         }
+    }
+    // Between a database's creation and its first stored state (a moment later) it was empty, and
+    // that state is still empty. Never for a branch: what its first state holds is its parent's.
+    if best.is_none()
+        && let Some((1, first)) = versions.first()
+        && let Some(m) = read_json(objects, first).await?
+        && m.origin.is_none()
+    {
+        return Ok(Some(m));
     }
     Ok(best.filter(|m| current.structure.is_none() || m.structure == current.structure))
 }

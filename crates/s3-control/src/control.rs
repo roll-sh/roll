@@ -3,6 +3,7 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use s3_store::sends::NotSent;
 use s3_store::{AccessKey, Bucket, ByteStream, DeleteOutcome, ListQuery, ObjectHeaders, ObjectMeta, Permission, Store, StoreError, UsageDay, VersionsQuery, WriteCondition};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -386,6 +387,16 @@ impl Control {
     }
 
     pub fn bucket_view(&self, b: &Bucket) -> Value {
+        self.view(b, s3_server::sends::not_sent(&self.store, b))
+    }
+
+    /// A bucket in a list of them: no destination's policy is asked, so its `not_sent` leaves out
+    /// what one doesn't allow.
+    pub(crate) fn bucket_row(&self, b: &Bucket) -> Value {
+        self.view(b, self.store.not_sent(b))
+    }
+
+    fn view(&self, b: &Bucket, not_sent: std::result::Result<Vec<NotSent>, StoreError>) -> Value {
         let mut v = serde_json::to_value(b).unwrap_or_default();
         let endpoint = self.cfg.endpoint.trim_end_matches('/');
         v["tags"] = json!(self.store.bucket_tags(&b.name).unwrap_or_default());
@@ -399,6 +410,7 @@ impl Control {
         let (notifications, has_notifications) = self.notifications_view(b);
         v["notifications"] = notifications;
         self.settings_view(b, &mut v, has_notifications, has_website);
+        self.not_sent_view(b, not_sent, &mut v);
         v["endpoint"] = json!(endpoint);
         v["url"] = json!(format!("{endpoint}/{}", b.name));
         v["virtual_host_url"] = json!(self.virtual_host_url(&b.name));

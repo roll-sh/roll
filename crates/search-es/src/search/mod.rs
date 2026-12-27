@@ -56,6 +56,7 @@ pub mod term_stats;
 pub mod text;
 pub mod version_field;
 
+use crate::breaker::AnswerMemory;
 use crate::cluster::Cluster;
 use crate::engine::{IndexEngine, ShardEngine};
 use crate::error::{EsError, EsResult};
@@ -70,7 +71,7 @@ use query::{QueryCtx, arc};
 use search_index::collector::top_docs::{TopScoreCollector, TotalRelation};
 use search_index::collector::top_field::{FieldDoc, SortKey, SortValue, TopFieldCollector};
 use search_index::collector::compose::{MinScore, MultiCollector, PostFilter, TerminateAfter};
-use search_index::query::{BooleanQuery, MatchAllQuery, Occur};
+use search_index::query::{BooleanQuery, MatchAllQuery, Occur, patterns};
 use search_index::{Collector, QueryRef, Searcher};
 use std::sync::Arc;
 
@@ -173,6 +174,8 @@ pub struct ShardResult {
     pub relation: TotalRelation,
     pub max_score: Option<f32>,
     pub aggs: Option<search_aggs::Aggs>,
+    /// What `aggs` holds, charged until the reduce charges it itself.
+    pub aggs_memory: Option<search_aggs::memory::MemTracker>,
     pub terminated_early: bool,
     pub named: Vec<(String, QueryRef)>,
     pub inner_hits: Vec<query::InnerHitsDef>,
@@ -189,6 +192,8 @@ pub struct ShardResult {
     /// The leaf weights highlighting builds to test which clauses match a hit, shared by
     /// the page's hits.
     pub match_weights: highlight::MatchWeights,
+    /// What the queries here hold, charged until the fetch phase is done with them.
+    pub held: crate::breaker::SharedReservation,
 }
 
 /// The outcome of a search before rendering.
@@ -217,6 +222,8 @@ pub struct SearchOutcome {
     /// The partially reduced aggregations of a [`SearchRequest::partial_aggs`] search (its
     /// `aggs` stay `None`).
     pub partial_aggs: Option<search_aggs::Aggs>,
+    /// What the hits and aggregations hold, charged to the `request` breaker until this drops.
+    pub memory: Option<AnswerMemory>,
 }
 
 fn list(s: &str) -> Vec<String> {
@@ -1328,6 +1335,7 @@ pub fn query_phase(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, t:
                 relation: TotalRelation::EqualTo,
                 max_score: None,
                 aggs: None,
+                aggs_memory: None,
                 terminated_early: false,
                 named: Vec::new(),
                 inner_hits: Vec::new(),
@@ -1337,6 +1345,7 @@ pub fn query_phase(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, t:
                 timed_out: true,
                 runtime: None,
                 match_weights: Default::default(),
+                held: Default::default(),
             })
         }
         r => r,
@@ -1470,6 +1479,7 @@ fn query_phase_inner(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, 
             && c.key == *key
         {
             t.shard.counters.request_cache_hit.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let aggs_memory = c.aggs.as_ref().map(|a| a.held(Some(cluster.breakers.request(cluster, st)))).transpose().map_err(aggs::agg_error)?;
             return Ok(ShardResult {
                 target: ti,
                 searcher: searcher.clone(),
@@ -1479,6 +1489,7 @@ fn query_phase_inner(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, 
                 relation: c.relation,
                 max_score: c.max_score,
                 aggs: c.aggs.clone(),
+                aggs_memory,
                 terminated_early: c.terminated_early,
                 named: Vec::new(),
                 inner_hits: Vec::new(),
@@ -1488,6 +1499,7 @@ fn query_phase_inner(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, 
                 timed_out: false,
                 runtime: None,
                 match_weights: Default::default(),
+                held: qctx.held.clone(),
             });
         }
         let counter = if warm { &t.shard.counters.request_cache_hit } else { &t.shard.counters.request_cache_miss };
@@ -1524,9 +1536,9 @@ fn query_phase_inner(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, 
     let mut agg_profiler: Option<Arc<search_aggs::profile::Profiler>> = None;
     let mut agg_collector = match aggs {
         Some(a) => {
-            let mut lookup = aggs::Lookup::new(cluster, st, t, &table, &searcher, req.now_ms).with_parent_fields(&src.fields).with_runtime_mappings(src.runtime_mappings.clone());
+            let mut lookup = aggs::Lookup::new(cluster, st, t, &table, &searcher, req.now_ms, &qctx.held).with_parent_fields(&src.fields).with_runtime_mappings(src.runtime_mappings.clone());
             if !src.rescore.is_empty() {
-                lookup = lookup.with_rescore(prepare_rescore(&QueryCtx::new(cluster, st, &t.idx, &table, &searcher, req.now_ms, t.reader()).in_remote(t.remote()), src));
+                lookup = lookup.with_rescore(prepare_rescore(&QueryCtx::new(cluster, st, &t.idx, &table, &searcher, req.now_ms, t.reader()).in_remote(t.remote()).holding(&qctx.held), src));
             }
             let max_buckets = st.metadata.cluster_setting("search.max_buckets").and_then(|v| v.parse::<usize>().ok());
             let max_buckets = match req.browser() {
@@ -1550,7 +1562,11 @@ fn query_phase_inner(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, 
                 query: (post.is_none() && src.min_score.is_none()).then(|| q.clone()),
             };
             agg_profiler = opts.profiler.clone();
-            Some(a.collector(&lookup, &searcher, &opts).map_err(aggs::agg_error)?)
+            // The automata of its `include` and `exclude` patterns, and of its filters, are
+            // charged as a query's are ([`QueryCtx::to_query`]).
+            let c = crate::breaker::charging_automata(|| cluster.breakers.request(cluster, st), || a.collector(&lookup, &searcher, &opts))?.map_err(aggs::agg_error)?;
+            lookup.refused()?;
+            Some(c)
         }
         None => None,
     };
@@ -1604,6 +1620,7 @@ fn query_phase_inner(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, 
             relation: TotalRelation::EqualTo,
             max_score: None,
             aggs: None,
+            aggs_memory: None,
             terminated_early: false,
             named: Vec::new(),
             inner_hits: Vec::new(),
@@ -1613,6 +1630,7 @@ fn query_phase_inner(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, 
             timed_out: false,
             runtime: None,
             match_weights: Default::default(),
+            held: qctx.held.clone(),
         });
     }
     // OpenSearch's query phase whether it gets there or not (`QueryPhase`): the count
@@ -1907,9 +1925,12 @@ fn query_phase_inner(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, 
         None => (hits, max_score, Vec::new()),
     };
     c.query_time_nanos.fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-    let mut aggs_out = match agg_collector {
-        Some(c) => Some(c.finish().map_err(aggs::agg_error)?),
-        None => None,
+    let (mut aggs_out, aggs_memory) = match agg_collector {
+        Some(c) => {
+            let (a, held) = c.finish_held().map_err(aggs::agg_error)?;
+            (Some(a), Some(held))
+        }
+        None => (None, None),
     };
     // OpenSearch's concurrent search reduces a shard's aggregations on the shard first (only
     // their order changes; see `Aggs::opensearch_shard_order`).
@@ -2000,6 +2021,7 @@ fn query_phase_inner(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, 
         relation,
         max_score,
         aggs: aggs_out,
+        aggs_memory,
         terminated_early,
         named,
         inner_hits: inner,
@@ -2009,6 +2031,7 @@ fn query_phase_inner(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, 
         timed_out: false,
         runtime: None,
         match_weights: Default::default(),
+        held: qctx.held.clone(),
     })
 }
 
@@ -2659,12 +2682,14 @@ fn run_query_phases(n: usize, run: &(dyn Fn(usize) -> EsResult<ShardResult> + Sy
     let slots: Vec<parking_lot::Mutex<Option<EsResult<ShardResult>>>> = (0..n).map(|_| parking_lot::Mutex::new(None)).collect();
     let opensearch = crate::opensearch::active();
     let lookups = extra::LookupScope::current();
+    let patterns = patterns::Scope::current();
     let page = contexts::page_state();
     // The request's cancellation (`_tasks/_cancel`, a closed connection) and its limit reach
     // every shard.
     let ctl = search_index::search::ambient_control().map(|c| search_index::search::SearchControl { cancelled: c.cancelled, limit: c.limit, ..Default::default() });
     pool::for_each_index(pool::Kind::Search, n, (n - 1).min(cores - 1), &|i| {
         let _lookups = extra::LookupScope::adopt(lookups.clone());
+        let _patterns = patterns::Scope::adopt(patterns.clone());
         let _ambient = ctl.clone().map(|c| search_index::search::set_ambient_control(Some(c)));
         let r = crate::opensearch::with(opensearch, || contexts::with_page(page.clone(), || run(i)));
         *slots[i].lock() = Some(r);
@@ -2700,6 +2725,7 @@ pub(super) fn context_checks_of(t: &Target, req: &SearchRequest) -> EsResult<()>
 pub fn execute_on(cluster: &Cluster, req: &SearchRequest, targets: &[Target]) -> EsResult<SearchOutcome> {
     // The search's shard tasks (`_tasks`), under the request's task.
     let _tasks = crate::tasks::search_started(cluster, req, targets);
+    let _patterns = patterns::Scope::enter();
     // The request's limit bounds every phase (DFS, can-match, knn, query, reduce, fetch); the
     // phases without a partial answer fail when it passes.
     let _bound = bound_request(cluster);
@@ -3086,8 +3112,10 @@ fn execute_targets(cluster: &Cluster, req: &SearchRequest, targets: &[Target]) -
             clusters: None,
             reduce_phases: None,
             partial_aggs: None,
+            memory: None,
         });
     }
+    let memory = AnswerMemory::new(cluster.breakers.request(cluster, &st), "<search_response>");
     let opts = FetchOpts {
         source: src.source.as_ref().map(crate::fetch::FetchSource::from_search),
         stored_fields: src.stored_fields.as_ref().map(|s| s.fields.clone()),
@@ -3109,7 +3137,7 @@ fn execute_targets(cluster: &Cluster, req: &SearchRequest, targets: &[Target]) -
     // Large pages render on several threads; the outcomes are then taken in page order, so
     // failures, their order and the hits kept are those of the serial loop below.
     let formats_of = |ri: usize| own_formats[ri].as_deref().map_or(formats.as_slice(), Vec::as_slice);
-    let mut prefetched = fetch_parallel(&page, |ri, h| render_hit(cluster, &st, req, &targets[results[ri].target], &results[ri], h, &opts, formats_of(ri)));
+    let mut prefetched = fetch_parallel(&page, |ri, h| render_hit(cluster, &st, req, &targets[results[ri].target], &results[ri], h, &opts, formats_of(ri), &memory));
     for (pos, (ri, h)) in page.iter().enumerate() {
         if fetch_failed.contains(ri) {
             continue;
@@ -3126,8 +3154,14 @@ fn execute_targets(cluster: &Cluster, req: &SearchRequest, targets: &[Target]) -
                 // its unit stopped at an earlier failure of the same shard, skipped above
                 None => continue,
             },
-            None => render_hit(cluster, &st, req, t, r, h, &opts, formats_of(*ri)),
+            None => render_hit(cluster, &st, req, t, r, h, &opts, formats_of(*ri), &memory),
         };
+        // The answer is refused as a whole: no shard failed.
+        if outcome.is_err()
+            && let Some(e) = memory.refusal()
+        {
+            return Err(e);
+        }
         match outcome {
             Ok(v) => rendered.push((*ri, v)),
             // The expand phase runs on the coordinator after the fetch: no shard failed.
@@ -3262,6 +3296,10 @@ fn execute_targets(cluster: &Cluster, req: &SearchRequest, targets: &[Target]) -
             let mut order: Vec<usize> = (0..results.len()).collect();
             order.sort_by_key(|&i| request_index[results[i].target]);
             let parts: Vec<search_aggs::Aggs> = order.iter().filter_map(|&i| results[i].aggs.take()).collect();
+            // The reduce charges its input itself, with room to work in.
+            for r in &mut results {
+                r.aggs_memory = None;
+            }
             if req.partial_aggs {
                 // A linked cluster's part: reduced partially, its top hits fetched here (the
                 // coordinating cluster can't reach these shards).
@@ -3269,7 +3307,7 @@ fn execute_targets(cluster: &Cluster, req: &SearchRequest, targets: &[Target]) -
                 out.visit_top_hits_mut(&mut |t: &mut search_aggs::internal::TopHits| -> EsResult<()> {
                     for h in t.hits.iter_mut() {
                         let mut v = aggs::from_json(&h.json);
-                        finish_top_hits(cluster, &st, req, targets, &results, &mut v)?;
+                        finish_top_hits(cluster, &st, req, targets, &results, &mut v, &memory)?;
                         h.json = aggs::to_json(&v);
                     }
                     Ok(())
@@ -3277,8 +3315,8 @@ fn execute_targets(cluster: &Cluster, req: &SearchRequest, targets: &[Target]) -
                 partial_aggs = Some(out);
                 None
             } else {
-            let mut out = aggs::reduce(cluster, &st, a, parts, req.typed_keys, req.browser()).map_err(|e| with_query_failures(e, &cluster.node.id, targets, &failures))?;
-            finish_top_hits(cluster, &st, req, targets, &results, &mut out)?;
+            let mut out = aggs::reduce(cluster, &st, a, parts, req.typed_keys, req.browser(), &memory).map_err(|e| with_query_failures(e, &cluster.node.id, targets, &failures))?;
+            finish_top_hits(cluster, &st, req, targets, &results, &mut out, &memory)?;
             if let Some(raw) = &src.aggs
                 && aggs::mentions_tsid(raw)
             {
@@ -3312,7 +3350,8 @@ fn execute_targets(cluster: &Cluster, req: &SearchRequest, targets: &[Target]) -
     } else {
         None
     };
-    let suggest_out = match &src.suggest {
+    // The automata of its suggesters are charged as a query's are ([`QueryCtx::to_query`]).
+    let suggest_out = crate::breaker::charging_automata(|| cluster.breakers.request(cluster, &st), || EsResult::Ok(match &src.suggest {
         Some(sg) => {
             // `collapse` asks the fetch phase for its field as a doc value field
             // (`CollapseContext`), which completion options are fetched through too.
@@ -3347,12 +3386,12 @@ fn execute_targets(cluster: &Cluster, req: &SearchRequest, targets: &[Target]) -
                 }
             }
             if src.highlight.is_some() || src.explain == Some(true) || !src.script_fields.is_empty() || results.iter().any(|r| !r.inner_hits.is_empty()) {
-                complete_completion_options(cluster, &st, req, targets, &results, &mut out, suggest_only)?;
+                complete_completion_options(cluster, &st, req, targets, &results, &mut out, suggest_only, &memory)?;
             }
             Some(out)
         }
         None => None,
-    };
+    }))??;
     Ok(SearchOutcome {
         took_ms: started.elapsed().as_millis() as u64,
         shards_total: targets.len(),
@@ -3387,6 +3426,7 @@ fn execute_targets(cluster: &Cluster, req: &SearchRequest, targets: &[Target]) -
         clusters: None,
         reduce_phases: None,
         partial_aggs,
+        memory: Some(memory),
     })
 }
 
@@ -3428,11 +3468,13 @@ fn fetch_parallel(page: &[(usize, ShardHit)], render: impl Fn(usize, &ShardHit) 
     let slots: Vec<parking_lot::Mutex<Vec<UnitOutcome>>> = (0..units.len()).map(|_| parking_lot::Mutex::new(Vec::new())).collect();
     let opensearch = crate::opensearch::active();
     let lookups = extra::LookupScope::current();
+    let patterns = patterns::Scope::current();
     let page_state = contexts::page_state();
     // The fetch phase's deadline and cancellation reach the scripts each unit runs.
     let ctl = search_index::search::ambient_control();
     pool::for_each_index(pool::Kind::Search, units.len(), (units.len() - 1).min(cores - 1), &|u| {
         let _lookups = extra::LookupScope::adopt(lookups.clone());
+        let _patterns = patterns::Scope::adopt(patterns.clone());
         let _ambient = ctl.clone().map(|c| search_index::search::set_ambient_control(Some(c)));
         let out = crate::opensearch::with(opensearch, || {
             contexts::with_page(page_state.clone(), || {
@@ -3462,7 +3504,7 @@ fn fetch_parallel(page: &[(usize, ShardHit)], render: impl Fn(usize, &ShardHit) 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_hit(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, t: &Target, r: &ShardResult, h: &ShardHit, opts: &FetchOpts, formats: &[sort::ValueFormat]) -> EsResult<Value> {
+fn render_hit(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, t: &Target, r: &ShardResult, h: &ShardHit, opts: &FetchOpts, formats: &[sort::ValueFormat], memory: &AnswerMemory) -> EsResult<Value> {
     // Fetch-phase scripts read the search's runtime fields too, under the fetch phase's
     // deadline and cancellation.
     let _ambient = r.runtime.as_ref().map(|scope| {
@@ -3485,6 +3527,9 @@ fn render_hit(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, t: &Tar
     }
     m.insert("_index".into(), Value::Str(t.shown()));
     let stored = r.searcher.stored(h.doc).map_err(crate::engine::convert::index_error)?;
+    // Counted before it's copied into the hit; the hit as built replaces it below.
+    let mut counted = crate::fetch::source_bytes(&stored).map_or(0, |s| s.len() as i64);
+    memory.count(counted)?;
     let id = hits::stored_id(&stored).unwrap_or_default();
     // `stored_fields: _none_` loads no stored fields at all, `_id` included; Elasticsearch's
     // script fields and highlight phases still ask for the id (OpenSearch's don't).
@@ -3560,7 +3605,7 @@ fn render_hit(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, t: &Tar
             }
         }
         if !c.inner_hits.is_empty() {
-            m.insert("inner_hits".into(), collapse_inner_hits(cluster, req, c, &gv)?);
+            m.insert("inner_hits".into(), collapse_inner_hits(cluster, req, c, &gv, memory)?);
         }
     }
     if let Some(hl) = &src.highlight {
@@ -3584,27 +3629,9 @@ fn render_hit(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, t: &Tar
         let vals: Vec<Value> = h.sort.iter().zip(formats).map(|(v, f)| sort::render_value(v, f, h.doc, h.score)).collect();
         m.insert("sort".into(), Value::Arr(vals));
     }
-    if !r.named.is_empty() {
-        let mut matched: Vec<(String, f32)> = Vec::new();
-        for (name, q) in &r.named {
-            if let Ok(e) = r.searcher.explain(q, h.doc)
-                && e.is_match()
-                && !matched.iter().any(|(n, _)| n == name)
-            {
-                matched.push((name.clone(), e.value()));
-            }
-        }
-        if !matched.is_empty() {
-            if req.include_named_queries_score {
-                let mut mm = Map::new();
-                for (n, s) in matched {
-                    mm.insert(n, Value::Num(Number::Float(crate::fetch::java_float_as_double(s))));
-                }
-                m.insert("matched_queries".into(), Value::Obj(mm));
-            } else {
-                m.insert("matched_queries".into(), Value::Arr(matched.into_iter().map(|(n, _)| Value::Str(n)).collect()));
-            }
-        }
+    if let Some((v, bytes)) = matched_queries(r, h.doc, req.include_named_queries_score, memory)? {
+        counted += bytes;
+        m.insert("matched_queries".into(), v);
     }
     if explain {
         let mut e = r.searcher.explain(&r.query, h.doc).map_err(crate::engine::convert::index_error)?;
@@ -3618,7 +3645,7 @@ fn render_hit(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, t: &Tar
         let stored = r.searcher.stored(h.doc).map_err(crate::engine::convert::index_error)?;
         let source = crate::fetch::source_bytes(&stored).map(crate::fetch::parse_source).transpose()?;
         let qctx = QueryCtx::new(cluster, st, &t.idx, &table, &r.searcher, req.now_ms, t.reader()).in_remote(t.remote());
-        let mut ih = inner::render(&qctx, t, r, h.doc, &hits::stored_id(&stored).unwrap_or_default(), source.as_ref(), vectors_kept(req).as_deref(), req.total_as_int)?;
+        let mut ih = inner::render(&qctx, t, r, h.doc, &hits::stored_id(&stored).unwrap_or_default(), source.as_ref(), vectors_kept(req).as_deref(), req.total_as_int, memory)?;
         // `stored_fields: _none_` reaches nested inner hits (their sub-context reads the
         // search's stored fields context): they print no `_id` either.
         if req.source.stored_fields.as_ref().is_some_and(|sf| sf.fields.is_none())
@@ -3652,7 +3679,37 @@ fn render_hit(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, t: &Tar
         }
         m.insert("inner_hits".into(), ih);
     }
+    memory.count(crate::breaker::hit_bytes(&m) - counted)?;
     Ok(Value::Obj(m))
+}
+
+/// A hit's `matched_queries`: the named queries matching `doc`, with how many bytes their names
+/// count in `memory` (counted before they're copied).
+fn matched_queries(r: &ShardResult, doc: u32, scores: bool, memory: &AnswerMemory) -> EsResult<Option<(Value, i64)>> {
+    let mut matched: Vec<(&String, f32)> = Vec::new();
+    for (name, q) in &r.named {
+        if let Ok(e) = r.searcher.explain(q, doc)
+            && e.is_match()
+            && !matched.iter().any(|(n, _)| *n == name)
+        {
+            matched.push((name, e.value()));
+        }
+    }
+    if matched.is_empty() {
+        return Ok(None);
+    }
+    let bytes: i64 = matched.iter().map(|(n, _)| n.len() as i64).sum();
+    memory.count(bytes)?;
+    let v = if scores {
+        let mut mm = Map::new();
+        for (n, s) in matched {
+            mm.insert(n.clone(), Value::Num(Number::Float(crate::fetch::java_float_as_double(s))));
+        }
+        Value::Obj(mm)
+    } else {
+        Value::Arr(matched.into_iter().map(|(n, _)| Value::Str(n.clone())).collect())
+    };
+    Ok(Some((v, bytes)))
 }
 
 /// Completes the `top_hits` hits of the reduced aggregations: each carries a hidden marker
@@ -3702,11 +3759,11 @@ fn script_fields_of_hit(cluster: &Cluster, st: &ClusterState, t: &Target, table:
     Ok(())
 }
 
-fn finish_top_hits(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, targets: &[Target], results: &[ShardResult], out: &mut Value) -> EsResult<()> {
+fn finish_top_hits(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, targets: &[Target], results: &[ShardResult], out: &mut Value, memory: &AnswerMemory) -> EsResult<()> {
     match out {
         Value::Obj(m) => {
             if let Some(Value::Obj(mk)) = m.shift_remove(aggs::TOP_HIT_MARKER) {
-                complete_top_hit(cluster, st, req, targets, results, &mk, m)?;
+                complete_top_hit(cluster, st, req, targets, results, &mk, m, memory)?;
                 return Ok(());
             }
             if req.total_as_int
@@ -3718,12 +3775,12 @@ fn finish_top_hits(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, ta
                 h.insert("total".into(), v);
             }
             for (_, v) in m.iter_mut() {
-                finish_top_hits(cluster, st, req, targets, results, v)?;
+                finish_top_hits(cluster, st, req, targets, results, v, memory)?;
             }
         }
         Value::Arr(a) => {
             for v in a {
-                finish_top_hits(cluster, st, req, targets, results, v)?;
+                finish_top_hits(cluster, st, req, targets, results, v, memory)?;
             }
         }
         _ => {}
@@ -3743,7 +3800,8 @@ fn insert_before(m: &mut Map, key: &str, v: Value, before: &[&str]) {
     }
 }
 
-fn complete_top_hit(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, targets: &[Target], results: &[ShardResult], mk: &Map, m: &mut Map) -> EsResult<()> {
+#[allow(clippy::too_many_arguments)]
+fn complete_top_hit(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, targets: &[Target], results: &[ShardResult], mk: &Map, m: &mut Map, memory: &AnswerMemory) -> EsResult<()> {
     let index = mk.get("index").and_then(Value::as_str).unwrap_or_default();
     let shard = mk.get("shard").and_then(Value::as_i64).unwrap_or(-1);
     let Some(doc) = mk.get("doc").and_then(Value::as_i64).map(|d| d as u32) else { return Ok(()) };
@@ -3778,28 +3836,8 @@ fn complete_top_hit(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, t
             }
         }
     }
-    if !r.named.is_empty() {
-        let mut matched: Vec<(String, f32)> = Vec::new();
-        for (name, q) in &r.named {
-            if let Ok(e) = r.searcher.explain(q, doc)
-                && e.is_match()
-                && !matched.iter().any(|(n, _)| n == name)
-            {
-                matched.push((name.clone(), e.value()));
-            }
-        }
-        if !matched.is_empty() {
-            let v = if req.include_named_queries_score {
-                let mut mm = Map::new();
-                for (n, s) in matched {
-                    mm.insert(n, Value::Num(Number::Float(crate::fetch::java_float_as_double(s))));
-                }
-                Value::Obj(mm)
-            } else {
-                Value::Arr(matched.into_iter().map(|(n, _)| Value::Str(n)).collect())
-            };
-            insert_before(m, "matched_queries", v, &["_explanation", "inner_hits"]);
-        }
+    if let Some((v, _)) = matched_queries(r, doc, req.include_named_queries_score, memory)? {
+        insert_before(m, "matched_queries", v, &["_explanation", "inner_hits"]);
     }
     if mk.get("explain").is_some() {
         let e = r.searcher.explain(&r.query, doc).map_err(crate::engine::convert::index_error)?;
@@ -3813,7 +3851,7 @@ fn complete_top_hit(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, t
         let stored = r.searcher.stored(doc).map_err(crate::engine::convert::index_error)?;
         let source = crate::fetch::source_bytes(&stored).map(crate::fetch::parse_source).transpose()?;
         let qctx = QueryCtx::new(cluster, st, &t.idx, &table, &r.searcher, req.now_ms, t.reader()).in_remote(t.remote());
-        m.insert("inner_hits".into(), inner::render(&qctx, t, r, doc, &hits::stored_id(&stored).unwrap_or_default(), source.as_ref(), vectors_kept(req).as_deref(), req.total_as_int)?);
+        m.insert("inner_hits".into(), inner::render(&qctx, t, r, doc, &hits::stored_id(&stored).unwrap_or_default(), source.as_ref(), vectors_kept(req).as_deref(), req.total_as_int, memory)?);
     }
     Ok(())
 }
@@ -4003,7 +4041,7 @@ fn is_expand_failure(e: &EsError) -> bool {
 
 /// The `inner_hits` of a collapsed group: a search per inner hits definition restricted to
 /// the group (`CollapseBuilder` expand phase).
-fn collapse_inner_hits(cluster: &Cluster, req: &SearchRequest, c: &crate::search_source::Collapse, group: &Value) -> EsResult<Value> {
+fn collapse_inner_hits(cluster: &Cluster, req: &SearchRequest, c: &crate::search_source::Collapse, group: &Value, memory: &AnswerMemory) -> EsResult<Value> {
     let mut out = Map::new();
     for ih in &c.inner_hits {
         let Value::Obj(spec) = ih else { continue };
@@ -4052,6 +4090,8 @@ fn collapse_inner_hits(cluster: &Cluster, req: &SearchRequest, c: &crate::search
         s2.runtime_mappings = req.source.runtime_mappings.clone();
         sub.source = s2;
         let o = execute(cluster, &sub).map_err(expand_failure)?;
+        // The group's hits stay with this one.
+        memory.count(name.len() as i64 + o.memory.as_ref().map_or(0, AnswerMemory::counted))?;
         let mut hits = Map::new();
         if let Some((t, rel)) = o.total {
             if req.total_as_int {
@@ -4404,6 +4444,7 @@ pub async fn search(ctx: &Ctx<'_>) -> EsResult<Reply> {
     // Boxed: the remote fan-out stays off the request path's stack.
     if let Some(mut out) = Box::pin(crate::remote::links::search(ctx, &req, original.as_ref())).await? {
         analytics_record(ctx, watch, &req, &out);
+        hold(ctx, &mut out);
         return Reply::ok(render_take(&mut out, &req));
     }
     let Some(pipeline) = pipeline else {
@@ -4412,9 +4453,13 @@ pub async fn search(ctx: &Ctx<'_>) -> EsResult<Reply> {
         let raw = ctx.cluster.dialect == crate::cluster::Dialect::Elasticsearch && ctx.query("filter_path").is_none() && reranker.is_none();
         let mut out = crate::json::raw::with_enabled(raw, || run(ctx, req.clone()))?;
         analytics_record(ctx, watch, &req, &out);
+        hold(ctx, &mut out);
         let mut v = render_take(&mut out, &req);
         highlight::note_skipped(ctx, &mut v);
         if let Some(p) = out.partial_aggs.take() {
+            let mut held = crate::breaker::Reservation::new(ctx.cluster.breakers.request(ctx.cluster, &ctx.state()));
+            held.add(2 * p.ram_bytes() as u64, "<search_response>")?;
+            ctx.hold(held);
             crate::remote::links::attach_partial(&mut v, &p)?;
         }
         if let Some(rr) = &reranker {
@@ -4432,14 +4477,22 @@ pub async fn search(ctx: &Ctx<'_>) -> EsResult<Reply> {
     if let (Some(phase), Some(h)) = (pipeline.hybrid_phase(), req.source.query.as_mut().and_then(crate::opensearch::hybrid::top_level_mut)) {
         h.phase = Some(phase);
     }
-    let out = run(ctx, req.clone())?;
+    let mut out = run(ctx, req.clone())?;
     analytics_record(ctx, watch, &req, &out);
-    let mut v = render(&out, &req);
+    hold(ctx, &mut out);
+    let mut v = render_take(&mut out, &req);
     highlight::note_skipped(ctx, &mut v);
     crate::opensearch::add_reduce_phases(ctx, &out, &req, &mut v)?;
     pipeline.transform_response(&mut v, &mut rc)?;
     crate::opensearch::add_search_extras(&out, &req, phase_took, &mut v);
     Reply::ok(v)
+}
+
+/// Keeps what an outcome holds charged until the answer is written.
+fn hold(ctx: &Ctx, out: &mut SearchOutcome) {
+    if let Some(m) = out.memory.take() {
+        ctx.hold(m.into_reservation());
+    }
 }
 
 /// The final reduce of a cross-cluster search's partially reduced aggregations (each
@@ -4448,9 +4501,11 @@ pub(crate) fn reduce_clusters(ctx: &Ctx, req: &SearchRequest, parts: Vec<search_
     let Some(a) = req.source.aggs.as_ref().filter(|_| !parts.is_empty()) else { return Ok(None) };
     let agg_req = aggs::parse(a, req.source.aggs_raw.as_deref().map(|r| (r, a)))?;
     let st = ctx.state();
-    let mut out = aggs::reduce(ctx.cluster, &st, &agg_req, parts, req.typed_keys, req.browser())?;
+    let memory = AnswerMemory::new(ctx.cluster.breakers.request(ctx.cluster, &st), "<search_response>");
+    let mut out = aggs::reduce(ctx.cluster, &st, &agg_req, parts, req.typed_keys, req.browser(), &memory)?;
     // Every part's top hits were fetched on its cluster: only `rest_total_hits_as_int` is left.
-    finish_top_hits(ctx.cluster, &st, req, &[], &[], &mut out)?;
+    finish_top_hits(ctx.cluster, &st, req, &[], &[], &mut out, &memory)?;
+    ctx.hold(memory.into_reservation());
     if aggs::mentions_tsid(a) {
         aggs::render_tsid_keys(a, &mut out, req.typed_keys);
     }
@@ -4485,6 +4540,7 @@ pub(crate) fn add_pit_tiebreaker(src: &mut SearchSource) {
 
 /// Runs a parsed search request: plain, the first page of a scroll, or on a point in time.
 pub fn run(ctx: &Ctx, mut req: SearchRequest) -> EsResult<SearchOutcome> {
+    let _patterns = patterns::Scope::enter();
     // OpenSearch: `_shard_doc` only breaks ties between the shards of a point in time.
     if ctx.cluster.dialect == crate::cluster::Dialect::OpenSearch
         && req.source.pit.is_none()
@@ -4769,9 +4825,9 @@ pub async fn msearch(ctx: &Ctx<'_>) -> EsResult<Reply> {
     crate::xpack::security::browser::charge_items(ctx, reqs.len())?;
     // Buffered items are charged to the request breaker until the response is sent
     // (Elasticsearch 9.5); a trip fails the whole request with that 429. OpenSearch has no
-    // such accounting.
-    let mut held = (ctx.cluster.dialect != crate::cluster::Dialect::OpenSearch)
-        .then(|| crate::breaker::Reservation::new(ctx.cluster.breakers.request(ctx.cluster, &ctx.state())));
+    // such accounting: only what a search was charged stays so.
+    let estimates = ctx.cluster.dialect != crate::cluster::Dialect::OpenSearch;
+    let mut held = crate::breaker::Reservation::new(ctx.cluster.breakers.request(ctx.cluster, &ctx.state()));
     let security = crate::xpack::security::dls::ReadSecurity::of(ctx);
     for ((mut req, body), watch) in reqs.into_iter().zip(watches) {
         // A browser key's highlighting limits hold per search: nothing carries over.
@@ -4809,37 +4865,38 @@ pub async fn msearch(ctx: &Ctx<'_>) -> EsResult<Reply> {
             }
             Err(e) => Err(e),
         };
-        let r = r.map(|out| {
+        let r = r.map(|mut out| {
             analytics_record(ctx, watch, &req, &out);
             // Elasticsearch 9.5.5's `_msearch` items don't mark the `top_hits` / `inner_hits`
             // hits of a `seq_no_primary_term` search as unassigned, as `_search` does.
             let mut rreq = req.clone();
             rreq.source.seq_no_primary_term = None;
-            let mut v = render(&out, &rreq);
+            let mut v = render_take(&mut out, &rreq);
             highlight::note_skipped(ctx, &mut v);
             if let Value::Obj(m) = &mut v {
                 m.insert("status".into(), Value::from(200i64));
             }
-            v
+            (v, out.memory.as_ref().map_or(0, |m| m.charged() as u64))
         });
         let item = match r {
-            Ok(v) => {
-                if let Some(h) = held.as_mut() {
-                    h.add(crate::breaker::estimate_search_response(&v), "<msearch_response>")?;
+            Ok((v, charged)) => {
+                let bytes = if estimates { crate::breaker::estimate_search_response(&v).max(charged) } else { charged };
+                if bytes > 0 {
+                    held.add(bytes, "<msearch_response>")?;
                 }
                 v
             }
             Err(e) => {
                 let error = crate::opensearch::item_error(ctx, &e, true);
-                if let Some(h) = held.as_mut() {
-                    h.add(crate::breaker::estimate_failure_item(&error), "<msearch_failure>")?;
+                if estimates {
+                    held.add(crate::breaker::estimate_failure_item(&error), "<msearch_failure>")?;
                 }
                 obj! { "error" => error, "status" => e.status as i64 }
             }
         };
         responses.push(item);
     }
-    drop(held);
+    ctx.hold(held);
     Reply::ok(obj! { "took" => started.elapsed().as_millis() as i64, "responses" => Value::Arr(responses) })
 }
 
@@ -4966,7 +5023,8 @@ pub fn explain(ctx: &Ctx) -> EsResult<Reply> {
 /// The fetch sub-phases completion options go through with the hits (`FetchPhase` loads them
 /// together): highlight, explain (not for a suggest-only search, which has no query), script
 /// fields, inner hits.
-fn complete_completion_options(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, targets: &[Target], results: &[ShardResult], out: &mut Value, suggest_only: bool) -> EsResult<()> {
+#[allow(clippy::too_many_arguments)]
+fn complete_completion_options(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, targets: &[Target], results: &[ShardResult], out: &mut Value, suggest_only: bool, memory: &AnswerMemory) -> EsResult<()> {
     let src = &req.source;
     let Value::Obj(sugs) = out else { return Ok(()) };
     let mut spec: Option<highlight::Spec> = None;
@@ -5017,7 +5075,7 @@ fn complete_completion_options(cluster: &Cluster, st: &ClusterState, req: &Searc
                     script_fields_of_hit(cluster, st, t, &table, &r.searcher, doc, score, &src.script_fields, m)?;
                 }
                 if !r.inner_hits.is_empty() {
-                    m.insert("inner_hits".into(), inner::render(&qctx, t, r, doc, &hits::stored_id(&stored).unwrap_or_default(), source.as_ref(), vectors_kept(req).as_deref(), req.total_as_int)?);
+                    m.insert("inner_hits".into(), inner::render(&qctx, t, r, doc, &hits::stored_id(&stored).unwrap_or_default(), source.as_ref(), vectors_kept(req).as_deref(), req.total_as_int, memory)?);
                 }
             }
         }
@@ -5219,6 +5277,7 @@ pub fn count(ctx: &Ctx) -> EsResult<Reply> {
     let mut terminated_early = false;
     // One limit for every shard of the count.
     let _bound = bound_request(ctx.cluster);
+    let _patterns = patterns::Scope::enter();
     for (i, t) in targets.iter().enumerate() {
         // A count is a search (`RestCountAction`): each shard stops at the search's own
         // deadline and counts what it reached.

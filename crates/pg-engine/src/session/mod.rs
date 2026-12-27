@@ -798,7 +798,9 @@ impl Session {
             Some(t) => {
                 let t = t.borrow();
                 let xmin = if t.isolation.txn_snapshot() { t.snapshot_xmin() } else { None };
-                (t.xid_if_assigned(), xmin)
+                // (AbortTransaction ended it: ProcArrayEndTransaction.)
+                let ended = self.status == TxnStatus::Failed && self.top_aborted;
+                (t.xid_if_assigned().filter(|_| !ended), xmin.filter(|_| !ended))
             }
             None => (None, None),
         }
@@ -1296,10 +1298,15 @@ impl Session {
                 self.state.settings.borrow_mut().abort_level();
                 self.top_aborted = !self.txn.as_ref().is_some_and(|t| t.borrow().in_savepoint());
             }
+            let first = self.status == TxnStatus::InBlock;
             self.status = TxnStatus::Failed;
-            if let Some(t) = &self.txn
+            // (Once: a statement the failed block refuses has taken nothing, and both go over every
+            // released subtransaction.)
+            if first
+                && let Some(t) = &self.txn
                 && let Ok(mut t) = t.try_borrow_mut()
             {
+                t.end_aborted_ids();
                 t.release_aborted_locks();
             }
         } else {
@@ -4029,6 +4036,10 @@ impl Session {
                         code::ACTIVE_SQL_TRANSACTION,
                         "there is already a transaction in progress",
                     ));
+                    // (Its options are SET LOCALs all the same, checked as SET TRANSACTION's are.)
+                    if !t.options.is_empty() {
+                        self.set_transaction(&t.options)?;
+                    }
                     return Ok(QueryResult::command(tag));
                 }
                 if self.txn.is_some() {

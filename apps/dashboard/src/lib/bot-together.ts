@@ -96,6 +96,8 @@ export function manageOutcome(r: Pick<BotRequest, "kind" | "manage" | "title" | 
   if (!a || r.state !== "answered") return null;
   const yes = r.answer?.option === "approve";
   const t = `@${a.target}`;
+  // The yes was given, and roll couldn't make the change.
+  if (yes && r.manage?.error) return `Not done: ${a.title}. ${r.manage.error}`;
   if (a.action === "delete") return yes ? `Approved: ${t} was deleted.` : `Declined: ${t} stays.`;
   if (a.action === "access") return yes ? `Approved: what ${t} may touch changed.` : `Declined: what ${t} may touch stays as it was.`;
   if (a.action === "lead") return yes ? `Approved: ${t} leads goals now.` : `Declined: ${t} doesn't lead.`;

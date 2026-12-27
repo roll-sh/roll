@@ -17,7 +17,7 @@ use crate::{Access, Error, Result};
 use axum::extract::State;
 use axum::http::Extensions;
 use axum::Json;
-use roll_auth::scope::{Action, Outcome, Rule, Scope, Target};
+use roll_auth::scope::{Action, Outcome, Resource, Resources, Rule, Scope, Target};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -111,6 +111,9 @@ pub struct Replayed {
     pub action: Option<String>,
     pub resource: Option<String>,
     pub decision: String,
+    /// What a batch named ([`crate::audit::names`]), and whether there were more than its row has.
+    pub names: Vec<String>,
+    pub more: bool,
 }
 
 /// What a row doesn't keep that its decision may read.
@@ -124,16 +127,18 @@ struct Unknown {
     key: bool,
     /// A tool call's arguments (its constraint sets).
     args: bool,
+    /// Some of the resources a batch named.
+    names: bool,
 }
 
 impl Unknown {
     fn any(&self) -> bool {
-        self.env || self.path || self.key || self.args
+        self.env || self.path || self.key || self.args || self.names
     }
 
     /// Whether a rule (or an entry shaped like one) reads something the row doesn't keep.
     fn reads(&self, r: &Rule) -> bool {
-        (self.env && (r.environments.is_some() || r.unprotected)) || (self.path && r.paths.is_some()) || (self.key && r.keys.is_some()) || (self.args && r.within.is_some())
+        (self.env && (r.environments.is_some() || r.unprotected)) || (self.path && r.paths.is_some()) || (self.key && r.keys.is_some()) || (self.args && r.within.is_some()) || (self.names && r.resources != Resources::All)
     }
 }
 
@@ -167,7 +172,7 @@ impl Access {
             return Err(Error::BadRequest(format!("max is 1 to {MAX_ROWS}")));
         }
         let since = now - days * 24 * 3600 * 1000;
-        let current = self.policy_now();
+        let current = self.policy_now()?;
         let mut proposed = current.clone();
         let replace = s.replace;
         if replace && s.policy.is_none() {
@@ -183,6 +188,7 @@ impl Access {
                 })
                 .await
                 .map_err(|e| Error::Internal(e.to_string()))??;
+                crate::never_match::check(&rules, &g.rules)?;
                 Change::Token { id: g.id, rules }
             }
             (None, None, Some(p), None) => {
@@ -201,9 +207,18 @@ impl Access {
                 if let Some(u) = p.unusual {
                     proposed.unusual = u;
                 }
-                if let Some(problem) = proposed.problems() {
+                // As the policy itself would take the repos it names (follow.rs).
+                let (a, was) = (self.clone(), current.repos.clone());
+                proposed = tokio::task::spawn_blocking(move || {
+                    a.follow_new(&mut proposed, &was);
+                    proposed
+                })
+                .await
+                .map_err(|e| Error::Internal(e.to_string()))?;
+                if let Some(problem) = proposed.problems().or_else(|| proposed.untold_guardrail(&current)) {
                     return Err(Error::BadRequest(problem));
                 }
+                crate::never_match::check_policy(&proposed, &current)?;
                 Change::Policy
             }
             (None, None, None, Some(u)) => {
@@ -249,7 +264,7 @@ impl Access {
         let mut held_new: HashMap<String, std::result::Result<Held, Decision>> = HashMap::new();
         let (mut changed, mut gained, mut lost, mut may, mut skipped) = (Vec::new(), 0usize, 0usize, 0usize, 0usize);
         let replayed = rows.len().min(max);
-        for row in rows.iter().take(max) {
+        'rows: for row in rows.iter().take(max) {
             let (subject, key) = match (&row.grant, row.source.as_str(), &row.user) {
                 (Some(g), _, _) => (Subject::Grant(g.clone()), format!("g:{g}")),
                 (None, "session", Some(u)) => (Subject::Session(u.clone()), format!("u:{u}")),
@@ -283,7 +298,7 @@ impl Access {
                 (Ok(h), _) | (_, Ok(h)) => h.person,
                 _ => false,
             };
-            let Some((loc, unknown)) = self.replayed_at(row, person).await else {
+            let Some((loc, mut unknown)) = self.replayed_at(row, person).await else {
                 skipped += 1;
                 continue;
             };
@@ -292,7 +307,7 @@ impl Access {
                 Change::Upstream(u) => u.action.unwrap_or(loc.action),
                 _ => loc.action,
             };
-            let new_loc = Located { action: new_action, raised: None, target: loc.target.clone(), params: Vec::new(), method: loc.method.clone(), query: None, body: None, row: loc.row, whole: false };
+            let new_loc = Located { action: new_action, raised: None, target: loc.target.clone(), params: Vec::new(), method: loc.method.clone(), query: None, account: None, body: None, row: loc.row, whole: false };
             let agent = row.source == "mcp";
             let was = match &was_h {
                 Ok(h) => self.judge(h, &loc, agent, row.at, &was_with).await,
@@ -302,10 +317,28 @@ impl Access {
                 Ok(h) => self.judge(h, &new_loc, agent, row.at, &new_with).await,
                 Err(d) => Ok(d.clone()),
             };
-            let (Ok(was), Ok(would)) = (was, would) else {
+            let (Ok(mut was), Ok(mut would)) = (was, would) else {
                 skipped += 1;
                 continue;
             };
+            // What a batch named decides it too, the strictest of them, as at the gate.
+            let mut about = row.resource.clone();
+            for name in &row.names {
+                let named = Located { action: loc.action, target: Target::One(Resource::new(loc.row.product, name)), params: Vec::new(), method: loc.method.clone(), query: None, account: None, body: None, row: loc.row, raised: None, whole: false };
+                for (h, with, so_far) in [(&was_h, &was_with, &mut was), (&new_h, &new_with, &mut would)] {
+                    let Ok(h) = h else { continue };
+                    let Ok(d) = self.judge(h, &named, agent, row.at, with).await else {
+                        skipped += 1;
+                        continue 'rows;
+                    };
+                    if crate::evaluate::rank(d.outcome) < crate::evaluate::rank(so_far.outcome) {
+                        *so_far = d;
+                        about = Some(name.clone());
+                    }
+                }
+            }
+            // One it names is refused: whatever else it named, so is the batch.
+            unknown.names &= would.outcome != Outcome::Deny;
             let scope_of = |h: &std::result::Result<Held, Decision>| h.as_ref().map(|h| h.scope.clone()).unwrap_or_default();
             let unsure = unknown.any() && touches(unknown, row.product.as_deref().unwrap_or(""), (loc.action, new_action), (&scope_of(&was_h), &scope_of(&new_h)), (&current, &proposed), agent, matches!(&change, Change::Upstream(u) if u.constraints));
             // The flow guard reads what the token had read in the hour before: an agent's call that
@@ -350,7 +383,7 @@ impl Access {
                 "user": if row.grant.is_none() { row.user.clone() } else { None },
                 "route": format!("{} {}", row.method, row.route),
                 "product": row.product,
-                "resource": row.resource,
+                "resource": about,
                 "action": row.action,
                 "was": was.outcome,
                 "would_be": would_be,
@@ -384,13 +417,14 @@ impl Access {
         let crow = catalog::find(&row.method, &row.route, &row.route)?.row;
         // A second check of a request (a copy's source, a link's credentials) is its own row: about
         // another environment or another product's resource.
-        let second = product != crow.product || (crow.copies_from.is_some() && action == Action::Reveal) || crow.lends.is_some();
+        let second = product != crow.product || (crow.copies_from.is_some() && action == Action::Reveal) || (crow.lends.is_some() && !crow.names_own());
         let pinned = matches!(crow.act, catalog::Act::Pinned(_));
         let unknown = Unknown {
             env: second || crate::decide::env_unknown(crow),
             path: second || crow.path_query.is_some() || crow.path_body.is_some(),
             key: second || crow.secret_key,
             args: pinned,
+            names: row.more,
         };
         let kind = match crow.target {
             Tgt::Param(_, k) if product == crow.product => k,
@@ -412,7 +446,16 @@ impl Access {
                     _ => (res, None),
                 };
                 let (a, p, k) = (self.clone(), product.clone(), kind);
-                let mut r = tokio::task::spawn_blocking(move || if k.starts_with("tasks-") { roll_auth::scope::Resource::new(&p, &id) } else { a.resource_as(person, &p, k, &id) }).await.ok()?;
+                let read = move || {
+                    if k.starts_with("tasks-") {
+                        return roll_auth::scope::Resource::new(&p, &id);
+                    }
+                    let mut r = a.resource_as(person, &p, k, &id);
+                    // The first guardrail that names a project may be the one being tried out.
+                    a.put_home(&mut r);
+                    r
+                };
+                let mut r = tokio::task::spawn_blocking(read).await.ok()?;
                 r.index = index;
                 if !second {
                     r.filters_itself = crow.filters_itself;
@@ -425,9 +468,11 @@ impl Access {
                 }
                 Target::One(r)
             }
+            // What a request to the whole product named of it (a topic published to) is its own row.
+            (Tgt::Product, Some(res)) if crow.names_own() => Target::One(roll_auth::scope::Resource::new(&product, &res)),
             _ => Target::Product { product: product.clone() },
         };
-        Some((Located { row: crow, method: row.method.clone(), params: Vec::new(), query: None, body: None, target, action, raised: None, whole: false }, unknown))
+        Some((Located { row: crow, method: row.method.clone(), params: Vec::new(), query: None, account: None, body: None, target, action, raised: None, whole: false }, unknown))
     }
 }
 

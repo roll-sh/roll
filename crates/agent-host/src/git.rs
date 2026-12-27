@@ -336,6 +336,13 @@ pub(crate) async fn green_base(dir: &Path, start: &str) -> anyhow::Result<Option
     Ok((base != start && within(&start, &base).await? && within(&base, &default).await?).then_some(start))
 }
 
+/// Whether `commit` is on the remote's default branch, as last fetched.
+pub(crate) async fn on_default(dir: &Path, commit: &str) -> anyhow::Result<bool> {
+    let default = default_branch(dir, "origin").await?;
+    let found = git(dir, &["merge-base", "--is-ancestor"]).arg(commit).arg(format!("refs/remotes/origin/{default}")).try_run().await?;
+    Ok(found.is_some())
+}
+
 /// Where a new worktree starts: the checkout's HEAD, or its branch's upstream as last fetched
 /// when HEAD is only behind it (an ancestor with nothing of its own: auto-pull was refused over
 /// local changes). Branching from the stale HEAD made every first publish conflict.

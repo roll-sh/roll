@@ -553,13 +553,14 @@ impl Host {
         self.hold_lowered(rt)?;
         // Nor does a bot's thread on a provider whose own web tools can't be turned off: what it
         // read from the web would reach a session that never asks.
-        if (rt.private.bot.is_some() || rt.private.bot_child.is_some() || rt.private.bot_turn.is_some())
+        if rt.private.of_bot()
             && rt.thread.runtime_mode == RuntimeMode::FullAccess
             && !rt.thread.provider.turns_web_off()
         {
             rt.thread.runtime_mode = RuntimeMode::AutoEdit;
             self.put_thread(rt)?;
         }
+        self.may_have_checkout(rt)?;
         // No session takes the place of one whose stop its provider hasn't confirmed.
         if rt.live.is_none() {
             self.settle_owed(rt).await?;
@@ -596,8 +597,7 @@ impl Host {
         let resume = rt.private.native.get(p).cloned();
         // After a rollback, a conversation that keeps every turn goes on from the kept one.
         let resume_at = rt.private.heads.get(p).filter(|h| resume.as_ref() == Some(&h.thread)).map(|h| h.turn.clone());
-        // A roll bot's: its turns, the threads they start, and those threads' agents and forks.
-        let bots = rt.private.bot.is_some() || rt.private.bot_child.is_some() || rt.private.bot_turn.is_some();
+        let bots = rt.private.of_bot();
         let mut cfg = SessionConfig {
             cwd: cwd.to_path_buf(),
             model: t.model.clone(),
@@ -615,8 +615,10 @@ impl Host {
                 env
             },
             mcp: vec![self.mcp.session_server(&t.id)],
-            instructions: Some(super::instructions::for_thread(t)),
-            isolated: false,
+            instructions: Some(super::instructions::for_session(t, rt.private.guide.as_deref())),
+            // None of the checkout's own config for a thread a bot started either (docs/code/bots.md
+            // §7.1); its turn's own thread and that one's agents as `bot.start` said, below.
+            isolated: bots,
             provider: None,
             // A roll bot's session, whatever its mode (a running one can be raised in place): the
             // web only through roll's tools, which lower its turn first.
@@ -736,6 +738,25 @@ impl Host {
         });
         self.spawn_pump(rt.thread.id.clone(), rt.generation, events);
         Ok(())
+    }
+
+    /// A roll bot's thread works in a checkout only on a provider that leaves the checkout's own
+    /// settings, hooks and MCP servers out (docs/code/bots.md §7.1). Every start and resume comes
+    /// through here (`ensure_session`): a first turn, a later one, a switch of provider, a fork.
+    /// Any other provider runs a bot's turn only in a folder of the turn's own (`bot.start`'s
+    /// `lead`) that is no repository.
+    fn may_have_checkout(&self, rt: &Rt) -> Res<()> {
+        let t = &rt.thread;
+        if !rt.private.of_bot() || t.provider.leaves_checkout_config() {
+            return Ok(());
+        }
+        let cwd = Path::new(&t.cwd);
+        let own = t.worktree.is_none()
+            && std::fs::canonicalize(self.leads_dir()).is_ok_and(|leads| std::fs::canonicalize(cwd).is_ok_and(|cwd| cwd.starts_with(&leads) && cwd != leads));
+        if own && std::fs::symlink_metadata(cwd.join(".git")).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            return Ok(());
+        }
+        Err(super::threads::no_checkout(&t.provider))
     }
 
     /// Ends the live session; its remaining events are ignored.

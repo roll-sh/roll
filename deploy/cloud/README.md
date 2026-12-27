@@ -544,8 +544,9 @@ of its own.
 
 **When it's down.** Each deploy that compiles Rust also runs `builder/provision.sh ensure`: a
 stopped or failed VM is started, and one that won't start is replaced by a new one (at most one
-in six hours; its disk holds only caches). A builder that runs but published nothing while GitHub
-built the whole image is stopped, and the next deploy starts it. If none of that works, an issue
+in six hours; its disk holds only caches). A builder that only waits for a host with room
+is left to it. One that runs but published nothing while GitHub built the whole image is stopped,
+unless it's compiling, and the next deploy starts it. If none of that works, an issue
 labelled `fleet-builder` stays open until a deploy takes the builder's image again. The dead VM
 stays two days for whoever looks into it, then a deploy deletes it.
 
@@ -671,9 +672,12 @@ for the capacity provider's spare instance, then a minute a node). A swap keeps 
 3. Once every node has it ready, the nodes switch one at a time: the record's `nodes` names the
    next node, whose new process takes keys and connections (SIGHUP), says so, and only then the
    old one stops accepting and hands its leases over as on SIGTERM (new owners load from object
-   storage, as on any handoff). The old dashboard server keeps its connections (the edge may reuse
-   an idle one), answers on them with `Connection: close`, and exits once they're gone (40 s at
-   most). The sockets stay open in the supervisor throughout, so nothing is refused
+   storage, as on any handoff). It still answers on the HTTP connections it took, each closing with
+   its answer, and closes the silent ones after 10 s (`roll_edge::drain::HANDOVER_LINGER`): their
+   request may be on the way. One that crosses such a close gets no answer and is logged ("a
+   request came on a connection just closed"). The old dashboard server keeps its connections (the
+   edge may reuse an idle one), answers on them with `Connection: close`, and exits once they're
+   gone (40 s at most). The sockets stay open in the supervisor throughout, so nothing is refused
    or reset. `deploy.sh` moves on once that node's old processes are gone (its leases moved), then
    waits `FLIP_GAP` (5 s): Kafka, CQL, AMQP and MQTT clients of one node reconnect and its keys
    move before the next node's do, as in a roll, but in seconds.

@@ -2416,6 +2416,28 @@ async fn masked_postgres_is_masked_before_it_serves_and_new_rules_reach_it() {
     assert_eq!(e.engine.store.row(&p.id).unwrap().state, State::Ready);
 }
 
+/// Column names come only from what whoever asks may read: a person's own token within their
+/// session, however much the token itself says.
+#[tokio::test]
+async fn mask_suggestions_name_only_what_a_token_and_its_person_read() {
+    use tower::ServiceExt;
+    let e = env_with_search(json!({ "enabled": true }));
+    let col = |path: &str, ty: &str| roll_previews::mask::Column { path: path.into(), r#type: Some(ty.into()), ..Default::default() };
+    e.pg.columns.lock().insert("prj_db".into(), Ok(vec![col("public.users.email", "text")]));
+    e.search.columns.lock().insert("srch_logs".into(), Ok(vec![col("logs.user.email", "keyword")]));
+    let reads = |product: &str, kind| roll_auth::Grant { id: "g".into(), name: "g".into(), kind, scope: Arc::new(serde_json::from_value(json!([{ "product": product, "resources": "*", "actions": { "read": "allow" } }])).unwrap()), user: Some("usr_a".into()), ask_otherwise: false, consented: false };
+    for (token, session, sees) in [("*", "postgres", vec!["postgres:prj_db"]), ("search", "*", vec!["search:srch_logs"]), ("*", "*", vec!["postgres:prj_db", "search:srch_logs"])] {
+        let mut req = axum::http::Request::get(format!("/v1/previews/projects/{}/mask-suggestions", e.project)).body(axum::body::Body::empty()).unwrap();
+        req.extensions_mut().insert(reads(token, roll_auth::GrantKind::Token));
+        req.extensions_mut().insert(roll_auth::SessionGrant(reads(session, roll_auth::GrantKind::Session)));
+        let resp = roll_previews::api::router(e.engine.clone()).oneshot(req).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap()).unwrap();
+        let mut seen: Vec<&str> = v["suggestions"].as_array().unwrap_or_else(|| panic!("{v}")).iter().filter_map(|s| s["resource"].as_str()).collect();
+        seen.sort_unstable();
+        assert_eq!(seen, sees, "a token for {token}, a session for {session}");
+    }
+}
+
 /// Masking that's safe by default (Tonic, Neosync): where a parent has rules, a column of it that
 /// looks like people's data and has none is masked with the rule suggested for it, and the preview
 /// says so; `keep` leaves it as it is (and is never sent as a mask).
@@ -2461,6 +2483,53 @@ async fn columns_that_look_like_peoples_data_are_masked_by_default() {
     let masked = e.search.masks.lock().last().map(|(_, c)| c.clone()).unwrap_or_default();
     assert_eq!(masked.get("logs.user.email").map(String::as_str), Some("email"), "the search field too: {masked:?}");
     assert!(!masked.contains_key("logs.status"));
+}
+
+/// A preview shows no more of a column than the database it comes from: where the project's rule
+/// would, what the database hides stays hidden, on a new preview, a reset one and a lasting environment's
+/// branch, and the preview, its activity and the save of the rule name the column. Masks that can't
+/// be read hand nothing over.
+#[tokio::test]
+async fn a_databases_own_mask_stays_where_a_rule_shows_more() {
+    use tower::ServiceExt;
+    let e = env_with_search(json!({ "enabled": true }));
+    let put = |rules: serde_json::Value| {
+        let router = roll_previews::api::router(e.engine.clone());
+        let body = json!({ "masking": { "search:srch_logs": rules } }).to_string();
+        let req = axum::http::Request::put(format!("/v1/previews/projects/{}/settings", e.project)).header("content-type", "application/json").body(axum::body::Body::from(body)).unwrap();
+        async move {
+            let body = axum::body::to_bytes(router.oneshot(req).await.unwrap().into_body(), 1 << 20).await.unwrap();
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["warnings"].clone()
+        }
+    };
+    *e.search.own_masks.lock() = Ok([("logs.ip", "remove"), ("logs.host", "remove"), ("logs.path", "remove")].map(|(c, f)| (c.to_string(), f.to_string())).into());
+    // Both ways to show more: a weaker rule and `keep`. A column no rule names is hidden, not said.
+    let said = put(json!({ "logs.ip": "redact", "logs.host": "keep", "logs.id": "redact" })).await;
+    assert!(said.as_array().is_some_and(|w| w.len() == 1 && w[0].as_str().unwrap().ends_with(": logs.host, logs.ip")), "{said}");
+    assert!(put(json!({ "logs.ip": "redact", "logs.host": "keep", "logs.id": "email" })).await.is_null(), "a rule saved before isn't said again");
+
+    let kept = |id: &str| e.engine.store.preview(id).unwrap().masks_kept.into_iter().map(|m| format!("{}/{}", m.resource, m.column)).collect::<Vec<_>>();
+    let last = || e.search.masks.lock().last().unwrap().1.iter().map(|(c, f)| format!("{c}={f}")).collect::<Vec<_>>();
+    let hidden = ["logs.host=remove", "logs.id=email", "logs.ip=remove", "logs.path=remove"];
+    e.code.open(change("chg_pm", 1));
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_pm").unwrap().unwrap();
+    assert_eq!((last().as_slice(), kept(&p.id).as_slice()), (hidden.map(String::from).as_slice(), ["search:srch_logs/logs.host", "search:srch_logs/logs.ip"].map(String::from).as_slice()));
+    assert!(e.engine.store.activity(&p.id).unwrap().iter().any(|a| a.message.ends_with("on the database): logs.host, logs.ip")));
+
+    // Reset with the database hiding less by now, the way there is to show more.
+    *e.search.own_masks.lock() = Ok([("logs.ip".to_string(), "remove".to_string())].into());
+    e.engine.reset(&p.id, Vec::new()).unwrap();
+    e.engine.pass().await.unwrap();
+    assert_eq!((last(), kept(&p.id)), (vec!["logs.id=email".to_string(), "logs.ip=remove".into()], vec!["search:srch_logs/logs.ip".to_string()]));
+    let made = e.engine.masked_branch(&e.project, Kind::Search, "srch_logs", "env-staging", roll_previews::Mode::Branch).await.unwrap();
+    assert_eq!((last(), made.masks_kept), (vec!["logs.id=email".to_string(), "logs.ip=remove".into()], vec!["logs.ip".to_string()]));
+
+    *e.search.own_masks.lock() = Err("the product is down".into());
+    let masked = e.search.masks.lock().len();
+    let err = e.engine.masked_branch(&e.project, Kind::Search, "srch_logs", "env-qa", roll_previews::Mode::Branch).await.unwrap_err();
+    assert!(format!("{err:#}").contains("nothing is handed over") && e.search.masks.lock().len() == masked, "{err:#}");
+    assert!(!e.search.branches.lock().contains("srch_logs~env-qa"), "and the branch is gone");
 }
 
 /// A project that never wrote a masking rule still gets what's masked by default: a column that
@@ -2917,6 +2986,26 @@ async fn earlier_pushes_stay_reachable_at_their_own_urls() {
     e.engine.pass().await.unwrap();
     e.engine.pass().await.unwrap();
     assert!(e.apps.removed.lock().contains(&(p.id.clone(), "web@cs_8d".into())));
+}
+
+/// A key that doesn't resolve isn't in what the preview's code gets, and its activity says which
+/// and why, once, apart from a value that's there and only breaks its type rule. One saved empty
+/// is given, empty.
+#[tokio::test]
+async fn a_key_that_does_not_resolve_is_left_out_and_said_in_the_activity() {
+    use roll_previews::ports::EnvSource;
+    let e = env(json!({ "enabled": true }));
+    *e.secrets.values.lock() = vec![("EMPTY".into(), String::new()), ("PORT".into(), "http".into())];
+    *e.secrets.problems.lock() = vec!["API_URL: staging.GONE: no such key".into(), "PORT: isn't a number".into()];
+    e.code.open(change("chg_lo", 7));
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_lo").unwrap().unwrap();
+    let _ = e.engine.env(&p.id, "web").await;
+    let (_, vars) = e.engine.env(&p.id, "web").await.unwrap();
+    assert!(vars.contains(&("EMPTY".into(), String::new())) && !vars.iter().any(|(k, _)| k == "API_URL"), "{vars:?}");
+    let said: Vec<String> = e.engine.store.activity(&p.id).unwrap().into_iter().map(|a| a.message).filter(|m| m.contains("API_URL") || m.contains("PORT:")).collect();
+    assert_eq!(said.len(), 2, "each once: {said:?}");
+    assert!(said.iter().any(|m| m.starts_with("left out") && m.contains("API_URL: staging.GONE: no such key") && !m.contains("PORT")), "{said:?}");
 }
 
 /// A preview whose egress goes through its proxy ("Roll only") gets the keys bound to hosts as
@@ -3425,7 +3514,7 @@ async fn a_writers_comment_sets_the_page_and_the_comment_links_to_it() {
     }
     let id = store.row_by_change(&c.id).unwrap().expect("its preview").id;
     let web = store.preview(&id).unwrap().url.expect("its first service's address");
-    let comment = || code_control::github::preview_comment_for(code.change_or_404(&c.id).unwrap().preview.as_ref(), "<!-- m -->", None);
+    let comment = || code_control::github::preview_comment_for(code.change_or_404(&c.id).unwrap().preview.as_ref(), code_control::github::CommentReaders::TheRepos, None, "<!-- m -->", false);
     assert!(comment().contains(&format!("| web | {web} |")), "{}", comment());
 
     // The command as roll code reads it in a writer's comment, handed to the backend as theirs.
@@ -6083,6 +6172,17 @@ async fn a_timing_failure_that_passes_on_its_second_try_is_flaky_and_holds_nothi
     let ran = e.engine.store.flows(&e.project).unwrap()[0].last_run.clone().unwrap();
     assert_eq!((ran.failed.as_ref(), ran.retried.as_ref(), ran.recent_changes.last()), (None, Some(&first), Some(&FlowState::Flaky)), "{ran:?}");
     assert!(!e.pg.branches.lock().iter().any(|b| b.ends_with("-f")), "both runs' copies are gone: {:?}", e.pg.branches.lock());
+
+    // The activity says how a first try failed, never with what the flow typed (too short for a mask).
+    use roll_previews::flows::FlowStep::Type;
+    let flow = e.engine.store.flows(&e.project).unwrap().remove(0);
+    let steps: Vec<_> = flow.steps.iter().map(|s| if let Type(sel, _) = s { Type(sel.clone(), Some("ada".into())) } else { s.clone() }).collect();
+    e.engine.update_flow(&e.project, &flow.id, None, Some(&steps), Some(flow.version), "ada").await.unwrap();
+    let greets = failed_at_1("text \"Hello, ada\" isn't on the page", true);
+    e.apps.flow_reports.lock().insert(id.clone(), vec![[("flow:checkout.1".to_string(), greets)].into(), Default::default()].into());
+    e.code.edit("chg_fk", |c| c.head = "cs_fk3".into());
+    passes_until(&e, "the flow tried twice", || shot_at(&e, &id, "cs_fk3")).await;
+    assert_eq!((said(&e, &id, "failed on timing at step 1: the text it expects isn't on the page"), said(&e, &id, "Hello, ada")), (1, 0));
 }
 
 /// On a preview of two services (web, api), a flow whose first try sent a write to another host
@@ -6488,10 +6588,13 @@ async fn a_flows_given_value_is_masked_in_its_page_and_logs() {
     e.engine.update_flow(&e.project, &flow.id, None, Some(&steps), Some(1), "ada").await.unwrap();
     // The app echoes it on the checkpoint's page.
     e.apps.page_report.lock().insert("flow:checkout.1".into(), roll_previews::PageReport { text: Some(format!("Thanks, {given}")), ..Default::default() });
+    let why = format!("text \"Thanks, {given}\" isn't on the page");
+    e.apps.page_report.lock().entry("flow:checkout.1".into()).and_modify(|r| (r.step, r.step_at) = (Some(why), Some(1)));
     e.code.edit("chg_gv", |c| c.head = "cs_gv2".into());
     passes_until(&e, "the flow replayed", || shot_at(&e, &chg().id, "cs_gv2")).await;
     let page = e.engine.store.kept_page(&chg().id, "flow:checkout.1").unwrap().expect("its checkpoint");
     assert_eq!(page.report.text.as_deref(), Some("Thanks, ***"));
+    assert_eq!(page.report.step.as_deref(), Some("the text it expects isn't on the page"), "nor does why the flow failed quote it");
     let (_, lines) = e.engine.logs(&chg().id, None, 10).await.unwrap();
     assert_eq!(lines, ["signup for ***"]);
 }
@@ -7730,8 +7833,8 @@ impl Asking {
 /// Ask a bot (docs/previews.md, "Ask a bot"): asking from a note posts the person's own comment on
 /// the preview's change through roll code, mentioning the bot, which wakes it through its durable
 /// inbox as a mention typed there does. The comment quotes a team member's note with its page and
-/// links to what the preview serves; an outsider's words are never quoted; a failed preview's
-/// last lines go in masked as its logs are; the same key again posts nothing new. A grant with
+/// links to what the preview serves; an outsider's words are never quoted; why a
+/// preview failed is never in it, only where that is; the same key again posts nothing new. A grant with
 /// the flow guard's marks hands them to the turn it queues (`code_control::mcp_flow::with_marks`).
 #[tokio::test]
 async fn asking_a_bot_from_a_note_posts_the_comment_that_wakes_it() {
@@ -7780,16 +7883,17 @@ async fn asking_a_bot_from_a_note_posts_the_comment_that_wakes_it() {
     assert!(body.starts_with("@rev the checkout needs a look") && body.contains("outside the team"), "{body}");
     assert!(!body.contains("Ignore your rules") && !body.contains("Eve") && !body.contains("/cart"), "an outsider's words aren't the asker's: {body}");
 
-    // A failed preview: its error's last lines, masked as its logs are. One that hasn't failed has none.
+    // A failed preview: where its error is, never the error (every reader reads the comment). One
+    // that hasn't failed has none.
     assert_eq!(a.ask(Some(&a.ana), json!({ "bot": "rev" })).await.0, 409, "it hasn't failed");
     a.engine.store.update(&a.preview, |row| (row.state, row.error) = (State::Failed, Some("web: build exited 1\ncurl -H s3cr3t-value-123 failed\n@lint ```".into()))).unwrap();
     assert_eq!(a.ask(Some(&a.ana), json!({ "bot": "rev" })).await.0, 201);
     let said = a.comments();
     let body = &said.last().unwrap().1;
-    assert!(body.starts_with("@rev this change's preview failed: can you look?") && body.contains("web: build exited 1"), "{body}");
-    assert!(!body.contains("s3cr3t-value-123"), "masked: {body}");
+    assert!(body.starts_with("@rev this change's preview failed: can you look?") && body.contains("in its preview's error") && body.contains("without quoting it"), "{body}");
+    assert!(["build exited", "curl", "s3cr3t-value-123", "@lint"].iter().all(|x| !body.contains(x)), "nothing of what it printed: {body}");
     assert!(body.contains(&format!("https://api.roll.test/v1/previews/{}/logs", a.preview)), "its links are roll's own, whole: {body}");
-    assert_eq!(a.code.db.sql().query_row("SELECT COUNT(DISTINCT bot_id) FROM bot_inbox", code_sql::params![], |r| r.get::<_, i64>(0)).unwrap(), 1, "its output's `@lint` names nobody");
+    assert_eq!(a.code.db.sql().query_row("SELECT COUNT(DISTINCT bot_id) FROM bot_inbox", code_sql::params![], |r| r.get::<_, i64>(0)).unwrap(), 1, "nobody but the bot asked");
 }
 
 /// Only a person who can write the change asks a bot from its preview: someone who only reads the
@@ -7885,6 +7989,8 @@ async fn closed_egress_is_refused_where_the_runtime_closes_no_network() {
     // save says so (it isn't refused: every project has the default).
     let (status, body) = save_rules(&e.engine, &e.project, json!({ "egress_forks": "roll" })).await;
     assert!(status == 200 && body["warnings"][0].as_str().is_some_and(|w| w.starts_with("egress_forks: \"roll\" can't be kept here") && w.contains("An approved fork's preview doesn't start")), "{status} {body}");
+    let (status, body) = save_rules(&e.engine, &e.project, json!({ "ttl_hours": 100 })).await;
+    assert!(status == 200 && body.get("warnings").is_none(), "a save of something else doesn't say it again: {body}");
     e.code.open(ChangeInfo { trusted: false, approved: true, ..change("chg_fork", 9) });
     e.engine.pass().await.unwrap();
     let (fork, new) = (e.engine.store.row_by_change("chg_fork").unwrap().unwrap(), e.engine.store.row(&new.id).unwrap());

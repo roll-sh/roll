@@ -2,6 +2,7 @@
 //! (docs/permissions.md, docs/mcp.md), and the parts of `roll access …` that read and change
 //! access (who-can, policy, audit, sinks; their old names under `token` and `mcp` still work).
 
+use crate::mcp_upstream::line;
 use crate::{Api, ago, s};
 use anyhow::{Context, bail};
 use clap::{Args, Subcommand, ValueEnum};
@@ -917,9 +918,12 @@ pub enum Mcp {
         #[arg(long)]
         all: bool,
     },
-    /// Approve a request: it runs.
+    /// Approve a request: it runs. Prints the whole request first, then asks.
     Approve {
         id: String,
+        /// Don't ask: print the request, then approve it.
+        #[arg(long)]
+        yes: bool,
         /// Also allow the same action on the same resource without asking: 1h, 8h, 1d, 7d, 30d or
         /// always.
         #[arg(long, value_parser = ["1h", "8h", "1d", "7d", "30d", "always"])]
@@ -1776,8 +1780,12 @@ pub async fn token(api: &Api, json_out: bool, cmd: Token, credential: &Credentia
                 return Ok(());
             }
             let list = answer["tokens"].as_array().cloned().unwrap_or_default();
-            if list.is_empty() {
+            let policy = answer["policy"].as_array().cloned().unwrap_or_default();
+            if list.is_empty() && policy.is_empty() {
                 println!("nothing needs attention");
+            }
+            for e in &policy {
+                println!("policy {}[{}] doesn't do what it says: {}: change it in the policy (roll access policy)", s(&e["list"]), e["index"], s(&e["why"]));
             }
             // Narrower rules are the hourly scan's, so they say when it ran.
             let scanned = when(&answer["computed_at"]);
@@ -1790,6 +1798,8 @@ pub async fn token(api: &Api, json_out: bool, cmd: Token, credential: &Credentia
                         "expire" => format!("roll token edit {} --expires 30d", s(&c["grant"]["id"])),
                         "limit_addresses" => format!("roll token edit {} --ip <cidr>", s(&c["grant"]["id"])),
                         "limit_rate" => format!("roll token edit {} --rate <n>", s(&c["grant"]["id"])),
+                        // The whole rule set is replaced, so it's named as it stands.
+                        "edit" => format!("roll token show {}, then roll token edit {} with the rules it should have", s(&c["grant"]["id"]), s(&c["grant"]["id"])),
                         "rotate_client" => "roll token client list, then roll token client rotate <mcl_…> --github owner/repo (or --public-key key.pub.pem)".to_string(),
                         // Its issuer is shared: the new identity names one project or repository.
                         "rotate_identity" => "roll token client list, then roll token client rotate <mcl_…> --issuer <its issuer> --subject <one project's or repository's subject> (e.g. --issuer https://oidc.circleci.com/org/<org id> --subject 'org/<org id>/project/<project id>/user/*')".to_string(),
@@ -1983,15 +1993,141 @@ pub fn config(client: Client, url: &str, token: Option<&str>) -> String {
     }
 }
 
-fn print_approval(a: &Value) {
-    let tool = a["tool"].as_str().map(|t| format!(" via {t}")).unwrap_or_default();
-    println!("{}  {}  {}{tool}  ({}, {})", s(&a["id"]), s(&a["state"]), s(&a["summary"]), s(&a["grant_name"]), when(&a["created_at"]));
-    if let Some(why) = asked_because(&a["asked_because"]) {
-        println!("  asked because {why}");
+/// A request as whoever decides it reads it, each on a line of its own: what it does, the call with
+/// its query, all that one yes covers, why it asked, and what it sends. Whoever asks picks most of
+/// it, so nothing in it can break a line or hide.
+fn approval_text(a: &Value) -> String {
+    format!("{}\n  {}", about_text(a), sends_text(&a["args"]))
+}
+
+/// [`approval_text`] without what it sends.
+fn about_text(a: &Value) -> String {
+    let text = |k: &str| a[k].as_str().filter(|v| !v.is_empty()).map(line);
+    let tool = text("tool").map(|t| format!(" via {t}")).unwrap_or_default();
+    let query = text("query").map(|q| format!("?{q}")).unwrap_or_default();
+    let mut out = vec![
+        format!("{}  {}  {}{tool}  ({}, {})", s(&a["id"]), s(&a["state"]), line(&s(&a["summary"])), line(&s(&a["grant_name"])), when(&a["created_at"])),
+        format!("{} {}{query}", line(&s(&a["method"])), line(&s(&a["path"]))),
+    ];
+    // The headers that change what it does: those roll has words for stand in the summary already.
+    for c in a["carries"].as_array().into_iter().flatten() {
+        let says = s(&c["says"]);
+        match c["value"].as_str() {
+            Some(v) => out.push(format!("{}: {}", line(&says), spaced(&line(v)))),
+            None if s(&a["summary"]).contains(&says) => {}
+            None => out.push(line(&says)),
+        }
     }
-    if !a["args"].is_null() {
-        println!("  {}", a["args"]);
+    let within = [("environment", "environment"), ("scope_path", "folder"), ("scope_index", "index"), ("scope_key", "key")];
+    let within: Vec<_> = within.iter().filter_map(|(k, word)| Some(format!("{word} {}", text(k)?))).collect();
+    if !within.is_empty() {
+        out.push(format!("in {}", within.join(", ")));
     }
+    // What it needs besides, as the exact rules a yes gives for it.
+    for rule in [&a["also"]].into_iter().chain(a["also_more"].as_array().into_iter().flatten()).filter(|r| !r.is_null()) {
+        out.push(format!("one yes also covers {}", rule_text(rule)));
+    }
+    out.extend(text("flow").map(|w| format!("flow guard: {w}. Approving lets this destination through for an hour.")));
+    out.extend(text("unusual").map(|w| format!("unusual: {w}. Approving lets it through for the rest of the day.")));
+    out.extend(asked_because(&a["asked_because"]).map(|why| format!("asked because {why}")));
+    out.join("\n  ")
+}
+
+/// What a request sends, whole.
+fn sends_text(args: &Value) -> String {
+    if args.is_null() {
+        return "it sends nothing".into();
+    }
+    format!("it sends {}", spaced(&crate::mcp_upstream::json_text(args).replace('\n', "\n  ")))
+}
+
+/// Text with a long run of spaces, which would push what follows it out of sight, said:
+/// `[5000 spaces]`.
+fn spaced(text: &str) -> String {
+    const GAP: usize = 80;
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(|c: char| c != '\n' && c.is_whitespace()) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let end = rest.find(|c: char| c == '\n' || !c.is_whitespace()).unwrap_or(rest.len());
+        let n = rest[..end].chars().count();
+        if n < GAP { out.push_str(&rest[..end]) } else { out.push_str(&format!("[{n} spaces]")) }
+        rest = &rest[end..];
+    }
+    out + rest
+}
+
+/// A rule in a line: "reveal secrets prj_x (environments [\"production\"])", with every limit it has.
+fn rule_text(r: &Value) -> String {
+    let actions = r["actions"].as_object().map(|a| a.keys().cloned().collect::<Vec<_>>().join(" and ")).unwrap_or_default();
+    let which = match r["resources"].as_array() {
+        Some(l) => l.iter().map(|x| x["id"].as_str().filter(|_| x.as_object().is_some_and(|o| o.len() == 1)).map_or_else(|| x.to_string(), str::to_string)).collect::<Vec<_>>().join(", "),
+        None => "(all of it)".into(),
+    };
+    let limits: Vec<String> = r.as_object().into_iter().flatten().filter(|(k, v)| !matches!(k.as_str(), "product" | "actions" | "resources") && !v.is_null()).map(|(k, v)| format!("{k} {v}")).collect();
+    let limits = if limits.is_empty() { String::new() } else { format!(" ({})", limits.join(", ")) };
+    line(&format!("{actions} {} {which}{limits}", s(&r["product"])))
+}
+
+/// Why a request can't be shown whole: roll keeps the start of a long text or list, and only the
+/// size of a body that isn't JSON (`roll_access::redact`). A secret isn't that: it's `[redacted]`
+/// where it stands, for everyone who decides.
+fn unshown(args: &Value) -> Option<String> {
+    let size = args.as_object().filter(|o| o.len() == 1).and_then(|o| o.get("bytes")?.as_u64());
+    match size {
+        Some(n) => Some(format!("roll kept only the size of what it sends ({n} bytes)")),
+        None => lost(args).then(|| "roll kept only a part of what it sends (cut where it says …)".into()),
+    }
+}
+
+fn lost(v: &Value) -> bool {
+    // As many as roll keeps: an older roll didn't say that there were more.
+    const KEPT: usize = 100;
+    match v {
+        Value::String(x) => x == "…" || x.contains("… (") && x.ends_with(" bytes)") || x.starts_with("… (") && x.ends_with(" more)"),
+        Value::Array(l) => l.len() >= KEPT || l.iter().any(lost),
+        Value::Object(o) => o.len() >= KEPT || o.iter().any(|(k, x)| k == "…" || lost(x)),
+        _ => false,
+    }
+}
+
+/// `roll mcp approve`: nobody says yes to what they weren't shown. The request is printed whole and
+/// asked about; one that can't be is decided on the dashboard. Without a terminal there's nobody
+/// to ask, and it's printed all the same.
+async fn approve(api: &Api, json_out: bool, id: &str, remember: Option<String>, yes: bool) -> anyhow::Result<()> {
+    let at = format!("/v1/access/approvals/{}", urlencoding::encode(id));
+    let a = api.get(&at).await?;
+    let mut shown = approval_text(&a);
+    // A long one leaves only its end on the screen: what it does is said again under it.
+    if shown.len() > 1500 || shown.lines().count() > 20 {
+        shown = format!("{shown}\n\n{}", about_text(&a));
+    }
+    // `--json` keeps stdout for the answer.
+    if json_out { eprintln!("{shown}") } else { println!("{shown}") }
+    if a["state"] != "pending" {
+        bail!("{id} is {}: there's nothing to approve", s(&a["state"]));
+    }
+    if let Some(why) = unshown(&a["args"]) {
+        bail!("not approved: {why}, so decide it in the dashboard: {}/approvals?id={}", crate::mcp_upstream::dashboard(api), urlencoding::encode(id));
+    }
+    if !yes && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        let same = if a["also"].is_null() { "the same action on the same resource" } else { "the same action on the same resource and all that one yes covers" };
+        let after = match remember.as_deref() {
+            Some("always") => format!(", and {same} from now on without asking"),
+            Some(r) => format!(", and {same} without asking for a while ({r})"),
+            None => String::new(),
+        };
+        if !crate::mcp_adopt::ask(&format!("Approve \"{}\" for {}{after}?", line(&s(&a["summary"])), line(&s(&a["grant_name"]))))? {
+            bail!("not approved: it still waits");
+        }
+    }
+    let body = remember.map_or_else(|| json!({}), |r| json!({ "remember": r }));
+    let a = api.post(&format!("{at}/approve"), body).await?;
+    // Where roll's policy wants more than one person's.
+    let done = if a["state"] == "pending" { "your yes is in, and it waits for another person's" } else { "approved" };
+    if json_out { println!("{}", serde_json::to_string_pretty(&a)?) } else { println!("{done}: {}", line(&s(&a["summary"]))) }
+    Ok(())
 }
 
 /// An approval's `asked_because` in words (docs/permissions.md, "Why it asked"), naming the
@@ -2098,14 +2234,10 @@ pub async fn mcp(api: &Api, json_out: bool, cmd: Mcp) -> anyhow::Result<()> {
                 println!("nothing waits for you");
             }
             for a in &list {
-                print_approval(a);
+                println!("{}", approval_text(a));
             }
         }
-        Mcp::Approve { id, remember } => {
-            let body = remember.map_or_else(|| json!({}), |r| json!({ "remember": r }));
-            let a = api.post(&format!("/v1/access/approvals/{id}/approve"), body).await?;
-            if json_out { println!("{}", serde_json::to_string_pretty(&a)?) } else { println!("approved: {}", s(&a["summary"])) }
-        }
+        Mcp::Approve { id, yes, remember } => approve(api, json_out, &id, remember, yes).await?,
         Mcp::Deny { id, reason } => {
             let a = api.post(&format!("/v1/access/approvals/{id}/deny"), json!({ "reason": reason })).await?;
             if json_out { println!("{}", serde_json::to_string_pretty(&a)?) } else { println!("denied: {}", s(&a["summary"])) }

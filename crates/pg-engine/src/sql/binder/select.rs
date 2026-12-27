@@ -1278,15 +1278,46 @@ impl Binder<'_, '_> {
                 }
                 _ => plan,
             };
+            // (transformSetOperationTree: a set operation with an ORDER BY, LIMIT or WITH of its
+            // own is a leaf.)
+            let mut plan = plan;
+            let limited = n.limit_count.is_some() || n.limit_offset.is_some();
+            let below = match &mut plan {
+                Plan::SetOp { tree: Some(t), .. } | Plan::Append { inh: None, tree: Some(t), .. }
+                    if nested && n.with_clause.is_none() && n.sort_clause.is_empty() && !limited =>
+                {
+                    let t = Arc::make_mut(t);
+                    t.nested = true;
+                    (t.others.clone(), t.barred.clone())
+                }
+                plan => {
+                    // (A leaf made a level of its own already, "*SELECT* n".)
+                    let level: &Plan = match plan {
+                        Plan::Barrier { input, alias, .. } if alias.starts_with("*SELECT* ") => input,
+                        p => p,
+                    };
+                    let distinct_on = n.distinct_clause.iter().any(|d| d.node.is_some());
+                    let closed = limited || grouping_sets_subquery(level);
+                    let mut barred = optimize::unsafe_outputs(level);
+                    barred.resize(cols.len(), false);
+                    let on = distinct_on.then(|| optimize::distinct_on_unsafe(level)).flatten();
+                    for (i, b) in barred.iter_mut().enumerate() {
+                        *b |= closed
+                            || on.as_ref().is_some_and(|u| u.get(i) == Some(&true))
+                            || optimize::window_unsafe(level).is_some_and(|u| u.get(i) == Some(&true));
+                    }
+                    (Vec::new(), barred)
+                }
+            };
             // (A leaf query not made a level of its own yet: its number and ORDER BY's
             // length, for one its columns' coercion makes one.)
             let leaf_level = index
                 .filter(|_| !matches!(plan, Plan::Barrier { .. }))
                 .map(|i| (i, (!n.sort_clause.is_empty()).then_some(n.sort_clause.len())));
-            Ok::<_, Error>((plan, cols, leaf_level))
+            Ok::<_, Error>((plan, cols, leaf_level, below))
         };
-        let (lp, lcols, llevel) = leaf(self, s.larg.as_deref().unwrap())?;
-        let (rp, rcols, rlevel) = leaf(self, s.rarg.as_deref().unwrap())?;
+        let (lp, lcols, llevel, lbelow) = leaf(self, s.larg.as_deref().unwrap())?;
+        let (rp, rcols, rlevel, rbelow) = leaf(self, s.rarg.as_deref().unwrap())?;
         if lcols.len() != rcols.len() {
             // (At the right query's first target, as written.)
             let r = s.rarg.as_deref().unwrap();
@@ -1329,6 +1360,11 @@ impl Binder<'_, '_> {
         if !lcols.iter().zip(&types).all(|(c, t)| same(c, t)) || !rcols.iter().zip(&types).all(|(c, t)| same(c, t)) {
             self.setop_coerced = true;
         }
+        let set = |v: &[bool], i: usize| v.get(i) == Some(&true);
+        let other = |cols: &[OutCol], below: &[bool], i: usize| set(below, i) || !same(&cols[i], &types[i]);
+        let others = (0..types.len()).map(|i| other(&lcols, &lbelow.0, i) || other(&rcols, &rbelow.0, i)).collect();
+        let barred = (0..types.len()).map(|i| set(&lbelow.1, i) || set(&rbelow.1, i)).collect();
+        let tree = Some(Arc::new(crate::sql::plan::SetTree { nested: false, others, barred }));
         let lp = self.coerce_setop_leaf(lp, &lcols, &types, llevel)?;
         let rp = self.coerce_setop_leaf(rp, &rcols, &types, rlevel)?;
         // The output collations (select_common_collation): differing explicit ones are an
@@ -1415,6 +1451,7 @@ impl Binder<'_, '_> {
                 inh: None,
                 alias: None,
                 pw: None,
+                tree,
             }
         } else {
             // Columns under a nondeterministic collation compare by it.
@@ -1433,10 +1470,10 @@ impl Binder<'_, '_> {
                 .collect();
             let (mut left, mut right) = (Arc::new(lp), Arc::new(rp));
             // generate_nonunion_paths: INTERSECT puts the input with fewer groups first.
-            if kind == SetOpKind::Intersect
+            let turned = kind == SetOpKind::Intersect
                 && !self.deparse
-                && crate::sql::explain::setop_shape(&left, &right, true, self.ctx).0
-            {
+                && crate::sql::explain::setop_shape(&left, &right, true, self.ctx).0;
+            if turned {
                 std::mem::swap(&mut left, &mut right);
             }
             Plan::SetOp {
@@ -1450,6 +1487,8 @@ impl Binder<'_, '_> {
                     Vec::new()
                 },
                 sub: None,
+                turned,
+                tree,
             }
         };
         Ok((plan, cols))
@@ -1906,6 +1945,8 @@ impl Binder<'_, '_> {
 
     fn bind_simple_select(&mut self, s: &pb::SelectStmt) -> Result<(Plan, Vec<OutCol>)> {
         let keep_unknown = std::mem::take(&mut self.keep_unknown);
+        let as_written = !s.group_clause.is_empty() || !s.distinct_clause.is_empty();
+        self.level().st.as_written = as_written;
         // Named windows.
         for w in &s.window_clause {
             if let Some(NodeEnum::WindowDef(wd)) = inner(w) {
@@ -1978,6 +2019,7 @@ impl Binder<'_, '_> {
                 }
             };
             let pred = self.simplify_where(pred);
+            optimize::mark_gates(&pred);
             let (src, parts) = if self.deparse {
                 (Vec::new(), Vec::new())
             } else {
@@ -2084,7 +2126,9 @@ impl Binder<'_, '_> {
         let having = match s.having_clause.as_deref() {
             Some(h) => {
                 let e = self.in_clause(Clause::Having, |b| b.bind_expr(h))?;
-                Some(self.coerce_bool_at(e, "HAVING", h)?)
+                let e = self.coerce_bool_at(e, "HAVING", h)?;
+                optimize::mark_gates(&e);
+                Some(e)
             }
             None => None,
         };
@@ -2746,6 +2790,7 @@ impl Binder<'_, '_> {
                         inh: None,
                         alias: None,
                         pw: None,
+                        tree: None,
                     }
                 } else {
                     one
@@ -3249,6 +3294,9 @@ impl Binder<'_, '_> {
         // Access paths by cost, now that the level's quals, order and limit are known.
         // (A FROM subquery planned apart: by the query above, `Planner::walk`.)
         let mut plan = plan;
+        if as_written && !self.late_exists.is_empty() {
+            super::fold::strip_late(&mut plan, &mut self.late_exists);
+        }
         if self.defer_level == Some(self.levels.len()) && !self.deparse {
             // (A FROM subquery's own locking clause over its outer join is checked as its
             // level is planned: `SELECT ... FROM (SELECT ... LEFT JOIN ... FOR UPDATE) s`,
@@ -5351,6 +5399,11 @@ impl Binder<'_, '_> {
                     rel.shown = Some(written.clone().unwrap_or_else(|| v.name.clone()));
                 }
                 self.note_rel_ref(rv.location, v.oid, super::refs::RelUse::From, rv.alias.is_some());
+                // (A set operation of its own: a filter that can't go into the arms shows as its Subquery Scan.)
+                let mut plan = plan;
+                if let Plan::SetOp { sub: sub @ None, .. } = &mut plan {
+                    *sub = Some(Arc::new((name.clone(), rel.cols.iter().map(|c| c.name.clone()).collect())));
+                }
                 // A security barrier: the statement's leaky quals stay above its query.
                 let plan = if v.option("security_barrier")
                     && v.storage.is_none()
@@ -6557,15 +6610,6 @@ impl Binder<'_, '_> {
             let l = self.bind_from_item(j.larg.as_deref().unwrap(), locking);
             self.unscanned -= lnever as u32;
             let (mut lp, lscope, mut lparams) = l?;
-            // (Values of the queries around only: read as they are, as the ON clause reads its.)
-            let around = |e: &Expr| {
-                let mut fine = true;
-                e.walk(&mut |x| fine &= !matches!(x, Expr::Col(..) | Expr::Subquery(_)) && !matches!(x, Expr::Outer(1, k, _) if *k >= OUTER_ITEM_MARK));
-                fine && !e.is_volatile()
-            };
-            if !self.deparse && !lparams.is_empty() && lparams.iter().all(around) && !crate::sql::plan::deferred_lateral(&lp) {
-                crate::sql::paths::deepen::without(&mut lp, &std::mem::take(&mut lparams));
-            }
             let mut visible = lscope.clone();
             // (A RIGHT / FULL join's right side can't reference its left one.)
             if matches!(kind, JoinKind::Right | JoinKind::Full) {
@@ -6593,7 +6637,7 @@ impl Binder<'_, '_> {
             self.unscanned += rnever as u32;
             let r = self.bind_from_item(j.rarg.as_deref().unwrap(), locking);
             self.unscanned -= rnever as u32;
-            let (rp, rscope, rparams) = r?;
+            let (mut rp, rscope, mut rparams) = r?;
             // The right side's references to them: the item's parameters after the left
             // side's, renumbered; with them, the enclosing query's values it reads come
             // through the item's parameters too (the join the item is the right side of
@@ -6603,6 +6647,16 @@ impl Binder<'_, '_> {
                 e.walk(&mut |x| hit |= matches!(x, Expr::Outer(1, k, _) if *k >= OUTER_ITEM_MARK));
                 hit
             });
+            // (Values of the queries around only: read as they are, as the ON clause reads its. Not where the right side reads an item
+            // further left: the join runs in a row passed to it then, and these come through that as well.)
+            let around = |e: &Expr| {
+                let mut fine = true;
+                e.walk(&mut |x| fine &= !matches!(x, Expr::Col(..) | Expr::Subquery(_)) && !matches!(x, Expr::Outer(1, k, _) if *k >= OUTER_ITEM_MARK));
+                fine && !e.is_volatile()
+            };
+            if !reads_items && !self.deparse && !lparams.is_empty() && lparams.iter().all(around) && !crate::sql::plan::deferred_lateral(&lp) {
+                crate::sql::paths::deepen::without(&mut lp, &std::mem::take(&mut lparams));
+            }
             // (Where the item has parameters, whatever it reads of the enclosing query comes
             // through them, its ON clause's values too, below.)
             fn slotted(e: Expr, params: &mut Vec<Expr>, outer_vals: &[Expr]) -> Expr {
@@ -6623,6 +6677,13 @@ impl Binder<'_, '_> {
                     })
                 })
                 .unwrap()
+            }
+            // (Either side too that reads the enclosing row by itself, a join whose ON clause does, say: no list of its own till now.)
+            if reads_items && lparams.is_empty() {
+                lparams = listed(&mut lp);
+            }
+            if !lparams.is_empty() && rparams.is_empty() {
+                rparams = listed(&mut rp);
             }
             let rparams: Vec<Expr> = if reads_items || !lparams.is_empty() {
                 rparams.into_iter().map(|e| slotted(e, &mut lparams, &outer_vals)).collect()
@@ -7254,7 +7315,13 @@ fn reassociate_lateral(left: Plan, item: Plan, params: Vec<Expr>) -> std::result
     else {
         return Err(Box::new((left, item, params)));
     };
-    if meta.from_call.is_some() || params.is_empty() {
+    // (A right side's hash key can't read `left`'s row.)
+    let keyed = hash.as_ref().is_some_and(|(_, rk)| rk.iter().any(Expr::has_outer_refs));
+    // (Nor is an item flattened that reads anything but what it is passed: asked before a value is changed.)
+    let known = |p: &Plan| {
+        crate::sql::paths::deepen::read_when_run(p).iter().all(|(k, t)| params.get(*k).is_some_and(|e| Expr::stands_for(e, t)))
+    };
+    if meta.from_call.is_some() || params.is_empty() || keyed || !known(&l) || rparams.is_empty() && !known(&r) {
         return Err(Box::new((
             left,
             Plan::Join { kind, left: l, right: r, cond, hash, params: rparams, nleft: nl, nright: nr, meta },
@@ -7262,7 +7329,11 @@ fn reassociate_lateral(left: Plan, item: Plan, params: Vec<Expr>) -> std::result
         )));
     }
     let na = width(&left);
-    let lp = if crate::exec::reads_enclosing(&l, 0) { params.clone() } else { Vec::new() };
+    // (What each side reads of the item's row by itself, a clause pushed down into it say: the enclosing query's values by their own
+    // places, or passed to it if one is `left`'s.)
+    let (mut l, mut r) = (l, r);
+    let lp = passed_on(Arc::make_mut(&mut l), &params);
+    let direct = if rparams.is_empty() { passed_on(Arc::make_mut(&mut r), &params) } else { Vec::new() };
     let inner = Plan::Join {
         kind: JoinKind::Inner,
         left: Arc::new(left),
@@ -7284,10 +7355,13 @@ fn reassociate_lateral(left: Plan, item: Plan, params: Vec<Expr>) -> std::result
         })
         .unwrap()
     };
-    let rparams: Vec<Expr> = rparams.into_iter().map(lift).collect();
-    let cond = cond.map(|c| c.shift_cols(na as isize));
-    let hash = hash.map(|(lk, rk)| (lk.into_iter().map(|e| e.shift_cols(na as isize)).collect(), rk));
+    let rparams: Vec<Expr> = if rparams.is_empty() { direct } else { rparams.into_iter().map(lift).collect() };
+    // (Its clauses read the values passed to it as well: over the joined row those are `left`'s, or the enclosing query's.)
+    let cond = cond.map(lift);
+    let hash = hash.map(|(lk, rk)| (lk.into_iter().map(lift).collect(), rk));
     let mut meta = meta;
+    meta.ec_written = std::mem::take(&mut meta.ec_written).into_iter().map(lift).collect();
+    meta.on_written = std::mem::take(&mut meta.on_written).into_iter().map(lift).collect();
     meta.kept = meta.kept.iter().map(|c| c + na).collect();
     meta.pushed = meta.pushed.iter().map(|c| c + na).collect();
     Ok(Plan::Join {
@@ -7301,6 +7375,28 @@ fn reassociate_lateral(left: Plan, item: Plan, params: Vec<Expr>) -> std::result
         nright: nr,
         meta,
     })
+}
+
+/// The values of the enclosing row plan `p` reads by itself, as the list of an item that is passed them: it reads that from now on.
+fn listed(p: &mut Plan) -> Vec<Expr> {
+    crate::sql::paths::deepen::listed(p).into_iter().map(|(k, t)| Expr::Outer(1, k, t)).collect()
+}
+
+/// Plan `p`, which reads the row its item is passed (`params`), where that row is gone: the parameters it needs from now on, none when
+/// all it read are the enclosing query's values, which it then reads itself.
+fn passed_on(p: &mut Plan, params: &[Expr]) -> Vec<Expr> {
+    use crate::sql::paths::deepen;
+    // (None: a value of a row that went before, in a clause kept as it was written, which nothing runs: `reassociate_lateral` asked.)
+    let read = deepen::listed(p);
+    let vals: Vec<Option<&Expr>> = read.iter().map(|(k, t)| params.get(*k).filter(|e| Expr::stands_for(e, t))).collect();
+    if vals.iter().flatten().any(|e| !matches!(e, Expr::Outer(1, ..))) {
+        return vals.iter().zip(&read).map(|(e, (_, t))| e.cloned().unwrap_or(Expr::Const(Value::Null, t.clone()))).collect();
+    }
+    deepen::placed(p, &|i| match vals[i] {
+        Some(Expr::Outer(_, k, _)) => *k,
+        _ => read[i].0,
+    });
+    Vec::new()
 }
 
 /// A FROM item left of a join, as its right side's LATERAL references read it before the
@@ -8655,7 +8751,7 @@ fn safe_append_member(s: &pb::SelectStmt) -> bool {
             .any(|f| matches!(f.node.as_ref(), Some(pg_query::NodeEnum::JoinExpr(_))))
 }
 
-pub(super) fn grouping_sets_subquery(p: &Plan) -> bool {
+pub(crate) fn grouping_sets_subquery(p: &Plan) -> bool {
     match p {
         Plan::Project { input, .. }
         | Plan::Sort { input, .. }

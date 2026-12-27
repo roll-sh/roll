@@ -277,6 +277,14 @@ impl ReplicationRule {
         dest_key(&self.destination, self.target.as_deref())
     }
 
+    /// Whether it sends only what `was`, the rule of its id before, sent: nothing but its priority
+    /// or the form its filter was given in changed, or it was turned off.
+    fn sends_as(&self, was: &ReplicationRule) -> bool {
+        let tags = |r: &ReplicationRule| r.filter.iter().flat_map(|f| f.tags.clone()).collect::<std::collections::BTreeSet<_>>();
+        let alike = |r: &ReplicationRule| ReplicationRule { priority: None, enabled: false, legacy_prefix: None, filter: None, delete_markers: r.replicates_markers(), ..r.clone() };
+        (was.enabled || !self.enabled) && alike(self) == alike(was) && self.prefix() == was.prefix() && tags(self) == tags(was)
+    }
+
     /// Replication Time Control (`Destination` `ReplicationTime` `Enabled`).
     pub fn replication_time(&self) -> bool {
         enabled_section(self.destination_extra.as_deref(), "ReplicationTime")
@@ -329,7 +337,49 @@ pub fn dest_key(bucket: &str, target: Option<&str>) -> String {
     }
 }
 
+/// Whether bucket `to` can hold replicas of `source`'s versions: it's there, has versioning, and
+/// Object Lock when the source does.
+pub(crate) fn can_hold_replicas(c: &Connection, source: &crate::store::BucketRow, to: &str) -> Result<()> {
+    let d = match find_bucket(c, to) {
+        Ok(d) => d,
+        Err(StoreError::NoSuchBucket(_)) => return Err(StoreError::InvalidRequest(format!("Destination bucket must exist: {to}"))),
+        Err(e) => return Err(e),
+    };
+    if Mode::of(&d) != Mode::Enabled {
+        return Err(StoreError::InvalidRequest(format!("Destination bucket must have versioning enabled: {to}")));
+    }
+    // As on S3: a source with Object Lock replicates retention and legal holds, so its
+    // destinations need Object Lock too.
+    if source.object_lock.is_some() && d.object_lock.is_none() {
+        return Err(StoreError::InvalidRequest(format!("Destination bucket must have Object Lock enabled when the source bucket has it: {to}")));
+    }
+    Ok(())
+}
+
 impl ReplicationConfig {
+    /// Give a rule without an ID the one of its like in `was`, the configuration before: it's that
+    /// rule put again, not a new one.
+    pub fn keep_ids(&mut self, was: &ReplicationConfig) {
+        for i in 0..self.rules.len() {
+            let r = &self.rules[i];
+            if !r.id.is_empty() {
+                continue;
+            }
+            let like = |o: &ReplicationRule| (r.target.is_none() || r.target == o.target) && ReplicationRule { id: String::new(), target: r.target.clone(), ..o.clone() } == *r;
+            let id = was.rules.iter().find(|o| like(o) && !self.rules.iter().any(|n| n.id == o.id)).map(|o| o.id.clone());
+            if let Some(id) = id {
+                self.rules[i].id = id;
+            }
+        }
+    }
+
+    /// The rules that send something `was` (the configuration before) didn't: new ones, changed
+    /// ones and ones turned on. All of them when the role changed: they send as it.
+    pub fn sends_anew<'a>(&'a self, was: Option<&'a ReplicationConfig>) -> impl Iterator<Item = &'a ReplicationRule> {
+        let was = was.filter(|w| w.role == self.role);
+        self.rules.iter().filter(move |r| !was.is_some_and(|w| w.rules.iter().any(|o| o.id == r.id && r.sends_as(o))))
+    }
+
     pub fn validate(&mut self, source: &str) -> Result<(), String> {
         if self.rules.is_empty() {
             return Err("a replication configuration needs at least one rule".into());
@@ -360,6 +410,9 @@ impl ReplicationConfig {
             }
             if r.destination.is_empty() {
                 return Err("every rule needs a destination bucket".into());
+            }
+            if r.prefix().len() > crate::validate::MAX_KEY_BYTES {
+                return Err(format!("a rule's prefix is at most {} bytes, as a key is", crate::validate::MAX_KEY_BYTES));
             }
             if r.destination == source && r.target.is_none() {
                 return Err("Destination bucket cannot be the same as the source bucket.".into());
@@ -972,10 +1025,28 @@ impl Store {
     /// transaction). Rules with `ExistingObjectReplication` start a backfill of the versions
     /// already there.
     pub async fn set_replication(&self, bucket: &str, cfg: Option<&ReplicationConfig>) -> Result<()> {
+        self.put_replication(bucket, cfg, None).await
+    }
+
+    /// [`Store::set_replication`], keeping who set the rules that send something new
+    /// ([`ReplicationConfig::sends_anew`]).
+    pub async fn set_replication_by(&self, bucket: &str, cfg: &ReplicationConfig, by: &crate::Setter) -> Result<()> {
+        self.put_replication(bucket, Some(cfg), Some(by)).await
+    }
+
+    async fn put_replication(&self, bucket: &str, cfg: Option<&ReplicationConfig>, by: Option<&crate::Setter>) -> Result<()> {
         let now = self.now();
         self.write(|c| {
             let b = find_bucket(c, bucket)?;
+            let stored = crate::config::bucket_config_row(c, &b.id, kind::REPLICATION, "")?;
+            if let Some(by) = by {
+                crate::setters::unmoved(by, &stored)?;
+            }
+            // One that no longer parses counts as none.
+            let was: Option<ReplicationConfig> = stored.and_then(|v| serde_json::from_str(&v).ok());
+            crate::setters::save_rules(c, &b.id, was.as_ref(), cfg, by, now)?;
             let Some(cfg) = cfg else {
+                crate::sends::save(c, &b.id, kind::REPLICATION, "", None)?;
                 c.execute("DELETE FROM bucket_config WHERE bucket_id = ?1 AND kind = ?2 AND id = ''", params![b.id, kind::REPLICATION])?;
                 return Ok(());
             };
@@ -991,20 +1062,9 @@ impl Store {
                     }
                     continue;
                 }
-                let d = match find_bucket(c, &r.destination) {
-                    Ok(d) => d,
-                    Err(StoreError::NoSuchBucket(_)) => return Err(StoreError::InvalidRequest(format!("Destination bucket must exist: {}", r.destination))),
-                    Err(e) => return Err(e),
-                };
-                if Mode::of(&d) != Mode::Enabled {
-                    return Err(StoreError::InvalidRequest(format!("Destination bucket must have versioning enabled: {}", r.destination)));
-                }
-                // As on S3: a source with Object Lock replicates retention and legal holds,
-                // so its destinations need Object Lock too.
-                if b.object_lock.is_some() && d.object_lock.is_none() {
-                    return Err(StoreError::InvalidRequest(format!("Destination bucket must have Object Lock enabled when the source bucket has it: {}", r.destination)));
-                }
+                can_hold_replicas(c, &b, &r.destination)?;
             }
+            crate::sends::save(c, &b.id, kind::REPLICATION, "", Some(&rows::json(cfg)?))?;
             c.execute(
                 "INSERT INTO bucket_config (bucket_id, kind, id, value) VALUES (?1, ?2, '', ?3) ON CONFLICT (bucket_id, kind, id) DO UPDATE SET value = excluded.value",
                 params![b.id, kind::REPLICATION, rows::json(cfg)?],
@@ -1157,7 +1217,21 @@ impl Store {
     /// reference, no bytes copied) and keeps its version id, at its place in the destination's
     /// history. One durable transaction also sets both statuses and deletes the row, so a
     /// replica is written once however often this runs. An error means "try again".
-    pub async fn replicate(&self, ev: &PendingEvent) -> Result<Replicated> {
+    ///
+    /// `asked`: the id of the bucket that was asked and takes it (`None`: there was none). If
+    /// another has the name by now, that's an error too, and it's asked the next time.
+    pub async fn replicate(&self, ev: &PendingEvent, asked: Option<&str>) -> Result<Replicated> {
+        self.apply_replica(ev, Ok(asked)).await
+    }
+
+    /// End a [`REPLICATE`] row whose destination doesn't take the replica: nothing is written
+    /// there, and the version is `FAILED` for `why`.
+    pub async fn refuse_replica(&self, ev: &PendingEvent, why: &str) -> Result<Replicated> {
+        self.apply_replica(ev, Err(why)).await
+    }
+
+    /// `asked`: the bucket that takes it, or why none does.
+    async fn apply_replica(&self, ev: &PendingEvent, asked: std::result::Result<Option<&str>, &str>) -> Result<Replicated> {
         let task: ReplicateTask = serde_json::from_str(&ev.body)?;
         if task.target.is_some() {
             // Its bytes have to move: `s3-server` copies them, then calls
@@ -1189,11 +1263,21 @@ impl Store {
                     rtc_finished(c, &src, ev, &task, Some(&row), false, now)?;
                     Ok(Replicated::Failed(why))
                 };
+                let asked = match asked {
+                    Ok(id) => id,
+                    Err(why) => return failed(why.to_string()),
+                };
                 let dest = match find_bucket(c, &task.destination) {
                     Ok(d) => d,
                     Err(StoreError::NoSuchBucket(_)) => return failed(format!("DstBucketNotFound: the destination bucket {} doesn't exist", task.destination)),
                     Err(e) => return Err(e),
                 };
+                if let Some(why) = crate::sends::refused(c, &src.id, kind::REPLICATION, "", (&dest.name, &dest.id, dest.created_at), ev.created_at)? {
+                    return failed(format!("DstBucketNotFound: {}", why.says(&dest.name)));
+                }
+                if asked != Some(dest.id.as_str()) {
+                    return Err(StoreError::Conflict(format!("another bucket is called {} since it was asked", task.destination)));
+                }
                 if Mode::of(&dest) != Mode::Enabled {
                     return failed(format!("DstBucketUnversioned: versioning isn't enabled on the destination bucket {}", task.destination));
                 }
@@ -1779,6 +1863,10 @@ mod tests {
         c.rules[1].priority = Some(2);
         c.validate("src").unwrap();
         assert!(c.validate("dst").unwrap_err().contains("same as the source"));
+        c.rules[0].filter = Some(RuleFilter { prefix: Some("x".repeat(1025)), ..Default::default() });
+        assert!(c.validate("src").unwrap_err().contains("at most 1024 bytes"));
+        c.rules[0].filter = Some(RuleFilter { prefix: Some("x".repeat(1024)), ..Default::default() });
+        c.validate("src").unwrap();
         let mut tags = BTreeMap::new();
         let r = ReplicationRule { filter: Some(RuleFilter { prefix: Some("a/".into()), tags: vec![("k".into(), "v".into())], and: true }), ..rule("x", None) };
         assert!(!r.matches("a/1", &tags));

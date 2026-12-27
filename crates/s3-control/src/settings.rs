@@ -4,9 +4,11 @@
 //! anything is applied ([`Control::prepare_settings`], then [`Control::apply_settings`]).
 
 use crate::control::{Control, ControlError, Result};
+use s3_server::sends::By;
 use s3_store::config::kind;
 use s3_store::events::{BACKFILL, NOTIFY, REPLICATE};
-use s3_store::{Bucket, PublicAccessBlock, ReplicationConfig, ReplicationRule, RuleFilter, StoreError, WebsiteConfig};
+use s3_store::sends::NotSent;
+use s3_store::{Bucket, PublicAccessBlock, ReplicationConfig, ReplicationRule, RuleFilter, Setter, StoreError, WebsiteConfig};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -49,6 +51,20 @@ pub(crate) struct SettingsPatch {
     /// Allowed media types (`image/*` wildcards); `null` (or `[]`) removes them.
     #[serde(default, deserialize_with = "present_value")]
     pub allowed_mime_types: Option<Value>,
+    /// Send what a setting sent to an earlier bucket to the one that has its name now.
+    #[serde(default)]
+    pub send_to_new: Option<SendToNew>,
+}
+
+/// An entry of a bucket's `not_sent`, and the bucket the asker saw there.
+#[derive(Deserialize)]
+pub(crate) struct SendToNew {
+    pub kind: String,
+    #[serde(default)]
+    pub id: String,
+    pub bucket: String,
+    /// The entry's `now`: another one by then gets nothing.
+    pub now: String,
 }
 
 #[derive(Deserialize)]
@@ -95,7 +111,9 @@ pub(crate) struct WebsitePatch {
 /// Checked settings, ready to apply.
 #[derive(Default)]
 pub(crate) struct Prepared {
-    replication: Option<Option<ReplicationConfig>>,
+    /// With who set it.
+    replication: Option<Option<(ReplicationConfig, Setter)>>,
+    send_to_new: Option<(SendToNew, Setter)>,
     website: Option<Option<WebsiteConfig>>,
     /// The document and the principals it names.
     policy: Option<Option<(String, String)>>,
@@ -181,6 +199,31 @@ impl Control {
         out
     }
 
+    /// `not_sent`: the bucket's settings that send nothing, since the bucket they were made for isn't there
+    /// or doesn't take it. Only when there are any, and `null` when it couldn't be told.
+    pub(crate) fn not_sent_view(&self, b: &Bucket, not: std::result::Result<Vec<NotSent>, StoreError>, v: &mut Value) {
+        let not = match not {
+            Ok(not) if not.is_empty() => return,
+            Ok(not) => not,
+            Err(e) => {
+                tracing::warn!(bucket = b.name, error = %e, "storage: couldn't tell which of a bucket's settings send nothing");
+                v["not_sent"] = Value::Null;
+                return;
+            }
+        };
+        v["not_sent"] = not
+            .iter()
+            .map(|n| {
+                let what = match n.kind.as_str() {
+                    kind::LOGGING => "Access logs",
+                    kind::REPLICATION => "Replicas",
+                    _ => "Inventory reports",
+                };
+                json!({ "kind": n.kind, "id": n.id, "bucket": n.bucket, "why": n.why, "now": n.now, "note": format!("{what} aren't sent: {}.", n.why.says(&n.bucket)) })
+            })
+            .collect();
+    }
+
     /// The `replication`, `policy`, `policy_public`, `public_access_block` and `website_url` of
     /// a bucket view, and its notifications backlog.
     pub(crate) fn settings_view(&self, b: &Bucket, v: &mut Value, has_notifications: bool, website: bool) {
@@ -242,8 +285,8 @@ impl Control {
     }
 
     /// Check a PATCH's settings against the bucket as it will be (`versioning` and `public`:
-    /// the same PATCH's).
-    pub(crate) fn prepare_settings(&self, b: &Bucket, versioning: Option<&str>, public: Option<bool>, p: SettingsPatch) -> Result<Prepared> {
+    /// the same PATCH's), and `by`'s rights to the other buckets it names.
+    pub(crate) fn prepare_settings(&self, b: &Bucket, versioning: Option<&str>, public: Option<bool>, p: SettingsPatch, by: &By) -> Result<Prepared> {
         let mut out = Prepared { public_access_block: p.public_access_block, cdn: p.cdn, ..Default::default() };
 
         // Upload limits.
@@ -289,7 +332,7 @@ impl Control {
                     Value::Object(_) => v.to_string(),
                     _ => return Err(invalid("policy must be a bucket policy document (a JSON object)")),
                 };
-                let public = s3_server::validate_bucket_policy(&text, &b.name).map_err(|m| invalid(format!("invalid bucket policy: {m}")))?;
+                let public = s3_server::check_new_bucket_policy(&text, &b.name).map_err(|m| invalid(format!("invalid bucket policy: {m}")))?;
                 if public && block.block_public_policy {
                     return Err(invalid("this policy grants public access, which is blocked (BlockPublicPolicy)"));
                 }
@@ -323,13 +366,20 @@ impl Control {
             None => None,
             Some(None) => Some(None),
             Some(Some(r)) if r.rules.is_empty() => Some(None),
-            Some(Some(r)) => Some(Some(self.replication_config(b, versioning, r.rules)?)),
+            Some(Some(r)) => Some(Some(self.replication_config(b, versioning, r.rules, by)?)),
         };
+        if let Some(s) = p.send_to_new {
+            if out.replication.is_some() {
+                return Err(invalid("send_to_new and replication don't go in one request"));
+            }
+            let setter = s3_server::sends::may_send_to_new(&self.store, b, &s.kind, &s.id, &s.bucket, &s.now, by)?;
+            out.send_to_new = Some((s, setter));
+        }
         Ok(out)
     }
 
     /// The replication configuration a PATCH asks for, checked as PutBucketReplication checks it.
-    fn replication_config(&self, b: &Bucket, versioning: Option<&str>, rules: Vec<RuleInput>) -> Result<ReplicationConfig> {
+    fn replication_config(&self, b: &Bucket, versioning: Option<&str>, rules: Vec<RuleInput>, by: &By) -> Result<(ReplicationConfig, Setter)> {
         let existing = self.store.replication(&b.name)?.unwrap_or_default();
         let mut cfg = ReplicationConfig { role: existing.role.clone(), rules: Vec::with_capacity(rules.len()) };
         for r in rules {
@@ -358,12 +408,15 @@ impl Control {
                 destination_extra: kept.and_then(|k| k.destination_extra.clone()),
             });
         }
+        cfg.keep_ids(&existing);
         cfg.validate(&b.name).map_err(invalid)?;
         for (k, v) in cfg.rules.iter().filter_map(|r| r.filter.as_ref()).flat_map(|f| &f.tags) {
             if k.is_empty() || k.len() > 128 || v.len() > 256 {
                 return Err(invalid("a replication rule's tag keys are 1-128 characters and values at most 256"));
             }
         }
+        // Before a destination is looked at any closer: who may not send there learns nothing of it.
+        let setter = s3_server::sends::may_replicate(&self.store, b, &cfg, by)?;
         let enabled = |v: Option<&str>| v == Some("Enabled");
         if !enabled(versioning.or(b.versioning.as_deref())) {
             return Err(invalid("Versioning must be 'Enabled' on the bucket to apply a replication configuration"));
@@ -384,14 +437,14 @@ impl Control {
                 Err(e) => return Err(e.into()),
             }
         }
-        Ok(cfg)
+        Ok((cfg, setter))
     }
 
     /// Check the destinations of replication rules on targets outside roll (the bucket has
     /// versioning enabled there, and Object Lock when the source has it), as PutBucketReplication
     /// does.
     pub(crate) async fn check_replication_targets(&self, b: &Bucket, p: &mut Prepared) -> Result<()> {
-        let Some(Some(cfg)) = &mut p.replication else { return Ok(()) };
+        let Some(Some((cfg, _))) = &mut p.replication else { return Ok(()) };
         if cfg.rules.iter().all(|r| r.target.is_none()) {
             return Ok(());
         }
@@ -417,7 +470,13 @@ impl Control {
             self.store.set_bucket_config(bucket, kind::WEBSITE, "", v.as_deref(), None).await?;
         }
         if let Some(r) = &p.replication {
-            self.store.set_replication(bucket, r.as_ref()).await?;
+            match r {
+                Some((cfg, by)) => self.store.set_replication_by(bucket, cfg, by).await?,
+                None => self.store.set_replication(bucket, None).await?,
+            }
+        }
+        if let Some((s, by)) = &p.send_to_new {
+            self.store.send_to_new(bucket, &s.kind, &s.id, &s.bucket, &s.now, by).await?;
         }
         if let Some(cdn) = &p.cdn {
             self.store.set_bucket_cdn(bucket, cdn.as_ref().filter(|c| c.enabled)).await?;

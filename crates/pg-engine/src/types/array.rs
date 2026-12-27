@@ -206,7 +206,12 @@ fn needs_quotes(s: &str, delim: char) -> bool {
 }
 
 pub fn format_array(a: &ArrayValue, ctx: &FormatCtx) -> String {
-    let delim = typdelim(&a.elem);
+    format_array_as(a, &a.elem, ctx)
+}
+
+/// `format_array` of elements of type `elem`: a stored array of composites doesn't know theirs.
+pub fn format_array_as(a: &ArrayValue, elem: &DataType, ctx: &FormatCtx) -> String {
+    let delim = typdelim(elem);
     let mut out = String::new();
     if a.dims.iter().any(|d| d.1 != 1) {
         for (len, lb) in &a.dims {
@@ -219,13 +224,14 @@ pub fn format_array(a: &ArrayValue, ctx: &FormatCtx) -> String {
         return out;
     }
     let mut idx = 0usize;
-    write_dim(&mut out, a, 0, &mut idx, ctx, delim);
+    write_dim(&mut out, a, elem, 0, &mut idx, ctx, delim);
     out
 }
 
 fn write_dim(
     out: &mut String,
     a: &ArrayValue,
+    elem: &DataType,
     dim: usize,
     idx: &mut usize,
     ctx: &FormatCtx,
@@ -238,14 +244,14 @@ fn write_dim(
             out.push(delim);
         }
         if dim + 1 < a.dims.len() {
-            write_dim(out, a, dim + 1, idx, ctx, delim);
+            write_dim(out, a, elem, dim + 1, idx, ctx, delim);
         } else {
             let v = &a.items[*idx];
             *idx += 1;
             if v.is_null() {
                 out.push_str("NULL");
             } else {
-                let s = format_value(v, &a.elem, ctx);
+                let s = format_value(v, elem, ctx);
                 if needs_quotes(&s, delim) {
                     out.push('"');
                     for c in s.chars() {

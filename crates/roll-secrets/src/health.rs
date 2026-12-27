@@ -22,6 +22,13 @@ pub enum Issue {
     /// Open while the key holds that value: rotating it or setting another resolves it. `leak`
     /// says where it was found and whether roll can rotate it.
     Leaked,
+    /// The own password of a resource at home in the project (a Redis or NoSQL database's, a
+    /// Postgres branch's) was found somewhere public, through a live link of a project that has it
+    /// no more, or that never was its home. Resetting it ends this. `resource` says which; `key` is
+    /// its id, `environment` and `path` empty. Which project's link it was, and where the password
+    /// was found, is never said. A resource at home nowhere is on the list of roll's admins
+    /// ([`Secrets::all_health`]).
+    ResourceLeaked,
     /// A decoy key's credential was used (docs/secrets.md, "Decoys"): someone found it where it
     /// was planted. Only the project's admins see it, signed in or the operator, never a token.
     DecoyUsed,
@@ -70,6 +77,10 @@ pub enum Issue {
     /// issues nothing, and its managed credential isn't rotated, until someone who may links it
     /// again. `detail` names who wrote it and what it asks.
     LinkLapsed,
+    /// A managed key whose login still opens a resource that is another project's now, and that
+    /// the move didn't end: made before roll kept where a resource was at home (moves.rs). Only
+    /// for roll's admins, who end it (`POST …/secrets/{key}/end`) or dismiss this.
+    LoginLeft,
     /// A retired or expired credential roll can't revoke yet (it keeps trying), or a public
     /// certificate's revocation the CA hasn't taken (`key` its name, `environment` empty).
     RevokeFailing,
@@ -180,8 +191,8 @@ pub enum Level {
 impl Issue {
     pub fn level(self) -> Level {
         match self {
-            Issue::Leaked | Issue::DecoyUsed => Level::Critical,
-            Issue::Expired | Issue::Missing | Issue::Exposed | Issue::Public | Issue::LinkLapsed | Issue::SyncStopped | Issue::SyncHoldsSensitive | Issue::BackupFailing | Issue::SinkFailing | Issue::SyncsFaked => Level::Serious,
+            Issue::Leaked | Issue::ResourceLeaked | Issue::DecoyUsed => Level::Critical,
+            Issue::Expired | Issue::Missing | Issue::Exposed | Issue::Public | Issue::LinkLapsed | Issue::LoginLeft | Issue::SyncStopped | Issue::SyncHoldsSensitive | Issue::BackupFailing | Issue::SinkFailing | Issue::SyncsFaked => Level::Serious,
             _ => Level::Warning,
         }
     }
@@ -240,6 +251,23 @@ pub struct Finding {
     /// An `operator_made` registration a standing admin may adopt (`POST …/adopt {kind, id}`,
     /// [`crate::adopt`]): its kind; `key` is its id.
     pub adopt: Option<&'static str>,
+    /// A `resource_leaked` finding's resource, whose password is to be reset.
+    pub resource: Option<Resource>,
+    /// Its own level, where it matters more than its issue does ([`Issue::level`]).
+    pub level: Option<Level>,
+}
+
+/// A resource of roll's own, as a finding names it.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct Resource {
+    pub kind: String,
+    pub r#ref: String,
+    pub name: String,
+    /// The branch it's about, when it isn't the main one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Whether its password was found where anyone may read it.
+    pub public: bool,
 }
 
 impl Serialize for Finding {
@@ -247,7 +275,7 @@ impl Serialize for Finding {
         use serde::ser::SerializeMap;
         let mut m = s.serialize_map(None)?;
         m.serialize_entry("issue", &self.issue)?;
-        m.serialize_entry("level", &self.issue.level())?;
+        m.serialize_entry("level", &self.level.unwrap_or(self.issue.level()))?;
         m.serialize_entry("environment", &self.environment)?;
         m.serialize_entry("path", &self.path)?;
         m.serialize_entry("key", &self.key)?;
@@ -269,6 +297,9 @@ impl Serialize for Finding {
         }
         if let Some(a) = self.adopt {
             m.serialize_entry("adopt", a)?;
+        }
+        if let Some(r) = &self.resource {
+            m.serialize_entry("resource", r)?;
         }
         m.end()
     }
@@ -296,6 +327,9 @@ pub(crate) enum Need {
     Admin,
     /// Reveal on a folder.
     Reveal(String, String),
+    /// May see a value (sensitive: `true`) there ([`Caller::sees`]), and isn't a channel
+    /// (reminders).
+    Sees(String, String, bool),
     /// Sees which keys are decoys ([`Secrets::sees_decoys`]).
     Decoys,
     /// Doesn't, or isn't sparing them (reminders): a decoy's leak, staleness and disuse, as any key's.
@@ -313,13 +347,13 @@ pub(crate) struct Raw {
     needs: Vec<Need>,
     /// The detail for a caller who may not reveal the finding's folder.
     unrevealed: Option<String>,
-    /// The folders its detail names, between its two halves: each only to a caller who may read
-    /// it (by environment), and the finding only while one is.
+    /// The environments its detail names, between its two halves: each only to a caller who may
+    /// know of it, and the finding only while one is.
     also: Option<Also>,
 }
 
-/// A detail's first half, the folders (environment, path) it names between, and its second half.
-type Also = (String, Vec<(String, String)>, String);
+/// A detail's first half, the environments it names between with what each needs, and its second half.
+type Also = (String, Vec<(String, Need)>, String);
 
 impl Raw {
     fn new(finding: Finding, needs: Vec<Need>) -> Raw {
@@ -328,8 +362,25 @@ impl Raw {
 }
 
 /// A finding with nothing but its issue and where.
-fn found(issue: Issue, environment: impl Into<String>, path: impl Into<String>, key: impl Into<String>, detail: impl Into<String>) -> Finding {
-    Finding { issue, environment: environment.into(), path: path.into(), key: key.into(), detail: detail.into(), owner: None, decoy: None, leak: None, dismissed: None, version: None, adopt: None }
+pub(crate) fn found(issue: Issue, environment: impl Into<String>, path: impl Into<String>, key: impl Into<String>, detail: impl Into<String>) -> Finding {
+    Finding { issue, environment: environment.into(), path: path.into(), key: key.into(), detail: detail.into(), owner: None, decoy: None, leak: None, dismissed: None, version: None, adopt: None, resource: None, level: None }
+}
+
+/// Whose `resource` (`postgres prj_…`) is now couldn't be looked up (`e`, for the log).
+pub(crate) fn place_unread(resource: &str, e: &dyn std::fmt::Display) -> crate::Error {
+    tracing::warn!("which project has {resource} couldn't be looked up: {e}");
+    crate::Error::Unread(format!("roll couldn't check just now which project has {resource}"))
+}
+
+/// A resource's leaked password, for whoever has it now: never whose link it was, nor where it stood.
+fn resource_leaked(leak: crate::leak_alerts::ResourceLeak, name: String) -> Finding {
+    let place = if leak.public { "in public" } else { "in a repository" };
+    let detail = match leak.branch.as_str() {
+        "" => format!("The password of {name} was found {place}. Reset it."),
+        b => format!("The password of {name}'s branch {b} was found {place}. Reset it, then dismiss this."),
+    };
+    let branch = Some(leak.branch).filter(|b| !b.is_empty());
+    Finding { resource: Some(Resource { kind: leak.kind, r#ref: leak.r#ref, name, branch, public: leak.public }), ..found(Issue::ResourceLeaked, "", "", leak.key, detail) }
 }
 
 /// An `operator_made` finding an admin may adopt as `kind` ([`crate::adopt::KINDS`]).
@@ -421,9 +472,9 @@ impl HealthCache {
 }
 
 /// Whether `caller` views every folder as the operator does: every right, nothing untrusted, no
-/// rule limited to some keys.
+/// rule limited to some keys, no guardrail about secrets.
 fn whole_view(caller: &Caller) -> bool {
-    caller.grants.everything() && !caller.grants.untrusted() && !caller.grants.limits_keys()
+    caller.grants.everything() && !caller.grants.untrusted() && !caller.grants.limits_keys() && caller.grants.guarded().is_none()
 }
 
 /// Asks a caller [`Need`]s about one project, asking whether they see decoys at most once.
@@ -431,7 +482,8 @@ struct Asker<'a> {
     secrets: &'a Secrets,
     project: &'a str,
     caller: &'a Caller,
-    /// Reminders: a decoy's staleness is listed as any key's.
+    /// `false`: reminders, whose readers roll doesn't know. A decoy's staleness is listed as any
+    /// key's, and no value is said to be another's.
     exempt: bool,
     decoys: std::cell::OnceCell<bool>,
 }
@@ -446,6 +498,7 @@ impl Asker<'_> {
             Need::Whole => c.allows(Action::Read, &Scope::whole(p)),
             Need::Admin => c.allows(Action::Admin, &Scope::whole(p)),
             Need::Reveal(e, at) => c.allows(Action::Reveal, &Scope::at(p, e, at)),
+            Need::Sees(e, at, sensitive) => self.exempt && (!sensitive || c.runtime) && c.sees(p, e, at, &[]),
             Need::Decoys => decoys(),
             Need::NotDecoys => !self.exempt || !decoys(),
             Need::WholeView => whole_view(c),
@@ -463,8 +516,8 @@ impl Asker<'_> {
         {
             f.detail = d.clone();
         }
-        if let Some((before, folders, after)) = &r.also {
-            let named: BTreeSet<&str> = folders.iter().filter(|(e, at)| self.caller.allows(Action::Read, &Scope::at(self.project, e, at))).map(|(e, _)| e.as_str()).collect();
+        if let Some((before, others, after)) = &r.also {
+            let named: BTreeSet<&str> = others.iter().filter(|(_, n)| self.may(n)).map(|(e, _)| e.as_str()).collect();
             if named.is_empty() {
                 return None;
             }
@@ -482,15 +535,32 @@ impl Secrets {
 
     /// Every project's findings the caller may read (`GET /v1/secrets/findings`), projects with
     /// none left out: what Home and `roll secrets health --all` show. Each project's [`Health`]
-    /// comes from this node's cache while its [`HealthState`] stands.
+    /// comes from this node's cache while its [`HealthState`] stands. For roll's admins, resources
+    /// at home nowhere whose password leaked come first, with no project.
     pub fn all_health(&self, caller: &Caller) -> Result<Vec<ProjectFindings>> {
+        let mut homeless = vec![];
+        for (home, leak) in self.leaked_resources()? {
+            match home {
+                // It may have no secrets yet: then it isn't among the states below.
+                Some(p) if caller.allows(Action::Read, &Scope::whole(&p)) => {
+                    let _ = self.project(&p);
+                }
+                Some(_) => {}
+                None if caller.grants.everything() => homeless.push(leak),
+                None => {}
+            }
+        }
+        let mut left: HashMap<String, Vec<Finding>> = HashMap::new();
+        if whole_view(caller) {
+            self.logins_left(caller.grants.project())?.into_iter().for_each(|(p, f)| left.entry(p).or_default().push(f));
+        }
         let states = self.health_states(caller.grants.project())?;
         let mut out = vec![];
         for (project, state) in states {
             if !caller.allows(Action::Read, &Scope::project(&project)) {
                 continue;
             }
-            let findings = match self.health_of(&project, Some(state)).and_then(|h| self.answer(&project, &h, caller, true)) {
+            let findings = match self.health_of(&project, Some(state)).and_then(|h| self.answer(&project, &h, left.remove(&project).unwrap_or_default(), caller, true)) {
                 Ok(f) => f,
                 // A project gone from the workspace, or one the caller can't read after all.
                 Err(_) => continue,
@@ -500,6 +570,19 @@ impl Secrets {
             }
             let project_name = self.workspace.get(roll_workspace::Scope::All, &project).map(|p| p.name).unwrap_or_else(|_| project.clone());
             out.push(ProjectFindings { project, project_name, findings });
+        }
+        let mut findings = vec![];
+        for leak in homeless {
+            // One the product doesn't know is deleted: nothing opens with its password. One a
+            // project's own `leaked` finding is about is theirs to reset.
+            if let Some(name) = self.links.get(&leak.kind).ok().and_then(|p| p.name(&leak.r#ref))
+                && !self.answered_for(&leak)?
+            {
+                findings.push(resource_leaked(leak, name));
+            }
+        }
+        if !findings.is_empty() {
+            out.insert(0, ProjectFindings { project: String::new(), project_name: String::new(), findings });
         }
         Ok(out)
     }
@@ -531,7 +614,9 @@ impl Secrets {
             let state = self.health_states(Some(project))?.into_iter().next().map(|(_, s)| s);
             self.health_of(project, state)?
         };
-        self.answer(project, &health, caller, exempt)
+        // Not in a reminder: a channel's readers aren't roll's admins.
+        let left = if whole_view(caller) && exempt { self.logins_left(Some(project))?.into_iter().map(|(_, f)| f).collect() } else { vec![] };
+        self.answer(project, &health, left, caller, exempt)
     }
 
     /// Each project's [`HealthState`], `only` that one's.
@@ -571,10 +656,11 @@ impl Secrets {
     }
 
     /// `h` as `caller` is told of it, worst first: what they may read of it, and what views decide
-    /// worked out from their own view where it isn't the operator's.
-    fn answer(&self, project: &str, h: &Health, caller: &Caller, exempt: bool) -> Result<Vec<Finding>> {
+    /// worked out from their own view where it isn't the operator's. `left`: more findings, theirs
+    /// to see and read now.
+    fn answer(&self, project: &str, h: &Health, left: Vec<Finding>, caller: &Caller, exempt: bool) -> Result<Vec<Finding>> {
         let asker = Asker { secrets: self, project, caller, exempt, decoys: Default::default() };
-        let mut out: Vec<Finding> = h.raw.iter().filter_map(|r| asker.told(r)).collect();
+        let mut out: Vec<Finding> = h.raw.iter().filter_map(|r| asker.told(r)).chain(left).collect();
         if !whole_view(caller) {
             // A required key is there for them only if their own view reaches it.
             let mut views: HashMap<(&str, &str), HashSet<String>> = HashMap::new();
@@ -592,7 +678,18 @@ impl Secrets {
             }
             out.extend(self.held_sensitive(project, caller)?);
         }
-        for f in out.iter_mut().filter(|f| f.issue != Issue::Leaked) {
+        // Read now, not kept with the rest: a reset at the product writes nothing of the project.
+        if caller.allows(Action::Read, &Scope::whole(project)) {
+            let here = self.leaked_at_home(project)?;
+            // Their dismissals too: a restore carries one on to the resource's next generation.
+            let dismissed = if here.is_empty() { Default::default() } else { self.db.read(|c| crate::dismissals::of(c, project))? };
+            out.extend(here.into_iter().map(|(leak, name)| {
+                let id = (Issue::ResourceLeaked.as_str(), String::new(), String::new(), leak.key.clone());
+                let dismissed = dismissed.get(&id).filter(|(mark, _)| *mark == leak.mark).map(|(_, d)| d.clone());
+                Finding { dismissed, ..resource_leaked(leak, name) }
+            }));
+        }
+        for f in out.iter_mut().filter(|f| !matches!(f.issue, Issue::Leaked | Issue::ResourceLeaked)) {
             f.dismissed = h.dismissed.get(&(f.issue.as_str(), f.environment.clone(), f.path.clone(), f.key.clone())).map(|(_, d)| d.clone());
         }
         // Who to ask: the required key's owner, its folder's rule first, else the key's anywhere.
@@ -601,6 +698,70 @@ impl Secrets {
         }
         out.sort_by(|a, b| (a.issue, h.position.get(&a.environment), &a.path, &a.key).cmp(&(b.issue, h.position.get(&b.environment), &b.path, &b.key)));
         Ok(out)
+    }
+
+    /// The project `kind ref` is at home in, if any.
+    pub(crate) fn home_of(&self, kind: &str, r#ref: &str) -> Result<Option<String>> {
+        let Ok(kind) = roll_workspace::Kind::parse(kind) else { return Ok(None) };
+        self.workspace.home_of(kind, r#ref).map_err(|e| place_unread(&format!("{} {ref}", kind.as_str()), &e))
+    }
+
+    /// Resources whose own password leaked and wasn't reset since, each with its home now. One whose
+    /// home can't be read is left out until it can: whoever asks may have nothing to do with it, and
+    /// neither fails for it nor hears its name.
+    fn leaked_resources(&self) -> Result<Vec<(Option<String>, crate::leak_alerts::ResourceLeak)>> {
+        let open = self.db.read(crate::leak_alerts::open_resources)?;
+        let at_home = |l: crate::leak_alerts::ResourceLeak| match self.home_of(&l.kind, &l.r#ref) {
+            Ok(home) => Some((home, l)),
+            Err(e) => {
+                tracing::warn!(kind = %l.kind, "a leaked resource's home can't be read, so nobody is told of it now: {e}");
+                None
+            }
+        };
+        Ok(open.into_iter().filter_map(at_home).collect())
+    }
+
+    /// Those at home in `project`, with their names. Not one a key of its own holds too: that
+    /// key's `leaked` finding says it.
+    pub(crate) fn leaked_at_home(&self, project: &str) -> Result<Vec<(crate::leak_alerts::ResourceLeak, String)>> {
+        let here: Vec<_> = self.leaked_resources()?.into_iter().filter(|(home, _)| home.as_deref() == Some(project)).map(|(_, l)| l).collect();
+        if here.is_empty() {
+            return Ok(vec![]);
+        }
+        let own: HashSet<String> = self.db.read(|c| crate::leak_alerts::open(c, project))?.into_iter().map(|a| a.mark).collect();
+        Ok(here
+            .into_iter()
+            .filter(|l| !own.contains(&l.mark))
+            .map(|l| {
+                let name = self.links.get(&l.kind).ok().and_then(|p| p.name(&l.r#ref)).unwrap_or_else(|| l.r#ref.clone());
+                (l, name)
+            })
+            .collect())
+    }
+
+    /// Whether a project that still has `leak`'s resource (at home nowhere) says it leaked, on a
+    /// key of its own.
+    fn answered_for(&self, leak: &crate::leak_alerts::ResourceLeak) -> Result<bool> {
+        let holders: Vec<String> = self.db.read(|c| c.query("SELECT DISTINCT project_id FROM leak_alerts WHERE mark = ?", [&leak.mark], |r| r.get(0)))?;
+        for p in holders {
+            if self.resets(&p, &leak.kind, &leak.r#ref)? && self.db.read(|c| crate::leak_alerts::open(c, &p))?.iter().any(|a| a.mark == leak.mark) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether a leaked value's `mark` is of a live link's resource whose password isn't reset from
+    /// `project` any more.
+    pub(crate) fn went_elsewhere(&self, project: &str, mark: &str) -> Result<bool> {
+        crate::leak_alerts::live_mark(mark).map_or(Ok(false), |(kind, r#ref, _)| Ok(!self.resets(project, kind, r#ref)?))
+    }
+
+    /// Whether roll resets the password of `kind ref` for `project` when it leaks there: it has the
+    /// resource, and no other project is its home. A project that's gone has nothing.
+    fn resets(&self, project: &str, kind: &str, r#ref: &str) -> Result<bool> {
+        let has = self.members(project).is_ok_and(|m| m.contains(&(kind.to_string(), r#ref.to_string())));
+        Ok(has && self.home_of(kind, r#ref)?.is_none_or(|home| home == project))
     }
 
     /// Keys made sensitive after a sync pushed them: still at its target. As `caller` views the folders.
@@ -644,8 +805,9 @@ impl Secrets {
         // Plain keys (configuration, `names::PLAIN`) are never exposed, weak or in the browser.
         let config = |tags: &str| crate::names::plain(&from_json::<Vec<String>>(tags));
         // Stored values of unprotected environments, by fingerprint: where a protected one's also is.
-        // (environment, folder) of each: access is checked where the copy actually is.
-        let mut unprotected: HashMap<&str, BTreeSet<(&str, &str)>> = HashMap::new();
+        // (environment, folder, sensitive) of each: access is checked where the copy actually is.
+        let sensitive = |tags: &str| crate::names::sensitive(&from_json::<Vec<String>>(tags));
+        let mut unprotected: HashMap<&str, BTreeSet<(&str, &str, bool)>> = HashMap::new();
         for (env_id, at, _, fp, link, refs, .., tags, _, _) in &rows {
             if let Some(e) = slug.get(env_id.as_str())
                 && !e.protected
@@ -654,7 +816,7 @@ impl Secrets {
                 && refs.as_deref().is_none_or(|r| r == "[]")
                 && *fp != empty
             {
-                unprotected.entry(fp.as_str()).or_default().insert((e.slug.as_str(), at.as_str()));
+                unprotected.entry(fp.as_str()).or_default().insert((e.slug.as_str(), at.as_str(), sensitive(tags)));
             }
         }
         let mut out: Vec<Raw> = vec![];
@@ -675,14 +837,19 @@ impl Secrets {
         }
         // Leaks whose value is still the key's (leak_alerts.rs), each with what to do.
         let (alerts, dismissed) = self.db.read(|c| Ok::<_, crate::Error>((crate::leak_alerts::open(c, project)?, crate::dismissals::of(c, project)?)))?;
-        for a in alerts {
+        for mut a in alerts {
             let Some(e) = slug.get(a.env_id.as_str()) else { continue };
+            // A live link's resource that went elsewhere: its password is reset there.
+            let gone = self.went_elsewhere(project, &a.mark)?;
+            a.leak.rotatable &= !gone;
             // A live decoy found somewhere is doing its job: nobody who sees decoys should rotate it
             // (its `secret.leaked` row stays, so a token's view is a normal key's).
             let mut needs = spared(decoys.contains(&(a.env_id.clone(), a.path.clone(), a.key.clone())));
             needs.push(folder(&e.slug, &a.path));
             let day = chrono_day(a.leak.first_at);
-            let detail = if a.leak.rotatable {
+            let detail = if gone {
+                format!("found in {} on {day}: what {} links belongs to this project no more, and whoever has it now was told to reset its password; unlink {}, and remove the value from there", a.leak.found, a.key, a.key)
+            } else if a.leak.rotatable {
                 format!("found in {} on {day}: rotate it (roll secrets rotate {}), then remove it from there", a.leak.found, a.key)
             } else {
                 format!("found in {} on {day}: revoke it where it was issued, set a new value (roll secrets set {}), and remove it from there; this clears when the value changes", a.leak.found, a.key)
@@ -743,8 +910,9 @@ impl Secrets {
                 && *fp != empty
                 && let Some(others) = unprotected.get(fp.as_str())
             {
-                let others = others.iter().map(|(o, at)| (o.to_string(), at.to_string())).collect();
-                out.push(Raw { also: Some(("also in ".into(), others, String::new())), ..raw(Issue::Exposed, String::new(), vec![]) });
+                let others = others.iter().map(|(o, at, s)| (o.to_string(), Need::Sees(o.to_string(), at.to_string(), *s))).collect();
+                let sees = Need::Sees(e.slug.clone(), path.clone(), sensitive(tags));
+                out.push(Raw { also: Some(("also in ".into(), others, String::new())), ..raw(Issue::Exposed, String::new(), vec![sees]) });
             }
             let decoy = decoys.contains(&(env_id.clone(), path.clone(), key.clone()));
             let changes_alone = link.as_deref().is_none_or(|l| l.contains("\"mode\":\"managed\""));
@@ -783,7 +951,7 @@ impl Secrets {
             let names: HashMap<String, String> = self.public_cert_refs(project)?.into_iter().collect();
             for (r, protected) in &held {
                 let Some(others) = keyed.get(r) else { continue };
-                let others: Vec<(String, String)> = others.iter().map(|(o, at)| (o.to_string(), at.to_string())).collect();
+                let others: Vec<(String, Need)> = others.iter().map(|(o, at)| (o.to_string(), folder(o, at))).collect();
                 for (env, (path, key, _)) in protected {
                     let name = names.get(r).map_or(r.as_str(), String::as_str);
                     let mut raw = Raw::new(found(Issue::Exposed, *env, *path, *key, ""), vec![folder(env, path)]);
@@ -863,11 +1031,15 @@ impl Secrets {
             out.push(Raw::new(found(issue, "", "/", name, detail), vec![]));
         }
         // What roll couldn't do for a key: rotate it on schedule, or revoke a credential it issued.
-        type Failed = Vec<(String, String, String, String)>;
+        // The last: its credential is ended and none replaces it by itself, so what reads it is stopped.
+        type Failed = Vec<(String, String, String, String, bool)>;
         let (failing, unrevoked): (Failed, Failed) = self.db.read(|c| {
             Ok::<_, crate::Error>((
                 // Only a linked key is rotated (an unlinked one's old failure isn't one).
-                c.query("SELECT env_id, path, key, rotation_error FROM secrets WHERE project_id = ? AND owner = '' AND rotation_error IS NOT NULL AND link IS NOT NULL", [project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?,
+                c.query("SELECT env_id, path, key, rotation_error, link_state FROM secrets WHERE project_id = ? AND owner = '' AND rotation_error IS NOT NULL AND link IS NOT NULL", [project], |r| {
+                    let state: Option<serde_json::Value> = r.get::<_, Option<String>>(4)?.and_then(|s| serde_json::from_str(&s).ok());
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, crate::sweep::stopped(state.as_ref())))
+                })?,
                 // A retired credential's lease names no key: its link's field says what it was.
                 c.query(
                     "SELECT env_id, COALESCE(path, '/'), key, link, revoke_error FROM leases WHERE project_id = ? AND revoked_at IS NULL AND revoke_error IS NOT NULL",
@@ -877,7 +1049,7 @@ impl Secrets {
                 .into_iter()
                 .map(|(env, path, key, link, why)| {
                     let key = if key.is_empty() { serde_json::from_str::<crate::Link>(&link).map(|l| format!("{} {} ({})", l.kind, l.r#ref, l.field)).unwrap_or_default() } else { key };
-                    (env, path, key, why)
+                    (env, path, key, why, false)
                 })
                 .collect(),
             ))
@@ -892,9 +1064,28 @@ impl Secrets {
             )
         })?;
         let mut lapsed: HashMap<(String, String), bool> = HashMap::new();
+        let mut moved: HashMap<(String, String), bool> = HashMap::new();
+        let members = if linked.is_empty() { BTreeSet::new() } else { self.members(project)? };
         for (env_id, path, key, link, by) in linked {
             let Some(e) = slug.get(env_id.as_str()) else { continue };
             let Ok(l) = serde_json::from_str::<crate::Link>(&link) else { continue };
+            // One that reads the resource, or issues on it, each time it's read, and may no longer:
+            // the resource is another project's now. (A managed one says so once its login ended.)
+            if l.mode != crate::Mode::Managed && !members.contains(&(l.kind.clone(), l.r#ref.clone())) {
+                let at = (l.kind.clone(), l.r#ref.clone());
+                let away = match moved.get(&at) {
+                    Some(away) => *away,
+                    None => {
+                        let away = self.moved_away(project, &l.kind, &l.r#ref)?;
+                        moved.insert(at, away);
+                        away
+                    }
+                };
+                if away {
+                    out.push(Raw::new(found(Issue::LinkLapsed, e.slug.clone(), path.clone(), key, crate::moves::moved(&l)), vec![folder(&e.slug, &path)]));
+                    continue;
+                }
+            }
             if self.links.get(&l.kind).ok().and_then(|p| p.link_asks(&l)).is_none() {
                 continue;
             }
@@ -902,7 +1093,12 @@ impl Secrets {
             let gone = match lapsed.get(&memo) {
                 Some(g) => *g,
                 None => {
-                    let g = !self.linker_reaches(&by, &l)?;
+                    // One that couldn't be looked up isn't called lapsed, and the rest is said.
+                    let g = match self.linker_reaches(&by, &l) {
+                        Ok(reaches) => !reaches,
+                        Err(crate::Error::Unread(_)) => false,
+                        Err(e) => return Err(e),
+                    };
                     lapsed.insert(memo, g);
                     g
                 }
@@ -912,9 +1108,10 @@ impl Secrets {
             }
         }
         for (issue, rows) in [(Issue::RotationFailing, failing), (Issue::RevokeFailing, unrevoked)] {
-            for (env_id, path, key, why) in rows {
+            for (env_id, path, key, why, stopped) in rows {
                 let Some(e) = slug.get(env_id.as_str()) else { continue };
-                out.push(Raw::new(found(issue, e.slug.clone(), path.clone(), key, why), vec![folder(&e.slug, &path)]));
+                let level = stopped.then_some(Level::Serious);
+                out.push(Raw::new(Finding { level, ..found(issue, e.slug.clone(), path.clone(), key, why) }, vec![folder(&e.slug, &path)]));
             }
         }
         // A public certificate's revocation the CA hasn't taken (a leak's, or asked by hand): the
@@ -1241,7 +1438,7 @@ impl Secrets {
             }
             let advice: Vec<String> = carried.iter().map(|r| crate::backup::advice(r)).collect();
             let detail = format!("took a backup on {} and may no longer back the project up: {}", chrono_day(last), advice.join("; "));
-            out.push(Finding { issue: Issue::BackupLeft, environment: String::new(), path: "/".into(), key: user, detail, owner: None, decoy: None, leak: None, dismissed: None, version: None, adopt: None });
+            out.push(Finding { issue: Issue::BackupLeft, environment: String::new(), path: "/".into(), key: user, detail, owner: None, decoy: None, leak: None, dismissed: None, version: None, adopt: None, resource: None, level: None });
         }
         Ok(out)
     }

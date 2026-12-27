@@ -20,7 +20,7 @@ spec:
       nodeSelector: { kubernetes.io/os: linux }
       containers:
         - name: provider
-          image: ghcr.io/roll-sh/roll-secrets-csi-provider:0.1.0
+          image: ghcr.io/roll-sh/roll-secrets-csi-provider:0.1.1
           # -api (required): the roll API pods' tokens go to; set it to yours. A comma-separated list
           # lets SecretProviderClasses pick one of several. -audience: roll's token audiences when
           # they aren't the API's URL. A class can't name any other URL or audience.

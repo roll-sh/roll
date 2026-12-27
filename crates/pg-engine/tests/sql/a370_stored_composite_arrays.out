@@ -1,0 +1,92 @@
+> create type ct9 as (c cidr, r regclass, d date, i interval, n char(4), b bytea, f float4)
+-- CREATE TYPE
+
+> create table j (n int, r ct9[], s ct9)
+-- CREATE TABLE
+
+> insert into j values (1, '{"(1.2.3.4,pg_class,2020-01-02,1 day,ab,\\x0102,1.5)"}', '(1.2.3.4,pg_class,2020-01-02,1 day,ab,\x0102,1.5)')
+-- INSERT 0 1
+
+> insert into j select 2, array[s], s from j
+-- INSERT 0 1
+
+> insert into j values (3, array['(1.2.3.4,pg_class,2020-01-02,1 day,ab,\x0102,1.5)'::ct9], null)
+-- INSERT 0 1
+
+> select n, r from j order by n
+n:int4 | r:user
+1 | {"(1.2.3.4/32,pg_class,2020-01-02,\"1 day\",\"ab  \",\"\\\\x7830313032\",1.5)"}
+2 | {"(1.2.3.4/32,pg_class,2020-01-02,\"1 day\",\"ab  \",\"\\\\x7830313032\",1.5)"}
+3 | {"(1.2.3.4/32,pg_class,2020-01-02,\"1 day\",\"ab  \",\"\\\\x7830313032\",1.5)"}
+-- SELECT 3
+
+> select n, r[1], (r[1]).r, s from j order by n
+n:int4 | r:user | r:regclass | s:user
+1 | (1.2.3.4/32,pg_class,2020-01-02,"1 day","ab  ","\\x7830313032",1.5) | pg_class | (1.2.3.4/32,pg_class,2020-01-02,"1 day","ab  ","\\x7830313032",1.5)
+2 | (1.2.3.4/32,pg_class,2020-01-02,"1 day","ab  ","\\x7830313032",1.5) | pg_class | (1.2.3.4/32,pg_class,2020-01-02,"1 day","ab  ","\\x7830313032",1.5)
+3 | (1.2.3.4/32,pg_class,2020-01-02,"1 day","ab  ","\\x7830313032",1.5) | pg_class | NULL
+-- SELECT 3
+
+> select n, r::text, to_json(r), array_to_string(r, ';') from j order by n
+n:int4 | r:text | to_json:json | array_to_string:text
+1 | {"(1.2.3.4/32,pg_class,2020-01-02,\"1 day\",\"ab  \",\"\\\\x7830313032\",1.5)"} | [{"c":"1.2.3.4/32","r":"pg_class","d":"2020-01-02","i":"1 day","n":"ab  ","b":"\\x7830313032","f":1.5}] | (1.2.3.4/32,pg_class,2020-01-02,"1 day","ab  ","\\x7830313032",1.5)
+2 | {"(1.2.3.4/32,pg_class,2020-01-02,\"1 day\",\"ab  \",\"\\\\x7830313032\",1.5)"} | [{"c":"1.2.3.4/32","r":"pg_class","d":"2020-01-02","i":"1 day","n":"ab  ","b":"\\x7830313032","f":1.5}] | (1.2.3.4/32,pg_class,2020-01-02,"1 day","ab  ","\\x7830313032",1.5)
+3 | {"(1.2.3.4/32,pg_class,2020-01-02,\"1 day\",\"ab  \",\"\\\\x7830313032\",1.5)"} | [{"c":"1.2.3.4/32","r":"pg_class","d":"2020-01-02","i":"1 day","n":"ab  ","b":"\\x7830313032","f":1.5}] | (1.2.3.4/32,pg_class,2020-01-02,"1 day","ab  ","\\x7830313032",1.5)
+-- SELECT 3
+
+> select '{"(1.2.3.4,pg_class,2020-01-02,1 day,ab,\\x0102,1.5)"}'::ct9[]
+ct9:user
+{"(1.2.3.4/32,pg_class,2020-01-02,\"1 day\",\"ab  \",\"\\\\x7830313032\",1.5)"}
+-- SELECT 1
+
+> select array[array['(1.2.3.4,pg_class,2020-01-02,1 day,ab,\x0102,1.5)'::ct9]]
+array:user
+{{"(1.2.3.4/32,pg_class,2020-01-02,\"1 day\",\"ab  \",\"\\\\x7830313032\",1.5)"}}
+-- SELECT 1
+
+> set datestyle = 'German'
+-- SET
+
+> select n, r from j order by n
+n:int4 | r:user
+1 | {"(1.2.3.4/32,pg_class,02.01.2020,\"1 day\",\"ab  \",\"\\\\x7830313032\",1.5)"}
+2 | {"(1.2.3.4/32,pg_class,02.01.2020,\"1 day\",\"ab  \",\"\\\\x7830313032\",1.5)"}
+3 | {"(1.2.3.4/32,pg_class,02.01.2020,\"1 day\",\"ab  \",\"\\\\x7830313032\",1.5)"}
+-- SELECT 3
+
+> create table j2 (like j)
+-- CREATE TABLE
+
+> insert into j2 select * from j
+-- INSERT 0 3
+
+> select count(*) from j join j2 on j.r = j2.r
+count:int8
+9
+-- SELECT 1
+
+> select array_to_string(array[r, r], $$ $$) from j where n = 1
+array_to_string:text
+(1.2.3.4/32,pg_class,02.01.2020,"1 day","ab  ","\\x7830313032",1.5) (1.2.3.4/32,pg_class,02.01.2020,"1 day","ab  ","\\x7830313032",1.5)
+-- SELECT 1
+
+> select r || r from j where n = 1
+?column?:user
+{"(1.2.3.4/32,pg_class,02.01.2020,\"1 day\",\"ab  \",\"\\\\x7830313032\",1.5)","(1.2.3.4/32,pg_class,02.01.2020,\"1 day\",\"ab  \",\"\\\\x7830313032\",1.5)"}
+-- SELECT 1
+
+> select format($$%s$$, r), concat(r, 1) from j where n = 1
+format:text | concat:text
+{"(1.2.3.4/32,pg_class,02.01.2020,\"1 day\",\"ab  \",\"\\\\x7830313032\",1.5)"} | {"(1.2.3.4/32,pg_class,02.01.2020,\"1 day\",\"ab  \",\"\\\\x7830313032\",1.5)"}1
+-- SELECT 1
+
+> select array_agg(r) from j
+array_agg:user
+{{"(1.2.3.4/32,pg_class,02.01.2020,\"1 day\",\"ab  \",\"\\\\x7830313032\",1.5)"},{"(1.2.3.4/32,pg_class,02.01.2020,\"1 day\",\"ab  \",\"\\\\x7830313032\",1.5)"},{"(1.2.3.4/32,pg_class,02.01.2020,\"1 day\",\"ab  \",\"\\\\x7830313032\",1.5)"}}
+-- SELECT 1
+
+> select row(r) from j where n = 1
+row:record
+("{""(1.2.3.4/32,pg_class,02.01.2020,\\""1 day\\"",\\""ab  \\"",\\""\\\\\\\\x7830313032\\"",1.5)""}")
+-- SELECT 1
+

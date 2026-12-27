@@ -16,6 +16,7 @@ pub mod checkout;
 pub mod cluster;
 mod clone_packs;
 pub mod prepared;
+mod preview_readers;
 pub mod db;
 mod diff_room;
 mod documents;
@@ -53,6 +54,7 @@ pub mod queue;
 mod reads;
 mod reseal;
 mod render;
+mod render_room;
 mod revert;
 pub mod review;
 mod service;
@@ -126,6 +128,9 @@ pub struct Config {
     /// `https://<slug>.gateway.roll.sh`, and `roll connect` asks the bare domain;
     /// docs/code/gateway.md, "The public address"). `None`: not on this roll.
     pub gateway_public_url: Option<String>,
+    /// What sandboxes' previews are under (`agents/sandbox/ports.rs`): `https://roll.site` opens
+    /// them at `https://sbx-<machine>-<port>.roll.site`. `None`: there are none.
+    pub sandbox_preview_url: Option<String>,
     /// How long a search waits for a repo's code index before answering 503 (a first build, or a
     /// big landing, goes on in the background).
     pub search_index_wait_ms: u64,
@@ -205,6 +210,7 @@ impl std::fmt::Debug for Config {
             max_streams,
             trust_forwarded_for,
             gateway_public_url,
+            sandbox_preview_url,
             search_index_wait_ms,
             review_index_wait_ms,
             database,
@@ -244,6 +250,7 @@ impl std::fmt::Debug for Config {
             .field("max_streams", max_streams)
             .field("trust_forwarded_for", trust_forwarded_for)
             .field("gateway_public_url", gateway_public_url)
+            .field("sandbox_preview_url", sandbox_preview_url)
             .field("search_index_wait_ms", search_index_wait_ms)
             .field("review_index_wait_ms", review_index_wait_ms)
             .field("database", database)
@@ -352,6 +359,7 @@ impl Config {
             max_streams: 10_000,
             trust_forwarded_for: false,
             gateway_public_url: None,
+            sandbox_preview_url: None,
             search_index_wait_ms: 1_000,
             review_index_wait_ms: 60_000,
             database: None,

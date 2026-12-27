@@ -78,7 +78,11 @@ pub fn spec_with(s: &ScanPlan, need: Option<&[bool]>, cat: &Catalog, fmt: &crate
         w.extend(filter.iter().filter(|f| !w.iter().any(|c| c.same_as(f))).cloned().collect::<Vec<_>>());
         w
     };
-    crate::sql::binder::optimize::order_by_cost(&mut order);
+    match &s.secured {
+        // (A partition under its parent's policies, a foreign table a security barrier view writes.)
+        Some(l) => order = crate::sql::binder::optimize::order_restrictions(cat, Some(l), order),
+        None => crate::sql::binder::optimize::order_by_cost(&mut order),
+    }
     let remote: Vec<Expr> = order.into_iter().filter(|c| d.shippable(c)).collect();
     let local: Vec<Expr> = filter.into_iter().filter(|c| !remote.iter().any(|r| r.same_as(c))).collect();
     let n = t.columns.len();
@@ -565,7 +569,7 @@ impl Node for ScanNode {
             let row = make_row(self, vals, ctx)?;
             let mut ok = true;
             for c in &self.local {
-                if !matches!(crate::sql::expr::eval(c, &row, ctx)?, Value::Bool(true)) {
+                if !crate::sql::expr::eval_bool(c, &row, ctx)? {
                     ok = false;
                     break;
                 }

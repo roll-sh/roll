@@ -315,6 +315,68 @@ fn queues_are_reachable_from_every_node() {
     });
 }
 
+/// A deleted user's connections close on every node, whichever one it was deleted on: a consumer
+/// that already reads would go on getting messages otherwise. Everybody else's stay.
+#[test]
+fn a_deleted_user_is_disconnected_on_every_node() {
+    let env = Env::memory();
+    let (a, b) = (Node::start(&env, "a"), Node::start(&env, "b"));
+    let client = Runtime::new().unwrap();
+    client.block_on(async {
+        a.broker.put_user(mq_core::auth::User::new("shop", "pw", vec![])).await.unwrap();
+        a.broker.set_permission("/", "shop", mq_core::auth::Permission { configure: ".*".into(), write: ".*".into(), read: ".*".into() }).await.unwrap();
+        wait_until("the user on b", Duration::from_secs(5), async || b.broker.user("shop").is_some() && b.broker.permission("/", "shop").is_some()).await;
+        let (_guest, cha) = channel(&a.url).await;
+        declare(&cha, "orders").await;
+        known_on(&b, "orders").await;
+
+        let (here, _x) = channel(&a.url.replace("guest:guest", "shop:pw")).await;
+        let (there, chb) = channel(&b.url.replace("guest:guest", "shop:pw")).await;
+        let mut reads = chb.basic_consume("orders".into(), "".into(), BasicConsumeOptions { no_ack: true, ..Default::default() }, FieldTable::default()).await.unwrap();
+        let (other, chg) = channel(&b.url).await;
+        cha.confirm_select(ConfirmSelectOptions::default()).await.unwrap();
+        assert_eq!(publish_confirmed(&cha, "orders", 0..1).await, [0]);
+        assert_eq!(tokio::time::timeout(Duration::from_secs(10), reads.next()).await.unwrap().unwrap().unwrap().data, b"0");
+
+        assert!(a.broker.delete_user("shop").await.unwrap());
+        wait_until("closed where it was deleted", Duration::from_secs(5), async || !here.status().connected()).await;
+        wait_until("closed on the other node", Duration::from_secs(5), async || !there.status().connected()).await;
+        assert!(other.status().connected() && chg.status().connected(), "nobody else's connection closes");
+    });
+}
+
+/// Dead-letter headers a message is sent with decide nothing about its way, whichever node it's
+/// sent to.
+#[test]
+fn sent_death_headers_are_no_history_on_any_node() {
+    let env = Env::memory();
+    let (a, b) = (Node::start(&env, "a"), Node::start(&env, "b"));
+    Runtime::new().unwrap().block_on(async {
+        let text = |t: &str| AMQPValue::LongString(t.into());
+        let (_ca, cha) = channel(&a.url).await;
+        declare(&cha, "work").await;
+        let mut waits = quorum();
+        waits.insert("x-message-ttl".into(), AMQPValue::LongInt(200));
+        waits.insert("x-dead-letter-exchange".into(), text(""));
+        waits.insert("x-dead-letter-routing-key".into(), text("work"));
+        cha.queue_declare("wait".into(), QueueDeclareOptions { durable: true, ..Default::default() }, waits).await.unwrap();
+        known_on(&b, "work").await;
+        known_on(&b, "wait").await;
+        let (mut death, mut sent) = (FieldTable::default(), FieldTable::default());
+        death.insert("queue".into(), text("work"));
+        death.insert("reason".into(), text("expired"));
+        sent.insert("x-death".into(), AMQPValue::FieldArray(vec![AMQPValue::FieldTable(death)].into()));
+        for (id, node) in [("0", &a), ("1", &b)] {
+            let (_c, ch) = channel(&node.url).await;
+            ch.confirm_select(ConfirmSelectOptions::default()).await.unwrap();
+            let props = BasicProperties::default().with_delivery_mode(2).with_headers(sent.clone());
+            let c = ch.basic_publish("".into(), "wait".into(), BasicPublishOptions::default(), id.as_bytes(), props).await.unwrap().await.unwrap();
+            assert!(c.is_ack());
+        }
+        assert_eq!(consume_ids(&a.url, "work", 2, Duration::from_secs(10)).await, HashSet::from([0, 1]));
+    });
+}
+
 /// The owner dies while a publisher on another node waits for confirms: another node takes the
 /// lease over once it lapses, replays the log, and every confirmed message is there.
 fn owner_killed_under_load(env: Env) {
@@ -771,4 +833,30 @@ fn dynamodb_endpoint() -> Option<String> {
         panic!("DynamoDB Local is required (ROLL_CLUSTER_DYNAMODB_REQUIRED=1) but isn't available");
     }
     ep.clone()
+}
+
+/// How many messages wait is the same from every node, the one that runs the queue included.
+#[test]
+fn a_queues_numbers_are_right_on_every_node() {
+    let env = Env::memory();
+    let nodes: Vec<Node> = ["a", "b", "c"].iter().map(|id| Node::start(&env, id)).collect();
+    Runtime::new().unwrap().block_on(async {
+        let (_c, ch) = channel(&nodes[0].url).await;
+        ch.confirm_select(ConfirmSelectOptions::default()).await.unwrap();
+        let names: Vec<String> = (0..9).map(|i| format!("count{i}")).collect();
+        for q in &names {
+            declare(&ch, q).await;
+            assert_eq!(publish_confirmed(&ch, q, 0..3).await.len(), 3);
+        }
+        for n in &nodes {
+            for q in &names {
+                known_on(n, q).await;
+                wait_until(&format!("3 in {q} from {}, owned there: {}", n.nodes.node_id(), n.owns(q)), Duration::from_secs(3), async || {
+                    let (_x, ch) = channel(&n.url).await;
+                    ch.queue_declare(q.as_str().into(), QueueDeclareOptions { passive: true, ..Default::default() }, FieldTable::default()).await.unwrap().message_count() == 3
+                })
+                .await;
+            }
+        }
+    });
 }

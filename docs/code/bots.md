@@ -803,10 +803,11 @@ outside a turn manages nothing (403 `not_a_turn`).
   its person's placement card (§4.5), made as them on their yes. The rest is a 403 `not_its_owner`
   that says so when its person is one of that owner's people, and a 404 when they aren't.
 - **Never direct:** deleting a bot, changing its access, or making it lead (or stop leading) raises
-  an `approval` request to the person ("@lead wants to delete @ivy", 202 with it), done on their yes
+  an `approval` request to the person, in their chat with the bot wherever the turn is (§5.12, "only
+  ever in the person's chat"; "@lead wants to delete @ivy", 202 with it), done on their yes
   through the same route, as them; a decline changes nothing, and neither answer starts a turn
   (the card is the record; the bot has nothing to do with "approve"). The request says what it is in
-  `BotRequest.manage` (`{action, bot, by, lead}`: handles, the ones it was asked with once a bot
+  `BotRequest.manage` (`{action, bot, by, lead, error}`: handles, the ones it was asked with once a bot
   is gone, and for `can_lead` which way), never the asked body.
 - **A name.** A bot made with no display name (a bot's turn, an API caller) is named from its
   handle, capitalised ("doc-writer" → "Doc writer"), as the dashboard's popup names a bot and makes
@@ -816,7 +817,7 @@ outside a turn manages nothing (403 `not_a_turn`).
   `bot.paused`, `bot.resumed`, `routine.created`, `routine.updated`, `routine.removed`, `repo.created`
   (§4.5), `profile.saved`, `profile.forgotten` (§7.9), `turn.lowered` ("Its own sandbox": the
   turn read outside text and its threads in `full_access` dropped to `auto_edit`; not undoable),
-  `steer.held`, `home.moved` and `fresh.needed` (the same section; not undoable)) and an audit row naming the person and the bot
+  `steer.held`, `home.moved` (or its sandbox was updated, §5.14) and `fresh.needed` (the same section; not undoable)) and an audit row naming the person and the bot
   (none for the profile's: it's the person's, never the owner's record). `POST …/bots/{handle}/actions/{id}/undo` is the person's or
   the owner's admins' (never a bot's): a bot it made that never worked is deleted (409 `in_use`
   once it has), a field goes back to what it was, a pause or resume flips back, a routine goes or
@@ -1484,6 +1485,30 @@ staging" has to finish without anyone there. Five things make that work.
   session: `PATCH {confirm: true}`, or their yes on the card a bot's turn opens for them
   (`routine.confirm`). Otherwise the words it read would run every night once the mark's hour
   was over. Run now on it is 409 `schedule_off`.
+- **A yes to a routine's card is for what the card showed.** `routine.standing` and
+  `routine.confirm` say the routine's words, when it runs, its repo, its check and what it may do
+  without asking, and keep a digest of the first four (`data.body.shown`). A change of any of them
+  closes the open cards, and a bot's turn opens new ones with what they are now (an approval in
+  advance a closed card asked for is asked again). A yes compares the digest with the routine in the
+  write that changes it: anything else is 409 `stale` ("It changed since you were asked. Read it
+  again.") and changes nothing, and the chat says it wasn't done and why (`manage.error`).
+- **A routine that waits for its person always has one open card for them**, for what it says now
+  (`routine.confirm`, `schedules::ask_to_confirm`). Every change of a paused routine opens it when
+  there's none: a bot's turn in its own chat, anything else (their token, the page, an Undo, a yes
+  that was refused) in theirs with the bot, begun if they have none (`data.by_roll`: no turn
+  carries on from it, and it's never put on a parked turn, whose routine would wait for it).
+  Whoever edits a routine is its person from then on, so the card is theirs. Stop leaves it open:
+  the routine waits on its person, not on the turn. Removing the routine (or its bot) closes every
+  open card about it. After their no it stays paused with no card, and turning it on asks again. Two
+  things end the wait without the card: its person saves words of their own in their session over
+  the ones they were shown (`rev`, which the routine's form sends), or an Undo puts back a routine
+  that wasn't waiting. Then it goes on as it was before the pause: one that was off stays off
+  (`bot_schedules.resumes`).
+- **These cards are only ever in the person's chat.** They say a routine's words or a repo's name,
+  and a session on a change or an issue is read by everyone who reads its repo. A turn there that
+  asks (these, and §4.4's) opens the card in the person's chat with the bot instead. The card is what
+  that turn asks: one that ends needing an answer opens no question beside it. No turn of the chat
+  asked for it, so a Stop there leaves it open, as it leaves a routine's (`requests::withdraw`).
 - **Parked asks.** A call that asks during a turn no one waits on (a routine's, a goal's, a
   teammate's message) doesn't die. Since 2026-12-20 a chat turn its person waits on parks the same
   way (§5.14, "Parked steps", which says what's common to both); this is the routine's side. The
@@ -1788,7 +1813,8 @@ nothing.
 
 **An `ask` is a card.** roll-access's `ask` is unchanged: the request waits up to its wait, then
 answers `approval_pending` with the approval. The card shows what the call is bound to: its summary,
-why the flow guard asked (when it did), and the request's body as an approval leaves roll
+its method and path (which branch or topic it is, where the summary has only the route), why a guard
+asked and what else its yes lets through (when one did), and the request's body as an approval leaves roll
 (`roll_access::outward`, as a chat card's: secrets redacted, and a field that can hold a value only
 as its length), fenced as the bot's words. `data.outside` (`BotRequest.platform.outside`) says
 the turn holds outside text (the approval's `flow`, a narrowed grant, or its live `untrusted`
@@ -1796,11 +1822,17 @@ mark), so the card can say a stranger's words may be behind the ask. It names wh
 changes, from what the gate resolved (`roll_access::turns::named`): `creates` (the route's catalogue
 row makes something), `name` (the body's `name`, never a field the row hides or that names a
 secret, nor a name holding one of roll's secrets; at most 64 characters), `project` (by name) and
-`environment`, so the dashboard reads "Create Redis cache in project Shop · production". roll-access tells roll code of every new approval
+`environment`, so the dashboard reads "Create a Redis database cache in project Shop · production". `call` is the call
+itself: what it does in its tool's words (`does`, only when the tool calls the very route the approval
+is for), its path, what it sends, everything one yes covers and why a guard asks. The dashboard's card
+shows all of it, a row a field, saying where roll hid a value or cut one. A card that shows less than
+the call does (`partial`, `roll_access::partial`'s answer, as a chat card's; or over 4,096 characters
+sent) offers `decline` alone and leads to the approvals page, and a yes to one is refused there and
+then (409 `see_it_in_roll`, read off the approval as it's answered). roll-access tells roll code of every new approval
 (`GrantEvents::asked`, beside the mail and the chat post); the one whose grant is a turn's opens a
 request in the turn's session (`bot_requests`, kind `approval`, `data.for = "platform"`,
 `data.approval = "apr_…"`, for the turn's person, its deadline the approval's own, `decline` on
-it). The card's options are `approve` and `decline`. The person's answer, in their signed-in session
+it). The card's options are `approve` (a whole one's) and `decline`. The person's answer, in their signed-in session
 only (§4.2), decides the approval in roll-access as them (`Access::decide`: two-person rules and a
 fresh second factor hold as on the approvals page, whose refusals the answer returns). A signed-in
 admin answering decides as themselves (their `usr_…`), never as the operator, so the audit log and
@@ -1898,22 +1930,33 @@ needs nothing set up.
 **An older home** (`bots/home_update.rs`; found 2026-12-19: @rollie's sandbox ran the 12-12 image's
 `roll`, took `bot.start`, dropped `more_mcp` and told its person the platform "didn't load"). A
 daemon names what it does in its hello's `features` (agent-proto `feature`: `bot.more_mcp`,
-`bot.runtime_mode`, `bot.lower`; docs/code/agents.md, "Features"), and an older one silently drops a field it
-doesn't know. So before `bot.start` the turn checks what it would use (the platform server; its
-own sandbox's `full_access`) against the home's last hello, and never sends it to a home that
+`bot.runtime_mode`, `bot.lower`, `thread.agent_ceiling`, `bot.no_project_config`; docs/code/agents.md,
+"Features"), and an older one silently drops a field it doesn't know. So before `bot.start` the turn
+checks what it would use (the platform server; its own sandbox's `full_access`; the threads it may
+start) against the home's last hello, and never sends it to a home that
 didn't name it:
 
 - **Its own sandbox** (`bots::own_sandbox`) moves to the server's current sandbox image
   (`sandbox::api::update_image`, the same move as **Update**, in `bot_audit` as `sandbox.updated`
   by `roll`) when nothing runs on it, or once its threads are done and it hosts no pool turn:
-  never under work. An asleep sandbox is woken as a command wakes it (`sandbox/wake.rs`): it boots
+  never under work. A terminal open on it, or in a sleeping one's saved memory, isn't cut off: the
+  update waits until it's closed, and turns run without the feature and say so until then.
+  An asleep sandbox is woken as a command wakes it (`sandbox/wake.rs`): it boots
   the new image only then and never says hello on its own (found 2026-12-20: @rollie's asleep
   sandbox waited the whole 10 minutes, then said hello 3 s after its turn's command woke it). The
   turn is held meanwhile (`home_updating`): "Updating @rollie's sandbox to roll's current version.
   The turn starts once it's back.", and starts once the new daemon's hello names the feature.
+- **While it sleeps**, its own sandbox also moves once its daemon doesn't name `bot.no_memory`, without
+  a turn and without being woken (docs/code/agents.md, "A gateway's sandbox updates itself"): no
+  turn waits for that name.
+- **What a move loses.** Its home stays. The new image boots from nothing, so programs left running
+  and files outside the home (`/tmp`) go, which an ordinary wake keeps. The next turn of each
+  conversation is told so ("Your sandbox was updated"), and its chat says it in one line. So it is
+  after a person's **Update** of a bot's own sandbox (`sandbox.updated` by that person).
 - **A person's machine** (or another sandbox) is theirs: the turn runs without the feature, and its
-  prompt says the one line to pass on ("…runs an older roll without roll's platform tools: update
-  roll there and run `roll agent up` again."), with no platform block.
+  prompt says the one line to pass on ("…runs an older roll without roll's platform tools: once a
+  newer roll is out, run its install line there again, then restart the agent: …"), with no
+  platform block.
 - **No newer image to move to** (the server's `ROLL_MACHINES_IMAGE` is that old too), or a move
   that doesn't come back within 10 minutes: it runs without, says so the same way, and roll logs
   a warning for the operator.
@@ -2478,8 +2521,26 @@ Use the same wording for OpenAI ("your ChatGPT plan", `codex`), Google and Copil
 - **The CLI starts without project-level config.** Claude runs with `--setting-sources user`
   and `--strict-mcp-config`, and Codex without project trust. This must be verified per pinned
   CLI version, in the transcript tests. A checked-out head can't add hooks, MCP servers or
-  settings. If a provider's CLI can't be started that way, bots on that provider don't check
-  out changes from people without write access.
+  settings.
+- **Only an agent that can start that way gets a checkout from a bot**: Claude Code and Codex
+  (`ProviderId::leaves_checkout_config`, by name, so an agent nobody looked at is a no), whoever
+  wrote what's checked out. A bot on another agent chats, reads and searches through roll's tools,
+  in an empty folder of its own; asked to work on an issue or a change, its turn is refused
+  (`agent_no_checkout`), saying who can choose Claude Code or Codex in its settings. Roll refuses its
+  threads on another agent, and the daemon refuses again at each start and resume. For a bot several
+  people share, use Claude Code or Codex.
+- **The threads a bot starts run without that config too** (`thread.create` from a turn, on the
+  canvas), whatever branch is checked out where they work. In place of the checkout's own files they get the repo's
+  `AGENTS.md` and `CLAUDE.md` from the default branch, as the turn's own prompt does (`guide`,
+  which only the relay sets: 64 KiB together, a larger file named as left out; empty for a repo
+  the bot can't read). Their agents and forks keep it, and so does a person's fork of any bot's
+  thread. The project's setup script doesn't run in those worktrees; it runs in a bot's own turn's
+  only when its new branch starts from the default branch, as just fetched: another bot may have
+  written any other, so a turn on an open change starts without what the script installs.
+- **A machine on an older roll** takes a bot's own turn, and none of the threads bots start
+  (`bot.no_project_config`): roll refuses those, forks of them, and words, answers and rollbacks in them (409), and
+  says to update roll there; a thread waiting on an answer waits on through the update. With `ROLL_BOTS_FULL_ACCESS` off roll keeps no record of which threads a
+  turn started, so a person's words into one, or their fork of it, go through until the machine is updated. A bot's own sandbox is updated before its turn (§5.14, "An older home").
 - **Model output is data.** A bot's comment never starts another bot unless that bot's
   `allow` names the first one. A bot's own events never wake itself.
 - **A chat's recap is fenced.** When a chat's turn can't continue its conversation (§2.2), the
@@ -2890,9 +2951,10 @@ Owner admins read it at Bot → Audit and Settings → Bots → Audit.
 
 The provider's own memory is off in every session of a bot (its turns, the threads they start, and
 those threads' agents and forks), reading and writing: Claude Code's auto memory
-(`CLAUDE_CODE_DISABLE_AUTO_MEMORY` in `--settings`), Codex's memories (`features.memories`) and
-Grok's (`GROK_MEMORY`). What a bot remembers goes through `remember`, under the rules below. A
-person's own agents keep theirs as they set it.
+(`CLAUDE_CODE_DISABLE_AUTO_MEMORY` in `--settings`), Codex's memories (`features.memories`),
+Grok's (`GROK_MEMORY`) and Muse's (`MUSE_EXPERIMENTAL_MEMORY`). Claude Agent (ACP) gets Claude
+Code's switch as session settings (`_meta.claudeCode.options.settings`). What a bot remembers goes
+through `remember`, under the rules below. A person's own agents keep theirs as they set it.
 
 Every memory entry shows its provenance:
 - the turn that wrote it (with a link to its session),
@@ -3757,7 +3819,8 @@ Where the build differs from this design, both here and in `http-api.md`:
   - The fake providers (`ROLL_AGENT_FAKE=1`) script a bot's turn from what was asked:
     `roll:long <steps> <ms>` (a plan, then read, search, edit, test and text steps), `roll:ask` (a
     question with two choices, halfway) and `roll:limit <seconds>` (the plan's limit at the end).
-    `fake` and `echo` steer natively, so a steer reaches a running turn.
+    `fake`, `echo` and `claude` steer natively, so a steer reaches a running turn. A bot works in a
+    checkout on `claude` only (§7.1).
 - From the first live run (the dashboard on a real rolld, the fake provider's scripted turns):
   - A request the provider opens on the bot's thread (an approval, a question) is a request of the
     session, so a bot working at night is seen. `bot.report` opens its row the first pass it sees it
@@ -4368,13 +4431,13 @@ while words arrive, and both go the moment the turn ends. No bot screen drives t
   `bot-motion.ts` and `bot-head.ts`.
 - Bots that do the work without their person (§4.5, §4.6, §5.12, §5.14, §7.9), each a card or a
   receipt in the chat, one line with its answers, arriving with `pop-in`:
-  `components/bots/platform-card.tsx` (a call on roll's platform that asks: Yes and No, shown only to
-  the card's own person), `space-cards.tsx` (where a thing goes; a profile secret typed straight into
+  `components/bots/platform-card.tsx` (a call on roll's platform that asks: what it sends, Yes and No, shown
+  only to the card's own person), `space-cards.tsx` (where a thing goes; a profile secret typed straight into
   the person's own roll secrets, `lib/profile-secret.ts`; Keep or Discard what a bot asked to
   remember), `github-cards.tsx` (Import, with its live progress, `import-progress.tsx`),
   `platform-settings.tsx` (the profile's "What it can use": the GitHub connection, products,
   projects), `my-profile.tsx` (`/dashboard/settings/profile`, the person's own). `lib/bot-platform.ts`
-  and `lib/bot-reach.ts` word them (pure): never a route, tool or rule name on the surface.
+  and `lib/bot-reach.ts` word them (pure): never a route, tool or rule name on the surface while there are words for it.
 - Routes:
   - `routes/$owner/@{$handle}.tsx` (TanStack's prefixed parameter; a static prefix outranks the
     bare `$repo`, which is to be confirmed when the route tree is generated),
@@ -4440,6 +4503,7 @@ export interface ChatSummary {
 export type RoutineCondition = "default_branch_moved" | "open_changes" | { kind: "service_failing"; service: string; environment: string };
 export interface StandingApproval {   // §5.12: its maker's yes to the service's own deploy there (never a rule)
   id: string; action: "deploy"; service: string; service_name: string; environment: string;
+  project_name?: string | null;        // null on one given before roll kept it
   by: string; at: number;
 }
 export interface StandingApprovalInput { action: "deploy"; service: string; environment: string }
@@ -4449,6 +4513,7 @@ export interface ScheduledAskInput {
   repo?: string | null;                 // owner/name its turns check out
   standing?: StandingApprovalInput[];   // replaces the list; at most 5; adding takes the person's session
   confirm?: boolean;                    // PATCH, in the person's session: confirm a change made after outside text
+  rev?: number;                         // PATCH: the revision it was written over; 409 `stale` when it changed since
 }
 export interface ScheduledAsk {
   id: string; bot: string; message: string; cron: string; timezone: string; enabled: boolean;
@@ -4462,6 +4527,7 @@ export interface ScheduledAsk {
   last: { at: number; session: string; display: DisplayState } | null; // session: its maker's chat
   note: string | null;          // why it turned itself off
   created_by: string;           // its maker: each run acts within their rights now
+  rev: number;                  // bumped by every change
   created_at: number; updated_at: number;
 }
 export interface BotCreate {
@@ -4599,7 +4665,7 @@ export interface GithubCard {
 export interface BotRequest {
   id: string; session: string; turn: string | null; kind: RequestKind; for_user: string | null;
   thread_request: string | null;  // the provider's own request on the bot's thread: answering this answers it
-  manage: { action: "delete" | "access" | "can_lead"; bot: string | null; by: string | null; lead: boolean | null } | null; // §4.4, by handles
+  manage: { action: "delete" | "access" | "can_lead"; bot: string | null; by: string | null; lead: boolean | null; error?: string | null } | null; // §4.4, by handles; error: why the change a yes asked for wasn't made
   github: GithubCard | null;  // §4.6
   org?: { name: string; display_name: string } | null;  // §4.7: an org from a chat; answer `create` (with `name` for another handle) or `decline`; `answer.org`: {name, display_name} | {error, code}
   title: string; body: string; options: { id: string; label: string; primary: boolean }[];

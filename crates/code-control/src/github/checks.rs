@@ -262,7 +262,7 @@ async fn all(code: &Code, r: &RepoRow, c: &Change, ours: &[&Check], had: Option<
         return Ok(None);
     }
     let Some(code2) = code.me.upgrade() else { return Ok(None) };
-    let (repo, of) = (r.clone(), c.clone());
+    let (repo, of) = (r.clone(), crate::preview_readers::on_host(r, c));
     // Reads trees and kept passes: off the async threads.
     let v = tokio::task::spawn_blocking(move || code2.change_receipt(&repo, &of)).await.map_err(|e| Error::Internal(e.into()))??;
     let name = |v: &serde_json::Value| format!("`{}`", v.as_str().unwrap_or_default().replace(['`', '\n', '\r'], "'"));
@@ -289,12 +289,14 @@ async fn all(code: &Code, r: &RepoRow, c: &Change, ours: &[&Check], had: Option<
             if differs == 0 {
                 summary.push_str(&format!("\nroll asked both for the same {asked} requests: the answers match.\n"));
             } else {
-                let lines = v["preview"]["replay"]["differ"].as_array().into_iter().flatten().map(|q| {
+                let lines: Vec<String> = v["preview"]["replay"]["differ"].as_array().into_iter().flatten().map(|q| {
                     let lost: Vec<String> = q["removed"].as_array().into_iter().flatten().map(&name).collect();
                     let lost = if lost.is_empty() { String::new() } else { format!(", without {}", lost.join(", ")) };
                     format!("- {} {}: {} here, {} there{lost}", q["method"].as_str().unwrap_or_default(), name(&q["path"]), q["status"], q["main_status"])
-                });
-                summary.push_str(&format!("\nroll asked both for the same {asked} requests, and {differs} answer differently:\n{}\n", lines.collect::<Vec<_>>().join("\n")));
+                }).collect();
+                // Where anybody reads it there, only how many.
+                let which = if lines.is_empty() { ".".to_string() } else { format!(":\n{}", lines.join("\n")) };
+                summary.push_str(&format!("\nroll asked both for the same {asked} requests, and {differs} answer differently{which}\n"));
             }
         }
     }

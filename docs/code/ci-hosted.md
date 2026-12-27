@@ -36,6 +36,18 @@ jobs a minute.
 - **Nothing is missed in a burst.** A node that falls behind on the pushes coming in looks up which heads
   have no checks yet, and starts them.
 
+## On the servers the sandboxes run on
+
+CI has no servers of its own. Its machines (checks' and GitHub jobs') run beside people's sandboxes, on what
+those leave (`spare` at the machines service):
+
+- **A sandbox goes first.** When both want a processor, one of a sandbox's vCPUs weighs ten times one of
+  CI's. CI on an idle server runs at full speed.
+- **CI's disks have a limit**, so a build that writes a lot doesn't slow everybody's disk.
+- **CI only starts where room stays free**: a fifth of the server's memory, past what's always kept, and half
+  of its threads. Without that its jobs wait. A sandbox is placed as if CI's processor use weren't there.
+- **When a server runs short of memory, CI's machines sleep first**, and go on when there's room.
+
 ## When roll's machines are full
 
 Jobs wait, and accounts take turns. It's one queue for checks and GitHub Actions jobs

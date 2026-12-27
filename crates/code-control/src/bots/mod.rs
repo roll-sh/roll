@@ -12,6 +12,7 @@ pub(crate) mod access;
 pub(crate) mod api;
 pub(crate) mod assistant;
 pub(crate) mod authority;
+pub(crate) mod checkout;
 pub(crate) mod comments;
 pub(crate) mod credential;
 pub mod events;
@@ -425,6 +426,8 @@ pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
     ("bot_schedules", "untrusted_what", "TEXT"),
     // A routine's revision: every change compares it and swaps.
     ("bot_schedules", "rev", "INTEGER NOT NULL DEFAULT 0"),
+    // Whether a routine that waits for its person (`untrusted`) is on once they confirm it.
+    ("bot_schedules", "resumes", "INTEGER NOT NULL DEFAULT 1"),
     // What a declined card asked (its title is its person's): `{note, what}`, shown only while
     // the note is still that decline's, and only to whom `waiting` is.
     ("bot_schedules", "declined", "TEXT"),
@@ -630,6 +633,17 @@ pub(crate) fn own_sandbox(code: &Code, bot_id: &str, m: &crate::agents::store::M
         h["machine"] == m.id.as_str() || h["kind"] == "machine" && h["id"] == m.id.as_str()
     };
     Ok(!others.iter().any(names_m))
+}
+
+/// The bot that sandbox `sandbox`, running as machine `m`, is the own sandbox of ([`own_sandbox`]):
+/// only one roll recorded its turn making, whether full access is on or off.
+pub(crate) fn whose_sandbox(code: &Code, sandbox: &str, m: &crate::agents::store::MachineRow) -> code_sql::Result<Option<BotRow>> {
+    let db = code.db.sql();
+    let made_by = "SELECT b.id FROM bots b JOIN bot_sandboxes s ON s.bot_id = b.id WHERE s.sandbox_id = ? AND b.owner_id = ?";
+    match db.query_row(made_by, [sandbox, m.owner_id.as_str()], |r| r.get::<_, String>(0)).optional()? {
+        Some(id) if own_sandbox(code, &id, m)? => bot_by_id(db, &id),
+        _ => Ok(None),
+    }
 }
 
 /// One row of `bot_audit`, inside a write.

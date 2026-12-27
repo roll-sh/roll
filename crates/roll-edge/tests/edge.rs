@@ -19,7 +19,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
@@ -314,6 +314,9 @@ async fn healthz_follows_serving_and_draining() {
     };
     assert_eq!(status(&drain).await, (503, true), "starting");
     drain.set_serving(true);
+    drain.set_waiting(Some("reading roll's policy"));
+    assert_eq!(status(&drain).await, (503, true), "serving, without what it needs");
+    drain.set_waiting(None);
     assert_eq!(status(&drain).await, (200, false));
     let waiting = tokio::spawn({
         let d = drain.clone();
@@ -328,11 +331,22 @@ async fn healthz_follows_serving_and_draining() {
 /// answer, not under a request: the load balancer only moves new connections.
 #[tokio::test]
 async fn a_draining_node_closes_a_kept_connection_with_its_answer() {
+    let (addr, c, drain) = serving(axum::Router::new().route("/", get(|| async { "answer" }))).await;
+    let mut kept = kept_open(addr, &c).await;
+    drain.start();
+    kept.write_all(ASK).await.unwrap();
+    let got = rest(&mut kept).await;
+    assert!(got.starts_with("HTTP/1.1 200") && got.to_lowercase().contains("connection: close") && got.ends_with("answer"), "{got}");
+}
+
+const ASK: &[u8] = b"GET / HTTP/1.1\r\nHost: api.roll.test\r\n\r\n";
+
+/// The HTTPS listener in front of `api`: its address, a client for it, and its drain.
+async fn serving(api: axum::Router) -> (SocketAddr, TlsConnector, Drain) {
     let hosts = hosts();
     let cert = roll_edge::tls::self_signed(&hosts.all_cert_names()).unwrap();
     let store = CertStore::new();
     store.install(&cert.parse().unwrap());
-    let api = axum::Router::new().route("/", get(|| async { "answer" }));
     let routes = move |_: &Host, _: &Uri, _: &HeaderMap| Target::Router(api.clone());
     let cfg = HttpsConfig { hosts, cloudflare: TrustedProxies::parse("").unwrap(), listen: ListenOptions { proxy_protocol: true, ..Default::default() }, origin_pull: None, observe: None };
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -340,10 +354,13 @@ async fn a_draining_node_closes_a_kept_connection_with_its_answer() {
     let drain = Drain::new();
     drain.set_serving(true);
     tokio::spawn(roll_edge::http::serve(l, roll_edge::tls::server_config(store, roll_edge::http::ALPN), Arc::new(cfg), Arc::new(routes), drain.clone()));
+    (addr, connector(&[leaf(&cert)], None), drain)
+}
 
-    let mut kept = tls_connect(addr, "203.0.113.7:1".parse().unwrap(), "api.roll.test", &connector(&[leaf(&cert)], None)).await;
-    let ask = b"GET / HTTP/1.1\r\nHost: api.roll.test\r\n\r\n";
-    kept.write_all(ask).await.unwrap();
+/// A connection that had an answer (to [`ASK`]) and stays open.
+async fn kept_open(addr: SocketAddr, c: &TlsConnector) -> tokio_rustls::client::TlsStream<TcpStream> {
+    let mut kept = tls_connect(addr, "203.0.113.7:1".parse().unwrap(), "api.roll.test", c).await;
+    kept.write_all(ASK).await.unwrap();
     let mut buf = vec![0; 4096];
     let mut first = String::new();
     while !first.ends_with("answer") {
@@ -352,11 +369,152 @@ async fn a_draining_node_closes_a_kept_connection_with_its_answer() {
         first.push_str(std::str::from_utf8(&buf[..n]).unwrap());
     }
     assert!(!first.to_lowercase().contains("connection: close"), "{first}");
-    drain.start();
-    kept.write_all(ask).await.unwrap();
-    let mut rest = String::new();
-    let _ = tokio::time::timeout(Duration::from_secs(5), kept.read_to_string(&mut rest)).await.expect("closed after its answer");
-    assert!(rest.starts_with("HTTP/1.1 200") && rest.to_lowercase().contains("connection: close") && rest.ends_with("answer"), "{rest}");
+    kept
+}
+
+trait Both: AsyncRead + AsyncWrite + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Unpin> Both for T {}
+
+/// What the server still says on `io` until it closes it; then the client closes it too.
+async fn rest(io: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> String {
+    let mut got = String::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), io.read_to_string(&mut got)).await.expect("closed after its answer");
+    let _ = io.shutdown().await;
+    got
+}
+
+/// A stop answers on every connection the listener took, though nothing was asked on it when the
+/// stop began: the request may be on its way. One nobody ever asks on holds it up for a few
+/// seconds only.
+#[tokio::test]
+async fn a_stop_answers_on_every_connection_it_took() {
+    let (addr, c, drain) = serving(axum::Router::new().route("/", get(|| async { "answer" }))).await;
+    let from: SocketAddr = "203.0.113.7:1".parse().unwrap();
+    let name = ServerName::try_from("api.roll.test").unwrap();
+    // As the stop begins: one connected, no more.
+    let new = TcpStream::connect(addr).await.unwrap();
+    // One in the middle of its TLS handshake: half its first message is sent.
+    let mut half = TcpStream::connect(addr).await.unwrap();
+    half.write_all(&proxy_protocol::encode_v2(from, addr)).await.unwrap();
+    let (near, mut far) = tokio::io::duplex(1 << 16);
+    let handshake = tokio::spawn(c.connect(name.clone(), near));
+    let mut hello = [0; 100];
+    far.read_exact(&mut hello).await.unwrap();
+    half.write_all(&hello).await.unwrap();
+    // One past it, one that never says a word, and one a proxy keeps after an answer. The listener
+    // takes them in order: with this last one's answer it has them all.
+    let greeted = tls_connect(addr, from, "api.roll.test", &c).await;
+    let _silent = TcpStream::connect(addr).await.unwrap();
+    let kept = kept_open(addr, &c).await;
+
+    let stop = tokio::spawn({
+        let drain = drain.clone();
+        async move { drain.stop(Duration::ZERO, async {}).await }
+    });
+    drain.refusing().await;
+    let moment = || tokio::time::sleep(Duration::from_millis(200));
+    moment().await;
+    let new = {
+        let mut tcp = new;
+        tcp.write_all(&proxy_protocol::encode_v2(from, addr)).await.unwrap();
+        c.connect(name, tcp).await.unwrap()
+    };
+    tokio::spawn(async move { tokio::io::copy_bidirectional(&mut far, &mut half).await });
+    let handshake = handshake.await.unwrap().unwrap();
+    moment().await;
+    let mut unanswered = Vec::new();
+    let taken: [(&str, Box<dyn Both>); 4] = [("new", Box::new(new)), ("in its handshake", Box::new(handshake)), ("past its handshake", Box::new(greeted)), ("kept", Box::new(kept))];
+    for (what, mut io) in taken {
+        let _ = io.write_all(ASK).await;
+        let got = rest(&mut io).await;
+        if !(got.starts_with("HTTP/1.1 200") && got.to_lowercase().contains("connection: close") && got.ends_with("answer")) {
+            unanswered.push((what, got));
+        }
+    }
+    assert!(unanswered.is_empty(), "closed without an answer: {unanswered:?}");
+    tokio::time::timeout(Duration::from_secs(5), stop).await.expect("a silent connection doesn't hold it up for long").unwrap();
+}
+
+/// A stop closes a silent connection without a reset, though a request crosses the close: it waits
+/// for the client to close it too, and no longer.
+#[tokio::test]
+async fn a_stop_closes_a_silent_connection_without_a_reset() {
+    let (addr, c, drain) = serving(axum::Router::new().route("/", get(|| async { "answer" }))).await;
+    let mut kept = kept_open(addr, &c).await;
+    let stop = tokio::spawn(async move { drain.stop(Duration::ZERO, async {}).await });
+    let mut buf = [0; 64];
+    let n = tokio::time::timeout(Duration::from_secs(5), kept.read(&mut buf)).await.expect("closed").unwrap();
+    assert_eq!(n, 0, "nothing was asked");
+    // A reset comes back for the first of these, and fails the next.
+    kept.write_all(ASK).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!stop.is_finished(), "the stop is over before the client closed");
+    kept.shutdown().await.expect("no reset");
+    tokio::time::timeout(Duration::from_millis(500), stop).await.expect("over once the client closed").unwrap();
+    assert!(kept.get_ref().0.take_error().unwrap().is_none(), "no reset");
+}
+
+/// A stop waits for the answers under way (the process ends after it, and would cut them), and no
+/// longer. Their connections close behind them, whatever their head said. A WebSocket goes on until
+/// then.
+#[tokio::test]
+async fn a_stop_waits_for_the_answers_under_way() {
+    let [ready, go, end] = std::array::from_fn(|_| Arc::new(tokio::sync::Notify::new()));
+    let api = axum::Router::new()
+        .route("/events", get({
+            let end = end.clone();
+            move || async move {
+                let last = async move {
+                    end.notified().await;
+                    Ok("last")
+                };
+                axum::body::Body::from_stream(futures_util::stream::iter([Ok::<_, std::io::Error>("first")]).chain(futures_util::stream::once(last)))
+            }
+        }))
+        .route("/", get({
+            let (ready, go) = (ready.clone(), go.clone());
+            move || async move {
+                ready.notify_one();
+                go.notified().await;
+                "answer"
+            }
+        }))
+        .route("/ws", get(|ws: axum::extract::ws::WebSocketUpgrade| async move {
+            ws.on_upgrade(|mut s| async move {
+                while let Some(Ok(m)) = s.recv().await {
+                    if s.send(m).await.is_err() {
+                        break;
+                    }
+                }
+            })
+        }));
+    let (addr, c, drain) = serving(api).await;
+    let from: SocketAddr = "203.0.113.7:1".parse().unwrap();
+    let (mut ws, _) = tokio_tungstenite::client_async("wss://api.roll.test/ws", tls_connect(addr, from, "api.roll.test", &c).await).await.unwrap();
+    let mut slow = tls_connect(addr, from, "api.roll.test", &c).await;
+    slow.write_all(ASK).await.unwrap();
+    ready.notified().await;
+    let mut events = tls_connect(addr, from, "api.roll.test", &c).await;
+    events.write_all(b"GET /events HTTP/1.1\r\nHost: api.roll.test\r\n\r\n").await.unwrap();
+    let mut head = [0; 4096];
+    let n = events.read(&mut head).await.unwrap();
+    let head = String::from_utf8_lossy(&head[..n]).to_lowercase();
+    assert!(head.starts_with("http/1.1 200") && !head.contains("connection: close"), "{head}");
+
+    let stop = tokio::spawn(async move { drain.stop(Duration::ZERO, async {}).await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!stop.is_finished(), "the stop is over with an answer under way");
+    ws.send(tokio_tungstenite::tungstenite::Message::text("ping")).await.unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap().unwrap().unwrap();
+    assert_eq!(got.into_text().unwrap().as_str(), "ping");
+    // An event stream the server ends: a browser would ask for the next one on its connection.
+    end.notify_one();
+    let got = tokio::time::timeout(Duration::from_secs(1), rest(&mut events)).await.expect("closed behind its answer");
+    assert!(got.contains("last") && got.ends_with("0\r\n\r\n"), "{got}");
+    go.notify_one();
+    let got = rest(&mut slow).await;
+    assert!(got.starts_with("HTTP/1.1 200") && got.ends_with("answer"), "{got}");
+    tokio::time::timeout(Duration::from_secs(1), stop).await.expect("over with the last answer").unwrap();
 }
 
 #[tokio::test]
@@ -378,7 +536,7 @@ async fn a_spliced_connection_reaches_the_owner_with_its_first_bytes() {
         }),
     );
     let owner = format!("http://{}", spawn_router(roll_edge::splice::router(signer.clone(), handlers)).await);
-    let hop = Hop { product: "echo".into(), tenant: "t1".into(), client: "203.0.113.9:5000".parse().unwrap(), sni: Some("t1.redis.r1.roll.test".into()), hops: 0 };
+    let hop = Hop { product: "echo".into(), tenant: "t1".into(), client: "203.0.113.9:5000".parse().unwrap(), sni: Some("t1.redis.r1.roll.test".into()), login: None, hops: 0 };
 
     let (mut client, here) = tokio::io::duplex(1 << 16);
     let (o, s, h) = (owner.clone(), signer.clone(), hop.clone());

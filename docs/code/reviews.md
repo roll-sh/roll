@@ -134,6 +134,9 @@ repo (409).
 - **CODEOWNERS** is GitHub's syntax, read from the first of `CODEOWNERS`, `.roll/CODEOWNERS`,
   `.github/CODEOWNERS` and `docs/CODEOWNERS`.
   - The last matching line wins, and a line without owners un-owns its paths.
+  - It has at most 5,000 rules and 50,000 owners (a rule past them keeps its first one). When a
+    change has too many files to work out their owners, it waits with a `needs_codeowner` blocker
+    saying so.
   - `docs/*` owns `docs/a.md`, not `docs/sub/b.md`.
   - Owners:
     - `@name` is a user or an org token. For GitHub repos it's the GitHub login.

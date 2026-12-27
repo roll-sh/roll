@@ -127,6 +127,9 @@ export function PreviewNotes({ receipt }: { receipt: Receipt }) {
   const p = receipt.preview;
   if (!p) return null;
   const differs = p.replay?.differs ?? 0;
+  // Whoever can't write to a public repo reads how many, not which.
+  const errors = p.errors.filter((e) => e.title);
+  const listed = errors.length + p.slower_routes.length + (p.replay?.differ.length ?? 0) > 0;
   const worse = p.new_errors > 0 || p.slower_routes.length > 0 || differs > 0;
   const found = [p.new_errors > 0 && count(p.new_errors, "new error"), p.slower_routes.length > 0 && count(p.slower_routes.length, "slower route"), differs > 0 && count(differs, "different answer")].filter(Boolean);
   return (
@@ -143,9 +146,9 @@ export function PreviewNotes({ receipt }: { receipt: Receipt }) {
             {differs === 0 && ": the answers match"}
           </p>
         )}
-        {worse && (
+        {listed && (
           <ul className="space-y-0.5 text-[11.5px] text-muted">
-            {p.errors.map((e) => (
+            {errors.map((e) => (
               <li key={`${e.service} ${e.title}`} className="truncate" title={e.title}>
                 <span className="text-subtle">{e.service}:</span> <span className="font-mono">{e.title}</span>
               </li>

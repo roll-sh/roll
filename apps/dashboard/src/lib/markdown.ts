@@ -41,14 +41,22 @@ export function safeHref(url: string): string | null {
 }
 
 const FENCE = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*([^\s`]*)[^\n]*$/;
-const HEADING = /^[ \t]{0,3}(#{1,6})[ \t]+(.*?)[ \t#]*$/;
+const HEADING = /^[ \t]{0,3}(#{1,6})[ \t]+(.*)$/;
 const BULLET = /^[ \t]{0,3}[-*+][ \t]+(.*)$/;
 const ORDERED = /^[ \t]{0,3}\d{1,9}[.)][ \t]+(.*)$/;
 const QUOTE = /^[ \t]{0,3}>[ \t]?(.*)$/;
 const RULE = /^[ \t]{0,3}([-*_])([ \t]*\1){2,}[ \t]*$/;
-const TABLE_SEP = /^[ \t]*\|?[ \t]*:?-+:?[ \t]*(\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/;
-const DETAILS = /^[ \t]*<details>[ \t]*(?:<summary>(.*?)<\/summary>)?[ \t]*$/i;
+const DETAILS = /^[ \t]*<details>[ \t]*(?:<summary>(.*?)<\/summary>[ \t]*)?$/i;
 const DETAILS_END = /^[ \t]*<\/details>[ \t]*$/i;
+/** Quotes and details inside one another; anything deeper is text. */
+const MAX_DEPTH = 20;
+
+/** `s` without the characters of `chars` at its end. */
+function dropEnd(s: string, chars: string): string {
+  let end = s.length;
+  while (end > 0 && chars.includes(s[end - 1])) end--;
+  return s.slice(0, end);
+}
 
 /** A table row's cells: split on unescaped pipes (`\|` is a literal pipe), outer pipes dropped. */
 export function tableCells(line: string): string[] {
@@ -69,10 +77,20 @@ export function tableCells(line: string): string[] {
   return cells.map((c) => c.trim());
 }
 
-const isTableStart = (lines: string[], i: number) =>
-  lines[i].includes("|") && i + 1 < lines.length && TABLE_SEP.test(lines[i + 1]) && lines[i + 1].includes("-");
+/** The line under a table's head: `| --- | :-: |`. */
+const isTableSep = (line: string) =>
+  /^[ \t|:-]+$/.test(line) &&
+  line
+    .trim()
+    .replace(/^\|/, "")
+    .replace(/\|$/, "")
+    .split("|")
+    .every((c) => /^:?-+:?$/.test(c.trim()));
 
-export function parseMarkdown(src: string): Block[] {
+const isTableStart = (lines: string[], i: number) => lines[i].includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1]);
+
+export function parseMarkdown(src: string, depth = 0): Block[] {
+  if (depth > MAX_DEPTH) return src.trim() ? [{ t: "p", c: [{ t: "text", v: src }] }] : [];
   const lines = src.replace(/\r\n?/g, "\n").split("\n");
   const out: Block[] = [];
   let i = 0;
@@ -84,10 +102,13 @@ export function parseMarkdown(src: string): Block[] {
     }
     const fence = FENCE.exec(line);
     if (fence) {
-      const close = new RegExp(`^[ \\t]{0,3}${fence[1][0] === "`" ? "`" : "~"}{${fence[1].length},}[ \\t]*$`);
+      const closes = (l: string) => {
+        const m = /^[ \t]{0,3}(`+|~+)[ \t]*$/.exec(l);
+        return !!m && m[1][0] === fence[1][0] && m[1].length >= fence[1].length;
+      };
       const body: string[] = [];
       i++;
-      while (i < lines.length && !close.test(lines[i])) body.push(lines[i++]);
+      while (i < lines.length && !closes(lines[i])) body.push(lines[i++]);
       i++; // the closing fence (or the end)
       out.push({ t: "code", lang: fence[2] ?? "", v: body.join("\n") });
       continue;
@@ -104,14 +125,14 @@ export function parseMarkdown(src: string): Block[] {
         }
       }
       const body: string[] = [];
-      let depth = 0;
-      while (i < lines.length && !(DETAILS_END.test(lines[i]) && depth === 0)) {
-        if (DETAILS.test(lines[i])) depth++;
-        else if (DETAILS_END.test(lines[i])) depth--;
+      let open = 0;
+      while (i < lines.length && !(DETAILS_END.test(lines[i]) && open === 0)) {
+        if (DETAILS.test(lines[i])) open++;
+        else if (DETAILS_END.test(lines[i])) open--;
         body.push(lines[i++]);
       }
       i++; // </details> (or the end)
-      out.push({ t: "details", summary: parseInline(summary || "Details"), c: parseMarkdown(body.join("\n")) });
+      out.push({ t: "details", summary: parseInline(summary || "Details"), c: parseMarkdown(body.join("\n"), depth + 1) });
       continue;
     }
     if (isTableStart(lines, i)) {
@@ -122,8 +143,8 @@ export function parseMarkdown(src: string): Block[] {
       i += 2;
       const rows: Inline[][][] = [];
       while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
-        const cells = tableCells(lines[i++]);
-        rows.push(head.map((_, j) => parseInline(cells[j] ?? "")));
+        // A short row stays short: the page draws what's missing as one empty cell.
+        rows.push(tableCells(lines[i++]).slice(0, head.length).map(parseInline));
       }
       out.push({ t: "table", align: head.map((_, j) => align[j] ?? null), head: head.map(parseInline), rows });
       continue;
@@ -135,14 +156,14 @@ export function parseMarkdown(src: string): Block[] {
     }
     const heading = HEADING.exec(line);
     if (heading) {
-      out.push({ t: "h", level: Math.min(4, heading[1].length) as 1 | 2 | 3 | 4, c: parseInline(heading[2]) });
+      out.push({ t: "h", level: Math.min(4, heading[1].length) as 1 | 2 | 3 | 4, c: parseInline(dropEnd(heading[2], " \t#")) });
       i++;
       continue;
     }
     if (QUOTE.test(line)) {
       const body: string[] = [];
       while (i < lines.length && QUOTE.test(lines[i])) body.push(QUOTE.exec(lines[i++])![1]);
-      out.push({ t: "quote", c: parseMarkdown(body.join("\n")) });
+      out.push({ t: "quote", c: parseMarkdown(body.join("\n"), depth + 1) });
       continue;
     }
     if (BULLET.test(line) || ORDERED.test(line)) {
@@ -177,6 +198,13 @@ export function parseMarkdown(src: string): Block[] {
   return out;
 }
 
+/** What follows the `]` of a picture, of a picture in a link, and of a link: its address. */
+const IMG_TO = /^\]\((https?:\/\/[^)\s]+)(?:\s+"[^"]*")?\)/;
+const IMG_LINK_TO = /^\]\((https?:\/\/[^)\s]+)\)\]\(([^)\s]+)\)/;
+const LINK_TO = /^\]\(([^)\s]+)(?:\s+"[^"]*")?\)/;
+/** The longest address, with its title. */
+const MAX_ADDRESS = 4000;
+
 /** Inline spans. Unmatched markers stay as text. */
 export function parseInline(src: string): Inline[] {
   const out: Inline[] = [];
@@ -185,6 +213,23 @@ export function parseInline(src: string): Inline[] {
     if (text) out.push({ t: "text", v: text });
     text = "";
   };
+  // The next `]` on the line and what follows it, and the next `</sub>`: looked for once, however
+  // many brackets or tags come before them.
+  let close = -1;
+  const read = new Map<RegExp, { close: number; m: RegExpExecArray | null }>();
+  const bracket = (from: number, to: RegExp) => {
+    if (close < from) {
+      close = from;
+      while (close < src.length && src[close] !== "]" && src[close] !== "\n") close++;
+    }
+    let r = read.get(to);
+    if (!r || r.close !== close) {
+      r = { close, m: to.exec(src.slice(close, close + MAX_ADDRESS)) };
+      read.set(to, r);
+    }
+    return r.m && { label: src.slice(from, close), m: r.m, end: close + r.m[0].length };
+  };
+  let subEnd = -1;
   let i = 0;
   while (i < src.length) {
     const ch = src[i];
@@ -196,8 +241,8 @@ export function parseInline(src: string): Inline[] {
     }
     if (ch === "\n") {
       // Two trailing spaces (or a backslash) make a hard break; otherwise a newline is a space.
-      if (text.endsWith("  ")) {
-        text = text.replace(/ +$/, "");
+      if (i > 1 && src[i - 1] === " " && src[i - 2] === " ") {
+        text = dropEnd(text, " ");
         flush();
         out.push({ t: "br" });
       } else text += "\n";
@@ -218,48 +263,52 @@ export function parseInline(src: string): Inline[] {
       continue;
     }
     if (ch === "<" && /^<sub>/i.test(rest)) {
-      const end = rest.toLowerCase().indexOf("</sub>");
-      if (end > 5) {
+      if (subEnd < i + 5) {
+        const at = src.slice(i + 5).search(/<\/sub>/i);
+        subEnd = at === -1 ? Infinity : i + 5 + at;
+      }
+      if (subEnd > i + 5 && subEnd !== Infinity) {
         flush();
-        out.push({ t: "sub", c: parseInline(rest.slice(5, end)) });
-        i += end + 6;
+        out.push({ t: "sub", c: parseInline(src.slice(i + 5, subEnd)) });
+        i = subEnd + 6;
         continue;
       }
     }
     if (ch === "!" && rest[1] === "[") {
-      const m = /^!\[([^\]\n]*)\]\((https?:\/\/[^)\s]+)(?:\s+"[^"]*")?\)/.exec(rest);
-      if (m) {
+      const b = bracket(i + 2, IMG_TO);
+      if (b) {
         flush();
-        out.push({ t: "img", src: m[2], alt: m[1] });
-        i += m[0].length;
+        out.push({ t: "img", src: b.m[1], alt: b.label });
+        i = b.end;
         continue;
       }
     }
-    if (ch === "[" && rest[1] === "!") {
+    if (ch === "[" && rest[1] === "!" && rest[2] === "[") {
       // A linked picture (`[![CI](badge)](link)`): the picture inside the link.
-      const m = /^\[!\[([^\]\n]*)\]\((https?:\/\/[^)\s]+)\)\]\(([^)\s]+)\)/.exec(rest);
-      const href = m && safeHref(m[3]);
-      if (m && href) {
+      const b = bracket(i + 3, IMG_LINK_TO);
+      const href = b && safeHref(b.m[2]);
+      if (b && href) {
         flush();
-        out.push({ t: "link", href, c: [{ t: "img", src: m[2], alt: m[1] }] });
-        i += m[0].length;
+        out.push({ t: "link", href, c: [{ t: "img", src: b.m[1], alt: b.label }] });
+        i = b.end;
         continue;
       }
     }
     if (ch === "[") {
-      const m = /^\[([^\]\n]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/.exec(rest);
-      if (m) {
-        const href = safeHref(m[2]);
+      const b = bracket(i + 1, LINK_TO);
+      if (b) {
+        const href = safeHref(b.m[1]);
         flush();
-        if (href) out.push({ t: "link", href, c: parseInline(m[1]) });
-        else out.push(...parseInline(m[1]));
-        i += m[0].length;
+        const label = parseInline(b.label);
+        if (href) out.push({ t: "link", href, c: label });
+        else for (const n of label) out.push(n);
+        i = b.end;
         continue;
       }
     }
-    if (ch === "h" && /^https?:\/\//.test(rest) && (i === 0 || /[\s(]/.test(src[i - 1]))) {
-      const m = /^https?:\/\/[^\s<>"'`)]+/.exec(rest)!;
-      const url = m[0].replace(/[.,;:!?]+$/, "");
+    const address = ch === "h" && (i === 0 || /[\s(]/.test(src[i - 1])) ? /^https?:\/\/[^\s<>"'`)]+/.exec(rest) : null;
+    if (address) {
+      const url = dropEnd(address[0], ".,;:!?");
       flush();
       out.push({ t: "link", href: url, c: [{ t: "text", v: url }] });
       i += url.length;

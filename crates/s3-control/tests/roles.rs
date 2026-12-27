@@ -38,7 +38,7 @@ async fn start() -> T {
     let control = Control::new(store.clone(), ControlConfig::local(s3.clone())).await.unwrap();
     let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api = format!("http://127.0.0.1:{}", api_listener.local_addr().unwrap().port());
-    tokio::spawn(async move { axum::serve(api_listener, s3_control::api::router(control)).await.unwrap() });
+    tokio::spawn(async move { axum::serve(api_listener, s3_control::api::router(control).layer(axum::Extension(roll_auth::Unheld))).await.unwrap() });
     T { api, s3, store, clock, http: Client::new(), _dir: dir }
 }
 
@@ -126,6 +126,17 @@ async fn role_lifecycle() {
     assert!(bad(json!({ "name": "r1", "permission": "read", "trust": { "keys": ["RKNOSUCHKEY000000000"] } })).await.1.contains("no access key"));
     assert!(bad(json!({ "name": "r1", "permission": "read", "policy": { "Statement": [{ "Effect": "Allow", "Principal": "*", "Action": "s3:*", "Resource": "*" }] } })).await.1.contains("principal"));
     assert!(bad(json!({ "name": "r1", "permission": "read", "policy": { "Statement": [{ "Effect": "Maybe", "Action": "s3:*", "Resource": "*" }] } })).await.1.contains("policy"));
+    // One roll couldn't decide isn't saved, and what's stored doesn't stop other changes.
+    let asks = json!({ "Statement": [{ "Effect": "Allow", "Action": "s3:*", "Resource": "*", "Condition": { "StringNotEquals": { "aws:RequestedRegion": "eu-west-1" } } }] });
+    assert!(bad(json!({ "name": "r1", "permission": "read", "policy": asks })).await.1.contains("aws:RequestedRegion"));
+    assert!(t.err("PATCH", "/v1/storage/roles/browser-upload", Some(json!({ "policy": asks }))).await.1.contains("aws:RequestedRegion"));
+    let old = s3_store::sts::RoleSpec { description: String::new(), permission: s3_store::Permission::Read, buckets: None, policy: Some(asks.to_string()), trust: Default::default(), max_session_s: None };
+    t.store.create_role("old", old).await.unwrap();
+    assert_eq!(t.ok("PATCH", "/v1/storage/roles/old", Some(json!({ "description": "Kept" }))).await["policy"], asks);
+    // Sent again as it is, as the dashboard's form does; another one roll can't decide isn't taken.
+    assert_eq!(t.ok("PATCH", "/v1/storage/roles/old", Some(json!({ "description": "Again", "policy": asks }))).await["description"], "Again");
+    let other = json!({ "Statement": [{ "Effect": "Allow", "Action": "s3:*", "Resource": "*", "Condition": { "StringNotEquals": { "aws:RequestedRegion": "eu-west-2" } } }] });
+    assert!(t.err("PATCH", "/v1/storage/roles/old", Some(json!({ "policy": other }))).await.1.contains("aws:RequestedRegion"));
     assert_eq!(bad(json!({ "name": "r1", "permission": "read", "max_session_s": 50000 })).await.0, StatusCode::BAD_REQUEST);
     assert_eq!(bad(json!({ "name": "r1", "permission": "read", "trust": { "oidc": [{ "issuer": "ftp://x", "audiences": ["a"] }] } })).await.0, StatusCode::BAD_REQUEST);
     assert_eq!(bad(json!({ "name": "r1", "permission": "read", "trust": { "oidc": [{ "issuer": "https://x", "audiences": [] }] } })).await.0, StatusCode::BAD_REQUEST);

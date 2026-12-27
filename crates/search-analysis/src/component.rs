@@ -6,9 +6,10 @@
 //! a filter may run in a normalizer, which attributes it adds (for `_analyze` explain), its
 //! analysis mode (search-time-only filters), and how it behaves inside a synonym-parsing chain.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
-use crate::error::Result;
+use crate::error::{AnalysisError, Result};
 use crate::stream::{CharFilter, Filter, Tokenizer};
 
 /// Where an analyzer may run (`AnalysisMode`).
@@ -81,6 +82,97 @@ pub(crate) struct ChainParts<'a> {
     /// The referring filters (`multiplexer`, `condition`) being expanded, outermost first, to
     /// detect reference cycles.
     pub referring: &'a [Arc<str>],
+    pub count: &'a Count<'a>,
+}
+
+/// How many filters analyzers may have.
+#[derive(Clone, Copy)]
+pub(crate) struct Limits {
+    /// In one analyzer: its char filters, its token filters and those inside its `multiplexer`
+    /// and `condition` filters, counted wherever they are named.
+    pub analyzer: usize,
+    /// Inside the `multiplexer` and `condition` filters of all analyzers of an index.
+    pub inside: usize,
+    /// `multiplexer` and `condition` filters inside one another.
+    pub levels: usize,
+}
+
+impl Limits {
+    /// A new index or template, and the analyzer of an `_analyze` request.
+    pub const NEW: Limits = Limits {
+        analyzer: crate::MAX_FILTERS,
+        inside: 100 * crate::MAX_FILTERS,
+        levels: 100,
+    };
+    /// An index that exists keeps the analyzers it was made with.
+    pub const EXISTING: Limits = Limits {
+        analyzer: usize::MAX,
+        inside: 1000 * crate::MAX_FILTERS,
+        levels: 1000,
+    };
+}
+
+/// Counts the filters of an analyzer as it is built.
+pub(crate) struct Count<'a> {
+    analyzer: &'a str,
+    limits: Limits,
+    filters: Cell<usize>,
+    /// Those inside other filters, over every analyzer of the index so far.
+    inside: &'a Cell<usize>,
+}
+
+impl<'a> Count<'a> {
+    /// An analyzer that lists `own` filters itself.
+    pub fn new(
+        analyzer: &'a str,
+        own: usize,
+        limits: Limits,
+        inside: &'a Cell<usize>,
+    ) -> Result<Count<'a>> {
+        let count = Count {
+            analyzer,
+            limits,
+            filters: Cell::new(0),
+            inside,
+        };
+        count.add(own)?;
+        Ok(count)
+    }
+
+    fn add(&self, n: usize) -> Result<()> {
+        self.filters.set(self.filters.get().saturating_add(n));
+        if self.filters.get() > self.limits.analyzer {
+            return Err(AnalysisError::illegal(format!(
+                "Analyzer [{}] has more than [{}] filters, those inside its [multiplexer] and [condition] filters included",
+                self.analyzer, self.limits.analyzer
+            )));
+        }
+        Ok(())
+    }
+
+    /// `n` more filters, inside one of its own.
+    pub fn inside(&self, n: usize) -> Result<()> {
+        self.add(n)?;
+        self.inside.set(self.inside.get().saturating_add(n));
+        if self.inside.get() > self.limits.inside {
+            return Err(AnalysisError::illegal(format!(
+                "The analyzers up to [{}] have more than [{}] filters inside their [multiplexer] and [condition] filters",
+                self.analyzer, self.limits.inside
+            )));
+        }
+        Ok(())
+    }
+
+    /// The `multiplexer` or `condition` filter `name`, inside `outer` others.
+    pub fn enter(&self, name: &str, outer: usize) -> Result<()> {
+        if outer >= self.limits.levels {
+            return Err(AnalysisError::illegal(format!(
+                "Token filter [{name}] is inside [{outer}] other [multiplexer] and [condition] filters of analyzer [{}], at most [{}] may be inside one another",
+                self.analyzer, self.limits.levels
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Resolves a token filter by name in the current scope: Ok(None) when an index has no such

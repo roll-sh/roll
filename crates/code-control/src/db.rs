@@ -450,6 +450,7 @@ fn change_row(r: &Row<'_>) -> code_sql::Result<Change> {
         },
         checks: Vec::new(),
         preview: r.get::<_, Option<String>>(14)?.and_then(|s| serde_json::from_str(&s).ok()),
+        preview_teardown: None,
         landed_as: r.get(15)?,
         conflict: r.get::<_, Option<String>>(16)?.and_then(|s| serde_json::from_str(&s).ok()),
         created_at: r.get(17)?,
@@ -797,6 +798,7 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("agent_sandboxes", "env_scrub", "INTEGER NOT NULL DEFAULT 0"),
     ("agent_sandboxes", "copy_of", "TEXT"),
     ("agent_sandboxes", "disk_max_gb", "INTEGER"),
+    ("agent_sandboxes", "public_ports", "TEXT"),
     ("agent_sandbox_usage", "stopped_ms", "INTEGER NOT NULL DEFAULT 0"),
     ("agent_sandbox_usage", "cost_nanos", "INTEGER"),
     ("agent_sandbox_usage", "price_nanos", "INTEGER NOT NULL DEFAULT 0"),
@@ -920,6 +922,7 @@ impl Db {
             crate::agents::SCHEMA,
             crate::agents::share::SCHEMA,
             crate::agents::sandbox::store::SCHEMA,
+            crate::agents::sandbox::ports::SCHEMA,
             crate::agents::docs::SCHEMA,
             crate::agents::endpoints::SCHEMA,
             crate::agents::endpoint_refs::SCHEMA,
@@ -1934,7 +1937,7 @@ impl Db {
     /// event in the same transaction. `None` when the change doesn't exist or nothing changed;
     /// else the change's repo, the promise and the event's data.
     /// `teardown`: with `None` (the preview went), what its teardown said when it failed, kept for
-    /// the pull request's comment (a mark) and sent with the `preview` event.
+    /// the change (a mark, [`Change::preview_teardown`]) and sent with the `preview` event.
     pub fn set_change_preview_promised(&self, id: &str, preview: Option<&Preview>, teardown: Option<&str>) -> Result<Option<(String, crate::webhooks::Promises, Value)>> {
         let new = preview.map(json);
         self.write(|c| {
@@ -1951,7 +1954,7 @@ impl Db {
             }
             c.execute("UPDATE changes SET preview = ?, updated_at = ? WHERE id = ?", params![new, now(), id])?;
             if preview.is_none() {
-                crate::github::set_mark_in(c, &format!("pv-teardown:{id}"), teardown.unwrap_or(""))?;
+                crate::github::set_mark_in(c, &crate::github::teardown_key(id), teardown.unwrap_or(""))?;
                 hold_gone_in(c, id, old.as_deref())?;
             }
             // What this update reached that the stored preview hadn't at its head (`became`): an

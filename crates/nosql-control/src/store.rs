@@ -4,6 +4,7 @@
 //! `nosql_control`) in a cluster, so every node sees one catalog.
 
 use code_sql::{Db, OptionalExtension, Row, Target, params};
+use nosql_engine::config::MaskCall;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -44,6 +45,14 @@ pub struct NosqlDb {
     #[serde(skip)]
     pub password: String,
     pub created_at: i64,
+    /// Unix seconds since when a branch's logins are its own: none of its parent's opens it, and
+    /// none of its own its parent. `None`: it opens with its parent's.
+    #[serde(skip)]
+    pub own_logins_at: Option<i64>,
+    /// Its deletion has begun: it opens to nobody, and roll goes on with it until it's gone. Which state
+    /// of it was stored then ("": none any more).
+    #[serde(skip)]
+    pub deleting: Option<String>,
 }
 
 /// One import into a database (`cql://` live import; `s3://` is accepted but not yet run).
@@ -123,7 +132,7 @@ pub struct UsageSample {
     pub net_out: i64,
 }
 
-const DB_COLS: &str = "id, name, dialect, datacenter, rack, cluster_name, settings, durability, idle_timeout_s, history_retention_s, read_only, masking, expires_at, parent_id, parent_at, schema_only, superuser, password, created_at";
+const DB_COLS: &str = "id, name, dialect, datacenter, rack, cluster_name, settings, durability, idle_timeout_s, history_retention_s, read_only, masking, expires_at, parent_id, parent_at, schema_only, superuser, password, created_at, own_logins_at, deleting";
 const IMPORT_COLS: &str = "id, db_id, source, keyspaces, every_s, state, rows, tables_done, tables_total, error, runs, started_at, finished_at, next_run_at, created_at";
 
 fn json_map(r: &Row, i: usize) -> code_sql::Result<Map<String, Value>> {
@@ -141,6 +150,30 @@ fn masks(mut m: Map<String, Value>) -> Map<String, Value> {
         }
     }
     m
+}
+
+/// Adds a parent's masks to a branch's own, and answers the columns whose mask is new. A column both
+/// name gets the mask that hides what both hide ([`MaskCall::hiding_both`]), so none is ever shown
+/// more of than before.
+pub fn hide_too(own: &mut Map<String, Value>, parents: Map<String, Value>) -> Vec<String> {
+    let call = |f: &Value| f.as_str().and_then(|f| MaskCall::parse(f).ok());
+    let mut added = Vec::new();
+    for (column, theirs) in parents {
+        let mask = match own.get(&column) {
+            None => theirs,
+            Some(ours) if *ours == theirs => continue,
+            Some(ours) => {
+                let both = call(ours).unwrap_or_default().hiding_both(&call(&theirs).unwrap_or_default());
+                if call(ours).as_ref() == Some(&both) {
+                    continue;
+                }
+                both.to_string().into()
+            }
+        };
+        added.push(column.clone());
+        own.insert(column, mask);
+    }
+    added
 }
 
 fn db_row(r: &Row) -> code_sql::Result<NosqlDb> {
@@ -164,6 +197,8 @@ fn db_row(r: &Row) -> code_sql::Result<NosqlDb> {
         superuser: r.get(16)?,
         password: r.get(17)?,
         created_at: r.get(18)?,
+        own_logins_at: r.get(19)?,
+        deleting: r.get(20)?,
     })
 }
 
@@ -241,6 +276,8 @@ impl Store {
         db.add_column("nosql_usage", "alternator_requests", "INTEGER NOT NULL DEFAULT 0")?;
         // The node running an import (`state = 'running'`), so another can take it over.
         db.add_column("nosql_imports", "node", "TEXT")?;
+        db.add_column("nosql_databases", "own_logins_at", "INTEGER")?;
+        db.add_column("nosql_databases", "deleting", "TEXT")?;
         Ok(Self { db })
     }
 
@@ -258,9 +295,13 @@ impl Store {
         &self.db
     }
 
+    /// A branch gets the masks its parent has now: one may have been added while it was made.
     pub fn insert_db(&self, d: &NosqlDb) -> anyhow::Result<()> {
         self.db.execute(
-            &format!("INSERT INTO nosql_databases ({DB_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)"),
+            &format!(
+                "INSERT INTO nosql_databases ({DB_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
+                 COALESCE((SELECT masking FROM nosql_databases WHERE id = ?14), ?12), ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)"
+            ),
             params![
                 d.id,
                 d.name,
@@ -280,18 +321,20 @@ impl Store {
                 d.schema_only,
                 d.superuser,
                 d.password,
-                d.created_at
+                d.created_at,
+                d.own_logins_at,
+                d.deleting
             ],
         )?;
         Ok(())
     }
 
-    /// Rewrites every column but `id` and `created_at`.
+    /// Stores what a caller may change. The password, whose logins they are, the parent's moment and a
+    /// deletion have statements of their own: each may change while this row is in somebody's hands.
     pub fn update_db(&self, d: &NosqlDb) -> anyhow::Result<()> {
         self.db.execute(
             "UPDATE nosql_databases SET name = ?2, dialect = ?3, datacenter = ?4, rack = ?5, cluster_name = ?6, settings = ?7,
-             durability = ?8, idle_timeout_s = ?9, history_retention_s = ?10, read_only = ?11, masking = ?12, expires_at = ?13,
-             parent_id = ?14, parent_at = ?15, schema_only = ?16, superuser = ?17, password = ?18 WHERE id = ?1",
+             durability = ?8, idle_timeout_s = ?9, history_retention_s = ?10, read_only = ?11, masking = ?12, expires_at = ?13 WHERE id = ?1",
             params![
                 d.id,
                 d.name,
@@ -305,15 +348,39 @@ impl Store {
                 d.history_retention_s,
                 d.read_only,
                 to_json(&d.masking),
-                d.expires_at,
-                d.parent_id,
-                d.parent_at,
-                d.schema_only,
-                d.superuser,
-                d.password
+                d.expires_at
             ],
         )?;
         Ok(())
+    }
+
+    pub fn set_password(&self, id: &str, password: &str) -> anyhow::Result<()> {
+        self.db.execute("UPDATE nosql_databases SET password = ?2 WHERE id = ?1", params![id, password])?;
+        Ok(())
+    }
+
+    /// `d`'s password, and since when it opens nothing else.
+    pub fn set_own_logins(&self, d: &NosqlDb) -> anyhow::Result<()> {
+        self.db.execute("UPDATE nosql_databases SET password = ?2, own_logins_at = ?3 WHERE id = ?1", params![d.id, d.password, d.own_logins_at])?;
+        Ok(())
+    }
+
+    /// From here on it can only be deleted ([`NosqlDb::deleting`]), or with `None` it's a database again.
+    pub fn set_deleting(&self, id: &str, stored: Option<&str>) -> anyhow::Result<()> {
+        self.db.execute("UPDATE nosql_databases SET deleting = ?2 WHERE id = ?1", params![id, stored])?;
+        Ok(())
+    }
+
+    /// What a reset changes of branch `id`: it's `parent`'s state of `at` (`None`: not yet), and hides
+    /// what `parent` hides now beside what it hides itself. Answers the columns whose mask is new here.
+    pub fn reset_db(&self, id: &str, parent: &str, at: Option<i64>) -> anyhow::Result<Vec<String>> {
+        Ok(self.db.write(|c| {
+            let of = |id: &str| c.query_row("SELECT masking FROM nosql_databases WHERE id = ?1", [id], |r| json_map(r, 0)).optional();
+            let mut masking = masks(of(id)?.unwrap_or_default());
+            let added = hide_too(&mut masking, masks(of(parent)?.unwrap_or_default()));
+            c.execute("UPDATE nosql_databases SET masking = ?2, parent_at = COALESCE(?3, parent_at) WHERE id = ?1", params![id, to_json(&masking), at])?;
+            Ok::<_, code_sql::Error>(added)
+        })?)
     }
 
     pub fn db(&self, id: &str) -> anyhow::Result<Option<NosqlDb>> {
@@ -328,9 +395,9 @@ impl Store {
         Ok(self.db.query(&format!("SELECT {DB_COLS} FROM nosql_databases ORDER BY created_at, id"), (), db_row)?)
     }
 
-    /// Databases with `expires_at <= now`.
+    /// Databases to delete: `expires_at <= now`, or a deletion that stopped halfway.
     pub fn expired(&self, now: i64) -> anyhow::Result<Vec<NosqlDb>> {
-        Ok(self.db.query(&format!("SELECT {DB_COLS} FROM nosql_databases WHERE expires_at IS NOT NULL AND expires_at <= ?1 ORDER BY expires_at, id"), [now], db_row)?)
+        Ok(self.db.query(&format!("SELECT {DB_COLS} FROM nosql_databases WHERE (expires_at IS NOT NULL AND expires_at <= ?1) OR deleting IS NOT NULL ORDER BY expires_at, id"), [now], db_row)?)
     }
 
     /// Direct branches of a database.
@@ -497,6 +564,8 @@ pub(crate) mod tests {
             superuser: "cassandra".into(),
             password: "pw".into(),
             created_at: 1,
+            own_logins_at: None,
+            deleting: None,
         }
     }
 
@@ -572,8 +641,11 @@ pub(crate) mod tests {
         d.read_only = true;
         d.expires_at = Some(50);
         d.masking = json!({"ks.t.c": "mask_null()"}).as_object().unwrap().clone();
-        d.password = "new".into();
+        // Changed while somebody has the row as it was: it stays.
+        s.set_own_logins(&NosqlDb { password: "new".into(), own_logins_at: Some(7), ..d.clone() }).unwrap();
+        s.reset_db("na", "none", Some(8)).unwrap();
         s.update_db(&d).unwrap();
+        (d.password, d.own_logins_at, d.parent_at) = ("new".into(), Some(7), Some(8));
         assert_eq!(s.db("na").unwrap().unwrap(), d);
         let mut b = sample_db("nb", "app-pr");
         b.parent_id = Some("na".into());
@@ -583,6 +655,10 @@ pub(crate) mod tests {
         assert_eq!(s.dbs().unwrap().iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), ["na", "nb"]);
         assert_eq!(s.expired(49).unwrap().len(), 0);
         assert_eq!(s.expired(50).unwrap()[0].id, "na");
+        s.set_deleting("nb", Some("")).unwrap();
+        assert_eq!(s.expired(49).unwrap().iter().map(|d| (d.id.as_str(), d.deleting.as_deref())).collect::<Vec<_>>(), [("nb", Some(""))]);
+        s.set_deleting("nb", None).unwrap();
+        assert_eq!(s.expired(49).unwrap().len(), 0);
         s.delete_db("na").unwrap();
         assert!(s.db("na").unwrap().is_none());
     }

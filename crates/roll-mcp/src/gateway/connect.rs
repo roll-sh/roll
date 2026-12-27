@@ -75,7 +75,7 @@ fn landing_ok(path: &str) -> bool {
 
 /// A person's connection as their own answers show it.
 pub(super) fn own_view(c: &Connection) -> Value {
-    json!({ "state": c.state, "why": c.why, "issuer": c.issuer, "scopes": c.scopes, "wanted_scopes": c.wanted_scopes, "expires_at": c.expires_at, "connected_at": c.connected_at, "refreshed_at": c.refreshed_at, "via": c.via })
+    json!({ "state": c.state, "why": c.why, "issuer": c.issuer, "scopes": c.scopes, "wanted_scopes": c.wanted_scopes, "since": c.since, "expires_at": c.expires_at, "connected_at": c.connected_at, "refreshed_at": c.refreshed_at, "via": c.via })
 }
 
 /// `POST /v1/mcp/upstreams/{id}/connect {return_to?}` → `{authorize_url, expires_in}`: where the
@@ -345,7 +345,7 @@ impl Gateway {
             return Err(Error::NotFound(format!("no upstream {} that takes a sign-in", up.name)));
         }
         let (a, u, id) = (self.access.clone(), user.to_string(), up.id.clone());
-        let reaches = blocking(move || Ok(a.person_reaches(&u, "mcp", upstreams::KIND, &id, Action::Read))).await?;
+        let reaches = blocking(move || Ok(a.person_reaches(&u, "mcp", upstreams::KIND, &id, Action::Read).unwrap_or(false))).await?;
         if reaches { Ok(()) } else { Err(Error::NotFound(format!("no upstream {} that takes a sign-in", up.name))) }
     }
 
@@ -447,7 +447,7 @@ impl Gateway {
         if matches!(marked, Ok(true)) {
             tracing::info!(upstream = %up.id, user = %conn.user, "a person's connection to an upstream MCP server needs a reconnect: {why}");
         }
-        let now = Connection { state: "reconnect".into(), why: Some(why.to_string()), sealed: None, ..conn.clone() };
+        let now = Connection { state: "reconnect".into(), why: Some(why.to_string()), since: Some(code_sql::now_ms()), sealed: None, ..conn.clone() };
         self.unusable(up, Some(&now)).unwrap_or_else(|| Failure::Unreachable(why.to_string()))
     }
 

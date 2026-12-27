@@ -624,13 +624,13 @@ state. A pass of the reconciler:
        whatever happened. `rehearsal` (`{head, by, at, ok, ms, error}`, `ok` null while it waits)
        says how it went beside the release's time, at the head it's for only (one asked at an
        earlier head never runs, and an earlier head's outcome isn't shown); a failure is said
-       (masked, one line), never the converge's, and it runs once a head. With
+       (masked, one line; on the change only to who can write to the repo), never the converge's, and it runs once a head. With
        `release_checks` (`check` or `required`, off by default) roll rehearses it at every head of
        a change instead, queued or not, and with `required` the change can't land in roll until,
        at its head, with its preview settled there (main's code runs before it settles), the
        rehearsal passed and main's code didn't break on its migrated data (step
        4e; `release` on the change's blockers: "its release hasn't been rehearsed on today's data
-       at its head yet", "its release failed on today's data: …", "main's code breaks on its
+       at its head yet", "its release failed on today's data: see its preview", "main's code breaks on its
        migrated data: /orders (500): expand first, contract in a later change"). Rehearsed at each
        head before it's queued, the blocker never waits on the queue that would ask for it; a
        preview with no Postgres branch has nothing to rehearse, and a check of main's code that
@@ -695,8 +695,9 @@ state. A pass of the reconciler:
    when a removal after it is retried (a crash during the job itself runs it again, so make it
    safe to repeat). A failure doesn't keep the preview: it's in rolld's log and the activity, and
    the change is told as the preview goes (`Code::report_environment_gone`): the `preview` event
-   carries `teardown` (its exit code and output's tail) and the pull request's comment reads
-   "deleted. Its teardown failed:" with that output in a fence it can't close.
+   carries `teardown` (its exit code and output's tail), the change shows it to who can write to
+   the repo (`preview_teardown`), and the pull request's comment says that it failed and links
+   to the change. The output itself is never in the comment.
 
 The reconciler passes every 15 s, and right away when something is asked of it or roll code
 says something changed. What a pass costs follows what changed, not how many projects and
@@ -930,7 +931,7 @@ fails saying so).
 | `postgres` | `pg_control::Control::create_branch` from the project's `main`. A running parent is copied by the file system between `pg_backup_start` and `pg_backup_stop` (`cp --reflink=auto`): blocks are shared on XFS and btrfs (the fleet's gp3 volumes are XFS), a plain copy on ext4 | In place (`POST /v1/projects/{id}/branches/{branch}/reset`): the same branch, endpoint and `DATABASE_URL`, its own history started again | Its local data directory until the preview has been idle an hour (then evicted), then its own base backup in object storage | Copy-on-write where the file system reflinks; a full directory on ext4 (this machine). |
 | `redis` | `redis_control::Control::branch` | Delete and branch again | Nothing in memory; its manifest and the segments it pins | Copy-on-write in storage. Loading replays the parent into memory. |
 | `bucket` | `s3_store::Store::branch_bucket` | Delete and branch again | The objects it wrote, plus the parent's writes pushed down to it | One row to create. Credentials are a write key scoped to the branch. |
-| `nosql` | `nosql_control::Control::branch` (`schema_only` for `schema`) | `nosql_control::Control::reset`: same id, endpoint and credentials | The SSTables it wrote | Zero copy. Masking policies are inherited. |
+| `nosql` | `nosql_control::Control::branch` (`schema_only` for `schema`) | `nosql_control::Control::reset`: same id, endpoint and credentials | The SSTables it wrote | Zero copy. Masking policies are inherited; logins are its own: a password of its own, and the parent's other roles come along without theirs. A branch from before that has them from its next reset. |
 | `stream` | `branch`: `POST /v1/streams/{s}/branches` on the parent's owner, a new stream with the parent's topics and configs whose partitions share the parent's chunks as of the branch (same offsets, nothing copied) and its committed group offsets. `schema`: a new stream with the parent's topics and configs, no records | Delete and branch again | The chunks it wrote (`own_bytes`; what it shares stays the parent's) | Zero copy. Retention, compaction and deletes on either side delete only objects no stream references, so a branch outlives its parent. A transaction open at the branch is aborted in it. See the broker's README, "Branches". |
 | `queue` | A vhost with the parent vhost's definitions (exchanges, queues, bindings, policies), no messages | Delete and branch again | Nothing (a vhost suspends after 5 minutes) | A branch never holds production messages. |
 | `tasks` | A new tenant with no messages and no schedules | Delete and create again | Its own SQLite file | Copied schedules would call production endpoints, so they never are. Its services get the tenant's own URL, token and webhook signing keys (`ROLL_TASKS_SIGNING_KEY`, `ROLL_TASKS_NEXT_SIGNING_KEY`, read at each start), so its deliveries verify; roll apps' `tasks` link (#792) names them. |
@@ -2221,8 +2222,9 @@ default) with the project's `env` overrides and the branched resources' URLs on 
   hour for a settled preview, at once for a deploy, a reset or a refresh), so a teardown that never happened
   leaves it for a day at most; roll secrets then deletes it and revokes its leases.
 - **Keys that don't resolve are said.** A reference to nothing, or to a protected value an
-  untrusted preview may not read, leaves the key out (a check would fail on it); the preview's
-  activity names those keys once, again whenever the set changes.
+  untrusted preview may not read, leaves the key out (a check would fail on it): it isn't set,
+  never set empty. The preview's activity names those keys and why once, again whenever the set
+  changes.
 - The environment is deleted with the preview.
 
 ## Schema changes
@@ -2965,8 +2967,9 @@ preview = true          # on the change's preview, once it's ready at this head
 - **How it reports.** As any check: its status on the change, its log and summary, its run
   record and cost, and `required_checks` or the queue's rules decide whether it holds the
   change. Its summary ends `on its preview (ready after 41.2s)`.
-  - **The preview failed** at this head: the check fails at once with the preview's error
-    (`not run: its preview failed at this head: …`). Run it again once the preview is up.
+  - **The preview failed** at this head: the check fails at once
+    (`not run: its preview failed at this head`). The reason is on the change, for people who can
+    write to the repo. Run it again once the preview is up.
   - **No preview came up within the check's `timeout`**: it fails, saying what it waited for
     (the preview is `creating`, waits for approval, or the change has none).
   - **No preview is coming**: the project's own filters leave the change out (`skip_authors`,
@@ -3193,7 +3196,9 @@ rotation"), `unopened` how many no key here opens.
   it as, with where (`served_secrets: [{key, path}]`, for the run's head): on the record, first
   on the sheet's verdict strip ("1 secret value in what it serves") and in a box under it, in
   `roll preview show`, in the activity when it changes, and in the pull request comment
-  ("**Secret values in what it serves:** `STRIPE_KEY` in `/assets/app.js`"), never the value
+  ("**Secret values in what it serves:** `STRIPE_KEY` in `/assets/app.js`") and on the change's
+  page, never the value. On a public repository the comment, and the change for who can't write
+  there, only say how many ("It serves 1 secret value. See which in roll")
   (checked in the screenshot image: a page's document, its script and its fetch answer kept by
   path, the query left out; live: `scripts/preview-cost.sh`'s service serves its environment at
   `/env.txt`, and the record names `DATABASE_URL` there without the password).
@@ -3646,6 +3651,21 @@ rotation"), `unopened` how many no key here opens.
         seconds. A mask request has the adapter's 600 s (below): a shape-keeping rule reaches
         it at about a quarter of the rows `hash` does. Masked bases pay it once a day, not
         once a preview.
+    - **Never more than the database shows**: a NoSQL database can hide columns itself
+      (`masking`, docs/nosql/contracts.md), and a branch of it hides that too wherever the
+      project's rule for the column (`keep` too) would show more of a value, by the function a
+      reset uses (`nosql_control::store::hide_too`: a mask that hides what both hide). So for a new preview, a reset one and a lasting environment's branch
+      (`Brancher::hide_as_parent`, in `Engine::mask_branch`, the one way to all three); what the
+      database hides and no rule names is hidden too. To show more, change the mask on the
+      database, where it's seen and recorded. The preview names the columns (`masks_kept`,
+      its activity), so does an environment (`data.branches[].masks_kept`), and saving such a rule
+      answers a line in `warnings`. The database's masks are read when the branch is masked: one
+      put there later comes with the next reset. One taken off there later stays on a preview
+      whose rules don't mask the column, until the preview is made again: a reset never takes a
+      mask off. A database whose masks can't be read fails it,
+      with nothing handed over
+      (`engine.rs::a_databases_own_mask_stays_where_a_rule_shows_more`,
+      `rolld/src/previews/data.rs::a_nosql_branch_shows_no_more_than_its_database`).
     - **Safe by default** (Tonic flags new sensitive columns, Neosync needs a rule for each): every
       Postgres, NoSQL and search parent branched with its rows (`branch` or `subset`; `schema`
       copies none), rules or not, has every column that looks like people's data (the
@@ -3804,8 +3824,8 @@ rotation"), `unopened` how many no key here opens.
     `branch`, as the rule being edited says, so switching one to `branch` shows them at once),
     and names those that look like people's data and have no mask yet, each with a rule
     (`mask::suggest`). A scoped token sees only the resources its grant lets it read
-    (`Grant::allows`, `read` on `postgres:<ref>` and the rest): column names are the product's
-    metadata. The promise: **a suggested rule never fails the masking**, since a failed mask fails
+    (`Grant::allows`, `read` on `postgres:<ref>` and the rest), and a person's own token only
+    those they read themselves too: column names are the product's metadata. The promise: **a suggested rule never fails the masking**, since a failed mask fails
     the whole preview and "Add all" applies every one.
     - What's read, and what isn't. At most 2,000 columns per resource (`SUGGEST_COLUMNS_MAX`),
       each resource for at most 10 s (`SUGGEST_READ_FOR`). A Postgres parent whose compute
@@ -4858,8 +4878,13 @@ backends' own, before previews key them), and keeps the ones main's doesn't have
 (`new_errors`: how many, and the most frequent five by service and title, masked and shown to
 120 characters; their values are read only when that set moved). The verdict strip leads with
 "2 new errors against main" (opening Errors) and the change page lists them; the pull request's
-comment only counts them by service (their lines can hold a branch's data, and anyone reading the
-pull request reads its comment). A change reports the preview again; an error fixed (gone from
+comment only counts them by service and links there (their lines can hold a branch's data, and
+anyone reading the pull request reads its comment). On a public repo the change page has their
+text for who can write to it; everybody else sees how many there are and in which service. The
+same goes for the first page's own errors, on the page and in a public pull request's comment, and
+for the values in the schema changes: a default, a check, an index's condition and an enum's labels
+read `…`, names and types stay (`code-control/src/preview_readers.rs`). A repo whose host didn't
+say that it's private counts as public. A change reports the preview again; an error fixed (gone from
 the last hour) goes. A preview asleep keeps what it last said. An error whose line holds a
 per-preview value reads as new only if it's new without them: a group main's has under another
 fingerprint is the same one when their titles match with each preview's own names (its id and
@@ -4873,7 +4898,9 @@ trace without the span counts as 0) here and on main's preview, and the one that
 sheet's route table ("SELECT orders +280 ms"), the record's `slower_routes`, the change page and
 the pull request's comment (checked live in `scripts/preview-cost.sh`, against main's preview
 running beside the change's, with `ROLL_PREVIEWS_COMPARE_EVERY=5`). Only spans this node keeps compare (main's on its holder); a roll
-apps service's traces have no spans here, so its routes say no reason.
+apps service's traces have no spans here, so its routes say no reason. On a public repo the comment,
+and the change for who can't write there, say the route and its times without the span: its name
+is in the app's traces, on none of its pages.
 `a_slower_routes_time_is_put_on_the_span_that_grew`.
 
 Regressions as a check (Lighthouse CI's budgets, Sentry's regression gates): with the project's
@@ -6688,7 +6715,10 @@ service's: "Notes on every preview", below).
     that can't run (an element that never appears, a key on nothing, a page that left the
     origin, the 20 s spent) or assertion that doesn't hold, and says which: `step_at` (1 on, of
     the flow's steps as listed, checkpoints counted) and why (`step`: `click #pay: nothing
-    matched`, `text "Order placed" isn't on the page`, `path is /orders: it's /cart`). The
+    matched`, `text "Order placed" isn't on the page`, `path is /orders: it's /cart`). A reason
+    never quotes what a flow of its run or their sign-in types, of whatever length: one that
+    would, or that was too long to keep whole, says only what kind of thing wasn't so ("the text
+    it expects isn't on the page"). The
     checkpoint after it is taken where it stopped, and so are the ones after that (the flow
     goes no further). roll stopping it before a typed step without its value isn't a failure:
     that checkpoint says only `step`, and the flow is `stopped`.
@@ -6709,8 +6739,12 @@ service's: "Notes on every preview", below).
       push fixes it. An acceptance carries to a later head only where that head's checkpoint
       didn't fail: a push that still fails there asks someone again, however alike its picture. `roll/visual` fails ("Flow checkout failed at step 1: click #add: nothing
       matched: fix it, or accept it in roll"), the comment says it, and with `required` roll
-      code's landing waits ("its flow checkout failed at step 1: click #add: nothing matched,
-      where main's doesn't: fix it, or someone else accepts it on its preview"). A rule of its own
+      code's landing waits ("its flow checkout failed at step 1, where main's doesn't: fix it, or
+      someone else accepts it on its preview": at which step, not why, since every reader reads a
+      blocker). On a public repository the status, the comment and the change, for who can't
+      write there, say why only while anybody can open the preview (`access: "public"`); else
+      they say at which step too. The same goes for the page's words against main's and an
+      accessibility finding's markup: how many, and a link to roll. A rule of its own
       (`flows: off | check | required`) was the other way; the flows' checkpoints are already
       the visual review's pages, accepted, refused and carried forward there, so a failure joins
       them rather than needing a second rule, status and setting for the same pages.
@@ -7264,20 +7298,23 @@ service's: "Notes on every preview", below).
     - a note from outside the team (a share link's guest, a reader who can't push): nothing of
       it, not its words, its page or its author's name. The comment says a note from outside the
       team is meant and links to it; the person's own `text` is required (400 without);
-    - a failed preview: the last 20 lines of the error the preview shows (300 characters each),
-      as a code block that says it's the preview's own output;
+    - a failed preview: that it failed, at which head and attempt, and that why is on the change,
+      in its preview's error. Never the error itself: everybody who reads the repo reads the
+      comment, and why a preview failed is for who can write to it. A bot that can write reads it
+      on the change (`preview.error`), one that can't gets no more than its asker says. The comment
+      asks it to answer without quoting the error: its answer is a comment too;
     - links to what the preview already serves, never copies: the note's thread in the dashboard
       (its crop and session replay are there), its crop and its replay where it has them, and
       the preview's logs. They're for the people reading the change, and for a bot only where
       its own rights open them.
 
-    What roll takes from the preview (a note's words and place, a failure's lines) is masked as
+    What roll takes from the preview (a note's words and place) is masked as
     the preview's logs are (`Engine::mask_text`: its secrets, variables and branches'
     credentials), and an ask whose masks can't be read fails rather than say it unmasked. The
     links are roll's own ids and stay whole (a preview's id is among what its logs hide, so a
     mask over them would only break them). What the comment holds is what the asker reads
-    themselves: the note is a review on their change, and the error and the logs are the
-    preview's read routes.
+    themselves: the note is a review on their change, and the logs are the preview's
+    read routes.
   - **A fork's preview asks no bot** (403, and its list is empty with why). Everything such a
     preview shows and prints (its pages, its logs, its error, a replay of its pages) is what code
     from outside the repo wrote, and the comment would hand it to a bot as the words of a person
@@ -7508,7 +7545,7 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/{id}/activity` | | `Activity[]`, newest first |
 | `GET /v1/previews/{id}/visitors` | | `[{who, last_at}]`: the last 8 people signed in to roll who opened it (`access: "team"`), by their handle, latest first; `last_at` is as of their session's last 5-minute recheck. Share links and the CI bypass aren't people and aren't listed |
 | `GET /v1/previews/projects/{project}/settings` | | `Settings` and `oauth_redirect_uri` (the project's stable OAuth callback, "OAuth callbacks"; also in the `PUT`'s answer, and ignored in its body); `replay_login.body` with every value that isn't a `$NAME` or a `roll://` reference as `"***"`, and `checks.login.steps` with every typed text that isn't a `$NAME` as `"***"`, for every caller. 409 when what's stored can't be read here, as for every route that goes by the rules |
-| `PUT /v1/previews/projects/{project}/settings` | `Settings` (partial; a check rule's old name `github.<key>` is read as `checks.<key>`, "Checks") | `Settings`, always in today's shape (the check rules under `checks`), `replay_login.body` and `checks.login.steps` masked as the GET's, plus `warnings: string[]` when the patch named a check rule both ways (`checks`'s is kept). A `"***"` typed by a step of `checks.login.steps` keeps what that selector's step typed before. 400 for a value that only looks like a reference (` roll://…`, `ROLL://…`) in `env`, `env_for` or `replay_login.body`, for a `"***"` in `replay_login.body`, for a `"***"` in `checks.login.steps` on a selector that typed no value before, for a pasted value with no `ROLL_SECRET_KEY`, and for a rule the runtime can't keep, naming it and why (`egress: "roll"` where no network can be closed, `visual_review: "required"` where no browser runs: "What a runtime can keep"; `egress_forks: "roll"` there is a `warnings` line instead: an approved fork's preview doesn't start); 409 when the rules stored now can't be read here (they're never saved over); 403 for a new or changed reference to an environment without the caller's reveal on its folder (`replay_login.body`'s: the base's too); 403 with roll secrets' `code` (`lasting_approval_required` with its `lasting`, `step_up_required`, `reveal_approval_required`) for a rule trusted previews now read in an environment whose reveals wait on approval, without its lasting approval ("Secrets"); `lasting_needed: Lasting[]` (with a `warnings` line) for such rules saved before that still wait on one |
+| `PUT /v1/previews/projects/{project}/settings` | `Settings` (partial; a check rule's old name `github.<key>` is read as `checks.<key>`, "Checks") | `Settings`, always in today's shape (the check rules under `checks`), `replay_login.body` and `checks.login.steps` masked as the GET's, plus `warnings: string[]` when the patch named a check rule both ways (`checks`'s is kept). A `"***"` typed by a step of `checks.login.steps` keeps what that selector's step typed before. 400 for a value that only looks like a reference (` roll://…`, `ROLL://…`) in `env`, `env_for` or `replay_login.body`, for a `"***"` in `replay_login.body`, for a `"***"` in `checks.login.steps` on a selector that typed no value before, for a pasted value with no `ROLL_SECRET_KEY`, and for a rule the runtime can't keep, naming it and why (`egress: "roll"` where no network can be closed, `visual_review: "required"` where no browser runs: "What a runtime can keep"; `egress_forks: "roll"` there is a `warnings` line instead, from the save that names it or makes it so: an approved fork's preview doesn't start); 409 when the rules stored now can't be read here (they're never saved over); 403 for a new or changed reference to an environment without the caller's reveal on its folder (`replay_login.body`'s: the base's too); 403 with roll secrets' `code` (`lasting_approval_required` with its `lasting`, `step_up_required`, `reveal_approval_required`) for a rule trusted previews now read in an environment whose reveals wait on approval, without its lasting approval ("Secrets"); `lasting_needed: Lasting[]` (with a `warnings` line) for such rules saved before that still wait on one |
 | `GET /v1/previews/projects/{project}/mask-suggestions` | | `{suggestions: [{resource, path, rule, why, carries}], unread: [{resource, why}]}`: columns of the project's Postgres, NoSQL and search resources (whatever their rule) that look like people's data and have no mask yet, with a rule their type and constraints take ("Masked columns", Suggestions), and the columns the rule is carried to (`carries`: the foreign keys that reference a key); `resource` is `masking`'s key (`postgres:<ref>`). At most 2,000 columns read per resource, each for at most 10 s; one asleep (not woken), not read in time, unreadable or with more columns is in `unread`, and so is one with columns that look like people's data under a name with a dot (no rule can name them; they fail what's masked by default, "Masked columns"). As the settings are: the operator and whoever sees the project; a scoped token only sees resources its grant lets it read |
 | `GET /v1/previews/projects/{project}/suggest` | | `{repos: [{repo, toml, why, base?}], why}`: for each repo the project stands for, the `[preview]` roll suggests from its default branch's files (roll apps' detector; nothing is run), `toml` `null` with `why` when nothing was detected, its `roll.toml` has a `[preview]` already, doesn't parse, or it builds from its own Dockerfile; `base` the head it read, where the change that adds it goes ("A repo without `[preview]`"). Top-level `why` when there's none at all: the project's previews run its roll apps services (`repos` empty), or it has no repo. Never a repo's own file. Read, as the settings are (roll MCP's `previews_suggest`) |
 | `GET /v1/previews/projects/{project}/seed-base` | | `SeedBaseCheck`: whether the saved rules' `seed.base` is on, and what would keep the project's previews from branching from a seeded base as the rules, the canvas and its repos' default branches stand now ("Seeded once, branched many", In the settings). `stops` empty says nothing is known to stop it, never that a preview will use it. Reads the project's repos' default branches (each seed input, 10 s a repo at most); makes, claims and wakes nothing. 404 for a project that isn't the caller's |
@@ -7579,6 +7616,7 @@ type Preview = {
   rehearsal?: { head: string; by: string; at: number; ok: boolean | null; ms: number | null; error: string | null } | null; // its release on today's data (POST …/rehearse)
   main_on_change?: { head: string; at: number; ms: number; pages: { service: string; path: string; status: number; main_status: number }[]; error: string | null } | null; // main's code on a copy of this head's migrated data (0: no answer)
   replay?: { head: string; by: string; at: number; ok: boolean | null; requests: { service: string; method: string; path: string; status: number; main_status: number; removed: string[]; added: string[]; signed_in: boolean; exercised: boolean }[]; error: string | null; copies_error?: string | null; sign_in?: { signed_in: boolean; why: string | null } | null } | null; // its recent GETs (and, with replay_writes, its kept writes) replayed against main's preview, on copies of both previews' data where it can, at its head; signed in first with replay_login (sign_in: whether, and why not; never the session); exercised false: both sides refused it (401 or 403)
+  masks_kept?: { resource: string; column: string }[]; // columns the rules show more of than their database does: what it hides stayed hidden
   masked_by_default?: { resource: string; column: string; why: string }[]; // columns masked as they look like people's data and no rule names them
   reaches?: "open" | "roll";
   visual_change?: { since: string; percent: number; phone_percent?: number | null } | null;
@@ -8697,8 +8735,8 @@ Ranked by what a person notices first. Done so far:
   column made NOT NULL), on the sheet and unfolded in the pull request comment;
 - replies on a page's notes (Vercel Comments' threads): comment reviews naming the note, listed
   under it on the page, in the sheet (with a reply box) and by `roll preview notes`;
-- a teardown's failure told to the change: the `preview` event's `teardown`, and the pull
-  request comment's "deleted. Its teardown failed:" with the job's output fenced;
+- a teardown's failure told to the change: the `preview` event's `teardown`, the change's
+  `preview_teardown`, and the pull request comment's "deleted. Its teardown failed.";
 - the page's checks (speed, Core Web Vitals, accessibility, SEO, links, words) in a world of
   their own, an isolated world with the page's DOM but none of its JavaScript: a page that
   replaced `JSON.stringify` and locked a fake `window.axe` reported a 1 ms load, its own words
@@ -9169,7 +9207,7 @@ resource that can't take a base or isn't branched in full, masks with no masked 
 a default branch with no head) and what its key leaves out, never that a preview will use it
 ("Seeded once, branched many", In the settings). Then ask a bot: on a note or a failed preview, a
 person asks one of the bots their mention summons on the change, as their own comment through roll
-code, with the note quoted or the failure's last lines masked and links to its crop, replay and
+code, with the note quoted or that it failed (never why) and links to its crop, replay and
 logs; never on a fork's preview ("Ask a bot"). Then a repo's own
 Dockerfile: `[preview] dockerfile` is built once per preview, service and revision into the kept
 image its starts run from, under a build's rules (no secret, its context a copy, a fork's only

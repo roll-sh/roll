@@ -416,28 +416,39 @@ impl Cluster {
         }
     }
 
-    /// Refresh queue counters on routers whose queue runs elsewhere.
+    /// Refresh queue counters on routers. The queue counts for itself, here or elsewhere.
     async fn stats_loop(self: Arc<Self>) {
         loop {
             tokio::time::sleep(Duration::from_millis(500)).await;
             if self.stopped() {
                 return;
             }
-            type Queues = Vec<(String, Weak<mq_core::queue::QueueHandle>)>;
-            let mut by_node: HashMap<String, (Arc<Peer>, Queues)> = HashMap::new();
+            let here: Vec<_> = self.owned.read().iter().map(|(key, o)| (key.clone(), o.inner.clone())).collect();
+            for (key, q) in here {
+                let handle = self.routers.read().get(&key).and_then(|r| r.handle.upgrade());
+                if let Some(h) = handle {
+                    router::apply_stats(&h.shared, &router::stats_of(&q.shared));
+                }
+            }
+            let mut by_node: HashMap<String, (Arc<Peer>, Vec<Arc<RouterRef>>)> = HashMap::new();
             for r in self.routers.read().values() {
                 if let Some(p) = r.remote.lock().clone() {
-                    by_node.entry(p.node.clone()).or_insert_with(|| (p, Vec::new())).1.push((r.key.clone(), r.handle.clone()));
+                    by_node.entry(p.node.clone()).or_insert_with(|| (p, Vec::new())).1.push(r.clone());
                 }
             }
             for (_, (peer, qs)) in by_node {
                 if peer.is_closed() {
                     continue;
                 }
-                let keys = qs.iter().map(|q| q.0.clone()).collect();
+                let keys = qs.iter().map(|r| r.key.clone()).collect();
                 if let rpc::Reply::Ok(v, _) = peer.call(&Req::Stats { qs: keys }, vec![]).await {
-                    for ((_, h), s) in qs.iter().zip(v.as_array().cloned().unwrap_or_default()) {
-                        if let (Some(h), Some(arr)) = (h.upgrade(), s.as_array()) {
+                    for (r, s) in qs.iter().zip(v.as_array().cloned().unwrap_or_default()) {
+                        let Some(arr) = s.as_array() else {
+                            r.not_there();
+                            continue;
+                        };
+                        r.missing.store(0, Ordering::Relaxed);
+                        if let Some(h) = r.handle.upgrade() {
                             let vals: Vec<u64> = arr.iter().map(|x| x.as_u64().unwrap_or(0)).collect();
                             router::apply_stats(&h.shared, &vals);
                         }
@@ -622,6 +633,7 @@ impl Cluster {
                         match rrx.await {
                             Ok(PublishResult::Rejected) => "rejected",
                             Ok(PublishResult::Duplicate) => "duplicate",
+                            Ok(PublishResult::Failed) => "failed",
                             _ => "accepted",
                         }
                     } else {

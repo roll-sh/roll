@@ -331,7 +331,8 @@ fn aggregate(parts: &[QueueRef], shared: &QueueShared) {
             shared.$f.store(parts.iter().map(|p| p.shared.$f.load(Ordering::Relaxed)).sum(), Ordering::Relaxed);
         )*};
     }
-    sum!(ready, unacked, ready_bytes, unacked_bytes, published, delivered, acked, redelivered, got, dead_lettered, dropped, log_bytes);
+    sum!(ready, unacked, ready_bytes, unacked_bytes, published, delivered, acked, redelivered, got, dead_lettered, dropped, leaving, stuck, leaving_bytes, gone, gone_bytes, made, made_bytes, log_bytes);
+    shared.waits.store(parts.iter().fold(0, |why, p| why | p.shared.waits.load(Ordering::Relaxed)), Ordering::Relaxed);
     // Every consumer is registered on every partition.
     shared.consumers.store(parts.first().map(|p| p.shared.consumers.load(Ordering::Relaxed)).unwrap_or(0), Ordering::Relaxed);
     let last = parts.iter().map(|p| p.shared.last_activity_ms.load(Ordering::Relaxed)).max().unwrap_or(0);

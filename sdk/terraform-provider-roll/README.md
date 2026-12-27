@@ -412,7 +412,7 @@ resource "roll_token" "agent" {
 # replayed through roll's evaluator before it's applied (an admin's): a new guardrail that would
 # refuse requests that went through fails the plan. token + rules asks the same of a token's change.
 data "roll_access_simulation" "guardrails" {
-  policy = jsonencode({ never = [{ product = "postgres", actions = ["delete"], environments = ["production"] }] })
+  policy = jsonencode({ never = [{ product = "postgres", resources = [{ project = "prj_live" }], actions = ["delete"] }] })
   lifecycle {
     postcondition {
       condition     = self.lost == 0

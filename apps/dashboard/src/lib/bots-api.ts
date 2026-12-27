@@ -14,6 +14,7 @@
 import { ApiError, codeCall } from "./code-call";
 import { getToken } from "./code-token";
 import type { SealedSecret } from "./agents-api";
+import type { Carried } from "./sent";
 import { ROLL_API } from "./roll-api";
 
 // ── §10.6 ──
@@ -471,7 +472,7 @@ export interface Turn {
    * Why it holds, was refused, failed or stopped: `paused`, `plan_busy`, `plan_paced`, `budget`,
    * `no_unattended`, `asking`, `home_offline`, `home_starting`, `no_pool`; `estop`, `bot_stopped`, `cap`,
    * `declined`, `asker_no_plan`, `personal_bots_off`, `no_access`, `no_home`; `turn_minutes`,
-   * `stopped`; `no_report`, `home_refused`, `clone_failed`; `needs_input` on a done turn
+   * `stopped`; `no_report`, `home_refused`, `clone_failed`, `agent_no_checkout`; `needs_input` on a done turn
    * (`turnWhy` in bot-state.ts says each).
    */
   reason: string | null;
@@ -527,6 +528,29 @@ export interface PlatformAsk {
   /** The project it goes in, by name. */
   project?: string | null;
   environment?: string | null;
+  /** The card shows less than the call does, so it has no yes: it's answered on the approvals page. */
+  partial?: boolean;
+  /** The call itself; missing from an older roll, whose card has no yes either. */
+  call?: PlatformCall | null;
+  /** The space it goes into, when that isn't its turn's ("acme", "your own space"). */
+  into?: string | null;
+}
+export interface PlatformCall {
+  /** What it does, in its tool's words ("Run a Redis command"); null for a call roll's tools don't word. */
+  does: string | null;
+  method: string;
+  route: string;
+  /** Its path, or its route when the path holds more than names. */
+  path: string;
+  /** What it sends, its secrets hidden; null when that's nothing, or too long for a card (`size`, in characters). */
+  args: unknown;
+  size: number;
+  /** All that one yes covers, when that's more than the one thing the card names. */
+  covers: string | null;
+  /** Why a guard asks, and what its yes lets through after this call. */
+  because: string | null;
+  /** The headers that change what it does; none from an older server. */
+  carries?: Carried[] | null;
 }
 export type RequestKind = "question" | "approval" | "plan" | "approve_run" | "access" | "credential" | "review_ready" | "blocked";
 /**
@@ -616,6 +640,8 @@ export interface BotRequest {
 export interface ManageRequest {
   /** Also `routine.standing` and `routine.confirm` (§5.12), and any a later roll adds: the title and body say those. */
   action: "delete" | "access" | "can_lead" | (string & {});
+  /** Why roll couldn't make the change after their yes; absent or null otherwise. */
+  error?: string | null;
   /** The bot it would change (its handle when it was asked, once it's gone). */
   bot: string | null;
   /** The bot that asks. */
@@ -1160,6 +1186,8 @@ export interface ScheduledAsk {
   created_by: string;
   created_at: number;
   updated_at: number;
+  /** Bumped by every change: `editSchedule` sends the one it showed, and a routine changed since is 409 `stale`. */
+  rev?: number;
   /** The flow guard's marks it keeps for good, because a token that had read outside text or
    * private data made or changed it (docs/mcp.md, "Hand-offs carry the marks"): each run starts
    * with them. Saving it in the person's session clears them. Null when it keeps none. */
@@ -1184,6 +1212,8 @@ export interface StandingApproval {
   service: string;
   /** The service's name when it was given, for the card. */
   service_name: string;
+  /** The project it's in: two may each have a service of that name. Null on one given before roll kept it. */
+  project_name?: string | null;
   environment: string;
   /** Who gave it and when (Unix seconds). */
   by: string;
@@ -1209,6 +1239,8 @@ export interface ScheduledAskInput {
   standing?: StandingApprovalInput[];
   /** PATCH, in its person's session: confirm a change made after reading outside text. */
   confirm?: boolean;
+  /** PATCH: the revision these words were written over; 409 `stale` when it changed since. A paused routine's person saving words of their own over it, in their session, confirms it. */
+  rev?: number;
   /** IANA; "UTC" when absent. */
   timezone?: string;
   /** On when absent. */

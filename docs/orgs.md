@@ -190,6 +190,9 @@ before the org is written; if the workspace write fails, the code owner is remov
   covered by the caller's.
 - `DELETE /v1/orgs/{org}/members/{user}`: admin (an owner needs an owner).
 - `DELETE /v1/orgs/{org}/members/me`: any member leaving, signed in.
+- Either way the person's open invites to the org, by handle or address, are revoked in the same write,
+  and accepting refuses any other made before it; one made afterwards works. Out of a linked group is not out of
+  the org: an invite made to them beside the group stands.
 - `PATCH /v1/orgs/{org}/members/me {public}`: any member, for themselves only, signed in: whether the org
   shows on their public profile (`GET /v1/code/owners/{owner}/profile`, `orgs`) and they're named
   on the org's own page (the same route for the org's owner, `people`). It's off until they turn
@@ -205,7 +208,7 @@ before the org is written; if the workspace write fails, the code owner is remov
 Each is one workspace write with its audit row (`member_events`: `org.create`, `org.update`,
 `org.rename`, `org.delete`, `org.invite`, `org.invite_revoke`, `org.accept`, `org.decline`,
 `org.role`, `org.visibility`, `org.remove`, `org.leave`, `org.join`, `org.join_skipped`, `org.group_link`,
-`org.group_unlink`, `project.transfer`), written to roll's audit log by roll-access. A removal or
+`org.group_unlink`, `org.project_left`, `project.transfer`), written to roll's audit log by roll-access. A removal or
 leave also records `org.lost` naming the org's projects, which ends the person's secrets leases and
 shares there and revokes their tokens confined to one they no longer reach, exactly as a group
 change does (`group.lost`).
@@ -244,17 +247,26 @@ is a member while the provider keeps them in it, as Okta's group push to app rol
 ### Transfer
 
 - **A project into an org**: `POST /v1/workspace/projects/{id}/transfer {org}`, by someone who is
-  the project's admin **and** the org's admin. Its name must be free in the org's namespace, and
-  the org mustn't have any of its resources on another of its canvases (409 naming it). Members and
-  homes stay; the namespace changes in one write.
+  the project's admin **and** the org's admin, and who may take it from the owner it leaves (403
+  otherwise): from another org, an owner or admin of that org too; a person's own project, only
+  that person; the operator's, only the operator. Being the project's admin is never enough: its
+  owner would lose it. That's asked in the move's own write, of the role they have in that org then,
+  and a token or a bot's turn needs `admin` on that org as well (a time-boxed elevation never holds
+  it). Its name must be free in the org's namespace, and the org mustn't have any of its resources
+  on another of its canvases (409 naming it); a project that moved meanwhile is a 409 too. Members
+  and homes stay; the namespace changes in one write. From another org, that org's members get
+  `org.lost` for it, as when it moves out.
 - **A project out of an org**: `POST /v1/workspace/projects/{id}/transfer {"to": "me"}`, by an
   owner or admin of the org who is the project's admin, to their own namespace, with the same
   checks as moving in (the name free in theirs, none of its resources on another of their
   canvases). In one write they become its owner member, the namespace changes, and every other org
   member who reached it only through the org gets `org.lost` for it (their confined tokens and
   leases end, as a removal does). Its other members stay.
+- Either way out of an org, the org has a row of its own (`org.project_left`: the project and where
+  it went) beside the project's `project.transfer`.
 - **A repo into an org** (or any owner): `POST /v1/code/repos/{owner}/{repo}/transfer {owner}`, by
-  someone who manages the repo and manages the target owner. Its name must be free there. The old
+  someone who manages the owner it leaves and the one it goes to (`admin` on an org's repos through
+  its base permission isn't enough). Its name must be free there. The old
   `owner/name` redirects (301 at the API, 308 on the web) to the new one, as a rename does.
 
 ### Rename
@@ -325,9 +337,9 @@ OrgInvite = {id /* oin_… */, org, org_name, handle: string | null, email: stri
 | `POST /v1/org-invites/{invite}/accept` | a person's session only | `OrgMember` |
 | `POST /v1/org-invites/{invite}/decline` | a person's session only | 204 |
 | `POST /v1/workspace/projects {name, …, org?}` | a person's own | 201 `Project` in the org's namespace (org admin) |
-| `POST /v1/workspace/projects/{id}/transfer {org}` | workspace `admin` on the project | `Project` (org admin too) |
+| `POST /v1/workspace/projects/{id}/transfer {org}` | workspace `admin` on the project | `Project` (org admin too, and who may take it from its owner: "Transfer") |
 | `POST /v1/workspace/projects/{id}/transfer {"to": "me"}` | workspace `admin` on the project | `Project` in the caller's namespace (org admin too; a person only) |
-| `POST /v1/code/repos/{owner}/{repo}/transfer {owner}` | code `admin` on the repo | `Repo` (manages the target too) |
+| `POST /v1/code/repos/{owner}/{repo}/transfer {owner}` | code `admin` on the repo | `Repo` (manages its owner and the target) |
 
 A project's `owner` is `org_…` for an org's. `GET /v1/workspace/projects` lists the org's projects
 for its members, with their role there.

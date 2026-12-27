@@ -497,7 +497,10 @@ pub async fn stopping(products: impl std::future::Future<Output = ()>, handover:
     };
     let delay = if handover { Duration::ZERO } else { *delay };
     match handover {
-        true => info!("edge: handing over; the next process accepts on these listeners"),
+        true => {
+            drain.set_relieved();
+            info!("edge: handing over; the next process accepts on these listeners")
+        }
         false => info!(delay_s = delay.as_secs(), "edge: draining; health checks fail, listeners keep accepting until the NLB lets go"),
     }
     drain
@@ -508,6 +511,13 @@ pub async fn stopping(products: impl std::future::Future<Output = ()>, handover:
         .await;
     info!("edge: closing the connections left");
     true
+}
+
+/// Closes the edge's connections now (this process ends without a drain).
+pub fn close() {
+    if let Some((drain, _)) = STOPPING.get() {
+        drain.close();
+    }
 }
 
 /// The internal API's extra routes (`/healthz`) on top of `api`.

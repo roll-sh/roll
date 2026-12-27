@@ -1621,6 +1621,7 @@ impl Ddl<'_, '_> {
         oids.dedup();
         oids.into_iter()
             .filter_map(|o| self.cat.indexes.get(&o).cloned())
+            .filter(|x| !x.dead)
             .collect()
     }
 

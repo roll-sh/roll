@@ -26,6 +26,7 @@ mod edge;
 mod eval;
 mod homes;
 mod isolation;
+mod last_flush;
 mod listen;
 mod cache;
 mod logs;
@@ -883,6 +884,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     homes::guard(&workspace, &access, products_api.clone(), on, cluster.clone());
     // People's accounts in the audit log (sign-ins, invites, SSO and SCIM changes).
     accounts.set_audit(std::sync::Arc::new(accounts::AccessAudit(access.clone())));
+    accounts.set_devices(std::sync::Arc::new(accounts::AgentDevices(access.clone())));
     // A chat identity linked to an account (roll code's chat ops) takes a session that proved who
     // it is lately, mails the account, and is in the same audit log.
     if let Some(c) = &code {
@@ -1293,7 +1295,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     products_api.set(router.clone());
     // A product's own credential changes (a password reset, a restore) move live links' digests
     // at once. Layered after the copy above: roll secrets' own rotations say so themselves.
-    router = router.layer(axum::middleware::from_fn_with_state(secrets.clone(), secrets::source_changes));
+    router = router.layer(axum::middleware::from_fn_with_state((secrets.clone(), products_api.clone()), secrets::source_changes));
     // apps' deploy hooks found leaked (`rlk_`) stop working, like tokens.
     if let Some(a) = &apps {
         let apps = a.apps.clone();
@@ -1432,6 +1434,8 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         a.apps.set_gated(gated.clone());
         // A rollback with its data asks roll-access whether its caller may rewind each database.
         let _ = a.access.set(access.clone());
+        // What it loaded before it had roll-access and roll previews is read again now.
+        a.apps.read_unread_now();
     }
     // MCP Events' webhooks: each due subscription's feed read through the gate as its grant.
     roll_mcp::events::spawn_deliveries(gated.clone(), access.clone(), mcp_config.products.clone());
@@ -1522,6 +1526,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     let splice = edge::splice_routes(&cluster, &products)?;
     let edge = edge::Edge::start(&args, &storage, products, std::sync::Arc::new(edge::ClusterSingleton(cluster.clone()))).await?;
     let edge_drain = edge.as_ref().map(|e| e.drain());
+    let policy_read = access::policy_first(&access, edge_drain.clone());
     let mut router = edge::internal(router, edge.as_ref());
     if let Some(s) = splice {
         router = router.merge(s);
@@ -1591,9 +1596,8 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // Under the supervisor the API's socket is shared with the process this one takes over from,
     // which keeps answering on it until this one is ready (`ready`, below).
     let (ready_tx, ready) = tokio::sync::watch::channel(!listen::supervised());
-    let make = router.into_make_service_with_connect_info::<std::net::SocketAddr>();
     let shared = {
-        let (make, mut ready, mut closing, mut handing) = (make.clone(), ready.clone(), closing.clone(), handing);
+        let (router, mut ready, mut closing, mut handing) = (router.clone(), ready.clone(), closing.clone(), handing);
         async move {
             tokio::select! {
                 _ = ready.wait_for(|r| *r) => {}
@@ -1602,11 +1606,11 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
             }
             let stop = async move {
                 tokio::select! {
-                    _ = closing.wait_for(|c| *c) => {}
-                    _ = handing.wait_for(|h| *h) => {}
+                    _ = closing.wait_for(|c| *c) => false,
+                    _ = handing.wait_for(|h| *h) => true,
                 }
             };
-            serve_api(bound, make, stop).await
+            serve_api(bound, router, stop).await
         }
     };
     let own = {
@@ -1614,8 +1618,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         async move {
             match private {
                 Some(l) => {
-                    serve_api(l, make, async move {
+                    serve_api(l, router, async move {
                         let _ = closing.wait_for(|c| *c).await;
+                        false
                     })
                     .await
                 }
@@ -1631,8 +1636,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     tokio::pin!(api);
     // Written once the branches above it have been polled: every listener is bound by then. Under
     // the supervisor, once the edge has a certificate to serve, this process says it's ready
-    // (`ROLL_READY_FILE`). Started held, it takes connections on the shared listeners only once
-    // told to (SIGHUP), and says it does (`ROLL_SERVING_FILE`): the supervisor hands over then.
+    // (`ROLL_READY_FILE`). Started held, it has read roll's policy by then too, and it takes
+    // connections on the shared listeners only once told to (SIGHUP), and says it does
+    // (`ROLL_SERVING_FILE`): the supervisor hands over then.
     let announce = async {
         if let Some(path) = &args.addr_file {
             listen::announce(path, &listeners, false)?;
@@ -1650,6 +1656,8 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
             };
             #[cfg(unix)]
             if let Some(go) = go.as_mut() {
+                let mut policy = policy_read.clone();
+                let _ = policy.wait_for(|read| *read).await;
                 write("ROLL_READY_FILE", b"ready\n")?;
                 info!("ready, held: taking connections once the supervisor switches to this process");
                 go.recv().await;
@@ -1669,65 +1677,99 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         }
         std::future::pending::<anyhow::Result<()>>().await
     };
-    tokio::select! {
-        biased;
-        r = &mut api => r?,
-        (r, ..) = futures::future::select_all(serving) => r?,
-        grace = stop(code.as_ref(), queues.as_ref(), &cluster, &args, &hand, &mut signals) => {
-            metrics.flush();
-            // Queue clients go while the API finishes its requests: gradually, so they don't
-            // all reconnect at once (a node alone closes them quickly, as it always did).
-            let clustered = cluster.backend_name() != "memory";
-            let close_clients = async {
-                if let Some(q) = &queues {
-                    q.close_clients(if clustered { grace } else { std::time::Duration::from_secs(2) }).await;
+    use futures::FutureExt;
+    // When it was asked to stop, if it was, and what went wrong.
+    let serve = async {
+        tokio::select! {
+            biased;
+            r = &mut api => (None, r.map_err(anyhow::Error::from)),
+            (r, ..) = futures::future::select_all(serving) => (None, r),
+            (grace, left, asked) = stop(code.as_ref(), queues.as_ref(), &cluster, &args, &hand, &mut signals) => {
+                metrics.flush();
+                // Queue clients go while the API finishes its requests: gradually, so they don't
+                // all reconnect at once (a node alone closes them quickly, as it always did).
+                let clustered = cluster.backend_name() != "memory";
+                let close_clients = async {
+                    if let Some(q) = &queues {
+                        q.close_clients(if clustered { grace } else { std::time::Duration::from_secs(2) }).await;
+                    }
+                };
+                let finish_storage = async {
+                    if let Some(st) = &storage_svc {
+                        st.node.finish(left).await;
+                    }
+                };
+                let (finished, (), ()) = tokio::join!(finish_requests(api, &close, grace), close_clients, finish_storage);
+                if postgres.is_some() {
+                    info!("computes keep running and are adopted on next start");
                 }
-            };
-            let (finished, ()) = tokio::join!(finish_requests(api, &close, grace), close_clients);
-            finished?;
-            if postgres.is_some() {
-                info!("computes keep running and are adopted on next start");
+                (Some(asked), finished.map_err(anyhow::Error::from))
             }
-            if let Some(r) = &redis {
-                r.shutdown().await?;
-            }
+            r = announce => (None, r),
         }
-        r = announce => r?,
+    };
+    let (asked, ended) = std::panic::AssertUnwindSafe(serve).catch_unwind().await.unwrap_or_else(|_| (None, Err(anyhow::anyhow!("serving panicked"))));
+    // Whatever ended it, every product stores what it still holds.
+    let limit = asked.map_or(last_flush::AFTER_ERROR, |asked| last_flush::limit(last_flush::drain(args.code.drain_timeout(), args.edge.enabled), asked.elapsed()));
+    last_flush::end_process_after(limit);
+    if let Err(e) = &ended {
+        tracing::error!(error = format!("{e:#}"), "stopping: serving failed");
+        // Clients mustn't go on writing to a product that has stored its rest.
+        edge::close();
     }
-    if let Some(a) = &apps {
-        a.shutdown().await;
+    type Flushes = Vec<(&'static str, futures::future::BoxFuture<'static, anyhow::Result<()>>)>;
+    // The two that confirm writes before they're stored come first, and again as the last step.
+    let (mut flushes, mut again) = (Flushes::new(), Flushes::new());
+    if let Some(r) = redis {
+        let control = r.control.clone();
+        again.push(("redis", async move { control.shipper.flush().await }.boxed()));
+        flushes.push(("redis", async move { r.shutdown().await }.boxed()));
     }
-    if let Some(n) = &nosql {
-        n.shutdown().await?;
+    if let Some(n) = nosql {
+        let control = n.control.clone();
+        again.push(("nosql", async move { control.storage.shipper.flush().await }.boxed()));
+        flushes.push(("nosql", async move { n.shutdown().await }.boxed()));
     }
-    if let Some(s) = &search {
-        s.shutdown().await;
+    if let Some(s) = streams {
+        flushes.push(("streams", async move { s.broker.sync_all().await }.map(Ok).boxed()));
     }
-    if let Some(q) = &queues {
-        q.shutdown().await;
+    if let Some(s) = search {
+        flushes.push(("search", async move { s.shutdown(limit).await }.boxed()));
     }
-    if let Some(st) = &storage_svc {
-        st.shutdown().await;
+    if let Some(q) = queues {
+        flushes.push(("queues", async move { q.shutdown().await }.map(Ok).boxed()));
     }
-    if let Some(t) = &tasks {
-        t.shutdown().await;
+    if let Some(st) = storage_svc {
+        flushes.push(("storage", async move { st.shutdown().await }.map(Ok).boxed()));
     }
-    if let Some(s) = &streams {
-        s.broker.sync_all().await;
+    if let Some(t) = tasks {
+        flushes.push(("tasks", async move { t.shutdown().await }.map(Ok).boxed()));
     }
+    if let Some(a) = apps {
+        flushes.push(("apps", async move { a.shutdown().await }.map(Ok).boxed()));
+    }
+    let mut unstored = last_flush::all(flushes, limit).await;
     // Audit rows still queued are written before the process goes (a rolling restart keeps them).
     let a = access.clone();
-    if !tokio::task::spawn_blocking(move || a.store.flush_audit(std::time::Duration::from_secs(5))).await.unwrap_or(false) {
-        tracing::warn!("some audit rows weren't written before shutdown");
-    }
-    if let Some(c) = &code {
+    let access_rows = tokio::task::spawn_blocking(move || a.store.flush_audit(last_flush::LAST_STEP));
+    let code_rows = async {
+        let Some(c) = &code else { return true };
         let c = c.code.clone();
-        if !tokio::task::spawn_blocking(move || c.flush_mcp_audit(std::time::Duration::from_secs(5))).await.unwrap_or(false) {
-            tracing::warn!("some roll code MCP calls' audit rows weren't written before shutdown");
-        }
+        tokio::task::spawn_blocking(move || c.flush_mcp_audit(last_flush::LAST_STEP)).await.unwrap_or(false)
+    };
+    let (access_rows, code_rows, late) = tokio::join!(access_rows, code_rows, last_flush::all(again, std::time::Duration::from_secs(3)));
+    unstored = unstored.or(late);
+    if !access_rows.unwrap_or(false) {
+        tracing::error!("some audit rows weren't written before shutdown");
+        unstored.get_or_insert_with(|| anyhow::anyhow!("some audit rows weren't written"));
+    }
+    if !code_rows {
+        tracing::error!("some roll code MCP calls' audit rows weren't written before shutdown");
+        unstored.get_or_insert_with(|| anyhow::anyhow!("some roll code MCP calls' audit rows weren't written"));
     }
     info!("shut down");
-    Ok(())
+    ended?;
+    unstored.map_or(Ok(()), Err)
 }
 
 /// roll postgres: the control plane (computes in Docker) and the proxy.
@@ -1779,24 +1821,32 @@ struct CodeNode {
 
 impl CodeNode {
     /// Requests for preview hosts go to the preview's container, the rest to `router`.
-    /// Requests for an owner's model gateway's public address go to its machine.
+    /// Requests for an owner's model gateway's public address go to its machine, and those for a
+    /// sandbox's preview to the sandbox.
     fn router(&self, router: axum::Router) -> axum::Router {
         router
             .layer(axum::middleware::from_fn_with_state(self.previews.clone(), code_preview::route))
             .layer(axum::middleware::from_fn_with_state(self.code.clone(), code_control::agents::public::route))
+            .layer(axum::middleware::from_fn_with_state(self.code.clone(), code_control::agents::sandbox::ports::route))
     }
 }
+
+/// How long after the signal a process that handed over to the next one on its node may stay for
+/// requests that wait for storage: a deploy waits for it on every node.
+const SWITCH_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Wait for Ctrl-C or SIGTERM; then, in a cluster, hand everything this node owns to the others
 /// (the API keeps serving meanwhile) before the process exits. With the edge, that runs once the
 /// load balancer has let go and the public listeners stopped accepting (`edge::stopping`).
 /// Returns how long the API may then take to finish the requests it still has in flight: what's
-/// left of the drain timeout, between 5 and 10 s (an open event stream holds the API until then).
+/// left of the drain timeout, between 5 and 10 s (an open event stream holds the API until then);
+/// how long storage may take for the requests that wait for its next owner: all that's left; and
+/// when it was asked to stop.
 ///
 /// SIGUSR2 is the supervisor's handover (`rolld supervise`): the next process already takes
 /// connections on the shared listeners, so this one stops accepting there at once (`hand`) and
 /// drains as on SIGTERM, without waiting for the load balancer, which keeps sending to the instance.
-async fn stop(code: Option<&CodeNode>, queues: Option<&queues::Queues>, cluster: &roll_cluster::Cluster, args: &Args, hand: &tokio::sync::watch::Sender<bool>, signals: &mut StopSignals) -> std::time::Duration {
+async fn stop(code: Option<&CodeNode>, queues: Option<&queues::Queues>, cluster: &roll_cluster::Cluster, args: &Args, hand: &tokio::sync::watch::Sender<bool>, signals: &mut StopSignals) -> (std::time::Duration, std::time::Duration, std::time::Instant) {
     let handover = signals.next().await == Signal::Handover;
     let started = std::time::Instant::now();
     if handover {
@@ -1805,7 +1855,7 @@ async fn stop(code: Option<&CodeNode>, queues: Option<&queues::Queues>, cluster:
         // Let the shared API's accept loop close before the edge's health check starts failing.
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    let timeout = args.code.drain_timeout();
+    let timeout = last_flush::drain(args.code.drain_timeout(), args.edge.enabled);
     let clustered = cluster.backend_name() != "memory";
     let grace = move || timeout.saturating_sub(started.elapsed()).clamp(std::time::Duration::from_secs(5), std::time::Duration::from_secs(10));
     let products = async {
@@ -1841,7 +1891,14 @@ async fn stop(code: Option<&CodeNode>, queues: Option<&queues::Queues>, cluster:
         // serving until the load balancer has stopped sending to it (docs/code/cluster.md).
         tokio::time::sleep(cluster::DEREGISTER.saturating_sub(started.elapsed())).await;
     }
-    grace()
+    let grace = grace();
+    // A node alone has no next owner.
+    let all = match (clustered, handover) {
+        (false, _) => std::time::Duration::ZERO,
+        (_, true) => timeout.min(SWITCH_WAIT),
+        _ => timeout,
+    };
+    (grace, all.saturating_sub(started.elapsed()).max(grace), started)
 }
 
 /// Stop taking connections and let the requests in flight finish, for up to `grace`: requests
@@ -1909,6 +1966,11 @@ async fn start_code(
             // Behind the edge `edge::configure` set it; anywhere else it's off until it's set.
             None => None,
         },
+        // Sandboxes' previews, beside roll code's own (`code_preview`): https behind the edge.
+        sandbox_preview_url: {
+            let domain = args.code_preview_domain.trim_matches('.').to_ascii_lowercase();
+            Some(domain).filter(|d| !d.is_empty()).map(|d| if args.edge.enabled { format!("https://{d}") } else { format!("http://{d}:{}", args.api.port()) })
+        },
         ..code_control::Config::local(home.to_path_buf())
     };
     args.code.apply(&mut code_config, &args.public_host, args.api)?;
@@ -1932,6 +1994,7 @@ async fn start_code(
     code.start_reviewer();
     // Webhook deliveries pick up where they left off (landings while the daemon was down too).
     code.start_webhooks();
+    code::end_unfinished_uploads(&code, storage);
     // Sandboxes' reconcilers (on a cluster each starts where its owner's agents are).
     if let Some(b) = code.sandboxes.backend_name() {
         info!(backend = b, "roll code: sandboxes on");
@@ -2064,14 +2127,25 @@ impl StopSignals {
     }
 }
 
-/// The control API on `listener` until `stop` resolves, then its requests in flight.
-async fn serve_api(
-    listener: tokio::net::TcpListener,
-    make: axum::extract::connect_info::IntoMakeServiceWithConnectInfo<axum::Router, std::net::SocketAddr>,
-    stop: impl std::future::Future<Output = ()> + Send + 'static,
-) -> std::io::Result<()> {
-    let listener = axum::serve::ListenerExt::tap_io(listen::Api(listener), |_| {});
+/// The control API on `listener` until `stop` resolves, then its requests in flight. `stop` says
+/// whether another process takes over: a connection taken by then may have its request on the way,
+/// so it's served first, for a few seconds at most (`roll_edge::drain::HANDOVER_LINGER`).
+async fn serve_api(listener: tokio::net::TcpListener, router: axum::Router, stop: impl std::future::Future<Output = bool> + Send + 'static) -> std::io::Result<()> {
+    let drain = roll_edge::Drain::new();
+    let listener = axum::serve::ListenerExt::tap_io(listen::Api::new(listener, drain.clone()), |_| {});
+    let stopping = drain.clone();
+    let router = router.layer(axum::middleware::map_response(move |mut resp: axum::response::Response| {
+        roll_edge::http::close_with_answer(&stopping, &mut resp);
+        std::future::ready(resp)
+    }));
     // Client addresses reach handlers (roll code counts anonymous event streams per address).
+    let make = router.into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let stop = async move {
+        if stop.await {
+            drain.set_relieved();
+            drain.stop(std::time::Duration::ZERO, async {}).await;
+        }
+    };
     axum::serve(listener, make).with_graceful_shutdown(stop).await
 }
 

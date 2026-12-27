@@ -1,7 +1,7 @@
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { askLine } from "@/lib/access-about";
+import { aboutAsk, askLine, namesIn, says, untold } from "@/lib/access-about";
 import type { Approval } from "@/lib/access-api";
 import { answerHref, asksToBe } from "@/lib/access-approvals";
 import { forgetKnown } from "@/lib/known";
@@ -26,8 +26,10 @@ const cache = { kind: "redis", ref: "rdb_cache", name: "cache", bytes: 148 * 102
 const ws = vi.hoisted(() => ({ state: {} as object }));
 vi.mock("@/lib/workspace-store", async (orig) => ({ ...(await orig<typeof import("@/lib/workspace-store")>()), useWorkspace: () => ws.state, workspaceState: () => ws.state }));
 
-const waiting = (id: string, action: string, over: object = {}): Approval =>
-  ({ id, grant_id: "tok_1", grant_name: "cursor", product: "redis", action, resource: "rdb_cache", method: action === "delete" ? "DELETE" : "PATCH", route: "/v1/redis/databases/{id}", state: "pending", args: null, ...over }) as Approval;
+const waiting = (id: string, action: string, over: object = {}): Approval => {
+  const a = { id, grant_id: "tok_1", grant_name: "cursor", product: "redis", action, resource: "rdb_cache", method: action === "delete" ? "DELETE" : "PATCH", route: "/v1/redis/databases/{id}", state: "pending", args: null, ...over };
+  return { path: a.route.replace("{id}", a.resource), ...a } as Approval;
+};
 const who = vi.hoisted(() => ({ session: { status: "signed_out" } as object }));
 vi.mock("@/lib/accounts-session", async (orig) => ({ ...(await orig<typeof import("@/lib/accounts-session")>()), useSession: () => who.session }));
 const elevations = vi.hoisted(() => [] as object[]);
@@ -71,6 +73,28 @@ describe("waiting approvals", () => {
     expect(deny).toHaveBeenCalledWith("apr_2");
   });
 
+  it("has a request that says more than its line read on its page before a yes", async () => {
+    pending.list = [waiting("apr_1", "write", { query: "force=true" }), waiting("apr_2", "write", { args: { name: "x" } }), waiting("apr_3", "delete", { route: "/v1/redis/databases/{id}/branches/{branch}", path: "/v1/redis/databases/rdb_cache/branches/old" }), waiting("apr_4", "delete", { path: "/v1/redis/databases/rdb_cache" }),
+      waiting("apr_5", "write", { also: { product: "secrets", actions: { reveal: "ask" } } }), waiting("apr_6", "delete", { product: "workspace", resource: "prj_other", route: "/v1/workspace/projects/{id}", path: "/v1/workspace/projects/prj_other" })];
+    render(<WaitingApprovals />);
+    await userEvent.click(await hand(6));
+    expect((await screen.findAllByRole("link", { name: "Review" })).map((l) => l.getAttribute("href"))).toEqual([1, 2, 3, 5, 6].map((n) => `/dashboard/access/approvals?id=apr_${n}`));
+    expect(screen.getAllByRole("button", { name: /^Approve/ })).toHaveLength(1);
+    // The second name can read like the first.
+    expect(says(waiting("apr_7", "delete", { route: "/v1/queues/permissions/{vhost}/{user}", path: "/v1/queues/permissions/shop/shop", product: "queues", resource: "shop" }))).toBe(true);
+    expect(says(waiting("apr_8", "write", { carries: [{ says: "sent with roll-callback", value: "https://a.test" }] }))).toBe(true);
+  });
+
+  it("says on its page what the headers of a request change", async () => {
+    // Without a path too: a field that's missing never takes the page away.
+    pending.list = [waiting("apr_1", "admin", { product: "apps", resource: "svc_api", path: undefined, carries: [{ says: "goes past the deploy freeze and the environment's approvals" }, { says: "sent with roll-callback", value: "https://a.test" }] })];
+    at.pathname = "/dashboard/access/approvals";
+    render(<Approvals />);
+    const asks = await within(await screen.findByRole("region", { name: "Waiting for you" })).findByRole("article");
+    expect(asks.textContent).toContain("Goes past the deploy freeze and the environment's approvals.");
+    expect(asks.textContent).toContain("sent with roll-callbackhttps://a.test");
+  });
+
   /** "Claude Code wants to delete cache" could be approved without knowing what cache is. */
   it("says what a request is about, who uses it and what goes with it, wherever one is shown", async () => {
     render(<WaitingApprovals />);
@@ -86,6 +110,10 @@ describe("waiting approvals", () => {
     expect(askLine(waiting("apr_1", "delete"), known)).toBe("cursor wants to delete cache · a Redis database in shop · api uses it");
     // One that's on no canvas has only its id to tell it by.
     expect(askLine(waiting("apr_1", "delete", { resource: "rdb_old" }), known)).toBe("cursor wants to delete a Redis database · a Redis database, rdb_old, in no project you see");
+    // A repository called like its project isn't named by it.
+    const repos = { ...known, projects: [{ ...shop, resources: [{ kind: "repo", ref: "sam/shop", home: "here" }] }], inventory: new Map([["repo:sam/shop", { kind: "repo", ref: "sam/shop", name: "shop" }]]) } as unknown as WorkspaceState;
+    const land = waiting("apr_1", "deploy", { product: "code", method: "POST", route: "/v1/code/changes/{id}/land", resource: "sam/shop" });
+    expect(untold(land, aboutAsk(land, repos), { ...namesIn(repos), person: () => undefined, approval: () => undefined })).toEqual([{ name: "which one", value: "sam/shop", said: false }]);
     // Its product hasn't answered: that isn't the same.
     expect(askLine(waiting("apr_1", "delete", { resource: "rdb_old" }), { ...known, coming: new Set(["redis"]) })).toBe("cursor wants to delete a Redis database · a Redis database, roll is still reading which one");
   });

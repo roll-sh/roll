@@ -1070,6 +1070,92 @@ async fn a_readers_stream_never_carries_a_draft_release() {
     assert_eq!((push["ref"].as_str(), push["before"].is_null(), push["after"].is_string(), push["accepted"].as_bool()), (Some("refs/tags/v1.0.0"), true, true, Some(true)), "{push}");
 }
 
+/// A change's preview failed, or its teardown did: who can write to the repo reads why on the change.
+/// Who only reads it, on a public repo anybody, is told that it failed: on the change, in the list and
+/// on the stream. Nor does anybody read an error's text or a schema change's value there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_preview_says_so_to_everybody() {
+    use code_control::model::{Preview, PreviewState, WHY_IS_FOR_WRITERS};
+    let why_not = "This preview failed. People who can write to the repository see why.";
+    let a = app(Some("root"));
+    let root = Some("root");
+    a.req("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" })), root).await;
+    a.req("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "open", "visibility": "public" })), root).await;
+    let p = "/v1/code/repos/acme/open";
+    a.req("POST", &format!("{p}/land"), Some(json!({ "message": "one", "files": { "a.txt": { "content": "1" } } })), root).await;
+    let (_, c) = a.req("POST", &format!("{p}/changes"), Some(json!({ "title": "two", "message": "two", "base": "main", "files": { "a.txt": { "content": "2" } } })), root).await;
+    let id = c["id"].as_str().unwrap();
+    let mut ev = Sse::open(&a, &format!("{p}/events")).await;
+    let failed = Preview { state: PreviewState::Failed, url: None, postgres: None, redis: None, error: Some("exit 1\n\nwhat the app printed".into()), created_at: 1, environment: None };
+    a.code.report_environment(id, Some(&failed)).unwrap();
+    a.req("PATCH", &format!("/v1/code/changes/{id}"), Some(json!({ "title": "three" })), root).await;
+    for kind in ["preview", "change"] {
+        let got = ev.next(kind).await;
+        assert_eq!((got["preview"]["state"].as_str(), got["preview"]["error"].as_str()), (Some("failed"), Some(why_not)), "{kind}: {got}");
+    }
+    let number = c["number"].as_u64().unwrap();
+    for path in [format!("/v1/code/changes/{id}"), format!("{p}/changes/{number}"), format!("{p}/changes")] {
+        for (who, why) in [(root, "exit 1\n\nwhat the app printed"), (None, why_not)] {
+            let (_, got) = a.req("GET", &path, None, who).await;
+            let got = got.get(0).unwrap_or(&got);
+            assert_eq!((got["preview"]["state"].as_str(), got["preview"]["error"].as_str()), (Some("failed"), Some(why)), "{path} as {who:?}: {got}");
+        }
+    }
+
+    let said = |got: &Value| {
+        let e = &got["preview"]["environment"];
+        [&e["schema_changes"][0], &e["new_errors"]["errors"][0]["title"], &e["page_health"]["first_error"], &e["rehearsal"]["error"], &e["served_secrets"][0]["key"], &e["served_secrets"][0]["path"], &e["replay"]["differ"][0]["path"]].map(|x| x.as_str().map(String::from))
+    };
+    let written = ["+ column public.users.plan text default 'acme'", "no plan for ada@acme.com", "TypeError: ada@acme.com", "duplicate key (mail)=(ada@acme.com)", "STRIPE_KEY", "/app.js", "/u/ada"].map(|x| Some(x.to_string()));
+    let shown = [Some("+ column public.users.plan text default …".to_string()), None, None, Some(WHY_IS_FOR_WRITERS.to_string()), Some(String::new()), Some(String::new()), None];
+    let up: Preview = serde_json::from_value(json!({ "state": "running", "url": null, "postgres": null, "redis": null, "error": null, "created_at": 1, "environment": {
+        "id": "pv_1", "slug": "pr2", "state": "ready", "services": [], "resources": [], "sleeping_usd_month": 0.0, "active_usd_hour": 0.0, "dashboard_url": null,
+        "schema_changes": [written[0]], "new_errors": { "branch": "main", "total": 1, "errors": [{ "service": "web", "title": written[1] }] },
+        "page_health": { "errors": 1, "first_error": written[2], "failed": 0, "first_failed": null }, "rehearsal": { "ok": false, "error": written[3] }, "served_secrets": [{ "key": written[4], "path": written[5] }],
+        "head": c["head"], "regressions_compared": true, "replay": { "asked": 3, "differs": 1, "differ": [{ "service": "web", "method": "GET", "path": written[6], "status": 500, "main_status": 200 }] } } }))
+    .unwrap();
+    a.code.report_environment(id, Some(&up)).unwrap();
+    let got = ev.next("preview").await;
+    assert_eq!((said(&got), got["preview"]["environment"]["new_errors"]["total"].as_u64()), (shown.clone(), Some(1)), "{got}");
+    for (who, what) in [(root, &written), (None, &shown)] {
+        assert_eq!(said(&a.req("GET", &format!("/v1/code/changes/{id}"), None, who).await.1), *what, "as {who:?}");
+        let (_, got) = a.req("GET", &format!("/v1/code/changes/{id}/receipt"), None, who).await;
+        let replay = &got["preview"]["replay"];
+        assert_eq!((replay["differs"].as_u64(), replay["differ"][0]["path"].as_str()), (Some(1), what[6].as_deref()), "as {who:?}: {got}");
+    }
+
+    // What its pages say: everybody reads it while anybody can open the preview, else only that it's
+    // so. A blocker, which everybody reads, says at which step.
+    for open in [true, false] {
+        let mut e = serde_json::to_value(&up).unwrap();
+        let of = e["environment"].as_object_mut().unwrap();
+        of.insert("open".into(), open.into());
+        of.insert("page_a11y".into(), json!({ "issues": [{ "kind": "images", "count": 1, "first": "<img alt=ada>" }], "lang": true, "title": true }));
+        of.insert("base_change".into(), json!({ "branch": "main", "percent": 1.0, "phone_percent": null, "text": { "added": ["Hello, ada"], "removed": [], "added_n": 1, "removed_n": 0 } }));
+        of.insert("pages".into(), json!([{ "path": "state:menu", "errors": 0, "percent": null, "base_percent": null, "step": "[title=ada]" }]));
+        of.insert("slower_routes".into(), json!({ "branch": "main", "routes": [{ "name": "GET /", "p50_ms": 90, "main_p50_ms": 40, "grew": ["SELECT ada", 60, 10] }] }));
+        let at = "step 2: text \"ada\" isn't on the page";
+        of.insert("visual_review".into(), json!({ "state": "changed", "branch": "main", "percent": 1.0, "by": null, "required": true,
+            "pages": [{ "path": "flow:pay.1", "percent": 0.0, "by": null, "failed": at }], "flows": [{ "name": "pay", "state": "failed", "step": 2, "why": "text \"ada\" isn't on the page", "retried": at }] }));
+        a.code.report_environment(id, Some(&serde_json::from_value(e).unwrap())).unwrap();
+        let (_, read) = a.req("GET", &format!("/v1/code/changes/{id}"), None, None).await;
+        let (said, e) = (read.to_string(), &read["preview"]["environment"]);
+        assert!(!said.contains("SELECT ada") && e["slower_routes"]["routes"][0]["p50_ms"] == 90, "its traces are on no page: {said}");
+        assert_eq!(said.matches("ada").count(), if open { 6 } else { 0 }, "open: {open}: {said}");
+        assert_eq!((e["base_change"]["text"]["added_n"].as_u64(), e["page_a11y"]["issues"][0]["count"].as_u64(), e["visual_review"]["flows"][0]["step"].as_u64()), (Some(1), Some(1), Some(2)), "{said}");
+        assert!(read["blockers"].to_string().contains("its flow pay failed at step 2, where"), "{said}");
+    }
+
+    a.code.report_environment_gone(id, Some("exit 3\n\nwhat the job printed")).unwrap();
+    for _ in 0..2 {
+        ev.next("preview").await;
+    }
+    assert_eq!(ev.next("preview").await, json!({ "change": id, "preview": null, "teardown": WHY_IS_FOR_WRITERS }));
+    for (who, why) in [(root, "exit 3\n\nwhat the job printed"), (None, WHY_IS_FOR_WRITERS)] {
+        assert_eq!(a.req("GET", &format!("/v1/code/changes/{id}"), None, who).await.1["preview_teardown"], why, "as {who:?}");
+    }
+}
+
 /// Every event kind on `GET …/events`, with the shape docs/code/http-api.md gives it, and the
 /// same data in a `"*"` webhook's deliveries (`{event, delivery, webhook, repo, data}`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
