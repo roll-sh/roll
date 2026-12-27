@@ -1,0 +1,1543 @@
+== locks: select
+s1: \parse s SELECT * FROM t WHERE id=1
+  s1 <- ok
+LK s1 t: AccessShare
+s1: \describe s
+  s1 <- id|a
+LK s1 t: AccessShare
+s1: \bind s
+  s1 <- ok
+LK s1 t: AccessShare
+s1: \execute
+  s1 <- 1|1
+LK s1 t: AccessShare
+s1: \sync
+  s1 <- ok
+LK none
+F1= 1|1
+== locks: update
+s1: \parse s UPDATE t SET a=5 WHERE id=1
+  s1 <- ok
+LK s1 t: RowExclusive
+s1: \describe s
+  s1 <- ok
+LK s1 t: RowExclusive
+s1: \bind s
+  s1 <- ok
+LK s1 t: RowExclusive, s1 t_pkey: RowExclusive
+s1: \execute
+  s1 <- ok
+LK s1 t: RowExclusive, s1 t_pkey: RowExclusive
+s1: \sync
+  s1 <- ok
+LK none
+F2= 1|5
+== locks: insert
+s1: \parse s INSERT INTO t VALUES (2,2)
+  s1 <- ok
+LK s1 t: RowExclusive
+s1: \describe s
+  s1 <- ok
+LK s1 t: RowExclusive
+s1: \bind s
+  s1 <- ok
+s1: \execute
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+LK none
+F3= 1|1 ; 2|2
+== locks: partitions
+s1: \parse s SELECT * FROM pt WHERE id=5
+  s1 <- ok
+LK s1 pt: AccessShare
+s1: \describe s
+  s1 <- id|a
+LK s1 pt: AccessShare
+s1: \bind s
+  s1 <- ok
+LK s1 p0: AccessShare, s1 pt: AccessShare
+s1: \execute
+  s1 <- ok
+LK s1 p0: AccessShare, s1 pt: AccessShare
+s1: \sync
+  s1 <- ok
+LK none
+F1
+== locks: routed rows
+s1: \parse s INSERT INTO pt VALUES (5,5)
+  s1 <- ok
+LK s1 pt: RowExclusive
+s1: \describe s
+  s1 <- ok
+LK s1 pt: RowExclusive
+s1: \bind s
+  s1 <- ok
+s1: \execute
+  s1 <- ok
+LK s1 p0: RowExclusive, s1 pt: RowExclusive
+s1: \sync
+  s1 <- ok
+LK none
+F1
+== locks: row locks
+s1: \parse s SELECT * FROM t FOR UPDATE
+  s1 <- ok
+LK s1 t: RowShare
+s1: \describe s
+  s1 <- id|a
+LK s1 t: RowShare
+s1: \bind s
+  s1 <- ok
+LK s1 t: RowShare, s1 t_pkey: RowShare
+s1: \execute
+  s1 <- 1|1
+LK s1 t: RowShare, s1 t_pkey: RowShare
+s1: \sync
+  s1 <- ok
+LK none
+F1
+== locks: a view
+s1: \parse s SELECT * FROM v
+  s1 <- ok
+LK s1 t: AccessShare, s1 v: AccessShare
+s1: \describe s
+  s1 <- id
+LK s1 t: AccessShare, s1 v: AccessShare
+s1: \bind s
+  s1 <- ok
+LK s1 t: AccessShare, s1 v: AccessShare
+s1: \execute
+  s1 <- 1
+LK s1 t: AccessShare, s1 v: AccessShare
+s1: \sync
+  s1 <- ok
+LK none
+F1
+== locks: EXPLAIN
+s1: \parse s EXPLAIN (COSTS OFF) SELECT count(*) FROM pt
+  s1 <- ok
+LK s1 pt: AccessShare
+s1: \describe s
+  s1 <- QUERY PLAN
+LK s1 pt: AccessShare
+s1: \bind s
+  s1 <- ok
+LK s1 pt: AccessShare
+s1: \execute
+  s1 <- Aggregate ;   ->  Append ;         ->  Seq Scan on p0 pt_1 ;         ->  Seq Scan on p1 pt_2
+LK s1 p0: AccessShare, s1 p1: AccessShare, s1 pt: AccessShare
+s1: \sync
+  s1 <- ok
+LK none
+F1
+== locks: in a block
+s1: BEGIN
+  s1 <- ok
+s1: \parse s SELECT * FROM t WHERE id=1
+  s1 <- ok
+LK s1 t: AccessShare
+s1: \sync
+  s1 <- ok
+LK s1 t: AccessShare
+s1: \bind s
+  s1 <- ok
+LK s1 t: AccessShare
+s1: \execute
+  s1 <- 1|1
+LK s1 t: AccessShare
+s1: \sync
+  s1 <- ok
+LK s1 t: AccessShare
+s1: COMMIT
+  s1 <- ok
+LK none
+F1
+== select beside a column more, waiting at its Parse
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t ADD c int DEFAULT 7
+  s2 <- ok
+s1: \parse s SELECT * FROM t WHERE id=1
+  s1 waits
+s2: COMMIT
+  s1 <- ok
+  s2 <- ok
+s1: \describe s
+  s1 <- id|a|c
+s1: \bind s
+  s1 <- ok
+s1: \execute
+  s1 <- 1|1|7
+s1: \sync
+  s1 <- ok
+F4= 1|1|7
+== select beside a column more, waiting at a Bind
+s1: \parse s SELECT * FROM t WHERE id=1
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t ADD c int DEFAULT 7
+  s2 <- ok
+s1: \bind s
+  s1 waits
+s2: COMMIT
+  s1 <- ERR 0A000 cached plan must not change result type
+  s2 <- ok
+s1: \sync
+  s1 <- ok
+F4
+== select beside a CHECK, waiting at its Parse
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t ADD CHECK (a < 2)
+  s2 <- ok
+s1: \parse s SELECT * FROM t WHERE id=1
+  s1 waits
+s2: COMMIT
+  s1 <- ok
+  s2 <- ok
+s1: \describe s
+  s1 <- id|a
+s1: \bind s
+  s1 <- ok
+s1: \execute
+  s1 <- 1|1
+s1: \sync
+  s1 <- ok
+F1
+== select beside a CHECK, waiting at a Bind
+s1: \parse s SELECT * FROM t WHERE id=1
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t ADD CHECK (a < 2)
+  s2 <- ok
+s1: \bind s
+  s1 waits
+s2: COMMIT
+  s1 <- ok
+  s2 <- ok
+s1: \execute
+  s1 <- 1|1
+s1: \sync
+  s1 <- ok
+F1
+== select beside DROP, waiting at its Parse
+s2: BEGIN
+  s2 <- ok
+s2: DROP TABLE t CASCADE
+  s2 <- ok
+s1: \parse s SELECT * FROM t WHERE id=1
+  s1 waits
+s2: COMMIT
+  s1 <- ERR 42P01 relation "t" does not exist
+  s2 <- ok
+s1: \sync
+  s1 <- ok
+F5= ERR 42P01 relation "t" does not exist
+== select beside DROP, waiting at a Bind
+s1: \parse s SELECT * FROM t WHERE id=1
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s2: BEGIN
+  s2 <- ok
+s2: DROP TABLE t CASCADE
+  s2 <- ok
+s1: \bind s
+  s1 waits
+s2: COMMIT
+  s1 <- ERR 42P01 relation "t" does not exist
+  s2 <- ok
+s1: \sync
+  s1 <- ok
+F5
+== select: DDL waits from its Parse to its Sync
+s1: \parse s SELECT * FROM t WHERE id=1
+  s1 <- ok
+s2: ALTER TABLE t ADD c int DEFAULT 7
+  s2 waits
+s1: \describe s
+  s1 <- id|a
+s1: \bind s
+  s1 <- ok
+s1: \execute
+  s1 <- 1|1
+s1: \sync
+  s1 <- ok
+  s2 <- ok
+F4
+== update beside a column more, waiting at its Parse
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t ADD c int DEFAULT 7
+  s2 <- ok
+s1: \parse s UPDATE t SET a=5 WHERE id=1
+  s1 waits
+s2: COMMIT
+  s1 <- ok
+  s2 <- ok
+s1: \describe s
+  s1 <- ok
+s1: \bind s
+  s1 <- ok
+s1: \execute
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+F6= 1|5|7
+== update beside a column more, waiting at a Bind
+s1: \parse s UPDATE t SET a=5 WHERE id=1
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t ADD c int DEFAULT 7
+  s2 <- ok
+s1: \bind s
+  s1 waits
+s2: COMMIT
+  s1 <- ok
+  s2 <- ok
+s1: \execute
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+F6
+== update beside a CHECK, waiting at its Parse
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t ADD CHECK (a < 2)
+  s2 <- ok
+s1: \parse s UPDATE t SET a=5 WHERE id=1
+  s1 waits
+s2: COMMIT
+  s1 <- ok
+  s2 <- ok
+s1: \describe s
+  s1 <- ok
+s1: \bind s
+  s1 <- ok
+s1: \execute
+  s1 <- ERR 23514 new row for relation "t" violates check constraint "t_a_check"
+s1: \sync
+  s1 <- ok
+F1
+== update beside a CHECK, waiting at a Bind
+s1: \parse s UPDATE t SET a=5 WHERE id=1
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t ADD CHECK (a < 2)
+  s2 <- ok
+s1: \bind s
+  s1 waits
+s2: COMMIT
+  s1 <- ok
+  s2 <- ok
+s1: \execute
+  s1 <- ERR 23514 new row for relation "t" violates check constraint "t_a_check"
+s1: \sync
+  s1 <- ok
+F1
+== update beside DROP, waiting at its Parse
+s2: BEGIN
+  s2 <- ok
+s2: DROP TABLE t CASCADE
+  s2 <- ok
+s1: \parse s UPDATE t SET a=5 WHERE id=1
+  s1 waits
+s2: COMMIT
+  s1 <- ERR 42P01 relation "t" does not exist
+  s2 <- ok
+s1: \sync
+  s1 <- ok
+F5
+== update beside DROP, waiting at a Bind
+s1: \parse s UPDATE t SET a=5 WHERE id=1
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s2: BEGIN
+  s2 <- ok
+s2: DROP TABLE t CASCADE
+  s2 <- ok
+s1: \bind s
+  s1 waits
+s2: COMMIT
+  s1 <- ERR 42P01 relation "t" does not exist
+  s2 <- ok
+s1: \sync
+  s1 <- ok
+F5
+== update: DDL waits from its Parse to its Sync
+s1: \parse s UPDATE t SET a=5 WHERE id=1
+  s1 <- ok
+s2: ALTER TABLE t ADD c int DEFAULT 7
+  s2 waits
+s1: \describe s
+  s1 <- ok
+s1: \bind s
+  s1 <- ok
+s1: \execute
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+  s2 <- ok
+F6
+== insert beside a column more, waiting at its Parse
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t ADD c int DEFAULT 7
+  s2 <- ok
+s1: \parse s INSERT INTO t VALUES (2,2)
+  s1 waits
+s2: COMMIT
+  s1 <- ok
+  s2 <- ok
+s1: \describe s
+  s1 <- ok
+s1: \bind s
+  s1 <- ok
+s1: \execute
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+F7= 1|1|7 ; 2|2|7
+== insert beside a column more, waiting at a Bind
+s1: \parse s INSERT INTO t VALUES (2,2)
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t ADD c int DEFAULT 7
+  s2 <- ok
+s1: \bind s
+  s1 waits
+s2: COMMIT
+  s1 <- ok
+  s2 <- ok
+s1: \execute
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+F7
+== insert beside a CHECK, waiting at its Parse
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t ADD CHECK (a < 2)
+  s2 <- ok
+s1: \parse s INSERT INTO t VALUES (2,2)
+  s1 waits
+s2: COMMIT
+  s1 <- ok
+  s2 <- ok
+s1: \describe s
+  s1 <- ok
+s1: \bind s
+  s1 <- ok
+s1: \execute
+  s1 <- ERR 23514 new row for relation "t" violates check constraint "t_a_check"
+s1: \sync
+  s1 <- ok
+F1
+== insert beside a CHECK, waiting at a Bind
+s1: \parse s INSERT INTO t VALUES (2,2)
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t ADD CHECK (a < 2)
+  s2 <- ok
+s1: \bind s
+  s1 waits
+s2: COMMIT
+  s1 <- ok
+  s2 <- ok
+s1: \execute
+  s1 <- ERR 23514 new row for relation "t" violates check constraint "t_a_check"
+s1: \sync
+  s1 <- ok
+F1
+== insert beside DROP, waiting at its Parse
+s2: BEGIN
+  s2 <- ok
+s2: DROP TABLE t CASCADE
+  s2 <- ok
+s1: \parse s INSERT INTO t VALUES (2,2)
+  s1 waits
+s2: COMMIT
+  s1 <- ERR 42P01 relation "t" does not exist
+  s2 <- ok
+s1: \sync
+  s1 <- ok
+F5
+== insert beside DROP, waiting at a Bind
+s1: \parse s INSERT INTO t VALUES (2,2)
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s2: BEGIN
+  s2 <- ok
+s2: DROP TABLE t CASCADE
+  s2 <- ok
+s1: \bind s
+  s1 waits
+s2: COMMIT
+  s1 <- ERR 42P01 relation "t" does not exist
+  s2 <- ok
+s1: \sync
+  s1 <- ok
+F5
+== insert: DDL waits from its Parse to its Sync
+s1: \parse s INSERT INTO t VALUES (2,2)
+  s1 <- ok
+s2: ALTER TABLE t ADD c int DEFAULT 7
+  s2 waits
+s1: \describe s
+  s1 <- ok
+s1: \bind s
+  s1 <- ok
+s1: \execute
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+  s2 <- ok
+F7
+== EXPLAIN beside a column more, waiting at its Parse
+s1: BEGIN
+  s1 <- ok
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t ADD c int DEFAULT 7
+  s2 <- ok
+s1: \parse s EXPLAIN (COSTS OFF) SELECT * FROM t
+  s1 waits
+s2: COMMIT
+  s1 <- ok
+  s2 <- ok
+LK s1 t: AccessShare
+s1: \bind s
+  s1 <- ok
+s1: \execute
+  s1 <- Seq Scan on t
+s1: \sync
+  s1 <- ok
+s1: COMMIT
+  s1 <- ok
+F4
+F8= 0
+== DECLARE beside a column more, waiting at its Parse
+s1: BEGIN
+  s1 <- ok
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t ADD c int DEFAULT 7
+  s2 <- ok
+s1: \parse s DECLARE c CURSOR FOR SELECT * FROM t
+  s1 waits
+s2: COMMIT
+  s1 <- ok
+  s2 <- ok
+LK s1 t: AccessShare
+s1: \bind s
+  s1 <- ok
+s1: \execute
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: COMMIT
+  s1 <- ok
+F4
+F8
+== CREATE TABLE AS beside a column more, waiting at its Parse
+s1: BEGIN
+  s1 <- ok
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t ADD c int DEFAULT 7
+  s2 <- ok
+s1: \parse s CREATE TABLE n AS SELECT * FROM t
+  s1 waits
+s2: COMMIT
+  s1 <- ok
+  s2 <- ok
+LK s1 t: AccessShare
+s1: \bind s
+  s1 <- ok
+s1: \execute
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: COMMIT
+  s1 <- ok
+F4
+F9= 3
+== a statement bound again before its Sync
+s1: \parse s SELECT * FROM t WHERE id=1
+  s1 <- ok
+s1: \bind s
+  s1 <- ok
+s1: \execute
+  s1 <- 1|1
+s2: ALTER TABLE t ADD c int DEFAULT 7
+  s2 waits
+s1: \bind s
+  s1 <- ok
+s1: \execute
+  s1 <- 1|1
+s1: \sync
+  s1 <- ok
+  s2 <- ok
+s1: \bind s
+  s1 <- ERR 0A000 cached plan must not change result type
+s1: \sync
+  s1 <- ok
+F4
+== a Parse that fails lets go
+s1: \parse s SELECT nosuch FROM t
+  s1 <- ERR 42703 column "nosuch" does not exist
+LK none
+s1: \sync
+  s1 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: \parse s SELECT * FROM pt
+  s1 <- ok
+LK s1 pt: AccessShare
+s1: \parse u SELECT nosuch FROM t
+  s1 <- ERR 42703 column "nosuch" does not exist
+LK none
+s1: \sync
+  s1 <- ok
+s1: ROLLBACK
+  s1 <- ok
+LK none
+F1
+== a Bind that fails lets go
+s1: \parse s SELECT 1/0 FROM t
+  s1 <- ok
+LK s1 t: AccessShare
+s1: \bind s
+  s1 <- ERR 22012 division by zero
+LK none
+s1: \sync
+  s1 <- ok
+LK none
+F1
+== a savepoint
+s1: BEGIN
+  s1 <- ok
+s1: SAVEPOINT a
+  s1 <- ok
+s1: \parse s SELECT * FROM t
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+LK s1 t: AccessShare
+s1: ROLLBACK TO a
+  s1 <- ok
+LK none
+s1: \bind s
+  s1 <- ok
+LK s1 t: AccessShare
+s1: \execute
+  s1 <- 1|1
+s1: \sync
+  s1 <- ok
+s1: COMMIT
+  s1 <- ok
+F1
+== a statement bound again after its transaction altered the table
+s1: BEGIN
+  s1 <- ok
+s1: \parse s UPDATE t SET a = 2
+  s1 <- ok
+s1: \bind s
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: ALTER TABLE t ADD c int DEFAULT 7
+  s1 <- ok
+s1: \bind s
+  s1 <- ok
+s1: \execute
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: COMMIT
+  s1 <- ok
+F10= 1|2|7
+== a lock_timeout at Parse
+s2: BEGIN
+  s2 <- ok
+s2: LOCK TABLE t
+  s2 <- ok
+s1: SET lock_timeout = '100ms'
+  s1 <- ok
+s1: +\parse s INSERT INTO t VALUES (3,3)
+  s1 <- ERR 55P03 canceling statement due to lock timeout
+s1: \sync
+  s1 <- ok
+s2: COMMIT
+  s2 <- ok
+F1
+== at once: SELECT * beside ALTER .. ADD
+s1: \all SELECT * FROM t
+  s1 <- 1|1
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t ADD c int DEFAULT 7
+  s2 <- ok
+s1: \all SELECT * FROM t
+  s1 waits
+s2: COMMIT
+  s1 <- 1|1|7
+  s2 <- ok
+F4
+== at once: UPDATE RETURNING * beside ALTER .. ADD
+s1: \all UPDATE t SET id = id RETURNING *
+  s1 <- 1|1
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t ADD c int DEFAULT 7
+  s2 <- ok
+s1: \all UPDATE t SET id = id RETURNING *
+  s1 waits
+s2: COMMIT
+  s1 <- 1|1|7
+  s2 <- ok
+F4
+== at once: DELETE RETURNING * beside ALTER .. ADD
+s1: \all DELETE FROM t RETURNING *
+  s1 <- 1|1
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t ADD c int DEFAULT 7
+  s2 <- ok
+s1: \all DELETE FROM t RETURNING *
+  s1 waits
+s2: COMMIT
+  s1 <- ok
+  s2 <- ok
+F11= ok
+== at once: FOR UPDATE beside ALTER .. ADD
+s1: \all SELECT * FROM t FOR UPDATE
+  s1 <- 1|1
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t ADD c int DEFAULT 7
+  s2 <- ok
+s1: \all SELECT * FROM t FOR UPDATE
+  s1 waits
+s2: COMMIT
+  s1 <- 1|1|7
+  s2 <- ok
+F4
+== at once: TABLE beside ALTER .. ADD
+s1: \all TABLE t
+  s1 <- 1|1
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t ADD c int DEFAULT 7
+  s2 <- ok
+s1: \all TABLE t
+  s1 waits
+s2: COMMIT
+  s1 <- 1|1|7
+  s2 <- ok
+F4
+== at once: SELECT * beside ALTER .. TYPE
+s1: \all SELECT * FROM t
+  s1 <- 1|1
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t ALTER a TYPE bigint
+  s2 <- ok
+s1: \all SELECT * FROM t
+  s1 waits
+s2: COMMIT
+  s1 <- 1|1
+  s2 <- ok
+F1
+== at once: UPDATE RETURNING * beside ALTER .. TYPE
+s1: \all UPDATE t SET id = id RETURNING *
+  s1 <- 1|1
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t ALTER a TYPE bigint
+  s2 <- ok
+s1: \all UPDATE t SET id = id RETURNING *
+  s1 waits
+s2: COMMIT
+  s1 <- 1|1
+  s2 <- ok
+F1
+== at once: DELETE RETURNING * beside ALTER .. TYPE
+s1: \all DELETE FROM t RETURNING *
+  s1 <- 1|1
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t ALTER a TYPE bigint
+  s2 <- ok
+s1: \all DELETE FROM t RETURNING *
+  s1 waits
+s2: COMMIT
+  s1 <- ok
+  s2 <- ok
+F11
+== at once: FOR UPDATE beside ALTER .. TYPE
+s1: \all SELECT * FROM t FOR UPDATE
+  s1 <- 1|1
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t ALTER a TYPE bigint
+  s2 <- ok
+s1: \all SELECT * FROM t FOR UPDATE
+  s1 waits
+s2: COMMIT
+  s1 <- 1|1
+  s2 <- ok
+F1
+== at once: TABLE beside ALTER .. TYPE
+s1: \all TABLE t
+  s1 <- 1|1
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t ALTER a TYPE bigint
+  s2 <- ok
+s1: \all TABLE t
+  s1 waits
+s2: COMMIT
+  s1 <- 1|1
+  s2 <- ok
+F1
+== at once: SELECT * beside ALTER .. DROP COLUMN
+s1: \all SELECT * FROM t
+  s1 <- 1|1
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t DROP a
+  s2 <- ok
+s1: \all SELECT * FROM t
+  s1 waits
+s2: COMMIT
+  s1 <- 1
+  s2 <- ok
+F12= 1
+== at once: UPDATE RETURNING * beside ALTER .. DROP COLUMN
+s1: \all UPDATE t SET id = id RETURNING *
+  s1 <- 1|1
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t DROP a
+  s2 <- ok
+s1: \all UPDATE t SET id = id RETURNING *
+  s1 waits
+s2: COMMIT
+  s1 <- 1
+  s2 <- ok
+F12
+== at once: DELETE RETURNING * beside ALTER .. DROP COLUMN
+s1: \all DELETE FROM t RETURNING *
+  s1 <- 1|1
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t DROP a
+  s2 <- ok
+s1: \all DELETE FROM t RETURNING *
+  s1 waits
+s2: COMMIT
+  s1 <- ok
+  s2 <- ok
+F11
+== at once: FOR UPDATE beside ALTER .. DROP COLUMN
+s1: \all SELECT * FROM t FOR UPDATE
+  s1 <- 1|1
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t DROP a
+  s2 <- ok
+s1: \all SELECT * FROM t FOR UPDATE
+  s1 waits
+s2: COMMIT
+  s1 <- 1
+  s2 <- ok
+F12
+== at once: TABLE beside ALTER .. DROP COLUMN
+s1: \all TABLE t
+  s1 <- 1|1
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t DROP a
+  s2 <- ok
+s1: \all TABLE t
+  s1 waits
+s2: COMMIT
+  s1 <- 1
+  s2 <- ok
+F12
+== at once: three statements beside ALTER .. ADD
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t ADD c int DEFAULT 7
+  s2 <- ok
+s1: \all SELECT * FROM t;;UPDATE t SET a = 9 RETURNING *;;SELECT * FROM t
+  s1 waits
+s2: COMMIT
+  s1 <- 1|1|7 ; 1|9|7 ; 1|9|7
+  s2 <- ok
+LK none
+F13= 1|9|7
+== at once: three statements, the second waits
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE pt ADD c int DEFAULT 7
+  s2 <- ok
+s1: \all INSERT INTO t VALUES (3,3);;SELECT * FROM pt;;SELECT count(*) FROM t
+  s1 waits
+s2: COMMIT
+  s1 <- 2
+  s2 <- ok
+LK none
+F14= 1|1 ; 3|3
+== at once: the second of three fails
+s1: \all INSERT INTO t VALUES (3,3);;SELECT nosuch FROM t;;INSERT INTO t VALUES (4,4)
+  s1 <- ERR 42703 column "nosuch" does not exist
+LK none
+F1
+== statement_timeout at Parse
+s1: SET statement_timeout = '150ms'
+  s1 <- ok
+s2: BEGIN
+  s2 <- ok
+s2: LOCK TABLE t
+  s2 <- ok
+s1: +\parse s SELECT * FROM t
+  s1 <- ERR 57014 canceling statement due to statement timeout
+s1: \sync
+  s1 <- ok
+LK s2 t: AccessExclusive
+s2: COMMIT
+  s2 <- ok
+s1: \all SELECT * FROM t
+  s1 <- 1|1
+F1
+== a cancel at Parse
+s2: BEGIN
+  s2 <- ok
+s2: LOCK TABLE t
+  s2 <- ok
+s1: \parse s SELECT * FROM t
+  s1 waits
+s3: SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'
+  s1 <- ERR 57014 canceling statement due to user request
+  s3 <- t
+s1: \sync
+  s1 <- ok
+LK s2 t: AccessExclusive
+s2: COMMIT
+  s2 <- ok
+s1: \all SELECT * FROM t
+  s1 <- 1|1
+F1
+== statement_timeout at Bind
+s1: SET statement_timeout = '150ms'
+  s1 <- ok
+s1: \parse s SELECT * FROM t
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s2: BEGIN
+  s2 <- ok
+s2: LOCK TABLE t
+  s2 <- ok
+s1: +\bind s
+  s1 <- ERR 57014 canceling statement due to statement timeout
+s1: \sync
+  s1 <- ok
+LK s2 t: AccessExclusive
+s2: COMMIT
+  s2 <- ok
+s1: \all SELECT * FROM t
+  s1 <- 1|1
+F1
+== a cancel at Bind
+s1: \parse s SELECT * FROM t
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s2: BEGIN
+  s2 <- ok
+s2: LOCK TABLE t
+  s2 <- ok
+s1: \bind s
+  s1 waits
+s3: SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'
+  s1 <- ERR 57014 canceling statement due to user request
+  s3 <- t
+s1: \sync
+  s1 <- ok
+LK s2 t: AccessExclusive
+s2: COMMIT
+  s2 <- ok
+s1: \all SELECT * FROM t
+  s1 <- 1|1
+F1
+== a client that sleeps after its Parse
+s1: SET idle_in_transaction_session_timeout = '100ms'
+  s1 <- ok
+s1: \parse s SELECT * FROM t
+  s1 <- ok
+s2: SELECT pg_sleep(0.4)
+  s2 <- 
+LK s1 t: AccessShare
+s1: \bind s
+  s1 <- ok
+s1: \execute
+  s1 <- 1|1
+s1: \sync
+  s1 <- ok
+LK none
+F1
+== transaction_timeout ends a client that sleeps after its Parse
+s1: SET transaction_timeout = '1s'
+  s1 <- ok
+s1: \parse s SELECT * FROM t
+  s1 <- ok
+s2: ALTER TABLE t ADD c int
+  s2 waits
+s3: SELECT pg_sleep(1.8)
+  s2 <- ok
+  s3 <- 
+LK none
+F15= 1|1|NULL
+== a row committed between Bind and Execute
+s1: \parse s SELECT * FROM t
+  s1 <- ok
+s1: \bind s
+  s1 <- ok
+s2: INSERT INTO t VALUES (3,3)
+  s2 <- ok
+s1: \execute
+  s1 <- 1|1
+s1: \sync
+  s1 <- ok
+F14
+== a row committed between Bind and Execute: what writes reads it
+s1: \parse s UPDATE t SET a = a + 10 RETURNING *
+  s1 <- ok
+s1: \bind s
+  s1 <- ok
+s2: INSERT INTO t VALUES (3,3)
+  s2 <- ok
+s1: \execute
+  s1 <- 1|11 ; 3|13
+s1: \sync
+  s1 <- ok
+s1: \parse w WITH w AS (INSERT INTO t VALUES (7,7) RETURNING *) SELECT (SELECT count(*) FROM t), (SELECT count(*) FROM w)
+  s1 <- ok
+s1: \bind w
+  s1 <- ok
+s2: INSERT INTO t VALUES (8,8)
+  s2 <- ok
+s1: \execute
+  s1 <- 3|1
+s1: \sync
+  s1 <- ok
+F16= 1|11 ; 3|13 ; 8|8 ; 7|7
+== a row changed between Bind and Execute: FOR UPDATE follows it, a new one isn't seen
+s1: \parse s SELECT * FROM t FOR UPDATE
+  s1 <- ok
+s1: \bind s
+  s1 <- ok
+s2: UPDATE t SET a = a + 10; INSERT INTO t VALUES (3,3)
+  s2 <- ok
+s1: \execute
+  s1 <- 1|11
+s1: \sync
+  s1 <- ok
+F17= 1|11 ; 3|3
+== a transaction's Bind, Sync, and an Execute later
+s1: BEGIN
+  s1 <- ok
+s1: \parse s SELECT * FROM t
+  s1 <- ok
+s1: \bind s
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s2: INSERT INTO t VALUES (3,3)
+  s2 <- ok
+s1: \execute
+  s1 <- 1|1
+s1: \sync
+  s1 <- ok
+s1: \bind s
+  s1 <- ok
+s1: \execute
+  s1 <- 1|1 ; 3|3
+s1: \sync
+  s1 <- ok
+s1: COMMIT
+  s1 <- ok
+F14
+== a statement between Bind and Execute sees more than the portal
+s1: BEGIN
+  s1 <- ok
+s1: \parse s SELECT * FROM t
+  s1 <- ok
+s1: \parse n SELECT count(*) FROM t
+  s1 <- ok
+s1: \bind s
+  s1 <- ok
+s2: INSERT INTO t VALUES (3,3)
+  s2 <- ok
+s1: \parse x SELECT 2
+  s1 <- ok
+s1: \describe s
+  s1 <- id|a
+s1: \execute
+  s1 <- 1|1
+s1: \bind n
+  s1 <- ok
+s1: \execute
+  s1 <- 2
+s1: \sync
+  s1 <- ok
+s1: COMMIT
+  s1 <- ok
+F14
+== REPEATABLE READ: a statement prepared before, the snapshot is its Bind's
+s1: \parse s SELECT * FROM t
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: BEGIN ISOLATION LEVEL REPEATABLE READ
+  s1 <- ok
+s1: \bind s
+  s1 <- ok
+s2: INSERT INTO t VALUES (3,3)
+  s2 <- ok
+s1: \execute
+  s1 <- 1|1
+s1: \sync
+  s1 <- ok
+s1: SELECT count(*) FROM t
+  s1 <- 1
+s1: COMMIT
+  s1 <- ok
+F14
+== a Bind that waited reads what it waited for
+s2: BEGIN; LOCK TABLE t; INSERT INTO t VALUES (3,3)
+  s2 <- ok
+s1: \parse s SELECT 1
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: \parse s2 SELECT * FROM t
+  s1 waits
+s2: COMMIT
+  s1 <- ok
+  s2 <- ok
+s1: \bind s2
+  s1 <- ok
+s1: \execute
+  s1 <- 1|1 ; 3|3
+s1: \sync
+  s1 <- ok
+F14
+== a Parse that names a column another session is adding
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t ADD c int DEFAULT 7
+  s2 <- ok
+s1: \parse s SELECT c FROM t
+  s1 waits
+s2: COMMIT
+  s1 <- ok
+  s2 <- ok
+s1: \bind s
+  s1 <- ok
+s1: \execute
+  s1 <- 7
+s1: \sync
+  s1 <- ok
+F4
+== a Parse that names a column another session adds and takes back
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t ADD c int DEFAULT 7
+  s2 <- ok
+s1: \parse s UPDATE t SET c = 1
+  s1 waits
+s2: ROLLBACK
+  s1 <- ERR 42703 column "c" of relation "t" does not exist
+  s2 <- ok
+s1: \sync
+  s1 <- ok
+F1
+== a statement that names a column another session is adding
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t ADD c int DEFAULT 7
+  s2 <- ok
+s1: SELECT c FROM t
+  s1 waits
+s2: COMMIT
+  s1 <- 7
+  s2 <- ok
+F4
+== a statement that names a column another session drops, and one it renames
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t RENAME a TO b
+  s2 <- ok
+s1: UPDATE t SET b = 5 RETURNING *
+  s1 waits
+s2: COMMIT
+  s1 <- 1|5
+  s2 <- ok
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t DROP COLUMN b
+  s2 <- ok
+s1: DELETE FROM t WHERE a = 5
+  s1 waits
+s2: ROLLBACK
+  s1 <- ERR 42703 column "a" does not exist
+  s2 <- ok
+F2
+== EXPLAIN's and DECLARE's parameters beside ALTER .. TYPE
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t ALTER a TYPE text
+  s2 <- ok
+s1: \parse s DECLARE x CURSOR FOR SELECT * FROM t WHERE a = $1
+  s1 waits
+s2: COMMIT
+  s1 <- ok
+  s2 <- ok
+s1: \describe s
+  s1 <- ok
+s1: \parse e EXPLAIN (COSTS off) SELECT * FROM t WHERE a = $1
+  s1 <- ok
+s1: \describe e
+  s1 <- QUERY PLAN
+s1: \sync
+  s1 <- ok
+F1
+== EXECUTE of a statement whose result row changed, while another session changes it back
+s1: PREPARE k AS SELECT * FROM t
+  s1 <- ok
+s2: ALTER TABLE t ADD c int
+  s2 <- ok
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t DROP COLUMN c
+  s2 <- ok
+s1: EXECUTE k
+  s1 waits
+s2: COMMIT
+  s1 <- 1|1
+  s2 <- ok
+F1
+== EXECUTE of a statement whose result row changed, while another session changes it again
+s1: PREPARE k AS SELECT * FROM t
+  s1 <- ok
+s2: ALTER TABLE t ADD c int
+  s2 <- ok
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t ADD d int
+  s2 <- ok
+s1: EXECUTE k
+  s1 waits
+s2: COMMIT
+  s1 <- ERR 0A000 cached plan must not change result type
+  s2 <- ok
+F18= 1|1|NULL|NULL
+== EXPLAIN EXECUTE and CREATE TABLE AS EXECUTE of one that is changed back
+s1: PREPARE k AS SELECT * FROM t
+  s1 <- ok
+s2: ALTER TABLE t ADD c int
+  s2 <- ok
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t DROP COLUMN c
+  s2 <- ok
+s1: EXPLAIN (COSTS off) EXECUTE k
+  s1 waits
+s2: COMMIT
+  s1 <- Seq Scan on t
+  s2 <- ok
+s2: ALTER TABLE t ADD c int
+  s2 <- ok
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t DROP COLUMN c
+  s2 <- ok
+s1: CREATE TEMP TABLE n AS EXECUTE k
+  s1 waits
+s2: COMMIT
+  s1 <- ok
+  s2 <- ok
+s1: SELECT * FROM n
+  s1 <- 1|1
+F1
+== a Bind of a statement whose result row changed, while another session changes it back
+s1: \parse s SELECT * FROM t
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s2: ALTER TABLE t ADD c int
+  s2 <- ok
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t DROP COLUMN c
+  s2 <- ok
+s1: \bind s
+  s1 waits
+s2: COMMIT
+  s1 <- ok
+  s2 <- ok
+s1: \execute
+  s1 <- 1|1
+s1: \sync
+  s1 <- ok
+F1
+== a Bind of a statement whose column is gone, while another session makes it again
+s1: \parse s SELECT a FROM t
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s2: ALTER TABLE t RENAME a TO b
+  s2 <- ok
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE t RENAME b TO a
+  s2 <- ok
+s1: \bind s
+  s1 waits
+s2: COMMIT
+  s1 <- ok
+  s2 <- ok
+s1: \execute
+  s1 <- 1
+s1: \sync
+  s1 <- ok
+F1
+== a portal bound, then its own transaction's ALTER: a SELECT
+s1: BEGIN
+  s1 <- ok
+s1: \parse s SELECT * FROM t
+  s1 <- ok
+s1: \bind s p
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: ALTER TABLE t ADD c int
+  s1 <- ERR 55006 cannot ALTER TABLE "t" because it is being used by active queries in this session
+s1: \execute p
+  s1 <- ERR 25P02 current transaction is aborted, commands ignored until end of transaction block
+s1: \sync
+  s1 <- ok
+s1: ROLLBACK
+  s1 <- ok
+F1
+== a portal bound, then its own transaction's DROP: a SELECT
+s1: BEGIN
+  s1 <- ok
+s1: \parse s SELECT * FROM t
+  s1 <- ok
+s1: \bind s p
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: DROP TABLE t CASCADE
+  s1 <- ERR 55006 cannot DROP TABLE "t" because it is being used by active queries in this session
+s1: \execute p
+  s1 <- ERR 25P02 current transaction is aborted, commands ignored until end of transaction block
+s1: \sync
+  s1 <- ok
+s1: ROLLBACK
+  s1 <- ok
+F1
+== a portal bound, then its own transaction's CREATE INDEX: a SELECT
+s1: BEGIN
+  s1 <- ok
+s1: \parse s SELECT * FROM t
+  s1 <- ok
+s1: \bind s p
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: CREATE INDEX ON t (a)
+  s1 <- ERR 55006 cannot CREATE INDEX "t" because it is being used by active queries in this session
+s1: \execute p
+  s1 <- ERR 25P02 current transaction is aborted, commands ignored until end of transaction block
+s1: \sync
+  s1 <- ok
+s1: ROLLBACK
+  s1 <- ok
+F1
+== a portal bound, then its own transaction's TRUNCATE: a SELECT
+s1: BEGIN
+  s1 <- ok
+s1: \parse s SELECT * FROM t
+  s1 <- ok
+s1: \bind s p
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: TRUNCATE t
+  s1 <- ERR 55006 cannot TRUNCATE "t" because it is being used by active queries in this session
+s1: \execute p
+  s1 <- ERR 25P02 current transaction is aborted, commands ignored until end of transaction block
+s1: \sync
+  s1 <- ok
+s1: ROLLBACK
+  s1 <- ok
+F1
+== a portal bound, then its own transaction's DDL elsewhere: a SELECT
+s1: BEGIN
+  s1 <- ok
+s1: \parse s SELECT * FROM t
+  s1 <- ok
+s1: \bind s p
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: CREATE TABLE q (i int)
+  s1 <- ok
+s1: \execute p
+  s1 <- 1|1
+s1: \sync
+  s1 <- ok
+s1: ROLLBACK
+  s1 <- ok
+F1
+== a portal bound, then its own transaction's unique index: an INSERT
+s1: BEGIN
+  s1 <- ok
+s1: \parse s INSERT INTO t VALUES (3, 1)
+  s1 <- ok
+s1: \bind s p
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: CREATE UNIQUE INDEX ON t (a)
+  s1 <- ok
+s1: \execute p
+  s1 <- ERR 23505 duplicate key value violates unique constraint "t_a_idx"
+s1: \sync
+  s1 <- ok
+s1: ROLLBACK
+  s1 <- ok
+F1
+== a portal bound, then its own transaction's unique index: an UPDATE
+s1: BEGIN
+  s1 <- ok
+s1: \parse s UPDATE t SET id = 3
+  s1 <- ok
+s1: \bind s p
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: CREATE UNIQUE INDEX ON t (a)
+  s1 <- ok
+s1: \execute p
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: ROLLBACK
+  s1 <- ok
+F1
+== a portal bound, then its own transaction's CHECK: an INSERT
+s1: BEGIN
+  s1 <- ok
+s1: \parse s INSERT INTO t VALUES (3, 1)
+  s1 <- ok
+s1: \bind s p
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: ALTER TABLE t ADD CHECK (id < 3)
+  s1 <- ok
+s1: \execute p
+  s1 <- ERR 23514 new row for relation "t" violates check constraint "t_id_check"
+s1: \sync
+  s1 <- ok
+s1: ROLLBACK
+  s1 <- ok
+F1
+== a portal bound, then its own transaction's CHECK: an UPDATE
+s1: BEGIN
+  s1 <- ok
+s1: \parse s UPDATE t SET id = 3
+  s1 <- ok
+s1: \bind s p
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: ALTER TABLE t ADD CHECK (id < 3)
+  s1 <- ok
+s1: \execute p
+  s1 <- ERR 23514 new row for relation "t" violates check constraint "t_id_check"
+s1: \sync
+  s1 <- ok
+s1: ROLLBACK
+  s1 <- ok
+F1
+== a portal bound, then its own transaction's column: an UPDATE
+s1: BEGIN
+  s1 <- ok
+s1: \parse s UPDATE t SET id = 3
+  s1 <- ok
+s1: \bind s p
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: ALTER TABLE t ADD c int DEFAULT 7
+  s1 <- ok
+s1: \execute p
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: ROLLBACK
+  s1 <- ok
+F1
+== a portal bound, then a CHECK its transaction takes back: an INSERT
+s1: BEGIN
+  s1 <- ok
+s1: SAVEPOINT a
+  s1 <- ok
+s1: \parse s INSERT INTO t VALUES (3, 1)
+  s1 <- ok
+s1: \bind s p
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: SAVEPOINT b
+  s1 <- ok
+s1: ALTER TABLE t ADD CHECK (id < 3)
+  s1 <- ok
+s1: ROLLBACK TO b
+  s1 <- ok
+s1: \execute p
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: COMMIT
+  s1 <- ok
+F19= 1|1 ; 3|1
