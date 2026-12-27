@@ -2239,7 +2239,7 @@ fn message_loop(
     let act = engine.activity_slot(pid);
     loop {
         c.log_sent(Some(s), pid, last_stmt.as_deref());
-        let idle = if std::mem::take(&mut c.at_ready) { s.idle_timeout() } else { None };
+        let idle = if std::mem::take(&mut c.at_ready) { s.idle_timeout() } else { s.message_timeout() };
         // (What the last message said is out, or parked until Sync: a CancelRequest waiting
         // on this backend may close its connection now.)
         if let Some(r) = &c.reads {
