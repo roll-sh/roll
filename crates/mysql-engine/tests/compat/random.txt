@@ -33,3 +33,6 @@ Known, and left as they are (whoever finds them again needn't report them):
   - DELETE c, p with a trigger on c that updates p: MySQL's 1442 hangs on which table it reads first, ours always says it.
   - FIND_IN_SET of a word with more bytes than the whole list is 0 there, though the word is in it: ('á', 'a'), but not ('á', 'a,b'). Here it's
     found (docs/mysql, "Better on purpose").
+  - SELECT ... WHERE id IN (2, 5) ORDER BY id LIMIT 1 FOR UPDATE locks both rows here, one there. READ COMMITTED keeps rows locked that fail the
+    rest of the condition.
+  - x = ALL (SELECT CAST(...) ...) where no row passes the subquery's WHERE: 1264 there for a row that never gets through, here ALL of nothing.
