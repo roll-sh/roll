@@ -54,6 +54,13 @@ async fn join(shared: &Shared, store: &MemoryStore, name: &'static str) -> Serve
 async fn two(name: &str) -> (Served, Served, impl AsyncFn() -> (String, String), Shared) {
     let (shared, store) = (Shared::new(name), MemoryStore::new());
     let (a, b) = (join(&shared, &store, "node-a").await, join(&shared, &store, "node-b").await);
+    // (Until each knows of the other, every database belongs on it, and moves later.)
+    let both = async {
+        while a.cluster.nodes().len() < 2 || b.cluster.nodes().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), both).await.expect("they find each other");
     let (control, cluster) = (a.node.sqlite.clone(), a.cluster.clone());
     let make = async move || loop {
         let d = control.control.create(tenant_control::Settings { name: Some("d".into()), ..Default::default() }).await.unwrap();
@@ -103,11 +110,11 @@ async fn socket(at: SocketAddr, token: &str, sql: &str) -> Ws {
     ws
 }
 
-/// The first line of an answer, or nothing within `time`.
+/// An answer, or nothing within `time`.
 async fn answer(s: &mut TcpStream, time: Duration) -> Option<String> {
     let mut some = [0; 1000];
     let n = tokio::time::timeout(time, s.read(&mut some)).await.ok()?.unwrap_or(0);
-    Some(String::from_utf8_lossy(&some[..n]).lines().next().unwrap_or("").to_string())
+    Some(String::from_utf8_lossy(&some[..n]).into_owned())
 }
 
 /// Bodies that stop halfway: together they have no more than a database's part of the node's memory, and each is given up after 30 s.
@@ -209,13 +216,13 @@ async fn a_stranger_takes_nothing_of_a_database() {
         }
         for s in &mut kept {
             let answer = answer(s, Duration::from_secs(5)).await;
-            assert!(answer.as_ref().is_some_and(|a| a.contains(said)), "{what}: {answer:?}");
+            assert!(answer.as_ref().is_some_and(|a| a.starts_with(&format!("HTTP/1.1 {said}"))), "{what}: {answer:?}");
         }
         let body = r#"{"sql":"SELECT 1"}"#;
         let mut owner = TcpStream::connect(at).await.unwrap();
         owner.write_all(format!("POST /query HTTP/1.1\r\n{host}authorization: Bearer {token}\r\ncontent-length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
         let heard = answer(&mut owner, Duration::from_secs(10)).await;
-        assert!(heard.as_ref().is_some_and(|a| a.contains("200")), "after 200 times {what} the owner hears {heard:?}");
+        assert!(heard.as_ref().is_some_and(|a| a.starts_with("HTTP/1.1 200")), "after 200 times {what} the owner hears {heard:?}");
     }
 }
 
