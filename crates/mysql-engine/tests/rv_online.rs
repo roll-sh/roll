@@ -116,7 +116,7 @@ fn change(d: &mut Dice, new: u64) -> Vec<String> {
         3 => both(format!("UPDATE @@ SET id = {new} WHERE id = {id}")),
         4 => both(format!("UPDATE @@ SET u = -{new} WHERE id = {id}")),
         5 => both(format!("REPLACE INTO @@ (id, a, b, u, d, p, x) VALUES ({id}, 7, 'replaced', {id}, 2, NULL, 'r')")),
-        6 => both(format!("INSERT INTO @@ (id, a, b, u) VALUES ({id}, 8, 'twice', {id}) ON DUPLICATE KEY UPDATE a = a + 1, x = CONCAT(COALESCE(x, ''), 'd')")),
+        6 => both(format!("INSERT INTO @@ (id, a, b, u) VALUES ({id}, 8, 'twice', -{new}) ON DUPLICATE KEY UPDATE a = a + 1, x = CONCAT(COALESCE(x, ''), 'd')")),
         7 => both(format!("INSERT IGNORE INTO @@ (id, a, b, u) VALUES ({id}, 9, 'ignored', {id}), ({new}, 9, 'ignored', {new})")),
         8 => vec![format!("DELETE FROM p WHERE id = {}", id % 400 + 1)],
         9 => vec![format!("UPDATE p SET id = {new} WHERE id = {}", id % 400 + 1)],
@@ -197,18 +197,28 @@ impl Writers {
 
 /// While nobody writes: `t` has the rows that `s` has, by its key and by each index's entries alone.
 async fn compare(c: &mut Client, indexes: &[(&str, &str)]) -> String {
-    all(c, "LOCK TABLES t READ, s READ").await;
+    // (A writer that has one of them and wants the other makes it a circle, as it may.)
+    let (began, mut refused) = (Instant::now(), 0);
+    loop {
+        let said = c.run("LOCK TABLES t READ, s READ").await;
+        if !failed(&said) {
+            eprintln!("   LOCK TABLES took {:?}, refused {refused} times", began.elapsed());
+            break;
+        }
+        refused += 1;
+        assert!(said.starts_with("1213 "), "{said}");
+    }
     let mut wrong = String::new();
     let lines = |t: &str| t.lines().map(String::from).collect::<BTreeSet<_>>();
     let shown = "id, a, b, u, d + 0.000, p, x";
-    let (ours, theirs) = (c.run(&format!("SELECT {shown} FROM t FORCE INDEX (PRIMARY)")).await, c.run(&format!("SELECT {shown} FROM s FORCE INDEX (PRIMARY)")).await);
+    let (ours, theirs) = (c.run(&format!("SELECT {shown} FROM t USE INDEX ()")).await, c.run(&format!("SELECT {shown} FROM s USE INDEX ()")).await);
     if ours.lines().count() != theirs.lines().count() || lines(&ours) != lines(&theirs) {
         let (a, b) = (lines(&ours), lines(&theirs));
         wrong += &format!("rows: only in t {:?}, only in s {:?}\n", a.difference(&b).take(5).collect::<Vec<_>>(), b.difference(&a).take(5).collect::<Vec<_>>());
     }
     for (index, columns) in indexes {
         let by = c.run(&format!("SELECT id, {columns} FROM t FORCE INDEX ({index})")).await;
-        let table = c.run(&format!("SELECT id, {columns} FROM t FORCE INDEX (PRIMARY)")).await;
+        let table = c.run(&format!("SELECT id, {columns} FROM t USE INDEX ()")).await;
         if by.lines().count() != table.lines().count() || lines(&by) != lines(&table) {
             let (a, b) = (lines(&by), lines(&table));
             wrong += &format!("{index}: {} entries of {} rows; only in the index {:?}, only in the table {:?}\n", by.lines().count(), table.lines().count(), a.difference(&b).take(5).collect::<Vec<_>>(), b.difference(&a).take(5).collect::<Vec<_>>());
@@ -225,22 +235,43 @@ async fn o1_rows_and_entries_are_those_of_a_table_that_was_never_altered() {
     for seed in 1..=std::env::var("RV_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(2u64) {
         let s = Server::start().await;
         let mut c = s.connect(Some("test")).await;
+        let began = Instant::now();
         twins(&mut c).await;
+        eprintln!("the tables took {:?}", began.elapsed());
         let w = writers(&s, 6, seed).await;
+        let mut other = s.connect(Some("test")).await;
         let mut indexes = vec![("u", "u"), ("b", "b"), ("p", "p")];
         for (sql, add, gone) in [
             ("ALTER TABLE t ADD KEY ka (a, b(3)), LOCK=NONE", vec![("ka", "a")], ""),
             ("ALTER TABLE t ADD UNIQUE KEY u2 (u, a)", vec![("u2", "u, a")], ""),
             ("ALTER TABLE t ADD KEY kf ((LOWER(b))), ADD KEY kd (d DESC)", vec![("kd", "d")], ""),
             ("ALTER TABLE t MODIFY a DECIMAL(30, 0), ADD COLUMN g BIGINT AS (u * 2) STORED, ADD UNIQUE KEY kg (g)", vec![("kg", "g")], ""),
-            ("ALTER TABLE t DROP KEY b, DROP PRIMARY KEY, ADD PRIMARY KEY (u, id), ADD KEY kid (id)", vec![("kid", "id")], "b"),
+            ("ALTER TABLE t DROP KEY b, DROP PRIMARY KEY, ADD PRIMARY KEY (u, id), ADD UNIQUE KEY kid (id)", vec![("kid", "id")], "b"),
             ("ALTER TABLE t MODIFY b VARCHAR(60) COLLATE utf8mb4_bin, ADD COLUMN n INT NOT NULL DEFAULT 5 FIRST", vec![], ""),
             ("ALTER TABLE t DROP PRIMARY KEY, DROP KEY u, ADD UNIQUE KEY u (u)", vec![], ""),
             ("ALTER TABLE t ADD PRIMARY KEY (id)", vec![], ""),
         ] {
             let before = w.done.load(SeqCst);
             let began = Instant::now();
-            let said = c.run(sql).await;
+            let mut circles = 0;
+            let said = loop {
+                let tried = Instant::now();
+                let said = {
+                    let mut run = std::pin::pin!(c.run(sql));
+                    loop {
+                        match tokio::time::timeout(Duration::from_secs(10), &mut run).await {
+                            Ok(said) => break said,
+                            // Who waits for whom, as anybody could ask.
+                            Err(_) => println!("   {:?} so far, {} transactions meanwhile:\n{}", tried.elapsed(), w.done.load(SeqCst) - before, other.run("SELECT OBJECT_NAME, LOCK_TYPE, LOCK_STATUS, OWNER_THREAD_ID FROM performance_schema.metadata_locks; SHOW FULL PROCESSLIST").await),
+                        }
+                    }
+                };
+                if !said.starts_with("1213 ") || circles == 20 {
+                    break said;
+                }
+                println!("   {said} after {:?}", tried.elapsed());
+                circles += 1;
+            };
             let took = began.elapsed();
             let meanwhile = w.done.load(SeqCst) - before;
             if failed(&said) {
@@ -249,15 +280,17 @@ async fn o1_rows_and_entries_are_those_of_a_table_that_was_never_altered() {
             }
             indexes.retain(|(n, _)| *n != gone);
             indexes.extend(add);
+            let began = Instant::now();
             let diff = compare(&mut c, &indexes.iter().filter(|(n, _)| !(sql.contains("DROP PRIMARY") && *n == "PRIMARY")).cloned().collect::<Vec<_>>()).await;
-            println!("seed {seed}, {meanwhile} transactions in {took:?}: {sql}\n   {said} {diff}");
+            println!("seed {seed}, {meanwhile} transactions in {took:?}, {circles} circles: {sql}\n   {said} {diff}");
+            eprintln!("   comparing took {:?}", began.elapsed());
             if !diff.is_empty() {
                 wrong.push(format!("seed {seed}: {sql}:\n{diff}"));
                 break;
             }
         }
         println!("the slowest transaction: {:?}", w.stop().await);
-        drop(c);
+        drop((c, other));
         let left = left(s).await;
         if !left.is_empty() {
             wrong.push(format!("seed {seed}: rows that are nobody's (table, index, rows): {left:?}"));
@@ -472,10 +505,10 @@ async fn node(objects: Objects, new: bool) -> Node {
 /// `cache`: what all of the node's databases keep of their tables in memory.
 async fn node_with(objects: Objects, new: bool, cache: usize) -> Node {
     let dir = tempfile::tempdir().unwrap();
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let log = Log::start(&format!("test-{}", NEXT.fetch_add(1, SeqCst)), objects, LogConfig { min_gap: Duration::ZERO, ..LogConfig::default() }).await.unwrap();
+    static NODES: AtomicU32 = AtomicU32::new(1);
+    let log = Log::start(&format!("node{}", NODES.fetch_add(1, SeqCst)), objects, LogConfig { min_gap: Duration::ZERO, ..LogConfig::default() }).await.unwrap();
+    // Another node may have it open still, and there is no lease here that would say so.
     if !new {
-        // Without it, whichever of the two nodes writes first goes on.
         log.fence(TENANT).await.unwrap();
     }
     let store = Store::new(log, StoreOptions { spill_dir: Some(dir.path().into()), cache_bytes: cache, ..StoreOptions::default() }).unwrap();
@@ -577,9 +610,13 @@ async fn o6_another_node_takes_over() {
         });
         let job = tokio::spawn(async move { c.run(sql).await });
         tokio::time::sleep(Duration::from_millis(20 + n * 23)).await;
+        let began = Instant::now();
         let new = node(objects, false).await;
-        let said = tokio::time::timeout(Duration::from_secs(60), job).await.map_or("nothing for a minute".into(), |j| j.unwrap());
-        let _ = tokio::time::timeout(Duration::from_secs(60), writes).await;
+        eprintln!("the new node is there after {:?}", began.elapsed());
+        let said = tokio::time::timeout(Duration::from_secs(5), job).await.map_or("nothing for five seconds".into(), |j| j.unwrap());
+        eprintln!("the ALTER on the old one: {said}, after {:?}", began.elapsed());
+        let ended = tokio::time::timeout(Duration::from_secs(5), writes).await.is_ok();
+        eprintln!("its writer has ended: {ended}, after {:?}", began.elapsed());
         let written = acknowledged.load(SeqCst);
         let mut c = new.connect(Some("test")).await;
         let shown = c.run("SHOW CREATE TABLE t").await.replace('\n', " ");
@@ -759,4 +796,41 @@ async fn o10_numbers_after_a_crash() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The node goes when all is made and the end waits for a reader: what was made is nobody's from then on.
+/// Is it gone some time without somebody asking for another ALTER?
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn o11_what_a_lost_alter_leaves() {
+    let dir = tempfile::tempdir().unwrap();
+    let objects = Objects::new(&StorageConfig::Local(dir.path().into())).unwrap();
+    let old = node(objects.clone(), true).await;
+    let mut c = old.connect(None).await;
+    all(&mut c, "CREATE DATABASE test; USE test; CREATE TABLE t (id INT PRIMARY KEY, a BIGINT); SET cte_max_recursion_depth = 100000; INSERT INTO t WITH RECURSIVE q AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM q WHERE n < 30000) SELECT n, n FROM q").await;
+    let (mut reader, mut other, mut ddl) = (old.connect(Some("test")).await, old.connect(Some("test")).await, old.connect(Some("test")).await);
+    let id = ddl.run("SELECT CONNECTION_ID()").await;
+    let job = tokio::spawn(async move { ddl.run("ALTER TABLE t MODIFY a DECIMAL(20, 0)").await });
+    while other.run(&format!("SELECT COUNT(*) FROM performance_schema.metadata_locks WHERE OBJECT_NAME = 't' AND LOCK_TYPE = 'SHARED_READ' AND OWNER_THREAD_ID = {id}")).await == "0" {
+        assert!(!job.is_finished(), "it was over before anybody could look");
+        tokio::task::yield_now().await;
+    }
+    all(&mut reader, "BEGIN; SELECT a FROM t WHERE id = 5").await;
+    while other.run("SELECT COUNT(*) FROM performance_schema.metadata_locks WHERE LOCK_STATUS = 'PENDING'").await == "0" {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let mut seen = Vec::new();
+    for life in 1..=3 {
+        let new = node(objects.clone(), false).await;
+        let mut c = new.connect(Some("test")).await;
+        // It is used, and a small table is altered, as on any day.
+        all(&mut c, &format!("UPDATE t SET a = a + 1 WHERE id < 100; CREATE TABLE small{life} (id INT PRIMARY KEY); INSERT INTO small{life} VALUES (1); ALTER TABLE small{life} ADD COLUMN x INT, ADD KEY (x); ANALYZE TABLE t")).await;
+        assert_eq!(c.run("SELECT COUNT(*) FROM t").await, "30000");
+        drop(c);
+        new.engine.close().await.unwrap();
+        let db = new.store.open(TENANT).await.unwrap();
+        seen.push(nobodys(&db).await);
+        db.close().await.unwrap();
+    }
+    println!("nobody's (table, index, rows), after each of three lives of the database: {seen:?}");
+    assert!(seen.last().unwrap().is_empty(), "a whole copy stays, and is paid for: {seen:?}");
 }

@@ -336,8 +336,7 @@ async fn a_temporary_table_is_altered_and_the_one_it_hides_is_not() {
 
 /// Keys of rows and index entries by table and index, and the notes about unfinished ones.
 async fn keys(s: &Server) -> (std::collections::BTreeMap<Vec<u8>, usize>, usize) {
-    let db = s.store.open("mysql/my-test").await.unwrap();
-    let tx = db.begin(Default::default()).unwrap();
+    let tx = s.engine.stored().begin(Default::default()).unwrap();
     let (mut tables, mut notes) = (std::collections::BTreeMap::new(), 0);
     for first in [7u8, 10, 16] {
         let mut rows = tx.scan(kv_store::Span::prefix(vec![first]).into(), Default::default()).unwrap();

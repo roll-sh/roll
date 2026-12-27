@@ -151,6 +151,12 @@ impl Engine {
         self.db.close().await.map_err(from_store)
     }
 
+    /// What is stored, as it is: for tests. (Opened a second time, this engine would lose it.)
+    #[doc(hidden)]
+    pub fn stored(&self) -> &kv_store::Db {
+        &self.db
+    }
+
     /// Resolves once another node took the database over: let this engine go.
     pub async fn gone(&self) {
         self.db.gone().await

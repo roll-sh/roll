@@ -593,6 +593,9 @@ impl Session {
         }
         let mut names: Vec<Name> = std::iter::once(name.clone()).chain(to.clone()).collect();
         for action in &a.actions {
+            if let ast::AlterAction::AddColumn { column, .. } | ast::AlterAction::ChangeColumn { column, .. } = action {
+                crate::bind::rules::check_default(column)?;
+            }
             if let ast::AlterAction::ExchangePartition { table, .. } = action {
                 names.push(self.full_name(table)?);
             }

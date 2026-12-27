@@ -60,6 +60,14 @@ fn names_a_variable(e: &ast::Expr) -> bool {
     found.0
 }
 
+/// 3769 for a column's default with a subquery, which is said before anything is looked for.
+pub fn check_default(c: &ast::ColumnDef) -> Result<(), Error> {
+    use ast::ExprKind as A;
+    let Some(ast::ColumnDefault::Expr(e)) = &c.default else { return Ok(()) };
+    let is_query = |e: &ast::Expr| matches!(e.kind, A::Subquery(_) | A::Exists(_) | A::InQuery { .. } | A::Quantified { .. });
+    if walk::any(e, &mut { is_query }) && !names_a_variable(e) { Err(Definition::Default(c.name.name.clone()).nothing_else()) } else { Ok(()) }
+}
+
 impl Definition {
     fn starts(&self) -> String {
         match self {
