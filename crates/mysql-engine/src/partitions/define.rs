@@ -415,6 +415,7 @@ impl Session {
         let engine = self.engine.clone();
         let mut change = engine.catalog.change()?;
         if !moved.is_empty() {
+            self.engine.has_room(&old.name)?;
             self.place_again(&change, old, &new, &rules, &moved).await?;
         }
         for id in gone.into_iter().chain(moved) {
@@ -459,6 +460,7 @@ impl Session {
 
     /// `EXCHANGE PARTITION p WITH TABLE t`: the rows of each become the other's.
     async fn exchange(&mut self, old: &Table, p: &Partitioning, partition: &str, with: &ast::ObjectName, validate: bool) -> Result<()> {
+        self.engine.has_room(&old.name)?;
         let name = self.full_name(with)?;
         let other = match self.temporary.get(&name).is_some() {
             true => return Err(Error::new(1733, format!("Table to exchange with partition is temporary: '{}'", name.name))),

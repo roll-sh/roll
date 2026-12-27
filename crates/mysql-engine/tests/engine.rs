@@ -1394,3 +1394,31 @@ async fn calls_stop_where_the_answer_is_known() {
     assert_eq!(c.run("SELECT IF('x', 1, 2)").await, "2");
     assert_eq!(c.run("SHOW WARNINGS").await, "Warning|1292|Truncated incorrect DOUBLE value: 'x'");
 }
+
+/// Storage that an account may not have more of: what would take more says so, and all that reads or makes room
+/// goes on, in a transaction from before too.
+#[tokio::test]
+async fn a_full_database_reads_and_makes_room() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, v INT); INSERT INTO t VALUES (1, 1), (2, 2), (3, 3); CREATE TABLE u LIKE t; CREATE TABLE r (id INT) PARTITION BY HASH (id) PARTITIONS 2; INSERT INTO r VALUES (1), (2)").await;
+    assert_eq!(c.run("BEGIN; INSERT INTO t VALUES (4, 4)").await, "ok 0\nok 1");
+    s.engine.may_grow(false);
+    for (sql, table) in [
+        ("INSERT INTO t VALUES (5, 5)", "t"), ("REPLACE INTO t VALUES (1, 5)", "t"), ("INSERT INTO u SELECT * FROM t", "u"), ("UPDATE t SET v = 0", "t"), ("INSERT INTO t VALUES (1, 1) ON DUPLICATE KEY UPDATE v = 9", "t"),
+    ] {
+        assert_eq!(c.run(sql).await, format!("1114 The table '{table}' is full"), "{sql}");
+    }
+    assert_eq!(c.run("DELETE FROM t WHERE id = 3; COMMIT; SELECT SUM(id) FROM t").await, "ok 1\nok 0\n7");
+    for (sql, table) in [
+        ("CREATE TABLE w SELECT * FROM t", "w"), ("ALTER TABLE t ADD KEY (v)", "t"), ("CREATE INDEX v ON t (v)", "t"), ("ALTER TABLE t MODIFY v BIGINT", "t"), ("ALTER TABLE r COALESCE PARTITION 1", "r"),
+    ] {
+        assert_eq!(c.run(sql).await, format!("1114 The table '{table}' is full"), "{sql}");
+    }
+    for sql in ["CREATE TABLE empty (id INT)", "ALTER TABLE t ADD n INT", "ALTER TABLE t DROP n", "ALTER TABLE t RENAME TO t9", "TRUNCATE t9", "ALTER TABLE r TRUNCATE PARTITION p0", "DROP TABLE t9, u", "CREATE USER x", "SELECT COUNT(*) FROM r"] {
+        let said = c.run(sql).await;
+        assert!(!said.starts_with("1114"), "{sql}: {said}");
+    }
+    s.engine.may_grow(true);
+    assert_eq!(c.run("INSERT INTO empty VALUES (1); CREATE INDEX i ON empty (id)").await, "ok 1\nok 0");
+}
