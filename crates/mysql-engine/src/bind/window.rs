@@ -3,7 +3,7 @@
 use super::*;
 use crate::plan::{Collect, Edge, Frame, Order, Window, WindowFunction, WindowKind};
 use mysql_parser::ast::{FrameBound, FrameOffset, FrameUnit, Over, WindowSpec};
-use mysql_types::Value;
+use mysql_types::{Coercibility, Value};
 
 /// Slots of window functions before their row's width is known: they come after everything else.
 pub(super) const WINDOW_SLOTS: usize = 1 << 40;
@@ -139,9 +139,9 @@ impl Binder<'_> {
         }
         let args = self.exprs(&a.args)?;
         let func = self.types.collect(a.func, &args, a.separator.as_deref())?;
-        let (ty, nullable) = (func.ty.clone(), func.nullable);
+        let (ty, nullable, weight) = (func.ty.clone(), func.nullable, func.coercibility);
         let made = Aggregate { func: Some(Collect(Arc::new(func))), grouping: vec![], distinct: false, args, order: vec![], separator: vec![], ty: ty.clone() };
-        self.over(WindowKind::Aggregate(made), ty, nullable, over)
+        Ok(typing::weighing(self.over(WindowKind::Aggregate(made), ty, nullable, over)?, weight))
     }
 
     pub(super) fn window_call(&mut self, w: &ast::WindowCall) -> Bound<Expr> {
@@ -149,7 +149,8 @@ impl Binder<'_> {
         let name = ranking_name(w.func);
         let func = mysql_types::agg::Window::by_name(name).ok_or_else(|| Error::unsupported(name))?;
         let (ty, nullable) = self.types.window(func, &args);
-        self.over(WindowKind::Ranking(func, args, ty.clone()), ty, nullable, &w.over)
+        let weight = args.iter().filter(|e| e.ty.is_string()).map(|e| e.strength).min().unwrap_or(Coercibility::Numeric);
+        Ok(typing::weighing(self.over(WindowKind::Ranking(func, args, ty.clone()), ty, nullable, &w.over)?, weight))
     }
 }
 

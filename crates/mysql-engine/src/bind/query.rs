@@ -487,7 +487,7 @@ impl Binder<'_> {
     }
 
     /// A name is a program's variable.
-    fn is_local(&self, name: &ast::ColumnName) -> bool {
+    pub(super) fn is_local(&self, name: &ast::ColumnName) -> bool {
         self.settings.locals.is_some_and(|f| matches!(f.value(name), Ok(Some(_))))
     }
 

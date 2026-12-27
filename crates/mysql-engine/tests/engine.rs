@@ -982,3 +982,57 @@ async fn reads_for_a_change_lock_and_take_no_snapshot() {
         assert_eq!(c.run(sql).await, is, "{sql}");
     }
 }
+
+/// What 8.4.13 says of constants beside dates and numbers.
+#[tokio::test]
+async fn constants_beside_columns() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, d DATE, dt DATETIME, i INT, c VARCHAR(20)); CREATE TABLE e LIKE t; CREATE TABLE z (n INT)").await;
+    c.run("INSERT INTO t VALUES (1, '2024-02-01', '2024-02-01', 1, 'a'), (2, '2024-02-29', '2024-02-29 12:00:00', 2, 'b'), (3, '2024-03-01', '2024-03-01', 3, 'c'), (4, NULL, NULL, NULL, NULL)").await;
+    let (day, garbage) = ("1525 Incorrect DATE value: '2024-02-30'", "1525 Incorrect DATE value: 'garbage'");
+    for key in ["", "ALTER TABLE t ADD KEY (d), ADD KEY (dt), ADD KEY (i)"] {
+        if !key.is_empty() {
+            c.run(key).await;
+        }
+        for (filter, is) in [
+            // A number loses what the column doesn't keep.
+            ("d = 20240229120000", "2"), ("d <=> 20240229120000", "2"), ("d < 20240229120000", "1"), ("d >= 20240229120000", "2,3"),
+            ("d = 20240229235959.9", "3"), ("(d, id) = (20240229120000, 2)", "2"), ("DATE(d) = 20240229120000", "NULL"), ("d = '20240229120000'", "NULL"),
+            ("d IN (20240229120000)", "2"), ("d IN (20240229120000, 1)", "NULL"), ("d IN (20240201, 20240229120000)", "1,2"),
+            ("d BETWEEN 20240229120000 AND 20240301", "2,3"), ("d BETWEEN 20240229120000 AND 99999999", "NULL"), ("d BETWEEN 20240229120000 AND '2024-03-01'", "2,3"),
+            ("dt = 20240229120000.4", "2"), ("dt = 20240229120000.5", "NULL"), ("dt = '2024-02-29 12:00:00.4'", "NULL"),
+            // A text that is no date.
+            ("d < '2024-02-30'", day), ("0 AND d = 'garbage'", garbage), ("DATE(d) = 'garbage'", garbage), ("d IN ('garbage')", garbage), ("(d, id) = ('garbage', 1)", garbage),
+            ("NULLIF(d, 'garbage') IS NULL", garbage), ("d IN ('2024-02-30', '2024-02-29')", "2"), ("d NOT IN ('garbage', '2024-02-29')", "1,3"),
+            ("(d, id) IN (('garbage', 1), ('2024-02-29', 2))", "2"), ("CASE d WHEN 'garbage' THEN 1 ELSE 0 END", "NULL"),
+            ("d BETWEEN '2024-02-01' AND '2024-02-30'", "NULL"), ("d NOT BETWEEN '2024-02-30' AND '2024-03-01'", "NULL"), ("d BETWEEN 'garbage' AND '2024-03-01'", "1,2,3"),
+        ] {
+            assert_eq!(c.run(&format!("SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE {filter}")).await, is, "{filter} {key}");
+        }
+    }
+    assert_eq!(c.run("SELECT COUNT(*) FROM e WHERE d = 'garbage'").await, garbage);
+    assert_eq!(c.run("PREPARE p FROM 'SELECT 1 FROM e WHERE d = ''garbage'''").await, garbage);
+    assert_eq!(c.run("PREPARE p FROM 'SELECT COUNT(*) FROM t WHERE d = ?'; SET @g = 'garbage', @n = 20240229120000; EXECUTE p USING @g; EXECUTE p USING @n").await, "ok 0\nok 0\n0\n0");
+    // Where something changes it is another error, also when there is no row to look at.
+    let date = "1292 Incorrect date value: 'garbage' for column 'd' at row 1";
+    let number = "1292 Truncated incorrect DOUBLE value: 'x'";
+    for (filter, is) in [
+        ("d = 'garbage'", date), ("d IN ('garbage', '2024-02-29')", date), ("dt = '2024-02-30'", "1292 Incorrect datetime value: '2024-02-30' for column 'dt' at row 1"),
+        ("d = '2024-02-29x'", "1292 Incorrect date value: '2024-02-29x' for column 'd' at row 1"), ("DATE(d) = 'garbage'", "1292 Truncated incorrect date value: 'garbage'"),
+        ("d = 20240229120000", "ok 0"), ("i = 'x'", number), ("i > 'x'", number), ("id = 77 AND i = 'x'", number), ("i NOT IN ('x', '1')", number),
+        ("i = ''", "ok 0"), ("i = ' 1 '", "ok 0"), ("i = '1.5'", "ok 0"), ("i BETWEEN 'x' AND '2'", "ok 0"), ("i + 0 = 'x'", "ok 0"),
+    ] {
+        for sql in ["UPDATE e SET c = c WHERE", "DELETE FROM e WHERE", "INSERT INTO z SELECT id FROM e WHERE"] {
+            assert_eq!(c.run(&format!("{sql} {filter}")).await, is, "{sql} {filter}");
+        }
+    }
+    assert_eq!(c.run("UPDATE t SET c = c WHERE d BETWEEN '2024-02-01' AND 'garbage'").await, date);
+    assert_eq!(c.run("UPDATE IGNORE t SET c = c WHERE d = 'garbage'").await, garbage);
+    assert_eq!(c.run("UPDATE IGNORE e SET c = c WHERE i = 'x'").await, "ok 0");
+    // An aggregate of constants gives way to a column's collation as they do.
+    c.run("CREATE TABLE u (c VARCHAR(10) COLLATE utf8mb4_unicode_ci); INSERT INTO u VALUES ('a')").await;
+    for made in ["MAX('b')", "GROUP_CONCAT('b')", "FIRST_VALUE('b') OVER ()", "MAX('b') OVER ()"] {
+        assert_eq!(c.run(&format!("SELECT c FROM u UNION SELECT {made}")).await, "a\nb", "{made}");
+    }
+}
