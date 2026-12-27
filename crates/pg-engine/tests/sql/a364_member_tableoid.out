@@ -1,0 +1,372 @@
+> CREATE ROLE regress_mt_ann
+-- CREATE ROLE
+
+> CREATE FUNCTION mt_try(VARIADIC what text[]) RETURNS TABLE(what_ text, answer text, left_ text) LANGUAGE plpgsql AS $$
+> BEGIN
+>   FOREACH what_ IN ARRAY what LOOP
+>     BEGIN
+>       EXECUTE what_; GET DIAGNOSTICS answer = ROW_COUNT;
+>       RESET ROLE;
+>       SELECT string_agg(concat_ws(' ', tableoid::regclass, id, g, v), ', ' ORDER BY id, v) INTO left_ FROM mt;
+>       RAISE EXCEPTION USING errcode = 'MT000';
+>     EXCEPTION WHEN SQLSTATE 'MT000' THEN NULL; WHEN OTHERS THEN answer := SQLSTATE || ' ' || SQLERRM; left_ := NULL;
+>     END;
+>     RETURN NEXT;
+>   END LOOP;
+> END $$
+-- CREATE FUNCTION
+
+> SET client_min_messages = warning
+-- SET
+
+> CREATE TABLE mt(id int, g int, v int, UNIQUE (id, g)) PARTITION BY RANGE (g)
+-- CREATE TABLE
+
+> CREATE TABLE mt_m(q int, v int, id int, g int, UNIQUE (id, g)) PARTITION BY LIST (g)
+-- CREATE TABLE
+
+> ALTER TABLE mt_m DROP q
+-- ALTER TABLE
+
+> CREATE TABLE mt1(a int, g int, id int, b int, c int, v int, UNIQUE (id, g))
+-- CREATE TABLE
+
+> ALTER TABLE mt1 DROP a, DROP b, DROP c
+-- ALTER TABLE
+
+> ALTER TABLE mt_m ATTACH PARTITION mt1 FOR VALUES IN (1, 2)
+-- ALTER TABLE
+
+> ALTER TABLE mt ATTACH PARTITION mt_m FOR VALUES FROM (0) TO (5)
+-- ALTER TABLE
+
+> CREATE TABLE mt2 PARTITION OF mt FOR VALUES FROM (5) TO (99)
+-- CREATE TABLE
+
+> INSERT INTO mt VALUES (1, 1, 10), (2, 1, 20), (3, 7, 30)
+-- INSERT 0 3
+
+> ALTER TABLE mt ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> GRANT ALL ON mt TO regress_mt_ann
+-- GRANT
+
+> GRANT CREATE, USAGE ON SCHEMA public TO regress_mt_ann
+-- GRANT
+
+> CREATE POLICY p ON mt USING (true) WITH CHECK (tableoid::regclass::text <> 'mt2' AND ctid IS NOT NULL)
+-- CREATE POLICY
+
+> SET ROLE regress_mt_ann
+-- SET
+
+> SELECT * FROM mt_try('SET LOCAL ROLE regress_mt_ann; UPDATE mt SET v = v + 1', 'SET LOCAL ROLE regress_mt_ann; UPDATE mt SET v = v + 1 WHERE id = 1', 'SET LOCAL ROLE regress_mt_ann; UPDATE mt SET g = 8 WHERE id = 1',
+>   'SET LOCAL ROLE regress_mt_ann; INSERT INTO mt VALUES (5, 2, 5)', 'SET LOCAL ROLE regress_mt_ann; INSERT INTO mt VALUES (5, 8, 5)', 'SET LOCAL ROLE regress_mt_ann; INSERT INTO mt VALUES (3, 7, 5) ON CONFLICT (id, g) DO UPDATE SET v = 0',
+>   'SET LOCAL ROLE regress_mt_ann; MERGE INTO mt USING (VALUES (1), (2)) s(i) ON s.i = id WHEN MATCHED THEN UPDATE SET v = 5', 'SET LOCAL ROLE regress_mt_ann; MERGE INTO mt USING (VALUES (1)) s(i) ON s.i = id WHEN MATCHED THEN UPDATE SET g = 8',
+>   'SET LOCAL ROLE regress_mt_ann; MERGE INTO mt USING (VALUES (3)) s(i) ON s.i = id WHEN MATCHED THEN UPDATE SET v = 5')
+what_:text | answer:text | left_:text
+SET LOCAL ROLE regress_mt_ann; INSERT INTO mt VALUES (3, 7, 5) ON CONFLICT (id, g) DO UPDATE SET v = 0 | 42501 new row violates row-level security policy for table "mt" | NULL
+SET LOCAL ROLE regress_mt_ann; INSERT INTO mt VALUES (5, 2, 5) | 1 | mt1 1 1 10, mt1 2 1 20, mt2 3 7 30, mt1 5 2 5
+SET LOCAL ROLE regress_mt_ann; INSERT INTO mt VALUES (5, 8, 5) | 42501 new row violates row-level security policy for table "mt" | NULL
+SET LOCAL ROLE regress_mt_ann; MERGE INTO mt USING (VALUES (1)) s(i) ON s.i = id WHEN MATCHED THEN UPDATE SET g = 8 | 42501 new row violates row-level security policy for table "mt" | NULL
+SET LOCAL ROLE regress_mt_ann; MERGE INTO mt USING (VALUES (1), (2)) s(i) ON s.i = id WHEN MATCHED THEN UPDATE SET v = 5 | 2 | mt1 1 1 5, mt1 2 1 5, mt2 3 7 30
+SET LOCAL ROLE regress_mt_ann; MERGE INTO mt USING (VALUES (3)) s(i) ON s.i = id WHEN MATCHED THEN UPDATE SET v = 5 | 42501 new row violates row-level security policy for table "mt" | NULL
+SET LOCAL ROLE regress_mt_ann; UPDATE mt SET g = 8 WHERE id = 1 | 42501 new row violates row-level security policy for table "mt" | NULL
+SET LOCAL ROLE regress_mt_ann; UPDATE mt SET v = v + 1 WHERE id = 1 | 1 | mt1 1 1 11, mt1 2 1 20, mt2 3 7 30
+SET LOCAL ROLE regress_mt_ann; UPDATE mt SET v = v + 1 | 42501 new row violates row-level security policy for table "mt" | NULL
+-- SELECT 9
+
+> RESET ROLE
+-- RESET
+
+> DROP POLICY p ON mt
+-- DROP POLICY
+
+> CREATE POLICY s ON mt FOR SELECT USING (true)
+-- CREATE POLICY
+
+> CREATE POLICY p ON mt FOR UPDATE USING (tableoid = 'mt1'::regclass) WITH CHECK (true)
+-- CREATE POLICY
+
+> SELECT * FROM mt_try('SET LOCAL ROLE regress_mt_ann; UPDATE mt SET v = v + 1', 'SET LOCAL ROLE regress_mt_ann; MERGE INTO mt USING (VALUES (1), (2)) s(i) ON s.i = id WHEN MATCHED THEN UPDATE SET v = 5',
+>   'SET LOCAL ROLE regress_mt_ann; MERGE INTO mt USING (VALUES (3)) s(i) ON s.i = id WHEN MATCHED THEN UPDATE SET v = 5')
+what_:text | answer:text | left_:text
+SET LOCAL ROLE regress_mt_ann; MERGE INTO mt USING (VALUES (1), (2)) s(i) ON s.i = id WHEN MATCHED THEN UPDATE SET v = 5 | 2 | mt1 1 1 5, mt1 2 1 5, mt2 3 7 30
+SET LOCAL ROLE regress_mt_ann; MERGE INTO mt USING (VALUES (3)) s(i) ON s.i = id WHEN MATCHED THEN UPDATE SET v = 5 | 42501 target row violates row-level security policy (USING expression) for table "mt" | NULL
+SET LOCAL ROLE regress_mt_ann; UPDATE mt SET v = v + 1 | 2 | mt1 1 1 11, mt1 2 1 21, mt2 3 7 30
+-- SELECT 3
+
+> ALTER TABLE mt DISABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE VIEW mw1 AS SELECT * FROM mt WHERE tableoid = 'mt1'::regclass WITH CHECK OPTION
+-- CREATE VIEW
+
+> CREATE VIEW mw2 AS SELECT v, id, g FROM mt WHERE tableoid::regclass::text <> 'mt2' WITH CHECK OPTION
+-- CREATE VIEW
+
+> CREATE VIEW mw3 WITH (security_barrier) AS SELECT * FROM mt WHERE EXISTS (SELECT FROM pg_class c WHERE c.oid = mt.tableoid AND c.relname <> 'mt2') WITH LOCAL CHECK OPTION
+-- CREATE VIEW
+
+> CREATE VIEW mw4 AS SELECT id, g, v, tableoid::regclass::text AS part, tableoid AS o, ctid AS c FROM mt WHERE ctid <> '(9,9)'
+-- CREATE VIEW
+
+> CREATE VIEW mw5 AS SELECT id, part, v, g FROM mw4 WHERE part <> 'mt2' WITH CASCADED CHECK OPTION
+-- CREATE VIEW
+
+> SELECT w, t.* FROM (VALUES ('mw1'), ('mw2'), ('mw3'), ('mw5')) x(w), mt_try(format('UPDATE %s SET v = v + 1', w), format('UPDATE %s SET g = 8 WHERE id = 1', w), format('INSERT INTO %s (id, g, v) VALUES (5, 2, 5)', w),
+>   format('INSERT INTO %s (id, g, v) VALUES (5, 8, 5)', w), format('INSERT INTO %s (id, g, v) VALUES (1, 1, 5) ON CONFLICT (id, g) DO UPDATE SET v = 0', w), format('INSERT INTO %s (id, g, v) VALUES (3, 7, 5) ON CONFLICT (id, g) DO UPDATE SET v = 0', w),
+>   format('DELETE FROM %s', w), format('MERGE INTO %1$s USING (VALUES (1), (3)) s(i) ON s.i = %1$s.id WHEN MATCHED THEN UPDATE SET v = 5', w), format('MERGE INTO %1$s USING (VALUES (1)) s(i) ON s.i = %1$s.id WHEN MATCHED THEN UPDATE SET g = 8', w)) t
+w:text | what_:text | answer:text | left_:text
+mw1 | DELETE FROM mw1 | 2 | mt2 3 7 30
+mw1 | INSERT INTO mw1 (id, g, v) VALUES (1, 1, 5) ON CONFLICT (id, g) DO UPDATE SET v = 0 | 1 | mt1 1 1 0, mt1 2 1 20, mt2 3 7 30
+mw1 | INSERT INTO mw1 (id, g, v) VALUES (3, 7, 5) ON CONFLICT (id, g) DO UPDATE SET v = 0 | 44000 new row violates check option for view "mw1" | NULL
+mw1 | INSERT INTO mw1 (id, g, v) VALUES (5, 2, 5) | 1 | mt1 1 1 10, mt1 2 1 20, mt2 3 7 30, mt1 5 2 5
+mw1 | INSERT INTO mw1 (id, g, v) VALUES (5, 8, 5) | 44000 new row violates check option for view "mw1" | NULL
+mw1 | MERGE INTO mw1 USING (VALUES (1)) s(i) ON s.i = mw1.id WHEN MATCHED THEN UPDATE SET g = 8 | 44000 new row violates check option for view "mw1" | NULL
+mw1 | MERGE INTO mw1 USING (VALUES (1), (3)) s(i) ON s.i = mw1.id WHEN MATCHED THEN UPDATE SET v = 5 | 1 | mt1 1 1 5, mt1 2 1 20, mt2 3 7 30
+mw1 | UPDATE mw1 SET g = 8 WHERE id = 1 | 44000 new row violates check option for view "mw1" | NULL
+mw1 | UPDATE mw1 SET v = v + 1 | 2 | mt1 1 1 11, mt1 2 1 21, mt2 3 7 30
+mw2 | DELETE FROM mw2 | 2 | mt2 3 7 30
+mw2 | INSERT INTO mw2 (id, g, v) VALUES (1, 1, 5) ON CONFLICT (id, g) DO UPDATE SET v = 0 | 1 | mt1 1 1 0, mt1 2 1 20, mt2 3 7 30
+mw2 | INSERT INTO mw2 (id, g, v) VALUES (3, 7, 5) ON CONFLICT (id, g) DO UPDATE SET v = 0 | 44000 new row violates check option for view "mw2" | NULL
+mw2 | INSERT INTO mw2 (id, g, v) VALUES (5, 2, 5) | 1 | mt1 1 1 10, mt1 2 1 20, mt2 3 7 30, mt1 5 2 5
+mw2 | INSERT INTO mw2 (id, g, v) VALUES (5, 8, 5) | 44000 new row violates check option for view "mw2" | NULL
+mw2 | MERGE INTO mw2 USING (VALUES (1)) s(i) ON s.i = mw2.id WHEN MATCHED THEN UPDATE SET g = 8 | 44000 new row violates check option for view "mw2" | NULL
+mw2 | MERGE INTO mw2 USING (VALUES (1), (3)) s(i) ON s.i = mw2.id WHEN MATCHED THEN UPDATE SET v = 5 | 1 | mt1 1 1 5, mt1 2 1 20, mt2 3 7 30
+mw2 | UPDATE mw2 SET g = 8 WHERE id = 1 | 44000 new row violates check option for view "mw2" | NULL
+mw2 | UPDATE mw2 SET v = v + 1 | 2 | mt1 1 1 11, mt1 2 1 21, mt2 3 7 30
+mw3 | DELETE FROM mw3 | 2 | mt2 3 7 30
+mw3 | INSERT INTO mw3 (id, g, v) VALUES (1, 1, 5) ON CONFLICT (id, g) DO UPDATE SET v = 0 | 1 | mt1 1 1 0, mt1 2 1 20, mt2 3 7 30
+mw3 | INSERT INTO mw3 (id, g, v) VALUES (3, 7, 5) ON CONFLICT (id, g) DO UPDATE SET v = 0 | 44000 new row violates check option for view "mw3" | NULL
+mw3 | INSERT INTO mw3 (id, g, v) VALUES (5, 2, 5) | 1 | mt1 1 1 10, mt1 2 1 20, mt2 3 7 30, mt1 5 2 5
+mw3 | INSERT INTO mw3 (id, g, v) VALUES (5, 8, 5) | 44000 new row violates check option for view "mw3" | NULL
+mw3 | MERGE INTO mw3 USING (VALUES (1)) s(i) ON s.i = mw3.id WHEN MATCHED THEN UPDATE SET g = 8 | 44000 new row violates check option for view "mw3" | NULL
+mw3 | MERGE INTO mw3 USING (VALUES (1), (3)) s(i) ON s.i = mw3.id WHEN MATCHED THEN UPDATE SET v = 5 | 1 | mt1 1 1 5, mt1 2 1 20, mt2 3 7 30
+mw3 | UPDATE mw3 SET g = 8 WHERE id = 1 | 44000 new row violates check option for view "mw3" | NULL
+mw3 | UPDATE mw3 SET v = v + 1 | 2 | mt1 1 1 11, mt1 2 1 21, mt2 3 7 30
+mw5 | DELETE FROM mw5 | 2 | mt2 3 7 30
+mw5 | INSERT INTO mw5 (id, g, v) VALUES (1, 1, 5) ON CONFLICT (id, g) DO UPDATE SET v = 0 | 1 | mt1 1 1 0, mt1 2 1 20, mt2 3 7 30
+mw5 | INSERT INTO mw5 (id, g, v) VALUES (3, 7, 5) ON CONFLICT (id, g) DO UPDATE SET v = 0 | 44000 new row violates check option for view "mw5" | NULL
+mw5 | INSERT INTO mw5 (id, g, v) VALUES (5, 2, 5) | 1 | mt1 1 1 10, mt1 2 1 20, mt2 3 7 30, mt1 5 2 5
+mw5 | INSERT INTO mw5 (id, g, v) VALUES (5, 8, 5) | 44000 new row violates check option for view "mw5" | NULL
+mw5 | MERGE INTO mw5 USING (VALUES (1)) s(i) ON s.i = mw5.id WHEN MATCHED THEN UPDATE SET g = 8 | 44000 new row violates check option for view "mw5" | NULL
+mw5 | MERGE INTO mw5 USING (VALUES (1), (3)) s(i) ON s.i = mw5.id WHEN MATCHED THEN UPDATE SET v = 5 | 1 | mt1 1 1 5, mt1 2 1 20, mt2 3 7 30
+mw5 | UPDATE mw5 SET g = 8 WHERE id = 1 | 44000 new row violates check option for view "mw5" | NULL
+mw5 | UPDATE mw5 SET v = v + 1 | 2 | mt1 1 1 11, mt1 2 1 21, mt2 3 7 30
+-- SELECT 36
+
+> BEGIN
+-- BEGIN
+
+> UPDATE mw4 SET v = 0 WHERE part = 'mt1' AND id = 1 RETURNING id, part, o::regclass, old.part, new.part
+id:int4 | part:text | o:regclass | part:text | part:text
+1 | mt1 | mt1 | mt1 | mt1
+-- UPDATE 1
+
+> UPDATE mw4 SET g = 8 WHERE o = 'mt1'::regclass AND id = 2 RETURNING part, old.part, new.part
+part:text | part:text | part:text
+mt2 | mt1 | mt2
+-- UPDATE 1
+
+> INSERT INTO mw4 (id, g) VALUES (5, 2), (6, 8) RETURNING part, old.part, new.part
+part:text | part:text | part:text
+mt1 | NULL | mt1
+mt2 | NULL | mt2
+-- INSERT 0 2
+
+> MERGE INTO mw4 USING (VALUES (3), (5)) s(i) ON s.i = id WHEN MATCHED AND part = 'mt2' THEN DELETE WHEN MATCHED THEN UPDATE SET v = 1 RETURNING merge_action(), mw4.id, part, old.part, new.part
+merge_action:text | id:int4 | part:text | part:text | part:text
+DELETE | 3 | mt2 | mt2 | NULL
+UPDATE | 5 | mt1 | mt1 | mt1
+-- MERGE 2
+
+> INSERT INTO mw5 (id, g) VALUES (1, 1) ON CONFLICT (id, g) DO UPDATE SET v = 9 WHERE mw5.part = 'mt1' RETURNING part
+part:text
+mt1
+-- INSERT 0 1
+
+> DELETE FROM mw5 RETURNING id, part
+id:int4 | part:text
+1 | mt1
+5 | mt1
+-- DELETE 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> INSERT INTO mw4 (id, o) VALUES (1, 1)
+ERROR 0A000: cannot insert into column "o" of view "mw4"
+DETAIL: View columns that refer to system columns are not updatable.
+
+> UPDATE mw5 SET part = 'x'
+ERROR 0A000: cannot update column "part" of view "mw4"
+DETAIL: View columns that are not columns of their base relation are not updatable.
+
+> DROP TABLE mt CASCADE
+-- DROP TABLE
+
+> CREATE TABLE mt_u(w1 int, w2 int)
+-- CREATE TABLE
+
+> CREATE TABLE mt(a int, id int, g int, v int, b int)
+-- CREATE TABLE
+
+> ALTER TABLE mt DROP a, DROP b
+-- ALTER TABLE
+
+> CREATE TABLE mt1() INHERITS (mt)
+-- CREATE TABLE
+
+> CREATE TABLE mt2(x int, y int) INHERITS (mt_u, mt)
+-- CREATE TABLE
+
+> INSERT INTO mt1 VALUES (1, 1, 10)
+-- INSERT 0 1
+
+> INSERT INTO mt2 (id, g, v) VALUES (3, 7, 30)
+-- INSERT 0 1
+
+> CREATE VIEW mw AS SELECT * FROM mt WHERE tableoid::regclass::text <> 'mt2' AND tableoid <> 0 WITH CHECK OPTION
+-- CREATE VIEW
+
+> ALTER TABLE mt ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> GRANT ALL ON mt TO regress_mt_ann
+-- GRANT
+
+> CREATE POLICY p ON mt USING (true) WITH CHECK (tableoid = ANY ('{mt,mt1}'::regclass[]))
+-- CREATE POLICY
+
+> SELECT * FROM mt_try('SET LOCAL ROLE regress_mt_ann; UPDATE mt SET v = v + 1', 'SET LOCAL ROLE regress_mt_ann; UPDATE mt SET v = v + 1 WHERE id = 1', 'SET LOCAL ROLE regress_mt_ann; MERGE INTO mt USING (VALUES (1)) s(i) ON s.i = id WHEN MATCHED THEN UPDATE SET v = 5',
+>   'SET LOCAL ROLE regress_mt_ann; MERGE INTO mt USING (VALUES (3)) s(i) ON s.i = id WHEN MATCHED THEN UPDATE SET v = 5', 'UPDATE mw SET v = v + 1', 'MERGE INTO mw USING (VALUES (1), (3)) s(i) ON s.i = id WHEN MATCHED THEN UPDATE SET v = 5', 'DELETE FROM mw')
+what_:text | answer:text | left_:text
+DELETE FROM mw | 1 | mt2 3 7 30
+MERGE INTO mw USING (VALUES (1), (3)) s(i) ON s.i = id WHEN MATCHED THEN UPDATE SET v = 5 | 1 | mt1 1 1 5, mt2 3 7 30
+SET LOCAL ROLE regress_mt_ann; MERGE INTO mt USING (VALUES (1)) s(i) ON s.i = id WHEN MATCHED THEN UPDATE SET v = 5 | 1 | mt1 1 1 5, mt2 3 7 30
+SET LOCAL ROLE regress_mt_ann; MERGE INTO mt USING (VALUES (3)) s(i) ON s.i = id WHEN MATCHED THEN UPDATE SET v = 5 | 42501 new row violates row-level security policy for table "mt" | NULL
+SET LOCAL ROLE regress_mt_ann; UPDATE mt SET v = v + 1 WHERE id = 1 | 1 | mt1 1 1 11, mt2 3 7 30
+SET LOCAL ROLE regress_mt_ann; UPDATE mt SET v = v + 1 | 42501 new row violates row-level security policy for table "mt" | NULL
+UPDATE mw SET v = v + 1 | 1 | mt1 1 1 11, mt2 3 7 30
+-- SELECT 7
+
+> DROP TABLE mt, mt_u CASCADE
+-- DROP TABLE
+
+> CREATE TABLE mt(id int, g int, v int, s oid GENERATED ALWAYS AS (tableoid) VIRTUAL, w int GENERATED ALWAYS AS (v * 2) VIRTUAL) PARTITION BY RANGE (g)
+-- CREATE TABLE
+
+> CREATE TABLE mt1(x int, w int GENERATED ALWAYS AS (v * 2) VIRTUAL, v int, g int, id int, s oid GENERATED ALWAYS AS (tableoid) VIRTUAL)
+-- CREATE TABLE
+
+> ALTER TABLE mt1 DROP x
+-- ALTER TABLE
+
+> ALTER TABLE mt ATTACH PARTITION mt1 FOR VALUES FROM (0) TO (5)
+-- ALTER TABLE
+
+> CREATE TABLE mt2 PARTITION OF mt FOR VALUES FROM (5) TO (99)
+-- CREATE TABLE
+
+> INSERT INTO mt VALUES (1, 1, 10), (3, 7, 30)
+-- INSERT 0 2
+
+> CREATE VIEW mw AS SELECT * FROM mt WHERE s::regclass::text <> 'mt2' WITH CHECK OPTION
+-- CREATE VIEW
+
+> SELECT id, s::regclass, w FROM mt ORDER BY id
+id:int4 | s:regclass | w:int4
+1 | mt1 | 20
+3 | mt2 | 60
+-- SELECT 2
+
+> SELECT id FROM mt WHERE s = 'mt1'::regclass
+id:int4
+1
+-- SELECT 1
+
+> SELECT id, s::regclass FROM mw
+id:int4 | s:regclass
+1 | mt1
+-- SELECT 1
+
+> SELECT id, (mt).s::regclass FROM mt ORDER BY id
+id:int4 | s:regclass
+1 | mt1
+3 | mt2
+-- SELECT 2
+
+> SELECT a.id, a.s::regclass, b.s::regclass FROM mt a JOIN mt b USING (id) ORDER BY 1
+id:int4 | s:regclass | s:regclass
+1 | mt1 | mt1
+3 | mt2 | mt2
+-- SELECT 2
+
+> SELECT s::regclass, count(*) FROM mt GROUP BY s ORDER BY s::regclass::text
+s:regclass | count:int8
+mt1 | 1
+mt2 | 1
+-- SELECT 2
+
+> SELECT id FROM mt WHERE s = 'mt2'::regclass FOR UPDATE
+id:int4
+3
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> UPDATE mt SET v = v + 1 WHERE s = 'mt1'::regclass RETURNING id, v, w, s::regclass, old.s::regclass, new.s::regclass
+id:int4 | v:int4 | w:int4 | s:regclass | s:regclass | s:regclass
+1 | 11 | 22 | mt1 | mt1 | mt1
+-- UPDATE 1
+
+> UPDATE mt SET g = 8 WHERE id = 1 RETURNING s::regclass, old.s::regclass, new.s::regclass
+s:regclass | s:regclass | s:regclass
+mt2 | mt1 | mt2
+-- UPDATE 1
+
+> INSERT INTO mt (id, g, v) VALUES (5, 1, 1), (6, 8, 1) RETURNING id, s::regclass, w
+id:int4 | s:regclass | w:int4
+5 | mt1 | 2
+6 | mt2 | 2
+-- INSERT 0 2
+
+> MERGE INTO mt USING (VALUES (5), (3)) q(i) ON q.i = mt.id WHEN MATCHED AND s = 'mt1'::regclass THEN UPDATE SET v = 5 WHEN MATCHED THEN DELETE RETURNING merge_action(), mt.id, s::regclass
+merge_action:text | id:int4 | s:regclass
+DELETE | 3 | mt2
+UPDATE | 5 | mt1
+-- MERGE 2
+
+> DELETE FROM mt RETURNING id, s::regclass
+id:int4 | s:regclass
+1 | mt2
+5 | mt1
+6 | mt2
+-- DELETE 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT * FROM mt_try('UPDATE mw SET v = 0', 'UPDATE mw SET g = 8', 'INSERT INTO mw (id, g, v) VALUES (7, 8, 1)', 'INSERT INTO mw (id, g, v) VALUES (7, 1, 1)')
+what_:text | answer:text | left_:text
+INSERT INTO mw (id, g, v) VALUES (7, 1, 1) | 1 | mt1 1 1 10, mt2 3 7 30, mt1 7 1 1
+INSERT INTO mw (id, g, v) VALUES (7, 8, 1) | 44000 new row violates check option for view "mw" | NULL
+UPDATE mw SET g = 8 | 44000 new row violates check option for view "mw" | NULL
+UPDATE mw SET v = 0 | 1 | mt1 1 1 0, mt2 3 7 30
+-- SELECT 4
+
+> DROP TABLE mt CASCADE
+-- DROP TABLE
+
+> DROP FUNCTION mt_try(text[])
+-- DROP FUNCTION
+
+> REVOKE ALL ON SCHEMA public FROM regress_mt_ann
+-- REVOKE
+
+> DROP ROLE regress_mt_ann
+-- DROP ROLE
+
