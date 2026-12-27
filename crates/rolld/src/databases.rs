@@ -451,7 +451,7 @@ mod tests {
     fn what_a_node_gives_away_fits_it() {
         for mb in [3_800, 8_000, 16_000, 64_000] {
             let r = Room::of(mb);
-            let all = (r.clients.node >> 20) + r.workers.node * WORKER_MB + 3 * (r.cache >> 20) + (r.work >> 20) + (r.mysql.node >> 20) + (r.mysql_asleep.node >> 20);
+            let all = (r.clients.node >> 20) + r.workers.node * WORKER_MB + 3 * (r.cache >> 20) + (r.work >> 20) * 3 / 2 + (r.mysql.node >> 20) + (r.mysql_asleep.node >> 20);
             assert!(all as u64 <= mb * 40 / 100, "{all} MB of {mb}");
             assert!(r.mysql.database >= 96 << 20 && r.mysql.owner >= r.mysql.database && r.mysql.node >= 2 * r.mysql.owner);
             assert!(mb < LEAST_MB || r.mysql.owner > r.mysql.database, "a plan's part is one of the owner's");

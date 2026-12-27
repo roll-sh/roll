@@ -359,6 +359,13 @@ impl Db {
         Ok(Estimate { rows, bytes })
     }
 
+    /// About how many bytes the database has stored now, with what isn't written out yet: from memory, without
+    /// a request or a wait. Less than [`Db::stored_bytes`] says after a close, which knows the history too.
+    /// Old versions of rows count until a merge drops them, and rows in memory as they are before packing.
+    pub fn size_now(&self) -> u64 {
+        self.0.tree().size()
+    }
+
     /// Transactions open now: with none, the database may be closed.
     pub fn open_transactions(&self) -> usize {
         self.0.txs.lock().len()
