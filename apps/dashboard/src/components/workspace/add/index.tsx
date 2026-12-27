@@ -31,7 +31,7 @@ import { useChoices } from "./choices";
 import { useQuote, useRead, useRepos, type Read } from "./code";
 import { placeStyle, type Early } from "./coming";
 import { Field, type Ask, type Join } from "./field";
-import { absent, byFit, cardItem, clean, find, folderHeld, githubItem, gitLink, joinItem, linkCard, more, ownCode, pasted, readHeld, repoItem, sayable, serverName, servers, sources, tileItem, TILES, unique, type Files, type Held, type Item, type Scope, type Takes, type Things } from "./items";
+import { absent, byFit, cardItem, clean, find, folderHeld, githubItem, gitLink, joinItem, linkCard, more, notYet, ownCode, pasted, readHeld, repoItem, sayable, serverName, servers, sources, tileItem, TILES, unique, type Files, type Held, type Item, type Scope, type Takes, type Things } from "./items";
 import { bring, deploy, deployFunction, type Links } from "./run";
 
 export type Spot = { x: number; y: number };
@@ -137,7 +137,7 @@ export function Add({ adding, ws, project, may, services: listed, envs, spot, la
   const typed = text.trim();
   // Asked for by name and not offered: this roll doesn't run it, or this person may not make it.
   const [unrun, barred] = [absent(typed, ws.off), absent(typed, new Set([...ws.kinds].filter((k) => !makes(k))))];
-  const unmade = unrun ? `This roll doesn't run ${unrun}.` : barred && `Only an admin of ${project.name} can add ${barred}.`;
+  const unmade = unrun ? notYet([unrun]) : barred && `Only an admin of ${project.name} can add ${barred}.`;
   // A secret typed by hand is offered like a pasted one, and no more shown than that.
   const looked = held ?? (typed && !scope ? (readHeld(typed, "", fileOf) ?? undefined) : undefined);
   /** A folder or a Compose file makes an app, and none can be made. */
@@ -546,6 +546,7 @@ export function Add({ adding, ws, project, may, services: listed, envs, spot, la
           foot={{ folder: apps, file: apps ? "Compose or .env file" : lands.secret ? ".env file" : undefined, more: apps ? "Templates and more" : things.loose.length ? "In no project" : undefined }}
           take={(name, files) => void takeFiles(name, files)}
           tiles={tiles}
+          later={from ? undefined : notYet([...(ws.off?.has("postgres") ? ["Postgres"] : []), ...(ws.off?.has("service") ? ["apps"] : [])])}
           lead={lead}
           items={items}
           here={here}

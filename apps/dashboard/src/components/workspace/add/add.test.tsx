@@ -350,11 +350,12 @@ describe("adding to a project", () => {
     const add = vi.spyOn(projectRepos, "addRepo").mockImplementation(async (_, pick) => (pick.type === "existing" ? pick.repo : ({ full_name: "acme/new" } as Repo)));
     const { to, box } = open({ kinds: ["redis", "repo"] });
     expect(screen.queryByRole("button", { name: /Function|Folder|Compose|Templates/ })).toBeNull();
+    expect(screen.getByText("Postgres and apps aren't available here yet.")).toBeTruthy();
     expect(screen.getByRole("button", { name: ".env file" })).toBeTruthy();
     type(box, "nginx:1.27");
     expect(screen.getByText(/^Nothing called nginx:1.27\. A Git link works too\.$/)).toBeTruthy();
     type(box, "postgres");
-    expect(screen.getByText("This roll doesn't run Postgres.")).toBeTruthy();
+    expect(screen.getByText("Postgres isn't available here yet.")).toBeTruthy();
     type(box, "https://github.com/acme/billing");
     await enter(box);
     await waitFor(() => expect(add).toHaveBeenCalledWith("prj_1", { type: "git", url: "https://github.com/acme/billing" }, "acme", { x: 10, y: 20 }));
