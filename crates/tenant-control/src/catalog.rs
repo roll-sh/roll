@@ -245,12 +245,15 @@ impl Catalog {
                 "UPDATE databases SET tenant = ?2, size_bytes = ?3, deleted_ms = ?4, purge_ms = ?5 WHERE id = ?1",
                 params![other.id, d.tenant, d.size_bytes, now, now + RECOVER_DAYS * DAY_MS],
             )?;
-            // What was stored is the deleted one's now. The restored one has nothing of its own yet.
-            let stored = c.query_row("SELECT stored_bytes FROM usage_days WHERE id = ?1 ORDER BY day DESC LIMIT 1", [&d.id], |r| r.get::<_, i64>(0)).optional()?;
-            stores(c, &other.id, stored)?;
-            stores(c, &d.id, Some(0))?;
+            move_bill(c, &d.id, &other.id)?;
             Ok::<_, code_sql::Error>(true)
         })?)
+    }
+
+    /// After a restore of `id`, once its old data was closed: that said for `id` what `was` stores.
+    pub(crate) fn restored(&self, id: &str, was: &str) -> Result<()> {
+        self.db.write(|c| move_bill(c, id, was))?;
+        Ok(())
     }
 
     /// Deleted databases whose days in the trash are over.
@@ -377,6 +380,15 @@ impl Catalog {
         Ok(self.db.query_row("SELECT at_ms FROM jobs WHERE name = 'garbage_stopped'", params![], |r| r.get(0)).optional()?)
     }
 
+}
+
+/// What `id` stored is `was`'s from now on: `id` was restored, and has nothing of its own yet.
+fn move_bill(c: &code_sql::Conn<'_>, id: &str, was: &str) -> code_sql::Result<()> {
+    let stored = c.query_row("SELECT stored_bytes FROM usage_days WHERE id = ?1 ORDER BY day DESC LIMIT 1", [id], |r| r.get::<_, i64>(0)).optional()?;
+    if let Some(stored) = stored.filter(|b| *b > 0) {
+        stores(c, was, Some(stored))?;
+    }
+    stores(c, id, Some(0))
 }
 
 /// From today on database `id` stores `own` bytes of its own (`None`: what it did), and pays for what is

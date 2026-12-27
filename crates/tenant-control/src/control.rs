@@ -291,6 +291,13 @@ impl Control {
         {
             tracing::warn!(id, error = %e, "taking over what a database was before its restore failed");
         }
+        // (That close said what the old data takes, under the id it had.)
+        self.usage.flush().await;
+        if matches!(swapped, Ok(true))
+            && let Err(e) = self.catalog.restored(&d.id, &copy.id)
+        {
+            tracing::warn!(id, error = %e, "moving what a database stored before its restore to the deleted one's bill failed");
+        }
         if !swapped? {
             return Err(Error::Busy(format!("{} was changed by another restore just now, or this one took too long: nothing was restored; look at it, then try again", d.name)));
         }

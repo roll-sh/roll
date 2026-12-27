@@ -387,12 +387,10 @@ async fn what_is_stored_is_on_one_databases_bill() {
     n.ok("POST", &format!("{one}/query"), json!({ "statements": [{ "sql": "CREATE TABLE t (a)" }, { "sql": "INSERT INTO t VALUES (randomblob(3000000))" }] })).await;
     let then = now_ms();
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    n.sqlite.engine.close(id).await.unwrap();
-    n.sqlite.control.usage.flush().await;
-    let all = stored(id).await;
-    assert!(all > 3_000_000, "{all}");
+    // (It's open: what it takes is only known when it closes, in the middle of the restore.)
     let was = n.ok("POST", &format!("{one}/restore"), json!({ "at_ms": then })).await["previous"].as_str().unwrap().to_string();
-    assert_eq!((stored(id).await, stored(&was).await), (0, all));
+    let past = stored(&was).await;
+    assert!(stored(id).await == 0 && past > 3_000_000, "{past}");
 
     // It is purged, and the restored one needs what it made.
     let catalog = &n.sqlite.control.catalog;
