@@ -167,7 +167,8 @@ async fn real(cfg: Config) -> std::net::SocketAddr {
     addr
 }
 
-/// Connections, each running one 20 MB statement, under a limit of 128 MB: how many run.
+/// Connections, each running one 20 MB statement, under a limit of 128 MB: how many run. (Who is refused
+/// has a second to read why, and is still a connection until then.)
 async fn running(byte: bool) -> usize {
     let s = server(Config { memory: Budget::new(bytes(128 << 20)), ..quick() }, None).await;
     let mut all = Vec::new();
@@ -175,7 +176,7 @@ async fn running(byte: bool) -> usize {
         let mut c = Client::connect(s.addr, "app.my-1").await;
         let mut sent = Writer::default();
         sent.packet(|o| {
-            o.extend_from_slice(b"\x03sleep 15000 ");
+            o.extend_from_slice(b"\x03sleep 90000 ");
             o.resize(20 << 20, b'x');
         });
         // Who is refused is closed before all of it is sent.
@@ -188,7 +189,8 @@ async fn running(byte: bool) -> usize {
         }
         all.push(c);
     }
-    s.node.connections("my-1")
+    until("who was refused is gone", || s.node.connections("my-1") == s.counts.running.lock().len()).await;
+    s.counts.running.lock().len()
 }
 
 /// A command counts for as long as it is held, not until the next byte comes.
@@ -197,7 +199,9 @@ fn a_running_statements_text_stays_counted() {
     alone(async {
         let (plain, byte) = (running(false).await, running(true).await);
         println!("20 MB statements that run at once under 128 MB: {plain}; with one more byte sent each: {byte}");
-        assert!(byte <= 6, "{byte} of them, {} MB", byte * 20);
+        for n in [plain, byte] {
+            assert!((3..=6).contains(&n), "{n} of them, {} MB", n * 20);
+        }
     });
 }
 
@@ -611,7 +615,11 @@ mod given_back {
 
     impl Catalog for Two {
         fn lookup<'a>(&'a self, db: &'a str, user: &'a str) -> BoxFuture<'a, anyhow::Result<Known>> {
-            Box::pin(async move { Ok(Known { who: Some(budget::Who::new(&format!("owner of {db}"), db)), ..self.0.lookup(db, user).await? }) })
+            self.0.lookup(db, user)
+        }
+
+        fn payer<'a>(&'a self, db: &'a str) -> BoxFuture<'a, Option<budget::Who>> {
+            Box::pin(async move { Some(budget::Who::new(&format!("owner of {db}"), db)) })
         }
     }
 

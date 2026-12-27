@@ -185,7 +185,14 @@ pub struct Message {
     pub body: Bytes,
     /// Arrival time at the broker, ms since the epoch.
     pub received_ms: u64,
+    /// Its dead-letter headers came with it: they're its sender's, for its consumers, and say
+    /// nothing about where it has been here.
+    pub sent_deaths: bool,
 }
+
+/// [`Message::sent_deaths`] in a stored message: a bit AMQP gives no meaning in the second byte of
+/// the property flags. A version that doesn't know it reads the properties all the same.
+const SENT_DEATHS: u8 = 1 << 1;
 
 pub type MessageRef = Arc<Message>;
 
@@ -199,13 +206,21 @@ impl Message {
             props_raw,
             body,
             received_ms: crate::now_ms(),
+            sent_deaths: false,
         }
+    }
+
+    /// As a publisher sent it, whichever protocol it came by. [`crate::VHost::publish`] does it by
+    /// itself. What another broker's queue held needs it before it goes straight into one here.
+    pub fn as_sent(self) -> Self {
+        let sent_deaths = crate::deadletter::HEADERS.iter().any(|k| self.props.header(k).is_some());
+        Message { sent_deaths, ..self }
     }
 
     /// From AMQP frames: the raw property bytes are kept for deliveries.
     pub fn from_wire(exchange: String, routing_key: String, props_raw: Bytes, body: Bytes) -> DecodeResult<Self> {
         let props = Properties::decode(&mut props_raw.clone())?;
-        Ok(Message { exchange, routing_key, props, props_raw, body, received_ms: crate::now_ms() })
+        Ok(Message { exchange, routing_key, props, props_raw, body, received_ms: crate::now_ms(), sent_deaths: false })
     }
 
     /// A copy with different properties (dead-lettering, shovels).
@@ -217,6 +232,7 @@ impl Message {
             props,
             body: self.body.clone(),
             received_ms: self.received_ms,
+            sent_deaths: self.sent_deaths,
         }
     }
 
@@ -229,7 +245,11 @@ impl Message {
         put_shortstr(out, &self.exchange);
         put_shortstr(out, &self.routing_key);
         out.put_u64(self.received_ms);
+        let flags = out.len() + 4;
         put_longstr(out, &self.props_raw);
+        if self.sent_deaths {
+            out[flags + 1] |= SENT_DEATHS;
+        }
         put_longstr(out, &self.body);
     }
 
@@ -241,10 +261,16 @@ impl Message {
         let exchange = get_shortstr(buf)?;
         let routing_key = get_shortstr(buf)?;
         let received_ms = get_u64(buf)?;
-        let props_raw = get_longstr(buf)?;
+        let mut props_raw = get_longstr(buf)?;
         let body = get_longstr(buf)?;
         let props = Properties::decode(&mut props_raw.clone())?;
-        Ok(Message { exchange, routing_key, props, props_raw, body, received_ms })
+        let sent_deaths = props_raw[1] & SENT_DEATHS != 0;
+        if sent_deaths {
+            let mut raw = BytesMut::from(&props_raw[..]);
+            raw[1] &= !SENT_DEATHS;
+            props_raw = raw.freeze();
+        }
+        Ok(Message { exchange, routing_key, props, props_raw, body, received_ms, sent_deaths })
     }
 }
 

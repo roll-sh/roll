@@ -96,14 +96,16 @@ impl Sql {
     }
 
     /// Run a statement and send its rows.
-    pub fn execute(&self, s: &Statement, b: &Bounds, fresh: Option<Counts>) -> Result<Done, SqlError> {
+    pub fn execute(&self, s: &Statement, b: &Bounds, fresh: Option<Counts>, most: u32) -> Result<Done, SqlError> {
         self.begin(Some(b), fresh);
+        self.at_most(most);
         self.one(s, b).map(Done::Ran)
     }
 
     /// Run every statement of a text, up to the first that fails.
-    pub fn sequence(&self, sql: &str, b: &Bounds, fresh: Option<Counts>) -> Result<Done, SqlError> {
+    pub fn sequence(&self, sql: &str, b: &Bounds, fresh: Option<Counts>, most: u32) -> Result<Done, SqlError> {
         self.begin(Some(b), fresh);
+        self.at_most(most);
         let text = no_nul(sql)?;
         let mut at = 0;
         let mut all = Ran::default();
@@ -138,6 +140,14 @@ impl Sql {
         c.after_statement();
         let counts = unsafe { Counts { last_insert_rowid: sys::last_insert_rowid(self.db), changes: sys::changes64(self.db), total_changes: sys::total_changes64(self.db) } };
         State { autocommit: unsafe { sys::get_autocommit(self.db) } != 0, writing: c.writing(), session: c.session, counts, version: c.version }
+    }
+
+    fn at_most(&self, pages: u32) {
+        let c = self.connection();
+        if c.most != pages {
+            c.most = pages;
+            unsafe { sys::max_pages(self.db, pages) };
+        }
     }
 
     fn begin(&self, b: Option<&Bounds>, fresh: Option<Counts>) {
@@ -377,6 +387,7 @@ impl Sql {
             (Some(message), _) => message,
             (None, ffi::SQLITE_INTERRUPT) if c.stop() => "the statement ran longer than it may".into(),
             (None, ffi::SQLITE_NOMEM) => format!("out of memory: a database's statements have {} MB together", c.shared.limits.heap_bytes >> 20),
+            (None, ffi::SQLITE_FULL) if c.most < c.shared.limits.max_pages => wire::FULL.into(),
             _ => unsafe { sys::text(sys::errmsg(self.db)) }.unwrap_or_default(),
         };
         SqlError { code, message }

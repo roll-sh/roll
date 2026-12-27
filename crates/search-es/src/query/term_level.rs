@@ -558,6 +558,10 @@ pub fn validate_date_format(format: &str) -> EsResult<()> {
     if format.is_empty() {
         return Err(EsError::illegal_argument("No date pattern provided"));
     }
+    // Refused where the query is built: stored queries are read here again, and must go on to be.
+    if crate::time::pattern_too_long(format).is_some() {
+        return Ok(());
+    }
     crate::time::DateFormatter::new(format).map(|_| ()).map_err(|e| {
         let cause = e.split_once("]: ").map(|(_, c)| c.to_string()).unwrap_or_else(|| e.clone());
         EsError::illegal_argument(e).caused_by(EsError::illegal_argument(cause))

@@ -9,7 +9,7 @@
 /* Its box was here before it: it takes that one's place. */
 .ad-place[data-still] .ad-field, .ad-back[data-still][data-dim] { animation: none; }
 
-.ad-field { display: flex; flex-direction: column; width: 100%; max-height: min(612px, calc(100dvh - 140px)); overflow: hidden; border-radius: 14px; font-size: 13px; color: var(--fg); font-variant-numeric: tabular-nums; animation: pop-in 0.16s var(--ease-out-soft); }
+.ad-field { display: flex; flex-direction: column; width: 100%; max-height: min(680px, calc(100dvh - 140px)); overflow: hidden; border-radius: 14px; font-size: 13px; color: var(--fg); font-variant-numeric: tabular-nums; animation: pop-in 0.16s var(--ease-out-soft); }
 .ad-inline { max-width: 600px; border: 1px solid var(--pop-line); background: var(--popover); animation: none; }
 .ad-field button { display: flex; align-items: center; justify-content: center; gap: 6px; height: 30px; padding: 0 8px; border-radius: 6px; font-size: 12.5px; font-weight: 480; color: var(--muted); cursor: pointer; transition: background-color 0.12s, color 0.12s; }
 .ad-field button:hover { background: color-mix(in oklab, var(--fg) 6%, transparent); color: var(--fg); }
@@ -19,7 +19,10 @@
 .ad-top input::placeholder { color: var(--subtle); }
 .ad-top kbd { display: inline-grid; place-items: center; height: 18px; padding: 0 5px; border-radius: 4px; background: var(--line-2); font: inherit; font-size: 11px; }
 .ad-field :is(.ad-close, .ad-narrow) { display: none; }
-.ad-list { overflow-y: auto; padding: 8px; overscroll-behavior: contain; }
+.ad-list { overflow-y: auto; padding: 8px 8px 14px; overscroll-behavior: contain; }
+/* Its last lines fade where more follows, and only there, as a strip's do (globals.css). */
+@keyframes ad-more { 0%, 90% { --fade-end: 28px; } 100% { --fade-end: 0px; } }
+@supports (animation-timeline: scroll()) { .ad-list { mask-image: linear-gradient(#000 calc(100% - var(--fade-end)), transparent); animation: ad-more linear both; animation-timeline: scroll(self); } }
 .ad-field h3 { padding: 6px 10px; font-size: 12px; font-weight: 480; color: var(--subtle); }
 .ad-field :is(.ad-tiles, .ad-wrong, .ad-pick, .ad-wait, .ad-names) + h3 { padding-top: 14px; }
 

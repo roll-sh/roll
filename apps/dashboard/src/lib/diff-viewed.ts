@@ -10,8 +10,10 @@ export type Viewed = "viewed" | "changed" | null;
 
 const KEY = (scope: string) => `roll.viewed.${scope}`;
 
-/** A file's diff, fingerprinted (FNV-1a over its patch; its counts when there's no patch). */
-export function diffPrint(f: { path: string; patch?: string | null; additions: number; deletions: number }): string {
+/** A file's diff, fingerprinted (FNV-1a over its patch; its counts when there's no patch). One whose
+ *  patch comes after the page brings its own (`lib/diff-later.ts`). */
+export function diffPrint(f: { path: string; patch?: string | null; additions: number; deletions: number; later?: { print: string } }): string {
+  if (f.later) return f.later.print;
   const text = f.patch ?? `${f.path}\n+${f.additions}\n-${f.deletions}`;
   let h = 0x811c9dc5;
   for (let i = 0; i < text.length; i++) {

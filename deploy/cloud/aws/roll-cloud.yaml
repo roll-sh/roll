@@ -21,7 +21,7 @@ Metadata:
       - Label: { default: Slack }
         Parameters: [SlackClientId]
       - Label: { default: Isolated work }
-        Parameters: [PreviewPort, ChecksOnSpot, PreviewsBrowser, PreviewsClosedEgress, PreviewsMirrorDockerHubSecret, PreviewsMirrorGitHubSecret, MachinesImage, MachinesUrl, SandboxImage]
+        Parameters: [PreviewPort, ChecksOnSpot, ChecksWatched, PreviewsBrowser, PreviewsClosedEgress, PreviewsMirrorDockerHubSecret, PreviewsMirrorGitHubSecret, MachinesImage, MachinesUrl, SandboxImage]
 
 Parameters:
   ImageTag:
@@ -178,6 +178,14 @@ Parameters:
     Default: "true"
     AllowedValues: ["true", "false"]
     Description: Run roll.toml checks on Fargate Spot (one that's interrupted runs again on demand). Previews and sandboxes run on demand.
+  ChecksWatched:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Record which files each trusted check used, so its pass stands until one of them changes
+      (docs/code/proofs.md). "true" sets both halves: the check template's label and the nodes'
+      setting. The fetch image (ImageTag) has to be one that carries the watcher.
   PreviewsBrowser:
     Type: String
     Default: "false"
@@ -286,6 +294,7 @@ Conditions:
   HasSandboxes: !Not [!Equals [!Ref SandboxImage, ""]]
   HasMachines: !Not [!Equals [!Ref MachinesImage, ""]]
   ChecksSpot: !Equals [!Ref ChecksOnSpot, "true"]
+  WatchedChecks: !Equals [!Ref ChecksWatched, "true"]
   BrowserTasks: !Equals [!Ref PreviewsBrowser, "true"]
   ClosedEgress: !Equals [!Ref PreviewsClosedEgress, "true"]
   MirrorsDockerHub: !And [!Condition ClosedEgress, !Not [!Equals [!Ref PreviewsMirrorDockerHubSecret, ""]]]
@@ -1626,6 +1635,10 @@ Resources:
           ReadonlyRootFilesystem: true
           LinuxParameters: { Capabilities: { Drop: [ALL] } }
           MountPoints: [{ SourceVolume: workspace, ContainerPath: /workspace }, { SourceVolume: roll, ContainerPath: /roll }]
+          # This template's `fetch` image carries roll's watcher (`fetch --watch`) and can hand its
+          # report back (`roll-fetch pack`). rolld needs it and its own setting
+          # (`ROLL_CODE_FARGATE_WATCH`, below) before a check is watched.
+          DockerLabels: !If [WatchedChecks, { sh.roll.fetch.watch: "1" }, !Ref AWS::NoValue]
           LogConfiguration:
             LogDriver: awslogs
             Options: { awslogs-group: !Ref RunnerLogs, awslogs-region: !Ref AWS::Region, awslogs-stream-prefix: check }
@@ -1848,6 +1861,9 @@ Resources:
             - { Name: ROLL_CODE_FARGATE_PUBLIC_IP, Value: "1" }
             - { Name: ROLL_CODE_FARGATE_SPOT, Value: !If [ChecksSpot, "1", "0"] }
             - { Name: ROLL_CODE_FARGATE_PREVIEW_PORT, Value: !Ref PreviewPort }
+            # What a trusted check used is recorded, only with `ChecksWatched`: the check template
+            # says the same (`sh.roll.fetch.watch`), and a check is watched only when both do.
+            - !If [WatchedChecks, { Name: ROLL_CODE_FARGATE_WATCH, Value: "1" }, !Ref AWS::NoValue]
             # A preview's `build` kept once per revision, for a service that says its build stays
             # in its tree (docs/previews.md, "On the fleet"). The preview template says the same of
             # its `fetch` image (`sh.roll.fetch.builds`): builds are kept only when both do.

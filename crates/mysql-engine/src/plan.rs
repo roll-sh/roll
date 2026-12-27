@@ -59,7 +59,41 @@ impl PartialEq for Values {
 
 /// A function of mysql-types' registry, bound to its arguments' types: they and its name say all.
 #[derive(Clone, Debug)]
-pub struct Function(pub Arc<Call>);
+pub struct Function(pub Arc<Call>, pub Takes);
+
+impl Function {
+    pub fn new(call: Call) -> Function {
+        let takes = Takes::of(call.name());
+        Function(Arc::new(call), takes)
+    }
+}
+
+/// Which of a call's arguments are evaluated: a subquery that isn't may have too many rows, and a function that
+/// isn't called writes nothing. As 8.4.13 does it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Takes {
+    All,
+    /// Up to the first that isn't NULL.
+    ToValue,
+    /// Up to the first NULL, which is the answer.
+    ToNull,
+    /// The second or the third, as the first says.
+    If,
+    /// The one of that number.
+    Nth,
+}
+
+impl Takes {
+    fn of(name: &str) -> Takes {
+        match name {
+            "coalesce" | "ifnull" => Takes::ToValue,
+            "if" => Takes::If,
+            "elt" => Takes::Nth,
+            "concat" | "greatest" | "least" | "replace" | "substring" | "substr" | "mid" | "like" | "date_add" | "date_sub" | "lpad" | "rpad" | "xor" => Takes::ToNull,
+            _ => Takes::All,
+        }
+    }
+}
 
 impl PartialEq for Function {
     fn eq(&self, o: &Function) -> bool {

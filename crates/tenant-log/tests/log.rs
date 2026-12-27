@@ -15,6 +15,12 @@ async fn node(name: &str, b: &Arc<Bucket>) -> Arc<Log> {
     Log::start(name, b.objects(), quick()).await.unwrap()
 }
 
+/// Collects garbage with a quarantine a twentieth as long as that of the nodes that a test is about: a fence is
+/// gone after one and a half of theirs.
+async fn collector(b: &Arc<Bucket>, theirs: Duration) -> Arc<Log> {
+    Log::start("gc", b.objects(), LogConfig { quarantine: theirs / 20, ..quick() }).await.unwrap()
+}
+
 async fn say(t: &Tenant, what: &str) -> Lsn {
     let lsn = t.append(&[what.as_bytes()]).unwrap();
     t.durable(lsn).await.unwrap();
@@ -542,9 +548,10 @@ async fn a_segment_that_arrives_after_its_fence_is_gone_is_not_acknowledged() {
     let new = two.open(T).await.unwrap().tenant;
     say(&new, "e").await;
     new.close().await.unwrap();
+    let gc = collector(&b, Duration::from_secs(1)).await;
     for _ in 0..6 {
         tokio::time::sleep(Duration::from_millis(500)).await;
-        two.collect_garbage().await.unwrap();
+        gc.collect_garbage().await.unwrap();
     }
     assert_eq!(b.objects().list("dblog/seg/").await.unwrap(), []);
     first.hold(None);
@@ -754,10 +761,11 @@ async fn a_number_of_a_log_is_never_used_twice() {
     let fence = segments().await.into_iter().find(|k| !before.contains(k)).unwrap();
     say(&new, "e").await;
     new.close().await.unwrap();
+    let gc = collector(&b, Duration::from_secs(1)).await;
     for i in 0.. {
         assert!(i < 60, "the fence stays");
         tokio::time::sleep(Duration::from_millis(100)).await;
-        two.collect_garbage().await.unwrap();
+        gc.collect_garbage().await.unwrap();
         if !b.objects().exists(&fence).await.unwrap() {
             break;
         }
@@ -765,7 +773,7 @@ async fn a_number_of_a_log_is_never_used_twice() {
     for s in ["c", "d", "e"] {
         say(&t, s).await;
     }
-    two.collect_garbage().await.unwrap();
+    gc.collect_garbage().await.unwrap();
     assert_eq!(texts(&mut two.open(T).await.unwrap()).await, ["a", "b", "c", "d", "e"]);
 }
 
@@ -798,4 +806,27 @@ async fn an_open_that_hangs_does_not_take_a_collected_log_for_an_empty_one() {
     slow.hold(None);
     let (mut o, _two) = hangs.await.unwrap().unwrap();
     assert_eq!(texts(&mut o).await, ["a", "b", "c", "d", "e", "f"]);
+}
+
+/// A state too big for the manifest lies in an object of the log's own when it becomes history, and only that
+/// one names what it refers to. A branch from there shares it.
+#[tokio::test]
+async fn a_branch_of_an_old_big_state_has_what_that_refers_to() {
+    let b = Bucket::new(31, Faults::default());
+    let log = node("n1", &b).await;
+    log.create(T, state(0, &[]), HOUR).await.unwrap();
+    let t = log.open(T).await.unwrap().tenant;
+    say(&t, "a").await;
+    let old = t.new_key("layer");
+    b.objects().put(&old, bytes("old")).await.unwrap();
+    let mut n = 1u64;
+    let big: String = (0..20_000).map(|_| { n = n.wrapping_mul(6364136223846793005).wrapping_add(1); (b'a' + (n >> 33) as u8 % 26) as char }).collect();
+    let first = State { state: serde_json::json!({ "big": big }), covered: 1, refs: vec![old.clone()] };
+    t.advance_kept(first.clone()).await.unwrap();
+    say(&t, "b").await;
+    t.advance(state(2, &[])).await.unwrap();
+    let manifest = String::from_utf8(b.objects().get(&format!("dblog/t/{T}/manifest.json")).await.unwrap().unwrap().to_vec()).unwrap();
+    assert!(manifest.contains(".base") && !manifest.contains(&old), "only the object names it");
+    log.branch(T, "sqlite/then", At::Lsn(1), HOUR).await.unwrap();
+    assert_eq!(log.open("sqlite/then").await.unwrap().state, first);
 }

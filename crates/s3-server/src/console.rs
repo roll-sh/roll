@@ -83,6 +83,7 @@ fn request(server: &Arc<Server>, peer: Option<IpAddr>, user_agent: Option<&str>,
         raw_query: String::new(),
         query: Vec::new(),
         headers,
+        form: None,
         bucket: None,
         key: None,
         vhost: false,
@@ -189,7 +190,7 @@ impl Signed {
 
     fn ctx(&self, server: &Arc<Server>, peer: Option<IpAddr>, user_agent: Option<&str>) -> Ctx {
         let verified = s3_proto::sigv4::Verified { access_key: self.key.id.clone(), payload: s3_proto::sigv4::Payload::Unsigned, stream: None };
-        request(server, peer, user_agent, Some(Auth { key: self.key.clone(), verified, identity: self.identity.clone() }))
+        request(server, peer, user_agent, Some(Auth { key: self.key.clone(), verified, signature: crate::auth::Signature::HEADER, identity: self.identity.clone() }))
     }
 
     /// May the user do `action` (an S3 action) on `bucket` (and `key`)? With a bucket, the

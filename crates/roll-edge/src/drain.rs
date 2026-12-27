@@ -1,7 +1,8 @@
 //! Whether this node should get new connections, and the order a stopping node lets go of them.
 //!
-//! `GET /healthz` (the NLB's health check) says 200 while the node serves and isn't draining. On
-//! SIGTERM, [`Drain::stop`] runs the stop in this order, so a client is moved once:
+//! `GET /healthz` (the NLB's health check) says 200 while the node serves, waits for nothing it
+//! can't serve without ([`Drain::set_waiting`]) and isn't draining. On SIGTERM, [`Drain::stop`]
+//! runs the stop in this order, so a client is moved once:
 //!
 //! 1. `/healthz` fails at once; the listeners keep accepting and serving while the NLB takes the
 //!    node out (its health check every 5 s, out after 2 failures, then the NLB acting on it: the
@@ -38,6 +39,8 @@ struct State {
     serving: bool,
     /// Held by a supervisor: the listeners take nothing yet, though the node could serve.
     held: bool,
+    /// What the node needs before it's put into service, in words.
+    waiting: Option<&'static str>,
     phase: Phase,
     /// Listeners still accepting ([`Listening`] guards alive).
     listening: usize,
@@ -74,7 +77,7 @@ impl std::fmt::Debug for Drain {
 impl Drain {
     /// Not serving yet, not draining.
     pub fn new() -> Self {
-        Self(Arc::new(watch::channel(State { serving: false, held: false, phase: Phase::Running, listening: 0 }).0))
+        Self(Arc::new(watch::channel(State { serving: false, held: false, waiting: None, phase: Phase::Running, listening: 0 }).0))
     }
 
     /// The listeners are up (or, `false`, down).
@@ -87,6 +90,13 @@ impl Drain {
     /// it when the node switches to it.
     pub fn set_held(&self, held: bool) {
         self.0.send_modify(|s| s.held = held);
+    }
+
+    /// `/healthz` fails, naming what the node waits for, until it has it (`None`). The listeners
+    /// take connections meanwhile: where no node has it, the NLB sends to every one of them, and
+    /// what doesn't need it is answered.
+    pub fn set_waiting(&self, on: Option<&'static str>) {
+        self.0.send_modify(|s| s.waiting = on);
     }
 
     fn reach(&self, phase: Phase) {
@@ -150,10 +160,10 @@ impl Drain {
         self.0.borrow().phase >= Phase::Draining
     }
 
-    /// Serving and not draining: what `/healthz` reports.
+    /// Serving, waiting for nothing and not draining: what `/healthz` reports.
     pub fn healthy(&self) -> bool {
         let s = *self.0.borrow();
-        s.serving && s.phase == Phase::Running
+        s.serving && s.waiting.is_none() && s.phase == Phase::Running
     }
 
     /// Resolves once the listeners are up ([`Drain::set_serving`]).
@@ -197,7 +207,12 @@ impl Drain {
         if self.healthy() {
             return (StatusCode::OK, "ok\n").into_response();
         }
-        let why = if self.is_draining() { "draining\n" } else { "starting\n" };
+        let s = *self.0.borrow();
+        let why = match s.waiting {
+            _ if s.phase >= Phase::Draining => "draining\n".to_string(),
+            Some(on) => format!("starting: {on}\n"),
+            None => "starting\n".to_string(),
+        };
         let mut r = (StatusCode::SERVICE_UNAVAILABLE, why).into_response();
         r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
         r

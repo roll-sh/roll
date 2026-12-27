@@ -1338,14 +1338,14 @@ fn eval_call(f: F, args: &[V], types: &[DataType]) -> Result<V, Fail> {
             let int = |i: usize| args.get(i).and_then(V::as_i64);
             let (fmt, ms) = if args.len() == 2 { (text(0), int(1)) } else { ("strict_date_optional_time".to_string(), int(0)) };
             let Some(ms) = ms else { return Ok(V::Null) };
-            match crate::time::DateFormatter::new(&fmt) {
+            match crate::time::DateFormatter::of_request(&fmt) {
                 Ok(fm) => V::Str(fm.with_locale(crate::time::DateLocale::parse(locale)).format_millis(ms)),
                 Err(e) => return Err(warn(format!("java.lang.IllegalArgumentException: {e}"))),
             }
         }
         DateParse => {
             let (fmt, s) = if args.len() >= 2 { (text(0), text(1)) } else { ("strict_date_optional_time".to_string(), text(0)) };
-            match crate::time::DateFormatter::new(&fmt).ok().and_then(|fm| fm.parse_millis(&s).ok()) {
+            match crate::time::DateFormatter::of_request(&fmt).ok().and_then(|fm| fm.parse_millis(&s).ok()) {
                 Some(ms) => V::Date(ms),
                 None => return Err(warn(format!("java.lang.IllegalArgumentException: failed to parse date field [{s}] with format [{fmt}]"))),
             }

@@ -8,6 +8,8 @@ import { useCovered } from "./covered";
 import { Face } from "./face";
 import { useCopies } from "./here";
 import { useCopied } from "./top-row";
+import { Exact } from "../workspace/exact";
+import { unread } from "../workspace/trouble";
 import "./values.css";
 import "./values-list.css";
 
@@ -214,15 +216,17 @@ export function Fold({ title, says, children }: { title: string; says?: ReactNod
 /** One line of it: its name, and what it is or what changes it. */
 /** One thing on the page couldn't be read, and the rest of it could. */
 export function Unread({ what, error, again, className = "sk-note" }: { what: string; error: Error; again: () => Promise<void>; className?: string }) {
+  const { says, exact } = unread(error);
   return (
-    <p className={"sk-unread " + className} role="alert">
-      <span>
-        Couldn't read {what}: {error.message}
-      </span>
+    <div className={"sk-unread " + className} role="alert">
+      <div>
+        Couldn&apos;t read {what}. {says}
+        <Exact key={exact} text={exact} />
+      </div>
       <button type="button" className="sk-button sk-outline" onClick={() => void again()}>
         Try again
       </button>
-    </p>
+    </div>
   );
 }
 

@@ -139,9 +139,11 @@ async fn an_open_that_hung_while_the_log_went_does_not_miss_frames() {
     let hung = tokio::spawn(async move { two.open("kv/a").await.map(|o| (o, two)) });
     tokio::time::sleep(Duration::from_millis(50)).await;
     three.open("kv/a").await.unwrap().tenant.close().await.unwrap();
+    // A fence is gone after thirty of its quarantines.
+    let gc = Log::start("gc", b.objects(), LogConfig { quarantine: Duration::from_millis(20), ..quick() }).await.unwrap();
     for _ in 0..6 {
         tokio::time::sleep(Duration::from_millis(250)).await;
-        three.collect_garbage().await.unwrap();
+        gc.collect_garbage().await.unwrap();
     }
     assert_eq!(b.objects().list("dblog/seg/").await.unwrap(), []);
     slow.hold(None);

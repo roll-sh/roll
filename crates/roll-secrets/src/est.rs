@@ -552,6 +552,7 @@ impl Secrets {
         };
         let client_cert = n.client_cert;
         let client_issuer = n.client_issuer;
+        caller.need_fresh_at("making an EST binding, whose password gets certificates,", "in this project")?;
         let made: Vec<(String, Value, Vec<u8>)> = (0..count)
             .map(|_| {
                 let id = names::new_id("est", 20);
@@ -633,9 +634,10 @@ impl Secrets {
 
     /// Change a binding (admin, audited, a row per change): whether its reenrolls renew onto the
     /// same key only, and whether it takes requests only through a TLS proxy the CA trusts
-    /// (turning that off is the admin's explicit act, from their signed-in session with a recent
-    /// sign-in where the project asks: it turned on by itself, or was chosen; and it stays off, a
-    /// request through a proxy never turning it on again). Its next request follows it.
+    /// (turning that off is the admin's explicit act, from their signed-in session: it turned on by
+    /// itself, or was chosen; and it stays off, a
+    /// request through a proxy never turning it on again). Turning either off lets the password do more, so a session
+    /// proves who it is; turning one on never asks. Its next request follows it.
     pub fn edit_est_binding(&self, project: &str, ca: &str, id: &str, e: EditBinding, caller: &Caller) -> Result<Binding> {
         caller.need(Action::Admin, &Scope::project(project))?;
         if e.renew_same_key.is_none() && e.proxied_only.is_none() {
@@ -646,7 +648,10 @@ impl Secrets {
         if e.proxied_only == Some(false) {
             let what = "letting an EST binding take requests straight to roll, with its password as the only proof";
             self.needs_session_at(caller, &format!("/dashboard/projects/{project}/secrets?tab=credentials"), what)?;
-            caller.need_fresh(project, None, what)?;
+            caller.need_fresh_at(what, "in this project")?;
+        }
+        if e.renew_same_key == Some(false) {
+            caller.need_fresh_at("letting an EST binding renew onto a new key", "in this project")?;
         }
         let now = self.db.now_ms()?;
         self.db.write(|c| {

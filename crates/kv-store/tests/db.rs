@@ -497,6 +497,84 @@ async fn what_was_dropped_goes_though_nothing_follows() {
     }
 }
 
+/// A neighbour's hung upload has all the memory to write tables with, just when a database has to go to another
+/// node. It goes without writing them: nothing is lost, the next wake writes them once, and after that waking
+/// to read writes nothing.
+#[tokio::test(start_paused = true)]
+async fn a_close_doesnt_wait_for_a_neighbours_upload() {
+    let bucket = Bucket::new(1, Faults::default());
+    // (Any flush takes all of its part.)
+    let (log, store) = node(&bucket, StoreOptions { work_bytes: 64 << 10, ..Default::default() }).await;
+    let mut dbs = Vec::new();
+    for id in ["mysql/stuck", "mysql/well"] {
+        store.create(id, DAY).await.unwrap();
+        let db = store.open(id).await.unwrap();
+        fill(&db, 3000).await;
+        dbs.push(db);
+    }
+    let (well, stuck) = (dbs.pop().unwrap(), dbs.pop().unwrap());
+    bucket.hold(Some("mysql/stuck"));
+    tokio::spawn(async move { stuck.flush().await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let began = Instant::now();
+    well.close().await.unwrap();
+    assert!(began.elapsed() < Duration::from_secs(4), "{:?}", began.elapsed());
+    bucket.hold(None);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let mut puts = Vec::new();
+    for _ in 0..3 {
+        let before = log.stats().puts;
+        let db = store.open("mysql/well").await.unwrap();
+        assert_eq!(all(&begin(&db)).await.len(), 3000);
+        db.close().await.unwrap();
+        puts.push(log.stats().puts - before);
+    }
+    assert!(puts[0] > 0 && puts[1..] == [0, 0], "writes of three wakes that only read: {puts:?}");
+}
+
+/// How large an open database is: right after a commit, once it's in tables, and after a drop, near what is stored
+/// in the end; and nobody has to be asked.
+#[tokio::test]
+async fn an_open_database_knows_its_size() {
+    let bucket = Bucket::new(1, Faults::default());
+    let (log, store) = node(&bucket, StoreOptions::default()).await;
+    store.create("mysql/a", Duration::ZERO).await.unwrap();
+    let db = store.open("mysql/a").await.unwrap();
+    assert_eq!(db.size_now(), 0);
+    // 500 KB in small rows, and 400 KB in large values.
+    fill(&db, 5000).await;
+    let tx = begin(&db);
+    for n in 0..4 {
+        tx.load(key(100_000 + n), Some(noise(n, 100_000))).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    let gets = log.stats();
+    let near = |n: u64| (850_000..1_050_000).contains(&n);
+    assert!(near(db.size_now()), "in memory: {}", db.size_now());
+    // Another table that is dropped before it was ever written out.
+    let tx = begin(&db);
+    for n in 0..1000u32 {
+        tx.load([&[2u8][..], &n.to_be_bytes()].concat().into(), Some(noise(n, 1000))).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    assert!(db.size_now() > 1_800_000, "with it: {}", db.size_now());
+    let tx = begin(&db);
+    tx.drop_range(&Span::prefix(vec![2])).unwrap();
+    tx.commit().await.unwrap();
+    assert!(near(db.size_now()), "without it: {}", db.size_now());
+    db.flush().await.unwrap();
+    assert!(near(db.size_now()), "in tables: {}", db.size_now());
+    assert_eq!(log.stats().gets, gets.gets);
+    db.close().await.unwrap();
+    let stored = log.stored_bytes("mysql/a").await.unwrap().0;
+    let db = store.open("mysql/a").await.unwrap();
+    assert!(db.size_now().abs_diff(stored) < 50_000, "{} now, {stored} stored", db.size_now());
+    let tx = begin(&db);
+    tx.drop_range(&index()).unwrap();
+    tx.commit().await.unwrap();
+    assert!(db.size_now() < 20_000, "after a drop: {}", db.size_now());
+}
+
 /// A dropped table's counter goes with it, whoever still counts on; and it stays if that was undone.
 #[tokio::test]
 async fn a_dropped_tables_counter_goes() {

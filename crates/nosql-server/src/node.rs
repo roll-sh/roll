@@ -356,6 +356,12 @@ impl Node {
         self.transitions.lock().entry(id.to_string()).or_default().clone()
     }
 
+    /// Waits until nobody is loading or unloading a database. A load that begins after this reads
+    /// what the catalog says now.
+    pub async fn settled(&self, id: &str) {
+        drop(self.transition_lock(id).lock_owned().await);
+    }
+
     pub fn loaded(&self) -> Vec<Arc<Loaded>> {
         self.dbs.lock().values().cloned().collect()
     }
@@ -475,7 +481,12 @@ impl Node {
                 return Err(e);
             }
         };
-        db.set_read_only(spec.read_only);
+        // Opening takes a while. Whoever waits for it mustn't read a column that was hidden meanwhile,
+        // nor write to what was made read-only; the rest of a change is given to the open database by
+        // whoever makes it ([`Node::settled`]).
+        let now = self.lookup(&spec.id).await.unwrap_or_else(|| spec.clone());
+        db.set_masking(now.config.masking.clone());
+        db.set_read_only(now.read_only);
         self.set_idle_timeout(&spec.id, spec.idle_timeout);
         let metrics = self.metrics_of(&spec.id);
         Metrics::add(&metrics.loads, 1);

@@ -21,7 +21,7 @@
 
 use crate::codec::{decode_update, encode_update};
 use crate::log::{Durability, SegmentSink, Shipper, decode_payload, read_segment, to_its_end};
-use crate::manifest::{self, Fenced, Manifest, SegRef, TableEntry, TableId};
+use crate::manifest::{self, Fenced, Manifest, SegRef, TableId};
 use crate::memory::{DbMemory, DbMemoryStats};
 use crate::model::PartitionUpdate;
 use crate::options::TableOptions;
@@ -81,6 +81,9 @@ pub struct Database {
     log: Mutex<LogState>,
     meta: Mutex<Meta>,
     write_lock: Arc<tokio::sync::Mutex<()>>,
+    /// The numbered copy of a stored manifest that couldn't be stored: it goes before the next
+    /// manifest, so there's one at most.
+    owed_version: Mutex<Option<Manifest>>,
     attach_lock: tokio::sync::Mutex<()>,
     tables: RwLock<HashMap<TableId, Arc<Table>>>,
     /// Replayed frames of tables not attached yet: `(lsn, update)`; base-log frames have lsn 0.
@@ -89,6 +92,8 @@ pub struct Database {
     /// The stored manifest may name no node (an unload got that far): one that names this node is
     /// stored before anything is written here again ([`Database::reopen`]).
     unnamed: AtomicBool,
+    /// Unloaded: the stored manifest is the next load's, or whoever makes the database again.
+    put_away: AtomicBool,
     weak: Weak<Database>,
     /// Its memtable memory ([`crate::memory`]).
     memory: Arc<DbMemory>,
@@ -148,7 +153,7 @@ async fn load_replay(objects: &pg_storage::Objects, m: &Manifest) -> Result<Repl
     let listed: HashSet<(String, u64)> = m.segments.iter().map(|s| (s.node.clone(), s.seq)).collect();
     let mut unlisted = HashSet::new();
     if let Some(node) = &m.node {
-        for (k, _) in objects.list(&format!("nosql/log/{node}/")).await? {
+        for (k, _) in objects.list(&manifest::log_prefix(node)).await? {
             if let Some(seq) = manifest::segment_seq(&k)
                 && seq > m.after_seq
                 && !listed.contains(&(node.clone(), seq))
@@ -221,11 +226,17 @@ impl Database {
             Some((m, v)) => (m, Some(v)),
             None => (Manifest::new(id), None),
         };
+        // Frames of an earlier stay here still in the buffer go to the log now: the replay finds them
+        // if this node still had the database then, and never mixes them with the ones to come.
+        if shipper.holds(&m.stream) {
+            shipper.flush().await?;
+        }
         // Claim it first: from here on the last owner can't write its manifest, so the segments
         // it shipped are all listed below (and a `sync` write it acknowledged among them). The
         // last owner stays in `node` until the replay is recorded, so a failed open loses
         // nothing for the next one.
         m.fence += 1;
+        m.opening = Some(format!("{:032x}", rand::random::<u128>()));
         // One made (or written) by a server from before the mark: its history begins with what it
         // holds, since that was written. That gets a numbered version of its own.
         let begins = cfg.structure_only && m.structure.is_none() && m.written_ms > 0;
@@ -251,11 +262,13 @@ impl Database {
             log: Mutex::new(LogState { next_lsn, in_flight: BTreeSet::new() }),
             meta: Mutex::new(Meta { m, dirty: true }),
             write_lock: Default::default(),
+            owed_version: Default::default(),
             attach_lock: tokio::sync::Mutex::new(()),
             tables: RwLock::new(HashMap::new()),
             pending: Mutex::new(replay.pending),
             closed: AtomicBool::new(false),
             unnamed: AtomicBool::new(false),
+            put_away: AtomicBool::new(false),
             weak: weak.clone(),
             memory,
             default_memtable_space,
@@ -457,14 +470,35 @@ impl Database {
             return Err(Fenced { db: self.id.clone() }.into());
         }
         let covered = self.shipper.stored_generation();
-        let current = self.env.objects.version(&manifest::manifest_key(&self.id)).await?;
-        let mine = self.etag.lock().clone();
-        if current.as_ref().map(|v| &v.e_tag) != mine.as_ref().map(|v| &v.e_tag) {
+        if !self.owns_stored_manifest().await? {
             self.fence_off();
             return Err(Fenced { db: self.id.clone() }.into());
         }
         self.confirmed.fetch_max(covered, Ordering::SeqCst);
         Ok(())
+    }
+
+    /// Whether the stored manifest is the one this node wrote. Called with `write_lock` held.
+    async fn owns_stored_manifest(&self) -> Result<bool> {
+        let current = self.env.objects.version(&manifest::manifest_key(&self.id)).await?;
+        let mine = self.etag.lock().clone();
+        Ok(current.map(|v| v.e_tag) == mine.map(|v| v.e_tag) || self.find_own_manifest().await?)
+    }
+
+    /// Whether the stored manifest is this node's after all, noting its version. Storage can keep a
+    /// write whose answer is lost (a timeout, a broken connection); the manifest then has a version
+    /// this node doesn't know. It carries this opening's random [`Manifest::opening`], which
+    /// whoever opens, restores or remakes the database, or gives it a login, replaces. `fence` can't tell: it starts
+    /// again with a database made anew. Called with `write_lock` held.
+    async fn find_own_manifest(&self) -> Result<bool> {
+        let opening = self.meta.lock().m.opening.clone();
+        let Some((m, v)) = manifest::read_manifest_versioned(&self.env.objects, &self.id).await? else { return Ok(false) };
+        if m.opening.is_none() || m.opening != opening {
+            return Ok(false);
+        }
+        tracing::info!(db = self.id, "a manifest write whose answer was lost had gone through");
+        *self.etag.lock() = Some(v);
+        Ok(true)
     }
 
     fn log_frame(&self, payload: &[u8]) -> (u64, u64) {
@@ -544,7 +578,7 @@ impl Database {
     }
 
     async fn write_manifest_now(self: Arc<Self>, history: bool, _turn: OwnedMutexGuard<()>) -> Result<()> {
-        if self.is_fenced() {
+        if self.is_fenced() || self.put_away.load(Ordering::SeqCst) {
             return Err(Fenced { db: self.id.clone() }.into());
         }
         let w = self.low_watermark_now();
@@ -556,7 +590,7 @@ impl Database {
             let mut meta = self.meta.lock();
             meta.m.next_lsn = next_lsn;
             for t in &tables {
-                if t.memtables_empty()
+                if t.all_recorded()
                     && let Some(e) = meta.m.tables.get_mut(&t.id)
                 {
                     e.flushed_lsn = e.flushed_lsn.max(w.saturating_sub(1));
@@ -576,12 +610,24 @@ impl Database {
             meta.dirty = false;
             meta.m.clone()
         };
-        let expected = self.etag.lock().clone();
+        let swap = || async {
+            let expected = self.etag.lock().clone();
+            manifest::swap_manifest(&self.env.objects, &self.id, &m, false, expected.as_ref()).await
+        };
         let stored = async {
-            let v = manifest::swap_manifest(&self.env.objects, &self.id, &m, false, expected.as_ref()).await?;
+            // Not beside another owner's: a branch that was reset would have a state from before again.
+            if self.owed_version.lock().is_some() && !self.owns_stored_manifest().await? {
+                return Err(Fenced { db: self.id.clone() }.into());
+            }
+            self.store_owed_version().await?;
+            let v = match swap().await {
+                Err(e) if manifest::is_fenced(&e) && self.find_own_manifest().await? => swap().await?,
+                r => r?,
+            };
             *self.etag.lock() = Some(v);
             if history {
-                manifest::put_version(&self.env.objects, &self.id, &m).await?;
+                *self.owed_version.lock() = Some(m.clone());
+                self.store_owed_version().await?;
             }
             Ok(())
         };
@@ -598,6 +644,13 @@ impl Database {
                 Err(e)
             }
         }
+    }
+
+    async fn store_owed_version(&self) -> Result<()> {
+        let Some(m) = self.owed_version.lock().clone() else { return Ok(()) };
+        manifest::put_version(&self.env.objects, &self.id, &m).await?;
+        *self.owed_version.lock() = None;
+        Ok(())
     }
 
     pub(crate) fn is_dirty(&self) -> bool {
@@ -638,7 +691,10 @@ impl Database {
         {
             return Err(e);
         }
-        // Everything is stored, or another node owns it now: there's nothing left to write here.
+        // Everything is stored, or another node owns it now: there's nothing left to write here, not
+        // even for a writer that found the database loaded. One that's waiting goes first.
+        let _w = self.write_lock.lock().await;
+        self.put_away.store(true, Ordering::SeqCst);
         self.forget();
         Ok(())
     }
@@ -728,26 +784,24 @@ impl Database {
         Ok(out)
     }
 
-    /// Record bulk-loaded tables' SSTables in one manifest version ([`crate::ingest`]): per
-    /// table its new SSTable list and whether its earlier contents were replaced (then its
-    /// frames so far are never replayed again).
-    pub(crate) async fn record_ingest(&self, changes: Vec<(TableId, Vec<manifest::SstRef>, bool)>) -> Result<()> {
-        let flushed = self.low_watermark_now().saturating_sub(1);
+    /// Record what changed in some tables in one manifest version. [`Change::Replaced`]: the frames
+    /// so far are never replayed into the table again.
+    pub(crate) async fn record_tables(&self, changes: &[(&Table, Change)]) -> Result<()> {
+        // Before the tables are looked at: what's below it is in them by then.
+        let watermark = self.low_watermark_now();
+        let now = self.env.now_ms();
+        let mut noted = false;
         {
             let mut meta = self.meta.lock();
-            let now = self.env.now_ms();
-            for (id, sstables, replaced) in changes {
-                if meta.m.dropped.contains(&id) {
-                    continue;
-                }
-                let e: &mut TableEntry = meta.m.tables.entry(id).or_default();
-                e.sstables = sstables;
-                if replaced {
-                    e.flushed_lsn = e.flushed_lsn.max(flushed);
-                    e.base_done = true;
-                    e.truncated_ms = Some(now);
+            for (t, change) in changes {
+                if !meta.m.dropped.contains(&t.id) {
+                    t.note_in(meta.m.tables.entry(t.id).or_default(), *change, watermark, now);
+                    noted = true;
                 }
             }
+        }
+        if !noted {
+            return Ok(());
         }
         self.write_manifest(true).await
     }
@@ -797,10 +851,6 @@ impl TableHost for Database {
         self.config().durability == Durability::Sync
     }
 
-    fn low_watermark(&self) -> u64 {
-        self.low_watermark_now()
-    }
-
     fn admit(&self) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let timeout = self.env.write_timeout;
@@ -810,27 +860,7 @@ impl TableHost for Database {
         })
     }
 
-    fn table_changed(&self, table: TableId, change: Change) -> BoxFuture<'_, Result<()>> {
-        Box::pin(async move {
-            {
-                let mut meta = self.meta.lock();
-                if meta.m.dropped.contains(&table) {
-                    return Ok(());
-                }
-                let now = self.env.now_ms();
-                let e: &mut TableEntry = meta.m.tables.entry(table).or_default();
-                e.sstables = change.sstables;
-                if let Some(f) = change.flushed_lsn {
-                    e.flushed_lsn = e.flushed_lsn.max(f);
-                }
-                if change.base_done {
-                    e.base_done = true;
-                }
-                if change.truncated {
-                    e.truncated_ms = Some(now);
-                }
-            }
-            self.write_manifest(true).await
-        })
+    fn table_changed<'a>(&'a self, table: &'a Table, change: Change) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move { self.record_tables(&[(table, change)]).await })
     }
 }

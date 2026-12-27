@@ -361,6 +361,13 @@ pub struct CheckRunRequest {
     pub actions: Option<Vec<CheckAction>>,
 }
 
+/// A check run to make, or (`id`, GraphQL's) to bring up to date: [`crate::Client::check_runs`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckRunWrite {
+    pub id: Option<String>,
+    pub run: CheckRunRequest,
+}
+
 /// A button on a check run: its label (20 characters), description (40) and identifier (20).
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct CheckAction {
@@ -444,6 +451,40 @@ pub struct Workflow {
     /// `active`, `disabled_manually`…
     #[serde(default)]
     pub state: Option<String>,
+}
+
+/// One run of a workflow, as far as roll reads it.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct WorkflowRun {
+    pub id: u64,
+    #[serde(default)]
+    pub event: Option<String>,
+    /// The branch (or tag) it runs for: a pull request's own, in [`WorkflowRun::head_repository`].
+    #[serde(default)]
+    pub head_branch: Option<String>,
+    /// Whose code it is: a fork, for a pull request from one. `None` once that's deleted.
+    #[serde(default)]
+    pub head_repository: Option<HeadRepository>,
+    /// Empty for a fork's pull request.
+    #[serde(default)]
+    pub pull_requests: Vec<RunPullRequest>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct HeadRepository {
+    pub full_name: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct RunPullRequest {
+    #[serde(default)]
+    pub base: Option<RunBase>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct RunBase {
+    #[serde(rename = "ref")]
+    pub name: String,
 }
 
 /// A deployment environment.

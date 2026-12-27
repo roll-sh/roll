@@ -168,6 +168,8 @@ async fn foreign_keys_hold_through_cascades_and_circles() {
 async fn altered_tables_keep_their_rows() {
     let s = Server::start().await;
     let mut c = s.connect(Some("test")).await;
+    // The client is told of a negative number it gave, as its bits are.
+    assert_eq!(c.run("CREATE TABLE low (id INT AUTO_INCREMENT PRIMARY KEY); INSERT INTO low VALUES (-5)").await.lines().last(), Some("ok 1 id 18446744073709551611"));
     c.run("CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, a INT, b VARCHAR(10)); INSERT INTO t (a, b) VALUES (1, 'x'), (2, NULL)").await;
     for (sql, rows) in [
         ("ADD c INT NOT NULL DEFAULT 7 AFTER id", "1|7|1|x\n2|7|2|NULL"),
@@ -1306,4 +1308,119 @@ async fn numbers_of_rows_go_on_after_a_copy() {
     assert_eq!(c.run("SELECT COUNT(*) FROM t; SELECT COUNT(*) FROM o").await, "9\n5");
     c.run("CREATE TEMPORARY TABLE x (v INT, w INT); INSERT INTO x VALUES (1, 1), (2, 2); ALTER TABLE x MODIFY w BIGINT").await;
     assert_eq!(c.run("REPLACE INTO x VALUES (3, 3); SELECT v FROM x ORDER BY v").await, "ok 1\n1\n2\n3");
+}
+
+/// What 8.4.13 answers. A row that is its own parent holds itself.
+#[tokio::test]
+async fn a_row_that_refers_to_itself() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    for (rule, sql, left) in [
+        ("", "DELETE FROM s WHERE id = 1", "1451"), ("", "DELETE FROM s", "1451"), ("", "DELETE FROM s ORDER BY id DESC", "1451"), ("ON DELETE NO ACTION", "DELETE FROM s WHERE id = 1", "1451"),
+        ("", "UPDATE s SET id = 9 WHERE id = 1", "1451"), ("", "UPDATE s SET id = 9, up = 9 WHERE id = 1", "1451"), ("ON UPDATE CASCADE", "UPDATE s SET id = 9, up = 9 WHERE id = 1", "1451"),
+        ("", "REPLACE INTO s VALUES (1, NULL)", "1451"), ("", "UPDATE s SET up = NULL WHERE id = 1", "1:-,2:-,3:2"),
+        ("ON DELETE CASCADE", "DELETE FROM s WHERE id = 1", "2:-,3:2"), ("ON DELETE SET NULL", "DELETE FROM s WHERE id = 1", "2:-,3:2"), ("ON DELETE CASCADE", "DELETE FROM s", "NULL"),
+        ("ON DELETE CASCADE", "UPDATE s SET id = 9 WHERE id = 1", "1451"), ("ON DELETE SET NULL", "REPLACE INTO s VALUES (1, 1)", "1:1,2:-,3:2"),
+    ] {
+        c.run(&format!("DROP TABLE IF EXISTS s; CREATE TABLE s (id INT PRIMARY KEY, up INT, FOREIGN KEY (up) REFERENCES s (id) {rule}); INSERT INTO s VALUES (1, 1), (2, NULL), (3, 2)")).await;
+        let said = c.run(sql).await;
+        let now = c.run("SELECT GROUP_CONCAT(id, ':', IFNULL(up, '-') ORDER BY id) FROM s").await;
+        if left == "1451" {
+            assert!(said.starts_with("1451 ") && now == "1:1,2:-,3:2", "{rule} {sql}: {said}, {now}");
+        } else {
+            assert_eq!(now, left, "{rule} {sql}: {said}");
+        }
+    }
+    // By a cascade from elsewhere.
+    c.run("CREATE TABLE p (id INT PRIMARY KEY); CREATE TABLE c (id INT PRIMARY KEY, p INT, up INT, FOREIGN KEY (p) REFERENCES p (id) ON DELETE CASCADE, FOREIGN KEY (up) REFERENCES c (id)); INSERT INTO p VALUES (1); INSERT INTO c VALUES (1, 1, 1), (2, 1, NULL)").await;
+    assert!(c.run("DELETE FROM p").await.starts_with("1451 "));
+}
+
+/// What 8.4.13 answers: days that aren't there, lists of several types, and one collation for all of a list.
+#[tokio::test]
+async fn numbers_and_lists_beside_dates_and_texts() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, d DATE, t DATETIME, ts TIMESTAMP NULL); INSERT INTO t VALUES (1, '1999-12-31', '1999-12-31', '1999-12-31'), (2, '2024-02-29', '2024-02-29', '2024-02-29'), (3, '2024-02-29', '2024-02-29 12:00', '2024-02-29 12:00'), (4, '2024-03-01', '2024-03-01', '2024-03-01'), (5, '2036-12-31', '2036-12-31 23:59:59', '2036-12-31 23:59:59'), (6, NULL, NULL, NULL)").await;
+    c.run("CREATE TABLE b (id INT, b VARCHAR(5) COLLATE utf8mb4_bin, c VARCHAR(5)); INSERT INTO b VALUES (1, 'b', 'b'), (2, 'B', 'B'), (3, 'x', 'x')").await;
+    for key in ["", "ALTER TABLE t ADD KEY (d), ADD KEY (t)"] {
+        c.run(key).await;
+        for (filter, is) in [
+            ("d < 20240230", "1,2,3"), ("t < 20240230", "1,2,3"), ("ts < 20240230", "NULL"), ("d < 20240230000000", "1,2,3"), ("ts < 20240230000000", "1,2,3"), ("d < 20240229250000", "1,2,3,4,5"), ("t < 240230", "1,2,3"),
+            ("t < 20241301", "NULL"), ("d < 20241301", "1,2,3,4"), ("20240230 > t", "1,2,3"), ("20240230 <= t", "4,5"), ("t >= 20240230", "4,5"), ("t > 20240230", "4,5"), ("t <= 20240230", "1,2,3"), ("t <> 20240230", "1,2,3,4,5"), ("t = 20240230", "NULL"),
+            ("t BETWEEN 20240230 AND 20250101", "4"), ("t BETWEEN 20240101 AND 20240230", "2,3"), ("d BETWEEN 20240230000000 AND 20250101", "4"), ("t NOT BETWEEN 20240101 AND 20240230", "1,4,5"),
+            ("t IN ('2023-12-31', 20240301)", "NULL"), ("t IN (20240301, TIMESTAMP'2023-12-31 00:00:00')", "NULL"), ("t IN (20240301000000, 'x')", "4"), ("d IN ('2023-12-31', 20240229120000)", "NULL"), ("d IN ('2023-12-31', 20240229)", "2,3"),
+            ("t IN (20240301, 20240230)", "4"), ("t IN (20240301, 5)", "NULL"), ("t IN (20240301, NULL)", "NULL"), ("t IN (20240301, 20240229120000)", "3,4"), ("t IN (20240301, '2024-02-29 12:00:00')", "3"), ("t NOT IN ('2023-12-31', 20240301)", "1,2,3,4,5"),
+            ("CASE t WHEN 20240301 THEN 1 WHEN '2024-02-29' THEN 1 END", "2"), ("CASE d WHEN 20240301 THEN 1 WHEN '2024-02-29' THEN 1 END", "2,3,4"),
+        ] {
+            assert_eq!(c.run(&format!("SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE {filter}")).await, is, "{filter} {key}");
+        }
+    }
+    for (filter, is) in [
+        ("'b' IN ('zz', 'B', b)", "1"), ("'b' IN ('B', c)", "1,2,3"), ("'b' NOT IN ('B', b)", "2,3"), ("c IN ('B', 'b')", "1,2"), ("'b' IN ('B', b, 3)", "1"), ("('b', 1) IN (('B', 1), (b, 1))", "1,2,3"),
+        ("CASE 'b' WHEN 'B' THEN 1 WHEN b THEN 1 END", "1"), ("CASE 'b' WHEN 'B' THEN 1 ELSE 0 END", "1,2,3"), ("CASE c WHEN 'B' THEN 1 WHEN b THEN 1 END", "1,2,3"),
+    ] {
+        assert_eq!(c.run(&format!("SELECT GROUP_CONCAT(id ORDER BY id) FROM b WHERE {filter}")).await, is, "{filter}");
+    }
+    c.run("CREATE TABLE e (i INT, c INT); CREATE TABLE f LIKE e; INSERT INTO f VALUES (1, 0)").await;
+    assert_eq!(c.run("UPDATE e SET c = 1 WHERE i IN (9, 'x')").await, "ok 0");
+    for sql in ["UPDATE e SET c = 1 WHERE i IN ('x', '9')", "UPDATE f SET c = 1 WHERE i IN (9, 'x')"] {
+        assert_eq!(c.run(sql).await, "1292 Truncated incorrect DOUBLE value: 'x'", "{sql}");
+    }
+}
+
+/// What 8.4.13 does: an argument that nothing hangs on isn't evaluated, so nothing of it fails or is written.
+#[tokio::test]
+async fn calls_stop_where_the_answer_is_known() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE two (a INT); INSERT INTO two VALUES (1), (2); CREATE TABLE one (a INT); INSERT INTO one VALUES (5); CREATE TABLE seen (n INT)").await;
+    c.run("CREATE FUNCTION w(x INT) RETURNS INT MODIFIES SQL DATA BEGIN INSERT INTO seen VALUES (x); RETURN x; END").await;
+    let (one, two, null) = ("(SELECT a FROM one)", "(SELECT a FROM two)", "(SELECT NULL FROM one)");
+    let many = "1242 Subquery returns more than 1 row";
+    for (call, is) in [
+        (format!("COALESCE({one}, {two})"), "5"), (format!("COALESCE({null}, {one}, {two})"), "5"), (format!("IFNULL({one}, {two})"), "5"), (format!("IF({one}, {one}, {two})"), "5"), (format!("IF({null}, {two}, {one})"), "5"),
+        (format!("CASE WHEN {one} THEN 1 WHEN {two} THEN 2 END"), "1"), (format!("{null} AND {two}"), many), (format!("0 AND {two}"), "0"), (format!("{one} OR {two}"), "1"), (format!("ELT({one} - 4, {one}, {two})"), "5"), (format!("ELT(9, {one}, {two})"), "NULL"),
+        (format!("CONCAT({null}, {two})"), "NULL"), (format!("{null} + {two}"), many), (format!("{null} = {two}"), "NULL"), (format!("GREATEST({null}, {two})"), "NULL"), (format!("REPLACE({null}, {two}, 'a')"), "NULL"), (format!("{null} LIKE {two}"), "NULL"),
+        (format!("{null} XOR {two}"), "NULL"), (format!("JSON_ARRAY({null}, {two})"), many), (format!("COALESCE({null}, {two}, {one})"), many), (format!("IF('x', {two}, 7)"), "7"),
+    ] {
+        assert_eq!(c.run(&format!("SELECT {call}")).await, is, "{call}");
+    }
+    for (call, wrote) in [
+        ("COALESCE((SELECT w(1)), (SELECT w(2)))", "1"), ("COALESCE(w(1), w(2))", "1"), ("COALESCE((SELECT NULL FROM one), (SELECT w(2)), (SELECT w(3)))", "2"), ("IF(1, (SELECT w(1)), (SELECT w(2)))", "1"), ("ELT(1, w(1), w(2))", "1"),
+        ("CONCAT((SELECT NULL FROM one), (SELECT w(2)))", "NULL"), ("(SELECT NULL FROM one) + (SELECT w(2))", "2"), ("(SELECT w(0)) AND (SELECT w(2))", "0"), ("(SELECT w(1)) + (SELECT w(2)) + (SELECT w(3))", "1,2,3"),
+    ] {
+        c.run(&format!("TRUNCATE seen; SELECT {call}")).await;
+        assert_eq!(c.run("SELECT GROUP_CONCAT(n ORDER BY n) FROM seen").await, wrote, "{call}");
+    }
+    assert_eq!(c.run("SELECT IF('x', 1, 2)").await, "2");
+    assert_eq!(c.run("SHOW WARNINGS").await, "Warning|1292|Truncated incorrect DOUBLE value: 'x'");
+}
+
+/// Storage that an account may not have more of: what would take more says so, and all that reads or makes room
+/// goes on, in a transaction from before too.
+#[tokio::test]
+async fn a_full_database_reads_and_makes_room() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, v INT); INSERT INTO t VALUES (1, 1), (2, 2), (3, 3); CREATE TABLE u LIKE t; CREATE TABLE r (id INT) PARTITION BY HASH (id) PARTITIONS 2; INSERT INTO r VALUES (1), (2)").await;
+    assert_eq!(c.run("BEGIN; INSERT INTO t VALUES (4, 4)").await, "ok 0\nok 1");
+    s.engine.may_grow(false);
+    for (sql, table) in [
+        ("INSERT INTO t VALUES (5, 5)", "t"), ("REPLACE INTO t VALUES (1, 5)", "t"), ("INSERT INTO u SELECT * FROM t", "u"), ("UPDATE t SET v = 0", "t"), ("INSERT INTO t VALUES (1, 1) ON DUPLICATE KEY UPDATE v = 9", "t"),
+    ] {
+        assert_eq!(c.run(sql).await, format!("1114 The table '{table}' is full"), "{sql}");
+    }
+    assert_eq!(c.run("DELETE FROM t WHERE id = 3; COMMIT; SELECT SUM(id) FROM t").await, "ok 1\nok 0\n7");
+    for (sql, table) in [
+        ("CREATE TABLE w SELECT * FROM t", "w"), ("ALTER TABLE t ADD KEY (v)", "t"), ("CREATE INDEX v ON t (v)", "t"), ("ALTER TABLE t MODIFY v BIGINT", "t"), ("ALTER TABLE r COALESCE PARTITION 1", "r"),
+    ] {
+        assert_eq!(c.run(sql).await, format!("1114 The table '{table}' is full"), "{sql}");
+    }
+    for sql in ["CREATE TABLE fresh (id INT)", "ALTER TABLE t ADD n INT", "ALTER TABLE t DROP n", "ALTER TABLE t RENAME TO t9", "TRUNCATE t9", "ALTER TABLE r TRUNCATE PARTITION p0", "DROP TABLE t9, u", "CREATE USER x", "SELECT COUNT(*) FROM r"] {
+        let said = c.run(sql).await;
+        assert!(!said.starts_with("1114"), "{sql}: {said}");
+    }
+    s.engine.may_grow(true);
+    assert_eq!(c.run("INSERT INTO fresh VALUES (1); CREATE INDEX i ON fresh (id)").await, "ok 1\nok 0");
 }

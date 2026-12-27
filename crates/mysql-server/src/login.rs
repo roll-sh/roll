@@ -69,6 +69,8 @@ impl<E: Engine> Node<E> {
     /// `None`: it couldn't, and was told why. Give what comes back to [`Node::serve`], here or on
     /// the database's owner.
     pub async fn accept(self: &Arc<Self>, io: Io, peer: SocketAddr, tls: Option<&TlsAcceptor>) -> Option<(Io, Resume)> {
+        // An IPv4 client is one, whichever socket it came to.
+        let peer = SocketAddr::new(peer.ip().to_canonical(), peer.port());
         let mut io = Some(io);
         let mut greeted = None;
         // Its own allocation: a login takes far more room than the connection does later.
@@ -216,7 +218,8 @@ impl<E: Engine> Node<E> {
         if !auth::check(&verifier, nonce, &answer) {
             return Err(no(true));
         }
-        let account = account.ok_or_else(|| no(true))?;
+        let mut account = account.ok_or_else(|| no(true))?;
+        account.who = self.catalog.payer(db).await;
         wire.output.packets.packet(|o| o.extend_from_slice(auth::FAST_OK));
         Ok(account)
     }

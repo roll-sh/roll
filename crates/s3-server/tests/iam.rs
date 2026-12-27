@@ -329,6 +329,65 @@ async fn accounts_buckets_and_cross_account_access() {
     altc.get_bucket_acl().bucket("shared").send().await.unwrap();
 }
 
+/// A policy for a user, a group, a role or to attach that asks what roll can't answer isn't saved,
+/// nor a role's trust, and the answer says which condition it is.
+#[tokio::test]
+async fn an_identity_policy_roll_cant_decide_isnt_saved() {
+    let e = env().await;
+    let root = Creds::root();
+    let account = e.t.store.account_id();
+    let doc = |effect: &str, action: &str, condition: serde_json::Value| json!({"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "*", "Resource": "*"}, {"Effect": effect, "Action": action, "Resource": "*", "Condition": condition}]}).to_string();
+    let trust = |condition: serde_json::Value| json!({"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": {"AWS": account}, "Action": ["sts:AssumeRole", "sts:TagSession"], "Condition": condition}]}).to_string();
+    let plain = trust(json!({"StringEquals": {"sts:ExternalId": "partner-123"}, "ForAllValues:StringEquals": {"aws:TagKeys": "team"}}));
+    root.ok(&e, &[("Action", "CreateUser"), ("UserName", "ann")]).await;
+    root.ok(&e, &[("Action", "CreateGroup"), ("GroupName", "crew")]).await;
+    root.ok(&e, &[("Action", "CreateRole"), ("RoleName", "job"), ("AssumeRolePolicyDocument", &plain)]).await;
+    let managed = tag(&root.ok(&e, &[("Action", "CreatePolicy"), ("PolicyName", "shared"), ("PolicyDocument", &doc("Deny", "s3:*", json!({"Bool": {"aws:SecureTransport": "false"}})))]).await, "Arn");
+
+    for (bad, says) in [
+        (doc("Allow", "s3:GetObject", json!({"StringNotEquals": {"aws:RequestedRegion": "eu-west-1"}})), "aws:RequestedRegion for S3 requests"),
+        (doc("Deny", "*", json!({"StringEquals": {"aws:RequestTag/team": "red"}})), "aws:RequestTag/team for S3 requests"),
+        (doc("Deny", "iam:CreateUser", json!({"StringNotEquals": {"iam:PermissionsBoundary": "x"}})), "iam:PermissionsBoundary for IAM calls"),
+        (doc("Deny", "s3:GetObject", json!({"DateLessThan": {"aws:CurrentTime": "soon"}})), "a date"),
+    ] {
+        for save in [
+            [("Action", "PutUserPolicy"), ("UserName", "ann"), ("PolicyName", "p")],
+            [("Action", "PutGroupPolicy"), ("GroupName", "crew"), ("PolicyName", "p")],
+            [("Action", "PutRolePolicy"), ("RoleName", "job"), ("PolicyName", "p")],
+            [("Action", "CreatePolicy"), ("PolicyName", "p"), ("Description", "")],
+            [("Action", "CreatePolicyVersion"), ("PolicyArn", managed.as_str()), ("SetAsDefault", "true")],
+        ] {
+            let mut params = save.to_vec();
+            params.push(("PolicyDocument", bad.as_str()));
+            let (status, body) = root.iam(&e, &params).await;
+            assert_eq!((status, error_code(&body).as_str()), (400, "MalformedPolicyDocument"), "{save:?}: {body}");
+            assert!(body.contains(says), "{save:?}: {body}");
+        }
+    }
+    let bad = trust(json!({"StringNotEquals": {"token.actions.githubusercontent.com:repository": "acme/other"}}));
+    for save in [[("Action", "CreateRole"), ("RoleName", "p"), ("AssumeRolePolicyDocument", bad.as_str())], [("Action", "UpdateAssumeRolePolicy"), ("RoleName", "job"), ("PolicyDocument", bad.as_str())]] {
+        let (status, body) = root.iam(&e, &save).await;
+        assert!(status == 400 && body.contains("token.actions.githubusercontent.com:repository for STS calls"), "{save:?}: {body}");
+    }
+    assert!(tags(&root.ok(&e, &[("Action", "ListUserPolicies"), ("UserName", "ann")]).await, "member").is_empty(), "nothing is saved");
+    assert_eq!(tags(&root.ok(&e, &[("Action", "ListPolicyVersions"), ("PolicyArn", &managed)]).await, "VersionId"), vec!["v1"]);
+
+    // What roll answers, and what only another service would ever be asked.
+    for (name, ok) in [
+        ("tags", doc("Allow", "sts:AssumeRole", json!({"StringEquals": {"aws:RequestTag/team": "red"}}))),
+        ("issuer", doc("Allow", "s3:*", json!({"StringEquals": {"keycloak/realms/a:sub": "x"}}))),
+        ("elsewhere", doc("Allow", "ec2:*", json!({"StringEquals": {"ec2:Region": "eu-west-1"}}))),
+        ("pass", doc("Allow", "iam:PassRole", json!({"StringEquals": {"iam:PassedToService": "lambda.amazonaws.com"}}))),
+        ("own-account", doc("Deny", "*", json!({"StringNotEquals": {"aws:ResourceAccount": account}}))),
+    ] {
+        root.ok(&e, &[("Action", "PutUserPolicy"), ("UserName", "ann"), ("PolicyName", name), ("PolicyDocument", &ok)]).await;
+    }
+    // The last one keeps her in her own account, where IAM and STS answer her.
+    let ann = access_key(&root.ok(&e, &[("Action", "CreateAccessKey"), ("UserName", "ann")]).await);
+    ann.ok(&e, &[("Action", "ListUsers")]).await;
+    ann.sts(&e.t).get_federation_token().name("bob").send().await.unwrap();
+}
+
 #[tokio::test]
 async fn iam_users_groups_and_policies() {
     let e = env().await;

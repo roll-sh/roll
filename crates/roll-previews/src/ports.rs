@@ -792,6 +792,11 @@ pub trait Source: Send + Sync {
     async fn change_called(&self, _repo: &str, _number: i64) -> anyhow::Result<Option<ChangeInfo>> {
         Ok(None)
     }
+    /// Whether change `id` is worth trying against main's preview unasked: roll code's receipt
+    /// doesn't call it low risk.
+    async fn risky(&self, _id: &str) -> bool {
+        false
+    }
     /// Where change `id` is shown: its merge request on its host, else its page in roll (`None`:
     /// not known here).
     async fn change_url(&self, _id: &str) -> Option<String> {

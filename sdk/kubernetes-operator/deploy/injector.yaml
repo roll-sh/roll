@@ -89,7 +89,7 @@ spec:
       securityContext: { runAsNonRoot: true, seccompProfile: { type: RuntimeDefault } }
       containers:
         - name: injector
-          image: "ghcr.io/roll-sh/roll-secrets-operator:0.1.0"
+          image: "ghcr.io/roll-sh/roll-secrets-operator:0.1.1"
           imagePullPolicy: IfNotPresent
           args: [inject]
           ports:
@@ -97,7 +97,7 @@ spec:
           env:
             - { name: ROLL_API_URL, value: "https://api.roll.example" }
             - { name: ROLL_INJECTOR_AUDIENCE, value: "https://api.roll.example" }
-            - { name: ROLL_INJECTOR_IMAGE, value: "ghcr.io/roll-sh/roll:0.1.0" }
+            - { name: ROLL_INJECTOR_IMAGE, value: "ghcr.io/roll-sh/roll:0.1.1" }
             - { name: ROLL_INJECTOR_CPU_REQUEST, value: "10m" }
             - { name: ROLL_INJECTOR_CPU_LIMIT, value: "" }
             - { name: ROLL_INJECTOR_MEMORY_REQUEST, value: "32Mi" }

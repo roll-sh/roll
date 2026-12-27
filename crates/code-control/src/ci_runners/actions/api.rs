@@ -1,0 +1,150 @@
+//! `/v1/code/owners/{owner}/ci/actions` (docs/code/http-api.md, "GitHub Actions on roll"): whether a GitHub
+//! organisation's `runs-on: roll` jobs run on roll's machines, turned on and off by those who
+//! manage the owner. And the calls of those machines, which take only their own token (`rlca_…`),
+//! looked up every time.
+
+use super::machines::Task;
+use super::{SIZES, store};
+use crate::api::Body;
+use crate::github::bindings;
+use crate::{Caller, Code, Error, Result};
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+type S = State<Arc<Code>>;
+
+pub fn routes(code: &Arc<Code>) -> Router<Arc<Code>> {
+    Router::new()
+        .route("/v1/code/owners/{owner}/ci/actions", get(show).put(set))
+        .route("/v1/code/ci/actions/machines/{machine}/task", post(task))
+        .route("/v1/code/ci/actions/machines/{machine}/done", post(done))
+        .merge(super::cache::routes(code))
+}
+
+async fn show(State(code): S, caller: Caller, Path(owner): Path<String>) -> Result<Json<Value>> {
+    let o = code.owner_or_404(&owner)?;
+    if !Code::manages(&caller, &o.id) {
+        return Err(Error::NotFound(format!("owner {owner}")));
+    }
+    view(&code, &o.id).await.map(Json)
+}
+
+async fn view(code: &Code, owner_id: &str) -> Result<Value> {
+    let missing = code.actions_missing();
+    let on = if missing.is_none() { store::on_of_owner(code.db.sql(), owner_id)? } else { Vec::new() };
+    let organisations: Vec<Value> = bindings::of_owner(code, owner_id)?
+        .into_iter()
+        .map(|b| {
+            let row = on.iter().find(|r| r.installation == b.installation_id && !r.going);
+            json!({
+                "installation_id": b.installation_id,
+                "account": b.account,
+                // GitHub shares runners between the repositories of an organisation only.
+                "organisation": b.account_type.as_deref() != Some("User"),
+                "on": row.is_some(),
+                "problem": row.and_then(|r| r.problem.clone()),
+            })
+        })
+        .collect();
+    let counts = store::counts(code.db.sql(), owner_id)?;
+    let sizes: Vec<Value> = SIZES
+        .iter()
+        .map(|(label, vcpus)| {
+            let (busy, starting) = counts.iter().find(|(l, ..)| l == label).map_or((0, 0), |(_, b, s)| (*b, *s));
+            json!({
+                "label": label,
+                "vcpus": vcpus,
+                "memory_gb": vcpus * crate::ci_runners::hosted::GB_PER_VCPU,
+                "nanos_per_minute": roll_billing::ci::price(i64::from(*vcpus) * 1000, 60_000),
+                "running": busy,
+                "starting": starting,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "available": missing.is_none(),
+        "unavailable_because": missing,
+        "organisations": organisations,
+        "sizes": sizes,
+        "vcpu_limit": code.ci_vcpu_limit(owner_id),
+        // Why its jobs wait at GitHub for now.
+        "refused_because": code.ci_refused(owner_id).map(|r| r.says()),
+        "waits_for_room": match code.sandbox_account(owner_id, None) {
+            Ok(account) => crate::ci_runners::share::jobs_wait(code.db.sql(), &account)?,
+            Err(_) => false,
+        },
+        "cache_bytes": if missing.is_none() { code.actions_cached(owner_id).await } else { 0 },
+        "cache_limit_bytes": ci_cache::OWNER_BYTES,
+    }))
+}
+
+/// `{"installation_id"?, "on"}`: the only organisation there is, unless one is named.
+async fn set(State(code): S, caller: Caller, Path(owner): Path<String>, Body(b): Body) -> Result<Json<Value>> {
+    let o = code.owner_or_404(&owner)?;
+    code.check_manages_owner(&caller, &o, "change GitHub Actions of")?;
+    if let Some(why) = code.actions_missing() {
+        return Err(Error::Unavailable(why.into()));
+    }
+    let on = b.get("on").and_then(Value::as_bool).ok_or_else(|| Error::Invalid("on is true or false".into()))?;
+    let bound = bindings::of_owner(&code, &o.id)?;
+    let chosen = match b.get("installation_id").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let id = v.as_u64().ok_or_else(|| Error::Invalid("installation_id is a number".into()))?;
+            bound.into_iter().find(|b| b.installation_id == id).ok_or_else(|| Error::NotFound(format!("GitHub installation {id} connected to {}", o.name)))?
+        }
+        None => {
+            let mut organisations = bound.into_iter().filter(|b| b.account_type.as_deref() != Some("User"));
+            match (organisations.next(), organisations.next()) {
+                (Some(b), None) => b,
+                (None, _) => return Err(Error::Conflict(format!("{} has no GitHub organisation connected: connect one first", o.name))),
+                _ => return Err(Error::Invalid(format!("{} has several GitHub organisations: say which, by installation_id", o.name))),
+            }
+        }
+    };
+    if on && chosen.account_type.as_deref() == Some("User") {
+        return Err(Error::Conflict(format!("{} is a personal account on GitHub, which can't share runners between its repositories: GitHub allows that for organisations", chosen.account)));
+    }
+    let by = caller.identity().unwrap_or_else(|| "someone".into());
+    code.db.write(|c| {
+        let changed = match on {
+            true => {
+                store::turn_on(c, chosen.installation_id, &o.id, &by)?;
+                true
+            }
+            false => store::turn_off(c, chosen.installation_id, &o.id)?,
+        };
+        if changed {
+            let what = if on { "ci.actions_on" } else { "ci.actions_off" };
+            crate::bots::audit(c, &o.id, None, &by, what, &json!({ "installation_id": chosen.installation_id, "account": chosen.account }))?;
+        }
+        Ok(())
+    })?;
+    view(&code, &o.id).await.map(Json)
+}
+
+// ── a machine's own calls ──
+
+fn token(headers: &HeaderMap) -> Result<&str> {
+    crate::ci_runners::api::bearer(headers).filter(|t| t.starts_with("rlca_")).ok_or(Error::Unauthorized)
+}
+
+/// What to run, once that's known: 204 to ask again, 401 when the machine isn't wanted any more.
+async fn task(State(code): S, Path(machine): Path<String>, headers: HeaderMap) -> Result<Response> {
+    Ok(match code.action_task(&machine, token(&headers)?).await? {
+        Task::Run(jit) => Json(json!({ "jit": jit })).into_response(),
+        Task::Wait => StatusCode::NO_CONTENT.into_response(),
+        Task::Gone => return Err(Error::Unauthorized),
+    })
+}
+
+/// Its runner ended, whatever GitHub says of it later: the machine goes now.
+async fn done(State(code): S, Path(machine): Path<String>, headers: HeaderMap) -> Result<StatusCode> {
+    let r = code.action_machine(&machine, token(&headers)?)?.ok_or(Error::Unauthorized)?;
+    code.finish_action(&r.id, code_sql::now_ms()).await;
+    Ok(StatusCode::NO_CONTENT)
+}

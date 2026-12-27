@@ -1,0 +1,301 @@
+> create function cf(int, int) returns int language plpgsql immutable as $$ begin return btint4cmp($1, $2); end $$
+-- CREATE FUNCTION
+
+> create operator class cf_ops for type int4 using btree as operator 1 <, operator 2 <=, operator 3 =, operator 4 >=, operator 5 >, function 1 cf(int, int)
+-- CREATE OPERATOR CLASS
+
+> create table pt (a int, b text) partition by range (a cf_ops)
+-- CREATE TABLE
+
+> create table p1 partition of pt for values from (0) to (10)
+-- CREATE TABLE
+
+> create table p2 partition of pt for values from (10) to (20)
+-- CREATE TABLE
+
+> create table pd partition of pt default
+-- CREATE TABLE
+
+> create table loose (a int, b text)
+-- CREATE TABLE
+
+> create table lt (a int) partition by list (a cf_ops)
+-- CREATE TABLE
+
+> create table l1 partition of lt for values in (1, 2)
+-- CREATE TABLE
+
+> create table l2 partition of lt for values in (3)
+-- CREATE TABLE
+
+> create table src (a int)
+-- CREATE TABLE
+
+> insert into src values (5), (12)
+-- INSERT 0 2
+
+> insert into pt values (1, 'a'), (12, 'b'), (30, 'c')
+-- INSERT 0 3
+
+> insert into lt values (1), (3)
+-- INSERT 0 2
+
+> create table w (i int, a int)
+-- CREATE TABLE
+
+> create function tries(q text) returns text language plpgsql as $$ begin execute q; return 'went through'; exception when others then return sqlstate || ' ' || sqlerrm; end $$
+-- CREATE FUNCTION
+
+> create function put(n int) returns text language plpgsql as $$ begin insert into pt values (n, 'f'); return 'put'; exception when others then insert into w values (n, 0); return sqlerrm; end $$
+-- CREATE FUNCTION
+
+> create function wrong(how text) returns setof text language plpgsql as $$ declare q text; begin
+>   execute format('create or replace function cf(int, int) returns int language plpgsql immutable as %L', 'begin ' || how || ' end');
+>   foreach q in array array['insert into pt values (5)', 'insert into pt select a from src', 'insert into lt values (2)', 'select from pt where a = 5', 'select from pt where a > 5', 'select from lt where a in (1, 3)', 'update pt set a = 15 where b = ''a''', 'delete from pt where a = 1', 'create table p3 partition of pt for values from (20) to (30)', 'create table p4 partition of pt for values from (30) to (20)', 'create table l3 partition of lt for values in (4)', 'alter table pt attach partition loose for values from (20) to (30)', 'explain select from pt where a = 5',
+>     'select 1', 'select from p1', 'insert into src values (7)', 'delete from src where a = 7', 'truncate loose', 'alter table pt add column c int', 'alter table pt drop column c', 'alter table pt rename to pt_', 'alter table pt_ rename to pt'] loop
+>     return next q || ': ' || tries(q); end loop; end $$
+-- CREATE FUNCTION
+
+> select * from wrong('return no_such_helper($1, $2);')
+wrong:text
+alter table pt add column c int: went through
+alter table pt attach partition loose for values from (20) to (30): 42883 function no_such_helper(integer, integer) does not exist
+alter table pt drop column c: went through
+alter table pt rename to pt_: went through
+alter table pt_ rename to pt: went through
+create table l3 partition of lt for values in (4): 42883 function no_such_helper(integer, integer) does not exist
+create table p3 partition of pt for values from (20) to (30): 42883 function no_such_helper(integer, integer) does not exist
+create table p4 partition of pt for values from (30) to (20): 42883 function no_such_helper(integer, integer) does not exist
+delete from pt where a = 1: 42883 function no_such_helper(integer, integer) does not exist
+delete from src where a = 7: went through
+explain select from pt where a = 5: 42883 function no_such_helper(integer, integer) does not exist
+insert into lt values (2): 42883 function no_such_helper(integer, integer) does not exist
+insert into pt select a from src: 42883 function no_such_helper(integer, integer) does not exist
+insert into pt values (5): 42883 function no_such_helper(integer, integer) does not exist
+insert into src values (7): went through
+select 1: went through
+select from lt where a in (1, 3): 42883 function no_such_helper(integer, integer) does not exist
+select from p1: went through
+select from pt where a = 5: 42883 function no_such_helper(integer, integer) does not exist
+select from pt where a > 5: 42883 function no_such_helper(integer, integer) does not exist
+truncate loose: went through
+update pt set a = 15 where b = 'a': 42883 function no_such_helper(integer, integer) does not exist
+-- SELECT 22
+
+> select * from wrong('raise exception ''no order'' using errcode = ''22023'';')
+wrong:text
+alter table pt add column c int: went through
+alter table pt attach partition loose for values from (20) to (30): 22023 no order
+alter table pt drop column c: went through
+alter table pt rename to pt_: went through
+alter table pt_ rename to pt: went through
+create table l3 partition of lt for values in (4): 22023 no order
+create table p3 partition of pt for values from (20) to (30): 22023 no order
+create table p4 partition of pt for values from (30) to (20): 22023 no order
+delete from pt where a = 1: 22023 no order
+delete from src where a = 7: went through
+explain select from pt where a = 5: 22023 no order
+insert into lt values (2): 22023 no order
+insert into pt select a from src: 22023 no order
+insert into pt values (5): 22023 no order
+insert into src values (7): went through
+select 1: went through
+select from lt where a in (1, 3): 22023 no order
+select from p1: went through
+select from pt where a = 5: 22023 no order
+select from pt where a > 5: 22023 no order
+truncate loose: went through
+update pt set a = 15 where b = 'a': 22023 no order
+-- SELECT 22
+
+> insert into pt values (5, 'x')
+ERROR 22023: no order
+CONTEXT: PL/pgSQL function cf(integer,integer) line 1 at RAISE
+
+> select 1
+?column?:int4
+1
+-- SELECT 1
+
+> select a from pt where a = 5
+ERROR 22023: no order
+CONTEXT: PL/pgSQL function cf(integer,integer) line 1 at RAISE
+
+> select put(4)
+put:text
+no order
+-- SELECT 1
+
+> select * from w
+i:int4 | a:int4
+4 | 0
+-- SELECT 1
+
+> prepare q(int) as select a from pt where a = $1
+-- PREPARE
+
+> execute q(5)
+ERROR 22023: no order
+CONTEXT: PL/pgSQL function cf(integer,integer) line 1 at RAISE
+
+> set plan_cache_mode = force_generic_plan
+-- SET
+
+> execute q(5)
+ERROR 22023: no order
+CONTEXT: PL/pgSQL function cf(integer,integer) line 1 at RAISE
+
+> reset plan_cache_mode
+-- RESET
+
+> begin
+-- BEGIN
+
+> declare c cursor for select a from pt where a = 5
+ERROR 22023: no order
+CONTEXT: PL/pgSQL function cf(integer,integer) line 1 at RAISE
+
+> rollback
+-- ROLLBACK
+
+> select tries('select from pt where a = 5'), tries('select 1')
+tries:text | tries:text
+22023 no order | went through
+-- SELECT 1
+
+> create function calm() returns text stable language plpgsql as $$ begin perform count(*) from src; return 'x'; exception when others then return 'swallowed ' || sqlerrm; end $$
+-- CREATE FUNCTION
+
+> select calm()
+calm:text
+x
+-- SELECT 1
+
+> select a from pt where a = 5 and b = calm()
+ERROR 22023: no order
+CONTEXT: PL/pgSQL function cf(integer,integer) line 1 at RAISE
+
+> select count(*) from pt where a > 5 and b < calm()
+ERROR 22023: no order
+CONTEXT: PL/pgSQL function cf(integer,integer) line 1 at RAISE
+
+> prepare r as select a from pt where a = 5
+-- PREPARE
+
+> execute r
+ERROR 22023: no order
+CONTEXT: PL/pgSQL function cf(integer,integer) line 1 at RAISE
+
+> execute r
+ERROR 22023: no order
+CONTEXT: PL/pgSQL function cf(integer,integer) line 1 at RAISE
+
+> create or replace function cf(int, int) returns int language plpgsql immutable as $$ begin return btint4cmp($1, $2); end $$
+-- CREATE FUNCTION
+
+> execute q(12)
+a:int4
+12
+-- SELECT 1
+
+> execute r
+a:int4
+-- SELECT 0
+
+> select tableoid::regclass, * from pt order by a
+tableoid:regclass | a:int4 | b:text
+p1 | 1 | a
+p2 | 12 | b
+pd | 30 | c
+-- SELECT 3
+
+> insert into pt values (5, 'x') returning tableoid::regclass
+tableoid:regclass
+p1
+-- INSERT 0 1
+
+> select a from pt where a = 5
+a:int4
+5
+-- SELECT 1
+
+> create or replace function cf(int, int) returns int language plpgsql immutable as $$ begin return no_such_helper($1, $2); end $$
+-- CREATE FUNCTION
+
+> drop table p1
+-- DROP TABLE
+
+> drop table pt
+-- DROP TABLE
+
+> drop table lt
+-- DROP TABLE
+
+> create extension citext
+-- CREATE EXTENSION
+
+> create table cp (k citext, n int) partition by range (k citext_pattern_ops)
+-- CREATE TABLE
+
+> create table cp1 partition of cp for values from ('a') to ('a-c')
+-- CREATE TABLE
+
+> create table cp2 partition of cp for values from ('a-c') to ('ac')
+-- CREATE TABLE
+
+> create table cp3 partition of cp for values from ('ac') to ('z')
+-- CREATE TABLE
+
+> insert into cp values ('A-b', 1), ('a-D', 2), ('AB', 3), ('ad', 4), ('B', 5), ('a', 6) returning tableoid::regclass, *
+tableoid:regclass | k:user | n:int4
+cp1 | A-b | 1
+cp1 | a | 6
+cp2 | AB | 3
+cp2 | a-D | 2
+cp3 | B | 5
+cp3 | ad | 4
+-- INSERT 0 6
+
+> select n from cp where k = 'a-d'
+n:int4
+2
+-- SELECT 1
+
+> select tableoid::regclass, n from cp where k ~<~ 'ac' order by n
+tableoid:regclass | n:int4
+cp1 | 1
+cp2 | 2
+cp2 | 3
+cp1 | 6
+-- SELECT 4
+
+> select n from cp where k ~<~ 'A-C'
+n:int4
+1
+6
+-- SELECT 2
+
+> create table cp4 partition of cp for values from ('AB') to ('AE')
+ERROR 42P17: partition "cp4" would overlap partition "cp2" (at 51)
+
+> create table co (k citext, n int) partition by range (k citext_ops)
+-- CREATE TABLE
+
+> create table co1 partition of co for values from ('A') to ('c')
+-- CREATE TABLE
+
+> create table co2 partition of co for values from ('C') to ('z')
+-- CREATE TABLE
+
+> insert into co values ('b', 1), ('C', 2), ('D', 3) returning tableoid::regclass
+tableoid:regclass
+co1
+co2
+co2
+-- INSERT 0 3
+
+> select n from co where k = 'c'
+n:int4
+2
+-- SELECT 1
+

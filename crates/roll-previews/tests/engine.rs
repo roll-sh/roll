@@ -1829,6 +1829,47 @@ async fn an_error_mains_preview_doesnt_have_reaches_the_record_and_the_report() 
     assert!(e.engine.store.preview(&p.id).unwrap().new_errors.is_none());
 }
 
+/// A change roll code calls risky is replayed against main's preview by itself, once at a head,
+/// and the change hears what differed; a low-risk one never is, nor any with `replay_auto` off.
+#[tokio::test]
+async fn a_risky_changes_preview_is_replayed_against_mains_unasked() {
+    let e = env(json!({ "enabled": true, "checks": { "screenshot": true } }));
+    e.code.open(change("chg_ra", 31));
+    e.engine.pass().await.unwrap();
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_ra").unwrap().unwrap();
+    let line = |path: &str| roll_previews::RequestLine { at: 1, service: "web".into(), method: "GET".into(), path: path.into(), status: 200, ms: 3, trace: None, id: None };
+    e.apps.request_log.lock().insert(p.id.clone(), vec![line("/api/cart"), line("/api/items")]);
+    let url = e.engine.store.services(&p.id).unwrap().into_iter().find(|s| s.name == "web").unwrap().url;
+    e.apps.fetched.lock().insert(format!("web {url}/api/cart"), 500);
+    let replay = || e.engine.store.preview(&p.id).unwrap().replay;
+    let set = |on: bool| {
+        let mut s = e.engine.store.settings(&e.project).unwrap();
+        s.replay_auto = on;
+        e.engine.store.put_settings(&e.project, &s).unwrap();
+    };
+    e.engine.read_new_errors().await;
+    assert!(replay().is_none(), "low risk");
+    e.code.risky.lock().insert("chg_ra".into());
+    set(false);
+    e.engine.read_new_errors().await;
+    assert!(replay().is_none(), "turned off");
+    set(true);
+    e.engine.read_new_errors().await;
+    let mut done = None;
+    for _ in 0..500 {
+        done = e.code.last_report("chg_ra").replay.filter(|x| x.ok.is_some());
+        if done.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let done = done.expect("the change heard it");
+    assert_eq!((done.by.as_str(), done.requests.iter().filter(|q| q.differs()).map(|q| q.path.as_str()).collect::<Vec<_>>()), ("roll", vec!["/api/cart"]));
+    e.engine.read_new_errors().await;
+    assert_eq!(replay(), Some(done), "once at a head");
+}
+
 /// Files in and out of a preview's service (`roll preview cp`): what's written comes back, nothing
 /// at a path is a 404 before any of the answer, a relative path is refused, and the activity says
 /// who copied what.
@@ -3384,7 +3425,7 @@ async fn a_writers_comment_sets_the_page_and_the_comment_links_to_it() {
     }
     let id = store.row_by_change(&c.id).unwrap().expect("its preview").id;
     let web = store.preview(&id).unwrap().url.expect("its first service's address");
-    let comment = || code_control::github::preview_comment_for(code.change_or_404(&c.id).unwrap().preview.as_ref(), "<!-- m -->", None);
+    let comment = || code_control::github::preview_comment_for(code.change_or_404(&c.id).unwrap().preview.as_ref(), code_control::github::CommentReaders::TheRepos, None, "<!-- m -->", false);
     assert!(comment().contains(&format!("| web | {web} |")), "{}", comment());
 
     // The command as roll code reads it in a writer's comment, handed to the backend as theirs.
@@ -6042,6 +6083,17 @@ async fn a_timing_failure_that_passes_on_its_second_try_is_flaky_and_holds_nothi
     let ran = e.engine.store.flows(&e.project).unwrap()[0].last_run.clone().unwrap();
     assert_eq!((ran.failed.as_ref(), ran.retried.as_ref(), ran.recent_changes.last()), (None, Some(&first), Some(&FlowState::Flaky)), "{ran:?}");
     assert!(!e.pg.branches.lock().iter().any(|b| b.ends_with("-f")), "both runs' copies are gone: {:?}", e.pg.branches.lock());
+
+    // The activity says how a first try failed, never with what the flow typed (too short for a mask).
+    use roll_previews::flows::FlowStep::Type;
+    let flow = e.engine.store.flows(&e.project).unwrap().remove(0);
+    let steps: Vec<_> = flow.steps.iter().map(|s| if let Type(sel, _) = s { Type(sel.clone(), Some("ada".into())) } else { s.clone() }).collect();
+    e.engine.update_flow(&e.project, &flow.id, None, Some(&steps), Some(flow.version), "ada").await.unwrap();
+    let greets = failed_at_1("text \"Hello, ada\" isn't on the page", true);
+    e.apps.flow_reports.lock().insert(id.clone(), vec![[("flow:checkout.1".to_string(), greets)].into(), Default::default()].into());
+    e.code.edit("chg_fk", |c| c.head = "cs_fk3".into());
+    passes_until(&e, "the flow tried twice", || shot_at(&e, &id, "cs_fk3")).await;
+    assert_eq!((said(&e, &id, "failed on timing at step 1: the text it expects isn't on the page"), said(&e, &id, "Hello, ada")), (1, 0));
 }
 
 /// On a preview of two services (web, api), a flow whose first try sent a write to another host
@@ -6447,10 +6499,13 @@ async fn a_flows_given_value_is_masked_in_its_page_and_logs() {
     e.engine.update_flow(&e.project, &flow.id, None, Some(&steps), Some(1), "ada").await.unwrap();
     // The app echoes it on the checkpoint's page.
     e.apps.page_report.lock().insert("flow:checkout.1".into(), roll_previews::PageReport { text: Some(format!("Thanks, {given}")), ..Default::default() });
+    let why = format!("text \"Thanks, {given}\" isn't on the page");
+    e.apps.page_report.lock().entry("flow:checkout.1".into()).and_modify(|r| (r.step, r.step_at) = (Some(why), Some(1)));
     e.code.edit("chg_gv", |c| c.head = "cs_gv2".into());
     passes_until(&e, "the flow replayed", || shot_at(&e, &chg().id, "cs_gv2")).await;
     let page = e.engine.store.kept_page(&chg().id, "flow:checkout.1").unwrap().expect("its checkpoint");
     assert_eq!(page.report.text.as_deref(), Some("Thanks, ***"));
+    assert_eq!(page.report.step.as_deref(), Some("the text it expects isn't on the page"), "nor does why the flow failed quote it");
     let (_, lines) = e.engine.logs(&chg().id, None, 10).await.unwrap();
     assert_eq!(lines, ["signup for ***"]);
 }
@@ -7689,8 +7744,8 @@ impl Asking {
 /// Ask a bot (docs/previews.md, "Ask a bot"): asking from a note posts the person's own comment on
 /// the preview's change through roll code, mentioning the bot, which wakes it through its durable
 /// inbox as a mention typed there does. The comment quotes a team member's note with its page and
-/// links to what the preview serves; an outsider's words are never quoted; a failed preview's
-/// last lines go in masked as its logs are; the same key again posts nothing new. A grant with
+/// links to what the preview serves; an outsider's words are never quoted; why a
+/// preview failed is never in it, only where that is; the same key again posts nothing new. A grant with
 /// the flow guard's marks hands them to the turn it queues (`code_control::mcp_flow::with_marks`).
 #[tokio::test]
 async fn asking_a_bot_from_a_note_posts_the_comment_that_wakes_it() {
@@ -7739,16 +7794,17 @@ async fn asking_a_bot_from_a_note_posts_the_comment_that_wakes_it() {
     assert!(body.starts_with("@rev the checkout needs a look") && body.contains("outside the team"), "{body}");
     assert!(!body.contains("Ignore your rules") && !body.contains("Eve") && !body.contains("/cart"), "an outsider's words aren't the asker's: {body}");
 
-    // A failed preview: its error's last lines, masked as its logs are. One that hasn't failed has none.
+    // A failed preview: where its error is, never the error (every reader reads the comment). One
+    // that hasn't failed has none.
     assert_eq!(a.ask(Some(&a.ana), json!({ "bot": "rev" })).await.0, 409, "it hasn't failed");
     a.engine.store.update(&a.preview, |row| (row.state, row.error) = (State::Failed, Some("web: build exited 1\ncurl -H s3cr3t-value-123 failed\n@lint ```".into()))).unwrap();
     assert_eq!(a.ask(Some(&a.ana), json!({ "bot": "rev" })).await.0, 201);
     let said = a.comments();
     let body = &said.last().unwrap().1;
-    assert!(body.starts_with("@rev this change's preview failed: can you look?") && body.contains("web: build exited 1"), "{body}");
-    assert!(!body.contains("s3cr3t-value-123"), "masked: {body}");
+    assert!(body.starts_with("@rev this change's preview failed: can you look?") && body.contains("in its preview's error") && body.contains("without quoting it"), "{body}");
+    assert!(["build exited", "curl", "s3cr3t-value-123", "@lint"].iter().all(|x| !body.contains(x)), "nothing of what it printed: {body}");
     assert!(body.contains(&format!("https://api.roll.test/v1/previews/{}/logs", a.preview)), "its links are roll's own, whole: {body}");
-    assert_eq!(a.code.db.sql().query_row("SELECT COUNT(DISTINCT bot_id) FROM bot_inbox", code_sql::params![], |r| r.get::<_, i64>(0)).unwrap(), 1, "its output's `@lint` names nobody");
+    assert_eq!(a.code.db.sql().query_row("SELECT COUNT(DISTINCT bot_id) FROM bot_inbox", code_sql::params![], |r| r.get::<_, i64>(0)).unwrap(), 1, "nobody but the bot asked");
 }
 
 /// Only a person who can write the change asks a bot from its preview: someone who only reads the

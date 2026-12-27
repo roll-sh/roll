@@ -215,13 +215,13 @@ POST   /v1/nosql/databases                        {name, dialect?, datacenter?, 
 GET    /v1/nosql/databases/{id}                   detail: endpoints, credentials, state (running | idle | closed), closed (why it can't be opened, or null), parent, settings
 PATCH  /v1/nosql/databases/{id}                   settings, idle_timeout, durability, history_retention, masking, read_only, expires_at
 DELETE /v1/nosql/databases/{id}
-POST   /v1/nosql/databases/{id}/branches          {name, at?, schema_only?, expires_at?, read_only?}   schema_only: schema, roles and grants; never a row, also not in its history
+POST   /v1/nosql/databases/{id}/branches          {name, at?, schema_only?, expires_at?, read_only?, own_logins?}   schema_only: schema, roles and grants; never a row, also not in its history
 POST   /v1/nosql/databases/{id}/reset             {at?}   re-branch from parent, keep id/endpoint/credentials
 POST   /v1/nosql/databases/{id}/restore           {at}    in place; the replaced state is archived. Roles come back as they were then, except the initial superuser's password: it stays the one of now, as in a branch or a reset with at
 GET    /v1/nosql/databases/{id}/diff              schema diff against the parent (CQL)
 POST   /v1/nosql/databases/{id}/imports           {from: "cql://…" | "s3://…" | "file:///…", keyspaces?, every?}
 GET    /v1/nosql/databases/{id}/imports
-POST   /v1/nosql/databases/{id}/password          rotate the initial superuser's password (admin, and reveal for the answer)
+POST   /v1/nosql/databases/{id}/password          {own_logins?}  rotate the initial superuser's password (admin, and reveal for the answer)
 POST   /v1/nosql/databases/{id}/cql               {query, keyspace?, page_state?, page_size?, trace?}  console
 GET    /v1/nosql/databases/{id}/schema            keyspaces, tables, types, views, indexes, DESCRIBE text
 GET    /v1/nosql/databases/{id}/usage?days=       metering, cost and the memtable cap
@@ -229,5 +229,32 @@ GET    /v1/nosql/databases/{id}/alternator        Alternator endpoint, access ke
 GET    /v1/nosql/databases/{id}/activity          clients, slow queries, warnings, memory (memtables, cap, cached blocks)
 POST   /v1/nosql/databases/{id}/flush | /compact | /unload
 ```
+
+A branch opens with its parent's logins, roles and passwords included, unless it has its own
+(`own_logins`, as it's made or later through `…/password`; a database that isn't a branch: 400). Then:
+
+- its superuser has a new password, and its other roles none until they're given one there (`ALTER
+  ROLE … WITH PASSWORD`); the parent's hashes aren't in it, under a newer value either. A role that signs
+  in with a certificate does so in the branch too;
+- they stay its own after a reset, a restore, and in a branch made of it, also to or from a time before
+  it had them. A branch that shares them keeps its superuser's password when it's reset to such a time,
+  and its other roles have none;
+- `own_logins_at` in its detail is since when (Unix seconds), `null` while it shares its parent's.
+
+Giving them later disconnects its clients, as a reset does. Roll previews' branches have their own.
+
+A reset brings the parent's rows, so what the parent hides now is hidden too, beside the branch's own
+masks; a column both name gets a mask that hides what both hide (`mask_default()` where no other does), so a
+reset shows no more of it than before. It answers the database and `masks_added`: the columns whose mask is
+new. A view's or a change log's own entry works the same way beside its table's: what both hide is hidden.
+
+A deletion that stops halfway leaves the database `closed`, on every server and after a restart: it
+opens to nobody and takes no change (409), and roll goes on with it (`expiry_interval`) until it's gone.
+Servers from before that don't know of it and open the database. One that was opened since is kept, with
+what's in it, and is an ordinary database again: whoever wants it gone deletes it again.
+
+There is no mask set in CQL (`MASKED WITH`) that a reset could take off: on roll it's refused, as
+`dynamic_data_masking_enabled` is off and no setting here. Whoever makes it one has the reset name them
+first, because they go with the schema.
 
 Errors are `{"error": "..."}` with 400, 404, 409 or 500, as in `redis-control`.

@@ -227,7 +227,7 @@ is 503 `busy` with `Retry-After`, before anything runs; roll mysql's budgets and
 | Requests being served, until their answer is read | 4,096 | 256 | 128 | `sqlite_server::Config::requests` |
 | Streams of Hrana over HTTP, those between two requests too | 8,192 | 1,024 | 1,024 | `streams` |
 | WebSockets | 50,000 | 5,000 | 5,000 | `sockets` |
-| WebSockets that haven't said who they are | 2,000 | | | `strangers`: 16 KB each; one more ends the oldest |
+| WebSockets that haven't said who they are | 2,000 | | | `strangers`: 16 KB each, for 10 s; one more ends the oldest |
 
 - **A few owners don't fill a node.** The more an owner holds, the less of the node is open to them. Who holds
   more than a sixteenth of their share can fill it to one half, who holds more than a 256th to three quarters,
@@ -266,11 +266,17 @@ only said of what didn't run:
 - A stream asks `sqlite_server::Database::lease` just before each answer, or piece of a cursor's, goes out: if this node didn't
   have the same lease since the stream's first connection, it says `uncertain`, and a WebSocket is closed (1012).
 - A WebSocket that roll ends, for whatever reason, answers first what was asked for on it (`hrana/ws.rs`, `End`).
-  So do all of them when rolld stops: `Server::close_sockets` goes before anything that ends the program.
+  So do all of them when rolld stops: `Server::close_sockets` goes before anything that ends the program. It has
+  5 to 10 seconds there, less than a statement may take: a longer one is cut, and its client hears nothing of it.
+- A WebSocket whose database another node has by now, because it said nothing for a while, is closed (1012) at its
+  next request, of which nothing ran.
+- What a database was before a restore answers nobody, also on a node that still has it open and believes it may:
+  every request reads in the catalog where the data is (`sqlite_control::engine`, `One`).
 - An answer that breaks off looks broken: its last piece is never sent as the last one.
 
 **The owner is who pays**: the account (a person or an org) whose project is the database's home, asked when the
-database is opened (`tenant_control::Control::payer`). So a thousand databases of one account share one part of the
+database is opened (`tenant_control::Control::payer`), and about every minute while it's in
+use. So a thousand databases of one account share one part of the
 node. The account's plan gives it a quarter of the owner's column (`free`), half (`pro`) or all of it, and never less
 than one database may have. A database that no account pays for, such as the operator's, is its own owner.
 
@@ -284,8 +290,8 @@ products together may hold up to two fifths of it, whatever clients ask. Beside 
 | 8 GB | 666, 333, 166 MB | 125, 31 | 166 MB | 500, 125, 96 MB | 125 MB |
 | 16 GB | 1,024, 512, 256 MB | 250, 62 | 256 MB | 1,000, 250, 125 MB | 250 MB |
 
-**What is left, and what gives way first.** With everything above in use at once, 38% of a node of 8 GB is theirs (35% of 16 GB);
-rolld's test `what_a_node_gives_away_fits_it` holds that under 40%. The rest, 5 GB of 8, is for rolld's other products, the
+**What is left, and what gives way first.** With everything above in use at once, 38% of a node of 8 GB is theirs (35% of 16 GB), and
+40% while uploads hang (work that takes over 5 seconds makes room for others, up to half as much again); rolld's test `what_a_node_gives_away_fits_it` holds that under 40%. The rest, 5 GB of 8, is for rolld's other products, the
 tenant log (64 MB on its way and 16 MB kept for closings), the kernel and its cache of files. Nothing reserves it: the bounds
 are on what the two databases take, not on what others do. When it gets tight, in this order:
 
@@ -444,7 +450,8 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
   load at once (`kv-store/tests/memory.rs`): its cache, commits that aren't in tables yet up to twice `memtables_bytes`,
   and `work_bytes` for whatever writes tables. A flush takes what it writes of that, a merge or a large
   transaction's commit up to two tables and 32 MB. Each takes its most before it begins, and waits for it in
-  turn; commits go on meanwhile. Open transactions and locks count for the clients' budget
+  turn; commits go on meanwhile. One that takes over 5 seconds, because its uploads hang, steps aside for the next, and
+  such work may hold half of `work_bytes` more. Open transactions and locks count for the clients' budget
   ([docs/mysql](../mysql/README.md#what-a-node-gives-away)), and the log has up to 64 MB on its way.
   rolld gives 2 × 166 MB and 250 MB on a node of 8 GB (`rolld/src/databases.rs`, `Room`).
 - **What one database can take from the others of its node** is bounded: 16 GiB of 64 for its large

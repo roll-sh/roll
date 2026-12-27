@@ -761,6 +761,31 @@ async fn code_events_start_runs() {
     has_the_samples_fields(&w, "code", "work", &detail["event"]["data"]).await;
 }
 
+/// A run a failed preview started says so to everybody who reads the owner's runs; why is for who can
+/// write to the repo: one of its bots that only reads it gets the sentence the change says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_previews_run_says_so() {
+    use code_control::model::{Preview, PreviewState};
+    let w = world().await;
+    repo(&w, "web").await;
+    let qa = json!({ "handle": "qa", "provider": "claude", "home": { "kind": "sandbox" }, "instructions": "", "access": [{ "repo": "acme/web", "level": "read" }] });
+    let (s, v) = w.req("POST", "/v1/code/agents/acme/bots", Some(qa), ADMIN).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let qa = mint(&w.a, "acme", "agent:qa").await;
+    w.ok("POST", "/v1/code/repos/acme/web/land", Some(json!({ "message": "one", "files": { "a.txt": { "content": "1" } } }))).await;
+    let c = w.ok("POST", "/v1/code/repos/acme/web/changes", Some(json!({ "title": "two", "message": "two", "base": "main", "files": { "a.txt": { "content": "2" } } }))).await;
+    w.create(json!({ "name": "Previews", "trigger": { "type": "code", "events": ["preview"], "repos": ["acme/web"] }, "steps": [notify("t", "a preview")] })).await;
+    let failed = Preview { state: PreviewState::Failed, url: None, postgres: None, redis: None, error: Some("exit 1\n\nwhat the app printed".into()), created_at: 1, environment: None };
+    w.a.code.report_environment(c["id"].as_str().unwrap(), Some(&failed)).unwrap();
+    let runs = w.runs_until(|r| r.iter().any(|x| x["status"] == "succeeded")).await;
+    let run = format!("/v1/code/agents/acme/automations/runs/{}", runs[0]["id"].as_str().unwrap());
+    for (who, why) in [(&w.owner, "exit 1\n\nwhat the app printed"), (&qa, "This preview failed. People who can write to the repository see why.")] {
+        let (_, got) = w.req("GET", &run, None, who).await;
+        let p = &got["event"]["data"]["preview"];
+        assert_eq!((p["state"].as_str(), p["error"].as_str()), (Some("failed"), Some(why)), "{got}");
+    }
+}
+
 /// Concurrency: `skip` records a second run as skipped while one waits; `queue` holds it until
 /// the first ends; `cancel_previous` cancels the first. A run cancelled by hand stops; a failed
 /// one can be retried from its failed step.

@@ -1262,7 +1262,7 @@ fn invalid_size() -> Error {
 
 /// The btree in_range support functions: whether `val` is <= (`less`) or >= `base` ∓ `off`
 /// (`sub`: minus), with their treatment of NaN and infinities.
-fn in_range(
+pub(crate) fn in_range(
     val: &Value,
     base: &Value,
     off: &Value,
@@ -2259,10 +2259,10 @@ fn partition_collations(
         .map(|k| match &k.expr {
             crate::sql::expr::Expr::Collate(_, name, _) => {
                 let cat = cat.get_or_insert_with(|| ctx.catalog());
-                crate::types::collation::by_name(cat, name).filter(|c| !c.bytewise())
+                super::agg::string_order(cat, Some(name), &k.expr.ty())
             }
             // Composites by their fields' collations.
-            k if k.ty().holds_composite() => {
+            k if k.ty().own_order() => {
                 let cat = cat.get_or_insert_with(|| ctx.catalog());
                 crate::types::collation::for_type(cat, &k.ty())
             }

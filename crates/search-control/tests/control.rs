@@ -115,6 +115,10 @@ async fn as_person(mut req: axum::extract::Request, next: axum::middleware::Next
     if let Some(ip) = req.headers().get("x-test-from").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()) {
         req.extensions_mut().insert(roll_auth::ClientIp(ip));
     }
+    // `x-test-project`: the project the gate decided a create by (`X-Roll-Project`).
+    if let Some(p) = req.headers().get("x-test-project").and_then(|v| v.to_str().ok()).map(str::to_string) {
+        req.extensions_mut().insert(roll_auth::InProject(p));
+    }
     let who = req.headers().get("x-test-as").and_then(|v| v.to_str().ok()).map(str::to_string);
     if let Some(who) = who {
         let admin = who == "admin";
@@ -241,7 +245,7 @@ async fn lifecycle() {
 
         // Validation and conflicts.
         let (s, v) = e.call(reqwest::Method::POST, "/v1/search/clusters", Some(json!({"name": "app"}))).await;
-        assert_eq!((s, v["error"].as_str().unwrap()), (409, "a search cluster named app already exists"));
+        assert_eq!((s, v["error"].as_str().unwrap()), (409, "That name isn't free"));
         for bad in [json!({"name": "App"}), json!({"name": "my_app"}), json!({"name": "x", "flavor": "solr"}), json!({"name": "x", "max_in_flight": 0}), json!({"name": "x", "at": 5})] {
             let (s, v) = e.call(reqwest::Method::POST, "/v1/search/clusters", Some(bad.clone())).await;
             assert_eq!(s, 400, "{bad}: {v}");
@@ -948,9 +952,9 @@ async fn a_refused_batch_holds_its_stream_until_an_admin_skips_it() {
     use reqwest::Method;
     let (base, seen, answer) = collector().await;
     let e = env_with(|c| c.exports_allow_private = true).await;
-    let admins = Arc::new(std::sync::Mutex::new(true));
+    let admins = Arc::new(std::sync::Mutex::new(Some(true)));
     let may = admins.clone();
-    e.control.set_export_makers(Arc::new(move |_maker: search_control::alerts::Maker<'_>, _cluster: &str| *may.lock().unwrap()));
+    e.control.set_export_makers(Arc::new(move |_maker: search_control::alerts::Maker<'_>, _cluster: &str| may.lock().unwrap().ok_or_else(|| "unread".to_string())));
     let (s, c) = e.call_as("pat", Method::POST, "/v1/search/clusters", Some(json!({ "name": "refused" }))).await;
     assert_eq!(s, 200, "{c}");
     let (id, name) = (c["id"].as_str().unwrap().to_string(), c["name"].as_str().unwrap().to_string());
@@ -991,15 +995,22 @@ async fn a_refused_batch_holds_its_stream_until_an_admin_skips_it() {
     assert_eq!((s, &v["skipped"]), (200, &Value::Null), "{v}");
     assert_eq!(e.get(&path).await["export"]["streams"]["audit"]["state"], "ok");
 
-    // Its maker may no longer administer the cluster: paused, saying why, until they may again.
-    *admins.lock().unwrap() = false;
+    // Whether its maker still may couldn't be looked up: nothing is sent, and it isn't called paused.
+    *admins.lock().unwrap() = None;
     e.control.store.record_slowlog(&id, &[(later_ms() - 600_000, slow_entry("3ms"))]).await.unwrap();
+    e.control.deliver_exports_at(later_ms()).await;
+    let v = e.get(&path).await;
+    assert_eq!((&v["export"]["status"], &v["export"]["paused"]), (&json!("ok"), &Value::Null), "{v}");
+    assert_eq!(otlp_logs(&seen, "roll.search.slowlog").len(), 1, "sent without knowing whether its maker may");
+
+    // They may no longer administer the cluster: paused, saying why, until they may again.
+    *admins.lock().unwrap() = Some(false);
     e.control.deliver_exports_at(later_ms()).await;
     let v = e.get(&path).await;
     assert_eq!((&v["export"]["status"], &v["export"]["streams"]["slowlog"]["state"]), (&json!("paused"), &json!("ok")), "{v}");
     assert!(v["export"]["paused"].as_str().unwrap().contains("administer"), "{v}");
     assert_eq!(otlp_logs(&seen, "roll.search.slowlog").len(), 1, "nothing sent while paused");
-    *admins.lock().unwrap() = true;
+    *admins.lock().unwrap() = Some(true);
     e.control.deliver_exports_at(later_ms()).await;
     assert_eq!(otlp_logs(&seen, "roll.search.slowlog").len(), 2);
     assert_eq!(e.get(&path).await["export"]["status"], "ok");
@@ -1104,9 +1115,9 @@ async fn a_pause_keeps_a_held_batch_visible_and_skippable() {
     use reqwest::Method;
     let (base, _seen, answer) = collector().await;
     let e = env_with(|c| c.exports_allow_private = true).await;
-    let admins = Arc::new(std::sync::Mutex::new(true));
+    let admins = Arc::new(std::sync::Mutex::new(Some(true)));
     let may = admins.clone();
-    e.control.set_export_makers(Arc::new(move |_maker: search_control::alerts::Maker<'_>, _cluster: &str| *may.lock().unwrap()));
+    e.control.set_export_makers(Arc::new(move |_maker: search_control::alerts::Maker<'_>, _cluster: &str| may.lock().unwrap().ok_or_else(|| "unread".to_string())));
     let (s, c) = e.call_as("pat", Method::POST, "/v1/search/clusters", Some(json!({ "name": "pausedheld" }))).await;
     assert_eq!(s, 200, "{c}");
     let id = c["id"].as_str().unwrap().to_string();
@@ -1116,11 +1127,11 @@ async fn a_pause_keeps_a_held_batch_visible_and_skippable() {
     e.control.store.record_slowlog(&id, &[(later_ms() - 600_000, slow_entry("1ms"))]).await.unwrap();
     e.control.deliver_exports_at(later_ms()).await;
     assert_eq!(e.get(&path).await["export"]["status"], "failing");
-    *admins.lock().unwrap() = false;
+    *admins.lock().unwrap() = Some(false);
     e.control.deliver_exports_at(later_ms()).await;
     let v = e.get(&path).await;
     assert_eq!((&v["export"]["status"], &v["export"]["streams"]["slowlog"]["state"]), (&json!("paused"), &json!("error")), "{v}");
-    *admins.lock().unwrap() = true;
+    *admins.lock().unwrap() = Some(true);
     e.control.deliver_exports_at(later_ms()).await;
     let v = e.get(&path).await;
     let (s, skip) = e.call(Method::POST, &format!("{path}/streams/slowlog/skip"), None).await;
@@ -7042,7 +7053,7 @@ async fn deleted_clusters_are_kept_for_their_window() {
     let e = env().await;
 
     // Deleted clusters are kept for the node's window (`deleted_retention`, 7 days): gone from the
-    // list and the REST port at once, with their name free, listed under `?deleted=true`, and
+    // list and the REST port at once, with their name free for their owner, listed under `?deleted=true`, and
     // restorable by their owner (or the operator) with their data, settings, owner and password;
     // under another name when someone took theirs.
     {
@@ -7089,9 +7100,25 @@ async fn deleted_clusters_are_kept_for_their_window() {
         let (s, _) = e.call_as("ann", reqwest::Method::POST, &format!("/v1/search/clusters/{id}/restore"), None).await;
         assert_eq!(s, 404, "a live cluster has nothing to restore");
 
-        // Deleted again, and someone takes the name: restoring under it is a conflict, under
-        // another name it works, with the same password and the new name as the user.
+        // Deleted again: the name is held for ann, and reads to bob as a live one's does. Only the
+        // operator lets it go.
         assert_eq!(delete().await.0, 200);
+        let bobs = || e.call_as("bob", reqwest::Method::POST, "/v1/search/clusters", Some(json!({"name": "keep"})));
+        let free = |who: Option<&'static str>| {
+            let e = &e;
+            async move {
+                let path = "/v1/search/held-names/keep";
+                match who {
+                    Some(who) => e.call_as(who, reqwest::Method::DELETE, path, None).await.0,
+                    None => e.call(reqwest::Method::DELETE, path, None).await.0,
+                }
+            }
+        };
+        assert_eq!(bobs().await, (409, json!({ "error": "That name isn't free" })));
+        assert_eq!((free(Some("bob")).await, free(None).await, free(None).await), (403, 204, 404));
+
+        // Someone takes the name: restoring under it is a conflict, under another name it works,
+        // with the same password and the new name as the user.
         let (s, other) = e.call_as("bob", reqwest::Method::POST, "/v1/search/clusters", Some(json!({"name": "keep"}))).await;
         assert_eq!(s, 200, "{other}");
         let (s, v) = e.call_as("ann", reqwest::Method::POST, &format!("/v1/search/clusters/{id}/restore"), None).await;
@@ -7106,6 +7133,68 @@ async fn deleted_clusters_are_kept_for_their_window() {
         let (bu, bp) = creds(&other);
         let (s, v) = e.es(&bu, &bp, reqwest::Method::GET, "/_mapping", None).await;
         assert_eq!((s, index_names(&v)), (200, Vec::<String>::new()));
+    }
+
+    // A project's cluster's name is the project's to take again, at once and whoever of it asks;
+    // not another project's, nor its maker's outside it. A branch's name is its parent's project's,
+    // and a cluster restored under another name leaves its old one held.
+    {
+        let make = |who: &'static str, project: Option<&'static str>, body: Value| {
+            let mut req = e.http.post(format!("{}/v1/search/clusters", e.api)).header("x-test-as", who).json(&body);
+            if let Some(p) = project {
+                req = req.header("x-test-project", p);
+            }
+            async move {
+                let r = req.send().await.unwrap();
+                (r.status().as_u16(), r.json::<Value>().await.unwrap())
+            }
+        };
+        // What rolld does once a cluster made in a project has its home there.
+        let home = |v: &Value| {
+            let id = v["id"].as_str().unwrap().to_string();
+            e.control.store.disown(&id).unwrap();
+            e.control.store.set_project(&id, Some("prj_a")).unwrap();
+            id
+        };
+        let delete = |id: String| {
+            let e = &e;
+            async move { assert_eq!(e.call(reqwest::Method::DELETE, &format!("/v1/search/clusters/{id}"), None).await.0, 200) }
+        };
+        let named = |n: &str| json!({ "name": n });
+        let (s, v) = make("ann", Some("prj_a"), named("shared")).await;
+        assert_eq!(s, 200, "{v}");
+        let first = home(&v);
+        let branch = e.post(&format!("/v1/search/clusters/{first}/branches"), named("shared-b")).await["id"].as_str().unwrap().to_string();
+        delete(branch).await;
+        delete(first.clone()).await;
+        for (who, project, name) in [("bob", Some("prj_b"), "shared"), ("bob", None, "shared"), ("ann", None, "shared"), ("bob", Some("prj_b"), "shared-b")] {
+            assert_eq!(make(who, project, named(name)).await, (409, json!({ "error": "That name isn't free" })), "{who} in {project:?}: {name}");
+        }
+        let (s, v) = make("bob", Some("prj_a"), named("shared-b")).await;
+        assert_eq!(s, 200, "{v}");
+        delete(home(&v)).await;
+
+        let restored = e.post(&format!("/v1/search/clusters/{first}/restore"), named("shared-2")).await;
+        assert_eq!(restored["name"], "shared-2");
+        assert_eq!(make("bob", Some("prj_b"), named("shared")).await.0, 409, "its old address");
+        let (s, v) = make("bob", Some("prj_a"), named("shared")).await;
+        assert_eq!(s, 200, "{v}");
+        // One restored under its own name frees nothing and holds nothing: it's live.
+        let second = home(&v);
+        delete(second.clone()).await;
+        assert_eq!(e.post(&format!("/v1/search/clusters/{second}/restore"), json!({})).await["name"], "shared");
+        assert_eq!(e.call(reqwest::Method::DELETE, "/v1/search/held-names/shared", None).await.0, 404);
+
+        // One whose home isn't in the catalog yet: the name of the operator's branch of it is the
+        // operator's to take again, as a preview does that makes its branch anew.
+        let unsaid = e.post("/v1/search/clusters", named("unsaid")).await["id"].as_str().unwrap().to_string();
+        let its = unsaid.clone();
+        e.control.set_home_of(Box::new(move |id| Ok((id == its).then(|| "prj_a".to_string()))));
+        let branches = format!("/v1/search/clusters/{unsaid}/branches");
+        delete(e.post(&branches, named("unsaid-b")).await["id"].as_str().unwrap().to_string()).await;
+        assert_eq!(e.post(&branches, named("unsaid-b")).await["name"], "unsaid-b");
+        // The three still deleted go now, so what's purged below is counted alone.
+        assert_eq!(e.control.purge_deleted(search_control::control::now() + 8 * 86_400).await.unwrap(), 3);
     }
 
     // A link removed while its cluster is deleted stays removed after a restore: roll secrets'
@@ -7629,7 +7718,7 @@ async fn cross_cluster_search_between_linked_clusters() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let still = Arc::new(AtomicBool::new(true));
         let s2 = still.clone();
-        e.control.set_link_makers(Arc::new(move |maker: &str, _target: &str| maker == "usr_ann" && s2.load(Ordering::SeqCst)));
+        e.control.set_link_makers(Arc::new(move |maker: &str, _target: &str| Ok(maker == "usr_ann" && s2.load(Ordering::SeqCst))));
         let mut made = Vec::new();
         for name in ["mk-app", "mk-logs"] {
             let (s, c) = e.call_as("ann", Method::POST, "/v1/search/clusters", Some(json!({ "name": name }))).await;
@@ -8766,7 +8855,14 @@ async fn health_alerts_fire_and_recover_once_each() {
     // list of makers as the hook is told them.
     let readers = Arc::new(Mutex::new(vec!["Person(\"usr_pat\")".to_string(), "Token(\"tok_ci\")".to_string()]));
     let reads = readers.clone();
-    e.control.set_alert_makers(Arc::new(move |maker: search_control::alerts::Maker<'_>, _cluster: &str| reads.lock().unwrap().contains(&format!("{maker:?}"))));
+    let unread = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let down = unread.clone();
+    e.control.set_alert_makers(Arc::new(move |maker: search_control::alerts::Maker<'_>, _cluster: &str| {
+        if down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("unread".to_string());
+        }
+        Ok(reads.lock().unwrap().contains(&format!("{maker:?}")))
+    }));
     let c = e.post("/v1/search/clusters", json!({"name": "watched"})).await;
     let id = c["id"].as_str().unwrap().to_string();
     let (u, p) = creds(&c);
@@ -8864,6 +8960,22 @@ async fn health_alerts_fire_and_recover_once_each() {
     e.control.sample().await.unwrap();
     e.control.deliver_alerts().await;
     assert_eq!(seen.lock().unwrap().len(), before + 1, "it fires");
+    // While that can't be looked up nothing is sent, the message stays owed with all its tries, and
+    // the rules run on, however many passes it lasts.
+    unread.store(true, std::sync::atomic::Ordering::SeqCst);
+    let waits = rule_by("usr_pat").await;
+    let before = seen.lock().unwrap().len();
+    assert_eq!(e.call(Method::POST, &format!("/v1/search/clusters/{id}/alerts/{waits}/test"), Some(json!({}))).await.0, 202);
+    e.control.deliver_alerts().await;
+    let d = e.get(&format!("/v1/search/clusters/{id}/alerts/{waits}/deliveries")).await;
+    assert_eq!((seen.lock().unwrap().len(), &d["deliveries"][0]["status"], &d["deliveries"][0]["attempts"]), (before, &json!("pending"), &json!(0)), "{d}");
+    for _ in 0..3 {
+        e.control.sample().await.unwrap();
+    }
+    let rules = e.get(&format!("/v1/search/clusters/{id}/alerts")).await;
+    assert!(rules["rules"].as_array().unwrap().iter().all(|r| r["state"] != "maker_lost"), "{rules}");
+    unread.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(e.call(Method::DELETE, &format!("/v1/search/clusters/{id}/alerts/{waits}"), None).await.0, 204);
     readers.lock().unwrap().retain(|m| m != "Person(\"usr_pat\")");
     assert!(!sent(rule_by("usr_pat").await).await, "a person who may no longer");
     assert!(sent(rule_by("operator-token:tok_ci").await).await, "a token, asked as a token, that may");
@@ -11294,7 +11406,7 @@ async fn following_is_decided_on_the_leader_and_ends_with_its_grant() {
     .await;
     let holds = Arc::new(AtomicBool::new(true));
     let h = holds.clone();
-    e.control.set_link_makers(Arc::new(move |maker: &str, _target: &str| maker == "usr_ann" && h.load(Ordering::SeqCst)));
+    e.control.set_link_makers(Arc::new(move |maker: &str, _target: &str| Ok(maker == "usr_ann" && h.load(Ordering::SeqCst))));
     let mut made = Vec::new();
     for name in ["ann-lead", "ann-copy"] {
         let (s, c) = e.call_as("ann", Method::POST, "/v1/search/clusters", Some(json!({ "name": name }))).await;
@@ -11378,6 +11490,62 @@ async fn following_is_decided_on_the_leader_and_ends_with_its_grant() {
     assert!(e.control.follow_grants("ann-lead").await.unwrap().is_empty());
     settle().await;
     assert_eq!((status_of("copy-c").await.as_str(), hits("copy-c").await), ("paused", Some(1)));
+    e.control.shutdown().await.unwrap();
+}
+
+/// A follower stops for good only on a clear no. While whether its link's maker may still
+/// administer the leader can't be looked up, it copies nothing and stays a follower, and goes on by
+/// itself once that's a yes; a no pauses it, saying why.
+#[tokio::test]
+async fn a_follower_waits_while_its_links_maker_cant_be_looked_up() {
+    use reqwest::Method;
+    use search_server::persist::FollowConfig;
+    let e = env_with(|c| {
+        c.follow = FollowConfig { poll: Duration::from_secs(3600), checkpoint: Duration::ZERO, check_ttl: Duration::ZERO, ..FollowConfig::default() };
+        c.sync_objects = true;
+    })
+    .await;
+    let answer: Arc<std::sync::Mutex<Result<bool, String>>> = Arc::new(std::sync::Mutex::new(Ok(true)));
+    let now = answer.clone();
+    e.control.set_link_makers(Arc::new(move |_maker: &str, _target: &str| now.lock().unwrap().clone()));
+    let mut made = Vec::new();
+    for name in ["may-lead", "may-copy"] {
+        let (s, c) = e.call_as("ann", Method::POST, "/v1/search/clusters", Some(json!({ "name": name }))).await;
+        assert_eq!(s, 200, "{c}");
+        made.push(creds(&c));
+    }
+    let ((lead, lead_pw), (copy, copy_pw)) = (made[0].clone(), made[1].clone());
+    let write = |id: i64| {
+        let (e, lead, lead_pw) = (&e, lead.clone(), lead_pw.clone());
+        async move { assert_eq!(e.es(&lead, &lead_pw, Method::PUT, &format!("/logs/_doc/{id}?refresh=true"), Some(json!({ "n": id }))).await.0, 201) }
+    };
+    write(1).await;
+    let (s, v) = e.call_as("ann", Method::PUT, "/v1/search/clusters/may-copy/remotes/leader", Some(json!({ "cluster": "may-lead", "access": { "replication": [{ "names": ["logs"] }] } }))).await;
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = e.es(&copy, &copy_pw, Method::PUT, "/copy/_ccr/follow?wait_for_active_shards=1", Some(json!({ "remote_cluster": "leader", "leader_index": "logs" }))).await;
+    assert_eq!((s, v["index_following_started"].as_bool()), (200, Some(true)), "{v}");
+    // The follower looks at its leader now: what it is, how much it has, and why it stopped.
+    let look = || async {
+        let l = e.control.node.get_loaded("may-copy").expect("the follower is loaded");
+        let _ = l.data.as_ref().unwrap().follow_settle(&l.cluster, None).await;
+        let info = e.es(&copy, &copy_pw, Method::GET, "/copy/_ccr/info", None).await.1;
+        let hits = e.es(&copy, &copy_pw, Method::GET, "/copy/_search", None).await.1["hits"]["total"]["value"].as_i64();
+        (info["follower_indices"][0]["status"].as_str().unwrap_or_default().to_string(), hits, info["follower_indices"][0]["fatal_exception"].to_string())
+    };
+    *answer.lock().unwrap() = Err("the catalog didn't answer".into());
+    write(2).await;
+    for _ in 0..2 {
+        let (status, hits, info) = look().await;
+        assert_eq!((status.as_str(), hits), ("active", Some(1)), "it copies nothing, and nobody stopped it: {info}");
+    }
+    *answer.lock().unwrap() = Ok(true);
+    let (status, hits, info) = look().await;
+    assert_eq!((status.as_str(), hits), ("active", Some(2)), "it goes on by itself: {info}");
+    *answer.lock().unwrap() = Ok(false);
+    write(3).await;
+    let (status, hits, info) = look().await;
+    assert_eq!((status.as_str(), hits), ("paused", Some(2)), "{info}");
+    assert!(info.contains("whoever linked remote cluster [leader] may no longer administer it"), "{info}");
     e.control.shutdown().await.unwrap();
 }
 

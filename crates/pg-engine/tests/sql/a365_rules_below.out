@@ -1,0 +1,1331 @@
+> CREATE SCHEMA a365u
+-- CREATE SCHEMA
+
+> SET search_path = a365u
+-- SET
+
+> CREATE TABLE b (id int PRIMARY KEY, a int DEFAULT 5, v text)
+-- CREATE TABLE
+
+> CREATE TABLE lg (t text)
+-- CREATE TABLE
+
+> CREATE VIEW v1 AS SELECT * FROM b
+-- CREATE VIEW
+
+> CREATE VIEW v2 AS SELECT v AS x, id AS i, a FROM v1 WHERE id < 90
+-- CREATE VIEW
+
+> CREATE VIEW v3 AS SELECT i AS k, x, a FROM v2 WHERE i > 0
+-- CREATE VIEW
+
+> CREATE VIEW v4 AS SELECT z.k AS k, z.a, z.x FROM v3 z
+-- CREATE VIEW
+
+> CREATE FUNCTION fill() RETURNS void LANGUAGE sql AS $$ TRUNCATE b, lg; INSERT INTO b SELECT i, i, 'x' || i FROM generate_series(1, 6) i; $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION state() RETURNS text LANGUAGE sql VOLATILE AS $$ SELECT coalesce((SELECT string_agg(id || ':' || coalesce(a::text, '-') || ':' || coalesce(v, '-'), ' ' ORDER BY id) FROM b), '') || ' | ' || coalesce((SELECT string_agg(t, ' ' ORDER BY t) FROM lg), '') $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION go() RETURNS SETOF text LANGUAGE plpgsql AS $$ DECLARE q text; w text; r text; BEGIN
+>  FOREACH w IN ARRAY ARRAY['v2', 'v3', 'v4'] LOOP FOREACH q IN ARRAY ARRAY[
+>   'INSERT INTO % VALUES (''n'', 7, 70)', 'INSERT INTO % (!) VALUES (8), (9)', 'INSERT INTO % DEFAULT VALUES', 'INSERT INTO % (!) SELECT 10', 'INSERT INTO % (!) VALUES (11) RETURNING *', 'INSERT INTO % (!) VALUES (1) ON CONFLICT DO NOTHING', 'INSERT INTO % (!) VALUES (1) ON CONFLICT (!) DO UPDATE SET a = 99', 'INSERT INTO % (!, a) VALUES (12, DEFAULT)',
+>   'UPDATE % SET a = 50 WHERE ! = 1', 'UPDATE % SET a = a + 1', 'UPDATE % SET x = ''u'' WHERE ! IN (1, 2) RETURNING !, x', 'UPDATE % q SET a = 7 WHERE q.! = 3 RETURNING q.*', 'UPDATE % SET a = 5 FROM (VALUES (1), (2)) f (j) WHERE f.j = !', 'UPDATE % SET a = DEFAULT WHERE ! = 1', 'UPDATE % SET ! = ! + 100 WHERE ! = 4',
+>   'DELETE FROM % WHERE ! = 1', 'DELETE FROM %', 'DELETE FROM % WHERE ! = 2 RETURNING *', 'DELETE FROM % q USING (VALUES (1), (2)) f (j) WHERE f.j = q.! RETURNING q.!', 'DELETE FROM % WHERE EXISTS (SELECT FROM lg) OR ! = 5', 'DELETE FROM % WHERE ! = 3 AND a > (SELECT min(m.a) FROM b m)',
+>   'WITH c AS (DELETE FROM % WHERE ! = 1 RETURNING !) SELECT * FROM c', 'WITH c AS (INSERT INTO % (!) VALUES (15)) SELECT 1',
+>   'MERGE INTO % q USING (VALUES (1), (20)) f (j) ON f.j = q.! WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT (!) VALUES (j)', 'MERGE INTO % q USING (VALUES (1), (20)) f (j) ON f.j = q.! WHEN MATCHED THEN UPDATE SET a = 3'] LOOP
+>   PERFORM fill(); q := replace(replace(q, '%', w), '!', CASE w WHEN 'v2' THEN 'i' ELSE 'k' END); IF w <> 'v2' THEN q := replace(q, '(''n'', 7, 70)', CASE w WHEN 'v3' THEN '(7, ''n'', 70)' ELSE '(7, 70, ''n'')' END); END IF;
+>   r := ''; BEGIN IF q ~ 'RETURNING|SELECT 1$' THEN DECLARE x record; BEGIN FOR x IN EXECUTE q LOOP r := r || ' ' || x::text; END LOOP; END; ELSE EXECUTE q; END IF; EXCEPTION WHEN OTHERS THEN r := sqlstate || ' ' || sqlerrm; END;
+>   RETURN NEXT rpad(q, 60) || ' => ' || r || ' ## ' || state(); END LOOP; END LOOP; END $$
+-- CREATE FUNCTION
+
+> CREATE RULE ri AS ON INSERT TO v1 DO INSTEAD INSERT INTO lg VALUES ('i' || new.id || coalesce(new.v, '-') || coalesce(new.a::text, '-'))
+-- CREATE RULE
+
+> CREATE RULE ru AS ON UPDATE TO v1 DO INSTEAD INSERT INTO lg VALUES ('u' || old.id || new.id || coalesce(new.v, '-') || coalesce(new.a::text, '-'))
+-- CREATE RULE
+
+> CREATE RULE rd AS ON DELETE TO v1 DO INSTEAD INSERT INTO lg VALUES ('d' || old.id)
+-- CREATE RULE
+
+> SELECT go()
+go:text
+DELETE FROM v2                                               =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d1 d2 d3 d4 d5 d6
+DELETE FROM v2 WHERE EXISTS (SELECT FROM lg) OR i = 5        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d5
+DELETE FROM v2 WHERE i = 1                                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d1
+DELETE FROM v2 WHERE i = 2 RETURNING *                       => 0A000 cannot perform DELETE RETURNING on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v2 WHERE i = 3 AND a > (SELECT min(m.a) FROM b m =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d3
+DELETE FROM v2 q USING (VALUES (1), (2)) f (j) WHERE f.j = q => 0A000 cannot perform DELETE RETURNING on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v3                                               =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d1 d2 d3 d4 d5 d6
+DELETE FROM v3 WHERE EXISTS (SELECT FROM lg) OR k = 5        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d5
+DELETE FROM v3 WHERE k = 1                                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d1
+DELETE FROM v3 WHERE k = 2 RETURNING *                       => 0A000 cannot perform DELETE RETURNING on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v3 WHERE k = 3 AND a > (SELECT min(m.a) FROM b m =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d3
+DELETE FROM v3 q USING (VALUES (1), (2)) f (j) WHERE f.j = q => 0A000 cannot perform DELETE RETURNING on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v4                                               =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d1 d2 d3 d4 d5 d6
+DELETE FROM v4 WHERE EXISTS (SELECT FROM lg) OR k = 5        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d5
+DELETE FROM v4 WHERE k = 1                                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d1
+DELETE FROM v4 WHERE k = 2 RETURNING *                       => 0A000 cannot perform DELETE RETURNING on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v4 WHERE k = 3 AND a > (SELECT min(m.a) FROM b m =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d3
+DELETE FROM v4 q USING (VALUES (1), (2)) f (j) WHERE f.j = q => 0A000 cannot perform DELETE RETURNING on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v2 (i) SELECT 10                                 =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i10--
+INSERT INTO v2 (i) VALUES (1) ON CONFLICT (i) DO UPDATE SET  => 0A000 INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v2 (i) VALUES (1) ON CONFLICT DO NOTHING         => 0A000 INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v2 (i) VALUES (11) RETURNING *                   => 0A000 cannot perform INSERT RETURNING on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v2 (i) VALUES (8), (9)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i8-- i9--
+INSERT INTO v2 (i, a) VALUES (12, DEFAULT)                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i12--
+INSERT INTO v2 DEFAULT VALUES                                =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v2 VALUES ('n', 7, 70)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i7n70
+INSERT INTO v3 (k) SELECT 10                                 =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i10--
+INSERT INTO v3 (k) VALUES (1) ON CONFLICT (k) DO UPDATE SET  => 0A000 INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v3 (k) VALUES (1) ON CONFLICT DO NOTHING         => 0A000 INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v3 (k) VALUES (11) RETURNING *                   => 0A000 cannot perform INSERT RETURNING on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v3 (k) VALUES (8), (9)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i8-- i9--
+INSERT INTO v3 (k, a) VALUES (12, DEFAULT)                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i12--
+INSERT INTO v3 DEFAULT VALUES                                =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v3 VALUES (7, 'n', 70)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i7n70
+INSERT INTO v4 (k) SELECT 10                                 =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i10--
+INSERT INTO v4 (k) VALUES (1) ON CONFLICT (k) DO UPDATE SET  => 0A000 INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v4 (k) VALUES (1) ON CONFLICT DO NOTHING         => 0A000 INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v4 (k) VALUES (11) RETURNING *                   => 0A000 cannot perform INSERT RETURNING on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v4 (k) VALUES (8), (9)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i8-- i9--
+INSERT INTO v4 (k, a) VALUES (12, DEFAULT)                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i12--
+INSERT INTO v4 DEFAULT VALUES                                =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v4 VALUES (7, 70, 'n')                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i7n70
+MERGE INTO v2 q USING (VALUES (1), (20)) f (j) ON f.j = q.i  => 0A000 cannot execute MERGE on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+MERGE INTO v2 q USING (VALUES (1), (20)) f (j) ON f.j = q.i  => 0A000 cannot execute MERGE on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+MERGE INTO v3 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  => 0A000 cannot execute MERGE on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+MERGE INTO v3 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  => 0A000 cannot execute MERGE on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+MERGE INTO v4 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  => 0A000 cannot execute MERGE on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+MERGE INTO v4 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  => 0A000 cannot execute MERGE on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v2 SET a = 5 FROM (VALUES (1), (2)) f (j) WHERE f.j = =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | u11x15 u22x25
+UPDATE v2 SET a = 50 WHERE i = 1                             =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | u11x150
+UPDATE v2 SET a = DEFAULT WHERE i = 1                        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | u11x1-
+UPDATE v2 SET a = a + 1                                      =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | u11x12 u22x23 u33x34 u44x45 u55x56 u66x67
+UPDATE v2 SET i = i + 100 WHERE i = 4                        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | u4104x44
+UPDATE v2 SET x = 'u' WHERE i IN (1, 2) RETURNING i, x       => 0A000 cannot perform UPDATE RETURNING on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v2 q SET a = 7 WHERE q.i = 3 RETURNING q.*            => 0A000 cannot perform UPDATE RETURNING on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v3 SET a = 5 FROM (VALUES (1), (2)) f (j) WHERE f.j = =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | u11x15 u22x25
+UPDATE v3 SET a = 50 WHERE k = 1                             =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | u11x150
+UPDATE v3 SET a = DEFAULT WHERE k = 1                        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | u11x1-
+UPDATE v3 SET a = a + 1                                      =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | u11x12 u22x23 u33x34 u44x45 u55x56 u66x67
+UPDATE v3 SET k = k + 100 WHERE k = 4                        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | u4104x44
+UPDATE v3 SET x = 'u' WHERE k IN (1, 2) RETURNING k, x       => 0A000 cannot perform UPDATE RETURNING on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v3 q SET a = 7 WHERE q.k = 3 RETURNING q.*            => 0A000 cannot perform UPDATE RETURNING on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v4 SET a = 5 FROM (VALUES (1), (2)) f (j) WHERE f.j = =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | u11x15 u22x25
+UPDATE v4 SET a = 50 WHERE k = 1                             =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | u11x150
+UPDATE v4 SET a = DEFAULT WHERE k = 1                        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | u11x1-
+UPDATE v4 SET a = a + 1                                      =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | u11x12 u22x23 u33x34 u44x45 u55x56 u66x67
+UPDATE v4 SET k = k + 100 WHERE k = 4                        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | u4104x44
+UPDATE v4 SET x = 'u' WHERE k IN (1, 2) RETURNING k, x       => 0A000 cannot perform UPDATE RETURNING on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v4 q SET a = 7 WHERE q.k = 3 RETURNING q.*            => 0A000 cannot perform UPDATE RETURNING on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+WITH c AS (DELETE FROM v2 WHERE i = 1 RETURNING i) SELECT *  => 0A000 cannot perform DELETE RETURNING on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+WITH c AS (DELETE FROM v3 WHERE k = 1 RETURNING k) SELECT *  => 0A000 cannot perform DELETE RETURNING on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+WITH c AS (DELETE FROM v4 WHERE k = 1 RETURNING k) SELECT *  => 0A000 cannot perform DELETE RETURNING on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+WITH c AS (INSERT INTO v2 (i) VALUES (15)) SELECT 1          =>  (1) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i15--
+WITH c AS (INSERT INTO v3 (k) VALUES (15)) SELECT 1          =>  (1) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i15--
+WITH c AS (INSERT INTO v4 (k) VALUES (15)) SELECT 1          =>  (1) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i15--
+-- SELECT 75
+
+> CREATE OR REPLACE RULE ri AS ON INSERT TO v1 DO INSTEAD NOTHING
+-- CREATE RULE
+
+> CREATE OR REPLACE RULE ru AS ON UPDATE TO v1 DO INSTEAD NOTHING
+-- CREATE RULE
+
+> CREATE OR REPLACE RULE rd AS ON DELETE TO v1 DO INSTEAD NOTHING
+-- CREATE RULE
+
+> SELECT go()
+go:text
+DELETE FROM v2                                               =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v2 WHERE EXISTS (SELECT FROM lg) OR i = 5        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v2 WHERE i = 1                                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v2 WHERE i = 2 RETURNING *                       => 0A000 cannot perform DELETE RETURNING on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v2 WHERE i = 3 AND a > (SELECT min(m.a) FROM b m =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v2 q USING (VALUES (1), (2)) f (j) WHERE f.j = q => 0A000 cannot perform DELETE RETURNING on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v3                                               =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v3 WHERE EXISTS (SELECT FROM lg) OR k = 5        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v3 WHERE k = 1                                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v3 WHERE k = 2 RETURNING *                       => 0A000 cannot perform DELETE RETURNING on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v3 WHERE k = 3 AND a > (SELECT min(m.a) FROM b m =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v3 q USING (VALUES (1), (2)) f (j) WHERE f.j = q => 0A000 cannot perform DELETE RETURNING on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v4                                               =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v4 WHERE EXISTS (SELECT FROM lg) OR k = 5        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v4 WHERE k = 1                                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v4 WHERE k = 2 RETURNING *                       => 0A000 cannot perform DELETE RETURNING on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v4 WHERE k = 3 AND a > (SELECT min(m.a) FROM b m =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v4 q USING (VALUES (1), (2)) f (j) WHERE f.j = q => 0A000 cannot perform DELETE RETURNING on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v2 (i) SELECT 10                                 =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v2 (i) VALUES (1) ON CONFLICT (i) DO UPDATE SET  => 0A000 INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v2 (i) VALUES (1) ON CONFLICT DO NOTHING         => 0A000 INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v2 (i) VALUES (11) RETURNING *                   => 0A000 cannot perform INSERT RETURNING on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v2 (i) VALUES (8), (9)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v2 (i, a) VALUES (12, DEFAULT)                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v2 DEFAULT VALUES                                =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v2 VALUES ('n', 7, 70)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v3 (k) SELECT 10                                 =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v3 (k) VALUES (1) ON CONFLICT (k) DO UPDATE SET  => 0A000 INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v3 (k) VALUES (1) ON CONFLICT DO NOTHING         => 0A000 INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v3 (k) VALUES (11) RETURNING *                   => 0A000 cannot perform INSERT RETURNING on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v3 (k) VALUES (8), (9)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v3 (k, a) VALUES (12, DEFAULT)                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v3 DEFAULT VALUES                                =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v3 VALUES (7, 'n', 70)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v4 (k) SELECT 10                                 =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v4 (k) VALUES (1) ON CONFLICT (k) DO UPDATE SET  => 0A000 INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v4 (k) VALUES (1) ON CONFLICT DO NOTHING         => 0A000 INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v4 (k) VALUES (11) RETURNING *                   => 0A000 cannot perform INSERT RETURNING on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v4 (k) VALUES (8), (9)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v4 (k, a) VALUES (12, DEFAULT)                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v4 DEFAULT VALUES                                =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v4 VALUES (7, 70, 'n')                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+MERGE INTO v2 q USING (VALUES (1), (20)) f (j) ON f.j = q.i  => 0A000 cannot execute MERGE on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+MERGE INTO v2 q USING (VALUES (1), (20)) f (j) ON f.j = q.i  => 0A000 cannot execute MERGE on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+MERGE INTO v3 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  => 0A000 cannot execute MERGE on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+MERGE INTO v3 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  => 0A000 cannot execute MERGE on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+MERGE INTO v4 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  => 0A000 cannot execute MERGE on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+MERGE INTO v4 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  => 0A000 cannot execute MERGE on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v2 SET a = 5 FROM (VALUES (1), (2)) f (j) WHERE f.j = =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v2 SET a = 50 WHERE i = 1                             =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v2 SET a = DEFAULT WHERE i = 1                        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v2 SET a = a + 1                                      =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v2 SET i = i + 100 WHERE i = 4                        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v2 SET x = 'u' WHERE i IN (1, 2) RETURNING i, x       => 0A000 cannot perform UPDATE RETURNING on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v2 q SET a = 7 WHERE q.i = 3 RETURNING q.*            => 0A000 cannot perform UPDATE RETURNING on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v3 SET a = 5 FROM (VALUES (1), (2)) f (j) WHERE f.j = =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v3 SET a = 50 WHERE k = 1                             =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v3 SET a = DEFAULT WHERE k = 1                        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v3 SET a = a + 1                                      =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v3 SET k = k + 100 WHERE k = 4                        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v3 SET x = 'u' WHERE k IN (1, 2) RETURNING k, x       => 0A000 cannot perform UPDATE RETURNING on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v3 q SET a = 7 WHERE q.k = 3 RETURNING q.*            => 0A000 cannot perform UPDATE RETURNING on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v4 SET a = 5 FROM (VALUES (1), (2)) f (j) WHERE f.j = =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v4 SET a = 50 WHERE k = 1                             =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v4 SET a = DEFAULT WHERE k = 1                        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v4 SET a = a + 1                                      =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v4 SET k = k + 100 WHERE k = 4                        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v4 SET x = 'u' WHERE k IN (1, 2) RETURNING k, x       => 0A000 cannot perform UPDATE RETURNING on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v4 q SET a = 7 WHERE q.k = 3 RETURNING q.*            => 0A000 cannot perform UPDATE RETURNING on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+WITH c AS (DELETE FROM v2 WHERE i = 1 RETURNING i) SELECT *  => 0A000 cannot perform DELETE RETURNING on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+WITH c AS (DELETE FROM v3 WHERE k = 1 RETURNING k) SELECT *  => 0A000 cannot perform DELETE RETURNING on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+WITH c AS (DELETE FROM v4 WHERE k = 1 RETURNING k) SELECT *  => 0A000 cannot perform DELETE RETURNING on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+WITH c AS (INSERT INTO v2 (i) VALUES (15)) SELECT 1          => 0A000 DO INSTEAD NOTHING rules are not supported for data-modifying statements in WITH ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+WITH c AS (INSERT INTO v3 (k) VALUES (15)) SELECT 1          => 0A000 DO INSTEAD NOTHING rules are not supported for data-modifying statements in WITH ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+WITH c AS (INSERT INTO v4 (k) VALUES (15)) SELECT 1          => 0A000 DO INSTEAD NOTHING rules are not supported for data-modifying statements in WITH ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+-- SELECT 75
+
+> CREATE OR REPLACE RULE ri AS ON INSERT TO v1 DO ALSO INSERT INTO lg VALUES ('i' || new.id)
+-- CREATE RULE
+
+> CREATE OR REPLACE RULE ru AS ON UPDATE TO v1 DO ALSO INSERT INTO lg VALUES ('u' || old.id)
+-- CREATE RULE
+
+> CREATE OR REPLACE RULE rd AS ON DELETE TO v1 DO ALSO INSERT INTO lg VALUES ('d' || old.id)
+-- CREATE RULE
+
+> SELECT go()
+go:text
+DELETE FROM v2                                               =>  ##  | d1 d2 d3 d4 d5 d6
+DELETE FROM v2 WHERE EXISTS (SELECT FROM lg) OR i = 5        =>  ##  | d5
+DELETE FROM v2 WHERE i = 1                                   =>  ## 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d1
+DELETE FROM v2 WHERE i = 2 RETURNING *                       =>  (x2,2,2) ## 1:1:x1 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d2
+DELETE FROM v2 WHERE i = 3 AND a > (SELECT min(m.a) FROM b m =>  ## 1:1:x1 2:2:x2 4:4:x4 5:5:x5 6:6:x6 | d3
+DELETE FROM v2 q USING (VALUES (1), (2)) f (j) WHERE f.j = q =>  (1) (2) ## 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d1 d2
+DELETE FROM v3                                               =>  ##  | d1 d2 d3 d4 d5 d6
+DELETE FROM v3 WHERE EXISTS (SELECT FROM lg) OR k = 5        =>  ##  | d5
+DELETE FROM v3 WHERE k = 1                                   =>  ## 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d1
+DELETE FROM v3 WHERE k = 2 RETURNING *                       =>  (2,x2,2) ## 1:1:x1 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d2
+DELETE FROM v3 WHERE k = 3 AND a > (SELECT min(m.a) FROM b m =>  ## 1:1:x1 2:2:x2 4:4:x4 5:5:x5 6:6:x6 | d3
+DELETE FROM v3 q USING (VALUES (1), (2)) f (j) WHERE f.j = q =>  (1) (2) ## 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d1 d2
+DELETE FROM v4                                               =>  ##  | d1 d2 d3 d4 d5 d6
+DELETE FROM v4 WHERE EXISTS (SELECT FROM lg) OR k = 5        =>  ##  | d5
+DELETE FROM v4 WHERE k = 1                                   =>  ## 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d1
+DELETE FROM v4 WHERE k = 2 RETURNING *                       =>  (2,2,x2) ## 1:1:x1 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d2
+DELETE FROM v4 WHERE k = 3 AND a > (SELECT min(m.a) FROM b m =>  ## 1:1:x1 2:2:x2 4:4:x4 5:5:x5 6:6:x6 | d3
+DELETE FROM v4 q USING (VALUES (1), (2)) f (j) WHERE f.j = q =>  (1) (2) ## 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d1 d2
+INSERT INTO v2 (i) SELECT 10                                 =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 10:5:- | i10
+INSERT INTO v2 (i) VALUES (1) ON CONFLICT (i) DO UPDATE SET  =>  ## 1:99:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1
+INSERT INTO v2 (i) VALUES (1) ON CONFLICT DO NOTHING         =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1
+INSERT INTO v2 (i) VALUES (11) RETURNING *                   =>  (,11,5) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 11:5:- | i11
+INSERT INTO v2 (i) VALUES (8), (9)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 8:5:- 9:5:- | i8 i9
+INSERT INTO v2 (i, a) VALUES (12, DEFAULT)                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 12:5:- | i12
+INSERT INTO v2 DEFAULT VALUES                                => 23502 null value in column "id" of relation "b" violates not-null constraint ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v2 VALUES ('n', 7, 70)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 7:70:n | i7
+INSERT INTO v3 (k) SELECT 10                                 =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 10:5:- | i10
+INSERT INTO v3 (k) VALUES (1) ON CONFLICT (k) DO UPDATE SET  =>  ## 1:99:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1
+INSERT INTO v3 (k) VALUES (1) ON CONFLICT DO NOTHING         =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1
+INSERT INTO v3 (k) VALUES (11) RETURNING *                   =>  (11,,5) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 11:5:- | i11
+INSERT INTO v3 (k) VALUES (8), (9)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 8:5:- 9:5:- | i8 i9
+INSERT INTO v3 (k, a) VALUES (12, DEFAULT)                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 12:5:- | i12
+INSERT INTO v3 DEFAULT VALUES                                => 23502 null value in column "id" of relation "b" violates not-null constraint ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v3 VALUES (7, 'n', 70)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 7:70:n | i7
+INSERT INTO v4 (k) SELECT 10                                 =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 10:5:- | i10
+INSERT INTO v4 (k) VALUES (1) ON CONFLICT (k) DO UPDATE SET  =>  ## 1:99:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1
+INSERT INTO v4 (k) VALUES (1) ON CONFLICT DO NOTHING         =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1
+INSERT INTO v4 (k) VALUES (11) RETURNING *                   =>  (11,5,) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 11:5:- | i11
+INSERT INTO v4 (k) VALUES (8), (9)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 8:5:- 9:5:- | i8 i9
+INSERT INTO v4 (k, a) VALUES (12, DEFAULT)                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 12:5:- | i12
+INSERT INTO v4 DEFAULT VALUES                                => 23502 null value in column "id" of relation "b" violates not-null constraint ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v4 VALUES (7, 70, 'n')                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 7:70:n | i7
+MERGE INTO v2 q USING (VALUES (1), (20)) f (j) ON f.j = q.i  => 0A000 cannot execute MERGE on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+MERGE INTO v2 q USING (VALUES (1), (20)) f (j) ON f.j = q.i  => 0A000 cannot execute MERGE on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+MERGE INTO v3 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  => 0A000 cannot execute MERGE on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+MERGE INTO v3 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  => 0A000 cannot execute MERGE on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+MERGE INTO v4 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  => 0A000 cannot execute MERGE on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+MERGE INTO v4 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  => 0A000 cannot execute MERGE on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v2 SET a = 5 FROM (VALUES (1), (2)) f (j) WHERE f.j = =>  ## 1:5:x1 2:5:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | u1 u2
+UPDATE v2 SET a = 50 WHERE i = 1                             =>  ## 1:50:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | u1
+UPDATE v2 SET a = DEFAULT WHERE i = 1                        =>  ## 1:-:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | u1
+UPDATE v2 SET a = a + 1                                      =>  ## 1:2:x1 2:3:x2 3:4:x3 4:5:x4 5:6:x5 6:7:x6 | u1 u2 u3 u4 u5 u6
+UPDATE v2 SET i = i + 100 WHERE i = 4                        =>  ## 1:1:x1 2:2:x2 3:3:x3 5:5:x5 6:6:x6 104:4:x4 | u4
+UPDATE v2 SET x = 'u' WHERE i IN (1, 2) RETURNING i, x       =>  (1,u) (2,u) ## 1:1:u 2:2:u 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | u1 u2
+UPDATE v2 q SET a = 7 WHERE q.i = 3 RETURNING q.*            =>  (x3,3,7) ## 1:1:x1 2:2:x2 3:7:x3 4:4:x4 5:5:x5 6:6:x6 | u3
+UPDATE v3 SET a = 5 FROM (VALUES (1), (2)) f (j) WHERE f.j = =>  ## 1:5:x1 2:5:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | u1 u2
+UPDATE v3 SET a = 50 WHERE k = 1                             =>  ## 1:50:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | u1
+UPDATE v3 SET a = DEFAULT WHERE k = 1                        =>  ## 1:-:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | u1
+UPDATE v3 SET a = a + 1                                      =>  ## 1:2:x1 2:3:x2 3:4:x3 4:5:x4 5:6:x5 6:7:x6 | u1 u2 u3 u4 u5 u6
+UPDATE v3 SET k = k + 100 WHERE k = 4                        =>  ## 1:1:x1 2:2:x2 3:3:x3 5:5:x5 6:6:x6 104:4:x4 | u4
+UPDATE v3 SET x = 'u' WHERE k IN (1, 2) RETURNING k, x       =>  (1,u) (2,u) ## 1:1:u 2:2:u 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | u1 u2
+UPDATE v3 q SET a = 7 WHERE q.k = 3 RETURNING q.*            =>  (3,x3,7) ## 1:1:x1 2:2:x2 3:7:x3 4:4:x4 5:5:x5 6:6:x6 | u3
+UPDATE v4 SET a = 5 FROM (VALUES (1), (2)) f (j) WHERE f.j = =>  ## 1:5:x1 2:5:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | u1 u2
+UPDATE v4 SET a = 50 WHERE k = 1                             =>  ## 1:50:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | u1
+UPDATE v4 SET a = DEFAULT WHERE k = 1                        =>  ## 1:-:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | u1
+UPDATE v4 SET a = a + 1                                      =>  ## 1:2:x1 2:3:x2 3:4:x3 4:5:x4 5:6:x5 6:7:x6 | u1 u2 u3 u4 u5 u6
+UPDATE v4 SET k = k + 100 WHERE k = 4                        =>  ## 1:1:x1 2:2:x2 3:3:x3 5:5:x5 6:6:x6 104:4:x4 | u4
+UPDATE v4 SET x = 'u' WHERE k IN (1, 2) RETURNING k, x       =>  (1,u) (2,u) ## 1:1:u 2:2:u 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | u1 u2
+UPDATE v4 q SET a = 7 WHERE q.k = 3 RETURNING q.*            =>  (3,7,x3) ## 1:1:x1 2:2:x2 3:7:x3 4:4:x4 5:5:x5 6:6:x6 | u3
+WITH c AS (DELETE FROM v2 WHERE i = 1 RETURNING i) SELECT *  => 0A000 DO ALSO rules are not supported for data-modifying statements in WITH ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+WITH c AS (DELETE FROM v3 WHERE k = 1 RETURNING k) SELECT *  => 0A000 DO ALSO rules are not supported for data-modifying statements in WITH ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+WITH c AS (DELETE FROM v4 WHERE k = 1 RETURNING k) SELECT *  => 0A000 DO ALSO rules are not supported for data-modifying statements in WITH ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+WITH c AS (INSERT INTO v2 (i) VALUES (15)) SELECT 1          => 0A000 DO ALSO rules are not supported for data-modifying statements in WITH ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+WITH c AS (INSERT INTO v3 (k) VALUES (15)) SELECT 1          => 0A000 DO ALSO rules are not supported for data-modifying statements in WITH ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+WITH c AS (INSERT INTO v4 (k) VALUES (15)) SELECT 1          => 0A000 DO ALSO rules are not supported for data-modifying statements in WITH ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+-- SELECT 75
+
+> CREATE OR REPLACE RULE ri AS ON INSERT TO v1 WHERE new.id > 8 DO INSTEAD INSERT INTO lg VALUES ('i' || new.id)
+-- CREATE RULE
+
+> CREATE OR REPLACE RULE ru AS ON UPDATE TO v1 WHERE old.id = 1 DO INSTEAD INSERT INTO lg VALUES ('u' || old.id)
+-- CREATE RULE
+
+> CREATE OR REPLACE RULE rd AS ON DELETE TO v1 WHERE old.id = 1 DO INSTEAD INSERT INTO lg VALUES ('d' || old.id)
+-- CREATE RULE
+
+> SELECT go()
+go:text
+DELETE FROM v2                                               => 55000 cannot delete from view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v2 WHERE EXISTS (SELECT FROM lg) OR i = 5        => 55000 cannot delete from view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v2 WHERE i = 1                                   => 55000 cannot delete from view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v2 WHERE i = 2 RETURNING *                       => 55000 cannot delete from view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v2 WHERE i = 3 AND a > (SELECT min(m.a) FROM b m => 55000 cannot delete from view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v2 q USING (VALUES (1), (2)) f (j) WHERE f.j = q => 55000 cannot delete from view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v3                                               => 55000 cannot delete from view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v3 WHERE EXISTS (SELECT FROM lg) OR k = 5        => 55000 cannot delete from view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v3 WHERE k = 1                                   => 55000 cannot delete from view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v3 WHERE k = 2 RETURNING *                       => 55000 cannot delete from view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v3 WHERE k = 3 AND a > (SELECT min(m.a) FROM b m => 55000 cannot delete from view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v3 q USING (VALUES (1), (2)) f (j) WHERE f.j = q => 55000 cannot delete from view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v4                                               => 55000 cannot delete from view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v4 WHERE EXISTS (SELECT FROM lg) OR k = 5        => 55000 cannot delete from view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v4 WHERE k = 1                                   => 55000 cannot delete from view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v4 WHERE k = 2 RETURNING *                       => 55000 cannot delete from view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v4 WHERE k = 3 AND a > (SELECT min(m.a) FROM b m => 55000 cannot delete from view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v4 q USING (VALUES (1), (2)) f (j) WHERE f.j = q => 55000 cannot delete from view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v2 (i) SELECT 10                                 => 55000 cannot insert into view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v2 (i) VALUES (1) ON CONFLICT (i) DO UPDATE SET  => 55000 cannot insert into view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v2 (i) VALUES (1) ON CONFLICT DO NOTHING         => 55000 cannot insert into view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v2 (i) VALUES (11) RETURNING *                   => 55000 cannot insert into view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v2 (i) VALUES (8), (9)                           => 55000 cannot insert into view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v2 (i, a) VALUES (12, DEFAULT)                   => 55000 cannot insert into view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v2 DEFAULT VALUES                                => 55000 cannot insert into view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v2 VALUES ('n', 7, 70)                           => 55000 cannot insert into view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v3 (k) SELECT 10                                 => 55000 cannot insert into view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v3 (k) VALUES (1) ON CONFLICT (k) DO UPDATE SET  => 55000 cannot insert into view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v3 (k) VALUES (1) ON CONFLICT DO NOTHING         => 55000 cannot insert into view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v3 (k) VALUES (11) RETURNING *                   => 55000 cannot insert into view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v3 (k) VALUES (8), (9)                           => 55000 cannot insert into view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v3 (k, a) VALUES (12, DEFAULT)                   => 55000 cannot insert into view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v3 DEFAULT VALUES                                => 55000 cannot insert into view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v3 VALUES (7, 'n', 70)                           => 55000 cannot insert into view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v4 (k) SELECT 10                                 => 55000 cannot insert into view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v4 (k) VALUES (1) ON CONFLICT (k) DO UPDATE SET  => 55000 cannot insert into view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v4 (k) VALUES (1) ON CONFLICT DO NOTHING         => 55000 cannot insert into view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v4 (k) VALUES (11) RETURNING *                   => 55000 cannot insert into view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v4 (k) VALUES (8), (9)                           => 55000 cannot insert into view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v4 (k, a) VALUES (12, DEFAULT)                   => 55000 cannot insert into view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v4 DEFAULT VALUES                                => 55000 cannot insert into view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v4 VALUES (7, 70, 'n')                           => 55000 cannot insert into view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+MERGE INTO v2 q USING (VALUES (1), (20)) f (j) ON f.j = q.i  => 0A000 cannot execute MERGE on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+MERGE INTO v2 q USING (VALUES (1), (20)) f (j) ON f.j = q.i  => 0A000 cannot execute MERGE on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+MERGE INTO v3 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  => 0A000 cannot execute MERGE on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+MERGE INTO v3 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  => 0A000 cannot execute MERGE on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+MERGE INTO v4 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  => 0A000 cannot execute MERGE on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+MERGE INTO v4 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  => 0A000 cannot execute MERGE on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v2 SET a = 5 FROM (VALUES (1), (2)) f (j) WHERE f.j = => 55000 cannot update view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v2 SET a = 50 WHERE i = 1                             => 55000 cannot update view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v2 SET a = DEFAULT WHERE i = 1                        => 55000 cannot update view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v2 SET a = a + 1                                      => 55000 cannot update view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v2 SET i = i + 100 WHERE i = 4                        => 55000 cannot update view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v2 SET x = 'u' WHERE i IN (1, 2) RETURNING i, x       => 55000 cannot update view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v2 q SET a = 7 WHERE q.i = 3 RETURNING q.*            => 55000 cannot update view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v3 SET a = 5 FROM (VALUES (1), (2)) f (j) WHERE f.j = => 55000 cannot update view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v3 SET a = 50 WHERE k = 1                             => 55000 cannot update view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v3 SET a = DEFAULT WHERE k = 1                        => 55000 cannot update view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v3 SET a = a + 1                                      => 55000 cannot update view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v3 SET k = k + 100 WHERE k = 4                        => 55000 cannot update view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v3 SET x = 'u' WHERE k IN (1, 2) RETURNING k, x       => 55000 cannot update view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v3 q SET a = 7 WHERE q.k = 3 RETURNING q.*            => 55000 cannot update view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v4 SET a = 5 FROM (VALUES (1), (2)) f (j) WHERE f.j = => 55000 cannot update view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v4 SET a = 50 WHERE k = 1                             => 55000 cannot update view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v4 SET a = DEFAULT WHERE k = 1                        => 55000 cannot update view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v4 SET a = a + 1                                      => 55000 cannot update view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v4 SET k = k + 100 WHERE k = 4                        => 55000 cannot update view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v4 SET x = 'u' WHERE k IN (1, 2) RETURNING k, x       => 55000 cannot update view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v4 q SET a = 7 WHERE q.k = 3 RETURNING q.*            => 55000 cannot update view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+WITH c AS (DELETE FROM v2 WHERE i = 1 RETURNING i) SELECT *  => 55000 cannot delete from view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+WITH c AS (DELETE FROM v3 WHERE k = 1 RETURNING k) SELECT *  => 55000 cannot delete from view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+WITH c AS (DELETE FROM v4 WHERE k = 1 RETURNING k) SELECT *  => 55000 cannot delete from view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+WITH c AS (INSERT INTO v2 (i) VALUES (15)) SELECT 1          => 55000 cannot insert into view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+WITH c AS (INSERT INTO v3 (k) VALUES (15)) SELECT 1          => 55000 cannot insert into view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+WITH c AS (INSERT INTO v4 (k) VALUES (15)) SELECT 1          => 55000 cannot insert into view "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+-- SELECT 75
+
+> DROP RULE ri ON v1
+-- DROP RULE
+
+> DROP RULE ru ON v1
+-- DROP RULE
+
+> DROP RULE rd ON v1
+-- DROP RULE
+
+> CREATE RULE ri AS ON INSERT TO b WHERE new.a = -1 DO ALSO NOTHING
+-- CREATE RULE
+
+> CREATE RULE ru AS ON UPDATE TO v1 DO INSTEAD UPDATE b SET a = new.a + 1000 WHERE id = old.id RETURNING b.*
+-- CREATE RULE
+
+> CREATE RULE rd AS ON DELETE TO v1 DO INSTEAD DELETE FROM b WHERE id = old.id AND id <> 2 RETURNING *
+-- CREATE RULE
+
+> SELECT go()
+go:text
+DELETE FROM v2                                               =>  ## 2:2:x2 | 
+DELETE FROM v2 WHERE EXISTS (SELECT FROM lg) OR i = 5        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 6:6:x6 | 
+DELETE FROM v2 WHERE i = 1                                   =>  ## 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v2 WHERE i = 2 RETURNING *                       =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v2 WHERE i = 3 AND a > (SELECT min(m.a) FROM b m =>  ## 1:1:x1 2:2:x2 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v2 q USING (VALUES (1), (2)) f (j) WHERE f.j = q =>  (1) ## 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v3                                               =>  ## 2:2:x2 | 
+DELETE FROM v3 WHERE EXISTS (SELECT FROM lg) OR k = 5        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 6:6:x6 | 
+DELETE FROM v3 WHERE k = 1                                   =>  ## 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v3 WHERE k = 2 RETURNING *                       =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v3 WHERE k = 3 AND a > (SELECT min(m.a) FROM b m =>  ## 1:1:x1 2:2:x2 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v3 q USING (VALUES (1), (2)) f (j) WHERE f.j = q =>  (1) ## 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v4                                               =>  ## 2:2:x2 | 
+DELETE FROM v4 WHERE EXISTS (SELECT FROM lg) OR k = 5        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 6:6:x6 | 
+DELETE FROM v4 WHERE k = 1                                   =>  ## 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v4 WHERE k = 2 RETURNING *                       =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v4 WHERE k = 3 AND a > (SELECT min(m.a) FROM b m =>  ## 1:1:x1 2:2:x2 4:4:x4 5:5:x5 6:6:x6 | 
+DELETE FROM v4 q USING (VALUES (1), (2)) f (j) WHERE f.j = q =>  (1) ## 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v2 (i) SELECT 10                                 =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 10:5:- | 
+INSERT INTO v2 (i) VALUES (1) ON CONFLICT (i) DO UPDATE SET  =>  ## 1:99:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v2 (i) VALUES (1) ON CONFLICT DO NOTHING         =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v2 (i) VALUES (11) RETURNING *                   =>  (,11,5) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 11:5:- | 
+INSERT INTO v2 (i) VALUES (8), (9)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 8:5:- 9:5:- | 
+INSERT INTO v2 (i, a) VALUES (12, DEFAULT)                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 12:5:- | 
+INSERT INTO v2 DEFAULT VALUES                                => 23502 null value in column "id" of relation "b" violates not-null constraint ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v2 VALUES ('n', 7, 70)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 7:70:n | 
+INSERT INTO v3 (k) SELECT 10                                 =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 10:5:- | 
+INSERT INTO v3 (k) VALUES (1) ON CONFLICT (k) DO UPDATE SET  =>  ## 1:99:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v3 (k) VALUES (1) ON CONFLICT DO NOTHING         =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v3 (k) VALUES (11) RETURNING *                   =>  (11,,5) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 11:5:- | 
+INSERT INTO v3 (k) VALUES (8), (9)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 8:5:- 9:5:- | 
+INSERT INTO v3 (k, a) VALUES (12, DEFAULT)                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 12:5:- | 
+INSERT INTO v3 DEFAULT VALUES                                => 23502 null value in column "id" of relation "b" violates not-null constraint ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v3 VALUES (7, 'n', 70)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 7:70:n | 
+INSERT INTO v4 (k) SELECT 10                                 =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 10:5:- | 
+INSERT INTO v4 (k) VALUES (1) ON CONFLICT (k) DO UPDATE SET  =>  ## 1:99:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v4 (k) VALUES (1) ON CONFLICT DO NOTHING         =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v4 (k) VALUES (11) RETURNING *                   =>  (11,5,) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 11:5:- | 
+INSERT INTO v4 (k) VALUES (8), (9)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 8:5:- 9:5:- | 
+INSERT INTO v4 (k, a) VALUES (12, DEFAULT)                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 12:5:- | 
+INSERT INTO v4 DEFAULT VALUES                                => 23502 null value in column "id" of relation "b" violates not-null constraint ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+INSERT INTO v4 VALUES (7, 70, 'n')                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 7:70:n | 
+MERGE INTO v2 q USING (VALUES (1), (20)) f (j) ON f.j = q.i  => 0A000 cannot execute MERGE on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+MERGE INTO v2 q USING (VALUES (1), (20)) f (j) ON f.j = q.i  => 0A000 cannot execute MERGE on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+MERGE INTO v3 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  => 0A000 cannot execute MERGE on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+MERGE INTO v3 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  => 0A000 cannot execute MERGE on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+MERGE INTO v4 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  => 0A000 cannot execute MERGE on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+MERGE INTO v4 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  => 0A000 cannot execute MERGE on relation "v1" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v2 SET a = 5 FROM (VALUES (1), (2)) f (j) WHERE f.j = =>  ## 1:1005:x1 2:1005:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v2 SET a = 50 WHERE i = 1                             =>  ## 1:1050:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v2 SET a = DEFAULT WHERE i = 1                        =>  ## 1:-:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v2 SET a = a + 1                                      =>  ## 1:1002:x1 2:1003:x2 3:1004:x3 4:1005:x4 5:1006:x5 6:1007:x6 | 
+UPDATE v2 SET i = i + 100 WHERE i = 4                        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:1004:x4 5:5:x5 6:6:x6 | 
+UPDATE v2 SET x = 'u' WHERE i IN (1, 2) RETURNING i, x       =>  (1,x1) (2,x2) ## 1:1001:x1 2:1002:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v2 q SET a = 7 WHERE q.i = 3 RETURNING q.*            =>  (x3,3,1007) ## 1:1:x1 2:2:x2 3:1007:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v3 SET a = 5 FROM (VALUES (1), (2)) f (j) WHERE f.j = =>  ## 1:1005:x1 2:1005:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v3 SET a = 50 WHERE k = 1                             =>  ## 1:1050:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v3 SET a = DEFAULT WHERE k = 1                        =>  ## 1:-:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v3 SET a = a + 1                                      =>  ## 1:1002:x1 2:1003:x2 3:1004:x3 4:1005:x4 5:1006:x5 6:1007:x6 | 
+UPDATE v3 SET k = k + 100 WHERE k = 4                        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:1004:x4 5:5:x5 6:6:x6 | 
+UPDATE v3 SET x = 'u' WHERE k IN (1, 2) RETURNING k, x       =>  (1,x1) (2,x2) ## 1:1001:x1 2:1002:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v3 q SET a = 7 WHERE q.k = 3 RETURNING q.*            =>  (3,x3,1007) ## 1:1:x1 2:2:x2 3:1007:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v4 SET a = 5 FROM (VALUES (1), (2)) f (j) WHERE f.j = =>  ## 1:1005:x1 2:1005:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v4 SET a = 50 WHERE k = 1                             =>  ## 1:1050:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v4 SET a = DEFAULT WHERE k = 1                        =>  ## 1:-:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v4 SET a = a + 1                                      =>  ## 1:1002:x1 2:1003:x2 3:1004:x3 4:1005:x4 5:1006:x5 6:1007:x6 | 
+UPDATE v4 SET k = k + 100 WHERE k = 4                        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:1004:x4 5:5:x5 6:6:x6 | 
+UPDATE v4 SET x = 'u' WHERE k IN (1, 2) RETURNING k, x       =>  (1,x1) (2,x2) ## 1:1001:x1 2:1002:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+UPDATE v4 q SET a = 7 WHERE q.k = 3 RETURNING q.*            =>  (3,1007,x3) ## 1:1:x1 2:2:x2 3:1007:x3 4:4:x4 5:5:x5 6:6:x6 | 
+WITH c AS (DELETE FROM v2 WHERE i = 1 RETURNING i) SELECT *  =>  (1) ## 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+WITH c AS (DELETE FROM v3 WHERE k = 1 RETURNING k) SELECT *  =>  (1) ## 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+WITH c AS (DELETE FROM v4 WHERE k = 1 RETURNING k) SELECT *  =>  (1) ## 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | 
+WITH c AS (INSERT INTO v2 (i) VALUES (15)) SELECT 1          =>  (1) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 15:5:- | 
+WITH c AS (INSERT INTO v3 (k) VALUES (15)) SELECT 1          =>  (1) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 15:5:- | 
+WITH c AS (INSERT INTO v4 (k) VALUES (15)) SELECT 1          =>  (1) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 15:5:- | 
+-- SELECT 75
+
+> DROP RULE ri ON b
+-- DROP RULE
+
+> DROP RULE ru ON v1
+-- DROP RULE
+
+> DROP RULE rd ON v1
+-- DROP RULE
+
+> CREATE RULE ri AS ON INSERT TO b DO ALSO INSERT INTO lg VALUES ('i' || new.id)
+-- CREATE RULE
+
+> CREATE RULE ru AS ON UPDATE TO b DO ALSO INSERT INTO lg VALUES ('u' || old.id)
+-- CREATE RULE
+
+> CREATE RULE rd AS ON DELETE TO b DO INSTEAD INSERT INTO lg VALUES ('d' || old.id)
+-- CREATE RULE
+
+> SELECT go()
+go:text
+DELETE FROM v2                                               =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d1 d2 d3 d4 d5 d6 i1 i2 i3 i4 i5 i6
+DELETE FROM v2 WHERE EXISTS (SELECT FROM lg) OR i = 5        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d1 d2 d3 d4 d5 d6 i1 i2 i3 i4 i5 i6
+DELETE FROM v2 WHERE i = 1                                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d1 i1 i2 i3 i4 i5 i6
+DELETE FROM v2 WHERE i = 2 RETURNING *                       => 0A000 cannot perform DELETE RETURNING on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+DELETE FROM v2 WHERE i = 3 AND a > (SELECT min(m.a) FROM b m =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d3 i1 i2 i3 i4 i5 i6
+DELETE FROM v2 q USING (VALUES (1), (2)) f (j) WHERE f.j = q => 0A000 cannot perform DELETE RETURNING on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+DELETE FROM v3                                               =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d1 d2 d3 d4 d5 d6 i1 i2 i3 i4 i5 i6
+DELETE FROM v3 WHERE EXISTS (SELECT FROM lg) OR k = 5        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d1 d2 d3 d4 d5 d6 i1 i2 i3 i4 i5 i6
+DELETE FROM v3 WHERE k = 1                                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d1 i1 i2 i3 i4 i5 i6
+DELETE FROM v3 WHERE k = 2 RETURNING *                       => 0A000 cannot perform DELETE RETURNING on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+DELETE FROM v3 WHERE k = 3 AND a > (SELECT min(m.a) FROM b m =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d3 i1 i2 i3 i4 i5 i6
+DELETE FROM v3 q USING (VALUES (1), (2)) f (j) WHERE f.j = q => 0A000 cannot perform DELETE RETURNING on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+DELETE FROM v4                                               =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d1 d2 d3 d4 d5 d6 i1 i2 i3 i4 i5 i6
+DELETE FROM v4 WHERE EXISTS (SELECT FROM lg) OR k = 5        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d1 d2 d3 d4 d5 d6 i1 i2 i3 i4 i5 i6
+DELETE FROM v4 WHERE k = 1                                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d1 i1 i2 i3 i4 i5 i6
+DELETE FROM v4 WHERE k = 2 RETURNING *                       => 0A000 cannot perform DELETE RETURNING on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+DELETE FROM v4 WHERE k = 3 AND a > (SELECT min(m.a) FROM b m =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d3 i1 i2 i3 i4 i5 i6
+DELETE FROM v4 q USING (VALUES (1), (2)) f (j) WHERE f.j = q => 0A000 cannot perform DELETE RETURNING on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+INSERT INTO v2 (i) SELECT 10                                 =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 10:5:- | i1 i10 i2 i3 i4 i5 i6
+INSERT INTO v2 (i) VALUES (1) ON CONFLICT (i) DO UPDATE SET  => 0A000 INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+INSERT INTO v2 (i) VALUES (1) ON CONFLICT DO NOTHING         => 0A000 INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+INSERT INTO v2 (i) VALUES (11) RETURNING *                   =>  (,11,5) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 11:5:- | i1 i11 i2 i3 i4 i5 i6
+INSERT INTO v2 (i) VALUES (8), (9)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 8:5:- 9:5:- | i1 i2 i3 i4 i5 i6 i8 i9
+INSERT INTO v2 (i, a) VALUES (12, DEFAULT)                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 12:5:- | i1 i12 i2 i3 i4 i5 i6
+INSERT INTO v2 DEFAULT VALUES                                => 23502 null value in column "id" of relation "b" violates not-null constraint ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+INSERT INTO v2 VALUES ('n', 7, 70)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 7:70:n | i1 i2 i3 i4 i5 i6 i7
+INSERT INTO v3 (k) SELECT 10                                 =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 10:5:- | i1 i10 i2 i3 i4 i5 i6
+INSERT INTO v3 (k) VALUES (1) ON CONFLICT (k) DO UPDATE SET  => 0A000 INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+INSERT INTO v3 (k) VALUES (1) ON CONFLICT DO NOTHING         => 0A000 INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+INSERT INTO v3 (k) VALUES (11) RETURNING *                   =>  (11,,5) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 11:5:- | i1 i11 i2 i3 i4 i5 i6
+INSERT INTO v3 (k) VALUES (8), (9)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 8:5:- 9:5:- | i1 i2 i3 i4 i5 i6 i8 i9
+INSERT INTO v3 (k, a) VALUES (12, DEFAULT)                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 12:5:- | i1 i12 i2 i3 i4 i5 i6
+INSERT INTO v3 DEFAULT VALUES                                => 23502 null value in column "id" of relation "b" violates not-null constraint ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+INSERT INTO v3 VALUES (7, 'n', 70)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 7:70:n | i1 i2 i3 i4 i5 i6 i7
+INSERT INTO v4 (k) SELECT 10                                 =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 10:5:- | i1 i10 i2 i3 i4 i5 i6
+INSERT INTO v4 (k) VALUES (1) ON CONFLICT (k) DO UPDATE SET  => 0A000 INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+INSERT INTO v4 (k) VALUES (1) ON CONFLICT DO NOTHING         => 0A000 INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+INSERT INTO v4 (k) VALUES (11) RETURNING *                   =>  (11,5,) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 11:5:- | i1 i11 i2 i3 i4 i5 i6
+INSERT INTO v4 (k) VALUES (8), (9)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 8:5:- 9:5:- | i1 i2 i3 i4 i5 i6 i8 i9
+INSERT INTO v4 (k, a) VALUES (12, DEFAULT)                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 12:5:- | i1 i12 i2 i3 i4 i5 i6
+INSERT INTO v4 DEFAULT VALUES                                => 23502 null value in column "id" of relation "b" violates not-null constraint ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+INSERT INTO v4 VALUES (7, 70, 'n')                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 7:70:n | i1 i2 i3 i4 i5 i6 i7
+MERGE INTO v2 q USING (VALUES (1), (20)) f (j) ON f.j = q.i  => 0A000 cannot execute MERGE on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+MERGE INTO v2 q USING (VALUES (1), (20)) f (j) ON f.j = q.i  => 0A000 cannot execute MERGE on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+MERGE INTO v3 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  => 0A000 cannot execute MERGE on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+MERGE INTO v3 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  => 0A000 cannot execute MERGE on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+MERGE INTO v4 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  => 0A000 cannot execute MERGE on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+MERGE INTO v4 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  => 0A000 cannot execute MERGE on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+UPDATE v2 SET a = 5 FROM (VALUES (1), (2)) f (j) WHERE f.j = =>  ## 1:5:x1 2:5:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1 u2
+UPDATE v2 SET a = 50 WHERE i = 1                             =>  ## 1:50:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1
+UPDATE v2 SET a = DEFAULT WHERE i = 1                        =>  ## 1:-:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1
+UPDATE v2 SET a = a + 1                                      =>  ## 1:2:x1 2:3:x2 3:4:x3 4:5:x4 5:6:x5 6:7:x6 | i1 i2 i3 i4 i5 i6 u1 u2 u3 u4 u5 u6
+UPDATE v2 SET i = i + 100 WHERE i = 4                        =>  ## 1:1:x1 2:2:x2 3:3:x3 5:5:x5 6:6:x6 104:4:x4 | i1 i2 i3 i4 i5 i6 u4
+UPDATE v2 SET x = 'u' WHERE i IN (1, 2) RETURNING i, x       =>  (1,u) (2,u) ## 1:1:u 2:2:u 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1 u2
+UPDATE v2 q SET a = 7 WHERE q.i = 3 RETURNING q.*            =>  (x3,3,7) ## 1:1:x1 2:2:x2 3:7:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u3
+UPDATE v3 SET a = 5 FROM (VALUES (1), (2)) f (j) WHERE f.j = =>  ## 1:5:x1 2:5:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1 u2
+UPDATE v3 SET a = 50 WHERE k = 1                             =>  ## 1:50:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1
+UPDATE v3 SET a = DEFAULT WHERE k = 1                        =>  ## 1:-:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1
+UPDATE v3 SET a = a + 1                                      =>  ## 1:2:x1 2:3:x2 3:4:x3 4:5:x4 5:6:x5 6:7:x6 | i1 i2 i3 i4 i5 i6 u1 u2 u3 u4 u5 u6
+UPDATE v3 SET k = k + 100 WHERE k = 4                        =>  ## 1:1:x1 2:2:x2 3:3:x3 5:5:x5 6:6:x6 104:4:x4 | i1 i2 i3 i4 i5 i6 u4
+UPDATE v3 SET x = 'u' WHERE k IN (1, 2) RETURNING k, x       =>  (1,u) (2,u) ## 1:1:u 2:2:u 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1 u2
+UPDATE v3 q SET a = 7 WHERE q.k = 3 RETURNING q.*            =>  (3,x3,7) ## 1:1:x1 2:2:x2 3:7:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u3
+UPDATE v4 SET a = 5 FROM (VALUES (1), (2)) f (j) WHERE f.j = =>  ## 1:5:x1 2:5:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1 u2
+UPDATE v4 SET a = 50 WHERE k = 1                             =>  ## 1:50:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1
+UPDATE v4 SET a = DEFAULT WHERE k = 1                        =>  ## 1:-:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1
+UPDATE v4 SET a = a + 1                                      =>  ## 1:2:x1 2:3:x2 3:4:x3 4:5:x4 5:6:x5 6:7:x6 | i1 i2 i3 i4 i5 i6 u1 u2 u3 u4 u5 u6
+UPDATE v4 SET k = k + 100 WHERE k = 4                        =>  ## 1:1:x1 2:2:x2 3:3:x3 5:5:x5 6:6:x6 104:4:x4 | i1 i2 i3 i4 i5 i6 u4
+UPDATE v4 SET x = 'u' WHERE k IN (1, 2) RETURNING k, x       =>  (1,u) (2,u) ## 1:1:u 2:2:u 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1 u2
+UPDATE v4 q SET a = 7 WHERE q.k = 3 RETURNING q.*            =>  (3,7,x3) ## 1:1:x1 2:2:x2 3:7:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u3
+WITH c AS (DELETE FROM v2 WHERE i = 1 RETURNING i) SELECT *  => 0A000 cannot perform DELETE RETURNING on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+WITH c AS (DELETE FROM v3 WHERE k = 1 RETURNING k) SELECT *  => 0A000 cannot perform DELETE RETURNING on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+WITH c AS (DELETE FROM v4 WHERE k = 1 RETURNING k) SELECT *  => 0A000 cannot perform DELETE RETURNING on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+WITH c AS (INSERT INTO v2 (i) VALUES (15)) SELECT 1          => 0A000 DO ALSO rules are not supported for data-modifying statements in WITH ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+WITH c AS (INSERT INTO v3 (k) VALUES (15)) SELECT 1          => 0A000 DO ALSO rules are not supported for data-modifying statements in WITH ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+WITH c AS (INSERT INTO v4 (k) VALUES (15)) SELECT 1          => 0A000 DO ALSO rules are not supported for data-modifying statements in WITH ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+-- SELECT 75
+
+> CREATE FUNCTION tr() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO lg VALUES ('T' || TG_OP); RETURN coalesce(new, old); END $$
+-- CREATE FUNCTION
+
+> CREATE TRIGGER t INSTEAD OF INSERT OR UPDATE OR DELETE ON v2 FOR EACH ROW EXECUTE FUNCTION tr()
+-- CREATE TRIGGER
+
+> SELECT go()
+go:text
+DELETE FROM v2                                               =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE TDELETE TDELETE TDELETE TDELETE TDELETE i1 i2 i3 i4 i5 i6
+DELETE FROM v2 WHERE EXISTS (SELECT FROM lg) OR i = 5        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE TDELETE TDELETE TDELETE TDELETE TDELETE i1 i2 i3 i4 i5 i6
+DELETE FROM v2 WHERE i = 1                                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE i1 i2 i3 i4 i5 i6
+DELETE FROM v2 WHERE i = 2 RETURNING *                       =>  (x2,2,2) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE i1 i2 i3 i4 i5 i6
+DELETE FROM v2 WHERE i = 3 AND a > (SELECT min(m.a) FROM b m =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE i1 i2 i3 i4 i5 i6
+DELETE FROM v2 q USING (VALUES (1), (2)) f (j) WHERE f.j = q =>  (1) (2) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE TDELETE i1 i2 i3 i4 i5 i6
+DELETE FROM v3                                               =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE TDELETE TDELETE TDELETE TDELETE TDELETE i1 i2 i3 i4 i5 i6
+DELETE FROM v3 WHERE EXISTS (SELECT FROM lg) OR k = 5        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE TDELETE TDELETE TDELETE TDELETE TDELETE i1 i2 i3 i4 i5 i6
+DELETE FROM v3 WHERE k = 1                                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE i1 i2 i3 i4 i5 i6
+DELETE FROM v3 WHERE k = 2 RETURNING *                       =>  (2,x2,2) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE i1 i2 i3 i4 i5 i6
+DELETE FROM v3 WHERE k = 3 AND a > (SELECT min(m.a) FROM b m =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE i1 i2 i3 i4 i5 i6
+DELETE FROM v3 q USING (VALUES (1), (2)) f (j) WHERE f.j = q =>  (1) (2) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE TDELETE i1 i2 i3 i4 i5 i6
+DELETE FROM v4                                               =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE TDELETE TDELETE TDELETE TDELETE TDELETE i1 i2 i3 i4 i5 i6
+DELETE FROM v4 WHERE EXISTS (SELECT FROM lg) OR k = 5        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE TDELETE TDELETE TDELETE TDELETE TDELETE i1 i2 i3 i4 i5 i6
+DELETE FROM v4 WHERE k = 1                                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE i1 i2 i3 i4 i5 i6
+DELETE FROM v4 WHERE k = 2 RETURNING *                       =>  (2,2,x2) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE i1 i2 i3 i4 i5 i6
+DELETE FROM v4 WHERE k = 3 AND a > (SELECT min(m.a) FROM b m =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE i1 i2 i3 i4 i5 i6
+DELETE FROM v4 q USING (VALUES (1), (2)) f (j) WHERE f.j = q =>  (1) (2) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE TDELETE i1 i2 i3 i4 i5 i6
+INSERT INTO v2 (i) SELECT 10                                 =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT i1 i2 i3 i4 i5 i6
+INSERT INTO v2 (i) VALUES (1) ON CONFLICT (i) DO UPDATE SET  => 42P10 there is no unique or exclusion constraint matching the ON CONFLICT specification ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+INSERT INTO v2 (i) VALUES (1) ON CONFLICT DO NOTHING         =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT i1 i2 i3 i4 i5 i6
+INSERT INTO v2 (i) VALUES (11) RETURNING *                   =>  (,11,) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT i1 i2 i3 i4 i5 i6
+INSERT INTO v2 (i) VALUES (8), (9)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT TINSERT i1 i2 i3 i4 i5 i6
+INSERT INTO v2 (i, a) VALUES (12, DEFAULT)                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT i1 i2 i3 i4 i5 i6
+INSERT INTO v2 DEFAULT VALUES                                =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT i1 i2 i3 i4 i5 i6
+INSERT INTO v2 VALUES ('n', 7, 70)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT i1 i2 i3 i4 i5 i6
+INSERT INTO v3 (k) SELECT 10                                 =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT i1 i2 i3 i4 i5 i6
+INSERT INTO v3 (k) VALUES (1) ON CONFLICT (k) DO UPDATE SET  => 42P10 there is no unique or exclusion constraint matching the ON CONFLICT specification ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+INSERT INTO v3 (k) VALUES (1) ON CONFLICT DO NOTHING         =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT i1 i2 i3 i4 i5 i6
+INSERT INTO v3 (k) VALUES (11) RETURNING *                   =>  (11,,) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT i1 i2 i3 i4 i5 i6
+INSERT INTO v3 (k) VALUES (8), (9)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT TINSERT i1 i2 i3 i4 i5 i6
+INSERT INTO v3 (k, a) VALUES (12, DEFAULT)                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT i1 i2 i3 i4 i5 i6
+INSERT INTO v3 DEFAULT VALUES                                =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT i1 i2 i3 i4 i5 i6
+INSERT INTO v3 VALUES (7, 'n', 70)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT i1 i2 i3 i4 i5 i6
+INSERT INTO v4 (k) SELECT 10                                 =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT i1 i2 i3 i4 i5 i6
+INSERT INTO v4 (k) VALUES (1) ON CONFLICT (k) DO UPDATE SET  => 42P10 there is no unique or exclusion constraint matching the ON CONFLICT specification ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+INSERT INTO v4 (k) VALUES (1) ON CONFLICT DO NOTHING         =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT i1 i2 i3 i4 i5 i6
+INSERT INTO v4 (k) VALUES (11) RETURNING *                   =>  (11,,) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT i1 i2 i3 i4 i5 i6
+INSERT INTO v4 (k) VALUES (8), (9)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT TINSERT i1 i2 i3 i4 i5 i6
+INSERT INTO v4 (k, a) VALUES (12, DEFAULT)                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT i1 i2 i3 i4 i5 i6
+INSERT INTO v4 DEFAULT VALUES                                =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT i1 i2 i3 i4 i5 i6
+INSERT INTO v4 VALUES (7, 70, 'n')                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT i1 i2 i3 i4 i5 i6
+MERGE INTO v2 q USING (VALUES (1), (20)) f (j) ON f.j = q.i  =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE TINSERT i1 i2 i3 i4 i5 i6
+MERGE INTO v2 q USING (VALUES (1), (20)) f (j) ON f.j = q.i  =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE i1 i2 i3 i4 i5 i6
+MERGE INTO v3 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE TINSERT i1 i2 i3 i4 i5 i6
+MERGE INTO v3 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE i1 i2 i3 i4 i5 i6
+MERGE INTO v4 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE TINSERT i1 i2 i3 i4 i5 i6
+MERGE INTO v4 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE i1 i2 i3 i4 i5 i6
+UPDATE v2 SET a = 5 FROM (VALUES (1), (2)) f (j) WHERE f.j = =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE TUPDATE i1 i2 i3 i4 i5 i6
+UPDATE v2 SET a = 50 WHERE i = 1                             =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE i1 i2 i3 i4 i5 i6
+UPDATE v2 SET a = DEFAULT WHERE i = 1                        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE i1 i2 i3 i4 i5 i6
+UPDATE v2 SET a = a + 1                                      =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE TUPDATE TUPDATE TUPDATE TUPDATE TUPDATE i1 i2 i3 i4 i5 i6
+UPDATE v2 SET i = i + 100 WHERE i = 4                        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE i1 i2 i3 i4 i5 i6
+UPDATE v2 SET x = 'u' WHERE i IN (1, 2) RETURNING i, x       =>  (1,u) (2,u) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE TUPDATE i1 i2 i3 i4 i5 i6
+UPDATE v2 q SET a = 7 WHERE q.i = 3 RETURNING q.*            =>  (x3,3,7) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE i1 i2 i3 i4 i5 i6
+UPDATE v3 SET a = 5 FROM (VALUES (1), (2)) f (j) WHERE f.j = =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE TUPDATE i1 i2 i3 i4 i5 i6
+UPDATE v3 SET a = 50 WHERE k = 1                             =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE i1 i2 i3 i4 i5 i6
+UPDATE v3 SET a = DEFAULT WHERE k = 1                        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE i1 i2 i3 i4 i5 i6
+UPDATE v3 SET a = a + 1                                      =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE TUPDATE TUPDATE TUPDATE TUPDATE TUPDATE i1 i2 i3 i4 i5 i6
+UPDATE v3 SET k = k + 100 WHERE k = 4                        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE i1 i2 i3 i4 i5 i6
+UPDATE v3 SET x = 'u' WHERE k IN (1, 2) RETURNING k, x       =>  (1,u) (2,u) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE TUPDATE i1 i2 i3 i4 i5 i6
+UPDATE v3 q SET a = 7 WHERE q.k = 3 RETURNING q.*            =>  (3,x3,7) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE i1 i2 i3 i4 i5 i6
+UPDATE v4 SET a = 5 FROM (VALUES (1), (2)) f (j) WHERE f.j = =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE TUPDATE i1 i2 i3 i4 i5 i6
+UPDATE v4 SET a = 50 WHERE k = 1                             =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE i1 i2 i3 i4 i5 i6
+UPDATE v4 SET a = DEFAULT WHERE k = 1                        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE i1 i2 i3 i4 i5 i6
+UPDATE v4 SET a = a + 1                                      =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE TUPDATE TUPDATE TUPDATE TUPDATE TUPDATE i1 i2 i3 i4 i5 i6
+UPDATE v4 SET k = k + 100 WHERE k = 4                        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE i1 i2 i3 i4 i5 i6
+UPDATE v4 SET x = 'u' WHERE k IN (1, 2) RETURNING k, x       =>  (1,u) (2,u) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE TUPDATE i1 i2 i3 i4 i5 i6
+UPDATE v4 q SET a = 7 WHERE q.k = 3 RETURNING q.*            =>  (3,7,x3) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE i1 i2 i3 i4 i5 i6
+WITH c AS (DELETE FROM v2 WHERE i = 1 RETURNING i) SELECT *  =>  (1) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE i1 i2 i3 i4 i5 i6
+WITH c AS (DELETE FROM v3 WHERE k = 1 RETURNING k) SELECT *  =>  (1) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE i1 i2 i3 i4 i5 i6
+WITH c AS (DELETE FROM v4 WHERE k = 1 RETURNING k) SELECT *  =>  (1) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE i1 i2 i3 i4 i5 i6
+WITH c AS (INSERT INTO v2 (i) VALUES (15)) SELECT 1          =>  (1) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT i1 i2 i3 i4 i5 i6
+WITH c AS (INSERT INTO v3 (k) VALUES (15)) SELECT 1          =>  (1) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT i1 i2 i3 i4 i5 i6
+WITH c AS (INSERT INTO v4 (k) VALUES (15)) SELECT 1          =>  (1) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT i1 i2 i3 i4 i5 i6
+-- SELECT 75
+
+> DROP TRIGGER t ON v2
+-- DROP TRIGGER
+
+> CREATE TRIGGER t INSTEAD OF INSERT OR UPDATE OR DELETE ON v3 FOR EACH ROW EXECUTE FUNCTION tr()
+-- CREATE TRIGGER
+
+> SELECT go()
+go:text
+DELETE FROM v2                                               =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d1 d2 d3 d4 d5 d6 i1 i2 i3 i4 i5 i6
+DELETE FROM v2 WHERE EXISTS (SELECT FROM lg) OR i = 5        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d1 d2 d3 d4 d5 d6 i1 i2 i3 i4 i5 i6
+DELETE FROM v2 WHERE i = 1                                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d1 i1 i2 i3 i4 i5 i6
+DELETE FROM v2 WHERE i = 2 RETURNING *                       => 0A000 cannot perform DELETE RETURNING on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+DELETE FROM v2 WHERE i = 3 AND a > (SELECT min(m.a) FROM b m =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d3 i1 i2 i3 i4 i5 i6
+DELETE FROM v2 q USING (VALUES (1), (2)) f (j) WHERE f.j = q => 0A000 cannot perform DELETE RETURNING on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+DELETE FROM v3                                               =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE TDELETE TDELETE TDELETE TDELETE TDELETE i1 i2 i3 i4 i5 i6
+DELETE FROM v3 WHERE EXISTS (SELECT FROM lg) OR k = 5        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE TDELETE TDELETE TDELETE TDELETE TDELETE i1 i2 i3 i4 i5 i6
+DELETE FROM v3 WHERE k = 1                                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE i1 i2 i3 i4 i5 i6
+DELETE FROM v3 WHERE k = 2 RETURNING *                       =>  (2,x2,2) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE i1 i2 i3 i4 i5 i6
+DELETE FROM v3 WHERE k = 3 AND a > (SELECT min(m.a) FROM b m =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE i1 i2 i3 i4 i5 i6
+DELETE FROM v3 q USING (VALUES (1), (2)) f (j) WHERE f.j = q =>  (1) (2) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE TDELETE i1 i2 i3 i4 i5 i6
+DELETE FROM v4                                               =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE TDELETE TDELETE TDELETE TDELETE TDELETE i1 i2 i3 i4 i5 i6
+DELETE FROM v4 WHERE EXISTS (SELECT FROM lg) OR k = 5        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE TDELETE TDELETE TDELETE TDELETE TDELETE i1 i2 i3 i4 i5 i6
+DELETE FROM v4 WHERE k = 1                                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE i1 i2 i3 i4 i5 i6
+DELETE FROM v4 WHERE k = 2 RETURNING *                       =>  (2,2,x2) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE i1 i2 i3 i4 i5 i6
+DELETE FROM v4 WHERE k = 3 AND a > (SELECT min(m.a) FROM b m =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE i1 i2 i3 i4 i5 i6
+DELETE FROM v4 q USING (VALUES (1), (2)) f (j) WHERE f.j = q =>  (1) (2) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE TDELETE i1 i2 i3 i4 i5 i6
+INSERT INTO v2 (i) SELECT 10                                 =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 10:5:- | i1 i10 i2 i3 i4 i5 i6
+INSERT INTO v2 (i) VALUES (1) ON CONFLICT (i) DO UPDATE SET  => 0A000 INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+INSERT INTO v2 (i) VALUES (1) ON CONFLICT DO NOTHING         => 0A000 INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+INSERT INTO v2 (i) VALUES (11) RETURNING *                   =>  (,11,5) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 11:5:- | i1 i11 i2 i3 i4 i5 i6
+INSERT INTO v2 (i) VALUES (8), (9)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 8:5:- 9:5:- | i1 i2 i3 i4 i5 i6 i8 i9
+INSERT INTO v2 (i, a) VALUES (12, DEFAULT)                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 12:5:- | i1 i12 i2 i3 i4 i5 i6
+INSERT INTO v2 DEFAULT VALUES                                => 23502 null value in column "id" of relation "b" violates not-null constraint ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+INSERT INTO v2 VALUES ('n', 7, 70)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 7:70:n | i1 i2 i3 i4 i5 i6 i7
+INSERT INTO v3 (k) SELECT 10                                 =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT i1 i2 i3 i4 i5 i6
+INSERT INTO v3 (k) VALUES (1) ON CONFLICT (k) DO UPDATE SET  => 42P10 there is no unique or exclusion constraint matching the ON CONFLICT specification ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+INSERT INTO v3 (k) VALUES (1) ON CONFLICT DO NOTHING         =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT i1 i2 i3 i4 i5 i6
+INSERT INTO v3 (k) VALUES (11) RETURNING *                   =>  (11,,) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT i1 i2 i3 i4 i5 i6
+INSERT INTO v3 (k) VALUES (8), (9)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT TINSERT i1 i2 i3 i4 i5 i6
+INSERT INTO v3 (k, a) VALUES (12, DEFAULT)                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT i1 i2 i3 i4 i5 i6
+INSERT INTO v3 DEFAULT VALUES                                =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT i1 i2 i3 i4 i5 i6
+INSERT INTO v3 VALUES (7, 'n', 70)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT i1 i2 i3 i4 i5 i6
+INSERT INTO v4 (k) SELECT 10                                 =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT i1 i2 i3 i4 i5 i6
+INSERT INTO v4 (k) VALUES (1) ON CONFLICT (k) DO UPDATE SET  => 42P10 there is no unique or exclusion constraint matching the ON CONFLICT specification ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+INSERT INTO v4 (k) VALUES (1) ON CONFLICT DO NOTHING         =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT i1 i2 i3 i4 i5 i6
+INSERT INTO v4 (k) VALUES (11) RETURNING *                   =>  (11,,) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT i1 i2 i3 i4 i5 i6
+INSERT INTO v4 (k) VALUES (8), (9)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT TINSERT i1 i2 i3 i4 i5 i6
+INSERT INTO v4 (k, a) VALUES (12, DEFAULT)                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT i1 i2 i3 i4 i5 i6
+INSERT INTO v4 DEFAULT VALUES                                =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT i1 i2 i3 i4 i5 i6
+INSERT INTO v4 VALUES (7, 70, 'n')                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT i1 i2 i3 i4 i5 i6
+MERGE INTO v2 q USING (VALUES (1), (20)) f (j) ON f.j = q.i  => 0A000 cannot execute MERGE on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+MERGE INTO v2 q USING (VALUES (1), (20)) f (j) ON f.j = q.i  => 0A000 cannot execute MERGE on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+MERGE INTO v3 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE TINSERT i1 i2 i3 i4 i5 i6
+MERGE INTO v3 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE i1 i2 i3 i4 i5 i6
+MERGE INTO v4 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE TINSERT i1 i2 i3 i4 i5 i6
+MERGE INTO v4 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE i1 i2 i3 i4 i5 i6
+UPDATE v2 SET a = 5 FROM (VALUES (1), (2)) f (j) WHERE f.j = =>  ## 1:5:x1 2:5:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1 u2
+UPDATE v2 SET a = 50 WHERE i = 1                             =>  ## 1:50:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1
+UPDATE v2 SET a = DEFAULT WHERE i = 1                        =>  ## 1:-:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1
+UPDATE v2 SET a = a + 1                                      =>  ## 1:2:x1 2:3:x2 3:4:x3 4:5:x4 5:6:x5 6:7:x6 | i1 i2 i3 i4 i5 i6 u1 u2 u3 u4 u5 u6
+UPDATE v2 SET i = i + 100 WHERE i = 4                        =>  ## 1:1:x1 2:2:x2 3:3:x3 5:5:x5 6:6:x6 104:4:x4 | i1 i2 i3 i4 i5 i6 u4
+UPDATE v2 SET x = 'u' WHERE i IN (1, 2) RETURNING i, x       =>  (1,u) (2,u) ## 1:1:u 2:2:u 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1 u2
+UPDATE v2 q SET a = 7 WHERE q.i = 3 RETURNING q.*            =>  (x3,3,7) ## 1:1:x1 2:2:x2 3:7:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u3
+UPDATE v3 SET a = 5 FROM (VALUES (1), (2)) f (j) WHERE f.j = =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE TUPDATE i1 i2 i3 i4 i5 i6
+UPDATE v3 SET a = 50 WHERE k = 1                             =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE i1 i2 i3 i4 i5 i6
+UPDATE v3 SET a = DEFAULT WHERE k = 1                        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE i1 i2 i3 i4 i5 i6
+UPDATE v3 SET a = a + 1                                      =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE TUPDATE TUPDATE TUPDATE TUPDATE TUPDATE i1 i2 i3 i4 i5 i6
+UPDATE v3 SET k = k + 100 WHERE k = 4                        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE i1 i2 i3 i4 i5 i6
+UPDATE v3 SET x = 'u' WHERE k IN (1, 2) RETURNING k, x       =>  (1,u) (2,u) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE TUPDATE i1 i2 i3 i4 i5 i6
+UPDATE v3 q SET a = 7 WHERE q.k = 3 RETURNING q.*            =>  (3,x3,7) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE i1 i2 i3 i4 i5 i6
+UPDATE v4 SET a = 5 FROM (VALUES (1), (2)) f (j) WHERE f.j = =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE TUPDATE i1 i2 i3 i4 i5 i6
+UPDATE v4 SET a = 50 WHERE k = 1                             =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE i1 i2 i3 i4 i5 i6
+UPDATE v4 SET a = DEFAULT WHERE k = 1                        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE i1 i2 i3 i4 i5 i6
+UPDATE v4 SET a = a + 1                                      =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE TUPDATE TUPDATE TUPDATE TUPDATE TUPDATE i1 i2 i3 i4 i5 i6
+UPDATE v4 SET k = k + 100 WHERE k = 4                        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE i1 i2 i3 i4 i5 i6
+UPDATE v4 SET x = 'u' WHERE k IN (1, 2) RETURNING k, x       =>  (1,u) (2,u) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE TUPDATE i1 i2 i3 i4 i5 i6
+UPDATE v4 q SET a = 7 WHERE q.k = 3 RETURNING q.*            =>  (3,7,x3) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TUPDATE i1 i2 i3 i4 i5 i6
+WITH c AS (DELETE FROM v2 WHERE i = 1 RETURNING i) SELECT *  => 0A000 cannot perform DELETE RETURNING on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+WITH c AS (DELETE FROM v3 WHERE k = 1 RETURNING k) SELECT *  =>  (1) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE i1 i2 i3 i4 i5 i6
+WITH c AS (DELETE FROM v4 WHERE k = 1 RETURNING k) SELECT *  =>  (1) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TDELETE i1 i2 i3 i4 i5 i6
+WITH c AS (INSERT INTO v2 (i) VALUES (15)) SELECT 1          => 0A000 DO ALSO rules are not supported for data-modifying statements in WITH ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+WITH c AS (INSERT INTO v3 (k) VALUES (15)) SELECT 1          =>  (1) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT i1 i2 i3 i4 i5 i6
+WITH c AS (INSERT INTO v4 (k) VALUES (15)) SELECT 1          =>  (1) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | TINSERT i1 i2 i3 i4 i5 i6
+-- SELECT 75
+
+> DROP TRIGGER t ON v3
+-- DROP TRIGGER
+
+> CREATE RULE x AS ON DELETE TO v3 DO INSTEAD INSERT INTO lg VALUES ('x' || old.k)
+-- CREATE RULE
+
+> ALTER VIEW v2 ALTER a SET DEFAULT 22
+-- ALTER VIEW
+
+> SELECT go()
+go:text
+DELETE FROM v2                                               =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d1 d2 d3 d4 d5 d6 i1 i2 i3 i4 i5 i6
+DELETE FROM v2 WHERE EXISTS (SELECT FROM lg) OR i = 5        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d1 d2 d3 d4 d5 d6 i1 i2 i3 i4 i5 i6
+DELETE FROM v2 WHERE i = 1                                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d1 i1 i2 i3 i4 i5 i6
+DELETE FROM v2 WHERE i = 2 RETURNING *                       => 0A000 cannot perform DELETE RETURNING on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+DELETE FROM v2 WHERE i = 3 AND a > (SELECT min(m.a) FROM b m =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d3 i1 i2 i3 i4 i5 i6
+DELETE FROM v2 q USING (VALUES (1), (2)) f (j) WHERE f.j = q => 0A000 cannot perform DELETE RETURNING on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+DELETE FROM v3                                               =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 x1 x2 x3 x4 x5 x6
+DELETE FROM v3 WHERE EXISTS (SELECT FROM lg) OR k = 5        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 x1 x2 x3 x4 x5 x6
+DELETE FROM v3 WHERE k = 1                                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 x1
+DELETE FROM v3 WHERE k = 2 RETURNING *                       => 0A000 cannot perform DELETE RETURNING on relation "v3" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+DELETE FROM v3 WHERE k = 3 AND a > (SELECT min(m.a) FROM b m =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 x3
+DELETE FROM v3 q USING (VALUES (1), (2)) f (j) WHERE f.j = q => 0A000 cannot perform DELETE RETURNING on relation "v3" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+DELETE FROM v4                                               =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 x1 x2 x3 x4 x5 x6
+DELETE FROM v4 WHERE EXISTS (SELECT FROM lg) OR k = 5        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 x1 x2 x3 x4 x5 x6
+DELETE FROM v4 WHERE k = 1                                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 x1
+DELETE FROM v4 WHERE k = 2 RETURNING *                       => 0A000 cannot perform DELETE RETURNING on relation "v3" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+DELETE FROM v4 WHERE k = 3 AND a > (SELECT min(m.a) FROM b m =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 x3
+DELETE FROM v4 q USING (VALUES (1), (2)) f (j) WHERE f.j = q => 0A000 cannot perform DELETE RETURNING on relation "v3" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+INSERT INTO v2 (i) SELECT 10                                 =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 10:22:- | i1 i10 i2 i3 i4 i5 i6
+INSERT INTO v2 (i) VALUES (1) ON CONFLICT (i) DO UPDATE SET  => 0A000 INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+INSERT INTO v2 (i) VALUES (1) ON CONFLICT DO NOTHING         => 0A000 INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+INSERT INTO v2 (i) VALUES (11) RETURNING *                   =>  (,11,22) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 11:22:- | i1 i11 i2 i3 i4 i5 i6
+INSERT INTO v2 (i) VALUES (8), (9)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 8:22:- 9:22:- | i1 i2 i3 i4 i5 i6 i8 i9
+INSERT INTO v2 (i, a) VALUES (12, DEFAULT)                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 12:22:- | i1 i12 i2 i3 i4 i5 i6
+INSERT INTO v2 DEFAULT VALUES                                => 23502 null value in column "id" of relation "b" violates not-null constraint ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+INSERT INTO v2 VALUES ('n', 7, 70)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 7:70:n | i1 i2 i3 i4 i5 i6 i7
+INSERT INTO v3 (k) SELECT 10                                 =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 10:22:- | i1 i10 i2 i3 i4 i5 i6
+INSERT INTO v3 (k) VALUES (1) ON CONFLICT (k) DO UPDATE SET  => 0A000 INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+INSERT INTO v3 (k) VALUES (1) ON CONFLICT DO NOTHING         => 0A000 INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+INSERT INTO v3 (k) VALUES (11) RETURNING *                   =>  (11,,22) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 11:22:- | i1 i11 i2 i3 i4 i5 i6
+INSERT INTO v3 (k) VALUES (8), (9)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 8:22:- 9:22:- | i1 i2 i3 i4 i5 i6 i8 i9
+INSERT INTO v3 (k, a) VALUES (12, DEFAULT)                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 12:22:- | i1 i12 i2 i3 i4 i5 i6
+INSERT INTO v3 DEFAULT VALUES                                => 23502 null value in column "id" of relation "b" violates not-null constraint ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+INSERT INTO v3 VALUES (7, 'n', 70)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 7:70:n | i1 i2 i3 i4 i5 i6 i7
+INSERT INTO v4 (k) SELECT 10                                 =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 10:22:- | i1 i10 i2 i3 i4 i5 i6
+INSERT INTO v4 (k) VALUES (1) ON CONFLICT (k) DO UPDATE SET  => 0A000 INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+INSERT INTO v4 (k) VALUES (1) ON CONFLICT DO NOTHING         => 0A000 INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+INSERT INTO v4 (k) VALUES (11) RETURNING *                   =>  (11,22,) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 11:22:- | i1 i11 i2 i3 i4 i5 i6
+INSERT INTO v4 (k) VALUES (8), (9)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 8:22:- 9:22:- | i1 i2 i3 i4 i5 i6 i8 i9
+INSERT INTO v4 (k, a) VALUES (12, DEFAULT)                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 12:22:- | i1 i12 i2 i3 i4 i5 i6
+INSERT INTO v4 DEFAULT VALUES                                => 23502 null value in column "id" of relation "b" violates not-null constraint ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+INSERT INTO v4 VALUES (7, 70, 'n')                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 7:70:n | i1 i2 i3 i4 i5 i6 i7
+MERGE INTO v2 q USING (VALUES (1), (20)) f (j) ON f.j = q.i  => 0A000 cannot execute MERGE on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+MERGE INTO v2 q USING (VALUES (1), (20)) f (j) ON f.j = q.i  => 0A000 cannot execute MERGE on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+MERGE INTO v3 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  => 0A000 cannot execute MERGE on relation "v3" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+MERGE INTO v3 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  => 0A000 cannot execute MERGE on relation "v3" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+MERGE INTO v4 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  => 0A000 cannot execute MERGE on relation "v3" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+MERGE INTO v4 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  => 0A000 cannot execute MERGE on relation "v3" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+UPDATE v2 SET a = 5 FROM (VALUES (1), (2)) f (j) WHERE f.j = =>  ## 1:5:x1 2:5:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1 u2
+UPDATE v2 SET a = 50 WHERE i = 1                             =>  ## 1:50:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1
+UPDATE v2 SET a = DEFAULT WHERE i = 1                        =>  ## 1:22:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1
+UPDATE v2 SET a = a + 1                                      =>  ## 1:2:x1 2:3:x2 3:4:x3 4:5:x4 5:6:x5 6:7:x6 | i1 i2 i3 i4 i5 i6 u1 u2 u3 u4 u5 u6
+UPDATE v2 SET i = i + 100 WHERE i = 4                        =>  ## 1:1:x1 2:2:x2 3:3:x3 5:5:x5 6:6:x6 104:4:x4 | i1 i2 i3 i4 i5 i6 u4
+UPDATE v2 SET x = 'u' WHERE i IN (1, 2) RETURNING i, x       =>  (1,u) (2,u) ## 1:1:u 2:2:u 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1 u2
+UPDATE v2 q SET a = 7 WHERE q.i = 3 RETURNING q.*            =>  (x3,3,7) ## 1:1:x1 2:2:x2 3:7:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u3
+UPDATE v3 SET a = 5 FROM (VALUES (1), (2)) f (j) WHERE f.j = =>  ## 1:5:x1 2:5:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1 u2
+UPDATE v3 SET a = 50 WHERE k = 1                             =>  ## 1:50:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1
+UPDATE v3 SET a = DEFAULT WHERE k = 1                        =>  ## 1:-:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1
+UPDATE v3 SET a = a + 1                                      =>  ## 1:2:x1 2:3:x2 3:4:x3 4:5:x4 5:6:x5 6:7:x6 | i1 i2 i3 i4 i5 i6 u1 u2 u3 u4 u5 u6
+UPDATE v3 SET k = k + 100 WHERE k = 4                        =>  ## 1:1:x1 2:2:x2 3:3:x3 5:5:x5 6:6:x6 104:4:x4 | i1 i2 i3 i4 i5 i6 u4
+UPDATE v3 SET x = 'u' WHERE k IN (1, 2) RETURNING k, x       =>  (1,u) (2,u) ## 1:1:u 2:2:u 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1 u2
+UPDATE v3 q SET a = 7 WHERE q.k = 3 RETURNING q.*            =>  (3,x3,7) ## 1:1:x1 2:2:x2 3:7:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u3
+UPDATE v4 SET a = 5 FROM (VALUES (1), (2)) f (j) WHERE f.j = =>  ## 1:5:x1 2:5:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1 u2
+UPDATE v4 SET a = 50 WHERE k = 1                             =>  ## 1:50:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1
+UPDATE v4 SET a = DEFAULT WHERE k = 1                        =>  ## 1:-:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1
+UPDATE v4 SET a = a + 1                                      =>  ## 1:2:x1 2:3:x2 3:4:x3 4:5:x4 5:6:x5 6:7:x6 | i1 i2 i3 i4 i5 i6 u1 u2 u3 u4 u5 u6
+UPDATE v4 SET k = k + 100 WHERE k = 4                        =>  ## 1:1:x1 2:2:x2 3:3:x3 5:5:x5 6:6:x6 104:4:x4 | i1 i2 i3 i4 i5 i6 u4
+UPDATE v4 SET x = 'u' WHERE k IN (1, 2) RETURNING k, x       =>  (1,u) (2,u) ## 1:1:u 2:2:u 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1 u2
+UPDATE v4 q SET a = 7 WHERE q.k = 3 RETURNING q.*            =>  (3,7,x3) ## 1:1:x1 2:2:x2 3:7:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u3
+WITH c AS (DELETE FROM v2 WHERE i = 1 RETURNING i) SELECT *  => 0A000 cannot perform DELETE RETURNING on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+WITH c AS (DELETE FROM v3 WHERE k = 1 RETURNING k) SELECT *  => 0A000 cannot perform DELETE RETURNING on relation "v3" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+WITH c AS (DELETE FROM v4 WHERE k = 1 RETURNING k) SELECT *  => 0A000 cannot perform DELETE RETURNING on relation "v3" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+WITH c AS (INSERT INTO v2 (i) VALUES (15)) SELECT 1          => 0A000 DO ALSO rules are not supported for data-modifying statements in WITH ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+WITH c AS (INSERT INTO v3 (k) VALUES (15)) SELECT 1          => 0A000 DO ALSO rules are not supported for data-modifying statements in WITH ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+WITH c AS (INSERT INTO v4 (k) VALUES (15)) SELECT 1          => 0A000 DO ALSO rules are not supported for data-modifying statements in WITH ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+-- SELECT 75
+
+> DROP RULE x ON v3
+-- DROP RULE
+
+> CREATE OR REPLACE VIEW v3 AS SELECT i AS k, x, a FROM v2 WHERE i > 0 WITH CHECK OPTION
+-- CREATE VIEW
+
+> SELECT go()
+go:text
+DELETE FROM v2                                               =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d1 d2 d3 d4 d5 d6 i1 i2 i3 i4 i5 i6
+DELETE FROM v2 WHERE EXISTS (SELECT FROM lg) OR i = 5        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d1 d2 d3 d4 d5 d6 i1 i2 i3 i4 i5 i6
+DELETE FROM v2 WHERE i = 1                                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d1 i1 i2 i3 i4 i5 i6
+DELETE FROM v2 WHERE i = 2 RETURNING *                       => 0A000 cannot perform DELETE RETURNING on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+DELETE FROM v2 WHERE i = 3 AND a > (SELECT min(m.a) FROM b m =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d3 i1 i2 i3 i4 i5 i6
+DELETE FROM v2 q USING (VALUES (1), (2)) f (j) WHERE f.j = q => 0A000 cannot perform DELETE RETURNING on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+DELETE FROM v3                                               =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d1 d2 d3 d4 d5 d6 i1 i2 i3 i4 i5 i6
+DELETE FROM v3 WHERE EXISTS (SELECT FROM lg) OR k = 5        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d1 d2 d3 d4 d5 d6 i1 i2 i3 i4 i5 i6
+DELETE FROM v3 WHERE k = 1                                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d1 i1 i2 i3 i4 i5 i6
+DELETE FROM v3 WHERE k = 2 RETURNING *                       => 0A000 cannot perform DELETE RETURNING on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+DELETE FROM v3 WHERE k = 3 AND a > (SELECT min(m.a) FROM b m =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d3 i1 i2 i3 i4 i5 i6
+DELETE FROM v3 q USING (VALUES (1), (2)) f (j) WHERE f.j = q => 0A000 cannot perform DELETE RETURNING on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+DELETE FROM v4                                               =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d1 d2 d3 d4 d5 d6 i1 i2 i3 i4 i5 i6
+DELETE FROM v4 WHERE EXISTS (SELECT FROM lg) OR k = 5        =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d1 d2 d3 d4 d5 d6 i1 i2 i3 i4 i5 i6
+DELETE FROM v4 WHERE k = 1                                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d1 i1 i2 i3 i4 i5 i6
+DELETE FROM v4 WHERE k = 2 RETURNING *                       => 0A000 cannot perform DELETE RETURNING on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+DELETE FROM v4 WHERE k = 3 AND a > (SELECT min(m.a) FROM b m =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | d3 i1 i2 i3 i4 i5 i6
+DELETE FROM v4 q USING (VALUES (1), (2)) f (j) WHERE f.j = q => 0A000 cannot perform DELETE RETURNING on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+INSERT INTO v2 (i) SELECT 10                                 =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 10:22:- | i1 i10 i2 i3 i4 i5 i6
+INSERT INTO v2 (i) VALUES (1) ON CONFLICT (i) DO UPDATE SET  => 0A000 INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+INSERT INTO v2 (i) VALUES (1) ON CONFLICT DO NOTHING         => 0A000 INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+INSERT INTO v2 (i) VALUES (11) RETURNING *                   =>  (,11,22) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 11:22:- | i1 i11 i2 i3 i4 i5 i6
+INSERT INTO v2 (i) VALUES (8), (9)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 8:22:- 9:22:- | i1 i2 i3 i4 i5 i6 i8 i9
+INSERT INTO v2 (i, a) VALUES (12, DEFAULT)                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 12:22:- | i1 i12 i2 i3 i4 i5 i6
+INSERT INTO v2 DEFAULT VALUES                                => 23502 null value in column "id" of relation "b" violates not-null constraint ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+INSERT INTO v2 VALUES ('n', 7, 70)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 7:70:n | i1 i2 i3 i4 i5 i6 i7
+INSERT INTO v3 (k) SELECT 10                                 =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 10:22:- | i1 i10 i2 i3 i4 i5 i6
+INSERT INTO v3 (k) VALUES (1) ON CONFLICT (k) DO UPDATE SET  => 0A000 INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+INSERT INTO v3 (k) VALUES (1) ON CONFLICT DO NOTHING         => 0A000 INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+INSERT INTO v3 (k) VALUES (11) RETURNING *                   =>  (11,,22) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 11:22:- | i1 i11 i2 i3 i4 i5 i6
+INSERT INTO v3 (k) VALUES (8), (9)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 8:22:- 9:22:- | i1 i2 i3 i4 i5 i6 i8 i9
+INSERT INTO v3 (k, a) VALUES (12, DEFAULT)                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 12:22:- | i1 i12 i2 i3 i4 i5 i6
+INSERT INTO v3 DEFAULT VALUES                                => 23502 null value in column "id" of relation "b" violates not-null constraint ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+INSERT INTO v3 VALUES (7, 'n', 70)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 7:70:n | i1 i2 i3 i4 i5 i6 i7
+INSERT INTO v4 (k) SELECT 10                                 =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 10:22:- | i1 i10 i2 i3 i4 i5 i6
+INSERT INTO v4 (k) VALUES (1) ON CONFLICT (k) DO UPDATE SET  => 0A000 INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+INSERT INTO v4 (k) VALUES (1) ON CONFLICT DO NOTHING         => 0A000 INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+INSERT INTO v4 (k) VALUES (11) RETURNING *                   =>  (11,22,) ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 11:22:- | i1 i11 i2 i3 i4 i5 i6
+INSERT INTO v4 (k) VALUES (8), (9)                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 8:22:- 9:22:- | i1 i2 i3 i4 i5 i6 i8 i9
+INSERT INTO v4 (k, a) VALUES (12, DEFAULT)                   =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 12:22:- | i1 i12 i2 i3 i4 i5 i6
+INSERT INTO v4 DEFAULT VALUES                                => 23502 null value in column "id" of relation "b" violates not-null constraint ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+INSERT INTO v4 VALUES (7, 70, 'n')                           =>  ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 7:70:n | i1 i2 i3 i4 i5 i6 i7
+MERGE INTO v2 q USING (VALUES (1), (20)) f (j) ON f.j = q.i  => 0A000 cannot execute MERGE on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+MERGE INTO v2 q USING (VALUES (1), (20)) f (j) ON f.j = q.i  => 0A000 cannot execute MERGE on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+MERGE INTO v3 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  => 0A000 cannot execute MERGE on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+MERGE INTO v3 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  => 0A000 cannot execute MERGE on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+MERGE INTO v4 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  => 0A000 cannot execute MERGE on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+MERGE INTO v4 q USING (VALUES (1), (20)) f (j) ON f.j = q.k  => 0A000 cannot execute MERGE on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+UPDATE v2 SET a = 5 FROM (VALUES (1), (2)) f (j) WHERE f.j = =>  ## 1:5:x1 2:5:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1 u2
+UPDATE v2 SET a = 50 WHERE i = 1                             =>  ## 1:50:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1
+UPDATE v2 SET a = DEFAULT WHERE i = 1                        =>  ## 1:22:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1
+UPDATE v2 SET a = a + 1                                      =>  ## 1:2:x1 2:3:x2 3:4:x3 4:5:x4 5:6:x5 6:7:x6 | i1 i2 i3 i4 i5 i6 u1 u2 u3 u4 u5 u6
+UPDATE v2 SET i = i + 100 WHERE i = 4                        =>  ## 1:1:x1 2:2:x2 3:3:x3 5:5:x5 6:6:x6 104:4:x4 | i1 i2 i3 i4 i5 i6 u4
+UPDATE v2 SET x = 'u' WHERE i IN (1, 2) RETURNING i, x       =>  (1,u) (2,u) ## 1:1:u 2:2:u 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1 u2
+UPDATE v2 q SET a = 7 WHERE q.i = 3 RETURNING q.*            =>  (x3,3,7) ## 1:1:x1 2:2:x2 3:7:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u3
+UPDATE v3 SET a = 5 FROM (VALUES (1), (2)) f (j) WHERE f.j = =>  ## 1:5:x1 2:5:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1 u2
+UPDATE v3 SET a = 50 WHERE k = 1                             =>  ## 1:50:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1
+UPDATE v3 SET a = DEFAULT WHERE k = 1                        =>  ## 1:-:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1
+UPDATE v3 SET a = a + 1                                      =>  ## 1:2:x1 2:3:x2 3:4:x3 4:5:x4 5:6:x5 6:7:x6 | i1 i2 i3 i4 i5 i6 u1 u2 u3 u4 u5 u6
+UPDATE v3 SET k = k + 100 WHERE k = 4                        => 44000 new row violates check option for view "v2" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+UPDATE v3 SET x = 'u' WHERE k IN (1, 2) RETURNING k, x       =>  (1,u) (2,u) ## 1:1:u 2:2:u 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1 u2
+UPDATE v3 q SET a = 7 WHERE q.k = 3 RETURNING q.*            =>  (3,x3,7) ## 1:1:x1 2:2:x2 3:7:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u3
+UPDATE v4 SET a = 5 FROM (VALUES (1), (2)) f (j) WHERE f.j = =>  ## 1:5:x1 2:5:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1 u2
+UPDATE v4 SET a = 50 WHERE k = 1                             =>  ## 1:50:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1
+UPDATE v4 SET a = DEFAULT WHERE k = 1                        =>  ## 1:-:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1
+UPDATE v4 SET a = a + 1                                      =>  ## 1:2:x1 2:3:x2 3:4:x3 4:5:x4 5:6:x5 6:7:x6 | i1 i2 i3 i4 i5 i6 u1 u2 u3 u4 u5 u6
+UPDATE v4 SET k = k + 100 WHERE k = 4                        => 44000 new row violates check option for view "v2" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+UPDATE v4 SET x = 'u' WHERE k IN (1, 2) RETURNING k, x       =>  (1,u) (2,u) ## 1:1:u 2:2:u 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u1 u2
+UPDATE v4 q SET a = 7 WHERE q.k = 3 RETURNING q.*            =>  (3,7,x3) ## 1:1:x1 2:2:x2 3:7:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6 u3
+WITH c AS (DELETE FROM v2 WHERE i = 1 RETURNING i) SELECT *  => 0A000 cannot perform DELETE RETURNING on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+WITH c AS (DELETE FROM v3 WHERE k = 1 RETURNING k) SELECT *  => 0A000 cannot perform DELETE RETURNING on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+WITH c AS (DELETE FROM v4 WHERE k = 1 RETURNING k) SELECT *  => 0A000 cannot perform DELETE RETURNING on relation "b" ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+WITH c AS (INSERT INTO v2 (i) VALUES (15)) SELECT 1          => 0A000 DO ALSO rules are not supported for data-modifying statements in WITH ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+WITH c AS (INSERT INTO v3 (k) VALUES (15)) SELECT 1          => 0A000 DO ALSO rules are not supported for data-modifying statements in WITH ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+WITH c AS (INSERT INTO v4 (k) VALUES (15)) SELECT 1          => 0A000 DO ALSO rules are not supported for data-modifying statements in WITH ## 1:1:x1 2:2:x2 3:3:x3 4:4:x4 5:5:x5 6:6:x6 | i1 i2 i3 i4 i5 i6
+-- SELECT 75
+
+> RESET ALL
+-- RESET
+
+> DROP SCHEMA a365u CASCADE
+NOTICE 00000: drop cascades to 10 other objects
+DETAIL: drop cascades to table a365u.b
+DETAIL: drop cascades to table a365u.lg
+DETAIL: drop cascades to view a365u.v1
+DETAIL: drop cascades to view a365u.v2
+DETAIL: drop cascades to view a365u.v3
+DETAIL: drop cascades to view a365u.v4
+DETAIL: drop cascades to function a365u.fill()
+DETAIL: drop cascades to function a365u.state()
+DETAIL: drop cascades to function a365u.go()
+DETAIL: drop cascades to function a365u.tr()
+-- DROP SCHEMA
+
+> CREATE SCHEMA a365u
+-- CREATE SCHEMA
+
+> SET search_path = a365u
+-- SET
+
+> CREATE TABLE lg (t text)
+-- CREATE TABLE
+
+> CREATE TABLE b (id int PRIMARY KEY, a int DEFAULT 5, v int DEFAULT 6)
+-- CREATE TABLE
+
+> INSERT INTO b VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3), (4, 4, 4)
+-- INSERT 0 4
+
+> CREATE RULE rd AS ON DELETE TO b DO ALSO INSERT INTO lg VALUES ('d' || old.id)
+-- CREATE RULE
+
+> CREATE RULE ru AS ON UPDATE TO b DO ALSO INSERT INTO lg VALUES ('u' || old.id || coalesce(new.a::text, 'null') || new.v)
+-- CREATE RULE
+
+> CREATE RULE ri AS ON INSERT TO b DO ALSO INSERT INTO lg VALUES ('i' || new.id || coalesce(new.a::text, 'null') || coalesce(new.v::text, 'null'))
+-- CREATE RULE
+
+> CREATE VIEW v AS SELECT v AS x, id AS i, a FROM b WHERE v < 9
+-- CREATE VIEW
+
+> ALTER VIEW v ALTER a SET DEFAULT 50
+-- ALTER VIEW
+
+> DELETE FROM v WHERE i = 1 RETURNING *
+x:int4 | i:int4 | a:int4
+1 | 1 | 1
+-- DELETE 1
+
+> DELETE FROM v AS q WHERE q.i = 2 RETURNING q.*, i, x + 1, old.*, new.i
+x:int4 | i:int4 | a:int4 | i:int4 | ?column?:int4 | x:int4 | i:int4 | a:int4 | i:int4
+2 | 2 | 2 | 2 | 3 | 2 | 2 | 2 | NULL
+-- DELETE 1
+
+> TABLE lg
+t:text
+d1
+d2
+-- SELECT 2
+
+> TRUNCATE lg
+-- TRUNCATE TABLE
+
+> UPDATE v SET x = x + 1 WHERE i = 3 RETURNING x, old.x, new.*
+x:int4 | x:int4 | x:int4 | i:int4 | a:int4
+4 | 3 | 4 | 3 | 3
+-- UPDATE 1
+
+> UPDATE v SET a = DEFAULT, x = DEFAULT WHERE i = 3 RETURNING *
+x:int4 | i:int4 | a:int4
+NULL | 3 | 50
+-- UPDATE 1
+
+> UPDATE v SET a = DEFAULT WHERE i = 3
+-- UPDATE 0
+
+> TABLE lg
+t:text
+NULL
+u334
+-- SELECT 2
+
+> TRUNCATE lg
+-- TRUNCATE TABLE
+
+> INSERT INTO v (i) VALUES (10), (11) RETURNING *
+x:int4 | i:int4 | a:int4
+6 | 10 | 50
+6 | 11 | 50
+-- INSERT 0 2
+
+> INSERT INTO v (i, a) VALUES (12, DEFAULT), (13, 1)
+-- INSERT 0 2
+
+> INSERT INTO v VALUES (7, 14)
+-- INSERT 0 1
+
+> INSERT INTO v DEFAULT VALUES
+ERROR 23502: null value in column "id" of relation "b" violates not-null constraint
+DETAIL: Failing row contains (null, 50, 6).
+OBJECTS: schema=a365u table=b column=id
+
+> TABLE lg
+t:text
+i10506
+i11506
+i12506
+i1316
+i14507
+-- SELECT 5
+
+> TRUNCATE lg
+-- TRUNCATE TABLE
+
+> TABLE b
+id:int4 | a:int4 | v:int4
+10 | 50 | 6
+11 | 50 | 6
+12 | 50 | 6
+13 | 1 | 6
+14 | 50 | 7
+3 | 50 | NULL
+4 | 4 | 4
+-- SELECT 7
+
+> UPDATE v SET x = 1 FROM (VALUES (3), (4)) y (j) WHERE i = j RETURNING v.i, j
+i:int4 | j:int4
+4 | 4
+-- UPDATE 1
+
+> DELETE FROM v USING (VALUES (10)) y (j) WHERE i = j RETURNING v.*, j
+x:int4 | i:int4 | a:int4 | j:int4
+6 | 10 | 50 | 10
+-- DELETE 1
+
+> DELETE FROM a365u.v WHERE a365u.v.i = 11
+-- DELETE 1
+
+> TABLE lg
+t:text
+d10
+d11
+u441
+-- SELECT 3
+
+> TRUNCATE lg
+-- TRUNCATE TABLE
+
+> UPDATE v SET x = 2 WHERE EXISTS (SELECT FROM lg WHERE t = v.i::text) OR i IN (SELECT 12)
+-- UPDATE 1
+
+> TABLE lg
+t:text
+u12502
+-- SELECT 1
+
+> MERGE INTO v USING (VALUES (3)) y (j) ON i = j WHEN MATCHED THEN DELETE
+ERROR 0A000: cannot execute MERGE on relation "b"
+DETAIL: MERGE is not supported for relations with rules.
+
+> CREATE VIEW w AS SELECT * FROM v
+-- CREATE VIEW
+
+> UPDATE w SET x = 5 WHERE i = 12 RETURNING *
+x:int4 | i:int4 | a:int4
+5 | 12 | 50
+-- UPDATE 1
+
+> DELETE FROM w WHERE w.i = 13 RETURNING i
+i:int4
+13
+-- DELETE 1
+
+> TABLE lg
+t:text
+d13
+u12502
+u12505
+-- SELECT 3
+
+> MERGE INTO w USING (VALUES (3)) y (j) ON i = j WHEN MATCHED THEN DELETE
+ERROR 0A000: cannot execute MERGE on relation "b"
+DETAIL: MERGE is not supported for relations with rules.
+
+> CREATE VIEW mv AS WITH x AS (SELECT 1) SELECT * FROM x
+-- CREATE VIEW
+
+> TABLE b
+id:int4 | a:int4 | v:int4
+12 | 50 | 5
+14 | 50 | 7
+3 | 50 | NULL
+4 | 4 | 1
+-- SELECT 4
+
+> RESET ALL
+-- RESET
+
+> DROP SCHEMA a365u CASCADE
+NOTICE 00000: drop cascades to 5 other objects
+DETAIL: drop cascades to table a365u.lg
+DETAIL: drop cascades to table a365u.b
+DETAIL: drop cascades to view a365u.v
+DETAIL: drop cascades to view a365u.w
+DETAIL: drop cascades to view a365u.mv
+-- DROP SCHEMA
+
+> CREATE SCHEMA a365u
+-- CREATE SCHEMA
+
+> SET search_path = a365u
+-- SET
+
+> CREATE TABLE b (id int, a int DEFAULT 5, v text)
+-- CREATE TABLE
+
+> CREATE TABLE s (x text, y int, z int)
+-- CREATE TABLE
+
+> INSERT INTO s VALUES ('p', 1, 10), ('q', 2, 20)
+-- INSERT 0 2
+
+> CREATE VIEW v AS SELECT v AS x, id AS i, a FROM b
+-- CREATE VIEW
+
+> CREATE VIEW w AS SELECT * FROM v
+-- CREATE VIEW
+
+> INSERT INTO v SELECT * FROM s
+-- INSERT 0 2
+
+> INSERT INTO w SELECT * FROM s
+-- INSERT 0 2
+
+> INSERT INTO v SELECT x, y FROM s
+-- INSERT 0 2
+
+> INSERT INTO v SELECT s.* FROM s UNION ALL SELECT 'u', 3, 30
+-- INSERT 0 3
+
+> INSERT INTO v TABLE s
+-- INSERT 0 2
+
+> INSERT INTO v SELECT s.*, 1 FROM s
+ERROR 42601: INSERT has more expressions than target columns (at 27)
+
+> INSERT INTO v SELECT 'k', '7'
+-- INSERT 0 1
+
+> TABLE b
+id:int4 | a:int4 | v:text
+1 | 10 | p
+1 | 10 | p
+1 | 10 | p
+1 | 10 | p
+1 | 5 | p
+2 | 20 | q
+2 | 20 | q
+2 | 20 | q
+2 | 20 | q
+2 | 5 | q
+3 | 30 | u
+7 | 5 | k
+-- SELECT 12
+
+> CREATE TABLE lg (t text)
+-- CREATE TABLE
+
+> CREATE RULE r AS ON INSERT TO b DO ALSO INSERT INTO lg VALUES ('i' || new.id || coalesce(new.v, '-') || coalesce(new.a, 0))
+-- CREATE RULE
+
+> TRUNCATE b
+-- TRUNCATE TABLE
+
+> INSERT INTO v SELECT * FROM s
+-- INSERT 0 2
+
+> INSERT INTO w SELECT * FROM s
+-- INSERT 0 2
+
+> INSERT INTO v SELECT x, y FROM s
+-- INSERT 0 2
+
+> INSERT INTO v SELECT s.* FROM s UNION ALL SELECT 'u', 3, 30
+-- INSERT 0 3
+
+> INSERT INTO v TABLE s
+-- INSERT 0 2
+
+> INSERT INTO v SELECT s.*, 1 FROM s
+ERROR 42601: INSERT has more expressions than target columns (at 27)
+
+> INSERT INTO v SELECT 'k', '7'
+-- INSERT 0 1
+
+> TABLE b
+id:int4 | a:int4 | v:text
+1 | 10 | p
+1 | 10 | p
+1 | 10 | p
+1 | 10 | p
+1 | 5 | p
+2 | 20 | q
+2 | 20 | q
+2 | 20 | q
+2 | 20 | q
+2 | 5 | q
+3 | 30 | u
+7 | 5 | k
+-- SELECT 12
+
+> TABLE lg
+t:text
+i1p10
+i1p10
+i1p10
+i1p10
+i1p5
+i2q20
+i2q20
+i2q20
+i2q20
+i2q5
+i3u30
+i7k5
+-- SELECT 12
+
+> RESET ALL
+-- RESET
+
+> DROP SCHEMA a365u CASCADE
+NOTICE 00000: drop cascades to 5 other objects
+DETAIL: drop cascades to table a365u.b
+DETAIL: drop cascades to table a365u.s
+DETAIL: drop cascades to view a365u.v
+DETAIL: drop cascades to view a365u.w
+DETAIL: drop cascades to table a365u.lg
+-- DROP SCHEMA
+
+> CREATE SCHEMA a365u
+-- CREATE SCHEMA
+
+> SET search_path = a365u
+-- SET
+
+> create table base35(a int, b text)
+-- CREATE TABLE
+
+> create table log35(a int)
+-- CREATE TABLE
+
+> create view v35a as select * from base35
+-- CREATE VIEW
+
+> create rule r as on insert to v35a do instead insert into log35 values (new.a)
+-- CREATE RULE
+
+> create rule d as on delete to v35a do instead nothing
+-- CREATE RULE
+
+> create view v35b as select * from v35a
+-- CREATE VIEW
+
+> create view v35c as select * from v35b
+-- CREATE VIEW
+
+> insert into base35 values (7,'keep')
+-- INSERT 0 1
+
+> insert into v35b values (1,'one')
+-- INSERT 0 1
+
+> insert into v35c values (2,'two')
+-- INSERT 0 1
+
+> delete from v35c where a = 7
+-- DELETE 0
+
+> select 'base' t, a from base35 union all select 'log', a from log35 order by 1, 2
+t:text | a:int4
+base | 7
+log | 1
+log | 2
+-- SELECT 3
+
+> RESET ALL
+-- RESET
+
+> DROP SCHEMA a365u CASCADE
+NOTICE 00000: drop cascades to 5 other objects
+DETAIL: drop cascades to table a365u.base35
+DETAIL: drop cascades to table a365u.log35
+DETAIL: drop cascades to view a365u.v35a
+DETAIL: drop cascades to view a365u.v35b
+DETAIL: drop cascades to view a365u.v35c
+-- DROP SCHEMA
+

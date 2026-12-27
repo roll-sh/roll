@@ -58,6 +58,7 @@ PUT /v1/previews/projects/{project}/settings access         who may open a proje
 PUT /v1/previews/projects/{project}/settings secrets        which roll secrets environment previews read, production's included: a person's
 PUT /v1/previews/projects/{project}/settings env            values every preview's services get, API keys among them: a person's (keys go in roll secrets)
 PUT /v1/previews/projects/{project}/settings release_checks  runs the project's release with its secrets on fresh branches of production's data at every head, and can keep changes from landing: a person's call (the rules form)
+PUT /v1/previews/projects/{project}/settings replay_auto    runs both previews' services once more at each risky head, which costs: a person's
 PUT /v1/previews/projects/{project}/settings replay_writes  keeps request bodies (what visitors typed) of previews' writes, sealed, and replays them: a person's
 PUT /v1/previews/projects/{project}/settings sessions       keeps team members' visits to previews (replays of their pages) for days: a person's, as replay_writes (the rules form)
 PUT /v1/previews/projects/{project}/settings replay_canvas  keeps what canvases draw (a signature, someone's chart) in team members' replays: a person's, as sessions (the rules form)
