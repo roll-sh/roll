@@ -1,0 +1,241 @@
+> CREATE DATABASE locale_clc LOCALE_PROVIDER icu ICU_LOCALE 'en-US' TEMPLATE template0
+-- CREATE DATABASE
+
+> \c locale_clc
+
+> CREATE FUNCTION f1(text, text) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT bttextcmp($1, $2)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION f2(text, text) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN bttextcmp($1, $2); END'
+-- CREATE FUNCTION
+
+> CREATE COLLATION ci (PROVIDER = icu, LOCALE = 'und-u-ks-level2', DETERMINISTIC = false)
+-- CREATE COLLATION
+
+> CREATE OPERATOR CLASS o1 FOR TYPE text USING btree AS OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 f1(text, text)
+-- CREATE OPERATOR CLASS
+
+> CREATE OPERATOR CLASS o2 FOR TYPE text USING btree AS OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 f2(text, text)
+-- CREATE OPERATOR CLASS
+
+> CREATE TABLE w AS SELECT v, i FROM unnest('{a,b,Z,_x,A,B,C,c}'::text[]) WITH ORDINALITY x(v, i)
+-- SELECT 8
+
+> CREATE TABLE a (k text COLLATE "C", n int) PARTITION BY RANGE (k o1)
+-- CREATE TABLE
+
+> CREATE TABLE a1 PARTITION OF a FOR VALUES FROM (MINVALUE) TO ('b')
+-- CREATE TABLE
+
+> CREATE TABLE a2 PARTITION OF a FOR VALUES FROM ('b') TO (MAXVALUE)
+-- CREATE TABLE
+
+> INSERT INTO a SELECT * FROM w
+-- INSERT 0 8
+
+> SELECT tableoid::regclass, string_agg(k, ' ' ORDER BY n) FROM a GROUP BY 1 ORDER BY 1
+tableoid:regclass | string_agg:text
+a1 | a Z _x A B C
+a2 | b c
+-- SELECT 2
+
+> SELECT string_agg(k, ' ' ORDER BY n) FROM a WHERE k < 'b'
+string_agg:text
+a Z _x A B C
+-- SELECT 1
+
+> SELECT string_agg(k, ' ' ORDER BY n) FROM a WHERE k = 'B'
+string_agg:text
+B
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT * FROM a WHERE k < 'b'
+QUERY PLAN:text
+Seq Scan on a1 a
+  Filter: (k < 'b'::text)
+-- EXPLAIN
+
+> CREATE TABLE b (k text, n int) PARTITION BY RANGE (k COLLATE "C" o2)
+-- CREATE TABLE
+
+> CREATE TABLE b1 PARTITION OF b FOR VALUES FROM (MINVALUE) TO ('b')
+-- CREATE TABLE
+
+> CREATE TABLE b2 PARTITION OF b FOR VALUES FROM ('b') TO (MAXVALUE)
+-- CREATE TABLE
+
+> INSERT INTO b SELECT * FROM w
+-- INSERT 0 8
+
+> SELECT tableoid::regclass, string_agg(k, ' ' ORDER BY n) FROM b GROUP BY 1 ORDER BY 1
+tableoid:regclass | string_agg:text
+b1 | a Z _x A B C
+b2 | b c
+-- SELECT 2
+
+> SELECT string_agg(k, ' ' ORDER BY n) FROM b WHERE k < 'b'
+string_agg:text
+a _x A
+-- SELECT 1
+
+> SELECT string_agg(k, ' ' ORDER BY n) FROM b WHERE k < 'b' COLLATE "C"
+string_agg:text
+a Z _x A B C
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT * FROM b WHERE k < 'b'
+QUERY PLAN:text
+Append
+  ->  Seq Scan on b1 b_1
+        Filter: (k < 'b'::text)
+  ->  Seq Scan on b2 b_2
+        Filter: (k < 'b'::text)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM b WHERE k < 'b' COLLATE "C"
+QUERY PLAN:text
+Seq Scan on b1 b
+  Filter: (k < 'b'::text COLLATE "C")
+-- EXPLAIN
+
+> CREATE TABLE d (k text COLLATE ci, n int) PARTITION BY LIST (k o1)
+-- CREATE TABLE
+
+> CREATE TABLE d1 PARTITION OF d FOR VALUES IN ('a', 'B')
+-- CREATE TABLE
+
+> CREATE TABLE d2 PARTITION OF d FOR VALUES IN ('A')
+ERROR 42P17: partition "d2" would overlap partition "d1" (at 47)
+
+> CREATE TABLE d3 PARTITION OF d DEFAULT
+-- CREATE TABLE
+
+> INSERT INTO d SELECT * FROM w
+-- INSERT 0 8
+
+> SELECT tableoid::regclass, string_agg(k, ' ' ORDER BY n) FROM d GROUP BY 1 ORDER BY 1
+tableoid:regclass | string_agg:text
+d1 | a b A B
+d3 | Z _x C c
+-- SELECT 2
+
+> SELECT string_agg(k, ' ' ORDER BY n) FROM d WHERE k = 'A'
+string_agg:text
+a A
+-- SELECT 1
+
+> SELECT string_agg(k, ' ' ORDER BY n) FROM d WHERE k = 'b'
+string_agg:text
+b B
+-- SELECT 1
+
+> CREATE TABLE e (k text, n int) PARTITION BY RANGE (k o2)
+-- CREATE TABLE
+
+> CREATE TABLE e1 PARTITION OF e FOR VALUES FROM (MINVALUE) TO ('b')
+-- CREATE TABLE
+
+> CREATE TABLE e2 PARTITION OF e FOR VALUES FROM ('b') TO (MAXVALUE)
+-- CREATE TABLE
+
+> INSERT INTO e SELECT * FROM w
+-- INSERT 0 8
+
+> SELECT tableoid::regclass, string_agg(k, ' ' ORDER BY n) FROM e GROUP BY 1 ORDER BY 1
+tableoid:regclass | string_agg:text
+e1 | a _x A
+e2 | b Z B C c
+-- SELECT 2
+
+> SELECT string_agg(k, ' ' ORDER BY n) FROM e WHERE k < 'b'
+string_agg:text
+a _x A
+-- SELECT 1
+
+> CREATE TABLE u (k text COLLATE ci, x text)
+-- CREATE TABLE
+
+> CREATE UNIQUE INDEX ON u (k o1)
+-- CREATE INDEX
+
+> INSERT INTO u VALUES ('a')
+-- INSERT 0 1
+
+> INSERT INTO u VALUES ('A')
+ERROR 23505: duplicate key value violates unique constraint "u_k_idx"
+DETAIL: Key (k)=(A) already exists.
+OBJECTS: schema=public table=u constraint=u_k_idx
+
+> CREATE UNIQUE INDEX ON u (x COLLATE ci o2)
+-- CREATE INDEX
+
+> INSERT INTO u VALUES ('b', 'x'), ('c', 'X')
+ERROR 23505: duplicate key value violates unique constraint "u_x_idx"
+DETAIL: Key (x)=(X) already exists.
+OBJECTS: schema=public table=u constraint=u_x_idx
+
+> INSERT INTO u VALUES ('b', 'x'), ('c', 'y') ON CONFLICT DO NOTHING
+-- INSERT 0 2
+
+> SELECT * FROM u ORDER BY 1
+k:text | x:text
+a | NULL
+b | x
+c | y
+-- SELECT 3
+
+> \c postgres
+
+> DROP DATABASE locale_clc
+-- DROP DATABASE
+
+> CREATE DATABASE locale_cld LOCALE 'C' TEMPLATE template0
+-- CREATE DATABASE
+
+> \c locale_cld
+
+> CREATE FUNCTION f1(text, text) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT bttextcmp($1, $2)'
+-- CREATE FUNCTION
+
+> CREATE OPERATOR CLASS o1 FOR TYPE text USING btree AS OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 f1(text, text)
+-- CREATE OPERATOR CLASS
+
+> CREATE TABLE a (k text COLLATE "en-US-x-icu", n int) PARTITION BY RANGE (k o1)
+-- CREATE TABLE
+
+> CREATE TABLE a1 PARTITION OF a FOR VALUES FROM (MINVALUE) TO ('b')
+-- CREATE TABLE
+
+> CREATE TABLE a2 PARTITION OF a FOR VALUES FROM ('b') TO (MAXVALUE)
+-- CREATE TABLE
+
+> INSERT INTO a SELECT * FROM unnest('{a,b,Z,_x,A,B,C,c}'::text[]) WITH ORDINALITY
+-- INSERT 0 8
+
+> SELECT tableoid::regclass, string_agg(k, ' ' ORDER BY n) FROM a GROUP BY 1 ORDER BY 1
+tableoid:regclass | string_agg:text
+a1 | a _x A
+a2 | b Z B C c
+-- SELECT 2
+
+> SELECT string_agg(k, ' ' ORDER BY n) FROM a WHERE k < 'b'
+string_agg:text
+a _x A
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT * FROM a WHERE k < 'b'
+QUERY PLAN:text
+Seq Scan on a1 a
+  Filter: (k < 'b'::text)
+-- EXPLAIN
+
+> SELECT string_agg(k, ' ' ORDER BY n) FROM a WHERE k < 'b' COLLATE "C"
+string_agg:text
+a Z _x A B C
+-- SELECT 1
+
+> \c postgres
+
+> DROP DATABASE locale_cld
+-- DROP DATABASE
+

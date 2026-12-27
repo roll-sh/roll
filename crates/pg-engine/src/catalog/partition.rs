@@ -61,6 +61,9 @@ fn col_reordered(cat: &super::Catalog, t: &super::Table, i: usize) -> bool {
         let name = key_collation(t, k);
         return type_order_of(f) && k.ty.collatable() && name != "default" && !(by_bytes(&name) && by_bytes("default"));
     }
+    if let Some(name) = users_collation(cat, t, i) {
+        return !(by_bytes(&name) && by_bytes("default"));
+    }
     let default = || k.opclass.as_ref().is_some_and(|n| cat.opclasses.values().any(|c| c.method == 403 && &c.name == n && c.default));
     let by_bytes = || cat.db_locale.as_ref().is_none_or(|d| d.collation.bytewise());
     f.language == "c" && !default() && !(f.body == "citext_pattern_cmp" && citext(&k.ty) && by_bytes())
@@ -100,6 +103,14 @@ fn citext_as_text(cat: &super::Catalog, t: &super::Table, i: usize) -> Option<St
         "bttext_pattern_cmp" => Some("C".into()),
         _ => None,
     }
+}
+
+/// The collation, not the database's default one, that the function of key column `i`'s class runs under, one in a user's language.
+/// (Builds before `persist::PLACES_FORMAT`: under the default one.)
+fn users_collation(cat: &super::Catalog, t: &super::Table, i: usize) -> Option<String> {
+    let k = t.partkey.as_ref()?.cols.get(i).filter(|k| k.ty.collatable())?;
+    let f = cat.functions.get(&cat.btree_support_function(t, i)?)?;
+    Some(key_collation(t, k)).filter(|name| name != "default" && !matches!(f.language.as_str(), "c" | "internal"))
 }
 
 /// Whether and how key column `i` of `t` is in byte order by its class.
@@ -147,6 +158,12 @@ pub fn key_collations(cat: &super::Catalog, t: &super::Table) -> Vec<Option<Arc<
         if let (Some(f), Some(now)) = (made, citext_as_text(cat, t, i)) {
             let before = old_order && col_reordered(cat, t, i);
             return text_comparator(f, crate::types::collation::by_name(cat, if before { "default" } else { &now })?);
+        }
+        if let (Some(f), Some(name)) = (made, users_collation(cat, t, i)) {
+            return match old_order && col_reordered(cat, t, i) {
+                true => comparator(f),
+                false => comparator_under(f, &name, crate::types::collation::by_name(cat, &name)?.order_oid().unwrap_or(0)),
+            };
         }
         let by_type = made.and_then(|f| cat.functions.get(&f)).is_some_and(|f| type_order_of(f));
         let before = old_order && col_reordered(cat, t, i);
@@ -263,6 +280,21 @@ fn text_comparator(f: u32, c: Arc<Collation>) -> Option<Arc<Collation>> {
     Some(Arc::new(s))
 }
 
+/// The stand-in for `f` called under the collation named `name`, whose `order_oid` is `oid` (0: it sorts by bytes).
+pub fn comparator_under(f: u32, name: &str, oid: u32) -> Option<Arc<Collation>> {
+    let mut s = (*comparator(f)?).clone();
+    s.name = format!("{COMPARATOR}{f}@{name}");
+    s.oid = oid;
+    Some(Arc::new(s))
+}
+
+/// What stand-in `c` names: its function, and the rest (`:` and an operator, `@` and a collation).
+fn stand_in(c: &Collation) -> Option<(u32, &str)> {
+    let rest = c.name.strip_prefix(COMPARATOR)?;
+    let n = rest.find(|x: char| !x.is_ascii_digit()).unwrap_or(rest.len());
+    Some((rest[..n].parse().ok()?, &rest[n..]))
+}
+
 thread_local! {
     /// The error a comparison function raised where nothing can fail (a sort): what it was asked for
     /// fails with it (`compared`).
@@ -294,8 +326,8 @@ fn failed(e: Error) {
 }
 
 /// Call comparison function `f` on two values (with the running statement's context); None when it
-/// can't be. Its error is `compared`'s, and it isn't called again before.
-fn call_comparator(f: u32, a: &Value, b: &Value) -> Option<Ordering> {
+/// can't be. Under collation `coll` (None: the default). Its error is `compared`'s, and it isn't called again before.
+fn call_comparator(f: u32, coll: Option<&str>, a: &Value, b: &Value) -> Option<Ordering> {
     let first = FAILED.take();
     if first.is_some() {
         FAILED.set(first);
@@ -316,7 +348,7 @@ fn call_comparator(f: u32, a: &Value, b: &Value) -> Option<Ordering> {
                     .unwrap_or_else(|| Err(crate::error::internal(format!("function {} has no code", func.name))))
                     .map(|v| v.as_i64())
             }
-            false => crate::plpgsql::call_function(ctx, &func, vec![a.clone(), b.clone()]).map(|rows| rows.first().and_then(|r| r.first()?.as_i64())),
+            false => crate::plpgsql::call_function_coll(ctx, &func, vec![a.clone(), b.clone()], coll).map(|rows| rows.first().and_then(|r| r.first()?.as_i64())),
         };
         match called {
             Ok(Some(v)) => return Some(v.cmp(&0)),
@@ -345,18 +377,18 @@ fn text(v: &Value) -> Option<std::borrow::Cow<'_, str>> {
 /// Two non-null values compared by the comparison function a `comparator` stand-in
 /// collation names; None when `c` isn't one (or the function can't be called).
 pub fn comparator_cmp(c: &Collation, a: &Value, b: &Value) -> Option<Ordering> {
-    let f = comparator_fn(c)?;
+    let (f, rest) = stand_in(c)?;
     if let Some([Some(under)]) = c.fields.as_deref()
         && let (Some(a), Some(b)) = (text(a), text(b))
     {
         return Some(under.cmp(&a, &b));
     }
-    call_comparator(f, a, b)
+    call_comparator(f, rest.strip_prefix('@'), a, b)
 }
 
 /// The comparison function a `comparator` stand-in collation names.
 pub fn comparator_fn(c: &Collation) -> Option<u32> {
-    c.name.strip_prefix(COMPARATOR)?.split(':').next()?.parse().ok()
+    stand_in(c).map(|x| x.0)
 }
 
 /// A `comparator` stand-in for `ORDER BY ... USING op`, naming the operator too and
@@ -375,7 +407,7 @@ pub fn comparator_op_oid(c: &Collation) -> Option<u32> {
 
 /// The ordering operator a `comparator_for_op` stand-in names.
 pub fn comparator_op(c: &Collation) -> Option<&str> {
-    c.name.strip_prefix(COMPARATOR)?.split_once(':').map(|x| x.1)
+    stand_in(c)?.1.strip_prefix(':')
 }
 
 /// Two values of key column `k` (`partsupfunc` under `partcollation`).
