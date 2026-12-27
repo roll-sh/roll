@@ -169,7 +169,7 @@ async fn answers(url: &str) -> String {
     let mut out = String::new();
     let mut s = target::connect(url, "shop").await.expect("the database is there");
     for q in questions() {
-        let r = s.run(&q, &["created".into()], q.contains("ORDER BY")).await;
+        let r = s.run(&q, &["created".into()], q.contains("ORDER BY"), false).await;
         let _ = write!(out, "{q}\n{}", r.text);
     }
     s.leave().await;
