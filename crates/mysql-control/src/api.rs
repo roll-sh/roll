@@ -1,7 +1,7 @@
 //! `/v1/mysql` (docs/mysql/http-api.md), beside what [`tenant_control::api::routes`] serves.
 
 use crate::sql::{Answer, Params as SqlParams, Query, QueryBody, Rows, Statement, Value as Sql};
-use crate::users::{Access, MAX_USERS, NewUser, User};
+use crate::users::{Access, MAX_USERS, NewUser, User, Users, no_such};
 use crate::{Address, Mysql, SCHEMA, USER};
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::StatusCode;
@@ -96,6 +96,15 @@ struct UserBody {
 }
 
 async fn create_user(State(s): Me, Path(id): Path<String>, Body(b): Body<UserBody>) -> Result<(StatusCode, Json<NewUser>)> {
+    Users::check_name(&b.name)?;
+    // A role, or in a branch a user that its parent made in SQL, is an account of the database's alone.
+    if !s.users.knows(&id, &b.name)? {
+        let asked = Statement { sql: "SELECT COUNT(*) FROM information_schema.USER_ATTRIBUTES WHERE USER = ? AND HOST = '%'".into(), params: SqlParams::Positions(vec![Sql::Text(b.name.clone())]) };
+        let there = accounts(&s, &id, asked).await?;
+        if there.results.first().and_then(|r| r.rows.first()?.first()).is_some_and(|n| *n != Sql::Integer(0)) {
+            return Err(Error::conflict("exists", format!("the database has a user or a role {} already, made in SQL: DROP USER or DROP ROLE frees the name", b.name)));
+        }
+    }
     let new = s.users.create(&id, &b.name, b.access)?;
     s.engine.users_changed(&id).await;
     Ok((StatusCode::CREATED, Json(new)))
@@ -108,20 +117,49 @@ async fn new_password(State(s): Me, Path((id, user)): Path<(String, String)>, ex
     if roll_auth::Grant::on(&ext).is_some() && !reveals {
         return Err(Error::Forbidden(format!("a new password for {user} is a credential: it needs reveal allowed on the database as well as admin")));
     }
-    let new = s.users.rotate(&id, &user)?;
+    let new = if s.users.is_of_sql(&id, &user)? {
+        // (By the database: it knows when the password was set, and that it hasn't expired.)
+        let password = roll_auth::credentials::new_secret(roll_auth::credentials::MYSQL_PASSWORD_PREFIX);
+        if !of_account(&s, &id, &user, |who| format!("ALTER USER {who} IDENTIFIED BY '{password}'")).await? {
+            return Err(no_such(&user));
+        }
+        s.users.with(&id, &user, password)?
+    } else {
+        s.users.rotate(&id, &user)?
+    };
     s.engine.end_user(&id, name_of(&user)).await;
     Ok(Json(new))
 }
 
 async fn delete_user(State(s): Me, Path((id, user)): Path<(String, String)>) -> Result<Json<Value>> {
     if s.users.is_of_sql(&id, &user)? {
-        s.engine.drop_user(&s.control.catalog.live(&id)?, &user).await?;
+        of_account(&s, &id, &user, |who| format!("DROP USER {who}")).await?;
+        s.users.forget_login(&id, &user)?;
     } else {
         s.users.delete(&id, &user)?;
         s.engine.users_changed(&id).await;
     }
     s.engine.end_user(&id, name_of(&user)).await;
     Ok(Json(json!({ "deleted": user })))
+}
+
+/// Run a statement about accounts, as roll.
+async fn accounts(s: &Mysql, id: &str, statement: Statement) -> Result<Answer> {
+    let d = s.control.catalog.live(id)?;
+    s.engine.run(&d, Query { statements: vec![statement], read_only: false, accounts: true, schema: None }).await
+}
+
+/// The same about the account of `user` (`name@host`). False: the database has none, and its login is gone now.
+async fn of_account(s: &Mysql, id: &str, user: &str, sql: impl FnOnce(String) -> String) -> Result<bool> {
+    let (name, host) = user.rsplit_once('@').unwrap_or((user, "%"));
+    match accounts(s, id, Statement::new(sql(format!("{}@{}", quoted(name), quoted(host))))).await {
+        Ok(_) => Ok(true),
+        Err(Error::Sql { extra, .. }) if extra["errno"] == 1396 => {
+            s.users.forget_login(id, user)?;
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// What a user logs in as: one made in SQL is called `name@host` here.
@@ -227,6 +265,7 @@ async fn schema(State(s): Me, Path(id): Path<String>, Params(q): Params<SchemaQu
 
 type Row = Vec<Sql>;
 
+/// (Backticks quote whatever the session's sql_mode says.)
 fn quoted(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
 }
