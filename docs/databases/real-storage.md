@@ -102,8 +102,8 @@ checks that work with other processes, which the first didn't start (this progra
 its time didn't reach. In the end every check was right. 18,109 requests, $0.06; bucket and key are deleted.
 
 - **Conditional writes** behave as documented, also with 16 at once: one wins. S3 did answer 409
-  `ConditionalRequestConflict` by itself, to 229 of some 5,800 conditional writes, all of them in the first run, which has
-  many writers of one key. It never answered 503.
+  `ConditionalRequestConflict` by itself, to 229 of the first run's 4,437 conditional writes, most of them many
+  writers of one key. The second run saw none. It never answered 503.
 - **Commits told, all there:** 636 before five times `kill -9` (37 more were stored and not told); 170 of two processes
   that take one database from each other (8 were refused, and none of those is there); 2,250 with refused, unanswered
   and doubled requests.
