@@ -41,10 +41,14 @@ struct Side {
     session: Session,
     second: Session,
     database: String,
+    /// The CREATE statements of what is there, when nothing changed a definition since. Only the real
+    /// server's tables are emptied instead of made anew: there each takes a tenth of a second.
+    made: Option<Vec<String>>,
+    real: bool,
 }
 
 impl Side {
-    async fn open(url: &str, database: String) -> Side {
+    async fn open(url: &str, database: String, real: bool) -> Side {
         let mut session = target::connect(url, "information_schema").await.expect("a connection");
         let mut second = target::connect(url, "information_schema").await.expect("a second connection");
         for s in [&mut session, &mut second] {
@@ -53,7 +57,7 @@ impl Side {
                 assert!(said.starts_with("  ok"), "{name}: {said}");
             }
         }
-        Side { session, second, database }
+        Side { session, second, database, made: None, real }
     }
 
     /// The answer to one statement, or to several with ";\n" between them, whose errors are codes only.
@@ -61,6 +65,9 @@ impl Side {
         let several = sql.contains(";\n");
         let mut all = String::new();
         for one in sql.split(";\n") {
+            if ["ALTER ", "CREATE ", "DROP ", "TRUNCATE "].iter().any(|w| one.trim_start_matches(SECOND).starts_with(w)) {
+                self.made = None;
+            }
             let said = match one.strip_prefix(SECOND) {
                 Some(one) => self.second.quiet(one, ordered).await,
                 None => self.session.quiet(one, ordered).await,
@@ -87,7 +94,23 @@ impl Side {
     async fn setup(&mut self, statements: &[String]) -> Option<(String, String)> {
         let (d, second) = (self.database.clone(), SECOND);
         self.say(&format!("ROLLBACK;\n{second}ROLLBACK;\nSET foreign_key_checks = 1;\nSET @n = NULL"), true).await;
-        self.say(&format!("DROP DATABASE IF EXISTS {d};\nCREATE DATABASE {d};\nUSE {d};\n{second}USE {d}"), true).await;
+        let create: Vec<String> = statements.iter().filter(|s| s.starts_with("CREATE ")).cloned().collect();
+        let again = self.made.take().is_some_and(|m| m == create);
+        if again {
+            // (Its triggers go first, and come with the statements again.)
+            let name = |s: &String| s.split(' ').nth(2).unwrap().to_string();
+            let (triggers, tables): (Vec<_>, Vec<_>) = create.iter().partition(|s| s.starts_with("CREATE TRIGGER"));
+            let mut empty: Vec<String> = triggers.into_iter().map(|s| format!("DROP TRIGGER {}", name(s))).collect();
+            empty.push("SET foreign_key_checks = 0".into());
+            empty.extend(tables.into_iter().map(|s| format!("DELETE FROM {}", name(s))));
+            empty.push("SET foreign_key_checks = 1".into());
+            let said = self.say(&empty.join(";\n"), true).await;
+            assert!(!said.contains("refused"), "{empty:?}: {said}");
+        } else {
+            self.say(&format!("DROP DATABASE IF EXISTS {d};\nCREATE DATABASE {d};\nUSE {d};\n{second}USE {d}"), true).await;
+        }
+        let plain = |s: &String| (s.starts_with("CREATE TABLE ") || s.starts_with("CREATE TRIGGER ")) && !s.contains("AUTO_INCREMENT");
+        let mut keep = self.real && create.iter().all(plain) && !statements.iter().any(|s| s.contains("ALTER ") || s.contains("DROP "));
         let mut joined: Vec<String> = Vec::new();
         for sql in statements {
             let row = |s: &str| s.starts_with("INSERT INTO").then(|| s.find(" VALUES (")).flatten();
@@ -101,11 +124,16 @@ impl Side {
         }
         let mut failed = None;
         for sql in joined {
+            if again && sql.starts_with("CREATE TABLE ") {
+                continue;
+            }
             let said = self.say(&sql, true).await;
+            keep &= !(sql.starts_with("CREATE ") && said.starts_with("  error "));
             if said.starts_with("  error ") && failed.is_none() {
                 failed = Some((sql, said.trim().to_string()));
             }
         }
+        self.made = keep.then_some(create);
         failed
     }
 
@@ -587,10 +615,10 @@ async fn random_queries_have_the_real_servers_answers() {
     for n in 0..workers {
         let url = urls.split(',').cycle().nth(n as usize).unwrap();
         let mut sides = Sides {
-            real: Side::open(url, format!("roll_random_a{n}")).await,
-            plain: Side::open(url, format!("roll_random_d{n}")).await,
-            other: Side::open(other.as_deref().unwrap_or(url), format!("roll_random_b{n}")).await,
-            bare: Side::open(other.as_deref().unwrap_or(url), format!("roll_random_c{n}")).await,
+            real: Side::open(url, format!("roll_random_a{n}"), true).await,
+            plain: Side::open(url, format!("roll_random_d{n}"), true).await,
+            other: Side::open(other.as_deref().unwrap_or(url), format!("roll_random_b{n}"), false).await,
+            bare: Side::open(other.as_deref().unwrap_or(url), format!("roll_random_c{n}"), false).await,
             own: false,
         };
         let same = if itself { &mut sides.other } else { &mut sides.plain };
