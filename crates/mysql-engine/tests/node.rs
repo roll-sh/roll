@@ -192,8 +192,12 @@ async fn a_statement_gives_way_to_others() {
     let n = Node::start().await;
     let mut s = n.session(Some("test")).await;
     run(&mut s, &format!("CREATE TABLE t (id INT PRIMARY KEY, k INT); SET cte_max_recursion_depth = 100000; INSERT INTO t {} SELECT n, n FROM q", numbers(2000))).await;
+    let wide: Vec<String> = (0..1000).map(|n| format!("a_column_{n} INT")).collect();
+    run(&mut s, &format!("CREATE TABLE w (id INT PRIMARY KEY, {})", wide.join(", "))).await;
+    let subqueries: Vec<String> = (0..3000).map(|n| format!("(SELECT a_column_{} FROM w WHERE id = {n})", n % 1000)).collect();
     let mut worst = Duration::ZERO;
     for q in [
+        format!("SELECT COALESCE({})", subqueries.join(", ")),
         "SELECT COUNT(*) FROM t a, t b".to_string(),
         "SET max_execution_time = 100; SELECT COUNT(*) FROM t a, t b WHERE a.k + b.k = 7".to_string(),
         format!("SET cte_max_recursion_depth = 100000; {} SELECT COUNT(*), MAX(s) FROM (SELECT SUM(n) OVER (ORDER BY n ROWS BETWEEN 10000 PRECEDING AND CURRENT ROW) AS s FROM q) x", numbers(20000)),
