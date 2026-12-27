@@ -164,18 +164,18 @@ impl mysql_server::Session for Counted {
         self.session.traffic(received, sent)
     }
 
-    async fn query(&mut self, sql: &[u8], multi: bool, out: &mut Results<'_>) -> Result<(), SqlError> {
+    async fn query(&mut self, sql: &[u8], sent: &Sent, multi: bool, out: &mut Results<'_>) -> Result<(), SqlError> {
         self.count();
-        self.session.query(sql, multi, out).await
+        self.session.query(sql, sent, multi, out).await
     }
 
     async fn prepare(&mut self, sql: &[u8]) -> Result<Prepared, SqlError> {
         self.session.prepare(sql).await
     }
 
-    async fn execute(&mut self, statement: u32, params: &[mysql_proto::Value<'_>], out: &mut Results<'_>) -> Result<(), SqlError> {
+    async fn execute(&mut self, statement: u32, params: &[mysql_proto::Value<'_>], sent: &Sent, out: &mut Results<'_>) -> Result<(), SqlError> {
         self.count();
-        self.session.execute(statement, params, out).await
+        self.session.execute(statement, params, sent, out).await
     }
 
     fn close(&mut self, statement: u32) {

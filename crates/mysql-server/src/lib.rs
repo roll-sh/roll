@@ -30,7 +30,7 @@ mod resume;
 mod scratch;
 
 pub use conn::End;
-pub use engine::{Database, Engine, Field, Prepared, Session, Settings, SqlError, Start};
+pub use engine::{Database, Engine, Field, Prepared, Sent, Session, Settings, SqlError, Start};
 pub use io::{Io, Stream};
 pub use local::{LocalUsers, managed_login};
 pub use login::identify;

@@ -50,6 +50,12 @@ impl Packets {
             if self.partial.is_empty() && len < MAX_PAYLOAD {
                 return Ok(Some(part.freeze()));
             }
+            // As large as it has to be: whoever has it may have it for long.
+            if self.partial.capacity() - self.partial.len() < len {
+                let mut larger = BytesMut::with_capacity(self.partial.len() + len);
+                larger.extend_from_slice(&self.partial);
+                self.partial = larger;
+            }
             self.partial.extend_from_slice(&part);
             if len < MAX_PAYLOAD {
                 return Ok(Some(std::mem::take(&mut self.partial).freeze()));

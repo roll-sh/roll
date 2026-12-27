@@ -3,6 +3,7 @@
 use crate::peers::Connections;
 use crate::results::Results;
 use futures::future::BoxFuture;
+use bytes::Bytes;
 use mysql_proto::Value;
 use mysql_proto::response::{Change, Column};
 use std::borrow::Cow;
@@ -81,6 +82,29 @@ pub struct Start<'a> {
     pub schema: Option<&'a str>,
 }
 
+/// The buffers that a command came in: its packet, and the parameters that were sent ahead of it. They are
+/// counted until its statement is over, so that whoever has a part of one for no longer needs no copy.
+#[derive(Default)]
+pub struct Sent(Vec<Bytes>);
+
+impl Sent {
+    /// A smaller buffer isn't counted: what is taken of it is a copy, and the buffer can go.
+    const SMALL: usize = 64 << 10;
+
+    pub fn new(buffers: Vec<Bytes>) -> Sent {
+        Sent(buffers)
+    }
+
+    /// `part` for the engine to have until the statement is over.
+    pub fn part(&self, part: &[u8]) -> Bytes {
+        let holds = |b: &&Bytes| b.len() > Self::SMALL && b.as_ptr_range().start <= part.as_ptr() && part.as_ptr_range().end <= b.as_ptr_range().end;
+        match self.0.iter().find(holds) {
+            Some(b) if !part.is_empty() => b.slice_ref(part),
+            _ => Bytes::copy_from_slice(part),
+        }
+    }
+}
+
 /// Ends the statement that runs now with error 1317 or 1927, from any thread, and all that is still to
 /// come of it: the connection is over, or its client gone.
 pub type Interrupt = Arc<dyn Fn() + Send + Sync>;
@@ -118,13 +142,14 @@ pub trait Session: Send + Sized + 'static {
 
     /// Run `sql` (in the client's character set): with `multi`, every statement of it until one
     /// fails. Each result says in its status whether another follows
-    /// ([`mysql_proto::status::MORE_RESULTS`]).
-    fn query(&mut self, sql: &[u8], multi: bool, out: &mut Results<'_>) -> impl Future<Output = Result<(), SqlError>> + Send;
+    /// ([`mysql_proto::status::MORE_RESULTS`]). `sql` is a part of `sent`.
+    fn query(&mut self, sql: &[u8], sent: &Sent, multi: bool, out: &mut Results<'_>) -> impl Future<Output = Result<(), SqlError>> + Send;
 
     fn prepare(&mut self, sql: &[u8]) -> impl Future<Output = Result<Prepared, SqlError>> + Send;
 
-    /// `statement` is one [`Session::prepare`] made and `params` as many as it has.
-    fn execute(&mut self, statement: u32, params: &[Value<'_>], out: &mut Results<'_>) -> impl Future<Output = Result<(), SqlError>> + Send;
+    /// `statement` is one [`Session::prepare`] made and `params` as many as it has, whose bytes are parts of
+    /// `sent`.
+    fn execute(&mut self, statement: u32, params: &[Value<'_>], sent: &Sent, out: &mut Results<'_>) -> impl Future<Output = Result<(), SqlError>> + Send;
 
     /// What checks the user's password from now on, if the session has changed it since this was asked last.
     fn new_password(&mut self) -> Option<[u8; 32]>;
@@ -151,4 +176,21 @@ pub trait Session: Send + Sized + 'static {
 
     /// The client is gone, or somebody else now: roll back, let locks and temporary tables go.
     fn end(self) -> impl Future<Output = ()> + Send;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_is_counted_is_shared() {
+        let (packet, ahead, small) = (Bytes::from(vec![1; 100_000]), Bytes::from(vec![2; 70_000]), Bytes::from(vec![3; 1000]));
+        let sent = Sent::new(vec![packet.clone(), ahead.clone(), small.clone()]);
+        let is_in = |b: &Bytes, of: &Bytes| of.as_ptr_range().contains(&b.as_ptr());
+        assert!(is_in(&sent.part(&packet[10..20]), &packet) && is_in(&sent.part(&ahead), &ahead));
+        assert!(!is_in(&sent.part(&small[..]), &small));
+        let other = vec![4; 100_000];
+        assert_eq!(sent.part(&other), other);
+        assert!(sent.part(&packet[5..5]).is_empty());
+    }
 }

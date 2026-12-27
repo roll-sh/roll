@@ -215,10 +215,10 @@ impl engine::Session for Session {
         self.0.traffic(received, sent)
     }
 
-    async fn query(&mut self, sql: &[u8], multi: bool, out: &mut Results<'_>) -> Result<(), SqlError> {
+    async fn query(&mut self, sql: &[u8], sent: &Sent, multi: bool, out: &mut Results<'_>) -> Result<(), SqlError> {
         self.0.set_multi_statements(multi);
         let mut sink = self.sink(out);
-        Ok(self.0.execute(sql, &mut sink).await?)
+        Ok(self.0.execute_shared(sent.part(sql), &mut sink).await?)
     }
 
     async fn prepare(&mut self, sql: &[u8]) -> Result<engine::Prepared, SqlError> {
@@ -227,9 +227,9 @@ impl engine::Session for Session {
         Ok(engine::Prepared { id: p.id, params: wire(&p.params), columns: wire(&p.columns), warnings: p.warnings })
     }
 
-    async fn execute(&mut self, statement: u32, params: &[Wire<'_>], out: &mut Results<'_>) -> Result<(), SqlError> {
+    async fn execute(&mut self, statement: u32, params: &[Wire<'_>], sent: &Sent, out: &mut Results<'_>) -> Result<(), SqlError> {
         let client = self.0.variable("character_set_client").and_then(|n| Charset::by_name(&n).ok()).map_or(Collation::DEFAULT, Collation::default_of);
-        let params = params.iter().map(|p| param(*p, client)).collect::<Result<_, _>>()?;
+        let params = params.iter().map(|p| param(*p, client, sent)).collect::<Result<_, _>>()?;
         let mut sink = self.sink(out);
         Ok(self.0.execute_prepared(statement, params, &mut sink).await?)
     }
@@ -270,7 +270,7 @@ impl engine::Session for Session {
 
 /// A parameter as the engine takes it. What no date or time can be is refused, where MySQL silently
 /// takes an empty value for it.
-fn param(p: Wire<'_>, client: Collation) -> Result<Param, SqlError> {
+fn param(p: Wire<'_>, client: Collation, sent: &Sent) -> Result<Param, SqlError> {
     let bad = || SqlError::new(1210, "HY000", "Incorrect arguments to mysqld_stmt_execute");
     let fraction = |micros| if micros > 0 { 6 } else { 0 };
     let (value, ty) = match p {
@@ -287,8 +287,8 @@ fn param(p: Wire<'_>, client: Collation) -> Result<Param, SqlError> {
             let ty = Type::decimal((d.int_digits() + d.scale() as u32).max(1), d.scale());
             (Value::Decimal(d), ty)
         }
-        Wire::Text(text) => (Value::bytes(text.to_vec()), Type::varchar(client.charset().chars(text) as u32, client)),
-        Wire::Blob(bytes) => (Value::bytes(bytes.to_vec()), Type::varchar(bytes.len() as u32, Collation::BINARY)),
+        Wire::Text(text) => (Value::Bytes(sent.part(text)), Type::varchar(client.charset().chars(text) as u32, client)),
+        Wire::Blob(bytes) => (Value::Bytes(sent.part(bytes)), Type::varchar(bytes.len() as u32, Collation::BINARY)),
         Wire::Date { year, month, day } => {
             if year > 9999 || month > 12 || day > 31 {
                 return Err(bad());
