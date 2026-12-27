@@ -1,0 +1,494 @@
+> CREATE DATABASE locale_cto LOCALE_PROVIDER icu ICU_LOCALE 'en-US' TEMPLATE template0
+-- CREATE DATABASE
+
+> \c locale_cto
+
+> CREATE EXTENSION citext
+-- CREATE EXTENSION
+
+> CREATE TABLE t (k citext, c citext COLLATE "C", n int)
+-- CREATE TABLE
+
+> INSERT INTO t SELECT v, v, i FROM unnest('{ä,b,A,Z,_x,a-b,ab,Ä}'::text[]) WITH ORDINALITY x(v, i)
+-- INSERT 0 8
+
+> SELECT 'ä'::citext < 'b', 'ä'::citext > 'b', 'ä'::citext <= 'b', 'ä'::citext >= 'b', citext_lt('ä', 'b'), citext_cmp('ä', 'b'), citext_larger('ä', 'b'), citext_smaller('ä', 'b'), greatest('ä'::citext, 'b'), least('ä'::citext, 'b'), 'ä'::citext BETWEEN 'a' AND 'b', 'Ä'::citext = 'ä', 'ä'::citext ~<~ 'b'
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | citext_lt:bool | citext_cmp:int4 | citext_larger:user | citext_smaller:user | greatest:user | least:user | ?column?:bool | ?column?:bool | ?column?:bool
+t | f | t | f | t | -1 | b | ä | b | ä | t | t | f
+-- SELECT 1
+
+> SELECT 'ä'::citext < 'b' COLLATE "C", 'ä'::citext < 'b' COLLATE "de-x-icu", citext_cmp('ä' COLLATE "C", 'b') > 0
+?column?:bool | ?column?:bool | ?column?:bool
+f | t | t
+-- SELECT 1
+
+> SELECT 'ä'::citext COLLATE "C" < 'b'::citext COLLATE "de-x-icu"
+ERROR 42P21: collation mismatch between explicit collations "C" and "de-x-icu" (at 46)
+
+> SELECT count(*) FROM t WHERE k < c
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM t WHERE k = c
+count:int8
+8
+-- SELECT 1
+
+> SELECT max(k), min(k), max(c), min(c), max(k COLLATE "C") FROM t
+max:user | min:user | max:user | min:user | max:user
+Z | _x | Ä | _x | Ä
+-- SELECT 1
+
+> SELECT string_agg(k::text, ' ' ORDER BY k, n), string_agg(k::text, ' ' ORDER BY k DESC, n), string_agg(c::text, ' ' ORDER BY c, n), string_agg(k::text, ' ' ORDER BY k COLLATE "C", n) FROM t
+string_agg:text | string_agg:text | string_agg:text | string_agg:text
+_x A ä Ä a-b ab b Z | Z b ab a-b ä Ä A _x | _x A a-b ab b Z ä Ä | _x A a-b ab b Z ä Ä
+-- SELECT 1
+
+> SELECT string_agg(k::text, ' ' ORDER BY n) FROM t WHERE k < 'b'
+string_agg:text
+ä A _x a-b ab Ä
+-- SELECT 1
+
+> SELECT string_agg(k::text, ' ' ORDER BY n) FROM t WHERE c < 'b'
+string_agg:text
+A _x a-b ab
+-- SELECT 1
+
+> SELECT string_agg(k::text, ' ' ORDER BY n) FROM t WHERE k > ANY ('{ab,z}'::citext[])
+string_agg:text
+b Z
+-- SELECT 1
+
+> SELECT string_agg(k::text, ' ' ORDER BY n) FROM t WHERE (k, n) < ('ab', 3)
+string_agg:text
+ä A _x a-b Ä
+-- SELECT 1
+
+> SELECT string_agg(k::text, ' ' ORDER BY n) FROM t WHERE c < ANY ('{b,A}'::citext[])
+string_agg:text
+A _x a-b ab
+-- SELECT 1
+
+> SELECT string_agg(k::text, ' ' ORDER BY n) FROM t WHERE c >= ALL ('{b,A}'::citext[])
+string_agg:text
+ä b Z Ä
+-- SELECT 1
+
+> SELECT string_agg(k::text, ' ' ORDER BY n) FROM t WHERE k < ANY ('{b,A}'::citext[])
+string_agg:text
+ä A _x a-b ab Ä
+-- SELECT 1
+
+> SELECT string_agg(k::text, ' ' ORDER BY n) FROM t WHERE ARRAY[c] < ARRAY['b'::citext]
+string_agg:text
+A _x a-b ab
+-- SELECT 1
+
+> SELECT max(ARRAY[c]), min(ARRAY[c]), max(ARRAY[k]), min(ARRAY[k]) FROM t
+max:user | min:user | max:user | min:user
+{Ä} | {_x} | {Z} | {_x}
+-- SELECT 1
+
+> SELECT string_agg(k::text, ' ' ORDER BY ARRAY[c], n), string_agg(k::text, ' ' ORDER BY ARRAY[k], n) FROM t
+string_agg:text | string_agg:text
+_x A a-b ab b Z ä Ä | _x A ä Ä a-b ab b Z
+-- SELECT 1
+
+> CREATE INDEX ti ON t (k)
+-- CREATE INDEX
+
+> CREATE INDEX tc ON t (c)
+-- CREATE INDEX
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_sort = off
+-- SET
+
+> SELECT string_agg(k::text, ' ' ORDER BY n) FROM t WHERE k < 'b'
+string_agg:text
+ä A _x a-b ab Ä
+-- SELECT 1
+
+> SELECT string_agg(k::text, ' ' ORDER BY n) FROM t WHERE c < 'b'
+string_agg:text
+A _x a-b ab
+-- SELECT 1
+
+> SELECT k FROM t WHERE k >= 'a-b' AND k < 'b' ORDER BY k
+k:user
+a-b
+ab
+-- SELECT 2
+
+> SELECT c FROM t WHERE c >= 'a-b' ORDER BY c, n
+c:user
+a-b
+ab
+b
+Z
+ä
+Ä
+-- SELECT 6
+
+> SELECT max(k), max(c) FROM t
+max:user | max:user
+Z | Ä
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT k FROM t WHERE k < 'b' ORDER BY k
+QUERY PLAN:text
+Index Only Scan using ti on t
+  Index Cond: (k < 'b'::citext)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT c FROM t WHERE c < 'b' ORDER BY c
+QUERY PLAN:text
+Index Only Scan using tc on t
+  Index Cond: (c < 'b'::citext)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT c FROM t WHERE c < 'b' COLLATE "de-x-icu"
+QUERY PLAN:text
+Index Only Scan using tc on t
+  Filter: (c < 'b'::citext COLLATE "de-x-icu")
+-- EXPLAIN
+
+> RESET enable_seqscan
+-- RESET
+
+> RESET enable_sort
+-- RESET
+
+> SET enable_hashjoin = off
+-- SET
+
+> SET enable_nestloop = off
+-- SET
+
+> SELECT count(*) FROM t a JOIN t b ON a.k = b.k
+count:int8
+10
+-- SELECT 1
+
+> SELECT count(*) FROM t a JOIN t b ON a.c = b.c
+count:int8
+10
+-- SELECT 1
+
+> RESET enable_hashjoin
+-- RESET
+
+> RESET enable_nestloop
+-- RESET
+
+> SELECT k, rank() OVER (ORDER BY k), first_value(c) OVER (ORDER BY c) FROM t ORDER BY n
+k:user | rank:int8 | first_value:user
+ä | 3 | _x
+b | 7 | _x
+A | 2 | _x
+Z | 8 | _x
+_x | 1 | _x
+a-b | 5 | _x
+ab | 6 | _x
+Ä | 3 | _x
+-- SELECT 8
+
+> SELECT DISTINCT k FROM t WHERE k > 'b' ORDER BY k
+k:user
+Z
+-- SELECT 1
+
+> SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY k) FROM t
+percentile_disc:user
+ä
+-- SELECT 1
+
+> CREATE TABLE p (k citext, n int) PARTITION BY RANGE (k)
+-- CREATE TABLE
+
+> CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (MINVALUE) TO ('b')
+-- CREATE TABLE
+
+> CREATE TABLE p2 PARTITION OF p FOR VALUES FROM ('b') TO (MAXVALUE)
+-- CREATE TABLE
+
+> INSERT INTO p SELECT k, n FROM t
+-- INSERT 0 8
+
+> SELECT tableoid::regclass, string_agg(k::text, ' ' ORDER BY n) FROM p GROUP BY 1 ORDER BY 1
+tableoid:regclass | string_agg:text
+p1 | ä A _x a-b ab Ä
+p2 | b Z
+-- SELECT 2
+
+> SELECT string_agg(k::text, ' ' ORDER BY n) FROM p WHERE k < 'ab'
+string_agg:text
+ä A _x a-b Ä
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT * FROM p WHERE k < 'ab'
+QUERY PLAN:text
+Seq Scan on p1 p
+  Filter: (k < 'ab'::citext)
+-- EXPLAIN
+
+> SELECT string_agg(k::text, ' ' ORDER BY n) FROM p WHERE k < 'ab' COLLATE "C"
+string_agg:text
+A _x a-b
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT * FROM p WHERE k < 'ab' COLLATE "C"
+QUERY PLAN:text
+Append
+  ->  Seq Scan on p1 p_1
+        Filter: (k < 'ab'::citext COLLATE "C")
+  ->  Seq Scan on p2 p_2
+        Filter: (k < 'ab'::citext COLLATE "C")
+-- EXPLAIN
+
+> CREATE TABLE ck (k citext CHECK (k < 'b'), g bool GENERATED ALWAYS AS (k < 'ab') STORED)
+-- CREATE TABLE
+
+> INSERT INTO ck VALUES ('ä')
+-- INSERT 0 1
+
+> INSERT INTO ck VALUES ('Z')
+ERROR 23514: new row for relation "ck" violates check constraint "ck_k_check"
+DETAIL: Failing row contains (Z, f).
+OBJECTS: schema=public table=ck constraint=ck_k_check
+
+> TABLE ck
+k:user | g:bool
+ä | t
+-- SELECT 1
+
+> PREPARE q(citext) AS SELECT count(*) FROM t WHERE k < $1
+-- PREPARE
+
+> EXECUTE q('b')
+count:int8
+6
+-- SELECT 1
+
+> EXECUTE q('ab')
+count:int8
+5
+-- SELECT 1
+
+> \c postgres
+
+> CREATE DATABASE locale_ctq LOCALE 'C' TEMPLATE template0
+-- CREATE DATABASE
+
+> \c locale_ctq
+
+> CREATE EXTENSION citext
+-- CREATE EXTENSION
+
+> CREATE TABLE t (k citext, c citext COLLATE "en-US-x-icu", n int)
+-- CREATE TABLE
+
+> INSERT INTO t SELECT v, v, i FROM unnest('{ä,b,A,Z,_x,a-b,ab,Ä}'::text[]) WITH ORDINALITY x(v, i)
+-- INSERT 0 8
+
+> SELECT max(k), min(k), max(c), min(c) FROM t
+max:user | min:user | max:user | min:user
+ä | _x | Z | _x
+-- SELECT 1
+
+> SELECT string_agg(k::text, ' ' ORDER BY k, n), string_agg(c::text, ' ' ORDER BY c, n) FROM t
+string_agg:text | string_agg:text
+_x A a-b ab b Z Ä ä | _x A ä Ä a-b ab b Z
+-- SELECT 1
+
+> SELECT string_agg(k::text, ' ' ORDER BY n) FROM t WHERE k < 'b'
+string_agg:text
+A _x a-b ab
+-- SELECT 1
+
+> SELECT string_agg(k::text, ' ' ORDER BY n) FROM t WHERE c < 'b'
+string_agg:text
+ä A _x a-b ab Ä
+-- SELECT 1
+
+> SELECT greatest(c, 'b') FROM t ORDER BY n
+greatest:user
+b
+b
+b
+Z
+b
+b
+b
+b
+-- SELECT 8
+
+> SELECT string_agg(k::text, ' ' ORDER BY n) FROM t WHERE c < ANY ('{b,A}'::citext[])
+string_agg:text
+ä A _x a-b ab Ä
+-- SELECT 1
+
+> SELECT string_agg(k::text, ' ' ORDER BY n) FROM t WHERE c >= ALL ('{b,A}'::citext[])
+string_agg:text
+b Z
+-- SELECT 1
+
+> SELECT string_agg(k::text, ' ' ORDER BY n) FROM t WHERE k < ANY ('{b,A}'::citext[])
+string_agg:text
+A _x a-b ab
+-- SELECT 1
+
+> SELECT string_agg(k::text, ' ' ORDER BY n) FROM t WHERE ARRAY[c] < ARRAY['b'::citext]
+string_agg:text
+ä A _x a-b ab Ä
+-- SELECT 1
+
+> SELECT max(ARRAY[c]), min(ARRAY[c]), max(ARRAY[k]), min(ARRAY[k]) FROM t
+max:user | min:user | max:user | min:user
+{Z} | {_x} | {ä} | {_x}
+-- SELECT 1
+
+> SELECT string_agg(k::text, ' ' ORDER BY ARRAY[c], n), string_agg(k::text, ' ' ORDER BY ARRAY[k], n) FROM t
+string_agg:text | string_agg:text
+_x A ä Ä a-b ab b Z | _x A a-b ab b Z Ä ä
+-- SELECT 1
+
+> CREATE INDEX ti ON t (k)
+-- CREATE INDEX
+
+> CREATE INDEX tc ON t (c)
+-- CREATE INDEX
+
+> SET enable_seqscan = off
+-- SET
+
+> SELECT string_agg(k::text, ' ' ORDER BY n) FROM t WHERE c < 'b'
+string_agg:text
+ä A _x a-b ab Ä
+-- SELECT 1
+
+> SELECT c FROM t WHERE c < 'b' ORDER BY c, n
+c:user
+_x
+A
+ä
+Ä
+a-b
+ab
+-- SELECT 6
+
+> SELECT k FROM t WHERE k < 'b' ORDER BY k
+k:user
+_x
+A
+a-b
+ab
+-- SELECT 4
+
+> EXPLAIN (COSTS OFF) SELECT c FROM t WHERE c < 'b' ORDER BY c
+QUERY PLAN:text
+Index Only Scan using tc on t
+  Index Cond: (c < 'b'::citext)
+-- EXPLAIN
+
+> \c postgres
+
+> DROP DATABASE locale_cto
+-- DROP DATABASE
+
+> DROP DATABASE locale_ctq
+-- DROP DATABASE
+
+> CREATE DATABASE locale_ctr LOCALE 'C' TEMPLATE template0
+-- CREATE DATABASE
+
+> \c locale_ctr
+
+> CREATE FUNCTION big(text, text) RETURNS text LANGUAGE sql IMMUTABLE STRICT AS 'SELECT CASE WHEN $1 > $2 THEN $1 ELSE $2 END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION bigp(text, text) RETURNS text LANGUAGE plpgsql IMMUTABLE STRICT AS 'BEGIN IF $1 > $2 THEN RETURN $1; END IF; RETURN $2; END'
+-- CREATE FUNCTION
+
+> CREATE AGGREGATE m1(text) (SFUNC = big, STYPE = text)
+-- CREATE AGGREGATE
+
+> CREATE AGGREGATE m2(text) (SFUNC = bigp, STYPE = text)
+-- CREATE AGGREGATE
+
+> CREATE AGGREGATE m3(text) (SFUNC = text_larger, STYPE = text, COMBINEFUNC = text_larger)
+-- CREATE AGGREGATE
+
+> CREATE AGGREGATE m4(text ORDER BY text) (SFUNC = text_larger, STYPE = text)
+-- CREATE AGGREGATE
+
+> CREATE TABLE t (a text COLLATE "en-US-x-icu", b text, c text COLLATE "C")
+-- CREATE TABLE
+
+> INSERT INTO t SELECT v, v, v FROM unnest('{a,B,c,D,_}'::text[]) v
+-- INSERT 0 5
+
+> SELECT m1(a), m1(b), m1(c) FROM t
+m1:text | m1:text | m1:text
+D | c | c
+-- SELECT 1
+
+> SELECT m2(a), m2(b), m2(c) FROM t
+m2:text | m2:text | m2:text
+D | c | c
+-- SELECT 1
+
+> SELECT m3(a), m3(b), m3(c) FROM t
+m3:text | m3:text | m3:text
+D | c | c
+-- SELECT 1
+
+> SELECT m1(b COLLATE "en-US-x-icu"), m2(b COLLATE "en-US-x-icu"), m3(a COLLATE "C"), max(a), max(b), max(b COLLATE "en-US-x-icu") FROM t
+m1:text | m2:text | m3:text | max:text | max:text | max:text
+D | D | c | D | c | D
+-- SELECT 1
+
+> SELECT m3(b) OVER (ORDER BY c ROWS 1 PRECEDING), m3(a) OVER (ORDER BY c ROWS 1 PRECEDING), c FROM t ORDER BY c
+m3:text | m3:text | c:text
+B | B | B
+D | D | D
+_ | D | _
+a | a | a
+c | c | c
+-- SELECT 5
+
+> SELECT b < 'a', m3(b), m3(a) FROM t GROUP BY 1 ORDER BY 1
+?column?:bool | m3:text | m3:text
+f | c | c
+t | _ | D
+-- SELECT 2
+
+> SELECT m3(DISTINCT a), m3(b ORDER BY a), m3(a) FILTER (WHERE b <> 'D') FROM t
+m3:text | m3:text | m3:text
+D | c | c
+-- SELECT 1
+
+> SELECT m2(a || b), m2(b || c COLLATE "C") FROM t
+m2:text | m2:text
+DD | cc
+-- SELECT 1
+
+> SELECT m2(b || c) FROM t
+m2:text
+cc
+-- SELECT 1
+
+> SELECT (SELECT m3(x.b || y.a) FROM t y) FROM t x ORDER BY 1 LIMIT 2
+m3:text
+_D
+aD
+-- SELECT 2
+
+> \c postgres
+
+> DROP DATABASE locale_ctr
+-- DROP DATABASE
+
