@@ -166,7 +166,14 @@ impl Ddl<'_, '_> {
                         // (MergeAttributes: the default of the parents that have one.)
                         match (&c.default, &pc.default) {
                             (None, d) => c.default.clone_from(d),
-                            (Some(a), Some(b)) if !a.same_as(b) => conflict_default[i] = true,
+                            // (Two are compared by their trees: 11 and '11' are the same int.)
+                            (Some(a), Some(b)) if !a.same_as(b) => {
+                                let place = crate::sql::binder::place::Place::Default(&pc.ty, &pc.name);
+                                let tree = |d| crate::sql::nodetree::def_node_tree(self.ctx, place, d);
+                                if tree(a).is_none_or(|a| Some(a) != tree(b)) {
+                                    conflict_default[i] = true;
+                                }
+                            }
                             _ => {}
                         }
                         // One parent's column generated and another's not: an error now
