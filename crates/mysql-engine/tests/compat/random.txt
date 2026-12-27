@@ -11,6 +11,12 @@ answered differently.
   1  1412 after another connection's ALTER: ours goes on where the rows stayed as they were (docs/mysql, "What a transaction sees")
   2  known or not determined: a BIT in CASE, which of 'e' and 'é' stands for their group
 
+Words in the languages' collations (random/words.rs), engine of aca272a395: 10,619 statements over 100 collations, 1,292 of them writes; 7,862
+answered rows, 141,189 in all. 10 differ, 17 more aren't counted. No index disagreed with its table.
+
+  1  WRONG ROWS: a range over the first characters of a column (KEY (a(1))) misses 'aů' beside 'áne' in utf8mb4_sk_0900_as_cs
+  9  FIND_IN_SET finds '' where the list has ' ', in the collations that otherwise don't count spaces at the end
+
 Known, and left as they are (whoever finds them again needn't report them):
   - IF or CASE between a BIT and a number: MySQL sends the raw bytes and calls them DECIMAL, ours sends the number, which a client can read.
   - IF(1, y, 0.5) with the YEAR 0: 0000 there, 0 here.
