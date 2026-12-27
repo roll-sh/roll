@@ -69,6 +69,21 @@ How many commits share an upload of the log is up to the node's traffic, so the 
 - **Nothing is opened again by itself.** An open that fails costs one or two requests, one open at a time for a database, and is made only for a request of a client: 951 GETs for 951 refused requests, as many as before.
 - **The price: what memory could still serve fails sooner.** While nothing can be read, a database that was given up can't be opened, so its reads fail until storage is back. If only the manifest can't be written, a node of its own opens it again and its readers noticed nothing (570 of 570 answered). In a cluster the open that follows claims the database, which writes the manifest, so there reads wait for that too.
 
+## A large rewrite is kept twice in the history
+
+To be settled before there are prices. A large commit writes layers of its own; the state before it names them, so that whoever replays the commit finds them, and that state stays in the history. Right after the commit they are merged into parts, a second copy, which the history keeps with the next large commit. Measured in 2026-12, with a day of history (databases of 10 MB, the second one of 40; a model of storage):
+
+| what is written | stored | of that named only ahead of a commit |
+| --- | --- | --- |
+| all of it, 8 times | 180 MB | 90 MB |
+| a fifth of it, 10 times | 360 MB | 80 MB |
+| 6 imports added to it | 290 MB | 60 MB |
+
+- **They can go once the history has a state of exactly that commit.** Without them every version and moment could still be restored there. After the last large commit there is no such state yet, and restores do need them.
+- **The rule for that** (rv-log's review): `tenant-log` decides it, by frame. Once a base covers a frame exactly, and the frame is the last of its piece, every base below lets go of what is listed for that frame, unless a later state names it. `refs` and `sizes` lose the same entries, `only` just the bytes nobody has any more. `Manifest::at` leaves out what is listed for frames after the moment. It needs a random test that restores to every version and moment, one in `tenant-log`'s model, and a mutant for each part.
+- **Taking a commit's layers as parts, without a copy, doesn't work as they are.** Parts divide the pages among them. SQLite hands its pages over in no such order: of a database rewritten whole (9,782 pages), the four layers have pages 1 to 9782 (26 % of them), 2051 to 8194 (66 %), 3 to 4096 (50 %) and 5 to 2049 (50 %). An import, a VACUUM and small rows look the same. Together they have each page once, so they could stay as they are, over no parts at all; but then merges have to be planned without parts, and a scan reads from all of them.
+- Folding before the commit is named would touch no history, but the client would wait for it.
+
 ## Limits
 
 - A database holds at most 100 GiB. A transaction may be larger than memory: it writes its pages to layers of its own from 4 MiB on.
