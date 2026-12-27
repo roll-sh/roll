@@ -2121,6 +2121,30 @@ async fn a_parameter_has_the_type_of_what_stands_beside_it() {
         c.run("ROLLBACK").await;
         assert_eq!(is, left, "{q} with {v}");
     }
+    // Beside functions and variables it is of their type; and a trigger sees what is stored.
+    c.run("CREATE FUNCTION fb(x BIGINT) RETURNS BIGINT NO SQL RETURN x + 1").await;
+    c.run("CREATE FUNCTION fd(x DECIMAL(24,4)) RETURNS DECIMAL(24,4) NO SQL RETURN x").await;
+    c.run("CREATE FUNCTION fv(x INT) RETURNS INT NO SQL BEGIN SET @w = IFNULL(@w, 0) + x; RETURN @w; END").await;
+    c.run("SET @i = 9007199254740993, @d = 12345678901234567.88, @s = '7', @w = 0").await;
+    for (x, v, is) in [
+        ("fb(?)", "'9007199254740993'", "9007199254740994"), ("fb(?)", "'2.5'", "4"), ("fd(?)", "'12345678901234567.88'", "12345678901234567.8800"), ("fb(b) + ?", "'9007199254740993'", "18014398509481987"), ("fd(m) * ? = 30864197253086419.7", "'2.5'", "1"),
+        ("? + fb(1)", "'9007199254740993'", "9007199254740995"), ("fb(? + 1)", "'9007199254740993'", "9007199254740995"), ("@i + ?", "'9007199254740993'", "18014398509481986"), ("@d + ? = 12345678901234570.38", "'2.5'", "1"), ("@s + ?", "'2.5'", "9.5"),
+        ("IF(?, fv(1), fv(2))", "'2.5'", "1"), ("IF(?, fv(1), fv(2))", "NULL", "3"), ("@i := @i + ?", "'9007199254740993'", "18014398509481986"), ("@i + ?", "'1'", "18014398509481987"),
+    ] {
+        c.run(&format!("SET @v = {v}; PREPARE s FROM 'SELECT {x} FROM a'")).await;
+        assert_eq!(c.run("EXECUTE s USING @v").await, is, "{x} with {v}");
+    }
+    c.run("CREATE TRIGGER au BEFORE UPDATE ON a FOR EACH ROW BEGIN SET @seen = CONCAT_WS('/', NEW.b, NEW.m, NEW.s); SET @p = @p + 1; END").await;
+    for (q, v, seen) in [
+        ("b = ?", "'2.5'", "3/12345678901234567.8800/3"), ("b = b + ?", "'9007199254740993'", "18014398509481986/12345678901234567.8800/3"), ("b = fb(?)", "'9007199254740993'", "9007199254740994/12345678901234567.8800/3"),
+        ("m = m + ? WHERE @p >= 1", "'2.5'", "9007199254740993/12345678901234570.3800/3"), ("m = m + ? * @p", "'2.5'", "9007199254740993/12345678901234570.3800/3"), ("s = ?", "'9007199254740993'", "9007199254740993/12345678901234567.8800/9007199254740993"),
+    ] {
+        c.run(&format!("SET @v = {v}, @p = 1; PREPARE s FROM 'UPDATE a SET {q}'; BEGIN")).await;
+        let said = c.run("EXECUTE s USING @v").await;
+        c.run("ROLLBACK").await;
+        assert_eq!(c.run("SELECT @seen").await, seen, "{q} with {v}: {said}");
+    }
+    c.run("DROP TRIGGER au").await;
     // One that is wrong is an error at once, but where nobody looks at it.
     c.run("ALTER TABLE a ADD da DATE, ADD dt DATETIME; UPDATE a SET da = '2024-01-31', dt = '2024-01-31 10:00:00'").await;
     let bad = "1292 Truncated incorrect INTEGER value: 'x'";
