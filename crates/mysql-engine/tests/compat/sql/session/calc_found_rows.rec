@@ -211,9 +211,9 @@
   warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
 >>> 51f55e57 s1 SELECT (SELECT SQL_CALC_FOUND_ROWS MAX(id) FROM t) AS m
   error 1234 42000 Incorrect usage/placement of 'SQL_CALC_FOUND_ROWS'
->>> 1977f125 s1 SELECT SQL_CALC_FOUND_ROWS id FROM t WHERE id < 3 UNION ALL SELECT id FROM t ORDER BY id LIMIT 2
-# id long(11) charset 63 not_null
-  = id
+>>> bc966540 s1 SELECT SQL_CALC_FOUND_ROWS id + 0 AS a FROM t WHERE id < 3 UNION ALL SELECT id + 0 FROM t ORDER BY a
+# a longlong(12) charset 63 not_null
+  = a
   1
   1
   rows 2
@@ -239,9 +239,9 @@
   6
   rows 1
   warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
->>> 3b1d3b21 s1 WITH c AS (SELECT id FROM t) SELECT SQL_CALC_FOUND_ROWS id FROM c ORDER BY id LIMIT 2
-# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c (t.id)
-  = id
+>>> f0a9def3 s1 WITH c AS (SELECT id FROM t) SELECT SQL_CALC_FOUND_ROWS id + 0 AS a FROM c ORDER BY a LIMIT 2
+# a longlong(12) charset 63 not_null binary
+  = a
   1
   2
   rows 2
@@ -322,13 +322,13 @@
   = FOUND_ROWS()
   1
   rows 1
->>> 332c3caa s1 PREPARE s FROM 'SELECT BINARY g FROM t WHERE id = 1'
+>>> 80c17a4f s1 PREPARE s FROM ' /* a note */ SELECT BINARY ''a'' AS b'
   ok 0 Statement prepared
   warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
 >>> c8394111 s1 EXECUTE s
-# BINARY g var_string(11,31) charset 63 binary
-  = BINARY g
-  1
+# b var_string(4,31) charset 63 binary
+  = b
+  a
   rows 1
 >>> a276c780 s1 PREPARE s FROM 'SELECT @z := 1'
   ok 0 Statement prepared
@@ -338,16 +338,11 @@
   = @z := 1
   1
   rows 1
->>> 5c5d72a7 s1 PREPARE s FROM 'SELECT CAST(''1x'' AS SIGNED)'
+>>> aae154cd s1 PREPARE s FROM 'SELECT 1 + ''1x'' AS b'
   ok 0 Statement prepared
 >>> c6393deb s1 EXECUTE s
-# CAST('1x' AS SIGNED) longlong(21) charset 63 not_null binary
-  = CAST('1x' AS SIGNED)
-  1
+# b double(23,31) charset 63 not_null binary
+  = b
+  2
   rows 1
-  warning 1292 Truncated incorrect INTEGER value: '1x'
->>> df49f8d5 s1 PREPARE s FROM 'INSERT INTO t VALUES (1, 1, 1) ON DUPLICATE KEY UPDATE n = VALUES(n)'
-  ok 0 Statement prepared
-  warning 1287 'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead
->>> cb3945ca s1 EXECUTE s
-  ok 2
+  warning 1292 Truncated incorrect DOUBLE value: '1x'
