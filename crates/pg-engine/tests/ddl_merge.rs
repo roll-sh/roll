@@ -965,7 +965,10 @@ fn an_extension_has_only_what_its_script_made() {
         run(&mut c, sql);
     }
     assert_eq!(listed(&mut c, "0"), "");
-    run(&mut c, "ALTER EXTENSION hstore DROP VIEW public.vone; DROP EXTENSION hstore");
+    // Another role's is listed wherever it is; the extension's own never.
+    run(&mut c, "ALTER EXTENSION hstore DROP VIEW public.vone; CREATE ROLE other; ALTER VIEW public.vone OWNER TO other; ALTER EXTENSION hstore ADD VIEW public.vone");
+    assert_eq!(listed(&mut c, "0"), "hstore|VIEW public.vone|ALTER EXTENSION hstore DROP VIEW public.vone;");
+    run(&mut c, "ALTER EXTENSION hstore DROP VIEW public.vone; ALTER VIEW public.vone OWNER TO postgres; DROP EXTENSION hstore");
     assert_eq!(ask(&mut c, "SELECT (SELECT count(*) FROM s.tone), (SELECT count(*) FROM s.ttwo), (SELECT count(*) FROM tone), (SELECT a FROM vone), s.fone(), 'a'::s.eone, (SELECT count(*) FROM s.two)"), "1|1|1|1|1|a|0");
     drop(c);
     engine.shutdown();

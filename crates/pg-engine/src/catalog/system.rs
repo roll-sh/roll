@@ -5393,7 +5393,10 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                     o(rt.collation),
                     o(subopc),
                     o(proc(rt.canonical.as_deref())),
-                    o(proc(rt.subdiff.as_deref())),
+                    o(match cat.ranges.values().find(|r| r.oid == rt.oid) {
+                        Some(r) => r.subdiff_function(cat).unwrap_or(0),
+                        None => proc(rt.subdiff.as_deref()),
+                    }),
                 ]);
             }
         }

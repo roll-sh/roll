@@ -358,7 +358,10 @@ enum Claim<'a> {
 /// `Ddl::note_lock`; "serializable snapshot <pid>": a SERIALIZABLE transaction about to be
 /// registered with its snapshot; "serializable commit <pid>": one's commit visible, SSI not
 /// told yet; "index models <table>": a modelled table's rows read for the models of
-/// indexes it lacks, `sizing::ensure`), and how many threads wait there now.
+/// indexes it lacks, `sizing::ensure`; "claim <database>", "opened <database>", "publish <database>",
+/// "prepared shared <database>": an opening about to be claimed (under `open`), done but not told, about to
+/// be told (under `SharedLocks`' lock), and its prepared transactions' locks on shared objects about to be held
+/// in the others (under `TwoPhase`'s list)), and how many threads wait there now.
 static HOLD: Mutex<(Option<String>, usize)> = Mutex::new((None, 0));
 
 /// Whether `HOLD` names a point: all that is read where none does.
@@ -993,6 +996,7 @@ impl Engine {
                 }
                 self.reopenable.wait(&mut open);
             }
+            hold_at(|| format!("claim {}", entry.name));
             // (It may have been dropped or renamed meanwhile.)
             if !self
                 .registry
@@ -1035,7 +1039,9 @@ impl Engine {
         self.settle_shared(&db)?;
         info!(database = %entry.name, "opened database");
         // (Open from here; `_opening` goes after it, and wakes those waiting.)
+        hold_at(|| format!("opened {}", entry.name));
         self.shared_objects.opened(&db, || {
+            hold_at(|| format!("publish {}", entry.name));
             self.open.lock().dbs.insert(entry.oid, db.clone());
         });
         if self.twophase.in_database(entry.oid) > 0 {

@@ -12,10 +12,12 @@
 -- What it lists: members in another schema than their extension; those of a kind that none of the extensions here
 -- creates (tables, sequences, materialized views, foreign tables, servers, schemas, collations, conversions, event triggers);
 -- and casts, foreign-data wrappers and access methods that use nothing of the extension's.
+-- Those of another role than the extension's owner, wherever they are. Before cand/a375-2 the owner of an extension could make
+-- another role's object its member (ALTER EXTENSION ... ADD), and drop it with the extension: 18.6 refuses that.
 -- One you added yourself (ALTER EXTENSION ... ADD) is listed too: leave it.
 --
--- What it can't tell: a function, type, view, operator .. of yours in the schema the extension is in looks like the
--- extension's own. If you keep some there, compare with a new database, where nobody else is at work:
+-- What it can't tell: a function, type, view, operator .. in the schema the extension is in, of the extension's owner or the
+-- initial superuser, looks like the extension's own. If you keep some there, compare with a new database, where nobody else is at work:
 --     psql -XAt -v all=1 -f extension-members.sql <your database> > here
 --     (in a new database: the same CREATE EXTENSIONs, the same VERSION and SCHEMA)
 --     psql -XAt -v all=1 -f extension-members.sql <the new database> > new
@@ -27,12 +29,15 @@ SET search_path = pg_catalog;
   \set all 0
 \endif
 WITH members AS (
-  SELECT x.oid AS ext, quote_ident(x.extname) AS extname, quote_ident(n.nspname) AS home, d.classid, d.objid, i.type AS kind, i.schema,
+  SELECT x.oid AS ext, x.extowner, coalesce(o.refobjid, 10) AS owner, quote_ident(x.extname) AS extname, quote_ident(n.nspname) AS home, d.classid, d.objid, i.type AS kind, i.schema,
          CASE WHEN i.type IN ('function', 'procedure', 'aggregate') THEN 'ROUTINE'
               WHEN i.type = 'foreign-data wrapper' THEN 'FOREIGN DATA WRAPPER' ELSE upper(i.type) END || ' ' || i.identity AS object
   FROM pg_extension x JOIN pg_namespace n ON n.oid = x.extnamespace
   JOIN pg_depend d ON d.refclassid = 'pg_extension'::regclass AND d.refobjid = x.oid AND d.deptype = 'e'
   CROSS JOIN LATERAL pg_identify_object(d.classid, d.objid, 0) i
+  -- (The initial superuser's has no row there: 10. A trusted extension's own objects are that role's.)
+  LEFT JOIN pg_shdepend o ON o.dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND o.classid = d.classid AND o.objid = d.objid
+    AND o.objsubid = 0 AND o.refclassid = 'pg_authid'::regclass AND o.deptype = 'o'
   WHERE d.objid >= 16384
     -- (An array type and a table's row type go with the type and the table.)
     AND NOT (d.classid = 'pg_type'::regclass AND EXISTS (SELECT FROM pg_type t LEFT JOIN pg_class c ON c.oid = t.typrelid
@@ -45,7 +50,7 @@ WITH members AS (
 )
 SELECT extname AS extension, object, format('ALTER EXTENSION %s DROP %s;', extname, object) AS "to let it go"
 FROM members m
-WHERE :all <> 0 OR schema <> home
+WHERE :all <> 0 OR schema <> home OR owner NOT IN (extowner, 10)
    OR kind IN ('table', 'sequence', 'materialized view', 'foreign table', 'server', 'schema', 'collation', 'conversion', 'event trigger')
    OR kind IN ('cast', 'foreign-data wrapper', 'access method') AND NOT EXISTS (
      SELECT FROM uses u JOIN members o ON o.ext = m.ext AND o.schema = o.home AND o.classid = u.on_class AND o.objid = u.used WHERE u.class = m.classid AND u.oid = m.objid)
