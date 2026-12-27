@@ -911,6 +911,7 @@ impl Binder<'_> {
         if b.tables.len() == planner::MAX_TABLES {
             return Err(Error::new(1116, format!("Too many tables; MySQL can only use {} tables in a join", planner::MAX_TABLES)).into());
         }
+        self.work.step(1 << 12)?;
         self.settings.grown.add(size_of::<Table>() + alias.len())?;
         let b = self.block();
         let slots = b.width..b.width + columns.len();

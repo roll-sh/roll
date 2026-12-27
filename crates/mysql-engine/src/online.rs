@@ -719,11 +719,6 @@ impl Session {
         env.warnings = warnings;
         if x.copy {
             change.mark_temporary(x.table.id, false).await?;
-            // Rows without a key keep their numbers: the next ones come after them.
-            let (from, to) = (old.id as u64 | crate::statement::HIDDEN, x.table.id as u64 | crate::statement::HIDDEN);
-            let next = engine.db.counter(from).await.map_err(from_store)?.next();
-            let to = engine.db.counter(to).await.map_err(from_store)?;
-            to.set(next.max(to.next()));
         } else {
             for i in new_indexes(old, x) {
                 change.mark_unfinished(old.id, i, false).await?;

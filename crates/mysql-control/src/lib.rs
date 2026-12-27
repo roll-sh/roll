@@ -31,17 +31,6 @@ pub trait Engine: tenant_control::Engine {
     fn end_user<'a>(&'a self, id: &'a str, user: &'a str) -> Fut<'a, ()>;
     /// The users made through the API are others now: the database learns it if it is open.
     fn users_changed<'a>(&'a self, id: &'a str) -> Fut<'a, ()>;
-    /// Drop a user that was made in SQL (`name@host`), as DROP USER does, with its account and its login.
-    fn drop_user<'a>(&'a self, d: &'a Database, user: &'a str) -> Fut<'a, Result<()>> {
-        Box::pin(async move {
-            let (name, host) = user.rsplit_once('@').unwrap_or((user, "%"));
-            // (Backticks quote whatever the session's sql_mode says.)
-            let quoted = |s: &str| format!("`{}`", s.replace('`', "``"));
-            let drop = sql::Statement::new(format!("DROP USER {}@{}", quoted(name), quoted(host)));
-            self.run(d, Query { statements: vec![drop], read_only: false, accounts: true, schema: None }).await?;
-            Ok(())
-        })
-    }
     /// What [`api`]'s info says of it: `mysql_version` and `limits`.
     fn info(&self) -> Value;
 }
