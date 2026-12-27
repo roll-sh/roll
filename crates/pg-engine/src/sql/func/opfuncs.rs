@@ -484,6 +484,12 @@ const OVERLOADS: &[(&str, &str, &str, &str)] = &[
     ("notlike", "!~~", "text", "text"),
 ];
 
+/// The operator function `name` implements (`text_lt`: `<`), or `name`.
+pub fn operator(name: &'static str) -> &'static str {
+    static OF: std::sync::OnceLock<std::collections::HashMap<&str, &str>> = std::sync::OnceLock::new();
+    OF.get_or_init(|| OP_FUNCS.iter().map(|f| (f.0, f.1)).collect()).get(name).copied().unwrap_or(name)
+}
+
 pub fn register(r: &mut Registry) {
     let all = OP_FUNCS.iter().map(|f| (f, false)).chain(OVERLOADS.iter().map(|f| (f, true)));
     for (&(name, op, left, right), overload) in all {
