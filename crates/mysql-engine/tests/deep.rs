@@ -1,0 +1,172 @@
+//! Everything that can hold itself, as deep as the parser goes and beyond, in every statement that computes, keeps
+//! or explains it. What is too deep is an error of one statement: a stack that ends would end the whole process, and
+//! with it every other database of the node.
+//!
+//! With `ROLL_STACK=tight` (`pnpm test:mysql` runs it so) every look at what is left of the stack fetches a new one
+//! of half of what it asks for: who takes more than that until the next look ends, whatever the thread has.
+
+mod support;
+
+use support::Server;
+
+/// The levels: what people write, the most the parser takes by one and by several levels each, and too many.
+const DEPTHS: [usize; 7] = [30, 62, 84, 126, 200, 254, 1_000];
+
+/// Around `1`: before it and after it.
+const EXPRESSIONS: [(&str, &str); 24] = [
+    ("-(", ")"), ("NOT (", ")"), ("1+(", ")"), ("(", ")+1"), ("1=(1 AND ", ")"), ("(0 OR 1=", ")"), ("CONCAT(", ",'')"), ("IF(1,", ",2)"), ("COALESCE(NULL,", ")"), ("CASE WHEN ", " THEN 1 END"),
+    ("CASE 1 WHEN 1 THEN ", " END"), ("CAST(", " AS SIGNED)"), ("1 IN (2,", ")"), ("1 BETWEEN 0 AND (", ")"), ("(", ") IS NOT NULL"), ("GREATEST(1,", ")"), ("(", ") LIKE '1'"), ("(1,2)=(1,", "+1)"),
+    ("JSON_LENGTH(JSON_ARRAY(", "))"), ("DATE '2020-01-01' + INTERVAL (", ") DAY > 0"), ("(SELECT ", ")"), ("EXISTS (SELECT ", ")"), ("1 IN (SELECT ", ")"), ("(SELECT MAX(id) FROM t WHERE id=", ")"),
+];
+
+/// Around `SELECT id FROM t`.
+const QUERIES: [(&str, &str); 9] = [
+    ("SELECT id FROM (", ") x"), ("(", ")"), ("SELECT 1 AS id UNION (", ")"), ("SELECT x.id FROM t LEFT JOIN (", ") x ON x.id = t.id"), ("WITH a AS (", ") SELECT id FROM a"),
+    ("SELECT id FROM t WHERE id IN (", ")"), ("SELECT MAX(id) AS id FROM (", ") x GROUP BY id"), ("SELECT id FROM t WHERE id = ANY (", ")"), ("SELECT y.id FROM t, LATERAL (", ") y"),
+];
+
+/// `{}` is the expression, `#` a number of its own.
+const STATEMENTS: [&str; 24] = [
+    "SELECT {}", "SELECT id FROM t WHERE {} ORDER BY {}", "SELECT {}, SUM(id) FROM t GROUP BY {} HAVING {} WITH ROLLUP", "SELECT SUM({}) OVER (PARTITION BY {}) FROM t", "EXPLAIN SELECT id FROM t WHERE {}",
+    "EXPLAIN FORMAT=TREE SELECT id FROM t WHERE {}", "SET @a = {}", "PREPARE s FROM 'SELECT 1 FROM t WHERE 1={}'", "EXECUTE s", "INSERT INTO t VALUES (#, {}, '') ON DUPLICATE KEY UPDATE n = {}", "UPDATE t SET n = {} WHERE {}",
+    "DELETE FROM t WHERE id > 9 AND {}", "CREATE VIEW v# AS SELECT id, {} AS e FROM t WHERE {}", "SELECT * FROM v#; SHOW CREATE VIEW v#", "SELECT x.e FROM v# x JOIN v# y ON x.id = y.id WHERE x.e = 1",
+    "CREATE TABLE g# (id INT PRIMARY KEY, a INT AS ({}) STORED, b INT DEFAULT ({}), CHECK ({}))", "INSERT INTO g# (id) VALUES (1); SHOW CREATE TABLE g#; ALTER TABLE g# ADD c INT", "CREATE INDEX i# ON t ((id + {}))",
+    "CREATE TABLE q# (id INT) PARTITION BY HASH (id + {}) PARTITIONS 2", "CREATE TRIGGER w# BEFORE UPDATE ON k FOR EACH ROW SET NEW.n = {}", "UPDATE k SET n = 5; DROP TRIGGER w#",
+    "CREATE FUNCTION f#(a INT) RETURNS INT DETERMINISTIC RETURN {}", "SELECT f#(1) FROM t; SHOW CREATE FUNCTION f#", "CREATE PROCEDURE p#() BEGIN IF {} THEN SELECT {}; END IF; END; CALL p#()",
+];
+
+/// Around `SELECT 1;`, in a procedure.
+const BLOCKS: [(&str, &str); 6] = [
+    ("BEGIN ", "END; "), ("IF 1 THEN ", "END IF; "), ("REPEAT ", "UNTIL 1 END REPEAT; "), ("CASE 1 WHEN 1 THEN ", "END CASE; "), ("BEGIN DECLARE x INT DEFAULT 1; ", "END; "),
+    ("BEGIN DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN END; ", "END; "),
+];
+
+fn around(open: &str, middle: &str, close: &str, depth: usize) -> String {
+    format!("{}{middle}{}", open.repeat(depth), close.repeat(depth))
+}
+
+/// Runs them on a worker, whose stack is what it is in rolld, and says what isn't as it should be.
+async fn wrong(s: &Server, of: String, statements: Vec<(String, bool)>) -> Vec<String> {
+    let mut c = s.connect(Some("test")).await;
+    let mut out = Vec::new();
+    for (sql, works) in statements {
+        if std::env::var_os("ROLL_STACK").is_some() {
+            // What was running when the process ended is what one wants to know.
+            eprintln!("{of}: {}", sql.chars().take(90).collect::<String>());
+        }
+        let said = c.run(&sql).await;
+        let broke = said.lines().any(|l| l.starts_with("1105 "));
+        if broke || works && said.lines().any(|l| l.split(' ').next().is_some_and(|n| n.len() == 4 && n.parse::<u16>().is_ok())) {
+            out.push(format!("{of}: {}: {said}", sql.chars().take(90).collect::<String>()));
+        }
+    }
+    if c.run("SELECT 'here'").await != "here" {
+        out.push(format!("{of}: the connection is gone"));
+    }
+    out
+}
+
+async fn all(cases: Vec<(String, Vec<(String, bool)>)>) {
+    let s = std::sync::Arc::new(Server::start().await);
+    s.connect(Some("test")).await.run("CREATE TABLE t (id INT PRIMARY KEY, n INT, s TEXT); INSERT INTO t VALUES (1, 1, 'a'), (2, 2, 'b'); CREATE TABLE k (id INT PRIMARY KEY, n INT); INSERT INTO k VALUES (1, 1)").await;
+    let mut tasks = tokio::task::JoinSet::new();
+    let next = std::sync::Arc::new(tokio::sync::Mutex::new(cases.into_iter()));
+    for _ in 0..4 {
+        let (s, next) = (s.clone(), next.clone());
+        tasks.spawn(async move {
+            let mut out = Vec::new();
+            loop {
+                let Some((of, statements)) = next.lock().await.next() else { return out };
+                out.extend(wrong(&s, of, statements).await);
+            }
+        });
+    }
+    let wrong = tasks.join_all().await.concat();
+    assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn expressions() {
+    let mut cases = Vec::new();
+    for (i, (open, close)) in EXPRESSIONS.iter().enumerate() {
+        for (j, depth) in DEPTHS.into_iter().enumerate() {
+            let e = around(open, "1", close, depth);
+            let number = (100 * (i + 1) + j).to_string();
+            let list = STATEMENTS.iter().enumerate().map(|(n, s)| {
+                let e = if s.starts_with("PREPARE") { e.replace('\'', "''") } else { e.clone() };
+                (s.replace('#', &number).replace("{}", &e), n == 0 && depth == DEPTHS[0])
+            });
+            cases.push((format!("{open}…{close} {depth} deep"), list.collect()));
+        }
+    }
+    all(cases).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queries_and_programs() {
+    let mut cases = Vec::new();
+    for (i, (open, close)) in QUERIES.iter().enumerate() {
+        for (j, depth) in DEPTHS.into_iter().enumerate() {
+            let q = around(open, "SELECT id FROM t", close, depth);
+            let n = 100 * (i + 1) + j;
+            let list = [
+                q.clone(), format!("EXPLAIN {q}"), format!("EXPLAIN FORMAT=TREE {q}"), format!("CREATE VIEW q{n} AS {q}"), format!("SELECT a.id FROM q{n} a JOIN q{n} b ON a.id = b.id; SHOW CREATE VIEW q{n}"),
+                format!("INSERT INTO k (id) SELECT id + {n} FROM ({q}) z"), format!("DELETE FROM k WHERE id > 1 AND id IN ({q})"), format!("CREATE TABLE c{n} AS {q}"), format!("PREPARE s FROM '{q}'"), "EXECUTE s".into(),
+                format!("CREATE FUNCTION h{n}() RETURNS INT READS SQL DATA RETURN (SELECT MAX(id) FROM ({q}) z)"), format!("SELECT h{n}()"),
+            ];
+            cases.push((format!("{open}…{close} {depth} deep"), list.into_iter().map(|q| (q, false)).collect()));
+        }
+    }
+    for (i, (open, close)) in BLOCKS.iter().enumerate() {
+        for (j, depth) in DEPTHS.into_iter().enumerate() {
+            let n = 100 * (i + 1) + j;
+            let body = around(open, "SELECT 1; ", close, depth);
+            let list = vec![(format!("CREATE PROCEDURE b{n}() BEGIN {body} END"), depth == DEPTHS[0]), (format!("CALL b{n}(); SHOW CREATE PROCEDURE b{n}"), depth == DEPTHS[0])];
+            cases.push((format!("{open}…{close} {depth} deep"), list));
+        }
+    }
+    // Joins that hold each other, and in a row.
+    for n in [2, 30, 60, 61, 62, 250, 2_000] {
+        let right = (0..n).rev().fold("t z".to_string(), |q, i| format!("t a{i} LEFT JOIN ({q}) ON a{i}.id = 1"));
+        let left = (0..n).fold("t z".to_string(), |q, i| format!("{q} LEFT JOIN t a{i} ON a{i}.id = z.id"));
+        for (way, from) in [("right", right), ("left", left)] {
+            let list = ["SELECT z.id FROM", "EXPLAIN FORMAT=TREE SELECT z.id FROM", &format!("CREATE VIEW j{way}{n} AS SELECT z.id FROM"), "UPDATE k, t SET k.n = 2 WHERE k.id IN (SELECT z.id FROM"];
+            let list = list.iter().map(|s| (format!("{s} {from}{}", if s.starts_with("UPDATE") { ")" } else { "" }), n == 30)).collect();
+            cases.push((format!("{n} joins to the {way}"), list));
+        }
+        let nested = around("COLUMNS (NESTED PATH '$' ", "COLUMNS (a FOR ORDINALITY)", ")", n);
+        cases.push((format!("JSON_TABLE {n} deep"), vec![(format!("SELECT * FROM JSON_TABLE('1', '$' {nested}) x"), false)]));
+        let doc = around("[", "1", "]", n);
+        let list = ["SELECT JSON_DEPTH('@')", "SELECT JSON_PRETTY('@'), CAST('@' AS JSON) = CAST('@' AS JSON), JSON_SEARCH('@', 'all', '1'), JSON_EXTRACT('@', '$**[0]'), JSON_CONTAINS('@', '1'), JSON_MERGE_PRESERVE('@', '@'), JSON_MERGE_PATCH('@', '@')",
+            "SELECT DISTINCT CAST('@' AS JSON) FROM t ORDER BY 1", "SELECT JSON_SCHEMA_VALID(CONCAT('{\"items\":', '@', '}'), '@')"];
+        cases.push((format!("a document {n} deep"), list.iter().map(|s| (s.replace('@', &doc), n == 30)).collect()));
+        let group = around("(", "a", ")", n);
+        cases.push((format!("a pattern {n} deep"), vec![(format!("SELECT 'a' REGEXP '{group}', REGEXP_REPLACE('a', '{}', 'b')", around("(?:", "a", "|b)*", n)), n == 30)]));
+    }
+    all(cases).await;
+}
+
+/// Definitions that name each other: the text of each is short.
+#[tokio::test(flavor = "multi_thread")]
+async fn definitions_of_definitions() {
+    let mut views = vec![("CREATE VIEW x0 AS SELECT id, n FROM t".to_string(), true)];
+    let mut functions = vec![("CREATE FUNCTION y0() RETURNS INT DETERMINISTIC RETURN 1".to_string(), true)];
+    let mut triggers = vec![("CREATE TABLE z0 (id INT)".to_string(), true)];
+    let mut generated = vec!["c0 INT".to_string()];
+    for i in 1..320 {
+        let of = i - 1;
+        // (Every other one can't be merged into its reader.)
+        views.push((format!("CREATE VIEW x{i} AS SELECT {}id, n + 1 AS n FROM x{of}", if i % 2 == 0 { "DISTINCT " } else { "" }), i < 30));
+        functions.push((format!("CREATE FUNCTION y{i}() RETURNS INT DETERMINISTIC RETURN y{of}() + 1"), true));
+        triggers.push((format!("CREATE TABLE z{i} (id INT); CREATE TRIGGER zz{i} AFTER INSERT ON z{i} FOR EACH ROW INSERT INTO z{of} VALUES (NEW.id)"), true));
+        generated.push(format!("c{i} INT AS (c{of} + 1)"));
+    }
+    for i in [30, 60, 100, 200, 299, 319] {
+        views.push((format!("SELECT * FROM x{i}; EXPLAIN FORMAT=TREE SELECT * FROM x{i} a JOIN x{i} b ON a.id = b.id"), i == 30));
+        functions.push((format!("SELECT y{i}()"), i == 30));
+        triggers.push((format!("INSERT INTO z{i} VALUES (1)"), i == 30));
+    }
+    views.push(("SELECT COUNT(*) FROM information_schema.views".into(), false));
+    let generated = vec![(format!("CREATE TABLE gg ({}); INSERT INTO gg (c0) VALUES (1); SELECT c319 FROM gg; UPDATE gg SET c0 = 2", generated.join(", ")), false)];
+    all(vec![("views of views".into(), views), ("functions that call functions".into(), functions), ("triggers that fire triggers".into(), triggers), ("columns of columns".into(), generated)]).await;
+}
