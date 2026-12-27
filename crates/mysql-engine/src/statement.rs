@@ -628,19 +628,29 @@ impl Session {
         place.end();
         let Some(room) = &self.engine.room else { return Ok(()) };
         let hold = room.hold();
-        let (most, held) = hold.of_database();
-        let others = held.saturating_sub(self.engine.held.load(std::sync::atomic::Ordering::Relaxed));
-        let all = most.saturating_sub(others);
-        if all <= wanted {
-            return Err(crate::kept::no_memory(budget::Full::Database));
-        }
+        // What there is beside what sessions and transactions hold. (The two aren't counted at one moment, and a
+        // transaction may end.)
+        let mut looks = 0;
+        let (most, all) = loop {
+            let (most, held) = hold.of_database();
+            let others = held.saturating_sub(self.engine.held.load(std::sync::atomic::Ordering::Relaxed));
+            let all = most.saturating_sub(others);
+            if all > wanted {
+                break (most, all);
+            }
+            if most <= wanted || looks == 60 {
+                return Err(crate::kept::no_memory(budget::Full::Database));
+            }
+            looks += 1;
+            self.killer.wait("Waiting for memory", std::pin::pin!(tokio::time::sleep(std::time::Duration::from_millis(50)))).await?;
+        };
         // Not all of it, unless it must be: somebody else has room beside it.
         let fair = all.min(most / 4 * 3);
         let n = if tries > 1 { fair } else { (wanted * 2).max(LEAST).min(fair) };
         let n = if n > wanted { n } else { all };
         let until = tokio::time::Instant::now() + place.patience();
         let got = self.killer.wait("Waiting for memory", std::pin::pin!(hold.wait_more(n, until))).await?;
-        place.keep(got.map_err(crate::kept::no_memory)?);
+        place.keep(got.map_err(crate::kept::no_memory)?, &self.engine.held);
         Ok(())
     }
 

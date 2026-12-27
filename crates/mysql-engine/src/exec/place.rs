@@ -7,7 +7,7 @@
 //! begin again waits a while where it is, off the worker threads.
 
 use budget::{Full, Hold};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
@@ -21,7 +21,7 @@ pub const BRIEF: Duration = Duration::from_secs(2);
 #[derive(Default)]
 pub struct Place {
     /// What was kept for it and it hasn't taken yet.
-    kept: Mutex<Option<Hold>>,
+    kept: Mutex<Option<Kept>>,
     /// What it holds, in all of its budgets.
     has: AtomicUsize,
     /// What it would have held when there was no room; 0 as long as there was.
@@ -29,6 +29,22 @@ pub struct Place {
     /// It can begin again.
     again: AtomicBool,
     brief: AtomicBool,
+}
+
+/// What a database's statements hold of the memory, and what is kept for them. The rest that is held stays however
+/// long one waits: sessions' variables, transactions' changes.
+pub type All = Arc<AtomicUsize>;
+
+struct Kept {
+    hold: Hold,
+    all: All,
+}
+
+/// A statement that is cancelled ends without a word.
+impl Drop for Kept {
+    fn drop(&mut self) {
+        self.all.fetch_sub(self.hold.size(), Relaxed);
+    }
 }
 
 impl Place {
@@ -49,8 +65,9 @@ impl Place {
         *self.kept.lock().unwrap() = None;
     }
 
-    pub fn keep(&self, hold: Hold) {
-        *self.kept.lock().unwrap() = Some(hold);
+    pub fn keep(&self, hold: Hold, all: &All) {
+        all.fetch_add(hold.size(), Relaxed);
+        *self.kept.lock().unwrap() = Some(Kept { hold, all: all.clone() });
     }
 
     pub fn can_begin_again(&self) -> bool {
@@ -68,29 +85,29 @@ impl Place {
     }
 
     /// `n` more in `hold`: of what is kept, and then of what everybody has.
-    pub fn grow(&self, hold: &mut Hold, n: usize) -> Result<(), Full> {
+    pub fn grow(&self, hold: &mut Hold, n: usize, all: Option<&All>) -> Result<(), Full> {
         let mut kept = self.kept.lock().unwrap();
         let has = self.has.load(Relaxed);
-        let got = match &mut *kept {
-            Some(k) => {
-                let part = k.split(n);
-                let got = part.size();
-                hold.join(part);
-                got
-            }
-            // Nobody passes those who wait, or they would wait for ever.
-            None if self.can_begin_again() && hold.goes_past(has + n) => {
-                self.wanted.store(has + n, Relaxed);
-                return Err(Full::Database);
-            }
-            None => 0,
-        };
-        if got < n && let Err(full) = hold.grow(n - got) {
-            if let Some(k) = &mut *kept {
-                k.join(hold.split(got));
+        // Nobody passes those who wait, or they would wait for ever.
+        if kept.is_none() && self.can_begin_again() && hold.goes_past(has + n) {
+            self.wanted.store(has + n, Relaxed);
+            return Err(Full::Database);
+        }
+        let part = kept.as_mut().map(|k| k.hold.split(n));
+        let got = part.as_ref().map_or(0, Hold::size);
+        let more = n - got;
+        // Before it is taken: who looks between the two mustn't think that it stays.
+        count(all, |a| a.fetch_add(more, Relaxed));
+        if more > 0 && let Err(full) = hold.grow(more) {
+            count(all, |a| a.fetch_sub(more, Relaxed));
+            if let (Some(k), Some(part)) = (&mut *kept, part) {
+                k.hold.join(part);
             }
             self.wanted.store(has + n, Relaxed);
             return Err(full);
+        }
+        if let Some(part) = part {
+            hold.join(part);
         }
         self.has.fetch_add(n, Relaxed);
         self.wanted.store(0, Relaxed);
@@ -98,12 +115,21 @@ impl Place {
     }
 
     /// `n` of `hold` aren't needed any more: they stay the statement's when a place was kept for it.
-    pub fn give(&self, hold: &mut Hold, n: usize) {
+    pub fn give(&self, hold: &mut Hold, n: usize, all: Option<&All>) {
         let left = hold.size() - n;
         match &mut *self.kept.lock().unwrap() {
-            Some(k) => k.join(hold.split(n)),
-            None => hold.shrink_to(left),
+            Some(k) => k.hold.join(hold.split(n)),
+            None => {
+                hold.shrink_to(left);
+                count(all, |a| a.fetch_sub(n, Relaxed));
+            }
         }
         self.has.fetch_sub(n, Relaxed);
+    }
+}
+
+fn count(all: Option<&All>, f: impl Fn(&AtomicUsize) -> usize) {
+    if let Some(a) = all {
+        f(a);
     }
 }

@@ -57,7 +57,7 @@ pub struct Engine {
     /// Its function calls that take long.
     pub(crate) turns: Arc<crate::exec::turns::Turns>,
     /// What its statements hold of the memory.
-    pub(crate) held: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) held: crate::exec::place::All,
     pub(crate) status: Status,
 }
 

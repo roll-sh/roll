@@ -4,6 +4,7 @@
 //! steps, so that a row costs no lock, and gives it back when it is over. An operator that can goes to
 //! disk before a limit is met; one that can't fails its statement.
 
+use super::place::All;
 use super::turns::{self, Turns};
 use crate::api::Killer;
 use crate::kept::{Room, no_memory};
@@ -79,7 +80,7 @@ pub struct Budget {
     /// The statement's, whose place in the memory this is a part of.
     killer: Killer,
     /// The database's: what all of its statements hold, and who waits off the worker threads.
-    database: Option<(Arc<AtomicUsize>, Arc<Turns>)>,
+    database: Option<(All, Arc<Turns>)>,
 }
 
 impl Budget {
@@ -92,7 +93,7 @@ impl Budget {
         Budget::with(engine.work.clone(), engine.room.clone(), killer.clone(), Some((engine.held.clone(), engine.turns.clone())))
     }
 
-    fn with(work: Arc<Work>, room: Option<Arc<dyn Room>>, killer: Killer, database: Option<(Arc<AtomicUsize>, Arc<Turns>)>) -> Arc<Budget> {
+    fn with(work: Arc<Work>, room: Option<Arc<dyn Room>>, killer: Killer, database: Option<(All, Arc<Turns>)>) -> Arc<Budget> {
         Arc::new(Budget { work, room, memory: AtomicUsize::new(0), disk: AtomicU64::new(0), taken: Mutex::default(), has: AtomicUsize::new(0), has_disk: AtomicU64::new(0), short: AtomicBool::new(false), killer, database })
     }
 
@@ -131,20 +132,18 @@ impl Budget {
         if let Some(room) = &self.room {
             let hold = taken.0.get_or_insert_with(|| room.hold());
             let place = self.killer.place();
-            if place.grow(hold, now - has).is_err() {
+            let all = self.database.as_ref().map(|(all, _)| all);
+            if place.grow(hold, now - has, all).is_err() {
                 now = bytes;
-                if let Err(full) = place.grow(hold, now - has) {
+                if let Err(full) = place.grow(hold, now - has, all) {
                     let waited = !place.can_begin_again() && match &self.database {
-                        Some((_, turns)) => turns::until(turns, &self.work.turns, &self.killer, place.patience() / 3, || place.grow(hold, now - has).is_ok())?,
+                        Some((_, turns)) => turns::until(turns, &self.work.turns, &self.killer, place.patience() / 3, || place.grow(hold, now - has, all).is_ok())?,
                         None => false,
                     };
                     if !waited {
                         return Err(no_memory(full));
                     }
                 }
-            }
-            if let Some((all, _)) = &self.database {
-                all.fetch_add(now - has, Relaxed);
             }
             self.short.store(hold.is_short(), Relaxed);
         }
@@ -160,10 +159,7 @@ impl Budget {
         let (now, has) = (self.memory.load(Relaxed).next_multiple_of(STEP), self.has.load(Relaxed));
         if now < has {
             if let Some(hold) = &mut taken.0 {
-                self.killer.place().give(hold, has - now);
-                if let Some((all, _)) = &self.database {
-                    all.fetch_sub(has - now, Relaxed);
-                }
+                self.killer.place().give(hold, has - now, self.database.as_ref().map(|(all, _)| all));
                 self.short.store(hold.is_short(), Relaxed);
             }
             self.has.store(now, Relaxed);
@@ -190,10 +186,7 @@ impl Drop for Budget {
         let has = self.has.load(Relaxed);
         self.work.memory.fetch_sub(has, Relaxed);
         if let Some(hold) = &mut self.taken.lock().unwrap().0 {
-            self.killer.place().give(hold, has);
-            if let Some((all, _)) = &self.database {
-                all.fetch_sub(has, Relaxed);
-            }
+            self.killer.place().give(hold, has, self.database.as_ref().map(|(all, _)| all));
         }
     }
 }
