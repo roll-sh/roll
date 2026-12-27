@@ -42350,6 +42350,9 @@ Golden a365_set_functions.
 
 - **What a statement's WITH writes and nothing reads is written after the rule's action has**, as after a plain statement (ExecPostprocessPlan): it came into the action with the statement's rows, and ran once these were read to their end, before the action's own writes. Of two updates of one row the WITH's was kept, and
   the statement said it changed none. `with_around` (`rules.rs`) puts it around the whole action.
+- **An action with a WITH of its own** gets the statement's queries at the end of it (rewriteRuleAction): what nothing reads is written the last one first, so the statement's before the action's.
+- Open, all older: a WITH that writes and is read by the statement runs whole, where 18.6 runs it row by row as it is read (the order of its triggers, and of the action's; no rule needed); one read only by a column the action doesn't use is run all the same, first (18.6 after the action: another update can win);
+  a name that both WITHs have is accepted (18.6: 42601); an INSERT's rule whose RETURNING reads the statement's WITH is refused.
 Golden a365_with_and_rules.
 
 ## What is computed once, and what a plan run again keeps (agent 365, cand/a365-46, 2026-12-27)
