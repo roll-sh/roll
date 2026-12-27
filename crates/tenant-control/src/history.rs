@@ -225,6 +225,10 @@ impl Control {
         let (mut changed, mut cut) = (0, false);
         for d in &looked {
             let c = self.reach_back(d, to.filter(|_| !d.deleted)).await?;
+            if c == Changed::Longer {
+                // (It isn't among the shortened any more, and what the catalog has is from before.)
+                self.weigh_asleep(d).await?;
+            }
             changed += usize::from(c != Changed::Nothing);
             cut |= c == Changed::Shorter;
         }
@@ -279,15 +283,21 @@ impl Control {
         Err(crate::Error::Busy(format!("{} changes all the time", d.id)))
     }
 
-    /// After a collection of garbage: what the databases store whose history was shortened. (One that sleeps says it by itself
-    /// only when it's next used.)
+    /// After a collection of garbage: what the databases store whose history was shortened.
     pub(crate) async fn weigh_shortened(&self) -> Result<()> {
-        // (One in use, on whichever node, says it when it closes.)
-        let asleep = |d: &&One| d.last_used_ms < now_ms() - 3_600_000;
-        for d in self.catalog.shortened()?.iter().filter(asleep) {
-            if let Ok((own, _)) = self.log.stored_bytes(&d.tenant).await {
-                self.catalog.weighed(&d.id, crate::count(own))?;
-            }
+        for d in self.catalog.shortened()? {
+            self.weigh_asleep(&d).await?;
+        }
+        Ok(())
+    }
+
+    /// Tell the catalog what `d` stores now. One that sleeps says it by itself only when it's next used; one in use, on whichever
+    /// node, says it when it closes.
+    async fn weigh_asleep(&self, d: &One) -> Result<()> {
+        if d.last_used_ms < now_ms() - 3_600_000
+            && let Ok((own, _)) = self.log.stored_bytes(&d.tenant).await
+        {
+            self.catalog.weighed(&d.id, crate::count(own))?;
         }
         Ok(())
     }
