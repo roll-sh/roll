@@ -1,0 +1,5364 @@
+>>> d59b9ac9 s1 SET SESSION sql_mode = 'STRICT_TRANS_TABLES'
+  ok 0
+  warning 3135 'NO_ZERO_DATE', 'NO_ZERO_IN_DATE' and 'ERROR_FOR_DIVISION_BY_ZERO' sql modes should be used with strict mode. They will be merged with strict mode in a future release.
+>>> e492ebcf s1 DROP TABLE IF EXISTS c1, c2, p
+  ok 0
+  note 1051 Unknown table 'test.c1'
+  note 1051 Unknown table 'test.c2'
+  note 1051 Unknown table 'test.p'
+>>> 7ab8bbb7 s1 CREATE TABLE p (id INT PRIMARY KEY, a INT, b INT, c INT, KEY c (c), UNIQUE KEY a (a), UNIQUE KEY b (
+  ok 0
+>>> 931fd3d7 s1 INSERT INTO p VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 3), (4, 4, 4, 4)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> f17dcd9a s1 CREATE TABLE c1 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (b) ON UPDATE CASCADE)
+  ok 0
+>>> dee7cbf4 s1 INSERT INTO c1 VALUES (1, 2), (2, 3), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 8bbfe59e s1 CREATE TABLE c2 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (c) ON UPDATE CASCADE)
+  error 6125 HY000 Failed to add the foreign key constraint. Missing unique key for constraint 'c2_ibfk_1' in the referenced table 'p'
+>>> 62c10d76 s1 INSERT INTO c2 VALUES (1, 3), (2, 1), (3, NULL)
+  error 1146 42S02 Table 'test.c2' doesn't exist
+>>> 1e9bd0aa s1 UPDATE IGNORE p SET c = 8, a = 8, id = 9 WHERE id = 3
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 33b86ba4 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  4 | 4 | 4 | 4
+  9 | 8 | 3 | 8
+  rows 4
+>>> 49c8d0ed s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 3
+  3 | \N
+  rows 3
+>>> 2ca3d08e s1 SELECT * FROM c2 ORDER BY n
+  error 1146 42S02 Table 'test.c2' doesn't exist
+>>> dc532a25 s1 UPDATE p SET a = 2, b = 4 WHERE id = 2
+  error 1062 23000 Duplicate entry '4' for key 'p.b'
+>>> 34b86d37 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  4 | 4 | 4 | 4
+  9 | 8 | 3 | 8
+  rows 4
+>>> 48c8cf5a s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 3
+  3 | \N
+  rows 3
+>>> 2da3d221 s1 SELECT * FROM c2 ORDER BY n
+  error 1146 42S02 Table 'test.c2' doesn't exist
+>>> 412f25fb s1 UPDATE p SET b = 7, id = 4 WHERE id = 3
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 35b86eca s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  4 | 4 | 4 | 4
+  9 | 8 | 3 | 8
+  rows 4
+>>> 47c8cdc7 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 3
+  3 | \N
+  rows 3
+>>> 2aa3cd68 s1 SELECT * FROM c2 ORDER BY n
+  error 1146 42S02 Table 'test.c2' doesn't exist
+>>> 0dd7d1e1 s1 UPDATE p SET a = 2, b = NULL, c = 7 WHERE id = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 36b8705d s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | \N | 7
+  4 | 4 | 4 | 4
+  9 | 8 | 3 | 8
+  rows 4
+>>> 46c8cc34 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | \N
+  2 | 3
+  3 | \N
+  rows 3
+>>> 2ba3cefb s1 SELECT * FROM c2 ORDER BY n
+  error 1146 42S02 Table 'test.c2' doesn't exist
+>>> 8a0eacb3 s1 UPDATE IGNORE p SET id = 2, b = NULL, c = 2 WHERE id = 3
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2fb86558 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | \N | 7
+  4 | 4 | 4 | 4
+  9 | 8 | 3 | 8
+  rows 4
+>>> 45c8caa1 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | \N
+  2 | 3
+  3 | \N
+  rows 3
+>>> 30a3d6da s1 SELECT * FROM c2 ORDER BY n
+  error 1146 42S02 Table 'test.c2' doesn't exist
+>>> aa81e41d s1 UPDATE IGNORE p SET a = 2 WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1062 Duplicate entry '2' for key 'p.a'
+>>> 30b866eb s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | \N | 7
+  4 | 4 | 4 | 4
+  9 | 8 | 3 | 8
+  rows 4
+>>> 44c8c90e s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | \N
+  2 | 3
+  3 | \N
+  rows 3
+>>> 31a3d86d s1 SELECT * FROM c2 ORDER BY n
+  error 1146 42S02 Table 'test.c2' doesn't exist
+>>> 48abe14c s1 UPDATE p SET c = 1, b = 3, id = 1 WHERE id = 4
+  error 1062 23000 Duplicate entry '1' for key 'p.PRIMARY'
+>>> 31b8687e s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | \N | 7
+  4 | 4 | 4 | 4
+  9 | 8 | 3 | 8
+  rows 4
+>>> 43c8c77b s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | \N
+  2 | 3
+  3 | \N
+  rows 3
+>>> 2ea3d3b4 s1 SELECT * FROM c2 ORDER BY n
+  error 1146 42S02 Table 'test.c2' doesn't exist
+>>> e392ea3c s1 DROP TABLE IF EXISTS c1, c2, p
+  ok 0
+  note 1051 Unknown table 'test.c2'
+>>> 705d3b85 s1 CREATE TABLE p (id INT PRIMARY KEY, a INT, b INT, c INT, KEY c (c), UNIQUE KEY b (b), UNIQUE KEY ab 
+  ok 0
+>>> 921fd244 s1 INSERT INTO p VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 3), (4, 4, 4, 4)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 8db281f9 s1 CREATE TABLE c1 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (b) ON UPDATE SET NULL)
+  ok 0
+>>> dfe7cd87 s1 INSERT INTO c1 VALUES (1, 2), (2, 3), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> cb432c7e s1 CREATE TABLE c2 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (id) )
+  ok 0
+>>> d6be1332 s1 INSERT INTO c2 VALUES (1, 1), (2, 3), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 3cedcda8 s1 UPDATE IGNORE p SET c = 1 WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 32b86a11 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 42c8c5e8 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 3
+  3 | \N
+  rows 3
+>>> 2fa3d547 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 3
+  3 | \N
+  rows 3
+>>> d73e25bf s1 UPDATE IGNORE p SET a = 3 WHERE id = 4
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 2bb85f0c s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 3 | 4 | 4
+  rows 4
+>>> 41c8c455 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 3
+  3 | \N
+  rows 3
+>>> 24a3c3f6 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 3
+  3 | \N
+  rows 3
+>>> ba3d368b s1 UPDATE IGNORE p SET c = 1, id = 2 WHERE id = 4
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1062 Duplicate entry '2' for key 'p.PRIMARY'
+>>> 2cb8609f s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 3 | 4 | 4
+  rows 4
+>>> 40c8c2c2 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 3
+  3 | \N
+  rows 3
+>>> 25a3c589 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 3
+  3 | \N
+  rows 3
+>>> f52480b2 s1 UPDATE IGNORE p SET b = NULL, id = 4, c = 1 WHERE id = 3
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1451 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c2`, CONSTRAINT `c2_ibfk_1` FOREIGN KEY (`x`) REFERENCES `p` (`id`))
+>>> 0553a205 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 3 | 4 | 4
+  rows 4
+>>> fe1e83de s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 3
+  3 | \N
+  rows 3
+>>> e9e3b0c3 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 3
+  3 | \N
+  rows 3
+>>> 6747b33d s1 UPDATE p SET c = 7, b = 8 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 0453a072 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 8 | 7
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 3 | 4 | 4
+  rows 4
+>>> ff1e8571 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 3
+  3 | \N
+  rows 3
+>>> e8e3af30 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 3
+  3 | \N
+  rows 3
+>>> c5394472 s1 UPDATE IGNORE p SET b = 1, a = NULL WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 03539edf s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | \N | 1 | 7
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 3 | 4 | 4
+  rows 4
+>>> fc1e80b8 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 3
+  3 | \N
+  rows 3
+>>> ebe3b3e9 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 3
+  3 | \N
+  rows 3
+>>> 46951e24 s1 UPDATE IGNORE p SET b = NULL, a = 2 WHERE id = 4
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 02539d4c s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | \N | 1 | 7
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 2 | \N | 4
+  rows 4
+>>> fd1e824b s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 3
+  3 | \N
+  rows 3
+>>> eae3b256 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 3
+  3 | \N
+  rows 3
+>>> e692eef5 s1 DROP TABLE IF EXISTS c1, c2, p
+  ok 0
+>>> dbd7f2c6 s1 CREATE TABLE p (id INT PRIMARY KEY, a INT, b INT, c INT, UNIQUE KEY b (b), UNIQUE KEY c (c), UNIQUE 
+  ok 0
+>>> 951fd6fd s1 INSERT INTO p VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 3), (4, 4, 4, 4)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 47fda693 s1 CREATE TABLE c1 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (a) )
+  ok 0
+>>> 3ad90d6c s1 INSERT INTO c1 VALUES (1, 1), (2, 4), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> cc432e11 s1 CREATE TABLE c2 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (id) )
+  ok 0
+>>> 92cae6c5 s1 INSERT INTO c2 VALUES (1, 1), (2, 2), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> abb8a620 s1 UPDATE p SET id = 2, c = 1 WHERE id = 1
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c2`, CONSTRAINT `c2_ibfk_1` FOREIGN KEY (`x`) REFERENCES `p` (`id`))
+>>> 01539bb9 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 021e8a2a s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 4
+  3 | \N
+  rows 3
+>>> ede3b70f s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> 5cc4bb09 s1 UPDATE p SET c = NULL WHERE id = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 00539a26 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | \N
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 031e8bbd s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 4
+  3 | \N
+  rows 3
+>>> ece3b57c s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> 65d39e3e s1 UPDATE p SET c = 7, a = 3, id = 3 WHERE id = 3
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> ff539893 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | \N
+  3 | 3 | 3 | 7
+  4 | 4 | 4 | 4
+  rows 4
+>>> 001e8704 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 4
+  3 | \N
+  rows 3
+>>> efe3ba35 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> 6f4e6cf6 s1 UPDATE IGNORE p SET a = 3, b = 3 WHERE id = 3
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> fe539700 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | \N
+  3 | 3 | 3 | 7
+  4 | 4 | 4 | 4
+  rows 4
+>>> 011e8897 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 4
+  3 | \N
+  rows 3
+>>> eee3b8a2 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> 556be6df s1 UPDATE p SET c = 4, b = NULL WHERE id = 1
+  error 1062 23000 Duplicate entry '4' for key 'p.c'
+>>> 0d53ae9d s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | \N
+  3 | 3 | 3 | 7
+  4 | 4 | 4 | 4
+  rows 4
+>>> f61e7746 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 4
+  3 | \N
+  rows 3
+>>> f1e3bd5b s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> 78eedc3a s1 UPDATE IGNORE p SET a = 4, id = 3 WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1451 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c2`, CONSTRAINT `c2_ibfk_1` FOREIGN KEY (`x`) REFERENCES `p` (`id`))
+>>> 0c53ad0a s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | \N
+  3 | 3 | 3 | 7
+  4 | 4 | 4 | 4
+  rows 4
+>>> f71e78d9 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 4
+  3 | \N
+  rows 3
+>>> f0e3bbc8 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> 3e32900b s1 UPDATE IGNORE p SET a = 1, c = 2 WHERE id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1062 Duplicate entry '1' for key 'p.a'
+>>> 8b56b38e s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | \N
+  3 | 3 | 3 | 7
+  4 | 4 | 4 | 4
+  rows 4
+>>> f81c3bd5 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 4
+  3 | \N
+  rows 3
+>>> 77dc4188 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> e592ed62 s1 DROP TABLE IF EXISTS c1, c2, p
+  ok 0
+>>> 3db99f37 s1 CREATE TABLE p (id INT PRIMARY KEY, a INT, b INT, c INT, UNIQUE KEY a (a), UNIQUE KEY c (c))
+  ok 0
+>>> 941fd56a s1 INSERT INTO p VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 3), (4, 4, 4, 4)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 11ffcab5 s1 CREATE TABLE c1 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (id) )
+  ok 0
+>>> cf7873d2 s1 INSERT INTO c1 VALUES (1, 1), (2, 2), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 59af1ff6 s1 CREATE TABLE c2 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (a) )
+  ok 0
+>>> e554b0ec s1 INSERT INTO c2 VALUES (1, 2), (2, 2), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 4dce615c s1 UPDATE IGNORE p SET a = 2 WHERE id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 8c56b521 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> f71c3a42 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> 78dc431b s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 2
+  3 | \N
+  rows 3
+>>> c7c400d5 s1 UPDATE p SET b = 3 WHERE id = 3
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 8956b068 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> f61c38af s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> 79dc44ae s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 2
+  3 | \N
+  rows 3
+>>> 3703e522 s1 UPDATE IGNORE p SET c = 3 WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1062 Duplicate entry '3' for key 'p.c'
+>>> 8a56b1fb s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> f51c371c s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> 7adc4641 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 2
+  3 | \N
+  rows 3
+>>> 8f7feac6 s1 UPDATE p SET a = 3, c = 4 WHERE id = 1
+  error 1062 23000 Duplicate entry '3' for key 'p.a'
+>>> 8f56b9da s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> f41c3589 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> 7bdc47d4 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 2
+  3 | \N
+  rows 3
+>>> bf086cbe s1 UPDATE p SET a = 2, c = 7 WHERE id = 1
+  error 1062 23000 Duplicate entry '2' for key 'p.a'
+>>> 9056bb6d s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> f31c33f6 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> 7cdc4967 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 2
+  3 | \N
+  rows 3
+>>> b826e879 s1 UPDATE IGNORE p SET b = 7, c = 7 WHERE id = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 8d56b6b4 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 7 | 7
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> f21c3263 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> 7ddc4afa s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 2
+  3 | \N
+  rows 3
+>>> 8c2edffe s1 UPDATE p SET b = NULL WHERE id = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 8e56b847 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | \N | 7
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> f11c30d0 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> 7edc4c8d s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 2
+  3 | \N
+  rows 3
+>>> e092e583 s1 DROP TABLE IF EXISTS c1, c2, p
+  ok 0
+>>> 420aaa98 s1 CREATE TABLE p (id INT PRIMARY KEY, a INT, b INT, c INT, UNIQUE KEY b (b), UNIQUE KEY ab (a, b), UNI
+  ok 0
+>>> 8f1fcd8b s1 INSERT INTO p VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 3), (4, 4, 4, 4)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 10ffc922 s1 CREATE TABLE c1 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (id) )
+  ok 0
+>>> 551bf09c s1 INSERT INTO c1 VALUES (1, 3), (2, 2), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a36a2f1d s1 CREATE TABLE c2 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (b) )
+  ok 0
+>>> d259b59d s1 INSERT INTO c2 VALUES (1, 3), (2, 4), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 5a2c4a70 s1 UPDATE p SET c = 2, b = 1 WHERE id = 4
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c2`, CONSTRAINT `c2_ibfk_1` FOREIGN KEY (`x`) REFERENCES `p` (`b`))
+>>> 8356a6f6 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 001c486d s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 2
+  3 | \N
+  rows 3
+>>> 6fdc34f0 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 4
+  3 | \N
+  rows 3
+>>> 37d808dd s1 UPDATE IGNORE p SET c = 8, id = 9, a = 8 WHERE id = 4
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 8456a889 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  9 | 8 | 4 | 8
+  rows 4
+>>> ff1c46da s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 2
+  3 | \N
+  rows 3
+>>> 70dc3683 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 4
+  3 | \N
+  rows 3
+>>> 3b30897f s1 UPDATE p SET c = NULL WHERE id = 4
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9158fb97 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  9 | 8 | 4 | 8
+  rows 4
+>>> 72192a4c s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 2
+  3 | \N
+  rows 3
+>>> 7dde8991 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 4
+  3 | \N
+  rows 3
+>>> 10ade360 s1 UPDATE p SET id = 3, a = 8 WHERE id = 1
+  error 1062 23000 Duplicate entry '3' for key 'p.PRIMARY'
+>>> 9058fa04 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  9 | 8 | 4 | 8
+  rows 4
+>>> 73192bdf s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 2
+  3 | \N
+  rows 3
+>>> 7cde87fe s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 4
+  3 | \N
+  rows 3
+>>> 4c70e3fe s1 UPDATE p SET a = 3, c = 3, b = 7 WHERE id = 2
+  error 1062 23000 Duplicate entry '3' for key 'p.a'
+>>> 9358febd s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  9 | 8 | 4 | 8
+  rows 4
+>>> 74192d72 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 2
+  3 | \N
+  rows 3
+>>> 7bde866b s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 4
+  3 | \N
+  rows 3
+>>> 1547aaf4 s1 UPDATE IGNORE p SET id = 4, b = 1 WHERE id = 4
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9258fd2a s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  9 | 8 | 4 | 8
+  rows 4
+>>> 75192f05 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 2
+  3 | \N
+  rows 3
+>>> 7ade84d8 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 4
+  3 | \N
+  rows 3
+>>> e26f0164 s1 UPDATE IGNORE p SET b = 4 WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1062 Duplicate entry '4' for key 'p.b'
+>>> 8d58f54b s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  9 | 8 | 4 | 8
+  rows 4
+>>> 6e192400 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 2
+  3 | \N
+  rows 3
+>>> 81de8fdd s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 4
+  3 | \N
+  rows 3
+>>> df92e3f0 s1 DROP TABLE IF EXISTS c1, c2, p
+  ok 0
+>>> d59f9470 s1 CREATE TABLE p (id INT PRIMARY KEY, a INT, b INT, c INT, KEY c (c), UNIQUE KEY b (b))
+  ok 0
+>>> 8e1fcbf8 s1 INSERT INTO p VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 3), (4, 4, 4, 4)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> ca9f1714 s1 CREATE TABLE c1 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (c) ON UPDATE SET NULL)
+  error 6125 HY000 Failed to add the foreign key constraint. Missing unique key for constraint 'c1_ibfk_1' in the referenced table 'p'
+>>> 7e8fb002 s1 INSERT INTO c1 VALUES (1, 3), (2, 4), (3, NULL)
+  error 1146 42S02 Table 'test.c1' doesn't exist
+>>> c9432958 s1 CREATE TABLE c2 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (id) )
+  ok 0
+>>> ffbe4044 s1 INSERT INTO c2 VALUES (1, 3), (2, 3), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 4a759b41 s1 UPDATE p SET a = 1 WHERE id = 4
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 8c58f3b8 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 1 | 4 | 4
+  rows 4
+>>> 6f192593 s1 SELECT * FROM c1 ORDER BY n
+  error 1146 42S02 Table 'test.c1' doesn't exist
+>>> 80de8e4a s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 3
+  3 | \N
+  rows 3
+>>> 16761855 s1 UPDATE IGNORE p SET id = 2, a = 2 WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1062 Duplicate entry '2' for key 'p.PRIMARY'
+>>> 8f58f871 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 1 | 4 | 4
+  rows 4
+>>> 70192726 s1 SELECT * FROM c1 ORDER BY n
+  error 1146 42S02 Table 'test.c1' doesn't exist
+>>> 7fde8cb7 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 3
+  3 | \N
+  rows 3
+>>> 46784a11 s1 UPDATE IGNORE p SET b = 1, id = 4, c = 2 WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1062 Duplicate entry '4' for key 'p.PRIMARY'
+>>> 8e58f6de s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 1 | 4 | 4
+  rows 4
+>>> 711928b9 s1 SELECT * FROM c1 ORDER BY n
+  error 1146 42S02 Table 'test.c1' doesn't exist
+>>> 7ede8b24 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 3
+  3 | \N
+  rows 3
+>>> 361da13e s1 UPDATE IGNORE p SET b = 4, a = 1, c = 2 WHERE id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1062 Duplicate entry '4' for key 'p.b'
+>>> 8958eeff s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 1 | 4 | 4
+  rows 4
+>>> 7a1936e4 s1 SELECT * FROM c1 ORDER BY n
+  error 1146 42S02 Table 'test.c1' doesn't exist
+>>> 75de7cf9 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 3
+  3 | \N
+  rows 3
+>>> 93c8084f s1 UPDATE IGNORE p SET a = 3, id = 4 WHERE id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1062 Duplicate entry '4' for key 'p.PRIMARY'
+>>> 8858ed6c s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 1 | 4 | 4
+  rows 4
+>>> 7b193877 s1 SELECT * FROM c1 ORDER BY n
+  error 1146 42S02 Table 'test.c1' doesn't exist
+>>> 74de7b66 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 3
+  3 | \N
+  rows 3
+>>> 82149627 s1 UPDATE IGNORE p SET id = 3, a = 1 WHERE id = 3
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 8747a2b8 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 1 | 3 | 3
+  4 | 1 | 4 | 4
+  rows 4
+>>> 6c16e243 s1 SELECT * FROM c1 ORDER BY n
+  error 1146 42S02 Table 'test.c1' doesn't exist
+>>> 7beb525e s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 3
+  3 | \N
+  rows 3
+>>> afd1acbf s1 UPDATE IGNORE p SET c = NULL WHERE id = 4
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 8847a44b s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 1 | 3 | 3
+  4 | 1 | 4 | \N
+  rows 4
+>>> 6b16e0b0 s1 SELECT * FROM c1 ORDER BY n
+  error 1146 42S02 Table 'test.c1' doesn't exist
+>>> 7ceb53f1 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 3
+  3 | \N
+  rows 3
+>>> e292e8a9 s1 DROP TABLE IF EXISTS c1, c2, p
+  ok 0
+  note 1051 Unknown table 'test.c1'
+>>> a8c37a6a s1 CREATE TABLE p (id INT PRIMARY KEY, a INT, b INT, c INT, UNIQUE KEY ab (a, b), UNIQUE KEY c (c), UNI
+  ok 0
+>>> 911fd0b1 s1 INSERT INTO p VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 3), (4, 4, 4, 4)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 0fffc78f s1 CREATE TABLE c1 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (id) )
+  ok 0
+>>> 0ce48aff s1 INSERT INTO c1 VALUES (1, 2), (2, 2), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 5aaf2189 s1 CREATE TABLE c2 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (a) )
+  ok 0
+>>> 00be41d7 s1 INSERT INTO c2 VALUES (1, 3), (2, 3), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 208e7900 s1 UPDATE p SET c = 3, b = 1, a = 2 WHERE id = 3
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c2`, CONSTRAINT `c2_ibfk_1` FOREIGN KEY (`x`) REFERENCES `p` (`a`))
+>>> 8947a5de s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 6e16e569 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 2
+  3 | \N
+  rows 3
+>>> 79eb4f38 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 3
+  3 | \N
+  rows 3
+>>> 435b7d65 s1 UPDATE p SET b = 2, a = 7 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 8a47a771 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 7 | 2 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 6d16e3d6 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 2
+  3 | \N
+  rows 3
+>>> 7aeb50cb s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 3
+  3 | \N
+  rows 3
+>>> d80db5ff s1 UPDATE IGNORE p SET c = 1 WHERE id = 4
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1062 Duplicate entry '1' for key 'p.c'
+>>> 8b47a904 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 7 | 2 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 7016e88f s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 2
+  3 | \N
+  rows 3
+>>> 7feb58aa s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 3
+  3 | \N
+  rows 3
+>>> 8d3023ad s1 UPDATE p SET id = 4, a = 3 WHERE id = 4
+  error 1062 23000 Duplicate entry '3' for key 'p.a'
+>>> 8c47aa97 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 7 | 2 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 6f16e6fc s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 2
+  3 | \N
+  rows 3
+>>> 80eb5a3d s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 3
+  3 | \N
+  rows 3
+>>> 003d0aea s1 UPDATE IGNORE p SET id = 1, b = 1 WHERE id = 3
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1062 Duplicate entry '1' for key 'p.PRIMARY'
+>>> 8d47ac2a s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 7 | 2 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 7216ebb5 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 2
+  3 | \N
+  rows 3
+>>> 7deb5584 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 3
+  3 | \N
+  rows 3
+>>> 50394b70 s1 UPDATE p SET c = 8, id = 4, a = 8 WHERE id = 2
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c1`, CONSTRAINT `c1_ibfk_1` FOREIGN KEY (`x`) REFERENCES `p` (`id`))
+>>> 8e47adbd s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 7 | 2 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 7116ea22 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 2
+  3 | \N
+  rows 3
+>>> 7eeb5717 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 3
+  3 | \N
+  rows 3
+>>> c55825ea s1 UPDATE p SET id = 1 WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 7f479620 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 7 | 2 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 7416eedb s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 2
+  3 | \N
+  rows 3
+>>> 73eb45c6 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 3
+  3 | \N
+  rows 3
+>>> e192e716 s1 DROP TABLE IF EXISTS c1, c2, p
+  ok 0
+>>> af1aed40 s1 CREATE TABLE p (id INT PRIMARY KEY, a INT, b INT, c INT, UNIQUE KEY ab (a, b), UNIQUE KEY c (c), UNI
+  ok 0
+>>> 901fcf1e s1 INSERT INTO p VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 3), (4, 4, 4, 4)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 46fda500 s1 CREATE TABLE c1 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (a) )
+  error 6125 HY000 Failed to add the foreign key constraint. Missing unique key for constraint 'c1_ibfk_1' in the referenced table 'p'
+>>> d0787565 s1 INSERT INTO c1 VALUES (1, 1), (2, 2), (3, NULL)
+  error 1146 42S02 Table 'test.c1' doesn't exist
+>>> 4300eae0 s1 CREATE TABLE c2 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (b) ON UPDATE SET NULL)
+  ok 0
+>>> 91cae532 s1 INSERT INTO c2 VALUES (1, 1), (2, 2), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 5eb3ff49 s1 UPDATE p SET id = 4, b = 4 WHERE id = 4
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 804797b3 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 7316ed48 s1 SELECT * FROM c1 ORDER BY n
+  error 1146 42S02 Table 'test.c1' doesn't exist
+>>> 74eb4759 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> 287501ac s1 UPDATE p SET id = 2, b = 3, a = 3 WHERE id = 3
+  error 1062 23000 Duplicate entry '2' for key 'p.PRIMARY'
+>>> 8d49eac1 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 8614cc9a s1 SELECT * FROM c1 ORDER BY n
+  error 1146 42S02 Table 'test.c1' doesn't exist
+>>> 81ed9a67 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> a3305592 s1 UPDATE p SET c = 3, id = 4 WHERE id = 3
+  error 1062 23000 Duplicate entry '4' for key 'p.PRIMARY'
+>>> 8c49e92e s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 8714ce2d s1 SELECT * FROM c1 ORDER BY n
+  error 1146 42S02 Table 'test.c1' doesn't exist
+>>> 80ed98d4 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> afe7ea8b s1 UPDATE p SET id = 4, b = 7, c = 4 WHERE id = 3
+  error 1062 23000 Duplicate entry '4' for key 'p.PRIMARY'
+>>> 8b49e79b s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 8414c974 s1 SELECT * FROM c1 ORDER BY n
+  error 1146 42S02 Table 'test.c1' doesn't exist
+>>> 83ed9d8d s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> 186b53d2 s1 UPDATE p SET b = 1, id = 2, a = 7 WHERE id = 3
+  error 1062 23000 Duplicate entry '2' for key 'p.PRIMARY'
+>>> 8a49e608 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 8514cb07 s1 SELECT * FROM c1 ORDER BY n
+  error 1146 42S02 Table 'test.c1' doesn't exist
+>>> 82ed9bfa s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> 3b8a2fa4 s1 UPDATE p SET b = 4 WHERE id = 1
+  error 1062 23000 Duplicate entry '4' for key 'p.b'
+>>> 9149f10d s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 8214c64e s1 SELECT * FROM c1 ORDER BY n
+  error 1146 42S02 Table 'test.c1' doesn't exist
+>>> 7ded941b s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> a5bcc004 s1 UPDATE p SET b = 2, id = 3, c = 7 WHERE id = 1
+  error 1062 23000 Duplicate entry '3' for key 'p.PRIMARY'
+>>> 9049ef7a s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 8314c7e1 s1 SELECT * FROM c1 ORDER BY n
+  error 1146 42S02 Table 'test.c1' doesn't exist
+>>> 7ced9288 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> ec92f867 s1 DROP TABLE IF EXISTS c1, c2, p
+  ok 0
+  note 1051 Unknown table 'test.c1'
+>>> c1242fd4 s1 CREATE TABLE p (id INT PRIMARY KEY, a INT, b INT, c INT, UNIQUE KEY a (a), KEY c (c))
+  ok 0
+>>> 8b1fc73f s1 INSERT INTO p VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 3), (4, 4, 4, 4)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> a234c39d s1 CREATE TABLE c1 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (id) ON UPDATE CASCADE)
+  ok 0
+>>> f257b965 s1 INSERT INTO c1 VALUES (1, 1), (2, 3), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b8de18e5 s1 CREATE TABLE c2 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (c) ON UPDATE SET NULL)
+  error 6125 HY000 Failed to add the foreign key constraint. Missing unique key for constraint 'c2_ibfk_1' in the referenced table 'p'
+>>> e654b27f s1 INSERT INTO c2 VALUES (1, 2), (2, 2), (3, NULL)
+  error 1146 42S02 Table 'test.c2' doesn't exist
+>>> 48bce583 s1 UPDATE IGNORE p SET id = 1, c = 1 WHERE id = 3
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1062 Duplicate entry '1' for key 'p.PRIMARY'
+>>> 8f49ede7 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 8014c328 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 3
+  3 | \N
+  rows 3
+>>> 7fed9741 s1 SELECT * FROM c2 ORDER BY n
+  error 1146 42S02 Table 'test.c2' doesn't exist
+>>> e05e1925 s1 UPDATE p SET a = 7, b = 3 WHERE id = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 8e49ec54 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 7 | 3 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 8114c4bb s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 3
+  3 | \N
+  rows 3
+>>> 7eed95ae s1 SELECT * FROM c2 ORDER BY n
+  error 1146 42S02 Table 'test.c2' doesn't exist
+>>> 21fc6378 s1 UPDATE p SET a = 8, id = 3 WHERE id = 3
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 8549de29 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 7 | 3 | 2
+  3 | 8 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 7e14c002 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 3
+  3 | \N
+  rows 3
+>>> 79ed8dcf s1 SELECT * FROM c2 ORDER BY n
+  error 1146 42S02 Table 'test.c2' doesn't exist
+>>> 1954892a s1 UPDATE p SET a = 1, c = 8 WHERE id = 3
+  error 1062 23000 Duplicate entry '1' for key 'p.a'
+>>> 8449dc96 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 7 | 3 | 2
+  3 | 8 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 7f14c195 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 3
+  3 | \N
+  rows 3
+>>> 78ed8c3c s1 SELECT * FROM c2 ORDER BY n
+  error 1146 42S02 Table 'test.c2' doesn't exist
+>>> 18b5583b s1 UPDATE p SET a = 4, c = NULL WHERE id = 2
+  error 1062 23000 Duplicate entry '4' for key 'p.a'
+>>> 934c32ca s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 7 | 3 | 2
+  3 | 8 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 0011bb11 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 3
+  3 | \N
+  rows 3
+>>> efe5f8cc s1 SELECT * FROM c2 ORDER BY n
+  error 1146 42S02 Table 'test.c2' doesn't exist
+>>> c59c0eef s1 UPDATE p SET c = 2, id = 4, a = NULL WHERE id = 2
+  error 1062 23000 Duplicate entry '4' for key 'p.PRIMARY'
+>>> 944c345d s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 7 | 3 | 2
+  3 | 8 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> ff11b97e s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 3
+  3 | \N
+  rows 3
+>>> f0e5fa5f s1 SELECT * FROM c2 ORDER BY n
+  error 1146 42S02 Table 'test.c2' doesn't exist
+>>> bf6b5e9f s1 UPDATE p SET c = 8, b = 1 WHERE id = 3
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 914c2fa4 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 7 | 3 | 2
+  3 | 8 | 1 | 8
+  4 | 4 | 4 | 4
+  rows 4
+>>> fe11b7eb s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 3
+  3 | \N
+  rows 3
+>>> f1e5fbf2 s1 SELECT * FROM c2 ORDER BY n
+  error 1146 42S02 Table 'test.c2' doesn't exist
+>>> eb92f6d4 s1 DROP TABLE IF EXISTS c1, c2, p
+  ok 0
+  note 1051 Unknown table 'test.c2'
+>>> a43ea8c4 s1 CREATE TABLE p (id INT PRIMARY KEY, a INT, b INT, c INT, UNIQUE KEY b (b), UNIQUE KEY a (a), UNIQUE 
+  ok 0
+>>> 8a1fc5ac s1 INSERT INTO p VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 3), (4, 4, 4, 4)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 0effc5fc s1 CREATE TABLE c1 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (id) )
+  ok 0
+>>> 7f8fb195 s1 INSERT INTO c1 VALUES (1, 3), (2, 4), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a26a2d8a s1 CREATE TABLE c2 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (b) )
+  ok 0
+>>> 9fb37ae0 s1 INSERT INTO c2 VALUES (1, 1), (2, 1), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 9d72b1c7 s1 UPDATE p SET b = NULL, c = 4 WHERE id = 1
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c2`, CONSTRAINT `c2_ibfk_1` FOREIGN KEY (`x`) REFERENCES `p` (`b`))
+>>> 924c3137 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> fd11b658 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 4
+  3 | \N
+  rows 3
+>>> f2e5fd85 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 1
+  3 | \N
+  rows 3
+>>> 7567e92e s1 UPDATE p SET a = 7, b = 1 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 8f4c2c7e s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 from test.p
+  = id | a | b | c
+  1 | 7 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 0411c15d s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 4
+  3 | \N
+  rows 3
+>>> ebe5f280 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 1
+  3 | \N
+  rows 3
+>>> fa31d91f s1 UPDATE p SET c = 8 WHERE id = 3
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 904c2e11 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 from test.p
+  = id | a | b | c
+  1 | 7 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 8
+  4 | 4 | 4 | 4
+  rows 4
+>>> 0311bfca s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 4
+  3 | \N
+  rows 3
+>>> ece5f413 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 1
+  3 | \N
+  rows 3
+>>> a6f528d3 s1 UPDATE p SET c = 3, b = 2 WHERE id = 1
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c2`, CONSTRAINT `c2_ibfk_1` FOREIGN KEY (`x`) REFERENCES `p` (`b`))
+>>> 8d4c2958 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 from test.p
+  = id | a | b | c
+  1 | 7 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 8
+  4 | 4 | 4 | 4
+  rows 4
+>>> 0211be37 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 4
+  3 | \N
+  rows 3
+>>> ede5f5a6 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 1
+  3 | \N
+  rows 3
+>>> cf601957 s1 UPDATE p SET id = 1, a = 7 WHERE id = 3
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c1`, CONSTRAINT `c1_ibfk_1` FOREIGN KEY (`x`) REFERENCES `p` (`id`))
+>>> 8e4c2aeb s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 from test.p
+  = id | a | b | c
+  1 | 7 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 8
+  4 | 4 | 4 | 4
+  rows 4
+>>> 0111bca4 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 4
+  3 | \N
+  rows 3
+>>> eee5f739 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 1
+  3 | \N
+  rows 3
+>>> 77705cf9 s1 UPDATE p SET a = 8, id = 9, c = 1 WHERE id = 3
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c1`, CONSTRAINT `c1_ibfk_1` FOREIGN KEY (`x`) REFERENCES `p` (`id`))
+>>> 8b4c2632 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 from test.p
+  = id | a | b | c
+  1 | 7 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 8
+  4 | 4 | 4 | 4
+  rows 4
+>>> f811ae79 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 4
+  3 | \N
+  rows 3
+>>> f7e60564 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 1
+  3 | \N
+  rows 3
+>>> 47977064 s1 UPDATE p SET id = 2, a = 1 WHERE id = 3
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c1`, CONSTRAINT `c1_ibfk_1` FOREIGN KEY (`x`) REFERENCES `p` (`id`))
+>>> 8c4c27c5 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 from test.p
+  = id | a | b | c
+  1 | 7 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 8
+  4 | 4 | 4 | 4
+  rows 4
+>>> f711ace6 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 4
+  3 | \N
+  rows 3
+>>> f8e606f7 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 1
+  3 | \N
+  rows 3
+>>> 4c4670e4 s1 DROP TABLE IF EXISTS c1, c2, p
+  ok 0
+>>> f6ee14e1 s1 CREATE TABLE p (id INT PRIMARY KEY, a INT, b INT, c INT, UNIQUE KEY c (c), UNIQUE KEY b (b))
+  ok 0
+>>> 7c184c9c s1 INSERT INTO p VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 3), (4, 4, 4, 4)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 073dd2c1 s1 CREATE TABLE c1 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (c) )
+  ok 0
+>>> cd7870ac s1 INSERT INTO c1 VALUES (1, 1), (2, 2), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 8cbfe731 s1 CREATE TABLE c2 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (c) ON UPDATE CASCADE)
+  ok 0
+>>> dcd6a997 s1 INSERT INTO c2 VALUES (1, 2), (2, 3), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 615fb61e s1 UPDATE p SET c = 7 WHERE id = 1
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c1`, CONSTRAINT `c1_ibfk_1` FOREIGN KEY (`x`) REFERENCES `p` (`c`))
+>>> f94f11f3 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> fa0f7308 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> 75e90a55 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 3
+  3 | \N
+  rows 3
+>>> 8b52b579 s1 UPDATE p SET id = 1, c = 4 WHERE id = 2
+  error 1062 23000 Duplicate entry '1' for key 'p.PRIMARY'
+>>> f84f1060 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> fb0f749b s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> 74e908c2 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 3
+  3 | \N
+  rows 3
+>>> 53c71479 s1 UPDATE IGNORE p SET b = 3, a = 3 WHERE id = 4
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1062 Duplicate entry '3' for key 'p.b'
+>>> fb4f1519 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> fc0f762e s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> 73e9072f s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 3
+  3 | \N
+  rows 3
+>>> deeef574 s1 UPDATE IGNORE p SET id = 9, a = 1, b = 4 WHERE id = 3
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1062 Duplicate entry '4' for key 'p.b'
+>>> fa4f1386 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> fd0f77c1 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> 72e9059c s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 3
+  3 | \N
+  rows 3
+>>> 01cf4269 s1 UPDATE IGNORE p SET a = 2, c = 4 WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1451 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c1`, CONSTRAINT `c1_ibfk_1` FOREIGN KEY (`x`) REFERENCES `p` (`c`))
+>>> fd4f183f s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> fe0f7954 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> 71e90409 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 3
+  3 | \N
+  rows 3
+>>> 1fb25596 s1 UPDATE IGNORE p SET b = 1 WHERE id = 4
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1062 Duplicate entry '1' for key 'p.b'
+>>> fc4f16ac s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> ff0f7ae7 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> 70e90276 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 3
+  3 | \N
+  rows 3
+>>> 3d4033ad s1 UPDATE IGNORE p SET c = 8, id = 2 WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1062 Duplicate entry '2' for key 'p.PRIMARY'
+>>> ff4f1b65 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 000f7c7a s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> 6fe900e3 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 3
+  3 | \N
+  rows 3
+>>> 4d467277 s1 DROP TABLE IF EXISTS c1, c2, p
+  ok 0
+>>> e3dacee1 s1 CREATE TABLE p (id INT PRIMARY KEY, a INT, b INT, c INT, UNIQUE KEY ab (a, b), UNIQUE KEY c (c))
+  ok 0
+>>> 7d184e2f s1 INSERT INTO p VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 3), (4, 4, 4, 4)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 092df70e s1 CREATE TABLE c1 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (a) ON UPDATE SET NULL)
+  error 6125 HY000 Failed to add the foreign key constraint. Missing unique key for constraint 'c1_ibfk_1' in the referenced table 'p'
+>>> 0be4896c s1 INSERT INTO c1 VALUES (1, 2), (2, 2), (3, NULL)
+  error 1146 42S02 Table 'test.c1' doesn't exist
+>>> a9a64ff7 s1 CREATE TABLE c2 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (id) ON UPDATE SET NULL)
+  ok 0
+>>> 63c10f09 s1 INSERT INTO c2 VALUES (1, 3), (2, 1), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> fd8f2769 s1 UPDATE IGNORE p SET id = 2, b = NULL, c = 7 WHERE id = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> fe4f19d2 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | \N | 7
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 010f7e0d s1 SELECT * FROM c1 ORDER BY n
+  error 1146 42S02 Table 'test.c1' doesn't exist
+>>> 6ee8ff50 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 1
+  3 | \N
+  rows 3
+>>> a289b284 s1 UPDATE IGNORE p SET a = 2, id = 4, b = 7 WHERE id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1062 Duplicate entry '4' for key 'p.PRIMARY'
+>>> 014f1e8b s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | \N | 7
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> f20f6670 s1 SELECT * FROM c1 ORDER BY n
+  error 1146 42S02 Table 'test.c1' doesn't exist
+>>> 7de916ed s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 1
+  3 | \N
+  rows 3
+>>> c0b40a13 s1 UPDATE p SET id = 3, c = 7 WHERE id = 3
+  error 1062 23000 Duplicate entry '7' for key 'p.c'
+>>> 004f1cf8 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | \N | 7
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> f30f6803 s1 SELECT * FROM c1 ORDER BY n
+  error 1146 42S02 Table 'test.c1' doesn't exist
+>>> 7ce9155a s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 1
+  3 | \N
+  rows 3
+>>> 7e9b80ea s1 UPDATE p SET b = 2, a = 4 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 0f3deb74 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 4 | 2 | 1
+  2 | 2 | \N | 7
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> f40d2aff s1 SELECT * FROM c1 ORDER BY n
+  error 1146 42S02 Table 'test.c1' doesn't exist
+>>> 73cd30b2 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 1
+  3 | \N
+  rows 3
+>>> 7f9b827d s1 UPDATE p SET b = 2, a = 4 WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 103ded07 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 4 | 2 | 1
+  2 | 2 | \N | 7
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> f30d296c s1 SELECT * FROM c1 ORDER BY n
+  error 1146 42S02 Table 'test.c1' doesn't exist
+>>> 74cd3245 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 1
+  3 | \N
+  rows 3
+>>> bb11fab0 s1 UPDATE p SET id = 3 WHERE id = 1
+  error 1062 23000 Duplicate entry '3' for key 'p.PRIMARY'
+>>> 113dee9a s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 4 | 2 | 1
+  2 | 2 | \N | 7
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> f60d2e25 s1 SELECT * FROM c1 ORDER BY n
+  error 1146 42S02 Table 'test.c1' doesn't exist
+>>> 71cd2d8c s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 1
+  3 | \N
+  rows 3
+>>> c32cb0f6 s1 UPDATE p SET a = 4 WHERE id = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 123df02d s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 4 | 2 | 1
+  2 | 4 | \N | 7
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> f50d2c92 s1 SELECT * FROM c1 ORDER BY n
+  error 1146 42S02 Table 'test.c1' doesn't exist
+>>> 72cd2f1f s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 1
+  3 | \N
+  rows 3
+>>> 4e46740a s1 DROP TABLE IF EXISTS c1, c2, p
+  ok 0
+  note 1051 Unknown table 'test.c1'
+>>> 2e726587 s1 CREATE TABLE p (id INT PRIMARY KEY, a INT, b INT, c INT, KEY c (c), UNIQUE KEY b (b), UNIQUE KEY a (
+  ok 0
+>>> 7e184fc2 s1 INSERT INTO p VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 3), (4, 4, 4, 4)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 8cb28066 s1 CREATE TABLE c1 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (b) ON UPDATE SET NULL)
+  ok 0
+>>> e0e7cf1a s1 INSERT INTO c1 VALUES (1, 2), (2, 3), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> ca432aeb s1 CREATE TABLE c2 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (id) )
+  ok 0
+>>> 01be436a s1 INSERT INTO c2 VALUES (1, 3), (2, 3), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a46e2f15 s1 UPDATE IGNORE p SET id = 1, c = 7 WHERE id = 3
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1451 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c2`, CONSTRAINT `c2_ibfk_1` FOREIGN KEY (`x`) REFERENCES `p` (`id`))
+>>> 0b3de528 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> f00d24b3 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 3
+  3 | \N
+  rows 3
+>>> 6fcd2a66 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 3
+  3 | \N
+  rows 3
+>>> 4633f7b9 s1 UPDATE p SET c = 1, b = NULL WHERE id = 4
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 0c3de6bb s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | \N | 1
+  rows 4
+>>> ef0d2320 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 3
+  3 | \N
+  rows 3
+>>> 70cd2bf9 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 3
+  3 | \N
+  rows 3
+>>> e1eb7af7 s1 UPDATE p SET a = 7, id = 1, b = 3 WHERE id = 3
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c2`, CONSTRAINT `c2_ibfk_1` FOREIGN KEY (`x`) REFERENCES `p` (`id`))
+>>> 0d3de84e s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | \N | 1
+  rows 4
+>>> f20d27d9 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 3
+  3 | \N
+  rows 3
+>>> 6dcd2740 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 3
+  3 | \N
+  rows 3
+>>> 663f0483 s1 UPDATE p SET id = 9, a = 8 WHERE id = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 0e3de9e1 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  3 | 3 | 3 | 3
+  4 | 4 | \N | 1
+  9 | 8 | 2 | 2
+  rows 4
+>>> f10d2646 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 3
+  3 | \N
+  rows 3
+>>> 6ecd28d3 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 3
+  3 | \N
+  rows 3
+>>> 39d06aee s1 UPDATE p SET b = NULL, a = 2 WHERE id = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 073ddedc s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  3 | 3 | 3 | 3
+  4 | 4 | \N | 1
+  9 | 8 | 2 | 2
+  rows 4
+>>> fc0d3797 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 3
+  3 | \N
+  rows 3
+>>> 7bcd3d4a s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 3
+  3 | \N
+  rows 3
+>>> ac78feec s1 UPDATE IGNORE p SET a = NULL WHERE id = 3
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 083de06f s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  3 | \N | 3 | 3
+  4 | 4 | \N | 1
+  9 | 8 | 2 | 2
+  rows 4
+>>> fb0d3604 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 3
+  3 | \N
+  rows 3
+>>> 7ccd3edd s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 3
+  3 | \N
+  rows 3
+>>> a4952aa4 s1 UPDATE IGNORE p SET b = 3, id = 2 WHERE id = 4
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1062 Duplicate entry '3' for key 'p.b'
+>>> 1540337d s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  3 | \N | 3 | 3
+  4 | 4 | \N | 1
+  9 | 8 | 2 | 2
+  rows 4
+>>> ee0ae2f6 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 3
+  3 | \N
+  rows 3
+>>> f9d0423b s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 3
+  3 | \N
+  rows 3
+>>> 4f46759d s1 DROP TABLE IF EXISTS c1, c2, p
+  ok 0
+>>> 44e86b1c s1 CREATE TABLE p (id INT PRIMARY KEY, a INT, b INT, c INT, UNIQUE KEY ab (a, b), UNIQUE KEY b (b), UNI
+  ok 0
+>>> 7f185155 s1 INSERT INTO p VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 3), (4, 4, 4, 4)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> ac5360a8 s1 CREATE TABLE c1 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (b) )
+  ok 0
+>>> ce78723f s1 INSERT INTO c1 VALUES (1, 1), (2, 2), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 26e58097 s1 CREATE TABLE c2 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (b) ON UPDATE RESTRICT)
+  ok 0
+>>> 79f41752 s1 INSERT INTO c2 VALUES (1, 2), (2, 4), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 350eb737 s1 UPDATE p SET c = 7, b = 1 WHERE id = 4
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c2`, CONSTRAINT `c2_ibfk_1` FOREIGN KEY (`x`) REFERENCES `p` (`b`) ON UPDATE RESTRICT)
+>>> 144031ea s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> ef0ae489 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> f8d040a8 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> b2becd6f s1 UPDATE p SET id = 3, a = 3 WHERE id = 1
+  error 1062 23000 Duplicate entry '3' for key 'p.PRIMARY'
+>>> 13403057 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> ec0adfd0 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> fbd04561 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> 06b25269 s1 UPDATE IGNORE p SET id = 1 WHERE id = 4
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1062 Duplicate entry '1' for key 'p.PRIMARY'
+>>> 12402ec4 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> ed0ae163 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> fad043ce s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> 6891fc8d s1 UPDATE p SET a = 1, id = 9 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 11402d31 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  9 | 1 | 1 | 1
+  rows 4
+>>> f20ae942 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> fdd04887 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> fe51060e s1 UPDATE p SET b = 8, a = NULL WHERE id = 2
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c1`, CONSTRAINT `c1_ibfk_1` FOREIGN KEY (`x`) REFERENCES `p` (`b`))
+>>> 10402b9e s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  9 | 1 | 1 | 1
+  rows 4
+>>> f30aead5 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> fcd046f4 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> d960cb53 s1 UPDATE p SET id = 4 WHERE id = 1
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 0f402a0b s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  9 | 1 | 1 | 1
+  rows 4
+>>> f00ae61c s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> ffd04bad s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> 51e95c62 s1 UPDATE IGNORE p SET id = 1, a = NULL WHERE id = 4
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 0e402878 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | \N | 4 | 4
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  9 | 1 | 1 | 1
+  rows 4
+>>> f10ae7af s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> fed04a1a s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> 48466a98 s1 DROP TABLE IF EXISTS c1, c2, p
+  ok 0
+>>> 68146d58 s1 CREATE TABLE p (id INT PRIMARY KEY, a INT, b INT, c INT, UNIQUE KEY b (b), UNIQUE KEY c (c), UNIQUE 
+  ok 0
+>>> 78184650 s1 INSERT INTO p VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 3), (4, 4, 4, 4)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 49fda9b9 s1 CREATE TABLE c1 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (a) )
+  error 6125 HY000 Failed to add the foreign key constraint. Missing unique key for constraint 'c1_ibfk_1' in the referenced table 'p'
+>>> 3bd90eff s1 INSERT INTO c1 VALUES (1, 1), (2, 4), (3, NULL)
+  error 1146 42S02 Table 'test.c1' doesn't exist
+>>> cf4332ca s1 CREATE TABLE c2 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (id) )
+  ok 0
+>>> 1a57ef11 s1 INSERT INTO c2 VALUES (1, 2), (2, 1), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 51fbf2f3 s1 UPDATE IGNORE p SET c = 2, id = 3, a = 7 WHERE id = 3
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1062 Duplicate entry '2' for key 'p.c'
+>>> 0d4026e5 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> f60aef8e s1 SELECT * FROM c1 ORDER BY n
+  error 1146 42S02 Table 'test.c1' doesn't exist
+>>> f1d035a3 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 1
+  3 | \N
+  rows 3
+>>> 28acdf0c s1 UPDATE IGNORE p SET c = 7, id = 3 WHERE id = 4
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1062 Duplicate entry '3' for key 'p.PRIMARY'
+>>> 0c402552 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> f70af121 s1 SELECT * FROM c1 ORDER BY n
+  error 1146 42S02 Table 'test.c1' doesn't exist
+>>> f0d03410 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 1
+  3 | \N
+  rows 3
+>>> c658277d s1 UPDATE p SET id = 1 WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 97a8596f s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> f809afaa s1 SELECT * FROM c1 ORDER BY n
+  error 1146 42S02 Table 'test.c1' doesn't exist
+>>> 246f8e89 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 1
+  3 | \N
+  rows 3
+>>> 36176508 s1 UPDATE p SET c = 4, a = NULL WHERE id = 3
+  error 1062 23000 Duplicate entry '4' for key 'p.c'
+>>> 96a857dc s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> f909b13d s1 SELECT * FROM c1 ORDER BY n
+  error 1146 42S02 Table 'test.c1' doesn't exist
+>>> 236f8cf6 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 1
+  3 | \N
+  rows 3
+>>> 9c1a472c s1 UPDATE p SET c = 3 WHERE id = 3
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 99a85c95 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> f609ac84 s1 SELECT * FROM c1 ORDER BY n
+  error 1146 42S02 Table 'test.c1' doesn't exist
+>>> 226f8b63 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 1
+  3 | \N
+  rows 3
+>>> 24398593 s1 UPDATE IGNORE p SET b = NULL, c = NULL WHERE id = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 98a85b02 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | \N | \N
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> f709ae17 s1 SELECT * FROM c1 ORDER BY n
+  error 1146 42S02 Table 'test.c1' doesn't exist
+>>> 216f89d0 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 1
+  3 | \N
+  rows 3
+>>> 1fa5617d s1 UPDATE p SET c = NULL, a = 4 WHERE id = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 93a85323 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 4 | \N | \N
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> f409a95e s1 SELECT * FROM c1 ORDER BY n
+  error 1146 42S02 Table 'test.c1' doesn't exist
+>>> 286f94d5 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 1
+  3 | \N
+  rows 3
+>>> 49466c2b s1 DROP TABLE IF EXISTS c1, c2, p
+  ok 0
+  note 1051 Unknown table 'test.c1'
+>>> 2d7263f4 s1 CREATE TABLE p (id INT PRIMARY KEY, a INT, b INT, c INT, KEY c (c), UNIQUE KEY b (b), UNIQUE KEY a (
+  ok 0
+>>> 791847e3 s1 INSERT INTO p VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 3), (4, 4, 4, 4)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> ad53623b s1 CREATE TABLE c1 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (b) )
+  ok 0
+>>> c76252c7 s1 INSERT INTO c1 VALUES (1, 3), (2, 3), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> d043345d s1 CREATE TABLE c2 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (id) )
+  ok 0
+>>> 1957ed7e s1 INSERT INTO c2 VALUES (1, 2), (2, 1), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> ca97a855 s1 UPDATE p SET id = 1, c = 7 WHERE id = 3
+  error 1062 23000 Duplicate entry '1' for key 'p.PRIMARY'
+>>> 92a85190 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> f509aaf1 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 3
+  3 | \N
+  rows 3
+>>> 276f9342 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 1
+  3 | \N
+  rows 3
+>>> 7270ce52 s1 UPDATE p SET a = 1, id = 4 WHERE id = 3
+  error 1062 23000 Duplicate entry '4' for key 'p.PRIMARY'
+>>> 95a85649 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> f209a638 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 3
+  3 | \N
+  rows 3
+>>> 266f91af s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 1
+  3 | \N
+  rows 3
+>>> 58f85307 s1 UPDATE p SET a = 8, c = NULL WHERE id = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 94a854b6 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 8 | 2 | \N
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> f309a7cb s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 3
+  3 | \N
+  rows 3
+>>> 256f901c s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 1
+  3 | \N
+  rows 3
+>>> 32d0b77a s1 UPDATE IGNORE p SET c = 4, b = 1, a = 2 WHERE id = 4
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1062 Duplicate entry '1' for key 'p.b'
+>>> 9fa86607 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 8 | 2 | \N
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> f009a312 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 3
+  3 | \N
+  rows 3
+>>> 2c6f9b21 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 1
+  3 | \N
+  rows 3
+>>> 37025580 s1 UPDATE p SET a = 2, id = 2, c = NULL WHERE id = 1
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c2`, CONSTRAINT `c2_ibfk_1` FOREIGN KEY (`x`) REFERENCES `p` (`id`))
+>>> 9ea86474 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 8 | 2 | \N
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> f109a4a5 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 3
+  3 | \N
+  rows 3
+>>> 2b6f998e s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 1
+  3 | \N
+  rows 3
+>>> 999bca4e s1 UPDATE p SET id = 4, a = 2, b = 1 WHERE id = 2
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c2`, CONSTRAINT `c2_ibfk_1` FOREIGN KEY (`x`) REFERENCES `p` (`id`))
+>>> 11a547e6 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 8 | 2 | \N
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> de0bc553 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 3
+  3 | \N
+  rows 3
+>>> 9e6c7d00 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 1
+  3 | \N
+  rows 3
+>>> b939bc3b s1 UPDATE p SET id = 3, b = 1, a = 2 WHERE id = 4
+  error 1062 23000 Duplicate entry '3' for key 'p.PRIMARY'
+>>> 12a54979 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 8 | 2 | \N
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> dd0bc3c0 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 3
+  3 | \N
+  rows 3
+>>> 9f6c7e93 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 1
+  3 | \N
+  rows 3
+>>> 4a466dbe s1 DROP TABLE IF EXISTS c1, c2, p
+  ok 0
+>>> a53eaa57 s1 CREATE TABLE p (id INT PRIMARY KEY, a INT, b INT, c INT, UNIQUE KEY b (b), UNIQUE KEY a (a), UNIQUE 
+  ok 0
+>>> 7a184976 s1 INSERT INTO p VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 3), (4, 4, 4, 4)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> ae5363ce s1 CREATE TABLE c1 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (b) )
+  ok 0
+>>> 0ee48e25 s1 INSERT INTO c1 VALUES (1, 2), (2, 2), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 57af1cd0 s1 CREATE TABLE c2 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (a) )
+  ok 0
+>>> d7be14c5 s1 INSERT INTO c2 VALUES (1, 1), (2, 3), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 6487824e s1 UPDATE p SET id = 9, a = 8 WHERE id = 1
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c2`, CONSTRAINT `c2_ibfk_1` FOREIGN KEY (`x`) REFERENCES `p` (`a`))
+>>> 0fa544c0 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> e00bc879 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 2
+  3 | \N
+  rows 3
+>>> a06c8026 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 3
+  3 | \N
+  rows 3
+>>> b655b1e3 s1 UPDATE p SET b = 1, c = 2, id = 2 WHERE id = 1
+  error 1062 23000 Duplicate entry '2' for key 'p.PRIMARY'
+>>> 10a54653 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> df0bc6e6 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 2
+  3 | \N
+  rows 3
+>>> a16c81b9 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 3
+  3 | \N
+  rows 3
+>>> 8d2ee191 s1 UPDATE p SET b = NULL WHERE id = 2
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c1`, CONSTRAINT `c1_ibfk_1` FOREIGN KEY (`x`) REFERENCES `p` (`b`))
+>>> 15a54e32 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> e20bcb9f s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 2
+  3 | \N
+  rows 3
+>>> a26c834c s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 3
+  3 | \N
+  rows 3
+>>> abb5144a s1 UPDATE IGNORE p SET c = NULL, b = 2, id = 9 WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1062 Duplicate entry '2' for key 'p.b'
+>>> 16a54fc5 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> e10bca0c s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 2
+  3 | \N
+  rows 3
+>>> a36c84df s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 3
+  3 | \N
+  rows 3
+>>> 2179ff81 s1 UPDATE p SET a = 3, b = 3 WHERE id = 2
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c1`, CONSTRAINT `c1_ibfk_1` FOREIGN KEY (`x`) REFERENCES `p` (`b`))
+>>> 13a54b0c s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> e40bcec5 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 2
+  3 | \N
+  rows 3
+>>> a46c8672 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 3
+  3 | \N
+  rows 3
+>>> 48b121d9 s1 UPDATE p SET id = 2, a = 1 WHERE id = 4
+  error 1062 23000 Duplicate entry '2' for key 'p.PRIMARY'
+>>> 14a54c9f s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> e30bcd32 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 2
+  3 | \N
+  rows 3
+>>> a56c8805 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 3
+  3 | \N
+  rows 3
+>>> 1b197527 s1 UPDATE p SET a = 1, id = 3, c = 2 WHERE id = 3
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c2`, CONSTRAINT `c2_ibfk_1` FOREIGN KEY (`x`) REFERENCES `p` (`a`))
+>>> 19a5547e s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> e60bd1eb s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 2
+  3 | \N
+  rows 3
+>>> a66c8998 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 3
+  3 | \N
+  rows 3
+>>> 4b466f51 s1 DROP TABLE IF EXISTS c1, c2, p
+  ok 0
+>>> fe0e47e7 s1 CREATE TABLE p (id INT PRIMARY KEY, a INT, b INT, c INT, UNIQUE KEY b (b), KEY c (c), UNIQUE KEY ab 
+  ok 0
+>>> 7b184b09 s1 INSERT INTO p VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 3), (4, 4, 4, 4)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 0dffc469 s1 CREATE TABLE c1 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (id) )
+  ok 0
+>>> 8b74d40d s1 INSERT INTO c1 VALUES (1, 2), (2, 4), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> dafd0868 s1 CREATE TABLE c2 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (id) ON UPDATE CASCADE)
+  ok 0
+>>> 30345ef7 s1 INSERT INTO c2 VALUES (1, 1), (2, 4), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 3f317492 s1 UPDATE IGNORE p SET b = NULL, id = 3 WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1062 Duplicate entry '3' for key 'p.PRIMARY'
+>>> 1aa55611 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> e50bd058 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> a76c8b2b s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 4
+  3 | \N
+  rows 3
+>>> 09c58771 s1 UPDATE p SET b = 7 WHERE id = 3
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 2ba3323d s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 7 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 6c045618 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> 30741e9b s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 4
+  3 | \N
+  rows 3
+>>> 2c03e5b4 s1 UPDATE p SET b = 3, c = 4, a = 2 WHERE id = 4
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 2aa330aa s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 7 | 3
+  4 | 2 | 3 | 4
+  rows 4
+>>> 6d0457ab s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> 2f741d08 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 4
+  3 | \N
+  rows 3
+>>> c601bb9c s1 UPDATE p SET c = 3, id = 4 WHERE id = 1
+  error 1062 23000 Duplicate entry '4' for key 'p.PRIMARY'
+>>> 29a32f17 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 7 | 3
+  4 | 2 | 3 | 4
+  rows 4
+>>> 6e04593e s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> 327421c1 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 4
+  3 | \N
+  rows 3
+>>> 792531b0 s1 UPDATE p SET c = 1, a = 4, b = 2 WHERE id = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 28a32d84 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 4 | 2 | 1
+  3 | 3 | 7 | 3
+  4 | 2 | 3 | 4
+  rows 4
+>>> 6f045ad1 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> 3174202e s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 4
+  3 | \N
+  rows 3
+>>> b6151794 s1 UPDATE p SET id = 4 WHERE id = 4
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 27a32bf1 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 4 | 2 | 1
+  3 | 3 | 7 | 3
+  4 | 2 | 3 | 4
+  rows 4
+>>> 70045c64 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> 347424e7 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 4
+  3 | \N
+  rows 3
+>>> 9bcb49c1 s1 UPDATE IGNORE p SET id = 3, b = 7, c = NULL WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1062 Duplicate entry '3' for key 'p.PRIMARY'
+>>> 26a32a5e s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 4 | 2 | 1
+  3 | 3 | 7 | 3
+  4 | 2 | 3 | 4
+  rows 4
+>>> 71045df7 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> 33742354 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 4
+  3 | \N
+  rows 3
+>>> 4446644c s1 DROP TABLE IF EXISTS c1, c2, p
+  ok 0
+>>> 222204c5 s1 CREATE TABLE p (id INT PRIMARY KEY, a INT, b INT, c INT, UNIQUE KEY b (b), UNIQUE KEY ab (a, b), KEY
+  ok 0
+>>> 84185934 s1 INSERT INTO p VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 3), (4, 4, 4, 4)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 8bb27ed3 s1 CREATE TABLE c1 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (b) ON UPDATE SET NULL)
+  ok 0
+>>> 8a74d27a s1 INSERT INTO c1 VALUES (1, 2), (2, 4), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 9c878d38 s1 CREATE TABLE c2 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (id) ON UPDATE RESTRICT)
+  ok 0
+>>> 90cae39f s1 INSERT INTO c2 VALUES (1, 1), (2, 2), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b7a2cc60 s1 UPDATE p SET b = 8, c = 4, id = 9 WHERE id = 2
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c2`, CONSTRAINT `c2_ibfk_1` FOREIGN KEY (`x`) REFERENCES `p` (`id`) ON UPDATE RESTRICT)
+>>> 25a328cb s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 72045f8a s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> 3674280d s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> 1219e725 s1 UPDATE p SET c = 4, id = 1 WHERE id = 4
+  error 1062 23000 Duplicate entry '1' for key 'p.PRIMARY'
+>>> 24a32738 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 7304611d s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> 3574267a s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> dad2704d s1 UPDATE IGNORE p SET b = 1 WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 23a325a5 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 64044980 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> 28741203 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> 33f7d159 s1 UPDATE IGNORE p SET b = 1, a = 2, id = 4 WHERE id = 3
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1062 Duplicate entry '4' for key 'p.PRIMARY'
+>>> 22a32412 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 65044b13 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> 27741070 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> d63e242c s1 UPDATE IGNORE p SET a = 3 WHERE id = 4
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 25a0ea34 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 3 | 4 | 4
+  rows 4
+>>> f20767a1 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> 2a71d692 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> 3252195c s1 UPDATE p SET c = 2, id = 1 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 26a0ebc7 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 2
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 3 | 4 | 4
+  rows 4
+>>> f107660e s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> 2b71d825 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> 8db1fdc2 s1 UPDATE p SET c = 1, b = 7 WHERE id = 3
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 27a0ed5a s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 2
+  2 | 2 | 2 | 2
+  3 | 3 | 7 | 1
+  4 | 3 | 4 | 4
+  rows 4
+>>> f007647b s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> 2871d36c s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> 454665df s1 DROP TABLE IF EXISTS c1, c2, p
+  ok 0
+>>> b3b3fcc5 s1 CREATE TABLE p (id INT PRIMARY KEY, a INT, b INT, c INT, UNIQUE KEY ab (a, b), KEY c (c), UNIQUE KEY
+  ok 0
+>>> 85185ac7 s1 INSERT INTO p VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 3), (4, 4, 4, 4)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 0f1e1d9f s1 CREATE TABLE c1 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (id) ON UPDATE RESTRICT)
+  ok 0
+>>> 561bf22f s1 INSERT INTO c1 VALUES (1, 3), (2, 2), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> e500f984 s1 CREATE TABLE c2 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (c) )
+  error 6125 HY000 Failed to add the foreign key constraint. Missing unique key for constraint 'c2_ibfk_1' in the referenced table 'p'
+>>> 2f345d64 s1 INSERT INTO c2 VALUES (1, 1), (2, 4), (3, NULL)
+  error 1146 42S02 Table 'test.c2' doesn't exist
+>>> c234ba6c s1 UPDATE IGNORE p SET id = 4, a = 1 WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1062 Duplicate entry '4' for key 'p.PRIMARY'
+>>> 28a0eeed s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> ef0762e8 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 2
+  3 | \N
+  rows 3
+>>> 2971d4ff s1 SELECT * FROM c2 ORDER BY n
+  error 1146 42S02 Table 'test.c2' doesn't exist
+>>> ded6ace3 s1 UPDATE p SET b = 4 WHERE id = 4
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 21a0e3e8 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> f6076ded s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 2
+  3 | \N
+  rows 3
+>>> 2671d046 s1 SELECT * FROM c2 ORDER BY n
+  error 1146 42S02 Table 'test.c2' doesn't exist
+>>> f5937b27 s1 UPDATE p SET id = 3 WHERE id = 4
+  error 1062 23000 Duplicate entry '3' for key 'p.PRIMARY'
+>>> 22a0e57b s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> f5076c5a s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 2
+  3 | \N
+  rows 3
+>>> 2771d1d9 s1 SELECT * FROM c2 ORDER BY n
+  error 1146 42S02 Table 'test.c2' doesn't exist
+>>> 778e3068 s1 UPDATE p SET b = NULL, c = NULL WHERE id = 3
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 23a0e70e s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | \N | \N
+  4 | 4 | 4 | 4
+  rows 4
+>>> f4076ac7 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 2
+  3 | \N
+  rows 3
+>>> 2471cd20 s1 SELECT * FROM c2 ORDER BY n
+  error 1146 42S02 Table 'test.c2' doesn't exist
+>>> 76f9fece s1 UPDATE p SET c = 4, id = 1 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 24a0e8a1 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 4
+  2 | 2 | 2 | 2
+  3 | 3 | \N | \N
+  4 | 4 | 4 | 4
+  rows 4
+>>> f3076934 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 2
+  3 | \N
+  rows 3
+>>> 2571ceb3 s1 SELECT * FROM c2 ORDER BY n
+  error 1146 42S02 Table 'test.c2' doesn't exist
+>>> efdcb2b5 s1 UPDATE p SET b = NULL, c = NULL WHERE id = 4
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 1da0dd9c s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 4
+  2 | 2 | 2 | 2
+  3 | 3 | \N | \N
+  4 | 4 | \N | \N
+  rows 4
+>>> ea075b09 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 2
+  3 | \N
+  rows 3
+>>> 3271e32a s1 SELECT * FROM c2 ORDER BY n
+  error 1146 42S02 Table 'test.c2' doesn't exist
+>>> ebffc3e1 s1 UPDATE p SET a = 1, c = 1 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 1ea0df2f s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | \N | \N
+  4 | 4 | \N | \N
+  rows 4
+>>> e9075976 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 2
+  3 | \N
+  rows 3
+>>> 3371e4bd s1 SELECT * FROM c2 ORDER BY n
+  error 1146 42S02 Table 'test.c2' doesn't exist
+>>> be4de01f s1 DROP TABLE IF EXISTS c1, c2, p
+  ok 0
+  note 1051 Unknown table 'test.c2'
+>>> 3cb99da4 s1 CREATE TABLE p (id INT PRIMARY KEY, a INT, b INT, c INT, UNIQUE KEY a (a), UNIQUE KEY c (c))
+  ok 0
+>>> 8e1f24b7 s1 INSERT INTO p VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 3), (4, 4, 4, 4)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 48fda826 s1 CREATE TABLE c1 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (a) )
+  ok 0
+>>> 75f1fa41 s1 INSERT INTO c1 VALUES (1, 3), (2, 1), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 58af1e63 s1 CREATE TABLE c2 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (a) )
+  ok 0
+>>> 60c10a50 s1 INSERT INTO c2 VALUES (1, 3), (2, 1), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 5847e35e s1 UPDATE p SET id = 4 WHERE id = 2
+  error 1062 23000 Duplicate entry '4' for key 'p.PRIMARY'
+>>> 9f9dd8ab s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 701366ee s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 1
+  3 | \N
+  rows 3
+>>> bc79782d s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 1
+  3 | \N
+  rows 3
+>>> f2359f2c s1 UPDATE IGNORE p SET c = 8, b = 4, id = 3 WHERE id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1062 Duplicate entry '3' for key 'p.PRIMARY'
+>>> 9e9dd718 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 71136881 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 1
+  3 | \N
+  rows 3
+>>> bb79769a s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 1
+  3 | \N
+  rows 3
+>>> 9c09313f s1 UPDATE IGNORE p SET id = 2, b = 2 WHERE id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a19ddbd1 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 6e1363c8 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 1
+  3 | \N
+  rows 3
+>>> ba797507 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 1
+  3 | \N
+  rows 3
+>>> 9fe3637d s1 UPDATE p SET id = 2, c = 2, b = NULL WHERE id = 1
+  error 1062 23000 Duplicate entry '2' for key 'p.PRIMARY'
+>>> a09dda3e s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 6f13655b s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 1
+  3 | \N
+  rows 3
+>>> b9797374 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 1
+  3 | \N
+  rows 3
+>>> a981e28a s1 UPDATE IGNORE p SET a = 2 WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1451 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c1`, CONSTRAINT `c1_ibfk_1` FOREIGN KEY (`x`) REFERENCES `p` (`a`))
+>>> a39ddef7 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 74136d3a s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 1
+  3 | \N
+  rows 3
+>>> b87971e1 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 1
+  3 | \N
+  rows 3
+>>> cd4ccada s1 UPDATE p SET a = 4, c = 4 WHERE id = 2
+  error 1062 23000 Duplicate entry '4' for key 'p.a'
+>>> a29ddd64 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 75136ecd s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 1
+  3 | \N
+  rows 3
+>>> b779704e s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 1
+  3 | \N
+  rows 3
+>>> 4989c6eb s1 UPDATE p SET b = 2, id = 4 WHERE id = 4
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> a59de21d s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 2 | 4
+  rows 4
+>>> 72136a14 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 1
+  3 | \N
+  rows 3
+>>> b6796ebb s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 1
+  3 | \N
+  rows 3
+>>> bd4dde8c s1 DROP TABLE IF EXISTS c1, c2, p
+  ok 0
+>>> 6f5d39f2 s1 CREATE TABLE p (id INT PRIMARY KEY, a INT, b INT, c INT, KEY c (c), UNIQUE KEY b (b), UNIQUE KEY ab 
+  ok 0
+>>> 8d1f2324 s1 INSERT INTO p VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 3), (4, 4, 4, 4)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 0cffc2d6 s1 CREATE TABLE c1 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (id) )
+  ok 0
+>>> 8974d0e7 s1 INSERT INTO c1 VALUES (1, 2), (2, 4), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 5daf2642 s1 CREATE TABLE c2 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (a) )
+  error 6125 HY000 Failed to add the foreign key constraint. Missing unique key for constraint 'c2_ibfk_1' in the referenced table 'p'
+>>> 1857ebeb s1 INSERT INTO c2 VALUES (1, 2), (2, 1), (3, NULL)
+  error 1146 42S02 Table 'test.c2' doesn't exist
+>>> 1138e071 s1 UPDATE IGNORE p SET id = 3 WHERE id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1451 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c1`, CONSTRAINT `c1_ibfk_1` FOREIGN KEY (`x`) REFERENCES `p` (`id`))
+>>> a49de08a s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 73136ba7 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> b5796d28 s1 SELECT * FROM c2 ORDER BY n
+  error 1146 42S02 Table 'test.c2' doesn't exist
+>>> 4b0971ce s1 UPDATE IGNORE p SET a = 7, c = 4, b = 4 WHERE id = 4
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 979dcc13 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 7 | 4 | 4
+  rows 4
+>>> 68135a56 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> b4796b95 s1 SELECT * FROM c2 ORDER BY n
+  error 1146 42S02 Table 'test.c2' doesn't exist
+>>> 3cdd8f82 s1 UPDATE IGNORE p SET id = 1, b = 8 WHERE id = 4
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1451 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c1`, CONSTRAINT `c1_ibfk_1` FOREIGN KEY (`x`) REFERENCES `p` (`id`))
+>>> 969dca80 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 7 | 4 | 4
+  rows 4
+>>> 69135be9 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> b3796a02 s1 SELECT * FROM c2 ORDER BY n
+  error 1146 42S02 Table 'test.c2' doesn't exist
+>>> ddd6ab50 s1 UPDATE p SET b = 4 WHERE id = 4
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 999b90a2 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 7 | 4 | 4
+  rows 4
+>>> 7615aef7 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> 367666a4 s1 SELECT * FROM c2 ORDER BY n
+  error 1146 42S02 Table 'test.c2' doesn't exist
+>>> 674d068b s1 UPDATE p SET a = 3, id = 2 WHERE id = 4
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c1`, CONSTRAINT `c1_ibfk_1` FOREIGN KEY (`x`) REFERENCES `p` (`id`))
+>>> 9a9b9235 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 7 | 4 | 4
+  rows 4
+>>> 7515ad64 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> 37766837 s1 SELECT * FROM c2 ORDER BY n
+  error 1146 42S02 Table 'test.c2' doesn't exist
+>>> 9d1975b6 s1 UPDATE IGNORE p SET a = 1, c = 2 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 979b8d7c s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 2
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 7 | 4 | 4
+  rows 4
+>>> 7815b21d s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> 387669ca s1 SELECT * FROM c2 ORDER BY n
+  error 1146 42S02 Table 'test.c2' doesn't exist
+>>> 7a088daf s1 UPDATE IGNORE p SET a = 4, id = 3 WHERE id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1451 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c1`, CONSTRAINT `c1_ibfk_1` FOREIGN KEY (`x`) REFERENCES `p` (`id`))
+>>> 989b8f0f s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 multiple_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 2
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 7 | 4 | 4
+  rows 4
+>>> 7715b08a s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> 39766b5d s1 SELECT * FROM c2 ORDER BY n
+  error 1146 42S02 Table 'test.c2' doesn't exist
+>>> c04de345 s1 DROP TABLE IF EXISTS c1, c2, p
+  ok 0
+  note 1051 Unknown table 'test.c2'
+>>> f5ee134e s1 CREATE TABLE p (id INT PRIMARY KEY, a INT, b INT, c INT, UNIQUE KEY c (c), UNIQUE KEY b (b))
+  ok 0
+>>> 901f27dd s1 INSERT INTO p VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 3), (4, 4, 4, 4)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> f27dcf2d s1 CREATE TABLE c1 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (b) ON UPDATE CASCADE)
+  ok 0
+>>> 571bf3c2 s1 INSERT INTO c1 VALUES (1, 3), (2, 2), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> cd432fa4 s1 CREATE TABLE c2 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (id) )
+  ok 0
+>>> 61c10be3 s1 INSERT INTO c2 VALUES (1, 3), (2, 1), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 6ca24ffb s1 UPDATE p SET c = 7, a = 7 WHERE id = 3
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 959b8a56 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 7 | 3 | 7
+  4 | 4 | 4 | 4
+  rows 4
+>>> 7215a8ab s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 2
+  3 | \N
+  rows 3
+>>> 32766058 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 1
+  3 | \N
+  rows 3
+>>> 9d32e0f6 s1 UPDATE IGNORE p SET a = 7, c = 2, b = NULL WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1062 Duplicate entry '2' for key 'p.c'
+>>> 969b8be9 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 7 | 3 | 7
+  4 | 4 | 4 | 4
+  rows 4
+>>> 7115a718 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 2
+  3 | \N
+  rows 3
+>>> 337661eb s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 1
+  3 | \N
+  rows 3
+>>> 190d7b8a s1 UPDATE p SET a = 3, b = 2, id = 9 WHERE id = 1
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c2`, CONSTRAINT `c2_ibfk_1` FOREIGN KEY (`x`) REFERENCES `p` (`id`))
+>>> 939b8730 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 7 | 3 | 7
+  4 | 4 | 4 | 4
+  rows 4
+>>> 7415abd1 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 2
+  3 | \N
+  rows 3
+>>> 3476637e s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 1
+  3 | \N
+  rows 3
+>>> 43df12c7 s1 UPDATE IGNORE p SET b = 8 WHERE id = 4
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 949b88c3 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 7 | 3 | 7
+  4 | 4 | 8 | 4
+  rows 4
+>>> 7315aa3e s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 2
+  3 | \N
+  rows 3
+>>> 35766511 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 1
+  3 | \N
+  rows 3
+>>> 04fad034 s1 UPDATE IGNORE p SET id = 1 WHERE id = 3
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1451 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c2`, CONSTRAINT `c2_ibfk_1` FOREIGN KEY (`x`) REFERENCES `p` (`id`))
+>>> a19b9d3a s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 7 | 3 | 7
+  4 | 4 | 8 | 4
+  rows 4
+>>> 6e15a25f s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 2
+  3 | \N
+  rows 3
+>>> 2e765a0c s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 1
+  3 | \N
+  rows 3
+>>> f18722aa s1 UPDATE IGNORE p SET a = 2, b = 3, id = 9 WHERE id = 3
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1451 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c2`, CONSTRAINT `c2_ibfk_1` FOREIGN KEY (`x`) REFERENCES `p` (`id`))
+>>> a29b9ecd s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 7 | 3 | 7
+  4 | 4 | 8 | 4
+  rows 4
+>>> 6d15a0cc s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 2
+  3 | \N
+  rows 3
+>>> 2f765b9f s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 1
+  3 | \N
+  rows 3
+>>> d48fcf0b s1 UPDATE IGNORE p SET id = 2, c = 7 WHERE id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1062 Duplicate entry '7' for key 'p.c'
+>>> 93994899 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 7 | 3 | 7
+  4 | 4 | 8 | 4
+  rows 4
+>>> 640ed6dc s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 3
+  2 | 2
+  3 | \N
+  rows 3
+>>> a87dd5df s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 1
+  3 | \N
+  rows 3
+>>> bf4de1b2 s1 DROP TABLE IF EXISTS c1, c2, p
+  ok 0
+>>> 118af7f4 s1 CREATE TABLE p (id INT PRIMARY KEY, a INT, b INT, c INT, UNIQUE KEY ab (a, b), UNIQUE KEY b (b), UNI
+  ok 0
+>>> 8f1f264a s1 INSERT INTO p VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 3), (4, 4, 4, 4)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> a4a6af53 s1 CREATE TABLE c1 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (a) ON UPDATE CASCADE)
+  ok 0
+>>> cb786d86 s1 INSERT INTO c1 VALUES (1, 1), (2, 2), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a16a2bf7 s1 CREATE TABLE c2 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (b) )
+  ok 0
+>>> e754b412 s1 INSERT INTO c2 VALUES (1, 2), (2, 2), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> c5d2739f s1 UPDATE p SET id = 1 WHERE id = 2
+  error 1062 23000 Duplicate entry '1' for key 'p.PRIMARY'
+>>> 92994706 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 650ed86f s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> a77dd44c s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 2
+  3 | \N
+  rows 3
+>>> 839aa25f s1 UPDATE IGNORE p SET b = 2, a = 4 WHERE id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1062 Duplicate entry '4' for key 'p.a'
+>>> 91994573 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 660eda02 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> aa7dd905 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 2
+  3 | \N
+  rows 3
+>>> 488eb78d s1 UPDATE IGNORE p SET id = 4, b = 1, a = 3 WHERE id = 4
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1062 Duplicate entry '1' for key 'p.b'
+>>> 909943e0 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 670edb95 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 2
+  3 | \N
+  rows 3
+>>> a97dd772 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 2
+  3 | \N
+  rows 3
+>>> 80f5a252 s1 UPDATE p SET a = 8 WHERE id = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 97994ee5 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 8 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 600ed090 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 8
+  3 | \N
+  rows 3
+>>> a47dcf93 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 2
+  3 | \N
+  rows 3
+>>> 15406173 s1 UPDATE p SET a = 2, c = 3, b = 2 WHERE id = 1
+  error 1062 23000 Duplicate entry '2' for key 'p.b'
+>>> 96994d52 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 8 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 610ed223 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 8
+  3 | \N
+  rows 3
+>>> a37dce00 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 2
+  3 | \N
+  rows 3
+>>> 8db216e6 s1 UPDATE p SET id = 1, c = 3 WHERE id = 2
+  error 1062 23000 Duplicate entry '1' for key 'p.PRIMARY'
+>>> 95994bbf s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 8 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 620ed3b6 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 8
+  3 | \N
+  rows 3
+>>> a67dd2b9 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 2
+  3 | \N
+  rows 3
+>>> aed0e5dc s1 UPDATE p SET a = 2, c = 8, id = 1 WHERE id = 3
+  error 1062 23000 Duplicate entry '1' for key 'p.PRIMARY'
+>>> 94994a2c s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key multiple_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 8 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 630ed549 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 8
+  3 | \N
+  rows 3
+>>> a57dd126 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 2
+  3 | \N
+  rows 3
+>>> ba4dd9d3 s1 DROP TABLE IF EXISTS c1, c2, p
+  ok 0
+>>> dc60b06a s1 CREATE TABLE p (id INT PRIMARY KEY, a INT, b INT, c INT, UNIQUE KEY c (c), UNIQUE KEY b (b), UNIQUE 
+  ok 0
+>>> 8a1f1e6b s1 INSERT INTO p VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 3), (4, 4, 4, 4)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 1c54b77d s1 CREATE TABLE c1 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (a) ON UPDATE RESTRICT)
+  ok 0
+>>> 3cd91092 s1 INSERT INTO c1 VALUES (1, 1), (2, 4), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a8a64e64 s1 CREATE TABLE c2 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (id) ON UPDATE SET NULL)
+  ok 0
+>>> 7af418e5 s1 INSERT INTO c2 VALUES (1, 2), (2, 4), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 988c1ab2 s1 UPDATE p SET b = 4, c = 4 WHERE id = 1
+  error 1062 23000 Duplicate entry '4' for key 'p.c'
+>>> 9b995531 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 6c0ee374 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 4
+  3 | \N
+  rows 3
+>>> b07de277 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> 56a2e8c1 s1 UPDATE p SET c = 7, b = 1 WHERE id = 2
+  error 1062 23000 Duplicate entry '1' for key 'p.b'
+>>> 9a99539e s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 6d0ee507 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 4
+  3 | \N
+  rows 3
+>>> af7de0e4 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> 8942f107 s1 UPDATE p SET b = 2, id = 9 WHERE id = 3
+  error 1062 23000 Duplicate entry '2' for key 'p.b'
+>>> 8d970090 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 6a111ee5 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 4
+  3 | \N
+  rows 3
+>>> a27b8dd6 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> eb7f6c1e s1 UPDATE p SET a = 3 WHERE id = 3
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 8e970223 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 69111d52 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 4
+  3 | \N
+  rows 3
+>>> a37b8f69 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> a02fb274 s1 UPDATE p SET b = 2, a = 4 WHERE id = 3
+  error 1062 23000 Duplicate entry '2' for key 'p.b'
+>>> 8f9703b6 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 68111bbf s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 4
+  3 | \N
+  rows 3
+>>> a07b8ab0 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> c5ecea91 s1 UPDATE p SET id = 9 WHERE id = 4
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 90970549 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  9 | 4 | 4 | 4
+  rows 4
+>>> 67111a2c s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 4
+  3 | \N
+  rows 3
+>>> a17b8c43 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | \N
+  3 | \N
+  rows 3
+>>> a2b1e0bf s1 UPDATE p SET a = 8, id = 3, c = 8 WHERE id = 4
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 919706dc s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 unique_key part_key from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  9 | 4 | 4 | 4
+  rows 4
+>>> 66111899 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 1
+  2 | 4
+  3 | \N
+  rows 3
+>>> a67b9422 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 2
+  2 | \N
+  3 | \N
+  rows 3
+>>> b94dd840 s1 DROP TABLE IF EXISTS c1, c2, p
+  ok 0
+>>> 6042aa5b s1 CREATE TABLE p (id INT PRIMARY KEY, a INT, b INT, c INT, UNIQUE KEY c (c), UNIQUE KEY a (a))
+  ok 0
+>>> 891f1cd8 s1 INSERT INTO p VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 3), (4, 4, 4, 4)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 0bffc143 s1 CREATE TABLE c1 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (id) )
+  ok 0
+>>> 8874cf54 s1 INSERT INTO c1 VALUES (1, 2), (2, 4), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 9d878ecb s1 CREATE TABLE c2 (n INT, x INT, FOREIGN KEY (x) REFERENCES p (id) ON UPDATE RESTRICT)
+  ok 0
+>>> d159b40a s1 INSERT INTO c2 VALUES (1, 3), (2, 4), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 53be94df s1 UPDATE p SET a = 1, b = 7 WHERE id = 2
+  error 1062 23000 Duplicate entry '1' for key 'p.a'
+>>> 9297086f s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 65111706 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> a77b95b5 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 4
+  3 | \N
+  rows 3
+>>> 3496cc25 s1 UPDATE IGNORE p SET id = 2 WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1062 Duplicate entry '2' for key 'p.PRIMARY'
+>>> 93970a02 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 64111573 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> a47b90fc s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 4
+  3 | \N
+  rows 3
+>>> f13d8ecf s1 UPDATE IGNORE p SET id = 9, b = 7 WHERE id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1451 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c1`, CONSTRAINT `c1_ibfk_1` FOREIGN KEY (`x`) REFERENCES `p` (`id`))
+>>> 94970b95 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 631113e0 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> a57b928f s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 4
+  3 | \N
+  rows 3
+>>> 3b5f769b s1 UPDATE p SET id = 9, b = 2, c = 3 WHERE id = 4
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c1`, CONSTRAINT `c1_ibfk_1` FOREIGN KEY (`x`) REFERENCES `p` (`id`))
+>>> 95970d28 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 72112b7d s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> aa7b9a6e s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 4
+  3 | \N
+  rows 3
+>>> d7f7c481 s1 UPDATE p SET a = 4, c = 1, id = 3 WHERE id = 3
+  error 1062 23000 Duplicate entry '1' for key 'p.c'
+>>> 96970ebb s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | 3 | 3 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> 711129ea s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> ab7b9c01 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 4
+  3 | \N
+  rows 3
+>>> f3bdb3bd s1 UPDATE p SET b = 4, a = NULL WHERE id = 3
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> a7bbfa57 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 2 | 2 | 2
+  3 | \N | 4 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> e7f60ec2 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> 34832f71 s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 4
+  3 | \N
+  rows 3
+>>> 445651d5 s1 UPDATE p SET a = 7 WHERE id = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> a6bbf8c4 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 unique_key part_key from test.p
+# b long(11) charset 63 from test.p
+# c long(11) charset 63 unique_key part_key from test.p
+  = id | a | b | c
+  1 | 1 | 1 | 1
+  2 | 7 | 2 | 2
+  3 | \N | 4 | 3
+  4 | 4 | 4 | 4
+  rows 4
+>>> e8f61055 s1 SELECT * FROM c1 ORDER BY n
+# n long(11) charset 63 from test.c1
+# x long(11) charset 63 multiple_key part_key from test.c1
+  = n | x
+  1 | 2
+  2 | 4
+  3 | \N
+  rows 3
+>>> 33832dde s1 SELECT * FROM c2 ORDER BY n
+# n long(11) charset 63 from test.c2
+# x long(11) charset 63 multiple_key part_key from test.c2
+  = n | x
+  1 | 3
+  2 | 4
+  3 | \N
+  rows 3

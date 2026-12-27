@@ -136,7 +136,8 @@ fn change(d: &mut Dice, new: u64) -> Vec<String> {
         // Two rows change their unique values.
         14 => both(format!("UPDATE @@ SET u = -u WHERE id IN ({id}, {})", id + 1)),
         15 => vec![format!("UPDATE t SET a = 0 WHERE id = {id}"), "ROLLBACK".into()],
-        _ => both(format!("INSERT INTO @@ (id, a, b, u, d) SELECT id + {new}, a, b, u + {new}, d FROM s WHERE id BETWEEN {id} AND {}", id + 3)),
+        // (Locked: at READ COMMITTED somebody may change them between the one and the other.)
+        _ => both(format!("INSERT INTO @@ (id, a, b, u, d) SELECT id + {new}, a, b, u + {new}, d FROM s WHERE id BETWEEN {id} AND {} FOR SHARE", id + 3)),
     }
 }
 
