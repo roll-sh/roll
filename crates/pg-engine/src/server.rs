@@ -3008,12 +3008,11 @@ fn simple_batch(
         // raises as it runs.)
         send_notices(c, s);
         s.set_ps(p);
-        let mut out = streamed(c, s, &[], true, |s| s.execute(p));
-        if out.is_ok()
-            && let Err(e) = s.drop_unnamed_portal()
-        {
-            out = Err(e);
-        }
+        // (Its portal takes the place of the unnamed one that was bound before it runs: what that read isn't in use any more.)
+        let mut out = match s.drop_unnamed_portal() {
+            Ok(()) => streamed(c, s, &[], true, |s| s.execute(p)),
+            Err(e) => Err(e),
+        };
         // Like Postgres, an implicit transaction commits before the last command tag goes out,
         // so deferred constraint failures replace it.
         if i + 1 == stmts.len()
