@@ -1689,6 +1689,12 @@ fn hides_mysql(b: &Value) -> bool {
     statements_in(b).any(|s| s.contains("/*!"))
 }
 
+/// SQL that deletes may write as well ([`Row::raises`]): the word that says so can be in one of several
+/// statements, or only in a value (`INSERT INTO t VALUES ('drop')`).
+fn sql_writes_too(_: &[u8]) -> Option<Action> {
+    Some(Action::Write)
+}
+
 /// A token or user with full access writes, and may drop: making one needs `write` beside the
 /// `reveal` of the credential.
 fn full_access_writes(b: &Value) -> Vec<Action> {
@@ -2757,7 +2763,7 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/sqlite/databases/{id}/query", "sqlite", Act::Body(sqlite_action), one(PG, "sqlite-database"))
         .redacts_body(&["sql", "params", "statements"])
         .reads_with("read_only", "`roll sqlite query --read-only`, the sqlite_query tool, or `\"read_only\": true` in the body")
-        .raises(Action::Write),
+        .also_by(sql_writes_too),
     row("GET", "/v1/sqlite/databases/{id}/schema", "sqlite", R, one(PG, "sqlite-database")),
     row("GET", "/v1/sqlite/databases/{id}/dump", "sqlite", R, one(PG, "sqlite-database")),
     // SQL text can drop tables: sqlite asks for `delete` beside it (a file only goes into an empty database).
@@ -2783,7 +2789,7 @@ static ROWS: &[Row] = &[
         .redacts_body(&["sql", "params", "statements"])
         .capable(&[Action::Admin])
         .reads_with("read_only", "`roll mysql query --read-only`, the mysql_query tool, or `\"read_only\": true` in the body")
-        .raises(Action::Write),
+        .also_by(sql_writes_too),
     row("GET", "/v1/mysql/databases/{id}/schema", "mysql", R, one(PG, "mysql-database")),
     // ── NoSQL ──
     row("GET", "/v1/nosql", "nosql", R, Tgt::AnyGrant),
@@ -4480,6 +4486,9 @@ mod tests {
             ("POST", "/v1/redis/databases/{id}/command", r#"{"command":["MIGRATE","h","6379","k","0","9"]}"#, Some(Action::Delete)),
             ("POST", "/v1/nosql/databases/{id}/cql", r#"{"query":"insert into t (a) values (1); drop table u"}"#, Some(Action::Write)),
             ("POST", "/v1/nosql/databases/{id}/cql", r#"{"query":"drop table u"}"#, None),
+            ("POST", "/v1/sqlite/databases/{id}/query", r#"{"sql":"insert into t values ('drop')"}"#, Some(Action::Write)),
+            ("POST", "/v1/mysql/databases/{id}/query", r#"{"sql":"insert into t values ('call')"}"#, Some(Action::Write)),
+            ("POST", "/v1/mysql/databases/{id}/query", r#"{"sql":"drop table t","read_only":true}"#, None),
             ("POST", "/v1/nosql/databases/{id}/cql", r#"{"query":"list roles"}"#, None),
             ("POST", "/v1/nosql/databases/{id}/cql", r#"{"query":"grant select on t to r"}"#, Some(Action::Write)),
             ("POST", "/v1/code/agents/{owner}/bots/{handle}/memory", r#"{"text":"x"}"#, Some(Action::Write)),

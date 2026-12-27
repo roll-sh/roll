@@ -834,7 +834,7 @@ first, so they can't hide what runs, and anything that makes or changes credenti
   `CLIENT`, `SLOWLOG`, `BGSAVE`, `CLUSTER`, `RESTORE` and the like), are `admin`; the rest `write`.
 - roll sqlite and roll mysql SQL: `read_only: true` is `read` (the database itself refuses to
   write); a statement with the word `DROP` anywhere in it is `delete`, and for MySQL `TRUNCATE`,
-  `PREPARE`, `EXECUTE`, `CALL` or a comment it runs (`/*!`) too; the rest `write`. Making or changing
+  `PREPARE`, `EXECUTE`, `CALL` or a comment it runs (`/*!`) too, and needs `write` beside it; the rest `write`. Making or changing
   MySQL's users and their privileges is `admin` too, which the database asks for itself (SQLite has
   none). A token or user with full access needs `write` beside `reveal` to make.
 - NoSQL CQL: `SELECT` is `read`, `DROP` and `TRUNCATE` are `delete`, the rest `write`; making or
