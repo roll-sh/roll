@@ -5,6 +5,7 @@ use super::super::{FN_ARGS, NO_INDENT, RTABLES, STD};
 use super::{Nest, Nested, ViewLevel, Views, column_names, from_slots, merged_columns};
 use crate::catalog::{Function, Table, quote_ident};
 use crate::exec::ExecCtx;
+use crate::exec::scan::{NUM_SYS_COLS, SYS_COLS};
 use crate::sql::binder::{Binder, Clause, Level, Scope, ast, table_rel};
 use crate::sql::expr::Expr;
 use crate::types::DataType;
@@ -449,6 +450,7 @@ impl Views<'_, '_, '_> {
                 Expr::Col(i, _) => Some(i + 1),
                 _ => None,
             })
+            .chain(scope.rels.iter().filter_map(|r| r.sys_col).map(|p| p + NUM_SYS_COLS))
             .max()
             .unwrap_or(0);
         let n = t.columns.len();
@@ -468,7 +470,7 @@ impl Views<'_, '_, '_> {
             if !on {
                 continue;
             }
-            let at = width + k * n;
+            let at = width + k * (n + NUM_SYS_COLS);
             let mut r = table_rel(t, &name, None);
             for c in &mut r.cols {
                 c.expr = c.expr.clone().shift_cols(at as isize);
@@ -482,11 +484,13 @@ impl Views<'_, '_, '_> {
                     ));
                 }
             }
+            r.sys_col = Some(at + n);
+            extra.extend(SYS_COLS.iter().enumerate().map(|(i, (c, _))| (at + n + i, format!("{}.{c}", quote_ident(&name)))));
             // (Not part of `*`, nor read unqualified.)
             r.qualified_only = true;
             rels.push(r);
         }
-        let action = width + 2 * n;
+        let action = width + 2 * (n + NUM_SYS_COLS);
         extra.push((action, "MERGE_ACTION()".to_string()));
         let lvl = self.b.levels.len() - 1;
         let saved = std::mem::replace(&mut self.b.level().scope, Scope { rels });
@@ -612,7 +616,9 @@ impl Views<'_, '_, '_> {
         };
         // ON CONFLICT: the arbiter, and DO UPDATE's assignments over the target and EXCLUDED.
         let width = t.columns.len();
-        let rel = table_rel(&t, &refname, None);
+        let mut rel = table_rel(&t, &refname, None);
+        // (Behind EXCLUDED, which has none.)
+        rel.sys_col = Some(2 * width);
         let excluded = Scope {
             rels: vec![table_rel(&t, "excluded", None)],
         }

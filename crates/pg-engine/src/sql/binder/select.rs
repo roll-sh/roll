@@ -5129,7 +5129,8 @@ impl Binder<'_, '_> {
                         implicit_schema.clone()
                     },
                 );
-                let mut sys = self.want_sys || self.virtual_reads_tableoid(&t);
+                // (To be printed: `column_names` has a name for each.)
+                let mut sys = self.want_sys || self.deparse || self.virtual_reads_tableoid(&t);
                 self.virtual_columns(&t, &mut rel, sys.then_some(t.columns.len()))?;
                 rel.src = Some(rv.location);
                 if implicit {
@@ -5276,7 +5277,7 @@ impl Binder<'_, '_> {
                     .map(|(n, t)| OutCol::new(n.clone(), t.clone()))
                     .collect();
                 // (A materialized view's rows have system columns: its storage's.)
-                let mat_sys = v.storage.is_some() && self.want_sys;
+                let mat_sys = v.storage.is_some() && (self.want_sys || self.deparse);
                 let plan = match &v.storage {
                     Some(t) => {
                         for (c, tc) in cols.iter_mut().zip(&t.columns) {

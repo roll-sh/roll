@@ -1065,10 +1065,12 @@ impl Binder<'_, '_> {
                 return Err(with_pos(Error::new(code::INVALID_COLUMN_REFERENCE, msg), loc));
             }
             if found.is_none()
-                && let Some((e, u)) = Self::system_column(scope, qual, col, loc)?
+                && let Some((e, u, at)) = Self::system_column(scope, qual, col, loc, self.deparse)?
             {
                 found = Some(e);
                 used = u;
+                // (A stored text's: a RENAME of the table finds it.)
+                hit = at.or(hit);
                 of_target = scope.rels.iter().any(|r| r.target && r.table.as_ref().is_some_and(|t| t.oid == u.0) && qual.is_none_or(|q| Self::rel_matches(r, q)));
             }
             if found.is_some()
@@ -1188,7 +1190,8 @@ impl Binder<'_, '_> {
         qual: Option<&[&str]>,
         col: &str,
         loc: i32,
-    ) -> Result<Option<(Expr, (u32, i16))>> {
+        printed: bool,
+    ) -> Result<Option<(Expr, (u32, i16), Option<(Option<i32>, String)>)>> {
         let sys = crate::exec::scan::SYS_COLS
             .iter()
             .position(|(n, _)| *n == col);
@@ -1209,8 +1212,8 @@ impl Binder<'_, '_> {
                 (None, Some(o)) => o,
                 _ => continue,
             };
-            // (A materialized view's scan has them too, `sys_table` its oid.)
-            let scanned = r.table.is_some() || r.sys_col.is_some() && col != "tableoid";
+            // (A materialized view's scan has them too, `sys_table` its oid: its tableoid is that, but `printed` its name.)
+            let scanned = r.table.is_some() || r.sys_col.is_some() && (printed || col != "tableoid");
             let e = match (sys, r.sys_col) {
                 (Some(i), Some(p)) if scanned => {
                     Expr::Col(p + i, crate::exec::scan::SYS_COLS[i].1.clone())
@@ -1238,7 +1241,8 @@ impl Binder<'_, '_> {
             }
             // (Its attnum: ctid -1 … tableoid -6.)
             let attnum = -(sys.unwrap_or(5) as i16 + 1);
-            found = Some((e, (if r.table.is_some() || r.sys_col.is_some() { oid } else { 0 }, attnum)));
+            let at = r.table.is_some().then(|| (r.cols.iter().find_map(|c| c.src).or(r.src), r.alias.clone()));
+            found = Some((e, (if r.table.is_some() || r.sys_col.is_some() { oid } else { 0 }, attnum), at));
         }
         Ok(found)
     }

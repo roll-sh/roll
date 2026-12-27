@@ -303,19 +303,14 @@ pub(super) fn stored_expr_query(
     b.deparse = true;
     let mut lvl = Level::new();
     lvl.barrier = true;
-    lvl.scope = crate::sql::binder::Scope {
-        rels: vec![crate::sql::binder::table_rel(table, &table.name, None)],
-    };
+    let mut rel = crate::sql::binder::table_rel(table, &table.name, None);
+    rel.sys_col = Some(table.columns.len());
+    let (cols, qual) = [false, true].map(|q| column_names(&crate::sql::binder::Scope { rels: vec![rel.clone()] }, std::slice::from_ref(&table.name), q).0).into();
+    lvl.scope = crate::sql::binder::Scope { rels: vec![rel] };
     b.levels.push(lvl);
     let e = b
         .in_clause(Clause::Where, |b| b.bind_expr(node))
         .ok()?;
-    let cols: Vec<String> = table.columns.iter().map(|c| quote_ident(&c.name)).collect();
-    let qual: Vec<String> = table
-        .columns
-        .iter()
-        .map(|c| format!("{}.{}", quote_ident(&table.name), quote_ident(&c.name)))
-        .collect();
     let mut v = Views {
         b: &mut b,
         ctx,
@@ -1402,19 +1397,18 @@ fn column_names(
         if refname.is_empty() {
             continue;
         }
-        for c in r.cols.iter().filter(|c| !c.hidden) {
-            if let Expr::Col(i, _) = c.expr {
-                if cols.len() <= i {
-                    cols.resize(i + 1, String::new());
-                    qual.resize(i + 1, String::new());
-                }
-                qual[i] = format!("{}.{}", quote_ident(refname), quote_ident(&c.name));
-                cols[i] = if prefix {
-                    qual[i].clone()
-                } else {
-                    quote_ident(&c.name)
-                };
+        let own = r.cols.iter().filter(|c| !c.hidden).filter_map(|c| match c.expr {
+            Expr::Col(i, _) => Some((i, c.name.as_str())),
+            _ => None,
+        });
+        let sys = r.sys_col.into_iter().flat_map(|p| crate::exec::scan::SYS_COLS.iter().enumerate().map(move |(i, (n, _))| (p + i, *n)));
+        for (i, name) in own.chain(sys) {
+            if cols.len() <= i {
+                cols.resize(i + 1, String::new());
+                qual.resize(i + 1, String::new());
             }
+            qual[i] = format!("{}.{}", quote_ident(refname), quote_ident(name));
+            cols[i] = if prefix { qual[i].clone() } else { quote_ident(name) };
         }
     }
     (cols, qual)

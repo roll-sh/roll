@@ -2470,6 +2470,12 @@ fn mark_target(n: &mut Node, at: &[i32], of: &dyn Fn(&str) -> bool, column: &dyn
         c.location = TARGET;
         let col = last.as_ref().and_then(ast::sval).and_then(column);
         let quals = c.fields.len() - 1;
+        // (Its tableoid, ctid ..: they have the same name everywhere, and are no row of that name.)
+        let sys = quals == 0 && last.as_ref().and_then(ast::sval).is_some_and(|n| crate::exec::scan::SYS_COLS.iter().any(|(s, _)| *s == n));
+        if sys {
+            c.fields.insert(0, name(TARGET_NAME));
+            return;
+        }
         if let (true, Some(col), Some(l)) = (quals > 0 || col.is_some(), col, c.fields.last_mut()) {
             *l = name(&col);
         } else if quals == 0 {
@@ -2562,7 +2568,12 @@ impl Binder<'_, '_> {
         };
         let saved = std::mem::replace(&mut self.written_through, through.unwrap_or_default());
         self.rule_events.push((oid, tg.event));
+        // (The views' conditions are in it now, or asked beside it: they may name a system column, whatever the statement did.)
+        let asked = self.want_sys;
+        self.names_sys(&n2, None);
+        self.written_through.barriers.clone().iter().for_each(|c| self.names_sys(c, None));
         let r = crate::stack::guard(|| self.rewrite(&n2, src));
+        self.want_sys = asked;
         self.rule_events.pop();
         self.written_through = saved;
         r.transpose()

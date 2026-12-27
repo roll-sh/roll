@@ -1791,6 +1791,8 @@ impl<'b, 'a> Binder<'b, 'a> {
 
     /// Bind a scalar expression with no FROM (defaults, CALL arguments).
     pub fn bind_scalar(&mut self, n: &pb::Node, clause: Clause) -> Result<Expr> {
+        // (Its sub-selects: a PL/pgSQL expression is bound by this, not as a statement.)
+        self.names_sys(n, None);
         self.in_clause(clause, |b| b.bind_expr(n))
     }
 
