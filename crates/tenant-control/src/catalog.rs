@@ -370,12 +370,6 @@ impl Catalog {
         Ok(())
     }
 
-    /// `account`'s databases go back as far as was asked for.
-    pub(crate) fn uncrowd(&self, account: &str) -> Result<()> {
-        self.db.execute("DELETE FROM crowded WHERE account = ?1", [account])?;
-        Ok(())
-    }
-
     /// A collection that began at `began` ended, and has more to do at `next_ms`. `all`: it left nothing
     /// alone that it should have looked at.
     pub(crate) fn collected(&self, began: i64, next_ms: Option<i64>, all: bool) -> Result<()> {

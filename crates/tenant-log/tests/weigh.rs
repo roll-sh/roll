@@ -46,13 +46,15 @@ async fn what_weigh_says_is_what_is_stored_then() {
         let id = format!("kv/{i}");
         let key = format!("dblog/t/{id}/manifest.json");
         let before = b.objects().get(&key).await.unwrap();
-        let all = log.weigh(&id, &keeps).await.unwrap();
+        let (has, all) = log.weigh(&id, &keeps).await.unwrap();
+        assert_eq!(has, HOUR * 1000);
         assert!(all.is_sorted(), "{all:?}");
         assert_eq!(b.objects().get(&key).await.unwrap(), before, "it writes nothing");
         // (But for the digits of the retention, which is in the manifest.)
         assert!(all.last().unwrap().abs_diff(log.stored_bytes(&id).await.unwrap().0) < 10);
         said.push(all[i]);
         log.set_retention(&id, *keep).await.unwrap();
+        assert_eq!(log.weigh(&id, &[]).await.unwrap(), (*keep, vec![]));
     }
     log.flush().await.unwrap();
     assert_eq!(log.collect_garbage().await.unwrap().held, Vec::<String>::new());

@@ -37,7 +37,8 @@ pub enum End {
 
 /// What a statement ends with whose connection somebody killed. No client gets to see it.
 pub(crate) const CONNECTION_KILLED: u16 = 1927;
-/// How long a client may take to send one command, from its first byte to its last.
+/// How long a client may take to send one command, from its first byte to its last. (Longer if it is long:
+/// [`crate::io::Input::recv`].)
 const PATIENCE: Duration = Duration::from_secs(120);
 /// A session that couldn't sleep, its transaction being open, is asked again after this long.
 const AGAIN: Duration = Duration::from_secs(1);
@@ -221,7 +222,7 @@ impl<E: Engine> Node<E> {
         };
         wire.input.get_mut().share = Some(entry.of.memory());
         wire.output.share = Some(entry.of.memory());
-        let mut settings = Settings { wait_timeout: Duration::from_secs(28_800), net_write_timeout: Duration::from_secs(60), max_allowed_packet: 64 << 20, status: status::AUTOCOMMIT };
+        let mut settings = Settings { wait_timeout: Duration::from_secs(28_800), net_read_timeout: crate::io::QUIET, net_write_timeout: Duration::from_secs(60), max_allowed_packet: 64 << 20, status: status::AUTOCOMMIT };
         let (mut known, mut forgotten) = (HashMap::new(), Vec::new());
         let life = match session {
             Rest::New { charset, schema, attributes } => Life::New { charset, schema, attributes },
@@ -237,6 +238,7 @@ impl<E: Engine> Node<E> {
                 Life::Asleep(asleep)
             }
         };
+        wire.input.get_mut().quiet = settings.net_read_timeout.max(Duration::from_secs(1));
         Some(Box::new(Conn { life, node: self, entry, db, user, peer, tls, host, account, most, max_connections, capabilities, zstd_level, wire, settings, statements: known, long: HashMap::new(), forgotten, first: command, stamp, used: Instant::now() }))
     }
 }
@@ -521,6 +523,7 @@ impl<E: Engine> Conn<E> {
     fn obey(&mut self, settings: Settings) {
         self.settings = settings;
         self.wire.output.patience = settings.net_write_timeout.max(Duration::from_secs(1));
+        self.wire.input.get_mut().quiet = settings.net_read_timeout.max(Duration::from_secs(1));
     }
 
     async fn command(&mut self) -> Next {
@@ -529,7 +532,7 @@ impl<E: Engine> Conn<E> {
         let max = self.settings.max_allowed_packet.max(16 << 10);
         let payload = tokio::select! {
             biased;
-            p = input.recv(max, Instant::now() + PATIENCE, Some(self.node.cfg.turn)) => p,
+            p = input.recv(max, Instant::now() + PATIENCE.max(input.quiet), Some(self.node.cfg.turn)) => p,
             _ = self.entry.handle.close.cancelled() => return Next::Close(None),
         };
         self.wire.output.answer(input.packets.seq, input.frames);

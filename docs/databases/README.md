@@ -574,13 +574,21 @@ roll's own accounts have no limit, and neither has a rolld without billing.
 - **Stored** is their data as it is now, so deleting data helps at once too. Neither their history counts, which is
   there for days whatever is deleted, nor what a branch shares with where it came from. It is known when a database
   closes; while it is open, what it has grown by since then counts.
-- **All of it together** (history, and the trash) may be ten times as much stored, three times on the free plan. Past
-  that **history gets shorter from its old end**, for all of the account's databases alike: 14 days, 7, 5, 3, 2, 1, then
-  hours, the first with which it fits (`crates/tenant-control/src/history.rs`). Nothing is refused for it, and it gets
-  longer again when there is room. Housekeeping does it, every hour; the space is free after a collection of garbage. The
-  database says `history_ms`, and its page how far back it goes now and why.
-- What is in the trash stays for all of its days. Where it alone is past that bound, new databases and branches are
-  refused until some of it is over, and nothing else.
+- **All of it together** (history, and the trash) may be ten times as much stored, three times on the free plan. Past that
+  **new databases and branches are refused** until some of it is over, and nothing else: no write, no restore. What is in
+  the trash stays for all of its days, and history for as long as it was set to.
+- **Not switched on: a shorter history past that bound** (`Cuts::NOW` in `crates/tenant-control/src/history.rs`). What is
+  cut is gone for good, and it is somebody's way back, so it stays off until a review has read it again. Its rules are
+  proposed:
+  - **The last day always stays**, for every plan, whatever is stored.
+  - **Seven days pass first**, from when the account was found past its bound: because its plan got smaller, or because it
+    stores more by itself. From the first day a database says when its history gets shorter and how far it goes back
+    then (`shorter`). If there is room again before, nothing happened.
+  - Then all of its databases go back 14 days at most, or 7, 5, 3, 2 or 1: the first with which the account is below its
+    bound. If none gets it there, nothing is cut.
+  - A database in the trash keeps its whole history for its seven days.
+  - Once there is room, or somebody else pays, a database keeps as much as it is set to again. What was cut doesn't come
+    back.
 - SQLite keeps the pages of what was deleted for what comes next, and is as large as before: the same database goes on
   in them. `VACUUM` gives them back to the account's others.
 - Past either, a new database or a branch is refused with 409 `limit_reached`, which says which limit and which
