@@ -42342,7 +42342,8 @@ Golden a365_with_fails.
 - **A set-returning one in FROM runs to its end once its first row is asked for** (ExecMakeTableFunctionResult's tuplestore; `ContextNode::whole`, on disk past work_mem): under a LIMIT, an EXISTS or a cursor it stopped with them, so that what it writes, and an error in a later row, was missing.
   One whose body is put in place of its call (STABLE, IMMUTABLE) is read as far as it is needed, now also where the call stands alone: the one row of no columns beside it is no join.
 - **In a select list it runs row by row** (fmgr_sql's lazyEval; `Set::Lazy`), begun when its first row is computed, after the calls before it: it ran to its end. One that writes itself (INSERT .. RETURNING) runs to its end there too.
-- Open: the last of several statements runs to its end in a select list (18.6: row by row), and for a function that gives no set (18.6: its first row).
+- Open: in a select list these run to their end, in 18.6 row by row: the last of several statements, a function with a SET clause, one that calls itself in a UNION ALL; of a function that gives no set 18.6 reads the last statement's first row. `FROM f() WITH ORDINALITY LIMIT 0` runs a STABLE body.
+  DROP, TRUNCATE and ALTER of a table a body read half still scans go through (18.6: 55006).
 Golden a365_set_functions.
 
 ## What is computed once, and what a plan run again keeps (agent 365, cand/a365-46, 2026-12-27)
