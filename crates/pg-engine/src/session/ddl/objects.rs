@@ -1385,7 +1385,10 @@ impl Ddl<'_, '_> {
         }
         let oid = match oid {
             Some(o) => o,
-            None => self.cat.alloc_oid(),
+            None => {
+                self.no_type_named(schema, &name)?;
+                self.cat.alloc_oid()
+            }
         };
         let names: Vec<String> = cols.iter().map(|c| c.0.clone()).collect();
         let query = self.store_view_query(q, &bq.cols, &names)?;
@@ -2053,6 +2056,7 @@ impl Ddl<'_, '_> {
                 format!("relation \"{name}\" already exists"),
             ));
         }
+        self.no_type_named(schema, &name)?;
         let mut sq = Sequence {
             oid: self.cat.alloc_oid(),
             schema,
@@ -2744,6 +2748,16 @@ impl Ddl<'_, '_> {
         }
         let at = if moved { format!(" in schema \"{}\"", self.cat.schema_name(schema)) } else { String::new() };
         Err(Error::new(code::DUPLICATE_OBJECT, format!("type \"{name}\" already exists{at}")))
+    }
+
+    /// heap_create_with_catalog's look for a type called as relation `name`, which is to be made: a table and a view have a
+    /// type of the name. (An array type gives way, and a shell type isn't one yet.)
+    pub(super) fn no_type_named(&self, schema: u32, name: &str) -> Result<()> {
+        match self.cat.type_by_name(Some(schema), name, &[]) {
+            Some(t) if !self.cat.base_types.get(&t).is_some_and(|b| b.is_shell()) => Err(Error::new(code::DUPLICATE_OBJECT, format!("type \"{name}\" already exists"))
+                .hint("A relation has an associated type of the same name, so you must use a name that doesn't conflict with any existing type.")),
+            _ => Ok(()),
+        }
     }
 
     /// Schema and name for a new type; errors if a type of that name exists (a table's or a
