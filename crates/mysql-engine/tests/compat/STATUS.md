@@ -10,17 +10,17 @@ In capitals: rows that are wrong.
 
 | applications | scripts | statements | cause | for example |
 | ---: | ---: | ---: | --- | --- |
-| 8 | 19 | 63 | answer: VALUES | apps/django: `SELECT VERSION(), @@sql_mode, @@default_storage_engine, @@sql_auto_is_null, @@lower_case_table_names, CONVERT_` |
+| 8 | 20 | 68 | answer: VALUES | apps/django: `SELECT VERSION(), @@sql_mode, @@default_storage_engine, @@sql_auto_is_null, @@lower_case_table_names, CONVERT_` |
 | 8 | 12 | 29 | column definitions: extra not_null, length of var_string | apps/jdbc: `SELECT @@session.transaction_isolation` |
 | 6 | 12 | 23 | column definitions: length of var_string | apps/django: `SELECT engine FROM information_schema.tables WHERE table_name = 'auth_permission' AND table_schema = DATABASE(` |
 | 6 | 7 | 8 | answer: no warning 1681 | apps/jdbc: `CREATE TABLE drivers_java.types (id INT AUTO_INCREMENT PRIMARY KEY, ti TINYINT, b1 TINYINT(1), sm SMALLINT, md` |
-| 5 | 9 | 35 | column definitions: length of var_string, type blob is var_string, type string is var_string | apps/nodeorms: `show columns from `k`` |
+| 5 | 10 | 36 | column definitions: length of var_string, type blob is var_string, type string is var_string | apps/nodeorms: `show columns from `k`` |
 | 5 | 8 | 13 | column definitions: extra no_default_value | apps/django: `SELECT kc.`constraint_name`, kc.`column_name`, kc.`referenced_table_name`, kc.`referenced_column_name`, c.`con` |
-| 5 | 5 | 9 | column definitions: extra not_null, length of longlong | apps/jdbc: `SELECT @@session.transaction_read_only` |
-| 4 | 8 | 25 | answer: HOW MANY ROWS | apps/pma: `SELECT `CHARACTER_SET_NAME` AS `Charset`, `DEFAULT_COLLATE_NAME` AS `Default collation`, `DESCRIPTION` AS `Des` |
-| 4 | 8 | 15 | column definitions: length of var_string, no binary, no no_default_value | apps/metabase: `SHOW TABLES` |
+| 5 | 6 | 10 | column definitions: extra not_null, length of longlong | apps/jdbc: `SELECT @@session.transaction_read_only` |
+| 4 | 9 | 31 | answer: HOW MANY ROWS | apps/pma: `SELECT `CHARACTER_SET_NAME` AS `Charset`, `DEFAULT_COLLATE_NAME` AS `Default collation`, `DESCRIPTION` AS `Des` |
+| 4 | 9 | 17 | column definitions: length of var_string, no binary, no no_default_value | apps/metabase: `SHOW TABLES` |
+| 4 | 8 | 18 | column definitions: extra binary | apps/django: `(SELECT `shopapp_item`.`id` AS `id` FROM `shopapp_item`) UNION (SELECT `shopapp_tag`.`id` AS `id` FROM `shopap` |
 | 4 | 7 | 39 | column definitions: extra binary, extra not_null, extra unsigned, … | apps/django: `SHOW INDEX FROM `shopapp_item`` |
-| 4 | 7 | 17 | column definitions: extra binary | apps/django: `(SELECT `shopapp_item`.`id` AS `id` FROM `shopapp_item`) UNION (SELECT `shopapp_tag`.`id` AS `id` FROM `shopap` |
 | 4 | 6 | 17 | column definitions: charset, extra blob, length of json | apps/drizzle: `select `posts`.`id`, `posts`.`user_id`, `posts`.`title`, `posts`.`body`, `posts`.`price`, `posts_user`.`data` ` |
 | 4 | 4 | 7 | column definitions: extra blob, extra no_default_value, length of blob, … | apps/drizzle: `select * from INFORMATION_SCHEMA.STATISTICS WHERE INFORMATION_SCHEMA.STATISTICS.TABLE_SCHEMA = 'drizzle' and I` |
 | 3 | 6 | 6 | answer: columns' names or how many | apps/metabase: `SHOW GRANTS FOR CURRENT_USER()` |
@@ -30,9 +30,9 @@ In capitals: rows that are wrong.
 | 3 | 3 | 9 | column definitions: extra auto_increment, extra multiple_key, extra part_key, … | apps/django: `SELECT `shopapp_item`.`id`, `shopapp_item`.`cat_id`, `shopapp_item`.`sku`, `shopapp_item`.`price`, `shopapp_it` |
 | 3 | 3 | 5 | column definitions: type var_string is blob | apps/django: `SELECT table_name, table_type, table_comment FROM information_schema.tables WHERE table_schema = DATABASE()` |
 | 3 | 3 | 3 | column definitions: extra binary, no auto_increment, no part_key, … | apps/drizzle: `with `sq` as (select `id` from `users`) select `id` from `sq`` |
+| 2 | 5 | 11 | column definitions: length of var_string, no no_default_value, table | apps/pma: `SHOW SESSION VARIABLES LIKE 'character_set_server'` |
 | 2 | 5 | 7 | column definitions: extra not_null | apps/pma: `SELECT CURRENT_USER()` |
 | 2 | 5 | 6 | answer: no warning 1287 | apps/pma: `SELECT @@have_profiling` |
-| 2 | 4 | 10 | column definitions: length of var_string, no no_default_value, table | apps/pma: `SHOW SESSION VARIABLES LIKE 'character_set_server'` |
 | 2 | 4 | 7 | column definitions: no no_default_value | apps/django: `SELECT table_collation FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'shopap` |
 | 2 | 3 | 5 | column definitions: extra no_default_value, length of blob, length of longlong, … | apps/gorm: `SELECT column_name, column_default, is_nullable = 'YES', data_type, character_maximum_length, column_type, col` |
 | 2 | 3 | 4 | column definitions: no num | apps/django: `SELECT DISTINCT CAST(DATE_FORMAT(`shopapp_item`.`at`, '%Y-%m-01') AS DATE) AS `datefield` FROM `shopapp_item` ` |
@@ -43,7 +43,7 @@ In capitals: rows that are wrong.
 | 2 | 2 | 3 | column definitions: length of blob, length of var_string | apps/jdbc: `SELECT TABLE_SCHEMA AS TABLE_CAT, NULL AS TABLE_SCHEM, TABLE_NAME, CASE WHEN TABLE_TYPE = 'BASE TABLE' THEN CA` |
 | 1 | 10 | 14 | column definitions: type long is longlong | apps/pma: `SHOW WARNINGS` |
 | 1 | 7 | 12 | column definitions: type long_blob is blob | apps/laravel: `select kc.constraint_name as `name`, group_concat(kc.column_name order by kc.ordinal_position) as `columns`, k` |
-| 1 | 5 | 10 | column definitions: type medium_blob is blob | apps/tools: `CHECK TABLE `a`` |
+| 1 | 6 | 11 | column definitions: type medium_blob is blob | apps/tools: `CHECK TABLE `a`` |
 | 1 | 5 | 6 | column definitions: extra no_default_value, length of blob, length of longlong | apps/drizzle: `select * from information_schema.columns where table_schema = 'drizzle' and table_name != '__drizzle_migration` |
 | 1 | 4 | 7 | column definitions: length of blob, length of var_string, no blob, … | apps/tools: `SHOW FUNCTION STATUS WHERE Db = 'tools'` |
 | 1 | 4 | 6 | column definitions: length of longlong | apps/wordpress: `SELECT t.*, tt.* FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id WHERE t.term_i` |
@@ -103,6 +103,7 @@ In capitals: rows that are wrong.
 | 0 | 2 | 3 | column definitions: extra no_default_value, length of blob, length of long, … | ddl/partitions: `SELECT partition_name, partition_ordinal_position, partition_method, partition_expression, partition_descripti` |
 | 0 | 2 | 2 | 1819 HY000 Your password does not satisfy the current policy requirements: it is to have at least 12 characters | ddl/users: `CREATE USER 'bob'@'%' IDENTIFIED BY 'secret'` |
 | 0 | 2 | 2 | column definitions: table | ddl/programs_more: `SELECT * FROM vf ORDER BY id` |
+| 0 | 1 | 6 | 1412 HY000 Table definition has changed, please retry transaction | txn/snapshots: `SELECT COUNT(*), MAX(v) FROM u` |
 | 0 | 1 | 5 | 1235 42000 This version of MySQL doesn'…'XA' | txn/implicit: `XA START 'x'` |
 | 0 | 1 | 2 | 3140 22032 Invalid JSON text: "Missing a name for object member." at position 1 in value for column '…'. | types/strict: `INSERT INTO s (j) VALUES ('{bad')` |
 | 0 | 1 | 2 | answer: no warning 1585 | ddl/routines: `CREATE FUNCTION none() RETURNS INT BEGIN IF 0 THEN RETURN 1; END IF; END` |
@@ -125,6 +126,7 @@ In capitals: rows that are wrong.
 | 0 | 1 | 1 | 3667 42000 Every table function must have an alias. | types/json_table: `SELECT * FROM JSON_TABLE('[1]', '$[*]' COLUMNS (a INT PATH '$'))` |
 | 0 | 1 | 1 | 3691 HY000 Mismatched parenthesis in regular expression. | types/compare: `SELECT 'a' REGEXP '^A$', 'ab' RLIKE 'b', NULL REGEXP 'a', 'a' REGEXP '('` |
 | 0 | 1 | 1 | answer: extra warning 1449 | ddl/programs_more: `CREATE DEFINER = 'root'@'localhost' PROCEDURE who() SQL SECURITY INVOKER SELECT 1` |
+| 0 | 1 | 1 | answer: no warning 1003 | txn/snapshots: `EXPLAIN FORMAT=TRADITIONAL SELECT * FROM a` |
 | 0 | 1 | 1 | answer: no warning 1052 | query/rollup: `SELECT IF(GROUPING(c), 'all', c) AS c, AVG(n), MIN(d), MAX(d) FROM s GROUP BY c WITH ROLLUP ORDER BY GROUPING(` |
 | 0 | 1 | 1 | answer: no warning 1235 | types/json: `SELECT d FROM j ORDER BY d, id` |
 | 0 | 1 | 1 | answer: no warning 1292 | types/strict: `INSERT INTO s (dt) VALUES ('2024-02-29'), (20240301), ('24-3-2'), ('2024-03-03 10:00:00')` |
@@ -165,12 +167,12 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 2783 of 2870 answers right (371 of them with other column definitions). Areas: 2112 of 2189 answers right (164 of them with other column definitions).
+Applications: 2783 of 2870 answers right (371 of them with other column definitions). Areas: 3276 of 3371 answers right (171 of them with other column definitions).
 
 ### The programs themselves, on roll mysql
 
 ```text
-2026-12-27, engine of 14d018869a, on the example `serve` (debug build) with the normal stack: it lived through all of these, and
+2026-12-27, engine of 31cd29f6c1, on the example `serve` (debug build) with the normal stack: it lived through all of these, and
 through derived tables 250 deep.
 
 Django                  works
@@ -200,23 +202,20 @@ MySQL Connector/J       runs through, 20 lines differ
 ### Random queries
 
 ```text
-2026-12-27, engine of 14d018869a: 3,680 statements over random schemas (seeds from 41000 and 42000 as customers write them, 43000 anything
-the grammar allows), 457 of them writes. 1,528 queries answered rows, 36,614 in all. Half of the customers' schemas have foreign keys, also of a
-table to itself, triggers and cascades that change the row that is being changed.
-40 differ (1.1%); 9 more aren't counted, as MySQL answers them differently itself (optimizer off, no secondary indexes).
+2026-12-27, engine of c3e52b5f0a: 5,642 statements over random schemas (seeds from 81000 and 82000 as customers write them, 83000 anything
+the grammar allows), 766 of them writes. 2,154 queries answered rows, 146,248 in all. MySQL has its binary log on, as by default.
+21 differ (0.4%); 6 more aren't counted, as MySQL answers them differently itself (optimizer off, no secondary indexes).
 After every write all tables are compared, and each index of ours with its table: no index disagreed. Ours without its secondary indexes never
 answered differently.
 
-  3  WRONG ROWS: a DATE beside a number with a time (2: MySQL drops the time), a malformed date in BETWEEN (1)
- 13  a malformed date: 1525 or 1292 on one side only, or the one for the other
- 12  1706 (a key changed under two names) comes too late or only when a row matches
-  9  what a transaction sees of another connection's change: on MySQL a first read by SET, DO, INSERT ... SELECT or an UPDATE's subquery takes
-     no snapshot; 1412 after another connection's ALTER
-  1  1292 is missing: a number's column beside a text that is none, in DELETE
-  1  1271 in a UNION with an aggregate of a constant
-  1  decimals of IF
+  4  WRONG ROWS: a date beside a number that is no date (20240230: 3), IN with constants of several types (1)
+  2  a row that refers to itself is deleted where its foreign key says RESTRICT
+  4  1412 after another connection's ALTER: ours goes on where the rows stayed as they were (docs/mysql, "What a transaction sees")
+  5  1525, 1292: a malformed constant in IN or BETWEEN, and which error comes first
+  4  collations: 1267 or 1271 is missing
+  2  how many decimals IF and CASE show
 
-Not to be compared with the runs before, whose queries were others: 238 of 6,647 (3.6%) on 8366aee97c, 168 of 4,686 (3.6%) on d8789d39ec.
+Two connections change the same rows in a fifth of the writes, since a row disappeared that way. Not to be compared with earlier runs.
 ```
 
 | script | right | of | wrong columns only |
@@ -271,10 +270,13 @@ Not to be compared with the runs before, whose queries were others: 238 of 6,647
 | session/status | 20 | 21 | 1 |
 | session/table_locks | 96 | 96 | 0 |
 | session/user_locks | 51 | 53 | 0 |
+| txn/changed_twice | 421 | 421 | 0 |
 | txn/deadlock | 11 | 11 | 0 |
 | txn/implicit | 44 | 49 | 0 |
 | txn/locks | 91 | 92 | 0 |
 | txn/sessions | 50 | 50 | 0 |
+| txn/snapshots | 452 | 470 | 7 |
+| txn/unchanged | 291 | 291 | 0 |
 | types/collations | 37 | 38 | 1 |
 | types/compare | 19 | 25 | 2 |
 | types/functions | 19 | 22 | 3 |
