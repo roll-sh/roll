@@ -637,7 +637,15 @@ impl Gen<'_> {
                     .raw
                     .as_ref()
                     .and_then(|r| r.eq_ops.get(k).cloned().flatten());
+                // (A key by text_pattern_ops or its like: its family's operators, whose order takes no collation.)
+                let pattern = self.l.pattern.get(k).and_then(|p| p.as_ref());
                 let op = match def.name {
+                    "=" if pattern.is_some_and(|c| c.as_ref().is_some_and(|c| !c.exact())) => return Match::Unmatched,
+                    "~<~" if pattern.is_some() => Strat::Lt,
+                    "~<=~" if pattern.is_some() => Strat::Le,
+                    "~>~" if pattern.is_some() => Strat::Gt,
+                    "~>=~" if pattern.is_some() => Strat::Ge,
+                    "<" | "<=" | ">" | ">=" if pattern.is_some() => return Match::Unmatched,
                     n if own_eq.as_deref() == Some(n) => Strat::Eq,
                     // (Not of the key's operator family.)
                     _ if own_eq.is_some() => return Match::Unmatched,
@@ -663,7 +671,11 @@ impl Gen<'_> {
                 } else {
                     return Match::Unmatched;
                 };
-                if !coll_matches(def.coll.as_ref(), self.l.colls.get(k).and_then(|c| c.as_ref()))
+                let same_coll = match pattern {
+                    Some(eq) => !matches!(op, Strat::Eq | Strat::Invalid) || coll_matches(def.coll.as_ref(), eq.as_ref()),
+                    None => coll_matches(def.coll.as_ref(), self.l.colls.get(k).and_then(|c| c.as_ref())),
+                };
+                if !same_coll
                     || !self.explicit_coll_matches(&args[0], &args[1], k)
                 {
                     return Match::Unmatched;

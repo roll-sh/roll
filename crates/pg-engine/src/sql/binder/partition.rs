@@ -217,6 +217,7 @@ impl Binder<'_, '_> {
             // (`partition::keeps_old_places`, the collations at hand.)
             old_order: self.cat.partition_old_order.contains(&parent.oid) || colls.iter().flatten().any(|c| c.legacy_hash),
             colls,
+            pattern: crate::catalog::partition::pattern_keys(&self.cat, parent),
             unhashable: crate::catalog::partition::unhashable(&self.cat, parent, &self.ctx.search_path),
             raw: self.raw_key(parent, t)?,
             parent: parent.clone(),
@@ -432,7 +433,7 @@ pub fn with_known(
                     .collect::<crate::error::Result<_>>()?,
             ),
             Expr::Call(d, args, ty)
-                if args.len() == 2 && matches!(d.name, "=" | "<>" | "<" | "<=" | ">" | ">=") =>
+                if args.len() == 2 && matches!(d.name, "=" | "<>" | "<" | "<=" | ">" | ">=" | "~<~" | "~<=~" | "~>=~" | "~>~") =>
             {
                 let mut args = vec![val(&args[0], any)?, val(&args[1], any)?];
                 // (A key compared with a constant of the other time stamp type: the
