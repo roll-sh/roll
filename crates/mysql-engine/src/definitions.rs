@@ -682,7 +682,7 @@ impl Session {
         let made = if beside {
             deep(self.make_beside(&engine, &name, &old, &mut x, &rules, way.lock, &mut env, &mut held)).await
         } else {
-            self.make_alone(&engine, &old, &mut x, &rules, &mut env).await
+            deep(self.make_alone(&engine, &old, &mut x, &rules, &mut env)).await
         };
         self.keep_env(env);
         let (change, copied) = made?;
