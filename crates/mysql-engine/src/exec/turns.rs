@@ -23,6 +23,9 @@ const TURN: Duration = Duration::from_millis(60);
 /// which files and sorts need too.
 const WAITING: usize = 32;
 const WAITING_NODE: usize = 128;
+/// One that can't begin again finds a thread when there are so many times as many.
+const MORE: usize = 3;
+const MORE_NODE: usize = 2;
 /// Statements that have a place, beside those.
 const PLACES: usize = 16;
 const PLACES_NODE: usize = 64;
@@ -112,9 +115,10 @@ pub fn next(who: usize, database: &Turns, node: &Turns, killer: &Killer) -> Resu
     } else if one().is_ok() {
         return Ok(());
     }
+    let again = killer.place().can_begin_again();
     let _waits = match killer.place().is_placed() {
         true => None,
-        false => Some(Waits::new(database, WAITING).and_then(|d| Ok((d, Waits::new(node, WAITING_NODE)?))).inspect_err(|_| killer.place().crowded())?),
+        false => Some(Waits::new(database, WAITING * if again { 1 } else { MORE }).and_then(|d| Ok((d, Waits::new(node, WAITING_NODE * if again { 1 } else { MORE_NODE })?))).inspect_err(|_| killer.place().crowded())?),
     };
     let mut pause = Duration::from_millis(2);
     loop {
@@ -124,6 +128,15 @@ pub fn next(who: usize, database: &Turns, node: &Turns, killer: &Killer) -> Resu
             Ok(()) => return Ok(()),
             Err(at) => pause = at.saturating_duration_since(Instant::now()).clamp(Duration::from_millis(1), Duration::from_millis(10)),
         }
+    }
+}
+
+/// What comes now is one long piece without anywhere to ask (a long text and what is made of it): whatever else this
+/// worker has to do goes on on another thread, until the statement next waits.
+pub fn hand_on() {
+    if tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread) {
+        // (For the other thread to begin: without it this one would take the work back.)
+        tokio::task::block_in_place(|| std::thread::sleep(Duration::from_micros(50)));
     }
 }
 
@@ -172,7 +185,7 @@ mod tests {
         let far = Instant::now() + Duration::from_secs(60);
         a.running.lock().unwrap().extend((1000..1064).map(|w| (w, far)));
         let killer = Killer::default();
-        let calls: Vec<_> = (0..WAITING + 3).map(|who| {
+        let calls: Vec<_> = (0..WAITING * MORE + 3).map(|who| {
             let (node, a, killer) = (node.clone(), a.clone(), killer.clone());
             std::thread::spawn(move || next(who, &a, &node, &killer).unwrap_err().code)
         }).collect();
@@ -180,7 +193,7 @@ mod tests {
         while calls.iter().filter(|c| c.is_finished()).count() < 3 {
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(a.waiting.load(Relaxed), WAITING);
+        assert_eq!(a.waiting.load(Relaxed), WAITING * MORE);
         killer.kill_query();
         let mut ended: Vec<u16> = calls.into_iter().map(|c| c.join().unwrap()).collect();
         ended.sort_unstable();

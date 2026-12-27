@@ -188,9 +188,11 @@ async fn silence(node: &Node, sql: &str) -> (Duration, Duration, String) {
     (took, longest, said)
 }
 
-/// On one thread, as each statement has one of the node's two.
+/// On one thread, as each statement has one of the node's two. (A debug build is ten times as slow at what is
+/// one piece: there it only shows that a statement gives way at all.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_statement_gives_way_to_others() {
+    let (most, rows) = if cfg!(debug_assertions) { (Duration::from_secs(5), 5000) } else { (Duration::from_millis(500), 20_000) };
     let n = Node::start().await;
     let mut s = n.session(Some("test")).await;
     run(&mut s, &format!("CREATE TABLE t (id INT PRIMARY KEY, k INT); SET cte_max_recursion_depth = 100000; INSERT INTO t {} SELECT n, n FROM q", numbers(2000))).await;
@@ -202,11 +204,11 @@ async fn a_statement_gives_way_to_others() {
         format!("SELECT COALESCE({})", subqueries.join(", ")),
         "SELECT COUNT(*) FROM t a, t b".to_string(),
         "SET max_execution_time = 100; SELECT COUNT(*) FROM t a, t b WHERE a.k + b.k = 7".to_string(),
-        format!("SET cte_max_recursion_depth = 100000; {} SELECT COUNT(*), MAX(s) FROM (SELECT SUM(n) OVER (ORDER BY n ROWS BETWEEN 10000 PRECEDING AND CURRENT ROW) AS s FROM q) x", numbers(20000)),
+        format!("SET cte_max_recursion_depth = 100000; {} SELECT COUNT(*), MAX(s) FROM (SELECT SUM(n) OVER (ORDER BY n ROWS BETWEEN 10000 PRECEDING AND CURRENT ROW) AS s FROM q) x", numbers(rows)),
     ] {
         worst = worst.max(silence(&n, &q).await.1);
     }
-    assert!(worst < Duration::from_millis(500), "nothing else runs on its thread for {worst:?}; rolld has as many as processors, two on the fleet's nodes");
+    assert!(worst < most, "nothing else runs on its thread for {worst:?}; rolld has as many as processors, two on the fleet's nodes");
 }
 
 /// As on the fleet's nodes: two threads for everybody, and two statements of one tenant.

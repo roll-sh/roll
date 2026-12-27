@@ -39,6 +39,9 @@ struct Book {
     /// Of whom the last pass said who pays, or couldn't. The next one says it again.
     #[serde(default)]
     told: BTreeSet<String>,
+    /// Whose history the pass that last looked at them made shorter. The next one that does says what they store.
+    #[serde(default)]
+    shorter: BTreeSet<String>,
 }
 
 /// What a pass deletes.
@@ -254,8 +257,10 @@ impl Manifests<'_> {
         Ok(())
     }
 
-    /// `id`'s keys, and those that the log's own objects among them name. None: one is gone.
-    async fn follow(&mut self, id: &str, keys: Vec<String>, seen: &mut HashSet<String>) -> Result<bool> {
+    /// `id`'s keys, and those that the log's own objects among them name. False: one is gone. If the keys are
+    /// `garbage` themselves that is no wonder: another owner of it let go of it earlier, and what it named was
+    /// judged when it went.
+    async fn follow(&mut self, id: &str, keys: Vec<String>, seen: &mut HashSet<String>, garbage: bool) -> Result<bool> {
         let objects = self.objects;
         let mut next: Vec<String> = keys.into_iter().filter(|k| seen.insert(k.clone())).collect();
         while !next.is_empty() {
@@ -272,6 +277,7 @@ impl Manifests<'_> {
                         self.held.tenant(id, format!("it needs {k}, which is unreadable: {e}"));
                         return Ok(false);
                     }
+                    None if garbage => {}
                     None => {
                         self.held.tenant(id, format!("it needs {k}, which is gone"));
                         return Ok(false);
@@ -291,7 +297,7 @@ impl Manifests<'_> {
                 all &= !self.held.tenants.contains_key(&id);
                 let Some((m, _)) = self.get(&id) else { continue };
                 let (branched, named) = (m.branched, m.keys());
-                all &= self.follow(&id, named, &mut keys).await?;
+                all &= self.follow(&id, named, &mut keys, false).await?;
                 if branched {
                     next.extend(self.children(&id).await?);
                 }
@@ -306,7 +312,7 @@ impl Manifests<'_> {
         self.load([id.to_string()]).await?;
         let named = self.get(id).map_or(Vec::new(), |(m, _)| m.keys());
         let mut keys = HashSet::default();
-        let told = !self.held.tenants.contains_key(id) && self.follow(id, named, &mut keys).await?;
+        let told = !self.held.tenants.contains_key(id) && self.follow(id, named, &mut keys, false).await?;
         Ok(told.then_some(keys))
     }
 
@@ -630,7 +636,7 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
                 && let Some(raw) = objects.get(&key).await?
             {
                 let named = keys_in(&key, &raw).unwrap_or_default();
-                if !manifests.follow(&owner, named, &mut all).await? {
+                if !manifests.follow(&owner, named, &mut all, true).await? {
                     book.drop(key, now);
                     continue;
                 }
@@ -652,12 +658,14 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
     // `again`: what is to be looked at in the next pass, a tenant that goes now in case this one dies
     // before, and what it was branched from, which may be waiting for just that.
     let (mut shorter, mut removed, mut again) = (Vec::new(), Vec::new(), Vec::new());
+    let mut stores: Vec<(String, u64)> = Vec::new();
     for (n, (id, list)) in due.iter().cloned().enumerate() {
         if n % AT_ONCE == 0 {
             manifests.forget();
             manifests.load(due[n..].iter().take(AT_ONCE).map(|d| d.0.clone())).await?;
         }
         book.look.remove(&id);
+        let was_shorter = book.shorter.remove(&id);
         let Some((m, version)) = manifests.get(&id) else { continue };
         let (mut m, version) = (m.clone(), version.clone());
         if let Some(at) = m.deleted_ms {
@@ -691,10 +699,14 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
         if list {
             // What was under way when its owner died is named by now, or never will be.
             let listed = objects.list(&format!("{TENANTS}{id}/")).await?;
-            let Some(needs) = manifests.needs(&id).await?.cloned() else { continue };
+            let Some(needs) = manifests.needs(&id).await?.cloned() else {
+                book.shorter.extend(was_shorter.then_some(id));
+                continue;
+            };
             let there: HashSet<&String> = listed.iter().map(|(k, _)| k).collect();
             if let Some(k) = m.keys().iter().find(|k| parse_key(k).is_some_and(|k| k.0 == id) && !there.contains(k)) {
                 manifests.held.tenant(&id, format!("it needs {k}, which is gone"));
+                book.shorter.extend(was_shorter.then_some(id));
                 continue;
             }
             let young = listed.iter().any(|(k, _)| made_ms(k).is_some_and(|at| at > old) && !needs.contains(k));
@@ -712,8 +724,11 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
             }
             m.made = (tuning().random)();
             shorter.push((id.clone(), m.clone(), version));
-            // It may not come to that: see again.
+            // It may not come to that, or nobody hear of it: see again.
             book.look(&id, now + quarantine.max(1), false);
+            book.shorter.insert(id.clone());
+        } else if was_shorter && m.run.is_none() {
+            stores.push((id.clone(), m.weight(&id)?.0));
         }
         if let Some(at) = m.expires_ms() {
             book.look(&id, if m.run.is_some() { at.max(now + quarantine) } else { at }.max(now + 1), false);
@@ -771,9 +786,12 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
         return Err(Error::Storage(anyhow::anyhow!("garbage is being collected elsewhere")));
     }
     for (id, m, version) in shorter {
-        // Whoever opens the tenant just now goes first; its history ends another time.
-        if let Err(e) = objects.put_if(&manifest_key(&id), m.json()?, Some(&version)).await {
-            tracing::warn!(tenant = id, error = %e, "dropping history past its retention failed");
+        let own = m.weight(&id)?.0;
+        match objects.put_if(&manifest_key(&id), m.json()?, Some(&version)).await {
+            Ok(Some(_)) => stores.push((id, own)),
+            // Whoever opens the tenant just now goes first; its history ends another time.
+            Ok(None) => {}
+            Err(e) => tracing::warn!(tenant = id, error = %e, "dropping history past its retention failed"),
         }
     }
     doomed.delete(objects).await?;
@@ -786,7 +804,7 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
         objects.delete_all(rest.into_iter()).await?;
         objects.delete(&manifest).await?;
     }
-    Ok(Collected { gone, next_ms, held, kept: paid })
+    Ok(Collected { gone, next_ms, held, kept: paid, shorter: stores })
 }
 
 impl Doomed {

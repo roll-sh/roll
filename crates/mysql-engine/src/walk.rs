@@ -9,7 +9,7 @@ use mysql_parser::ast::{ColumnName, Expr, ExprKind as A, Join, JoinOn, NamedTabl
 /// Calls `f` with at least `least` bytes of stack before it, on a new one of `more` if there are fewer. `least` is
 /// twice what the longest way takes from here to the next that asks, unoptimised. Debug builds hold it to that with
 /// `ROLL_STACK=tight`: every `f` has half of `least` then and no more, whatever thread it is on. And with
-/// `ROLL_STACK=measure` they say which steps took more until the next that asks.
+/// `ROLL_STACK=measure` they say which steps take more.
 #[track_caller]
 pub fn stack<T>(least: usize, more: usize, f: impl FnOnce() -> T) -> T {
     stack_at(Location::caller(), least, more, f)
@@ -26,54 +26,50 @@ fn stack_at<T>(_at: &'static Location<'static>, least: usize, more: usize, f: im
 
 #[cfg(debug_assertions)]
 mod watched {
-    use std::cell::Cell;
     use std::collections::HashMap;
     use std::panic::Location;
     use std::sync::{LazyLock, Mutex};
 
     pub static MODE: LazyLock<Option<String>> = LazyLock::new(|| std::env::var("ROLL_STACK").ok().filter(|m| m == "tight" || m == "measure"));
-    type Step = (&'static Location<'static>, &'static Location<'static>);
-    /// The most that was taken between two that ask.
-    static MOST: LazyLock<Mutex<HashMap<Step, usize>>> = LazyLock::new(Default::default);
-
-    #[derive(Clone, Copy)]
-    struct Before {
-        at: &'static Location<'static>,
-        left: usize,
-        least: usize,
-    }
-
-    thread_local!(static BEFORE: Cell<Option<Before>> = const { Cell::new(None) });
-
-    /// Whoever asked before is it again, though `f` panics.
-    struct Back(Option<Before>);
-
-    impl Drop for Back {
-        fn drop(&mut self) {
-            BEFORE.set(self.0);
-        }
-    }
+    /// Who asked: how often, and the most that was taken.
+    type Known = HashMap<&'static Location<'static>, (usize, usize)>;
+    static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Default::default);
+    /// So much right below isn't looked at: the frames of what looks are there.
+    const NEAR: usize = 16 << 10;
+    const PAINT: u8 = 0xa5;
 
     pub fn stack<T>(mode: &str, at: &'static Location<'static>, least: usize, more: usize, f: impl FnOnce() -> T) -> T {
         if mode == "tight" {
             return stacker::grow(least / 2, f);
         }
-        let before = BEFORE.get();
-        if let (Some(b), Some(left)) = (before, stacker::remaining_stack()) {
-            let took = b.left.saturating_sub(left);
-            if took > b.least / 2 {
-                let mut most = MOST.lock().unwrap();
-                let known = most.entry((b.at, at)).or_default();
-                if took > *known + (16 << 10) {
-                    *known = took;
-                    eprintln!("ROLL_STACK {} KB of {} KB: {} -> {}", took >> 10, b.least >> 10, b.at, at);
-                }
+        let times = {
+            let mut known = KNOWN.lock().unwrap();
+            let k = known.entry(at).or_default();
+            k.0 += 1;
+            k.0
+        };
+        // Each has a stack of its own: what is taken there is taken by this step alone.
+        stacker::grow(more, || {
+            if times > 40 && times % 512 != 0 {
+                return f();
             }
-        }
-        let _back = Back(before);
-        stacker::maybe_grow(least, more, || {
-            BEFORE.set(stacker::remaining_stack().map(|left| Before { at, left, least }));
-            f()
+            let here = 0u8;
+            let top = std::ptr::from_ref(&here).cast_mut().wrapping_sub(NEAR);
+            let bottom = top.wrapping_sub(least);
+            // SAFETY: below this frame, and those of the calls here, is nothing yet, and `more` is more than `least`.
+            unsafe { std::ptr::write_bytes(bottom, PAINT, least) };
+            let out = f();
+            // SAFETY: the same bytes, whoever wrote to them has returned.
+            let below = unsafe { std::slice::from_raw_parts(bottom, least) };
+            let left = below.chunks(1024).take_while(|c| c.iter().all(|b| *b == PAINT)).count() * 1024;
+            let took = NEAR + least - left.min(least);
+            let mut known = KNOWN.lock().unwrap();
+            let k = known.entry(at).or_default();
+            if took > least / 2 && took > k.1 + (8 << 10) {
+                k.1 = took;
+                eprintln!("ROLL_STACK {} KB of {} KB: {at}", took >> 10, least >> 10);
+            }
+            out
         })
     }
 }
@@ -106,6 +102,9 @@ pub fn ahead<T>(f: impl FnOnce() -> T) -> T {
 const TALL: u32 = 32;
 /// Enough for the highest tree there can be, unoptimised.
 const TALL_STACK: usize = 24 << 20;
+/// What a level of something that nests should have ([`nested`]): a plan's node for each batch, a cascade. More than
+/// is asked for in it for every row, for the same reason as below.
+const LEVEL_STACK: usize = 1 << 20;
 /// What a statement and its large steps should have before them, whatever called them: clearly more than anything asks
 /// for that is done for every value or row ([`ahead`]). Or one that began with a little more than that would fetch
 /// a stack for each of them, and the kernel's work is many times theirs. And less than a worker has in all.
@@ -131,7 +130,7 @@ pub struct Deep<'s, T> {
 /// One level of something that nests.
 #[track_caller]
 pub fn nested<'s, T>(f: impl Future<Output = T> + Send + 's) -> Deep<'s, T> {
-    Deep { inner: Some(Box::pin(f)), stack: (384 << 10, 4 << 20), at: Location::caller() }
+    Deep { inner: Some(Box::pin(f)), stack: (LEVEL_STACK, 4 << 20), at: Location::caller() }
 }
 
 /// A future too large for what may be left of a stack: a statement, and each of its large steps.

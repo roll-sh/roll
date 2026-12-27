@@ -96,16 +96,18 @@ impl Sql {
     }
 
     /// Run a statement and send its rows.
-    pub fn execute(&self, s: &Statement, b: &Bounds, fresh: Option<Counts>, most: u32) -> Result<Done, SqlError> {
+    pub fn execute(&self, s: &Statement, b: &Bounds, fresh: Option<Counts>, most: u32, write: bool) -> Result<Done, SqlError> {
         self.begin(Some(b), fresh);
         self.at_most(most);
+        self.connection().write = write;
         self.one(s, b).map(Done::Ran)
     }
 
     /// Run every statement of a text, up to the first that fails.
-    pub fn sequence(&self, sql: &str, b: &Bounds, fresh: Option<Counts>, most: u32) -> Result<Done, SqlError> {
+    pub fn sequence(&self, sql: &str, b: &Bounds, fresh: Option<Counts>, most: u32, write: bool) -> Result<Done, SqlError> {
         self.begin(Some(b), fresh);
         self.at_most(most);
+        self.connection().write = write;
         let text = no_nul(sql)?;
         let mut at = 0;
         let mut all = Ran::default();

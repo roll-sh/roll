@@ -14,7 +14,7 @@ use crate::exec::{Cx, Expressions, Reader};
 use crate::bind::rules::Rules;
 use crate::fulltext::Care;
 use crate::listed::Among;
-use crate::family::{Family, Member, has_parents, tell_children};
+use crate::family::{Family, Member, has_parents, refused_before, tell_children};
 use crate::rows::Rows;
 use bytes::Bytes;
 use std::sync::Arc;
@@ -726,7 +726,11 @@ async fn change_row(cx: &mut Cx<'_>, family: &Family, me: &Member, old: Option<&
         None => w.insert(new, me.rows.key_again(new, key)?, LockMode::Shared).await?,
     };
     if let Err(d) = done {
-        return Err(w.duplicate(&d, new, cx.env));
+        let e = w.duplicate(&d, new, cx.env);
+        if let Some(old) = old {
+            refused_before(family, me, old, new, d.index, cx).await?;
+        }
+        return Err(e);
     }
     has_parents(family, me, new, old, cx).await?;
     match old {

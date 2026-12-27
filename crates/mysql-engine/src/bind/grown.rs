@@ -2,6 +2,7 @@
 //! their tables' columns, however short its text.
 
 use crate::api::Killer;
+use crate::exec::place::All;
 use crate::kept::{Kept, Room};
 use crate::plan::NODE;
 use mysql_types::{Error, Result};
@@ -20,8 +21,8 @@ pub struct Grown(Arc<Mutex<(usize, Kept)>>, Killer, Mutex<HashSet<usize>>);
 pub struct Mark(usize, usize);
 
 impl Grown {
-    pub fn new(room: Option<Arc<dyn Room>>, killer: Killer) -> Grown {
-        Grown(Arc::new(Mutex::new((0, Kept::new(room)))), killer, Default::default())
+    pub fn new(room: Option<Arc<dyn Room>>, killer: Killer, all: All) -> Grown {
+        Grown(Arc::new(Mutex::new((0, Kept::in_place(room, &killer, all)))), killer, Default::default())
     }
 
     pub fn mark(&self) -> Mark {
