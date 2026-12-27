@@ -531,6 +531,31 @@ database that sleeps costs nothing for it: no request and no timer; its bill has
 changes. It's the same in roll sqlite and roll mysql, whose stores both keep their objects by `tenant-log`'s
 manifests.
 
+## What an account may have
+
+Its plan's, for roll sqlite and roll mysql together (`crates/tenant-control/src/limits.rs`). **The numbers are
+proposed**, as the prices are:
+
+| plan | databases | stored |
+| --- | --- | --- |
+| free | 100 | 500 MB |
+| pro | 1,000 | 50 GB |
+| team | 10,000 | 500 GB |
+| scale | 100,000 | 5 TB |
+| enterprise | by contract | by contract |
+
+roll's own accounts have no limit, and neither has a rolld without billing.
+
+- **The number** is of databases that aren't deleted. With those in the trash there may be three times as many.
+- **Stored** is what is on their bills (above): history, and what lies in the trash, included. It is known when a
+  database closes.
+- Past either, a new database, a branch or a restore is refused with 409 `limit_reached`, which says which limit
+  and which plan. A restore makes no database that counts: only the storage and the trash can refuse it.
+- Past the storage, the account's databases **don't grow**: SQLite answers "database or disk is full", MySQL
+  1114, "The table is full". Reads, deletes and drops go on, and so does everything after enough was deleted. An
+  open database learns it within a minute. A statement that is running goes on to its end, so one long one can go
+  past the limit.
+
 ## What it costs, and proposed prices
 
 **The prices are proposed, not decided.** They are `tenant_control::PRICING`, and every answer that
