@@ -65,6 +65,31 @@ count:int8 | sum:int8
 100 | 19900
 -- SELECT 1
 
+> SELECT count(*), sum(id) FROM g WHERE v @@ 'k' AND '{X}'::text[] COLLATE ci && ta
+count:int8 | sum:int8
+200 | 40100
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM g WHERE '{X}'::text[] COLLATE ci = ta
+count:int8 | sum:int8
+200 | 40100
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM g WHERE '{X}'::text[] COLLATE ci <@ ta AND '{y}' && ta IS NOT TRUE
+count:int8 | sum:int8
+200 | 40100
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM g WHERE a @> '{1}' AND 'X' = t
+count:int8 | sum:int8
+40 | 7940
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM (VALUES ('X'), ('y')) k(x) JOIN g ON k.x = t AND a @> '{1}'
+count:int8 | sum:int8
+80 | 15880
+-- SELECT 1
+
 > RESET enable_seqscan
 -- RESET
 
