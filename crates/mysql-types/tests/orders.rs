@@ -1,0 +1,118 @@
+//! Each collation of utf8mb4 and utf8mb3 beside a MySQL 8.4.13 (tools/orders.py): how it orders some
+//! thousand words, their weights, what is equal, LIKE, LOCATE and REPLACE, and both cases.
+//!
+//! And that no order changes once it is out: indexes are kept in it. `tests/orders/keys.txt` has a sum of
+//! each collation's keys, and `ROLL_KEYS=add` only adds those that aren't there.
+
+use mysql_types::collation::Like;
+use mysql_types::func::{Arg, resolve};
+use mysql_types::{Collation, Env, Kind, Type, Value};
+use std::collections::BTreeMap;
+use std::fmt::Write;
+use std::path::PathBuf;
+
+fn file(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/orders").join(name)
+}
+
+fn call(name: &str, args: &[&[u8]], c: Collation) -> Value {
+    let env = &mut Env { max_allowed_packet: 1 << 30, ..Env::default() };
+    let args_of = args.iter().map(|_| Arg::of(Type::string(Kind::LongText, u32::MAX, c))).collect();
+    let values: Vec<Value> = args.iter().map(|a| Value::bytes(a.to_vec())).collect();
+    resolve(name, args_of, env).unwrap().eval(&values, env).unwrap()
+}
+
+fn text(v: Value) -> String {
+    match v {
+        Value::Bytes(b) => String::from_utf8(b.to_vec()).unwrap(),
+        Value::Int(n) => n.to_string(),
+        Value::UInt(n) => n.to_string(),
+        v => panic!("{v:?}"),
+    }
+}
+
+fn md5(s: &str) -> String {
+    text(call("md5", &[s.as_bytes()], Collation::BINARY))
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().fold(String::with_capacity(b.len() * 2), |mut s, b| { write!(s, "{b:02X}").unwrap(); s })
+}
+
+/// The words, and beside each a part of it, the letters now and then in another case or without accent.
+fn words() -> Vec<(String, String)> {
+    let all = std::fs::read_to_string(file("words.txt")).unwrap().replace('\u{b7}', " ");
+    all.lines().map(|l| l.split_once('\t').map(|(w, p)| (w.into(), p.into())).unwrap()).collect()
+}
+
+/// Whether they are equal, LIKE '%part%', LOCATE and REPLACE.
+fn compared(c: Collation, w: &str, p: &str) -> [String; 4] {
+    let like = Like::new(format!("%{}%", p.replace(['%', '_'], "")).as_bytes(), Some('\\'), c);
+    let (w, p) = (w.as_bytes(), p.as_bytes());
+    [(c.eq(w, p) as u8).to_string(), (like.matches(w) as u8).to_string(), text(call("locate", &[p, w], c)), hex(text(call("replace", &[w, p, b"."], c)).as_bytes())]
+}
+
+fn ours(c: Collation, words: &[(String, String)]) -> [String; 4] {
+    let w = |n: usize| words[n].0.as_bytes();
+    let mut order: Vec<usize> = (0..words.len()).collect();
+    order.sort_by(|&a, &b| c.compare(w(a), w(b)).then(a.cmp(&b)));
+    let key = |n: usize| { let mut k = Vec::new(); c.sort_key(w(n), &mut k); k };
+    let mut by_key: Vec<(Vec<u8>, usize)> = (0..words.len()).map(|n| (key(n), n)).collect();
+    by_key.sort();
+    assert!(by_key.iter().map(|k| k.1).eq(order.iter().copied()), "{}: its keys sort otherwise than it does", c.name());
+    let listed = |f: &dyn Fn(usize) -> String| md5(&(0..words.len()).map(f).collect::<Vec<_>>().join(","));
+    [
+        md5(&order.iter().map(usize::to_string).collect::<Vec<_>>().join(",")),
+        listed(&|n| hex(&c.weight_string(w(n)))),
+        listed(&|n| compared(c, &words[n].0, &words[n].1).concat()),
+        listed(&|n| format!("{}:{}", hex(&c.upper(w(n))), hex(&c.lower(w(n))))),
+    ]
+}
+
+/// What a difference is about: `ROLL_ORDER=utf8mb4_unicode_ci cargo test --test orders shown -- --nocapture`
+#[test]
+fn shown() {
+    let Ok(name) = std::env::var("ROLL_ORDER") else { return };
+    let (c, words) = (Collation::by_name(&name).unwrap(), words());
+    for (n, (w, p)) in words.iter().enumerate() {
+        println!("{name}|{n}|{}|{}|{}|{}", compared(c, w, p).join("|"), hex(&c.weight_string(w.as_bytes())), hex(&c.upper(w.as_bytes())), hex(&c.lower(w.as_bytes())));
+    }
+}
+
+fn unicodes() -> impl Iterator<Item = Collation> {
+    Collation::all().iter().copied().filter(|c| c.name().starts_with("utf8mb"))
+}
+
+#[test]
+fn every_order_is_the_servers() {
+    let (words, theirs) = (words(), std::fs::read_to_string(file("orders.txt")).unwrap());
+    let theirs: BTreeMap<&str, Vec<&str>> = theirs.lines().map(|l| l.split_once(' ').unwrap()).map(|(n, l)| (n, l.split(' ').collect())).collect();
+    let mut wrong = Vec::new();
+    for c in unicodes() {
+        let (is, was) = (ours(c, &words), &theirs[c.name()]);
+        for (n, what) in ["order", "weights", "comparisons", "cases"].iter().enumerate() {
+            if is[n] != was[n] {
+                wrong.push(format!("{}: {what}", c.name()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn no_order_changes_once_it_is_out() {
+    let words = words();
+    let mut kept = std::fs::read_to_string(file("keys.txt")).unwrap_or_default();
+    let known: BTreeMap<String, String> = kept.lines().map(|l| l.split_once(' ').unwrap()).map(|(n, k)| (n.into(), k.into())).collect();
+    for c in unicodes() {
+        let sum = md5(&words.iter().map(|w| { let mut k = Vec::new(); c.sort_key(w.0.as_bytes(), &mut k); hex(&k) }).collect::<Vec<_>>().join(","));
+        match known.get(c.name()) {
+            Some(was) => assert_eq!(*was, sum, "{}: kept indexes are in the order it had. It needs another version of its keys, and those indexes to be made anew", c.name()),
+            None if std::env::var("ROLL_KEYS").is_ok_and(|m| m == "add") => writeln!(kept, "{} {sum}", c.name()).unwrap(),
+            None => panic!("{} is new: ROLL_KEYS=add", c.name()),
+        }
+    }
+    if kept.lines().count() > known.len() {
+        std::fs::write(file("keys.txt"), kept).unwrap();
+    }
+}

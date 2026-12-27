@@ -56,7 +56,7 @@ pub(super) static DEFS: &[Def] = &[
     def("json_array_append", 3, usize::MAX, pairs_type, |c, a, e| edited(c, a, e, Edit::ArrayAppend)).nulls(),
     def("json_array_insert", 3, usize::MAX, pairs_type, array_insert).nulls(),
     def("json_remove", 2, usize::MAX, json_type, remove),
-    def("json_merge_preserve", 2, usize::MAX, json_type, |c, a, e| merged(c, a, e)),
+    def("json_merge_preserve", 2, usize::MAX, json_type, merged),
     def("json_merge", 2, usize::MAX, json_type, |c, a, e| { e.warn(1287, "'JSON_MERGE' is deprecated and will be removed in a future release. Please use JSON_MERGE_PRESERVE/JSON_MERGE_PATCH instead"); merged(c, a, e) }),
     def("json_merge_patch", 2, usize::MAX, json_type, merge_patch).nulls(),
     def("json_pretty", 1, 1, |c, _| text_type(c, 1 << 24), |c, a, e| {
@@ -575,8 +575,8 @@ fn merge_patch(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
         Ok(j)
     };
     let mut d: Option<Json> = if a[0].is_null() { None } else { Some(next(0, env)?) };
-    for i in 1..a.len() {
-        d = if a[i].is_null() {
+    for (i, v) in a.iter().enumerate().skip(1) {
+        d = if v.is_null() {
             None
         } else {
             let p = next(i, env)?;

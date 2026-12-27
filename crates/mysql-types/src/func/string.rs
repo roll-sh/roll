@@ -428,20 +428,26 @@ fn field(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     let kinds = |f: fn(&Type) -> bool| c.args.iter().all(|a| f(&a.ty) || a.ty.kind == Kind::Null);
     let strings = kinds(|t| t.is_string() || matches!(t.kind, Kind::Enum | Kind::Set));
     let exact = kinds(|t| t.is_integer() || t.kind == Kind::Decimal);
-    let first = if strings { text(c, a, 0, env)? } else { Bytes::new() };
-    for i in (1..a.len()).filter(|&i| !a[i].is_null()) {
-        let same = if strings {
-            c.collation.eq(&first, &text(c, a, i, env)?)
-        } else if exact {
-            cast::to_decimal(&a[0], c.arg(0), env)? == cast::to_decimal(&a[i], c.arg(i), env)?
-        } else {
-            cast::to_f64(&a[0], c.arg(0), env)? == cast::to_f64(&a[i], c.arg(i), env)?
-        };
-        if same {
-            return Ok(Value::Int(i as i64));
+    // The first one is read once, and warned of once.
+    let mut rest = (1..a.len()).filter(|&i| !a[i].is_null());
+    let mut at = |same: &mut dyn FnMut(usize) -> Result<bool>| -> Result<Value> {
+        for i in &mut rest {
+            if same(i)? {
+                return Ok(Value::Int(i as i64));
+            }
         }
+        Ok(Value::Int(0))
+    };
+    if strings {
+        let first = text(c, a, 0, env)?;
+        at(&mut |i| Ok(c.collation.eq(&first, &text(c, a, i, env)?)))
+    } else if exact {
+        let first = cast::to_decimal(&a[0], c.arg(0), env)?;
+        at(&mut |i| Ok(first == cast::to_decimal(&a[i], c.arg(i), env)?))
+    } else {
+        let first = cast::to_f64(&a[0], c.arg(0), env)?;
+        at(&mut |i| Ok(first == cast::to_f64(&a[i], c.arg(i), env)?))
     }
-    Ok(Value::Int(0))
 }
 
 fn find_in_set(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
@@ -767,7 +773,7 @@ fn replace(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     let finder = memchr::memmem::Finder::new(&from);
     let next = |mut at: usize| loop {
         let i = at + finder.find(&s[at..])?;
-        if i % cs.min_len() == 0 {
+        if i.is_multiple_of(cs.min_len()) {
             return Some(i);
         }
         at = i + 1;

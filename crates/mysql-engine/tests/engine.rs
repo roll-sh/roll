@@ -1429,3 +1429,29 @@ async fn a_full_database_reads_and_makes_room() {
     s.engine.may_grow(true);
     assert_eq!(c.run("INSERT INTO fresh VALUES (1); CREATE INDEX i ON fresh (id)").await, "ok 1\nok 0");
 }
+
+/// A language's order is an index's too: with it the same rows are found, in the same order, as without. (That
+/// the order is MySQL's is mysql-types' to know: `tests/orders.rs`.)
+#[tokio::test]
+async fn an_index_has_its_languages_order() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    let words = ["a", "ä", "ae", "az", "å", "æ", "b", "i", "I", "ı", "İ", "in", "ıs", "l", "ł", "lz", "n", "ñ", "nz", "ña", "o", "ö", "oe", "ø", "s", "ß", "ss", "š", "ü", "ue", "y", "z", "ž", "ż", "za", "zz", "ơ", "ô", "ố", "á"];
+    let rows: Vec<String> = words.iter().enumerate().map(|(n, w)| format!("({n}, '{w}'), ({}, '{w}x')", n + 100)).collect();
+    for collation in ["utf8mb4_german2_ci", "utf8mb4_spanish_ci", "utf8mb4_swedish_ci", "utf8mb4_turkish_ci", "utf8mb4_polish_ci", "utf8mb3_estonian_ci", "utf8mb4_de_pb_0900_ai_ci", "utf8mb4_tr_0900_as_cs", "utf8mb4_sv_0900_as_cs", "utf8mb4_vi_0900_ai_ci", "utf8mb4_lt_0900_as_cs"] {
+        c.run(&format!("DROP TABLE IF EXISTS t; CREATE TABLE t (id INT PRIMARY KEY, w VARCHAR(9) COLLATE {collation}, KEY w (w)); INSERT INTO t VALUES {}", rows.join(", "))).await;
+        let mut asked = vec!["SELECT id FROM t {} ORDER BY w, id".to_string(), "SELECT MIN(id), COUNT(*) FROM t {} GROUP BY w ORDER BY MIN(id)".to_string(), "SELECT COUNT(DISTINCT w) FROM t {}".to_string()];
+        for w in words {
+            for of in ["= '{w}'", "LIKE '{w}%'", "> '{w}'", "BETWEEN '{w}' AND 'öx'", "IN ('{w}', 'zx')"] {
+                asked.push(format!("SELECT GROUP_CONCAT(id ORDER BY id) FROM t {{}} WHERE w {}", of.replace("{w}", w)));
+            }
+        }
+        for q in asked {
+            let (with, without) = (c.run(&q.replace("{}", "FORCE INDEX (w)")).await, c.run(&q.replace("{}", "IGNORE INDEX (w)")).await);
+            assert_eq!(with, without, "{collation}: {q}");
+        }
+    }
+    c.run("CREATE TABLE u (w VARCHAR(9) COLLATE utf8mb4_german2_ci UNIQUE); INSERT INTO u VALUES ('ä')").await;
+    assert_eq!(c.run("INSERT INTO u VALUES ('AE')").await, "1062 Duplicate entry 'AE' for key 'u.w'");
+    assert_eq!(c.run("INSERT INTO u VALUES ('a')").await, "ok 1");
+}

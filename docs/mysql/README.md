@@ -197,6 +197,25 @@ Where MySQL's answer is a limit of how it is built, and nobody can rely on it:
   MySQL deletes the first child and its parent, the cascade sets the other children's reference to NULL, and they stay
   in the table: of three children of one parent two are left, and it says 2 rows. Here it's 4, and none is left.
 
+## Collations
+
+`utf8mb4` and `utf8mb3` have MySQL's collations but for those below, with its names, numbers and padding. A language's own
+(`utf8mb4_german2_ci`, `utf8mb4_sv_0900_ai_ci`) are the common table and what the language changes of it: rules in the
+syntax of Unicode's CLDR (`mysql-types/tools/languages.txt`), from which `languages.py` makes 5 KB of data. A language's
+table is made when one of its collations is first used, once for the node, and is a few kilobytes.
+
+`mysql-types/tests/orders.rs` holds each of them against MySQL 8.4.13 over 2,500 words: their order, weights, `=`, `LIKE`,
+`LOCATE`, `REPLACE` and both cases.
+
+**An order doesn't change once it is out**, as indexes are kept in it: `tests/orders/keys.txt` has a sum of each
+collation's keys, and a test fails when one is another. Whoever has to change one gives its keys a version, which an
+index has from when it was made (none is the first), and makes the older ones anew.
+
+Not there yet, and refused with 1235: languages with letters of two characters (Czech, Slovak, Danish, Norwegian, Hungarian,
+Croatian, Serbian, Bosnian, traditional Spanish, the old Lithuanian), those that put another script first (Russian, Bulgarian,
+Mongolian), Japanese, Chinese, the old Persian and Sinhala; and the character sets big5, cp932, eucjpms, euckr, gb18030, gb2312, gbk,
+sjis, swe7, tis620 and ujis.
+
 ## Transactions nobody uses
 
 An open transaction keeps its database loaded, and keeps others from changing its tables' definitions. MySQL lets

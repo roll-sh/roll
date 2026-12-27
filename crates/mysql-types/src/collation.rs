@@ -2,7 +2,7 @@
 
 use crate::charset::Charset;
 use crate::error::{Error, Result};
-use crate::unicode::{BYTES, CaseVersion, Elements, Uca, Version, general};
+use crate::unicode::{BYTES, CaseVersion, Elements, LANGUAGES, SEVERAL, Uca, Version, general};
 use crate::work::{Held, Work};
 use std::cmp::Ordering;
 use std::fmt;
@@ -74,7 +74,18 @@ static ALL: LazyLock<Vec<Collation>> = LazyLock::new(|| {
     let bytes: &'static [Info] = Vec::leak(BYTES.1.iter().map(|c| {
         Info { id: c.id, name: &c.name, charset: Charset::Byte(c.set), order: Order::Weights(&c.weights), pad: true, default: c.default }
     }).collect());
-    let mut all: Vec<Collation> = UNICODE.iter().chain(bytes).map(Collation).collect();
+    let languages: &'static [Info] = Vec::leak(LANGUAGES.iter().flat_map(|l| {
+        let new = l.base == Version::V900;
+        let of = |which: usize, set: Charset, prefix: &str, end: &str, levels| Info {
+            id: l.ids[which], name: format!("{prefix}_{}_{end}", l.name).leak(), charset: set, order: Order::Uca(Version::Of(l), levels), pad: !new, default: false,
+        };
+        if new {
+            [of(0, Charset::Utf8mb4, "utf8mb4", "0900_ai_ci", 1), of(1, Charset::Utf8mb4, "utf8mb4", "0900_as_cs", 3)]
+        } else {
+            [of(0, Charset::Utf8mb4, "utf8mb4", "ci", 1), of(1, Charset::Utf8mb3, "utf8mb3", "ci", 1)]
+        }
+    }).collect());
+    let mut all: Vec<Collation> = UNICODE.iter().chain(bytes).chain(languages).map(Collation).collect();
     all.sort_by_key(|c| c.id());
     all
 });
@@ -167,15 +178,20 @@ impl Collation {
 
     /// `SORTLEN`: how much longer than a text the server says its sort key may be.
     pub fn sort_length(self) -> u64 {
-        match self.name() {
-            n if n.contains("_unicode_") => 8,
-            n if n.contains("_0900_") && !n.ends_with("_bin") => 0,
+        match self.0.order {
+            Order::Uca(v, _) if Uca::get(v).version == Version::V900 => 0,
+            Order::Uca(..) => 8,
             _ => 1,
         }
     }
 
     pub fn case_version(self) -> CaseVersion {
-        if self.0.name.contains("_0900_") { CaseVersion::V9 } else { CaseVersion::V3 }
+        match self.0.name {
+            n if n.contains("_0900_") => CaseVersion::V9,
+            n if n.contains("_520_") => CaseVersion::V5,
+            n if n.ends_with("_turkish_ci") => CaseVersion::Turkish,
+            _ => CaseVersion::V3,
+        }
     }
 
     pub fn upper(self, b: &[u8]) -> Vec<u8> {
@@ -191,9 +207,14 @@ impl Collation {
     }
 
     pub fn compare(self, a: &[u8], b: &[u8]) -> Ordering {
+        self.compare_with(a, b, self.space())
+    }
+
+    /// `space`: the weight that the shorter one goes on with, if its end isn't the end.
+    fn compare_with(self, a: &[u8], b: &[u8], space: Option<u32>) -> Ordering {
         let cs = self.charset();
         match self.0.order {
-            Order::Bytes if !self.0.pad => a.cmp(b),
+            Order::Bytes if space.is_none() => a.cmp(b),
             Order::Bytes if cs.min_len() == 1 => {
                 let n = a.len().min(b.len());
                 a[..n].cmp(&b[..n]).then_with(|| {
@@ -201,9 +222,9 @@ impl Collation {
                     if a.len() > n { rest(&a[n..]) } else { rest(&b[n..]).reverse() }
                 })
             }
-            Order::Bytes | Order::CodePoints => by_weight(cs.iter(a).map(|c| c as u32), cs.iter(b).map(|c| c as u32), self.space()),
-            Order::Weights(t) => by_weight(a.iter().map(|&x| t[x as usize] as u32), b.iter().map(|&x| t[x as usize] as u32), self.space()),
-            Order::General => by_weight(cs.iter(a).map(general), cs.iter(b).map(general), self.space()),
+            Order::Bytes | Order::CodePoints => by_weight(cs.iter(a).map(|c| c as u32), cs.iter(b).map(|c| c as u32), space),
+            Order::Weights(t) => by_weight(a.iter().map(|&x| t[x as usize] as u32), b.iter().map(|&x| t[x as usize] as u32), space),
+            Order::General => by_weight(cs.iter(a).map(general), cs.iter(b).map(general), space),
             Order::Uca(v, levels) => {
                 let uca = Uca::get(v);
                 let (mut a, mut b) = (a, b);
@@ -215,7 +236,7 @@ impl Collation {
                     }
                 }
                 (0..levels).map(|l| {
-                    by_weight(Weights::new(uca, cs, a, l), Weights::new(uca, cs, b, l), if l == 0 { self.space() } else { None })
+                    by_weight(Weights::new(uca, cs, a, l), Weights::new(uca, cs, b, l), if l == 0 { space } else { None })
                 }).find(|o| o.is_ne()).unwrap_or(Ordering::Equal)
             }
         }
@@ -255,12 +276,17 @@ impl Collation {
         }
     }
 
+    /// The bytes of a character's weight in a `_bin`: two are enough for the first plane.
+    fn bin_width(self) -> usize {
+        if matches!(self.charset(), Charset::Utf8mb3 | Charset::Ucs2) { 2 } else { 3 }
+    }
+
     /// The bytes [`Collation::weight_string`] makes.
     pub fn weight_size(self, s: &[u8]) -> usize {
         let cs = self.charset();
         match self.0.order {
             Order::Bytes if cs.min_len() == 1 && (cs.max_len() == 1 || self.id() == 309) => s.len(),
-            Order::Bytes | Order::CodePoints => cs.chars(s) * 3,
+            Order::Bytes | Order::CodePoints => cs.chars(s) * self.bin_width(),
             Order::Weights(_) => s.len(),
             Order::General => cs.chars(s) * 2,
             Order::Uca(v, levels) => (0..levels).map(|l| Weights::new(Uca::get(v), cs, s, l).count() * 2 + 2).sum::<usize>() - 2,
@@ -274,7 +300,7 @@ impl Collation {
         let mut out = Vec::with_capacity(self.weight_size(s));
         match plain.order {
             Order::Bytes if cs.min_len() == 1 && (cs.max_len() == 1 || self.id() == 309) => out.extend_from_slice(s),
-            Order::Bytes | Order::CodePoints => cs.iter(s).for_each(|c| out.extend_from_slice(&(c as u32).to_be_bytes()[1..])),
+            Order::Bytes | Order::CodePoints => cs.iter(s).for_each(|c| out.extend_from_slice(&(c as u32).to_be_bytes()[4 - self.bin_width()..])),
             Order::Weights(t) => out.extend(s.iter().map(|&b| t[b as usize])),
             Order::General => cs.iter(s).for_each(|c| out.extend_from_slice(&(general(c) as u16).to_be_bytes())),
             Order::Uca(v, levels) => for l in 0..levels {
@@ -291,7 +317,7 @@ impl Collation {
     pub(crate) fn weight_width(self, chars: u32) -> u32 {
         let wide = self.charset().max_len();
         let n = match self.0.order {
-            Order::Uca(Version::V900, levels) => chars.saturating_mul(16 * wide * levels as u32).saturating_add(2 * (levels as u32 - 1)),
+            Order::Uca(v, levels) if Uca::get(v).version == Version::V900 => chars.saturating_mul(16 * wide * levels as u32).saturating_add(2 * (levels as u32 - 1)),
             Order::Uca(..) => chars.saturating_mul(32 * wide),
             Order::General => chars.saturating_mul(2 * wide),
             Order::Weights(_) => chars,
@@ -325,7 +351,8 @@ impl Collation {
     }
 
     /// Where `needle` is in `hay`, both counted in bytes: the start and the end of what matched. As the
-    /// server does it: what stands at a character's start, as long as the needle in bytes, and equal.
+    /// server does it: what stands at a character's start, as long as the needle in bytes, and equal, its
+    /// spaces at the end too.
     pub fn find(self, hay: &[u8], needle: &[u8], from: usize, work: &mut Work) -> Result<Option<(usize, usize)>> {
         let cs = self.charset();
         if from > hay.len() {
@@ -363,8 +390,9 @@ impl Collation {
         let (mut start, mut compared) = (from, 0);
         while start + needle.len() <= hay.len() {
             let end = start + needle.len();
-            if self.starts_alike(&hay[start..end], needle) {
-                if self.eq(&hay[start..end], needle) {
+            let here = &hay[start..self.whole(hay, start, end)];
+            if self.starts_alike(here, needle) {
+                if self.compare_with(here, needle, None).is_eq() {
                     return Ok(Some((start, end)));
                 }
                 compared += needle.len();
@@ -377,6 +405,16 @@ impl Collation {
             work.step(1)?;
         }
         Ok(None)
+    }
+
+    /// Where a place that ends within a character ends: for Unicode's collations before that character.
+    fn whole(self, hay: &[u8], start: usize, end: usize) -> usize {
+        let within = |&at: &usize| hay.get(at).is_some_and(|b| b & 0xc0 == 0x80);
+        if !matches!(self.0.order, Order::Uca(..)) || !self.charset().is_utf8() || !within(&end) {
+            return end;
+        }
+        let first = (start..end).rev().find(|at| !within(at));
+        first.filter(|&at| at + self.charset().step(&hay[at..]) > end).unwrap_or(end)
     }
 
     /// Whether the first weights are the same: they are of equal strings.
@@ -424,7 +462,8 @@ impl Collation {
                 up_to.add(self, &hay[at..at + n]);
                 at += n;
             }
-            let same = if at == end {
+            let whole = self.whole(hay, start, end);
+            let same = if at == whole {
                 up_to.is_after(&before, &wanted)
             } else {
                 // It ends within a character, whose first bytes are none.
@@ -434,7 +473,7 @@ impl Collation {
             };
             if same {
                 work.step(needle.len())?;
-                if self.eq(&hay[start..end], needle) {
+                if self.compare_with(&hay[start..whole], needle, None).is_eq() {
                     return Ok(Some((start, end)));
                 }
             }
@@ -753,13 +792,13 @@ fn padded(weights: impl Iterator<Item = u32>, space: Option<u32>, put: impl Fn(u
 }
 
 /// Compares the ASCII both begin with: how much of it has equal primary weights, or the order when
-/// one differs. Every such character has one weight of its own (or none: there it stops).
+/// one differs. Every such character has one weight of its own (or none, or several: there it stops).
 fn ascii_start(uca: &Uca, a: &[u8], b: &[u8]) -> Result<usize, Ordering> {
     let weight = |x: u8| uca.ascii.get(x as usize).copied().unwrap_or(0);
     let n = a.len().min(b.len());
     for i in 0..n {
         let (x, y) = (weight(a[i]), weight(b[i]));
-        if x == 0 || y == 0 {
+        if x == 0 || y == 0 || x == SEVERAL || y == SEVERAL {
             return Ok(i);
         }
         if x != y {
@@ -797,7 +836,7 @@ impl Iterator for Weights<'_> {
                 }
             }
             let &first = self.rest.first()?;
-            if first < 128 && self.level == 0 && self.charset.is_ascii_based() {
+            if first < 128 && self.level == 0 && self.charset.is_ascii_based() && self.uca.ascii[first as usize] != SEVERAL {
                 self.rest = &self.rest[1..];
                 match self.uca.ascii[first as usize] {
                     0 => continue,
@@ -871,7 +910,7 @@ mod tests {
             let mut start = from;
             let mut wanted = None;
             while start + needle.len() <= hay.len() {
-                if c.eq(&hay[start..start + needle.len()], &needle) {
+                if c.compare_with(&hay[start..c.whole(&hay, start, start + needle.len())], &needle, None).is_eq() {
                     wanted = Some((start, start + needle.len()));
                     break;
                 }
