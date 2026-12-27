@@ -50161,3 +50161,19 @@ Found by the function mode, open (agent 365), 18.6 against ours:
 - `SELECT '0/0'::pg_lsn + 'NaN'::numeric`: 0A000; ours 22003 with the same words (`-` too: not checked).
 - `CREATE FUNCTION f5() RETURNS SETOF numrange LANGUAGE sql AS $$SELECT numrange(0, 1, 'x') FROM a WHERE ('[1]'::jsonb)::bool$$; SELECT * FROM f5()`: 42601 "invalid range bound flags"; ours 22023, of the other expression. Outside a function both give the same.
 - `CREATE FUNCTION f7() RETURNS void LANGUAGE plpgsql AS $$BEGIN SELECT FROM a; END$$; SELECT f7()`: 42601 "query has no destination for result data"; ours runs it.
+
+**USAGE on a schema is asked where a name is looked up** (a369-1u, 2026-12-27). Functions, types, operators and the other objects written with their
+schema ask for USAGE on it, as tables did, also in reg* input and the catalog functions.
+- `names::SearchPath` holds the schemas and who asks. A qualified name is found only through its `namespace` (LookupExplicitNamespace), which asks
+  the current role, live. `Catalog::schema_unchecked` finds a schema for the engine's own names, and where a statement names the schema itself.
+- What was bound before asks nothing: bind it in `Binder::as_bound` or `of_bound`, and look up through `Binder::names_path()`, never
+  `ctx.search_path`. A stored expression the rewriter puts into a user's statement goes through `ast::bound_expr`, a relation by
+  `ast::BOUND_RELATION`. SQL functions' text bodies and PL/pgSQL do ask, as whoever runs them.
+- The path skips schemas its role may not use (`SearchPath::of_role`).
+- Who goes by the last part of a name calls `SearchPath::may_name` first: the compiler doesn't see that a schema was dropped. IF EXISTS skips what
+  isn't there, never a missing right.
+- Stricter than 18.6 on purpose: another role's execution of a prepared statement, or of a PL/pgSQL function run before, looks its names up again.
+- Open, older: EXCLUDE's and ORDER BY USING's operators and several collations go by the last part of their name; COPY TO under row security leaves generated columns out; CREATE SEQUENCE AS takes a domain; a stored
+  COLLATE is shown without its schema (pg_dump), a partition key's inlined function as its body; information_schema shows everybody every table;
+  GRANT ON ALL FUNCTIONS leaves out a range type's constructors; an error in EXECUTE's new plan or a cursor's OPEN has no position.
+Tests: goldens `a369_schema_usage`, `_rules` (what rules mix), `_ddl` (raw text beside stored), `_shown` (definitions a stranger reads), `a369_column_collate`.

@@ -32,7 +32,7 @@ pub fn statlist(ctx: &ExecCtx, t: &Arc<Table>, inh: bool) -> Vec<StatInfo> {
         let Some(data) = st.data.iter().find(|d| d.inherit == inh) else {
             continue;
         };
-        let mut b = crate::sql::binder::Binder::new(ctx, Vec::new());
+        let mut b = crate::sql::binder::Binder::of_bound(ctx, Vec::new());
         let exprs: crate::error::Result<Vec<Expr>> = st
             .exprs
             .iter()

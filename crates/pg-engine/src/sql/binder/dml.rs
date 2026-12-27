@@ -65,11 +65,11 @@ impl Binder<'_, '_> {
             for c in &ix.columns {
                 keys.push(match &c.key {
                     IndexKey::Column(i) => Expr::Col(*i, t.columns[*i].ty.clone()),
-                    IndexKey::Expr(sql) => self.bind_over_table(t, &ast::parse_expr(sql)?, Clause::IndexExpr)?,
+                    IndexKey::Expr(sql) => self.as_bound(|b| b.bind_over_table(t, &ast::parse_expr(sql)?, Clause::IndexExpr))?,
                 });
             }
             let predicate = match &ix.predicate {
-                Some(sql) => Some(self.bind_over_table(t, &ast::parse_expr(sql)?, Clause::IndexPredicate)?),
+                Some(sql) => Some(self.as_bound(|b| b.bind_over_table(t, &ast::parse_expr(sql)?, Clause::IndexPredicate))?),
                 None => None,
             };
             Ok((keys, predicate))
@@ -149,14 +149,14 @@ impl Binder<'_, '_> {
                     IndexKey::Column(i) => Expr::Col(*i, t.columns[*i].ty.clone()),
                     IndexKey::Expr(sql) => {
                         let n = ast::parse_expr(sql)?;
-                        self.bind_over_table(t, &n, Clause::IndexExpr)?
+                        self.as_bound(|b| b.bind_over_table(t, &n, Clause::IndexExpr))?
                     }
                 });
             }
             let predicate = match &ix.predicate {
                 Some(sql) => {
                     let n = ast::parse_expr(sql)?;
-                    let e = self.bind_over_table(t, &n, Clause::IndexPredicate)?;
+                    let e = self.as_bound(|b| b.bind_over_table(t, &n, Clause::IndexPredicate))?;
                     Some(self.coerce_bool(e, "WHERE")?)
                 }
                 None => None,
@@ -241,7 +241,10 @@ impl Binder<'_, '_> {
                 continue;
             };
             let when = match &trig.when {
-                Some(w) => Some(self.bind_trigger_when_as(t, &ast::parse_expr(w)?, true)?),
+                Some(w) => {
+                    let n = ast::parse_expr(w)?;
+                    Some(self.as_bound(|b| b.bind_trigger_when_as(t, &n, true))?)
+                }
                 None => None,
             };
             out.push(BoundTrigger {
@@ -263,7 +266,7 @@ impl Binder<'_, '_> {
     /// A trigger's WHEN condition: OLD columns at 0.., NEW columns after them.
     pub(crate) fn bind_trigger_when(&mut self, t: &Arc<Table>, sql: &str) -> Result<Expr> {
         let node = ast::parse_expr(sql)?;
-        self.bind_trigger_when_node(t, &node)
+        self.as_bound(|b| b.bind_trigger_when_node(t, &node))
     }
 
     /// `bind_trigger_when` of the condition as written (errors point into the statement).
@@ -307,7 +310,7 @@ impl Binder<'_, '_> {
         // (Nor are they part of the statement's query tree: what collects dependencies
         // doesn't see them.)
         let deps = (self.deps.as_ref().map(|d| d.len()), self.rowtype_deps.len());
-        let r = self.table_rules_inner(t);
+        let r = self.as_bound(|b| b.table_rules_inner(t));
         if let (Some(n), Some(d)) = (deps.0, self.deps.as_mut()) {
             d.truncate(n);
         }
@@ -383,7 +386,7 @@ impl Binder<'_, '_> {
                 }
                 _ => match type_default {
                     Some(text) => Some(Expr::Const(
-                        crate::types::text::parse_value(&text, &c.ty, self.ctx.fmt())?,
+                        crate::types::text::parse_value(&text, &c.ty, self.literal_fmt())?,
                         c.ty.clone(),
                     )),
                     None => None,
@@ -459,8 +462,9 @@ impl Binder<'_, '_> {
         } else {
             Some(rv.schemaname.as_str())
         };
+        let path = self.relation_path(rv);
         if let Some(s) = schema {
-            self.check_schema_usage(s, rv.location)?;
+            path.namespace(&self.cat, s).map_err(|e| super::ast::with_pos(e, rv.location))?;
         }
         // (setTargetTable: a transition table, an ephemeral relation, can't be written.)
         if self.transition_table(rv)?.is_some() {
@@ -486,12 +490,12 @@ impl Binder<'_, '_> {
             _ => tt::DELETE,
         };
         if self.refs.is_some()
-            && let Some(r) = self.cat.find(schema, &rv.relname, &self.ctx.search_path)
+            && let Some(r) = self.cat.find(schema, &rv.relname, &path)?
         {
             let aliased = rv.alias.is_some();
             self.note_rel_ref(rv.location, r.oid(), super::refs::RelUse::Target, aliased);
         }
-        match self.cat.find(schema, &rv.relname, &self.ctx.search_path) {
+        match self.cat.find(schema, &rv.relname, &path)? {
             Some(Relation::Table(t)) if merge && t.is_foreign() => Err(Error::new(
                 code::WRONG_OBJECT_TYPE,
                 format!("cannot execute MERGE on relation \"{}\"", rv.relname),
@@ -653,7 +657,7 @@ impl Binder<'_, '_> {
                     || crate::catalog::system::SysTable::lookup(
                         schema,
                         &rv.relname,
-                        &self.ctx.search_path,
+                        self.names_path(),
                     )
                     .is_some()
                 {
@@ -1736,14 +1740,16 @@ impl Binder<'_, '_> {
                         b.bind_expr(ie.expr.as_deref().unwrap())
                     })?
                 };
-                let coll = super::ast::names(&ie.collation).last().cloned();
+                let coll = super::ast::names(&ie.collation);
+                self.names_path().may_name(&self.cat, &coll).map_err(|e| super::ast::with_pos(e, inf.location))?;
+                let coll = coll.last().cloned();
                 let opclass = if ie.opclass.is_empty() {
                     None
                 } else {
                     let parts = super::ast::names(&ie.opclass);
                     let c = self
                         .cat
-                        .find_opclass(403, &parts, &self.ctx.search_path)?
+                        .find_opclass(403, &parts, self.names_path())?
                         .ok_or_else(|| {
                             Error::new(
                                 code::UNDEFINED_OBJECT,
@@ -3279,7 +3285,7 @@ impl Binder<'_, '_> {
         }
         let mut members = Vec::new();
         if inh {
-            let my_temp = self.cat.schema_by_name("pg_temp").map(|s| s.oid);
+            let my_temp = self.cat.schema_unchecked("pg_temp").map(|s| s.oid);
             for oid in self.cat.expansion(t.oid).into_iter().skip(1) {
                 let Some(child) = self.cat.table(oid).cloned() else {
                     continue;

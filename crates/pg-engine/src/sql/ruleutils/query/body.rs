@@ -27,7 +27,7 @@ impl Drop for Reset {
 pub(in crate::sql::ruleutils) fn function_body(ctx: &ExecCtx, f: &Function) -> Option<String> {
     let kind = f.sql_body?;
     let stmts = crate::sql::parse::parse(&f.body).ok()?;
-    let mut b = Binder::new(ctx, vec![]);
+    let mut b = Binder::of_bound(ctx, vec![]);
     b.deparse = true;
     b.level().barrier = true;
     // The body's level: its arguments are parameters, printed by name.
@@ -228,16 +228,7 @@ impl Views<'_, '_, '_> {
 
     /// The table a statement writes.
     fn target_table(&self, rv: &pb::RangeVar) -> Option<Arc<Table>> {
-        let full = if rv.schemaname.is_empty() {
-            quote_ident(&rv.relname)
-        } else {
-            format!(
-                "{}.{}",
-                quote_ident(&rv.schemaname),
-                quote_ident(&rv.relname)
-            )
-        };
-        let oid = self.ctx.fmt().names.clone()?.rel_oid(&full).ok()?;
+        let oid = super::bound_relation(self.ctx, rv)?;
         // (A view: a rule's action may write one.)
         (self.b.cat.tables.get(&oid).cloned())
             .or_else(|| self.b.cat.views.get(&oid).map(|v| v.as_table()))

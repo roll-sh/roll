@@ -762,7 +762,8 @@ fn temp_alias(
 /// The relation a RangeVar names in `cat`.
 fn rel_oid(ctx: &ExecCtx, cat: &Catalog, rv: &pb::RangeVar) -> Option<u32> {
     let schema = (!rv.schemaname.is_empty()).then_some(rv.schemaname.as_str());
-    cat.find(schema, &rv.relname, &ctx.search_path).map(|r| r.oid())
+    // (The statement ran: it was allowed.)
+    cat.find(schema, &rv.relname, &ctx.search_path.as_bound()).ok()?.map(|r| r.oid())
 }
 
 /// The commands a statement ran, as `EventTriggerCollectSimpleCommand` & co. record them.
@@ -829,7 +830,7 @@ fn commands(ctx: &ExecCtx, node: &NodeEnum, tag: &str, before: &Catalog, after: 
             }
         }
         N::CreateSchemaStmt(s) => {
-            if let Some(sc) = after.schema_by_name(&s.schemaname) {
+            if let Some(sc) = after.schema_unchecked(&s.schemaname) {
                 out.extend(command(after, (NAMESPACE, sc.oid, 0), "CREATE SCHEMA"));
             }
             // transformCreateSchemaStmt runs them grouped: sequences, tables, views,
@@ -860,7 +861,7 @@ fn commands(ctx: &ExecCtx, node: &NodeEnum, tag: &str, before: &Catalog, after: 
                         }
                     }
                     Some(n) => {
-                        if let Some(sc) = after.schema_by_name(&s.schemaname) {
+                        if let Some(sc) = after.schema_unchecked(&s.schemaname) {
                             let tag = super::write_command(n).unwrap_or_default();
                             let found = new_object_in(before, after, sc.oid, n);
                             if let Some(a) = found {
@@ -1057,7 +1058,7 @@ fn reindexed(ctx: &ExecCtx, cat: &Catalog, s: &pb::ReindexStmt) -> Vec<u32> {
             .map(table_indexes)
             .unwrap_or_default(),
         K::ReindexObjectSchema => {
-            let Some(sc) = cat.schema_by_name(&s.name) else {
+            let Some(sc) = cat.schema_unchecked(&s.name) else {
                 return Vec::new();
             };
             let mut out = Vec::new();
@@ -1206,11 +1207,11 @@ impl Ddl<'_, '_> {
         let parts = names(&s.funcname);
         let fname = parts.last().cloned().unwrap_or_default();
         let path: Vec<u32> = if parts.len() > 1 {
-            vec![self.cat.schema_oid(&parts[parts.len() - 2])?]
+            vec![self.schema_to_look_in(&parts[parts.len() - 2])?]
         } else {
             self.search_path()
                 .iter()
-                .filter_map(|n| self.cat.schema_by_name(n).map(|s| s.oid))
+                .filter_map(|n| self.cat.schema_unchecked(n).map(|s| s.oid))
                 .collect()
         };
         let func = path.iter().find_map(|sch| {

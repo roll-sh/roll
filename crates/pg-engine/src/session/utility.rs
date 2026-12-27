@@ -275,7 +275,7 @@ impl Session {
                 Some(crate::catalog::tsearch::check_ts_config_setting(
                     &cat,
                     &v,
-                    &self.state.search_path(),
+                    &self.state.lookup_path(&cat),
                 )?)
             }
             Some(v)
@@ -502,7 +502,7 @@ impl Session {
             ));
         }
         let cat = self.state.db.catalog();
-        let path = self.state.search_path();
+        let path = self.state.lookup_path(&cat);
         let mut types = Vec::new();
         // (A parameter declared as a domain (or an array of one) is of that type: its value is
         // checked as EXECUTE coerces it, a bare `$n` reads as the domain, and
@@ -1269,7 +1269,7 @@ impl Session {
     pub(crate) fn drop_leftover_temp_objects(&mut self) {
         let own = self.state.temp_schema();
         let cat = self.state.db.catalog();
-        let left = cat.schema_by_name(&own).is_some_and(|s| cat.tables.values().any(|t| t.temporary && t.schema == s.oid));
+        let left = cat.schema_unchecked(&own).is_some_and(|s| cat.tables.values().any(|t| t.temporary && t.schema == s.oid));
         drop(cat);
         if left {
             self.state.definer.borrow_mut().push(crate::catalog::BOOTSTRAP_SUPERUSER_OID);

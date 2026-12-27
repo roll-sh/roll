@@ -264,14 +264,14 @@ impl Ddl<'_, '_> {
                     }
                     continue;
                 }
-                T::PublicationobjTablesInSchema => self.cat.schema_oid(&spec.name)?,
+                T::PublicationobjTablesInSchema => self.schema_named(&spec.name)?,
                 T::PublicationobjTablesInCurSchema => {
                     let path = self.cat.effective_path(self.search_path());
                     let Some(s) = self
                         .search_path()
                         .iter()
                         .filter(|s| !s.starts_with("pg_temp"))
-                        .find_map(|s| self.cat.schema_by_name(s).map(|x| x.oid))
+                        .find_map(|s| self.cat.schema_unchecked(s).map(|x| x.oid))
                         .filter(|s| path.contains(s))
                     else {
                         return Err(Error::new(
@@ -293,9 +293,6 @@ impl Ddl<'_, '_> {
     /// One relation by name (table_openrv): a table, or another kind of relation.
     fn open_rel(&self, rv: &pb::RangeVar) -> Result<RelRef> {
         let schema = (!rv.schemaname.is_empty()).then_some(rv.schemaname.as_str());
-        if let Some(s) = schema {
-            self.require_schema_usage(s)?;
-        }
         let other = |oid: u32, name: &str, kind: char| RelRef::Other {
             oid,
             name: name.to_string(),

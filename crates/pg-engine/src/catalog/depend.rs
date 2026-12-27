@@ -209,7 +209,7 @@ fn expr_refs(cat: &Catalog, e: &Expr, table: Option<u32>, out: &mut Vec<Addr>) {
 
 /// A binder collecting dependencies, as parse analysis sees the expression.
 fn dep_binder<'a, 'b>(ctx: &'b ExecCtx<'a>, cat: &Arc<Catalog>) -> Binder<'a, 'b> {
-    let mut b = Binder::new(ctx, Vec::new());
+    let mut b = Binder::of_bound(ctx, Vec::new());
     b.cat = cat.clone();
     b.deparse = true;
     b.deps = Some(Vec::new());
@@ -395,13 +395,9 @@ pub fn depends_in(ctx: &ExecCtx, cat: &Arc<Catalog>, scope: &Scope) -> Vec<Depen
 fn depends_scoped(ctx: &ExecCtx, cat: &Arc<Catalog>, scope: Option<&Scope>) -> Vec<Depend> {
     // Stored expressions are read with the session's search_path (a system view's query
     // runs with pg_catalog's alone).
-    let session_path = ctx.sess.shared_search_path();
-    let mut rows = if ctx.search_path == session_path {
-        derived_depends(ctx, cat, scope)
-    } else {
-        let child = ctx.child_with_path(ctx.params, session_path);
-        derived_depends(&child, cat, scope)
-    };
+    // (Whoever asks: what an object depends on doesn't follow from their rights.)
+    let session_path = super::names::SearchPath::engine(ctx.sess.shared_search_path());
+    let mut rows = derived_depends(&ctx.child_with_path(ctx.params, session_path), cat, scope);
     let edits = &cat.depend_edits;
     if !edits.is_empty() {
         rows.retain(|d| !edits.removed.contains(&(d.obj, d.refobj, d.kind)));
@@ -2747,8 +2743,9 @@ pub fn collation_name_in_path(
     sp: &[String],
     d: &crate::types::collation::CollationDef,
 ) -> String {
-    let found = crate::types::collation::resolve(cat, sp, std::slice::from_ref(&d.name));
-    if found.is_some_and(|f| f.oid == d.oid) {
+    let path = super::names::SearchPath::engine(sp);
+    let found = crate::types::collation::resolve(cat, &path, std::slice::from_ref(&d.name));
+    if found.is_ok_and(|f| f.is_some_and(|f| f.oid == d.oid)) {
         quote_ident(&d.name)
     } else {
         format!(

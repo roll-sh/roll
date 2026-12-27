@@ -128,7 +128,7 @@ pub fn target_check(t: &Table, mode: u32, ctx: &ExecCtx) -> Result<()> {
 pub fn open(rel: &RemoteRel, ctx: &ExecCtx) -> Result<LocalRel> {
     let cat = ctx.catalog();
     let prereq = |m: String| Error::new(code::OBJECT_NOT_IN_PREREQUISITE_STATE, m);
-    let found = cat.schema_by_name(&rel.nsp).and_then(|s| cat.relation_in(s.oid, &rel.name));
+    let found = cat.schema_unchecked(&rel.nsp).and_then(|s| cat.relation_in(s.oid, &rel.name));
     let table: Arc<Table> = match found {
         Some(Relation::Table(t)) if !t.is_foreign() => t.clone(),
         Some(_) => {

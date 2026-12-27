@@ -2,6 +2,7 @@
 
 use super::ast::{ival, names};
 use crate::catalog::Catalog;
+use crate::catalog::names::SearchPath;
 use crate::error::{Error, Result, code};
 use crate::types::{DataType, interval_fields};
 use pg_query::protobuf as pb;
@@ -10,7 +11,7 @@ use pg_query::protobuf as pb;
 /// then the domain's base type). A shell type is an error (typenameType).
 pub fn resolve_type_name(
     cat: &Catalog,
-    search_path: &[String],
+    search_path: &SearchPath,
     tn: &pb::TypeName,
 ) -> Result<(DataType, Option<u32>)> {
     let r = resolve_type_name_shell(cat, search_path, tn)?;
@@ -36,7 +37,7 @@ pub fn resolve_type_name(
 /// signatures and CREATE TYPE.
 pub fn resolve_type_name_shell(
     cat: &Catalog,
-    search_path: &[String],
+    search_path: &SearchPath,
     tn: &pb::TypeName,
 ) -> Result<(DataType, Option<u32>)> {
     resolve_inner(cat, search_path, tn).map_err(|mut e| {
@@ -53,7 +54,7 @@ pub fn resolve_type_name_shell(
 
 fn resolve_inner(
     cat: &Catalog,
-    search_path: &[String],
+    search_path: &SearchPath,
     tn: &pb::TypeName,
 ) -> Result<(DataType, Option<u32>)> {
     let parts = names(&tn.names);
@@ -72,7 +73,7 @@ fn resolve_inner(
                 ));
             }
         };
-        let Some(crate::catalog::Relation::Table(t)) = cat.find(schema, table, search_path) else {
+        let Some(crate::catalog::Relation::Table(t)) = cat.find(schema, table, search_path).map_err(|e| crate::catalog::right_without_position(super::ast::with_pos(e, tn.location)))? else {
             return Err(crate::catalog::no_such_relation(schema, table));
         };
         let Some(i) = t.column_index(col) else {
@@ -205,7 +206,7 @@ fn interval_typmod(mods: &[pb::Node]) -> Result<i32> {
 /// Resolve a (possibly qualified) type name without modifiers.
 pub fn type_from_names(
     cat: &Catalog,
-    search_path: &[String],
+    search_path: &SearchPath,
     parts: &[String],
     loc: i32,
 ) -> Result<(DataType, Option<u32>)> {
@@ -249,6 +250,11 @@ pub fn type_from_names(
     if schema.is_none() && name == "char" {
         return Ok((DataType::Char, None));
     }
+    // (`int4` is `pg_catalog.int4` by the grammar: USAGE is asked there too.)
+    let schema_oid = match schema {
+        Some(s) => Some(search_path.namespace(cat, s).map_err(|e| super::ast::with_pos(e, loc))?),
+        None => None,
+    };
     let builtin_ok = matches!(schema, None | Some("pg_catalog"));
     if builtin_ok && let Some(t) = builtin(name) {
         return Ok((t, None));
@@ -259,17 +265,9 @@ pub fn type_from_names(
     {
         return Ok((t, None));
     }
-    let schema_oid = match schema {
-        Some(s) => match cat.schema_by_name(s) {
-            Some(sc) => Some(sc.oid),
-            None => {
-                return Err(Error::new(
-                    code::UNDEFINED_SCHEMA,
-                    format!("schema \"{s}\" does not exist"),
-                ));
-            }
-        },
-        None => None,
+    let schema_oid = match (schema, schema_oid) {
+        (Some(s), Some(None)) => return Err(crate::catalog::no_such_schema(s)),
+        (_, o) => o.flatten(),
     };
     // An array type by the name it was given (it dodged another type's).
     if let Some(elem) = cat.array_by_given_name(schema_oid, name, search_path)

@@ -156,7 +156,7 @@ impl Ddl<'_, '_> {
     /// The schemas a (possibly qualified) name is looked up in (LookupExplicitNamespace).
     fn lookup_schemas(&self, parts: &[String]) -> Result<Vec<u32>> {
         Ok(match parts {
-            [.., sc, _] => vec![self.cat.schema_oid(sc)?],
+            [.., sc, _] => vec![self.schema_to_look_in(sc)?],
             _ => self.cat.effective_path(self.search_path()),
         })
     }
@@ -270,30 +270,8 @@ impl Ddl<'_, '_> {
         format!("{}({})", parts.join("."), t.join(", "))
     }
 
-    /// QualifiedNameGetCreationNamespace.
-    fn creation_target(&mut self, parts: &[String]) -> Result<(u32, String)> {
-        match parts {
-            [.., sc, n] => {
-                let s = if sc == "pg_temp" {
-                    self.temp_schema()?
-                } else {
-                    self.cat.schema_oid(sc)?
-                };
-                Ok((s, crate::catalog::truncate_ident(n)))
-            }
-            [n] => Ok((
-                self.cat.creation_schema(self.search_path())?,
-                crate::catalog::truncate_ident(n),
-            )),
-            [] => Err(crate::error::internal("object name")),
-        }
-    }
-
     /// get_opfamily_oid.
     pub(super) fn opfamily_named(&self, am: &AmInfo, parts: &[String]) -> Result<FamilyInfo> {
-        if let [.., sc, _] = parts {
-            self.require_schema_usage(sc)?;
-        }
         self.cat
             .find_opfamily(am.oid, parts, self.search_path())?
             .ok_or_else(|| {
@@ -310,9 +288,6 @@ impl Ddl<'_, '_> {
 
     /// get_opclass_oid.
     pub(super) fn opclass_named(&self, am: &AmInfo, parts: &[String]) -> Result<ClassInfo> {
-        if let [.., sc, _] = parts {
-            self.require_schema_usage(sc)?;
-        }
         self.cat
             .find_opclass(am.oid, parts, self.search_path())?
             .ok_or_else(|| {
@@ -359,7 +334,6 @@ impl Ddl<'_, '_> {
     /// CREATE OPERATOR FAMILY.
     pub(super) fn create_opfamily(&mut self, s: &pb::CreateOpFamilyStmt) -> Result<String> {
         let (schema, name) = self.creation_target(&names(&s.opfamilyname))?;
-        self.require_schema_create(schema)?;
         let am = self.cat.index_am(&s.amname)?;
         if !self.is_superuser() {
             return Err(Error::new(
@@ -816,7 +790,6 @@ impl Ddl<'_, '_> {
     /// CREATE OPERATOR CLASS (DefineOpClass).
     pub(super) fn create_opclass(&mut self, s: &pb::CreateOpClassStmt) -> Result<String> {
         let (schema, name) = self.creation_target(&names(&s.opclassname))?;
-        self.require_schema_create(schema)?;
         let am = self.cat.index_am(&s.amname)?;
         if !self.is_superuser() {
             return Err(Error::new(
