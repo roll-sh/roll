@@ -281,17 +281,17 @@ pub struct Stmt {
     pub kind: StmtKind,
 }
 
-/// A bare variable in RETURN NEXT gets its own error message. Parentheses
-/// make it an expression, even if it binds to the same variable.
-pub(super) fn variable_name(src: &str) -> Option<String> {
-    let mut tokens = lex(src).ok()?;
-    if tokens.len() != 1 {
-        return None;
+/// The names `src` is when it is nothing but a variable, qualified or not.
+pub(super) fn variable_names(src: &str) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    for (i, t) in lex(src).ok()?.into_iter().enumerate() {
+        match t.tok {
+            Tok::Word(n) | Tok::QIdent(n) if i % 2 == 0 => names.push(n),
+            Tok::Punct('.') if i % 2 == 1 => {}
+            _ => return None,
+        }
     }
-    match tokens.pop()?.tok {
-        Tok::Word(name) | Tok::QIdent(name) => Some(name),
-        _ => None,
-    }
+    (1..=2).contains(&names.len()).then_some(names)
 }
 
 /// The `#variable_conflict error | use_variable | use_column` directive at the start of a body.

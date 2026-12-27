@@ -1697,7 +1697,13 @@ fn run_routine(
     };
     let mut in_slots = Vec::new();
     for (i, ((name, ty), v)) in f.args.iter().zip(args).enumerate() {
-        let slot = it.push_var(name.as_deref().unwrap_or(""), ty.clone(), v);
+        // (An anonymous row for a `record` parameter: a record of its shape, as when it is assigned.)
+        let shape = matches!(ty, DataType::Row(r) if r.oid == 0);
+        let assigned = shape && !v.is_null();
+        let slot = it.push_var(name.as_deref().unwrap_or(""), if shape { DataType::Record } else { ty.clone() }, v);
+        if assigned {
+            it.vars[slot].ty = ty.clone();
+        }
         it.vars[slot].domain = match domain(f.arg_domain(i))? {
             Some(d) => Some(d),
             None => fields(ty)?,
@@ -1711,7 +1717,8 @@ fn run_routine(
             .position(|(n, _)| n.as_deref() == Some(name.as_str()))
         {
             Some(i) => i,
-            None => it.push_var(name, ty.clone(), empty_value(ty)),
+            // (NULL until something is assigned: a composite one as a whole.)
+            None => it.push_var(name, ty.clone(), Value::Null),
         };
         if it.vars[slot].domain.is_none() {
             it.vars[slot].domain = match domain(f.out_domains.get(i).copied().flatten())? {
@@ -1753,8 +1760,7 @@ fn run_routine(
         return Ok(vec![
             it.out_slots
                 .iter()
-                .map(|&s| &it.vars[s].value)
-                .map(|v| if it.never_set(v) { Value::Null } else { v.clone() })
+                .map(|&s| it.vars[s].value.clone())
                 .collect(),
         ]);
     }
@@ -1768,9 +1774,6 @@ fn run_routine(
         ));
     }
     let mut v = it.ret_val.take().unwrap_or(Value::Null);
-    if it.never_set(&v) {
-        v = Value::Null;
-    }
     if let Some(from) = it.ret_ty.take()
         && !v.is_null()
         && (from != f.ret.without_typmod() || matches!(&f.ret, DataType::Row(r) if r.oid == 0))
@@ -2167,14 +2170,6 @@ pub fn table_row_type(t: &Table) -> DataType {
     )
 }
 
-/// Initial value of a variable: composite variables start as a row of NULLs.
-fn empty_value(ty: &DataType) -> Value {
-    match ty {
-        DataType::Row(f) => Value::Record(Arc::new(vec![Value::Null; f.len()])),
-        _ => Value::Null,
-    }
-}
-
 /// A bound expression or statement.
 enum Compiled {
     Query {
@@ -2339,9 +2334,6 @@ struct Interp<'c, 'a> {
     ret_val: Option<Value>,
     /// The type RETURN's value has, when it still needs the cast to the return type.
     ret_ty: Option<DataType>,
-    /// The row of NULLs a composite variable without a default starts as, by slot. A value that is this very
-    /// row was never set, by whatever variables it went: in a trigger it counts as the NULL it is in Postgres.
-    unset: HashMap<usize, Arc<Vec<Value>>>,
     /// Whether a trigger assigned NULL to its NEW and its OLD.
     emptied: [bool; 2],
     /// How many columns the row had that a trigger assigned to its NEW and its OLD, where the table has another
@@ -2508,7 +2500,6 @@ impl<'c, 'a> Interp<'c, 'a> {
             strict_multi,
             ret_val: None,
             ret_ty: None,
-            unset: HashMap::new(),
             emptied: [false; 2],
             misshapen: [None; 2],
             width: None,
@@ -2546,6 +2537,36 @@ impl<'c, 'a> Interp<'c, 'a> {
             .rev()
             .find(|(n, _)| n == name)
             .map(|(_, s)| *s)
+    }
+
+    /// The variable `text` is when it is nothing else, its label's name before it or not.
+    fn whole_variable(&self, text: &str) -> Option<usize> {
+        match &parse::variable_names(text)?[..] {
+            [name] => self.lookup(name),
+            [label, name] => self.label_lookup(label, name),
+            _ => None,
+        }
+    }
+
+    /// instantiate_empty_record_variable: a composite variable that is NULL as a whole becomes a row of
+    /// NULLs. RETURN NEXT does so to the variable it returns.
+    fn instantiate(&mut self, slot: usize) -> Result<()> {
+        let var = &mut self.vars[slot];
+        if !var.value.is_null() {
+            return Ok(());
+        }
+        match &var.ty {
+            DataType::Row(f) => var.value = Value::Record(Arc::new(vec![Value::Null; f.len()])),
+            DataType::Record => {
+                return Err(Error::new(
+                    code::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    format!("record \"{}\" is not assigned yet", var.name),
+                )
+                .detail("The tuple structure of a not-yet-assigned record is indeterminate."));
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// The scope entries a label names.
@@ -2823,7 +2844,7 @@ impl<'c, 'a> Interp<'c, 'a> {
 
     /// cached_plan_cost of `plan` run with the variables' current values.
     fn plan_cost(&self, plan: &Arc<Plan>, custom: bool) -> f64 {
-        let values: Vec<Value> = self.vars.iter().map(|v| self.passed(&v.value)).collect();
+        let values: Vec<Value> = self.vars.iter().map(|v| v.value.clone()).collect();
         let cx = self.cx();
         cx.with_outer(Rc::new(values), || Ok(crate::session::plan_cost_estimate(&cx, plan, 0, custom)))
             .unwrap_or_default()
@@ -3031,7 +3052,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                 .vars
                 .iter()
                 .map(|v| {
-                    let c = Expr::Const(self.passed(&v.value), v.ty.clone());
+                    let c = Expr::Const(v.value.clone(), v.ty.clone());
                     // (A Const with the variable's collation, as the Param it replaces.)
                     let c = match &v.coll {
                         Some(coll) if v.ty.collatable() => Expr::Collate(
@@ -3101,7 +3122,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         };
         self.check_read_only(c)?;
         crate::sql::binder::perms::check(perms, &self.cx())?;
-        let values: Vec<Value> = self.vars.iter().map(|v| self.passed(&v.value)).collect();
+        let values: Vec<Value> = self.vars.iter().map(|v| v.value.clone()).collect();
         let cx = self.cx();
         let child = cx.child(&[]);
         // auto_explain.log_nested_statements: the plan of a query run through SPI. Only an
@@ -3397,16 +3418,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                         self.cast(v, &from, &ty)?
                     }
                     Some(e) => self.eval(e, Some(&ty))?.0,
-                    None => match empty_value(&ty) {
-                        Value::Record(r) => {
-                            let first = self.unset.entry(self.vars.len()).or_insert_with(|| r.clone());
-                            if first.len() != r.len() {
-                                *first = r;
-                            }
-                            Value::Record(first.clone())
-                        }
-                        v => v,
-                    },
+                    None => Value::Null,
                 };
                 // (A composite variable without a DEFAULT starts out NULL as a whole: its
                 // fields' domains have nothing to check yet.)
@@ -3532,7 +3544,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             Some(f) => match &var.ty {
                 DataType::Row(_)
                     if self.ret == DataType::Trigger
-                        && if slot < 2 { self.emptied[slot] } else { var.dynamic && (var.value.is_null() || self.never_set(&var.value)) } =>
+                        && if slot < 2 { self.emptied[slot] } else { var.dynamic && var.value.is_null() } =>
                 {
                     return Err(unassigned(&var.name));
                 }
@@ -3609,7 +3621,7 @@ impl<'c, 'a> Interp<'c, 'a> {
     fn store(&mut self, p: &Place, v: Value, vty: &DataType) -> Result<()> {
         let ctx = &self.cx();
         if p.slot < 2 && p.field.is_none() {
-            self.emptied[p.slot] = v.is_null() || self.never_set(&v);
+            self.emptied[p.slot] = v.is_null();
             self.misshapen[p.slot] = None;
         }
         let var = &mut self.vars[p.slot];
@@ -3693,21 +3705,10 @@ impl<'c, 'a> Interp<'c, 'a> {
         Ok(())
     }
 
-    /// A variable's value as a statement or an expression gets it: in a trigger, one that was never set is NULL.
-    fn passed(&self, v: &Value) -> Value {
-        if self.ret == DataType::Trigger && self.never_set(v) { Value::Null } else { v.clone() }
-    }
-
-    fn never_set(&self, v: &Value) -> bool {
-        matches!(v, Value::Record(r) if self.unset.values().any(|u| Arc::ptr_eq(u, r)))
-    }
-
+    /// Cast a value at run time (assignment rules).
     fn cast(&self, v: Value, from: &DataType, to: &DataType) -> Result<Value> {
         if v.is_null() || from == to || *to == DataType::Record {
             return Ok(v);
-        }
-        if self.ret == DataType::Trigger && self.never_set(&v) {
-            return Ok(Value::Null);
         }
         if let (DataType::Row(fields), Value::Record(items)) = (to, &v) {
             let from_fields: Vec<DataType> = match from {
@@ -3762,7 +3763,20 @@ impl<'c, 'a> Interp<'c, 'a> {
                 } else {
                     p.ty.clone()
                 };
-                self.store(&p, v, &vty)?;
+                if have_row {
+                    self.store(&p, v, &vty)?;
+                } else {
+                    // (exec_move_row without a row: a row of NULLs, which no domain is asked about, its own
+                    // or its fields'.)
+                    if p.slot < 2 {
+                        self.emptied[p.slot] = false;
+                    }
+                    let var = &mut self.vars[p.slot];
+                    if var.dynamic {
+                        var.ty = vty;
+                    }
+                    var.value = v;
+                }
                 self.reshaped(&p, Some(cols.len()));
                 return Ok(());
             }
@@ -4107,6 +4121,10 @@ impl<'c, 'a> Interp<'c, 'a> {
                     }
                 };
                 let any = !rows.is_empty();
+                if !any {
+                    // (exec_for_query: without a row its variables are set to NULL.)
+                    self.assign_row(targets, None, &cols)?;
+                }
                 for row in rows {
                     self.assign_row(targets, Some(row), &cols)?;
                     let f = self.stmts(body)?;
@@ -4272,11 +4290,8 @@ impl<'c, 'a> Interp<'c, 'a> {
                     } else if self.ret == DataType::Trigger || matches!(target, Some(DataType::Row(_))) {
                         // A composite as it is: its row type is checked as the function
                         // exits (exec_stmt_return, then convert_tuples_by_position).
-                        let (mut v, ty) = self.eval(e, None)?;
+                        let (v, ty) = self.eval(e, None)?;
                         if self.ret == DataType::Trigger {
-                            if self.never_set(&v) {
-                                v = Value::Null;
-                            }
                             self.ret_width = (0..2).find_map(|i| match (&self.vars[i].value, &v) {
                                 (Value::Record(a), Value::Record(b)) if Arc::ptr_eq(a, b) => self.misshapen[i],
                                 _ => None,
@@ -4313,10 +4328,12 @@ impl<'c, 'a> Interp<'c, 'a> {
                                 "RETURN NEXT must have a parameter",
                             ));
                         }
-                        self.out_slots
-                            .iter()
-                            .map(|&s| self.vars[s].value.clone())
-                            .collect()
+                        // (The one OUT parameter is the row. With several each is a value.)
+                        if let [slot] = self.out_slots[..] {
+                            self.instantiate(slot)?;
+                        }
+                        let row: Row = self.out_slots.iter().map(|&s| self.vars[s].value.clone()).collect();
+                        row
                     }
                     Some(e) => {
                         if !self.out_slots.is_empty() {
@@ -4331,6 +4348,11 @@ impl<'c, 'a> Interp<'c, 'a> {
                         } else {
                             Some(&ret)
                         };
+                        // (A variable, not an expression over one: `(v)` leaves it as it is.)
+                        let variable = self.whole_variable(&e.text);
+                        if let Some(slot) = variable {
+                            self.instantiate(slot)?;
+                        }
                         let (v, vty) = self.eval(e, target)?;
                         // (A row is returned as it is when its fields are of the result
                         // row's types, as declared, and refused otherwise: exec_stmt_return_next
@@ -4342,7 +4364,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                             match &vty {
                                 DataType::Row(got) if want.oid == 0 || vty != ret.without_typmod() => {
                                     if let Some(detail) = row_mismatch(&self.cx(), want, got) {
-                                        let what = if parse::variable_name(&e.text).is_some_and(|n| self.lookup(&n).is_some()) {
+                                        let what = if variable.is_some() {
                                             "wrong record type supplied in RETURN NEXT"
                                         } else {
                                             "returned record type does not match expected record type"
@@ -5231,7 +5253,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         }
         b.perms.expressions(&args, &b.cat);
         crate::sql::binder::perms::check(&b.perms, &self.cx())?;
-        let values: Vec<Value> = self.vars.iter().map(|v| self.passed(&v.value)).collect();
+        let values: Vec<Value> = self.vars.iter().map(|v| v.value.clone()).collect();
         let cx = self.cx();
         let child = cx.child(&[]);
         let r = child.with_outer(Rc::new(values), || {
@@ -5250,12 +5272,12 @@ impl<'c, 'a> Interp<'c, 'a> {
                 .iter()
                 .map(|(n, t)| OutCol::new(n.clone(), t.clone()))
                 .collect();
+            // (exec_move_row of the row into the arguments' variables, a value each: a composite one is a value too, not a
+            // row to take apart.)
             for ((t, v), c) in targets.iter().zip(row).zip(&cols) {
-                self.assign_row(
-                    std::slice::from_ref(t),
-                    Some(vec![v]),
-                    std::slice::from_ref(c),
-                )?;
+                let p = self.place(t)?;
+                let v = self.cast(v, &c.ty, &p.ty)?;
+                self.store(&p, v, if p.ty == DataType::Record { &c.ty } else { &p.ty })?;
             }
         }
         Ok(())
@@ -5574,7 +5596,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             unreachable!()
         };
         crate::sql::binder::perms::check(perms, &self.cx())?;
-        let values: Vec<Value> = self.vars.iter().map(|v| self.passed(&v.value)).collect();
+        let values: Vec<Value> = self.vars.iter().map(|v| v.value.clone()).collect();
         let lazy = crate::session::cursor::Lazy::new(
             &self.cx(),
             run,

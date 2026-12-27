@@ -1,0 +1,422 @@
+> CREATE TABLE unset (a int, b text)
+-- CREATE TABLE
+
+> INSERT INTO unset VALUES (1, 'x')
+-- INSERT 0 1
+
+> CREATE TYPE unset_outer AS (i unset, z int)
+-- CREATE TYPE
+
+> DO $$ DECLARE v unset; w unset%ROWTYPE; BEGIN RAISE NOTICE '% % %', v, concat_ws('|', 'w', w), num_nulls(v, w); END $$
+NOTICE 00000: <NULL> w 2
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$ DECLARE v unset; w unset; BEGIN w := v; RAISE NOTICE '% % %', w, w IS NULL, w IS NOT DISTINCT FROM NULL; END $$
+NOTICE 00000: <NULL> t t
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$ DECLARE v unset; BEGIN RAISE NOTICE '% %', v.a, v.b IS NULL; v.b := 'set'; RAISE NOTICE '%', v; v := NULL; RAISE NOTICE '%', v; END $$
+NOTICE 00000: <NULL> t
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: (,set)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: <NULL>
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$ DECLARE v unset; BEGIN v.a := NULL; RAISE NOTICE '% %', v, v IS NOT DISTINCT FROM NULL; END $$
+NOTICE 00000: (,) f
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$ DECLARE v unset; BEGIN SELECT * INTO v FROM unset WHERE false; RAISE NOTICE '%', v; END $$
+NOTICE 00000: (,)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$ DECLARE v unset_outer; BEGIN RAISE NOTICE '% %', v, (v).i IS NULL; v.z := 1; RAISE NOTICE '%', v; END $$
+NOTICE 00000: <NULL> t
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: (,1)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$ DECLARE v unset[]; w unset; BEGIN v[2] := w; RAISE NOTICE '%', v; END $$
+NOTICE 00000: [2:2]={NULL}
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> CREATE TABLE unset_kept (id int, v unset)
+-- CREATE TABLE
+
+> DO $$ DECLARE v unset; BEGIN INSERT INTO unset_kept VALUES (1, v); v.a := NULL; INSERT INTO unset_kept VALUES (2, v); END $$
+-- DO
+
+> SELECT id, v, v IS NOT DISTINCT FROM NULL AS whole FROM unset_kept ORDER BY id
+id:int4 | v:user | whole:bool
+1 | NULL | t
+2 | (,) | f
+-- SELECT 2
+
+> CREATE FUNCTION unset_ret() RETURNS unset LANGUAGE plpgsql AS $$ DECLARE v unset; BEGIN RETURN v; END $$
+-- CREATE FUNCTION
+
+> SELECT unset_ret(), unset_ret() IS NOT DISTINCT FROM NULL AS whole
+unset_ret:user | whole:bool
+NULL | t
+-- SELECT 1
+
+> SELECT * FROM unset_ret()
+a:int4 | b:text
+NULL | NULL
+-- SELECT 1
+
+> CREATE FUNCTION unset_out(OUT v unset) LANGUAGE plpgsql AS $$ BEGIN END $$
+-- CREATE FUNCTION
+
+> SELECT concat_ws('|', 'v', unset_out())
+concat_ws:text
+v
+-- SELECT 1
+
+> CREATE FUNCTION unset_outs(OUT v unset, OUT n int) LANGUAGE plpgsql AS $$ BEGIN n := 3; END $$
+-- CREATE FUNCTION
+
+> SELECT * FROM unset_outs()
+v:user | n:int4
+NULL | 3
+-- SELECT 1
+
+> SELECT unset_outs()
+unset_outs:record
+(,3)
+-- SELECT 1
+
+> CREATE FUNCTION unset_next() RETURNS SETOF unset LANGUAGE plpgsql AS $$ DECLARE v unset; BEGIN RETURN NEXT v; v.a := 2; RETURN NEXT v; END $$
+-- CREATE FUNCTION
+
+> SELECT * FROM unset_next()
+a:int4 | b:text
+2 | NULL
+NULL | NULL
+-- SELECT 2
+
+> DO $$ DECLARE v int := 5; w text := 'old'; BEGIN FOR v, w IN SELECT a, b FROM unset WHERE false LOOP NULL; END LOOP; RAISE NOTICE '% % %', v, w, FOUND; END $$
+NOTICE 00000: <NULL> <NULL> f
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$ DECLARE v int := 5; BEGIN FOR v IN EXECUTE 'SELECT a FROM unset WHERE false' LOOP NULL; END LOOP; RAISE NOTICE '% %', v, FOUND; END $$
+NOTICE 00000: <NULL> f
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$ DECLARE r record; v unset; BEGIN FOR r IN SELECT * FROM unset WHERE false LOOP NULL; END LOOP; FOR v IN SELECT * FROM unset WHERE false LOOP NULL; END LOOP; RAISE NOTICE '% % %', r, v, r.a IS NULL; END $$
+NOTICE 00000: (,) (,) t
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$ DECLARE v int := 5; BEGIN FOR v IN SELECT a FROM unset LOOP NULL; END LOOP; RAISE NOTICE '% %', v, FOUND; END $$
+NOTICE 00000: 1 t
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$ DECLARE v int NOT NULL := 5; BEGIN FOR v IN SELECT a FROM unset WHERE false LOOP NULL; END LOOP; RAISE NOTICE '%', v; END $$
+ERROR 22004: null value cannot be assigned to variable "v" declared NOT NULL
+CONTEXT: PL/pgSQL function inline_code_block line 1 at FOR over SELECT rows
+
+> CREATE DOMAIN unset_not AS int CHECK (value IS NOT NULL)
+-- CREATE DOMAIN
+
+> DO $$ DECLARE v unset_not := 5; BEGIN FOR v IN SELECT a FROM unset WHERE false LOOP NULL; END LOOP; RAISE NOTICE '%', v; END $$
+ERROR 23514: value for domain unset_not violates check constraint "unset_not_check"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at FOR over SELECT rows
+OBJECTS: schema=public datatype=unset_not constraint=unset_not_check
+
+> DO $$ DECLARE v int := 5; BEGIN FOR v IN 1..0 LOOP NULL; END LOOP; FOREACH v IN ARRAY '{}'::int[] LOOP NULL; END LOOP; RAISE NOTICE '% %', v, FOUND; END $$
+NOTICE 00000: 5 f
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> CREATE DOMAIN unset_qty AS int NOT NULL
+-- CREATE DOMAIN
+
+> CREATE DOMAIN unset_ck AS unset CHECK ((value).a IS NOT NULL)
+-- CREATE DOMAIN
+
+> CREATE TABLE unset_lines (id int, n unset_qty)
+-- CREATE TABLE
+
+> DO $$ DECLARE r unset_lines; BEGIN FOR r IN SELECT * FROM unset_lines LOOP NULL; END LOOP; RAISE NOTICE '% %', r, FOUND; END $$
+NOTICE 00000: (,) f
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$ DECLARE r unset_lines%ROWTYPE; BEGIN FOR r IN EXECUTE 'SELECT * FROM unset_lines' LOOP NULL; END LOOP; RAISE NOTICE '% %', r, FOUND; END $$
+NOTICE 00000: (,) f
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$ DECLARE r unset_ck := ROW(1, 'x'); BEGIN FOR r IN SELECT 1, 'x' WHERE false LOOP NULL; END LOOP; RAISE NOTICE '% %', r, FOUND; END $$
+NOTICE 00000: (,) f
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$ DECLARE r unset_lines; BEGIN SELECT * INTO r FROM unset_lines; RAISE NOTICE '% %', r, FOUND; EXECUTE 'SELECT * FROM unset_lines' INTO r; RAISE NOTICE '%', r; END $$
+NOTICE 00000: (,) f
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: (,)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$ DECLARE r unset_lines; c CURSOR FOR SELECT * FROM unset_lines; BEGIN OPEN c; FETCH c INTO r; RAISE NOTICE '% %', r, FOUND; END $$
+NOTICE 00000: (,) f
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$ DECLARE r unset_lines; BEGIN FOR r IN SELECT 1, NULL::int LOOP NULL; END LOOP; RAISE NOTICE '%', r; END $$
+ERROR 23502: domain unset_qty does not allow null values
+CONTEXT: PL/pgSQL function inline_code_block line 1 at FOR over SELECT rows
+OBJECTS: schema=public datatype=unset_qty
+
+> CREATE FUNCTION unset_next_out(OUT g unset) RETURNS SETOF unset LANGUAGE plpgsql AS $$ BEGIN RETURN NEXT; g.a := 1; RETURN NEXT; g := NULL; RETURN NEXT; END $$
+-- CREATE FUNCTION
+
+> SELECT unset_next_out(), unset_next_out() IS NOT DISTINCT FROM NULL AS whole
+unset_next_out:user | whole:bool
+(,) | f
+(,) | f
+(1,) | f
+-- SELECT 3
+
+> INSERT INTO unset_kept SELECT 3, x FROM unset_next_out() x LIMIT 1
+-- INSERT 0 1
+
+> CREATE FUNCTION unset_next_table() RETURNS TABLE (g unset) LANGUAGE plpgsql AS $$ BEGIN RETURN NEXT; END $$
+-- CREATE FUNCTION
+
+> SELECT unset_next_table(), unset_next_table() IS NOT DISTINCT FROM NULL AS whole
+unset_next_table:user | whole:bool
+(,) | f
+-- SELECT 1
+
+> CREATE FUNCTION unset_next_two(OUT g unset, OUT n int) RETURNS SETOF record LANGUAGE plpgsql AS $$ BEGIN n := 1; RETURN NEXT; END $$
+-- CREATE FUNCTION
+
+> SELECT g, g IS NOT DISTINCT FROM NULL AS whole, n FROM unset_next_two()
+g:user | whole:bool | n:int4
+NULL | t | 1
+-- SELECT 1
+
+> CREATE FUNCTION unset_next_record() RETURNS SETOF unset LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN RETURN NEXT r; END $$
+-- CREATE FUNCTION
+
+> SELECT unset_next_record()
+ERROR 55000: record "r" is not assigned yet
+DETAIL: The tuple structure of a not-yet-assigned record is indeterminate.
+CONTEXT: PL/pgSQL function unset_next_record() line 1 at RETURN NEXT
+
+> CREATE FUNCTION unset_after() RETURNS SETOF unset LANGUAGE plpgsql AS $$ <<l>> DECLARE v unset; w unset; x unset; BEGIN
+>   RETURN NEXT v; RETURN NEXT l.w; RETURN NEXT (x); RAISE NOTICE '% % %', concat_ws('|', 'v', v), num_nulls(v, w, x), coalesce(w, ROW(9, 'd')::unset); w := v; RAISE NOTICE '%', w;
+>   v := NULL; RAISE NOTICE '%', v; END $$
+-- CREATE FUNCTION
+
+> SELECT unset_after()
+NOTICE 00000: v|(,) 1 (,)
+CONTEXT: PL/pgSQL function unset_after() line 2 at RAISE
+NOTICE 00000: (,)
+CONTEXT: PL/pgSQL function unset_after() line 2 at RAISE
+NOTICE 00000: <NULL>
+CONTEXT: PL/pgSQL function unset_after() line 3 at RAISE
+unset_after:user
+(,)
+(,)
+(,)
+-- SELECT 3
+
+> CREATE FUNCTION unset_after_out(OUT g unset) RETURNS SETOF unset LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE '%', g; RETURN NEXT; RAISE NOTICE '%', g; END $$
+-- CREATE FUNCTION
+
+> SELECT unset_after_out()
+NOTICE 00000: <NULL>
+CONTEXT: PL/pgSQL function unset_after_out() line 1 at RAISE
+NOTICE 00000: (,)
+CONTEXT: PL/pgSQL function unset_after_out() line 1 at RAISE
+unset_after_out:user
+(,)
+-- SELECT 1
+
+> CREATE FUNCTION unset_after_record() RETURNS SETOF unset LANGUAGE plpgsql AS $$ <<l>> DECLARE r record; BEGIN RETURN NEXT l.r; END $$
+-- CREATE FUNCTION
+
+> SELECT unset_after_record()
+ERROR 55000: record "r" is not assigned yet
+DETAIL: The tuple structure of a not-yet-assigned record is indeterminate.
+CONTEXT: PL/pgSQL function unset_after_record() line 1 at RETURN NEXT
+
+> CREATE TABLE unset_dropped (a int, x text, b text)
+-- CREATE TABLE
+
+> ALTER TABLE unset_dropped DROP COLUMN x
+-- ALTER TABLE
+
+> CREATE FUNCTION unset_rowtype() RETURNS SETOF unset_dropped LANGUAGE plpgsql AS $$ DECLARE v unset_dropped%ROWTYPE; BEGIN RETURN NEXT v; v.b := 'b'; RETURN NEXT v; RAISE NOTICE '% %', pg_typeof(v), v; INSERT INTO unset_dropped VALUES (v.*); RETURN NEXT v; END $$
+-- CREATE FUNCTION
+
+> SELECT unset_rowtype()
+NOTICE 00000: unset_dropped (,b)
+CONTEXT: PL/pgSQL function unset_rowtype() line 1 at RAISE
+unset_rowtype:user
+(,)
+(,b)
+(,b)
+-- SELECT 3
+
+> SELECT * FROM unset_dropped
+a:int4 | b:text
+NULL | b
+-- SELECT 1
+
+> DROP FUNCTION unset_rowtype()
+-- DROP FUNCTION
+
+> DROP TABLE unset_dropped
+-- DROP TABLE
+
+> CREATE FUNCTION unset_param(r record) RETURNS SETOF unset LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE '%', pg_typeof(r); RETURN NEXT r; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION unset_none() RETURNS unset LANGUAGE sql AS 'SELECT NULL::unset'
+-- CREATE FUNCTION
+
+> SELECT unset_param(NULL::unset)
+NOTICE 00000: unset
+CONTEXT: PL/pgSQL function unset_param(record) line 1 at RAISE
+unset_param:user
+(,)
+-- SELECT 1
+
+> SELECT unset_param(unset_none())
+NOTICE 00000: unset
+CONTEXT: PL/pgSQL function unset_param(record) line 1 at RAISE
+unset_param:user
+(,)
+-- SELECT 1
+
+> SELECT unset_param(t) FROM (VALUES (1), (77)) q (i) LEFT JOIN unset t ON t.a = q.i ORDER BY i
+NOTICE 00000: unset
+CONTEXT: PL/pgSQL function unset_param(record) line 1 at RAISE
+NOTICE 00000: unset
+CONTEXT: PL/pgSQL function unset_param(record) line 1 at RAISE
+unset_param:user
+(1,x)
+(,)
+-- SELECT 2
+
+> SELECT unset_param(NULL::record)
+NOTICE 00000: record
+CONTEXT: PL/pgSQL function unset_param(record) line 1 at RAISE
+ERROR 55000: record "r" is not assigned yet
+DETAIL: The tuple structure of a not-yet-assigned record is indeterminate.
+CONTEXT: PL/pgSQL function unset_param(record) line 1 at RETURN NEXT
+
+> CREATE FUNCTION unset_param_is(r record) RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN format('%s %s', pg_typeof(r), r); END $$
+-- CREATE FUNCTION
+
+> SELECT unset_param_is(ROW(1, 'x')::unset), unset_param_is(ROW(1, 2)), unset_param_is(ROW(1, 'x')::unset_ck)
+unset_param_is:text | unset_param_is:text | unset_param_is:text
+unset (1,x) | record (1,2) | unset_ck (1,x)
+-- SELECT 1
+
+> CREATE FUNCTION unset_param_field(r record) RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN coalesce(r.b, 'none'); END $$
+-- CREATE FUNCTION
+
+> SELECT unset_param_field(ROW(1, 'x')::unset), unset_param_field(NULL::unset)
+unset_param_field:text | unset_param_field:text
+x | none
+-- SELECT 1
+
+> CREATE FUNCTION unset_param_set(r record) RETURNS text LANGUAGE plpgsql AS $$ BEGIN SELECT 1 AS n INTO r; RETURN r.n; END $$
+-- CREATE FUNCTION
+
+> SELECT unset_param_set(ROW(5, 'z'))
+unset_param_set:text
+1
+-- SELECT 1
+
+> SELECT unset_param_set(ROW(5, 'z')::unset)
+ERROR 42703: record "r" has no field "n"
+CONTEXT: PL/pgSQL expression "r.n"
+CONTEXT: PL/pgSQL function unset_param_set(record) line 1 at RETURN
+
+> CREATE PROCEDURE unset_param_call(r record) LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE '% %', pg_typeof(r), r.a; END $$
+-- CREATE PROCEDURE
+
+> CALL unset_param_call(ROW(1, 'x')::unset)
+NOTICE 00000: unset 1
+CONTEXT: PL/pgSQL function unset_param_call(record) line 1 at RAISE
+-- CALL
+
+> CALL unset_param_call(NULL::unset)
+NOTICE 00000: unset <NULL>
+CONTEXT: PL/pgSQL function unset_param_call(record) line 1 at RAISE
+-- CALL
+
+> DROP PROCEDURE unset_param_call
+-- DROP PROCEDURE
+
+> DROP FUNCTION unset_after(), unset_after_out(), unset_after_record(), unset_param, unset_none(), unset_param_is, unset_param_field, unset_param_set
+-- DROP FUNCTION
+
+> CREATE PROCEDURE unset_inout(INOUT v unset) LANGUAGE plpgsql AS $$ BEGIN END $$
+-- CREATE PROCEDURE
+
+> CREATE PROCEDURE unset_pair(OUT v unset, OUT n int) LANGUAGE plpgsql AS $$ BEGIN n := 3; END $$
+-- CREATE PROCEDURE
+
+> CREATE PROCEDURE unset_set(INOUT v unset) LANGUAGE plpgsql AS $$ BEGIN v := ROW(7, 'set'); END $$
+-- CREATE PROCEDURE
+
+> DO $$ DECLARE v unset; w unset; n int; BEGIN CALL unset_inout(v); CALL unset_pair(w, n); INSERT INTO unset_kept VALUES (4, v), (5, w); CALL unset_set(v); RAISE NOTICE '% % %', v, w, n; END $$
+NOTICE 00000: (7,set) <NULL> 3
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> SELECT id, v, v IS NOT DISTINCT FROM NULL AS whole FROM unset_kept ORDER BY id
+id:int4 | v:user | whole:bool
+1 | NULL | t
+2 | (,) | f
+3 | (,) | f
+4 | NULL | t
+5 | NULL | t
+-- SELECT 5
+
+> DROP PROCEDURE unset_inout(unset), unset_pair, unset_set(unset)
+-- DROP PROCEDURE
+
+> DROP FUNCTION unset_next_out(), unset_next_table(), unset_next_two(), unset_next_record()
+-- DROP FUNCTION
+
+> DROP TABLE unset_lines
+-- DROP TABLE
+
+> DROP DOMAIN unset_ck, unset_qty
+-- DROP DOMAIN
+
+> DROP TABLE unset_kept
+-- DROP TABLE
+
+> DROP FUNCTION unset_ret(), unset_out(), unset_outs(), unset_next()
+-- DROP FUNCTION
+
+> DROP DOMAIN unset_not
+-- DROP DOMAIN
+
+> DROP TYPE unset_outer
+-- DROP TYPE
+
+> DROP TABLE unset
+-- DROP TABLE
+

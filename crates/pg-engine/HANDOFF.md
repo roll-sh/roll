@@ -50643,11 +50643,10 @@ Rows stored that way stay as they are: for a release note. Golden `plpgsql_lost_
 The row a trigger returns is compared with the table's types, column by column (`row_mismatch`, as for a function that returns a composite type). Only the number of columns was: `RETURN ROW('x'::text, 5)` put text into an integer column, and a value too long into a varchar(n), on any table.
 For a release note: such a trigger fails now with 42804, as in 18.6, also for a bigint in an integer column or a varchar without its length.
 Open, older: `r := NEW` where there is no NEW (a DELETE, a statement's trigger), then `r.a := 1`: 55000 in 18.6, nothing here. Golden `plpgsql_trigger_returns`.
-In a trigger a composite variable that was never set counts as NULL, by whatever variables it goes (`Interp::unset`: the very row it started as): `RETURN v` and `NEW := v; RETURN NEW` leave the row alone; they overwrote it with NULLs. cand/a374-8 makes it so everywhere and replaces this.
 A field of NEW after `NEW := NULL` is 55000, as is one of a record that was assigned a NULL.
 A function's `record` says nothing of its fields' types: each value must be such as the column holds (`fits_type`). A value of another type that looks the same there (text in a varchar(4) it fits) is stored, where 18.6 refuses the row.
 `NEW := ROW(1, 2)` for a table of three columns can't be returned (`Interp::misshapen`): NEW takes the row's shape there. One of as many columns, but other types, is converted here and stored; 18.6 refuses it. A named variable is padded with NULLs in both.
-Open: a composite OUT or INOUT parameter that was never set is still a row of NULLs; `FOR v IN` a query without rows, then `RETURN v`, leaves the row alone here and stores NULLs in 18.6 (cand/a374-8 for both). An oidvector or int2vector in a function's `record` is refused, and so may be a CASE of two ROW(..) of different types.
+Open: an oidvector or int2vector in a function's `record` is refused, and so may be a CASE of two ROW(..) of different types.
 On purpose: `SELECT NEW.* INTO v; RETURN v` in a session that ran the trigger before the table's columns changed stores the right values; 18.6 goes by the old columns.
 Open: a field READ of a record that was assigned a NULL row (`r := OLD` in an INSERT, then `RETURN ROW(r.a, r.b)`) is NULL here and 55000 there: a row of NULLs is stored.
 `NEW.*` and `v.*` in a query say of which domain each field is (`expand_star`), so ROW(7, ..) for a column of a domain is refused, as 7::the_domain isn't.
@@ -50743,3 +50742,13 @@ Tests: goldens `a369_execute_stored`, `_columns`, `_owner`, `_operators`, `_writ
 ### SELECT without FROM into a record (agent 374, cand/a374-15, 2026-12-28)
 
 `SELECT v.a INTO r` named every column without an alias `?column?` (`bind_simple`), so `r.a` was 42703, and `SELECT (v).* INTO r` was one column holding the row (RETURN QUERY of it: 42804). For a release note: to_json(r) and the like show the names now. Golden `plpgsql_into_names`.
+
+## An unset composite PL/pgSQL variable is NULL (agent 374, cand/a374-8, 2026-12-28)
+
+It was a row of NULLs, `(,)`, and was stored and returned as one. What makes it one, as in 18.6: a field set; SELECT INTO, EXECUTE INTO, FETCH or a loop without a row (no domain is asked then, its own or its fields'); RETURN NEXT of the variable itself, or of the one OUT parameter
+(`Interp::instantiate`). `RETURN NEXT (v)` leaves it.
+- A parameter of type `record` given a composite type is a variable of that type (`Binder::record_parameters`, cfunc_resolve_polymorphic_argtypes): `r.a` failed even for a row that wasn't NULL. For a release note: another shape assigned to such a parameter is converted to the type it was given.
+- Open, older: a value of a composite type with a field of a NOT NULL domain that is a row of NULLs can't be stored in a table's column or assigned on, nor selected FROM the function that returns it (23502); 18.6 checks where a row becomes the type, not each time it is stored (`composite_coerce`
+  for each column in dml.rs). CALL accepts a variable of a domain over the parameter's composite type (18.6: 42601).
+- `table%ROWTYPE`, NEW and OLD are of the table's own row type, without the columns it lost (`run_trigger` takes a stored row's places for them out and puts them back). They go together: with one of them of another width, `v := NEW; NEW := v` stored values one column off.
+Goldens `plpgsql_unset_variables`, `plpgsql_lost_column`.
