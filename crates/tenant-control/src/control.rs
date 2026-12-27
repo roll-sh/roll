@@ -43,8 +43,9 @@ pub trait Engine: Send + Sync + 'static {
     /// Whether database `id` may get larger than it is, if it's open here. One that is opened asks
     /// [`Control::may_grow`].
     fn may_grow(&self, _id: &str, _yes: bool) {}
-    /// About what database `id` stores, if it's open here: without asking storage, and without its history.
-    fn stored_now(&self, _id: &str) -> Option<i64> {
+    /// About how many bytes database `id` has more than when it was opened, if it's open here: without asking
+    /// storage. (All that it has would be too much: a branch shares its data with where it came from.)
+    fn grown(&self, _id: &str) -> Option<i64> {
         None
     }
     /// Delete the product's own rows of a database that is gone for good (tokens, users).
@@ -213,8 +214,8 @@ impl Control {
         }
         for (account, ids) in self.catalog.accounts_of(ids)? {
             for id in &ids {
-                if let Some(bytes) = self.engine.stored_now(id) {
-                    self.catalog.stores_at_least(id, bytes)?;
+                if let Some(bytes) = self.engine.grown(id) {
+                    self.catalog.grows(id, bytes)?;
                 }
             }
             self.grows.lock().remove(&account);

@@ -132,6 +132,7 @@ fn size(bytes: i64) -> String {
 impl Catalog {
     pub(crate) fn add_accounts(db: &code_sql::Db) -> Result<()> {
         db.add_column("databases", "account", "TEXT")?;
+        db.add_column("databases", "growing_bytes", "BIGINT NOT NULL DEFAULT 0")?;
         db.ensure_schema("CREATE INDEX IF NOT EXISTS databases_account ON databases (account);")?;
         Ok(())
     }
@@ -167,12 +168,10 @@ impl Catalog {
         })
     }
 
-    /// Database `id` stores at least so much now: it is open, and what it stores is only known when it closes.
-    pub(crate) fn stores_at_least(&self, id: &str, bytes: i64) -> Result<()> {
-        self.sql().write(|c| {
-            let known = c.query_row("SELECT stored_bytes FROM usage_days WHERE id = ?1 ORDER BY day DESC LIMIT 1", [id], |r| r.get::<_, i64>(0)).optional()?;
-            if known.unwrap_or(0) < bytes { crate::catalog::stores(c, id, Some(bytes)) } else { Ok(()) }
-        })?;
+    /// Database `id` is open, and has so many bytes more than when it was opened. What it stores is only known
+    /// when it closes; until then this counts for its account's limit, and isn't on its bill.
+    pub(crate) fn grows(&self, id: &str, bytes: i64) -> Result<()> {
+        self.sql().execute("UPDATE databases SET growing_bytes = ?2 WHERE id = ?1 AND growing_bytes <> ?2", params![id, bytes.max(0)])?;
         Ok(())
     }
 
@@ -189,7 +188,7 @@ impl Catalog {
     }
 
     /// What `account` has of this product. What a database stores is what it was found to when it was last
-    /// closed, or the garbage was last collected.
+    /// closed, or the garbage was last collected, and what it has grown since if it's open.
     pub fn held(&self, account: &str) -> Result<Held> {
         Ok(self.sql().read(|c| held(c, account))?)
     }
@@ -199,7 +198,7 @@ impl Catalog {
 fn held(c: &Conn<'_>, account: &str) -> code_sql::Result<Held> {
     let sql = "SELECT CAST(COALESCE(SUM(a.live), 0) AS BIGINT), COUNT(*), CAST(COALESCE(SUM(a.bytes * a.live), 0) AS BIGINT), CAST(COALESCE(SUM(a.bytes), 0) AS BIGINT)
                  FROM (SELECT CASE WHEN d.deleted_ms IS NULL OR d.purge_ms - d.deleted_ms BETWEEN 1 AND ?2 THEN 1 ELSE 0 END AS live,
-                         COALESCE((SELECT u.stored_bytes + u.kept_bytes FROM usage_days u WHERE u.id = d.id ORDER BY u.day DESC LIMIT 1), 0) AS bytes
+                         COALESCE((SELECT u.stored_bytes + u.kept_bytes FROM usage_days u WHERE u.id = d.id ORDER BY u.day DESC LIMIT 1), 0) + d.growing_bytes AS bytes
                        FROM databases d WHERE d.account = ?1) a";
     c.query_row(sql, params![account, MAKING_MS], |r| {
         let (databases, all): (i64, i64) = (r.get(0)?, r.get(1)?);

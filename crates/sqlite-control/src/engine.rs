@@ -52,6 +52,12 @@ struct Open {
     payer_until: Instant,
     /// What [`Engine::lease`] said when it was opened.
     lease: i64,
+    /// Its size when it was opened.
+    was: i64,
+}
+
+fn size_of(store: &sqlite_store::Db) -> Option<i64> {
+    Some(store.snapshot().ok()?.pages() as i64 * PAGE as i64)
 }
 
 impl Open {
@@ -259,8 +265,9 @@ impl Engine {
             // (The place is held here, so this looks it up.)
             let payer = self.payer(id);
             let store = self.store.open(&d.tenant).await.map_err(stored)?;
+            let was = size_of(&store).unwrap_or_default();
             let db = self.over(id, &payer, store)?;
-            Ok(Open { db, asked: Arc::default(), tenant: d.tenant, payer, payer_until: Instant::now() + PAYERS, lease })
+            Ok(Open { was, db, asked: Arc::default(), tenant: d.tenant, payer, payer_until: Instant::now() + PAYERS, lease })
         };
         let opened: Result<Open> = opening.await;
         let o = match opened {
@@ -352,7 +359,7 @@ impl Engine {
     /// waits for it (a restore, another node), so merges at work are given up.
     async fn let_go(&self, id: &str, o: Open, soon: bool) {
         o.db.close();
-        let size_bytes = o.db.store().snapshot().ok().map(|s| s.pages() as i64 * PAGE as i64);
+        let size_bytes = size_of(o.db.store());
         let store = o.db.store();
         if let Err(e) = if soon { store.close_soon().await } else { store.close().await } {
             tracing::debug!(id, error = %e, "a database was closed without storing its last state: the next open replays its log");
@@ -417,8 +424,8 @@ impl tenant_control::Engine for Engine {
         self.look(id, |o| Some(o.db.may_grow(yes)));
     }
 
-    fn stored_now(&self, id: &str) -> Option<i64> {
-        self.look(id, |o| Some(o.db.store().snapshot().ok()?.pages() as i64 * PAGE as i64))
+    fn grown(&self, id: &str) -> Option<i64> {
+        self.look(id, |o| Some(size_of(o.db.store())? - o.was))
     }
 
     fn wake<'a>(&'a self, d: &'a Database) -> Fut<'a, Result<()>> {

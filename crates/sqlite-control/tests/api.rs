@@ -480,6 +480,10 @@ async fn an_account_has_what_its_plan_gives() {
     assert!(status == StatusCode::BAD_REQUEST && full.to_string().contains("may not grow"), "{status} {full}");
     refused(make().await);
     assert_eq!(sql(a, "SELECT COUNT(*) FROM t").await.1["results"][0]["rows"], json!([[1]]));
+    // (A branch shares what it began with: it counts what it grew by. Its bill has none of that before it closes.)
+    let day = |id: &str| n.sqlite.control.usage.totals(id, 1).unwrap().storage_bytes;
+    let had = n.sqlite.control.catalog.held("usr_a").unwrap().stored_bytes;
+    assert!((3_000_000..4_000_000).contains(&had) && day(a) < 1_000_000, "{had} {}", day(a));
     // The other one's too, which is opened only now.
     let c = c["id"].as_str().unwrap();
     let (_, full) = sql(c, "CREATE TABLE t AS SELECT randomblob(1000000) AS a").await;

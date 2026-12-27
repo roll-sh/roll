@@ -285,8 +285,10 @@ impl Catalog {
             mark(c, "written")?;
             for (id, u) in used {
                 let known = c.execute(
-                    "UPDATE databases SET last_used_ms = ?2, size_bytes = COALESCE(?3, size_bytes) WHERE id = ?1",
-                    params![id, now, u.size_bytes],
+                    // (What it stores is known now, so what it was growing by is in it.)
+                    "UPDATE databases SET last_used_ms = ?2, size_bytes = COALESCE(?3, size_bytes),
+                       growing_bytes = CASE WHEN CAST(?4 AS BIGINT) IS NULL THEN growing_bytes ELSE 0 END WHERE id = ?1",
+                    params![id, now, u.size_bytes, u.stored_bytes],
                 )?;
                 if known == 0 {
                     continue;
