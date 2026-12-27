@@ -26,6 +26,7 @@ pub mod dfa;
 pub mod nfa;
 pub mod regexp;
 pub mod room;
+pub mod steps;
 
 pub use dfa::{Budget, Dfa, TooComplex};
 

@@ -14,6 +14,8 @@
 //! "failed to parse field" wrapping.
 
 use std::cell::OnceCell;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use crate::error::{AggError, Result, suggest};
 use crate::json::{Json, parse_java_double, parse_java_long};
@@ -149,6 +151,8 @@ pub struct XParser<'a> {
     base: Vec<Seg>,
     /// Deprecation warnings raised while parsing.
     pub warnings: Vec<String>,
+    /// How many `include` / `exclude` patterns were read (an include with its exclude is one).
+    pub(crate) patterns: Arc<AtomicUsize>,
     /// Where a failed embedded parse stopped ([`pin_location`](Self::pin_location)).
     pinned: Option<(usize, usize)>,
 }
@@ -167,6 +171,7 @@ impl<'a> XParser<'a> {
             owned_src: OnceCell::new(),
             base,
             warnings: Vec::new(),
+            patterns: Arc::default(),
             pinned: None,
         }
     }

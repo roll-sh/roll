@@ -22,6 +22,7 @@ use super::FxBuild;
 use super::dfa::TooComplex;
 use super::nfa::{MAX_CP, Nfa};
 use super::room::Meter;
+use super::steps::{self, COMPARED, MADE, MEMBER};
 
 /// A DFA over code points. State 0 is the start; an empty language has no states.
 #[derive(Clone, Debug, Default)]
@@ -69,6 +70,9 @@ impl CpDfa {
                 entered[to as usize] = true;
             }
         }
+        if !steps::take((n + nfa.edges()) * MADE) {
+            return Err(too_complex());
+        }
         let effort_limit = work_limit as u64 * 10;
         let mut effort = 0u64;
         let mut deterministic = true;
@@ -109,6 +113,9 @@ impl CpDfa {
             }
             points.sort_unstable();
             points.dedup();
+            if !steps::take(MADE + set.len() * MEMBER + points.len().saturating_mul(ranges.len()) / COMPARED) {
+                return Err(too_complex());
+            }
             let mut row: Vec<(u32, u32, u32)> = Vec::new();
             for w in points.windows(2) {
                 let (lo, hi) = (w[0], w[1] - 1);
@@ -125,6 +132,9 @@ impl CpDfa {
                 }
                 close(nfa, &mut targets, &mut mark, stamp);
                 stamp += 1;
+                if !steps::take(MADE + targets.len() * MEMBER) {
+                    return Err(too_complex());
+                }
                 let id = match ids.get(&targets) {
                     Some(&id) => id,
                     None => {
@@ -240,6 +250,9 @@ impl CpDfa {
             out.accept.push(self.accept[x as usize] && other.accept[y as usize]);
             let (ra, rb) = (&self.trans[x as usize], &other.trans[y as usize]);
             let mut row = Vec::new();
+            if !steps::take((1 + ra.len() + rb.len()) * MADE) {
+                return None;
+            }
             let (mut p, mut q) = (0, 0);
             while p < ra.len() && q < rb.len() {
                 let (a, b) = (ra[p], rb[q]);

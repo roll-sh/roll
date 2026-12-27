@@ -413,6 +413,50 @@ fn batched_partial_reduces_match_a_single_reduce() {
     }
 }
 
+/// `include` and `exclude` choose the buckets: patterns, lists of values, repeats, and an
+/// `exclude` taken from an `include`, whatever the layout and the aggregation.
+#[test]
+fn include_and_exclude_choose_the_buckets() {
+    let values = [")x", "ab", "abab", "apple", "apricot", "banana", "id-1", "id-22", "x", "日本"];
+    let docs: Vec<Doc> = values.iter().map(|v| Doc { k: vec![v.to_string()], n: vec![], d: None, t: None }).collect();
+    let without = |out: &[&'static str]| -> Vec<&'static str> { values.iter().copied().filter(|v| !out.contains(v)).collect() };
+    let cases: [(&str, Vec<&str>); 18] = [
+        (r#""include":"ap.*""#, vec!["apple", "apricot"]),
+        (r#""include":"apple|x|none""#, vec!["apple", "x"]),
+        (r#""include":"id-[0-9]{2}""#, vec!["id-22"]),
+        (r#""include":"(ab){1,2}""#, vec!["ab", "abab"]),
+        (r#""include":"..""#, vec![")x", "ab", "日本"]),
+        (r#""include":["x","id-1","none"]"#, vec!["id-1", "x"]),
+        (r#""exclude":"ap.*""#, without(&["apple", "apricot"])),
+        (r#""exclude":"id-[0-9]+|日本""#, without(&["id-1", "id-22", "日本"])),
+        (r#""exclude":"(ab){2}""#, without(&["abab"])),
+        (r#""exclude":")x""#, without(&[")x"])),
+        (r#""exclude":["x","none"]"#, without(&["x"])),
+        (r#""exclude":"none""#, without(&[])),
+        (r#""include":"a.*","exclude":".*t""#, vec!["ab", "abab", "apple"]),
+        (r#""include":"a.*","exclude":"a.*""#, vec![]),
+        (r#""include":".*","exclude":".*[0-9]""#, without(&["id-1", "id-22"])),
+        (r#""include":"a.*","exclude":["ab"]"#, vec!["abab", "apple", "apricot"]),
+        (r#""include":["ab","apple","x"],"exclude":"a.{4}""#, vec!["ab", "x"]),
+        (r#""include":"<1-9>|id-<1-9>","exclude":"~(id.*)""#, vec!["id-1"]),
+    ];
+    for (shards, segments) in LAYOUTS {
+        let layout = Layout::new(&docs, shards, segments);
+        for (choice, want) in &cases {
+            for agg in [
+                format!(r#"{{"terms":{{"field":"k","size":100,{choice}}}}}"#),
+                format!(r#"{{"terms":{{"field":"k","size":100,"execution_hint":"map",{choice}}}}}"#),
+                format!(r#"{{"rare_terms":{{"field":"k",{choice}}}}}"#),
+            ] {
+                let r = layout.run(&format!(r#"{{"a":{agg}}}"#));
+                let mut got: Vec<String> = buckets(&r, "a").iter().map(|b| b.get("key").and_then(Json::as_str).unwrap().to_string()).collect();
+                got.sort();
+                assert_eq!(got, *want, "{agg} on {shards} shards of {segments}");
+            }
+        }
+    }
+}
+
 /// The final reduce after batched partial reduces (`has_batched_result`).
 struct ReduceOptionsBatched;
 

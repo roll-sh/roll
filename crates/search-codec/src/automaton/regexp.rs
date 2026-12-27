@@ -17,7 +17,8 @@
 //! can describe billions of states (`a{0,2147483647}`, `((a{1000}){1000}){1000}`). The work limit
 //! only applies when determinizing, too late to bound memory, and a deterministic chain costs no
 //! effort at all (Lucene). So construction itself is budgeted: an NFA (or an intersection
-//! product) past [`MAX_STATES`] fails at once with [`TooComplex`], before allocating more.
+//! product) past [`MAX_STATES`], or past four transitions for each of them, fails at once with
+//! [`TooComplex`], before allocating more.
 //! Elasticsearch has no equivalent limit; it accepts `a{100000}` and trips a memory circuit
 //! breaker on `a{1000000}`, and the budget sits between the two. A caller with less to spend
 //! (a role's name patterns) passes its own [`Budget`] to [`compile_within`].
@@ -630,11 +631,16 @@ pub fn compile_within(
     work_limit: u32,
     budget: &Budget,
 ) -> Result<Dfa, RegexpError> {
-    let node = parse(pattern, flags, case_insensitive)?;
+    compile_node(&parse(pattern, flags, case_insensitive)?, case_insensitive, work_limit, budget)
+}
+
+/// [`compile_within`] of a pattern [`parse`] has read, or of a tree made of several. The budget
+/// is for each automaton on the way; [`within`](super::steps::within) bounds them together.
+pub fn compile_node(node: &Node, case_insensitive: bool, work_limit: u32, budget: &Budget) -> Result<Dfa, RegexpError> {
     let meter = RefCell::new(Meter::open());
     let cx = Cx { ci: case_insensitive, limit: work_limit, budget: *budget, meter: &meter };
     let mut nfa = Nfa::new();
-    let (s, e) = build(&node, &mut nfa, &cx)?;
+    let (s, e) = build(node, &mut nfa, &cx)?;
     check_size(&mut nfa, &cx)?;
     nfa.set_start(s);
     nfa.set_accept(e, true);
