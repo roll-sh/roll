@@ -12,7 +12,7 @@ use crate::exec::work::Work;
 use crate::names::Names;
 use crate::session::Session;
 use kv_store::{Db, Store};
-use mysql_types::{Collation, Result};
+use mysql_types::{Collation, Error, Result};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
