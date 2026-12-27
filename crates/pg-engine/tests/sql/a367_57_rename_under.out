@@ -1,0 +1,399 @@
+> create schema a
+-- CREATE SCHEMA
+
+> create schema b
+-- CREATE SCHEMA
+
+> create schema c
+-- CREATE SCHEMA
+
+> create function a.f(int) returns int language sql as 'select $1 + 1'
+-- CREATE FUNCTION
+
+> create table a.t (id int, v int, constraint ck1 check (a.f(v) > 0))
+-- CREATE TABLE
+
+> create table a.chi (extra int) inherits (a.t)
+-- CREATE TABLE
+
+> create table b.t (id int, v int)
+-- CREATE TABLE
+
+> create view a.v as select id from a.t
+-- CREATE VIEW
+
+> create view b.v as select id from b.t
+-- CREATE VIEW
+
+> create view c.vv as select x.id from a.v x join b.v y using (id)
+-- CREATE VIEW
+
+> create view c.sub as select id from a.t where v = any (select v from b.t where b.t.v > 101) and exists (select from a.v where a.v.id = a.t.id)
+-- CREATE VIEW
+
+> insert into a.t values (1, 1), (2, 102)
+-- INSERT 0 2
+
+> insert into b.t values (1, 2), (2, 102)
+-- INSERT 0 2
+
+> alter table a.t rename column v to vv
+-- ALTER TABLE
+
+> select pg_get_viewdef('c.sub'::regclass)
+pg_get_viewdef:text
+ SELECT id
+   FROM a.t
+  WHERE ((vv IN ( SELECT t_1.v
+           FROM b.t t_1
+          WHERE (t_1.v > 101))) AND (EXISTS ( SELECT
+           FROM a.v
+          WHERE (v.id = t.id))));
+-- SELECT 1
+
+> select * from c.sub
+id:int4
+2
+-- SELECT 1
+
+> alter schema a rename to aa
+-- ALTER SCHEMA
+
+> select pg_get_viewdef('c.vv'::regclass), pg_get_viewdef('c.sub'::regclass)
+pg_get_viewdef:text | pg_get_viewdef:text
+ SELECT x.id
+   FROM (aa.v x
+     JOIN b.v y USING (id)); |  SELECT id
+   FROM aa.t
+  WHERE ((vv IN ( SELECT t_1.v
+           FROM b.t t_1
+          WHERE (t_1.v > 101))) AND (EXISTS ( SELECT
+           FROM aa.v
+          WHERE (v.id = t.id))));
+-- SELECT 1
+
+> select * from c.vv order by id
+id:int4
+1
+2
+-- SELECT 2
+
+> select * from c.sub
+id:int4
+2
+-- SELECT 1
+
+> select conrelid::regclass, pg_get_constraintdef(oid) from pg_constraint where conname = 'ck1' order by 1
+conrelid:regclass | pg_get_constraintdef:text
+aa.t | CHECK ((aa.f(vv) > 0))
+aa.chi | CHECK ((aa.f(vv) > 0))
+-- SELECT 2
+
+> create role a367_under
+-- CREATE ROLE
+
+> grant all on schema b, c to a367_under
+-- GRANT
+
+> set role a367_under
+-- SET
+
+> create table b.g (id int, w int, twice int generated always as (w * 2) virtual, thrice int generated always as (w * 3) stored)
+-- CREATE TABLE
+
+> alter table b.g enable row level security
+-- ALTER TABLE
+
+> alter table b.g force row level security
+-- ALTER TABLE
+
+> create policy p on b.g using (w < 10) with check (w <> 5)
+-- CREATE POLICY
+
+> create table b.gc (x int) inherits (b.g)
+-- CREATE TABLE
+
+> insert into b.g (id, w) values (1, 1), (2, 20)
+-- INSERT 0 2
+
+> insert into b.g (id, w) values (1, 1), (2, 4)
+-- INSERT 0 2
+
+> create view c.g1 as select id, twice from b.g
+-- CREATE VIEW
+
+> create view c.g2 as select g1.id, g1.twice, g.thrice from c.g1 join b.g using (id)
+-- CREATE VIEW
+
+> create function c.body() returns bigint begin atomic select sum(w) from b.g; insert into b.g (id, w) values (9, 9); select count(*) from c.g2; end
+-- CREATE FUNCTION
+
+> alter table b.g rename column w to ww
+-- ALTER TABLE
+
+> select * from c.g2 order by id
+id:int4 | twice:int4 | thrice:int4
+1 | 2 | 3
+1 | 2 | 3
+1 | 2 | 3
+1 | 2 | 3
+2 | 8 | 12
+-- SELECT 5
+
+> select c.body()
+body:int8
+6
+-- SELECT 1
+
+> select pg_get_viewdef('c.g2'::regclass)
+pg_get_viewdef:text
+ SELECT g1.id,
+    g1.twice,
+    g.thrice
+   FROM (c.g1
+     JOIN b.g USING (id));
+-- SELECT 1
+
+> alter table b.g rename column twice to two
+-- ALTER TABLE
+
+> select * from c.g2 order by id
+id:int4 | twice:int4 | thrice:int4
+1 | 2 | 3
+1 | 2 | 3
+1 | 2 | 3
+1 | 2 | 3
+2 | 8 | 12
+9 | 18 | 27
+-- SELECT 6
+
+> select pg_get_viewdef('c.g1'::regclass)
+pg_get_viewdef:text
+ SELECT id,
+    two AS twice
+   FROM b.g;
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> select qual, with_check from pg_policies where policyname = 'p' and schemaname = 'b'
+qual:text | with_check:text
+(ww < 10) | (ww <> 5)
+-- SELECT 1
+
+> create table b.p (id int, v int)
+-- CREATE TABLE
+
+> create publication a367_under_pub for table b.p (id, v) where (id operator(pg_catalog.>) 5 and v is not null)
+WARNING 55000: "wal_level" is insufficient to publish logical changes
+HINT: Set "wal_level" to "logical" before creating subscriptions.
+-- CREATE PUBLICATION
+
+> alter table b.p rename column id to idd
+-- ALTER TABLE
+
+> alter table b.p rename to p2
+-- ALTER TABLE
+
+> select tablename, attnames, rowfilter from pg_publication_tables where pubname = 'a367_under_pub'
+tablename:name | attnames:name[] | rowfilter:text
+p2 | {idd,v} | ((idd > 5) AND (v IS NOT NULL))
+-- SELECT 1
+
+> drop publication a367_under_pub
+-- DROP PUBLICATION
+
+> drop schema aa, b, c cascade
+NOTICE 00000: drop cascades to 14 other objects
+DETAIL: drop cascades to table b.t
+DETAIL: drop cascades to view b.v
+DETAIL: drop cascades to table b.g
+DETAIL: drop cascades to view c.g1
+DETAIL: drop cascades to view c.g2
+DETAIL: drop cascades to function c.body()
+DETAIL: drop cascades to table b.gc
+DETAIL: drop cascades to table b.p2
+DETAIL: drop cascades to function aa.f(integer)
+DETAIL: drop cascades to table aa.t
+DETAIL: drop cascades to table aa.chi
+DETAIL: drop cascades to view aa.v
+DETAIL: drop cascades to view c.vv
+DETAIL: drop cascades to view c.sub
+-- DROP SCHEMA
+
+> drop role a367_under
+-- DROP ROLE
+
+> create role a367_under
+-- CREATE ROLE
+
+> create schema a
+-- CREATE SCHEMA
+
+> create function a.f(int) returns int immutable language sql as 'select $1 + 1'
+-- CREATE FUNCTION
+
+> create table t (id int, v int, check (a.f(v) > 0))
+-- CREATE TABLE
+
+> create view v as select id, v from t
+-- CREATE VIEW
+
+> alter view v alter v set default a.f(9)
+-- ALTER VIEW
+
+> create view w as select id, a.f(v) as fv, a.f(id) from t
+-- CREATE VIEW
+
+> grant all on t, v, w to a367_under
+-- GRANT
+
+> alter schema a rename to aa
+-- ALTER SCHEMA
+
+> select pg_get_expr(adbin, adrelid) from pg_attrdef where adrelid = 'v'::regclass
+pg_get_expr:text
+aa.f(9)
+-- SELECT 1
+
+> insert into v (id) values (0) returning *
+id:int4 | v:int4
+0 | 10
+-- INSERT 0 1
+
+> delete from t
+-- DELETE 1
+
+> create schema a
+-- CREATE SCHEMA
+
+> grant usage on schema aa to a367_under
+-- GRANT
+
+> alter function aa.f(int) rename to ff
+-- ALTER FUNCTION
+
+> select pg_get_expr(adbin, adrelid) from pg_attrdef where adrelid = 'v'::regclass
+pg_get_expr:text
+aa.ff(9)
+-- SELECT 1
+
+> select pg_get_viewdef('w'::regclass)
+pg_get_viewdef:text
+ SELECT id,
+    aa.ff(v) AS fv,
+    aa.ff(id) AS f
+   FROM t;
+-- SELECT 1
+
+> set role a367_under
+-- SET
+
+> insert into v (id) values (1)
+-- INSERT 0 1
+
+> insert into v values (2, 3)
+-- INSERT 0 1
+
+> select * from w order by id
+id:int4 | fv:int4 | f:int4
+1 | 11 | 2
+2 | 4 | 3
+-- SELECT 2
+
+> reset role
+-- RESET
+
+> drop schema a, aa cascade
+NOTICE 00000: drop cascades to 4 other objects
+DETAIL: drop cascades to function aa.ff(integer)
+DETAIL: drop cascades to constraint t_v_check on table t
+DETAIL: drop cascades to default value for column v of view v
+DETAIL: drop cascades to view w
+-- DROP SCHEMA
+
+> drop view if exists v, w
+NOTICE 00000: view "w" does not exist, skipping
+-- DROP VIEW
+
+> drop table t
+-- DROP TABLE
+
+> drop role a367_under
+-- DROP ROLE
+
+> create table t (id int primary key, v text)
+-- CREATE TABLE
+
+> create function b() returns int begin atomic insert into t values (1, 'x') on conflict (id) do update set v = excluded.v || t.v where t.id > 0 returning id; end
+-- CREATE FUNCTION
+
+> alter table t rename to old
+-- ALTER TABLE
+
+> select b(), b()
+b:int4 | b:int4
+1 | 1
+-- SELECT 1
+
+> select * from old
+id:int4 | v:text
+1 | xx
+-- SELECT 1
+
+> alter table old rename to new
+-- ALTER TABLE
+
+> select b()
+b:int4
+1
+-- SELECT 1
+
+> select pg_get_functiondef('b'::regproc)
+pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION public.b()
+ RETURNS integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO new (id, v)
+   VALUES (1, 'x'::text) ON CONFLICT(id) DO UPDATE SET v = (excluded.v || new.v)
+   WHERE (new.id > 0)
+   RETURNING new.id;
+END
+
+-- SELECT 1
+
+> alter table new rename to excluded
+-- ALTER TABLE
+
+> select b()
+b:int4
+1
+-- SELECT 1
+
+> select pg_get_functiondef('b'::regproc)
+pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION public.b()
+ RETURNS integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO excluded (id, v)
+   VALUES (1, 'x'::text) ON CONFLICT(id) DO UPDATE SET v = (excluded_1.v || excluded.v)
+   WHERE (excluded.id > 0)
+   RETURNING excluded.id;
+END
+
+-- SELECT 1
+
+> select * from excluded
+id:int4 | v:text
+1 | xxxx
+-- SELECT 1
+
+> drop function b
+-- DROP FUNCTION
+
+> drop table excluded
+-- DROP TABLE
+

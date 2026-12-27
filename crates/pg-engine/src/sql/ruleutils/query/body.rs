@@ -25,10 +25,80 @@ impl Drop for Reset {
 
 /// `RETURN expr` (printed without indentation, as Postgres does) or `BEGIN ATOMIC … END`.
 pub(in crate::sql::ruleutils) fn function_body(ctx: &ExecCtx, f: &Function) -> Option<String> {
+    let stmts = crate::sql::parse::parse_body(f).ok()?;
+    let mut b = Binder::new(ctx, vec![]);
+    b.with_mode(crate::sql::binder::decisions::Mode::of_body(f), |b| Ok(body_text(b, ctx, f, &stmts))).0.ok()?
+}
+
+/// Bind each statement of a SQL-standard body.
+pub(crate) fn bind_body(b: &mut Binder, f: &Function) -> crate::Result<()> {
+    let args: Vec<Expr> = f.args.iter().map(|(_, t)| Expr::Const(crate::types::Value::Null, t.clone())).collect();
+    for raw in &crate::sql::parse::parse_body(f)? {
+        let Some(n) = raw.stmt.as_deref() else { continue };
+        let one = Function { body: crate::sql::parse::stmt_text(&f.body, raw).trim_end_matches(';').to_string(), body_at: crate::sql::parse::stmt_offset(&f.body, raw), config: Vec::new(), ..f.clone() };
+        // (As one that is running: a SECURITY DEFINER one isn't looked into where it is called.)
+        (b.body_here, b.sql_fn_statement) = (true, true);
+        match b.bind_written_body(&one, n, &args) {
+            // (What can't be done is an error of each call, not of what the names mean: ON CONFLICT on a table with rules.)
+            Err(e) if e.code == crate::error::code::FEATURE_NOT_SUPPORTED => {}
+            r => _ = r?,
+        }
+    }
+    Ok(())
+}
+
+/// `bind_every_way` of a SQL-standard body.
+pub(crate) fn body_every_way<'b, 'a>(
+    ctx: &'b ExecCtx<'a>,
+    cat: &Arc<crate::catalog::Catalog>,
+    f: &Function,
+    mode: crate::sql::binder::decisions::Mode,
+) -> crate::Result<crate::sql::binder::decisions::Mode> {
+    let stmts = crate::sql::parse::parse_body(f)?;
+    let args: Vec<Expr> = f.args.iter().map(|(_, t)| Expr::Const(crate::types::Value::Null, t.clone())).collect();
+    // (A statement alone, as `bind_user_body` binds it; its SET clauses don't hold while it is made.)
+    let alone = |raw: &pb::RawStmt| Function {
+        body: crate::sql::parse::stmt_text(&f.body, raw).trim_end_matches(';').to_string(),
+        body_at: crate::sql::parse::stmt_offset(&f.body, raw),
+        config: Vec::new(),
+        ..f.clone()
+    };
+    let each = |b: &mut Binder<'b, 'a>, set: &dyn Fn(&mut Binder<'b, 'a>)| -> crate::Result<()> {
+        let mut trouble = None;
+        for raw in &stmts {
+            let Some(n) = raw.stmt.as_deref() else { continue };
+            set(b);
+            b.body_here = true;
+            // (What only a call gets wrong is its own: a table's missing answer isn't.)
+            match b.bind_written_body(&alone(raw), n, &args) {
+                Err(e) if e.code == crate::error::code::INTERNAL_ERROR => return Err(e),
+                Err(e) => trouble = Some(e),
+                Ok(_) => {}
+            }
+        }
+        trouble.map_or(Ok(()), Err)
+    };
+    let ways: [&dyn Fn(&mut Binder<'b, 'a>) -> crate::Result<()>; 6] = [
+        &|b| each(b, &|_| {}),
+        &|b| each(b, &|b| b.sql_fn_statement = true),
+        &|b| each(b, &|b| b.unplanned = true),
+        &|b| each(b, &|b| (b.deparse, b.deps) = (true, Some(Vec::new()))),
+        &|b| {
+            body_text(b, ctx, f, &stmts);
+            Ok(())
+        },
+        &|b| {
+            crate::sql::nodetree::body_tree(b, f, &stmts);
+            Ok(())
+        },
+    ];
+    super::super::run_ways(ctx, cat, &ways, mode)
+}
+
+fn body_text<'b, 'a>(b: &mut Binder<'b, 'a>, ctx: &ExecCtx<'a>, f: &Function, stmts: &[pb::RawStmt]) -> Option<String> {
     let kind = f.sql_body?;
-    let stmts = crate::sql::parse::parse(&f.body).ok()?;
-    let mut b = Binder::of_bound(ctx, vec![]);
     b.deparse = true;
+    b.want_sys = stmts.iter().filter_map(|s| s.stmt.as_deref()).any(|n| crate::sql::binder::mentions_sys_column(n, Some(f.body.len())));
     b.level().barrier = true;
     // The body's level: its arguments are parameters, printed by name.
     let mut lvl = Level::new();
@@ -50,7 +120,7 @@ pub(in crate::sql::ruleutils) fn function_body(ctx: &ExecCtx, f: &Function) -> O
     )));
     RTABLES.set(0);
     let mut v = Views {
-        b: &mut b,
+        b,
         ctx,
         pretty: false,
         wrap: 0,
@@ -60,7 +130,7 @@ pub(in crate::sql::ruleutils) fn function_body(ctx: &ExecCtx, f: &Function) -> O
     if kind == 'r' {
         NO_INDENT.set(true);
         v.wrap = usize::MAX;
-        let [stmt] = stmts.as_slice() else {
+        let [stmt] = stmts else {
             return None;
         };
         let mut buf = String::new();
@@ -121,6 +191,14 @@ enum Source<'n> {
     Select(&'n pb::Node),
 }
 
+/// The joins of a FROM item, outside of its sub-selects.
+fn joins_in<'n>(n: &'n pb::Node, out: &mut Vec<&'n pb::JoinExpr>) {
+    if let Some(NodeEnum::JoinExpr(j)) = n.node.as_ref() {
+        out.push(j);
+        j.larg.iter().chain(&j.rarg).for_each(|n| joins_in(n, out));
+    }
+}
+
 impl Views<'_, '_, '_> {
     /// `RETURN expr` (kept as `SELECT expr`) at `indent`.
     fn return_stmt(&mut self, n: &pb::Node, buf: &mut String, indent: i32) -> Option<()> {
@@ -137,7 +215,7 @@ impl Views<'_, '_, '_> {
         let lvl = self.b.level();
         let saved = std::mem::take(&mut lvl.st);
         let e = self.b.in_clause(Clause::Select, |b| b.bind_expr(val)).ok();
-        let aggs = std::mem::replace(&mut self.b.level().st, saved).aggs;
+        let st = std::mem::replace(&mut self.b.level().st, saved);
         let e = e?;
         let e = if matches!(e.ty(), DataType::Unknown) {
             self.b.coerce_implicit(e, &DataType::Text).ok()?
@@ -146,9 +224,10 @@ impl Views<'_, '_, '_> {
         };
         let level = ViewLevel {
             outer: self.outer_names(),
+            srfs: st.srfs,
             ..ViewLevel::default()
         };
-        self.print(&level, indent, buf, &aggs, |d| {
+        self.print(&level, indent, buf, &st.aggs, |d| {
             if !NO_INDENT.get() {
                 d.buf.push(' ');
                 d.indent += STD;
@@ -227,8 +306,8 @@ impl Views<'_, '_, '_> {
     }
 
     /// The table a statement writes.
-    fn target_table(&self, rv: &pb::RangeVar) -> Option<Arc<Table>> {
-        let oid = super::bound_relation(self.ctx, rv)?;
+    fn target_table(&mut self, rv: &pb::RangeVar) -> Option<Arc<Table>> {
+        let oid = super::Nested::rel_named(self, rv)?;
         // (A view: a rule's action may write one.)
         (self.b.cat.tables.get(&oid).cloned())
             .or_else(|| self.b.cat.views.get(&oid).map(|v| v.as_table()))
@@ -362,8 +441,9 @@ impl Views<'_, '_, '_> {
                     let DataType::Row(fields) = &ty else {
                         return None;
                     };
-                    ty = fields.iter().find(|(n, _)| *n == f.sval)?.1.clone();
-                    out.push(Indir::Field(f.sval.clone()));
+                    let (name, t) = fields.fields.get(self.b.field_at(fields, &f.sval).ok()??)?.clone();
+                    ty = t;
+                    out.push(Indir::Field(name));
                 }
                 _ => return None,
             }
@@ -612,9 +692,10 @@ impl Views<'_, '_, '_> {
         };
         // ON CONFLICT: the arbiter, and DO UPDATE's assignments over the target and EXCLUDED.
         let width = t.columns.len();
-        let rel = table_rel(&t, &refname, None);
+        // (Read by the name it was written with; shown by one of its own: set_rtable_names.)
+        let rel = table_rel(&t, crate::sql::binder::ast::rv_refname(rv), None);
         let excluded = Scope {
-            rels: vec![table_rel(&t, "excluded", None)],
+            rels: vec![table_rel(&t, "excluded", None).as_excluded()],
         }
         .shifted(width)
         .rels
@@ -623,17 +704,31 @@ impl Views<'_, '_, '_> {
             None => None,
             Some(oc) => {
                 let arbiter = match oc.infer.as_deref() {
-                    None => String::new(),
+                    None => (String::new(), None),
                     Some(inf) if !inf.conname.is_empty() => {
-                        format!(" ON CONSTRAINT {}", quote_ident(&inf.conname))
+                        (format!(" ON CONSTRAINT {}", quote_ident(&self.b.arbiter_constraint(&t, &inf.conname).ok()?.name)), None)
                     }
                     Some(inf) => {
+                        let cols: Vec<String> = t.columns.iter().map(|c| quote_ident(&c.name)).collect();
+                        self.b.level().scope = Scope { rels: vec![rel.clone()] };
                         let names: Option<Vec<String>> = inf
                             .index_elems
                             .iter()
                             .map(|e| match e.node.as_ref() {
-                                Some(NodeEnum::IndexElem(ie)) if !ie.name.is_empty() => {
-                                    let mut s = quote_ident(&ie.name);
+                                Some(NodeEnum::IndexElem(ie)) => {
+                                    // (T_InferenceElem: an expression in parentheses but for a column or a
+                                    // function's call.)
+                                    let mut s = match ie.expr.as_deref() {
+                                        None => quote_ident(&ie.name),
+                                        Some(x) => {
+                                            let e = self.b.in_clause(Clause::IndexExpr, |b| b.bind_expr(x)).ok()?;
+                                            let text = super::super::deparse(&e, &cols, self.ctx, self.pretty)?;
+                                            match ast::inner(x) {
+                                                Some(NodeEnum::ColumnRef(_) | NodeEnum::FuncCall(_)) => text,
+                                                _ => format!("({text})"),
+                                            }
+                                        }
+                                    };
                                     let coll = ast::names(&ie.collation);
                                     if let Some(c) = coll.last() {
                                         s.push_str(" COLLATE ");
@@ -653,20 +748,16 @@ impl Views<'_, '_, '_> {
                                 _ => None,
                             })
                             .collect();
-                        let mut s = format!("({})", names?.join(", "));
+                        let mut predicate = None;
                         // A partial index's predicate: the target's columns, unprefixed.
                         if let Some(w) = inf.where_clause.as_deref() {
                             self.b.level().scope = Scope {
                                 rels: vec![rel.clone()],
                             };
                             let e = self.condition(Some(w))??;
-                            let cols: Vec<String> =
-                                t.columns.iter().map(|c| quote_ident(&c.name)).collect();
-                            let text = super::super::deparse(&e, &cols, self.ctx, self.pretty)?;
-                            s.push_str("\n  WHERE ");
-                            s.push_str(&text);
+                            predicate = Some(super::super::deparse(&e, &cols, self.ctx, self.pretty)?);
                         }
-                        s
+                        (format!("({})", names?.join(", ")), predicate)
                     }
                 };
                 let update = oc.action == pb::OnConflictAction::OnconflictUpdate as i32;
@@ -693,7 +784,9 @@ impl Views<'_, '_, '_> {
         let both = Scope {
             rels: vec![rel, excluded],
         };
-        let names = [refname.clone(), "excluded".into()];
+        // (set_rtable_names: a table can have the name.)
+        let other = if refname == "excluded" { "excluded_1" } else { "excluded" };
+        let names = [refname.clone(), other.into()];
         let (cols_shown, qual) = column_names(&both, &names, true);
         let level = ViewLevel {
             cols: cols_shown,
@@ -781,15 +874,27 @@ impl Views<'_, '_, '_> {
                     )?;
                 }
             }
-            if let Some((arbiter, update, sets, filter)) = &conflict {
+            if let Some(((arbiter, predicate), update, sets, filter)) = &conflict {
                 d.buf.push_str(" ON CONFLICT");
                 d.buf.push_str(arbiter);
+                if let Some(p) = predicate {
+                    d.keyword(" WHERE ", -STD, STD, 1);
+                    d.buf.push_str(p);
+                }
                 if *update {
                     d.buf.push_str(" DO UPDATE SET ");
+                    // (Its sub-selects are bound over the row there is and EXCLUDED again, RETURNING's over the row.)
+                    let mut over = both.clone();
+                    if let Some(v) = d.nested.as_deref_mut() {
+                        v.binder(&mut |b| std::mem::swap(&mut b.level().scope, &mut over));
+                    }
                     d.assignments(sets)?;
                     if let Some(w) = filter {
                         d.keyword(" WHERE ", -STD, STD, 1);
                         d.expr(w, false)?;
+                    }
+                    if let Some(v) = d.nested.as_deref_mut() {
+                        v.binder(&mut |b| std::mem::swap(&mut b.level().scope, &mut over));
                     }
                 } else {
                     d.buf.push_str(" DO NOTHING");
@@ -812,6 +917,17 @@ impl Views<'_, '_, '_> {
         }];
         items.extend(from.iter().cloned());
         self.b.bind_from(&items, None).ok()?;
+        // (What a NATURAL join joins on is noted by the join's address: these are copies of what is printed.)
+        let mut copies = Vec::new();
+        items[1..].iter().for_each(|n| joins_in(n, &mut copies));
+        let mut written = Vec::new();
+        from.iter().for_each(|n| joins_in(n, &mut written));
+        for (j, copy) in written.into_iter().zip(copies) {
+            if let Some(on) = self.b.natural_using.get(&(copy as *const pb::JoinExpr as usize)).cloned() {
+                self.b.natural_using.insert(j as *const pb::JoinExpr as usize, on);
+            }
+        }
+        self.b.first_is_target();
         let scope = self.b.scope().clone();
         let mut slots = Vec::new();
         for item in &items {

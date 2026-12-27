@@ -7,6 +7,7 @@ use super::Ddl;
 use super::rights::Done;
 use crate::catalog::CompositeType;
 use crate::error::{Error, Result, code};
+use crate::sql::binder::place::Place;
 use crate::sql::binder::ast::inner;
 use crate::sql::binder::resolve_type_name;
 use crate::types::{DataType, RowType, Value};
@@ -214,7 +215,8 @@ impl Ddl<'_, '_> {
             }
         }
         // A domain over the type checks its constraints against the new attribute types
-        // (ATPostAlterTypeParse remakes them).
+        // (ATPostAlterTypeParse remakes them); so does a table whose CHECK makes a value of it.
+        let mut remade: Vec<(u32, String, String)> = Vec::new();
         if cmds
             .iter()
             .any(|c| A::try_from(c.subtype).ok() == Some(A::AtAlterColumnType))
@@ -233,13 +235,26 @@ impl Ddl<'_, '_> {
                 .collect();
             domains.sort_by_key(|d| d.oid);
             for d in domains {
-                for (_, sql) in &d.checks {
+                for (name, c) in &d.checks {
                     // The stored (cooked) expression: its constants keep the types they got.
-                    let cooked = crate::sql::ruleutils::domain_check(self.ctx, &d.base, sql, false);
-                    let node = crate::sql::binder::ast::parse_expr(cooked.as_deref().unwrap_or(sql))?;
+                    let cooked = crate::sql::ruleutils::def_text(self.ctx, Place::Domain(&d.base), c, false)?;
+                    let node = crate::sql::binder::ast::parse_written_expr(&cooked)?;
                     self.binder()
                         .as_bound(|b| b.bind_domain_check(&node, &new_base))
                         .map_err(|e| e.without_position())?;
+                    if self.reads_retyped(Place::Domain(&d.base), c, &comp, &fields) {
+                        remade.push((d.oid, name.clone(), cooked));
+                    }
+                }
+            }
+            for t in self.cat.tables.values() {
+                for c in &t.constraints {
+                    if let crate::catalog::ConstraintKind::Check { expr, .. } = &c.kind
+                        && expr.uses.rows().any(|r| r == comp.oid)
+                        && self.reads_retyped(Place::Check(t), expr, &comp, &fields)
+                    {
+                        remade.push((t.oid, c.name.clone(), crate::sql::ruleutils::def_text(self.ctx, Place::Check(t), expr, false)?));
+                    }
                 }
             }
         }
@@ -291,7 +306,7 @@ impl Ddl<'_, '_> {
                 self.typed_cascade = false;
                 r?;
                 self.flush_type_rebuilds(Some(&mut nt))?;
-                self.flush_stat_rebuilds();
+                self.flush_stat_rebuilds(None)?;
                 self.cat.put_table(nt.into_table());
             }
             // Then the typed tables' new TOAST tables and rewrites (ATRewriteTables).
@@ -324,8 +339,44 @@ impl Ddl<'_, '_> {
             },
             layout,
         )?;
+        for (oid, name, text) in remade {
+            if let Some(d) = self.cat.domains.get(&oid).cloned() {
+                let def = self.store_printed(Place::Domain(&d.base), text)?;
+                let mut d = (*d).clone();
+                d.checks.iter_mut().filter(|c| c.0 == name).for_each(|c| c.1 = def.clone());
+                self.cat.domains.insert(oid, Arc::new(d));
+            } else if let Some(t) = self.cat.tables.get(&oid).cloned() {
+                let def = self.store_printed(Place::Check(&t), text)?;
+                let mut t = (*t).clone();
+                for c in t.constraints.iter_mut().filter(|c| c.name == name) {
+                    if let crate::catalog::ConstraintKind::Check { expr, .. } = &mut c.kind {
+                        *expr = def.clone();
+                    }
+                }
+                self.cat.put_table(t);
+            }
+        }
         self.save()?;
         Ok("ALTER TYPE".into())
+    }
+
+    /// Whether definition `d` reads an attribute of `comp` that has another type in `fields`, by name. (Only
+    /// then does it depend on the attribute, and is made anew.)
+    fn reads_retyped(&self, place: Place, d: &crate::catalog::Def, comp: &CompositeType, fields: &[(String, DataType)]) -> bool {
+        let mut b = self.binder();
+        // (As it prints: a field of a ROW() isn't its item yet.)
+        b.deparse = true;
+        let Ok(e) = b.bind_def_at(place, d) else { return false };
+        let mut found = false;
+        e.walk(&mut |x| {
+            if let crate::sql::expr::Expr::Field(arg, k, _) = x
+                && arg.ty().row_oid() == Some(comp.oid)
+                && let Some((name, was)) = comp.fields.get(*k)
+            {
+                found |= fields.iter().any(|(n, now)| n == name && now != was);
+            }
+        });
+        found
     }
 
     /// The CHECK constraints that read attribute `attr` (its original position) of
@@ -373,10 +424,7 @@ impl Ddl<'_, '_> {
         let mut domain_deps: Vec<(u32, String)> = Vec::new();
         for d in &domains {
             for (name, sql) in &d.checks {
-                let Ok(node) = crate::sql::binder::ast::parse_expr(sql) else {
-                    continue;
-                };
-                let Ok(e) = self.binder().as_bound(|b| b.bind_domain_check(&node, &d.base)) else {
+                let Ok(e) = self.binder().bind_def_at(Place::Domain(&d.base), sql) else {
                     continue;
                 };
                 let mut uses = false;
@@ -592,9 +640,9 @@ impl Ddl<'_, '_> {
                     if key.ty().contains_row(oid)
                         && ix_col.as_ref().is_none_or(|x| b.index.oid < x.0)
                     {
-                        let name = crate::sql::binder::ast::parse_expr(e)
+                        let name = e.look_expr()
                             .ok()
-                            .and_then(|n| crate::sql::binder::figure_index_colname(&n))
+                            .and_then(|n| n.index_colname())
                             .unwrap_or_else(|| "expr".into());
                         ix_col = Some((b.index.oid, b.index.name.clone(), name));
                     }

@@ -1717,6 +1717,13 @@ impl<'a> ExecCtx<'a> {
         c
     }
 
+    /// This context, reading dates, times and intervals under the settings of `f`.
+    pub(crate) fn reading_as(mut self, f: &FormatCtx) -> Self {
+        self.fmt.tz = f.tz.clone();
+        (self.fmt.date_style, self.fmt.interval_style, self.fmt.tz_abbrevs) = (f.date_style, f.interval_style, f.tz_abbrevs);
+        self
+    }
+
     /// Generate an opened catalog scan's rows after a nested statement changed the
     /// transaction's catalog. The transaction and the caller's context keep that change.
     pub(crate) fn reading_catalog(&self, cat: Arc<Catalog>) -> ExecCtx<'_> {
@@ -1892,6 +1899,17 @@ impl<'a> ExecCtx<'a> {
         if !self.sess.stream_notice(&e) {
             self.notices.borrow_mut().push(e);
         }
+    }
+
+    /// What `f` gives, its notices dropped: it does again what has said them.
+    pub(crate) fn unheard<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _held = self.sess.hold_notices();
+        self.take_input_notices();
+        let said = self.notices.borrow().len();
+        let r = f();
+        crate::types::tsearch::take_notices();
+        self.notices.borrow_mut().truncate(said);
+        r
     }
 
     /// Whether a message of this severity reaches the client (client_min_messages; INFO
