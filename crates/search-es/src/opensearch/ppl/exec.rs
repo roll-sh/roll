@@ -874,6 +874,8 @@ pub enum C {
     And(Box<C>, Box<C>),
     Or(Box<C>, Box<C>),
     Xor(Box<C>, Box<C>),
+    /// `x >= lo AND x <= hi`, with `x` read once.
+    Between(Box<C>, Box<C>, Box<C>),
     In(Box<C>, Vec<C>, bool),
     IsNull(Box<C>, bool),
     Call(&'static func::Def, Vec<C>, Vec<Ty>),
@@ -1023,7 +1025,7 @@ fn compile_at(e: &Expr, sc: &Scope<'_>) -> EsResult<Typed> {
         }
         E::Between(x, lo, hi, not) => {
             let (x, lo, hi) = (compile(x, sc)?, compile(lo, sc)?, compile(hi, sc)?);
-            let c = C::And(Box::new(C::Cmp(Op::Ge, Box::new(x.c.clone()), Box::new(lo.c))), Box::new(C::Cmp(Op::Le, Box::new(x.c), Box::new(hi.c))));
+            let c = C::Between(Box::new(x.c), Box::new(lo.c), Box::new(hi.c));
             Typed { c: if *not { C::Not(Box::new(c)) } else { c }, ty: Ty::Bool }
         }
         E::IsNull(x, not) => {
@@ -1169,11 +1171,11 @@ fn eval_at(c: &C, row: &[Val]) -> EsResult<Val> {
             Val::Bool(b) => Val::Bool(!b),
             _ => Val::Null,
         },
-        C::And(a, b) => match (eval(a, row)?.as_bool(), eval(b, row)?.as_bool()) {
-            (Some(false), _) | (_, Some(false)) => Val::Bool(false),
-            (Some(true), Some(true)) => Val::Bool(true),
-            _ => Val::Null,
-        },
+        C::And(a, b) => both(eval(a, row)?.as_bool(), eval(b, row)?.as_bool()),
+        C::Between(x, lo, hi) => {
+            let x = eval(x, row)?;
+            both(compare(Op::Ge, &x, &eval(lo, row)?).as_bool(), compare(Op::Le, &x, &eval(hi, row)?).as_bool())
+        }
         C::Or(a, b) => match (eval(a, row)?.as_bool(), eval(b, row)?.as_bool()) {
             (Some(true), _) | (_, Some(true)) => Val::Bool(true),
             (Some(false), Some(false)) => Val::Bool(false),
@@ -1218,6 +1220,15 @@ fn eval_at(c: &C, row: &[Val]) -> EsResult<Val> {
         C::Cast(x, from, to) => func::cast(eval(x, row)?, *from, *to),
         C::Span(x, len, unit, ty) => span(eval(x, row)?, *len, unit, *ty),
     })
+}
+
+/// `AND`: false when either side is, null when it can't tell.
+fn both(a: Option<bool>, b: Option<bool>) -> Val {
+    match (a, b) {
+        (Some(false), _) | (_, Some(false)) => Val::Bool(false),
+        (Some(true), Some(true)) => Val::Bool(true),
+        _ => Val::Null,
+    }
 }
 
 /// Comparison with PPL's coercions: numbers numerically, a string against a number as a
@@ -2239,6 +2250,23 @@ mod tests {
         assert_eq!(arith_type(Op::Div, Ty::Int, Ty::Int, true), Ty::Int);
         assert_eq!(arith_type(Op::Div, Ty::Int, Ty::Int, false), Ty::Double);
         assert_eq!(arith_type(Op::Add, Ty::Float, Ty::Int, true), Ty::Float);
+    }
+
+    #[test]
+    fn between_reads_its_operand_once() {
+        let s = Settings { size_limit: 10, legacy: true, now: NaiveDateTime::default(), src: Arc::from("") };
+        let cols = [Col { name: "n".into(), ty: Ty::Int, hidden: false }];
+        let answers = |cond: &str| -> Vec<Option<bool>> {
+            let q = super::super::parser::parse(&format!("source=t | where {cond}")).unwrap();
+            let Cmd::Where(e) = &q.cmds[0] else { panic!() };
+            let c = compile(e, &Scope { cols: &cols, fields: &Fields::default(), s: &s }).unwrap();
+            assert_eq!(c.ty, Ty::Bool);
+            [Val::Int(1), Val::Int(2), Val::Int(5), Val::Null].iter().map(|n| eval(&c.c, std::slice::from_ref(n)).unwrap().as_bool()).collect()
+        };
+        assert_eq!(answers("n between 2 and 4"), [Some(false), Some(true), Some(false), None]);
+        assert_eq!(answers("n not between 2 and 4"), [Some(true), Some(false), Some(true), None]);
+        assert_eq!(answers("n + 1 between 2 and n * 2"), [Some(true), Some(true), Some(true), None]);
+        assert_eq!(answers("n between null and 2"), [None, None, Some(false), None]);
     }
 
     #[test]
