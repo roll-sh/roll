@@ -1,0 +1,201 @@
+> CREATE FUNCTION slow(int) RETURNS boolean LANGUAGE plpgsql IMMUTABLE COST 1000 AS $$BEGIN RETURN $1 % 100 = 0; END$$
+-- CREATE FUNCTION
+
+> CREATE TABLE p (k int, v int, f text)
+-- CREATE TABLE
+
+> INSERT INTO p SELECT i, i % 100, repeat('x', 100) FROM generate_series(1, 3000) i
+-- INSERT 0 3000
+
+> CREATE TABLE q (k int, v int, f text)
+-- CREATE TABLE
+
+> INSERT INTO q SELECT i, i % 100, repeat('x', 100) FROM generate_series(2000, 5000) i
+-- INSERT 0 3001
+
+> CREATE INDEX ON p (k)
+-- CREATE INDEX
+
+> CREATE INDEX ON q (k)
+-- CREATE INDEX
+
+> VACUUM ANALYZE p
+-- VACUUM
+
+> VACUUM ANALYZE q
+-- VACUUM
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT k FROM p WHERE slow(v) AND v = 0 UNION SELECT k FROM q WHERE slow(v) AND v = 0
+QUERY PLAN:text
+Unique
+  ->  Merge Append
+        Sort Key: p.k
+        ->  Index Scan using p_k_idx on p
+              Filter: ((v = 0) AND slow(v))
+        ->  Index Scan using q_k_idx on q
+              Filter: ((v = 0) AND slow(v))
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT k FROM p WHERE slow(v) AND v = 0 UNION SELECT k FROM q WHERE slow(v) AND v = 0 ORDER BY 1
+QUERY PLAN:text
+Unique
+  ->  Merge Append
+        Sort Key: p.k
+        ->  Index Scan using p_k_idx on p
+              Filter: ((v = 0) AND slow(v))
+        ->  Index Scan using q_k_idx on q
+              Filter: ((v = 0) AND slow(v))
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT k FROM p WHERE slow(v) AND v = 0 UNION SELECT k FROM q WHERE slow(v) AND v = 0 ORDER BY 1 DESC
+QUERY PLAN:text
+Sort
+  Sort Key: p.k DESC
+  ->  Unique
+        ->  Merge Append
+              Sort Key: p.k
+              ->  Index Scan using p_k_idx on p
+                    Filter: ((v = 0) AND slow(v))
+              ->  Index Scan using q_k_idx on q
+                    Filter: ((v = 0) AND slow(v))
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT k FROM p WHERE slow(v) AND v = 0 INTERSECT SELECT k FROM q WHERE slow(v) AND v = 0
+QUERY PLAN:text
+SetOp Intersect
+  ->  Index Scan using p_k_idx on p
+        Filter: ((v = 0) AND slow(v))
+  ->  Index Scan using q_k_idx on q
+        Filter: ((v = 0) AND slow(v))
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT k FROM p WHERE slow(v) AND v = 0 EXCEPT SELECT k FROM q WHERE slow(v) AND v = 0 ORDER BY 1
+QUERY PLAN:text
+SetOp Except
+  ->  Index Scan using p_k_idx on p
+        Filter: ((v = 0) AND slow(v))
+  ->  Index Scan using q_k_idx on q
+        Filter: ((v = 0) AND slow(v))
+-- EXPLAIN
+
+> SELECT k FROM p WHERE slow(v) AND v = 0 UNION SELECT k FROM q WHERE slow(v) AND v = 0 ORDER BY 1 LIMIT 3
+k:int4
+100
+200
+300
+-- SELECT 3
+
+> SELECT k FROM p WHERE slow(v) AND v = 0 INTERSECT SELECT k FROM q WHERE slow(v) AND v = 0 ORDER BY 1
+k:int4
+2000
+2100
+2200
+2300
+2400
+2500
+2600
+2700
+2800
+2900
+3000
+-- SELECT 11
+
+> EXPLAIN (COSTS OFF) SELECT k FROM p WHERE v < 90 UNION SELECT k FROM q WHERE v < 90
+QUERY PLAN:text
+HashAggregate
+  Group Key: p.k
+  ->  Append
+        ->  Seq Scan on p
+              Filter: (v < 90)
+        ->  Seq Scan on q
+              Filter: (v < 90)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT k FROM p WHERE v < 90 INTERSECT SELECT k FROM q WHERE v < 90
+QUERY PLAN:text
+HashSetOp Intersect
+  ->  Seq Scan on p
+        Filter: (v < 90)
+  ->  Seq Scan on q
+        Filter: (v < 90)
+-- EXPLAIN
+
+> SET enable_seqscan = off
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT k FROM p WHERE v < 90 UNION SELECT k FROM q WHERE v < 90
+QUERY PLAN:text
+Unique
+  ->  Merge Append
+        Sort Key: p.k
+        ->  Index Scan using p_k_idx on p
+              Filter: (v < 90)
+        ->  Index Scan using q_k_idx on q
+              Filter: (v < 90)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT k FROM p WHERE v < 90 INTERSECT SELECT k FROM q WHERE v < 90
+QUERY PLAN:text
+SetOp Intersect
+  ->  Index Scan using p_k_idx on p
+        Filter: (v < 90)
+  ->  Index Scan using q_k_idx on q
+        Filter: (v < 90)
+-- EXPLAIN
+
+> SELECT count(*), sum(k) FROM (SELECT k FROM p WHERE v < 90 UNION SELECT k FROM q WHERE v < 90) s
+count:int8 | sum:int8
+4500 | 11230250
+-- SELECT 1
+
+> SELECT count(*), sum(k) FROM (SELECT k FROM p WHERE v < 90 EXCEPT SELECT k FROM q WHERE v < 90) s
+count:int8 | sum:int8
+1799 | 1790100
+-- SELECT 1
+
+> RESET enable_seqscan
+-- RESET
+
+> SET enable_sort = off
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT k FROM p WHERE slow(v) AND v = 0 UNION SELECT k FROM q WHERE slow(v) AND v = 0 ORDER BY 1
+QUERY PLAN:text
+Unique
+  ->  Merge Append
+        Sort Key: p.k
+        ->  Index Scan using p_k_idx on p
+              Filter: ((v = 0) AND slow(v))
+        ->  Index Scan using q_k_idx on q
+              Filter: ((v = 0) AND slow(v))
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT k FROM p WHERE slow(v) AND v = 0 UNION SELECT k FROM q WHERE slow(v) AND v = 0 ORDER BY 1 LIMIT 90
+QUERY PLAN:text
+Limit
+  ->  Unique
+        ->  Merge Append
+              Sort Key: p.k
+              ->  Index Scan using p_k_idx on p
+                    Filter: ((v = 0) AND slow(v))
+              ->  Index Scan using q_k_idx on q
+                    Filter: ((v = 0) AND slow(v))
+-- EXPLAIN
+
+> RESET enable_sort
+-- RESET
+
+> EXPLAIN (COSTS OFF) SELECT k FROM p WHERE slow(v) AND v = 0 INTERSECT SELECT k + 0 FROM q WHERE slow(v) AND v = 0
+QUERY PLAN:text
+SetOp Intersect
+  ->  Index Scan using p_k_idx on p
+        Filter: ((v = 0) AND slow(v))
+  ->  Sort
+        Sort Key: ((q.k + 0))
+        ->  Seq Scan on q
+              Filter: ((v = 0) AND slow(v))
+-- EXPLAIN
+

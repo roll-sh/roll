@@ -2653,7 +2653,9 @@ pub fn format_value(v: &Value, ty: &DataType, ctx: &FormatCtx) -> String {
             .collect(),
         (Value::Inet(b, m), T::Cidr) => format_inet(b, *m, true),
         (v, T::Base(b)) if b.repr.is_some() => format_value(v, b.repr.as_ref().unwrap(), ctx),
-        (Value::Array(a), T::Array(e)) if e.holds_composite() => super::array::format_array_as(a, e, ctx),
+        (Value::Array(a), T::Array(_)) => super::array::format_array_as(a, a.elem_as(ty), ctx),
+        (Value::Range(r), T::Range(rt)) => super::range::format_as(r, &rt.subtype, ctx),
+        (Value::Multirange(m), T::Multirange(rt)) => super::range::format_multi_as(m, &rt.subtype, ctx),
         (Value::Array(a), T::Int2Vector | T::OidVector) => a
             .items
             .iter()

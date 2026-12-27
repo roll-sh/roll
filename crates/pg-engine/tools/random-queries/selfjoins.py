@@ -17,6 +17,10 @@ class Schema:
         o += ["CREATE TABLE k (id int, s int, x int, w int, PRIMARY KEY (id, s))", "INSERT INTO k SELECT i, j, (i * j) % 5, i + 2 FROM generate_series(1, 9) i, generate_series(1, 3) j WHERE (i + j) % 4 > 0"]
         for t in "gh": o.append(f"CREATE TABLE {t} (id int{r.choice([' PRIMARY KEY', ''])}, x int, y int)"); o.append(f"INSERT INTO {t} SELECT i, nullif(i % 4, 3), i % 3 FROM generate_series(1, {r.choice([4, 7])}) i")
         o += ["CREATE TABLE w (id int, x int)", "INSERT INTO w SELECT i, i % 5 FROM generate_series(1, 8) i", "CREATE VIEW v AS SELECT id, x, e FROM t"]
+        if r.random() < .6:
+            # (Each column of a type of its own: a value read by another's number is an error of the checked build, deepen::assert_numbered.)
+            o = [q.replace("x int, y int, e int", "x bigint, y smallint, e bigint").replace("x int, y int", "x bigint, y smallint").replace("x int, w int", "x smallint, w bigint").replace("(id int, x int)", "(id int, x bigint)") for q in o]
+            o += [f"CREATE FUNCTION vol({t}) RETURNS {t} LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN $1; END'" for t in ("bigint", "smallint")]
         return o + [f"ANALYZE {t}" for t in "tughwk" if r.random() < .85]
 class G:
     def __init__(s, r, schema): s.r, s.n = r, 0

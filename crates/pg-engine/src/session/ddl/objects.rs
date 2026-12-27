@@ -6025,6 +6025,9 @@ impl Ddl<'_, '_> {
         self.next_phase(&relock)?;
         self.ctx.txn.borrow_mut().wait_for_lockers(table, LockMode::AccessExclusive)?;
         let (_, ix) = self.phase_objects(table, oid)?;
+        // (index_concurrently_set_dead: nobody reads it any more, and from the commit on writes
+        // don't go into it. If this ends before the index is gone, the dead one stays like that.)
+        self.ctx.sess.db.ssi.whole_table(table, &[oid]);
         self.cat.put_index(Index { not_ready: true, dead: true, ..ix });
         self.next_phase(&relock)?;
         self.ctx.txn.borrow_mut().wait_for_lockers(table, LockMode::AccessExclusive)?;
@@ -6362,6 +6365,10 @@ impl Ddl<'_, '_> {
 
     /// Remove a table, its rows and its catalog entries.
     fn drop_table_now(&mut self, t: &Arc<Table>) -> Result<()> {
+        // (heap_drop_with_catalog's.)
+        if !t.temporary {
+            self.ctx.txn.borrow().ssi_write_table(t.oid)?;
+        }
         crate::exec::dml::drop_storage(t, self.ctx)?;
         crate::exec::pgstat::count_drop(self.ctx, t.oid);
         // (A rollback gives the table its rows back: its size models are laid out from them

@@ -1,0 +1,256 @@
+> CREATE TABLE d (id int PRIMARY KEY, tags int[], c text, k int)
+-- CREATE TABLE
+
+> INSERT INTO d SELECT i, ARRAY[i % 7, i % 11, i % 3 + 20], 'c' || i, i % 40 FROM generate_series(1, 20000) i
+-- INSERT 0 20000
+
+> CREATE TABLE s (id int PRIMARY KEY, tags int[], c text, k int)
+-- CREATE TABLE
+
+> INSERT INTO s SELECT * FROM d WHERE id <= 150
+-- INSERT 0 150
+
+> CREATE TABLE e (id int, c text)
+-- CREATE TABLE
+
+> CREATE FUNCTION s7(int) RETURNS SETOF int LANGUAGE plpgsql STABLE ROWS 7 AS 'BEGIN RETURN QUERY SELECT generate_series(1, 7); END'
+-- CREATE FUNCTION
+
+> ANALYZE
+-- ANALYZE
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> SET jit = off
+-- SET
+
+> CREATE FUNCTION est(q text) RETURNS SETOF text LANGUAGE plpgsql AS $$DECLARE l text; BEGIN
+>   FOR l IN EXECUTE 'EXPLAIN ' || q LOOP
+>     IF l ~ 'rows=' THEN RETURN NEXT regexp_replace(l, 'cost=[0-9.]+ (rows=\d+) width=\d+', '\1'); ELSE RETURN NEXT l; END IF;
+>   END LOOP; END$$
+-- CREATE FUNCTION
+
+> SELECT est($$SELECT k, regexp_split_to_table(c, '') t FROM d GROUP BY 1, 2$$)
+est:text
+        ->  Seq Scan on d  (rows=20000)
+  ->  ProjectSet  (rows=20000000)
+  Group Key: k, regexp_split_to_table(c, ''::text)
+  Planned Partitions: 256
+HashAggregate  (rows=20000000)
+-- SELECT 5
+
+> SELECT est($$SELECT generate_series(1, (random() * 3)::int) g, count(*) FROM d GROUP BY 1$$)
+est:text
+        ->  Seq Scan on d  (rows=20000)
+  ->  ProjectSet  (rows=20000000)
+  Group Key: generate_series(1, ((random() * '3'::double precision))::integer)
+  Planned Partitions: 256
+HashAggregate  (rows=20000000)
+-- SELECT 5
+
+> SELECT est($$SELECT unnest(tags) t, count(*) FROM d GROUP BY 1$$)
+est:text
+        ->  Seq Scan on d  (rows=20000)
+  ->  ProjectSet  (rows=60000)
+  Group Key: unnest(tags)
+HashAggregate  (rows=693)
+-- SELECT 4
+
+> SELECT est($$SELECT id, unnest(tags) t FROM d EXCEPT SELECT id, k FROM s$$)
+est:text
+        ->  Seq Scan on d  (rows=20000)
+  ->  ProjectSet  (rows=60000)
+  ->  Seq Scan on s  (rows=150)
+HashSetOp Except  (rows=60000)
+-- SELECT 4
+
+> SELECT est($$SELECT DISTINCT k, unnest(tags) FROM d$$)
+est:text
+        ->  Seq Scan on d  (rows=20000)
+  ->  ProjectSet  (rows=60000)
+  Group Key: k, unnest(tags)
+HashAggregate  (rows=6000)
+-- SELECT 4
+
+> SELECT est($$SELECT x.id, count(*) FROM (SELECT id, s7(1) z FROM s WHERE k < 9) x GROUP BY x.id$$)
+est:text
+              Filter: (k < 9)
+        ->  Seq Scan on s  (rows=35)
+  ->  ProjectSet  (rows=245)
+  Group Key: s.id
+HashAggregate  (rows=245)
+-- SELECT 5
+
+> SELECT est($$SELECT x.k, count(*) FROM (SELECT k, s7(1) z FROM s WHERE k < 9) x GROUP BY x.k$$)
+est:text
+              Filter: (k < 9)
+        ->  Seq Scan on s  (rows=35)
+  ->  ProjectSet  (rows=245)
+  Group Key: s.k
+HashAggregate  (rows=65)
+-- SELECT 5
+
+> SELECT est($$SELECT x.id, count(*) FROM (SELECT id, k FROM s WHERE k < 9 OFFSET 0) x GROUP BY x.id$$)
+est:text
+        Filter: (k < 9)
+  ->  Seq Scan on s  (rows=35)
+  Group Key: s.id
+HashAggregate  (rows=35)
+-- SELECT 4
+
+> SELECT est($$SELECT x.id, count(*) FROM (SELECT id, k FROM s WHERE k < 9 OFFSET 0) x WHERE x.k = 3 GROUP BY x.id$$)
+est:text
+                    Filter: (k < 9)
+              ->  Seq Scan on s  (rows=35)
+              Filter: (x.k = 3)
+        ->  Subquery Scan on x  (rows=1)
+        Sort Key: x.id
+  ->  Sort  (rows=1)
+  Group Key: x.id
+GroupAggregate  (rows=1)
+-- SELECT 8
+
+> SELECT est($$WITH x AS MATERIALIZED (SELECT id, s7(1) z, k FROM s WHERE k < 9) SELECT x.id, count(*) FROM x WHERE x.k > 2 GROUP BY x.id$$)
+est:text
+                Filter: (k < 9)
+          ->  Seq Scan on s  (rows=35)
+        Filter: (k > 2)
+    ->  ProjectSet  (rows=245)
+  ->  CTE Scan on x  (rows=227)
+  CTE x
+  Group Key: x.id
+HashAggregate  (rows=227)
+-- SELECT 8
+
+> SELECT est($$SELECT generate_series(1, s7(k)) g, k + 1 FROM s INTERSECT SELECT k, id FROM d$$)
+est:text
+              ->  Seq Scan on s  (rows=150)
+        ->  ProjectSet  (rows=1050)
+  ->  ProjectSet  (rows=1050000)
+  ->  Seq Scan on d  (rows=20000)
+HashSetOp Intersect  (rows=20000)
+-- SELECT 5
+
+> SELECT est($$SELECT DISTINCT generate_series(1, s7(k)) g FROM s$$)
+est:text
+              ->  Seq Scan on s  (rows=150)
+        ->  ProjectSet  (rows=1050)
+  ->  ProjectSet  (rows=1050000)
+  Group Key: generate_series(1, (s7(k)))
+HashAggregate  (rows=40000)
+-- SELECT 5
+
+> SET enable_sort = off
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT id, c FROM s WHERE id = 5 UNION SELECT id, c FROM e ORDER BY c, id
+QUERY PLAN:text
+Sort
+  Disabled: true
+  Sort Key: s.c, s.id
+  ->  HashAggregate
+        Group Key: s.id, s.c
+        ->  Append
+              ->  Seq Scan on s
+                    Filter: (id = 5)
+              ->  Seq Scan on e
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT id, c FROM s WHERE id = 5 UNION SELECT id, c FROM e ORDER BY id, c
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Disabled: true
+        Sort Key: s.id, s.c
+        ->  Append
+              ->  Seq Scan on s
+                    Filter: (id = 5)
+              ->  Seq Scan on e
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT id, c FROM s WHERE id = 5 UNION SELECT id, c FROM e ORDER BY id DESC
+QUERY PLAN:text
+Sort
+  Disabled: true
+  Sort Key: s.id DESC
+  ->  HashAggregate
+        Group Key: s.id, s.c
+        ->  Append
+              ->  Seq Scan on s
+                    Filter: (id = 5)
+              ->  Seq Scan on e
+-- EXPLAIN
+
+> RESET enable_sort
+-- RESET
+
+> CREATE FUNCTION s2(int) RETURNS TABLE (a int, b text) LANGUAGE plpgsql STABLE ROWS 5 AS 'BEGIN RETURN QUERY SELECT i, i::text FROM generate_series(1, 5) i; END'
+-- CREATE FUNCTION
+
+> SELECT est($$SELECT DISTINCT s2(k), s7(1) FROM s$$)
+est:text
+              ->  Seq Scan on s  (rows=150)
+        ->  ProjectSet  (rows=1050)
+        Sort Key: (s2(k)), (s7(1))
+  ->  Sort  (rows=1050)
+Unique  (rows=280)
+-- SELECT 5
+
+> SELECT est($$SELECT DISTINCT s7(k), k + 1, k > 3 FROM s$$)
+est:text
+              ->  Seq Scan on s  (rows=150)
+        ->  ProjectSet  (rows=1050)
+        Sort Key: (s7(k)), ((k + 1)), ((k > 3))
+  ->  Sort  (rows=1050)
+Unique  (rows=560)
+-- SELECT 5
+
+> SELECT est($$SELECT DISTINCT s7(1), random() FROM s$$)
+est:text
+              ->  Seq Scan on s  (rows=150)
+        ->  ProjectSet  (rows=1050)
+        Sort Key: (s7(1)), (random())
+  ->  Sort  (rows=1050)
+Unique  (rows=1050)
+-- SELECT 5
+
+> SELECT est($$SELECT DISTINCT s7(1), count(*) OVER () FROM s$$)
+est:text
+              ->  Seq Scan on s  (rows=150)
+              Window: w1 AS ()
+        ->  WindowAgg  (rows=150)
+  ->  ProjectSet  (rows=1050)
+  Group Key: s7(1), (count(*) OVER w1)
+HashAggregate  (rows=7)
+-- SELECT 6
+
+> SELECT est($$SELECT DISTINCT count(*) OVER () FROM s$$)
+est:text
+        ->  Seq Scan on s  (rows=150)
+        Window: w1 AS ()
+  ->  WindowAgg  (rows=150)
+  Group Key: count(*) OVER w1
+HashAggregate  (rows=1)
+-- SELECT 5
+
+> SELECT est($$SELECT DISTINCT row_number() OVER () + k FROM s$$)
+est:text
+        ->  Seq Scan on s  (rows=150)
+        Window: w1 AS (ROWS UNBOUNDED PRECEDING)
+  ->  WindowAgg  (rows=150)
+  Group Key: (row_number() OVER w1 + k)
+HashAggregate  (rows=40)
+-- SELECT 5
+
+> SELECT est($$SELECT DISTINCT sum(k) FILTER (WHERE id > 3) OVER (PARTITION BY c) FROM s$$)
+est:text
+              ->  Seq Scan on s  (rows=150)
+              Sort Key: c
+        ->  Sort  (rows=150)
+        Window: w1 AS (PARTITION BY c)
+  ->  WindowAgg  (rows=150)
+  Group Key: sum(k) FILTER (WHERE (id > 3)) OVER w1
+HashAggregate  (rows=150)
+-- SELECT 7
+

@@ -42302,6 +42302,15 @@ A list of conditions on a row ends at the first that isn't true, a NULL as well 
 conditions itself (`session/cursor.rs` `step_qual`) stops there too now, and so do policies' and view's checks of a written row, MERGE's, a partial index's predicate as it is built, and a foreign table's local conditions. **Whatever
 decides on a row asks `eval_bool`.** One expression to PostgreSQL, so `eval`: a CHECK constraint, an aggregate's FILTER, a publication's row filter, PL/pgSQL's conditions. Test: object_rights `a_policy_that_is_null_hides_its_row_from_a_cursor`.
 
+## Rules: the levels of the views above, and whose rights a condition reads with (agent 365, cand/a365-48, 2026-12-27)
+
+- **Through security barrier views to a view with rules, or with INSTEAD OF triggers**: the rows the rules' actions read (`modified_rows`) and the target's own (`bind_target`, MERGE's) come from that view's query, not a scan, and only a
+  scan orders its quals by security level. Each barrier's condition is below a barrier of its own over them now (`optimize::add_view_barriers`), around the target alone where the statement has FROM / USING items (`at_first`, over a table too); **one that
+  reads no column as well: safety never depends on what stands below**. Only a leakproof condition that went below a security barrier has none, and a scan orders its quals by level (`add_view_security`, which puts barriers over anything else). EXPLAIN shows the levels as 18.6's one Subquery Scan, its quals in their order (`view_levels`).
+- **A rule's condition reads with the rights of the rule's owner** (setRuleCheckAsUser), as its actions did: `bind_over_rels` takes the owner, for the rows an action reads and for the statement beside a conditional INSTEAD rule. Its
+  functions are called by whoever runs the statement. Making a rule only looks at the condition, as before.
+Golden a365_rule_levels; object_rights `a_barrier_over_any_view_with_rules_hides_its_rows`, `a_barrier_condition_without_columns_hides_every_row`, each with a control: the same writes must fail where the row is shown.
+
 ## Each call of a SQL function is a run of its own (agent 365, cand/a365-45, 2026-12-27)
 
 **The same number given out again, an account taken below zero.** The statement of a SQL function that isn't inlined (`Plan::Context`) runs in the context of the statement that calls it, and that keeps things by what the
@@ -49977,6 +49986,40 @@ elimination only: this one stayed a join's, and nothing said that the scan has t
 - An index-only scan asked for a column its index hasn't is an error in every build now, when the level is planned (`paths::uncovered`; only for plans that have such a scan). It was an assertion of checked builds, and no query of the random areas had the shape with rows in it.
 - Golden `a368_self_join_clause`. Not affected (h/sjm.py, 9,636 statements): UNION ALL arms, partitions, FOR UPDATE, UPDATE / DELETE / MERGE.
 
+## IN and = ANY sub-selects joined as convert_ANY_sublink_to_join does (agent 373, cand/a373-5, 2026-12-27)
+
+18.6 makes a join of `x op ANY (SELECT ..)` as long as the sub-select reads no relation but this level's (then LATERAL) and those further out, the left side reads this level and isn't volatile. Ours kept a SubPlan, run for every row, for four forms; random queries
+that took 18.6 0.001 to 0.5 s took 5 s to over 60 s (deep 1798700100/24 and /57, 1798321340/27, 1798321335/218). `binder/sublink.rs`, nothing in the planner:
+- A clause of the sub-select with a sub-select of its own that reads the parent (`u.a <> ALL (SELECT .. WHERE w.c <> t.a)`): the join's clause, its SubPlan with it (`joins_with_sublinks`, `sub_join`).
+- DISTINCT, LIMIT, a set operation or windows in it (`any_join_lateral`, `whole`): a LATERAL "ANY_subquery". One that reads values from further out alone isn't LATERAL: any plan with those values in place (`deepen::without`; it was a table scan only).
+- No FROM (`c IN (SELECT t.a)`): the comparison itself (`one_row_to_ops`).
+- A STABLE or IMMUTABLE user function's call in its WHERE is an expression, not a sub-select (`shallow_sublinks`); for EXISTS too.
+- A DISTINCT of nothing but constants and values from outside ends at its first row (`distinct_keys_fixed`, a LimitNode; EXPLAIN showed the Limit already for constants).
+- What stays a SubPlan is in the golden beside its 18.6 plan: under OR and NOT, in a select list, a volatile left side, a left side of another query, an ON clause that reads the side it isn't on.
+- Left: a VOLATILE call in the sub-select's WHERE keeps it a SubPlan (18.6 joins it, and calls it less often). A semi join over a side distinct by its clauses isn't made an inner join with a Memoize when the side is LATERAL: cand/a373-5b.
+Golden `a373_in_joins`, with row security and a barrier view: what a hidden row holds isn't told.
+
+## Estimates on small tables, and of set-returning select lists (agent 373, cand/a373-4, 2026-12-27)
+
+`e100 WHERE k::numeric IN (1, 2, 3, 4)` was estimated at 2 rows, 18.6 says 4: an expression without statistics compared by `=` or `<>` counted 200 distinct values whatever the table's size. get_variable_numdistinct takes the relation's tuples when
+they are fewer than 200, 2 for a boolean (`Est::expr_distinct`); joins did already. It turns plans, and which of two equal values an INTERSECT returns (its smaller arm's). A sub-select's, a CTE's and a function's rows count the same way (`col_distinct`).
+- estimate_num_groups multiplies the groups of the columns a set-returning call reads by the most rows a call gives (srf_multiplier; a call inside an expression by 1, a volatile one over no column makes each row a group): `ColInfo::groups` carries it as
+  `Groups::Calls`, dropped where a sub-select ends. An INTERSECT, DISTINCT or GROUP BY over `SELECT generate_series(1, k), k` had 1, 200 or all rows. A hashed DISTINCT pays for computing such a key once more a group.
+- A UNION was hashed where that cost less at all; add_path keeps the path in order when both costs are within 1 % (`parallel::unsorted_kept`, as DISTINCT, GROUP BY and INTERSECT do). A hashed UNION that either sorted path makes redundant is no choice any more, for a LIMIT either.
+- The arms of a set operation reading an index in its order (`setop_arms_in_order`) were weighed by total cost alone: `explain::ordered_arms_win` has add_path's rule, start cost and disabled nodes with it. Arms within 1 % of their cheapest scans come from the index as in 18.6, and with enable_seqscan off too. Golden `a373_setop_arm_ties`.
+  Left: under a LIMIT the arms aren't weighed by what the LIMIT reads (`SELECT k FROM p WHERE v < 90 UNION SELECT k FROM q WHERE v < 90 LIMIT 5`: 18.6 merges two index scans, ours hashes two sequential ones); an INTERSECT's two arms are taken from their indexes together or not at all.
+- (Review, second commit) A ProjectSet under a grouping is as wide as what the grouping reads (make_group_input_target), and a plain column in it as its own values: a `GROUP BY` over a call sorted because the whole input row was to be in the hash table
+  (1.4 s hashed, 2.3 s sorted). A call among another's arguments counts by what it reads itself. An expression beside a call, and a window function's result in a DISTINCT, count the columns they read (`columns_read`; `DISTINCT count(*) OVER ()` had 200 groups, 18.6 1).
+  A sub-select's and a CTE's columns are of a relation of ITS rows (`subquery_var_stats`): a unique column's fraction was multiplied by the table's. `unnest(column)` gives the column's average number of distinct elements (`VarRef::array_length`), not 10.
+  A UNION's Sorts under an ORDER BY count as disabled with enable_sort off. Golden `a373_calls_grouped`.
+- 272 EXPLAINs against 18.6 (~/.cache/a373/est.py): 77 had other row counts, none now. No golden recorded before changes its plan.
+- Left: DISTINCT over a call and a constant keeps the constant in its Sort Key. `unnest(column)` in FROM still counts 10 rows.
+- Left, costs and widths alone: the inner one of two ProjectSets shows the whole row's width; a grouping over a FROM sub-select with a set-returning select list leaves out its Subquery Scan's cost, a hashed GROUP BY the computing of such a key a group.
+- Left: under a UNION 18.6 keeps an arm's own Append (a view's UNION ALL) as a node, ours merges its members into the outer one, in EXPLAIN and in the executor's list of arms; it shows, and costs half a cpu_tuple_cost a row less.
+- Left (rv-a368-4): a condition isn't pushed into the scans of an inlined SQL function whose body is a UNION ALL when it stands as an arm. `SELECT DISTINCT k FROM vu UNION ..` with vu a UNION ALL view: the condition stays above the view's Append inside the
+  DISTINCT (18.6: in its scans). equal 1798321139/195: `r2.b = r2.c`, which follows from the other equalities, isn't derived; 18.6 filters r2 with it.
+Golden `a373_small_tables`.
+
 ## A condition over a set operation goes into its arms only where 18.6 lets it (agent 373, cand/a373-3c, 2026-12-27)
 
 `SELECT * FROM (SELECT n FROM l EXCEPT SELECT n FROM r) s WHERE n::text = '1.0'` gave the 1.0 that r's 1.00 takes away: `push_qual_setop` put the condition into both arms, and r's row went. Since the engine's first commit. Found by the wide
@@ -50136,3 +50179,51 @@ Tests app_concurrency::an_imported_snapshot_sees_its_rows (also `against_referen
   On ab69b818f5, where such a call ran once a statement, 213 finds in 1,322 functions; with a365-43b none in 5,249 but errors of another code or order (area `types`). `RANDOM_QUERIES_FN=1` runs every query that way.
 - Area `selfjoins`: self-joins on a key in LATERAL sub-selects (rv-a368-4's latgen.py), a two-column key joined on one column only, and a merged copy that brings a sub-select. On 2ffc12b6ab, before a368-25 to -28, 253 finds in 45 seconds. In the full suite's list.
 - The suite's bar for a shard counts what was asked of both servers: since cand/a368-22 it took the queries without a row, which run.py leaves out, for not compared, and said "did not run".
+Ranges and multiranges had the same fault, made in a query too (a370-20): `range::format_as` writes their bounds by the subtype, and `ArrayValue::elem_as` is the one place that says which type an array's elements have. Golden `a370_range_bounds`.
+
+## A pulled-up sub-select's own LATERAL joins keep the values of its row (agent 368, cand/a368-29, 2026-12-27)
+
+`g JOIN LATERAL (SELECT a2.e z FROM t a2 JOIN (SELECT i.id, g.y m FROM t i) a1 ON a2.id = a1.id JOIN u ON a2.e = a1.m) l ON l.z = g.x` failed (XX000 "outer reference without an outer row"). Inside l, a1 is passed a row of its own (g.y); the condition derived there,
+`g.y = g.x`, reads g.x from the row l was passed. Pulling l up dissolves that row: a1's own values were carried over, g.x wasn't. With two such levels there was a row to read
+from, the wrong one: silent wrong rows (243 of 7,002 in h/folded.py's forms), no self-join needed. `walk` (outerjoins.rs) puts what an item reads of the dissolved row into the item's own (`deepen::folded`), and what is further out comes one row nearer.
+- The proof of a self-join prefers, for a key column, a condition both scans have (speed only: one scan where there were two).
+- Golden `a368_folded_rows`.
+
+## Random queries: sub-selects pulled up through several levels, and columns of types of their own (agent 368, cand/a368-32, tools only, 2026-12-27)
+
+- Area `pulled`: one to three pulled-up levels, joins that pass rows on, outer joins between, aggregates and set operations as or beside the lowest level. On 33e1357d9e 28 finds of 1,687 compared (18 XX000, 10 wrong rows); with cand/a368-29 one of 2,269, and that one is
+  18.6's own fault: a Memoize whose key leaves out a value the cached scan's filter reads. It answers as we do with `enable_memoize = off`.
+- Each column of a table has an integer type of its own there, and in `outer`, `items`, `selfjoins` (six schemas in ten) and `deep` (half): the classes are the same, and a checked build tells a value read from the wrong row outside by its type (`deepen::assert_numbered`). Two values of one type changed for
+  each other it can't tell.
+- The full suite runs `pulled` and `selfjoins` alone for a minute on each head's checked build ("pulled-up queries").
+- A find of the function mode is asked of 18.6 under other plans after `DISCARD PLANS`: a function kept its plans, and "vague" missed them. A query without a column goes into a SQL function only.
+
+Found by the function mode, open (agent 365), 18.6 against ours:
+
+- `CREATE FUNCTION f1() RETURNS SETOF record LANGUAGE plpgsql AS $$DECLARE r record; BEGIN FOR r IN SELECT 1, ROW(2, 3) LOOP RETURN NEXT r; END LOOP; END$$; SELECT * FROM f1() AS t(a int, b record)`: `1 | (2,3)`; ours 42804 "wrong record type supplied in RETURN NEXT".
+- `SELECT '0/0'::pg_lsn + 'NaN'::numeric`: 0A000; ours 22003 with the same words (`-` too: not checked).
+- `CREATE FUNCTION f5() RETURNS SETOF numrange LANGUAGE sql AS $$SELECT numrange(0, 1, 'x') FROM a WHERE ('[1]'::jsonb)::bool$$; SELECT * FROM f5()`: 42601 "invalid range bound flags"; ours 22023, of the other expression. Outside a function both give the same.
+- `CREATE FUNCTION f7() RETURNS void LANGUAGE plpgsql AS $$BEGIN SELECT FROM a; END$$; SELECT f7()`: 42601 "query has no destination for result data"; ours runs it.
+
+## Predicate locks beside DDL, page splits and a restart (agent 374, cand/a374-3, 2026-12-27)
+
+Each a missed rw-conflict on every run, right on 18.6, found by comparing predicate.c's callers one by one:
+- TRUNCATE and DROP TABLE write what others read of the table (`Ssi::write_table`, CheckTableForSerializableConflictIn), and what they wrote there: 18.6 commits a TRUNCATE by one that counted the table before another's insertion, and the row is
+  lost (trunclost.py of agent 374; rv-a374-3's truncrows.py is the same with rows changed).
+- An index dropped or built again, and a table rewritten (ALTER, CLUSTER, VACUUM FULL): locks there are on the whole table from then on (`whole_table`, TransferPredicateLocksToHeapRelation). Kept apart from the session's own list, which it sends anew.
+- DROP / REINDEX INDEX CONCURRENTLY move the locks as they mark the old index dead (rv-a374-3: between that and its end, or for good after a cancel, writes met no reader of it).
+- A GiST insertion checks each page it changes, the ones above its leaf too where a downlink grows (`Gist::pages_for`): a box outside every key was read in the root alone.
+  Not cured, and 18.6 misses it by the same check (10 to 17 of 40 there, all here): two transactions find the same box empty, no downlink of the root covers it (rows there were deleted and vacuumed, more came elsewhere, so the root alone is read and locked),
+  and both insert into it. The first insertion makes a downlink grow and meets the second's lock on the root; the growth is in the index at once, so the second insertion finds it covered, checks its leaf alone and misses the first's lock: both commit.
+  An idea, not reviewed: a reader keeps a fingerprint of each upper page it read, and an insertion that passes such a page unchanged meets the readers whose fingerprint differs by then. Ignored test `a_place_the_first_insertion_opened`.
+- GiST and GIN are known by pages: when an index has another number of pages than the other transaction saw, a page split, and the two count as meeting (`read_sizes`, `write_sizes`; PredicateLockPageSplit copies the lock). May refuse once too often then.
+- A prepared transaction after a restart is taken to have conflicts in and out (`recovered`, as SXACT_FLAG_SUMMARY_CONFLICT_*), and its state record keeps its entries, ranges, row versions and the indexes it added to: new fields at the end, a record
+  without them is read as before: one prepared before the upgrade is taken to have conflicts, but its index entries, ranges and row versions aren't known, and a report through an index can still miss it.
+- SET TRANSACTION SNAPSHOT: refused when the exporter ends as it is imported; a READ ONLY importer is told of writers that ended since the snapshot (18.6 commits the wrong report there when the exporter is READ ONLY).
+- Committed readers stay while a writer beside them is open (a prepared one: for as long as it is). Snapshots, reads and commits went over all of them, 7 ms a report at first and 12 ms after 6,000 (rv-a371-15); `active`, `wrote` and `done` keep them out of
+  the way; a write goes over those that ended after its snapshot. Their memory (3 to 4 MB for 6,000) stays: open. 18.6 summarizes old ones and then refuses much more.
+- A transaction kept every row it added to a GIN, GiST, SP-GiST or BRIN index (20 MB for 60,000, rv-a374-2): past `MAX_ROWS` an index it has added to the whole index, and any scan of it meets it (it may refuse once too often then).
+- pg_stat_activity shows IPC / SafeSnapshot while a DEFERRABLE reader waits.
+The farm has the areas `serializable` (`tools/serializable-stress.py`, real threads) and `orders` (`tools/random-serializable.py`, after rv-a374-2's oracle: random transactions one statement at a time, with savepoints, READ ONLY, DEFERRABLE and two-phase
+commit, and every serial order tried on a model). The second runs 90 seconds in the full suite for each head. On 1e65821db9 it played 108,791 interleavings (sequential, B-tree and hash scans) and found none without a serial order; on a build of 2026-12-25 one in 93 had none. A short form
+with a fixed seed is `random_orders_have_a_serial_one` in tests/serializable.rs. Tests: roll-serializable-ddl, tests/twophase.rs, tests/serializable.rs.

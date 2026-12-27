@@ -6364,8 +6364,8 @@ impl Planner<'_, '_> {
     /// sorted). A scan holds one access path, chosen here before EXPLAIN's tree decides the
     /// set operation's form, so the two candidates are whole plans: `p` as it is (its arms'
     /// cheapest paths) and `p` with every arm that has such an index path reading it. The
-    /// one whose tree costs less in total stays, by the tree's own costs
-    /// (`explain::total_and_gathers`: the one place the hashed and the sorted forms are
+    /// one that stays is add_path's choice by the tree's own costs
+    /// (`explain::ordered_arms_win`: the one place the hashed and the sorted forms are
     /// weighed): the arms change only where the sorted form over them wins.
     /// Only where equal values are the same value in every column (`setop_arm_plain`): the
     /// value a set operation keeps of equal ones that differ follows its Sorts' order, and an
@@ -6380,8 +6380,7 @@ impl Planner<'_, '_> {
             return;
         }
         let (as_is, ordered) = (Arc::new(p.clone()), Arc::new(variant));
-        let cost = |x: &Arc<Plan>| crate::sql::explain::total_and_gathers(x, self.ctx).0;
-        if cost(&ordered) < cost(&as_is) {
+        if crate::sql::explain::ordered_arms_win(&as_is, &ordered, self.ctx) {
             *p = Arc::try_unwrap(ordered).unwrap_or_else(|a| (*a).clone());
         }
     }
