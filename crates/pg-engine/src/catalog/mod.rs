@@ -2427,6 +2427,8 @@ struct Lookups {
     detach_pending: std::sync::OnceLock<Vec<(u32, u32)>>,
     /// `renamed_toasts`'s answer.
     renamed_toasts: std::sync::OnceLock<Vec<(String, u32)>>,
+    /// (Role, schema): the role has USAGE on it through roles it is a member of (`names::may_use`).
+    usable: parking_lot::RwLock<std::collections::HashSet<(u32, u32)>>,
 }
 
 impl Clone for Lookups {

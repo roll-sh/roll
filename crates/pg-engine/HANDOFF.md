@@ -50246,4 +50246,9 @@ schema ask for USAGE on it, as tables did, also in reg* input and the catalog fu
 - Open, older: EXCLUDE's and ORDER BY USING's operators and several collations go by the last part of their name; COPY TO under row security leaves generated columns out; CREATE SEQUENCE AS takes a domain; a stored
   COLLATE is shown without its schema (pg_dump), a partition key's inlined function as its body; information_schema shows everybody every table;
   GRANT ON ALL FUNCTIONS leaves out a range type's constructors; an error in EXECUTE's new plan or a cursor's OPEN has no position.
-Tests: goldens `a369_schema_usage`, `_rules` (what rules mix), `_ddl` (raw text beside stored), `_shown` (definitions a stranger reads), `a369_column_collate`.
+- A relation the engine names in a statement for the user (the one under a view, a typed table) carries `ast::BOUND_RELATION`, and whoever looks a
+  RangeVar up goes through `relation_path` or `Ddl::lookup`, which know it.
+- Reading alone missed eight stored texts that were bound as the statement's own; a build found them that reported each schema asked for that isn't in
+  what the user sent (`parse_live` reads that, `parse` what the engine kept). Do that again after a change here: it takes a print in `namespace`.
+Tests: goldens `a369_schema_usage`, `_rules` (what rules mix), `_ddl` (raw text beside stored), `_shown` (definitions a stranger reads), `_matrix` (ten kinds of
+stored expression under every statement), `_below` (relations under views), `_commands`, `a369_column_collate`.

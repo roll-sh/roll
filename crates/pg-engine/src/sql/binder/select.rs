@@ -4974,10 +4974,11 @@ impl Binder<'_, '_> {
                 ));
             }
         }
-        let rel = self.cat.find(schema, &rv.relname, self.names_path()).map_err(|e| with_pos(e, rv.location))?;
+        let path = self.relation_path(rv);
+        let rel = self.cat.find(schema, &rv.relname, &path).map_err(|e| with_pos(e, rv.location))?;
         let rel = match rel {
             Some(r) => r,
-            None => match SysTable::lookup(schema, &rv.relname, self.names_path()) {
+            None => match SysTable::lookup(schema, &rv.relname, &path) {
                 // A system view planned from its definition, as a view of the user's is
                 // (not while collecting dependencies or deparsing: those see the view).
                 Some(st)

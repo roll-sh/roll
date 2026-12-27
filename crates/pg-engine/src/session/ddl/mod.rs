@@ -1834,6 +1834,9 @@ impl<'c, 'a> Ddl<'c, 'a> {
     }
 
     fn lookup(&self, rv: &pb::RangeVar) -> Result<Option<Relation>> {
+        if rv.catalogname == crate::sql::binder::ast::BOUND_RELATION {
+            return self.cat.lookup(Self::rv_schema(rv), &rv.relname, &self.search_path().as_bound());
+        }
         self.cat
             .lookup(Self::rv_schema(rv), &rv.relname, self.search_path())
     }

@@ -2134,7 +2134,7 @@ impl Binder<'_, '_> {
                     let k = v.view.columns.iter().position(|x| x.0 == rt.name);
                     match k.and_then(|k| self.view_defaults(v, false).swap_remove(k)) {
                         Some(d) => {
-                            let d = ast::parse_expr(&d)?;
+                            let d = ast::bound_expr(ast::parse_expr(&d)?);
                             self.in_clause(Clause::UpdateSet, |b| b.bind_expr(&d))?
                         }
                         None => Expr::null(DataType::Unknown),

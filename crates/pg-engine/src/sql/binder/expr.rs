@@ -8339,7 +8339,9 @@ impl Binder<'_, '_> {
             Some(std::mem::take(&mut self.inlining))
         };
         // (Its text is looked up as whoever runs it; a parse tree was when it was made.)
-        let r = self.asking(fdef.sql_body.is_none() || self.creating, |b| {
+        // (The one being made asks; those it calls were made before.)
+        let creating = std::mem::take(&mut self.creating);
+        let r = self.asking(fdef.sql_body.is_none() || creating, |b| {
             if by_statement && b.body_writes_ruled_table(fdef) {
                 b.bind_statement(&body)
                     .map(|bq| ((*bq.plan).clone(), bq.cols.to_vec()))
@@ -8351,6 +8353,7 @@ impl Binder<'_, '_> {
                 b.bind_select_node(&body)
             }
         });
+        self.creating = creating;
         match outer_inlining {
             Some(outer) => self.inlining = outer,
             None => {
