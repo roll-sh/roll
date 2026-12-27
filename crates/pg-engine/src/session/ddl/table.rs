@@ -2743,14 +2743,16 @@ impl Ddl<'_, '_> {
         Ok(t)
     }
 
-    /// Whether operator `def` can be an exclusion constraint's over a key of type `ty` (ComputeIndexAttrs).
-    pub(super) fn check_exclusion_operator(&self, method: &str, opclass: u32, ty: &DataType, def: &crate::catalog::Def) -> Result<()> {
+    /// Whether operator `def` can be an exclusion constraint's over a key of type `ty` (ComputeIndexAttrs). `named`: an error names it
+    /// as the caller's search_path finds it, not under the restricted one an index is made with.
+    pub(super) fn check_exclusion_operator(&self, method: &str, opclass: u32, ty: &DataType, def: &crate::catalog::Def, named: bool) -> Result<()> {
         let Some(Expr::Call(f, ..)) = crate::sql::ruleutils::def_tree(self.ctx, Place::Exclude(ty), def) else { return Ok(()) };
         let op = def.operator();
         let users = def.uses.operator().flatten().and_then(|oid| self.cat.operators.get(&oid)).cloned();
         // (format_operator.)
         let oid = users.as_ref().map_or_else(|| crate::sql::func::oper_row(&op, &f).oid, |o| o.oid);
-        let shown = format_value(&Value::Oid(oid), &DataType::Regoperator, self.pathless().fmt());
+        let pathless = self.pathless();
+        let shown = format_value(&Value::Oid(oid), &DataType::Regoperator, if named { self.ctx.fmt() } else { pathless.fmt() });
         if !users.as_ref().map_or_else(|| exclusion_commutative(&op), |o| o.commutator == o.oid) {
             return Err(Error::new(code::WRONG_OBJECT_TYPE, format!("operator {shown} is not commutative"))
                 .detail("Only commutative operators can be used in exclusion constraints."));
@@ -2820,7 +2822,7 @@ impl Ddl<'_, '_> {
             let place = Place::Exclude(ty);
             let def = self.store_at(place, super::stored::Written::Printed(crate::sql::binder::place::exclusion_text(names)))?;
             if x.period.is_none() {
-                self.check_exclusion_operator(method, col.opclass, ty, &def)?;
+                self.check_exclusion_operator(method, col.opclass, ty, &def, false)?;
             }
             ops.push(def);
         }
@@ -7638,7 +7640,6 @@ impl Ddl<'_, '_> {
                 nix.columns.iter_mut().zip(classes).for_each(|(c, o)| c.opclass = o);
                 self.cat.put_index(nix);
             }
-            self.exclusion_of_new_type(&now, &ix, idx, &was)?;
         }
         // Converted with the statement's others, in one rewrite at its end.
         if let Some((_, convs)) = &mut self.combined_types {
@@ -9937,8 +9938,13 @@ impl Ddl<'_, '_> {
     fn key_types(&self, c: &crate::catalog::IndexColumn, idx: usize, old: &Arc<Table>, new: &Arc<Table>) -> Option<(DataType, DataType)> {
         let (from, to) = match &c.key {
             IndexKey::Column(k) if *k == idx => (old.columns[idx].ty.clone(), new.columns[idx].ty.clone()),
-            IndexKey::Expr(e) if view_mentions(e, &old.columns[idx].name) => {
-                let ty = |t| crate::sql::ruleutils::stored_expr_type(self.ctx, t, e, crate::sql::ruleutils::Stored::Plain);
+            IndexKey::Expr(e) if view_mentions(e.text(), &old.columns[idx].name) => {
+                // (Over the new type it may not mean what it did, before `store_reprints` has it say so: then as it is written.)
+                let written = |t: &Arc<Table>| {
+                    let node = ast::parse_written_expr(e.text()).ok()?;
+                    self.binder().as_bound(|b| b.bind_over_table(t, &node, Clause::IndexExpr)).ok()
+                };
+                let ty = |t: &Arc<Table>| self.bound_def(Place::Key(t), e).ok().or_else(|| written(t)).map(|e| e.ty());
                 (ty(old)?, ty(new)?)
             }
             _ => return None,
@@ -9982,26 +9988,33 @@ impl Ddl<'_, '_> {
         Ok((!out.iter().eq(ix.columns.iter().map(|c| &c.opclass))).then_some(out))
     }
 
-    /// The exclusion constraint of index `was`, if it is one's, now that column `idx` of `t`, which was `before`, has
-    /// another type: made anew from how it is written, its operator is the one of that name for the new type. `was`: the
-    /// index before its classes followed the type.
-    fn exclusion_of_new_type(&self, t: &Arc<Table>, was: &crate::catalog::Index, idx: usize, before: &Arc<Table>) -> Result<()> {
-        let of = |c: &&crate::catalog::Constraint| c.period.is_none() && c.kind.index() == Some(was.oid);
-        let (Some(ConstraintKind::Exclusion { ops, .. }), Some(ix)) = (t.constraints.iter().find(of).map(|c| &c.kind), self.cat.index(was.oid)) else {
+    /// Stored definition `d` bound over the catalog as this statement has made it.
+    fn bound_def(&self, place: Place, d: &crate::catalog::Def) -> Result<Expr> {
+        let cat = Arc::new(self.cat.clone());
+        let over = self.over(self.ctx, &cat);
+        let mut b = crate::sql::binder::Binder::new(&over, Vec::new());
+        b.cat = cat.clone();
+        b.bind_own_def_at(place, d)
+    }
+
+    /// ComputeIndexAttrs and CheckPredicate, of index `ix` of `t` made anew once every column of the statement has its new type:
+    /// `ts + interval` depends on the session's time zone where `ts` is a timestamptz now.
+    fn index_stays_immutable(&self, t: &Table, ix: u32) -> Result<()> {
+        let Some(ix) = self.cat.index(ix) else { return Ok(()) };
+        let exprs = ix.columns.iter().filter_map(|c| match &c.key {
+            IndexKey::Expr(e) => Some((e, "expression")),
+            _ => None,
+        });
+        let parts: Vec<_> = exprs.chain(ix.predicate.iter().map(|p| (p, "predicate"))).collect();
+        if parts.is_empty() {
             return Ok(());
-        };
-        let path = &self.ctx.search_path;
-        for ((c, old), op) in ix.columns.iter().zip(&was.columns).zip(ops) {
-            let Some((from, to)) = &self.key_types(c, idx, before, t) else { continue };
-            let own = self.cat.exclusion_operator(&ix.method, old.opclass, from, op);
-            let schema = (self.cat.exclusion_op_shown(own.as_deref(), op, from, path) != *op)
-                .then(|| self.cat.schema_name(own.map_or(crate::catalog::PG_CATALOG_OID, |o| o.schema)));
-            // (CheckIndexCompatible asks first where the table isn't written anew, under the caller's search_path. 18.6
-            // doesn't write it for text to citext, a cast without a function; this engine does.)
-            let (a, b) = (system::type_oid(&self.cat, from), system::type_oid(&self.cat, to));
-            let alike = self.cat.casts_all().iter().any(|k| (k.source, k.target, k.method) == (a, b, 'b'));
-            let named: &[String] = if self.rewrites.contains(&t.oid) && !alike { &[] } else { path };
-            self.exclusion_operator_fits(&ix.method, c.opclass, to, op, schema, named)?;
+        }
+        let ta = Arc::new(t.clone());
+        for (d, what) in parts {
+            let e = self.bound_def(if what == "predicate" { Place::Predicate(&ta) } else { Place::Key(&ta) }, d)?;
+            if !e.is_immutable_after_planning() {
+                return Err(Error::new(code::INVALID_OBJECT_DEFINITION, format!("functions in index {what} must be marked IMMUTABLE")));
+            }
         }
         Ok(())
     }
@@ -10034,6 +10047,7 @@ impl Ddl<'_, '_> {
                 index_cons.map(|(c, i)| (Some(c), i)).collect();
             items.extend(r.indexes.iter().map(|i| (None, *i)));
             for (con, ix) in items {
+                self.index_stays_immutable(&tables[ti], ix)?;
                 // Without a rewrite, an index that still fits keeps its file.
                 let excl = con.and_then(|c| {
                     tables[ti].constraints.iter().find(|x| x.oid == c).and_then(|x| match &x.kind {
