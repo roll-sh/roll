@@ -1688,7 +1688,8 @@ fn run_routine(
             .position(|(n, _)| n.as_deref() == Some(name.as_str()))
         {
             Some(i) => i,
-            None => it.push_var(name, ty.clone(), empty_value(ty)),
+            // (NULL until something is assigned: a composite one as a whole.)
+            None => it.push_var(name, ty.clone(), Value::Null),
         };
         if it.vars[slot].domain.is_none() {
             it.vars[slot].domain = match domain(f.out_domains.get(i).copied().flatten())? {
@@ -2049,14 +2050,6 @@ pub fn table_row_type(t: &Table) -> DataType {
             .map(|c| (c.name.clone(), c.ty.clone()))
             .collect(),
     )
-}
-
-/// Initial value of a variable: composite variables start as a row of NULLs.
-fn empty_value(ty: &DataType) -> Value {
-    match ty {
-        DataType::Row(f) => Value::Record(Arc::new(vec![Value::Null; f.len()])),
-        _ => Value::Null,
-    }
 }
 
 /// A bound expression or statement.
@@ -3257,7 +3250,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                 };
                 let value = match default {
                     Some(e) => self.eval(e, Some(&ty))?.0,
-                    None => empty_value(&ty),
+                    None => Value::Null,
                 };
                 // (A composite variable without a DEFAULT starts out NULL as a whole: its
                 // fields' domains have nothing to check yet.)
@@ -3905,6 +3898,10 @@ impl<'c, 'a> Interp<'c, 'a> {
                     }
                 };
                 let any = !rows.is_empty();
+                if !any {
+                    // (exec_for_query: without a row its variables are set to NULL.)
+                    self.assign_row(targets, None, &cols)?;
+                }
                 for row in rows {
                     self.assign_row(targets, Some(row), &cols)?;
                     let f = self.stmts(body)?;
