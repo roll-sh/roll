@@ -916,6 +916,7 @@ pub(crate) struct Reach {
     future_ctes: Vec<String>,
     fn_levels: Vec<usize>,
     transitions: Transitions,
+    want_sys: bool,
 }
 
 /// Whether a statement sees the transition tables of the trigger function being run: SPI passes them to the function's
@@ -999,11 +1000,10 @@ pub struct Binder<'b, 'a> {
     /// The next simple SELECT is a set-operation leaf: unknown-typed literals stay unknown
     /// so the set operation resolves them.
     pub(crate) keep_unknown: bool,
-    /// The statement mentions a system column, so table scans append them.
+    /// The text being bound names a system column, so the scans of its relations append them. Of the text alone:
+    /// `leave_statement` puts it aside, and who binds a stored text says what that names (`names_sys`). A relation
+    /// that needs them for itself (a policy, a virtual column) has them in its own scan, without this.
     pub(crate) want_sys: bool,
-    /// Where the system columns of the table whose policies `rls_using` binds are, in the
-    /// row its quals filter (None: not there).
-    pub(crate) rls_sys: Option<usize>,
     /// Binding for display (`pg_get_expr` & co.): keep casts and calls as written instead of
     /// folding them, like the trees Postgres stores.
     pub deparse: bool,
@@ -1385,7 +1385,6 @@ impl<'b, 'a> Binder<'b, 'a> {
             join_inner: HashMap::new(),
             keep_unknown: false,
             want_sys: false,
-            rls_sys: None,
             deparse: false,
             mutable_default: false,
             defer_plan: Default::default(),
@@ -1890,7 +1889,7 @@ impl<'b, 'a> Binder<'b, 'a> {
     }
 
     fn bind_statement_body(&mut self, n: &pb::Node) -> Result<Analyzed> {
-        self.want_sys |= mentions_sys_column(n, None);
+        self.names_sys(n, None);
         // A relation with rules: the statements they make of it (planned already).
         if let Some((plan, cols)) = self.bind_rewritten(n)? {
             self.check_untyped_params()?;
@@ -2081,11 +2080,19 @@ impl<'b, 'a> Binder<'b, 'a> {
             future_ctes: std::mem::take(&mut self.future_ctes),
             fn_levels: std::mem::take(&mut self.fn_levels),
             transitions: std::mem::take(&mut self.transitions),
+            want_sys: std::mem::take(&mut self.want_sys),
         }
+    }
+
+    /// `n` is of the text being bound (`text_len` long, if stored): the scans of what it reads carry the system columns
+    /// if it names one.
+    pub(crate) fn names_sys(&mut self, n: &pb::Node, text_len: Option<usize>) {
+        self.want_sys = self.want_sys || mentions_sys_column(n, text_len);
     }
 
     pub(crate) fn back_in_statement(&mut self, r: Reach) {
         (self.ctes, self.future_ctes, self.fn_levels, self.transitions) = (r.ctes, r.future_ctes, r.fn_levels, r.transitions);
+        self.want_sys = r.want_sys;
     }
 
     /// Bind an expression of a stored text with `f`, over nothing but `scope`: `leave_statement`, and no name goes on to
@@ -2141,17 +2148,11 @@ impl<'b, 'a> Binder<'b, 'a> {
         if clause == Clause::Policy || self.deparse {
             rel.sys_col = Some(t.columns.len());
         }
-        self.seeing_sys(n, |b| b.apart(Scope { rels: vec![rel] }, |b| b.in_clause(clause, |b| b.bind_expr(n))))
-    }
-
-    /// `f` with the tables of the sub-selects of `n`, an expression over a table's row, reading their system columns if it names
-    /// any: without them `ctid` in one would be found further out, the row's own.
-    pub(crate) fn seeing_sys<T>(&mut self, n: &pb::Node, f: impl FnOnce(&mut Self) -> T) -> T {
-        let was = self.want_sys;
-        self.want_sys = was || mentions_sys_column(n, None);
-        let r = f(self);
-        self.want_sys = was;
-        r
+        self.apart(Scope { rels: vec![rel] }, |b| {
+            // (A policy's sub-selects, whatever `clause` it is read as.)
+            b.names_sys(n, None);
+            b.in_clause(clause, |b| b.bind_expr(n))
+        })
     }
 
     /// `bind_over_table` in the binder's own mode.
@@ -2165,7 +2166,11 @@ impl<'b, 'a> Binder<'b, 'a> {
         let mut rel = table_rel(t, &t.name, Some(self.cat.schema_name(t.schema).to_string()));
         self.own_columns(t, &mut rel)?;
         rel.sys_col = sys;
-        self.seeing_sys(n, |b| b.apart(Scope { rels: vec![rel] }, |b| b.in_clause(clause, |b| b.bind_expr(n))))
+        self.apart(Scope { rels: vec![rel] }, |b| {
+            // (A policy's sub-selects, whatever `clause` it is read as.)
+            b.names_sys(n, None);
+            b.in_clause(clause, |b| b.bind_expr(n))
+        })
     }
 
     /// The columns of the table a definition is of that its names reach: those there were.
