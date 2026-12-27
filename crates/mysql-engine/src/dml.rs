@@ -6,7 +6,7 @@
 use crate::walk::deep;
 use crate::bind::ViewCheck;
 use crate::bind::change::{Changing, Given, Insert, Source, Target};
-use crate::catalog::{DefaultValue, IndexKind, RowEvent, Table};
+use crate::catalog::{Column, DefaultValue, IndexKind, RowEvent, Table};
 use crate::error::from_store;
 use crate::api::Killer;
 use crate::exec::work::{Budget, Charge};
