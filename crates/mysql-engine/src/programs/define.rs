@@ -431,6 +431,7 @@ fn names_in(s: &S, f: &mut impl Names) {
             f.table(&mut written(&i.table));
             match &i.source {
                 InsertSource::Values(rows) => exprs(rows.iter().flatten(), f),
+                InsertSource::Listed { .. } => {}
                 InsertSource::Query(q) => walk::names(&mut q.clone(), f),
             }
             exprs(i.on_duplicate.iter().map(|a| &a.value), f);
