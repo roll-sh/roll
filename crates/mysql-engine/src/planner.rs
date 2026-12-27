@@ -745,6 +745,12 @@ fn item_node(f: &From, i: usize, conditions: Vec<Expr>, known: &BTreeSet<usize>,
             if forced {
                 choices.retain(|c| c.index != 0 || !matches!(c.access, Access::Full));
             }
+            // An index that has the rows of a condition in the order asked for passes some of those that reading all in that
+            // order passes, and no others: whatever is counted, it locks no more.
+            let full = |c: &Choice| matches!(c.access, Access::Full);
+            if lock.is_some() && choices.iter().any(|c| c.stops && !full(c)) {
+                choices.retain(|c| !(c.stops && full(c)));
+            }
             // Rows that are read to be locked are locked one and all, so the way that locks the fewest is taken: a
             // condition that an index can ask for, or the order that a LIMIT ends early (the next job of a queue), if
             // so few rows are passed on the way there. And nobody waits for rows it isn't about.
@@ -761,7 +767,7 @@ fn item_node(f: &From, i: usize, conditions: Vec<Expr>, known: &BTreeSet<usize>,
                     }
                 }
             }
-            let narrow = choices.iter().any(|c| !matches!(c.access, Access::Full));
+            let narrow = choices.iter().any(|c| !full(c));
             let locks = |c: &Choice| match (f.limit.filter(|_| c.stops), about) {
                 (Some(l), Some(about)) if about > 0.0 => (c.reads * l / about.min(c.reads)).min(c.reads),
                 (Some(l), None) if !narrow => l.min(c.reads),
@@ -769,7 +775,7 @@ fn item_node(f: &From, i: usize, conditions: Vec<Expr>, known: &BTreeSet<usize>,
             };
             // Of two that lock as many, not the one that passes rows the condition has nothing to do with: where they
             // are is chance, and it may pass all of them.
-            let key = |c: &Choice| if lock.is_some() { (locks(c), matches!(c.access, Access::Full) && narrow, c.cost) } else { (0.0, false, c.cost) };
+            let key = |c: &Choice| if lock.is_some() { (locks(c), full(c) && narrow, c.cost) } else { (0.0, false, c.cost) };
             let mut best = choices.into_iter().reduce(|a, b| if key(&b) < key(&a) { b } else { a });
             // A FULLTEXT index is the way to the rows it finds, whatever else there is.
             let search = conditions.iter().position(|c| matches!(&c.kind, ExprKind::Match(k, _) if key_slot.is_some_and(|s| k.kind == ExprKind::Slot(s))));
