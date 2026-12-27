@@ -697,3 +697,14 @@ async fn s6_long_rows() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// Values under 1 kB aren't counted by the functions that make them: 4,000 of them in a row, and 256 rows
+/// at once, are a gigabyte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s7_many_short_values() {
+    let n = Node::start().await;
+    let short: Vec<String> = (0..4000).map(|i| format!("REPEAT(n + {i}, 200)")).collect();
+    let (list, _, a) = peak(&n, &format!("{} SELECT {} FROM q", numbers(256), short.join(", "))).await;
+    let (sorted, _, b) = peak(&n, &format!("{} SELECT {} FROM q ORDER BY n DESC", numbers(256), short.join(", "))).await;
+    assert!(list < MOST && sorted < MOST, "{list} MB for the list ({a}), {sorted} MB for the sorted one ({b})");
+}
