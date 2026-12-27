@@ -184,8 +184,9 @@ GORM                    works
 Rails (Active Record)   works
 Laravel                 works
 WordPress               works
-phpMyAdmin              works; 18 of 26 pages say the same as on MySQL, all those of a database or table among them. Of the 8 about the
-                        server one is broken (Status: "Internal error: TypeError"), the others list what we have and MySQL hasn't, or less
+phpMyAdmin              works; 17 of 26 pages say the same as on MySQL, all those of a database or table among them. The 8 about the
+                        server list what each has, such as its own users, engines and variables; the byte counters were 0. The export
+                        page wasn't tested: the script's request fails on MySQL too
 mysqldump, mysql, ...   run to their end without an error
 Metabase                works: the same output as on MySQL, line by line (sync, field scans, 16 questions). Without TLS, which the example
                         server doesn't have

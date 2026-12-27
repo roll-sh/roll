@@ -1,5 +1,5 @@
-//! What applications connect with: libSQL's own JavaScript client over HTTP and over a WebSocket, Drizzle and Prisma on it, and
-//! libSQL's Go client. Each needs something that a machine may not have, and is skipped without it: `scripts/test-databases.sh`
+//! What applications connect with: libSQL's own JavaScript client over HTTP and over a WebSocket, Drizzle and Prisma on it, libSQL's
+//! Go client, and two of Python's. Each needs something that a machine may not have, and is skipped without it: `scripts/test-databases.sh`
 //! (`pnpm test:sqlite`) gets all of it.
 
 mod common;
@@ -50,4 +50,13 @@ async fn prisma() {
 async fn the_go_client() {
     let Some(program) = there("ROLL_TEST_GO") else { return };
     run(program, &[], "http").await;
+}
+
+/// `ROLL_TEST_PYTHON`: a Python that has `libsql` and `turso_serverless`.
+#[tokio::test]
+async fn the_python_clients() {
+    let Some(python) = there("ROLL_TEST_PYTHON") else { return };
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/python/client.py");
+    let (libsql, turso) = ([script, "libsql"], [script, "turso_serverless"]);
+    tokio::join!(run(python.clone(), &libsql, "http"), run(python, &turso, "http"));
 }
