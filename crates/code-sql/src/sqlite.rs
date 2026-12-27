@@ -152,6 +152,8 @@ impl Sqlite {
         })();
         let _ = conn.execute_batch("PRAGMA secure_delete = OFF");
         let v = out?;
+        // (If the WAL can't be emptied now, it's the checkpointer's.)
+        let _ = self.written.try_send(());
         empty_wal(&conn, std::time::Duration::from_secs(30)).map_err(E::from)?;
         Ok(v)
     }

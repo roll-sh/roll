@@ -299,6 +299,10 @@ impl Inner {
     /// Stop holding `key` locally: end its guards' tenure and tell subscribers.
     fn drop_held(&self, st: &mut State, key: &str, why: &str) -> Option<Held> {
         let h = st.held.remove(key)?;
+        // Many at a time leave no room behind that nobody needs: an idle node holds next to nothing.
+        if st.held.capacity() > 64 && st.held.len() < st.held.capacity() / 8 {
+            st.held.shrink_to(st.held.len() * 2);
+        }
         h.tenure.ending.send_replace(true);
         st.remote.remove(key);
         st.handoffs.remove(key);
