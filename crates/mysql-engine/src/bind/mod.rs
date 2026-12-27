@@ -19,6 +19,7 @@ mod view;
 mod window;
 pub use view::{ViewCheck, mergeable};
 pub use expr::wrong_arguments;
+pub(crate) use query::limit_of;
 pub use grown::Grown;
 
 use crate::access::account::Known;
@@ -66,6 +67,10 @@ pub struct Settings<'a> {
     /// one tree. Empty when it was warned of before (a prepared statement, a view).
     pub text: (&'a [u8], u32),
     pub user_vars: &'a UserVars,
+    /// What runs a prepared statement, by its name in messages.
+    pub executes: &'static str,
+    /// Nothing in the statement gives a user variable a value.
+    pub given: bool,
     /// A system variable's value now: 1193 for a name that is none.
     pub system: &'a SystemVariables<'a>,
     /// LOCK TABLES'.
@@ -172,6 +177,8 @@ pub struct Binder<'a> {
     pub shared: bool,
     /// Things met so far that may differ at every evaluation (`RAND()`, `@a := 1`).
     varying: usize,
+    /// It has given a user variable a value.
+    pub assigns: bool,
     pub naming: Naming,
     /// Warnings of what is old in the text, by where it stands: an expression may be bound more than once.
     pub notes: BTreeMap<u32, (u16, Cow<'static, str>)>,
@@ -319,7 +326,7 @@ impl<'a> Binder<'a> {
     }
 
     pub fn new(settings: Settings<'a>, relations: &'a Relations, params: &'a [(Value, Type)]) -> Binder<'a> {
-        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), work: settings.env.work.clone(), shapes: HashMap::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, above: Vec::new(), copied: None, large: false, shared: false, varying: 0, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, level: 0, rows_before: 0, resolved: None, definition: None }
+        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), work: settings.env.work.clone(), shapes: HashMap::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, above: Vec::new(), copied: None, large: false, shared: false, varying: 0, assigns: false, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, level: 0, rows_before: 0, resolved: None, definition: None }
     }
 
     fn block(&mut self) -> &mut Block {

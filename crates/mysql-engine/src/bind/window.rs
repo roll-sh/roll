@@ -100,9 +100,11 @@ impl Binder<'_> {
         let wrong = || Error::new(3586, "Window '<unnamed window>': frame start or end is negative, NULL or of non-integral type");
         if rows {
             let FrameOffset::Rows(e) = offset else { return Err(Error::new(3596, "Window '<unnamed window>': INTERVAL can only be used with RANGE frames.").into()) };
-            let n = match self.expr(e)?.kind {
+            let n = match self.integer(e)?.kind {
                 ExprKind::Const(Value::Int(n)) => Some(n).filter(|n| *n >= 0),
                 ExprKind::Const(Value::UInt(n)) => i64::try_from(n).ok(),
+                // While the statement is prepared nobody knows it.
+                _ if matches!(e.kind, ast::ExprKind::Param(n) if n as usize >= self.params.len()) => Some(0),
                 _ => None,
             }.ok_or_else(wrong)?;
             return Ok(Edge::Rows(if back { -n } else { n }));
@@ -145,7 +147,10 @@ impl Binder<'_> {
     }
 
     pub(super) fn window_call(&mut self, w: &ast::WindowCall) -> Bound<Expr> {
-        let args = self.exprs(&w.args)?;
+        let args = match w.func {
+            ast::WindowFunc::Ntile => w.args.iter().map(|a| self.integer(a)).collect::<Bound<_>>()?,
+            _ => self.exprs(&w.args)?,
+        };
         let name = ranking_name(w.func);
         let func = mysql_types::agg::Window::by_name(name).ok_or_else(|| Error::unsupported(name))?;
         let (ty, nullable) = self.types.window(func, &args);

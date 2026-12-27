@@ -545,11 +545,25 @@ impl Binder<'_> {
                     };
                     Ok(typing::constant(Value::UInt(n), Type::int(Kind::BigInt, true)))
                 }
-                ast::ExprKind::Param(_) | ast::ExprKind::Literal(Literal::Int(_)) => self.expr(e),
+                ast::ExprKind::Param(n) => {
+                    let v = self.params.get(*n as usize).map_or(&Value::Null, |(v, _)| v);
+                    Ok(typing::constant(Value::UInt(limit_of(v, self.settings.executes)?), Type::int(Kind::BigInt, true)))
+                }
+                ast::ExprKind::Literal(Literal::Int(_)) => self.expr(e),
                 _ => Err(Error::unsupported("this expression in LIMIT").into()),
             }
         };
         Ok(Limit { offset: l.offset.as_ref().map(&mut one).transpose()?, count: one(&l.count)? })
+    }
+
+    /// An expression where only an integer can be: see [`whole`].
+    pub(super) fn integer(&mut self, e: &ast::Expr) -> Bound<Expr> {
+        let mut out = self.expr(e)?;
+        if let (ast::ExprKind::Param(_), ExprKind::Const(v)) = (&e.kind, &out.kind) && !v.is_null() {
+            let v = whole(v, self.settings.executes)?;
+            out = typing::constant(v.clone(), Type::int(Kind::BigInt, matches!(v, Value::UInt(_))));
+        }
+        Ok(out)
     }
 
     /// The scans that give the clustered keys MATCH needs.
@@ -1048,6 +1062,38 @@ pub(super) fn renamed(mut q: Query, names: &[Ident]) -> Result<Query, Error> {
         }
     }
     Ok(q)
+}
+
+/// A parameter where only an integer can be. The protocol's texts are read as one, and its doubles are when they have no
+/// fraction (a driver that knows no integers sends them); `EXECUTE … USING` takes neither.
+pub(super) fn whole(v: &Value, by: &str) -> Result<Value, Error> {
+    let wrong = || Error::new(1210, format!("Incorrect arguments to {by}"));
+    match v {
+        Value::Int(_) | Value::UInt(_) | Value::Null => Ok(v.clone()),
+        _ if by == "EXECUTE" => Err(wrong()),
+        Value::Real(r) if *r >= 0.0 && r.fract() == 0.0 && *r < u64::MAX as f64 => Ok(Value::UInt(*r as u64)),
+        Value::Bytes(b) => {
+            let b = b.trim_ascii_start();
+            let b = b.strip_prefix(b"+").unwrap_or(b);
+            let digits = b.iter().take_while(|c| c.is_ascii_digit()).count();
+            match std::str::from_utf8(&b[..digits]) {
+                Ok("") if !b.starts_with(b"-") => Ok(Value::UInt(0)),
+                Ok(n) => n.parse().map(Value::UInt).map_err(|_| wrong()),
+                Err(_) => Err(wrong()),
+            }
+        }
+        _ => Err(wrong()),
+    }
+}
+
+/// The number of a LIMIT that is a parameter.
+pub(crate) fn limit_of(v: &Value, by: &str) -> Result<u64, Error> {
+    match whole(v, by)? {
+        Value::Null => Ok(0),
+        Value::UInt(n) => Ok(n),
+        Value::Int(n) => u64::try_from(n).map_err(|_| Error::new(1690, format!("unsigned integer value is out of range in '{by}'"))),
+        _ => unreachable!("an integer"),
+    }
 }
 
 /// How many rows a LIMIT lets through and passes over, when it says so by itself.
