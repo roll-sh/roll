@@ -50260,3 +50260,10 @@ Nothing but the function says which values are equal, so grouping keeps the firs
 A foreign key compares by the class's function too (`collation::equality`). Golden `a370_sort_by_class`.
 An index over a type that holds one inside (a composite, an array) refuses duplicates by the class but gives no order: a sort where 18.6 reads it. EXPLAIN shows a DISTINCT by such a type as Group, 18.6 as Unique.
 Open: partitions by such a type without a class named, and ranges over one, still go by the values' own order.
+
+## What compares by bytes in a database whose default collation is ICU's (agent 371, cand/a371-22, 2026-12-27)
+
+`types::json::varstr_cmp` compares by the database's default collation, for jsonb. `func/btcmp.rs` used it for what is by bytes whatever the default is: `~<~` and its kin, `bttext_pattern_cmp`, `byteacmp`,
+`gin_cmp_tslexeme`, `bttextcmp` under "C", and the ties of a deterministic collation. They use `json::memcmp` now. A function with a collation gets it in its `FuncDef`: `bpcharcmp`, `btnametextcmp` and `bttextnamecmp`
+never did (`needs_collation` didn't name them), so they were wrong under `COLLATE "en-x-icu"` in every database. Nothing on disk is ordered by `varstr_cmp` but the RANGE partitions of pattern classes (agent 370's).
+Known: `tsvector_cmp` returns 1 where 18.6 returns 31 (the sign is right). Test: locale's bytes.sql.
