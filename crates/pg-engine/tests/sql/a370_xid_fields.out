@@ -1,0 +1,61 @@
+> create type tx as (x xid, c cid, n int)
+-- CREATE TYPE
+
+> create table t (k int, a tx[], r tx)
+-- CREATE TABLE
+
+> insert into t values (1, array[row('7', '8', 1)::tx], row('7', '8', 1)), (2, null, row('7', '9', 1))
+-- INSERT 0 2
+
+> select a[1] = r, a = array[r] from t where k = 1
+?column?:bool | ?column?:bool
+t | t
+-- SELECT 1
+
+> select count(*) from t x join t y on x.r = y.r
+count:int8
+2
+-- SELECT 1
+
+> select r < r from t
+ERROR 42883: could not identify a comparison function for type xid
+
+> select row('7'::xid) < row('8'::xid)
+ERROR 42883: operator does not exist: xid < xid (at 22)
+HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+
+> select array['7'::xid] = array['7'::xid]
+?column?:bool
+t
+-- SELECT 1
+
+> select r from t group by r order by 1
+ERROR 42883: could not identify an ordering operator for type tx (at 37)
+HINT: Use an explicit ordering operator or modify the query.
+
+> select count(*) from (select r from t group by r) q
+count:int8
+2
+-- SELECT 1
+
+> select distinct r from t
+r:user
+(7,8,1)
+(7,9,1)
+-- SELECT 2
+
+> select r from t order by r
+ERROR 42883: could not identify an ordering operator for type tx (at 26)
+HINT: Use an explicit ordering operator or modify the query.
+
+> create type ta as (a aclitem, n int)
+-- CREATE TYPE
+
+> select row('postgres=r/postgres', 1)::ta = row('postgres=r/postgres', 1)::ta
+?column?:bool
+t
+-- SELECT 1
+
+> select row('postgres=r/postgres', 1)::ta < row('postgres=r/postgres', 1)::ta
+ERROR 42883: could not identify a comparison function for type aclitem
+
