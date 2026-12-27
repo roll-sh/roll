@@ -2920,14 +2920,15 @@ impl<'b, 'a> Binder<'b, 'a> {
                 }
                 None
             }
-            // An aggregate's / window function's result: what its arguments derive.
-            Expr::Agg(i, ty) | Expr::Window(i, ty) if ty.collatable() => {
+            // An aggregate's / window function's / set-returning function's result: what its arguments derive.
+            Expr::Agg(i, ty) | Expr::Window(i, ty) | Expr::Srf(i, ty) if ty.collatable() => {
                 let st = depth
                     .checked_sub(1)
                     .and_then(|l| self.levels.get(l))
                     .map(|l| &l.st);
                 let args = match e {
                     Expr::Agg(..) => st.and_then(|st| st.aggs.get(*i)).map(|a| a.args.clone()),
+                    Expr::Srf(..) => st.and_then(|st| st.srfs.get(*i)).map(|c| c.args.clone()),
                     _ => st.and_then(|st| st.windows.get(*i)).map(|w| w.args.clone()),
                 };
                 let mut merged = Coll::None;
