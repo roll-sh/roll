@@ -42309,6 +42309,8 @@ decides on a row asks `eval_bool`.** One expression to PostgreSQL, so `eval`: a 
   reads no column as well: safety never depends on what stands below**. Only a leakproof condition that went below a security barrier has none, and a scan orders its quals by level (`add_view_security`, which puts barriers over anything else). EXPLAIN shows the levels as 18.6's one Subquery Scan, its quals in their order (`view_levels`).
 - **A rule's condition reads with the rights of the rule's owner** (setRuleCheckAsUser), as its actions did: `bind_over_rels` takes the owner, for the rows an action reads and for the statement beside a conditional INSTEAD rule. Its
   functions are called by whoever runs the statement. Making a rule only looks at the condition, as before.
+- **What a rewritten statement's WITH writes is a statement of its own** (cand/a365-52): the views written through (`written_through`: whose rights, their conditions and check options) are the outer write's alone, so `modified_rows` binds the WITH's
+  items without them, as `Binder::writing` does. The rights and policies of the table such an item names are asked for the role that runs it. Golden a365_with_writes, with its control: the same writes once the policy lets the rows through.
 Golden a365_rule_levels; object_rights `a_barrier_over_any_view_with_rules_hides_its_rows`, `a_barrier_condition_without_columns_hides_every_row`, each with a control: the same writes must fail where the row is shown.
 
 ## Each call of a SQL function is a run of its own (agent 365, cand/a365-45, 2026-12-27)

@@ -1640,8 +1640,11 @@ impl Binder<'_, '_> {
         if noted && self.marked_role(rv.location).is_none() {
             rv.location = self.mark_role(self.check_as);
         }
+        // (Its WITH's items write on their own account: `Binder::writing`.)
+        let through = std::mem::take(&mut self.written_through);
+        let own = through.clone();
         let body = |b: &mut Self| -> Result<(Plan, Vec<OutCol>)> {
-            b.target_noted = noted;
+            (b.written_through, b.target_noted) = (own, noted);
             let saved_scope = std::mem::take(&mut b.level().scope);
             let saved_st = std::mem::take(&mut b.level().st);
             let r = (|| -> Result<Plan> {
@@ -1696,14 +1699,15 @@ impl Binder<'_, '_> {
             })();
             b.level().scope = saved_scope;
             b.level().st = saved_st;
-            b.target_noted = false;
+            (b.written_through, b.target_noted) = Default::default();
             Ok((r?, Vec::new()))
         };
-        let (plan, _) = match with {
-            Some(w) => self.with_ctes(w, body)?,
-            None => body(self)?,
+        let r = match with {
+            Some(w) => self.with_ctes(w, body),
+            None => body(self),
         };
-        Ok(plan)
+        self.written_through = through;
+        Ok(r?.0)
     }
 
     /// `source` limited to the rows where the rule's WHERE condition holds.
