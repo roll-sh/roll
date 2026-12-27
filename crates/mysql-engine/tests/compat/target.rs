@@ -63,7 +63,7 @@ impl Session {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 
-    pub async fn run(&mut self, sql: &str, volatile: &[String], ordered: bool) -> Reply {
+    pub async fn run(&mut self, sql: &str, volatile: &[String], ordered: bool, unasked: bool) -> Reply {
         let mut reply = Reply::default();
         let warnings = match self.answer(sql, volatile, ordered, &mut reply).await {
             Ok(n) => n,
@@ -76,7 +76,9 @@ impl Session {
                 0
             }
         };
-        if warnings > 0 && !sql.to_ascii_lowercase().starts_with("show warnings") {
+        if unasked {
+            let _ = writeln!(reply.text, "  warnings {warnings}");
+        } else if warnings > 0 && !sql.to_ascii_lowercase().starts_with("show warnings") {
             match self.0.query::<(String, u16, String), _>("SHOW WARNINGS").await {
                 Ok(all) => {
                     for (level, code, message) in all {
