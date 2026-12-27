@@ -1383,10 +1383,28 @@ pub struct IndexConstraint {
     /// EXCLUDE: per key column, `new op existing` over the new key values followed by the
     /// existing row's.
     pub exclusion: Option<Vec<Expr>>,
+    /// Those operators' names, and whether each is pg_catalog's: what its name says holds then.
+    pub ops: Vec<(String, bool)>,
     /// The first exclusion operator is `=`: only rows sharing the first key value can conflict.
     pub leading_eq: bool,
+    /// How many of its first operators are `=` on columns whose equal values have one key in the
+    /// entries the index keeps: only rows with entries of those values can conflict. 0: the search
+    /// structure is asked, or every row read.
+    pub by_values: usize,
     /// A primary key or unique constraint WITHOUT OVERLAPS: its last key can't be empty.
     pub without_overlaps: bool,
+}
+
+impl IndexConstraint {
+    /// Whether key column `i`'s operator does what one of its name does to values of a type of PostgreSQL's.
+    pub fn told_by_name(&self, i: usize) -> bool {
+        self.ops.get(i).is_some_and(|o| o.1)
+    }
+
+    /// Whether key column `i`'s operator is an `=`, whoever's.
+    pub fn equals(&self, i: usize) -> bool {
+        self.ops.get(i).is_some_and(|o| o.0 == "=")
+    }
 }
 
 /// RETURNING old / new: the row RETURNING sees is padded to `width`, then the old row and the

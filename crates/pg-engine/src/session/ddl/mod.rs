@@ -408,7 +408,8 @@ pub(crate) struct Ddl<'c, 'a> {
     /// work-queue order: the constraints (owner table, oid) in changedConstraintOids order,
     /// and the plain indexes.
     pub type_rebuilds: Vec<table::TypeRebuild>,
-    /// The invalid indexes among them, by table: made anew, they are built (at the end).
+    /// The indexes among them that don't keep their file, by table: an invalid one is built (at the
+    /// end), and an exclusion constraint's rows are checked again.
     pub type_built: Vec<(u32, u32)>,
     /// Extended statistics ALTER COLUMN TYPE re-creates (in the last pass).
     /// (Each with its expressions as they printed under the old types.)

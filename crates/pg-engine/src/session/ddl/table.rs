@@ -2891,6 +2891,12 @@ impl Ddl<'_, '_> {
             }
         }
         let options = super::objects::index_options(&self.cat, method, &x.options)?;
+        // (Under ONLY with partitions there, invalid until each has one attached.)
+        let mut partitions = if t.partkey.is_some() { self.cat.partitions(t.oid) } else { Vec::new() };
+        let lacking = self.only && !partitions.is_empty();
+        if self.only {
+            partitions.clear();
+        }
         let ix_oid = self.cat.alloc_oid();
         let index = Index {
             oid: ix_oid,
@@ -2904,7 +2910,7 @@ impl Ddl<'_, '_> {
             nulls_not_distinct: false,
             predicate: parts.predicate,
             method: method.into(),
-            valid: true,
+            valid: !lacking,
             options,
             parent: 0,
             clustered: false,
@@ -2932,15 +2938,30 @@ impl Ddl<'_, '_> {
         if existing {
             self.build_index(t, &index)?;
             self.check_xmin_after_build(t, index.oid, None)?;
-            self.as_owner(t.owner, |d| d.validate_exclusion(t, ix_oid, &name))?;
         } else {
             crate::exec::sizing::index_created(t.oid, ix_oid, crate::exec::sizing::models_build(&index.method), self.ctx);
+        }
+        // Partitions get theirs, down the tree (not under ONLY).
+        for p in partitions {
+            if let Some(part) = self.cat.tables.get(&p).cloned() {
+                let part = self.clone_index(t, &index, (*part).clone(), true)?;
+                self.cat.put_table(part);
+            }
         }
         Ok(())
     }
 
-    /// Existing rows must not conflict with each other under a new exclusion constraint. (As the table's owner:
-    /// IndexCheckExclusion is in index_build.)
+    /// IndexCheckExclusion, for a table whose rows or whose index's values are new: where index
+    /// `ix_oid` is an exclusion constraint's (or a WITHOUT OVERLAPS key's), they must not conflict
+    /// with each other. (As the table's owner: it is in index_build.)
+    fn check_exclusion(&mut self, t: &Table, ix_oid: u32) -> Result<()> {
+        let con = t.constraints.iter().find(|k| matches!(k.kind, ConstraintKind::Exclusion { index, .. } if index == ix_oid));
+        match con.filter(|_| t.partkey.is_none()).map(|k| k.name.clone()) {
+            Some(name) => self.as_owner(t.owner, |d| d.validate_exclusion(t, ix_oid, &name)),
+            None => Ok(()),
+        }
+    }
+
     fn validate_exclusion(&self, t: &Table, ix_oid: u32, name: &str) -> Result<()> {
         let ta = Arc::new(t.clone());
         let mut b = self.binder();
@@ -2948,29 +2969,34 @@ impl Ddl<'_, '_> {
         let Some(bix) = b.bound_index(&ta, ix_oid)? else {
             return Ok(());
         };
-        for (dkey, row) in self.table_rows(t)? {
+        // (The newest rows: the table is locked, and an older snapshot may miss some.)
+        let mut rows = Vec::new();
+        for (_, row) in self.table_rows_at(t, true)? {
+            self.ctx.check()?;
             let Some(vals) = crate::exec::dml::index_values(&bix, &row, self.ctx)? else {
                 continue;
             };
             crate::exec::dml::check_without_overlaps(t, &bix, &vals)?;
-            if let Some((_, other)) =
-                crate::exec::dml::exclusion_conflict(t, &bix, &vals, Some(&dkey), None, crate::exec::dml::ExclWait::Wait, self.ctx)?
-            {
-                let detail = if crate::exec::dml::key_visible(t, &bix, self.ctx) {
-                    let other = crate::exec::dml::key_detail(t, &bix, &other, self.ctx, "");
-                    let other = other.trim_end().trim_start_matches("Key ");
-                    crate::exec::dml::key_detail(t, &bix, &vals, self.ctx, &format!("conflicts with key {other}."))
-                } else {
-                    "Key conflicts exist.".into()
-                };
-                return Err(Error::new(
-                    code::EXCLUSION_VIOLATION,
-                    format!("could not create exclusion constraint \"{name}\""),
-                )
-                .detail(detail)
-                .table(self.cat.schema_name(t.schema), &t.name)
-                .constraint(name));
+            if !vals.iter().any(Value::is_null) {
+                rows.push(vals);
             }
+        }
+        let keyed = crate::sql::binder::equality_keys(&self.cat, t, &bix.index, &bix.keys);
+        if let Some((i, j)) = crate::exec::dml::first_conflict(&bix, &keyed, &rows, self.ctx)? {
+            let detail = if crate::exec::dml::key_visible(t, &bix, self.ctx) {
+                let other = crate::exec::dml::key_detail(t, &bix, &rows[j], self.ctx, "");
+                let other = other.trim_end().trim_start_matches("Key ");
+                crate::exec::dml::key_detail(t, &bix, &rows[i], self.ctx, &format!("conflicts with key {other}."))
+            } else {
+                "Key conflicts exist.".into()
+            };
+            return Err(Error::new(
+                code::EXCLUSION_VIOLATION,
+                format!("could not create exclusion constraint \"{name}\""),
+            )
+            .detail(detail)
+            .table(self.cat.schema_name(t.schema), &t.name)
+            .constraint(name));
         }
         Ok(())
     }
@@ -3980,9 +4006,10 @@ impl Ddl<'_, '_> {
         Ok(BuiltAt { read, since: if moved { 0 } else { committed } })
     }
 
-    /// Fill a new index from the table's rows, checking uniqueness.
+    /// Fill a new index from the table's rows, checking uniqueness and its exclusion constraint.
     pub(super) fn build_index(&mut self, t: &Table, ix: &Index) -> Result<()> {
-        self.build_index_from(t, ix, None).map(|_| ())
+        self.build_index_from(t, ix, None)?;
+        self.check_exclusion(t, ix.oid)
     }
 
     /// The same build from a CLUSTER's rows when the parallel btree build can take
@@ -5738,8 +5765,11 @@ impl Ddl<'_, '_> {
         {
             self.cat.put_table(Table::clone(&t));
         }
-        let rewritten = std::mem::take(&mut self.rewrites);
-        for &oid in &rewritten {
+        let rewritten: Vec<(u32, bool)> = std::mem::take(&mut self.rewrites)
+            .into_iter()
+            .map(|oid| (oid, self.rewrite_why.iter().any(|w| w.0 == oid && w.1 & 4 != 0)))
+            .collect();
+        for &(oid, _) in &rewritten {
             self.fire_table_rewrite(oid)?;
             // (finish_heap_swap builds its indexes again: reindex_relation.)
             if let Some(r) = self.cat.tables.get(&oid).cloned() {
@@ -5776,9 +5806,15 @@ impl Ddl<'_, '_> {
             }
         }
         self.cat.put_table(t.into_table());
-        for oid in rewritten {
+        // (Each index over a column of a new type or with other values, AT_REWRITE_COLUMN_REWRITE: its
+        // exclusion constraint's rows as they are now. PostgreSQL looks after every rewrite, a new
+        // column's or SET LOGGED's too, which leave the values as they are.)
+        for (oid, changed) in rewritten {
             if let Some(t) = self.cat.tables.get(&oid).cloned() {
                 self.rebuild_invalid_indexes(&t, true)?;
+                for &i in t.indexes.iter().filter(|_| changed) {
+                    self.check_exclusion(&t, i)?;
+                }
             }
         }
         // Values of its row type stored elsewhere take its new columns.
@@ -5805,6 +5841,7 @@ impl Ddl<'_, '_> {
         for &(oid, i) in &built {
             if let Some(t) = self.cat.index_table(oid) {
                 self.rebuild_if_invalid(&t, i)?;
+                self.check_exclusion(&t, i)?;
             }
         }
         // (An exclusion constraint's: two rows that its new entries find equal.)
@@ -7599,28 +7636,12 @@ impl Ddl<'_, '_> {
         // (ATPostAlterTypeCleanup in ATRewriteCatalogs, ahead of ATRewriteTables): one whose
         // access method has no default operator class for it fails first.
         for ixo in t.indexes.iter().chain(t.pkey_index.iter()) {
-            let Some(ix) = self.cat.index(*ixo).cloned() else {
-                continue;
-            };
-            for c in &ix.columns {
-                if c.opclass != 0 || !matches!(c.key, IndexKey::Column(k) if k == idx) {
-                    continue;
-                }
-                let am = self
-                    .cat
-                    .access_method_by_name(&ix.method)
-                    .map_or_else(|| system::access_method_oid(&ix.method), |a| a.oid);
-                if self.cat.default_opclass(am, &ty) == 0 {
-                    return Err(Error::new(
-                        code::UNDEFINED_OBJECT,
-                        format!(
-                            "data type {} has no default operator class for access method \"{}\"",
-                            ty.without_typmod().display(),
-                            ix.method
-                        ),
-                    )
-                    .hint("You must specify an operator class for the index or define a default operator class for the data type."));
-                }
+            if let Some(ix) = self.cat.index(*ixo).cloned()
+                && let Some(classes) = self.classes_of_new_type(&ix, idx, &from, &ty)?
+            {
+                let mut nix = (*ix).clone();
+                nix.columns.iter_mut().zip(classes).for_each(|(c, o)| c.opclass = o);
+                self.cat.put_index(nix);
             }
         }
         // Converted with the statement's others, in one rewrite at its end.
@@ -9915,6 +9936,44 @@ impl Ddl<'_, '_> {
         }
     }
 
+    /// The operator classes of index `ix`'s columns as column `idx` turns from type `from` into `to` (None: as they are).
+    /// The index is made again from its definition, which names no class that is its type's default one (get_opclass_name):
+    /// that becomes the new type's default. A class it names must take the new type (ComputeIndexAttrs).
+    fn classes_of_new_type(&self, ix: &crate::catalog::Index, idx: usize, from: &DataType, to: &DataType) -> Result<Option<Vec<u32>>> {
+        let am = self.cat.access_method_by_name(&ix.method).map_or_else(|| system::access_method_oid(&ix.method), |a| a.oid);
+        let mut out: Vec<u32> = ix.columns.iter().map(|c| c.opclass).collect();
+        for (c, o) in ix.columns.iter().zip(&mut out) {
+            if !matches!(c.key, IndexKey::Column(k) if k == idx) {
+                continue;
+            }
+            let shown = self.cat.format_type(&to.without_typmod(), None, &self.ctx.search_path);
+            let was = self.cat.default_opclass(am, from);
+            let class = if c.opclass != 0 { c.opclass } else { was };
+            // (With options it is named all the same.)
+            if class != was || !c.opclass_options.is_empty() {
+                if let Some(oc) = self.cat.opclass_info(class)
+                    && !self.cat.class_accepts(oc.intype, to)
+                {
+                    let name = match self.cat.opclass_visible(&oc, &self.ctx.search_path) {
+                        true => oc.name.clone(),
+                        false => format!("{}.{}", self.cat.schema_name(oc.schema), oc.name),
+                    };
+                    return Err(Error::new(code::DATATYPE_MISMATCH, format!("operator class \"{name}\" does not accept data type {shown}")));
+                }
+                *o = class;
+                continue;
+            }
+            let now = self.cat.default_opclass(am, to);
+            if now == 0 {
+                return Err(Error::new(code::UNDEFINED_OBJECT, format!("data type {shown} has no default operator class for access method \"{}\"", ix.method))
+                    .hint("You must specify an operator class for the index or define a default operator class for the data type."));
+            }
+            // (A made default class is recorded; Postgres's are implied.)
+            *o = if self.cat.opclasses.contains_key(&now) { now } else { 0 };
+        }
+        Ok((!out.iter().eq(ix.columns.iter().map(|c| &c.opclass))).then_some(out))
+    }
+
     /// Re-create what ALTER COLUMN TYPE remembered (ATPostAlterTypeCleanup's re-added
     /// definitions), each object taking new oids: the AT_PASS_OLD_INDEX pass (per table,
     /// index-backed constraints, the index's oid before the constraint's, then plain indexes),
@@ -9961,7 +10020,7 @@ impl Ddl<'_, '_> {
                 if reuse {
                     let node = self.cat.filenodes.get(&ix).copied().unwrap_or(ix);
                     self.cat.filenodes.insert(new, node);
-                } else if tb.partkey.is_none() && self.cat.index(new).is_some_and(|i| !i.valid) {
+                } else if tb.partkey.is_none() {
                     self.type_built.push((tb.oid, new));
                 }
                 let mut new_con = 0;
@@ -9996,6 +10055,9 @@ impl Ddl<'_, '_> {
                     let Some(cnew) = self.renumber_index(ct, old.oid) else {
                         continue;
                     };
+                    if ct.partkey.is_none() {
+                        self.type_built.push((ct.oid, cnew));
+                    }
                     // (Made anew by DefineIndex's recursion: no comment comes along.)
                     self.cat.drop_comments(cnew);
                     self.cat.drop_comments(old.oid);
@@ -10910,13 +10972,7 @@ impl Ddl<'_, '_> {
                             d.build_index(&t, &ix)?;
                         }
                         let oid = ix.oid;
-                        // (index_build: IndexCheckExclusion. Its constraint's rows may conflict where
-                        // the index was left invalid, or a function of the constraint has changed.)
-                        let excl = t.constraints.iter().find(|k| matches!(k.kind, ConstraintKind::Exclusion { index, .. } if index == oid)).map(|k| k.name.clone());
                         d.cat.put_index(Index { valid: true, not_ready: false, dead: false, ..ix });
-                        if let Some(name) = excl.filter(|_| !concurrently) {
-                            d.validate_exclusion(&t, oid, &name)?;
-                        }
                         if !was_valid {
                             d.check_xmin_after_build(&t, oid, (!concurrently).then_some(false).or(Some(true)))?;
                         }
