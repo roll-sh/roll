@@ -84,6 +84,11 @@ struct Gxact {
     busy: bool,
     txn: Option<Txn>,
     shut: Option<Shut>,
+    /// Its PREPARE, or what finished it, was written and not synced: whether it is prepared only the next open of its
+    /// database knows. Its identifier is taken until then.
+    unsure: bool,
+    /// Of one whose database stopped (`stopped`): what it holds in the others, until its database is open again.
+    holds: Vec<super::sharedlocks::SharedHold>,
 }
 
 /// Why a prepared transaction has no `Txn`: its state record, or that of another in its database, can't be read. The
@@ -146,7 +151,7 @@ impl TwoPhase {
                 .hint(format!("Increase \"max_prepared_transactions\" (currently {}).", self.max)));
         }
         let db = info.db;
-        l.push(Gxact { info, valid: false, busy: true, txn: None, shut: None });
+        l.push(Gxact { info, valid: false, busy: true, txn: None, shut: None, unsure: false, holds: Vec::new() });
         drop(l);
         (self.on_prepare)(db);
         Ok(())
@@ -173,6 +178,14 @@ impl TwoPhase {
         let mut l = self.list.lock();
         if let Some(g) = l.iter_mut().find(|g| g.info.gid == gid) {
             g.txn = Some(txn);
+        }
+    }
+
+    /// The WAL's sync failed for `gid`'s PREPARE, or for what finished it: see `Gxact::unsure`. (PostgreSQL's server stops
+    /// here. This one's other databases go on: an identifier free there would be taken twice after the recovery.)
+    pub fn unsure(&self, gid: &str) {
+        if let Some(g) = self.list.lock().iter_mut().find(|g| g.info.gid == gid) {
+            g.unsure = true;
         }
     }
 
@@ -246,14 +259,33 @@ impl TwoPhase {
     pub fn recovered(&self, info: Info, txn: Txn) {
         let mut l = self.list.lock();
         match l.iter_mut().find(|g| g.info.gid == info.gid) {
-            Some(g) => (g.info, g.valid, g.busy, g.txn) = (info, true, false, Some(txn)),
-            None => l.push(Gxact { info, valid: true, busy: false, txn: Some(txn), shut: None }),
+            Some(g) => (g.info, g.valid, g.busy, g.txn, g.unsure) = (info, true, false, Some(txn), false),
+            None => l.push(Gxact { info, valid: true, busy: false, txn: Some(txn), shut: None, unsure: false, holds: Vec::new() }),
         }
     }
 
-    /// The prepared transactions of database `db` are all recovered: it isn't shut any more.
+    /// The prepared transactions of database `db` are all recovered: it isn't shut any more, and one that wasn't sure and
+    /// isn't among them isn't prepared.
     pub(super) fn opened(&self, db: u32) {
-        self.list.lock().iter_mut().filter(|g| g.info.db == db).for_each(|g| g.shut = None);
+        let mut l = self.list.lock();
+        l.retain(|g| g.info.db != db || !g.unsure);
+        l.iter_mut().filter(|g| g.info.db == db).for_each(|g| g.shut = None);
+    }
+
+    /// Database `db`'s store has stopped, and nobody is connected to it: its prepared transactions go from memory, their ids
+    /// running, for its next open to recover from their records. (Each holds the database, which isn't opened again before
+    /// it is let go.) Whether there were any.
+    pub fn stopped(&self, db: u32) -> bool {
+        let mut gone = Vec::new();
+        for g in self.list.lock().iter_mut().filter(|g| g.info.db == db) {
+            gone.extend(g.txn.take().map(|mut t| {
+                t.leave_ids();
+                g.busy = true;
+                g.holds.append(&mut t.shared_holds);
+                t
+            }));
+        }
+        !gone.is_empty()
     }
 
     /// Database `db` can't be opened, for `why`: one of its prepared transactions `all` (with their subtransactions' ids)
@@ -267,7 +299,7 @@ impl TwoPhase {
             xids.recover_running(info.xid, &subs);
             debug_assert_eq!(info.db, db);
             let Some(g) = l.iter_mut().find(|g| g.info.gid == info.gid) else {
-                l.push(Gxact { info, valid: true, busy: false, txn: None, shut: Some(Shut { subs, why: why.clone(), discard: false }) });
+                l.push(Gxact { info, valid: true, busy: false, txn: None, shut: Some(Shut { subs, why: why.clone(), discard: false }), unsure: false, holds: Vec::new() });
                 continue;
             };
             read.extend(g.txn.take().map(|mut t| {
@@ -276,7 +308,9 @@ impl TwoPhase {
             }));
             let discard = g.shut.as_ref().is_some_and(|s| s.discard);
             g.shut = Some(Shut { subs, why: why.clone(), discard });
+            (g.valid, g.busy, g.unsure) = (true, false, false);
         }
+        l.retain(|g| g.info.db != db || !g.unsure);
         drop(l);
         drop(read);
     }
@@ -345,6 +379,7 @@ impl TwoPhase {
             if let Some(t) = &mut g.txn {
                 crate::engine::hold_at(|| format!("prepared shared {}", db.name));
                 t.shared_holds = locks.recovered(db, db.locks.held_by(t.id).into_iter());
+                g.holds.clear();
             }
         }
     }
@@ -1319,6 +1354,50 @@ mod tests {
         }
         drop(s);
         e.shutdown();
+    }
+
+    /// The other databases go on, and `p` stays taken there until the database that knows whether it is prepared is open again.
+    /// Another one prepared there (`q`) doesn't keep it from that, and holds in the others what it held.
+    #[test]
+    fn an_identifier_is_taken_until_recovery_knows() {
+        for finish in ["PREPARE TRANSACTION", "COMMIT PREPARED", "ROLLBACK PREPARED"] {
+            let dir = tempfile::tempdir().unwrap();
+            let e = open(dir.path());
+            let mut s = connect(&e, 1);
+            s.query(SETUP).unwrap();
+            s.query("CREATE DATABASE two").unwrap();
+            let mut two = e.connect(2, "two", "postgres", "t").unwrap();
+            s.query("BEGIN; INSERT INTO t VALUES (7, 'q'); ALTER ROLE r SET work_mem = '1MB'; PREPARE TRANSACTION 'q'").unwrap();
+            two.query("SET lock_timeout = 30").unwrap();
+            s.query("BEGIN; INSERT INTO t VALUES (2, 'b')").unwrap();
+            if finish != "PREPARE TRANSACTION" {
+                s.query("PREPARE TRANSACTION 'p'").unwrap();
+            }
+            s.state.db.store.fail_next_wal_sync();
+            let err = s.query(&format!("{finish} 'p'")).unwrap_err();
+            assert_eq!(err.severity, crate::error::Severity::Fatal, "{finish}");
+            let again = "BEGIN; CREATE TABLE IF NOT EXISTS u (i int); PREPARE TRANSACTION 'p'";
+            assert_eq!(code_of(&mut two, again), "42710", "{finish}");
+            assert_eq!(code_of(&mut two, "DROP ROLE r"), "55P03", "{finish}");
+            drop(s);
+            let mut s = connect(&e, 3);
+            assert_eq!(code_of(&mut two, "DROP ROLE r"), "55P03", "{finish}");
+            s.query("SET lock_timeout = 30").unwrap();
+            assert_eq!(code_of(&mut s, "INSERT INTO t VALUES (7, 'x')"), "55P03", "{finish}");
+            s.query("COMMIT PREPARED 'q'; DELETE FROM t WHERE i = 7").unwrap();
+            let left = get(&mut s, "SELECT count(*) FROM pg_prepared_xacts");
+            assert_eq!(code_of(&mut two, again), if left == "1" { "42710" } else { "" }, "{finish}");
+            if left == "1" {
+                s.query("COMMIT PREPARED 'p'").unwrap();
+                assert_eq!(get(&mut s, "SELECT v FROM t ORDER BY i"), "a,b", "{finish}");
+            } else {
+                two.query("ROLLBACK PREPARED 'p'").unwrap();
+            }
+            assert_eq!(code_of(&mut two, again), "", "{finish}");
+            two.query("DROP ROLE r").unwrap();
+            drop((s, two));
+            e.shutdown();
+        }
     }
 
     /// What makes and what drops an object of a kind (`{n}`: a number of its own; `{a|b}`: the one for even numbers, the other

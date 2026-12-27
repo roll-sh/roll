@@ -47,7 +47,9 @@ impl Session {
         let info = match r {
             Ok(info) => info,
             Err(e) => {
-                if reserved {
+                if reserved && e.uncertain_ts != 0 {
+                    tp.unsure(gid);
+                } else if reserved {
                     tp.remove(gid);
                 }
                 let _ = self.finish_txn(false);
@@ -151,7 +153,7 @@ impl Session {
                     return Err(self.still_prepared(&info, t, Some(kept), e));
                 }
                 // (In the WAL or not, only recovery knows. The store has stopped.)
-                tp.remove(gid);
+                tp.unsure(gid);
                 return Err(e);
             }
             if let (Ok(()), Some(o)) = (&r, origin) {
@@ -179,7 +181,11 @@ impl Session {
             if let (Ok(_), Some(o)) = (&r, origin) {
                 crate::repl::origin::after_commit(&self.state, o);
             }
-            r.map(|_| ())
+            if r.is_err() {
+                tp.unsure(gid);
+                return r.map(|_| ());
+            }
+            Ok(())
         };
         tp.remove(gid);
         crate::exec::pgstat::end_prepared(&self.state, stats, commit && r.is_ok(), &self.state.db.catalog());

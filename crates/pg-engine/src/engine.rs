@@ -983,10 +983,15 @@ impl Engine {
                     }
                     // A fenced store must be replayed, even with idle closing
                     // disabled. Don't displace a session still winding down.
-                    if Arc::strong_count(db) != 1 || db.sessions.load(Ordering::Acquire) != 0 {
+                    if db.sessions.load(Ordering::Acquire) != 0 {
                         return Err(Error::crash_shutdown());
                     }
+                    let held = Arc::strong_count(db) != 1;
                     drop(open);
+                    // (By its prepared transactions, or by somebody else.)
+                    if held && !self.twophase.stopped(entry.oid) {
+                        return Err(Error::crash_shutdown());
+                    }
                     self.close_idle(Duration::MAX);
                     open = self.open.lock();
                     continue;
