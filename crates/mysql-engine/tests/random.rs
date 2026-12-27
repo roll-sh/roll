@@ -483,6 +483,10 @@ async fn work(mut sides: Sides, mut seed: u64, step: u64, until: Instant, itself
                     *n += 1;
                     *n > 1
                 });
+                if known && q.sql.contains(SECOND) {
+                    // (Isolation: each case is looked at, also when its kind is known.)
+                    println!("-- seed {seed}: AGAIN\n{};\n-- real: {a:?}\n-- other: {b:?}\n", q.sql);
+                }
                 if !known {
                     seen.lock().unwrap().found += 1;
                     let again = !q.write && sides.other.ask(&q).await == b;
