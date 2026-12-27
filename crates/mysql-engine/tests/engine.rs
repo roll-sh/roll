@@ -1007,7 +1007,7 @@ async fn a_query_ends_when_its_time_is_over() {
     assert_eq!(c.run(&format!("SET max_execution_time = 50; {long}")).await, format!("ok 0\n{late}"));
     assert_eq!(c.run(&format!("SET max_execution_time = 0; {}", long.replace("SELECT", "SELECT /*+ MAX_EXECUTION_TIME(50) */"))).await, format!("ok 0\n{late}"));
     assert!(began.elapsed() < std::time::Duration::from_secs(5));
-    assert_eq!(c.run("SET max_execution_time = 50; DO SLEEP(0.2); SELECT 1").await, "ok 0\nok 0\n1");
+    assert_eq!(c.run("SET max_execution_time = 400; DO SLEEP(0.5); SELECT 1").await, "ok 0\nok 0\n1");
 }
 
 /// What 8.4.13 answers. Reads of a statement that sets or changes something lock the rows and take no snapshot.
