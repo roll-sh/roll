@@ -11,6 +11,7 @@ mod join;
 mod scan;
 mod sort;
 pub mod spill;
+pub(crate) mod place;
 pub mod turns;
 mod window;
 pub mod work;
@@ -92,7 +93,7 @@ pub struct Cx<'a> {
 impl<'a> Cx<'a> {
     pub fn new(tx: &'a Tx, env: &'a mut Env, user_vars: &'a mut UserVars, killer: &'a Killer, engine: &Engine) -> Cx<'a> {
         Cx {
-            tx, env, user_vars, killer, locks: None, inner: None, naps: false, lock_reads: false, budget: Budget::new(engine.work.clone(), engine.room.clone()), since: Instant::now(), max_recursion: 1000,
+            tx, env, user_vars, killer, locks: None, inner: None, naps: false, lock_reads: false, budget: Budget::of(engine, killer), since: Instant::now(), max_recursion: 1000,
             outer: Vec::new(), results: HashMap::new(), searches: HashMap::new(), working: HashMap::new(),
         }
     }

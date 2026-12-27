@@ -169,6 +169,7 @@ impl Session {
             me: self.me.clone(),
             // What a trigger does, the statement that fired it did.
             tally: self.tally.clone(),
+           
             counts: self.counts.clone(),
             vars: self.vars.clone(),
             user_vars: UserVars::default(),
@@ -547,7 +548,7 @@ impl Session {
         if env.now_utc == 0 {
             env.now_utc = now_micros();
         }
-        env.work = mysql_types::Work::on(Arc::new(exec::work::Evaluation::new(exec::work::Budget::new(self.engine.work.clone(), self.engine.room.clone()), self.killer.clone(), self.engine.turns.clone())));
+        env.work = mysql_types::Work::on(Arc::new(exec::work::Evaluation::new(exec::work::Budget::of(&self.engine, &self.killer), self.killer.clone(), self.engine.turns.clone())));
         let i = &mut env.info;
         i.connection_id = self.login.connection_id as u64;
         i.user = format!("{}@{}", self.login.user, self.login.host);

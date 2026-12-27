@@ -56,6 +56,8 @@ pub struct Engine {
     pub(crate) room: Option<Arc<dyn Room>>,
     /// Its function calls that take long.
     pub(crate) turns: Arc<crate::exec::turns::Turns>,
+    /// What its statements hold of the memory.
+    pub(crate) held: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) status: Status,
 }
 
@@ -90,6 +92,7 @@ impl Engine {
             processes: Processes::new(options.sleepers),
             room: options.room,
             turns: Arc::default(),
+            held: Default::default(),
             status: Status::default(),
         }))
     }

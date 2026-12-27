@@ -480,7 +480,7 @@ impl Filling {
             of: ["TABLE_SCHEMA", "TABLE_NAME"].map(|n| t.columns.iter().position(|c| c.name == n)),
             env: s.env(),
             killer: s.killer.clone(),
-            list: List::new(&Budget::new(s.engine.work.clone(), s.engine.room.clone())),
+            list: List::new(&Budget::of(&s.engine, &s.killer)),
             since: 0,
         })
     }

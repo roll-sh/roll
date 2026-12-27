@@ -94,6 +94,26 @@ pub fn next(who: usize, database: &Turns, node: &Turns, killer: &Killer) -> Resu
     }
 }
 
+/// Ask `got` now and then, off the worker threads, for at most `most`. Whether it was so: `false` at once where there
+/// is no other thread to hand the work to, or when too many wait already.
+pub fn until(database: &Turns, node: &Turns, killer: &Killer, most: Duration, mut got: impl FnMut() -> bool) -> Result<bool> {
+    if !tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread) {
+        return Ok(false);
+    }
+    tokio::task::block_in_place(|| {
+        let (Ok(_a), Ok(_b)) = (Waits::new(database, WAITING), Waits::new(node, WAITING_NODE)) else { return Ok(false) };
+        let began = Instant::now();
+        while began.elapsed() < most {
+            std::thread::sleep(Duration::from_millis(5));
+            killer.check()?;
+            if got() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

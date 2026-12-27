@@ -9,6 +9,7 @@ use crate::catalog::{Relation, Table};
 use crate::dml::{self, Changed, OnDuplicate};
 use crate::error::from_store;
 use crate::exec::eval::{Scope, Stop};
+use crate::exec::place::LEAST;
 use crate::exec::{Cx, Run};
 use crate::family::{Family, Member, name_of, parent_of};
 use crate::kept::{ENTRY, Kept};
@@ -383,6 +384,10 @@ impl Session {
                     Ok(out) => {
                         let notes = std::mem::take(&mut b.notes);
                         let locks = b.locks;
+                        // What it does shows elsewhere than in its rows: a variable, a lock, a function's own.
+                        if !own && b.varying > 0 {
+                            self.killer.place().no_way_back();
+                        }
                         drop(b);
                         self.transaction.holds |= locks;
                         if !own && !functions.is_empty() {
@@ -569,15 +574,71 @@ impl Session {
     pub(crate) async fn select(&mut self, q: &ast::Query, params: &Params, more: bool, sink: &mut dyn Sink) -> Result<()> {
         let mut env = self.env();
         let limit = self.time_limit(q);
-        let out = self.select_with(q, params, &mut env, sink).await;
+        let (mut tries, counted) = (0, self.tally.used());
+        let out = loop {
+            self.takes_place();
+            let out = self.select_with(q, params, &mut env, &mut *sink).await;
+            let Some(wanted) = self.may_begin_again(&out, tries) else { break out };
+            env = self.env();
+            tries += 1;
+            self.tally.back_to(counted);
+            if let Err(e) = self.begin_again(&out, wanted, tries).await {
+                break Err(e);
+            }
+        };
         drop(limit);
         self.keep_env(env);
+        self.leaves_place();
         let ended = self.statement_ended(&out).await;
         // First: a row the statement failed on may be lost.
         ended?;
         self.found_rows = out?;
         self.row_count = -1;
         sink.done(&self.done(more)).await
+    }
+
+    // -- its place in the memory ([`crate::exec::place`]). Statements of a function or a trigger are in that of the
+    // one around them.
+
+    fn takes_place(&mut self) {
+        if self.programs.nested.is_none() {
+            self.killer.place().begin(self.transaction.begun && self.transaction.holds);
+        }
+    }
+
+    fn leaves_place(&mut self) {
+        if self.programs.nested.is_none() {
+            self.killer.place().end();
+        }
+    }
+
+    /// It failed for want of memory that others have, and nothing of it shows yet: how much it wanted.
+    fn may_begin_again<T>(&self, out: &Result<T>, tries: u32) -> Option<usize> {
+        let place = self.killer.place();
+        let short = matches!(out, Err(e) if e.code == 1041);
+        if short && tries < 2 && self.programs.nested.is_none() && place.can_begin_again() { place.wanted() } else { None }
+    }
+
+    /// Back to where the statement began, holding nothing, until there is a larger place for it: twice what it
+    /// wanted, and then the largest there can be beside what sessions and transactions hold.
+    async fn begin_again<T>(&mut self, out: &Result<T>, wanted: usize, tries: u32) -> Result<()> {
+        self.statement_ended(out).await?;
+        self.warnings = self.fresh_warnings();
+        let place = self.killer.place();
+        place.end();
+        let Some(room) = &self.engine.room else { return Ok(()) };
+        let hold = room.hold();
+        let (most, held) = hold.of_database();
+        let others = held.saturating_sub(self.engine.held.load(std::sync::atomic::Ordering::Relaxed));
+        let largest = (most / 4 * 3).min(most.saturating_sub(others));
+        if largest <= wanted {
+            return Err(crate::kept::no_memory(budget::Full::Database));
+        }
+        let n = if tries > 1 { largest } else { (wanted * 2).max(LEAST).min(largest) };
+        let until = tokio::time::Instant::now() + place.patience();
+        let got = self.killer.wait("Waiting for memory", std::pin::pin!(hold.wait_more(n, until))).await?;
+        place.keep(got.map_err(crate::kept::no_memory)?);
+        Ok(())
     }
 
     /// `max_execution_time`, or the query's own hint: for a SELECT of a client's, not of a program.
@@ -678,13 +739,26 @@ impl Session {
             },
             _ => None,
         };
-        let out = match listed {
-            Some((i, span)) => apart(|| self.insert_listed(i, span, params, &mut env)).await,
-            None => apart(|| self.change_with(s, params, &mut env)).await,
+        let (mut tries, counted) = (0, self.tally.used());
+        let out = loop {
+            self.takes_place();
+            let out = match listed {
+                Some((i, span)) => apart(|| self.insert_listed(i, span, params, &mut env)).await,
+                None => apart(|| self.change_with(s, params, &mut env)).await,
+            };
+            let Some(wanted) = self.may_begin_again(&out, tries) else { break out };
+            env = self.env();
+            env.writing = true;
+            tries += 1;
+            self.tally.back_to(counted);
+            if let Err(e) = self.begin_again(&out, wanted, tries).await {
+                break Err(e);
+            }
         };
         // `ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id)`
         let said = env.set_last_insert_id;
         self.keep_env(env);
+        self.leaves_place();
         self.statement_ended(&out).await?;
         let c = out?;
         self.row_count = c.affected as i64;
@@ -759,7 +833,11 @@ impl Session {
 
         self.open_transaction()?;
         self.transaction.holds = true;
-        let mut inner = self.inside(env, family.members.values().any(|m| m.has_triggers));
+        let fires = family.members.values().any(|m| m.has_triggers);
+        if fires {
+            self.killer.place().no_way_back();
+        }
+        let mut inner = self.inside(env, fires);
         let nested = self.programs.nested.is_some();
         let tx = self.transaction.tx.as_deref().expect("just opened");
         let start = begun(tx, nested);
@@ -1115,6 +1193,7 @@ async fn send_rows(cx: &mut Cx<'_>, plan: &Query, columns: &[Column], results: O
         let next = run.next(cx).await;
         // One that fails as it goes has said its columns, one that may not wait for a lock hasn't.
         if matches!(&next, Err(e) if e.code != 3572) && !std::mem::replace(&mut begun, true) {
+            cx.killer.place().no_way_back();
             sink.columns(columns).await?;
         }
         let Some(mut rows) = next? else { break };
@@ -1127,6 +1206,7 @@ async fn send_rows(cx: &mut Cx<'_>, plan: &Query, columns: &[Column], results: O
         }
         sent += rows.len() as u64;
         if !std::mem::replace(&mut begun, true) {
+            cx.killer.place().no_way_back();
             sink.columns(columns).await?;
         }
         for r in &mut rows {
@@ -1137,6 +1217,7 @@ async fn send_rows(cx: &mut Cx<'_>, plan: &Query, columns: &[Column], results: O
         cx.killer.guard(std::pin::pin!(sink.rows(&rows))).await??;
     }
     if !begun {
+        cx.killer.place().no_way_back();
         sink.columns(columns).await?;
     }
     Ok(if window.count_all { met } else { sent })
