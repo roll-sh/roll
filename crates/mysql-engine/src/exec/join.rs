@@ -30,7 +30,7 @@ impl Loop {
         Loop { left, rows: VecDeque::new(), at: None }
     }
 
-    pub(super) async fn next(&mut self, right: &Arc<Node>, kind: Join, on: &[Expr], cx: &mut Cx<'_>, block: &mut Block) -> Result<Option<Vec<Row>>> {
+    pub(super) async fn next(&mut self, right: &Arc<Node>, kind: Join, first: &[Expr], on: &[Expr], cx: &mut Cx<'_>, block: &mut Block) -> Result<Option<Vec<Row>>> {
         let mut out = Vec::new();
         let mut bytes = 0;
         loop {
@@ -43,6 +43,16 @@ impl Loop {
                     }
                 }
                 let left = self.rows.pop_front().expect("a batch isn't empty");
+                if !block.all_hold(cx, first, &left).await? {
+                    if alone(kind, false) {
+                        bytes += row_size(&left);
+                        out.push(left);
+                        if out.len() >= BATCH || bytes >= BATCH_BYTES {
+                            return Ok(Some(out));
+                        }
+                    }
+                    continue;
+                }
                 let cursor = Cursor::new(right.clone(), left.clone());
                 self.at = Some((left, cursor, false));
                 continue;

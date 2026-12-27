@@ -3,10 +3,17 @@
 use bytes::Bytes;
 use super::*;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct Expr {
     pub kind: ExprKind,
     pub span: Span,
+}
+
+/// By hand: each level asks for stack.
+impl Clone for Expr {
+    fn clone(&self) -> Expr {
+        crate::deeper(|| Expr { kind: self.kind.clone(), span: self.span })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
