@@ -11,6 +11,13 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// The version `roll` says it is (`roll --version`, a machine's hello): a release's own, which
+/// release-cli.yml gives from the tag as `ROLL_RELEASE`, else the workspace's.
+pub const VERSION: &str = match option_env!("ROLL_RELEASE") {
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
 /// Version of the daemon ↔ relay protocol. The relay refuses a `hello` with a different major.
 pub const PROTOCOL: u32 = 1;
 
@@ -112,6 +119,12 @@ impl ProviderId {
     /// (docs/code/bots.md, "Its own sandbox"), so what it reads from the web goes through roll's
     /// tools, which lower it first.
     pub fn turns_web_off(&self) -> bool {
+        matches!(self.0.as_str(), "claude" | "codex")
+    }
+    /// Whether the daemon can start this provider without a checkout's own settings, hooks, MCP
+    /// servers and instructions (Claude Code and Codex): only these get a checkout from a roll bot
+    /// (docs/code/bots.md §7.1). Named one by one, so an agent nobody looked at is a no.
+    pub fn leaves_checkout_config(&self) -> bool {
         matches!(self.0.as_str(), "claude" | "codex")
     }
 }
@@ -1314,13 +1327,18 @@ pub mod feature {
     /// first. The relay sends an agent's fork, message or edit of a `full_access` thread only to a
     /// daemon that names it.
     pub const AGENT_CEILING: &str = "thread.agent_ceiling";
+    /// `thread.create`'s `guide`, and what it stands for: a roll bot's threads, the agents and forks
+    /// of its turns and theirs start without the checkout's own config, and only on a provider that
+    /// can ([`super::ProviderId::leaves_checkout_config`]). The relay sends a bot's threads, forks and
+    /// messages only to a daemon that names it (docs/code/bots.md §7.1).
+    pub const BOT_NO_PROJECT_CONFIG: &str = "bot.no_project_config";
     /// It says what the machine is using (`DaemonFrame::Usage`).
     pub const USAGE: &str = "machine.usage";
     /// Not a field: it finds and clears what its tools can make again (`disk.look`,
     /// `disk.clear`). Only a daemon on Linux names it, so it isn't in [`ALL`].
     pub const DISK: &str = "machine.disk";
     /// Every feature this build's daemon has.
-    pub const ALL: &[&str] = &[BOT_MORE_MCP, BOT_RUNTIME_MODE, BOT_LOWER, AGENT_CEILING, USAGE];
+    pub const ALL: &[&str] = &[BOT_MORE_MCP, BOT_RUNTIME_MODE, BOT_LOWER, AGENT_CEILING, BOT_NO_PROJECT_CONFIG, USAGE];
     /// Not a field: this daemon runs agents as a user of their own that can't read its data
     /// (docs/code/agents.md, "Two users"). Only a daemon that switched users names it, so it isn't
     /// in [`ALL`]; the relay lets a bot's turn run in `full_access` only where it's named.
@@ -2311,6 +2329,11 @@ pub enum Command {
         /// thread is that turn's, and `bot.lower` for the turn lowers it too.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bot_turn: Option<String>,
+        /// A roll bot made it (the relay sets it, never the caller): the project's own
+        /// instructions from its default branch, empty when there are none. Its provider starts
+        /// without the checkout's own config, as a bot's turn does, and is given these instead.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guide: Option<String>,
     },
     /// Start a roll bot's turn (docs/code/bots.md §5.2, §7.1): a thread as `thread.create`
     /// makes one, in its own worktree on `branch` (made from the project's HEAD when the
@@ -3305,6 +3328,10 @@ pub struct CodeGrant {
     /// (docs/code/agents.md, "When roll is down"). Unset for native repos.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github: Option<GrantGithub>,
+    /// While the default branch is broken: its last commit where every check passed, where a new
+    /// worktree starts instead of its head (docs/code/proofs.md, "Green").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<String>,
 }
 
 /// A connected repo's GitHub side, as the relay knows it (no credential: the daemon uses the

@@ -13,8 +13,9 @@
 //! `1 / max(width − min_extent + 1, 1)` over the doc's intervals.
 
 use std::any::Any;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::cmp::Reverse;
+use std::collections::hash_map::Entry;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -30,6 +31,10 @@ pub const NO_MORE_INTERVALS: i32 = i32::MAX;
 const NO_MORE: i64 = NO_MORE_DOCS as i64;
 /// `IndexSearcher.getMaxClauseCount()` for disjunction pull-up.
 pub const MAX_DISJUNCTION_EXPANSION: usize = 4096;
+/// The most sources a rewrite may copy (a source is copied for each disjunct it is distributed
+/// over; Lucene's share theirs), and the most a query's rules may hold together.
+pub const MAX_SOURCES: usize = 100_000;
+const TOO_MANY: &str = "Too many disjunctions to expand";
 /// `Intervals.DEFAULT_MAX_EXPANSIONS`.
 pub const DEFAULT_MAX_EXPANSIONS: usize = 128;
 
@@ -161,10 +166,14 @@ impl IntervalsSource {
             return subs.into_iter().next().unwrap();
         }
         let mut counts: Vec<(Src, usize)> = Vec::new();
+        let mut at: HashMap<String, usize> = HashMap::new();
         for s in subs {
-            match counts.iter_mut().find(|(x, _)| *x == s) {
-                Some(e) => e.1 += 1,
-                None => counts.push((s, 1)),
+            match at.entry(s.key()) {
+                Entry::Occupied(e) => counts[*e.get()].1 += 1,
+                Entry::Vacant(e) => {
+                    e.insert(counts.len());
+                    counts.push((s, 1));
+                }
             }
         }
         let mut out: Vec<Src> = counts.into_iter().map(|(s, n)| repeating(s, n)).collect();
@@ -175,6 +184,9 @@ impl IntervalsSource {
     }
 
     pub fn unordered_no_overlaps(a: Src, b: Src) -> Src {
+        if a.size().0 + b.size().0 > MAX_SOURCES / 2 {
+            return Src::Error(TOO_MANY.into());
+        }
         Src::or(vec![Src::ordered(vec![a.clone(), b.clone()]), Src::ordered(vec![b, a])])
     }
 
@@ -191,19 +203,19 @@ impl IntervalsSource {
     }
 
     pub fn containing(big: Src, small: Src) -> Src {
-        Src::or(pull_up_one(&big, &|s| Src::Containing(bx(s), bx(small.clone()))))
+        Src::or(pull_up_one(&big, Some(&small), &|s| Src::Containing(bx(s), bx(small.clone()))))
     }
 
     pub fn contained_by(small: Src, big: Src) -> Src {
-        Src::or(pull_up_one(&big, &|s| Src::ContainedBy(bx(small.clone()), bx(s))))
+        Src::or(pull_up_one(&big, Some(&small), &|s| Src::ContainedBy(bx(small.clone()), bx(s))))
     }
 
     pub fn not_containing(minuend: Src, subtrahend: Src) -> Src {
-        Src::or(pull_up_one(&minuend, &|s| Src::NotContaining(bx(s), bx(subtrahend.clone()))))
+        Src::or(pull_up_one(&minuend, Some(&subtrahend), &|s| Src::NotContaining(bx(s), bx(subtrahend.clone()))))
     }
 
     pub fn not_contained_by(minuend: Src, subtrahend: Src) -> Src {
-        Src::or(pull_up_one(&subtrahend, &|s| Src::NotContainedBy(bx(minuend.clone()), bx(s))))
+        Src::or(pull_up_one(&subtrahend, Some(&minuend), &|s| Src::NotContainedBy(bx(minuend.clone()), bx(s))))
     }
 
     pub fn non_overlapping(minuend: Src, subtrahend: Src) -> Src {
@@ -321,6 +333,26 @@ impl IntervalsSource {
 
     // ---- structure ----
 
+    /// How many sources this one is made of, and how deep they nest.
+    pub fn size(&self) -> (usize, usize) {
+        let over = |v: &[Src]| v.iter().map(|s| s.size()).fold((0usize, 0usize), |a, b| (a.0 + b.0, a.1.max(b.1)));
+        let (n, depth) = match self {
+            Src::Term(_) | Src::MultiTerm { .. } | Src::NoMatch(_) | Src::Error(_) => (0, 0),
+            Src::Block(v) | Src::Ordered(v) | Src::Unordered(v) | Src::Or(v, _) | Src::AtLeast(v, _) => over(v),
+            Src::Repeating(s, ..) | Src::MaxGaps(s, _) | Src::MaxWidth(s, _) | Src::Extend(s, ..) | Src::Offset(s, _) | Src::Field(_, s) | Src::Source(_, s) | Src::Scripted(s, _) => s.size(),
+            Src::Containing(a, b)
+            | Src::ContainedBy(a, b)
+            | Src::NotContaining(a, b)
+            | Src::NotContainedBy(a, b)
+            | Src::NonOverlapping(a, b)
+            | Src::Overlapping(a, b) => {
+                let (a, b) = (a.size(), b.size());
+                (a.0 + b.0, a.1.max(b.1))
+            }
+        };
+        (n + 1, depth + 1)
+    }
+
     /// The smallest number of positions an interval spans.
     pub fn min_extent(&self) -> i32 {
         match self {
@@ -350,7 +382,7 @@ impl IntervalsSource {
             Src::Or(v, true) => v.clone(),
             Src::Ordered(v) => pull_up_list(v, &|v| Src::Ordered(v)),
             Src::Unordered(v) => pull_up_list(v, &|v| Src::Unordered(v)),
-            Src::MaxWidth(s, w) => pull_up_one(s, &|x| Src::MaxWidth(bx(x), *w)),
+            Src::MaxWidth(s, w) => pull_up_one(s, None, &|x| Src::MaxWidth(bx(x), *w)),
             Src::Extend(s, b, a) => {
                 let inner = s.pull_up_disjunctions();
                 if inner.is_empty() {
@@ -358,8 +390,8 @@ impl IntervalsSource {
                 }
                 dedup(inner.into_iter().map(|x| Src::Extend(bx(x), *b, *a)).collect())
             }
-            Src::Containing(big, small) => pull_up_one(big, &|x| Src::Containing(bx(x), small.clone())),
-            Src::ContainedBy(small, big) => pull_up_one(big, &|x| Src::ContainedBy(small.clone(), bx(x))),
+            Src::Containing(big, small) => pull_up_one(big, Some(small), &|x| Src::Containing(bx(x), small.clone())),
+            Src::ContainedBy(small, big) => pull_up_one(big, Some(small), &|x| Src::ContainedBy(small.clone(), bx(x))),
             Src::Overlapping(s, r) => {
                 pull_up_list(&[(**s).clone(), (**r).clone()], &|v| Src::Overlapping(bx(v[0].clone()), bx(v[1].clone())))
             }
@@ -453,7 +485,8 @@ impl IntervalsSource {
         }
     }
 
-    fn first_error(&self) -> Option<&str> {
+    /// Why the source can't be built, when it can't.
+    pub fn first_error(&self) -> Option<&str> {
         match self {
             Src::Error(e) => Some(e),
             Src::Block(v) | Src::Ordered(v) | Src::Unordered(v) | Src::Or(v, _) | Src::AtLeast(v, _) => v.iter().find_map(|s| s.first_error()),
@@ -797,17 +830,24 @@ fn split_disjunctions(s: &Src) -> Vec<Src> {
 /// Lucene's `Disjunctions.pullUp(List, function)`.
 fn pull_up_list(sources: &[Src], f: &dyn Fn(Vec<Src>) -> Src) -> Vec<Src> {
     let mut rewritten: Vec<Vec<Src>> = vec![Vec::new()];
+    // the sources in `rewritten`
+    let mut held = 0usize;
     for s in sources {
         let d = split_disjunctions(s);
+        let copies = rewritten.len() * d.len();
+        held = held * d.len() + rewritten.len() * d.iter().map(|x| x.size().0).sum::<usize>();
+        if copies > 1 && held > MAX_SOURCES {
+            return vec![Src::Error(TOO_MANY.into())];
+        }
         if d.len() == 1 {
             for l in &mut rewritten {
                 l.push(d[0].clone());
             }
         } else {
-            if rewritten.len() * d.len() > MAX_DISJUNCTION_EXPANSION {
-                return vec![Src::Error("Too many disjunctions to expand".into())];
+            if copies > MAX_DISJUNCTION_EXPANSION {
+                return vec![Src::Error(TOO_MANY.into())];
             }
-            let mut next = Vec::with_capacity(rewritten.len() * d.len());
+            let mut next = Vec::with_capacity(copies);
             for disj in &d {
                 for l in &rewritten {
                     let mut l = l.clone();
@@ -821,9 +861,14 @@ fn pull_up_list(sources: &[Src], f: &dyn Fn(Vec<Src>) -> Src) -> Vec<Src> {
     rewritten.into_iter().map(f).collect()
 }
 
-/// Lucene's `Disjunctions.pullUp(source, function)`.
-fn pull_up_one(s: &Src, f: &dyn Fn(Src) -> Src) -> Vec<Src> {
-    split_disjunctions(s).into_iter().map(f).collect()
+/// Lucene's `Disjunctions.pullUp(source, function)`; `copied` is what `f` puts beside each
+/// disjunct.
+fn pull_up_one(s: &Src, copied: Option<&Src>, f: &dyn Fn(Src) -> Src) -> Vec<Src> {
+    let d = split_disjunctions(s);
+    if d.len() > 1 && copied.is_some_and(|c| c.size().0.saturating_mul(d.len()) > MAX_SOURCES) {
+        return vec![Src::Error(TOO_MANY.into())];
+    }
+    d.into_iter().map(f).collect()
 }
 
 fn check_positions(has: bool, field: u32, s: &Searcher) -> Result<()> {

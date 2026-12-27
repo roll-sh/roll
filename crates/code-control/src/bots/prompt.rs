@@ -244,6 +244,51 @@ pub(super) fn current_instructions(bot: &BotRow, rev: i64, text: String) -> Stri
     }
 }
 
+/// One of a repo's own instruction files, as it stands on the default branch.
+enum RepoFile {
+    /// `text` is its section of a prompt.
+    Read { path: String, blob: String, text: String },
+    /// It would take the prompt past its budget.
+    TooLarge { path: String },
+}
+
+/// `paths` from the default branch's head, never from a change, in at most `budget` bytes. What
+/// isn't there, or isn't a regular file, is left out.
+async fn repo_files(code: &Code, repo: &RepoRow, paths: &[&str], mut budget: usize) -> Result<Vec<RepoFile>> {
+    let Some(head) = code.head(repo)? else { return Ok(Vec::new()) };
+    let mut files = Vec::new();
+    for path in paths {
+        let Ok(Some(f)) = code.store.read_file(&repo.id, &head, path).await else { continue };
+        if f.mode != code_store::Mode::Regular {
+            continue;
+        }
+        let path = path.to_string();
+        if f.data.len() > budget {
+            files.push(RepoFile::TooLarge { path });
+            continue;
+        }
+        budget -= f.data.len();
+        let text = format!("## {path} (the repo's default branch, {})\n\n{}", repo.default_branch, String::from_utf8_lossy(&f.data));
+        files.push(RepoFile::Read { path, blob: f.oid.to_string(), text });
+    }
+    Ok(files)
+}
+
+/// What a thread a bot starts is told of its repo (`thread.create`'s `guide`): the instructions
+/// its provider no longer reads from the checkout, from the default branch as a turn's own prompt
+/// has them. Empty when the repo has none.
+pub(crate) async fn repo_guide(code: &Code, repo: &RepoRow) -> Result<String> {
+    let files = repo_files(code, repo, &["AGENTS.md", "CLAUDE.md"], LOAD_MAX).await?;
+    let parts: Vec<String> = files
+        .into_iter()
+        .map(|f| match f {
+            RepoFile::Read { text, .. } => text,
+            RepoFile::TooLarge { path } => format!("## {path}\n\nToo large to include here: read it on the repo's default branch, {}, before you start.", repo.default_branch),
+        })
+        .collect();
+    Ok(parts.join("\n\n"))
+}
+
 /// The prompt, what it loaded (`Loaded`, §10.6), and what makes it hold untrusted text, if
 /// anything does (the first found, for the turn token's mark: "@bob's comment on acme/site#1"): a
 /// message from someone who can't summon the bot or from another bot, an outside subject (a fork's
@@ -279,6 +324,13 @@ pub(crate) async fn build(code: &Code, a: &Ask<'_>) -> Result<(String, Value, Op
              other than its bot reviewed it: roll checks that, and wakes you when the goal's issues move.",
             handle = a.bot.handle,
             owner = a.owner,
+        ));
+    } else if let Some(repo) = a.repo && a.branch.is_empty() && !agent_proto::ProviderId(a.bot.provider.clone()).leaves_checkout_config() {
+        parts.push(format!(
+            "You are @{handle}, a bot of {} on roll{role}. You run on {}, which reads a checkout's own settings, so roll gives you no checkout of {}. You have {} access through roll's tools \
+             (files, search, changes). Answer directly and use those tools as needed. When the work needs a checkout, say in one sentence that whoever manages you can choose \
+             Claude Code or Codex in @{handle}'s settings. Do not clone it yourself, claim to have run a local command or ask for a repo for unrelated work.",
+            a.owner, a.bot.provider, repo.full_name(), a.rights.permission_on(repo).map_or("no", super::level_name), handle = a.bot.handle
         ));
     } else if let Some(repo) = a.repo && a.branch.is_empty() {
         parts.push(format!(
@@ -363,26 +415,22 @@ pub(crate) async fn build(code: &Code, a: &Ask<'_>) -> Result<(String, Value, Op
         s.extend(skipped);
     }
     // The repo's own, from the default branch's head.
-    if let Some(repo) = a.repo
-        && let Some(head) = code.head(repo)?
-    {
+    if let Some(repo) = a.repo {
         let own = format!(".roll/bots/{}.md", a.bot.handle);
-        for path in ["AGENTS.md", "CLAUDE.md", own.as_str()] {
-            let Ok(Some(f)) = code.store.read_file(&repo.id, &head, path).await else { continue };
-            if f.mode != code_store::Mode::Regular {
-                continue;
-            }
-            if f.data.len() > budget {
-                if let Some(s) = loaded["skipped"].as_array_mut() {
-                    s.push(json!({ "what": path, "why": "size" }));
+        for file in repo_files(code, repo, &["AGENTS.md", "CLAUDE.md", own.as_str()], budget).await? {
+            match file {
+                RepoFile::Read { path, blob, text } => {
+                    if let Some(s) = loaded["repo_files"].as_array_mut() {
+                        s.push(json!({ "path": path, "blob": blob }));
+                    }
+                    parts.push(text);
                 }
-                continue;
+                RepoFile::TooLarge { path } => {
+                    if let Some(s) = loaded["skipped"].as_array_mut() {
+                        s.push(json!({ "what": path, "why": "size" }));
+                    }
+                }
             }
-            budget -= f.data.len();
-            if let Some(s) = loaded["repo_files"].as_array_mut() {
-                s.push(json!({ "path": path, "blob": f.oid.to_string() }));
-            }
-            parts.push(format!("## {path} (the repo's default branch, {})\n\n{}", repo.default_branch, String::from_utf8_lossy(&f.data)));
         }
     }
     // What it's about, and what was said before (fenced unless a writer said it).

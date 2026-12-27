@@ -75,7 +75,7 @@ pub async fn exchange(a: Arc<Access>, headers: &HeaderMap, f: &HashMap<String, S
         return Err(Error::OAuth("invalid_dpop_proof", "the subject token is bound to a DPoP key: send a DPoP proof made with it".into()));
     }
     let now = code_sql::now_ms();
-    match a.standing(&parent, now) {
+    match a.standing(&parent, now)? {
         Standing::Honoured => {}
         Standing::Decoy => {
             let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).map(|s| s.chars().filter(|c| !c.is_control()).take(120).collect::<String>());
@@ -130,6 +130,9 @@ pub async fn exchange(a: Arc<Access>, headers: &HeaderMap, f: &HashMap<String, S
     if !problems.is_empty() {
         return Err(invalid(problems.join("; ")));
     }
+    if get("rules").is_some() {
+        crate::never_match::check(&rules, &parent.rules).map_err(|e| invalid(e.to_string()))?;
+    }
     if !parent.rules.covers(&rules) {
         return Err(Error::OAuth("invalid_scope", "a child's rules are within the subject token's: every rule must be within one of its own".into()));
     }
@@ -140,7 +143,7 @@ pub async fn exchange(a: Arc<Access>, headers: &HeaderMap, f: &HashMap<String, S
     // A product's own cap can only bring it forward; the token policy holds it as any token.
     let end = a.within_cap(&rules, Some(end)).unwrap_or(end);
     // The policy's rate cap brings the child's limit down, never refuses it (it's within the parent's).
-    let rate = a.within_rate(parent.rate_per_minute);
+    let rate = a.within_rate(parent.rate_per_minute)?;
     a.meets_policy(&rules, Some(end), rate).map_err(|e| invalid(e.to_string()))?;
     let name = match get("name") {
         Some(n) => n,

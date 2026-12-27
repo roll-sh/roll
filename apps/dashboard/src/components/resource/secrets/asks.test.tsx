@@ -88,6 +88,6 @@ it("opens the request a mail's link names however old it is, and says so when th
   read.mockRejectedValue(new ApiError("you may not read production", 403));
   address.asked = { ask: "production:req_CLOSED" };
   show();
-  await screen.findByText("Couldn't read this request: you may not read production");
+  await screen.findByText("Couldn't read this request. You may not read production.");
   expect(document.querySelector(".sk-side")!.textContent).toBe("");
 });

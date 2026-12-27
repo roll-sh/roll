@@ -1,5 +1,5 @@
-import { colors, resolveColor, useReducedMotion } from "@roll/brand";
-import { useEffect, useRef } from "react";
+import { colors, resolveColor, useDrawing, useReducedMotion } from "@roll/brand";
+import { useRef } from "react";
 
 const WIDTH = 1600;
 const HEIGHT = 400;
@@ -36,7 +36,7 @@ export function HorizonField({ values, className }: { values: number[]; classNam
   const reduced = useReducedMotion();
   const key = values.join(",");
 
-  useEffect(() => {
+  useDrawing((guard) => {
     const canvas = canvasRef.current;
     const ctx = canvas?.getContext("2d");
     if (!canvas || !ctx) return;
@@ -60,7 +60,7 @@ export function HorizonField({ values, className }: { values: number[]; classNam
     let born = 0;
     let last = 0;
 
-    const draw = (ms: number) => {
+    const draw = guard((ms: number) => {
       raf = 0;
       if (!born) born = ms;
       // Thirty frames a second is plenty for something this slow.
@@ -132,11 +132,11 @@ export function HorizonField({ values, className }: { values: number[]; classNam
         }
       }
       if (!reduced && visible) raf = requestAnimationFrame(draw);
-    };
-    const wake = () => {
+    });
+    const wake = guard(() => {
       paint();
       if (!raf && (visible || reduced)) raf = requestAnimationFrame(draw);
-    };
+    });
 
     const onMove = (e: PointerEvent) => {
       const rect = canvas.getBoundingClientRect();

@@ -15,7 +15,9 @@
 pub mod apart;
 mod blame;
 mod checkout;
+pub use checkout::TreeDelta;
 mod db;
+mod far;
 mod fetch;
 pub use fetch::ClonePlan;
 pub mod git;
@@ -31,6 +33,7 @@ pub mod path;
 pub mod prepared;
 mod read;
 mod tree;
+pub use tree::{MAX_CHANGES_BYTES, change_bytes};
 
 pub use blame::{Blame, BlameRange, MAX_BLAME_BYTES};
 pub use git::{Kind, TreeEntry};
@@ -364,6 +367,12 @@ impl Store {
         });
         self.meta_cache.insert(key, m.clone(), size);
         Ok(Some(m))
+    }
+
+    /// How long the stored record of `id` is (0: there's none), without reading it.
+    pub fn record_bytes(&self, repo: &str, id: &ChangesetId) -> anyhow::Result<usize> {
+        let bytes = self.db.query_row("SELECT length(data) FROM changesets WHERE repo = ? AND id = ?", params![repo, &id.0[..]], |r| r.get::<_, i64>(0)).optional()?;
+        Ok(bytes.unwrap_or(0) as usize)
     }
 
     pub(crate) fn meta_or_404(&self, repo: &str, id: &ChangesetId) -> anyhow::Result<Arc<Meta>> {

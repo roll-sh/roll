@@ -103,6 +103,9 @@ pub enum Nosql {
         expires: Option<String>,
         #[arg(long)]
         read_only: bool,
+        /// Logins of its own: a new password, and none of the parent's opens it.
+        #[arg(long)]
+        own_logins: bool,
     },
     /// Re-branch from the parent (latest state or `--at`), keeping id, endpoint and credentials.
     Reset {
@@ -134,7 +137,12 @@ pub enum Nosql {
     /// List imports.
     Imports { db: String },
     /// Rotate the initial superuser's password.
-    RotatePassword { db: String },
+    RotatePassword {
+        db: String,
+        /// Of a branch: none of its parent's logins opens it any more, its other roles' included.
+        #[arg(long)]
+        own_logins: bool,
+    },
     /// Run CQL as `cqlsh -e` / `cqlsh -f` would.
     Exec {
         db: String,
@@ -615,7 +623,7 @@ pub async fn run(api: &Api, as_json: bool, cmd: Nosql) -> anyhow::Result<()> {
             print!("{}", snippets(&d, driver.as_deref()));
             return Ok(());
         }
-        Nosql::Branch { db, name, at: when, schema_only, expires: exp, read_only } => {
+        Nosql::Branch { db, name, at: when, schema_only, expires: exp, read_only, own_logins } => {
             let d = find(api, &db).await?;
             let mut b = Map::new();
             b.insert("name".into(), name.into());
@@ -626,6 +634,9 @@ pub async fn run(api: &Api, as_json: bool, cmd: Nosql) -> anyhow::Result<()> {
             put(&mut b, "expires_at", exp.map(|e| expires(&e)).transpose()?);
             if read_only {
                 b.insert("read_only".into(), true.into());
+            }
+            if own_logins {
+                b.insert("own_logins".into(), true.into());
             }
             let v = api.post(&path(&d, "/branches"), Value::Object(b)).await?;
             if !as_json {
@@ -643,6 +654,10 @@ pub async fn run(api: &Api, as_json: bool, cmd: Nosql) -> anyhow::Result<()> {
                 match t {
                     Some(t) => println!("reset {} to its parent at {t} ({})", s(&d["name"]), ago(t)),
                     None => println!("reset {} to its parent's latest state", s(&d["name"])),
+                }
+                let hidden: Vec<_> = v["masks_added"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                if !hidden.is_empty() {
+                    println!("hidden now too, as in its parent: {}", hidden.join(", "));
                 }
                 return Ok(());
             }
@@ -701,9 +716,9 @@ pub async fn run(api: &Api, as_json: bool, cmd: Nosql) -> anyhow::Result<()> {
             }
             v
         }
-        Nosql::RotatePassword { db } => {
+        Nosql::RotatePassword { db, own_logins } => {
             let d = find(api, &db).await?;
-            let v = api.post(&path(&d, "/password"), json!({})).await?;
+            let v = api.post(&path(&d, "/password"), if own_logins { json!({ "own_logins": true }) } else { json!({}) }).await?;
             if !as_json {
                 let mut merged = d.clone();
                 if v["credentials"].is_object() {

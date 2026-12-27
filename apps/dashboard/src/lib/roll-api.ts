@@ -2,6 +2,7 @@
 
 import { apiPath } from "./api-path";
 import { operatorHeaders, requestSignIn, withSession, readyToWrite } from "./code-token";
+import { askSoon, fetchRoll } from "./html-asks";
 import { forRead, inTime } from "./in-time";
 import { startEarly, viaEarly } from "./prefetch";
 import { withReauth } from "./reauth";
@@ -194,6 +195,20 @@ export function prefetchOnce(...paths: string[]) {
   for (const path of paths) startEarly(`${ROLL_API}${path}`, () => callOnce("GET", path, undefined, undefined, true), false);
 }
 
+/** What a page asks for once its code is here, asked for now: its own request takes the answer (lib/html-asks.ts). */
+export function askAhead(...paths: string[]) {
+  for (const path of paths) {
+    let url: string;
+    try {
+      url = apiUrl(path);
+    } catch {
+      // An id that isn't one: the page's own request says so.
+      continue;
+    }
+    askSoon(url, withSession({ headers: withMinSeq(path, apiHeaders()), cache: "no-store" }));
+  }
+}
+
 /** rolld couldn't be reached at all (not running, the network, CORS): the browser's own words
  *  ("Failed to fetch", "Load failed") said as what they mean. A `TypeError`, as fetch's is. */
 export class Unreachable extends TypeError {
@@ -229,7 +244,7 @@ async function sendOnce<T>(method: string, path: string, body: unknown, headers:
   const sent = body === undefined ? undefined : JSON.stringify(body);
   let res: Response;
   try {
-    res = await reaching(fetch(
+    res = await reaching(fetchRoll(
       apiUrl(path),
       withSession({
         method,

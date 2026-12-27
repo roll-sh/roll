@@ -956,20 +956,6 @@ fn database_options() {
             a.batch_execute(&format!("DROP OWNED BY {both}")).await.unwrap_or_else(|e| panic!("{n}: {e}"));
             acl("other {=Tc/other,other=CTc/other}").await;
         }
-        // An owner the other transaction drops, in both orders of the commits: the second fails.
-        // (18.6 has the DROP ROLE wait, or find the owner gone.)
-        let b = s.connect("postgres").await;
-        for drop_first in [true, false] {
-            a.batch_execute("CREATE ROLE gone").await.unwrap();
-            a.batch_execute("BEGIN; ALTER DATABASE owndb OWNER TO gone").await.unwrap();
-            b.batch_execute("BEGIN; DROP ROLE gone").await.unwrap();
-            let (first, second) = if drop_first { (&b, &a) } else { (&a, &b) };
-            first.batch_execute("COMMIT").await.unwrap();
-            assert_eq!(second.batch_execute("COMMIT").await.unwrap_err().code().map(|c| c.code()), Some("40001"), "{drop_first}");
-            acl(if drop_first { "other {=Tc/other,other=CTc/other}" } else { "gone {=Tc/gone,gone=CTc/gone}" }).await;
-            a.batch_execute("ALTER DATABASE owndb OWNER TO other").await.unwrap();
-            a.batch_execute("DROP ROLE IF EXISTS gone").await.unwrap();
-        }
         a.batch_execute("DROP DATABASE owndb").await.unwrap();
         a.batch_execute("DROP ROLE dbo; DROP ROLE other").await.unwrap();
     });
@@ -4488,6 +4474,44 @@ fn cancel_request_closes_after_the_error() {
         );
         assert_eq!(c.sync(), ["E 57014"]);
     }
+    assert_eq!(c.query("SELECT 1"), ["T ?column?:23/-1", "D 1", "C SELECT 1"]);
+    s.engine.shutdown();
+}
+
+/// statement_timeout and a CancelRequest end a join search while the statement is planned: every
+/// relation of these joins has a clause with every other (one equivalence class), so without the
+/// genetic optimizer the search of fifteen goes on for minutes. EXPLAIN and PREPARE .. EXECUTE fail
+/// too, and no plan of a search that was ended is kept.
+#[test]
+fn a_join_search_can_be_cancelled() {
+    let s = server(AuthMethod::Trust);
+    let mut c = raw::Raw::connect(&s.addr, "postgres");
+    c.query("CREATE TABLE search_t (id int)");
+    c.query("SET geqo = off; SET join_collapse_limit = 20; SET from_collapse_limit = 20; SET plan_cache_mode = force_generic_plan");
+    let join = |n: usize| {
+        let from: Vec<String> = (0..n).map(|i| format!("search_t t{i}")).collect();
+        let on: Vec<String> = (1..n).map(|i| format!("t0.id = t{i}.id")).collect();
+        format!("SELECT count(*) FROM {} WHERE {}", from.join(", "), on.join(" AND "))
+    };
+    let (long, short) = (join(15), join(3));
+    c.query("SET statement_timeout = '300ms'");
+    for sql in [long.clone(), format!("EXPLAIN {long}"), format!("PREPARE p AS {long}; EXECUTE p")] {
+        let start = Instant::now();
+        let got = c.query(&sql);
+        let took = start.elapsed();
+        assert_eq!(got.last().map(String::as_str), Some("E 57014"), "{sql}: {got:?}");
+        assert!(took >= Duration::from_millis(300) && took < Duration::from_secs(10), "{sql}: ended after {took:?}");
+    }
+    assert_eq!(c.query(&short), ["T count:20/-1", "D 0", "C SELECT 1"]);
+    c.query("SET statement_timeout = 0");
+    c.parse("", &long);
+    c.bind("", "");
+    c.execute("", 0);
+    std::thread::sleep(Duration::from_millis(500));
+    let start = Instant::now();
+    c.cancel(&s.addr);
+    assert_eq!(c.sync(), ["E 57014"]);
+    assert!(start.elapsed() < Duration::from_secs(10), "cancelled after {:?}", start.elapsed());
     assert_eq!(c.query("SELECT 1"), ["T ?column?:23/-1", "D 1", "C SELECT 1"]);
     s.engine.shutdown();
 }

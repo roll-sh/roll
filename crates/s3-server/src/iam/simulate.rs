@@ -72,7 +72,11 @@ fn context(c: &Call) -> Result<SimCtx, StsError> {
     let mut out = Vec::new();
     for (n, name) in names {
         let prefix = format!("ContextEntries.member.{n}.ContextKeyValues");
-        let values = c.p.list(&prefix)?;
+        let mut values = c.p.list(&prefix)?;
+        // As a policy's own values are read.
+        if name.eq_ignore_ascii_case("s3:authType") {
+            values.iter_mut().for_each(|v| v.make_ascii_uppercase());
+        }
         let ty = c.p.get(&format!("ContextEntries.member.{n}.ContextKeyType")).unwrap_or("string");
         const TYPES: [&str; 12] = ["string", "stringList", "numeric", "numericList", "boolean", "booleanList", "ip", "ipList", "binary", "binaryList", "date", "dateList"];
         if !TYPES.contains(&ty) {

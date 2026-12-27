@@ -518,12 +518,12 @@ impl Search {
     }
 
     /// Unloads every cluster still loaded here (flushing it and giving its lease back),
-    /// accounts usage and makes the WAL durable, then stops the REST listener.
-    pub async fn shutdown(&self) {
-        if let Err(e) = self.control.shutdown_within(SHUTDOWN).await {
-            tracing::warn!(error = %e, "search shutdown");
-        }
+    /// accounts usage and makes the WAL durable, then stops the REST listener. Within `limit`:
+    /// what isn't unloaded shortly before is dropped, its writes are in the WAL.
+    pub async fn shutdown(&self, limit: Duration) -> anyhow::Result<()> {
+        let r = self.control.shutdown_within(limit.saturating_sub(Duration::from_secs(4)).min(SHUTDOWN)).await;
         self.stop.trigger();
+        r
     }
 }
 
@@ -877,8 +877,8 @@ pub fn streams_for_search(broker: Arc<stream_broker::Broker>, routes: Arc<std::s
         let read = roll_auth::scope::Action::Read;
         match maker.strip_prefix(search_control::alerts::OPERATOR_TOKEN) {
             _ if maker == search_control::remotes::OPERATOR => true,
-            Some(grant) => access.grant_reaches(grant, "streams", "stream", stream, read),
-            None => access.person_reaches(maker, "streams", "stream", stream, read),
+            Some(grant) => access.grant_reaches(grant, "streams", "stream", stream, read).unwrap_or(false),
+            None => access.person_reaches(maker, "streams", "stream", stream, read).unwrap_or(false),
         }
     });
     // At link time, the caller's own read of the topic as the gate would decide it: the token's
@@ -977,8 +977,8 @@ impl search_control::roll_postgres::Databases for PostgresForSearch {
         let (access, maker, project) = (self.access.clone(), maker.to_string(), project.to_string());
         tokio::task::spawn_blocking(move || match maker.strip_prefix(search_control::alerts::OPERATOR_TOKEN) {
             _ if maker == search_control::remotes::OPERATOR => true,
-            Some(grant) => access.grant_reaches(grant, "postgres", "postgres-project", &project, reveal),
-            None => access.person_reaches(&maker, "postgres", "postgres-project", &project, reveal),
+            Some(grant) => access.grant_reaches(grant, "postgres", "postgres-project", &project, reveal).unwrap_or(false),
+            None => access.person_reaches(&maker, "postgres", "postgres-project", &project, reveal).unwrap_or(false),
         })
         .await
         .unwrap_or(false)

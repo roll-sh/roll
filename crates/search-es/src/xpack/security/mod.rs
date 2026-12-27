@@ -259,12 +259,12 @@ impl Principal {
 /// Security's configuration (internal users, roles, mappings).
 const SECURITY_FAMILIES: [&str; 2] = ["security.", "opendistro_security."];
 
-/// A point-in-time branch's stored state (`branch`, as its parent was at that point) with its
-/// parent's security as it is now (`current`, the parent's latest stored state): every key
-/// revoked, token invalidated, user deleted or password changed since that point stays so on
-/// the branch, which only takes the data back in time. Both are the JSON documents a cluster
-/// saves; the answer is one too.
-pub fn adopt_current_security(branch: &[u8], current: &[u8], dialect: crate::cluster::Dialect, now_ms: i64) -> anyhow::Result<Vec<u8>> {
+/// A branch's stored state (`branch`, as its parent was when it was copied, or at the point it was
+/// made for) with its parent's security as it is now (`current`, the parent's latest stored state):
+/// every key revoked, token invalidated, user deleted or password changed since stays so on the
+/// branch, which only takes the data back in time. Both are the JSON documents a cluster saves; the
+/// answer is one too, or `None` when their security is the same.
+pub fn adopt_current_security(branch: &[u8], current: &[u8], dialect: crate::cluster::Dialect, now_ms: i64) -> anyhow::Result<Option<Vec<u8>>> {
     let read = |b: &[u8]| -> anyhow::Result<crate::meta::ClusterState> {
         let v = crate::json::parse(b).map_err(|e| anyhow::anyhow!("corrupt cluster state: {e}"))?.unwrap_or(Value::Null);
         crate::meta::ClusterState::from_json_in(&v, dialect).map_err(|e| anyhow::anyhow!("corrupt cluster state: {}", e.reason()))
@@ -275,13 +275,16 @@ pub fn adopt_current_security(branch: &[u8], current: &[u8], dialect: crate::clu
     let mut families: Vec<String> = st.metadata.xpack.family_names().chain(now.metadata.xpack.family_names()).filter(|f| is_security(f)).cloned().collect();
     families.sort();
     families.dedup();
+    if families.iter().all(|f| st.metadata.xpack.iter(f).eq(now.metadata.xpack.iter(f))) {
+        return Ok(None);
+    }
     for f in &families {
         crate::xpack::store::clear(&mut st, f);
         for (id, v) in now.metadata.xpack.iter(f) {
             crate::xpack::store::put(&mut st, f, id, v.clone(), now_ms).map_err(|e| anyhow::anyhow!("{}", e.reason()))?;
         }
     }
-    Ok(st.to_json().to_json().into_bytes())
+    Ok(Some(st.to_json().to_json().into_bytes()))
 }
 
 /// The cluster id a browser key of a stored state (a deleted cluster's) was made for, from its

@@ -43,7 +43,7 @@ pub(crate) fn heredocs(line: &str) -> Result<Vec<Heredoc>, String> {
     if !line.contains("<<") {
         return Ok(Vec::new());
     }
-    let Ok(words) = Lex::words(line, true, true) else { return Ok(Vec::new()) };
+    let Ok(words) = Lex::words(line, true, true)? else { return Ok(Vec::new()) };
     let mut out = Vec::new();
     for word in words {
         out.extend(parse(&word)?);
@@ -64,11 +64,11 @@ fn parse(word: &str) -> Result<Option<Heredoc>, String> {
         return Ok(None);
     }
     let fail = || format!("a heredoc BuildKit can't read: {word}");
-    let words = Lex::words(rest, false, false).map_err(|_| fail())?;
+    let words = Lex::words(rest, false, false)?.map_err(|_| fail())?;
     if words.len() != 1 {
         return Ok(None);
     }
-    if Lex::words(rest, true, false).map_err(|_| fail())?.len() != 1 {
+    if Lex::words(rest, true, false)?.map_err(|_| fail())?.len() != 1 {
         return Err(fail());
     }
     Ok(words.into_iter().next().map(|end| Heredoc { end, chomp }))
@@ -80,10 +80,15 @@ fn parse(word: &str) -> Result<Option<Heredoc>, String> {
 struct Lex {
     chars: Vec<char>,
     at: usize,
+    /// How many `${…}` it's inside of.
+    depth: usize,
     raw_quotes: bool,
     raw_escapes: bool,
     buf: String,
 }
+
+/// The most `${…}` inside one another in a line that can open a heredoc.
+const MAX_DEPTH: usize = 32;
 
 /// A failure to lex (an unclosed quote or `${`, a bad substitution).
 struct Bad;
@@ -95,10 +100,15 @@ struct Words {
 }
 
 impl Lex {
-    /// `ProcessWords`.
-    fn words(text: &str, raw_quotes: bool, raw_escapes: bool) -> Result<Vec<String>, Bad> {
-        let mut lex = Lex { chars: text.chars().collect(), at: 0, raw_quotes, raw_escapes, buf: String::new() };
-        lex.stop_on(None, raw_escapes, false).map(|(_, words)| words)
+    /// `ProcessWords`. The outer error is a line roll doesn't read, so refuses.
+    fn words(text: &str, raw_quotes: bool, raw_escapes: bool) -> Result<Result<Vec<String>, Bad>, String> {
+        let mut lex = Lex { chars: text.chars().collect(), at: 0, depth: 0, raw_quotes, raw_escapes, buf: String::new() };
+        let words = lex.stop_on(None, raw_escapes, false).map(|(_, words)| words);
+        // Nothing else ends past the limit: any other failure stops at a depth within it.
+        if lex.depth > MAX_DEPTH {
+            return Err(format!("a line with a heredoc and more than {MAX_DEPTH} ${{…}} inside one another: roll doesn't read it"));
+        }
+        Ok(words)
     }
 
     fn peek(&self) -> Option<char> {
@@ -264,6 +274,16 @@ impl Lex {
 
     /// `processDollar` with every variable unset: the reference as written.
     fn dollar(&mut self) -> Result<String, Bad> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return Err(Bad);
+        }
+        let out = self.reference()?;
+        self.depth -= 1;
+        Ok(out)
+    }
+
+    fn reference(&mut self) -> Result<String, Bad> {
         self.next();
         if self.peek() != Some('{') {
             let name = self.name();
@@ -362,6 +382,11 @@ mod tests {
         for none in ["RUN echo $((1<<20))", "RUN echo '<<E'", "RUN echo <<", "RUN <<''", "RUN <<E 'x", "RUN x<<E"] {
             assert_eq!(ends(none), [], "{none}");
         }
+        // `${…}` inside one another, up to a limit; past it the line is refused, never read as
+        // one without heredocs.
+        let nested = |n: usize| heredocs(&format!("RUN <<E {}x{}", "${a:-".repeat(n), "}".repeat(n))).map(|d| d.len());
+        assert_eq!(nested(MAX_DEPTH), Ok(1));
+        assert!(nested(MAX_DEPTH + 1).is_err());
         // A `${…}` clears what its word held before it.
         assert_eq!(ends("RUN 1<<E${a:-b}"), []);
         assert!(can_contain("run --mount=type=cache,target=/x <<E") && can_contain("ONBUILD  COPY <<E /x"));

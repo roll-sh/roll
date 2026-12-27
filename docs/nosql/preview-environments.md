@@ -56,6 +56,9 @@ roll nosql branch app-prod --name pr-482 --schema-only             # schema and 
   and datacenter and rack names all come from the parent. The application changes only its
   contact point: `pr-482-<id>.nosql.<domain>:9042`. A driver configured with
   `localDc = "us-east-1"` works unchanged.
+- **Or logins of its own.** `--own-logins` gives the branch a new superuser password, and its other
+  roles have none until you give them one (`roll nosql rotate-password pr-482 --own-logins` does it
+  later). Roll previews' branches have their own.
 - **Stable endpoint.** `roll nosql reset pr-482` re-branches from the parent's latest state, or
   from `--at`, while keeping the branch id, endpoint and credentials. A preview deployment
   never needs new config.
@@ -75,9 +78,11 @@ roll nosql branch app-prod --name pr-482 --schema-only             # schema and 
   those columns rewritten would: filters and indexes compare the masked values (looking up a
   real address finds nothing), a table or view whose primary key has a masked column can't be
   read, and a masked column can't be in an `IF`. Mask a table's other columns, not its keys. Policies are set once on the parent and inherited by its
-  branches, so nobody forgets them.
+  branches, so nobody forgets them. A reset adds what the parent hides by then to what the branch hides
+  itself, and takes no mask off: a column both name gets a mask that hides what both hide.
 - **Read-only branches.** A branch can be marked read-only for safe production debugging.
-  Writes return `Unauthorized` with a clear message.
+  Writes return `Unauthorized` with a clear message, and `AccessDeniedException` through the
+  DynamoDB-compatible API. Items past their time to live are still removed.
 
 ## Review migrations
 
@@ -91,9 +96,9 @@ roll nosql branch app-prod --name pr-482 --schema-only             # schema and 
 
 ## Local development and CI
 
-- **Docker image.** `roll/nosql` is a drop-in for `cassandra:5.0` and `scylladb/scylla`:
+- **Docker image.** `ghcr.io/roll-sh/roll-nosql` is a drop-in for `cassandra:5.0` and `scylladb/scylla`:
   - It starts in well under a second. Cassandra takes about 30 s and ScyllaDB about 10 s.
-  - It listens on 9042, 19042, 8000 (Alternator) and 10000 (REST).
+  - It listens on 9042, 19042, 8000 (Alternator) and, inside the container only, 10000 (REST).
   - It honours the images' environment variables (`CASSANDRA_CLUSTER_NAME`, `CASSANDRA_DC`,
     `CASSANDRA_RACK`, `CASSANDRA_ENDPOINT_SNITCH`) and ScyllaDB's flags (`--smp`,
     `--developer-mode`, `--overprovisioned`, `--alternator-port`).

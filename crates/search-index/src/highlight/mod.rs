@@ -148,6 +148,60 @@ pub struct HighlightOptions {
     /// phrase highlights as one span. Elasticsearch turns it off for `require_field_match:
     /// false` and for queries the matches API can't serve (knn, nested, joins, runtime fields).
     pub weight_matches: bool,
+    /// The steps finding the field's phrases and spans may take in one hit ([`Steps`],
+    /// [`MATCH_STEPS`]).
+    pub match_steps: u64,
+    /// Past `match_steps`: an error of kind [`OVER_STEPS`] instead of a field whose phrases and
+    /// spans aren't marked.
+    pub fail_over_steps: bool,
+}
+
+/// [`HighlightOptions::match_steps`] by default.
+pub const MATCH_STEPS: u64 = 2_000_000;
+
+/// The kind of the error [`HighlightOptions::fail_over_steps`] asks for.
+pub const OVER_STEPS: &str = "roll_highlight_limit";
+
+/// What is left of one field's [`HighlightOptions::match_steps`]: one count for all its phrases
+/// and whole span trees, taken from before the work it stands for.
+#[derive(Debug)]
+pub struct Steps {
+    left: u64,
+    over: bool,
+}
+
+impl Default for Steps {
+    fn default() -> Steps {
+        Steps { left: MATCH_STEPS, over: false }
+    }
+}
+
+impl Steps {
+    pub fn new(opts: &HighlightOptions) -> Steps {
+        Steps { left: opts.match_steps, over: false }
+    }
+
+    /// Takes `n` steps: `None` when they aren't left, and from then on.
+    pub fn take(&mut self, n: usize) -> Option<()> {
+        match self.left.checked_sub(n as u64) {
+            Some(left) if !self.over => {
+                self.left = left;
+                Some(())
+            }
+            _ => {
+                self.over = true;
+                None
+            }
+        }
+    }
+
+    /// The error of a field past its steps, when the caller wants one.
+    fn check(&self, opts: &HighlightOptions) -> Result<()> {
+        if self.over && opts.fail_over_steps {
+            return Err(Error::es(OVER_STEPS, "highlighting the field takes too many steps", 400));
+        }
+        Ok(())
+    }
 }
 
 impl HighlightOptions {
@@ -198,6 +252,8 @@ impl Default for HighlightOptions {
             doc_id: String::new(),
             index_name: String::new(),
             weight_matches: true,
+            match_steps: MATCH_STEPS,
+            fail_over_steps: false,
         }
     }
 }
@@ -286,6 +342,7 @@ impl HighlightTerms {
         struct V<'a> {
             fields: Option<&'a [u32]>,
             out: HighlightTerms,
+            phrases: HashSet<(PhraseSlots, u32)>,
         }
         impl V<'_> {
             fn ok(&self, f: u32) -> bool {
@@ -309,7 +366,8 @@ impl HighlightTerms {
                 }
             }
             fn phrase(&mut self, field: u32, slots: &[(u32, Vec<Vec<u8>>)], slop: u32) {
-                if self.ok(field) {
+                // An equal phrase marks nothing the first one doesn't.
+                if self.ok(field) && self.phrases.insert((slots.to_vec(), slop)) {
                     self.out.phrases.push((slots.to_vec(), slop));
                 }
             }
@@ -325,7 +383,7 @@ impl HighlightTerms {
                 }
             }
         }
-        let mut v = V { fields, out: HighlightTerms::default() };
+        let mut v = V { fields, out: HighlightTerms::default(), phrases: HashSet::new() };
         query.visit(&mut v);
         v.out
     }
@@ -334,13 +392,14 @@ impl HighlightTerms {
         self.terms.is_empty() && self.multi.is_empty() && self.interval_multi.is_empty() && self.phrases.is_empty() && self.spans.is_empty()
     }
 
-    /// The (position, term) occurrences of the span queries' matches in `tokens`.
-    pub fn span_leaves(&self, tokens: &[HlToken]) -> HashSet<(u32, Vec<u8>)> {
+    /// The (position, term) occurrences of the span queries' matches in `tokens`; `None` past
+    /// the field's steps.
+    pub fn span_leaves<'t>(&self, tokens: &'t [HlToken], steps: &mut Steps) -> Option<HashSet<(u32, &'t [u8])>> {
         let mut out = HashSet::new();
         for n in &self.spans {
-            out.extend(spans::leaves(n, tokens));
+            out.extend(spans::leaves(n, tokens, steps)?);
         }
-        out
+        Some(out)
     }
 }
 
@@ -401,7 +460,9 @@ pub fn analyze(values: &[&str], analyzer: Option<&Analyzer>, limit: Option<usize
 /// `analysis`: offsets come from re-analysis (no offsets in postings or term vectors), where
 /// Lucene's unified highlighter indexes only the tokens of terms the query extracts — so a
 /// `span_not` exclude whose terms the query reads nowhere else excludes nothing.
-pub fn find_matches(tokens: &[HlToken], q: &HighlightTerms, weight_matches: bool, analysis: bool) -> Vec<HlMatch> {
+///
+/// Past the field's `steps` its phrases and spans aren't marked, only its single terms.
+pub fn find_matches(tokens: &[HlToken], q: &HighlightTerms, weight_matches: bool, analysis: bool, steps: &mut Steps) -> Vec<HlMatch> {
     let mut out = Vec::new();
     for t in tokens {
         if q.terms.contains(&t.term) {
@@ -411,18 +472,40 @@ pub fn find_matches(tokens: &[HlToken], q: &HighlightTerms, weight_matches: bool
             out.push(HlMatch { start: t.start, end: t.end, key: format!("\u{0}multi{i}").into_bytes() });
         }
     }
+    let single = out.len();
+    if phrase_and_span_matches(tokens, q, weight_matches, analysis, steps, &mut out).is_none() {
+        out.truncate(single);
+    }
+    out.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
+    out.dedup_by(|a, b| a.start == b.start && a.end == b.end);
+    out
+}
+
+/// The phrases' and span queries' part of [`find_matches`], added to `out`; `None` past the
+/// field's steps.
+fn phrase_and_span_matches(tokens: &[HlToken], q: &HighlightTerms, weight_matches: bool, analysis: bool, steps: &mut Steps, out: &mut Vec<HlMatch>) -> Option<()> {
+    // The tokens by start offset (some analyses emit them out of order), for a phrase's terms
+    // one by one.
+    let mut by_start: Vec<&HlToken> = Vec::new();
+    if !weight_matches && !q.phrases.is_empty() {
+        by_start.extend(tokens);
+        by_start.sort_by_key(|t| t.start);
+    }
     for (pi, (slots, slop)) in q.phrases.iter().enumerate() {
         if slots.is_empty() {
             continue;
         }
         let key = format!("\u{0}phrase{pi}").into_bytes();
-        for (lo, hi) in phrase_match_offsets(tokens, slots, *slop) {
+        let words = phrase_words(slots);
+        for (lo, hi) in phrase_match_offsets(tokens, slots, *slop, &words, steps)? {
             if weight_matches {
                 out.push(HlMatch { start: lo, end: hi, key: key.clone() });
                 continue;
             }
             // Lucene's `PhraseHelper`: the phrase's terms inside the match, one by one.
-            for t in tokens.iter().filter(|t| t.start >= lo && t.end <= hi && slots.iter().any(|(_, ts)| ts.contains(&t.term))) {
+            let inside = &by_start[by_start.partition_point(|t| t.start < lo)..by_start.partition_point(|t| t.start <= hi)];
+            steps.take(inside.len())?;
+            for t in inside.iter().filter(|t| t.end <= hi && words.contains(t.term.as_slice())) {
                 out.push(HlMatch { start: t.start, end: t.end, key: t.term.clone() });
             }
         }
@@ -446,37 +529,43 @@ pub fn find_matches(tokens: &[HlToken], q: &HighlightTerms, weight_matches: bool
         } else {
             tokens
         };
-        let leaves = q.span_leaves(tokens);
-        for t in tokens.iter().filter(|t| leaves.contains(&(t.position, t.term.clone()))) {
+        let leaves = q.span_leaves(tokens, steps)?;
+        for t in tokens.iter().filter(|t| leaves.contains(&(t.position, t.term.as_slice()))) {
             out.push(HlMatch { start: t.start, end: t.end, key: t.term.clone() });
         }
     }
-    out.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
-    out.dedup_by(|a, b| a.start == b.start && a.end == b.end);
-    out
+    Some(())
+}
+
+/// Every term a phrase accepts in some slot.
+fn phrase_words(slots: &PhraseSlots) -> HashSet<&[u8]> {
+    slots.iter().flat_map(|(_, ts)| ts.iter().map(Vec::as_slice)).collect()
 }
 
 /// The offsets of every match of a phrase (Lucene's weight matches: one interval per match,
 /// from the first matched term's start to the last one's end). Matches come from the
 /// engine's own exact / sloppy phrase matcher, so a sloppy match spans all slots within the
-/// slop together and no token serves two slots, as in the index.
-fn phrase_match_offsets(tokens: &[HlToken], slots: &PhraseSlots, slop: u32) -> Vec<(u32, u32)> {
+/// slop together and no token serves two slots, as in the index. `words` are the phrase's terms;
+/// `None` past the field's `steps`.
+fn phrase_match_offsets(tokens: &[HlToken], slots: &PhraseSlots, slop: u32, words: &HashSet<&[u8]>, steps: &mut Steps) -> Option<Vec<(u32, u32)>> {
     let mut mslots = Vec::with_capacity(slots.len());
     for (rel, terms) in slots {
         let mut positions: Vec<u32> = tokens.iter().filter(|t| terms.contains(&t.term)).map(|t| t.position).collect();
         if positions.is_empty() {
-            return Vec::new();
+            return Some(Vec::new());
         }
+        steps.take(positions.len())?;
         positions.sort_unstable();
         mslots.push((terms.clone(), *rel as i64, positions));
     }
     let matches = crate::query::phrase::memory_phrase_matches(mslots, slop);
     if matches.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
     }
     // Offsets of the phrase's tokens at a position: the first start and the last end.
-    let in_phrase = |t: &HlToken| slots.iter().any(|(_, ts)| ts.contains(&t.term));
-    let at = |p: u32| tokens.iter().filter(move |t| t.position == p && in_phrase(t));
+    let mut by_position: Vec<&HlToken> = tokens.iter().filter(|t| words.contains(t.term.as_slice())).collect();
+    by_position.sort_by_key(|t| t.position);
+    let at = |p: u32| by_position[by_position.partition_point(|t| t.position < p)..].iter().take_while(move |t| t.position == p);
     let mut out = Vec::with_capacity(matches.len());
     for (s, e) in matches {
         let (Some(lo), Some(hi)) = (at(s).map(|t| t.start).min(), at(e).map(|t| t.end).max()) else { continue };
@@ -484,7 +573,7 @@ fn phrase_match_offsets(tokens: &[HlToken], slots: &PhraseSlots, slop: u32) -> V
             out.push((lo, hi));
         }
     }
-    out
+    Some(out)
 }
 
 /// Highlights one field of one doc; returns the fragments (empty: no highlight).
@@ -613,5 +702,58 @@ mod opensearch_offset_tests {
         // Untokenized fields are never re-analyzed.
         o.tokenized = false;
         assert!(opensearch_limited(&["0123456789abcdef"], None, &terms, &o).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod match_step_tests {
+    use std::sync::Arc;
+
+    use search_analysis::Analysis;
+
+    use super::*;
+    use crate::query::{BooleanQuery, PhraseQuery, SpanNode, SpanQuery, TermQuery};
+
+    const TEXT: &str = "a quick brown fox ran";
+
+    fn word(w: &str) -> Vec<u8> {
+        w.as_bytes().to_vec()
+    }
+
+    fn marked(kind: HighlighterType, q: QueryRef, match_steps: u64, fail_over_steps: bool) -> Result<Vec<String>> {
+        let analyzer = Analysis::global().analyzer("standard").unwrap();
+        let q: QueryRef = Arc::new(BooleanQuery::new().should(q).should(Arc::new(TermQuery::new(0, b"ran".to_vec()))));
+        let opts = HighlightOptions { kind, number_of_fragments: 0, term_vectors_with_offsets: true, match_steps, fail_over_steps, ..Default::default() };
+        highlight(&q, &[TEXT], Some(&analyzer), 0, &opts)
+    }
+
+    #[test]
+    fn a_field_past_its_steps_keeps_its_single_terms() {
+        let term = |w: &str| SpanNode::Term { field: 0, term: word(w) };
+        for in_order in [true, false] {
+            let near = SpanNode::Near { clauses: vec![term("quick"), term("fox")], slop: 1, in_order };
+            let near = || -> QueryRef { Arc::new(SpanQuery::new(near.clone()).unwrap()) };
+            for kind in [HighlighterType::Unified, HighlighterType::Plain] {
+                assert_eq!(marked(kind, near(), MATCH_STEPS, true).unwrap(), ["a <em>quick</em> brown <em>fox</em> <em>ran</em>"]);
+                assert_eq!(marked(kind, near(), 9, false).unwrap(), ["a quick brown fox <em>ran</em>"]);
+                assert_eq!(marked(kind, near(), 9, true).unwrap_err().kind(), OVER_STEPS);
+            }
+        }
+        let phrase = || -> QueryRef { Arc::new(PhraseQuery::new(0, vec![word("quick"), word("brown")], 0)) };
+        for (kind, whole) in [
+            (HighlighterType::Unified, "a <em>quick brown</em> fox <em>ran</em>"),
+            (HighlighterType::Plain, "a <em>quick</em> <em>brown</em> fox <em>ran</em>"),
+            (HighlighterType::Fvh, "a <em>quick brown</em> fox <em>ran</em>"),
+        ] {
+            assert_eq!(marked(kind, phrase(), MATCH_STEPS, true).unwrap(), [whole]);
+            assert_eq!(marked(kind, phrase(), 1, true).unwrap_err().kind(), OVER_STEPS);
+        }
+    }
+
+    #[test]
+    fn an_equal_phrase_is_kept_once() {
+        let phrase = |slop| -> QueryRef { Arc::new(PhraseQuery::new(0, vec![word("quick"), word("brown")], slop)) };
+        let q: QueryRef = Arc::new(BooleanQuery::new().should(phrase(0)).should(phrase(0)).should(phrase(1)));
+        assert_eq!(HighlightTerms::of(&q, None).phrases.len(), 2);
     }
 }

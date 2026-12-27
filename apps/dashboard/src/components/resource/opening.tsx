@@ -81,6 +81,15 @@ function under(x: number, y: number) {
   else card?.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
 }
 
+/** What a page stands on. First in it, so it's back at the top before its places go to what the address names and before anything is measured. */
+function Ground({ anew }: { anew: boolean }) {
+  const at = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (anew) for (const el of at.current!.parentElement!.querySelectorAll(".rp-body, .rp-body *")) if (el.scrollTop) el.scrollTop = 0;
+  }, [anew]);
+  return <div className="rp-ground" ref={at} />;
+}
+
 type Props = {
   id: string;
   /** Open, or on its way in or out. Otherwise it's drawn out of sight, ready to be. */
@@ -88,6 +97,8 @@ type Props = {
   closing: boolean;
   /** Nothing moves: it came with the address, or whoever looks asked for that. */
   still: boolean;
+  /** Opened from the canvas, so it starts at the top wherever it was left. */
+  anew: boolean;
   /** Its page is there, and not just its top row. */
   drawn: boolean;
   done: () => void;
@@ -97,7 +108,7 @@ type Props = {
  * A card that has grown into its page. It opens out of the card and closes back into it, and turns round
  * wherever it is. It can be used from its first frame: a press, a key or the wheel ends the movement.
  */
-export const Opened = memo(function Opened({ id, up, closing, still, drawn, done, children }: Props) {
+export const Opened = memo(function Opened({ id, up, closing, still, anew, drawn, done, children }: Props) {
   const root = useRef<HTMLDivElement>(null);
   const at = useRef<At>({ move: 0, seen: 0, ground: 0 });
   const last = useRef<{ chart?: Element }>({});
@@ -178,7 +189,7 @@ export const Opened = memo(function Opened({ id, up, closing, still, drawn, done
   return (
     // Laid out ahead, a field in it that focuses itself would take what somebody types on the open page.
     <div className="rp-page" ref={root} tabIndex={-1} data-page={id} data-off={!up || undefined} inert={!up}>
-      <div className="rp-ground" />
+      <Ground anew={anew} />
       <svg className="rp-frame" aria-hidden>
         <rect rx="12" />
       </svg>

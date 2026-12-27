@@ -36,6 +36,14 @@ pub const ENTITY_TOO_LARGE: &str = "EntityTooLarge";
 pub const FOLDER_PLACEHOLDER: &str = ".emptyFolderPlaceholder";
 /// The `state` row holding the deployment's API key (64 hex digits).
 pub const KEY_STATE: &str = "storage_api_key";
+/// The `state` row holding since when upload links have a key of their own (Unix milliseconds)
+/// ([`Store::ensure_upload_key`]).
+const UPLOAD_KEY_STATE: &str = "storage_api_upload_key_since";
+/// How long a signed upload link lasts, in seconds (Supabase's default).
+pub const UPLOAD_LINK_S: i64 = 2 * 3600;
+/// How long after [`UPLOAD_KEY_STATE`] links are still signed with the key they had before: while a
+/// release goes on, a node of the version before may answer for one, and knows no other key.
+const UPLOAD_KEY_WAITS_MS: i64 = 3_600_000;
 const SEAL_KID: u32 = 1;
 /// Most providers a project may trust.
 pub const MAX_OIDC_PROVIDERS: usize = 10;
@@ -417,6 +425,9 @@ impl std::fmt::Debug for AuthUpdate {
 /// Years an API key lasts (Supabase's are ten).
 const KEY_YEARS: i64 = 10;
 
+/// What [`Store::api_url_key`] is derived with.
+const URL_KEY: &[u8] = b"roll storage api signed urls v1";
+
 fn hmac32(key: &[u8], label: &[u8]) -> [u8; 32] {
     use roll_crypto::hmac::{Hmac, Mac};
     let mut m = <Hmac<roll_crypto::sha2::Sha256> as Mac>::new_from_slice(key).expect("HMAC takes any key length");
@@ -470,6 +481,12 @@ fn check_oidc(list: &[OidcProvider]) -> Result<()> {
     Ok(())
 }
 
+/// What upload links are signed with, and what else opens one ([`Store::api_upload_keys`]).
+pub struct UploadKeys {
+    pub signs: [u8; 32],
+    pub also: Option<[u8; 32]>,
+}
+
 impl Store {
     /// The deployment's API key, created on first use.
     async fn api_master(&self) -> Result<[u8; 32]> {
@@ -491,10 +508,49 @@ impl Store {
         self.read(read_master)?.ok_or_else(|| StoreError::internal("the storage API key vanished"))
     }
 
-    /// The key signed URLs of the developer API are signed with (HS256), derived from the
-    /// deployment's API key.
+    /// The key the developer API's download links are signed with (HS256), derived from the
+    /// deployment's API key. The CDN's Worker checks them with it. Upload links have another
+    /// ([`Store::api_upload_keys`]).
     pub async fn api_url_key(&self) -> Result<[u8; 32]> {
-        Ok(hmac32(&self.api_master().await?, b"roll storage api signed urls v1"))
+        Ok(hmac32(&self.api_master().await?, URL_KEY))
+    }
+
+    /// Notes since when upload links have a key of their own: when a version that knows it first
+    /// takes over from one that doesn't, or from nobody. Another start, another node or a takeover
+    /// changes nothing, unless the version before ran again in between: it signed links with the
+    /// key it knows. The first write there is, so the log can still tell if it doesn't happen.
+    pub(crate) async fn ensure_upload_key(&self) -> Result<()> {
+        if self.log.before >= crate::log::KNOWS && self.upload_key_since()?.is_some() {
+            return Ok(());
+        }
+        let now = self.now();
+        self.write(|c| {
+            c.execute("INSERT INTO state (k, v) VALUES (?1, ?2) ON CONFLICT (k) DO UPDATE SET v = excluded.v", params![UPLOAD_KEY_STATE, now.to_string()])?;
+            Ok(())
+        })
+        .await
+    }
+
+    fn upload_key_since(&self) -> Result<Option<i64>> {
+        let v: Option<String> = self.read(|c| Ok(c.prepare_cached("SELECT v FROM state WHERE k = ?1")?.query_row([UPLOAD_KEY_STATE], |r| r.get(0)).optional()?))?;
+        Ok(v.and_then(|v| v.parse().ok()))
+    }
+
+    /// The keys of the developer API's upload links. They have one of their own, which never leaves
+    /// roll: [`Store::api_url_key`] is the CDN's Worker's too, which only opens downloads. That one
+    /// signed uploads before, so for an hour after the change it still does, and opens them for as
+    /// long as the last of those lasts.
+    pub async fn api_upload_keys(&self) -> Result<UploadKeys> {
+        let master = self.api_master().await?;
+        let (own, before) = (hmac32(&master, b"roll storage api signed uploads v1"), hmac32(&master, URL_KEY));
+        // One noted far ahead is from a clock that was wrong, and counts as long ago; servers' clocks
+        // differ by less.
+        let past = self.upload_key_since()?.map(|since| self.now().saturating_sub(since)).filter(|p| *p > -UPLOAD_KEY_WAITS_MS).unwrap_or(i64::MAX);
+        Ok(if past < UPLOAD_KEY_WAITS_MS {
+            UploadKeys { signs: before, also: Some(own) }
+        } else {
+            UploadKeys { signs: own, also: (past < UPLOAD_KEY_WAITS_MS + UPLOAD_LINK_S * 1000).then_some(before) }
+        })
     }
 
     fn keys_key(master: &[u8; 32]) -> [u8; 32] {

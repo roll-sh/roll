@@ -11,9 +11,10 @@ use sqlite_server::{Caller, Databases, Refused, Server};
 use sqlite_store::Store;
 use sqlite_worker::{Awake, Db, PAGE, Pool, Who};
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tenant_control::{Catalog, Control, Database, Error, Fut, Payer, Result, Usage, Used, count};
 use tenant_log::At;
 use tokio::sync::Notify;
@@ -24,6 +25,9 @@ pub const IDLE: Duration = Duration::from_secs(10);
 /// How long its process stays after its last request, at most: it holds SQLite's memory, and another
 /// is forked in milliseconds.
 const PROCESS_IDLE: Duration = Duration::from_secs(3);
+/// How often it's asked who pays for a database that is in use: an account may change its plan.
+const PAYERS: Duration = Duration::from_secs(60);
+
 /// The lease of a database (docs/code/cluster.md).
 fn db_key(id: &str) -> String {
     tenant_control::lease_key(crate::PRODUCT, id)
@@ -40,8 +44,12 @@ struct Open {
     db: Arc<Db>,
     /// Told of each request.
     asked: Arc<Notify>,
-    /// As found when it was opened.
+    /// Where its data is ([`Database::tenant`]). A restore puts it elsewhere.
+    tenant: String,
+    /// As found when it was opened, and by a request about every [`PAYERS`] since.
     payer: Arc<Payer>,
+    /// When it's to be found again.
+    payer_until: Instant,
     /// What [`Engine::lease`] said when it was opened.
     lease: i64,
 }
@@ -81,21 +89,45 @@ impl Engine {
         let _ = self.control.set(Arc::downgrade(control));
     }
 
-    /// Who pays for database `id`. Looked up when it's opened, and by the requests that come before it is.
+    /// Who pays for database `id`. Looked up when it's opened, by the requests that come before it is, and by one now and then
+    /// while it's in use.
     fn payer(&self, id: &str) -> Arc<Payer> {
-        if let Some(p) = self.look(id, |o| Some(o.payer.clone())) {
-            return p;
-        }
-        match self.control.get().and_then(Weak::upgrade) {
-            Some(c) => Arc::new(c.payer(id)),
-            None => Arc::new(Payer { account: id.to_string(), percent: 100 }),
+        let control = self.control.get().and_then(Weak::upgrade);
+        let now = Instant::now();
+        let known = self.look(id, |o| {
+            // (By one request: the others go on with what is known.)
+            let again = o.payer_until <= now;
+            if again {
+                o.payer_until = now + PAYERS;
+            }
+            Some((o.payer.clone(), again))
+        });
+        match (known, control) {
+            (Some((payer, true)), Some(c)) => match c.find_payer(id) {
+                Ok(new) if new != *payer => {
+                    let new = Arc::new(new);
+                    self.look(id, |o| {
+                        o.payer = new.clone();
+                        o.db.counts_for(who(id, &new));
+                        Some(())
+                    });
+                    new
+                }
+                Ok(_) => payer,
+                Err(e) => {
+                    tracing::warn!(id, error = %e, "finding who pays for a database failed: it stays with who did");
+                    payer
+                }
+            },
+            (Some((payer, _)), _) => payer,
+            (None, Some(c)) => Arc::new(c.payer(id)),
+            (None, None) => Arc::new(Payer { account: id.to_string(), percent: 100 }),
         }
     }
 
     /// For whom what database `id` takes of the node is counted.
     pub(crate) fn who(&self, id: &str) -> Who {
-        let payer = self.payer(id);
-        Who::new(&payer.account, id).with_percent(payer.percent)
+        who(id, &self.payer(id))
     }
 
     /// The data API of every database.
@@ -146,21 +178,22 @@ impl Engine {
         self.control.get()?.upgrade()?.cluster().cloned()
     }
 
-    /// Database `id` if it is open and nobody is opening or closing it. (Whatever puts its data elsewhere
-    /// or deletes it closes it before it's done.) One that was opened under an older lease isn't: another
-    /// node may have written to it since.
-    fn ready(&self, id: &str) -> Option<(Awake, i64)> {
+    /// Database `id`, whose data is `tenant`, if it is open and nobody is opening or closing it. One that was
+    /// opened under an older lease isn't: another node may have written to it since. Nor is what it was before
+    /// a restore. (That closes it, but only on the node that ran it: the lease may have gone to another
+    /// meanwhile, which opened what was still the database's data then.)
+    fn ready(&self, id: &str, tenant: &str) -> Option<(Awake, i64)> {
         let lease = self.lease(id)?;
-        self.look(id, |o| if o.lease == lease { Some((o.ask().ok()?, lease)) } else { None })
+        self.look(id, |o| if o.lease == lease && o.tenant == tenant { Some((o.ask().ok()?, lease)) } else { None })
     }
 
     /// `what` of database `id`, if it is open and nobody is opening or closing it. The map is held
     /// meanwhile, so `what` is quick and asks nobody: whoever tidies just then would take a place held
     /// for a moment for one that somebody waits for, and leave it, and with it the lease, for good.
-    fn look<T>(&self, id: &str, what: impl FnOnce(&Open) -> Option<T>) -> Option<T> {
+    fn look<T>(&self, id: &str, what: impl FnOnce(&mut Open) -> Option<T>) -> Option<T> {
         let open = self.open.lock();
-        let place = open.get(id)?.try_lock().ok()?;
-        what(place.as_ref()?)
+        let mut place = open.get(id)?.try_lock().ok()?;
+        what(place.as_mut()?)
     }
 
     /// Database `id`, opened if it isn't. A request that leaves meanwhile, or waited long enough,
@@ -170,12 +203,13 @@ impl Engine {
     /// body, for a place) may be over. Where the data is, and whether there is any, is read once the
     /// database's place is held.
     pub(crate) async fn db(&self, id: &str) -> Result<Awake> {
-        Ok(self.held(id).await?.0)
+        let tenant = self.tokens.catalog().live(id)?.tenant;
+        Ok(self.held(id, &tenant).await?.0)
     }
 
-    /// The same, and what [`Engine::lease`] said when it was opened.
-    async fn held(&self, id: &str) -> Result<(Awake, i64)> {
-        if let Some(db) = self.ready(id) {
+    /// The same for whoever just read where its data is, and what [`Engine::lease`] said when it was opened.
+    async fn held(&self, id: &str, tenant: &str) -> Result<(Awake, i64)> {
+        if let Some(db) = self.ready(id, tenant) {
             return Ok(db);
         }
         let Some(me) = self.me.upgrade() else { return Err(Error::Busy("this node is stopping; try again".into())) };
@@ -196,26 +230,37 @@ impl Engine {
             None => None,
             Some(c) => match c.route_async(&db_key(id)).await {
                 Ok(Route::Local(guard)) => Some(guard),
-                _ => {
+                other => {
                     drop(place);
                     self.tidy(id, slot);
-                    return Err(Error::Busy("the database is moving to another node; try again".into()));
+                    return Err(match other {
+                        Ok(Route::Forward(_)) => Error::Elsewhere,
+                        _ => Error::Busy("the database is moving to another node; try again".into()),
+                    });
                 }
             },
         };
+        let d = match self.tokens.catalog().live(id) {
+            Ok(d) => d,
+            Err(e) => {
+                drop(place);
+                self.tidy(id, slot);
+                return Err(e);
+            }
+        };
         let lease = guard.as_ref().map_or(0, |g| g.tenure() as i64);
-        if let Some(o) = place.as_ref().filter(|o| o.lease == lease) {
+        if let Some(o) = place.as_ref().filter(|o| o.lease == lease && o.tenant == d.tenant) {
             return Ok((o.ask()?, lease));
         }
         if let Some(old) = place.take() {
             self.let_go(id, old, true).await;
         }
         let opening = async {
-            let d = self.tokens.catalog().live(id)?;
+            // (The place is held here, so this looks it up.)
             let payer = self.payer(id);
             let store = self.store.open(&d.tenant).await.map_err(stored)?;
             let db = self.over(id, &payer, store)?;
-            Ok(Open { db, asked: Arc::default(), payer, lease })
+            Ok(Open { db, asked: Arc::default(), tenant: d.tenant, payer, payer_until: Instant::now() + PAYERS, lease })
         };
         let opened: Result<Open> = opening.await;
         let o = match opened {
@@ -238,7 +283,7 @@ impl Engine {
 
     /// SQL for database `id` over its open `store`. Its process starts with the first request.
     fn over(&self, id: &str, payer: &Payer, store: sqlite_store::Db) -> Result<Arc<Db>> {
-        let who = Who::new(&payer.account, id).with_percent(payer.percent);
+        let who = who(id, payer);
         let (usage, id) = (self.usage.clone(), id.to_string());
         let meter = move |u: sqlite_worker::Used| {
             usage.add(&id, Used { queries: count(u.queries), rows_read: count(u.rows_read), rows_written: count(u.rows_written), commits: count(u.commits), ..Default::default() });
@@ -314,6 +359,10 @@ impl Engine {
     }
 }
 
+fn who(id: &str, payer: &Payer) -> Who {
+    Who::new(&payer.account, id).with_percent(payer.percent)
+}
+
 fn awake(db: &Arc<Db>) -> Result<Awake> {
     db.awake().map_err(|e| Error::Busy(e.to_string()))
 }
@@ -383,7 +432,7 @@ impl Databases for Here {
             return Err(Refused::unauthorized());
         }
         let payer = self.0.payer(&d.id);
-        Ok(Caller { database: Arc::new(One { engine: self.0.clone(), id: d.id, token: token.to_string(), payer, under: AtomicI64::new(NEVER) }), read_only: access != Access::Full })
+        Ok(Caller { database: Arc::new(One { engine: self.0.clone(), id: d.id, tenant: Mutex::new(d.tenant), token: token.to_string(), payer, under: AtomicI64::new(NEVER) }), read_only: access != Access::Full })
     }
 }
 
@@ -391,6 +440,8 @@ impl Databases for Here {
 struct One {
     engine: Arc<Engine>,
     id: String,
+    /// Where its data was when the request began, or when it was last opened for it.
+    tenant: Mutex<String>,
     token: String,
     payer: Arc<Payer>,
     /// What [`Engine::lease`] said when it was last opened for this caller.
@@ -417,18 +468,21 @@ impl sqlite_server::Database for One {
     /// Asked right before something runs, which may be long after the request began (its body took a
     /// while, its stream waited): the token has to be good still.
     async fn open(&self) -> Result<Awake, Refused> {
-        if !self.engine.tokens.opens(&self.token, &self.id).map_err(refused)? {
-            return Err(Refused::unauthorized());
-        }
-        let (db, lease) = self.engine.held(&self.id).await.map_err(refused)?;
+        let tenant = self.engine.tokens.opens(&self.token, &self.id).map_err(refused)?.ok_or_else(Refused::unauthorized)?;
+        let (db, lease) = self.engine.held(&self.id, &tenant).await.map_err(refused)?;
         self.under.store(lease, Relaxed);
+        *self.tenant.lock() = tenant;
         Ok(db)
     }
 
-    /// (Not a lease that came after what it has open: that was read under the one before.)
+    /// (Not a lease that came after what it has open: that was read under the one before.) The number is of where the data is too:
+    /// for a request that began after a restore it's another than for the connection its stream has from before.
     fn lease(&self) -> Option<i64> {
         let under = self.under.load(Relaxed);
-        self.engine.lease(&self.id).filter(|now| under == NEVER || under == *now)
+        let now = self.engine.lease(&self.id).filter(|now| under == NEVER || under == *now)?;
+        let mut number = std::hash::DefaultHasher::new();
+        (now, &*self.tenant.lock()).hash(&mut number);
+        Some(number.finish() as i64)
     }
 }
 
@@ -436,6 +490,7 @@ fn refused(e: Error) -> Refused {
     use axum::http::StatusCode;
     match e {
         Error::Busy(why) => Refused::new(StatusCode::SERVICE_UNAVAILABLE, "busy", why),
+        Error::Elsewhere => Refused::elsewhere(),
         // It was deleted just now: a client isn't told that from a token that opens nothing.
         Error::NotFound(_) | Error::Conflict { .. } => Refused::unauthorized(),
         Error::Uncertain(why) => Refused::new(StatusCode::INTERNAL_SERVER_ERROR, "uncertain", why),
@@ -474,6 +529,42 @@ mod tests {
         assert_eq!(here.find(Some(&host(0)), Some(&made[0].1)).await.ok().unwrap().database.id(), made[0].0);
         assert_eq!(here.find(Some(&host(0)), Some(&made[1].1)).await.err().unwrap().code, "unauthorized");
         assert_eq!(s.engine.open_now(), 0);
+    }
+
+    /// An account that changes its plan has its new part of the node soon, also for a database that is never idle.
+    #[tokio::test]
+    async fn a_busy_database_gets_its_new_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("sqlite.db")), "sqlite_plan").unwrap();
+        let catalog = Catalog::open(db, crate::PRODUCT).unwrap();
+        let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap();
+        let store = Store::start(tenant_log::Log::start("test", objects, Default::default()).await.unwrap(), Default::default()).unwrap();
+        let worker = sqlite_worker::Config::new(sqlite_worker::Program::this().unwrap());
+        let s = crate::Sqlite::new(catalog, store, worker, IDLE, "eu", Address::Shared("http://127.0.0.1:1".into())).unwrap();
+        // What the account's plan gives it; 0: nobody knows just now. And how often that was asked.
+        let plan = Arc::new((AtomicI64::new(50), AtomicI64::new(0)));
+        let said = plan.clone();
+        s.control.paid_by(Box::new(move |_| {
+            said.1.fetch_add(1, Relaxed);
+            match said.0.load(Relaxed) {
+                0 => Err("the accounts can't be read".into()),
+                percent => Ok(Some(Payer { account: "a".into(), percent: percent as u8 })),
+            }
+        }));
+        let d = s.control.create(Settings { name: Some("a".into()), ..Default::default() }).await.unwrap();
+        let found = s.engine.db(&d.id).await.unwrap();
+        let before = plan.1.load(Relaxed);
+        for (now, later, percent, asked) in [(25, false, 50, 0), (25, true, 25, 1), (25, false, 25, 1), (0, true, 25, 2), (100, true, 100, 3)] {
+            plan.0.store(now, Relaxed);
+            if later {
+                s.engine.look(&d.id, |o| Some(std::mem::replace(&mut o.payer_until, Instant::now()))).unwrap();
+            }
+            for _ in 0..3 {
+                assert_eq!((s.engine.who(&d.id).percent, found.who().percent), (percent, percent), "{now}, {later}");
+            }
+            assert_eq!(plan.1.load(Relaxed) - before, asked, "{now}, {later}");
+        }
+        assert_eq!(&*found.who().owner, "a");
     }
 
     /// Its idle time may be over between a request finding a database open and using it. The request is

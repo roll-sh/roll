@@ -321,11 +321,17 @@ fn once_each(list: &[code_store::DirEntry]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The most files and folders read from one directory of a changeset.
+const MAX_ENTRIES: usize = 1_000_000;
+
 /// Every file under directory `dir` of the changeset (gitlinks as directories).
 fn subtree(src: Src<'_>, dir: &str, out: &mut BTreeMap<String, (Mode, Oid)>) -> anyhow::Result<()> {
     let mut stack = vec![dir.to_string()];
+    let mut read = 0;
     while let Some(d) = stack.pop() {
         let list = src.store.list_tree(src.repo, &src.cs, &d)?.unwrap_or_default();
+        read += list.len();
+        anyhow::ensure!(read <= MAX_ENTRIES, "more than {MAX_ENTRIES} files and folders");
         once_each(&list)?;
         for e in list {
             match (e.kind, e.mode) {

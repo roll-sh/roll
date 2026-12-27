@@ -41,7 +41,7 @@ impl Ddl<'_, '_> {
                 self.delete_index_storage(t, &ix)?;
                 self.build_index(t, &ix)?;
             }
-            self.cat.put_index(Index { valid: true, not_ready: false, ..ix });
+            self.cat.put_index(Index { valid: true, not_ready: false, dead: false, ..ix });
         }
         Ok(())
     }

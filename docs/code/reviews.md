@@ -134,6 +134,9 @@ repo (409).
 - **CODEOWNERS** is GitHub's syntax, read from the first of `CODEOWNERS`, `.roll/CODEOWNERS`,
   `.github/CODEOWNERS` and `docs/CODEOWNERS`.
   - The last matching line wins, and a line without owners un-owns its paths.
+  - It has at most 5,000 rules and 50,000 owners (a rule past them keeps its first one). When a
+    change has too many files to work out their owners, it waits with a `needs_codeowner` blocker
+    saying so.
   - `docs/*` owns `docs/a.md`, not `docs/sub/b.md`.
   - Owners:
     - `@name` is a user or an org token. For GitHub repos it's the GitHub login.
@@ -333,7 +336,8 @@ A crate with no HTTP routes of its own. code-control drives it (`src/ai/`), and 
   `CLAUDE.md` and `REVIEW.md` are included automatically when present.
 - **Codebase index:** derived data per head changeset, updated incrementally per landed change:
   - symbol definitions and references, extracted lightly per language, no heavy parsers
-  - a trigram index for code search
+  - a trigram index for code search, and the files' text (packed, up to 256 MB a repository), so a
+    search of the default branch reads no file from object storage
   - It also powers the `/search` API and the MCP `search` tool.
 - **Chat and commands:** replying `@roll` in a thread gets an answer in context. Commands:
   `@roll review` · `@roll full review` · `@roll pause` · `@roll resume` · `@roll resolve` ·

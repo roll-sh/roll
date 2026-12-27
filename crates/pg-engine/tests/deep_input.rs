@@ -428,6 +428,68 @@ fn deep_input_on_test_thread() {
     check(run_here());
 }
 
+/// Definitions over themselves, and long chains of them, on the smallest thread that embeds the engine: whatever the
+/// statements answer (`golden`'s a365_rings has 18.6's), the session goes on.
+#[test]
+fn rings_and_chains_on_2mb_thread() {
+    fn run() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = engine_session(open_store(dir.path()), "rings");
+        // (Shown when an overflow ends the process: with --nocapture.)
+        let mut sql = |q: &str| {
+            eprintln!("{}", &q[..q.len().min(90)]);
+            engine_query(&mut s, q)
+        };
+        let failed = |e: &[Event], with: &str| e.iter().any(|e| format!("{e:?}").contains(with));
+        let mut ring = |mut q: Vec<&str>, with: &str| {
+            let last = q.pop().unwrap();
+            q.into_iter().for_each(|q| drop(sql(q)));
+            let got = sql(last);
+            assert!(failed(&got, with), "{last}: {got:?}");
+            let got = sql("SELECT 41 + 1");
+            assert!(failed(&got, "42") && !failed(&got, "Error"), "after {last}: {got:?}");
+        };
+        ring(vec!["CREATE TABLE a (k int)", "CREATE VIEW v AS SELECT k FROM a", "CREATE OR REPLACE VIEW v AS SELECT k FROM v", "UPDATE v SET k = 1"], "42P17");
+        for q in ["INSERT INTO v VALUES (1)", "DELETE FROM v", "MERGE INTO v USING a ON a.k = v.k WHEN MATCHED THEN DELETE", "SELECT * FROM v"] {
+            ring(vec![q], "42P17");
+        }
+        ring(vec!["CREATE VIEW w AS SELECT k FROM v", "CREATE OR REPLACE VIEW v AS SELECT k FROM w", "UPDATE w SET k = 1"], "42P17");
+        ring(
+            vec![
+                "CREATE TABLE t (k int)",
+                "CREATE FUNCTION again() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN INSERT INTO t VALUES (NEW.k + 1); RETURN NEW; END'",
+                "CREATE TRIGGER z BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION again()",
+                "INSERT INTO t VALUES (1)",
+            ],
+            "54001",
+        );
+        ring(vec!["DROP TRIGGER z ON t", "CREATE TRIGGER z AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION again()", "INSERT INTO t VALUES (1)"], "54001");
+        ring(vec!["CREATE PROCEDURE ps() LANGUAGE sql AS 'SELECT 1'", "CREATE OR REPLACE PROCEDURE ps() LANGUAGE sql AS 'CALL ps()'", "CALL ps()"], "54001");
+        ring(vec!["CREATE PROCEDURE pl() LANGUAGE plpgsql AS 'BEGIN CALL pl(); END'", "CALL pl()"], "54001");
+        ring(vec!["CREATE FUNCTION f() RETURNS SETOF int LANGUAGE plpgsql AS 'BEGIN RETURN QUERY SELECT f(); END'", "SELECT f()"], "54001");
+        // Chains: views one over the other, plain ones and ones that stay a level of the plan; a long expression kept in one.
+        for (name, body) in [("p", "SELECT k FROM"), ("l", "SELECT k + 1 AS k FROM")] {
+            let tail = if name == "l" { " OFFSET 0" } else { "" };
+            sql(&format!("CREATE VIEW {name}0 AS SELECT k FROM a"));
+            for i in 1..=60 {
+                sql(&format!("CREATE VIEW {name}{i} AS {body} {name}{}{tail}", i - 1));
+            }
+        }
+        for q in ["UPDATE p60 SET k = 1", "INSERT INTO p60 VALUES (1)", "DELETE FROM p60", "SELECT * FROM p60", "SELECT * FROM l60", "EXPLAIN SELECT * FROM l60"] {
+            let got = sql(q);
+            assert!(!failed(&got, "Error"), "{q}: {got:?}");
+        }
+        sql(&format!("CREATE VIEW long AS SELECT k{} AS n FROM a", " + 1".repeat(2000)));
+        for q in ["SELECT * FROM long", "SELECT n FROM long WHERE n > 1 ORDER BY n", "EXPLAIN SELECT * FROM long"] {
+            let got = sql(q);
+            assert!(!failed(&got, "Error"), "{q}: {got:?}");
+        }
+    }
+    if std::env::var("DEEP_RECORD").is_err() {
+        std::thread::Builder::new().stack_size(2 << 20).spawn(run).unwrap().join().unwrap();
+    }
+}
+
 #[test]
 fn deep_input_record() {
     let Ok(addr) = std::env::var("DEEP_RECORD") else {

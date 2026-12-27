@@ -98,7 +98,7 @@ impl Store {
         Ok(found.map(|mut t| {
             if !t.finished() && now - t.updated_at > TASK_STALE_MS {
                 t.status = "failed".into();
-                t.error = Some(r#"{"code":-32603,"message":"the node running this task stopped: call the tool again"}"#.into());
+                t.error = Some(r#"{"code":-32603,"message":"the node running this task stopped, or couldn't save how it ended: look whether it was done before you call the tool again"}"#.into());
             }
             t
         }))

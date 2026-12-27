@@ -2,6 +2,6 @@ apiVersion: v2
 name: roll-secrets-injector
 description: Adds roll secrets' local agent to the pods that ask for it, as a native sidecar (Kubernetes 1.30+). It holds no roll credential.
 type: application
-version: 0.1.0
-appVersion: "0.1.0"
+version: 0.1.1
+appVersion: "0.1.1"
 kubeVersion: ">=1.30.0-0"

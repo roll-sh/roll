@@ -34,6 +34,8 @@ pub struct AliasName<'a> {
     pub schema: Option<&'a str>,
     /// Written in the definition (it shows, and the scan is known by it).
     pub written: bool,
+    /// An implicit one's relation shows under this alias instead (none: as itself).
+    pub shown: Option<&'a str>,
     /// The column aliases were added by the engine (they show only when they differ from
     /// the columns' names).
     pub implicit_cols: bool,
@@ -41,15 +43,21 @@ pub struct AliasName<'a> {
 
 /// `\u{1}schema\u{1}name`: the name (and schema) a relation had when it was renamed, kept for
 /// the references written against it; `\u{1}\u{1}name`: alias `name` as written, with
-/// column aliases the engine added. Anything else: an alias as written.
+/// column aliases the engine added. A further `\u{1}shown`: the relation shows as `shown`.
+/// Anything else: an alias as written.
 pub fn alias_name(a: &pb::Alias) -> AliasName<'_> {
     if let Some(rest) = a.aliasname.strip_prefix(IMPLICIT)
         && let Some((schema, name)) = rest.split_once(IMPLICIT)
     {
+        let (name, shown) = match name.split_once(IMPLICIT) {
+            Some((name, shown)) => (name, Some(shown)),
+            None => (name, None),
+        };
         return AliasName {
             name,
             schema: (!schema.is_empty()).then_some(schema),
             written: schema.is_empty(),
+            shown,
             implicit_cols: true,
         };
     }
@@ -57,8 +65,25 @@ pub fn alias_name(a: &pb::Alias) -> AliasName<'_> {
         name: &a.aliasname,
         schema: None,
         written: true,
+        shown: None,
         implicit_cols: false,
     }
+}
+
+/// An alias under which a relation is read as `schema.name`, showing as `shown`, else as itself.
+pub fn implicit_alias(schema: &str, name: &str, shown: Option<&str>) -> pb::Alias {
+    let mut aliasname = format!("{IMPLICIT}{schema}{IMPLICIT}{name}");
+    if let Some(s) = shown {
+        aliasname.push(IMPLICIT);
+        aliasname.push_str(s);
+    }
+    pb::Alias { aliasname, colnames: Vec::new() }
+}
+
+/// The alias a relation shows under.
+pub fn shown_alias(rv: &pb::RangeVar) -> Option<String> {
+    let a = alias_name(rv.alias.as_ref()?);
+    if a.written { Some(a.name) } else { a.shown }.map(str::to_string)
 }
 
 /// A relation's alias as written (None when absent or added by the engine).
@@ -533,4 +558,255 @@ pub fn mentions_whole_row(n: &Node, table: &str) -> bool {
         }
         _ => false,
     })
+}
+
+/// `f` on every column reference in `n`, wherever it stands (the library's `nodes_mut` leaves out a sub-link's
+/// left side, `CASE x WHEN`, subscripts, `IS TRUE` and more). An error if there is one it doesn't come to.
+pub(crate) fn each_column_ref(n: &mut Node, f: &mut dyn FnMut(&mut pb::ColumnRef)) -> Result<()> {
+    let all = format!("{n:?}").matches("ColumnRef(ColumnRef {").count();
+    let mut w = ColumnRefs { seen: 0, f, mark: None };
+    w.node(n);
+    match w.seen == all {
+        true => Ok(()),
+        false => Err(crate::error::unsupported("a column reference in this kind of expression, here,")),
+    }
+}
+
+/// Every sub-select of `n` that is in no other at location `at`.
+pub(crate) fn each_sublink(n: &mut Node, at: i32) {
+    ColumnRefs { seen: 0, f: &mut |_| {}, mark: Some(at) }.node(n);
+}
+
+struct ColumnRefs<'f> {
+    seen: usize,
+    mark: Option<i32>,
+    f: &'f mut dyn FnMut(&mut pb::ColumnRef),
+}
+
+impl ColumnRefs<'_> {
+    fn opt(&mut self, n: Option<&mut Node>) {
+        if let Some(n) = n {
+            self.node(n);
+        }
+    }
+    fn list(&mut self, l: &mut [Node]) {
+        l.iter_mut().for_each(|n| self.node(n));
+    }
+    fn with(&mut self, w: Option<&mut pb::WithClause>) {
+        if let Some(w) = w {
+            self.list(&mut w.ctes);
+        }
+    }
+    fn returning(&mut self, r: Option<&mut pb::ReturningClause>) {
+        if let Some(r) = r {
+            self.list(&mut r.exprs);
+        }
+    }
+    fn window(&mut self, w: Option<&mut pb::WindowDef>) {
+        if let Some(w) = w {
+            self.list(&mut w.partition_clause);
+            self.list(&mut w.order_clause);
+            self.opt(w.start_offset.as_deref_mut());
+            self.opt(w.end_offset.as_deref_mut());
+        }
+    }
+    fn json_value(&mut self, v: Option<&mut pb::JsonValueExpr>) {
+        if let Some(v) = v {
+            self.opt(v.raw_expr.as_deref_mut());
+            self.opt(v.formatted_expr.as_deref_mut());
+        }
+    }
+    fn json_agg(&mut self, c: Option<&mut pb::JsonAggConstructor>) {
+        if let Some(c) = c {
+            self.opt(c.agg_filter.as_deref_mut());
+            self.list(&mut c.agg_order);
+            self.window(c.over.as_deref_mut());
+        }
+    }
+    fn select(&mut self, s: &mut pb::SelectStmt) {
+        self.with(s.with_clause.as_mut());
+        for l in [
+            &mut s.distinct_clause,
+            &mut s.target_list,
+            &mut s.from_clause,
+            &mut s.group_clause,
+            &mut s.window_clause,
+            &mut s.values_lists,
+            &mut s.sort_clause,
+        ] {
+            self.list(l);
+        }
+        for n in [&mut s.where_clause, &mut s.having_clause, &mut s.limit_offset, &mut s.limit_count] {
+            self.opt(n.as_deref_mut());
+        }
+        for a in [&mut s.larg, &mut s.rarg].into_iter().flatten() {
+            self.select(a);
+        }
+    }
+
+    fn node(&mut self, n: &mut Node) {
+        let Some(n) = n.node.as_mut() else { return };
+        match n {
+            NodeEnum::ColumnRef(c) => {
+                self.seen += 1;
+                (self.f)(c);
+            }
+            NodeEnum::SelectStmt(s) => self.select(s),
+            NodeEnum::InsertStmt(s) => {
+                self.with(s.with_clause.as_mut());
+                self.list(&mut s.cols);
+                self.opt(s.select_stmt.as_deref_mut());
+                if let Some(c) = s.on_conflict_clause.as_deref_mut() {
+                    if let Some(i) = c.infer.as_deref_mut() {
+                        self.list(&mut i.index_elems);
+                        self.opt(i.where_clause.as_deref_mut());
+                    }
+                    self.list(&mut c.target_list);
+                    self.opt(c.where_clause.as_deref_mut());
+                }
+                self.returning(s.returning_clause.as_mut());
+            }
+            NodeEnum::UpdateStmt(s) => {
+                self.with(s.with_clause.as_mut());
+                self.list(&mut s.target_list);
+                self.list(&mut s.from_clause);
+                self.opt(s.where_clause.as_deref_mut());
+                self.returning(s.returning_clause.as_mut());
+            }
+            NodeEnum::DeleteStmt(s) => {
+                self.with(s.with_clause.as_mut());
+                self.list(&mut s.using_clause);
+                self.opt(s.where_clause.as_deref_mut());
+                self.returning(s.returning_clause.as_mut());
+            }
+            NodeEnum::MergeStmt(s) => {
+                self.with(s.with_clause.as_mut());
+                self.opt(s.source_relation.as_deref_mut());
+                self.opt(s.join_condition.as_deref_mut());
+                self.list(&mut s.merge_when_clauses);
+                self.returning(s.returning_clause.as_mut());
+            }
+            NodeEnum::MergeWhenClause(w) => {
+                self.opt(w.condition.as_deref_mut());
+                self.list(&mut w.target_list);
+                self.list(&mut w.values);
+            }
+            NodeEnum::CommonTableExpr(c) => self.opt(c.ctequery.as_deref_mut()),
+            NodeEnum::IndexElem(i) => self.opt(i.expr.as_deref_mut()),
+            NodeEnum::List(l) => self.list(&mut l.items),
+            NodeEnum::ResTarget(r) => {
+                self.list(&mut r.indirection);
+                self.opt(r.val.as_deref_mut());
+            }
+            NodeEnum::MultiAssignRef(m) => self.opt(m.source.as_deref_mut()),
+            NodeEnum::JoinExpr(j) => {
+                self.opt(j.larg.as_deref_mut());
+                self.opt(j.rarg.as_deref_mut());
+                self.opt(j.quals.as_deref_mut());
+            }
+            NodeEnum::RangeSubselect(r) => self.opt(r.subquery.as_deref_mut()),
+            NodeEnum::RangeFunction(r) => self.list(&mut r.functions),
+            NodeEnum::RangeTableSample(r) => {
+                self.opt(r.relation.as_deref_mut());
+                self.list(&mut r.args);
+                self.opt(r.repeatable.as_deref_mut());
+            }
+            NodeEnum::RangeTableFunc(r) => {
+                self.opt(r.docexpr.as_deref_mut());
+                self.opt(r.rowexpr.as_deref_mut());
+                self.list(&mut r.namespaces);
+                self.list(&mut r.columns);
+            }
+            NodeEnum::RangeTableFuncCol(c) => {
+                self.opt(c.colexpr.as_deref_mut());
+                self.opt(c.coldefexpr.as_deref_mut());
+            }
+            NodeEnum::SubLink(s) => {
+                self.opt(s.testexpr.as_deref_mut());
+                let mark = self.mark.take();
+                s.location = mark.unwrap_or(s.location);
+                self.opt(s.subselect.as_deref_mut());
+                self.mark = mark;
+            }
+            NodeEnum::AExpr(a) => {
+                self.opt(a.lexpr.as_deref_mut());
+                self.opt(a.rexpr.as_deref_mut());
+            }
+            NodeEnum::BoolExpr(b) => self.list(&mut b.args),
+            NodeEnum::FuncCall(c) => {
+                self.list(&mut c.args);
+                self.list(&mut c.agg_order);
+                self.opt(c.agg_filter.as_deref_mut());
+                self.window(c.over.as_deref_mut());
+            }
+            NodeEnum::WindowDef(w) => self.window(Some(w)),
+            NodeEnum::SortBy(s) => self.opt(s.node.as_deref_mut()),
+            NodeEnum::GroupingSet(g) => self.list(&mut g.content),
+            NodeEnum::GroupingFunc(g) => self.list(&mut g.args),
+            NodeEnum::TypeCast(t) => self.opt(t.arg.as_deref_mut()),
+            NodeEnum::CollateClause(c) => self.opt(c.arg.as_deref_mut()),
+            NodeEnum::NullTest(t) => self.opt(t.arg.as_deref_mut()),
+            NodeEnum::BooleanTest(t) => self.opt(t.arg.as_deref_mut()),
+            NodeEnum::NamedArgExpr(a) => self.opt(a.arg.as_deref_mut()),
+            NodeEnum::CaseExpr(c) => {
+                self.opt(c.arg.as_deref_mut());
+                self.list(&mut c.args);
+                self.opt(c.defresult.as_deref_mut());
+            }
+            NodeEnum::CaseWhen(c) => {
+                self.opt(c.expr.as_deref_mut());
+                self.opt(c.result.as_deref_mut());
+            }
+            NodeEnum::CoalesceExpr(c) => self.list(&mut c.args),
+            NodeEnum::MinMaxExpr(m) => self.list(&mut m.args),
+            NodeEnum::RowExpr(r) => self.list(&mut r.args),
+            NodeEnum::AArrayExpr(a) => self.list(&mut a.elements),
+            NodeEnum::AIndirection(a) => {
+                self.opt(a.arg.as_deref_mut());
+                self.list(&mut a.indirection);
+            }
+            NodeEnum::AIndices(a) => {
+                self.opt(a.lidx.as_deref_mut());
+                self.opt(a.uidx.as_deref_mut());
+            }
+            NodeEnum::XmlExpr(x) => {
+                self.list(&mut x.named_args);
+                self.list(&mut x.args);
+            }
+            NodeEnum::XmlSerialize(x) => self.opt(x.expr.as_deref_mut()),
+            NodeEnum::JsonIsPredicate(p) => self.opt(p.expr.as_deref_mut()),
+            NodeEnum::JsonValueExpr(v) => self.json_value(Some(v)),
+            NodeEnum::JsonParseExpr(p) => self.json_value(p.expr.as_deref_mut()),
+            NodeEnum::JsonScalarExpr(p) => self.opt(p.expr.as_deref_mut()),
+            NodeEnum::JsonSerializeExpr(p) => self.json_value(p.expr.as_deref_mut()),
+            NodeEnum::JsonArgument(a) => self.json_value(a.val.as_deref_mut()),
+            NodeEnum::JsonFuncExpr(j) => {
+                self.json_value(j.context_item.as_deref_mut());
+                self.opt(j.pathspec.as_deref_mut());
+                self.list(&mut j.passing);
+                for b in [&mut j.on_empty, &mut j.on_error].into_iter().flatten() {
+                    self.opt(b.expr.as_deref_mut());
+                }
+            }
+            NodeEnum::JsonObjectConstructor(c) => self.list(&mut c.exprs),
+            NodeEnum::JsonArrayConstructor(c) => self.list(&mut c.exprs),
+            NodeEnum::JsonArrayQueryConstructor(c) => self.opt(c.query.as_deref_mut()),
+            NodeEnum::JsonKeyValue(k) => {
+                self.opt(k.key.as_deref_mut());
+                self.json_value(k.value.as_deref_mut());
+            }
+            NodeEnum::JsonObjectAgg(a) => {
+                self.json_agg(a.constructor.as_deref_mut());
+                if let Some(k) = a.arg.as_deref_mut() {
+                    self.opt(k.key.as_deref_mut());
+                    self.json_value(k.value.as_deref_mut());
+                }
+            }
+            NodeEnum::JsonArrayAgg(a) => {
+                self.json_agg(a.constructor.as_deref_mut());
+                self.json_value(a.arg.as_deref_mut());
+            }
+            _ => {}
+        }
+    }
 }
