@@ -99,3 +99,34 @@ async fn a_killed_rolld_has_everything_it_acknowledged() {
     assert_eq!((status, &made["auth"]["token"]), (StatusCode::CREATED, &json!("[redacted]")), "{made}");
     assert_eq!(rolld.api(Method::POST, agent, &format!("/v1/sqlite/databases/{id}/tokens"), json!({})).await.0, StatusCode::FORBIDDEN);
 }
+
+/// Neither is released: a node that wasn't told to run them has nothing of them, behind the edge
+/// either. No port, no file, no name in a certificate (public logs would show it), and no route.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_without_them_has_nothing_of_them() {
+    use base64::Engine;
+    let home = tempfile::tempdir().unwrap();
+    let certs = home.path().join("certs");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rolld"));
+    cmd.env_clear().env("PATH", home.path()).env("ROLL_HOME", home.path()).env("ROLL_PRODUCTS", "tasks").env("ROLL_ADMIN_TOKEN", ADMIN);
+    cmd.envs([("ROLL_EDGE", "1"), ("ROLL_EDGE_DOMAIN", "roll.test"), ("ROLL_EDGE_SITE_DOMAIN", "rollsite.test"), ("ROLL_EDGE_REGION", "r1")]).env("ROLL_EDGE_CERT_DIR", &certs);
+    let listeners: Vec<&str> = common::LISTENERS.iter().chain(common::EDGE).copied().collect();
+    let started = common::on_any_port(&mut cmd, &listeners, home.path());
+    let mut child = cmd.spawn().expect("rolld starts");
+    let addrs = started.addrs(&mut child).await;
+    let rolld = Rolld { child, started, api: addrs.url("api"), data: String::new() };
+    assert!(addrs.get("edge-https").is_some(), "the edge is on");
+    for port in ["sqlite", "mysql", "edge-mysql"] {
+        assert_eq!(addrs.get(port), None, "{port}");
+    }
+    assert!(!home.path().join("databases").exists());
+    let pem = std::fs::read_to_string(certs.join("edge.crt")).unwrap();
+    let body: String = pem.lines().skip(1).take_while(|l| !l.starts_with("-----")).collect();
+    let der = base64::engine::general_purpose::STANDARD.decode(body).unwrap();
+    let names = String::from_utf8_lossy(&der);
+    assert!(names.contains("*.pg.r1.roll.test") && !names.contains("sqlite") && !names.contains("mysql"));
+    for path in ["/v1/sqlite", "/v1/mysql/databases"] {
+        let (status, v) = rolld.api(Method::GET, ADMIN, path, Value::Null).await;
+        assert!(status == StatusCode::NOT_FOUND && v["error"].as_str().unwrap().contains("is off on this node"), "{path}: {status} {v}");
+    }
+}

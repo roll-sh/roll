@@ -156,7 +156,7 @@ async fn wildcards_are_issued_over_dns01_and_stored_sealed() {
     let acme = Arc::new(Acme::new(AcmeAccount::new(cfg, objects.clone(), sealer.clone()), Solver::Dns01(dns)));
     let hosts = Hostnames::new("roll.test", "rollsite.test", "r1");
     let store = CertStore::new();
-    let manager = CertManager::new(objects.clone(), sealer, store.clone(), hosts.cert_sets(), Some(acme), Arc::new(LocalSingleton));
+    let manager = CertManager::new(objects.clone(), sealer, store.clone(), hosts.cert_sets(true), Some(acme), Arc::new(LocalSingleton));
     tokio::time::timeout(Duration::from_secs(120), manager.sync_once()).await.expect("orders finish").unwrap();
 
     // Every name in the table is served, from certificates Pebble signed, stored sealed; the
@@ -170,14 +170,14 @@ async fn wildcards_are_issued_over_dns01_and_stored_sealed() {
     let site_cert = store.lookup(Some("photos.rollsite.test")).unwrap();
     assert_ne!(site_cert.cert[0], api_cert.cert[0], "user content has its own certificate");
     let stored = objects.list("system/certs/").await.unwrap();
-    assert_eq!(stored.len(), hosts.cert_sets().len() + 1, "every set's certificate and the ACME account: {stored:?}");
+    assert_eq!(stored.len(), hosts.cert_sets(true).len() + 1, "every set's certificate and the ACME account: {stored:?}");
     for (key, _) in &stored {
         let raw = objects.get(key).await.unwrap().unwrap();
         // Plaintext key material, long enough not to turn up by chance in ciphertext (a JWK's
         // private `"d":"` member, a PEM key's header).
         assert!(!raw.windows(11).any(|w| w == b"PRIVATE KEY") && !raw.windows(5).any(|w| w == b"\"d\":\""), "{key} is sealed");
     }
-    assert!(*fake.created.lock().unwrap() >= hosts.all_cert_names().len() - 1);
+    assert!(*fake.created.lock().unwrap() >= hosts.all_cert_names(true).len() - 1);
     assert!(fake.records.lock().unwrap().is_empty(), "challenge records removed");
     let _ = std::fs::remove_dir_all(&scratch);
 }
