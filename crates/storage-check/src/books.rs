@@ -7,8 +7,7 @@ use bytes::Bytes;
 use futures::TryStreamExt;
 use rand::RngCore;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tenant_log::{Log, LogConfig, State, Tenant};
 
 const SLOTS: u64 = 200;
@@ -228,18 +227,4 @@ pub async fn keep(node: &Node, id: &str, done: impl Fn(u64) -> bool, told: impl 
         }
         last = Some(n);
     }
-}
-
-/// Commit until told otherwise, for so long.
-pub fn for_long(d: Duration) -> impl Fn(u64) -> bool {
-    let end = Instant::now() + d;
-    move |_| Instant::now() >= end
-}
-
-pub fn counter() -> Arc<AtomicU64> {
-    Arc::default()
-}
-
-pub fn count(c: &AtomicU64) -> u64 {
-    c.load(SeqCst)
 }
