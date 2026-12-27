@@ -145,7 +145,7 @@ impl Binder<'_> {
         let columns = q.columns.clone();
         let inner_reads = !matches!(q.root.op, Op::Set { .. });
         let mut b = Block { width, ..Block::default() };
-        b.tables.push(Table { of: None, asks: None, schema: None, alias: String::new(), columns: columns.iter().map(Column::of).collect(), first_slot: 0, optional: false, hidden: false, merged: None });
+        b.tables.push(Table { of: None, asks: None, schema: None, alias: String::new(), columns: columns.iter().map(Column::of).collect(), first_slot: 0, optional: false, hidden: false, merged: None, places: Default::default(), _held: Default::default() });
         self.blocks.push(b);
         let bound = (|| -> Bound<_> {
             let mut by = Vec::new();
@@ -844,7 +844,7 @@ impl Binder<'_> {
     fn show(&mut self, hidden: Vec<(usize, Vec<Column>)>) {
         let b = self.block();
         for (t, columns) in hidden {
-            b.tables[t].columns = columns;
+            (b.tables[t].columns, b.tables[t].places) = (columns, Default::default());
         }
     }
 
@@ -858,15 +858,20 @@ impl Binder<'_> {
 
     /// A base table under a name, and its slots.
     pub(super) fn add_table(&mut self, table: &Arc<crate::catalog::Table>, alias: String, schema: Option<String>) -> Bound<Range<usize>> {
-        let columns = table.columns.iter().enumerate().map(|(at, c)| Ok(Column {
-            name: c.name.clone(),
-            strength: typing::strength(&c.ty.to_type()?),
-            ty: c.ty.to_type()?,
-            nullable: c.nullable,
-            source: Some(Source { alias: alias.clone(), table: table.clone(), column: at, view: None }),
-            hidden: c.invisible,
-            joined: false,
-        })).collect::<Result<_, Error>>()?;
+        // (Not collected: a Result doesn't say how many there will be, and there may be thousands.)
+        let mut columns = Vec::with_capacity(table.columns.len());
+        for (at, c) in table.columns.iter().enumerate() {
+            let ty = c.ty.to_type()?;
+            columns.push(Column {
+                name: c.name.clone(),
+                strength: typing::strength(&ty),
+                ty,
+                nullable: c.nullable,
+                source: Some(Source { alias: alias.clone(), table: table.clone(), column: at, view: None }),
+                hidden: c.invisible,
+                joined: false,
+            });
+        }
         self.add(schema, alias, columns)
     }
 
@@ -879,9 +884,13 @@ impl Binder<'_> {
         if b.tables.len() == planner::MAX_TABLES {
             return Err(Error::new(1116, format!("Too many tables; MySQL can only use {} tables in a join", planner::MAX_TABLES)).into());
         }
+        // (A wide one has its names twice: Table::places.)
+        let names: usize = columns.iter().map(|c| 3 * c.name.len() + alias.len() + size_of::<Column>() + 72).sum();
+        let held = self.settings.grown.hold(names)?;
+        let b = self.block();
         let slots = b.width..b.width + columns.len();
         b.width = slots.end;
-        b.tables.push(Table { of: None, asks: None, schema, alias, columns, first_slot: slots.start, optional: false, hidden: false, merged: None });
+        b.tables.push(Table { of: None, asks: None, schema, alias, columns, first_slot: slots.start, optional: false, hidden: false, merged: None, places: Default::default(), _held: held });
         Ok(slots)
     }
 }
