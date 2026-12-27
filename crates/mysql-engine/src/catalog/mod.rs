@@ -202,6 +202,7 @@ pub struct ForeignKey {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[allow(clippy::enum_variant_names, reason = "NO ACTION is its name")]
 pub enum Action {
     /// Nothing written: refuses as RESTRICT does.
     NoAction,
@@ -269,6 +270,7 @@ fn default_collation() -> String {
 /// What a name in FROM means. Tables and views share their names.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant, reason = "always behind an Arc")]
 pub enum Relation {
     Table(Arc<Table>),
     View(View),

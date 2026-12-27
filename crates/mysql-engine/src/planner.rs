@@ -303,10 +303,8 @@ impl From {
 /// Expressions in the place of slots.
 pub fn put(e: &mut Expr, with: &BTreeMap<usize, Expr>) {
     e.change(&mut |e| {
-        if let ExprKind::Slot(n) = e.kind {
-            if let Some(new) = with.get(&n) {
-                *e = new.clone();
-            }
+        if let ExprKind::Slot(n) = e.kind && let Some(new) = with.get(&n) {
+            *e = new.clone();
         }
     });
 }
@@ -955,6 +953,10 @@ impl Ask<'_> {
                 }
                 break;
             }
+            // A unique index has all that its characters weigh, which isn't in the order of whole texts.
+            if i.is_unique() && p.prefix.is_some() && self.table.columns[column].ty.to_type().is_ok_and(|t| t.collation.is_unicodes()) {
+                break;
+            }
             // Bounds of a descending part are its other way round, and NULL sorts first in both.
             for (n, op, e) in its.by_ref() {
                 let bound = if matches!(op, Compare::Lt | Compare::Gt) && exact { Bound::Excluded(e.clone()) } else { Bound::Included(e.clone()) };
@@ -1137,7 +1139,7 @@ pub fn distinct(input: Node, columns: usize) -> Node {
 pub fn aggregate(input: Node, keys: Vec<Expr>, aggregates: Vec<Aggregate>, rollup: bool) -> Node {
     let rows = if keys.is_empty() { 1.0 } else { (input.rows * 0.1).max(1.0) };
     let cost = input.cost + input.rows;
-    Node { op: Op::Aggregate { input: Arc::new(input), keys, aggregates, rollup, ordered: false }, rows, cost }
+    Node { op: Op::Aggregate { input: Arc::new(input), keys, aggregates, rollup }, rows, cost }
 }
 
 pub fn window(input: Node, windows: Vec<Window>) -> Node {

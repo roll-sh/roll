@@ -4,7 +4,7 @@
 
 use super::look::{Budget, Look};
 use super::op::boolean;
-use super::pike::{NOWHERE, Pike, is_small};
+use super::pike::{NOWHERE, Pike, Small, small};
 use super::string::{int, small_int, string, text, too_long};
 use super::{Call, Def, def};
 use crate::cast::{self, Utf8};
@@ -87,8 +87,8 @@ pub(super) struct Pattern {
     multi: bool,
     look: Option<Look>,
     pike: OnceLock<Pike>,
-    /// [`is_small`]: asked when a text is long enough for it to matter.
-    small: OnceLock<bool>,
+    /// Asked when a text is long enough for it to matter.
+    small: OnceLock<Small>,
     /// What it takes of its statement's memory.
     _held: Held,
 }
@@ -145,7 +145,11 @@ impl Pattern {
             return Ok(Matcher::Look(l));
         }
         if let Some(r) = &self.plain {
-            let walks = || (!groups || r.captures_len() == 1) && s.len() <= FAR && *self.small.get_or_init(|| is_small(&self.text, (self.fold, self.dot, self.multi)));
+            let walks = || (!groups || r.captures_len() == 1) && s.len() <= FAR && match self.small.get_or_init(|| small(&self.text, (self.fold, self.dot, self.multi))) {
+                Small::Never => false,
+                Small::InAscii => s.is_ascii(),
+                Small::Always => true,
+            };
             if self.states.saturating_mul(s.len()) <= TOO_LONG || walks() {
                 return Ok(Matcher::Plain(r, self.states));
             }

@@ -16,15 +16,6 @@ pub struct Loop {
     at: Option<(Row, Cursor, bool)>,
 }
 
-/// What a join gives for a left row once its matches are known, besides them.
-fn alone(kind: Join, matched: bool) -> bool {
-    match kind {
-        Join::Inner => false,
-        Join::Left | Join::Anti => !matched,
-        Join::Semi => matched,
-    }
-}
-
 impl Loop {
     pub(super) fn new(left: Cursor) -> Loop {
         Loop { left, rows: VecDeque::new(), at: None }
@@ -55,18 +46,15 @@ impl Loop {
                             continue;
                         }
                         *matched = true;
-                        match kind {
-                            Join::Inner | Join::Left => out.push(r),
-                            Join::Semi | Join::Anti => break,
-                        }
+                        out.push(r);
                     }
-                    *matched && matches!(kind, Join::Semi | Join::Anti)
+                    false
                 }
                 None => true,
             };
             if ended {
                 // The left row's slots of the right side are NULL still.
-                if alone(kind, *matched) {
+                if kind == Join::Left && !*matched {
                     out.push(std::mem::take(left));
                 }
                 self.at = None;
@@ -252,7 +240,7 @@ impl Hash {
                 if !self.more(keys, &mut lonely, cx, block).await? {
                     return Ok(None);
                 }
-                if alone(kind, false) {
+                if kind == Join::Left {
                     out.append(&mut lonely);
                 }
                 continue;
@@ -261,7 +249,7 @@ impl Hash {
             let found = self.table.get(key).map_or(&[][..], |v| v);
             let some = &found[*from..found.len().min(*from + BATCH)];
             *from += some.len();
-            let mut ended = *from == found.len();
+            let ended = *from == found.len();
             for right in some {
                 let mut row = left.clone();
                 for s in &self.slots {
@@ -271,15 +259,11 @@ impl Hash {
                     continue;
                 }
                 *matched = true;
-                if matches!(kind, Join::Semi | Join::Anti) {
-                    ended = true;
-                    break;
-                }
                 bytes += row_size(&row);
                 out.push(row);
             }
             if ended {
-                if alone(kind, *matched) {
+                if kind == Join::Left && !*matched {
                     bytes += row_size(left);
                     out.push(std::mem::take(left));
                 }

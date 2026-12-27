@@ -27,17 +27,31 @@ fn compiled(pattern: &str, (fold, dot, multi): (bool, bool, bool), config: Confi
     NFA::compiler().syntax(syntax).configure(config.nfa_size_limit(Some(SIZE))).build(pattern).ok()
 }
 
-/// Whether the pattern's whole automaton is small, forwards (which finds where a match ends) and backwards
-/// (where it begins). One that asks about words isn't: the crate gives up its automaton at the first letter
-/// that isn't ASCII.
-pub fn is_small(pattern: &str, flags: (bool, bool, bool)) -> bool {
+/// The texts for which a pattern's whole automaton is small, forwards (which finds where a match ends) and backwards
+/// (where it begins).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Small {
+    Never,
+    /// It asks about words (`\berror\b`): the crate gives up its automaton at the first letter that isn't ASCII.
+    InAscii,
+    Always,
+}
+
+pub fn small(pattern: &str, flags: (bool, bool, bool)) -> Small {
+    let mut words = false;
     let plain = NFA::config().which_captures(WhichCaptures::None);
-    let small = |config: Config, dfa: dense::Config| compiled(pattern, flags, config).is_some_and(|nfa| {
-        let dfa = dfa.dfa_size_limit(Some(SMALL)).determinize_size_limit(Some(4 * SMALL));
-        nfa.memory_usage() <= SMALL && !nfa.look_set_any().contains_word_unicode() && dense::Builder::new().configure(dfa).build_from_nfa(&nfa).is_ok()
+    let mut small = |config: Config, dfa: dense::Config| compiled(pattern, flags, config).is_some_and(|nfa| {
+        words |= nfa.look_set_any().contains_word_unicode();
+        let dfa = dfa.unicode_word_boundary(true).dfa_size_limit(Some(SMALL)).determinize_size_limit(Some(4 * SMALL));
+        nfa.memory_usage() <= SMALL && dense::Builder::new().configure(dfa).build_from_nfa(&nfa).is_ok()
     });
-    small(plain.clone(), dense::Config::new().start_kind(StartKind::Unanchored))
-        && small(plain.reverse(true), dense::Config::new().start_kind(StartKind::Anchored).match_kind(MatchKind::All))
+    let both = small(plain.clone(), dense::Config::new().start_kind(StartKind::Unanchored))
+        && small(plain.reverse(true), dense::Config::new().start_kind(StartKind::Anchored).match_kind(MatchKind::All));
+    match (both, words) {
+        (false, _) => Small::Never,
+        (true, true) => Small::InAscii,
+        (true, false) => Small::Always,
+    }
 }
 
 /// A place in the text that a group began or ended at, or none.
@@ -179,13 +193,14 @@ mod tests {
 
     #[test]
     fn what_can_grow_isnt_small() {
-        let small = |p: &str| is_small(p, (true, false, false));
+        let small = |p: &str| small(p, (true, false, false));
         for p in ["error", "error|warning|fatal", "timeout after [0-9]+ ms", "^.*disk.*full", "[a-z]+@[a-z]+[.]com"] {
-            assert!(small(p), "{p}");
+            assert_eq!(small(p), Small::Always, "{p}");
         }
-        // Forwards, backwards, words, and a class of all letters.
-        for p in ["a[ab]{14}c", "c[ab]{14}a[ab]*", r"\berror\b", r"\w{30}"] {
-            assert!(!small(p), "{p}");
+        assert_eq!(small(r"\berror\b"), Small::InAscii);
+        // Forwards, backwards, and a class of all letters.
+        for p in ["a[ab]{14}c", "c[ab]{14}a[ab]*", r"\w{30}"] {
+            assert_eq!(small(p), Small::Never, "{p}");
         }
     }
 

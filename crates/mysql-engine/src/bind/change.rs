@@ -68,6 +68,7 @@ struct Destination {
     view: bool,
 }
 
+#[allow(clippy::large_enum_variant, reason = "a statement has one")]
 pub enum Source {
     Values(Vec<Vec<Given>>),
     Query(Query),
@@ -310,7 +311,7 @@ impl Binder<'_> {
                 self.naming = Naming::Change(wanted);
             }
             self.changing = true;
-            let bound = self.from_clause(from, &mut f);
+            let bound = self.tables_of(from, &mut f);
             (self.changing, self.naming) = (false, Naming::Read);
             bound?;
             f.filter.append(&mut self.block().filter);

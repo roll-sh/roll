@@ -218,11 +218,6 @@ pub fn any(e: &Expr, f: &mut impl FnMut(&Expr) -> bool) -> bool {
     f(e) || children(e).into_iter().any(|c| any(c, f))
 }
 
-/// It has an aggregate of its own block, so the block groups.
-pub fn aggregates(e: &Expr) -> bool {
-    any(e, &mut |e| matches!(&e.kind, A::Aggregate(a) if a.over.is_none()))
-}
-
 /// Neither aggregates, windows nor subqueries: the same thing wherever it stands.
 pub fn is_plain(e: &Expr) -> bool {
     !any(e, &mut |e| {

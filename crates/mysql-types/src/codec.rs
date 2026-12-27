@@ -219,19 +219,12 @@ pub fn encode_key(v: &Value, part: &KeyPart, out: &mut Vec<u8>) -> Result<()> {
             Value::DateTime(d) => out.extend_from_slice(&pack_datetime(d).to_be_bytes()),
             Value::Timestamp(x) | Value::Time(Time(x)) => out.extend_from_slice(&((*x as u64) ^ 1 << 63).to_be_bytes()),
             Value::Bytes(b) => {
-                let cut = |n: u32| if t.is_binary() { &b[..b.len().min(n as usize)] } else { &b[..t.charset().offset(b, n as usize)] };
                 let mut k = Vec::new();
-                match part.prefix {
-                    None => t.collation.sort_key(b, &mut k),
-                    Some(Prefix::Weights(n)) if t.collation.is_unicodes() => t.collation.first_weights(b, n as usize, &mut k),
-                    Some(Prefix::Characters(n) | Prefix::Weights(n)) => t.collation.sort_key(cut(n), &mut k),
+                match part.first(b) {
+                    (b, None) => t.collation.sort_key(b, &mut k),
+                    (b, Some(n)) => t.collation.first_weights(b, n, &mut k),
                 }
-                for x in k {
-                    out.push(x);
-                    if x == 0 {
-                        out.push(0xff);
-                    }
-                }
+                put_text(&k, out);
                 out.extend_from_slice(&[0, 0]);
             }
             Value::Json(_) => return Err(Error::new(3152, "JSON column supports indexing only via generated columns on a specified JSON path.")),
@@ -241,6 +234,42 @@ pub fn encode_key(v: &Value, part: &KeyPart, out: &mut Vec<u8>) -> Result<()> {
         out[from..].iter_mut().for_each(|b| *b = !*b);
     }
     Ok(())
+}
+
+/// A zero is followed by 255, so that two zeros end it.
+fn put_text(k: &[u8], out: &mut Vec<u8>) {
+    for &x in k {
+        out.push(x);
+        if x == 0 {
+            out.push(0xff);
+        }
+    }
+}
+
+/// What the keys of all texts begin with that begin with this one, as LIKE has it. (Not for a unique part of first
+/// characters in a collation of Unicode's: [`Prefix`].)
+pub fn encode_beginning(text: &[u8], part: &KeyPart, out: &mut Vec<u8>) {
+    let from = out.len();
+    let (text, n) = part.first(text);
+    let mut k = Vec::new();
+    part.ty.collation.prefix_key(text, n.unwrap_or(usize::MAX), &mut k);
+    out.push(1);
+    put_text(&k, out);
+    if part.desc {
+        out[from..].iter_mut().for_each(|b| *b = !*b);
+    }
+}
+
+impl KeyPart {
+    /// What of a text is in the key, and how many weights of that, if not all.
+    pub fn first<'a>(&self, b: &'a [u8]) -> (&'a [u8], Option<usize>) {
+        match self.prefix {
+            None => (b, None),
+            Some(Prefix::Weights(n)) if self.ty.collation.is_unicodes() => (b, Some(n as usize)),
+            Some(Prefix::Characters(n) | Prefix::Weights(n)) if self.ty.is_binary() => (&b[..b.len().min(n as usize)], None),
+            Some(Prefix::Characters(n) | Prefix::Weights(n)) => (&b[..self.ty.charset().offset(b, n as usize)], None),
+        }
+    }
 }
 
 fn no_key(n: impl std::fmt::Display) -> Error {

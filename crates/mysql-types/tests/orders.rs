@@ -161,7 +161,7 @@ fn what_begins_alike_has_keys_that_begin_alike() {
                 let like = Like::new(&bytes(&format!("{p}%")), Some('\\'), c);
                 assert_eq!(like.prefix(), (bytes(&p), false));
                 let mut from = Vec::new();
-                c.prefix_key(&bytes(&p), &mut from);
+                c.prefix_key(&bytes(&p), usize::MAX, &mut from);
                 useful += !from.is_empty() as usize;
                 for (w, key) in keys.iter().skip(n % 40).step_by(40).chain([&keys[n]]) {
                     if like.matches(w) {

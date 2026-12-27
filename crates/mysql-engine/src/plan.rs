@@ -301,8 +301,8 @@ pub enum Op {
     NestedLoop { left: Arc<Node>, right: Arc<Node>, kind: Join, on: Vec<Expr> },
     /// `right` is read whole, into a table by its keys.
     HashJoin { left: Arc<Node>, right: Arc<Node>, kind: Join, keys: Vec<HashKey>, on: Vec<Expr> },
-    /// Out: the keys, then the aggregates. `ordered`: the input comes grouped already.
-    Aggregate { input: Arc<Node>, keys: Vec<Expr>, aggregates: Vec<Aggregate>, rollup: bool, ordered: bool },
+    /// Out: the keys, then the aggregates.
+    Aggregate { input: Arc<Node>, keys: Vec<Expr>, aggregates: Vec<Aggregate>, rollup: bool },
     /// Adds a slot for each function, after the input's.
     Window { input: Arc<Node>, windows: Vec<Window> },
     Project { input: Arc<Node>, exprs: Vec<Expr> },
@@ -344,10 +344,6 @@ pub enum Join {
     Inner,
     /// The left row with NULLs when nothing matches.
     Left,
-    /// The left row once, when something matches (EXISTS, IN).
-    Semi,
-    /// The left row, when nothing matches (NOT EXISTS).
-    Anti,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -474,6 +470,7 @@ pub struct Frame {
 }
 
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant, reason = "a frame has two")]
 pub enum Edge {
     Unbounded,
     Current,

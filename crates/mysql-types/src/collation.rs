@@ -263,7 +263,7 @@ impl Collation {
     /// Appends a key whose byte order is this collation's. Equal strings have equal keys. The key
     /// is no string of the collation: nothing gets the text back from it.
     pub fn sort_key(self, s: &[u8], out: &mut Vec<u8>) {
-        self.first_level(s, true, out);
+        self.first_level(s, usize::MAX, true, out);
         if let Order::Uca(v, levels) = self.0.order {
             for l in 1..levels {
                 out.extend_from_slice(&[0, 0]);
@@ -277,17 +277,16 @@ impl Collation {
         matches!(self.0.order, Order::Uca(..))
     }
 
-    /// The key of a text's first `n` weights, of the first level alone ([`Collation::is_unicodes`]).
+    /// The key of a text's first `n` weights, of the first level alone.
     pub fn first_weights(self, s: &[u8], n: usize, out: &mut Vec<u8>) {
-        let Order::Uca(v, _) = self.0.order else { unreachable!("a weight for each character") };
-        let weights = Weights::new(Uca::get(v), self.charset(), s, 0).take(n);
-        padded(weights, self.space(), true, |w, out| out.extend_from_slice(&(w as u16).to_be_bytes()), out);
+        self.first_level(s, n, true, out);
     }
 
     /// What the [`Collation::sort_key`] of every text begins with that begins with this, or with what LIKE takes
-    /// for it: in another case, say. Less than its own key where what comes next may change its end.
-    pub fn prefix_key(self, prefix: &[u8], out: &mut Vec<u8>) {
-        self.first_level(&prefix[..self.settled(prefix)], false, out);
+    /// for it: in another case, say. Less than its own key where what comes next may change its end. The same of
+    /// [`Collation::first_weights`] with their `n`.
+    pub fn prefix_key(self, prefix: &[u8], n: usize, out: &mut Vec<u8>) {
+        self.first_level(&prefix[..self.settled(prefix)], n, false, out);
     }
 
     /// How much of a text's beginning has its weights whatever comes next, and however it's written: up to where a
@@ -307,16 +306,16 @@ impl Collation {
         at.min(s.len())
     }
 
-    /// `whole`: with its end, where spaces at the end don't count.
-    fn first_level(self, s: &[u8], whole: bool, out: &mut Vec<u8>) {
+    /// The first `n` weights (bytes of a binary string). `whole`: with its end, where spaces at the end don't count.
+    fn first_level(self, s: &[u8], n: usize, whole: bool, out: &mut Vec<u8>) {
         let cs = self.charset();
         let space = self.space();
-        let padded = |weights: &mut dyn Iterator<Item = u32>, put: &dyn Fn(u32, &mut Vec<u8>), out: &mut Vec<u8>| padded(weights, space, whole, put, out);
+        let padded = |weights: &mut dyn Iterator<Item = u32>, put: &dyn Fn(u32, &mut Vec<u8>), out: &mut Vec<u8>| padded(&mut weights.take(n), space, whole, put, out);
         let put1 = |w: u32, out: &mut Vec<u8>| out.push(w as u8);
         let put2 = |w: u32, out: &mut Vec<u8>| out.extend_from_slice(&(w as u16).to_be_bytes());
         let put3 = |w: u32, out: &mut Vec<u8>| out.extend_from_slice(&w.to_be_bytes()[1..]);
         match self.0.order {
-            Order::Bytes if !self.0.pad => out.extend_from_slice(s),
+            Order::Bytes if !self.0.pad => out.extend_from_slice(&s[..s.len().min(n)]),
             Order::Bytes if cs.min_len() == 1 => padded(&mut s.iter().map(|&b| b as u32), &put1, out),
             Order::Bytes | Order::CodePoints => padded(&mut cs.iter(s).map(|c| c as u32), &put3, out),
             Order::Weights(t) => padded(&mut s.iter().map(|&b| t[b as usize] as u32), &put1, out),

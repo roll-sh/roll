@@ -217,7 +217,7 @@ impl Uca {
         several.sort_by_key(|(s, _)| (s[0], std::cmp::Reverse(s.len())));
         let mut list = Pages::new();
         let units = l.list();
-        let characters = char::decode_utf16(units.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])));
+        let characters = char::decode_utf16(units.as_chunks().0.iter().map(|b| u16::from_le_bytes(*b)));
         (first..).zip(characters).for_each(|(w, c)| list.set(c.expect("data made by tools/languages.py") as u32, w));
         let firsts: Vec<u32> = several.iter().map(|(s, _)| s[0]).collect();
         u.of = Some(Own { base, upper_first, moves, list, changed, several, starts: Vec::new() });

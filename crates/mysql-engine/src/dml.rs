@@ -194,7 +194,10 @@ impl<'a> Writer<'a> {
 /// 1062, with the values of the row's key as the server writes them.
 pub fn duplicate(rows: &Rows, index: usize, row: &[Value], env: &Env) -> Error {
     let text = |v: &Value, ty: &Type| value::text(v, ty, &env.zone).map_or("NULL".into(), |b| ty.charset().decode_lossy(&b).to_string());
-    let shown: Vec<String> = rows.indexes[index].parts[rows.table.within(&rows.table.indexes[index])..].iter().map(|(at, p)| text(&row[*at], &p.ty)).collect();
+    let shown: Vec<String> = rows.indexes[index].parts[rows.table.within(&rows.table.indexes[index])..].iter().map(|(at, p)| match &row[*at] {
+        Value::Bytes(b) => text(&Value::bytes(p.first(b).0.to_vec()), &p.ty),
+        v => text(v, &p.ty),
+    }).collect();
     Error::new(1062, format!("Duplicate entry '{}' for key '{}.{}'", shown.join("-"), rows.table.name, rows.table.indexes[index].name))
 }
 
@@ -317,6 +320,7 @@ async fn passes(cx: &mut Cx<'_>, check: Option<&ViewCheck>, row: &[Value]) -> Re
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments, reason = "one caller, each another thing")]
 pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, counter: Option<Counter>, hidden: Option<Counter>, mode: OnDuplicate, numbering: Numbering, among: Option<&mut Among>) -> Result<Changed> {
     let table = i.table.clone();
     let tx = cx.tx;
