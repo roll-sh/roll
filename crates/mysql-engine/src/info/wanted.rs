@@ -134,7 +134,7 @@ impl Finder<'_> {
 
     fn text(&self, e: &ast::Expr) -> Option<String> {
         match &e.kind {
-            E::Literal(Literal::String { value, charset: None }) => String::from_utf8(value.clone()).ok(),
+            E::Literal(Literal::String { value, charset: None }) => String::from_utf8(value.to_vec()).ok(),
             E::Param(n) => match self.params.get(*n as usize)? {
                 (Value::Bytes(b), ty) if ty.is_string() && !ty.is_binary() => Some(ty.charset().decode_lossy(b).into_owned()),
                 _ => None,

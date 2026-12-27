@@ -203,7 +203,7 @@ impl Parser<'_> {
                 p.string()?
             } else {
                 match p.literal()? {
-                    Literal::Hex { value, charset: None } | Literal::Bit { value, charset: None, .. } => value,
+                    Literal::Hex { value, charset: None } | Literal::Bit { value, charset: None, .. } => value.into(),
                     _ => return Err(p.error_at(start)),
                 }
             };
@@ -360,14 +360,14 @@ impl Parser<'_> {
         let alone = matches!(self.peek(1), Tok::Comma | Tok::Semicolon | Tok::End);
         if self.at_any(&[Kw::ON, Kw::ALL, Kw::BINARY, Kw::ROW, Kw::SYSTEM]) && alone {
             let value = self.any_word()?.name.into_bytes();
-            let kind = ExprKind::Literal(Literal::String { value, charset: None });
+            let kind = ExprKind::Literal(Literal::String { value: value.into(), charset: None });
             return Ok(Some(Expr { kind, span: self.since(start) }));
         }
         let mut expr = self.expr()?;
         if self.program.is_none()
             && let ExprKind::Column(ColumnName { schema: None, table: None, name }) = expr.kind
         {
-            expr.kind = ExprKind::Literal(Literal::String { value: name.name.into_bytes(), charset: None });
+            expr.kind = ExprKind::Literal(Literal::String { value: name.name.into_bytes().into(), charset: None });
         }
         Ok(Some(expr))
     }

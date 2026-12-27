@@ -8,7 +8,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
-use tenant_log::{At, Log};
+use tenant_log::{At, Kept, Log};
 
 pub type Fut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -173,11 +173,8 @@ impl Control {
         let now = now_ms();
         self.catalog.insert(&Database { deleted_ms: Some(now), purge_ms: Some(now + MAKING_MS), ..d.clone() })?;
         if let Err(e) = data.await {
-            // After an error of storage what was asked for may still arrive there, minutes later. The row stays, in the
-            // trash, and housekeeping deletes what has come by the time its hour is over.
-            if !matches!(e, Error::Internal(_) | Error::Uncertain(_)) {
-                self.purge(&d).await;
-            }
+            // (Also what may still arrive in storage, minutes later: `Log::delete` leaves it no place.)
+            self.purge(&d).await;
             return Err(e);
         }
         Ok(d)
@@ -191,10 +188,8 @@ impl Control {
     }
 
     async fn purge_now(&self, d: &Database) -> Result<()> {
-        match self.log.delete(&d.tenant).await {
-            Ok(()) | Err(tenant_log::Error::NotFound(_)) => {}
-            Err(e) => return Err(e.into()),
-        }
+        // Only once storage has answered that is it gone, whatever becomes of requests on their way.
+        self.log.delete(&d.tenant).await?;
         self.catalog.forget(&d.id, |c| self.engine.forget(c, &d.id))?;
         if let Some(f) = self.on_purged.get() {
             f(&d.id);
@@ -358,8 +353,9 @@ impl Control {
     }
 
     /// Purge what has been in the trash long enough, and collect garbage if anything was written.
-    /// Asks only the catalog when there is nothing to do.
-    pub async fn housekeeping(&self) -> Result<()> {
+    /// Asks only the catalog when there is nothing to do. Answers who pays for what is kept for branches
+    /// ([`Catalog::keep`]), as far as that was found now: both products' tenants are among them.
+    pub async fn housekeeping(&self) -> Result<Vec<Kept>> {
         // One that can't be purged now stays until the next time, and is in nobody's way.
         let mut failed = 0;
         loop {
@@ -386,10 +382,13 @@ impl Control {
             for why in &c.held {
                 tracing::error!(why, "garbage of roll sqlite or roll mysql stays until someone has looked: docs/databases/garbage.md");
             }
+            // (If it can't be written, the collection isn't over, and is done again in an hour.)
+            self.catalog.keep(&c.kept)?;
             self.catalog.collected(began, c.next_ms, c.held.is_empty())?;
             tracing::info!(product = self.product().name, objects = c.gone, held = c.held.len(), "garbage collected");
+            return Ok(c.kept);
         }
-        Ok(())
+        Ok(Vec::new())
     }
 }
 
@@ -407,8 +406,16 @@ pub fn spawn_housekeeping(controls: Vec<Arc<Control>>) {
                 {
                     break;
                 }
-                if let Err(e) = c.housekeeping().await {
-                    tracing::warn!(product = c.product().name, error = %e, "housekeeping failed; trying again in an hour");
+                match c.housekeeping().await {
+                    // (One it can't be written for now is told again by the next collection.)
+                    Ok(kept) => {
+                        for other in controls.iter().filter_map(Weak::upgrade).filter(|o| !Arc::ptr_eq(o, &c)) {
+                            if let Err(e) = other.catalog.keep(&kept) {
+                                tracing::warn!(product = other.product().name, error = %e, "who pays for what branches keep couldn't be written");
+                            }
+                        }
+                    }
+                    Err(e) => tracing::warn!(product = c.product().name, error = %e, "housekeeping failed; trying again in an hour"),
                 }
             }
         }
