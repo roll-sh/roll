@@ -1,0 +1,327 @@
+> create extension btree_gist
+-- CREATE EXTENSION
+
+> create extension citext
+-- CREATE EXTENSION
+
+> create schema o
+-- CREATE SCHEMA
+
+> create function o.lt(int,int) returns bool language sql immutable as 'select abs($1)<abs($2)'
+-- CREATE FUNCTION
+
+> create function o.eq(int,int) returns bool language sql immutable as 'select abs($1)=abs($2)'
+-- CREATE FUNCTION
+
+> create function o.cmp(int,int) returns int language sql immutable as 'select btint4cmp(abs($1),abs($2))'
+-- CREATE FUNCTION
+
+> create operator o.= (leftarg=int,rightarg=int,function=o.eq,commutator=operator(o.=))
+-- CREATE OPERATOR
+
+> create operator class o.ab for type int using btree as operator 3 o.=, function 1 o.cmp(int,int)
+-- CREATE OPERATOR CLASS
+
+> create table a(i int, t text, n int)
+-- CREATE TABLE
+
+> create index a_g on a using gist ((i + 0))
+-- CREATE INDEX
+
+> create index a_b on a ((i + 0) int4_ops, n)
+-- CREATE INDEX
+
+> create index a_h on a using hash ((i * 2))
+-- CREATE INDEX
+
+> create index a_f on a ((length(t)))
+-- CREATE INDEX
+
+> create index a_t on a ((t || 'x') text_pattern_ops)
+-- CREATE INDEX
+
+> alter table a add constraint a_x exclude using gist ((i + 0) with =, n with <>)
+-- ALTER TABLE
+
+> alter table a add constraint a_y exclude using btree ((n - i) with =)
+-- ALTER TABLE
+
+> insert into a values (1, 'a', 1), (2, 'b', 2)
+ERROR 23P01: conflicting key value violates exclusion constraint "a_y"
+DETAIL: Key ((n - i))=(0) conflicts with existing key ((n - i))=(0).
+OBJECTS: schema=public table=a constraint=a_y
+
+> alter table a alter i type bigint
+-- ALTER TABLE
+
+> select c.relname, a.attnum, o.opcname from pg_index x join pg_class c on c.oid = indexrelid join pg_attribute a on a.attrelid = c.oid join pg_opclass o on o.oid = indclass[a.attnum - 1] where indrelid = 'a'::regclass order by 1, 2
+relname:name | attnum:int2 | opcname:name
+a_b | 1 | int8_ops
+a_b | 2 | int4_ops
+a_f | 1 | int4_ops
+a_g | 1 | gist_int8_ops
+a_h | 1 | int8_ops
+a_t | 1 | text_pattern_ops
+a_x | 1 | gist_int8_ops
+a_x | 2 | gist_int4_ops
+a_y | 1 | int8_ops
+-- SELECT 9
+
+> select conname, pg_get_constraintdef(oid) from pg_constraint where conrelid = 'a'::regclass and contype = 'x' order by 1
+conname:name | pg_get_constraintdef:text
+a_x | EXCLUDE USING gist (((i + 0)) WITH =, n WITH <>)
+a_y | EXCLUDE USING btree (((n - i)) WITH =)
+-- SELECT 2
+
+> insert into a values (1, 'c', 3)
+-- INSERT 0 1
+
+> insert into a values (3000000000, 'c', 3)
+-- INSERT 0 1
+
+> insert into a values (3000000001, 'c', 4)
+ERROR 23P01: conflicting key value violates exclusion constraint "a_y"
+DETAIL: Key ((n - i))=(-2999999997) conflicts with existing key ((n - i))=(-2999999997).
+OBJECTS: schema=public table=a constraint=a_y
+
+> insert into a values (3000000000, 'd', 3)
+ERROR 23P01: conflicting key value violates exclusion constraint "a_y"
+DETAIL: Key ((n - i))=(-2999999997) conflicts with existing key ((n - i))=(-2999999997).
+OBJECTS: schema=public table=a constraint=a_y
+
+> alter table a alter t type varchar
+-- ALTER TABLE
+
+> alter table a alter i type numeric
+-- ALTER TABLE
+
+> select c.relname, a.attnum, o.opcname from pg_index x join pg_class c on c.oid = indexrelid join pg_attribute a on a.attrelid = c.oid join pg_opclass o on o.oid = indclass[a.attnum - 1] where indrelid = 'a'::regclass order by 1, 2
+relname:name | attnum:int2 | opcname:name
+a_b | 1 | numeric_ops
+a_b | 2 | int4_ops
+a_f | 1 | int4_ops
+a_g | 1 | gist_numeric_ops
+a_h | 1 | numeric_ops
+a_t | 1 | text_pattern_ops
+a_x | 1 | gist_numeric_ops
+a_x | 2 | gist_int4_ops
+a_y | 1 | numeric_ops
+-- SELECT 9
+
+> create table b(i int, exclude using btree ((i + 0) o.ab with operator(o.=)))
+-- CREATE TABLE
+
+> insert into b values (5)
+-- INSERT 0 1
+
+> insert into b values (-5)
+ERROR 23P01: conflicting key value violates exclusion constraint "b_expr_excl"
+DETAIL: Key ((i + 0))=(-5) conflicts with existing key ((i + 0))=(5).
+OBJECTS: schema=public table=b constraint=b_expr_excl
+
+> alter table b alter i type bigint
+ERROR 42804: operator class "o.ab" does not accept data type bigint
+
+> alter table b alter i type smallint
+-- ALTER TABLE
+
+> create table c(i int)
+-- CREATE TABLE
+
+> create unique index c_u on c ((i + 0) o.ab)
+-- CREATE INDEX
+
+> alter table c alter i type bigint
+ERROR 42804: operator class "o.ab" does not accept data type bigint
+
+> insert into c values (5)
+-- INSERT 0 1
+
+> insert into c values (-5)
+ERROR 23505: duplicate key value violates unique constraint "c_u"
+DETAIL: Key ((i + 0))=(-5) already exists.
+OBJECTS: schema=public table=c constraint=c_u
+
+> create table d(x text, exclude using btree ((x || '') with =))
+-- CREATE TABLE
+
+> insert into d values ('a'), ('b')
+-- INSERT 0 2
+
+> alter table d alter x type citext
+-- ALTER TABLE
+
+> insert into d values ('A')
+-- INSERT 0 1
+
+> select pg_get_constraintdef(oid) from pg_constraint where conrelid = 'd'::regclass
+pg_get_constraintdef:text
+EXCLUDE USING btree ((((x)::text || ''::text)) WITH =)
+-- SELECT 1
+
+> create table p(k int, r int4range, primary key (k, r without overlaps)) partition by list (k)
+-- CREATE TABLE
+
+> create table p1 partition of p for values in (1)
+-- CREATE TABLE
+
+> create table p2 partition of p default partition by hash (k)
+-- CREATE TABLE
+
+> create table p20 partition of p2 for values with (modulus 1, remainder 0)
+-- CREATE TABLE
+
+> alter table p add unique (k, r without overlaps)
+-- ALTER TABLE
+
+> insert into p values (1, '[1,5)'), (2, '[1,5)')
+-- INSERT 0 2
+
+> alter table p alter r type int8range using int8range(lower(r), upper(r))
+-- ALTER TABLE
+
+> select conrelid::regclass, conname, contype from pg_constraint where contype in ('p', 'u') and conrelid::regclass::text ~ '^p' order by 1, 2
+conrelid:regclass | conname:name | contype:char
+pg_default_acl | pg_default_acl_oid_index | p
+pg_default_acl | pg_default_acl_role_nsp_obj_index | u
+pg_tablespace | pg_tablespace_oid_index | p
+pg_tablespace | pg_tablespace_spcname_index | u
+pg_type | pg_type_oid_index | p
+pg_type | pg_type_typname_nsp_index | u
+pg_attribute | pg_attribute_relid_attnam_index | u
+pg_attribute | pg_attribute_relid_attnum_index | p
+pg_proc | pg_proc_oid_index | p
+pg_proc | pg_proc_proname_args_nsp_index | u
+pg_class | pg_class_oid_index | p
+pg_class | pg_class_relname_nsp_index | u
+pg_authid | pg_authid_oid_index | p
+pg_authid | pg_authid_rolname_index | u
+pg_auth_members | pg_auth_members_member_role_index | u
+pg_auth_members | pg_auth_members_oid_index | p
+pg_auth_members | pg_auth_members_role_member_index | u
+pg_database | pg_database_datname_index | u
+pg_database | pg_database_oid_index | p
+pg_foreign_server | pg_foreign_server_name_index | u
+pg_foreign_server | pg_foreign_server_oid_index | p
+pg_user_mapping | pg_user_mapping_oid_index | p
+pg_user_mapping | pg_user_mapping_user_server_index | u
+pg_sequence | pg_sequence_seqrelid_index | p
+pg_foreign_data_wrapper | pg_foreign_data_wrapper_name_index | u
+pg_foreign_data_wrapper | pg_foreign_data_wrapper_oid_index | p
+pg_shdescription | pg_shdescription_o_c_index | p
+pg_aggregate | pg_aggregate_fnoid_index | p
+pg_am | pg_am_name_index | u
+pg_am | pg_am_oid_index | p
+pg_amop | pg_amop_fam_strat_index | u
+pg_amop | pg_amop_oid_index | p
+pg_amop | pg_amop_opr_fam_index | u
+pg_amproc | pg_amproc_fam_proc_index | u
+pg_amproc | pg_amproc_oid_index | p
+pg_attrdef | pg_attrdef_adrelid_adnum_index | u
+pg_attrdef | pg_attrdef_oid_index | p
+pg_cast | pg_cast_oid_index | p
+pg_cast | pg_cast_source_target_index | u
+pg_constraint | pg_constraint_conrelid_contypid_conname_index | u
+pg_constraint | pg_constraint_oid_index | p
+pg_conversion | pg_conversion_default_index | u
+pg_conversion | pg_conversion_name_nsp_index | u
+pg_conversion | pg_conversion_oid_index | p
+pg_description | pg_description_o_c_o_index | p
+pg_index | pg_index_indexrelid_index | p
+pg_inherits | pg_inherits_relid_seqno_index | p
+pg_language | pg_language_name_index | u
+pg_language | pg_language_oid_index | p
+pg_largeobject | pg_largeobject_loid_pn_index | p
+pg_namespace | pg_namespace_nspname_index | u
+pg_namespace | pg_namespace_oid_index | p
+pg_opclass | pg_opclass_am_name_nsp_index | u
+pg_opclass | pg_opclass_oid_index | p
+pg_operator | pg_operator_oid_index | p
+pg_operator | pg_operator_oprname_l_r_n_index | u
+pg_rewrite | pg_rewrite_oid_index | p
+pg_rewrite | pg_rewrite_rel_rulename_index | u
+pg_statistic | pg_statistic_relid_att_inh_index | p
+pg_trigger | pg_trigger_oid_index | p
+pg_trigger | pg_trigger_tgrelid_tgname_index | u
+pg_opfamily | pg_opfamily_am_name_nsp_index | u
+pg_opfamily | pg_opfamily_oid_index | p
+pg_db_role_setting | pg_db_role_setting_databaseid_rol_index | p
+pg_largeobject_metadata | pg_largeobject_metadata_oid_index | p
+pg_extension | pg_extension_name_index | u
+pg_extension | pg_extension_oid_index | p
+pg_foreign_table | pg_foreign_table_relid_index | p
+pg_policy | pg_policy_oid_index | p
+pg_policy | pg_policy_polrelid_polname_index | u
+pg_partitioned_table | pg_partitioned_table_partrelid_index | p
+pg_statistic_ext | pg_statistic_ext_name_index | u
+pg_statistic_ext | pg_statistic_ext_oid_index | p
+pg_init_privs | pg_init_privs_o_c_o_index | p
+pg_statistic_ext_data | pg_statistic_ext_data_stxoid_inh_index | p
+pg_collation | pg_collation_name_enc_nsp_index | u
+pg_collation | pg_collation_oid_index | p
+pg_event_trigger | pg_event_trigger_evtname_index | u
+pg_event_trigger | pg_event_trigger_oid_index | p
+pg_enum | pg_enum_oid_index | p
+pg_enum | pg_enum_typid_label_index | u
+pg_enum | pg_enum_typid_sortorder_index | u
+pg_range | pg_range_rngmultitypid_index | u
+pg_range | pg_range_rngtypid_index | p
+pg_transform | pg_transform_oid_index | p
+pg_transform | pg_transform_type_lang_index | u
+pg_shseclabel | pg_shseclabel_object_index | p
+pg_seclabel | pg_seclabel_object_index | p
+pg_ts_dict | pg_ts_dict_dictname_index | u
+pg_ts_dict | pg_ts_dict_oid_index | p
+pg_ts_parser | pg_ts_parser_oid_index | p
+pg_ts_parser | pg_ts_parser_prsname_index | u
+pg_ts_config | pg_ts_config_cfgname_index | u
+pg_ts_config | pg_ts_config_oid_index | p
+pg_ts_config_map | pg_ts_config_map_index | p
+pg_ts_template | pg_ts_template_oid_index | p
+pg_ts_template | pg_ts_template_tmplname_index | u
+pg_replication_origin | pg_replication_origin_roiident_index | p
+pg_replication_origin | pg_replication_origin_roname_index | u
+pg_subscription | pg_subscription_oid_index | p
+pg_subscription | pg_subscription_subname_index | u
+pg_subscription_rel | pg_subscription_rel_srrelid_srsubid_index | p
+pg_publication | pg_publication_oid_index | p
+pg_publication | pg_publication_pubname_index | u
+pg_publication_rel | pg_publication_rel_oid_index | p
+pg_publication_rel | pg_publication_rel_prrelid_prpubid_index | u
+pg_publication_namespace | pg_publication_namespace_oid_index | p
+pg_publication_namespace | pg_publication_namespace_pnnspid_pnpubid_index | u
+pg_parameter_acl | pg_parameter_acl_oid_index | p
+pg_parameter_acl | pg_parameter_acl_parname_index | u
+p | p_k_r_key | u
+p | p_pkey | p
+p1 | p1_k_r_excl | u
+p1 | p1_pkey | p
+p2 | p2_k_r_excl | u
+p2 | p2_pkey | p
+p20 | p20_k_r_excl | u
+p20 | p20_pkey | p
+-- SELECT 118
+
+> insert into p values (1, '[4,6)')
+ERROR 23P01: conflicting key value violates exclusion constraint "p1_pkey"
+DETAIL: Key (k, r)=(1, [4,6)) conflicts with existing key (k, r)=(1, [1,5)).
+OBJECTS: schema=public table=p1 constraint=p1_pkey
+
+> drop table a, b, c, d, p
+-- DROP TABLE
+
+> drop schema o cascade
+NOTICE 00000: drop cascades to 5 other objects
+DETAIL: drop cascades to function o.lt(integer,integer)
+DETAIL: drop cascades to function o.eq(integer,integer)
+DETAIL: drop cascades to function o.cmp(integer,integer)
+DETAIL: drop cascades to operator o.=(integer,integer)
+DETAIL: drop cascades to operator family o.ab for access method btree
+-- DROP SCHEMA
+
+> drop extension citext
+-- DROP EXTENSION
+
+> drop extension btree_gist
+-- DROP EXTENSION
+
