@@ -101,9 +101,47 @@ A whole rolld with 10,000 roll mysql databases, beside one that never had any:
 | roll mysql, the console | 15 ms | 170 ms |
 | roll sqlite, the console | 170 ms | 373 ms |
 
-roll sqlite's includes starting a process for the database's SQLite. How much of it that is, and how much of
-that is gVisor's, wasn't measured. One more round of 20 new connections to roll mysql, the first after
+roll sqlite's is gVisor's price for starting a process ("Where roll sqlite's first answer goes", below). One more round of 20 new connections to roll mysql, the first after
 10,000 databases, had a median of 202 ms; it didn't come back.
+
+### Where roll sqlite's first answer goes
+
+2026-12-27, `SELECT a FROM t` over the console for a database that slept, medians. On Linux: the dev server's own
+kernel, 4 CPUs of it in a systemd unit, with a load of about 50 beside it. On gVisor: a cloud machine for builds.
+
+| a whole rolld (`fleet` build) | Linux | gVisor |
+| --- | ---: | ---: |
+| with a nursery (a database was started in the last 10 s) | 5.4 ms | 75 ms |
+| without one | 29 ms | 264 ms |
+| roll mysql, for comparison | 1.6 ms | 15 ms |
+| roll sqlite, once awake | 0.7 ms | |
+
+Step by step, in a small test program (its nursery starts faster than rolld's), with a nursery:
+
+| | Linux | gVisor |
+| --- | ---: | ---: |
+| the catalog's row | 0.1 ms | 0.7 ms |
+| the manifest, and the store open (the first pages come with it) | 0.3 ms | 1.4 ms |
+| the worker forked | 0.4 ms | 9 ms |
+| **its 36 threads made** | **1.8 ms** | **31 ms** |
+| seccomp | 0.3 ms | 1.1 ms |
+| SQLite open, set up, its first page | 0.6 ms | 5 ms |
+| the statement, a page, the answer | 0.2 ms | 4 ms |
+| all | 3.9 ms | 56 ms |
+
+Without a nursery about 7.5 ms come before that on Linux (95 ms on gVisor): the program starts, and tries out a
+worker, threads and all, before it says that it's ready. No lease is in these: the node was alone. Object
+storage was a local directory.
+
+What would shorten it, none of it built. On Linux the nursery holds about 16 MB, and a worker that served a query 2.6 MB.
+
+- **A worker ready ahead, while there is a nursery.** Workers are nobody's until rolld names a database, after all of
+  the above but SQLite's part. It would save about 2.5 ms of the 3.9 for at most 2.6 MB, and nothing would be there on
+  an idle node: it goes with the nursery.
+- **The same on an idle node** would save most of the 29 ms, for two processes and about 18 MB for good. That breaks
+  "What must hold", 1.
+- **The worker that was tried out becomes the first one**, instead of ending: one fork and 36 threads less without a nursery.
+- **Fewer threads**: they're half of a start. They are all made before seccomp, one for each connection allowed (32) and four.
 
 ## The layers
 
