@@ -558,10 +558,42 @@ roll's own accounts have no limit, and neither has a rolld without billing.
   counts with its size at least.
 - Past either, a new database, a branch or a restore is refused with 409 `limit_reached`, which says which limit
   and which plan. A restore makes no database that counts: only the storage and the trash can refuse it.
-- Past the storage, the account's databases **don't grow**: SQLite answers "database or disk is full", MySQL
-  1114, "The table is full". Reads, deletes and drops go on, and so does everything after enough was deleted. An
+- Past the storage, the account's databases **don't grow**: roll sqlite answers `SQLITE_FULL`, "the database may not
+  grow any further", MySQL 1114, "The table is full". Reads, deletes and drops go on, and so does everything after enough was deleted. An
   open database learns it within a minute. A statement that is running goes on to its end, so one long one can go
   past the limit.
+
+## Bills and the spend cap
+
+**Nothing is charged and no spend cap applies to either product yet.** What an account may have (above) is what
+bounds it until then.
+
+What billing offers ([docs/billing.md](../billing.md)) is enough: `Billing::record` takes line items, each once by its
+key, `Billing::check_spend` says whether an account reached its cap, and the summary, the statements and the
+invoice take the items of any product. roll packages reports so, once a day.
+
+What is missing:
+
+| | Where |
+| --- | --- |
+| **Prices**, decided. Items are recorded at list price and stay as they are, so nothing may be recorded before | `tenant_control::PRICING` |
+| **The daily report**: for every day that ended, an account's stored bytes, rows read and rows written, one item each, `sqlite:<what>:<account>:<day>`. One query a day on one node: a database that sleeps is a row in it, and isn't woken | a new `tenant-control/src/billing.rs`, run by housekeeping |
+| **Who paid on that day.** `databases.account` is who pays now. A database that changes its project in between has to be on both bills, each for its days | a column in `usage_days`, written with the day |
+| **The last days of a purged database.** Its `usage_days` go with it: they have to be reported first | `Catalog::forget`'s caller |
+| **The cap**: `check_spend` where a database, a branch or a restore is made, and where one may grow, beside the plan's limits | `rolld/src/databases.rs`, `limited_by` |
+
+What an account at its cap should see, as proposed:
+
+- Making a database, a branch or a restore is refused with 402 `spend_cap_reached`, as everywhere in roll. It says that
+  the cap can be raised, or when the month ends.
+- Its databases take no writes; the error says why, and it isn't "full". Deleting is a write that costs too, but it
+  is how somebody gets below a limit, so deletes and drops go on, as they do past the storage.
+- **Reads, exports and backups go on**, so that nobody is locked out of their own data. That costs roll something: rows
+  read are the cheapest line by far, and a node's shares bound them. The other way, stopping reads as machines sleep
+  at the cap, is the user's to choose.
+- Nothing is deleted, whatever it stores. What it stores beyond the cap isn't charged that month: overage stops at the cap.
+- The dashboard says it on the database's page and where the account's usage is, with the way to raise the cap. Raising it,
+  or a new month, opens everything within a minute.
 
 ## What it costs, and proposed prices
 

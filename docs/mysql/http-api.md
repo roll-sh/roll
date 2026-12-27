@@ -36,6 +36,7 @@ both databases share is [docs/databases/README.md](../databases/README.md). It f
 | `deleted` | 409 | the database is deleted: undelete it first |
 | `not_deleted` | 409 | undeleting a database that isn't deleted |
 | `exists` | 409 | the database has a user of that name |
+| `limit_reached` | 409 | the account has as many databases, or stores as much, as its plan gives ([what an account may have](../databases/README.md#what-an-account-may-have)); `error` says which. Once it stores that much, a write is refused as `sql`, 1114 |
 | `too_large` | 413 | a body or an answer over its limit |
 | `timeout` | 408 | the request's body took over 30 seconds to arrive: nothing ran |
 | `busy` | 503 | the database is moving to another node or too many requests wait for it: `Retry-After` |
