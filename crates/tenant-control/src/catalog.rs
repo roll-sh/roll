@@ -58,7 +58,7 @@ CREATE TABLE IF NOT EXISTS usage_days (
   PRIMARY KEY (id, day)
 );
 -- What a tenant's branches need of what it doesn't need itself any more, on whose bill (docs/databases/README.md,
--- "Who pays for what is stored"). Both are tenants, which a restore moves from one database to another.
+-- Who pays for what is stored). Both are tenants, which a restore moves from one database to another.
 CREATE TABLE IF NOT EXISTS kept (made_by TEXT NOT NULL, payer TEXT NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY (made_by, payer));
 CREATE INDEX IF NOT EXISTS kept_payer ON kept (payer);
 CREATE TABLE IF NOT EXISTS jobs (name TEXT PRIMARY KEY, at_ms INTEGER NOT NULL);
