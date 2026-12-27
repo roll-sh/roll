@@ -9,7 +9,7 @@ use mysql_parser::ast::{Show, StatementKind as S};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 /// `Com_…`, in the order SHOW STATUS lists them. Those of statements that never run stay 0.
