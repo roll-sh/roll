@@ -447,7 +447,7 @@ pub struct SessionState {
     /// (one a statement ended itself, COMMIT in a procedure, too).
     pub txn_ends: Cell<u64>,
     /// Open cursors (portals) by name.
-    pub cursors: RefCell<HashMap<String, super::cursor::Cursor>>,
+    pub cursors: RefCell<HashMap<String, Box<super::cursor::Cursor>>>,
     /// Names given to unnamed PL/pgSQL cursors (`<unnamed portal N>`).
     pub portal_seq: Cell<u32>,
     /// `plpgsql.variable_conflict` as each function body was first run in this session
@@ -689,7 +689,7 @@ impl SessionState {
         let cursor = self
             .cursors
             .try_borrow()
-            .is_ok_and(|c| c.values().any(|c| c.lazy.is_some() && c.rels.contains(&oid)));
+            .is_ok_and(|c| c.values().any(|c| (c.lazy.is_some() || c.active) && c.rels.contains(&oid)));
         if cursor || self.in_use.borrow().contains(&oid) {
             return Err(crate::error::Error::new(
                 crate::error::code::OBJECT_IN_USE,

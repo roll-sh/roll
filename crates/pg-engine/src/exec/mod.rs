@@ -1122,7 +1122,8 @@ impl Node for InstrNode {
 /// few rows at a time: CTE and work tables, cached subquery results, ephemeral relations.
 #[derive(Default)]
 pub struct Kept {
-    run: Run,
+    /// (None: nothing yet.)
+    run: Option<Box<Run>>,
     enrs: Vec<Rc<Enr>>,
     pub closed_asked: Vec<u32>,
 }
@@ -1617,18 +1618,25 @@ impl<'a> ExecCtx<'a> {
         std::mem::swap(&mut *self.sys_rel_scans.borrow_mut(), &mut run.sys_rel_scans);
     }
 
-    /// Take what a running plan keeps in this context (see `Kept`).
-    pub fn keep(&self) -> Kept {
-        let mut run = Run::default();
-        self.swap_run(&mut run);
-        Kept { run, enrs: self.enrs.borrow().clone(), closed_asked: self.closed_asked.borrow().clone() }
+    /// Take back what `lend` gave, as the plan left it.
+    pub fn take_back(&self, k: &mut Kept) {
+        self.swap_run(k.run.get_or_insert_default());
+        k.enrs = self.enrs.take();
+        k.closed_asked = self.closed_asked.take();
     }
 
-    /// Give a running plan back what it kept (see `Kept`).
-    pub fn restore(&self, mut k: Kept) {
-        self.swap_run(&mut k.run);
-        *self.enrs.borrow_mut() = k.enrs;
-        *self.closed_asked.borrow_mut() = k.closed_asked;
+    /// What a `child` that ran nothing keeps.
+    pub fn kept_new(&self) -> Kept {
+        Kept { run: None, enrs: self.enrs.borrow().clone(), closed_asked: Default::default() }
+    }
+
+    /// Give a running plan what it kept (see `Kept`), in this context made for it.
+    pub fn lend(&self, k: &mut Kept) {
+        if let Some(run) = &mut k.run {
+            self.swap_run(run);
+        }
+        self.enrs.replace(std::mem::take(&mut k.enrs));
+        self.closed_asked.replace(std::mem::take(&mut k.closed_asked));
     }
 
     /// A context for running a nested statement (PL/pgSQL): same transaction, clock and

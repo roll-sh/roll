@@ -14059,8 +14059,7 @@ EXPLAIN. json[b]_populate_record is a scalar function outside FROM (a window's a
 
 Against 18.6: 2324 of 2370 statement, language and volatility cases (778 before), all the non-volatile ones.
 Open: in volatile functions these are still unsupported (0A000): CHECKPOINT, SET CONSTRAINTS, SET ROLE, SET
-TRANSACTION, COPY with a file, DEALLOCATE, DISCARD, LOAD, PREPARE, and EXPLAIN in a SQL function; OPEN of an INSERT ...
-RETURNING, SHOW or EXPLAIN is refused as no cursor (42P11).
+TRANSACTION, COPY with a file, DEALLOCATE, DISCARD, LOAD, PREPARE, and EXPLAIN in a SQL function.
 
 ## Windows: frame offsets, frames that stay, partition order (cand/a367-46d, 2026-12-24)
 
@@ -42313,6 +42312,17 @@ decides on a row asks `eval_bool`.** One expression to PostgreSQL, so `eval`: a 
   items without them, as `Binder::writing` does. The rights and policies of the table such an item names are asked for the role that runs it. Golden a365_with_writes, with its control: the same writes once the policy lets the rows through.
 Golden a365_rule_levels; object_rights `a_barrier_over_any_view_with_rules_hides_its_rows`, `a_barrier_condition_without_columns_hides_every_row`, each with a control: the same writes must fail where the row is shown.
 
+## PL/pgSQL loops over a query, cursors and argument lists (agent 365, cand/a365-54, 2026-12-27)
+
+- **A FOR loop over a query reads it through a portal** (exec_for_query; `Interp::portal_loop`, one for queries, EXECUTE and cursors), which ran to its end before the first round. In a function, or a block inside a transaction block, 10 rows are
+  fetched, then 50 at a time; one at a time over a cursor and where the body may end the transaction. So a volatile function of the query sees what earlier rounds wrote, runs for no row after an EXIT's batch, and an error in a later row comes after the rounds before its batch.
+  Without a row the target is set to NULL. The portal is listed (pg_cursors), pinned (CLOSE: 24000), keeps its tables in use (DROP, TRUNCATE, ALTER in the body: 55006), and a COMMIT in the body stores its rows, or refuses (55000) if its query writes.
+- **One at a time costs what a batch does** (`Cursor::read_ahead`): where nothing can tell (immutable functions only, no row locks, nothing written) the query is asked for 1, 2, 4 .. 64 rows; an error it raises for one is kept until the loop is there.
+- **A cursor whose query runs is still the session's** (`Cursor::active`, `taken`): a stand-in is listed, keeps its tables in use, and can't be fetched from or closed by what its query calls. It was out of the session while it ran.
+- **A cursor over a query without FROM runs at its first FETCH**, like any other; only its constant calls run at OPEN (planning). OPEN takes an INSERT, UPDATE or DELETE with RETURNING, EXPLAIN and SHOW; one that writes runs at the first FETCH by a snapshot taken there.
+- **An argument list is read by one snapshot** (`several_reads`): OPEN's, CALL's, EXECUTE's of a prepared statement. A sub-select, aggregate, window or set-returning function in CALL's is refused by its clause's name (`Clause::Call`).
+Goldens a365_loop_fetch, a365_loop_portal.
+
 ## What a PL/pgSQL expression sees, and equal set-returning calls (agent 365, cand/a365-47, 2026-12-27)
 
 - **A PL/pgSQL expression, or a one-row query without FROM, reads by one snapshot, taken as it begins** (exec_eval_simple_expr, _SPI_execute_plan): evaluated directly, each sub-select and STABLE call in it took its own, so one after a volatile call saw what that call wrote (`v := nx() + (SELECT count(*) FROM t)`).
@@ -42320,9 +42330,6 @@ Golden a365_rule_levels; object_rights `a_barrier_over_any_view_with_rules_hides
 - **Equal set-returning calls in a select list** run each for itself where every one is a whole item, volatile or not, and none has a deeper one beside it: PostgreSQL makes one ProjectSet for each depth of calls in calls' arguments, every one but the last with
   each call once, the last one with the list's items as they stand (split_pathtarget_at_srfs, add_sp_item_to_pathtarget). They are one as soon as one is inside an expression or a grouping key. They were always one.
 - **A query without FROM of an EXECUTE** (`INTO`, OPEN .. FOR, FOR .. IN) reads by a snapshot of its own (`routine_command`): it read by that of the statement that called the function, so that two sessions that took a lock and then the next number got the same one.
-- Open, the next one: **a FOR loop's query is run to its end before the first round.** 18.6 fetches ten rows, then fifty at a time in a function, and ONE at a time in a DO block or procedure that isn't in a transaction block: a volatile function in the select list
-  sees what earlier rounds wrote (0, 1, 2, 3 there, 0, 0, 0, 0 here), and after an EXIT it hasn't run for the rest. A cursor over a query without FROM runs at OPEN here, at the first FETCH there.
-- Open: argument lists are evaluated one by one (`OPEN c(w(), r())`, `CALL p(..)`, EXECUTE of a prepared statement); 18.6 takes one snapshot for all. `CALL p((SELECT ..))` runs here, 18.6 refuses it (0A000).
 - Open: an ordinary volatile call between set-returning ones runs after all of them, in 18.6 in the list's order. `GROUP BY 1, 2` over two equal volatile items has a key for each in 18.6, one here; equal window calls over a STABLE function are one there.
 - Open, older: PL/pgSQL can't assign to an element of a jsonb variable (`j['k'] := v`: 42804), to an array's slice (`a[1:2] := ..`) or to a field of an element (`p[1].a := ..`).
 Goldens a365_one_snapshot, a365_snapshot_edges; isolation spec roll-plpgsql-snapshots.

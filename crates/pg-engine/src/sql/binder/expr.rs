@@ -4926,6 +4926,7 @@ impl Binder<'_, '_> {
             Clause::PartitionBound => Some("partition bound"),
             Clause::CopyWhere => Some("COPY FROM WHERE condition"),
             Clause::ExecuteParam => Some("EXECUTE parameter"),
+            Clause::Call => Some("CALL argument"),
             _ => None,
         };
         if let Some(what) = banned

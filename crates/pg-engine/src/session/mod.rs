@@ -2804,7 +2804,7 @@ impl Session {
                     parallel = true;
                     run_as_parallel_worker(ctx, &bq.plan, &mut put)?;
                 } else if streams && fetch > 0 {
-                    suspended = Some(Box::new(run_suspendable(ctx, &bq.plan, params, fetch, &mut put)?));
+                    suspended = Some(run_suspendable(ctx, &bq.plan, params, fetch, &mut put)?);
                 } else if streams && let Some(k) = kept.take() {
                     // (Rows a plain index scan gives as stored go out from their stored
                     // values where the sink can send them so: `RowSink::row_stored`.)
@@ -3172,7 +3172,7 @@ impl Session {
                     [s, n] => (Some(s.as_str()), n.as_str()),
                     _ => (None, fname.last().map(String::as_str).unwrap_or("")),
                 };
-                b.resolve_routine(schema, name, &fc.args, fc.func_variadic, fc.location, true)?;
+                b.in_clause(crate::sql::binder::Clause::Call, |b| b.resolve_routine(schema, name, &fc.args, fc.func_variadic, fc.location, true))?;
                 Ok(b.params)
             })?;
             p.param_types = inferred
@@ -3347,7 +3347,7 @@ impl Session {
                     .cursors
                     .borrow()
                     .get(&f.portalname)
-                    .map(|c| c.cols.as_slice().into())),
+                    .map(|c| c.cols.clone())),
                 Some(NodeEnum::ExecuteStmt(e)) => match self.prepared.get(&e.name).cloned() {
                     Some(inner_p) => self.describe(&inner_p),
                     None => Ok(None),
@@ -3980,7 +3980,7 @@ impl Session {
             .cursors
             .borrow()
             .get(name)
-            .map(|c| (Some(c.cols.as_slice().into()), Vec::new()))
+            .map(|c| (Some(c.cols.clone()), Vec::new()))
     }
 
     pub fn close_statement(&mut self, name: &str) {
@@ -4796,6 +4796,7 @@ pub(crate) fn end_txn_midway(ctx: &ExecCtx, commit: bool, chain: bool) -> Result
             format!("cannot {what} while a subtransaction is active"),
         ));
     }
+    crate::session::cursor::hold_pinned(ctx)?;
     if commit {
         crate::session::ddl::apply_rewrite_views(ctx, None)?;
     }
@@ -4805,8 +4806,8 @@ pub(crate) fn end_txn_midway(ctx: &ExecCtx, commit: bool, chain: bool) -> Result
         crate::exec::trigger::fire_deferred(ctx, None, false)?;
         crate::exec::dml::check_deferred(ctx, None, false)?;
     }
-    // A loop's cursor (and, committing, a holdable one) outlives the transaction: its query
-    // runs to the end in it.
+    // A loop's cursor (above) and, committing, a holdable one outlive the transaction: their
+    // queries run to the end in it.
     crate::session::cursor::persist_for_commit(ctx, commit)?;
     let (iso, ro) = {
         let t = ctx.txn.borrow();
@@ -5117,8 +5118,8 @@ fn run_suspendable(
     params: &[Value],
     fetch: usize,
     put: &mut dyn FnMut(Row, &ExecCtx) -> Result<()>,
-) -> Result<cursor::Lazy> {
-    let mut lazy = cursor::Lazy::new(ctx, plan.clone(), std::rc::Rc::new(Vec::new()), None, ctx.child(&[]).keep())
+) -> Result<Box<cursor::Lazy>> {
+    let mut lazy = cursor::Lazy::new(ctx, plan.clone(), std::rc::Rc::new(Vec::new()), None, ctx.kept_new())
         .with_params(params.to_vec());
     lazy.each_row(ctx, fetch, put)?;
     Ok(lazy)

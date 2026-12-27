@@ -22253,6 +22253,22 @@ pub fn plan_observable(p: &Plan) -> bool {
     plan(p)
 }
 
+/// Whether running `p` calls immutable functions only: what a STABLE one reads (a setting) can
+/// change while the plan is stopped at a row.
+pub fn plan_immutable(p: &Plan) -> bool {
+    fn sets(p: &Plan) -> bool {
+        let own = match p {
+            Plan::FunctionScan { calls, .. } | Plan::ProjectSet { srfs: calls, .. } => {
+                calls.iter().all(|c| c.func.volatility == 'i' && c.body.is_none())
+            }
+            Plan::PlCall { .. } => false,
+            _ => true,
+        };
+        own && plan_inputs(p).iter().all(|c| sets(c))
+    }
+    sets(p) && !plan_volatile_by(p, &|e| !e.is_immutable())
+}
+
 fn plan_volatile_by(p: &Plan, vol: &dyn Fn(&Expr) -> bool) -> bool {
     let mut es = Vec::new();
     node_exprs(p, &mut es);

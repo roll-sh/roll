@@ -2068,7 +2068,7 @@ fn empty_value(ty: &DataType) -> Value {
 enum Compiled {
     Query {
         plan: Arc<Plan>,
-        cols: Vec<OutCol>,
+        cols: Arc<[OutCol]>,
         /// A FROM-less SELECT: its expressions, evaluated directly.
         simple: Option<Vec<Expr>>,
         /// Coercions of the result columns to the requested types.
@@ -2934,11 +2934,6 @@ impl<'c, 'a> Interp<'c, 'a> {
         bind_node(&mut b, *node, targets)
     }
 
-    /// Run a bound query with the current variable values.
-    fn run(&mut self, c: &Compiled) -> Result<(Vec<Row>, u64)> {
-        self.run_plan(c, None)
-    }
-
     /// _SPI_execute_plan's and SPI_cursor_open's check of a non-volatile function's command,
     /// right before it runs.
     fn check_read_only(&self, c: &Compiled) -> Result<()> {
@@ -2956,10 +2951,10 @@ impl<'c, 'a> Interp<'c, 'a> {
         tag.map_or(Ok(()), |t| Err(crate::session::cmdtag::not_allowed(&t)))
     }
 
-    /// Run `c`, or `plan` in its place (a variant of its plan).
-    fn run_plan(&mut self, c: &Compiled, plan: Option<&Arc<Plan>>) -> Result<(Vec<Row>, u64)> {
+    /// Run a bound query with the current variable values.
+    fn run(&mut self, c: &Compiled) -> Result<(Vec<Row>, u64)> {
         let Compiled::Query {
-            plan: own,
+            plan,
             simple,
             coerce,
             perms,
@@ -2971,12 +2966,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         else {
             unreachable!()
         };
-        let plan = plan.unwrap_or(own);
-        let mut simple = if std::ptr::eq(plan.as_ref(), own.as_ref()) {
-            simple
-        } else {
-            &None
-        };
+        let mut simple = simple;
         self.check_read_only(c)?;
         crate::sql::binder::perms::check(perms, &self.cx())?;
         let values: Vec<Value> = self.vars.iter().map(|v| v.value.clone()).collect();
@@ -3550,6 +3540,11 @@ impl<'c, 'a> Interp<'c, 'a> {
 
     /// Assign a result row to INTO / FOR targets.
     fn assign_row(&mut self, targets: &[Target], row: Option<Row>, cols: &[OutCol]) -> Result<()> {
+        self.assign_row_of(targets, row, cols, &mut None)
+    }
+
+    /// `assign_row` of one of many rows of `cols`, whose record type `made` keeps.
+    fn assign_row_of(&mut self, targets: &[Target], row: Option<Row>, cols: &[OutCol], made: &mut Option<DataType>) -> Result<()> {
         let have_row = row.is_some();
         let row = row.unwrap_or_else(|| vec![Value::Null; cols.len()]);
         if targets.len() == 1 {
@@ -3567,7 +3562,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                     let n = rt.fields.len();
                     self.multi_assign_check(n.saturating_sub(cols.len()), cols.len() > n)?;
                 }
-                let rty = record_type(cols);
+                let rty = made.get_or_insert_with(|| record_type(cols)).clone();
                 let v = Value::Record(Arc::new(row));
                 let v = self.cast(v, &rty, &p.ty)?;
                 let vty = if p.ty == DataType::Record {
@@ -3860,66 +3855,17 @@ impl<'c, 'a> Interp<'c, 'a> {
                 query,
                 body,
             } => {
-                // PostgreSQL runs these loops through an unnamed portal.
                 // Its rows are fetched outside SPI: only preparing it is a query's frame.
-                let (rows, cols) = match query {
-                    QuerySrc::Static(q) => {
-                        let c =
-                            self.spi("SQL statement", &q.text, 0, |me| me.compile(q, true, None))?;
-                        cursor_plan(&self.cx(), &c)?;
-                        if self.read_only {
-                            self.spi("SQL statement", &q.text, 0, |me| me.check_read_only(&c))?;
-                        }
-                        // (EXPLAIN returns its plan's lines like a query.)
-                        let cols = match &*c {
-                            Compiled::Query { cols, .. } => Some(cols.clone()),
-                            Compiled::Utility(n)
-                                if matches!(n.node.as_ref(), Some(NodeEnum::ExplainStmt(_))) =>
-                            {
-                                None
-                            }
-                            _ => {
-                                return Err(Error::new(
-                                    code::SYNTAX_ERROR,
-                                    "cannot open a non-SELECT query in a FOR loop",
-                                ));
-                            }
-                        };
-                        self.next_portal();
-                        match (cols, &*c) {
-                            (Some(cols), _) => (self.run(&c)?.0, cols),
-                            (None, Compiled::Utility(n)) => {
-                                let Some(NodeEnum::ExplainStmt(e)) = n.node.as_ref() else {
-                                    unreachable!()
-                                };
-                                let cx = self.cx();
-                                let child = cx.child(&[]);
-                                let r = crate::session::explain_spi::explain(&child, e, Vec::new());
-                                self.cx()
-                                    .notices
-                                    .borrow_mut()
-                                    .extend(child.notices.borrow_mut().drain(..));
-                                r?
-                            }
-                            _ => unreachable!(),
-                        }
-                    }
-                    QuerySrc::Dynamic(q, using) => {
-                        self.next_portal();
-                        let (rows, cols, _) = self.execute(q, using, Dynamic::Cursor)?;
-                        (rows, cols)
-                    }
+                let open = match query {
+                    QuerySrc::Static(q) => self.cursor_query(q, None, false)?,
+                    QuerySrc::Dynamic(q, using) => self.execute_cursor(q, using, None, false)?,
                 };
-                let any = !rows.is_empty();
-                for row in rows {
-                    self.assign_row(targets, Some(row), &cols)?;
-                    let f = self.stmts(body)?;
-                    if let Some(f) = Self::loop_flow(f, label) {
-                        self.set_found(any);
-                        return Ok(f);
-                    }
-                }
-                self.set_found(any);
+                let name = open.name.clone();
+                let c = self.start_portal(open, false)?;
+                self.cx().sess.cursors.borrow_mut().insert(name.clone(), Box::new(c));
+                // (exec_for_query fetches ahead, but where the body may end the transaction.)
+                let batch = if self.atomic { (10, 50) } else { (1, 1) };
+                return self.portal_loop(&name, batch, targets, body, label);
             }
             StmtKind::ForEach {
                 label,
@@ -4204,7 +4150,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                     }
                     QuerySrc::Dynamic(q, using) => {
                         let (rows, cols, _) = self.execute(q, using, Dynamic::Tuples)?;
-                        (rows, cols, self.last_sql.take().unwrap_or_default())
+                        (rows, cols.into(), self.last_sql.take().unwrap_or_default())
                     }
                 };
                 // The query's columns must be the result's (`convert_tuples_by_position`),
@@ -4264,7 +4210,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                 let n = rows.len();
                 for r in rows {
                     let mut out = Vec::with_capacity(r.len());
-                    for ((v, c), t) in r.into_iter().zip(&cols).zip(&want) {
+                    for ((v, c), t) in r.into_iter().zip(cols.iter()).zip(&want) {
                         out.push(self.cast(v, &c.ty, t)?);
                     }
                     self.result.push(out);
@@ -4433,8 +4379,9 @@ impl<'c, 'a> Interp<'c, 'a> {
             }
             StmtKind::Close(cursor) => {
                 let name = self.portal(cursor)?;
-                if self.cx().sess.cursors.borrow_mut().remove(&name).is_none() {
-                    return Err(no_cursor(&name));
+                match crate::session::cursor::remove(self.cx().sess, &name)? {
+                    Some(c) => c.end(&self.cx())?,
+                    None => return Err(no_cursor(&name)),
                 }
             }
             StmtKind::ForCursor {
@@ -4448,9 +4395,6 @@ impl<'c, 'a> Interp<'c, 'a> {
                     .lookup(cursor)
                     .is_some_and(|slot| self.vars[slot].value.is_null());
                 let name = self.open_cursor(cursor, None, &OpenSrc::Bound(args.clone()))?;
-                if let Some(c) = self.cx().sess.cursors.borrow_mut().get_mut(&name) {
-                    c.pinned = true;
-                }
                 // The loop variable is implicitly a record of the loop's scope.
                 let (nv, ns) = (self.vars.len(), self.scope.len());
                 if let [t] = &targets[..]
@@ -4458,41 +4402,13 @@ impl<'c, 'a> Interp<'c, 'a> {
                 {
                     self.push_var(&t.parts[0], DataType::Record, Value::Null);
                 }
-                let r = (|| -> Result<Option<Flow>> {
-                    let mut any = false;
-                    loop {
-                        let Some((rows, cols, _)) = crate::session::cursor::fetch(
-                            &self.cx(),
-                            &name,
-                            pg_query::protobuf::FetchDirection::FetchForward,
-                            1,
-                            true,
-                        )?
-                        else {
-                            return Err(no_cursor(&name));
-                        };
-                        let row = rows.into_iter().next();
-                        let Some(row) = row else { break };
-                        any = true;
-                        self.assign_row(targets, Some(row), &cols)?;
-                        let f = self.stmts(body)?;
-                        if let Some(f) = Self::loop_flow(f, label) {
-                            self.set_found(any);
-                            return Ok(Some(f));
-                        }
-                    }
-                    self.set_found(any);
-                    Ok(None)
-                })();
+                let r = self.portal_loop(&name, (1, 1), targets, body, label);
                 self.vars.truncate(nv);
                 self.scope.truncate(ns);
-                self.cx().sess.cursors.borrow_mut().remove(&name);
                 if unnamed && let Some(slot) = self.lookup(cursor) {
                     self.vars[slot].value = Value::Null;
                 }
-                if let Some(f) = r? {
-                    return Ok(f);
-                }
+                return r;
             }
             StmtKind::EndTxn { commit, chain } => {
                 if self.atomic {
@@ -4509,6 +4425,50 @@ impl<'c, 'a> Interp<'c, 'a> {
             }
         }
         Ok(Flow::Normal)
+    }
+
+    /// exec_for_query: the body for each row of the portal `name`, `batch.0` rows fetched first and
+    /// `batch.1` each time after them; the portal is the loop's while it runs, and gone after it.
+    fn portal_loop(&mut self, name: &str, batch: (i64, i64), targets: &[Target], body: &[Stmt], label: &Option<String>) -> Result<Flow> {
+        let cols = match self.cx().sess.cursors.borrow_mut().get_mut(name) {
+            Some(c) => {
+                c.pinned = true;
+                if batch.1 == 1 {
+                    c.read_ahead();
+                }
+                c.cols.clone()
+            }
+            None => return Err(no_cursor(name)),
+        };
+        let r = (|| {
+            let (mut any, mut n, mut made) = (false, batch.0, None);
+            loop {
+                let Some(rows) = crate::session::cursor::next_rows(&self.cx(), name, n)? else {
+                    return Err(no_cursor(name));
+                };
+                if rows.is_empty() {
+                    if !any {
+                        self.assign_row(targets, None, &cols)?;
+                    }
+                    self.set_found(any);
+                    return Ok(Flow::Normal);
+                }
+                (any, n) = (true, batch.1);
+                for row in rows {
+                    self.assign_row_of(targets, Some(row), &cols, &mut made)?;
+                    let f = self.stmts(body)?;
+                    if let Some(f) = Self::loop_flow(f, label) {
+                        self.set_found(true);
+                        return Ok(f);
+                    }
+                }
+            }
+        })();
+        let c = self.cx().sess.cursors.borrow_mut().remove(name);
+        match (r, c) {
+            (Ok(f), Some(c)) => c.end(&self.cx()).map(|()| f),
+            (r, _) => r,
+        }
     }
 
     /// A static SQL statement.
@@ -4742,10 +4702,11 @@ impl<'c, 'a> Interp<'c, 'a> {
             }
             NodeEnum::CallStmt(c) => {
                 let (f, args) = crate::session::bind_call(&self.cx(), c, params)?;
-                let values = args
-                    .iter()
-                    .map(|e| eval(e, &[], &self.cx()))
-                    .collect::<Result<Vec<_>>>()?;
+                let cx = self.cx();
+                let child = cx.child(&[]);
+                let values = child.routine_command(|| simple_row(&args, several_reads(&args), &child));
+                cx.notices.borrow_mut().extend(child.notices.borrow_mut().drain(..));
+                let values = values?;
                 call_procedure(&self.cx(), &f, values, self.atomic)?;
                 return Ok(());
             }
@@ -4898,7 +4859,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                         } else {
                             rows.len() as u64
                         };
-                        Ok((rows, cols, n))
+                        Ok((rows, cols.to_vec(), n))
                     }
                     Compiled::Utility(node) => {
                         match node.node.as_ref() {
@@ -4917,10 +4878,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                             Some(NodeEnum::DoStmt(d)) => run_do(&child, &do_body(d)?, self.atomic)?,
                             Some(NodeEnum::CallStmt(c)) => {
                                 let (f, args) = crate::session::bind_call(&child, c, &[])?;
-                                let values = args
-                                    .iter()
-                                    .map(|e| eval(e, &[], &child))
-                                    .collect::<Result<Vec<_>>>()?;
+                                let values = child.routine_command(|| simple_row(&args, several_reads(&args), &child))?;
                                 call_procedure(&child, &f, values, self.atomic)?;
                             }
                             Some(n) => spi_utility(&child, n)?,
@@ -4978,9 +4936,10 @@ impl<'c, 'a> Interp<'c, 'a> {
         };
         let cx = self.cx();
         let mut b = self.binder(&cx);
-        let (f, args) = b
-            .resolve_routine(schema, name, &fc.args, fc.func_variadic, fc.location, true)
-            .map_err(internal_pos)?
+        let frame = Frame::Query { kind: "SQL statement", text: e.text.clone(), shift: 0 };
+        let (f, args) = cx
+            .sess
+            .framed(frame, |_| b.in_clause(crate::sql::binder::Clause::Call, |b| b.resolve_routine(schema, name, &fc.args, fc.func_variadic, fc.location, true)))?
             .expect("CALL resolves or fails");
         // Where each output parameter's value goes.
         let params = f.all_params();
@@ -5024,11 +4983,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         let values: Vec<Value> = self.vars.iter().map(|v| v.value.clone()).collect();
         let cx = self.cx();
         let child = cx.child(&[]);
-        let r = child.with_outer(Rc::new(values), || {
-            args.iter()
-                .map(|e| eval(e, &[], &child))
-                .collect::<Result<Vec<Value>>>()
-        });
+        let r = child.with_outer(Rc::new(values), || child.routine_command(|| simple_row(&args, several_reads(&args), &child)));
         self.cx()
             .notices
             .borrow_mut()
@@ -5099,7 +5054,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                 format!("cursor \"{name}\" already in use"),
             ));
         }
-        let (rows, cols, keyed, text, backward) = match (src, &def) {
+        let open = match (src, &def) {
             (OpenSrc::Bound(args), Some((query, params, _))) => {
                 // The parser checked the arguments and put them in parameter order.
                 let (query, params) = (query.clone(), params.clone());
@@ -5114,7 +5069,8 @@ impl<'c, 'a> Interp<'c, 'a> {
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
-                for ((_, ty), (_, e)) in params.iter().zip(args) {
+                self.held = Some(None);
+                let r = params.iter().zip(args).try_for_each(|((_, ty), (_, e))| -> Result<()> {
                     let ty = self.resolve_type(ty)?;
                     let (v, _) = self.eval(e, Some(&ty)).map_err(|mut err| {
                         if let Some(c) = &err.context {
@@ -5125,13 +5081,16 @@ impl<'c, 'a> Interp<'c, 'a> {
                         err
                     })?;
                     values.push(Some((v, ty)));
-                }
+                    Ok(())
+                });
+                self.held = None;
+                r?;
                 let (scope, nvars) = (self.scope.len(), self.vars.len());
                 for ((p, _), v) in params.iter().zip(values) {
                     let (v, ty) = v.expect("checked");
                     self.push_var(p, ty, v);
                 }
-                let r = self.cursor_query(&query);
+                let r = self.cursor_query(&query, named.clone(), true);
                 self.scope.truncate(scope);
                 self.vars.truncate(nvars);
                 r?
@@ -5148,8 +5107,8 @@ impl<'c, 'a> Interp<'c, 'a> {
                     format!("cursor \"{var}\" is already bound to a query"),
                 ));
             }
-            (OpenSrc::Query(q), None) => self.cursor_query(q)?,
-            (OpenSrc::Execute(q, using), None) => self.execute_cursor(q, using)?,
+            (OpenSrc::Query(q), None) => self.cursor_query(q, named.clone(), true)?,
+            (OpenSrc::Execute(q, using), None) => self.execute_cursor(q, using, named.clone(), true)?,
         };
         // (exec_check_assignable: a NULL variable is given the portal's name.)
         if named.is_none() && self.vars[slot].constant {
@@ -5158,38 +5117,16 @@ impl<'c, 'a> Interp<'c, 'a> {
                 format!("variable \"{}\" is declared CONSTANT", self.vars[slot].name),
             ));
         }
-        let name = named.unwrap_or_else(|| self.next_portal());
-        let scroll = scroll.or(def.and_then(|d| d.2)).unwrap_or(backward);
-        let now = crate::session::Session::now();
-        let mut c = match rows {
-            Ok(lazy) => {
-                let lazy = lazy.for_cursor(&self.cx(), scroll)?;
-                crate::session::cursor::Cursor::new_lazy(cols, lazy, keyed, false, scroll, text, now)
-            }
-            Err(rows) => {
-                crate::session::cursor::Cursor::new(cols, rows, keyed, false, scroll, text, now)
-            }
-        };
-        c.subxact = self.cx().txn.borrow().subtxn_depth();
-        self.cx().sess.cursors.borrow_mut().insert(name.clone(), c);
+        let name = open.name.clone();
+        let scroll = scroll.or(def.and_then(|d| d.2)).unwrap_or(open.backward);
+        let c = self.start_portal(open, scroll)?;
+        self.cx().sess.cursors.borrow_mut().insert(name.clone(), Box::new(c));
         self.vars[slot].value = Value::Text(name.as_str().into());
         Ok(name)
     }
 
-    /// OPEN FOR EXECUTE: the query string's query, started as `cursor_query`'s (its rows
-    /// when it is a FROM-less SELECT).
-    #[allow(clippy::type_complexity)]
-    fn execute_cursor(
-        &mut self,
-        q: &PlExpr,
-        using: &[PlExpr],
-    ) -> Result<(
-        std::result::Result<crate::session::cursor::Lazy, Vec<Row>>,
-        Vec<OutCol>,
-        Option<u32>,
-        String,
-        bool,
-    )> {
+    /// OPEN FOR EXECUTE, FOR IN EXECUTE: the query string's query, as `cursor_query`'s.
+    fn execute_cursor(&mut self, q: &PlExpr, using: &[PlExpr], named: Option<String>, keyed: bool) -> Result<Opened> {
         let Some(sql) = self.eval_text(q)? else {
             return Err(Error::new(
                 code::NULL_VALUE_NOT_ALLOWED,
@@ -5216,34 +5153,15 @@ impl<'c, 'a> Interp<'c, 'a> {
             shift: 0,
         };
         let ctx = &self.cx();
-        let stmts = sess.framed(frame(), |_| {
-            let stmts = parse_spi(ctx, &sql)?;
-            if stmts.len() > 1 {
-                return Err(Error::new(
-                    code::SYNTAX_ERROR,
-                    "cannot insert multiple commands into a prepared statement",
-                ));
-            }
-            Ok(stmts)
-        })?;
-        let not_query = |sql: &str| {
-            Error::new(
-                code::INVALID_CURSOR_DEFINITION,
-                format!(
-                    "cannot open {} query as cursor",
-                    sql.split_whitespace()
-                        .next()
-                        .unwrap_or("")
-                        .to_uppercase()
-                ),
-            )
-        };
-        let Some(node) = stmts.into_iter().next().and_then(|s| s.stmt) else {
-            return Err(not_query(&sql));
+        let stmts = sess.framed(frame(), |_| parse_spi(ctx, &sql))?;
+        // (SPI_is_cursor_plan wants one.)
+        let node = match <[_; 1]>::try_from(stmts) {
+            Ok([pg_query::protobuf::RawStmt { stmt: Some(node), .. }]) => node,
+            _ => return Err(Error::new(code::INVALID_CURSOR_DEFINITION, "cannot open multi-query plan as cursor")),
         };
         let cx = self.cx();
         let child = cx.child(&vals);
-        let r = (|| {
+        let r = (|| -> Result<Compiled> {
             let bind = |ctx: &ExecCtx| {
                 let mut b = Binder::new(ctx, types.clone()).of_trigger();
                 // (A plan made for this run: custom over the USING values, choose_custom_plan.)
@@ -5255,117 +5173,120 @@ impl<'c, 'a> Interp<'c, 'a> {
             if self.read_only {
                 sess.framed(frame(), |_| self.check_read_only(&compiled))?;
             }
-            let Compiled::Query {
-                plan,
-                cols,
-                simple,
-                one_snapshot,
-                coerce,
-                perms,
-                select: true,
-                ..
-            } = compiled
-            else {
-                return Err(not_query(&sql));
-            };
-            crate::sql::binder::perms::check(&perms, &child)?;
-            let backward = crate::session::cursor::scrollable(&plan);
-            if let Some(exprs) = simple {
-                let row = child.routine_command(|| simple_row(&exprs, one_snapshot, &child))?;
-                return Ok((Err(vec![row]), cols, None, sql.clone(), backward));
-            }
-            let (run, table) = match crate::session::cursor::keyed_plan(&plan) {
-                Some((p, t)) => (Arc::new(p), Some(t)),
-                None => (plan, None),
-            };
-            let lazy = crate::session::cursor::Lazy::new(
-                &self.cx(),
-                run,
-                Rc::new(Vec::new()),
-                coerce,
-                self.cx().child(&[]).keep(),
-            )
-            .in_routine(&self.cx())?
-            .allowed(&perms)
-            .with_params(vals.clone());
-            Ok((Ok(lazy), cols, table, sql.clone(), backward))
+            Ok(compiled)
         })();
         self.cx()
             .notices
             .borrow_mut()
             .extend(child.notices.borrow_mut().drain(..));
-        r
+        let compiled = r?;
+        let name = named.unwrap_or_else(|| self.next_portal());
+        if let Compiled::Utility(_) = compiled {
+            let (rows, cols, _) = self.execute_node(*node, &sql, vals, types, Dynamic::Cursor)?;
+            return Ok(Opened::utility(name, rows, cols, sql));
+        }
+        self.opened(name, &compiled, Rc::new(Vec::new()), vals, &sql, keyed)
     }
 
-    /// A cursor's query: started, to run as its rows are fetched (Ok), or its rows when it
-    /// runs at once (Err: a FROM-less SELECT, or one writing), with storage keys when simply
-    /// updatable; and whether its plan could scan backward (the default for SCROLL).
-    #[allow(clippy::type_complexity)]
-    fn cursor_query(
-        &mut self,
-        q: &PlExpr,
-    ) -> Result<(
-        std::result::Result<crate::session::cursor::Lazy, Vec<Row>>,
-        Vec<OutCol>,
-        Option<u32>,
-        String,
-        bool,
-    )> {
-        let c = self.compile(q, true, None)?;
+    /// A cursor's query, or a loop's, to run as its rows are fetched; `named`: the portal's name
+    /// (None: the next of its own, which one that can't be planned uses up too); `keyed`: with
+    /// storage keys when simply updatable.
+    fn cursor_query(&mut self, q: &PlExpr, named: Option<String>, keyed: bool) -> Result<Opened> {
+        let c = self.spi("SQL statement", &q.text, 0, |me| me.compile(q, true, None))?;
         cursor_plan(&self.cx(), &c)?;
+        let name = named.unwrap_or_else(|| self.next_portal());
         if self.read_only {
             self.spi("SQL statement", &q.text, 0, |me| me.check_read_only(&c))?;
         }
-        let Compiled::Query {
-            plan,
-            cols,
-            select: true,
-            simple,
-            ..
-        } = &*c
-        else {
-            return Err(Error::new(
-                code::INVALID_CURSOR_DEFINITION,
-                format!(
-                    "cannot open {} query as cursor",
-                    q.text
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or("")
-                        .to_uppercase()
-                ),
-            ));
-        };
-        let cols = cols.clone();
-        let keyed = if simple.is_none() {
-            crate::session::cursor::keyed_plan(plan)
-        } else {
-            None
-        };
-        let backward = crate::session::cursor::scrollable(plan);
-        let (run, table) = match keyed {
-            Some((p, t)) => (Arc::new(p), Some(t)),
-            None => (plan.clone(), None),
-        };
-        if simple.is_some() && table.is_none() {
-            let rows = self.run_plan(&c, Some(&run))?.0;
-            return Ok((Err(rows), cols, table, q.text.clone(), backward));
+        if let Compiled::Utility(n) = &*c {
+            // (EXPLAIN returns its plan's lines like a query.)
+            let (rows, cols) = match n.node.as_ref() {
+                Some(NodeEnum::ExplainStmt(e)) => {
+                    let cx = self.cx();
+                    let child = cx.child(&[]);
+                    let r = crate::session::explain_spi::explain(&child, e, Vec::new());
+                    self.cx()
+                        .notices
+                        .borrow_mut()
+                        .extend(child.notices.borrow_mut().drain(..));
+                    r?
+                }
+                _ => {
+                    let (rows, cols, _) = self.execute_node((**n).clone(), &q.text, Vec::new(), Vec::new(), Dynamic::Cursor)?;
+                    (rows, cols)
+                }
+            };
+            return Ok(Opened::utility(name, rows, cols, q.text.clone()));
         }
-        let Compiled::Query { coerce, perms, .. } = &*c else {
+        let values: Vec<Value> = self.vars.iter().map(|v| v.value.clone()).collect();
+        self.opened(name, &c, Rc::new(values), Vec::new(), &q.text, keyed)
+    }
+
+    /// The portal of query `c` over the variables `outer` and the parameters `params`.
+    fn opened(&mut self, name: String, c: &Compiled, outer: Rc<Row>, params: Vec<Value>, text: &str, keyed: bool) -> Result<Opened> {
+        use crate::session::cursor;
+        let Compiled::Query { plan, cols, simple, coerce, perms, .. } = c else {
             unreachable!()
         };
-        crate::sql::binder::perms::check(perms, &self.cx())?;
-        let values: Vec<Value> = self.vars.iter().map(|v| v.value.clone()).collect();
-        let lazy = crate::session::cursor::Lazy::new(
-            &self.cx(),
-            run,
-            Rc::new(values),
-            coerce.clone(),
-            self.cx().child(&[]).keep(),
-        )
-        .in_routine(&self.cx())?
-        .allowed(perms);
-        Ok((Ok(lazy), cols, table, q.text.clone(), backward))
+        let cx = self.cx();
+        crate::sql::binder::perms::check(perms, &cx)?;
+        let backward = cursor::scrollable(plan);
+        let (run, key_table) = match simple {
+            Some(exprs) => {
+                // (Planning it runs the immutable calls of constants, eval_const_expressions.)
+                let fixed: Vec<&Expr> = exprs.iter().filter(|e| !matches!(e, Expr::Const(..) | Expr::Outer(..)) && e.is_immutable()).collect();
+                if !fixed.is_empty() {
+                    let child = cx.child(&params);
+                    let r = cx.sess.framed(Frame::Query { kind: "SQL statement", text: text.to_string(), shift: 0 }, |_| {
+                        child.with_outer(outer.clone(), || fixed.iter().try_for_each(|e| eval(e, &[], &child).map(|_| ())))
+                    });
+                    cx.notices.borrow_mut().extend(child.notices.borrow_mut().drain(..));
+                    r?;
+                }
+                (Arc::new(Plan::Project { input: Arc::new(Plan::One), exprs: exprs.clone() }), None)
+            }
+            None => match keyed.then(|| cursor::keyed_plan(plan)).flatten() {
+                Some((p, t)) => (Arc::new(p), Some(t)),
+                None => (plan.clone(), None),
+            },
+        };
+        let row_marks = cursor::has_row_marks(plan);
+        let lazy = cursor::Lazy::new(&cx, run, outer, coerce.clone(), cx.kept_new())
+            .in_routine(&cx)?
+            .allowed(perms)
+            .with_params(params);
+        Ok(Opened {
+            name,
+            rows: Ok(lazy),
+            cols: cols.clone(),
+            key_table,
+            text: text.to_string(),
+            backward,
+            rels: perms.rels.iter().map(|r| r.oid).collect(),
+            row_marks,
+        })
+    }
+
+    /// The portal, opened at this point of the transaction.
+    fn start_portal(&self, o: Opened, scroll: bool) -> Result<crate::session::cursor::Cursor> {
+        use crate::session::cursor::Cursor;
+        let now = crate::session::Session::now();
+        let mut c = match o.rows {
+            Ok(lazy) => {
+                let lazy = lazy.for_cursor(&self.cx(), scroll)?;
+                Cursor::new_lazy(o.cols, lazy, o.key_table, false, scroll, o.text, now)
+            }
+            Err(rows) => {
+                let mut c = Cursor::new(o.cols, rows, None, false, scroll, o.text, now);
+                c.select = false;
+                c
+            }
+        };
+        c.explain_nested(&self.cx());
+        c.subxact = self.cx().txn.borrow().subtxn_depth();
+        c.rels = o.rels;
+        c.row_marks = o.row_marks;
+        Ok(c)
     }
 
     fn raise(&mut self, r: &Raise) -> Result<()> {
@@ -5525,14 +5446,14 @@ impl<'c, 'a> Interp<'c, 'a> {
 /// Whether expressions evaluated directly have a sub-select or a function's call beside a volatile
 /// one: all of them read by the snapshot taken as the first starts (_SPI_execute_plan's,
 /// exec_eval_simple_expr's), so none sees what another wrote. One alone takes the same itself.
-fn several_reads(exprs: &[Expr]) -> bool {
+pub(crate) fn several_reads(exprs: &[Expr]) -> bool {
     let mut n = 0;
     exprs.iter().for_each(|e| e.walk(&mut |x| n += usize::from(matches!(x, Expr::Subquery(_)))));
     n > 1 && exprs.iter().any(crate::sql::explain::expr_volatile_deep)
 }
 
 /// The row of expressions evaluated directly (`several_reads`: `one_snapshot`).
-fn simple_row(exprs: &[Expr], one_snapshot: bool, ctx: &ExecCtx) -> Result<Row> {
+pub(crate) fn simple_row(exprs: &[Expr], one_snapshot: bool, ctx: &ExecCtx) -> Result<Row> {
     let row = || exprs.iter().map(|e| eval(e, &[], ctx)).collect();
     if one_snapshot { ctx.statement(row) } else { row() }
 }
@@ -5630,7 +5551,7 @@ fn bind_simple(
     let one_snapshot = several_reads(&out);
     Ok(Some(Compiled::Query {
         plan: Arc::new(Plan::One),
-        cols: outcols,
+        cols: outcols.into(),
         simple: Some(out),
         coerce: None,
         select: true,
@@ -5659,7 +5580,7 @@ fn bind_node(b: &mut Binder, node: Node, targets: Option<&[DataType]>) -> Result
         let bq = b.bind_statement(&q)?;
         return Ok(Compiled::Query {
             plan: bq.plan.clone(),
-            cols: Vec::new(),
+            cols: Arc::new([]),
             simple: None,
             coerce: None,
             select: false,
@@ -5709,7 +5630,7 @@ fn bind_node(b: &mut Binder, node: Node, targets: Option<&[DataType]>) -> Result
             let one_snapshot = simple.as_deref().is_some_and(several_reads);
             Ok(Compiled::Query {
                 plan: bq.plan.clone(),
-                cols: bq.cols.to_vec(),
+                cols: bq.cols.clone(),
                 simple,
                 coerce,
                 select,
@@ -6000,7 +5921,7 @@ fn quoted_param(v: &Value, ty: &DataType, ctx: &ExecCtx) -> String {
 enum Dynamic {
     /// EXECUTE.
     Command,
-    /// FOR ... IN EXECUTE, through a portal.
+    /// FOR ... IN EXECUTE and OPEN ... FOR EXECUTE of a utility statement, through a portal.
     Cursor,
     /// RETURN QUERY EXECUTE (`must_return_tuples`).
     Tuples,
@@ -6040,6 +5961,28 @@ fn compiled_tag(c: &Compiled) -> std::borrow::Cow<'static, str> {
     match c {
         Compiled::Query { perms, .. } => perms.command.unwrap_or("SELECT").into(),
         Compiled::Utility(n) => n.node.as_ref().map_or("???".into(), crate::session::cmdtag::command_tag),
+    }
+}
+
+/// What a portal is opened over (`Interp::opened`).
+struct Opened {
+    name: String,
+    /// Its query, or a utility statement's rows.
+    rows: std::result::Result<Box<crate::session::cursor::Lazy>, Vec<Row>>,
+    cols: Arc<[OutCol]>,
+    /// Simply updatable: the table whose rows' keys each row ends with.
+    key_table: Option<u32>,
+    text: String,
+    /// Whether its plan could scan backward (the default for SCROLL).
+    backward: bool,
+    /// The relations it reads.
+    rels: Rc<[u32]>,
+    row_marks: bool,
+}
+
+impl Opened {
+    fn utility(name: String, rows: Vec<Row>, cols: Vec<OutCol>, text: String) -> Opened {
+        Opened { name, rows: Err(rows), cols: cols.into(), key_table: None, text, backward: false, rels: Rc::new([]), row_marks: false }
     }
 }
 
