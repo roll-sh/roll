@@ -375,7 +375,8 @@ impl Parser<'_> {
                 text
             }
         };
-        String::from_utf8_lossy(&text).chars().take(LONGEST_NAME).collect()
+        let text = String::from_utf8_lossy(&text);
+        text[..text.floor_char_boundary(LONGEST_NAME)].to_string()
     }
 
     pub fn order_by(&mut self) -> Res<Vec<OrderItem>> {
