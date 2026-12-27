@@ -5,6 +5,7 @@ use super::super::{FN_ARGS, NO_INDENT, RTABLES, STD};
 use super::{Nest, Nested, ViewLevel, Views, column_names, from_slots, merged_columns};
 use crate::catalog::{Function, Table, quote_ident};
 use crate::exec::ExecCtx;
+use crate::exec::scan::{NUM_SYS_COLS, SYS_COLS};
 use crate::sql::binder::{Binder, Clause, Level, Scope, ast, table_rel};
 use crate::sql::expr::Expr;
 use crate::types::DataType;
@@ -538,14 +539,17 @@ impl Views<'_, '_, '_> {
         let width = scope
             .rels
             .iter()
-            .flat_map(|r| r.cols.iter())
-            .filter_map(|c| match c.expr {
-                Expr::Col(i, _) => Some(i + 1),
-                _ => None,
+            .flat_map(|r| {
+                let own = r.cols.iter().filter_map(|c| match c.expr {
+                    Expr::Col(i, _) => Some(i + 1),
+                    _ => None,
+                });
+                own.chain(r.sys_col.map(|at| at + NUM_SYS_COLS))
             })
             .max()
             .unwrap_or(0);
-        let n = t.columns.len();
+        // (Each of old and new has its system columns after its own.)
+        let n = t.columns.len() + NUM_SYS_COLS;
         let mut extra = Vec::new();
         // MERGE: the source's columns come first in `*` (its range table's order).
         let mut rels: Vec<crate::sql::binder::ScopeRel> = if merge {
@@ -564,6 +568,9 @@ impl Views<'_, '_, '_> {
             }
             let at = width + k * n;
             let mut r = table_rel(t, &name, None);
+            let system = at + t.columns.len();
+            r.sys_col = Some(system);
+            extra.extend(SYS_COLS.iter().enumerate().map(|(i, (c, _))| (system + i, format!("{}.{c}", quote_ident(&name)))));
             for c in &mut r.cols {
                 c.expr = c.expr.clone().shift_cols(at as isize);
                 if !c.hidden {
@@ -709,9 +716,10 @@ impl Views<'_, '_, '_> {
             }
         };
         // ON CONFLICT: the arbiter, and DO UPDATE's assignments over the target and EXCLUDED.
-        let width = t.columns.len();
+        let width = t.columns.len() + NUM_SYS_COLS;
         // (Read by the name it was written with; shown by one of its own: set_rtable_names.)
-        let rel = table_rel(&t, crate::sql::binder::ast::rv_refname(rv), None);
+        let mut rel = table_rel(&t, crate::sql::binder::ast::rv_refname(rv), None);
+        rel.sys_col = Some(t.columns.len());
         let excluded = Scope {
             rels: vec![table_rel(&t, "excluded", None).as_excluded()],
         }

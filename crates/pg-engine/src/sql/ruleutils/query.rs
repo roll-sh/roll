@@ -326,17 +326,17 @@ pub(super) fn stored_expr_query<'v, 'b, 'a>(
     lvl.barrier = true;
     let mut rel = crate::sql::binder::table_rel(table, &table.name, Some(b.cat.schema_name(table.schema).to_string()));
     b.own_columns(table, &mut rel).ok()?;
+    // (System columns, tableoid too, show by their names, in the sub-selects as well.)
+    b.want_sys = crate::sql::binder::mentions_sys_column(node, None);
+    rel.sys_col = Some(table.columns.len());
     lvl.scope = crate::sql::binder::Scope { rels: vec![rel] };
     b.levels.push(lvl);
     let e = b
         .in_clause(Clause::Where, |b| b.bind_expr(node))
         .ok()?;
-    let cols: Vec<String> = table.columns.iter().map(|c| quote_ident(&c.name)).collect();
-    let qual: Vec<String> = table
-        .columns
-        .iter()
-        .map(|c| format!("{}.{}", quote_ident(&table.name), quote_ident(&c.name)))
-        .collect();
+    let mut cols: Vec<String> = table.columns.iter().map(|c| quote_ident(&c.name)).collect();
+    cols.extend(crate::exec::scan::SYS_COLS.iter().map(|(n, _)| n.to_string()));
+    let qual: Vec<String> = cols.iter().map(|c| format!("{}.{c}", quote_ident(&table.name))).collect();
     let mut v = Views {
         b,
         ctx,

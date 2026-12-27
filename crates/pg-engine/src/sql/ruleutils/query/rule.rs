@@ -142,6 +142,7 @@ fn qual_text<'b, 'a>(
     pretty: bool,
 ) -> Option<String> {
     b.deparse = true;
+    b.want_sys = crate::sql::binder::mentions_sys_column(node, None);
     b.level().barrier = true;
     let names = old_new_names(table);
     let rels = (b.rule_scope(&RuleSource::none(table), false).ok()?.into_iter())
@@ -197,6 +198,7 @@ fn action_text<'b, 'a>(
     pretty: bool,
 ) -> Option<String> {
     b.deparse = true;
+    b.want_sys = crate::sql::binder::mentions_sys_column(node, None);
     b.level().barrier = true;
     // A level whose OLD / NEW the action's below reads.
     let rels = b.rule_scope(&RuleSource::none(table), true).ok()?;
