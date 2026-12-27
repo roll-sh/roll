@@ -19,7 +19,7 @@ mod view;
 mod window;
 pub use view::{ViewCheck, mergeable};
 pub use expr::wrong_arguments;
-pub(crate) use query::{counts, unbound};
+pub(crate) use query::counts;
 
 /// What [`Settings::executes`] is while a statement is only described: its parameters have no values yet.
 pub(crate) const PREPARE: &str = "PREPARE";
