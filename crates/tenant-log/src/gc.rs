@@ -712,8 +712,13 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
     }
 
 
-    let wrong: Vec<(String, String)> = manifests.read.iter().filter_map(|(id, m)| Some((id, m.as_ref()?.0.keys().into_iter().find(|k| doomed.keys.contains(k))?))).map(|(id, k)| (id.clone(), k)).collect();
+    let read = manifests.read.iter().filter_map(|(id, m)| Some((id, m.as_ref()?.0.keys())));
+    let wrong: Vec<(String, String)> = read.flat_map(|(id, keys)| keys.into_iter().filter(|k| doomed.keys.contains(k)).map(|k| (id.clone(), k))).collect();
     for (id, k) in wrong {
+        // The object stays only if its owner's do.
+        if let Some((owner, ..)) = parse_key(&k).filter(|k| k.0 != id) {
+            manifests.held.tenant(owner, format!("{id} needs {k}, which this doesn't know"));
+        }
         manifests.held.tenant(&id, format!("it needs {k}, which its owner doesn't know"));
     }
     // After that: this may forget manifests.

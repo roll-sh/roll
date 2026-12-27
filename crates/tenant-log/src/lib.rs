@@ -84,6 +84,12 @@
 //! manifest names one far back writes it anew ([`Tuning::reach`]), also if the tenant is only read
 //! from: that is noticed when the log finishes an index, and costs nothing on a node that is quiet.
 //!
+//! *Standing still is no danger to a reader, whatever its clocks say.* It lists the indexes and then the
+//! segments, and may be suspended in between, or before its fence arrives, until numbers it took for the
+//! end of the log were used and collected. But of what a manifest leads to a segment goes only once an index covers it,
+//! and that index stays as long as the manifest leads there. So the last thing a reader does is to ask for
+//! indexes once more: is there a new one, it reads again, and a fence it put before that is none.
+//!
 //! *Every reader sees the same end.* The first fence in a log that names the tenant with a later epoch than
 //! a run of frames ends that run, for every reader, always the same. If B dies before it wrote a
 //! manifest that lists the frames, that still names A's log, and the next owner finds the same ones.
