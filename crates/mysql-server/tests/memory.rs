@@ -150,7 +150,8 @@ fn cursors_dont_take_a_file_and_a_buffer_each() {
 
 /// So many bytes for the only database, and no session sleeps.
 fn only(n: usize) -> Config {
-    Config { memory: Budget::new(bytes(n)), sleep_after: Duration::from_secs(60), ..quick() }
+    // (What doesn't fit is refused at once.)
+    Config { turn: Duration::ZERO, memory: Budget::new(bytes(n)), sleep_after: Duration::from_secs(60), ..quick() }
 }
 
 /// The real engine with one database.
@@ -170,7 +171,7 @@ async fn real(cfg: Config) -> std::net::SocketAddr {
 /// Connections, each running one 20 MB statement, under a limit of 128 MB: how many run. (Who is refused
 /// has a second to read why, and is still a connection until then.)
 async fn running(byte: bool) -> usize {
-    let s = server(Config { memory: Budget::new(bytes(128 << 20)), ..quick() }, None).await;
+    let s = server(Config { turn: Duration::ZERO, memory: Budget::new(bytes(128 << 20)), ..quick() }, None).await;
     let mut all = Vec::new();
     for _ in 0..12 {
         let mut c = Client::connect(s.addr, "app.my-1").await;
@@ -209,7 +210,7 @@ fn a_running_statements_text_stays_counted() {
 #[test]
 fn types_of_a_refused_execute_are_counted() {
     alone(async {
-        let s = server(Config { memory: Budget::new(bytes(1 << 20)), ..quick() }, None).await;
+        let s = server(Config { turn: Duration::ZERO, memory: Budget::new(bytes(1 << 20)), ..quick() }, None).await;
         let mut c = Client::with(TcpStream::connect(s.addr).await.unwrap(), CAPS | cap::QUERY_ATTRIBUTES, "app.my-1", None).await.unwrap();
         let before = LIVE.load(SeqCst);
         // Small commands: a large one needs room itself, which these leave none of.
@@ -250,7 +251,7 @@ fn long_data_counts_what_it_takes() {
     // Where there is room for them, and where there isn't.
     for mb in [16, 1] {
     alone(async move {
-        let s = server(Config { memory: Budget::new(bytes(mb << 20)), ..quick() }, None).await;
+        let s = server(Config { turn: Duration::ZERO, memory: Budget::new(bytes(mb << 20)), ..quick() }, None).await;
         let mut c = Client::connect(s.addr, "app.my-1").await;
         let params = 60_000u32;
         c.command(&[b"\x16echo ".as_slice(), &vec![b'?'; params as usize]].concat()).await;
@@ -407,7 +408,7 @@ fn one_statement_cant_keep_more_than_there_is_room_for() {
 fn an_owners_databases_share_a_part_of_the_node() {
     alone(async {
         let share = Share { node: 256 << 20, owner: 32 << 20, database: 24 << 20 };
-        let s = server(Config { memory: Budget::new(share), ..quick() }, None).await;
+        let s = server(Config { turn: Duration::ZERO, memory: Budget::new(share), ..quick() }, None).await;
         *s.users.owner.lock() = Some("one".into());
         let mut all = Vec::new();
         for i in 0..20 {
@@ -971,7 +972,7 @@ mod large {
     fn nothing_keeps_a_large_packet() {
         alone(async {
             let memory = Budget::new(bytes(256 << 20));
-            let addr = real(Config { memory: memory.clone(), ..quick() }).await;
+            let addr = real(Config { turn: Duration::ZERO, memory: memory.clone(), ..quick() }).await;
             let mut c = Client::connect(addr, "app.my-1").await;
             for sql in ["CREATE DATABASE d", "USE d", "CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(100))", "CREATE PROCEDURE p(x TEXT) SET @p = x"] {
                 c.query(sql).await.unwrap();
@@ -1056,6 +1057,56 @@ mod turns {
             until("they run", || s.counts.running.lock().len() >= 23).await;
             assert_eq!(send(s.addr, 10, 1 << 20).await[0], 0);
             long.iter().for_each(|t| t.abort());
+        });
+    }
+    /// A header is no reason to wait for its sender, nor is a client that stops in the middle, or is slow.
+    #[test]
+    fn who_stops_in_a_packet_holds_up_nobody() {
+        alone(async {
+            let memory = Budget::new(bytes(96 << 20));
+            let s = server(Config { memory: memory.clone(), ..quick() }, None).await;
+            let half = async |says: u32, sends: usize| {
+                let mut c = Client::connect(s.addr, "app.my-1").await;
+                c.io.write_all(&[&says.to_le_bytes()[..3], &[0, 3], &vec![b'x'; sends]].concat()).await.unwrap();
+                c
+            };
+            let mut stopped = Vec::new();
+            for _ in 0..200 {
+                stopped.push(half(0xff_fff0, 0).await);
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let began = Instant::now();
+            assert_eq!(send(s.addr, 1, 1 << 20).await[0], 0);
+            let headers = began.elapsed();
+            for _ in 0..4 {
+                stopped.push(half(0xff_fff0, 200_000).await);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let began = Instant::now();
+            // One over a thin line: 2 MB in 3 seconds, while others come and go.
+            let mut slow = half((2 << 20) + 11, 0).await;
+            let sends = async {
+                slow.io.write_all(b"sleep 1000 ").await.unwrap();
+                for _ in 0..32 {
+                    tokio::time::sleep(Duration::from_millis(90)).await;
+                    slow.io.write_all(&[b'x'; 1 << 16]).await.unwrap();
+                }
+                slow.seq = 1;
+                // (Its first byte was the command's.)
+                slow.recv().await.unwrap()[0]
+            };
+            let (slow, (first, others)) = tokio::join!(sends, async {
+                assert_eq!(send(s.addr, 1, 1 << 20).await[0], 0);
+                let first = began.elapsed();
+                for _ in 0..5 {
+                    assert_eq!(send(s.addr, 1, 1 << 20).await[0], 0);
+                }
+                (first, began.elapsed())
+            });
+            println!("beside 200 headers a command of 1 MB took {headers:?}; beside 4 that stopped {first:?}, and 6 of them {others:?}; {} KB counted", memory.held() >> 10);
+            assert_eq!(slow, 0);
+            assert!(headers < Duration::from_secs(1) && first < Duration::from_secs(3) && others < Duration::from_secs(5));
+            assert!(memory.held() < 4 << 20, "{} bytes for what never came", memory.held());
         });
     }
 }

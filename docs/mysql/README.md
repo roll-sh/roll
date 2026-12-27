@@ -329,7 +329,7 @@ one budget holds everything that clients make the node keep in memory:
 
 | What | Counted |
 | --- | --- |
-| A command | from its first byte until its statement is over. One over 64 KB waits for its turn before it's read on: those of a database together have a quarter of its part, a larger one goes alone, and after 10 s it's read without a turn if there is room |
+| A command | from its first byte until its statement is over. One over 64 KB waits for its turn before it's read on: those of a database together have a quarter of its part, a larger one goes alone, and after 10 s it's read without a turn if there is room. Only what has arrived counts, and a client that stops or is slow keeps no place for the rest |
 | The statement's tree and plan | while it is parsed, by what each token becomes: it is refused before it is there |
 | What it sorts, groups, joins and keeps | in steps of 256 KB; with 32 MB, or when a quarter of the database's part is left, it goes to disk |
 | Rows on their way to a client that reads slowly, cursors' buffers | until they are sent |
