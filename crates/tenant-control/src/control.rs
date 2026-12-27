@@ -2,7 +2,7 @@
 
 use crate::catalog::no_such;
 use crate::limits::{Adds, Allowance, Allowances, For, Standing};
-use crate::{Catalog, Charge, Cuts, DAY_MS, Database, Error, HISTORY_DAYS, MAX_HISTORY_DAYS, Page, Payers, Prices, Product, Result, Usage, check_name, random_name};
+use crate::{Catalog, Charge, Cuts, DAY_MS, Database, Error, Found, HISTORY_DAYS, MAX_HISTORY_DAYS, Page, Payers, Prices, Product, Result, Usage, check_name, random_name};
 use code_sql::now_ms;
 use parking_lot::Mutex;
 use roll_cluster::Cluster;
@@ -11,7 +11,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
-use tenant_log::{At, Kept, Log};
+use tenant_log::{At, Log};
 
 pub type Fut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -488,9 +488,9 @@ impl Control {
     }
 
     /// Purge what has been in the trash long enough, and collect garbage if anything was written.
-    /// Asks only the catalog when there is nothing to do. Answers who pays for what is kept for branches
-    /// ([`Catalog::keep`]), as far as that was found now: both products' tenants are among them.
-    pub async fn housekeeping(&self) -> Result<Vec<Kept>> {
+    /// Asks only the catalog when there is nothing to do. Answers what the garbage said of databases
+    /// ([`Catalog::found`]): both products' tenants are among them.
+    pub async fn housekeeping(&self) -> Result<Found> {
         if let Err(e) = self.bill().await {
             tracing::warn!(product = self.product().name, error = %e, "yesterday's bills aren't written; trying again in an hour");
         }
@@ -524,13 +524,13 @@ impl Control {
                 tracing::error!(why, "garbage of roll sqlite or roll mysql stays until someone has looked: docs/databases/garbage.md");
             }
             // (If it can't be written, the collection isn't over, and is done again in an hour.)
-            self.catalog.keep(&c.kept)?;
+            let found = Found { kept: c.kept, shorter: c.shorter, began_ms: began };
+            self.catalog.found(&found)?;
             self.catalog.collected(began, c.next_ms, c.held.is_empty())?;
-            self.weigh_shortened().await?;
             tracing::info!(product = self.product().name, objects = c.gone, held = c.held.len(), "garbage collected");
-            return Ok(c.kept);
+            return Ok(found);
         }
-        Ok(Vec::new())
+        Ok(Found::default())
     }
 }
 
@@ -550,10 +550,10 @@ pub fn spawn_housekeeping(controls: Vec<Arc<Control>>) {
                 }
                 match c.housekeeping().await {
                     // (One it can't be written for now is told again by the next collection.)
-                    Ok(kept) => {
+                    Ok(found) => {
                         for other in controls.iter().filter_map(Weak::upgrade).filter(|o| !Arc::ptr_eq(o, &c)) {
-                            if let Err(e) = other.catalog.keep(&kept) {
-                                tracing::warn!(product = other.product().name, error = %e, "who pays for what branches keep couldn't be written");
+                            if let Err(e) = other.catalog.found(&found) {
+                                tracing::warn!(product = other.product().name, error = %e, "what the garbage said of databases couldn't be written");
                             }
                         }
                     }
