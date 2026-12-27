@@ -34,6 +34,7 @@ pub mod relsize;
 pub mod shared;
 pub mod shdepend;
 pub mod split_rows;
+pub(crate) mod sqlcmp;
 pub mod static_rows;
 pub mod sys_rels;
 pub mod sys_sizes;
