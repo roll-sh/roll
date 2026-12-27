@@ -738,6 +738,10 @@ fn same_order(by: As, ty: &Type, other: &Expr) -> Option<bool> {
     if matches!(other.kind, ExprKind::Const(Value::Real(r)) if r.is_nan()) {
         return None;
     }
+    // Nothing equals it, whatever is compared, or what is NULL.
+    if matches!(other.kind, ExprKind::Const(Value::Null)) {
+        return Some(true);
+    }
     let whole = ty.is_integer() && !matches!(ty.kind, Kind::Year | Kind::Bit);
     let number = match &other.kind {
         ExprKind::Const(Value::Bytes(b)) if other.ty.is_string() && !other.ty.literal_bits && !other.ty.dated => std::str::from_utf8(b).ok().and_then(|s| s.parse::<f64>().ok()),
@@ -746,7 +750,12 @@ fn same_order(by: As, ty: &Type, other: &Expr) -> Option<bool> {
         ExprKind::Const(Value::Real(r)) => Some(*r),
         _ => None,
     }.filter(|n| n.is_finite());
-    let small = number.is_some_and(|n| n.abs() < (1u64 << 53) as f64);
+    // A text that isn't a number all through is one too as a double: '2 ', '2abc' and ''. The key is made of the same.
+    let real = number.or_else(|| match &other.kind {
+        ExprKind::Const(v @ Value::Bytes(_)) if other.ty.is_string() && !other.ty.literal_bits && !other.ty.dated => mysql_types::cast::to_f64(v, &other.ty, &mut mysql_types::Env::default()).ok(),
+        _ => None,
+    });
+    let small = real.is_some_and(|n| n.abs() < (1u64 << 53) as f64);
     let same = match by {
         As::Int => ty.is_integer(),
         As::Decimal => ty.kind == Kind::Decimal || ty.is_integer() && other.ty.is_integer() || whole && (other.ty.kind == Kind::Decimal || other.ty.is_string() && number.is_some()),
@@ -756,7 +765,7 @@ fn same_order(by: As, ty: &Type, other: &Expr) -> Option<bool> {
         As::Time => ty.kind == Kind::Time && other.ty.kind == Kind::Time,
         As::Real => match ty.kind {
             Kind::Double => true,
-            Kind::Float => other.ty.is_numeric() || number.is_some(),
+            Kind::Float => other.ty.is_numeric() || real.is_some(),
             // A decimal of 15 digits is another double than the next one.
             Kind::Decimal if other.ty.is_real() => return Some(ty.length <= 15),
             _ if whole && other.ty.is_real() => return Some(ty.kind != Kind::BigInt || small),

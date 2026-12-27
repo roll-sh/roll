@@ -2244,6 +2244,105 @@ async fn an_empty_queue_locks_nobodys_rows() {
     assert!(wrong.is_empty(), "{wrong}");
 }
 
+/// A text beside a number asks the index for the number it begins with, so that only the row found is locked, as in 8.4.13.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_that_is_not_quite_a_number_locks_one_row() {
+    let s = Server::start().await;
+    let (mut c, mut other) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, i INT, b BIGINT, KEY (i), KEY (b)); INSERT INTO t VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3), (4, -1, -1), (5, 0, 0), (6, 6, 9007199254740992), (7, 7, 9007199254740993), (8, NULL, NULL); ANALYZE TABLE t").await;
+    let mut wrong = String::new();
+    for column in ["id", "i", "b"] {
+        for (text, op) in ["", "2 ", " 2", "2abc", "é", "2.5x", "-1 "].into_iter().flat_map(|t| [(t, "="), (t, "<=>")]).chain([("7x", "IN")]) {
+            let at = if op == "IN" { format!("{column} IN ('{text}', 3)") } else { format!("{column} {op} '{text}'") };
+            let there = c.run(&format!("SELECT id FROM t IGNORE INDEX (i, b) WHERE {at}")).await.lines().filter(|l| l.parse::<i64>().is_ok()).count();
+            let found = c.run(&format!("BEGIN; SELECT id FROM t WHERE {at} ORDER BY id FOR UPDATE")).await.lines().filter(|l| l.parse::<i64>().is_ok()).count();
+            let free = other.run("SELECT id FROM t FORCE INDEX (PRIMARY) FOR UPDATE SKIP LOCKED").await.lines().count();
+            c.run("ROLLBACK").await;
+            if found != there || 8 - free != found {
+                wrong += &format!("{at}: {found} found, not {there}, and {} locked\n", 8 - free);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// Past 2^53 two integers are the same double. One that is written or sent (as Node sends each number) beside a column is
+/// compared exactly all the same (in a list too, where 8.4.13 finds 5 as well when it's written); and a parameter that is no date or time is the same as nothing, not even as NULL.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_double_beside_a_large_number_is_exact_and_what_is_no_date_is_nothing() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, b BIGINT, KEY (b), u BIGINT UNSIGNED, d DECIMAL(20,3), KEY (d), n BIGINT, dt DATETIME, KEY (dt), da DATE, ti TIME, KEY (ti)); INSERT INTO t VALUES (1, 1, 1, 1, 1, '2024-01-01', '2024-01-01', '00:00:01'), (5, 9007199254740993, 9007199254740993, 9007199254740993, 9007199254740993, '2024-01-05', '2024-01-05', '00:00:00'), (6, 9007199254740992, 9007199254740992, 9007199254740992, 9007199254740992, NULL, NULL, NULL), (7, 3, 3, 2.5, 3, '2024-01-07', '2024-01-07', '23:00:00'), (8, NULL, NULL, 0.1, NULL, NULL, NULL, '00:00:02')").await;
+    c.run("SET @r = 9007199254740992e0, @x = 'x', @half = 2.5e0").await;
+    let mut wrong = String::new();
+    for (at, with, theirs) in [
+        ("b = 9007199254740992e0", "", "6"), ("n = 9007199254740992e0", "", "6"), ("u = 9007199254740992e0", "", "6"), ("d = 9007199254740992e0", "", "6"), ("b > 9007199254740992e0", "", "5"), ("n > 9007199254740992e0", "", "5"), ("n < 9007199254740993e0", "", "1 7"), ("d > 9007199254740992e0", "", "5"),
+        ("n IN (9007199254740992e0, 1)", "", "1 6"), ("d IN (9007199254740992e0, 1)", "", "1 6"), ("n BETWEEN 9007199254740992e0 AND 9007199254740992e0", "", "6"), ("d BETWEEN 9007199254740992e0 AND 9007199254740992e0", "", "6"), ("n + 0 = 9007199254740992e0", "", "5 6"), ("n <=> 9007199254740992e0", "", "6"), ("d = 0.1e0", "", "8"),
+        ("n = @r", "", "5 6"), ("b = ?", "@r", "6"), ("b > ?", "@r", "5"), ("d = ?", "@r", "6"), ("b IN (?, 1)", "@r", "1 6"), ("d = ?", "@half", "7"), ("b > ?", "@half", "5 6 7"), ("b = ?", "@half", ""),
+        ("dt <=> ?", "@x", ""), ("NOT dt <=> ?", "@x", "1 5 6 7 8"), ("NOT dt = ?", "@x", ""), ("dt <> ?", "@x", ""), ("dt IN (?, '2024-01-01')", "@x", "1"), ("da <=> ?", "@x", ""), ("ti <=> ?", "@x", ""), ("NOT ti <=> ?", "@x", "1 5 6 7 8"), ("ti = ?", "@x", ""), ("ti > ?", "@x", ""), ("dt <=> ?", "@nothing", "6 8"),
+        ("dt = NULL", "", ""), ("dt <=> NULL", "", "6 8"), ("b <=> NULL", "", "8"),
+    ] {
+        let sql = format!("SELECT id FROM t WHERE {at} ORDER BY id");
+        let said = match with {
+            "" => c.run(&sql).await,
+            with => c.run(&format!("PREPARE p FROM \"{sql}\"; EXECUTE p USING {with}")).await,
+        };
+        let ours = said.lines().filter(|l| l.parse::<i64>().is_ok()).collect::<Vec<_>>().join(" ");
+        if ours != theirs {
+            wrong += &format!("{at} {with}: {said}, not {theirs}\n");
+        }
+    }
+    for (sql, theirs) in [
+        ("DELETE FROM t WHERE ti = 'abc'", "1292 Incorrect time value: 'abc' for column 'ti' at row 1"), ("PREPARE p FROM 'DELETE FROM t WHERE ti = ?'; EXECUTE p USING @x", "1292 Truncated incorrect time value: 'x'"), ("PREPARE p FROM 'DELETE FROM t WHERE ti > ?'; EXECUTE p USING @x", "1292 Truncated incorrect time value: 'x'"),
+        ("PREPARE p FROM 'DELETE FROM t WHERE ti IN (?, 1)'; EXECUTE p USING @x", "1292 Truncated incorrect time value: 'x'"), ("PREPARE p FROM 'DELETE FROM t WHERE b = ?'; EXECUTE p USING @r", "ok 1"),
+    ] {
+        let said = c.run(&format!("BEGIN; {sql}")).await;
+        c.run("ROLLBACK").await;
+        if !said.ends_with(theirs) {
+            wrong += &format!("{sql}: {said}, not {theirs}\n");
+        }
+    }
+    // A day that its month hasn't got lies after the last one, beside a TIMESTAMP and as the one value of a list too.
+    c.run("CREATE TABLE k (id INT PRIMARY KEY, d DATE, s TIMESTAMP NULL, KEY (s)); INSERT INTO k VALUES (1, '2024-02-29', '2024-02-29'), (2, '2024-01-01', '2024-01-01'), (3, '2024-03-01', '2024-03-01'), (4, NULL, NULL); SET @f = '2024-02-30', @n = 20240230, @e = ''").await;
+    for (at, with, theirs) in [("s < ?", "@f", "1 2"), ("s < ?", "@n", "1 2"), ("s > ?", "@f", "3"), ("s <> ?", "@f", "1 2 3"), ("d NOT IN (?)", "@f", "1 2 3"), ("d IN (?)", "@f", ""), ("d <=> ?", "@e", ""), ("d < ?", "@f", "1 2")] {
+        let said = c.run(&format!("PREPARE p FROM 'SELECT id FROM k WHERE {at} ORDER BY id'; EXECUTE p USING {with}")).await;
+        let ours = said.lines().filter(|l| l.parse::<i64>().is_ok()).collect::<Vec<_>>().join(" ");
+        if ours != theirs {
+            wrong += &format!("{at} {with}: {said}, not {theirs}\n");
+        }
+    }
+    // A sum that is stored in a text has the digits of what was sent, where a SELECT has thirty.
+    c.run("CREATE TABLE s (v VARCHAR(20), d DECIMAL(20,3)); INSERT INTO s VALUES (NULL, 1.5); SET @a = '2.5', @b = '2', @c = '1e1', @z = '2.0', @i = 2, @n = 2.5, @two = '2abc'").await;
+    for (sum, with, theirs) in [("? + 1", "@a", "3.5"), ("? + 1", "@b", "3"), ("? + 1", "@c", "11"), ("? + 1", "@z", "3.0"), ("? + 1", "@i", "3"), ("? + 1", "@n", "3.5"), ("? * 2", "@a", "5.0"), ("d + ?", "@a", "4.000"), ("d + ?", "@i", "3.500")] {
+        let said = c.run(&format!("PREPARE p FROM 'UPDATE s SET v = {sum}'; EXECUTE p USING {with}; SELECT v FROM s")).await;
+        if said.lines().last() != Some(theirs) {
+            wrong += &format!("v = {sum} {with}: {said}, not {theirs}\n");
+        }
+    }
+    // Of a text that begins with a time a query takes that.
+    let time = c.run("PREPARE p FROM 'SELECT id FROM t WHERE ti = ?'; EXECUTE p USING @two").await;
+    if !time.lines().any(|l| l == "8") {
+        wrong += &format!("ti = '2abc': {time}\n");
+    }
+    // A date among other things beside a text is the text it is.
+    c.run("CREATE TABLE v (id INT PRIMARY KEY, v VARCHAR(30)); INSERT INTO v VALUES (1, '1'), (2, '2024-01-02'), (3, '2024-01-02 00:00:00'), (4, '20240102'), (6, 'x'), (7, NULL), (8, '2024-1-2'); SET @d = TIMESTAMP'2024-01-02 00:00:00', @a = DATE'2024-01-02'").await;
+    for (at, with, theirs) in [
+        ("v IN (TIMESTAMP'2024-01-02 00:00:00', 1)", "", "1 3"), ("v IN (DATE'2024-01-02', 1)", "", "1 2"), ("v NOT IN (DATE'2024-01-02', 1)", "", "3 4 6 8"), ("v IN (DATE'2024-01-02', DATE'2024-01-03')", "", "2 3 4 8"), ("v IN (DATE'2024-01-02', NULL)", "", "2 3 4 8"), ("v IN (?, 1)", "@d", "1 3"), ("v IN (?, 1)", "@a", "1 2"), ("v IN (?, '1')", "@d", "1 3"),
+    ] {
+        let sql = format!("SELECT id FROM v WHERE {at} ORDER BY id");
+        let said = if with.is_empty() { c.run(&sql).await } else { c.run(&format!("PREPARE p FROM \"{sql}\"; EXECUTE p USING {with}")).await };
+        let ours = said.lines().filter(|l| l.parse::<i64>().is_ok()).collect::<Vec<_>>().join(" ");
+        if ours != theirs {
+            wrong += &format!("{at} {with}: {said}, not {theirs}\n");
+        }
+    }
+    // Nothing equals NULL: no row is locked on the way to that.
+    let mut other = s.connect(Some("test")).await;
+    c.run("BEGIN; SELECT id FROM t WHERE dt = NULL FOR UPDATE").await;
+    let free = other.run("SELECT id FROM t FORCE INDEX (PRIMARY) FOR UPDATE SKIP LOCKED").await;
+    assert!(wrong.is_empty() && free.lines().count() == 5, "{wrong}{free}");
+}
+
 /// A worker's change doesn't wait for a job of another queue that somebody has locked, though it is the first in the order
 /// asked for: 8.4.13 goes by the index of the queue. (Its SELECT ... FOR UPDATE goes in order there, and waits.)
 #[tokio::test(flavor = "multi_thread")]

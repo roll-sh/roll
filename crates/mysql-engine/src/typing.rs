@@ -352,6 +352,47 @@ impl Typing<'_> {
         }
     }
 
+    /// A double that is written beside a column of large numbers is compared as what it is exactly: 9007199254740992e0 is
+    /// one BIGINT and not also the next. (Not a variable. In a list beside a BIGINT the server finds the next too, unless the
+    /// double was sent: that one isn't copied.)
+    pub fn as_counted(self, e: &mut Expr, beside: &Expr) {
+        let column = matches!(beside.kind, ExprKind::Slot(_) | ExprKind::Outer(..));
+        let large = matches!(beside.ty.kind, Kind::Decimal | Kind::BigInt);
+        if let (ExprKind::Const(v @ Value::Real(_)), true) = (&e.kind, column && large)
+            && let Some((v, ty)) = self.exactly(v, &e.ty, &beside.ty)
+        {
+            *e = constant(v, ty);
+        }
+    }
+
+    /// A double, a date or a time as the integer or the decimal it is, beside one of `like`; `None` when it is none.
+    pub fn exactly(self, v: &Value, ty: &Type, like: &Type) -> Option<(Value, Type)> {
+        let d = match v {
+            Value::Real(r) => mysql_types::Decimal::from_f64(*r)?,
+            Value::DateTime(_) | Value::Timestamp(_) | Value::Time(_) => {
+                let mut env = self.env.clone();
+                env.writing = false;
+                cast::to_decimal(v, ty, &mut env).ok()?
+            }
+            _ => return None,
+        };
+        let whole = |unsigned| Type { length: 21, ..Type::int(Kind::BigInt, unsigned) };
+        if like.is_integer() && let Some(n) = d.truncate(0).ok().filter(|t| *t == d).and_then(|t| t.to_i128()) {
+            return match (i64::try_from(n), u64::try_from(n)) {
+                (_, Ok(n)) if like.unsigned => Some((Value::UInt(n), whole(true))),
+                (Ok(n), _) => Some((Value::Int(n), whole(false))),
+                (_, Ok(n)) => Some((Value::UInt(n), whole(true))),
+                _ => None,
+            };
+        }
+        // (No integer: as a double it is beside the same ones.)
+        if like.is_integer() && matches!(v, Value::Real(_)) {
+            return None;
+        }
+        let kept = d.round(30).ok().filter(|k| *k == d && k.fits(65, 30))?;
+        Some((Value::Decimal(kept), Type::decimal(65, 30)))
+    }
+
     /// Of several constants one that is no date makes numbers of all of them. Whether they are dates.
     fn all_as_stored(self, mut list: Vec<&mut Expr>, beside: &Expr) -> bool {
         let dates = beside.ty.has_date() && list.iter().all(|e| self.date_of(e).is_some() || self.after(e, beside).is_some());
@@ -403,7 +444,7 @@ impl Typing<'_> {
     /// there are: this is the later one.
     fn after(self, e: &Expr, beside: &Expr) -> Option<Expr> {
         let ExprKind::Const(v @ (Value::Int(_) | Value::UInt(_) | Value::Decimal(_) | Value::Real(_))) = &e.kind else { return None };
-        let column = matches!(beside.kind, ExprKind::Slot(_) | ExprKind::Outer(..)) && matches!(beside.ty.kind, Kind::Date | Kind::DateTime);
+        let column = matches!(beside.kind, ExprKind::Slot(_) | ExprKind::Outer(..)) && beside.ty.has_date();
         if !column || self.env.mode.allow_invalid_dates {
             return None;
         }
@@ -476,6 +517,9 @@ impl Typing<'_> {
         }
         // (Among texts and dates a number isn't one, whatever it says.)
         let numbers = list.iter().all(|e| e.ty.is_numeric());
+        // Beside a text a date is one only among dates, and else the text it is. (The server finds nearly every row when
+        // both a date and a text are written in the list, but not when they are sent: as it is then.)
+        let days = list.iter().filter(known).all(|e| e.ty.is_temporal());
         let dates = list.len() == 1 || numbers && self.all_as_stored(list.iter_mut().collect(), &a);
         let nullable = a.nullable || list.iter().any(|e| e.nullable);
         let c = self.common(&std::iter::once(&a).chain(&list).collect::<Vec<_>>(), " IN ")?;
@@ -483,7 +527,10 @@ impl Typing<'_> {
         let list: Vec<_> = list.into_iter().map(|b| {
             // (A list of years is compared by rules of its own.)
             let b = if a.ty.kind == Kind::Year { b } else { self.fit(b, &a) };
-            let by = self.by_one_of(&a, &b, c, dates, several);
+            let mut by = self.by_one_of(&a, &b, c, dates, several);
+            if a.ty.is_string() && b.ty.is_temporal() && !days {
+                by.0.by = As::Str(c);
+            }
             (b, by)
         }).collect();
         let values = self.values(&a, &list)?;

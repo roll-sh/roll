@@ -138,6 +138,9 @@ impl Binder<'_> {
         if want.has_date() && sits != Sits::Free && !self.skipped {
             return self.day(at, sent(), want, sits);
         }
+        if want.kind == Kind::Time && sits != Sits::Free && !self.skipped {
+            return self.time(at, sent());
+        }
         if !matches!(want.kind, Kind::BigInt | Kind::Decimal | Kind::Double) {
             return Ok(sent());
         }
@@ -151,6 +154,19 @@ impl Binder<'_> {
                 return if self.skipped { Ok(self.types.cast(sent(), want.clone())?) } else { Err(Error::new(1292, message).into()) };
             }
             self.note(at, 1292, message);
+        }
+        if self.stored && let Value::Decimal(d) = &made {
+            let digits = match v {
+                Value::Decimal(d) => d.scale(),
+                Value::Bytes(b) => Decimal::parse(b.trim_ascii()).map_or(0, |(d, _)| d.scale()),
+                _ => 0,
+            }.min(30);
+            let d = d.round(digits).unwrap_or_else(|_| d.clone());
+            return Ok(typing::constant(Value::Decimal(d), Type::decimal(65, digits)));
+        }
+        // Compared, a double and a date are the number they are. (Node sends each number as a double.)
+        if sits != Sits::Free && want.kind != Kind::Double && let Some((made, ty)) = self.types.exactly(&made, &made_ty, want) {
+            return Ok(typing::constant(made, ty));
         }
         Ok(typing::constant(made, made_ty))
     }
@@ -196,6 +212,35 @@ impl Binder<'_> {
         }
         self.note(at, 1292, message);
         Ok(typing::constant(Value::Null, Type::temporal(Kind::DateTime, 0)))
+    }
+
+    /// A parameter that is compared with a time: of a date its own.
+    fn time(&mut self, at: ast::Span, sent: Expr) -> Bound<Expr> {
+        let ExprKind::Const(v) = &sent.kind else { return Ok(sent) };
+        let mut env = self.types.env.clone();
+        env.writing = false;
+        env.warnings.clear();
+        let ty = Type::temporal(Kind::Time, 6);
+        if matches!(v, Value::DateTime(_) | Value::Timestamp(_)) {
+            return Ok(typing::constant(cast::cast(v, &sent.ty, &ty, &mut env)?, ty));
+        }
+        let Value::Bytes(b) = v else { return Ok(sent) };
+        if !sent.ty.is_string() || sent.ty.literal_bits {
+            return Ok(sent);
+        }
+        let made = cast::to_time(v, &sent.ty, &mut env)?.filter(|_| !b.is_empty());
+        let changes = self.types.env.writing && self.types.env.mode.strict;
+        // (Of a date's text it reads the beginning, and a change takes that.)
+        let day = || cast::to_datetime_checked(v, &sent.ty, Kind::DateTime, true, &mut self.types.env.clone()).is_ok();
+        if made.is_some() && (env.warnings.count == 0 || changes && day()) {
+            return Ok(sent);
+        }
+        let message = format!("Truncated incorrect time value: '{}'", String::from_utf8_lossy(&cast::to_text(v, &sent.ty, &env)));
+        if changes {
+            return Err(Error::new(1292, message).into());
+        }
+        self.note(at, 1292, message);
+        Ok(typing::constant(made.map_or(Value::Null, Value::Time), ty))
     }
 
     /// What is still open gets this type.
@@ -353,7 +398,21 @@ impl Binder<'_> {
             self.says(n, &ty);
             return Ok(e);
         }
-        self.expr_as(e, to)
+        self.stored = to.is_string() && is_sum(e);
+        let bound = self.expr_as(e, to);
+        self.stored = false;
+        bound
+    }
+}
+
+/// Sums and products of what stands there, and of nothing that is a text on the way.
+fn is_sum(e: &ast::Expr) -> bool {
+    use ast::{BinaryOp::*, ExprKind as A, UnaryOp};
+    match &e.kind {
+        A::Param(_) | A::Literal(_) | A::Column(_) => true,
+        A::Unary { op: UnaryOp::Neg, expr } => crate::walk::deeper(|| is_sum(expr)),
+        A::Binary { op: Add | Sub | Mul, left, right } => crate::walk::deeper(|| is_sum(left) && is_sum(right)),
+        _ => false,
     }
 }
 

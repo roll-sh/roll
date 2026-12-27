@@ -521,7 +521,8 @@ asked of 8.4.13, over the protocol and with `EXECUTE … USING`, which do the sa
 
 **Not the same**: a statement that ran once with a double is one of doubles from then on in MySQL, also for the texts and
 integers of later runs. Here each run is by itself. And a number written as a text in the statement (`b + '1'`) is a double
-in both.
+in both. A change that compares a text column with a date (`DELETE … WHERE v = ?` with a date) goes through here; MySQL
+refuses it with 1292 when any row it reads has a text that is no date. The rows found are the same.
 
 ### What a function may take
 
