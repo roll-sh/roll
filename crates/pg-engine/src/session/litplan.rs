@@ -333,7 +333,7 @@ impl Session {
             return None;
         }
         let env = self.lit_env()?;
-        let kp = self.lit_plans.map.get(&l.scan.shape)?;
+        let mut kp = self.lit_plans.map.get(&l.scan.shape)?;
         let at = kp.plans.iter().position(|k| k.fixed.iter().all(|(i, t)| l.lit_text(*i) == &**t))?;
         if kp.plans[at].env != env {
             let k = &kp.plans[at];
@@ -341,10 +341,12 @@ impl Session {
             if !self.env_stands(&mut was, &env, &bq, &mut u) {
                 return None;
             }
-            let k = &mut self.lit_plans.map.get_mut(&l.scan.shape)?.plans[at];
-            (k.env, k.unplanned) = (was, u);
+            let now = self.lit_plans.map.get_mut(&l.scan.shape)?;
+            (now.plans[at].env, now.plans[at].unplanned) = (was, u);
+            kp = now;
         }
-        let k = &self.lit_plans.map.get(&l.scan.shape)?.plans[at];
+        // (Not looked up again where nothing changed: hashing the text is 1 % of a point select.)
+        let k = &kp.plans[at];
         let mut vals = Vec::with_capacity(k.params.len());
         for (i, neg, ty) in &k.params {
             let (v, t) = l.value(*i, *neg)?;
