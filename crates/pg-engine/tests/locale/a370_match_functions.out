@@ -1,0 +1,52 @@
+> CREATE DATABASE locale_match LOCALE_PROVIDER icu ICU_LOCALE 'en-US' TEMPLATE template0
+-- CREATE DATABASE
+
+> \c locale_match
+
+> CREATE COLLATION ci (PROVIDER = icu, LOCALE = 'und-u-ks-level2', DETERMINISTIC = false)
+-- CREATE COLLATION
+
+> SELECT texticlike('É', 'é'), texticlike('É' COLLATE "C", 'é'), texticnlike('É' COLLATE "C", 'é'), texticregexeq('É' COLLATE "C", 'é'), texticregexne('É' COLLATE "C", 'é'), bpchariclike('É' COLLATE "C", 'é'), bpcharicregexeq('É' COLLATE "C", 'é'), nameiclike('É' COLLATE "C", 'é'), nameicregexeq('É' COLLATE "C", 'é'), 'É' COLLATE "C" ~~* 'é', notlike('a', 'A')
+texticlike:bool | texticlike:bool | texticnlike:bool | texticregexeq:bool | texticregexne:bool | bpchariclike:bool | bpcharicregexeq:bool | nameiclike:bool | nameicregexeq:bool | ?column?:bool | notlike:bool
+t | f | t | f | t | f | f | f | f | f | t
+-- SELECT 1
+
+> SELECT textlike('a' COLLATE ci, 'A'), notlike('a' COLLATE ci, 'A')
+textlike:bool | notlike:bool
+t | f
+-- SELECT 1
+
+> SELECT textnlike('a' COLLATE ci, 'A'), notlike('a'::text COLLATE ci, 'A'::text)
+textnlike:bool | notlike:bool
+f | f
+-- SELECT 1
+
+> SELECT text_larger('a' COLLATE ci, 'A'), text_smaller('a' COLLATE ci, 'A'), bpchar_larger('a' COLLATE ci, 'A'), bpchar_smaller('a' COLLATE ci, 'A'), hashbpchar('a' COLLATE ci) = hashbpchar('A' COLLATE ci)
+text_larger:text | text_smaller:text | bpchar_larger:bpchar | bpchar_smaller:bpchar | ?column?:bool
+A | A | a | a | t
+-- SELECT 1
+
+> CREATE TABLE v (i int, x text COLLATE ci, b char(3) COLLATE ci)
+-- CREATE TABLE
+
+> INSERT INTO v VALUES (1, 'a', 'a'), (2, 'A', 'A'), (3, 'B', 'B'), (4, 'b', 'b')
+-- INSERT 0 4
+
+> SELECT max(x), min(x), max(b), min(b) FROM v
+max:text | min:text | max:bpchar | min:bpchar
+b | A | B   | a  
+-- SELECT 1
+
+> SELECT i, max(x) OVER (ORDER BY i), min(x) OVER (ORDER BY i) FROM v ORDER BY i
+i:int4 | max:text | min:text
+1 | a | a
+2 | A | A
+3 | B | A
+4 | b | A
+-- SELECT 4
+
+> \c postgres
+
+> DROP DATABASE locale_match
+-- DROP DATABASE
+
