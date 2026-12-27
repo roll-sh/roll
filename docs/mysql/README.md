@@ -269,6 +269,9 @@ in `tests/compat/pending.txt`.
 - Locking reads and changes work on the newest committed row. What the transaction changed itself is seen in its
   snapshot, whoever changed the row before. An `UPDATE` that finds the row as it is to be changes nothing: the
   snapshot's row stays.
+- `INSERT … SELECT` and `REPLACE … SELECT` read all their rows before the first is written. A user variable in the
+  select list that a trigger of the table changes is therefore the same in every row; in MySQL it is what the trigger
+  made of it. With `VALUES`, and in an `UPDATE`, it is that here too.
 - `ROLLBACK TO` a savepoint gives the snapshot up if the transaction had neither read nor changed anything before the
   savepoint.
 - **A deliberate difference**: after another connection's `ALTER TABLE` MySQL answers 1412 for a table that wasn't read

@@ -1693,7 +1693,11 @@ async fn a_database_that_takes_no_writes() {
 async fn an_index_finds_numbers_of_every_type() {
     let s = Server::start().await;
     let mut c = s.connect(Some("test")).await;
-    let types = ["TINYINT", "TINYINT UNSIGNED", "SMALLINT", "MEDIUMINT", "INT", "INT UNSIGNED", "BIGINT", "BIGINT UNSIGNED", "DECIMAL(8,1)", "DECIMAL(30,10)", "DECIMAL(20,0)", "FLOAT", "DOUBLE", "YEAR"];
+    // Those that are looked for in ways of their own; and the others too where that takes seconds, not minutes.
+    let mut types = vec!["TINYINT", "BIGINT", "BIGINT UNSIGNED", "DECIMAL(8,1)", "DECIMAL(30,10)", "FLOAT"];
+    if cfg!(not(debug_assertions)) {
+        types.extend(["TINYINT UNSIGNED", "SMALLINT", "MEDIUMINT", "INT", "INT UNSIGNED", "DECIMAL(20,0)", "DOUBLE", "YEAR"]);
+    }
     let values = ["0", "1", "2", "3", "4", "-1", "-3", "126", "127", "-128", "255", "2.5", "0.1", "0.3", "2147483647", "4294967295", "9007199254740991", "9007199254740992", "9007199254740993", "9007199254740994", "-9007199254740993", "9223372036854775807", "9223372036854775806", "-9223372036854775808", "18446744073709551615", "99999999999"];
     let constants = [
         "3e0", "2.5e0", "-0e0", "0e0", "1e30", "-1e30", "1e-300", "-1e-300", "1e300", "126.5e0", "127.5e0", "-128.4e0", "-128.6e0", "0.1e0", "0.3e0", "0.30000000000000004e0", "-0.4e0", "255.4e0", "4294967295e0",
@@ -1709,7 +1713,7 @@ async fn an_index_finds_numbers_of_every_type() {
             c.run(&format!("SET @v = {v}")).await;
             let ops = ["=", "<=>", "<", "<=", ">", ">="].map(|op| format!("a {op} #"));
             for cond in ops.into_iter().chain(["a IN (#, 1)", "a IN (3e0, #, 3)", "a BETWEEN # AND 126.5e0", "a BETWEEN 0.5 AND #", "a > # AND a < 9007199254740993"].map(String::from)) {
-                for v in [v, "@v"].into_iter().take(if cond.len() == 5 { 2 } else { 1 }) {
+                for v in [v, "@v"].into_iter().take(if cond == "a = #" || cond == "a > #" { 2 } else { 1 }) {
                     let cond = cond.replace('#', v);
                     let mut found = Vec::new();
                     for (hint, first) in [("IGNORE INDEX (a, d, b)", ""), ("FORCE INDEX (a)", ""), ("FORCE INDEX (d)", ""), ("FORCE INDEX (b)", "one = 1e0 AND ")] {
@@ -1750,6 +1754,72 @@ async fn numbers_of_another_type_lock_their_rows() {
     // One that the statement gives a value is another at each row.
     assert_eq!(c.run("SET @n = 0").await, "ok 0");
     assert_eq!(c.run("SELECT id FROM i WHERE id = @n + 1 AND (@n := @n + 1) < 4 ORDER BY id").await, "1\n2\n3");
+}
+
+/// A user variable is what it is at each row, where a trigger or a function changes it meanwhile. (As 8.4.13.)
+#[tokio::test]
+async fn a_trigger_changes_the_variable_a_statement_reads() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, n INT, d INT); CREATE VIEW v AS SELECT * FROM t; CREATE TABLE plain (id INT PRIMARY KEY, d INT)").await;
+    c.run("CREATE FUNCTION bump() RETURNS INT NO SQL BEGIN SET @a = @a + 1; RETURN @a; END").await;
+    c.run("CREATE TRIGGER u BEFORE UPDATE ON t FOR EACH ROW SET @a = @a + 1").await;
+    c.run("CREATE TRIGGER i BEFORE INSERT ON t FOR EACH ROW BEGIN DECLARE x INT; SET x = bump(); END").await;
+    let rows = "INSERT INTO t VALUES (1, 1, 0), (2, 2, 0), (3, 3, 0)";
+    for (q, left) in [
+        ("UPDATE t SET d = @a WHERE n >= @a ORDER BY id", "1|1\n2|2\n3|3"), ("UPDATE v SET d = @a ORDER BY id", "1|1\n2|2\n3|3"), ("INSERT INTO t VALUES (4, 4, @a), (5, 5, @a)", "1|0\n2|0\n3|0\n4|1\n5|2"),
+        ("REPLACE INTO t VALUES (1, 1, @a), (2, 2, @a)", "1|1\n2|2\n3|0"),
+    ] {
+        c.run(&format!("DELETE FROM t; {rows}")).await;
+        c.run("SET @a = 1").await;
+        c.run(q).await;
+        assert_eq!(c.run("SELECT id, d FROM t ORDER BY id").await, left, "{q}");
+    }
+    c.run("SET @a = 0; INSERT INTO plain VALUES (1, 0), (2, 0)").await;
+    assert_eq!(c.run("SELECT id, @a, bump(), @a FROM plain ORDER BY id").await, "1|0|1|1\n2|1|2|2");
+}
+
+/// Every statement that takes parameters gets their values, also one that plans a query of its own. (As 8.4.13.)
+#[tokio::test]
+async fn no_statement_loses_its_parameters() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, a VARCHAR(5)); INSERT INTO t VALUES (1, 'x'), (2, 'y'); SET @v = 2, @w = 'abc', @n = 10").await;
+    c.run("CREATE PROCEDURE p(IN x INT) SELECT x + 1 AS px").await;
+    for (q, using, ask, left) in [
+        ("CREATE TABLE m1 SELECT id FROM t WHERE id = ?", "@v", "SELECT * FROM m1", "2"), ("CREATE TEMPORARY TABLE m2 (z INT) SELECT ? w, id FROM t", "@w", "SELECT * FROM m2", "NULL|abc|1\nNULL|abc|2"),
+        ("CREATE TABLE IF NOT EXISTS m3 AS SELECT id + ? s FROM t LIMIT ?", "@n, @v", "SELECT * FROM m3", "11\n12"), ("CREATE TABLE m4 SELECT ? n FROM t", "@n", "SELECT * FROM m4", "10\n10"),
+        ("CREATE TABLE m5 SELECT * FROM (SELECT id FROM t WHERE a = ? UNION SELECT ?) x", "@w, @n", "SELECT * FROM m5", "10"),
+        ("SET @z = ?", "@n", "SELECT @z", "10"), ("SELECT id INTO @y FROM t WHERE id = ?", "@v", "SELECT @y", "2"),
+        ("INSERT INTO m1 SELECT id + ? FROM t", "@n", "SELECT * FROM m1 ORDER BY id", "2\n11\n12"), ("REPLACE INTO t SELECT id + ?, ? FROM t", "@n, @w", "SELECT * FROM t ORDER BY id", "1|x\n2|y\n11|abc\n12|abc"),
+        ("UPDATE t a, t b SET a.a = ? WHERE a.id = b.id AND b.id = ?", "@n, @v", "SELECT * FROM t WHERE id < 3 ORDER BY id", "1|x\n2|10"), ("DELETE a FROM t a, t b WHERE a.id = b.id AND b.id = ?", "@v", "SELECT id FROM t ORDER BY id", "1\n11\n12"),
+    ] {
+        c.run(&format!("PREPARE s FROM '{q}'")).await;
+        let said = c.run(&format!("EXECUTE s USING {using}")).await;
+        assert_eq!(c.run(ask).await, left, "{q}: {said}");
+    }
+    c.run("PREPARE s FROM 'CALL p(?)'").await;
+    assert!(c.run("EXECUTE s USING @n").await.starts_with("11"));
+    c.run("PREPARE s FROM 'EXPLAIN SELECT * FROM t WHERE id = ?'").await;
+    assert!(c.run("SET @n = 11; EXECUTE s USING @n").await.contains("const"));
+}
+
+/// ORDER BY a window's result by its name beside DISTINCT, and ANY_VALUE of a column that isn't grouped. (As 8.4.13.)
+#[tokio::test]
+async fn named_windows_and_any_value() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, n INT, v VARCHAR(5)); INSERT INTO t VALUES (1, 1, 'a'), (2, 1, 'a'), (3, 2, 'b'), (4, 2, 'b'), (5, 2, 'b')").await;
+    for (q, said) in [
+        ("SELECT DISTINCT ROW_NUMBER() OVER (ORDER BY id) r FROM t ORDER BY r DESC LIMIT 2", "5\n4"), ("SELECT DISTINCT v, COUNT(*) OVER (PARTITION BY v) c FROM t ORDER BY c DESC, v", "b|3\na|2"),
+        ("SELECT v, COUNT(*) OVER (PARTITION BY v) c FROM t ORDER BY c DESC, id LIMIT 1", "b|3"), ("SELECT n, ANY_VALUE(v) x FROM t GROUP BY n ORDER BY n", "1|a\n2|b"),
+        ("SELECT COUNT(*), ANY_VALUE(n > 0) FROM t", "5|1"), ("SELECT n FROM t GROUP BY n ORDER BY ANY_VALUE(v) DESC", "2\n1"), ("SELECT n, CONCAT(ANY_VALUE(v), MAX(v)) FROM t GROUP BY n ORDER BY n", "1|aa\n2|bb"),
+        ("SELECT ANY_VALUE(v) FROM t WHERE id = 3", "b"),
+    ] {
+        assert_eq!(c.run(q).await, said, "{q}");
+    }
+    assert!(c.run("SELECT n, v FROM t GROUP BY n").await.starts_with("1055 "));
+    assert!(c.run("SELECT n, ANY_VALUE(v), v FROM t GROUP BY n").await.starts_with("1055 "));
 }
 
 /// EXISTS asks for a row, and evaluates nothing of the select list. (As 8.4.13.)

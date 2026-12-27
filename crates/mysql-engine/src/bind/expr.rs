@@ -59,7 +59,8 @@ impl Binder<'_> {
             }
             A::Param(n) => match self.params.get(*n as usize) {
                 Some((v, ty)) => typing::constant(v.clone(), ty.clone()),
-                None => typing::constant(Value::Null, Type::varchar(0, self.types.env.collation)),
+                None if self.settings.executes == PREPARE => typing::constant(Value::Null, Type::varchar(0, self.types.env.collation)),
+                None => return Err(query::unbound(self.settings.executes).into()),
             },
             A::Column(name) => self.column(name)?,
             A::UserVar(name) => {
@@ -577,7 +578,13 @@ impl Binder<'_> {
     }
 
     fn function(&mut self, name: &ast::ObjectName, written: &[ast::Expr]) -> Bound<Expr> {
-        let args = self.exprs(written)?;
+        // Any row's of the group will do, whatever ONLY_FULL_GROUP_BY says of its columns.
+        let any = name.schema.is_none() && name.name.name.eq_ignore_ascii_case("any_value");
+        let strict = self.settings.only_full_group_by;
+        self.settings.only_full_group_by = strict && !any;
+        let args = self.exprs(written);
+        self.settings.only_full_group_by = strict;
+        let args = args?;
         if let Some(d) = &self.definition {
             d.calls(name)?;
         }
