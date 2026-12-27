@@ -4270,6 +4270,22 @@ async fn an_environment_with_its_own_data_gets_a_branch_of_each_database() {
     assert_eq!(ours(), [format!("branch main {name}"), format!("unbranch {name}")]);
 }
 
+/// What rolld's gate is told of an environment or a service that couldn't be read is that it couldn't:
+/// never "there's no such thing", and never whether it's protected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_service_that_cant_be_read_is_neither_gone_nor_unprotected() {
+    let w = world().await;
+    let (svc, _) = image_service(&w, "orders", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap();
+    assert_eq!((w.apps.read_env_protected(id, "staging"), w.apps.read_service_protected(id)), (Ok(Some(false)), Ok(Some(true))));
+    assert_eq!((w.apps.read_env_protected("svc_none", "staging"), w.apps.read_service_protected("svc_none")), (Ok(None), Ok(None)));
+    let db = code_sql::Db::open_sqlite(&w._dir.path().join("apps.db"), code_sql::SqliteOptions { readers: 1, cache_kib: 1024 }).unwrap();
+    db.write(|c| -> code_sql::Result<()> { c.execute("ALTER TABLE environments RENAME TO away", ())?; Ok(()) }).unwrap();
+    let away = (w.apps.read_env_protected(id, "staging"), w.apps.read_service_protected(id), apps_control::known(w.apps.store.environment(id, "staging")).is_err());
+    db.write(|c| -> code_sql::Result<()> { c.execute("ALTER TABLE away RENAME TO environments", ())?; Ok(()) }).unwrap();
+    assert!(away.0.is_err() && away.1.is_err() && away.2, "{away:?}");
+}
+
 /// A new environment's data is its own unless sharing production's is asked for (Railway's,
 /// Render's, Supabase's default; review 34, product gap 1: a staging migration that drops a
 /// column dropped production's). A service with no data linked makes one with no branch; the
@@ -4735,6 +4751,63 @@ async fn a_push_nothing_tested_is_tried_on_a_few_requests_first() {
     assert_eq!(pushed("d4d4d4d4d4d4").await, ("active".into(), false, String::new()));
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     visitors.await.unwrap();
+}
+
+/// A deploy keyed like one of roll's own (a landing's, a push's, …) would be taken for the push it
+/// names: refused. A push whose checks passed and that still can't be deployed an hour later is a
+/// failed deploy that says why, and no longer waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_is_deployed_whatever_keys_its_callers_send() {
+    use apps_control::integrations::Ci;
+    let w = world().await;
+    let (_, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "site", "source": {"kind": "repo", "repo": "acme/site"} }))).await;
+    let id = svc["id"].as_str().unwrap_or_else(|| panic!("{svc}")).to_string();
+    assert_eq!(settled(&w, &id, "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await["status"], "active");
+    let base = format!("/v1/apps/services/{id}/environments/production");
+    let keyed = |route: &'static str, key: &'static str| {
+        let (api, base) = (w.api.clone(), base.clone());
+        async move {
+            let req = Request::post(format!("{base}/{route}")).header("content-type", "application/json").header("idempotency-key", key).body(Body::from("{}")).unwrap();
+            let resp = api.oneshot(req).await.unwrap();
+            let st = resp.status();
+            (st, serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap())
+        }
+    };
+    for route in ["deploys", "redeploy"] {
+        for key in ["landing:2", "git:production:b2b2b2b2b2b2", "git-tag:production:v1:b2b2b2b2b2b2", "base:dep_1:sha256:b2", "secrets:b2:dep_1"] {
+            let (st, e) = keyed(route, key).await;
+            assert!(st == StatusCode::BAD_REQUEST && e.to_string().contains("roll's own"), "{route} {key}: {st} {e}");
+        }
+    }
+    // What roll's own GitHub Action, previews and gateway send isn't among them.
+    for key in ["github:acme/site:1:1:production", "redeploy:k1:dep_1", "mcp-b2b2", "app:landing:2"] {
+        let (st, d) = keyed("redeploy", key).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{key}: {d}");
+        settled(&w, &id, "production", d["id"].as_str().unwrap()).await;
+    }
+    w.code.push("b2b2b2b2b2b2", "second", &[("server.js", "v2")]);
+    get_until(&w.api, &base, |e| e["active"]["revision"] == "b2b2b2b2b2b2").await;
+    // One that can't be queued though its checks passed (its landing's key is another deploy's).
+    call(&w.api, "PUT", &base, Some(json!({"wait_for_ci": true}))).await;
+    *w.code.ci.lock() = Some(Ci::Pending);
+    w.code.push("c3c3c3c3c3c3", "third", &[("server.js", "v3")]);
+    get_until(&w.api, &base, |e| e["waiting_for_ci"] == "c3c3c3c3c3c3").await;
+    let by = apps_control::model::By { trigger: apps_control::model::Trigger::Manual, actor: None };
+    let other = w.apps.deploy(&id, "production", json!({"revision": "a1a1a1a1a1a1"}), by, None, Some("landing:3")).await.unwrap();
+    assert_eq!(settled(&w, &id, "production", &other.id).await["status"], "active");
+    *w.code.ci.lock() = Some(Ci::Passed);
+    let now = code_sql::now_ms();
+    w.apps.settle_ci_waits(now).await;
+    assert_eq!(call(&w.api, "GET", &base, None).await.1["waiting_for_ci"], "c3c3c3c3c3c3", "tried again meanwhile");
+    w.apps.settle_ci_waits(now + 3_700_000).await;
+    let (_, env) = call(&w.api, "GET", &base, None).await;
+    assert!(env["waiting_for_ci"].is_null(), "{env}");
+    let last = settled(&w, &id, "production", env["latest"]["id"].as_str().unwrap()).await;
+    assert_eq!((&last["status"], &last["revision"], &env["active"]["revision"]), (&json!("failed"), &json!("c3c3c3c3c3c3"), &json!("a1a1a1a1a1a1")), "{last}");
+    assert!(last["error"].as_str().is_some_and(|e| e.contains("couldn't be deployed for an hour") && e.ends_with("Deploy it again")), "{last}");
+    // Deployed again by hand, it goes out.
+    let (_, d) = call(&w.api, "POST", &format!("{base}/deploys"), Some(json!({"revision": "c3c3c3c3c3c3"}))).await;
+    assert_eq!(settled(&w, &id, "production", d["id"].as_str().unwrap()).await["status"], "active");
 }
 
 /// A volume is backed up to object storage and restored from it, the environment asleep

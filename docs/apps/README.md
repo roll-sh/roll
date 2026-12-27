@@ -959,7 +959,8 @@ whole. The environment's log
   current run settings and
   variables, same revision, no build. It's how a `roll up` service takes new variables.
 - **Retries**: `POST …/deploys` takes an `Idempotency-Key`; a retry answers the first call's
-  deployment.
+  deployment. roll keys its own deploys in the same table (`deploy.rs`, `OWN_KEYS`), so a caller's
+  key that starts like one of them is a 400.
 - **Instant rollback**: the old image is still in the registry, so a rollback is a rollout with
   no build: seconds, not minutes. On real Docker, v1 answers again from its own image after v2,
   and once v2 is pruned past what's kept, a rollback to it says to deploy its revision again
@@ -2942,7 +2943,9 @@ checks hold it, post them from that CI as commit statuses. With no runner on the
 declared checks and no statuses, it deploys at once. One that's pending waits (a
 newer push takes its place, as it would supersede the deploy; `Environment.waiting_for_ci` names
 it), is settled by the landing follower every couple of seconds, and is dropped after an hour. A
-failed one isn't deployed, which the environment's log says.
+failed one isn't deployed, which the environment's log says. One whose checks passed and that can't
+be deployed (the project past its spending limit) is tried again for an hour; then it's a failed
+deploy that says why, and no longer waits.
 
 A Git URL service on roll's GitHub App (`PUT …/github`) waits the same way (Railway's "Wait for
 CI" on GitHub): its pushes, from the App, its hook or the watch, go into the wait, whose checks

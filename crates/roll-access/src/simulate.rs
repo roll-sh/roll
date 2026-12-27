@@ -446,7 +446,16 @@ impl Access {
                     _ => (res, None),
                 };
                 let (a, p, k) = (self.clone(), product.clone(), kind);
-                let mut r = tokio::task::spawn_blocking(move || if k.starts_with("tasks-") { roll_auth::scope::Resource::new(&p, &id) } else { a.resource_as(person, &p, k, &id) }).await.ok()?;
+                let read = move || {
+                    if k.starts_with("tasks-") {
+                        return roll_auth::scope::Resource::new(&p, &id);
+                    }
+                    let mut r = a.resource_as(person, &p, k, &id);
+                    // The first guardrail that names a project may be the one being tried out.
+                    a.put_home(&mut r);
+                    r
+                };
+                let mut r = tokio::task::spawn_blocking(read).await.ok()?;
                 r.index = index;
                 if !second {
                     r.filters_itself = crow.filters_itself;
