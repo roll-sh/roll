@@ -119,14 +119,21 @@ impl Users {
         NewUser { url: self.address.url(db, parts(&about.name).0, &password), about, password }
     }
 
-    pub fn create(&self, db: &str, name: &str, access: Access) -> Result<NewUser> {
-        self.catalog.live(db)?;
+    /// Whether a new user can be called `name`, by its letters alone.
+    pub fn check_name(name: &str) -> Result<()> {
         if name.is_empty() || name.len() > 32 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
             return Err(Error::Invalid("name: 1-32 letters, digits, '-' or '_'".into()));
         }
         if name == ROLL {
             return Err(Error::Invalid(format!("name: {ROLL} is what requests over the API run as")));
         }
+        Ok(())
+    }
+
+    /// (Names that only the database's own accounts have aren't seen here: [`crate::api`] asks it.)
+    pub fn create(&self, db: &str, name: &str, access: Access) -> Result<NewUser> {
+        self.catalog.live(db)?;
+        Self::check_name(name)?;
         let password = roll_auth::credentials::new_secret(roll_auth::credentials::MYSQL_PASSWORD_PREFIX);
         let now = now_ms();
         let made = self.catalog.sql().write(|c| {
@@ -150,18 +157,29 @@ impl Users {
         }
     }
 
-    /// A new password for `name`, one made in SQL too; the old one is refused from the next connection on.
+    /// Whether anybody is or was `name` here: a user, or in a branch one of its parent's.
+    pub fn knows(&self, db: &str, name: &str) -> Result<bool> {
+        let sql = "SELECT COUNT(*) FROM logins WHERE db_id = ?1 AND name = ?2 AND host = '%'";
+        Ok(self.catalog.sql().query_row(sql, [db, name], |r| r.get::<_, i64>(0))? > 0)
+    }
+
+    /// A new password for `name`, made through the API; the old one is refused from the next connection on.
     pub fn rotate(&self, db: &str, name: &str) -> Result<NewUser> {
         self.catalog.live(db)?;
         let (user, host) = parts(name);
         let password = roll_auth::credentials::new_secret(roll_auth::credentials::MYSQL_PASSWORD_PREFIX);
         let done = self.catalog.sql().execute(
-            "UPDATE logins SET verifier = ?4, password_ms = ?5 WHERE db_id = ?1 AND name = ?2 AND host = ?3 AND inherited = 0",
+            "UPDATE logins SET verifier = ?4, password_ms = ?5 WHERE db_id = ?1 AND name = ?2 AND host = ?3 AND access IS NOT NULL AND inherited = 0",
             params![db, user, host, verifier(&password), now_ms()],
         )?;
         if done == 0 {
             return Err(no_such(name));
         }
+        self.with(db, name, password)
+    }
+
+    /// `name` and the password it has just got.
+    pub(crate) fn with(&self, db: &str, name: &str, password: String) -> Result<NewUser> {
         Ok(self.shown(db, self.find(db, name)?, password))
     }
 
@@ -177,8 +195,8 @@ impl Users {
         Ok(self.catalog.sql().query(&sql, [db], |r| self.user(db, r))?)
     }
 
-    /// Whether `name` was made in SQL: its account is in the database, and is dropped there
-    /// ([`crate::Engine::drop_user`]), which deletes its login too.
+    /// Whether `name` was made in SQL: its account is in the database, and is changed and dropped there, which
+    /// changes its login too.
     pub fn is_of_sql(&self, db: &str, name: &str) -> Result<bool> {
         Ok(self.find(db, name)?.access.is_none())
     }
@@ -189,6 +207,14 @@ impl Users {
             0 => Err(no_such(name)),
             _ => Ok(()),
         }
+    }
+
+    /// The login of one made in SQL whose account the database hasn't (any more): it was dropped just now, or a
+    /// restore went back to before it was made. It would stand in the way of a wider one of the same name.
+    pub fn forget_login(&self, db: &str, name: &str) -> Result<()> {
+        let (user, host) = parts(name);
+        self.catalog.sql().execute("DELETE FROM logins WHERE db_id = ?1 AND name = ?2 AND host = ?3 AND access IS NULL AND inherited = 0", [db, user, host])?;
+        Ok(())
     }
 
     /// Everything that may let `user` into database `db`, one for each host; [`LoginRecord::choose`] picks by
@@ -288,7 +314,7 @@ impl Directory for Logins {
     }
 }
 
-fn no_such(name: &str) -> Error {
+pub(crate) fn no_such(name: &str) -> Error {
     Error::NotFound(format!("no user {name}"))
 }
 

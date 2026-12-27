@@ -154,6 +154,11 @@ impl Engine {
         self.db.close().await.map_err(from_store)
     }
 
+    /// What it stores, once it was closed ([`kv_store::Db::stored_bytes`]).
+    pub fn stored_bytes(&self) -> Option<(u64, u64)> {
+        self.db.stored_bytes()
+    }
+
     /// What is stored, as it is: for tests. (Opened a second time, this engine would lose it.)
     #[doc(hidden)]
     pub fn stored(&self) -> &kv_store::Db {

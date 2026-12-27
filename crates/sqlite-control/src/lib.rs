@@ -69,6 +69,11 @@ impl Sqlite {
         self.server.intake().enter(&self.engine.who(id), takes, req, run).await
     }
 
+    /// Before rolld stops: every WebSocket is closed, once what it runs is answered, and no new one is taken.
+    pub async fn drain(&self) {
+        self.server.close_sockets().await
+    }
+
     pub fn tokens(&self) -> &Tokens {
         &self.engine.tokens
     }

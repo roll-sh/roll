@@ -42,7 +42,7 @@ struct Open {
     asked: Arc<Notify>,
     /// As found when it was opened.
     payer: Arc<Payer>,
-    /// The epoch of the lease it was opened under ([`Engine::lease`]).
+    /// What [`Engine::lease`] said when it was opened.
     lease: i64,
 }
 
@@ -132,13 +132,12 @@ impl Engine {
         drop(slot);
     }
 
-    /// The epoch of the lease this node serves database `id` under, as far as it knows without asking
-    /// anybody; `None`: it has none. Always 0 on a node of its own. It's another one whenever another node
-    /// had the lease in between. (One that is given up is deleted, and begins at 1 again; but only while the
-    /// database isn't open here, when there is nothing from before.)
+    /// The number of the stay on this node that database `id`'s lease is in, as far as the node knows
+    /// without asking anybody; `None`: it has none. Another one each time the lease was away, so what was
+    /// open or read under one number is good only while that is still the number. Always 0 on a node of its own.
     fn lease(&self, id: &str) -> Option<i64> {
         match self.cluster() {
-            Some(c) => c.epoch(&db_key(id)),
+            Some(c) => c.tenure(&db_key(id)).map(|n| n as i64),
             None => Some(0),
         }
     }
@@ -174,7 +173,7 @@ impl Engine {
         Ok(self.held(id).await?.0)
     }
 
-    /// The same, and the epoch of the lease it is open under.
+    /// The same, and what [`Engine::lease`] said when it was opened.
     async fn held(&self, id: &str) -> Result<(Awake, i64)> {
         if let Some(db) = self.ready(id) {
             return Ok(db);
@@ -204,7 +203,7 @@ impl Engine {
                 }
             },
         };
-        let lease = guard.as_ref().map_or(0, |g| g.epoch());
+        let lease = guard.as_ref().map_or(0, |g| g.tenure() as i64);
         if let Some(o) = place.as_ref().filter(|o| o.lease == lease) {
             return Ok((o.ask()?, lease));
         }
@@ -394,7 +393,7 @@ struct One {
     id: String,
     token: String,
     payer: Arc<Payer>,
-    /// The epoch of the lease it was last opened under for this caller.
+    /// What [`Engine::lease`] said when it was last opened for this caller.
     under: AtomicI64,
 }
 
@@ -439,9 +438,10 @@ fn refused(e: Error) -> Refused {
         Error::Busy(why) => Refused::new(StatusCode::SERVICE_UNAVAILABLE, "busy", why),
         // It was deleted just now: a client isn't told that from a token that opens nothing.
         Error::NotFound(_) | Error::Conflict { .. } => Refused::unauthorized(),
+        Error::Uncertain(why) => Refused::new(StatusCode::INTERNAL_SERVER_ERROR, "uncertain", why),
         e => {
             tracing::error!(error = %e, "a database's request failed");
-            Refused::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", "something went wrong inside roll; try again")
+            Refused::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", "something went wrong inside roll")
         }
     }
 }
