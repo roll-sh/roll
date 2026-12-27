@@ -186,6 +186,9 @@ Where MySQL's answer is a limit of how it is built, and nobody can rely on it:
   names, is the way to have those served.
 - `REORGANIZE PARTITION` of a LIST table that leaves out a value some row has is an error. MySQL drops those rows and
   says nothing.
+- `UPDATE … ORDER BY` and `DELETE … ORDER BY` go through all their rows, also when a trigger deletes some of them
+  through a foreign key's cascade. MySQL stops at the first row that is gone, leaves the later ones as they were and
+  says nothing. An `UPDATE` whose own row goes that way is error 1452; MySQL writes it all the same, without its parent.
 
 ## Transactions nobody uses
 

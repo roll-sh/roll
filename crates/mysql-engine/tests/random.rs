@@ -515,7 +515,9 @@ async fn work(mut sides: Sides, mut seed: u64, step: u64, until: Instant, itself
                     }
                 }
             } else if differ(&q, &a, &b) {
-                let beside = || q.sql.contains(SECOND).then(|| "what a transaction sees of another connection's change".to_string());
+                // (Not when a change itself went another way: what it says of its rows is another matter.)
+                let changes = |a: &Answer| if let Answer::Rows(t) = a { t.lines().filter(|l| l.starts_with("  ok ")).map(String::from).collect() } else { vec![] };
+                let beside = || (q.sql.contains(SECOND) && changes(&a) == changes(&b)).then(|| "what a transaction sees of another connection's change".to_string());
                 let known = class(&a, &b).or_else(beside).is_some_and(|c| {
                     let mut seen = seen.lock().unwrap();
                     let n = seen.known.entry(c).or_default();
