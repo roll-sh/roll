@@ -373,13 +373,13 @@ async fn a_check_finds_an_index_that_lost_an_entry() {
         }
         b.iter().for_each(|(k, _)| entries.entry(k[1..9].to_vec()).or_default().push(k.to_vec().into()));
     }
-    // The rows, and then the two indexes.
+    // The rows, and then the two indexes, the unique one first.
     let its: Vec<_> = entries.into_values().filter(|e| e.len() == 3).collect();
     let its = &its[its.len() - 3..];
     tx.load(its[1][0].clone(), None).await.unwrap();
     tx.load(its[2][0].clone(), Some(bytes::Bytes::from_static(&[0, 0, 9]))).await.unwrap();
     tx.commit().await.unwrap();
-    assert_eq!(c.run("CHECK TABLE t").await, "test.t|check|Warning|InnoDB: Index 'a' contains 2 entries, should be 3.\ntest.t|check|Warning|InnoDB: Index 'b' has entries that aren't those of the rows.\ntest.t|check|error|Corrupt");
+    assert_eq!(c.run("CHECK TABLE t").await, "test.t|check|Warning|InnoDB: Index 'b' contains 2 entries, should be 3.\ntest.t|check|Warning|InnoDB: Index 'a' has entries that aren't those of the rows.\ntest.t|check|error|Corrupt");
 }
 
 /// Whatever ends an ALTER, and whenever, nothing of it stays stored: not in the store's keys and not in the bytes
