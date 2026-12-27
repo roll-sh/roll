@@ -1,0 +1,3557 @@
+>>> 65ad0171 s1 SET sql_mode = ''
+  ok 0
+>>> 73f62508 s1 CREATE TABLE a (id INT AUTO_INCREMENT PRIMARY KEY, i INT, KEY i (i), b BIGINT, KEY b (b), u BIGINT U
+  ok 0
+>>> 458d3bcf s1 INSERT INTO a (i, b, u, t, d, e, w, f, g) VALUES (0, 0, 0, 0, 0, 0, 0, 0, 0)
+  ok 1 id 1
+>>> 009c8782 s1 INSERT INTO a (i, b, u, t, d, e, w, f, g) VALUES (1, 1, 1, 1, 1, 1, 1, 1, 1)
+  ok 1 id 2
+>>> c48318c5 s1 INSERT INTO a (i, b, u, t, d, e, w, f, g) VALUES (-1, -1, -1, -1, -1, -1, -1, -1, -1)
+  ok 1 id 3
+  warning 1264 Out of range value for column 'u' at row 1
+>>> 1ea3d9c0 s1 INSERT INTO a (i, b, u, t, d, e, w, f, g) VALUES (7, 7, 7, 7, 7, 7, 7, 7, 7)
+  ok 1 id 4
+>>> e67b099b s1 INSERT INTO a (i, b, u, t, d, e, w, f, g) VALUES (127, 127, 127, 127, 127, 127, 127, 127, 127)
+  ok 1 id 5
+>>> ef46ad4c s1 INSERT INTO a (i, b, u, t, d, e, w, f, g) VALUES (128, 128, 128, 128, 128, 128, 128, 128, 128)
+  ok 1 id 6
+  warning 1264 Out of range value for column 't' at row 1
+>>> 4a2713b2 s1 INSERT INTO a (i, b, u, t, d, e, w, f, g) VALUES (16777216, 16777216, 16777216, 16777216, 16777216, 
+  ok 1 id 7
+  warning 1264 Out of range value for column 't' at row 1
+  warning 1264 Out of range value for column 'e' at row 1
+>>> f0f3f9b7 s1 INSERT INTO a (i, b, u, t, d, e, w, f, g) VALUES (16777217, 16777217, 16777217, 16777217, 16777217, 
+  ok 1 id 8
+  warning 1264 Out of range value for column 't' at row 1
+  warning 1264 Out of range value for column 'e' at row 1
+>>> eebad426 s1 INSERT INTO a (i, b, u, t, d, e, w, f, g) VALUES (-16777217, -16777217, -16777217, -16777217, -16777
+  ok 1 id 9
+  warning 1264 Out of range value for column 'u' at row 1
+  warning 1264 Out of range value for column 't' at row 1
+  warning 1264 Out of range value for column 'e' at row 1
+>>> 88f66583 s1 INSERT INTO a (i, b, u, t, d, e, w, f, g) VALUES (2147483647, 2147483647, 2147483647, 2147483647, 21
+  ok 1 id 10
+  warning 1264 Out of range value for column 't' at row 1
+  warning 1264 Out of range value for column 'e' at row 1
+>>> 20e980ba s1 INSERT INTO a (i, b, u, t, d, e, w, f, g) VALUES (9007199254740992, 9007199254740992, 90071992547409
+  ok 1 id 11
+  warning 1264 Out of range value for column 'i' at row 1
+  warning 1264 Out of range value for column 't' at row 1
+  warning 1264 Out of range value for column 'e' at row 1
+>>> 0264b44f s1 INSERT INTO a (i, b, u, t, d, e, w, f, g) VALUES (9007199254740993, 9007199254740993, 90071992547409
+  ok 1 id 12
+  warning 1264 Out of range value for column 'i' at row 1
+  warning 1264 Out of range value for column 't' at row 1
+  warning 1264 Out of range value for column 'e' at row 1
+>>> ab52de98 s1 INSERT INTO a (i, b, u, t, d, e, w, f, g) VALUES (9007199254740994, 9007199254740994, 90071992547409
+  ok 1 id 13
+  warning 1264 Out of range value for column 'i' at row 1
+  warning 1264 Out of range value for column 't' at row 1
+  warning 1264 Out of range value for column 'e' at row 1
+>>> 1ba62c42 s1 INSERT INTO a (i, b, u, t, d, e, w, f, g) VALUES (-9007199254740993, -9007199254740993, -90071992547
+  ok 1 id 14
+  warning 1264 Out of range value for column 'i' at row 1
+  warning 1264 Out of range value for column 'u' at row 1
+  warning 1264 Out of range value for column 't' at row 1
+  warning 1264 Out of range value for column 'e' at row 1
+>>> 44a0f31c s1 INSERT INTO a (i, b, u, t, d, e, w, f, g) VALUES (123456789012345678, 123456789012345678, 1234567890
+  ok 1 id 15
+  warning 1264 Out of range value for column 'i' at row 1
+  warning 1264 Out of range value for column 't' at row 1
+  warning 1264 Out of range value for column 'e' at row 1
+>>> bccbaa23 s1 INSERT INTO a (i, b, u, t, d, e, w, f, g) VALUES (9223372036854775807, 9223372036854775807, 92233720
+  ok 1 id 16
+  warning 1264 Out of range value for column 'i' at row 1
+  warning 1264 Out of range value for column 't' at row 1
+  warning 1264 Out of range value for column 'e' at row 1
+>>> a5a01054 s1 INSERT INTO a (i, b, u, t, d, e, w, f, g) VALUES (9223372036854775808, 9223372036854775808, 92233720
+  ok 1 id 17
+  warning 1264 Out of range value for column 'i' at row 1
+  warning 1264 Out of range value for column 'b' at row 1
+  warning 1264 Out of range value for column 't' at row 1
+  warning 1264 Out of range value for column 'e' at row 1
+>>> 117c4c07 s1 INSERT INTO a (i, b, u, t, d, e, w, f, g) VALUES (-9223372036854775808, -9223372036854775808, -92233
+  ok 1 id 18
+  warning 1264 Out of range value for column 'i' at row 1
+  warning 1264 Out of range value for column 'u' at row 1
+  warning 1264 Out of range value for column 't' at row 1
+  warning 1264 Out of range value for column 'e' at row 1
+>>> ea6c094c s1 INSERT INTO a (i, b, u, t, d, e, w, f, g) VALUES (18446744073709551615, 18446744073709551615, 184467
+  ok 1 id 19
+  warning 1264 Out of range value for column 'i' at row 1
+  warning 1264 Out of range value for column 'b' at row 1
+  warning 1264 Out of range value for column 't' at row 1
+  warning 1264 Out of range value for column 'e' at row 1
+>>> a29ed334 s1 INSERT INTO a (i, b, u, t, d, e, w, f, g) VALUES (0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1)
+  ok 1 id 20
+  note 1265 Data truncated for column 'd' at row 1
+>>> ea91d4e0 s1 INSERT INTO a (i, b, u, t, d, e, w, f, g) VALUES (0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5)
+  ok 1 id 21
+  note 1265 Data truncated for column 'd' at row 1
+>>> bea4e1b1 s1 INSERT INTO a (i, b, u, t, d, e, w, f, g) VALUES (1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5)
+  ok 1 id 22
+  note 1265 Data truncated for column 'd' at row 1
+>>> edf7f3e1 s1 INSERT INTO a (i, b, u, t, d, e, w, f, g) VALUES (2.675, 2.675, 2.675, 2.675, 2.675, 2.675, 2.675, 2
+  ok 1 id 23
+  note 1265 Data truncated for column 'd' at row 1
+>>> 9a943ba2 s1 INSERT INTO a (i, b, u, t, d, e, w, f, g) VALUES (0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3)
+  ok 1 id 24
+  note 1265 Data truncated for column 'd' at row 1
+>>> abc0c183 s1 INSERT INTO a (i, b, u, t, d, e, w, f, g) VALUES (99999.999, 99999.999, 99999.999, 99999.999, 99999.
+  ok 1 id 25
+  warning 1264 Out of range value for column 't' at row 1
+  note 1265 Data truncated for column 'd' at row 1
+>>> 4a24b85c s1 INSERT INTO a (i, b, u, t, d, e, w, f, g) VALUES (0.0005, 0.0005, 0.0005, 0.0005, 0.0005, 0.0005, 0.
+  ok 1 id 26
+  note 1265 Data truncated for column 'd' at row 1
+  note 1265 Data truncated for column 'e' at row 1
+>>> 38e103fe s1 INSERT INTO a (i) VALUES (NULL)
+  ok 1 id 27
+>>> 9d80b307 s1 ANALYZE TABLE a
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  rows 1
+>>> b8bbabe3 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d IN ((18446744073709551615e
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,20,24,26
+  rows 1
+>>> 7b639b9f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE 0.0005e0 = w
+# ids long_blob(65536,31) charset 255
+  = ids
+  26
+  rows 1
+>>> 8bfcab40 s1 SET @p = NULL, @q = TRUE
+  ok 0
+>>> 6b8d9c31 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f = @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 4e3964bc s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f >= -1e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,10,11,12,13,15,16,17,19,20,21,22,23,24,25,26
+  rows 1
+>>> 1dfbe098 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i IN ('18446744073709551615e
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 264c40ad s1 SET @p = 9223372036854775808e0, @q = '9007199254740992.9'
+  ok 0
+>>> bebf7f00 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t BETWEEN @p AND @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> ac90c096 s1 SET @p = 0.0005, @q = '16777217'
+  ok 0
+>>> a40be8f8 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b < @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,3,9,14,18,20,24,26
+  rows 1
+>>> ff444848 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i = '2.675e0'
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> e7d81d8f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE '1e400' <=> g
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '1e400'
+>>> 496a058a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w >= 0e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,4,5,6,7,8,10,11,12,13,15,16,17,19,20,21,22,23,24,25,26
+  rows 1
+>>> 4f290182 s1 SET @p = 0.3, @q = -9007199254740993e0
+  ok 0
+>>> 40850e99 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u IN (@p, @q)
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> a6ff3349 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t <=> 18446744073709551615e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 4df1d730 s1 SET @p = CAST('0.5' AS DECIMAL(50,12)), @q = (-9007199254740993e0 + 0.5e0)
+  ok 0
+>>> 534ef7f3 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u <= @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,3,9,14,18,20,24,26
+  rows 1
+>>> 86ca34a9 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u > CAST('9007199254740994' 
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> e1d7709f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i <= '2.675'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,9,14,18,20,21,22,24,26
+  rows 1
+>>> f810d329 s1 SET @p = 1e19, @q = (16777216e0 + 0.5e0)
+  ok 0
+>>> 6bcdb015 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w >= @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  19
+  rows 1
+>>> 4f08f68e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t <= '16777216'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26
+  rows 1
+>>> f3793203 s1 SET @p = '2147483647', @q = '9007199254740993'
+  ok 0
+>>> 2b6a8ba5 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u >= @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  10,11,12,13,15,16,17,19
+  rows 1
+>>> f7004bca s1 SET @p = '1.5', @q = '123456789012345678'
+  ok 0
+>>> 8b585e59 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e IN (@p, @q)
+# ids long_blob(65536,31) charset 255
+  = ids
+  22
+  rows 1
+>>> 321fb999 s1 SET @p = (-16777217e0 + 0.5e0), @q = '0.1e0'
+  ok 0
+>>> 5fb21507 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b IN (@p, @q)
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 52a36728 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE '-9007199254740993' <=> w
+# ids long_blob(65536,31) charset 255
+  = ids
+  14
+  rows 1
+>>> ccafc084 s1 SET @p = 'abc', @q = CAST('-16777217' AS DECIMAL(50,12))
+  ok 0
+>>> 08420fc5 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d = @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,20,24,26
+  rows 1
+  warning 1366 Incorrect decimal value: 'abc' for column 'd' at row 1
+  warning 1366 Incorrect decimal value: 'abc' for column 'd' at row 1
+  warning 1366 Incorrect decimal value: 'abc' for column 'd' at row 1
+>>> ef91cb41 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w > '18446744073709551615' A
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 7987a966 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f IN (0.0005, '1.5e0')
+# ids long_blob(65536,31) charset 255
+  = ids
+  22
+  rows 1
+>>> dd5de752 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t > '-9007199254740993' AND 
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26
+  rows 1
+>>> eb58ab24 s1 SET @p = (9223372036854775807e0 + 0.5e0), @q = '99999.999'
+  ok 0
+>>> 2a070dbb s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE @p <=> b
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 8baef98c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b BETWEEN 99999.999 AND (214
+# ids long_blob(65536,31) charset 255
+  = ids
+  7,8,10,25
+  rows 1
+>>> 7104ac7a s1 SET @p = 9223372036854775808e0, @q = '0.3'
+  ok 0
+>>> 523bcf4c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b BETWEEN @p AND @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 48c4ba48 s1 SET @p = '7', @q = (18446744073709551615e0 + 0.5e0)
+  ok 0
+>>> 52ab0fca s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g BETWEEN @p AND @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  4,5,6,7,8,10,11,12,13,15,16,17,19,25
+  rows 1
+>>> 173bb42b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f IN (0.1e0, 16777217e0)
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 80d7f72c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f > 'abc' AND f <= '90071992
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,4,5,6,7,8,10,11,12,13,20,21,22,23,24,25,26
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 35776bce s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b >= 1e308
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 7c482f37 s1 SET @p = 123456789012345678, @q = (-9223372036854775808e0 + 0.5e0)
+  ok 0
+>>> 952a5a51 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d <= @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,18,20,21,22,23,24,25,26
+  rows 1
+>>> b19adbf9 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f IN ('128', CAST('922337203
+# ids long_blob(65536,31) charset 255
+  = ids
+  6,16,17
+  rows 1
+>>> 470501fd s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE '0.1' > f
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,3,9,14,18,26
+  rows 1
+>>> 2aae7491 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t <=> CAST('16777217' AS DEC
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 257b2856 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d > TRUE AND d <= (0.5e0 + 0
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 34e7ec52 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w IN (0.3e0, 0.5e0)
+# ids long_blob(65536,31) charset 255
+  = ids
+  21,24
+  rows 1
+>>> 03750b26 s1 SET @p = -1e19, @q = (-16777217e0 + 0.5e0)
+  ok 0
+>>> 1fdcb9ac s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f BETWEEN @p AND @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  14,18
+  rows 1
+>>> a275e302 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE '128e0' < u
+# ids long_blob(65536,31) charset 255
+  = ids
+  7,8,10,11,12,13,15,16,17,19,25
+  rows 1
+>>> 1f10616e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w <= 2.675e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,9,14,18,20,21,22,23,24,26
+  rows 1
+>>> 10ea86cf s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u BETWEEN (2147483647e0 + 0.
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> aa0b9528 s1 SET @p = '9007199254740992.9', @q = -1e0
+  ok 0
+>>> e1375574 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i > @p AND i <= @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> d023ae91 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE 128e0 >= g
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,9,14,18,20,21,22,23,24,26
+  rows 1
+>>> c7506557 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w > (-1e0 + 0.5e0) AND w <= 
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,4,5,6,7,8,10,11,12,13,15,16,17,19,20,21,22,23,24,25,26
+  rows 1
+>>> 6e957652 s1 SET @p = '7e0', @q = '9007199254740992'
+  ok 0
+>>> 5eb21374 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b IN (@p, @q)
+# ids long_blob(65536,31) charset 255
+  = ids
+  4,11
+  rows 1
+>>> 9712b92f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u > 7e0 AND u <= -9007199254
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 4981db98 s1 SET @p = (2.675e0 + 0.5e0), @q = (9007199254740992e0 + 0.5e0)
+  ok 0
+>>> 2890b52a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f > @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  4,5,6,7,8,10,11,12,13,15,16,17,19,25
+  rows 1
+>>> 22031dd2 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b <= '16777216'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,9,14,18,20,21,22,23,24,25,26
+  rows 1
+>>> 944f8ad3 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g > '0.0005e0' AND g <= -900
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 81e5ccce s1 SET @p = 0.3e0, @q = 9007199254740994
+  ok 0
+>>> 3cd60f3b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE @p = u
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,3,9,14,18,20,24,26
+  rows 1
+>>> 73d362fe s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE '9223372036854775807' > t
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26
+  rows 1
+>>> 8f7f8146 s1 SET @p = '128e0', @q = CAST('128' AS DECIMAL(50,12))
+  ok 0
+>>> a5724dc7 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w <=> @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  6
+  rows 1
+>>> 8b1e7e06 s1 SET @p = -9223372036854775808e0, @q = '-16777217e0'
+  ok 0
+>>> 19ebf3b3 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e <= @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> d551a98d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b IN (9007199254740993e0, CA
+# ids long_blob(65536,31) charset 255
+  = ids
+  10,11
+  rows 1
+>>> a9310955 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w IN ('-16777217', CAST('-92
+# ids long_blob(65536,31) charset 255
+  = ids
+  9,18
+  rows 1
+>>> 2a11ca72 s1 SET @p = '-16777217e0', @q = '18446744073709551615'
+  ok 0
+>>> 26138a63 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE @p = w
+# ids long_blob(65536,31) charset 255
+  = ids
+  9
+  rows 1
+>>> 2171bc21 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d > '9223372036854775808' AN
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 216a6e85 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e < -16777217
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 01d37922 s1 SET @p = '16777216e0', @q = '0.0005'
+  ok 0
+>>> 3e8eac9e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d > @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  8,10,11,12,13,15,16,17,19
+  rows 1
+>>> b3e5a93b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u BETWEEN '9007199254740994e
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 662a89b9 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e > CAST('9007199254740994' 
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> b6b3e4db s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w IN ('-9007199254740993', '
+# ids long_blob(65536,31) charset 255
+  = ids
+  14
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '1e400'
+>>> 99f34a5a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d < '1e400'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26
+  rows 1
+  warning 1292 Truncated incorrect DECIMAL value: '1'
+  warning 1292 Truncated incorrect DECIMAL value: '1e400'
+>>> d75f55fe s1 SET @p = (2147483647e0 + 0.5e0), @q = CAST('0' AS DECIMAL(50,12))
+  ok 0
+>>> a50bea8b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b < @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,14,18,20,21,22,23,24,25,26
+  rows 1
+>>> 4895d100 s1 SET @p = (-9007199254740993e0 + 0.5e0), @q = (1.5e0 + 0.5e0)
+  ok 0
+>>> 6acdae82 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w >= @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,15,16,17,19,20,21,22,23,24,25,26
+  rows 1
+>>> 97bc92a1 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f < '1.5e0'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,9,14,18,20,21,24,26
+  rows 1
+>>> 45f2976f s1 SET @p = CAST('-9223372036854775808' AS DECIMAL(50,12)), @q = (123456789012345678e0 + 0.5e0)
+  ok 0
+>>> 15596743 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g <= @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  18
+  rows 1
+>>> e5d16545 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e > 7e0 AND e <= (0.1e0 + 0.
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 9bf71df6 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i <=> -1e19
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> f891d049 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i >= '16777216e0'
+# ids long_blob(65536,31) charset 255
+  = ids
+  7,8,10,11,12,13,15,16,17,19
+  rows 1
+>>> 3e0daf9e s1 SET @p = '0.0005', @q = 1.5
+  ok 0
+>>> 07420e32 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d = @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 1e37ab95 s1 SET @p = '9007199254740993e0', @q = '-9007199254740993'
+  ok 0
+>>> 56bbdc80 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d BETWEEN @p AND @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> f53ad67a s1 SET @p = '127', @q = '1.5e0'
+  ok 0
+>>> aa19663a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g > @p AND g <= @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 23dadead s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w > CAST('7' AS DECIMAL(50,1
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DECIMAL value: '0x10'
+>>> c2c647a6 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e < 9007199254740994e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26
+  rows 1
+>>> e40ba1b3 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g BETWEEN 0.1e0 AND '0'
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 2c199af9 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE 9007199254740993 <= u
+# ids long_blob(65536,31) charset 255
+  = ids
+  12,13,15,16,17,19
+  rows 1
+>>> 0a745412 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e BETWEEN 9007199254740992e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> c36fa358 s1 SET @p = '127', @q = '9223372036854775807e0'
+  ok 0
+>>> e2375707 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i > @p AND i <= @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  6,7,8,10,11,12,13,15,16,17,19,25
+  rows 1
+>>> 6dfbd7fe s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w < TRUE
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,3,9,14,18,20,21,24,26
+  rows 1
+>>> ddae0d05 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b = 18446744073709551615e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 8d90ef8f s1 SET @p = 1e308, @q = 1.5e0
+  ok 0
+>>> a9f5bcad s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE @p <= e
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> a361d50f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f > 127e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  6,7,8,10,11,12,13,15,16,17,19,25
+  rows 1
+>>> 58def8bb s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f <= '9007199254740993'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,18,20,21,22,23,24,25,26
+  rows 1
+>>> 8b2cf7b3 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w BETWEEN -9007199254740993e
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,9,20,21,24,26
+  rows 1
+>>> 4cdbe09b s1 SET @p = CAST('7' AS DECIMAL(50,12)), @q = 9007199254740993.5
+  ok 0
+>>> 63107599 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d > @p AND d <= @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  5,6,7,8,10,11,12,25
+  rows 1
+>>> 2a59a593 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i >= '9007199254740993'
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 21af1fb2 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE '0.0005' <=> t
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 9866a442 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u > '9007199254740994' AND u
+# ids long_blob(65536,31) charset 255
+  = ids
+  15,16,17
+  rows 1
+>>> 6e3169e3 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u BETWEEN 9007199254740994 A
+# ids long_blob(65536,31) charset 255
+  = ids
+  13,15,16,17,19
+  rows 1
+>>> 3f2570f7 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b IN ((-1e0 + 0.5e0), 900719
+# ids long_blob(65536,31) charset 255
+  = ids
+  11
+  rows 1
+>>> c68e627d s1 SET @p = 9223372036854775807e0, @q = (-9223372036854775808e0 + 0.5e0)
+  ok 0
+>>> 5faddae7 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f IN (@p, @q)
+# ids long_blob(65536,31) charset 255
+  = ids
+  16,17,18
+  rows 1
+>>> eadb4ac1 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e = '-9223372036854775808'
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> d7f5b22b s1 SET @p = 99999.999e0, @q = CAST('0.0005' AS DECIMAL(50,12))
+  ok 0
+>>> 8df8a0b0 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE @p < w
+# ids long_blob(65536,31) charset 255
+  = ids
+  7,8,10,11,12,13,15,16,17,19
+  rows 1
+>>> a7c37310 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d > CAST('1.5' AS DECIMAL(50
+# ids long_blob(65536,31) charset 255
+  = ids
+  4,5,6,7,8,10,11,12,13,15,16,17,19,22,23,25
+  rows 1
+>>> 71d11879 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w > 9223372036854775807e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  19
+  rows 1
+>>> 2c306a1c s1 SET @p = '0.5', @q = '9223372036854775807'
+  ok 0
+>>> cd99147d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t <=> @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 24da2679 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w IN ((0.5e0 + 0.5e0), ' 7')
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,4
+  rows 1
+>>> 75a54e5b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w > '0.0005' AND w <= CAST('
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 9d66c2f6 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u BETWEEN '9007199254740994'
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> dac23877 s1 SET @p = '1.5e0', @q = '1'
+  ok 0
+>>> 8a585cc6 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e IN (@p, @q)
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,22
+  rows 1
+>>> b2fbec7e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t <=> '-9007199254740993'
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 7294e851 s1 SET @p = '123456789012345678e0', @q = '-9007199254740993e0'
+  ok 0
+>>> d6183df5 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g >= @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  15,16,17,19
+  rows 1
+>>> 50ea2564 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b <= '7'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,9,14,18,20,21,22,23,24,26
+  rows 1
+>>> 88efd452 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i IN ('9223372036854775807',
+# ids long_blob(65536,31) charset 255
+  = ids
+  9
+  rows 1
+>>> 4ce34f7d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w IN ('9223372036854775807',
+# ids long_blob(65536,31) charset 255
+  = ids
+  16
+  rows 1
+>>> 7c8bca01 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t < 9007199254740993e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26
+  rows 1
+>>> 43a46776 s1 SET @p = TRUE, @q = '9223372036854775807e0'
+  ok 0
+>>> bfbf8093 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t BETWEEN @p AND @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,4,5,6,7,8,10,11,12,13,15,16,17,19,21,22,23,25
+  rows 1
+>>> 303c54a7 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u < '2147483647e0'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,14,18,20,21,22,23,24,25,26
+  rows 1
+>>> 00c36de3 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d BETWEEN '127' AND 1e19
+# ids long_blob(65536,31) charset 255
+  = ids
+  5,6,7,8,10,11,12,13,15,16,17,25
+  rows 1
+>>> e3311e6b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u > CAST('9007199254740992' 
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 73a017f9 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w BETWEEN CAST('99999.999' A
+# ids long_blob(65536,31) charset 255
+  = ids
+  7,8,25
+  rows 1
+>>> 70c89dd7 s1 SET @p = '0.3', @q = 0e0
+  ok 0
+>>> 2990b6bd s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f > @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,4,5,6,7,8,10,11,12,13,15,16,17,19,21,22,23,24,25
+  rows 1
+>>> 783f7aca s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b <= 0.5
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,3,9,14,18,20,24,26
+  rows 1
+>>> 01030d98 s1 SET @p = 0.1e0, @q = '0x10'
+  ok 0
+>>> cb47b56b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE @p <= d
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,4,5,6,7,8,10,11,12,13,15,16,17,19,21,22,23,25
+  rows 1
+>>> 4d9627de s1 SET @p = (-9223372036854775808e0 + 0.5e0), @q = 9223372036854775808e0
+  ok 0
+>>> ae89d969 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w IN (@p, @q)
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 486bd074 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b > CAST('0.3' AS DECIMAL(50
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,21,22
+  rows 1
+>>> 4724e10b s1 SET @p = 9007199254740992e0, @q = 0.1e0
+  ok 0
+>>> 3c88aa1b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d IN (@p, @q)
+# ids long_blob(65536,31) charset 255
+  = ids
+  11
+  rows 1
+>>> b4a8b8e7 s1 SET @p = '1', @q = ' 7'
+  ok 0
+>>> ff12ec7b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f >= @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,4,5,6,7,8,10,11,12,13,15,16,17,19,22,23,25
+  rows 1
+>>> cda69b0f s1 SET @p = '9223372036854775808', @q = CAST('1' AS DECIMAL(50,12))
+  ok 0
+>>> a984590b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE @p <= t
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 3e6f7480 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e IN (9223372036854775808, 1
+# ids long_blob(65536,31) charset 255
+  = ids
+  2
+  rows 1
+>>> d6c87d28 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i IN (CAST('-900719925474099
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 3aeb658e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g = 16777217e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  8
+  rows 1
+>>> 75033d93 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w > '9223372036854775807e0'
+# ids long_blob(65536,31) charset 255
+  = ids
+  17,19
+  rows 1
+>>> 44a5f52b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t > '2.675e0'
+# ids long_blob(65536,31) charset 255
+  = ids
+  4,5,6,7,8,10,11,12,13,15,16,17,19,23,25
+  rows 1
+>>> 58bf6619 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t IN (1e308, 0.1e0)
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 96862b44 s1 SET @p = 0.0005e0, @q = '1'
+  ok 0
+>>> ecf49f69 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i IN (@p, @q)
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,21
+  rows 1
+>>> 2fca174f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b >= '-9007199254740993e0'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,19,20,21,22,23,24,25,26
+  rows 1
+>>> 736fa2c1 s1 SET @p = '128', @q = -9223372036854775808e0
+  ok 0
+>>> 9d0ca10a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b > @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  7,8,10,11,12,13,15,16,17,19,25
+  rows 1
+>>> 03818826 s1 SET @p = (0.3e0 + 0.5e0), @q = '9007199254740993e0'
+  ok 0
+>>> 242b70b6 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE @p > w
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,3,9,14,18,20,21,24,26
+  rows 1
+>>> 2096224c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d BETWEEN '9007199254740993'
+# ids long_blob(65536,31) charset 255
+  = ids
+  12,13
+  rows 1
+>>> 3b547ca4 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u > '9007199254740992' AND u
+# ids long_blob(65536,31) charset 255
+  = ids
+  12,13,15
+  rows 1
+>>> 65df1e12 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d <= 0.1
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,3,9,14,18,20,24,26
+  rows 1
+>>> f72df349 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u > 127e0 AND u <= '0.5'
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> de0d623c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d > 2.675e0 AND d <= '-92233
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> a9036130 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i BETWEEN '0.0005' AND '1677
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,4,5,6,7,8,21,22,23,25
+  rows 1
+>>> 13f9e008 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d IN (-1, 0.3e0)
+# ids long_blob(65536,31) charset 255
+  = ids
+  3
+  rows 1
+>>> 328d3f45 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE 16777216e0 <= d
+# ids long_blob(65536,31) charset 255
+  = ids
+  7,8,10,11,12,13,15,16,17,19
+  rows 1
+>>> 415989c0 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w < (-16777217e0 + 0.5e0)
+# ids long_blob(65536,31) charset 255
+  = ids
+  9,14,18
+  rows 1
+>>> c760673f s1 SET @p = '123456789012345678', @q = '9223372036854775807e0'
+  ok 0
+>>> 3b88a888 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d IN (@p, @q)
+# ids long_blob(65536,31) charset 255
+  = ids
+  15,16
+  rows 1
+>>> 9fab23d1 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b = CAST('1.5' AS DECIMAL(50
+# ids long_blob(65536,31) charset 255
+  = ids
+  22
+  rows 1
+>>> 3104c4db s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i <= '9007199254740992.9'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26
+  rows 1
+>>> 11a58113 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i > 9223372036854775807e0 AN
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 9b053ade s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u >= (-9223372036854775808e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26
+  rows 1
+>>> e33c91d9 s1 SET @p = 2.675e0, @q = 0.1
+  ok 0
+>>> cf9bf28b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g = @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  23
+  rows 1
+>>> 3c451ccb s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b <= 0.1e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,3,9,14,18,20,24,26
+  rows 1
+>>> e16a10e0 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d < (9007199254740994e0 + 0.
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,14,18,20,21,22,23,24,25,26
+  rows 1
+>>> 20ca39e3 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w > 'abc' AND w <= '92233720
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,4,5,6,7,8,10,11,12,13,15,16,20,21,22,23,24,25,26
+  rows 1
+  warning 1292 Truncated incorrect DECIMAL value: 'abc'
+>>> c1c70514 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d IN (CAST('9223372036854775
+# ids long_blob(65536,31) charset 255
+  = ids
+  4,17
+  rows 1
+>>> 5bccd22c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g = -1e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  3
+  rows 1
+>>> 0143fa25 s1 SET @p = CAST('99999.999' AS DECIMAL(50,12)), @q = 9007199254740993
+  ok 0
+>>> 32785336 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE @p > i
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,9,14,18,20,21,22,23,24,26
+  rows 1
+>>> d1d452c5 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e BETWEEN '0.0005' AND 1.5e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,20,21,22,24,26
+  rows 1
+>>> 3faf967e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b > '1e400' AND b <= (0.1e0 
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '1e400'
+>>> 9313eceb s1 SET @p = 0e0, @q = '18446744073709551615'
+  ok 0
+>>> ad89d7d6 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w IN (@p, @q)
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,19
+  rows 1
+>>> 34199d22 s1 SET @p = CAST('16777217' AS DECIMAL(50,12)), @q = CAST('-9007199254740993' AS DECIMAL(50,12))
+  ok 0
+>>> ab1967cd s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g > @p AND g <= @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 0f0847ab s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d = '0.5e0'
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> f9170165 s1 SET @p = -9223372036854775808e0, @q = '16777217e0'
+  ok 0
+>>> 8aed4198 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u > @p AND u <= @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,14,18,20,21,22,23,24,25,26
+  rows 1
+>>> d730930d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f < NULL
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> dfe3f6ce s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u > 'abc' AND u <= 900719925
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,4,5,6,7,8,10,11,21,22,23,25
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> a5ac0c2b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d <=> '9007199254740993'
+# ids long_blob(65536,31) charset 255
+  = ids
+  12
+  rows 1
+>>> 1f5428e6 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i = 2147483647e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  10,11,12,13,15,16,17,19
+  rows 1
+>>> eb2aabb8 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE 16777216e0 > g
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,9,14,18,20,21,22,23,24,25,26
+  rows 1
+>>> 29988c41 s1 SET @p = '9223372036854775808', @q = '9007199254740993e0'
+  ok 0
+>>> 4893009b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t IN (@p, @q)
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 433bcefd s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g >= CAST('-9223372036854775
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26
+  rows 1
+>>> 81e33639 s1 SET @p = '-1', @q = '9007199254740994e0'
+  ok 0
+>>> 533bd0df s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b BETWEEN @p AND @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,10,11,12,13,20,21,22,23,24,25,26
+  rows 1
+>>> e29ad1bb s1 SET @p = '0.0005e0', @q = -1
+  ok 0
+>>> 524ef660 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u <= @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,3,9,14,18,20,24,26
+  rows 1
+>>> ab4240a2 s1 SET @p = CAST('9007199254740994' AS DECIMAL(50,12)), @q = '1.5'
+  ok 0
+>>> 17ac4b45 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t = @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 4e9456bc s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w >= -9223372036854775808e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26
+  rows 1
+>>> 4530bc31 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i IN (0e0, 1e19)
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,20,24,26
+  rows 1
+>>> 203584e9 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e > '0' AND e <= CAST('-1' A
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 7ec392ff s1 SET @p = '-9223372036854775808', @q = (0.1e0 + 0.5e0)
+  ok 0
+>>> 4792ff08 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t IN (@p, @q)
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> b478aa7b s1 SET @p = '99999.999e0', @q = -16777217
+  ok 0
+>>> 0d758d57 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e <=> @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  25
+  rows 1
+>>> 4d163156 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE '-9007199254740993' <=> d
+# ids long_blob(65536,31) charset 255
+  = ids
+  14
+  rows 1
+>>> 1a0760c4 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f <= '7'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,9,14,18,20,21,22,23,24,26
+  rows 1
+>>> 99964465 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d BETWEEN -16777217e0 AND 0.
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,3,9,20,24,26
+  rows 1
+>>> 895314a6 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w BETWEEN CAST('900719925474
+# ids long_blob(65536,31) charset 255
+  = ids
+  11,12,13,15
+  rows 1
+>>> fbbcb956 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u <=> -9007199254740993
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 2ebd6b1c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d IN ((16777216e0 + 0.5e0), 
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 17d91bd2 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE '0.1' = g
+# ids long_blob(65536,31) charset 255
+  = ids
+  20
+  rows 1
+>>> 2d1b2278 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f BETWEEN CAST('1' AS DECIMA
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,4,5,6,7,8,10,11,12,13,22,23,25
+  rows 1
+>>> 949edcda s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t >= '128'
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> dfd9ec32 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f > '18446744073709551615' A
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 8a2d61e3 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t <= CAST('0' AS DECIMAL(50,
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,3,9,14,18,20,24,26
+  rows 1
+>>> e1c06dd4 s1 SET @p = -1e19, @q = (0.1e0 + 0.5e0)
+  ok 0
+>>> 19529d98 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f < @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 57fb6cce s1 SET @p = (1.5e0 + 0.5e0), @q = 16777217
+  ok 0
+>>> 96a0f4d2 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE @p > d
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,9,14,18,20,21,24,26
+  rows 1
+>>> 8fdf4721 s1 SET @p = '-1', @q = 9223372036854775808e0
+  ok 0
+>>> 7227162b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i = @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  3
+  rows 1
+>>> 187b0db0 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE 2147483647e0 <= d
+# ids long_blob(65536,31) charset 255
+  = ids
+  10,11,12,13,15,16,17,19
+  rows 1
+>>> db921542 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d = CAST('0.1' AS DECIMAL(50
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> eb5833f0 s1 SET @p = '128', @q = 0.0005e0
+  ok 0
+>>> 940d9a2a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w BETWEEN @p AND @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 328c9c10 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g BETWEEN CAST('16777216' AS
+# ids long_blob(65536,31) charset 255
+  = ids
+  7,8,10,11,12
+  rows 1
+>>> 57dd51f6 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e IN (CAST('9007199254740994
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 4429a241 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i BETWEEN (-9007199254740993
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,9,14,18,20,21,22,23,24,25,26
+  rows 1
+>>> 60f56563 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w <=> (18446744073709551615e
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 342b911e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f > 123456789012345678e0 AND
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> e9db492e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e = '-9223372036854775808'
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 5b3c859c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e >= 123456789012345678
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 3508c810 s1 SET @p = '16777217', @q = 1e308
+  ok 0
+>>> 942a58be s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d <= @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,14,18,20,21,22,23,24,25,26
+  rows 1
+>>> a1b22f9d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g > CAST('922337203685477580
+# ids long_blob(65536,31) charset 255
+  = ids
+  19
+  rows 1
+>>> f4cd2f62 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t >= NULL
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 93342b0a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b BETWEEN '0.5e0' AND '92233
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,4,5,6,7,8,10,11,12,13,15,16,17,19,21,22,23,25
+  rows 1
+>>> 4c6daeb7 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d BETWEEN '0.3e0' AND 7e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,4,21,22,23
+  rows 1
+>>> 1617297e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b IN ('16777217', 128e0)
+# ids long_blob(65536,31) charset 255
+  = ids
+  6,8
+  rows 1
+>>> e200f48f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE '1' < g
+# ids long_blob(65536,31) charset 255
+  = ids
+  4,5,6,7,8,10,11,12,13,15,16,17,19,22,23,25
+  rows 1
+>>> cd21b50f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g = CAST('2.675' AS DECIMAL(
+# ids long_blob(65536,31) charset 255
+  = ids
+  23
+  rows 1
+>>> 5f2ac440 s1 SET @p = '0x10', @q = 128e0
+  ok 0
+>>> 583e5983 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f > @p AND f <= @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,4,5,6,20,21,22,23,24,26
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '0x10'
+  warning 1292 Truncated incorrect DOUBLE value: '0x10'
+>>> 2c253658 s1 SET @p = 'abc', @q = 0x10
+  ok 0
+>>> a60bec1e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b < @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  3,9,14,18
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> be48e2b6 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e = '18446744073709551615'
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> e777b023 s1 SET @p = 0, @q = '123456789012345678e0'
+  ok 0
+>>> f515afaf s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b > @p AND b <= @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,4,5,6,7,8,10,11,12,13,15,21,22,23,25
+  rows 1
+>>> 10d56628 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g > '0'
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,4,5,6,7,8,10,11,12,13,15,16,17,19,20,21,22,23,24,25,26
+  rows 1
+>>> 7ef7b624 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e IN (CAST('9007199254740993
+# ids long_blob(65536,31) charset 255
+  = ids
+  22
+  rows 1
+>>> eebf7826 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u < '9223372036854775807'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,18,20,21,22,23,24,25,26
+  rows 1
+>>> 1cbe81f9 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i BETWEEN (2147483647e0 + 0.
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 1dd1ed1f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t > '-1e0' AND t <= 90071992
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,4,5,6,7,8,10,11,12,13,15,16,17,19,20,21,22,23,24,25,26
+  rows 1
+>>> 954cd887 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d > 128 AND d <= -16777217e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> b001bdcf s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e < CAST('922337203685477580
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26
+  rows 1
+>>> dd45c1e1 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b > CAST('922337203685477580
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 5d80c608 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d < 9223372036854775808e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,20,21,22,23,24,25,26
+  rows 1
+>>> 0ecee3eb s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w > '16777216' AND w <= 9223
+# ids long_blob(65536,31) charset 255
+  = ids
+  8,10,11,12,13,15,16,17
+  rows 1
+>>> 5072dfbd s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u BETWEEN ' 7' AND '0.5'
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> a10f3ab4 s1 SET @p = '2147483647', @q = 18446744073709551615
+  ok 0
+>>> c0bf8226 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t BETWEEN @p AND @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> ab1928af s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE -16777217e0 = e
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> c9fd4767 s1 SET @p = 0.5, @q = '16777217e0'
+  ok 0
+>>> 15ad0509 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t > @p AND t <= @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,4,5,6,7,8,10,11,12,13,15,16,17,19,21,22,23,25
+  rows 1
+>>> 72689bb1 s1 SET @p = '9007199254740992', @q = CAST('1' AS DECIMAL(50,12))
+  ok 0
+>>> 849f7a17 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u <=> @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  11
+  rows 1
+>>> a154c474 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g > 0e0 AND g <= '127'
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,4,5,20,21,22,23,24,26
+  rows 1
+>>> 0653c0b7 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE 1.5 = e
+# ids long_blob(65536,31) charset 255
+  = ids
+  22
+  rows 1
+>>> be80b323 s1 SET @p = 16777216, @q = '-9007199254740993'
+  ok 0
+>>> 11ce4250 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e > @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 06e6e1e5 s1 SET @p = 0e0, @q = -1e19
+  ok 0
+>>> f2eedb5d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE @p <= g
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,4,5,6,7,8,10,11,12,13,15,16,17,19,20,21,22,23,24,25,26
+  rows 1
+>>> 70d116e6 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w > 9223372036854775807e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  19
+  rows 1
+>>> cbc601cd s1 SET @p = 9223372036854775808e0, @q = 1e0
+  ok 0
+>>> a8cdba13 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE @p <=> w
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 7957c916 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE 16777217e0 = d
+# ids long_blob(65536,31) charset 255
+  = ids
+  8
+  rows 1
+>>> a7fe2c59 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d = '9007199254740992.9'
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 7d62cbce s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b < 1e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,3,9,14,18,20,24,26
+  rows 1
+>>> 13cfccd6 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE '1e400' > e
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26
+  rows 1
+  warning 1292 Truncated incorrect DECIMAL value: '1'
+  warning 1292 Truncated incorrect DECIMAL value: '1e400'
+>>> ee4e436e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i <= 2.675e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,9,14,18,20,21,22,24,26
+  rows 1
+>>> 04aba612 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f > -1e0 AND f <= 1
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,20,21,24,26
+  rows 1
+>>> dadec36c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d <= CAST('0.3' AS DECIMAL(5
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,3,9,14,18,20,24,26
+  rows 1
+>>> 985a1bc2 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE 9007199254740993e0 <= u
+# ids long_blob(65536,31) charset 255
+  = ids
+  11,12,13,15,16,17,19
+  rows 1
+>>> 547b7b5a s1 SET @p = 2147483647, @q = 2.675e0
+  ok 0
+>>> a70bedb1 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b < @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,14,18,20,21,22,23,24,25,26
+  rows 1
+>>> 405030da s1 SET @p = -9223372036854775808, @q = 9007199254740994
+  ok 0
+>>> ffe4578c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d < @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> a51aef1f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t BETWEEN 1.5 AND 7e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  4,22,23
+  rows 1
+>>> 87343ae8 s1 SET @p = 1e19, @q = '-9007199254740993'
+  ok 0
+>>> 7bdca98e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE @p > u
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,20,21,22,23,24,25,26
+  rows 1
+>>> eb380ae4 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e <= CAST('9007199254740992'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26
+  rows 1
+>>> 1ba99c9f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE (2147483647e0 + 0.5e0) < t
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> a9dd424f s1 SET @p = ' 7', @q = 1.5e0
+  ok 0
+>>> ac89d643 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w IN (@p, @q)
+# ids long_blob(65536,31) charset 255
+  = ids
+  4,22
+  rows 1
+>>> d5fc9854 s1 SET @p = '0.0005e0', @q = '9007199254740993e0'
+  ok 0
+>>> d5183c62 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g >= @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,4,5,6,7,8,10,11,12,13,15,16,17,19,20,21,22,23,24,25,26
+  rows 1
+>>> 65995eae s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g <=> -9223372036854775808e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  18
+  rows 1
+>>> da3985d4 s1 SET @p = '9223372036854775808', @q = '99999.999'
+  ok 0
+>>> 71271498 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i = @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 43085eb3 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g > '9223372036854775807e0'
+# ids long_blob(65536,31) charset 255
+  = ids
+  19
+  rows 1
+>>> 28d4acbd s1 SET @p = '1.5', @q = 9007199254740992e0
+  ok 0
+>>> 00e4591f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d < @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,9,14,18,20,21,24,26
+  rows 1
+>>> 424858b7 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u IN (1e19, NULL)
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 3d6f8a27 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u <=> 1e19
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 3f5e60ef s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE 9007199254740993 = g
+# ids long_blob(65536,31) charset 255
+  = ids
+  11,12
+  rows 1
+>>> 47010a92 s1 SET @p = CAST('9223372036854775807' AS DECIMAL(50,12)), @q = (9007199254740993e0 + 0.5e0)
+  ok 0
+>>> c68da42b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w = @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  16
+  rows 1
+>>> 0d2f353d s1 SET @p = 9007199254740994e0, @q = (16777216e0 + 0.5e0)
+  ok 0
+>>> d4183acf s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g >= @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  13,15,16,17,19
+  rows 1
+>>> b4728ca2 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f > '-16777217' AND f <= -1e
+# ids long_blob(65536,31) charset 255
+  = ids
+  3,9
+  rows 1
+>>> 5dd992a4 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b BETWEEN '0.1' AND 0.3e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 96ecedc7 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t > NULL
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 1f4e7e00 s1 SET @p = (-9007199254740993e0 + 0.5e0), @q = 0e0
+  ok 0
+>>> c58da298 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w = @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 07bbb74b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f <= 7e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,9,14,18,20,21,22,23,24,26
+  rows 1
+>>> 807d3c36 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b IN ('9007199254740994e0', 
+# ids long_blob(65536,31) charset 255
+  = ids
+  13,18
+  rows 1
+>>> 008ca42b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t >= TRUE
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,4,5,6,7,8,10,11,12,13,15,16,17,19,21,22,23,25
+  rows 1
+>>> 53f9cde5 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u BETWEEN '-9223372036854775
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,20,21,22,23,24,25,26
+  rows 1
+>>> 0cd19e4a s1 SET @p = '1.5', @q = '0.0005'
+  ok 0
+>>> 7941eacf s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE @p >= g
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,9,14,18,20,21,22,24,26
+  rows 1
+>>> 63f4c413 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b <= '0.5e0'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,3,9,14,18,20,24,26
+  rows 1
+>>> 5a8857d7 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE '9007199254740994' > e
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26
+  rows 1
+>>> 8baff8cf s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE 1e19 = b
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> a897a50c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t <= ' 7'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,9,14,18,20,21,22,23,24,26
+  rows 1
+>>> 450c3c79 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b > (9007199254740994e0 + 0.
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> b74bc9d9 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u BETWEEN (92233720368547758
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 333b9574 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e > CAST('16777216' AS DECIM
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 6c590b25 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE '-9223372036854775808' <=> f
+# ids long_blob(65536,31) charset 255
+  = ids
+  18
+  rows 1
+>>> cc21fe8d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e BETWEEN CAST('1.5' AS DECI
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 4c180f3f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE (2.675e0 + 0.5e0) > f
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,9,14,18,20,21,22,23,24,26
+  rows 1
+>>> 59c2be0a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g > '2.675'
+# ids long_blob(65536,31) charset 255
+  = ids
+  4,5,6,7,8,10,11,12,13,15,16,17,19,25
+  rows 1
+>>> 74f61432 s1 SET @p = 18446744073709551615, @q = '-9223372036854775808'
+  ok 0
+>>> eacdbfad s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f <= @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26
+  rows 1
+>>> 3fdfd188 s1 SET @p = 16777217e0, @q = 'abc'
+  ok 0
+>>> 598d41ef s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE @p >= w
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,14,18,20,21,22,23,24,25,26
+  rows 1
+>>> 063bb388 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f <= 16777217e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,14,18,20,21,22,23,24,25,26
+  rows 1
+>>> ad2adac1 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d <=> 1e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,21
+  rows 1
+>>> 37b0199b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t IN ((127e0 + 0.5e0), -9007
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 64abe40a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d >= '0x10'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,4,5,6,7,8,10,11,12,13,15,16,17,19,20,21,22,23,24,25,26
+  rows 1
+  warning 1292 Truncated incorrect DECIMAL value: '0x10'
+>>> cf23acfe s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE 128e0 >= g
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,9,14,18,20,21,22,23,24,26
+  rows 1
+>>> d8457498 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t IN (9223372036854775808, '
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> c972baa9 s1 SET @p = '9007199254740994', @q = 9007199254740993.5
+  ok 0
+>>> b4d5b25a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e BETWEEN @p AND @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 78752bb3 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e > '12abc'
+# ids long_blob(65536,31) charset 255
+  = ids
+  5,6,7,8,10,11,12,13,15,16,17,19,25
+  rows 1
+  warning 1292 Truncated incorrect DECIMAL value: '12abc'
+>>> d3e50e56 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i > 2.675 AND i <= '90071992
+# ids long_blob(65536,31) charset 255
+  = ids
+  4,5,6,7,8,10,11,12,13,15,16,17,19,23,25
+  rows 1
+>>> 6ec471f1 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE -1e0 > b
+# ids long_blob(65536,31) charset 255
+  = ids
+  9,14,18
+  rows 1
+>>> 988160ca s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b <= CAST('92233720368547758
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26
+  rows 1
+>>> 8591a2c3 s1 SET @p = '1.5', @q = '1.5'
+  ok 0
+>>> 74271951 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i = @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  22
+  rows 1
+>>> a42839b0 s1 SET @p = CAST('16777217' AS DECIMAL(50,12)), @q = CAST('128' AS DECIMAL(50,12))
+  ok 0
+>>> 1a529f2b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f < @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,14,18,20,21,22,23,24,25,26
+  rows 1
+>>> ae3ef9b5 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b = (18446744073709551615e0 
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 54444bd2 s1 SET @p = (9007199254740994e0 + 0.5e0), @q = 9007199254740993.5
+  ok 0
+>>> 57bbde13 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d BETWEEN @p AND @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> d226f3bf s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE 127e0 < u
+# ids long_blob(65536,31) charset 255
+  = ids
+  6,7,8,10,11,12,13,15,16,17,19,25
+  rows 1
+>>> aaf62749 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE (128e0 + 0.5e0) = w
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> c20c57d9 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i = 'abc'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,20,24,26
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 6977f306 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i = '0.0005'
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 35d0a546 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE 'abc' < e
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,4,5,6,7,8,10,11,12,13,15,16,17,19,20,21,22,23,24,25,26
+  rows 1
+  warning 1292 Truncated incorrect DECIMAL value: 'abc'
+>>> 195ca133 s1 SET @p = 2.675e0, @q = (99999.999e0 + 0.5e0)
+  ok 0
+>>> b5d5b3ed s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e BETWEEN @p AND @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  4,5,6,23,25
+  rows 1
+>>> 80092bc5 s1 SET @p = CAST('-16777217' AS DECIMAL(50,12)), @q = 0x10
+  ok 0
+>>> a8196314 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g > @p AND g <= @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,3
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '\\x10'
+  warning 1292 Truncated incorrect DOUBLE value: '\\x10'
+>>> 875df942 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i >= '1.5e0'
+# ids long_blob(65536,31) charset 255
+  = ids
+  4,5,6,7,8,10,11,12,13,15,16,17,19,22,23,25
+  rows 1
+>>> fc86284e s1 SET @p = '123456789012345678', @q = '1e0'
+  ok 0
+>>> 596604d1 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t <= @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26
+  rows 1
+>>> 71501eae s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w IN (CAST('1.5' AS DECIMAL(
+# ids long_blob(65536,31) charset 255
+  = ids
+  6,22
+  rows 1
+>>> 93815c4a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d IN ((16777216e0 + 0.5e0), 
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,20,24,26
+  rows 1
+  warning 1366 Incorrect decimal value: '' for column 'd' at row 1
+>>> 6329e6c2 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g > (1e0 + 0.5e0) AND g <= 9
+# ids long_blob(65536,31) charset 255
+  = ids
+  4,5,6,7,8,10,11,12,13,23,25
+  rows 1
+>>> c6bbb25c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b BETWEEN 127 AND CAST('7' A
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> a5dafd95 s1 SET @p = '0.3', @q = 2.675e0
+  ok 0
+>>> c1bf83b9 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t BETWEEN @p AND @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,21,22
+  rows 1
+>>> 324e42b5 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u IN (18446744073709551615, 
+# ids long_blob(65536,31) charset 255
+  = ids
+  12,19
+  rows 1
+>>> 4e6f47a3 s1 SET @p = 0x10, @q = '7'
+  ok 0
+>>> e4fc21c8 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e > @p AND e <= @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,4,20,21,22,23,24,26
+  rows 1
+  warning 1366 Incorrect decimal value: '\\x10' for column 'e' at row 1
+  warning 1292 Truncated incorrect DOUBLE value: '\\x10'
+  warning 1292 Truncated incorrect DOUBLE value: '\\x10'
+>>> 5a17f792 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d > (-9223372036854775808e0 
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,20,21,22,23,24,25,26
+  rows 1
+>>> e30e49b1 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i = '-9223372036854775808'
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 7b5fb503 s1 SET @p = CAST('99999.999' AS DECIMAL(50,12)), @q = 9223372036854775808e0
+  ok 0
+>>> e337589a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i > @p AND i <= @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  7,8,10,11,12,13,15,16,17,19,25
+  rows 1
+>>> 74eb17db s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t > '0' AND t <= 18446744073
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,4,5,6,7,8,10,11,12,13,15,16,17,19,21,22,23,25
+  rows 1
+>>> 585e97f8 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g IN ('9007199254740993e0', 
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,11,12
+  rows 1
+>>> 9b3362b6 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u <= 0.0005
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,3,9,14,18,20,24,26
+  rows 1
+>>> 7de5e56e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE 2147483647 > e
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26
+  rows 1
+>>> d3676823 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f > '0.5' AND f <= (90071992
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,4,5,6,7,8,10,11,12,13,22,23,25
+  rows 1
+>>> d3a1f3f3 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE '1.5e0' < w
+# ids long_blob(65536,31) charset 255
+  = ids
+  4,5,6,7,8,10,11,12,13,15,16,17,19,23,25
+  rows 1
+>>> ef71447c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u BETWEEN (92233720368547758
+# ids long_blob(65536,31) charset 255
+  = ids
+  17,19
+  rows 1
+>>> 8b709de3 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE '1e0' >= e
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,9,14,18,20,21,24,26
+  rows 1
+>>> e5fa525d s1 SET @p = '2.675', @q = 16777216e0
+  ok 0
+>>> f415ae1c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b > @p AND b <= @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  4,5,6,7,23,25
+  rows 1
+>>> be6724d0 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE '' > i
+# ids long_blob(65536,31) charset 255
+  = ids
+  3,9,14,18
+  rows 1
+>>> efff4c19 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE -9007199254740993e0 <= u
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26
+  rows 1
+>>> 533009ab s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i > 9007199254740993.5 AND i
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 9fb1731d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w > '9007199254740992.9' AND
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 39d268f8 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f = '7'
+# ids long_blob(65536,31) charset 255
+  = ids
+  4
+  rows 1
+>>> 17ea17a1 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g < CAST('9007199254740992' 
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,14,18,20,21,22,23,24,25,26
+  rows 1
+>>> 80d66067 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i >= '0'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,4,5,6,7,8,10,11,12,13,15,16,17,19,20,21,22,23,24,25,26
+  rows 1
+>>> da22959c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e > 0.5e0 AND e <= CAST('0.1
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 17419e4b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e > '-16777217' AND e <= CAS
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26
+  rows 1
+>>> 1caca623 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i BETWEEN '99999.999' AND (1
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 87d144a2 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b > CAST('922337203685477580
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> ff437042 s1 SET @p = 9007199254740993e0, @q = '1.5'
+  ok 0
+>>> ebf49dd6 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i IN (@p, @q)
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> d5f39043 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b IN ('9007199254740994e0', 
+# ids long_blob(65536,31) charset 255
+  = ids
+  13
+  rows 1
+>>> ab9f0a99 s1 SET @p = '-9223372036854775808', @q = 1e0
+  ok 0
+>>> e4375a2d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i > @p AND i <= @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,9,14,18,20,21,24,26
+  rows 1
+>>> 95350ae3 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f BETWEEN '16777216e0' AND C
+# ids long_blob(65536,31) charset 255
+  = ids
+  7,8
+  rows 1
+>>> 01e0eab9 s1 SET @p = 128, @q = '12abc'
+  ok 0
+>>> cc0a126f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE @p <=> i
+# ids long_blob(65536,31) charset 255
+  = ids
+  6
+  rows 1
+>>> 53681e67 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f BETWEEN (92233720368547758
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> e59e9019 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w <= 9223372036854775808e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,20,21,22,23,24,25,26
+  rows 1
+>>> 46163b84 s1 SET @p = '12abc', @q = '9223372036854775807'
+  ok 0
+>>> 839f7884 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u <=> @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> aad79a03 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g > '9007199254740992' AND g
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> eaf87998 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g > ' 7' AND g <= (0.5e0 + 0
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 22db59b0 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w IN ('127', (92233720368547
+# ids long_blob(65536,31) charset 255
+  = ids
+  5
+  rows 1
+>>> fccd9493 s1 SET @p = (128e0 + 0.5e0), @q = (0.1e0 + 0.5e0)
+  ok 0
+>>> d5c637ca s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w > @p AND w <= @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 7620d3a8 s1 SET @p = 128e0, @q = 9007199254740993.5
+  ok 0
+>>> 61b2182d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b IN (@p, @q)
+# ids long_blob(65536,31) charset 255
+  = ids
+  6
+  rows 1
+>>> 7908fc40 s1 SET @p = 7e0, @q = -1e19
+  ok 0
+>>> e6a2d132 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g < @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,9,14,18,20,21,22,23,24,26
+  rows 1
+>>> ae00bc67 s1 SET @p = (0.0005e0 + 0.5e0), @q = '-9007199254740993e0'
+  ok 0
+>>> 73b4d4d2 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w < @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,3,9,14,18,20,21,24,26
+  rows 1
+>>> 193684b4 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d < (9223372036854775808e0 +
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,18,20,21,22,23,24,25,26
+  rows 1
+>>> 996efa4b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f = 'abc'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 3e8d3ec9 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t BETWEEN 9007199254740993.5
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 369cf51e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u > 123456789012345678e0 AND
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 43e61509 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE 0.1e0 <=> w
+# ids long_blob(65536,31) charset 255
+  = ids
+  20
+  rows 1
+>>> 1a19d5d8 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u > '16777216e0'
+# ids long_blob(65536,31) charset 255
+  = ids
+  8,10,11,12,13,15,16,17,19
+  rows 1
+>>> 625dff3b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i <=> (123456789012345678e0 
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> f8f68fe3 s1 SET @p = '9223372036854775808', @q = '-1e0'
+  ok 0
+>>> 4a9303c1 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t IN (@p, @q)
+# ids long_blob(65536,31) charset 255
+  = ids
+  3
+  rows 1
+>>> a907753b s1 SET @p = 2.675e0, @q = '128'
+  ok 0
+>>> 543bd272 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b BETWEEN @p AND @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  4,5,6,23
+  rows 1
+>>> 3e3228ec s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t <= 1e308
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26
+  rows 1
+>>> 5b5e27fa s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i = -9223372036854775808e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 5b44a7eb s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE CAST('0' AS DECIMAL(50,12)) 
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,4,5,6,7,8,10,11,12,13,15,16,17,19,20,21,22,23,24,25,26
+  rows 1
+>>> e5bbc01a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE (2.675e0 + 0.5e0) <=> d
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 075638aa s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u IN (16777216e0, 1e19)
+# ids long_blob(65536,31) charset 255
+  = ids
+  7
+  rows 1
+>>> b764a6cb s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE NULL > w
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 5b71f434 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i > CAST('99999.999' AS DECI
+# ids long_blob(65536,31) charset 255
+  = ids
+  7,8,10,11,12,13,15,16,17,19,25
+  rows 1
+>>> ac430609 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w <= '16777217'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,14,18,20,21,22,23,24,25,26
+  rows 1
+>>> 31c2b7b7 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t BETWEEN (-9007199254740993
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26
+  rows 1
+>>> aca8f8bb s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t > '9223372036854775807' AN
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 2945169f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i <= '1.5'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,9,14,18,20,21,24,26
+  rows 1
+>>> b9f05213 s1 SET @p = 9223372036854775808, @q = 9007199254740993.5
+  ok 0
+>>> 88176963 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i <= @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26
+  rows 1
+>>> bd948b4a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u BETWEEN 9007199254740993e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> cb3abdc6 s1 SET @p = '9007199254740992.9', @q = CAST('9007199254740994' AS DECIMAL(50,12))
+  ok 0
+>>> dd22a69a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u BETWEEN @p AND @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  12,13
+  rows 1
+>>> 8363fd6e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE 'abc' > d
+# ids long_blob(65536,31) charset 255
+  = ids
+  3,9,14,18
+  rows 1
+  warning 1292 Truncated incorrect DECIMAL value: 'abc'
+>>> 84c42539 s1 SET @p = CAST('9007199254740994' AS DECIMAL(50,12)), @q = 99999.999e0
+  ok 0
+>>> 7841e93c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE @p >= g
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,18,20,21,22,23,24,25,26
+  rows 1
+>>> 66f7febf s1 SET @p = (-16777217e0 + 0.5e0), @q = 1e19
+  ok 0
+>>> c054bf28 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE @p < u
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26
+  rows 1
+>>> acba61d0 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e < (-16777217e0 + 0.5e0)
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> db03b710 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u <= CAST('16777216' AS DECI
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,9,14,18,20,21,22,23,24,25,26
+  rows 1
+>>> 567d8f1d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t < '9007199254740994'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26
+  rows 1
+>>> 938c3fe6 s1 SET @p = CAST('-9223372036854775808' AS DECIMAL(50,12)), @q = '0.0005'
+  ok 0
+>>> ed0ee56f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE @p >= e
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 066e15da s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b BETWEEN 7e0 AND '922337203
+# ids long_blob(65536,31) charset 255
+  = ids
+  4,5,6,7,8,10,11,12,13,15,16,17,19,25
+  rows 1
+>>> 4f3b70f7 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g > 0e0 AND g <= '128'
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,4,5,6,20,21,22,23,24,26
+  rows 1
+>>> ae4455d2 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g = 9007199254740993.5
+# ids long_blob(65536,31) charset 255
+  = ids
+  13
+  rows 1
+>>> 93ddec14 s1 SET @p = 9007199254740992e0, @q = 0.0005
+  ok 0
+>>> e5678928 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE @p < e
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 527444ae s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g <= '2147483647e0'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,14,18,20,21,22,23,24,25,26
+  rows 1
+>>> 27b379af s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e BETWEEN (-1e0 + 0.5e0) AND
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,4,5,6,7,8,10,11,12,13,15,16,17,19,20,21,22,23,24,25,26
+  rows 1
+>>> a41e2a39 s1 SET @p = '7', @q = '123456789012345678'
+  ok 0
+>>> 58bbdfa6 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d BETWEEN @p AND @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  4,5,6,7,8,10,11,12,13,15,25
+  rows 1
+>>> cfd9fbb7 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE '12abc' > u
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,9,14,18,20,21,22,23,24,26
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '12abc'
+>>> 4e79af0c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b > '1e0' AND b <= 1e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 08caff23 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g > TRUE AND g <= '127'
+# ids long_blob(65536,31) charset 255
+  = ids
+  4,5,22,23
+  rows 1
+>>> 7bf5f0f6 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g > 2.675e0 AND g <= 1844674
+# ids long_blob(65536,31) charset 255
+  = ids
+  4,5,6,7,8,10,11,12,13,15,16,17,19,25
+  rows 1
+>>> 0139f0ed s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i <=> 'abc'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,20,24,26
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 761c4aac s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w IN ('16777216', '12abc')
+# ids long_blob(65536,31) charset 255
+  = ids
+  7
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '12abc'
+>>> cf4bb757 s1 SET @p = 9007199254740992, @q = 99999.999e0
+  ok 0
+>>> d6c6395d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w > @p AND w <= @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> d0c77dc9 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w > 9223372036854775808
+# ids long_blob(65536,31) charset 255
+  = ids
+  19
+  rows 1
+>>> e559cbbe s1 SET @p = CAST('2.675' AS DECIMAL(50,12)), @q = ' 7'
+  ok 0
+>>> c88da751 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w = @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  23
+  rows 1
+>>> 0ecd0993 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u <=> (18446744073709551615e
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 9a67e52f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE 16777217 >= i
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,14,18,20,21,22,23,24,25,26
+  rows 1
+>>> e2c4033d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e >= '-9007199254740993e0'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26
+  rows 1
+>>> 445c4024 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u IN (127, '9007199254740993
+# ids long_blob(65536,31) charset 255
+  = ids
+  5,12
+  rows 1
+>>> 011d3f2c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i BETWEEN '18446744073709551
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> c3785e82 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i > '9007199254740993'
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> ba9b92b3 s1 SET @p = 9007199254740992e0, @q = '127'
+  ok 0
+>>> 6a8d9a9e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f = @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  11,12,13
+  rows 1
+>>> a35138f4 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g = (9007199254740993e0 + 0.
+# ids long_blob(65536,31) charset 255
+  = ids
+  11,12
+  rows 1
+>>> 65115892 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE '18446744073709551615' <=> u
+# ids long_blob(65536,31) charset 255
+  = ids
+  19
+  rows 1
+>>> 101d744d s1 SET @p = '9007199254740992.9', @q = 'abc'
+  ok 0
+>>> 3f850d06 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u IN (@p, @q)
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,3,9,12,14,18,20,24,26
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> b92544ae s1 SET @p = '9223372036854775807', @q = '16777216'
+  ok 0
+>>> 252b7249 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE @p > w
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,18,20,21,22,23,24,25,26
+  rows 1
+>>> 6a9caa4d s1 SET @p = '0.3', @q = '16777216'
+  ok 0
+>>> 4df8e81e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t > @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,4,5,6,7,8,10,11,12,13,15,16,17,19,21,22,23,25
+  rows 1
+>>> f8e35455 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u > '9007199254740992' AND u
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> a3fb3156 s1 SET @p = (1e0 + 0.5e0), @q = CAST('-16777217' AS DECIMAL(50,12))
+  ok 0
+>>> eaf49c43 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i IN (@p, @q)
+# ids long_blob(65536,31) charset 255
+  = ids
+  9
+  rows 1
+>>> 7e2a762c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d <= '9007199254740994'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,18,20,21,22,23,24,25,26
+  rows 1
+>>> cb6635e1 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b <=> (1e0 + 0.5e0)
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 4bf079d6 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u > '-9007199254740993e0'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26
+  rows 1
+>>> 45558082 s1 SET @p = '0.3', @q = 9007199254740994e0
+  ok 0
+>>> 0cf2302a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i BETWEEN @p AND @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,4,5,6,7,8,10,11,12,13,15,16,17,19,21,22,23,25
+  rows 1
+>>> e20c563a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE '12abc' <= i
+# ids long_blob(65536,31) charset 255
+  = ids
+  5,6,7,8,10,11,12,13,15,16,17,19,25
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '12abc'
+>>> 6ab49c3d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u < (99999.999e0 + 0.5e0)
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,9,14,18,20,21,22,23,24,25,26
+  rows 1
+>>> 58f56afe s1 SET @p = 'abc', @q = 0.5
+  ok 0
+>>> 0c758bc4 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e <=> @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  1
+  rows 1
+  warning 1366 Incorrect decimal value: 'abc' for column 'e' at row 1
+  warning 1366 Incorrect decimal value: 'abc' for column 'e' at row 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 4801511b s1 SET @p = '128', @q = (-9223372036854775808e0 + 0.5e0)
+  ok 0
+>>> eca658a2 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u < @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,9,14,18,20,21,22,23,24,26
+  rows 1
+>>> 5bae5aef s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE '0' <= i
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,4,5,6,7,8,10,11,12,13,15,16,17,19,20,21,22,23,24,25,26
+  rows 1
+>>> 616cd03e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e = '128'
+# ids long_blob(65536,31) charset 255
+  = ids
+  6
+  rows 1
+>>> 5790d2d5 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE 127e0 < f
+# ids long_blob(65536,31) charset 255
+  = ids
+  6,7,8,10,11,12,13,15,16,17,19,25
+  rows 1
+>>> 61cbe11e s1 SET @p = 18446744073709551615e0, @q = '0e0'
+  ok 0
+>>> 89585b33 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e IN (@p, @q)
+# ids long_blob(65536,31) charset 255
+  = ids
+  1
+  rows 1
+>>> 675b55ee s1 SET @p = CAST('0' AS DECIMAL(50,12)), @q = '-16777217'
+  ok 0
+>>> e60fcd8f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE @p <=> u
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,3,9,14,18,20,24,26
+  rows 1
+>>> dbd1d6ca s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e < (128e0 + 0.5e0)
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,9,14,18,20,21,22,23,24,26
+  rows 1
+>>> 00129a5a s1 SET @p = 9223372036854775807e0, @q = '-1'
+  ok 0
+>>> fe12eae8 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f >= @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  16,17,19
+  rows 1
+>>> f94c7af9 s1 SET @p = -1e19, @q = ' 7'
+  ok 0
+>>> cc9912ea s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t <=> @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 48f3c8fc s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e > '7e0' AND e <= CAST('922
+# ids long_blob(65536,31) charset 255
+  = ids
+  5,6,7,8,10,11,12,13,15,16,17,19,25
+  rows 1
+>>> 455d01aa s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b > (0.3e0 + 0.5e0) AND b <=
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,4,5,6,7,8,10,11,21,22,23,25
+  rows 1
+>>> 7814a7b4 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i > '9007199254740992.9'
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> e9e6e97b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i <=> '-9007199254740993e0'
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 5c204ce0 s1 SET @p = CAST('9007199254740993' AS DECIMAL(50,12)), @q = (16777217e0 + 0.5e0)
+  ok 0
+>>> 9e0ca29d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b > @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  13,15,16,17,19
+  rows 1
+>>> 182e0884 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u BETWEEN '16777216e0' AND C
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 3edbf6c9 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b > '0.5'
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,4,5,6,7,8,10,11,12,13,15,16,17,19,21,22,23,25
+  rows 1
+>>> ac961a5a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b IN (CAST('0.5' AS DECIMAL(
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '12abc'
+  warning 1292 Truncated incorrect DOUBLE value: '12abc'
+>>> 171a02d0 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d IN ('0x10', '127e0')
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,5,20,24,26
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '0x10'
+>>> db986197 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE TRUE = i
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,21
+  rows 1
+>>> 0d9a04ca s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u < CAST('127' AS DECIMAL(50
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,9,14,18,20,21,22,23,24,26
+  rows 1
+>>> e124849f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g <=> '9007199254740992.9'
+# ids long_blob(65536,31) charset 255
+  = ids
+  11,12
+  rows 1
+>>> 9d7a0555 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w > '0e0' AND w <= (90071992
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,4,5,6,7,8,10,11,20,21,22,23,24,25,26
+  rows 1
+>>> fdabf3c9 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d <=> 18446744073709551615e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 7428c004 s1 SET @p = 1.5, @q = '16777216'
+  ok 0
+>>> c2bf854c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t BETWEEN @p AND @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  4,5,6,7,8,10,11,12,13,15,16,17,19,22,23,25
+  rows 1
+>>> bb8890b6 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f <= '-1e0'
+# ids long_blob(65536,31) charset 255
+  = ids
+  3,9,14,18
+  rows 1
+>>> 5d8b0725 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f <= '1e0'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,9,14,18,20,21,24,26
+  rows 1
+>>> 9a1d22ae s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u <=> '9007199254740993e0'
+# ids long_blob(65536,31) charset 255
+  = ids
+  12
+  rows 1
+>>> 5ff563d0 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w <=> (18446744073709551615e
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> f7b78140 s1 SET @p = '-9223372036854775808e0', @q = (0.1e0 + 0.5e0)
+  ok 0
+>>> 74b4d665 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w < @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> e7f2f5be s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE '123456789012345678' <= u
+# ids long_blob(65536,31) charset 255
+  = ids
+  15,16,17,19
+  rows 1
+>>> 30684fa9 s1 SET @p = (9007199254740992e0 + 0.5e0), @q = 0.3e0
+  ok 0
+>>> c3bf86df s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t BETWEEN @p AND @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 5bd514bb s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b IN (CAST('16777216' AS DEC
+# ids long_blob(65536,31) charset 255
+  = ids
+  6,7
+  rows 1
+>>> a0a6c0f3 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g > '99999.999e0' AND g <= 9
+# ids long_blob(65536,31) charset 255
+  = ids
+  7,8,10,11,12,13
+  rows 1
+>>> e66bd67d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t >= 9223372036854775808e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> af476fb0 s1 SET @p = 0, @q = '9223372036854775808'
+  ok 0
+>>> 29070c28 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE @p <=> b
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,20,24,26
+  rows 1
+>>> 60f6e8f9 s1 SET @p = '12abc', @q = (2.675e0 + 0.5e0)
+  ok 0
+>>> 60b2169a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b IN (@p, @q)
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '12abc'
+>>> 85bbd3c2 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e < 9007199254740993
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26
+  rows 1
+>>> 51f2c7f4 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g IN (CAST('-1' AS DECIMAL(5
+# ids long_blob(65536,31) charset 255
+  = ids
+  3,18
+  rows 1
+>>> cd4262b1 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t = 2147483647
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> a3fcd0bc s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d > -9223372036854775808e0 A
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,3,9,14,18,20,24,26
+  rows 1
+>>> 6a79c523 s1 SET @p = CAST('127' AS DECIMAL(50,12)), @q = CAST('99999.999' AS DECIMAL(50,12))
+  ok 0
+>>> de22a82d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u BETWEEN @p AND @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  5,6
+  rows 1
+>>> 635769aa s1 SET @p = '9007199254740992', @q = (128e0 + 0.5e0)
+  ok 0
+>>> 45a7baff s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d >= @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  11,12,13,15,16,17,19
+  rows 1
+>>> b3288e8b s1 SET @p = '0.0005e0', @q = 0.1e0
+  ok 0
+>>> d318393c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g >= @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,4,5,6,7,8,10,11,12,13,15,16,17,19,20,21,22,23,24,25,26
+  rows 1
+>>> fea8aadc s1 SET @p = CAST('0.1' AS DECIMAL(50,12)), @q = '0.3e0'
+  ok 0
+>>> 5eadd954 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f IN (@p, @q)
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> e19a971d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f >= '0.0005e0'
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,4,5,6,7,8,10,11,12,13,15,16,17,19,20,21,22,23,24,25,26
+  rows 1
+>>> 6dc5fb18 s1 SET @p = '0x10', @q = 'abc'
+  ok 0
+>>> f715b2d5 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b > @p AND b <= @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '0x10'
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 750e985d s1 SET @p = '9007199254740993', @q = -16777217e0
+  ok 0
+>>> c4396310 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u > @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  13,15,16,17,19
+  rows 1
+>>> dfc3880c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b < CAST('99999.999' AS DECI
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,9,14,18,20,21,22,23,24,26
+  rows 1
+>>> 589b1cb9 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE 123456789012345678e0 <= e
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 3742f436 s1 SET @p = 2.675, @q = 9007199254740993.5
+  ok 0
+>>> 871767d0 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i <= @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,9,14,18,20,21,22,24,26
+  rows 1
+>>> 81608c30 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f > 2.675e0 AND f <= 99999.9
+# ids long_blob(65536,31) charset 255
+  = ids
+  4,5,6
+  rows 1
+>>> 29ad77ff s1 SET @p = CAST('9223372036854775807' AS DECIMAL(50,12)), @q = 9007199254740992e0
+  ok 0
+>>> 77835291 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b = @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  16,17,19
+  rows 1
+>>> fb52bbfe s1 SET @p = '9007199254740992e0', @q = 9007199254740993e0
+  ok 0
+>>> 1b52a0be s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f < @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,14,18,20,21,22,23,24,25,26
+  rows 1
+>>> e160eb75 s1 SET @p = 9007199254740993e0, @q = 16777217e0
+  ok 0
+>>> d3c634a4 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w > @p AND w <= @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 82e80bfd s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g BETWEEN -9007199254740993 
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,9,14,20,21,22,24,26
+  rows 1
+>>> bf0727f9 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t IN (CAST('16777217' AS DEC
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 24b6186f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w BETWEEN '-9223372036854775
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,3,9,14,18,26
+  rows 1
+>>> 90516c61 s1 SET @p = (0.3e0 + 0.5e0), @q = 16777216e0
+  ok 0
+>>> 06420c9f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d = @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 31603211 s1 SET @p = TRUE, @q = 7e0
+  ok 0
+>>> 0ead31cc s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE @p < d
+# ids long_blob(65536,31) charset 255
+  = ids
+  4,5,6,7,8,10,11,12,13,15,16,17,19,22,23,25
+  rows 1
+>>> fe60131f s1 SET @p = -1e19, @q = '128'
+  ok 0
+>>> d21837a9 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g >= @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26
+  rows 1
+>>> ea53aad1 s1 SET @p = CAST('9007199254740994' AS DECIMAL(50,12)), @q = '1'
+  ok 0
+>>> 53ab115d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g BETWEEN @p AND @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 7d60c79e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f IN ('-9223372036854775808e
+# ids long_blob(65536,31) charset 255
+  = ids
+  18
+  rows 1
+>>> 205c186b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d > '0.5' AND d <= (16777216
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,4,5,6,7,21,22,23,25
+  rows 1
+>>> 0d8b7a7b s1 SET @p = 9007199254740993e0, @q = 1.5e0
+  ok 0
+>>> 732717be s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i = @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 49a29ce9 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b > 99999.999e0 AND b <= '90
+# ids long_blob(65536,31) charset 255
+  = ids
+  7,8,10,11,12,25
+  rows 1
+>>> 39778885 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d <=> '2.675'
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 1c5e975c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u > 127
+# ids long_blob(65536,31) charset 255
+  = ids
+  6,7,8,10,11,12,13,15,16,17,19,25
+  rows 1
+>>> 20a1e71f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t < -9007199254740993
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 22a73405 s1 SET @p = -1e0, @q = '0.5'
+  ok 0
+>>> fb45bb2f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE @p <=> e
+# ids long_blob(65536,31) charset 255
+  = ids
+  3
+  rows 1
+>>> b1e3fac1 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE '18446744073709551615' < b
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> f754085b s1 SET @p = 1e19, @q = (0.3e0 + 0.5e0)
+  ok 0
+>>> 3e88ad41 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d IN (@p, @q)
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> a846cbf0 s1 SET @p = (9223372036854775807e0 + 0.5e0), @q = '127'
+  ok 0
+>>> 14ad0376 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t > @p AND t <= @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> aa261852 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u = -9007199254740993
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 86c695ab s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w <=> '2.675'
+# ids long_blob(65536,31) charset 255
+  = ids
+  23
+  rows 1
+>>> b3d822b6 s1 SET @p = 1.5, @q = CAST('18446744073709551615' AS DECIMAL(50,12))
+  ok 0
+>>> 5bb20ebb s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b IN (@p, @q)
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 85202a77 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g BETWEEN CAST('900719925474
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> b5ed92ad s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i IN ('2147483647', CAST('0.
+# ids long_blob(65536,31) charset 255
+  = ids
+  10,11,12,13,15,16,17,19
+  rows 1
+>>> 4805f8e6 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b IN ('0.0005', '-9223372036
+# ids long_blob(65536,31) charset 255
+  = ids
+  18
+  rows 1
+>>> 5c698fb4 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b < 127
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,9,14,18,20,21,22,23,24,26
+  rows 1
+>>> bf88a853 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w >= 9223372036854775807
+# ids long_blob(65536,31) charset 255
+  = ids
+  16,17,19
+  rows 1
+>>> 28b1ddaa s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b < '1e0'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,3,9,14,18,20,24,26
+  rows 1
+>>> fc835631 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b = '2.675'
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> d8e70c61 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u > 0.5e0 AND u <= ''
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 2d9fbba6 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE TRUE > w
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,3,9,14,18,20,21,24,26
+  rows 1
+>>> e6220745 s1 SET @p = 'abc', @q = '1e400'
+  ok 0
+>>> 69cdacef s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w >= @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,4,5,6,7,8,10,11,12,13,15,16,17,19,20,21,22,23,24,25,26
+  rows 1
+  warning 1366 Incorrect decimal value: 'abc' for column 'w' at row 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 8bcac5f4 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e <=> '0.3'
+# ids long_blob(65536,31) charset 255
+  = ids
+  24
+  rows 1
+>>> 92f9e4e8 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d <= '9223372036854775808'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,20,21,22,23,24,25,26
+  rows 1
+>>> be148ee7 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d > '1e0' AND d <= '16777216
+# ids long_blob(65536,31) charset 255
+  = ids
+  4,5,6,7,22,23,25
+  rows 1
+>>> b44e229e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f IN ('9007199254740992.9', 
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,11,12,13
+  rows 1
+>>> 467846f3 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b > '-9223372036854775808e0'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,19,20,21,22,23,24,25,26
+  rows 1
+>>> 63d2b783 s1 SET @p = '16777217e0', @q = CAST('-16777217' AS DECIMAL(50,12))
+  ok 0
+>>> c78da5be s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w = @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  8
+  rows 1
+>>> 7377540b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f < 1.5e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,9,14,18,20,21,24,26
+  rows 1
+>>> 99db3a3d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b <=> 18446744073709551615e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> e929865c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f >= (1.5e0 + 0.5e0)
+# ids long_blob(65536,31) charset 255
+  = ids
+  4,5,6,7,8,10,11,12,13,15,16,17,19,23,25
+  rows 1
+>>> e4a45578 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f <= '9007199254740994'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,18,20,21,22,23,24,25,26
+  rows 1
+>>> 2ed1750d s1 SET @p = 0.0005e0, @q = 9007199254740992e0
+  ok 0
+>>> 18ebf220 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e <= @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,3,9,14,18
+  rows 1
+>>> fe5ea135 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w > '-9007199254740993'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,15,16,17,19,20,21,22,23,24,25,26
+  rows 1
+>>> af71ce4e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w = '127e0'
+# ids long_blob(65536,31) charset 255
+  = ids
+  5
+  rows 1
+>>> 80d5b2b2 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w = 9007199254740993.5
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 20a1123d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i <= '9223372036854775807'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26
+  rows 1
+>>> 59288f88 s1 SET @p = -16777217e0, @q = '0.3'
+  ok 0
+>>> 562caa1f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE @p >= i
+# ids long_blob(65536,31) charset 255
+  = ids
+  9,14,18
+  rows 1
+>>> a4b8ae42 s1 SET @p = '127e0', @q = '0.0005e0'
+  ok 0
+>>> e0a3f1c0 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i > @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  6,7,8,10,11,12,13,15,16,17,19,25
+  rows 1
+>>> efb52db2 s1 SET @p = CAST('16777216' AS DECIMAL(50,12)), @q = '9223372036854775807'
+  ok 0
+>>> 59bbe139 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d BETWEEN @p AND @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  7,8,10,11,12,13,15,16
+  rows 1
+>>> 5d79457c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i IN (0.5e0, 127)
+# ids long_blob(65536,31) charset 255
+  = ids
+  5
+  rows 1
+>>> fb2722d1 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e = 127
+# ids long_blob(65536,31) charset 255
+  = ids
+  5
+  rows 1
+>>> 0e83ce1c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u < -9007199254740993e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 7f7039a2 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w <=> 2.675e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  23
+  rows 1
+>>> 5ed2bb1a s1 SET @p = '128', @q = 0.3e0
+  ok 0
+>>> 0f75907d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e <=> @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  6
+  rows 1
+>>> 9ca5f559 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE CAST('9007199254740992' AS D
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,14,18,20,21,22,23,24,25,26
+  rows 1
+>>> a2c88729 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t IN (-1e0, 0.3e0)
+# ids long_blob(65536,31) charset 255
+  = ids
+  3
+  rows 1
+>>> f6274149 s1 SET @p = CAST('9223372036854775807' AS DECIMAL(50,12)), @q = CAST('1.5' AS DECIMAL(50,12))
+  ok 0
+>>> 3bd60da8 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE @p = u
+# ids long_blob(65536,31) charset 255
+  = ids
+  16
+  rows 1
+>>> 41a40492 s1 SET @p = '0x10', @q = 9007199254740992e0
+  ok 0
+>>> e9cdbe1a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f <= @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,3,9,14,18
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '0x10'
+  warning 1292 Truncated incorrect DOUBLE value: '0x10'
+>>> 44092c1d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e > '9223372036854775808e0' 
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> c2cf912e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w <=> CAST('1234567890123456
+# ids long_blob(65536,31) charset 255
+  = ids
+  15
+  rows 1
+>>> 6af0e2e1 s1 SET @p = CAST('0.0005' AS DECIMAL(50,12)), @q = 99999.999e0
+  ok 0
+>>> 8a176c89 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i <= @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,3,9,14,18,20,24,26
+  rows 1
+>>> 01d54c2a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g IN (2.675e0, '12abc')
+# ids long_blob(65536,31) charset 255
+  = ids
+  23
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '12abc'
+>>> 792d33c1 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g <= (16777216e0 + 0.5e0)
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,9,14,18,20,21,22,23,24,25,26
+  rows 1
+>>> e3f30c59 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i > '2.675' AND i <= 9007199
+# ids long_blob(65536,31) charset 255
+  = ids
+  4,5,6,7,8,10,11,12,13,15,16,17,19,23,25
+  rows 1
+>>> ad46e7d6 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u = '0x10'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,3,9,14,18,20,24,26
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '0x10'
+>>> 39377de9 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i <=> 16777216e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  7
+  rows 1
+>>> 8e106623 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t > 128e0 AND t <= 0e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 0cca34e0 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b <=> 0.0005
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 0735890d s1 SET @p = CAST('9007199254740994' AS DECIMAL(50,12)), @q = -9223372036854775808e0
+  ok 0
+>>> 8bed432b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u > @p AND u <= @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> aaad0fbc s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f <= NULL
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> e369701f s1 SET @p = '16777216', @q = CAST('128' AS DECIMAL(50,12))
+  ok 0
+>>> 8d2414ff s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE @p <= b
+# ids long_blob(65536,31) charset 255
+  = ids
+  7,8,10,11,12,13,15,16,17,19
+  rows 1
+>>> 64484847 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t < '12abc'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,9,14,18,20,21,22,23,24,26
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '12abc'
+>>> 621f8812 s1 SET @p = '-9007199254740993', @q = CAST('16777217' AS DECIMAL(50,12))
+  ok 0
+>>> e1a3f353 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i > @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26
+  rows 1
+>>> cac6003a s1 SET @p = 9223372036854775808e0, @q = 1e0
+  ok 0
+>>> db22a374 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u BETWEEN @p AND @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> abbcefa2 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f IN (-1e0, (0e0 + 0.5e0))
+# ids long_blob(65536,31) charset 255
+  = ids
+  3,21
+  rows 1
+>>> 678c3c02 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i < '9007199254740992.9'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26
+  rows 1
+>>> fd56be4a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE '9007199254740994' = e
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 45694eef s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u < 16777217e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,9,14,18,20,21,22,23,24,25,26
+  rows 1
+>>> cff1e33f s1 SET @p = '127', @q = CAST('99999.999' AS DECIMAL(50,12))
+  ok 0
+>>> 350a7fc0 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w > @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  6,7,8,10,11,12,13,15,16,17,19,25
+  rows 1
+>>> b14f0cbd s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w BETWEEN 123456789012345678
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 13fc72e9 s1 SET @p = '9007199254740993e0', @q = 127e0
+  ok 0
+>>> 05420b0c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d = @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  12
+  rows 1
+>>> 7a609a1d s1 SET @p = '0', @q = '9007199254740992.9'
+  ok 0
+>>> 573e57f0 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f > @p AND f <= @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,4,5,6,7,8,10,11,12,13,20,21,22,23,24,25,26
+  rows 1
+>>> ea84f815 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u > NULL
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> addf6dfd s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g >= -9007199254740993e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,19,20,21,22,23,24,25,26
+  rows 1
+>>> 0c17d888 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d BETWEEN 0.1e0 AND '-167772
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> d16f6cc0 s1 SET @p = (0.1e0 + 0.5e0), @q = 2.675e0
+  ok 0
+>>> 869f7d3d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u <=> @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> c10cbd3c s1 SET @p = (9223372036854775807e0 + 0.5e0), @q = (0.5e0 + 0.5e0)
+  ok 0
+>>> 20dcbb3f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f BETWEEN @p AND @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 26b17e23 s1 SET @p = '16777216', @q = 0x10
+  ok 0
+>>> 145965b0 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g <= @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,9,14,18,20,21,22,23,24,25,26
+  rows 1
+>>> 690d7884 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f BETWEEN 7 AND (128e0 + 0.5
+# ids long_blob(65536,31) charset 255
+  = ids
+  4,5,6
+  rows 1
+>>> 3e9f7766 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d <= 0e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,3,9,14,18,20,24,26
+  rows 1
+>>> 62a69e61 s1 SET @p = -9223372036854775808e0, @q = '-9223372036854775808e0'
+  ok 0
+>>> 3d88abae s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d IN (@p, @q)
+# ids long_blob(65536,31) charset 255
+  = ids
+  18
+  rows 1
+>>> dc306c3c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e >= 2.675e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  4,5,6,7,8,10,11,12,13,15,16,17,19,23,25
+  rows 1
+>>> fd98a13c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b > '9007199254740993e0' AND
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 1d3c15bf s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t >= 1e19
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 7a978a42 s1 SET @p = 1e19, @q = -1e19
+  ok 0
+>>> 8ced44be s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u > @p AND u <= @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 0e6c4107 s1 SET @p = CAST('1' AS DECIMAL(50,12)), @q = '0.5'
+  ok 0
+>>> 4088b067 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d IN (@p, @q)
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,21
+  rows 1
+>>> 8137eeba s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t <=> CAST('0.1' AS DECIMAL(
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 24298b93 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b > '18446744073709551615'
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 3466d7ce s1 SET @p = '1e400', @q = '9007199254740994'
+  ok 0
+>>> 22f2f57b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u = @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> e07420df s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d >= '1e400'
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DECIMAL value: '1'
+  warning 1292 Truncated incorrect DECIMAL value: '1e400'
+>>> 4150abb7 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e BETWEEN 127e0 AND 127e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  5
+  rows 1
+>>> 0ba47960 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w BETWEEN 0.1e0 AND '12abc'
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,4,20,21,22,23,24
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '12abc'
+  warning 1292 Truncated incorrect DOUBLE value: '12abc'
+  warning 1292 Truncated incorrect DOUBLE value: '12abc'
+  warning 1292 Truncated incorrect DOUBLE value: '12abc'
+  warning 1292 Truncated incorrect DOUBLE value: '12abc'
+  warning 1292 Truncated incorrect DOUBLE value: '12abc'
+  warning 1292 Truncated incorrect DOUBLE value: '12abc'
+  warning 1292 Truncated incorrect DOUBLE value: '12abc'
+>>> 2ecb5a7b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE -9223372036854775808 >= g
+# ids long_blob(65536,31) charset 255
+  = ids
+  18
+  rows 1
+>>> 4d4cec49 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w IN (CAST('9223372036854775
+# ids long_blob(65536,31) charset 255
+  = ids
+  4,17
+  rows 1
+>>> bafedf64 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u > 'abc'
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,4,5,6,7,8,10,11,12,13,15,16,17,19,21,22,23,25
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 2c59b115 s1 SET @p = 9007199254740992e0, @q = TRUE
+  ok 0
+>>> 89176af6 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i <= @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26
+  rows 1
+>>> 69fda9ef s1 SET @p = CAST('-9223372036854775808' AS DECIMAL(50,12)), @q = '9007199254740992e0'
+  ok 0
+>>> 17596a69 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g <= @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  18
+  rows 1
+>>> 63b466ed s1 SET @p = (2147483647e0 + 0.5e0), @q = 1e308
+  ok 0
+>>> 0df231bd s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i BETWEEN @p AND @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 23a3a36b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (f) WHERE f < 16777216
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,9,14,18,20,21,22,23,24,25,26
+  rows 1
+>>> a459299a s1 SET @p = CAST('7' AS DECIMAL(50,12)), @q = '0.5e0'
+  ok 0
+>>> 932a572b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d <= @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,9,14,18,20,21,22,23,24,26
+  rows 1
+>>> 56d2cea7 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d IN ('9007199254740992', '9
+# ids long_blob(65536,31) charset 255
+  = ids
+  11
+  rows 1
+>>> eb4e2839 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u <= '16777217'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,14,18,20,21,22,23,24,25,26
+  rows 1
+>>> 4232af38 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (i) WHERE i > '0.3e0' AND i <= 1844674
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,4,5,6,7,8,10,11,12,13,15,16,17,19,21,22,23,25
+  rows 1
+>>> 0f1c1b32 s1 SET @p = (2.675e0 + 0.5e0), @q = 'abc'
+  ok 0
+>>> 13ad01e3 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t > @p AND t <= @q
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 782e4e74 s1 SET @p = -1, @q = '9223372036854775808'
+  ok 0
+>>> 16ac49b2 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t = @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  3
+  rows 1
+>>> 4ba973e7 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e <= (123456789012345678e0 +
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26
+  rows 1
+>>> 30a090cb s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u < 0x10
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,9,14,18,20,21,22,23,24,26
+  rows 1
+>>> 0fe093f8 s1 SET @p = CAST('99999.999' AS DECIMAL(50,12)), @q = NULL
+  ok 0
+>>> 9b0c9de4 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b > @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  7,8,10,11,12,13,15,16,17,19,25
+  rows 1
+>>> 7d8963a0 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (b) WHERE b <= -9007199254740993
+# ids long_blob(65536,31) charset 255
+  = ids
+  14,18
+  rows 1
+>>> ba3ec39f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g > '0e0'
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,4,5,6,7,8,10,11,12,13,15,16,17,19,20,21,22,23,24,25,26
+  rows 1
+>>> 68563810 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d < '99999.999'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,9,14,18,20,21,22,23,24,26
+  rows 1
+>>> 194cd836 s1 SET @p = (16777217e0 + 0.5e0), @q = '0'
+  ok 0
+>>> 9d82e65d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE @p >= t
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26
+  rows 1
+>>> 11fd6d4c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e < '0.3e0'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,3,9,14,18,20,26
+  rows 1
+>>> 490884a3 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u > 9223372036854775807e0 AN
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 5c70f688 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d > 0.3e0
+# ids long_blob(65536,31) charset 255
+  = ids
+  2,4,5,6,7,8,10,11,12,13,15,16,17,19,21,22,23,25
+  rows 1
+>>> 15acefd3 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE 1e19 = u
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> f7632bc6 s1 SET @p = 2147483647, @q = '9007199254740993e0'
+  ok 0
+>>> 2afc0ebb s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (e) WHERE e = @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> 69c182d0 s1 SET @p = '2147483647e0', @q = '0'
+  ok 0
+>>> 9c82e4ca s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE @p >= t
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26
+  rows 1
+>>> 5e0e4828 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (g) WHERE g BETWEEN (92233720368547758
+# ids long_blob(65536,31) charset 255
+  = ids
+  \N
+  rows 1
+>>> de1a0d48 s1 SET @p = (0.5e0 + 0.5e0), @q = '123456789012345678'
+  ok 0
+>>> 5866033e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (t) WHERE t <= @p
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,9,14,18,20,21,24,26
+  rows 1
+>>> 24023bab s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (u) WHERE u > CAST('-16777217' AS DECI
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26
+  rows 1
+>>> 38e10647 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (w) WHERE w <= CAST('2.675' AS DECIMAL
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,9,14,18,20,21,22,23,24,26
+  rows 1
+>>> 182b11d0 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS ids FROM a FORCE INDEX (d) WHERE d >= '-16777217'
+# ids long_blob(65536,31) charset 255
+  = ids
+  1,2,3,4,5,6,7,8,9,10,11,12,13,15,16,17,19,20,21,22,23,24,25,26
+  rows 1

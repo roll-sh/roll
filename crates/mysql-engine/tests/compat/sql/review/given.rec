@@ -1,0 +1,590 @@
+>>> 16f04492 s1 CREATE TABLE t (id INT PRIMARY KEY, n INT, s VARCHAR(20), l VARCHAR(20) CHARACTER SET latin1, dt DAT
+  ok 0
+>>> 4e0c134d s1 INSERT INTO t VALUES (1, 1, 'a', 'a', '2024-01-01', 1.5), (2, 2, 'B', 'B', '2024-01-02 10:00:00', 2.
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 65d965ae s1 SET @a = 2
+  ok 0
+>>> 94d58f14 s1 SELECT id FROM t WHERE n = @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 19ab15d2 s1 SELECT id FROM t WHERE n = @nothing
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 3d1b09f6 s1 SELECT id FROM t WHERE n <=> @nothing
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 55f52ec9 s1 SELECT id, @a FROM t WHERE n >= @a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# @a longlong(21) charset 63 binary
+  = id | @a
+  2 | 2
+  3 | 2
+  4 | 2
+  5 | 2
+  rows 4
+>>> 6041e867 s1 SELECT id, @a := @a + 1 AS x FROM t WHERE n >= @a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(22) charset 63 binary
+  = id | x
+  2 | 3
+  3 | 4
+  4 | 5
+  5 | 6
+  rows 4
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 6f30f22f s1 SELECT @a
+# @a longlong(21) charset 63 binary
+  = @a
+  6
+  rows 1
+>>> e6547ce3 s1 SET @a = 1
+  ok 0
+>>> 10aa9232 s1 SELECT id FROM t WHERE n = @a AND (@a := n + 1) > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  rows 5
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 6e30f09c s1 SELECT @a
+# @a longlong(21) charset 63 binary
+  = @a
+  6
+  rows 1
+>>> 876d9738 s1 SET @a = 0
+  ok 0
+>>> 358a7abe s1 SELECT id, (@a := n) AS x, @a AS y FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(11) charset 63 binary
+# y longlong(21) charset 63 binary
+  = id | x | y
+  1 | 1 | 1
+  2 | 2 | 2
+  3 | 3 | 3
+  4 | 4 | 4
+  5 | 5 | 5
+  rows 5
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 886d98cb s1 SET @a = 0
+  ok 0
+>>> 85f88bd0 s1 SELECT id, @a AS y, (@a := n) AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# y longlong(21) charset 63 binary
+# x longlong(11) charset 63 binary
+  = id | y | x
+  1 | 0 | 1
+  2 | 1 | 2
+  3 | 2 | 3
+  4 | 3 | 4
+  5 | 4 | 5
+  rows 5
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 896d9a5e s1 SET @a = 0
+  ok 0
+>>> acdfb396 s1 SELECT x.id, x.r, @a FROM (SELECT id, @a := @a + 1 AS r FROM t ORDER BY id) x WHERE x.r > 2 ORDER BY
+# id long(11) charset 63 not_null no_default_value from test.x (t.id)
+# r longlong(22) charset 63
+# @a longlong(21) charset 63 binary
+  = id | r | @a
+  3 | 3 | 5
+  4 | 4 | 5
+  5 | 5 | 5
+  rows 3
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 7130f555 s1 SELECT @a
+# @a longlong(21) charset 63 binary
+  = @a
+  5
+  rows 1
+>>> 4421b119 s1 SET @a = 3
+  ok 0
+>>> 70bd8575 s1 SELECT (SELECT COUNT(*) FROM t WHERE n < @a) AS c, (SELECT @a := 5) AS s, (SELECT COUNT(*) FROM t WH
+# c longlong(21) charset 63 binary
+# s longlong(2) charset 63 not_null binary
+# e longlong(21) charset 63 binary
+  = c | s | e
+  2 | 5 | 4
+  rows 1
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 7030f3c2 s1 SELECT @a
+# @a longlong(21) charset 63 binary
+  = @a
+  5
+  rows 1
+>>> 66d96741 s1 SET @a = 2
+  ok 0
+>>> 7b14eab9 s1 UPDATE t SET n = (@a := @a + 10) WHERE id = @a - 0 ORDER BY id
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 1
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 6b30ebe3 s1 SELECT @a
+# @a longlong(21) charset 63 binary
+  = @a
+  12
+  rows 1
+>>> 3f9107e5 s1 SELECT id, n FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n long(11) charset 63 multiple_key part_key from test.t
+  = id | n
+  1 | 1
+  2 | 12
+  3 | 3
+  4 | 4
+  5 | 5
+  rows 5
+>>> c467cc9d s1 UPDATE t SET n = id
+  ok 1 Rows matched: 5  Changed: 1  Warnings: 0
+>>> 63d96288 s1 SET @a = 2
+  ok 0
+>>> 15eb5f4c s1 SELECT n INTO @a FROM t WHERE n = @a + 1
+  ok 1
+>>> 6a30ea50 s1 SELECT @a
+# @a longlong(21) charset 63 binary
+  = @a
+  3
+  rows 1
+>>> 5a6e970d s1 SELECT n, id INTO @a, @b FROM t WHERE n = @a
+  ok 1
+>>> 40889759 s1 SELECT @a, @b
+# @a longlong(21) charset 63 binary
+# @b longlong(21) charset 63 binary
+  = @a | @b
+  3 | 3
+  rows 1
+>>> f0384a86 s1 PREPARE s FROM 'SELECT id FROM t WHERE n = @a'
+  ok 0 Statement prepared
+>>> c7393f7e s1 EXECUTE s
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  rows 1
+>>> 4307ffa4 s1 SET @a = 4
+  ok 0
+>>> c8394111 s1 EXECUTE s
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  4
+  rows 1
+>>> eb5b86c5 s1 SET @a = '5'
+  ok 0
+>>> c5393c58 s1 EXECUTE s
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  5
+  rows 1
+>>> fcb5a02e s1 SET @a = 1.5
+  ok 0
+>>> c6393deb s1 EXECUTE s
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> ff0448dd s1 SET @a = NULL
+  ok 0
+>>> cb3945ca s1 EXECUTE s
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> ca921e5d s1 PREPARE q FROM 'SELECT id FROM t WHERE n > ? AND n < @a ORDER BY id'
+  ok 0 Statement prepared
+>>> 8228a372 s1 SET @b = 1, @a = 4
+  ok 0
+>>> 5760285a s1 EXECUTE q USING @b
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  3
+  rows 2
+>>> 4321af86 s1 SET @a = 3
+  ok 0
+>>> d879104f s1 EXECUTE q USING @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 586029ed s1 EXECUTE q USING @b
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 1a3d3bc2 s1 CREATE FUNCTION sets(x INT) RETURNS INT NO SQL BEGIN SET @a = x; RETURN x; END
+  ok 0
+>>> 2a1d2156 s1 CREATE FUNCTION reads() RETURNS INT NO SQL RETURN @a
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'reads() RETURNS INT NO SQL RETURN @a' at line 1
+>>> e5547b50 s1 SET @a = 1
+  ok 0
+>>> 7f5ba3c9 s1 SELECT id, sets(id) AS f, @a FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# f long(11) charset 63
+# @a longlong(21) charset 63 binary
+  = id | f | @a
+  1 | 1 | 1
+  2 | 2 | 2
+  3 | 3 | 3
+  4 | 4 | 4
+  5 | 5 | 5
+  rows 5
+>>> 6d30ef09 s1 SELECT @a
+# @a longlong(21) charset 63 binary
+  = @a
+  5
+  rows 1
+>>> e8548009 s1 SET @a = 1
+  ok 0
+>>> d9c0fe1a s1 SELECT id FROM t WHERE n = @a OR sets(id + 1) < 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> 6c30ed76 s1 SELECT @a
+# @a longlong(21) charset 63 binary
+  = @a
+  6
+  rows 1
+>>> 64d9641b s1 SET @a = 2
+  ok 0
+>>> f48bf360 s1 SELECT id, reads() FROM t WHERE n = @a
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'reads() FROM t WHERE n = @a' at line 1
+>>> b0b1c010 s1 CREATE VIEW v AS SELECT id, sets(n) AS f FROM t
+  ok 0
+>>> 8f1e4b6b s1 SET @a = 9
+  ok 0
+>>> 5150ed9e s1 SELECT v.id, @a FROM v WHERE f < @a ORDER BY v.id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.v
+# @a longlong(21) charset 63 binary
+  = id | @a
+  rows 0
+>>> 7730fec7 s1 SELECT @a
+# @a longlong(21) charset 63 binary
+  = @a
+  5
+  rows 1
+>>> 536c96f2 s1 CREATE TABLE log (x INT)
+  ok 0
+>>> 4cd33a47 s1 CREATE TRIGGER g BEFORE UPDATE ON t FOR EACH ROW SET @a = @a + 1
+  ok 0
+>>> e7547e76 s1 SET @a = 1
+  ok 0
+>>> 3e1f4aba s1 UPDATE t SET d = @a WHERE n >= @a ORDER BY id
+  ok 4 Rows matched: 5  Changed: 4  Warnings: 0
+>>> bdb463a7 s1 SELECT id, d FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# d newdecimal(12,2) charset 63 multiple_key part_key from test.t
+  = id | d
+  1 | 1.00
+  2 | 2.00
+  3 | 3.00
+  4 | 4.00
+  5 | 5.00
+  rows 5
+>>> 7630fd34 s1 SELECT @a
+# @a longlong(21) charset 63 binary
+  = @a
+  6
+  rows 1
+>>> ea54832f s1 SET @a = 1
+  ok 0
+>>> 024ad54e s1 UPDATE t SET d = 7 WHERE n = @a OR n = @a + 2 ORDER BY id
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> bcb46214 s1 SELECT id, d FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# d newdecimal(12,2) charset 63 multiple_key part_key from test.t
+  = id | d
+  1 | 7.00
+  2 | 2.00
+  3 | 7.00
+  4 | 4.00
+  5 | 5.00
+  rows 5
+>>> 63e47dc0 s1 DROP TRIGGER g
+  ok 0
+>>> 11fad3d7 s1 CREATE PROCEDURE p() BEGIN DECLARE i INT DEFAULT 0; WHILE i < 3 DO SET @a = i + 1; INSERT INTO log S
+  ok 0
+>>> 142f088f s1 CALL p()
+  ok 1
+>>> afd85b31 s1 SELECT * FROM log ORDER BY x
+# x long(11) charset 63 from test.log
+  = x
+  1
+  2
+  3
+  rows 3
+>>> 86dd9c27 s1 CREATE PROCEDURE q() BEGIN DECLARE c CURSOR FOR SELECT id FROM t WHERE n > @a ORDER BY id; SET @a = 
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '@b; CLOSE c; END' at line 1
+>>> 8a6d9bf1 s1 SET @a = 0
+  ok 0
+>>> df623eac s1 CALL q()
+  error 1305 42000 PROCEDURE test.q does not exist
+>>> 3f8895c6 s1 SELECT @a, @b
+# @a longlong(21) charset 63 binary
+# @b longlong(21) charset 63 binary
+  = @a | @b
+  0 | 1
+  rows 1
+>>> c7f681b8 s1 SET @s = 'b'
+  ok 0
+>>> 37e32fb7 s1 SELECT id FROM t WHERE s = @s
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 8fad9c2c s1 SELECT id FROM t WHERE l = @s
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 580aac04 s1 SET @s = _latin1'b'
+  ok 0
+>>> 36e32e24 s1 SELECT id FROM t WHERE s = @s
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 90ad9dbf s1 SELECT id FROM t WHERE l = @s
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> b64ea353 s1 SET @s = _utf8mb4'é'
+  ok 0
+>>> 39e332dd s1 SELECT id FROM t WHERE s = @s
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  4
+  rows 1
+>>> 91ad9f52 s1 SELECT id FROM t WHERE l = @s
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  4
+  rows 1
+>>> bbc309c2 s1 SET @s = _utf8mb4'E' COLLATE utf8mb4_bin
+  ok 0
+>>> 38e3314a s1 SELECT id FROM t WHERE s = @s
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 92ada0e5 s1 SELECT id FROM t WHERE l = @s
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 84af92eb s1 SET @s = _utf8mb4'漢'
+  ok 0
+>>> 8bad95e0 s1 SELECT id FROM t WHERE l = @s
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 76387727 s1 SELECT id FROM t WHERE l < @s ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  rows 5
+>>> d0b96013 s1 SET @s = 'b%'
+  ok 0
+>>> 291d2c25 s1 SELECT id FROM t WHERE s LIKE @s
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> fc281b96 s1 SET @s = X'42'
+  ok 0
+>>> 33e3296b s1 SELECT id FROM t WHERE s = @s
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 3d996bf7 s1 SELECT COERCIBILITY(@s), COERCIBILITY('a'), CHARSET(@s), COLLATION(@s)
+# COERCIBILITY(@s) longlong(10) charset 63 not_null binary
+# COERCIBILITY('a') longlong(10) charset 63 not_null binary
+# CHARSET(@s) var_string(256,31) charset 255
+# COLLATION(@s) var_string(256,31) charset 255
+  = COERCIBILITY(@s) | COERCIBILITY('a') | CHARSET(@s) | COLLATION(@s)
+  2 | 4 | binary | binary
+  rows 1
+>>> 16d315e0 s1 SET @d = '2024-01-02'
+  ok 0
+>>> ff6d4ae8 s1 SELECT id FROM t WHERE dt > @d ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  3
+  5
+  rows 3
+>>> 67dc119f s1 SELECT id FROM t WHERE dt = @d ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 851cba5e s1 SET @d = 20240229
+  ok 0
+>>> 66dc100c s1 SELECT id FROM t WHERE dt = @d ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  rows 1
+>>> 76851af2 s1 SET @d = CAST('2024-02-29' AS DATE)
+  ok 0
+>>> 69dc14c5 s1 SELECT id FROM t WHERE dt = @d ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  rows 1
+>>> d0a0a99c s1 SET @d = 'no date'
+  ok 0
+>>> 68dc1332 s1 SELECT id FROM t WHERE dt = @d ORDER BY id
+  error 1525 HY000 Incorrect DATETIME value: 'no date'
+>>> 006d4c7b s1 SELECT id FROM t WHERE dt > @d ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  5
+  rows 4
+  warning 1292 Incorrect datetime value: 'no date' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: 'no date' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: 'no date' for column 'dt' at row 2
+  warning 1292 Incorrect datetime value: 'no date' for column 'dt' at row 3
+  warning 1292 Incorrect datetime value: 'no date' for column 'dt' at row 4
+>>> 9ea1eea7 s1 SET @n = '2abc'
+  ok 0
+>>> 3eb90f11 s1 SELECT id FROM t WHERE n = @n
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 6a50f962 s1 SELECT id FROM t WHERE n IN (@n, 4) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  4
+  rows 2
+>>> d1b2de13 s1 SELECT id FROM t WHERE n BETWEEN @n AND 4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  3
+  4
+  rows 3
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> a5e4f192 s1 SET @n = 2.5
+  ok 0
+>>> 94e3a7cb s1 SELECT id FROM t WHERE d = @n
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> b5e73b73 s1 SELECT id FROM t WHERE d >= @n ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  rows 4
+>>> 47ba09a7 s1 SET @n = 2.5e0
+  ok 0
+>>> 93e3a638 s1 SELECT id FROM t WHERE d = @n
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 9591d97e s1 SET @n = 18446744073709551615
+  ok 0
+>>> e54fc986 s1 SELECT id FROM t WHERE n < @n ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  rows 5
+>>> 05061f15 s1 SET @n = -1
+  ok 0
+>>> 200c1b40 s1 SELECT id FROM t WHERE n > @n ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  rows 5
+>>> 9a2e13c9 s1 SELECT @n + 0, @n / 3, -@n, @n DIV 2, CONCAT(@n, 'x'), @n IS NULL
+# @n + 0 longlong(22) charset 63 binary
+# @n / 3 newdecimal(26,4) charset 63 binary
+# -@n longlong(21) charset 63 binary
+# @n DIV 2 longlong(21) charset 63 binary
+# CONCAT(@n, 'x') var_string(88,31) charset 255
+# @n IS NULL longlong(1) charset 63 not_null binary
+  = @n + 0 | @n / 3 | -@n | @n DIV 2 | CONCAT(@n, 'x') | @n IS NULL
+  -1 | -0.3333 | 1 | 0 | -1x | 0
+  rows 1
+>>> ce3e55c6 s1 SELECT id FROM t ORDER BY @n, id LIMIT 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  rows 2
+>>> 3f2003fe s1 SELECT @n AS g, COUNT(*) FROM t GROUP BY g
+# g longlong(21) charset 63 binary
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = g | COUNT(*)
+  -1 | 5
+  rows 1
+>>> f119c87e s1 SELECT COUNT(*) FROM t GROUP BY @n
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  5
+  rows 1
+>>> e00bb218 s1 SELECT id FROM t WHERE @n ORDER BY id LIMIT 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> f63d207b s1 SELECT id FROM t WHERE @nothing ORDER BY id LIMIT 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 8b0f981e s1 CREATE TABLE made AS SELECT @n AS a, @s AS b, @d AS c, @nothing AS e
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> d5193c18 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `a` bigint DEFAULT NULL,\n  `b` longblob,\n  `c` longtext,\n  `e` text\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 185437cb s1 SELECT * FROM made
+# a longlong(21) charset 63 from test.made
+# b blob(4294967295) charset 63 blob binary from test.made
+# c blob(4294967295) charset 255 blob from test.made
+# e blob(262140) charset 255 blob from test.made
+  = a | b | c | e
+  -1 | B | no date | \N
+  rows 1
+>>> 66051000 s1 DELETE FROM t WHERE n = (@k := 2)
+  ok 1
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 2af9c3cf s1 SELECT @k, COUNT(*) FROM t
+# @k longlong(21) charset 63 binary
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = @k | COUNT(*)
+  2 | 4
+  rows 1
+>>> 4221adf3 s1 SET @a = 3
+  ok 0
+>>> c4d77152 s1 DELETE FROM t WHERE n = @a
+  ok 1
+>>> 744b24d5 s1 SELECT id FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  4
+  5
+  rows 3
