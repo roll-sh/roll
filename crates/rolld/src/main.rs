@@ -1434,6 +1434,8 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         a.apps.set_gated(gated.clone());
         // A rollback with its data asks roll-access whether its caller may rewind each database.
         let _ = a.access.set(access.clone());
+        // What it loaded before it had roll-access and roll previews is read again now.
+        a.apps.read_unread_now();
     }
     // MCP Events' webhooks: each due subscription's feed read through the gate as its grant.
     roll_mcp::events::spawn_deliveries(gated.clone(), access.clone(), mcp_config.products.clone());

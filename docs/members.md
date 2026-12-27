@@ -170,7 +170,9 @@ after a link made this environment protected"), and an admin's redeploy lifts it
 restart or a takeover keeps them, made of none of the environment's variables. A deployment
 records whether its environment was protected when its person made it (`protected_at_deploy`),
 and one that already was is never held: production deployed by an admin who was demoted since
-goes on. What apps
+goes on. Nor is one held because roll can't tell right now (`Apps::maker_deploys` answers
+`unavailable`): what runs is kept, nothing else starts, and it's asked again
+(docs/apps/README.md, "Variables that can't be read"). What apps
 keeps per project (notifications, the status page, limits, signing, domains) is its admins'.
 
 | | viewer | developer | admin and owner |
