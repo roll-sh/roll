@@ -151,13 +151,25 @@ impl Perms {
     /// transaction's own catalog following it, which gives that a new version.)
     #[inline]
     pub fn current(&self, ctx: &ExecCtx) -> bool {
-        let (over, txn) = (self.over.get(), ctx.txn.borrow());
+        self.current_in(&ctx.txn.borrow())
+    }
+
+    /// `current`, in transaction `txn`.
+    #[inline]
+    pub fn current_in(&self, txn: &crate::txn::TxnState) -> bool {
+        let over = self.over.get();
         over.version >= txn.locked_at() && !(over.own && txn.undone.has(over.version))
     }
 
     /// Whether planning a function's statement in it failed: the statement is bound again to run again.
     pub fn bind_again(&self) -> bool {
         self.folds.iter().any(|f| f.bind_again())
+    }
+
+    /// Whether the transaction made changes of its own to the catalog since this was bound. (`current` doesn't ask: a lock
+    /// taken for them was taken before them.)
+    pub fn own_since(&self, ctx: &ExecCtx) -> bool {
+        ctx.txn.borrow().own_since(self.over.get().version)
     }
 
     /// Whether it changes a relation's rows.
@@ -927,6 +939,56 @@ fn check_xact_read_only(perms: &Perms, ctx: &ExecCtx) -> Result<()> {
 /// only analyzed now.
 pub fn lock_named_relations(perms: &Perms, ctx: &ExecCtx) -> Result<()> {
     lock_some(perms, ctx, perms.named_locks)
+}
+
+/// Lock what the text of `stmt` names, as parse analysis does relation by relation before it looks at their columns: a
+/// statement whose analysis failed waits for them before it says so. True: that let in another catalog, to be analyzed
+/// with. (The first that isn't there ends it, as there.)
+pub fn lock_written(stmt: &pg_query::protobuf::Node, ctx: &ExecCtx) -> Result<bool> {
+    use pg_query::NodeEnum as N;
+    let (mut ctes, mut named, mut mode) = (Vec::new(), Vec::new(), LockMode::AccessShare);
+    crate::sql::nodewalk::any(stmt, &mut |n| {
+        let target = match super::ast::inner(n) {
+            Some(N::CommonTableExpr(c)) => {
+                ctes.push(c.ctename.clone());
+                None
+            }
+            Some(N::SelectStmt(s)) => {
+                if !s.locking_clause.is_empty() {
+                    mode = LockMode::RowShare;
+                }
+                None
+            }
+            Some(N::RangeVar(rv)) => {
+                named.push((rv.schemaname.clone(), rv.relname.clone(), None));
+                None
+            }
+            Some(N::InsertStmt(s)) => s.relation.as_ref(),
+            Some(N::UpdateStmt(s)) => s.relation.as_ref(),
+            Some(N::DeleteStmt(s)) => s.relation.as_ref(),
+            Some(N::MergeStmt(s)) => s.relation.as_ref(),
+            _ => None,
+        };
+        named.extend(target.map(|rv| (rv.schemaname.clone(), rv.relname.clone(), Some(LockMode::RowExclusive))));
+        false
+    });
+    let mut p = Perms::default();
+    let cat = ctx.catalog();
+    for (schema, name, of) in named.into_iter().filter(|x| !x.0.is_empty() || !ctes.contains(&x.1)) {
+        let schema = (!schema.is_empty()).then_some(schema.as_str());
+        // (Nor one in a schema the role may not use.)
+        let Ok(Some(rel)) = cat.find(schema, &name, &ctx.search_path) else {
+            if crate::catalog::system::SysTable::lookup(schema, &name, &ctx.search_path).is_some() {
+                continue;
+            }
+            break;
+        };
+        p.locks.push((rel.oid(), of.unwrap_or(mode)));
+    }
+    p.named_locks = p.locks.len();
+    let before = ctx.catalog_version();
+    lock_some(&p, ctx, p.named_locks)?;
+    Ok(ctx.catalog_version() != before)
 }
 
 /// The same without what is read through a view, by its owner's rights: a view's definition
