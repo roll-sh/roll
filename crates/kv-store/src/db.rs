@@ -8,6 +8,7 @@ use crate::room::Room;
 use crate::table::{Table, TableRef};
 use crate::tree::*;
 use crate::tx::{Snapshot, Tx, TxInner};
+use crate::work::Work;
 use crate::writes::OwnDrop;
 use crate::*;
 use anyhow::Context;
@@ -47,6 +48,7 @@ pub struct Store {
     /// Merges at a time, and with those that take long.
     merging: Semaphore,
     all_merges: Semaphore,
+    pub work: Work,
     /// Unflushed bytes of all databases.
     unflushed: AtomicUsize,
     /// It became less.
@@ -83,6 +85,7 @@ impl Store {
             log,
             merging: Semaphore::new(options.merges.max(1)),
             all_merges: Semaphore::new(options.merges.max(1) * MERGES_A_TURN),
+            work: Work::new(&options),
             options,
             dbs: Mutex::default(),
             unflushed: AtomicUsize::new(0),
@@ -748,9 +751,10 @@ impl DbInner {
                 Vec::new()
             } else {
                 let tenant = self.tenant()?;
+                let _room = self.store.work.flush(f.mem.bytes()).await;
                 let keep = Keep { snapshots: self.moments(), drops: tree.drops.to_vec(), bottom: last };
-                let heads = std::iter::once(Head::whole_mem(&f.mem)).chain(small.iter().cloned().map(Head::whole_run)).collect();
-                write(heads, Some(&keep), &self.out(&tenant, small.iter().flat_map(|r| r.iter()), HashSet::new())).await?
+                let heads = std::iter::once(Head::whole_mem(&f.mem)).chain(small.iter().map(|r| Head::whole_run(r.clone(), 1))).collect();
+                write(heads, Some(&keep), &self.out(&tenant, f.mem.bytes(), small.iter().flat_map(|r| r.iter()), HashSet::new())).await?
             };
             self.done(claim, |t, l| {
                 t.frozen.pop();
@@ -788,14 +792,20 @@ impl DbInner {
         *self.moments().last().expect("there is always now")
     }
 
-    fn out<'a>(&'a self, tenant: &'a Tenant, input: impl Iterator<Item = &'a Arc<Table>>, sparse: HashSet<String>) -> Out<'a> {
-        Out { cache: &self.store.cache, tenant, options: &self.store.options, sparse, sizes: large_sizes(input), own: None }
+    /// `more`: bytes to write beside the `input`.
+    fn out<'a>(&'a self, tenant: &'a Tenant, more: usize, input: impl Iterator<Item = &'a Arc<Table>> + Clone, sparse: HashSet<String>) -> Out<'a> {
+        let bytes = more + input.clone().map(|t| t.meta.size as usize).sum::<usize>();
+        Out { cache: &self.store.cache, tenant, options: &self.store.options, sparse, bytes, sizes: large_sizes(input), own: None }
     }
 
     /// A transaction's own changes as tables, without a version yet.
-    pub async fn write_unversioned(&self, heads: Vec<Head>, drops: &[OwnDrop]) -> Result<Vec<Arc<Table>>> {
+    pub async fn write_unversioned(&self, heads: Vec<Head>, bytes: usize, drops: &[OwnDrop]) -> Result<Vec<Arc<Table>>> {
         let tenant = self.tenant()?;
-        Ok(write(heads, None, &Out { own: Some(drops), ..self.out(&tenant, std::iter::empty(), HashSet::new()) }).await?)
+        // (Its files don't say whether a value is a large one: those are found on the way.)
+        let _room = self.store.work.files(heads.len(), true).await;
+        let window = self.store.work.window(heads.len());
+        let heads = heads.into_iter().map(|h| h.for_all_of_it(window)).collect();
+        Ok(write(heads, None, &Out { own: Some(drops), ..self.out(&tenant, bytes, std::iter::empty(), HashSet::new()) }).await?)
     }
 
     /// Store the manifest, unless it has everything already (`again`: also then).
@@ -915,6 +925,11 @@ impl DbInner {
 
     async fn merge(&self) -> Result<()> {
         let (oldest, table_bytes) = (self.oldest(), self.store.options.table_bytes);
+        // Before it claims anything. (What is chosen then may be another job, of about the same size.)
+        let _room = match self.next_merge() {
+            Some(job) if !job.is_move(&self.tree().levels.drops) => Some(self.store.work.merge(job.runs(), job.tables().any(|t| !t.meta.large.is_empty())).await),
+            _ => None,
+        };
         let next = |t: &Tree| {
             let job = t.pick(oldest, table_bytes)?;
             let tables = job.tables().cloned().collect();
@@ -927,9 +942,10 @@ impl DbInner {
             // Flushes only add on top, and there is one merge at a time: this stays true.
             let below = tree.levels.deep.iter().skip(job.level + 1).flat_map(|r| r.iter()).any(|t| t.overlaps(&job.from, &job.to));
             let keep = Keep { snapshots: self.moments(), drops: tree.levels.drops.clone(), bottom: !below };
-            let heads = job.above.iter().cloned().chain((!job.under.is_empty()).then(|| Arc::new(job.under.clone()))).map(Head::whole_run).collect();
+            let window = self.store.work.window(job.runs());
+            let heads = job.above.iter().cloned().chain((!job.under.is_empty()).then(|| Arc::new(job.under.clone()))).map(|r| Head::whole_run(r, window)).collect();
             let tenant = self.tenant()?;
-            write(heads, Some(&keep), &self.out(&tenant, job.tables(), tree.levels.sparse())).await?
+            write(heads, Some(&keep), &self.out(&tenant, 0, job.tables(), tree.levels.sparse())).await?
         };
         // What was dropped meanwhile is still in it; the drop is still known, as these were claimed.
         self.done(claim, |_, l| l.insert(job.level, made));

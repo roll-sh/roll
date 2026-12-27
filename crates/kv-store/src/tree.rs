@@ -239,8 +239,13 @@ pub struct Job {
 }
 
 impl Job {
-    pub fn tables(&self) -> impl Iterator<Item = &Arc<Table>> {
+    pub fn tables(&self) -> impl Iterator<Item = &Arc<Table>> + Clone {
         self.above.iter().flat_map(|r| r.iter()).chain(&self.under)
+    }
+
+    /// How many are read side by side.
+    pub fn runs(&self) -> usize {
+        self.above.len() + usize::from(!self.under.is_empty())
     }
 
     /// Nothing to merge with: the table only moves.
@@ -407,6 +412,8 @@ pub struct Out<'a> {
     pub options: &'a crate::StoreOptions,
     /// Objects of large values that are mostly unused: what is used of them moves.
     pub sparse: HashSet<String>,
+    /// About how much is written.
+    pub bytes: usize,
     /// The sizes of the objects of large values the input uses.
     pub sizes: BTreeMap<String, u64>,
     /// A transaction's own changes: only the newest of each key, which doesn't say its version, and
@@ -424,7 +431,7 @@ pub async fn write(heads: Vec<Head>, keep: Option<&Keep>, out: &Out<'_>) -> Resu
     let mut merge = Merge::new(heads, false);
     let (mut key, mut versions) = (Vec::new(), Vec::new());
     let mut tables = Vec::new();
-    let mut table = TableWriter::new(out.options.block_bytes);
+    let mut table = TableWriter::new(out.options.block_bytes, out.bytes.min(out.options.table_bytes));
     let mut large = LargeWriter { out, object: None, bytes: Vec::new() };
     // Every drop that is so old that nobody sees behind it has been carried out in what is written.
     let carried_out = keep.map_or(0, |k| k.drops.iter().map(|d| d.version).filter(|v| *v <= k.oldest()).max().unwrap_or(0));
@@ -442,7 +449,7 @@ pub async fn write(heads: Vec<Head>, keep: Option<&Keep>, out: &Out<'_>) -> Resu
         }
         if table.size() >= out.options.table_bytes {
             large.flush().await?;
-            tables.push(store(std::mem::replace(&mut table, TableWriter::new(out.options.block_bytes)), carried_out, out).await?);
+            tables.push(store(std::mem::replace(&mut table, TableWriter::new(out.options.block_bytes, out.bytes.min(out.options.table_bytes))), carried_out, out).await?);
         }
         for (version, value) in versions.drain(..) {
             let version = if out.own.is_some() { 0 } else { version };
@@ -478,7 +485,8 @@ async fn store(table: TableWriter, dropped: u64, out: &Out<'_>) -> Result<Arc<Ta
         meta.index = Bytes::new();
     }
     if bytes.len() <= inline {
-        meta.inline = bytes;
+        // (It stays, and what it was written in is larger.)
+        meta.inline = Bytes::copy_from_slice(&bytes);
     } else {
         meta.object = out.tenant.new_key("table");
         out.cache.objects().put(&meta.object, bytes).await?;

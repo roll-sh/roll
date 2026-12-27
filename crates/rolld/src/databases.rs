@@ -33,7 +33,7 @@ pub struct Databases {
     pub mysql_listener: Option<TcpListener>,
 }
 
-/// What the two products may hold of this node's memory, whatever clients ask: about a third of it
+/// What the two products may hold of this node's memory, whatever clients ask: up to two fifths of it
 /// for both together, beside what else rolld runs (docs/databases/README.md, "What a node gives away").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Room {
@@ -43,6 +43,8 @@ struct Room {
     workers: sqlite_worker::Share,
     /// Each of roll sqlite's pages, roll mysql's blocks, and its commits that aren't in tables yet.
     cache: usize,
+    /// What roll mysql writes tables in: flushes, merges, large transactions.
+    work: usize,
     /// What roll mysql's connections, sessions and statements hold; past its part a statement goes to disk.
     mysql: budget::Share,
     /// Its sessions that sleep.
@@ -62,6 +64,7 @@ impl Room {
             clients: sqlite_worker::Share { node: node << 20, owner: (node / 2).max(database) << 20, database: database << 20 },
             workers: sqlite_worker::Share { node: workers, owner: (workers / 4).max(4), database: 4 },
             cache: (mb / 48).clamp(32, 256) << 20,
+            work: (mb / 32).clamp(128, 1024) << 20,
             mysql: budget::Share { node: mysql << 20, owner: (mysql / 4).max(mysql_database) << 20, database: mysql_database << 20 },
             mysql_asleep: budget::Share { node: asleep << 20, owner: (asleep / 8).max(8) << 20, database: (asleep / 16).max(8) << 20 },
         }
@@ -151,7 +154,7 @@ impl Databases {
                 statement_disk: disk / 4,
                 ..mysql_engine::WorkOptions::new(&scratch)
             })?;
-            let options = kv_store::StoreOptions { spill_bytes: disk / 2, spill_bytes_all: disk, cache_bytes: room.cache, memtables_bytes: room.cache, disk_cache: Some((home.join("mysql-cache"), args.mysql_cache_mb << 20)), spill_dir: Some(home.join("mysql-spill")), ..Default::default() };
+            let options = kv_store::StoreOptions { spill_bytes: disk / 2, spill_bytes_all: disk, cache_bytes: room.cache, memtables_bytes: room.cache / 2, work_bytes: room.work, disk_cache: Some((home.join("mysql-cache"), args.mysql_cache_mb << 20)), spill_dir: Some(home.join("mysql-spill")), ..Default::default() };
             let store = kv_store::Store::new(log.clone(), options)?;
             let address = match domain("mysql") {
                 Some(d) => mysql_control::Address::Domain(d),
@@ -417,8 +420,8 @@ mod tests {
     fn what_a_node_gives_away_fits_it() {
         for mb in [3_800, 8_000, 16_000, 64_000] {
             let r = Room::of(mb);
-            let all = (r.clients.node >> 20) + r.workers.node * WORKER_MB + 3 * (r.cache >> 20) + (r.mysql.node >> 20) + (r.mysql_asleep.node >> 20);
-            assert!(all as u64 <= mb * 35 / 100, "{all} MB of {mb}");
+            let all = (r.clients.node >> 20) + r.workers.node * WORKER_MB + 3 * (r.cache >> 20) + (r.work >> 20) + (r.mysql.node >> 20) + (r.mysql_asleep.node >> 20);
+            assert!(all as u64 <= mb * 40 / 100, "{all} MB of {mb}");
             assert!(r.mysql.database >= 96 << 20 && r.mysql.owner >= r.mysql.database && r.mysql.node >= 2 * r.mysql.owner);
             assert!(mb < LEAST_MB || r.mysql.owner > r.mysql.database, "a plan's part is one of the owner's");
             assert_eq!(large_enough(Some(mb), false).is_ok(), mb > 7_500);

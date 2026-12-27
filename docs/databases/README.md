@@ -195,7 +195,8 @@ node. The account's plan gives it a quarter of the owner's column (`free`), half
 than one database may have. A database that no account pays for, such as the operator's, is its own owner.
 
 **The bytes and the workers are for a large node; rolld sizes them by its memory** (`rolld/src/databases.rs`, `Room`): both
-products together may hold about a third of it, whatever clients ask.
+products together may hold up to two fifths of it, whatever clients ask. Beside what is in the table roll mysql has a
+32nd of the memory (128 MB to 1 GB) to write tables in: flushes, merges and large transactions wait for their part of it.
 
 | Memory of the node | Bytes for clients: node, owner, database | Workers: node, owner | Each cache (pages, blocks, unflushed commits) | roll mysql, sessions asleep apart: node, owner, database | … asleep |
 | --- | --- | --- | --- | --- | --- |
@@ -291,6 +292,13 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
   from deleted index entries (REPLACE, and gaps inherited from a rolled back insert).
   A scan reads, and then locks: the step that gives a lock checks again that nobody has written or
   committed anything where the scan found nothing (`Ask::relies_on`).
+- **What the store takes of a node's memory is a sum of what it's given** (`StoreOptions`), however many databases
+  load at once (`kv-store/tests/memory.rs`): its cache, commits that aren't in tables yet up to twice `memtables_bytes`,
+  and `work_bytes` for whatever writes tables. A flush takes what it writes of that, a merge or a large
+  transaction's commit up to two tables and 32 MB. Each takes its most before it begins, and waits for it in
+  turn; commits go on meanwhile. Open transactions and locks count for the clients' budget
+  ([docs/mysql](../mysql/README.md#what-a-node-gives-away)), and the log has up to 64 MB on its way.
+  rolld gives 2 × 166 MB and 250 MB on a node of 8 GB (`rolld/src/databases.rs`, `Room`).
 - **What one database can take from the others of its node** is bounded: 16 GiB of 64 for its large
   transactions on disk, 64 MiB for its locks, keys included, and 64 MiB of commits that aren't in
   tables yet, after which its own commits wait. When the node has 512 MiB of those, only databases

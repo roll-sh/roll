@@ -385,7 +385,10 @@ impl TxInner {
             return Err(Error::NoRoom);
         }
         let keys = rows.iter().map(|r| r.0.clone()).collect();
-        let run = writes::spill(self.db.store.clone(), rows).await?;
+        let run = {
+            let _room = self.db.store.work.spill(options.tx_memory.max(1)).await;
+            writes::spill(self.db.store.clone(), rows).await?
+        };
         let (runs, undone) = {
             let mut st = self.state.lock();
             if st.writes.n != n {
@@ -801,7 +804,8 @@ impl Tx {
                     tx.own_heads(&Bytes::new(), &end, false, 1024, 64, &mut heads);
                     heads
                 };
-                let tables = tx.db.write_unversioned(heads, &drops).await?;
+                let bytes = tx.state.lock().writes.disk_bytes() as usize;
+                let tables = tx.db.write_unversioned(heads, bytes, &drops).await?;
                 let lsn = tx.db.commit_tables(tables, ranges).await?;
                 drop((call, me));
                 tx.db.stored(lsn).await?;
@@ -812,9 +816,12 @@ impl Tx {
             // It broke off, nobody knows where.
             .unwrap_or_else(|e| Err(db.fail(&format!("a large commit: {e}"))));
         };
-        let commit = Commit { rows, drops: ranges, tables: Vec::new() };
-        let body = commit.encode()?;
-        let lsn = db.append(&body, commit.rows, commit.drops)?;
+        let lsn = {
+            // Its encoding goes before the wait for storage.
+            let commit = Commit { rows, drops: ranges, tables: Vec::new() };
+            let body = commit.encode()?;
+            db.append(&body, commit.rows, commit.drops)?
+        };
         // The log has them in memory until they are stored.
         let _counted = std::mem::take(&mut tx.state.lock().counted);
         drop(call);
