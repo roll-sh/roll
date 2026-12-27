@@ -49886,11 +49886,14 @@ another transaction has only just made, or is about to undo. An INSERT keeps its
 table's lock blocks the same). Still at the Execute: check_perms (18.6: at the Bind, in ExecutorStart).
 A SELECT reads by its Bind's snapshot (`Portal::snapshot`, `TxnState::{bind_snapshot, read_bound}`), what writes by its Execute's, as PortalStart and
 PortalRun do; the transaction keeps such a snapshot pinned while later statements read by newer ones (`bound_pins`), until no portal waits.
-While one waits, its own transaction's DDL on its tables is refused (`SessionState::bound_rels`, CheckTableNotInUse). **A plan bound before its own
+As long as there is such a portal, run or not, its own transaction's DDL on the tables its plan reads is refused (`SessionState::portal_reads`,
+CheckTableNotInUse; a partitioned parent is not open by itself). What writes is bound again at its Execute unless the catalog is the very one it was
+bound over: 18.6 looks partitions and indexes up as it starts, and another session's ATTACH PARTITION doesn't wait for the Bind's locks. **A plan bound before its own
 transaction changed the catalog is made again at the Execute (`Perms::own_since`): `Perms::current` doesn't see that**, and the old plan wrote past an
 index or a CHECK made in between. **Open: a
 portal still sees what its own transaction changed between its Bind and its Execute** (a named portal, another statement's Execute, then its own: 18.6
-shows the rows as they were at the Bind, for FOR UPDATE leaves out the ones changed; `b4/own.py`'s seven cases); a suspended one doesn't. Also open, older:
+shows the rows as they were at the Bind, for FOR UPDATE leaves out the ones changed; `b4/own.py`'s seven cases); a suspended one doesn't. And one whose table its
+transaction renamed is refused (42P01: it is bound again by its text), where 18.6 runs the plan it has. Also open, older:
 in a rule's condition 18.6 numbers the alias of a table the action reads too (`s1.u u_1`), we print it without. After another session's
 REVOKE USAGE ON SCHEMA, an EXECUTE in a transaction that has used the table already is refused at once; 18.6 answers it until the transaction ends. Tests: ddl_scenarios/protocol.txt; tools/random-sessions, area
 `parsed` (origin/wip/a371).
