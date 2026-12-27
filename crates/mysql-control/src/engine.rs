@@ -116,9 +116,13 @@ impl mysql_server::Engine for Stored {
     async fn open(&self, id: &str, connections: Arc<Connections>) -> anyhow::Result<Open> {
         let tenant = self.catalog.live(id)?.tenant;
         let directory = Arc::new(users::Logins { users: self.users.clone(), db: id.to_string() });
-        // (It is this node's while this runs. If it isn't any more, somebody else may have it: then too it is claimed.)
+        // (It is this node's while this runs. If it isn't any more, somebody else may have it: then too it is claimed. The
+        // stay is read before what is known of it: only the one that this began in is settled, never one that began since.)
         let stay = self.cluster.get().map(|c| (c.clone(), lease_key(PRODUCT, id)));
-        let stay = stay.map(|(c, key)| (c.unheld(&key) != Some(true), c.tenure(&key), c, key));
+        let stay = stay.map(|(c, key)| {
+            let tenure = c.tenure(&key);
+            (c.unheld(&key) != Some(true), tenure, c, key)
+        });
         let served = Served::open(self.store.clone(), self.work.clone(), tenant.clone(), connections, directory, stay.as_ref().is_some_and(|s| s.0)).await?;
         if let Some((_, Some(tenure), c, key)) = &stay {
             c.settle(key, *tenure);

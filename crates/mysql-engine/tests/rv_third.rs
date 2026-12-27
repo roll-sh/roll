@@ -435,7 +435,7 @@ async fn l2_as_short_ones_do() {
     let s = Server::start().await;
     let mut wrong = Vec::new();
     let value = |n: u64| ["'it''s'", "'back\\\\slash'", "'q\\'uote'", "\"double\"", "'), (1, 2'", "'/* no */'", "N'national'", "_utf8mb4'é'", "''", "NULL", "x'4142'", "'-- '", "'🦀'", "'a' 'b'"][n as usize % 14];
-    let rows = |n: u64| format!("({n}, {}, {})", value(n), if n % 9 == 0 { "-1.5e1".into() } else { format!("{n}") });
+    let rows = |n: u64| format!("({n}, {}, {})", value(n), if n.is_multiple_of(9) { "-1.5e1".into() } else { format!("{n}") });
     let table = "(id INT PRIMARY KEY, v VARCHAR(40), n INT)";
     for (what, setup, before, around) in [
         ("a plain one", "", "", "@"), ("one prepared", "", "", "PREPARE"), ("one after a changed mode", "", "SET sql_mode = 'ANSI'", "@"),

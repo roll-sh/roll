@@ -301,26 +301,33 @@ fn fraction(s: &[u8]) -> (u32, usize, bool) {
 /// isn't one, or a part is out of range.
 pub fn parse_datetime(s: &[u8]) -> Option<Parsed<DateTime>> {
     let mut i = s.iter().take_while(|b| space(**b)).count();
+    // Without marks between its parts it is digits, and a `T`, up to the end or a point. Anything else behind them,
+    // a space too, makes it no date. How many they are says how long the year is.
+    let run = s[i..].iter().take_while(|b| b.is_ascii_digit() || **b == b'T').count();
+    let solid = matches!(s.get(i + run), None | Some(b'.'));
     let s = &s[..s.len() - s[i..].iter().rev().take_while(|b| space(**b)).count()];
     if !s.get(i)?.is_ascii_digit() {
         return None;
     }
-    let run = s[i..].iter().take_while(|b| b.is_ascii_digit()).count();
-    let after = s.get(i + run).copied();
-    let solid = after.is_none() || after == Some(b'.') && run >= 12 || after == Some(b'T') && run >= 6 || run > 4 && !after.is_some_and(|b| b.is_ascii_punctuation());
     let mut p = [0u32; 6];
     let mut parts = 0;
     let mut odd = None;
     let four = !solid && run >= 3 || solid && (run == 4 || run == 8 || run >= 14);
     if solid {
-        // Fixed widths: the year's 2 or 4 digits, then pairs.
+        // Fixed widths: the year's 2 or 4 digits, then pairs, with points between them or not.
         for (k, slot) in p.iter_mut().enumerate() {
+            if k == 3 && s.get(i) == Some(&b'T') && s.get(i + 1).is_some_and(|b| b.is_ascii_digit()) {
+                i += 1;
+            }
+            if k > 0 && s.get(i) == Some(&b'.') {
+                if k != 3 {
+                    odd.get_or_insert((i, '.', if k < 3 { '-' } else { ':' }));
+                }
+                i += s[i..].iter().take_while(|b| **b == b'.').count();
+            }
             let w = if k == 0 && four { 4 } else { 2 };
             let n = s[i..].iter().take(w).take_while(|b| b.is_ascii_digit()).count();
             if n == 0 {
-                if k == 3 && matches!(s.get(i), Some(b'T' | b' ')) && s.get(i + 1).is_some_and(|b| b.is_ascii_digit()) {
-                    return parse_time_of_day(s, i, p, four, odd);
-                }
                 break;
             }
             *slot = s[i..i + n].iter().fold(0, |v, b| v * 10 + (b - b'0') as u32);
@@ -575,13 +582,18 @@ mod tests {
             ("2024-01-02T03:04:05", "2024-01-02 03:04:05"),
             ("20240102030405", "2024-01-02 03:04:05"),
             ("240102", "2024-01-02 00:00:00"),
+            ("20240102T030405.5", "2024-01-02 03:04:05.5"),
+            ("240102T03", "2024-01-02 03:00:00"),
+            ("20240102.5", "2024-01-02 05:00:00"),
+            ("2401020304.5x", "2024-01-02 03:04:05"),
+            ("2401020T4", "2024-01-02 00:00:00"),
             ("2024/1/2 3:4", "2024-01-02 03:04:00"),
             ("2024-12-31 23:59:59.9999999", "2025-01-01 00:00:00.000000"),
             ("0000-00-00", "0000-00-00 00:00:00"),
         ] {
             assert_eq!(t(s).as_deref(), Some(want), "{s}");
         }
-        for s in ["", "abc", "2024-13-01", "2024-01-02 25:00:00", "2024"] {
+        for s in ["", "abc", "2024-13-01", "2024-01-02 25:00:00", "2024", "20240102x", "20240102 ", "20240102-", "20240102 030405", "20240102T03", "20240102T030405x"] {
             assert_eq!(t(s), None, "{s}");
         }
         assert_eq!(parse_datetime(b"2024-01-02 03:04:05+05:30").unwrap().offset, Some(19_800));

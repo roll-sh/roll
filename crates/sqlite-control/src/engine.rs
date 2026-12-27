@@ -429,7 +429,10 @@ impl tenant_control::Engine for Engine {
     }
 
     fn may_grow(&self, id: &str, yes: bool) {
-        self.look(id, |o| Some(o.db.may_grow(yes)));
+        self.look(id, |o| {
+            o.db.may_grow(yes);
+            Some(())
+        });
     }
 
     fn size_now(&self, id: &str) -> Option<(i64, i64)> {

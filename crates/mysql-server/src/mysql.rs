@@ -195,6 +195,7 @@ impl engine::Session for Session {
         let seconds = |name, otherwise| Duration::from_secs(self.number(name).unwrap_or(otherwise));
         Settings {
             wait_timeout: seconds("wait_timeout", 28_800),
+            net_read_timeout: seconds("net_read_timeout", 30),
             net_write_timeout: seconds("net_write_timeout", 60),
             max_allowed_packet: self.number("max_allowed_packet").unwrap_or(64 << 20) as usize,
             status: bits(self.0.status()),
@@ -532,7 +533,7 @@ mod tests {
             string(Kind::LongText, utf8, "x"),
             (Type::members(Kind::Enum, vec![b"a".to_vec(), b"bcd".to_vec()], utf8), Value::UInt(1)),
             (Type::members(Kind::Set, vec![b"x".to_vec(), b"y".to_vec()], utf8), Value::UInt(3)),
-            (Type::new(Kind::Json), Value::Json(Arc::new(Json::parse(r#"{"a":1}"#).unwrap().into()))),
+            (Type::new(Kind::Json), Value::Json(Arc::new(Json::parse(r#"{"a":1}"#).unwrap().try_into().unwrap()))),
             (Type::new(Kind::Geometry), Value::bytes(point)),
         ];
         let zone = Zone::utc();

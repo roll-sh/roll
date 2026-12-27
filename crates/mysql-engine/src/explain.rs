@@ -90,6 +90,7 @@ struct Lines {
 
 impl Lines {
     /// `key`: possible_keys, key, key_len, ref.
+    #[allow(clippy::too_many_arguments, reason = "a line's columns")]
     fn push(&mut self, id: u64, kind: &str, table: Value, access: &str, key: Vec<Value>, rows: Option<f64>, extra: String) {
         let mut row = vec![Value::UInt(id), Value::str(kind), table, std::mem::replace(&mut self.partitions, Value::Null), if access.is_empty() { Value::Null } else { Value::str(access) }];
         row.extend(key);
@@ -283,7 +284,5 @@ fn join(k: Join) -> &'static str {
     match k {
         Join::Inner => "inner",
         Join::Left => "left",
-        Join::Semi => "semi",
-        Join::Anti => "anti",
     }
 }

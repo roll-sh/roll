@@ -29,6 +29,10 @@ const MEANT: usize = READ / 2;
 /// A place for a whole packet is held so long at most, and for so long without a byte.
 const HURRY: Duration = Duration::from_secs(1);
 const SILENT: Duration = Duration::from_millis(300);
+/// After this long without a byte it is for nothing any more, until another comes.
+const STOPPED: Duration = Duration::from_secs(2);
+/// A client that sends nothing for so long in the middle of a packet is gone: `net_read_timeout`, unless it's set.
+pub(crate) const QUIET: Duration = Duration::from_secs(30);
 /// A command has longer to arrive by the time its bytes take at so many a second.
 const STEADY: f64 = 16384.0;
 /// Buffers larger than this aren't kept from one command to the next.
@@ -69,6 +73,8 @@ pub(crate) struct Input {
     place: Option<Box<Hold>>,
     /// The place is for all of it, until then. After that it is for what has arrived.
     lapses: Option<Instant>,
+    /// How long the client may send nothing in the middle of a packet.
+    pub quiet: Duration,
     /// What came that the database wasn't told of ([`crate::engine::Session::traffic`]).
     pub came: u64,
 }
@@ -187,23 +193,30 @@ impl Input {
     }
 
     /// Read what is there, by `until`. A client that stops, or is slow, doesn't keep a place for what it hasn't
-    /// sent: the others would wait for its line.
+    /// sent: the others would wait for its line. One that says nothing more keeps none, and is given up after `quiet`.
     async fn read(&mut self, until: Instant) -> Result<bool, Broken> {
-        while let Some(at) = self.lapses {
-            let silent = Instant::now() + SILENT;
-            let read = tokio::time::timeout_at(at.min(silent).min(until), self.more(false)).await;
-            if read.is_err() || Instant::now() >= at {
+        let began = Instant::now();
+        let until = if self.arrived() > 0 { until.min(began + self.quiet) } else { until };
+        loop {
+            let next = match (self.lapses, &self.place) {
+                (Some(at), _) => at.min(began + SILENT),
+                (None, Some(place)) if place.size() > 0 => began + STOPPED,
+                _ => until,
+            };
+            let read = tokio::time::timeout_at(next.min(until), self.more(false)).await;
+            if read.is_err() && Instant::now() >= until {
+                return Err(Broken::Gone);
+            }
+            let keeps = if read.is_err() && self.lapses.is_none() { 0 } else { self.arrived() };
+            if self.lapses.is_none_or(|at| read.is_err() || Instant::now() >= at) {
                 self.lapses = None;
-                let arrived = self.arrived();
-                self.place.iter_mut().for_each(|p| p.shrink_to(arrived));
+                self.place.iter_mut().for_each(|p| p.shrink_to(keeps));
             }
             if let Ok(read) = read {
+                self.has(keeps);
                 return read;
             }
         }
-        let read = tokio::time::timeout_at(until, self.more(false)).await.map_err(|_| Broken::Gone)?;
-        self.has(self.arrived());
-        read
     }
 
     /// The next payload, of at most `max` bytes, whole by `until`, or later if it is long and comes steadily.
@@ -415,7 +428,7 @@ impl Wire {
     pub fn new(io: Io, close: CancellationToken) -> Wire {
         let (r, w) = tokio::io::split(io);
         Wire {
-            input: Mutex::new(Input { r, raw: BytesMut::new(), plain: BytesMut::new(), packets: Packets::default(), frames: 0, compression: None, share: None, taken: 0, runs: 0, whole: [0; 2], place: None, lapses: None, came: 0 }),
+            input: Mutex::new(Input { r, raw: BytesMut::new(), plain: BytesMut::new(), packets: Packets::default(), frames: 0, compression: None, share: None, taken: 0, runs: 0, whole: [0; 2], place: None, lapses: None, quiet: QUIET, came: 0 }),
             output: Output { w, packets: Writer::default(), frames: 0, compression: None, framed: Vec::new(), patience: Duration::from_secs(60), link: Link::default(), close, gone: false, share: None, tenure: None, lost: false, unsent: 0, beside: 0, went: 0 },
         }
     }

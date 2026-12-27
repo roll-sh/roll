@@ -145,10 +145,8 @@ impl Session {
         // Nothing, until the accounts were read.
         let rights = Arc::new(Rights::fixed(Account { who: login.who(), ..Account::default() }.into(), &login.host));
         let mut vars = Vars::default();
-        if let Some(c) = Collation::by_id(login.collation) {
-            if c.charset().is_ascii_based() {
-                vars.set_names(c);
-            }
+        if let Some(c) = Collation::by_id(login.collation) && c.charset().is_ascii_based() {
+            vars.set_names(c);
         }
         let user_locks = UserLocks::new(engine.user_locks.clone(), login.connection_id, engine.room.clone());
         let kept = || Kept::new(engine.room.clone());
@@ -261,8 +259,8 @@ impl Session {
             if parsed.params > 0 {
                 return Err(Error::new(1064, "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '?' at line 1"));
             }
-            if parsed.next.is_some() && !self.login.options.multi_statements {
-                let rest = &sql[at + parsed.next.unwrap()..];
+            if let Some(next) = parsed.next && !self.login.options.multi_statements {
+                let rest = &sql[at + next..];
                 let near: String = String::from_utf8_lossy(rest).chars().take(80).collect();
                 return Err(Error::new(1064, format!("You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '{near}' at line 1")));
             }

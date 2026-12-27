@@ -587,7 +587,7 @@ impl<E: Engine> Node<E> {
 
 /// How a client's socket is set up: answers go out at once, and a client that vanished without a word
 /// (its machine or network gone) is noticed within two minutes, so that its locks and its transaction
-/// don't stay until `wait_timeout`. (While an answer is on its way: by [`crate::Link`].)
+/// don't stay until `wait_timeout`. (While an answer is on its way: by [`crate::Link`], within two and a half.)
 pub fn prepare_socket(socket: &tokio::net::TcpStream) {
     let _ = socket.set_nodelay(true);
     let keepalive = socket2::TcpKeepalive::new().with_time(Duration::from_secs(60)).with_interval(Duration::from_secs(15)).with_retries(4);

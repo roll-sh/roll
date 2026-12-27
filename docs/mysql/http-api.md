@@ -111,6 +111,7 @@ interface Database {
   parent_id: string | null;
   parent_at_ms: number | null;
   history_days: number;
+  history_ms: number | null;         // how far back it goes now, if less: its account's databases store as much with their history as its plan gives
   protected: boolean;
   size_bytes: number;                // its data when it was last used
   created_ms: number;
@@ -121,6 +122,7 @@ interface Database {
 
 interface DatabaseDetail extends Database {
   restorable_from_ms: number | null; // null: its history couldn't be read just now
+  shorter: { from_ms: number; history_ms: number } | null; // its history gets shorter then, to this: its account stores too much with it
   branches: number;
   users: User[];
 }
@@ -242,7 +244,10 @@ What limits a connection:
 - A connection that sends nothing for `wait_timeout` closes: 8 hours unless set. One that holds
   something meanwhile (a transaction, `LOCK TABLES`, `GET_LOCK`) closes after a day at most, however
   much more that is set to.
-- A client that vanished without closing its connection is noticed within about two minutes, and its locks and its
+- A client that falls silent in the middle of a packet is let go after `net_read_timeout`: 30 seconds unless set.
+  One that goes on sending, however slowly, has two minutes (`net_read_timeout` if that is more), and a second more
+  for every 16 KB.
+- A client that vanished without closing its connection is noticed within about two and a half minutes, and its locks and its
   transaction go with it: also when an answer was on its way to it. One that vanished in the middle of a long answer
   may take a few minutes, or `net_write_timeout` if that is less. A client that is there and reads slowly has all of
   `net_write_timeout`.
