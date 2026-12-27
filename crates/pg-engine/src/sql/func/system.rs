@@ -1440,6 +1440,15 @@ pub fn index_key_text(ctx: &ExecCtx, t: &crate::catalog::Table, e: &Def) -> Stri
     }
 }
 
+/// An operator class's name, qualified unless it is visible (get_opclass_name).
+fn opclass_shown(ctx: &ExecCtx, class: &crate::catalog::userobj::ClassInfo) -> String {
+    let cat = ctx.catalog();
+    match cat.opclass_visible(class, &ctx.search_path) {
+        true => quote_ident(&class.name),
+        false => format!("{}.{}", quote_ident(cat.schema_name(class.schema)), quote_ident(&class.name)),
+    }
+}
+
 /// CREATE INDEX statement text for an index (pg_get_indexdef). `pretty` prints the table
 /// unqualified when it is visible, and fewer parentheses.
 pub fn index_def(ctx: &ExecCtx, oid: u32, pretty: bool) -> Option<String> {
@@ -1517,18 +1526,8 @@ fn index_body(
                 && (!uc.default || opts)
                 && crate::catalog::system::opclass_name(c.opclass).is_none()
             {
-                // A made class: qualified unless visible (get_opclass_name).
-                let cat = ctx.catalog();
                 s.push(' ');
-                s.push_str(&if cat.opclass_visible(&uc, &ctx.search_path) {
-                    quote_ident(&uc.name)
-                } else {
-                    format!(
-                        "{}.{}",
-                        quote_ident(cat.schema_name(uc.schema)),
-                        quote_ident(&uc.name)
-                    )
-                });
+                s.push_str(&opclass_shown(ctx, &uc));
             }
             if opts {
                 // get_reloptions: values that read as identifiers stay bare.
@@ -3576,8 +3575,13 @@ fn pg_get_partkeydef(a: &[Value], c: &FnCtx) -> Result<Value> {
             {
                 s.push_str(&format!(" COLLATE {}", crate::types::collation::shown(&cat, &c.exec.search_path, coll)));
             }
-            if let Some(op) = &k.opclass {
-                s.push_str(&format!(" {op}"));
+            // (get_opclass_name: not the type's default one.)
+            let class = k.class_in(&cat, key.strategy);
+            if class != 0
+                && class != cat.default_opclass(key.strategy.class_method(), &k.ty)
+                && let Some(uc) = cat.opclass_info(class)
+            {
+                s.push_str(&format!(" {}", opclass_shown(c.exec, &uc)));
             }
             s
         })

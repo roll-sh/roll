@@ -959,6 +959,11 @@ pub fn opclass_accepts(intype: u32, ty: &DataType) -> bool {
         || matches!(ty, DataType::Bit(_)) && intype == 1562
 }
 
+/// The built-in operator class of access method `method` by its name.
+pub fn opclass_oid(method: u32, name: &str) -> Option<u32> {
+    OPCLASSES.iter().find(|c| c.2 == name && c.1 == method).map(|c| c.0)
+}
+
 /// Whether `opclass` is the default for its input type.
 pub fn opclass_name(oid: u32) -> Option<(&'static str, bool)> {
     OPCLASSES.iter().find(|c| c.0 == oid).map(|c| (c.2, c.6))
@@ -5376,12 +5381,9 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                         key.cols
                             .iter()
                             .map(|k| {
-                                o(match &k.opclass {
-                                    Some(n) => OPCLASSES
-                                        .iter()
-                                        .find(|c| c.2 == n.as_str() && c.1 == method)
-                                        .map_or(0, |c| c.0),
-                                    None => default_opclass(method, &k.ty),
+                                o(match k.class_in(cat, key.strategy) {
+                                    0 => cat.default_opclass(method, &k.ty),
+                                    class => class,
                                 })
                             })
                             // (One more, hash enum_ops, for a table left in the order before index key

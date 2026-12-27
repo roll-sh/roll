@@ -1126,9 +1126,25 @@ impl Ddl<'_, '_> {
         let newname = crate::catalog::truncate_ident(&s.newname);
         let may = self.may_rename(x.owner, Some(x.schema), what, &x.name)?;
         self.opc_conflict(family, &x, &newname, x.schema)?;
+        if !family {
+            self.rename_in_partition_keys(x.oid, &newname);
+        }
         self.opc_update(family, x.oid, |n, _, _| *n = newname)?;
         self.save()?;
         Ok(may.done(format!("ALTER {}", what.to_uppercase())))
+    }
+
+    /// The partition keys by operator class `class` have its name too: builds before `PartKeyCol::class` go by that.
+    fn rename_in_partition_keys(&mut self, class: u32, newname: &str) {
+        self.cat.pin_partition_classes();
+        let by = |t: &crate::catalog::Table| t.partkey.as_ref().is_some_and(|key| key.cols.iter().any(|k| k.class == class));
+        for t in self.cat.tables.values().filter(|t| by(t)).cloned().collect::<Vec<_>>() {
+            let mut t = (*t).clone();
+            for k in t.partkey.iter_mut().flat_map(|key| &mut key.cols).filter(|k| k.class == class) {
+                k.opclass = Some(newname.to_string());
+            }
+            self.cat.put_storage(t);
+        }
     }
 
     /// ALTER OPERATOR CLASS / FAMILY ... SET SCHEMA (AlterObjectNamespace_internal).

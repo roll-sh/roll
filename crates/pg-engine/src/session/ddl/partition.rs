@@ -158,7 +158,7 @@ impl Ddl<'_, '_> {
             let written = names(&pe.collation);
             let collation = crate::types::collation::named(&self.cat, self.search_path(), &written)?.or_else(|| written.last().cloned());
             let opclass = names(&pe.opclass).last().cloned();
-            let key = if !pe.name.is_empty() {
+            let mut key = if !pe.name.is_empty() {
                 let Some(i) = t.column_index(&pe.name) else {
                     if crate::exec::scan::SYS_COLS
                         .iter()
@@ -192,6 +192,7 @@ impl Ddl<'_, '_> {
                     ty: t.columns[i].ty.clone(),
                     collation,
                     opclass,
+                    class: 0,
                 }
             } else {
                 let node = pe.expr.as_deref().unwrap();
@@ -243,6 +244,7 @@ impl Ddl<'_, '_> {
                         ty: t.columns[i].ty.clone(),
                         collation,
                         opclass,
+                        class: 0,
                     },
                     None => {
                         // Generated columns are computed after rows are routed.
@@ -287,6 +289,7 @@ impl Ddl<'_, '_> {
                                 _ => None,
                             }),
                             opclass,
+                            class: 0,
                         }
                     }
                 }
@@ -314,8 +317,7 @@ impl Ddl<'_, '_> {
             // ResolveOpClass.
             let opc_parts = names(&pe.opclass);
             if !opc_parts.is_empty() {
-                let am = if strategy == PartStrategy::Hash { 405 } else { 403 };
-                let Some(c) = self.cat.find_opclass(am, &opc_parts, self.search_path())? else {
+                let Some(c) = self.cat.find_opclass(strategy.class_method(), &opc_parts, self.search_path())? else {
                     return Err(Error::new(
                         code::UNDEFINED_OBJECT,
                         format!(
@@ -338,6 +340,12 @@ impl Ddl<'_, '_> {
                         ),
                     ));
                 }
+                key.class = c.oid;
+            } else if let Some(c) = self.cat.opclasses.get(&self.cat.default_opclass(strategy.class_method(), &key.ty))
+                && self.cat.class_in_user_code(c)
+            {
+                // (A made default class, named here too: the type's may be another one later.)
+                (key.class, key.opclass) = (c.oid, Some(c.name.clone()));
             }
             // (Every btree class there is has been seen to; money, bit and tsvector have no hash one.)
             if (strategy == PartStrategy::Hash || !key_type_ok(&key.ty))
@@ -2166,13 +2174,7 @@ impl Ddl<'_, '_> {
 
     /// The operator the partition key column `k`, of type `ty`, is compared by for equality (0: none known).
     fn partkey_equality(&self, key: &PartKey, k: &crate::catalog::partition::PartKeyCol, ty: &DataType) -> u32 {
-        let am = if key.strategy == PartStrategy::Hash { 405 } else { 403 };
-        // (By its name alone the oldest made class is meant: `btree_support_function`.)
-        let by = k.opclass.as_ref().map_or(0, |n| {
-            let made = self.cat.opclasses.values().find(|c| c.method == am && &c.name == n).map(|c| c.oid);
-            made.or_else(|| crate::catalog::system::OPCLASSES.iter().find(|c| c.1 == am && c.2 == n).map(|c| c.0)).unwrap_or(0)
-        });
-        self.class_equality(am, by, ty)
+        self.class_equality(key.strategy.class_method(), k.class_in(&self.cat, key.strategy), ty)
     }
 
     /// DefineIndex: an exclusion constraint (`what`: or a key WITHOUT OVERLAPS) on a partitioned table compares each

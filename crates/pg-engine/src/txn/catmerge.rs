@@ -534,6 +534,7 @@ fn looked_at(mut base: Catalog, mut mine: Catalog, cur: &Catalog) -> Result<(Cat
         Ok(())
     }
     base.look_at_places();
+    mine.adopt_partition_classes(&base);
     mine.look_at_places();
     share(&mut base, cur)?;
     share(&mut mine, cur)?;

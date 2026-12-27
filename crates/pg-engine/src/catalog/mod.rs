@@ -2265,8 +2265,10 @@ impl SharedSet {
 }
 
 impl Catalog {
-    /// Name the partitioned tables whose rows go where a build before doesn't look (`partition_new_places`).
-    pub fn look_at_places(&mut self) {
+    /// Name the partitioned tables whose rows go where a build before doesn't look (`partition_new_places`), and write down
+    /// their keys' operator classes: the unclear ones (`pin_partition_classes`).
+    pub fn look_at_places(&mut self) -> Vec<(u32, String, usize)> {
+        let unclear = self.pin_partition_classes();
         let (places, not): (Vec<_>, Vec<_>) = self.tables.values().filter(|t| t.partkey.is_some()).partition(|t| partition::new_places(self, t));
         let [places, not] = [places, not].map(|ts| ts.iter().map(|t| t.oid).collect::<Vec<u32>>());
         self.partition_new_places.extend(places);
@@ -2275,6 +2277,7 @@ impl Catalog {
             self.partition_new_places.remove(oid);
         });
         self.places_checked = true;
+        unclear
     }
 }
 
