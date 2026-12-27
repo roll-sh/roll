@@ -6,6 +6,7 @@
 #[path = "compat/ours.rs"]
 mod ours;
 #[path = "compat/target.rs"]
+#[allow(dead_code)]
 mod target;
 
 use futures::StreamExt;
@@ -136,7 +137,7 @@ async fn answers(url: &str) -> String {
         let mut c = target::connect(url, &database).await.unwrap();
         let mut out = format!("== {what}\n");
         for sql in statements {
-            let reply = c.run(&sql, &[], true).await;
+            let reply = c.run(&sql, &[], true, false).await;
             let _ = writeln!(out, "> {}{}\n{}", sql.chars().take(110).collect::<String>(), if sql.len() > 110 { " …" } else { "" }, reply.text.trim_end());
         }
         c.leave().await;
