@@ -60,46 +60,97 @@ pub struct Perms {
 #[derive(Debug, Default)]
 pub struct Over(std::sync::atomic::AtomicU64);
 
-impl Clone for Over {
-    fn clone(&self) -> Over {
-        Over::from(self.get())
+/// A catalog as a statement is bound over it: its version, and whether the transaction had changes of its own in it
+/// (`TxnState::bound`). Versions only grow, whoever makes them; but one with changes of the transaction's own is taken back
+/// by a ROLLBACK or ROLLBACK TO (`Undone`), and is higher than what is read then.
+#[derive(Debug, Clone, Copy)]
+pub struct Bound {
+    pub version: u64,
+    pub own: bool,
+}
+
+/// The catalog versions that a session's transactions made and that were taken back: by ROLLBACK, ROLLBACK TO, a COMMIT that
+/// failed, or a PREPARE TRANSACTION, whose changes are others' from then on. Only what is bound over a version with a
+/// transaction's own changes (`Bound::own`) is looked up here: others' commits get versions in between.
+#[derive(Debug, Default)]
+pub struct Undone {
+    any: std::sync::atomic::AtomicBool,
+    /// Above the first, up to the second.
+    ranges: std::sync::Mutex<Vec<(u64, u64)>>,
+}
+
+impl Undone {
+    /// More than this aren't told apart: the oldest become one, with what lies between. (A plan as old as that is bound again.)
+    const MOST: usize = 64;
+
+    pub fn add(&self, above: u64, upto: u64) {
+        let mut r = self.ranges.lock().unwrap_or_else(|e| e.into_inner());
+        // (Back to an earlier savepoint, or the transaction's start: with what was taken back since.)
+        r.retain(|x| x.0 < above || x.1 > upto);
+        r.push((above, upto));
+        if r.len() > Self::MOST {
+            let first = r.remove(0);
+            r[0].0 = r[0].0.min(first.0);
+            r[0].1 = r[0].1.max(first.1);
+        }
+        self.any.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn has(&self, version: u64) -> bool {
+        self.any.load(std::sync::atomic::Ordering::Relaxed)
+            && self.ranges.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(above, upto)| above < version && version <= upto)
     }
 }
 
-impl From<u64> for Over {
-    fn from(v: u64) -> Over {
-        Over(v.into())
+impl Clone for Over {
+    fn clone(&self) -> Over {
+        Over(self.0.load(std::sync::atomic::Ordering::Relaxed).into())
+    }
+}
+
+impl From<Bound> for Over {
+    fn from(b: Bound) -> Over {
+        Over(Self::pack(b).into())
     }
 }
 
 impl Over {
-    fn get(&self) -> u64 {
-        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    fn pack(b: Bound) -> u64 {
+        b.version << 1 | b.own as u64
     }
-    fn raise(&self, v: u64) {
-        self.0.fetch_max(v, std::sync::atomic::Ordering::Relaxed);
+    fn get(&self) -> Bound {
+        let v = self.0.load(std::sync::atomic::Ordering::Relaxed);
+        Bound { version: v >> 1, own: v & 1 != 0 }
+    }
+    /// It stands over `b` too. (Several sessions may say so of a plan they share, of committed versions: the newest stays.)
+    fn set(&self, b: Bound) {
+        use std::sync::atomic::Ordering::Relaxed;
+        match b.own || self.get().own {
+            true => self.0.store(Self::pack(b), Relaxed),
+            false => _ = self.0.fetch_max(Self::pack(b), Relaxed),
+        }
     }
 }
 
 impl Perms {
-    /// Of a statement bound over the catalog of version `over`.
-    pub fn new(over: u64) -> Perms {
+    /// Of a statement bound over the catalog `over`.
+    pub fn new(over: Bound) -> Perms {
         Perms { over: over.into(), ..Default::default() }
     }
 
-    /// It was bound over the catalog of version `v` with a command's own changes, which has none.
-    pub fn bound_over(&self, v: u64) {
-        self.over.raise(v);
+    /// It was bound over catalog `b` with a command's own changes, which have no version; or it stays, over `b`, as it is.
+    pub fn bound_over(&self, b: Bound) {
+        self.over.set(b);
     }
 
     /// Whether what the statement was bound to is what its locks found: it was bound over the catalog
-    /// of the transaction's last lock, or the one it reads now. (What another session commits after that
-    /// changes no relation the transaction has locked. A higher version alone says nothing: it may be of
-    /// DDL that was undone.)
+    /// of the transaction's last lock, or a later one, that wasn't taken back since. (What another session commits
+    /// after that changes no relation the transaction has locked: it never makes a statement stale, nor does the
+    /// transaction's own catalog following it, which gives that a new version.)
     #[inline]
     pub fn current(&self, ctx: &ExecCtx) -> bool {
         let (over, txn) = (self.over.get(), ctx.txn.borrow());
-        over == txn.locked_at() || over == txn.catalog_version()
+        over.version >= txn.locked_at() && !(over.own && txn.undone.has(over.version))
     }
 
     /// Whether it changes a relation's rows.
@@ -555,10 +606,39 @@ pub fn check_row_security(perms: &Perms, ctx: &ExecCtx) -> Result<()> {
 /// new is the last, whatever others commit meanwhile. (Parse analysis and planning lock each relation
 /// before they read it; a plan made earlier is checked once AcquireExecutorLocks has its locks.)
 pub fn locked<T>(ctx: &ExecCtx, mut made: T, perms: impl Fn(&T) -> &Perms, mut again: impl FnMut(&ExecCtx) -> Result<T>) -> Result<T> {
+    let mut rounds = Rounds::default();
     while !lock(perms(&made), ctx)? {
+        rounds.again(ctx)?;
         made = if ctx.names_stale() { again(&ctx.resynced())? } else { again(ctx)? };
     }
     Ok(made)
+}
+
+/// How often a statement was bound again because its locks found another catalog than it was bound over. **Every loop
+/// around `lock` counts its rounds by one.**
+#[derive(Default)]
+pub struct Rounds {
+    over: Option<u64>,
+    n: u32,
+}
+
+impl Rounds {
+    /// Over one catalog this many are enough to know that no binding fits it.
+    const MOST: u32 = 8;
+
+    /// One more. A cancel, a timeout or the end of the session ends it here: the locks may be held already, so that nothing
+    /// waits where that is looked for. True: it is the second over the same catalog, where one is enough; what is kept for the
+    /// statement was taken for bound over it, and has to go.
+    pub fn again(&mut self, ctx: &ExecCtx) -> Result<bool> {
+        ctx.txn.borrow().check_cancel()?;
+        let now = Some(ctx.catalog_version());
+        self.n = if std::mem::replace(&mut self.over, now) == now { self.n + 1 } else { 1 };
+        match self.n {
+            1 => Ok(false),
+            n if n <= Self::MOST => Ok(true),
+            _ => Err(crate::error::internal("a statement bound again and again over the same catalog")),
+        }
+    }
 }
 
 /// `locked`'s step: lock the relations of a statement. False: it is to be bound again.
@@ -582,8 +662,8 @@ pub fn lock(perms: &Perms, ctx: &ExecCtx) -> Result<bool> {
     // Members of an inheritance tree are found before they are locked: one that another session took
     // out of it meanwhile, or dropped, is still the statement's (`recheck_child`).
     let now = ctx.catalog();
-    if perms.over.get() == planned.version && members_left(&planned, &now, perms) {
-        perms.over.raise(now.version);
+    if perms.over.get().version == planned.version && members_left(&planned, &now, perms) {
+        perms.over.set(ctx.bound(now.version));
         return Ok(true);
     }
     Ok(false)
