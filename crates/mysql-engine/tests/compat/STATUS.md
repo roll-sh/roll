@@ -11,12 +11,11 @@ In capitals: rows that are wrong.
 | applications | scripts | statements | cause | for example |
 | ---: | ---: | ---: | --- | --- |
 | 8 | 20 | 68 | answer: VALUES | apps/django: `SELECT VERSION(), @@sql_mode, @@default_storage_engine, @@sql_auto_is_null, @@lower_case_table_names, CONVERT_` |
-| 8 | 12 | 29 | column definitions: extra not_null, length of var_string | apps/jdbc: `SELECT @@session.transaction_isolation` |
+| 8 | 12 | 33 | column definitions: extra not_null, length of var_string | apps/jdbc: `SELECT @@session.transaction_isolation` |
 | 6 | 12 | 23 | column definitions: length of var_string | apps/django: `SELECT engine FROM information_schema.tables WHERE table_name = 'auth_permission' AND table_schema = DATABASE(` |
 | 6 | 7 | 8 | answer: no warning 1681 | apps/jdbc: `CREATE TABLE drivers_java.types (id INT AUTO_INCREMENT PRIMARY KEY, ti TINYINT, b1 TINYINT(1), sm SMALLINT, md` |
 | 5 | 10 | 36 | column definitions: length of var_string, type blob is var_string, type string is var_string | apps/nodeorms: `show columns from `k`` |
 | 5 | 8 | 13 | column definitions: extra no_default_value | apps/django: `SELECT kc.`constraint_name`, kc.`column_name`, kc.`referenced_table_name`, kc.`referenced_column_name`, c.`con` |
-| 5 | 6 | 10 | column definitions: extra not_null, length of longlong | apps/jdbc: `SELECT @@session.transaction_read_only` |
 | 4 | 9 | 31 | answer: HOW MANY ROWS | apps/pma: `SELECT `CHARACTER_SET_NAME` AS `Charset`, `DEFAULT_COLLATE_NAME` AS `Default collation`, `DESCRIPTION` AS `Des` |
 | 4 | 9 | 17 | column definitions: length of var_string, no binary, no no_default_value | apps/metabase: `SHOW TABLES` |
 | 4 | 8 | 18 | column definitions: extra binary | apps/django: `(SELECT `shopapp_item`.`id` AS `id` FROM `shopapp_item`) UNION (SELECT `shopapp_tag`.`id` AS `id` FROM `shopap` |
@@ -30,7 +29,7 @@ In capitals: rows that are wrong.
 | 3 | 3 | 9 | column definitions: extra auto_increment, extra multiple_key, extra part_key, … | apps/django: `SELECT `shopapp_item`.`id`, `shopapp_item`.`cat_id`, `shopapp_item`.`sku`, `shopapp_item`.`price`, `shopapp_it` |
 | 3 | 3 | 5 | column definitions: type var_string is blob | apps/django: `SELECT table_name, table_type, table_comment FROM information_schema.tables WHERE table_schema = DATABASE()` |
 | 3 | 3 | 3 | column definitions: extra binary, no auto_increment, no part_key, … | apps/drizzle: `with `sq` as (select `id` from `users`) select `id` from `sq`` |
-| 2 | 5 | 11 | column definitions: length of var_string, no no_default_value, table | apps/pma: `SHOW SESSION VARIABLES LIKE 'character_set_server'` |
+| 2 | 6 | 12 | column definitions: length of var_string, no no_default_value, table | apps/pma: `SHOW SESSION VARIABLES LIKE 'character_set_server'` |
 | 2 | 5 | 7 | column definitions: extra not_null | apps/pma: `SELECT CURRENT_USER()` |
 | 2 | 5 | 6 | answer: no warning 1287 | apps/pma: `SELECT @@have_profiling` |
 | 2 | 4 | 7 | column definitions: no no_default_value | apps/django: `SELECT table_collation FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'shopap` |
@@ -39,14 +38,13 @@ In capitals: rows that are wrong.
 | 2 | 2 | 34 | column definitions: length of var_string, no not_null, type blob is var_string, … | apps/tools: `show fields from `a`` |
 | 2 | 2 | 21 | column definitions: extra auto_increment, extra part_key, extra pri_key | apps/rails: `SELECT DISTINCT `authors`.`id` FROM `authors` LEFT OUTER JOIN `books` ON `books`.`author_id` = `authors`.`id` ` |
 | 2 | 2 | 5 | answer: affected rows, id or info | apps/nodeorms: `ALTER TABLE `Authors` CHANGE `ok` `ok` TINYINT(1) DEFAULT true` |
-| 2 | 2 | 4 | column definitions: extra not_null, length of longlong, length of var_string | apps/metabase: `SELECT @@max_allowed_packet,@@system_time_zone,@@time_zone,@@auto_increment_increment` |
 | 2 | 2 | 3 | column definitions: length of blob, length of var_string | apps/jdbc: `SELECT TABLE_SCHEMA AS TABLE_CAT, NULL AS TABLE_SCHEM, TABLE_NAME, CASE WHEN TABLE_TYPE = 'BASE TABLE' THEN CA` |
-| 1 | 10 | 14 | column definitions: type long is longlong | apps/pma: `SHOW WARNINGS` |
+| 1 | 11 | 16 | column definitions: type long is longlong | apps/pma: `SHOW WARNINGS` |
 | 1 | 7 | 12 | column definitions: type long_blob is blob | apps/laravel: `select kc.constraint_name as `name`, group_concat(kc.column_name order by kc.ordinal_position) as `columns`, k` |
 | 1 | 6 | 11 | column definitions: type medium_blob is blob | apps/tools: `CHECK TABLE `a`` |
+| 1 | 5 | 7 | column definitions: length of longlong | apps/wordpress: `SELECT t.*, tt.* FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id WHERE t.term_i` |
 | 1 | 5 | 6 | column definitions: extra no_default_value, length of blob, length of longlong | apps/drizzle: `select * from information_schema.columns where table_schema = 'drizzle' and table_name != '__drizzle_migration` |
 | 1 | 4 | 7 | column definitions: length of blob, length of var_string, no blob, … | apps/tools: `SHOW FUNCTION STATUS WHERE Db = 'tools'` |
-| 1 | 4 | 6 | column definitions: length of longlong | apps/wordpress: `SELECT t.*, tt.* FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id WHERE t.term_i` |
 | 1 | 2 | 5 | column definitions: extra blob, length of blob | apps/prisma: `SELECT TABLE_NAME AS view_name, VIEW_DEFINITION AS view_sql FROM INFORMATION_SCHEMA.VIEWS WHERE TABLE_SCHEMA =` |
 | 1 | 2 | 4 | column definitions: extra binary, type long is longlong | apps/metabase: `-- Metabase:: userID: 1 queryType: MBQL queryHash: bec01d898788574c57c7b37aa8638927e445bf123c98db3a445abfd2ad0` |
 | 1 | 2 | 3 | column definitions: extra binary, extra multiple_key, extra part_key | apps/wordpress: `SELECT comment_post_ID, COUNT(comment_ID) as num_comments FROM wp_comments WHERE comment_post_ID IN ( '6', '4'` |
@@ -138,6 +136,7 @@ In capitals: rows that are wrong.
 | 0 | 1 | 1 | column definitions: charset, length of datetime, length of json | ddl/programs_more: `CALL types(1.239, 'y', 'text', '2020-01-02 03:04:05.6789', 'abc', 5, '{"a": 1}')` |
 | 0 | 1 | 1 | column definitions: extra binary, extra part_key, extra pri_key | query/groups: `SELECT id, i, SUM(i) OVER (ORDER BY id), ROW_NUMBER() OVER (PARTITION BY k ORDER BY id), RANK() OVER w, LAG(i,` |
 | 0 | 1 | 1 | column definitions: extra binary, extra part_key, extra pri_key, … | query/groups: `SELECT id, SUM(i) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING), FIRST_VALUE(id) OVER (PARTITION` |
+| 0 | 1 | 1 | column definitions: extra binary, length of newdecimal | session/counts: `SELECT @@session.warning_count + 1 UNION SELECT 7` |
 | 0 | 1 | 1 | column definitions: extra binary, no part_key, table | query/subqueries: `SELECT * FROM (SELECT u, MAX(t) AS m FROM o GROUP BY u) d JOIN u ON u.id = d.u` |
 | 0 | 1 | 1 | column definitions: extra binary, table, type longlong is long | query/rollup: `SELECT y, c, SUM(n) FROM s GROUP BY y, c WITH ROLLUP HAVING GROUPING(c) = 1 ORDER BY GROUPING(y), y` |
 | 0 | 1 | 1 | column definitions: extra binary, type longlong is long | query/rollup: `SELECT y, SUM(n), RANK() OVER (ORDER BY SUM(n) DESC) FROM s GROUP BY y WITH ROLLUP ORDER BY 3` |
@@ -167,7 +166,7 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 2783 of 2870 answers right (371 of them with other column definitions). Areas: 3276 of 3371 answers right (171 of them with other column definitions).
+Applications: 2783 of 2870 answers right (362 of them with other column definitions). Areas: 3526 of 3621 answers right (175 of them with other column definitions).
 
 ### The programs themselves, on roll mysql
 
@@ -223,19 +222,20 @@ Two connections change the same rows in a fifth of the writes, since a row disap
 | apps/django | 422 | 430 | 43 |
 | apps/drizzle | 41 | 41 | 13 |
 | apps/gorm | 81 | 81 | 6 |
-| apps/jdbc | 89 | 95 | 18 |
+| apps/jdbc | 89 | 95 | 16 |
 | apps/laravel | 204 | 209 | 11 |
 | apps/metabase | 80 | 82 | 25 |
 | apps/nodeorms | 72 | 76 | 17 |
-| apps/pma | 257 | 283 | 56 |
-| apps/prisma | 188 | 188 | 23 |
-| apps/rails | 120 | 124 | 18 |
-| apps/sqlalchemy | 110 | 112 | 14 |
+| apps/pma | 257 | 283 | 54 |
+| apps/prisma | 188 | 188 | 21 |
+| apps/rails | 120 | 124 | 16 |
+| apps/sqlalchemy | 110 | 112 | 13 |
 | apps/tools | 332 | 351 | 36 |
 | apps/typeorm | 88 | 90 | 25 |
 | apps/wordpress | 699 | 708 | 66 |
 | basic/auto_increment | 40 | 40 | 0 |
 | basic/defaults | 37 | 40 | 1 |
+| basic/given_numbers | 151 | 151 | 0 |
 | basic/keys | 28 | 29 | 1 |
 | basic/prepared | 34 | 38 | 4 |
 | basic/tables | 49 | 49 | 1 |
@@ -264,6 +264,7 @@ Two connections change the same rows in a fifth of the writes, since a row disap
 | query/subqueries | 40 | 40 | 8 |
 | query/with_changes | 23 | 23 | 1 |
 | session/client_collations | 41 | 42 | 7 |
+| session/counts | 88 | 88 | 5 |
 | session/global_lock | 34 | 34 | 0 |
 | session/locked_programs | 32 | 33 | 3 |
 | session/processes | 29 | 31 | 2 |
@@ -275,8 +276,9 @@ Two connections change the same rows in a fifth of the writes, since a row disap
 | txn/implicit | 44 | 49 | 0 |
 | txn/locks | 91 | 92 | 0 |
 | txn/sessions | 50 | 50 | 0 |
-| txn/snapshots | 452 | 470 | 7 |
+| txn/snapshots | 452 | 470 | 6 |
 | txn/unchanged | 291 | 291 | 0 |
+| types/choices | 11 | 11 | 0 |
 | types/collations | 37 | 38 | 1 |
 | types/compare | 19 | 25 | 2 |
 | types/functions | 19 | 22 | 3 |
