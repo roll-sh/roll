@@ -129,6 +129,7 @@ fn depth_is_an_error_not_an_overflow() {
             ("SELECT ", "{x ", "1", "}"),
             ("SELECT ", "sum(1) OVER (ORDER BY ", "1", ")"),
             ("SELECT * FROM ", "(", "t", ")"),
+            ("SELECT * FROM ", "(", "t", " JOIN t)"),
             ("SELECT * FROM ", "(SELECT * FROM ", "t", ") x"),
             ("SELECT * FROM ", "t JOIN ", "t", " ON 1"),
             ("SELECT * FROM ", "{oj ", "t", "}"),
@@ -173,6 +174,11 @@ fn height_counts_on_both_sides() {
             assert_eq!(deep(300), Err(1436), "{open}…{close}");
             let (low, high) = (deep(50).unwrap(), deep(100).unwrap());
             assert!(low >= 50 && high >= low + 50, "{open}…{close}: {low}, {high}");
+        }
+        for (open, close) in [("(", " JOIN t)"), ("(t JOIN ", ")"), ("(", " LEFT JOIN t ON 1)"), ("(SELECT * FROM ", ") x")] {
+            let deep = |n: usize| parse(format!("SELECT * FROM {}t{}", open.repeat(n), close.repeat(n)).as_bytes(), &Mode::default()).map(|p| p.height).map_err(|e| e.code);
+            assert_eq!(deep(300), Err(1436), "{open}…{close}");
+            assert!(deep(60).unwrap() >= deep(30).unwrap() + 30, "{open}…{close}");
         }
     });
 }
