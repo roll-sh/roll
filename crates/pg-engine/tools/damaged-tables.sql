@@ -51,6 +51,8 @@
 --              of yours in a column definition list, XMLTABLE, JSON_TABLE or RETURNING), stored before
 --              cand/a369-4: it means whatever type has that name on the search_path of whoever uses it. Make
 --              it again (CREATE OR REPLACE VIEW, a new index, ALTER .. SET DEFAULT, ..).
+--   (Tables and other objects recorded as an extension's by mistake, which DROP EXTENSION would drop and pg_dump leaves out,
+--   aren't looked for here: extension-members.sql.)
 --   rights     a right on an object of any kind that doesn't come from its owner, through whomever: the owner's
 --              REVOKE doesn't reach it. (A column's right granted by who had the option on the whole table is one
 --              when that option is gone: PostgreSQL leaves those too.) Its grantor may not grant it (a GRANT made beside ALTER ... OWNER TO, or

@@ -50359,3 +50359,24 @@ Golden a371_copy_commit; logical_apply's test of CopyDone.
 **GRANT and REVOKE on the system schemas** (a369-0y, 2026-12-27). On information_schema and pg_catalog both start from initdb's rights (`acl::initial_acl`):
 PUBLIC's USAGE stays until it is revoked, and a revoke takes effect. A database where USAGE on one of them was granted to a role before this has stored that
 schema's rights without PUBLIC's: GRANT USAGE .. TO PUBLIC puts them back (golden `a369_system_schemas`).
+
+## What another session committed while CREATE EXTENSION ran was the extension's (agent 375, cand/a375-1, 2026-12-27; DATA LOSS)
+
+**What was wrong.** One session's tables, functions, types, any object, were members of an extension (pg_depend deptype 'e') that another session created at the time. DROP EXTENSION dropped them, tables with their rows; DROP TABLE refused
+("extension hstore requires it"); and pg_dump left them out without a word, rows too, as it does an extension's members. 12 of 12 rounds of ~30 tables beside CREATE EXTENSION hstore, 195 tables lost by DROP EXTENSION; 18.6: 0.
+
+**Cause.** `run_script` took for a script statement's objects what the transaction's catalog had after it and not before (`member_candidates`, twice). That was right while the catalog of a transaction with DDL stood still. Since such a
+transaction takes in what others commit at every statement and lock (`Txn::follow`), their new objects are in the difference too. PostgreSQL has no difference to take: each object's creation records it (recordDependencyOnCurrentExtension).
+Now what is in `Txn::catalog_base` is left out: the committed catalog the transaction last took in, so all others made is in it and nothing this transaction made. Looked at only if it moved during the statement. ALTER EXTENSION ... UPDATE
+runs the same code. What an event trigger makes during a script statement is still the extension's, as in 18.6.
+A difference of two catalogs of one transaction isn't what the statement did: ask the base as well. `event_trigger::any_new` is another such difference (the object ddl_command_end names for kinds without a rule of their own): not seen to go
+wrong (CREATE TABLE AS, ALTER TABLE, CREATE INDEX that waited beside others' commits name what 18.6 does), and only a report.
+
+**Databases that have it already.** `tools/extension-members.sql`, in each database, reads catalogs only: members in another schema than the extension's, and those of kinds no bundled extension makes, each with the `ALTER EXTENSION .. DROP ..` that lets it go
+(18.6's own way; the object stays as it is). Before any DROP EXTENSION, and before trusting a dump made since the extension was created. A function, type, view or operator in the extension's own schema can't be told from
+the extension's: its head says how to compare with a new database (`-v all=1`). No rows for a database with every bundled extension, here and on 18.6. An upgrade doesn't repair by itself: what somebody added with ALTER EXTENSION ... ADD looks the same.
+ALTER EXTENSION ... ADD / DROP takes a collation, a server, a foreign-data wrapper and an event trigger now, and a base type's array type goes with it (`ExecAlterExtensionContentsRecurse`): without them not all could be let go.
+
+**Open, older.** ALTER EXTENSION ... ADD / DROP doesn't ask who owns the object, for tables, functions and most kinds (18.6: 42501 "must be owner of .."); the kinds added here do. Array types of enums, domains, ranges and composites, and tables' row types,
+aren't members here (18.6 records them): only a count of pg_depend shows it.
+Tests: `an_extension_has_only_what_its_script_made` (tests/ddl_merge.rs), isolation spec roll-create-extension, golden a375_extension_members.
