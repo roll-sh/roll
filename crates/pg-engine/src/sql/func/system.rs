@@ -3536,6 +3536,7 @@ fn pg_get_partkeydef(a: &[Value], c: &FnCtx) -> Result<Value> {
     let Some(key) = &t.partkey else {
         return Ok(Value::Null);
     };
+    let c_path = &c.exec.search_path;
     let cols: Vec<String> = key
         .cols
         .iter()
@@ -3561,8 +3562,17 @@ fn pg_get_partkeydef(a: &[Value], c: &FnCtx) -> Result<Value> {
             {
                 s.push_str(&format!(" COLLATE {}", crate::types::collation::shown(&cat, &c.exec.search_path, coll)));
             }
+            // (get_opclass_name. A made class by its name alone: the oldest one, as the key's functions are found.)
             if let Some(op) = &k.opclass {
-                s.push_str(&format!(" {op}"));
+                let am = if key.strategy == crate::catalog::PartStrategy::Hash { 405 } else { 403 };
+                let made = cat.opclasses.values().find(|c| c.method == am && &c.name == op);
+                s.push(' ');
+                if let Some(c) = made
+                    && !cat.opclass_info(c.oid).is_none_or(|x| cat.opclass_visible(&x, c_path))
+                {
+                    s.push_str(&format!("{}.", quote_ident(cat.schema_name(c.schema))));
+                }
+                s.push_str(&quote_ident(op));
             }
             s
         })
