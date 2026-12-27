@@ -70,7 +70,11 @@ async fn wrong(s: &Server, of: String, statements: Vec<(String, bool)>) -> Vec<S
             // What was running when the process ended is what one wants to know.
             eprintln!("{of}: {}", sql.chars().take(90).collect::<String>());
         }
+        let began = std::time::Instant::now();
         let said = c.run(&sql).await;
+        if began.elapsed().as_secs() > 1 {
+            eprintln!("{:.1?}: {of}: {}", began.elapsed(), sql.chars().take(90).collect::<String>());
+        }
         let broke = said.lines().any(|l| l.starts_with("1105 ") || made && !sql.starts_with("CREATE") && l.starts_with("1436 ") && l.contains("the statement nests"));
         if sql.starts_with("CREATE") {
             made = said.lines().all(|l| l.starts_with("ok"));

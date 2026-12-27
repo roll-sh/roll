@@ -13,8 +13,10 @@ use mysql_types::Collation;
 use std::ops::Range;
 
 
-/// The highest column of a view that is taken into its reader.
+/// The highest column of a view that is taken into its reader; and of one whose rows are changed, which can't be a table
+/// of its own instead.
 const HIGHEST: usize = 128;
+const HIGHEST_CHANGED: usize = 1_000;
 /// The size of a column that would be too large. A view whose rows are changed can't be a table of its own instead: its
 /// other columns are there, and this one is refused to whoever reads it.
 const TOO_LARGE: usize = usize::MAX;
@@ -303,8 +305,8 @@ impl Binder<'_> {
             let copied = self.copied.unwrap_or(0) - before.unwrap_or(0);
             // (As large as its own text makes it is well: an index can serve conditions on it only here.)
             // Where rows are changed it can't be a table instead: then it may be as large as all of another's.
-            let most = if self.changing { LARGE } else { LARGEST };
-            let large = self.large || bound.as_ref().is_ok_and(|e| e.height() > HIGHEST || copied > most && e.nodes() > most);
+            let (most, highest) = if self.changing { (LARGE, HIGHEST_CHANGED) } else { (LARGEST, HIGHEST) };
+            let large = self.large || bound.as_ref().is_ok_and(|e| e.height() > highest || copied > most && e.nodes() > most);
             let (e, size) = match (large, self.changing) {
                 (false, _) => bound.map(|e| { let n = e.nodes(); (e, n) })?,
                 (true, false) => {
