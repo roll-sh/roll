@@ -1,0 +1,34 @@
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'COMMENT 'x'' at line 1"
+ok 0
+ok 0
+ok 0
+1146 42S02 "Table 'ask_rails.articles' doesn't exist"
+1146 42S02 "Table 'ask_rails.users' doesn't exist"
+1146 42S02 "Table 'ask_rails.articles' doesn't exist"
+1146 42S02 "Table 'ask_rails.articles' doesn't exist"
+1146 42S02 "Table 'ask_rails.articles' doesn't exist"
+1146 42S02 "Table 'ask_rails.articles' doesn't exist"
+1146 42S02 "Table 'ask_rails.articles' doesn't exist"
+1146 42S02 "Table 'ask_rails.articles' doesn't exist"
+1146 42S02 "Table 'ask_rails.articles' doesn't exist"
+1146 42S02 "Table 'ask_rails.articles' doesn't exist"
+1146 42S02 "Table 'ask_rails.articles' doesn't exist"
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+ok 0
+ok 0
+1146 42S02 "Table 'ask_rails.a' doesn't exist"
+ok 0
+1146 42S02 "Table 'ask_rails.a' doesn't exist"
+1146 42S02 "Table 'ask_rails.a' doesn't exist"

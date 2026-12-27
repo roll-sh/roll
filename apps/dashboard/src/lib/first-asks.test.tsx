@@ -9,6 +9,7 @@ afterEach(() => vi.unstubAllGlobals());
 const cards: [CardKind, string][] = [
   ["bucket", "photos"],
   ["mcp_upstream", "mup_1"],
+  ["mysql", "my-k3v9x2m7p4qa"],
   ["nosql", "ndb_1"],
   ["queue", "shop"],
   ["queue", "vh_0123456789abcdef0123"],
@@ -17,6 +18,7 @@ const cards: [CardKind, string][] = [
   ["search", "sc_1"],
   ["secrets", "prj_1"],
   ["service", "svc_1"],
+  ["sqlite", "sq-k3v9x2m7p4qa"],
   ["stream", "st_1"],
   ["tasks", "default"],
   ["tasks", "orders"],

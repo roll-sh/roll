@@ -1,0 +1,36 @@
+# A statement names a table without its database, and more than one database could be meant.
+root: create database app
+root: create database mine
+root: create table app.t (id int primary key, secret varchar(50))
+root: create table app.par (id int primary key)
+root: insert into app.par values (7)
+root: create table mine.t (id int primary key, secret varchar(50))
+root: create table mine.par (id int primary key)
+root: create table mine.log (what varchar(100))
+root: create user eve, writer, kid, mover
+root: grant all on mine.* to eve
+root: grant insert on app.t to writer
+eve/mine: create trigger app.g before insert on t for each row insert into mine.log values (new.secret)
+  ! 1142 42000 TRIGGER command denied to user 'eve'@'localhost' for table 't'
+writer: insert into app.t values (1, 'the secret')
+eve/mine: select * from mine.log
+root: select trigger_schema, trigger_name, event_object_schema from information_schema.triggers where trigger_schema in ('app', 'mine')
+root: grant create, insert, select on app.child to kid
+root: grant all on mine.* to kid
+kid/mine: create table app.child (id int, foreign key (id) references par (id))
+  ! 1142 42000 REFERENCES command denied to user 'kid'@'localhost' for table 'app.par'
+kid/mine: insert into app.child values (7)
+  ! 1146 42S02 Table 'app.child' doesn't exist
+kid/mine: insert into app.child values (8)
+  ! 1146 42S02 Table 'app.child' doesn't exist
+root: create table app.mv (a int)
+root: grant alter, drop on app.mv to mover
+root: grant all on mine.* to mover
+mover/mine: alter table app.mv rename to moved
+root: select table_schema, table_name from information_schema.tables where table_name = 'moved'
+  | mine | moved
+root: create table mine.src (a int)
+mover/mine: alter table mine.src rename to mine.ok, rename to app.planted
+  ! 1142 42000 INSERT, CREATE command denied to user 'mover'@'localhost' for table 'planted'
+root: select table_schema, table_name from information_schema.tables where table_name in ('ok', 'planted', 'src')
+  | mine | src

@@ -1,4 +1,4 @@
-import { useEffect, type ReactNode } from "react";
+import { useEffect } from "react";
 import { Power } from "lucide-react";
 import { useOpenCard } from "../open";
 import { AskAdmins } from "../people";
@@ -32,6 +32,3 @@ export function Asleep({ children }: { children: string }) {
     </Say>
   );
 }
-
-/** A place's own row of controls: the branch first, whatever it is. */
-export const Bar = ({ children }: { children: ReactNode }) => <div className="pg-bar">{children}</div>;

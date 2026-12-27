@@ -1,3 +1,4 @@
+import { Fragment } from "react";
 import { SentLines } from "@/components/sent-lines";
 import type { Names } from "@/lib/access-words";
 import { fieldLines, fieldsOf, seen, whole, word, type SentLine } from "@/lib/sent";
@@ -9,6 +10,9 @@ const update = (x: unknown) => {
   const o = x && typeof x === "object" && !Array.isArray(x) ? (x as Record<string, unknown>) : null;
   return !!o && Object.keys(o).length === 4 && [o.ref, o.action].every((v) => typeof v === "string" && whole(v)) && [o.old, o.new].every((v) => typeof v === "string" && /^[0-9a-f]+$/.test(v));
 };
+
+/** Whether `x` is one SQL statement that roll kept whole. */
+const statement = (x: unknown) => !!x && typeof x === "object" && !Array.isArray(x) && !("…" in x) && typeof (x as { sql?: unknown }).sql === "string" && whole((x as { sql: string }).sql);
 
 /**
  * What a request would do, readable: a push's ref updates as a list, SQL, CQL or a Redis command as
@@ -59,6 +63,19 @@ export function Args({ args, names, first = [] }: { args: unknown; names: Names;
       <>
         <pre className={`${BOX} whitespace-pre-wrap text-fg`}>{field === "command" ? (o.command as unknown[]).map(word).join(" ") : seen(o[field] as string)}</pre>
         {besides(field)}
+      </>
+    );
+  // roll sqlite's and roll mysql's queries may have several statements, each with its values.
+  if (Array.isArray(o.statements) && o.statements.length > 0 && o.statements.every(statement))
+    return (
+      <>
+        {(o.statements as { sql: string }[]).map(({ sql, ...rest }, i) => (
+          <Fragment key={i}>
+            <pre className={`${BOX} whitespace-pre-wrap text-fg`}>{seen(sql)}</pre>
+            {Object.keys(rest).length > 0 && <SentLines className="mt-2" lines={fieldsOf(rest, names.project)} />}
+          </Fragment>
+        ))}
+        {besides("statements")}
       </>
     );
   return lines(fieldLines(args, names.project));

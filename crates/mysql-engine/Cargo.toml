@@ -1,0 +1,36 @@
+[package]
+name = "mysql-engine"
+description = "roll mysql's engine: catalog, binder, planner, executor, DDL, information_schema"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+budget = { path = "../budget" }
+kv-store = { path = "../kv-store" }
+mysql-parser = { path = "../mysql-parser" }
+mysql-types = { path = "../mysql-types" }
+anyhow.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+bytes.workspace = true
+futures.workspace = true
+memchr.workspace = true
+roll-crypto.workspace = true
+serde = { workspace = true, features = ["rc"] }
+serde_json.workspace = true
+stacker.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+mysql-proto = { path = "../mysql-proto" }
+mysql-server = { path = "../mysql-server" }
+pg-storage = { path = "../pg-storage" }
+tenant-log = { path = "../tenant-log" }
+mysql_async.workspace = true
+object_store.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

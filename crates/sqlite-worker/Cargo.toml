@@ -1,0 +1,38 @@
+[package]
+name = "sqlite-worker"
+description = "SQLite in a confined process of its own, its files served by sqlite-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+budget = { path = "../budget" }
+sqlite-store = { path = "../sqlite-store" }
+bytes.workspace = true
+libc.workspace = true
+# Its sources: build.rs compiles them again, privately and with the options tenants need.
+libsqlite3-sys = { version = "0.38", features = ["bundled"] }
+parking_lot.workspace = true
+postcard.workspace = true
+# (`time`: 1.1.5 with `net` alone does not compile.)
+rustix = { workspace = true, features = ["net", "time"] }
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[build-dependencies]
+cc.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+futures.workspace = true
+# rolld's allocator: tests/allocator.rs.
+mimalloc.workspace = true
+object_store.workspace = true
+pg-storage.workspace = true
+rand.workspace = true
+rusqlite = { workspace = true, features = ["modern_sqlite", "serialize"] }
+serde_json.workspace = true
+tenant-log = { path = "../tenant-log" }

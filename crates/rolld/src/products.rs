@@ -1,6 +1,6 @@
 //! Which products this process runs (`ROLL_PRODUCTS`; docs/cloud/README.md, "Node settings").
 //!
-//! One set decides what starts: `--products` (default: every product), narrowed by the older
+//! One set decides what starts: `--products` (default: every released product), narrowed by the older
 //! switches, which are shorthands over it: `--no-storage`, `--no-queues`, `--no-nosql` and
 //! `--no-search` take one product out, and `--code-only`, `--queues-only`, `--nosql-only` and
 //! `--search-only` leave just one. A product
@@ -29,10 +29,15 @@ pub enum Product {
     Apps,
     Search,
     Packages,
+    Sqlite,
+    Mysql,
 }
 
 impl Product {
-    pub const ALL: [Product; 11] = [Product::Postgres, Product::Redis, Product::Streams, Product::Tasks, Product::Storage, Product::Nosql, Product::Queues, Product::Code, Product::Apps, Product::Search, Product::Packages];
+    pub const ALL: [Product; 13] = [Product::Postgres, Product::Redis, Product::Streams, Product::Tasks, Product::Storage, Product::Nosql, Product::Queues, Product::Code, Product::Apps, Product::Search, Product::Packages, Product::Sqlite, Product::Mysql];
+
+    /// Not released yet: only naming one starts it.
+    pub const UNRELEASED: [Product; 2] = [Product::Sqlite, Product::Mysql];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -47,6 +52,8 @@ impl Product {
             Product::Apps => "apps",
             Product::Search => "search",
             Product::Packages => "packages",
+            Product::Sqlite => "sqlite",
+            Product::Mysql => "mysql",
         }
     }
 
@@ -65,6 +72,8 @@ impl Product {
             Product::Apps => &["/v1/apps"],
             Product::Search => &["/v1/search", "/internal/search"],
             Product::Packages => &["/v1/packages", "/v2"],
+            Product::Sqlite => &["/v1/sqlite", "/internal/sqlite"],
+            Product::Mysql => &["/v1/mysql"],
         }
     }
 
@@ -102,8 +111,14 @@ pub struct Switches {
 pub struct Products(u16);
 
 impl Products {
+    #[cfg(test)]
     pub fn all() -> Products {
         Products::from_iter(Product::ALL)
+    }
+
+    /// What runs where nobody said: every released product.
+    pub fn released() -> Products {
+        Products::from_iter(Product::ALL.into_iter().filter(|p| !Product::UNRELEASED.contains(p)))
     }
 
     pub fn resolve(s: Switches) -> anyhow::Result<Products> {
@@ -118,7 +133,7 @@ impl Products {
             (Some(_), Some(p)) => anyhow::bail!("--{p}-only and ROLL_PRODUCTS (--products) can't both be set: ROLL_PRODUCTS={p} is the same"),
             (Some(list), None) => Products::from_iter(list.iter().copied()),
             (None, Some(p)) => Products::from_iter([*p]),
-            (None, None) => Products::all(),
+            (None, None) => Products::released(),
         };
         for (off, p) in [(s.no_storage, Product::Storage), (s.no_queues, Product::Queues), (s.no_nosql, Product::Nosql), (s.no_search, Product::Search)] {
             if off {
@@ -207,6 +222,7 @@ mod tests {
     #[test]
     fn the_old_switches_are_shorthands_over_one_set() {
         assert_eq!(resolve(Switches::default()).unwrap(), "postgres,redis,streams,tasks,storage,nosql,queues,code,apps,search,packages");
+        assert_eq!(resolve(Switches { products: Some(vec![Product::Mysql, Product::Sqlite]), ..Default::default() }).unwrap(), "sqlite,mysql", "naming them starts them");
         assert_eq!(resolve(Switches { products: Some(vec![Product::Code, Product::Redis]), ..Default::default() }).unwrap(), "redis,code");
         assert_eq!(resolve(Switches { no_storage: true, no_queues: true, ..Default::default() }).unwrap(), "postgres,redis,streams,tasks,nosql,code,apps,search,packages");
         assert_eq!(resolve(Switches { code_only: true, ..Default::default() }).unwrap(), "code");

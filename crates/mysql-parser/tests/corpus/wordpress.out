@@ -1,0 +1,40 @@
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+1146 42S02 "Table 'ask_wordpress.wp_options' doesn't exist"
+1146 42S02 "Table 'ask_wordpress.wp_options' doesn't exist"
+1146 42S02 "Table 'ask_wordpress.wp_options' doesn't exist"
+1146 42S02 "Table 'ask_wordpress.wp_options' doesn't exist"
+ok 0
+ok 0
+1146 42S02 "Table 'ask_wordpress.wp_posts' doesn't exist"
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '->posts AS p' at line 1"
+1146 42S02 "Table 'ask_wordpress.wp_terms' doesn't exist"
+1146 42S02 "Table 'ask_wordpress.wp_postmeta' doesn't exist"
+1146 42S02 "Table 'ask_wordpress.wp_posts' doesn't exist"
+1146 42S02 "Table 'ask_wordpress.wp_comments' doesn't exist"
+1146 42S02 "Table 'ask_wordpress.wp_options' doesn't exist"
+1146 42S02 "Table 'ask_wordpress.wp_users' doesn't exist"
+1146 42S02 "Table 'ask_wordpress.wp_options' doesn't exist"
+1146 42S02 "Table 'ask_wordpress.wp_postmeta' doesn't exist"
+1146 42S02 "Table 'ask_wordpress.wp_posts' doesn't exist"
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+1146 42S02 "Table 'ask_wordpress.wp_postmeta' doesn't exist"
+1146 42S02 "Table 'ask_wordpress.wp_comments' doesn't exist"
+1146 42S02 "Table 'ask_wordpress.wp_posts' doesn't exist"
+1146 42S02 "Table 'ask_wordpress.wp_users' doesn't exist"
+1146 42S02 "Table 'ask_wordpress.wp_woocommerce_sessions' doesn't exist"
+ok 0
+ok 0
+ok 0
+1295 HY000 "This command is not supported in the prepared statement protocol yet"
+ok 0

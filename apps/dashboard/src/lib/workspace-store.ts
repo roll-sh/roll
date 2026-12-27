@@ -21,7 +21,6 @@ import { setCards } from "./workspace-cards";
 import { applyLive } from "./workspace-live";
 import { noticeFailed } from "./notice";
 import {
-  createResource,
   askedAlone,
   freeSpot,
   KIND_BLURB,
@@ -250,7 +249,7 @@ async function makeOnce(projectId: string, kind: ResourceKind, name: string, lik
   if (lost) tell?.({ lost: false });
   for (let tries = 1; ; tries++) {
     try {
-      return { name, ...(await createResource(kind, name, projectId, like)) };
+      return { name, ...(await (await import("./make-resource")).createResource(kind, name, projectId, like)) };
     } catch (e) {
       const taken = (e as { status?: number }).status === 409 && /already exists|isn't free/.test(errorText(e));
       if (!(e instanceof NoAnswer) && !taken) throw e;

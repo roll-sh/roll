@@ -9,6 +9,7 @@
 //! in [`Handlers`]; the bytes the first node already read come first on it.
 
 use crate::Io;
+use crate::proxy_protocol::SkipHeader;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -16,14 +17,18 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use bytes::Bytes;
 use futures::future::BoxFuture;
+use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
 use roll_crypto::ring::hmac;
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::{Arc, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use std::task::{Context, Poll};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::TcpStream;
 use tracing::debug;
 
 /// The route on the internal API.
@@ -52,6 +57,78 @@ pub struct Hop {
     /// its way passes it on to the new owner, a bounded number of times.
     #[serde(default)]
     pub hops: u8,
+}
+
+impl Hop {
+    /// Its connections stay for days without a byte and hold something at the owner meanwhile (locks,
+    /// a transaction): neither end may miss that the other node is gone.
+    fn stays(&self) -> bool {
+        self.product == "mysql"
+    }
+}
+
+/// Notice within two minutes that the other end vanished without a word. (Not by `TCP_USER_TIMEOUT` when
+/// something is on its way: that also ends a connection whose client reads slowly, for whom the owner's
+/// answers wait here. The product has to look whether the other node still is.)
+fn keep_alive(tcp: &TcpStream) {
+    let often = socket2::TcpKeepalive::new().with_time(Duration::from_secs(60)).with_interval(Duration::from_secs(15)).with_retries(4);
+    if let Err(e) = socket2::SockRef::from(tcp).set_tcp_keepalive(&often) {
+        debug!(error = %e, "splice: a hop has no keepalive");
+    }
+}
+
+/// An upgraded connection with [`keep_alive`]: its socket is taken back out of the HTTP server, of
+/// either kind of listener. `false`: it is of neither, and goes unwatched.
+fn watched(up: Upgraded) -> (Box<dyn Io>, bool) {
+    use hyper_util::server::conn::auto::upgrade::downcast;
+    let up = match downcast::<TokioIo<SkipHeader<TcpStream>>>(up) {
+        Ok(parts) => {
+            let io = parts.io.into_inner();
+            keep_alive(io.get_ref());
+            return (Box::new(Ahead { first: parts.read_buf, io }), true);
+        }
+        Err(up) => up,
+    };
+    match downcast::<TokioIo<TcpStream>>(up) {
+        Ok(parts) => {
+            let io = parts.io.into_inner();
+            keep_alive(&io);
+            (Box::new(Ahead { first: parts.read_buf, io }), true)
+        }
+        Err(up) => {
+            debug!("splice: a hop's socket is of an unknown kind and has no keepalive");
+            (Box::new(TokioIo::new(up)), false)
+        }
+    }
+}
+
+/// A stream with bytes that were read from it already.
+struct Ahead<S> {
+    first: Bytes,
+    io: S,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Ahead<S> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, out: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        if self.first.is_empty() {
+            return Pin::new(&mut self.io).poll_read(cx, out);
+        }
+        let n = self.first.len().min(out.remaining());
+        out.put_slice(&self.first.split_to(n));
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Ahead<S> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, b)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
 }
 
 /// Signs and checks hops with the cluster secret (`ROLL_CLUSTER_SECRET`).
@@ -102,8 +179,11 @@ impl Signer {
 pub async fn connect(node: &str, signer: &Signer, hop: &Hop) -> io::Result<TokioIo<hyper::upgrade::Upgraded>> {
     let other = |e: &dyn std::fmt::Display| io::Error::other(format!("splice to {node}: {e}"));
     let authority = node.strip_prefix("http://").unwrap_or(node).split('/').next().unwrap_or_default().to_string();
-    let tcp = tokio::net::TcpStream::connect(&authority).await?;
+    let tcp = TcpStream::connect(&authority).await?;
     let _ = tcp.set_nodelay(true);
+    if hop.stays() {
+        keep_alive(&tcp);
+    }
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await.map_err(|e| other(&e))?;
     tokio::spawn(async move {
         if let Err(e) = conn.with_upgrades().await {
@@ -172,7 +252,10 @@ async fn accept(State(st): State<Arc<(Signer, Handlers)>>, mut req: Request) -> 
     let on = hyper::upgrade::on(&mut req);
     tokio::spawn(async move {
         match on.await {
-            Ok(up) => handler(Box::new(TokioIo::new(up)), hop).await,
+            Ok(up) => {
+                let io = if hop.stays() { watched(up).0 } else { Box::new(TokioIo::new(up)) };
+                handler(io, hop).await
+            }
             Err(e) => debug!(error = %e, "splice: upgrade failed"),
         }
     });
@@ -180,4 +263,59 @@ async fn accept(State(st): State<Arc<(Signer, Handlers)>>, mut req: Request) -> 
     resp.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
     resp.headers_mut().insert(header::UPGRADE, HeaderValue::from_static(PROTOCOL));
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+    use std::future::IntoFuture;
+    use tokio::net::TcpListener;
+
+    struct Skipping(TcpListener);
+
+    impl axum::serve::Listener for Skipping {
+        type Io = SkipHeader<TcpStream>;
+        type Addr = SocketAddr;
+        async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+            let (tcp, peer) = self.0.accept().await.unwrap();
+            (SkipHeader::new(tcp), peer)
+        }
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            self.0.local_addr()
+        }
+    }
+
+    /// The socket under a hop is found again behind rolld's listeners, and nothing sent on it is lost.
+    #[tokio::test]
+    async fn a_hop_that_stays_is_watched_at_the_owner() {
+        let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
+        let app = axum::Router::new().route("/", axum::routing::get(move |mut req: Request| async move {
+            let on = hyper::upgrade::on(&mut req);
+            tokio::spawn(async move {
+                let (mut io, found) = watched(on.await.unwrap());
+                let mut got = [0; 10];
+                io.read_exact(&mut got).await.unwrap();
+                io.write_all(b"back").await.unwrap();
+                tell.send((got, found)).unwrap();
+            });
+            (StatusCode::SWITCHING_PROTOCOLS, [(header::CONNECTION, "upgrade"), (header::UPGRADE, PROTOCOL)])
+        }));
+        let (a, b) = (TcpListener::bind("127.0.0.1:0").await.unwrap(), TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let addrs = [a.local_addr().unwrap(), b.local_addr().unwrap()];
+        tokio::spawn(axum::serve(Skipping(a), app.clone()).into_future());
+        tokio::spawn(axum::serve(b, app).into_future());
+        for addr in addrs {
+            let mut c = TcpStream::connect(addr).await.unwrap();
+            // The first bytes come with the request.
+            c.write_all(b"GET / HTTP/1.1\r\nhost: x\r\nconnection: upgrade\r\nupgrade: roll-splice\r\n\r\nfirst").await.unwrap();
+            let mut head = [0; 4096];
+            let n = c.read(&mut head).await.unwrap();
+            assert!(head[..n].starts_with(b"HTTP/1.1 101"));
+            c.write_all(b" then").await.unwrap();
+            assert_eq!(told.recv().await.unwrap(), (*b"first then", true));
+            c.read_exact(&mut head[..4]).await.unwrap();
+            assert_eq!(&head[..4], b"back");
+        }
+    }
 }

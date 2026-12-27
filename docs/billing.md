@@ -336,12 +336,29 @@ account is the owner's (`org_…` or `usr_…`); an owner the operator made for 
 and nothing is recorded. `check_spend` comes before each new upload session or cross-repository
 mount (`403 DENIED`, `spend_cap_reached`); pulls are never refused for spend.
 
+### roll sqlite and roll mysql (proposed)
+
+Neither reports to billing yet, and neither is on roll.sh. What they'd charge is proposed:
+
+| line | list price | what it costs roll (S3 Standard, us-east-1) |
+| --- | --- | --- |
+| stored | $0.25 per GB-month | $0.023, for about 2 GB kept a GB of data |
+| rows written | $1.00 per million | an upload of the node's log holds every commit of 50 ms and is $0.000005: $5.00 per million commits that are each alone in theirs, cents when databases share it |
+| rows read | $0.001 per million | CPU, and $0.0004 per 1,000 reads that miss the caches |
+| waking | nothing | $15 per million with one write |
+
+Lone commits lose money at $1.00 a million rows. The loss is bounded, since a node uploads at most 20
+times a second, about $260 a month. Usage counts commits and wake-ups by database and day
+(`GET /v1/{sqlite,mysql}/databases/{id}/usage`), so the prices are decided on real numbers.
+[docs/databases/README.md](databases/README.md) has the arithmetic.
+
 ### Products that plug in next
 
 Each reports `Usage` at its own list prices, through a `Feed` or `record`, and calls `check_spend`
 before paid work: storage (GB-months, requests, egress), apps (instance time, like machines),
-Postgres (compute time and storage), search, streams and queues, roll code's reviews (the model's
-tokens at list). roll code's per-owner billing (`/v1/code/owners/{owner}/billing`) moves onto the
+Postgres (compute time and storage), search, streams and queues, roll sqlite and roll mysql (storage, rows read, rows
+written: prices proposed, docs/databases/README.md "What it costs, and proposed prices"), roll code's
+reviews (the model's tokens at list). roll code's per-owner billing (`/v1/code/owners/{owner}/billing`) moves onto the
 account then.
 
 ## Stripe

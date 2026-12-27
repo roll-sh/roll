@@ -1,0 +1,36 @@
+generator client {
+  provider = "prisma-client-js"
+  output   = "./generated"
+}
+
+datasource db {
+  provider = "sqlite"
+}
+
+model User {
+  id      Int      @id @default(autoincrement())
+  email   String   @unique
+  visits  BigInt   @default(0)
+  balance Decimal  @default(0)
+  score   Float?
+  photo   Bytes?
+  meta    Json?
+  active  Boolean  @default(true)
+  born    DateTime @default(now())
+  posts   Post[]
+}
+
+model Post {
+  id       String @id @default(cuid())
+  title    String
+  author   User   @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  authorId Int
+  tags     Tag[]
+
+  @@index([authorId])
+}
+
+model Tag {
+  name  String @id
+  posts Post[]
+}

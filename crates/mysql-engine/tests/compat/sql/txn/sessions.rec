@@ -1,0 +1,146 @@
+>>> 1dde7535 s1 CREATE TABLE t (id INT PRIMARY KEY, v INT, KEY (v))
+  ok 0
+>>> 20c82720 s1 INSERT INTO t VALUES (1, 10), (5, 50), (10, 100)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 389f18f1 s1 BEGIN
+  ok 0
+>>> 1de6444a s1 SELECT * FROM t WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+  = id | v
+  1 | 10
+  rows 1
+>>> cee8ecfd s2 UPDATE t SET v = 11 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 1ee645dd s1 SELECT * FROM t WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+  = id | v
+  1 | 10
+  rows 1
+>>> 93ce2c7e s1 SELECT * FROM t WHERE id = 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+  = id | v
+  1 | 11
+  rows 1
+>>> 141a9314 s1 UPDATE t SET v = v + 1 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 1be64124 s1 SELECT * FROM t WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+  = id | v
+  1 | 12
+  rows 1
+>>> e80aaa22 s2 UPDATE t SET v = 0 WHERE id = 1
+  waits
+>>> 083a63e9 s1 COMMIT
+  ok 0
+>>> 8b7079fd s2 
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 15548429 s2 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+  = id | v
+  1 | 0
+  5 | 50
+  10 | 100
+  rows 3
+>>> 379f175e s1 BEGIN
+  ok 0
+>>> 813b7f54 s1 SELECT * FROM t WHERE id BETWEEN 2 AND 7 FOR UPDATE
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+  = id | v
+  5 | 50
+  rows 1
+>>> 30024378 s2 INSERT INTO t VALUES (6, 60)
+  waits
+>>> 0066b98e s3 SELECT * FROM t WHERE id = 5 FOR UPDATE NOWAIT
+  error 3572 HY000 Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+>>> 52e92e2a s3 SELECT * FROM t WHERE id > 1 ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+  = id | v
+  10 | 100
+  rows 1
+>>> dd529370 s1 ROLLBACK
+  ok 0
+>>> 8a70786a s2 
+  ok 1
+>>> d5f245af s2 SET innodb_lock_wait_timeout = 1
+  ok 0
+>>> 369f15cb s1 BEGIN
+  ok 0
+>>> 8b4845bd s1 DELETE FROM t WHERE id = 10
+  ok 1
+>>> d7bc0058 s2 UPDATE t SET v = 1 WHERE id = 10
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> de529503 s1 ROLLBACK
+  ok 0
+>>> 4adbb90f s2 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> e41a67e9 s2 START TRANSACTION
+  ok 0
+>>> f185d4e3 s2 SELECT COUNT(*) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  4
+  rows 1
+>>> 3e7ceb96 s1 INSERT INTO t VALUES (20, 200)
+  ok 1
+>>> f085d350 s2 SELECT COUNT(*) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  5
+  rows 1
+>>> 80f318b6 s2 COMMIT
+  ok 0
+>>> b211ff76 s1 START TRANSACTION READ ONLY
+  ok 0
+>>> afd11da6 s1 INSERT INTO t VALUES (21, 1)
+  error 1792 25006 Cannot execute statement in a READ ONLY transaction.
+>>> 073a6256 s1 COMMIT
+  ok 0
+>>> 359f1438 s1 BEGIN
+  ok 0
+>>> 4ba7ce10 s1 INSERT INTO t VALUES (30, 1)
+  ok 1
+>>> e16d8e12 s1 SAVEPOINT a
+  ok 0
+>>> 76e0bd37 s1 INSERT INTO t VALUES (31, 1)
+  ok 1
+>>> 80db8edc s1 INSERT INTO t VALUES (32, 1), (30, 2)
+  error 1062 23000 Duplicate entry '30' for key 't.PRIMARY'
+>>> c07e5e3e s1 ROLLBACK TO a
+  ok 0
+>>> c1980fb3 s1 ROLLBACK TO b
+  error 1305 42000 SAVEPOINT b does not exist
+>>> 37ce8c43 s1 RELEASE SAVEPOINT a
+  ok 0
+>>> 32435943 s1 CREATE TABLE commits (a INT)
+  ok 0
+>>> df529696 s1 ROLLBACK
+  ok 0
+>>> a67905c4 s1 SELECT * FROM t WHERE id >= 30 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+  = id | v
+  30 | 1
+  rows 1
+>>> 8ae0d9f9 s1 SET autocommit = 0
+  ok 0
+>>> 31f38c5f s1 DELETE FROM t WHERE id = 30
+  ok 1
+>>> bdd6889d s2 SELECT COUNT(*) FROM t WHERE id = 30
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  1
+  rows 1
+>>> 56ec9e5d s1 
+  left
+>>> bcd6870a s2 SELECT COUNT(*) FROM t WHERE id = 30
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  1
+  rows 1

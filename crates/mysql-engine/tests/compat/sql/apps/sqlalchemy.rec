@@ -1,0 +1,444 @@
+>>> 3776c51a s1 CREATE DATABASE `sqlalchemy`
+  ok 1
+>>> c83bbba8 s1 USE `sqlalchemy`
+  ok 0
+>>> e76b190c s1 SET NAMES utf8mb4
+  ok 0
+>>> 925a5239 s1 SET AUTOCOMMIT = 0
+  ok 0
+>>> e86b1a9f s1 SET NAMES utf8mb4
+  ok 0
+>>> f2cad7d3 s1 SELECT VERSION()
+# VERSION() var_string(24,31) charset 255 not_null
+  = VERSION()
+  8.4.13
+  rows 1
+>>> 8ae85fae s1 SELECT DATABASE()
+# DATABASE() var_string(256,31) charset 255
+  = DATABASE()
+  sqlalchemy
+  rows 1
+>>> 9e8270e3 s1 SELECT @@transaction_isolation
+# @@transaction_isolation var_string(87380,31) charset 255
+  = @@transaction_isolation
+  REPEATABLE-READ
+  rows 1
+>>> a93f3a2a s1 SELECT @@sql_mode
+# @@sql_mode var_string(87380,31) charset 255
+  = @@sql_mode
+  ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION
+  rows 1
+>>> 7f5c7ee2 s1 SELECT @@lower_case_table_names
+# @@lower_case_table_names longlong(21) charset 63 unsigned binary
+  = @@lower_case_table_names
+  0
+  rows 1
+>>> dd529370 s1 ROLLBACK
+  ok 0
+>>> 99b5e6ac s1 DESCRIBE `sqlalchemy`.`users`
+  error 1146 42S02 Table 'sqlalchemy.users' doesn't exist
+>>> 09744ed5 s1 DESCRIBE `sqlalchemy`.`posts`
+  error 1146 42S02 Table 'sqlalchemy.posts' doesn't exist
+>>> db5a94a6 s1 CREATE TABLE users ( id INTEGER NOT NULL AUTO_INCREMENT, name VARCHAR(50) NOT NULL COMMENT 'n', age 
+  ok 0
+  warning 1681 Integer display width is deprecated and will be removed in a future release.
+>>> c8067f4f s1 CREATE INDEX ix_name_age ON users (name, age)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> b8371bf2 s1 CREATE TABLE posts ( id BIGINT NOT NULL AUTO_INCREMENT, user_id INTEGER NOT NULL, title VARCHAR(80) 
+  ok 0
+>>> 083a63e9 s1 COMMIT
+  ok 0
+>>> de529503 s1 ROLLBACK
+  ok 0
+>>> 9ab5e83f s1 DESCRIBE `sqlalchemy`.`users`
+# Field var_string(256) charset 255
+# Type blob(67108860) charset 255 not_null blob binary no_default_value
+# Null var_string(12) charset 255 not_null
+# Key string(12) charset 255 not_null binary enum no_default_value
+# Default blob(262140) charset 255 blob binary
+# Extra var_string(1024) charset 255
+  = Field | Type | Null | Key | Default | Extra
+  id | int | NO | PRI | \N | auto_increment
+  name | varchar(50) | NO | UNI | \N | 
+  age | int | NO |  | 0 | 
+  j | json | YES |  | \N | 
+  at | datetime | YES |  | now() | DEFAULT_GENERATED
+  big | longtext | YES |  | \N | 
+  t | tinyint(1) | YES |  | \N | 
+  k | enum('a','b') | YES |  | \N | 
+  n | decimal(10,3) | YES |  | \N | 
+  f | float | YES |  | \N | 
+  lb | blob | YES |  | \N | 
+  rows 11
+>>> 08744d42 s1 DESCRIBE `sqlalchemy`.`posts`
+# Field var_string(256) charset 255
+# Type blob(67108860) charset 255 not_null blob binary no_default_value
+# Null var_string(12) charset 255 not_null
+# Key string(12) charset 255 not_null binary enum no_default_value
+# Default blob(262140) charset 255 blob binary
+# Extra var_string(1024) charset 255
+  = Field | Type | Null | Key | Default | Extra
+  id | bigint | NO | PRI | \N | auto_increment
+  user_id | int | NO | MUL | \N | 
+  title | varchar(80) | NO |  | \N | 
+  d | date | YES |  | \N | 
+  rows 4
+>>> 073a6256 s1 COMMIT
+  ok 0
+>>> df529696 s1 ROLLBACK
+  ok 0
+>>> 48af062d s1 CREATE VIEW v AS SELECT id, name FROM users
+  ok 0
+>>> 063a60c3 s1 COMMIT
+  ok 0
+>>> e0529829 s1 ROLLBACK
+  ok 0
+>>> e15299bc s1 ROLLBACK
+  ok 0
+>>> 538643f9 s1 SHOW schemas
+# Database var_string(256) charset 255 not_null binary no_default_value
+  = Database
+  information_schema
+  mysql
+  performance_schema
+  sqlalchemy
+  sys
+  test
+  rows 6
+>>> e2529b4f s1 ROLLBACK
+  ok 0
+>>> 3148caae s1 SHOW FULL TABLES FROM `sqlalchemy`
+# Tables_in_sqlalchemy var_string(256) charset 255 not_null binary no_default_value
+# Table_type string(44) charset 255 not_null binary enum no_default_value
+  = Tables_in_sqlalchemy | Table_type
+  posts | BASE TABLE
+  users | BASE TABLE
+  v | VIEW
+  rows 3
+>>> e3529ce2 s1 ROLLBACK
+  ok 0
+>>> 3248cc41 s1 SHOW FULL TABLES FROM `sqlalchemy`
+# Tables_in_sqlalchemy var_string(256) charset 255 not_null binary no_default_value
+# Table_type string(44) charset 255 not_null binary enum no_default_value
+  = Tables_in_sqlalchemy | Table_type
+  posts | BASE TABLE
+  users | BASE TABLE
+  v | VIEW
+  rows 3
+>>> e4529e75 s1 ROLLBACK
+  ok 0
+>>> 65b1bab9 s1 SHOW CREATE TABLE `v`
+# View var_string(256,31) charset 255 not_null
+# Create View var_string(4096,31) charset 255 not_null
+# character_set_client var_string(128,31) charset 255 not_null
+# collation_connection var_string(128,31) charset 255 not_null
+  = View | Create View | character_set_client | collation_connection
+  v | CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v` AS select `users`.`id` AS `id`,`users`.`name` AS `name` from `users` | utf8mb4 | utf8mb4_0900_ai_ci
+  rows 1
+>>> e552a008 s1 ROLLBACK
+  ok 0
+>>> 9bb5e9d2 s1 DESCRIBE `sqlalchemy`.`users`
+# Field var_string(256) charset 255
+# Type blob(67108860) charset 255 not_null blob binary no_default_value
+# Null var_string(12) charset 255 not_null
+# Key string(12) charset 255 not_null binary enum no_default_value
+# Default blob(262140) charset 255 blob binary
+# Extra var_string(1024) charset 255
+  = Field | Type | Null | Key | Default | Extra
+  id | int | NO | PRI | \N | auto_increment
+  name | varchar(50) | NO | UNI | \N | 
+  age | int | NO |  | 0 | 
+  j | json | YES |  | \N | 
+  at | datetime | YES |  | now() | DEFAULT_GENERATED
+  big | longtext | YES |  | \N | 
+  t | tinyint(1) | YES |  | \N | 
+  k | enum('a','b') | YES |  | \N | 
+  n | decimal(10,3) | YES |  | \N | 
+  f | float | YES |  | \N | 
+  lb | blob | YES |  | \N | 
+  rows 11
+>>> e652a19b s1 ROLLBACK
+  ok 0
+>>> d0cd6e34 s1 DESCRIBE `sqlalchemy`.`nope`
+  error 1146 42S02 Table 'sqlalchemy.nope' doesn't exist
+>>> 2f00df49 s1 ROLLBACK
+  ok 0
+>>> ef68bbef s1 SHOW CREATE TABLE `users`
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  users | CREATE TABLE `users` (\n  `id` int NOT NULL AUTO_INCREMENT,\n  `name` varchar(50) NOT NULL COMMENT 'n',\n  `age` int NOT NULL DEFAULT '0',\n  `j` json DEFAULT NULL,\n  `at` datetime DEFAULT (now()),\n  `big` longtext,\n  `t` tinyint(1) DEFAULT NULL,\n  `k` enum('a','b') DEFAULT NULL,\n  `n` decimal(10,3) DEFAULT NULL,\n  `f` float DEFAULT NULL,\n  `lb` blob,\n  PRIMARY KEY (`id`),\n  UNIQUE KEY `name` (`name`),\n  KEY `ix_name_age` (`name`,`age`),\n  CONSTRAINT `ck_age` CHECK ((`age` >= 0))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='people'
+  rows 1
+>>> 2e00ddb6 s1 ROLLBACK
+  ok 0
+>>> 2d00dc23 s1 ROLLBACK
+  ok 0
+>>> 2c00da90 s1 ROLLBACK
+  ok 0
+>>> 3300e595 s1 ROLLBACK
+  ok 0
+>>> 3200e402 s1 ROLLBACK
+  ok 0
+>>> 3100e26f s1 ROLLBACK
+  ok 0
+>>> 3000e0dc s1 ROLLBACK
+  ok 0
+>>> 3700ebe1 s1 ROLLBACK
+  ok 0
+>>> e1725642 s1 SHOW CREATE TABLE `posts`
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  posts | CREATE TABLE `posts` (\n  `id` bigint NOT NULL AUTO_INCREMENT,\n  `user_id` int NOT NULL,\n  `title` varchar(80) NOT NULL,\n  `d` date DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  KEY `user_id` (`user_id`),\n  CONSTRAINT `posts_ibfk_1` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 3600ea4e s1 ROLLBACK
+  ok 0
+>>> 35032752 s1 ROLLBACK
+  ok 0
+>>> 360328e5 s1 ROLLBACK
+  ok 0
+>>> 3303242c s1 ROLLBACK
+  ok 0
+>>> 340325bf s1 ROLLBACK
+  ok 0
+>>> 31032106 s1 ROLLBACK
+  ok 0
+>>> 32032299 s1 ROLLBACK
+  ok 0
+>>> e27257d5 s1 SHOW CREATE TABLE `posts`
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  posts | CREATE TABLE `posts` (\n  `id` bigint NOT NULL AUTO_INCREMENT,\n  `user_id` int NOT NULL,\n  `title` varchar(80) NOT NULL,\n  `d` date DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  KEY `user_id` (`user_id`),\n  CONSTRAINT `posts_ibfk_1` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> ee68ba5c s1 SHOW CREATE TABLE `users`
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  users | CREATE TABLE `users` (\n  `id` int NOT NULL AUTO_INCREMENT,\n  `name` varchar(50) NOT NULL COMMENT 'n',\n  `age` int NOT NULL DEFAULT '0',\n  `j` json DEFAULT NULL,\n  `at` datetime DEFAULT (now()),\n  `big` longtext,\n  `t` tinyint(1) DEFAULT NULL,\n  `k` enum('a','b') DEFAULT NULL,\n  `n` decimal(10,3) DEFAULT NULL,\n  `f` float DEFAULT NULL,\n  `lb` blob,\n  PRIMARY KEY (`id`),\n  UNIQUE KEY `name` (`name`),\n  KEY `ix_name_age` (`name`,`age`),\n  CONSTRAINT `ck_age` CHECK ((`age` >= 0))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='people'
+  rows 1
+>>> 64b1b926 s1 SHOW CREATE TABLE `v`
+# View var_string(256,31) charset 255 not_null
+# Create View var_string(4096,31) charset 255 not_null
+# character_set_client var_string(128,31) charset 255 not_null
+# collation_connection var_string(128,31) charset 255 not_null
+  = View | Create View | character_set_client | collation_connection
+  v | CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v` AS select `users`.`id` AS `id`,`users`.`name` AS `name` from `users` | utf8mb4 | utf8mb4_0900_ai_ci
+  rows 1
+>>> c4a4b75b s1 DESCRIBE `v`
+# Field var_string(256) charset 255
+# Type blob(67108860) charset 255 not_null blob binary no_default_value
+# Null var_string(12) charset 255 not_null
+# Key string(12) charset 255 not_null binary enum no_default_value
+# Default blob(262140) charset 255 blob binary
+# Extra var_string(1024) charset 255
+  = Field | Type | Null | Key | Default | Extra
+  id | int | NO |  | 0 | 
+  name | varchar(50) | NO |  | \N | 
+  rows 2
+>>> 2f031de0 s1 ROLLBACK
+  ok 0
+>>> e3b0312d s1 INSERT INTO users (name, age, j, big, t, k, n, f, lb) VALUES ('a', 3, '{\"x\": [1, null]}', NULL, NU
+  ok 1 id 1
+>>> 60fad4fd s1 INSERT INTO users (name, big, t, k, n, f, lb) VALUES ('b', NULL, NULL, NULL, NULL, NULL, NULL)
+  ok 1 id 2
+>>> a9920955 s1 INSERT INTO posts (user_id, title, d) VALUES (1, 'p', '2024-02-29')
+  ok 1 id 1
+>>> cdbe9d9e s1 INSERT INTO posts (user_id, title, d) VALUES (1, 'q', NULL)
+  ok 1 id 2
+>>> 053a5f30 s1 COMMIT
+  ok 0
+>>> 30031f73 s1 ROLLBACK
+  ok 0
+>>> a82de062 s1 SELECT users.id, users.name, users.age, users.j, users.at, users.big, users.t, users.k, users.n, use
+# id long(11) charset 63 not_null pri_key auto_increment part_key from sqlalchemy.users
+# name var_string(200) charset 255 not_null unique_key multiple_key no_default_value part_key from sqlalchemy.users
+# age long(11) charset 63 not_null part_key from sqlalchemy.users
+# j json(4294967295) charset 63 blob binary from sqlalchemy.users
+# at datetime(19) charset 63 binary from sqlalchemy.users
+# big blob(4294967295) charset 255 blob from sqlalchemy.users
+# t tiny(1) charset 63 from sqlalchemy.users
+# k string(4) charset 255 enum from sqlalchemy.users
+# n newdecimal(12,3) charset 63 from sqlalchemy.users
+# f float(12,31) charset 63 from sqlalchemy.users
+# lb blob(65535) charset 63 blob binary from sqlalchemy.users
+  = id | name | age | j | at | big | t | k | n | f | lb
+  1 | a | 3 | {"x": [1, null]} | 2026-01-01 00:00:00 | \N | \N | \N | 1.500 | 0.1 | 0x00ff
+  2 | b | 0 | \N | 2026-01-01 00:00:00 | \N | \N | \N | \N | \N | \N
+  rows 2
+>>> 94e1d3d3 s1 SELECT posts.user_id, posts.id, posts.title, posts.d FROM posts WHERE posts.user_id IN (1, 2)
+# user_id long(11) charset 63 not_null multiple_key no_default_value part_key from sqlalchemy.posts
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from sqlalchemy.posts
+# title var_string(320) charset 255 not_null no_default_value from sqlalchemy.posts
+# d date(10) charset 63 binary from sqlalchemy.posts
+  = user_id | id | title | d
+  1 | 1 | p | 2024-02-29
+  1 | 2 | q | \N
+  rows 2
+>>> a19a8c59 s1 SELECT users.id, users.name, users.age, users.j, users.at, users.big, users.t, users.k, users.n, use
+# id long(11) charset 63 not_null pri_key auto_increment part_key from sqlalchemy.users
+# name var_string(200) charset 255 not_null unique_key multiple_key no_default_value part_key from sqlalchemy.users
+# age long(11) charset 63 not_null part_key from sqlalchemy.users
+# j json(4294967295) charset 63 blob binary from sqlalchemy.users
+# at datetime(19) charset 63 binary from sqlalchemy.users
+# big blob(4294967295) charset 255 blob from sqlalchemy.users
+# t tiny(1) charset 63 from sqlalchemy.users
+# k string(4) charset 255 enum from sqlalchemy.users
+# n newdecimal(12,3) charset 63 from sqlalchemy.users
+# f float(12,31) charset 63 from sqlalchemy.users
+# lb blob(65535) charset 63 blob binary from sqlalchemy.users
+# id_1 longlong(20) charset 63 pri_key auto_increment part_key from sqlalchemy.posts_1 (posts.id)
+# user_id long(11) charset 63 multiple_key no_default_value part_key from sqlalchemy.posts_1 (posts.user_id)
+# title var_string(320) charset 255 no_default_value from sqlalchemy.posts_1 (posts.title)
+# d date(10) charset 63 binary from sqlalchemy.posts_1 (posts.d)
+  = id | name | age | j | at | big | t | k | n | f | lb | id_1 | user_id | title | d
+  1 | a | 3 | {"x": [1, null]} | 2026-01-01 00:00:00 | \N | \N | \N | 1.500 | 0.1 | 0x00ff | 1 | 1 | p | 2024-02-29
+  1 | a | 3 | {"x": [1, null]} | 2026-01-01 00:00:00 | \N | \N | \N | 1.500 | 0.1 | 0x00ff | 2 | 1 | q | \N
+  2 | b | 0 | \N | 2026-01-01 00:00:00 | \N | \N | \N | \N | \N | \N | \N | \N | \N | \N
+  rows 3
+>>> a41f05c1 s1 SELECT users.name, count(posts.id) AS count_1, row_number() OVER (ORDER BY users.id) AS anon_1 FROM 
+# name var_string(200) charset 255 not_null no_default_value from sqlalchemy.users
+# count_1 longlong(21) charset 63 not_null
+# anon_1 longlong(21) charset 63 not_null unsigned
+  = name | count_1 | anon_1
+  a | 2 | 1
+  b | 0 | 2
+  rows 2
+>>> 5508d2f3 s1 INSERT INTO users (name, age) VALUES ('a', 9) AS new ON DUPLICATE KEY UPDATE age = VALUES(age) + 1
+  ok 2 id 1
+  warning 1287 'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead
+>>> 08b531cf s1 SELECT users.id FROM users WHERE users.name LIKE 'b%'
+# id long(11) charset 63 not_null pri_key auto_increment part_key from sqlalchemy.users
+  = id
+  2
+  rows 1
+>>> dcc2f327 s1 UPDATE users SET age=(users.age + 1) WHERE users.name LIKE 'b%'
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 5fc2fe97 s1 SELECT users.id, users.name, users.age, users.j, users.at, users.big, users.t, users.k, users.n, use
+# id long(11) charset 63 not_null pri_key auto_increment part_key from sqlalchemy.users
+# name var_string(200) charset 255 not_null unique_key multiple_key no_default_value part_key from sqlalchemy.users
+# age long(11) charset 63 not_null part_key from sqlalchemy.users
+# j json(4294967295) charset 63 blob binary from sqlalchemy.users
+# at datetime(19) charset 63 binary from sqlalchemy.users
+# big blob(4294967295) charset 255 blob from sqlalchemy.users
+# t tiny(1) charset 63 from sqlalchemy.users
+# k string(4) charset 255 enum from sqlalchemy.users
+# n newdecimal(12,3) charset 63 from sqlalchemy.users
+# f float(12,31) charset 63 from sqlalchemy.users
+# lb blob(65535) charset 63 blob binary from sqlalchemy.users
+  = id | name | age | j | at | big | t | k | n | f | lb
+  1 | a | 10 | {"x": [1, null]} | 2026-01-01 00:00:00 | \N | \N | \N | 1.500 | 0.1 | 0x00ff
+  rows 1
+>>> 3d0aeb38 s1 SELECT posts.id, posts.user_id, posts.title, posts.d FROM posts WHERE 1 = posts.user_id
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from sqlalchemy.posts
+# user_id long(11) charset 63 not_null multiple_key no_default_value part_key from sqlalchemy.posts
+# title var_string(320) charset 255 not_null no_default_value from sqlalchemy.posts
+# d date(10) charset 63 binary from sqlalchemy.posts
+  = id | user_id | title | d
+  1 | 1 | p | 2024-02-29
+  2 | 1 | q | \N
+  rows 2
+>>> 2d4f2abd s1 DELETE FROM posts WHERE posts.id = 1
+  ok 1
+>>> 509ade7c s1 DELETE FROM posts WHERE posts.id = 2
+  ok 1
+>>> d29b110d s1 DELETE FROM users WHERE users.id = 1
+  ok 1
+>>> 0c3a6a35 s1 COMMIT
+  ok 0
+>>> 3d0333ea s1 ROLLBACK
+  ok 0
+>>> 1536f319 s1 SAVEPOINT sa_savepoint_1
+  ok 0
+>>> 7fee3ca2 s1 INSERT INTO users (name, big, t, k, n, f, lb) VALUES ('c', NULL, NULL, NULL, NULL, NULL, NULL)
+  ok 1 id 4
+>>> 39083dae s1 RELEASE SAVEPOINT sa_savepoint_1
+  ok 0
+>>> a2445e65 s1 SELECT users.id FROM users UNION SELECT posts.id FROM posts
+# id longlong(20) charset 63 not_null
+  = id
+  2
+  4
+  rows 2
+>>> fc3ff8b8 s1 WITH q AS (SELECT users.id AS id, users.name AS name, users.age AS age, users.j AS j, users.at AS at
+# id long(11) charset 63 not_null pri_key auto_increment part_key from sqlalchemy.q (users.id)
+  = id
+  4
+  rows 1
+>>> e7799881 s1 SELECT EXTRACT(year FROM users.at) AS anon_1, json_extract(users.j, '$.x') AS json_extract_1 FROM us
+# anon_1 longlong(5) charset 63 binary
+# json_extract_1 json(4294967292,31) charset 255 binary
+  = anon_1 | json_extract_1
+  2026 | \N
+  2026 | \N
+  rows 2
+>>> 3e03357d s1 ROLLBACK
+  ok 0
+>>> 3b056f5b s1 ROLLBACK
+  ok 0
+>>> c60287cc s1 DESCRIBE `sqlalchemy`.`alembic_version`
+  error 1146 42S02 Table 'sqlalchemy.alembic_version' doesn't exist
+>>> 0afc5e4c s1 CREATE TABLE alembic_version ( version_num VARCHAR(32) NOT NULL, CONSTRAINT alembic_version_pkc PRIM
+  ok 0
+>>> 8d29f471 s1 ALTER TABLE users ADD COLUMN nick VARCHAR(20) DEFAULT 'z'
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 951f0584 s1 ALTER TABLE users CHANGE nick nn VARCHAR(30) NOT NULL
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> f40da50e s1 CREATE INDEX ix_nn ON users (nn)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 905a0070 s1 DROP INDEX ix_nn ON users
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 99a4afb7 s1 ALTER TABLE users DROP COLUMN nn
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 651e8322 s1 ALTER TABLE posts ADD CONSTRAINT uq_t UNIQUE (title)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> c464a055 s1 ALTER TABLE posts DROP INDEX uq_t
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 0b3a68a2 s1 COMMIT
+  ok 0
+>>> 3a056dc8 s1 ROLLBACK
+  ok 0
+>>> 2156c1f3 s1 DESCRIBE `sqlalchemy`.`frame`
+  error 1146 42S02 Table 'sqlalchemy.frame' doesn't exist
+>>> f7c644c2 s1 CREATE TABLE frame ( `index` BIGINT, a BIGINT, b TEXT, c FLOAT(53) )
+  ok 0
+>>> e64057d3 s1 CREATE INDEX ix_frame_index ON frame (`index`)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 9226e265 s1 INSERT INTO frame (`index`, a, b, c) VALUES (0, 1, 'x', 1.5e0),(1, 2, NULL, 2.5e0)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 0a3a670f s1 COMMIT
+  ok 0
+>>> 3d057281 s1 ROLLBACK
+  ok 0
+>>> 9bb7dacd s1 DESCRIBE `sqlalchemy`.`SELECT * FROM frame`
+  error 1146 42S02 Table 'sqlalchemy.SELECT * FROM frame' doesn't exist
+>>> 58805d37 s1 SELECT * FROM frame
+# index longlong(20) charset 63 multiple_key part_key from sqlalchemy.frame
+# a longlong(20) charset 63 from sqlalchemy.frame
+# b blob(262140) charset 255 blob from sqlalchemy.frame
+# c double(22,31) charset 63 from sqlalchemy.frame
+  = index | a | b | c
+  0 | 1 | x | 1.5
+  1 | 2 | \N | 2.5
+  rows 2
+>>> 3c0570ee s1 ROLLBACK
+  ok 0
+>>> 07744baf s1 DESCRIBE `sqlalchemy`.`posts`
+# Field var_string(256) charset 255
+# Type blob(67108860) charset 255 not_null blob binary no_default_value
+# Null var_string(12) charset 255 not_null
+# Key string(12) charset 255 not_null binary enum no_default_value
+# Default blob(262140) charset 255 blob binary
+# Extra var_string(1024) charset 255
+  = Field | Type | Null | Key | Default | Extra
+  id | bigint | NO | PRI | \N | auto_increment
+  user_id | int | NO | MUL | \N | 
+  title | varchar(80) | NO |  | \N | 
+  d | date | YES |  | \N | 
+  rows 4
+>>> 1a3faa86 s1 DROP TABLE posts
+  ok 0
+>>> 093a657c s1 COMMIT
+  ok 0
+>>> 3f0575a7 s1 ROLLBACK
+  ok 0

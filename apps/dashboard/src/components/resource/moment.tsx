@@ -194,8 +194,8 @@ export function useMoment({ start, end }: Span) {
 
 type Props = {
   of: ReturnType<typeof useMoment>;
-  /** Whose numbers. */
-  path: string;
+  /** Whose numbers, where it has any. */
+  path?: string;
   /** Why it can't go back further. */
   before?: string;
   numbers?: OrNone<Series>;
@@ -236,7 +236,7 @@ export function Timeline({ of: { start, end, most, usual, window, now, from, to,
             range={window.range}
             to={window.to}
             most={most}
-            ahead={(r) => numbersAhead(path, { range: r })}
+            ahead={path === undefined ? undefined : (r) => numbersAhead(path, { range: r })}
             pick={({ range: r, to: until }) => {
               if (until === null) return go({ to: null, at: null }, true);
               const middle = Math.min(now, at + SPAN[r!] / 2);

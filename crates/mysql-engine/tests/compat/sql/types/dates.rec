@@ -1,0 +1,375 @@
+>>> bcd6e93e s1 CREATE TABLE d (id INT PRIMARY KEY AUTO_INCREMENT, d DATE, dt DATETIME, ts TIMESTAMP NULL)
+  ok 0
+>>> 14f91df8 s1 INSERT INTO d (d) VALUES ('2024-02-29x')
+  error 1292 22007 Incorrect date value: '2024-02-29x' for column 'd' at row 1
+>>> a5d73d3a s1 INSERT INTO d (dt) VALUES ('2024-02-29x')
+  error 1292 22007 Incorrect datetime value: '2024-02-29x' for column 'dt' at row 1
+>>> 5a7579b7 s1 INSERT INTO d (ts) VALUES ('2024-02-29x')
+  error 1292 22007 Incorrect datetime value: '2024-02-29x' for column 'ts' at row 1
+>>> 0697e81d s1 INSERT INTO d (d) VALUES ('2024-02-29 12x')
+  error 1292 22007 Incorrect date value: '2024-02-29 12x' for column 'd' at row 1
+>>> 00cf492f s1 INSERT INTO d (dt) VALUES ('2024-02-29 12x')
+  error 1292 22007 Incorrect datetime value: '2024-02-29 12x' for column 'dt' at row 1
+>>> 58776a50 s1 INSERT INTO d (ts) VALUES ('2024-02-29 12x')
+  error 1292 22007 Incorrect datetime value: '2024-02-29 12x' for column 'ts' at row 1
+>>> 9ca03011 s1 INSERT INTO d (d) VALUES ('2024-02-29 12:30:00.5x')
+  error 1292 22007 Incorrect date value: '2024-02-29 12:30:00.5x' for column 'd' at row 1
+>>> 0ecd9a23 s1 INSERT INTO d (dt) VALUES ('2024-02-29 12:30:00.5x')
+  error 1292 22007 Incorrect datetime value: '2024-02-29 12:30:00.5x' for column 'dt' at row 1
+>>> ead9d09c s1 INSERT INTO d (ts) VALUES ('2024-02-29 12:30:00.5x')
+  error 1292 22007 Incorrect datetime value: '2024-02-29 12:30:00.5x' for column 'ts' at row 1
+>>> 42af2d8a s1 INSERT INTO d (d) VALUES ('20240229x')
+  error 1292 22007 Incorrect date value: '20240229x' for column 'd' at row 1
+>>> 6b10aa9c s1 INSERT INTO d (dt) VALUES ('20240229x')
+  error 1292 22007 Incorrect datetime value: '20240229x' for column 'dt' at row 1
+>>> 80ef2919 s1 INSERT INTO d (ts) VALUES ('20240229x')
+  error 1292 22007 Incorrect datetime value: '20240229x' for column 'ts' at row 1
+>>> 087e87b2 s1 INSERT INTO d (d) VALUES ('2024-02-30x')
+  error 1292 22007 Incorrect date value: '2024-02-30x' for column 'd' at row 1
+>>> 52c14f74 s1 INSERT INTO d (dt) VALUES ('2024-02-30x')
+  error 1292 22007 Incorrect datetime value: '2024-02-30x' for column 'dt' at row 1
+>>> 23fcf04d s1 INSERT INTO d (ts) VALUES ('2024-02-30x')
+  error 1292 22007 Incorrect datetime value: '2024-02-30x' for column 'ts' at row 1
+>>> 6e607257 s1 INSERT INTO d (d) VALUES ('2024-02-29T12:00:00Z')
+  error 1292 22007 Incorrect date value: '2024-02-29T12:00:00Z' for column 'd' at row 1
+>>> 9be654ad s1 INSERT INTO d (dt) VALUES ('2024-02-29T12:00:00Z')
+  error 1292 22007 Incorrect datetime value: '2024-02-29T12:00:00Z' for column 'dt' at row 1
+>>> 7d03e7a2 s1 INSERT INTO d (ts) VALUES ('2024-02-29T12:00:00Z')
+  error 1292 22007 Incorrect datetime value: '2024-02-29T12:00:00Z' for column 'ts' at row 1
+>>> 5dacc5d1 s1 INSERT INTO d (d) VALUES ('2024-02-29 12:30:00+02:00')
+  ok 1 id 1
+  note 1292 Incorrect date value: '2024-02-29 12:30:00+02:00' for column 'd' at row 1
+>>> 9b2d7c8f s1 INSERT INTO d (dt) VALUES ('2024-02-29 12:30:00+02:00')
+  ok 1 id 2
+>>> 38a67026 s1 INSERT INTO d (ts) VALUES ('2024-02-29 12:30:00+02:00')
+  ok 1 id 3
+>>> 0f53cbea s1 INSERT INTO d (d) VALUES ('2024-02-29 12:30:00')
+  ok 1 id 4
+  note 1292 Incorrect date value: '2024-02-29 12:30:00' for column 'd' at row 1
+>>> 76abcf5c s1 INSERT INTO d (dt) VALUES ('2024-02-29 12:30:00')
+  ok 1 id 5
+>>> 8b02fb71 s1 INSERT INTO d (ts) VALUES ('2024-02-29 12:30:00')
+  ok 1 id 6
+>>> f478439e s1 INSERT INTO d (d) VALUES ('2024-02-29 23:59:59.9')
+  ok 1 id 7
+>>> a7c90b64 s1 INSERT INTO d (dt) VALUES ('2024-02-29 23:59:59.9')
+  ok 1 id 8
+>>> b7e18529 s1 INSERT INTO d (ts) VALUES ('2024-02-29 23:59:59.9')
+  ok 1 id 9
+>>> fc0d316d s1 INSERT INTO d (d) VALUES ('0000-00-00x')
+  error 1292 22007 Incorrect date value: '0000-00-00x' for column 'd' at row 1
+>>> 0fd8d7d7 s1 INSERT INTO d (dt) VALUES ('0000-00-00x')
+  error 1292 22007 Incorrect datetime value: '0000-00-00x' for column 'dt' at row 1
+>>> a3b51cb2 s1 INSERT INTO d (ts) VALUES ('0000-00-00x')
+  error 1292 22007 Incorrect datetime value: '0000-00-00x' for column 'ts' at row 1
+>>> 317799da s1 INSERT INTO d (d) VALUES (20240229123000)
+  ok 1 id 10
+  note 1292 Incorrect date value: '20240229123000' for column 'd' at row 1
+>>> d30cb91e s1 INSERT INTO d (d) VALUES (20240229123000.75)
+  ok 1 id 11
+  note 1292 Incorrect date value: '20240229123000.75' for column 'd' at row 1
+>>> 214cfbf9 s1 INSERT INTO d (d) VALUES (TIMESTAMP'2024-02-29 12:30:00.7')
+  ok 1 id 12
+  note 1292 Incorrect date value: '2024-02-29 12:30:01' for column 'd' at row 1
+>>> 8b9db94e s1 INSERT INTO d (d) VALUES (TIMESTAMP'2024-02-29 23:59:59.9')
+  ok 1 id 13
+>>> e91f5470 s1 INSERT IGNORE INTO d (d) VALUES ('2024-02-29x')
+  ok 1 id 14
+  warning 1265 Data truncated for column 'd' at row 1
+>>> 13968c22 s1 INSERT IGNORE INTO d (dt) VALUES ('2024-02-29x')
+  ok 1 id 15
+  warning 1265 Data truncated for column 'dt' at row 1
+>>> c551b53f s1 INSERT IGNORE INTO d (ts) VALUES ('2024-02-29x')
+  ok 1 id 16
+  warning 1265 Data truncated for column 'ts' at row 1
+>>> ee8d68e5 s1 INSERT IGNORE INTO d (d) VALUES ('2024-02-29 12x')
+  ok 1 id 17
+  warning 1265 Data truncated for column 'd' at row 1
+>>> 21adac87 s1 INSERT IGNORE INTO d (dt) VALUES ('2024-02-29 12x')
+  ok 1 id 18
+  warning 1265 Data truncated for column 'dt' at row 1
+>>> 58831228 s1 INSERT IGNORE INTO d (ts) VALUES ('2024-02-29 12x')
+  ok 1 id 19
+  warning 1265 Data truncated for column 'ts' at row 1
+>>> d78e0f29 s1 INSERT IGNORE INTO d (d) VALUES ('2024-02-29 12:30:00.5x')
+  ok 1 id 20
+  warning 1265 Data truncated for column 'd' at row 1
+>>> ce72572b s1 INSERT IGNORE INTO d (dt) VALUES ('2024-02-29 12:30:00.5x')
+  ok 1 id 21
+  warning 1265 Data truncated for column 'dt' at row 1
+>>> 78f4d6e4 s1 INSERT IGNORE INTO d (ts) VALUES ('2024-02-29 12:30:00.5x')
+  ok 1 id 22
+  warning 1265 Data truncated for column 'ts' at row 1
+>>> 60307dc2 s1 INSERT IGNORE INTO d (d) VALUES ('20240229x')
+  ok 1 id 23
+  warning 1265 Data truncated for column 'd' at row 1
+>>> 72c1d184 s1 INSERT IGNORE INTO d (dt) VALUES ('20240229x')
+  ok 1 id 24
+  warning 1265 Data truncated for column 'dt' at row 1
+>>> b6487401 s1 INSERT IGNORE INTO d (ts) VALUES ('20240229x')
+  ok 1 id 25
+  warning 1265 Data truncated for column 'ts' at row 1
+>>> 61f153da s1 INSERT IGNORE INTO d (d) VALUES ('2024-02-30x')
+  ok 1 id 26
+  warning 1264 Out of range value for column 'd' at row 1
+>>> 130b58cc s1 INSERT IGNORE INTO d (dt) VALUES ('2024-02-30x')
+  ok 1 id 27
+  warning 1264 Out of range value for column 'dt' at row 1
+>>> c2c50545 s1 INSERT IGNORE INTO d (ts) VALUES ('2024-02-30x')
+  ok 1 id 28
+  warning 1264 Out of range value for column 'ts' at row 1
+>>> ac94341f s1 INSERT IGNORE INTO d (d) VALUES ('2024-02-29T12:00:00Z')
+  ok 1 id 29
+  warning 1265 Data truncated for column 'd' at row 1
+>>> 085e34c5 s1 INSERT IGNORE INTO d (dt) VALUES ('2024-02-29T12:00:00Z')
+  ok 1 id 30
+  warning 1265 Data truncated for column 'dt' at row 1
+>>> 97122bda s1 INSERT IGNORE INTO d (ts) VALUES ('2024-02-29T12:00:00Z')
+  ok 1 id 31
+  warning 1265 Data truncated for column 'ts' at row 1
+>>> 6df29439 s1 INSERT IGNORE INTO d (d) VALUES ('2024-02-29 12:30:00+02:00')
+  ok 1 id 32
+  note 1265 Data truncated for column 'd' at row 1
+>>> 70685a47 s1 INSERT IGNORE INTO d (dt) VALUES ('2024-02-29 12:30:00+02:00')
+  ok 1 id 33
+>>> 9e5695fe s1 INSERT IGNORE INTO d (ts) VALUES ('2024-02-29 12:30:00+02:00')
+  ok 1 id 34
+>>> 6ec17392 s1 INSERT IGNORE INTO d (d) VALUES ('2024-02-29 12:30:00')
+  ok 1 id 35
+  note 1265 Data truncated for column 'd' at row 1
+>>> d7674534 s1 INSERT IGNORE INTO d (dt) VALUES ('2024-02-29 12:30:00')
+  ok 1 id 36
+>>> 74686d89 s1 INSERT IGNORE INTO d (ts) VALUES ('2024-02-29 12:30:00')
+  ok 1 id 37
+>>> 7e9291c6 s1 INSERT IGNORE INTO d (d) VALUES ('2024-02-29 23:59:59.9')
+  ok 1 id 38
+>>> bed64f3c s1 INSERT IGNORE INTO d (dt) VALUES ('2024-02-29 23:59:59.9')
+  ok 1 id 39
+>>> ea6b9761 s1 INSERT IGNORE INTO d (ts) VALUES ('2024-02-29 23:59:59.9')
+  ok 1 id 40
+>>> 123fa2f5 s1 INSERT IGNORE INTO d (d) VALUES ('0000-00-00x')
+  ok 1 id 41
+  warning 1264 Out of range value for column 'd' at row 1
+>>> 18af63cf s1 INSERT IGNORE INTO d (dt) VALUES ('0000-00-00x')
+  ok 1 id 42
+  warning 1264 Out of range value for column 'dt' at row 1
+>>> 3f80b62a s1 INSERT IGNORE INTO d (ts) VALUES ('0000-00-00x')
+  ok 1 id 43
+  warning 1264 Out of range value for column 'ts' at row 1
+>>> 430646d2 s1 INSERT IGNORE INTO d (d) VALUES (20240229123000)
+  ok 1 id 44
+  note 1265 Data truncated for column 'd' at row 1
+>>> fbbc9016 s1 INSERT IGNORE INTO d (d) VALUES (20240229123000.75)
+  ok 1 id 45
+  note 1265 Data truncated for column 'd' at row 1
+>>> 146c4ad1 s1 INSERT IGNORE INTO d (d) VALUES (TIMESTAMP'2024-02-29 12:30:00.7')
+  ok 1 id 46
+  note 1265 Data truncated for column 'd' at row 1
+>>> 0efee916 s1 INSERT IGNORE INTO d (d) VALUES (TIMESTAMP'2024-02-29 23:59:59.9')
+  ok 1 id 47
+>>> 65ad0171 s1 SET sql_mode = ''
+  ok 0
+>>> 15f91f8b s1 INSERT INTO d (d) VALUES ('2024-02-29x')
+  ok 1 id 48
+  warning 1265 Data truncated for column 'd' at row 1
+>>> a6d73ecd s1 INSERT INTO d (dt) VALUES ('2024-02-29x')
+  ok 1 id 49
+  warning 1265 Data truncated for column 'dt' at row 1
+>>> 59757824 s1 INSERT INTO d (ts) VALUES ('2024-02-29x')
+  ok 1 id 50
+  warning 1265 Data truncated for column 'ts' at row 1
+>>> 0597e68a s1 INSERT INTO d (d) VALUES ('2024-02-29 12x')
+  ok 1 id 51
+  warning 1265 Data truncated for column 'd' at row 1
+>>> ffcf479c s1 INSERT INTO d (dt) VALUES ('2024-02-29 12x')
+  ok 1 id 52
+  warning 1265 Data truncated for column 'dt' at row 1
+>>> 59776be3 s1 INSERT INTO d (ts) VALUES ('2024-02-29 12x')
+  ok 1 id 53
+  warning 1265 Data truncated for column 'ts' at row 1
+>>> 9ba02e7e s1 INSERT INTO d (d) VALUES ('2024-02-29 12:30:00.5x')
+  ok 1 id 54
+  warning 1265 Data truncated for column 'd' at row 1
+>>> 0dcd9890 s1 INSERT INTO d (dt) VALUES ('2024-02-29 12:30:00.5x')
+  ok 1 id 55
+  warning 1265 Data truncated for column 'dt' at row 1
+>>> ebd9d22f s1 INSERT INTO d (ts) VALUES ('2024-02-29 12:30:00.5x')
+  ok 1 id 56
+  warning 1265 Data truncated for column 'ts' at row 1
+>>> 43af2f1d s1 INSERT INTO d (d) VALUES ('20240229x')
+  ok 1 id 57
+  warning 1265 Data truncated for column 'd' at row 1
+>>> 6c10ac2f s1 INSERT INTO d (dt) VALUES ('20240229x')
+  ok 1 id 58
+  warning 1265 Data truncated for column 'dt' at row 1
+>>> 7fef2786 s1 INSERT INTO d (ts) VALUES ('20240229x')
+  ok 1 id 59
+  warning 1265 Data truncated for column 'ts' at row 1
+>>> 097e8945 s1 INSERT INTO d (d) VALUES ('2024-02-30x')
+  ok 1 id 60
+  warning 1264 Out of range value for column 'd' at row 1
+>>> 53c15107 s1 INSERT INTO d (dt) VALUES ('2024-02-30x')
+  ok 1 id 61
+  warning 1264 Out of range value for column 'dt' at row 1
+>>> 22fceeba s1 INSERT INTO d (ts) VALUES ('2024-02-30x')
+  ok 1 id 62
+  warning 1264 Out of range value for column 'ts' at row 1
+>>> 6d6070c4 s1 INSERT INTO d (d) VALUES ('2024-02-29T12:00:00Z')
+  ok 1 id 63
+  warning 1265 Data truncated for column 'd' at row 1
+>>> 9ae6531a s1 INSERT INTO d (dt) VALUES ('2024-02-29T12:00:00Z')
+  ok 1 id 64
+  warning 1265 Data truncated for column 'dt' at row 1
+>>> 7e03e935 s1 INSERT INTO d (ts) VALUES ('2024-02-29T12:00:00Z')
+  ok 1 id 65
+  warning 1265 Data truncated for column 'ts' at row 1
+>>> 5cacc43e s1 INSERT INTO d (d) VALUES ('2024-02-29 12:30:00+02:00')
+  ok 1 id 66
+  note 1265 Data truncated for column 'd' at row 1
+>>> 9a2d7afc s1 INSERT INTO d (dt) VALUES ('2024-02-29 12:30:00+02:00')
+  ok 1 id 67
+>>> 39a671b9 s1 INSERT INTO d (ts) VALUES ('2024-02-29 12:30:00+02:00')
+  ok 1 id 68
+>>> 1053cd7d s1 INSERT INTO d (d) VALUES ('2024-02-29 12:30:00')
+  ok 1 id 69
+  note 1265 Data truncated for column 'd' at row 1
+>>> 77abd0ef s1 INSERT INTO d (dt) VALUES ('2024-02-29 12:30:00')
+  ok 1 id 70
+>>> 8a02f9de s1 INSERT INTO d (ts) VALUES ('2024-02-29 12:30:00')
+  ok 1 id 71
+>>> f5784531 s1 INSERT INTO d (d) VALUES ('2024-02-29 23:59:59.9')
+  ok 1 id 72
+>>> a8c90cf7 s1 INSERT INTO d (dt) VALUES ('2024-02-29 23:59:59.9')
+  ok 1 id 73
+>>> b6e18396 s1 INSERT INTO d (ts) VALUES ('2024-02-29 23:59:59.9')
+  ok 1 id 74
+>>> fb0d2fda s1 INSERT INTO d (d) VALUES ('0000-00-00x')
+  ok 1 id 75
+  warning 1265 Data truncated for column 'd' at row 1
+>>> 0ed8d644 s1 INSERT INTO d (dt) VALUES ('0000-00-00x')
+  ok 1 id 76
+  warning 1265 Data truncated for column 'dt' at row 1
+>>> a4b51e45 s1 INSERT INTO d (ts) VALUES ('0000-00-00x')
+  ok 1 id 77
+  warning 1265 Data truncated for column 'ts' at row 1
+>>> 32779b6d s1 INSERT INTO d (d) VALUES (20240229123000)
+  ok 1 id 78
+  note 1265 Data truncated for column 'd' at row 1
+>>> d40cbab1 s1 INSERT INTO d (d) VALUES (20240229123000.75)
+  ok 1 id 79
+  note 1265 Data truncated for column 'd' at row 1
+>>> 204cfa66 s1 INSERT INTO d (d) VALUES (TIMESTAMP'2024-02-29 12:30:00.7')
+  ok 1 id 80
+  note 1265 Data truncated for column 'd' at row 1
+>>> 8c9dbae1 s1 INSERT INTO d (d) VALUES (TIMESTAMP'2024-02-29 23:59:59.9')
+  ok 1 id 81
+>>> 31e34859 s1 SELECT d, dt, ts FROM d ORDER BY id
+# d date(10) charset 63 binary from test.d
+# dt datetime(19) charset 63 binary from test.d
+# ts timestamp(19) charset 63 binary from test.d
+  = d | dt | ts
+  2024-02-29 | \N | \N
+  \N | 2024-02-29 10:30:00 | \N
+  \N | \N | 2024-02-29 10:30:00
+  2024-02-29 | \N | \N
+  \N | 2024-02-29 12:30:00 | \N
+  \N | \N | 2024-02-29 12:30:00
+  2024-03-01 | \N | \N
+  \N | 2024-03-01 00:00:00 | \N
+  \N | \N | 2024-03-01 00:00:00
+  2024-02-29 | \N | \N
+  2024-02-29 | \N | \N
+  2024-02-29 | \N | \N
+  2024-03-01 | \N | \N
+  2024-02-29 | \N | \N
+  \N | 2024-02-29 00:00:00 | \N
+  \N | \N | 2024-02-29 00:00:00
+  2024-02-29 | \N | \N
+  \N | 2024-02-29 12:00:00 | \N
+  \N | \N | 2024-02-29 12:00:00
+  2024-02-29 | \N | \N
+  \N | 2024-02-29 12:30:01 | \N
+  \N | \N | 2024-02-29 12:30:01
+  0000-00-00 | \N | \N
+  \N | 0000-00-00 00:00:00 | \N
+  \N | \N | 0000-00-00 00:00:00
+  0000-00-00 | \N | \N
+  \N | 0000-00-00 00:00:00 | \N
+  \N | \N | 0000-00-00 00:00:00
+  2024-02-29 | \N | \N
+  \N | 2024-02-29 12:00:00 | \N
+  \N | \N | 2024-02-29 12:00:00
+  2024-02-29 | \N | \N
+  \N | 2024-02-29 10:30:00 | \N
+  \N | \N | 2024-02-29 10:30:00
+  2024-02-29 | \N | \N
+  \N | 2024-02-29 12:30:00 | \N
+  \N | \N | 2024-02-29 12:30:00
+  2024-03-01 | \N | \N
+  \N | 2024-03-01 00:00:00 | \N
+  \N | \N | 2024-03-01 00:00:00
+  0000-00-00 | \N | \N
+  \N | 0000-00-00 00:00:00 | \N
+  \N | \N | 0000-00-00 00:00:00
+  2024-02-29 | \N | \N
+  2024-02-29 | \N | \N
+  2024-02-29 | \N | \N
+  2024-03-01 | \N | \N
+  2024-02-29 | \N | \N
+  \N | 2024-02-29 00:00:00 | \N
+  \N | \N | 2024-02-29 00:00:00
+  2024-02-29 | \N | \N
+  \N | 2024-02-29 12:00:00 | \N
+  \N | \N | 2024-02-29 12:00:00
+  2024-02-29 | \N | \N
+  \N | 2024-02-29 12:30:01 | \N
+  \N | \N | 2024-02-29 12:30:01
+  0000-00-00 | \N | \N
+  \N | 0000-00-00 00:00:00 | \N
+  \N | \N | 0000-00-00 00:00:00
+  0000-00-00 | \N | \N
+  \N | 0000-00-00 00:00:00 | \N
+  \N | \N | 0000-00-00 00:00:00
+  2024-02-29 | \N | \N
+  \N | 2024-02-29 12:00:00 | \N
+  \N | \N | 2024-02-29 12:00:00
+  2024-02-29 | \N | \N
+  \N | 2024-02-29 10:30:00 | \N
+  \N | \N | 2024-02-29 10:30:00
+  2024-02-29 | \N | \N
+  \N | 2024-02-29 12:30:00 | \N
+  \N | \N | 2024-02-29 12:30:00
+  2024-03-01 | \N | \N
+  \N | 2024-03-01 00:00:00 | \N
+  \N | \N | 2024-03-01 00:00:00
+  0000-00-00 | \N | \N
+  \N | 0000-00-00 00:00:00 | \N
+  \N | \N | 0000-00-00 00:00:00
+  2024-02-29 | \N | \N
+  2024-02-29 | \N | \N
+  2024-02-29 | \N | \N
+  2024-03-01 | \N | \N
+  rows 81
+>>> c11bc68c s1 SET sql_mode = DEFAULT
+  ok 0
+>>> b8df1431 s1 UPDATE d SET d = '2024-02-29x' WHERE id = 1
+  error 1292 22007 Incorrect date value: '2024-02-29x' for column 'd' at row 1
+>>> 318ead01 s1 UPDATE d SET d = '2024-02-29 01:02:03' WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  note 1292 Incorrect date value: '2024-02-29 01:02:03' for column 'd' at row 1
+>>> bd870359 s1 CREATE TABLE s (v VARCHAR(30))
+  ok 0
+>>> 5ba81331 s1 INSERT INTO s VALUES ('2024-02-29 12:30:00'), ('2024-02-29 12x')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 050cad01 s1 ALTER TABLE s MODIFY v DATE
+  error 1292 22007 Incorrect date value: '2024-02-29 12x' for column 'v' at row 2
+>>> fca3d825 s1 DELETE FROM s WHERE v LIKE '%x'
+  ok 1
+>>> 040cab6e s1 ALTER TABLE s MODIFY v DATE
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1292 Incorrect date value: '2024-02-29 12:30:00' for column 'v' at row 1
+>>> 63f8d9df s1 SELECT * FROM s
+# v date(10) charset 63 binary from test.s
+  = v
+  2024-02-29
+  rows 1

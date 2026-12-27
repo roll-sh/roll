@@ -106,6 +106,7 @@ search paths and prepared statements all rely on session state.
 | postgres | `pg:project:<id>`, `system:pg` | built, on roll's engine: a project's computes run on its owner, connections are spliced there ("Postgres on the fleet"); `pg:storage` meters storage; `system:pg` is designed |
 | redis | `redis:db:<id>`, `redis:db:<primary>#<replica>` | built: the owner serves RESP and REST; others splice connections to it; a replica is placed as a standby of its primary ("Redis on the fleet") |
 | nosql | `nosql:db:<id>` | the database's owner loads it; opens and manifest writes are fenced by compare-and-swap in S3 |
+| sqlite, mysql | `sqlite:db:<id>`, `mysql:db:<id>` | built, not run on the fleet yet (they wait for a security review): the owner opens the database, storage fences whoever had it before; purging and garbage collection on one node (`singleton:databases-housekeeping`) (docs/databases/README.md) |
 | streams | `stream:cluster:<id>` | a tenant's whole Kafka cluster on one owner (the stream SASL maps a key to); acknowledged once in the owner's write-ahead log in S3; per partition later (`crates/stream-broker/README.md`, "On the fleet") |
 | storage | `storage:meta` | built: one metadata log for the deployment, a hot standby following it (docs/storage/architecture.md, "Many nodes"); `storage:account:<id>` (a log per account) is designed there, not built |
 | queues | `mq:<vhost>/<queue>` (`#<n>` per partition after the first) | built: every node serves every client (stream clients too, as one virtual node) and forwards to each queue's owner over the internal RPC (no splice); logs in S3 Standard, fenced by put-if-absent (docs/queues/architecture.md, "Many nodes") |
@@ -146,6 +147,8 @@ search paths and prepared statements all rely on session state.
 | `<id>.redis.us-east-1.roll.sh:6379` (TLS), `https://<id>.redis.us-east-1.roll.sh` (REST) | Redis | DNS only |
 | `<id>.kafka.us-east-1.roll.sh:9092` (TLS + SASL), HTTPS REST on 443 | streams | DNS only |
 | `<id>.nosql.us-east-1.roll.sh:9042` (TLS), HTTPS Alternator on 443 | nosql | DNS only |
+| `https://<id>.sqlite.us-east-1.roll.sh` | roll sqlite: libSQL over HTTP and WebSocket (not served yet) | DNS only |
+| `<id>.mysql.us-east-1.roll.sh:3306` (MySQL's own TLS) | roll mysql (not served yet) | DNS only |
 | `https://<cluster>.search.us-east-1.roll.sh` | search: the Elasticsearch REST API (the label names the cluster) | DNS only |
 | `<vhost>.mq.us-east-1.roll.sh` 5671 AMQPS, 8883 MQTTS, 61614 STOMP TLS, 5551 streams (TLS), 443 web | queues: one hostname per vhost (below) | DNS only |
 | `tasks.us-east-1.roll.sh` | tasks API (`/v1/tasks`, every other Tasks server at `/t/<id>/v1/tasks`) | DNS only |
@@ -204,7 +207,8 @@ when `ROLL_EDGE=1` (without it rolld is unchanged).
   `roll-edge/src/cloudflare-origin-pull-ca.pem`, valid to 2029-11-01; `ROLL_EDGE_ORIGIN_PULL_CA`
   replaces it), and a request naming one of them on a connection that didn't show it gets 403,
   whatever the TLS server name was. DNS-only hostnames ask for no client certificate.
-- **Certificates**: two sets, so roll.sh and roll.site never share one: `roll.sh`, `api.roll.sh`,
+- **Certificates**: sets of their own, so roll.sh and roll.site never share one (`*.sqlite` and
+  `*.mysql` are in a third, `databases`): `roll.sh`, `api.roll.sh`,
   `git.roll.sh`, `tasks.us-east-1.roll.sh` and `*.{pg,redis,kafka,nosql,mq,search}.us-east-1.roll.sh`;
   and `*.roll.site`, `s3.us-east-1.roll.site`, `*.s3.us-east-1.roll.site`. Bucket names with
   dots aren't covered by the wildcard and use path style, as on S3. They're stored sealed under
@@ -244,7 +248,7 @@ when `ROLL_EDGE=1` (without it rolld is unchanged).
 - **Dev mode**: `ROLL_EDGE_CERT_DIR` serves its `<name>.crt`/`<name>.key` pairs (reloaded when
   they change) and writes a self-signed certificate for every edge name when it has none; origin
   pulls are off unless `ROLL_EDGE_ORIGIN_PULL=1`. Every listener's address is a setting
-  (`ROLL_EDGE_HTTPS`, `ROLL_EDGE_PG`, `ROLL_EDGE_REDIS`, `ROLL_EDGE_KAFKA`, `ROLL_EDGE_NOSQL`,
+  (`ROLL_EDGE_HTTPS`, `ROLL_EDGE_PG`, `ROLL_EDGE_REDIS`, `ROLL_EDGE_MYSQL`, `ROLL_EDGE_KAFKA`, `ROLL_EDGE_NOSQL`,
   `ROLL_EDGE_AMQPS`, `ROLL_EDGE_MQTTS`, `ROLL_EDGE_STOMPS`, `ROLL_EDGE_MQ_STREAM`; `0.0.0.0` and
   the public port by default), so a laptop can run it next to a local Postgres. `ROLL_EDGE_HTTP`
   (unset by default) adds plain HTTP: ACME HTTP-01 answers for roll apps' custom domains
@@ -749,7 +753,8 @@ header.
 ### Products
 
 `ROLL_PRODUCTS` (`--products`) is a comma list of `postgres`, `redis`, `streams`, `tasks`,
-`storage`, `nosql`, `queues`, `code` and `search`; unset, every product runs. The older switches are
+`storage`, `nosql`, `queues`, `code`, `apps`, `search`, `packages`, `sqlite` and `mysql`; unset, every
+product runs but `sqlite` and `mysql`, which aren't released: only naming them starts them. The older switches are
 shorthands over the same set: `--no-storage`, `--no-queues`, `--no-nosql` and `--no-search` take
 one out, and `--code-only`, `--queues-only`, `--nosql-only` and `--search-only` mean
 `ROLL_PRODUCTS=<that one>`
@@ -808,6 +813,8 @@ turns them into metrics without an API call from the node. Namespace `RollCloud`
 | `HandoffFailures` | Count | `service` | handoffs that timed out with requests in flight, whose release didn't reach the backend, or that a drain left behind |
 | `LeaseTakeovers` | Count | `service` | leases taken from a holder that never released them (it died or was cut off) |
 | `LeasesFenced` | Count | `service` | leases this node stopped using because it couldn't renew them in time |
+| `StoreWait` | Milliseconds | `service` | how long the oldest write of roll sqlite or roll mysql on this node has been waiting for object storage, once a minute (docs/databases/README.md, "What to watch") |
+| `GarbageStoppedHours` | Count | `service` | for how long some of their garbage hasn't been collected; 0 when all is well (docs/databases/garbage.md) |
 | `PreviewConverges`, `PreviewConvergeFailures` | Count | `service` | roll previews' converges on this node, and those that failed (retried with backoff) |
 | `McpUpstreamCalls`, `McpUpstreamToolErrors`, `McpUpstreamUnreachable`, `McpUpstreamLimited` | Count | `upstream` (its id, `mcpu_…`); `product` = `mcp` | the MCP gateway's calls of each upstream's tools on this node, and how they failed (docs/mcp.md, "Limits and health"); an upstream nothing called writes no line |
 | `PreviewScreenshots`, `PreviewScreenshotFailures` | Count | `service` | previews' screenshot runs kept, and those that failed (`roll_previews::Engine::stats`) |

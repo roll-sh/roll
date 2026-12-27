@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
+import type { Tables } from "../sql/host";
 import { differs } from "./differs";
-import type { Tables } from "./read";
 import { tablesOf } from "./tables";
 
 const of = (all: Record<string, string[]>, total = Object.keys(all).length): Tables => ({

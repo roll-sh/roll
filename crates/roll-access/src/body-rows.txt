@@ -61,6 +61,18 @@ POST /v1/tasks/publish | {"url": "https://example.com/hook", "queue": "mail"} | 
 POST /v1/tasks/batch | [{"topic": "orders"}, {"topic": "orders"}, {"queue": "mail", "url": "https://example.com"}] | write, write tasks-topic orders, write tasks-queue mail
 POST /v1/tasks/schedules | {"id": "daily", "cron": "0 9 * * *", "publish": {"topic": "orders"}} | write, write tasks-topic orders, write tasks-schedule daily
 PATCH /v1/tasks/schedules/daily | {"publish": {"queue": "mail", "url": "https://example.com"}} | write, write tasks-queue mail
+POST /v1/sqlite/databases | {"name": "shop", "protected": true} | admin, with write
+PATCH /v1/sqlite/databases/sq-k3v9x2m7p4qa | {"protected": true} | admin, with write
+PATCH /v1/sqlite/databases/sq-k3v9x2m7p4qa | {"name": "shop"} | write
+POST /v1/sqlite/databases/sq-k3v9x2m7p4qa/query | {"sql": "SELECT 1", "read_only": true} | read
+POST /v1/sqlite/databases/sq-k3v9x2m7p4qa/query | {"sql": "UPDATE users SET name = ?", "params": ["Ada"]} | write
+POST /v1/sqlite/databases/sq-k3v9x2m7p4qa/query | {"statements": [{"sql": "SELECT 1"}, {"sql": "DROP TABLE users"}]} | delete, with write
+POST /v1/mysql/databases | {"name": "shop", "protected": true} | admin, with write
+PATCH /v1/mysql/databases/my-k3v9x2m7p4qa | {"protected": true} | admin, with write
+PATCH /v1/mysql/databases/my-k3v9x2m7p4qa | {"name": "shop"} | write
+POST /v1/mysql/databases/my-k3v9x2m7p4qa/query | {"sql": "SELECT 1", "read_only": true} | read
+POST /v1/mysql/databases/my-k3v9x2m7p4qa/query | {"sql": "UPDATE users SET name = ?", "params": ["Ada"]} | write
+POST /v1/mysql/databases/my-k3v9x2m7p4qa/query | {"statements": [{"sql": "SELECT 1"}, {"sql": "TRUNCATE users"}]} | delete, with write
 POST /v1/apps/services | {"name": "web", "source": {"kind": "repo", "repo": "acme/web"}, "links": [{"kind": "redis", "ref": "rds_1"}], "run": {"push": [{"stream": "st_1", "topic": "orders"}]}} | deploy, reveal redis rds_1, read stream st_1, read repo acme/web
 POST /v1/apps/services | {"name": "web", "source": {"kind": "upload"}} | write
 POST /v1/apps/projects/prj_1/services | {"name": "worker", "source": {"kind": "repo", "repo": "acme/web"}, "build": {"submodule_repos": ["acme/lib"]}, "run": {"kind": "worker", "scale": {"stream": "st_1", "topic": "orders", "group": "worker"}}} | deploy, read stream st_1, read repo acme/web, read repo acme/lib

@@ -194,7 +194,8 @@ describe("what's made in a project", () => {
       told.push([new URL(input).pathname, new Headers(init?.headers).get("x-roll-project")]);
       return new Response(JSON.stringify({ id: "new_1", name: "x" }), { status: 201, headers: { "content-type": "application/json" } });
     });
-    const { CREATABLE, createResource } = await import("./workspace-resources");
+    const { CREATABLE } = await import("./workspace-resources");
+    const { createResource } = await import("./make-resource");
     // An app says it in its body.
     const kinds = CREATABLE.filter((k) => k !== "service");
     for (const kind of kinds) await createResource(kind, "x", "prj_a");

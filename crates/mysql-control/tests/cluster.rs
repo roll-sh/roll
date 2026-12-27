@@ -1,0 +1,180 @@
+//! roll mysql on two nodes in one process: a client that connects to either is served where its
+//! database is, and goes on there when the database moves.
+
+mod common;
+
+use common::{Node, Shared};
+use mysql_async::Conn;
+use mysql_async::prelude::Queryable;
+use roll_cluster::{Cluster, ClusterConfig, Memory, MemoryStore};
+use roll_edge::splice::{Handlers, Signer, router};
+use std::sync::Arc;
+use std::time::Duration;
+
+const SECRET: &str = "mysql cluster test secret";
+
+async fn join(shared: &Shared, store: &MemoryStore, name: &'static str) -> (Node, Arc<Cluster>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let backend = Box::new(Memory::new(store.clone()));
+    // (A busy machine that stands still for a second or two doesn't cost a node its leases.)
+    let (node_ttl, lease_ttl) = (Duration::from_secs(4), Duration::from_secs(6));
+    let cfg = ClusterConfig { node_ttl, lease_ttl, ..ClusterConfig::for_tests(name, url, SECRET.as_bytes().to_vec()) };
+    let cluster = tokio::task::spawn_blocking(move || Cluster::join(backend, cfg)).await.unwrap().unwrap();
+    let node = shared.node(name, Some(cluster.clone())).await;
+    let handlers = Handlers::default();
+    handlers.register(mysql_control::cluster::PRODUCT, node.front.handler());
+    let internal = mysql_control::api::router(node.mysql.clone())
+        .layer(axum::middleware::from_fn_with_state(cluster.clone(), roll_cluster::accept_forwarded))
+        .merge(router(Signer::new(SECRET).unwrap(), handlers))
+        .merge(mysql_control::api::internal_router(node.mysql.clone()));
+    tokio::spawn(async move { axum::serve(listener, internal).await });
+    (node, cluster)
+}
+
+async fn count(c: &mut Conn) -> i64 {
+    c.query_first("SELECT COUNT(*) FROM t").await.unwrap().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_of_any_node_is_served_by_the_owner_and_follows_its_database() {
+    let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).with_test_writer().try_init();
+    let (shared, store) = (Shared::new("mysql_cluster"), MemoryStore::new());
+    let (a, cluster_a) = join(&shared, &store, "node-a").await;
+    let (b, _cluster_b) = join(&shared, &store, "node-b").await;
+
+    let mut all: Vec<(String, Conn, bool)> = Vec::new();
+    // Until each node has one: where a database belongs is chance.
+    for i in 0..40 {
+        if i >= 6 && all.iter().any(|d| d.2) && all.iter().any(|d| !d.2) {
+            break;
+        }
+        let (id, url) = a.create(&format!("d{i}")).await;
+        let (mut on_a, mut on_b) = (a.connect(&url).await.unwrap(), b.connect(&url).await.unwrap());
+        on_a.query_drop("CREATE TABLE t (a INT)").await.unwrap();
+        on_b.query_drop("INSERT INTO t VALUES (1)").await.unwrap();
+        a.console(&id, "INSERT INTO t VALUES (2)").await;
+        b.console(&id, "INSERT INTO t VALUES (3)").await;
+        assert_eq!((count(&mut on_a).await, count(&mut on_b).await), (3, 3));
+        // (While its lease moves, the node it leaves still closes it.)
+        let on_one = async {
+            while a.engine.node.is_loaded(&id) == b.engine.node.is_loaded(&id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), on_one).await.expect("it is open on one node");
+        let on_a = a.engine.node.is_loaded(&id);
+        all.push((id, on_b, on_a));
+    }
+    assert!(all.iter().any(|d| d.2) && all.iter().any(|d| !d.2), "one node has them all");
+
+    // One that leaked ends them too, found on the node that doesn't serve the database. (In a transaction: a
+    // session that falls asleep is asked for its password anyway.)
+    let (id, url) = a.create("leaked").await;
+    let mut thief = a.connect(&url).await.unwrap();
+    thief.query_drop("BEGIN").await.unwrap();
+    thief.query_drop("CREATE TEMPORARY TABLE mine (a INT)").await.unwrap();
+    let other = if a.engine.node.is_loaded(&id) { &b } else { &a };
+    let password = url.split(':').nth(2).unwrap().split('@').next().unwrap();
+    assert_eq!(other.mysql.revoke_leaked(password).unwrap().as_deref(), Some(id.as_str()));
+    let ended = async { while thief.query_drop("DO 1").await.is_ok() { tokio::time::sleep(Duration::from_millis(20)).await } };
+    tokio::time::timeout(Duration::from_secs(5), ended).await.expect("the thief's connection ends");
+    assert!(a.connect(&url).await.is_err());
+
+    // A new password ends the connections of the old one, whichever node they came in through.
+    let (id, url) = a.create("rotated").await;
+    let (mut on_a, mut on_b) = (a.connect(&url).await.unwrap(), b.connect(&url).await.unwrap());
+    let r = tower::ServiceExt::oneshot(mysql_control::api::router(a.mysql.clone()), axum::extract::Request::post(format!("/v1/mysql/databases/{id}/users/app/password")).body(axum::body::Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(r.status(), 200);
+    for client in [&mut on_a, &mut on_b] {
+        // (One that was on its way already may be answered.)
+        let ended = async { while client.query_drop("DO 1").await.is_ok() {} };
+        tokio::time::timeout(Duration::from_secs(5), ended).await.expect("its connection ends");
+    }
+
+    // `a` leaves: its databases go to `b`, and the clients that came through `b` notice nothing.
+    tokio::time::timeout(Duration::from_secs(30), cluster_a.drain(Duration::from_secs(15))).await.unwrap();
+    for (id, client, _) in &mut all {
+        assert_eq!(count(client).await, 3);
+        assert!(b.engine.node.is_loaded(id));
+    }
+}
+
+/// A restore runs on one node, and another has the old data open: its lease went there in the middle of it.
+/// That node only reads, so storage doesn't tell it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_with_the_data_of_before_a_restore_lets_go_of_it() {
+    // (Without a cluster each of them believes that it owns the database.)
+    let shared = Shared::new("mysql_restored");
+    let (a, b) = (shared.node("node-a", None).await, shared.node("node-b", None).await);
+    let (id, url) = b.create("shop").await;
+    let (mut asleep, mut busy) = (b.connect(&url).await.unwrap(), b.connect(&url).await.unwrap());
+    asleep.query_drop("CREATE TABLE t (a INT)").await.unwrap();
+    asleep.query_drop("INSERT INTO t VALUES (1)").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let before = code_sql::now_ms();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    asleep.query_drop("INSERT INTO t VALUES (2)").await.unwrap();
+    // One of them never falls silent, and one does.
+    let reads = tokio::spawn(async move {
+        while matches!(busy.query_first::<i64, _>("SELECT COUNT(*) FROM t").await, Ok(Some(2))) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    a.ok("POST", &format!("/v1/mysql/databases/{id}/restore"), serde_json::json!({ "at_ms": before })).await;
+    tokio::time::timeout(Duration::from_secs(5), reads).await.expect("who never falls silent reads the old rows no more").unwrap();
+    assert_eq!(count(&mut asleep).await, 1);
+    assert_eq!(b.console(&id, "SELECT COUNT(*) FROM t").await[0][0], 1);
+}
+
+/// A node that is cut off still takes a database for its own, which another one has by now. The first write is the new
+/// one's: the old node's is refused, though it had the database open first. And a database that nobody had is only read
+/// by a client that only reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_node_that_takes_over_writes_and_the_one_before_doesnt() {
+    // (Cut off: what one says about leases the others don't hear.)
+    let (shared, here, there) = (Shared::new("mysql_cut_off"), MemoryStore::new(), MemoryStore::new());
+    let (a, cluster_a) = join(&shared, &here, "node-a").await;
+    let (id, url) = a.create("d").await;
+    let key = tenant_control::lease_key(mysql_control::PRODUCT, &id);
+    let until = async |what: &str, done: &dyn Fn() -> bool| {
+        let wait = async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), wait).await.unwrap_or_else(|_| panic!("{what}"));
+    };
+    a.console(&id, "CREATE TABLE t (a INT PRIMARY KEY)").await;
+    a.console(&id, "INSERT INTO t VALUES (1)").await;
+    // Closed in good order, and its lease given back.
+    a.closed().await;
+    until("the lease is given back", &|| !cluster_a.owns(&key) || !cluster_a.release_if_idle(&key, Duration::ZERO, || true) && !cluster_a.owns(&key)).await;
+    let before = a.mysql.control.log.stats();
+    // (In a transaction, so that the database stays open here.)
+    let mut old = a.connect(&url).await.unwrap();
+    old.query_drop("BEGIN").await.unwrap();
+    assert_eq!(count(&mut old).await, 1);
+    assert_eq!((a.mysql.control.log.stats().puts, cluster_a.unheld(&key)), (before.puts, Some(true)), "an ordinary wake wrote something");
+
+    // There somebody else had it, and it moves to the second node.
+    let last = tokio::task::spawn_blocking({
+        let there = there.clone();
+        move || Cluster::join(Box::new(Memory::new(there)), ClusterConfig::for_tests("node-x", "http://127.0.0.1:1", SECRET.as_bytes().to_vec())).unwrap()
+    });
+    let last = last.await.unwrap();
+    assert!(last.acquire(&key).unwrap().is_some());
+    let (b, cluster_b) = join(&shared, &there, "node-b").await;
+    last.drain(Duration::from_secs(10)).await;
+    until("its new node claims it", &|| cluster_b.unheld(&key) == Some(true)).await;
+    // The old node had it open all the time.
+    assert!(a.engine.node.is_loaded(&id) && cluster_a.owns(&key));
+    let wrote = async {
+        old.query_drop("INSERT INTO t VALUES (2)").await?;
+        old.query_drop("COMMIT").await
+    };
+    assert!(wrote.await.is_err(), "the old node wrote");
+    b.console(&id, "INSERT INTO t VALUES (3)").await;
+    assert_eq!(b.console(&id, "SELECT a FROM t ORDER BY a").await, serde_json::json!([[1], [3]]));
+}

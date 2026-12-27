@@ -1,0 +1,138 @@
+>>> 2a6e7ba7 s1 CREATE TABLE t (id INT PRIMARY KEY, v INT)
+  ok 0
+>>> 7e720f6f s1 SELECT @@autocommit, @@transaction_isolation, @@transaction_read_only, @@in_transaction
+  error 1193 HY000 Unknown system variable 'in_transaction'
+>>> 389f18f1 s1 BEGIN
+  ok 0
+>>> 6688b606 s1 INSERT INTO t VALUES (1, 1)
+  ok 1
+>>> 4d9860b0 s1 START TRANSACTION
+  ok 0
+>>> dd529370 s1 ROLLBACK
+  ok 0
+>>> a744bffe s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 from test.t
+  = id | v
+  1 | 1
+  rows 1
+>>> 8ae0d9f9 s1 SET autocommit = 0
+  ok 0
+>>> 169a7728 s1 INSERT INTO t VALUES (2, 2)
+  ok 1
+>>> ef5907ff s2 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 from test.t
+  = id | v
+  1 | 1
+  rows 1
+>>> 2b5c238e s1 SET autocommit = 1
+  ok 0
+>>> ee59066c s2 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 from test.t
+  = id | v
+  1 | 1
+  2 | 2
+  rows 2
+>>> 379f175e s1 BEGIN
+  ok 0
+>>> f124ecf2 s1 INSERT INTO t VALUES (3, 3)
+  ok 1
+>>> d321d241 s1 SET TRANSACTION ISOLATION LEVEL SERIALIZABLE
+  error 1568 25001 Transaction characteristics can't be changed while a transaction is in progress
+>>> 5defcd52 s1 TRUNCATE TABLE t
+  ok 0
+>>> de529503 s1 ROLLBACK
+  ok 0
+>>> a844c191 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 from test.t
+  = id | v
+  rows 0
+>>> 2d5e809d s1 COMMIT AND CHAIN
+  ok 0
+>>> 88127f68 s1 INSERT INTO t VALUES (4, 4)
+  ok 1
+>>> 51710a90 s1 ROLLBACK AND CHAIN
+  ok 0
+>>> 5ab5d89e s1 INSERT INTO t VALUES (5, 5)
+  ok 1
+>>> dc75e3a0 s1 COMMIT RELEASE
+  ok 0
+>>> f1590b25 s2 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 from test.t
+  = id | v
+  5 | 5
+  rows 1
+>>> 4e48e030 s2 BEGIN
+  ok 0
+>>> 3f21eeb7 s2 SAVEPOINT a
+  ok 0
+>>> 9259f025 s2 INSERT INTO t VALUES (6, 6)
+  ok 1
+>>> 1d6a3a22 s2 SAVEPOINT b
+  ok 0
+>>> bd951ebb s2 INSERT INTO t VALUES (7, 7)
+  ok 1
+>>> 3e21ed24 s2 SAVEPOINT a
+  ok 0
+>>> 29193db9 s2 INSERT INTO t VALUES (8, 8)
+  ok 1
+>>> 8ce4311e s2 ROLLBACK TO SAVEPOINT a
+  ok 0
+>>> 9f20cbc6 s2 ROLLBACK TO b
+  ok 0
+>>> 80f318b6 s2 COMMIT
+  ok 0
+>>> bf9b4bdb s2 ROLLBACK TO a
+  error 1305 42000 SAVEPOINT a does not exist
+>>> 15548429 s2 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 from test.t
+  = id | v
+  5 | 5
+  6 | 6
+  rows 2
+>>> 4f48e1c3 s2 BEGIN
+  ok 0
+>>> 7ee287d9 s2 INSERT INTO t VALUES (10, 10)
+  ok 1
+>>> 4e291c79 s2 INSERT INTO t VALUES (11, 11), (10, 0)
+  error 1062 23000 Duplicate entry '10' for key 't.PRIMARY'
+>>> b39e2a7c s2 UPDATE t SET id = 5 WHERE id > 5
+  error 1062 23000 Duplicate entry '5' for key 't.PRIMARY'
+>>> 81f31a49 s2 COMMIT
+  ok 0
+>>> 14548296 s2 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 from test.t
+  = id | v
+  5 | 5
+  6 | 6
+  10 | 10
+  rows 3
+>>> b5463748 s2 XA START 'x'
+  ok 0
+>>> 23093839 s2 INSERT INTO t VALUES (20, 20)
+  ok 1
+>>> 9525baf1 s2 XA END 'x'
+  ok 0
+>>> 87e84dc7 s2 XA PREPARE 'x'
+  ok 0
+>>> e91ca350 s2 XA RECOVER
+# formatID longlong(12) charset 63 not_null binary
+# gtrid_length longlong(12) charset 63 not_null binary
+# bqual_length longlong(12) charset 63 not_null binary
+# data var_string(1032,31) charset 255 not_null
+  = formatID | gtrid_length | bqual_length | data
+  1 | 1 | 0 | x
+  rows 1
+>>> 1b6b3f39 s2 XA COMMIT 'x'
+  ok 0
+>>> 09e27d6c s2 SELECT COUNT(*) FROM t WHERE id = 20
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  1
+  rows 1

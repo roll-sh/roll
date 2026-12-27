@@ -1,0 +1,632 @@
+//! A node: which databases are loaded here, for as long as somebody needs them.
+
+use crate::engine::{Database, Engine};
+use crate::logins::Logins;
+use crate::peers::{Budgets, ByDatabase, Why, shrink};
+use crate::scratch::{BLOCK, Scratch};
+use crate::socket::Socket;
+use budget::{Budget, Share, Who};
+use futures::StreamExt;
+use futures::future::BoxFuture;
+use mysql_engine::{LoginRecord, Verifier};
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::ops::Deref;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::{Duration, Instant};
+use tokio_rustls::TlsAcceptor;
+use tokio_util::sync::CancellationToken;
+
+pub struct Config {
+    /// What clients are told; many decide by it what they may ask.
+    pub version: String,
+    /// What follows a database's id in its host name (`mysql.eu.example.com`).
+    pub domain: Option<String>,
+    /// The database of clients that name none: a server for just one.
+    pub default_database: Option<String>,
+    pub require_tls: bool,
+    /// A session with nothing open sleeps after this long without a command.
+    pub sleep_after: Duration,
+    /// A database unloads this long after its last session went to sleep.
+    pub unload_after: Duration,
+    /// How often a database that is in use without a break is asked whether it still is where it was opened
+    /// ([`Engine::is_current`]), and who pays for it. Others are when somebody opens them.
+    pub look_again: Duration,
+    /// How long a large command waits for its turn among its database's, before it's read.
+    pub turn: Duration,
+    /// The longest a connection whose session can't sleep may stay without a command, whatever its
+    /// `wait_timeout` says (Rails asks for 25 days): it holds a lock, and with it the database loaded.
+    pub max_wait: Duration,
+    /// For everything up to the password.
+    pub handshake_timeout: Duration,
+    /// Clients logging in at once; when one more comes, the oldest is turned away.
+    pub max_handshakes: usize,
+    /// Of those, from one network (an IPv4 address, an IPv6 /64); its others wait for their turn.
+    pub max_handshakes_each: usize,
+    /// How long statements and transactions may go on when their database moves to another node or
+    /// this one stops.
+    pub grace: Duration,
+    /// And how long of that a client may say nothing inside its transaction: everybody else of the
+    /// database waits for it.
+    pub idle_grace: Duration,
+    /// Idle connections of a stopping node close over this long, so that not all come back at once.
+    pub spread: Duration,
+    /// Bytes of the node's memory for whatever clients can make it hold: commands until their statement
+    /// is over and what the engine works with for them, parameters sent ahead, rows on their way, and
+    /// what awake sessions keep (variables, prepared statements, locks' names). It may be one that
+    /// others count in too: roll sqlite, say.
+    pub memory: Arc<Budget>,
+    /// Bytes of the node's memory for sleeping sessions; the connection of one that finds no room closes.
+    pub asleep: Share,
+    /// Bytes of the node's disk for open cursors' rows.
+    pub cursors: Share,
+    /// Connections, awake or asleep. (Besides, a database and an account have limits of their own.)
+    pub connections: Share,
+    /// Where the file they are in goes (it has no name, and ends with the process).
+    pub scratch: PathBuf,
+}
+
+const MB: usize = 1 << 20;
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            version: "8.4.13".into(),
+            domain: None,
+            default_database: None,
+            require_tls: false,
+            sleep_after: Duration::from_secs(10),
+            unload_after: Duration::from_secs(5),
+            look_again: Duration::from_secs(30),
+            turn: Duration::from_secs(10),
+            max_wait: Duration::from_secs(86_400),
+            handshake_timeout: Duration::from_secs(10),
+            max_handshakes: 1024,
+            max_handshakes_each: 64,
+            grace: Duration::from_secs(10),
+            idle_grace: Duration::from_secs(3),
+            spread: Duration::from_secs(2),
+            memory: Budget::new(Share { node: 2048 * MB, owner: 256 * MB, database: 192 * MB }),
+            asleep: Share { node: 512 * MB, owner: 64 * MB, database: 32 * MB },
+            cursors: Share { node: 8192 * MB, owner: 1024 * MB, database: 1024 * MB },
+            connections: Share { node: 50_000, owner: 5000, database: 5000 },
+            scratch: std::env::temp_dir(),
+        }
+    }
+}
+
+/// What the control plane knows of a user's name in a database.
+#[derive(Clone, Debug, Default)]
+pub struct Known {
+    /// The accounts of that name, one a host: the API's user (at `%`), and those made in SQL. Empty when
+    /// there is no such user, no such database, or it is deleted.
+    pub logins: Vec<LoginRecord>,
+    /// Connections the database may have on one node.
+    pub max_connections: u32,
+}
+
+/// The one of them that a client logs in as.
+pub(crate) struct Account {
+    pub host: String,
+    pub id: u64,
+    pub verifier: [u8; 32],
+    /// Connections it may have itself; 0: as many as the database.
+    pub most: u32,
+    pub who: Option<Who>,
+    pub max_connections: u32,
+}
+
+impl Known {
+    /// Whom a client from this address logs in as. `None`: nobody, which a client is told as if its
+    /// password were wrong.
+    pub(crate) fn account(self, from: IpAddr, tls: bool) -> Option<Account> {
+        let l = LoginRecord::choose(&self.logins, from)?;
+        let Verifier::Is(verifier) = l.verifier else { return None };
+        if l.locked || l.require_tls && !tls {
+            return None;
+        }
+        Some(Account { host: l.host.clone(), id: l.id, verifier, most: l.max_connections, who: None, max_connections: self.max_connections })
+    }
+}
+
+/// The control plane's users.
+pub trait Catalog: Send + Sync + 'static {
+    /// What there is of `user` in the database `db`. Asked at every login and every time a session wakes:
+    /// never cached.
+    fn lookup<'a>(&'a self, db: &'a str, user: &'a str) -> BoxFuture<'a, anyhow::Result<Known>>;
+
+    /// The database and whoever pays for it: all of theirs share an owner's part of the node. `None`: it is
+    /// its own. Asked once a password was right: a stranger costs no more than [`Catalog::lookup`].
+    fn payer<'a>(&'a self, db: &'a str) -> BoxFuture<'a, Option<Who>>;
+}
+
+/// Which node serves a database: roll's cluster layer in a fleet (`mysql-control`). A node without
+/// one serves every database it is asked for.
+pub trait Owner: Send + Sync + 'static {
+    /// Hold `db` on this node for as long as the tenure lives, waiting out a move in progress.
+    fn claim<'a>(&'a self, db: &'a str) -> BoxFuture<'a, Result<Box<dyn Tenure>, Refused>>;
+}
+
+/// Why a database isn't served here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// Another node serves it.
+    Elsewhere(String),
+    /// It is still moving between nodes after waiting a lease's length.
+    Moving,
+}
+
+/// A database's stay on this node.
+pub trait Tenure: Send + Sync + 'static {
+    /// Resolves when the database must leave this node.
+    fn ending(&self) -> BoxFuture<'static, ()>;
+
+    /// Whether it is this node's still, without a break since it was claimed; also while it is being
+    /// handed over. Asked before anything is sent to a client: another node may have newer commits
+    /// otherwise. So it looks only at what is in memory.
+    fn holds(&self) -> bool;
+}
+
+/// Why a database couldn't be opened.
+#[derive(Debug)]
+pub enum OpenError {
+    Elsewhere(String),
+    Moving,
+    Failed(anyhow::Error),
+}
+
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OpenError::Elsewhere(node) => write!(f, "the database is served by node {node}"),
+            OpenError::Moving => f.write_str("the database is moving between nodes: try again"),
+            OpenError::Failed(e) => write!(f, "{e:#}"),
+        }
+    }
+}
+
+impl std::error::Error for OpenError {}
+
+/// A loaded database, held: it stays loaded until every lease on it is dropped.
+pub struct Lease<E: Engine> {
+    node: Arc<Node<E>>,
+    slot: Arc<Slot<E>>,
+    db: Arc<E::Database>,
+    leaving: CancellationToken,
+    tenure: Option<Weak<dyn Tenure>>,
+}
+
+impl<E: Engine> Deref for Lease<E> {
+    type Target = E::Database;
+    fn deref(&self) -> &E::Database {
+        &self.db
+    }
+}
+
+impl<E: Engine> Lease<E> {
+    /// Resolves when the database is about to leave this node.
+    pub async fn leaving(&self) {
+        self.leaving.cancelled().await
+    }
+
+    /// The database's stay here, which is over once this can't be upgraded. `None`: nobody else serves it.
+    pub(crate) fn tenure(&self) -> Option<Weak<dyn Tenure>> {
+        self.tenure.clone()
+    }
+}
+
+impl<E: Engine> Drop for Lease<E> {
+    fn drop(&mut self) {
+        if self.slot.uses.fetch_sub(1, Ordering::SeqCst) > 1 {
+            return;
+        }
+        *self.slot.released.lock() = Instant::now();
+        let (node, slot) = (self.node.clone(), self.slot.clone());
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let idle = node.cfg.unload_after;
+                tokio::time::sleep(idle).await;
+                if slot.released.lock().elapsed() >= idle {
+                    node.close(&slot, Close::IfUnused).await;
+                }
+            });
+        }
+    }
+}
+
+struct Slot<E: Engine> {
+    id: String,
+    /// Held while the database loads and closes.
+    state: tokio::sync::Mutex<State<E>>,
+    uses: AtomicUsize,
+    released: Mutex<Instant>,
+}
+
+enum State<E: Engine> {
+    New,
+    Open {
+        db: Arc<E::Database>,
+        tenure: Option<Arc<dyn Tenure>>,
+        /// It is on its way to another node: nobody new uses it here.
+        leaving: CancellationToken,
+        /// Ends whoever watches over it.
+        closed: CancellationToken,
+    },
+    /// Not this slot any more: the next opening makes one.
+    Over,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Close {
+    IfUnused,
+    /// Whoever still uses it loses it.
+    Now,
+    /// Another node has it already: there is nothing left to write.
+    Lost,
+}
+
+pub struct Node<E: Engine> {
+    pub cfg: Config,
+    pub engine: E,
+    pub(crate) catalog: Arc<dyn Catalog>,
+    owner: OnceLock<Arc<dyn Owner>>,
+    loaded: Mutex<HashMap<String, Arc<Slot<E>>>>,
+    pub(crate) peers: Arc<ByDatabase>,
+    pub(crate) logins: Logins,
+    /// Cursors' rows.
+    pub(crate) disk: Arc<Scratch>,
+    /// The node is stopping.
+    pub(crate) stopping: CancellationToken,
+}
+
+impl<E: Engine> Node<E> {
+    pub fn new(cfg: Config, catalog: Arc<dyn Catalog>, engine: E) -> Arc<Node<E>> {
+        Arc::new(Node {
+            logins: Logins::new(cfg.max_handshakes, cfg.max_handshakes_each),
+            disk: Arc::new(Scratch::new(cfg.scratch.clone())),
+            peers: Arc::new(ByDatabase::new(Budgets {
+                memory: cfg.memory.clone(),
+                asleep: Budget::new(cfg.asleep),
+                cursors: Budget::new(Share { node: cfg.cursors.node / BLOCK, owner: cfg.cursors.owner / BLOCK, database: cfg.cursors.database / BLOCK }),
+                connections: Budget::new(cfg.connections),
+            })),
+            cfg,
+            engine,
+            catalog,
+            owner: OnceLock::new(),
+            loaded: Mutex::default(),
+            stopping: CancellationToken::new(),
+        })
+    }
+
+    /// Serve databases only while `owner` says they are this node's (a cluster). Set once, before
+    /// the first connection.
+    pub fn set_owner(&self, owner: Arc<dyn Owner>) {
+        let _ = self.owner.set(owner);
+        self.peers.cluster.store(true, Ordering::Relaxed);
+    }
+
+    /// Hold the database `id` open, loading it if it isn't.
+    pub async fn open(self: &Arc<Self>, id: &str) -> Result<Lease<E>, OpenError> {
+        loop {
+            if self.stopping.is_cancelled() {
+                return Err(OpenError::Moving);
+            }
+            let slot = self.loaded.lock().entry(id.to_string()).or_insert_with(|| Arc::new(Slot { id: id.to_string(), state: tokio::sync::Mutex::new(State::New), uses: AtomicUsize::new(0), released: Mutex::new(Instant::now()) })).clone();
+            let state = slot.state.lock().await;
+            match &*state {
+                State::Open { db, leaving, tenure, .. } if !leaving.is_cancelled() => {
+                    let lease = self.lease(&slot, db, leaving, tenure.as_ref());
+                    drop(state);
+                    if self.engine.is_current(id, &lease.db).await {
+                        return Ok(lease);
+                    }
+                    // On a task of its own too: it isn't left half closed.
+                    let (node, slot, leaving) = (self.clone(), slot.clone(), lease.leaving.clone());
+                    drop(lease);
+                    let _ = tokio::spawn(async move { node.let_go(&slot, leaving, "its data is elsewhere now").await }).await;
+                }
+                State::Open { .. } => {
+                    // Moving away. Once it is gone, ask where it is now.
+                    drop(state);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                // (It is forgotten already, unless closing it panicked.)
+                State::Over => {
+                    drop(state);
+                    self.forget(&slot);
+                }
+                State::New => {
+                    // On a task of its own: a caller that gives up leaves nothing half loaded.
+                    let (node, slot) = (self.clone(), slot.clone());
+                    drop(state);
+                    let opened = tokio::spawn(async move { node.load(&slot).await }).await;
+                    match opened {
+                        Ok(Ok(Some(lease))) => return Ok(lease),
+                        Ok(Ok(None)) => {}
+                        Ok(Err(e)) => return Err(e),
+                        Err(e) => return Err(OpenError::Failed(e.into())),
+                    }
+                }
+            }
+        }
+    }
+
+    fn lease(self: &Arc<Self>, slot: &Arc<Slot<E>>, db: &Arc<E::Database>, leaving: &CancellationToken, tenure: Option<&Arc<dyn Tenure>>) -> Lease<E> {
+        slot.uses.fetch_add(1, Ordering::SeqCst);
+        Lease { node: self.clone(), slot: slot.clone(), db: db.clone(), leaving: leaving.clone(), tenure: tenure.map(Arc::downgrade) }
+    }
+
+    /// Load the database of a new slot. `None`: somebody else did, or the slot is over.
+    async fn load(self: &Arc<Self>, slot: &Arc<Slot<E>>) -> Result<Option<Lease<E>>, OpenError> {
+        let mut state = slot.state.lock().await;
+        if !matches!(*state, State::New) {
+            return Ok(None);
+        }
+        let began = Instant::now();
+        let opened = async {
+            let tenure: Option<Arc<dyn Tenure>> = match self.owner.get() {
+                Some(o) => Some(Arc::from(o.claim(&slot.id).await.map_err(|e| match e {
+                    Refused::Elsewhere(node) => OpenError::Elsewhere(node),
+                    Refused::Moving => OpenError::Moving,
+                })?)),
+                None => None,
+            };
+            let db = self.engine.open(&slot.id, self.peers.of(&slot.id, None)).await.map_err(OpenError::Failed)?;
+            Ok((Arc::new(db), tenure))
+        }
+        .await;
+        let (db, tenure) = match opened {
+            Ok(o) => o,
+            Err(e) => {
+                *state = State::Over;
+                self.forget(slot);
+                return Err(e);
+            }
+        };
+        tracing::info!(db = slot.id, ms = began.elapsed().as_millis() as u64, "mysql: database loaded");
+        let (leaving, closed) = (CancellationToken::new(), CancellationToken::new());
+        let ending = tenure.as_ref().map(|t| t.ending());
+        let lease = self.lease(slot, &db, &leaving, tenure.as_ref());
+        let (node, watched, watching, done) = (self.clone(), slot.clone(), Arc::downgrade(&db), closed.clone());
+        let weak = tenure.as_ref().map(Arc::downgrade);
+        *state = State::Open { db, tenure, leaving: leaving.clone(), closed };
+        let tenure = weak;
+        tokio::spawn(async move {
+            let Some(db) = watching.upgrade() else { return };
+            let ending = async {
+                match ending {
+                    Some(e) => e.await,
+                    None => std::future::pending().await,
+                }
+            };
+            // Connections that never fall silent ask for nothing anew.
+            let looks = async {
+                loop {
+                    tokio::time::sleep(node.cfg.look_again).await;
+                    if !node.engine.is_current(&watched.id, &db).await {
+                        return;
+                    }
+                    if let Some(of) = node.peers.get(&watched.id) {
+                        of.belongs_to(node.catalog.payer(&watched.id).await);
+                    }
+                }
+            };
+            tokio::select! {
+                // In this order: an unload looks to `lost` like a takeover, from when it begins.
+                biased;
+                _ = done.cancelled() => {}
+                _ = ending => {
+                    drop(db);
+                    node.move_away(&watched, leaving, tenure).await
+                }
+                _ = db.lost() => node.let_go(&watched, leaving, "another node took it over").await,
+                _ = looks => node.let_go(&watched, leaving, "its data is elsewhere now").await,
+            }
+        });
+        Ok(Some(lease))
+    }
+
+    /// What is open isn't the database any more: nothing of it is written, and who is in the middle of
+    /// something there hears so.
+    async fn let_go(&self, slot: &Arc<Slot<E>>, leaving: CancellationToken, why: &str) {
+        tracing::warn!(db = slot.id, why, "mysql: a database is let go");
+        leaving.cancel();
+        self.disconnect_awake(&slot.id, Why::Shutdown);
+        self.close(slot, Close::Lost).await;
+    }
+
+    fn forget(&self, slot: &Arc<Slot<E>>) {
+        let mut loaded = self.loaded.lock();
+        if loaded.get(&slot.id).is_some_and(|s| Arc::ptr_eq(s, slot)) {
+            loaded.remove(&slot.id);
+            shrink(&mut loaded);
+        }
+    }
+
+    /// Unload a database: what it holds goes to storage, then its tenure ends.
+    async fn close(&self, slot: &Arc<Slot<E>>, how: Close) -> bool {
+        let mut state = slot.state.lock().await;
+        if how == Close::IfUnused && slot.uses.load(Ordering::SeqCst) > 0 {
+            return false;
+        }
+        if !matches!(*state, State::Open { .. }) {
+            return false;
+        }
+        let State::Open { db, tenure, closed, .. } = std::mem::replace(&mut *state, State::Over) else { return false };
+        closed.cancel();
+        // Another node may have opened it already: what this one wrote now would throw that one out.
+        let ours = how != Close::Lost && tenure.as_ref().is_none_or(|t| t.holds());
+        if ours
+            && let Err(e) = db.close().await
+        {
+            // What it acknowledged is in the log: the next to open it reads it there.
+            tracing::warn!(db = slot.id, error = %e, "mysql: the database didn't close cleanly");
+        }
+        drop(db);
+        self.forget(slot);
+        drop(tenure);
+        tracing::info!(db = slot.id, "mysql: database unloaded");
+        true
+    }
+
+    /// The database goes to another node: its sessions sleep (they wake there), what is open may
+    /// end within `grace` (`idle_grace` if its client is silent), and the rest is closed. Without waiting, if it is another node's already.
+    async fn move_away(&self, slot: &Arc<Slot<E>>, leaving: CancellationToken, tenure: Option<Weak<dyn Tenure>>) {
+        leaving.cancel();
+        let ours = || tenure.as_ref().is_none_or(|t| t.upgrade().is_some_and(|t| t.holds()));
+        let began = Instant::now();
+        while slot.uses.load(Ordering::SeqCst) > 0 && ours() && began.elapsed() < self.cfg.grace {
+            if began.elapsed() >= self.cfg.idle_grace && let Some(c) = self.peers.get(&slot.id) {
+                c.shut_idle(self.cfg.idle_grace, Why::Shutdown);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if slot.uses.load(Ordering::SeqCst) > 0 {
+            self.disconnect_awake(&slot.id, Why::Shutdown);
+            unused(slot, Duration::from_secs(5)).await;
+        }
+        self.close(slot, Close::Now).await;
+    }
+
+    /// Close the connections that hold a database open; those asleep stay.
+    fn disconnect_awake(&self, id: &str, why: Why) {
+        if let Some(c) = self.peers.get(id) {
+            c.shut(None, true, why);
+        }
+    }
+
+    /// Close every connection of a database, or of one of its users (deleted, say).
+    pub fn disconnect(&self, id: &str, user: Option<&str>) {
+        if let Some(c) = self.peers.get(id) {
+            c.shut(user, false, Why::Killed);
+        }
+    }
+
+    /// Close every connection of one account: others may have the same name, at other hosts.
+    pub fn disconnect_account(&self, id: &str, user: &str, account: u64) {
+        if let Some(c) = self.peers.get(id) {
+            c.shut_if(Why::Killed, |h| {
+                let of = h.user.lock();
+                of.0 == user && of.1 == account
+            });
+        }
+    }
+
+    /// Unload a database and close its connections: it is about to be deleted or restored.
+    pub async fn evict(&self, id: &str) {
+        self.disconnect(id, None);
+        let Some(slot) = self.loaded.lock().get(id).cloned() else { return };
+        unused(&slot, Duration::from_secs(5)).await;
+        self.close(&slot, Close::Now).await;
+    }
+
+    /// The node stops: idle connections close, statements and transactions get `grace`, and every
+    /// database is unloaded.
+    pub async fn shutdown(&self) {
+        self.stopping.cancel();
+        let until = Instant::now() + self.cfg.grace.max(self.cfg.spread);
+        while self.peers.connections() > 0 && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        for c in self.peers.all() {
+            c.shut(None, false, Why::Shutdown);
+        }
+        let slots: Vec<_> = self.loaded.lock().values().cloned().collect();
+        futures::stream::iter(slots)
+            .for_each_concurrent(32, |slot| async move {
+                unused(&slot, Duration::from_secs(5)).await;
+                self.close(&slot, Close::Now).await;
+            })
+            .await;
+    }
+
+    /// Whether the database is loaded here.
+    pub fn is_loaded(&self, id: &str) -> bool {
+        self.loaded.lock().contains_key(id)
+    }
+
+    pub fn loaded(&self) -> usize {
+        self.loaded.lock().len()
+    }
+
+    /// The database's connections on this node.
+    pub fn connections(&self, id: &str) -> usize {
+        self.peers.get(id).map_or(0, |c| c.count())
+    }
+
+    /// Accept connections on `listener` for good, each served here: a node on its own. In a
+    /// cluster the control plane goes between [`Node::accept`] and [`Node::serve`].
+    pub async fn serve_listener(self: Arc<Self>, listener: tokio::net::TcpListener, tls: Option<TlsAcceptor>) -> std::io::Result<()> {
+        loop {
+            let (socket, peer) = tokio::select! {
+                a = listener.accept() => match a {
+                    Ok(a) => a,
+                    Err(e) => {
+                        // Out of file descriptors, most likely.
+                        tracing::warn!(error = %e, "mysql: accept failed");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                },
+                _ = self.stopping.cancelled() => return Ok(()),
+            };
+            let (node, tls) = (self.clone(), tls.clone());
+            tokio::spawn(async move {
+                let (socket, link) = Socket::new(socket);
+                if let Some((io, resume)) = node.accept(Box::new(socket), peer, tls.as_ref()).await {
+                    node.serve(io, resume, link).await;
+                }
+            });
+        }
+    }
+}
+
+/// How a client's socket is set up: answers go out at once, and a client that vanished without a word
+/// (its machine or network gone) is noticed within two minutes, so that its locks and its transaction
+/// don't stay until `wait_timeout`. (While an answer is on its way: by [`crate::Link`], within two and a half.)
+pub fn prepare_socket(socket: &tokio::net::TcpStream) {
+    let _ = socket.set_nodelay(true);
+    let keepalive = socket2::TcpKeepalive::new().with_time(Duration::from_secs(60)).with_interval(Duration::from_secs(15)).with_retries(4);
+    if let Err(e) = socket2::SockRef::from(socket).set_tcp_keepalive(&keepalive) {
+        tracing::warn!(error = %e, "mysql: a connection has no keepalive");
+    }
+}
+
+async fn unused<E: Engine>(slot: &Slot<E>, within: Duration) -> bool {
+    let until = Instant::now() + within;
+    while slot.uses.load(Ordering::SeqCst) > 0 {
+        if Instant::now() > until {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    true
+}
+
+/// A TLS acceptor from a PEM certificate chain and its key.
+pub fn tls_acceptor(cert_pem: &[u8], key_pem: &[u8]) -> anyhow::Result<TlsAcceptor> {
+    use tokio_rustls::rustls::pki_types::pem::PemObject;
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let certs = CertificateDer::pem_slice_iter(cert_pem).collect::<Result<Vec<_>, _>>()?;
+    let key = PrivateKeyDer::from_pem_slice(key_pem)?;
+    let provider = roll_tls::provider(tokio_rustls::rustls::crypto::ring::default_provider);
+    let config = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider).with_safe_default_protocol_versions()?.with_no_client_auth().with_single_cert(certs, key)?;
+    Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn a_silent_client_is_asked_whether_it_is_there() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        super::prepare_socket(&socket);
+        let s = socket2::SockRef::from(&socket);
+        assert!(s.keepalive().unwrap() && s.tcp_keepalive_time().unwrap().as_secs() == 60);
+    }
+}

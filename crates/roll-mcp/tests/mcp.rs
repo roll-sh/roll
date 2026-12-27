@@ -383,7 +383,7 @@ async fn tools_follow_the_tokens_rules() {
 
     let init = d.rpc(OPERATOR, "initialize", json!({ "protocolVersion": "2025-06-18" })).await;
     assert_eq!(init["protocolVersion"], "2025-06-18");
-    // The instructions name every product by its tool prefix (with tool search a client loads only
+    // The instructions name every released product by its tool prefix (with tool search a client loads only
     // tool names and these, cut at 4,096 characters in Claude Code), whatever the mode adds.
     let (_, _, long) = d.http(OPERATOR, Method::POST, "/v1/mcp?lockdown=1&tools=search&metadata=1", Some(json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18" } }))).await;
     let said = long["result"]["instructions"].as_str().unwrap();
@@ -1454,7 +1454,7 @@ async fn skills_are_the_workflows_a_connection_has() {
 /// Metadata mode lists no tool that makes anything, so it's offered no playbook.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_instructions_keep_safety_and_whole_workflow_names_within_the_cut() {
-    let every: Vec<String> = ["postgres", "redis", "storage", "streams", "tasks", "queues", "nosql", "search", "apps", "previews", "secrets", "workspace", "code", "agents"].map(String::from).into();
+    let every: Vec<String> = ["postgres", "redis", "storage", "streams", "tasks", "queues", "nosql", "sqlite", "mysql", "search", "apps", "previews", "secrets", "workspace", "code", "agents"].map(String::from).into();
     let d = Daemon::with_products(every);
     let grant = d.token(json!([{ "product": "*", "resources": "*", "actions": { "read": "allow", "write": "allow", "deploy": "ask" } }])).await;
     let workflows: Vec<String> = d.rpc(OPERATOR, "prompts/list", json!({})).await["prompts"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap().to_string()).collect();

@@ -10,12 +10,19 @@ const enc = encodeURIComponent;
 /** A day of what was counted, and what this month cost. */
 const counted = (of: string) => [`${of}/numbers?range=24h`, `${of}/spend`];
 
+/** roll sqlite's and roll mysql's: the database, its branches, and a month of use. */
+const serverless = (kind: string) => (id: string) => {
+  const at = `/v1/${kind}/databases/${enc(id)}`;
+  return [at, `${at}/branches`, `${at}/usage?days=30`];
+};
+
 const first: Partial<Record<CardKind, (ref: string) => string[]>> = {
   bucket: (name) => {
     const at = `/v1/storage/buckets/${enc(name)}`;
     return [at, `${at}/usage?days=30`, `${at}/spend`];
   },
   mcp_upstream: () => ["/v1/mcp/upstreams"],
+  mysql: serverless("mysql"),
   nosql: (id) => {
     const at = `/v1/nosql/databases/${enc(id)}`;
     return [at, "/v1/nosql/databases", ...counted(at)];
@@ -41,6 +48,7 @@ const first: Partial<Record<CardKind, (ref: string) => string[]>> = {
     const production = `${at}/environments/production`;
     return [at, production, `${production}/deploys`, `${production}/numbers?range=24h`, `${at}/spend`];
   },
+  sqlite: serverless("sqlite"),
   stream: (id) => {
     const at = `/v1/streams/${enc(id)}`;
     return [at, `${at}/usage?hours=24`];

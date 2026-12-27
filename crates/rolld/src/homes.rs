@@ -35,6 +35,8 @@ fn what(kind: Kind) -> &'static str {
         Kind::Search => "search cluster",
         Kind::Redis => "Redis database",
         Kind::Nosql => "NoSQL database",
+        Kind::Sqlite => "SQLite database",
+        Kind::Mysql => "MySQL database",
         Kind::Postgres => "Postgres database",
         Kind::Bucket => "bucket",
         Kind::Repo => "repository",
@@ -55,6 +57,8 @@ fn asks(kind: Kind, id: &str) -> Option<(Product, String)> {
         Kind::Search => (Product::Search, format!("/v1/search/clusters/{id}")),
         Kind::Redis => (Product::Redis, format!("/v1/redis/databases/{id}")),
         Kind::Nosql => (Product::Nosql, format!("/v1/nosql/databases/{id}")),
+        Kind::Sqlite => (Product::Sqlite, format!("/v1/sqlite/databases/{id}")),
+        Kind::Mysql => (Product::Mysql, format!("/v1/mysql/databases/{id}")),
         Kind::Postgres => (Product::Postgres, format!("/v1/projects/{id}")),
         Kind::Bucket => (Product::Storage, format!("/v1/storage/buckets/{id}")),
         Kind::Repo | Kind::Service | Kind::McpUpstream => return None,
@@ -72,6 +76,10 @@ fn named(kind: Kind, answer: &Value, id: &str) -> Option<String> {
         Value::Array(all) => all.iter().find(|v| v["ref"].as_str().or(v["name"].as_str()) == Some(id) || v["id"].as_str() == Some(id))?,
         one => one,
     };
+    // Deleted, and there until it's purged only so that it can be undeleted: nobody has to wait for that.
+    if matches!(kind, Kind::Sqlite | Kind::Mysql) && !one["deleted_ms"].is_null() {
+        return None;
+    }
     Some(one["name"].as_str().unwrap_or(id).to_string())
 }
 
@@ -215,5 +223,14 @@ mod tests {
         assert_eq!(there(true, StatusCode::OK, &gone), None, "a list that isn't one");
         assert_eq!((there(true, StatusCode::OK, &json!([])), there(false, StatusCode::OK, &json!({ "id": "rdb_1" }))), (Some(true), Some(true)));
         assert_eq!(there(false, StatusCode::SERVICE_UNAVAILABLE, &gone), None);
+    }
+
+    /// A roll sqlite or roll mysql database in the trash doesn't keep its project from being deleted.
+    #[test]
+    fn a_database_in_the_trash_is_nobodys_home() {
+        for kind in [Kind::Sqlite, Kind::Mysql] {
+            let one = |deleted: Value| named(kind, &json!({ "id": "x-1", "name": "shop", "deleted_ms": deleted }), "x-1");
+            assert_eq!((one(Value::Null), one(json!(1))), (Some("shop".into()), None));
+        }
     }
 }

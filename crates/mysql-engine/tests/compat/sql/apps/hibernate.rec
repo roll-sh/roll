@@ -1,0 +1,2393 @@
+>>> ab053fb3 s1 CREATE DATABASE `hibernate`
+  ok 1
+>>> 6c6eb0d1 s1 USE `hibernate`
+  ok 0
+>>> dd315258 s1 /* mysql-connector-j-9.7.0 (Revision: 0aade1f13bcc98faf7dda5c02e782481eb291f62) */SELECT @@session.a
+# auto_increment_increment longlong(21) charset 63 unsigned binary
+# character_set_client var_string(87380,31) charset 255
+# character_set_connection var_string(87380,31) charset 255
+# character_set_results var_string(87380,31) charset 255
+# character_set_server var_string(87380,31) charset 255
+# collation_server var_string(87380,31) charset 255
+# collation_connection var_string(87380,31) charset 255
+# init_connect var_string(87380,31) charset 255
+# interactive_timeout longlong(21) charset 63 unsigned binary
+# license var_string(87380,31) charset 255
+# lower_case_table_names longlong(21) charset 63 unsigned binary
+# max_allowed_packet longlong(21) charset 63 unsigned binary
+# net_write_timeout longlong(21) charset 63 unsigned binary
+# performance_schema longlong(1) charset 63 binary
+# sql_mode var_string(87380,31) charset 255
+# system_time_zone var_string(87380,31) charset 255
+# time_zone var_string(87380,31) charset 255
+# transaction_isolation var_string(87380,31) charset 255
+# wait_timeout longlong(21) charset 63 unsigned binary
+  = auto_increment_increment | character_set_client | character_set_connection | character_set_results | character_set_server | collation_server | collation_connection | init_connect | interactive_timeout | license | lower_case_table_names | max_allowed_packet | net_write_timeout | performance_schema | sql_mode | system_time_zone | time_zone | transaction_isolation | wait_timeout
+  1 | utf8mb4 | utf8mb4 | utf8mb4 | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci |  | 28800 | GPL | 0 | 67108864 | 60 | 1 | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | UTC | SYSTEM | REPEATABLE-READ | 28800
+  rows 1
+>>> a74f473f s1 SET character_set_results = NULL
+  ok 0
+>>> 53023b4c s1 SET autocommit=1
+  ok 0
+>>> 514ab917 s1 SET autocommit=0
+  ok 0
+>>> 3fe61a39 s1 SELECT @@session.transaction_isolation
+# @@session.transaction_isolation var_string(65535,31) charset 33
+  = @@session.transaction_isolation
+  REPEATABLE-READ
+  rows 1
+>>> dd529370 s1 ROLLBACK
+  ok 0
+>>> de529503 s1 ROLLBACK
+  ok 0
+>>> 56ec9e5d s1 
+  left
+>>> c15ffc3c s2 USE `hibernate`
+  ok 0
+>>> 9843aacb s2 /* mysql-connector-j-9.7.0 (Revision: 0aade1f13bcc98faf7dda5c02e782481eb291f62) */SELECT @@session.a
+# auto_increment_increment longlong(21) charset 63 unsigned binary
+# character_set_client var_string(87380,31) charset 255
+# character_set_connection var_string(87380,31) charset 255
+# character_set_results var_string(87380,31) charset 255
+# character_set_server var_string(87380,31) charset 255
+# collation_server var_string(87380,31) charset 255
+# collation_connection var_string(87380,31) charset 255
+# init_connect var_string(87380,31) charset 255
+# interactive_timeout longlong(21) charset 63 unsigned binary
+# license var_string(87380,31) charset 255
+# lower_case_table_names longlong(21) charset 63 unsigned binary
+# max_allowed_packet longlong(21) charset 63 unsigned binary
+# net_write_timeout longlong(21) charset 63 unsigned binary
+# performance_schema longlong(1) charset 63 binary
+# sql_mode var_string(87380,31) charset 255
+# system_time_zone var_string(87380,31) charset 255
+# time_zone var_string(87380,31) charset 255
+# transaction_isolation var_string(87380,31) charset 255
+# wait_timeout longlong(21) charset 63 unsigned binary
+  = auto_increment_increment | character_set_client | character_set_connection | character_set_results | character_set_server | collation_server | collation_connection | init_connect | interactive_timeout | license | lower_case_table_names | max_allowed_packet | net_write_timeout | performance_schema | sql_mode | system_time_zone | time_zone | transaction_isolation | wait_timeout
+  1 | utf8mb4 | utf8mb4 | utf8mb4 | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci |  | 28800 | GPL | 0 | 67108864 | 60 | 1 | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | UTC | SYSTEM | REPEATABLE-READ | 28800
+  rows 1
+>>> 3ee2097c s2 SET character_set_results = NULL
+  ok 0
+>>> c441e96f s2 SET autocommit=1
+  ok 0
+>>> e5f99e04 s2 SET autocommit=0
+  ok 0
+>>> e6f99f97 s2 SET autocommit=0
+  ok 0
+>>> 64f3aa4d s2 SELECT WORD FROM INFORMATION_SCHEMA.KEYWORDS WHERE RESERVED = 1 ORDER BY WORD
+# WORD var_string(512) charset 255
+  = WORD
+  ACCESSIBLE
+  ADD
+  ALL
+  ALTER
+  ANALYZE
+  AND
+  AS
+  ASC
+  ASENSITIVE
+  BEFORE
+  BETWEEN
+  BIGINT
+  BINARY
+  BLOB
+  BOTH
+  BY
+  CALL
+  CASCADE
+  CASE
+  CHANGE
+  CHAR
+  CHARACTER
+  CHECK
+  COLLATE
+  COLUMN
+  CONDITION
+  CONSTRAINT
+  CONTINUE
+  CONVERT
+  CREATE
+  CROSS
+  CUBE
+  CUME_DIST
+  CURRENT_DATE
+  CURRENT_TIME
+  CURRENT_TIMESTAMP
+  CURRENT_USER
+  CURSOR
+  DATABASE
+  DATABASES
+  DAY_HOUR
+  DAY_MICROSECOND
+  DAY_MINUTE
+  DAY_SECOND
+  DEC
+  DECIMAL
+  DECLARE
+  DEFAULT
+  DELAYED
+  DELETE
+  DENSE_RANK
+  DESC
+  DESCRIBE
+  DETERMINISTIC
+  DISTINCT
+  DISTINCTROW
+  DIV
+  DOUBLE
+  DROP
+  DUAL
+  EACH
+  ELSE
+  ELSEIF
+  EMPTY
+  ENCLOSED
+  ESCAPED
+  EXCEPT
+  EXISTS
+  EXIT
+  EXPLAIN
+  FALSE
+  FETCH
+  FIRST_VALUE
+  FLOAT
+  FLOAT4
+  FLOAT8
+  FOR
+  FORCE
+  FOREIGN
+  FROM
+  FULLTEXT
+  FUNCTION
+  GENERATED
+  GET
+  GRANT
+  GROUP
+  GROUPING
+  GROUPS
+  HAVING
+  HIGH_PRIORITY
+  HOUR_MICROSECOND
+  HOUR_MINUTE
+  HOUR_SECOND
+  IF
+  IGNORE
+  IN
+  INDEX
+  INFILE
+  INNER
+  INOUT
+  INSENSITIVE
+  INSERT
+  INT
+  INT1
+  INT2
+  INT3
+  INT4
+  INT8
+  INTEGER
+  INTERSECT
+  INTERVAL
+  INTO
+  IO_AFTER_GTIDS
+  IO_BEFORE_GTIDS
+  IS
+  ITERATE
+  JOIN
+  JSON_TABLE
+  KEY
+  KEYS
+  KILL
+  LAG
+  LAST_VALUE
+  LATERAL
+  LEAD
+  LEADING
+  LEAVE
+  LEFT
+  LIKE
+  LIMIT
+  LINEAR
+  LINES
+  LOAD
+  LOCALTIME
+  LOCALTIMESTAMP
+  LOCK
+  LONG
+  LONGBLOB
+  LONGTEXT
+  LOOP
+  LOW_PRIORITY
+  MATCH
+  MAXVALUE
+  MEDIUMBLOB
+  MEDIUMINT
+  MEDIUMTEXT
+  MIDDLEINT
+  MINUTE_MICROSECOND
+  MINUTE_SECOND
+  MOD
+  MODIFIES
+  NATURAL
+  NO_WRITE_TO_BINLOG
+  NOT
+  NTH_VALUE
+  NTILE
+  NULL
+  NUMERIC
+  OF
+  ON
+  OPTIMIZE
+  OPTIMIZER_COSTS
+  OPTION
+  OPTIONALLY
+  OR
+  ORDER
+  OUT
+  OUTER
+  OUTFILE
+  OVER
+  PARTITION
+  PERCENT_RANK
+  PRECISION
+  PRIMARY
+  PROCEDURE
+  PURGE
+  QUALIFY
+  RANGE
+  RANK
+  READ
+  READ_WRITE
+  READS
+  REAL
+  RECURSIVE
+  REFERENCES
+  REGEXP
+  RELEASE
+  RENAME
+  REPEAT
+  REPLACE
+  REQUIRE
+  RESIGNAL
+  RESTRICT
+  RETURN
+  REVOKE
+  RIGHT
+  RLIKE
+  ROW
+  ROW_NUMBER
+  ROWS
+  SCHEMA
+  SCHEMAS
+  SECOND_MICROSECOND
+  SELECT
+  SENSITIVE
+  SEPARATOR
+  SET
+  SHOW
+  SIGNAL
+  SMALLINT
+  SPATIAL
+  SPECIFIC
+  SQL
+  SQL_BIG_RESULT
+  SQL_CALC_FOUND_ROWS
+  SQL_SMALL_RESULT
+  SQLEXCEPTION
+  SQLSTATE
+  SQLWARNING
+  SSL
+  STARTING
+  STORED
+  STRAIGHT_JOIN
+  SYSTEM
+  TABLE
+  TABLESAMPLE
+  TERMINATED
+  THEN
+  TINYBLOB
+  TINYINT
+  TINYTEXT
+  TO
+  TRAILING
+  TRIGGER
+  TRUE
+  UNDO
+  UNION
+  UNIQUE
+  UNLOCK
+  UNSIGNED
+  UPDATE
+  USAGE
+  USE
+  USING
+  UTC_DATE
+  UTC_TIME
+  UTC_TIMESTAMP
+  VALUES
+  VARBINARY
+  VARCHAR
+  VARCHARACTER
+  VARYING
+  VIRTUAL
+  WHEN
+  WHERE
+  WHILE
+  WINDOW
+  WITH
+  WRITE
+  XOR
+  YEAR_MONTH
+  ZEROFILL
+  rows 262
+>>> 26a2f803 s2 SELECT @@character_set_database, @@sql_mode
+# @@character_set_database var_string(65535,31) charset 33
+# @@sql_mode var_string(65535,31) charset 33
+  = @@character_set_database | @@sql_mode
+  utf8mb4 | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION
+  rows 1
+>>> 8a3be752 s2 SELECT @@session.transaction_isolation
+# @@session.transaction_isolation var_string(65535,31) charset 33
+  = @@session.transaction_isolation
+  REPEATABLE-READ
+  rows 1
+>>> c341e7dc s2 SET autocommit=1
+  ok 0
+>>> 80f318b6 s2 COMMIT
+  ok 0
+>>> 9c5f9d45 s2 SELECT @@session.transaction_read_only
+# @@session.transaction_read_only longlong(1) charset 63 binary
+  = @@session.transaction_read_only
+  0
+  rows 1
+>>> 9008b478 s2 create table Book (year integer, id binary(16) not null, isbn varchar(255), primary key (id)) engine
+  ok 0
+>>> 9b5f9bb2 s2 SELECT @@session.transaction_read_only
+# @@session.transaction_read_only longlong(1) charset 63 binary
+  = @@session.transaction_read_only
+  0
+  rows 1
+>>> 7c8e55f6 s2 create table Category (id integer not null, up_id integer, sort varchar(8) not null check ((sort in 
+  ok 0
+>>> b8a6db6f s2 create table Customer_tags (Customer_id bigint not null, tags varchar(255)) engine=InnoDB
+  ok 0
+>>> 1e21b3a3 s2 create table customers (active bit, born date, version integer not null, changed datetime(6) not nul
+  ok 0
+>>> 17d0ecd2 s2 create table Food (kcal float(23), opens time(0), id binary(16) not null, primary key (id)) engine=I
+  ok 0
+>>> 19fadd50 s2 create table hibernate_sequences (next_val bigint, sequence_name varchar(255) not null, primary key 
+  ok 0
+>>> 1e876836 s2 insert into hibernate_sequences(sequence_name, next_val) values ('default',0)
+  ok 1
+>>> 02d78684 s2 create table Job (mark varchar(1) not null, prio smallint not null, small tinyint not null, due date
+  ok 0
+>>> 66a71108 s2 create table Job_SEQ (next_val bigint) engine=InnoDB
+  ok 0
+>>> 01c236c3 s2 insert into Job_SEQ ( next_val ) values ( 1 )
+  ok 1
+>>> 36a20733 s2 create table order_lines (quantity integer not null, weight float(53) not null, order_id bigint not 
+  ok 0
+>>> d12b2dee s2 create table orders (other tinyint check ((other between 0 and 2)), took decimal(21,0), total decima
+  ok 0
+>>> 2b2f30aa s2 create table Product (gone bit not null, price decimal(10,4), id binary(16) not null, title varchar(
+  ok 0
+>>> a07d727c s2 create table Product_Category (categories_id integer not null, Product_id binary(16) not null, prima
+  ok 0
+>>> e5613723 s2 alter table Category add constraint UKcv3sighdl8a4sbeo4pen965ct unique (code)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> bc109097 s2 alter table Customer_tags add constraint UK8he226njutirev272r037vdm1 unique (Customer_id, tags)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> db45ce30 s2 create index IDXfm6r1xgc6gika6963xc5mubwf on customers (name, city)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> d75b5e56 s2 alter table customers add constraint UKrfbvkrffamfql7cjmen8v976v unique (email)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 5d818aa7 s2 alter table Book add constraint FKam4sd2h50y6x8ls1ngbjc8ms5 foreign key (id) references Product (id)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> f2af99dd s2 alter table Category add constraint FK4mawe8dnywgckg699r8dbu43h foreign key (up_id) references Categ
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 2f9372cf s2 alter table Customer_tags add constraint FKcfuoyg8noelwc4qmoj6eaakjf foreign key (Customer_id) refer
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 82130212 s2 alter table Food add constraint FKiu7cmcp9weucgcwhdo2s5gexg foreign key (id) references Product (id)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> fe022d0e s2 alter table order_lines add constraint FK1smc0s578t2oih21yn9hw6usr foreign key (order_id) references
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 53f68814 s2 alter table order_lines add constraint FKqg866henp2rqqrvv7a9lw2r8g foreign key (product_id) referenc
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 7351386b s2 alter table orders add constraint FKpxtb8awmi0dk6smoh2vp1litg foreign key (customer_id) references c
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 5f52919f s2 alter table Product_Category add constraint FKsy7q8j4xxsfvdetx28wijyc0c foreign key (categories_id) 
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> ba99b3d8 s2 alter table Product_Category add constraint FKjmo7hn5p4f6ritlabrnfd5jxy foreign key (Product_id) ref
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> ca04022b s3 USE `hibernate`
+  ok 0
+>>> 1d2ecd5e s3 /* mysql-connector-j-9.7.0 (Revision: 0aade1f13bcc98faf7dda5c02e782481eb291f62) */SELECT @@session.a
+# auto_increment_increment longlong(21) charset 63 unsigned binary
+# character_set_client var_string(87380,31) charset 255
+# character_set_connection var_string(87380,31) charset 255
+# character_set_results var_string(87380,31) charset 255
+# character_set_server var_string(87380,31) charset 255
+# collation_server var_string(87380,31) charset 255
+# collation_connection var_string(87380,31) charset 255
+# init_connect var_string(87380,31) charset 255
+# interactive_timeout longlong(21) charset 63 unsigned binary
+# license var_string(87380,31) charset 255
+# lower_case_table_names longlong(21) charset 63 unsigned binary
+# max_allowed_packet longlong(21) charset 63 unsigned binary
+# net_write_timeout longlong(21) charset 63 unsigned binary
+# performance_schema longlong(1) charset 63 binary
+# sql_mode var_string(87380,31) charset 255
+# system_time_zone var_string(87380,31) charset 255
+# time_zone var_string(87380,31) charset 255
+# transaction_isolation var_string(87380,31) charset 255
+# wait_timeout longlong(21) charset 63 unsigned binary
+  = auto_increment_increment | character_set_client | character_set_connection | character_set_results | character_set_server | collation_server | collation_connection | init_connect | interactive_timeout | license | lower_case_table_names | max_allowed_packet | net_write_timeout | performance_schema | sql_mode | system_time_zone | time_zone | transaction_isolation | wait_timeout
+  1 | utf8mb4 | utf8mb4 | utf8mb4 | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci |  | 28800 | GPL | 0 | 67108864 | 60 | 1 | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | UTC | SYSTEM | REPEATABLE-READ | 28800
+  rows 1
+>>> 33206515 s3 SET character_set_results = NULL
+  ok 0
+>>> 9d11e0e2 s3 SET autocommit=1
+  ok 0
+>>> 1bf8f8ed s3 SET autocommit=0
+  ok 0
+>>> 1af8f75a s3 SET autocommit=0
+  ok 0
+>>> 325c995a s3 select next_val from hibernate_sequences where sequence_name='default' for update
+# next_val longlong(20) charset 63 from hibernate.hibernate_sequences
+  = next_val
+  0
+  rows 1
+>>> c49282ce s3 update hibernate_sequences set next_val=50 where next_val=0 and sequence_name='default'
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 0451e657 s3 COMMIT
+  ok 0
+>>> 9e11e275 s3 SET autocommit=1
+  ok 0
+>>> 335c9aed s3 select next_val from hibernate_sequences where sequence_name='default' for update
+# next_val longlong(20) charset 63 from hibernate.hibernate_sequences
+  = next_val
+  50
+  rows 1
+>>> 4c04ac91 s3 update hibernate_sequences set next_val=100 where next_val=50 and sequence_name='default'
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 0351e4c4 s3 COMMIT
+  ok 0
+>>> f4da5ecd s2 insert into Category (code,up_id,sort,id) values ('alltext',null,'Category',1)
+  ok 1
+>>> 494c1ce3 s2 insert into Category (code,up_id,why,sort,id) values ('sptext',1,'é','Special',2)
+  ok 1
+>>> 553a1ed5 s2 insert into Product (gone,price,raw,text,title,id) values (0,12.5,x'0001ff','long long long long lon
+  ok 1
+>>> b357979e s2 insert into Book (isbn,year,id) values ('978',2024,x'00000000000000010000000000000004')
+  ok 1
+>>> 141b8e37 s2 insert into Product (gone,price,raw,text,title,id) values (0,0.3333,null,null,'Bread',x'000000000000
+  ok 1
+>>> baef6a6a s2 insert into Food (kcal,opens,id) values (2.5,'07:30:00',x'00000000000000020000000000000004')
+  ok 1
+>>> 43cc5ab8 s2 insert into customers (active,city,zip,born,changed,email,extra,made,name,version) values (1,'Oslo',
+  ok 1 id 1
+>>> 3a7b57e6 s2 insert into customers (active,city,zip,born,changed,email,extra,made,name,version) values (1,'Rome',
+  ok 1 id 2
+>>> 3cd0c8bc s2 insert into orders (at,changed,customer_id,kind,made,other,took,total,version) values ('2024-01-01 0
+  ok 1 id 1
+>>> 177bbfe1 s2 insert into order_lines (quantity,weight,order_id,product_id) values (1,0.0,1,x'00000000000000010000
+  ok 1
+>>> f48236d6 s2 insert into customers (active,city,zip,born,changed,email,extra,made,name,version) values (1,'Oslo',
+  ok 1 id 3
+>>> 8f9f0c45 s2 insert into orders (at,changed,customer_id,kind,made,other,took,total,version) values ('2024-01-01 0
+  ok 1 id 2
+>>> 7d0e7d2e s2 insert into order_lines (quantity,weight,order_id,product_id) values (1,0.0,2,x'00000000000000010000
+  ok 1
+>>> e3e8f18d s2 insert into orders (at,changed,customer_id,kind,made,other,took,total,version) values ('2024-01-02 0
+  ok 1 id 3
+>>> dbb64138 s2 insert into order_lines (quantity,weight,order_id,product_id) values (2,0.1,3,x'00000000000000020000
+  ok 1
+>>> c101eafe s2 insert into customers (active,city,zip,born,changed,email,extra,made,name,version) values (1,'Rome',
+  ok 1 id 4
+>>> afd11ef9 s2 insert into orders (at,changed,customer_id,kind,made,other,took,total,version) values ('2024-01-01 0
+  ok 1 id 4
+>>> 7d36021c s2 insert into order_lines (quantity,weight,order_id,product_id) values (1,0.0,4,x'00000000000000010000
+  ok 1
+>>> 970b67b7 s2 insert into orders (at,changed,customer_id,kind,made,other,took,total,version) values ('2024-01-02 0
+  ok 1 id 5
+>>> e1604ede s2 insert into order_lines (quantity,weight,order_id,product_id) values (2,0.1,5,x'00000000000000020000
+  ok 1
+>>> a54be192 s2 insert into orders (at,changed,customer_id,kind,made,other,took,total,version) values ('2024-01-03 0
+  ok 1 id 6
+>>> ae203472 s2 insert into order_lines (quantity,weight,order_id,product_id) values (3,0.2,6,x'00000000000000010000
+  ok 1
+>>> 04b15716 s2 insert into customers (active,city,zip,born,changed,email,extra,made,name,version) values (1,'Oslo',
+  ok 1 id 5
+>>> 5ce5bf83 s2 insert into orders (at,changed,customer_id,kind,made,other,took,total,version) values ('2024-01-01 0
+  ok 1 id 7
+>>> d68f075b s2 insert into order_lines (quantity,weight,order_id,product_id) values (1,0.0,7,x'00000000000000010000
+  ok 1
+>>> 8cb8a555 s2 insert into orders (at,changed,customer_id,kind,made,other,took,total,version) values ('2024-01-02 0
+  ok 1 id 8
+>>> a3e92f33 s2 insert into order_lines (quantity,weight,order_id,product_id) values (2,0.1,8,x'00000000000000020000
+  ok 1
+>>> 8552f663 s2 insert into orders (at,changed,customer_id,kind,made,other,took,total,version) values ('2024-01-03 0
+  ok 1 id 9
+>>> 81509691 s2 insert into order_lines (quantity,weight,order_id,product_id) values (3,0.2,9,x'00000000000000010000
+  ok 1
+>>> 81288d43 s2 insert into orders (at,changed,customer_id,kind,made,other,took,total,version) values ('2024-01-04 0
+  ok 1 id 10
+>>> 068f1368 s2 insert into order_lines (quantity,weight,order_id,product_id) values (4,0.30000000000000004,10,x'000
+  ok 1
+>>> df4b66f2 s2 insert into customers (active,city,zip,born,changed,email,extra,made,name,version) values (1,'Rome',
+  ok 1 id 6
+>>> a285945d s2 insert into orders (at,changed,customer_id,kind,made,other,took,total,version) values ('2024-01-01 0
+  ok 1 id 11
+>>> 5acbd40e s2 insert into order_lines (quantity,weight,order_id,product_id) values (1,0.0,11,x'0000000000000001000
+  ok 1
+>>> 9fb4cfcf s2 insert into orders (at,changed,customer_id,kind,made,other,took,total,version) values ('2024-01-02 0
+  ok 1 id 12
+>>> c023e1ca s2 insert into order_lines (quantity,weight,order_id,product_id) values (2,0.1,12,x'0000000000000002000
+  ok 1
+>>> 88a712a6 s2 insert into orders (at,changed,customer_id,kind,made,other,took,total,version) values ('2024-01-03 0
+  ok 1 id 13
+>>> 984bd4f8 s2 insert into order_lines (quantity,weight,order_id,product_id) values (3,0.2,13,x'0000000000000001000
+  ok 1
+>>> 35148694 s2 insert into orders (at,changed,customer_id,kind,made,other,took,total,version) values ('2024-01-04 0
+  ok 1 id 14
+>>> cd87cc9c s2 insert into order_lines (quantity,weight,order_id,product_id) values (4,0.30000000000000004,14,x'000
+  ok 1
+>>> 1eda26cb s2 insert into orders (at,changed,customer_id,kind,made,other,took,total,version) values ('2024-01-05 0
+  ok 1 id 15
+>>> 8de3f863 s3 select next_val as id_val from Job_SEQ for update
+# id_val longlong(20) charset 63 from hibernate.Job_SEQ (Job_SEQ.next_val)
+  = id_val
+  1
+  rows 1
+>>> d32678d4 s3 update Job_SEQ set next_val= 51 where next_val=1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 0651e97d s3 COMMIT
+  ok 0
+>>> 8ce3f6d0 s3 select next_val as id_val from Job_SEQ for update
+# id_val longlong(20) charset 63 from hibernate.Job_SEQ (Job_SEQ.next_val)
+  = id_val
+  51
+  rows 1
+>>> d44b524d s3 update Job_SEQ set next_val= 101 where next_val=51
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 0551e7ea s3 COMMIT
+  ok 0
+>>> 4dfbe9c2 s2 insert into order_lines (quantity,weight,order_id,product_id) values (5,0.4,15,x'0000000000000001000
+  ok 1
+>>> d8808aaa s2 insert into Job (due,mark,prio,small,state,id) values ('2024-01-01 00:00:00','x',0,0,'new',1)
+  ok 1
+>>> 97210c30 s2 insert into Job (due,mark,prio,small,state,id) values ('2024-01-01 00:00:00','x',1,0,'new',2)
+  ok 1
+>>> a2f30036 s2 insert into Job (due,mark,prio,small,state,id) values ('2024-01-01 00:00:00','x',2,0,'new',3)
+  ok 1
+>>> f013875b s2 insert into Job (due,mark,prio,small,state,id) values ('2024-01-01 00:00:00','x',0,0,'new',4)
+  ok 1
+>>> 451a7f77 s2 insert into Job (due,mark,prio,small,state,id) values ('2024-01-01 00:00:00','x',1,0,'new',5)
+  ok 1
+>>> 7f11be6f s2 insert into Job (due,mark,prio,small,state,id) values ('2024-01-01 00:00:00','x',2,0,'new',6)
+  ok 1
+>>> 91367768 s2 insert into Job (due,mark,prio,small,state,id) values ('2024-01-01 00:00:00','x',0,0,'new',7)
+  ok 1
+>>> b138bf16 s2 insert into Job (due,mark,prio,small,state,id) values ('2024-01-01 00:00:00','x',1,0,'new',8)
+  ok 1
+>>> faf7be50 s2 insert into Job (due,mark,prio,small,state,id) values ('2024-01-01 00:00:00','x',2,0,'new',9)
+  ok 1
+>>> bcb25544 s2 insert into Job (due,mark,prio,small,state,id) values ('2024-01-01 00:00:00','x',0,0,'new',10)
+  ok 1
+>>> 2ccc9f6e s2 insert into Job (due,mark,prio,small,state,id) values ('2024-01-01 00:00:00','x',1,0,'new',11)
+  ok 1
+>>> 5c91ab30 s2 insert into Job (due,mark,prio,small,state,id) values ('2024-01-01 00:00:00','x',2,0,'new',12)
+  ok 1
+>>> 1b8f6537 s2 insert into Job (due,mark,prio,small,state,id) values ('2024-01-01 00:00:00','x',0,0,'new',13)
+  ok 1
+>>> 6c155907 s2 insert into Job (due,mark,prio,small,state,id) values ('2024-01-01 00:00:00','x',1,0,'new',14)
+  ok 1
+>>> 0a8b1e77 s2 insert into Job (due,mark,prio,small,state,id) values ('2024-01-01 00:00:00','x',2,0,'new',15)
+  ok 1
+>>> 9555ad9e s2 insert into Job (due,mark,prio,small,state,id) values ('2024-01-01 00:00:00','x',0,0,'new',16)
+  ok 1
+>>> 0dd619d4 s2 insert into Job (due,mark,prio,small,state,id) values ('2024-01-01 00:00:00','x',1,0,'new',17)
+  ok 1
+>>> 76a95e16 s2 insert into Job (due,mark,prio,small,state,id) values ('2024-01-01 00:00:00','x',2,0,'new',18)
+  ok 1
+>>> dcab7401 s2 insert into Job (due,mark,prio,small,state,id) values ('2024-01-01 00:00:00','x',0,0,'new',19)
+  ok 1
+>>> 47144ad6 s2 insert into Job (due,mark,prio,small,state,id) values ('2024-01-01 00:00:00','x',1,0,'new',20)
+  ok 1
+>>> 717dcd56 s2 insert into Job (due,mark,prio,small,state,id) values ('2024-01-01 00:00:00','x',2,0,'new',21)
+  ok 1
+>>> e5e9426b s2 insert into Job (due,mark,prio,small,state,id) values ('2024-01-01 00:00:00','x',0,0,'new',22)
+  ok 1
+>>> bbff859d s2 insert into Job (due,mark,prio,small,state,id) values ('2024-01-01 00:00:00','x',1,0,'new',23)
+  ok 1
+>>> 4ed9c00f s2 insert into Job (due,mark,prio,small,state,id) values ('2024-01-01 00:00:00','x',2,0,'new',24)
+  ok 1
+>>> 19f02f8c s2 insert into Job (due,mark,prio,small,state,id) values ('2024-01-01 00:00:00','x',0,0,'new',25)
+  ok 1
+>>> 30ba5e96 s2 insert into Product_Category (Product_id,categories_id) values (x'00000000000000010000000000000004',
+  ok 1
+>>> a5a5995d s2 insert into Product_Category (Product_id,categories_id) values (x'00000000000000010000000000000004',
+  ok 1
+>>> e948045b s2 insert into Customer_tags (Customer_id,tags) values (1,'a')
+  ok 1
+>>> ea25484e s2 insert into Customer_tags (Customer_id,tags) values (1,'b0')
+  ok 1
+>>> f108f2b8 s2 insert into Customer_tags (Customer_id,tags) values (2,'a')
+  ok 1
+>>> 7d9fd0a8 s2 insert into Customer_tags (Customer_id,tags) values (2,'b1')
+  ok 1
+>>> bb7f5f36 s2 insert into Customer_tags (Customer_id,tags) values (3,'b2')
+  ok 1
+>>> 2c43b809 s2 insert into Customer_tags (Customer_id,tags) values (3,'a')
+  ok 1
+>>> 427334c6 s2 insert into Customer_tags (Customer_id,tags) values (4,'a')
+  ok 1
+>>> 8131011c s2 insert into Customer_tags (Customer_id,tags) values (4,'b3')
+  ok 1
+>>> 306f342f s2 insert into Customer_tags (Customer_id,tags) values (5,'a')
+  ok 1
+>>> 2074f5a6 s2 insert into Customer_tags (Customer_id,tags) values (5,'b4')
+  ok 1
+>>> bd8b470c s2 insert into Customer_tags (Customer_id,tags) values (6,'a')
+  ok 1
+>>> 71e32a68 s2 insert into Customer_tags (Customer_id,tags) values (6,'b5')
+  ok 1
+>>> 81f31a49 s2 COMMIT
+  ok 0
+>>> d1fcb7ff s3 select c1_0.id,c1_0.active,c1_0.city,c1_0.zip,c1_0.born,c1_0.changed,c1_0.email,c1_0.extra,c1_0.made
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from hibernate.c1_0 (customers.id)
+# active bit(1) charset 63 unsigned from hibernate.c1_0 (customers.active)
+# city var_string(1020) charset 255 part_key from hibernate.c1_0 (customers.city)
+# zip var_string(40) charset 255 from hibernate.c1_0 (customers.zip)
+# born date(10) charset 63 binary from hibernate.c1_0 (customers.born)
+# changed datetime(26,6) charset 63 not_null binary no_default_value from hibernate.c1_0 (customers.changed)
+# email var_string(1020) charset 255 unique_key part_key from hibernate.c1_0 (customers.email)
+# extra json(4294967295) charset 63 blob binary from hibernate.c1_0 (customers.extra)
+# made datetime(26,6) charset 63 not_null binary no_default_value from hibernate.c1_0 (customers.made)
+# name var_string(320) charset 255 not_null multiple_key no_default_value part_key from hibernate.c1_0 (customers.name)
+# version long(11) charset 63 not_null no_default_value from hibernate.c1_0 (customers.version)
+  = id | active | city | zip | born | changed | email | extra | made | name | version
+  6 | 0x01 | Rome | 05 | 1990-02-06 | 2026-12-27 20:45:06.606422 | text5@x.io | {"k": 5, "l": [1, "x"]} | 2026-12-27 20:45:06.606465 | C5 | 0
+  rows 1
+>>> fe1c6794 s2 select o1_0.customer_id,o1_0.id,o1_0.at,o1_0.changed,(select count(*) from order_lines l where l.ord
+# customer_id longlong(20) charset 63 multiple_key no_default_value part_key from hibernate.o1_0 (orders.customer_id)
+# id longlong(20) charset 63 pri_key auto_increment part_key from hibernate.o1_0 (orders.id)
+# at datetime(26,6) charset 63 binary from hibernate.o1_0 (orders.at)
+# changed datetime(26,6) charset 63 binary no_default_value from hibernate.o1_0 (orders.changed)
+# (select count(*) from order_lines l where l.order_id = o1_0.id) longlong(21) charset 63 binary
+# kind string(16) charset 255 enum from hibernate.o1_0 (orders.kind)
+# made datetime(26,6) charset 63 binary no_default_value from hibernate.o1_0 (orders.made)
+# other tiny(4) charset 63 from hibernate.o1_0 (orders.other)
+# took newdecimal(22) charset 63 from hibernate.o1_0 (orders.took)
+# total newdecimal(14,2) charset 63 from hibernate.o1_0 (orders.total)
+# version long(11) charset 63 no_default_value from hibernate.o1_0 (orders.version)
+  = customer_id | id | at | changed | (select count(*) from order_lines l where l.order_id = o1_0.id) | kind | made | other | took | total | version
+  6 | 11 | 2024-01-01 08:00:00.000000 | 2026-12-27 20:45:06.609464 | 1 | NEW | 2026-12-27 20:45:06.609491 | 1 | 90000000000 | 0.25 | 0
+  6 | 12 | 2024-01-02 08:00:00.000000 | 2026-12-27 20:45:06.622001 | 1 | PAID | 2026-12-27 20:45:06.622065 | 1 | 90000000000 | 1.25 | 0
+  6 | 13 | 2024-01-03 08:00:00.000000 | 2026-12-27 20:45:06.635072 | 1 | SENT | 2026-12-27 20:45:06.635127 | 1 | 90000000000 | 2.25 | 0
+  6 | 14 | 2024-01-04 08:00:00.000000 | 2026-12-27 20:45:06.645255 | 1 | NEW | 2026-12-27 20:45:06.645300 | 1 | 90000000000 | 3.25 | 0
+  6 | 15 | 2024-01-05 08:00:00.000000 | 2026-12-27 20:45:06.655606 | 1 | PAID | 2026-12-27 20:45:06.655657 | 1 | 90000000000 | 4.25 | 0
+  rows 5
+>>> 148dfedd s3 select t1_0.Customer_id,t1_0.tags from Customer_tags t1_0 where t1_0.Customer_id=6
+# Customer_id longlong(20) charset 63 not_null multiple_key no_default_value part_key from hibernate.t1_0 (Customer_tags.Customer_id)
+# tags var_string(1020) charset 255 part_key from hibernate.t1_0 (Customer_tags.tags)
+  = Customer_id | tags
+  6 | a
+  6 | b5
+  rows 2
+>>> 0cf87ced s2 select l1_0.order_id,l1_0.product_id,p1_0.id,case when p1_1.id is not null then 1 when p1_2.id is no
+# order_id longlong(20) charset 63 not_null pri_key no_default_value part_key from hibernate.l1_0 (order_lines.order_id)
+# product_id string(16) charset 63 not_null pri_key multiple_key binary no_default_value part_key from hibernate.l1_0 (order_lines.product_id)
+# id string(16) charset 63 pri_key binary no_default_value part_key from hibernate.p1_0 (Product.id)
+# case when p1_1.id is not null then 1 when p1_2.id is not null then 2 when p1_0.id is not null then 0 end longlong(2) charset 63 binary
+# gone bit(1) charset 63 unsigned no_default_value from hibernate.p1_0 (Product.gone)
+# price newdecimal(12,4) charset 63 from hibernate.p1_0 (Product.price)
+# raw blob(4294967295) charset 63 blob binary from hibernate.p1_0 (Product.raw)
+# text blob(4294967295) charset 255 blob from hibernate.p1_0 (Product.text)
+# title var_string(1020) charset 255 from hibernate.p1_0 (Product.title)
+# isbn var_string(1020) charset 255 from hibernate.p1_1 (Book.isbn)
+# year long(11) charset 63 from hibernate.p1_1 (Book.year)
+# kcal float(12,31) charset 63 from hibernate.p1_2 (Food.kcal)
+# opens time(10) charset 63 binary from hibernate.p1_2 (Food.opens)
+# quantity long(11) charset 63 not_null no_default_value from hibernate.l1_0 (order_lines.quantity)
+# weight double(22,31) charset 63 not_null no_default_value from hibernate.l1_0 (order_lines.weight)
+  = order_id | product_id | id | case when p1_1.id is not null then 1 when p1_2.id is not null then 2 when p1_0.id is not null then 0 end | gone | price | raw | text | title | isbn | year | kcal | opens | quantity | weight
+  11 | 0x00000000000000010000000000000004 | 0x00000000000000010000000000000004 | 1 | 0x00 | 12.5000 | 0x0001ff | long long long long long long long long long  | It's | 978 | 2024 | \N | \N | 1 | 0
+  rows 1
+>>> 906c170d s3 select l1_0.order_id,l1_0.product_id,p1_0.id,case when p1_1.id is not null then 1 when p1_2.id is no
+# order_id longlong(20) charset 63 not_null pri_key no_default_value part_key from hibernate.l1_0 (order_lines.order_id)
+# product_id string(16) charset 63 not_null pri_key multiple_key binary no_default_value part_key from hibernate.l1_0 (order_lines.product_id)
+# id string(16) charset 63 pri_key binary no_default_value part_key from hibernate.p1_0 (Product.id)
+# case when p1_1.id is not null then 1 when p1_2.id is not null then 2 when p1_0.id is not null then 0 end longlong(2) charset 63 binary
+# gone bit(1) charset 63 unsigned no_default_value from hibernate.p1_0 (Product.gone)
+# price newdecimal(12,4) charset 63 from hibernate.p1_0 (Product.price)
+# raw blob(4294967295) charset 63 blob binary from hibernate.p1_0 (Product.raw)
+# text blob(4294967295) charset 255 blob from hibernate.p1_0 (Product.text)
+# title var_string(1020) charset 255 from hibernate.p1_0 (Product.title)
+# isbn var_string(1020) charset 255 from hibernate.p1_1 (Book.isbn)
+# year long(11) charset 63 from hibernate.p1_1 (Book.year)
+# kcal float(12,31) charset 63 from hibernate.p1_2 (Food.kcal)
+# opens time(10) charset 63 binary from hibernate.p1_2 (Food.opens)
+# quantity long(11) charset 63 not_null no_default_value from hibernate.l1_0 (order_lines.quantity)
+# weight double(22,31) charset 63 not_null no_default_value from hibernate.l1_0 (order_lines.weight)
+  = order_id | product_id | id | case when p1_1.id is not null then 1 when p1_2.id is not null then 2 when p1_0.id is not null then 0 end | gone | price | raw | text | title | isbn | year | kcal | opens | quantity | weight
+  12 | 0x00000000000000020000000000000004 | 0x00000000000000020000000000000004 | 2 | 0x00 | 0.3333 | \N | \N | Bread | \N | \N | 2.5 | 07:30:00 | 2 | 0.1
+  rows 1
+>>> 10439753 s3 select p1_0.id,case when p1_1.id is not null then 1 when p1_2.id is not null then 2 when p1_0.id is 
+# id string(16) charset 63 not_null pri_key binary no_default_value part_key from hibernate.p1_0 (Product.id)
+# case when p1_1.id is not null then 1 when p1_2.id is not null then 2 when p1_0.id is not null then 0 end longlong(2) charset 63 binary
+# gone bit(1) charset 63 not_null unsigned no_default_value from hibernate.p1_0 (Product.gone)
+# price newdecimal(12,4) charset 63 from hibernate.p1_0 (Product.price)
+# raw blob(4294967295) charset 63 blob binary from hibernate.p1_0 (Product.raw)
+# text blob(4294967295) charset 255 blob from hibernate.p1_0 (Product.text)
+# title var_string(1020) charset 255 from hibernate.p1_0 (Product.title)
+# isbn var_string(1020) charset 255 from hibernate.p1_1 (Book.isbn)
+# year long(11) charset 63 from hibernate.p1_1 (Book.year)
+# kcal float(12,31) charset 63 from hibernate.p1_2 (Food.kcal)
+# opens time(10) charset 63 binary from hibernate.p1_2 (Food.opens)
+  = id | case when p1_1.id is not null then 1 when p1_2.id is not null then 2 when p1_0.id is not null then 0 end | gone | price | raw | text | title | isbn | year | kcal | opens
+  0x00000000000000010000000000000004 | 1 | 0x00 | 12.5000 | 0x0001ff | long long long long long long long long long  | It's | 978 | 2024 | \N | \N
+  rows 1
+>>> 999b3cea s2 select c1_0.Product_id,c1_1.id,c1_1.sort,c1_1.code,c1_1.up_id,c1_1.why from Product_Category c1_0 jo
+# Product_id string(16) charset 63 not_null pri_key multiple_key binary no_default_value part_key from hibernate.c1_0 (Product_Category.Product_id)
+# id long(11) charset 63 not_null pri_key no_default_value part_key from hibernate.c1_1 (Category.id)
+# sort var_string(32) charset 255 not_null no_default_value from hibernate.c1_1 (Category.sort)
+# code var_string(1020) charset 255 unique_key part_key from hibernate.c1_1 (Category.code)
+# up_id long(11) charset 63 multiple_key part_key from hibernate.c1_1 (Category.up_id)
+# why var_string(1020) charset 255 from hibernate.c1_1 (Category.why)
+  = Product_id | id | sort | code | up_id | why
+  0x00000000000000010000000000000004 | 1 | Category | alltext | \N | \N
+  0x00000000000000010000000000000004 | 2 | Special | sptext | 1 | é
+  rows 2
+>>> b99c709d s3 select c1_0.id,c1_0.active,c1_0.city,c1_0.zip,c1_0.born,c1_0.changed,c1_0.email,c1_0.extra,c1_0.made
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from hibernate.c1_0 (customers.id)
+# active bit(1) charset 63 unsigned from hibernate.c1_0 (customers.active)
+# city var_string(1020) charset 255 part_key from hibernate.c1_0 (customers.city)
+# zip var_string(40) charset 255 from hibernate.c1_0 (customers.zip)
+# born date(10) charset 63 binary from hibernate.c1_0 (customers.born)
+# changed datetime(26,6) charset 63 not_null binary no_default_value from hibernate.c1_0 (customers.changed)
+# email var_string(1020) charset 255 unique_key part_key from hibernate.c1_0 (customers.email)
+# extra json(4294967295) charset 63 blob binary from hibernate.c1_0 (customers.extra)
+# made datetime(26,6) charset 63 not_null binary no_default_value from hibernate.c1_0 (customers.made)
+# name var_string(320) charset 255 not_null multiple_key no_default_value part_key from hibernate.c1_0 (customers.name)
+# version long(11) charset 63 not_null no_default_value from hibernate.c1_0 (customers.version)
+  = id | active | city | zip | born | changed | email | extra | made | name | version
+  1 | 0x01 | Oslo | 00 | 1990-02-01 | 2026-12-27 20:45:05.653590 | text0@x.io | {"k": 0, "l": [1, "x"]} | 2026-12-27 20:45:05.653839 | C0 | 0
+  2 | 0x01 | Rome | 01 | 1990-02-02 | 2026-12-27 20:45:05.806109 | text1@x.io | {"k": 1, "l": [1, "x"]} | 2026-12-27 20:45:05.806164 | C1 | 0
+  rows 2
+>>> 98c8e2c0 s3 select c1_0.id,c1_0.active,c1_0.city,c1_0.zip,c1_0.born,c1_0.changed,c1_0.email,c1_0.extra,c1_0.made
+# id longlong(20) charset 63 not_null from hibernate.c1_0 (customers.id)
+# active bit(1) charset 63 unsigned from hibernate.c1_0 (customers.active)
+# city var_string(1020) charset 255 from hibernate.c1_0 (customers.city)
+# zip var_string(40) charset 255 from hibernate.c1_0 (customers.zip)
+# born date(10) charset 63 binary from hibernate.c1_0 (customers.born)
+# changed datetime(26,6) charset 63 not_null binary no_default_value from hibernate.c1_0 (customers.changed)
+# email var_string(1020) charset 255 from hibernate.c1_0 (customers.email)
+# extra json(4294967295) charset 63 blob binary from hibernate.c1_0 (customers.extra)
+# made datetime(26,6) charset 63 not_null binary no_default_value from hibernate.c1_0 (customers.made)
+# name var_string(320) charset 255 not_null no_default_value from hibernate.c1_0 (customers.name)
+# customer_id longlong(20) charset 63 no_default_value from hibernate.o1_0 (orders.customer_id)
+# id longlong(20) charset 63 from hibernate.o1_0 (orders.id)
+# at datetime(26,6) charset 63 binary from hibernate.o1_0 (orders.at)
+# changed datetime(26,6) charset 63 binary no_default_value from hibernate.o1_0 (orders.changed)
+# (select count(*) from order_lines l where l.order_id = o1_0.id) longlong(21) charset 63
+# kind string(16) charset 255 enum from hibernate.o1_0 (orders.kind)
+# made datetime(26,6) charset 63 binary no_default_value from hibernate.o1_0 (orders.made)
+# other tiny(4) charset 63 from hibernate.o1_0 (orders.other)
+# took newdecimal(22) charset 63 from hibernate.o1_0 (orders.took)
+# total newdecimal(14,2) charset 63 from hibernate.o1_0 (orders.total)
+# version long(11) charset 63 no_default_value from hibernate.o1_0 (orders.version)
+# version long(11) charset 63 not_null no_default_value from hibernate.c1_0 (customers.version)
+  = id | active | city | zip | born | changed | email | extra | made | name | customer_id | id | at | changed | (select count(*) from order_lines l where l.order_id = o1_0.id) | kind | made | other | took | total | version | version
+  6 | 0x01 | Rome | 05 | 1990-02-06 | 2026-12-27 20:45:06.606422 | text5@x.io | {"k": 5, "l": [1, "x"]} | 2026-12-27 20:45:06.606465 | C5 | 6 | 11 | 2024-01-01 08:00:00.000000 | 2026-12-27 20:45:06.609464 | 1 | NEW | 2026-12-27 20:45:06.609491 | 1 | 90000000000 | 0.25 | 0 | 0
+  6 | 0x01 | Rome | 05 | 1990-02-06 | 2026-12-27 20:45:06.606422 | text5@x.io | {"k": 5, "l": [1, "x"]} | 2026-12-27 20:45:06.606465 | C5 | 6 | 12 | 2024-01-02 08:00:00.000000 | 2026-12-27 20:45:06.622001 | 1 | PAID | 2026-12-27 20:45:06.622065 | 1 | 90000000000 | 1.25 | 0 | 0
+  6 | 0x01 | Rome | 05 | 1990-02-06 | 2026-12-27 20:45:06.606422 | text5@x.io | {"k": 5, "l": [1, "x"]} | 2026-12-27 20:45:06.606465 | C5 | 6 | 13 | 2024-01-03 08:00:00.000000 | 2026-12-27 20:45:06.635072 | 1 | SENT | 2026-12-27 20:45:06.635127 | 1 | 90000000000 | 2.25 | 0 | 0
+  6 | 0x01 | Rome | 05 | 1990-02-06 | 2026-12-27 20:45:06.606422 | text5@x.io | {"k": 5, "l": [1, "x"]} | 2026-12-27 20:45:06.606465 | C5 | 6 | 14 | 2024-01-04 08:00:00.000000 | 2026-12-27 20:45:06.645255 | 1 | NEW | 2026-12-27 20:45:06.645300 | 1 | 90000000000 | 3.25 | 0 | 0
+  6 | 0x01 | Rome | 05 | 1990-02-06 | 2026-12-27 20:45:06.606422 | text5@x.io | {"k": 5, "l": [1, "x"]} | 2026-12-27 20:45:06.606465 | C5 | 6 | 15 | 2024-01-05 08:00:00.000000 | 2026-12-27 20:45:06.655606 | 1 | PAID | 2026-12-27 20:45:06.655657 | 1 | 90000000000 | 4.25 | 0 | 0
+  4 | 0x01 | Rome | 03 | 1990-02-04 | 2026-12-27 20:45:06.269209 | text3@x.io | {"k": 3, "l": [1, "x"]} | 2026-12-27 20:45:06.269271 | C3 | 4 | 4 | 2024-01-01 08:00:00.000000 | 2026-12-27 20:45:06.366673 | 1 | NEW | 2026-12-27 20:45:06.366723 | 1 | 90000000000 | 0.25 | 0 | 0
+  4 | 0x01 | Rome | 03 | 1990-02-04 | 2026-12-27 20:45:06.269209 | text3@x.io | {"k": 3, "l": [1, "x"]} | 2026-12-27 20:45:06.269271 | C3 | 4 | 5 | 2024-01-02 08:00:00.000000 | 2026-12-27 20:45:06.398904 | 1 | PAID | 2026-12-27 20:45:06.398975 | 1 | 90000000000 | 1.25 | 0 | 0
+  4 | 0x01 | Rome | 03 | 1990-02-04 | 2026-12-27 20:45:06.269209 | text3@x.io | {"k": 3, "l": [1, "x"]} | 2026-12-27 20:45:06.269271 | C3 | 4 | 6 | 2024-01-03 08:00:00.000000 | 2026-12-27 20:45:06.438825 | 1 | SENT | 2026-12-27 20:45:06.439207 | 1 | 90000000000 | 2.25 | 0 | 0
+  2 | 0x01 | Rome | 01 | 1990-02-02 | 2026-12-27 20:45:05.806109 | text1@x.io | {"k": 1, "l": [1, "x"]} | 2026-12-27 20:45:05.806164 | C1 | 2 | 1 | 2024-01-01 08:00:00.000000 | 2026-12-27 20:45:05.836127 | 1 | NEW | 2026-12-27 20:45:05.836199 | 1 | 90000000000 | 0.25 | 0 | 0
+  rows 9
+>>> 2c87c0fa s2 select c1_0.id,c1_0.active,c1_0.city,c1_0.zip,c1_0.born,c1_0.changed,c1_0.email,c1_0.extra,c1_0.made
+# id longlong(20) charset 63 not_null from hibernate.c1_0 (customers.id)
+# active bit(1) charset 63 unsigned from hibernate.c1_0 (customers.active)
+# city var_string(1020) charset 255 from hibernate.c1_0 (customers.city)
+# zip var_string(40) charset 255 from hibernate.c1_0 (customers.zip)
+# born date(10) charset 63 binary from hibernate.c1_0 (customers.born)
+# changed datetime(26,6) charset 63 not_null binary no_default_value from hibernate.c1_0 (customers.changed)
+# email var_string(1020) charset 255 from hibernate.c1_0 (customers.email)
+# extra json(4294967295) charset 63 blob binary from hibernate.c1_0 (customers.extra)
+# made datetime(26,6) charset 63 not_null binary no_default_value from hibernate.c1_0 (customers.made)
+# name var_string(320) charset 255 not_null no_default_value from hibernate.c1_0 (customers.name)
+# Customer_id longlong(20) charset 63 multiple_key no_default_value part_key from hibernate.t1_0 (Customer_tags.Customer_id)
+# tags var_string(1020) charset 255 part_key from hibernate.t1_0 (Customer_tags.tags)
+# version long(11) charset 63 not_null no_default_value from hibernate.c1_0 (customers.version)
+  = id | active | city | zip | born | changed | email | extra | made | name | Customer_id | tags | version
+  1 | 0x01 | Oslo | 00 | 1990-02-01 | 2026-12-27 20:45:05.653590 | text0@x.io | {"k": 0, "l": [1, "x"]} | 2026-12-27 20:45:05.653839 | C0 | 1 | a | 0
+  1 | 0x01 | Oslo | 00 | 1990-02-01 | 2026-12-27 20:45:05.653590 | text0@x.io | {"k": 0, "l": [1, "x"]} | 2026-12-27 20:45:05.653839 | C0 | 1 | b0 | 0
+  2 | 0x01 | Rome | 01 | 1990-02-02 | 2026-12-27 20:45:05.806109 | text1@x.io | {"k": 1, "l": [1, "x"]} | 2026-12-27 20:45:05.806164 | C1 | 2 | a | 0
+  2 | 0x01 | Rome | 01 | 1990-02-02 | 2026-12-27 20:45:05.806109 | text1@x.io | {"k": 1, "l": [1, "x"]} | 2026-12-27 20:45:05.806164 | C1 | 2 | b1 | 0
+  rows 4
+>>> deba386d s3 select o1_0.id,o1_0.at,o1_0.changed,(select count(*) from order_lines l where l.order_id = o1_0.id),
+# id longlong(20) charset 63 pri_key auto_increment part_key from hibernate.o1_0 (orders.id)
+# at datetime(26,6) charset 63 binary from hibernate.o1_0 (orders.at)
+# changed datetime(26,6) charset 63 binary no_default_value from hibernate.o1_0 (orders.changed)
+# (select count(*) from order_lines l where l.order_id = o1_0.id) longlong(21) charset 63 binary
+# customer_id longlong(20) charset 63 multiple_key no_default_value part_key from hibernate.o1_0 (orders.customer_id)
+# kind string(16) charset 255 enum from hibernate.o1_0 (orders.kind)
+# made datetime(26,6) charset 63 binary no_default_value from hibernate.o1_0 (orders.made)
+# other tiny(4) charset 63 from hibernate.o1_0 (orders.other)
+# took newdecimal(22) charset 63 from hibernate.o1_0 (orders.took)
+# total newdecimal(14,2) charset 63 from hibernate.o1_0 (orders.total)
+# version long(11) charset 63 no_default_value from hibernate.o1_0 (orders.version)
+  = id | at | changed | (select count(*) from order_lines l where l.order_id = o1_0.id) | customer_id | kind | made | other | took | total | version
+  2 | 2024-01-01 08:00:00.000000 | 2026-12-27 20:45:06.024625 | 1 | 3 | NEW | 2026-12-27 20:45:06.024677 | 1 | 90000000000 | 0.25 | 0
+  4 | 2024-01-01 08:00:00.000000 | 2026-12-27 20:45:06.366673 | 1 | 4 | NEW | 2026-12-27 20:45:06.366723 | 1 | 90000000000 | 0.25 | 0
+  6 | 2024-01-03 08:00:00.000000 | 2026-12-27 20:45:06.438825 | 1 | 4 | SENT | 2026-12-27 20:45:06.439207 | 1 | 90000000000 | 2.25 | 0
+  rows 3
+>>> 9eb9336e s2 select c1_0.name,count(o1_0.id),sum(o1_0.total) from customers c1_0 left join orders o1_0 on c1_0.id
+# name var_string(320) charset 255 not_null no_default_value from hibernate.c1_0 (customers.name)
+# count(o1_0.id) longlong(21) charset 63 not_null
+# sum(o1_0.total) newdecimal(36,2) charset 63
+  = name | count(o1_0.id) | sum(o1_0.total)
+  C5 | 5 | 11.25
+  C4 | 4 | 7.00
+  C3 | 3 | 3.75
+  C2 | 2 | 1.50
+  C1 | 1 | 0.25
+  rows 5
+>>> 2ae1a8b8 s3 select p1_0.title,case when p1_1.id is not null then 1 when p1_2.id is not null then 2 when p1_0.id 
+# title var_string(1020) charset 255 from hibernate.p1_0 (Product.title)
+# case when p1_1.id is not null then 1 when p1_2.id is not null then 2 when p1_0.id is not null then 0 end longlong(2) charset 63 binary
+# isbn var_string(1020) charset 255 from hibernate.p1_1 (Book.isbn)
+  = title | case when p1_1.id is not null then 1 when p1_2.id is not null then 2 when p1_0.id is not null then 0 end | isbn
+  Bread | 2 | \N
+  rows 1
+>>> 07adb97a s2 select c1_0.name,(select max(o1_0.total) from orders o1_0 where o1_0.customer_id=c1_0.id) from custo
+# name var_string(320) charset 255 multiple_key no_default_value part_key from hibernate.c1_0 (customers.name)
+# (select max(o1_0.total) from orders o1_0 where o1_0.customer_id=c1_0.id) newdecimal(14,2) charset 63 binary
+  = name | (select max(o1_0.total) from orders o1_0 where o1_0.customer_id=c1_0.id)
+  C0 | \N
+  C2 | 1.25
+  C3 | 2.25
+  C4 | 3.25
+  C5 | 4.25
+  rows 5
+>>> 19db2711 s3 select year(o1_0.at),month(o1_0.at),cast(o1_0.at as date),hour(o1_0.at),timestampadd(day,1,o1_0.at),
+# year(o1_0.at) year(4) charset 63 unsigned binary
+# month(o1_0.at) longlong(3) charset 63 binary
+# cast(o1_0.at as date) date(10) charset 63 binary
+# hour(o1_0.at) longlong(4) charset 63 binary
+# timestampadd(day,1,o1_0.at) datetime(26,6) charset 63 binary
+# coalesce(o1_0.total,0) newdecimal(14,2) charset 63 not_null binary
+# (o1_0.total/3) newdecimal(18,6) charset 63 binary
+# round(o1_0.total,1) newdecimal(14,1) charset 63 binary
+# concat(o1_0.kind,'-',o1_0.id) var_string(100,31) charset 255
+# locate('a','banana',3) longlong(11) charset 63 not_null binary
+# substring('abcdef',2,3) var_string(12,31) charset 255
+# character_length('é') longlong(10) charset 63 not_null binary
+# (select count(*) from order_lines l where l.order_id = o1_0.id) longlong(21) charset 63 binary
+  = year(o1_0.at) | month(o1_0.at) | cast(o1_0.at as date) | hour(o1_0.at) | timestampadd(day,1,o1_0.at) | coalesce(o1_0.total,0) | (o1_0.total/3) | round(o1_0.total,1) | concat(o1_0.kind,'-',o1_0.id) | locate('a','banana',3) | substring('abcdef',2,3) | character_length('é') | (select count(*) from order_lines l where l.order_id = o1_0.id)
+  2024 | 1 | 2024-01-01 | 8 | 2024-01-02 08:00:00.000000 | 0.25 | 0.083333 | 0.3 | NEW-1 | 4 | bcd | 1 | 1
+  2024 | 1 | 2024-01-01 | 8 | 2024-01-02 08:00:00.000000 | 0.25 | 0.083333 | 0.3 | NEW-2 | 4 | bcd | 1 | 1
+  2024 | 1 | 2024-01-02 | 8 | 2024-01-03 08:00:00.000000 | 1.25 | 0.416667 | 1.3 | PAID-3 | 4 | bcd | 1 | 1
+  2024 | 1 | 2024-01-01 | 8 | 2024-01-02 08:00:00.000000 | 0.25 | 0.083333 | 0.3 | NEW-4 | 4 | bcd | 1 | 1
+  2024 | 1 | 2024-01-02 | 8 | 2024-01-03 08:00:00.000000 | 1.25 | 0.416667 | 1.3 | PAID-5 | 4 | bcd | 1 | 1
+  rows 5
+>>> 88f44540 s2 select c1_0.name,rank() over(partition by c1_0.city order by c1_0.id),sum(c1_0.id) over(order by c1_
+# name var_string(320) charset 255 not_null no_default_value from hibernate.c1_0 (customers.name)
+# rank() over(partition by c1_0.city order by c1_0.id) longlong(21) charset 63 not_null unsigned
+# sum(c1_0.id) over(order by c1_0.id rows 1 preceding) newdecimal(42) charset 63
+# lag(c1_0.name,1) over(order by c1_0.id) var_string(320) charset 255
+  = name | rank() over(partition by c1_0.city order by c1_0.id) | sum(c1_0.id) over(order by c1_0.id rows 1 preceding) | lag(c1_0.name,1) over(order by c1_0.id)
+  C0 | 1 | 1 | \N
+  C1 | 1 | 3 | C0
+  C2 | 2 | 5 | C1
+  C3 | 2 | 7 | C2
+  C4 | 3 | 9 | C3
+  C5 | 3 | 11 | C4
+  rows 6
+>>> 65ba42c7 s3 with sums (who,total) as (select o1_0.customer_id,sum(o1_0.total) from orders o1_0 group by o1_0.cus
+# name var_string(320) charset 255 not_null multiple_key no_default_value part_key from hibernate.c2_0 (customers.name)
+# total newdecimal(36,2) charset 63
+  = name | total
+  C4 | 7.00
+  C5 | 11.25
+  rows 2
+>>> 60af7c2e s2 (select c1_0.name from customers c1_0 where c1_0.id<4 union select p1_0.title from Product p1_0 wher
+# name var_string(1020) charset 255
+  = name
+  Bread
+  It's
+  rows 2
+>>> b49b3116 s3 select case when c1_0.city='Oslo' then 1 else 2 end,count(distinct c1_0.name),group_concat(c1_0.name
+# case when c1_0.city='Oslo' then 1 else 2 end longlong(2) charset 63 not_null binary
+# count(distinct c1_0.name) longlong(21) charset 63 not_null binary
+# group_concat(c1_0.name order by c1_0.name separator ',') long_blob(16384,31) charset 255
+  = case when c1_0.city='Oslo' then 1 else 2 end | count(distinct c1_0.name) | group_concat(c1_0.name order by c1_0.name separator ',')
+  1 | 3 | C0,C2,C4
+  2 | 3 | C1,C3,C5
+  rows 2
+>>> 5fc97111 s2 select count(*) from customers c1_0 where exists(select 1 from Customer_tags t1_0 where c1_0.id=t1_0
+# count(*) longlong(21) charset 63 not_null binary
+  = count(*)
+  4
+  rows 1
+>>> 9f209988 s2 select o1_0.id,o1_0.at,o1_0.changed,(select count(*) from order_lines l where l.order_id = o1_0.id),
+# id longlong(20) charset 63 pri_key auto_increment part_key from hibernate.o1_0 (orders.id)
+# at datetime(26,6) charset 63 binary from hibernate.o1_0 (orders.at)
+# changed datetime(26,6) charset 63 binary no_default_value from hibernate.o1_0 (orders.changed)
+# (select count(*) from order_lines l where l.order_id = o1_0.id) longlong(21) charset 63 binary
+# customer_id longlong(20) charset 63 multiple_key no_default_value part_key from hibernate.o1_0 (orders.customer_id)
+# kind string(16) charset 255 enum from hibernate.o1_0 (orders.kind)
+# made datetime(26,6) charset 63 binary no_default_value from hibernate.o1_0 (orders.made)
+# other tiny(4) charset 63 from hibernate.o1_0 (orders.other)
+# took newdecimal(22) charset 63 from hibernate.o1_0 (orders.took)
+# total newdecimal(14,2) charset 63 from hibernate.o1_0 (orders.total)
+# version long(11) charset 63 no_default_value from hibernate.o1_0 (orders.version)
+  = id | at | changed | (select count(*) from order_lines l where l.order_id = o1_0.id) | customer_id | kind | made | other | took | total | version
+  15 | 2024-01-05 08:00:00.000000 | 2026-12-27 20:45:06.655606 | 1 | 6 | PAID | 2026-12-27 20:45:06.655657 | 1 | 90000000000 | 4.25 | 0
+  14 | 2024-01-04 08:00:00.000000 | 2026-12-27 20:45:06.645255 | 1 | 6 | NEW | 2026-12-27 20:45:06.645300 | 1 | 90000000000 | 3.25 | 0
+  13 | 2024-01-03 08:00:00.000000 | 2026-12-27 20:45:06.635072 | 1 | 6 | SENT | 2026-12-27 20:45:06.635127 | 1 | 90000000000 | 2.25 | 0
+  12 | 2024-01-02 08:00:00.000000 | 2026-12-27 20:45:06.622001 | 1 | 6 | PAID | 2026-12-27 20:45:06.622065 | 1 | 90000000000 | 1.25 | 0
+  rows 4
+>>> 3d65ca45 s3 select id, name, 'x' as x from customers where id > 1 order by id limit 2
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from hibernate.customers
+# name var_string(320) charset 255 not_null multiple_key no_default_value part_key from hibernate.customers
+# x var_string(4,31) charset 255 not_null
+  = id | name | x
+  2 | C1 | x
+  3 | C2 | x
+  rows 2
+>>> 312772d4 s2 select j1_0.id,j1_0.due,j1_0.mark,j1_0.prio,j1_0.small,j1_0.state from Job j1_0 order by j1_0.id
+# id longlong(20) charset 63 not_null pri_key no_default_value part_key from hibernate.j1_0 (Job.id)
+# due datetime(26,6) charset 63 binary from hibernate.j1_0 (Job.due)
+# mark var_string(4) charset 255 not_null no_default_value from hibernate.j1_0 (Job.mark)
+# prio short(6) charset 63 not_null no_default_value from hibernate.j1_0 (Job.prio)
+# small tiny(4) charset 63 not_null no_default_value from hibernate.j1_0 (Job.small)
+# state var_string(1020) charset 255 from hibernate.j1_0 (Job.state)
+  = id | due | mark | prio | small | state
+  1 | 2024-01-01 00:00:00.000000 | x | 0 | 0 | new
+  2 | 2024-01-01 00:00:00.000000 | x | 1 | 0 | new
+  3 | 2024-01-01 00:00:00.000000 | x | 2 | 0 | new
+  4 | 2024-01-01 00:00:00.000000 | x | 0 | 0 | new
+  5 | 2024-01-01 00:00:00.000000 | x | 1 | 0 | new
+  6 | 2024-01-01 00:00:00.000000 | x | 2 | 0 | new
+  7 | 2024-01-01 00:00:00.000000 | x | 0 | 0 | new
+  8 | 2024-01-01 00:00:00.000000 | x | 1 | 0 | new
+  9 | 2024-01-01 00:00:00.000000 | x | 2 | 0 | new
+  10 | 2024-01-01 00:00:00.000000 | x | 0 | 0 | new
+  11 | 2024-01-01 00:00:00.000000 | x | 1 | 0 | new
+  12 | 2024-01-01 00:00:00.000000 | x | 2 | 0 | new
+  13 | 2024-01-01 00:00:00.000000 | x | 0 | 0 | new
+  14 | 2024-01-01 00:00:00.000000 | x | 1 | 0 | new
+  15 | 2024-01-01 00:00:00.000000 | x | 2 | 0 | new
+  16 | 2024-01-01 00:00:00.000000 | x | 0 | 0 | new
+  17 | 2024-01-01 00:00:00.000000 | x | 1 | 0 | new
+  18 | 2024-01-01 00:00:00.000000 | x | 2 | 0 | new
+  19 | 2024-01-01 00:00:00.000000 | x | 0 | 0 | new
+  20 | 2024-01-01 00:00:00.000000 | x | 1 | 0 | new
+  21 | 2024-01-01 00:00:00.000000 | x | 2 | 0 | new
+  22 | 2024-01-01 00:00:00.000000 | x | 0 | 0 | new
+  23 | 2024-01-01 00:00:00.000000 | x | 1 | 0 | new
+  24 | 2024-01-01 00:00:00.000000 | x | 2 | 0 | new
+  25 | 2024-01-01 00:00:00.000000 | x | 0 | 0 | new
+  rows 25
+>>> d0fcb66c s3 select c1_0.id,c1_0.active,c1_0.city,c1_0.zip,c1_0.born,c1_0.changed,c1_0.email,c1_0.extra,c1_0.made
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from hibernate.c1_0 (customers.id)
+# active bit(1) charset 63 unsigned from hibernate.c1_0 (customers.active)
+# city var_string(1020) charset 255 part_key from hibernate.c1_0 (customers.city)
+# zip var_string(40) charset 255 from hibernate.c1_0 (customers.zip)
+# born date(10) charset 63 binary from hibernate.c1_0 (customers.born)
+# changed datetime(26,6) charset 63 not_null binary no_default_value from hibernate.c1_0 (customers.changed)
+# email var_string(1020) charset 255 unique_key part_key from hibernate.c1_0 (customers.email)
+# extra json(4294967295) charset 63 blob binary from hibernate.c1_0 (customers.extra)
+# made datetime(26,6) charset 63 not_null binary no_default_value from hibernate.c1_0 (customers.made)
+# name var_string(320) charset 255 not_null multiple_key no_default_value part_key from hibernate.c1_0 (customers.name)
+# version long(11) charset 63 not_null no_default_value from hibernate.c1_0 (customers.version)
+  = id | active | city | zip | born | changed | email | extra | made | name | version
+  6 | 0x01 | Rome | 05 | 1990-02-06 | 2026-12-27 20:45:06.606422 | text5@x.io | {"k": 5, "l": [1, "x"]} | 2026-12-27 20:45:06.606465 | C5 | 0
+  rows 1
+>>> 138dfd4a s3 select t1_0.Customer_id,t1_0.tags from Customer_tags t1_0 where t1_0.Customer_id=6
+# Customer_id longlong(20) charset 63 not_null multiple_key no_default_value part_key from hibernate.t1_0 (Customer_tags.Customer_id)
+# tags var_string(1020) charset 255 part_key from hibernate.t1_0 (Customer_tags.tags)
+  = Customer_id | tags
+  6 | a
+  6 | b5
+  rows 2
+>>> fb896b05 s3 select o1_0.customer_id,o1_0.id,o1_0.at,o1_0.changed,(select count(*) from order_lines l where l.ord
+# customer_id longlong(20) charset 63 multiple_key no_default_value part_key from hibernate.o1_0 (orders.customer_id)
+# id longlong(20) charset 63 pri_key auto_increment part_key from hibernate.o1_0 (orders.id)
+# at datetime(26,6) charset 63 binary from hibernate.o1_0 (orders.at)
+# changed datetime(26,6) charset 63 binary no_default_value from hibernate.o1_0 (orders.changed)
+# (select count(*) from order_lines l where l.order_id = o1_0.id) longlong(21) charset 63 binary
+# kind string(16) charset 255 enum from hibernate.o1_0 (orders.kind)
+# made datetime(26,6) charset 63 binary no_default_value from hibernate.o1_0 (orders.made)
+# other tiny(4) charset 63 from hibernate.o1_0 (orders.other)
+# took newdecimal(22) charset 63 from hibernate.o1_0 (orders.took)
+# total newdecimal(14,2) charset 63 from hibernate.o1_0 (orders.total)
+# version long(11) charset 63 no_default_value from hibernate.o1_0 (orders.version)
+  = customer_id | id | at | changed | (select count(*) from order_lines l where l.order_id = o1_0.id) | kind | made | other | took | total | version
+  6 | 11 | 2024-01-01 08:00:00.000000 | 2026-12-27 20:45:06.609464 | 1 | NEW | 2026-12-27 20:45:06.609491 | 1 | 90000000000 | 0.25 | 0
+  6 | 12 | 2024-01-02 08:00:00.000000 | 2026-12-27 20:45:06.622001 | 1 | PAID | 2026-12-27 20:45:06.622065 | 1 | 90000000000 | 1.25 | 0
+  6 | 13 | 2024-01-03 08:00:00.000000 | 2026-12-27 20:45:06.635072 | 1 | SENT | 2026-12-27 20:45:06.635127 | 1 | 90000000000 | 2.25 | 0
+  6 | 14 | 2024-01-04 08:00:00.000000 | 2026-12-27 20:45:06.645255 | 1 | NEW | 2026-12-27 20:45:06.645300 | 1 | 90000000000 | 3.25 | 0
+  6 | 15 | 2024-01-05 08:00:00.000000 | 2026-12-27 20:45:06.655606 | 1 | PAID | 2026-12-27 20:45:06.655657 | 1 | 90000000000 | 4.25 | 0
+  rows 5
+>>> a42c9e74 s3 update customers set active=1,city='Rome',zip='05',born='1990-02-06',changed='2026-12-27 20:45:16.36
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 58b2148b s3 delete from Customer_tags where Customer_id=6 and tags='a'
+  ok 1
+>>> 1e9d9fc6 s3 insert into Customer_tags (Customer_id,tags) values (6,'z')
+  ok 1
+>>> 5133ea97 s3 delete from order_lines where order_id=11 and product_id=x'00000000000000010000000000000004'
+  ok 1
+>>> 18d56ef1 s3 delete from orders where id=11 and version=0
+  ok 1
+>>> 04491ecd s3 select c1_0.id,c1_0.active,c1_0.city,c1_0.zip,c1_0.born,c1_0.changed,c1_0.email,c1_0.extra,c1_0.made
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from hibernate.c1_0 (customers.id)
+# active bit(1) charset 63 unsigned from hibernate.c1_0 (customers.active)
+# city var_string(1020) charset 255 part_key from hibernate.c1_0 (customers.city)
+# zip var_string(40) charset 255 from hibernate.c1_0 (customers.zip)
+# born date(10) charset 63 binary from hibernate.c1_0 (customers.born)
+# changed datetime(26,6) charset 63 not_null binary no_default_value from hibernate.c1_0 (customers.changed)
+# email var_string(1020) charset 255 unique_key part_key from hibernate.c1_0 (customers.email)
+# extra json(4294967295) charset 63 blob binary from hibernate.c1_0 (customers.extra)
+# made datetime(26,6) charset 63 not_null binary no_default_value from hibernate.c1_0 (customers.made)
+# name var_string(320) charset 255 not_null multiple_key no_default_value part_key from hibernate.c1_0 (customers.name)
+# version long(11) charset 63 not_null no_default_value from hibernate.c1_0 (customers.version)
+# customer_id longlong(20) charset 63 no_default_value from hibernate.o1_0 (orders.customer_id)
+# id longlong(20) charset 63 from hibernate.o1_0 (orders.id)
+# at datetime(26,6) charset 63 binary from hibernate.o1_0 (orders.at)
+# changed datetime(26,6) charset 63 binary no_default_value from hibernate.o1_0 (orders.changed)
+# (select count(*) from order_lines l where l.order_id = o1_0.id) longlong(21) charset 63
+# kind string(16) charset 255 enum from hibernate.o1_0 (orders.kind)
+# made datetime(26,6) charset 63 binary no_default_value from hibernate.o1_0 (orders.made)
+# other tiny(4) charset 63 from hibernate.o1_0 (orders.other)
+# took newdecimal(22) charset 63 from hibernate.o1_0 (orders.took)
+# total newdecimal(14,2) charset 63 from hibernate.o1_0 (orders.total)
+# version long(11) charset 63 no_default_value from hibernate.o1_0 (orders.version)
+  = id | active | city | zip | born | changed | email | extra | made | name | version | customer_id | id | at | changed | (select count(*) from order_lines l where l.order_id = o1_0.id) | kind | made | other | took | total | version
+  6 | 0x01 | Rome | 05 | 1990-02-06 | 2026-12-27 20:45:16.365866 | text5@x.io | \N | 2026-12-27 20:45:06.606465 | New | 1 | 6 | 12 | 2024-01-02 08:00:00.000000 | 2026-12-27 20:45:06.622001 | 1 | PAID | 2026-12-27 20:45:06.622065 | 1 | 90000000000 | 1.25 | 0
+  6 | 0x01 | Rome | 05 | 1990-02-06 | 2026-12-27 20:45:16.365866 | text5@x.io | \N | 2026-12-27 20:45:06.606465 | New | 1 | 6 | 13 | 2024-01-03 08:00:00.000000 | 2026-12-27 20:45:06.635072 | 1 | SENT | 2026-12-27 20:45:06.635127 | 1 | 90000000000 | 2.25 | 0
+  6 | 0x01 | Rome | 05 | 1990-02-06 | 2026-12-27 20:45:16.365866 | text5@x.io | \N | 2026-12-27 20:45:06.606465 | New | 1 | 6 | 14 | 2024-01-04 08:00:00.000000 | 2026-12-27 20:45:06.645255 | 1 | NEW | 2026-12-27 20:45:06.645300 | 1 | 90000000000 | 3.25 | 0
+  6 | 0x01 | Rome | 05 | 1990-02-06 | 2026-12-27 20:45:16.365866 | text5@x.io | \N | 2026-12-27 20:45:06.606465 | New | 1 | 6 | 15 | 2024-01-05 08:00:00.000000 | 2026-12-27 20:45:06.655606 | 1 | PAID | 2026-12-27 20:45:06.655657 | 1 | 90000000000 | 4.25 | 0
+  rows 4
+>>> 21019bee s3 update orders o1_0 set total=(o1_0.total*1.1),kind='PAID' where o1_0.total>1
+  ok 10 Rows matched: 10  Changed: 10  Warnings: 10
+  note 1265 Data truncated for column 'total' at row 3
+  note 1265 Data truncated for column 'total' at row 5
+  note 1265 Data truncated for column 'total' at row 6
+  note 1265 Data truncated for column 'total' at row 8
+  note 1265 Data truncated for column 'total' at row 9
+  note 1265 Data truncated for column 'total' at row 10
+  note 1265 Data truncated for column 'total' at row 11
+  note 1265 Data truncated for column 'total' at row 12
+  note 1265 Data truncated for column 'total' at row 13
+  note 1265 Data truncated for column 'total' at row 14
+>>> 4893e8e8 s3 update customers c1_0 set active=false,version=(c1_0.version+1) where c1_0.id in (select * from (sel
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 13361599 s3 create temporary table if not exists HT_Product(id binary(16) not null, primary key (id))
+  ok 0
+>>> bc258cb2 s3 insert into HT_Product(id) select b1_0.id from Book b1_0 join Product b1_1 on b1_0.id=b1_1.id where 
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 71e36cee s3 update Book b1_0 set isbn=concat(b1_0.isbn,'-1') where id in (select * from (select temptable_.id fr
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 2738acb2 s3 update Product b1_1 set title=upper(b1_1.title) where id in (select * from (select temptable_.id fro
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 1a4431e8 s3 drop temporary table HT_Product
+  ok 0
+>>> 986f9e3a s3 create temporary table if not exists HTE_Job(mark varchar(1), prio smallint, rn_ integer not null, s
+  ok 0
+>>> cb202f90 s3 insert into HTE_Job(state,prio,mark,small,due,rn_) select 'copy',j2_0.prio,j2_0.mark,j2_0.small,j2_0
+  ok 8 Records: 8  Duplicates: 0  Warnings: 0
+>>> d98b7045 s3 update HTE_Job hte_tmp set id=26 where rn_=1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 957bd24b s3 update HTE_Job hte_tmp set id=27 where rn_=2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 3caf0dad s3 update HTE_Job hte_tmp set id=28 where rn_=3
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 0cc3bb1f s3 update HTE_Job hte_tmp set id=29 where rn_=4
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> ab14d19a s3 update HTE_Job hte_tmp set id=30 where rn_=5
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 75a1c8d0 s3 update HTE_Job hte_tmp set id=31 where rn_=6
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> f205fbee s3 update HTE_Job hte_tmp set id=32 where rn_=7
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 9ff27050 s3 update HTE_Job hte_tmp set id=33 where rn_=8
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> d2ec0209 s3 insert into Job(state,prio,mark,small,due,id) select hte_tmp.state,hte_tmp.prio,hte_tmp.mark,hte_tmp
+  ok 8 Records: 8  Duplicates: 0  Warnings: 0
+>>> eaab8517 s3 drop temporary table HTE_Job
+  ok 0
+>>> 98a76434 s3 insert into Category(id,code,sort) values (900,'v','Category'), (901,'w','Category') as excluded(id,
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> e211335d s3 delete j1_0 from Job j1_0 where j1_0.state='copy' and j1_0.prio<2
+  ok 8
+>>> 8eee3afa s3 delete c1_0 from Category c1_0 where c1_0.id>=900
+  ok 2
+>>> 0f7e99c1 s3 select f1_0.id,f1_1.gone,f1_1.price,f1_1.raw,f1_1.text,f1_1.title,f1_0.kcal,f1_0.opens from Food f1_
+# id string(16) charset 63 not_null pri_key binary no_default_value part_key from hibernate.f1_0 (Food.id)
+# gone bit(1) charset 63 not_null unsigned no_default_value from hibernate.f1_1 (Product.gone)
+# price newdecimal(12,4) charset 63 from hibernate.f1_1 (Product.price)
+# raw blob(4294967295) charset 63 blob binary from hibernate.f1_1 (Product.raw)
+# text blob(4294967295) charset 255 blob from hibernate.f1_1 (Product.text)
+# title var_string(1020) charset 255 from hibernate.f1_1 (Product.title)
+# kcal float(12,31) charset 63 from hibernate.f1_0 (Food.kcal)
+# opens time(10) charset 63 binary from hibernate.f1_0 (Food.opens)
+  = id | gone | price | raw | text | title | kcal | opens
+  rows 0
+>>> e545cf1d s3 insert into Product (gone,price,raw,text,title,id) values (0,1,null,null,'merged',x'0000000000000009
+  ok 1
+>>> 90686c74 s3 insert into Food (kcal,opens,id) values (null,null,x'00000000000000090000000000000009')
+  ok 1
+>>> 7ddc2900 s3 delete from Food where id=x'00000000000000090000000000000009'
+  ok 1
+>>> 9e79f19f s3 delete from Product where id=x'00000000000000090000000000000009'
+  ok 1
+>>> 0051e00b s3 COMMIT
+  ok 0
+>>> ef0a2dc1 s2 select j1_0.id,j1_0.due,j1_0.mark,j1_0.prio,j1_0.small,j1_0.state from Job j1_0 where j1_0.state='ne
+# id longlong(20) charset 63 not_null pri_key no_default_value part_key from hibernate.j1_0 (Job.id)
+# due datetime(26,6) charset 63 binary from hibernate.j1_0 (Job.due)
+# mark var_string(4) charset 255 not_null no_default_value from hibernate.j1_0 (Job.mark)
+# prio short(6) charset 63 not_null no_default_value from hibernate.j1_0 (Job.prio)
+# small tiny(4) charset 63 not_null no_default_value from hibernate.j1_0 (Job.small)
+# state var_string(1020) charset 255 from hibernate.j1_0 (Job.state)
+  = id | due | mark | prio | small | state
+  1 | 2024-01-01 00:00:00.000000 | x | 0 | 0 | new
+  4 | 2024-01-01 00:00:00.000000 | x | 0 | 0 | new
+  7 | 2024-01-01 00:00:00.000000 | x | 0 | 0 | new
+  rows 3
+>>> 1554f46b s2 update Job set due='2024-01-01 00:00:00',mark='x',prio=0,small=0,state='done' where id=1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 52a7a88c s2 update Job set due='2024-01-01 00:00:00',mark='x',prio=0,small=0,state='done' where id=4
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 2f5bf4cd s2 update Job set due='2024-01-01 00:00:00',mark='x',prio=0,small=0,state='done' where id=7
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 31b164e9 s2 select j1_0.id,j1_0.due,j1_0.mark,j1_0.prio,j1_0.small,j1_0.state from Job j1_0 where j1_0.id=1 for 
+# id longlong(20) charset 63 not_null pri_key no_default_value part_key from hibernate.j1_0 (Job.id)
+# due datetime(26,6) charset 63 binary from hibernate.j1_0 (Job.due)
+# mark var_string(4) charset 255 not_null no_default_value from hibernate.j1_0 (Job.mark)
+# prio short(6) charset 63 not_null no_default_value from hibernate.j1_0 (Job.prio)
+# small tiny(4) charset 63 not_null no_default_value from hibernate.j1_0 (Job.small)
+# state var_string(1020) charset 255 from hibernate.j1_0 (Job.state)
+  = id | due | mark | prio | small | state
+  1 | 2024-01-01 00:00:00.000000 | x | 0 | 0 | done
+  rows 1
+>>> a578882c s2 select j1_0.id,j1_0.due,j1_0.mark,j1_0.prio,j1_0.small,j1_0.state from Job j1_0 where j1_0.id=2 for 
+# id longlong(20) charset 63 not_null pri_key no_default_value part_key from hibernate.j1_0 (Job.id)
+# due datetime(26,6) charset 63 binary from hibernate.j1_0 (Job.due)
+# mark var_string(4) charset 255 not_null no_default_value from hibernate.j1_0 (Job.mark)
+# prio short(6) charset 63 not_null no_default_value from hibernate.j1_0 (Job.prio)
+# small tiny(4) charset 63 not_null no_default_value from hibernate.j1_0 (Job.small)
+# state var_string(1020) charset 255 from hibernate.j1_0 (Job.state)
+  = id | due | mark | prio | small | state
+  2 | 2024-01-01 00:00:00.000000 | x | 1 | 0 | new
+  rows 1
+>>> 7ef31590 s2 COMMIT
+  ok 0
+>>> 4bbd8671 s3 insert into Job (due,mark,prio,small,state,id) values ('2024-05-05 05:05:05','x',0,0,'s',34)
+  ok 1
+>>> 5e2dc7fd s3 update Job set due='2024-05-05 05:05:05',mark='x',prio=0,small=0,state='t' where id=34
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 4de5088f s3 insert into Job (id,due,mark,prio,small,state) values (34,'2024-05-05 05:05:05','x',0,0,'t') as tr o
+  ok 0
+>>> 511a09ac s3 delete from Job where id=34
+  ok 1
+>>> ff51de78 s3 COMMIT
+  ok 0
+>>> d1312486 s2 delete l1_0 from order_lines l1_0 where l1_0.quantity>4
+  ok 1
+>>> 7ff31723 s2 COMMIT
+  ok 0
+>>> 0177fe75 s3 insert into customers (active,city,zip,born,changed,email,extra,made,name,version) values (1,null,nu
+  error 1062 23000 Duplicate entry 'text1@x.io' for key 'customers.UKrfbvkrffamfql7cjmen8v976v'
+>>> 8ab9b18a s3 ROLLBACK
+  ok 0
+>>> 269869b6 s2 delete from customers where id = 2
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`hibernate`.`Customer_tags`, CONSTRAINT `FKcfuoyg8noelwc4qmoj6eaakjf` FOREIGN KEY (`Customer_id`) REFERENCES `customers` (`id`))
+>>> 841e7283 s2 ROLLBACK
+  ok 0
+>>> adcd3e0f s3 update customers set version = version + 1 where id = 3
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 9875c555 s3 update customers set active=1,city='Oslo',zip='02',born='1990-02-03',changed='2026-12-27 20:45:18.37
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8bb9b31d s3 ROLLBACK
+  ok 0
+>>> 3f66e1ce s2 delete from Customer_tags where Customer_id=4
+  ok 2
+>>> d47b8f80 s2 delete from order_lines where order_id=4 and product_id=x'00000000000000010000000000000004'
+  ok 1
+>>> a5d1e356 s2 delete from orders where id=4 and version=0
+  ok 1
+>>> b9312176 s2 delete from order_lines where order_id=5 and product_id=x'00000000000000020000000000000004'
+  ok 1
+>>> 9613725d s2 delete from orders where id=5 and version=0
+  ok 1
+>>> 4e120e36 s2 delete from order_lines where order_id=6 and product_id=x'00000000000000010000000000000004'
+  ok 1
+>>> ac2d4770 s2 delete from orders where id=6 and version=0
+  ok 1
+>>> 32c1a82e s2 delete from customers where id=4 and version=0
+  ok 1
+>>> 03373a29 s2 select count(*) from customers c1_0
+# count(*) longlong(21) charset 63 not_null binary
+  = count(*)
+  5
+  rows 1
+>>> 84f31f02 s2 COMMIT
+  ok 0
+>>> b8f5661f s3 
+  left
+>>> 66425cac s2 
+  left
+>>> bc58ebc6 s4 USE `hibernate`
+  ok 0
+>>> 86dd1dc1 s4 /* mysql-connector-j-9.7.0 (Revision: 0aade1f13bcc98faf7dda5c02e782481eb291f62) */SELECT @@session.a
+# auto_increment_increment longlong(21) charset 63 unsigned binary
+# character_set_client var_string(87380,31) charset 255
+# character_set_connection var_string(87380,31) charset 255
+# character_set_results var_string(87380,31) charset 255
+# character_set_server var_string(87380,31) charset 255
+# collation_server var_string(87380,31) charset 255
+# collation_connection var_string(87380,31) charset 255
+# init_connect var_string(87380,31) charset 255
+# interactive_timeout longlong(21) charset 63 unsigned binary
+# license var_string(87380,31) charset 255
+# lower_case_table_names longlong(21) charset 63 unsigned binary
+# max_allowed_packet longlong(21) charset 63 unsigned binary
+# net_write_timeout longlong(21) charset 63 unsigned binary
+# performance_schema longlong(1) charset 63 binary
+# sql_mode var_string(87380,31) charset 255
+# system_time_zone var_string(87380,31) charset 255
+# time_zone var_string(87380,31) charset 255
+# transaction_isolation var_string(87380,31) charset 255
+# wait_timeout longlong(21) charset 63 unsigned binary
+  = auto_increment_increment | character_set_client | character_set_connection | character_set_results | character_set_server | collation_server | collation_connection | init_connect | interactive_timeout | license | lower_case_table_names | max_allowed_packet | net_write_timeout | performance_schema | sql_mode | system_time_zone | time_zone | transaction_isolation | wait_timeout
+  1 | utf8mb4 | utf8mb4 | utf8mb4 | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci |  | 28800 | GPL | 0 | 67108864 | 60 | 1 | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | UTC | SYSTEM | REPEATABLE-READ | 28800
+  rows 1
+>>> a5c620ba s4 SET character_set_results = NULL
+  ok 0
+>>> 44e222a5 s4 SET autocommit=1
+  ok 0
+>>> 655ca2ba s4 SET autocommit=0
+  ok 0
+>>> 521fa87d s4 ROLLBACK
+  ok 0
+>>> 511fa6ea s4 ROLLBACK
+  ok 0
+>>> bd9d2206 s4 
+  left
+>>> 78ddc1ad s5 USE `hibernate`
+  ok 0
+>>> e2cba6e4 s5 /* mysql-connector-j-9.7.0 (Revision: 0aade1f13bcc98faf7dda5c02e782481eb291f62) */SELECT @@session.a
+# auto_increment_increment longlong(21) charset 63 unsigned binary
+# character_set_client var_string(87380,31) charset 255
+# character_set_connection var_string(87380,31) charset 255
+# character_set_results var_string(87380,31) charset 255
+# character_set_server var_string(87380,31) charset 255
+# collation_server var_string(87380,31) charset 255
+# collation_connection var_string(87380,31) charset 255
+# init_connect var_string(87380,31) charset 255
+# interactive_timeout longlong(21) charset 63 unsigned binary
+# license var_string(87380,31) charset 255
+# lower_case_table_names longlong(21) charset 63 unsigned binary
+# max_allowed_packet longlong(21) charset 63 unsigned binary
+# net_write_timeout longlong(21) charset 63 unsigned binary
+# performance_schema longlong(1) charset 63 binary
+# sql_mode var_string(87380,31) charset 255
+# system_time_zone var_string(87380,31) charset 255
+# time_zone var_string(87380,31) charset 255
+# transaction_isolation var_string(87380,31) charset 255
+# wait_timeout longlong(21) charset 63 unsigned binary
+  = auto_increment_increment | character_set_client | character_set_connection | character_set_results | character_set_server | collation_server | collation_connection | init_connect | interactive_timeout | license | lower_case_table_names | max_allowed_packet | net_write_timeout | performance_schema | sql_mode | system_time_zone | time_zone | transaction_isolation | wait_timeout
+  1 | utf8mb4 | utf8mb4 | utf8mb4 | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci |  | 28800 | GPL | 0 | 67108864 | 60 | 1 | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | UTC | SYSTEM | REPEATABLE-READ | 28800
+  rows 1
+>>> b1ea7d5b s5 SET character_set_results = NULL
+  ok 0
+>>> 39fc4eb0 s5 SET autocommit=1
+  ok 0
+>>> b8e366bb s5 SET autocommit=0
+  ok 0
+>>> b7e36528 s5 SET autocommit=0
+  ok 0
+>>> 02791d22 s5 SELECT @@character_set_database, @@sql_mode
+# @@character_set_database var_string(65535,31) charset 33
+# @@sql_mode var_string(65535,31) charset 33
+  = @@character_set_database | @@sql_mode
+  utf8mb4 | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION
+  rows 1
+>>> 3afc5043 s5 SET autocommit=1
+  ok 0
+>>> 6d4b0f8d s5 COMMIT
+  ok 0
+>>> 8f96cf56 s5 SELECT TABLE_SCHEMA AS TABLE_CAT, NULL AS TABLE_SCHEM, TABLE_NAME, CASE WHEN TABLE_TYPE = 'BASE TABL
+# TABLE_CAT var_string(192) charset 83 not_null binary no_default_value
+# TABLE_SCHEM null(0) binary
+# TABLE_NAME var_string(192) charset 83 not_null binary no_default_value
+# TABLE_TYPE var_string(45) charset 83 not_null binary
+# REMARKS blob(6144) charset 33 blob
+# TYPE_CAT null(0) binary
+# TYPE_SCHEM null(0) binary
+# TYPE_NAME null(0) binary
+# SELF_REFERENCING_COL_NAME null(0) binary
+# REF_GENERATION null(0) binary
+  = TABLE_CAT | TABLE_SCHEM | TABLE_NAME | TABLE_TYPE | REMARKS | TYPE_CAT | TYPE_SCHEM | TYPE_NAME | SELF_REFERENCING_COL_NAME | REF_GENERATION
+  hibernate | \N | Book | TABLE |  | \N | \N | \N | \N | \N
+  hibernate | \N | Category | TABLE |  | \N | \N | \N | \N | \N
+  hibernate | \N | Customer_tags | TABLE |  | \N | \N | \N | \N | \N
+  hibernate | \N | Food | TABLE |  | \N | \N | \N | \N | \N
+  hibernate | \N | Job | TABLE |  | \N | \N | \N | \N | \N
+  hibernate | \N | Job_SEQ | TABLE |  | \N | \N | \N | \N | \N
+  hibernate | \N | Product | TABLE |  | \N | \N | \N | \N | \N
+  hibernate | \N | Product_Category | TABLE |  | \N | \N | \N | \N | \N
+  hibernate | \N | customers | TABLE |  | \N | \N | \N | \N | \N
+  hibernate | \N | hibernate_sequences | TABLE |  | \N | \N | \N | \N | \N
+  hibernate | \N | order_lines | TABLE |  | \N | \N | \N | \N | \N
+  hibernate | \N | orders | TABLE |  | \N | \N | \N | \N | \N
+  rows 12
+>>> 40aca5e4 s5 SELECT DEFAULT_COLLATION_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = 'information_sche
+# DEFAULT_COLLATION_NAME var_string(192) charset 33 not_null no_default_value
+  = DEFAULT_COLLATION_NAME
+  utf8mb3_general_ci
+  rows 1
+>>> fd87d25f s5 SELECT TABLE_SCHEMA, NULL, TABLE_NAME, COLUMN_NAME, CASE WHEN UPPER(DATA_TYPE) = 'DECIMAL' THEN 3 WH
+# TABLE_SCHEMA var_string(192) charset 83 not_null binary no_default_value
+# NULL null(0) binary
+# TABLE_NAME var_string(192) charset 83 not_null binary no_default_value
+# COLUMN_NAME var_string(192) charset 76
+# DATA_TYPE long(5) charset 63 not_null
+# TYPE_NAME blob(50331645) charset 83 blob binary
+# COLUMN_SIZE var_string(84) charset 255
+# BUFFER_LENGTH longlong(6) charset 63 not_null binary
+# DECIMAL_DIGITS var_string(40) charset 255
+# NUM_PREC_RADIX longlong(3) charset 63 not_null binary
+# NULLABLE long(2) charset 63 not_null
+# REMARKS blob(6144) charset 83 not_null blob binary
+# COLUMN_DEF blob(65535) charset 83 blob binary
+# SQL_DATA_TYPE longlong(2) charset 63 not_null binary
+# SQL_DATETIME_SUB longlong(2) charset 63 not_null binary
+# CHAR_OCTET_LENGTH longlong(21) charset 63
+# ORDINAL_POSITION long(10) charset 63 not_null unsigned no_default_value
+# IS_NULLABLE var_string(9) charset 33 not_null
+# SCOPE_CATALOG null(0) binary
+# SCOPE_SCHEMA null(0) binary
+# SCOPE_TABLE null(0) binary
+# SOURCE_DATA_TYPE null(0) binary
+# IS_AUTOINCREMENT var_string(12) charset 255 not_null
+# IS_GENERATEDCOLUMN var_string(12) charset 255 not_null
+  = TABLE_SCHEMA | NULL | TABLE_NAME | COLUMN_NAME | DATA_TYPE | TYPE_NAME | COLUMN_SIZE | BUFFER_LENGTH | DECIMAL_DIGITS | NUM_PREC_RADIX | NULLABLE | REMARKS | COLUMN_DEF | SQL_DATA_TYPE | SQL_DATETIME_SUB | CHAR_OCTET_LENGTH | ORDINAL_POSITION | IS_NULLABLE | SCOPE_CATALOG | SCOPE_SCHEMA | SCOPE_TABLE | SOURCE_DATA_TYPE | IS_AUTOINCREMENT | IS_GENERATEDCOLUMN
+  hibernate | \N | Book | year | 4 | INT | 10 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 1 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Book | id | -2 | BINARY | 16 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | 16 | 2 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Book | isbn | 12 | VARCHAR | 255 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | 1020 | 3 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Category | id | 4 | INT | 10 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | \N | 1 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Category | up_id | 4 | INT | 10 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 2 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Category | sort | 12 | VARCHAR | 8 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | 32 | 3 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Category | code | 12 | VARCHAR | 255 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | 1020 | 4 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Category | why | 12 | VARCHAR | 255 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | 1020 | 5 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Customer_tags | Customer_id | -5 | BIGINT | 19 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | \N | 1 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Customer_tags | tags | 12 | VARCHAR | 255 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | 1020 | 2 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Food | kcal | 7 | FLOAT | 12 | 65535 | 0 | 10 | 1 |  | \N | 0 | 0 | \N | 1 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Food | opens | 92 | TIME | 8 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 2 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Food | id | -2 | BINARY | 16 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | 16 | 3 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Job | mark | 12 | VARCHAR | 1 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | 4 | 1 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Job | prio | 5 | SMALLINT | 5 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | \N | 2 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Job | small | -6 | TINYINT | 3 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | \N | 3 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Job | due | 93 | DATETIME | 26 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 4 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Job | id | -5 | BIGINT | 19 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | \N | 5 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Job | state | 12 | VARCHAR | 255 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | 1020 | 6 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Job_SEQ | next_val | -5 | BIGINT | 19 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 1 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Product | gone | -7 | BIT | 1 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | \N | 1 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Product | price | 3 | DECIMAL | 10 | 65535 | 4 | 10 | 1 |  | \N | 0 | 0 | \N | 2 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Product | id | -2 | BINARY | 16 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | 16 | 3 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Product | title | 12 | VARCHAR | 255 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | 1020 | 4 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Product | raw | -4 | LONGBLOB | 2147483647 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | 2147483647 | 5 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Product | text | -1 | LONGTEXT | 2147483647 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | 2147483647 | 6 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Product_Category | categories_id | 4 | INT | 10 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | \N | 1 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Product_Category | Product_id | -2 | BINARY | 16 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | 16 | 2 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | customers | active | -7 | BIT | 1 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 1 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | customers | born | 91 | DATE | 10 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 2 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | customers | version | 4 | INT | 10 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | \N | 3 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | customers | changed | 93 | DATETIME | 26 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | \N | 4 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | customers | id | -5 | BIGINT | 19 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | \N | 5 | NO | \N | \N | \N | \N | YES | NO
+  hibernate | \N | customers | made | 93 | DATETIME | 26 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | \N | 6 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | customers | zip | 12 | VARCHAR | 10 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | 40 | 7 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | customers | name | 12 | VARCHAR | 80 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | 320 | 8 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | customers | city | 12 | VARCHAR | 255 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | 1020 | 9 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | customers | email | 12 | VARCHAR | 255 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | 1020 | 10 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | customers | extra | -1 | JSON | 1073741824 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 11 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | hibernate_sequences | next_val | -5 | BIGINT | 19 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 1 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | hibernate_sequences | sequence_name | 12 | VARCHAR | 255 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | 1020 | 2 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | order_lines | quantity | 4 | INT | 10 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | \N | 1 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | order_lines | weight | 8 | DOUBLE | 22 | 65535 | 0 | 10 | 0 |  | \N | 0 | 0 | \N | 2 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | order_lines | order_id | -5 | BIGINT | 19 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | \N | 3 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | order_lines | product_id | -2 | BINARY | 16 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | 16 | 4 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | orders | other | -6 | TINYINT | 3 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 1 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | orders | took | 3 | DECIMAL | 21 | 65535 | 0 | 10 | 1 |  | \N | 0 | 0 | \N | 2 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | orders | total | 3 | DECIMAL | 12 | 65535 | 2 | 10 | 1 |  | \N | 0 | 0 | \N | 3 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | orders | version | 4 | INT | 10 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | \N | 4 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | orders | at | 93 | DATETIME | 26 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 5 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | orders | changed | 93 | DATETIME | 26 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | \N | 6 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | orders | customer_id | -5 | BIGINT | 19 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | \N | 7 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | orders | id | -5 | BIGINT | 19 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | \N | 8 | NO | \N | \N | \N | \N | YES | NO
+  hibernate | \N | orders | made | 93 | DATETIME | 26 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | \N | 9 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | orders | kind | 1 | ENUM | 4 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | 16 | 10 | YES | \N | \N | \N | \N | NO | NO
+  rows 55
+>>> c52b1d2b s5 select count(*) from Job j1_0
+# count(*) longlong(21) charset 63 not_null binary
+  = count(*)
+  25
+  rows 1
+>>> b4179ba9 s5 
+  left
+>>> 8472ec68 s6 USE `hibernate`
+  ok 0
+>>> d3918f17 s6 /* mysql-connector-j-9.7.0 (Revision: 0aade1f13bcc98faf7dda5c02e782481eb291f62) */SELECT @@session.a
+# auto_increment_increment longlong(21) charset 63 unsigned binary
+# character_set_client var_string(87380,31) charset 255
+# character_set_connection var_string(87380,31) charset 255
+# character_set_results var_string(87380,31) charset 255
+# character_set_server var_string(87380,31) charset 255
+# collation_server var_string(87380,31) charset 255
+# collation_connection var_string(87380,31) charset 255
+# init_connect var_string(87380,31) charset 255
+# interactive_timeout longlong(21) charset 63 unsigned binary
+# license var_string(87380,31) charset 255
+# lower_case_table_names longlong(21) charset 63 unsigned binary
+# max_allowed_packet longlong(21) charset 63 unsigned binary
+# net_write_timeout longlong(21) charset 63 unsigned binary
+# performance_schema longlong(1) charset 63 binary
+# sql_mode var_string(87380,31) charset 255
+# system_time_zone var_string(87380,31) charset 255
+# time_zone var_string(87380,31) charset 255
+# transaction_isolation var_string(87380,31) charset 255
+# wait_timeout longlong(21) charset 63 unsigned binary
+  = auto_increment_increment | character_set_client | character_set_connection | character_set_results | character_set_server | collation_server | collation_connection | init_connect | interactive_timeout | license | lower_case_table_names | max_allowed_packet | net_write_timeout | performance_schema | sql_mode | system_time_zone | time_zone | transaction_isolation | wait_timeout
+  1 | utf8mb4 | utf8mb4 | utf8mb4 | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci |  | 28800 | GPL | 0 | 67108864 | 60 | 1 | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | UTC | SYSTEM | REPEATABLE-READ | 28800
+  rows 1
+>>> 8c8dada8 s6 SET character_set_results = NULL
+  ok 0
+>>> 88b9a3e3 s6 SET autocommit=1
+  ok 0
+>>> efc244e0 s6 ALTER TABLE customers DROP COLUMN city
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 886c2918 s6 
+  left
+>>> 52b57da7 s7 USE `hibernate`
+  ok 0
+>>> 8b1730fa s7 /* mysql-connector-j-9.7.0 (Revision: 0aade1f13bcc98faf7dda5c02e782481eb291f62) */SELECT @@session.a
+# auto_increment_increment longlong(21) charset 63 unsigned binary
+# character_set_client var_string(87380,31) charset 255
+# character_set_connection var_string(87380,31) charset 255
+# character_set_results var_string(87380,31) charset 255
+# character_set_server var_string(87380,31) charset 255
+# collation_server var_string(87380,31) charset 255
+# collation_connection var_string(87380,31) charset 255
+# init_connect var_string(87380,31) charset 255
+# interactive_timeout longlong(21) charset 63 unsigned binary
+# license var_string(87380,31) charset 255
+# lower_case_table_names longlong(21) charset 63 unsigned binary
+# max_allowed_packet longlong(21) charset 63 unsigned binary
+# net_write_timeout longlong(21) charset 63 unsigned binary
+# performance_schema longlong(1) charset 63 binary
+# sql_mode var_string(87380,31) charset 255
+# system_time_zone var_string(87380,31) charset 255
+# time_zone var_string(87380,31) charset 255
+# transaction_isolation var_string(87380,31) charset 255
+# wait_timeout longlong(21) charset 63 unsigned binary
+  = auto_increment_increment | character_set_client | character_set_connection | character_set_results | character_set_server | collation_server | collation_connection | init_connect | interactive_timeout | license | lower_case_table_names | max_allowed_packet | net_write_timeout | performance_schema | sql_mode | system_time_zone | time_zone | transaction_isolation | wait_timeout
+  1 | utf8mb4 | utf8mb4 | utf8mb4 | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci |  | 28800 | GPL | 0 | 67108864 | 60 | 1 | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | UTC | SYSTEM | REPEATABLE-READ | 28800
+  rows 1
+>>> ed0a1b51 s7 SET character_set_results = NULL
+  ok 0
+>>> a10fe376 s7 SET autocommit=1
+  ok 0
+>>> 1f5797c1 s7 SET autocommit=0
+  ok 0
+>>> 90265f66 s7 ROLLBACK
+  ok 0
+>>> 912660f9 s7 ROLLBACK
+  ok 0
+>>> 094d9b4b s7 
+  left
+>>> 7bfca582 s8 USE `hibernate`
+  ok 0
+>>> d5f1f1ad s8 /* mysql-connector-j-9.7.0 (Revision: 0aade1f13bcc98faf7dda5c02e782481eb291f62) */SELECT @@session.a
+# auto_increment_increment longlong(21) charset 63 unsigned binary
+# character_set_client var_string(87380,31) charset 255
+# character_set_connection var_string(87380,31) charset 255
+# character_set_results var_string(87380,31) charset 255
+# character_set_server var_string(87380,31) charset 255
+# collation_server var_string(87380,31) charset 255
+# collation_connection var_string(87380,31) charset 255
+# init_connect var_string(87380,31) charset 255
+# interactive_timeout longlong(21) charset 63 unsigned binary
+# license var_string(87380,31) charset 255
+# lower_case_table_names longlong(21) charset 63 unsigned binary
+# max_allowed_packet longlong(21) charset 63 unsigned binary
+# net_write_timeout longlong(21) charset 63 unsigned binary
+# performance_schema longlong(1) charset 63 binary
+# sql_mode var_string(87380,31) charset 255
+# system_time_zone var_string(87380,31) charset 255
+# time_zone var_string(87380,31) charset 255
+# transaction_isolation var_string(87380,31) charset 255
+# wait_timeout longlong(21) charset 63 unsigned binary
+  = auto_increment_increment | character_set_client | character_set_connection | character_set_results | character_set_server | collation_server | collation_connection | init_connect | interactive_timeout | license | lower_case_table_names | max_allowed_packet | net_write_timeout | performance_schema | sql_mode | system_time_zone | time_zone | transaction_isolation | wait_timeout
+  1 | utf8mb4 | utf8mb4 | utf8mb4 | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci |  | 28800 | GPL | 0 | 67108864 | 60 | 1 | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | UTC | SYSTEM | REPEATABLE-READ | 28800
+  rows 1
+>>> 4ae68416 s8 SET character_set_results = NULL
+  ok 0
+>>> c79ad839 s8 SET autocommit=1
+  ok 0
+>>> 681621ce s8 SET autocommit=0
+  ok 0
+>>> 69162361 s8 SET autocommit=0
+  ok 0
+>>> c69ad6a6 s8 SET autocommit=1
+  ok 0
+>>> d25d0c48 s8 COMMIT
+  ok 0
+>>> 7171d19b s8 SELECT TABLE_SCHEMA AS TABLE_CAT, NULL AS TABLE_SCHEM, TABLE_NAME, CASE WHEN TABLE_TYPE = 'BASE TABL
+# TABLE_CAT var_string(192) charset 83 not_null binary no_default_value
+# TABLE_SCHEM null(0) binary
+# TABLE_NAME var_string(192) charset 83 not_null binary no_default_value
+# TABLE_TYPE var_string(45) charset 83 not_null binary
+# REMARKS blob(6144) charset 33 blob
+# TYPE_CAT null(0) binary
+# TYPE_SCHEM null(0) binary
+# TYPE_NAME null(0) binary
+# SELF_REFERENCING_COL_NAME null(0) binary
+# REF_GENERATION null(0) binary
+  = TABLE_CAT | TABLE_SCHEM | TABLE_NAME | TABLE_TYPE | REMARKS | TYPE_CAT | TYPE_SCHEM | TYPE_NAME | SELF_REFERENCING_COL_NAME | REF_GENERATION
+  hibernate | \N | Book | TABLE |  | \N | \N | \N | \N | \N
+  hibernate | \N | Category | TABLE |  | \N | \N | \N | \N | \N
+  hibernate | \N | Customer_tags | TABLE |  | \N | \N | \N | \N | \N
+  hibernate | \N | Food | TABLE |  | \N | \N | \N | \N | \N
+  hibernate | \N | Job | TABLE |  | \N | \N | \N | \N | \N
+  hibernate | \N | Job_SEQ | TABLE |  | \N | \N | \N | \N | \N
+  hibernate | \N | Product | TABLE |  | \N | \N | \N | \N | \N
+  hibernate | \N | Product_Category | TABLE |  | \N | \N | \N | \N | \N
+  hibernate | \N | customers | TABLE |  | \N | \N | \N | \N | \N
+  hibernate | \N | hibernate_sequences | TABLE |  | \N | \N | \N | \N | \N
+  hibernate | \N | order_lines | TABLE |  | \N | \N | \N | \N | \N
+  hibernate | \N | orders | TABLE |  | \N | \N | \N | \N | \N
+  rows 12
+>>> be698ec0 s8 SELECT TABLE_SCHEMA, NULL, TABLE_NAME, COLUMN_NAME, CASE WHEN UPPER(DATA_TYPE) = 'DECIMAL' THEN 3 WH
+# TABLE_SCHEMA var_string(192) charset 83 not_null binary no_default_value
+# NULL null(0) binary
+# TABLE_NAME var_string(192) charset 83 not_null binary no_default_value
+# COLUMN_NAME var_string(192) charset 76
+# DATA_TYPE long(5) charset 63 not_null
+# TYPE_NAME blob(50331645) charset 83 blob binary
+# COLUMN_SIZE var_string(84) charset 255
+# BUFFER_LENGTH longlong(6) charset 63 not_null binary
+# DECIMAL_DIGITS var_string(40) charset 255
+# NUM_PREC_RADIX longlong(3) charset 63 not_null binary
+# NULLABLE long(2) charset 63 not_null
+# REMARKS blob(6144) charset 83 not_null blob binary
+# COLUMN_DEF blob(65535) charset 83 blob binary
+# SQL_DATA_TYPE longlong(2) charset 63 not_null binary
+# SQL_DATETIME_SUB longlong(2) charset 63 not_null binary
+# CHAR_OCTET_LENGTH longlong(21) charset 63
+# ORDINAL_POSITION long(10) charset 63 not_null unsigned no_default_value
+# IS_NULLABLE var_string(9) charset 33 not_null
+# SCOPE_CATALOG null(0) binary
+# SCOPE_SCHEMA null(0) binary
+# SCOPE_TABLE null(0) binary
+# SOURCE_DATA_TYPE null(0) binary
+# IS_AUTOINCREMENT var_string(12) charset 255 not_null
+# IS_GENERATEDCOLUMN var_string(12) charset 255 not_null
+  = TABLE_SCHEMA | NULL | TABLE_NAME | COLUMN_NAME | DATA_TYPE | TYPE_NAME | COLUMN_SIZE | BUFFER_LENGTH | DECIMAL_DIGITS | NUM_PREC_RADIX | NULLABLE | REMARKS | COLUMN_DEF | SQL_DATA_TYPE | SQL_DATETIME_SUB | CHAR_OCTET_LENGTH | ORDINAL_POSITION | IS_NULLABLE | SCOPE_CATALOG | SCOPE_SCHEMA | SCOPE_TABLE | SOURCE_DATA_TYPE | IS_AUTOINCREMENT | IS_GENERATEDCOLUMN
+  hibernate | \N | Book | year | 4 | INT | 10 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 1 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Book | id | -2 | BINARY | 16 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | 16 | 2 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Book | isbn | 12 | VARCHAR | 255 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | 1020 | 3 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Category | id | 4 | INT | 10 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | \N | 1 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Category | up_id | 4 | INT | 10 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 2 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Category | sort | 12 | VARCHAR | 8 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | 32 | 3 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Category | code | 12 | VARCHAR | 255 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | 1020 | 4 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Category | why | 12 | VARCHAR | 255 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | 1020 | 5 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Customer_tags | Customer_id | -5 | BIGINT | 19 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | \N | 1 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Customer_tags | tags | 12 | VARCHAR | 255 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | 1020 | 2 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Food | kcal | 7 | FLOAT | 12 | 65535 | 0 | 10 | 1 |  | \N | 0 | 0 | \N | 1 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Food | opens | 92 | TIME | 8 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 2 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Food | id | -2 | BINARY | 16 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | 16 | 3 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Job | mark | 12 | VARCHAR | 1 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | 4 | 1 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Job | prio | 5 | SMALLINT | 5 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | \N | 2 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Job | small | -6 | TINYINT | 3 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | \N | 3 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Job | due | 93 | DATETIME | 26 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 4 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Job | id | -5 | BIGINT | 19 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | \N | 5 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Job | state | 12 | VARCHAR | 255 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | 1020 | 6 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Job_SEQ | next_val | -5 | BIGINT | 19 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 1 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Product | gone | -7 | BIT | 1 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | \N | 1 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Product | price | 3 | DECIMAL | 10 | 65535 | 4 | 10 | 1 |  | \N | 0 | 0 | \N | 2 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Product | id | -2 | BINARY | 16 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | 16 | 3 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Product | title | 12 | VARCHAR | 255 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | 1020 | 4 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Product | raw | -4 | LONGBLOB | 2147483647 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | 2147483647 | 5 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Product | text | -1 | LONGTEXT | 2147483647 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | 2147483647 | 6 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Product_Category | categories_id | 4 | INT | 10 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | \N | 1 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | Product_Category | Product_id | -2 | BINARY | 16 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | 16 | 2 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | customers | active | -7 | BIT | 1 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 1 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | customers | born | 91 | DATE | 10 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 2 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | customers | version | 4 | INT | 10 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | \N | 3 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | customers | changed | 93 | DATETIME | 26 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | \N | 4 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | customers | id | -5 | BIGINT | 19 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | \N | 5 | NO | \N | \N | \N | \N | YES | NO
+  hibernate | \N | customers | made | 93 | DATETIME | 26 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | \N | 6 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | customers | zip | 12 | VARCHAR | 10 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | 40 | 7 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | customers | name | 12 | VARCHAR | 80 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | 320 | 8 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | customers | email | 12 | VARCHAR | 255 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | 1020 | 9 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | customers | extra | -1 | JSON | 1073741824 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 10 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | hibernate_sequences | next_val | -5 | BIGINT | 19 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 1 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | hibernate_sequences | sequence_name | 12 | VARCHAR | 255 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | 1020 | 2 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | order_lines | quantity | 4 | INT | 10 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | \N | 1 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | order_lines | weight | 8 | DOUBLE | 22 | 65535 | 0 | 10 | 0 |  | \N | 0 | 0 | \N | 2 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | order_lines | order_id | -5 | BIGINT | 19 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | \N | 3 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | order_lines | product_id | -2 | BINARY | 16 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | 16 | 4 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | orders | other | -6 | TINYINT | 3 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 1 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | orders | took | 3 | DECIMAL | 21 | 65535 | 0 | 10 | 1 |  | \N | 0 | 0 | \N | 2 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | orders | total | 3 | DECIMAL | 12 | 65535 | 2 | 10 | 1 |  | \N | 0 | 0 | \N | 3 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | orders | version | 4 | INT | 10 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | \N | 4 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | orders | at | 93 | DATETIME | 26 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | \N | 5 | YES | \N | \N | \N | \N | NO | NO
+  hibernate | \N | orders | changed | 93 | DATETIME | 26 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | \N | 6 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | orders | customer_id | -5 | BIGINT | 19 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | \N | 7 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | orders | id | -5 | BIGINT | 19 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | \N | 8 | NO | \N | \N | \N | \N | YES | NO
+  hibernate | \N | orders | made | 93 | DATETIME | 26 | 65535 | \N | 10 | 0 |  | \N | 0 | 0 | \N | 9 | NO | \N | \N | \N | \N | NO | NO
+  hibernate | \N | orders | kind | 1 | ENUM | 4 | 65535 | \N | 10 | 1 |  | \N | 0 | 0 | 16 | 10 | YES | \N | \N | \N | \N | NO | NO
+  rows 54
+>>> e005acd0 s8 alter table customers add column city varchar(255)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 45cef4e2 s8 select distinct a.table_schema as TABLE_CAT, null as TABLE_SCHEM, a.table_name as TABLE_NAME, a.non_
+# TABLE_CAT var_string(192) charset 83 not_null binary no_default_value
+# TABLE_SCHEM null(0) binary
+# TABLE_NAME var_string(192) charset 83 not_null binary no_default_value
+# NON_UNIQUE long(2) charset 63 not_null
+# INDEX_QUALIFIER null(0) binary
+# INDEX_NAME var_string(192) charset 76
+# TYPE longlong(2) charset 63 not_null binary
+# ORDINAL_POSITION long(10) charset 63 not_null unsigned no_default_value
+# COLUMN_NAME var_string(192) charset 76
+# ASC_OR_DESC var_string(3) charset 33
+# CARDINALITY longlong(21) charset 63
+# PAGES longlong(2) charset 63 not_null binary
+# FILTER_CONDITION null(0) binary
+  = TABLE_CAT | TABLE_SCHEM | TABLE_NAME | NON_UNIQUE | INDEX_QUALIFIER | INDEX_NAME | TYPE | ORDINAL_POSITION | COLUMN_NAME | ASC_OR_DESC | CARDINALITY | PAGES | FILTER_CONDITION
+  hibernate | \N | Book | 0 | \N | PRIMARY | 3 | 1 | id | A | * | 0 | \N
+  hibernate | \N | Category | 0 | \N | PRIMARY | 3 | 1 | id | A | * | 0 | \N
+  hibernate | \N | Category | 0 | \N | UKcv3sighdl8a4sbeo4pen965ct | 3 | 1 | code | A | * | 0 | \N
+  hibernate | \N | Category | 1 | \N | FK4mawe8dnywgckg699r8dbu43h | 3 | 1 | up_id | A | * | 0 | \N
+  hibernate | \N | Customer_tags | 0 | \N | UK8he226njutirev272r037vdm1 | 3 | 1 | Customer_id | A | * | 0 | \N
+  hibernate | \N | Customer_tags | 0 | \N | UK8he226njutirev272r037vdm1 | 3 | 2 | tags | A | * | 0 | \N
+  hibernate | \N | Food | 0 | \N | PRIMARY | 3 | 1 | id | A | * | 0 | \N
+  hibernate | \N | Job | 0 | \N | PRIMARY | 3 | 1 | id | A | * | 0 | \N
+  hibernate | \N | Product | 0 | \N | PRIMARY | 3 | 1 | id | A | * | 0 | \N
+  hibernate | \N | Product_Category | 0 | \N | PRIMARY | 3 | 1 | categories_id | A | * | 0 | \N
+  hibernate | \N | Product_Category | 0 | \N | PRIMARY | 3 | 2 | Product_id | A | * | 0 | \N
+  hibernate | \N | Product_Category | 1 | \N | FKjmo7hn5p4f6ritlabrnfd5jxy | 3 | 1 | Product_id | A | * | 0 | \N
+  hibernate | \N | customers | 0 | \N | PRIMARY | 3 | 1 | id | A | * | 0 | \N
+  hibernate | \N | customers | 0 | \N | UKrfbvkrffamfql7cjmen8v976v | 3 | 1 | email | A | * | 0 | \N
+  hibernate | \N | customers | 1 | \N | IDXfm6r1xgc6gika6963xc5mubwf | 3 | 1 | name | A | * | 0 | \N
+  hibernate | \N | hibernate_sequences | 0 | \N | PRIMARY | 3 | 1 | sequence_name | A | * | 0 | \N
+  hibernate | \N | order_lines | 0 | \N | PRIMARY | 3 | 1 | order_id | A | * | 0 | \N
+  hibernate | \N | order_lines | 0 | \N | PRIMARY | 3 | 2 | product_id | A | * | 0 | \N
+  hibernate | \N | order_lines | 1 | \N | FKqg866henp2rqqrvv7a9lw2r8g | 3 | 1 | product_id | A | * | 0 | \N
+  hibernate | \N | orders | 0 | \N | PRIMARY | 3 | 1 | id | A | * | 0 | \N
+  hibernate | \N | orders | 1 | \N | FKpxtb8awmi0dk6smoh2vp1litg | 3 | 1 | customer_id | A | * | 0 | \N
+  rows 21
+>>> 02fb388f s8 select distinct a.referenced_table_schema as PKTABLE_CAT, null as PKTABLE_SCHEM, a.referenced_table_
+# PKTABLE_CAT var_string(192) charset 83 binary
+# PKTABLE_SCHEM null(0) binary
+# PKTABLE_NAME var_string(192) charset 83 binary
+# PKCOLUMN_NAME var_string(192) charset 76
+# FKTABLE_CAT var_string(192) charset 83 not_null binary no_default_value
+# FKTABLE_SCHEM null(0) binary
+# FKTABLE_NAME var_string(192) charset 83 not_null binary no_default_value
+# FKCOLUMN_NAME var_string(192) charset 76
+# KEY_SEQ long(10) charset 63 unsigned
+# UPDATE_RULE long(2) charset 63
+# DELETE_RULE long(2) charset 63
+# FK_NAME var_string(192) charset 76
+# PK_NAME var_string(192) charset 76
+  = PKTABLE_CAT | PKTABLE_SCHEM | PKTABLE_NAME | PKCOLUMN_NAME | FKTABLE_CAT | FKTABLE_SCHEM | FKTABLE_NAME | FKCOLUMN_NAME | KEY_SEQ | UPDATE_RULE | DELETE_RULE | FK_NAME | PK_NAME
+  hibernate | \N | Category | id | hibernate | \N | Category | up_id | 1 | 3 | 3 | FK4mawe8dnywgckg699r8dbu43h | PRIMARY
+  hibernate | \N | Category | id | hibernate | \N | Product_Category | categories_id | 1 | 3 | 3 | FKsy7q8j4xxsfvdetx28wijyc0c | PRIMARY
+  hibernate | \N | Product | id | hibernate | \N | Book | id | 1 | 3 | 3 | FKam4sd2h50y6x8ls1ngbjc8ms5 | PRIMARY
+  hibernate | \N | Product | id | hibernate | \N | Food | id | 1 | 3 | 3 | FKiu7cmcp9weucgcwhdo2s5gexg | PRIMARY
+  hibernate | \N | Product | id | hibernate | \N | Product_Category | Product_id | 1 | 3 | 3 | FKjmo7hn5p4f6ritlabrnfd5jxy | PRIMARY
+  hibernate | \N | Product | id | hibernate | \N | order_lines | product_id | 1 | 3 | 3 | FKqg866henp2rqqrvv7a9lw2r8g | PRIMARY
+  hibernate | \N | customers | id | hibernate | \N | Customer_tags | Customer_id | 1 | 3 | 3 | FKcfuoyg8noelwc4qmoj6eaakjf | PRIMARY
+  hibernate | \N | customers | id | hibernate | \N | orders | customer_id | 1 | 3 | 3 | FKpxtb8awmi0dk6smoh2vp1litg | PRIMARY
+  hibernate | \N | orders | id | hibernate | \N | order_lines | order_id | 1 | 3 | 3 | FK1smc0s578t2oih21yn9hw6usr | PRIMARY
+  rows 9
+>>> 806c3dc9 s9 USE `hibernate`
+  ok 0
+>>> d36629a0 s9 /* mysql-connector-j-9.7.0 (Revision: 0aade1f13bcc98faf7dda5c02e782481eb291f62) */SELECT @@session.a
+# auto_increment_increment longlong(21) charset 63 unsigned binary
+# character_set_client var_string(87380,31) charset 255
+# character_set_connection var_string(87380,31) charset 255
+# character_set_results var_string(87380,31) charset 255
+# character_set_server var_string(87380,31) charset 255
+# collation_server var_string(87380,31) charset 255
+# collation_connection var_string(87380,31) charset 255
+# init_connect var_string(87380,31) charset 255
+# interactive_timeout longlong(21) charset 63 unsigned binary
+# license var_string(87380,31) charset 255
+# lower_case_table_names longlong(21) charset 63 unsigned binary
+# max_allowed_packet longlong(21) charset 63 unsigned binary
+# net_write_timeout longlong(21) charset 63 unsigned binary
+# performance_schema longlong(1) charset 63 binary
+# sql_mode var_string(87380,31) charset 255
+# system_time_zone var_string(87380,31) charset 255
+# time_zone var_string(87380,31) charset 255
+# transaction_isolation var_string(87380,31) charset 255
+# wait_timeout longlong(21) charset 63 unsigned binary
+  = auto_increment_increment | character_set_client | character_set_connection | character_set_results | character_set_server | collation_server | collation_connection | init_connect | interactive_timeout | license | lower_case_table_names | max_allowed_packet | net_write_timeout | performance_schema | sql_mode | system_time_zone | time_zone | transaction_isolation | wait_timeout
+  1 | utf8mb4 | utf8mb4 | utf8mb4 | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci |  | 28800 | GPL | 0 | 67108864 | 60 | 1 | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | UTC | SYSTEM | REPEATABLE-READ | 28800
+  rows 1
+>>> f31d7497 s9 SET character_set_results = NULL
+  ok 0
+>>> c49ae0a4 s9 SET autocommit=1
+  ok 0
+>>> a420608f s9 SET autocommit=0
+  ok 0
+>>> a3205efc s9 SET autocommit=0
+  ok 0
+>>> 18db5334 s9 select next_val from hibernate_sequences where sequence_name='default' for update
+# next_val longlong(20) charset 63 from hibernate.hibernate_sequences
+  = next_val
+  100
+  rows 1
+>>> 39726b94 s9 update hibernate_sequences set next_val=150 where next_val=100 and sequence_name='default'
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 1bd1c2a1 s9 COMMIT
+  ok 0
+>>> c59ae237 s9 SET autocommit=1
+  ok 0
+>>> a29b8e51 s8 insert into Category (code,up_id,sort,id) values ('allserver',NULL,'Category',52)
+  ok 1
+>>> 252ae41b s8 insert into Category (code,up_id,why,sort,id) values ('spserver',52,'é','Special',53)
+  ok 1
+>>> 33de85bf s8 insert into Product (gone,price,raw,text,title,id) values (0,12.5,'\0?','long long long long long l
+  ok 1
+>>> e138f864 s8 insert into Book (isbn,year,id) values ('978',2024,'\0\0\0\0\0\0\0\0\0\0\0\0\0\0')
+  ok 1
+>>> 1b02008f s8 insert into Product (gone,price,raw,text,title,id) values (0,0.3333,NULL,NULL,'Bread','\0\0\0\0\0\0\
+  ok 1
+>>> 91839290 s8 insert into Food (kcal,opens,id) values (2.5,'07:30:00','\0\0\0\0\0\0\0\0\0\0\0\0\0\0')
+  ok 1
+>>> 7a280420 s8 insert into customers (active,city,zip,born,changed,email,extra,made,name,version) values (1,'Oslo',
+  ok 1 id 8
+>>> b357f198 s8 insert into customers (active,city,zip,born,changed,email,extra,made,name,version) values (1,'Rome',
+  ok 1 id 9
+>>> d89d7fab s8 insert into orders (at,changed,customer_id,kind,made,other,took,total,version) values ('2024-01-01 0
+  ok 1 id 16
+>>> 6f1b346b s8 insert into order_lines (quantity,weight,order_id,product_id) values (1,0,16,'\0\0\0\0\0\0\0\0\0\0\
+  ok 1
+>>> f6addc43 s8 insert into customers (active,city,zip,born,changed,email,extra,made,name,version) values (1,'Oslo',
+  ok 1 id 10
+>>> 656ed312 s8 insert into orders (at,changed,customer_id,kind,made,other,took,total,version) values ('2024-01-01 0
+  ok 1 id 17
+>>> e0695f9c s8 insert into order_lines (quantity,weight,order_id,product_id) values (1,0,17,'\0\0\0\0\0\0\0\0\0\0\
+  ok 1
+>>> 28085882 s8 insert into orders (at,changed,customer_id,kind,made,other,took,total,version) values ('2024-01-02 0
+  ok 1 id 18
+>>> aa088f6e s8 insert into order_lines (quantity,weight,order_id,product_id) values (2,0.1,18,'\0\0\0\0\0\0\0\0\0\
+  ok 1
+>>> 91276b8c s8 insert into customers (active,city,zip,born,changed,email,extra,made,name,version) values (1,'Rome',
+  ok 1 id 11
+>>> 9a865ff0 s8 insert into orders (at,changed,customer_id,kind,made,other,took,total,version) values ('2024-01-01 0
+  ok 1 id 19
+>>> 6be7d126 s8 insert into order_lines (quantity,weight,order_id,product_id) values (1,0,19,'\0\0\0\0\0\0\0\0\0\0\
+  ok 1
+>>> 8130b873 s8 insert into orders (at,changed,customer_id,kind,made,other,took,total,version) values ('2024-01-02 0
+  ok 1 id 20
+>>> f55c00d5 s8 insert into order_lines (quantity,weight,order_id,product_id) values (2,0.1,20,'\0\0\0\0\0\0\0\0\0\
+  ok 1
+>>> f88dc7d5 s8 insert into orders (at,changed,customer_id,kind,made,other,took,total,version) values ('2024-01-03 0
+  ok 1 id 21
+>>> cb3d04f3 s8 insert into order_lines (quantity,weight,order_id,product_id) values (3,0.2,21,'\0\0\0\0\0\0\0\0\0\
+  ok 1
+>>> 90a5a2d7 s8 insert into customers (active,city,zip,born,changed,email,extra,made,name,version) values (1,'Oslo',
+  ok 1 id 12
+>>> d9ef3ec8 s8 insert into orders (at,changed,customer_id,kind,made,other,took,total,version) values ('2024-01-01 0
+  ok 1 id 22
+>>> f1589d40 s8 insert into order_lines (quantity,weight,order_id,product_id) values (1,0,22,'\0\0\0\0\0\0\0\0\0\0\
+  ok 1
+>>> 5244f52e s8 insert into orders (at,changed,customer_id,kind,made,other,took,total,version) values ('2024-01-02 0
+  ok 1 id 23
+>>> c6376864 s8 insert into order_lines (quantity,weight,order_id,product_id) values (2,0.1,23,'\0\0\0\0\0\0\0\0\0\
+  ok 1
+>>> 766cad20 s8 insert into orders (at,changed,customer_id,kind,made,other,took,total,version) values ('2024-01-03 0
+  ok 1 id 24
+>>> 04fe63b0 s8 insert into order_lines (quantity,weight,order_id,product_id) values (3,0.2,24,'\0\0\0\0\0\0\0\0\0\
+  ok 1
+>>> 4308f9f1 s8 insert into orders (at,changed,customer_id,kind,made,other,took,total,version) values ('2024-01-04 0
+  ok 1 id 25
+>>> 4deeea0a s8 insert into order_lines (quantity,weight,order_id,product_id) values (4,0.30000000000000004,25,'\0\0
+  ok 1
+>>> 787a7511 s8 insert into customers (active,city,zip,born,changed,email,extra,made,name,version) values (1,'Rome',
+  ok 1 id 13
+>>> 42c1b521 s8 insert into orders (at,changed,customer_id,kind,made,other,took,total,version) values ('2024-01-01 0
+  ok 1 id 26
+>>> 081719d4 s8 insert into order_lines (quantity,weight,order_id,product_id) values (1,0,26,'\0\0\0\0\0\0\0\0\0\0\
+  ok 1
+>>> 0dd2f8db s8 insert into orders (at,changed,customer_id,kind,made,other,took,total,version) values ('2024-01-02 0
+  ok 1 id 27
+>>> 2dec9db0 s8 insert into order_lines (quantity,weight,order_id,product_id) values (2,0.1,27,'\0\0\0\0\0\0\0\0\0\
+  ok 1
+>>> cca65ecd s8 insert into orders (at,changed,customer_id,kind,made,other,took,total,version) values ('2024-01-03 0
+  ok 1 id 28
+>>> d8d837bc s8 insert into order_lines (quantity,weight,order_id,product_id) values (3,0.2,28,'\0\0\0\0\0\0\0\0\0\
+  ok 1
+>>> 71107011 s8 insert into orders (at,changed,customer_id,kind,made,other,took,total,version) values ('2024-01-04 0
+  ok 1 id 29
+>>> 60dd7506 s8 insert into order_lines (quantity,weight,order_id,product_id) values (4,0.30000000000000004,29,'\0\0
+  ok 1
+>>> e6882473 s8 insert into orders (at,changed,customer_id,kind,made,other,took,total,version) values ('2024-01-05 0
+  ok 1 id 30
+>>> 3b77625d s9 select next_val as id_val from Job_SEQ for update
+# id_val longlong(20) charset 63 from hibernate.Job_SEQ (Job_SEQ.next_val)
+  = id_val
+  101
+  rows 1
+>>> eb7c456c s9 update Job_SEQ set next_val= 151 where next_val=101
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 1ad1c10e s9 COMMIT
+  ok 0
+>>> 3cf30955 s8 insert into order_lines (quantity,weight,order_id,product_id) values (5,0.4,30,'\0\0\0\0\0\0\0\0\0\
+  ok 1
+>>> 115f93a8 s8 insert into Job (due,mark,prio,small,state,id) values ('2024-01-01 00:00:00','x',0,0,'new',52),('202
+  ok 10 Records: 10  Duplicates: 0  Warnings: 0
+>>> 5992d54f s8 insert into Job (due,mark,prio,small,state,id) values ('2024-01-01 00:00:00','x',1,0,'new',62),('202
+  ok 10 Records: 10  Duplicates: 0  Warnings: 0
+>>> f462bd11 s8 insert into Job (due,mark,prio,small,state,id) values ('2024-01-01 00:00:00','x',2,0,'new',72),('202
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> b8c7fc9d s8 insert into Product_Category (Product_id,categories_id) values ('\0\0\0\0\0\0\0\0\0\0\0\0\0\0',53)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 99e1f6eb s8 insert into Customer_tags (Customer_id,tags) values (8,'a'),(8,'b0'),(9,'a'),(9,'b1'),(10,'b2'),(10,
+  ok 10 Records: 10  Duplicates: 0  Warnings: 0
+>>> 0d1dd9f0 s8 insert into Customer_tags (Customer_id,tags) values (13,'a'),(13,'b5')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> d35d0ddb s8 COMMIT
+  ok 0
+>>> 8353d073 s9 select p1_0.id,case when p1_1.id is not null then 1 when p1_2.id is not null then 2 when p1_0.id is 
+# id string(16) charset 63 not_null pri_key binary no_default_value part_key from hibernate.p1_0 (Product.id)
+# case when p1_1.id is not null then 1 when p1_2.id is not null then 2 when p1_0.id is not null then 0 end longlong(2) charset 63 binary
+# gone bit(1) charset 63 not_null unsigned no_default_value from hibernate.p1_0 (Product.gone)
+# price newdecimal(12,4) charset 63 from hibernate.p1_0 (Product.price)
+# raw blob(4294967295) charset 63 blob binary from hibernate.p1_0 (Product.raw)
+# text blob(4294967295) charset 255 blob from hibernate.p1_0 (Product.text)
+# title var_string(1020) charset 255 from hibernate.p1_0 (Product.title)
+# isbn var_string(1020) charset 255 from hibernate.p1_1 (Book.isbn)
+# year long(11) charset 63 from hibernate.p1_1 (Book.year)
+# kcal float(12,31) charset 63 from hibernate.p1_2 (Food.kcal)
+# opens time(10) charset 63 binary from hibernate.p1_2 (Food.opens)
+  = id | case when p1_1.id is not null then 1 when p1_2.id is not null then 2 when p1_0.id is not null then 0 end | gone | price | raw | text | title | isbn | year | kcal | opens
+  0x00000000000000010000000000000006 | 1 | 0x00 | 12.5000 | 0x00013f | long long long long long long long long long  | It's | 978 | 2024 | \N | \N
+  rows 1
+>>> 156555ae s8 select c1_0.Product_id,c1_1.id,c1_1.sort,c1_1.code,c1_1.up_id,c1_1.why from Product_Category c1_0 jo
+# Product_id string(16) charset 63 not_null pri_key multiple_key binary no_default_value part_key from hibernate.c1_0 (Product_Category.Product_id)
+# id long(11) charset 63 not_null pri_key no_default_value part_key from hibernate.c1_1 (Category.id)
+# sort var_string(32) charset 255 not_null no_default_value from hibernate.c1_1 (Category.sort)
+# code var_string(1020) charset 255 unique_key part_key from hibernate.c1_1 (Category.code)
+# up_id long(11) charset 63 multiple_key part_key from hibernate.c1_1 (Category.up_id)
+# why var_string(1020) charset 255 from hibernate.c1_1 (Category.why)
+  = Product_id | id | sort | code | up_id | why
+  0x00000000000000010000000000000006 | 52 | Category | allserver | \N | \N
+  0x00000000000000010000000000000006 | 53 | Special | spserver | 52 | é
+  rows 2
+>>> 271f28f3 s9 select c1_0.id,c1_0.active,c1_0.city,c1_0.zip,c1_0.born,c1_0.changed,c1_0.email,c1_0.extra,c1_0.made
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from hibernate.c1_0 (customers.id)
+# active bit(1) charset 63 unsigned from hibernate.c1_0 (customers.active)
+# city var_string(1020) charset 255 from hibernate.c1_0 (customers.city)
+# zip var_string(40) charset 255 from hibernate.c1_0 (customers.zip)
+# born date(10) charset 63 binary from hibernate.c1_0 (customers.born)
+# changed datetime(26,6) charset 63 not_null binary no_default_value from hibernate.c1_0 (customers.changed)
+# email var_string(1020) charset 255 unique_key part_key from hibernate.c1_0 (customers.email)
+# extra json(4294967295) charset 63 blob binary from hibernate.c1_0 (customers.extra)
+# made datetime(26,6) charset 63 not_null binary no_default_value from hibernate.c1_0 (customers.made)
+# name var_string(320) charset 255 not_null multiple_key no_default_value part_key from hibernate.c1_0 (customers.name)
+# version long(11) charset 63 not_null no_default_value from hibernate.c1_0 (customers.version)
+  = id | active | city | zip | born | changed | email | extra | made | name | version
+  1 | 0x01 | \N | 00 | 1990-02-01 | 2026-12-27 20:45:05.653590 | text0@x.io | {"k": 0, "l": [1, "x"]} | 2026-12-27 20:45:05.653839 | C0 | 0
+  2 | 0x01 | \N | 01 | 1990-02-02 | 2026-12-27 20:45:05.806109 | text1@x.io | {"k": 1, "l": [1, "x"]} | 2026-12-27 20:45:05.806164 | C1 | 0
+  rows 2
+>>> a8d28586 s9 select c1_0.id,c1_0.active,c1_0.city,c1_0.zip,c1_0.born,c1_0.changed,c1_0.email,c1_0.extra,c1_0.made
+# id longlong(20) charset 63 not_null from hibernate.c1_0 (customers.id)
+# active bit(1) charset 63 unsigned from hibernate.c1_0 (customers.active)
+# city var_string(1020) charset 255 from hibernate.c1_0 (customers.city)
+# zip var_string(40) charset 255 from hibernate.c1_0 (customers.zip)
+# born date(10) charset 63 binary from hibernate.c1_0 (customers.born)
+# changed datetime(26,6) charset 63 not_null binary no_default_value from hibernate.c1_0 (customers.changed)
+# email var_string(1020) charset 255 from hibernate.c1_0 (customers.email)
+# extra json(4294967295) charset 63 blob binary from hibernate.c1_0 (customers.extra)
+# made datetime(26,6) charset 63 not_null binary no_default_value from hibernate.c1_0 (customers.made)
+# name var_string(320) charset 255 not_null no_default_value from hibernate.c1_0 (customers.name)
+# customer_id longlong(20) charset 63 no_default_value from hibernate.o1_0 (orders.customer_id)
+# id longlong(20) charset 63 from hibernate.o1_0 (orders.id)
+# at datetime(26,6) charset 63 binary from hibernate.o1_0 (orders.at)
+# changed datetime(26,6) charset 63 binary no_default_value from hibernate.o1_0 (orders.changed)
+# (select count(*) from order_lines l where l.order_id = o1_0.id) longlong(21) charset 63
+# kind string(16) charset 255 enum from hibernate.o1_0 (orders.kind)
+# made datetime(26,6) charset 63 binary no_default_value from hibernate.o1_0 (orders.made)
+# other tiny(4) charset 63 from hibernate.o1_0 (orders.other)
+# took newdecimal(22) charset 63 from hibernate.o1_0 (orders.took)
+# total newdecimal(14,2) charset 63 from hibernate.o1_0 (orders.total)
+# version long(11) charset 63 no_default_value from hibernate.o1_0 (orders.version)
+# version long(11) charset 63 not_null no_default_value from hibernate.c1_0 (customers.version)
+  = id | active | city | zip | born | changed | email | extra | made | name | customer_id | id | at | changed | (select count(*) from order_lines l where l.order_id = o1_0.id) | kind | made | other | took | total | version | version
+  13 | 0x01 | Rome | 05 | 1990-02-06 | 2026-12-27 20:45:23.437029 | server5@x.io | {"k": 5, "l": [1, "x"]} | 2026-12-27 20:45:23.437069 | C5 | 13 | 26 | 2024-01-01 08:00:00.000000 | 2026-12-27 20:45:23.512897 | 1 | NEW | 2026-12-27 20:45:23.512950 | 1 | 90000000000 | 0.25 | 0 | 0
+  13 | 0x01 | Rome | 05 | 1990-02-06 | 2026-12-27 20:45:23.437029 | server5@x.io | {"k": 5, "l": [1, "x"]} | 2026-12-27 20:45:23.437069 | C5 | 13 | 27 | 2024-01-02 08:00:00.000000 | 2026-12-27 20:45:23.628818 | 1 | PAID | 2026-12-27 20:45:23.628902 | 1 | 90000000000 | 1.25 | 0 | 0
+  13 | 0x01 | Rome | 05 | 1990-02-06 | 2026-12-27 20:45:23.437029 | server5@x.io | {"k": 5, "l": [1, "x"]} | 2026-12-27 20:45:23.437069 | C5 | 13 | 28 | 2024-01-03 08:00:00.000000 | 2026-12-27 20:45:23.640256 | 1 | SENT | 2026-12-27 20:45:23.640762 | 1 | 90000000000 | 2.25 | 0 | 0
+  13 | 0x01 | Rome | 05 | 1990-02-06 | 2026-12-27 20:45:23.437029 | server5@x.io | {"k": 5, "l": [1, "x"]} | 2026-12-27 20:45:23.437069 | C5 | 13 | 29 | 2024-01-04 08:00:00.000000 | 2026-12-27 20:45:23.660473 | 1 | NEW | 2026-12-27 20:45:23.660527 | 1 | 90000000000 | 3.25 | 0 | 0
+  13 | 0x01 | Rome | 05 | 1990-02-06 | 2026-12-27 20:45:23.437029 | server5@x.io | {"k": 5, "l": [1, "x"]} | 2026-12-27 20:45:23.437069 | C5 | 13 | 30 | 2024-01-05 08:00:00.000000 | 2026-12-27 20:45:23.685650 | 1 | PAID | 2026-12-27 20:45:23.685694 | 1 | 90000000000 | 4.25 | 0 | 0
+  11 | 0x01 | Rome | 03 | 1990-02-04 | 2026-12-27 20:45:23.291409 | server3@x.io | {"k": 3, "l": [1, "x"]} | 2026-12-27 20:45:23.291459 | C3 | 11 | 19 | 2024-01-01 08:00:00.000000 | 2026-12-27 20:45:23.302619 | 1 | NEW | 2026-12-27 20:45:23.302665 | 1 | 90000000000 | 0.25 | 0 | 0
+  11 | 0x01 | Rome | 03 | 1990-02-04 | 2026-12-27 20:45:23.291409 | server3@x.io | {"k": 3, "l": [1, "x"]} | 2026-12-27 20:45:23.291459 | C3 | 11 | 20 | 2024-01-02 08:00:00.000000 | 2026-12-27 20:45:23.318610 | 1 | PAID | 2026-12-27 20:45:23.318656 | 1 | 90000000000 | 1.25 | 0 | 0
+  11 | 0x01 | Rome | 03 | 1990-02-04 | 2026-12-27 20:45:23.291409 | server3@x.io | {"k": 3, "l": [1, "x"]} | 2026-12-27 20:45:23.291459 | C3 | 11 | 21 | 2024-01-03 08:00:00.000000 | 2026-12-27 20:45:23.333614 | 1 | SENT | 2026-12-27 20:45:23.333661 | 1 | 90000000000 | 2.25 | 0 | 0
+  9 | 0x01 | Rome | 01 | 1990-02-02 | 2026-12-27 20:45:22.955914 | server1@x.io | {"k": 1, "l": [1, "x"]} | 2026-12-27 20:45:22.955977 | C1 | 9 | 16 | 2024-01-01 08:00:00.000000 | 2026-12-27 20:45:23.006469 | 1 | NEW | 2026-12-27 20:45:23.006536 | 1 | 90000000000 | 0.25 | 0 | 0
+  rows 9
+>>> d762884c s8 select c1_0.id,c1_0.active,c1_0.city,c1_0.zip,c1_0.born,c1_0.changed,c1_0.email,c1_0.extra,c1_0.made
+# id longlong(20) charset 63 not_null from hibernate.c1_0 (customers.id)
+# active bit(1) charset 63 unsigned from hibernate.c1_0 (customers.active)
+# city var_string(1020) charset 255 from hibernate.c1_0 (customers.city)
+# zip var_string(40) charset 255 from hibernate.c1_0 (customers.zip)
+# born date(10) charset 63 binary from hibernate.c1_0 (customers.born)
+# changed datetime(26,6) charset 63 not_null binary no_default_value from hibernate.c1_0 (customers.changed)
+# email var_string(1020) charset 255 from hibernate.c1_0 (customers.email)
+# extra json(4294967295) charset 63 blob binary from hibernate.c1_0 (customers.extra)
+# made datetime(26,6) charset 63 not_null binary no_default_value from hibernate.c1_0 (customers.made)
+# name var_string(320) charset 255 not_null no_default_value from hibernate.c1_0 (customers.name)
+# Customer_id longlong(20) charset 63 multiple_key no_default_value part_key from hibernate.t1_0 (Customer_tags.Customer_id)
+# tags var_string(1020) charset 255 part_key from hibernate.t1_0 (Customer_tags.tags)
+# version long(11) charset 63 not_null no_default_value from hibernate.c1_0 (customers.version)
+  = id | active | city | zip | born | changed | email | extra | made | name | Customer_id | tags | version
+  1 | 0x01 | \N | 00 | 1990-02-01 | 2026-12-27 20:45:05.653590 | text0@x.io | {"k": 0, "l": [1, "x"]} | 2026-12-27 20:45:05.653839 | C0 | 1 | a | 0
+  1 | 0x01 | \N | 00 | 1990-02-01 | 2026-12-27 20:45:05.653590 | text0@x.io | {"k": 0, "l": [1, "x"]} | 2026-12-27 20:45:05.653839 | C0 | 1 | b0 | 0
+  2 | 0x01 | \N | 01 | 1990-02-02 | 2026-12-27 20:45:05.806109 | text1@x.io | {"k": 1, "l": [1, "x"]} | 2026-12-27 20:45:05.806164 | C1 | 2 | a | 0
+  2 | 0x01 | \N | 01 | 1990-02-02 | 2026-12-27 20:45:05.806109 | text1@x.io | {"k": 1, "l": [1, "x"]} | 2026-12-27 20:45:05.806164 | C1 | 2 | b1 | 0
+  rows 4
+>>> 17bb892f s9 select o1_0.id,o1_0.at,o1_0.changed,(select count(*) from order_lines l where l.order_id = o1_0.id),
+# id longlong(20) charset 63 pri_key auto_increment part_key from hibernate.o1_0 (orders.id)
+# at datetime(26,6) charset 63 binary from hibernate.o1_0 (orders.at)
+# changed datetime(26,6) charset 63 binary no_default_value from hibernate.o1_0 (orders.changed)
+# (select count(*) from order_lines l where l.order_id = o1_0.id) longlong(21) charset 63 binary
+# customer_id longlong(20) charset 63 multiple_key no_default_value part_key from hibernate.o1_0 (orders.customer_id)
+# kind string(16) charset 255 enum from hibernate.o1_0 (orders.kind)
+# made datetime(26,6) charset 63 binary no_default_value from hibernate.o1_0 (orders.made)
+# other tiny(4) charset 63 from hibernate.o1_0 (orders.other)
+# took newdecimal(22) charset 63 from hibernate.o1_0 (orders.took)
+# total newdecimal(14,2) charset 63 from hibernate.o1_0 (orders.total)
+# version long(11) charset 63 no_default_value from hibernate.o1_0 (orders.version)
+  = id | at | changed | (select count(*) from order_lines l where l.order_id = o1_0.id) | customer_id | kind | made | other | took | total | version
+  16 | 2024-01-01 08:00:00.000000 | 2026-12-27 20:45:23.006469 | 1 | 9 | NEW | 2026-12-27 20:45:23.006536 | 1 | 90000000000 | 0.25 | 0
+  2 | 2024-01-01 08:00:00.000000 | 2026-12-27 20:45:06.024625 | 1 | 3 | NEW | 2026-12-27 20:45:06.024677 | 1 | 90000000000 | 0.25 | 0
+  7 | 2024-01-01 08:00:00.000000 | 2026-12-27 20:45:06.534863 | 1 | 5 | NEW | 2026-12-27 20:45:06.534905 | 1 | 90000000000 | 0.25 | 0
+  rows 3
+>>> 32cabef4 s8 select c1_0.name,count(o1_0.id),sum(o1_0.total) from customers c1_0 left join orders o1_0 on c1_0.id
+# name var_string(320) charset 255 not_null no_default_value from hibernate.c1_0 (customers.name)
+# count(o1_0.id) longlong(21) charset 63 not_null
+# sum(o1_0.total) newdecimal(36,2) charset 63
+  = name | count(o1_0.id) | sum(o1_0.total)
+  New | 4 | 12.12
+  C5 | 5 | 11.25
+  C4 | 4 | 7.69
+  C4 | 4 | 7.00
+  C3 | 3 | 3.75
+  C2 | 2 | 1.63
+  C2 | 2 | 1.50
+  C1 | 1 | 0.25
+  C1 | 1 | 0.25
+  rows 9
+>>> d4392aca s9 select p1_0.title,case when p1_1.id is not null then 1 when p1_2.id is not null then 2 when p1_0.id 
+# title var_string(1020) charset 255 from hibernate.p1_0 (Product.title)
+# case when p1_1.id is not null then 1 when p1_2.id is not null then 2 when p1_0.id is not null then 0 end longlong(2) charset 63 binary
+# isbn var_string(1020) charset 255 from hibernate.p1_1 (Book.isbn)
+  = title | case when p1_1.id is not null then 1 when p1_2.id is not null then 2 when p1_0.id is not null then 0 end | isbn
+  Bread | 2 | \N
+  Bread | 2 | \N
+  rows 2
+>>> fac926bc s8 select c1_0.name,(select max(o1_0.total) from orders o1_0 where o1_0.customer_id=c1_0.id) from custo
+# name var_string(320) charset 255 multiple_key no_default_value part_key from hibernate.c1_0 (customers.name)
+# (select max(o1_0.total) from orders o1_0 where o1_0.customer_id=c1_0.id) newdecimal(14,2) charset 63 binary
+  = name | (select max(o1_0.total) from orders o1_0 where o1_0.customer_id=c1_0.id)
+  C0 | \N
+  C0 | \N
+  C2 | 1.25
+  C2 | 1.38
+  C3 | 2.25
+  C4 | 3.25
+  C4 | 3.58
+  C5 | 4.25
+  New | 4.68
+  rows 9
+>>> 5f14000b s9 select year(o1_0.at),month(o1_0.at),cast(o1_0.at as date),hour(o1_0.at),timestampadd(day,1,o1_0.at),
+# year(o1_0.at) year(4) charset 63 unsigned binary
+# month(o1_0.at) longlong(3) charset 63 binary
+# cast(o1_0.at as date) date(10) charset 63 binary
+# hour(o1_0.at) longlong(4) charset 63 binary
+# timestampadd(day,1,o1_0.at) datetime(26,6) charset 63 binary
+# coalesce(o1_0.total,0) newdecimal(14,2) charset 63 not_null binary
+# (o1_0.total/3) newdecimal(18,6) charset 63 binary
+# round(o1_0.total,1) newdecimal(14,1) charset 63 binary
+# concat(o1_0.kind,'-',o1_0.id) var_string(100,31) charset 255
+# locate('a','banana',3) longlong(11) charset 63 not_null binary
+# substring('abcdef',2,3) var_string(12,31) charset 255
+# character_length('é') longlong(10) charset 63 not_null binary
+# (select count(*) from order_lines l where l.order_id = o1_0.id) longlong(21) charset 63 binary
+  = year(o1_0.at) | month(o1_0.at) | cast(o1_0.at as date) | hour(o1_0.at) | timestampadd(day,1,o1_0.at) | coalesce(o1_0.total,0) | (o1_0.total/3) | round(o1_0.total,1) | concat(o1_0.kind,'-',o1_0.id) | locate('a','banana',3) | substring('abcdef',2,3) | character_length('é') | (select count(*) from order_lines l where l.order_id = o1_0.id)
+  2024 | 1 | 2024-01-01 | 8 | 2024-01-02 08:00:00.000000 | 0.25 | 0.083333 | 0.3 | NEW-1 | 4 | bcd | 1 | 1
+  2024 | 1 | 2024-01-01 | 8 | 2024-01-02 08:00:00.000000 | 0.25 | 0.083333 | 0.3 | NEW-2 | 4 | bcd | 1 | 1
+  2024 | 1 | 2024-01-02 | 8 | 2024-01-03 08:00:00.000000 | 1.38 | 0.460000 | 1.4 | PAID-3 | 4 | bcd | 1 | 1
+  2024 | 1 | 2024-01-01 | 8 | 2024-01-02 08:00:00.000000 | 0.25 | 0.083333 | 0.3 | NEW-7 | 4 | bcd | 1 | 1
+  2024 | 1 | 2024-01-02 | 8 | 2024-01-03 08:00:00.000000 | 1.38 | 0.460000 | 1.4 | PAID-8 | 4 | bcd | 1 | 1
+  rows 5
+>>> 8131830a s8 select c1_0.name,rank() over(partition by c1_0.city order by c1_0.id),sum(c1_0.id) over(order by c1_
+# name var_string(320) charset 255 not_null no_default_value from hibernate.c1_0 (customers.name)
+# rank() over(partition by c1_0.city order by c1_0.id) longlong(21) charset 63 not_null unsigned
+# sum(c1_0.id) over(order by c1_0.id rows 1 preceding) newdecimal(42) charset 63
+# lag(c1_0.name,1) over(order by c1_0.id) var_string(320) charset 255
+  = name | rank() over(partition by c1_0.city order by c1_0.id) | sum(c1_0.id) over(order by c1_0.id rows 1 preceding) | lag(c1_0.name,1) over(order by c1_0.id)
+  C0 | 1 | 1 | \N
+  C0 | 1 | 14 | New
+  C1 | 1 | 17 | C0
+  C1 | 2 | 3 | C0
+  C2 | 2 | 19 | C1
+  C2 | 3 | 5 | C1
+  C3 | 2 | 21 | C2
+  C4 | 3 | 23 | C3
+  C4 | 4 | 8 | C2
+  C5 | 3 | 25 | C4
+  New | 5 | 11 | C4
+  rows 11
+>>> 0e1423d9 s9 with sums (who,total) as (select o1_0.customer_id,sum(o1_0.total) from orders o1_0 group by o1_0.cus
+# name var_string(320) charset 255 not_null multiple_key no_default_value part_key from hibernate.c2_0 (customers.name)
+# total newdecimal(36,2) charset 63
+  = name | total
+  C4 | 7.00
+  C4 | 7.69
+  C5 | 11.25
+  New | 12.12
+  rows 4
+>>> 6977121c s8 (select c1_0.name from customers c1_0 where c1_0.id<4 union select p1_0.title from Product p1_0 wher
+# name var_string(1020) charset 255
+  = name
+  Bread
+  IT'S
+  rows 2
+>>> 7c4a0944 s9 select case when c1_0.city='Oslo' then 1 else 2 end,count(distinct c1_0.name),group_concat(c1_0.name
+# case when c1_0.city='Oslo' then 1 else 2 end longlong(2) charset 63 not_null binary
+# count(distinct c1_0.name) longlong(21) charset 63 not_null binary
+# group_concat(c1_0.name order by c1_0.name separator ',') long_blob(16384,31) charset 255
+  = case when c1_0.city='Oslo' then 1 else 2 end | count(distinct c1_0.name) | group_concat(c1_0.name order by c1_0.name separator ',')
+  1 | 3 | C0,C2,C4
+  2 | 7 | C0,C1,C1,C2,C3,C4,C5,New
+  rows 2
+>>> f06eb567 s8 select count(*) from customers c1_0 where exists(select 1 from Customer_tags t1_0 where c1_0.id=t1_0
+# count(*) longlong(21) charset 63 not_null binary
+  = count(*)
+  6
+  rows 1
+>>> 5121c6e2 s8 select o1_0.id,o1_0.at,o1_0.changed,(select count(*) from order_lines l where l.order_id = o1_0.id),
+# id longlong(20) charset 63 pri_key auto_increment part_key from hibernate.o1_0 (orders.id)
+# at datetime(26,6) charset 63 binary from hibernate.o1_0 (orders.at)
+# changed datetime(26,6) charset 63 binary no_default_value from hibernate.o1_0 (orders.changed)
+# (select count(*) from order_lines l where l.order_id = o1_0.id) longlong(21) charset 63 binary
+# customer_id longlong(20) charset 63 multiple_key no_default_value part_key from hibernate.o1_0 (orders.customer_id)
+# kind string(16) charset 255 enum from hibernate.o1_0 (orders.kind)
+# made datetime(26,6) charset 63 binary no_default_value from hibernate.o1_0 (orders.made)
+# other tiny(4) charset 63 from hibernate.o1_0 (orders.other)
+# took newdecimal(22) charset 63 from hibernate.o1_0 (orders.took)
+# total newdecimal(14,2) charset 63 from hibernate.o1_0 (orders.total)
+# version long(11) charset 63 no_default_value from hibernate.o1_0 (orders.version)
+  = id | at | changed | (select count(*) from order_lines l where l.order_id = o1_0.id) | customer_id | kind | made | other | took | total | version
+  30 | 2024-01-05 08:00:00.000000 | 2026-12-27 20:45:23.685650 | 1 | 13 | PAID | 2026-12-27 20:45:23.685694 | 1 | 90000000000 | 4.25 | 0
+  29 | 2024-01-04 08:00:00.000000 | 2026-12-27 20:45:23.660473 | 1 | 13 | NEW | 2026-12-27 20:45:23.660527 | 1 | 90000000000 | 3.25 | 0
+  28 | 2024-01-03 08:00:00.000000 | 2026-12-27 20:45:23.640256 | 1 | 13 | SENT | 2026-12-27 20:45:23.640762 | 1 | 90000000000 | 2.25 | 0
+  27 | 2024-01-02 08:00:00.000000 | 2026-12-27 20:45:23.628818 | 1 | 13 | PAID | 2026-12-27 20:45:23.628902 | 1 | 90000000000 | 1.25 | 0
+  rows 4
+>>> c8c74d73 s9 select id, name, 'x' as x from customers where id > 1 order by id limit 2
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from hibernate.customers
+# name var_string(320) charset 255 not_null multiple_key no_default_value part_key from hibernate.customers
+# x var_string(4,31) charset 255 not_null
+  = id | name | x
+  2 | C1 | x
+  3 | C2 | x
+  rows 2
+>>> cf06c082 s8 select j1_0.id,j1_0.due,j1_0.mark,j1_0.prio,j1_0.small,j1_0.state from Job j1_0 order by j1_0.id
+# id longlong(20) charset 63 not_null pri_key no_default_value part_key from hibernate.j1_0 (Job.id)
+# due datetime(26,6) charset 63 binary from hibernate.j1_0 (Job.due)
+# mark var_string(4) charset 255 not_null no_default_value from hibernate.j1_0 (Job.mark)
+# prio short(6) charset 63 not_null no_default_value from hibernate.j1_0 (Job.prio)
+# small tiny(4) charset 63 not_null no_default_value from hibernate.j1_0 (Job.small)
+# state var_string(1020) charset 255 from hibernate.j1_0 (Job.state)
+  = id | due | mark | prio | small | state
+  1 | 2024-01-01 00:00:00.000000 | x | 0 | 0 | done
+  2 | 2024-01-01 00:00:00.000000 | x | 1 | 0 | new
+  3 | 2024-01-01 00:00:00.000000 | x | 2 | 0 | new
+  4 | 2024-01-01 00:00:00.000000 | x | 0 | 0 | done
+  5 | 2024-01-01 00:00:00.000000 | x | 1 | 0 | new
+  6 | 2024-01-01 00:00:00.000000 | x | 2 | 0 | new
+  7 | 2024-01-01 00:00:00.000000 | x | 0 | 0 | done
+  8 | 2024-01-01 00:00:00.000000 | x | 1 | 0 | new
+  9 | 2024-01-01 00:00:00.000000 | x | 2 | 0 | new
+  10 | 2024-01-01 00:00:00.000000 | x | 0 | 0 | new
+  11 | 2024-01-01 00:00:00.000000 | x | 1 | 0 | new
+  12 | 2024-01-01 00:00:00.000000 | x | 2 | 0 | new
+  13 | 2024-01-01 00:00:00.000000 | x | 0 | 0 | new
+  14 | 2024-01-01 00:00:00.000000 | x | 1 | 0 | new
+  15 | 2024-01-01 00:00:00.000000 | x | 2 | 0 | new
+  16 | 2024-01-01 00:00:00.000000 | x | 0 | 0 | new
+  17 | 2024-01-01 00:00:00.000000 | x | 1 | 0 | new
+  18 | 2024-01-01 00:00:00.000000 | x | 2 | 0 | new
+  19 | 2024-01-01 00:00:00.000000 | x | 0 | 0 | new
+  20 | 2024-01-01 00:00:00.000000 | x | 1 | 0 | new
+  21 | 2024-01-01 00:00:00.000000 | x | 2 | 0 | new
+  22 | 2024-01-01 00:00:00.000000 | x | 0 | 0 | new
+  23 | 2024-01-01 00:00:00.000000 | x | 1 | 0 | new
+  24 | 2024-01-01 00:00:00.000000 | x | 2 | 0 | new
+  25 | 2024-01-01 00:00:00.000000 | x | 0 | 0 | new
+  52 | 2024-01-01 00:00:00.000000 | x | 0 | 0 | new
+  53 | 2024-01-01 00:00:00.000000 | x | 1 | 0 | new
+  54 | 2024-01-01 00:00:00.000000 | x | 2 | 0 | new
+  55 | 2024-01-01 00:00:00.000000 | x | 0 | 0 | new
+  56 | 2024-01-01 00:00:00.000000 | x | 1 | 0 | new
+  57 | 2024-01-01 00:00:00.000000 | x | 2 | 0 | new
+  58 | 2024-01-01 00:00:00.000000 | x | 0 | 0 | new
+  59 | 2024-01-01 00:00:00.000000 | x | 1 | 0 | new
+  60 | 2024-01-01 00:00:00.000000 | x | 2 | 0 | new
+  61 | 2024-01-01 00:00:00.000000 | x | 0 | 0 | new
+  62 | 2024-01-01 00:00:00.000000 | x | 1 | 0 | new
+  63 | 2024-01-01 00:00:00.000000 | x | 2 | 0 | new
+  64 | 2024-01-01 00:00:00.000000 | x | 0 | 0 | new
+  65 | 2024-01-01 00:00:00.000000 | x | 1 | 0 | new
+  66 | 2024-01-01 00:00:00.000000 | x | 2 | 0 | new
+  67 | 2024-01-01 00:00:00.000000 | x | 0 | 0 | new
+  68 | 2024-01-01 00:00:00.000000 | x | 1 | 0 | new
+  69 | 2024-01-01 00:00:00.000000 | x | 2 | 0 | new
+  70 | 2024-01-01 00:00:00.000000 | x | 0 | 0 | new
+  71 | 2024-01-01 00:00:00.000000 | x | 1 | 0 | new
+  72 | 2024-01-01 00:00:00.000000 | x | 2 | 0 | new
+  73 | 2024-01-01 00:00:00.000000 | x | 0 | 0 | new
+  74 | 2024-01-01 00:00:00.000000 | x | 1 | 0 | new
+  75 | 2024-01-01 00:00:00.000000 | x | 2 | 0 | new
+  76 | 2024-01-01 00:00:00.000000 | x | 0 | 0 | new
+  rows 50
+>>> 88f0c9f8 s9 update customers set active=1,city='Rome',zip='05',born='1990-02-06',changed='2026-12-27 20:45:25.67
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> c2df551d s9 delete from Customer_tags where Customer_id=13 and tags='a'
+  ok 1
+>>> 08fff828 s9 insert into Customer_tags (Customer_id,tags) values (13,'z')
+  ok 1
+>>> 32786c73 s9 delete from order_lines where order_id=26 and product_id='\0\0\0\0\0\0\0\0\0\0\0\0\0\0'
+  ok 1
+>>> ad31c091 s9 delete from orders where id=26 and version=0
+  ok 1
+>>> 7b099921 s9 select c1_0.id,c1_0.active,c1_0.city,c1_0.zip,c1_0.born,c1_0.changed,c1_0.email,c1_0.extra,c1_0.made
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from hibernate.c1_0 (customers.id)
+# active bit(1) charset 63 unsigned from hibernate.c1_0 (customers.active)
+# city var_string(1020) charset 255 from hibernate.c1_0 (customers.city)
+# zip var_string(40) charset 255 from hibernate.c1_0 (customers.zip)
+# born date(10) charset 63 binary from hibernate.c1_0 (customers.born)
+# changed datetime(26,6) charset 63 not_null binary no_default_value from hibernate.c1_0 (customers.changed)
+# email var_string(1020) charset 255 unique_key part_key from hibernate.c1_0 (customers.email)
+# extra json(4294967295) charset 63 blob binary from hibernate.c1_0 (customers.extra)
+# made datetime(26,6) charset 63 not_null binary no_default_value from hibernate.c1_0 (customers.made)
+# name var_string(320) charset 255 not_null multiple_key no_default_value part_key from hibernate.c1_0 (customers.name)
+# version long(11) charset 63 not_null no_default_value from hibernate.c1_0 (customers.version)
+# customer_id longlong(20) charset 63 no_default_value from hibernate.o1_0 (orders.customer_id)
+# id longlong(20) charset 63 from hibernate.o1_0 (orders.id)
+# at datetime(26,6) charset 63 binary from hibernate.o1_0 (orders.at)
+# changed datetime(26,6) charset 63 binary no_default_value from hibernate.o1_0 (orders.changed)
+# (select count(*) from order_lines l where l.order_id = o1_0.id) longlong(21) charset 63
+# kind string(16) charset 255 enum from hibernate.o1_0 (orders.kind)
+# made datetime(26,6) charset 63 binary no_default_value from hibernate.o1_0 (orders.made)
+# other tiny(4) charset 63 from hibernate.o1_0 (orders.other)
+# took newdecimal(22) charset 63 from hibernate.o1_0 (orders.took)
+# total newdecimal(14,2) charset 63 from hibernate.o1_0 (orders.total)
+# version long(11) charset 63 no_default_value from hibernate.o1_0 (orders.version)
+  = id | active | city | zip | born | changed | email | extra | made | name | version | customer_id | id | at | changed | (select count(*) from order_lines l where l.order_id = o1_0.id) | kind | made | other | took | total | version
+  13 | 0x01 | Rome | 05 | 1990-02-06 | 2026-12-27 20:45:25.677688 | server5@x.io | \N | 2026-12-27 20:45:23.437069 | New | 1 | 13 | 27 | 2024-01-02 08:00:00.000000 | 2026-12-27 20:45:23.628818 | 1 | PAID | 2026-12-27 20:45:23.628902 | 1 | 90000000000 | 1.25 | 0
+  13 | 0x01 | Rome | 05 | 1990-02-06 | 2026-12-27 20:45:25.677688 | server5@x.io | \N | 2026-12-27 20:45:23.437069 | New | 1 | 13 | 28 | 2024-01-03 08:00:00.000000 | 2026-12-27 20:45:23.640256 | 1 | SENT | 2026-12-27 20:45:23.640762 | 1 | 90000000000 | 2.25 | 0
+  13 | 0x01 | Rome | 05 | 1990-02-06 | 2026-12-27 20:45:25.677688 | server5@x.io | \N | 2026-12-27 20:45:23.437069 | New | 1 | 13 | 29 | 2024-01-04 08:00:00.000000 | 2026-12-27 20:45:23.660473 | 1 | NEW | 2026-12-27 20:45:23.660527 | 1 | 90000000000 | 3.25 | 0
+  13 | 0x01 | Rome | 05 | 1990-02-06 | 2026-12-27 20:45:25.677688 | server5@x.io | \N | 2026-12-27 20:45:23.437069 | New | 1 | 13 | 30 | 2024-01-05 08:00:00.000000 | 2026-12-27 20:45:23.685650 | 1 | PAID | 2026-12-27 20:45:23.685694 | 1 | 90000000000 | 4.25 | 0
+  rows 4
+>>> 8bb2b194 s9 update orders o1_0 set total=(o1_0.total*1.1),kind='PAID' where o1_0.total>1
+  ok 18 Rows matched: 18  Changed: 18  Warnings: 18
+  note 1265 Data truncated for column 'total' at row 3
+  note 1265 Data truncated for column 'total' at row 5
+  note 1265 Data truncated for column 'total' at row 6
+  note 1265 Data truncated for column 'total' at row 7
+  note 1265 Data truncated for column 'total' at row 8
+  note 1265 Data truncated for column 'total' at row 9
+  note 1265 Data truncated for column 'total' at row 10
+  note 1265 Data truncated for column 'total' at row 11
+  note 1265 Data truncated for column 'total' at row 14
+  note 1265 Data truncated for column 'total' at row 16
+  note 1265 Data truncated for column 'total' at row 17
+  note 1265 Data truncated for column 'total' at row 19
+  note 1265 Data truncated for column 'total' at row 20
+  note 1265 Data truncated for column 'total' at row 21
+  note 1265 Data truncated for column 'total' at row 22
+  note 1265 Data truncated for column 'total' at row 23
+  note 1265 Data truncated for column 'total' at row 24
+  note 1265 Data truncated for column 'total' at row 25
+>>> fcac1bd6 s9 update customers c1_0 set active=false,version=(c1_0.version+1) where c1_0.id in (select * from (sel
+  ok 4 Rows matched: 4  Changed: 4  Warnings: 0
+>>> ff1ee6eb s9 create temporary table if not exists HT_Product(id binary(16) not null, primary key (id))
+  ok 0
+>>> 8a31028c s9 insert into HT_Product(id) select b1_0.id from Book b1_0 join Product b1_1 on b1_0.id=b1_1.id where 
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 8260cce4 s9 update Book b1_0 set isbn=concat(b1_0.isbn,'-1') where id in (select * from (select temptable_.id fr
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> dc1ec2fc s9 update Product b1_1 set title=upper(b1_1.title) where id in (select * from (select temptable_.id fro
+  ok 1 Rows matched: 2  Changed: 1  Warnings: 0
+>>> b1a47836 s9 drop temporary table HT_Product
+  ok 0
+>>> 386148f8 s9 create temporary table if not exists HTE_Job(mark varchar(1), prio smallint, rn_ integer not null, s
+  ok 0
+>>> 5a86af42 s9 insert into HTE_Job(state,prio,mark,small,due,rn_) select 'copy',j2_0.prio,j2_0.mark,j2_0.small,j2_0
+  ok 16 Records: 16  Duplicates: 0  Warnings: 0
+>>> bed2a391 s9 update HTE_Job hte_tmp set id=77 where rn_=1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 9af2bd8d s9 update HTE_Job hte_tmp set id=78 where rn_=2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> b9bbc4b1 s9 update HTE_Job hte_tmp set id=79 where rn_=3
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> ce2c3928 s9 update HTE_Job hte_tmp set id=80 where rn_=4
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> aaf3211c s9 update HTE_Job hte_tmp set id=81 where rn_=5
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> f738ca04 s9 update HTE_Job hte_tmp set id=82 where rn_=6
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 18cb4ff8 s9 update HTE_Job hte_tmp set id=83 where rn_=7
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 081b1538 s9 update HTE_Job hte_tmp set id=84 where rn_=8
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 549db794 s9 update HTE_Job hte_tmp set id=85 where rn_=9
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 5aade01f s9 update HTE_Job hte_tmp set id=86 where rn_=10
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 86b8302d s9 update HTE_Job hte_tmp set id=87 where rn_=11
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> c4d9733f s9 update HTE_Job hte_tmp set id=88 where rn_=12
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> e1f6eb39 s9 update HTE_Job hte_tmp set id=89 where rn_=13
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 42c8ecde s9 update HTE_Job hte_tmp set id=90 where rn_=14
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 042be570 s9 update HTE_Job hte_tmp set id=91 where rn_=15
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> ff19a056 s9 update HTE_Job hte_tmp set id=92 where rn_=16
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 5abdfc83 s9 insert into Job(state,prio,mark,small,due,id) select hte_tmp.state,hte_tmp.prio,hte_tmp.mark,hte_tmp
+  ok 16 Records: 16  Duplicates: 0  Warnings: 0
+>>> d1cf2f19 s9 drop temporary table HTE_Job
+  ok 0
+>>> 65a9fca6 s9 insert into Category(id,code,sort) values (900,'v','Category'), (901,'w','Category') as excluded(id,
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> ce59f2e7 s9 delete j1_0 from Job j1_0 where j1_0.state='copy' and j1_0.prio<2
+  ok 16
+>>> 12b5df5c s9 delete c1_0 from Category c1_0 where c1_0.id>=900
+  ok 2
+>>> 99ce247b s9 select f1_0.id,f1_1.gone,f1_1.price,f1_1.raw,f1_1.text,f1_1.title,f1_0.kcal,f1_0.opens from Food f1_
+# id string(16) charset 63 not_null pri_key binary no_default_value part_key from hibernate.f1_0 (Food.id)
+# gone bit(1) charset 63 not_null unsigned no_default_value from hibernate.f1_1 (Product.gone)
+# price newdecimal(12,4) charset 63 from hibernate.f1_1 (Product.price)
+# raw blob(4294967295) charset 63 blob binary from hibernate.f1_1 (Product.raw)
+# text blob(4294967295) charset 255 blob from hibernate.f1_1 (Product.text)
+# title var_string(1020) charset 255 from hibernate.f1_1 (Product.title)
+# kcal float(12,31) charset 63 from hibernate.f1_0 (Food.kcal)
+# opens time(10) charset 63 binary from hibernate.f1_0 (Food.opens)
+  = id | gone | price | raw | text | title | kcal | opens
+  rows 0
+>>> 63a9afcd s9 insert into Product (gone,price,raw,text,title,id) values (0,1,NULL,NULL,'merged','\0\0\0\0\0\0\0 \0
+  ok 1
+>>> 595e35fe s9 insert into Food (kcal,opens,id) values (NULL,NULL,'\0\0\0\0\0\0\0 \0\0\0\0\0\0\0 ')
+  ok 1
+>>> 1e0c52e8 s9 delete from Food where id='\0\0\0\0\0\0\0 \0\0\0\0\0\0\0 '
+  ok 1
+>>> 2d5bf7dd s9 delete from Product where id='\0\0\0\0\0\0\0 \0\0\0\0\0\0\0 '
+  ok 1
+>>> 19d1bf7b s9 COMMIT
+  ok 0
+>>> 6ff1caa7 s8 select j1_0.id,j1_0.due,j1_0.mark,j1_0.prio,j1_0.small,j1_0.state from Job j1_0 where j1_0.state='ne
+# id longlong(20) charset 63 not_null pri_key no_default_value part_key from hibernate.j1_0 (Job.id)
+# due datetime(26,6) charset 63 binary from hibernate.j1_0 (Job.due)
+# mark var_string(4) charset 255 not_null no_default_value from hibernate.j1_0 (Job.mark)
+# prio short(6) charset 63 not_null no_default_value from hibernate.j1_0 (Job.prio)
+# small tiny(4) charset 63 not_null no_default_value from hibernate.j1_0 (Job.small)
+# state var_string(1020) charset 255 from hibernate.j1_0 (Job.state)
+  = id | due | mark | prio | small | state
+  10 | 2024-01-01 00:00:00.000000 | x | 0 | 0 | new
+  13 | 2024-01-01 00:00:00.000000 | x | 0 | 0 | new
+  16 | 2024-01-01 00:00:00.000000 | x | 0 | 0 | new
+  rows 3
+>>> 83382d5f s8 update Job set due='2024-01-01 00:00:00',mark='x',prio=0,small=0,state='done' where id=10
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 82bddfaa s8 update Job set due='2024-01-01 00:00:00',mark='x',prio=0,small=0,state='done' where id=13
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> a6099369 s8 update Job set due='2024-01-01 00:00:00',mark='x',prio=0,small=0,state='done' where id=16
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> be85ef9f s8 select j1_0.id,j1_0.due,j1_0.mark,j1_0.prio,j1_0.small,j1_0.state from Job j1_0 where j1_0.id=1 for 
+# id longlong(20) charset 63 not_null pri_key no_default_value part_key from hibernate.j1_0 (Job.id)
+# due datetime(26,6) charset 63 binary from hibernate.j1_0 (Job.due)
+# mark var_string(4) charset 255 not_null no_default_value from hibernate.j1_0 (Job.mark)
+# prio short(6) charset 63 not_null no_default_value from hibernate.j1_0 (Job.prio)
+# small tiny(4) charset 63 not_null no_default_value from hibernate.j1_0 (Job.small)
+# state var_string(1020) charset 255 from hibernate.j1_0 (Job.state)
+  = id | due | mark | prio | small | state
+  1 | 2024-01-01 00:00:00.000000 | x | 0 | 0 | done
+  rows 1
+>>> 7a98c71a s8 select j1_0.id,j1_0.due,j1_0.mark,j1_0.prio,j1_0.small,j1_0.state from Job j1_0 where j1_0.id=2 for 
+# id longlong(20) charset 63 not_null pri_key no_default_value part_key from hibernate.j1_0 (Job.id)
+# due datetime(26,6) charset 63 binary from hibernate.j1_0 (Job.due)
+# mark var_string(4) charset 255 not_null no_default_value from hibernate.j1_0 (Job.mark)
+# prio short(6) charset 63 not_null no_default_value from hibernate.j1_0 (Job.prio)
+# small tiny(4) charset 63 not_null no_default_value from hibernate.j1_0 (Job.small)
+# state var_string(1020) charset 255 from hibernate.j1_0 (Job.state)
+  = id | due | mark | prio | small | state
+  2 | 2024-01-01 00:00:00.000000 | x | 1 | 0 | new
+  rows 1
+>>> d45d0f6e s8 COMMIT
+  ok 0
+>>> 8da74276 s9 insert into Job (due,mark,prio,small,state,id) values ('2024-05-05 05:05:05','x',0,0,'s',93)
+  ok 1
+>>> 4475b71c s9 update Job set due='2024-05-05 05:05:05',mark='x',prio=0,small=0,state='t' where id=93
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 6585c15a s9 insert into Job (id,due,mark,prio,small,state) values (93,'2024-05-05 05:05:05','x',0,0,'t') as tr o
+  ok 0
+>>> 76c48089 s9 delete from Job where id=93
+  ok 1
+>>> 18d1bde8 s9 COMMIT
+  ok 0
+>>> fc53e388 s8 delete l1_0 from order_lines l1_0 where l1_0.quantity>4
+  ok 1
+>>> d55d1101 s8 COMMIT
+  ok 0
+>>> abe82e0c s9 insert into customers (active,city,zip,born,changed,email,extra,made,name,version) values (1,NULL,NU
+  error 1062 23000 Duplicate entry 'server1@x.io' for key 'customers.UKrfbvkrffamfql7cjmen8v976v'
+>>> 3b304ec8 s9 ROLLBACK
+  ok 0
+>>> a7f235bc s8 delete from customers where id = 2
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`hibernate`.`Customer_tags`, CONSTRAINT `FKcfuoyg8noelwc4qmoj6eaakjf` FOREIGN KEY (`Customer_id`) REFERENCES `customers` (`id`))
+>>> 3a085029 s8 ROLLBACK
+  ok 0
+>>> 3b6f1abd s9 update customers set version = version + 1 where id = 3
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 8939e224 s9 update customers set active=1,city=NULL,zip='02',born='1990-02-03',changed='2026-12-27 20:45:27.5010
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3c30505b s9 ROLLBACK
+  ok 0
+>>> 57bf179f s8 select count(*) from customers c1_0
+# count(*) longlong(21) charset 63 not_null binary
+  = count(*)
+  11
+  rows 1
+>>> d65d1294 s8 COMMIT
+  ok 0
+>>> 2d66f045 s9 
+  left
+>>> 71bdfa82 s8 
+  left

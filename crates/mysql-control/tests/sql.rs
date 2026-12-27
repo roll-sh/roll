@@ -1,0 +1,358 @@
+//! A database made through `/v1/mysql`, used by a MySQL client and by the console, on the real
+//! engine.
+
+mod common;
+
+use axum::http::StatusCode;
+use common::Shared;
+use mysql_async::prelude::Queryable;
+use serde_json::{Value, json};
+
+fn code(e: mysql_async::Error) -> u16 {
+    match e {
+        mysql_async::Error::Server(e) => e.code,
+        e => panic!("{e}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_and_the_console_use_the_same_database_through_its_life() {
+    let shared = Shared::new("mysql_sql");
+    let n = shared.node("test", None).await;
+    let (id, url) = n.create("shop").await;
+    let one = format!("/v1/mysql/databases/{id}");
+    assert!(!n.engine.node.is_loaded(&id), "making it left it open");
+
+    // A wrong password opens nothing.
+    let wrong = url.replace(":rlmy_", ":rlmy_x");
+    assert_eq!(code(n.connect(&wrong).await.unwrap_err()), 1045);
+    // An id in another form is no database: it would be opened twice.
+    assert_eq!(code(n.connect(&url.replace(&id, &id.to_uppercase())).await.unwrap_err()), 1045);
+    assert!(!n.engine.node.is_loaded(&id));
+
+    let mut c = n.connect(&url).await.unwrap();
+    c.query_drop("CREATE TABLE t (id BIGINT PRIMARY KEY AUTO_INCREMENT, s VARCHAR(20))").await.unwrap();
+    c.exec_drop("INSERT INTO t (s) VALUES (?), (?)", ("a", "é")).await.unwrap();
+    assert_eq!(n.console(&id, "SELECT * FROM t ORDER BY id").await, json!([[1, "a"], [2, "é"]]));
+
+    let a = n.ok("POST", &format!("{one}/query"), json!({ "sql": "SELECT s FROM t" })).await;
+    assert_eq!((&a["results"][0]["rows_read"], &a["results"][0]["rows_written"]), (&json!(2), &json!(0)), "{a}");
+
+    // The client keeps its connection; the database is let go under it, and its next query opens it.
+    n.closed().await;
+    assert_eq!(c.query_first::<i64, _>("SELECT COUNT(*) FROM t").await.unwrap(), Some(2));
+
+    // Statements together are one transaction.
+    let many = json!({ "statements": [{ "sql": "INSERT INTO t (s) VALUES (?)", "params": ["c"] }, { "sql": "INSERT INTO nope VALUES (1)" }] });
+    let (status, e) = n.call("POST", &format!("{one}/query"), many).await;
+    assert_eq!((status, &e["errno"], &e["sqlstate"], &e["statement"]), (StatusCode::BAD_REQUEST, &json!(1146), &json!("42S02"), &json!(1)), "{e}");
+    assert_eq!(n.console(&id, "SELECT COUNT(*) FROM t").await, json!([[2]]));
+    // Reading only is the engine's to hold to.
+    let (status, e) = n.call("POST", &format!("{one}/query"), json!({ "sql": "DELETE FROM t", "read_only": true })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{e}");
+    let reader = n.ok("POST", &format!("{one}/users"), json!({ "name": "report", "access": "read_only" })).await;
+    let mut r = n.connect(reader["url"].as_str().unwrap()).await.unwrap();
+    assert_eq!(r.query_first::<i64, _>("SELECT COUNT(*) FROM t").await.unwrap(), Some(2));
+    assert!(r.query_drop("DELETE FROM t").await.is_err());
+
+    // A branch is its own; what it was is there to go back to.
+    let before = code_sql::now_ms();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let b = n.ok("POST", &format!("{one}/branches"), json!({})).await;
+    n.console(&id, "DELETE FROM t").await;
+    let mut branch = n.connect(b["user"]["url"].as_str().unwrap()).await.unwrap();
+    assert_eq!(branch.query_first::<i64, _>("SELECT COUNT(*) FROM t").await.unwrap(), Some(2));
+    let restored = n.ok("POST", &format!("{one}/restore"), json!({ "at_ms": before })).await;
+    assert!(c.query_drop("SELECT COUNT(*) FROM t").await.is_err(), "its connections close");
+    let mut c = n.connect(&url).await.unwrap();
+    assert_eq!(c.query_first::<i64, _>("SELECT COUNT(*) FROM t").await.unwrap(), Some(2));
+
+    // A user that is deleted is gone at once, and a deleted database lets nobody in.
+    n.ok("DELETE", &format!("{one}/users/report"), Value::Null).await;
+    assert!(r.query_drop("SELECT COUNT(*) FROM t").await.is_err());
+    n.ok("DELETE", &one, Value::Null).await;
+    assert!(c.query_drop("SELECT COUNT(*) FROM t").await.is_err());
+    assert_eq!(code(n.connect(&url).await.unwrap_err()), 1045);
+    // What it was before the restore is a database too.
+    let previous = restored["previous"].as_str().unwrap();
+    n.ok("POST", &format!("/v1/mysql/databases/{previous}/undelete"), Value::Null).await;
+    assert_eq!(n.console(previous, "SELECT COUNT(*) FROM t").await, json!([[0]]));
+
+    n.mysql.control.usage.flush().await;
+    let u = n.ok("GET", &format!("{one}/usage"), Value::Null).await;
+    // Ten rows or so went in and out by hand; reading its own definitions is some more.
+    assert!((3..100).contains(&u["rows_written"].as_i64().unwrap()) && (10..500).contains(&u["rows_read"].as_i64().unwrap()) && u["commits"].as_i64().unwrap() >= 3, "{u}");
+    let u = n.ok("GET", &format!("/v1/mysql/databases/{previous}/usage"), Value::Null).await;
+    assert!(u["wakes"].as_i64() == Some(1) && u["queries"].as_i64() == Some(1), "{u}");
+}
+
+/// Whoever may only write to a database doesn't make people who may: not in plain SQL, and not through a
+/// program that runs with roll's own rights.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_who_administers_a_database_changes_its_users_in_sql() {
+    use mysql_control::Engine as _;
+    use mysql_control::sql::{Query, Statement};
+    let shared = Shared::new("mysql_accounts");
+    let n = shared.node("test", None).await;
+    let (id, _) = n.create("shop").await;
+    let d = n.mysql.control.catalog.live(&id).unwrap();
+    let run = async |accounts: bool, sql: &str| {
+        let q = Query { statements: vec![Statement::new(sql)], read_only: false, accounts, schema: Some("app".into()) };
+        n.engine.run(&d, q).await.map(drop).map_err(|e| e.to_string())
+    };
+    run(false, "CREATE TABLE t (a INT)").await.unwrap();
+    run(false, "CREATE PROCEDURE p() CREATE ROLE sneaky").await.unwrap();
+    for sql in ["CREATE ROLE r", "CALL p()", "GRANT SELECT ON app.* TO app", "SET GLOBAL partial_revokes = ON", "DROP USER app"] {
+        let e = run(false, sql).await.unwrap_err();
+        assert!(e.contains("Access denied"), "{sql}: {e}");
+    }
+    run(true, "CREATE ROLE r").await.unwrap();
+    run(true, "GRANT SELECT ON app.* TO r").await.unwrap();
+}
+
+/// A user made in SQL is let in with its password, and out when that changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_made_in_sql_logs_in_until_its_password_changes() {
+    let shared = Shared::new("mysql_made");
+    let n = shared.node("test", None).await;
+    let (id, url) = n.create("shop").await;
+    let mut admin = n.connect(&url).await.unwrap();
+    admin.query_drop("CREATE TABLE t (a INT)").await.unwrap();
+    admin.query_drop("CREATE USER clerk IDENTIFIED BY 'Tr1cky-enough-words'").await.unwrap();
+    admin.query_drop("GRANT SELECT ON app.t TO clerk").await.unwrap();
+    let clerk = |password: &str| format!("mysql://clerk.{id}:{password}@127.0.0.1:{}/app", n.port);
+    let mut awake = n.connect(&clerk("Tr1cky-enough-words")).await.unwrap();
+    assert_eq!(awake.query_first::<i64, _>("SELECT COUNT(*) FROM t").await.unwrap(), Some(0));
+    assert_eq!(code(awake.query_drop("DELETE FROM t").await.unwrap_err()), 1142);
+    let users = n.ok("GET", &format!("/v1/mysql/databases/{id}/users"), Value::Null).await;
+    assert!(users.to_string().contains("clerk@%") && !users.to_string().contains("Tr1cky"), "{users}");
+
+    awake.query_drop("BEGIN").await.unwrap();
+    awake.query_first::<i64, _>("SELECT COUNT(*) FROM t").await.unwrap();
+    admin.query_drop("ALTER USER clerk IDENTIFIED BY 'An0ther-long-password'").await.unwrap();
+    assert!(awake.query_drop("SELECT 1 FROM t").await.is_err(), "the old password's connection ends");
+    assert_eq!(code(n.connect(&clerk("Tr1cky-enough-words")).await.unwrap_err()), 1045);
+    let mut again = n.connect(&clerk("An0ther-long-password")).await.unwrap();
+    admin.query_drop("DROP USER clerk").await.unwrap();
+    assert!(again.query_drop("SELECT 1 FROM t").await.is_err());
+    // A branch reads what a user of its parent made as that user, who can't log in there.
+    let report = n.ok("POST", &format!("/v1/mysql/databases/{id}/users"), json!({ "name": "report" })).await;
+    let report = report["url"].as_str().unwrap();
+    n.connect(report).await.unwrap().query_drop("CREATE VIEW v AS SELECT COUNT(*) AS n FROM t").await.unwrap();
+    let b = n.ok("POST", &format!("/v1/mysql/databases/{id}/branches"), json!({})).await;
+    let mut branch = n.connect(b["user"]["url"].as_str().unwrap()).await.unwrap();
+    assert_eq!(branch.query_first::<i64, _>("SELECT n FROM v").await.unwrap(), Some(0));
+    assert_eq!(code(n.connect(&report.replace(&id, b["id"].as_str().unwrap())).await.unwrap_err()), 1045);
+    // The API's own user isn't SQL's to change.
+    assert_eq!(code(admin.query_drop("ALTER USER app IDENTIFIED BY 'An0ther-long-password'").await.unwrap_err()), 1396);
+}
+
+/// What the API says and does to users that are the database's own: its roles have their names, a new password
+/// opens one whose old one expired, and a login whose account a restore undid stands in nobody's way.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_api_changes_users_made_in_sql_where_they_are() {
+    let shared = Shared::new("mysql_made_api");
+    let n = shared.node("test", None).await;
+    let (id, url) = n.create("shop").await;
+    let one = format!("/v1/mysql/databases/{id}");
+    let mut admin = n.connect(&url).await.unwrap();
+    admin.query_drop("CREATE ROLE reader").await.unwrap();
+    let (status, e) = n.call("POST", &format!("{one}/users"), json!({ "name": "reader" })).await;
+    assert_eq!((status.as_u16(), &e["code"]), (409, &json!("exists")), "{e}");
+
+    let as_clerk = |password: &str| format!("mysql://clerk.{id}:{password}@127.0.0.1:{}/app", n.port);
+    admin.query_drop("CREATE USER clerk IDENTIFIED BY 'Tr1cky-enough-words' PASSWORD EXPIRE").await.unwrap();
+    admin.query_drop("GRANT SELECT ON app.* TO clerk").await.unwrap();
+    let new = n.ok("POST", &format!("{one}/users/clerk@%25/password"), Value::Null).await;
+    let mut clerk = n.connect(&as_clerk(new["password"].as_str().unwrap())).await.unwrap();
+    assert_eq!(clerk.query_first::<i64, _>("SELECT 1").await.unwrap(), Some(1), "its password isn't expired");
+
+    let before = code_sql::now_ms();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    admin.query_drop("CREATE USER clerk@'127.%' IDENTIFIED BY 'An0ther-long-password'").await.unwrap();
+    drop((admin, clerk));
+    n.ok("POST", &format!("{one}/restore"), json!({ "at_ms": before })).await;
+    assert!(n.connect(&as_clerk(new["password"].as_str().unwrap())).await.is_err(), "what is left of the narrower one");
+    n.ok("DELETE", &format!("{one}/users/clerk@127.%25"), Value::Null).await;
+    assert_eq!(n.call("DELETE", &format!("{one}/users/clerk@127.%25"), Value::Null).await.0.as_u16(), 404);
+    n.connect(&as_clerk(new["password"].as_str().unwrap())).await.unwrap().query_drop("SELECT 1").await.unwrap();
+}
+
+/// What an account may have (docs/databases/README.md): past its number of databases no other is made, and past what it may
+/// store none grows, while what is there is read and deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_account_has_what_its_plan_gives() {
+    use tenant_control::{Allowance, Limits, Payer};
+    let shared = Shared::new("mysql_limits");
+    let n = shared.node("a", None).await;
+    let limits = Some(Limits::new(2, 2_000_000, 10));
+    n.mysql.control.allowances(Box::new(move |_| Ok(Some(Allowance { account: "usr_a".into(), plan: "free".into(), limits, capped: false }))));
+    n.mysql.control.paid_by(Box::new(|_| Ok(Some(Payer { account: "usr_a".into(), percent: 100 }))));
+    n.engine.paid_by(|_| Payer { account: "usr_a".into(), percent: 100 });
+    let ((a, url), (b, _)) = (n.create("a").await, n.create("b").await);
+    let all = "/v1/mysql/databases";
+    let (status, no) = n.call("POST", all, json!({ "name": "c" })).await;
+    assert_eq!((status.as_u16(), &no["code"]), (409, &json!("limit_reached")), "{no}");
+
+    let mut c = n.connect(&url).await.unwrap();
+    c.query_drop("CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, a LONGBLOB)").await.unwrap();
+    // (Bytes that don't pack.)
+    let row = "INSERT INTO t (a) WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 750) SELECT RANDOM_BYTES(1000) FROM n";
+    for _ in 0..4 {
+        c.query_drop(row).await.unwrap();
+    }
+    n.mysql.control.usage.flush().await;
+    let no = c.query_drop(row).await.unwrap_err();
+    assert!(matches!(&no, mysql_async::Error::Server(e) if e.code == 1114), "{no}");
+    assert_eq!(n.console(&a, "SELECT COUNT(*) FROM t").await, json!([[3000]]));
+    // The other one, which is opened only now, grows as little.
+    let (status, no) = n.call("POST", &format!("{all}/{b}/query"), json!({ "sql": "CREATE TABLE u AS SELECT 1 AS a" })).await;
+    assert!(status == 400 && no.to_string().contains("1114"), "{status} {no}");
+    // What makes room goes on, and then all does.
+    // (When its rows are out of memory too: at the latest when the database closes.)
+    c.query_drop("DROP TABLE t").await.unwrap();
+    let again = async {
+        while n.call("POST", &format!("{all}/{b}/query"), json!({ "sql": "CREATE TABLE u AS SELECT 1 AS a" })).await.0 != StatusCode::OK {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            n.mysql.control.usage.flush().await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), again).await.expect("there is room again");
+}
+
+/// An account whose database is written over and over, and never closes, fills no more than so many times what it may store:
+/// then nothing is written until there is room.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_account_that_rewrites_without_end_is_stopped() {
+    use tenant_control::{Allowance, Engine as _, Limits, Payer};
+    let shared = Shared::new("mysql_stopped");
+    let n = shared.node_that_flushes("a", 1 << 20).await;
+    let c = &n.mysql.control;
+    // (16 MB with its history until nothing new is made, and 32 until nothing is written. Old versions of rows count as data
+    // until a merge.)
+    let limits = Some(Limits::new(10, 8_000_000, 2));
+    c.allowances(Box::new(move |_| Ok(Some(Allowance { account: "usr_a".into(), plan: "free".into(), limits, capped: false }))));
+    c.paid_by(Box::new(|_| Ok(Some(Payer { account: "usr_a".into(), percent: 100 }))));
+    n.engine.paid_by(|_| Payer { account: "usr_a".into(), percent: 100 });
+    let (id, url) = n.create("a").await;
+    let mut w = n.connect(&url).await.unwrap();
+    w.query_drop("CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, a VARBINARY(1000))").await.unwrap();
+    w.query_drop("INSERT INTO t (a) WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300) SELECT RANDOM_BYTES(1000) FROM n").await.unwrap();
+    // One that has written already, and is in the middle of its transaction. It keeps the database open, too.
+    let mut middle = n.connect(&url).await.unwrap();
+    middle.query_drop("CREATE TABLE u (a INT)").await.unwrap();
+    middle.query_drop("BEGIN").await.unwrap();
+    middle.query_drop("INSERT INTO u VALUES (1)").await.unwrap();
+    let mut refused = None;
+    for _ in 0..400 {
+        let r = w.query_drop("UPDATE t SET a = RANDOM_BYTES(1000)").await;
+        c.usage.flush().await;
+        if let Err(e) = r {
+            refused = Some(e);
+            break;
+        }
+    }
+    let no = refused.unwrap_or_else(|| panic!("nothing stops it: {:?}", c.catalog.held("usr_a")));
+    assert!(matches!(&no, mysql_async::Error::Server(e) if e.code == 1290 && e.message.contains("eep a shorter history")), "{no}");
+    let held = c.catalog.held("usr_a").unwrap();
+    assert!(n.engine.node.is_loaded(&id) && held.all_bytes >= 32_000_000 && held.stored_bytes < 8_000_000, "{held:?}");
+    let rows: Option<i64> = w.query_first("SELECT COUNT(*) FROM t").await.unwrap();
+    assert_eq!(rows, Some(300));
+    for write in ["DELETE FROM t", "DROP TABLE t", "INSERT INTO u VALUES (2)"] {
+        assert_eq!(code(w.query_drop(write).await.unwrap_err()), 1290, "{write}");
+    }
+    middle.query_drop("INSERT INTO u VALUES (3)").await.unwrap();
+    middle.query_drop("COMMIT").await.unwrap();
+    // A shorter history helps at once, and also after it was only read and closed.
+    drop((w, middle));
+    n.engine.close(&id).await.unwrap();
+    n.ok("PATCH", &format!("/v1/mysql/databases/{id}"), json!({ "history_days": 0 })).await;
+    assert_eq!(n.console(&id, "SELECT COUNT(*) FROM t").await, json!([[300]]));
+    n.engine.close(&id).await.unwrap();
+    c.usage.flush().await;
+    let held = c.catalog.held("usr_a").unwrap();
+    assert!(held.all_bytes < 16_000_000, "{held:?}");
+    let mut w = n.connect(&url).await.unwrap();
+    w.query_drop("DELETE FROM t").await.unwrap();
+    assert_eq!(n.console(&id, "SELECT a FROM u ORDER BY a").await, json!([[1], [3]]));
+}
+
+/// mysql2 for Node sends every number of `execute()` as a double: the row it names is found by the primary key and by
+/// an index, and no other is locked. (8.4.13 locks as many.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prepared_double_locks_the_rows_it_names() {
+    let shared = Shared::new("mysql_doubles");
+    let n = shared.node("test", None).await;
+    let (_, url) = n.create("shop").await;
+    let (mut a, mut b) = (n.connect(&url).await.unwrap(), n.connect(&url).await.unwrap());
+    a.query_drop("CREATE TABLE i (id INT PRIMARY KEY, o INT, big BIGINT, price DECIMAL(20,2), n INT, KEY (o), KEY (big, o), KEY (price))").await.unwrap();
+    a.query_drop("INSERT INTO i WITH RECURSIVE x AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM x WHERE n < 500) SELECT n, n % 100, n % 100, n % 100 + 0.5, n FROM x").await.unwrap();
+    for (cond, params, rows) in [
+        ("id = ?", vec![3.0], 1), ("id <=> ?", vec![3.0], 1), ("id IN (?, ?)", vec![3.0, 7.0], 2), ("id > ?", vec![495.0], 5), ("id >= ?", vec![495.5], 5), ("id < ?", vec![4.0], 3), ("id BETWEEN ? AND ?", vec![3.0, 5.0], 3), ("o = ?", vec![3.0], 5),
+        ("big = ?", vec![3.0], 5), ("big = ? AND o = ?", vec![3.0, 3.0], 5), ("price = ?", vec![3.5], 5), ("id = ?", vec![3.5], 0), ("big = ?", vec![9007199254740994.0], 0),
+    ] {
+        for q in ["SELECT id FROM i WHERE # FOR UPDATE", "UPDATE i SET n = 0 WHERE #", "DELETE FROM i WHERE #"] {
+            let q = q.replace('#', cond);
+            a.query_drop("BEGIN").await.unwrap();
+            let given: Vec<mysql_async::Value> = params.iter().map(|p| mysql_async::Value::Double(*p)).collect();
+            let found = a.exec::<mysql_async::Row, _, _>(&q, given).await.unwrap().len().max(a.affected_rows() as usize);
+            let free: Vec<i64> = b.query("SELECT id FROM i FOR UPDATE SKIP LOCKED").await.unwrap();
+            a.query_drop("ROLLBACK").await.unwrap();
+            assert_eq!(found, rows, "{q} {params:?}");
+            // A range may lock the row behind it.
+            assert!((rows..=rows + 1).contains(&(500 - free.len())), "{q} {params:?}: {} locked", 500 - free.len());
+        }
+    }
+}
+
+/// What mysql2 for Node sends: numbers as doubles, in LIMIT too, and texts in the connection's collation, which isn't the
+/// default of its character set. (As 8.4.13; its own EXECUTE takes neither in a LIMIT.)
+#[tokio::test(flavor = "multi_thread")]
+async fn parameters_as_drivers_send_them() {
+    use mysql_async::Value::{Bytes, Double, NULL};
+    let shared = Shared::new("mysql_parameters");
+    let n = shared.node("test", None).await;
+    let (_, url) = n.create("shop").await;
+    let mut c = n.connect(&url).await.unwrap();
+    c.query_drop("CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(20)); INSERT INTO t VALUES (1, 'abc'), (2, 'ABD'), (3, 'x'), (4, 'y'), (5, NULL)").await.unwrap();
+    let text = |s: &str| Bytes(s.into());
+    let q = "SELECT id FROM t ORDER BY id LIMIT ? OFFSET ?";
+    for (limit, offset, found) in [(Double(2.0), Double(1.0), vec![2, 3]), (text("2"), text("1"), vec![2, 3]), (text("2.5"), text("x"), vec![1, 2]), (NULL, Double(0.0), vec![])] {
+        assert_eq!(c.exec::<i64, _, _>(q, (&limit, &offset)).await.unwrap(), found, "{limit:?} {offset:?}");
+    }
+    for bad in [Double(2.5), Double(-1.0), Double(1e20), Double(f64::NAN)] {
+        let e = c.exec_drop(q, (&bad, 0)).await.unwrap_err();
+        assert!(e.to_string().contains("Incorrect arguments to mysqld_stmt_execute"), "{bad:?}: {e}");
+    }
+    c.exec_drop("UPDATE t SET s = 'z' ORDER BY id DESC LIMIT ?", (Double(1.0),)).await.unwrap();
+    assert_eq!(c.affected_rows(), 1);
+    assert_eq!(c.exec_first::<i64, _, _>("SELECT MAX(n) FROM (SELECT NTILE(?) OVER (ORDER BY id) n FROM t) x", (Double(2.0),)).await.unwrap(), Some(2));
+    assert_eq!(c.exec_first::<i64, _, _>("SELECT MAX(n) FROM (SELECT COUNT(*) OVER (ORDER BY id ROWS ? PRECEDING) n FROM t) x", (Double(1.0),)).await.unwrap(), Some(2));
+    c.query_drop("PREPARE p FROM 'SELECT id FROM t LIMIT ?'; SET @a = '2'").await.unwrap();
+    assert_eq!(code(c.query_drop("EXECUTE p USING @a").await.unwrap_err()), 1210);
+
+    for names in ["utf8mb4_unicode_ci", "utf8mb4_general_ci", "utf8mb4_0900_ai_ci"] {
+        c.query_drop(format!("SET NAMES utf8mb4 COLLATE {names}")).await.unwrap();
+        assert_eq!(c.exec::<i64, _, _>("SELECT id FROM t WHERE s LIKE CONCAT('%', ?, '%') ORDER BY id", ("ab",)).await.unwrap(), [1, 2], "{names}");
+        assert_eq!(c.exec_first::<(String, i64, i64), _, _>("SELECT COLLATION(?), COERCIBILITY(?), ? = 'É'", ("a", "a", "é")).await.unwrap(), Some((names.into(), 4, 1)));
+    }
+    c.query_drop("SET NAMES utf8mb4 COLLATE utf8mb4_bin").await.unwrap();
+    assert_eq!(c.exec_first::<i64, _, _>("SELECT ? = ?", ("É", "é")).await.unwrap(), Some(0));
+    c.query_drop("SET collation_connection = latin1_swedish_ci").await.unwrap();
+    assert_eq!(c.exec_first::<(String, i64), _, _>("SELECT HEX(?), CHAR_LENGTH(?)", ("é", "é")).await.unwrap(), Some(("E9".into(), 1)));
+    c.query_drop("SET NAMES utf8mb4").await.unwrap();
+    c.exec_drop("CREATE TABLE made SELECT id, ? w FROM t WHERE id = ? OR s = ?", ("abc", 2.0, "x")).await.unwrap();
+    assert_eq!(c.query::<(i64, String), _>("SELECT * FROM made ORDER BY id").await.unwrap(), [(2, "abc".into()), (3, "abc".into())]);
+    // A client that counts the rows it found is told of one that was as it is to be.
+    let same = "INSERT INTO t VALUES (?, 'x') ON DUPLICATE KEY UPDATE s = 'x'";
+    c.exec_drop(same, (3,)).await.unwrap();
+    assert_eq!(c.affected_rows(), 0);
+    let mut found = mysql_async::Conn::new(mysql_async::OptsBuilder::from_opts(mysql_async::Opts::from_url(&url).unwrap()).tcp_port(n.port).prefer_socket(false).client_found_rows(true)).await.unwrap();
+    for (id, told) in [(3, 1), (4, 2), (40, 1)] {
+        found.exec_drop(same, (id,)).await.unwrap();
+        assert_eq!(found.affected_rows(), told, "{id}");
+    }
+    c.query_drop("DELETE FROM t WHERE id = 40").await.unwrap();
+    // Not a number equals no row, by an index or without one.
+    assert_eq!(c.exec::<i64, _, _>("SELECT id FROM t WHERE id = ? OR id IN (?, 3) OR id + 0 = ?", (f64::NAN, f64::NAN, f64::NAN)).await.unwrap(), [3]);
+}

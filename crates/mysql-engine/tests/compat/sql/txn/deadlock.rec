@@ -1,0 +1,29 @@
+>>> 196bf937 s1 CREATE TABLE d (id INT PRIMARY KEY, v INT)
+  ok 0
+>>> 57cf3a9f s1 INSERT INTO d VALUES (1, 1), (2, 2), (3, 3), (4, 4)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 389f18f1 s1 BEGIN
+  ok 0
+>>> 4e48e030 s2 BEGIN
+  ok 0
+>>> c41b3c8d s1 UPDATE d SET v = 10 WHERE id IN (1, 3, 4)
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 8233a034 s2 UPDATE d SET v = 20 WHERE id = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> d3bf95b2 s1 UPDATE d SET v = 11 WHERE id = 2
+  waits
+>>> f74c43a0 s2 UPDATE d SET v = 21 WHERE id = 1
+  error 1213 40001 Deadlock found when trying to get lock; try restarting transaction
+>>> 9c33eb80 s1 
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 083a63e9 s1 COMMIT
+  ok 0
+>>> a88f8019 s2 SELECT * FROM d ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.d
+# v long(11) charset 63 from test.d
+  = id | v
+  1 | 10
+  2 | 11
+  3 | 10
+  4 | 10
+  rows 4

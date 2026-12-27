@@ -1,0 +1,272 @@
+//! roll sqlite and roll mysql in a rolld of their own: their routes behind the gate, roll sqlite's
+//! port with SQLite in rolld's confined workers, roll mysql's with a MySQL client, and what a killed
+//! rolld had acknowledged.
+
+mod common;
+
+use mysql_async::prelude::Queryable;
+use reqwest::{Client, Method, StatusCode};
+use serde_json::{Value, json};
+use std::path::Path;
+use std::process::{Child, Command};
+
+const ADMIN: &str = "databases-test-operator-token-0123456789";
+
+struct Rolld {
+    child: Child,
+    started: common::Started,
+    api: String,
+    data: String,
+}
+
+impl Drop for Rolld {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+async fn start(home: &Path) -> Rolld {
+    start_with(home, &[]).await
+}
+
+async fn start_with(home: &Path, env: &[(&str, &str)]) -> Rolld {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rolld"));
+    cmd.env_clear().env("PATH", home).env("ROLL_HOME", home).env("ROLL_PRODUCTS", "sqlite,mysql").env("ROLL_ADMIN_TOKEN", ADMIN).envs(env.iter().copied());
+    let started = common::on_any_port(&mut cmd, common::LISTENERS, home);
+    let mut child = cmd.spawn().expect("rolld starts");
+    let addrs = started.addrs(&mut child).await;
+    Rolld { child, started, api: addrs.url("api"), data: addrs.url("sqlite") }
+}
+
+impl Rolld {
+    async fn ask(&self, url: String, method: Method, token: &str, body: Value) -> (StatusCode, Value) {
+        let mut req = Client::new().request(method, url).bearer_auth(token);
+        if !body.is_null() {
+            req = req.json(&body);
+        }
+        let r = req.send().await.unwrap();
+        (r.status(), r.json().await.unwrap_or(Value::Null))
+    }
+
+    /// The control API as `token`.
+    async fn api(&self, method: Method, token: &str, path: &str, body: Value) -> (StatusCode, Value) {
+        self.ask(format!("{}{path}", self.api), method, token, body).await
+    }
+
+    async fn sql(&self, token: &str, sql: &str) -> Value {
+        let (status, v) = self.ask(format!("{}/query", self.data), Method::POST, token, json!({ "sql": sql })).await;
+        assert!(status.is_success(), "{sql}: {status} {v}\n{}", self.started.tail());
+        v["results"][0]["rows"].clone()
+    }
+}
+
+/// The segments of the log that both products write, in a rolld whose object storage is its home.
+fn segments(home: &Path) -> usize {
+    fn files(dir: &Path) -> Vec<std::path::PathBuf> {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
+        entries.flat_map(|p| if p.is_dir() { files(&p) } else { vec![p] }).collect()
+    }
+    files(home).iter().filter(|p| p.to_string_lossy().contains("/dblog/seg/")).count()
+}
+
+/// Each database commits more often than a wake's first commits, which go into its manifest: the rest is only in the log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_killed_rolld_has_everything_it_acknowledged() {
+    const COMMITS: i64 = 12;
+    let home = tempfile::tempdir().unwrap();
+    let rolld = start(home.path()).await;
+    let (status, d) = rolld.api(Method::POST, ADMIN, "/v1/sqlite/databases", json!({ "name": "shop" })).await;
+    assert_eq!(status, StatusCode::CREATED, "{d}");
+    let (id, token) = (d["id"].as_str().unwrap(), d["auth"]["token"].as_str().unwrap());
+    assert!(d["url"].as_str().unwrap().ends_with(rolld.data.rsplit(':').next().unwrap()), "{d}: the address it's at");
+    rolld.sql(token, "CREATE TABLE t (a)").await;
+    // (All the memory that a worker is promised, in this program: what its allocator reserves counts too, on Linux.)
+    let sort = "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 60) SELECT sum(length(b)) FROM (SELECT randomblob(1000000) AS b FROM s ORDER BY b)";
+    assert_eq!(rolld.sql(token, sort).await, json!([[60_000_000]]));
+    let (status, m) = rolld.api(Method::POST, ADMIN, "/v1/mysql/databases", json!({ "name": "shop" })).await;
+    assert!(status == StatusCode::CREATED && m["user"]["password"].as_str().unwrap().starts_with("rlmy_"), "{m}");
+    let mut client = mysql_async::Conn::from_url(m["user"]["url"].as_str().unwrap()).await.unwrap();
+    client.query_drop("CREATE TABLE t (a INT PRIMARY KEY)").await.unwrap();
+    // (One right after the other, and then it's killed: neither database has closed, which would put its state in order.)
+    let before = segments(home.path());
+    for n in 1..=COMMITS {
+        rolld.sql(token, &format!("INSERT INTO t VALUES ({n})")).await;
+    }
+    let sqlite = segments(home.path());
+    assert!(sqlite > before, "roll sqlite's commits are in no segment: {before} before, {sqlite} after");
+    for n in 1..=COMMITS {
+        client.exec_drop("INSERT INTO t VALUES (?)", (n,)).await.unwrap();
+    }
+    let mysql = segments(home.path());
+    assert!(mysql > sqlite, "roll mysql's commits are in no segment: {sqlite} before, {mysql} after");
+    drop(rolld);
+
+    let rolld = start(home.path()).await;
+    let all: Value = (1..=COMMITS).map(|n| json!([n])).collect();
+    assert_eq!(rolld.sql(token, "SELECT a FROM t").await, all);
+    let mysql = format!("/v1/mysql/databases/{}", m["id"].as_str().unwrap());
+    let (_, r) = rolld.api(Method::POST, ADMIN, &format!("{mysql}/query"), json!({ "sql": "SELECT a FROM t ORDER BY a", "read_only": true })).await;
+    assert_eq!(r["results"][0]["rows"], all, "{r}");
+
+    // Nobody without a token of roll's reaches the control API, and a database's own token is none.
+    for wrong in [token, "nonsense"] {
+        assert_eq!(rolld.api(Method::GET, wrong, "/v1/sqlite/databases", Value::Null).await.0, StatusCode::UNAUTHORIZED);
+    }
+    // A roll token that may only write: its SQL never drops a table, and it's shown no credential.
+    let rules = json!({ "name": "agent", "rules": [{ "product": "sqlite", "resources": "*", "actions": { "read": "allow", "write": "allow" } }] });
+    let (status, t) = rolld.api(Method::POST, ADMIN, "/v1/access/tokens", rules).await;
+    assert!(status.is_success(), "{t}");
+    let agent = t["token"].as_str().unwrap_or_else(|| panic!("{t}"));
+    let query = format!("/v1/sqlite/databases/{id}/query");
+    assert_eq!(rolld.api(Method::POST, agent, &query, json!({ "sql": "INSERT INTO t VALUES (3)" })).await.0, StatusCode::OK);
+    assert_eq!(rolld.api(Method::POST, agent, &query, json!({ "sql": "DROP TABLE t" })).await.0, StatusCode::FORBIDDEN);
+    let (status, made) = rolld.api(Method::POST, agent, &format!("/v1/sqlite/databases/{id}/branches"), json!({})).await;
+    assert_eq!((status, &made["auth"]["token"]), (StatusCode::CREATED, &json!("[redacted]")), "{made}");
+    assert_eq!(rolld.api(Method::POST, agent, &format!("/v1/sqlite/databases/{id}/tokens"), json!({})).await.0, StatusCode::FORBIDDEN);
+}
+
+/// A database that moves to another project leaves the logins its old one made for it behind
+/// (docs/secrets.md, "When a resource moves"): the token and the user roll secrets made there stop,
+/// and one made by hand goes on. What forbids something in the new project is about it from then on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_database_that_moves_leaves_its_old_projects_logins_behind() {
+    let home = tempfile::tempdir().unwrap();
+    let rolld = start(home.path()).await;
+    let ask = async |method: Method, path: String, body: Value| {
+        let (status, v) = rolld.api(method, ADMIN, &path, body).await;
+        assert!(status.is_success(), "{path}: {status} {v}\n{}", rolld.started.tail());
+        v
+    };
+    let mut projects = Vec::new();
+    for name in ["shop", "archive"] {
+        projects.push(ask(Method::POST, "/v1/workspace/projects".into(), json!({ "name": name })).await["id"].as_str().unwrap().to_string());
+    }
+    let mut made = Vec::new();
+    let mut ops = Vec::new();
+    for (kind, key, field) in [("sqlite", "DATABASE_AUTH_TOKEN", "token"), ("mysql", "DATABASE_URL", "url")] {
+        let d = ask(Method::POST, format!("/v1/{kind}/databases"), json!({ "name": "shop" })).await;
+        let id = d["id"].as_str().unwrap().to_string();
+        ask(Method::PUT, format!("/v1/workspace/projects/{}/resources/{kind}/{id}", projects[0]), json!({ "x": 0, "y": 0 })).await;
+        ask(Method::PUT, format!("/v1/workspace/projects/{}/homes/{kind}/{id}", projects[0]), Value::Null).await;
+        ops.push(json!({ "op": "set", "key": key, "link": { "kind": kind, "ref": id, "field": field, "mode": "managed" } }));
+        made.push(d);
+    }
+    let environment = format!("/v1/secrets/projects/{}/environments/production", projects[0]);
+    ask(Method::POST, format!("{environment}/changes"), json!({ "ops": ops })).await;
+    let values = ask(Method::GET, format!("{environment}/values?path=/"), Value::Null).await["values"].clone();
+    let (token, url) = (values["DATABASE_AUTH_TOKEN"].as_str().unwrap(), values["DATABASE_URL"].as_str().unwrap());
+    let opens = async |token: &str| rolld.ask(format!("{}/query", rolld.data), Method::POST, token, json!({ "sql": "SELECT 1" })).await.0;
+    assert_eq!(opens(token).await, StatusCode::OK);
+    mysql_async::Conn::from_url(url).await.unwrap();
+
+    for (kind, d) in [("sqlite", &made[0]), ("mysql", &made[1])] {
+        ask(Method::PUT, format!("/v1/workspace/projects/{}/homes/{kind}/{}", projects[1], d["id"].as_str().unwrap()), Value::Null).await;
+    }
+    // The move ends them right after its answer.
+    let mut ended = (false, false);
+    for _ in 0..200 {
+        ended = (opens(token).await == StatusCode::UNAUTHORIZED, mysql_async::Conn::from_url(url).await.is_err());
+        if ended == (true, true) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(ended, (true, true), "the old project's logins still open them\n{}", rolld.started.tail());
+    assert_eq!(opens(made[0]["auth"]["token"].as_str().unwrap()).await, StatusCode::OK, "one made by hand is the database's own");
+    mysql_async::Conn::from_url(made[1]["user"]["url"].as_str().unwrap()).await.unwrap();
+
+    // A guardrail on the new project holds both from now on, though no card shows them there.
+    let every = |product: &str| json!({ "product": product, "resources": "*", "actions": { "read": "allow", "write": "allow" } });
+    let agent = ask(Method::POST, "/v1/access/tokens".into(), json!({ "name": "agent", "rules": [every("sqlite"), every("mysql")] })).await["token"].as_str().unwrap().to_string();
+    let never = |product: &str| json!({ "product": product, "resources": [{ "project": projects[1] }], "actions": ["write"] });
+    for (kind, d) in [("sqlite", &made[0]), ("mysql", &made[1])] {
+        let rename = async || rolld.api(Method::PATCH, &agent, &format!("/v1/{kind}/databases/{}", d["id"].as_str().unwrap()), json!({ "name": "till" })).await;
+        assert_eq!(rename().await.0, StatusCode::OK, "{kind}");
+        ask(Method::PUT, "/v1/access/policy".into(), json!({ "never": [never(kind)] })).await;
+        let (status, v) = rename().await;
+        assert_eq!((status, &v["code"]), (StatusCode::FORBIDDEN, &json!("policy_never")), "{kind}: {v}");
+    }
+}
+
+/// What an account may have is its plan's (docs/databases/README.md): whose project a database is made in decides whose
+/// limit it is, each product has its own, and a larger plan holds at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_accounts_plan_says_how_many_databases_it_has() {
+    let home = tempfile::tempdir().unwrap();
+    // (Orgs are roll code's. Billing is on, and nobody asked: Stripe's address is a port that nobody listens on.)
+    let billing = [("ROLL_PRODUCTS", "sqlite,mysql,code"), ("ROLL_STRIPE_SECRET_KEY", "sk_test_databases"), ("ROLL_STRIPE_WEBHOOK_SECRET", "whsec_databases"), ("ROLL_STRIPE_API_URL", "http://127.0.0.1:9")];
+    let rolld = start_with(home.path(), &billing).await;
+    let ask = async |method: Method, path: &str, body: Value| {
+        let (status, v) = rolld.api(method, ADMIN, path, body).await;
+        assert!(status.is_success(), "{path}: {status} {v}\n{}", rolld.started.tail());
+        v
+    };
+    let org = ask(Method::POST, "/v1/orgs", json!({ "name": "acme" })).await["id"].as_str().unwrap().to_string();
+    let account = format!("/v1/billing/accounts/{org}");
+    // (One that the operator makes is roll's own, which has no limit.)
+    ask(Method::PATCH, &account, json!({ "internal": false })).await;
+    let project = ask(Method::POST, "/v1/workspace/projects", json!({ "name": "shop", "org": "acme" })).await["id"].as_str().unwrap().to_string();
+    let make = async |kind: &str| {
+        let r = Client::new().post(format!("{}/v1/{kind}/databases", rolld.api)).bearer_auth(ADMIN).header("x-roll-project", &project).json(&json!({ "name": "d" })).send().await.unwrap();
+        (r.status(), r.json::<Value>().await.unwrap())
+    };
+    let mut first = Value::Null;
+    for n in 0..10 {
+        let (status, d) = make("mysql").await;
+        assert_eq!(status, StatusCode::CREATED, "{n}: {d}");
+        if n == 0 {
+            first = d["id"].clone();
+        }
+    }
+    let (status, no) = make("mysql").await;
+    assert!(status == StatusCode::CONFLICT && no["code"] == "limit_reached" && no["error"].as_str().unwrap().contains("the free plan has 10 roll mysql databases"), "{status} {no}");
+    let (status, d) = make("sqlite").await;
+    assert_eq!(status, StatusCode::CREATED, "{d}");
+    let first = first.as_str().unwrap();
+    ask(Method::PUT, &format!("/v1/workspace/projects/{project}/homes/mysql/{first}"), Value::Null).await;
+    let usage = ask(Method::GET, &format!("/v1/mysql/databases/{first}/usage"), Value::Null).await;
+    assert_eq!((&usage["account"]["plan"], &usage["account"]["databases"], &usage["account"]["max_databases"], &usage["cost"]), (&json!("free"), &json!(10), &json!(10), &Value::Null), "{usage}");
+
+    ask(Method::PATCH, &account, json!({ "plan": "pro" })).await;
+    let (status, d) = make("mysql").await;
+    assert_eq!(status, StatusCode::CREATED, "{d}");
+}
+
+/// Neither is released: a node that wasn't told to run them has nothing of them, behind the edge
+/// either. No port, no file, no name in a certificate (public logs would show it), and no route.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_without_them_has_nothing_of_them() {
+    use base64::Engine;
+    let home = tempfile::tempdir().unwrap();
+    let certs = home.path().join("certs");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rolld"));
+    cmd.env_clear().env("PATH", home.path()).env("ROLL_HOME", home.path()).env("ROLL_PRODUCTS", "tasks").env("ROLL_ADMIN_TOKEN", ADMIN);
+    cmd.envs([("ROLL_EDGE", "1"), ("ROLL_EDGE_DOMAIN", "roll.test"), ("ROLL_EDGE_SITE_DOMAIN", "rollsite.test"), ("ROLL_EDGE_REGION", "r1")]).env("ROLL_EDGE_CERT_DIR", &certs);
+    let listeners: Vec<&str> = common::LISTENERS.iter().chain(common::EDGE).copied().collect();
+    let started = common::on_any_port(&mut cmd, &listeners, home.path());
+    let mut child = cmd.spawn().expect("rolld starts");
+    let addrs = started.addrs(&mut child).await;
+    let rolld = Rolld { child, started, api: addrs.url("api"), data: String::new() };
+    assert!(addrs.get("edge-https").is_some(), "the edge is on");
+    for port in ["sqlite", "mysql", "edge-mysql"] {
+        assert_eq!(addrs.get(port), None, "{port}");
+    }
+    assert!(!home.path().join("databases").exists());
+    let pem = std::fs::read_to_string(certs.join("edge.crt")).unwrap();
+    let body: String = pem.lines().skip(1).take_while(|l| !l.starts_with("-----")).collect();
+    let der = base64::engine::general_purpose::STANDARD.decode(body).unwrap();
+    let names = String::from_utf8_lossy(&der);
+    assert!(names.contains("*.pg.r1.roll.test") && !names.contains("sqlite") && !names.contains("mysql"));
+    for path in ["/v1/sqlite", "/v1/mysql/databases"] {
+        let (status, v) = rolld.api(Method::GET, ADMIN, path, Value::Null).await;
+        assert!(status == StatusCode::NOT_FOUND && v["error"].as_str().unwrap().contains("is off on this node"), "{path}: {status} {v}");
+    }
+    // Nor does a project take a card of one: a release from before them would fail on it after a rollback.
+    let (_, p) = rolld.api(Method::POST, ADMIN, "/v1/workspace/projects", json!({ "name": "shop" })).await;
+    let project = format!("/v1/workspace/projects/{}", p["id"].as_str().unwrap());
+    for (what, body) in [("resources/sqlite/sq-1", json!({ "x": 0, "y": 0 })), ("homes/mysql/my-1", Value::Null)] {
+        let (status, v) = rolld.api(Method::PUT, ADMIN, &format!("{project}/{what}"), body).await;
+        assert!(status == StatusCode::BAD_REQUEST && v["error"].as_str().unwrap().contains("is off here"), "{what}: {status} {v}");
+    }
+}

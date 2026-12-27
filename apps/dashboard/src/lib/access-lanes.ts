@@ -48,7 +48,7 @@ export interface Touched {
 }
 
 /** The kinds a product's things are drawn as, where no canvas has the thing any more. */
-const DRAWN: Record<string, NonNullable<Touched["kind"]>> = { postgres: "postgres", redis: "redis", storage: "bucket", streams: "stream", queues: "queue", nosql: "nosql", search: "search", tasks: "tasks", code: "repo", apps: "service", secrets: "secrets", mcp: "mcp_upstream" };
+const DRAWN: Record<string, NonNullable<Touched["kind"]>> = { postgres: "postgres", redis: "redis", sqlite: "sqlite", mysql: "mysql", storage: "bucket", streams: "stream", queues: "queue", nosql: "nosql", search: "search", tasks: "tasks", code: "repo", apps: "service", secrets: "secrets", mcp: "mcp_upstream" };
 
 export function touchedBy(e: AuditEvent, known: Pick<WorkspaceState, "status" | "projects" | "inventory">, names: Pick<Names, "thing">): Touched {
   const fresh = !e.resource || e.resource.startsWith("new in ");

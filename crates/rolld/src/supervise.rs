@@ -495,6 +495,14 @@ fn free_memory_mb() -> Option<u64> {
     }
 }
 
+/// MiB of memory this process may use at most: the instance's, or the container's hard limit when that
+/// is less. None where the kernel doesn't say (not Linux).
+pub fn total_memory_mb() -> Option<u64> {
+    let host = field(&std::fs::read_to_string("/proc/meminfo").ok()?, "MemTotal").map(|kb| kb / 1024)?;
+    let limits = ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"];
+    Some(limits.into_iter().filter_map(read_u64).map(|b| b >> 20).fold(host, u64::min))
+}
+
 /// MiB process `pid` holds (its resident set).
 fn rss_mb(pid: u32) -> Option<u64> {
     field(&std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?, "VmRSS").map(|kb| kb / 1024)

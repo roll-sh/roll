@@ -2225,12 +2225,14 @@ rolld/fips,roll-cli/fips`) builds aws-lc's FIPS 140-3 module (aws-lc-fips-sys) a
     `Mac` traits on the module's SHA-2 and HMAC, so every caller reads the same.
   - ring (signatures, HMAC, digests, AEAD, randomness): `roll_crypto::ring` is ring in an ordinary
     build and aws-lc-rs, which mirrors ring's API, in a FIPS build.
-  - HKDF-SHA256, PBKDF2 (Kafka's and MongoDB's SCRAM, Elasticsearch's password hashes),
+  - HKDF, PBKDF2 (Kafka's and MongoDB's SCRAM, Elasticsearch's password hashes),
     AES-256-GCM (every product's sealed values: roll apps, roll code's provider keys, roll accounts'
     TOTP seeds, the edge's certificates, roll search, S3's session tokens and local SSE-C,
     the CLI's fallback files and shares), ECDSA P-256 (roll apps' provenance, cosign checks and
     visitors' tokens), Ed25519, and RSA keys roll makes (its OIDC issuer, Snowflake key pairs:
     parsing and encoding them stays `rsa`'s, which does no cryptography with them).
+  - AES by itself (`roll_crypto::block`), of which roll mysql makes `AES_ENCRYPT`'s modes: a query asked
+    for it by name, and nothing of roll's own is sealed with it.
   - jsonwebtoken: its aws-lc provider (feature `aws_lc_rs`), installed at startup.
   - Randomness: `roll_crypto::random` is the system's in an ordinary build and the module's DRBG in
     a FIPS build. Everything roll secrets makes takes it: data, transit and SSH CA keys, seeds,
@@ -2276,7 +2278,8 @@ rolld/fips,roll-cli/fips`) builds aws-lc's FIPS 140-3 module (aws-lc-fips-sys) a
    uses them, and every use names why. A FIPS build keeps the uses that aren't security
    (`legacy::Use`): S3's `Content-MD5`, ETags and checksums (`x-amz-checksum-sha1`, BitTorrent
    pieces), git object ids, Redis scripts' SHA-1 and `DEBUG DIGEST`, Painless, ES|QL and ingest
-   processors' `md5`/`sha1`, CQL's name-based UUIDs and statement ids, STOMP's destination hashing,
+   processors' `md5`/`sha1`, CQL's name-based UUIDs and statement ids, roll mysql's `MD5()` and
+   `SHA1()`, STOMP's destination hashing,
    and identifiers a protocol makes of a key or certificate (IAM's SSH key fingerprints, `x5t`,
    OCSP's CertID, AWS's SAML `namequalifier`). It never uses them for anything that protects data
    (`legacy::Protects`), and refuses those, saying why:
@@ -3497,11 +3500,13 @@ and in the table below.
 | `stream` | `bootstrap`, `security_protocol` | an API key, credential `key`: `username`, `password`, `properties` | no |
 | `bucket` | `bucket`, `endpoint`, `region` | an access key limited to the bucket, credential `key`: `access_key_id`, `secret_access_key` (option `permission` `read`, `write`, the default, or `admin`; anything else is a 400 when the link is written). Revoking deletes the key only once roll storage shows it's one a link makes for that bucket (an account key limited to exactly that bucket, no IAM user): the route deletes any key of the account, the root's too | no |
 | `nosql` | `cql`, `username`, `password`, `http_token`, `alternator` | no | yes: a new password (`admin` and `reveal` on the database, as Redis) |
+| `sqlite` | `url`, `http_url` | a token of its own, credential `token`: `token` (option `permission` `read` or `write`, the default) | no: revoke or rotate a token |
+| `mysql` | `host`, `port`, `database` | a user of its own, credential `user`: `url`, `user`, `password` (option `permission` `read` or `write`, the default) | no: rotate a user's password |
 | `queue` (a roll queues vhost, by name) | `host`, `port`, `vhost` | a user of its own on that vhost only, credential `user`: `url` (the AMQP URL with it), `username`, `password` (`PUT /v1/queues/users/{name}` with no tags, so no management sign-in, then `PUT /v1/queues/permissions/{vhost}/{name}`; option `permission` `read` (consume), `write` (publish and consume) or `configure`, the default: also declare and delete queues, exchanges and bindings). Rotating makes a new user and deletes the old one after the grace; revoking deletes it, which closes its connections. roll queues enforces no expiry of its own: a dynamic user lives until its lease is revoked | no (the vhost's own user is never readable: `…/credentials` shows a password once) |
 
 **Who links a resource.** Writing a link takes `write` and `admin` on the key's folder, and, for a
-resource of another of roll's products (`postgres`, `redis`, `stream`, `bucket`, `nosql`, `queue`,
-`search`), what the link hands out on the resource itself, as roll-access decides that product's
+resource of another of roll's products (`postgres`, `redis`, `stream`, `bucket`, `nosql`, `sqlite`,
+`mysql`, `queue`, `search`), what the link hands out on the resource itself, as roll-access decides that product's
 own request for it (the resource resolved as the gate resolves one, a person's session with what
 they own of the product, `LinkProvider::link_asks`). Being an admin of a folder, or of one
 environment, isn't being anyone on the project's databases, so a token or an elevation limited to

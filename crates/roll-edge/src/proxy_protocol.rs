@@ -133,6 +133,10 @@ impl<S> SkipHeader<S> {
     pub fn counted(self, open: crate::drain::Open) -> Self {
         Self { _open: Some(open), ..self }
     }
+
+    pub fn get_ref(&self) -> &S {
+        &self.inner
+    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for SkipHeader<S> {

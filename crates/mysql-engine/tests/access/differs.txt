@@ -1,0 +1,367 @@
+# Lines of the scripts here that roll answers otherwise, and what it says (tests.rs in src/access).
+# On purpose (docs/databases/mysql-users.md):
+# - a weak password is refused (1819), and what of a user's options isn't kept, by name (1235);
+# - what changes of an account is felt at once, by those who are connected too;
+# - who granted what isn't kept, and there are no proxy users;
+# - mysql isn't among the databases that are shown, and there is no sys;
+# - a column that isn't one's own to read isn't compared in USING and NATURAL either: the server does;
+# - an account that was granted a role with SYSTEM_USER has it, whether the role is active or not.
+# Not there yet, so that this list gets shorter with them:
+# - EXPLAIN's note; anonymous users; CHECKSUM TABLE and HELP; temporary tables made in functions.
+grants root: grant proxy on bob@localhost to alice
+  ! 1235 42000 This version of MySQL doesn't yet support 'proxy users'
+grants root: grant proxy on ''@'' to alice with grant option
+  ! 1235 42000 This version of MySQL doesn't yet support 'proxy users'
+grants root: show grants for alice #15
+  | GRANT USAGE ON *.* TO `alice`@`%`
+  | GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO `alice`@`%`
+  | GRANT CONNECTION_ADMIN ON *.* TO `alice`@`%` WITH GRANT OPTION
+  | GRANT ALL PRIVILEGES ON `app`.`t` TO `alice`@`%`
+  | GRANT EXECUTE ON PROCEDURE `app`.`p` TO `alice`@`%`
+  | GRANT EXECUTE, ALTER ROUTINE ON FUNCTION `app`.`f` TO `alice`@`%` WITH GRANT OPTION
+grants root: grant delete (a) on app.t to alice
+  ! 1144 42000 Illegal GRANT/REVOKE command; please consult the manual to see which privileges can be used
+grants root: show grants for alice #16
+  | GRANT USAGE ON *.* TO `alice`@`%`
+  | GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO `alice`@`%`
+  | GRANT CONNECTION_ADMIN ON *.* TO `alice`@`%` WITH GRANT OPTION
+  | GRANT SELECT ON `nosuchdb`.* TO `alice`@`%`
+  | GRANT SELECT ON `a%`.* TO `alice`@`%`
+  | GRANT SELECT ON `app\_x`.* TO `alice`@`%`
+  | GRANT CREATE ON `app`.`nosuch` TO `alice`@`%`
+  | GRANT ALL PRIVILEGES ON `app`.`t` TO `alice`@`%`
+  | GRANT EXECUTE ON PROCEDURE `app`.`p` TO `alice`@`%`
+  | GRANT EXECUTE, ALTER ROUTINE ON FUNCTION `app`.`f` TO `alice`@`%` WITH GRANT OPTION
+grants root: show grants for alice #17
+  | GRANT USAGE ON *.* TO `alice`@`%`
+  | GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO `alice`@`%`
+  | GRANT CONNECTION_ADMIN ON *.* TO `alice`@`%` WITH GRANT OPTION
+  | GRANT ALL PRIVILEGES ON `mysql`.* TO `alice`@`%`
+  | GRANT SELECT ON `nosuchdb`.* TO `alice`@`%`
+  | GRANT SELECT ON `a%`.* TO `alice`@`%`
+  | GRANT SELECT ON `app\_x`.* TO `alice`@`%`
+  | GRANT SELECT, INSERT ON `performance_schema`.* TO `alice`@`%`
+  | GRANT CREATE ON `app`.`nosuch` TO `alice`@`%`
+  | GRANT ALL PRIVILEGES ON `app`.`t` TO `alice`@`%`
+  | GRANT EXECUTE ON PROCEDURE `app`.`p` TO `alice`@`%`
+  | GRANT EXECUTE, ALTER ROUTINE ON FUNCTION `app`.`f` TO `alice`@`%` WITH GRANT OPTION
+grants root: show grants
+  | GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, RELOAD, SHUTDOWN, PROCESS, FILE, REFERENCES, INDEX, ALTER, SHOW DATABASES, SUPER, CREATE TEMPORARY TABLES, LOCK TABLES, EXECUTE, REPLICATION SLAVE, REPLICATION CLIENT, CREATE VIEW, SHOW VIEW, CREATE ROUTINE, ALTER ROUTINE, CREATE USER, EVENT, TRIGGER, CREATE TABLESPACE, CREATE ROLE, DROP ROLE ON *.* TO `root`@`localhost` WITH GRANT OPTION
+  | GRANT ALLOW_NONEXISTENT_DEFINER,APPLICATION_PASSWORD_ADMIN,AUDIT_ABORT_EXEMPT,AUDIT_ADMIN,AUTHENTICATION_POLICY_ADMIN,BACKUP_ADMIN,BINLOG_ADMIN,BINLOG_ENCRYPTION_ADMIN,CLONE_ADMIN,CONNECTION_ADMIN,ENCRYPTION_KEY_ADMIN,FIREWALL_EXEMPT,FLUSH_OPTIMIZER_COSTS,FLUSH_PRIVILEGES,FLUSH_STATUS,FLUSH_TABLES,FLUSH_USER_RESOURCES,GROUP_REPLICATION_ADMIN,GROUP_REPLICATION_STREAM,INNODB_REDO_LOG_ARCHIVE,INNODB_REDO_LOG_ENABLE,OPTIMIZE_LOCAL_TABLE,PASSWORDLESS_USER_ADMIN,PERSIST_RO_VARIABLES_ADMIN,REPLICATION_APPLIER,REPLICATION_SLAVE_ADMIN,RESOURCE_GROUP_ADMIN,RESOURCE_GROUP_USER,ROLE_ADMIN,SENSITIVE_VARIABLES_OBSERVER,SERVICE_CONNECTION_ADMIN,SESSION_VARIABLES_ADMIN,SET_ANY_DEFINER,SHOW_ROUTINE,SYSTEM_USER,SYSTEM_VARIABLES_ADMIN,TABLE_ENCRYPTION_ADMIN,TELEMETRY_LOG_ADMIN,TRANSACTION_GTID_TAG,XA_RECOVER_ADMIN ON *.* TO `root`@`localhost` WITH GRANT OPTION
+grants root: show grants for current_user()
+  | GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, RELOAD, SHUTDOWN, PROCESS, FILE, REFERENCES, INDEX, ALTER, SHOW DATABASES, SUPER, CREATE TEMPORARY TABLES, LOCK TABLES, EXECUTE, REPLICATION SLAVE, REPLICATION CLIENT, CREATE VIEW, SHOW VIEW, CREATE ROUTINE, ALTER ROUTINE, CREATE USER, EVENT, TRIGGER, CREATE TABLESPACE, CREATE ROLE, DROP ROLE ON *.* TO `root`@`localhost` WITH GRANT OPTION
+  | GRANT ALLOW_NONEXISTENT_DEFINER,APPLICATION_PASSWORD_ADMIN,AUDIT_ABORT_EXEMPT,AUDIT_ADMIN,AUTHENTICATION_POLICY_ADMIN,BACKUP_ADMIN,BINLOG_ADMIN,BINLOG_ENCRYPTION_ADMIN,CLONE_ADMIN,CONNECTION_ADMIN,ENCRYPTION_KEY_ADMIN,FIREWALL_EXEMPT,FLUSH_OPTIMIZER_COSTS,FLUSH_PRIVILEGES,FLUSH_STATUS,FLUSH_TABLES,FLUSH_USER_RESOURCES,GROUP_REPLICATION_ADMIN,GROUP_REPLICATION_STREAM,INNODB_REDO_LOG_ARCHIVE,INNODB_REDO_LOG_ENABLE,OPTIMIZE_LOCAL_TABLE,PASSWORDLESS_USER_ADMIN,PERSIST_RO_VARIABLES_ADMIN,REPLICATION_APPLIER,REPLICATION_SLAVE_ADMIN,RESOURCE_GROUP_ADMIN,RESOURCE_GROUP_USER,ROLE_ADMIN,SENSITIVE_VARIABLES_OBSERVER,SERVICE_CONNECTION_ADMIN,SESSION_VARIABLES_ADMIN,SET_ANY_DEFINER,SHOW_ROUTINE,SYSTEM_USER,SYSTEM_VARIABLES_ADMIN,TABLE_ENCRYPTION_ADMIN,TELEMETRY_LOG_ADMIN,TRANSACTION_GTID_TAG,XA_RECOVER_ADMIN ON *.* TO `root`@`localhost` WITH GRANT OPTION
+grants root: show grants for alice #18
+  | GRANT USAGE ON *.* TO `alice`@`%`
+grants root: show grants for alice #19
+  | GRANT USAGE ON *.* TO `alice`@`%`
+  | GRANT USAGE ON `app`.* TO `alice`@`%` WITH GRANT OPTION
+grants root: show grants for alice #20
+  | GRANT USAGE ON *.* TO `alice`@`%`
+grants root: show grants for alice #21
+  | GRANT USAGE ON *.* TO `alice`@`%`
+  | GRANT SELECT ON `app`.`u` TO `alice`@`%`
+grants root: show grants for alice #22
+  | GRANT USAGE ON *.* TO `alice`@`%`
+  | GRANT SELECT ON `app`.`u` TO `alice`@`%`
+users root: create user ''@'localhost'
+  ! 1235 42000 This version of MySQL doesn't yet support 'anonymous users'
+users root: select user, host from mysql.user where host <> '%' and user not like 'mysql.%'
+  | dave | 192.168.1.0/255.255.255.0
+  | bob | localhost
+  | root | localhost
+users root: create user all1 require ssl with max_queries_per_hour 10 password history 3 password reuse interval 7 day password require current failed_login_attempts 3 password_lock_time 2
+  ! 1235 42000 This version of MySQL doesn't yet support 'limits per hour (MAX_QUERIES_PER_HOUR and the like)'
+users root: show create user frank #2
+  | CREATE USER `frank`@`%` IDENTIFIED WITH 'caching_sha2_password' REQUIRE NONE PASSWORD EXPIRE NEVER ACCOUNT LOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT PASSWORD REQUIRE CURRENT DEFAULT ATTRIBUTE '{"team": "blue"}'
+users root: set password = ''
+  ! 1819 HY000 Your password does not satisfy the current policy requirements: it is to have at least 12 characters
+columns col: explain select a from app.t
+  | 1 | SIMPLE | t | NULL | ALL | NULL | NULL | NULL | NULL | 4 | 100.00 | NULL
+columns col: checksum table app.t
+  ! 1235 42000 This version of MySQL doesn't yet support 'CHECKSUM TABLE'
+meta all_: show databases
+  | app
+  | information_schema
+  | other
+  | performance_schema
+  | secret
+meta shw: show databases
+  | app
+  | information_schema
+  | other
+  | performance_schema
+  | secret
+meta tab: select count(*) > 0 from information_schema.processlist where user = 'root'
+  | 1
+  ? Warning 1287 'INFORMATION_SCHEMA.PROCESSLIST' is deprecated and will be removed in a future release. Please use performance_schema.processlist instead
+meta root: describe mysql.user
+  | Host | char(255) | NO | PRI |  |
+  | User | char(32) | NO | PRI |  |
+  | Select_priv | enum('N','Y') | NO |  | N |
+  | Insert_priv | enum('N','Y') | NO |  | N |
+  | Update_priv | enum('N','Y') | NO |  | N |
+  | Delete_priv | enum('N','Y') | NO |  | N |
+  | Create_priv | enum('N','Y') | NO |  | N |
+  | Drop_priv | enum('N','Y') | NO |  | N |
+  | Reload_priv | enum('N','Y') | NO |  | N |
+  | Shutdown_priv | enum('N','Y') | NO |  | N |
+  | Process_priv | enum('N','Y') | NO |  | N |
+  | File_priv | enum('N','Y') | NO |  | N |
+  | Grant_priv | enum('N','Y') | NO |  | N |
+  | References_priv | enum('N','Y') | NO |  | N |
+  | Index_priv | enum('N','Y') | NO |  | N |
+  | Alter_priv | enum('N','Y') | NO |  | N |
+  | Show_db_priv | enum('N','Y') | NO |  | N |
+  | Super_priv | enum('N','Y') | NO |  | N |
+  | Create_tmp_table_priv | enum('N','Y') | NO |  | N |
+  | Lock_tables_priv | enum('N','Y') | NO |  | N |
+  | Execute_priv | enum('N','Y') | NO |  | N |
+  | Repl_slave_priv | enum('N','Y') | NO |  | N |
+  | Repl_client_priv | enum('N','Y') | NO |  | N |
+  | Create_view_priv | enum('N','Y') | NO |  | N |
+  | Show_view_priv | enum('N','Y') | NO |  | N |
+  | Create_routine_priv | enum('N','Y') | NO |  | N |
+  | Alter_routine_priv | enum('N','Y') | NO |  | N |
+  | Create_user_priv | enum('N','Y') | NO |  | N |
+  | Event_priv | enum('N','Y') | NO |  | N |
+  | Trigger_priv | enum('N','Y') | NO |  | N |
+  | Create_tablespace_priv | enum('N','Y') | NO |  | N |
+  | ssl_type | enum('','ANY','X509','SPECIFIED') | NO |  | NULL |
+  | ssl_cipher | blob | NO |  | NULL |
+  | x509_issuer | blob | NO |  | NULL |
+  | x509_subject | blob | NO |  | NULL |
+  | max_questions | int unsigned | NO |  | NULL |
+  | max_updates | int unsigned | NO |  | NULL |
+  | max_connections | int unsigned | NO |  | NULL |
+  | max_user_connections | int unsigned | NO |  | NULL |
+  | plugin | char(64) | NO |  |  |
+  | authentication_string | text | YES |  | NULL |
+  | password_expired | enum('N','Y') | NO |  | N |
+  | password_last_changed | timestamp | YES |  | NULL |
+  | password_lifetime | smallint unsigned | YES |  | NULL |
+  | account_locked | enum('N','Y') | NO |  | N |
+  | Create_role_priv | enum('N','Y') | NO |  | N |
+  | Drop_role_priv | enum('N','Y') | NO |  | N |
+  | Password_reuse_history | smallint unsigned | YES |  | NULL |
+  | Password_reuse_time | smallint unsigned | YES |  | NULL |
+  | Password_require_current | enum('N','Y') | YES |  | NULL |
+  | User_attributes | json | YES |  | NULL |
+meta root: describe mysql.tables_priv
+  | Host | char(255) | NO | PRI |  |
+  | Db | char(64) | NO | PRI |  |
+  | User | char(32) | NO | PRI |  |
+  | Table_name | char(64) | NO | PRI |  |
+  | Grantor | varchar(288) | NO | MUL |  |
+  | Timestamp | timestamp | NO |  | NULL |
+  | Table_priv | set('Select','Insert','Update','Delete','Create','Drop','Grant','References','Index','Alter','Create View','Show view','Trigger') | NO |  |  |
+  | Column_priv | set('Select','Insert','Update','References') | NO |  |  |
+meta root: describe mysql.columns_priv
+  | Host | char(255) | NO | PRI |  |
+  | Db | char(64) | NO | PRI |  |
+  | User | char(32) | NO | PRI |  |
+  | Table_name | char(64) | NO | PRI |  |
+  | Column_name | char(64) | NO | PRI |  |
+  | Timestamp | timestamp | NO |  | NULL |
+  | Column_priv | set('Select','Insert','Update','References') | NO |  |  |
+meta root: describe mysql.procs_priv
+  | Host | char(255) | NO | PRI |  |
+  | Db | char(64) | NO | PRI |  |
+  | User | char(32) | NO | PRI |  |
+  | Routine_name | char(64) | NO | PRI |  |
+  | Routine_type | enum('FUNCTION','PROCEDURE') | NO | PRI | NULL |
+  | Grantor | varchar(288) | NO | MUL |  |
+  | Proc_priv | set('Execute','Alter Routine','Grant') | NO |  |  |
+  | Timestamp | timestamp | NO |  | NULL |
+meta root: describe mysql.default_roles
+  | HOST | char(255) | NO | PRI |  |
+  | USER | char(32) | NO | PRI |  |
+  | DEFAULT_ROLE_HOST | char(255) | NO | PRI |  |
+  | DEFAULT_ROLE_USER | char(32) | NO | PRI |  |
+meta root: describe mysql.proxies_priv
+  | Host | char(255) | NO | PRI |  |
+  | User | char(32) | NO | PRI |  |
+  | Proxied_host | char(255) | NO | PRI |  |
+  | Proxied_user | char(32) | NO | PRI |  |
+  | With_grant | tinyint(1) | NO |  | NULL |
+  | Grantor | varchar(288) | NO | MUL |  |
+  | Timestamp | timestamp | NO |  | NULL |
+meta root: describe mysql.password_history
+  ! 1235 42000 This version of MySQL doesn't yet support 'the table mysql.password_history'
+meta root: select host, db, user, table_name, grantor, table_priv, column_priv from mysql.tables_priv where db = 'app' order by user
+  | % | app | col | t |  |  | Update
+  | % | app | tab | t |  | Select |
+meta root: select host, db, user, routine_name, routine_type, grantor, proc_priv from mysql.procs_priv where db = 'app'
+  | % | app | exe | p | PROCEDURE |  | Execute
+meta root: show privileges
+  | Alter | Tables | To alter the table
+  | Alter routine | Functions,Procedures | To alter or drop stored functions/procedures
+  | Create | Databases,Tables,Indexes | To create new databases and tables
+  | Create routine | Databases | To use CREATE FUNCTION/PROCEDURE
+  | Create role | Server Admin | To create new roles
+  | Create temporary tables | Databases | To use CREATE TEMPORARY TABLE
+  | Create view | Tables | To create new views
+  | Create user | Server Admin | To create new users
+  | Delete | Tables | To delete existing rows
+  | Drop | Databases,Tables | To drop databases, tables, and views
+  | Drop role | Server Admin | To drop roles
+  | Event | Server Admin | To create, alter, drop and execute events
+  | Execute | Functions,Procedures | To execute stored routines
+  | File | File access on server | To read and write files on the server
+  | Grant option | Databases,Tables,Functions,Procedures | To give to other users those privileges you possess
+  | Index | Tables | To create or drop indexes
+  | Insert | Tables | To insert data into tables
+  | Lock tables | Databases | To use LOCK TABLES (together with SELECT privilege)
+  | Process | Server Admin | To view the plain text of currently executing queries
+  | Proxy | Server Admin | To make proxy user possible
+  | References | Databases,Tables | To have references on tables
+  | Reload | Server Admin | To reload or refresh tables, logs and privileges
+  | Replication client | Server Admin | To ask where the slave or master servers are
+  | Replication slave | Server Admin | To read binary log events from the master
+  | Select | Tables | To retrieve rows from table
+  | Show databases | Server Admin | To see all databases with SHOW DATABASES
+  | Show view | Tables | To see views with SHOW CREATE VIEW
+  | Shutdown | Server Admin | To shut down the server
+  | Super | Server Admin | To use KILL thread, SET GLOBAL, CHANGE REPLICATION SOURCE, etc.
+  | Trigger | Tables | To use triggers
+  | Create tablespace | Server Admin | To create/alter/drop tablespaces
+  | Update | Tables | To update existing rows
+  | Usage | Server Admin | No privileges - allow connect only
+  | ALLOW_NONEXISTENT_DEFINER | Server Admin |
+  | APPLICATION_PASSWORD_ADMIN | Server Admin |
+  | AUDIT_ABORT_EXEMPT | Server Admin |
+  | AUDIT_ADMIN | Server Admin |
+  | AUTHENTICATION_POLICY_ADMIN | Server Admin |
+  | BACKUP_ADMIN | Server Admin |
+  | BINLOG_ADMIN | Server Admin |
+  | BINLOG_ENCRYPTION_ADMIN | Server Admin |
+  | CLONE_ADMIN | Server Admin |
+  | CONNECTION_ADMIN | Server Admin |
+  | ENCRYPTION_KEY_ADMIN | Server Admin |
+  | FIREWALL_EXEMPT | Server Admin |
+  | FLUSH_OPTIMIZER_COSTS | Server Admin |
+  | FLUSH_PRIVILEGES | Server Admin |
+  | FLUSH_STATUS | Server Admin |
+  | FLUSH_TABLES | Server Admin |
+  | FLUSH_USER_RESOURCES | Server Admin |
+  | GROUP_REPLICATION_ADMIN | Server Admin |
+  | GROUP_REPLICATION_STREAM | Server Admin |
+  | INNODB_REDO_LOG_ARCHIVE | Server Admin |
+  | INNODB_REDO_LOG_ENABLE | Server Admin |
+  | OPTIMIZE_LOCAL_TABLE | Server Admin |
+  | PASSWORDLESS_USER_ADMIN | Server Admin |
+  | PERSIST_RO_VARIABLES_ADMIN | Server Admin |
+  | REPLICATION_APPLIER | Server Admin |
+  | REPLICATION_SLAVE_ADMIN | Server Admin |
+  | RESOURCE_GROUP_ADMIN | Server Admin |
+  | RESOURCE_GROUP_USER | Server Admin |
+  | ROLE_ADMIN | Server Admin |
+  | SENSITIVE_VARIABLES_OBSERVER | Server Admin |
+  | SERVICE_CONNECTION_ADMIN | Server Admin |
+  | SESSION_VARIABLES_ADMIN | Server Admin |
+  | SET_ANY_DEFINER | Server Admin |
+  | SHOW_ROUTINE | Server Admin |
+  | SYSTEM_USER | Server Admin |
+  | SYSTEM_VARIABLES_ADMIN | Server Admin |
+  | TABLE_ENCRYPTION_ADMIN | Server Admin |
+  | TELEMETRY_LOG_ADMIN | Server Admin |
+  | TRANSACTION_GTID_TAG | Server Admin |
+  | XA_RECOVER_ADMIN | Server Admin |
+denied nob: delete t from app.t t join app.v on t.a = v.a
+  ! 1142 42000 SELECT command denied to user 'nob'@'localhost' for table 't'
+denied nob: alter user nob identified by ''
+  ! 1819 HY000 Your password does not satisfy the current policy requirements: it is to have at least 12 characters
+denied nob: set password = ''
+  ! 1819 HY000 Your password does not satisfy the current policy requirements: it is to have at least 12 characters
+denied nob: set session max_allowed_packet = 1
+  ! 1235 42000 This version of MySQL doesn't yet support 'max_allowed_packet = 1'
+denied nob: show procedure code app.p
+  ! 1235 42000 This version of MySQL doesn't yet support 'this SHOW'
+denied nob: explain select 1
+  | 1 | SIMPLE | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | No tables used
+denied nob: explain for connection 1
+  ! 1235 42000 This version of MySQL doesn't yet support 'EXPLAIN FOR CONNECTION'
+denied nob: shutdown
+  ! 1235 42000 This version of MySQL doesn't yet support 'SHUTDOWN'
+denied nob: restart
+  ! 1235 42000 This version of MySQL doesn't yet support 'RESTART'
+denied nob: change replication source to source_host = 'x'
+  ! 1235 42000 This version of MySQL doesn't yet support 'CHANGE REPLICATION SOURCE'
+denied nob: start replica
+  ! 1235 42000 This version of MySQL doesn't yet support 'START REPLICA'
+denied nob: purge binary logs to 'x'
+  ! 1235 42000 This version of MySQL doesn't yet support 'PURGE BINARY LOGS'
+denied nob: reset binary logs and gtids
+  ! 1235 42000 This version of MySQL doesn't yet support 'RESET'
+denied nob: install plugin x soname 'x'
+  ! 1235 42000 This version of MySQL doesn't yet support 'INSTALL'
+denied nob: install component 'file://x'
+  ! 1235 42000 This version of MySQL doesn't yet support 'INSTALL'
+denied nob: create tablespace x add datafile 'x.ibd'
+  ! 1235 42000 This version of MySQL doesn't yet support 'CREATE TABLESPACE'
+denied nob: create server s foreign data wrapper mysql options (host 'x')
+  ! 1235 42000 This version of MySQL doesn't yet support 'CREATE SERVER'
+denied nob: clone local data directory = '/tmp/x'
+  ! 1235 42000 This version of MySQL doesn't yet support 'CLONE'
+denied nob: create resource group rg type = user
+  ! 1235 42000 This version of MySQL doesn't yet support 'CREATE RESOURCE GROUP'
+denied nob: import table from 'x'
+  ! 1235 42000 This version of MySQL doesn't yet support 'IMPORT TABLE'
+denied nob: binlog 'x'
+  ! 1235 42000 This version of MySQL doesn't yet support 'BINLOG'
+denied nob: cache index app.t in x
+  ! 1235 42000 This version of MySQL doesn't yet support 'CACHE INDEX'
+more ex: explain select * from app.v #3
+  | 1 | SIMPLE | t | NULL | ALL | NULL | NULL | NULL | NULL | 2 | 100.00 | NULL
+more root: grant proxy on ex to lone
+  ! 1235 42000 This version of MySQL doesn't yet support 'proxy users'
+more pf: select user, host, command from information_schema.processlist
+  | pf | localhost | Query
+  ? Warning 1287 'INFORMATION_SCHEMA.PROCESSLIST' is deprecated and will be removed in a future release. Please use performance_schema.processlist instead
+more pf: select user, host, command from performance_schema.processlist
+  | pf | localhost | Query
+more pf: select * from information_schema.role_table_grants
+  | NULL | NULL | r1 | % | def | app | t | Select | NO
+siblings own: show columns from app.secret
+  | a | int | YES |  | NULL |
+siblings own: check table app.secret
+  ! 1142 42000 SELECT command denied to user 'own'@'localhost' for table 'secret'
+siblings own: analyze table app.secret
+  ! 1142 42000 SELECT, INSERT command denied to user 'own'@'localhost' for table 'secret'
+siblings own: create view mine.w as select * from app.secret
+  ! 1352 HY000 View's SELECT refers to a temporary table 'secret'
+siblings own: create index i on app.secret (note)
+  ! 1142 42000 INDEX command denied to user 'own'@'localhost' for table 'secret'
+siblings own: alter table app.secret rename to mine.secret
+  ! 1142 42000 DROP, ALTER command denied to user 'own'@'localhost' for table 'secret'
+siblings own: drop table app.secret
+siblings two: insert into app.filled select * from app.secret
+  ! 1146 42S02 Table 'app.filled' doesn't exist
+siblings head: alter user base account lock
+  ! 1227 42000 Access denied; you need (at least one of) the SYSTEM_USER privilege(s) for this operation
+siblings head: drop user base
+  ! 1227 42000 Access denied; you need (at least one of) the SYSTEM_USER privilege(s) for this operation
+siblings head: revoke sys from base
+  ! 1227 42000 Access denied; you need (at least one of) the SYSTEM_USER privilege(s) for this operation
+temporary root: create function app.breaks() returns int deterministic begin create temporary table app.vault (a int); signal sqlstate '45000'; return 1; end
+  ! 1422 HY000 Explicit or implicit commit is not allowed in stored function or trigger.
+temporary root: create function app.drops() returns int deterministic begin drop temporary table app.vault; return 1; end
+  ! 1422 HY000 Explicit or implicit commit is not allowed in stored function or trigger.
+temporary caller: select app.breaks()
+  ! 1305 42000 FUNCTION app.breaks does not exist
+temporary caller: select * from app.vault
+  ! 1142 42000 SELECT command denied to user 'caller'@'localhost' for table 'vault'
+temporary caller: select app.drops()
+  ! 1305 42000 FUNCTION app.drops does not exist
+functions eve: create function mine.one() returns int deterministic return 1
+hidden lim: select 1 from app.pair join (select 77 as secret) x using (secret)
+  ! 1143 42000 SELECT command denied to user 'lim'@'localhost' for column 'secret' in table 'pair'
+hidden lim: select 1 from app.pair natural join (select 77 as secret) x
+  ! 1143 42000 SELECT command denied to user 'lim'@'localhost' for column 'secret' in table 'pair'
+definitions root: create table app.d17 (a int, c varchar(20), b varchar(300) default (json_merge('1', '2')))
+definitions root: create table app.g17 (a int, c varchar(20), b varchar(300) as (json_merge('1', '2')))
+definitions root: create table app.c17 (a int, c varchar(20), b int, check ((json_merge('1', '2')) = 1))
+rv2_more eve: create table mine.inbox (a int) partition by hash (mine.steal(a)) partitions 2
+  ! 1564 HY000 This partition function is not allowed
+rv2_more eve: alter table mine.plain partition by hash (mine.steal(a)) partitions 2
+  ! 1564 HY000 This partition function is not allowed

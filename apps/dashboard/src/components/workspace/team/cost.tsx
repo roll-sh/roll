@@ -16,10 +16,12 @@ import type { Person } from "./people";
 import { list } from "./words";
 
 /** Kinds with a mark of their own that shuts developers out, whatever environment they serve (roll-auth's `roles::rules`). */
-const LISTS: { [K in ResourceKind]?: string } = { redis: "/v1/redis/databases", search: "/v1/search/clusters", nosql: "/v1/nosql/databases", tasks: "/v1/tasks/servers" };
+const LISTS: { [K in ResourceKind]?: string } = { redis: "/v1/redis/databases", sqlite: "/v1/sqlite/databases", mysql: "/v1/mysql/databases", search: "/v1/search/clusters", nosql: "/v1/nosql/databases", tasks: "/v1/tasks/servers" };
 const one = (kind: ResourceKind, ref: string) => `${LISTS[kind]}/${encodeURIComponent(ref)}`;
+/** Where its branches are. Of these two there can be so many that the list has only a page of them. */
+const branchesAt = (kind: ResourceKind, ref: string) => (kind === "sqlite" || kind === "mysql" ? `${one(kind, ref)}/branches` : LISTS[kind]!);
 /** What a value linked to one hands out that it takes more than looking to read (rolld's link providers). An address isn't one. */
-const OPENS: { [K in ResourceKind]?: string[] } = { redis: ["url", "password", "rest_token"], nosql: ["password", "http_token"] };
+const OPENS: { [K in ResourceKind]?: string[] } = { redis: ["url", "password", "rest_token"], nosql: ["password", "http_token"], sqlite: ["token"], mysql: ["url", "password"] };
 /** One password for everybody, which protecting it leaves as it is. */
 const SHARED: readonly ResourceKind[] = ["redis", "nosql"];
 
@@ -89,7 +91,7 @@ export function useCost(card: Pick<Marked, "kind" | "ref"> | undefined, project:
     Promise.all([
       callQuiet<Reach>(`/v1/access/reach?${new URLSearchParams({ product: KIND_PRODUCT[kind], resource: ref, action: "reveal", limit: "500" })}`),
       project.id ? everyFolder(project.id, callQuiet).catch(none<Grid>) : [],
-      callQuiet<Branch[]>(LISTS[kind]!),
+      callQuiet<Branch[]>(branchesAt(kind, ref)),
     ]).then(
       ([reach, grids, all]) => !gone && setNow({ reach, grids, branches: all.filter((b) => (b.parent_id ?? b.parent) === ref && !b.protected) }),
       () => !gone && setNow("failed"),

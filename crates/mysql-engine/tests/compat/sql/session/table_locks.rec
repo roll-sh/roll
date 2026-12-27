@@ -1,0 +1,273 @@
+>>> b26f7d38 s1 CREATE TABLE a (id INT PRIMARY KEY, v INT)
+  ok 0
+>>> 92aad8f9 s1 CREATE TABLE b (id INT PRIMARY KEY, v INT)
+  ok 0
+>>> 81331446 s1 CREATE TABLE c (id INT PRIMARY KEY, v INT)
+  ok 0
+>>> d7fe6212 s1 CREATE VIEW va AS SELECT id FROM a
+  ok 0
+>>> c3f6c0e1 s1 INSERT INTO a VALUES (1, 1)
+  ok 1
+>>> 46a509ec s1 INSERT INTO b VALUES (1, 1)
+  ok 1
+>>> 8a7d72b2 s1 LOCK TABLES a READ, b WRITE
+  ok 0
+>>> 90d07425 s1 SELECT * FROM a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# v long(11) charset 63 from test.a
+  = id | v
+  1 | 1
+  rows 1
+>>> 1357c133 s1 INSERT INTO a VALUES (2, 2)
+  error 1099 HY000 Table 'a' was locked with a READ lock and can't be updated
+>>> 442985a6 s1 INSERT INTO b VALUES (2, 2)
+  ok 1
+>>> b264a5af s1 SELECT * FROM c
+  error 1100 HY000 Table 'c' was not locked with LOCK TABLES
+>>> 663115fb s1 SELECT * FROM a AS x
+  error 1100 HY000 Table 'x' was not locked with LOCK TABLES
+>>> 4f4e5670 s1 SELECT * FROM a, a AS x
+  error 1100 HY000 Table 'x' was not locked with LOCK TABLES
+>>> aaab2bd8 s1 SELECT id FROM va
+  error 1100 HY000 Table 'va' was not locked with LOCK TABLES
+>>> 18fea8da s1 DROP TABLE a
+  error 1099 HY000 Table 'a' was locked with a READ lock and can't be updated
+>>> ba9210e4 s1 DROP TABLE c
+  error 1100 HY000 Table 'c' was not locked with LOCK TABLES
+>>> 78a0b588 s1 ALTER TABLE a ADD w INT
+  error 1099 HY000 Table 'a' was locked with a READ lock and can't be updated
+>>> d9a8106b s1 CREATE TABLE d (id INT)
+  error 1100 HY000 Table 'd' was not locked with LOCK TABLES
+>>> 5c88f290 s1 CREATE TEMPORARY TABLE tt (id INT)
+  ok 0
+>>> 8314bc79 s1 INSERT INTO tt VALUES (1)
+  ok 1
+>>> dbaec33e s1 SELECT * FROM tt
+# id long(11) charset 63 from test.tt
+  = id
+  1
+  rows 1
+>>> d8f36c3e s1 SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = 'nothing'
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> 22a421f8 s2 SELECT * FROM a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# v long(11) charset 63 from test.a
+  = id | v
+  1 | 1
+  rows 1
+>>> 68a5eb72 s2 UPDATE a SET v = 5
+  waits
+>>> 366da579 s3 SELECT * FROM b
+  waits
+>>> 5170328d s1 UNLOCK TABLES
+  ok 0
+>>> 8b7079fd s2 
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 996e46da s3 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+# v long(11) charset 63 from test.b
+  = id | v
+  1 | 1
+  2 | 2
+  rows 2
+>>> 507030fa s1 UNLOCK TABLES
+  ok 0
+>>> 71ce49b8 s1 LOCK TABLES a WRITE
+  ok 0
+>>> e4fbbad2 s1 LOCK TABLES b READ
+  ok 0
+>>> 0f9a90b2 s2 UPDATE a SET v = 6
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 402d31c4 s1 UPDATE b SET v = 6
+  error 1099 HY000 Table 'b' was locked with a READ lock and can't be updated
+>>> 8fd07292 s1 SELECT * FROM a
+  error 1100 HY000 Table 'a' was not locked with LOCK TABLES
+>>> 4f702f67 s1 UNLOCK TABLES
+  ok 0
+>>> 8730ec9d s1 LOCK TABLES a AS x READ, a WRITE
+  ok 0
+>>> 65311468 s1 SELECT * FROM a AS x
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.x (a.id)
+# v long(11) charset 63 from test.x (a.v)
+  = id | v
+  1 | 6
+  rows 1
+>>> 8ed070ff s1 SELECT * FROM a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# v long(11) charset 63 from test.a
+  = id | v
+  1 | 6
+  rows 1
+>>> 2cc8ffd8 s1 UPDATE a AS x SET v = 1
+  error 1099 HY000 Table 'x' was locked with a READ lock and can't be updated
+>>> a4c11ceb s1 LOCK TABLES a READ, a WRITE
+  error 1066 42000 Not unique table/alias: 'a'
+>>> fe32f91b s1 LOCK TABLES nothing READ
+  error 1146 42S02 Table 'test.nothing' doesn't exist
+>>> 8dd06f6c s1 SELECT * FROM a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# v long(11) charset 63 from test.a
+  = id | v
+  1 | 6
+  rows 1
+>>> f45cd89f s1 LOCK TABLES va READ
+  ok 0
+>>> 7df06423 s1 SELECT * FROM va
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.va
+  = id
+  1
+  rows 1
+>>> 8cd06dd9 s1 SELECT * FROM a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# v long(11) charset 63 from test.a
+  = id | v
+  1 | 6
+  rows 1
+>>> 4e702dd4 s1 UNLOCK TABLES
+  ok 0
+>>> 72ce4b4b s1 LOCK TABLES a WRITE
+  ok 0
+>>> 79a0b71b s1 ALTER TABLE a ADD w INT
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 8bd06c46 s1 SELECT * FROM a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# v long(11) charset 63 from test.a
+# w long(11) charset 63 from test.a
+  = id | v | w
+  1 | 6 | \N
+  rows 1
+>>> 19feaa6d s1 DROP TABLE a
+  ok 0
+>>> d41c5a44 s1 SELECT * FROM b
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+# v long(11) charset 63 from test.b
+  = id | v
+  1 | 1
+  2 | 2
+  rows 2
+>>> 4d702c41 s1 UNLOCK TABLES
+  ok 0
+>>> b36f7ecb s1 CREATE TABLE a (id INT PRIMARY KEY, v INT)
+  ok 0
+>>> 389f18f1 s1 BEGIN
+  ok 0
+>>> 03b6b13e s1 INSERT INTO b VALUES (10, 10)
+  ok 1
+>>> 262c388d s1 LOCK TABLES b WRITE
+  ok 0
+>>> dd529370 s1 ROLLBACK
+  ok 0
+>>> d51c5bd7 s1 SELECT * FROM b
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+# v long(11) charset 63 from test.b
+  = id | v
+  1 | 1
+  10 | 10
+  2 | 2
+  rows 3
+>>> 9800b4e2 s1 INSERT INTO b VALUES (11, 11)
+  ok 1
+>>> 379f175e s1 BEGIN
+  ok 0
+>>> 8ad06ab3 s1 SELECT * FROM a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# v long(11) charset 63 from test.a
+  = id | v
+  rows 0
+>>> de529503 s1 ROLLBACK
+  ok 0
+>>> 8ae0d9f9 s1 SET autocommit = 0
+  ok 0
+>>> 252c36fa s1 LOCK TABLES b WRITE
+  ok 0
+>>> 36e531e2 s1 INSERT INTO b VALUES (12, 12)
+  ok 1
+>>> 3f994962 s2 SELECT * FROM b
+  waits
+>>> 083a63e9 s1 COMMIT
+  ok 0
+>>> c5437a9e s1 INSERT INTO b VALUES (13, 13)
+  ok 1
+>>> 4c702aae s1 UNLOCK TABLES
+  ok 0
+>>> 8a70786a s2 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+# v long(11) charset 63 from test.b
+  = id | v
+  1 | 1
+  10 | 10
+  11 | 11
+  12 | 12
+  13 | 13
+  2 | 2
+  rows 6
+>>> df529696 s1 ROLLBACK
+  ok 0
+>>> d61c5d6a s1 SELECT * FROM b
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+# v long(11) charset 63 from test.b
+  = id | v
+  1 | 1
+  10 | 10
+  11 | 11
+  12 | 12
+  13 | 13
+  2 | 2
+  rows 6
+>>> 2b5c238e s1 SET autocommit = 1
+  ok 0
+>>> b87f623c s2 SET lock_wait_timeout = 1
+  ok 0
+>>> 88b80d99 s1 LOCK TABLES a READ
+  ok 0
+>>> 7c718168 s2 INSERT INTO a VALUES (1, 1)
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> deacd919 s2 LOCK TABLES a WRITE
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 8d08e38d s2 ALTER TABLE a ADD w INT
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 8e336ade s2 LOCK TABLES a READ
+  ok 0
+>>> e2c32ee4 s2 UNLOCK TABLES
+  ok 0
+>>> 4b70291b s1 UNLOCK TABLES
+  ok 0
+>>> 9c0b207b s1 FLUSH TABLES a WITH READ LOCK
+  ok 0
+>>> 7d7182fb s2 INSERT INTO a VALUES (1, 1)
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> c2f6bf4e s1 INSERT INTO a VALUES (1, 1)
+  error 1099 HY000 Table 'a' was locked with a READ lock and can't be updated
+>>> 4a702788 s1 UNLOCK TABLES
+  ok 0
+>>> b139cbfe s1 FLUSH TABLES WITH READ LOCK
+  ok 0
+>>> c1f6bdbb s1 INSERT INTO a VALUES (1, 1)
+  error 1223 HY000 Can't execute the query because you have a conflicting read lock
+>>> 7e71848e s2 INSERT INTO a VALUES (1, 1)
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 23a4238b s2 SELECT * FROM a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# v long(11) charset 63 from test.a
+  = id | v
+  rows 0
+>>> 497025f5 s1 UNLOCK TABLES
+  ok 0
+>>> 53ee8066 s3 LOCK TABLES a WRITE
+  ok 0
+>>> 24a4251e s2 SELECT * FROM a
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> b8f5661f s3 
+  left
+>>> 25a426b1 s2 SELECT * FROM a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# v long(11) charset 63 from test.a
+  = id | v
+  rows 0
+>>> a8cab011 s1 LOCK INSTANCE FOR BACKUP
+  ok 0
+>>> b1ab7743 s1 UNLOCK INSTANCE
+  ok 0

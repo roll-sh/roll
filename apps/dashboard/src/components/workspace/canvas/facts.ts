@@ -76,6 +76,9 @@ function about(v: ResourceView): Pick<Says, "figure" | "line" | "branches" | "fi
       if (!holds || holds.used === null) return { figure: [stat("limit"), "at most"] };
       return { figure: [stat("memory"), "of " + stat("limit")], filled: { share: Math.min(1, holds.used / holds.of), line: known("keys") && many(stat("keys"), "key") } };
     }
+    case "sqlite":
+    case "mysql":
+      return { figure: [stat("size"), "stored"], line: v.used ? "Used " + agoMs(v.used) : "Not used yet" };
     case "bucket":
       return { figure: [stat("size"), "stored"], line: many(stat("objects"), "object") };
     case "stream":
@@ -111,7 +114,7 @@ const ROOM = 21;
 /** An address as short as it's still told by: an engine's name without it, the others' without the port, and a long one without its middle. */
 export function short({ kind, sub }: Pick<ResourceView, "kind" | "sub">) {
   if (kind === "search" || kind === "nosql") return sub.split(" · ")[0];
-  if (kind !== "redis" && kind !== "stream" && kind !== "queue" && kind !== "bucket") return address(sub);
+  if (kind !== "redis" && kind !== "sqlite" && kind !== "mysql" && kind !== "stream" && kind !== "queue" && kind !== "bucket") return address(sub);
   const host = address(sub).replace(/[:/?].*$/, "");
   if (host.length <= ROOM || !/^[\w-]+(\.[\w-]+){2,}$/.test(host)) return host;
   const end = host.split(".").slice(-2).join(".");

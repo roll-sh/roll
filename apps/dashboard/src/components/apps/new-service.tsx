@@ -314,7 +314,7 @@ export function NewServiceSheet({
   const expects = read?.plan?.variables ?? [];
   // By what's linked or made: a Redis link sets no DATABASE_URL.
   const linkedKinds = new Set<string>([...make, ...[...links].map((k) => k.split(":")[0]!)]);
-  const linkedUrls = new Set([...(linkedKinds.has("postgres") ? ["DATABASE_URL", "PGHOST", "PGPORT", "PGUSER", "PGPASSWORD", "PGDATABASE"] : []), ...(linkedKinds.has("redis") ? ["REDIS_URL"] : [])]);
+  const linkedUrls = new Set([...(linkedKinds.has("postgres") ? ["DATABASE_URL", "PGHOST", "PGPORT", "PGUSER", "PGPASSWORD", "PGDATABASE"] : []), ...(linkedKinds.has("redis") ? ["REDIS_URL"] : []), ...(linkedKinds.has("sqlite") ? ["DATABASE_URL", "DATABASE_AUTH_TOKEN"] : []), ...(linkedKinds.has("mysql") ? ["DATABASE_URL"] : [])]);
   const unset = expects.filter((n) => !(n in parsed.vars) && !linkedUrls.has(n));
   // Five fields, or a macro the server reads (`@daily`, `@hourly`…).
   const scheduleOk = kind !== "cron" || schedule.trim().split(/\s+/).length === 5 || /^@(yearly|annually|monthly|weekly|daily|midnight|hourly)$/.test(schedule.trim());

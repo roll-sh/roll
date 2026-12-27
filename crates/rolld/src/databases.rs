@@ -1,0 +1,549 @@
+//! roll sqlite and roll mysql in rolld (docs/databases/README.md): their control planes, their
+//! data planes' listeners, and the one log of this node that both write through.
+//!
+//! On a node of its own the catalogs are SQLite files under `--home`. On a cluster backend they are
+//! in the shared system database (schemas `sqlite` and `mysql`), each database is served by the
+//! holder of its lease, and every listener gets a request there.
+
+use crate::Args;
+use crate::products::{Product, Products};
+use mysql_control::Mysql;
+use mysql_control::cluster::Front;
+use pg_storage::StorageConfig;
+use roll_workspace::{Kind, Workspace};
+use sqlite_control::Sqlite;
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tenant_control::{Catalog, Control, Usage};
+use tenant_log::{Log, LogConfig};
+use tokio::net::TcpListener;
+
+pub struct Databases {
+    log: Arc<Log>,
+    pub sqlite: Option<Arc<Sqlite>>,
+    pub mysql: Option<Arc<Mysql>>,
+    /// rolld's own port of the data API, bound at start, until it's served.
+    pub sqlite_listener: Option<TcpListener>,
+    /// Every connection of roll mysql's.
+    pub mysql_front: Option<Arc<Front>>,
+    /// rolld's own port of MySQL's protocol, bound at start, until it's served.
+    pub mysql_listener: Option<TcpListener>,
+}
+
+/// What the two products may hold of this node's memory, whatever clients ask: up to two fifths of it
+/// for both together, beside what else rolld runs (docs/databases/README.md, "What a node gives away").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Room {
+    /// What rolld holds for roll sqlite's clients: node, owner, database.
+    clients: sqlite_worker::Share,
+    /// SQLite's processes, which are databases in use.
+    workers: sqlite_worker::Share,
+    /// Each of roll sqlite's pages, roll mysql's blocks, and its commits that aren't in tables yet.
+    cache: usize,
+    /// What roll mysql writes tables in: flushes, merges, large transactions.
+    work: usize,
+    /// What roll mysql's connections, sessions and statements hold; past its part a statement goes to disk.
+    mysql: budget::Share,
+    /// Its sessions that sleep.
+    mysql_asleep: budget::Share,
+}
+
+impl Room {
+    fn of(memory_mb: u64) -> Room {
+        let mb = memory_mb as usize;
+        let node = (mb / 12).clamp(256, 1024);
+        let database = (node / 4).max(128);
+        let mysql = (mb / 16).clamp(192, 2048);
+        let mysql_database = (mysql / 8).clamp(96, 192);
+        let asleep = (mb / 64).clamp(32, 512);
+        let workers = (mb / 8 / WORKER_MB).clamp(16, 512);
+        Room {
+            clients: sqlite_worker::Share { node: node << 20, owner: (node / 2).max(database) << 20, database: database << 20 },
+            workers: sqlite_worker::Share { node: workers, owner: (workers / 4).max(4), database: 4 },
+            cache: (mb / 48).clamp(32, 256) << 20,
+            work: (mb / 32).clamp(128, 1024) << 20,
+            mysql: budget::Share { node: mysql << 20, owner: (mysql / 4).max(mysql_database) << 20, database: mysql_database << 20 },
+            mysql_asleep: budget::Share { node: asleep << 20, owner: (asleep / 8).max(8) << 20, database: (asleep / 16).max(8) << 20 },
+        }
+    }
+}
+
+/// What any database of roll mysql may have, however small its account's plan: enough for statements of a few
+/// megabytes, as dumps have them.
+const MYSQL_LEAST: usize = 32 << 20;
+
+/// A node of 8 GB, as its kernel counts it: on less, the parts of a few accounts are most of what there is.
+const LEAST_MB: u64 = 7_000;
+
+fn large_enough(memory_mb: Option<u64>, anyway: bool) -> anyhow::Result<()> {
+    match memory_mb {
+        Some(mb) if mb < LEAST_MB && !anyway => anyhow::bail!("roll sqlite and roll mysql need a node with 8 GB of memory; this one has {mb} MB. ROLL_DATABASES_ON_SMALL_NODES=true (--databases-on-small-nodes) starts them anyway, for trying them out"),
+        Some(mb) if mb < LEAST_MB => tracing::warn!(memory_mb = mb, "roll sqlite and roll mysql on a node with less than 8 GB: a few accounts can use up what it gives them"),
+        _ => {}
+    }
+    Ok(())
+}
+
+/// What a worker of a small database holds that no other shares.
+const WORKER_MB: usize = 8;
+
+/// A product's catalog: a file of this node's, or a schema of the cluster's system database.
+fn catalog(args: &Args, home: &Path, clustered: bool, product: tenant_control::Product) -> anyhow::Result<Catalog> {
+    let db = if clustered {
+        let url = args.code.cluster.system_database.clone().or_else(|| args.code.code_database.clone()).filter(|u| !u.is_empty());
+        let Some(url) = url else {
+            anyhow::bail!("roll {} in a cluster needs the system database (ROLL_SYSTEM_DATABASE): every node must see the same catalog", product.name);
+        };
+        code_sql::Db::connect(&url, product.name, code_sql::PgOptions { max_connections: args.db_budget()?.databases, ca: args.code.code_db_ca.clone(), ..Default::default() })?
+    } else {
+        code_sql::Db::open_sqlite(&home.join(format!("{}.db", product.name)), code_sql::SqliteOptions::default())?
+    };
+    Ok(Catalog::open(db, product)?)
+}
+
+/// The account a project's databases are on the bill of. The operator's are on nobody's.
+fn account_of(ws: &Workspace, project: &str) -> Result<Option<String>, String> {
+    use roll_workspace::orgs::Namespace;
+    Ok(match ws.namespace(project).map_err(|e| e.to_string())? {
+        Namespace::Operator => None,
+        Namespace::Person(a) | Namespace::Org(a) => Some(a),
+    })
+}
+
+fn usage(i: tenant_control::Item) -> roll_billing::Usage {
+    roll_billing::Usage {
+        key: i.key,
+        account: i.account,
+        product: i.product.into(),
+        // (All of its databases together.)
+        resource: i.product.into(),
+        description: i.description,
+        quantity: i.quantity,
+        unit: i.unit.into(),
+        amount_nanos: (i.usd * roll_billing::money::NANOS_PER_USD as f64).round() as i64,
+        asleep_gb_ms: 0,
+        at_ms: i.at_ms,
+        floor: None,
+    }
+}
+
+impl Databases {
+    /// `None` with both products off: then there is no log either.
+    pub async fn start(args: &Args, home: &Path, storage: &StorageConfig, cluster: &Arc<roll_cluster::Cluster>, on: Products) -> anyhow::Result<Option<Databases>> {
+        if !on.on(Product::Sqlite) && !on.on(Product::Mysql) {
+            return Ok(None);
+        }
+        // (`None` where the kernel doesn't say: a developer's machine.)
+        let memory_mb = crate::supervise::total_memory_mb();
+        large_enough(memory_mb, args.databases_on_small_nodes)?;
+        let clustered = cluster.backend_name() != "memory";
+        anyhow::ensure!(!clustered || !matches!(storage, StorageConfig::Local(_)), "roll sqlite and roll mysql in a cluster need S3 (--s3-bucket): the other nodes can't read a local directory");
+        let home = home.join("databases");
+        std::fs::create_dir_all(&home)?;
+        let node = if clustered { cluster.node_id().to_string() } else { args.node.clone() };
+        let log = Log::start(&node, pg_storage::Objects::new(storage)?, LogConfig::default()).await?;
+        let room = Room::of(memory_mb.unwrap_or(16 << 10));
+        let domain = |product: &str| args.edge.enabled.then(|| args.edge.hostnames().product_domain(product));
+        let region = if args.edge.enabled { args.edge.region.as_str() } else { "local" };
+
+        let mut sqlite_listener = None;
+        let sqlite = if on.on(Product::Sqlite) {
+            let catalog = catalog(args, &home, clustered, sqlite_control::PRODUCT)?;
+            let cache = home.join("sqlite-cache");
+            let store = sqlite_store::Store::start(log.clone(), sqlite_store::StoreConfig { memory_bytes: room.cache, disk: Some((cache, args.sqlite_cache_mb << 20)), ..Default::default() })?;
+            let worker = sqlite_worker::Config { workers: room.workers, memory: room.clients, ..sqlite_worker::Config::new(sqlite_worker::Program::this()?) };
+            let address = match domain("sqlite") {
+                Some(d) => sqlite_control::Address::Domain(d),
+                None => sqlite_control::Address::Shared(format!("http://{}:{}", args.public_host, args.sqlite.port())),
+            };
+            sqlite_listener = Some(crate::listen::bind(args.sqlite)?);
+            Some(Sqlite::new(catalog, store, worker, sqlite_control::engine::IDLE, region, address)?)
+        } else {
+            None
+        };
+        let (mut mysql_front, mut mysql_listener) = (None, None);
+        let mysql = if on.on(Product::Mysql) {
+            let catalog = catalog(args, &home, clustered, mysql_control::PRODUCT)?;
+            let usage = Usage::new(catalog.clone());
+            // (Whatever a crash left there is removed at start, or has no name to begin with.)
+            let scratch = home.join("mysql-scratch");
+            std::fs::create_dir_all(&scratch)?;
+            let disk = args.mysql_scratch_mb << 20;
+            let part = |node: u64, of: u64| budget::Share { node: node as usize, owner: (node / of) as usize, database: (node / of) as usize };
+            let work = mysql_engine::Work::new(mysql_engine::WorkOptions {
+                disk: part(disk, 4),
+                statement_memory: (room.mysql.database / 6).min(32 << 20),
+                statement_most: room.mysql.database,
+                statement_disk: disk / 4,
+                ..mysql_engine::WorkOptions::new(&scratch)
+            })?;
+            let options = kv_store::StoreOptions { spill_bytes: disk / 4, spill_bytes_all: disk, cache_bytes: room.cache, memtables_bytes: room.cache / 2, work_bytes: room.work, disk_cache: Some((home.join("mysql-cache"), args.mysql_cache_mb << 20)), spill_dir: Some(home.join("mysql-spill")), ..Default::default() };
+            let store = kv_store::Store::new(log.clone(), options)?;
+            let address = match domain("mysql") {
+                Some(d) => mysql_control::Address::Domain(d),
+                None => mysql_control::Address::Shared { host: args.public_host.clone(), port: args.mysql.port(), tls: false },
+            };
+            // Behind the edge passwords and data only go over TLS.
+            let cfg = mysql_server::Config { domain: domain("mysql"), require_tls: args.edge.enabled, scratch, cursors: part(disk / 2, 8), memory: budget::Budget::for_plans(room.mysql, MYSQL_LEAST), asleep: room.mysql_asleep, ..Default::default() };
+            let users = mysql_control::users::Users::open(catalog.clone(), address.clone())?;
+            let engine = mysql_control::engine::Engine::start(log.clone(), store, work, cfg, catalog.clone(), usage.clone(), users);
+            mysql_front = Some(Front::new(&engine, clustered.then(|| cluster.clone()))?);
+            mysql_listener = Some(crate::listen::bind(args.mysql)?);
+            let mysql = Mysql::new(catalog, usage, log.clone(), engine.clone(), region, address)?;
+            let control = Arc::downgrade(&mysql.control);
+            engine.paid_by(move |id| control.upgrade().map_or_else(|| tenant_control::Payer { account: id.into(), percent: 100 }, |c| c.payer(id)));
+            let control = Arc::downgrade(&mysql.control);
+            engine.rooms(move |account| control.upgrade().map_or_else(Default::default, |c| c.room(account)));
+            Some(mysql)
+        } else {
+            None
+        };
+        let me = Databases { log, sqlite, mysql, sqlite_listener, mysql_front, mysql_listener };
+        if clustered {
+            me.controls().iter().for_each(|(_, c)| c.join(cluster.clone()));
+        }
+        tenant_control::spawn_housekeeping(me.controls().into_iter().map(|(_, c)| c).collect());
+        Ok(Some(me))
+    }
+
+    fn controls(&self) -> Vec<(Kind, Arc<Control>)> {
+        let sqlite = self.sqlite.iter().map(|s| (Kind::Sqlite, s.control.clone()));
+        sqlite.chain(self.mysql.iter().map(|m| (Kind::Mysql, m.control.clone()))).collect()
+    }
+
+    /// Branches are at home in their parents' projects, and a purged database leaves its own.
+    pub fn at_home_in(&self, workspace: &Arc<Workspace>) {
+        for (kind, control) in self.controls() {
+            let follow = branch_follows(workspace.clone(), kind);
+            control.on_branch(Box::new(move |parent, branch| follow(&parent.id, &branch.id)));
+            let ws = workspace.clone();
+            // Those at home in a project, and those on its canvas.
+            control.in_project(Box::new(move |project| {
+                let mut ids = ws.homes_in(project, kind).map_err(|e| e.to_string())?;
+                if let Ok(p) = ws.get(roll_workspace::Scope::All, project) {
+                    ids.extend(p.resources.into_iter().filter(|r| r.kind == kind).map(|r| r.r#ref));
+                }
+                Ok(ids)
+            }));
+            let ws = workspace.clone();
+            control.on_purged(Box::new(move |id| {
+                if let Err(e) = ws.forget_resource(kind, id) {
+                    tracing::warn!(id, error = %e, "taking a purged database off its project failed");
+                }
+            }));
+        }
+    }
+
+    /// The account that pays for a database is its project's: a person, or an org. Its plan says how much
+    /// of a node it may take. Without billing every account has the whole of one account's share.
+    pub fn paid_by(&self, workspace: &Arc<Workspace>, billing: Option<Arc<roll_billing::Billing>>) {
+        for (kind, control) in self.controls() {
+            let (ws, plans) = (workspace.clone(), billing.clone());
+            control.paid_by(Box::new(move |id| {
+                let Some(project) = ws.home_of(kind, id).map_err(|e| e.to_string())? else { return Ok(None) };
+                let Some(account) = account_of(&ws, &project)? else { return Ok(None) };
+                let plan = plans.as_ref().map(|b| b.terms_of(&account).map(|t| t.plan.id)).transpose().map_err(|e| e.to_string())?;
+                Ok(Some(tenant_control::Payer { account, percent: percent_of(plan.as_deref()) }))
+            }));
+            let ws = workspace.clone();
+            control.payers(Box::new(move || {
+                let mut of = HashMap::new();
+                let mut all = HashMap::new();
+                for h in ws.homes(kind).map_err(|e| e.to_string())? {
+                    if !of.contains_key(&h.project) {
+                        of.insert(h.project.clone(), account_of(&ws, &h.project)?);
+                    }
+                    if let Some(account) = &of[&h.project] {
+                        all.insert(h.r#ref, account.clone());
+                    }
+                }
+                Ok(all)
+            }));
+            // One that goes to another project while it sleeps is on the new one's bill from that day.
+            let c = Arc::downgrade(&control);
+            workspace.on_homed(Box::new(move |k, id, _, _| {
+                if k == kind && let Some(c) = c.upgrade() && let Err(e) = c.find_payer(id) {
+                    tracing::warn!(id, error = e, "who pays for a database that moved is found within a day");
+                }
+            }));
+            if let (Some(prices), Some(billing)) = (tenant_control::PRICES, billing.clone()) {
+                control.charges(prices, Box::new(move |items| {
+                    let billing = billing.clone();
+                    Box::pin(async move { billing.record(&items.into_iter().map(usage).collect::<Vec<_>>()).await.map_err(|e| e.to_string()) })
+                }));
+            }
+        }
+    }
+
+    /// What an account may have is its plan's, of each product by itself. Without billing nothing is limited, nor are
+    /// roll's own accounts.
+    pub fn limited_by(&self, workspace: &Arc<Workspace>, billing: Option<Arc<roll_billing::Billing>>) {
+        use tenant_control::{Allowance, For, Limits, PRICES};
+        let Some(billing) = billing else { return };
+        for (kind, control) in self.controls() {
+            let (ws, billing) = (workspace.clone(), billing.clone());
+            let product = control.product();
+            control.allowances(Box::new(move |of| {
+                let project = match of {
+                    For::Project(p) => p.map(str::to_string),
+                    For::Database(id) => ws.home_of(kind, id).map_err(|e| e.to_string())?,
+                    For::Account(_) => None,
+                };
+                let account = match (of, project) {
+                    (For::Account(a), _) => a.to_string(),
+                    (_, None) => return Ok(None),
+                    (_, Some(p)) => match account_of(&ws, &p)? {
+                        None => return Ok(None),
+                        Some(a) => a,
+                    },
+                };
+                let plan = billing.terms_of(&account).map_err(|e| e.to_string())?.plan.id;
+                let limits = if billing.unlimited(&account).map_err(|e| e.to_string())? { None } else { Limits::of(product, &plan) };
+                // (What isn't charged for is under no cap.)
+                let capped = PRICES.is_some() && match billing.check_spend(&account) {
+                    Ok(()) => false,
+                    Err(roll_billing::Error::SpendCap(_)) => true,
+                    Err(e) => return Err(e.to_string()),
+                };
+                Ok(Some(Allowance { account, plan, limits, capped }))
+            }));
+        }
+    }
+
+    /// Tokens and passwords found where anyone reads them stop working.
+    pub fn revoke_leaked(&self, access: &roll_access::Access) {
+        fn said(what: &str, r: tenant_control::Result<Option<String>>) -> Option<String> {
+            match r {
+                Ok(db) => db.map(|db| format!("{what} of {db}")),
+                Err(e) => {
+                    tracing::error!(error = %e, "revoking a leaked credential failed");
+                    None
+                }
+            }
+        }
+        if let Some(s) = self.sqlite.clone() {
+            access.on_leaked(roll_auth::credentials::SQLITE_TOKEN_PREFIX, move |secret, _| said("a roll sqlite token", s.tokens().revoke_leaked(secret)));
+        }
+        if let Some(m) = self.mysql.clone() {
+            access.on_leaked(roll_auth::credentials::MYSQL_PASSWORD_PREFIX, move |secret, _| said("a roll mysql user's password", m.revoke_leaked(secret)));
+        }
+    }
+
+    /// `/v1/sqlite` and `/v1/mysql`.
+    pub fn routes(&self) -> axum::Router {
+        let mut r = axum::Router::new();
+        if let Some(s) = &self.sqlite {
+            r = r.merge(sqlite_control::api::router(s.clone()));
+        }
+        if let Some(m) = &self.mysql {
+            r = r.merge(mysql_control::api::router(m.clone()));
+        }
+        r
+    }
+
+    /// roll sqlite's data API, for any database.
+    pub fn sqlite_data(&self) -> Option<axum::Router> {
+        self.sqlite.clone().map(sqlite_control::data::router)
+    }
+
+    /// What other nodes forward here (their databases are open on this one).
+    pub fn internal(&self, router: axum::Router) -> axum::Router {
+        let mut router = router;
+        if let Some(s) = self.sqlite.as_ref().filter(|s| s.control.cluster().is_some()) {
+            router = router.merge(sqlite_control::data::internal_router(s.clone()));
+        }
+        if let Some(m) = self.mysql.as_ref().filter(|m| m.control.cluster().is_some()) {
+            router = router.merge(mysql_control::api::internal_router(m.clone()));
+        }
+        router
+    }
+
+    /// While rolld's API finishes its requests: a client whose socket just breaks can't know whether its last
+    /// commit was stored, and some send it again.
+    pub async fn drain(&self, most: Duration) {
+        if let Some(s) = &self.sqlite
+            && tokio::time::timeout(most, s.drain()).await.is_err()
+        {
+            tracing::warn!(most_s = most.as_secs(), "roll sqlite: statements over WebSockets are cut: they take longer than this node has to stop");
+        }
+    }
+
+    /// What whoever runs roll has to hear of (docs/databases/README.md, "What to watch"). Asks the catalog.
+    pub fn signals(&self) -> impl Fn() -> crate::logs::DatabaseSignals + Send + Sync + 'static {
+        let (log, controls) = (self.log.clone(), self.controls());
+        move || crate::logs::DatabaseSignals {
+            store_wait: log.waiting_for().unwrap_or_default(),
+            garbage_stopped_ms: controls.iter().filter_map(|(_, c)| c.catalog.garbage_stopped_ms().ok().flatten()).min(),
+        }
+    }
+
+    /// Stores what is left to store, within `limit`. What databases acknowledged is stored already.
+    pub async fn shutdown(&self, limit: Duration) -> anyhow::Result<()> {
+        // Connections end and databases are let go, which their counts are of. A statement that still
+        // runs doesn't take the time those counts and the log need: letting go runs on beside them.
+        if let Some(f) = self.mysql_front.clone() {
+            let ends = tokio::spawn(async move { f.shutdown().await });
+            if tokio::time::timeout(limit.saturating_sub(LAST), ends).await.is_err() {
+                tracing::warn!("mysql: some connections still run at shutdown; they end with the process");
+            }
+        }
+        for (_, c) in self.controls() {
+            c.shutdown().await;
+        }
+        self.log.flush().await?;
+        Ok(())
+    }
+}
+
+/// How much of what one account may have of a node a plan gives.
+fn percent_of(plan: Option<&str>) -> u8 {
+    match plan {
+        Some("free") => 25,
+        Some("pro") => 50,
+        _ => 100,
+    }
+}
+
+/// What [`Databases::shutdown`] keeps of its time for the counts and the log.
+const LAST: Duration = Duration::from_secs(4);
+
+/// How long a client may take to send a request's headers.
+const HEADERS: Duration = Duration::from_secs(30);
+/// Connections from one network that haven't shown a token yet.
+const STRANGERS: usize = 64;
+
+/// Serve roll sqlite's data API on rolld's own port, for good. A connection counts for its network until
+/// a request on it had a token that opens something.
+pub async fn serve_data(listener: TcpListener, data: axum::Router) -> anyhow::Result<()> {
+    use axum::http::{Request, StatusCode};
+    use hyper_util::rt::{TokioIo, TokioTimer};
+    use tower::ServiceExt;
+    let strangers = Arc::new(Strangers::default());
+    loop {
+        let (socket, peer) = match listener.accept().await {
+            Ok(a) => a,
+            Err(e) => {
+                // Out of file descriptors, most likely.
+                tracing::warn!(error = %e, "sqlite: accept failed");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let Some(place) = strangers.enter(peer.ip()) else { continue };
+        let _ = socket.set_nodelay(true);
+        let (data, place) = (data.clone(), Arc::new(Mutex::new(Some(place))));
+        tokio::spawn(async move {
+            let service = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+                let (data, place) = (data.clone(), place.clone());
+                async move {
+                    let token = roll_auth::bearer(req.headers()).is_some();
+                    let answer = data.oneshot(req.map(axum::body::Body::new)).await?;
+                    if token && answer.status() != StatusCode::UNAUTHORIZED {
+                        place.lock().unwrap().take();
+                    }
+                    Ok::<_, std::convert::Infallible>(answer)
+                }
+            });
+            let served = hyper::server::conn::http1::Builder::new().timer(TokioTimer::new()).header_read_timeout(HEADERS).serve_connection(TokioIo::new(socket), service).with_upgrades();
+            if let Err(e) = served.await {
+                tracing::debug!(%peer, error = %e, "sqlite: a connection ended");
+            }
+        });
+    }
+}
+
+/// How many connections each network has among those nobody knows.
+#[derive(Default)]
+struct Strangers(Mutex<HashMap<IpAddr, usize>>);
+
+struct Place {
+    of: Arc<Strangers>,
+    network: IpAddr,
+}
+
+impl Strangers {
+    fn enter(self: &Arc<Self>, from: IpAddr) -> Option<Place> {
+        // Whoever has an IPv6 address has the whole /64.
+        let network = match from.to_canonical() {
+            IpAddr::V6(a) => IpAddr::V6((u128::from(a) >> 64 << 64).into()),
+            v4 => v4,
+        };
+        let mut all = self.0.lock().unwrap();
+        let n = all.entry(network).or_default();
+        if *n >= STRANGERS {
+            return None;
+        }
+        *n += 1;
+        Some(Place { of: self.clone(), network })
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut all = self.of.0.lock().unwrap();
+        if let Some(n) = all.get_mut(&self.network) {
+            *n -= 1;
+            if *n == 0 {
+                all.remove(&self.network);
+            }
+        }
+    }
+}
+
+/// Puts a branch at home in its parent's workspace project: a copy of the project's data is the
+/// project's (docs/members.md, "The canvas rule"). Its home only, not the canvas: previews and
+/// environments with data of their own make branches all day, and the home is what people's rules
+/// read. An error undoes the branch.
+pub fn branch_follows(ws: Arc<Workspace>, kind: Kind) -> impl Fn(&str, &str) -> Result<(), String> + Send + Sync {
+    move |parent, branch| {
+        let home = || -> roll_workspace::Result<()> {
+            let Some(project) = ws.home_of(kind, parent)? else { return Ok(()) };
+            ws.set_home(&roll_workspace::Actor::operator(), &project, kind, branch, true)?;
+            match ws.home_of(kind, branch)? {
+                Some(p) if p == project => Ok(()),
+                other => Err(roll_workspace::Error::Conflict(format!("its home is {other:?}, not {project}"))),
+            }
+        };
+        match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+            Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(home),
+            _ => home(),
+        }
+        .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_network_has_so_many_connections_nobody_knows() {
+        let all = Arc::new(Strangers::default());
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let mut held: Vec<Place> = (0..STRANGERS).map(|i| all.enter(ip(&format!("2001:db8::{i:x}"))).unwrap()).collect();
+        assert!(all.enter(ip("2001:db8::ffff:1")).is_none(), "the same /64");
+        assert!(all.enter(ip("2001:db8:0:1::1")).is_some() && all.enter(ip("10.0.0.1")).is_some());
+        held.pop();
+        assert!(all.enter(ip("2001:db8::ffff:1")).is_some());
+        drop(held);
+        assert!(all.0.lock().unwrap().is_empty());
+    }
+
+    /// Both products' worst case beside everything else rolld runs, on the fleet's nodes and larger ones.
+    #[test]
+    fn what_a_node_gives_away_fits_it() {
+        for mb in [3_800, 8_000, 16_000, 64_000] {
+            let r = Room::of(mb);
+            let all = (r.clients.node >> 20) + r.workers.node * WORKER_MB + 3 * (r.cache >> 20) + (r.work >> 20) * 3 / 2 + (r.mysql.node >> 20) + (r.mysql_asleep.node >> 20);
+            assert!(all as u64 <= mb * 40 / 100, "{all} MB of {mb}");
+            assert!(r.mysql.database >= 96 << 20 && r.mysql.owner >= r.mysql.database && r.mysql.node >= 2 * r.mysql.owner);
+            assert!(mb < LEAST_MB || r.mysql.owner > r.mysql.database, "a plan's part is one of the owner's");
+            assert_eq!(large_enough(Some(mb), false).is_ok(), mb > 7_500);
+            // The largest request there is, with its values and its answer.
+            assert!(r.clients.database >= 128 << 20 && r.clients.owner >= r.clients.database && r.clients.node >= r.clients.owner);
+        }
+    }
+}

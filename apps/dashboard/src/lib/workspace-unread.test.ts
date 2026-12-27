@@ -2,7 +2,7 @@ import { expect, it, vi } from "vitest";
 import { RESOURCE_KINDS } from "./workspace-api";
 import { loadInventory, missing } from "./workspace-resources";
 
-const every = ["postgres", "redis", "streams", "storage", "nosql", "search", "queues", "tasks", "code", "apps"];
+const every = ["postgres", "redis", "sqlite", "mysql", "streams", "storage", "nosql", "search", "queues", "tasks", "code", "apps"];
 /** What its card says, for every kind, where these products are on and each list answers so. */
 async function said(products: string[], status: number, body: unknown = { error: "no" }) {
   vi.stubGlobal("fetch", async (url: string) => (String(url).endsWith("/v1/info") ? Response.json({ products }) : Response.json(body, { status })));

@@ -267,6 +267,8 @@ const SECRET_PREFIXES: &[(&str, usize, bool)] = &[
     ("rlh_", 8, false),
     ("rgk_", 8, false),
     ("rgl_", 8, false),
+    ("rlsq_", 8, false),
+    ("rlmy_", 8, false),
     ("ghp_", 8, false),
     ("gho_", 8, false),
     ("ghu_", 8, false),

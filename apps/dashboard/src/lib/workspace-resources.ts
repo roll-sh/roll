@@ -10,7 +10,6 @@ import { appLogo } from "./app-logo";
 import type { Logo } from "./logos";
 import { mcpLogo } from "./mcp-logo";
 import type { Look } from "./look";
-import { holdsPassword } from "./new-password";
 import { resourceKey } from "./resource-key";
 import type { Upstream } from "./mcp-gateway-api";
 import { standingOf, upstreamsApi } from "./mcp-upstreams";
@@ -73,6 +72,8 @@ export interface ResourceView {
   builds?: string;
   /** An app: what it's linked to, as `kind:ref`. */
   uses?: string[];
+  /** A serverless database: when it was last used (unix ms), null for never. */
+  used?: number | null;
   /** What's stored in it, in bytes, while its product says. */
   bytes?: number | null;
   /** How to reach it, secrets masked. */
@@ -98,6 +99,8 @@ export interface ResourceView {
 export const KIND_LABEL: Record<ResourceKind, string> = {
   postgres: "Postgres",
   redis: "Redis",
+  sqlite: "SQLite",
+  mysql: "MySQL",
   stream: "Stream",
   bucket: "Bucket",
   nosql: "NoSQL",
@@ -113,6 +116,8 @@ export const KIND_LABEL: Record<ResourceKind, string> = {
 export const KIND_PRODUCT: Record<ResourceKind, Product | "mcp"> = {
   postgres: "postgres",
   redis: "redis",
+  sqlite: "sqlite",
+  mysql: "mysql",
   stream: "streams",
   bucket: "storage",
   nosql: "nosql",
@@ -474,7 +479,7 @@ export function tasksServer({ id, name, path, parent }: TasksServer): ResourceVi
  *  Who may see a repository is said in the repository itself. */
 export function missing(p: { kind: ResourceKind; ref: string; home?: PlacedResource["home"] }, { refused, unread, off, coming }: { [k in "refused" | "unread" | "off" | "coming"]?: ReadonlySet<ResourceKind> }, last?: string, admin?: boolean): ResourceView {
   // Most products call theirs by an id, and nobody knows one by that.
-  const name = last ?? ((p.kind === "queue" ? /^vh_[0-9a-f]{20}$/ : p.kind === "nosql" ? /^n[0-9a-z]{11}$/ : p.kind === "tasks" ? /^(default$|[a-z]{2,5}_)/ : /^[a-z]{2,5}_/).test(p.ref) && !["bucket", "repo"].includes(p.kind) ? KIND_LABEL[p.kind] : (p.ref.split("/").pop() ?? p.ref));
+  const name = last ?? ((p.kind === "queue" ? /^vh_[0-9a-f]{20}$/ : p.kind === "nosql" ? /^n[0-9a-z]{11}$/ : p.kind === "sqlite" || p.kind === "mysql" ? /^(sq|my)-[0-9a-z]{12}$/ : p.kind === "tasks" ? /^(default$|[a-z]{2,5}_)/ : /^[a-z]{2,5}_/).test(p.ref) && !["bucket", "repo"].includes(p.kind) ? KIND_LABEL[p.kind] : (p.ref.split("/").pop() ?? p.ref));
   if (off?.has(p.kind)) return { kind: p.kind, ref: p.ref, name, sub: `This roll doesn't run ${productName(KIND_PRODUCT[p.kind])}`, state: "off", stateLabel: "Switched off", meta: "", stats: [], facts: [] };
   // Its product hasn't answered yet, so it says nothing. The line under its name keeps its place.
   if (coming?.has(p.kind)) return { kind: p.kind, ref: p.ref, name, sub: "\u00a0", state: "idle", stateLabel: "", meta: "", stats: [], facts: [] };
@@ -531,6 +536,10 @@ function readList(k: ResourceKind): Promise<ResourceView[]> {
       return api.projects().then((l) => l.map(pg));
     case "redis":
       return redisDatabasesApi.list().then((l) => l.map(redis));
+    case "sqlite":
+    case "mysql":
+      // Only a roll that runs them loads it.
+      return import("./serverless-databases").then((m) => m.serverlessViews(k));
     case "stream":
       return streams.list().then((l) => l.map(stream));
     case "bucket":
@@ -675,11 +684,13 @@ export function resourcesByProduct(inv: Inventory): Record<string, { id: string;
 }
 
 /** What a new project can start with, in Add's order; `service` is the person's own code, which Add asks for. */
-export const CREATABLE: ResourceKind[] = ["service", "postgres", "redis", "bucket", "queue", "stream", "search", "nosql", "tasks"];
+export const CREATABLE: ResourceKind[] = ["service", "postgres", "redis", "sqlite", "mysql", "bucket", "queue", "stream", "search", "nosql", "tasks"];
 
 export const KIND_BLURB: Record<ResourceKind, string> = {
   postgres: "A database you can branch",
   redis: "Cache, queues, pub/sub",
+  sqlite: "Small databases, as many as you like",
+  mysql: "Any MySQL client connects",
   nosql: "ScyllaDB / Cassandra",
   search: "Elasticsearch-compatible",
   stream: "Kafka-compatible topics",
@@ -693,7 +704,7 @@ export const KIND_BLURB: Record<ResourceKind, string> = {
 
 /** What a new resource of `kind` would be called in `project` (unique among `taken`). */
 export function suggestName(kind: ResourceKind, project: string, taken: Set<string>) {
-  const base = `${project}-${{ postgres: "db", redis: "cache", nosql: "nosql", search: "search", stream: "events", bucket: "files", queue: "jobs", tasks: "tasks", repo: "repo", service: "web", mcp_upstream: "mcp" }[kind]}`;
+  const base = `${project}-${{ postgres: "db", redis: "cache", sqlite: "sqlite", mysql: "mysql", nosql: "nosql", search: "search", stream: "events", bucket: "files", queue: "jobs", tasks: "tasks", repo: "repo", service: "web", mcp_upstream: "mcp" }[kind]}`;
   return taken.has(base) ? nextName(base, taken) : base;
 }
 /** The next one like it that's free: `shop-cache-3` after `shop-cache-2`. */
@@ -707,45 +718,6 @@ export type Like = { backups?: false; pg_version?: number; dialect?: NosqlDb["di
 
 /** What a create answers when the thing was made and couldn't be put in its project: why, in a sentence. */
 export const outsideWhy = (answer: object) => (answer as { workspace_error?: string }).workspace_error?.replace(/^(created|restored), but not put in the workspace project: /, "");
-
-/** Creates the resource in its product: its ref, and why it isn't in the project where rolld says so. `projectId`: the
- * project it's made in, which every product is told: a member's role there decides, and its people get in. */
-export async function createResource(kind: ResourceKind, name: string, projectId?: string, { pg_version, queue_type, backups, ...nosql }: Like = {}): Promise<{ ref: string; outside?: string }> {
-  const is = (ref: string, answer: object) => ({ ref, outside: outsideWhy(answer) });
-  const id = <T extends { id: string }>(made: T) => is(made.id, made);
-  switch (kind) {
-    case "postgres":
-      return id(await api.createProject(name, pg_version, projectId));
-    case "redis":
-      return id(await redisDatabasesApi.create(name, {}, projectId));
-    case "stream":
-      return id(await streams.create(name, projectId));
-    case "bucket": {
-      const made = await bucketsApi.createBucket(name, {}, projectId);
-      return is(made.name, made);
-    }
-    case "nosql":
-      return id(await nosqlDatabasesApi.create({ name, ...nosql }, projectId));
-    case "search": {
-      const hold = holdsPassword();
-      const made = await clustersApi.create(name, backups === false ? { backups } : {}, projectId);
-      hold(made.id, made.password);
-      return id(made);
-    }
-    case "queue": {
-      const made = await qapi.createVhost({ name, default_queue_type: queue_type }, projectId);
-      return is(made.ref ?? made.name, made);
-    }
-    case "tasks":
-      return id(await tasksServersApi.create(name, projectId));
-    case "repo":
-      throw new Error("A repository is added with its own sheet: Add, then Repository.");
-    case "service":
-      throw new Error("A service needs a source: make it with New service.");
-    case "mcp_upstream":
-      throw new Error("An MCP server is registered with its own form: Add, then MCP server.");
-  }
-}
 
 // ── this month's spend ──
 
@@ -833,6 +805,10 @@ export async function spentThisMonth(kind: ResourceKind, ref: string, m: Month, 
       return billed(`/v1/projects/${encodeURIComponent(ref)}`, async () => (await api.usage(ref, days)).total_usd, older);
     case "redis":
       return { usd: (await redisDatabasesApi.usage(ref, days)).cost.total_usd };
+    case "sqlite":
+    case "mysql":
+      // (Nothing is charged for them while they have no prices.)
+      return { usd: (await (await import("./serverless-databases")).serverlessApi.usage(kind, ref, days)).cost?.total_usd ?? 0 };
     case "nosql":
       return { usd: (await nosqlDatabasesApi.usage(ref, days)).cost.total_usd };
     case "search":

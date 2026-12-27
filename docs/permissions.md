@@ -521,7 +521,7 @@ type Selector =
 
 type Product = "workspace" | "postgres" | "redis" | "storage" | "streams" | "nosql" | "queues"
   | "tasks" | "code" | "agents" | "secrets" | "apps" | "previews" | "search" | "observability"
-  | "access" | "mcp";
+  | "access" | "mcp" | "sqlite" | "mysql";
 type Action = "read" | "write" | "delete" | "reveal" | "deploy" | "admin" | "scan";
 ```
 
@@ -832,6 +832,11 @@ first, so they can't hide what runs, and anything that makes or changes credenti
   (`EVAL`, `FCALL`, `FUNCTION`, `SCRIPT`) are `delete`; the server's own, Redis's `@dangerous`
   category (`ACL`, `CONFIG`, `MONITOR` and `SYNC`, which stream everyone's commands and data,
   `CLIENT`, `SLOWLOG`, `BGSAVE`, `CLUSTER`, `RESTORE` and the like), are `admin`; the rest `write`.
+- roll sqlite and roll mysql SQL: `read_only: true` is `read` (the database itself refuses to
+  write); a statement with the word `DROP` anywhere in it is `delete`, and for MySQL `TRUNCATE`,
+  `PREPARE`, `EXECUTE`, `CALL` or a comment it runs (`/*!`) too, and needs `write` beside it; the rest `write`. Making or changing
+  MySQL's users and their privileges is `admin` too, which the database asks for itself (SQLite has
+  none). A token or user with full access needs `write` beside `reveal` to make.
 - NoSQL CQL: `SELECT` is `read`, `DROP` and `TRUNCATE` are `delete`, the rest `write`; making or
   reading its roles is `admin`.
 - roll code: creating a repo is `write`, but connecting a GitHub repository (`source: {github}`)
@@ -890,7 +895,7 @@ first, so they can't hide what runs, and anything that makes or changes credenti
 - Linking another resource to an apps service (`PUT …/services/{id}/links/{kind}/{ref}`, or
   `links` in a new service's body) puts its address and password in the service's variables, where
   the service's code reads them: it also needs `reveal` on each linked resource (a `postgres` link
-  on that Postgres project, `redis` on that database, `bucket`, `stream`, `queue`, `nosql` likewise;
+  on that Postgres project, `redis` on that database, `bucket`, `stream`, `queue`, `nosql`, `sqlite`, `mysql` likewise;
   a kind roll doesn't know is refused). A worker scaled on a stream group's lag (`run.scale.stream`
   in a new service or a `PATCH`) has apps read that stream for it: `read` on it too. So does a roll
   code repo apps reads for the caller: a plan or an import of `repo`, a service built from

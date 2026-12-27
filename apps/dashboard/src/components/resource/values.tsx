@@ -21,7 +21,7 @@ import "./values-list.css";
 export { useCovered };
 
 /** What's kept on the canvas and can give a secret its value. */
-const placed: readonly string[] = ["postgres", "redis", "bucket", "queue", "stream", "search", "nosql", "tasks", "service"] satisfies ResourceKind[];
+const placed: readonly string[] = ["postgres", "redis", "bucket", "queue", "stream", "search", "nosql", "tasks", "service", "sqlite", "mysql"] satisfies ResourceKind[];
 /** What else can, by what it is. */
 const others: Record<string, string> = {
   rotator: "Your own rotator",

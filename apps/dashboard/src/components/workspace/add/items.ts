@@ -78,10 +78,12 @@ export function unique(name: string, taken: ReadonlySet<string>) {
 
 /** In the order they're reached for. */
 export type Tile = Exclude<ResourceKind, "service"> | "secrets" | "function";
-export const TILES: readonly Tile[] = ["postgres", "redis", "bucket", "queue", "stream", "search", "nosql", "tasks", "secrets", "function", "repo", "mcp_upstream"];
+export const TILES: readonly Tile[] = ["postgres", "redis", "sqlite", "mysql", "bucket", "queue", "stream", "search", "nosql", "tasks", "secrets", "function", "repo", "mcp_upstream"];
 const said: Record<Tile, [title: string, sub: string, words: string]> = {
   postgres: ["Postgres", "Database", "postgresql database sql pg db relational"],
   redis: ["Redis", "Cache", "valkey cache database db key value"],
+  sqlite: ["SQLite", "Small databases", "sqlite libsql turso d1 database sql db file edge"],
+  mysql: ["MySQL", "Database", "mysql mariadb planetscale database sql db relational"],
   bucket: ["Bucket", "File storage", "s3 storage files uploads objects"],
   queue: ["Queue", "Messages, RabbitMQ compatible", "rabbitmq amqp messages jobs"],
   stream: ["Stream", "Events, Kafka compatible", "kafka events topics"],
@@ -242,7 +244,7 @@ export type Held = { name: string; item?: Item; given?: readonly Given[]; /** Li
 const configs = /^(render\.ya?ml|fly\.toml|railway\.(json|toml)|app\.json|roll\.toml|(docker-)?compose[\w.-]*\.ya?ml)$/i;
 /** A connection string goes by the name everybody's code reads it under. */
 const uris: readonly [RegExp, string][] = [
-  [/^(postgres(ql)?|mysql):/, "DATABASE_URL"],
+  [/^(postgres(ql)?|mysql|libsql):/, "DATABASE_URL"],
   [/^rediss?:/, "REDIS_URL"],
   [/^amqps?:/, "AMQP_URL"],
   [/^mongodb(\+srv)?:/, "MONGODB_URL"],
@@ -333,11 +335,14 @@ export function find(typed: string, { tiles, asks, takes, own, code, templates, 
   return /^[a-z0-9][a-z0-9._-]+$/.test(text) && templates ? [guessed(text)] : [];
 }
 
+/** Not released: where one is off nothing says that it's coming (docs/databases/switching-on.md). */
+const UNRELEASED: ReadonlySet<Tile> = new Set<Tile>(["sqlite", "mysql"]);
+
 /** Of what's asked for by name and this rolld doesn't run, what it's called. */
 export function absent(typed: string, off: ReadonlySet<ResourceKind> = new Set()): string | undefined {
   const [word] = typed.trim().toLowerCase().split(/[\s:]/);
   if (word.length < 3) return;
-  const tile = TILES.find((t) => off.has(t as ResourceKind) && score(tileItem(t, false), word) >= 2);
+  const tile = TILES.find((t) => off.has(t as ResourceKind) && !UNRELEASED.has(t) && score(tileItem(t, false), word) >= 2);
   return tile ? said[tile][0] : off.has("service") && (appWords.includes(word) || /^(functions?|templates?|docker|images?)$/.test(word)) ? "apps" : undefined;
 }
 

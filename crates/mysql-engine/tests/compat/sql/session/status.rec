@@ -1,0 +1,121 @@
+>>> b8fd4e63 s1 SHOW STATUS LIKE 'Threads_connected'
+# Variable_name var_string(256) charset 255 not_null no_default_value from performance_schema.session_status
+# Value var_string(4096) charset 255 from performance_schema.session_status
+  = Variable_name | Value
+  Threads_connected | 1
+  rows 1
+>>> 0114a5b5 s1 SHOW GLOBAL STATUS LIKE 'uptime'
+# Variable_name var_string(256) charset 255 not_null no_default_value from performance_schema.global_status
+# Value var_string(4096) charset 255 from performance_schema.global_status
+  = Variable_name | Value
+  Uptime | *
+  rows 1
+>>> 7f6389d9 s1 SHOW SESSION STATUS WHERE Variable_name IN ('Questions', 'Com_select', 'Uptime', 'Connections', 'Byt
+# Variable_name var_string(256) charset 255 not_null no_default_value from performance_schema.session_status
+# Value var_string(4096) charset 255 from performance_schema.session_status
+  = Variable_name | Value
+  Aborted_connects | *
+  Bytes_sent | *
+  Com_select | *
+  Connections | *
+  Last_query_cost | *
+  Max_used_connections | *
+  Questions | *
+  Slow_queries | *
+  Ssl_cipher | *
+  Ssl_version | *
+  Uptime | *
+  rows 11
+>>> 1ed4fd1e s1 SHOW STATUS LIKE 'nothing%'
+# Variable_name var_string(256) charset 255 not_null no_default_value from performance_schema.session_status
+# Value var_string(4096) charset 255 from performance_schema.session_status
+  = Variable_name | Value
+  rows 0
+>>> 5c68f13a s1 SELECT * FROM performance_schema.session_status WHERE VARIABLE_NAME IN ('Questions', 'Threads_connec
+# VARIABLE_NAME var_string(256) charset 255 not_null pri_key no_default_value part_key from performance_schema.session_status
+# VARIABLE_VALUE var_string(4096) charset 255 from performance_schema.session_status
+  = VARIABLE_NAME | VARIABLE_VALUE
+  Questions | *
+  Threads_connected | *
+  Uptime | *
+  rows 3
+>>> 54cfb375 s1 SELECT * FROM performance_schema.global_status WHERE VARIABLE_NAME IN ('Questions', 'Threads_connect
+# VARIABLE_NAME var_string(256) charset 255 not_null pri_key no_default_value part_key from performance_schema.global_status
+# VARIABLE_VALUE var_string(4096) charset 255 from performance_schema.global_status
+  = VARIABLE_NAME | VARIABLE_VALUE
+  Questions | *
+  Threads_connected | *
+  Uptime | *
+  rows 3
+>>> bbb39f50 s1 FLUSH STATUS
+  ok 0
+>>> 7fc6b42d s1 SELECT * FROM performance_schema.session_connect_attrs WHERE ATTR_NAME = '_client_name'
+# PROCESSLIST_ID longlong(20) charset 63 not_null pri_key unsigned no_default_value part_key from performance_schema.session_connect_attrs
+# ATTR_NAME var_string(128) charset 255 not_null pri_key binary no_default_value part_key from performance_schema.session_connect_attrs
+# ATTR_VALUE var_string(4096) charset 255 binary from performance_schema.session_connect_attrs
+# ORDINAL_POSITION long(11) charset 63 from performance_schema.session_connect_attrs
+  = PROCESSLIST_ID | ATTR_NAME | ATTR_VALUE | ORDINAL_POSITION
+  rows 0
+>>> f0c5a1df s1 SELECT * FROM performance_schema.session_account_connect_attrs WHERE ATTR_NAME = '_client_name' AND 
+# PROCESSLIST_ID longlong(20) charset 63 not_null pri_key unsigned no_default_value part_key from performance_schema.session_account_connect_attrs
+# ATTR_NAME var_string(128) charset 255 not_null pri_key binary no_default_value part_key from performance_schema.session_account_connect_attrs
+# ATTR_VALUE var_string(4096) charset 255 binary from performance_schema.session_account_connect_attrs
+# ORDINAL_POSITION long(11) charset 63 from performance_schema.session_account_connect_attrs
+  = PROCESSLIST_ID | ATTR_NAME | ATTR_VALUE | ORDINAL_POSITION
+  rows 0
+>>> c18629b2 s1 CREATE TABLE t (at TIMESTAMP NULL, d DATETIME)
+  ok 0
+>>> 09702830 s1 SET time_zone = '+00:00'
+  ok 0
+>>> 4f85a904 s1 INSERT INTO t VALUES ('2026-06-01 12:00:00', '2026-06-01 12:00:00')
+  ok 1
+>>> 8a2f5866 s1 SET time_zone = '+05:30'
+  ok 0
+>>> afc3e58a s1 SELECT at, d, UNIX_TIMESTAMP(at), at = '2026-06-01 17:30:00', CONCAT(at) FROM t
+# at timestamp(19) charset 63 binary from test.t
+# d datetime(19) charset 63 binary from test.t
+# UNIX_TIMESTAMP(at) longlong(21) charset 63 binary
+# at = '2026-06-01 17:30:00' longlong(1) charset 63 binary
+# CONCAT(at) var_string(76,31) charset 255
+  = at | d | UNIX_TIMESTAMP(at) | at = '2026-06-01 17:30:00' | CONCAT(at)
+  2026-06-01 17:30:00 | 2026-06-01 12:00:00 | 1780315200 | 1 | 2026-06-01 17:30:00
+  rows 1
+>>> 0a7029c3 s1 SET time_zone = '+00:00'
+  ok 0
+>>> a744bffe s1 SELECT * FROM t
+# at timestamp(19) charset 63 binary from test.t
+# d datetime(19) charset 63 binary from test.t
+  = at | d
+  2026-06-01 12:00:00 | 2026-06-01 12:00:00
+  rows 1
+>>> fb71eeb5 s1 SET time_zone = 'nowhere'
+  error 1298 HY000 Unknown or incorrect time zone: 'nowhere'
+>>> 95ca2a2a s1 SELECT @@time_zone, @@session.time_zone = @@global.time_zone
+# @@time_zone var_string(87380,31) charset 255
+# @@session.time_zone = @@global.time_zone longlong(1) charset 63 binary
+  = @@time_zone | @@session.time_zone = @@global.time_zone
+  +00:00 | 0
+  rows 1
+>>> e34daf70 s1 LOCK TABLES t READ
+  ok 0
+>>> 39fbcc45 s1 SELECT GET_LOCK('l', 0)
+# GET_LOCK('l', 0) longlong(1) charset 63 binary
+  = GET_LOCK('l', 0)
+  1
+  rows 1
+>>> 0cce450d s1 SELECT * FROM performance_schema.metadata_locks WHERE OBJECT_TYPE IN ('TABLE', 'USER LEVEL LOCK') AN
+# OBJECT_TYPE var_string(256) charset 255 not_null multiple_key no_default_value part_key from performance_schema.metadata_locks
+# OBJECT_SCHEMA var_string(256) charset 255 part_key from performance_schema.metadata_locks
+# OBJECT_NAME var_string(256) charset 255 part_key from performance_schema.metadata_locks
+# COLUMN_NAME var_string(256) charset 255 part_key from performance_schema.metadata_locks
+# OBJECT_INSTANCE_BEGIN longlong(20) charset 63 not_null pri_key unsigned no_default_value part_key from performance_schema.metadata_locks
+# LOCK_TYPE var_string(128) charset 255 not_null no_default_value from performance_schema.metadata_locks
+# LOCK_DURATION var_string(128) charset 255 not_null no_default_value from performance_schema.metadata_locks
+# LOCK_STATUS var_string(128) charset 255 not_null no_default_value from performance_schema.metadata_locks
+# SOURCE var_string(256) charset 255 from performance_schema.metadata_locks
+# OWNER_THREAD_ID longlong(20) charset 63 multiple_key unsigned part_key from performance_schema.metadata_locks
+# OWNER_EVENT_ID longlong(20) charset 63 unsigned part_key from performance_schema.metadata_locks
+  = OBJECT_TYPE | OBJECT_SCHEMA | OBJECT_NAME | COLUMN_NAME | OBJECT_INSTANCE_BEGIN | LOCK_TYPE | LOCK_DURATION | LOCK_STATUS | SOURCE | OWNER_THREAD_ID | OWNER_EVENT_ID
+  TABLE | test | t | \N | * | SHARED_READ_ONLY | TRANSACTION | GRANTED | * | * | *
+  USER LEVEL LOCK | \N | l | \N | * | EXCLUSIVE | EXPLICIT | GRANTED | * | * | *
+  rows 2

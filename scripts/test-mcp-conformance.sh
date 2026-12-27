@@ -68,7 +68,7 @@ unset ROLL_ADMIN_TOKEN
 export ROLL_SECRET_KEY=$(head -c 32 /dev/urandom | base64)
 L=127.0.0.1
 flags=(--home "$home/rolld" --addr-file "$home/addrs.json")
-for name in api proxy redis redis-http kafka s3 storage-api queues-amqp queues-stomp queues-mqtt queues-stream nosql-cql \
+for name in api proxy redis redis-http sqlite mysql kafka s3 storage-api queues-amqp queues-stomp queues-mqtt queues-stream nosql-cql \
   queues-management queues-web-stomp queues-web-mqtt queues-http nosql-cql-shard-aware nosql-alternator nosql-rest \
   previews-smtp apps-listen search-http; do
   flags+=(--$name $L:0)

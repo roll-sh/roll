@@ -1,0 +1,179 @@
+>>> 9978faf3 s1 CREATE TABLE w (id INT PRIMARY KEY, a INT UNIQUE, b INT, c VARCHAR(10))
+  ok 0
+>>> d4fac048 s1 CREATE TABLE src (id INT, a INT, KEY (id))
+  ok 0
+>>> 6cca1db8 s1 INSERT INTO src VALUES (1, 10), (2, 20), (2, 21), (3, NULL)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 5e392cb5 s1 INSERT INTO w (id, a) SELECT id, a FROM src
+  error 1062 23000 Duplicate entry '2' for key 'w.PRIMARY'
+>>> 3dc49796 s1 INSERT IGNORE INTO w (id, a) SELECT id, a FROM src ORDER BY id, a
+  ok 3 Records: 4  Duplicates: 1  Warnings: 1
+  warning 1062 Duplicate entry '2' for key 'w.PRIMARY'
+>>> e0f5381d s1 SELECT * FROM w ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# a long(11) charset 63 unique_key part_key from test.w
+# b long(11) charset 63 from test.w
+# c var_string(40) charset 255 from test.w
+  = id | a | b | c
+  1 | 10 | \N | \N
+  2 | 20 | \N | \N
+  3 | \N | \N | \N
+  rows 3
+>>> 9a40ea4e s1 INSERT INTO w (id, a, b) SELECT id, a + 100, 1 FROM src WHERE id < 3 ORDER BY a ON DUPLICATE KEY UPD
+  ok 6 Records: 3  Duplicates: 3  Warnings: 0
+>>> dff5368a s1 SELECT * FROM w ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# a long(11) charset 63 unique_key part_key from test.w
+# b long(11) charset 63 from test.w
+# c var_string(40) charset 255 from test.w
+  = id | a | b | c
+  1 | 10 | 10 | \N
+  2 | 20 | 41 | \N
+  3 | \N | \N | \N
+  rows 3
+>>> efbe38ae s1 INSERT INTO w (id, a, b) VALUES (9, 10, 5) ON DUPLICATE KEY UPDATE b = 5, c = id
+  ok 2
+>>> e4553be9 s1 INSERT INTO w (id, a, b) VALUES (9, 10, 5) ON DUPLICATE KEY UPDATE b = 5
+  ok 0
+>>> ba9b90dd s1 INSERT INTO w (id, a) VALUES (3, 30), (1, 30) ON DUPLICATE KEY UPDATE a = VALUES(a)
+  error 1062 23000 Duplicate entry '30' for key 'w.a'
+>>> 006b17d0 s1 REPLACE INTO w VALUES (1, 20, 7, 'r')
+  ok 3
+>>> def534f7 s1 SELECT * FROM w ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# a long(11) charset 63 unique_key part_key from test.w
+# b long(11) charset 63 from test.w
+# c var_string(40) charset 255 from test.w
+  = id | a | b | c
+  1 | 20 | 7 | r
+  3 | \N | \N | \N
+  rows 2
+>>> dfe26f84 s1 REPLACE INTO w SELECT id + 50, a, 0, 's' FROM src WHERE a IS NOT NULL
+  ok 5 Records: 3  Duplicates: 2  Warnings: 0
+>>> ddf53364 s1 SELECT * FROM w ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# a long(11) charset 63 unique_key part_key from test.w
+# b long(11) charset 63 from test.w
+# c var_string(40) charset 255 from test.w
+  = id | a | b | c
+  3 | \N | \N | \N
+  51 | 10 | 0 | s
+  52 | 21 | 0 | s
+  rows 3
+>>> e8784e45 s1 UPDATE w SET a = a + 1, b = a
+  ok 2 Rows matched: 3  Changed: 2  Warnings: 0
+>>> abe207b3 s1 UPDATE w SET a = NULL WHERE a > 5 ORDER BY id DESC LIMIT 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 94c358ff s1 UPDATE w, src SET w.c = src.a WHERE w.a = src.a
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> aa86572d s1 UPDATE w LEFT JOIN src ON w.id = src.id SET w.b = src.id
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> b5209f47 s1 UPDATE w SET b = (SELECT COUNT(*) FROM src WHERE src.id = w.id), c = b
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> dcf531d1 s1 SELECT * FROM w ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# a long(11) charset 63 unique_key part_key from test.w
+# b long(11) charset 63 from test.w
+# c var_string(40) charset 255 from test.w
+  = id | a | b | c
+  3 | \N | 1 | 1
+  51 | 11 | 0 | 0
+  52 | \N | 0 | 0
+  rows 3
+>>> d45aaf28 s1 UPDATE w SET id = id + 100 ORDER BY id DESC
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 7550dd00 s1 UPDATE w JOIN src USING (id) SET w.a = 1 ORDER BY id LIMIT 1
+  error 1221 HY000 Incorrect usage of UPDATE and ORDER BY
+>>> ad622e27 s1 DELETE FROM w WHERE id IN (SELECT id + 100 FROM src)
+  ok 1
+>>> 24d1950c s1 DELETE w FROM w JOIN src ON 1 = 0
+  ok 0
+>>> d330a4b9 s1 DELETE FROM w AS x WHERE x.id > 1000
+  ok 0
+>>> 324a5d5a s1 DELETE FROM w ORDER BY id LIMIT 1
+  ok 1
+>>> a2923057 s1 SELECT ROW_COUNT()
+# ROW_COUNT() longlong(21) charset 63 not_null binary
+  = ROW_COUNT()
+  1
+  rows 1
+>>> dbf5303e s1 SELECT * FROM w ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# a long(11) charset 63 unique_key part_key from test.w
+# b long(11) charset 63 from test.w
+# c var_string(40) charset 255 from test.w
+  = id | a | b | c
+  152 | \N | 0 | 0
+  rows 1
+>>> 31f3abb3 s1 UPDATE IGNORE w SET a = 5
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> e33931e1 s1 SELECT COUNT(*) FROM w WHERE a = 5
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  1
+  rows 1
+>>> 0e027256 s1 UPDATE w SET id = 'x'
+  error 1366 HY000 Incorrect integer value: 'x' for column 'id' at row 1
+>>> 16dc5dbb s1 UPDATE w SET c = 'much too long for it'
+  error 1406 22001 Data too long for column 'c' at row 1
+>>> 5da47424 s1 INSERT INTO w VALUES (1, 2)
+  error 1136 21S01 Column count doesn't match value count at row 1
+>>> 9f8c5352 s1 INSERT INTO w VALUES (500, 1, 1, 'a'), (501, 2)
+  error 1136 21S01 Column count doesn't match value count at row 2
+>>> cff9c62d s1 INSERT INTO w () VALUES (), ()
+  error 1364 HY000 Field 'id' doesn't have a default value
+>>> 641ab8db s1 INSERT INTO w SELECT * FROM w
+  error 1062 23000 Duplicate entry '152' for key 'w.PRIMARY'
+>>> 5b42ce22 s1 INSERT INTO w (id) VALUES (600), (601), (600)
+  error 1062 23000 Duplicate entry '600' for key 'w.PRIMARY'
+>>> d7dca616 s1 SELECT COUNT(*) FROM w WHERE id >= 600
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> edbab1c4 s1 INSERT INTO w VALUES (700, DEFAULT, DEFAULT(b), CONCAT('a', id))
+  ok 1
+>>> 9942929b s1 SELECT * FROM w WHERE id = 700
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# a long(11) charset 63 unique_key part_key from test.w
+# b long(11) charset 63 from test.w
+# c var_string(40) charset 255 from test.w
+  = id | a | b | c
+  700 | \N | \N | a700
+  rows 1
+>>> c422778e s1 INSERT INTO w (id, b, c) VALUES (701, 1 + 1, b), (b + 700, 4, b)
+  error 1048 23000 Column 'id' cannot be null
+>>> fe60dd20 s1 SELECT * FROM w WHERE id > 700 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# a long(11) charset 63 unique_key part_key from test.w
+# b long(11) charset 63 from test.w
+# c var_string(40) charset 255 from test.w
+  = id | a | b | c
+  rows 0
+>>> 6025ddf2 s1 TRUNCATE TABLE nope
+  error 1146 42S02 Table 'test.nope' doesn't exist
+>>> cea5ef44 s1 CREATE TABLE z AS SELECT id, a + 0.5 AS half, c, NOW() AS n, NULL AS nothing, 'x' AS x, id > 5 AS bi
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 3390a855 s1 SHOW CREATE TABLE z
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z | CREATE TABLE `z` (\n  `id` int NOT NULL,\n  `half` decimal(12,1) DEFAULT NULL,\n  `c` varchar(10) DEFAULT NULL,\n  `n` datetime NOT NULL,\n  `nothing` varbinary(0) DEFAULT NULL,\n  `x` varchar(1) NOT NULL DEFAULT '',\n  `big` int NOT NULL DEFAULT '0'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> c4d932de s1 CREATE TABLE z2 (id BIGINT PRIMARY KEY, extra INT DEFAULT 3) AS SELECT id, c FROM w WHERE id > 600
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 2054d5b5 s1 SHOW CREATE TABLE z2
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z2 | CREATE TABLE `z2` (\n  `extra` int DEFAULT '3',\n  `id` bigint NOT NULL,\n  `c` varchar(10) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> ac8bc074 s1 SELECT * FROM z2 ORDER BY id
+# extra long(11) charset 63 from test.z2
+# id longlong(20) charset 63 not_null pri_key no_default_value part_key from test.z2
+# c var_string(40) charset 255 from test.z2
+  = extra | id | c
+  3 | 700 | a700
+  rows 1
+>>> d5d9e5c6 s1 CREATE TABLE z3 IGNORE AS SELECT 1 AS a, 2 AS a
+  error 1060 42S21 Duplicate column name 'a'

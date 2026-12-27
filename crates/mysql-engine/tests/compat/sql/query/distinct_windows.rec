@@ -1,0 +1,56 @@
+>>> d9528d0e s1 CREATE TABLE t (id INT PRIMARY KEY, n INT, v VARCHAR(9))
+  ok 0
+>>> 248071a3 s1 INSERT INTO t VALUES (1, 1, 'x'), (2, 1, 'y'), (3, 2, 'x'), (4, 2, NULL)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 10606859 s1 SELECT DISTINCT COUNT(*) OVER (PARTITION BY v) c FROM t ORDER BY 1
+# c longlong(21) charset 63 not_null
+  = c
+  1
+  2
+  rows 2
+>>> cdfc2a1e s1 SELECT DISTINCT v, COUNT(*) OVER (PARTITION BY v) c FROM t ORDER BY v
+# v var_string(36) charset 255 from test.t
+# c longlong(21) charset 63 not_null
+  = v | c
+  \N | 1
+  x | 2
+  y | 1
+  rows 3
+>>> 2551d7a8 s1 SELECT DISTINCT v, COUNT(*) OVER (PARTITION BY v) c FROM t ORDER BY c DESC, v
+# v var_string(36) charset 255 from test.t
+# c longlong(21) charset 63 not_null
+  = v | c
+  x | 2
+  \N | 1
+  y | 1
+  rows 3
+>>> 93e03724 s1 SELECT DISTINCT ROW_NUMBER() OVER (ORDER BY id) r FROM t ORDER BY r DESC
+# r longlong(21) charset 63 not_null unsigned
+  = r
+  4
+  3
+  2
+  1
+  rows 4
+>>> 70b8e89e s1 SELECT DISTINCT SUM(n) OVER (PARTITION BY v) r FROM t ORDER BY r LIMIT 2
+# r newdecimal(33) charset 63
+  = r
+  1
+  2
+  rows 2
+>>> 3f5bb565 s1 SELECT DISTINCT LOWER(LAG(v) OVER (ORDER BY id)) r FROM t ORDER BY r
+# r var_string(36) charset 255
+  = r
+  \N
+  x
+  y
+  rows 3
+>>> 2825299d s1 SELECT DISTINCT n, MAX(SUM(id)) OVER (ORDER BY n) r FROM t GROUP BY n ORDER BY r
+# n long(11) charset 63 from test.t
+# r newdecimal(33) charset 63
+  = n | r
+  1 | 3
+  2 | 7
+  rows 2
+>>> ed40c009 s1 DROP TABLE t
+  ok 0

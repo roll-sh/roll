@@ -1,0 +1,138 @@
+>>> 179b1805 s1 CREATE TABLE a (id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, v VARCHAR(10) UNIQUE)
+  ok 0
+>>> 02097af7 s1 INSERT INTO a (v) VALUES ('a')
+  ok 1 id 1
+>>> 3e876887 s1 SELECT LAST_INSERT_ID()
+# LAST_INSERT_ID() longlong(21) charset 63 not_null unsigned binary
+  = LAST_INSERT_ID()
+  1
+  rows 1
+>>> 410b927f s1 INSERT INTO a (v) VALUES ('b'), ('c'), ('d')
+  ok 3 id 2 Records: 3  Duplicates: 0  Warnings: 0
+>>> 3d8766f4 s1 SELECT LAST_INSERT_ID()
+# LAST_INSERT_ID() longlong(21) charset 63 not_null unsigned binary
+  = LAST_INSERT_ID()
+  2
+  rows 1
+>>> fd368f2c s1 INSERT INTO a VALUES (0, 'e'), (NULL, 'f')
+  ok 2 id 5 Records: 2  Duplicates: 0  Warnings: 0
+>>> 7b324365 s1 INSERT INTO a VALUES (100, 'g')
+  ok 1 id 100
+>>> ace6effc s1 INSERT INTO a (v) VALUES ('h')
+  ok 1 id 101
+>>> 01097964 s1 INSERT INTO a (v) VALUES ('a')
+  error 1062 23000 Duplicate entry 'a' for key 'a.v'
+>>> 2a6be97f s1 INSERT INTO a (v) VALUES ('i')
+  ok 1 id 103
+>>> 3fbea037 s1 SELECT * FROM a ORDER BY id
+# id long(10) charset 63 not_null pri_key unsigned auto_increment part_key from test.a
+# v var_string(40) charset 255 unique_key part_key from test.a
+  = id | v
+  1 | a
+  2 | b
+  3 | c
+  4 | d
+  5 | e
+  6 | f
+  100 | g
+  101 | h
+  103 | i
+  rows 9
+>>> 6187b81c s1 INSERT IGNORE INTO a (v) VALUES ('a'), ('j')
+  ok 1 id 104 Records: 2  Duplicates: 1  Warnings: 1
+  warning 1062 Duplicate entry 'a' for key 'a.v'
+>>> 894ee8ae s1 INSERT INTO a (v) VALUES ('a') ON DUPLICATE KEY UPDATE v = 'aa'
+  ok 2 id 1
+>>> a683748a s1 INSERT INTO a (v) VALUES ('b') ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id), v = VALUES(v)
+  ok 0 id 2
+  warning 1287 'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead
+>>> 40876bad s1 SELECT LAST_INSERT_ID()
+# LAST_INSERT_ID() longlong(21) charset 63 not_null unsigned binary
+  = LAST_INSERT_ID()
+  2
+  rows 1
+>>> 71702b10 s1 INSERT INTO a (v) VALUES ('b') AS n ON DUPLICATE KEY UPDATE v = CONCAT(n.v, '2')
+  ok 2 id 2
+>>> 08cc7c79 s1 REPLACE INTO a VALUES (1, 'z')
+  ok 2 id 1
+>>> db52702b s1 REPLACE INTO a (v) VALUES ('z')
+  ok 2 id 109
+>>> 3ebe9ea4 s1 SELECT * FROM a ORDER BY id
+# id long(10) charset 63 not_null pri_key unsigned auto_increment part_key from test.a
+# v var_string(40) charset 255 unique_key part_key from test.a
+  = id | v
+  2 | b2
+  3 | c
+  4 | d
+  5 | e
+  6 | f
+  100 | g
+  101 | h
+  103 | i
+  104 | j
+  109 | z
+  rows 10
+>>> 19b093c2 s1 DELETE FROM a
+  ok 10
+>>> 2986cbca s1 INSERT INTO a (v) VALUES ('after')
+  ok 1 id 110
+>>> 90d07425 s1 SELECT * FROM a
+# id long(10) charset 63 not_null pri_key unsigned auto_increment part_key from test.a
+# v var_string(40) charset 255 unique_key part_key from test.a
+  = id | v
+  110 | after
+  rows 1
+>>> 915166c1 s1 TRUNCATE a
+  ok 0
+>>> ca576966 s1 INSERT INTO a (v) VALUES ('first')
+  ok 1 id 1
+>>> 8fd07292 s1 SELECT * FROM a
+# id long(10) charset 63 not_null pri_key unsigned auto_increment part_key from test.a
+# v var_string(40) charset 255 unique_key part_key from test.a
+  = id | v
+  1 | first
+  rows 1
+>>> c5f7179c s1 ALTER TABLE a AUTO_INCREMENT = 50
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 5c5b4ce6 s1 INSERT INTO a (v) VALUES ('fifty')
+  ok 1 id 50
+>>> cd735c2c s1 SHOW CREATE TABLE a
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  a | CREATE TABLE `a` (\n  `id` int unsigned NOT NULL AUTO_INCREMENT,\n  `v` varchar(10) DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  UNIQUE KEY `v` (`v`)\n) ENGINE=InnoDB AUTO_INCREMENT=51 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 389f18f1 s1 BEGIN
+  ok 0
+>>> 19d55b4b s1 INSERT INTO a (v) VALUES ('gone')
+  ok 1 id 51
+>>> dd529370 s1 ROLLBACK
+  ok 0
+>>> 04d7d609 s1 INSERT INTO a (v) VALUES ('next')
+  ok 1 id 52
+>>> 41bea35d s1 SELECT * FROM a ORDER BY id
+# id long(10) charset 63 not_null pri_key unsigned auto_increment part_key from test.a
+# v var_string(40) charset 255 unique_key part_key from test.a
+  = id | v
+  1 | first
+  50 | fifty
+  52 | next
+  rows 3
+>>> db367067 s1 SET sql_mode = 'NO_AUTO_VALUE_ON_ZERO'
+  ok 0
+>>> e0e68b53 s1 INSERT INTO a VALUES (0, 'zero')
+  ok 1
+>>> 2c23f555 s1 SELECT * FROM a WHERE v = 'zero'
+# id long(10) charset 63 not_null pri_key unsigned auto_increment part_key from test.a
+# v var_string(40) charset 255 unique_key part_key from test.a
+  = id | v
+  0 | zero
+  rows 1
+>>> e3433118 s1 CREATE TABLE b (a INT AUTO_INCREMENT)
+  error 1075 42000 Incorrect table definition; there can be only one auto column and it must be defined as a key
+>>> 2fbf9ceb s1 CREATE TABLE b (id TINYINT AUTO_INCREMENT PRIMARY KEY)
+  ok 0
+>>> 8398af14 s1 INSERT INTO b VALUES (127)
+  ok 1 id 127
+>>> f32d6691 s1 INSERT INTO b VALUES (NULL)
+  error 1062 23000 Duplicate entry '127' for key 'b.PRIMARY'

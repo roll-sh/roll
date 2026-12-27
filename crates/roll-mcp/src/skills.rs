@@ -35,7 +35,7 @@ fn offered(tools: &[String]) -> Vec<Skill> {
     let mut out = vec![skill(
         "using-roll".into(),
         "How to use roll over MCP: ids, permissions, approvals and what to do when a call is refused. Use it before acting in roll.".into(),
-        include_str!("guide.md"),
+        &crate::resources::guide_text(tools.iter().any(|t| t.starts_with("sqlite_")), tools.iter().any(|t| t.starts_with("mysql_"))),
     )];
     out.push(skill(
         "set-up-ci".into(),

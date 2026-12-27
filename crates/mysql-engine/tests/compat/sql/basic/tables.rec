@@ -1,0 +1,149 @@
+>>> 6bd1992a s1 CREATE TABLE t (id INT PRIMARY KEY, name VARCHAR(20) NOT NULL, note TEXT)
+  ok 0
+>>> 2922609b s1 CREATE TABLE t (id INT)
+  error 1050 42S01 Table 't' already exists
+>>> e5121cf9 s1 CREATE TABLE IF NOT EXISTS t (id INT)
+  ok 0
+  note 1050 Table 't' already exists
+>>> f581a6c5 s1 INSERT INTO t VALUES (2, 'two', NULL), (1, 'one', 'first')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> a744bffe s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# name var_string(80) charset 255 not_null no_default_value from test.t
+# note blob(262140) charset 255 blob from test.t
+  = id | name | note
+  1 | one | first
+  2 | two | \N
+  rows 2
+>>> 8d13d60c s1 SELECT id, name AS n, id + 1 FROM t ORDER BY id DESC
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n var_string(80) charset 255 not_null no_default_value from test.t (t.name)
+# id + 1 longlong(12) charset 63 not_null binary
+  = id | n | id + 1
+  2 | two | 3
+  1 | one | 2
+  rows 2
+>>> 1de6444a s1 SELECT * FROM t WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# name var_string(80) charset 255 not_null no_default_value from test.t
+# note blob(262140) charset 255 blob from test.t
+  = id | name | note
+  1 | one | first
+  rows 1
+>>> 6b860477 s1 SELECT * FROM t WHERE id > 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# name var_string(80) charset 255 not_null no_default_value from test.t
+# note blob(262140) charset 255 blob from test.t
+  = id | name | note
+  2 | two | \N
+  rows 1
+>>> 69e72a18 s1 SELECT nope FROM t
+  error 1054 42S22 Unknown column 'nope' in 'field list'
+>>> ab6ef106 s1 SELECT * FROM nope
+  error 1146 42S02 Table 'test.nope' doesn't exist
+>>> 010e0134 s1 SELECT * FROM nope.t
+  error 1049 42000 Unknown database 'nope'
+>>> 7607588b s1 SELEC 1
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'SELEC 1' at line 1
+>>> a8118ed0 s1 INSERT INTO t VALUES (1, 'again', NULL)
+  error 1062 23000 Duplicate entry '1' for key 't.PRIMARY'
+>>> 1f72658f s1 INSERT INTO t (id) VALUES (3)
+  error 1364 HY000 Field 'name' doesn't have a default value
+>>> 945a3e03 s1 INSERT INTO t (id, name) VALUES (3, NULL)
+  error 1048 23000 Column 'name' cannot be null
+>>> a134cda9 s1 INSERT INTO t VALUES (3, 'three')
+  error 1136 21S01 Column count doesn't match value count at row 1
+>>> 5b5e5790 s1 INSERT INTO t (id, id, name) VALUES (3, 3, 'three')
+  error 1110 42000 Column 'id' specified twice
+>>> 2df028b7 s1 INSERT INTO t (id, nope) VALUES (3, 'x')
+  error 1054 42S22 Unknown column 'nope' in 'field list'
+>>> 078323ac s1 INSERT INTO t SET id = 3, name = 'three'
+  ok 1
+>>> aebd8f9a s1 UPDATE t SET note = 'x' WHERE id = 3
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> afbd912d s1 UPDATE t SET note = 'x' WHERE id = 3
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 352e87c7 s1 UPDATE t SET note = 'x' WHERE id = 99
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 943dad3b s1 UPDATE t SET id = 1 WHERE id = 2
+  error 1062 23000 Duplicate entry '1' for key 't.PRIMARY'
+>>> f176b821 s1 UPDATE t SET name = CONCAT(name, '!'), note = name ORDER BY id LIMIT 2
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 66dc0da8 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# name var_string(80) charset 255 not_null no_default_value from test.t
+# note blob(262140) charset 255 blob from test.t
+  = id | name | note
+  1 | one! | one!
+  2 | two! | two!
+  3 | three | x
+  rows 3
+>>> b79c5f7f s1 DELETE FROM t WHERE id = 1
+  ok 1
+>>> 65faa2cc s1 DELETE FROM t ORDER BY id DESC LIMIT 1
+  ok 1
+>>> 97b2165c s1 SELECT COUNT(*) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  1
+  rows 1
+>>> 5defcd52 s1 TRUNCATE TABLE t
+  ok 0
+>>> 98b217ef s1 SELECT COUNT(*) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> 62ed747c s1 RENAME TABLE t TO u
+  ok 0
+>>> a844c191 s1 SELECT * FROM t
+  error 1146 42S02 Table 'test.t' doesn't exist
+>>> ed40c009 s1 DROP TABLE t
+  error 1051 42S02 Unknown table 'test.t'
+>>> 86b89648 s1 DROP TABLE IF EXISTS t
+  ok 0
+  note 1051 Unknown table 'test.t'
+>>> 58b76ae2 s1 DROP TABLE u, nope
+  error 1051 42S02 Unknown table 'test.nope'
+>>> 7d9a78fe s1 SHOW TABLES
+# Tables_in_test var_string(256) charset 255 not_null binary no_default_value
+  = Tables_in_test
+  u
+  rows 1
+>>> 2f20ab1b s1 CREATE DATABASE other
+  ok 1
+>>> 2e20a988 s1 CREATE DATABASE other
+  error 1007 HY000 Can't create database 'other'; database exists
+>>> b15fd77d s1 CREATE DATABASE IF NOT EXISTS other
+  ok 1
+  note 1007 Can't create database 'other'; database exists
+>>> 9e22b0d5 s1 USE other
+  ok 0
+>>> 8ae85fae s1 SELECT DATABASE()
+# DATABASE() var_string(256,31) charset 255
+  = DATABASE()
+  other
+  rows 1
+>>> 98cd0ea3 s1 CREATE TABLE test.x (a INT)
+  ok 0
+>>> dc6b73ff s1 CREATE TABLE y AS SELECT 1 AS a, 'b' AS b
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f63df434 s1 SHOW CREATE TABLE y
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  y | CREATE TABLE `y` (\n  `a` int NOT NULL DEFAULT '0',\n  `b` varchar(1) NOT NULL DEFAULT ''\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 4ede4590 s1 DROP DATABASE other
+  ok 1
+>>> 8be86141 s1 SELECT DATABASE()
+# DATABASE() var_string(256,31) charset 255
+  = DATABASE()
+  \N
+  rows 1
+>>> 79cbf1f7 s1 CREATE TABLE z (a INT)
+  error 1046 3D000 No database selected
+>>> 283be411 s1 USE nope
+  error 1049 42000 Unknown database 'nope'
+>>> 779442a2 s1 DROP DATABASE nope
+  error 1008 HY000 Can't drop database 'nope'; database doesn't exist

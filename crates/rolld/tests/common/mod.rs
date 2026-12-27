@@ -14,6 +14,8 @@ pub const LISTENERS: &[&str] = &[
     "proxy",
     "redis",
     "redis-http",
+    "sqlite",
+    "mysql",
     "kafka",
     "s3",
     "storage-api",
@@ -35,7 +37,7 @@ pub const LISTENERS: &[&str] = &[
 ];
 
 /// The edge's public listeners (`ROLL_EDGE=1`).
-pub const EDGE: &[&str] = &["edge-https", "edge-pg", "edge-redis", "edge-kafka", "edge-nosql", "edge-amqps", "edge-mqtts", "edge-stomps", "edge-mq-stream"];
+pub const EDGE: &[&str] = &["edge-https", "edge-pg", "edge-redis", "edge-mysql", "edge-kafka", "edge-nosql", "edge-amqps", "edge-mqtts", "edge-stomps", "edge-mq-stream"];
 
 /// How long rolld may take to bind its listeners (a loaded machine, a cold Docker).
 const STARTUP: Duration = Duration::from_secs(120);

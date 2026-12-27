@@ -121,13 +121,13 @@ pub enum DeveloperDefault {
 
 /// The products whose routes are open to members (docs/members.md, "Phasing": v1 is workspace and
 /// secrets, v1.1 previews and search, then the MCP gateway's upstreams homed in a project, then
-/// Postgres, Redis and roll apps). Other products' routes keep answering a person as they did.
-pub const MEMBER_PRODUCTS: &[&str] = &["workspace", "secrets", "previews", "search", "mcp", "postgres", "redis", "apps"];
+/// Postgres, Redis and roll apps, and roll sqlite and roll mysql from their start). Other products' routes keep answering a person as they did.
+pub const MEMBER_PRODUCTS: &[&str] = &["workspace", "secrets", "previews", "search", "mcp", "postgres", "redis", "apps", "sqlite", "mysql"];
 
 /// Member products whose resources have no environments (a database is protected or not as a
 /// whole, its own mark): a developer's environments, when the membership names some, narrow
 /// nothing there, and their default (what isn't protected) is what they reach.
-const WHOLE: &[&str] = &["redis"];
+const WHOLE: &[&str] = &["redis", "sqlite", "mysql"];
 
 /// Member products a developer only reads, as a viewer: Postgres has no protection mark of its own
 /// yet (docs/members.md), so nothing tells a production database from another, and every one is

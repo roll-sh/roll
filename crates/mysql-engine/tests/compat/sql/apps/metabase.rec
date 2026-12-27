@@ -1,0 +1,437 @@
+>>> 04d0144f s1 CREATE DATABASE `metabase`
+  ok 1
+>>> 5182263d s1 USE `metabase`
+  ok 0
+>>> e76b190c s1 SET NAMES utf8mb4
+  ok 0
+>>> 18fb5c75 s1 CREATE TABLE people (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(50), born DATE, city VARCHAR(30
+  ok 0
+  warning 1681 Integer display width is deprecated and will be removed in a future release.
+>>> 6a38cedf s1 CREATE TABLE orders (id BIGINT PRIMARY KEY, person_id INT, total DECIMAL(10,2), at DATETIME, meta JS
+  ok 0
+>>> 925c73e1 s1 INSERT INTO people (name, born, city, active, score) VALUES ('A','1990-01-01','Rome',1,1.5),('B','19
+  ok 3 id 1 Records: 3  Duplicates: 0  Warnings: 0
+>>> d840311f s1 INSERT INTO orders VALUES (1,1,10.5,'2024-01-01 10:00:00','{"a": 1}'),(2,1,20,'2024-02-01 11:00:00',
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 36d973cd s1 CREATE VIEW big AS SELECT * FROM orders WHERE total > 6
+  ok 0
+>>> 5ed74f12 s2 USE `metabase`
+  ok 0
+>>> e09ec0b9 s2 set autocommit=1, sql_mode = concat(@@sql_mode,',STRICT_TRANS_TABLES')
+  ok 0
+>>> 8a3622d6 s2 SELECT @@max_allowed_packet,@@system_time_zone,@@time_zone,@@auto_increment_increment
+# @@max_allowed_packet longlong(21) charset 63 unsigned binary
+# @@system_time_zone var_string(87380,31) charset 255
+# @@time_zone var_string(87380,31) charset 255
+# @@auto_increment_increment longlong(21) charset 63 unsigned binary
+  = @@max_allowed_packet | @@system_time_zone | @@time_zone | @@auto_increment_increment
+  67108864 | UTC | SYSTEM | 1
+  rows 1
+>>> 0f2323b4 s2 SELECT 1
+# 1 longlong(2) charset 63 not_null binary
+  = 1
+  1
+  rows 1
+>>> 66425cac s2 
+  left
+>>> c0531937 s3 USE `metabase`
+  ok 0
+>>> 8dc88fbc s3 set autocommit=1, sql_mode = concat(@@sql_mode,',STRICT_TRANS_TABLES')
+  ok 0
+>>> f8153eed s3 SELECT @@max_allowed_packet,@@system_time_zone,@@time_zone,@@auto_increment_increment
+# @@max_allowed_packet longlong(21) charset 63 unsigned binary
+# @@system_time_zone var_string(87380,31) charset 255
+# @@time_zone var_string(87380,31) charset 255
+# @@auto_increment_increment longlong(21) charset 63 unsigned binary
+  = @@max_allowed_packet | @@system_time_zone | @@time_zone | @@auto_increment_increment
+  67108864 | UTC | SYSTEM | 1
+  rows 1
+>>> 93c23f6b s3 SET SESSION TRANSACTION ISOLATION LEVEL READ UNCOMMITTED
+  ok 0
+>>> b8f5661f s3 
+  left
+>>> 96fe239c s4 USE `metabase`
+  ok 0
+>>> d3a5a61f s4 set autocommit=1, sql_mode = concat(@@sql_mode,',STRICT_TRANS_TABLES')
+  ok 0
+>>> fc9224f1 s5 USE `metabase`
+  ok 0
+>>> a68062fa s5 set autocommit=1, sql_mode = concat(@@sql_mode,',STRICT_TRANS_TABLES')
+  ok 0
+>>> 9b5e858f s5 SELECT @@transaction_isolation
+# @@transaction_isolation var_string(87380,31) charset 255
+  = @@transaction_isolation
+  REPEATABLE-READ
+  rows 1
+>>> 8043240e s4 SELECT @@transaction_isolation
+# @@transaction_isolation var_string(87380,31) charset 255
+  = @@transaction_isolation
+  REPEATABLE-READ
+  rows 1
+>>> 5c0a7ffd s5 SET SESSION TRANSACTION ISOLATION LEVEL READ UNCOMMITTED
+  ok 0
+>>> e98faf2c s4 SET SESSION TRANSACTION ISOLATION LEVEL READ UNCOMMITTED
+  ok 0
+>>> 1be9288f s5 SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  ok 0
+>>> f2c4e66c s4 SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  ok 0
+>>> 2940c3b6 s6 USE `metabase`
+  ok 0
+>>> 7be7881d s6 set autocommit=1, sql_mode = concat(@@sql_mode,',STRICT_TRANS_TABLES')
+  ok 0
+>>> 06d28a78 s6 SELECT 1
+# 1 longlong(2) charset 63 not_null binary
+  = 1
+  1
+  rows 1
+>>> 886c2918 s6 
+  left
+>>> 4834459b s7 USE `metabase`
+  ok 0
+>>> e596ef60 s7 set autocommit=1, sql_mode = concat(@@sql_mode,',STRICT_TRANS_TABLES')
+  ok 0
+>>> c01870e7 s7 SET SESSION TRANSACTION ISOLATION LEVEL READ UNCOMMITTED
+  ok 0
+>>> 094d9b4b s7 
+  left
+>>> ea8fb0bf s4 SET SESSION TRANSACTION ISOLATION LEVEL READ UNCOMMITTED
+  ok 0
+>>> 7fd7d435 s4 SELECT DATABASE()
+# DATABASE() var_string(256,31) charset 255
+  = DATABASE()
+  metabase
+  rows 1
+>>> 62ae46c1 s4 SHOW TABLES
+# Tables_in_metabase var_string(256) charset 255 not_null binary no_default_value
+  = Tables_in_metabase
+  big
+  orders
+  people
+  rows 3
+>>> 48c09432 s4 SHOW GRANTS FOR CURRENT_USER()
+# Grants for root@localhost var_string(4096,31) charset 255 not_null
+  = Grants for root@localhost
+  GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, RELOAD, SHUTDOWN, PROCESS, FILE, REFERENCES, INDEX, ALTER, SHOW DATABASES, SUPER, CREATE TEMPORARY TABLES, LOCK TABLES, EXECUTE, REPLICATION SLAVE, REPLICATION CLIENT, CREATE VIEW, SHOW VIEW, CREATE ROUTINE, ALTER ROUTINE, CREATE USER, EVENT, TRIGGER, CREATE TABLESPACE, CREATE ROLE, DROP ROLE ON *.* TO `root`@`localhost` WITH GRANT OPTION
+  GRANT ALLOW_NONEXISTENT_DEFINER,APPLICATION_PASSWORD_ADMIN,AUDIT_ABORT_EXEMPT,AUDIT_ADMIN,AUTHENTICATION_POLICY_ADMIN,BACKUP_ADMIN,BINLOG_ADMIN,BINLOG_ENCRYPTION_ADMIN,CLONE_ADMIN,CONNECTION_ADMIN,ENCRYPTION_KEY_ADMIN,FIREWALL_EXEMPT,FLUSH_OPTIMIZER_COSTS,FLUSH_PRIVILEGES,FLUSH_STATUS,FLUSH_TABLES,FLUSH_USER_RESOURCES,GROUP_REPLICATION_ADMIN,GROUP_REPLICATION_STREAM,INNODB_REDO_LOG_ARCHIVE,INNODB_REDO_LOG_ENABLE,OPTIMIZE_LOCAL_TABLE,PASSWORDLESS_USER_ADMIN,PERSIST_RO_VARIABLES_ADMIN,REPLICATION_APPLIER,REPLICATION_SLAVE_ADMIN,RESOURCE_GROUP_ADMIN,RESOURCE_GROUP_USER,ROLE_ADMIN,SENSITIVE_VARIABLES_OBSERVER,SERVICE_CONNECTION_ADMIN,SESSION_VARIABLES_ADMIN,SET_ANY_DEFINER,SHOW_ROUTINE,SYSTEM_USER,SYSTEM_VARIABLES_ADMIN,TABLE_ENCRYPTION_ADMIN,TELEMETRY_LOG_ADMIN,TRANSACTION_GTID_TAG,XA_RECOVER_ADMIN ON *.* TO `root`@`localhost` WITH GRANT OPTION
+  GRANT PROXY ON ``@`` TO `root`@`localhost` WITH GRANT OPTION
+  rows 3
+>>> 36d8b78c s4 SELECT TABLE_SCHEMA TABLE_CAT, NULL TABLE_SCHEM, TABLE_NAME, IF(TABLE_TYPE='BASE TABLE' or TABLE_TYP
+# TABLE_CAT var_string(256) charset 255 not_null binary no_default_value
+# TABLE_SCHEM null(0) binary
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# TABLE_TYPE var_string(60) charset 255 not_null binary
+# REMARKS blob(24576) charset 255 blob
+# TYPE_CAT null(0) binary
+# TYPE_SCHEM null(0) binary
+# TYPE_NAME null(0) binary
+# SELF_REFERENCING_COL_NAME null(0) binary
+# REF_GENERATION null(0) binary
+  = TABLE_CAT | TABLE_SCHEM | TABLE_NAME | TABLE_TYPE | REMARKS | TYPE_CAT | TYPE_SCHEM | TYPE_NAME | SELF_REFERENCING_COL_NAME | REF_GENERATION
+  metabase | \N | orders | TABLE |  | \N | \N | \N | \N | \N
+  metabase | \N | people | TABLE |  | \N | \N | \N | \N | \N
+  metabase | \N | big | VIEW | VIEW | \N | \N | \N | \N | \N
+  rows 3
+>>> 5b0a7e6a s5 SET SESSION TRANSACTION ISOLATION LEVEL READ UNCOMMITTED
+  ok 0
+>>> ade411fa s5 SELECT TRUE AS `_` FROM `orders` WHERE 1 <> 1 LIMIT 0
+# _ longlong(1) charset 63 not_null binary
+  = _
+  rows 0
+>>> 554b2aa0 s5 SELECT TRUE AS `_` FROM `people` WHERE 1 <> 1 LIMIT 0
+# _ longlong(1) charset 63 not_null binary
+  = _
+  rows 0
+>>> 4caedd4f s5 SELECT TRUE AS `_` FROM `big` WHERE 1 <> 1 LIMIT 0
+# _ longlong(1) charset 63 not_null binary
+  = _
+  rows 0
+>>> f3c4e7ff s4 SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  ok 0
+>>> 1ae926fc s5 SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  ok 0
+>>> 9279d16e s5 SELECT `c`.`column_name` AS `name`, `c`.`ordinal_position` - 1 AS `database-position`, NULL AS `tabl
+# name var_string(256) charset 255
+# database-position longlong(11) charset 63 not_null unsigned
+# table-schema null(0) binary
+# table-name var_string(256) charset 255 not_null binary no_default_value
+# database-type blob(201326580) charset 255 blob binary
+# database-is-auto-increment long(1) charset 63
+# database-required long(1) charset 63
+# pk? long(1) charset 63 not_null
+# database-is-nullable long(1) charset 63 not_null
+# database-default blob(786420) charset 255 blob binary
+# database-is-generated long(1) charset 63 not_null
+# field-comment blob(24576) charset 255 blob binary
+  = name | database-position | table-schema | table-name | database-type | database-is-auto-increment | database-required | pk? | database-is-nullable | database-default | database-is-generated | field-comment
+  id | 0 | \N | big | BIGINT | 0 | 1 | 0 | 0 | \N | 0 | \N
+  person_id | 1 | \N | big | INT | 0 | 0 | 0 | 1 | \N | 0 | \N
+  total | 2 | \N | big | DECIMAL | 0 | 0 | 0 | 1 | \N | 0 | \N
+  at | 3 | \N | big | DATETIME | 0 | 0 | 0 | 1 | \N | 0 | \N
+  meta | 4 | \N | big | JSON | 0 | 0 | 0 | 1 | \N | 0 | \N
+  id | 0 | \N | orders | BIGINT | 0 | 1 | 1 | 0 | \N | 0 | \N
+  person_id | 1 | \N | orders | INT | 0 | 0 | 0 | 1 | \N | 0 | \N
+  total | 2 | \N | orders | DECIMAL | 0 | 0 | 0 | 1 | \N | 0 | \N
+  at | 3 | \N | orders | DATETIME | 0 | 0 | 0 | 1 | \N | 0 | \N
+  meta | 4 | \N | orders | JSON | 0 | 0 | 0 | 1 | \N | 0 | \N
+  id | 0 | \N | people | INT | 1 | 0 | 1 | 0 | \N | 0 | \N
+  name | 1 | \N | people | VARCHAR | 0 | 0 | 0 | 1 | \N | 0 | \N
+  born | 2 | \N | people | DATE | 0 | 0 | 0 | 1 | \N | 0 | \N
+  city | 3 | \N | people | VARCHAR | 0 | 0 | 0 | 1 | \N | 0 | \N
+  active | 4 | \N | people | BIT | 0 | 0 | 0 | 1 | \N | 0 | \N
+  score | 5 | \N | people | DOUBLE | 0 | 0 | 0 | 1 | \N | 0 | \N
+  rows 16
+>>> 09ee2c81 s5 SELECT `c`.`column_name` AS `name`, `c`.`ordinal_position` - 1 AS `database-position`, NULL AS `tabl
+# name var_string(256) charset 255
+# database-position longlong(11) charset 63 not_null unsigned
+# table-schema null(0) binary
+# table-name var_string(256) charset 255 not_null binary no_default_value
+# database-type blob(201326580) charset 255 blob binary
+# database-is-auto-increment long(1) charset 63
+# database-required long(1) charset 63
+# pk? long(1) charset 63 not_null
+# database-is-nullable long(1) charset 63 not_null
+# database-default blob(786420) charset 255 blob binary
+# database-is-generated long(1) charset 63 not_null
+# field-comment blob(24576) charset 255 blob binary
+  = name | database-position | table-schema | table-name | database-type | database-is-auto-increment | database-required | pk? | database-is-nullable | database-default | database-is-generated | field-comment
+  id | 0 | \N | big | BIGINT | 0 | 1 | 0 | 0 | \N | 0 | \N
+  person_id | 1 | \N | big | INT | 0 | 0 | 0 | 1 | \N | 0 | \N
+  total | 2 | \N | big | DECIMAL | 0 | 0 | 0 | 1 | \N | 0 | \N
+  at | 3 | \N | big | DATETIME | 0 | 0 | 0 | 1 | \N | 0 | \N
+  meta | 4 | \N | big | JSON | 0 | 0 | 0 | 1 | \N | 0 | \N
+  rows 5
+>>> 882dd446 s5 SELECT A.TABLE_SCHEMA TABLE_CAT, NULL TABLE_SCHEM, A.TABLE_NAME, A.COLUMN_NAME, B.SEQ_IN_INDEX KEY_S
+# TABLE_CAT var_string(256) charset 255 not_null binary no_default_value
+# TABLE_SCHEM null(0) binary
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# COLUMN_NAME var_string(256) charset 255
+# KEY_SEQ long(10) charset 63 not_null unsigned no_default_value
+# PK_NAME var_string(256) charset 255
+  = TABLE_CAT | TABLE_SCHEM | TABLE_NAME | COLUMN_NAME | KEY_SEQ | PK_NAME
+  rows 0
+>>> 07b0f363 s5 SELECT CASE WHEN 50000 < LENGTH(CAST(`big`.`meta` AS CHAR)) THEN NULL ELSE `big`.`meta` END AS `meta
+# meta json(4294967292,31) charset 255 binary
+  = meta
+  \N
+  {"a": 1}
+  rows 2
+>>> 9f6c59bc s5 SELECT `c`.`column_name` AS `name`, `c`.`ordinal_position` - 1 AS `database-position`, NULL AS `tabl
+# name var_string(256) charset 255
+# database-position longlong(11) charset 63 not_null unsigned
+# table-schema null(0) binary
+# table-name var_string(256) charset 255 not_null binary no_default_value
+# database-type blob(201326580) charset 255 blob binary
+# database-is-auto-increment long(1) charset 63
+# database-required long(1) charset 63
+# pk? long(1) charset 63 not_null
+# database-is-nullable long(1) charset 63 not_null
+# database-default blob(786420) charset 255 blob binary
+# database-is-generated long(1) charset 63 not_null
+# field-comment blob(24576) charset 255 blob binary
+  = name | database-position | table-schema | table-name | database-type | database-is-auto-increment | database-required | pk? | database-is-nullable | database-default | database-is-generated | field-comment
+  id | 0 | \N | orders | BIGINT | 0 | 1 | 1 | 0 | \N | 0 | \N
+  person_id | 1 | \N | orders | INT | 0 | 0 | 0 | 1 | \N | 0 | \N
+  total | 2 | \N | orders | DECIMAL | 0 | 0 | 0 | 1 | \N | 0 | \N
+  at | 3 | \N | orders | DATETIME | 0 | 0 | 0 | 1 | \N | 0 | \N
+  meta | 4 | \N | orders | JSON | 0 | 0 | 0 | 1 | \N | 0 | \N
+  rows 5
+>>> af3c734e s5 SELECT A.TABLE_SCHEMA TABLE_CAT, NULL TABLE_SCHEM, A.TABLE_NAME, A.COLUMN_NAME, B.SEQ_IN_INDEX KEY_S
+# TABLE_CAT var_string(256) charset 255 not_null binary no_default_value
+# TABLE_SCHEM null(0) binary
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# COLUMN_NAME var_string(256) charset 255
+# KEY_SEQ long(10) charset 63 not_null unsigned no_default_value
+# PK_NAME var_string(256) charset 255
+  = TABLE_CAT | TABLE_SCHEM | TABLE_NAME | COLUMN_NAME | KEY_SEQ | PK_NAME
+  metabase | \N | orders | id | 1 | PRIMARY
+  rows 1
+>>> 93b1b23d s5 SELECT CASE WHEN 50000 < LENGTH(CAST(`orders`.`meta` AS CHAR)) THEN NULL ELSE `orders`.`meta` END AS
+# meta json(4294967292,31) charset 255 binary
+  = meta
+  \N
+  \N
+  {"a": 1}
+  {"a": 1}
+  {"a": 2}
+  {"a": 2}
+  rows 6
+>>> 4a044bb5 s5 SELECT NULL AS `pk-table-schema`, `a`.`referenced_table_name` AS `pk-table-name`, `a`.`referenced_co
+# pk-table-schema null(0) binary
+# pk-table-name var_string(256) charset 255 binary
+# pk-column-name var_string(256) charset 255
+# fk-table-schema null(0) binary
+# fk-table-name var_string(256) charset 255 not_null binary no_default_value
+# fk-column-name var_string(256) charset 255
+  = pk-table-schema | pk-table-name | pk-column-name | fk-table-schema | fk-table-name | fk-column-name
+  \N | people | id | \N | orders | person_id
+  rows 1
+>>> 4881dc77 s5 set @@SQL_SELECT_LIMIT=10000
+  ok 0
+>>> 9986f070 s5 -- Metabase accountID: 6cb20b21-957d-4d05-b3c6-a682c96102fe context: table-rows-sample databaseID: 1
+# id longlong(20) charset 63 not_null pri_key no_default_value part_key from metabase.big
+# meta → a double(23,31) charset 63 binary
+# person_id long(11) charset 63 multiple_key part_key from metabase.big
+# total newdecimal(12,2) charset 63 from metabase.big
+# at datetime(76) charset 255 binary from metabase.big
+  = id | meta → a | person_id | total | at
+  1 | 1 | 1 | 10.50 | 2024-01-01 10:00:00
+  2 | \N | 1 | 20.00 | 2024-02-01 11:00:00
+  rows 2
+>>> fb3ae735 s4 set @@SQL_SELECT_LIMIT=2000
+  ok 0
+>>> 9dd72edb s4 -- Metabase:: userID: 1 queryType: MBQL queryHash: 2c665649651f9726f4e1b953cb3f541de229eee2d0b097c7b
+# id longlong(20) charset 63 not_null pri_key no_default_value part_key from metabase.orders
+# meta → a double(23,31) charset 63 binary
+# person_id long(11) charset 63 multiple_key part_key from metabase.orders
+# total newdecimal(12,2) charset 63 from metabase.orders
+# at datetime(19) charset 63 binary from metabase.orders
+# meta json(4294967295) charset 63 blob binary from metabase.orders
+  = id | meta → a | person_id | total | at | meta
+  1 | 1 | 1 | 10.50 | 2024-01-01 10:00:00 | {"a": 1}
+  2 | \N | 1 | 20.00 | 2024-02-01 11:00:00 | \N
+  3 | 2 | 2 | 5.00 | 2024-02-15 12:00:00 | {"a": 2}
+  rows 3
+>>> 38218e6d s5 -- Metabase accountID: 6cb20b21-957d-4d05-b3c6-a682c96102fe context: table-rows-sample databaseID: 1
+# meta → a double(23,31) charset 63 binary
+# person_id long(11) charset 63 multiple_key part_key from metabase.orders
+# total newdecimal(12,2) charset 63 from metabase.orders
+# at datetime(19) charset 63 binary from metabase.orders
+  = meta → a | person_id | total | at
+  1 | 1 | 10.50 | 2024-01-01 10:00:00
+  2 | 2 | 5.00 | 2024-02-15 12:00:00
+  \N | 1 | 20.00 | 2024-02-01 11:00:00
+  rows 3
+>>> d6846605 s5 -- Metabase accountID: 6cb20b21-957d-4d05-b3c6-a682c96102fe context: table-rows-sample databaseID: 1
+# substring1257 var_string(200,31) charset 255
+# born date(10) charset 63 binary from metabase.people
+# substring1258 var_string(120,31) charset 255
+# active tiny(1) charset 63 from metabase.people
+# score double(22,31) charset 63 from metabase.people
+  = substring1257 | born | substring1258 | active | score
+  A | 1990-01-01 | Rome | 1 | 1.5
+  B | 1985-05-05 | Oslo | 0 | 2.5
+  C | \N | \N | 1 | \N
+  rows 3
+>>> b44c19da s5 -- Metabase:: userID: 1 queryType: MBQL queryHash: ed922fc5030deaaf7315482c4671ad0f70e1243d8ff9cc6ef
+# at datetime(19) charset 63 binary num
+# count longlong(21) charset 63 not_null
+# sum newdecimal(34,2) charset 63
+# avg newdecimal(16,6) charset 63 binary
+  = at | count | sum | avg
+  2024-01-01 00:00:00 | 1 | 10.50 | 10.500000
+  2024-02-01 00:00:00 | 2 | 25.00 | 12.500000
+  rows 2
+>>> e49ddf0b s5 -- Metabase:: userID: 1 queryType: MBQL queryHash: dc14cb716ac099c527d6043b1d1e1faceace7600343dead8d
+# people__via__person_id__city var_string(120) charset 255
+# count longlong(21) charset 63 not_null binary
+# stddev double(23,31) charset 63 binary
+  = people__via__person_id__city | count | stddev
+  Oslo | 1 | 0
+  Rome | 1 | 4.75
+  rows 2
+>>> 388ddb1b s5 set @@SQL_SELECT_LIMIT=5
+  ok 0
+>>> ffa24f75 s5 -- Metabase:: userID: 1 queryType: MBQL queryHash: 3859996d72c34624eafb5506588cc4cfe90454fabc9471636
+# id long(11) charset 63 not_null pri_key auto_increment part_key from metabase.people
+# name var_string(200) charset 255 from metabase.people
+# born date(10) charset 63 binary from metabase.people
+# city var_string(120) charset 255 from metabase.people
+# active tiny(1) charset 63 from metabase.people
+# score double(22,31) charset 63 from metabase.people
+  = id | name | born | city | active | score
+  1 | A | 1990-01-01 | Rome | 1 | 1.5
+  rows 1
+>>> 59125a56 s5 set @@SQL_SELECT_LIMIT=2000
+  ok 0
+>>> 4781dae4 s5 set @@SQL_SELECT_LIMIT=10000
+  ok 0
+>>> 096dbcc5 s5 -- Metabase:: userID: 1 queryType: MBQL queryHash: a01cfdfc46ddb22c4e0b7226efaada08a3d2b827c1c62f7cf
+# total newdecimal(25,1) charset 63 num
+# count longlong(21) charset 63 not_null
+  = total | count
+  4.0 | 1
+  10.0 | 1
+  20.0 | 1
+  rows 3
+>>> d3fbbe1d s5 -- Metabase:: userID: 1 queryType: MBQL queryHash: 5642cf7c0f8a54fe996d896466a6f9c28758ea8b4b68c9e02
+# at datetime(19) charset 63 binary num
+# count longlong(21) charset 63 not_null
+  = at | count
+  2024-01-01 00:00:00 | 1
+  2024-02-01 00:00:00 | 1
+  2024-02-15 00:00:00 | 1
+  rows 3
+>>> d54c2a01 s5 -- Metabase:: userID: 1 queryType: MBQL queryHash: b8134d1b1d7127b53836f5ff2e6e57b2b21205a672110360d
+# at datetime(19) charset 63 binary num
+# count longlong(21) charset 63 not_null
+  = at | count
+  2023-12-31 00:00:00 | 1
+  2024-01-28 00:00:00 | 1
+  2024-02-11 00:00:00 | 1
+  rows 3
+>>> c80ab229 s5 -- Metabase:: userID: 1 queryType: MBQL queryHash: b7a2cd636f39875df1fdb898abd827d91afafa5487c8a8b2e
+# at datetime(19) charset 63 binary num
+# count longlong(21) charset 63 not_null
+  = at | count
+  2024-01-01 00:00:00 | 3
+  rows 1
+>>> 2d83b108 s5 -- Metabase:: userID: 1 queryType: MBQL queryHash: 42d1ec6af19f48313e799d21524c15cacdf8584f1d38e8893
+# at datetime(19) charset 63 binary num
+# count longlong(21) charset 63 not_null
+  = at | count
+  2024-01-01 00:00:00 | 3
+  rows 1
+>>> 9c087219 s5 -- Metabase:: userID: 1 queryType: MBQL queryHash: bec01d898788574c57c7b37aa8638927e445bf123c98db3a4
+# at long(4) charset 63 num
+# count longlong(21) charset 63 not_null
+  = at | count
+  10 | 1
+  11 | 1
+  12 | 1
+  rows 3
+>>> 357f434a s5 -- Metabase:: userID: 1 queryType: MBQL queryHash: 76511324ff01a7ec111b995aee6be0f1f19fc642ae59b2b3d
+# at long(2) charset 63 num
+# count longlong(21) charset 63 not_null
+  = at | count
+  2 | 1
+  5 | 2
+  rows 2
+>>> b87f39fc s5 -- Metabase:: userID: 1 queryType: MBQL queryHash: 94f3e84cb36dcc16538c2da838a9dc9812193576d617814fb
+# at long(3) charset 63 num
+# count longlong(21) charset 63 not_null
+  = at | count
+  1 | 1
+  2 | 2
+  rows 2
+>>> a0b80c2b s5 -- Metabase:: userID: 1 queryType: MBQL queryHash: 3ee32aa2ddaa7f17a47fdf74027df39909417dfed5e1cffd2
+# at datetime(19) charset 63 binary num
+# count longlong(21) charset 63 not_null
+  = at | count
+  2024-01-01 10:00:00 | 1
+  2024-02-01 11:00:00 | 1
+  2024-02-15 12:00:00 | 1
+  rows 3
+>>> 5a125be9 s5 set @@SQL_SELECT_LIMIT=2000
+  ok 0
+>>> 457a320c s5 -- Metabase:: userID: 1 queryType: native queryHash: 6701e7957b3e37ca77b27d08237bb8d5acc8ed1dd7553ac
+# city var_string(120) charset 255 num from metabase.people
+# COUNT(*) longlong(21) charset 63 not_null
+  = city | COUNT(*)
+  Oslo | 1
+  Rome | 1
+  \N | 1
+  rows 3
+>>> f08c587d s5 set @@SQL_SELECT_LIMIT=1000
+  ok 0
+>>> 2ce68310 s5 -- Metabase accountID: 6cb20b21-957d-4d05-b3c6-a682c96102fe databaseID: 1 SELECT `people`.`city` AS 
+# city var_string(120) charset 255 num from metabase.people
+  = city
+  \N
+  Oslo
+  Rome
+  rows 3
+>>> b4179ba9 s5 
+  left
+>>> bd9d2206 s4 
+  left

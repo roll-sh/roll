@@ -1,0 +1,357 @@
+>>> 53668786 s1 CREATE DATABASE `gorm`
+  ok 1
+>>> 2f0626c0 s1 USE `gorm`
+  ok 0
+>>> e76b190c s1 SET NAMES utf8mb4
+  ok 0
+>>> f2cad7d3 s1 SELECT VERSION()
+# VERSION() var_string(24,31) charset 255 not_null
+  = VERSION()
+  8.4.13
+  rows 1
+>>> 8ae85fae s1 SELECT DATABASE()
+# DATABASE() var_string(256,31) charset 255
+  = DATABASE()
+  gorm
+  rows 1
+>>> 34cda1cc s1 SELECT SCHEMA_NAME from Information_schema.SCHEMATA where SCHEMA_NAME LIKE 'gorm%' ORDER BY SCHEMA_N
+# SCHEMA_NAME var_string(256) charset 255 not_null binary no_default_value
+  = SCHEMA_NAME
+  gorm
+  rows 1
+>>> 12d779ec s1 SELECT count(*) FROM information_schema.tables WHERE table_schema = 'gorm' AND table_name = 'users' 
+# count(*) longlong(21) charset 63 not_null binary
+  = count(*)
+  0
+  rows 1
+>>> 38618b4a s1 CREATE TABLE `users` (`id` bigint unsigned AUTO_INCREMENT,`created_at` datetime(3) NULL,`updated_at`
+  ok 0
+>>> 8be86141 s1 SELECT DATABASE()
+# DATABASE() var_string(256,31) charset 255
+  = DATABASE()
+  gorm
+  rows 1
+>>> 35cda35f s1 SELECT SCHEMA_NAME from Information_schema.SCHEMATA where SCHEMA_NAME LIKE 'gorm%' ORDER BY SCHEMA_N
+# SCHEMA_NAME var_string(256) charset 255 not_null binary no_default_value
+  = SCHEMA_NAME
+  gorm
+  rows 1
+>>> ad4b9271 s1 SELECT count(*) FROM information_schema.tables WHERE table_schema = 'gorm' AND table_name = 'tags' A
+# count(*) longlong(21) charset 63 not_null binary
+  = count(*)
+  0
+  rows 1
+>>> c87c97c1 s1 CREATE TABLE `tags` (`id` bigint unsigned AUTO_INCREMENT,`name` varchar(30),PRIMARY KEY (`id`),CONST
+  ok 0
+>>> 8f178e5d s1 CREATE TABLE `user_tags` (`user_id` bigint unsigned,`tag_id` bigint unsigned,PRIMARY KEY (`user_id`,
+  ok 0
+>>> 26507c5f s1 CREATE TABLE `orders` (`id` bigint unsigned AUTO_INCREMENT,`user_id` bigint unsigned,`total` decimal
+  ok 0
+>>> a6faa50e s1 SELECT * FROM `users` LIMIT 1
+# id longlong(20) charset 63 not_null pri_key unsigned auto_increment part_key from gorm.users
+# created_at datetime(23,3) charset 63 binary from gorm.users
+# updated_at datetime(23,3) charset 63 binary from gorm.users
+# deleted_at datetime(23,3) charset 63 multiple_key binary part_key from gorm.users
+# name var_string(400) charset 255 multiple_key part_key from gorm.users
+# email var_string(760) charset 255 unique_key part_key from gorm.users
+# age tiny(3) charset 63 unsigned from gorm.users
+# balance double(22,31) charset 63 from gorm.users
+# data blob(4294967295) charset 63 blob binary from gorm.users
+  = id | created_at | updated_at | deleted_at | name | email | age | balance | data
+  rows 0
+>>> bb2e7b27 s1 SELECT column_name, column_default, is_nullable = 'YES', data_type, character_maximum_length, column
+# COLUMN_NAME var_string(256) charset 255
+# COLUMN_DEFAULT blob(262140) charset 255 blob binary
+# is_nullable = 'YES' long(1) charset 63 not_null
+# DATA_TYPE blob(201326580) charset 255 blob binary
+# CHARACTER_MAXIMUM_LENGTH longlong(21) charset 63
+# COLUMN_TYPE blob(67108860) charset 255 not_null blob binary no_default_value
+# COLUMN_KEY string(12) charset 255 not_null binary enum no_default_value
+# EXTRA var_string(1024) charset 255
+# COLUMN_COMMENT blob(24576) charset 255 not_null blob binary
+# NUMERIC_PRECISION longlong(10) charset 63 unsigned
+# NUMERIC_SCALE longlong(10) charset 63 unsigned
+# DATETIME_PRECISION long(10) charset 63 unsigned
+  = COLUMN_NAME | COLUMN_DEFAULT | is_nullable = 'YES' | DATA_TYPE | CHARACTER_MAXIMUM_LENGTH | COLUMN_TYPE | COLUMN_KEY | EXTRA | COLUMN_COMMENT | NUMERIC_PRECISION | NUMERIC_SCALE | DATETIME_PRECISION
+  id | \N | 0 | bigint | \N | bigint unsigned | PRI | auto_increment |  | 20 | 0 | \N
+  created_at | \N | 1 | datetime | \N | datetime(3) |  |  |  | \N | \N | 3
+  updated_at | \N | 1 | datetime | \N | datetime(3) |  |  |  | \N | \N | 3
+  deleted_at | \N | 1 | datetime | \N | datetime(3) | MUL |  |  | \N | \N | 3
+  name | \N | 1 | varchar | 100 | varchar(100) | MUL |  |  | \N | \N | \N
+  email | \N | 1 | varchar | 190 | varchar(190) | UNI |  |  | \N | \N | \N
+  age | 18 | 1 | tinyint | \N | tinyint unsigned |  |  |  | 3 | 0 | \N
+  balance | \N | 1 | double | \N | double |  |  |  | 22 | \N | \N
+  data | \N | 1 | longblob | 4294967295 | longblob |  |  |  | \N | \N | \N
+  rows 9
+>>> a6df8995 s1 SELECT TABLE_NAME, COLUMN_NAME, INDEX_NAME, NON_UNIQUE FROM information_schema.STATISTICS WHERE TABL
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# COLUMN_NAME var_string(256) charset 255
+# INDEX_NAME var_string(256) charset 255
+# NON_UNIQUE long(2) charset 63 not_null
+  = TABLE_NAME | COLUMN_NAME | INDEX_NAME | NON_UNIQUE
+  users | name | idx_name | 1
+  users | deleted_at | idx_users_deleted_at | 1
+  users | email | idx_users_email | 0
+  users | id | PRIMARY | 0
+  rows 4
+>>> 6afea6d6 s1 SELECT count(*) FROM INFORMATION_SCHEMA.table_constraints WHERE constraint_schema = 'gorm' AND table
+# count(*) longlong(21) charset 63 not_null binary
+  = count(*)
+  0
+  rows 1
+>>> d2b68f03 s1 SELECT count(*) FROM information_schema.statistics WHERE table_schema = 'gorm' AND table_name = 'use
+# count(*) longlong(21) charset 63 not_null binary
+  = count(*)
+  1
+  rows 1
+>>> 27696171 s1 SELECT count(*) FROM INFORMATION_SCHEMA.table_constraints WHERE constraint_schema = 'gorm' AND table
+# count(*) longlong(21) charset 63 not_null binary
+  = count(*)
+  1
+  rows 1
+>>> f5362d0a s1 SELECT count(*) FROM information_schema.statistics WHERE table_schema = 'gorm' AND table_name = 'use
+# count(*) longlong(21) charset 63 not_null binary
+  = count(*)
+  1
+  rows 1
+>>> 030537b1 s1 SELECT * FROM `tags` LIMIT 1
+# id longlong(20) charset 63 not_null pri_key unsigned auto_increment part_key from gorm.tags
+# name var_string(120) charset 255 unique_key part_key from gorm.tags
+  = id | name
+  rows 0
+>>> 2ddbf9a4 s1 SELECT column_name, column_default, is_nullable = 'YES', data_type, character_maximum_length, column
+# COLUMN_NAME var_string(256) charset 255
+# COLUMN_DEFAULT blob(262140) charset 255 blob binary
+# is_nullable = 'YES' long(1) charset 63 not_null
+# DATA_TYPE blob(201326580) charset 255 blob binary
+# CHARACTER_MAXIMUM_LENGTH longlong(21) charset 63
+# COLUMN_TYPE blob(67108860) charset 255 not_null blob binary no_default_value
+# COLUMN_KEY string(12) charset 255 not_null binary enum no_default_value
+# EXTRA var_string(1024) charset 255
+# COLUMN_COMMENT blob(24576) charset 255 not_null blob binary
+# NUMERIC_PRECISION longlong(10) charset 63 unsigned
+# NUMERIC_SCALE longlong(10) charset 63 unsigned
+# DATETIME_PRECISION long(10) charset 63 unsigned
+  = COLUMN_NAME | COLUMN_DEFAULT | is_nullable = 'YES' | DATA_TYPE | CHARACTER_MAXIMUM_LENGTH | COLUMN_TYPE | COLUMN_KEY | EXTRA | COLUMN_COMMENT | NUMERIC_PRECISION | NUMERIC_SCALE | DATETIME_PRECISION
+  id | \N | 0 | bigint | \N | bigint unsigned | PRI | auto_increment |  | 20 | 0 | \N
+  name | \N | 1 | varchar | 30 | varchar(30) | UNI |  |  | \N | \N | \N
+  rows 2
+>>> 8dcca68a s1 SELECT TABLE_NAME, COLUMN_NAME, INDEX_NAME, NON_UNIQUE FROM information_schema.STATISTICS WHERE TABL
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# COLUMN_NAME var_string(256) charset 255
+# INDEX_NAME var_string(256) charset 255
+# NON_UNIQUE long(2) charset 63 not_null
+  = TABLE_NAME | COLUMN_NAME | INDEX_NAME | NON_UNIQUE
+  tags | id | PRIMARY | 0
+  tags | name | uni_tags_name | 0
+  rows 2
+>>> a3614d5d s1 SELECT * FROM `user_tags` LIMIT 1
+# user_id longlong(20) charset 63 not_null pri_key unsigned no_default_value part_key from gorm.user_tags
+# tag_id longlong(20) charset 63 not_null pri_key multiple_key unsigned no_default_value part_key from gorm.user_tags
+  = user_id | tag_id
+  rows 0
+>>> c2790181 s1 SELECT * FROM `orders` LIMIT 1
+# id longlong(20) charset 63 not_null pri_key unsigned auto_increment part_key from gorm.orders
+# user_id longlong(20) charset 63 multiple_key unsigned part_key from gorm.orders
+# total newdecimal(12,2) charset 63 from gorm.orders
+# at datetime(26,6) charset 63 binary from gorm.orders
+# note var_string(200) charset 255 multiple_key part_key from gorm.orders
+  = id | user_id | total | at | note
+  rows 0
+>>> a7faa6a1 s1 SELECT * FROM `users` LIMIT 1
+# id longlong(20) charset 63 not_null pri_key unsigned auto_increment part_key from gorm.users
+# created_at datetime(23,3) charset 63 binary from gorm.users
+# updated_at datetime(23,3) charset 63 binary from gorm.users
+# deleted_at datetime(23,3) charset 63 multiple_key binary part_key from gorm.users
+# name var_string(400) charset 255 multiple_key part_key from gorm.users
+# email var_string(760) charset 255 unique_key part_key from gorm.users
+# age tiny(3) charset 63 unsigned from gorm.users
+# balance double(22,31) charset 63 from gorm.users
+# data blob(4294967295) charset 63 blob binary from gorm.users
+  = id | created_at | updated_at | deleted_at | name | email | age | balance | data
+  rows 0
+>>> cae42072 s1 ALTER TABLE `users` MODIFY COLUMN `name` varchar(200) NOT NULL DEFAULT 'z'
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 11b2ba80 s1 ALTER TABLE `users` ADD `nick` varchar(20)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 864dda6d s1 SELECT count(*) FROM INFORMATION_SCHEMA.columns WHERE table_schema = 'gorm' AND table_name = 'users'
+# count(*) longlong(21) charset 63 not_null binary
+  = count(*)
+  1
+  rows 1
+>>> 3f59728c s1 SELECT TABLE_NAME FROM information_schema.tables where TABLE_SCHEMA='gorm'
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+  = TABLE_NAME
+  orders
+  tags
+  user_tags
+  users
+  rows 4
+>>> 0e40405e s1 ALTER TABLE `users` RENAME COLUMN `nick` TO `nn`
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> edd0a6af s1 ALTER TABLE `users` DROP COLUMN `nn`
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> f74079a3 s1 DROP INDEX `idx_orders_note` ON `orders`
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> e9dc6c15 s1 CREATE INDEX `idx_orders_note` ON `orders`(`note`)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 4d9860b0 s1 START TRANSACTION
+  ok 0
+>>> f096ddd0 s1 INSERT INTO `users` (`created_at`,`updated_at`,`deleted_at`,`name`,`email`,`age`,`balance`,`data`) V
+  ok 1 id 1
+>>> d191d35d s1 INSERT INTO `orders` (`user_id`,`total`,`at`,`note`) VALUES (1,1.5,'1970-01-01',''),(1,2,'1970-01-01
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 1
+  warning 1287 'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead
+>>> e18f1814 s1 INSERT INTO `tags` (`name`) VALUES ('x'),('y') ON DUPLICATE KEY UPDATE `id`=`id`
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> 03d597f6 s1 INSERT INTO `user_tags` (`user_id`,`tag_id`) VALUES (1,1),(1,2) ON DUPLICATE KEY UPDATE `user_id`=`u
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 083a63e9 s1 COMMIT
+  ok 0
+>>> 4e986243 s1 START TRANSACTION
+  ok 0
+>>> dd9cea2b s1 INSERT INTO `users` (`created_at`,`updated_at`,`deleted_at`,`name`,`email`,`age`,`balance`,`data`) V
+  ok 2 id 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 70c2972d s1 INSERT INTO `users` (`created_at`,`updated_at`,`deleted_at`,`name`,`email`,`age`,`balance`,`data`) V
+  ok 1 id 4
+>>> 073a6256 s1 COMMIT
+  ok 0
+>>> 92f313a9 s1 SELECT * FROM `users` WHERE (name IN ('A','B') OR age > 90) AND `users`.`deleted_at` IS NULL ORDER B
+# id longlong(20) charset 63 not_null pri_key unsigned auto_increment part_key from gorm.users
+# created_at datetime(23,3) charset 63 binary from gorm.users
+# updated_at datetime(23,3) charset 63 binary from gorm.users
+# deleted_at datetime(23,3) charset 63 multiple_key binary part_key from gorm.users
+# name var_string(800) charset 255 not_null multiple_key part_key from gorm.users
+# email var_string(760) charset 255 unique_key part_key from gorm.users
+# age tiny(3) charset 63 unsigned from gorm.users
+# balance double(22,31) charset 63 from gorm.users
+# data blob(4294967295) charset 63 blob binary from gorm.users
+  = id | created_at | updated_at | deleted_at | name | email | age | balance | data
+  2 | 2026-12-26 08:41:42.479 | 2026-12-26 08:41:42.479 | \N | B | \N | 18 | 0 | \N
+  1 | 2026-12-26 08:41:42.469 | 2026-12-26 08:41:42.469 | \N | A | a@x.io | 18 | 0 | 0x003f
+  rows 2
+>>> 1e0446d1 s1 SELECT * FROM `orders` WHERE `orders`.`user_id` IN (2,1) AND total > 1
+# id longlong(20) charset 63 not_null pri_key unsigned auto_increment part_key from gorm.orders
+# user_id longlong(20) charset 63 multiple_key unsigned part_key from gorm.orders
+# total newdecimal(12,2) charset 63 from gorm.orders
+# at datetime(26,6) charset 63 binary from gorm.orders
+# note var_string(200) charset 255 multiple_key part_key from gorm.orders
+  = id | user_id | total | at | note
+  1 | 1 | 1.50 | 1970-01-01 00:00:00.000000 | 
+  2 | 1 | 2.00 | 1970-01-01 00:00:09.000005 | 
+  rows 2
+>>> e16f588f s1 SELECT * FROM `user_tags` WHERE `user_tags`.`user_id` IN (2,1)
+# user_id longlong(20) charset 63 not_null pri_key unsigned no_default_value part_key from gorm.user_tags
+# tag_id longlong(20) charset 63 not_null pri_key multiple_key unsigned no_default_value part_key from gorm.user_tags
+  = user_id | tag_id
+  1 | 1
+  1 | 2
+  rows 2
+>>> c01062e5 s1 SELECT * FROM `tags` WHERE `tags`.`id` IN (1,2)
+# id longlong(20) charset 63 not_null pri_key unsigned auto_increment part_key from gorm.tags
+# name var_string(120) charset 255 unique_key part_key from gorm.tags
+  = id | name
+  1 | x
+  2 | y
+  rows 2
+>>> 1a9bb125 s1 SELECT DISTINCT users.id,users.name FROM `users` JOIN orders ON orders.user_id = users.id WHERE `use
+# id longlong(20) charset 63 not_null unsigned from gorm.users
+# name var_string(800) charset 255 not_null from gorm.users
+  = id | name
+  1 | A
+  rows 1
+>>> a0134cd9 s1 SELECT * FROM `users` WHERE `users`.`id` = 1 AND `users`.`deleted_at` IS NULL AND `users`.`id` = 1 O
+# id longlong(20) charset 63 not_null pri_key unsigned auto_increment part_key from gorm.users
+# created_at datetime(23,3) charset 63 binary from gorm.users
+# updated_at datetime(23,3) charset 63 binary from gorm.users
+# deleted_at datetime(23,3) charset 63 multiple_key binary part_key from gorm.users
+# name var_string(800) charset 255 not_null multiple_key part_key from gorm.users
+# email var_string(760) charset 255 unique_key part_key from gorm.users
+# age tiny(3) charset 63 unsigned from gorm.users
+# balance double(22,31) charset 63 from gorm.users
+# data blob(4294967295) charset 63 blob binary from gorm.users
+  = id | created_at | updated_at | deleted_at | name | email | age | balance | data
+  1 | 2026-12-26 08:41:42.469 | 2026-12-26 08:41:42.469 | \N | A | a@x.io | 18 | 0 | 0x003f
+  rows 1
+>>> 4f9863d6 s1 START TRANSACTION
+  ok 0
+>>> 6510f560 s1 UPDATE `users` SET `age`=age + 1,`name`='AA',`updated_at`='2026-12-26 08:41:43.273' WHERE `users`.`d
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> e7495779 s1 INSERT INTO `orders` (`user_id`,`total`,`at`,`note`,`id`) VALUES (1,1.5,'1970-01-01','',1),(1,2,'197
+  ok 0 Records: 2  Duplicates: 0  Warnings: 1
+  warning 1287 'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead
+>>> 58414262 s1 INSERT INTO `tags` (`name`,`id`) VALUES ('x',1),('y',2) ON DUPLICATE KEY UPDATE `id`=`id`
+  ok 0 Records: 2  Duplicates: 0  Warnings: 0
+>>> 04d59989 s1 INSERT INTO `user_tags` (`user_id`,`tag_id`) VALUES (1,1),(1,2) ON DUPLICATE KEY UPDATE `user_id`=`u
+  ok 0 Records: 2  Duplicates: 0  Warnings: 0
+>>> 063a60c3 s1 COMMIT
+  ok 0
+>>> 50986569 s1 START TRANSACTION
+  ok 0
+>>> cfd18357 s1 INSERT INTO `tags` (`name`,`id`) VALUES ('xx',1) ON DUPLICATE KEY UPDATE `name`=VALUES(`name`)
+  ok 2 id 1
+  warning 1287 'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead
+>>> 053a5f30 s1 COMMIT
+  ok 0
+>>> 519866fc s1 START TRANSACTION
+  ok 0
+>>> f9226046 s1 INSERT INTO `tags` (`name`) VALUES ('xx') ON DUPLICATE KEY UPDATE `id`=`id`
+  ok 0
+>>> 0c3a6a35 s1 COMMIT
+  ok 0
+>>> 89fb9962 s1 SELECT age, count(*) as n, max(created_at) as m FROM `users` WHERE `users`.`deleted_at` IS NULL GROU
+# age tiny(3) charset 63 unsigned num from gorm.users
+# n longlong(21) charset 63 not_null
+# m datetime(23,3) charset 63 binary
+  = age | n | m
+  18 | 3 | 2026-12-26 08:41:42.481
+  19 | 1 | 2026-12-26 08:41:42.469
+  rows 2
+>>> 5298688f s1 START TRANSACTION
+  ok 0
+>>> 72df60c3 s1 SELECT * FROM `users` WHERE `users`.`id` = 1 AND `users`.`deleted_at` IS NULL AND `users`.`id` = 1 O
+# id longlong(20) charset 63 not_null pri_key unsigned auto_increment part_key from gorm.users
+# created_at datetime(23,3) charset 63 binary from gorm.users
+# updated_at datetime(23,3) charset 63 binary from gorm.users
+# deleted_at datetime(23,3) charset 63 multiple_key binary part_key from gorm.users
+# name var_string(800) charset 255 not_null multiple_key part_key from gorm.users
+# email var_string(760) charset 255 unique_key part_key from gorm.users
+# age tiny(3) charset 63 unsigned from gorm.users
+# balance double(22,31) charset 63 from gorm.users
+# data blob(4294967295) charset 63 blob binary from gorm.users
+  = id | created_at | updated_at | deleted_at | name | email | age | balance | data
+  1 | 2026-12-26 08:41:42.469 | 2026-12-26 08:41:43.273 | \N | AA | a@x.io | 19 | 0 | 0x003f
+  rows 1
+>>> 82ec482d s1 SAVEPOINT sp4490742429765331854
+  ok 0
+>>> 264e4ab7 s1 UPDATE `users` SET `deleted_at`='2026-12-26 08:41:43.513' WHERE `users`.`id` = 2 AND `users`.`delete
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 88a47568 s1 ROLLBACK TO SAVEPOINT sp4490742429765331854
+  ok 0
+>>> 6dfad30b s1 DELETE FROM `user_tags` WHERE `user_tags`.`user_id` = 1
+  ok 2
+>>> 0b3a68a2 s1 COMMIT
+  ok 0
+>>> 53986a22 s1 START TRANSACTION
+  ok 0
+>>> e8858b9c s1 UPDATE `users` SET `deleted_at`='2026-12-26 08:41:43.555' WHERE `users`.`id` = 3 AND `users`.`delete
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 0a3a670f s1 COMMIT
+  ok 0
+>>> 54986bb5 s1 START TRANSACTION
+  ok 0
+>>> 908ea6c3 s1 DELETE FROM `users` WHERE deleted_at IS NOT NULL
+  ok 1
+>>> 093a657c s1 COMMIT
+  ok 0
+>>> 9c8f63fb s1 SELECT count(*) FROM `users` WHERE `users`.`deleted_at` IS NULL
+# count(*) longlong(21) charset 63 not_null binary
+  = count(*)
+  3
+  rows 1
+>>> 95782e73 s1 SET FOREIGN_KEY_CHECKS = 0
+  ok 0
+>>> 78e22a59 s1 DROP TABLE IF EXISTS `user_tags` CASCADE
+  ok 0
+>>> b72fe308 s1 SET FOREIGN_KEY_CHECKS = 1
+  ok 0

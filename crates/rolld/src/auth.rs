@@ -101,6 +101,8 @@ pub const RULES: &[Rule] = &[
     Rule { route: "/v1/projects", access: Access::User("Postgres: the databases in a person's projects, as their role there allows (docs/members.md)") },
     Rule { route: "/v1/endpoints", access: Access::User("Postgres: the endpoints of the databases in a person's projects, as their role there allows") },
     Rule { route: "/v1/redis", access: Access::User("Redis: the databases in a person's projects, as their role there allows (docs/members.md)") },
+    Rule { route: "/v1/sqlite", access: Access::User("roll sqlite: the databases in a person's projects, as their role there allows (docs/members.md)") },
+    Rule { route: "/v1/mysql", access: Access::User("roll mysql: the databases in a person's projects, as their role there allows (docs/members.md)") },
     // `/v1/apps` itself (every service on the deployment) and its event feed stay the operator's;
     // a person reaches services, projects and transfers.
     Rule { route: "/v1/apps/services", access: Access::User("roll apps: the services in a person's projects, as their role there allows (docs/members.md)") },
@@ -385,7 +387,7 @@ pub fn edge() -> bool {
 /// Every address rolld may listen on with these flags.
 fn listeners(a: &Args) -> Vec<SocketAddr> {
     let (q, n) = (&a.queues, &a.nosql);
-    let mut l = vec![a.api, a.proxy, a.redis, a.redis_http, a.kafka, a.s3, a.storage_api];
+    let mut l = vec![a.api, a.proxy, a.redis, a.redis_http, a.sqlite, a.mysql, a.kafka, a.s3, a.storage_api];
     l.extend([q.amqp, q.management, q.stomp, q.web_stomp, q.mqtt, q.web_mqtt, q.stream, q.http]);
     l.extend([n.nosql_cql, n.nosql_cql_shard_aware, n.nosql_alternator, n.nosql_rest]);
     l.extend([n.nosql_alternator_https, n.nosql_cql_tls, n.nosql_cql_shard_aware_tls, n.nosql_metrics].into_iter().flatten());

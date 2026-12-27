@@ -70,7 +70,9 @@ it("shows every field of a request, and says what of it isn't there", () => {
   const push = { ref: "refs/heads/main", old: "0", new: "a1", action: "write" };
   for (const readable of [{ sql: "select 1" }, { query: "select 1" }, { command: ["GET", "a"] }, { tool: "get", arguments: {} }, { updates: [push] }])
     expect(shown({ ...readable, also: "this" }).lines, JSON.stringify(readable)).toEqual(["also: this"]);
+  expect(shown({ statements: [{ sql: "delete from t where a = ?", params: [5] }, { sql: "select 1" }], read_only: false })).toEqual({ lines: ["params: 5", "read only: no"], text: "delete from t where a = ?params5select 1read onlyno" });
   // One that isn't quite it is told field by field.
+  expect(shown({ statements: [{ sql: "select 1" }, "… (3 more)"] }).lines).toEqual(["statements 1 sql: select 1", "statements 2: and 3 more, not kept"]);
   expect(shown({ updates: [{ ref: "refs/heads/main" }] }).lines).toEqual(["updates 1 ref: refs/heads/main"]);
   expect(shown({ updates: [{ ...push, force: true }] }).lines).toContain("updates 1 force: yes");
   expect(shown({ updates: [push], before_push: "no" }).lines).toContain('before push: "no"');

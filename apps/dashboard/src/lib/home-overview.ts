@@ -15,7 +15,7 @@ export const KIND_HOME: Partial<Record<ResourceKind, string>> = {
 };
 
 /** The order Home lists kinds in: what runs your code, then data, then messaging, then source, then the MCP servers agents reach. */
-export const KIND_ORDER: ResourceKind[] = ["service", "postgres", "redis", "nosql", "search", "stream", "queue", "tasks", "bucket", "repo", "mcp_upstream"];
+export const KIND_ORDER: ResourceKind[] = ["service", "postgres", "redis", "sqlite", "mysql", "nosql", "search", "stream", "queue", "tasks", "bucket", "repo", "mcp_upstream"];
 
 /** How many resources are up, asleep (scaled to zero) and failing. A repository is there and runs nothing: it's in the total alone, until something is wrong with it. */
 export interface Tally {

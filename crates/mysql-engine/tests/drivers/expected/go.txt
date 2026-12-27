@@ -1,0 +1,80 @@
+wrong password {0x415, "28000", "Access denied for user 'driver'@'localhost' (using password: YES)"}
+ping {"<nil>"}
+text column {"id", "INT", false, true, 0, false, 0, 0, false, "int32"}
+text column {"ti", "TINYINT", true, true, 0, false, 0, 0, false, "sql.NullInt64"}
+text column {"b1", "TINYINT", true, true, 0, false, 0, 0, false, "sql.NullInt64"}
+text column {"sm", "SMALLINT", true, true, 0, false, 0, 0, false, "sql.NullInt64"}
+text column {"md", "MEDIUMINT", true, true, 0, false, 0, 0, false, "sql.NullInt64"}
+text column {"bi", "BIGINT", true, true, 0, false, 0, 0, false, "sql.NullInt64"}
+text column {"bu", "UNSIGNED BIGINT", true, true, 0, false, 0, 0, false, "sql.NullInt64"}
+text column {"de", "DECIMAL", true, true, 0, false, 20, 5, true, "sql.NullString"}
+text column {"fl", "FLOAT", true, true, 0, false, 9223372036854775807, 9223372036854775807, true, "sql.NullFloat64"}
+text column {"db", "DOUBLE", true, true, 0, false, 9223372036854775807, 9223372036854775807, true, "sql.NullFloat64"}
+text column {"da", "DATE", true, true, 0, false, 0, 0, false, "sql.NullTime"}
+text column {"dt", "DATETIME", true, true, 0, false, 6, 6, true, "sql.NullTime"}
+text column {"ts", "TIMESTAMP", true, true, 0, false, 0, 0, true, "sql.NullTime"}
+text column {"tm", "TIME", true, true, 0, false, 3, 3, true, "sql.NullString"}
+text column {"yr", "YEAR", true, true, 0, false, 0, 0, false, "sql.NullInt64"}
+text column {"ch", "CHAR", true, true, 0, false, 0, 0, false, "sql.NullString"}
+text column {"vc", "VARCHAR", true, true, 0, false, 0, 0, false, "sql.NullString"}
+text column {"tx", "TEXT", true, true, 0, false, 0, 0, false, "sql.NullString"}
+text column {"bn", "BINARY", true, true, 0, false, 0, 0, false, "[]uint8"}
+text column {"bl", "BLOB", true, true, 0, false, 0, 0, false, "[]uint8"}
+text column {"js", "JSON", true, true, 0, false, 0, 0, false, "sql.NullString"}
+text column {"en", "ENUM", true, true, 0, false, 0, 0, false, "sql.NullString"}
+text column {"st", "SET", true, true, 0, false, 0, 0, false, "sql.NullString"}
+text column {"bt", "BIT", true, true, 0, false, 0, 0, false, "[]uint8"}
+text {"int64:1 | int64:-128 | int64:1 | int64:-32768 | int64:8388607 | int64:-9223372036854775808 | uint64:18446744073709551615 | string:-123456789012345.67890 | float32:1.5 | float64:0.1 | time.Time:2024-02-29 00:00:00 +0000 UTC | time.Time:2024-02-29 23:59:59.123456 +0000 UTC | time.Time:2024-01-01 00:00:00 +0000 UTC | string:-12:34:56.789 | int64:2024 | string:ab | string:héllo 😀 | string:text | string:\x00\xff\x01 | string:\x00\x01 | string:{\"k\": [1, \"é\"]} | string:b | string:x,y | string:\x01\x01"}
+text {"int64:2 | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil>"}
+text {"int64:3 | int64:0 | int64:0 | int64:0 | int64:0 | int64:0 | uint64:0 | string:0.00000 | float32:0 | float64:0 | time.Time:0001-01-01 00:00:00 +0000 UTC | time.Time:1000-01-01 00:00:00 +0000 UTC | <nil>:<nil> | string:00:00:00.000 | int64:0 | string: | string: | string: | string:\x00\x00\x00 | string: | string:[] | string:a | string: | string:\x00\x00"}
+binary column {"id", "INT", false, true, 0, false, 0, 0, false, "int32"}
+binary column {"ti", "TINYINT", true, true, 0, false, 0, 0, false, "sql.NullInt64"}
+binary column {"b1", "TINYINT", true, true, 0, false, 0, 0, false, "sql.NullInt64"}
+binary column {"sm", "SMALLINT", true, true, 0, false, 0, 0, false, "sql.NullInt64"}
+binary column {"md", "MEDIUMINT", true, true, 0, false, 0, 0, false, "sql.NullInt64"}
+binary column {"bi", "BIGINT", true, true, 0, false, 0, 0, false, "sql.NullInt64"}
+binary column {"bu", "UNSIGNED BIGINT", true, true, 0, false, 0, 0, false, "sql.NullInt64"}
+binary column {"de", "DECIMAL", true, true, 0, false, 20, 5, true, "sql.NullString"}
+binary column {"fl", "FLOAT", true, true, 0, false, 9223372036854775807, 9223372036854775807, true, "sql.NullFloat64"}
+binary column {"db", "DOUBLE", true, true, 0, false, 9223372036854775807, 9223372036854775807, true, "sql.NullFloat64"}
+binary column {"da", "DATE", true, true, 0, false, 0, 0, false, "sql.NullTime"}
+binary column {"dt", "DATETIME", true, true, 0, false, 6, 6, true, "sql.NullTime"}
+binary column {"ts", "TIMESTAMP", true, true, 0, false, 0, 0, true, "sql.NullTime"}
+binary column {"tm", "TIME", true, true, 0, false, 3, 3, true, "sql.NullString"}
+binary column {"yr", "YEAR", true, true, 0, false, 0, 0, false, "sql.NullInt64"}
+binary column {"ch", "CHAR", true, true, 0, false, 0, 0, false, "sql.NullString"}
+binary column {"vc", "VARCHAR", true, true, 0, false, 0, 0, false, "sql.NullString"}
+binary column {"tx", "TEXT", true, true, 0, false, 0, 0, false, "sql.NullString"}
+binary column {"bn", "BINARY", true, true, 0, false, 0, 0, false, "[]uint8"}
+binary column {"bl", "BLOB", true, true, 0, false, 0, 0, false, "[]uint8"}
+binary column {"js", "JSON", true, true, 0, false, 0, 0, false, "sql.NullString"}
+binary column {"en", "ENUM", true, true, 0, false, 0, 0, false, "sql.NullString"}
+binary column {"st", "SET", true, true, 0, false, 0, 0, false, "sql.NullString"}
+binary column {"bt", "BIT", true, true, 0, false, 0, 0, false, "[]uint8"}
+binary {"int64:1 | int64:-128 | int64:1 | int64:-32768 | int64:8388607 | int64:-9223372036854775808 | string:18446744073709551615 | string:-123456789012345.67890 | float32:1.5 | float64:0.1 | time.Time:2024-02-29 00:00:00 +0000 UTC | time.Time:2024-02-29 23:59:59.123456 +0000 UTC | time.Time:2024-01-01 00:00:00 +0000 UTC | string:-12:34:56.789 | int64:2024 | string:ab | string:héllo 😀 | string:text | string:\x00\xff\x01 | string:\x00\x01 | string:{\"k\": [1, \"é\"]} | string:b | string:x,y | string:\x01\x01"}
+binary {"int64:2 | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil> | <nil>:<nil>"}
+binary {"int64:3 | int64:0 | int64:0 | int64:0 | int64:0 | int64:0 | int64:0 | string:0.00000 | float32:0 | float64:0 | time.Time:0001-01-01 00:00:00 +0000 UTC | time.Time:1000-01-01 00:00:00 +0000 UTC | <nil>:<nil> | string:00:00:00.000 | int64:0 | string: | string: | string: | string:\x00\x00\x00 | string: | string:[] | string:a | string: | string:\x00\x00"}
+params column {"?", "BIGINT", true, true, 0, false, 0, 0, false, "sql.NullInt64"}
+params column {"?", "UNSIGNED BIGINT", true, true, 0, false, 0, 0, false, "sql.NullInt64"}
+params column {"?", "DOUBLE", true, true, 0, false, 9223372036854775807, 9223372036854775807, true, "sql.NullFloat64"}
+params column {"?", "VARCHAR", true, true, 0, false, 0, 0, false, "sql.NullString"}
+params column {"?", "VARCHAR", true, true, 0, false, 0, 0, false, "sql.NullString"}
+params column {"?", "VARCHAR", true, true, 0, false, 0, 0, false, "sql.NullString"}
+params {"int64:-1 | string:18446744073709551615 | float64:1.5 | string:é😀 | string:\x00\xff | <nil>:<nil>"}
+error {0x47a, "42S02", "Table 'drivers_go.nope' doesn't exist"}
+insert {"<nil>"}
+inserted {2, true}
+duplicate {0x426, "23000", "Duplicate entry 'g1' for key 'types.vc'"}
+transaction {0, 2}
+read only {"<nil>"}
+write in it {0x700, "25006", "Cannot execute statement in a READ ONLY transaction."}
+timeout {"context deadline exceeded"}
+prepare {"<nil>"}
+concurrent {1275}
+big {17825792}
+multi {"<nil>"}
+set {1}
+set {2}
+interpolated column {"it's", "VARCHAR", false, true, 0, false, 0, 0, false, "string"}
+interpolated column {"5", "BIGINT", false, true, 0, false, 0, 0, false, "int64"}
+interpolated {"string:it's | int64:5"}

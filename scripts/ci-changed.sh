@@ -17,7 +17,9 @@ if grep -qxE '\.github/workflows/ci\.yml|\.github/actions/.*|scripts/ci-.*' <<<"
 # touched <pattern> [<pattern of paths that don't count>]
 touched() {
   [ -n "$everything" ] && return 0
-  grep -E "^($1)" <<<"$paths" | grep -qvE "^(${2:-$^})"
+  # Not -q: it ends at its first line, the grep before it then fails on a long list, and with pipefail
+  # a change of many files would count as one of none.
+  grep -E "^($1)" <<<"$paths" | grep -vE "^(${2:-$^})" > /dev/null
 }
 yes() { if touched "$@"; then echo true; else echo false; fi; }
 

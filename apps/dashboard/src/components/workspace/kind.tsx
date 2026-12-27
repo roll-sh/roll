@@ -4,6 +4,8 @@ import type { ResourceKind } from "@/lib/workspace-api";
 export const KIND_ICON: Record<ResourceKind, LucideIcon> = {
   postgres: Database,
   redis: Zap,
+  sqlite: Database,
+  mysql: Database,
   nosql: Boxes,
   search: TextSearch,
   stream: Waves,
@@ -19,6 +21,8 @@ export const KIND_ICON: Record<ResourceKind, LucideIcon> = {
 export const KIND_FAMILY: Record<ResourceKind, "data" | "build" | "messaging" | "platform"> = {
   postgres: "data",
   redis: "data",
+  sqlite: "data",
+  mysql: "data",
   nosql: "data",
   search: "data",
   bucket: "data",

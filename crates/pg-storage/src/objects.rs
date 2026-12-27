@@ -65,6 +65,27 @@ fn local_cas_lock() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
+/// The S3 client of every [`Objects`], before it's built: for whoever looks at what goes over the wire
+/// (`storage-check`).
+pub fn s3_builder(bucket: &str, region: Option<&str>, endpoint: Option<&str>) -> anyhow::Result<AmazonS3Builder> {
+    let mut b = AmazonS3Builder::from_env().with_bucket_name(bucket);
+    // AWS reserves the `--x-s3` suffix for S3 Express One Zone directory buckets,
+    // which need session authentication and zonal endpoints.
+    if bucket.ends_with("--x-s3") {
+        b = b.with_s3_express(true);
+    }
+    if let Some(r) = region {
+        b = b.with_region(r);
+    }
+    if let Some(e) = endpoint {
+        b = b.with_endpoint(e).with_allow_http(e.starts_with("http://"));
+    }
+    if let Some(c) = crate::container_credentials::ContainerCredentials::from_env()? {
+        b = b.with_credentials(Arc::new(c));
+    }
+    Ok(b)
+}
+
 const PART_SIZE: usize = 8 * 1024 * 1024;
 
 /// An upload in parts that is ended when it fails and when whoever makes it goes away: S3 keeps the
@@ -155,6 +176,11 @@ impl Objects {
         Self { store, signer: None, description: description.into(), durable: true, local: false }
     }
 
+    /// The same storage with every request going through `layer` (one that counts them, say).
+    pub fn wrap(&self, layer: impl FnOnce(Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore>) -> Self {
+        Self { store: layer(self.store.clone()), ..self.clone() }
+    }
+
     /// Whether a write is on stable storage when it returns.
     pub fn durable(&self) -> bool {
         self.durable
@@ -168,22 +194,7 @@ impl Objects {
                 Self { store: Arc::new(store), signer: None, description: format!("file://{}", dir.display()), durable: fsync, local: true }
             }
             StorageConfig::S3 { bucket, region, endpoint, prefix } => {
-                let mut b = AmazonS3Builder::from_env().with_bucket_name(bucket);
-                // AWS reserves the `--x-s3` suffix for S3 Express One Zone directory buckets,
-                // which need session authentication and zonal endpoints.
-                if bucket.ends_with("--x-s3") {
-                    b = b.with_s3_express(true);
-                }
-                if let Some(r) = region {
-                    b = b.with_region(r);
-                }
-                if let Some(e) = endpoint {
-                    b = b.with_endpoint(e).with_allow_http(e.starts_with("http://"));
-                }
-                if let Some(c) = crate::container_credentials::ContainerCredentials::from_env()? {
-                    b = b.with_credentials(Arc::new(c));
-                }
-                let s3 = b.build()?;
+                let s3 = s3_builder(bucket, region.as_deref(), endpoint.as_deref())?.build()?;
                 let description = match prefix {
                     Some(p) => format!("s3://{bucket}/{p}"),
                     None => format!("s3://{bucket}"),
@@ -245,14 +256,22 @@ impl Objects {
 
     /// Create `key` only if no object is there (S3 `If-None-Match: *`). `None` when another
     /// object is there. A retried request that finds its own earlier attempt stored (same bytes)
-    /// counts as created.
+    /// counts as created. S3 also refuses (409) while another request for the key is under way,
+    /// maybe this one's earlier attempt: then it's asked again until something is there.
     pub async fn put_new(&self, key: &str, data: Bytes) -> anyhow::Result<Option<ObjectVersion>> {
-        let opts = object_store::PutOptions { mode: object_store::PutMode::Create, ..Default::default() };
-        match self.store.put_opts(&ObjPath::from(key), PutPayload::from_bytes(data.clone()), opts).await {
-            Ok(r) => Ok(Some(ObjectVersion::of_put(r))),
-            Err(object_store::Error::AlreadyExists { .. }) => self.same_bytes(key, &data).await,
-            Err(e) => Err(e.into()),
+        for tries in 0..8 {
+            let opts = object_store::PutOptions { mode: object_store::PutMode::Create, ..Default::default() };
+            match self.store.put_opts(&ObjPath::from(key), PutPayload::from_bytes(data.clone()), opts).await {
+                Ok(r) => return Ok(Some(ObjectVersion::of_put(r))),
+                Err(object_store::Error::AlreadyExists { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+            if let Some((there, v)) = self.get_versioned(key).await? {
+                return Ok((there == data).then_some(v));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25 << tries)).await;
         }
+        anyhow::bail!("{key} is being written by another request, and doesn't get there")
     }
 
     /// Compare-and-swap: replace `key` only if it's still at version `expected` (S3 `If-Match`),
@@ -368,17 +387,47 @@ impl Objects {
 
     /// All objects under `prefix` as `(key, size)`.
     pub async fn list(&self, prefix: &str) -> anyhow::Result<Vec<(String, u64)>> {
-        let prefix = ObjPath::from(prefix.trim_end_matches('/'));
+        Self::listed(self.store.list(Some(&ObjPath::from(prefix.trim_end_matches('/'))))).await
+    }
+
+    /// The objects under `prefix` whose keys sort after `after`, as `(key, size)`: on S3 only they
+    /// are listed (`start-after`).
+    pub async fn list_after(&self, prefix: &str, after: &str) -> anyhow::Result<Vec<(String, u64)>> {
+        Self::listed(self.store.list_with_offset(Some(&ObjPath::from(prefix.trim_end_matches('/'))), &ObjPath::from(after))).await
+    }
+
+    /// [`Objects::list`] for more keys than belong in memory: each goes to `f` with its size.
+    pub async fn list_each(&self, prefix: &str, f: impl FnMut(&str, u64)) -> anyhow::Result<()> {
+        Self::each(self.store.list(Some(&ObjPath::from(prefix.trim_end_matches('/')))), f).await
+    }
+
+    async fn listed(stream: futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>) -> anyhow::Result<Vec<(String, u64)>> {
         let mut out = Vec::new();
-        let mut stream = self.store.list(Some(&prefix));
+        Self::each(stream, |key, size| out.push((key.to_string(), size))).await?;
+        Ok(out)
+    }
+
+    async fn each(mut stream: futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>, mut f: impl FnMut(&str, u64)) -> anyhow::Result<()> {
         while let Some(meta) = stream.next().await {
             match meta {
-                Ok(m) => out.push((m.location.to_string(), m.size)),
+                Ok(m) => f(m.location.as_ref(), m.size),
                 Err(object_store::Error::NotFound { .. }) => break,
                 Err(e) => return Err(e.into()),
             }
         }
-        Ok(out)
+        Ok(())
+    }
+
+    /// Delete many objects, on S3 a thousand to a request. Those that aren't there are fine.
+    pub async fn delete_all(&self, keys: impl Iterator<Item = String> + Send + 'static) -> anyhow::Result<()> {
+        let mut gone = self.store.delete_stream(futures::stream::iter(keys.map(|k| Ok(ObjPath::from(k)))).boxed());
+        while let Some(r) = gone.next().await {
+            match r {
+                Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
     }
 
     pub async fn delete_prefix(&self, prefix: &str) -> anyhow::Result<usize> {
@@ -516,10 +565,15 @@ pub(crate) mod tests {
         listed.sort();
         assert_eq!(listed, vec![("a/b".to_string(), 5), ("a/c/d".to_string(), 1)]);
         assert_eq!(o.list("missing/").await.unwrap(), vec![]);
+        assert_eq!(o.list_after("a/", "a/b").await.unwrap(), vec![("a/c/d".to_string(), 1)]);
+        assert_eq!(o.list_after("missing/", "missing/x").await.unwrap(), vec![]);
         assert_eq!(o.delete_prefix("a/").await.unwrap(), 2);
         assert!(o.get("a/b").await.unwrap().is_none());
         assert!(o.get("z").await.unwrap().is_some());
         o.delete("never-existed").await.unwrap();
+        o.put("a/x", Bytes::from_static(b"!")).await.unwrap();
+        o.delete_all(["a/x", "a/never", "z"].map(String::from).into_iter()).await.unwrap();
+        assert_eq!(o.list("").await.unwrap(), vec![]);
     }
 
     #[tokio::test]

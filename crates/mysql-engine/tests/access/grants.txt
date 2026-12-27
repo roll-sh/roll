@@ -1,0 +1,238 @@
+# What GRANT keeps and SHOW GRANTS says.
+root: create database app
+root: create database other
+root: create table app.t (a int primary key, b int, c varchar(10))
+root: create table app.u (x int)
+root: create procedure app.p() select 1
+root: create function app.f() returns int deterministic return 1
+root: create user alice, bob@localhost, 'carol'@'10.%'
+root: show grants for alice
+  | GRANT USAGE ON *.* TO `alice`@`%`
+root: show grants for bob@localhost
+  | GRANT USAGE ON *.* TO `bob`@`localhost`
+root: grant select on app.* to alice
+root: show grants for alice
+  | GRANT USAGE ON *.* TO `alice`@`%`
+  | GRANT SELECT ON `app`.* TO `alice`@`%`
+root: grant select, insert, update, delete on *.* to alice
+root: show grants for alice
+  | GRANT SELECT, INSERT, UPDATE, DELETE ON *.* TO `alice`@`%`
+  | GRANT SELECT ON `app`.* TO `alice`@`%`
+root: grant all on other.* to alice with grant option
+root: show grants for alice
+  | GRANT SELECT, INSERT, UPDATE, DELETE ON *.* TO `alice`@`%`
+  | GRANT SELECT ON `app`.* TO `alice`@`%`
+  | GRANT ALL PRIVILEGES ON `other`.* TO `alice`@`%` WITH GRANT OPTION
+root: grant all privileges on *.* to bob@localhost
+root: show grants for bob@localhost
+  | GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, RELOAD, SHUTDOWN, PROCESS, FILE, REFERENCES, INDEX, ALTER, SHOW DATABASES, SUPER, CREATE TEMPORARY TABLES, LOCK TABLES, EXECUTE, REPLICATION SLAVE, REPLICATION CLIENT, CREATE VIEW, SHOW VIEW, CREATE ROUTINE, ALTER ROUTINE, CREATE USER, EVENT, TRIGGER, CREATE TABLESPACE, CREATE ROLE, DROP ROLE ON *.* TO `bob`@`localhost`
+  | GRANT ALLOW_NONEXISTENT_DEFINER,APPLICATION_PASSWORD_ADMIN,AUDIT_ABORT_EXEMPT,AUDIT_ADMIN,AUTHENTICATION_POLICY_ADMIN,BACKUP_ADMIN,BINLOG_ADMIN,BINLOG_ENCRYPTION_ADMIN,CLONE_ADMIN,CONNECTION_ADMIN,ENCRYPTION_KEY_ADMIN,FIREWALL_EXEMPT,FLUSH_OPTIMIZER_COSTS,FLUSH_PRIVILEGES,FLUSH_STATUS,FLUSH_TABLES,FLUSH_USER_RESOURCES,GROUP_REPLICATION_ADMIN,GROUP_REPLICATION_STREAM,INNODB_REDO_LOG_ARCHIVE,INNODB_REDO_LOG_ENABLE,OPTIMIZE_LOCAL_TABLE,PASSWORDLESS_USER_ADMIN,PERSIST_RO_VARIABLES_ADMIN,REPLICATION_APPLIER,REPLICATION_SLAVE_ADMIN,RESOURCE_GROUP_ADMIN,RESOURCE_GROUP_USER,ROLE_ADMIN,SENSITIVE_VARIABLES_OBSERVER,SERVICE_CONNECTION_ADMIN,SESSION_VARIABLES_ADMIN,SET_ANY_DEFINER,SHOW_ROUTINE,SYSTEM_USER,SYSTEM_VARIABLES_ADMIN,TABLE_ENCRYPTION_ADMIN,TELEMETRY_LOG_ADMIN,TRANSACTION_GTID_TAG,XA_RECOVER_ADMIN ON *.* TO `bob`@`localhost`
+root: grant all privileges on *.* to bob@localhost with grant option
+root: show grants for bob@localhost
+  | GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, RELOAD, SHUTDOWN, PROCESS, FILE, REFERENCES, INDEX, ALTER, SHOW DATABASES, SUPER, CREATE TEMPORARY TABLES, LOCK TABLES, EXECUTE, REPLICATION SLAVE, REPLICATION CLIENT, CREATE VIEW, SHOW VIEW, CREATE ROUTINE, ALTER ROUTINE, CREATE USER, EVENT, TRIGGER, CREATE TABLESPACE, CREATE ROLE, DROP ROLE ON *.* TO `bob`@`localhost` WITH GRANT OPTION
+  | GRANT ALLOW_NONEXISTENT_DEFINER,APPLICATION_PASSWORD_ADMIN,AUDIT_ABORT_EXEMPT,AUDIT_ADMIN,AUTHENTICATION_POLICY_ADMIN,BACKUP_ADMIN,BINLOG_ADMIN,BINLOG_ENCRYPTION_ADMIN,CLONE_ADMIN,CONNECTION_ADMIN,ENCRYPTION_KEY_ADMIN,FIREWALL_EXEMPT,FLUSH_OPTIMIZER_COSTS,FLUSH_PRIVILEGES,FLUSH_STATUS,FLUSH_TABLES,FLUSH_USER_RESOURCES,GROUP_REPLICATION_ADMIN,GROUP_REPLICATION_STREAM,INNODB_REDO_LOG_ARCHIVE,INNODB_REDO_LOG_ENABLE,OPTIMIZE_LOCAL_TABLE,PASSWORDLESS_USER_ADMIN,PERSIST_RO_VARIABLES_ADMIN,REPLICATION_APPLIER,REPLICATION_SLAVE_ADMIN,RESOURCE_GROUP_ADMIN,RESOURCE_GROUP_USER,ROLE_ADMIN,SENSITIVE_VARIABLES_OBSERVER,SERVICE_CONNECTION_ADMIN,SESSION_VARIABLES_ADMIN,SET_ANY_DEFINER,SHOW_ROUTINE,SYSTEM_USER,SYSTEM_VARIABLES_ADMIN,TABLE_ENCRYPTION_ADMIN,TELEMETRY_LOG_ADMIN,TRANSACTION_GTID_TAG,XA_RECOVER_ADMIN ON *.* TO `bob`@`localhost` WITH GRANT OPTION
+root: revoke all privileges, grant option from alice
+root: show grants for alice
+  | GRANT USAGE ON *.* TO `alice`@`%`
+root: grant select (a, b), insert (a), update on app.t to alice
+root: show grants for alice
+  | GRANT USAGE ON *.* TO `alice`@`%`
+  | GRANT SELECT (`a`, `b`), INSERT (`a`), UPDATE ON `app`.`t` TO `alice`@`%`
+root: grant references (b), select on app.t to alice
+root: show grants for alice
+  | GRANT USAGE ON *.* TO `alice`@`%`
+  | GRANT SELECT, SELECT (`a`, `b`), INSERT (`a`), UPDATE, REFERENCES (`b`) ON `app`.`t` TO `alice`@`%`
+root: grant execute on procedure app.p to alice
+root: grant execute, alter routine on function app.f to alice with grant option
+root: show grants for alice
+  | GRANT USAGE ON *.* TO `alice`@`%`
+  | GRANT SELECT, SELECT (`a`, `b`), INSERT (`a`), UPDATE, REFERENCES (`b`) ON `app`.`t` TO `alice`@`%`
+  | GRANT EXECUTE ON PROCEDURE `app`.`p` TO `alice`@`%`
+  | GRANT EXECUTE, ALTER ROUTINE ON FUNCTION `app`.`f` TO `alice`@`%` WITH GRANT OPTION
+root: revoke select (a) on app.t from alice
+root: show grants for alice
+  | GRANT USAGE ON *.* TO `alice`@`%`
+  | GRANT SELECT, SELECT (`b`), INSERT (`a`), UPDATE, REFERENCES (`b`) ON `app`.`t` TO `alice`@`%`
+  | GRANT EXECUTE ON PROCEDURE `app`.`p` TO `alice`@`%`
+  | GRANT EXECUTE, ALTER ROUTINE ON FUNCTION `app`.`f` TO `alice`@`%` WITH GRANT OPTION
+root: revoke select on app.t from alice
+root: show grants for alice
+  | GRANT USAGE ON *.* TO `alice`@`%`
+  | GRANT INSERT (`a`), UPDATE, REFERENCES (`b`) ON `app`.`t` TO `alice`@`%`
+  | GRANT EXECUTE ON PROCEDURE `app`.`p` TO `alice`@`%`
+  | GRANT EXECUTE, ALTER ROUTINE ON FUNCTION `app`.`f` TO `alice`@`%` WITH GRANT OPTION
+root: revoke all on app.t from alice
+root: show grants for alice
+  | GRANT USAGE ON *.* TO `alice`@`%`
+  | GRANT EXECUTE ON PROCEDURE `app`.`p` TO `alice`@`%`
+  | GRANT EXECUTE, ALTER ROUTINE ON FUNCTION `app`.`f` TO `alice`@`%` WITH GRANT OPTION
+root: grant all on app.t to alice
+root: show grants for alice
+  | GRANT USAGE ON *.* TO `alice`@`%`
+  | GRANT ALL PRIVILEGES ON `app`.`t` TO `alice`@`%`
+  | GRANT EXECUTE ON PROCEDURE `app`.`p` TO `alice`@`%`
+  | GRANT EXECUTE, ALTER ROUTINE ON FUNCTION `app`.`f` TO `alice`@`%` WITH GRANT OPTION
+root: grant create temporary tables, lock tables, create view, show view, create routine, alter routine, event, trigger, execute, references, index on app.* to 'carol'@'10.%'
+root: show grants for 'carol'@'10.%'
+  | GRANT USAGE ON *.* TO `carol`@`10.%`
+  | GRANT REFERENCES, INDEX, CREATE TEMPORARY TABLES, LOCK TABLES, EXECUTE, CREATE VIEW, SHOW VIEW, CREATE ROUTINE, ALTER ROUTINE, EVENT, TRIGGER ON `app`.* TO `carol`@`10.%`
+root: grant usage on app.* to 'carol'@'10.%' with grant option
+root: show grants for 'carol'@'10.%'
+  | GRANT USAGE ON *.* TO `carol`@`10.%`
+  | GRANT REFERENCES, INDEX, CREATE TEMPORARY TABLES, LOCK TABLES, EXECUTE, CREATE VIEW, SHOW VIEW, CREATE ROUTINE, ALTER ROUTINE, EVENT, TRIGGER ON `app`.* TO `carol`@`10.%` WITH GRANT OPTION
+root: grant create user, create role, drop role, process, reload, shutdown, show databases, super, replication slave, replication client, file, create tablespace on *.* to 'carol'@'10.%'
+  ? Warning 1287 The SUPER privilege identifier is deprecated
+root: show grants for 'carol'@'10.%'
+  | GRANT RELOAD, SHUTDOWN, PROCESS, FILE, SHOW DATABASES, SUPER, REPLICATION SLAVE, REPLICATION CLIENT, CREATE USER, CREATE TABLESPACE, CREATE ROLE, DROP ROLE ON *.* TO `carol`@`10.%`
+  | GRANT REFERENCES, INDEX, CREATE TEMPORARY TABLES, LOCK TABLES, EXECUTE, CREATE VIEW, SHOW VIEW, CREATE ROUTINE, ALTER ROUTINE, EVENT, TRIGGER ON `app`.* TO `carol`@`10.%` WITH GRANT OPTION
+root: grant backup_admin, system_variables_admin on *.* to alice
+root: grant connection_admin on *.* to alice with grant option
+root: show grants for alice
+  | GRANT USAGE ON *.* TO `alice`@`%`
+  | GRANT BACKUP_ADMIN,SYSTEM_VARIABLES_ADMIN ON *.* TO `alice`@`%`
+  | GRANT CONNECTION_ADMIN ON *.* TO `alice`@`%` WITH GRANT OPTION
+  | GRANT ALL PRIVILEGES ON `app`.`t` TO `alice`@`%`
+  | GRANT EXECUTE ON PROCEDURE `app`.`p` TO `alice`@`%`
+  | GRANT EXECUTE, ALTER ROUTINE ON FUNCTION `app`.`f` TO `alice`@`%` WITH GRANT OPTION
+root: grant nonsense_admin on *.* to alice
+  ! 1149 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use
+root: grant backup_admin on app.* to alice
+  ! 3619 HY000 Illegal privilege level specified for BACKUP_ADMIN
+root: revoke backup_admin on *.* from alice
+root: show grants for alice
+  | GRANT USAGE ON *.* TO `alice`@`%`
+  | GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO `alice`@`%`
+  | GRANT CONNECTION_ADMIN ON *.* TO `alice`@`%` WITH GRANT OPTION
+  | GRANT ALL PRIVILEGES ON `app`.`t` TO `alice`@`%`
+  | GRANT EXECUTE ON PROCEDURE `app`.`p` TO `alice`@`%`
+  | GRANT EXECUTE, ALTER ROUTINE ON FUNCTION `app`.`f` TO `alice`@`%` WITH GRANT OPTION
+root: grant proxy on bob@localhost to alice
+root: grant proxy on ''@'' to alice with grant option
+root: show grants for alice
+  | GRANT USAGE ON *.* TO `alice`@`%` WITH GRANT OPTION
+  | GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO `alice`@`%`
+  | GRANT CONNECTION_ADMIN ON *.* TO `alice`@`%` WITH GRANT OPTION
+  | GRANT ALL PRIVILEGES ON `app`.`t` TO `alice`@`%`
+  | GRANT EXECUTE ON PROCEDURE `app`.`p` TO `alice`@`%`
+  | GRANT EXECUTE, ALTER ROUTINE ON FUNCTION `app`.`f` TO `alice`@`%` WITH GRANT OPTION
+  | GRANT PROXY ON `bob`@`localhost` TO `alice`@`%`
+  | GRANT PROXY ON ``@`` TO `alice`@`%` WITH GRANT OPTION
+root: grant `select` on app.* to alice
+  ! 3619 HY000 Illegal privilege level specified for SELECT
+root: grant file on app.* to alice
+  ! 1221 HY000 Incorrect usage of DB GRANT and GLOBAL PRIVILEGES
+root: grant select (a) on app.* to alice
+  ! 1144 42000 Illegal GRANT/REVOKE command; please consult the manual to see which privileges can be used
+root: grant delete (a) on app.t to alice
+  ! 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(a) on app.t to alice' at line 1
+root: grant select on app.nosuch to alice
+  ! 1146 42S02 Table 'app.nosuch' doesn't exist
+root: grant select (nosuch) on app.t to alice
+  ! 1054 42S22 Unknown column 'nosuch' in 't'
+root: grant insert on app.nosuch to alice
+  ! 1146 42S02 Table 'app.nosuch' doesn't exist
+root: grant create on app.nosuch to alice
+root: grant select on nosuchdb.* to alice
+root: grant execute on procedure app.nosuch to alice
+  ! 1305 42000 PROCEDURE nosuch does not exist
+root: grant select on procedure app.p to alice
+  ! 1144 42000 Illegal GRANT/REVOKE command; please consult the manual to see which privileges can be used
+root: grant execute on app.t to alice
+  ! 1144 42000 Illegal GRANT/REVOKE command; please consult the manual to see which privileges can be used
+root: grant select on app.* to nobody
+  ! 1410 42000 You are not allowed to create a user with GRANT
+root: grant select on app.* to alice, nobody
+  ! 1410 42000 You are not allowed to create a user with GRANT
+root: revoke select on app.* from nobody
+  ! 1141 42000 There is no such grant defined for user 'nobody' on host '%'
+root: revoke if exists select on app.* from nobody ignore unknown user
+  ? Warning 3162 Authorization ID nobody does not exist.
+root: revoke delete on app.* from bob@localhost
+  ! 1141 42000 There is no such grant defined for user 'bob' on host 'localhost'
+root: revoke select on app.u from alice
+  ! 1147 42000 There is no such grant defined for user 'alice' on host '%' on table 'u'
+root: revoke select (b) on app.u from alice
+  ! 1147 42000 There is no such grant defined for user 'alice' on host '%' on table 'u'
+root: revoke execute on procedure app.p from bob@localhost
+  ! 1403 42000 There is no such grant defined for user 'bob' on host 'localhost' on routine 'p'
+root: revoke if exists select on app.u from alice
+  ? Warning 1147 There is no such grant defined for user 'alice' on host '%' on table 'u'
+root: grant select on `app\_x`.* to alice
+root: grant select on `a%`.* to alice
+root: show grants for alice
+  | GRANT USAGE ON *.* TO `alice`@`%` WITH GRANT OPTION
+  | GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO `alice`@`%`
+  | GRANT CONNECTION_ADMIN ON *.* TO `alice`@`%` WITH GRANT OPTION
+  | GRANT SELECT ON `nosuchdb`.* TO `alice`@`%`
+  | GRANT SELECT ON `a%`.* TO `alice`@`%`
+  | GRANT SELECT ON `app\_x`.* TO `alice`@`%`
+  | GRANT CREATE ON `app`.`nosuch` TO `alice`@`%`
+  | GRANT ALL PRIVILEGES ON `app`.`t` TO `alice`@`%`
+  | GRANT EXECUTE ON PROCEDURE `app`.`p` TO `alice`@`%`
+  | GRANT EXECUTE, ALTER ROUTINE ON FUNCTION `app`.`f` TO `alice`@`%` WITH GRANT OPTION
+  | GRANT PROXY ON `bob`@`localhost` TO `alice`@`%`
+  | GRANT PROXY ON ``@`` TO `alice`@`%` WITH GRANT OPTION
+root: grant all on mysql.* to alice
+root: grant all on information_schema.* to alice
+  ! 1044 42000 Access denied for user 'root'@'localhost' to database 'information_schema'
+root: grant select on performance_schema.* to alice
+root: grant insert on performance_schema.* to alice
+root: show grants for alice
+  | GRANT USAGE ON *.* TO `alice`@`%` WITH GRANT OPTION
+  | GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO `alice`@`%`
+  | GRANT CONNECTION_ADMIN ON *.* TO `alice`@`%` WITH GRANT OPTION
+  | GRANT ALL PRIVILEGES ON `mysql`.* TO `alice`@`%`
+  | GRANT SELECT ON `nosuchdb`.* TO `alice`@`%`
+  | GRANT SELECT ON `a%`.* TO `alice`@`%`
+  | GRANT SELECT ON `app\_x`.* TO `alice`@`%`
+  | GRANT SELECT, INSERT ON `performance_schema`.* TO `alice`@`%`
+  | GRANT CREATE ON `app`.`nosuch` TO `alice`@`%`
+  | GRANT ALL PRIVILEGES ON `app`.`t` TO `alice`@`%`
+  | GRANT EXECUTE ON PROCEDURE `app`.`p` TO `alice`@`%`
+  | GRANT EXECUTE, ALTER ROUTINE ON FUNCTION `app`.`f` TO `alice`@`%` WITH GRANT OPTION
+  | GRANT PROXY ON `bob`@`localhost` TO `alice`@`%`
+  | GRANT PROXY ON ``@`` TO `alice`@`%` WITH GRANT OPTION
+root: show grants
+  | GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, RELOAD, SHUTDOWN, PROCESS, FILE, REFERENCES, INDEX, ALTER, SHOW DATABASES, SUPER, CREATE TEMPORARY TABLES, LOCK TABLES, EXECUTE, REPLICATION SLAVE, REPLICATION CLIENT, CREATE VIEW, SHOW VIEW, CREATE ROUTINE, ALTER ROUTINE, CREATE USER, EVENT, TRIGGER, CREATE TABLESPACE, CREATE ROLE, DROP ROLE ON *.* TO `root`@`localhost` WITH GRANT OPTION
+  | GRANT ALLOW_NONEXISTENT_DEFINER,APPLICATION_PASSWORD_ADMIN,AUDIT_ABORT_EXEMPT,AUDIT_ADMIN,AUTHENTICATION_POLICY_ADMIN,BACKUP_ADMIN,BINLOG_ADMIN,BINLOG_ENCRYPTION_ADMIN,CLONE_ADMIN,CONNECTION_ADMIN,ENCRYPTION_KEY_ADMIN,FIREWALL_EXEMPT,FLUSH_OPTIMIZER_COSTS,FLUSH_PRIVILEGES,FLUSH_STATUS,FLUSH_TABLES,FLUSH_USER_RESOURCES,GROUP_REPLICATION_ADMIN,GROUP_REPLICATION_STREAM,INNODB_REDO_LOG_ARCHIVE,INNODB_REDO_LOG_ENABLE,OPTIMIZE_LOCAL_TABLE,PASSWORDLESS_USER_ADMIN,PERSIST_RO_VARIABLES_ADMIN,REPLICATION_APPLIER,REPLICATION_SLAVE_ADMIN,RESOURCE_GROUP_ADMIN,RESOURCE_GROUP_USER,ROLE_ADMIN,SENSITIVE_VARIABLES_OBSERVER,SERVICE_CONNECTION_ADMIN,SESSION_VARIABLES_ADMIN,SET_ANY_DEFINER,SHOW_ROUTINE,SYSTEM_USER,SYSTEM_VARIABLES_ADMIN,TABLE_ENCRYPTION_ADMIN,TELEMETRY_LOG_ADMIN,TRANSACTION_GTID_TAG,XA_RECOVER_ADMIN ON *.* TO `root`@`localhost` WITH GRANT OPTION
+  | GRANT PROXY ON ``@`` TO `root`@`localhost` WITH GRANT OPTION
+root: show grants for current_user()
+  | GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, RELOAD, SHUTDOWN, PROCESS, FILE, REFERENCES, INDEX, ALTER, SHOW DATABASES, SUPER, CREATE TEMPORARY TABLES, LOCK TABLES, EXECUTE, REPLICATION SLAVE, REPLICATION CLIENT, CREATE VIEW, SHOW VIEW, CREATE ROUTINE, ALTER ROUTINE, CREATE USER, EVENT, TRIGGER, CREATE TABLESPACE, CREATE ROLE, DROP ROLE ON *.* TO `root`@`localhost` WITH GRANT OPTION
+  | GRANT ALLOW_NONEXISTENT_DEFINER,APPLICATION_PASSWORD_ADMIN,AUDIT_ABORT_EXEMPT,AUDIT_ADMIN,AUTHENTICATION_POLICY_ADMIN,BACKUP_ADMIN,BINLOG_ADMIN,BINLOG_ENCRYPTION_ADMIN,CLONE_ADMIN,CONNECTION_ADMIN,ENCRYPTION_KEY_ADMIN,FIREWALL_EXEMPT,FLUSH_OPTIMIZER_COSTS,FLUSH_PRIVILEGES,FLUSH_STATUS,FLUSH_TABLES,FLUSH_USER_RESOURCES,GROUP_REPLICATION_ADMIN,GROUP_REPLICATION_STREAM,INNODB_REDO_LOG_ARCHIVE,INNODB_REDO_LOG_ENABLE,OPTIMIZE_LOCAL_TABLE,PASSWORDLESS_USER_ADMIN,PERSIST_RO_VARIABLES_ADMIN,REPLICATION_APPLIER,REPLICATION_SLAVE_ADMIN,RESOURCE_GROUP_ADMIN,RESOURCE_GROUP_USER,ROLE_ADMIN,SENSITIVE_VARIABLES_OBSERVER,SERVICE_CONNECTION_ADMIN,SESSION_VARIABLES_ADMIN,SET_ANY_DEFINER,SHOW_ROUTINE,SYSTEM_USER,SYSTEM_VARIABLES_ADMIN,TABLE_ENCRYPTION_ADMIN,TELEMETRY_LOG_ADMIN,TRANSACTION_GTID_TAG,XA_RECOVER_ADMIN ON *.* TO `root`@`localhost` WITH GRANT OPTION
+  | GRANT PROXY ON ``@`` TO `root`@`localhost` WITH GRANT OPTION
+root: show grants for nobody
+  ! 1141 42000 There is no such grant defined for user 'nobody' on host '%'
+root: grant select on app.* to alice identified by 'x'
+  ! 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'identified by 'x'' at line 1
+root: grant all on app.* to alice@localhost
+  ! 1410 42000 You are not allowed to create a user with GRANT
+root: revoke all privileges, grant option from alice, bob@localhost
+root: show grants for alice
+  | GRANT USAGE ON *.* TO `alice`@`%`
+  | GRANT PROXY ON `bob`@`localhost` TO `alice`@`%`
+  | GRANT PROXY ON ``@`` TO `alice`@`%` WITH GRANT OPTION
+root: grant grant option on app.* to alice
+root: show grants for alice
+  | GRANT USAGE ON *.* TO `alice`@`%`
+  | GRANT USAGE ON `app`.* TO `alice`@`%` WITH GRANT OPTION
+  | GRANT PROXY ON `bob`@`localhost` TO `alice`@`%`
+  | GRANT PROXY ON ``@`` TO `alice`@`%` WITH GRANT OPTION
+root: revoke grant option on app.* from alice
+root: show grants for alice
+  | GRANT USAGE ON *.* TO `alice`@`%`
+  | GRANT PROXY ON `bob`@`localhost` TO `alice`@`%`
+  | GRANT PROXY ON ``@`` TO `alice`@`%` WITH GRANT OPTION
+root: drop table app.t
+root: grant select on app.u to alice
+root: drop table app.u
+root: show grants for alice
+  | GRANT USAGE ON *.* TO `alice`@`%`
+  | GRANT SELECT ON `app`.`u` TO `alice`@`%`
+  | GRANT PROXY ON `bob`@`localhost` TO `alice`@`%`
+  | GRANT PROXY ON ``@`` TO `alice`@`%` WITH GRANT OPTION
+root: drop database app
+root: show grants for alice
+  | GRANT USAGE ON *.* TO `alice`@`%`
+  | GRANT SELECT ON `app`.`u` TO `alice`@`%`
+  | GRANT PROXY ON `bob`@`localhost` TO `alice`@`%`
+  | GRANT PROXY ON ``@`` TO `alice`@`%` WITH GRANT OPTION

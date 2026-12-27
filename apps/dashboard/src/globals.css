@@ -403,6 +403,8 @@
   --kind-mcp_upstream-mark: var(--kind-mcp_upstream);
   --kind-postgres: oklch(var(--lang-l) 0.12 266);
   --kind-redis: oklch(var(--lang-l) 0.13 18);
+  --kind-sqlite: oklch(var(--lang-l) 0.12 246);
+  --kind-mysql: oklch(var(--lang-l) 0.09 210);
   --kind-bucket: oklch(var(--lang-l) 0.13 150);
   --kind-bucket-mark: oklch(var(--lang-l) 0.16 150);
   --kind-queue: oklch(var(--lang-l) 0.13 300);

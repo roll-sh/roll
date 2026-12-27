@@ -77,6 +77,9 @@ pub struct Confirmed {
     /// died, was cut off, or left with requests in flight): takeovers, not planned handoffs.
     /// Always 0 for a renewal.
     pub taken_over: usize,
+    /// Those of `leases` that had no record when this answer took them ([`crate::Guard::unheld`]). None
+    /// for a renewal: what was there before isn't known then.
+    pub unheld: Vec<String>,
 }
 
 /// Who holds a key, for routing.

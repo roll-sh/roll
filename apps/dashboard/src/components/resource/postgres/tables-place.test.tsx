@@ -4,7 +4,7 @@ import { forgetKnown } from "@/lib/known";
 import type { Project } from "@/lib/roll-api";
 import { OpenCard } from "../open";
 import { DatabaseHere, useBranches, useDatabase } from "./data";
-import { Tables } from "./tables-place";
+import { Tables } from "./sql";
 
 const { asked } = vi.hoisted(() => ({ asked: {} as Record<string, string> }));
 vi.mock("@/components/mark-state", () => ({ useMarkBusy: () => {} }));

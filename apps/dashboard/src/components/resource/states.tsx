@@ -66,9 +66,11 @@ export function Gone() {
     </Say>
   );
   if (card.moved) return <Suspense><MovedRepo off={off} /></Suspense>;
+  if (card.kind === "sqlite" || card.kind === "mysql") return <Suspense><GoneServerless off={off} fallback={says} /></Suspense>;
   return card.kind === "search" ? <Suspense><GoneSearch off={off} fallback={says} /></Suspense> : says;
 }
 const MovedRepo = onDemand(() => import("./repo/moved").then((m) => m.MovedRepo));
+const GoneServerless = onDemand(() => import("./serverless/deleted").then((m) => m.GoneServerless));
 /** Only where something failed: under it, once it's here. */
 const Exact = onDemand(() => import("../workspace/exact").then((m) => m.Exact, () => () => null));
 const GoneSearch = onDemand(() => import("../workspace/lost-card").then((m) => m.GoneSearch));

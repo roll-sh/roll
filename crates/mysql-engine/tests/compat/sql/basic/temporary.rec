@@ -1,0 +1,165 @@
+>>> eb2077b7 s1 CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(10))
+  ok 0
+>>> e5c28a50 s1 INSERT INTO t VALUES (1, 'kept'), (2, 'kept')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> cab8ee49 s1 CREATE TEMPORARY TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, v VARCHAR(10), KEY (v))
+  ok 0
+>>> aa8ef8fc s1 INSERT INTO t (v) VALUES ('mine'), ('mine too')
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> 3e876887 s1 SELECT LAST_INSERT_ID()
+# LAST_INSERT_ID() longlong(21) charset 63 not_null unsigned binary
+  = LAST_INSERT_ID()
+  1
+  rows 1
+>>> 66dc0da8 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.t
+# v var_string(40) charset 255 multiple_key part_key from test.t
+  = id | v
+  1 | mine
+  2 | mine too
+  rows 2
+>>> 15548429 s2 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v var_string(40) charset 255 from test.t
+  = id | v
+  1 | kept
+  2 | kept
+  rows 2
+>>> c2f2da3b s1 SHOW CREATE TABLE t
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  t | CREATE TEMPORARY TABLE `t` (\n  `id` int NOT NULL AUTO_INCREMENT,\n  `v` varchar(10) DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  KEY `v` (`v`)\n) ENGINE=InnoDB AUTO_INCREMENT=3 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 7d9a78fe s1 SHOW TABLES
+# Tables_in_test var_string(256) charset 255 not_null binary no_default_value
+  = Tables_in_test
+  t
+  rows 1
+>>> c3c53f21 s1 SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'test'
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  1
+  rows 1
+>>> b04f24e6 s1 SHOW COLUMNS FROM t
+# Field var_string(256) charset 255 not_null
+# Type blob(786420) charset 255 not_null blob
+# Null var_string(12) charset 255 not_null
+# Key var_string(12) charset 255 not_null
+# Default blob(786420) charset 255 blob
+# Extra var_string(160) charset 255 not_null
+  = Field | Type | Null | Key | Default | Extra
+  id | int | NO | PRI | \N | auto_increment
+  v | varchar(10) | YES | MUL | \N | NULL
+  rows 2
+>>> 38ed53ae s1 CREATE TEMPORARY TABLE t (a INT)
+  error 1050 42S01 Table 't' already exists
+>>> 936323b0 s1 CREATE TEMPORARY TABLE IF NOT EXISTS t (a INT)
+  ok 0
+  note 1050 Table 't' already exists
+>>> 81ee4abe s2 CREATE TEMPORARY TABLE t (other INT)
+  ok 0
+>>> ef5907ff s2 SELECT * FROM t
+# other long(11) charset 63 from test.t
+  = other
+  rows 0
+>>> e9fe4532 s2 DROP TABLE t
+  ok 0
+>>> f185d4e3 s2 SELECT COUNT(*) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  2
+  rows 1
+>>> 389f18f1 s1 BEGIN
+  ok 0
+>>> 6e8e1f44 s1 INSERT INTO t (v) VALUES ('gone')
+  ok 1 id 3
+>>> 3b5b1f4f s1 CREATE TEMPORARY TABLE u AS SELECT v, id * 2 AS twice FROM t
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> dd529370 s1 ROLLBACK
+  ok 0
+  warning 1751 The creation of some temporary tables could not be rolled back.
+>>> 67dc0f3b s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.t
+# v var_string(40) charset 255 multiple_key part_key from test.t
+  = id | v
+  1 | mine
+  2 | mine too
+  rows 2
+>>> 97e478be s1 SELECT * FROM u ORDER BY twice
+# v var_string(40) charset 255 from test.u
+# twice longlong(12) charset 63 not_null from test.u
+  = v | twice
+  rows 0
+>>> 203d42fc s1 SELECT a.id FROM t a JOIN t b ON a.id = b.id
+  error 1137 HY000 Can't reopen table: 'a'
+>>> b25ed8e2 s1 UPDATE t SET v = CONCAT(v, '!') WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 35e413ca s1 DELETE FROM t WHERE id = 2
+  ok 1
+>>> 814e05b6 s1 ALTER TABLE t ADD COLUMN w INT DEFAULT 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> a744bffe s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.t
+# v var_string(40) charset 255 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | mine! | 4
+  rows 1
+>>> 5defcd52 s1 TRUNCATE TABLE t
+  ok 0
+>>> 97b2165c s1 SELECT COUNT(*) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> 76f1e22f s1 CREATE TEMPORARY TABLE f (a INT, FOREIGN KEY (a) REFERENCES t (id))
+  error 1215 HY000 Cannot add foreign key constraint
+>>> f3fea52e s1 CREATE TEMPORARY TABLE l LIKE t
+  ok 0
+>>> 68934483 s1 SHOW CREATE TABLE l
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  l | CREATE TEMPORARY TABLE `l` (\n  `id` int NOT NULL AUTO_INCREMENT,\n  `v` varchar(10) DEFAULT NULL,\n  `w` int DEFAULT '4',\n  PRIMARY KEY (`id`),\n  KEY `v` (`v`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> eedcc79c s1 RENAME TABLE l TO m
+  error 1146 42S02 Table 'test.l' doesn't exist
+>>> 03ed11b8 s1 ALTER TABLE l RENAME TO m
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 3b9afe6f s1 SELECT COUNT(*) FROM m
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> 07dc7b9e s1 CREATE VIEW over AS SELECT * FROM m
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'over AS SELECT * FROM m' at line 1
+>>> a03c9896 s1 DROP TEMPORARY TABLE t
+  ok 0
+>>> 68dc10ce s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v var_string(40) charset 255 from test.t
+  = id | v
+  1 | kept
+  2 | kept
+  rows 2
+>>> a13c9a29 s1 DROP TEMPORARY TABLE t
+  error 1051 42S02 Unknown table 'test.t'
+>>> 0383d89f s1 DROP TEMPORARY TABLE IF EXISTS t
+  ok 0
+  note 1051 Unknown table 'test.t'
+>>> cd3e7245 s1 DROP TABLE m, u
+  ok 0
+>>> 7e9a7a91 s1 SHOW TABLES
+# Tables_in_test var_string(256) charset 255 not_null binary no_default_value
+  = Tables_in_test
+  t
+  rows 1
+>>> 6632d5c6 s1 CREATE TEMPORARY TABLE other.x (a INT)
+  error 1049 42000 Unknown database 'other'
+>>> 96260a6c s1 CREATE TEMPORARY TABLE z (a INT PRIMARY KEY) SELECT 1 AS a UNION SELECT 2
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 56ec9e5d s1 
+  left
+>>> 3a55a251 s2 SELECT * FROM z
+  error 1146 42S02 Table 'test.z' doesn't exist

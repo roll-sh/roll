@@ -13,6 +13,7 @@
 //!   a FIPS build (signatures, HMAC, digests, AEAD, randomness).
 //! - [`kdf`] (HKDF-SHA256, PBKDF2), [`aead`] (AES-256-GCM), [`ecdsa`] (P-256), [`ed25519`], [`rsa`]
 //!   (key generation).
+//! - [`block`]: AES by itself, for formats that fix a mode of their own (roll mysql's `AES_ENCRYPT`).
 //! - [`legacy`]: MD5 and SHA-1, only for the protocol uses it names, none of which protects
 //!   anything; a MAC or signature over SHA-1 is refused in a FIPS build.
 //! - [`password`]: password hashes (argon2id; PBKDF2-HMAC-SHA256 in a FIPS build, which still
@@ -20,6 +21,7 @@
 //! - `jwt` (feature `jwt`): jsonwebtoken, on aws-lc in a FIPS build ([`require_fips`] installs it).
 
 pub mod aead;
+pub mod block;
 pub mod ecdsa;
 pub mod ed25519;
 pub mod hmac;

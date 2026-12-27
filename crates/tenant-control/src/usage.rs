@@ -1,0 +1,295 @@
+//! What databases did, by day: counted in memory while they're used, written once a minute, and
+//! only for those that were.
+
+use crate::{Catalog, DAY_MS, PRICES, Prices, Result};
+use parking_lot::Mutex;
+use serde::Serialize;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+const FLUSH_EVERY: Duration = Duration::from_secs(60);
+
+/// What a database did since it was last counted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Used {
+    pub queries: i64,
+    pub rows_read: i64,
+    pub rows_written: i64,
+    pub commits: i64,
+    /// Times it was opened from object storage.
+    pub wakes: i64,
+    /// Its data now, when it's known.
+    pub size_bytes: Option<i64>,
+    /// What it stores that no other database shares (its history too), when it's known.
+    pub stored_bytes: Option<i64>,
+}
+
+/// The most of anything that is counted at a time: far more than a node does in a minute, and a day
+/// of such minutes fits the catalog's 64 bits.
+const MOST: i64 = 1 << 50;
+
+/// A count of somebody else's as it is kept: SQLite's processes aren't believed.
+pub fn count(n: u64) -> i64 {
+    n.min(MOST as u64) as i64
+}
+
+impl Used {
+    fn add(&mut self, o: Used) {
+        for (mine, more) in [
+            (&mut self.queries, o.queries),
+            (&mut self.rows_read, o.rows_read),
+            (&mut self.rows_written, o.rows_written),
+            (&mut self.commits, o.commits),
+            (&mut self.wakes, o.wakes),
+        ] {
+            *mine = mine.saturating_add(more).clamp(0, MOST);
+        }
+        self.size_bytes = o.size_bytes.or(self.size_bytes);
+        self.stored_bytes = o.stored_bytes.or(self.stored_bytes);
+    }
+}
+
+#[derive(Default)]
+struct Pending {
+    used: HashMap<String, Used>,
+    timer: bool,
+}
+
+/// Told which databases did something since the last time.
+type OnWritten = Box<dyn Fn(&[String]) + Send + Sync>;
+
+/// The node's counters. Empty, and without a timer, while no database is used.
+pub struct Usage {
+    catalog: Catalog,
+    pending: Mutex<Pending>,
+    written: std::sync::OnceLock<OnWritten>,
+    every: Duration,
+}
+
+impl Usage {
+    pub fn new(catalog: Catalog) -> Arc<Self> {
+        Self::writing(catalog, FLUSH_EVERY)
+    }
+
+    fn writing(catalog: Catalog, every: Duration) -> Arc<Self> {
+        Arc::new(Self { catalog, pending: Mutex::default(), written: Default::default(), every })
+    }
+
+    /// Tell `f` which databases did something, after each time that is written, and of none when none did. Set once.
+    pub(crate) fn on_written(&self, f: OnWritten) {
+        let _ = self.written.set(f);
+    }
+
+    /// Count what database `id` just did.
+    pub fn add(self: &Arc<Self>, id: &str, used: Used) {
+        let mut p = self.pending.lock();
+        match p.used.get_mut(id) {
+            Some(u) => u.add(used),
+            None => {
+                let mut u = Used::default();
+                u.add(used);
+                p.used.insert(id.to_string(), u);
+            }
+        }
+        if !std::mem::replace(&mut p.timer, true) {
+            let me = self.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(me.every).await;
+                    // (Once more after the last use, with nothing to write: whoever keeps something for those in use hears it.)
+                    let none = me.pending() == 0;
+                    me.flush().await;
+                    let mut p = me.pending.lock();
+                    if none && p.used.is_empty() {
+                        *p = Pending::default();
+                        return;
+                    }
+                }
+            });
+        }
+    }
+
+    /// Write what was counted. What can't be written is kept for the next time.
+    pub async fn flush(self: &Arc<Self>) {
+        // (Taken, not drained: that would keep room for as many as there ever were.)
+        let used: Vec<(String, Used)> = std::mem::take(&mut self.pending.lock().used).into_iter().collect();
+        if used.is_empty() {
+            if let Some(f) = self.written.get() {
+                f(&[]);
+            }
+            return;
+        }
+        let me = self.clone();
+        let written = tokio::task::spawn_blocking(move || {
+            let ids: Vec<String> = used.iter().map(|u| u.0.clone()).collect();
+            for part in used.chunks(500) {
+                if me.catalog.record(part).is_err() {
+                    // Each by itself: what is wrong with one is no reason to lose count of the others.
+                    let left: Vec<_> = part.iter().filter_map(|one| Some((one, me.catalog.record(std::slice::from_ref(one)).err()?))).collect();
+                    let Some((_, e)) = left.first() else { continue };
+                    tracing::warn!(error = %e, databases = left.len(), "counting what databases did failed; trying again in a minute");
+                    let mut p = me.pending.lock();
+                    for ((id, u), _) in left {
+                        // Counted since: the sizes there are newer.
+                        let mut u = *u;
+                        if let Some(newer) = p.used.get(id) {
+                            u.add(*newer);
+                        }
+                        p.used.insert(id.clone(), u);
+                    }
+                }
+            }
+            if let Some(f) = me.written.get() {
+                f(&ids);
+            }
+        });
+        if let Err(e) = written.await {
+            tracing::error!(error = %e, "counting what databases did failed");
+        }
+    }
+
+    /// Databases counted and not written yet (tests: none while idle).
+    pub fn pending(&self) -> usize {
+        self.pending.lock().used.len()
+    }
+}
+
+/// A day on which a database was used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Day {
+    /// Days since 1970, UTC.
+    pub day: i64,
+    pub queries: i64,
+    pub rows_read: i64,
+    pub rows_written: i64,
+    pub commits: i64,
+    pub wakes: i64,
+    /// At its end, and until the next day it was used. What it pays for others' branches is in it
+    /// ([`Catalog::keep`](crate::Catalog::keep)).
+    pub stored_bytes: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Totals {
+    pub id: String,
+    pub days: i64,
+    pub queries: i64,
+    pub rows_read: i64,
+    pub rows_written: i64,
+    pub commits: i64,
+    pub wakes: i64,
+    pub storage_bytes: i64,
+    pub by_day: Vec<DayView>,
+    /// `None` while there are no prices.
+    pub cost: Option<Cost>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DayView {
+    pub day: String,
+    pub queries: i64,
+    pub rows_read: i64,
+    pub rows_written: i64,
+    pub commits: i64,
+    pub wakes: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Cost {
+    pub storage_usd: f64,
+    pub rows_read_usd: f64,
+    pub rows_written_usd: f64,
+    pub total_usd: f64,
+}
+
+impl Usage {
+    /// The last `days` days of database `id`, today included, and what they cost.
+    pub fn totals(&self, id: &str, days: i64) -> Result<Totals> {
+        let now = code_sql::now_ms();
+        let from = now.div_euclid(DAY_MS) - days + 1;
+        Ok(totals(id, days, &self.catalog.days(id, from)?, now, PRICES))
+    }
+}
+
+fn totals(id: &str, days: i64, used: &[Day], now_ms: i64, prices: Option<Prices>) -> Totals {
+    let from = now_ms.div_euclid(DAY_MS) - days + 1;
+    let within: Vec<&Day> = used.iter().filter(|d| d.day >= from).collect();
+    let sum = |f: fn(&Day) -> i64| within.iter().map(|d| f(d)).fold(0, i64::saturating_add);
+    let (rows_read, rows_written) = (sum(|d| d.rows_read), sum(|d| d.rows_written));
+    // What it stored after a day of use stays stored until the next one.
+    let mut byte_ms = 0f64;
+    for (i, d) in used.iter().enumerate() {
+        let start = d.day.max(from) * DAY_MS;
+        let end = used.get(i + 1).map_or(now_ms, |n| n.day * DAY_MS);
+        byte_ms += d.stored_bytes as f64 * (end - start).max(0) as f64;
+    }
+    let cost = prices.map(|p| {
+        let storage_usd = byte_ms / 1e9 / (30 * DAY_MS) as f64 * p.usd_per_gb_month;
+        let rows_read_usd = rows_read as f64 / 1e6 * p.usd_per_million_rows_read;
+        let rows_written_usd = rows_written as f64 / 1e6 * p.usd_per_million_rows_written;
+        Cost { storage_usd, rows_read_usd, rows_written_usd, total_usd: storage_usd + rows_read_usd + rows_written_usd }
+    });
+    Totals {
+        id: id.to_string(),
+        days,
+        queries: sum(|d| d.queries),
+        rows_read,
+        rows_written,
+        commits: sum(|d| d.commits),
+        wakes: sum(|d| d.wakes),
+        storage_bytes: used.last().map_or(0, |d| d.stored_bytes),
+        by_day: within.iter().map(|d| DayView { day: date(d.day), queries: d.queries, rows_read: d.rows_read, rows_written: d.rows_written, commits: d.commits, wakes: d.wakes }).collect(),
+        cost,
+    }
+}
+
+/// `2026-12-26` for a day since 1970 (Howard Hinnant's civil-from-days).
+pub(crate) fn date(day: i64) -> String {
+    let z = day + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    format!("{:04}-{m:02}-{d:02}", yoe + era * 400 + i64::from(m <= 2))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The timer runs until nothing was used for a whole round, and says so once.
+    #[tokio::test]
+    async fn who_keeps_something_for_databases_in_use_hears_when_none_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = code_sql::Db::open(&code_sql::Target::Sqlite(dir.path().join("c.db"))).unwrap();
+        let usage = Usage::writing(Catalog::open(db, crate::Product { name: "sqlite", id_prefix: "sq-" }).unwrap(), Duration::from_millis(50));
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let t = told.clone();
+        usage.on_written(Box::new(move |ids| t.lock().push(ids.len())));
+        for _ in 0..2 {
+            usage.add("sq-a", Used { queries: 1, ..Default::default() });
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(std::mem::take(&mut *told.lock()), [1, 0]);
+            assert!(!usage.pending.lock().timer, "its timer runs on an idle node");
+        }
+    }
+
+    #[test]
+    fn storage_is_paid_between_days_of_use_and_only_within_the_window() {
+        assert_eq!((date(0), date(11_016), date(20_813)), ("1970-01-01".into(), "2000-02-29".into(), "2026-12-26".into()));
+        let p = Prices { usd_per_gb_month: 0.25, usd_per_million_rows_read: 0.001, usd_per_million_rows_written: 1.0 };
+        let day = |day, stored_bytes| Day { day, queries: 1, rows_read: 2_000_000, rows_written: 1_000_000, commits: 3, wakes: 1, stored_bytes };
+        // Now is the end of day 99, the window its last 10 days. Used before it with 3 GB, on day 95 with 1 GB.
+        let t = totals("sq-a", 10, &[day(50, 3_000_000_000), day(95, 1_000_000_000)], 100 * DAY_MS - 1, Some(p));
+        assert_eq!((t.queries, t.rows_written, t.by_day.len(), t.storage_bytes), (1, 1_000_000, 1, 1_000_000_000));
+        // 5 days of 3 GB and 5 of 1 GB: 20 GB-days, two thirds of a GB-month.
+        let cost = t.cost.unwrap();
+        assert!((cost.storage_usd - 20.0 / 30.0 * 0.25).abs() < 1e-6, "{cost:?}");
+        assert!((cost.rows_written_usd - 1.0).abs() < 1e-9 && (cost.rows_read_usd - 0.002).abs() < 1e-9);
+        assert_eq!(totals("sq-a", 10, &[], DAY_MS * 100, Some(p)).cost.unwrap().total_usd, 0.0);
+        assert!(totals("sq-a", 10, &[], DAY_MS * 100, None).cost.is_none());
+    }
+}

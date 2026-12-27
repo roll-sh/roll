@@ -59,6 +59,8 @@ pub struct EdgeArgs {
     pub pg_listen: SocketAddr,
     #[arg(long = "edge-redis", env = "ROLL_EDGE_REDIS", default_value = "0.0.0.0:6379")]
     pub redis_listen: SocketAddr,
+    #[arg(long = "edge-mysql", env = "ROLL_EDGE_MYSQL", default_value = "0.0.0.0:3306")]
+    pub mysql_listen: SocketAddr,
     #[arg(long = "edge-kafka", env = "ROLL_EDGE_KAFKA", default_value = "0.0.0.0:9092")]
     pub kafka_listen: SocketAddr,
     #[arg(long = "edge-nosql", env = "ROLL_EDGE_NOSQL", default_value = "0.0.0.0:9042")]
@@ -243,6 +245,9 @@ pub struct Products<'a> {
     pub api: axum::Router,
     pub pg: Option<Arc<pg_proxy::Proxy<pg_control::control::ProxyRouter>>>,
     pub redis: Option<&'a crate::redis::Redis>,
+    /// roll sqlite's data API (each request runs on its database's owner).
+    pub sqlite: Option<axum::Router>,
+    pub mysql: Option<Arc<mysql_control::cluster::Front>>,
     pub streams: Option<Arc<stream_broker::Broker>>,
     /// Every tasks request (they run on the cell's leader).
     pub tasks: Option<axum::Router>,
@@ -319,7 +324,7 @@ impl Edge {
             true => Some(CertJobs::new(e, storage, args.deployment_key())?),
             false => None,
         };
-        load_certificates(e, &hosts, jobs.as_ref(), &store, singleton.clone(), apps_tls)?;
+        load_certificates(e, &hosts, p.sqlite.is_some() || p.mysql.is_some(), jobs.as_ref(), &store, singleton.clone(), apps_tls)?;
         // After a deployment-key rotation, the ACME account key sealed again (certificates are at
         // their renewal): only a node that seals with the new key does anything.
         if let Some(account) = jobs.as_ref().and_then(|j| j.account.clone()) {
@@ -394,6 +399,18 @@ impl Edge {
                 front.clone().serve(tls, a.peer, a.local, a.sni, fd)
             })));
         }
+        // roll mysql: MySQL's protocol starts in the clear and turns to TLS, whose server name
+        // picks the database.
+        if let Some(front) = &p.mysql {
+            let l = bind(e.mysql_listen).await?;
+            let (front, tls, closing) = (front.clone(), tokio_rustls::TlsAcceptor::from(plain.clone()), drain.clone());
+            served.push(io(listener::serve_tcp(l, opts, drain.clone(), move |sock, peer| {
+                let (front, tls, closing) = (front.clone(), tls.clone(), closing.clone());
+                async move {
+                    closing.until_closing(front.accept(sock, peer, Some(&tls))).await;
+                }
+            })));
+        }
         // Kafka: one virtual broker per hostname: clients are told the name they connected with.
         if let Some(b) = &p.streams {
             let l = bind(e.kafka_listen).await?;
@@ -465,6 +482,10 @@ pub fn splice_routes(cluster: &roll_cluster::Cluster, p: &Products<'_>) -> anyho
     // A Redis connection another node read the TLS handshake (or the first AUTH) of.
     if let Some(r) = p.redis {
         handlers.register(redis_control::cluster::PRODUCT, r.front.handler());
+    }
+    // A MySQL connection another node logged in, for a database this node serves.
+    if let Some(front) = &p.mysql {
+        handlers.register(mysql_control::cluster::PRODUCT, front.handler());
     }
     // A CQL connection whose database this node serves.
     if let Some(n) = p.nosql {
@@ -580,10 +601,10 @@ async fn reseal_acme_account(account: Arc<roll_edge::acme::AcmeAccount>) {
     }
 }
 
-fn load_certificates(e: &EdgeArgs, hosts: &Hostnames, jobs: Option<&CertJobs>, store: &Arc<CertStore>, singleton: Arc<dyn Singleton>, apps_tls: AppsTls) -> anyhow::Result<()> {
+fn load_certificates(e: &EdgeArgs, hosts: &Hostnames, databases: bool, jobs: Option<&CertJobs>, store: &Arc<CertStore>, singleton: Arc<dyn Singleton>, apps_tls: AppsTls) -> anyhow::Result<()> {
     if let Some(dir) = &e.cert_dir {
         let mut d = roll_edge::tls::CertDir::new(dir);
-        d.ensure_self_signed(&hosts.all_cert_names())?;
+        d.ensure_self_signed(&hosts.all_cert_names(databases))?;
         d.reload(store)?;
         tokio::spawn(d.watch(store.clone(), Duration::from_secs(5)));
         return Ok(());
@@ -605,7 +626,7 @@ fn load_certificates(e: &EdgeArgs, hosts: &Hostnames, jobs: Option<&CertJobs>, s
             None
         }
     };
-    let manager = Arc::new(CertManager::new(jobs.objects.clone(), jobs.sealer.clone(), store.clone(), hosts.cert_sets(), issuer, singleton));
+    let manager = Arc::new(CertManager::new(jobs.objects.clone(), jobs.sealer.clone(), store.clone(), hosts.cert_sets(databases), issuer, singleton));
     tokio::spawn(manager.run(Duration::from_secs(e.cert_poll_s.max(1))));
     Ok(())
 }
@@ -666,6 +687,7 @@ struct HttpRoutes {
     api: axum::Router,
     dashboard: Option<Upstream>,
     redis: Option<axum::Router>,
+    sqlite: Option<axum::Router>,
     kafka: Option<axum::Router>,
     tasks: Option<axum::Router>,
     s3: Option<axum::Router>,
@@ -692,6 +714,7 @@ impl HttpRoutes {
             api: p.api.clone(),
             dashboard: e.dashboard_upstream.as_deref().filter(|u| !u.is_empty()).map(Upstream::new).transpose()?,
             redis: p.redis.map(|r| logged(r.rest_router())),
+            sqlite: p.sqlite.clone().map(logged),
             kafka: p.streams.clone().map(|b| logged(p.auth.gate("kafka", stream_broker::http::router(b)))),
             tasks: p.tasks.clone().map(|t| logged(p.auth.gate("tasks", t))),
             s3: p.storage.clone().map(logged),
@@ -725,6 +748,7 @@ impl Routes for HttpRoutes {
             Host::Oci => Target::NotFound,
             Host::Dashboard => self.dashboard.clone().map_or(Target::NotFound, Target::Proxy),
             Host::Redis(_) => router(&self.redis),
+            Host::Sqlite(_) => router(&self.sqlite),
             Host::Kafka(_) => router(&self.kafka),
             Host::Tasks => router(&self.tasks),
             Host::S3 { .. } => router(&self.s3),
@@ -742,7 +766,7 @@ impl Routes for HttpRoutes {
             // router knows or answers 404 for).
             Host::App(_) | Host::Unknown => router(&self.apps),
             // Public buckets and sites come through the CDN Worker, not straight here.
-            Host::Pg(_) | Host::Site(_) | Host::Origin => Target::NotFound,
+            Host::Pg(_) | Host::Mysql(_) | Host::Site(_) | Host::Origin => Target::NotFound,
         }
     }
 }
@@ -759,7 +783,7 @@ mod tests {
     async fn every_cluster_node_takes_spliced_connections() {
         let args = crate::Args::parse_from(["rolld"]);
         let auth = crate::auth::Auth::new(&args).unwrap();
-        let products = Products { api: axum::Router::new(), pg: None, redis: None, streams: None, tasks: None, storage: None, nosql: None, queues: None, apps: None, custom_domains: None, search: None, auth: &auth };
+        let products = Products { api: axum::Router::new(), pg: None, redis: None, sqlite: None, mysql: None, streams: None, tasks: None, storage: None, nosql: None, queues: None, apps: None, custom_domains: None, search: None, auth: &auth };
         let cfg = |id: &str| roll_cluster::ClusterConfig::for_tests(id, "http://127.0.0.1:9", b"splice test cluster secret".to_vec());
         let alone = roll_cluster::Cluster::join(Box::new(roll_cluster::Memory::solo()), cfg("alone")).unwrap();
         assert!(splice_routes(&alone, &products).unwrap().is_none());

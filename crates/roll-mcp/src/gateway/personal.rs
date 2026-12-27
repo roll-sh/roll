@@ -82,19 +82,17 @@ async fn start(State(g): G, ext: Extensions, body: axum::body::Bytes) -> Result<
                 let known: Vec<&str> = KNOWN.iter().map(|(id, ..)| *id).collect();
                 return Err(Error::BadRequest(format!("roll doesn't know {s:?} by name ({}): give its MCP server's URL (url)", known.join(", "))));
             };
-            (url.to_string(), text("name").unwrap_or_else(|| id.to_string()))
+            (url.to_string(), Some(text("name").unwrap_or_else(|| id.to_string())))
         }
         (None, Some(u)) => {
             g.check_url(&u).map_err(Error::BadRequest)?;
-            let name = match text("name") {
-                Some(n) => n,
-                None => name_of(&u).ok_or_else(|| Error::BadRequest("name it (name): lowercase letters, digits and -".into()))?,
-            };
+            let name = text("name").or_else(|| name_of(&u));
             (u, name)
         }
         _ => return Err(Error::BadRequest("a connection names a service roll knows (service) or an MCP server's URL (url), one of the two".into())),
     };
-    if let Some(why) = upstreams::name_problem(&name) {
+    // (A new one's name is asked more of where it's made; this may be one they have.)
+    if let Some(why) = name.as_deref().and_then(upstreams::name_shape) {
         return Err(Error::BadRequest(why));
     }
     let return_to = connect::return_to(fields)?;
@@ -106,15 +104,16 @@ async fn start(State(g): G, ext: Extensions, body: axum::body::Bytes) -> Result<
     let (a, user, u, n) = (g.access.clone(), who.user.clone(), url.clone(), name.clone());
     let up = blocking(move || {
         let ups = a.upstreams()?;
-        if let Some(up) = ups.iter().find(|x| x.auth == Auth::Oauth && x.deployment_wide() && (x.url == u || x.name == n)) {
+        if let Some(up) = ups.iter().find(|x| x.auth == Auth::Oauth && x.deployment_wide() && (x.url == u || Some(&x.name) == n.as_ref())) {
             return Ok(up.clone());
         }
-        if let Some(up) = ups.iter().find(|x| x.personal_to(&user) && (x.url == u || x.name == n)) {
+        if let Some(up) = ups.iter().find(|x| x.personal_to(&user) && (x.url == u || Some(&x.name) == n.as_ref())) {
             if up.url != u {
-                return Err(Error::Conflict(format!("you have a connection named {n} already, to another server: name this one (name)")));
+                return Err(Error::Conflict(format!("you have a connection named {} already, to another server: name this one (name)", up.name)));
             }
             return Ok(up.clone());
         }
+        let n = n.ok_or_else(|| Error::BadRequest("name it (name): lowercase letters, digits and -".into()))?;
         let oauth = upstreams::NewOauth { issuer: None, client_id: None, secret: None, scopes: None };
         let up = a.create_upstream(&n, &u, None, Some(oauth), upstreams::Limits::default(), upstreams::Registration { project: None, person: Some(&user), by: &user })?;
         a.connection_event("personal", &up.id, &user, &user, json!({}));

@@ -1,0 +1,50 @@
+1146 42S02 "Table 'ask_modes.t' doesn't exist"
+1146 42S02 "Table 'ask_modes.t' doesn't exist"
+ok 0
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '\"a' at line 1"
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'count (a INT)' at line 1"
+ok 0
+ok 0
+1146 42S02 "Table 'ask_modes.t' doesn't exist"
+ok 0
+1305 42000 "FUNCTION ask_modes.nosuch does not exist"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'count(a INT)' at line 1"
+ok 0
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'count(1)' at line 1"
+1146 42S02 "Table 'ask_modes.now' doesn't exist"
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+1146 42S02 "Table 'ask_modes.t' doesn't exist"
+1146 42S02 "Table 'ask_modes.t' doesn't exist"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'SELECT 2' at line 1"
+ok 0
+ok 0
+ok 0
+ok 0
+ok 0
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1"
+1064 42000 "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '/* , 2' at line 1"
+ok 0
+1146 42S02 "Table 'ask_modes.b' doesn't exist"
+1146 42S02 "Table 'ask_modes.t' doesn't exist"
+1367 22007 "Illegal double '1e1000' value found during parsing"
+ok 0

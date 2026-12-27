@@ -1,0 +1,139 @@
+>>> ed17d695 s1 CREATE TABLE k (a INT, b VARCHAR(10), c INT, PRIMARY KEY (a, b), KEY c (c), UNIQUE KEY bc (b, c))
+  ok 0
+>>> 04eb416d s1 INSERT INTO k VALUES (1, 'x', 1), (1, 'y', 2), (2, 'x', NULL), (3, 'x', NULL)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 01db8305 s1 INSERT INTO k VALUES (1, 'X', 5)
+  error 1062 23000 Duplicate entry '1-X' for key 'k.PRIMARY'
+>>> 5a07e561 s1 INSERT INTO k VALUES (9, 'x', 1)
+  error 1062 23000 Duplicate entry 'x-1' for key 'k.bc'
+>>> 8cce4383 s1 SELECT * FROM k WHERE a = 1 ORDER BY a, b
+# a long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# b var_string(40) charset 255 not_null pri_key multiple_key no_default_value part_key from test.k
+# c long(11) charset 63 multiple_key part_key from test.k
+  = a | b | c
+  1 | x | 1
+  1 | y | 2
+  rows 2
+>>> dd2dc4ec s1 SELECT * FROM k WHERE c = 2
+# a long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# b var_string(40) charset 255 not_null pri_key multiple_key no_default_value part_key from test.k
+# c long(11) charset 63 multiple_key part_key from test.k
+  = a | b | c
+  1 | y | 2
+  rows 1
+>>> 69525e36 s1 SELECT * FROM k WHERE c IS NULL ORDER BY a
+# a long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# b var_string(40) charset 255 not_null pri_key multiple_key no_default_value part_key from test.k
+# c long(11) charset 63 multiple_key part_key from test.k
+  = a | b | c
+  2 | x | \N
+  3 | x | \N
+  rows 2
+>>> b94ccd3d s1 SELECT * FROM k WHERE b = 'x' AND c = 1
+# a long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# b var_string(40) charset 255 not_null pri_key multiple_key no_default_value part_key from test.k
+# c long(11) charset 63 multiple_key part_key from test.k
+  = a | b | c
+  1 | x | 1
+  rows 1
+>>> 05f58ddb s1 SELECT * FROM k WHERE a BETWEEN 1 AND 2 ORDER BY a DESC, b DESC
+# a long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# b var_string(40) charset 255 not_null pri_key multiple_key no_default_value part_key from test.k
+# c long(11) charset 63 multiple_key part_key from test.k
+  = a | b | c
+  2 | x | \N
+  1 | y | 2
+  1 | x | 1
+  rows 3
+>>> 9cad4d6d s1 SELECT * FROM k WHERE a IN (3, 1) AND b = 'x' ORDER BY a
+# a long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# b var_string(40) charset 255 not_null pri_key multiple_key no_default_value part_key from test.k
+# c long(11) charset 63 multiple_key part_key from test.k
+  = a | b | c
+  1 | x | 1
+  3 | x | \N
+  rows 2
+>>> a6ca7380 s1 SELECT * FROM k WHERE (a, b) > (1, 'x') ORDER BY a, b
+# a long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# b var_string(40) charset 255 not_null pri_key multiple_key no_default_value part_key from test.k
+# c long(11) charset 63 multiple_key part_key from test.k
+  = a | b | c
+  1 | y | 2
+  2 | x | \N
+  3 | x | \N
+  rows 3
+>>> 7e865581 s1 SELECT MIN(a), MAX(a), MIN(c), MAX(c) FROM k
+# MIN(a) long(11) charset 63 binary
+# MAX(a) long(11) charset 63 binary
+# MIN(c) long(11) charset 63 binary
+# MAX(c) long(11) charset 63 binary
+  = MIN(a) | MAX(a) | MIN(c) | MAX(c)
+  1 | 3 | 1 | 2
+  rows 1
+>>> d41e13f1 s1 UPDATE k SET a = a + 1
+  error 1062 23000 Duplicate entry '2-x' for key 'k.PRIMARY'
+>>> 26182eda s1 UPDATE k SET a = a + 1 ORDER BY a DESC
+  ok 4 Rows matched: 4  Changed: 4  Warnings: 0
+>>> 4805c503 s1 SELECT * FROM k ORDER BY a, b
+# a long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# b var_string(40) charset 255 not_null pri_key multiple_key no_default_value part_key from test.k
+# c long(11) charset 63 multiple_key part_key from test.k
+  = a | b | c
+  2 | x | 1
+  2 | y | 2
+  3 | x | \N
+  4 | x | \N
+  rows 4
+>>> b1054213 s1 UPDATE k SET c = 1 WHERE b = 'x'
+  error 1062 23000 Duplicate entry 'x-1' for key 'k.bc'
+>>> 0f0b122f s1 CREATE TABLE p (s VARCHAR(100), t TEXT, KEY (s(5)), KEY (t(10)))
+  ok 0
+>>> 8eea0ccb s1 CREATE TABLE q (t TEXT, KEY (t))
+  error 1170 42000 BLOB/TEXT column 't' used in key specification without a key length
+>>> 783ba998 s1 CREATE TABLE q (a INT, KEY (nope))
+  error 1072 42000 Key column 'nope' doesn't exist in table
+>>> 064f2c16 s1 CREATE TABLE q (a INT, a INT)
+  error 1060 42S21 Duplicate column name 'a'
+>>> 867f788f s1 CREATE TABLE q (a INT PRIMARY KEY, b INT PRIMARY KEY)
+  error 1068 42000 Multiple primary key defined
+>>> 33dc292c s1 CREATE TABLE q (a INT, KEY x (a), KEY x (a))
+  error 1061 42000 Duplicate key name 'x'
+>>> 8fd52683 s1 CREATE TABLE q (s VARCHAR(1000), KEY (s))
+  error 1071 42000 Specified key was too long; max key length is 3072 bytes
+>>> e2d69d18 s1 CREATE INDEX i ON k (c, a)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 31a87a65 s1 CREATE INDEX i ON k (c)
+  error 1061 42000 Duplicate key name 'i'
+>>> a80ffc3e s1 DROP INDEX i ON k
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> a90ffdd1 s1 DROP INDEX i ON k
+  error 1091 42000 Can't DROP 'i'; check that column/key exists
+>>> 617cafee s1 SHOW INDEX FROM k
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  k | 0 | PRIMARY | 1 | a | A | 3 | \N | \N |  | BTREE |  |  | YES | \N
+  k | 0 | PRIMARY | 2 | b | A | 4 | \N | \N |  | BTREE |  |  | YES | \N
+  k | 0 | bc | 1 | b | A | 2 | \N | \N |  | BTREE |  |  | YES | \N
+  k | 0 | bc | 2 | c | A | 3 | \N | \N | YES | BTREE |  |  | YES | \N
+  k | 1 | c | 1 | c | A | 3 | \N | \N | YES | BTREE |  |  | YES | \N
+  rows 5
+>>> 7e8d42a7 s1 SHOW CREATE TABLE p
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  p | CREATE TABLE `p` (\n  `s` varchar(100) DEFAULT NULL,\n  `t` text,\n  KEY `s` (`s`(5)),\n  KEY `t` (`t`(10))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1

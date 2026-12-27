@@ -1,4 +1,4 @@
-import type { Tables } from "./read";
+import type { Tables } from "../sql/host";
 import { calledOf } from "./tables";
 
 /**

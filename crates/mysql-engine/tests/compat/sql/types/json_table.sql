@@ -1,0 +1,17 @@
+CREATE TABLE j (id INT PRIMARY KEY, d JSON);
+INSERT INTO j VALUES (1, '{"items": [{"sku": "a", "n": 2, "tags": ["x", "y"]}, {"sku": "b", "tags": []}, {"n": "many"}]}'), (2, '{"items": []}'), (3, NULL), (4, '{"items": {"sku": "one"}}');
+SELECT j.id, t.* FROM j, JSON_TABLE(j.d, '$.items[*]' COLUMNS (nr FOR ORDINALITY, sku VARCHAR(5) PATH '$.sku', n INT PATH '$.n')) t;
+SELECT j.id, t.* FROM j LEFT JOIN JSON_TABLE(j.d, '$.items[*]' COLUMNS (sku VARCHAR(5) PATH '$.sku' DEFAULT '"none"' ON EMPTY, n INT PATH '$.n' DEFAULT '0' ON EMPTY DEFAULT '-1' ON ERROR)) t ON TRUE;
+SELECT t.* FROM j, JSON_TABLE(j.d, '$.items[*]' COLUMNS (sku VARCHAR(5) PATH '$.sku', has INT EXISTS PATH '$.n', NESTED PATH '$.tags[*]' COLUMNS (tn FOR ORDINALITY, tag VARCHAR(5) PATH '$'))) t WHERE j.id = 1;
+SELECT * FROM JSON_TABLE('[1, 2.5, "3", null, true, [4]]', '$[*]' COLUMNS (i INT PATH '$' NULL ON ERROR, s VARCHAR(10) PATH '$' NULL ON ERROR, j JSON PATH '$')) t;
+SELECT * FROM JSON_TABLE('[{"a": 1}]', '$[*]' COLUMNS (a INT PATH '$.a' ERROR ON EMPTY, b INT PATH '$.b' ERROR ON EMPTY)) t;
+SELECT * FROM JSON_TABLE('["x"]', '$[*]' COLUMNS (a INT PATH '$' ERROR ON ERROR)) t;
+SELECT * FROM JSON_TABLE('{bad', '$' COLUMNS (a INT PATH '$')) t;
+SELECT * FROM JSON_TABLE('[1]', '$[' COLUMNS (a INT PATH '$')) t;
+SELECT * FROM JSON_TABLE('[1]', '$[*]' COLUMNS (a INT PATH '$'));
+SELECT * FROM JSON_TABLE(NULL, '$' COLUMNS (a INT PATH '$')) t;
+SELECT JSON_VALUE('{"a": "7"}', '$.a'), JSON_VALUE('{"a": "7"}', '$.a' RETURNING UNSIGNED), JSON_VALUE('{"a": 7.456}', '$.a' RETURNING DECIMAL(4,1)), JSON_VALUE('{"a": 7}', '$.b'), JSON_VALUE('{"a": 7}', '$.b' DEFAULT 1 ON EMPTY), JSON_VALUE('{"a": [1]}', '$.a');
+SELECT JSON_VALUE('{"a": "x"}', '$.a' RETURNING SIGNED);
+SELECT JSON_VALUE('{"a": "x"}', '$.a' RETURNING SIGNED ERROR ON ERROR);
+SELECT JSON_VALUE('{"a": 7}', '$.b' ERROR ON EMPTY);
+SELECT JSON_VALUE('{"a": "2024-02-29"}', '$.a' RETURNING DATE), JSON_VALUE('{"a": {"b": 1}}', '$.a' RETURNING JSON), JSON_VALUE('{"a": "long"}', '$.a' RETURNING CHAR(2));

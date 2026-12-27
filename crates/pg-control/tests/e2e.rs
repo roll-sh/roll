@@ -398,7 +398,7 @@ async fn edge_tls_routes_by_server_name_or_options() {
     let db = h.project(None).await;
     let hosts = roll_edge::Hostnames::new("roll.test", "rollsite.test", "r1");
     let store = roll_edge::CertStore::new();
-    store.install(&roll_edge::tls::self_signed(&hosts.all_cert_names()).unwrap().parse().unwrap());
+    store.install(&roll_edge::tls::self_signed(&hosts.all_cert_names(true)).unwrap().parse().unwrap());
     let tls = roll_edge::tls::server_config(store, &[roll_edge::pg::ALPN]);
     let proxy = Arc::new(Proxy::new(api::proxy_router(h.control.clone()), ProxyConfig { listen: "127.0.0.1:0".parse().unwrap(), default_endpoint: None }));
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

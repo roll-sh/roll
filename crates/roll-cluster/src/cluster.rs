@@ -56,12 +56,16 @@ impl std::fmt::Debug for Route {
 
 /// One tenure of a key on this node: from acquiring it to losing it.
 struct Tenure {
+    /// No other one of this process has it.
+    number: u64,
     inflight: AtomicUsize,
     /// When a guard was last granted or dropped (ms on [`clock::now`]): how long the key has
     /// been idle.
     last_active: AtomicU64,
     /// Becomes true when the key starts being handed off or is lost.
     ending: watch::Sender<bool>,
+    /// [`Guard::unheld`].
+    unheld: AtomicBool,
 }
 
 struct Held {
@@ -203,6 +207,24 @@ impl Guard {
         self.epoch
     }
 
+    /// The number of the stay on this node this guard was granted in ([`Cluster::tenure`]).
+    pub fn tenure(&self) -> u64 {
+        self.tenure.number
+    }
+
+    /// Whether nobody else may still be finishing something for the key: there was no lease of it when this stay began (the
+    /// last holder had given it up as idle, [`Cluster::release_if_idle`], or there never was one), or this node has put that
+    /// out of the way ([`Guard::settle`]). False for a key that moved, whose holder is told after its lease went; for one
+    /// whose lease ran out; and where it can't be told.
+    pub fn unheld(&self) -> bool {
+        self.tenure.unheld.load(Ordering::Acquire)
+    }
+
+    /// What an earlier holder may still do for the key can do no harm any more, for as long as this stay lasts.
+    pub fn settle(&self) {
+        self.tenure.unheld.store(true, Ordering::Release);
+    }
+
     /// Whether the key is still held under this guard's epoch, within its local deadline, and
     /// not being handed off. Long operations can check this before committing to more work;
     /// correctness must still come from compare-and-swap writes.
@@ -292,6 +314,10 @@ impl Inner {
     /// Stop holding `key` locally: end its guards' tenure and tell subscribers.
     fn drop_held(&self, st: &mut State, key: &str, why: &str) -> Option<Held> {
         let h = st.held.remove(key)?;
+        // Many at a time leave no room behind that nobody needs: an idle node holds next to nothing.
+        if st.held.capacity() > 64 && st.held.len() < st.held.capacity() / 8 {
+            st.held.shrink_to(st.held.len() * 2);
+        }
         h.tenure.ending.send_replace(true);
         st.remote.remove(key);
         st.handoffs.remove(key);
@@ -300,9 +326,10 @@ impl Inner {
         Some(h)
     }
 
-    fn adopt(&self, st: &mut State, key: &str, epoch: i64, deadline: Duration, why: &str) {
+    fn adopt(&self, st: &mut State, key: &str, epoch: i64, deadline: Duration, unheld: bool, why: &str) {
         let (ending, _) = watch::channel(false);
-        let tenure = Arc::new(Tenure { inflight: AtomicUsize::new(0), last_active: AtomicU64::new(now_ms()), ending });
+        static NUMBERS: AtomicU64 = AtomicU64::new(1);
+        let tenure = Arc::new(Tenure { number: NUMBERS.fetch_add(1, Ordering::Relaxed), inflight: AtomicUsize::new(0), last_active: AtomicU64::new(now_ms()), ending, unheld: AtomicBool::new(unheld) });
         // Placement is computed on first use (no generation matches `u64::MAX`).
         st.held.insert(key.to_string(), Held { epoch, deadline, handoff: None, tenure, pref: (u64::MAX, true), retire: false });
         st.earliest = Some(st.earliest.map_or(deadline, |e| e.min(deadline)));
@@ -427,7 +454,7 @@ impl Inner {
                 // a lease fenced while the backend was slow, or one we meant to give up.
                 let leaving = self.no_acquire() || st.release.contains(k);
                 if !leaving && deadline > now {
-                    self.adopt(&mut st, k, epoch, deadline, "the renewal found it still ours");
+                    self.adopt(&mut st, k, epoch, deadline, false, "the renewal found it still ours");
                 } else {
                     to_release.push((k.clone(), epoch));
                 }
@@ -493,7 +520,7 @@ impl Inner {
         }
         let mut out = HashMap::new();
         for (k, e) in won {
-            self.adopt(&mut st, &k, e, deadline, "acquired");
+            self.adopt(&mut st, &k, e, deadline, confirmed.unheld.contains(&k), "acquired");
             out.insert(k, e);
         }
         Ok(Some(out))
@@ -889,9 +916,8 @@ impl Cluster {
     /// Blocks on the backend.
     pub fn join(backend: Box<dyn Backend>, cfg: ClusterConfig) -> Result<Arc<Cluster>> {
         cfg.validate()?;
-        let cfg_held = cfg.held;
-        let reg = Registration { node_id: cfg.node_id.clone(), url: cfg.advertise_url.clone(), zone: cfg.zone.clone(), draining: cfg.held };
-        backend.join(&reg, Timing { node_ttl: cfg.node_ttl, lease_ttl: cfg.lease_ttl, renew_every: cfg.renew_every })?;
+        // Before the node registers: a process's first client can take longer to build than a node counts as
+        // live without a heartbeat, and none is sent until all of this is done.
         let http = reqwest::Client::builder()
             .no_proxy()
             .no_gzip()
@@ -903,6 +929,9 @@ impl Cluster {
             .pool_idle_timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| Error::Config(format!("http client: {e}")))?;
+        let cfg_held = cfg.held;
+        let reg = Registration { node_id: cfg.node_id.clone(), url: cfg.advertise_url.clone(), zone: cfg.zone.clone(), draining: cfg.held };
+        backend.join(&reg, Timing { node_ttl: cfg.node_ttl, lease_ttl: cfg.lease_ttl, renew_every: cfg.renew_every })?;
         let now = clock::now();
         let inner = Arc::new(Inner {
             validity: cfg.lease_validity(),
@@ -986,6 +1015,16 @@ impl Cluster {
         st.held.get(key).filter(|h| h.deadline > clock::now()).map(|h| h.epoch)
     }
 
+    /// The number of `key`'s stay on this node, if this node owns it: another one after every time
+    /// it was lost, and also while it's being handed off the same. To know whether nobody else had
+    /// the key since some moment, compare this and not the epoch: a lease that is given up
+    /// ([`Cluster::release_if_idle`], [`Cluster::retire`]) is deleted, and the next one's epoch is
+    /// 1 again. It means nothing to another process.
+    pub fn tenure(&self, key: &str) -> Option<u64> {
+        let st = self.inner.state.lock();
+        st.held.get(key).filter(|h| h.deadline > clock::now()).map(|h| h.tenure.number)
+    }
+
     /// Every key this node owns, with its epoch.
     pub fn owned(&self) -> Vec<(String, i64)> {
         let now = clock::now();
@@ -1009,6 +1048,12 @@ impl Cluster {
     pub fn nodes(&self) -> Vec<Node> {
         let st = self.inner.state.lock();
         st.nodes.iter().filter(|n| st.eligible.contains(&n.node.id)).map(|n| n.node.clone()).collect()
+    }
+
+    /// Whether the node at `url` was alive when the members were last read (every heartbeat); one that
+    /// drains is. It asks nobody: a node that stopped is missed for up to `node_ttl` and a heartbeat.
+    pub fn is_alive(&self, url: &str) -> bool {
+        self.inner.state.lock().nodes.iter().any(|n| n.node.url == url)
     }
 
     /// The node `key` belongs on: rendezvous hashing over the live, non-draining nodes.
@@ -1122,6 +1167,25 @@ impl Cluster {
     /// [`Cluster::dispatch`], which does that for you.
     pub fn route(&self, key: &str) -> Result<Route> {
         self.inner.route(key)
+    }
+
+    /// [`Guard::unheld`] of a key held here.
+    pub fn unheld(&self, key: &str) -> Option<bool> {
+        self.inner.state.lock().held.get(key).map(|h| h.tenure.unheld.load(Ordering::Acquire))
+    }
+
+    /// [`Guard::settle`] for whoever has no guard, but knows the stay it did that in ([`Cluster::tenure`]).
+    pub fn settle(&self, key: &str, tenure: u64) {
+        if let Some(h) = self.inner.state.lock().held.get(key).filter(|h| h.tenure.number == tenure) {
+            h.tenure.unheld.store(true, Ordering::Release);
+        }
+    }
+
+    /// This node itself may have left something unfinished for `key`: takes back what [`Guard::settle`] said.
+    pub fn unsettle(&self, key: &str) {
+        if let Some(h) = self.inner.state.lock().held.get(key) {
+            h.tenure.unheld.store(false, Ordering::Release);
+        }
     }
 
     /// Forget where `key` was routed (after a forward to that node failed or answered

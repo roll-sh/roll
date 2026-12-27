@@ -2252,7 +2252,7 @@ async fn put_in(api: &Api, project: &str, kind: &str, r: &str, at: Option<(i64, 
     let homed = kind != "bucket";
     let put = async {
         // The menu has that only for the products members can open (docs/members.md).
-        let left = if matches!(kind, "postgres" | "redis" | "search") { LET_IN } else { ADD };
+        let left = if matches!(kind, "postgres" | "redis" | "sqlite" | "mysql" | "search") { LET_IN } else { ADD };
         let there = match api.get(&on).await {
             Ok(p) => p["resources"].as_array().into_iter().flatten().any(|x| x["kind"] == kind && x["ref"] == r),
             // Not theirs to read, so it isn't the operator's token: roll put it there.

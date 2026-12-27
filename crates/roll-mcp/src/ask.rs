@@ -33,6 +33,8 @@ pub fn source(product: &str, param: &str) -> Option<Source> {
         ("streams", "group") => Some(Source { tool: "streams_list_groups", args: |a| json!({ "stream": a["stream"] }), fields: &["group_id"] }),
         ("nosql", "database") => Some(Source { tool: "nosql_list_databases", args: |_| json!({}), fields: &["name"] }),
         ("redis", "database") => Some(Source { tool: "redis_list_databases", args: |_| json!({}), fields: &["name"] }),
+        ("sqlite", "database") => Some(Source { tool: "sqlite_list_databases", args: |_| json!({}), fields: &["id"] }),
+        ("mysql", "database") => Some(Source { tool: "mysql_list_databases", args: |_| json!({}), fields: &["id"] }),
         ("search", "cluster") => Some(Source { tool: "search_list_clusters", args: |_| json!({}), fields: &["name"] }),
         ("search", "index") => Some(Source { tool: "search_list_indices", args: |a| json!({ "cluster": a["cluster"] }), fields: &["index", "name"] }),
         ("queues", "vhost") => Some(Source { tool: "queues_list_vhosts", args: |_| json!({}), fields: &["name"] }),

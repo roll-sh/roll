@@ -1,0 +1,67 @@
+# What one learns of columns and tables that aren't one's own to read.
+root: create database app
+root: create table app.t (id int primary key, secret varchar(100), fulltext key ft (secret))
+root: insert into app.t values (1, 'budget cuts in march'), (2, 'nothing here'), (3, 'the merger plan')
+root: create table app.pair (id int primary key, a int, secret int default 5, unique key u (a, secret), key s (secret), constraint c1 check (secret > 0))
+root: insert into app.pair values (1, 1, 77), (2, 2, 77)
+root: create view app.vt as select id, secret from app.t
+root: create user lim, ins
+root: grant select (id) on app.t to lim
+root: grant select (id) on app.vt to lim
+root: grant select (id, a), update (a) on app.pair to lim
+lim: select id from app.t where secret like '%merger%'
+  ! 1143 42000 SELECT command denied to user 'lim'@'localhost' for column 'secret' in table 't'
+lim: select id from app.t where match (secret) against ('merger')
+  ! 1143 42000 SELECT command denied to user 'lim'@'localhost' for column 'secret' in table 't'
+lim: select id, match (secret) against ('budget') > 0 as m from app.t order by id
+  ! 1143 42000 SELECT command denied to user 'lim'@'localhost' for column 'secret' in table 't'
+lim: select id from app.vt where match (secret) against ('merger')
+  ! 1143 42000 SELECT command denied to user 'lim'@'localhost' for column 'secret' in table 'vt'
+lim: explain select id from app.t where match (secret) against ('merger')
+  ! 1143 42000 SELECT command denied to user 'lim'@'localhost' for column 'secret' in table 't'
+lim: select default(secret) from app.pair
+  ! 1143 42000 SELECT command denied to user 'lim'@'localhost' for column 'secret' in table 'pair'
+lim: update app.pair set a = 1 where id = 2
+  ! 1062 23000 Duplicate entry '1-77' for key 'pair.u'
+lim: select 1 from app.pair join (select 77 as secret) x using (secret)
+  | 1
+  | 1
+lim: select 1 from app.pair natural join (select 77 as secret) x
+  | 1
+  | 1
+lim: show columns from app.pair
+  | id | int | NO | PRI | NULL | 
+  | a | int | YES | MUL | NULL | 
+lim: show index from app.pair
+  | pair | 0 | PRIMARY | 1 | id | A | 2 | NULL | NULL |  | BTREE |  |  | YES | NULL
+  | pair | 0 | u | 1 | a | A | 2 | NULL | NULL | YES | BTREE |  |  | YES | NULL
+  | pair | 0 | u | 2 | secret | A | 2 | NULL | NULL | YES | BTREE |  |  | YES | NULL
+  | pair | 1 | s | 1 | secret | A | 1 | NULL | NULL | YES | BTREE |  |  | YES | NULL
+lim: select index_name, column_name from information_schema.statistics where table_name = 'pair' order by 1, 2
+  | PRIMARY | id
+  | s | secret
+  | u | a
+  | u | secret
+lim: select constraint_name, column_name from information_schema.key_column_usage where table_name = 'pair' order by 1, 2
+  | PRIMARY | id
+  | u | a
+lim: select constraint_name from information_schema.table_constraints where table_name = 'pair' order by 1
+  | c1
+  | PRIMARY
+  | u
+lim: select constraint_name, check_clause from information_schema.check_constraints where constraint_schema = 'app'
+  | c1 | (`secret` > 0)
+root: create table app.par (id int primary key)
+root: create table app.hidden_child (id int, token int, constraint fk_token foreign key (id) references app.par (id))
+root: insert into app.par values (1)
+root: insert into app.hidden_child values (1, 5)
+root: grant delete, select, drop on app.par to lim
+root: grant insert on app.hidden_child to ins
+lim: delete from app.par where id = 1
+  ! 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails
+lim: drop table app.par
+  ! 3730 HY000 Cannot drop table 'par' referenced by a foreign key constraint 'fk_token' on table 'hidden_child'.
+lim: truncate table app.par
+  ! 1701 42000 Cannot truncate a table referenced in a foreign key constraint (`app`.`hidden_child`, CONSTRAINT `fk_token`)
+ins: insert into app.hidden_child values (9, 9)
+  ! 1452 23000 Cannot add or update a child row: a foreign key constraint fails

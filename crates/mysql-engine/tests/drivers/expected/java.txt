@@ -1,0 +1,340 @@
+wrong password SQLException 1045 28000 Access denied for user 'driver'@'localhost' (using password: YES)
+== options &sslMode=DISABLED
+server 8.4.13 4 drivers_java true
+types column id INT 4 10 0 0 true types
+types column ti TINYINT -6 3 0 1 false types
+types column b1 BIT -7 1 0 1 false types
+types column sm SMALLINT 5 5 0 1 false types
+types column md MEDIUMINT 4 7 0 1 false types
+types column bi BIGINT -5 19 0 1 false types
+types column bu BIGINT UNSIGNED -5 20 0 1 false types
+types column de DECIMAL 3 20 5 1 false types
+types column fl FLOAT 7 12 0 1 false types
+types column db DOUBLE 8 22 0 1 false types
+types column da DATE 91 10 0 1 false types
+types column dt DATETIME 93 26 0 1 false types
+types column ts TIMESTAMP 93 19 0 1 false types
+types column tm TIME 92 14 0 1 false types
+types column yr YEAR 91 4 0 1 false types
+types column ch CHAR 1 5 0 1 false types
+types column vc VARCHAR 12 50 0 1 false types
+types column tx TEXT -1 16383 0 1 false types
+types column bn BINARY -2 3 0 1 false types
+types column bl BLOB -4 65535 0 1 false types
+types column js JSON -1 2147483647 0 1 false types
+types column en CHAR 1 1 0 1 false types
+types column st CHAR 1 3 0 1 false types
+types column bt BIT -7 9 0 1 false types
+types 1 | -128 | true | -32768 | 8388607 | -9223372036854775808 | 18446744073709551615 | -123456789012345.67890 | 1.5 | 0.1 | 2024-02-29 | 2024-02-29T23:59:59.123456 | 2024-01-01 00:00:00.0 | -12:34:56.789 | 2024-01-01 | ab | héllo 😀 | text | 00ff01 | 0001 | {"k": [1, "é"]} | b | x,y | 0101 | 
+types 2 | null | null | null | null | null | null | null | null | null | null | null | null | null | null | null | null | null | null | null | null | null | null | null | 
+prepared 1 | héllo 😀 | é | 
+prepared 2 | null | é | 
+prepared 3 |  | é | 
+again 1 | héllo 😀 | null | 
+batch [1, 1, 1]
+keys 3
+duplicate SQLIntegrityConstraintViolationException 1062 23000 Duplicate entry 'j0' for key 'types.vc'
+saved 3 | 
+timeout MySQLTimeoutException 0 null Statement cancelled due to timeout or client request
+read only SQLException 0 S1009 Connection is read-only. Queries leading to data modification are not allowed.
+isolation 8
+tables drivers_java | null | many | TABLE |  | null | null | null | null | null | 
+tables drivers_java | null | types | TABLE |  | null | null | null | null | null | 
+columns drivers_java | null | types | id | 4 | INT | 10 | 65535 | null | 10 | 0 |  | null | 0 | 0 | null | 1 | NO | null | null | null | null | YES | NO | 
+columns drivers_java | null | types | ti | -6 | TINYINT | 3 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 2 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | b1 | -7 | BIT | 1 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 3 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | sm | 5 | SMALLINT | 5 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 4 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | md | 4 | MEDIUMINT | 7 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 5 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | bi | -5 | BIGINT | 19 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 6 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | bu | -5 | BIGINT UNSIGNED | 20 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 7 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | de | 3 | DECIMAL | 20 | 65535 | 5 | 10 | 1 |  | null | 0 | 0 | null | 8 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | fl | 7 | FLOAT | 12 | 65535 | 0 | 10 | 1 |  | null | 0 | 0 | null | 9 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | db | 8 | DOUBLE | 22 | 65535 | 0 | 10 | 1 |  | null | 0 | 0 | null | 10 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | da | 91 | DATE | 10 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 11 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | dt | 93 | DATETIME | 26 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 12 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | ts | 93 | TIMESTAMP | 19 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 13 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | tm | 92 | TIME | 12 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 14 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | yr | 91 | YEAR | 4 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 15 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | ch | 1 | CHAR | 5 | 65535 | null | 10 | 1 |  | null | 0 | 0 | 20 | 16 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | vc | 12 | VARCHAR | 50 | 65535 | null | 10 | 1 |  | null | 0 | 0 | 200 | 17 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | tx | -1 | TEXT | 65535 | 65535 | null | 10 | 1 |  | null | 0 | 0 | 65535 | 18 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | bn | -2 | BINARY | 3 | 65535 | null | 10 | 1 |  | null | 0 | 0 | 3 | 19 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | bl | -4 | BLOB | 65535 | 65535 | null | 10 | 1 |  | null | 0 | 0 | 65535 | 20 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | js | -1 | JSON | 1073741824 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 21 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | en | 1 | ENUM | 1 | 65535 | null | 10 | 1 |  | null | 0 | 0 | 4 | 22 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | st | 1 | SET | 3 | 65535 | null | 10 | 1 |  | null | 0 | 0 | 12 | 23 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | bt | -7 | BIT | 9 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 24 | YES | null | null | null | null | NO | NO | 
+keys drivers_java | null | types | id | 1 | PRIMARY | 
+indexes drivers_java | null | types | false | null | PRIMARY | 3 | 1 | id | A | 3 | 0 | null | 
+indexes drivers_java | null | types | false | null | vc | 3 | 1 | vc | A | 3 | 0 | null | 
+typeinfo BIT | -7 | 1 |  |  | [(M)] | 1 | true | 3 | false | false | false | BIT | 0 | 0 | 0 | 0 | 10 | 
+typeinfo TINYINT | -6 | 3 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | true | TINYINT | 0 | 0 | 0 | 0 | 10 | 
+typeinfo TINYINT UNSIGNED | -6 | 3 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | true | false | true | TINYINT UNSIGNED | 0 | 0 | 0 | 0 | 10 | 
+typeinfo BIGINT | -5 | 19 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | true | BIGINT | 0 | 0 | 0 | 0 | 10 | 
+typeinfo BIGINT UNSIGNED | -5 | 20 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | true | false | true | BIGINT UNSIGNED | 0 | 0 | 0 | 0 | 10 | 
+typeinfo LONG VARBINARY | -4 | 16777215 | ' | ' |  | 1 | true | 3 | false | false | false | MEDIUMBLOB | 0 | 0 | 0 | 0 | 10 | 
+typeinfo MEDIUMBLOB | -4 | 16777215 | ' | ' |  | 1 | true | 3 | false | false | false | MEDIUMBLOB | 0 | 0 | 0 | 0 | 10 | 
+typeinfo LONGBLOB | -4 | 2147483647 | ' | ' |  | 1 | true | 3 | false | false | false | LONGBLOB | 0 | 0 | 0 | 0 | 10 | 
+typeinfo BLOB | -4 | 65535 | ' | ' | [(M)] | 1 | true | 3 | false | false | false | BLOB | 0 | 0 | 0 | 0 | 10 | 
+typeinfo VECTOR | -4 | 65532 | ' | ' | [(M)] | 1 | true | 3 | false | false | false | VECTOR | 0 | 0 | 0 | 0 | 10 | 
+typeinfo VARBINARY | -3 | 65535 | ' | ' | (M) | 1 | true | 3 | false | false | false | VARBINARY | 0 | 0 | 0 | 0 | 10 | 
+typeinfo TINYBLOB | -3 | 255 | ' | ' |  | 1 | true | 3 | false | false | false | TINYBLOB | 0 | 0 | 0 | 0 | 10 | 
+typeinfo BINARY | -2 | 255 | ' | ' | (M) | 1 | true | 3 | false | false | false | BINARY | 0 | 0 | 0 | 0 | 10 | 
+typeinfo LONG VARCHAR | -1 | 16777215 | ' | ' |  [CHARACTER SET charset_name] [COLLATE collation_name] | 1 | true | 3 | false | false | false | MEDIUMTEXT | 0 | 0 | 0 | 0 | 10 | 
+typeinfo MEDIUMTEXT | -1 | 16777215 | ' | ' |  [CHARACTER SET charset_name] [COLLATE collation_name] | 1 | true | 3 | false | false | false | MEDIUMTEXT | 0 | 0 | 0 | 0 | 10 | 
+typeinfo LONGTEXT | -1 | 2147483647 | ' | ' |  [CHARACTER SET charset_name] [COLLATE collation_name] | 1 | true | 3 | false | false | false | LONGTEXT | 0 | 0 | 0 | 0 | 10 | 
+typeinfo TEXT | -1 | 65535 | ' | ' | [(M)] [CHARACTER SET charset_name] [COLLATE collation_name] | 1 | true | 3 | false | false | false | TEXT | 0 | 0 | 0 | 0 | 10 | 
+typeinfo CHAR | 1 | 255 | ' | ' | [(M)] [CHARACTER SET charset_name] [COLLATE collation_name] | 1 | true | 3 | false | false | false | CHAR | 0 | 0 | 0 | 0 | 10 | 
+typeinfo ENUM | 1 | 65535 | ' | ' | ('value1','value2',...) [CHARACTER SET charset_name] [COLLATE collation_name] | 1 | true | 3 | false | false | false | ENUM | 0 | 0 | 0 | 0 | 10 | 
+typeinfo SET | 1 | 64 | ' | ' | ('value1','value2',...) [CHARACTER SET charset_name] [COLLATE collation_name] | 1 | true | 3 | false | false | false | SET | 0 | 0 | 0 | 0 | 10 | 
+typeinfo DECIMAL | 3 | 65 |  |  | [(M[,D])] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | false | DECIMAL | -308 | 308 | 0 | 0 | 10 | 
+typeinfo NUMERIC | 3 | 65 |  |  | [(M[,D])] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | false | DECIMAL | -308 | 308 | 0 | 0 | 10 | 
+typeinfo INTEGER | 4 | 10 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | true | INT | 0 | 0 | 0 | 0 | 10 | 
+typeinfo INT | 4 | 10 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | true | INT | 0 | 0 | 0 | 0 | 10 | 
+typeinfo MEDIUMINT | 4 | 7 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | true | MEDIUMINT | 0 | 0 | 0 | 0 | 10 | 
+typeinfo INTEGER UNSIGNED | 4 | 10 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | true | false | true | INT UNSIGNED | 0 | 0 | 0 | 0 | 10 | 
+typeinfo INT UNSIGNED | 4 | 10 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | true | false | true | INT UNSIGNED | 0 | 0 | 0 | 0 | 10 | 
+typeinfo MEDIUMINT UNSIGNED | 4 | 8 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | true | false | true | MEDIUMINT UNSIGNED | 0 | 0 | 0 | 0 | 10 | 
+typeinfo SMALLINT | 5 | 5 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | true | SMALLINT | 0 | 0 | 0 | 0 | 10 | 
+typeinfo SMALLINT UNSIGNED | 5 | 5 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | true | false | true | SMALLINT UNSIGNED | 0 | 0 | 0 | 0 | 10 | 
+typeinfo FLOAT | 7 | 12 |  |  | [(M,D)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | false | FLOAT | -38 | 38 | 0 | 0 | 10 | 
+typeinfo DOUBLE | 8 | 22 |  |  | [(M,D)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | false | DOUBLE | -308 | 308 | 0 | 0 | 10 | 
+typeinfo DOUBLE PRECISION | 8 | 22 |  |  | [(M,D)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | false | DOUBLE | -308 | 308 | 0 | 0 | 10 | 
+typeinfo REAL | 8 | 22 |  |  | [(M,D)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | false | DOUBLE | -308 | 308 | 0 | 0 | 10 | 
+typeinfo DOUBLE UNSIGNED | 8 | 22 |  |  | [(M,D)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | true | false | false | DOUBLE UNSIGNED | -308 | 308 | 0 | 0 | 10 | 
+typeinfo DOUBLE PRECISION UNSIGNED | 8 | 22 |  |  | [(M,D)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | true | false | false | DOUBLE UNSIGNED | -308 | 308 | 0 | 0 | 10 | 
+typeinfo VARCHAR | 12 | 65535 | ' | ' | (M) [CHARACTER SET charset_name] [COLLATE collation_name] | 1 | true | 3 | false | false | false | VARCHAR | 0 | 0 | 0 | 0 | 10 | 
+typeinfo TINYTEXT | 12 | 255 | ' | ' |  [CHARACTER SET charset_name] [COLLATE collation_name] | 1 | true | 3 | false | false | false | TINYTEXT | 0 | 0 | 0 | 0 | 10 | 
+typeinfo BOOL | 16 | 3 |  |  |  | 1 | true | 3 | false | false | true | BOOLEAN | 0 | 0 | 0 | 0 | 10 | 
+typeinfo DATE | 91 | 10 | ' | ' |  | 1 | true | 3 | false | false | false | DATE | 0 | 0 | 0 | 0 | 10 | 
+typeinfo YEAR | 91 | 4 |  |  | [(4)] | 1 | true | 3 | false | false | false | YEAR | 0 | 0 | 0 | 0 | 10 | 
+typeinfo TIME | 92 | 16 | ' | ' | [(fsp)] | 1 | true | 3 | false | false | false | TIME | 0 | 0 | 0 | 0 | 10 | 
+typeinfo DATETIME | 93 | 26 | ' | ' | [(fsp)] | 1 | true | 3 | false | false | false | DATETIME | 0 | 0 | 0 | 0 | 10 | 
+typeinfo TIMESTAMP | 93 | 26 | ' | ' | [(fsp)] | 1 | true | 3 | false | false | false | TIMESTAMP | 0 | 0 | 0 | 0 | 10 | 
+callable ok
+== options &useServerPrepStmts=true&useCursorFetch=true&cachePrepStmts=true
+server 8.4.13 4 drivers_java true
+types column id INT 4 10 0 0 true types
+types column ti TINYINT -6 3 0 1 false types
+types column b1 BIT -7 1 0 1 false types
+types column sm SMALLINT 5 5 0 1 false types
+types column md MEDIUMINT 4 7 0 1 false types
+types column bi BIGINT -5 19 0 1 false types
+types column bu BIGINT UNSIGNED -5 20 0 1 false types
+types column de DECIMAL 3 20 5 1 false types
+types column fl FLOAT 7 12 0 1 false types
+types column db DOUBLE 8 22 0 1 false types
+types column da DATE 91 10 0 1 false types
+types column dt DATETIME 93 26 0 1 false types
+types column ts TIMESTAMP 93 19 0 1 false types
+types column tm TIME 92 14 0 1 false types
+types column yr YEAR 91 4 0 1 false types
+types column ch CHAR 1 5 0 1 false types
+types column vc VARCHAR 12 50 0 1 false types
+types column tx TEXT -1 16383 0 1 false types
+types column bn BINARY -2 3 0 1 false types
+types column bl BLOB -4 65535 0 1 false types
+types column js JSON -1 2147483647 0 1 false types
+types column en CHAR 1 1 0 1 false types
+types column st CHAR 1 3 0 1 false types
+types column bt BIT -7 9 0 1 false types
+types 1 | -128 | true | -32768 | 8388607 | -9223372036854775808 | 18446744073709551615 | -123456789012345.67890 | 1.5 | 0.1 | 2024-02-29 | 2024-02-29T23:59:59.123456 | 2024-01-01 00:00:00.0 | -12:34:56.789 | 2024-01-01 | ab | héllo 😀 | text | 00ff01 | 0001 | {"k": [1, "é"]} | b | x,y | 0101 | 
+types 2 | null | null | null | null | null | null | null | null | null | null | null | null | null | null | null | null | null | null | null | null | null | null | null | 
+prepared 1 | héllo 😀 | é | 
+prepared 2 | null | é | 
+prepared 3 |  | é | 
+again 1 | héllo 😀 | null | 
+batch [1, 1, 1]
+keys 3
+duplicate SQLIntegrityConstraintViolationException 1062 23000 Duplicate entry 'j0' for key 'types.vc'
+saved 3 | 
+timeout MySQLTimeoutException 0 null Statement cancelled due to timeout or client request
+read only SQLException 0 S1009 Connection is read-only. Queries leading to data modification are not allowed.
+isolation 8
+tables drivers_java | null | many | TABLE |  | null | null | null | null | null | 
+tables drivers_java | null | types | TABLE |  | null | null | null | null | null | 
+columns drivers_java | null | types | id | 4 | INT | 10 | 65535 | null | 10 | 0 |  | null | 0 | 0 | null | 1 | NO | null | null | null | null | YES | NO | 
+columns drivers_java | null | types | ti | -6 | TINYINT | 3 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 2 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | b1 | -7 | BIT | 1 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 3 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | sm | 5 | SMALLINT | 5 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 4 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | md | 4 | MEDIUMINT | 7 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 5 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | bi | -5 | BIGINT | 19 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 6 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | bu | -5 | BIGINT UNSIGNED | 20 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 7 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | de | 3 | DECIMAL | 20 | 65535 | 5 | 10 | 1 |  | null | 0 | 0 | null | 8 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | fl | 7 | FLOAT | 12 | 65535 | 0 | 10 | 1 |  | null | 0 | 0 | null | 9 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | db | 8 | DOUBLE | 22 | 65535 | 0 | 10 | 1 |  | null | 0 | 0 | null | 10 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | da | 91 | DATE | 10 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 11 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | dt | 93 | DATETIME | 26 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 12 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | ts | 93 | TIMESTAMP | 19 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 13 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | tm | 92 | TIME | 12 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 14 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | yr | 91 | YEAR | 4 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 15 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | ch | 1 | CHAR | 5 | 65535 | null | 10 | 1 |  | null | 0 | 0 | 20 | 16 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | vc | 12 | VARCHAR | 50 | 65535 | null | 10 | 1 |  | null | 0 | 0 | 200 | 17 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | tx | -1 | TEXT | 65535 | 65535 | null | 10 | 1 |  | null | 0 | 0 | 65535 | 18 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | bn | -2 | BINARY | 3 | 65535 | null | 10 | 1 |  | null | 0 | 0 | 3 | 19 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | bl | -4 | BLOB | 65535 | 65535 | null | 10 | 1 |  | null | 0 | 0 | 65535 | 20 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | js | -1 | JSON | 1073741824 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 21 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | en | 1 | ENUM | 1 | 65535 | null | 10 | 1 |  | null | 0 | 0 | 4 | 22 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | st | 1 | SET | 3 | 65535 | null | 10 | 1 |  | null | 0 | 0 | 12 | 23 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | bt | -7 | BIT | 9 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 24 | YES | null | null | null | null | NO | NO | 
+keys drivers_java | null | types | id | 1 | PRIMARY | 
+indexes drivers_java | null | types | false | null | PRIMARY | 3 | 1 | id | A | 3 | 0 | null | 
+indexes drivers_java | null | types | false | null | vc | 3 | 1 | vc | A | 3 | 0 | null | 
+typeinfo BIT | -7 | 1 |  |  | [(M)] | 1 | true | 3 | false | false | false | BIT | 0 | 0 | 0 | 0 | 10 | 
+typeinfo TINYINT | -6 | 3 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | true | TINYINT | 0 | 0 | 0 | 0 | 10 | 
+typeinfo TINYINT UNSIGNED | -6 | 3 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | true | false | true | TINYINT UNSIGNED | 0 | 0 | 0 | 0 | 10 | 
+typeinfo BIGINT | -5 | 19 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | true | BIGINT | 0 | 0 | 0 | 0 | 10 | 
+typeinfo BIGINT UNSIGNED | -5 | 20 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | true | false | true | BIGINT UNSIGNED | 0 | 0 | 0 | 0 | 10 | 
+typeinfo LONG VARBINARY | -4 | 16777215 | ' | ' |  | 1 | true | 3 | false | false | false | MEDIUMBLOB | 0 | 0 | 0 | 0 | 10 | 
+typeinfo MEDIUMBLOB | -4 | 16777215 | ' | ' |  | 1 | true | 3 | false | false | false | MEDIUMBLOB | 0 | 0 | 0 | 0 | 10 | 
+typeinfo LONGBLOB | -4 | 2147483647 | ' | ' |  | 1 | true | 3 | false | false | false | LONGBLOB | 0 | 0 | 0 | 0 | 10 | 
+typeinfo BLOB | -4 | 65535 | ' | ' | [(M)] | 1 | true | 3 | false | false | false | BLOB | 0 | 0 | 0 | 0 | 10 | 
+typeinfo VECTOR | -4 | 65532 | ' | ' | [(M)] | 1 | true | 3 | false | false | false | VECTOR | 0 | 0 | 0 | 0 | 10 | 
+typeinfo VARBINARY | -3 | 65535 | ' | ' | (M) | 1 | true | 3 | false | false | false | VARBINARY | 0 | 0 | 0 | 0 | 10 | 
+typeinfo TINYBLOB | -3 | 255 | ' | ' |  | 1 | true | 3 | false | false | false | TINYBLOB | 0 | 0 | 0 | 0 | 10 | 
+typeinfo BINARY | -2 | 255 | ' | ' | (M) | 1 | true | 3 | false | false | false | BINARY | 0 | 0 | 0 | 0 | 10 | 
+typeinfo LONG VARCHAR | -1 | 16777215 | ' | ' |  [CHARACTER SET charset_name] [COLLATE collation_name] | 1 | true | 3 | false | false | false | MEDIUMTEXT | 0 | 0 | 0 | 0 | 10 | 
+typeinfo MEDIUMTEXT | -1 | 16777215 | ' | ' |  [CHARACTER SET charset_name] [COLLATE collation_name] | 1 | true | 3 | false | false | false | MEDIUMTEXT | 0 | 0 | 0 | 0 | 10 | 
+typeinfo LONGTEXT | -1 | 2147483647 | ' | ' |  [CHARACTER SET charset_name] [COLLATE collation_name] | 1 | true | 3 | false | false | false | LONGTEXT | 0 | 0 | 0 | 0 | 10 | 
+typeinfo TEXT | -1 | 65535 | ' | ' | [(M)] [CHARACTER SET charset_name] [COLLATE collation_name] | 1 | true | 3 | false | false | false | TEXT | 0 | 0 | 0 | 0 | 10 | 
+typeinfo CHAR | 1 | 255 | ' | ' | [(M)] [CHARACTER SET charset_name] [COLLATE collation_name] | 1 | true | 3 | false | false | false | CHAR | 0 | 0 | 0 | 0 | 10 | 
+typeinfo ENUM | 1 | 65535 | ' | ' | ('value1','value2',...) [CHARACTER SET charset_name] [COLLATE collation_name] | 1 | true | 3 | false | false | false | ENUM | 0 | 0 | 0 | 0 | 10 | 
+typeinfo SET | 1 | 64 | ' | ' | ('value1','value2',...) [CHARACTER SET charset_name] [COLLATE collation_name] | 1 | true | 3 | false | false | false | SET | 0 | 0 | 0 | 0 | 10 | 
+typeinfo DECIMAL | 3 | 65 |  |  | [(M[,D])] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | false | DECIMAL | -308 | 308 | 0 | 0 | 10 | 
+typeinfo NUMERIC | 3 | 65 |  |  | [(M[,D])] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | false | DECIMAL | -308 | 308 | 0 | 0 | 10 | 
+typeinfo INTEGER | 4 | 10 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | true | INT | 0 | 0 | 0 | 0 | 10 | 
+typeinfo INT | 4 | 10 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | true | INT | 0 | 0 | 0 | 0 | 10 | 
+typeinfo MEDIUMINT | 4 | 7 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | true | MEDIUMINT | 0 | 0 | 0 | 0 | 10 | 
+typeinfo INTEGER UNSIGNED | 4 | 10 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | true | false | true | INT UNSIGNED | 0 | 0 | 0 | 0 | 10 | 
+typeinfo INT UNSIGNED | 4 | 10 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | true | false | true | INT UNSIGNED | 0 | 0 | 0 | 0 | 10 | 
+typeinfo MEDIUMINT UNSIGNED | 4 | 8 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | true | false | true | MEDIUMINT UNSIGNED | 0 | 0 | 0 | 0 | 10 | 
+typeinfo SMALLINT | 5 | 5 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | true | SMALLINT | 0 | 0 | 0 | 0 | 10 | 
+typeinfo SMALLINT UNSIGNED | 5 | 5 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | true | false | true | SMALLINT UNSIGNED | 0 | 0 | 0 | 0 | 10 | 
+typeinfo FLOAT | 7 | 12 |  |  | [(M,D)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | false | FLOAT | -38 | 38 | 0 | 0 | 10 | 
+typeinfo DOUBLE | 8 | 22 |  |  | [(M,D)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | false | DOUBLE | -308 | 308 | 0 | 0 | 10 | 
+typeinfo DOUBLE PRECISION | 8 | 22 |  |  | [(M,D)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | false | DOUBLE | -308 | 308 | 0 | 0 | 10 | 
+typeinfo REAL | 8 | 22 |  |  | [(M,D)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | false | DOUBLE | -308 | 308 | 0 | 0 | 10 | 
+typeinfo DOUBLE UNSIGNED | 8 | 22 |  |  | [(M,D)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | true | false | false | DOUBLE UNSIGNED | -308 | 308 | 0 | 0 | 10 | 
+typeinfo DOUBLE PRECISION UNSIGNED | 8 | 22 |  |  | [(M,D)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | true | false | false | DOUBLE UNSIGNED | -308 | 308 | 0 | 0 | 10 | 
+typeinfo VARCHAR | 12 | 65535 | ' | ' | (M) [CHARACTER SET charset_name] [COLLATE collation_name] | 1 | true | 3 | false | false | false | VARCHAR | 0 | 0 | 0 | 0 | 10 | 
+typeinfo TINYTEXT | 12 | 255 | ' | ' |  [CHARACTER SET charset_name] [COLLATE collation_name] | 1 | true | 3 | false | false | false | TINYTEXT | 0 | 0 | 0 | 0 | 10 | 
+typeinfo BOOL | 16 | 3 |  |  |  | 1 | true | 3 | false | false | true | BOOLEAN | 0 | 0 | 0 | 0 | 10 | 
+typeinfo DATE | 91 | 10 | ' | ' |  | 1 | true | 3 | false | false | false | DATE | 0 | 0 | 0 | 0 | 10 | 
+typeinfo YEAR | 91 | 4 |  |  | [(4)] | 1 | true | 3 | false | false | false | YEAR | 0 | 0 | 0 | 0 | 10 | 
+typeinfo TIME | 92 | 16 | ' | ' | [(fsp)] | 1 | true | 3 | false | false | false | TIME | 0 | 0 | 0 | 0 | 10 | 
+typeinfo DATETIME | 93 | 26 | ' | ' | [(fsp)] | 1 | true | 3 | false | false | false | DATETIME | 0 | 0 | 0 | 0 | 10 | 
+typeinfo TIMESTAMP | 93 | 26 | ' | ' | [(fsp)] | 1 | true | 3 | false | false | false | TIMESTAMP | 0 | 0 | 0 | 0 | 10 | 
+callable ok
+== options &rewriteBatchedStatements=true&useCompression=true
+server 8.4.13 4 drivers_java true
+types column id INT 4 10 0 0 true types
+types column ti TINYINT -6 3 0 1 false types
+types column b1 BIT -7 1 0 1 false types
+types column sm SMALLINT 5 5 0 1 false types
+types column md MEDIUMINT 4 7 0 1 false types
+types column bi BIGINT -5 19 0 1 false types
+types column bu BIGINT UNSIGNED -5 20 0 1 false types
+types column de DECIMAL 3 20 5 1 false types
+types column fl FLOAT 7 12 0 1 false types
+types column db DOUBLE 8 22 0 1 false types
+types column da DATE 91 10 0 1 false types
+types column dt DATETIME 93 26 0 1 false types
+types column ts TIMESTAMP 93 19 0 1 false types
+types column tm TIME 92 14 0 1 false types
+types column yr YEAR 91 4 0 1 false types
+types column ch CHAR 1 5 0 1 false types
+types column vc VARCHAR 12 50 0 1 false types
+types column tx TEXT -1 16383 0 1 false types
+types column bn BINARY -2 3 0 1 false types
+types column bl BLOB -4 65535 0 1 false types
+types column js JSON -1 2147483647 0 1 false types
+types column en CHAR 1 1 0 1 false types
+types column st CHAR 1 3 0 1 false types
+types column bt BIT -7 9 0 1 false types
+types 1 | -128 | true | -32768 | 8388607 | -9223372036854775808 | 18446744073709551615 | -123456789012345.67890 | 1.5 | 0.1 | 2024-02-29 | 2024-02-29T23:59:59.123456 | 2024-01-01 00:00:00.0 | -12:34:56.789 | 2024-01-01 | ab | héllo 😀 | text | 00ff01 | 0001 | {"k": [1, "é"]} | b | x,y | 0101 | 
+types 2 | null | null | null | null | null | null | null | null | null | null | null | null | null | null | null | null | null | null | null | null | null | null | null | 
+prepared 1 | héllo 😀 | é | 
+prepared 2 | null | é | 
+prepared 3 |  | é | 
+again 1 | héllo 😀 | null | 
+batch [-2, -2, -2]
+keys 3
+duplicate SQLIntegrityConstraintViolationException 1062 23000 Duplicate entry 'j0' for key 'types.vc'
+saved 3 | 
+timeout MySQLTimeoutException 0 null Statement cancelled due to timeout or client request
+read only SQLException 0 S1009 Connection is read-only. Queries leading to data modification are not allowed.
+isolation 8
+tables drivers_java | null | many | TABLE |  | null | null | null | null | null | 
+tables drivers_java | null | types | TABLE |  | null | null | null | null | null | 
+columns drivers_java | null | types | id | 4 | INT | 10 | 65535 | null | 10 | 0 |  | null | 0 | 0 | null | 1 | NO | null | null | null | null | YES | NO | 
+columns drivers_java | null | types | ti | -6 | TINYINT | 3 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 2 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | b1 | -7 | BIT | 1 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 3 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | sm | 5 | SMALLINT | 5 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 4 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | md | 4 | MEDIUMINT | 7 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 5 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | bi | -5 | BIGINT | 19 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 6 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | bu | -5 | BIGINT UNSIGNED | 20 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 7 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | de | 3 | DECIMAL | 20 | 65535 | 5 | 10 | 1 |  | null | 0 | 0 | null | 8 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | fl | 7 | FLOAT | 12 | 65535 | 0 | 10 | 1 |  | null | 0 | 0 | null | 9 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | db | 8 | DOUBLE | 22 | 65535 | 0 | 10 | 1 |  | null | 0 | 0 | null | 10 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | da | 91 | DATE | 10 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 11 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | dt | 93 | DATETIME | 26 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 12 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | ts | 93 | TIMESTAMP | 19 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 13 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | tm | 92 | TIME | 12 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 14 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | yr | 91 | YEAR | 4 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 15 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | ch | 1 | CHAR | 5 | 65535 | null | 10 | 1 |  | null | 0 | 0 | 20 | 16 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | vc | 12 | VARCHAR | 50 | 65535 | null | 10 | 1 |  | null | 0 | 0 | 200 | 17 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | tx | -1 | TEXT | 65535 | 65535 | null | 10 | 1 |  | null | 0 | 0 | 65535 | 18 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | bn | -2 | BINARY | 3 | 65535 | null | 10 | 1 |  | null | 0 | 0 | 3 | 19 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | bl | -4 | BLOB | 65535 | 65535 | null | 10 | 1 |  | null | 0 | 0 | 65535 | 20 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | js | -1 | JSON | 1073741824 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 21 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | en | 1 | ENUM | 1 | 65535 | null | 10 | 1 |  | null | 0 | 0 | 4 | 22 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | st | 1 | SET | 3 | 65535 | null | 10 | 1 |  | null | 0 | 0 | 12 | 23 | YES | null | null | null | null | NO | NO | 
+columns drivers_java | null | types | bt | -7 | BIT | 9 | 65535 | null | 10 | 1 |  | null | 0 | 0 | null | 24 | YES | null | null | null | null | NO | NO | 
+keys drivers_java | null | types | id | 1 | PRIMARY | 
+indexes drivers_java | null | types | false | null | PRIMARY | 3 | 1 | id | A | 3 | 0 | null | 
+indexes drivers_java | null | types | false | null | vc | 3 | 1 | vc | A | 3 | 0 | null | 
+typeinfo BIT | -7 | 1 |  |  | [(M)] | 1 | true | 3 | false | false | false | BIT | 0 | 0 | 0 | 0 | 10 | 
+typeinfo TINYINT | -6 | 3 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | true | TINYINT | 0 | 0 | 0 | 0 | 10 | 
+typeinfo TINYINT UNSIGNED | -6 | 3 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | true | false | true | TINYINT UNSIGNED | 0 | 0 | 0 | 0 | 10 | 
+typeinfo BIGINT | -5 | 19 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | true | BIGINT | 0 | 0 | 0 | 0 | 10 | 
+typeinfo BIGINT UNSIGNED | -5 | 20 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | true | false | true | BIGINT UNSIGNED | 0 | 0 | 0 | 0 | 10 | 
+typeinfo LONG VARBINARY | -4 | 16777215 | ' | ' |  | 1 | true | 3 | false | false | false | MEDIUMBLOB | 0 | 0 | 0 | 0 | 10 | 
+typeinfo MEDIUMBLOB | -4 | 16777215 | ' | ' |  | 1 | true | 3 | false | false | false | MEDIUMBLOB | 0 | 0 | 0 | 0 | 10 | 
+typeinfo LONGBLOB | -4 | 2147483647 | ' | ' |  | 1 | true | 3 | false | false | false | LONGBLOB | 0 | 0 | 0 | 0 | 10 | 
+typeinfo BLOB | -4 | 65535 | ' | ' | [(M)] | 1 | true | 3 | false | false | false | BLOB | 0 | 0 | 0 | 0 | 10 | 
+typeinfo VECTOR | -4 | 65532 | ' | ' | [(M)] | 1 | true | 3 | false | false | false | VECTOR | 0 | 0 | 0 | 0 | 10 | 
+typeinfo VARBINARY | -3 | 65535 | ' | ' | (M) | 1 | true | 3 | false | false | false | VARBINARY | 0 | 0 | 0 | 0 | 10 | 
+typeinfo TINYBLOB | -3 | 255 | ' | ' |  | 1 | true | 3 | false | false | false | TINYBLOB | 0 | 0 | 0 | 0 | 10 | 
+typeinfo BINARY | -2 | 255 | ' | ' | (M) | 1 | true | 3 | false | false | false | BINARY | 0 | 0 | 0 | 0 | 10 | 
+typeinfo LONG VARCHAR | -1 | 16777215 | ' | ' |  [CHARACTER SET charset_name] [COLLATE collation_name] | 1 | true | 3 | false | false | false | MEDIUMTEXT | 0 | 0 | 0 | 0 | 10 | 
+typeinfo MEDIUMTEXT | -1 | 16777215 | ' | ' |  [CHARACTER SET charset_name] [COLLATE collation_name] | 1 | true | 3 | false | false | false | MEDIUMTEXT | 0 | 0 | 0 | 0 | 10 | 
+typeinfo LONGTEXT | -1 | 2147483647 | ' | ' |  [CHARACTER SET charset_name] [COLLATE collation_name] | 1 | true | 3 | false | false | false | LONGTEXT | 0 | 0 | 0 | 0 | 10 | 
+typeinfo TEXT | -1 | 65535 | ' | ' | [(M)] [CHARACTER SET charset_name] [COLLATE collation_name] | 1 | true | 3 | false | false | false | TEXT | 0 | 0 | 0 | 0 | 10 | 
+typeinfo CHAR | 1 | 255 | ' | ' | [(M)] [CHARACTER SET charset_name] [COLLATE collation_name] | 1 | true | 3 | false | false | false | CHAR | 0 | 0 | 0 | 0 | 10 | 
+typeinfo ENUM | 1 | 65535 | ' | ' | ('value1','value2',...) [CHARACTER SET charset_name] [COLLATE collation_name] | 1 | true | 3 | false | false | false | ENUM | 0 | 0 | 0 | 0 | 10 | 
+typeinfo SET | 1 | 64 | ' | ' | ('value1','value2',...) [CHARACTER SET charset_name] [COLLATE collation_name] | 1 | true | 3 | false | false | false | SET | 0 | 0 | 0 | 0 | 10 | 
+typeinfo DECIMAL | 3 | 65 |  |  | [(M[,D])] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | false | DECIMAL | -308 | 308 | 0 | 0 | 10 | 
+typeinfo NUMERIC | 3 | 65 |  |  | [(M[,D])] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | false | DECIMAL | -308 | 308 | 0 | 0 | 10 | 
+typeinfo INTEGER | 4 | 10 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | true | INT | 0 | 0 | 0 | 0 | 10 | 
+typeinfo INT | 4 | 10 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | true | INT | 0 | 0 | 0 | 0 | 10 | 
+typeinfo MEDIUMINT | 4 | 7 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | true | MEDIUMINT | 0 | 0 | 0 | 0 | 10 | 
+typeinfo INTEGER UNSIGNED | 4 | 10 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | true | false | true | INT UNSIGNED | 0 | 0 | 0 | 0 | 10 | 
+typeinfo INT UNSIGNED | 4 | 10 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | true | false | true | INT UNSIGNED | 0 | 0 | 0 | 0 | 10 | 
+typeinfo MEDIUMINT UNSIGNED | 4 | 8 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | true | false | true | MEDIUMINT UNSIGNED | 0 | 0 | 0 | 0 | 10 | 
+typeinfo SMALLINT | 5 | 5 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | true | SMALLINT | 0 | 0 | 0 | 0 | 10 | 
+typeinfo SMALLINT UNSIGNED | 5 | 5 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | true | false | true | SMALLINT UNSIGNED | 0 | 0 | 0 | 0 | 10 | 
+typeinfo FLOAT | 7 | 12 |  |  | [(M,D)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | false | FLOAT | -38 | 38 | 0 | 0 | 10 | 
+typeinfo DOUBLE | 8 | 22 |  |  | [(M,D)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | false | DOUBLE | -308 | 308 | 0 | 0 | 10 | 
+typeinfo DOUBLE PRECISION | 8 | 22 |  |  | [(M,D)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | false | DOUBLE | -308 | 308 | 0 | 0 | 10 | 
+typeinfo REAL | 8 | 22 |  |  | [(M,D)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | false | DOUBLE | -308 | 308 | 0 | 0 | 10 | 
+typeinfo DOUBLE UNSIGNED | 8 | 22 |  |  | [(M,D)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | true | false | false | DOUBLE UNSIGNED | -308 | 308 | 0 | 0 | 10 | 
+typeinfo DOUBLE PRECISION UNSIGNED | 8 | 22 |  |  | [(M,D)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | true | false | false | DOUBLE UNSIGNED | -308 | 308 | 0 | 0 | 10 | 
+typeinfo VARCHAR | 12 | 65535 | ' | ' | (M) [CHARACTER SET charset_name] [COLLATE collation_name] | 1 | true | 3 | false | false | false | VARCHAR | 0 | 0 | 0 | 0 | 10 | 
+typeinfo TINYTEXT | 12 | 255 | ' | ' |  [CHARACTER SET charset_name] [COLLATE collation_name] | 1 | true | 3 | false | false | false | TINYTEXT | 0 | 0 | 0 | 0 | 10 | 
+typeinfo BOOL | 16 | 3 |  |  |  | 1 | true | 3 | false | false | true | BOOLEAN | 0 | 0 | 0 | 0 | 10 | 
+typeinfo DATE | 91 | 10 | ' | ' |  | 1 | true | 3 | false | false | false | DATE | 0 | 0 | 0 | 0 | 10 | 
+typeinfo YEAR | 91 | 4 |  |  | [(4)] | 1 | true | 3 | false | false | false | YEAR | 0 | 0 | 0 | 0 | 10 | 
+typeinfo TIME | 92 | 16 | ' | ' | [(fsp)] | 1 | true | 3 | false | false | false | TIME | 0 | 0 | 0 | 0 | 10 | 
+typeinfo DATETIME | 93 | 26 | ' | ' | [(fsp)] | 1 | true | 3 | false | false | false | DATETIME | 0 | 0 | 0 | 0 | 10 | 
+typeinfo TIMESTAMP | 93 | 26 | ' | ' | [(fsp)] | 1 | true | 3 | false | false | false | TIMESTAMP | 0 | 0 | 0 | 0 | 10 | 
+callable ok

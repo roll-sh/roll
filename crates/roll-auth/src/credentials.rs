@@ -8,7 +8,7 @@
 //! message) is refused before it's sent, naming where in its arguments and what kind, never the
 //! value. A prompt-injected agent's way of leaking a secret is writing it somewhere it's read.
 //!
-//! roll's own credentials (`rlt_`, `rlo_`, `rlf_`, `rlc_`, `rlk_`, `rlp_`, `rlb_`, `rpb_`, `rlph_`, `rlbt_`, `rlmc_`, `rlpk_`, each with a checksum, so no
+//! roll's own credentials (`rlt_`, `rlo_`, `rlf_`, `rlc_`, `rlk_`, `rlp_`, `rlb_`, `rpb_`, `rlph_`, `rlbt_`, `rlmc_`, `rlpk_`, `rlsq_`, `rlmy_`, each with a checksum, so no
 //! false positives) are refused in any product but roll secrets, where keeping one is the point.
 //! Other well-known formats (AWS, GitHub, Slack, Stripe, Google, Anthropic, OpenAI, PEM private
 //! keys), a database URL carrying its password, and a roll secret's share link (its key rides in the
@@ -41,7 +41,12 @@ pub fn secret_name(name: &str, product: &str) -> bool {
 /// public ones too, docs/code/gateway.md "Keys"; 52 random characters, 260 bits) and one-time links
 /// for a guest to claim a key (`rgl_`). (`rlh_` is roll
 /// code's automations' inbound webhook secrets: another shape, not ours.)
-pub const SECRET_PREFIXES: [&str; 17] = ["rlt_", "rlo_", "rlf_", "rlc_", "rlk_", "rlp_", "rlb_", "rpb_", "rlq_", "rlr_", "rlph_", "rlv_", "rlbt_", "rlmc_", "rlpk_", GATEWAY_KEY_PREFIX, GATEWAY_LINK_PREFIX];
+pub const SECRET_PREFIXES: [&str; 19] = ["rlt_", "rlo_", "rlf_", "rlc_", "rlk_", "rlp_", "rlb_", "rpb_", "rlq_", "rlr_", "rlph_", "rlv_", "rlbt_", "rlmc_", "rlpk_", GATEWAY_KEY_PREFIX, GATEWAY_LINK_PREFIX, SQLITE_TOKEN_PREFIX, MYSQL_PASSWORD_PREFIX];
+
+/// roll sqlite's database tokens' prefix.
+pub const SQLITE_TOKEN_PREFIX: &str = "rlsq_";
+/// roll mysql's users' passwords' prefix.
+pub const MYSQL_PASSWORD_PREFIX: &str = "rlmy_";
 
 /// roll gateway's client keys' prefix.
 pub const GATEWAY_KEY_PREFIX: &str = "rgk_";

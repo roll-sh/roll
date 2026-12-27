@@ -48,8 +48,9 @@ The answer:
   - what was made through the project, or set to it: the resource's **home** (`homes`, D6). A
     create the evaluator places with `X-Roll-Project` sets it; `PUT …/homes/{kind}/{ref}` moves it.
     Only kinds whose ids are never given out again have one (`HOME_KINDS`: postgres, redis,
-    stream, nosql, search, service, mcp_upstream); a product deleting the resource drops it
-    (`Workspace::forget_resource`). A person homes or places only what `Owners` says is theirs;
+    stream, nosql, search, service, mcp_upstream, sqlite, mysql); a product deleting the resource drops it
+    (`Workspace::forget_resource`). A person homes or places only what `Owners` says is theirs, and nobody
+    anything of a product that isn't released and is off on this node (`Workspace::not_yet`);
   - what `Owners` (set by rolld) says is one of the project's **owners'** (role `owner`):
     - for the person who made the project, as before members: everything, when they're an admin
       account (`Owners::trusts`); for another owner, only what's their own (`Owners::owns`);
@@ -202,11 +203,11 @@ off the rest.
   `service` (a roll apps service, docs/apps/README.md; roll apps places a new service on its
   project's canvas itself) or `mcp_upstream` (an upstream MCP server roll's gateway fronts,
   docs/mcp.md "In a project"; registered in a project, it's at home there and placed on its
-  canvas by the gateway, and the project's members reach it by role).
+  canvas by the gateway, and the project's members reach it by role), `sqlite` or `mysql`.
 - **Ref**: the product's own id, 1–200 characters. It is a Postgres project id, a Redis database
   id, a stream id, a bucket name, a NoSQL database id, a search cluster id, a queues vhost name, a
   Tasks server's id (`tsk_…`, or its name when it was made at `/_roll/tenants`), `owner/name` for a repo, a service id (`svc_…`), or an upstream MCP server's id
-  (`mcpu_…`, never its name). In a path it is
+  (`mcpu_…`, never its name), or a SQLite (`sq-…`) or MySQL (`my-…`) database's id. In a path it is
   one percent-encoded segment (`acme%2Fsite`).
 
 ## Routes
@@ -276,7 +277,7 @@ Bodies are JSON. Every error is `{"error": string}`, plus a `code` when a produc
   costing where nobody in the project finds it. Each product is asked whether its thing is there, and
   a 503 says that one couldn't answer, or doesn't run on this node. Apps are the project's own list in
   roll apps; a deleted one that could still be restored doesn't count, and isn't restored once its
-  project is gone. What has no home anywhere (an admin's create that names no project gives none, and a bucket, a queues host
+  project is gone. Nor does a roll sqlite or roll mysql database in the trash. What has no home anywhere (an admin's create that names no project gives none, and a bucket, a queues host
   or a Tasks server can't have one) counts for the only canvas it's on; the refusal says that taking it off the canvas is a way out for who can neither
   delete nor move it. A repo doesn't
   count: it's its owner's; nor does a person's own search cluster that's only on the canvas. What gets
@@ -292,7 +293,10 @@ Bodies are JSON. Every error is `{"error": string}`, plus a `code` when a produc
   invites end at the delete. A product that purged what it kept drops them
   (`Workspace::forget_deleted`).
 - `PATCH` changes only the fields it has; `"icon": null` goes back to the default.
-- 400: a bad name, description, icon, kind, ref or body (`x` and `y` must be finite numbers).
+- 400: a bad name, description, icon, kind, ref or body (`x` and `y` must be finite numbers), or a new card or home of
+  something whose product isn't released and is off on this node.
+- A stored card of a kind that this server doesn't know (a newer release wrote it, before a rollback or during a deploy) is left
+  out of every answer, and its project can't be deleted here (409).
 - 404: no such project (or another owner's), or (`DELETE` of a resource) the resource isn't in
   that project.
 - 409: `{"error": "a project named X exists"}`.
@@ -615,7 +619,7 @@ and `Resource.provisioning` in every project read). Each product tells it where 
 | --- | --- | --- | --- |
 | `repo` (an import from GitHub or another host) | the repo is made with an import (`Code::on_provisioning`, rolld hands it on) | the import's `done` | the import's `error`, its words |
 | `service` (roll apps) | its first production deploy starts with nothing live | a deployment goes live in production | that first deploy failed or was canceled with nothing live (roll's words, never the build's output) |
-| `postgres`, `redis`, `nosql`, `search`, `stream`, `bucket`, `queue`, `tasks`, `mcp_upstream` | — | made in the create's own request: placed means ready | the create's own error |
+| `postgres`, `redis`, `nosql`, `search`, `stream`, `bucket`, `queue`, `tasks`, `mcp_upstream`, `sqlite`, `mysql` | — | made in the create's own request: placed means ready | the create's own error |
 
 roll apps says `ready` from the one place production's active deployment changes, right after
 `Store::switch_active` succeeds. A tell that's lost (a crash after the product's commit, before the

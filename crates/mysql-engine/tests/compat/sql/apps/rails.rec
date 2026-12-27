@@ -1,0 +1,755 @@
+>>> 554dcdda s1 CREATE DATABASE `rails`
+  ok 1
+>>> 4d0c474c s1 USE `rails`
+  ok 0
+>>> a2041f83 s1 SET NAMES utf8mb4, @@SESSION.sql_mode = CONCAT(CONCAT(@@sql_mode, ',STRICT_ALL_TABLES'), ',NO_AUTO_V
+  ok 0
+>>> a4366d38 s1 SELECT table_name FROM information_schema.tables WHERE table_schema = database() AND table_name = 's
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+  = TABLE_NAME
+  rows 0
+>>> 2192f951 s1 CREATE TABLE `schema_migrations` (`version` varchar(255) NOT NULL PRIMARY KEY)
+  ok 0
+>>> 34910b56 s1 SELECT table_name FROM information_schema.tables WHERE table_schema = database() AND table_name = 'a
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+  = TABLE_NAME
+  rows 0
+>>> 0b2f3258 s1 CREATE TABLE `ar_internal_metadata` (`key` varchar(255) NOT NULL PRIMARY KEY, `value` varchar(255), 
+  ok 0
+>>> 34634efa s1 SELECT * FROM `ar_internal_metadata` WHERE `ar_internal_metadata`.`key` = 'environment' ORDER BY `ar
+# key var_string(1020) charset 255 not_null pri_key no_default_value part_key from rails.ar_internal_metadata
+# value var_string(1020) charset 255 from rails.ar_internal_metadata
+# created_at datetime(26,6) charset 63 not_null binary no_default_value from rails.ar_internal_metadata
+# updated_at datetime(26,6) charset 63 not_null binary no_default_value from rails.ar_internal_metadata
+  = key | value | created_at | updated_at
+  rows 0
+>>> b2af8e61 s1 INSERT INTO `ar_internal_metadata` (`key`, `value`, `created_at`, `updated_at`) VALUES ('environment
+  ok 1
+>>> b5f86d97 s1 CREATE TABLE `authors` (`id` bigint NOT NULL AUTO_INCREMENT PRIMARY KEY, `name` varchar(100) NOT NUL
+  ok 0
+>>> 8f827d69 s1 CREATE TABLE `books` (`id` bigint NOT NULL AUTO_INCREMENT PRIMARY KEY, `author_id` bigint, `title` v
+  ok 0
+>>> 3cc3e0a7 s1 CREATE UNIQUE INDEX `index_authors_on_name` ON `authors` (`name`)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 04b2be0f s1 ALTER TABLE `books` ADD CONSTRAINT pos CHECK (price >= 0)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 89690585 s1 INSERT INTO `schema_migrations` (`version`) VALUES ('1')
+  ok 1
+>>> 19d03569 s1 ALTER TABLE `books` ADD `isbn` varchar(13) AFTER `title`
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 8984ae68 s1 ALTER TABLE `books` RENAME COLUMN `body` TO `text`
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 50e46cc3 s1 SHOW KEYS FROM `books`
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  books | 0 | PRIMARY | 1 | id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  books | 1 | index_books_on_author_id | 1 | author_id | A | 0 | \N | \N | YES | BTREE |  |  | YES | \N
+  books | 1 | ts | 1 | title | A | 0 | \N | \N | YES | BTREE |  |  | YES | \N
+  books | 1 | ts | 2 | sold | A | 0 | \N | \N | YES | BTREE |  |  | YES | \N
+  rows 4
+>>> 408c0b4f s1 SHOW FULL FIELDS FROM `books`
+# Field var_string(256) charset 255
+# Type blob(67108860) charset 255 not_null blob binary no_default_value
+# Collation var_string(256) charset 255
+# Null var_string(12) charset 255 not_null
+# Key string(12) charset 255 not_null binary enum no_default_value
+# Default blob(262140) charset 255 blob binary
+# Extra var_string(1024) charset 255
+# Privileges var_string(616) charset 255
+# Comment blob(24576) charset 255 not_null blob binary
+  = Field | Type | Collation | Null | Key | Default | Extra | Privileges | Comment
+  id | bigint | \N | NO | PRI | \N | auto_increment | select,insert,update,references | 
+  author_id | bigint | \N | YES | MUL | \N |  | select,insert,update,references | 
+  title | varchar(255) | utf8mb4_0900_ai_ci | YES | MUL | \N |  | select,insert,update,references | 
+  isbn | varchar(13) | utf8mb4_0900_ai_ci | YES |  | \N |  | select,insert,update,references | 
+  price | decimal(8,2) | \N | YES |  | 0.00 |  | select,insert,update,references | 
+  sold | tinyint(1) | \N | YES |  | 0 |  | select,insert,update,references | 
+  text | text | utf8mb4_0900_ai_ci | YES |  | \N |  | select,insert,update,references | 
+  raw | blob | \N | YES |  | \N |  | select,insert,update,references | 
+  day | date | \N | YES |  | \N |  | select,insert,update,references | 
+  at | datetime(6) | \N | YES |  | \N |  | select,insert,update,references | 
+  f | float | \N | YES |  | \N |  | select,insert,update,references | 
+  big | bigint unsigned | \N | YES |  | \N |  | select,insert,update,references | 
+  created_at | datetime(6) | \N | NO |  | \N |  | select,insert,update,references | 
+  updated_at | datetime(6) | \N | NO |  | \N |  | select,insert,update,references | 
+  rows 14
+>>> b7e901a5 s1 ALTER TABLE `books` CHANGE `title` `title` varchar(300) DEFAULT NULL
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 3f8c09bc s1 SHOW FULL FIELDS FROM `books`
+# Field var_string(256) charset 255
+# Type blob(67108860) charset 255 not_null blob binary no_default_value
+# Collation var_string(256) charset 255
+# Null var_string(12) charset 255 not_null
+# Key string(12) charset 255 not_null binary enum no_default_value
+# Default blob(262140) charset 255 blob binary
+# Extra var_string(1024) charset 255
+# Privileges var_string(616) charset 255
+# Comment blob(24576) charset 255 not_null blob binary
+  = Field | Type | Collation | Null | Key | Default | Extra | Privileges | Comment
+  id | bigint | \N | NO | PRI | \N | auto_increment | select,insert,update,references | 
+  author_id | bigint | \N | YES | MUL | \N |  | select,insert,update,references | 
+  title | varchar(300) | utf8mb4_0900_ai_ci | YES | MUL | \N |  | select,insert,update,references | 
+  isbn | varchar(13) | utf8mb4_0900_ai_ci | YES |  | \N |  | select,insert,update,references | 
+  price | decimal(8,2) | \N | YES |  | 0.00 |  | select,insert,update,references | 
+  sold | tinyint(1) | \N | YES |  | 0 |  | select,insert,update,references | 
+  text | text | utf8mb4_0900_ai_ci | YES |  | \N |  | select,insert,update,references | 
+  raw | blob | \N | YES |  | \N |  | select,insert,update,references | 
+  day | date | \N | YES |  | \N |  | select,insert,update,references | 
+  at | datetime(6) | \N | YES |  | \N |  | select,insert,update,references | 
+  f | float | \N | YES |  | \N |  | select,insert,update,references | 
+  big | bigint unsigned | \N | YES |  | \N |  | select,insert,update,references | 
+  created_at | datetime(6) | \N | NO |  | \N |  | select,insert,update,references | 
+  updated_at | datetime(6) | \N | NO |  | \N |  | select,insert,update,references | 
+  rows 14
+>>> 4bdf7d8f s1 ALTER TABLE `books` ALTER COLUMN `price` SET DEFAULT 1.0
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> b7813c62 s1 UPDATE `books` SET `isbn`='' WHERE `isbn` IS NULL
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 974dee9a s1 ALTER TABLE `books` CHANGE `isbn` `isbn` varchar(13) COLLATE utf8mb4_0900_ai_ci NOT NULL
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 3c27d751 s1 ALTER TABLE `books` ALTER COLUMN `isbn` SET DEFAULT ''
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> c56b4f39 s1 CREATE INDEX `index_books_on_day` ON `books` (`day` DESC)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> d05f1acb s1 DROP INDEX `ts` ON `books`
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 21fb8ea7 s1 ALTER TABLE `books` ADD `up` varchar(255) AS (upper(title)) STORED
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 3b1c2590 s1 RENAME TABLE `books` TO `volumes`
+  ok 0
+>>> 12cb01e4 s1 SHOW KEYS FROM `volumes`
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  volumes | 0 | PRIMARY | 1 | id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  volumes | 1 | index_books_on_author_id | 1 | author_id | A | 0 | \N | \N | YES | BTREE |  |  | YES | \N
+  volumes | 1 | index_books_on_day | 1 | day | D | 0 | \N | \N | YES | BTREE |  |  | YES | \N
+  rows 3
+>>> ee9ace55 s1 ALTER TABLE `volumes` RENAME INDEX `index_books_on_author_id` TO `index_volumes_on_author_id`
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 74742b65 s1 ALTER TABLE `volumes` RENAME INDEX `index_books_on_day` TO `index_volumes_on_day`
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 4e9a6e2e s1 RENAME TABLE `volumes` TO `books`
+  ok 0
+>>> 4fe46b30 s1 SHOW KEYS FROM `books`
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  books | 0 | PRIMARY | 1 | id | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  books | 1 | index_volumes_on_author_id | 1 | author_id | A | 0 | \N | \N | YES | BTREE |  |  | YES | \N
+  books | 1 | index_volumes_on_day | 1 | day | D | 0 | \N | \N | YES | BTREE |  |  | YES | \N
+  rows 3
+>>> a0ca7d8e s1 ALTER TABLE `books` RENAME INDEX `index_volumes_on_author_id` TO `index_books_on_author_id`
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 4ba7e22a s1 ALTER TABLE `books` RENAME INDEX `index_volumes_on_day` TO `index_books_on_day`
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 37fedce8 s1 INSERT INTO `schema_migrations` (`version`) VALUES ('2')
+  ok 1
+>>> be279adb s1 SELECT table_name FROM information_schema.tables WHERE table_schema = database()
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+  = TABLE_NAME
+  ar_internal_metadata
+  authors
+  books
+  schema_migrations
+  rows 4
+>>> 5f62a4e2 s1 SELECT column_name FROM information_schema.statistics WHERE index_name = 'PRIMARY' AND table_schema 
+# COLUMN_NAME var_string(256) charset 255
+  = COLUMN_NAME
+  id
+  rows 1
+>>> abab90e1 s1 SHOW FULL FIELDS FROM `authors`
+# Field var_string(256) charset 255
+# Type blob(67108860) charset 255 not_null blob binary no_default_value
+# Collation var_string(256) charset 255
+# Null var_string(12) charset 255 not_null
+# Key string(12) charset 255 not_null binary enum no_default_value
+# Default blob(262140) charset 255 blob binary
+# Extra var_string(1024) charset 255
+# Privileges var_string(616) charset 255
+# Comment blob(24576) charset 255 not_null blob binary
+  = Field | Type | Collation | Null | Key | Default | Extra | Privileges | Comment
+  id | bigint | \N | NO | PRI | \N | auto_increment | select,insert,update,references | 
+  name | varchar(100) | utf8mb4_0900_ai_ci | NO | UNI | \N |  | select,insert,update,references | 
+  books_count | int | \N | YES |  | 0 |  | select,insert,update,references | 
+  meta | json | \N | YES |  | \N |  | select,insert,update,references | 
+  created_at | datetime(6) | \N | NO |  | \N |  | select,insert,update,references | 
+  updated_at | datetime(6) | \N | NO |  | \N |  | select,insert,update,references | 
+  rows 6
+>>> 74d81028 s1 SELECT column_name FROM information_schema.statistics WHERE index_name = 'PRIMARY' AND table_schema 
+# COLUMN_NAME var_string(256) charset 255
+  = COLUMN_NAME
+  id
+  rows 1
+>>> 389f18f1 s1 BEGIN
+  ok 0
+>>> dd8bd319 s1 SELECT 1 AS one FROM `authors` WHERE `authors`.`name` = 'A' LIMIT 1
+# one longlong(2) charset 63 not_null binary
+  = one
+  rows 0
+>>> c4444e09 s1 INSERT INTO `authors` (`name`, `meta`, `created_at`, `updated_at`) VALUES ('A', '{\"k\":[1]}', '2026
+  ok 1 id 1
+>>> 1f0778b2 s1 INSERT INTO `books` (`author_id`, `title`, `price`, `raw`, `day`, `created_at`, `updated_at`) VALUES
+  ok 1 id 1
+>>> 3b6769c0 s1 UPDATE `authors` SET `authors`.`books_count` = COALESCE(`authors`.`books_count`, 0) + 1 WHERE `autho
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 2adcd3d2 s1 INSERT INTO `books` (`author_id`, `title`, `at`, `created_at`, `updated_at`) VALUES (1, 't2', '1970-
+  ok 1 id 2
+>>> 3c676b53 s1 UPDATE `authors` SET `authors`.`books_count` = COALESCE(`authors`.`books_count`, 0) + 1 WHERE `autho
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 083a63e9 s1 COMMIT
+  ok 0
+>>> 379f175e s1 BEGIN
+  ok 0
+>>> b2f8bca6 s1 SELECT 1 AS one FROM `authors` WHERE `authors`.`name` = 'B' LIMIT 1
+# one longlong(2) charset 63 not_null binary
+  = one
+  rows 0
+>>> 32da7d91 s1 INSERT INTO `authors` (`name`, `created_at`, `updated_at`) VALUES ('B', '2026-12-26 09:08:38.107139'
+  ok 1 id 2
+>>> 073a6256 s1 COMMIT
+  ok 0
+>>> 73a2933a s1 SELECT `authors`.* FROM `authors` WHERE `authors`.`name` IN ('A', 'B') ORDER BY `authors`.`id` DESC
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from rails.authors
+# name var_string(400) charset 255 not_null unique_key no_default_value part_key from rails.authors
+# books_count long(11) charset 63 from rails.authors
+# meta json(4294967295) charset 63 blob binary from rails.authors
+# created_at datetime(26,6) charset 63 not_null binary no_default_value from rails.authors
+# updated_at datetime(26,6) charset 63 not_null binary no_default_value from rails.authors
+  = id | name | books_count | meta | created_at | updated_at
+  2 | B | 0 | \N | 2026-12-26 09:08:38.107139 | 2026-12-26 09:08:38.107139
+  1 | A | 2 | {"k": [1]} | 2026-12-26 09:08:38.090190 | 2026-12-26 09:08:38.090190
+  rows 2
+>>> 18cd116d s1 SELECT `books`.* FROM `books` WHERE `books`.`author_id` IN (2, 1)
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from rails.books
+# author_id longlong(20) charset 63 multiple_key part_key from rails.books
+# title var_string(1200) charset 255 from rails.books
+# isbn var_string(52) charset 255 not_null from rails.books
+# price newdecimal(10,2) charset 63 from rails.books
+# sold tiny(1) charset 63 from rails.books
+# text blob(262140) charset 255 blob from rails.books
+# raw blob(65535) charset 63 blob binary from rails.books
+# day date(10) charset 63 multiple_key binary part_key from rails.books
+# at datetime(26,6) charset 63 binary from rails.books
+# f float(12,31) charset 63 from rails.books
+# big longlong(20) charset 63 unsigned from rails.books
+# created_at datetime(26,6) charset 63 not_null binary no_default_value from rails.books
+# updated_at datetime(26,6) charset 63 not_null binary no_default_value from rails.books
+# up var_string(1020) charset 255 from rails.books
+  = id | author_id | title | isbn | price | sold | text | raw | day | at | f | big | created_at | updated_at | up
+  1 | 1 | t1 |  | 2.50 | 0 | \N | 0x00ff | 2024-02-29 | \N | \N | \N | 2026-12-26 09:08:38.093179 | 2026-12-26 09:08:38.093179 | T1
+  2 | 1 | t2 |  | 1.00 | 0 | \N | \N | \N | 1970-01-01 00:00:00.000000 | \N | \N | 2026-12-26 09:08:38.099194 | 2026-12-26 09:08:38.099194 | T2
+  rows 2
+>>> 3c7458c4 s1 SELECT DISTINCT `authors`.`id` FROM `authors` LEFT OUTER JOIN `books` ON `books`.`author_id` = `auth
+# id longlong(20) charset 63 not_null from rails.authors
+  = id
+  1
+  rows 1
+>>> 4c1c99a3 s1 SELECT `authors`.`id` AS t0_r0, `authors`.`name` AS t0_r1, `authors`.`books_count` AS t0_r2, `author
+# t0_r0 longlong(20) charset 63 not_null pri_key auto_increment part_key from rails.authors (authors.id)
+# t0_r1 var_string(400) charset 255 not_null unique_key no_default_value part_key from rails.authors (authors.name)
+# t0_r2 long(11) charset 63 from rails.authors (authors.books_count)
+# t0_r3 json(4294967295) charset 63 blob binary from rails.authors (authors.meta)
+# t0_r4 datetime(26,6) charset 63 not_null binary no_default_value from rails.authors (authors.created_at)
+# t0_r5 datetime(26,6) charset 63 not_null binary no_default_value from rails.authors (authors.updated_at)
+# t1_r0 longlong(20) charset 63 pri_key auto_increment part_key from rails.books (books.id)
+# t1_r1 longlong(20) charset 63 multiple_key part_key from rails.books (books.author_id)
+# t1_r2 var_string(1200) charset 255 from rails.books (books.title)
+# t1_r3 var_string(52) charset 255 from rails.books (books.isbn)
+# t1_r4 newdecimal(10,2) charset 63 from rails.books (books.price)
+# t1_r5 tiny(1) charset 63 from rails.books (books.sold)
+# t1_r6 blob(262140) charset 255 blob from rails.books (books.text)
+# t1_r7 blob(65535) charset 63 blob binary from rails.books (books.raw)
+# t1_r8 date(10) charset 63 multiple_key binary part_key from rails.books (books.day)
+# t1_r9 datetime(26,6) charset 63 binary from rails.books (books.at)
+# t1_r10 float(12,31) charset 63 from rails.books (books.f)
+# t1_r11 longlong(20) charset 63 unsigned from rails.books (books.big)
+# t1_r12 datetime(26,6) charset 63 binary no_default_value from rails.books (books.created_at)
+# t1_r13 datetime(26,6) charset 63 binary no_default_value from rails.books (books.updated_at)
+# t1_r14 var_string(1020) charset 255 from rails.books (books.up)
+  = t0_r0 | t0_r1 | t0_r2 | t0_r3 | t0_r4 | t0_r5 | t1_r0 | t1_r1 | t1_r2 | t1_r3 | t1_r4 | t1_r5 | t1_r6 | t1_r7 | t1_r8 | t1_r9 | t1_r10 | t1_r11 | t1_r12 | t1_r13 | t1_r14
+  1 | A | 2 | {"k": [1]} | 2026-12-26 09:08:38.090190 | 2026-12-26 09:08:38.090190 | 1 | 1 | t1 |  | 2.50 | 0 | \N | 0x00ff | 2024-02-29 | \N | \N | \N | 2026-12-26 09:08:38.093179 | 2026-12-26 09:08:38.093179 | T1
+  1 | A | 2 | {"k": [1]} | 2026-12-26 09:08:38.090190 | 2026-12-26 09:08:38.090190 | 2 | 1 | t2 |  | 1.00 | 0 | \N | \N | \N | 1970-01-01 00:00:00.000000 | \N | \N | 2026-12-26 09:08:38.099194 | 2026-12-26 09:08:38.099194 | T2
+  rows 2
+>>> 8313513a s1 SELECT COUNT(*) AS `count_all`, `authors`.`id` AS `authors_id` FROM `authors` INNER JOIN `books` ON 
+# count_all longlong(21) charset 63 not_null binary
+# authors_id longlong(20) charset 63 not_null pri_key auto_increment part_key from rails.authors (authors.id)
+  = count_all | authors_id
+  2 | 1
+  rows 1
+>>> 088c59c1 s1 SELECT `books`.`id`, `books`.`title` FROM `books` WHERE (`books`.`price` BETWEEN 1.0 AND 3.0 OR `boo
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from rails.books
+# title var_string(1200) charset 255 from rails.books
+  = id | title
+  1 | t1
+  2 | t2
+  rows 2
+>>> 9c7535ac s1 SELECT AVG(`books`.`price`) FROM `books` WHERE (title LIKE 't%')
+# AVG(`books`.`price`) newdecimal(14,6) charset 63 binary
+  = AVG(`books`.`price`)
+  1.750000
+  rows 1
+>>> 0c9f28df s1 SELECT SUM(`books`.`price`) FROM `books`
+# SUM(`books`.`price`) newdecimal(32,2) charset 63 binary
+  = SUM(`books`.`price`)
+  3.50
+  rows 1
+>>> 6a5f5c76 s1 SELECT 1 AS one FROM `books` WHERE `books`.`title` = 't1' LIMIT 1
+# one longlong(2) charset 63 not_null binary
+  = one
+  1
+  rows 1
+>>> 74aa3d92 s1 SELECT `books`.* FROM `books` WHERE `books`.`title` = 't2' LIMIT 1
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from rails.books
+# author_id longlong(20) charset 63 multiple_key part_key from rails.books
+# title var_string(1200) charset 255 from rails.books
+# isbn var_string(52) charset 255 not_null from rails.books
+# price newdecimal(10,2) charset 63 from rails.books
+# sold tiny(1) charset 63 from rails.books
+# text blob(262140) charset 255 blob from rails.books
+# raw blob(65535) charset 63 blob binary from rails.books
+# day date(10) charset 63 multiple_key binary part_key from rails.books
+# at datetime(26,6) charset 63 binary from rails.books
+# f float(12,31) charset 63 from rails.books
+# big longlong(20) charset 63 unsigned from rails.books
+# created_at datetime(26,6) charset 63 not_null binary no_default_value from rails.books
+# updated_at datetime(26,6) charset 63 not_null binary no_default_value from rails.books
+# up var_string(1020) charset 255 from rails.books
+  = id | author_id | title | isbn | price | sold | text | raw | day | at | f | big | created_at | updated_at | up
+  2 | 1 | t2 |  | 1.00 | 0 | \N | \N | \N | 1970-01-01 00:00:00.000000 | \N | \N | 2026-12-26 09:08:38.099194 | 2026-12-26 09:08:38.099194 | T2
+  rows 1
+>>> 369f15cb s1 BEGIN
+  ok 0
+>>> bdd16eca s1 UPDATE `books` SET `books`.`sold` = TRUE, `books`.`updated_at` = '2026-12-26 09:08:38.823638' WHERE 
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 063a60c3 s1 COMMIT
+  ok 0
+>>> d64184de s1 UPDATE `books` SET price = price + 1 WHERE `books`.`sold` = TRUE
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> e2658785 s1 INSERT INTO `books` (`title`,`author_id`,`created_at`,`updated_at`) VALUES ('i1', 1, CURRENT_TIMESTA
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 77d2ed01 s1 INSERT INTO `authors` (`id`,`name`,`created_at`,`updated_at`) VALUES (1, 'AA', CURRENT_TIMESTAMP(6),
+  ok 3 id 9 Records: 2  Duplicates: 1  Warnings: 0
+>>> 909f9532 s1 SELECT `books`.`id` FROM `books` ORDER BY `books`.`id` ASC LIMIT 1 OFFSET 1
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from rails.books
+  = id
+  2
+  rows 1
+>>> e0ab6ab1 s1 UPDATE `books` SET `books`.`updated_at` = '2026-12-26 09:08:38.869216' WHERE `books`.`id` <= 2
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> b30c17be s1 SELECT `books`.`id` FROM `books` WHERE `books`.`id` > 2 ORDER BY `books`.`id` ASC LIMIT 1 OFFSET 1
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from rails.books
+  = id
+  4
+  rows 1
+>>> c6f9eebb s1 UPDATE `books` SET `books`.`updated_at` = '2026-12-26 09:08:38.886677' WHERE `books`.`id` > 2 AND `b
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 5662cdd4 s1 SELECT `books`.`id` FROM `books` WHERE `books`.`id` > 4 ORDER BY `books`.`id` ASC LIMIT 1 OFFSET 1
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from rails.books
+  = id
+  rows 0
+>>> ad153b0d s1 SELECT `books`.`id` FROM `books` WHERE `books`.`id` > 4 ORDER BY `books`.`id` ASC LIMIT 2
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from rails.books
+  = id
+  rows 0
+>>> a9f13797 s1 SELECT `books`.* FROM `books` ORDER BY `books`.`id` ASC LIMIT 1000
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from rails.books
+# author_id longlong(20) charset 63 multiple_key part_key from rails.books
+# title var_string(1200) charset 255 from rails.books
+# isbn var_string(52) charset 255 not_null from rails.books
+# price newdecimal(10,2) charset 63 from rails.books
+# sold tiny(1) charset 63 from rails.books
+# text blob(262140) charset 255 blob from rails.books
+# raw blob(65535) charset 63 blob binary from rails.books
+# day date(10) charset 63 multiple_key binary part_key from rails.books
+# at datetime(26,6) charset 63 binary from rails.books
+# f float(12,31) charset 63 from rails.books
+# big longlong(20) charset 63 unsigned from rails.books
+# created_at datetime(26,6) charset 63 not_null binary no_default_value from rails.books
+# updated_at datetime(26,6) charset 63 not_null binary no_default_value from rails.books
+# up var_string(1020) charset 255 from rails.books
+  = id | author_id | title | isbn | price | sold | text | raw | day | at | f | big | created_at | updated_at | up
+  1 | 1 | t1 |  | 2.50 | 0 | \N | 0x00ff | 2024-02-29 | \N | \N | \N | 2026-12-26 09:08:38.093179 | 2026-12-26 09:08:38.869216 | T1
+  2 | 1 | t2 |  | 2.00 | 1 | \N | \N | \N | 1970-01-01 00:00:00.000000 | \N | \N | 2026-12-26 09:08:38.099194 | 2026-12-26 09:08:38.869216 | T2
+  3 | 1 | i1 |  | 1.00 | 0 | \N | \N | \N | \N | \N | \N | 2026-01-01 00:00:00.500000 | 2026-12-26 09:08:38.886677 | I1
+  4 | 1 | i2 |  | 1.00 | 0 | \N | \N | \N | \N | \N | \N | 2026-01-01 00:00:00.500000 | 2026-12-26 09:08:38.886677 | I2
+  rows 4
+>>> c4b5034d s1 SELECT `books`.* FROM `books` LEFT OUTER JOIN `authors` ON `authors`.`id` = `books`.`author_id` WHER
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from rails.books
+# author_id longlong(20) charset 63 multiple_key part_key from rails.books
+# title var_string(1200) charset 255 from rails.books
+# isbn var_string(52) charset 255 not_null from rails.books
+# price newdecimal(10,2) charset 63 from rails.books
+# sold tiny(1) charset 63 from rails.books
+# text blob(262140) charset 255 blob from rails.books
+# raw blob(65535) charset 63 blob binary from rails.books
+# day date(10) charset 63 multiple_key binary part_key from rails.books
+# at datetime(26,6) charset 63 binary from rails.books
+# f float(12,31) charset 63 from rails.books
+# big longlong(20) charset 63 unsigned from rails.books
+# created_at datetime(26,6) charset 63 not_null binary no_default_value from rails.books
+# updated_at datetime(26,6) charset 63 not_null binary no_default_value from rails.books
+# up var_string(1020) charset 255 from rails.books
+  = id | author_id | title | isbn | price | sold | text | raw | day | at | f | big | created_at | updated_at | up
+  rows 0
+>>> 359f1438 s1 BEGIN
+  ok 0
+>>> e6575f58 s1 SELECT `authors`.* FROM `authors` WHERE `authors`.`id` = 1 LIMIT 1 FOR UPDATE
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from rails.authors
+# name var_string(400) charset 255 not_null unique_key no_default_value part_key from rails.authors
+# books_count long(11) charset 63 from rails.authors
+# meta json(4294967295) charset 63 blob binary from rails.authors
+# created_at datetime(26,6) charset 63 not_null binary no_default_value from rails.authors
+# updated_at datetime(26,6) charset 63 not_null binary no_default_value from rails.authors
+  = id | name | books_count | meta | created_at | updated_at
+  1 | AA | 2 | {"k": [1]} | 2026-12-26 09:08:38.090190 | 2026-01-01 00:00:00.500000
+  rows 1
+>>> 714e1153 s1 SAVEPOINT active_record_1
+  ok 0
+>>> 932cf83b s1 DELETE FROM `books`
+  ok 4
+>>> 803fbc56 s1 ROLLBACK TO SAVEPOINT active_record_1
+  ok 0
+>>> f1a85c47 s1 DELETE FROM `books` WHERE `books`.`id` = 1
+  ok 1
+>>> 391f2f86 s1 UPDATE `authors` SET `authors`.`books_count` = COALESCE(`authors`.`books_count`, 0) - 1 WHERE `autho
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 053a5f30 s1 COMMIT
+  ok 0
+>>> d31d70c0 s1 SET TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> 3c9f1f3d s1 BEGIN
+  ok 0
+>>> b75a0de0 s1 SELECT COUNT(*) FROM `authors`
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  3
+  rows 1
+>>> 0c3a6a35 s1 COMMIT
+  ok 0
+>>> 1e207606 s1 INSERT INTO `authors` (`name`,`created_at`,`updated_at`) VALUES ('AA', CURRENT_TIMESTAMP(6), CURRENT
+  error 1062 23000 Duplicate entry 'AA' for key 'authors.index_authors_on_name'
+>>> 488e1fb3 s1 INSERT INTO `books` (`author_id`,`title`,`created_at`,`updated_at`) VALUES (777, 'x', CURRENT_TIMEST
+  error 1452 23000 Cannot add or update a child row: a foreign key constraint fails (`rails`.`books`, CONSTRAINT `fk_rails_53d51ce16a` FOREIGN KEY (`author_id`) REFERENCES `authors` (`id`) ON DELETE CASCADE)
+>>> 848065cc s1 CREATE TABLE `pk2` (`a` int, `b` varchar(5), PRIMARY KEY (`a`, `b`))
+  ok 0
+>>> d9754212 s1 SELECT GET_LOCK('7', 0)
+# GET_LOCK('7', 0) longlong(1) charset 63 binary
+  = GET_LOCK('7', 0)
+  1
+  rows 1
+>>> 54c67e8d s1 SELECT RELEASE_LOCK('7')
+# RELEASE_LOCK('7') longlong(1) charset 63 binary
+  = RELEASE_LOCK('7')
+  1
+  rows 1
+>>> dd17284e s1 SELECT table_name FROM information_schema.tables WHERE table_schema = database() AND table_name = 's
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+  = TABLE_NAME
+  schema_migrations
+  rows 1
+>>> e4c0f725 s1 SELECT `schema_migrations`.`version` FROM `schema_migrations` ORDER BY `schema_migrations`.`version`
+# version var_string(1020) charset 255 not_null pri_key no_default_value part_key from rails.schema_migrations
+  = version
+  1
+  2
+  rows 2
+>>> aa95e461 s1 SELECT table_name FROM information_schema.tables WHERE table_schema = database() AND table_type = 'B
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+  = TABLE_NAME
+  ar_internal_metadata
+  authors
+  books
+  pk2
+  schema_migrations
+  rows 5
+>>> aaab8f4e s1 SHOW FULL FIELDS FROM `authors`
+# Field var_string(256) charset 255
+# Type blob(67108860) charset 255 not_null blob binary no_default_value
+# Collation var_string(256) charset 255
+# Null var_string(12) charset 255 not_null
+# Key string(12) charset 255 not_null binary enum no_default_value
+# Default blob(262140) charset 255 blob binary
+# Extra var_string(1024) charset 255
+# Privileges var_string(616) charset 255
+# Comment blob(24576) charset 255 not_null blob binary
+  = Field | Type | Collation | Null | Key | Default | Extra | Privileges | Comment
+  id | bigint | \N | NO | PRI | \N | auto_increment | select,insert,update,references | 
+  name | varchar(100) | utf8mb4_0900_ai_ci | NO | UNI | \N |  | select,insert,update,references | 
+  books_count | int | \N | YES |  | 0 |  | select,insert,update,references | 
+  meta | json | \N | YES |  | \N |  | select,insert,update,references | 
+  created_at | datetime(6) | \N | NO |  | \N |  | select,insert,update,references | 
+  updated_at | datetime(6) | \N | NO |  | \N |  | select,insert,update,references | 
+  rows 6
+>>> 9d8d8393 s1 SHOW CREATE TABLE `authors`
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  authors | CREATE TABLE `authors` (\n  `id` bigint NOT NULL AUTO_INCREMENT,\n  `name` varchar(100) NOT NULL,\n  `books_count` int DEFAULT '0',\n  `meta` json DEFAULT NULL,\n  `created_at` datetime(6) NOT NULL,\n  `updated_at` datetime(6) NOT NULL,\n  PRIMARY KEY (`id`),\n  UNIQUE KEY `index_authors_on_name` (`name`)\n) ENGINE=InnoDB AUTO_INCREMENT=11 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> dd84ebc4 s1 SHOW TABLE STATUS LIKE 'authors'
+# Name var_string(256) charset 255 not_null binary no_default_value
+# Engine var_string(256) charset 255
+# Version long(3) charset 63
+# Row_format string(40) charset 255 binary enum
+# Rows longlong(21) charset 63 unsigned
+# Avg_row_length longlong(21) charset 63 unsigned
+# Data_length longlong(21) charset 63 unsigned
+# Max_data_length longlong(21) charset 63 unsigned
+# Index_length longlong(21) charset 63 unsigned
+# Data_free longlong(21) charset 63 unsigned
+# Auto_increment longlong(21) charset 63 unsigned
+# Create_time timestamp(19) charset 63 not_null binary no_default_value
+# Update_time datetime(19) charset 63 binary
+# Check_time datetime(19) charset 63 binary
+# Collation var_string(256) charset 255 no_default_value
+# Checksum longlong(21) charset 63
+# Create_options var_string(1024) charset 255
+# Comment blob(24576) charset 255 blob
+  = Name | Engine | Version | Row_format | Rows | Avg_row_length | Data_length | Max_data_length | Index_length | Data_free | Auto_increment | Create_time | Update_time | Check_time | Collation | Checksum | Create_options | Comment
+  authors | InnoDB | 10 | Dynamic | 3 | 5461 | 16384 | 0 | 16384 | * | 11 | * | * | \N | utf8mb4_0900_ai_ci | \N |  | 
+  rows 1
+>>> 99d6820d s1 SHOW KEYS FROM `authors`
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  authors | 0 | PRIMARY | 1 | id | A | 1 | \N | \N |  | BTREE |  |  | YES | \N
+  authors | 0 | index_authors_on_name | 1 | name | A | 1 | \N | \N |  | BTREE |  |  | YES | \N
+  rows 2
+>>> 76e1c7f9 s1 SELECT cc.constraint_name AS 'name', cc.check_clause AS 'expression' FROM information_schema.check_c
+# name var_string(256) charset 255 not_null no_default_value
+# expression blob(4294967295) charset 255 not_null blob binary no_default_value
+  = name | expression
+  rows 0
+>>> 22d50e59 s1 SHOW CREATE TABLE `books`
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  books | CREATE TABLE `books` (\n  `id` bigint NOT NULL AUTO_INCREMENT,\n  `author_id` bigint DEFAULT NULL,\n  `title` varchar(300) DEFAULT NULL,\n  `isbn` varchar(13) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL DEFAULT '',\n  `price` decimal(8,2) DEFAULT '1.00',\n  `sold` tinyint(1) DEFAULT '0',\n  `text` text,\n  `raw` blob,\n  `day` date DEFAULT NULL,\n  `at` datetime(6) DEFAULT NULL,\n  `f` float DEFAULT NULL,\n  `big` bigint unsigned DEFAULT NULL,\n  `created_at` datetime(6) NOT NULL,\n  `updated_at` datetime(6) NOT NULL,\n  `up` varchar(255) GENERATED ALWAYS AS (upper(`title`)) STORED,\n  PRIMARY KEY (`id`),\n  KEY `index_books_on_author_id` (`author_id`),\n  KEY `index_books_on_day` (`day` DESC),\n  CONSTRAINT `fk_rails_53d51ce16a` FOREIGN KEY (`author_id`) REFERENCES `authors` (`id`) ON DELETE CASCADE,\n  CONSTRAINT `pos` CHECK ((`price` >= 0))\n) ENGINE=InnoDB AUTO_INCREMENT=6 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 4d7b2f56 s1 SHOW TABLE STATUS LIKE 'books'
+# Name var_string(256) charset 255 not_null binary no_default_value
+# Engine var_string(256) charset 255
+# Version long(3) charset 63
+# Row_format string(40) charset 255 binary enum
+# Rows longlong(21) charset 63 unsigned
+# Avg_row_length longlong(21) charset 63 unsigned
+# Data_length longlong(21) charset 63 unsigned
+# Max_data_length longlong(21) charset 63 unsigned
+# Index_length longlong(21) charset 63 unsigned
+# Data_free longlong(21) charset 63 unsigned
+# Auto_increment longlong(21) charset 63 unsigned
+# Create_time timestamp(19) charset 63 not_null binary no_default_value
+# Update_time datetime(19) charset 63 binary
+# Check_time datetime(19) charset 63 binary
+# Collation var_string(256) charset 255 no_default_value
+# Checksum longlong(21) charset 63
+# Create_options var_string(1024) charset 255
+# Comment blob(24576) charset 255 blob
+  = Name | Engine | Version | Row_format | Rows | Avg_row_length | Data_length | Max_data_length | Index_length | Data_free | Auto_increment | Create_time | Update_time | Check_time | Collation | Checksum | Create_options | Comment
+  books | InnoDB | 10 | Dynamic | 0 | 0 | 16384 | 0 | 32768 | * | 6 | * | * | \N | utf8mb4_0900_ai_ci | \N |  | 
+  rows 1
+>>> bbd1b571 s1 SELECT generation_expression FROM information_schema.columns WHERE table_schema = database() AND tab
+# GENERATION_EXPRESSION blob(4294967295,31) charset 255 not_null binary
+  = GENERATION_EXPRESSION
+  upper(`title`)
+  rows 1
+>>> 68e2029b s1 SELECT cc.constraint_name AS 'name', cc.check_clause AS 'expression' FROM information_schema.check_c
+# name var_string(256) charset 255 not_null no_default_value
+# expression blob(4294967295) charset 255 not_null blob binary no_default_value
+  = name | expression
+  pos | (`price` >= 0)
+  rows 1
+>>> 647386c2 s1 SHOW FULL FIELDS FROM `pk2`
+# Field var_string(256) charset 255
+# Type blob(67108860) charset 255 not_null blob binary no_default_value
+# Collation var_string(256) charset 255
+# Null var_string(12) charset 255 not_null
+# Key string(12) charset 255 not_null binary enum no_default_value
+# Default blob(262140) charset 255 blob binary
+# Extra var_string(1024) charset 255
+# Privileges var_string(616) charset 255
+# Comment blob(24576) charset 255 not_null blob binary
+  = Field | Type | Collation | Null | Key | Default | Extra | Privileges | Comment
+  a | int | \N | NO | PRI | \N |  | select,insert,update,references | 
+  b | varchar(5) | utf8mb4_0900_ai_ci | NO | PRI | \N |  | select,insert,update,references | 
+  rows 2
+>>> 730e3e90 s1 SHOW CREATE TABLE `pk2`
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  pk2 | CREATE TABLE `pk2` (\n  `a` int NOT NULL,\n  `b` varchar(5) NOT NULL,\n  PRIMARY KEY (`a`,`b`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 343dd146 s1 SHOW KEYS FROM `pk2`
+# Table var_string(256) charset 255 not_null binary no_default_value
+# Non_unique long(2) charset 63 not_null
+# Key_name var_string(256) charset 255
+# Seq_in_index long(10) charset 63 not_null unsigned no_default_value
+# Column_name var_string(256) charset 255
+# Collation var_string(4) charset 255
+# Cardinality longlong(21) charset 63
+# Sub_part longlong(21) charset 63
+# Packed null(0) binary
+# Null var_string(12) charset 255 not_null
+# Index_type var_string(44) charset 255 not_null binary
+# Comment var_string(32) charset 255 not_null
+# Index_comment var_string(8192) charset 255 not_null binary no_default_value
+# Visible var_string(12) charset 255 not_null
+# Expression blob(4294967295) charset 255 blob binary
+  = Table | Non_unique | Key_name | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression
+  pk2 | 0 | PRIMARY | 1 | a | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  pk2 | 0 | PRIMARY | 2 | b | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  rows 2
+>>> 4835bd97 s1 SELECT fk.referenced_table_name AS 'to_table', fk.referenced_column_name AS 'primary_key', fk.column
+# to_table var_string(256) charset 255 binary
+# primary_key var_string(256) charset 255
+# column var_string(256,31) charset 255
+# name var_string(256) charset 255
+# position long(10) charset 63 not_null unsigned
+# on_update string(44) charset 255 not_null binary enum no_default_value
+# on_delete string(44) charset 255 not_null binary enum no_default_value
+  = to_table | primary_key | column | name | position | on_update | on_delete
+  rows 0
+>>> 587a0ad7 s1 SELECT fk.referenced_table_name AS 'to_table', fk.referenced_column_name AS 'primary_key', fk.column
+# to_table var_string(256) charset 255 binary
+# primary_key var_string(256) charset 255
+# column var_string(256,31) charset 255
+# name var_string(256) charset 255
+# position long(10) charset 63 not_null unsigned
+# on_update string(44) charset 255 not_null binary enum no_default_value
+# on_delete string(44) charset 255 not_null binary enum no_default_value
+  = to_table | primary_key | column | name | position | on_update | on_delete
+  authors | id | author_id | fk_rails_53d51ce16a | 1 | NO ACTION | CASCADE
+  rows 1
+>>> 047db97b s1 EXPLAIN SELECT `books`.* FROM `books` WHERE `books`.`id` = 1
+# id longlong(4) charset 63 not_null unsigned binary
+# select_type var_string(76,31) charset 255 not_null
+# table var_string(256,31) charset 255
+# partitions medium_blob(25264128,31) charset 255
+# type var_string(40,31) charset 255
+# possible_keys var_string(16384,31) charset 255
+# key var_string(256,31) charset 255
+# key_len var_string(16384,31) charset 255
+# ref var_string(4096,31) charset 255
+# rows longlong(11) charset 63 unsigned binary
+# filtered double(4,2) charset 63 binary
+# Extra var_string(1020,31) charset 255 not_null
+  = id | select_type | table | partitions | type | possible_keys | key | key_len | ref | rows | filtered | Extra
+  1 | SIMPLE | \N | \N | \N | \N | \N | \N | \N | \N | \N | no matching row in const table
+  rows 1
+  note 1003 /* select#1 */ select NULL AS `id`,NULL AS `author_id`,NULL AS `title`,NULL AS `isbn`,NULL AS `price`,NULL AS `sold`,NULL AS `text`,NULL AS `raw`,NULL AS `day`,NULL AS `at`,NULL AS `f`,NULL AS `big`,NULL AS `created_at`,NULL AS `updated_at`,NULL AS `up` from `rails`.`books` where multiple equal(1, NULL)
+>>> a995e2ce s1 SELECT table_name FROM information_schema.tables WHERE table_schema = database() AND table_type = 'B
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+  = TABLE_NAME
+  ar_internal_metadata
+  authors
+  books
+  pk2
+  schema_migrations
+  rows 5
+>>> bd279948 s1 SELECT table_name FROM information_schema.tables WHERE table_schema = database()
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+  = TABLE_NAME
+  ar_internal_metadata
+  authors
+  books
+  pk2
+  schema_migrations
+  rows 5
+>>> 21d50cc6 s1 SHOW CREATE TABLE `books`
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  books | CREATE TABLE `books` (\n  `id` bigint NOT NULL AUTO_INCREMENT,\n  `author_id` bigint DEFAULT NULL,\n  `title` varchar(300) DEFAULT NULL,\n  `isbn` varchar(13) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL DEFAULT '',\n  `price` decimal(8,2) DEFAULT '1.00',\n  `sold` tinyint(1) DEFAULT '0',\n  `text` text,\n  `raw` blob,\n  `day` date DEFAULT NULL,\n  `at` datetime(6) DEFAULT NULL,\n  `f` float DEFAULT NULL,\n  `big` bigint unsigned DEFAULT NULL,\n  `created_at` datetime(6) NOT NULL,\n  `updated_at` datetime(6) NOT NULL,\n  `up` varchar(255) GENERATED ALWAYS AS (upper(`title`)) STORED,\n  PRIMARY KEY (`id`),\n  KEY `index_books_on_author_id` (`author_id`),\n  KEY `index_books_on_day` (`day` DESC),\n  CONSTRAINT `fk_rails_53d51ce16a` FOREIGN KEY (`author_id`) REFERENCES `authors` (`id`) ON DELETE CASCADE,\n  CONSTRAINT `pos` CHECK ((`price` >= 0))\n) ENGINE=InnoDB AUTO_INCREMENT=6 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 6b27106e s1 SELECT database()
+# database() var_string(256,31) charset 255
+  = database()
+  rails
+  rows 1
+>>> 3a5e7e0c s1 SELECT @@character_set_database
+# @@character_set_database var_string(87380,31) charset 255
+  = @@character_set_database
+  utf8mb4
+  rows 1
+>>> 3854dab5 s1 SELECT @@collation_database
+# @@collation_database var_string(87380,31) charset 255
+  = @@collation_database
+  utf8mb4_0900_ai_ci
+  rows 1
+>>> a93f3a2a s1 SELECT @@sql_mode
+# @@sql_mode var_string(87380,31) charset 255
+  = @@sql_mode
+  ONLY_FULL_GROUP_BY,NO_AUTO_VALUE_ON_ZERO,STRICT_TRANS_TABLES,STRICT_ALL_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION
+  rows 1
+>>> e2537724 s1 SELECT @@FOREIGN_KEY_CHECKS
+# @@FOREIGN_KEY_CHECKS longlong(1) charset 63 binary
+  = @@FOREIGN_KEY_CHECKS
+  1
+  rows 1
+>>> 95782e73 s1 SET FOREIGN_KEY_CHECKS = 0
+  ok 0
+>>> 2621ed02 s1 SELECT @@max_allowed_packet
+# @@max_allowed_packet longlong(21) charset 63 unsigned binary
+  = @@max_allowed_packet
+  67108864
+  rows 1
+>>> ee3a1978 s1 TRUNCATE TABLE `books`
+  ok 0
+>>> b72fe308 s1 SET FOREIGN_KEY_CHECKS = 1
+  ok 0
+>>> 2d917a66 s1 DROP TABLE `pk2`
+  ok 0

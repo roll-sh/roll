@@ -1,0 +1,507 @@
+//! Idle connections keep no database loaded, wake with the next command, and follow their database
+//! to another node.
+
+use crate::common::*;
+use futures::future::BoxFuture;
+use mysql_server::{Config, End, Heard, Io, Link, Node, Owner, Refused, Resume, Tenure};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::time::Duration;
+use tokio::net::{TcpListener, TcpStream};
+use tokio_util::sync::CancellationToken;
+
+async fn asleep(s: &Server) {
+    until("every database is unloaded", || s.node.loaded() == 0).await;
+}
+
+#[tokio::test]
+async fn a_database_unloads_under_its_idle_connections_and_wakes_with_a_query() {
+    let s = server(quick(), None).await;
+    let (mut a, mut b) = (Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-1").await);
+    a.query("set kept").await.unwrap();
+    a.ask(b"\x02shop").await;
+    a.ask(b"\x16begin").await;
+    a.command(b"\x16echo ?").await;
+    for _ in 0..3 {
+        a.recv().await.unwrap();
+    }
+    a.command(&[&[0x17, 2, 0, 0, 0, 0, 1, 0, 0, 0][..], b"\0\x01\x03\0\x05\0\0\0"].concat()).await;
+    a.result().await;
+    asleep(&s).await;
+    // (On a slow machine it slept in between, too.)
+    let opened = s.counts.opened.load(SeqCst);
+    assert_eq!((s.counts.closed.load(SeqCst), s.node.connections("my-1")), (opened, 2));
+
+    // What pools ask to see whether a connection lives doesn't wake it, nor does closing a statement.
+    assert_eq!(a.ask(b"\x0e").await[0], 0);
+    assert_eq!(b.query("SELECT 1").await.unwrap(), ["1"]);
+    a.command(b"\x19\x01\0\0\0").await;
+    assert_eq!(b.ask(b"\x0e").await[0], 0);
+    assert_eq!((s.node.loaded(), s.counts.opened.load(SeqCst)), (0, opened));
+
+    // The session is as it was: its variable, its schema, its statements and their parameters' types.
+    a.command(&[&[0x17, 2, 0, 0, 0, 0, 1, 0, 0, 0][..], b"\0\0\x08\0\0\0"].concat()).await;
+    assert_eq!(a.result().await[2][2..], *b"\x06Int(8)");
+    assert_eq!(a.query("get").await.unwrap(), ["kept", "shop", "app", "false"]);
+    assert_eq!(b.query("get").await.unwrap()[..2], ["", ""]);
+    assert!(s.counts.opened.load(SeqCst) > opened);
+    // Its ids go on where they were.
+    assert_eq!(a.ask(b"\x16begin").await[1], 3);
+}
+
+/// Sleeping costs a database nothing, so what it may leave in memory has an end.
+#[tokio::test]
+async fn sessions_that_hold_too_much_arent_kept_asleep() {
+    let s = server(Config { asleep: bytes(100_000), ..quick() }, None).await;
+    let (mut a, mut b) = (Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-1").await);
+    a.query(&format!("set {}", "x".repeat(60_000))).await.unwrap();
+    asleep(&s).await;
+    b.query(&format!("set {}", "x".repeat(60_000))).await.unwrap();
+    assert_eq!(b.recv().await, None);
+    assert_eq!(a.query("get").await.unwrap()[0].len(), 60_000);
+}
+
+#[tokio::test]
+async fn a_transaction_or_a_cursor_keeps_the_session_awake() {
+    let s = server(quick(), None).await;
+    let mut a = Client::connect(s.addr, "app.my-1").await;
+    a.query("begin").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!((s.node.loaded(), s.counts.closed.load(SeqCst)), (1, 0));
+    a.query("commit").await.unwrap();
+    asleep(&s).await;
+    a.command(b"\x16rows 3 1").await;
+    for _ in 0..2 {
+        a.recv().await.unwrap();
+    }
+    a.command(b"\x17\x01\0\0\0\x01\x01\0\0\0").await;
+    for _ in 0..3 {
+        a.recv().await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(s.node.loaded(), 1);
+    assert_eq!(a.ask(b"\x1a\x01\0\0\0").await[0], 0);
+    asleep(&s).await;
+}
+
+#[tokio::test]
+async fn wait_timeout_ends_a_sleeping_connection_and_a_deleted_user_doesnt_wake() {
+    let s = server(quick(), None).await;
+    let (mut a, mut b) = (Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "reader.my-1").await);
+    a.query("set wait=200").await.unwrap();
+    a.seq = 0;
+    let (code, message) = error(&a.recv().await.unwrap());
+    assert!(code == 4031 && message.starts_with("#HY000The client was disconnected by the server because of inactivity."));
+    assert_eq!(a.recv().await, None);
+    asleep(&s).await;
+    s.users.gone.lock().push("reader".into());
+    assert_eq!(b.ask(b"\x0e").await[0], 0);
+    let opened = s.counts.opened.load(SeqCst);
+    assert_eq!(b.query("get").await.unwrap_err().0, 1045);
+    assert_eq!((b.recv().await, s.counts.opened.load(SeqCst)), (None, opened));
+    // One user's connections, closed from outside.
+    let (mut a, mut p) = (Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-2").await);
+    s.node.disconnect("my-1", Some("app"));
+    assert_eq!(a.recv().await, None);
+    assert_eq!(p.query("select 1").await.unwrap(), ["1"]);
+    s.node.evict("my-2").await;
+    assert_eq!((p.recv().await, s.node.is_loaded("my-2")), (None, false));
+}
+
+/// A year is a year for who sleeps, and a day for who holds something.
+#[tokio::test]
+async fn a_long_wait_timeout_is_for_those_asleep() {
+    let s = server(Config { max_wait: Duration::from_millis(1500), ..quick() }, None).await;
+    let (mut a, mut b) = (Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-2").await);
+    for c in [&mut a, &mut b] {
+        c.query("set wait=31536000000").await.unwrap();
+    }
+    a.query("begin").await.unwrap();
+    a.seq = 0;
+    assert_eq!(error(&a.recv().await.unwrap()).0, 4031);
+    // This one has done nothing for as long.
+    assert_eq!(b.query("select 1").await.unwrap(), ["1"]);
+}
+
+/// A client that vanished with an answer on its way to it: its transaction ends, and whoever holds nothing isn't
+/// looked at.
+#[tokio::test]
+async fn a_client_that_vanished_holds_nothing_for_long() {
+    let s = server(quick(), None).await;
+    let connect = async |link: Link| {
+        let (client, end) = tokio::io::duplex(1 << 16);
+        let node = s.node.clone();
+        tokio::spawn(async move {
+            let (io, resume) = node.accept(Box::new(end), "127.0.0.1:1".parse().unwrap(), None).await.unwrap();
+            node.serve(io, resume, link).await;
+        });
+        Client::with(client, CAPS, "app.my-1", None).await.unwrap()
+    };
+    let (gone, looks) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+    let link = || {
+        let (gone, looks) = (gone.clone(), looks.clone());
+        Link::new(move || {
+            looks.fetch_add(1, SeqCst);
+            if gone.load(SeqCst) { Heard::Gone } else { Heard::Waiting }
+        })
+    };
+    let mut sleeps = connect(link()).await;
+    sleeps.query("set kept").await.unwrap();
+    asleep(&s).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(looks.load(SeqCst), 0);
+    let mut holds = connect(link()).await;
+    holds.query("begin").await.unwrap();
+    // It reads slowly: that is no reason.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(looks.load(SeqCst) > 0 && s.node.loaded() == 1);
+    assert_eq!(holds.ask(b"\x0e").await[0], 0);
+    gone.store(true, SeqCst);
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5), holds.recv()).await.expect("its transaction stays"), None);
+    asleep(&s).await;
+    assert_eq!(s.node.connections("my-1"), 1);
+}
+
+/// One that takes nothing of its answer has as long as it asked for, if it is there and nobody ends it. Also of an
+/// answer's last part, which TLS has taken already.
+#[tokio::test(start_paused = true)]
+async fn a_client_that_takes_nothing_isnt_waited_for_without_end() {
+    async fn asks<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(mut c: Client<S>, sql: &str) -> Client<S> {
+        c.command(&[b"\x03", sql.as_bytes()].concat()).await;
+        c
+    }
+    let s = server(quick(), None).await;
+    let (acceptor, connector) = tls_ends();
+    for (tls, there, killed) in [false, true].into_iter().flat_map(|tls| [(tls, true, false), (tls, false, false), (tls, true, true)]) {
+        let (client, end) = tokio::io::duplex(4096);
+        let (node, link) = (s.node.clone(), Link::new(move || if there { Heard::Waiting } else { Heard::Gone }));
+        let acceptor = tls.then(|| acceptor.clone());
+        let served = tokio::spawn(async move {
+            let (io, resume) = node.accept(Box::new(end), "127.0.0.1:1".parse().unwrap(), acceptor.as_ref()).await.unwrap();
+            node.serve(io, resume, link).await;
+        });
+        // (Neither is dropped before the server ends it.)
+        let _plain;
+        let _over_tls;
+        if tls {
+            _over_tls = asks(with_tls(client, connector.clone(), "app.my-1", None).await, "rows 20 1000").await;
+        } else {
+            _plain = asks(Client::with(client, CAPS, "app.my-1", None).await.unwrap(), "rows 1000 1000").await;
+        }
+        let began = tokio::time::Instant::now();
+        if killed {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            s.node.disconnect("my-1", None);
+        }
+        let took = tokio::time::timeout(Duration::from_secs(600), served).await.map(|r| r.unwrap()).map(|()| began.elapsed());
+        let within = if killed { 0..5 } else if there { 59..70 } else { 0..20 };
+        assert!(took.as_ref().is_ok_and(|t| within.contains(&t.as_secs())), "TLS {tls}, there {there}, killed {killed}: {took:?}");
+    }
+}
+
+/// A KILL that comes in the middle of falling asleep or waking counts, also for a statement that waits
+/// for its session.
+#[tokio::test]
+async fn a_kill_between_awake_and_asleep_is_heard() {
+    let s = server(quick(), None).await;
+    for wakes in [false, true] {
+        *s.counts.slow.lock() = Duration::ZERO;
+        let mut c = Client::connect(s.addr, "app.my-1").await;
+        if wakes {
+            asleep(&s).await;
+        }
+        *s.counts.slow.lock() = Duration::from_millis(300);
+        if wakes {
+            c.command(b"\x03sleep 15000").await;
+        }
+        until("it is in the middle of it", || s.counts.between.load(SeqCst) == 1).await;
+        s.node.disconnect("my-1", Some("app"));
+        let over = tokio::time::timeout(Duration::from_secs(3), c.recv()).await;
+        assert_eq!(over.expect("it is closed"), None);
+        until("nothing is left of it", || s.node.connections("my-1") == 0 && s.counts.running.lock().is_empty()).await;
+    }
+}
+
+/// A database whose closing went wrong opens again.
+#[tokio::test]
+async fn a_database_opens_after_its_closing_panicked() {
+    let s = server(quick(), None).await;
+    let mut c = Client::connect(s.addr, "app.my-1").await;
+    s.counts.breaks.store(true, SeqCst);
+    until("it broke", || s.counts.closed.load(SeqCst) == 1).await;
+    let again = tokio::time::timeout(Duration::from_secs(3), c.query("select 1, 2")).await;
+    assert_eq!(again.expect("it is opened").unwrap(), ["1", "2"]);
+}
+
+#[tokio::test]
+async fn a_node_that_stops_ends_what_must_end() {
+    let s = server(quick(), None).await;
+    let mut idle = Client::connect(s.addr, "app.my-1").await;
+    asleep(&s).await;
+    let (mut running, mut open, mut soon) = (Client::connect(s.addr, "app.my-2").await, Client::connect(s.addr, "app.my-2").await, Client::connect(s.addr, "app.my-2").await);
+    running.command(b"\x03sleep 15000").await;
+    open.query("begin").await.unwrap();
+    soon.command(b"\x03sleep 200").await;
+    while open.query("list").await.unwrap()[0].matches("sleep").count() < 2 {}
+    let node = s.node.clone();
+    let stop = tokio::spawn(async move { node.shutdown().await });
+    assert_eq!(idle.recv().await, None);
+    // Within the grace a statement ends well, and a transaction may.
+    assert_eq!(soon.recv().await.unwrap()[0], 0);
+    assert_eq!(open.query("select 1").await.unwrap(), ["1"]);
+    assert_eq!(error(&running.recv().await.unwrap()), (1053, "#08S01Server shutdown in progress".into()));
+    assert_eq!((running.recv().await, open.recv().await, soon.recv().await), (None, None, None));
+    tokio::time::timeout(Duration::from_secs(5), stop).await.unwrap().unwrap();
+    assert_eq!((s.node.loaded(), s.counts.closed.load(SeqCst)), (0, s.counts.opened.load(SeqCst)));
+    assert!(TcpStream::connect(s.addr).await.is_err());
+}
+
+/// A cluster in one process: who owns which database, and the nodes by name.
+#[derive(Clone)]
+struct Cluster {
+    places: Places,
+    ending: Arc<parking_lot::Mutex<HashMap<String, CancellationToken>>>,
+}
+
+struct Member(String, Cluster);
+struct Stay(CancellationToken);
+
+impl Tenure for Stay {
+    fn ending(&self) -> BoxFuture<'static, ()> {
+        let ending = self.0.clone();
+        Box::pin(async move { ending.cancelled().await })
+    }
+    fn holds(&self) -> bool {
+        true
+    }
+}
+
+impl Owner for Member {
+    fn claim<'a>(&'a self, db: &'a str) -> BoxFuture<'a, Result<Box<dyn Tenure>, Refused>> {
+        Box::pin(async move {
+            let owner = self.1.places.lock()[db].clone();
+            if owner != self.0 {
+                return Err(Refused::Elsewhere(owner));
+            }
+            let ending = CancellationToken::new();
+            self.1.ending.lock().insert(db.into(), ending.clone());
+            Ok(Box::new(Stay(ending)) as Box<dyn Tenure>)
+        })
+    }
+}
+
+/// What the control plane does between accepting and serving: hand the connection on to its owner
+/// over a stream between the nodes.
+fn go_on(nodes: Arc<HashMap<String, Arc<Node<Fake>>>>, at: String, io: Io, resume: Resume) -> BoxFuture<'static, ()> {
+    Box::pin(async move {
+        if let End::Elsewhere { node, mut io, resume } = nodes[&at].serve(io, resume, Link::default()).await {
+            let (mut here, mut there) = tokio::io::duplex(1 << 16);
+            let nodes = nodes.clone();
+            tokio::spawn(async move {
+                let resume = Resume::receive(&mut there).await.unwrap();
+                go_on(nodes, node, Box::new(there), resume).await
+            });
+            resume.send(&mut here).await.unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut io, &mut here).await;
+        }
+    })
+}
+
+#[tokio::test]
+async fn a_connection_follows_its_database_from_node_to_node() {
+    let cluster = Cluster { places: Places::default(), ending: Arc::default() };
+    cluster.places.lock().insert("my-1".into(), "b".into());
+    let mut nodes = HashMap::new();
+    let mut counts = HashMap::new();
+    for name in ["a", "b"] {
+        let engine = Fake::default();
+        counts.insert(name, engine.0.clone());
+        let node = Node::new(Config { grace: Duration::from_secs(5), ..quick() }, Arc::new(Users::default()), engine);
+        node.set_owner(Arc::new(Member(name.into(), cluster.clone())));
+        nodes.insert(name.to_string(), node);
+    }
+    let nodes = Arc::new(nodes);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let front = nodes.clone();
+    tokio::spawn(async move {
+        loop {
+            let (socket, peer) = listener.accept().await.unwrap();
+            let front = front.clone();
+            tokio::spawn(async move {
+                if let Some((io, resume)) = front["a"].accept(Box::new(socket), peer, None).await {
+                    go_on(front, "a".into(), io, resume).await;
+                }
+            });
+        }
+    });
+    let opened = |n: &str| counts[n].opened.load(SeqCst);
+    let mut c = Client::connect(addr, "app.my-1").await;
+    c.query("set kept").await.unwrap();
+    assert_eq!((opened("a"), opened("b")), (0, 1));
+    // The connection's id is the one it was greeted with, wherever it is.
+    assert_eq!(nodes["b"].connections("my-1"), 1);
+
+    // The database moves while the connection sleeps: the next query finds it.
+    until("it sleeps", || nodes["b"].loaded() == 0).await;
+    cluster.places.lock().insert("my-1".into(), "a".into());
+    assert_eq!(c.query("get").await.unwrap()[0], "kept");
+    assert_eq!((opened("a"), opened("b")), (1, 1));
+
+    // It moves while in use: what is open may end first, then the session sleeps and follows.
+    c.query("begin").await.unwrap();
+    cluster.places.lock().insert("my-1".into(), "b".into());
+    cluster.ending.lock()["my-1"].cancel();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(c.query("get").await.unwrap()[0], "kept");
+    assert_eq!((counts["a"].closed.load(SeqCst), opened("b")), (0, 1));
+    c.query("commit").await.unwrap();
+    until("the old owner lets go", || nodes["a"].loaded() == 0).await;
+    assert_eq!(counts["a"].closed.load(SeqCst), 1);
+    assert_eq!(c.query("get").await.unwrap()[0], "kept");
+    assert_eq!(opened("b"), 2);
+
+    // Storage says somebody else has it: nothing is written any more, and who used it is closed. (The
+    // transaction keeps it loaded until then.)
+    c.query("begin").await.unwrap();
+    let closed = counts["b"].closed.load(SeqCst);
+    counts["b"].lost.cancel();
+    assert_eq!(c.recv().await, None);
+    until("it is dropped", || nodes["b"].loaded() == 0).await;
+    assert_eq!(counts["b"].closed.load(SeqCst), closed);
+}
+
+/// The engine's store rolls back what nobody uses for ten minutes: the session sleeps then.
+#[tokio::test]
+async fn a_forgotten_transaction_lets_its_database_go_once_it_is_over() {
+    let s = server(quick(), None).await;
+    let mut c = Client::connect(s.addr, "app.my-1").await;
+    c.query("begin 200").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(s.node.loaded(), 0, "2.3 s after its transaction was over (sleep_after is 60 ms)");
+}
+
+/// What pools ask to see whether a connection works neither wakes a session nor keeps one awake.
+#[tokio::test]
+async fn pings_dont_keep_a_database_loaded() {
+    let s = server(quick(), None).await;
+    let mut c = Client::connect(s.addr, "app.my-1").await;
+    c.query("set 1").await.unwrap();
+    for _ in 0..60 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(c.ask(b"\x0e").await[0], 0);
+    }
+    assert_eq!((s.node.loaded(), s.counts.closed.load(SeqCst)), (0, 1), "after 1.5 s of nothing but pings (sleep_after is 60 ms)");
+}
+
+/// A new password ends what the old one opened, also where nobody closed it.
+#[tokio::test]
+async fn a_session_that_slept_through_a_new_password_doesnt_wake() {
+    let s = server(quick(), None).await;
+    let mut c = Client::connect(s.addr, "app.my-1").await;
+    asleep(&s).await;
+    *s.users.password.lock() = Some("another".into());
+    assert_eq!(c.query("get").await.unwrap_err().0, 1045);
+    assert_eq!(c.recv().await, None);
+}
+
+/// The database is here until `lost`; whoever holds it isn't told before `ending`.
+#[derive(Clone, Default)]
+struct Until {
+    lost: Arc<AtomicBool>,
+    ending: CancellationToken,
+}
+
+impl Tenure for Until {
+    fn ending(&self) -> BoxFuture<'static, ()> {
+        Box::pin(self.ending.clone().cancelled_owned())
+    }
+    fn holds(&self) -> bool {
+        !self.lost.load(SeqCst)
+    }
+}
+
+impl Owner for Until {
+    fn claim<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Box<dyn Tenure>, Refused>> {
+        Box::pin(async { Ok(Box::new(self.clone()) as Box<dyn Tenure>) })
+    }
+}
+
+/// Who has it now may have opened it: a write of the old owner's would throw them out.
+#[tokio::test]
+async fn a_database_that_is_lost_is_let_go_at_once_and_nothing_written() {
+    for lost in [false, true] {
+        let s = server(Config { grace: Duration::from_millis(700), ..quick() }, None).await;
+        let until_lost = Until::default();
+        s.node.set_owner(Arc::new(until_lost.clone()));
+        let mut c = Client::connect(s.addr, "app.my-1").await;
+        c.query("begin").await.unwrap();
+        until_lost.lost.store(lost, SeqCst);
+        until_lost.ending.cancel();
+        let began = std::time::Instant::now();
+        until("it is unloaded", || s.node.loaded() == 0).await;
+        assert_eq!(s.counts.closed.load(SeqCst), !lost as usize);
+        // The transaction had its time only where the database was being handed over.
+        assert_eq!(began.elapsed() < Duration::from_millis(600), lost, "{:?}", began.elapsed());
+    }
+}
+
+/// While a database is being handed over, everybody who wants it waits for those who hold something. A
+/// client that says nothing holds them up for less long than one that works.
+#[tokio::test]
+async fn a_silent_transaction_holds_a_move_up_for_less_long() {
+    let s = server(Config { grace: Duration::from_secs(20), idle_grace: Duration::from_millis(600), ..quick() }, None).await;
+    let owner = Until::default();
+    s.node.set_owner(Arc::new(owner.clone()));
+    let (mut silent, mut works, mut runs) = (Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-1").await);
+    silent.query("begin").await.unwrap();
+    works.query("begin").await.unwrap();
+    // It was silent before: that isn't held against it.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    runs.command(b"\x03sleep 1800").await;
+    let began = std::time::Instant::now();
+    owner.ending.cancel();
+    let working = async {
+        while began.elapsed() < Duration::from_millis(1500) {
+            works.query("select 5").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        drop(works);
+    };
+    let silent = async {
+        assert_eq!(silent.recv().await, None);
+        began.elapsed()
+    };
+    let (silent, (), runs) = tokio::join!(silent, working, runs.recv());
+    assert!(silent > Duration::from_millis(500) && silent < Duration::from_millis(1400), "{silent:?}");
+    assert_eq!(runs.unwrap()[0], 0, "the statement ends well");
+    until("it is unloaded", || s.node.loaded() == 0).await;
+}
+
+/// Another node may have newer commits: nothing more is said of the database, not even the end of what
+/// was begun, and the client is sent away.
+#[tokio::test]
+async fn a_node_that_lost_a_database_answers_nothing_for_it() {
+    let s = server(quick(), None).await;
+    let owner = Until::default();
+    let lost = owner.lost.clone();
+    s.node.set_owner(Arc::new(owner));
+    let (mut a, mut b, mut c) = (Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-1").await);
+    for x in [&mut a, &mut b, &mut c] {
+        x.query("begin").await.unwrap();
+    }
+    // More than the sockets hold.
+    b.command(b"\x03rows 20000 1000").await;
+    until("it waits for its client", || s.counts.rows.load(SeqCst) > 1000).await;
+    lost.store(true, SeqCst);
+    let e = a.query("select 5").await.unwrap_err();
+    assert!(e.0 == 1053 && a.recv().await.is_none(), "{e:?}");
+    // The numbers of the packets are right to the last.
+    let all = b.result().await;
+    assert_eq!(error(all.last().unwrap()).0, 1053);
+    assert!(all.len() < 20_000 && b.recv().await.is_none());
+    let ok = c.ask(b"\x03commit").await;
+    assert_eq!(error(&ok).0, 1053);
+}

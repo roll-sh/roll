@@ -1,0 +1,29 @@
+2026-12-27, engine of e748baf584, on the example `serve` (debug build) with the normal stack: it lived through all of these, and
+through derived tables 250 deep.
+
+Django                  works
+SQLAlchemy              works
+Drizzle                 works
+Prisma                  works
+TypeORM                 works
+knex, Sequelize         works
+GORM                    works
+Rails (Active Record)   works
+Laravel                 works
+WordPress               works
+WooCommerce, Yoast SEO, Redirection, WP Statistics (engine of ce6b5a45fa)
+                        work: the same output as on MySQL, line by line
+Hibernate 7.4           DOESN'T START (ce6b5a45fa): information_schema.KEYWORDS is missing. Past that (its metadata access switched off)
+                        its program runs to the end
+phpMyAdmin              works; 17 of 26 pages say the same as on MySQL, all those of a database or table among them. The 8 about the
+                        server list what each has, such as its own users, engines and variables. The export
+                        page wasn't tested: the script's request fails on MySQL too
+mysqldump, mysql, ...   run to their end without an error
+Metabase                works: the same output as on MySQL, line by line (sync, field scans, 16 questions). Without TLS, which the example
+                        server doesn't have
+
+go-sql-driver           runs through, the same but for the metadata of `?`
+mysql2                  runs through, the same but for 1049 where MySQL has 1044
+PyMySQL                 runs through, but for LOAD DATA, which isn't supported
+mysql-connector-python  runs through, with libmysqlclient and without
+MySQL Connector/J       runs through, 20 lines differ

@@ -1,0 +1,395 @@
+>>> 84504d78 s1 CREATE TABLE a (id INT AUTO_INCREMENT PRIMARY KEY, u INT UNIQUE, v VARCHAR(3))
+  ok 0
+>>> 915166c1 s1 TRUNCATE a
+  ok 0
+>>> 0250b5bd s1 INSERT INTO a (u) VALUES (1), (2)
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> dc6a0fc3 s1 INSERT INTO a VALUES (10, 1, 'x')
+  error 1062 23000 Duplicate entry '1' for key 'a.u'
+>>> 2349184f s1 INSERT INTO a (u) VALUES (99)
+  ok 1 id 3
+>>> e9b3a927 s1 SELECT id FROM a WHERE u = 99
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.a
+  = id
+  3
+  rows 1
+>>> 9051652e s1 TRUNCATE a
+  ok 0
+>>> 0150b42a s1 INSERT INTO a (u) VALUES (1), (2)
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> e6f7c6a5 s1 INSERT INTO a VALUES (10, 10, 'xxxxxx')
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> 224916bc s1 INSERT INTO a (u) VALUES (99)
+  ok 1 id 3
+>>> e8b3a794 s1 SELECT id FROM a WHERE u = 99
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.a
+  = id
+  3
+  rows 1
+>>> 8f51639b s1 TRUNCATE a
+  ok 0
+>>> 0050b297 s1 INSERT INTO a (u) VALUES (1), (2)
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> 2c902a1b s1 INSERT INTO a VALUES (10, 10, 'x')
+  ok 1 id 10
+>>> 25491b75 s1 INSERT INTO a (u) VALUES (99)
+  ok 1 id 11
+>>> ebb3ac4d s1 SELECT id FROM a WHERE u = 99
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.a
+  = id
+  11
+  rows 1
+>>> 8e516208 s1 TRUNCATE a
+  ok 0
+>>> ff50b104 s1 INSERT INTO a (u) VALUES (1), (2)
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> 1ccd66f4 s1 INSERT INTO a VALUES (-5, 10, 'x')
+  ok 1 id 18446744073709551611
+>>> 244919e2 s1 INSERT INTO a (u) VALUES (99)
+  ok 1 id 3
+>>> eab3aaba s1 SELECT id FROM a WHERE u = 99
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.a
+  = id
+  3
+  rows 1
+>>> 95516d0d s1 TRUNCATE a
+  ok 0
+>>> fe50af71 s1 INSERT INTO a (u) VALUES (1), (2)
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> 2a002abb s1 INSERT IGNORE INTO a VALUES (10, 1, 'x')
+  ok 0
+  warning 1062 Duplicate entry '1' for key 'a.u'
+>>> 1f491203 s1 INSERT INTO a (u) VALUES (99)
+  ok 1 id 3
+>>> e5b3a2db s1 SELECT id FROM a WHERE u = 99
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.a
+  = id
+  3
+  rows 1
+>>> 94516b7a s1 TRUNCATE a
+  ok 0
+>>> fd50adde s1 INSERT INTO a (u) VALUES (1), (2)
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> ca3a9111 s1 INSERT IGNORE INTO a VALUES (20, 1, 'x'), (10, 10, 'x')
+  ok 1 id 10 Records: 2  Duplicates: 1  Warnings: 1
+  warning 1062 Duplicate entry '1' for key 'a.u'
+>>> 1e491070 s1 INSERT INTO a (u) VALUES (99)
+  ok 1 id 11
+>>> e4b3a148 s1 SELECT id FROM a WHERE u = 99
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.a
+  = id
+  11
+  rows 1
+>>> 935169e7 s1 TRUNCATE a
+  ok 0
+>>> fc50ac4b s1 INSERT INTO a (u) VALUES (1), (2)
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> e645ee85 s1 INSERT IGNORE INTO a VALUES (10, 10, 'x'), (20, 1, 'x')
+  ok 1 id 20 Records: 2  Duplicates: 1  Warnings: 1
+  warning 1062 Duplicate entry '1' for key 'a.u'
+>>> 21491529 s1 INSERT INTO a (u) VALUES (99)
+  ok 1 id 11
+>>> e7b3a601 s1 SELECT id FROM a WHERE u = 99
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.a
+  = id
+  11
+  rows 1
+>>> 92516854 s1 TRUNCATE a
+  ok 0
+>>> fb50aab8 s1 INSERT INTO a (u) VALUES (1), (2)
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> ab102587 s1 INSERT INTO a VALUES (10, 1, 'x') ON DUPLICATE KEY UPDATE v = 'y'
+  ok 2 id 1
+>>> 20491396 s1 INSERT INTO a (u) VALUES (99)
+  ok 1 id 3
+>>> e6b3a46e s1 SELECT id FROM a WHERE u = 99
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.a
+  = id
+  3
+  rows 1
+>>> 89515a29 s1 TRUNCATE a
+  ok 0
+>>> fa50a925 s1 INSERT INTO a (u) VALUES (1), (2)
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> f2707b3b s1 INSERT INTO a VALUES (10, 1, 'x') ON DUPLICATE KEY UPDATE id = 20
+  ok 2 id 20
+>>> 2b4924e7 s1 INSERT INTO a (u) VALUES (99)
+  ok 1 id 21
+>>> e1b39c8f s1 SELECT id FROM a WHERE u = 99
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.a
+  = id
+  21
+  rows 1
+>>> 88515896 s1 TRUNCATE a
+  ok 0
+>>> f950a792 s1 INSERT INTO a (u) VALUES (1), (2)
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> eda59ce3 s1 INSERT INTO a VALUES (2, 5, 'x') ON DUPLICATE KEY UPDATE id = 30
+  ok 2 id 30
+>>> 2a492354 s1 INSERT INTO a (u) VALUES (99)
+  ok 1 id 31
+>>> e0b39afc s1 SELECT id FROM a WHERE u = 99
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.a
+  = id
+  31
+  rows 1
+>>> 4e222e3a s1 TRUNCATE a
+  ok 0
+>>> 2c0b84ee s1 INSERT INTO a (u) VALUES (1), (2)
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> aff8bc5d s1 INSERT INTO a VALUES (10, 10, 'x'), (20, 1, 'x')
+  error 1062 23000 Duplicate entry '1' for key 'a.u'
+>>> 850e7e64 s1 INSERT INTO a (u) VALUES (99)
+  ok 1 id 11
+>>> f6d0e72c s1 SELECT id FROM a WHERE u = 99
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.a
+  = id
+  11
+  rows 1
+>>> 4f222fcd s1 TRUNCATE a
+  ok 0
+>>> 2d0b8681 s1 INSERT INTO a (u) VALUES (1), (2)
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> be90c849 s1 INSERT INTO a VALUES (20, 1, 'x'), (10, 10, 'x')
+  error 1062 23000 Duplicate entry '1' for key 'a.u'
+>>> 860e7ff7 s1 INSERT INTO a (u) VALUES (99)
+  ok 1 id 3
+>>> f7d0e8bf s1 SELECT id FROM a WHERE u = 99
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.a
+  = id
+  3
+  rows 1
+>>> 4c222b14 s1 TRUNCATE a
+  ok 0
+>>> 2a0b81c8 s1 INSERT INTO a (u) VALUES (1), (2)
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> f02383fa s1 INSERT INTO a SELECT 10 + u, u, 'x' FROM (SELECT 5 u UNION ALL SELECT 1) d
+  error 1062 23000 Duplicate entry '1' for key 'a.u'
+>>> 870e818a s1 INSERT INTO a (u) VALUES (99)
+  ok 1 id 16
+>>> f8d0ea52 s1 SELECT id FROM a WHERE u = 99
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.a
+  = id
+  16
+  rows 1
+>>> 4d222ca7 s1 TRUNCATE a
+  ok 0
+>>> 2b0b835b s1 INSERT INTO a (u) VALUES (1), (2)
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> 389f18f1 s1 BEGIN
+  ok 0
+>>> 2b902888 s1 INSERT INTO a VALUES (10, 10, 'x')
+  ok 1 id 10
+>>> dd529370 s1 ROLLBACK
+  ok 0
+>>> 880e831d s1 INSERT INTO a (u) VALUES (99)
+  ok 1 id 11
+>>> f9d0ebe5 s1 SELECT id FROM a WHERE u = 99
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.a
+  = id
+  11
+  rows 1
+>>> 4a2227ee s1 TRUNCATE a
+  ok 0
+>>> 300b8b3a s1 INSERT INTO a (u) VALUES (1), (2)
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> 379f175e s1 BEGIN
+  ok 0
+>>> db6a0e30 s1 INSERT INTO a VALUES (10, 1, 'x')
+  error 1062 23000 Duplicate entry '1' for key 'a.u'
+>>> de529503 s1 ROLLBACK
+  ok 0
+>>> 810e7818 s1 INSERT INTO a (u) VALUES (99)
+  ok 1 id 3
+>>> f2d0e0e0 s1 SELECT id FROM a WHERE u = 99
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.a
+  = id
+  3
+  rows 1
+>>> 4b222981 s1 TRUNCATE a
+  ok 0
+>>> 310b8ccd s1 INSERT INTO a (u) VALUES (1), (2)
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> 0e655fe8 s1 REPLACE INTO a VALUES (10, 1, 'x')
+  ok 2 id 10
+>>> 820e79ab s1 INSERT INTO a (u) VALUES (99)
+  ok 1 id 11
+>>> f3d0e273 s1 SELECT id FROM a WHERE u = 99
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.a
+  = id
+  11
+  rows 1
+>>> 482224c8 s1 TRUNCATE a
+  ok 0
+>>> 2e0b8814 s1 INSERT INTO a (u) VALUES (1), (2)
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> bf041f13 s1 REPLACE INTO a VALUES (2, 10, 'x')
+  ok 2 id 2
+>>> 830e7b3e s1 INSERT INTO a (u) VALUES (99)
+  ok 1 id 3
+>>> f4d0e406 s1 SELECT id FROM a WHERE u = 99
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.a
+  = id
+  3
+  rows 1
+>>> 4922265b s1 TRUNCATE a
+  ok 0
+>>> 2f0b89a7 s1 INSERT INTO a (u) VALUES (1), (2)
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> 6ef7f75d s1 UPDATE a SET id = 10 WHERE u = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 840e7cd1 s1 INSERT INTO a (u) VALUES (99)
+  ok 1 id 11
+>>> f5d0e599 s1 SELECT id FROM a WHERE u = 99
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.a
+  = id
+  11
+  rows 1
+>>> 462221a2 s1 TRUNCATE a
+  ok 0
+>>> 240b7856 s1 INSERT INTO a (u) VALUES (1), (2)
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> cbc4ecf1 s1 UPDATE a SET id = id + 20 ORDER BY id DESC
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 7d0e71cc s1 INSERT INTO a (u) VALUES (99)
+  ok 1 id 23
+>>> fed0f3c4 s1 SELECT id FROM a WHERE u = 99
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.a
+  = id
+  23
+  rows 1
+>>> 47222335 s1 TRUNCATE a
+  ok 0
+>>> 250b79e9 s1 INSERT INTO a (u) VALUES (1), (2)
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> 50454b59 s1 UPDATE a SET id = 10, u = 2 WHERE u = 1
+  error 1062 23000 Duplicate entry '2' for key 'a.u'
+>>> 7e0e735f s1 INSERT INTO a (u) VALUES (99)
+  ok 1 id 3
+>>> ffd0f557 s1 SELECT id FROM a WHERE u = 99
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.a
+  = id
+  3
+  rows 1
+>>> 481fe631 s1 TRUNCATE a
+  ok 0
+>>> 26093ce5 s1 INSERT INTO a (u) VALUES (1), (2)
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> 65e65f99 s1 UPDATE IGNORE a SET id = 10, u = 2 WHERE u = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1062 Duplicate entry '2' for key 'a.u'
+>>> f715ed9f s1 INSERT INTO a (u) VALUES (99)
+  ok 1 id 3
+>>> 88d888c7 s1 SELECT id FROM a WHERE u = 99
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.a
+  = id
+  3
+  rows 1
+>>> 471fe49e s1 TRUNCATE a
+  ok 0
+>>> 25093b52 s1 INSERT INTO a (u) VALUES (1), (2)
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> a4b72015 s1 UPDATE a SET id = -3 WHERE u = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> f615ec0c s1 INSERT INTO a (u) VALUES (99)
+  ok 1 id 3
+>>> 87d88734 s1 SELECT id FROM a WHERE u = 99
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.a
+  = id
+  3
+  rows 1
+>>> 461fe30b s1 TRUNCATE a
+  ok 0
+>>> 240939bf s1 INSERT INTO a (u) VALUES (1), (2)
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> 369f15cb s1 BEGIN
+  ok 0
+>>> 6df7f5ca s1 UPDATE a SET id = 10 WHERE u = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> df529696 s1 ROLLBACK
+  ok 0
+>>> f915f0c5 s1 INSERT INTO a (u) VALUES (99)
+  ok 1 id 11
+>>> 8ad88bed s1 SELECT id FROM a WHERE u = 99
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.a
+  = id
+  11
+  rows 1
+>>> 451fe178 s1 TRUNCATE a
+  ok 0
+>>> 2309382c s1 INSERT INTO a (u) VALUES (1), (2)
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> 6c7d88f4 s1 UPDATE a JOIN a b ON a.id = b.id SET b.id = b.id + 40 WHERE b.u = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> f815ef32 s1 INSERT INTO a (u) VALUES (99)
+  ok 1 id 42
+>>> 89d88a5a s1 SELECT id FROM a WHERE u = 99
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.a
+  = id
+  42
+  rows 1
+>>> 17ce85dc s1 CREATE TABLE p (id INT PRIMARY KEY)
+  ok 0
+>>> 398800bf s1 CREATE TABLE b (id INT AUTO_INCREMENT PRIMARY KEY, p INT, k INT, FOREIGN KEY (p) REFERENCES p (id), 
+  ok 0
+>>> b49d1a80 s1 TRUNCATE b
+  ok 0
+>>> c56ef0da s1 INSERT INTO b VALUES (10, 77, 1)
+  error 1452 23000 Cannot add or update a child row: a foreign key constraint fails (`test`.`b`, CONSTRAINT `b_ibfk_1` FOREIGN KEY (`p`) REFERENCES `p` (`id`))
+>>> d64929b1 s1 INSERT INTO b (k) VALUES (9)
+  ok 1 id 1
+>>> 4252b777 s1 SELECT id FROM b WHERE k = 9
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.b
+  = id
+  1
+  rows 1
+>>> b59d1c13 s1 TRUNCATE b
+  ok 0
+>>> 60f15372 s1 INSERT IGNORE INTO b VALUES (10, 77, 1)
+  ok 0
+  warning 1452 Cannot add or update a child row: a foreign key constraint fails (`test`.`b`, CONSTRAINT `b_ibfk_1` FOREIGN KEY (`p`) REFERENCES `p` (`id`))
+>>> d549281e s1 INSERT INTO b (k) VALUES (9)
+  ok 1 id 1
+>>> 4152b5e4 s1 SELECT id FROM b WHERE k = 9
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.b
+  = id
+  1
+  rows 1
+>>> b69d1da6 s1 TRUNCATE b
+  ok 0
+>>> 9604fa58 s1 INSERT INTO b VALUES (10, NULL, 60)
+  error 3819 HY000 Check constraint 'b_chk_1' is violated.
+>>> d449268b s1 INSERT INTO b (k) VALUES (9)
+  ok 1 id 1
+>>> 4452ba9d s1 SELECT id FROM b WHERE k = 9
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.b
+  = id
+  1
+  rows 1
+>>> b79d1f39 s1 TRUNCATE b
+  ok 0
+>>> d2b3ba30 s1 INSERT IGNORE INTO b VALUES (10, NULL, 60)
+  ok 0
+  warning 3819 Check constraint 'b_chk_1' is violated.
+>>> d34924f8 s1 INSERT INTO b (k) VALUES (9)
+  ok 1 id 1
+>>> 4352b90a s1 SELECT id FROM b WHERE k = 9
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.b
+  = id
+  1
+  rows 1
+>>> b4712862 s1 CREATE TRIGGER t BEFORE UPDATE ON a FOR EACH ROW SET NEW.id = 60
+  ok 0
+>>> 4c1fec7d s1 TRUNCATE a
+  ok 0
+>>> b0b141ec s1 INSERT INTO a (u) VALUES (1)
+  ok 1 id 1
+>>> 19db3cb3 s1 UPDATE a SET v = 'x'
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> f315e753 s1 INSERT INTO a (u) VALUES (99)
+  ok 1 id 61
+>>> 84d8827b s1 SELECT id FROM a WHERE u = 99
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.a
+  = id
+  61
+  rows 1

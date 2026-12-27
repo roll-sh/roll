@@ -21,6 +21,8 @@ pub(crate) struct Sqlite {
     writer: ReentrantMutex<Connection>,
     readers: Vec<ReentrantMutex<Connection>>,
     pub(crate) wal: WalSync,
+    /// Tells the checkpointer of a commit; it ends when this is dropped.
+    written: std::sync::mpsc::SyncSender<()>,
     pub(crate) reads: std::sync::atomic::AtomicU64,
     /// In-process wake-ups ([`crate::Db::listen`], [`crate::Db::notify_after_commit`]).
     listeners: Arc<Channels>,
@@ -76,9 +78,8 @@ impl Sqlite {
                 Ok(ReentrantMutex::new(r))
             })
             .collect::<Result<_>>()?;
-        let db = Arc::new(Sqlite { writer: ReentrantMutex::new(conn), readers, wal: WalSync::new(path), reads: Default::default(), listeners: listeners(path) });
-        crate::durable::spawn_checkpointer(path, Arc::downgrade(&db))?;
-        Ok(db)
+        let written = crate::durable::spawn_checkpointer(path)?;
+        Ok(Arc::new(Sqlite { writer: ReentrantMutex::new(conn), readers, wal: WalSync::new(path), written, reads: Default::default(), listeners: listeners(path) }))
     }
 
     /// A wake-up for `notify(channel)` on this database file in this process.
@@ -151,6 +152,8 @@ impl Sqlite {
         })();
         let _ = conn.execute_batch("PRAGMA secure_delete = OFF");
         let v = out?;
+        // (If the WAL can't be emptied now, it's the checkpointer's.)
+        let _ = self.written.try_send(());
         empty_wal(&conn, std::time::Duration::from_secs(30)).map_err(E::from)?;
         Ok(v)
     }
@@ -167,6 +170,8 @@ impl Sqlite {
             conn.execute_batch("COMMIT").map_err(Error::from)?;
             v
         };
+        // (Full: it is told already.)
+        let _ = self.written.try_send(());
         if sync {
             self.sync()?;
         }
@@ -356,6 +361,34 @@ mod nested_tests {
             });
             assert_eq!((seen.unwrap(), sum(&db)), (11, 11));
         });
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_tests {
+    /// Every commit reaches the database's file, also one that a reader kept out of it, with no other
+    /// write to set it off.
+    #[test]
+    fn what_was_committed_is_copied_once_no_reader_is_in_the_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.db");
+        let db = super::Sqlite::open(&path, &crate::SqliteOptions::default()).unwrap();
+        let put = |v: &str| db.write::<_, crate::Error>(true, |c| Ok(c.execute_batch(&format!("CREATE TABLE IF NOT EXISTS t (v TEXT); INSERT INTO t VALUES ('{v}')"))?)).unwrap();
+        let in_file = |v: &str| std::fs::read(&path).unwrap().windows(v.len()).any(|w| w == v.as_bytes());
+        let wait = |v: &str| (0..200).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            in_file(v)
+        });
+        put("the-first");
+        assert!(wait("the-first"));
+        let r = rusqlite::Connection::open(&path).unwrap();
+        r.execute_batch("BEGIN").unwrap();
+        let _: i64 = r.query_row("SELECT COUNT(*) FROM t", [], |x| x.get(0)).unwrap();
+        put("the-second");
+        put("the-third");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        r.execute_batch("COMMIT").unwrap();
+        assert!(wait("the-second") && wait("the-third"));
     }
 }
 

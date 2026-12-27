@@ -128,6 +128,10 @@ databases (every tenant's) are loaded.
 | delete it or a replica; restore in place; flushes and scripts | no | no | yes |
 | the server's commands (`CONFIG`, `ACL`, `CLIENT`, …); a new password | no | no | yes |
 
+roll sqlite and roll mysql (products `sqlite`, `mysql`) are as Redis: the same table, with a new
+database's token or first user shown to whoever may reveal, and making or revoking a token, or a
+new password, as the table says of those.
+
 For Postgres (product `postgres`; a roll Postgres project is the resource, at home in a workspace
 project as a Redis database is), a developer is a viewer for now: Postgres has no protection mark
 of its own yet (its thread is still building the product), so nothing tells a production database
@@ -548,7 +552,7 @@ roll projects roles
 roll invites list|accept TOKEN|decline TOKEN
 ```
 
-`roll redis create` takes `--project <name or id>`: the database is made in that project, by its
+`roll redis create`, `roll sqlite create` and `roll mysql create` take `--project <name or id>`: the database is made in that project, by its
 developers, admins and owners. Without it, it's made in the project of the app this directory is
 linked to; with neither, only roll's admin makes one. On a roll that runs Postgres, `roll db create`
 works the same for a project's admins and owners. `roll up` makes an app's databases in the app's

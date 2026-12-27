@@ -87,8 +87,10 @@ export ROLL_ACCOUNTS_OUTBOX="$home/outbox" MCP_SWEEP_OUTBOX="$home/outbox"
 # ROLL_MACHINES_API_KEY nothing is pushed anywhere.
 export ROLL_STRIPE_SECRET_KEY=sk_test_sweep ROLL_STRIPE_WEBHOOK_SECRET=whsec_sweep
 L=127.0.0.1
+# Every product, those that aren't released too.
+export ROLL_PRODUCTS=${ROLL_PRODUCTS:-postgres,redis,streams,tasks,storage,nosql,queues,code,apps,search,packages,sqlite,mysql}
 flags=(--home "$home/rolld" --addr-file "$home/addrs.json" --apps-ports "${ports[0]}-${ports[20]}" --apps-ports-host $L)
-for name in api proxy redis redis-http kafka s3 storage-api queues-amqp queues-stomp queues-mqtt queues-stream nosql-cql \
+for name in api proxy redis redis-http sqlite mysql kafka s3 storage-api queues-amqp queues-stomp queues-mqtt queues-stream nosql-cql \
   queues-management queues-web-stomp queues-web-mqtt queues-http nosql-cql-shard-aware nosql-alternator nosql-rest \
   previews-smtp apps-listen search-http; do
   flags+=(--$name $L:0)

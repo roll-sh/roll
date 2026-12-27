@@ -1,0 +1,77 @@
+# The row that would have been: which columns of it may be named.
+root: create database app
+root: create table app.t (id int primary key, a varchar(20), secret varchar(20))
+root: insert into app.t values (1, 'x', 'red')
+root: create view app.v as select id, a, secret from app.t
+root: create user w, blind, viewer
+root: grant select (id, a), update (a), insert (id, a) on app.t to w
+root: grant update (a), insert (id, a, secret) on app.t to blind
+root: grant select (id, a), update (a), insert (id, a, secret) on app.v to viewer
+w: insert into app.t (id, a) values (1, 'z') on duplicate key update a = values(a)
+  ? Warning 1287 'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead
+w: insert into app.t (id, a) values (1, 'z') on duplicate key update a = values(secret)
+  ! 1143 42000 SELECT command denied to user 'w'@'localhost' for column 'secret' in table 't'
+w: insert into app.t (id, a) values (1, 'z') on duplicate key update a = values(id)
+  ? Warning 1287 'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead
+w: insert into app.t (id, a) values (1, 'z') on duplicate key update a = concat(values(a), 'n')
+  ? Warning 1287 'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead
+w: insert into app.t (id, a) values (1, 'z') as new on duplicate key update a = new.a
+w: insert into app.t (id, a) values (1, 'z') as new on duplicate key update a = new.secret
+  ! 1143 42000 SELECT command denied to user 'w'@'localhost' for column 'secret' in table 't'
+w: insert into app.t (id, a) values (1, 'z') as new on duplicate key update a = new.id
+w: insert into app.t (id, a) values (1, 'z') as new (x, y) on duplicate key update a = y
+w: insert into app.t (id, a) select 1, 'q' on duplicate key update a = values(secret)
+  ! 1143 42000 SELECT command denied to user 'w'@'localhost' for column 'secret' in table 't'
+w: insert into app.t (id, a) select 1, 'q' on duplicate key update a = values(a)
+  ? Warning 1287 'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead
+w: insert into app.t (id, a) values (1, 'z') on duplicate key update a = secret
+  ! 1143 42000 SELECT command denied to user 'w'@'localhost' for column 'secret' in table 't'
+w: insert into app.t set id = 1, a = 'z' as new on duplicate key update a = new.secret
+  ! 1143 42000 SELECT command denied to user 'w'@'localhost' for column 'secret' in table 't'
+blind: insert into app.t (id, a) values (1, 'z') on duplicate key update a = values(a)
+  ! 1143 42000 SELECT command denied to user 'blind'@'localhost' for column 'a' in table 't'
+blind: insert into app.t (id, a) values (1, 'z') on duplicate key update a = values(secret)
+  ! 1143 42000 SELECT command denied to user 'blind'@'localhost' for column 'secret' in table 't'
+blind: insert into app.t (id, a) values (1, 'z') on duplicate key update a = values(id)
+  ! 1143 42000 SELECT command denied to user 'blind'@'localhost' for column 'id' in table 't'
+blind: insert into app.t (id, a) values (1, 'z') on duplicate key update a = concat(values(a), 'n')
+  ! 1143 42000 SELECT command denied to user 'blind'@'localhost' for column 'a' in table 't'
+blind: insert into app.t (id, a) values (1, 'z') as new on duplicate key update a = new.a
+  ! 1143 42000 SELECT command denied to user 'blind'@'localhost' for column 'a' in table 't'
+blind: insert into app.t (id, a) values (1, 'z') as new on duplicate key update a = new.secret
+  ! 1143 42000 SELECT command denied to user 'blind'@'localhost' for column 'secret' in table 't'
+blind: insert into app.t (id, a) values (1, 'z') as new on duplicate key update a = new.id
+  ! 1143 42000 SELECT command denied to user 'blind'@'localhost' for column 'id' in table 't'
+blind: insert into app.t (id, a) values (1, 'z') as new (x, y) on duplicate key update a = y
+  ! 1143 42000 SELECT command denied to user 'blind'@'localhost' for column 'a' in table 't'
+blind: insert into app.t (id, a) select 1, 'q' on duplicate key update a = values(secret)
+  ! 1143 42000 SELECT command denied to user 'blind'@'localhost' for column 'secret' in table 't'
+blind: insert into app.t (id, a) select 1, 'q' on duplicate key update a = values(a)
+  ! 1143 42000 SELECT command denied to user 'blind'@'localhost' for column 'a' in table 't'
+blind: insert into app.t (id, a) values (1, 'z') on duplicate key update a = secret
+  ! 1143 42000 SELECT command denied to user 'blind'@'localhost' for column 'secret' in table 't'
+blind: insert into app.t set id = 1, a = 'z' as new on duplicate key update a = new.secret
+  ! 1143 42000 SELECT command denied to user 'blind'@'localhost' for column 'secret' in table 't'
+viewer: insert into app.v (id, a) values (1, 'z') on duplicate key update a = values(a)
+  ? Warning 1287 'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead
+viewer: insert into app.v (id, a) values (1, 'z') on duplicate key update a = values(secret)
+  ! 1143 42000 SELECT command denied to user 'viewer'@'localhost' for column 'secret' in table 'v'
+viewer: insert into app.v (id, a) values (1, 'z') on duplicate key update a = values(id)
+  ? Warning 1287 'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead
+viewer: insert into app.v (id, a) values (1, 'z') on duplicate key update a = concat(values(a), 'n')
+  ? Warning 1287 'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead
+viewer: insert into app.v (id, a) values (1, 'z') as new on duplicate key update a = new.a
+viewer: insert into app.v (id, a) values (1, 'z') as new on duplicate key update a = new.secret
+  ! 1143 42000 SELECT command denied to user 'viewer'@'localhost' for column 'secret' in table 'v'
+viewer: insert into app.v (id, a) values (1, 'z') as new on duplicate key update a = new.id
+viewer: insert into app.v (id, a) values (1, 'z') as new (x, y) on duplicate key update a = y
+viewer: insert into app.v (id, a) select 1, 'q' on duplicate key update a = values(secret)
+  ! 1143 42000 SELECT command denied to user 'viewer'@'localhost' for column 'secret' in table 'v'
+viewer: insert into app.v (id, a) select 1, 'q' on duplicate key update a = values(a)
+  ? Warning 1287 'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead
+viewer: insert into app.v (id, a) values (1, 'z') on duplicate key update a = secret
+  ! 1143 42000 SELECT command denied to user 'viewer'@'localhost' for column 'secret' in table 'v'
+viewer: insert into app.v set id = 1, a = 'z' as new on duplicate key update a = new.secret
+  ! 1143 42000 SELECT command denied to user 'viewer'@'localhost' for column 'secret' in table 'v'
+root: select * from app.t
+  | 1 | q | red

@@ -1,0 +1,66 @@
+>>> 701fd79f s1 CREATE TABLE t (id INT PRIMARY KEY, a INT, b VARCHAR(10))
+  ok 0
+>>> 3909618d s1 INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z')
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 6fbc5918 s1 CREATE VIEW v AS SELECT id, a FROM t WHERE a > 10
+  ok 0
+>>> 9f900624 s1 CREATE VIEW v AS SELECT 1
+  error 1050 42S01 Table 'v' already exists
+>>> 37ccc25a s1 CREATE OR REPLACE VIEW v (i, aa) AS SELECT id, a FROM t WHERE a > 10 WITH CHECK OPTION
+  ok 0
+>>> 83bd0b7a s1 SELECT * FROM v ORDER BY i
+# i long(11) charset 63 not_null pri_key no_default_value part_key from test.v
+# aa long(11) charset 63 from test.v
+  = i | aa
+  2 | 20
+  3 | 30
+  rows 2
+>>> 3698be4d s1 UPDATE v SET aa = aa + 1 WHERE i = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 9eebc516 s1 UPDATE v SET aa = 1 WHERE i = 2
+  error 1369 HY000 CHECK OPTION failed 'test.v'
+>>> 686bd944 s1 INSERT INTO v VALUES (4, 40)
+  ok 1
+>>> 075ade79 s1 DELETE FROM v WHERE i = 3
+  ok 1
+>>> 52d6deea s1 CREATE VIEW g AS SELECT b, COUNT(*) AS n FROM t GROUP BY b
+  ok 0
+>>> 1c32afd6 s1 UPDATE g SET n = 1
+  error 1288 HY000 The target table g of the UPDATE is not updatable
+>>> 6246ab22 s1 SELECT v.i, g.n FROM v JOIN g ON g.b = 'x'
+# i long(11) charset 63 not_null pri_key no_default_value part_key from test.v
+# n longlong(21) charset 63 not_null from test.g
+  = i | n
+  2 | 1
+  4 | 1
+  rows 2
+>>> 97aa0919 s1 CREATE VIEW vv AS SELECT * FROM v
+  ok 0
+>>> ed40c009 s1 DROP TABLE t
+  ok 0
+>>> 6a0618ca s1 SELECT * FROM vv
+  error 1356 HY000 View 'test.vv' references invalid table(s) or column(s) or function(s) or definer/invoker of view lack rights to use them
+>>> e667bdb4 s1 CHECK TABLE vv
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.vv | check | Error | View 'test.vv' references invalid table(s) or column(s) or function(s) or definer/invoker of view lack rights to use them
+  test.vv | check | error | Corrupt
+  rows 2
+>>> de567b02 s1 SHOW CREATE VIEW v
+# View var_string(256,31) charset 255 not_null
+# Create View var_string(4096,31) charset 255 not_null
+# character_set_client var_string(128,31) charset 255 not_null
+# collation_connection var_string(128,31) charset 255 not_null
+  = View | Create View | character_set_client | collation_connection
+  v | CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v` (`i`,`aa`) AS select `t`.`id` AS `id`,`t`.`a` AS `a` from `t` where (`t`.`a` > 10) WITH CASCADED CHECK OPTION | utf8mb4 | utf8mb4_0900_ai_ci
+  rows 1
+  warning 1356 View 'test.v' references invalid table(s) or column(s) or function(s) or definer/invoker of view lack rights to use them
+>>> 6444d6e1 s1 DROP VIEW v, g, vv
+  ok 0
+>>> a1fb817c s1 DROP VIEW v
+  error 1051 42S02 Unknown table 'test.v'
+>>> 2495654b s1 CREATE VIEW x AS SELECT * FROM nope
+  error 1146 42S02 Table 'test.nope' doesn't exist

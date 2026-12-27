@@ -993,6 +993,9 @@ pub fn link_provider(api: &Api, kind: &str, search: Option<Arc<SearchGuard>>) ->
         "bucket" => Some(Arc::new(Bucket(api.clone()))),
         "stream" => Some(Arc::new(Stream(api.clone()))),
         "nosql" => Some(Arc::new(Nosql(api.clone()))),
+        // A token, and a user, of the link's own.
+        "sqlite" => Some(Arc::new(Sqlite(api.clone()))),
+        "mysql" => Some(Arc::new(Mysql(api.clone()))),
         // A vhost user of the link's own (`AMQP_URL`), never the vhost's admin.
         "queue" => Some(Arc::new(Queue(api.clone()))),
         // A data-only key of the cluster's own (`ELASTICSEARCH_API_KEY`, or an OpenSearch-flavor
@@ -1021,6 +1024,8 @@ fn links(api: Api, search: Option<Arc<SearchGuard>>, apps: Option<AppsAt>, pg: O
     l.register(Arc::new(Stream(api.clone())));
     l.register(Arc::new(Bucket(api.clone())));
     l.register(Arc::new(Nosql(api.clone())));
+    l.register(Arc::new(Sqlite(api.clone())));
+    l.register(Arc::new(Mysql(api.clone())));
     l.register(Arc::new(Queue(api.clone())));
     l.register(Arc::new(Search(api, Default::default(), search)));
     l
@@ -1890,6 +1895,118 @@ impl LinkProvider for Nosql {
         let who = Acting::rotating(caller, &format!("nosql {ref}"))?;
         self.0.rotate_as(&format!("/v1/nosql/databases/{}/password", enc(r#ref)), json!({}), &who, &format!("rotating nosql {ref}'s password"), ROTATE_PASSWORD_WAIT, |s| s >= 500)?;
         Ok(Some(vec![]))
+    }
+}
+
+/// `read` or `write` (left out: write), as a roll sqlite token's or a roll mysql user's `access`.
+fn database_access(kind: &str, link: &Link) -> roll_secrets::Result<&'static str> {
+    match link.options.get("permission") {
+        None | Some(Json::Null) => Ok("full"),
+        Some(Json::String(p)) if p == "write" => Ok("full"),
+        Some(Json::String(p)) if p == "read" => Ok("read_only"),
+        Some(_) => Err(Error::BadRequest(format!("a {kind} link's permission is read or write (left out: write)"))),
+    }
+}
+
+/// What making a credential with full access asks beside `reveal`, as roll-access's rows do.
+fn database_asks(kind: &str, fields: &[Field], link: &Link) -> Option<ResourceAsks> {
+    let more: &[roll_auth::scope::Action] = if matches!(database_access(kind, link), Ok("read_only")) { &[] } else { &[roll_auth::scope::Action::Write] };
+    canvas_asks(kind, fields, link, more)
+}
+
+/// roll sqlite: the database's URL (live), and tokens of their own (managed or dynamic), under the
+/// names libSQL's clients read. Option `permission`: `read` or `write` (default).
+struct Sqlite(Api);
+
+impl LinkProvider for Sqlite {
+    fn kind(&self) -> &str {
+        "sqlite"
+    }
+    fn fields(&self) -> &[Field] {
+        const F: &[Field] = &[
+            live("url", "Database URL", false, "DATABASE_URL"),
+            live("http_url", "HTTP URL", false, "DATABASE_HTTP_URL"),
+            issued("token", "Token", true, "DATABASE_AUTH_TOKEN", "token"),
+        ];
+        F
+    }
+    fn suggested(&self) -> &[(&'static str, Mode)] {
+        &[("url", Mode::Live), ("token", Mode::Managed)]
+    }
+    fn name(&self, r#ref: &str) -> Option<String> {
+        self.0.call(Method::GET, &format!("/v1/sqlite/databases/{}", enc(r#ref)), None).ok()?["name"].as_str().map(Into::into)
+    }
+    fn check(&self, link: &Link) -> roll_secrets::Result<()> {
+        database_access("sqlite", link).map(|_| ())
+    }
+    fn link_asks(&self, link: &Link) -> Option<ResourceAsks> {
+        database_asks(self.kind(), self.fields(), link)
+    }
+    fn read(&self, r#ref: &str, field: &str, _: &Link) -> roll_secrets::Result<Value> {
+        let d = self.0.call(Method::GET, &format!("/v1/sqlite/databases/{}", enc(r#ref)), None)?;
+        text(&d, &format!("/{field}"))
+    }
+    fn issue(&self, r#ref: &str, _: &str, link: &Link, label: &str, _: Option<u64>) -> roll_secrets::Result<Issued> {
+        let body = json!({ "name": label.chars().take(63).collect::<String>(), "access": database_access("sqlite", link)? });
+        let t = self.0.call(Method::POST, &format!("/v1/sqlite/databases/{}/tokens", enc(r#ref)), Some(body))?;
+        Ok(Issued { expires_at: None, parts: BTreeMap::from([("token".to_string(), text(&t, "/token")?)]), handle: json!({ "id": t["id"] }) })
+    }
+    fn revoke(&self, r#ref: &str, h: &Json) -> roll_secrets::Result<()> {
+        let Some(id) = h["id"].as_str() else { return Ok(()) };
+        self.0.delete_gone(&format!("/v1/sqlite/databases/{}/tokens/{}", enc(r#ref), enc(id)))
+    }
+}
+
+/// roll mysql: where the database is (live), and users of their own (managed or dynamic). Option
+/// `permission`: `read` or `write` (default).
+struct Mysql(Api);
+
+impl LinkProvider for Mysql {
+    fn kind(&self) -> &str {
+        "mysql"
+    }
+    fn fields(&self) -> &[Field] {
+        const F: &[Field] = &[
+            live("host", "Host", false, "MYSQL_HOST"),
+            live("port", "Port", false, "MYSQL_PORT"),
+            live("database", "Database", false, "MYSQL_DATABASE"),
+            issued("url", "Connection URL", true, "DATABASE_URL", "user"),
+            issued("user", "User", false, "MYSQL_USER", "user"),
+            issued("password", "Password", true, "MYSQL_PASSWORD", "user"),
+        ];
+        F
+    }
+    fn suggested(&self) -> &[(&'static str, Mode)] {
+        &[("url", Mode::Managed)]
+    }
+    fn name(&self, r#ref: &str) -> Option<String> {
+        self.0.call(Method::GET, &format!("/v1/mysql/databases/{}", enc(r#ref)), None).ok()?["name"].as_str().map(Into::into)
+    }
+    fn check(&self, link: &Link) -> roll_secrets::Result<()> {
+        database_access("mysql", link).map(|_| ())
+    }
+    fn link_asks(&self, link: &Link) -> Option<ResourceAsks> {
+        database_asks(self.kind(), self.fields(), link)
+    }
+    fn read(&self, r#ref: &str, field: &str, _: &Link) -> roll_secrets::Result<Value> {
+        let d = self.0.call(Method::GET, &format!("/v1/mysql/databases/{}", enc(r#ref)), None)?;
+        match field {
+            "host" => text(&d, "/connection/host"),
+            "port" => Ok(Value::new(d["connection"]["port"].to_string())),
+            "database" => text(&d, "/connection/schema"),
+            f => Err(Error::BadRequest(format!("mysql has no field {f}"))),
+        }
+    }
+    /// A user's name says nothing of the link it's for: `label` has characters a name can't.
+    fn issue(&self, r#ref: &str, _: &str, link: &Link, _: &str, _: Option<u64>) -> roll_secrets::Result<Issued> {
+        let body = json!({ "name": format!("link_{}", random(10)), "access": database_access("mysql", link)? });
+        let u = self.0.call(Method::POST, &format!("/v1/mysql/databases/{}/users", enc(r#ref)), Some(body))?;
+        let parts = BTreeMap::from([("url".to_string(), text(&u, "/url")?), ("user".to_string(), text(&u, "/login")?), ("password".to_string(), text(&u, "/password")?)]);
+        Ok(Issued { expires_at: None, parts, handle: json!({ "name": u["name"] }) })
+    }
+    fn revoke(&self, r#ref: &str, h: &Json) -> roll_secrets::Result<()> {
+        let Some(name) = h["name"].as_str() else { return Ok(()) };
+        self.0.delete_gone(&format!("/v1/mysql/databases/{}/users/{}", enc(r#ref), enc(name)))
     }
 }
 

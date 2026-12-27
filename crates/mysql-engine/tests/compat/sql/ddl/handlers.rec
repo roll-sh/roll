@@ -1,0 +1,370 @@
+>>> bb7cde14 s1 CREATE TABLE t (id INT PRIMARY KEY, a INT)
+  ok 0
+>>> b4ad42c7 s1 CREATE TABLE l (n INT AUTO_INCREMENT PRIMARY KEY, w VARCHAR(200))
+  ok 0
+>>> bd71854d s1 CREATE PROCEDURE cont() BEGIN DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SELECT 'handled'; INSERT INT
+  ok 0
+>>> 2e087447 s1 CREATE PROCEDURE exit_() BEGIN BEGIN DECLARE EXIT HANDLER FOR SQLEXCEPTION SELECT 'handled'; INSERT 
+  ok 0
+>>> 03772d7b s1 CREATE PROCEDURE in_if() BEGIN DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SELECT 'handled'; IF (SELEC
+  ok 0
+>>> 1465e08d s1 CREATE PROCEDURE in_while() BEGIN DECLARE i INT DEFAULT 0; DECLARE CONTINUE HANDLER FOR SQLEXCEPTION
+  ok 0
+>>> d6279b87 s1 CREATE PROCEDURE in_case() BEGIN DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SELECT 'handled'; CASE (S
+  ok 0
+>>> f55a1a81 s1 CREATE PROCEDURE no_case() BEGIN DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SELECT 'handled'; CASE 5 
+  ok 0
+>>> a175d354 s1 CREATE PROCEDURE in_set() BEGIN DECLARE x TINYINT DEFAULT 1; DECLARE CONTINUE HANDLER FOR SQLEXCEPTI
+  ok 0
+>>> 4c406945 s1 CREATE PROCEDURE in_default() BEGIN DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SELECT 'handled'; BEGI
+  ok 0
+>>> 8a9d5c5e s1 CREATE PROCEDURE nearest() BEGIN DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SELECT 'outer'; BEGIN DEC
+  ok 0
+>>> 31d796de s1 CREATE PROCEDURE best() BEGIN DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SELECT 'class'; DECLARE CONT
+  ok 0
+>>> b21824ac s1 CREATE PROCEDURE in_handler() BEGIN DECLARE EXIT HANDLER FOR SQLEXCEPTION SELECT 'outer handled'; BE
+  ok 0
+>>> 7b7f0e3d s1 CREATE PROCEDURE named() BEGIN DECLARE dup CONDITION FOR 1062; DECLARE mine CONDITION FOR SQLSTATE '
+  error 1646 HY000 SIGNAL/RESIGNAL can only use a CONDITION defined with SQLSTATE
+>>> da54aa38 s1 CREATE PROCEDURE nf() BEGIN DECLARE x INT DEFAULT 7; DECLARE CONTINUE HANDLER FOR NOT FOUND SELECT '
+  ok 0
+>>> 4b4ef868 s1 CREATE PROCEDURE warn_() BEGIN DECLARE CONTINUE HANDLER FOR SQLWARNING BEGIN GET DIAGNOSTICS @n = NU
+  ok 0
+>>> 356acb3c s1 CREATE PROCEDURE warn_q() BEGIN DECLARE CONTINUE HANDLER FOR SQLWARNING SELECT 'warned'; SELECT CAST
+  ok 0
+>>> 02b62682 s1 CREATE PROCEDURE sig(st CHAR(5)) BEGIN IF st = '1' THEN SIGNAL SQLSTATE '01234' SET MESSAGE_TEXT = '
+  ok 0
+>>> 83d5281e s1 CREATE PROCEDURE resig(n INT) BEGIN DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN IF n = 1 THEN RESIGN
+  ok 0
+>>> e53ba001 s1 CREATE PROCEDURE no_handler() RESIGNAL
+  ok 0
+>>> a6133c24 s1 CREATE PROCEDURE diag() BEGIN DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN GET STACKED DIAGNOSTICS CO
+  ok 0
+>>> 915e45bd s1 CREATE PROCEDURE rolls() BEGIN DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN ROLLBACK; SELECT 'rolled 
+  ok 0
+>>> 3542b810 s1 CREATE PROCEDURE fetches() BEGIN DECLARE done INT DEFAULT FALSE; DECLARE i, a INT; DECLARE c CURSOR 
+  ok 0
+>>> 0cd2a9ba s1 CREATE PROCEDURE deep() BEGIN CALL sig('3'); SELECT 'not here'; END
+  ok 0
+>>> 46c329db s1 CREATE PROCEDURE deep2() BEGIN DECLARE CONTINUE HANDLER FOR SQLSTATE '45000' SELECT 'caught from bel
+  ok 0
+>>> 1dfe36d4 s1 CREATE PROCEDURE leaves() BEGIN a: LOOP BEGIN DECLARE CONTINUE HANDLER FOR SQLEXCEPTION LEAVE a; INS
+  error 1308 42000 LEAVE with no matching label: a
+>>> 9062b700 s1 CREATE PROCEDURE dup_handler() BEGIN DECLARE CONTINUE HANDLER FOR 1062 SELECT 1; DECLARE CONTINUE HA
+  error 1413 42000 Duplicate handler declared in the same block
+>>> ae9ad2d6 s1 CREATE PROCEDURE ok_handler() BEGIN DECLARE x INT DEFAULT 0; DECLARE CONTINUE HANDLER FOR SQLEXCEPTI
+  ok 0
+>>> c15b99ff s1 CREATE FUNCTION fh(k INT) RETURNS VARCHAR(20) BEGIN DECLARE EXIT HANDLER FOR SQLEXCEPTION RETURN 'ca
+  ok 0
+>>> 1e881c0d s1 CREATE FUNCTION fs() RETURNS INT BEGIN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'from f'; RETURN 1
+  ok 0
+>>> ad12b9ec s1 CREATE FUNCTION fnf() RETURNS INT BEGIN DECLARE x INT; SELECT a INTO x FROM t WHERE id = 12345; RETU
+  ok 0
+>>> 457d086f s1 CALL cont()
+# handled var_string(28,31) charset 255 not_null
+# after var_string(20,31) charset 255 not_null
+  = handled
+  handled
+  rows 1
+  = after
+  after
+  rows 1
+  ok 0
+>>> 06654efe s1 CALL exit_()
+# handled var_string(28,31) charset 255 not_null
+# outside var_string(28,31) charset 255 not_null
+  = handled
+  handled
+  rows 1
+  = outside
+  outside
+  rows 1
+  ok 0
+>>> c2bc4ca8 s1 CALL in_if()
+# handled var_string(28,31) charset 255 not_null
+# after if var_string(32,31) charset 255 not_null
+  = handled
+  handled
+  rows 1
+  = after if
+  after if
+  rows 1
+  ok 0
+>>> 6c312fce s1 CALL in_while()
+# i long(11) charset 63
+  = i
+  1
+  rows 1
+  ok 0
+>>> 89f03cf3 s1 CALL in_case()
+# handled var_string(28,31) charset 255 not_null
+# after case var_string(40,31) charset 255 not_null
+  = handled
+  handled
+  rows 1
+  = after case
+  after case
+  rows 1
+  ok 0
+>>> 5b6a5f3b s1 CALL no_case()
+# handled var_string(28,31) charset 255 not_null
+# after case var_string(40,31) charset 255 not_null
+  = handled
+  handled
+  rows 1
+  = after case
+  after case
+  rows 1
+  ok 0
+>>> 946dfcd7 s1 CALL in_set()
+# handled var_string(28,31) charset 255 not_null
+# x tiny(4) charset 63
+  = handled
+  handled
+  rows 1
+  = x
+  \N
+  rows 1
+  ok 0
+>>> 1d024d0e s1 CALL in_default()
+# handled var_string(28,31) charset 255 not_null
+# x long(11) charset 63
+# after var_string(20,31) charset 255 not_null
+  = handled
+  handled
+  rows 1
+  = x
+  \N
+  rows 1
+  = after
+  after
+  rows 1
+  ok 0
+>>> 33e751c1 s1 CALL nearest()
+# outer var_string(20,31) charset 255 not_null
+# inner var_string(20,31) charset 255 not_null
+  = outer
+  outer
+  rows 1
+  = inner
+  inner
+  rows 1
+  ok 0
+>>> e2908445 s1 CALL best()
+# code var_string(16,31) charset 255 not_null
+# class var_string(20,31) charset 255 not_null
+  = code
+  code
+  rows 1
+  = class
+  class
+  rows 1
+  ok 0
+>>> 2f40dac3 s1 CALL in_handler()
+# first var_string(20,31) charset 255 not_null
+# outer handled var_string(52,31) charset 255 not_null
+  = first
+  first
+  rows 1
+  = outer handled
+  outer handled
+  rows 1
+  ok 0
+>>> b081e0fe s1 CALL named()
+  error 1305 42000 PROCEDURE test.named does not exist
+>>> 871a622b s1 CALL nf()
+# nf var_string(8,31) charset 255 not_null
+# x long(11) charset 63
+  = nf | x
+  nf | 7
+  rows 1
+  ok 0
+>>> 16db126a s1 CALL warn_()
+# warned var_string(24,31) charset 255 not_null
+# @n longlong(21) charset 63 unsigned binary
+# @c longlong(21) charset 63 unsigned binary
+# @m long_blob(201326580,31) charset 255
+# warned var_string(24,31) charset 255 not_null
+# @n longlong(21) charset 63 unsigned binary
+# @c longlong(21) charset 63 unsigned binary
+# @m long_blob(201326580,31) charset 255
+# end var_string(12,31) charset 255 not_null
+  = warned | @n | @c | @m
+  warned | 1 | 1292 | Truncated incorrect INTEGER value: '12x'
+  rows 1
+  = warned | @n | @c | @m
+  warned | 2 | 1292 | Truncated incorrect INTEGER value: '1a'
+  rows 1
+  = end
+  end
+  rows 1
+  ok 0
+>>> 5efdd167 s1 CALL warn_q()
+# CAST('12x' AS SIGNED) longlong(21) charset 63 not_null binary
+# warned var_string(24,31) charset 255 not_null
+# end var_string(12,31) charset 255 not_null
+  = CAST('12x' AS SIGNED)
+  12
+  rows 1
+  = warned
+  warned
+  rows 1
+  = end
+  end
+  rows 1
+  ok 0
+>>> ae86b498 s1 CALL sig('0')
+# went on var_string(28,31) charset 255 not_null
+  = went on
+  went on
+  rows 1
+  ok 0
+>>> 03874afb s1 CALL sig('1')
+# went on var_string(28,31) charset 255 not_null
+  = went on
+  went on
+  rows 1
+  ok 0
+>>> 3cb81a32 s1 CALL sig('2')
+  error 1643 02345 Unhandled user-defined not found condition
+>>> b8ffdf35 s1 CALL sig('3')
+  error 1644 45000 Unhandled user-defined exception condition
+>>> f4ad8af4 s1 CALL sig('4')
+  error 1062 23000 twice
+>>> 835a2a97 s1 CALL sig('5')
+  error 1231 42000 Variable 'MESSAGE_TEXT' can't be set to the value of 'NULL'
+>>> af2469ae s1 CALL sig('6')
+  error 1231 42000 Variable 'MYSQL_ERRNO' can't be set to the value of '0'
+>>> 408258c9 s1 CALL resig(0)
+# swallowed var_string(36,31) charset 255 not_null
+  = swallowed
+  swallowed
+  rows 1
+  ok 0
+>>> b2e09a24 s1 CALL resig(1)
+  error 1146 42S02 Table 'test.nope' doesn't exist
+>>> 91be7397 s1 CALL resig(2)
+  error 1146 42S02 other words
+>>> aa707952 s1 CALL resig(3)
+  error 77 45001 another
+>>> 58b15776 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Error | 1146 | Table 'test.nope' doesn't exist
+  Error | 77 | another
+  rows 2
+>>> 35f2e88b s1 CALL no_handler()
+  error 1645 0K000 RESIGNAL when handler not active
+>>> 88729128 s1 CALL diag()
+# @a long_blob(201326580,31) charset 255
+# @b long_blob(201326580,31) charset 255
+# @c longlong(21) charset 63 unsigned binary
+# @d long_blob(201326580,31) charset 255
+# @e long_blob(201326580,31) charset 255
+# @f long_blob(201326580,31) charset 255
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+# @r longlong(21) charset 63 binary
+# @n longlong(21) charset 63 unsigned binary
+  = @a | @b | @c | @d | @e | @f
+  42S02 | Table 'test.nope' doesn't exist | 1146 | ISO 9075 | ISO 9075 | 
+  rows 1
+  = Level | Code | Message
+  Error | 1758 | Invalid condition number
+  rows 1
+  = @r | @n
+  -1 | 1
+  rows 1
+  ok 0
+>>> 9f938ecf s1 CALL rolls()
+# rolled back var_string(44,31) charset 255 not_null
+  = rolled back
+  rolled back
+  rows 1
+  ok 0
+>>> bc3cac8b s1 CALL fetches()
+# w var_string(800) charset 255 from test.l
+  = w
+  1:1
+  rows 1
+  ok 0
+>>> c4917b2d s1 CALL deep()
+  error 1644 45000 Unhandled user-defined exception condition
+>>> 091fda1b s1 CALL deep2()
+# caught from below var_string(68,31) charset 255 not_null
+# here var_string(16,31) charset 255 not_null
+  = caught from below
+  caught from below
+  rows 1
+  = here
+  here
+  rows 1
+  ok 0
+>>> b94cab4b s1 CALL leaves()
+  error 1305 42000 PROCEDURE test.leaves does not exist
+>>> a8da65d2 s1 CALL ok_handler()
+# x long(11) charset 63
+  = x
+  10
+  rows 1
+  ok 0
+>>> 38ce51f2 s1 SELECT fh(200), fh(200)
+# fh(200) var_string(80) charset 255
+# fh(200) var_string(80) charset 255
+  = fh(200) | fh(200)
+  stored | caught
+  rows 1
+>>> 76c9c2a4 s1 SELECT fs()
+# fs() long(11) charset 63
+  = fs()
+  error 1644 45000 from f
+>>> 1a8e2f55 s1 SELECT fnf()
+# fnf() long(11) charset 63
+  = fnf()
+  \N
+  rows 1
+>>> 744b24d5 s1 SELECT id FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  200
+  rows 2
+>>> 856e54cf s1 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'outside'
+  error 1644 45000 outside
+>>> cca5711c s1 SIGNAL SQLSTATE '01000' SET MESSAGE_TEXT = 'a warning', MYSQL_ERRNO = 1000
+  ok 0
+  warning 1000 a warning
+>>> ab6ef106 s1 SELECT * FROM nope
+  error 1146 42S02 Table 'test.nope' doesn't exist
+>>> 1d5760b5 s1 GET DIAGNOSTICS CONDITION 1 @s = RETURNED_SQLSTATE, @m = MESSAGE_TEXT, @e = MYSQL_ERRNO
+  ok 0
+>>> 749904a5 s1 SELECT @s, @m, @e
+# @s long_blob(201326580,31) charset 255
+# @m long_blob(201326580,31) charset 255
+# @e longlong(21) charset 63 unsigned binary
+  = @s | @m | @e
+  42S02 | Table 'test.nope' doesn't exist | 1146
+  rows 1
+>>> b7d52613 s1 SELECT a, id INTO @x, @y FROM t WHERE id = 1
+  ok 1
+>>> ee737be3 s1 SELECT @x, @y
+# @x longlong(21) charset 63 binary
+# @y longlong(21) charset 63 binary
+  = @x | @y
+  1 | 1
+  rows 1
+>>> 69d1d14d s1 SELECT a INTO @x FROM t WHERE id = 98765
+  ok 0
+  warning 1329 No data - zero rows fetched, selected, or processed
+>>> cb480a1c s1 SELECT @x
+# @x longlong(21) charset 63 binary
+  = @x
+  1
+  rows 1
+>>> dcf7acd3 s1 SELECT a INTO @x FROM t
+  error 1172 42000 Result consisted of more than one row
+>>> d1dd7808 s1 SELECT a, id INTO @x FROM t WHERE id = 1
+  error 1222 21000 The used SELECT statements have a different number of columns

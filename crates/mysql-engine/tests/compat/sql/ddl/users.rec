@@ -1,0 +1,85 @@
+>>> 3c361d81 s1 CREATE USER 'bob'@'%' IDENTIFIED BY 'secret'
+  ok 0
+>>> 6c75cc93 s1 CREATE USER 'bob'@'%'
+  error 1396 HY000 Operation CREATE USER failed for 'bob'@'%'
+>>> eaef75b3 s1 SHOW GRANTS FOR 'bob'@'%'
+# Grants for bob@% var_string(4096,31) charset 255 not_null
+  = Grants for bob@%
+  GRANT USAGE ON *.* TO `bob`@`%`
+  rows 1
+>>> bb7cde14 s1 CREATE TABLE t (id INT PRIMARY KEY, a INT)
+  ok 0
+>>> b4e36ead s1 GRANT SELECT, INSERT ON test.* TO 'bob'@'%'
+  ok 0
+>>> b8619c2d s1 GRANT UPDATE (a) ON test.t TO 'bob'@'%'
+  ok 0
+>>> e9ef7420 s1 SHOW GRANTS FOR 'bob'@'%'
+# Grants for bob@% var_string(4096,31) charset 255 not_null
+  = Grants for bob@%
+  GRANT USAGE ON *.* TO `bob`@`%`
+  GRANT SELECT, INSERT ON `test`.* TO `bob`@`%`
+  GRANT UPDATE (`a`) ON `test`.`t` TO `bob`@`%`
+  rows 3
+>>> c673f8b6 s1 CREATE ROLE r
+  ok 0
+>>> e564fdb5 s1 GRANT ALL ON test.* TO r
+  ok 0
+>>> d2edf459 s1 GRANT r TO 'bob'@'%' WITH ADMIN OPTION
+  ok 0
+>>> ecef78d9 s1 SHOW GRANTS FOR 'bob'@'%'
+# Grants for bob@% var_string(4096,31) charset 255 not_null
+  = Grants for bob@%
+  GRANT USAGE ON *.* TO `bob`@`%`
+  GRANT SELECT, INSERT ON `test`.* TO `bob`@`%`
+  GRANT UPDATE (`a`) ON `test`.`t` TO `bob`@`%`
+  GRANT `r`@`%` TO `bob`@`%` WITH ADMIN OPTION
+  rows 4
+>>> 0fab9ef9 s1 SHOW GRANTS FOR 'bob'@'%' USING r
+# Grants for bob@% var_string(4096,31) charset 255 not_null
+  = Grants for bob@%
+  GRANT USAGE ON *.* TO `bob`@`%`
+  GRANT ALL PRIVILEGES ON `test`.* TO `bob`@`%`
+  GRANT UPDATE (`a`) ON `test`.`t` TO `bob`@`%`
+  GRANT `r`@`%` TO `bob`@`%` WITH ADMIN OPTION
+  rows 4
+>>> c13e4cc0 s1 REVOKE INSERT ON test.* FROM 'bob'@'%'
+  ok 0
+>>> 2415b7ec s1 REVOKE DELETE ON test.t FROM 'bob'@'%'
+  error 1147 42000 There is no such grant defined for user 'bob' on host '%' on table 't'
+>>> af80e90c s1 GRANT SELECT ON test.* TO 'nobody'@'%'
+  error 1410 42000 You are not allowed to create a user with GRANT
+>>> b497781a s1 GRANT NOPE ON *.* TO 'bob'@'%'
+  error 1149 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use
+>>> d306103b s1 ALTER USER 'bob'@'%' ACCOUNT LOCK
+  ok 0
+>>> b9bc2249 s1 SELECT user, host, plugin, account_locked FROM mysql.user WHERE user = 'bob'
+# user string(128) charset 255 not_null pri_key binary part_key from mysql.user (user.User)
+# host string(1020) charset 255 not_null pri_key part_key from mysql.user (user.Host)
+# plugin string(256) charset 255 not_null binary from mysql.user
+# account_locked string(4) charset 255 not_null enum from mysql.user
+  = user | host | plugin | account_locked
+  bob | % | caching_sha2_password | Y
+  rows 1
+>>> 1e42d961 s1 SELECT * FROM information_schema.schema_privileges WHERE grantee LIKE '%bob%'
+# GRANTEE var_string(1168) charset 255 not_null
+# TABLE_CATALOG var_string(2048) charset 255 not_null
+# TABLE_SCHEMA var_string(256) charset 255 not_null
+# PRIVILEGE_TYPE var_string(256) charset 255 not_null
+# IS_GRANTABLE var_string(12) charset 255 not_null
+  = GRANTEE | TABLE_CATALOG | TABLE_SCHEMA | PRIVILEGE_TYPE | IS_GRANTABLE
+  'bob'@'%' | def | test | SELECT | NO
+  rows 1
+>>> cce14dc9 s1 SELECT * FROM information_schema.user_privileges WHERE grantee LIKE '%bob%'
+# GRANTEE var_string(1168) charset 255 not_null
+# TABLE_CATALOG var_string(2048) charset 255 not_null
+# PRIVILEGE_TYPE var_string(256) charset 255 not_null
+# IS_GRANTABLE var_string(12) charset 255 not_null
+  = GRANTEE | TABLE_CATALOG | PRIVILEGE_TYPE | IS_GRANTABLE
+  'bob'@'%' | def | USAGE | NO
+  rows 1
+>>> 91de2506 s1 DROP USER 'bob'@'%', 'nobody'@'%'
+  error 1396 HY000 Operation DROP USER failed for 'nobody'@'%'
+>>> a867332c s1 DROP USER 'bob'@'%'
+  ok 0
+>>> ebef7746 s1 SHOW GRANTS FOR 'bob'@'%'
+  error 1141 42000 There is no such grant defined for user 'bob' on host '%'

@@ -1,0 +1,904 @@
+>>> bdb4d633 s1 CREATE TABLE r (id INT NOT NULL, d DATE, v VARCHAR(10), PRIMARY KEY (id), KEY v (v)) PARTITION BY RA
+  ok 0
+>>> dc5a76dd s1 SHOW CREATE TABLE r
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  r | CREATE TABLE `r` (\n  `id` int NOT NULL,\n  `d` date DEFAULT NULL,\n  `v` varchar(10) DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  KEY `v` (`v`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci\n/*!50100 PARTITION BY RANGE (`id`)\n(PARTITION p0 VALUES LESS THAN (10) COMMENT = 'it\\'s first' ENGINE = InnoDB,\n PARTITION p1 VALUES LESS THAN (20) MAX_ROWS = 5 MIN_ROWS = 1 ENGINE = InnoDB,\n PARTITION `p 2` VALUES LESS THAN (30) ENGINE = InnoDB) */
+  rows 1
+>>> 7c687e4d s1 INSERT INTO r VALUES (1, '2024-01-01', 'a'), (9, NULL, 'b'), (10, NULL, 'a'), (19, NULL, 'c'), (20, 
+  ok 6 Records: 6  Duplicates: 0  Warnings: 0
+>>> 2fdb7cd6 s1 INSERT INTO r VALUES (30, NULL, 'x')
+  error 1526 HY000 Table has no partition for value 30
+>>> 972c8679 s1 INSERT INTO r VALUES (2, NULL, 'x'), (31, NULL, 'x')
+  error 1526 HY000 Table has no partition for value 31
+>>> 0ddf60c4 s1 INSERT IGNORE INTO r VALUES (3, NULL, 'x'), (30, NULL, 'y')
+  ok 1 Records: 2  Duplicates: 1  Warnings: 1
+  warning 1526 Table has no partition for value 30
+>>> 58b15776 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1526 | Table has no partition for value 30
+  rows 1
+>>> 169def40 s1 INSERT INTO r VALUES (10, NULL, 'twice')
+  error 1062 23000 Duplicate entry '10' for key 'r.PRIMARY'
+>>> 90ff6105 s1 INSERT INTO r VALUES (10, NULL, 'twice') ON DUPLICATE KEY UPDATE v = 'again'
+  ok 2
+>>> 40e3a240 s1 REPLACE INTO r VALUES (19, NULL, 'new')
+  ok 2
+>>> 9406bd66 s1 SELECT * FROM r ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.r
+# d date(10) charset 63 binary from test.r
+# v var_string(40) charset 255 multiple_key part_key from test.r
+  = id | d | v
+  1 | 2024-01-01 | a
+  3 | \N | x
+  9 | \N | b
+  10 | \N | again
+  19 | \N | new
+  20 | \N | a
+  29 | \N | \N
+  rows 7
+>>> c0a20f2e s1 SELECT * FROM r ORDER BY id DESC LIMIT 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.r
+# d date(10) charset 63 binary from test.r
+# v var_string(40) charset 255 multiple_key part_key from test.r
+  = id | d | v
+  29 | \N | \N
+  20 | \N | a
+  rows 2
+>>> c3b11fe4 s1 SELECT id FROM r WHERE v = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.r
+  = id
+  1
+  20
+  rows 2
+>>> 1f17458b s1 SELECT * FROM r PARTITION (p0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.r
+# d date(10) charset 63 binary from test.r
+# v var_string(40) charset 255 multiple_key part_key from test.r
+  = id | d | v
+  1 | 2024-01-01 | a
+  3 | \N | x
+  9 | \N | b
+  rows 3
+>>> e993a3a9 s1 SELECT * FROM r PARTITION (nope)
+  error 1735 HY000 Unknown partition 'nope' in table 'r'
+>>> b3095038 s1 SELECT * FROM r PARTITION (p0, `p 2`) x WHERE x.id > 5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.x (r.id)
+# d date(10) charset 63 binary from test.x (r.d)
+# v var_string(40) charset 255 multiple_key part_key from test.x (r.v)
+  = id | d | v
+  9 | \N | b
+  20 | \N | a
+  29 | \N | \N
+  rows 3
+>>> 94f9cd0c s1 SELECT COUNT(*), MIN(id), MAX(id) FROM r WHERE id BETWEEN 9 AND 20
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MIN(id) long(11) charset 63 binary
+# MAX(id) long(11) charset 63 binary
+  = COUNT(*) | MIN(id) | MAX(id)
+  4 | 9 | 20
+  rows 1
+>>> 97443cc0 s1 SELECT * FROM r WHERE id IN (1, 19, 25, 400) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.r
+# d date(10) charset 63 binary from test.r
+# v var_string(40) charset 255 multiple_key part_key from test.r
+  = id | d | v
+  1 | 2024-01-01 | a
+  19 | \N | new
+  rows 2
+>>> 76800f8a s1 SELECT * FROM r WHERE id > 40
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.r
+# d date(10) charset 63 binary from test.r
+# v var_string(40) charset 255 multiple_key part_key from test.r
+  = id | d | v
+  rows 0
+>>> c328ab17 s1 SELECT * FROM r WHERE id = 20
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.r
+# d date(10) charset 63 binary from test.r
+# v var_string(40) charset 255 multiple_key part_key from test.r
+  = id | d | v
+  20 | \N | a
+  rows 1
+>>> 8d586414 s1 SELECT a.id, b.id FROM r a JOIN r b ON b.id = a.id + 10 ORDER BY a.id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a (r.id)
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b (r.id)
+  = id | id
+  9 | 19
+  10 | 20
+  19 | 29
+  rows 3
+>>> 227970cf s1 SELECT a.id, b.id FROM r a LEFT JOIN r PARTITION (p1) b ON b.id = a.id ORDER BY a.id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a (r.id)
+# id long(11) charset 63 pri_key no_default_value part_key from test.b (r.id)
+  = id | id
+  1 | \N
+  3 | \N
+  9 | \N
+  10 | 10
+  19 | 19
+  20 | \N
+  29 | \N
+  rows 7
+>>> 6bb855c9 s1 SELECT * FROM r WHERE id = (SELECT MAX(id) FROM r PARTITION (p0))
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.r
+# d date(10) charset 63 binary from test.r
+# v var_string(40) charset 255 multiple_key part_key from test.r
+  = id | d | v
+  9 | \N | b
+  rows 1
+>>> e2277af5 s1 UPDATE r SET id = id + 1 WHERE id = 19
+  error 1062 23000 Duplicate entry '20' for key 'r.PRIMARY'
+>>> 2015000c s1 UPDATE r SET id = 25 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> f1bf5c55 s1 UPDATE r SET id = 99 WHERE id = 9
+  error 1526 HY000 Table has no partition for value 99
+>>> b412c795 s1 UPDATE IGNORE r SET id = 99 WHERE id = 9
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1526 Table has no partition for value 99
+>>> c794be11 s1 UPDATE r PARTITION (p0) SET v = 'p0'
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 50d98d3d s1 UPDATE r PARTITION (p0) SET id = 12 WHERE id = 3
+  error 1748 HY000 Found a row not matching the given partition set
+>>> 16a9e717 s1 INSERT INTO r PARTITION (p0) VALUES (4, NULL, 'in')
+  ok 1
+>>> aa2d5949 s1 INSERT INTO r PARTITION (p0) VALUES (14, NULL, 'out')
+  error 1748 HY000 Found a row not matching the given partition set
+>>> dc551290 s1 DELETE FROM r PARTITION (`p 2`) WHERE v IS NULL
+  ok 1
+>>> 28e4c3cb s1 DELETE FROM r WHERE id = 10
+  ok 1
+>>> 9506bef9 s1 SELECT * FROM r ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.r
+# d date(10) charset 63 binary from test.r
+# v var_string(40) charset 255 multiple_key part_key from test.r
+  = id | d | v
+  3 | \N | p0
+  4 | \N | in
+  9 | \N | p0
+  19 | \N | new
+  20 | \N | a
+  25 | 2024-01-01 | a
+  rows 6
+>>> 8fe18ce5 s1 SELECT partition_name, partition_ordinal_position, partition_method, partition_expression, partition
+# PARTITION_NAME var_string(256) charset 255 no_default_value
+# PARTITION_ORDINAL_POSITION long(6) charset 63 unsigned
+# PARTITION_METHOD var_string(52) charset 255
+# PARTITION_EXPRESSION var_string(8192) charset 255 binary
+# PARTITION_DESCRIPTION blob(262140) charset 255 blob binary
+# PARTITION_COMMENT blob(24576) charset 255 not_null blob binary
+# NODEGROUP var_string(1024) charset 255
+  = PARTITION_NAME | PARTITION_ORDINAL_POSITION | PARTITION_METHOD | PARTITION_EXPRESSION | PARTITION_DESCRIPTION | PARTITION_COMMENT | NODEGROUP
+  p0 | 1 | RANGE | `id` | 10 | it's first | default
+  p1 | 2 | RANGE | `id` | 20 |  | default
+  p 2 | 3 | RANGE | `id` | 30 |  | default
+  rows 3
+>>> 0ebbbcdc s1 SHOW COLUMNS FROM r
+# Field var_string(256) charset 255
+# Type blob(67108860) charset 255 not_null blob binary no_default_value
+# Null var_string(12) charset 255 not_null
+# Key string(12) charset 255 not_null binary enum no_default_value
+# Default blob(262140) charset 255 blob binary
+# Extra var_string(1024) charset 255
+  = Field | Type | Null | Key | Default | Extra
+  id | int | NO | PRI | \N | 
+  d | date | YES |  | \N | 
+  v | varchar(10) | YES | MUL | \N | 
+  rows 3
+>>> 2742eaf4 s1 SELECT index_name, seq_in_index, column_name, non_unique FROM information_schema.statistics WHERE ta
+# INDEX_NAME var_string(256) charset 255
+# SEQ_IN_INDEX long(10) charset 63 not_null unsigned no_default_value
+# COLUMN_NAME var_string(256) charset 255
+# NON_UNIQUE long(2) charset 63 not_null
+  = INDEX_NAME | SEQ_IN_INDEX | COLUMN_NAME | NON_UNIQUE
+  PRIMARY | 1 | id | 0
+  v | 1 | v | 1
+  rows 2
+>>> a58bfa6d s1 SELECT column_name, ordinal_position FROM information_schema.columns WHERE table_name = 'r' ORDER BY
+# COLUMN_NAME var_string(256) charset 255
+# ORDINAL_POSITION long(10) charset 63 not_null unsigned no_default_value
+  = COLUMN_NAME | ORDINAL_POSITION
+  id | 1
+  d | 2
+  v | 3
+  rows 3
+>>> b8cedd96 s1 SELECT create_options FROM information_schema.tables WHERE table_name = 'r'
+# CREATE_OPTIONS var_string(1024,31) charset 255
+  = CREATE_OPTIONS
+  partitioned
+  rows 1
+>>> 6e559ddd s1 ALTER TABLE r ADD COLUMN n INT DEFAULT 7, ADD KEY d (d)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 9206ba40 s1 SELECT * FROM r ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.r
+# d date(10) charset 63 multiple_key binary part_key from test.r
+# v var_string(40) charset 255 multiple_key part_key from test.r
+# n long(11) charset 63 from test.r
+  = id | d | v | n
+  3 | \N | p0 | 7
+  4 | \N | in | 7
+  9 | \N | p0 | 7
+  19 | \N | new | 7
+  20 | \N | a | 7
+  25 | 2024-01-01 | a | 7
+  rows 6
+>>> d3c9a026 s1 ALTER TABLE r ADD UNIQUE u (v)
+  error 1503 HY000 A UNIQUE INDEX must include all columns in the table's partitioning function (prefixed columns are not considered).
+>>> a50c9579 s1 ALTER TABLE r ADD UNIQUE u (v, id)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 92935f58 s1 ALTER TABLE r DROP COLUMN id
+  error 3855 HY000 Column 'id' has a partitioning function dependency and cannot be dropped or renamed.
+>>> f5b13f1c s1 ALTER TABLE r RENAME COLUMN id TO x
+  error 3855 HY000 Column 'id' has a partitioning function dependency and cannot be dropped or renamed.
+>>> 881576d6 s1 ALTER TABLE r MODIFY id BIGINT NOT NULL
+  ok 6 Records: 6  Duplicates: 0  Warnings: 0
+>>> aafb43ec s1 CREATE INDEX n ON r (n)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 5ed075fe s1 DROP INDEX n ON r
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 05f6c73e s1 ALTER TABLE r ADD FOREIGN KEY (id) REFERENCES r (id)
+  error 1506 HY000 Foreign keys are not yet supported in conjunction with partitioning
+>>> 66020218 s1 ALTER TABLE r ADD FULLTEXT (v)
+  error 1214 HY000 The used table type doesn't support FULLTEXT indexes
+>>> c256cd55 s1 ALTER TABLE r ADD PARTITION (PARTITION p3 VALUES LESS THAN (25))
+  error 1493 HY000 VALUES LESS THAN value must be strictly increasing for each partition
+>>> 28913be3 s1 ALTER TABLE r ADD PARTITION (PARTITION p1 VALUES LESS THAN (50))
+  error 1517 HY000 Duplicate partition name p1
+>>> 478f0f40 s1 ALTER TABLE r ADD PARTITION (PARTITION p3 VALUES LESS THAN (50), PARTITION p4 VALUES LESS THAN MAXVA
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> e142dad4 s1 ALTER TABLE r ADD PARTITION (PARTITION p5 VALUES LESS THAN (60))
+  error 1481 HY000 MAXVALUE can only be used in last partition definition
+>>> 0c8327c4 s1 INSERT INTO r (id, v) VALUES (45, 'new'), (1000, 'far')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 8e9ca542 s1 SELECT id FROM r PARTITION (p4)
+# id longlong(20) charset 63 not_null pri_key no_default_value part_key from test.r
+  = id
+  1000
+  rows 1
+>>> d039a507 s1 ALTER TABLE r REORGANIZE PARTITION p0, p1 INTO (PARTITION a VALUES LESS THAN (4), PARTITION b VALUES
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> cf37a0bf s1 SELECT id FROM r PARTITION (a) ORDER BY id
+# id longlong(20) charset 63 not_null pri_key no_default_value part_key from test.r
+  = id
+  3
+  rows 1
+>>> fc0962f0 s1 SELECT id FROM r PARTITION (b) ORDER BY id
+# id longlong(20) charset 63 not_null pri_key no_default_value part_key from test.r
+  = id
+  4
+  9
+  19
+  rows 3
+>>> 7a032833 s1 ALTER TABLE r REORGANIZE PARTITION a, b INTO (PARTITION c VALUES LESS THAN (21))
+  error 1520 HY000 Reorganize of range partitions cannot change total ranges except for last partition where it can extend the range
+>>> 5a675ab0 s1 ALTER TABLE r REORGANIZE PARTITION a, p3 INTO (PARTITION c VALUES LESS THAN (50))
+  error 1519 HY000 When reorganizing a set of partitions they must be in consecutive order
+>>> 7d28b89e s1 ALTER TABLE r REORGANIZE PARTITION nope INTO (PARTITION c VALUES LESS THAN (50))
+  error 1507 HY000 Error in list of partitions to REORGANIZE
+>>> af0e3e9b s1 ALTER TABLE r DROP PARTITION b, p4
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 005ade4f s1 ALTER TABLE r DROP PARTITION nope
+  error 1507 HY000 Error in list of partitions to DROP
+>>> c39cfcdf s1 SELECT id FROM r ORDER BY id
+# id longlong(20) charset 63 not_null pri_key no_default_value part_key from test.r
+  = id
+  3
+  20
+  25
+  45
+  rows 4
+>>> db32fbcf s1 ALTER TABLE r TRUNCATE PARTITION p3
+  ok 0
+>>> 24f98a6a s1 ALTER TABLE r TRUNCATE PARTITION nope
+  error 1735 HY000 Unknown partition 'nope' in table 'r'
+>>> c29cfb4c s1 SELECT id FROM r ORDER BY id
+# id longlong(20) charset 63 not_null pri_key no_default_value part_key from test.r
+  = id
+  3
+  20
+  25
+  rows 3
+>>> db5a754a s1 SHOW CREATE TABLE r
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  r | CREATE TABLE `r` (\n  `id` bigint NOT NULL,\n  `d` date DEFAULT NULL,\n  `v` varchar(10) DEFAULT NULL,\n  `n` int DEFAULT '7',\n  PRIMARY KEY (`id`),\n  UNIQUE KEY `u` (`v`,`id`),\n  KEY `v` (`v`),\n  KEY `d` (`d`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci\n/*!50100 PARTITION BY RANGE (`id`)\n(PARTITION a VALUES LESS THAN (4) ENGINE = InnoDB,\n PARTITION `p 2` VALUES LESS THAN (30) ENGINE = InnoDB,\n PARTITION p3 VALUES LESS THAN (50) ENGINE = InnoDB) */
+  rows 1
+>>> 6bdbb8f8 s1 ALTER TABLE r COALESCE PARTITION 1
+  error 1509 HY000 COALESCE PARTITION can only be used on HASH/KEY partitions
+>>> 077b7508 s1 ALTER TABLE r ADD PARTITION PARTITIONS 2
+  error 1492 HY000 For RANGE partitions each partition must be defined
+>>> c095699f s1 ALTER TABLE r CHECK PARTITION a
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.r | check | status | OK
+  rows 1
+>>> 8da75f2f s1 ALTER TABLE r ANALYZE PARTITION ALL
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.r | analyze | status | OK
+  rows 1
+>>> 5851d464 s1 ALTER TABLE r OPTIMIZE PARTITION a
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.r | optimize | note | Table does not support optimize on partitions. All partitions will be rebuilt and analyzed.
+  test.r | optimize | status | OK
+  rows 2
+>>> 6ef04c7c s1 ALTER TABLE r CHECK PARTITION nope
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.r | check | Error | Error in list of partitions to test.r
+  test.r | check | status | Operation failed
+  rows 2
+>>> 54cfc288 s1 ALTER TABLE r REBUILD PARTITION a
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 2dcdf911 s1 ALTER TABLE r DROP PARTITION a, `p 2`, p3
+  error 1508 HY000 Cannot remove all partitions, use DROP TABLE instead
+>>> 789e7051 s1 CREATE TABLE r2 LIKE r
+  ok 0
+>>> fc67e0cd s1 SHOW CREATE TABLE r2
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  r2 | CREATE TABLE `r2` (\n  `id` bigint NOT NULL,\n  `d` date DEFAULT NULL,\n  `v` varchar(10) DEFAULT NULL,\n  `n` int DEFAULT '7',\n  PRIMARY KEY (`id`),\n  UNIQUE KEY `u` (`v`,`id`),\n  KEY `v` (`v`),\n  KEY `d` (`d`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci\n/*!50100 PARTITION BY RANGE (`id`)\n(PARTITION a VALUES LESS THAN (4) ENGINE = InnoDB,\n PARTITION `p 2` VALUES LESS THAN (30) ENGINE = InnoDB,\n PARTITION p3 VALUES LESS THAN (50) ENGINE = InnoDB) */
+  rows 1
+>>> 45260170 s1 TRUNCATE TABLE r
+  ok 0
+>>> 39457e66 s1 SELECT COUNT(*) FROM r
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> fd9180b0 s1 ALTER TABLE r REMOVE PARTITIONING
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> fe918243 s1 ALTER TABLE r REMOVE PARTITIONING
+  error 1505 HY000 Partition management on a not partitioned table is not possible
+>>> da5a73b7 s1 SHOW CREATE TABLE r
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  r | CREATE TABLE `r` (\n  `id` bigint NOT NULL,\n  `d` date DEFAULT NULL,\n  `v` varchar(10) DEFAULT NULL,\n  `n` int DEFAULT '7',\n  PRIMARY KEY (`id`),\n  UNIQUE KEY `u` (`v`,`id`),\n  KEY `v` (`v`),\n  KEY `d` (`d`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 399ad680 s1 SELECT * FROM r PARTITION (a)
+  error 1747 HY000 PARTITION () clause on non partitioned table
+>>> 8be6cf56 s1 ALTER TABLE r DROP PARTITION a
+  error 1505 HY000 Partition management on a not partitioned table is not possible
+>>> 9fc77333 s1 CREATE TABLE h (a INT, b INT) PARTITION BY HASH (a) PARTITIONS 3
+  ok 0
+>>> 238fdc2f s1 SHOW CREATE TABLE h
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  h | CREATE TABLE `h` (\n  `a` int DEFAULT NULL,\n  `b` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci\n/*!50100 PARTITION BY HASH (`a`)\nPARTITIONS 3 */
+  rows 1
+>>> ec9615a1 s1 INSERT INTO h VALUES (0, 1), (1, 1), (2, 1), (3, 1), (-1, 1), (-2, 1), (-4, 1), (NULL, 1), (5, 1)
+  ok 9 Records: 9  Duplicates: 0  Warnings: 0
+>>> 1d19952c s1 SELECT a FROM h PARTITION (p0) ORDER BY a
+# a long(11) charset 63 from test.h
+  = a
+  0
+  3
+  rows 2
+>>> 3707a88b s1 SELECT a FROM h PARTITION (p1) ORDER BY a
+# a long(11) charset 63 from test.h
+  = a
+  -4
+  -1
+  1
+  rows 3
+>>> d54f19b2 s1 SELECT a FROM h PARTITION (p2) ORDER BY a
+# a long(11) charset 63 from test.h
+  = a
+  \N
+  -2
+  2
+  5
+  rows 4
+>>> 011a01b8 s1 UPDATE h SET a = a + 1
+  ok 8 Rows matched: 9  Changed: 8  Warnings: 0
+>>> 1e1996bf s1 SELECT a FROM h PARTITION (p0) ORDER BY a
+# a long(11) charset 63 from test.h
+  = a
+  -3
+  0
+  3
+  6
+  rows 4
+>>> 01af8ae8 s1 SELECT a FROM h WHERE a = 6
+# a long(11) charset 63 from test.h
+  = a
+  6
+  rows 1
+>>> 443feaf4 s1 SELECT a FROM h WHERE a IS NULL
+# a long(11) charset 63 from test.h
+  = a
+  \N
+  rows 1
+>>> a923c7f7 s1 SELECT a FROM h WHERE a <=> NULL
+# a long(11) charset 63 from test.h
+  = a
+  \N
+  rows 1
+>>> c807c90e s1 ALTER TABLE h ADD PARTITION PARTITIONS 2
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 13f889a0 s1 SELECT a FROM h PARTITION (p4) ORDER BY a
+# a long(11) charset 63 from test.h
+  = a
+  4
+  rows 1
+>>> b022dcbc s1 ALTER TABLE h COALESCE PARTITION 3
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 3607a6f8 s1 SELECT a FROM h PARTITION (p1) ORDER BY a
+# a long(11) charset 63 from test.h
+  = a
+  -3
+  -1
+  1
+  3
+  rows 4
+>>> 2f09f4c7 s1 ALTER TABLE h COALESCE PARTITION 2
+  error 1508 HY000 Cannot remove all partitions, use DROP TABLE instead
+>>> 173005d9 s1 ALTER TABLE h DROP PARTITION p0
+  error 1512 HY000 DROP PARTITION can only be used on RANGE/LIST partitions
+>>> 03dd245b s1 ALTER TABLE h PARTITION BY LINEAR HASH (a) PARTITIONS 6
+  ok 9 Records: 9  Duplicates: 0  Warnings: 0
+>>> d64f1b45 s1 SELECT a FROM h PARTITION (p2) ORDER BY a
+# a long(11) charset 63 from test.h
+  = a
+  2
+  6
+  rows 2
+>>> 10d51b4f s1 SELECT a FROM h PARTITION (p5) ORDER BY a
+# a long(11) charset 63 from test.h
+  = a
+  -3
+  rows 1
+>>> 21b78118 s1 SELECT COUNT(*) FROM h
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  9
+  rows 1
+>>> 228fda9c s1 SHOW CREATE TABLE h
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  h | CREATE TABLE `h` (\n  `a` int DEFAULT NULL,\n  `b` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci\n/*!50100 PARTITION BY LINEAR HASH (`a`)\nPARTITIONS 6 */
+  rows 1
+>>> bfc66438 s1 SELECT partition_name, partition_method, partition_expression, partition_description FROM informatio
+# PARTITION_NAME var_string(256) charset 255 no_default_value
+# PARTITION_METHOD var_string(52) charset 255
+# PARTITION_EXPRESSION var_string(8192) charset 255 binary
+# PARTITION_DESCRIPTION blob(262140) charset 255 blob binary
+  = PARTITION_NAME | PARTITION_METHOD | PARTITION_EXPRESSION | PARTITION_DESCRIPTION
+  p0 | LINEAR HASH | `a` | \N
+  p1 | LINEAR HASH | `a` | \N
+  p2 | LINEAR HASH | `a` | \N
+  p3 | LINEAR HASH | `a` | \N
+  p4 | LINEAR HASH | `a` | \N
+  p5 | LINEAR HASH | `a` | \N
+  rows 6
+>>> 88b41dae s1 CREATE TABLE h2 (id INT AUTO_INCREMENT PRIMARY KEY, x INT) PARTITION BY HASH (id + 1) PARTITIONS 4
+  ok 0
+>>> a0088592 s1 INSERT INTO h2 (x) VALUES (1), (2), (3), (4), (5)
+  ok 5 id 1 Records: 5  Duplicates: 0  Warnings: 0
+>>> 70362b82 s1 SELECT * FROM h2 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.h2
+# x long(11) charset 63 from test.h2
+  = id | x
+  1 | 1
+  2 | 2
+  3 | 3
+  4 | 4
+  5 | 5
+  rows 5
+>>> 0aed79f7 s1 SHOW CREATE TABLE h2
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  h2 | CREATE TABLE `h2` (\n  `id` int NOT NULL AUTO_INCREMENT,\n  `x` int DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB AUTO_INCREMENT=6 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci\n/*!50100 PARTITION BY HASH ((`id` + 1))\nPARTITIONS 4 */
+  rows 1
+>>> 31a4ac01 s1 CREATE TABLE k (a VARCHAR(10), b INT, PRIMARY KEY (a, b)) PARTITION BY KEY () PARTITIONS 5
+  ok 0
+>>> f2edfd75 s1 INSERT INTO k VALUES ('x', 1), ('y', 1), ('z', 2), ('X', 2)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> c3e532d4 s1 INSERT INTO k VALUES ('X', 1)
+  error 1062 23000 Duplicate entry 'X-1' for key 'k.PRIMARY'
+>>> 60af009b s1 SELECT * FROM k WHERE a = 'X' ORDER BY b
+# a var_string(40) charset 255 not_null pri_key no_default_value part_key from test.k
+# b long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = a | b
+  x | 1
+  X | 2
+  rows 2
+>>> 9f989663 s1 SELECT * FROM k WHERE a = 'X' AND b = 1
+# a var_string(40) charset 255 not_null pri_key no_default_value part_key from test.k
+# b long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = a | b
+  x | 1
+  rows 1
+>>> de6b9af9 s1 SELECT COUNT(*) FROM k
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  4
+  rows 1
+>>> 22762aba s1 SHOW CREATE TABLE k
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  k | CREATE TABLE `k` (\n  `a` varchar(10) NOT NULL,\n  `b` int NOT NULL,\n  PRIMARY KEY (`a`,`b`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci\n/*!50100 PARTITION BY KEY ()\nPARTITIONS 5 */
+  rows 1
+>>> 394edf42 s1 ALTER TABLE k ADD PARTITION PARTITIONS 3
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 4805c503 s1 SELECT * FROM k ORDER BY a, b
+# a var_string(40) charset 255 not_null pri_key no_default_value part_key from test.k
+# b long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = a | b
+  x | 1
+  X | 2
+  y | 1
+  z | 2
+  rows 4
+>>> b2f66258 s1 CREATE TABLE k2 (a INT, b TEXT) PARTITION BY LINEAR KEY (a) PARTITIONS 3
+  ok 0
+>>> 9e438208 s1 SHOW CREATE TABLE k2
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  k2 | CREATE TABLE `k2` (\n  `a` int DEFAULT NULL,\n  `b` text\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci\n/*!50100 PARTITION BY LINEAR KEY (a)\nPARTITIONS 3 */
+  rows 1
+>>> 56c908e1 s1 CREATE TABLE l (a INT, b INT) PARTITION BY LIST (a) (PARTITION p0 VALUES IN (1, 3, 5), PARTITION p1 
+  ok 0
+>>> 07981e7e s1 INSERT INTO l VALUES (1, 1), (2, 2), (NULL, 3), (5, 4)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 0217a83f s1 INSERT INTO l VALUES (6, 1)
+  error 1526 HY000 Table has no partition for value 6
+>>> 694b0fb5 s1 SELECT b FROM l PARTITION (p1) ORDER BY b
+# b long(11) charset 63 from test.l
+  = b
+  2
+  3
+  rows 2
+>>> da414513 s1 SELECT b FROM l WHERE a >= 2 AND a < 5 ORDER BY b
+# b long(11) charset 63 from test.l
+  = b
+  2
+  rows 1
+>>> 78169cbb s1 SELECT b FROM l WHERE a IS NULL
+# b long(11) charset 63 from test.l
+  = b
+  3
+  rows 1
+>>> 68934483 s1 SHOW CREATE TABLE l
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  l | CREATE TABLE `l` (\n  `a` int DEFAULT NULL,\n  `b` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci\n/*!50100 PARTITION BY LIST (`a`)\n(PARTITION p0 VALUES IN (1,3,5) ENGINE = InnoDB,\n PARTITION p1 VALUES IN (NULL,2,4) ENGINE = InnoDB) */
+  rows 1
+>>> 39717dcc s1 ALTER TABLE l REORGANIZE PARTITION p0, p1 INTO (PARTITION q VALUES IN (1, 2), PARTITION w VALUES IN 
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> fcf28033 s1 SELECT b FROM l PARTITION (w) ORDER BY b
+# b long(11) charset 63 from test.l
+  = b
+  3
+  4
+  rows 2
+>>> ad372d05 s1 UPDATE l SET a = 4 WHERE a = 5
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 336696c3 s1 ALTER TABLE l REORGANIZE PARTITION w INTO (PARTITION w VALUES IN (3, 4, NULL))
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> f59ea9a1 s1 ALTER TABLE l ADD PARTITION (PARTITION z VALUES IN (2, 9))
+  error 1495 HY000 Multiple definition of same constant in list partitioning
+>>> 6bd3a390 s1 CREATE TABLE rc (a INT, b VARCHAR(5), c DATE) PARTITION BY RANGE COLUMNS (a, b, c) (PARTITION p0 VAL
+  ok 0
+>>> f568f3b2 s1 SHOW CREATE TABLE rc
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  rc | CREATE TABLE `rc` (\n  `a` int DEFAULT NULL,\n  `b` varchar(5) DEFAULT NULL,\n  `c` date DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci\n/*!50500 PARTITION BY RANGE  COLUMNS(a,b,c)\n(PARTITION p0 VALUES LESS THAN (1,'b','2020-01-01') ENGINE = InnoDB,\n PARTITION p1 VALUES LESS THAN (1,MAXVALUE,'2020-01-01') ENGINE = InnoDB,\n PARTITION p2 VALUES LESS THAN (10,'a','2020-01-01') ENGINE = InnoDB) */
+  rows 1
+>>> 2fb448dc s1 INSERT INTO rc VALUES (1, 'a', NULL), (1, 'b', '2019-12-31'), (1, 'b', '2020-01-01'), (1, 'z', NULL)
+  ok 7 Records: 7  Duplicates: 0  Warnings: 0
+>>> a603e1ed s1 INSERT INTO rc VALUES (10, 'b', NULL)
+  error 1526 HY000 Table has no partition for value from column_list
+>>> 4be96a15 s1 SELECT a, b FROM rc PARTITION (p0) ORDER BY a, b
+# a long(11) charset 63 from test.rc
+# b var_string(20) charset 255 from test.rc
+  = a | b
+  \N | q
+  1 | a
+  1 | b
+  rows 3
+>>> d8a257e1 s1 SELECT a, b FROM rc PARTITION (p1) ORDER BY a, b, c
+# a long(11) charset 63 from test.rc
+# b var_string(20) charset 255 from test.rc
+  = a | b
+  1 | b
+  1 | z
+  rows 2
+>>> 947bc2b4 s1 SELECT a, b FROM rc WHERE a = 1 ORDER BY b, c
+# a long(11) charset 63 from test.rc
+# b var_string(20) charset 255 from test.rc
+  = a | b
+  1 | a
+  1 | b
+  1 | b
+  1 | z
+  rows 4
+>>> 34b7f6d9 s1 SELECT a, b FROM rc WHERE a > 1 ORDER BY a
+# a long(11) charset 63 from test.rc
+# b var_string(20) charset 255 from test.rc
+  = a | b
+  2 | a
+  9 | zzz
+  rows 2
+>>> 296e5784 s1 SELECT a, b FROM rc WHERE a <= 1 AND b > 'a' ORDER BY b, c
+# a long(11) charset 63 from test.rc
+# b var_string(20) charset 255 from test.rc
+  = a | b
+  1 | b
+  1 | b
+  1 | z
+  rows 3
+>>> 0c155972 s1 CREATE TABLE lc (a VARCHAR(10), d DATE) PARTITION BY LIST COLUMNS (a, d) (PARTITION p0 VALUES IN (('
+  ok 0
+>>> cfa605b8 s1 SHOW CREATE TABLE lc
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  lc | CREATE TABLE `lc` (\n  `a` varchar(10) DEFAULT NULL,\n  `d` date DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci\n/*!50500 PARTITION BY LIST  COLUMNS(a,d)\n(PARTITION p0 VALUES IN (('x','2020-01-01'),('y',NULL)) ENGINE = InnoDB,\n PARTITION p1 VALUES IN (('z','2021-01-01')) ENGINE = InnoDB) */
+  rows 1
+>>> e721f71c s1 INSERT INTO lc VALUES ('X', '2020-01-01'), ('y', NULL), ('z', '2021-01-01')
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 334e5467 s1 INSERT INTO lc VALUES ('z', '2020-01-01')
+  error 1526 HY000 Table has no partition for value from column_list
+>>> 3d5b8fec s1 SELECT * FROM lc WHERE a = 'x'
+# a var_string(40) charset 255 from test.lc
+# d date(10) charset 63 binary from test.lc
+  = a | d
+  X | 2020-01-01
+  rows 1
+>>> 60c48b4f s1 SELECT partition_name, partition_method, partition_expression, partition_description FROM informatio
+# PARTITION_NAME var_string(256) charset 255 no_default_value
+# PARTITION_METHOD var_string(52) charset 255
+# PARTITION_EXPRESSION var_string(8192) charset 255 binary
+# PARTITION_DESCRIPTION blob(262140) charset 255 blob binary
+  = PARTITION_NAME | PARTITION_METHOD | PARTITION_EXPRESSION | PARTITION_DESCRIPTION
+  q | LIST | `a` | 1,2
+  w | LIST | `a` | NULL,3,4
+  p0 | LIST COLUMNS | `a`,`d` | ('x','2020-01-01'),('y',NULL)
+  p1 | LIST COLUMNS | `a`,`d` | ('z','2021-01-01')
+  p0 | RANGE COLUMNS | `a`,`b`,`c` | 1,'b','2020-01-01'
+  p1 | RANGE COLUMNS | `a`,`b`,`c` | 1,MAXVALUE,'2020-01-01'
+  p2 | RANGE COLUMNS | `a`,`b`,`c` | 10,'a','2020-01-01'
+  rows 7
+>>> 67c226ac s1 CREATE TABLE d (id INT, at DATETIME NOT NULL, KEY at (at)) PARTITION BY RANGE (TO_DAYS(at)) (PARTITI
+  ok 0
+>>> 3c2f351a s1 INSERT INTO d VALUES (1, '2023-12-31 23:59:59'), (2, '2024-01-01'), (3, '2024-01-31 23:59:59'), (4, 
+  ok 6 Records: 6  Duplicates: 0  Warnings: 0
+>>> 49580b87 s1 SELECT id FROM d WHERE at >= '2024-01-01' AND at < '2024-02-01' ORDER BY id
+# id long(11) charset 63 from test.d
+  = id
+  2
+  3
+  rows 2
+>>> 2f771c66 s1 SELECT id FROM d WHERE at BETWEEN '2024-01-31' AND '2024-02-01' ORDER BY id
+# id long(11) charset 63 from test.d
+  = id
+  3
+  4
+  rows 2
+>>> 12fc6071 s1 SELECT id FROM d WHERE at < '2024-01-01'
+# id long(11) charset 63 from test.d
+  = id
+  1
+  rows 1
+>>> b5dd147f s1 SELECT id FROM d WHERE at = '2024-02-29'
+# id long(11) charset 63 from test.d
+  = id
+  5
+  rows 1
+>>> 5ebf9d6a s1 SELECT id FROM d WHERE at > '2024-02-29' ORDER BY id
+# id long(11) charset 63 from test.d
+  = id
+  6
+  rows 1
+>>> fe9d9fb7 s1 SELECT id FROM d ORDER BY at DESC LIMIT 2
+# id long(11) charset 63 from test.d
+  = id
+  6
+  5
+  rows 2
+>>> 915ddc8b s1 SHOW CREATE TABLE d
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  d | CREATE TABLE `d` (\n  `id` int DEFAULT NULL,\n  `at` datetime NOT NULL,\n  KEY `at` (`at`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci\n/*!50100 PARTITION BY RANGE (to_days(`at`))\n(PARTITION `old` VALUES LESS THAN (739251) ENGINE = InnoDB,\n PARTITION jan VALUES LESS THAN (739282) ENGINE = InnoDB,\n PARTITION feb VALUES LESS THAN (739311) ENGINE = InnoDB,\n PARTITION later VALUES LESS THAN MAXVALUE ENGINE = InnoDB) */
+  rows 1
+>>> af8aa806 s1 CREATE TABLE ts (id INT, t TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP) PARTITION BY RANGE (UNIX_TI
+  ok 0
+>>> 706f91de s1 INSERT INTO ts VALUES (1, '2019-06-01'), (2, '2021-06-01')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> edb24dca s1 SELECT id FROM ts WHERE t >= '2020-01-01'
+# id long(11) charset 63 from test.ts
+  = id
+  2
+  rows 1
+>>> 3013658d s1 SELECT id FROM ts PARTITION (p0)
+# id long(11) charset 63 from test.ts
+  = id
+  1
+  rows 1
+>>> 6f486abd s1 CREATE TABLE s (id INT, d DATE) PARTITION BY RANGE (YEAR(d)) SUBPARTITION BY HASH (id) SUBPARTITIONS
+  ok 0
+>>> 5cd58e12 s1 SHOW CREATE TABLE s
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  s | CREATE TABLE `s` (\n  `id` int DEFAULT NULL,\n  `d` date DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci\n/*!50100 PARTITION BY RANGE (year(`d`))\nSUBPARTITION BY HASH (`id`)\nSUBPARTITIONS 2\n(PARTITION p0 VALUES LESS THAN (2000) ENGINE = InnoDB,\n PARTITION p1 VALUES LESS THAN MAXVALUE ENGINE = InnoDB) */
+  rows 1
+>>> 450b596a s1 INSERT INTO s VALUES (1, '1999-01-01'), (2, '1999-01-01'), (3, '2020-01-01'), (4, '2020-01-01')
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 243126a7 s1 SELECT id FROM s PARTITION (p1sp0)
+# id long(11) charset 63 from test.s
+  = id
+  4
+  rows 1
+>>> 6a1393a0 s1 SELECT id FROM s PARTITION (p0, p1sp1) ORDER BY id
+# id long(11) charset 63 from test.s
+  = id
+  1
+  2
+  3
+  rows 3
+>>> f8ff9600 s1 SELECT id FROM s WHERE d = '2020-01-01' AND id = 3
+# id long(11) charset 63 from test.s
+  = id
+  3
+  rows 1
+>>> 5cc89cac s1 ALTER TABLE s DROP PARTITION p0
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> a3a9af3c s1 SELECT id FROM s ORDER BY id
+# id long(11) charset 63 from test.s
+  = id
+  3
+  4
+  rows 2
+>>> c9793a86 s1 CREATE TABLE s2 (id INT, d DATE) PARTITION BY RANGE (YEAR(d)) SUBPARTITION BY HASH (id) (PARTITION p
+  ok 0
+>>> 1a1d9870 s1 SHOW CREATE TABLE s2
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  s2 | CREATE TABLE `s2` (\n  `id` int DEFAULT NULL,\n  `d` date DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci\n/*!50100 PARTITION BY RANGE (year(`d`))\nSUBPARTITION BY HASH (`id`)\n(PARTITION p0 VALUES LESS THAN (2000)\n (SUBPARTITION s0 ENGINE = InnoDB,\n  SUBPARTITION s1 COMMENT = 'x' ENGINE = InnoDB),\n PARTITION p1 VALUES LESS THAN MAXVALUE\n (SUBPARTITION s2 ENGINE = InnoDB,\n  SUBPARTITION s4 ENGINE = InnoDB)) */
+  rows 1
+>>> e6a7d851 s1 SELECT partition_name, subpartition_name, partition_ordinal_position, subpartition_ordinal_position,
+# PARTITION_NAME var_string(256) charset 255 no_default_value
+# SUBPARTITION_NAME var_string(256) charset 255 no_default_value
+# PARTITION_ORDINAL_POSITION long(6) charset 63 unsigned
+# SUBPARTITION_ORDINAL_POSITION long(6) charset 63 unsigned
+# PARTITION_METHOD var_string(52) charset 255
+# SUBPARTITION_METHOD var_string(52) charset 255
+# PARTITION_EXPRESSION var_string(8192) charset 255 binary
+# SUBPARTITION_EXPRESSION var_string(8192) charset 255 binary
+# PARTITION_DESCRIPTION blob(262140) charset 255 blob binary
+# PARTITION_COMMENT blob(24576) charset 255 not_null blob binary
+  = PARTITION_NAME | SUBPARTITION_NAME | PARTITION_ORDINAL_POSITION | SUBPARTITION_ORDINAL_POSITION | PARTITION_METHOD | SUBPARTITION_METHOD | PARTITION_EXPRESSION | SUBPARTITION_EXPRESSION | PARTITION_DESCRIPTION | PARTITION_COMMENT
+  p0 | s0 | 1 | 1 | RANGE | HASH | year(`d`) | `id` | 2000 | 
+  p0 | s1 | 1 | 2 | RANGE | HASH | year(`d`) | `id` | 2000 | x
+  p1 | s2 | 2 | 1 | RANGE | HASH | year(`d`) | `id` | MAXVALUE | 
+  p1 | s4 | 2 | 2 | RANGE | HASH | year(`d`) | `id` | MAXVALUE | 
+  rows 4
+>>> ed2d542a s1 CREATE TABLE x (id INT PRIMARY KEY, v INT) PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (1
+  ok 0
+>>> 6e72d660 s1 CREATE TABLE y (id INT PRIMARY KEY, v INT)
+  ok 0
+>>> 3bc243f2 s1 INSERT INTO x VALUES (1, 1), (2, 2), (11, 11)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 55d6197c s1 INSERT INTO y VALUES (5, 50), (6, 60)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> c8967b18 s1 ALTER TABLE x EXCHANGE PARTITION p0 WITH TABLE y
+  ok 0
+>>> 0826cb7c s1 SELECT * FROM x ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.x
+# v long(11) charset 63 from test.x
+  = id | v
+  5 | 50
+  6 | 60
+  11 | 11
+  rows 3
+>>> c788591f s1 SELECT * FROM y ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.y
+# v long(11) charset 63 from test.y
+  = id | v
+  1 | 1
+  2 | 2
+  rows 2
+>>> fc7f9199 s1 ALTER TABLE x EXCHANGE PARTITION p1 WITH TABLE y
+  error 1737 HY000 Found a row that does not match the partition
+>>> c688578c s1 SELECT * FROM y ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.y
+# v long(11) charset 63 from test.y
+  = id | v
+  1 | 1
+  2 | 2
+  rows 2
+>>> 0aa3a784 s1 ALTER TABLE x EXCHANGE PARTITION nope WITH TABLE y
+  error 1735 HY000 Unknown partition 'nope' in table 'x'
+>>> f504fd92 s1 CREATE TABLE y2 (id INT PRIMARY KEY, v BIGINT)
+  ok 0
+>>> 5193c241 s1 ALTER TABLE x EXCHANGE PARTITION p1 WITH TABLE y2
+  error 1736 HY000 Tables have different definitions
+>>> 4c21d209 s1 CREATE TABLE e (a INT, b INT, UNIQUE (b)) PARTITION BY HASH (a) PARTITIONS 2
+  error 1503 HY000 A UNIQUE INDEX must include all columns in the table's partitioning function (prefixed columns are not considered).
+>>> 4cc39261 s1 CREATE TABLE e (a INT PRIMARY KEY, b INT) PARTITION BY HASH (b) PARTITIONS 2
+  error 1503 HY000 A PRIMARY KEY must include all columns in the table's partitioning function (prefixed columns are not considered).
+>>> be2ba792 s1 CREATE TABLE e (a VARCHAR(5)) PARTITION BY HASH (a) PARTITIONS 2
+  error 1659 HY000 Field 'a' is of a not allowed type for this type of partitioning
+>>> 7e6033ba s1 CREATE TABLE e (a INT) PARTITION BY RANGE (a) (PARTITION p0 VALUES LESS THAN (5), PARTITION p1 VALUE
+  error 1493 HY000 VALUES LESS THAN value must be strictly increasing for each partition
+>>> 732228c4 s1 CREATE TABLE e (a INT) PARTITION BY RANGE (a) (PARTITION p0 VALUES LESS THAN (5), PARTITION p0 VALUE
+  error 1517 HY000 Duplicate partition name p0
+>>> 96cf96ff s1 CREATE TABLE e (a INT) PARTITION BY RANGE (a) PARTITIONS 2
+  error 1492 HY000 For RANGE partitions each partition must be defined
+>>> 8fa1749b s1 CREATE TABLE e (a INT) PARTITION BY LIST (a) (PARTITION p0 VALUES IN (1), PARTITION p1 VALUES IN (2,
+  error 1495 HY000 Multiple definition of same constant in list partitioning
+>>> b3877da3 s1 CREATE TABLE e (a INT) PARTITION BY HASH (nope) PARTITIONS 2
+  error 1054 42S22 Unknown column 'nope' in 'partition function'
+>>> abe2fa46 s1 CREATE TABLE e (a INT) PARTITION BY KEY (nope) PARTITIONS 2
+  error 1488 HY000 Field in list of fields for partition function not found in table
+>>> ca24f784 s1 CREATE TABLE e (a INT) PARTITION BY HASH (a) PARTITIONS 0
+  error 1504 HY000 Number of partitions = 0 is not an allowed value
+>>> dc60c923 s1 CREATE TABLE e (a INT) PARTITION BY HASH (a) PARTITIONS 8193
+  error 1499 HY000 Too many partitions (including subpartitions) were defined
+>>> af7851a0 s1 CREATE TABLE e (a INT) PARTITION BY RANGE (a) (PARTITION p0 VALUES LESS THAN ('x'))
+  error 1697 HY000 VALUES value for partition 'p0' must have type INT
+>>> 53a82efa s1 CREATE TABLE e (a INT) PARTITION BY RANGE (a) (PARTITION p0 VALUES LESS THAN MAXVALUE, PARTITION p1 
+  error 1481 HY000 MAXVALUE can only be used in last partition definition
+>>> 9ae166d9 s1 CREATE TABLE e (a INT) PARTITION BY RANGE (a) (PARTITION p0 VALUES LESS THAN (NULL))
+  error 1566 HY000 Not allowed to use NULL value in VALUES LESS THAN
+>>> 86efd7bd s1 CREATE TABLE e (a TIMESTAMP) PARTITION BY HASH (YEAR(a)) PARTITIONS 2
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 1ba799ea s1 CREATE TABLE e (a INT) PARTITION BY HASH (1) PARTITIONS 2
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 70bb027d s1 CREATE TABLE e (a INT) PARTITION BY HASH (a / 2) PARTITIONS 2
+  error 1564 HY000 This partition function is not allowed
+>>> c0411877 s1 CREATE TABLE e (a INT) PARTITION BY HASH (LENGTH(a)) PARTITIONS 2
+  error 1564 HY000 This partition function is not allowed
+>>> 1371659c s1 CREATE TABLE e (a INT) PARTITION BY HASH (a) (PARTITION p0 VALUES LESS THAN (5))
+  error 1480 HY000 Only RANGE PARTITIONING can use VALUES LESS THAN in partition definition
+>>> 3cddf79f s1 CREATE TABLE e (a INT) PARTITION BY RANGE COLUMNS (a) (PARTITION p0 VALUES LESS THAN ('x'))
+  error 1654 HY000 Partition column values of incorrect type
+>>> 4eea9f03 s1 CREATE TABLE e (a TEXT) PARTITION BY KEY (a) PARTITIONS 2
+  error 1502 HY000 A BLOB field is not allowed in partition function
+>>> e8e9920f s1 CREATE TABLE e (a INT, b INT) PARTITION BY KEY () PARTITIONS 2
+  error 1488 HY000 Field in list of fields for partition function not found in table
+>>> 69d2f9a5 s1 CREATE TABLE e (a INT UNSIGNED) PARTITION BY RANGE (a) (PARTITION p0 VALUES LESS THAN (-1))
+  error 1563 HY000 Partition constant is out of partition function domain
+>>> 6fd0686f s1 CREATE TEMPORARY TABLE e (a INT) PARTITION BY HASH (a) PARTITIONS 2
+  error 1562 HY000 Cannot create temporary table with partitions
+>>> 3c85bda3 s1 CREATE TABLE names (a INT, id INT, KEY a (a), UNIQUE (a, id), KEY (id), KEY (a))
+  ok 0
+  warning 1831 Duplicate index 'a_3' defined on the table 'test.names'. This is deprecated and will be disallowed in a future release.
+>>> 834a90c7 s1 SHOW CREATE TABLE names
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  names | CREATE TABLE `names` (\n  `a` int DEFAULT NULL,\n  `id` int DEFAULT NULL,\n  UNIQUE KEY `a_2` (`a`,`id`),\n  KEY `a` (`a`),\n  KEY `id` (`id`),\n  KEY `a_3` (`a`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> dbfc945b s1 CREATE TABLE names2 (a INT, id INT, UNIQUE (a, id), KEY a (a))
+  error 1061 42000 Duplicate key name 'a'
