@@ -2391,6 +2391,9 @@ impl Ddl<'_, '_> {
         else {
             return Ok(());
         };
+        if part.is_foreign() {
+            return Err(Error::new(code::WRONG_OBJECT_TYPE, "foreign key constraints are not supported on foreign tables"));
+        }
         let ref_rel = |d: &Self, part: &Table| -> Result<Arc<Table>> {
             if *ref_table == part.oid {
                 Ok(Arc::new(part.clone()))

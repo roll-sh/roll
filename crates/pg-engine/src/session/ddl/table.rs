@@ -5671,10 +5671,15 @@ impl Ddl<'_, '_> {
                 self.combined_types = Some((Arc::new(Table::clone(&t)), Vec::new()));
             }
         }
-        for c in types_first(&s.cmds) {
-            let Some(NodeEnum::AlterTableCmd(cmd)) = inner(c) else {
-                continue;
-            };
+        // (ATRewriteCatalogs: pass by pass, as written in each. A constraint may name a column the statement adds after it.)
+        let mut cmds: Vec<&pb::AlterTableCmd> = (s.cmds.iter())
+            .filter_map(|c| match inner(c) {
+                Some(NodeEnum::AlterTableCmd(cmd)) => Some(&**cmd),
+                _ => None,
+            })
+            .collect();
+        cmds.sort_by_key(|c| alter_pass(c));
+        for cmd in cmds {
             // ATPrepCmd: a partition pending detach takes nothing but FINALIZE.
             if t.detach_pending
                 && t.partbound.is_some()
@@ -11102,28 +11107,29 @@ fn index_compatible(
     })
 }
 
-/// ALTER TABLE's commands in their order, but for a type change written after an added column: from there on what drops
-/// something comes first, then the type changes, then the rest (AT_PASS_DROP, AT_PASS_ALTER_TYPE, AT_PASS_ADD_COL ..).
-fn types_first(cmds: &[pb::Node]) -> Vec<&pb::Node> {
+/// The pass an ALTER TABLE subcommand runs in (AlterTablePass; an added constraint's by its kind: ATParseTransformCmd).
+fn alter_pass(cmd: &pb::AlterTableCmd) -> u8 {
     use pb::AlterTableType as A;
-    let pass = |c: &pb::Node| {
-        let Some(NodeEnum::AlterTableCmd(c)) = inner(c) else { return 2 };
-        match A::try_from(c.subtype).unwrap_or(A::Undefined) {
-            A::AtDropColumn | A::AtDropConstraint | A::AtDropNotNull | A::AtDropExpression | A::AtDropIdentity => 0,
-            // (DROP DEFAULT.)
-            A::AtColumnDefault if c.def.is_none() => 0,
-            A::AtAlterColumnType => 1,
-            _ => 2,
-        }
-    };
-    let adds = |c: &pb::Node| matches!(inner(c), Some(NodeEnum::AlterTableCmd(c)) if c.subtype == A::AtAddColumn as i32);
-    let mut out: Vec<&pb::Node> = cmds.iter().collect();
-    if let Some(add) = out.iter().position(|c| adds(c))
-        && out[add..].iter().any(|c| pass(c) == 1)
-    {
-        out[add..].sort_by_key(|c| pass(c));
+    use pb::ConstrType as C;
+    match A::try_from(cmd.subtype).unwrap_or(A::Undefined) {
+        A::AtDropColumn | A::AtDropConstraint | A::AtDropNotNull | A::AtDropIdentity | A::AtDropExpression => 0,
+        A::AtColumnDefault if cmd.def.is_none() => 0,
+        A::AtAlterColumnType => 1,
+        A::AtAddColumn => 2,
+        A::AtSetExpression => 3,
+        A::AtSetNotNull | A::AtSetIdentity => 7,
+        A::AtAddIndex | A::AtAddIndexConstraint => 8,
+        A::AtColumnDefault | A::AtCookedColumnDefault | A::AtAddIdentity => 10,
+        A::AtAddConstraint => match cmd.def.as_deref().and_then(inner) {
+            Some(NodeEnum::Constraint(c)) => match C::try_from(c.contype) {
+                Ok(C::ConstrNotnull) => 7,
+                Ok(C::ConstrPrimary | C::ConstrUnique | C::ConstrExclusion) => 8,
+                _ => 10,
+            },
+            _ => 10,
+        },
+        _ => 11,
     }
-    out
 }
 
 /// Whether an ALTER TABLE subcommand runs in a pass before AT_PASS_OLD_INDEX (dropping,
