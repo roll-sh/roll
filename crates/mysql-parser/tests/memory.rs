@@ -1,7 +1,8 @@
 //! What a text becomes in memory, and what the parser says it does: a server counts it while it parses (a
 //! counting allocator, so one test alone in its file).
 
-use mysql_parser::{Mode, parse, parse_within};
+use mysql_parser::ast::{InsertSource, StatementKind};
+use mysql_parser::{Mode, parse, parse_within, rows};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
@@ -26,9 +27,9 @@ static COUNTING: Counting = Counting;
 #[test]
 fn a_tree_takes_about_what_is_counted() {
     for (start, part) in [
-        ("INSERT INTO t VALUES (0)", ",(1)"),
-        ("INSERT INTO t VALUES (0", ",1"),
-        ("INSERT INTO t VALUES (0)", ", (1, 'it''s', 2.5, NULL, -7)"),
+        ("INSERT INTO t VALUES (a)", ",(1)"),
+        ("INSERT INTO t VALUES (a", ",1"),
+        ("INSERT INTO t VALUES (a)", ", (1, 'it''s', 2.5, NULL, -7)"),
         ("SELECT 1", ",1"),
         ("SELECT 1", ",a"),
         ("SELECT 1", ",a.b"),
@@ -59,6 +60,24 @@ fn a_tree_takes_about_what_is_counted() {
         // Never much less than it is, and not so much more that large inserts are refused for nothing.
         assert!(kept < 2 * counted && peak < 3 * counted && counted < 5 * peak / 2, "{part}: counted {counted}, {peak} at most");
     }
+
+    // Rows of literals alone take nothing until they are read, and then what the few that are read do.
+    let long = format!("INSERT INTO t VALUES (0){}", ",(1,0,-1,NULL)".repeat(100_000));
+    let mut counted = 0;
+    let before = LIVE.load(Relaxed);
+    PEAK.store(before, Relaxed);
+    let parsed = parse_within(long.as_bytes(), &Mode::default(), &mut |n| { counted += n; true }).unwrap();
+    let StatementKind::Insert(i) = &parsed.statement.kind else { panic!() };
+    let InsertSource::Listed { span, rows: 100_001 } = i.source else { panic!("{:?}", parsed.statement.span) };
+    assert!(PEAK.load(Relaxed) - before < 4096 && counted == 0);
+    let (some, next) = rows(span.of(long.as_bytes()), &Mode::default(), 32 << 10, &mut |n| { counted += n; true }).unwrap();
+    assert!((2000..3000).contains(&some.len()) && next < 33 << 10 && counted < 3 << 20, "{} rows to {next}, {counted}", some.len());
+    // Nor is a literal copied that there is no room for.
+    let blob = format!("SELECT '{}'", "x".repeat(8 << 20));
+    PEAK.store(LIVE.load(Relaxed), Relaxed);
+    let before = LIVE.load(Relaxed);
+    assert_eq!(parse_within(blob.as_bytes(), &Mode::default(), &mut |_| false).unwrap_err().code, 1041);
+    assert!(PEAK.load(Relaxed) - before < 4096);
 
     // Without room the text ends there, whatever stands in it.
     let long = format!("SELECT 1{}; SELECT 2", ",1".repeat(50_000));
