@@ -5,6 +5,7 @@
 //! never a row.
 
 use crate::catalog::{IndexKind, Table};
+use crate::exec::spill::Kept;
 use crate::plan::{Access, Aggregate, Compare, Expr, ExprKind, HashKey, Join, KeyRange, Limit, Lock, Node, Op, Order, Query, Scan, Window};
 use crate::partitions::{Chosen, Function, Known, Wanted, few, follows};
 use mysql_parser::ast::{IndexHint, IndexHintKind};
@@ -44,7 +45,7 @@ pub enum Item {
     Derived { slots: Range<usize>, query: Arc<Query>, lateral: bool },
     Working { slots: Range<usize>, id: usize },
     /// Rows made already.
-    Rows { slots: Range<usize>, rows: Arc<Vec<mysql_types::Row>> },
+    Rows { slots: Range<usize>, rows: Arc<Kept> },
 }
 
 #[derive(Clone)]
@@ -690,7 +691,7 @@ fn item_node(f: &From, i: usize, conditions: Vec<Expr>, known: &BTreeSet<usize>,
         }
         Item::Rows { slots, rows } => {
             let n = rows.len() as f64;
-            filter(Node { op: Op::Rows { first_slot: slots.start, rows: rows.clone() }, rows: n, cost: n }, conditions)
+            filter(Node { op: Op::Rows { slots: slots.clone(), rows: rows.clone() }, rows: n, cost: n }, conditions)
         }
         Item::Working { slots, id } => filter(Node { op: Op::Working { slots: slots.clone(), id: *id }, rows: 100.0, cost: 100.0 }, conditions),
         Item::Table { table, alias, first_slot, lock, hints, key_slot, partitions } => {
