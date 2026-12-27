@@ -122,7 +122,9 @@ fn base_scan_mut(p: &mut Plan) -> Option<&mut Box<ScanPlan>> {
     }
 }
 
-/// What `Analyzed::bind_values` gives.
+/// What `Analyzed::bind_values` gives. (One at a time, on its way to its caller: a box for the plan would be an allocation
+/// more for each execution.)
+#[allow(clippy::large_enum_variant)]
 pub enum Custom {
     /// The custom plan (or the error planning it).
     Plan(Result<super::BoundQuery>),
