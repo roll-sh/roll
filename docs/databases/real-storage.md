@@ -44,6 +44,45 @@ AWS_ACCESS_KEY_ID=rollmain AWS_SECRET_ACCESS_KEY=rollmainsecret0123456789 \
   cargo run --release -p storage-check
 ```
 
+## What came of it
+
+2026-12-27, a shared 4 vCPU cloud machine with the server beside the program. **AWS itself hasn't been asked yet.**
+
+Every check of `rules` to `garbage` was right on roll's own server, versitygw 1.12.0 and SeaweedFS (its release of 2026-12-21).
+(In the first two runs `lists` failed through a mistake of its own.) Conditional writes behave as S3 documents them on all
+three. They never answered 409 or 503 by themselves, so what S3 really sends then is known only from its documentation.
+
+| | roll's server | versitygw | SeaweedFS |
+| --- | ---: | ---: | ---: |
+| Commits told before `kill -9`, all there | 147 | 4,724 | 4,610 |
+| Two processes on one database: commits told, all there | 113 | 557 | 901 |
+| `trouble`: refused with 503, with 409, unanswered, doubled | 35, –, 23, 61 | 15, –, 18, 42 | 22, 41, 22, 35 |
+| A whole run | 9,914 requests, $0.03 | 26,538, $0.05 | 22,237, $0.06 |
+
+Roll's server had its data on a disk whose writes take up to 5 seconds in that column. In memory:
+
+| | commits/s | p50 | p99 | requests a commit | $ a million |
+| --- | ---: | ---: | ---: | --- | ---: |
+| 1 database, 1 writer: log, sqlite, mysql | 27, 34, 40 | 27, 22, 22 ms | 227, 285, 65 ms | 1 PUT | 5.0 to 5.2 |
+| 64 databases, 1 writer each | 2,110, 1,840, 2,033 | 24, 26, 23 ms | 87, 199, 209 ms | 0.02 PUT | 0.08 |
+| 1 mysql database, 64 writers | 1,937 | 25 ms | 125 ms | 0.02 PUT | 0.10 |
+
+| Wake of a sleeping database | open p50 | and first read p50 | requests | $ a million | then the first commit p50 |
+| --- | ---: | ---: | --- | ---: | ---: |
+| sqlite, 2 MB and 134 MB | 10, 10 ms | 22, 36 ms | 3 GET | 1.20 | 15, 15 ms |
+| mysql, 2 MB and 131 MB | 14, 19 ms | 48, 35 ms | 7.4, 3.4 GET | 2.95, 1.36 | 21, 16 ms |
+
+Requests and dollars are what S3 would count; the times are this machine's, not S3's. The cost table of
+[the design](README.md#what-a-write-costs) holds: $5 for a million commits that share their upload with nobody, cents for
+those that do. Its $0.40 for a wake is the log's part alone; with the first row it's $1.20 to $2.95. (The small mysql
+database costs more because each wake here also commits 4 KB, which the next ones replay.)
+
+**What closing costs.** The log keeps 16 MB of what was committed, for all databases of a node, so that closing one needn't read
+its history back out of the shared segments. Beyond that each commit costs a GET at the close. 64 sqlite databases that
+had written 100 MB of pages that don't pack took 254 GETs each to close, $0.40 for a million commits: five times what
+the commits themselves cost, which shared their uploads. Rows that fit (64 mysql databases, 230 small commits each) took
+0.7.
+
 ## Against AWS
 
 **Not run yet. It needs the user's yes, and a bucket and a key of its own.** Never the fleet's bucket or keys.
