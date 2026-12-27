@@ -141,6 +141,12 @@ impl World {
                 setup.push(format!("INSERT INTO {} VALUES ({})", t.name, row(r, n, id, &rows, linked)));
             }
         }
+        // A table without a primary key: its rows have numbers of their own, which go on after a copy.
+        let unique = r.word("|, UNIQUE KEY (n)");
+        setup.push(format!("CREATE TABLE note (n INT, txt VARCHAR(20), amount DECIMAL(10,2), KEY (txt){unique}){collation}"));
+        for n in 1..=r.below(8) {
+            setup.push(format!("INSERT INTO note VALUES ({n}, 'row {n}', {n}.50)"));
+        }
         setup.push("SET foreign_key_checks = 1".into());
         for (n, t) in TRIGGERS.iter().enumerate() {
             if r.pct(if linked { 22 } else { 8 }) {
@@ -629,7 +635,9 @@ impl Gen<'_> {
     fn write(&mut self) -> Query {
         let table = self.r.below(TABLES.len());
         let t = TABLES[table].name;
-        let sql = match self.r.below(20) {
+        let sql = match self.r.below(28) {
+            20..=24 => self.both_change(table),
+            25.. => self.notes(),
             0 => {
                 let (c, kind) = self.column_of(table, &[Dec, Time, Date, Str]).unwrap();
                 let key = self.r.pick(TABLES[table].keys).trim_start_matches("UNIQUE ");
@@ -652,6 +660,65 @@ impl Gen<'_> {
             _ => self.one_write(),
         };
         Query { sql, fold: false, ordered: true, write: true }
+    }
+
+    /// The table without a key: made anew in between, or not.
+    fn notes(&mut self) -> String {
+        let mut all = Vec::new();
+        for _ in 0..3 + self.r.below(3) {
+            let n = self.r.word("1|2|3|5|9|20|NULL");
+            let row = format!("({n}, {}, {})", self.r.word("'Bob'|'new'|NULL|'row 2'"), self.r.word("1.5|2|NULL|9.99"));
+            all.push(match self.r.below(9) {
+                0 | 1 => format!("ALTER TABLE note MODIFY amount {}", self.r.word("DECIMAL(12,3)|DECIMAL(10,2)|DECIMAL(14,4)")),
+                2 => self.r.word("ALTER TABLE note ENGINE = InnoDB|ALTER TABLE note FORCE|ALTER TABLE note MODIFY n BIGINT|ALTER TABLE note MODIFY n INT"),
+                3 | 4 => format!("INSERT note (n, txt, amount) VALUES {row}"),
+                5 => format!("REPLACE INTO note (n, txt, amount) VALUES {row}"),
+                6 => format!("INSERT note (n, txt, amount) VALUES {row} ON DUPLICATE KEY UPDATE amount = 7"),
+                7 => format!("DELETE FROM note WHERE n = {n}"),
+                _ => format!("UPDATE note SET amount = amount + 1 WHERE n <=> {n}"),
+            });
+        }
+        all.join(";\n")
+    }
+
+    /// After the transaction's snapshot another connection changes rows of a table, mostly in columns that
+    /// have an index, and then the transaction does, mostly in others. What it reads after that an index
+    /// can answer alone.
+    fn both_change(&mut self, table: usize) -> String {
+        let t = TABLES[table].name;
+        let level = self.r.word("||||SET TRANSACTION ISOLATION LEVEL READ COMMITTED;\n");
+        let mut all = format!("{level}BEGIN;\nSELECT COUNT(*) FROM {t}");
+        for own in [false, true] {
+            for _ in 0..1 + self.r.below(2) {
+                let which = self.r.word("id <= 10|id = 2|id > 0|id IN (1, 3, 4)");
+                let sql = match self.r.below(10) {
+                    0 => format!("DELETE FROM {t} WHERE id = {}", 1 + self.r.below(5)),
+                    1 => {
+                        let id = if own { 1 + self.r.below(5) } else { 5000 + self.r.below(900) };
+                        let c = self.column_of(table, &[Int, Dec, Str, Date, Time]).unwrap().0;
+                        let row = row(self.r, table, id, &self.world.rows, self.world.linked);
+                        format!("INSERT {} VALUES ({row}) ON DUPLICATE KEY UPDATE {c} = VALUES({c})", Self::into(table))
+                    }
+                    _ => format!("UPDATE {t} SET {} WHERE {which} ORDER BY id", self.change(table, t)),
+                };
+                let _ = write!(all, ";\n{}{sql}", if own { "" } else { "/*2*/ " });
+            }
+        }
+        for _ in 0..3 {
+            let (c, _) = self.column_of(table, &[Int, Dec, Str, Date, Time]).unwrap();
+            let read = match self.r.below(4) {
+                0 => {
+                    // (Of 'Bob' and 'bob' either is the least.)
+                    let (c, _) = self.column_of(table, &[Int, Dec, Date, Time]).unwrap();
+                    format!("SELECT COUNT(*), MIN({c}), MAX({c}) FROM {t}")
+                }
+                1 => format!("SELECT id FROM {t} WHERE {c} IS NOT NULL ORDER BY id"),
+                2 => format!("SELECT id, {c} FROM {t} ORDER BY id"),
+                _ => format!("SELECT id FROM {t} WHERE {} ORDER BY id", self.simple(t, table)),
+            };
+            let _ = write!(all, ";\n{read}");
+        }
+        format!("{all};\nSELECT * FROM {t} ORDER BY id;\n{}", self.r.word("COMMIT|COMMIT|ROLLBACK"))
     }
 
     /// A transaction that reads for the first time in one of many ways. Then another connection

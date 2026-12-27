@@ -41,10 +41,14 @@ struct Side {
     session: Session,
     second: Session,
     database: String,
+    /// The CREATE statements of what is there, when nothing changed a definition since. Only the real
+    /// server's tables are emptied instead of made anew: there each takes a tenth of a second.
+    made: Option<Vec<String>>,
+    real: bool,
 }
 
 impl Side {
-    async fn open(url: &str, database: String) -> Side {
+    async fn open(url: &str, database: String, real: bool) -> Side {
         let mut session = target::connect(url, "information_schema").await.expect("a connection");
         let mut second = target::connect(url, "information_schema").await.expect("a second connection");
         for s in [&mut session, &mut second] {
@@ -53,7 +57,7 @@ impl Side {
                 assert!(said.starts_with("  ok"), "{name}: {said}");
             }
         }
-        Side { session, second, database }
+        Side { session, second, database, made: None, real }
     }
 
     /// The answer to one statement, or to several with ";\n" between them, whose errors are codes only.
@@ -61,6 +65,9 @@ impl Side {
         let several = sql.contains(";\n");
         let mut all = String::new();
         for one in sql.split(";\n") {
+            if ["ALTER ", "CREATE ", "DROP ", "TRUNCATE "].iter().any(|w| one.trim_start_matches(SECOND).starts_with(w)) {
+                self.made = None;
+            }
             let said = match one.strip_prefix(SECOND) {
                 Some(one) => self.second.quiet(one, ordered).await,
                 None => self.session.quiet(one, ordered).await,
@@ -87,7 +94,23 @@ impl Side {
     async fn setup(&mut self, statements: &[String]) -> Option<(String, String)> {
         let (d, second) = (self.database.clone(), SECOND);
         self.say(&format!("ROLLBACK;\n{second}ROLLBACK;\nSET foreign_key_checks = 1;\nSET @n = NULL"), true).await;
-        self.say(&format!("DROP DATABASE IF EXISTS {d};\nCREATE DATABASE {d};\nUSE {d};\n{second}USE {d}"), true).await;
+        let create: Vec<String> = statements.iter().filter(|s| s.starts_with("CREATE ")).cloned().collect();
+        let again = self.made.take().is_some_and(|m| m == create);
+        if again {
+            // (Its triggers go first, and come with the statements again.)
+            let name = |s: &String| s.split(' ').nth(2).unwrap().to_string();
+            let (triggers, tables): (Vec<_>, Vec<_>) = create.iter().partition(|s| s.starts_with("CREATE TRIGGER"));
+            let mut empty: Vec<String> = triggers.into_iter().map(|s| format!("DROP TRIGGER {}", name(s))).collect();
+            empty.push("SET foreign_key_checks = 0".into());
+            empty.extend(tables.into_iter().map(|s| format!("DELETE FROM {}", name(s))));
+            empty.push("SET foreign_key_checks = 1".into());
+            let said = self.say(&empty.join(";\n"), true).await;
+            assert!(!said.contains("refused"), "{empty:?}: {said}");
+        } else {
+            self.say(&format!("DROP DATABASE IF EXISTS {d};\nCREATE DATABASE {d};\nUSE {d};\n{second}USE {d}"), true).await;
+        }
+        let plain = |s: &String| (s.starts_with("CREATE TABLE ") || s.starts_with("CREATE TRIGGER ")) && !s.contains("AUTO_INCREMENT");
+        let mut keep = self.real && create.iter().all(plain) && !statements.iter().any(|s| s.contains("ALTER ") || s.contains("DROP "));
         let mut joined: Vec<String> = Vec::new();
         for sql in statements {
             let row = |s: &str| s.starts_with("INSERT INTO").then(|| s.find(" VALUES (")).flatten();
@@ -101,11 +124,16 @@ impl Side {
         }
         let mut failed = None;
         for sql in joined {
+            if again && sql.starts_with("CREATE TABLE ") {
+                continue;
+            }
             let said = self.say(&sql, true).await;
+            keep &= !(sql.starts_with("CREATE ") && said.starts_with("  error "));
             if said.starts_with("  error ") && failed.is_none() {
                 failed = Some((sql, said.trim().to_string()));
             }
         }
+        self.made = keep.then_some(create);
         failed
     }
 
@@ -377,6 +405,8 @@ async fn minimise(sides: &mut Sides, setup: &[String], q: Query, itself: bool) -
     (setup, with(sql))
 }
 
+static BEGAN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
 #[derive(Default)]
 struct Seen {
     asked: usize,
@@ -385,6 +415,8 @@ struct Seen {
     /// Of those: where ours is like neither of MySQL's two answers.
     neither: usize,
     writes: usize,
+    /// After how long the first difference was found.
+    first: Option<Duration>,
     /// How many answered rows, and how many rows that were.
     full: usize,
     rows: usize,
@@ -397,6 +429,13 @@ struct Seen {
     known: std::collections::HashMap<String, usize>,
     /// What the real server refuses, by code: how many, and one.
     refused: BTreeMap<u16, (usize, String)>,
+}
+
+impl Seen {
+    fn found(&mut self) {
+        self.found += 1;
+        self.first.get_or_insert(BEGAN.get_or_init(Instant::now).elapsed());
+    }
 }
 
 /// Ours with indexes and without answer differently: the first few are made small and printed.
@@ -426,7 +465,7 @@ async fn work(mut sides: Sides, mut seed: u64, step: u64, until: Instant, itself
         let mut done = shop.as_ref().map(|w| &w.setup).or(schema.as_ref().map(|s| &s.setup)).unwrap().clone();
         let differs = sides.set_up(&done, true).await;
         if let Some(how) = differs {
-            seen.lock().unwrap().found += 1;
+            seen.lock().unwrap().found();
             println!("-- seed {seed}: the schema\n{how}\n");
             seed += step;
             continue;
@@ -476,15 +515,21 @@ async fn work(mut sides: Sides, mut seed: u64, step: u64, until: Instant, itself
                     }
                 }
             } else if differ(&q, &a, &b) {
-                let beside = || q.sql.contains(SECOND).then(|| "what a transaction sees of another connection's change".to_string());
+                // (Not when a change itself went another way: what it says of its rows is another matter.)
+                let changes = |a: &Answer| if let Answer::Rows(t) = a { t.lines().filter(|l| l.starts_with("  ok ")).map(String::from).collect() } else { vec![] };
+                let beside = || (q.sql.contains(SECOND) && changes(&a) == changes(&b)).then(|| "what a transaction sees of another connection's change".to_string());
                 let known = class(&a, &b).or_else(beside).is_some_and(|c| {
                     let mut seen = seen.lock().unwrap();
                     let n = seen.known.entry(c).or_default();
                     *n += 1;
                     *n > 1
                 });
+                if known && q.sql.contains(SECOND) {
+                    // (Isolation: each case is looked at, also when its kind is known.)
+                    println!("-- seed {seed}: AGAIN\n{};\n-- real: {a:?}\n-- other: {b:?}\n", q.sql);
+                }
                 if !known {
-                    seen.lock().unwrap().found += 1;
+                    seen.lock().unwrap().found();
                     let again = !q.write && sides.other.ask(&q).await == b;
                     let plan = Query { sql: format!("EXPLAIN {}", q.sql), fold: false, ordered: true, write: false };
                     let plan = if !q.write && matches!((&a, &b), (_, Answer::Rows(_)) | (_, Answer::Error(1712, _))) { sides.other.ask(&plan).await } else { b.clone() };
@@ -520,7 +565,7 @@ async fn work(mut sides: Sides, mut seed: u64, step: u64, until: Instant, itself
                     Apart::Unsure => seen.lock().unwrap().unsure += 1,
                     Apart::Bare(q) => own(&mut sides, &done, q, seed, &seen).await,
                     Apart::Table(q) => {
-                        seen.lock().unwrap().found += 1;
+                        seen.lock().unwrap().found();
                         let (setup, q) = minimise(&mut sides, &done, q, itself).await;
                         let (a, b) = sides.ask(&q).await;
                         println!("-- seed {seed}: ANOTHER TABLE AFTER A WRITE\n{};\n{};\n-- real: {a:?}\n-- other: {b:?}\n", setup.join(";\n"), q.sql);
@@ -562,7 +607,7 @@ fn customers_queries_have_what_they_are_for() {
         all.extend(world.setup.iter().filter(|s| s.starts_with("CREATE")).cloned());
         all.extend((0..150).map(|_| world.query(&mut r).sql));
     }
-    for what in ["REFERENCES cust (id) ON DELETE SET NULL", "CREATE TRIGGER", "'garbage'", "'2024-02-30'", "9.994", "23:59:59.6", " a JOIN ", "p.id = p.id + 1000", "REPLACE", "ON DUPLICATE", "SAVEPOINT", "SET @n = (SELECT", SECOND] {
+    for what in ["REFERENCES cust (id) ON DELETE SET NULL", "CREATE TRIGGER", "'garbage'", "'2024-02-30'", "9.994", "23:59:59.6", " a JOIN ", "p.id = p.id + 1000", "REPLACE", "ON DUPLICATE", "SAVEPOINT", "SET @n = (SELECT", SECOND, "ALTER TABLE note"] {
         let n = all.iter().filter(|s| s.contains(what)).count();
         println!("{n} of {} have {what}", all.len());
         assert!(n >= 5, "{what}: {n}");
@@ -579,14 +624,15 @@ async fn random_queries_have_the_real_servers_answers() {
     let (seed, workers) = (number("ROLL_RANDOM_SEED", 1), number("ROLL_RANDOM_WORKERS", 4));
     let until = Instant::now() + Duration::from_secs(number("ROLL_RANDOM_SECS", 30));
     let seen: Arc<Mutex<Seen>> = Arc::default();
+    BEGAN.get_or_init(Instant::now);
     let mut all = Vec::new();
     for n in 0..workers {
         let url = urls.split(',').cycle().nth(n as usize).unwrap();
         let mut sides = Sides {
-            real: Side::open(url, format!("roll_random_a{n}")).await,
-            plain: Side::open(url, format!("roll_random_d{n}")).await,
-            other: Side::open(other.as_deref().unwrap_or(url), format!("roll_random_b{n}")).await,
-            bare: Side::open(other.as_deref().unwrap_or(url), format!("roll_random_c{n}")).await,
+            real: Side::open(url, format!("roll_random_a{n}"), true).await,
+            plain: Side::open(url, format!("roll_random_d{n}"), true).await,
+            other: Side::open(other.as_deref().unwrap_or(url), format!("roll_random_b{n}"), false).await,
+            bare: Side::open(other.as_deref().unwrap_or(url), format!("roll_random_c{n}"), false).await,
             own: false,
         };
         let same = if itself { &mut sides.other } else { &mut sides.plain };
@@ -599,6 +645,7 @@ async fn random_queries_have_the_real_servers_answers() {
     let seen = seen.lock().unwrap();
     println!("{} statements, {} differences, {} where MySQL differs with itself, {} where ours does without its indexes", seen.asked, seen.found, seen.unsure, seen.own);
     println!("{} of them writes, after which {} times an index disagreed with its table; {} times ours is like neither of MySQL's answers", seen.writes, seen.damaged, seen.neither);
+    println!("the first difference after {:.1?}", seen.first.unwrap_or_default());
     println!("{} queries answered rows, {} in all", seen.full, seen.rows);
     let mut known: Vec<_> = seen.known.iter().collect();
     known.sort_by_key(|(_, n)| std::cmp::Reverse(**n));

@@ -20,6 +20,7 @@ use crate::session::{Session, unknown_statement};
 use crate::table_locks::{TableLocks, definitions, everything};
 use futures::future::BoxFuture;
 use kv_store::{Counter, Isolation};
+use bytes::Bytes;
 use mysql_parser::ast::{self, SetItem, StatementKind as S};
 use mysql_types::types::NOT_FIXED;
 use crate::rows::Rows;
@@ -39,17 +40,17 @@ pub(crate) fn begun(tx: &kv_store::Tx, nested: bool) -> kv_store::Savepoint {
 
 impl Session {
     /// Run one statement and answer it. `text` is its own; `more`: another result follows.
-    pub(crate) fn run<'s>(&'s mut self, s: &'s ast::Statement, text: &'s [u8], params: &'s Params, more: bool, sink: &'s mut dyn Sink) -> Deep<'s, Result<()>> {
+    pub(crate) fn run<'s>(&'s mut self, s: &'s ast::Statement, text: Bytes, params: &'s Params, more: bool, sink: &'s mut dyn Sink) -> Deep<'s, Result<()>> {
         deep(async move {
             if !asks_about_the_last(&s.kind) {
                 self.warnings = self.fresh_warnings();
                 self.counts_before = std::mem::take(&mut self.counts_now);
             }
-            self.text = (text.to_vec(), s.span.start);
+            self.text = (text.clone(), s.span.start);
             self.count_statement(&s.kind);
             let grown = self.grown.mark();
             let out = match self.check_lost(&s.kind) {
-                Ok(()) => deep(self.dispatch(s, text, params, more, sink)).await,
+                Ok(()) => deep(self.dispatch(s, &text, params, more, sink)).await,
                 Err(e) => Err(e),
             };
             self.grown.back(grown);
