@@ -1599,3 +1599,29 @@ async fn between_bounds_that_are_no_dates() {
     }
     assert!(wrong.is_empty(), "{wrong}");
 }
+
+/// A change that both a child refuses and another row's key: InnoDB goes from index to index, and in each asks the
+/// children first. As 8.4.13 answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn children_refuse_before_another_row_does() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    for q in [
+        "CREATE TABLE o (id INT PRIMARY KEY, u INT UNIQUE, r INT, FOREIGN KEY (r) REFERENCES o (id))", "INSERT INTO o VALUES (1, 10, NULL), (2, 20, 1), (3, 30, NULL), (8, 80, 8)",
+        "CREATE TABLE p (id INT PRIMARY KEY, u INT UNIQUE)", "CREATE TABLE c (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES p (id) ON UPDATE CASCADE)", "INSERT INTO p VALUES (1, 10), (2, 20)", "INSERT INTO c VALUES (1, 1)",
+        "CREATE TABLE q (id INT PRIMARY KEY, u INT, UNIQUE KEY u (u))", "CREATE TABLE cq (id INT PRIMARY KEY, u INT, FOREIGN KEY (u) REFERENCES q (u))", "INSERT INTO q VALUES (1, 10), (2, 20)", "INSERT INTO cq VALUES (1, 10)",
+    ] {
+        assert!(c.run(q).await.starts_with("ok"), "{q}");
+    }
+    for (sql, code) in [
+        ("UPDATE o SET id = 3 WHERE id = 1", "1451"), ("UPDATE o SET id = 3 WHERE id = 2", "1062"), ("UPDATE o SET u = 20 WHERE id = 1", "1062"), ("UPDATE o SET id = 9, u = 20 WHERE id = 1", "1451"), ("UPDATE o SET id = 3 WHERE id = 8", "1451"),
+        ("UPDATE p SET id = 2 WHERE id = 1", "1062"), ("UPDATE q SET u = 20 WHERE id = 1", "1451"), ("UPDATE q SET id = 2 WHERE id = 1", "1062"), ("UPDATE q SET id = 2, u = 30 WHERE id = 1", "1062"),
+        ("INSERT INTO o VALUES (1, 77, NULL) ON DUPLICATE KEY UPDATE id = 3", "1451"), ("UPDATE o SET r = 99, u = 10 WHERE id = 3", "1062"), ("INSERT INTO o VALUES (3, 40, 99)", "1062"),
+    ] {
+        let said = c.run(sql).await;
+        assert!(said.starts_with(code), "{sql}: {said}");
+    }
+    let said = c.run("UPDATE IGNORE o SET id = 3 WHERE id = 1; SHOW WARNINGS").await;
+    assert!(said.starts_with("ok 0\nWarning|1451|"), "{said}");
+    assert_eq!(c.run("SELECT id, u, r FROM o; SELECT * FROM c").await, "1|10|NULL\n2|20|1\n3|30|NULL\n8|80|8\n1|1");
+}
