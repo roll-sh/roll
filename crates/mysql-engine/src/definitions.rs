@@ -584,7 +584,7 @@ impl Session {
     async fn alter_table(&mut self, a: &ast::AlterTable) -> Result<u64> {
         let name = self.full_name(&a.name)?;
         let to = new_name(a).map(|n| self.full_name(n)).transpose()?.filter(|to| *to != name);
-        self.alter(name, to, a).await
+        deep(self.alter(name, to, a)).await
     }
 
     /// `name` as `a` says, and with the name `to`.
