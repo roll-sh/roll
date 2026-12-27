@@ -136,16 +136,16 @@ impl Grouping {
                     self.add(key, args, aggregates, env).await?;
                 }
             }
-            self.out = Some((0, self.finish().into_iter()));
+            self.out = Some((0, self.finish(env)?.into_iter()));
         }
     }
 
-    fn finish(&mut self) -> Vec<Group> {
+    fn finish(&mut self, env: &mut Env) -> Result<Vec<Group>> {
         self.by_key.clear();
         let mut groups = std::mem::take(&mut self.groups);
         if self.rollup {
             // In the keys' order, and a sum after the groups it sums.
-            groups.sort_by(|(l, a, _), (m, b, _)| {
+            super::sort_by(&mut groups, &mut env.work, |(l, a, _), (m, b, _)| {
                 for (n, ty) in self.keys.iter().enumerate() {
                     let c = match (n < *l, n < *m) {
                         (true, true) => order(&a[n], &b[n], ty),
@@ -158,11 +158,14 @@ impl Grouping {
                     }
                 }
                 Ordering::Equal
-            });
+            })?;
         }
-        groups
+        Ok(groups)
     }
 }
+
+/// What a row takes here, in steps of some nanoseconds.
+const ROW: usize = 64;
 
 impl Collected {
     pub fn new(a: &Aggregate) -> Collected {
@@ -203,6 +206,7 @@ impl Collected {
     }
 
     fn feed(&mut self, a: &Aggregate, args: &[Value], env: &mut Env, charge: &mut Charge) -> Result<()> {
+        env.work.step(ROW)?;
         let (Some(state), Some(f)) = (&mut self.state, &a.func) else { return Ok(()) };
         // Only the ones that keep their rows grow.
         let grows = matches!(state, State::Text { .. } | State::Array(_) | State::Object(_));
@@ -225,14 +229,15 @@ impl Collected {
         let (Some(mut state), Some(f)) = (self.state, &a.func) else { return Ok(self.first.unwrap_or(Value::Null)) };
         let from = a.args.len();
         let mut waiting = self.waiting;
-        waiting.sort_by(|x, y| {
+        super::sort_by(&mut waiting, &mut env.work, |x, y| {
             let mut each = a.order.iter().enumerate().map(|(n, o)| {
                 let c = order(&x[from + n], &y[from + n], &o.expr.ty);
                 if o.desc { c.reverse() } else { c }
             });
             each.find(|c| c.is_ne()).unwrap_or(Ordering::Equal)
-        });
+        })?;
         for r in &waiting {
+            env.work.step(ROW)?;
             state.add(&f.0, &r[..from], env)?;
         }
         state.finish(&f.0, env)

@@ -216,6 +216,12 @@
   = COUNT(*) | MIN(id) | MAX(id) | SUM(a) | SUM(b) | COUNT(b)
   0 | \N | \N | \N | \N | 0
   rows 1
+> INSERT INTO f (a) VALUES (1)
+  ok 1 id 1600
+> SELECT LAST_INSERT_ID()
+  = LAST_INSERT_ID()
+  1600
+  rows 1
 == IGNORE
 > CREATE TABLE f (id INT AUTO_INCREMENT PRIMARY KEY, a TINYINT NOT NULL, b INT DEFAULT 7, UNIQUE KEY b (b))
   ok 0

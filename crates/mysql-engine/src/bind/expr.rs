@@ -75,6 +75,10 @@ impl Binder<'_> {
                 let full = base.as_ref().map_or(name.name.clone(), |b| format!("{}.{}", b.name, name.name));
                 let (value, ty) = (self.settings.system)(*scope, &full)?;
                 let mut e = typing::constant(value, ty);
+                // How the server describes them: 21 digits, or one for ON and OFF.
+                if e.ty.is_integer() {
+                    (e.nullable, e.ty.length) = (true, if e.ty.unsigned { 21 } else { 1 });
+                }
                 // Weaker than a column and stronger than a literal: it joins with whatever a client speaks.
                 if e.ty.is_string() && e.strength == Coercibility::Literal {
                     e.strength = Coercibility::System;
@@ -137,7 +141,9 @@ impl Binder<'_> {
                     if pairs.len() == 1 { pairs.into_iter().next().unwrap() } else { logic(ExprKind::Or, pairs) }
                 } else {
                     let (mut a, mut bound) = (self.expr(expr)?, self.exprs(list)?);
-                    let at = if list.len() == 1 { Beside::One } else { Beside::Several };
+                    // Among numbers a text that is none is an error only when a row gets to it.
+                    let texts = bound.iter().all(|e| e.ty.is_string() && matches!(e.kind, ExprKind::Const(_)));
+                    let at = if list.len() == 1 { Beside::One } else if texts { Beside::Several } else { Beside::Between };
                     for (e, written) in bound.iter_mut().zip(list) {
                         self.literals((expr, &mut a), (written, e), at)?;
                     }
@@ -643,6 +649,9 @@ impl Binder<'_> {
             // The least and the greatest ENUM or SET are those of their texts.
             if matches!(a.func, AggregateFunc::Min | AggregateFunc::Max) {
                 args = args.into_iter().map(|e| s.types.text(e)).collect::<Result<_, _>>()?;
+            }
+            if matches!(a.func, AggregateFunc::Sum | AggregateFunc::Avg) {
+                args = args.into_iter().map(|e| s.types.as_number(e)).collect::<Result<_, _>>()?;
             }
             let order = a.order_by.iter().map(|o| Ok(Order { expr: s.expr(&o.expr)?, desc: o.desc })).collect::<Bound<Vec<_>>>()?;
             Ok((args, order))

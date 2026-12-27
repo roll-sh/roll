@@ -193,6 +193,9 @@ Where MySQL's answer is a limit of how it is built, and nobody can rely on it:
 - `UPDATE … ORDER BY` and `DELETE … ORDER BY` go through all their rows, also when a trigger deletes some of them
   through a foreign key's cascade. MySQL stops at the first row that is gone, leaves the later ones as they were and
   says nothing. An `UPDATE` whose own row goes that way is error 1452; MySQL writes it all the same, without its parent.
+- `DELETE c, p FROM c JOIN p …` deletes every row that the join finds. Where `c` refers to `p` with `ON DELETE SET NULL`,
+  MySQL deletes the first child and its parent, the cascade sets the other children's reference to NULL, and they stay
+  in the table: of three children of one parent two are left, and it says 2 rows. Here it's 4, and none is left.
 
 ## Transactions nobody uses
 
@@ -435,7 +438,7 @@ wait for a turn; one more ends with 1041. A time limit is looked up by the call 
 | `JSON_CONTAINS`, `JSON_OVERLAPS` | (a + b) × log b for numbers and strings; a × b for objects and arrays in arrays, in steps | |
 | `JSON_SET` and its like | the paths, and what moves behind an element that comes or goes | |
 | `JSON_EXTRACT` | what it finds, once for each path | |
-| `REGEXP` and its functions, a JSON schema's patterns | text × places in the pattern. Up to 8 million of these the `regex` crate searches, which can't be ended: under about 100 ms at its worst. Beyond, the same automaton is followed in steps | a pattern has 64 KB at most and takes 8 MB compiled, counted as memory |
+| `REGEXP` and its functions, a JSON schema's patterns | text × places in the pattern. Up to 8 million of these the `regex` crate searches, which can't be ended: under about 100 ms at its worst. A pattern whose whole automaton fits in 64 KB (`error`, `timeout after [0-9]+ ms`; not one with `\b`), asked where it matches and not what its groups are, it searches in up to 32 MB: 10 MB took 13 to 50 ms. Beyond, the same automaton is followed in steps, about 50 ms for each MB for short ones | a pattern has 64 KB at most and takes 8 MB compiled, counted as memory |
 | those that look around or refer back | 10 million tries and 32 for each byte of the text, then 3699 | |
 | `JSON_SCHEMA_VALID` | a million schemas applied to values, 200 in one another | |
 | `AES_ENCRYPT`, `AES_DECRYPT`, `COMPRESS`, `UNCOMPRESS` | the text, in steps; `cfb1` enciphers eight blocks for each byte | |

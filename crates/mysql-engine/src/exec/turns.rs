@@ -124,10 +124,11 @@ mod tests {
             let (node, a, killer) = (node.clone(), a.clone(), killer.clone());
             std::thread::spawn(move || next(who, &a, &node, &killer).unwrap_err().code)
         }).collect();
-        while a.waiting.load(Relaxed) < WAITING {
+        // Three find no place, whichever they are; the others wait until they are told.
+        while calls.iter().filter(|c| c.is_finished()).count() < 3 {
             std::thread::sleep(Duration::from_millis(1));
         }
-        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(a.waiting.load(Relaxed), WAITING);
         killer.kill_query();
         let mut ended: Vec<u16> = calls.into_iter().map(|c| c.join().unwrap()).collect();
         ended.sort_unstable();
