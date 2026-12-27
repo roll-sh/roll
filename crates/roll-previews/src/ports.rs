@@ -258,6 +258,14 @@ pub trait Brancher: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Puts what `parent` itself hides into `columns` (a branch's masks), for a product whose
+    /// databases mask columns of their own (NoSQL): a branch never shows more than the database it
+    /// comes from. A column both name gets a mask that hides what both hide. Answers the columns
+    /// that hide more than `columns` said.
+    async fn hide_as_parent(&self, _parent: &str, _columns: &mut std::collections::BTreeMap<String, String>) -> anyhow::Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
     /// The preview has been idle a while: drop what the branch keeps for a quick start (a
     /// Postgres branch's local data directory, to object storage). Its next use brings it back.
     async fn idle(&self, _parent: &str, _branch: &str) -> anyhow::Result<()> {

@@ -139,9 +139,13 @@ export function secretsApi(project: string) {
     remove: (env: string, key: string, path = "/", type?: SecretType, ifVersion?: number) => req<Written>("DELETE", `${K(env, key)}${qs({ path, type, if_version: ifVersion })}`),
     /** A decoy key (an admin's): answered as the key, never its value. */
     addDecoy: (env: string, d: NewDecoy) => req<Secret>("POST", `${E(env)}/decoys`, d),
-    /** Reveals one value (audited). `resolve` (default true) expands references. */
-    value: (env: string, key: string, path = "/", resolve = true) =>
-      req<{ value: string; problems: Problem[] }>("GET", `${K(env, key)}/value${qs({ path, resolve: resolve ? undefined : "false" })}`),
+    /** Reveals one value (audited). `resolve` (default true) expands references. One that doesn't
+     *  resolve is an error saying why (409 `unresolved`), from an older server too. */
+    value: async (env: string, key: string, path = "/", resolve = true) => {
+      const v = await req<{ value: string; problems: Problem[] }>("GET", `${K(env, key)}/value${qs({ path, resolve: resolve ? undefined : "false" })}`);
+      if (v.problems.length) throw new SecretsError(`${key} didn't resolve: ${v.problems[0].problem}`, 409, "unresolved");
+      return v;
+    },
     /** A TOTP key's current code (audited as `secrets.totp`, without the code). */
     totp: (env: string, key: string, path = "/") => req<Totp>("GET", `${K(env, key)}/totp${qs({ path })}`),
     /** Check a one-time code against a TOTP key's seed (`write` on the key; each code accepted once,

@@ -5,6 +5,7 @@
 
 use super::query::{QueryCtx, arc, index_err, match_none, qse, value_text};
 use super::scripts::Painless;
+use crate::breaker::{Reservation, json_bytes};
 use crate::engine::fields::{FEATURE_FIELD, FieldInfo, Kind};
 use crate::error::{EsError, EsResult};
 use crate::json::{Number, Value};
@@ -1107,7 +1108,11 @@ pub fn terms_lookup(ctx: &QueryCtx, l: &crate::query::term_level::TermsLookup) -
             let counter = if doc.is_some() { &c.get_exists } else { &c.get_missing };
             counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let source = match doc.and_then(|(_, src)| src) {
-                Some(Value::Obj(m)) => Some(std::sync::Arc::new(m)),
+                Some(src @ Value::Obj(_)) => {
+                    let mut held = Reservation::new(ctx.cluster.breakers.request(ctx.cluster, st));
+                    held.add(json_bytes(&src) as u64, "<terms_lookup>")?;
+                    Some(Arc::new(LookedUp { source: src, _held: held }))
+                }
                 _ => None,
             };
             if let Some(m) = cache.as_mut() {
@@ -1117,16 +1122,24 @@ pub fn terms_lookup(ctx: &QueryCtx, l: &crate::query::term_level::TermsLookup) -
         }
     };
     drop(cache);
-    let Some(m) = source else { return Ok(Vec::new()) };
+    let Some(doc) = source else { return Ok(Vec::new()) };
+    let Value::Obj(m) = &doc.source else { return Ok(Vec::new()) };
     let mut out = Vec::new();
-    crate::engine::source::extract_values(&m, &l.path, &mut out);
+    crate::engine::source::extract_values(m, &l.path, &mut out);
     Ok(out.into_iter().filter(|v| !v.is_null()).cloned().collect())
 }
 
 type LookupKey = (String, String, Option<String>);
 
+/// A document a terms lookup fetched, charged to the `request` breaker for as long as the
+/// search keeps it.
+pub struct LookedUp {
+    source: Value,
+    _held: Reservation,
+}
+
 /// The terms lookup documents one search fetched (see [`LookupScope`]).
-pub type Lookups = std::sync::Arc<parking_lot::Mutex<std::collections::HashMap<LookupKey, Option<std::sync::Arc<crate::json::Map>>>>>;
+pub type Lookups = std::sync::Arc<parking_lot::Mutex<std::collections::HashMap<LookupKey, Option<std::sync::Arc<LookedUp>>>>>;
 
 thread_local! {
     /// Terms lookup documents fetched by the search running on this thread (see

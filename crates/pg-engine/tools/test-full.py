@@ -237,18 +237,19 @@ sys.exit(n > 0)
 ''')
         (s.root / 'queries.py').write_text((s.root / 'joins.py').read_text().replace('the_query', 'another_query'))
         head = s.origin()
-        code = s.run(STUB_ENGINE='1', FS_RANDOM_TOOL=str(s.root / 'joins.py'), FS_RANDOM_QUERIES_TOOL=str(s.root / 'queries.py'))
+        code = s.run(STUB_ENGINE='1', FS_RANDOM_TOOL=str(s.root / 'joins.py'), FS_RANDOM_QUERIES_TOOL=str(s.root / 'queries.py'), FS_SERIALIZABLE_TOOL=str(s.root / 'queries.py'))
         ran = [l.split() for l in (s.root / 'joins').read_text().splitlines()]
         lo, hi = map(int, ran[0][1].split('-'))
         engine = str(s.bt / 'full/wt/target/verify-checked/roll-engine')
-        expect((code, [r[0] for r in ran], hi - lo, ran[0][2:4], ran[1][1:6], ran[2][1:5]),
-               (0, [engine] * 3, 1, ['--n', '2500'], [str(lo), '--n', '2500', '--shapes', 'wide'], ['--seed', str(lo), '--seconds', '120']), 'random queries: three runs, their build, new seeds')
-        first = f'full {head[0]} green' + (f'; random joins: {differ} differ (seeds {lo}-{hi}); random queries: {differ} differ (seeds {lo})' if differ else '')
+        expect((code, [r[0] for r in ran], hi - lo, ran[0][2:4], ran[1][1:6], ran[2][1:5], ran[3][1:], ran[4][1:5]),
+               (0, [engine] * 5, 1, ['--n', '2500'], [str(lo), '--n', '2500', '--shapes', 'wide'], ['--seed', str(lo), '--seconds', '120'],
+                ['--seed', str(lo), '--seconds', '60', '--areas', 'pulled,selfjoins', *ran[3][-2:]], ['--seed', str(lo), '--seconds', '90']), 'random queries: five runs, their build, new seeds')
+        first = f'full {head[0]} green' + (f'; random joins: {differ} differ (seeds {lo}-{hi}); random queries: {differ} differ (seeds {lo}); pulled-up queries: {differ} differ (seeds {lo}); random serializable: {differ} differ (seeds {lo})' if differ else '')
         expect((s.result()[0], s.green(), len(s.passes()), s.origin()), (first, head[0], 1, head), 'random queries: the result, the head green, one pass, nothing pushed')
         text = '\n'.join(s.result())
         expect(('SELECT the_query;' in text, 'SELECT another_query;' in text), (bool(differ),) * 2, 'random queries: the queries in the report')
         expect([l.split('\t')[2:] for l in (s.bt / 'random-joins.tsv').read_text().splitlines()],
-               [[f'{lo}-{hi}', f'{differ} differ', 'random joins'], [str(lo), '0 differ', 'wide joins'], [str(lo), f'{differ} differ', 'random queries']], 'random queries: the ledger')
+               [[f'{lo}-{hi}', f'{differ} differ', 'random joins'], [str(lo), '0 differ', 'wide joins'], [str(lo), f'{differ} differ', 'random queries'], [str(lo), f'{differ} differ', 'pulled-up queries'], [str(lo), f'{differ} differ', 'random serializable']], 'random queries: the ledger')
         s.close()
     # A fetch that fails twice (another fetch held a lock): the suite tries again and judges the head.
     s = Scratch(script, {'c1': [DOCS]})

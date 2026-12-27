@@ -1,7 +1,7 @@
 //! Range and multirange types: `int4range`, `tstzrange`, ..., user ranges (CREATE TYPE ... AS
 //! RANGE) and their multiranges. Values don't carry their type; bounds are plain subtype values.
 
-use super::text::{FormatCtx, format_plain, parse_value};
+use super::text::{FormatCtx, format_plain, format_value, parse_value};
 use super::collation::Collation;
 use super::{DataType, Value};
 use crate::error::{Error, Result, code};
@@ -957,26 +957,44 @@ fn escape_bound(out: &mut String, v: &str) {
     }
 }
 
-/// `range_out`.
+/// `range_out`, its bounds by what their values say.
 pub fn format(r: &Range, ctx: &FormatCtx) -> String {
+    format_by(r, |v| format_plain(v, ctx))
+}
+
+/// `range_out` of a range over `subtype`: a regclass bound is its name.
+pub fn format_as(r: &Range, subtype: &DataType, ctx: &FormatCtx) -> String {
+    format_by(r, |v| format_value(v, subtype, ctx))
+}
+
+fn format_by(r: &Range, bound: impl Fn(&Value) -> String) -> String {
     if r.empty {
         return "empty".into();
     }
     let mut s = String::new();
     s.push(if r.lower_inc { '[' } else { '(' });
     if let Some(l) = &r.lower {
-        escape_bound(&mut s, &format_plain(l, ctx));
+        escape_bound(&mut s, &bound(l));
     }
     s.push(',');
     if let Some(u) = &r.upper {
-        escape_bound(&mut s, &format_plain(u, ctx));
+        escape_bound(&mut s, &bound(u));
     }
     s.push(if r.upper_inc { ']' } else { ')' });
     s
 }
 
 pub fn format_multi(m: &[Range], ctx: &FormatCtx) -> String {
-    let parts: Vec<String> = m.iter().map(|r| format(r, ctx)).collect();
+    braces(m, |r| format(r, ctx))
+}
+
+/// `format_multi` of a multirange over `subtype`.
+pub fn format_multi_as(m: &[Range], subtype: &DataType, ctx: &FormatCtx) -> String {
+    braces(m, |r| format_as(r, subtype, ctx))
+}
+
+fn braces(m: &[Range], one: impl Fn(&Range) -> String) -> String {
+    let parts: Vec<String> = m.iter().map(one).collect();
     format!("{{{}}}", parts.join(","))
 }
 

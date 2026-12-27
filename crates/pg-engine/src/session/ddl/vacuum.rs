@@ -541,6 +541,7 @@ impl Ddl<'_, '_> {
                                 } else {
                                     None
                                 };
+                                d.ctx.txn.borrow().ssi_rewritten(r.oid);
                                 let native = d.native_files(&r);
                                 let kept = d.measure_rewritten(&r, None)?;
                                 if let Some((pages, dead, began)) = before {
@@ -1666,6 +1667,7 @@ impl Ddl<'_, '_> {
             };
             // New row ids put the rows in index order. reform_and_rewrite_tuple keeps each
             // version's xmin, including versions held for the commit.
+            self.ctx.txn.borrow().ssi_rewritten(t.oid);
             crate::exec::dml::truncate(t, self.ctx)?;
             let (given, held) = match input {
                 ClusterInput::Stored(packed, order) => {

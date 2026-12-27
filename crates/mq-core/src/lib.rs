@@ -17,6 +17,7 @@ pub mod gate;
 pub mod log;
 pub mod message;
 pub mod meta;
+pub mod pace;
 pub mod policy;
 pub mod queue;
 pub mod transport;

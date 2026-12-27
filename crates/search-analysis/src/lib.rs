@@ -158,6 +158,10 @@ impl Default for IndexVersion {
     }
 }
 
+/// The most filters an analyzer of a new index, or of an `_analyze` request, may have: char filters
+/// and token filters, those inside its `multiplexer` and `condition` filters included.
+pub const MAX_FILTERS: usize = 1_000;
+
 /// Index-level settings analysis components read, plus the hooks into the rest of the engine.
 #[derive(Clone)]
 pub struct IndexOptions {
@@ -175,6 +179,9 @@ pub struct IndexOptions {
     pub max_token_count: usize,
     /// The index name, which a few error texts include (None for `_analyze` without an index).
     pub index_name: Option<String>,
+    /// The settings are a new index's or template's, whose analyzers may have [`MAX_FILTERS`].
+    /// An index that exists keeps the ones it was made with.
+    pub new: bool,
 }
 
 impl Default for IndexOptions {
@@ -187,6 +194,7 @@ impl Default for IndexOptions {
             synonym_sets: None,
             max_token_count: 10_000,
             index_name: None,
+            new: false,
         }
     }
 }

@@ -186,7 +186,10 @@ pub struct Problem {
 /// Resolved values (`…/values`, `…/resolve`).
 #[derive(Debug, Serialize)]
 pub struct Values {
+    /// Never a key that doesn't resolve: it's in `problems` with why, so no reader takes an empty
+    /// text (or a `${…}` left as written) for its value. One saved empty is here, empty.
     pub values: BTreeMap<String, Value>,
+    /// Why each of those is left out; and the keys whose value is here but breaks their type rule.
     pub problems: Vec<Problem>,
     pub leases: Vec<String>,
     /// When each of `leases` ends (ms), as the lease list's `expires_at` says: a consumer renews
@@ -198,6 +201,10 @@ pub struct Values {
     pub dynamic: Vec<String>,
     /// Sensitive keys left out (only roll's runtimes and syncs read them).
     pub withheld: Vec<String>,
+    /// Keys [`Secrets::values_without_bound`] left out because they're bound to hosts: for roll's
+    /// own runtimes, which name them and never take another folder's key of the same name instead.
+    #[serde(skip)]
+    pub bound: Vec<String>,
     /// Sensitive keys whose values are here (a runtime's read): it uses them and never shows them.
     pub sensitive: Vec<String>,
     /// Keys whose value comes from a link to a resource (any mode): a consumer that reaches
@@ -1436,8 +1443,9 @@ impl Secrets {
         Ok(one)
     }
 
-    /// One secret's value, resolved unless `resolve` is false. Audited.
-    pub fn reveal(&self, project: &str, slug: &str, path: &str, key: &str, resolve: bool, caller: &Caller) -> Result<(Value, Vec<Problem>)> {
+    /// One secret's value, resolved unless `resolve` is false. Audited. One that doesn't resolve is
+    /// an error naming it and why, never an empty text; one saved empty is its value.
+    pub fn reveal(&self, project: &str, slug: &str, path: &str, key: &str, resolve: bool, caller: &Caller) -> Result<Value> {
         let path = names::path(path)?;
         // Its approved reveal is used last, once the value is there to hand out (`entry_value`):
         // a 429, a sensitive key or a missing one leaves it unused.
@@ -1445,8 +1453,15 @@ impl Secrets {
         self.read_quota(caller)?;
         let narrowed = self.caller_for(project, slug, caller)?;
         let (v, problems, leases) = self.reveal_entry(project, slug, &path, key, resolve, &narrowed)?;
+        if let Some(p) = problems.first() {
+            // No value handed out, so nothing the read issued may outlive it.
+            for lease in &leases {
+                self.revoke_leases_where("id = ?", lease);
+            }
+            return Err(Error::Conflict("unresolved", format!("{key} didn't resolve: {}", p.problem)));
+        }
         self.audit_read(project, &narrowed, "secrets.reveal", Some(slug), Some(&path), &[key.to_string()], &format!("revealed {key}{}", lease_note(&leases)))?;
-        Ok((v, problems))
+        Ok(v)
     }
 
     /// One secret's value for a reveal-like read, unaudited (the caller audits it): `caller` is
@@ -1617,8 +1632,8 @@ impl Secrets {
 
     /// [`Secrets::values_for`] (resolved) for `consumer`, with every key bound to hosts left out
     /// before anything of it is decrypted or audited, and so is any key whose value references one
-    /// (a problem naming both): a consumer whose placeholders can't be issued (its maker can't
-    /// reveal there any more) still never gets a bound key's value.
+    /// (a problem naming both, and in `withheld`): a consumer whose placeholders can't be issued
+    /// (its maker can't reveal there any more) still never gets a bound key's value.
     pub fn values_without_bound(&self, project: &str, slug: &str, path: &str, consumer: &str, dynamic: bool, caller: &Caller) -> Result<Values> {
         self.values_inner(project, slug, path, true, Some(consumer), dynamic, Bound::Withheld, caller)
     }
@@ -1696,6 +1711,7 @@ impl Secrets {
         let mut values = BTreeMap::new();
         let mut problems = vec![];
         let mut withheld = vec![];
+        let mut bound_out = vec![];
         let mut sensitive = vec![];
         // Set, but not in this answer (withheld, or dynamic under `dynamic=false`): not missing.
         let mut left_out = vec![];
@@ -1714,6 +1730,7 @@ impl Secrets {
             }
             // A sharing project's key has its binding there.
             if matches!(how, Bound::Withheld) && (bound.contains_key(&e.row.id) || (e.row.project_id != project && !matches!(self.binding(&e.row.id), Ok(None)))) {
+                bound_out.push(e.row.key.clone());
                 left_out.push(e.row.key.clone());
                 continue;
             }
@@ -1749,13 +1766,19 @@ impl Secrets {
             if let Some(b) = r.through_bound(e) {
                 problems.push(Problem { key: e.row.key.clone(), problem: format!("references {b}, which is bound to hosts: bind {} to them too, or reference it differently", e.row.key) });
                 left_out.push(e.row.key.clone());
+                // Held back on purpose, like the key it references: its reader tells it from a failure.
+                if matches!(how, Bound::Withheld) {
+                    withheld.push(e.row.key.clone());
+                }
+                continue;
+            }
+            if let Some(p) = problem {
+                problems.push(Problem { key: e.row.key.clone(), problem: p });
+                left_out.push(e.row.key.clone());
                 continue;
             }
             if r.tainted(e) {
                 sensitive.push(e.row.key.clone());
-            }
-            if let Some(p) = problem {
-                problems.push(Problem { key: e.row.key.clone(), problem: p });
             }
             values.insert(e.row.key.clone(), v);
         }
@@ -1817,7 +1840,7 @@ impl Secrets {
         let links: Vec<Linked> = entries.iter().filter(ours).filter_map(|e| e.row.link.as_ref().map(|l| Linked::of(&e.row.key, l))).collect();
         let linked = links.iter().map(|l| l.name.clone()).collect();
         let plain = entries.iter().filter(ours).filter(|e| names::plain(&e.row.tags) || e.row.link.as_ref().is_some_and(|l| self.plain_field(l))).map(|e| e.row.key.clone()).collect();
-        Ok(Values { values, problems, leases, lease_ends, dynamic, linked, links, plain, withheld, sensitive, followed, placeholders })
+        Ok(Values { values, problems, leases, lease_ends, dynamic, linked, links, plain, withheld, bound: bound_out, sensitive, followed, placeholders })
     }
 
     /// A folder's own values as they were after change `seq` (or at time `at`): what was stored
@@ -1884,7 +1907,7 @@ impl Secrets {
         }
         let keys: Vec<String> = values.keys().cloned().collect();
         self.audit_read(project, caller, "secrets.export", Some(slug), Some(&path), &keys, &format!("exported {} as of change #{seq}", crate::write::plural(keys.len(), "value")))?;
-        Ok((seq, Values { values, problems, leases: vec![], lease_ends: BTreeMap::new(), dynamic: vec![], linked, links, plain, withheld, sensitive: vec![], followed, placeholders: vec![] }))
+        Ok((seq, Values { values, problems, leases: vec![], lease_ends: BTreeMap::new(), dynamic: vec![], linked, links, plain, withheld, bound: vec![], sensitive: vec![], followed, placeholders: vec![] }))
     }
 
     /// What moves when the project's values may have: its change counter and its resources'
@@ -2380,7 +2403,7 @@ impl Secrets {
             let sensitive = stamps.keys.iter().filter(|k| k.flags & TAINTED != 0 && answered(k)).map(|k| k.key.to_string()).collect();
             let links: Vec<Linked> = stamps.keys.iter().filter_map(|k| k.link.as_ref().map(|l| Linked { name: k.key.to_string(), kind: l.0.to_string(), r#ref: l.1.to_string() })).collect();
             let linked = links.iter().map(|l| l.name.clone()).collect();
-            let v = Values { values, problems, leases: vec![], lease_ends: BTreeMap::new(), dynamic: named(DYNAMIC), withheld, sensitive, linked, links, plain: named(PLAIN), followed: vec![], placeholders: vec![] };
+            let v = Values { values, problems, leases: vec![], lease_ends: BTreeMap::new(), dynamic: named(DYNAMIC), withheld, bound: vec![], sensitive, linked, links, plain: named(PLAIN), followed: vec![], placeholders: vec![] };
             Delta { delta: true, digest: d.digest.clone(), basis: basis.clone(), removed, stamps: sent, values: v }
         };
         // The stamp the caller holds for a key, if it's the key's now.
@@ -2416,6 +2439,7 @@ impl Secrets {
             let (v, problem) = r.entry(e);
             if let Some(p) = problem {
                 problems.push(Problem { key: e.row.key.clone(), problem: p });
+                continue;
             }
             values.insert(e.row.key.clone(), v);
         }
@@ -2471,6 +2495,12 @@ impl Secrets {
             if v.is_empty() {
                 return Err(Error::NotFound(format!("no secret {key} in {slug}:{path}")));
             }
+            // A move names the folder the key came from only to who may read that folder too. (A whole
+            // change takes a read of the whole environment, so there it always does.)
+            let moved = |w: String| {
+                let elsewhere = w.strip_prefix("moved from ").is_some_and(|from| !caller.allows(Action::Read, &Scope::at(project, slug, from).key(key)));
+                if elsewhere { "moved".to_string() } else { w }
+            };
             // A version's fingerprint only where the caller may reveal the key, as its row in
             // the list shows one ([`Caller::sees`]). None of a key that's sensitive now, nor of a
             // version written while it was or before (an older one holds the same value).
@@ -2478,7 +2508,7 @@ impl Secrets {
             Ok(v.into_iter()
                 .map(|(v, closed)| {
                     let shown = caller.sees_key(project, slug, &path, key, now_sensitive || closed);
-                    Version { fp: v.fp.filter(|_| shown), ..v }
+                    Version { fp: v.fp.filter(|_| shown), what: v.what.into_iter().map(moved).collect(), ..v }
                 })
                 .collect())
         })
@@ -2836,8 +2866,8 @@ impl<'a> Resolver<'a> {
         self.through_bound.get(&format!("{}:{}:{}", e.row.env_id, e.row.path, e.row.key)).map(String::as_str)
     }
 
-    /// An entry's value and the first problem resolving it (the value then keeps the
-    /// unresolved reference's text).
+    /// An entry's value and the first problem resolving it. With a problem the value is nobody's to
+    /// use: empty, or the text with the reference unresolved.
     pub fn entry(&mut self, e: &Entry) -> (Value, Option<String>) {
         // Every value goes through here: a followed link is neither read, issued nor decrypted.
         if let Some(l) = self.followed(e) {

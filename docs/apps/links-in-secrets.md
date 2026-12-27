@@ -87,8 +87,8 @@ resources.
    by apps; any other link is, and the folder's keys still win over it by name. A
    `data: "branch"` environment keeps dropping roll secrets keys linked to its own resources
    (`parents`), and gets its branches through apps. A link key whose resource is deleted or not
-   answering is left out of roll secrets' resolve (not a failed deploy): apps reads the link
-   itself and leaves its variables out with a notice, as before.
+   answering is left out of roll secrets' resolve: apps reads the link itself, and a deploy stops
+   when it can't either, naming the variables and the link (README, "Secrets and environments").
 
 6. **What apps wrote is recorded** per service, environment and link (`link_keys`): the names, a
    change request it waits on (no deploy opens another), or the caller roll secrets refused (their
@@ -181,7 +181,7 @@ test. The managed kinds and B's use came next (below).
   (a type rule's misfit, a reference's) stays: the deploy fails as for any key. A refusal of the
   whole resolve is an error before that. The log line names the key and the class
   (`link_unresolved`), never the problem's words, which can name a host. A managed link with some
-  keys left out has all its keys left out, with a notice. The rule stays in rolld until a second
+  keys left out has all its keys left out, which stops a deploy. The rule stays in rolld until a second
   product needs it (then roll secrets makes it an option, `partial_links`). A managed key whose
   resource is deleted still resolves its stored value: roll secrets ends what it issued, at once,
   when the key is deleted (unlink, the service's delete).

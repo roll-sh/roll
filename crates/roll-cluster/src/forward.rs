@@ -164,6 +164,18 @@ pub fn hops(req: &Request) -> u8 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Indexing;
 
+/// Request bodies up to this size are kept so a request can be routed again.
+const RETRY_BODY: usize = 4 << 20;
+
+/// How long to wait before routing again, if `resp` says nothing ran ([`unavailable`]).
+fn unavailable_for(resp: &Response) -> Option<Duration> {
+    if resp.status() != StatusCode::SERVICE_UNAVAILABLE {
+        return None;
+    }
+    let ms = resp.headers().get(UNAVAILABLE_HEADER)?.to_str().ok()?.parse::<u64>().ok()?;
+    Some(Duration::from_millis(ms))
+}
+
 /// The answer for a key this node can't serve right now: 503 with `Retry-After` (whole
 /// seconds) and `x-roll-code-unavailable` (milliseconds), which tells a forwarding node to
 /// route again rather than pass the 503 on.
@@ -384,6 +396,63 @@ impl Cluster {
             tokio::time::sleep(wait.min(self.inner.cfg.max_retry_wait)).await;
         }
         unavailable(self.inner.cfg.sweep_every)
+    }
+
+    /// How long a request waits for a tenant that's moving: a lease, two sweeps and a margin.
+    pub fn ride_out(&self) -> Duration {
+        let c = self.config();
+        c.lease_ttl + c.sweep_every * 2 + Duration::from_secs(1)
+    }
+
+    /// [`Cluster::dispatch`], riding out moves ([`Cluster::ride_out`]) when the request's body is
+    /// small enough to send again.
+    pub async fn dispatch_waiting<F, Fut>(&self, key: &str, req: Request, local: F) -> Response
+    where
+        F: FnOnce(Request) -> Fut + Clone,
+        Fut: Future<Output = Response>,
+    {
+        if let Some(from) = req.extensions().get::<Forwarded>().map(|f| f.node.clone()) {
+            // Never back to where it came from: the two nodes disagree for a moment.
+            if let Ok(Route::Forward(n)) = self.route_async(key).await
+                && n.id == from
+            {
+                self.forget(key);
+                return unavailable(Duration::from_millis(50));
+            }
+        }
+        let run = |local: F| {
+            move |req: Request, guard: Guard| async move {
+                let resp = local(req).await;
+                drop(guard);
+                resp
+            }
+        };
+        let small = req.body().size_hint().exact().is_some_and(|n| n <= RETRY_BODY as u64);
+        if hops(&req) > 0 || !small {
+            return self.dispatch(key, req, run(local)).await;
+        }
+        let (parts, body) = req.into_parts();
+        let body = match axum::body::to_bytes(body, RETRY_BODY).await {
+            Ok(b) => b,
+            Err(e) => return plain(StatusCode::BAD_REQUEST, format!("reading the request body: {e}")),
+        };
+        let deadline = tokio::time::Instant::now() + self.ride_out();
+        loop {
+            let req = Request::from_parts(parts.clone(), Body::from(body.clone()));
+            let resp = self.dispatch(key, req, run(local.clone())).await;
+            let wait = match unavailable_for(&resp) {
+                Some(w) => w,
+                None if resp.status() == StatusCode::LOOP_DETECTED => {
+                    self.forget(key);
+                    Duration::from_millis(50)
+                }
+                None => return resp,
+            };
+            if tokio::time::Instant::now() + wait >= deadline {
+                return resp;
+            }
+            tokio::time::sleep(wait.min(self.config().max_retry_wait).max(Duration::from_millis(20))).await;
+        }
     }
 
     /// [`Cluster::route`] without blocking the async runtime: answered from memory when it can,

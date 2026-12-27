@@ -55,6 +55,13 @@ impl Orgs {
 pub trait OrgReach: Send + Sync {
     fn orgs(&self, user: &str) -> std::result::Result<Orgs, String>;
 
+    /// Whether `user` is still signed in with the session `session` (`ses_…`), and still roll's
+    /// admin where `admin` says they were: a sandbox's preview lets a browser in only so long
+    /// (`agents/sandbox/ports.rs`).
+    fn login_live(&self, _user: &str, _session: &str, _admin: bool) -> std::result::Result<bool, String> {
+        Ok(true)
+    }
+
     /// [`OrgReach::orgs`] of the person whose roll code owner is `code_owner` (`own_…`): a bot's
     /// asker or person (docs/code/bots.md §4.1), known to roll code only by their owner.
     fn orgs_of_owner(&self, _code_owner: &str) -> std::result::Result<Orgs, String> {

@@ -1157,10 +1157,10 @@ impl Engine {
     }
 
     /// The preview's secrets resolved as its code gets them, for `consumer` (a start of a service,
-    /// a job), unresolved keys said once in its activity (a check fails on them; a preview starts
-    /// without them, saying which). The leases of the dynamic credentials among them come back
-    /// too: the caller keeps them while what it starts runs ([`Engine::keep_leases`]) or revokes
-    /// them when it's done.
+    /// a job), unresolved keys left out and said once in its activity (a check fails on them; a
+    /// preview starts without them, saying which and why). The leases of the dynamic credentials
+    /// among them come back too: the caller keeps them while what it starts runs
+    /// ([`Engine::keep_leases`]) or revokes them when it's done.
     /// Also the keys whose values are plain (a host, a port: roll secrets' `plain`, and a followed
     /// key whose field isn't a credential), which a preview's logs may show.
     pub(super) async fn resolve_secrets(&self, r: &Row, untrusted: bool, dynamic: bool, consumer: &str) -> anyhow::Result<(Vec<(String, String)>, Vec<String>, Vec<String>)> {
@@ -1195,10 +1195,17 @@ impl Engine {
         let mut problems = got.problems.clone();
         problems.sort();
         let new = self.secrets_told.lock().insert(r.id.clone(), problems.clone()).is_none_or(|before| before != problems);
-        if new && !problems.is_empty() {
-            let shown: Vec<&str> = problems.iter().take(10).map(String::as_str).collect();
-            let more = problems.len().saturating_sub(shown.len());
-            let _ = self.store.log(&r.id, &format!("secrets that don't resolve: {}{}", shown.join("; "), if more > 0 { format!(" (and {more} more)") } else { String::new() }));
+        if new {
+            // `KEY: why`: a key with no value is left out (a value that only breaks its type rule
+            // is there, and a problem of the whole read names no key).
+            let (left_out, other): (Vec<&str>, Vec<&str>) = problems.iter().map(String::as_str).partition(|p| p.split_once(": ").is_some_and(|(k, _)| !k.contains(' ') && !got.values.iter().any(|(have, _)| have == k)));
+            for (said, of) in [("left out, so it runs without them until they resolve in roll secrets and it starts again", left_out), ("its secrets have a problem", other)] {
+                if !of.is_empty() {
+                    let shown: Vec<&str> = of.iter().take(10).copied().collect();
+                    let more = of.len().saturating_sub(shown.len());
+                    let _ = self.store.log(&r.id, &format!("{said}: {}{}", shown.join("; "), if more > 0 { format!(" (and {more} more)") } else { String::new() }));
+                }
+            }
         }
         // A followed key: the branch's value for that field, or blank (never the parent's).
         let mut values = got.values;

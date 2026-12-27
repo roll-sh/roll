@@ -228,6 +228,14 @@ fn db_failed(whose: &str, e: &code_sql::Error) -> String {
     reference
 }
 
+/// The rules `ref` is masked under now ([`Resources::mask_digest`]), or that it can't be told.
+fn masked_under(resources: &Arc<dyn Resources>, project: &str, kind: LinkKind, r#ref: &str) -> Result<Option<String>> {
+    resources.mask_digest(project, kind, r#ref).map_err(|e| {
+        tracing::warn!(project, kind = kind.as_str(), r#ref, error = %e, "apps: whether a resource's copy is masked couldn't be told");
+        Error::Unavailable("whether its data is masked can't be read now; try again in a moment".into())
+    })
+}
+
 /// A purge's roll secrets folders as its answer and audit entries say them: the environments
 /// whose `/services/<id>` folder went, and those where it stays, with why.
 fn folders_answer(folders: &[integrations::FolderGone]) -> Value {
@@ -608,6 +616,15 @@ pub struct Deps {
     pub workspace: Option<Arc<roll_workspace::Workspace>>,
 }
 
+/// What a read found: `Ok(None)` when it isn't there, `Err` when it couldn't be read, for rolld's gate.
+pub fn known<T>(read: Result<T>) -> std::result::Result<Option<T>, String> {
+    match read {
+        Ok(v) => Ok(Some(v)),
+        Err(Error::NotFound(_)) => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 pub struct Apps {
     pub cfg: AppsConfig,
     pub store: Store,
@@ -730,9 +747,13 @@ pub struct Apps {
     pub(crate) intercept_cas: Mutex<HashMap<String, crate::deploy::Serving>>,
     /// The next CA a closed network's proxy switches to once every service on it trusts it.
     pub(crate) intercept_pending: Mutex<HashMap<String, crate::deploy::Serving>>,
-    /// When each closed environment's instances were last moved to a new CA (at most every ten
-    /// minutes, an hour after a move that failed, whatever answers in between).
-    pub(crate) intercept_renewing: Mutex<HashMap<String, i64>>,
+    /// When each closed environment's instances may be moved to a new CA again (at most every ten
+    /// minutes, an hour after a move that failed, whatever answers in between), and what couldn't
+    /// be read when that was last looked at, which a move waits for.
+    pub(crate) intercept_renewing: Mutex<HashMap<String, (i64, Option<live::Unread>)>>,
+    /// Pushes whose checks passed and whose deploy couldn't be queued, by [`deploy::waiting`]:
+    /// since when ([`Self::settle_ci_waits`]).
+    pub(crate) ci_failing: Mutex<HashMap<String, i64>>,
     /// Closed environments whose running instances may trust a CA their proxy doesn't serve
     /// (adopted after a takeover, woken while their template was made again): moved again until
     /// a deploy of theirs is live.
@@ -1093,6 +1114,14 @@ impl Shown {
     }
 }
 
+/// A link that didn't give its variables ([`ResolvedVars::missing`]).
+pub struct Missing {
+    pub kind: LinkKind,
+    pub r#ref: String,
+    /// A sentence naming the variables, the link and why.
+    pub said: String,
+}
+
 #[derive(Default)]
 pub struct ResolvedVars {
     pub vars: Vec<(String, String)>,
@@ -1103,6 +1132,11 @@ pub struct ResolvedVars {
     /// `roll://` references that didn't resolve, as `VAR (roll://…): why`: left out, and a deploy
     /// fails on them ([`ResolvedVars::check_refs`]); a listing just shows them unresolved.
     pub refused: Vec<String>,
+    /// Links that didn't give their variables (the resource gone or not answering): a deploy
+    /// fails on them too. Never what's left out on purpose (a preview's, a kind that can't be
+    /// branched, data an environment with its own goes without), nor a link whose variables are
+    /// all set some other way.
+    pub missing: Vec<Missing>,
     /// Each `roll://` variable's reference: what staleness is judged by (a value's change is the
     /// secrets digest's to say), so a listing and a deploy hash the same.
     pub ref_texts: BTreeMap<String, String>,
@@ -1134,11 +1168,28 @@ pub struct ResolvedVars {
 }
 
 impl ResolvedVars {
-    /// A deploy's check: every `roll://` reference resolved.
+    /// A deploy's check: every `roll://` reference resolved and every link gave its variables.
     pub fn check_refs(&self) -> Result<()> {
-        match self.refused.first() {
-            Some(r) => Err(Error::Conflict(format!("{r} didn't resolve{}", if self.refused.len() > 1 { format!(" (and {} more)", self.refused.len() - 1) } else { String::new() }))),
+        match self.unread() {
             None => Ok(()),
+            Some(u) if u.starts => Err(Error::Conflict(format!("{}. Nothing was put live, and what's live now stays as it is. If the app doesn't need this link any more, unlink it and deploy again", u.why))),
+            Some(u) => Err(Error::Conflict(u.why)),
+        }
+    }
+
+    /// The check of roll's own move of what's live to the same version (a closed environment's
+    /// next interception CA): it goes on without a link's variables, where a deploy stops.
+    pub(crate) fn check_move(&self) -> Result<()> {
+        if self.refused.is_empty() { Ok(()) } else { self.check_refs() }
+    }
+
+    /// What of them couldn't be read: references first, since nothing starts without those.
+    pub(crate) fn unread(&self) -> Option<live::Unread> {
+        let and_more = |n: usize| if n > 1 { format!(" (and {} more)", n - 1) } else { String::new() };
+        match (self.refused.first(), self.missing.first()) {
+            (Some(r), _) => Some(live::Unread { why: format!("{r} didn't resolve{}", and_more(self.refused.len())), starts: false, once: false }),
+            (None, Some(m)) => Some(live::Unread { why: format!("{}{}", m.said, and_more(self.missing.len())), starts: true, once: false }),
+            (None, None) => None,
         }
     }
 }
@@ -1284,6 +1335,7 @@ impl Apps {
             intercept_cas: Mutex::new(HashMap::new()),
             intercept_pending: Mutex::new(HashMap::new()),
             intercept_renewing: Mutex::new(HashMap::new()),
+            ci_failing: Mutex::new(HashMap::new()),
             intercept_stale: Mutex::new(Default::default()),
             viewed_templates: Mutex::new(HashMap::new()),
             seed_locks: Mutex::new(HashMap::new()),
@@ -2981,12 +3033,16 @@ impl Apps {
     }
 
     /// Whether `env` of `service` is protected to roll's rules ([`Store::env_protected`]): what
-    /// rolld's gate is told for a request naming it, and what apps' own second checks build their
-    /// resources with. `None` when it can't be read (no rule limited to unprotected resources
-    /// reaches it then).
+    /// apps' own second checks build their resources with. `None` when it can't be read (no rule
+    /// limited to unprotected resources reaches it then).
     pub fn env_protected(&self, service: &str, env: &str) -> Option<bool> {
-        let resources = &self.deps.resources;
-        self.store.env_protected(service, env, &|p, k, r| resources.mask_digest(p, k, r)).ok()
+        self.read_env_protected(service, env).ok().flatten()
+    }
+
+    /// [`Apps::env_protected`] as rolld's gate is told it: `Ok(None)` for no such service, `Err` when
+    /// it couldn't be read, which the gate never takes for either answer.
+    pub fn read_env_protected(&self, service: &str, env: &str) -> std::result::Result<Option<bool>, String> {
+        known(self.store.env_protected(service, env, &|p, k, r| masked_under(&self.deps.resources, p, k, r)))
     }
 
     /// Whether `put` does nothing to `env` but stop its deploys: a freeze set, or one that holds
@@ -3006,19 +3062,17 @@ impl Apps {
     /// ([`Store::environments_seen`]).
     pub fn environments_seen(&self, services: &[String]) -> Result<HashMap<String, Vec<store::EnvironmentSeen>>> {
         let (resources, asked) = (&self.deps.resources, std::cell::RefCell::new(HashMap::new()));
-        self.store.environments_seen(services, &|p, k, r| asked.borrow_mut().entry((p.to_string(), k.as_str(), r.to_string())).or_insert_with(|| resources.mask_digest(p, k, r)).clone())
+        self.store.environments_seen(services, &|p, k, r| asked.borrow_mut().entry((p.to_string(), k.as_str(), r.to_string())).or_insert_with(|| resources.mask_digest(p, k, r).ok().flatten()).clone())
     }
 
     /// Whether `service` as a whole (its settings, its links: what production runs at its next
-    /// deploy) is protected: once it has a production environment. `None`: no such service, or it
-    /// can't be read.
-    pub fn service_protected(&self, service: &str) -> Option<bool> {
-        self.store.service_any(service).ok()?;
-        match self.store.environment(service, PRODUCTION) {
-            Ok(_) => Some(true),
-            Err(Error::NotFound(_)) => Some(false),
-            Err(_) => None,
+    /// deploy) is protected: once it has a production environment. `Ok(None)`: no such service,
+    /// `Err`: it couldn't be read.
+    pub fn read_service_protected(&self, service: &str) -> std::result::Result<Option<bool>, String> {
+        if known(self.store.service_any(service))?.is_none() {
+            return Ok(None);
         }
+        Ok(Some(known(self.store.environment(service, PRODUCTION))?.is_some()))
     }
 
     pub fn settings_changed(&self) {
@@ -3075,13 +3129,20 @@ impl Apps {
             }
             stuck.push((k, v));
         }
-        let notices = match stuck.is_empty() {
+        let mut notices = match stuck.is_empty() {
             true => Vec::new(),
             false => {
                 let (until, now) = self.db(|s| Ok((s.unbound_refs_until()?, s.now()?))).await?;
                 stuck.into_iter().map(|(k, v)| format!("{k} ({v}): {}", unbound_ref_notice(until, now))).collect()
             }
         };
+        // What it starts with couldn't be read when this node loaded it.
+        let loaded = self.lives.lock().get(&env_key(&r.service, &r.name)).cloned();
+        if let Some(l) = loaded {
+            let tpl = l.template();
+            notices.extend(tpl.as_ref().and_then(|t| t.unread.as_ref().map(live::Unread::said)));
+            notices.extend(l.unkept().then(|| live::unkept_said(tpl.is_some_and(|t| t.held))));
+        }
         let (sid, e) = (r.service.clone(), r.name.clone());
         let (own, branches, left_out, links) = self.db(move |s| Ok((s.env_data(&sid, &e)?, s.env_branches(&sid, &e)?, s.env_left_out(&sid, &e)?, s.links(&sid)?))).await?;
         let linked: Vec<LinkKind> = links.iter().map(|(k, _, _)| *k).collect();
@@ -3100,8 +3161,12 @@ impl Apps {
             // copy of production's data in the clear, an admin's.
             (true, branches) => Some(serde_json::json!({ "mode": "branch", "branches": branches.iter().map(|(k, rr, m)| {
                 let kept: Value = serde_json::from_str(&m.kept).unwrap_or_default();
-                let masked = store::branch_masked(&m.kept, self.deps.resources.mask_digest(&svc.project, *k, rr).as_deref());
+                let masked = store::branch_masked(&m.kept, self.deps.resources.mask_digest(&svc.project, *k, rr).ok().flatten().as_deref());
                 let mut b = serde_json::json!({ "kind": k.as_str(), "ref": rr, "masked": masked });
+                // Columns whose database hides more than the previews' rules: that stayed hidden.
+                if let Some(columns) = kept["masked"].get("kept") {
+                    b["masks_kept"] = columns.clone();
+                }
                 for f in ["id", "name"] {
                     if let Some(v) = kept.get(f).and_then(Value::as_str) {
                         b[if f == "id" { "branch" } else { "name" }] = Value::from(v);
@@ -4758,7 +4823,9 @@ impl Apps {
 
     pub async fn sleep(self: &Arc<Self>, service: &str, env: &str) -> Result<Environment> {
         self.environment(service, env).await?;
-        self.live(service, env).sleep().await;
+        let live = self.live(service, env);
+        live.may_sleep().map_err(Error::Conflict)?;
+        live.sleep().await;
         // A preview's databases sleep with it.
         let (sid, e) = (service.to_string(), env.to_string());
         if let Ok((svc, row)) = self.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &e)?))).await
@@ -4783,6 +4850,7 @@ impl Apps {
         self.environment(service, env).await?;
         self.refuse_template_env_off(service, env).await?;
         let live = self.load_live(service, env).await?;
+        live.may_start().map_err(Error::Conflict)?;
         live.restart_instance(name).await.map_err(|e| if e.starts_with("no instance") { Error::NotFound(e) } else { Error::Conflict(e) })?;
         self.environment(service, env).await
     }
@@ -4790,17 +4858,27 @@ impl Apps {
     pub async fn restart(self: &Arc<Self>, service: &str, env: &str) -> Result<Environment> {
         self.environment(service, env).await?;
         self.refuse_template_env_off(service, env).await?;
-        self.load_live(service, env).await?;
+        // Never stopped where nothing could start again.
+        self.load_live(service, env).await?.may_start().map_err(Error::Conflict)?;
         self.live(service, env).restart().await;
         self.environment(service, env).await
     }
 
     /// Make sure this node's live state knows the environment's active deployment (after a
-    /// restart or a takeover).
+    /// restart or a takeover). Someone is here: with nothing running, what couldn't be read is
+    /// read again before anything starts, not at the next minute's pass.
     pub async fn load_live(self: &Arc<Self>, service: &str, env: &str) -> Result<Arc<EnvLive>> {
-        if let Some(live) = self.lives.lock().get(&env_key(service, env)).cloned()
-            && live.template().is_some()
-        {
+        let live = self.load_kept(service, env).await?;
+        if live.template().is_some_and(|t| t.unread.is_some() && t.site.is_none()) && live.awake() == 0 && !live.paused() {
+            self.read_before_start(&live).await;
+        }
+        Ok(live)
+    }
+
+    /// [`Self::load_live`] with nobody waiting for it (a service's new owner).
+    pub(crate) async fn load_kept(self: &Arc<Self>, service: &str, env: &str) -> Result<Arc<EnvLive>> {
+        let known = self.lives.lock().get(&env_key(service, env)).cloned();
+        if let Some(live) = known.filter(|l| l.template().is_some()) {
             return Ok(live);
         }
         // Only an environment that exists gets live state.
@@ -4822,12 +4900,34 @@ impl Apps {
         // No CA kept for it here (a restart, a takeover): its interception CA's key lived only in
         // the node that made it, so the instances this adopts trust one no proxy can serve.
         let unknown_ca = row.egress.closed() && !self.intercept_cas.lock().contains_key(&closed_network_name(&svc.project, env));
-        let tpl = self.template_kept(&svc, &row, &dep).await?;
-        live.adopt(Arc::new(tpl)).await;
+        let mut tpl = self.template_kept(&svc, &row, &dep).await?;
+        if let Some(u) = &mut tpl.unread {
+            u.once = true;
+        }
+        let unread = tpl.unread.clone();
+        if !live.adopt(Arc::new(tpl)).await {
+            // Another call was first, or a deploy went live meanwhile.
+            return Ok(live);
+        }
+        if let Some(u) = &unread {
+            let log = self.logs.sink(format!("env:{service}/{env}"), crate::logs::Stream::System);
+            log.line(u.said());
+            if live.unkept() {
+                log.line(live::unkept_said(false));
+            }
+            // Whatever starts without anyone here (a worker, an instance always on) waits for the
+            // second reading too.
+            let (this, l) = (self.clone(), live.clone());
+            tokio::spawn(async move { this.read_before_start(&l).await });
+        }
         // So they're moved to the CA its proxy serves now (the same image, a new deployment);
-        // marked, so the minute's check moves them again if this doesn't go live.
+        // marked, so the minute's check moves them again if this doesn't go live. Not while its
+        // variables can't be read: that deploy would stop on them, and the check moves them once
+        // they can.
         if unknown_ca && live.awake() > 0 {
             self.intercept_stale.lock().insert(env_key(service, env));
+        }
+        if unknown_ca && live.awake() > 0 && unread.is_none() {
             let (this, sid, en, active) = (self.clone(), service.to_string(), env.to_string(), row.active.clone().unwrap_or_default());
             tokio::spawn(async move {
                 let log = this.logs.sink(format!("env:{sid}/{en}"), crate::logs::Stream::System);
@@ -4838,6 +4938,90 @@ impl Apps {
             });
         }
         Ok(live)
+    }
+
+    /// [`Self::read_again`] before anything starts: right after roll restarted, a product is
+    /// often only a moment behind it, and an app that starts then would go without its database.
+    /// One reading for everyone who waits, and nobody waits long for it: a product that doesn't
+    /// answer holds up no visitor.
+    async fn read_before_start(self: &Arc<Self>, live: &Arc<EnvLive>) {
+        let read = async {
+            // Being read already: waited for right here, so a visitor who leaves leaves nothing
+            // behind (how many come is up to them).
+            let Ok(one) = live.reading.clone().try_lock_owned() else {
+                drop(live.reading.lock().await);
+                return;
+            };
+            let (this, l) = (self.clone(), live.clone());
+            // On its own task: whoever leaves meanwhile doesn't end it.
+            let _ = tokio::spawn(async move {
+                let _one = one;
+                if l.template().is_some_and(|t| t.unread.is_some()) && l.read_soon().await {
+                    this.read_again(&l).await;
+                }
+            })
+            .await;
+        };
+        // Still not answered: what may start without it does, and the reading goes on behind it.
+        if tokio::time::timeout(Duration::from_secs(5), read).await.is_err() {
+            live.read_twice();
+        }
+    }
+
+    /// The live deployment's variables read again, for one loaded while they couldn't be
+    /// ([`live::Unread`]). Read as a deploy's check reads them first, which makes nothing (a
+    /// closed environment's placeholders live for two days): only what changed is made anew.
+    /// Its caller holds [`EnvLive::reading`], so neither reading takes longer than
+    /// `read_within`: past it, it's as if nothing had answered.
+    pub(crate) async fn read_again(self: &Arc<Self>, live: &Arc<EnvLive>) {
+        let Some((was, deployment)) = live.template().and_then(|t| Some((t.unread.clone()?, t.deployment.clone()))) else { return };
+        let (sid, e, d) = (live.service.clone(), live.env.clone(), deployment.clone());
+        let Ok((svc, row, dep)) = self.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &e)?, s.deployment(&d)?))).await else { return };
+        if row.active.as_deref() != Some(deployment.as_str()) || !self.owns(&svc.id) {
+            return;
+        }
+        let within = self.cfg.live.read_within;
+        let read = async {
+            match self.maker_deploys(&svc, &row, &dep).await {
+                Ok(()) => self.checked_vars(&svc, &row, &dep.id).await.map(|r| r.unread()),
+                // Held: its template says so.
+                Err(Error::Conflict(_)) => Ok(None),
+                Err(e) => Err(e),
+            }
+        };
+        let now = match tokio::time::timeout(within, read).await {
+            Ok(Ok(unread)) => unread,
+            Ok(Err(e)) => Some(live::Unread { why: e.to_string(), starts: false, once: false }),
+            Err(_) => Some(was.clone()),
+        };
+        if now.is_some_and(|n| n.same(&was)) {
+            live.read_twice();
+            return;
+        }
+        let Ok(Ok(tpl)) = tokio::time::timeout(within, self.template_kept(&svc, &row, &dep)).await else { return };
+        let (now, held) = (tpl.unread.clone(), tpl.held);
+        if !live.renew(Arc::new(tpl)).await || now.as_ref().is_some_and(|n| n.same(&was)) {
+            return;
+        }
+        let log = self.logs.sink(format!("env:{}/{}", svc.id, row.name), crate::logs::Stream::System);
+        // Held for its maker, none of them was read: [`Self::maker_deploys`] said why.
+        if held {
+            if live.unkept() {
+                log.line(live::unkept_said(true));
+            }
+            return;
+        }
+        let Some(u) = now else {
+            log.line("all of its variables can be read again");
+            // What started without some of them meanwhile is replaced by what has them.
+            for name in live.short_of_variables() {
+                if let Err(e) = live.restart_instance(&name).await {
+                    log.line(format!("{name} runs without some of its variables, and replacing it didn't work ({e}): restart it"));
+                }
+            }
+            return;
+        };
+        log.line(u.said());
     }
 
     // ── variables ──
@@ -4851,6 +5035,31 @@ impl Apps {
     /// placeholders not made: the instances' are, once, with their template).
     pub async fn checked_vars(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow, deployment: &str) -> Result<ResolvedVars> {
         self.resolve_vars_as(svc, env, deployment, true, false).await
+    }
+
+    /// Whether a deploy of what's live in each of `envs` would go live with its variables as they
+    /// are, asked before `link`'s credential is made anew for them: else the new one is made and
+    /// every deploy with it stops ([`ResolvedVars::check_refs`]). What `link` itself doesn't give
+    /// is left to the rotation, which may be what repairs it.
+    pub(crate) async fn would_deploy(self: &Arc<Self>, service: &str, envs: &[String], link: (LinkKind, &str)) -> Result<()> {
+        for env in envs {
+            let Some(u) = self.stops_on(service, env, None, Some(link)).await? else { continue };
+            let how = if u.starts { ". If the app doesn't need that link any more, unlink it and rotate again" } else { "" };
+            return Err(Error::Conflict(format!("{}, so a deploy with the new credential would stop in {env}. Nothing was rotated{how}", u.why)));
+        }
+        Ok(())
+    }
+
+    /// What a deploy of `deployment` (None: of what's live) would stop on in `env`, with its
+    /// variables as they are: asked before what can't be taken back is begun for it. `but`: a
+    /// link that doesn't count.
+    pub(crate) async fn stops_on(self: &Arc<Self>, service: &str, env: &str, deployment: Option<&str>, but: Option<(LinkKind, &str)>) -> Result<Option<live::Unread>> {
+        let (sid, e) = (service.to_string(), env.to_string());
+        let (svc, row) = self.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &e)?))).await?;
+        let of = deployment.or(row.active.as_deref()).unwrap_or_default();
+        let mut vars = Box::pin(self.checked_vars(&svc.for_env(&row)?, &row, of)).await?;
+        vars.missing.retain(|m| Some((m.kind, m.r#ref.as_str())) != but);
+        Ok(vars.unread())
     }
 
     /// The same for a listing or a staleness check: a `roll://` reference is its text, never read
@@ -5047,6 +5256,9 @@ impl Apps {
         // The resources it links itself: in an environment with data of its own, each is its
         // branch or left out, so roll secrets' links to them are left out too.
         let own_links: BTreeSet<(&'static str, String)> = links.iter().filter(|l| l.0 != LinkKind::Service).map(|l| (l.0.as_str(), l.1.clone())).collect();
+        // Links read here that didn't give their variables: their names where they're known, and
+        // why. Which of them a deploy stops on is known once every variable is in.
+        let mut lost: Vec<(LinkKind, String, Vec<String>, String)> = Vec::new();
         // Managed links whose keys in the folder didn't all resolve: the rest of their keys are
         // left out too, never half a link.
         let mut left_out_links: BTreeSet<(&'static str, String)> = BTreeSet::new();
@@ -5071,7 +5283,7 @@ impl Apps {
             }
             let read = if own_data && kind.branches() {
                 match branches.iter().find(|(k, rr, _)| *k == kind && *rr == r) {
-                    Some((_, _, m)) => Ok(m.vars.clone()),
+                    Some((_, _, m)) => Ok((m.vars.clone(), None)),
                     None => {
                         branch_notices.push(match left_out.iter().find(|n| n.kind == kind && n.r#ref == r) {
                             Some(n) if !n.failed => format!("{} {r} is left out of {}: {}", kind.as_str(), env.name, n.why),
@@ -5088,21 +5300,30 @@ impl Apps {
                     // answering), its variables are left out; elsewhere (an environment made since,
                     // one whose move was refused) a deploy gets the link one again.
                     None if handed.contains(&(kind, r.clone())) => {
-                        if wrote.get(&(kind, r.clone())).is_some_and(|w| w.request.is_none() && !w.names.is_empty()) {
+                        if let Some(w) = wrote.get(&(kind, r.clone())).filter(|w| w.request.is_none() && !w.names.is_empty()) {
                             branch_notices.push(format!("{} {r}'s keys in roll secrets didn't resolve, so its variables are left out", kind.as_str()));
                             left_out_links.insert((kind.as_str(), r.clone()));
+                            lost.push((kind, r, w.names.clone(), "its keys in roll secrets didn't resolve".into()));
                             continue;
                         }
                         match self.remint(svc, kind, &r, mint).await {
-                            Ok(m) => self.link_values(svc, kind, &r, &env.name, m).await,
+                            Ok(m) => self.link_read(svc, kind, &r, &env.name, m).await,
                             Err(e) => Err(e),
                         }
                     }
-                    minted => self.link_values(svc, kind, &r, &env.name, minted).await,
+                    minted => self.link_read(svc, kind, &r, &env.name, minted).await,
                 }
             };
             match read {
-                Ok(vs) => {
+                Ok((vs, short)) => {
+                    // Its own credentials are there, what's read from the resource isn't.
+                    // (People get what went wrong; how, with the addresses it may hold, is the
+                    // trace's.)
+                    if let Some(why) = short {
+                        tracing::warn!(service = %svc.id, kind = kind.as_str(), r#ref = %r, error = %format!("{why:#}"), "apps: a link's resource couldn't be read");
+                        branch_notices.push(format!("{} {r} couldn't be read, so only the link's own credentials are set: {why}", kind.as_str()));
+                        lost.push((kind, r.clone(), self.link_names(kind, &r, &prefix).await, why.to_string()));
+                    }
                     // Another service's names are the project network's: nothing to rewrite.
                     let mut vs: Vec<(String, String)> = vs.into_iter().map(|(k, v)| if kind == LinkKind::Service { (k, v) } else { let v = self.deps.runtime.reach(&v); (k, v) }).collect();
                     // From the URL the instance reaches.
@@ -5112,9 +5333,14 @@ impl Apps {
                     }
                 }
                 Err(e) => {
-                    tracing::warn!(service = %svc.id, kind = kind.as_str(), r#ref = %r, error = %e, "apps: a link's variables couldn't be read");
-                    // Said in the deploy's own log too: its variables are left out of it.
+                    tracing::warn!(service = %svc.id, kind = kind.as_str(), r#ref = %r, error = %format!("{e:#}"), "apps: a link's variables couldn't be read");
+                    // Said in the environment's log too: its variables are left out of what starts.
                     branch_notices.push(format!("{} {r}'s variables are left out: {e}", kind.as_str()));
+                    // A preview goes without another service's (a template's database it has none
+                    // of) on purpose.
+                    if !env.ephemeral {
+                        lost.push((kind, r.clone(), self.link_names(kind, &r, &prefix).await, e.to_string()));
+                    }
                 }
             }
         }
@@ -5409,7 +5635,18 @@ impl Apps {
             }
         }
         let linked = vars.iter().filter(|(k, (_, s))| *s == "link" || (*s == "secret" && (secret_linked.contains(*k) || folder_linked.contains(*k)))).map(|(k, _)| k.clone()).collect();
-        Ok(ResolvedVars { vars: vars.into_iter().map(|(k, (v, _))| (k, v)).collect(), sources, unresolved, refused, ref_texts, sealed, from_secrets, plain_secrets, in_folder, notices, placeholders, derived, reads_folders, linked })
+        // A lost link whose every variable is there some other way (the service's own, roll
+        // secrets') is missed by nobody.
+        let mut missing = Vec::new();
+        for (kind, r, names, why) in lost {
+            let gone: Vec<&str> = names.iter().filter(|n| !vars.contains_key(*n)).map(String::as_str).collect();
+            if !gone.is_empty() || names.is_empty() {
+                let what = if gone.is_empty() { "the variables".to_string() } else { gone.join(", ") };
+                let said = format!("{what} of the link to {} couldn't be read: {why}", self.link_label(svc, kind, &r).await);
+                missing.push(Missing { kind, r#ref: r, said });
+            }
+        }
+        Ok(ResolvedVars { vars: vars.into_iter().map(|(k, (v, _))| (k, v)).collect(), sources, unresolved, refused, missing, ref_texts, sealed, from_secrets, plain_secrets, in_folder, notices, placeholders, derived, reads_folders, linked })
     }
 
     /// `svc`'s references to `env`'s own secrets that nobody is bound to (kept before roll apps
@@ -5788,7 +6025,7 @@ impl Apps {
     /// and members' rules ask too. A preview (ephemeral) is never a copy's target.
     pub async fn copy_targets_production(self: &Arc<Self>, service: &str, env: &str) -> Result<bool> {
         let (sid, e, resources) = (service.to_string(), env.to_string(), self.deps.resources.clone());
-        self.db(move |s| s.env_protected(&sid, &e, &|p, k, r| resources.mask_digest(p, k, r))).await
+        self.db(move |s| s.env_protected(&sid, &e, &|p, k, r| masked_under(&resources, p, k, r))).await
     }
 
     /// [`Self::check_secret_reveal`] where `env` is there already: a deploy that makes it has no
@@ -6382,19 +6619,54 @@ impl Apps {
         }
     }
 
+    /// The variables a link gives, by name, for one that can't be read now. Empty: not known.
+    async fn link_names(&self, kind: LinkKind, r#ref: &str, prefix: &str) -> Vec<String> {
+        let names = match kind {
+            LinkKind::Postgres => vec!["DATABASE_URL".to_string()],
+            LinkKind::Redis => vec!["REDIS_URL".to_string()],
+            LinkKind::Service => Vec::new(),
+            _ => self.deps.resources.link_fields(kind, r#ref).await.map(|f| f.into_iter().map(|f| f.name).collect()).unwrap_or_default(),
+        };
+        names.into_iter().map(|n| format!("{prefix}{n}")).collect()
+    }
+
+    /// A link as a person knows it: another service by its name while it's (or was) one of this
+    /// project's, a resource by its kind and ref.
+    async fn link_label(self: &Arc<Self>, service: &ServiceRow, kind: LinkKind, r#ref: &str) -> String {
+        if kind == LinkKind::Service {
+            let rr = r#ref.to_string();
+            if let Ok((s, deleted)) = self.db(move |s| s.service_any(&rr)).await
+                && s.project == service.project
+            {
+                return format!("{}{}", s.name, if deleted.is_some() { " (deleted)" } else { "" });
+            }
+        }
+        format!("{} {ref}", kind.as_str())
+    }
+
     /// A link's variables now, as `service` gets them in `env`: another service's URLs (apps'
     /// own), else the resource's through [`crate::integrations::Resources`].
     /// What a link sets now: the resource's variables read again (an endpoint, a login that was
     /// rotated), with the credentials the link made for itself over them. A minted link whose
     /// resource can't be read now keeps what it made.
     async fn link_values(self: &Arc<Self>, service: &ServiceRow, kind: LinkKind, r#ref: &str, env: &str, minted: Option<integrations::Minted>) -> anyhow::Result<Vec<(String, String)>> {
-        let Some(m) = minted else { return self.link_vars(service, kind, r#ref, env).await };
-        let mut out = match kind {
-            LinkKind::Service => self.link_vars(service, kind, r#ref, env).await.unwrap_or_default(),
-            // A tasks link's keys are only read with its own: without them it fails, said in the
-            // deploy's log, never deployed half (a URL and a token, no keys to check deliveries).
-            LinkKind::Tasks => self.deps.resources.link_vars_as(kind, r#ref, &m.vars).await?,
-            _ => self.deps.resources.link_vars_as(kind, r#ref, &m.vars).await.unwrap_or_default(),
+        self.link_read(service, kind, r#ref, env, minted).await.map(|(vars, _)| vars)
+    }
+
+    /// [`Self::link_values`], with why the resource couldn't be read when only the link's own
+    /// credentials are there: half a link, which a deploy never puts live.
+    async fn link_read(self: &Arc<Self>, service: &ServiceRow, kind: LinkKind, r#ref: &str, env: &str, minted: Option<integrations::Minted>) -> anyhow::Result<(Vec<(String, String)>, Option<anyhow::Error>)> {
+        let Some(m) = minted else { return Ok((self.link_vars(service, kind, r#ref, env).await?, None)) };
+        let read = match kind {
+            LinkKind::Service => self.link_vars(service, kind, r#ref, env).await,
+            // A tasks link's keys are only read with its own: without them it fails, never half
+            // of it (a URL and a token, no keys to check deliveries).
+            LinkKind::Tasks => Ok(self.deps.resources.link_vars_as(kind, r#ref, &m.vars).await?),
+            _ => self.deps.resources.link_vars_as(kind, r#ref, &m.vars).await,
+        };
+        let (mut out, short) = match read {
+            Ok(vars) => (vars, None),
+            Err(e) => (Vec::new(), Some(e)),
         };
         for (k, v) in m.vars {
             match out.iter_mut().find(|(have, _)| *have == k) {
@@ -6402,7 +6674,7 @@ impl Apps {
                 None => out.push((k, v)),
             }
         }
-        Ok(out)
+        Ok((out, short))
     }
 
     async fn link_vars(self: &Arc<Self>, service: &ServiceRow, kind: LinkKind, r#ref: &str, env: &str) -> anyhow::Result<Vec<(String, String)>> {

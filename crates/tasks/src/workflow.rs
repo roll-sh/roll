@@ -182,7 +182,7 @@ fn fn_queue(id: &str) -> String {
 }
 
 fn eval_key(src: &str, event: &Value) -> Result<String> {
-    let v = expr::eval_str(src, &json!({ "event": event })).map_err(|e| TaskError::Invalid(format!("key {src:?}: {e}")))?;
+    let v = expr::eval_str(src, &json!({ "event": event })).map_err(|e| TaskError::Invalid(format!("key {}: {e}", expr::quoted(src))))?;
     Ok(key_string(&v))
 }
 
@@ -192,7 +192,7 @@ fn validate_function(f: &FunctionDef) -> Result<()> {
     }
     let check = |src: &Option<String>, what: &str| -> Result<()> {
         if let Some(s) = src {
-            expr::parse(s).map_err(|e| TaskError::Invalid(format!("{}: {what} {s:?}: {e}", f.id)))?;
+            expr::parse(s).map_err(|e| TaskError::Invalid(format!("{}: {what} {}: {e}", f.id, expr::quoted(s))))?;
         }
         Ok(())
     };

@@ -43,8 +43,7 @@ export function Share({ room: { of, project, s }, close }: { room: Pick<Room, "o
     if (!ready) return;
     setBusy(true);
     try {
-      const { value, problems } = s ? await toDo(`Share ${what} by a link`, () => api.value(env, s.key, s.path)) : { value: typed, problems: [] };
-      if (problems.length) throw new Error(problems[0].problem);
+      const { value } = s ? await toDo(`Share ${what} by a link`, () => api.value(env, s.key, s.path)) : { value: typed };
       const sealed = sealShare(value);
       const share = await toDo(`Share ${what} by a link`, () => api.createShare({ ciphertext: sealed.ciphertext, note: note.trim() || undefined, views: opens, ttl_minutes: lasts, ...(s && { from: { environment: env, path: s.path, key: s.key } }) }));
       type("");

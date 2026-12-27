@@ -959,7 +959,8 @@ whole. The environment's log
   current run settings and
   variables, same revision, no build. It's how a `roll up` service takes new variables.
 - **Retries**: `POST …/deploys` takes an `Idempotency-Key`; a retry answers the first call's
-  deployment.
+  deployment. roll keys its own deploys in the same table (`deploy.rs`, `OWN_KEYS`), so a caller's
+  key that starts like one of them is a 400.
 - **Instant rollback**: the old image is still in the registry, so a rollback is a rollout with
   no build: seconds, not minutes. On real Docker, v1 answers again from its own image after v2,
   and once v2 is pruned past what's kept, a rollback to it says to deploy its revision again
@@ -2066,7 +2067,14 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   (`roll://acme@production/…`) is a 400, and so is one that reads as a reference only once
   trimmed or lowercased (` roll://…`, `ROLL://…`): roll secrets' parser trims, so only the exact
   form is let through, read the same everywhere. A reference that doesn't
-  resolve fails the deploy, naming the variable. A preview copies its base's variables, so a
+  resolve fails the deploy, naming the variable, and so does a link that gives no variables or
+  only half of them (its resource deleted or not answering, another service deleted, a template's
+  database without this environment): checked before the build and again before the rollout, so
+  what's live stays as it is (`api.rs::a_deploy_without_a_links_variables_stops_and_whats_live_stays`).
+  A link whose variables are all set some other way stops nothing. What's left out on purpose
+  doesn't either: a preview's links, a kind that can't be branched and data an environment with
+  data of its own goes without. Rotating a link is checked the same way for every environment it
+  would redeploy, before the new credential is made. A preview copies its base's variables, so a
   reference there names the base and is left out, as an untrusted preview's secrets are. The
   dashboard's Variables moves one there in one step (an opened variable's "Keep it in Secrets", on
   an unsealed one): its value goes into the environment's folder of the service's own,
@@ -2460,7 +2468,40 @@ that the person asks for it themselves (403 `reveal_approval_required`).
   past every one seen, and never one this process made (a request that loads the environment
   mid-deploy once removed the deploy's own instance being health-checked). Anything else of the service's (older deployments, jobs, one that doesn't
   answer) is removed, and so is all of it if the environment can't be loaded (tried three times,
-  a second apart at most), unless the service moved on meanwhile. On a runtime the nodes share (Fargate), a node giving a service up (a
+  a second apart at most), unless the service moved on meanwhile. **Variables that can't be read
+  then take nothing down** (`live::Unread`; `api.rs::a_restart_while_variables_cant_be_read_takes_nothing_down`):
+  - A `roll://` reference that doesn't resolve, roll secrets not answering, an image's login that
+    can't be read, or whether its person may still deploy it can't be told
+    (`api.rs::a_deployment_whose_maker_cant_be_checked_yet_isnt_held`): what runs is kept with what
+    it has, one that crashes starts again as the same instance, and nothing else starts (a data
+    copy's own tools do: they get nothing of the app's). A restart is refused (409), and a visitor
+    to a sleeping one gets the "Starting up" page, which names nothing.
+  - Only a link's variables missing: they're read once more before anything starts (a database
+    product is often up only a moment after roll), and if they still can't be, or the product
+    hasn't answered in five seconds, an instance starts without them, so a database that was
+    deleted after its app went live never keeps the app asleep. `run.restart_every_h` never
+    replaces an instance that has them by one without.
+  - The environment's log and its `notices` say what's missing and why. It's read again after a
+    minute, twice as long each time up to an hour, and as soon as rolld has started roll-access and
+    roll previews, which it does after roll apps. With nothing running, a visit reads it too: a
+    second after the last time at the soonest, twice as long after each visit's reading up to a
+    minute, since every reading of a secret is audited and a stranger's visits may never end. Then
+    a sleeping one starts with all of it, and an instance that started without some of it is
+    replaced.
+  - Until all of its variables can be read, nothing a kept instance prints, traces or measures is
+    kept, since which values to take out of it isn't known
+    (`live.rs::what_a_kept_instance_prints_is_kept_only_once_its_values_are_known`): the
+    environment's log and `notices` say so, and then how many lines it was. After a link's
+    resource went for good, that ends with the next deploy.
+  - Fargate starts a new task each time, with what the instance was adopted by. So there one that
+    crashes isn't started again until nothing it needs is missing, and it isn't put to sleep, by
+    itself or by a person (409)
+    (`live.rs::a_kept_instance_never_starts_without_its_variables`). Workers aren't scaled in
+    while none could be made again, on any runtime.
+  - A rotated credential isn't revoked while a kept instance may hold it, and a preview's
+    `run.teardown` doesn't run without what it needs (a `job.failed` says why).
+
+  On a runtime the nodes share (Fargate), a node giving a service up (a
   handoff, or fenced) lets its instances go untouched (`EnvLive::let_go`; on a runtime it alone runs, `EnvLive::retire`:
   its instances leave rotation and stop once their requests in flight end, not under them. No node
   but the owner ever has live state, and a request with no body that met the service moving is sent
@@ -2942,7 +2983,9 @@ checks hold it, post them from that CI as commit statuses. With no runner on the
 declared checks and no statuses, it deploys at once. One that's pending waits (a
 newer push takes its place, as it would supersede the deploy; `Environment.waiting_for_ci` names
 it), is settled by the landing follower every couple of seconds, and is dropped after an hour. A
-failed one isn't deployed, which the environment's log says.
+failed one isn't deployed, which the environment's log says. One whose checks passed and that can't
+be deployed (the project past its spending limit) is tried again for an hour; then it's a failed
+deploy that says why, and no longer waits.
 
 A Git URL service on roll's GitHub App (`PUT …/github`) waits the same way (Railway's "Wait for
 CI" on GitHub): its pushes, from the App, its hook or the watch, go into the wait, whose checks
@@ -4521,7 +4564,8 @@ dashboard) rewinds the environment's linked roll Postgres and Redis too.
   main branch, linked by one without data of its own; previews aside) can't be rewound: the 409
   names who, since rewinding it would rewind their data and stop none of their writers. Give the
   environment data of its own (`data: "branch"`) first. Otherwise it's refused (403 naming what the caller lacks,
-  409 naming what can't be rewound), and `dry_run: true` lists the same without asking: each
+  409 naming what can't be rewound), as it is while a deploy would stop on the environment's
+  variables as they are (409: a link that can't be read), and `dry_run: true` lists the same without asking: each
   database, the time it goes back to, whether the caller may. A preview's data is roll previews'
   (400), and one never live has no data of its time (400).
 - **The steps**, each kept before the next (`data_rollbacks`) and each in the audit log
@@ -4877,10 +4921,14 @@ copy as above, then the target keeps taking the source's changes until a cutover
   5. `ended`: the subscription, slot and publication dropped, as above.
   6. `redeployed`: the environment's own variable named as the link's URL (`DATABASE_URL`, or
      with the link's prefix), which pointed at the old database, removed (unless it's this
-     database already), then redeployed and followed until it's live. The paused environment
-     gets a template made again first, so it resumes on the new URL.
+     database already), then redeployed and followed until it's live. Before it resumes, what the
+     paused environment starts with is made again and its stopped instances go, since both have
+     the old database's URL and nothing copies from there any more. If another link can't be read
+     by then, it stays paused.
   7. `serving`: what the cutover stopped starts again (schedules on, maintenance lifted).
 
+  It's refused (409, nothing stopped) while a deploy would stop: another link that can't be read,
+  a `roll://` reference that doesn't resolve.
   A failure before `ended` puts the environment back (`put_back`) and the copy follows again;
   from `ended` on, maintenance stays on until it's lifted by hand (`roll apps env --serve`).
   Each cutover is named in the follow's record, with what it's about to stop written there before
@@ -7292,7 +7340,9 @@ roll and nothing else, so a fork's preview can't send its branched data anywhere
   swaps only while they may reveal there. When they no longer may (roll secrets' 403
   `maker_unreachable`: demoted or removed from the project, a token revoked or narrowed; any
   other refusal fails the deploy), the keys bound to hosts are
-  withheld (never their values instead) and the environment's log says so; an untrusted preview
+  withheld (never their values instead, and never the root's key of the same name instead of one
+  in the service's folder: that fails the deploy, naming it) and the environment's log says so and
+  names them; an untrusted preview
   (a fork's) resolves as code nobody vetted (no protected environment, a placeholder only where a
   binding opts in to untrusted readers). Placeholders are made only for instances, once a
   deploy for its build and once for its instances. A listing or the staleness check never makes
@@ -7335,6 +7385,15 @@ roll and nothing else, so a fork's preview can't send its branched data anywhere
     and the new one, so no running instance meets a CA it doesn't trust. This happens at most
     every ten minutes (an hour after a move that didn't start), and a freeze or approvals don't
     hold it (it's the same image).
+  - **When a variable can't be read then**, nothing is made (a deploy would stop on it), the
+    environment's log says why once, and it's looked at again every ten minutes. A linked database
+    that's gone holds the move up to the last hour of the CA its proxies serve (or for one more
+    look, once that CA has ended): then the instances move without its variables, as a sleeping
+    one starts without them, and are replaced if it comes back
+    (`api.rs::a_closed_environment_whose_database_is_gone_moves_before_its_ca_ends`). A `roll://`
+    reference that can't be read holds it for as long as that lasts: the CA is renewed three hours
+    before its end, so after that long the calls to the hosts its keys are bound to fail until the
+    reference can be read, or is removed and deployed.
   - **While it sleeps (or is paused):** its template is made again at once, with the new CA and
     new placeholders; nothing starts. If a request woke it meanwhile, those instances are moved
     as running ones are.

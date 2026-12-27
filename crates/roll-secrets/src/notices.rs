@@ -65,8 +65,9 @@ const REMIND_EVERY_MS: i64 = 86_400_000;
 impl Secrets {
     /// The sweeper: queue each due environment's daily notice of its health findings (one write
     /// each: the day is claimed and the notice queued together, so two nodes never both remind).
-    /// Every finding there but `weak` (that says something about a value, and the channel's
-    /// readers needn't be ones who may reveal it) and `unread`. Returns how many were queued.
+    /// Every finding there but `unread` and what says something about a value, since the channel's
+    /// readers needn't be ones who may reveal it: `weak`, and a value that's also elsewhere
+    /// (`Need::Sees`; an `exposed` certificate's key is listed). Returns how many were queued.
     pub(crate) fn sweep_reminders(&self) -> Result<usize> {
         let now = self.db.now_ms()?;
         type Due = (String, String, String, Option<i64>, bool);

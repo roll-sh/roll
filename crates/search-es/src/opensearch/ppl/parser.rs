@@ -328,16 +328,26 @@ pub struct Parser<'a> {
     depth: usize,
     /// Operators folded in the current top-level expression ([`Parser::fold`]).
     folds: usize,
+    /// Bracketed searches around the one being parsed ([`Parser::nested_search`]).
+    searches: usize,
 }
 
 /// Parentheses, `NOT`s and signs nested in one another, counted by a pre-scan as
-/// Elasticsearch's languages count them ([`prescan`]): parsing recurses once per level, and a
-/// stack overflow aborts the whole node (roll's own limit, as ES|QL's).
-const MAX_EXPRESSION_DEPTH: usize = 300;
+/// Elasticsearch's languages count them ([`prescan`]), and whatever else nests, as it parses
+/// ([`Parser::nest`]): a stack overflow aborts the whole node (roll's own limit).
+const MAX_EXPRESSION_DEPTH: usize = 50;
 
 /// Operators one top-level expression may chain: the tree is walked and dropped recursively
 /// (roll's own bound).
 const MAX_CHAINED: usize = 1000;
+
+/// Bracketed searches (`append [`, `appendpipe [`, `join … [`) nested in one another: each runs
+/// inside the one around it, on the request's stack (roll's own limit, as ES|QL's).
+const MAX_NESTED_SEARCHES: usize = 16;
+
+fn too_deep() -> EsError {
+    super::syntax_error(format!("PPL statement exceeded the maximum expression depth allowed ({MAX_EXPRESSION_DEPTH})"))
+}
 
 /// The pre-scan of the tokens, before anything parses: parentheses nest, and a run of `NOT`s
 /// or signs adds to the nesting it is in.
@@ -352,7 +362,7 @@ fn prescan(toks: &[Token]) -> Result<(), EsError> {
             other => (run, operand) = (0, matches!(other, Tok::Ident { .. } | Tok::Str(_) | Tok::Int(_) | Tok::Dec(_) | Tok::Span(_) | Tok::Op("]"))),
         }
         if parens + run > MAX_EXPRESSION_DEPTH {
-            return Err(super::syntax_error(format!("PPL statement exceeded the maximum expression depth allowed ({MAX_EXPRESSION_DEPTH})")));
+            return Err(too_deep());
         }
     }
     Ok(())
@@ -361,7 +371,7 @@ fn prescan(toks: &[Token]) -> Result<(), EsError> {
 pub fn parse(src: &str) -> Result<Query, EsError> {
     let toks = lex(src)?;
     prescan(&toks)?;
-    let mut p = Parser { src, toks, i: 0, depth: 0, folds: 0 };
+    let mut p = Parser { src, toks, i: 0, depth: 0, folds: 0, searches: 0 };
     let explain = p.kw("explain");
     let q = p.query()?;
     if !matches!(p.peek(), Tok::Eof) {
@@ -474,6 +484,9 @@ impl Parser<'_> {
                 continue;
             }
             terms.push(self.search_or()?);
+            if terms.len() > MAX_CHAINED {
+                return Err(self.too_long());
+            }
         }
         let (pos, indices, alias) = source.ok_or_else(|| self.unexpected("expecting 'source'"))?;
         let filter = terms.into_iter().reduce(|a, b| Search::And(Box::new(a), Box::new(b)));
@@ -520,11 +533,26 @@ impl Parser<'_> {
         super::syntax_error(format!("PPL statement chains more than {MAX_CHAINED} operators in one expression"))
     }
 
-    /// Runs `f` one nesting level deeper (on a fresh stack segment when this one runs low).
+    /// Runs `f` one nesting level deeper (on a fresh stack segment when this one runs low), and
+    /// no deeper than an operand inside as many parentheses as the pre-scan lets through.
     fn nest<R>(&mut self, f: impl FnOnce(&mut Self) -> Result<R, EsError>) -> Result<R, EsError> {
+        if self.depth > MAX_EXPRESSION_DEPTH {
+            return Err(too_deep());
+        }
         self.depth += 1;
         let r = crate::stack::maybe_grow(|| f(self));
         self.depth -= 1;
+        r
+    }
+
+    /// Parses what stands in a command's brackets.
+    fn nested_search<R>(&mut self, f: impl FnOnce(&mut Self) -> Result<R, EsError>) -> Result<R, EsError> {
+        if self.searches >= MAX_NESTED_SEARCHES {
+            return Err(super::syntax_error(format!("PPL searches in brackets nest deeper than {MAX_NESTED_SEARCHES} levels")));
+        }
+        self.searches += 1;
+        let r = crate::stack::maybe_grow(|| f(self));
+        self.searches -= 1;
         r
     }
 
@@ -1148,17 +1176,20 @@ impl Parser<'_> {
             "join" => return self.join(None),
             "append" => {
                 self.expect_op("[")?;
-                let q = self.query()?;
+                let q = self.nested_search(Self::query)?;
                 self.expect_op("]")?;
                 Cmd::Append(Box::new(q))
             }
             "appendpipe" => {
                 self.expect_op("[")?;
                 self.op("|");
-                let mut cmds = vec![self.command()?];
-                while self.op("|") {
-                    cmds.push(self.command()?);
-                }
+                let cmds = self.nested_search(|p| {
+                    let mut cmds = vec![p.command()?];
+                    while p.op("|") {
+                        cmds.push(p.command()?);
+                    }
+                    Ok(cmds)
+                })?;
                 self.expect_op("]")?;
                 Cmd::AppendPipe(cmds)
             }
@@ -1241,7 +1272,7 @@ impl Parser<'_> {
             }
         }
         let (sub, alias) = if self.op("[") {
-            let q = self.query()?;
+            let q = self.nested_search(Self::query)?;
             self.expect_op("]")?;
             let alias = if self.kw("as") { Some(self.qualified()?.0) } else { None };
             (q, alias)

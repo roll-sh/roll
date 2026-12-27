@@ -1,0 +1,111 @@
+> CREATE TABLE ov_t (id int PRIMARY KEY, e int)
+-- CREATE TABLE
+
+> CREATE TABLE ov_h (id int)
+-- CREATE TABLE
+
+> CREATE TABLE ov_g (id int, x int, y int)
+-- CREATE TABLE
+
+> INSERT INTO ov_t VALUES (1, 1), (2, 2), (3, 3), (4, NULL)
+-- INSERT 0 4
+
+> INSERT INTO ov_h VALUES (1), (2), (7)
+-- INSERT 0 3
+
+> INSERT INTO ov_g VALUES (1, 1, 1), (2, 1, 2), (3, 3, 3), (4, NULL, 1), (5, 2, NULL)
+-- INSERT 0 5
+
+> CREATE FUNCTION ov_vf(int) RETURNS bool LANGUAGE plpgsql AS 'BEGIN RETURN $1 = 1; END'
+-- CREATE FUNCTION
+
+> ANALYZE ov_t, ov_h, ov_g
+-- ANALYZE
+
+> SELECT g.id, (SELECT count(*) FROM ov_h h LEFT JOIN LATERAL (SELECT 1 z FROM (SELECT i.id, g.y k FROM ov_t i) a JOIN ov_t b ON b.id = a.id WHERE a.k = 1) l ON true) FROM ov_g g ORDER BY 1
+id:int4 | count:int8
+1 | 12
+2 | 3
+3 | 3
+4 | 12
+5 | 3
+-- SELECT 5
+
+> SELECT g.id, (SELECT count(*) FROM ov_h h LEFT JOIN LATERAL (SELECT 1 z FROM (SELECT i.id, g.y k FROM ov_t i) a JOIN ov_t b ON b.id = a.id WHERE g.y = 1) l ON true) FROM ov_g g ORDER BY 1
+id:int4 | count:int8
+1 | 12
+2 | 3
+3 | 3
+4 | 12
+5 | 3
+-- SELECT 5
+
+> SELECT g.id, (SELECT count(*) FROM ov_h h LEFT JOIN (SELECT b.id z FROM (SELECT i.id, g.y k FROM ov_t i) a JOIN ov_t b ON b.id = a.id AND a.k = g.x) l ON l.z = h.id) FROM ov_g g ORDER BY 1
+id:int4 | count:int8
+1 | 3
+2 | 3
+3 | 3
+4 | 3
+5 | 3
+-- SELECT 5
+
+> SELECT g.id, (SELECT count(*) FROM ov_h h LEFT JOIN (SELECT b.id z FROM (SELECT i.id, g.y k FROM ov_t i) a JOIN ov_t b ON b.id = a.id WHERE a.k IS NULL AND b.e > 0) l ON l.z <= h.id) FROM ov_g g ORDER BY 1
+id:int4 | count:int8
+1 | 3
+2 | 3
+3 | 3
+4 | 3
+5 | 6
+-- SELECT 5
+
+> SELECT g.id, (SELECT count(*) FROM ov_h h LEFT JOIN (SELECT b.id z FROM (SELECT i.id, g.y k FROM ov_t i) a JOIN ov_t b ON b.id = a.id JOIN ov_t d ON d.id = b.id WHERE ov_vf(g.y)) l ON true) FROM ov_g g ORDER BY 1
+id:int4 | count:int8
+1 | 12
+2 | 3
+3 | 3
+4 | 12
+5 | 3
+-- SELECT 5
+
+> SELECT g.id, (SELECT count(*) FROM ov_h h WHERE NOT EXISTS (SELECT 1 FROM (SELECT i.id, g.y k FROM ov_t i) a JOIN ov_t b ON b.id = a.id WHERE a.k = 1)) FROM ov_g g ORDER BY 1
+id:int4 | count:int8
+1 | 0
+2 | 3
+3 | 3
+4 | 0
+5 | 3
+-- SELECT 5
+
+> SELECT g.id, (SELECT count(*) FROM ov_h h WHERE EXISTS (SELECT 1 FROM (SELECT i.id, g.y k FROM ov_t i) a JOIN ov_t b ON b.id = a.id WHERE a.k = 1 AND b.id = h.id)) FROM ov_g g ORDER BY 1
+id:int4 | count:int8
+1 | 2
+2 | 0
+3 | 0
+4 | 2
+5 | 0
+-- SELECT 5
+
+> SELECT g.id, (SELECT count(*) FROM (SELECT b.id z FROM (SELECT i.id, g.y k FROM ov_t i) a JOIN ov_t b ON b.id = a.id WHERE EXISTS (SELECT WHERE g.y = 1)) l RIGHT JOIN ov_h h ON l.z = h.id) FROM ov_g g ORDER BY 1
+id:int4 | count:int8
+1 | 3
+2 | 3
+3 | 3
+4 | 3
+5 | 3
+-- SELECT 5
+
+> SELECT g.id, (SELECT count(*) FROM ov_h h JOIN (SELECT b.id z FROM (SELECT i.id, g.y k FROM ov_t i) a JOIN ov_t b ON b.id = a.id WHERE a.k = 1) l ON l.z = h.id) FROM ov_g g ORDER BY 1
+id:int4 | count:int8
+1 | 2
+2 | 0
+3 | 0
+4 | 2
+5 | 0
+-- SELECT 5
+
+> DROP TABLE ov_t, ov_h, ov_g
+-- DROP TABLE
+
+> DROP FUNCTION ov_vf(int)
+-- DROP FUNCTION
+

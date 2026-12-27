@@ -1575,11 +1575,8 @@ async fn create_deploy(State(apps): S, Path((id, env)): Path<(String, String)>, 
     {
         check_production_code(&apps, &ext, &id, "deploying another revision than its branch's head into production").await?;
     }
+    let key = callers_key(&headers)?;
     let moved = apps.move_variables(&id, &env, asker(&ext), actor.clone(), true).await?;
-    let key = match headers.get("idempotency-key") {
-        Some(v) => Some(v.to_str().map_err(|_| Error::BadRequest("Idempotency-Key is printable ASCII".into()))?),
-        None => None,
-    };
     // A freeze's override is always the header (roll-access makes it admin); never the body.
     let over = headers.get("x-roll-override").is_some_and(|v| v == "1");
     let d = if ct.starts_with("application/gzip") || ct.starts_with("application/x-gzip") {
@@ -2331,11 +2328,19 @@ fn actor(ext: &Extensions) -> Option<String> {
     roll_auth::Operator::on(ext).then(|| "operator".to_string())
 }
 
+/// The `Idempotency-Key` a deploy or a redeploy was sent with. One like those of roll's own deploys
+/// is refused: the push it names would be taken for deployed.
+fn callers_key(headers: &HeaderMap) -> Result<Option<&str>, Error> {
+    let Some(v) = headers.get("idempotency-key") else { return Ok(None) };
+    let key = v.to_str().map_err(|_| Error::BadRequest("Idempotency-Key is printable ASCII".into()))?;
+    if crate::deploy::own_key(key) {
+        return Err(Error::BadRequest(format!("Idempotency-Key {key} can't be used: keys that start with landing:, git:, git-tag:, base: or secrets: are roll's own. Put something of yours in front, such as app:{key}")));
+    }
+    Ok(Some(key))
+}
+
 async fn redeploy(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, headers: HeaderMap, b: Bytes) -> R {
-    let key = match headers.get("idempotency-key") {
-        Some(v) => Some(v.to_str().map_err(|_| Error::BadRequest("Idempotency-Key is printable ASCII".into()))?),
-        None => None,
-    };
+    let key = callers_key(&headers)?;
     let moved = apps.move_variables(&id, &env, asker(&ext), actor(&ext), true).await?;
     let body = Box::pin(own_deploy_pinned(&apps, &id, &env, &headers, if b.is_empty() { json!({}) } else { body(&b)? }, false)).await?;
     let d = apps.redeploy(&id, &env, with_override(body, &headers)?, actor(&ext), key).await?;

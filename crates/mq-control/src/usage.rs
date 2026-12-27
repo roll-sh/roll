@@ -287,7 +287,8 @@ mod tests {
         let m = Meter::open(None).unwrap();
         let mut d = Delta::default();
         d.vhosts.insert("/".into(), (1_000_000, 1_000_000, 2_000_000_000, 3600.0 * 10.0));
-        let now = mq_core::now_ms() / 1000;
+        // Noon: the hour before it is all one day's.
+        let now = mq_core::now_ms() / 1000 / DAY_S * DAY_S + DAY_S / 2;
         m.record(now, 3600.0, &d);
         let r = m.report(30, None, 2_000_000_000, 0.0, 10).unwrap();
         assert_eq!(r["messages"]["published"], 1_000_000);

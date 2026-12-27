@@ -458,7 +458,8 @@ sign-in for the rest of them. See [architecture](architecture.md#dashboard-sign-
 Policies support every condition operator and key listed under [Policies](#policies-acls-and-public-access),
 `aws:PrincipalTag/<key>` from users' tags, and policy variables (`${aws:username}`,
 `${aws:userid}`, `${aws:PrincipalTag/team}`, `${key, 'default'}`) in resources and condition
-values of `2012-10-17` policies. Service control policies don't exist (there are no
+values of `2012-10-17` policies. What a variable brings in is taken as it is: a `*` or `?` in it
+stands for itself, as do `${*}` and `${?}`. Service control policies don't exist (there are no
 organizations).
 
 **roll permission levels** (account keys created with `/v1/storage/keys` or `roll storage keys`,
@@ -602,8 +603,10 @@ permissions boundary. Through IAM they show their trust as the equivalent trust 
   by its session policies), `{"AWS": "arn:aws:sts::<account id>:assumed-role/<name>/<session>"}`
   one session (not bounded), `arn:aws:sts::<account id>:federated-user/<name>` a federated user.
   A `GetSessionToken` session is its key.
-- `Service` principals are accepted and never match; `Federated` principals match web identities
-  and SAML providers in trust policies.
+- `{"Service": "s3.amazonaws.com"}` means the inventory reports roll writes itself (with
+  `aws:SourceArn` and `aws:SourceAccount`: [Inventory reports](#inventory-reports)). No other
+  `Service` matches anything, and none matches an S3 request. `Federated` principals match web
+  identities and SAML providers in trust policies.
 - `{"App": "<role>"}` principals name callers of the [developer API](api.md#rules-bucket-policies)
   and never match an S3 request (see
   [below](#developer-api-limits-and-rules-seen-from-s3)).
@@ -764,8 +767,8 @@ secret); a branch can have its own.
 
 ## Replication
 
-`PutBucketReplication` takes S3's `ReplicationConfiguration`: `Role` (accepted, returned, not
-needed), and rules with `ID`, `Priority`, `Status`, `Filter` (`Prefix`, `Tag`, or `And`) or the
+`PutBucketReplication` takes S3's `ReplicationConfiguration`: `Role` (accepted and returned; it
+only matters to [the destination's policy](#who-may-replicate-into-a-bucket)), and rules with `ID`, `Priority`, `Status`, `Filter` (`Prefix`, `Tag`, or `And`) or the
 legacy rule `Prefix`, `DeleteMarkerReplication`, `Destination` (`Bucket` ARN, `StorageClass`,
 `Account`, `AccessControlTranslation`, `EncryptionConfiguration`, `ReplicationTime`, `Metrics`),
 `ExistingObjectReplication` and `SourceSelectionCriteria` (`SseKmsEncryptedObjects`,
@@ -784,6 +787,32 @@ minutes only (`InvalidArgument`), and `ReplicationTime` needs `Metrics` (`Invali
 3. a roll bucket of the same deployment.
 
 Anything else is `InvalidRequest` (*Destination bucket must exist*), as on S3.
+
+### Who may replicate into a bucket
+
+Between roll buckets, as on S3:
+
+- **The destination's bucket policy decides, at every write.** A bucket of the source's account
+  takes what its policy doesn't deny. One of another account takes only what its policy allows to
+  the source's account, or to the `Role` when that's a role of the source's account:
+  `s3:ReplicateObject`, `s3:ReplicateDelete` (delete markers) and `s3:ReplicateTags` (tags). Later
+  changes to a replica's metadata need the first and the last. What it doesn't take is `FAILED`, with
+  `DstPutObjNotPermitted`, `DstDelObjNotPermitted` or `DstPutTaggingNotPermitted` as the event's
+  `failureReason`. It stays `FAILED` when the policy changes: write the object again.
+- **Whoever sets a rule** must be allowed to write there themselves (`s3:ReplicateObject` and
+  `s3:ReplicateTags`, and `s3:ReplicateDelete` for delete markers; a roll key or token: `admin` on
+  the destination). For another account's bucket whose policy names the `Role`, `iam:PassRole` on
+  that role is enough. Otherwise the answer is `InvalidRequest`, the same one as for a bucket that
+  doesn't exist. Who may read the destination's policy is told what's missing. Rules the
+  configuration already had, unchanged, aren't asked about again, so others can still be edited. A
+  rule put again without its `ID` counts as the one it was.
+- **A rule is asked about for its whole prefix.** It's refused when the policy allows only part of
+  it, or when a `Deny` (for the source or for whoever sets it) may be about one key under it.
+- **Buckets outside roll** can be named only by whoever runs this roll (they add the targets).
+- **Rules from before this was asked** go on where the destination's policy takes them. Nobody is
+  asked about them until they're changed. `GET /v1/storage/sends` lists them.
+
+Different from S3: the `Role`'s own policies aren't asked, and a directory bucket's policy isn't.
 
 **What replicates**, wherever the destination is, as on S3:
 - new versions and (with `DeleteMarkerReplication` `Enabled`, always for legacy `Prefix` rules)
@@ -839,8 +868,8 @@ roll deployments in the test suite (`replication_latency_is_measured` in `tests/
   source version later doesn't affect the replica.
 - **Asynchronous,** through the event outbox: the source version is `PENDING`, then `COMPLETED`
   once every destination has it (or `FAILED`, with an `s3:Replication:OperationFailedReplication`
-  event, if a destination can't take it: it was deleted, its versioning was suspended, or a
-  replica would replace a locked null version). A metadata change that can't be applied (a
+  event, if a destination can't take it: it was deleted, its policy doesn't let it, its versioning
+  was suspended, or a replica would replace a locked null version). A metadata change that can't be applied (a
   replica's COMPLIANCE retention can't be shortened, the replica is gone) sends the event and
   leaves the status as it was.
 - **`ExistingObjectReplication` `Enabled`** replicates the versions already in the bucket (S3
@@ -852,7 +881,9 @@ roll deployments in the test suite (`replication_latency_is_measured` in `tests/
   inherit its parent's configuration). Replication *to* a branch writes the replica into the
   branch like any write: the branch's own branches keep their view (push-down), and the parent
   doesn't see it.
-- `DeleteBucketReplication` stops new versions from replicating; ones already queued still go.
+- `DeleteBucketReplication` stops new versions from replicating; ones already queued still go
+  where the destination's policy takes them from the source's account (without the `Role`, which
+  went with the configuration).
 
 ### Replication to buckets outside roll
 
@@ -1021,6 +1052,14 @@ bucket (`arn:aws:s3:::<roll bucket>`):
 <prefix>/<source-bucket>/<config-id>/hive/dt=<YYYY-MM-DD-HH-MM>/symlink.txt
 ```
 
+- **Who may send reports into a bucket.** The destination's bucket policy decides, at every file:
+  a bucket of the source's account takes what its policy doesn't deny, one of another account only
+  what its policy allows the service `s3.amazonaws.com` (`s3:PutObject`; `aws:SourceArn` is the
+  source bucket, `aws:SourceAccount` its account), as on S3. Where it doesn't, no report is
+  written and the next check tries again. Whoever puts the configuration must be allowed to write
+  there too, unless another account's policy names the service. The destination must exist by
+  then. Configurations from before this was asked go on where the policy takes them
+  (`GET /v1/storage/sends` lists them).
 - CSV only (ORC and Parquet are `NotImplemented` when the configuration is put), every field
   quoted, keys URL-encoded as S3 does. Columns: `Bucket`, `Key`, then `VersionId`, `IsLatest`
   and `IsDeleteMarker` with `IncludedObjectVersions` `All`, then the `OptionalFields` asked for,

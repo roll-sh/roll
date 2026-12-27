@@ -335,13 +335,19 @@ export function find(typed: string, { tiles, asks, takes, own, code, templates, 
   return /^[a-z0-9][a-z0-9._-]+$/.test(text) && templates ? [guessed(text)] : [];
 }
 
+/** Not released: where one is off nothing says that it's coming (docs/databases/switching-on.md). */
+const UNRELEASED: ReadonlySet<Tile> = new Set<Tile>(["sqlite", "mysql"]);
+
 /** Of what's asked for by name and this rolld doesn't run, what it's called. */
 export function absent(typed: string, off: ReadonlySet<ResourceKind> = new Set()): string | undefined {
   const [word] = typed.trim().toLowerCase().split(/[\s:]/);
   if (word.length < 3) return;
-  const tile = TILES.find((t) => off.has(t as ResourceKind) && score(tileItem(t, false), word) >= 2);
+  const tile = TILES.find((t) => off.has(t as ResourceKind) && !UNRELEASED.has(t) && score(tileItem(t, false), word) >= 2);
   return tile ? said[tile][0] : off.has("service") && (appWords.includes(word) || /^(functions?|templates?|docker|images?)$/.test(word)) ? "apps" : undefined;
 }
+
+/** Said of what people look for here and this rolld doesn't run. */
+export const notYet = (names: readonly string[]) => (names.length ? `${names.join(" and ").replace(/^./, (c) => c.toUpperCase())} ${names.length > 1 || names[0] === "apps" ? "aren't" : "isn't"} available here yet.` : undefined);
 
 /** What there is besides: what's been made and is on no canvas, and what's ready to run. */
 export const more = ({ loose, templates, starters }: Pick<Things, "loose" | "templates" | "starters">): Item[] => [...(templates ? [...TEMPLATES.map(templateItem), ...(starters ? [starter] : [])].map((i) => ({ ...i, under: "Ready to run" })) : []), ...loose.map((v) => ({ ...looseItem(v), hint: undefined, under: "In no project" }))];

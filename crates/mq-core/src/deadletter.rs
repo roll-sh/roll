@@ -108,6 +108,15 @@ pub fn dead_letter(msg: &Message, queue: &str, reason: Reason, dlx: &str, dlrk: 
     Message { sent_deaths: false, ..msg.with_props(dlx, rk, props) }
 }
 
+/// How often queues have passed the message on by themselves, by its history.
+pub(crate) fn steps(msg: &Message) -> u64 {
+    if msg.sent_deaths {
+        return 0;
+    }
+    let deaths = msg.props.header("x-death").and_then(|v| v.as_array()).unwrap_or_default();
+    deaths.iter().filter_map(|d| d.as_table()).map(|t| t.get_i64("count").unwrap_or(1).max(1) as u64).fold(0, u64::saturating_add)
+}
+
 /// RabbitMQ drops dead letters that would cycle back to a queue they already died in, unless
 /// a consumer rejected them somewhere along the way.
 pub fn is_cycle(msg: &Message, target_queue: &str) -> bool {

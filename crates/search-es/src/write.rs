@@ -625,8 +625,11 @@ pub async fn prepare_checked(
         // Percolator queries must convert against the mapping (unmapped fields fail).
         for f in &parsed.fields {
             if let crate::document::FieldValue::Percolator(q, (l, c)) = &f.value {
-                crate::search::percolate::check_query(cluster, &st, &idx, &table, &engine, q)
-                    .map_err(|e| EsError::document_parsing(format!("[{l}:{c}] failed to parse: {}", e.reason())).caused_by(e))?;
+                crate::search::percolate::check_query(cluster, &st, &idx, &table, &engine, q).map_err(|e| match e.status {
+                    // No memory for the query now: the document is sent again, not dropped.
+                    429 => e,
+                    _ => EsError::document_parsing(format!("[{l}:{c}] failed to parse: {}", e.reason())).caused_by(e),
+                })?;
             }
         }
         let stored = stored_doc(&idx, &table, source, value, args.and_then(|a| a.source_type).unwrap_or(crate::xcontent::XContentType::Json));

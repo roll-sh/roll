@@ -1,0 +1,1494 @@
+> DROP ROLE IF EXISTS sr_u
+NOTICE 00000: role "sr_u" does not exist, skipping
+-- DROP ROLE
+
+> CREATE ROLE sr_u
+-- CREATE ROLE
+
+> CREATE FUNCTION sr_may(text) RETURNS bool LANGUAGE plpgsql STABLE COST 100 AS 'BEGIN RETURN $1 = ''me''; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION sr_tell(int) RETURNS bool LANGUAGE plpgsql STABLE COST 0.0001 AS 'BEGIN RETURN 1 / (CASE WHEN $1 > 10 THEN 0 ELSE 1 END) = 1; END'
+-- CREATE FUNCTION
+
+> SET sr.t = '7'
+-- SET
+
+> CREATE TABLE sr_const (id int PRIMARY KEY, tenant int, o int, owner text, g int, n numeric)
+-- CREATE TABLE
+
+> INSERT INTO sr_const SELECT i, CASE WHEN i <= 10 THEN 7 ELSE 8 END, CASE WHEN i <= 10 THEN 7 ELSE 8 END, CASE WHEN i <= 10 THEN 'me' ELSE 'other' END, i, CASE WHEN i <= 10 THEN 7 ELSE 8 END FROM generate_series(1, 20) i
+-- INSERT 0 20
+
+> ALTER TABLE sr_const ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY p0 ON sr_const USING (tenant = 7)
+-- CREATE POLICY
+
+> CREATE TABLE sr_turned (id int PRIMARY KEY, tenant int, o int, owner text, g int, n numeric)
+-- CREATE TABLE
+
+> INSERT INTO sr_turned SELECT i, CASE WHEN i <= 10 THEN 7 ELSE 8 END, CASE WHEN i <= 10 THEN 7 ELSE 8 END, CASE WHEN i <= 10 THEN 'me' ELSE 'other' END, i, CASE WHEN i <= 10 THEN 7 ELSE 8 END FROM generate_series(1, 20) i
+-- INSERT 0 20
+
+> ALTER TABLE sr_turned ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY p0 ON sr_turned USING (7 = tenant)
+-- CREATE POLICY
+
+> CREATE TABLE sr_setting (id int PRIMARY KEY, tenant int, o int, owner text, g int, n numeric)
+-- CREATE TABLE
+
+> INSERT INTO sr_setting SELECT i, CASE WHEN i <= 10 THEN 7 ELSE 8 END, CASE WHEN i <= 10 THEN 7 ELSE 8 END, CASE WHEN i <= 10 THEN 'me' ELSE 'other' END, i, CASE WHEN i <= 10 THEN 7 ELSE 8 END FROM generate_series(1, 20) i
+-- INSERT 0 20
+
+> ALTER TABLE sr_setting ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY p0 ON sr_setting USING (tenant = current_setting('sr.t')::int)
+-- CREATE POLICY
+
+> CREATE TABLE sr_text (id int PRIMARY KEY, tenant int, o int, owner text, g int, n numeric)
+-- CREATE TABLE
+
+> INSERT INTO sr_text SELECT i, CASE WHEN i <= 10 THEN 7 ELSE 8 END, CASE WHEN i <= 10 THEN 7 ELSE 8 END, CASE WHEN i <= 10 THEN 'me' ELSE 'other' END, i, CASE WHEN i <= 10 THEN 7 ELSE 8 END FROM generate_series(1, 20) i
+-- INSERT 0 20
+
+> ALTER TABLE sr_text ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY p0 ON sr_text USING (owner = 'me')
+-- CREATE POLICY
+
+> CREATE TABLE sr_cols (id int PRIMARY KEY, tenant int, o int, owner text, g int, n numeric)
+-- CREATE TABLE
+
+> INSERT INTO sr_cols SELECT i, CASE WHEN i <= 10 THEN 7 ELSE 8 END, CASE WHEN i <= 10 THEN 7 ELSE 9 END, CASE WHEN i <= 10 THEN 'me' ELSE 'other' END, i, CASE WHEN i <= 10 THEN 7 ELSE 8 END FROM generate_series(1, 20) i
+-- INSERT 0 20
+
+> ALTER TABLE sr_cols ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY p0 ON sr_cols USING (tenant = o)
+-- CREATE POLICY
+
+> CREATE TABLE sr_num (id int PRIMARY KEY, tenant int, o int, owner text, g int, n numeric)
+-- CREATE TABLE
+
+> INSERT INTO sr_num SELECT i, CASE WHEN i <= 10 THEN 7 ELSE 8 END, CASE WHEN i <= 10 THEN 7 ELSE 8 END, CASE WHEN i <= 10 THEN 'me' ELSE 'other' END, i, CASE WHEN i <= 10 THEN 7 ELSE 8 END FROM generate_series(1, 20) i
+-- INSERT 0 20
+
+> ALTER TABLE sr_num ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY p0 ON sr_num USING (n = 7)
+-- CREATE POLICY
+
+> CREATE TABLE sr_both (id int PRIMARY KEY, tenant int, o int, owner text, g int, n numeric)
+-- CREATE TABLE
+
+> INSERT INTO sr_both SELECT i, CASE WHEN i <= 10 THEN 7 ELSE 8 END, CASE WHEN i <= 10 THEN 7 ELSE 8 END, CASE WHEN i <= 10 THEN 'me' ELSE 'other' END, i, CASE WHEN i <= 10 THEN 7 ELSE 8 END FROM generate_series(1, 20) i
+-- INSERT 0 20
+
+> ALTER TABLE sr_both ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY p0 ON sr_both USING (tenant = 7 AND owner = 'me')
+-- CREATE POLICY
+
+> CREATE TABLE sr_in (id int PRIMARY KEY, tenant int, o int, owner text, g int, n numeric)
+-- CREATE TABLE
+
+> INSERT INTO sr_in SELECT i, CASE WHEN i <= 10 THEN 7 ELSE 8 END, CASE WHEN i <= 10 THEN 7 ELSE 8 END, CASE WHEN i <= 10 THEN 'me' ELSE 'other' END, i, CASE WHEN i <= 10 THEN 7 ELSE 8 END FROM generate_series(1, 20) i
+-- INSERT 0 20
+
+> ALTER TABLE sr_in ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY p0 ON sr_in USING (tenant IN (7))
+-- CREATE POLICY
+
+> CREATE TABLE sr_costly (id int PRIMARY KEY, tenant int, o int, owner text, g int, n numeric)
+-- CREATE TABLE
+
+> INSERT INTO sr_costly SELECT i, CASE WHEN i <= 10 THEN 7 ELSE 8 END, CASE WHEN i <= 10 THEN 7 ELSE 8 END, CASE WHEN i <= 10 THEN 'me' ELSE 'other' END, i, CASE WHEN i <= 10 THEN 7 ELSE 8 END FROM generate_series(1, 20) i
+-- INSERT 0 20
+
+> ALTER TABLE sr_costly ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY p0 ON sr_costly USING (sr_may(owner))
+-- CREATE POLICY
+
+> CREATE TABLE sr_two (id int PRIMARY KEY, tenant int, o int, owner text, g int, n numeric)
+-- CREATE TABLE
+
+> INSERT INTO sr_two SELECT i, CASE WHEN i <= 10 THEN 7 ELSE 8 END, CASE WHEN i <= 10 THEN 7 ELSE 8 END, CASE WHEN i <= 10 THEN 'me' ELSE 'other' END, i, CASE WHEN i <= 10 THEN 7 ELSE 8 END FROM generate_series(1, 20) i
+-- INSERT 0 20
+
+> ALTER TABLE sr_two ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY p0 ON sr_two AS RESTRICTIVE USING (tenant = 7)
+-- CREATE POLICY
+
+> CREATE POLICY p1 ON sr_two USING (sr_may(owner))
+-- CREATE POLICY
+
+> CREATE TABLE sr_same (id int PRIMARY KEY, tenant int, o int, owner text, g int, n numeric)
+-- CREATE TABLE
+
+> INSERT INTO sr_same SELECT i, CASE WHEN i <= 10 THEN 7 ELSE 8 END, CASE WHEN i <= 10 THEN 7 ELSE 8 END, CASE WHEN i <= 10 THEN 'me' ELSE 'other' END, i, CASE WHEN i <= 10 THEN 7 ELSE 8 END FROM generate_series(1, 20) i
+-- INSERT 0 20
+
+> ALTER TABLE sr_same ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY p0 ON sr_same AS RESTRICTIVE USING (tenant = 7)
+-- CREATE POLICY
+
+> CREATE POLICY p1 ON sr_same USING (tenant = 7 AND 100 / (id - 15) > -999)
+-- CREATE POLICY
+
+> CREATE TABLE sr_key (id int PRIMARY KEY, tenant int, o int, owner text, g int, n numeric)
+-- CREATE TABLE
+
+> INSERT INTO sr_key SELECT i, CASE WHEN i <= 10 THEN 7 ELSE 8 END, CASE WHEN i <= 10 THEN 7 ELSE 8 END, CASE WHEN i <= 10 THEN 'me' ELSE 'other' END, i, CASE WHEN i <= 10 THEN 7 ELSE 8 END FROM generate_series(1, 20) i
+-- INSERT 0 20
+
+> ALTER TABLE sr_key ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY p0 ON sr_key USING (id <= 10)
+-- CREATE POLICY
+
+> CREATE TABLE sr_open (LIKE sr_const INCLUDING ALL)
+-- CREATE TABLE
+
+> INSERT INTO sr_open SELECT * FROM sr_const
+-- INSERT 0 20
+
+> CREATE VIEW sr_view WITH (security_barrier) AS SELECT * FROM sr_open WHERE tenant = 7
+-- CREATE VIEW
+
+> CREATE VIEW sr_view2 WITH (security_barrier) AS SELECT * FROM sr_view WHERE sr_may(owner) AND tenant = 7
+-- CREATE VIEW
+
+> CREATE VIEW sr_inv WITH (security_barrier, security_invoker) AS SELECT * FROM sr_const WHERE tenant = 7
+-- CREATE VIEW
+
+> CREATE TABLE sr_f (i int, j int)
+-- CREATE TABLE
+
+> INSERT INTO sr_f VALUES (15, 7), (3, 7), (8, 8)
+-- INSERT 0 3
+
+> CREATE INDEX ON sr_const (tenant)
+-- CREATE INDEX
+
+> CREATE INDEX ON sr_cols (g) WHERE tenant = 7
+-- CREATE INDEX
+
+> GRANT ALL ON ALL TABLES IN SCHEMA public TO sr_u
+-- GRANT
+
+> ANALYZE
+-- ANALYZE
+
+> SET ROLE sr_u
+-- SET
+
+> SELECT 'const', count(*) FROM sr_const WHERE tenant = 7 AND 100 / (id - 15) > -999
+?column?:text | count:int8
+const | 10
+-- SELECT 1
+
+> SELECT 'const', count(*) FROM sr_const WHERE sr_tell(id) AND tenant = 7
+?column?:text | count:int8
+const | 10
+-- SELECT 1
+
+> SELECT 'const', count(*) FROM sr_const WHERE tenant = o AND 100 / (id - 15) > -999
+?column?:text | count:int8
+const | 10
+-- SELECT 1
+
+> SELECT 'const', count(*) FROM sr_const WHERE o = 7 AND tenant = o AND 100 / (id - 15) > -999
+?column?:text | count:int8
+const | 10
+-- SELECT 1
+
+> SELECT 'const', count(*) FROM sr_const WHERE 7 = tenant AND n = 7 AND sr_tell(id)
+?column?:text | count:int8
+const | 10
+-- SELECT 1
+
+> SELECT 'const', count(*) FROM sr_const a JOIN sr_const b ON a.id = b.id WHERE a.tenant = 7 AND 100 / (a.id - 15) + b.g > -999
+?column?:text | count:int8
+const | 10
+-- SELECT 1
+
+> SELECT 'const', count(*) FROM sr_const a JOIN sr_const b ON a.o = b.id WHERE a.o = a.tenant AND 100 / (a.id - 15) > -999
+?column?:text | count:int8
+const | 10
+-- SELECT 1
+
+> SELECT 'const', f.i, (SELECT count(*) FROM sr_const a WHERE a.tenant = 7 AND a.tenant = f.j AND a.o = f.j AND 100 / (a.id - 15) > -999) FROM sr_f f ORDER BY 2
+?column?:text | i:int4 | count:int8
+const | 3 | 10
+const | 8 | 0
+const | 15 | 10
+-- SELECT 3
+
+> SELECT 'const', count(*) FROM sr_f f WHERE EXISTS (SELECT 1 FROM sr_const a WHERE a.id = f.i AND a.tenant = 7 AND a.tenant = a.o AND 100 / (a.id - 15) > -999)
+?column?:text | count:int8
+const | 2
+-- SELECT 1
+
+> SELECT 'const', count(*) FROM (SELECT * FROM sr_const UNION ALL SELECT * FROM sr_const) x WHERE tenant = 7 AND 100 / (id - 15) > -999
+?column?:text | count:int8
+const | 20
+-- SELECT 1
+
+> SELECT id FROM sr_const WHERE tenant = 7 AND 100 / (id - 15) > -999 ORDER BY id LIMIT 2 FOR UPDATE
+id:int4
+1
+2
+-- SELECT 2
+
+> BEGIN
+-- BEGIN
+
+> UPDATE sr_const SET g = 0 WHERE tenant = 7 AND 100 / (id - 15) > -999
+-- UPDATE 10
+
+> DELETE FROM sr_const WHERE tenant = o AND 100 / (id - 15) > -999
+-- DELETE 10
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO sr_const a USING sr_f f ON a.id = f.i AND a.tenant = 7 AND 100 / (a.id - 15) > -999 WHEN MATCHED THEN DELETE
+-- MERGE 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT 'turned', count(*) FROM sr_turned WHERE 7 = tenant AND 100 / (id - 15) > -999
+?column?:text | count:int8
+turned | 10
+-- SELECT 1
+
+> SELECT 'turned', count(*) FROM sr_turned WHERE sr_tell(id) AND 7 = tenant
+?column?:text | count:int8
+turned | 10
+-- SELECT 1
+
+> SELECT 'turned', count(*) FROM sr_turned WHERE tenant = o AND 100 / (id - 15) > -999
+?column?:text | count:int8
+turned | 10
+-- SELECT 1
+
+> SELECT 'turned', count(*) FROM sr_turned WHERE tenant = 7 AND 100 / (id - 15) > -999
+?column?:text | count:int8
+turned | 10
+-- SELECT 1
+
+> SELECT 'turned', count(*) FROM sr_turned WHERE o = 7 AND tenant = o AND 100 / (id - 15) > -999
+?column?:text | count:int8
+turned | 10
+-- SELECT 1
+
+> SELECT 'turned', count(*) FROM sr_turned WHERE 7 = tenant AND n = 7 AND sr_tell(id)
+?column?:text | count:int8
+turned | 10
+-- SELECT 1
+
+> SELECT 'turned', count(*) FROM sr_turned a JOIN sr_turned b ON a.id = b.id WHERE 7 = a.tenant AND 100 / (a.id - 15) + b.g > -999
+?column?:text | count:int8
+turned | 10
+-- SELECT 1
+
+> SELECT 'turned', count(*) FROM sr_turned a JOIN sr_turned b ON a.o = b.id WHERE a.o = a.tenant AND 100 / (a.id - 15) > -999
+?column?:text | count:int8
+turned | 10
+-- SELECT 1
+
+> SELECT 'turned', f.i, (SELECT count(*) FROM sr_turned a WHERE 7 = a.tenant AND a.tenant = f.j AND a.o = f.j AND 100 / (a.id - 15) > -999) FROM sr_f f ORDER BY 2
+?column?:text | i:int4 | count:int8
+turned | 3 | 10
+turned | 8 | 0
+turned | 15 | 10
+-- SELECT 3
+
+> SELECT 'turned', count(*) FROM sr_f f WHERE EXISTS (SELECT 1 FROM sr_turned a WHERE a.id = f.i AND 7 = a.tenant AND a.tenant = a.o AND 100 / (a.id - 15) > -999)
+?column?:text | count:int8
+turned | 2
+-- SELECT 1
+
+> SELECT 'turned', count(*) FROM (SELECT * FROM sr_turned UNION ALL SELECT * FROM sr_turned) x WHERE 7 = tenant AND 100 / (id - 15) > -999
+?column?:text | count:int8
+turned | 20
+-- SELECT 1
+
+> SELECT id FROM sr_turned WHERE 7 = tenant AND 100 / (id - 15) > -999 ORDER BY id LIMIT 2 FOR UPDATE
+id:int4
+1
+2
+-- SELECT 2
+
+> BEGIN
+-- BEGIN
+
+> UPDATE sr_turned SET g = 0 WHERE 7 = tenant AND 100 / (id - 15) > -999
+-- UPDATE 10
+
+> DELETE FROM sr_turned WHERE tenant = o AND 100 / (id - 15) > -999
+-- DELETE 10
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO sr_turned a USING sr_f f ON a.id = f.i AND 7 = a.tenant AND 100 / (a.id - 15) > -999 WHEN MATCHED THEN DELETE
+-- MERGE 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT 'setting', count(*) FROM sr_setting WHERE tenant = current_setting('sr.t')::int AND 100 / (id - 15) > -999
+?column?:text | count:int8
+setting | 10
+-- SELECT 1
+
+> SELECT 'setting', count(*) FROM sr_setting WHERE sr_tell(id) AND tenant = current_setting('sr.t')::int
+?column?:text | count:int8
+setting | 10
+-- SELECT 1
+
+> SELECT 'setting', count(*) FROM sr_setting WHERE tenant = o AND 100 / (id - 15) > -999
+?column?:text | count:int8
+setting | 10
+-- SELECT 1
+
+> SELECT 'setting', count(*) FROM sr_setting WHERE tenant = 7 AND 100 / (id - 15) > -999
+?column?:text | count:int8
+setting | 10
+-- SELECT 1
+
+> SELECT 'setting', count(*) FROM sr_setting WHERE o = 7 AND tenant = o AND 100 / (id - 15) > -999
+?column?:text | count:int8
+setting | 10
+-- SELECT 1
+
+> SELECT 'setting', count(*) FROM sr_setting WHERE 7 = tenant AND n = 7 AND sr_tell(id)
+?column?:text | count:int8
+setting | 10
+-- SELECT 1
+
+> SELECT 'setting', count(*) FROM sr_setting a JOIN sr_setting b ON a.id = b.id WHERE a.tenant = current_setting('sr.t')::int AND 100 / (a.id - 15) + b.g > -999
+?column?:text | count:int8
+setting | 10
+-- SELECT 1
+
+> SELECT 'setting', count(*) FROM sr_setting a JOIN sr_setting b ON a.o = b.id WHERE a.o = a.tenant AND 100 / (a.id - 15) > -999
+?column?:text | count:int8
+setting | 10
+-- SELECT 1
+
+> SELECT 'setting', f.i, (SELECT count(*) FROM sr_setting a WHERE a.tenant = current_setting('sr.t')::int AND a.tenant = f.j AND a.o = f.j AND 100 / (a.id - 15) > -999) FROM sr_f f ORDER BY 2
+?column?:text | i:int4 | count:int8
+setting | 3 | 10
+setting | 8 | 0
+setting | 15 | 10
+-- SELECT 3
+
+> SELECT 'setting', count(*) FROM sr_f f WHERE EXISTS (SELECT 1 FROM sr_setting a WHERE a.id = f.i AND a.tenant = current_setting('sr.t')::int AND a.tenant = a.o AND 100 / (a.id - 15) > -999)
+?column?:text | count:int8
+setting | 2
+-- SELECT 1
+
+> SELECT 'setting', count(*) FROM (SELECT * FROM sr_setting UNION ALL SELECT * FROM sr_setting) x WHERE tenant = current_setting('sr.t')::int AND 100 / (id - 15) > -999
+?column?:text | count:int8
+setting | 20
+-- SELECT 1
+
+> SELECT id FROM sr_setting WHERE tenant = current_setting('sr.t')::int AND 100 / (id - 15) > -999 ORDER BY id LIMIT 2 FOR UPDATE
+id:int4
+1
+2
+-- SELECT 2
+
+> BEGIN
+-- BEGIN
+
+> UPDATE sr_setting SET g = 0 WHERE tenant = current_setting('sr.t')::int AND 100 / (id - 15) > -999
+-- UPDATE 10
+
+> DELETE FROM sr_setting WHERE tenant = o AND 100 / (id - 15) > -999
+-- DELETE 10
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO sr_setting a USING sr_f f ON a.id = f.i AND a.tenant = current_setting('sr.t')::int AND 100 / (a.id - 15) > -999 WHEN MATCHED THEN DELETE
+-- MERGE 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT 'text', count(*) FROM sr_text WHERE owner = 'me' AND 100 / (id - 15) > -999
+?column?:text | count:int8
+text | 10
+-- SELECT 1
+
+> SELECT 'text', count(*) FROM sr_text WHERE sr_tell(id) AND owner = 'me'
+?column?:text | count:int8
+text | 10
+-- SELECT 1
+
+> SELECT 'text', count(*) FROM sr_text WHERE tenant = o AND 100 / (id - 15) > -999
+?column?:text | count:int8
+text | 10
+-- SELECT 1
+
+> SELECT 'text', count(*) FROM sr_text WHERE tenant = 7 AND 100 / (id - 15) > -999
+?column?:text | count:int8
+text | 10
+-- SELECT 1
+
+> SELECT 'text', count(*) FROM sr_text WHERE o = 7 AND tenant = o AND 100 / (id - 15) > -999
+?column?:text | count:int8
+text | 10
+-- SELECT 1
+
+> SELECT 'text', count(*) FROM sr_text WHERE 7 = tenant AND n = 7 AND sr_tell(id)
+?column?:text | count:int8
+text | 10
+-- SELECT 1
+
+> SELECT 'text', count(*) FROM sr_text a JOIN sr_text b ON a.id = b.id WHERE a.owner = 'me' AND 100 / (a.id - 15) + b.g > -999
+?column?:text | count:int8
+text | 10
+-- SELECT 1
+
+> SELECT 'text', count(*) FROM sr_text a JOIN sr_text b ON a.o = b.id WHERE a.o = a.tenant AND 100 / (a.id - 15) > -999
+?column?:text | count:int8
+text | 10
+-- SELECT 1
+
+> SELECT 'text', f.i, (SELECT count(*) FROM sr_text a WHERE a.owner = 'me' AND a.tenant = f.j AND a.o = f.j AND 100 / (a.id - 15) > -999) FROM sr_f f ORDER BY 2
+?column?:text | i:int4 | count:int8
+text | 3 | 10
+text | 8 | 0
+text | 15 | 10
+-- SELECT 3
+
+> SELECT 'text', count(*) FROM sr_f f WHERE EXISTS (SELECT 1 FROM sr_text a WHERE a.id = f.i AND a.owner = 'me' AND a.tenant = a.o AND 100 / (a.id - 15) > -999)
+?column?:text | count:int8
+text | 2
+-- SELECT 1
+
+> SELECT 'text', count(*) FROM (SELECT * FROM sr_text UNION ALL SELECT * FROM sr_text) x WHERE owner = 'me' AND 100 / (id - 15) > -999
+?column?:text | count:int8
+text | 20
+-- SELECT 1
+
+> SELECT id FROM sr_text WHERE owner = 'me' AND 100 / (id - 15) > -999 ORDER BY id LIMIT 2 FOR UPDATE
+id:int4
+1
+2
+-- SELECT 2
+
+> BEGIN
+-- BEGIN
+
+> UPDATE sr_text SET g = 0 WHERE owner = 'me' AND 100 / (id - 15) > -999
+-- UPDATE 10
+
+> DELETE FROM sr_text WHERE tenant = o AND 100 / (id - 15) > -999
+-- DELETE 10
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO sr_text a USING sr_f f ON a.id = f.i AND a.owner = 'me' AND 100 / (a.id - 15) > -999 WHEN MATCHED THEN DELETE
+-- MERGE 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT 'cols', count(*) FROM sr_cols WHERE tenant = o AND 100 / (id - 15) > -999
+?column?:text | count:int8
+cols | 10
+-- SELECT 1
+
+> SELECT 'cols', count(*) FROM sr_cols WHERE sr_tell(id) AND tenant = o
+?column?:text | count:int8
+cols | 10
+-- SELECT 1
+
+> SELECT 'cols', count(*) FROM sr_cols WHERE tenant = 7 AND 100 / (id - 15) > -999
+?column?:text | count:int8
+cols | 10
+-- SELECT 1
+
+> SELECT 'cols', count(*) FROM sr_cols WHERE o = 7 AND tenant = o AND 100 / (id - 15) > -999
+?column?:text | count:int8
+cols | 10
+-- SELECT 1
+
+> SELECT 'cols', count(*) FROM sr_cols WHERE 7 = tenant AND n = 7 AND sr_tell(id)
+?column?:text | count:int8
+cols | 10
+-- SELECT 1
+
+> SELECT 'cols', count(*) FROM sr_cols a JOIN sr_cols b ON a.id = b.id WHERE a.tenant = a.o AND 100 / (a.id - 15) + b.g > -999
+?column?:text | count:int8
+cols | 10
+-- SELECT 1
+
+> SELECT 'cols', count(*) FROM sr_cols a JOIN sr_cols b ON a.o = b.id WHERE a.o = a.tenant AND 100 / (a.id - 15) > -999
+?column?:text | count:int8
+cols | 10
+-- SELECT 1
+
+> SELECT 'cols', f.i, (SELECT count(*) FROM sr_cols a WHERE a.tenant = a.o AND a.tenant = f.j AND a.o = f.j AND 100 / (a.id - 15) > -999) FROM sr_f f ORDER BY 2
+?column?:text | i:int4 | count:int8
+cols | 3 | 10
+cols | 8 | 0
+cols | 15 | 10
+-- SELECT 3
+
+> SELECT 'cols', count(*) FROM sr_f f WHERE EXISTS (SELECT 1 FROM sr_cols a WHERE a.id = f.i AND a.tenant = a.o AND a.tenant = a.o AND 100 / (a.id - 15) > -999)
+?column?:text | count:int8
+cols | 2
+-- SELECT 1
+
+> SELECT 'cols', count(*) FROM (SELECT * FROM sr_cols UNION ALL SELECT * FROM sr_cols) x WHERE tenant = o AND 100 / (id - 15) > -999
+?column?:text | count:int8
+cols | 20
+-- SELECT 1
+
+> SELECT id FROM sr_cols WHERE tenant = o AND 100 / (id - 15) > -999 ORDER BY id LIMIT 2 FOR UPDATE
+id:int4
+1
+2
+-- SELECT 2
+
+> BEGIN
+-- BEGIN
+
+> UPDATE sr_cols SET g = 0 WHERE tenant = o AND 100 / (id - 15) > -999
+-- UPDATE 10
+
+> DELETE FROM sr_cols WHERE tenant = o AND 100 / (id - 15) > -999
+-- DELETE 10
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO sr_cols a USING sr_f f ON a.id = f.i AND a.tenant = a.o AND 100 / (a.id - 15) > -999 WHEN MATCHED THEN DELETE
+-- MERGE 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT 'num', count(*) FROM sr_num WHERE n = 7 AND 100 / (id - 15) > -999
+?column?:text | count:int8
+num | 10
+-- SELECT 1
+
+> SELECT 'num', count(*) FROM sr_num WHERE sr_tell(id) AND n = 7
+?column?:text | count:int8
+num | 10
+-- SELECT 1
+
+> SELECT 'num', count(*) FROM sr_num WHERE tenant = o AND 100 / (id - 15) > -999
+?column?:text | count:int8
+num | 10
+-- SELECT 1
+
+> SELECT 'num', count(*) FROM sr_num WHERE tenant = 7 AND 100 / (id - 15) > -999
+?column?:text | count:int8
+num | 10
+-- SELECT 1
+
+> SELECT 'num', count(*) FROM sr_num WHERE o = 7 AND tenant = o AND 100 / (id - 15) > -999
+?column?:text | count:int8
+num | 10
+-- SELECT 1
+
+> SELECT 'num', count(*) FROM sr_num WHERE 7 = tenant AND n = 7 AND sr_tell(id)
+?column?:text | count:int8
+num | 10
+-- SELECT 1
+
+> SELECT 'num', count(*) FROM sr_num a JOIN sr_num b ON a.id = b.id WHERE a.n = 7 AND 100 / (a.id - 15) + b.g > -999
+?column?:text | count:int8
+num | 10
+-- SELECT 1
+
+> SELECT 'num', count(*) FROM sr_num a JOIN sr_num b ON a.o = b.id WHERE a.o = a.tenant AND 100 / (a.id - 15) > -999
+?column?:text | count:int8
+num | 10
+-- SELECT 1
+
+> SELECT 'num', f.i, (SELECT count(*) FROM sr_num a WHERE a.n = 7 AND a.tenant = f.j AND a.o = f.j AND 100 / (a.id - 15) > -999) FROM sr_f f ORDER BY 2
+?column?:text | i:int4 | count:int8
+num | 3 | 10
+num | 8 | 0
+num | 15 | 10
+-- SELECT 3
+
+> SELECT 'num', count(*) FROM sr_f f WHERE EXISTS (SELECT 1 FROM sr_num a WHERE a.id = f.i AND a.n = 7 AND a.tenant = a.o AND 100 / (a.id - 15) > -999)
+?column?:text | count:int8
+num | 2
+-- SELECT 1
+
+> SELECT 'num', count(*) FROM (SELECT * FROM sr_num UNION ALL SELECT * FROM sr_num) x WHERE n = 7 AND 100 / (id - 15) > -999
+?column?:text | count:int8
+num | 20
+-- SELECT 1
+
+> SELECT id FROM sr_num WHERE n = 7 AND 100 / (id - 15) > -999 ORDER BY id LIMIT 2 FOR UPDATE
+id:int4
+1
+2
+-- SELECT 2
+
+> BEGIN
+-- BEGIN
+
+> UPDATE sr_num SET g = 0 WHERE n = 7 AND 100 / (id - 15) > -999
+-- UPDATE 10
+
+> DELETE FROM sr_num WHERE tenant = o AND 100 / (id - 15) > -999
+-- DELETE 10
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO sr_num a USING sr_f f ON a.id = f.i AND a.n = 7 AND 100 / (a.id - 15) > -999 WHEN MATCHED THEN DELETE
+-- MERGE 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT 'both', count(*) FROM sr_both WHERE owner = 'me' AND tenant = 7 AND 100 / (id - 15) > -999
+?column?:text | count:int8
+both | 10
+-- SELECT 1
+
+> SELECT 'both', count(*) FROM sr_both WHERE sr_tell(id) AND owner = 'me' AND tenant = 7
+?column?:text | count:int8
+both | 10
+-- SELECT 1
+
+> SELECT 'both', count(*) FROM sr_both WHERE tenant = o AND 100 / (id - 15) > -999
+?column?:text | count:int8
+both | 10
+-- SELECT 1
+
+> SELECT 'both', count(*) FROM sr_both WHERE tenant = 7 AND 100 / (id - 15) > -999
+?column?:text | count:int8
+both | 10
+-- SELECT 1
+
+> SELECT 'both', count(*) FROM sr_both WHERE o = 7 AND tenant = o AND 100 / (id - 15) > -999
+?column?:text | count:int8
+both | 10
+-- SELECT 1
+
+> SELECT 'both', count(*) FROM sr_both WHERE 7 = tenant AND n = 7 AND sr_tell(id)
+?column?:text | count:int8
+both | 10
+-- SELECT 1
+
+> SELECT 'both', count(*) FROM sr_both a JOIN sr_both b ON a.id = b.id WHERE a.owner = 'me' AND a.tenant = 7 AND 100 / (a.id - 15) + b.g > -999
+?column?:text | count:int8
+both | 10
+-- SELECT 1
+
+> SELECT 'both', count(*) FROM sr_both a JOIN sr_both b ON a.o = b.id WHERE a.o = a.tenant AND 100 / (a.id - 15) > -999
+?column?:text | count:int8
+both | 10
+-- SELECT 1
+
+> SELECT 'both', f.i, (SELECT count(*) FROM sr_both a WHERE a.owner = 'me' AND a.tenant = 7 AND a.tenant = f.j AND a.o = f.j AND 100 / (a.id - 15) > -999) FROM sr_f f ORDER BY 2
+?column?:text | i:int4 | count:int8
+both | 3 | 10
+both | 8 | 0
+both | 15 | 10
+-- SELECT 3
+
+> SELECT 'both', count(*) FROM sr_f f WHERE EXISTS (SELECT 1 FROM sr_both a WHERE a.id = f.i AND a.owner = 'me' AND a.tenant = 7 AND a.tenant = a.o AND 100 / (a.id - 15) > -999)
+?column?:text | count:int8
+both | 2
+-- SELECT 1
+
+> SELECT 'both', count(*) FROM (SELECT * FROM sr_both UNION ALL SELECT * FROM sr_both) x WHERE owner = 'me' AND tenant = 7 AND 100 / (id - 15) > -999
+?column?:text | count:int8
+both | 20
+-- SELECT 1
+
+> SELECT id FROM sr_both WHERE owner = 'me' AND tenant = 7 AND 100 / (id - 15) > -999 ORDER BY id LIMIT 2 FOR UPDATE
+id:int4
+1
+2
+-- SELECT 2
+
+> BEGIN
+-- BEGIN
+
+> UPDATE sr_both SET g = 0 WHERE owner = 'me' AND tenant = 7 AND 100 / (id - 15) > -999
+-- UPDATE 10
+
+> DELETE FROM sr_both WHERE tenant = o AND 100 / (id - 15) > -999
+-- DELETE 10
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO sr_both a USING sr_f f ON a.id = f.i AND a.owner = 'me' AND a.tenant = 7 AND 100 / (a.id - 15) > -999 WHEN MATCHED THEN DELETE
+-- MERGE 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT 'in', count(*) FROM sr_in WHERE tenant IN (7) AND 100 / (id - 15) > -999
+?column?:text | count:int8
+in | 10
+-- SELECT 1
+
+> SELECT 'in', count(*) FROM sr_in WHERE sr_tell(id) AND tenant IN (7)
+?column?:text | count:int8
+in | 10
+-- SELECT 1
+
+> SELECT 'in', count(*) FROM sr_in WHERE tenant = o AND 100 / (id - 15) > -999
+?column?:text | count:int8
+in | 10
+-- SELECT 1
+
+> SELECT 'in', count(*) FROM sr_in WHERE tenant = 7 AND 100 / (id - 15) > -999
+?column?:text | count:int8
+in | 10
+-- SELECT 1
+
+> SELECT 'in', count(*) FROM sr_in WHERE o = 7 AND tenant = o AND 100 / (id - 15) > -999
+?column?:text | count:int8
+in | 10
+-- SELECT 1
+
+> SELECT 'in', count(*) FROM sr_in WHERE 7 = tenant AND n = 7 AND sr_tell(id)
+?column?:text | count:int8
+in | 10
+-- SELECT 1
+
+> SELECT 'in', count(*) FROM sr_in a JOIN sr_in b ON a.id = b.id WHERE a.tenant IN (7) AND 100 / (a.id - 15) + b.g > -999
+?column?:text | count:int8
+in | 10
+-- SELECT 1
+
+> SELECT 'in', count(*) FROM sr_in a JOIN sr_in b ON a.o = b.id WHERE a.o = a.tenant AND 100 / (a.id - 15) > -999
+?column?:text | count:int8
+in | 10
+-- SELECT 1
+
+> SELECT 'in', f.i, (SELECT count(*) FROM sr_in a WHERE a.tenant IN (7) AND a.tenant = f.j AND a.o = f.j AND 100 / (a.id - 15) > -999) FROM sr_f f ORDER BY 2
+?column?:text | i:int4 | count:int8
+in | 3 | 10
+in | 8 | 0
+in | 15 | 10
+-- SELECT 3
+
+> SELECT 'in', count(*) FROM sr_f f WHERE EXISTS (SELECT 1 FROM sr_in a WHERE a.id = f.i AND a.tenant IN (7) AND a.tenant = a.o AND 100 / (a.id - 15) > -999)
+?column?:text | count:int8
+in | 2
+-- SELECT 1
+
+> SELECT 'in', count(*) FROM (SELECT * FROM sr_in UNION ALL SELECT * FROM sr_in) x WHERE tenant IN (7) AND 100 / (id - 15) > -999
+?column?:text | count:int8
+in | 20
+-- SELECT 1
+
+> SELECT id FROM sr_in WHERE tenant IN (7) AND 100 / (id - 15) > -999 ORDER BY id LIMIT 2 FOR UPDATE
+id:int4
+1
+2
+-- SELECT 2
+
+> BEGIN
+-- BEGIN
+
+> UPDATE sr_in SET g = 0 WHERE tenant IN (7) AND 100 / (id - 15) > -999
+-- UPDATE 10
+
+> DELETE FROM sr_in WHERE tenant = o AND 100 / (id - 15) > -999
+-- DELETE 10
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO sr_in a USING sr_f f ON a.id = f.i AND a.tenant IN (7) AND 100 / (a.id - 15) > -999 WHEN MATCHED THEN DELETE
+-- MERGE 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT 'costly', count(*) FROM sr_costly WHERE sr_may(owner) AND 100 / (id - 15) > -999
+?column?:text | count:int8
+costly | 10
+-- SELECT 1
+
+> SELECT 'costly', count(*) FROM sr_costly WHERE sr_tell(id) AND sr_may(owner)
+?column?:text | count:int8
+costly | 10
+-- SELECT 1
+
+> SELECT 'costly', count(*) FROM sr_costly WHERE tenant = o AND 100 / (id - 15) > -999
+?column?:text | count:int8
+costly | 10
+-- SELECT 1
+
+> SELECT 'costly', count(*) FROM sr_costly WHERE tenant = 7 AND 100 / (id - 15) > -999
+?column?:text | count:int8
+costly | 10
+-- SELECT 1
+
+> SELECT 'costly', count(*) FROM sr_costly WHERE o = 7 AND tenant = o AND 100 / (id - 15) > -999
+?column?:text | count:int8
+costly | 10
+-- SELECT 1
+
+> SELECT 'costly', count(*) FROM sr_costly WHERE 7 = tenant AND n = 7 AND sr_tell(id)
+?column?:text | count:int8
+costly | 10
+-- SELECT 1
+
+> SELECT 'costly', count(*) FROM sr_costly a JOIN sr_costly b ON a.id = b.id WHERE sr_may(a.owner) AND 100 / (a.id - 15) + b.g > -999
+?column?:text | count:int8
+costly | 10
+-- SELECT 1
+
+> SELECT 'costly', count(*) FROM sr_costly a JOIN sr_costly b ON a.o = b.id WHERE a.o = a.tenant AND 100 / (a.id - 15) > -999
+?column?:text | count:int8
+costly | 10
+-- SELECT 1
+
+> SELECT 'costly', f.i, (SELECT count(*) FROM sr_costly a WHERE sr_may(a.owner) AND a.tenant = f.j AND a.o = f.j AND 100 / (a.id - 15) > -999) FROM sr_f f ORDER BY 2
+?column?:text | i:int4 | count:int8
+costly | 3 | 10
+costly | 8 | 0
+costly | 15 | 10
+-- SELECT 3
+
+> SELECT 'costly', count(*) FROM sr_f f WHERE EXISTS (SELECT 1 FROM sr_costly a WHERE a.id = f.i AND sr_may(a.owner) AND a.tenant = a.o AND 100 / (a.id - 15) > -999)
+?column?:text | count:int8
+costly | 2
+-- SELECT 1
+
+> SELECT 'costly', count(*) FROM (SELECT * FROM sr_costly UNION ALL SELECT * FROM sr_costly) x WHERE sr_may(owner) AND 100 / (id - 15) > -999
+?column?:text | count:int8
+costly | 20
+-- SELECT 1
+
+> SELECT id FROM sr_costly WHERE sr_may(owner) AND 100 / (id - 15) > -999 ORDER BY id LIMIT 2 FOR UPDATE
+id:int4
+1
+2
+-- SELECT 2
+
+> BEGIN
+-- BEGIN
+
+> UPDATE sr_costly SET g = 0 WHERE sr_may(owner) AND 100 / (id - 15) > -999
+-- UPDATE 10
+
+> DELETE FROM sr_costly WHERE tenant = o AND 100 / (id - 15) > -999
+-- DELETE 10
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO sr_costly a USING sr_f f ON a.id = f.i AND sr_may(a.owner) AND 100 / (a.id - 15) > -999 WHEN MATCHED THEN DELETE
+-- MERGE 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT 'two', count(*) FROM sr_two WHERE sr_may(owner) AND tenant = 7 AND 100 / (id - 15) > -999
+?column?:text | count:int8
+two | 10
+-- SELECT 1
+
+> SELECT 'two', count(*) FROM sr_two WHERE sr_tell(id) AND sr_may(owner) AND tenant = 7
+?column?:text | count:int8
+two | 10
+-- SELECT 1
+
+> SELECT 'two', count(*) FROM sr_two WHERE tenant = o AND 100 / (id - 15) > -999
+?column?:text | count:int8
+two | 10
+-- SELECT 1
+
+> SELECT 'two', count(*) FROM sr_two WHERE tenant = 7 AND 100 / (id - 15) > -999
+?column?:text | count:int8
+two | 10
+-- SELECT 1
+
+> SELECT 'two', count(*) FROM sr_two WHERE o = 7 AND tenant = o AND 100 / (id - 15) > -999
+?column?:text | count:int8
+two | 10
+-- SELECT 1
+
+> SELECT 'two', count(*) FROM sr_two WHERE 7 = tenant AND n = 7 AND sr_tell(id)
+?column?:text | count:int8
+two | 10
+-- SELECT 1
+
+> SELECT 'two', count(*) FROM sr_two a JOIN sr_two b ON a.id = b.id WHERE sr_may(a.owner) AND a.tenant = 7 AND 100 / (a.id - 15) + b.g > -999
+?column?:text | count:int8
+two | 10
+-- SELECT 1
+
+> SELECT 'two', count(*) FROM sr_two a JOIN sr_two b ON a.o = b.id WHERE a.o = a.tenant AND 100 / (a.id - 15) > -999
+?column?:text | count:int8
+two | 10
+-- SELECT 1
+
+> SELECT 'two', f.i, (SELECT count(*) FROM sr_two a WHERE sr_may(a.owner) AND a.tenant = 7 AND a.tenant = f.j AND a.o = f.j AND 100 / (a.id - 15) > -999) FROM sr_f f ORDER BY 2
+?column?:text | i:int4 | count:int8
+two | 3 | 10
+two | 8 | 0
+two | 15 | 10
+-- SELECT 3
+
+> SELECT 'two', count(*) FROM sr_f f WHERE EXISTS (SELECT 1 FROM sr_two a WHERE a.id = f.i AND sr_may(a.owner) AND a.tenant = 7 AND a.tenant = a.o AND 100 / (a.id - 15) > -999)
+?column?:text | count:int8
+two | 2
+-- SELECT 1
+
+> SELECT 'two', count(*) FROM (SELECT * FROM sr_two UNION ALL SELECT * FROM sr_two) x WHERE sr_may(owner) AND tenant = 7 AND 100 / (id - 15) > -999
+?column?:text | count:int8
+two | 20
+-- SELECT 1
+
+> SELECT id FROM sr_two WHERE sr_may(owner) AND tenant = 7 AND 100 / (id - 15) > -999 ORDER BY id LIMIT 2 FOR UPDATE
+id:int4
+1
+2
+-- SELECT 2
+
+> BEGIN
+-- BEGIN
+
+> UPDATE sr_two SET g = 0 WHERE sr_may(owner) AND tenant = 7 AND 100 / (id - 15) > -999
+-- UPDATE 10
+
+> DELETE FROM sr_two WHERE tenant = o AND 100 / (id - 15) > -999
+-- DELETE 10
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO sr_two a USING sr_f f ON a.id = f.i AND sr_may(a.owner) AND a.tenant = 7 AND 100 / (a.id - 15) > -999 WHEN MATCHED THEN DELETE
+-- MERGE 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT 'same', count(*) FROM sr_same WHERE tenant = 7 AND 100 / (id - 15) > -999
+?column?:text | count:int8
+same | 10
+-- SELECT 1
+
+> SELECT 'same', count(*) FROM sr_same WHERE sr_tell(id) AND tenant = 7
+?column?:text | count:int8
+same | 10
+-- SELECT 1
+
+> SELECT 'same', count(*) FROM sr_same WHERE tenant = o AND 100 / (id - 15) > -999
+?column?:text | count:int8
+same | 10
+-- SELECT 1
+
+> SELECT 'same', count(*) FROM sr_same WHERE o = 7 AND tenant = o AND 100 / (id - 15) > -999
+?column?:text | count:int8
+same | 10
+-- SELECT 1
+
+> SELECT 'same', count(*) FROM sr_same WHERE 7 = tenant AND n = 7 AND sr_tell(id)
+?column?:text | count:int8
+same | 10
+-- SELECT 1
+
+> SELECT 'same', count(*) FROM sr_same a JOIN sr_same b ON a.id = b.id WHERE a.tenant = 7 AND 100 / (a.id - 15) + b.g > -999
+?column?:text | count:int8
+same | 10
+-- SELECT 1
+
+> SELECT 'same', count(*) FROM sr_same a JOIN sr_same b ON a.o = b.id WHERE a.o = a.tenant AND 100 / (a.id - 15) > -999
+?column?:text | count:int8
+same | 10
+-- SELECT 1
+
+> SELECT 'same', f.i, (SELECT count(*) FROM sr_same a WHERE a.tenant = 7 AND a.tenant = f.j AND a.o = f.j AND 100 / (a.id - 15) > -999) FROM sr_f f ORDER BY 2
+?column?:text | i:int4 | count:int8
+same | 3 | 10
+same | 8 | 0
+same | 15 | 10
+-- SELECT 3
+
+> SELECT 'same', count(*) FROM sr_f f WHERE EXISTS (SELECT 1 FROM sr_same a WHERE a.id = f.i AND a.tenant = 7 AND a.tenant = a.o AND 100 / (a.id - 15) > -999)
+?column?:text | count:int8
+same | 2
+-- SELECT 1
+
+> SELECT 'same', count(*) FROM (SELECT * FROM sr_same UNION ALL SELECT * FROM sr_same) x WHERE tenant = 7 AND 100 / (id - 15) > -999
+?column?:text | count:int8
+same | 20
+-- SELECT 1
+
+> SELECT id FROM sr_same WHERE tenant = 7 AND 100 / (id - 15) > -999 ORDER BY id LIMIT 2 FOR UPDATE
+id:int4
+1
+2
+-- SELECT 2
+
+> BEGIN
+-- BEGIN
+
+> UPDATE sr_same SET g = 0 WHERE tenant = 7 AND 100 / (id - 15) > -999
+-- UPDATE 10
+
+> DELETE FROM sr_same WHERE tenant = o AND 100 / (id - 15) > -999
+-- DELETE 10
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO sr_same a USING sr_f f ON a.id = f.i AND a.tenant = 7 AND 100 / (a.id - 15) > -999 WHEN MATCHED THEN DELETE
+-- MERGE 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT 'key', count(*) FROM sr_key WHERE id <= 10 AND 100 / (id - 15) > -999
+?column?:text | count:int8
+key | 10
+-- SELECT 1
+
+> SELECT 'key', count(*) FROM sr_key WHERE sr_tell(id) AND id <= 10
+?column?:text | count:int8
+key | 10
+-- SELECT 1
+
+> SELECT 'key', count(*) FROM sr_key WHERE tenant = o AND 100 / (id - 15) > -999
+?column?:text | count:int8
+key | 10
+-- SELECT 1
+
+> SELECT 'key', count(*) FROM sr_key WHERE tenant = 7 AND 100 / (id - 15) > -999
+?column?:text | count:int8
+key | 10
+-- SELECT 1
+
+> SELECT 'key', count(*) FROM sr_key WHERE o = 7 AND tenant = o AND 100 / (id - 15) > -999
+?column?:text | count:int8
+key | 10
+-- SELECT 1
+
+> SELECT 'key', count(*) FROM sr_key WHERE 7 = tenant AND n = 7 AND sr_tell(id)
+?column?:text | count:int8
+key | 10
+-- SELECT 1
+
+> SELECT 'key', count(*) FROM sr_key a JOIN sr_key b ON a.id = b.id WHERE a.id <= 10 AND 100 / (a.id - 15) + b.g > -999
+?column?:text | count:int8
+key | 10
+-- SELECT 1
+
+> SELECT 'key', count(*) FROM sr_key a JOIN sr_key b ON a.o = b.id WHERE a.o = a.tenant AND 100 / (a.id - 15) > -999
+?column?:text | count:int8
+key | 10
+-- SELECT 1
+
+> SELECT 'key', f.i, (SELECT count(*) FROM sr_key a WHERE a.id <= 10 AND a.tenant = f.j AND a.o = f.j AND 100 / (a.id - 15) > -999) FROM sr_f f ORDER BY 2
+?column?:text | i:int4 | count:int8
+key | 3 | 10
+key | 8 | 0
+key | 15 | 10
+-- SELECT 3
+
+> SELECT 'key', count(*) FROM sr_f f WHERE EXISTS (SELECT 1 FROM sr_key a WHERE a.id = f.i AND a.id <= 10 AND a.tenant = a.o AND 100 / (a.id - 15) > -999)
+?column?:text | count:int8
+key | 2
+-- SELECT 1
+
+> SELECT 'key', count(*) FROM (SELECT * FROM sr_key UNION ALL SELECT * FROM sr_key) x WHERE id <= 10 AND 100 / (id - 15) > -999
+?column?:text | count:int8
+key | 20
+-- SELECT 1
+
+> SELECT id FROM sr_key WHERE id <= 10 AND 100 / (id - 15) > -999 ORDER BY id LIMIT 2 FOR UPDATE
+id:int4
+1
+2
+-- SELECT 2
+
+> BEGIN
+-- BEGIN
+
+> UPDATE sr_key SET g = 0 WHERE id <= 10 AND 100 / (id - 15) > -999
+-- UPDATE 10
+
+> DELETE FROM sr_key WHERE tenant = o AND 100 / (id - 15) > -999
+-- DELETE 10
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO sr_key a USING sr_f f ON a.id = f.i AND a.id <= 10 AND 100 / (a.id - 15) > -999 WHEN MATCHED THEN DELETE
+-- MERGE 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT 'view', count(*) FROM sr_view WHERE tenant = 7 AND 100 / (id - 15) > -999
+?column?:text | count:int8
+view | 10
+-- SELECT 1
+
+> SELECT 'view', count(*) FROM sr_view WHERE sr_tell(id) AND tenant = 7
+?column?:text | count:int8
+view | 10
+-- SELECT 1
+
+> SELECT 'view', count(*) FROM sr_view WHERE tenant = o AND 100 / (id - 15) > -999
+?column?:text | count:int8
+view | 10
+-- SELECT 1
+
+> SELECT 'view', count(*) FROM sr_view WHERE o = 7 AND tenant = o AND 100 / (id - 15) > -999
+?column?:text | count:int8
+view | 10
+-- SELECT 1
+
+> SELECT 'view', count(*) FROM sr_view WHERE 7 = tenant AND n = 7 AND sr_tell(id)
+?column?:text | count:int8
+view | 10
+-- SELECT 1
+
+> SELECT 'view', count(*) FROM sr_view a JOIN sr_view b ON a.id = b.id WHERE a.tenant = 7 AND 100 / (a.id - 15) + b.g > -999
+?column?:text | count:int8
+view | 10
+-- SELECT 1
+
+> SELECT 'view', count(*) FROM sr_view a JOIN sr_view b ON a.o = b.id WHERE a.o = a.tenant AND 100 / (a.id - 15) > -999
+?column?:text | count:int8
+view | 10
+-- SELECT 1
+
+> SELECT 'view', f.i, (SELECT count(*) FROM sr_view a WHERE a.tenant = 7 AND a.tenant = f.j AND a.o = f.j AND 100 / (a.id - 15) > -999) FROM sr_f f ORDER BY 2
+?column?:text | i:int4 | count:int8
+view | 3 | 10
+view | 8 | 0
+view | 15 | 10
+-- SELECT 3
+
+> SELECT 'view', count(*) FROM sr_f f WHERE EXISTS (SELECT 1 FROM sr_view a WHERE a.id = f.i AND a.tenant = 7 AND a.tenant = a.o AND 100 / (a.id - 15) > -999)
+?column?:text | count:int8
+view | 2
+-- SELECT 1
+
+> SELECT 'view', count(*) FROM (SELECT * FROM sr_view UNION ALL SELECT * FROM sr_view) x WHERE tenant = 7 AND 100 / (id - 15) > -999
+?column?:text | count:int8
+view | 20
+-- SELECT 1
+
+> SELECT id FROM sr_view WHERE tenant = 7 AND 100 / (id - 15) > -999 ORDER BY id LIMIT 2 FOR UPDATE
+id:int4
+1
+2
+-- SELECT 2
+
+> BEGIN
+-- BEGIN
+
+> UPDATE sr_view SET g = 0 WHERE tenant = 7 AND 100 / (id - 15) > -999
+-- UPDATE 10
+
+> DELETE FROM sr_view WHERE tenant = o AND 100 / (id - 15) > -999
+-- DELETE 10
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT 'view2', count(*) FROM sr_view2 WHERE tenant = 7 AND sr_may(owner) AND 100 / (id - 15) > -999
+?column?:text | count:int8
+view2 | 10
+-- SELECT 1
+
+> SELECT 'view2', count(*) FROM sr_view2 WHERE sr_tell(id) AND tenant = 7 AND sr_may(owner)
+?column?:text | count:int8
+view2 | 10
+-- SELECT 1
+
+> SELECT 'view2', count(*) FROM sr_view2 WHERE tenant = o AND 100 / (id - 15) > -999
+?column?:text | count:int8
+view2 | 10
+-- SELECT 1
+
+> SELECT 'view2', count(*) FROM sr_view2 WHERE tenant = 7 AND 100 / (id - 15) > -999
+?column?:text | count:int8
+view2 | 10
+-- SELECT 1
+
+> SELECT 'view2', count(*) FROM sr_view2 WHERE o = 7 AND tenant = o AND 100 / (id - 15) > -999
+?column?:text | count:int8
+view2 | 10
+-- SELECT 1
+
+> SELECT 'view2', count(*) FROM sr_view2 WHERE 7 = tenant AND n = 7 AND sr_tell(id)
+?column?:text | count:int8
+view2 | 10
+-- SELECT 1
+
+> SELECT 'view2', count(*) FROM sr_view2 a JOIN sr_view2 b ON a.id = b.id WHERE a.tenant = 7 AND sr_may(a.owner) AND 100 / (a.id - 15) + b.g > -999
+?column?:text | count:int8
+view2 | 10
+-- SELECT 1
+
+> SELECT 'view2', count(*) FROM sr_view2 a JOIN sr_view2 b ON a.o = b.id WHERE a.o = a.tenant AND 100 / (a.id - 15) > -999
+?column?:text | count:int8
+view2 | 10
+-- SELECT 1
+
+> SELECT 'view2', f.i, (SELECT count(*) FROM sr_view2 a WHERE a.tenant = 7 AND sr_may(a.owner) AND a.tenant = f.j AND a.o = f.j AND 100 / (a.id - 15) > -999) FROM sr_f f ORDER BY 2
+?column?:text | i:int4 | count:int8
+view2 | 3 | 10
+view2 | 8 | 0
+view2 | 15 | 10
+-- SELECT 3
+
+> SELECT 'view2', count(*) FROM sr_f f WHERE EXISTS (SELECT 1 FROM sr_view2 a WHERE a.id = f.i AND a.tenant = 7 AND sr_may(a.owner) AND a.tenant = a.o AND 100 / (a.id - 15) > -999)
+?column?:text | count:int8
+view2 | 2
+-- SELECT 1
+
+> SELECT 'view2', count(*) FROM (SELECT * FROM sr_view2 UNION ALL SELECT * FROM sr_view2) x WHERE tenant = 7 AND sr_may(owner) AND 100 / (id - 15) > -999
+?column?:text | count:int8
+view2 | 20
+-- SELECT 1
+
+> SELECT id FROM sr_view2 WHERE tenant = 7 AND sr_may(owner) AND 100 / (id - 15) > -999 ORDER BY id LIMIT 2 FOR UPDATE
+id:int4
+1
+2
+-- SELECT 2
+
+> BEGIN
+-- BEGIN
+
+> UPDATE sr_view2 SET g = 0 WHERE tenant = 7 AND sr_may(owner) AND 100 / (id - 15) > -999
+-- UPDATE 10
+
+> DELETE FROM sr_view2 WHERE tenant = o AND 100 / (id - 15) > -999
+-- DELETE 10
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT 'inv', count(*) FROM sr_inv WHERE tenant = 7 AND 100 / (id - 15) > -999
+?column?:text | count:int8
+inv | 10
+-- SELECT 1
+
+> SELECT 'inv', count(*) FROM sr_inv WHERE sr_tell(id) AND tenant = 7
+?column?:text | count:int8
+inv | 10
+-- SELECT 1
+
+> SELECT 'inv', count(*) FROM sr_inv WHERE tenant = o AND 100 / (id - 15) > -999
+?column?:text | count:int8
+inv | 10
+-- SELECT 1
+
+> SELECT 'inv', count(*) FROM sr_inv WHERE o = 7 AND tenant = o AND 100 / (id - 15) > -999
+?column?:text | count:int8
+inv | 10
+-- SELECT 1
+
+> SELECT 'inv', count(*) FROM sr_inv WHERE 7 = tenant AND n = 7 AND sr_tell(id)
+?column?:text | count:int8
+inv | 10
+-- SELECT 1
+
+> SELECT 'inv', count(*) FROM sr_inv a JOIN sr_inv b ON a.id = b.id WHERE a.tenant = 7 AND 100 / (a.id - 15) + b.g > -999
+?column?:text | count:int8
+inv | 10
+-- SELECT 1
+
+> SELECT 'inv', count(*) FROM sr_inv a JOIN sr_inv b ON a.o = b.id WHERE a.o = a.tenant AND 100 / (a.id - 15) > -999
+?column?:text | count:int8
+inv | 10
+-- SELECT 1
+
+> SELECT 'inv', f.i, (SELECT count(*) FROM sr_inv a WHERE a.tenant = 7 AND a.tenant = f.j AND a.o = f.j AND 100 / (a.id - 15) > -999) FROM sr_f f ORDER BY 2
+?column?:text | i:int4 | count:int8
+inv | 3 | 10
+inv | 8 | 0
+inv | 15 | 10
+-- SELECT 3
+
+> SELECT 'inv', count(*) FROM sr_f f WHERE EXISTS (SELECT 1 FROM sr_inv a WHERE a.id = f.i AND a.tenant = 7 AND a.tenant = a.o AND 100 / (a.id - 15) > -999)
+?column?:text | count:int8
+inv | 2
+-- SELECT 1
+
+> SELECT 'inv', count(*) FROM (SELECT * FROM sr_inv UNION ALL SELECT * FROM sr_inv) x WHERE tenant = 7 AND 100 / (id - 15) > -999
+?column?:text | count:int8
+inv | 20
+-- SELECT 1
+
+> SELECT id FROM sr_inv WHERE tenant = 7 AND 100 / (id - 15) > -999 ORDER BY id LIMIT 2 FOR UPDATE
+id:int4
+1
+2
+-- SELECT 2
+
+> BEGIN
+-- BEGIN
+
+> UPDATE sr_inv SET g = 0 WHERE tenant = 7 AND 100 / (id - 15) > -999
+-- UPDATE 10
+
+> DELETE FROM sr_inv WHERE tenant = o AND 100 / (id - 15) > -999
+-- DELETE 10
+
+> ROLLBACK
+-- ROLLBACK
+
+> EXPLAIN (COSTS OFF) SELECT * FROM sr_const WHERE tenant = 7 AND 100 / (id - 15) > -999
+QUERY PLAN:text
+Seq Scan on sr_const
+  Filter: ((tenant = 7) AND ((100 / (id - 15)) > '-999'::integer))
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM sr_const WHERE tenant = o AND 100 / (id - 15) > -999
+QUERY PLAN:text
+Seq Scan on sr_const
+  Filter: ((tenant = 7) AND (o = 7) AND ((100 / (id - 15)) > '-999'::integer))
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM sr_cols WHERE tenant = 7 AND 100 / (id - 15) > -999
+QUERY PLAN:text
+Seq Scan on sr_cols
+  Filter: ((tenant = 7) AND (o = 7) AND ((100 / (id - 15)) > '-999'::integer))
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM sr_num WHERE n = 7 AND 100 / (id - 15) > -999
+QUERY PLAN:text
+Seq Scan on sr_num
+  Filter: ((n = '7'::numeric) AND (n = '7'::numeric) AND ((100 / (id - 15)) > '-999'::integer))
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM sr_same WHERE tenant = 7 AND g < 5 AND 100 / (id - 15) > -999
+QUERY PLAN:text
+Seq Scan on sr_same
+  Filter: ((g < 5) AND (tenant = 7) AND ((100 / (id - 15)) > '-999'::integer) AND ((100 / (id - 15)) > '-999'::integer))
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM sr_two WHERE tenant = 7 AND sr_may(owner) AND 100 / (id - 15) > -999
+QUERY PLAN:text
+Seq Scan on sr_two
+  Filter: ((tenant = 7) AND sr_may(owner) AND ((100 / (id - 15)) > '-999'::integer) AND sr_may(owner))
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM sr_inv WHERE tenant = 7 AND 100 / (id - 15) > -999
+QUERY PLAN:text
+Subquery Scan on sr_inv
+  Filter: ((100 / (sr_inv.id - 15)) > '-999'::integer)
+  ->  Seq Scan on sr_const
+        Filter: (tenant = 7)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM sr_cols a WHERE a.tenant = f.i AND a.tenant = f.j) FROM sr_f f
+QUERY PLAN:text
+Seq Scan on sr_f f
+  SubPlan 1
+    ->  Aggregate
+          ->  Result
+                One-Time Filter: (f.i = f.j)
+                ->  Seq Scan on sr_cols a
+                      Filter: ((tenant = f.j) AND (o = f.j))
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) DELETE FROM sr_inv WHERE tenant = 7 AND 100 / (id - 15) > -999
+QUERY PLAN:text
+Delete on sr_const
+  ->  Seq Scan on sr_const
+        Filter: ((tenant = 7) AND ((100 / (id - 15)) > '-999'::integer))
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) DELETE FROM sr_view2 WHERE sr_may(owner) AND tenant = 7 AND 100 / (id - 15) > -999
+QUERY PLAN:text
+Delete on sr_open
+  ->  Seq Scan on sr_open
+        Filter: ((tenant = 7) AND sr_may(owner) AND ((100 / (id - 15)) > '-999'::integer) AND sr_may(owner))
+-- EXPLAIN
+
+> RESET ROLE
+-- RESET
+
+> DROP VIEW sr_inv, sr_view2, sr_view
+-- DROP VIEW
+
+> DROP TABLE sr_const, sr_turned, sr_setting, sr_text, sr_cols, sr_num, sr_both, sr_in, sr_costly, sr_two, sr_same, sr_key, sr_open, sr_f
+-- DROP TABLE
+
+> DROP FUNCTION sr_may(text), sr_tell(int)
+-- DROP FUNCTION
+
+> DROP ROLE sr_u
+-- DROP ROLE
+

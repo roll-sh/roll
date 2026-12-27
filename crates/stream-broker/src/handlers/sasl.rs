@@ -9,6 +9,7 @@ use crate::server::Session;
 use bytes::Bytes;
 use kafka_protocol::ResponseError;
 use kafka_protocol::messages::{SaslAuthenticateRequest, SaslAuthenticateResponse, SaslHandshakeRequest, SaslHandshakeResponse};
+use std::cell::Cell;
 use std::sync::Arc;
 
 pub fn handshake(session: &mut Session, version: i16, req: SaslHandshakeRequest) -> Handled {
@@ -29,15 +30,39 @@ enum Outcome {
     Continue(Vec<u8>),
     Done(Vec<u8>),
     Fail(String),
+    /// The catalog can't be asked. Kafka's clients give up for good on a refused login (the Java
+    /// client throws `SaslAuthenticationException`), and connect again when the connection just ends.
+    Away,
 }
 
 fn step(b: &Broker, session: &mut Session, token: &[u8]) -> Outcome {
     let Some(sasl) = session.sasl.as_mut() else { return Outcome::Fail("SaslHandshake required first".into()) };
-    match sasl.step(token, |u| b.credential(u), &b.plain) {
+    let away = Cell::new(false);
+    let lookup = |u: &str| {
+        b.credential(u).unwrap_or_else(|e| {
+            tracing::warn!(error = %format!("{e:#}"), "looking up an API key failed");
+            away.set(true);
+            None
+        })
+    };
+    let next = sasl.step(token, lookup, &b.plain);
+    if away.get() {
+        return Outcome::Away;
+    }
+    match next {
         Step::Continue(c) => Outcome::Continue(c),
         Step::Done { username, response } => {
-            let stream = b.credential(&username).and_then(|c| b.stream(&c.stream_id));
-            let Some(stream) = stream else { return Outcome::Fail("Authentication failed: the stream no longer exists".into()) };
+            let Some(cred) = lookup(&username) else {
+                return if away.get() { Outcome::Away } else { Outcome::Fail("Authentication failed: invalid credentials".into()) };
+            };
+            let Some(stream) = b.stream(&cred.stream_id) else {
+                // The fleet reads a stream it hasn't seen from the catalog too: refused only when the
+                // catalog says it's gone.
+                return match b.store.stream(&cred.stream_id) {
+                    Ok(None) => Outcome::Fail("Authentication failed: the stream no longer exists".into()),
+                    _ => Outcome::Away,
+                };
+            };
             if session.pinned && session.stream.as_ref().is_some_and(|s| s.id != stream.id) {
                 // A re-authentication can't move a connection to another stream (whose owner may
                 // be another node).
@@ -70,6 +95,10 @@ pub fn authenticate(b: &Arc<Broker>, session: &mut Session, req: SaslAuthenticat
             session.stream = None;
             return Handled { reply: Reply::Now(resp.into()), throttle_ms: 0 };
         }
+        Outcome::Away => {
+            session.stream = None;
+            return Handled { reply: Reply::Close, throttle_ms: 0 };
+        }
     }
     now(resp)
 }
@@ -78,6 +107,6 @@ pub fn authenticate(b: &Arc<Broker>, session: &mut Session, req: SaslAuthenticat
 pub fn raw_token(b: &Broker, session: &mut Session, frame: &[u8]) -> Option<Bytes> {
     match step(b, session, frame) {
         Outcome::Continue(c) | Outcome::Done(c) => Some(Bytes::from(c)),
-        Outcome::Fail(_) => None,
+        Outcome::Fail(_) | Outcome::Away => None,
     }
 }

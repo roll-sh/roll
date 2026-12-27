@@ -90,6 +90,7 @@ fn gap_event(b: &roll_region::spool::Break, now: i64) -> AuditEvent {
         user: None,
         connection: None,
         rule: None,
+        outcome: None,
     }
 }
 
@@ -339,7 +340,7 @@ fn insert(c: &code_sql::Conn<'_>, store: &Store, events: &[AuditEvent]) -> crate
         return Ok(());
     }
     for e in events {
-        let marks = vec!["?"; 21].join(", ");
+        let marks = vec!["?"; 22].join(", ");
         c.execute(&format!("INSERT INTO audit ({}) VALUES ({marks})", crate::store::AUDIT_FIELDS), crate::store::audit_values(e).as_slice())?;
     }
     c.wake("roll_access_sinks");

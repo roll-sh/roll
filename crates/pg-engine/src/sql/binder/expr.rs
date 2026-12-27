@@ -2561,6 +2561,7 @@ impl Binder<'_, '_> {
                         pgss: c.pgss.clone(),
                         est: Default::default(),
                         oper: Some(display),
+                        gates: Default::default(),
                     };
                     Expr::Subquery(Box::new(crate::sql::expr::Subquery { call: Some(Arc::new(shown)), ..(*sq).clone() }))
                 }
@@ -4713,8 +4714,14 @@ impl Binder<'_, '_> {
                     Ok(super::Coll::Implicit(n) | super::Coll::Explicit(n, _))
                         if !self.deparse =>
                     {
-                        crate::types::collation::apply(&res.def, &n, &self.cat, None)
-                            .unwrap_or(res.def)
+                        // (An array of bpchar values as `collated` compares one.)
+                        match matches!(c.ty, DataType::Array(_)) && c.ty.own_order() {
+                            true => {
+                                let k = crate::types::collation::by_name(&self.cat, &n);
+                                Arc::new(func::FuncDef { coll: k.and_then(|k| crate::types::collation::for_strings(k, &c.ty)), ..(*res.def).clone() })
+                            }
+                            false => crate::types::collation::apply(&res.def, &n, &self.cat, None).unwrap_or(res.def),
+                        }
                     }
                     // Conflicting implicit collations leave the comparison none: it
                     // fails when it runs, hashing the subquery's rows when the
@@ -4940,24 +4947,16 @@ impl Binder<'_, '_> {
             self.sublink_nodes
                 .insert(id, (**s.subselect.as_ref().unwrap()).clone());
         }
-        // simplify_EXISTS_query: its select list doesn't matter (constants only: dropped;
-        // so are constants that failed to fold, never simplified).
-        let folds_failed = self.folds_failed();
-        let plan = match &*plan {
-            Plan::Project { input, exprs }
-                if kind == T::ExistsSublink
-                    && !self.deparse
-                    && exprs.iter().all(|e| {
-                        matches!(e, Expr::Const(..))
-                            || (folds_failed
-                                && super::fold::exists_simplified(input)
-                                && e.columns().is_empty()
-                                && super::fold::fails(e, self.ctx, self.fold_err.as_deref().unwrap_or(&[])))
-                    }) =>
-            {
-                Arc::new(Plan::Project { input: input.clone(), exprs: Vec::new() })
+        // simplify_EXISTS_query: its select list and what orders or groups it don't matter.
+        let (plan, params) = if kind == T::ExistsSublink && !self.deparse && super::fold::exists_query(s.subselect.as_deref()) {
+            if self.level().st.as_written {
+                self.late_exists.push(id);
+                (plan, params)
+            } else {
+                super::fold::exists_stripped(plan, params)
             }
-            _ => plan,
+        } else {
+            (plan, params)
         };
         if let Some((op, l, oploc)) = row {
             return self.rowcompare_sublink(id, op, l, oploc, plan, cols, params);
@@ -8913,6 +8912,7 @@ impl Binder<'_, '_> {
             call: Some(Arc::new(crate::sql::expr::FnShow {
                 est: Default::default(),
                 oper: None,
+                gates: Default::default(),
                 def: func::display_def(&fdef),
                 nargs,
                 cost: fdef.procost() as f64,

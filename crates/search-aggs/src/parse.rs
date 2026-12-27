@@ -8,6 +8,7 @@
 //! `illegal_argument_exception`s where Elasticsearch throws them unwrapped (sub-aggregations under
 //! a metric, duplicate sibling names, the nesting limit).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::bucket;
@@ -161,8 +162,8 @@ pub enum AggKind {
     Adjacency(bucket::filters::AdjacencySpec),
 }
 
-/// Validates an embedded query at parse time (`query`, its path in the body).
-pub type QueryCheck<'a> = &'a dyn Fn(&Json, &[Seg]) -> Result<()>;
+/// Validates an embedded query at parse time (`query`, and what makes its path in the body).
+pub type QueryCheck<'a> = &'a dyn Fn(&Json, &dyn Fn() -> Vec<Seg>) -> Result<()>;
 
 /// Builds a `java.text.DecimalFormat` for a pattern.
 pub type DecimalFormatFactory<'a> = &'a dyn Fn(&str) -> Result<Arc<dyn crate::format::NumberFormatter>>;
@@ -183,8 +184,61 @@ pub struct ParseOptions<'a> {
     pub java_regex_valid: Option<&'a dyn Fn(&str) -> bool>,
 }
 
+/// The longest text a request may have printed with every bucket, in characters: a `format`, a
+/// bucket's key, a `composite` source's name.
+pub const MAX_BUCKET_TEXT: usize = 4096;
+
+/// Refuses an `aggs` object asking for longer texts than [`MAX_BUCKET_TEXT`].
+fn check_bucket_texts(aggs: &Json) -> Result<()> {
+    fn short(what: &str, text: &str) -> Result<()> {
+        match text.chars().nth(MAX_BUCKET_TEXT) {
+            Some(_) => Err(AggError::illegal_argument(format!("[{what}] of an aggregation is longer than {MAX_BUCKET_TEXT} characters"))),
+            None => Ok(()),
+        }
+    }
+    let text = |of: &Json, key: &str| of.get(key).and_then(Json::as_str).map_or(Ok(()), |t| short(key, t));
+    fn each<'a>(of: &'a Json, key: &str) -> &'a [Json] {
+        match of.get(key) {
+            Some(Json::Arr(a)) => a,
+            _ => &[],
+        }
+    }
+    let Json::Obj(aggs) = aggs else { return Ok(()) };
+    for (_, def) in aggs {
+        let Json::Obj(def) = def else { continue };
+        for (key, body) in def {
+            match key.as_str() {
+                "meta" => continue,
+                "aggs" | "aggregations" => {
+                    check_bucket_texts(body)?;
+                    continue;
+                }
+                _ => {}
+            }
+            for key in ["format", "other_bucket_key", "separator"] {
+                text(body, key)?;
+            }
+            if let Some(Json::Obj(filters)) = body.get("filters") {
+                filters.iter().try_for_each(|(k, _)| short("filters", k))?;
+            }
+            each(body, "ranges").iter().try_for_each(|r| text(r, "key"))?;
+            each(body, "terms").iter().try_for_each(|t| text(t, "format"))?;
+            for source in each(body, "sources") {
+                let Json::Obj(source) = source else { continue };
+                for (name, by) in source {
+                    short("sources", name)?;
+                    let Json::Obj(by) = by else { continue };
+                    by.iter().try_for_each(|(_, values)| text(values, "format"))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Parses an `aggs` object.
 pub fn parse_aggs(aggs: &Json, opts: &ParseOptions<'_>) -> Result<AggRequest> {
+    check_bucket_texts(aggs)?;
     let mut p = XParser::new(aggs, opts.src, opts.base.clone());
     match p.next_token() {
         Some(Token::StartObject) => {}
@@ -212,6 +266,7 @@ type Level = (Vec<Arc<AggDef>>, Vec<Arc<PipelineDef>>);
 fn parse_level(p: &mut XParser<'_>, level: usize, opts: &ParseOptions<'_>) -> Result<Level> {
     let mut aggs: Vec<Arc<AggDef>> = Vec::new();
     let mut pipelines: Vec<Arc<PipelineDef>> = Vec::new();
+    let mut names = HashSet::new();
     loop {
         let t = p.next_token();
         match t {
@@ -293,7 +348,7 @@ fn parse_level(p: &mut XParser<'_>, level: usize, opts: &ParseOptions<'_>) -> Re
                 if subs.is_some() {
                     return Err(AggError::illegal_argument(format!("Aggregation [{name}] cannot define sub-aggregations")));
                 }
-                pipelines.push(Arc::new(PipelineDef { name, type_name, meta, kind: k }));
+                pipelines.push(Arc::new(PipelineDef { shared_name: name.as_str().into(), name, type_name, meta, kind: k }));
             }
             Parsed::Agg(k) => {
                 // `scripted_metric` accepts sub-aggregations and never builds them.
@@ -303,7 +358,7 @@ fn parse_level(p: &mut XParser<'_>, level: usize, opts: &ParseOptions<'_>) -> Re
                 if subs.is_some() && type_name != "scripted_metric" && (is_metric(type_name) || matches!(type_name, "significant_text" | "frequent_item_sets" | "frequent_items")) {
                     return Err(AggError::illegal_argument(format!("Aggregator [{name}] of type [{type_name}] cannot accept sub-aggregations")));
                 }
-                if aggs.iter().any(|a| a.name == name) {
+                if !names.insert(name.clone()) {
                     return Err(AggError::illegal_argument(format!("Two sibling aggregations cannot have the same name: [{name}]")));
                 }
                 let (sub_aggs, sub_pipes) = subs.unwrap_or_default();
@@ -339,7 +394,7 @@ fn parse_type(p: &mut XParser<'_>, ty: &'static str, name: &str, opts: &ParseOpt
     }
     let mut check = |p: &XParser<'_>| -> Result<()> {
         if let Some(c) = opts.check_query {
-            c(p.value(), &p.path())?;
+            c(p.value(), &|| p.path())?;
         }
         Ok(())
     };
