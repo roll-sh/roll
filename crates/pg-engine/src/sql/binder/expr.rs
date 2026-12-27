@@ -7463,7 +7463,7 @@ impl Binder<'_, '_> {
                 .enumerate()
                 .map(|(i, t)| col(i + 1, t)),
         );
-        let (trans, trans_strict) = self.agg_support_call(spec.transfn, row, &stype, loc)?;
+        let (trans, trans_strict) = self.support_call(spec.transfn, row, &stype, loc)?;
         let (final_, final_strict) = if spec.finalfn != 0 {
             let mut row = vec![col(0, &stype)];
             if spec.finalextra {
@@ -7473,7 +7473,7 @@ impl Binder<'_, '_> {
                         .map(|t| Expr::Const(Value::Null, t.clone())),
                 );
             }
-            let (e, s) = self.agg_support_call(spec.finalfn, row, ret, loc)?;
+            let (e, s) = self.support_call(spec.finalfn, row, ret, loc)?;
             (Some(e), s)
         } else {
             (None, false)
@@ -7496,8 +7496,8 @@ impl Binder<'_, '_> {
                     .map(|(i, t)| col(i + 1, t)),
             );
             let (trans, trans_strict) =
-                self.agg_support_call(spec.mtransfn, row.clone(), &mstype, loc)?;
-            let inverse = self.agg_support_call(spec.minvtransfn, row, &mstype, loc)?;
+                self.support_call(spec.mtransfn, row.clone(), &mstype, loc)?;
+            let inverse = self.support_call(spec.minvtransfn, row, &mstype, loc)?;
             let (final_, final_strict) = if spec.mfinalfn != 0 {
                 let mut row = vec![col(0, &mstype)];
                 if spec.mfinalextra {
@@ -7507,7 +7507,7 @@ impl Binder<'_, '_> {
                             .map(|t| Expr::Const(Value::Null, t.clone())),
                     );
                 }
-                let (e, s) = self.agg_support_call(spec.mfinalfn, row, ret, loc)?;
+                let (e, s) = self.support_call(spec.mfinalfn, row, ret, loc)?;
                 (Some(e), s)
             } else {
                 (None, false)
@@ -7540,7 +7540,7 @@ impl Binder<'_, '_> {
         // travel serialized).
         let combine = if spec.combinefn != 0 && spec.transtype.oid() != 2281 {
             let row = vec![col(0, &stype), col(1, &stype)];
-            self.agg_support_call(spec.combinefn, row, &stype, loc).ok()
+            self.support_call(spec.combinefn, row, &stype, loc).ok()
         } else {
             None
         };
@@ -7615,9 +7615,9 @@ impl Binder<'_, '_> {
             .cloned()
     }
 
-    /// A call of an aggregate's support function (a user function or a built-in) on `args`;
-    /// whether it is strict.
-    fn agg_support_call(
+    /// A call of an aggregate's or operator class's support function (a user function or a built-in) on
+    /// `args`; whether it is strict.
+    pub(crate) fn support_call(
         &mut self,
         oid: u32,
         args: Vec<Expr>,
