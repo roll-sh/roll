@@ -111,6 +111,7 @@ pub struct Switches {
 pub struct Products(u16);
 
 impl Products {
+    #[cfg(test)]
     pub fn all() -> Products {
         Products::from_iter(Product::ALL)
     }

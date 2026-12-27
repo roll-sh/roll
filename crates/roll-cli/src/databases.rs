@@ -458,13 +458,21 @@ async fn shared(p: Product, api: &Api, as_json: bool, cmd: Shared) -> anyhow::Re
             let id = p.id(api, &db, false).await?;
             show(as_json, api.get(&format!("{}/usage?days={days}", p.one(&id))).await?, |u| {
                 let n = |k: &str| u[k].as_f64().unwrap_or(0.0);
-                let usd = |k: &str| u["cost"][k].as_f64().unwrap_or(0.0);
+                // (There are no prices yet.)
+                let usd = |k: &str| u["cost"][k].as_f64().map(|usd| format!("   ${usd:.4}")).unwrap_or_default();
                 println!("last {} days", s(&u["days"]));
                 println!("  queries       {:>14}", n("queries"));
-                println!("  rows read     {:>14}   ${:.4}", n("rows_read"), usd("rows_read_usd"));
-                println!("  rows written  {:>14}   ${:.4}", n("rows_written"), usd("rows_written_usd"));
-                println!("  storage       {:>14}   ${:.4}", bytes(n("storage_bytes")), usd("storage_usd"));
-                println!("  total                          ${:.4} (prices are proposed, not final)", usd("total_usd"));
+                println!("  rows read     {:>14}{}", n("rows_read"), usd("rows_read_usd"));
+                println!("  rows written  {:>14}{}", n("rows_written"), usd("rows_written_usd"));
+                println!("  storage       {:>14}{}", bytes(n("storage_bytes")), usd("storage_usd"));
+                if u["cost"].is_object() {
+                    println!("  total                       {}", usd("total_usd"));
+                }
+                let a = &u["account"];
+                if a.is_object() {
+                    let of = |k: &str| a[k].as_f64().unwrap_or(0.0);
+                    println!("the {} plan has {} roll {} databases and {}; this account has {}, with {}", s(&a["plan"]), of("max_databases"), p.name(), bytes(of("max_stored_bytes")), of("databases"), bytes(of("stored_bytes")));
+                }
             })
         }
     }

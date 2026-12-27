@@ -32,6 +32,10 @@
   padding: 9px 0;
   border-top: 1px solid var(--line);
 }
+/* Without prices */
+.sv-cost dl > div:not(:has(small)) {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
 .sv-cost dd {
   text-align: right;
   white-space: nowrap;
