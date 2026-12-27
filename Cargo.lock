@@ -6354,7 +6354,6 @@ dependencies = [
  "flate2",
  "futures",
  "getrandom 0.4.3",
- "http-body 1.1.0",
  "nosql-alternator",
  "nosql-engine",
  "nosql-proto",

@@ -2,7 +2,7 @@
 
 A database engine in Rust that speaks PostgreSQL's wire protocol and SQL and aims to behave as PostgreSQL 18.6 does, on a log-structured store.
 
-**It is not ready for production, and no roll product uses it yet.** roll Postgres runs PostgreSQL itself. Known to be open:
+**It is not ready for production.** roll Postgres runs PostgreSQL itself, and this engine only where a deployment asks for it (`ROLL_PG_ENGINE`). Known to be open:
 
 - permission checks that PostgreSQL makes and the engine doesn't yet, so don't let roles you don't trust share a server;
 - cases in which an index can be damaged or miss rows.

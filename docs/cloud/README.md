@@ -103,7 +103,7 @@ search paths and prepared statements all rely on session state.
 | product | key | notes |
 | --- | --- | --- |
 | code | `<repo id>`, `agents:<owner id>` | built (roll-cluster); repo leases keep their bare ids so a running Postgres cluster upgrades in place |
-| postgres | `pg:endpoint:<id>`, `system:pg` | the engine runs in-process; compute moves with the lease |
+| postgres | `pg:project:<id>`, `system:pg` | built, on roll's engine: a project's computes run on its owner, connections are spliced there ("Postgres on the fleet"); `pg:storage` meters storage; `system:pg` is designed |
 | redis | `redis:db:<id>`, `redis:db:<primary>#<replica>` | built: the owner serves RESP and REST; others splice connections to it; a replica is placed as a standby of its primary ("Redis on the fleet") |
 | nosql | `nosql:db:<id>` | the database's owner loads it; opens and manifest writes are fenced by compare-and-swap in S3 |
 | streams | `stream:cluster:<id>` | a tenant's whole Kafka cluster on one owner (the stream SASL maps a key to); acknowledged once in the owner's write-ahead log in S3; per partition later (`crates/stream-broker/README.md`, "On the fleet") |
@@ -463,6 +463,34 @@ the host (`ROLL_CODE_RUNNER=docker`, the default), exactly as before.
   - A start that builds itself (no kept build) gets no package cache, and why a cache wasn't
     saved is only in rolld's log (docs/previews.md, "The repo's package cache").
 
+## Postgres on the fleet
+
+With `ROLL_PG_ENGINE`, a Postgres compute is a process of roll's own engine (`roll-engine`,
+`crates/pg-engine`) on a node, and its data is in object storage. Nothing of a database is only on a
+node: one that sleeps leaves nothing behind, and the next connection opens it wherever its project
+is owned.
+
+- **A process per compute** (`crates/pg-control/src/engine.rs`): a crash or a fault stays with one
+  database. It has an empty environment and no credential, ends with rolld, and is ended when it
+  takes more memory than its size allows.
+- **Its data** (`crates/pg-remote`): the engine tells rolld of every durable change of its files over
+  a socket, and an fsync returns once the change is a record in object storage
+  (`postgres/<branch>/log/`). So a commit is acknowledged only when it's in S3, at one PUT for all
+  that commit at once. Checkpoints keep a restore short; the history window is what a point in time
+  restore can reach. A branch is a copy of its own, made inside S3.
+- **One owner**: a project's computes, branches and restores are on the holder of its lease
+  (`pg:project:<id>`, `crates/pg-control/src/cluster.rs`). API requests are forwarded to it, and
+  connections spliced (cancel requests too). A handoff stops the computes first; after a crash the
+  next owner takes the log over by creating its next record, which refuses the one before it from
+  then on, whatever it still believes. The catalog is in the system database (schema
+  `postgres_control`).
+- **The binary** isn't in the image. `.github/workflows/pg-engine-release.yml` builds, tries and
+  stores one under its SHA-256, and `crates/rolld/src/pg-engine.json` names the one a rolld runs, so an
+  engine changes by a commit and rolld's builds don't wait for it.
+- **Not there yet**: replicas, the pooled URL, structure-only branches, decoy roles, versions other
+  than 18, one log for all of a node's databases (each pays its own PUTs), and roll's own SQL from
+  another product on a node that doesn't own the project (it answers 503).
+
 ## Postgres computes' networks
 
 Postgres computes run on the node's Docker (`crates/pg-control/src/compute.rs`), and a project's
@@ -539,10 +567,8 @@ So a compute needs its project's other computes and the WAL route, and nothing e
   stopped cleanly and starts isolated on its next connection. A replica made before keeps an old
   `restore_command` that no longer resolves, and catches up by streaming from its primary. The
   `roll` network itself stays: other daemons on the host may use it.
-- **On the fleet** Postgres is off (`ROLL_PRODUCTS`, "Open items") until the in-process engine
-  replaces computes, so nothing of this runs there. Computes as ECS tasks would get the same shape
-  from `awsvpc`: a security group per project admitting only the fleet nodes and the project's own
-  group, no route out of the subnet, and the WAL route on the nodes' private address. Not built.
+- **On the fleet** computes are roll's own engine, not containers ("Postgres on the fleet"), so
+  nothing of this runs there.
 - **Tests**: `computes_reach_only_their_own_project` in `crates/pg-control/tests/e2e.rs` (another
   project's compute and front, the host at every gateway, the project's own branch, the network's
   removal); restores and replicas go through the WAL route in the same file.
@@ -666,6 +692,8 @@ The contract between the stack, the image and rolld. Each setting is a flag with
 | `ROLL_ACCOUNTS_GOOGLE_CLIENT_ID`, `_SECRET` | `GoogleOAuthClientId`, the secret from Secrets Manager | sign-in with Google (OpenID Connect); off unless both are set |
 | `ROLL_DASHBOARD_ORIGIN` | `https://roll.sh` | the only origin CORS allows |
 | `ROLL_EDGE` | `1` | public listeners with TLS, SNI routing and PROXY protocol |
+| `ROLL_PG_ENGINE` | unset | roll's own engine for Postgres' computes: a built `roll-engine`'s path, or `s3://<data bucket>` for the build this rolld names ("Postgres on the fleet"). Unset: PostgreSQL in Docker, on a node of its own only |
+| `ROLL_PG_TRIAL` | unset | Postgres answers anyone but roll's admins as a product that's off |
 | `ROLL_POSTGRES_TENANT_SUPERUSER` | unset (off behind the edge) | whether tenants may hold a Postgres project's superuser; off here: SQL runs as the branch's own role and the proxy refuses the superuser's logins (docs/permissions.md, "Postgres SQL") |
 | `ROLL_PG_COMPUTE_NETWORKS` | `10.251.0.0/16` | the range Postgres projects' networks take a /26 each from; one the nodes don't route ("Postgres computes' networks") |
 | `ROLL_PREVIEWS_NETWORKS` | `10.253.0.0/16` | the range each preview's own network (a project that limits egress) takes a /26 from; one the nodes don't route, clear of Postgres' and apps' (docs/previews.md, "Egress") |
@@ -909,13 +937,14 @@ against it, then removes everything it created (all named `roll-cloud-e2e-*`).
 | streams on the cluster layer | built (`stream:cluster:<id>`, catalog on the system database, acknowledgements from a write-ahead log in S3, kafka splices); not yet run against AWS |
 | queues on the cluster layer | built: lease `mq:<vhost>/<queue>`, metadata on the system database (schema `mq`), logs in S3 Standard with group commit (no keepers, no proxies), drain = roll-cluster's (docs/queues/deploy-aws.md) |
 | fleet end to end test | built (`pnpm test:fleet`, "Testing the fleet"): every product but postgres through a SIGKILL, a rolling restart and a scale-out, through HAProxy with PROXY v2 |
-| postgres on the fleet and the system database | with the pg-engine branch |
+| postgres on the cluster layer | built on roll's engine ("Postgres on the fleet"); not yet run against AWS. The system database on it: designed |
 | isolated work on Fargate | built ("Isolated work": checks, previews and sandboxes as Fargate tasks, `crates/roll-fetch`, the stack's isolated subnets and runner templates); not yet run against AWS |
 
 ### Open items
 
-- **Postgres on the fleet.** Today's Postgres product starts computes with the `docker` CLI, so
-  the stack runs with it off (`ROLL_PRODUCTS`) until the in-process engine replaces them.
+- **Postgres on the fleet** is built and off in the stack (`ROLL_PRODUCTS`): roll's engine isn't
+  ready for customers yet (`crates/pg-engine/README.md`). "Postgres on the fleet" lists what's
+  missing around it.
 - **Isolated work** hasn't run against AWS, and a Fargate sandbox's home doesn't survive a sleep
   ("Isolated work", "Not done yet").
 - **Buckets on roll.site** are served by host (`<bucket>.roll.site/<key>`, the Worker's
