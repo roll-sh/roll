@@ -193,6 +193,9 @@ Where MySQL's answer is a limit of how it is built, and nobody can rely on it:
 - `UPDATE … ORDER BY` and `DELETE … ORDER BY` go through all their rows, also when a trigger deletes some of them
   through a foreign key's cascade. MySQL stops at the first row that is gone, leaves the later ones as they were and
   says nothing. An `UPDATE` whose own row goes that way is error 1452; MySQL writes it all the same, without its parent.
+- `DELETE c, p FROM c JOIN p …` deletes every row that the join finds. Where `c` refers to `p` with `ON DELETE SET NULL`,
+  MySQL deletes the first child and its parent, the cascade sets the other children's reference to NULL, and they stay
+  in the table: of three children of one parent two are left, and it says 2 rows. Here it's 4, and none is left.
 
 ## Transactions nobody uses
 
