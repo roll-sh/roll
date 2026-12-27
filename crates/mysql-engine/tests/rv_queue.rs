@@ -187,13 +187,12 @@ async fn q1_what_a_worker_locks() {
         }
     }
     println!("{same} the same, {fewer} with fewer locked, {} worse:\n{}", wrong.len(), wrong.join("\n"));
-    // What is left: at READ COMMITTED a row that fails the rest of the condition stays locked, `state IN (…)` isn't read
-    // in the order of `id`, and conditions on later parts of an index aren't asked before a row is locked. All of it
-    // is of rows that wait, and none may be of all there are. (The first is kv-store's, and may be a hundred.)
+    // What is left: `state IN (…)` isn't read in the order of `id`, and conditions on later parts of an index aren't
+    // asked before a row is locked. All of it is of rows that wait, and none may be of all there are.
     let far = |w: &&String| {
         let (o, t) = w.split_once("; MySQL: ").unwrap();
         let (o, t) = (number(&o[o.rfind(": ").unwrap()..], "locked "), number(t, "locked "));
-        o > t + 20 && o * 5 > t * 6 && !w.contains(": READ COMMITTED: ")
+        o > t + 20 && o * 5 > t * 6
     };
     let far: Vec<_> = wrong.iter().filter(far).collect();
     assert!(far.is_empty() && wrong.len() <= 175, "{} worse, {} by far:\n{far:#?}", wrong.len(), far.len());
