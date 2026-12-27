@@ -1,0 +1,360 @@
+> CREATE DATABASE locale_pat LOCALE_PROVIDER icu ICU_LOCALE 'en-US' TEMPLATE template0
+-- CREATE DATABASE
+
+> \c locale_pat
+
+> CREATE TABLE p (k text, n int) PARTITION BY RANGE (k text_pattern_ops)
+-- CREATE TABLE
+
+> CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (MINVALUE) TO ('B')
+-- CREATE TABLE
+
+> CREATE TABLE p2 PARTITION OF p FOR VALUES FROM ('B') TO ('c')
+-- CREATE TABLE
+
+> CREATE TABLE p3 PARTITION OF p DEFAULT
+-- CREATE TABLE
+
+> INSERT INTO p SELECT x, 1 FROM unnest('{a,b,A,B,z,Z,_x,C,c,Ba,b-,é}'::text[]) x
+-- INSERT 0 12
+
+> SELECT c.relname, pg_get_partition_constraintdef(c.oid) FROM pg_class c WHERE relname LIKE 'p_' ORDER BY 1
+relname:name | pg_get_partition_constraintdef:text
+p1 | ((k IS NOT NULL) AND (k ~<~ 'B'::text))
+p2 | ((k IS NOT NULL) AND (k ~>=~ 'B'::text) AND (k ~<~ 'c'::text))
+p3 | (NOT ((k IS NOT NULL) AND ((k ~<~ 'B'::text) OR ((k ~>=~ 'B'::text) AND (k ~<~ 'c'::text)))))
+-- SELECT 3
+
+> EXPLAIN (COSTS OFF) SELECT * FROM p WHERE k = 'C'
+QUERY PLAN:text
+Seq Scan on p2 p
+  Filter: (k = 'C'::text)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM p WHERE k ~<~ 'B'
+QUERY PLAN:text
+Seq Scan on p1 p
+  Filter: (k ~<~ 'B'::text)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM p WHERE 'a' ~<~ k
+QUERY PLAN:text
+Append
+  ->  Seq Scan on p2 p_1
+        Filter: ('a'::text ~<~ k)
+  ->  Seq Scan on p3 p_2
+        Filter: ('a'::text ~<~ k)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM p WHERE k ~>=~ 'C' AND k ~<~ 'D'
+QUERY PLAN:text
+Seq Scan on p2 p
+  Filter: ((k ~>=~ 'C'::text) AND (k ~<~ 'D'::text))
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM p WHERE k < 'B'
+QUERY PLAN:text
+Append
+  ->  Seq Scan on p1 p_1
+        Filter: (k < 'B'::text)
+  ->  Seq Scan on p2 p_2
+        Filter: (k < 'B'::text)
+  ->  Seq Scan on p3 p_3
+        Filter: (k < 'B'::text)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM p WHERE k IN ('A', 'z')
+QUERY PLAN:text
+Append
+  ->  Seq Scan on p1 p_1
+        Filter: (k = ANY ('{A,z}'::text[]))
+  ->  Seq Scan on p3 p_2
+        Filter: (k = ANY ('{A,z}'::text[]))
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM p WHERE k = 'C' COLLATE "C"
+QUERY PLAN:text
+Append
+  ->  Seq Scan on p1 p_1
+        Filter: (k = 'C'::text COLLATE "C")
+  ->  Seq Scan on p2 p_2
+        Filter: (k = 'C'::text COLLATE "C")
+  ->  Seq Scan on p3 p_3
+        Filter: (k = 'C'::text COLLATE "C")
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM p WHERE k ~<~ 'B' COLLATE "C"
+QUERY PLAN:text
+Append
+  ->  Seq Scan on p1 p_1
+        Filter: (k ~<~ 'B'::text COLLATE "C")
+  ->  Seq Scan on p2 p_2
+        Filter: (k ~<~ 'B'::text COLLATE "C")
+  ->  Seq Scan on p3 p_3
+        Filter: (k ~<~ 'B'::text COLLATE "C")
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM p WHERE k ~<~ ANY ('{A,B}')
+QUERY PLAN:text
+Seq Scan on p1 p
+  Filter: (k ~<~ ANY ('{A,B}'::text[]))
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM p ORDER BY k
+QUERY PLAN:text
+Sort
+  Sort Key: p.k
+  ->  Append
+        ->  Seq Scan on p1 p_1
+        ->  Seq Scan on p2 p_2
+        ->  Seq Scan on p3 p_3
+-- EXPLAIN
+
+> SELECT k FROM p ORDER BY k
+k:text
+_x
+a
+A
+b
+B
+b-
+Ba
+c
+C
+é
+z
+Z
+-- SELECT 12
+
+> SELECT k FROM p ORDER BY k COLLATE "C"
+k:text
+A
+B
+Ba
+C
+Z
+_x
+a
+b
+b-
+c
+z
+é
+-- SELECT 12
+
+> PREPARE q (text) AS SELECT count(*) FROM p WHERE k ~<~ $1
+-- PREPARE
+
+> SET plan_cache_mode = force_generic_plan
+-- SET
+
+> EXPLAIN (COSTS OFF) EXECUTE q ('B')
+QUERY PLAN:text
+Aggregate
+  ->  Append
+        Subplans Removed: 2
+        ->  Seq Scan on p1 p_1
+              Filter: (k ~<~ $1)
+-- EXPLAIN
+
+> EXECUTE q ('B')
+count:int8
+1
+-- SELECT 1
+
+> EXECUTE q ('a')
+count:int8
+6
+-- SELECT 1
+
+> RESET plan_cache_mode
+-- RESET
+
+> CREATE TABLE q (k char(4), n int) PARTITION BY RANGE (n, k bpchar_pattern_ops)
+-- CREATE TABLE
+
+> CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (1, 'B') TO (1, 'c')
+-- CREATE TABLE
+
+> CREATE TABLE q2 PARTITION OF q FOR VALUES FROM (1, 'c') TO (2, MAXVALUE)
+-- CREATE TABLE
+
+> SELECT pg_get_partition_constraintdef('q1'::regclass), pg_get_partition_constraintdef('q2'::regclass)
+pg_get_partition_constraintdef:text | pg_get_partition_constraintdef:text
+((n IS NOT NULL) AND (k IS NOT NULL) AND (n = 1) AND (k ~>=~ 'B   '::character(4)) AND (k ~<~ 'c   '::character(4))) | ((n IS NOT NULL) AND (k IS NOT NULL) AND ((n > 1) OR ((n = 1) AND (k ~>=~ 'c   '::character(4)))) AND (n <= 2))
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT * FROM q WHERE n = 1 AND k ~<~ 'c'
+QUERY PLAN:text
+Seq Scan on q1 q
+  Filter: ((k ~<~ 'c'::bpchar) AND (n = 1))
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM q WHERE n = 1 AND k = 'z'
+QUERY PLAN:text
+Seq Scan on q2 q
+  Filter: ((n = 1) AND (k = 'z'::bpchar))
+-- EXPLAIN
+
+> CREATE TABLE l (k varchar(9)) PARTITION BY LIST (k varchar_pattern_ops)
+-- CREATE TABLE
+
+> CREATE TABLE l1 PARTITION OF l FOR VALUES IN ('a', 'B')
+-- CREATE TABLE
+
+> CREATE TABLE l2 PARTITION OF l DEFAULT
+-- CREATE TABLE
+
+> EXPLAIN (COSTS OFF) SELECT * FROM l WHERE k = 'a'
+QUERY PLAN:text
+Seq Scan on l1 l
+  Filter: ((k)::text = 'a'::text)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM l WHERE k <> 'a'
+QUERY PLAN:text
+Append
+  ->  Seq Scan on l1 l_1
+        Filter: ((k)::text <> 'a'::text)
+  ->  Seq Scan on l2 l_2
+        Filter: ((k)::text <> 'a'::text)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM l WHERE k ~>~ 'a'
+QUERY PLAN:text
+Seq Scan on l2 l
+  Filter: ((k)::text ~>~ 'a'::text)
+-- EXPLAIN
+
+> CREATE FUNCTION a_lt(int, int) RETURNS bool LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN abs($1) < abs($2); END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION a_le(int, int) RETURNS bool LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN abs($1) <= abs($2); END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION a_eq(int, int) RETURNS bool LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN abs($1) = abs($2); END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION a_ge(int, int) RETURNS bool LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN abs($1) >= abs($2); END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION a_gt(int, int) RETURNS bool LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN abs($1) > abs($2); END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION a_cmp(int, int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT btint4cmp(abs($1), abs($2))'
+-- CREATE FUNCTION
+
+> CREATE SCHEMA s1
+-- CREATE SCHEMA
+
+> CREATE OPERATOR s1.< (LEFTARG = int, RIGHTARG = int, FUNCTION = a_lt)
+-- CREATE OPERATOR
+
+> CREATE OPERATOR s1.<= (LEFTARG = int, RIGHTARG = int, FUNCTION = a_le)
+-- CREATE OPERATOR
+
+> CREATE OPERATOR |=| (LEFTARG = int, RIGHTARG = int, FUNCTION = a_eq)
+-- CREATE OPERATOR
+
+> CREATE OPERATOR |>=| (LEFTARG = int, RIGHTARG = int, FUNCTION = a_ge)
+-- CREATE OPERATOR
+
+> CREATE OPERATOR |>| (LEFTARG = int, RIGHTARG = int, FUNCTION = a_gt)
+-- CREATE OPERATOR
+
+> CREATE OPERATOR CLASS a_ops FOR TYPE int USING btree AS OPERATOR 1 s1.<, OPERATOR 2 s1.<=, OPERATOR 3 |=|, OPERATOR 4 |>=|, OPERATOR 5 |>|, FUNCTION 1 a_cmp(int, int)
+-- CREATE OPERATOR CLASS
+
+> CREATE TABLE m (a int, b int) PARTITION BY RANGE (a a_ops, b)
+-- CREATE TABLE
+
+> CREATE TABLE m1 PARTITION OF m FOR VALUES FROM (0, 0) TO (10, 5)
+-- CREATE TABLE
+
+> CREATE TABLE m2 PARTITION OF m DEFAULT
+-- CREATE TABLE
+
+> CREATE TABLE ml (a int) PARTITION BY LIST (a a_ops)
+-- CREATE TABLE
+
+> CREATE TABLE ml1 PARTITION OF ml FOR VALUES IN (1, 2)
+-- CREATE TABLE
+
+> CREATE TABLE ml2 PARTITION OF ml FOR VALUES IN (3, NULL)
+-- CREATE TABLE
+
+> CREATE TABLE ml3 PARTITION OF ml DEFAULT
+-- CREATE TABLE
+
+> SELECT c.relname, pg_get_partition_constraintdef(c.oid) FROM pg_class c WHERE relname IN ('m1', 'm2', 'ml1', 'ml2', 'ml3') ORDER BY 1
+relname:name | pg_get_partition_constraintdef:text
+m1 | ((a IS NOT NULL) AND (b IS NOT NULL) AND ((a |>| 0) OR ((a |=| 0) AND (b >= 0))) AND ((a OPERATOR(s1.<) 10) OR ((a |=| 10) AND (b < 5))))
+m2 | (NOT ((a IS NOT NULL) AND (b IS NOT NULL) AND (((a |>| 0) OR ((a |=| 0) AND (b >= 0))) AND ((a OPERATOR(s1.<) 10) OR ((a |=| 10) AND (b < 5))))))
+ml1 | ((a IS NOT NULL) AND (a |=| ANY (ARRAY[1, 2])))
+ml2 | ((a IS NULL) OR (a |=| 3))
+ml3 | (NOT ((a IS NULL) OR (a |=| ANY (ARRAY[1, 2, 3]))))
+-- SELECT 5
+
+> INSERT INTO m VALUES (-5, 1), (-10, 4), (-10, 6)
+-- INSERT 0 3
+
+> INSERT INTO ml VALUES (-1), (-3), (7)
+-- INSERT 0 3
+
+> SELECT tableoid::regclass, * FROM m ORDER BY 1, 2, 3
+tableoid:regclass | a:int4 | b:int4
+m1 | -10 | 4
+m1 | -5 | 1
+m2 | -10 | 6
+-- SELECT 3
+
+> SELECT tableoid::regclass, * FROM ml ORDER BY 1, 2
+tableoid:regclass | a:int4
+ml1 | -1
+ml2 | -3
+ml3 | 7
+-- SELECT 3
+
+> DROP TABLE p3, m2
+-- DROP TABLE
+
+> ALTER TABLE p DETACH PARTITION p2 CONCURRENTLY
+-- ALTER TABLE
+
+> SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'p2'::regclass
+conname:name | pg_get_constraintdef:text
+p2_k_check | CHECK (((k IS NOT NULL) AND (k ~>=~ 'B'::text) AND (k ~<~ 'c'::text)))
+-- SELECT 1
+
+> INSERT INTO p2 VALUES ('_y', 1)
+-- INSERT 0 1
+
+> INSERT INTO p2 VALUES ('d', 1)
+ERROR 23514: new row for relation "p2" violates check constraint "p2_k_check"
+DETAIL: Failing row contains (d, 1).
+OBJECTS: schema=public table=p2 constraint=p2_k_check
+
+> ALTER TABLE p ATTACH PARTITION p2 FOR VALUES FROM ('B') TO ('c')
+-- ALTER TABLE
+
+> ALTER TABLE m DETACH PARTITION m1 CONCURRENTLY
+-- ALTER TABLE
+
+> SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'm1'::regclass
+conname:name | pg_get_constraintdef:text
+m1_check | CHECK (((a IS NOT NULL) AND (b IS NOT NULL) AND ((a |>| 0) OR ((a |=| 0) AND (b >= 0))) AND ((a OPERATOR(s1.<) 10) OR ((a |=| 10) AND (b < 5)))))
+-- SELECT 1
+
+> INSERT INTO m1 VALUES (-3, 1)
+-- INSERT 0 1
+
+> INSERT INTO m1 VALUES (30, 1)
+ERROR 23514: new row for relation "m1" violates check constraint "m1_check"
+DETAIL: Failing row contains (30, 1).
+OBJECTS: schema=public table=m1 constraint=m1_check
+
+> \c postgres
+
+> DROP DATABASE locale_pat
+-- DROP DATABASE
+
