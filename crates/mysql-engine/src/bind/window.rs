@@ -150,7 +150,7 @@ impl Binder<'_> {
     }
 
     pub(super) fn window_call(&mut self, w: &ast::WindowCall) -> Bound<Expr> {
-        let args = match w.func {
+        let args: Vec<Expr> = match w.func {
             ast::WindowFunc::Ntile => w.args.iter().map(|a| self.integer(a)).collect::<Bound<_>>()?,
             _ => self.exprs(&w.args)?.into_iter().map(|e| self.types.text(e)).collect::<Result<_, _>>()?,
         };
