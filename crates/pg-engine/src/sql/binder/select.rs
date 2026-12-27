@@ -2136,11 +2136,19 @@ impl Binder<'_, '_> {
         // DISTINCT / DISTINCT ON
         let distinct_all = s.distinct_clause.len() == 1 && s.distinct_clause[0].node.is_none();
         let mut distinct_on: Vec<Expr> = Vec::new();
+        // (The sub-selects they name, as one that is written twice is one column.)
+        let mut queries: Option<Vec<Expr>> = None;
+        let mut once = |e: &mut Expr| {
+            if e.has_query() {
+                e.one_of(queries.get_or_insert_with(|| targets.iter().map(|t| &t.expr).filter(|t| t.has_query()).cloned().collect()));
+            }
+        };
         if !distinct_all {
             for d in &s.distinct_clause {
-                let e = self.in_clause(Clause::DistinctOn, |b| {
+                let mut e = self.in_clause(Clause::DistinctOn, |b| {
                     b.resolve_output_ref(d, &targets, "DISTINCT ON")
                 })?;
+                once(&mut e);
                 require_equality(&e.ty(), ast::location(d)).map_err(|x| self.type_error(x, &e))?;
                 distinct_on.push(e);
             }
@@ -2152,12 +2160,13 @@ impl Binder<'_, '_> {
                 continue;
             };
             let node = sb.node.as_deref().unwrap();
-            let e = match repeated_target(node, &s.target_list, &targets) {
+            let mut e = match repeated_target(node, &s.target_list, &targets) {
                 Some(e) => e,
                 None => self.in_clause(Clause::OrderBy, |b| {
                     b.resolve_output_ref(node, &targets, "ORDER BY")
                 })?,
             };
+            once(&mut e);
             let written = match inner(node) {
                 Some(NodeEnum::ColumnRef(c)) if c.fields.len() == 1 => s
                     .target_list
@@ -2856,6 +2865,12 @@ impl Binder<'_, '_> {
         // below the sort by them (make_window_input_target), the windows' comparisons and
         // every equal expression above reading that value.
         if !self.deparse && windows.iter().flat_map(WindowCall::key_exprs).any(Expr::is_volatile) {
+            // (A sub-select written twice is one query: the select list's first is the ORDER BY's
+            // and the windows', another item of that list draws its own values.)
+            let mut seen: Vec<Expr> = tgt_exprs.iter().map(Expr::uncollated).filter(|e| e.has_query()).cloned().collect();
+            for e in order_exprs.iter_mut().chain(&mut on_exprs).chain(windows.iter_mut().flat_map(|w| w.order_by.iter_mut().chain(&mut w.partition_by).map(|k| &mut k.expr))) {
+                e.one_of(&mut seen);
+            }
             let nin = width(&plan);
             let keys: Vec<Expr> = windows.iter().flat_map(WindowCall::key_exprs).map(Expr::uncollated).filter(|k| k.is_volatile()).cloned().collect();
             // (In the order the target list has them: the select list's, the ORDER BY's, the

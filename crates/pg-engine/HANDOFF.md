@@ -42319,6 +42319,8 @@ Golden a365_rule_levels; object_rights `a_barrier_over_any_view_with_rules_hides
 
 - **A window's volatile PARTITION BY / ORDER BY key** was computed again for each comparison (`sum(id) OVER (PARTITION BY nextval('s') % 2)` gave every row a partition of its own). The binder computes it below the windows, once for
   each row, in the order the target list has it, and every equal expression above (the select list, ORDER BY, DISTINCT ON, the calls' arguments) reads that column (`Expr::read_as`: set_upper_references). Not in a stored definition.
+- **A sub-select written twice in a query** is one column where the parser takes it for one (findTargetlistEntrySQL99): an ORDER BY's, DISTINCT ON's or window's is the select list's first of that text (`Expr::one_of`), or the first of
+  those clauses'. It drew its own values from each copy. Another one in the select list stays apart: 18.6 plans each as a SubPlan of its own, unlike two equal calls.
 - **A volatile grouping key** likewise, as the aggregation opens (`nodes::keys_once`): it was computed again for each grouping set and in `sum(k)` over `GROUP BY k`. The plan as EXPLAIN reads it is unchanged.
 - **A DISTINCT / ORDER BY aggregate over something volatile** sorts its own values; its input isn't sorted for it (`agg::volatile_keys`; make_pathkeys_for_groupagg): sorted by one value, it was fed another.
 - **ExecReScan** (`exec/kept.rs`): a plan run for one outer row after another (a correlated sub-select, LATERAL, a recursive term) reads again what 18.6 has in a tuplestore or a hash table while nothing below it reads has changed:
@@ -42332,7 +42334,8 @@ Golden a365_rule_levels; object_rights `a_barrier_over_any_view_with_rules_hides
 - Open, a join's inner side without a Materialize: 18.6 runs it again for each outer row (18 values drawn for our 9), we read it once. Open, EXPLAIN VERBOSE: `sum(((nv() % 2)))` over `GROUP BY nv() % 2` shows one pair of parentheses less.
 - Open: 18.6 charges a volatile window key's expression again in the WindowAgg's own target (total cost 4.27 for our 2.76 over 6 rows).
 - Open: a hash join's table of more than one batch and a hashed grouping that spilled are built again by 18.6, kept here; several window aggregates over volatile arguments are computed one call after another, 18.6 row by row.
-Golden a365_once.
+- Open, with enable_sort and enable_nestloop off: a volatile DISTINCT that is a Unique below an ORDER BY in a correlated ARRAY(..) is kept as a hashed one is, 18.6 sorts it again for each row (cand/a365-46b).
+Goldens a365_once, a365_once_queries.
 
 ## Each call of a SQL function is a run of its own (agent 365, cand/a365-45, 2026-12-27)
 

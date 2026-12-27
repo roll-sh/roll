@@ -1,0 +1,225 @@
+> SET client_min_messages = error
+-- SET
+
+> CREATE SCHEMA a365osq
+-- CREATE SCHEMA
+
+> SET search_path = a365osq
+-- SET
+
+> SET client_min_messages = error
+-- SET
+
+> CREATE TABLE u (id int, c int)
+-- CREATE TABLE
+
+> INSERT INTO u SELECT g, g % 3 FROM generate_series(1, 6) g
+-- INSERT 0 6
+
+> CREATE SEQUENCE sq
+-- CREATE SEQUENCE
+
+> ANALYZE u
+-- ANALYZE
+
+> SELECT id, (SELECT nextval('sq')) k, row_number() OVER (PARTITION BY (SELECT nextval('sq')) ORDER BY id) FROM u ORDER BY id
+id:int4 | k:int8 | row_number:int8
+1 | 1 | 1
+2 | 1 | 2
+3 | 1 | 3
+4 | 1 | 4
+5 | 1 | 5
+6 | 1 | 6
+-- SELECT 6
+
+> SELECT last_value FROM sq
+last_value:int8
+1
+-- SELECT 1
+
+> ALTER SEQUENCE sq RESTART
+-- ALTER SEQUENCE
+
+> SELECT id, (SELECT nextval('sq') + 0 * u.id) k, count(*) OVER (PARTITION BY (SELECT nextval('sq') + 0 * u.id)) FROM u ORDER BY id
+id:int4 | k:int8 | count:int8
+1 | 1 | 1
+2 | 2 | 1
+3 | 3 | 1
+4 | 4 | 1
+5 | 5 | 1
+6 | 6 | 1
+-- SELECT 6
+
+> SELECT last_value FROM sq
+last_value:int8
+6
+-- SELECT 1
+
+> ALTER SEQUENCE sq RESTART
+-- ALTER SEQUENCE
+
+> SELECT id, (SELECT nextval('sq') + 0 * u.id) k, (SELECT nextval('sq') + 0 * u.id) l, count(*) OVER (PARTITION BY (SELECT nextval('sq') + 0 * u.id)) FROM u ORDER BY id
+id:int4 | k:int8 | l:int8 | count:int8
+1 | 1 | 7 | 1
+2 | 2 | 8 | 1
+3 | 3 | 9 | 1
+4 | 4 | 10 | 1
+5 | 5 | 11 | 1
+6 | 6 | 12 | 1
+-- SELECT 6
+
+> SELECT last_value FROM sq
+last_value:int8
+12
+-- SELECT 1
+
+> ALTER SEQUENCE sq RESTART
+-- ALTER SEQUENCE
+
+> SELECT id, (SELECT nextval('sq') % 2 + 0 * u.id) + 10 k, sum(id) OVER (PARTITION BY (SELECT nextval('sq') % 2 + 0 * u.id)), sum(id) OVER (ORDER BY (SELECT nextval('sq') % 2 + 0 * u.id), id) FROM u ORDER BY id
+id:int4 | k:int8 | sum:int8 | sum:int8
+1 | 10 | 9 | 13
+2 | 11 | 12 | 2
+3 | 11 | 9 | 16
+4 | 10 | 12 | 6
+5 | 10 | 9 | 21
+6 | 11 | 12 | 12
+-- SELECT 6
+
+> SELECT last_value FROM sq
+last_value:int8
+12
+-- SELECT 1
+
+> ALTER SEQUENCE sq RESTART
+-- ALTER SEQUENCE
+
+> SELECT id, rank() OVER (ORDER BY (SELECT nextval('sq') % 3 + 0 * u.id)) FROM u ORDER BY (SELECT nextval('sq') % 3 + 0 * u.id), id
+id:int4 | rank:int8
+3 | 1
+6 | 1
+1 | 3
+4 | 3
+2 | 5
+5 | 5
+-- SELECT 6
+
+> SELECT last_value FROM sq
+last_value:int8
+6
+-- SELECT 1
+
+> ALTER SEQUENCE sq RESTART
+-- ALTER SEQUENCE
+
+> SELECT DISTINCT ON ((SELECT nextval('sq') % 2 + 0 * u.id)) (SELECT nextval('sq') % 2 + 0 * u.id) k, id FROM u ORDER BY (SELECT nextval('sq') % 2 + 0 * u.id), id
+k:int8 | id:int4
+0 | 2
+1 | 1
+-- SELECT 2
+
+> SELECT last_value FROM sq
+last_value:int8
+6
+-- SELECT 1
+
+> ALTER SEQUENCE sq RESTART
+-- ALTER SEQUENCE
+
+> SELECT DISTINCT ON ((SELECT nextval('sq') % 2 + 0 * u.id)) (SELECT nextval('sq') % 2 + 0 * u.id) k, count(*) OVER (PARTITION BY (SELECT nextval('sq') % 2 + 0 * u.id)) FROM u ORDER BY 1
+k:int8 | count:int8
+0 | 3
+1 | 3
+-- SELECT 2
+
+> SELECT last_value FROM sq
+last_value:int8
+6
+-- SELECT 1
+
+> ALTER SEQUENCE sq RESTART
+-- ALTER SEQUENCE
+
+> SELECT id, (SELECT nextval('sq') % 2 + 0 * u.id) k FROM u ORDER BY (SELECT nextval('sq') % 2 + 0 * u.id), id
+id:int4 | k:int8
+2 | 0
+4 | 0
+6 | 0
+1 | 1
+3 | 1
+5 | 1
+-- SELECT 6
+
+> SELECT last_value FROM sq
+last_value:int8
+6
+-- SELECT 1
+
+> ALTER SEQUENCE sq RESTART
+-- ALTER SEQUENCE
+
+> SELECT id, abs((SELECT nextval('sq') + 0 * u.id)) k, count(*) OVER (PARTITION BY abs((SELECT nextval('sq') + 0 * u.id)) % 2), abs((SELECT nextval('sq') + 0 * u.id)) % 2 l FROM u ORDER BY id
+id:int4 | k:int8 | count:int8 | l:int8
+1 | 10 | 3 | 1
+2 | 7 | 3 | 0
+3 | 11 | 3 | 1
+4 | 8 | 3 | 0
+5 | 12 | 3 | 1
+6 | 9 | 3 | 0
+-- SELECT 6
+
+> SELECT last_value FROM sq
+last_value:int8
+12
+-- SELECT 1
+
+> ALTER SEQUENCE sq RESTART
+-- ALTER SEQUENCE
+
+> SELECT c, (SELECT nextval('sq') % 2 + 0 * u.c) k, count(*) OVER (PARTITION BY (SELECT nextval('sq') % 2 + 0 * u.c)) FROM u GROUP BY c ORDER BY c
+c:int4 | k:int8 | count:int8
+0 | 1 | 2
+1 | 0 | 1
+2 | 1 | 2
+-- SELECT 3
+
+> SELECT last_value FROM sq
+last_value:int8
+3
+-- SELECT 1
+
+> ALTER SEQUENCE sq RESTART
+-- ALTER SEQUENCE
+
+> SELECT (SELECT nextval('sq') % 2 + 0 * u.id) k, count(*), sum(count(*)) OVER (PARTITION BY (SELECT nextval('sq') % 2 + 0 * u.id)) FROM u GROUP BY (SELECT nextval('sq') % 2 + 0 * u.id) ORDER BY 1
+k:int8 | count:int8 | sum:numeric
+0 | 3 | 3
+1 | 3 | 3
+-- SELECT 2
+
+> SELECT last_value FROM sq
+last_value:int8
+6
+-- SELECT 1
+
+> ALTER SEQUENCE sq RESTART
+-- ALTER SEQUENCE
+
+> SELECT id, (SELECT nextval('sq') % 2 + 0 * u.id)::text COLLATE "C" k, count(*) OVER (PARTITION BY (SELECT nextval('sq') % 2 + 0 * u.id)::text COLLATE "C") FROM u ORDER BY id
+id:int4 | k:text | count:int8
+1 | 1 | 3
+2 | 0 | 3
+3 | 1 | 3
+4 | 0 | 3
+5 | 1 | 3
+6 | 0 | 3
+-- SELECT 6
+
+> SELECT last_value FROM sq
+last_value:int8
+6
+-- SELECT 1
+
+> DROP SCHEMA a365osq CASCADE
+-- DROP SCHEMA
+

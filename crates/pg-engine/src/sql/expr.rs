@@ -914,6 +914,21 @@ impl Expr {
         e
     }
 
+    /// A key with a sub-select in it made the one of `seen` that is the same query, or it is
+    /// added there: the parser reads both as one column (findTargetlistEntrySQL99).
+    pub fn one_of(&mut self, seen: &mut Vec<Expr>) {
+        let mut e = self;
+        while let Expr::Collate(x, _, ..=-1) | Expr::Relabel(x, _) = e {
+            e = x;
+        }
+        if e.has_query() {
+            match seen.iter().find(|s| s.same_query_as(e)) {
+                Some(s) => *e = s.clone(),
+                None => seen.push(e.clone()),
+            }
+        }
+    }
+
     /// What there is to compute of a key: what a COLLATE of the query's is over.
     pub fn unwritten(&self) -> &Expr {
         match self {
@@ -1076,7 +1091,7 @@ impl Expr {
         }
     }
 
-    fn has_query(&self) -> bool {
+    pub fn has_query(&self) -> bool {
         let mut any = false;
         self.walk(&mut |x| any |= matches!(x, Expr::Subquery(_)));
         any
