@@ -7,18 +7,21 @@ use crate::engine::{Engine, Stored};
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
 use roll_crypto::ring::hmac;
-use mysql_server::{End, Io, Node, Owner, Refused, Resume, Tenure};
+use mysql_server::{End, Heard, Io, Link, Node, Owner, Refused, Resume, Socket, Tenure};
 use roll_cluster::{Cluster, Guard, Route};
 use roll_edge::splice::{self, Hop, Signer};
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, Weak};
+use std::task::{Context, Poll};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tokio_rustls::TlsAcceptor;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 /// What spliced connections carry ([`Hop::product`]).
 pub const PRODUCT: &str = "mysql";
@@ -33,6 +36,12 @@ fn key(id: &str) -> String {
 /// How long a dead node's lease lasts.
 fn ride_out(c: &Cluster) -> Duration {
     c.config().lease_ttl + c.config().lease_margin
+}
+
+/// So long a node has to be missing among the members until what it had with this one is over: it counts as
+/// missing first, and its leases run out after that.
+fn missing(c: &Cluster) -> Duration {
+    c.config().lease_ttl.saturating_sub(c.config().node_ttl)
 }
 
 struct Leases(Arc<Cluster>);
@@ -110,9 +119,9 @@ const MAX_RESUME: usize = 100 << 20;
 /// for the node and the database it was written for, and on the one connection it was written for.
 ///
 /// The receiver begins, with a random number (16 bytes) that it has never used and won't again. The
-/// answer is an HMAC over that and all the rest (32), and what `Resume` writes. So nothing has to be
-/// remembered, no clocks have to agree, and what was once sent is of no use to anybody: also not after
-/// a restart, when a node has forgotten all it ever saw.
+/// answer is an HMAC over that and all the rest (32), the sender's URL after its length (2), and what `Resume`
+/// writes. So nothing has to be remembered, no clocks have to agree, and what was once sent is of no use to
+/// anybody: also not after a restart, when a node has forgotten all it ever saw.
 struct Seal(hmac::Key);
 
 impl Seal {
@@ -121,10 +130,10 @@ impl Seal {
     }
 
     /// (Every field but the last has its length before it.)
-    fn message(number: &[u8; 16], node: &str, db: &str, resume: &[u8]) -> Vec<u8> {
-        let mut m = Vec::with_capacity(resume.len() + node.len() + db.len() + 32);
+    fn message(number: &[u8; 16], from: &str, node: &str, db: &str, resume: &[u8]) -> Vec<u8> {
+        let mut m = Vec::with_capacity(resume.len() + from.len() + node.len() + db.len() + 40);
         m.extend_from_slice(number);
-        for s in [node, db] {
+        for s in [from, node, db] {
             m.extend_from_slice(&(s.len() as u64).to_be_bytes());
             m.extend_from_slice(s.as_bytes());
         }
@@ -132,48 +141,43 @@ impl Seal {
         m
     }
 
-    async fn send(&self, resume: &Resume, node: &str, io: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> std::io::Result<()> {
+    /// From node `me` to `node`.
+    async fn send(&self, resume: &Resume, me: &str, node: &str, io: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> std::io::Result<()> {
+        let len = u16::try_from(me.len()).map_err(std::io::Error::other)?;
         let mut bytes = Vec::new();
         resume.send(&mut bytes).await?;
         let mut number = [0; 16];
         io.read_exact(&mut number).await?;
-        io.write_all(hmac::sign(&self.0, &Self::message(&number, node, resume.database(), &bytes)).as_ref()).await?;
+        io.write_all(hmac::sign(&self.0, &Self::message(&number, me, node, resume.database(), &bytes)).as_ref()).await?;
+        io.write_u16(len).await?;
+        io.write_all(me.as_bytes()).await?;
         io.write_all(&bytes).await?;
         io.flush().await
     }
 
-    /// What [`Seal::send`] writes for database `db` to this node, `me`.
-    async fn receive(&self, me: &str, db: &str, io: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> std::io::Result<Resume> {
+    /// What [`Seal::send`] writes for database `db` to this node, `me`; and which node wrote it.
+    async fn receive(&self, me: &str, db: &str, io: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> std::io::Result<(String, Resume)> {
         let refused = |why: &str| std::io::Error::new(std::io::ErrorKind::PermissionDenied, why.to_string());
         let number: [u8; 16] = roll_crypto::random_array();
         io.write_all(&number).await?;
         io.flush().await?;
         let mut mac = [0; 32];
         io.read_exact(&mut mac).await?;
+        let mut from = vec![0; io.read_u16().await?.into()];
+        io.read_exact(&mut from).await?;
+        let from = String::from_utf8(from).map_err(|_| refused("its sender has no name"))?;
         let len = io.read_u32_le().await?;
         if len as usize > MAX_RESUME {
             return Err(refused("it is too large"));
         }
         let mut bytes = len.to_le_bytes().to_vec();
         io.take(len.into()).read_to_end(&mut bytes).await?;
-        hmac::verify(&self.0, &Self::message(&number, me, db, &bytes), &mac).map_err(|_| refused("it isn't this cluster's, or not for this connection, node and database"))?;
+        hmac::verify(&self.0, &Self::message(&number, &from, me, db, &bytes), &mac).map_err(|_| refused("it isn't this cluster's, or not for this connection, node and database"))?;
         let resume = Resume::receive(&mut &bytes[..]).await?;
         if resume.database() != db {
             return Err(refused("it is another database's"));
         }
-        Ok(resume)
-    }
-}
-
-/// A client that vanished without a word (a laptop that closed, a network that is gone) is noticed within
-/// two minutes: its session may hold locks others wait for. And a load balancer doesn't forget a pool's
-/// idle connections, which it does after a while without a byte.
-/// (A client that takes nothing of its answer is another matter: it has its session's `net_write_timeout`,
-/// ten minutes with Connector/J. So no `TCP_USER_TIMEOUT` here, which would cut it short.)
-pub fn keep_alive(socket: &tokio::net::TcpStream) {
-    let every = socket2::TcpKeepalive::new().with_time(Duration::from_secs(60)).with_interval(Duration::from_secs(15)).with_retries(4);
-    if let Err(e) = socket2::SockRef::from(socket).set_tcp_keepalive(&every) {
-        tracing::debug!(error = %e, "mysql: a connection has no keepalive");
+        Ok((from, resume))
     }
 }
 
@@ -198,6 +202,101 @@ struct Member {
     cluster: Arc<Cluster>,
     signer: Signer,
     seal: Seal,
+    entries: Entries,
+}
+
+/// The nodes through which clients of this one's databases came, each looked after for as long as there are any
+/// ([`LOOK`]): when one is gone without a word, nothing ends its connections for a quarter of an hour, if an
+/// answer was on its way. Its clients come again before that, by another node, and would meet their own locks.
+#[derive(Clone, Default)]
+struct Entries(Arc<Mutex<HashMap<String, Weak<Entry>>>>);
+
+struct Entry(CancellationToken);
+
+impl Entries {
+    /// Node `url`, which `is_there` says of it, until it has been missing for `long`.
+    fn of(&self, url: &str, is_there: impl Fn(&str) -> bool + Send + 'static, long: Duration) -> Arc<Entry> {
+        let mut all = self.0.lock();
+        if let Some(e) = all.get(url).and_then(Weak::upgrade).filter(|e| !e.0.is_cancelled()) {
+            return e;
+        }
+        let entry = Arc::new(Entry(CancellationToken::new()));
+        let (its, all_of_them, url) = (Arc::downgrade(&entry), self.clone(), url.to_string());
+        all.insert(url.clone(), its.clone());
+        drop(all);
+        tokio::spawn(async move {
+            let mut gone: Option<Instant> = None;
+            loop {
+                tokio::time::sleep(LOOK).await;
+                let Some(entry) = its.upgrade() else { break };
+                if is_there(&url) {
+                    gone = None;
+                } else if gone.get_or_insert_with(Instant::now).elapsed() >= long {
+                    tracing::info!(node = url, "mysql: the connections that came by a node end: it doesn't answer any more");
+                    entry.0.cancel();
+                    break;
+                }
+            }
+            let mut all = all_of_them.0.lock();
+            // There may be another by now.
+            if all.get(&url).is_some_and(|e| e.ptr_eq(&its)) {
+                all.remove(&url);
+            }
+        });
+        entry
+    }
+}
+
+/// A connection by another node: its client leaves when that node is gone, if not before.
+struct By<S> {
+    io: S,
+    entry: Arc<Entry>,
+    /// For each direction, whose tasks may be two.
+    gone: [Pin<Box<WaitForCancellationFutureOwned>>; 2],
+}
+
+impl<S> By<S> {
+    fn new(io: S, entry: Arc<Entry>) -> Self {
+        let gone = || Box::pin(entry.0.clone().cancelled_owned());
+        By { io, gone: [gone(), gone()], entry }
+    }
+
+    fn poll_gone(&mut self, way: usize, cx: &mut Context<'_>) -> bool {
+        // (Once it is, it isn't to be asked again.)
+        self.entry.0.is_cancelled() || self.gone[way].as_mut().poll(cx).is_ready()
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for By<S> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, out: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        if self.poll_gone(0, cx) {
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.io).poll_read(cx, out)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for By<S> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, b: &[u8]) -> Poll<std::io::Result<usize>> {
+        if self.poll_gone(1, cx) {
+            return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+        }
+        Pin::new(&mut self.io).poll_write(cx, b)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if self.poll_gone(1, cx) {
+            return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+        }
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if self.poll_gone(1, cx) {
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
 }
 
 impl Front {
@@ -207,9 +306,10 @@ impl Front {
         let cluster = match cluster {
             Some(c) => {
                 node.set_owner(Arc::new(Leases(c.clone())));
+                engine.join(c.clone());
                 let signer = Signer::new(&String::from_utf8_lossy(&c.config().secret))?;
                 let seal = Seal::new(&c.config().secret);
-                Some(Member { cluster: c, signer, seal })
+                Some(Member { cluster: c, signer, seal, entries: Entries::default() })
             }
             None => None,
         };
@@ -217,9 +317,10 @@ impl Front {
     }
 
     /// Serve a client on a connection it just opened. (Its TLS starts inside MySQL's protocol.)
-    pub async fn accept(&self, io: Io, peer: SocketAddr, tls: Option<&TlsAcceptor>) {
-        if let Some((io, resume)) = self.node.accept(io, peer, tls).await {
-            self.serve(io, resume, 0).await;
+    pub async fn accept(&self, socket: TcpStream, peer: SocketAddr, tls: Option<&TlsAcceptor>) {
+        let (socket, link) = Socket::new(socket);
+        if let Some((io, resume)) = self.node.accept(Box::new(socket), peer, tls).await {
+            self.serve(io, resume, link, 0).await;
         }
     }
 
@@ -228,10 +329,8 @@ impl Front {
         loop {
             match listener.accept().await {
                 Ok((socket, peer)) => {
-                    let _ = socket.set_nodelay(true);
-                    keep_alive(&socket);
                     let me = self.clone();
-                    tokio::spawn(async move { me.accept(Box::new(socket), peer, None).await });
+                    tokio::spawn(async move { me.accept(socket, peer, None).await });
                 }
                 Err(e) => {
                     // Out of file descriptors, most likely.
@@ -250,14 +349,18 @@ impl Front {
             Box::pin(async move {
                 let Some(m) = &me.cluster else { return };
                 let arriving = async {
-                    let resume = m.seal.receive(&m.cluster.config().advertise_url, &hop.tenant, &mut io).await?;
+                    let (from, resume) = m.seal.receive(&m.cluster.config().advertise_url, &hop.tenant, &mut io).await?;
                     // What this node remembers of the owner is older than what brought it here.
                     m.cluster.forget(&key(&hop.tenant));
                     let mine = matches!(m.cluster.route_async(&key(&hop.tenant)).await, Ok(Route::Local(_)));
-                    Ok::<_, std::io::Error>(take(&mut io, mine).await?.then_some(resume))
+                    Ok::<_, std::io::Error>(take(&mut io, mine).await?.then_some((from, resume)))
                 };
                 match tokio::time::timeout(Duration::from_secs(10), arriving).await {
-                    Ok(Ok(Some(resume))) => me.serve(Box::new(io), resume, hop.hops).await,
+                    Ok(Ok(Some((from, resume)))) => {
+                        let cluster = m.cluster.clone();
+                        let entry = m.entries.of(&from, move |url| cluster.is_alive(url), missing(&m.cluster));
+                        me.serve(Box::new(By::new(io, entry)), resume, Link::default(), hop.hops).await
+                    }
                     Ok(Ok(None)) => {}
                     Ok(Err(e)) => tracing::warn!(db = hop.tenant, error = %e, "mysql: a connection from another node was refused"),
                     Err(_) => tracing::debug!(db = hop.tenant, "mysql: a connection from another node didn't arrive whole"),
@@ -266,9 +369,10 @@ impl Front {
         })
     }
 
-    async fn serve(&self, mut io: Io, mut resume: Resume, hops: u8) {
+    /// `link`: to the client, if it is this node's.
+    async fn serve(&self, mut io: Io, mut resume: Resume, link: Link, hops: u8) {
         let (mut ownerless, mut tries): (Option<Instant>, _) = (None, 0);
-        while let End::Elsewhere { node, io: client, resume: rest } = self.node.serve(io, resume).await {
+        while let End::Elsewhere { node, io: client, resume: rest } = self.node.serve(io, resume, link.clone()).await {
             let Some(m) = self.cluster.as_ref().filter(|_| hops < MAX_HOPS) else {
                 tracing::debug!(db = rest.database(), hops, "mysql: a connection closes: its database moved too often");
                 return;
@@ -276,7 +380,7 @@ impl Front {
             match Box::pin(m.hand_over(&rest, &node, hops + 1)).await {
                 Ok(owner) => {
                     drop(rest);
-                    return Box::pin(self.pass(client, owner, &node, &m.cluster)).await;
+                    return Box::pin(self.pass(client, &link, owner, &node, &m.cluster)).await;
                 }
                 // It died, or left, or nodes don't agree yet on whose the database is now: that is
                 // over once a dead node's lease is.
@@ -300,16 +404,18 @@ impl Front {
 
     /// Carry a connection whose database is `owner`'s, at `url`, until one of its ends is gone, that node
     /// is, or this one stops.
-    async fn pass(&self, client: impl AsyncRead + AsyncWrite, owner: impl AsyncRead + AsyncWrite, url: &str, cluster: &Cluster) {
+    async fn pass(&self, client: impl AsyncRead + AsyncWrite, link: &Link, owner: impl AsyncRead + AsyncWrite, url: &str, cluster: &Cluster) {
         let (cfg, t) = (&self.node.cfg, &self.through);
         t.count.fetch_add(1, SeqCst);
         let _count = Uncount(&t.count);
         let talk = Talk::new();
-        // A node that says nothing counts as gone first, and its leases run out after that.
-        let lease = cluster.config().lease_ttl.saturating_sub(cluster.config().node_ttl);
         tokio::select! {
             () = between(client, owner, &talk) => {}
-            () = talk.stands_still(|| cluster.is_alive(url), lease) => tracing::info!(node = url, "mysql: a connection closes: its database's node doesn't answer any more"),
+            end = talk.stands_still(|| cluster.is_alive(url), missing(cluster), link) => match end {
+                Still::Owner => tracing::info!(node = url, "mysql: a connection closes: its database's node doesn't answer any more"),
+                // The owner can't see that, and has its transaction and its locks.
+                Still::Client => tracing::debug!(node = url, "mysql: a connection closes: its client vanished with an answer on its way"),
+            },
             () = async {
                 t.leaving.cancelled().await;
                 talk.rests(cfg.idle_grace, cfg.spread).await
@@ -346,11 +452,19 @@ fn some_of(long: Duration) -> Duration {
     long.mul_f64(0.5 + f64::from(u16::from_le_bytes(roll_crypto::random_array())) / f64::from(u16::MAX) / 2.0)
 }
 
-/// How often it's looked whether a node that owes an answer is still there. That asks nobody.
+/// How often it's looked whether somebody is still there: a node that owes an answer, a client that hasn't
+/// acknowledged its own, a node that clients came by. That asks nobody.
 const LOOK: Duration = Duration::from_secs(2);
 /// So long after an owner's last byte its answer counts as whole. (What passes isn't read: its next part
 /// may be on its way.)
 const WHOLE: Duration = Duration::from_secs(30);
+
+/// Which end of a connection stands still.
+#[derive(Debug, PartialEq)]
+enum Still {
+    Owner,
+    Client,
+}
 
 /// Who said something last on a connection that passes through, and when.
 struct Talk {
@@ -373,9 +487,9 @@ impl Talk {
     }
 
     /// Returns when an answer is awaited from a node that has been gone for `long`: it is paused, or its
-    /// network is cut, so nothing ends the connection. While nobody says anything nothing happens here,
-    /// no timer either.
-    async fn stands_still(&self, is_there: impl Fn() -> bool, long: Duration) {
+    /// network is cut, so nothing ends the connection. Or when an answer is on its way to a client that is gone.
+    /// While nobody waits for anything nothing happens here, no timer either.
+    async fn stands_still(&self, is_there: impl Fn() -> bool, long: Duration, client: &Link) -> Still {
         loop {
             self.said.notified().await;
             let mut gone: Option<Instant> = None;
@@ -384,10 +498,14 @@ impl Talk {
                 if is_there() {
                     gone = None;
                 } else if gone.get_or_insert_with(Instant::now).elapsed() >= long {
-                    return;
+                    return Still::Owner;
+                }
+                let has = client.heard();
+                if has == Heard::Gone {
+                    return Still::Client;
                 }
                 let (waits, since) = *self.last.lock();
-                if gone.is_none() && !waits && since.elapsed() > WHOLE {
+                if gone.is_none() && !waits && since.elapsed() > WHOLE && has == Heard::All {
                     break;
                 }
             }
@@ -453,7 +571,7 @@ impl Member {
         let hop = Hop { product: PRODUCT.into(), tenant: resume.database().into(), client: resume.peer(), sni: None, hops };
         let offered = async {
             let mut owner = splice::connect(node, &self.signer, &hop).await?;
-            self.seal.send(resume, node, &mut owner).await?;
+            self.seal.send(resume, &self.cluster.config().advertise_url, node, &mut owner).await?;
             wanted(&mut owner).await?;
             Ok::<_, std::io::Error>(owner)
         };
@@ -569,12 +687,12 @@ mod tests {
         let take = async |by: &Seal, me: &str, db: &str| {
             let (mut from, mut to) = tokio::io::duplex(1 << 16);
             let from_seal = Seal::new(secret);
-            let (sent, got) = tokio::join!(from_seal.send(&resume, "http://b", &mut from), by.receive(me, db, &mut to));
+            let (sent, got) = tokio::join!(from_seal.send(&resume, "http://a", "http://b", &mut from), by.receive(me, db, &mut to));
             sent.unwrap();
             got.map_err(|e| e.kind())
         };
         let b = Seal::new(secret);
-        assert_eq!(take(&b, "http://b", "my-1").await.unwrap(), resume);
+        assert_eq!(take(&b, "http://b", "my-1").await.unwrap(), ("http://a".to_string(), resume.clone()));
         assert_eq!(take(&b, "http://c", "my-1").await.unwrap_err(), no, "another node");
         assert_eq!(take(&b, "http://b", "my-2").await.unwrap_err(), no, "another database");
         assert_eq!(take(&Seal::new(b"another secret"), "http://b", "my-1").await.unwrap_err(), no);
@@ -585,14 +703,16 @@ mod tests {
                 let (mut from, mut at) = tokio::io::duplex(1 << 16);
                 let number = [7; 16];
                 at.write_all(&number).await.unwrap();
-                Seal::new(secret).send(&resume, "http://b", &mut from).await.unwrap();
+                Seal::new(secret).send(&resume, "http://a", "http://b", &mut from).await.unwrap();
                 drop(from);
                 at.read_to_end(&mut heard).await.unwrap();
-                let real = Seal::message(&number, "http://b", "my-1", &heard[32..]);
+                // (After the number and the sender's name.)
+                let rest = 32 + 2 + "http://a".len();
+                let real = Seal::message(&number, "http://a", "http://b", "my-1", &heard[rest..]);
                 assert!(hmac::verify(&b.0, &real, &heard[..32]).is_ok(), "that was a good one");
                 if changed {
                     *heard.last_mut().unwrap() ^= 1;
-                    assert!(hmac::verify(&b.0, &Seal::message(&number, "http://b", "my-1", &heard[32..]), &heard[..32]).is_err());
+                    assert!(hmac::verify(&b.0, &Seal::message(&number, "http://a", "http://b", "my-1", &heard[rest..]), &heard[..32]).is_err());
                 }
             }
             let (mut from, mut to) = tokio::io::duplex(1 << 16);
@@ -610,11 +730,68 @@ mod tests {
     async fn an_answer_is_awaited_only_from_a_node_that_is_there() {
         let long = Duration::from_secs(1);
         let there = std::sync::atomic::AtomicBool::new(true);
-        let talk = Talk::new();
-        let ended = talk.stands_still(|| there.load(SeqCst), long);
+        let (talk, link) = (Talk::new(), Link::default());
+        let ended = talk.stands_still(|| there.load(SeqCst), long, &link);
         tokio::pin!(ended);
         assert!(tokio::time::timeout(LOOK * 2, &mut ended).await.is_err(), "a long statement is no reason");
         there.store(false, SeqCst);
-        tokio::time::timeout(LOOK * 3 + long, ended).await.expect("nobody tells the client");
+        assert_eq!(tokio::time::timeout(LOOK * 3 + long, ended).await.expect("nobody tells the client"), Still::Owner);
+    }
+
+    /// The owner can't see that a client of this node is gone: this one has to end its connection.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_is_on_its_way_only_to_a_client_that_is_there() {
+        let heard = Arc::new(Mutex::new(Heard::Waiting));
+        let (its, looks) = (heard.clone(), Arc::new(AtomicUsize::new(0)));
+        let counted = looks.clone();
+        let link = Link::new(move || {
+            counted.fetch_add(1, SeqCst);
+            *its.lock()
+        });
+        let talk = Talk::new();
+        talk.says(false);
+        let ended = talk.stands_still(|| true, Duration::from_secs(1), &link);
+        tokio::pin!(ended);
+        // (`Instant::now` isn't tokio's here: it stands still, so what is awaited is awaited for good.)
+        assert!(tokio::time::timeout(LOOK * 100, &mut ended).await.is_err(), "it reads slowly");
+        *heard.lock() = Heard::Gone;
+        assert_eq!(tokio::time::timeout(LOOK * 2, ended).await.expect("its locks stay"), Still::Client);
+        assert!(looks.load(SeqCst) > 90);
+    }
+
+    /// Who came by a node that is gone has left. One that is missed for a moment is no reason, and there is one
+    /// watch for each node, for as long as somebody came by it.
+    #[tokio::test]
+    async fn who_came_by_a_node_that_is_gone_has_left() {
+        let there = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let entries = Entries::default();
+        let of = |long| {
+            let there = there.clone();
+            entries.of("http://a", move |_| there.load(SeqCst), long)
+        };
+        let ((mut far, near), (_other, slow)) = (tokio::io::duplex(64), tokio::io::duplex(8));
+        let mut by = By::new(near, of(LOOK));
+        // One that is in the middle of an answer nobody takes.
+        let mut by_too = By::new(slow, of(LOOK));
+        assert_eq!(entries.0.lock().len(), 1);
+        let answers = tokio::spawn(async move { by_too.write_all(&[0; 64]).await.map_err(|e| e.kind()) });
+        far.write_all(b"here").await.unwrap();
+        by.read_exact(&mut [0; 4]).await.unwrap();
+        there.store(false, SeqCst);
+        assert!(tokio::time::timeout(LOOK + LOOK / 2, by.read(&mut [0; 9])).await.is_err());
+        there.store(true, SeqCst);
+        assert!(tokio::time::timeout(LOOK * 2, by.read(&mut [0; 9])).await.is_err());
+        there.store(false, SeqCst);
+        assert_eq!(tokio::time::timeout(LOOK * 4, by.read(&mut [0; 9])).await.expect("it is waited for").unwrap(), 0);
+        assert!(by.write(b"x").await.is_err());
+        assert_eq!(answers.await.unwrap(), Err(std::io::ErrorKind::BrokenPipe));
+        // It is back, and somebody comes by it.
+        there.store(true, SeqCst);
+        let mut again = By::new(tokio::io::duplex(64).0, of(LOOK));
+        assert!(again.write(b"x").await.is_err_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe), "that is the other end's, which is gone");
+        assert_eq!(entries.0.lock().len(), 1);
+        drop((again, by));
+        tokio::time::sleep(LOOK * 2).await;
+        assert!(entries.0.lock().is_empty());
     }
 }

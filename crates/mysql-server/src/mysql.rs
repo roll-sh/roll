@@ -38,7 +38,7 @@ impl engine::Engine for Mysql {
     type Database = Served;
 
     async fn open(&self, id: &str, connections: Arc<Connections>) -> anyhow::Result<Served> {
-        Served::open(self.store.clone(), self.work.clone(), format!("mysql/{id}"), connections, (self.directory)(id)).await
+        Served::open(self.store.clone(), self.work.clone(), format!("mysql/{id}"), connections, (self.directory)(id), false).await
     }
 
     async fn is_current(&self, _: &str, _: &Served) -> bool {
@@ -47,11 +47,12 @@ impl engine::Engine for Mysql {
 }
 
 impl Served {
-    /// Load a tenant of `store`, whose clients' connections here are `connections`.
-    pub async fn open(store: Arc<kv_store::Store>, work: Arc<mysql_engine::Work>, tenant: String, connections: Arc<Connections>, directory: Arc<dyn Directory>) -> anyhow::Result<Served> {
+    /// Load a tenant of `store`, whose clients' connections here are `connections`. `claim`: whoever had it may still
+    /// have it open.
+    pub async fn open(store: Arc<kv_store::Store>, work: Arc<mysql_engine::Work>, tenant: String, connections: Arc<Connections>, directory: Arc<dyn Directory>, claim: bool) -> anyhow::Result<Served> {
         let server = Arc::new(Others(connections));
         let options = Options { store, tenant, work, directory: Some(directory), sleepers: Some(server.clone()), room: Some(server) };
-        Ok(Served(mysql_engine::Engine::open(options).await?))
+        Ok(Served(mysql_engine::Engine::open_claiming(options, claim).await?))
     }
 }
 

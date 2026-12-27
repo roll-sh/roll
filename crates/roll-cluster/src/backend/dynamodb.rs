@@ -461,9 +461,9 @@ impl DynamoDb {
     }
 
     /// Take one key if it's free, ours, or its holder is gone. `Some(epoch)` if it's ours now.
-    /// Take `k` if we may: its epoch, and whether it was taken from a holder that never
-    /// released it (gone, or silent for a lease length).
-    fn acquire_one(&self, k: &str) -> Result<Option<(i64, bool)>> {
+    /// Take `k` if we may: its epoch, whether it was taken from a holder that never
+    /// released it (gone, or silent for a lease length), and whether there was no record of it.
+    fn acquire_one(&self, k: &str) -> Result<Option<(i64, bool, bool)>> {
         let inc = self.inc();
         let cur = self.get("lease", k)?;
         // (rvn read, new epoch, a silent holder whose hb the takeover checks)
@@ -473,7 +473,7 @@ impl DynamoDb {
                 let (holder, linc, epoch, free) = (get_s(l, "holder"), get_s(l, "inc"), get_n(l, "epoch"), get_b(l, "free"));
                 let ours = holder == self.id() && linc == inc;
                 if ours && !free {
-                    return Ok(Some((epoch, false)));
+                    return Ok(Some((epoch, false, false)));
                 }
                 let next = if ours { epoch } else { epoch + 1 };
                 let rvn = Some(get_s(l, "rvn"));
@@ -535,7 +535,7 @@ impl DynamoDb {
             Ok(Outcome::Done) => {
                 st.mine.insert(k.to_string(), epoch);
                 st.doubt.remove(k);
-                Ok(Some((epoch, took)))
+                Ok(Some((epoch, took, cur.is_none())))
             }
             Ok(Outcome::Refused) => Ok(None),
             Err(e) => {
@@ -687,7 +687,7 @@ impl Backend for DynamoDb {
                 let mut st = self.state.lock();
                 st.confirmed = Some(basis);
                 let leases = st.mine.iter().map(|(k, e)| (k.clone(), *e)).collect();
-                return Ok(Confirmed { leases, basis, taken_over: 0 });
+                return Ok(Confirmed { leases, basis, taken_over: 0, unheld: Vec::new() });
             }
             // Our node item changed under us: cleaned up, taken by another process, or another
             // node took one of our leases (gen).
@@ -703,7 +703,7 @@ impl Backend for DynamoDb {
                         (st.inc, st.generation, st.confirmed) = (new, 0, Some(basis));
                         st.mine.clear();
                         tracing::warn!(node = %self.id(), "this node's record was cleaned up while it was silent; registered again");
-                        return Ok(Confirmed { leases: Vec::new(), basis, taken_over: 0 });
+                        return Ok(Confirmed { leases: Vec::new(), basis, taken_over: 0, unheld: Vec::new() });
                     }
                 }
                 Some(item) if get_s(&item, "inc") != inc => return Err(Error::Superseded),
@@ -735,17 +735,20 @@ impl Backend for DynamoDb {
         // A lease is only as good as the renewal it rides on: past that renewal's validity,
         // taking one would make it look held while this node can't act on it.
         let Some(basis) = self.state.lock().confirmed.filter(|b| *b + t.lease_ttl > now) else {
-            return Ok(Confirmed { leases: Vec::new(), basis: now.saturating_sub(t.lease_ttl), taken_over: 0 });
+            return Ok(Confirmed { leases: Vec::new(), basis: now.saturating_sub(t.lease_ttl), taken_over: 0, unheld: Vec::new() });
         };
-        let (mut leases, mut taken_over) = (Vec::new(), 0);
+        let (mut leases, mut unheld, mut taken_over) = (Vec::new(), Vec::new(), 0);
         for k in keys {
             // On an error, what was won so far is adopted by the next renewal (it's in `mine`).
-            if let Some((e, took)) = self.acquire_one(k)? {
+            if let Some((e, took, new)) = self.acquire_one(k)? {
                 taken_over += usize::from(took);
+                if new {
+                    unheld.push(k.clone());
+                }
                 leases.push((k.clone(), e));
             }
         }
-        Ok(Confirmed { leases, basis, taken_over })
+        Ok(Confirmed { leases, basis, taken_over, unheld })
     }
 
     fn release(&self, leases: &[(String, i64)]) -> Result<()> {
