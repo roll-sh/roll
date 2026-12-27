@@ -31,7 +31,10 @@ impl Counted {
         let Some(room) = room else { return Ok(false) };
         let hold = self.0.get_or_insert_with(|| room());
         let has = hold.size();
-        let more = |hold: &mut Hold, n: usize| by.map_or_else(|| hold.grow(n), |g| (g.0)(hold, n));
+        let more = |hold: &mut Hold, n: usize| match by {
+            Some(g) => (g.0)(hold, n),
+            None => hold.grow(n),
+        };
         if bytes <= has {
             return Ok(false);
         }
