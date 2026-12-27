@@ -342,8 +342,16 @@ impl IndexInfo {
         self.user_ops.iter().find(|u| u.func == def.oid && u.name == shown)
     }
 
-    /// The commutator of an operator call: its oid and a call target for it.
+    /// The commutator of an operator call: its oid and a call target for it, under the call's collation.
     fn commutator(&self, def: &FuncDef) -> Option<(u32, Arc<FuncDef>)> {
+        let (oid, com) = self.bare_commutator(def)?;
+        Some((oid, match &def.coll {
+            Some(_) => Arc::new(FuncDef { coll: def.coll.clone(), ..(*com).clone() }),
+            None => com,
+        }))
+    }
+
+    fn bare_commutator(&self, def: &FuncDef) -> Option<(u32, Arc<FuncDef>)> {
         if let Some(u) = self.user_op(def) {
             return u.com.clone();
         }

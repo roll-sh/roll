@@ -1550,7 +1550,18 @@ fn index_body(
                 s.push_str(" NULLS FIRST");
             }
             if let Some(op) = excl.and_then(|o| o.get(n)) {
-                s.push_str(&format!(" WITH {op}"));
+                let ty = match &c.key {
+                    IndexKey::Column(i) => Some(t.columns[*i].ty.clone()),
+                    IndexKey::Expr(e) => crate::sql::ruleutils::stored_expr_type(ctx, t, e, Stored::Plain),
+                };
+                let cat = ctx.catalog();
+                let shown = match ty {
+                    Some(ty) if !cat.operators.is_empty() => {
+                        cat.exclusion_op_shown(cat.exclusion_operator(&ix.method, c.opclass, &ty, op).as_deref(), op, &ty, &ctx.search_path)
+                    }
+                    _ => op.clone(),
+                };
+                s.push_str(&format!(" WITH {shown}"));
             }
             s
         })
