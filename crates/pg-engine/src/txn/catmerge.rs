@@ -19,11 +19,12 @@
 //! While the transaction runs, its catalog moves on with the committed one at each statement and
 //! each lock (`advance`), as every backend's does (AcceptInvalidationMessages).
 
+use crate::catalog::acl::{AclItem, ObjAcl, based_options, new_owner_acl};
 use crate::catalog::{Catalog, Table, persist};
 use crate::error::{Error, Result, code};
 use bytes::Bytes;
 use serde_json::{Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub fn conflict() -> Error {
     Error::new(
@@ -39,6 +40,8 @@ pub fn conflict() -> Error {
 /// values. (It serialized all three catalogs whole, which `pg_restore -j` over thousands of
 /// tables paid for every index and constraint: 20x a serial restore.)
 pub fn merge(base: &Catalog, mine: &Catalog, cur: &Catalog) -> Result<Catalog> {
+    let apart = given_away(base, mine, cur);
+    let (base, mine, cur) = apart.as_ref().map_or((base, mine, cur), |[b, m, c]| (b, m, c));
     shared_apart(base, mine, cur)?;
     let mut out = cur.clone();
     // The header: scalars and lists (comments, ACLs, memberships, ...). Only the fields this
@@ -127,6 +130,7 @@ pub fn merge(base: &Catalog, mine: &Catalog, cur: &Catalog) -> Result<Catalog> {
         same_names(base, mine, cur, &changed, &persist::changed_record_keys_of(base, cur, NAMED))?;
     }
     class_order(mine, moved, &mut out);
+    grants_stand(base, mine, cur, &out)?;
     merge_comments(base, mine, &commented, &mut out);
     out.oids = mine.oids.clone();
     out.catalog_format = cur.catalog_format;
@@ -192,6 +196,8 @@ fn merge_record(base: &Catalog, mine: &Catalog, cur: &Catalog, out: &mut Catalog
 /// Whatever `merge` finds wrong has to be found here too: what came in is part of the new base, and the
 /// commit, merging from that, doesn't look at it again.
 pub fn advance(base: &Catalog, own: &Catalog, cur: &Catalog) -> Result<Catalog> {
+    let apart = given_away(base, own, cur);
+    let (base, own, cur) = apart.as_ref().map_or((base, own, cur), |[b, o, c]| (b, o, c));
     shared_apart(base, own, cur)?;
     let mut out = own.clone();
     // (What this transaction didn't write to is theirs, whole: it stays one with the current catalog's,
@@ -249,6 +255,7 @@ pub fn advance(base: &Catalog, own: &Catalog, cur: &Catalog) -> Result<Catalog> 
             merge_record(base, own, cur, &mut out, tag, oid)?;
         }
     }
+    grants_stand(base, own, cur, &out)?;
     merge_comments(base, own, &commented, &mut out);
     // (Tables both changed something of, under no lock that kept the other off. All this transaction
     // changed is gone through only then.)
@@ -259,6 +266,86 @@ pub fn advance(base: &Catalog, own: &Catalog, cur: &Catalog) -> Result<Catalog> 
     out.reindex_rels(own, &rels)?;
     check_names(&out);
     Ok(out)
+}
+
+/// An object's ACLs that differ between two catalogs, by (class, oid).
+fn acls_changed(a: &Catalog, b: &Catalog) -> BTreeSet<(u32, u32)> {
+    if a.acls.is(&b.acls) {
+        return BTreeSet::new();
+    }
+    // (Mostly alike, in one order: compared from both ends first.)
+    let front = a.acls.iter().zip(b.acls.iter()).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a.acls[front..], &b.acls[front..]);
+    let back = a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[..a.len() - back], &b[..b.len() - back]);
+    let by = |l: &[ObjAcl]| l.iter().map(|x| ((x.class, x.oid, x.sub), x.acl.clone())).collect::<BTreeMap<_, _>>();
+    let (a, b) = (by(a), by(b));
+    a.iter().filter(|(k, v)| b.get(k) != Some(v)).chain(b.iter().filter(|(k, v)| a.get(k) != Some(v))).map(|(k, _)| (k.0, k.1)).collect()
+}
+
+/// The three catalogs of a merge where one side gave an object to another owner whose rights the other changed: with that
+/// object's ACL as its new owner has it (aclnewowner), on every side. So a GRANT or REVOKE of the old owner's, made beside
+/// an ALTER ... OWNER TO, is as if it had come first. (An ACL says who granted: merged item by item, rights of the old
+/// owner's stayed, which the new one's REVOKE doesn't touch, and what was revoked came back.) None: nothing of the kind.
+fn given_away(base: &Catalog, mine: &Catalog, cur: &Catalog) -> Option<[Catalog; 3]> {
+    if mine.acls.is(&base.acls) && cur.acls.is(&base.acls) {
+        return None;
+    }
+    let mut sides: Option<[Catalog; 3]> = None;
+    for (class, oid) in acls_changed(base, mine).union(&acls_changed(base, cur)).copied() {
+        let Some([b, m, c]) = owners_of([base, mine, cur], class, oid) else { continue };
+        let to = if m != b { m } else { c };
+        if b == m && b == c {
+            continue;
+        }
+        for (side, from) in sides.get_or_insert_with(|| [base.clone(), mine.clone(), cur.clone()]).iter_mut().zip([b, m, c]) {
+            for a in side.acls.iter_mut().filter(|a| a.class == class && a.oid == oid) {
+                a.acl = new_owner_acl(&a.acl, from, to);
+            }
+        }
+    }
+    sides
+}
+
+/// The owner of an object on each of three sides (None: it isn't there on one, or has none).
+fn owners_of(sides: [&Catalog; 3], class: u32, oid: u32) -> Option<[u32; 3]> {
+    if class == crate::catalog::shdepend::DATABASE {
+        return crate::catalog::shared::SharedCatalog::owners_of(class, oid, sides.map(|c| (&c.databases, &c.tablespaces)));
+    }
+    let of = |c: &Catalog| c.acl_owner(class, oid, 0);
+    Some([of(sides[0])?, of(sides[1])?, of(sides[2])?])
+}
+
+/// No right is left whose grantor's grant option doesn't come from the owner, where both sides changed an object's ACL: one
+/// took the option back while the other granted by it, or each granted it to the other's grantor. (REVOKE and GRANT ask for
+/// that themselves: 2BP01, or CASCADE; 0LP01.) Not what a side has already.
+fn grants_stand(base: &Catalog, mine: &Catalog, cur: &Catalog, out: &Catalog) -> Result<()> {
+    if mine.acls.is(&base.acls) || cur.acls.is(&base.acls) {
+        return Ok(());
+    }
+    let lost = |c: &Catalog, class: u32, oid: u32, owner: u32| -> BTreeMap<(i32, u32, u32), u32> {
+        let own: Vec<&ObjAcl> = c.acls.iter().filter(|a| a.class == class && a.oid == oid).collect();
+        let mut out = BTreeMap::new();
+        for a in &own {
+            // (A column's right may rest on the table's option.)
+            let all: Vec<&AclItem> = own.iter().filter(|x| x.sub == a.sub || x.sub == 0).flat_map(|x| &x.acl).collect();
+            let held = based_options(&all, owner);
+            let bare = a.acl.iter().map(|i| ((a.sub, i.grantee, i.grantor), i.privs & !held.get(&i.grantor).copied().unwrap_or(0)));
+            out.extend(bare.filter(|x| x.1 != 0));
+        }
+        out
+    };
+    for (class, oid) in acls_changed(base, mine).intersection(&acls_changed(base, cur)).copied() {
+        // (On every side the owner is the new one, to whom `given_away` has moved the ACLs. Asked for the old one's, a
+        // side had no right with a basis, and excused what the merge left without one.)
+        let Some([b, m, c]) = owners_of([base, mine, cur], class, oid) else { continue };
+        let owner = if m != b { m } else { c };
+        let had = [lost(mine, class, oid, owner), lost(cur, class, oid, owner)];
+        if lost(out, class, oid, owner).iter().any(|(k, p)| p & !had.iter().fold(0, |m, h| m | h.get(k).copied().unwrap_or(0)) != 0) {
+            return Err(conflict());
+        }
+    }
+    Ok(())
 }
 
 /// The cluster-wide catalogs others changed since `base`, which `mine` was made from, against what `mine`
@@ -398,7 +485,7 @@ pub fn recovered(
     // pointer, and would take one read again for another's change, whose statistics win.)
     let mut since = Vec::new();
     for (tag, oid, v) in was.unwrap_or_default() {
-        let old = v.as_deref().map(serde_json::from_slice::<Value>).transpose().map_err(|e| crate::error::internal(e.to_string()))?;
+        let old = persist::stored_json(tag, v.as_deref())?;
         if persist::record_json(cur, tag, oid)? != old {
             since.push((tag, oid, v));
         }

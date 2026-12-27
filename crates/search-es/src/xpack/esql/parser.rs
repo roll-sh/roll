@@ -3,6 +3,7 @@
 //! its source span (unnamed `EVAL`/`STATS` outputs are named by their source text, as in
 //! Elasticsearch) and every error located `line L:C` like Elasticsearch's.
 
+use super::memory::value_heap;
 use super::value::V;
 use crate::error::{EsError, EsResult};
 
@@ -340,18 +341,47 @@ pub struct Expr {
     pub end: usize,
     /// The tree's height: 1 for a leaf, one more than its tallest child otherwise.
     pub h: usize,
+    /// About what the tree holds, in bytes.
+    pub bytes: usize,
 }
 
 impl Expr {
     pub fn new(kind: ExprKind, start: usize, end: usize) -> Expr {
-        let below = match &kind {
-            ExprKind::Lit(_) | ExprKind::Col(_) | ExprKind::Star | ExprKind::Span(_) => 0,
-            ExprKind::Neg(e) | ExprKind::Not(e) | ExprKind::IsNull(e, _) | ExprKind::Like(e, ..) | ExprKind::Cast(e, _) => e.h,
-            ExprKind::Bin(_, l, r) => l.h.max(r.h),
-            ExprKind::In(e, list, _) => list.iter().map(|x| x.h).fold(e.h, usize::max),
-            ExprKind::Call(_, args) => args.iter().map(|x| x.h).max().unwrap_or(0),
+        let all = |es: &[Expr]| es.iter().fold((0, 0), |(h, bytes), e| (e.h.max(h), e.bytes + bytes));
+        let (below, held) = match &kind {
+            ExprKind::Lit(v) => (0, value_heap(v)),
+            ExprKind::Col(s) | ExprKind::Span(s) => (0, s.len()),
+            ExprKind::Star => (0, 0),
+            ExprKind::Neg(e) | ExprKind::Not(e) | ExprKind::IsNull(e, _) | ExprKind::Cast(e, _) => (e.h, e.bytes),
+            ExprKind::Like(e, pattern, ..) => (e.h, e.bytes + pattern.len()),
+            ExprKind::Bin(_, l, r) => (l.h.max(r.h), l.bytes + r.bytes),
+            ExprKind::In(e, list, _) => {
+                let (h, bytes) = all(list);
+                (e.h.max(h), e.bytes + bytes)
+            }
+            ExprKind::Call(name, args) => {
+                let (h, bytes) = all(args);
+                (h, name.len() + bytes)
+            }
         };
-        Expr { kind, start, end, h: below + 1 }
+        Expr { kind, start, end, h: below + 1, bytes: size_of::<Expr>() + held }
+    }
+}
+
+/// What a statement repeats as it's parsed: an operand that stands in several conditions, a
+/// parameter used more than once.
+#[derive(Default)]
+pub struct Copied(usize);
+
+impl Copied {
+    /// The most of it, in bytes (roll's own).
+    pub const MAX: usize = 16 << 20;
+
+    /// Counts `bytes` more: false once they're past [`Copied::MAX`].
+    #[must_use]
+    pub fn take(&mut self, bytes: usize) -> bool {
+        self.0 = self.0.saturating_add(bytes);
+        self.0 <= Copied::MAX
     }
 }
 
@@ -545,6 +575,9 @@ struct P<'a> {
     named: &'a [(String, V)],
     /// `FROM` subqueries around the command being parsed.
     subqueries: usize,
+    /// Nesting of the expression being parsed ([`P::nest`]).
+    depth: usize,
+    copied: Copied,
 }
 
 /// `ExpressionBuilder.MAX_EXPRESSION_DEPTH` (and `EsqlParser`'s pre-scan). Parsing recurses
@@ -584,7 +617,16 @@ fn kw(t: &Tok, k: &str) -> bool {
     matches!(t, Tok::Ident(s) if s.eq_ignore_ascii_case(k))
 }
 
+pub(super) fn copies_too_much(src: &str, at: usize) -> EsError {
+    parse_error(src, at, &format!("ES|QL statement repeats more than [{}] bytes of its expressions and parameters", Copied::MAX))
+}
+
 impl<'a> P<'a> {
+    /// Counts a copy of `bytes` for what stands at `at`.
+    fn copy(&mut self, bytes: usize, at: usize) -> EsResult<()> {
+        if self.copied.take(bytes) { Ok(()) } else { Err(copies_too_much(self.src, at)) }
+    }
+
     /// `e`, unless its tree is taller than Elasticsearch allows (each chained operator is a
     /// level: `a + b + c` is as tall as it is long).
     fn tall(&self, e: Expr) -> EsResult<Expr> {
@@ -594,11 +636,16 @@ impl<'a> P<'a> {
         Ok(e)
     }
 
-    /// Parses one nesting level deeper (on a fresh stack segment when this one runs low; the
-    /// pre-scan bounds how deep).
+    /// Parses one nesting level deeper (on a fresh stack segment when this one runs low), and no
+    /// deeper than an operand inside as many parentheses as the pre-scan lets through.
     fn nest(&mut self, f: impl FnOnce(&mut Self) -> EsResult<Expr>) -> EsResult<Expr> {
-        let e = crate::stack::maybe_grow(|| f(self))?;
-        self.tall(e)
+        if self.depth > MAX_EXPRESSION_DEPTH {
+            return Err(too_deep_at(self.src, self.peek().start));
+        }
+        self.depth += 1;
+        let e = crate::stack::maybe_grow(|| f(self));
+        self.depth -= 1;
+        self.tall(e?)
     }
 
     fn peek(&self) -> &Token {
@@ -1267,12 +1314,16 @@ impl<'a> P<'a> {
                 let p = match t.tok {
                     Tok::Str(p) => p,
                     Tok::Param(ref name) if !name.is_empty() => {
+                        let (params, named) = (self.params, self.named);
                         let v = match name.parse::<usize>() {
-                            Ok(n) => n.checked_sub(1).and_then(|i| self.params.get(i)).cloned(),
-                            Err(_) => self.named.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()),
+                            Ok(n) => n.checked_sub(1).and_then(|i| params.get(i)),
+                            Err(_) => named.iter().find(|(k, _)| k == name).map(|(_, v)| v),
                         };
                         match v {
-                            Some(V::Str(p)) => p,
+                            Some(V::Str(p)) => {
+                                self.copy(p.len(), t.start)?;
+                                p.clone()
+                            }
                             Some(other) => {
                                 let ty = match other {
                                     V::Null => "null",
@@ -1299,11 +1350,10 @@ impl<'a> P<'a> {
                 end = self.peek().end;
                 self.expect_op(")")?;
             }
-            let mut it = pats.into_iter();
-            let (p, _) = it.next().expect("one pattern");
-            let mut e = Expr::new(ExprKind::Like(Box::new(l.clone()), p, rlike, false), start, end);
-            for (p, _) in it {
-                let next = Expr::new(ExprKind::Like(Box::new(l.clone()), p, rlike, false), start, end);
+            self.copy(l.bytes.saturating_mul(pats.len() - 1), start)?;
+            let mut likes = std::iter::repeat_n(l, pats.len()).zip(pats).map(|(l, (p, _))| Expr::new(ExprKind::Like(Box::new(l), p, rlike, false), start, end));
+            let mut e = likes.next().expect("one pattern");
+            for next in likes {
                 e = self.tall(Expr::new(ExprKind::Bin(BinOp::Or, Box::new(e), Box::new(next)), start, end))?;
             }
             if neg {
@@ -1498,11 +1548,12 @@ impl<'a> P<'a> {
             Tok::Param(name) => {
                 self.bump();
                 // `parse_with` numbered every anonymous `?` it could resolve.
+                let (params, named) = (self.params, self.named);
                 let v = if name.is_empty() {
                     return Err(parse_error(self.src, t.start, &format!("Not enough actual parameters {}", self.params.len())));
                 } else if let Ok(n) = name.parse::<usize>() {
-                    match n.checked_sub(1).and_then(|i| self.params.get(i)) {
-                        Some(v) => v.clone(),
+                    match n.checked_sub(1).and_then(|i| params.get(i)) {
+                        Some(v) => v,
                         None => {
                             let hint = match self.params.len() {
                                 0 => String::new(),
@@ -1513,12 +1564,13 @@ impl<'a> P<'a> {
                         }
                     }
                 } else {
-                    match self.named.iter().find(|(k, _)| k == name) {
-                        Some((_, v)) => v.clone(),
+                    match named.iter().find(|(k, _)| k == name) {
+                        Some((_, v)) => v,
                         None => return Err(parse_error(self.src, t.start, &format!("Unknown query parameter [{name}]"))),
                     }
                 };
-                Ok(lit(v))
+                self.copy(value_heap(v), t.start)?;
+                Ok(lit(v.clone()))
             }
             Tok::Op("(") => {
                 self.bump();
@@ -1660,6 +1712,7 @@ fn parse_tokens(src: &str, all: &[(Option<String>, Param)]) -> EsResult<Query> {
         });
     }
     let named_values: Vec<(String, V)> = all.iter().filter_map(|(k, p)| Some((k.clone()?, if let Param::Value(v) = p { v.clone() } else { V::Null }))).collect();
+    let mut copied = Copied::default();
     for t in toks.iter_mut() {
         let Tok::Param(name) = &t.tok else { continue };
         let double = src.as_bytes().get(t.start + 1) == Some(&b'?');
@@ -1678,6 +1731,12 @@ fn parse_tokens(src: &str, all: &[(Option<String>, Param)]) -> EsResult<Query> {
             }
             continue;
         };
+        if let Param::Identifier(id) | Param::Pattern(id) | Param::Value(V::Str(id)) = &entry.1
+            && (double || !matches!(entry.1, Param::Value(_)))
+            && !copied.take(id.len())
+        {
+            return Err(copies_too_much(src, t.start));
+        }
         match &entry.1 {
             Param::Identifier(id) => t.tok = Tok::Quoted(id.clone()),
             Param::Pattern(pat) => t.tok = Tok::Ident(pat.clone()),
@@ -1688,7 +1747,7 @@ fn parse_tokens(src: &str, all: &[(Option<String>, Param)]) -> EsResult<Query> {
     let named = named_values;
     let params = &positional[..];
     let named = &named[..];
-    let mut p = P { src, toks, i: 0, params, named, subqueries: 0 };
+    let mut p = P { src, toks, i: 0, params, named, subqueries: 0, depth: 0, copied };
     let mut settings = Settings::default();
     // Settings are validated once the whole query parses (syntax errors come first).
     let mut sets: Vec<(usize, String, SetValue)> = Vec::new();

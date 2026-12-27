@@ -1,18 +1,20 @@
 /**
- * Client for roll code's feed and trending (`/v1/code/feed`, `/v1/code/trending`): what the people
- * a viewer follows did, what's moving in the repos they star, and the repositories and people
- * gaining attention fastest. The contract and the ranking are docs/code/feed.md; the types below
- * are its shapes. Change both together.
+ * Client for Explore (`/v1/code/feed`, `/v1/code/trending`): what the people a viewer follows did,
+ * what's moving in the repos they star, and the repositories and people gaining attention fastest.
+ * The contract is docs/code/http-api.md, "Explore" (change both together); the ranking is
+ * docs/code/feed.md.
  *
- * Trending is public and the same for everyone, so the server reads it anonymously
- * (`feed-server.ts`) and a signed-in browser reads it again as the viewer (`feed-data.ts`), for
- * what they starred and who they follow. The feed itself is a person's: only their browser asks.
+ * It has two places: a tab of a person's own Home (`/dashboard/explore`), read in their browser,
+ * and a public page (`/explore`) of trending alone, which the server reads anonymously
+ * (`feed-server.ts`).
  */
 
 import type { Owner, Repo } from "./code-api";
-import { call, callQuiet } from "./roll-api";
+import { appHref } from "./app-path";
+import { call } from "./roll-api";
+import { ago } from "./time";
 
-// ── shapes (docs/code/feed.md, "HTTP") ──
+// ── shapes ──
 
 export const WINDOWS = ["day", "week", "month"] as const;
 export type Window = (typeof WINDOWS)[number];
@@ -35,6 +37,8 @@ export interface Trending {
   items: TrendingRepo[];
   /** The main languages in this window's list, most repos first. */
   languages: string[];
+  /** Public repos made or active last, while there's little to rank: never shown as trending. */
+  recent: Repo[];
 }
 
 export interface TrendingPerson {
@@ -53,11 +57,11 @@ export interface TrendingPeople {
   items: TrendingPerson[];
 }
 
-export type FeedKind = "starred" | "created" | "opened" | "landed" | "followed" | "suggested";
+export type FeedKind = "starred" | "created" | "opened" | "landed" | "released" | "followed" | "suggested";
 
 /** Why an item is in this person's feed; `detail` is the person, repo, language or topic it names. */
 export interface FeedReason {
-  kind: "following" | "starred" | "contributed" | "similar" | "language" | "topic" | "trending";
+  kind: "following" | "starred" | "contributed" | "similar" | "language" | "topic" | "trending" | "recent";
   detail: string;
 }
 
@@ -66,13 +70,18 @@ export interface FeedItem {
   /** Unix seconds: the newest thing it rolls up. */
   at: number;
   kind: FeedKind;
-  /** Who did it; empty for a repo's own landings and for a suggestion. */
+  /** Who did it; empty for a repo's own day, a release and a suggestion. */
   actors: Owner[];
+  /** What it's about, three at most: `count` says how many there are. */
   repos: Repo[];
-  /** `followed`: who was followed. */
+  /** `followed`: who was, three at most. */
   owners: Owner[];
-  /** `opened`, `landed`: how many pull requests. */
+  /** `opened`: pull requests; `landed`: a person's changes, or a repo's pull requests; otherwise how many repos or people. */
   count: number;
+  /** `opened`, `landed`: the newest of them, three at most. */
+  changes: { number: number; title: string }[];
+  /** `released`. */
+  release: { tag: string; name: string } | null;
   reason: FeedReason;
 }
 
@@ -96,16 +105,17 @@ const enc = encodeURIComponent;
 export const trendingPath = (window: Window, language = "") => `/v1/code/trending?window=${window}${language ? `&language=${enc(language)}` : ""}`;
 export const trendingPeoplePath = (window: Window) => `/v1/code/trending/people?window=${window}`;
 
-/** As the viewer, quietly: a session that ended reads as nobody, never a prompt on a public page. */
-export const viewerFeed = {
-  trending: (window: Window, language = "") => callQuiet<Trending>(trendingPath(window, language)),
-  people: (window: Window) => callQuiet<TrendingPeople>(trendingPeoplePath(window)),
-  feed: (cursor?: string) => callQuiet<Feed>(`/v1/code/feed${cursor ? `?cursor=${enc(cursor)}` : ""}`),
-  suggestions: () => callQuiet<Suggestions>("/v1/code/feed/suggestions"),
-  hide: (what: { repo: string } | { owner: string }) => call<void>("POST", "/v1/code/feed/hide", what),
-};
+export const FEED_PATH = "/v1/code/feed";
+export const SUGGESTIONS_PATH = "/v1/code/feed/suggestions";
+/** The feed's page after `cursor`. */
+export const feedAfter = (cursor: string) => call<Feed>("GET", `${FEED_PATH}?cursor=${enc(cursor)}`);
+/** Not in this person's feed again. */
+export const hideFromFeed = (what: { repo: string } | { owner: string }) => call<void>("POST", `${FEED_PATH}/hide`, what);
 
-// ── the page (`/feed?tab=trending&window=month&language=Rust`) ──
+// ── the page (`/explore?tab=people&window=month`, `/dashboard/explore?tab=trending&language=Rust`) ──
+
+/** Where it's shown: the tab of a person's Home, or the page for everyone. */
+export type Place = "home" | "public";
 
 export type FeedTab = "for-you" | "trending" | "people";
 
@@ -120,27 +130,27 @@ export interface FeedView {
   language: string;
 }
 
-/** The tabs this viewer gets: the feed is a person's, so it's there only for someone signed in. */
-export const feedTabs = (signedIn: boolean): FeedTab[] => (signedIn ? ["for-you", "trending", "people"] : ["trending", "people"]);
+/** The views a place has: the feed is a person's, so it's only on their Home. */
+export const feedTabs = (place: Place): FeedTab[] => (place === "home" ? ["for-you", "trending", "people"] : ["trending", "people"]);
 
-/** The page's view from its query: the first tab the viewer has unless they asked for another of theirs. */
-export function readFeedView(search: { tab?: string; window?: string; language?: string }, signedIn: boolean): FeedView {
-  const tabs = feedTabs(signedIn);
+/** The view in an address: the place's first unless it asks for another it has. */
+export function readFeedView(search: { tab?: unknown; window?: unknown; language?: unknown }, place: Place): FeedView {
+  const tabs = feedTabs(place);
   return {
     tab: tabs.find((t) => t === search.tab) ?? tabs[0],
     window: WINDOWS.find((w) => w === search.window) ?? "week",
-    language: (search.language ?? "").trim(),
+    language: typeof search.language === "string" ? search.language.trim() : "",
   };
 }
 
-/** The page at a view; what's the default (the first tab, this week, every language) stays out of the address. */
-export function feedHref(v: FeedView, signedIn: boolean): string {
+/** A view's address; what's the default (the first view, this week, every language) stays out of it. */
+export function feedHref(v: FeedView, place: Place): string {
   const q = new URLSearchParams();
-  if (v.tab !== feedTabs(signedIn)[0]) q.set("tab", v.tab);
-  if (v.window !== "week") q.set("window", v.window);
+  if (v.tab !== feedTabs(place)[0]) q.set("tab", v.tab);
+  if (v.window !== "week" && v.tab !== "for-you") q.set("window", v.window);
   if (v.language && v.tab === "trending") q.set("language", v.language);
   const s = q.toString();
-  return `/feed${s ? `?${s}` : ""}`;
+  return `${place === "home" ? appHref("/explore") : "/explore"}${s ? `?${s}` : ""}`;
 }
 
 // ── an item, in words ──
@@ -159,30 +169,54 @@ export function names(people: Owner[]): string {
 const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString("en-US")} ${n === 1 ? one : many}`;
 
 /**
- * What happened, after who did it: "starred 3 repositories", "landed 4 pull requests in". The
- * sentence ends in the item's repo or person when `named` (one repo, one person), which the page
- * renders as a link.
+ * What happened, after who did it: "starred 3 repositories", "landed 4 changes in". The sentence
+ * ends in the item's repo or person when `named` (one repo, one person), which the page renders as
+ * a link. A suggestion's sentence is why it's there.
  */
 export function happened(item: FeedItem): { verb: string; named: boolean } {
-  const many = item.repos.length > 1;
+  const repos = (verb: string) => (item.count > 1 ? { verb: `${verb} ${plural(item.count, "repository", "repositories")}`, named: false } : { verb, named: true });
   switch (item.kind) {
     case "starred":
-      return many ? { verb: `starred ${plural(item.repos.length, "repository", "repositories")}`, named: false } : { verb: "starred", named: true };
+      return repos("starred");
     case "created":
-      return many ? { verb: `created ${plural(item.repos.length, "repository", "repositories")}`, named: false } : { verb: "created", named: true };
+      return repos("created");
     case "opened":
       return { verb: `opened ${plural(item.count, "pull request")} in`, named: true };
     case "landed":
       // A repo's own day (no actors) reads "4 pull requests landed in".
-      return item.actors.length ? { verb: `landed ${plural(item.count, "pull request")} in`, named: true } : { verb: `${plural(item.count, "pull request")} landed in`, named: true };
+      return { verb: item.actors.length ? `landed ${plural(item.count, "change")} in` : `${plural(item.count, "pull request")} landed in`, named: true };
+    case "released":
+      return { verb: "New release in", named: true };
     case "followed":
-      return item.owners.length > 1 ? { verb: `followed ${plural(item.owners.length, "person", "people")}`, named: false } : { verb: "followed", named: true };
+      return item.count > 1 ? { verb: `followed ${plural(item.count, "person", "people")}`, named: false } : { verb: "followed", named: true };
     case "suggested":
-      return { verb: "Suggested for you", named: false };
+      return { verb: reasonText(item.reason), named: false };
   }
 }
 
-/** Why it's here, as the page says it under the item. */
+/** When it happened. A person's landings are known by their day alone (UTC). */
+export function when(item: Pick<FeedItem, "kind" | "actors" | "at">, now: number): string {
+  if (item.kind !== "landed" || !item.actors.length) return ago(item.at, now);
+  const days = Math.max(0, Math.floor(now / 86_400) - Math.floor(item.at / 86_400));
+  return days === 0 ? "today" : days === 1 ? "yesterday" : `${days}d ago`;
+}
+
+/** Why it's in the feed, under it: nothing where the sentence says so already. */
+export function why(item: FeedItem): string | null {
+  const { kind, detail } = item.reason;
+  if (item.kind === "suggested" || (kind === "following" && item.actors.length)) return null;
+  // The line above just named it.
+  if (item.repos[0]?.full_name === detail && (kind === "starred" || kind === "contributed")) return kind === "starred" ? "You starred it" : "You land in it";
+  return reasonText(item.reason);
+}
+
+/** What "Not interested" keeps out: the repos it's about, or the people. */
+export const hides = (item: FeedItem): ({ repo: string } | { owner: string })[] => (item.kind === "followed" ? item.owners.map((o) => ({ owner: o.name })) : item.repos.map((r) => ({ repo: r.full_name })));
+
+/** A list and its next page as one, each thing once. */
+export const withPage = (feed: Feed, page: Feed): Feed => ({ ...page, items: [...feed.items, ...page.items.filter((i) => !feed.items.some((had) => had.id === i.id))] });
+
+/** A reason, in words. */
 export function reasonText(r: FeedReason): string {
   switch (r.kind) {
     case "following":
@@ -198,7 +232,9 @@ export function reasonText(r: FeedReason): string {
     case "topic":
       return `Because you star ${r.detail}`;
     case "trending":
-      return r.detail ? `Trending in ${r.detail}` : "Trending";
+      return "Trending this week";
+    case "recent":
+      return "Recently active on roll";
   }
 }
 

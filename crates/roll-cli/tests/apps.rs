@@ -224,7 +224,7 @@ async fn a_projects_owner_makes_its_services_and_databases() {
         resolvers.project_fn("apps", move |id: &str| Ok(a.store.service_any(id).ok().map(|(s, _)| s.project)));
         let a = apps.clone();
         resolvers.protected_fn("apps", move |id: &str, env: &str| a.env_protected(id, env));
-        resolvers.protected_whole("apps", move |id: &str| apps.service_protected(id));
+        resolvers.protected_whole_read("apps", move |id: &str| apps.read_service_protected(id));
         let config = roll_access::Config { locked: true, ..Default::default() };
         let access = roll_access::Access::open(&code_sql::Target::Sqlite(data.join("access.db")), Default::default(), config, resolvers).unwrap();
         let _ = access.people.set(Arc::new(Bo));

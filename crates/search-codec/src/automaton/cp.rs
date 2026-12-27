@@ -21,6 +21,8 @@ use std::collections::HashMap;
 use super::FxBuild;
 use super::dfa::TooComplex;
 use super::nfa::{MAX_CP, Nfa};
+use super::room::Meter;
+use super::steps::{self, MADE, MEMBER};
 
 /// A DFA over code points. State 0 is the start; an empty language has no states.
 #[derive(Clone, Debug, Default)]
@@ -30,16 +32,37 @@ pub(crate) struct CpDfa {
     pub(crate) trans: Vec<Vec<(u32, u32, u32)>>,
 }
 
+/// What one list in a growing list of lists takes besides its elements.
+const LIST: usize = 40;
+/// What one entry of a growing map from lists to states takes besides the list's elements.
+const ENTRY: usize = 72;
+
+/// What a state's `row` takes.
+fn row_bytes(row: &Vec<(u32, u32, u32)>) -> usize {
+    LIST + row.capacity() * std::mem::size_of::<(u32, u32, u32)>()
+}
+
 impl CpDfa {
     /// Subset construction over code point intervals under Lucene's work limit, to at most
     /// `max_states` states (what the caller's table has room for: the work limit lets a
-    /// deterministic chain grow as long as it is). The NFA must not carry raw byte transitions.
-    pub(crate) fn determinize(nfa: &Nfa, work_limit: u32, max_states: usize) -> Result<CpDfa, TooComplex> {
+    /// deterministic chain grow as long as it is) and what `meter` has room for. The NFA must
+    /// not carry raw byte transitions.
+    pub(crate) fn determinize(nfa: &Nfa, work_limit: u32, max_states: usize, meter: &mut Meter) -> Result<CpDfa, TooComplex> {
         if nfa.states.is_empty() {
             return Ok(CpDfa::default());
         }
         debug_assert!(nfa.states.iter().all(|s| s.bytes.is_empty()));
         let n = nfa.states.len();
+        let too_complex = || TooComplex {
+            states: n,
+            transitions: nfa.states.iter().map(|s| s.ranges.len()).sum(),
+            limit: work_limit,
+        };
+        // What only the construction needs: `entered` and `mark`, then the sets.
+        let mut scratch = n * 5;
+        if !steps::take((n + nfa.edges()) * MADE) || !meter.take(scratch) {
+            return Err(too_complex());
+        }
         let mut entered = vec![false; n];
         entered[nfa.start as usize] = true;
         for st in &nfa.states {
@@ -47,11 +70,6 @@ impl CpDfa {
                 entered[to as usize] = true;
             }
         }
-        let too_complex = || TooComplex {
-            states: n,
-            transitions: nfa.states.iter().map(|s| s.ranges.len()).sum(),
-            limit: work_limit,
-        };
         let effort_limit = work_limit as u64 * 10;
         let mut effort = 0u64;
         let mut deterministic = true;
@@ -70,6 +88,7 @@ impl CpDfa {
 
         let mut ranges: Vec<(u32, u32, u32)> = Vec::new();
         let mut points: Vec<u32> = Vec::new();
+        let mut open: Vec<(u32, u32, u32)> = Vec::new();
         let mut targets: Vec<u32> = Vec::new();
         let mut next = 0usize;
         while next < sets.len() {
@@ -90,14 +109,26 @@ impl CpDfa {
                     points.push(r.1.saturating_add(1));
                 }
             }
+            if !steps::take(MADE + set.len() * MEMBER + ranges.len()) {
+                return Err(too_complex());
+            }
             points.sort_unstable();
             points.dedup();
+            ranges.sort_unstable();
+            open.clear();
+            let mut ahead = ranges.iter().copied().peekable();
             let mut row: Vec<(u32, u32, u32)> = Vec::new();
             for w in points.windows(2) {
                 let (lo, hi) = (w[0], w[1] - 1);
+                // The ranges `lo` is in. Each ends where another point starts, so all of them
+                // reach `hi`.
+                open.retain(|r| lo <= r.1);
+                while let Some(r) = ahead.next_if(|r| r.0 <= lo) {
+                    open.push(r);
+                }
                 targets.clear();
-                for &(a, b, to) in &ranges {
-                    if a <= lo && hi <= b && mark[to as usize] != stamp {
+                for &(_, _, to) in &open {
+                    if mark[to as usize] != stamp {
                         mark[to as usize] = stamp;
                         targets.push(to);
                     }
@@ -108,10 +139,16 @@ impl CpDfa {
                 }
                 close(nfa, &mut targets, &mut mark, stamp);
                 stamp += 1;
+                if !steps::take(MADE + open.len() + targets.len() * MEMBER) {
+                    return Err(too_complex());
+                }
                 let id = match ids.get(&targets) {
                     Some(&id) => id,
                     None => {
-                        if sets.len() >= max_states {
+                        // The set is kept twice: to look it up, and to go through it.
+                        let set = 2 * targets.len() * std::mem::size_of::<u32>() + ENTRY + LIST;
+                        scratch += set;
+                        if sets.len() >= max_states || !meter.take(set) {
                             return Err(too_complex());
                         }
                         let id = sets.len() as u32;
@@ -125,18 +162,32 @@ impl CpDfa {
                     _ => row.push((lo, hi, id)),
                 }
             }
+            if !meter.take(row_bytes(&row)) {
+                return Err(too_complex());
+            }
             out.trans.push(row);
             sets[next] = set;
             next += 1;
         }
-        out.remove_dead();
+        drop((ids, sets, mark, entered));
+        meter.free(scratch);
+        if !out.remove_dead(meter) {
+            return Err(too_complex());
+        }
         Ok(out)
     }
 
     /// Drops states that cannot reach acceptance (and every transition to them); an automaton
-    /// whose start is dead becomes the empty one.
-    fn remove_dead(&mut self) {
+    /// whose start is dead becomes the empty one. False when `meter` has no room for that.
+    fn remove_dead(&mut self, meter: &mut Meter) -> bool {
         let n = self.accept.len();
+        // Every transition the other way round, and the states that are left once more.
+        let edges: usize = self.trans.iter().map(Vec::len).sum();
+        let scratch = n * 2 * LIST + edges * (2 * std::mem::size_of::<u32>() + std::mem::size_of::<(u32, u32, u32)>());
+        if !meter.take(scratch) {
+            return false;
+        }
+        meter.free(scratch);
         let mut rev: Vec<Vec<u32>> = vec![Vec::new(); n];
         for (s, row) in self.trans.iter().enumerate() {
             for &(_, _, t) in row {
@@ -154,10 +205,10 @@ impl CpDfa {
         }
         if n == 0 || !live[0] {
             *self = CpDfa::default();
-            return;
+            return true;
         }
         if live.iter().all(|&l| l) {
-            return;
+            return true;
         }
         // Renumber the live states (keeping 0 first).
         let mut map = vec![u32::MAX; n];
@@ -182,6 +233,7 @@ impl CpDfa {
             }
         }
         *self = out;
+        true
     }
 
     pub(crate) fn is_empty_language(&self) -> bool {
@@ -189,8 +241,9 @@ impl CpDfa {
     }
 
     /// The product automaton (Lucene's `Operations.intersection`), or `None` once it would
-    /// exceed `max_states` states (products of independent automata multiply).
-    pub(crate) fn intersection(&self, other: &CpDfa, max_states: usize) -> Option<CpDfa> {
+    /// exceed `max_states` states (products of independent automata multiply) or what `meter`
+    /// has room for.
+    pub(crate) fn intersection(&self, other: &CpDfa, max_states: usize, meter: &mut Meter) -> Option<CpDfa> {
         if self.is_empty_language() || other.is_empty_language() {
             return Some(CpDfa::default());
         }
@@ -204,6 +257,9 @@ impl CpDfa {
             out.accept.push(self.accept[x as usize] && other.accept[y as usize]);
             let (ra, rb) = (&self.trans[x as usize], &other.trans[y as usize]);
             let mut row = Vec::new();
+            if !steps::take((1 + ra.len() + rb.len()) * MADE) {
+                return None;
+            }
             let (mut p, mut q) = (0, 0);
             while p < ra.len() && q < rb.len() {
                 let (a, b) = (ra[p], rb[q]);
@@ -224,16 +280,28 @@ impl CpDfa {
                     q += 1;
                 }
             }
+            // The pair is kept twice, as a determinized state's set is.
+            if !meter.take(row_bytes(&row) + ENTRY) {
+                return None;
+            }
             out.trans.push(row);
             i += 1;
         }
-        out.remove_dead();
-        Some(out)
+        meter.free(i * ENTRY);
+        drop((ids, pairs));
+        out.remove_dead(meter).then_some(out)
     }
 
-    /// Every code point string this automaton rejects (Lucene's `Operations.complement`).
-    pub(crate) fn complement(&self) -> CpDfa {
+    /// Every code point string this automaton rejects (Lucene's `Operations.complement`), or
+    /// `None` when `meter` has no room for it.
+    pub(crate) fn complement(&self, meter: &mut Meter) -> Option<CpDfa> {
         let n = self.accept.len();
+        // A range at most before each of a state's own and one after them, in a list that
+        // doubles as it grows.
+        let edges: usize = self.trans.iter().map(Vec::len).sum();
+        if !meter.take((n + 1) * (LIST + 4 * std::mem::size_of::<(u32, u32, u32)>()) + edges * 4 * std::mem::size_of::<(u32, u32, u32)>()) {
+            return None;
+        }
         let sink = n as u32;
         let mut out = CpDfa::default();
         for s in 0..n {
@@ -258,8 +326,7 @@ impl CpDfa {
         if n == 0 {
             out = CpDfa { accept: vec![true], trans: vec![vec![(0, MAX_CP, 0)]] };
         }
-        out.remove_dead();
-        out
+        out.remove_dead(meter).then_some(out)
     }
 
     /// Copies this automaton into `nfa`; accepting states get an epsilon to `end`. Returns the
@@ -398,8 +465,9 @@ mod tests {
             .collect();
         for _ in 0..300 {
             let (n1, n2) = (random_nfa(&mut rng), random_nfa(&mut rng));
-            let (d1, d2) = (CpDfa::determinize(&n1, 1 << 20, usize::MAX).unwrap(), CpDfa::determinize(&n2, 1 << 20, usize::MAX).unwrap());
-            let (both, not1) = (d1.intersection(&d2, usize::MAX).unwrap(), d1.complement());
+            let m = &mut Meter::default();
+            let (d1, d2) = (CpDfa::determinize(&n1, 1 << 20, usize::MAX, m).unwrap(), CpDfa::determinize(&n2, 1 << 20, usize::MAX, m).unwrap());
+            let (both, not1) = (d1.intersection(&d2, usize::MAX, m).unwrap(), d1.complement(m).unwrap());
             for w in &words {
                 let (a, b) = (n1.matches_str(w), n2.matches_str(w));
                 assert_eq!(run(&d1, w), a, "{w}");
@@ -411,6 +479,6 @@ mod tests {
                 assert!(row.windows(2).all(|w| w[0].1 < w[1].0));
             }
         }
-        assert!(CpDfa::default().complement().accept[0]);
+        assert!(CpDfa::default().complement(&mut Meter::default()).unwrap().accept[0]);
     }
 }

@@ -235,5 +235,6 @@ fn row(n: i64, at: i64) -> roll_access::store::AuditEvent {
         user: None,
         connection: None,
         rule: None,
+        outcome: None,
     }
 }

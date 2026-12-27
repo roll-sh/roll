@@ -1,6 +1,6 @@
 //! HTTP API for the dashboard and CLI, plus the internal WAL endpoint computes restore from.
 
-use crate::control::{Control, ControlError, ProxyRouter, SUPPORTED_VERSIONS};
+use crate::control::{Control, ControlError, ProxyRouter};
 use crate::history::Target;
 use crate::ids::now;
 use crate::store::{Branch, Endpoint, Project};
@@ -25,6 +25,7 @@ impl IntoResponse for ControlError {
             ControlError::Invalid(_) => StatusCode::BAD_REQUEST,
             ControlError::Conflict(_) => StatusCode::CONFLICT,
             ControlError::Forbidden(_) => StatusCode::FORBIDDEN,
+            ControlError::Elsewhere(_) => StatusCode::SERVICE_UNAVAILABLE,
             ControlError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         (status, Json(json!({ "error": self.to_string() }))).into_response()
@@ -57,8 +58,18 @@ pub fn router(control: Arc<Control>) -> Router {
         .route("/v1/endpoints/{id}/query", post(query))
         .route("/v1/endpoints/{id}/extensions", post(create_extension))
         .route("/v1/endpoints/{id}/slow-queries", get(slow_queries))
-        .route("/v1/endpoints/{id}/activity", get(activity));
+        .route("/v1/endpoints/{id}/activity", get(activity))
+        .layer(axum::middleware::from_fn_with_state(control.clone(), crate::cluster::route))
+        .layer(axum::middleware::from_fn_with_state(control.clone(), trial));
     public.route("/internal/wal/{branch}/{file}", get(internal_wal)).with_state(control)
+}
+
+/// [`crate::Config::trial`]: a 404 as rolld answers for a product that's off.
+async fn trial(State(c): State<AppState>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    match c.config.trial && person(req.extensions()) {
+        true => (StatusCode::NOT_FOUND, Json(json!({ "error": "roll postgres isn't available here yet", "product": "postgres" }))).into_response(),
+        false => next.run(req).await,
+    }
 }
 
 /// The proxy router for this control plane.
@@ -70,9 +81,9 @@ async fn health(State(c): State<AppState>) -> Json<Value> {
     Json(json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
-        "pg_versions": SUPPORTED_VERSIONS,
+        "pg_versions": c.versions(),
         "default_pg_version": c.config.default_pg_version,
-        "host_cpus": c.driver.host_cpus,
+        "host_cpus": c.driver.host_cpus(),
         "pricing": c.config.pricing,
         "proxy": format!("{}:{}", c.config.public_host, c.config.public_port),
         "storage": c.objects.description,

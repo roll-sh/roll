@@ -23,9 +23,9 @@ MIN_FREE_GB, MAX_GB = float(os.environ.get("FARM_MIN_FREE_GB", 0)), float(os.env
 PG_PORT, SHARDS = int(os.environ.get("FARM_PORT", 6000)), int(os.environ.get("FARM_SHARDS", 5))
 TURN, ENGINE_AGE, MAX_RSS_MB, MAX_DATA_MB = int(os.environ.get("FARM_TURN", 240)), 3600, 2600, 250
 # How often an area comes up. (The sets with one answer a build run once, see ONCE.)
-AREAS = {"everyday": 14, "classes": 4, "constructs": 5, "dml": 4, "passed": 3, "nested": 3, "equal": 3, "placed": 3, "deep": 4, "outer": 5, "items": 4, "joins": 3, "wide": 4, "ctes": 2, "images": 3, "kept": 4, "owners": 12, "keys": 6,
+AREAS = {"everyday": 14, "classes": 4, "constructs": 5, "dml": 4, "passed": 3, "nested": 3, "equal": 3, "placed": 3, "deep": 4, "outer": 5, "items": 4, "joins": 3, "wide": 4, "ctes": 2, "images": 3, "kept": 4, "counted": 4, "rings": 3, "owners": 12, "keys": 6,
          "types": 6, "nodes": 5, "ddl": 3, "beside": 4, "rights": 5, "unique": 1,
-         "writers": 3}
+         "writers": 3, "serializable": 3, "orders": 3}
 ONCE = ["policies"]  # (On machine 1, or where FARM_ONCE is set.)
 ENV = {**os.environ, "ICU_DATA": FARM + "/pg/icu/78.1", "LANG": "C", "PYTHONDONTWRITEBYTECODE": "1", "PATH": FARM + "/pg/bin:" + os.environ["PATH"],
        "RANDOM_QUERIES_PG": str(PG_PORT)}
@@ -188,10 +188,14 @@ def command(area, port, seed, secs, out):
     py = [sys.executable, "-u"]
     if area in ("joins", "wide"):
         return py + [TOOLS + "/random-joins.py", "--ports", f"{PG_PORT},{port}", f"{seed}-{seed + 999}", "--seconds", str(secs), "--shapes", area, "--n", "150", "--keep", out]
-    if area in ("kept", "owners", "keys"):
+    if area in ("kept", "owners", "keys", "rings"):
         return py + [f"{rq}/{area}.py", str(port), str(seed), str(secs), out]
     if area in ("ddl", "beside", "rights", "unique", "writers"):
         return py + [rs + "/run.py", str(port), area, str(seed), str(secs), out]
+    if area == "serializable":
+        return py + [TOOLS + "/serializable-stress.py", str(port), "--seed", str(seed), "--seconds", str(secs), "--sessions", "6", "--farm", out]
+    if area == "orders":
+        return py + [TOOLS + "/random-serializable.py", "--port", str(port), "--reference", str(PG_PORT), "--seed", str(seed), "--seconds", str(secs), "--farm", out]
     if area == "policies":
         return py + [rs + "/policies.py", str(port), out]
     return py + [rq + "/run.py", str(port), area, str(seed), str(secs), out]
@@ -239,9 +243,9 @@ def shard(k, once):
                 counts = {}
                 if not late and not stopping.is_set():
                     note("finds.jsonl", bucket="broke", area=area, seed=seed, shard=k, rc=p.returncode, log=text[-3000:])
-            # A turn that compared next to nothing finds nothing: that must be seen. (unique and writers have no 18.6 beside them.)
+            # A turn that compared next to nothing finds nothing: that must be seen. (unique, writers, serializable and orders have no 18.6 beside them.)
             c = counts.get("counts") or {}
-            asked, full = c.get("queries", 0) + c.get("pg-gone", 0), c.get("compared", 0 if area not in ("unique", "writers") else c.get("queries", 0))
+            asked, full = c.get("queries", 0) + c.get("pg-gone", 0), c.get("compared", 0 if area not in ("unique", "writers", "serializable", "orders") else c.get("queries", 0))
             short = bool(counts) and not stopping.is_set() and (not full or 2 * full < asked or "dead" in c)
             if short:
                 note("finds.jsonl", bucket="broke", area=area, seed=seed, shard=k, what="a turn that compared less than half of its queries", log=f"{full} of {asked}: {json.dumps(c)}\n{text[-2000:]}")

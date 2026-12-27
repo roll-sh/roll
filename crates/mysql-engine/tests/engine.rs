@@ -1698,8 +1698,12 @@ async fn a_database_that_takes_no_writes() {
     assert_eq!(had.run("BEGIN; INSERT INTO t VALUES (4, 4)").await, "ok 0\nok 1");
     assert_eq!(read.run("BEGIN; SELECT COUNT(*) FROM t").await, "ok 0\n3");
     c.run("CREATE TEMPORARY TABLE own (id INT)").await;
+    let mut none = s.connect(Some("test")).await;
+    assert_eq!(none.run("BEGIN; UPDATE t SET v = 9 WHERE id = 99").await, "ok 0\nok 0");
     s.engine.may_grow(false);
     s.engine.may_write(false);
+    assert!(none.run("UPDATE t SET v = 9 WHERE id = 1").await.starts_with("1290 "));
+    assert_eq!(none.run("ROLLBACK").await, "ok 0");
     for sql in [
         "INSERT INTO t VALUES (5, 5)", "REPLACE INTO t VALUES (1, 5)", "UPDATE t SET v = 0", "DELETE FROM t WHERE id = 1", "INSERT INTO w VALUES (6, 6)", "SELECT f()", "CREATE TABLE x (id INT)", "CREATE TABLE x SELECT * FROM t", "ALTER TABLE t ADD n INT", "TRUNCATE t",
         "DROP TABLE t", "RENAME TABLE t TO u", "CREATE INDEX v ON t (v)", "ALTER TABLE p TRUNCATE PARTITION p0", "DROP VIEW w", "CREATE DATABASE d", "DROP DATABASE test", "CREATE USER x", "GRANT SELECT ON test.* TO app", "CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW SET NEW.v = 1", "DROP FUNCTION f",
@@ -1714,8 +1718,80 @@ async fn a_database_that_takes_no_writes() {
     assert_eq!(had.run("UPDATE t SET v = 40 WHERE id = 4; COMMIT; SELECT v FROM t WHERE id = 4").await, "ok 1\nok 0\n40");
     assert!(had.run("DELETE FROM t WHERE id = 4").await.starts_with("1290 "));
     assert_eq!(c.run("INSERT INTO own VALUES (1), (2); SELECT COUNT(*) FROM own").await, "ok 2\n2");
+    // What it wrote to a temporary table, or meant to write and didn't, is no beginning.
+    for begins in ["INSERT INTO own VALUES (3)", "DELETE FROM own"] {
+        let said = c.run(&format!("BEGIN; {begins}; UPDATE t SET v = 9 WHERE id = 1")).await;
+        assert!(said.lines().last().unwrap().starts_with("1290 "), "{begins}: {said}");
+        assert_eq!(c.run("INSERT INTO own VALUES (4); COMMIT; SELECT v FROM t WHERE id = 1").await, "ok 1\nok 0\n1");
+    }
     s.engine.may_write(true);
     // (Its transaction would keep the table as it is.)
     assert_eq!(read.run("ROLLBACK").await, "ok 0");
     assert_eq!(c.run("INSERT INTO t VALUES (5, 5); ALTER TABLE t ADD n INT; DROP TABLE t; CREATE USER x").await, "ok 1\nok 0\nok 0\nok 0");
+}
+
+/// What a locking read with a LIMIT keeps from others: never more than what its narrowest condition finds, however the
+/// rows are ordered, and nothing of a queue that has no job left. How many 8.4.13 locks is the last number; fewer is as good.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_queue_locks_nobodys_rows() {
+    let s = Server::start().await;
+    let (mut c, mut other) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    c.run("CREATE TABLE j (id INT PRIMARY KEY, state VARCHAR(9), prio INT, run INT, note INT, KEY (state, prio), KEY (prio), KEY (run)); INSERT INTO j SELECT n, IF(n % 4 = 0, 'done', 'new'), n % 5, n * 3 % 31, n FROM (WITH RECURSIVE s AS (SELECT 1 n UNION ALL SELECT n + 1 FROM s WHERE n < 40) SELECT n FROM s) d; ANALYZE TABLE j").await;
+    // Jobs that were done leave deleted entries behind.
+    c.run("CREATE TABLE q (id INT PRIMARY KEY, state VARCHAR(9), KEY (state)); INSERT INTO q SELECT n, 'new' FROM (WITH RECURSIVE s AS (SELECT 1 n UNION ALL SELECT n + 1 FROM s WHERE n < 300) SELECT n FROM s) d; ANALYZE TABLE q; UPDATE q SET state = 'done'").await;
+    let mut wrong = String::new();
+    for level in ["REPEATABLE READ", "READ COMMITTED"] {
+        c.run(&format!("SET SESSION TRANSACTION ISOLATION LEVEL {level}")).await;
+        for (table, all, q, most) in [
+            ("j", 40, "WHERE state = 'none' ORDER BY id LIMIT 1", 0), ("j", 40, "WHERE state = 'none' ORDER BY run, id LIMIT 2", 0), ("j", 40, "WHERE prio BETWEEN 3 AND 1 ORDER BY id LIMIT 1", 0), ("j", 40, "WHERE prio BETWEEN 3 AND 1 ORDER BY run, id LIMIT 2", 0),
+            ("j", 40, "WHERE id <= 3 ORDER BY prio, id LIMIT 2", 3), ("j", 40, "WHERE id <= 3 ORDER BY prio DESC, id DESC LIMIT 2", 3), ("j", 40, "WHERE id <= 3 ORDER BY run, id LIMIT 1", 3), ("j", 40, "WHERE state = 'new' ORDER BY id LIMIT 1", 1), ("q", 300, "WHERE state = 'new' ORDER BY id LIMIT 1", 0),
+            ("q", 300, "WHERE state = 'done' ORDER BY id LIMIT 1", 1),
+        ] {
+            c.run(&format!("BEGIN; SELECT id FROM {table} {q} FOR UPDATE")).await;
+            let free = other.run(&format!("SELECT id FROM {table} FOR UPDATE SKIP LOCKED")).await.lines().count();
+            c.run("ROLLBACK").await;
+            if all - free > most {
+                wrong += &format!("{level}: {q}: {} locked, not {most}\n", all - free);
+            }
+        }
+        for (all, left, q, most) in [(300, 0, "UPDATE q SET state = 'mine' WHERE state = 'new' ORDER BY id LIMIT 1", 0), (300, 0, "DELETE FROM q WHERE state = 'new' ORDER BY id LIMIT 1", 0), (300, 0, "SELECT id FROM q WHERE state = 'new' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED", 0), (300, 1, "UPDATE q SET state = 'mine' WHERE state = 'new' ORDER BY id LIMIT 1", 1), (300, 3, "DELETE FROM q WHERE state = 'new' ORDER BY id LIMIT 1", 3)] {
+            c.run(&format!("UPDATE q SET state = 'new' WHERE id > {}", 300 - left)).await;
+            c.run(&format!("BEGIN; {q}")).await;
+            let free = other.run("SELECT id FROM q FOR UPDATE SKIP LOCKED").await.lines().count();
+            c.run("ROLLBACK; UPDATE q SET state = 'done'").await;
+            if all - free > most {
+                wrong += &format!("{level}: {left} left: {q}: {} locked, not {most}\n", all - free);
+            }
+        }
+        // A new job is kept out by the gap it would go into, and at READ COMMITTED not even by that.
+        c.run("BEGIN; SELECT id FROM q WHERE state = 'new' ORDER BY id LIMIT 1 FOR UPDATE").await;
+        for (state, kept) in [("new", true), ("later", true), ("aaa", false)] {
+            let said = other.run(&format!("SET innodb_lock_wait_timeout = 1; INSERT INTO q VALUES (1000, '{state}'); DELETE FROM q WHERE id = 1000")).await;
+            if said.contains("\n1205 ") != (kept && level == "REPEATABLE READ") {
+                wrong += &format!("{level}: a job that is '{state}': {said}\n");
+            }
+        }
+        c.run("ROLLBACK").await;
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// A number that a CAST can't hold is an error of whatever changes rows, wherever the CAST stands.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cast_out_of_range_ends_a_change() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE a (c0 BIGINT); INSERT INTO a VALUES (2147483647), (5); CREATE TABLE t (c3 DECIMAL(20,3)); INSERT INTO t VALUES (1), (2)").await;
+    let mut wrong = String::new();
+    for sql in [
+        "DELETE FROM t WHERE c3 = CAST(2147483647 AS DECIMAL(12,3))", "DELETE FROM t WHERE c3 = (SELECT MAX(CAST(c0 AS DECIMAL(12,3))) FROM a)", "DELETE FROM t WHERE c3 = ALL (SELECT CAST(c0 AS DECIMAL(12,3)) FROM a)", "DELETE FROM t WHERE c3 IN (SELECT CAST(c0 AS DECIMAL(12,3)) FROM a)",
+        "DELETE FROM t WHERE CAST(c3 * 9999999999 AS DECIMAL(12,3)) = 5", "UPDATE t SET c3 = CAST(2147483647 AS DECIMAL(12,3))", "INSERT INTO t SELECT CAST(c0 AS DECIMAL(12,3)) FROM a", "DELETE FROM t WHERE c3 = CAST(300 AS DECIMAL(2,0))", "DELETE FROM t WHERE c3 > ANY (SELECT CAST(c0 AS DECIMAL(12,3)) FROM a)",
+    ] {
+        let said = c.run(&format!("BEGIN; {sql}")).await;
+        c.run("ROLLBACK").await;
+        if !said.starts_with("ok 0\n1264 ") {
+            wrong += &format!("{sql}: {said}\n");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
 }

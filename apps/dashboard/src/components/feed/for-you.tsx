@@ -1,15 +1,16 @@
-import { GitMerge, GitPullRequest, Sparkles, Star, UserPlus, X, type LucideIcon } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { Compass, FolderGit2, GitMerge, GitPullRequest, Star, Tag, UserPlus, X, type LucideIcon } from "lucide-react";
+import { useState } from "react";
 import { Link } from "@/components/link";
 import { Portrait } from "@/components/repo/avatar";
-import { Connecting } from "@/components/loading";
+import { changeHref, releaseHref } from "@/components/repo/paths";
 import type { Owner, Repo } from "@/lib/code-api";
-import { happened, names, personReason, reasonText, viewerFeed, type Feed, type FeedItem, type FeedKind, type Suggestions } from "@/lib/feed-api";
-import { ago } from "@/lib/time";
+import { FEED_PATH, feedAfter, happened, hideFromFeed, hides, names, personReason, SUGGESTIONS_PATH, when, why, withPage, type Feed, type FeedItem, type FeedKind, type Suggestions } from "@/lib/feed-api";
+import { isNo, setKnown, useKnown } from "@/lib/known";
 import { noticeFailed } from "@/lib/notice";
-import { Faces, PersonRow, RailTitle, RepoCard } from "./shared";
+import { Faces, PersonRow, RailTitle, RepoRow, ROWS } from "./shared";
+import { FeedSkeleton } from "./trending";
 
-const KIND: Record<FeedKind, LucideIcon> = { starred: Star, created: Sparkles, opened: GitPullRequest, landed: GitMerge, followed: UserPlus, suggested: Sparkles };
+const KIND: Record<FeedKind, LucideIcon> = { starred: Star, created: FolderGit2, opened: GitPullRequest, landed: GitMerge, released: Tag, followed: UserPlus, suggested: Compass };
 
 const NAME = "font-medium text-fg outline-none hover:underline focus-visible:underline";
 
@@ -36,179 +37,179 @@ function Who({ people }: { people: Owner[] }) {
   );
 }
 
-/** One thing that happened: who and what in a line, what it's about under it, and why it's here. */
+/** What an item is about: the pull requests or the release by name, the repos, or the people. */
+function About({ item }: { item: FeedItem }) {
+  const repo: Repo | undefined = item.repos[0];
+  const row = "flex min-h-10 items-center gap-2.5 px-4 py-2 text-[13px] outline-none transition-colors duration-150 first:rounded-t-xl last:rounded-b-xl hover:bg-fg/[0.03] focus-visible:bg-fg/[0.05]";
+  if (repo && item.changes.length > 0) {
+    const Icon = KIND[item.kind];
+    return (
+      <div className={ROWS}>
+        {item.changes.map((c) => (
+          <Link key={c.number} href={changeHref(repo.full_name, c.number)} className={row}>
+            <Icon className="size-3.5 shrink-0 text-muted" strokeWidth={1.5} />
+            <span title={c.title} className="min-w-0 truncate">
+              {c.title}
+            </span>
+            <span className="shrink-0 font-mono text-[12px] text-subtle">#{c.number}</span>
+          </Link>
+        ))}
+      </div>
+    );
+  }
+  if (repo && item.release) {
+    return (
+      <div className={ROWS}>
+        <Link href={releaseHref(repo.full_name, item.release.tag)} className={row}>
+          <Tag className="size-3.5 shrink-0 text-muted" strokeWidth={1.5} />
+          <span className="min-w-0 truncate font-medium">{item.release.name || item.release.tag}</span>
+          {item.release.name && item.release.name !== item.release.tag && <span className="shrink-0 font-mono text-[12px] text-subtle">{item.release.tag}</span>}
+        </Link>
+      </div>
+    );
+  }
+  const shown = item.kind === "followed" ? item.owners.length : item.repos.length;
+  const several = item.kind !== "opened" && item.kind !== "landed";
+  return (
+    <>
+      <div className={ROWS}>
+        {item.repos.map((r) => (
+          <RepoRow key={r.id} repo={r} />
+        ))}
+        {item.owners.map((o) => (
+          <div key={o.name} className="px-4 py-3">
+            <PersonRow owner={o}>{o.bio}</PersonRow>
+          </div>
+        ))}
+      </div>
+      {several && item.count > shown && <p className="mt-2 text-[12px] text-subtle">and {item.count - shown} more</p>}
+    </>
+  );
+}
+
+/** One thing that happened: who and what in a line, what it's about under it, and why it's here when the line doesn't say. */
 function Item({ item, now, onHide }: { item: FeedItem; now: number; onHide: (item: FeedItem) => void }) {
   const { verb, named } = happened(item);
   const Icon = KIND[item.kind];
-  const repo: Repo | undefined = item.repos[0];
-  const target: Owner | undefined = item.owners[0];
-  // What "Not interested" stops: the repo it's about, or the person it's from.
-  const hides = item.kind === "followed" ? target?.name : repo?.full_name;
+  const target = item.kind === "followed" ? item.owners[0] : item.repos[0];
+  const reason = why(item);
   return (
     <li className="group/item relative flex gap-3.5 border-b border-line py-5">
-      <div className="flex w-9 shrink-0 justify-center pt-0.5">
+      <div className="flex w-9 shrink-0 items-start justify-center pt-0.5">
         {item.actors.length === 1 ? (
-          <Link href={`/${item.actors[0].name}`} className="rounded-full outline-none focus-visible:ring-2 focus-visible:ring-accent/70">
+          <Link href={`/${item.actors[0].name}`} aria-label={item.actors[0].display_name || item.actors[0].name} className="h-9 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-accent/70">
             <Portrait name={item.actors[0].name} size={36} org={item.actors[0].kind === "org"} />
           </Link>
         ) : item.actors.length > 1 ? (
-          <Faces people={item.actors.slice(0, 2)} size={21} />
+          <span className="pt-1.5">
+            <Faces people={item.actors.slice(0, 2)} size={21} />
+          </span>
         ) : (
-          <span className="grid size-9 place-items-center rounded-full border border-line bg-panel text-muted">
-            <Icon className="size-4" />
+          <span aria-hidden className="grid size-9 place-items-center rounded-full border border-line bg-panel text-muted">
+            <Icon className="size-4" strokeWidth={1.5} />
           </span>
         )}
       </div>
       <div className="min-w-0 flex-1">
-        <p className="pr-8 text-[13.5px] leading-relaxed text-muted">
+        <p className="pt-1.5 pr-8 text-[13.5px] leading-relaxed [overflow-wrap:anywhere] text-muted">
           <Who people={item.actors} /> {verb}{" "}
-          {named && item.kind === "followed" && target && (
-            <Link href={`/${target.name}`} className={NAME}>
-              {target.display_name || target.name}
+          {named && target && (
+            <Link href={`/${"full_name" in target ? target.full_name : target.name}`} className={NAME}>
+              {"full_name" in target ? target.full_name : target.display_name || target.name}
             </Link>
           )}
-          {named && item.kind !== "followed" && repo && (
-            <Link href={`/${repo.full_name}`} className={NAME}>
-              {repo.full_name}
-            </Link>
-          )}
-          {item.kind !== "suggested" && <span className="text-subtle"> · {ago(item.at, now)}</span>}
+          {item.kind !== "suggested" && <span className="whitespace-nowrap text-subtle"> · {when(item, now)}</span>}
         </p>
-        {item.kind === "followed" ? (
-          <div className="mt-3 space-y-3 rounded-xl border border-line bg-panel px-4 py-3.5">
-            {item.owners.map((o) => (
-              <PersonRow key={o.name} owner={o}>
-                {o.bio}
-              </PersonRow>
-            ))}
-          </div>
-        ) : (
-          <div className="mt-3 space-y-2">
-            {item.repos.map((r) => (
-              <RepoCard key={r.id} repo={r} />
-            ))}
-          </div>
-        )}
-        <p className="mt-2.5 text-[12px] text-subtle">{reasonText(item.reason)}</p>
+        <div className="mt-2.5">
+          <About item={item} />
+        </div>
+        {reason && <p className="mt-2.5 text-[12px] text-subtle">{reason}</p>}
       </div>
-      {hides && (
-        <button
-          type="button"
-          onClick={() => onHide(item)}
-          aria-label="Not interested"
-          title="Not interested"
-          className="absolute top-4 right-0 grid size-7 place-items-center rounded-md text-subtle opacity-0 outline-none transition-[opacity,background-color,color] duration-150 group-hover/item:opacity-100 hover:bg-fg/[0.06] hover:text-fg focus-visible:bg-fg/[0.06] focus-visible:text-fg focus-visible:opacity-100 max-md:opacity-100"
-        >
-          <X className="size-3.5" />
-        </button>
-      )}
+      <button
+        type="button"
+        onClick={() => onHide(item)}
+        aria-label="Not interested"
+        title="Not interested"
+        className="absolute top-5 right-0 grid size-7 place-items-center rounded-md text-subtle opacity-0 outline-none transition-[opacity,background-color,color] duration-150 group-hover/item:opacity-100 hover:bg-fg/[0.06] hover:text-fg focus-visible:bg-fg/[0.06] focus-visible:text-fg focus-visible:opacity-100 max-md:opacity-100"
+      >
+        <X className="size-3.5" />
+      </button>
     </li>
   );
 }
 
+const Note = ({ children }: { children: string }) => <p className="border-y border-line py-14 text-center text-[13.5px] text-balance text-muted">{children}</p>;
+
 /**
- * A person's feed: what the people they follow did, what's moving in the repos they star, and
- * what they might want next, ranked by the API (docs/code/feed.md) and read in their browser.
- * "Not interested" takes an item out at once and tells the API to keep it out.
+ * A person's feed: what the people they follow did, what's moving in the repos they star, and what
+ * they might want next, ranked by the API (docs/code/feed.md). "Not interested" takes an item out
+ * at once and tells the API to keep what it's about out.
  */
 export function ForYou({ now }: { now: number }) {
-  const [feed, setFeed] = useState<Feed | null>();
+  const first = useKnown<Feed>(FEED_PATH, { person: true });
+  // The pages read so far. Once there's a second one the list is its own: a new first page would move what's being read.
+  const [read, setRead] = useState<Feed | null>(null);
   const [more, setMore] = useState(false);
-  useEffect(() => {
-    let live = true;
-    viewerFeed.feed().then(
-      (f) => live && setFeed(f),
-      () => live && setFeed(null),
-    );
-    return () => {
-      live = false;
-    };
-  }, []);
+  const feed = read ?? first.value;
+  const change = (to: (f: Feed) => Feed) => {
+    setKnown<Feed>(FEED_PATH, to);
+    setRead((f) => f && to(f));
+  };
   const next = async () => {
     if (!feed?.next || more) return;
     setMore(true);
     try {
-      const page = await viewerFeed.feed(feed.next);
-      setFeed({ ...page, items: [...feed.items, ...page.items] });
-    } catch {
+      setRead(withPage(feed, await feedAfter(feed.next)));
+    } catch (e) {
       // The button stays: another press asks again.
+      noticeFailed("Couldn't load more", e);
     } finally {
       setMore(false);
     }
   };
-  const hide = useCallback((item: FeedItem) => {
-    let at = -1;
-    setFeed((f) => {
-      if (!f) return f;
-      at = f.items.findIndex((i) => i.id === item.id);
-      return { ...f, items: f.items.filter((i) => i.id !== item.id) };
-    });
-    const what = item.kind === "followed" ? item.owners[0] && { owner: item.owners[0].name } : item.repos[0] && { repo: item.repos[0].full_name };
+  const hide = (item: FeedItem) => {
+    const at = feed?.items.findIndex((i) => i.id === item.id) ?? 0;
+    change((f) => ({ ...f, items: f.items.filter((i) => i.id !== item.id) }));
     // A hide that didn't take puts the item back where it was, and says so.
-    if (what)
-      viewerFeed.hide(what).catch((e) => {
-        setFeed((f) => (f && !f.items.some((i) => i.id === item.id) ? { ...f, items: [...f.items.slice(0, Math.max(0, at)), item, ...f.items.slice(Math.max(0, at))] } : f));
-        noticeFailed("Couldn't hide it", e);
-      });
-  }, []);
+    Promise.all(hides(item).map(hideFromFeed)).catch((e) => {
+      change((f) => (f.items.some((i) => i.id === item.id) ? f : { ...f, items: [...f.items.slice(0, at), item, ...f.items.slice(at)] }));
+      noticeFailed("Couldn't hide it", e);
+    });
+  };
 
+  if (!feed) {
+    if (!first.error) return <FeedSkeleton label="Loading your feed…" />;
+    return <Note>{isNo(first.error) ? "A feed is a person's own. Sign in as yourself to see yours." : "Your feed can't be read right now."}</Note>;
+  }
   return (
-    <section>
-      <h1 className="text-[26px] leading-tight font-semibold tracking-[-0.045em]">For you</h1>
-      <p className="mt-1.5 text-[14px] text-muted">From the people you follow and the repositories you star.</p>
-      <div className="mt-6">
-        {feed === undefined ? (
-          <div className="border-t border-line pt-6">
-            <Connecting shape="lines" rows={4} label="Loading your feed…" />
-          </div>
-        ) : feed === null ? (
-          <p className="border-y border-line py-14 text-center text-[13.5px] text-muted">Your feed can&apos;t be read right now.</p>
-        ) : (
-          <>
-            {feed.cold && (
-              <p className="mb-1 rounded-xl border border-line bg-panel px-4 py-3 text-[13px] leading-relaxed text-muted">
-                Follow people and star repositories and this becomes yours. Until then, here&apos;s what&apos;s moving on roll.
-              </p>
-            )}
-            {feed.items.length === 0 ? (
-              <p className="border-y border-line py-14 text-center text-[13.5px] text-muted">Nothing new. It fills as the people you follow land, star and open pull requests.</p>
-            ) : (
-              <ul className="border-t border-line">
-                {feed.items.map((i) => (
-                  <Item key={i.id} item={i} now={now} onHide={hide} />
-                ))}
-              </ul>
-            )}
-            {feed.next && (
-              <button
-                type="button"
-                onClick={next}
-                disabled={more}
-                className="mt-5 flex h-9 w-full items-center justify-center rounded-lg border border-line text-[13px] text-muted outline-none transition-colors duration-150 hover:border-line-2 hover:text-fg focus-visible:ring-2 focus-visible:ring-accent/70 disabled:opacity-50"
-              >
-                {more ? <span className="shimmer">Loading…</span> : "Show more"}
-              </button>
-            )}
-          </>
-        )}
-      </div>
-    </section>
+    <>
+      {feed.cold && <p className="mb-5 rounded-xl border border-line bg-panel px-4 py-3 text-[13px] leading-relaxed text-muted">Follow people and star repositories to see what they do here. Until then, these are worth a look.</p>}
+      {feed.items.length === 0 ? (
+        <Note>Nothing new. It fills as the people you follow land, star and open pull requests.</Note>
+      ) : (
+        <ul className="border-t border-line">
+          {feed.items.map((i) => (
+            <Item key={i.id} item={i} now={now} onHide={hide} />
+          ))}
+        </ul>
+      )}
+      {feed.next && (
+        <button
+          type="button"
+          onClick={next}
+          disabled={more}
+          className="mt-5 flex h-9 w-full items-center justify-center rounded-lg border border-line text-[13px] text-muted outline-none transition-colors duration-150 hover:border-line-2 hover:text-fg focus-visible:ring-2 focus-visible:ring-accent/70 disabled:opacity-50"
+        >
+          {more ? <span className="shimmer">Loading…</span> : "Show more"}
+        </button>
+      )}
+    </>
   );
 }
 
-/** Who a person might follow next, in the side panel: read in their browser, and absent when there's nobody. */
+/** Who a person might follow next: nothing when there's nobody, or it can't be said. */
 export function SuggestedPeople() {
-  const [found, setFound] = useState<Suggestions | null>(null);
-  useEffect(() => {
-    let live = true;
-    viewerFeed.suggestions().then(
-      (s) => live && setFound(s),
-      () => undefined,
-    );
-    return () => {
-      live = false;
-    };
-  }, []);
+  const found = useKnown<Suggestions>(SUGGESTIONS_PATH, { person: true }).value;
   if (!found?.people.length) return null;
   return (
     <section>

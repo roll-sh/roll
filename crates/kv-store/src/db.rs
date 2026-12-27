@@ -377,6 +377,13 @@ impl Db {
         tenant.stores_now(history)
     }
 
+    /// How far back it is to go at most: what [`Db::stored_bytes`] counts ([`Tenant::keeps`]).
+    pub fn keeps(&self, history: Duration) {
+        if let Some(t) = self.0.tenant.lock().as_ref() {
+            t.keeps(history);
+        }
+    }
+
     /// Transactions open now: with none, the database may be closed.
     pub fn open_transactions(&self) -> usize {
         self.0.txs.lock().len()

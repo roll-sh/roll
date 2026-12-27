@@ -567,7 +567,7 @@ async fn an_account_has_what_its_plan_gives() {
     let usage = n.ok("GET", &format!("{all}/{a}/usage"), Value::Null).await;
     let is = json!({
         "plan": "free", "databases": 2, "max_databases": 2, "stored_bytes": had, "max_stored_bytes": 2_000_000,
-        "all_bytes": usage["account"]["all_bytes"], "max_all_bytes": 20_000_000, "stops_at_bytes": 40_000_000,
+        "all_bytes": usage["account"]["all_bytes"], "max_all_bytes": 20_000_000, "stops_at_bytes": 40_000_000, "stops_from_ms": null,
     });
     assert_eq!((&usage["account"], &usage["cost"]), (&is, &Value::Null));
     // The other one's too, which is opened only now.
@@ -757,13 +757,16 @@ async fn an_account_that_rewrites_without_end_is_stopped() {
     // And so does deleting one for good, while its being in the trash doesn't.
     fill(&b).await;
     n.ok("DELETE", &format!("{all}/{b}"), Value::Null).await;
-    // (One that wasn't used meanwhile hears of it within a minute.)
+    // (The other one may count a little less by now than when this one was refused.)
     sql(&a, "SELECT 1").await;
     c.usage.flush().await;
-    assert_eq!(sql(&a, rewrite).await.0, StatusCode::BAD_REQUEST);
+    let held = c.catalog.held("usr_a").unwrap();
+    assert!(held.all_bytes > 10_000_000, "{held:?}");
+    assert_eq!(n.call("POST", all, json!({ "name": "c" })).await.0, StatusCode::CONFLICT);
     let (status, no) = n.call("DELETE", &format!("{all}/{a}/trash"), Value::Null).await;
     assert_eq!((status, &no["code"]), (StatusCode::CONFLICT, &json!("not_deleted")));
     assert_eq!(n.call("DELETE", &format!("{all}/{b}/trash"), Value::Null).await.0, StatusCode::NO_CONTENT);
     assert_eq!(n.call("POST", &format!("{all}/{b}/undelete"), Value::Null).await.0, StatusCode::NOT_FOUND);
     assert_eq!(sql(&a, rewrite).await.0, StatusCode::OK, "{:?}", c.catalog.held("usr_a"));
+    n.ok("POST", all, json!({ "name": "c" })).await;
 }

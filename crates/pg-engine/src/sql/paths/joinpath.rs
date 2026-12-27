@@ -2405,7 +2405,8 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
         // nullable side (`u.x IS NULL`): what it reads goes up to the relations it requires,
         // as distribute_qual_to_rels adds its Vars with required_relids.)
         let full = (1u32 << self.leaves.len()) - 1;
-        if any_clause(&|c| (c.leaves | c.req) & !set != 0 || (c.on && !self.general && set != full)) {
+        // (One over an item alone that wasn't moved into it is checked at a join above it.)
+        if any_clause(&|c| (c.leaves | c.req) & !set != 0 || (c.on && !self.general && set != full) || c.leaves.is_power_of_two() && set == c.leaves && set != full) {
             return true;
         }
         // (generate_base_implied_equalities_no_const: an equivalence class's member Vars are
@@ -7741,7 +7742,7 @@ impl Search<'_, '_, '_> {
                     for q in &mut all {
                         *q = deepen_outer(q).expect("checked by shallow_param");
                     }
-                    let mut all = crate::sql::binder::optimize::order_scan_quals(all, extra, self.secured(), self.pl.ctx);
+                    let mut all = crate::sql::binder::optimize::order_scan_quals(all, extra, s.secured.is_some(), self.secured(), self.pl.ctx);
                     s.filter = Some(if all.len() == 1 {
                         all.pop().unwrap()
                     } else {
@@ -7808,7 +7809,7 @@ impl Search<'_, '_, '_> {
                         for q in &mut all {
                             *q = deepen_outer(q).expect("checked by shallow_param");
                         }
-                        let mut all = crate::sql::binder::optimize::order_scan_quals(all, extra, self.secured(), self.pl.ctx);
+                        let mut all = crate::sql::binder::optimize::order_scan_quals(all, extra, s.secured.is_some(), self.secured(), self.pl.ctx);
                         s.filter = Some(if all.len() == 1 {
                             all.pop().unwrap()
                         } else {
@@ -7842,6 +7843,7 @@ impl Search<'_, '_, '_> {
                         inh: inh.clone(),
                         alias: None,
                         pw: None,
+                        tree: None,
                     },
                     (l.off..l.off + l.ncols).collect(),
                 )
@@ -8176,12 +8178,15 @@ impl Search<'_, '_, '_> {
                 // (So is a clause moved into a parameterized join from above it: one needing
                 // relations outside the join, RINFO_IS_PUSHED_DOWN.)
                 // (A semi join's clauses are all join clauses: IS_OUTER_JOIN is false for it,
-                // create_nestloop_plan.)
+                // create_nestloop_plan. But a pseudoconstant one gates the join,
+                // get_gating_quals.)
                 let post_join = |c: usize| {
                     let cl = &self.clauses[c];
                     self.general
                         && *jt != Jt::Inner
-                        && !(self.semi_classes() && matches!(jt, Jt::Semi | Jt::RightSemi))
+                        && !(self.semi_classes()
+                            && matches!(jt, Jt::Semi | Jt::RightSemi)
+                            && !(cl.sj.is_none() && crate::sql::binder::optimize::pseudo_gate(&cl.expr)))
                         && (cl.sj.is_none() || self.others_semi(*jt, cl) || (cl.req | cl.leaves) & !p.set != 0)
                 };
                 // (What a clause checked here reads is a column its side returns, not one dropped
@@ -9729,6 +9734,114 @@ impl Planner<'_, '_> {
         self.plan_joins_with(p, needed, order, &[])
     }
 
+    /// The clauses over one item of a join group, moved into the item (`plan_joins_with`).
+    fn restrict_items(
+        &self,
+        raw_leaves: &mut [(Plan, usize)],
+        raw_clauses: &mut Vec<(Expr, bool)>,
+        clause_meta: &mut Vec<(Option<usize>, u32, u32)>,
+        group_phvs: &[(usize, Expr, u32, u32)],
+        laterals: &[(usize, Vec<Expr>)],
+        general: bool,
+    ) {
+        // (A PlaceHolderVar evaluated at one item: its expression in place.)
+        let lw = raw_leaves
+            .iter()
+            .map(|(lp, off)| off + crate::sql::binder::plan_width(lp))
+            .chain(group_phvs.iter().map(|(c, _, _, _)| c + 1))
+            .max()
+            .unwrap_or(0);
+        let mut lo = vec![usize::MAX; lw];
+        for (i, (lp, off)) in raw_leaves.iter().enumerate() {
+            let n = crate::sql::binder::plan_width(lp);
+            for x in lo.iter_mut().take(off + n).skip(*off) {
+                *x = i;
+            }
+        }
+        let at = outerjoins::phv_eval_at(group_phvs, &lo);
+        let inline_one = |e: &Expr| -> Expr {
+            let mut cur = e.clone();
+            for _ in 0..=group_phvs.len() {
+                let mut changed = false;
+                cur = cur
+                    .transform(&mut |x| {
+                        Ok(match x {
+                            Expr::Col(g, t) => match group_phvs.iter().position(|(c, _, _, _)| *c == g) {
+                                Some(k) if at[k].1.count_ones() == 1 => {
+                                    changed = true;
+                                    group_phvs[k].1.clone()
+                                }
+                                _ => Expr::Col(g, t),
+                            },
+                            x => x,
+                        })
+                    })
+                    .unwrap();
+                if !changed {
+                    break;
+                }
+            }
+            cur
+        };
+        // (The items a clause needs: its columns', its PlaceHolderVars' eval_at.)
+        let mask_of = |e: &Expr| -> u32 {
+            e.columns().iter().fold(0u32, |m, &g| {
+                m | match lo.get(g) {
+                    Some(&l) if l != usize::MAX => 1u32 << l.min(31),
+                    _ => at.iter().find(|(c, _)| *c == g).map_or(u32::MAX, |x| x.1),
+                }
+            })
+        };
+        let mut i = 0;
+        while i < raw_clauses.len() {
+            // (A clause without items is of the join it was written in, `gather_group`'s scope. When
+            // self-join elimination left one item of that join there is none to check it at but those above,
+            // an outer join's result: it is the item's.)
+            let mask = match mask_of(&raw_clauses[i].0) {
+                0 if general => clause_meta.get(i).map_or(0, |m| m.1),
+                m => m,
+            };
+            if mask.count_ones() != 1 {
+                i += 1;
+                continue;
+            }
+            let e = inline_one(&raw_clauses[i].0);
+            let on = &raw_clauses[i].1;
+            let e = &e;
+            let (sj, req, nullable) = clause_meta.get(i).copied().unwrap_or((None, 0, 0));
+            let cols = e.columns();
+            // (The item its columns and PlaceHolderVars are evaluated at, when it reads nothing but that
+            // item's columns: not the item a PlaceHolderVar's value comes from (`l.i IS NULL` of
+            // `(SELECT o.id i FROM t) l` is no restriction of o), and the item too when the values are all
+            // of the queries around, or constants.)
+            let own = Some(mask.trailing_zeros() as usize).filter(|&l| {
+                raw_leaves.get(l).is_some_and(|(lp, off)| cols.iter().all(|&c| c >= *off && c < off + crate::sql::binder::plan_width(lp)))
+            });
+            let movable = !*on
+                && sj.is_none()
+                && nullable == 0
+                && (!general || req.count_ones() <= 1)
+                && outerjoins::item_clause(e);
+            match own {
+                Some(l) if movable => {
+                    let off = raw_leaves[l].1;
+                    let mut q = e.clone().shift_cols(-(off as isize));
+                    // (Into a LATERAL item, which its join's values enclose.)
+                    if laterals.iter().any(|(li, _)| *li == l) {
+                        q = crate::sql::binder::optimize::enclosed(q);
+                    }
+                    let lp = std::mem::replace(&mut raw_leaves[l].0, Plan::One);
+                    raw_leaves[l].0 = crate::sql::binder::optimize::add_filter(&self.cat, lp, q);
+                    raw_clauses.remove(i);
+                    if i < clause_meta.len() {
+                        clause_meta.remove(i);
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+    }
+
     /// Plan the join group at `p`; with an ORDER BY over it, whether the rows come out in
     /// that order (None: not a group the search takes on).
     fn plan_joins_with(
@@ -9925,97 +10038,7 @@ impl Planner<'_, '_> {
         // pulled-up subquery's value put into an ON clause) restricts that item, whatever else it
         // reads: a sub-select, a volatile call, the row outside. (One left here is checked at the
         // group's last join only: above an outer join the clause was written inside of.)
-        {
-            // (A PlaceHolderVar evaluated at one item: its expression in place.)
-            let lw = raw_leaves
-                .iter()
-                .map(|(lp, off)| off + crate::sql::binder::plan_width(lp))
-                .chain(group_phvs.iter().map(|(c, _, _, _)| c + 1))
-                .max()
-                .unwrap_or(0);
-            let mut lo = vec![usize::MAX; lw];
-            for (i, (lp, off)) in raw_leaves.iter().enumerate() {
-                let n = crate::sql::binder::plan_width(lp);
-                for x in lo.iter_mut().take(off + n).skip(*off) {
-                    *x = i;
-                }
-            }
-            let at = outerjoins::phv_eval_at(&group_phvs, &lo);
-            let inline_one = |e: &Expr| -> Expr {
-                let mut cur = e.clone();
-                for _ in 0..=group_phvs.len() {
-                    let mut changed = false;
-                    cur = cur
-                        .transform(&mut |x| {
-                            Ok(match x {
-                                Expr::Col(g, t) => match group_phvs.iter().position(|(c, _, _, _)| *c == g) {
-                                    Some(k) if at[k].1.count_ones() == 1 => {
-                                        changed = true;
-                                        group_phvs[k].1.clone()
-                                    }
-                                    _ => Expr::Col(g, t),
-                                },
-                                x => x,
-                            })
-                        })
-                        .unwrap();
-                    if !changed {
-                        break;
-                    }
-                }
-                cur
-            };
-            // (The items a clause needs: its columns', its PlaceHolderVars' eval_at.)
-            let mask_of = |e: &Expr| -> u32 {
-                e.columns().iter().fold(0u32, |m, &g| {
-                    m | match lo.get(g) {
-                        Some(&l) if l != usize::MAX => 1u32 << l.min(31),
-                        _ => at.iter().find(|(c, _)| *c == g).map_or(u32::MAX, |x| x.1),
-                    }
-                })
-            };
-            let mut i = 0;
-            while i < raw_clauses.len() {
-                if mask_of(&raw_clauses[i].0).count_ones() != 1 {
-                    i += 1;
-                    continue;
-                }
-                let e = inline_one(&raw_clauses[i].0);
-                let on = &raw_clauses[i].1;
-                let e = &e;
-                let (sj, req, nullable) = clause_meta.get(i).copied().unwrap_or((None, 0, 0));
-                let cols = e.columns();
-                // (The item its columns and PlaceHolderVars are evaluated at, when it reads nothing but that
-                // item's columns: not the item a PlaceHolderVar's value comes from (`l.i IS NULL` of
-                // `(SELECT o.id i FROM t) l` is no restriction of o), and the item too when the values are all
-                // of the queries around, or constants.)
-                let own = Some(mask_of(&raw_clauses[i].0).trailing_zeros() as usize).filter(|&l| {
-                    raw_leaves.get(l).is_some_and(|(lp, off)| cols.iter().all(|&c| c >= *off && c < off + crate::sql::binder::plan_width(lp)))
-                });
-                let movable = !*on
-                    && sj.is_none()
-                    && nullable == 0
-                    && (!general || req.count_ones() <= 1)
-                    && outerjoins::item_clause(e);
-                match own {
-                    Some(l) if movable => {
-                        let off = raw_leaves[l].1;
-                        let mut q = e.clone().shift_cols(-(off as isize));
-                        // (Into a LATERAL item, which its join's values enclose.)
-                        if laterals.iter().any(|(li, _)| *li == l) {
-                            q = crate::sql::binder::optimize::enclosed(q);
-                        }
-                        let lp = std::mem::replace(&mut raw_leaves[l].0, Plan::One);
-                        raw_leaves[l].0 = crate::sql::binder::optimize::add_filter(&self.cat, lp, q);
-                        raw_clauses.remove(i);
-                        if i < clause_meta.len() {
-                            clause_meta.remove(i);
-                        }
-                    }
-                    _ => i += 1,
-                }
-            }
-        }
+        self.restrict_items(&mut raw_leaves, &mut raw_clauses, &mut clause_meta, &group_phvs, &laterals, general);
         // The group's output width, and its row's (a semi / anti join's right side
         // included).
         let width = crate::sql::binder::plan_width(p);
@@ -10092,6 +10115,16 @@ impl Planner<'_, '_> {
                         })
                         .expect("remapping a PlaceHolderVar");
                 }
+                if general {
+                    let mut leaf_of = vec![usize::MAX; gw];
+                    for (i, (lp, off)) in raw_leaves.iter().enumerate() {
+                        leaf_of[*off..off + crate::sql::binder::plan_width(lp)].fill(i);
+                    }
+                    outerjoins::place_merged_clauses(&mut raw_clauses, &mut clause_meta, &mut sjs, &group_phvs, &leaf_of);
+                }
+                // (remove_self_join_rel: a clause that is over the kept relation alone now, a PlaceHolderVar evaluated there among
+                // what it reads, restricts it. Left a join's, nothing would say that the scan has to give its columns.)
+                self.restrict_items(&mut raw_leaves, &mut raw_clauses, &mut clause_meta, &group_phvs, &laterals, general);
             }
         }
         let mut needed: Vec<bool> = needed.to_vec();
@@ -10654,6 +10687,15 @@ impl Planner<'_, '_> {
                     ],
                     rt.clone(),
                 );
+                // (Into a LATERAL item, which its join's values enclose. Not met with a value of the queries
+                // around in it so far: checked builds tell of one.)
+                let q = match laterals.iter().any(|(li, _)| *li == l) {
+                    true => {
+                        debug_assert!(!q.has_outer_refs(), "a LATERAL item's equal members read a value of the queries around: {q:?}");
+                        crate::sql::binder::optimize::enclosed(q)
+                    }
+                    false => q,
+                };
                 // (Unless the item has it already: a partition join's partitions, their
                 // members too.)
                 let has = has_qual(&leaves[l].0, &q);
@@ -11249,7 +11291,7 @@ impl Planner<'_, '_> {
                 let id = super::next_pw_id();
                 self.pw_joins.borrow_mut().push((id, pw_join.clone()));
                 *p = Plan::Sort {
-                    input: Arc::new(Plan::Append { inputs, inh: None, alias: None, pw: Some(id) }),
+                    input: Arc::new(Plan::Append { inputs, inh: None, alias: None, pw: Some(id), tree: None }),
                     keys,
                 };
                 return Some(true);
@@ -11326,7 +11368,7 @@ impl Planner<'_, '_> {
                     // (A join above may join this one partitionwise in turn.)
                     let id = super::next_pw_id();
                     self.pw_joins.borrow_mut().push((id, pw_join));
-                    Plan::Append { inputs, inh: None, alias: None, pw: Some(id) }
+                    Plan::Append { inputs, inh: None, alias: None, pw: Some(id), tree: None }
                 };
                 return Some(false);
             }

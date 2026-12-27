@@ -1,7 +1,7 @@
 import { act, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { BotRow, Chat, SessionView } from "@/lib/bots-api";
+import type { BotRow, Chat, PlatformCall, SessionView } from "@/lib/bots-api";
 import { logOf, request, session, step, T0, turn } from "@/test/bots";
 import { forgetDrafts } from "@/lib/drafts";
 import { applyTeamEvent, chatChanged, putTeamChat, resetTeam, teamRow, useTeam } from "@/lib/bots-team";
@@ -399,20 +399,30 @@ describe("bots working together in the chat", () => {
     expect(within(quill).queryByText(/already undone/)).toBeNull();
   });
 
-  it("asks yes or no to a call on roll's platform in one line, and keeps the line once it's answered", async () => {
+  const calls = (c: Partial<PlatformCall>): PlatformCall => ({ does: null, method: "POST", route: "/v1/redis/databases", path: "/v1/redis/databases", args: null, size: 0, covers: null, because: null, ...c });
+
+  it("asks yes or no to a call on roll's platform with everything it sends, and keeps the line once it's answered", async () => {
     const r = request({
       session: "bss_c", turn: "btn_43", kind: "approval",
-      platform: { approval: "apr_1", tool: "redis_create_database", product: "redis", action: "write", resource: null, outside: false },
-      title: "@rev asks to: write redis (POST /v1/redis/databases, tool redis_create_database)",
-      body: "write redis (POST /v1/redis/databases, tool redis_create_database)\n\nApprove: it runs once, as you. Decline: nothing changes.",
+      platform: {
+        approval: "apr_1", tool: "search_put_index_settings", product: "search", action: "write", resource: "logs", outside: false, environment: "production", partial: false,
+        call: calls({ does: "Change index settings", method: "PUT", route: "/v1/search/clusters/{name}/indices/{index}/settings", path: "/v1/search/clusters/logs/indices/app-2026/settings", args: { number_of_replicas: 0, refresh: { every_seconds: 30, on_write: false }, fields: ["at", "user id"], note: "", owner: null }, size: 140, covers: "write and delete search logs" }),
+      },
+      title: "@rev asks to: write search logs (PUT /v1/search/clusters/{name}/indices/{index}/settings, tool search_put_index_settings)",
+      body: "write search logs (PUT /v1/search/clusters/{name}/indices/{index}/settings, tool search_put_index_settings)\n\nApprove: it runs once, as you. Decline: nothing changes.",
       options: [{ id: "approve", label: "Approve", primary: true }, { id: "decline", label: "Decline", primary: false }],
     });
     const yes = { ...r, state: "answered" as const, answer: { option: "approve", text: null }, answered_by: "ada" };
     bots.chat.mockResolvedValueOnce({ ...chat(), requests: [r] }).mockResolvedValue({ ...chat(), requests: [yes] });
     bots.answer.mockResolvedValue(yes);
     show(true);
-    const card = await screen.findByRole("group", { name: "@rev asks: Create Redis" });
+    const card = await screen.findByRole("group", { name: "@rev asks: Change index settings · search cluster logs · production" });
     expect(within(card).queryByRole("textbox")).toBeNull();
+    // Every field of it, and what its path names; nothing left out, whatever it's empty of.
+    const sent = card.querySelector("dl")!;
+    const lines = [...sent.querySelectorAll("dt")].map((t) => `${t.textContent}: ${t.nextElementSibling!.textContent}`);
+    expect(lines).toEqual(["index: app-2026", "number of replicas: 0", "refresh every seconds: 30", "refresh on write: no", 'fields: at, "user id"', "note: empty", "owner: none"]);
+    expect(card).toHaveTextContent("One yes covers all of it: write and delete search logs.");
     await userEvent.click(within(card).getByRole("button", { name: "Yes" }));
     expect(bots.answer).toHaveBeenCalledExactlyOnceWith("acme", r.id, { option: "approve", text: null });
     expect(await screen.findByText("@ada said yes")).toBeInTheDocument();
@@ -436,6 +446,28 @@ describe("bots working together in the chat", () => {
     expect(line).not.toHaveTextContent("/v1/");
     expect(within(line).getByRole("link", { name: "delete @ivy" })).toHaveAttribute("href", "#request-brq_drop");
     expect(document.getElementById("request-brq_drop")).not.toBeNull();
+  });
+
+  it.each([
+    ["a value is hidden", { partial: true, into: "acme", call: calls({ does: "Run a Redis command", route: "/v1/redis/databases/{id}/command", path: "/v1/redis/databases/rds_1/command", args: { command: "[redacted, 12 bytes]", token: "[redacted]", note: "abc… (5000 bytes)" }, size: 90 }) }, ["hidden, 12 bytes", "hidden", "cut here, 5000 bytes in all", "It goes into acme, not the space this chat works in."]],
+    ["it's too long for a card", { partial: true, call: calls({ does: "Run a Redis command", args: null, size: 9000 }) }, ["9000 characters, too long to show here"]],
+    ["an older roll doesn't say what it sends", {}, []],
+  ])("has no yes when %s: only a no, and the way to the request", async (_why, more, said) => {
+    const r = request({
+      session: "bss_c", turn: "btn_43", kind: "approval",
+      platform: { approval: "apr_9", tool: "redis_command", product: "redis", action: "write", resource: "rds_1", outside: false, ...more },
+      title: "@rev asks to: write redis rds_1 (POST /v1/redis/databases/{id}/command, tool redis_command)",
+      body: "write redis rds_1 (POST /v1/redis/databases/{id}/command, tool redis_command)",
+      options: [{ id: "approve", label: "Approve", primary: true }, { id: "decline", label: "Decline", primary: false }],
+    });
+    bots.chat.mockResolvedValue({ ...chat(), requests: [r] });
+    show(true);
+    const card = await screen.findByRole("group", { name: /^@rev asks: / });
+    expect(within(card).queryByRole("button", { name: "Yes" })).toBeNull();
+    expect(within(card).getByRole("button", { name: "No" })).toBeInTheDocument();
+    expect(within(card).getByRole("link", { name: "Open the request" })).toHaveAttribute("href", "/dashboard/access/approvals?id=apr_9");
+    expect(card).toHaveTextContent("Not all of it is shown here.");
+    for (const s of said) expect(within(card).getByText(s)).toBeInTheDocument();
   });
 
   it("names what a platform card makes, the project it goes in and its environment", async () => {

@@ -22,6 +22,7 @@ pub mod point;
 #[cfg(feature = "powerloss")]
 pub mod powerloss;
 pub mod rdel;
+mod remote;
 pub mod rewrite;
 mod rels;
 pub mod row;

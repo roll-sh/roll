@@ -135,6 +135,7 @@ impl roll_accounts::audit::Audit for AccessAudit {
             user,
             connection: None,
             rule: None,
+            outcome: None,
         };
         // The batching writer; when its queue is full, a write of its own (off the runtime).
         if let Some(row) = self.0.store.queue_audit(row) {

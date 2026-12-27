@@ -1,0 +1,309 @@
+> CREATE TABLE fo_t (id int PRIMARY KEY, e int)
+-- CREATE TABLE
+
+> CREATE TABLE fo_u (id int, e int)
+-- CREATE TABLE
+
+> CREATE TABLE fo_g (id int, x int, y int)
+-- CREATE TABLE
+
+> CREATE TABLE fo_o (v int)
+-- CREATE TABLE
+
+> INSERT INTO fo_t VALUES (1, 1), (2, 2), (3, 3)
+-- INSERT 0 3
+
+> INSERT INTO fo_u VALUES (1, 1), (2, 2), (3, 3)
+-- INSERT 0 3
+
+> INSERT INTO fo_g VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3), (4, 1, 2), (5, NULL, 1)
+-- INSERT 0 5
+
+> INSERT INTO fo_o VALUES (1), (2), (NULL)
+-- INSERT 0 3
+
+> ANALYZE fo_t, fo_u, fo_g, fo_o
+-- ANALYZE
+
+> SELECT g.id, l.z FROM fo_g g JOIN LATERAL (SELECT a2.e z, a1.m FROM fo_t a2 JOIN (SELECT i.id, g.y m FROM fo_t i) a1 ON a2.id = a1.id JOIN fo_u u ON a2.e = a1.m) l ON l.z = g.x ORDER BY 1, 2
+id:int4 | z:int4
+1 | 1
+1 | 1
+1 | 1
+2 | 2
+2 | 2
+2 | 2
+3 | 3
+3 | 3
+3 | 3
+-- SELECT 9
+
+> SELECT g.id, l.z FROM fo_g g LEFT JOIN LATERAL (SELECT a2.e z, a1.m FROM fo_t a2 JOIN (SELECT i.id, g.y m FROM fo_t i) a1 ON a2.id = a1.id JOIN fo_u u ON a2.e = a1.m) l ON l.z = g.x ORDER BY 1, 2
+id:int4 | z:int4
+1 | 1
+1 | 1
+1 | 1
+2 | 2
+2 | 2
+2 | 2
+3 | 3
+3 | 3
+3 | 3
+4 | NULL
+5 | NULL
+-- SELECT 11
+
+> SELECT g.id, l.z FROM fo_g g JOIN LATERAL (SELECT a2.e z, a1.m FROM fo_t a2 JOIN (SELECT i.id, g.y m FROM fo_t i) a1 ON a2.id = a1.id JOIN fo_u u ON a2.e = a1.m) l ON true WHERE l.z = g.x AND l.m <= g.x ORDER BY 1, 2
+id:int4 | z:int4
+1 | 1
+1 | 1
+1 | 1
+2 | 2
+2 | 2
+2 | 2
+3 | 3
+3 | 3
+3 | 3
+-- SELECT 9
+
+> SELECT g.id, l.z FROM fo_g g JOIN LATERAL (SELECT a2.e z, a1.m FROM fo_t a2 JOIN (SELECT i.id, g.y m FROM fo_t i) a1 ON a2.id = a1.id LEFT JOIN fo_u u ON a2.e = a1.m) l ON l.z = g.x ORDER BY 1, 2
+id:int4 | z:int4
+1 | 1
+1 | 1
+1 | 1
+2 | 2
+2 | 2
+2 | 2
+3 | 3
+3 | 3
+3 | 3
+4 | 1
+-- SELECT 10
+
+> SELECT g.id, l.z FROM fo_g g LEFT JOIN LATERAL (SELECT a2.e z, a1.m FROM fo_t a2 JOIN (SELECT i.id, g.y m FROM fo_t i) a1 ON a2.id = a1.id LEFT JOIN fo_u u ON a2.e = a1.m) l ON l.z = g.x ORDER BY 1, 2
+id:int4 | z:int4
+1 | 1
+1 | 1
+1 | 1
+2 | 2
+2 | 2
+2 | 2
+3 | 3
+3 | 3
+3 | 3
+4 | 1
+5 | NULL
+-- SELECT 11
+
+> SELECT g.id, l.z FROM fo_g g JOIN LATERAL (SELECT a2.e z, a1.m FROM fo_t a2 JOIN (SELECT i.id, g.y m FROM fo_t i) a1 ON a2.id = a1.id LEFT JOIN fo_u u ON a2.e = a1.m) l ON true WHERE l.z = g.x AND l.m <= g.x ORDER BY 1, 2
+id:int4 | z:int4
+1 | 1
+1 | 1
+1 | 1
+2 | 2
+2 | 2
+2 | 2
+3 | 3
+3 | 3
+3 | 3
+-- SELECT 9
+
+> SELECT g.id, l.z FROM fo_g g JOIN LATERAL (SELECT a2.e z, a1.m FROM fo_u a2 JOIN (SELECT i.id, g.y m FROM fo_t i) a1 ON a2.id = a1.id JOIN fo_u u ON a2.e = a1.m) l ON l.z = g.x ORDER BY 1, 2
+id:int4 | z:int4
+1 | 1
+1 | 1
+1 | 1
+2 | 2
+2 | 2
+2 | 2
+3 | 3
+3 | 3
+3 | 3
+-- SELECT 9
+
+> SELECT g.id, l.z FROM fo_g g LEFT JOIN LATERAL (SELECT a2.e z, a1.m FROM fo_u a2 JOIN (SELECT i.id, g.y m FROM fo_t i) a1 ON a2.id = a1.id JOIN fo_u u ON a2.e = a1.m) l ON l.z = g.x ORDER BY 1, 2
+id:int4 | z:int4
+1 | 1
+1 | 1
+1 | 1
+2 | 2
+2 | 2
+2 | 2
+3 | 3
+3 | 3
+3 | 3
+4 | NULL
+5 | NULL
+-- SELECT 11
+
+> SELECT g.id, l.z FROM fo_g g JOIN LATERAL (SELECT a2.e z, a1.m FROM fo_u a2 JOIN (SELECT i.id, g.y m FROM fo_t i) a1 ON a2.id = a1.id JOIN fo_u u ON a2.e = a1.m) l ON true WHERE l.z = g.x AND l.m <= g.x ORDER BY 1, 2
+id:int4 | z:int4
+1 | 1
+1 | 1
+1 | 1
+2 | 2
+2 | 2
+2 | 2
+3 | 3
+3 | 3
+3 | 3
+-- SELECT 9
+
+> SELECT g.id, l.z FROM fo_g g JOIN LATERAL (SELECT a2.e z, a1.m FROM fo_u a2 JOIN (SELECT i.id, g.y m FROM fo_t i) a1 ON a2.id = a1.id LEFT JOIN fo_u u ON a2.e = a1.m) l ON l.z = g.x ORDER BY 1, 2
+id:int4 | z:int4
+1 | 1
+1 | 1
+1 | 1
+2 | 2
+2 | 2
+2 | 2
+3 | 3
+3 | 3
+3 | 3
+4 | 1
+-- SELECT 10
+
+> SELECT g.id, l.z FROM fo_g g LEFT JOIN LATERAL (SELECT a2.e z, a1.m FROM fo_u a2 JOIN (SELECT i.id, g.y m FROM fo_t i) a1 ON a2.id = a1.id LEFT JOIN fo_u u ON a2.e = a1.m) l ON l.z = g.x ORDER BY 1, 2
+id:int4 | z:int4
+1 | 1
+1 | 1
+1 | 1
+2 | 2
+2 | 2
+2 | 2
+3 | 3
+3 | 3
+3 | 3
+4 | 1
+5 | NULL
+-- SELECT 11
+
+> SELECT g.id, l.z FROM fo_g g JOIN LATERAL (SELECT a2.e z, a1.m FROM fo_u a2 JOIN (SELECT i.id, g.y m FROM fo_t i) a1 ON a2.id = a1.id LEFT JOIN fo_u u ON a2.e = a1.m) l ON true WHERE l.z = g.x AND l.m <= g.x ORDER BY 1, 2
+id:int4 | z:int4
+1 | 1
+1 | 1
+1 | 1
+2 | 2
+2 | 2
+2 | 2
+3 | 3
+3 | 3
+3 | 3
+-- SELECT 9
+
+> SELECT o.v, (SELECT string_agg(g.id || '/' || l.z, ',' ORDER BY g.id, l.z) FROM fo_g g JOIN LATERAL (SELECT a2.e z, a1.m FROM fo_t a2 JOIN (SELECT i.id, g.y + o.v - 1 m FROM fo_t i) a1 ON a2.id = a1.id JOIN fo_u u ON a2.e = a1.m) l ON l.z = g.x) FROM fo_o o ORDER BY 1
+v:int4 | string_agg:text
+1 | 1/1,1/1,1/1,2/2,2/2,2/2,3/3,3/3,3/3
+2 | NULL
+NULL | NULL
+-- SELECT 3
+
+> SELECT o.v, (SELECT string_agg(g.id || '/' || l.z, ',' ORDER BY g.id, l.z) FROM fo_g g JOIN LATERAL (SELECT a2.e z, a1.m FROM fo_t a2 JOIN (SELECT i.id, o.v m FROM fo_t i) a1 ON a2.id = a1.id JOIN fo_u u ON a2.e = a1.m) l ON l.z = g.x) FROM fo_o o ORDER BY 1
+v:int4 | string_agg:text
+1 | 1/1,1/1,1/1,4/1,4/1,4/1
+2 | 2/2,2/2,2/2
+NULL | NULL
+-- SELECT 3
+
+> SELECT o.v, q.* FROM fo_o o JOIN LATERAL (SELECT g.id gi, l.* FROM fo_g g JOIN LATERAL (SELECT a2.e z, a1.m, a1.id i FROM fo_u a2 JOIN (SELECT i.id, g.y + o.v - 1 m FROM fo_t i) a1 ON a2.id = a1.id JOIN fo_u u ON a2.e = a1.m) l ON l.z = g.x) q ON true ORDER BY 1, 2, 3, 4, 5
+v:int4 | gi:int4 | z:int4 | m:int4 | i:int4
+1 | 1 | 1 | 1 | 1
+1 | 1 | 1 | 1 | 1
+1 | 1 | 1 | 1 | 1
+1 | 2 | 2 | 2 | 2
+1 | 2 | 2 | 2 | 2
+1 | 2 | 2 | 2 | 2
+1 | 3 | 3 | 3 | 3
+1 | 3 | 3 | 3 | 3
+1 | 3 | 3 | 3 | 3
+-- SELECT 9
+
+> SELECT o.v, q.* FROM fo_o o JOIN LATERAL (SELECT g.id gi, l.* FROM fo_g g JOIN LATERAL (SELECT a2.e z, a1.m, a1.id i FROM fo_t a2 JOIN (SELECT i.id, g.y + o.v - 1 m FROM fo_t i) a1 ON a2.id = a1.id JOIN fo_u u ON a2.e = a1.m) l ON l.z = g.x) q ON true ORDER BY 1, 2, 3, 4, 5
+v:int4 | gi:int4 | z:int4 | m:int4 | i:int4
+1 | 1 | 1 | 1 | 1
+1 | 1 | 1 | 1 | 1
+1 | 1 | 1 | 1 | 1
+1 | 2 | 2 | 2 | 2
+1 | 2 | 2 | 2 | 2
+1 | 2 | 2 | 2 | 2
+1 | 3 | 3 | 3 | 3
+1 | 3 | 3 | 3 | 3
+1 | 3 | 3 | 3 | 3
+-- SELECT 9
+
+> SELECT o.v, q.* FROM fo_o o JOIN LATERAL (SELECT g.id gi, l.* FROM fo_g g JOIN LATERAL (SELECT a2.e z, a1.m, a1.id i FROM fo_u a2 JOIN (SELECT i.id, g.y m FROM fo_t i) a1 ON a2.id = a1.id JOIN fo_u u ON a2.e = a1.m) l ON l.z = g.x AND l.z = o.v) q ON true ORDER BY 1, 2, 3, 4, 5
+v:int4 | gi:int4 | z:int4 | m:int4 | i:int4
+1 | 1 | 1 | 1 | 1
+1 | 1 | 1 | 1 | 1
+1 | 1 | 1 | 1 | 1
+2 | 2 | 2 | 2 | 2
+2 | 2 | 2 | 2 | 2
+2 | 2 | 2 | 2 | 2
+-- SELECT 6
+
+> SELECT o.v, q.* FROM fo_o o JOIN LATERAL (SELECT g.id gi, l.* FROM fo_g g JOIN LATERAL (SELECT a2.e z, a1.m, a1.id i FROM fo_u a2 JOIN (SELECT i.id, o.v m FROM fo_t i) a1 ON a2.id = a1.id JOIN fo_u u ON a2.e = a1.m) l ON l.z = o.v) q ON q.gi >= o.v ORDER BY 1, 2, 3, 4, 5
+v:int4 | gi:int4 | z:int4 | m:int4 | i:int4
+1 | 1 | 1 | 1 | 1
+1 | 1 | 1 | 1 | 1
+1 | 1 | 1 | 1 | 1
+1 | 2 | 1 | 1 | 1
+1 | 2 | 1 | 1 | 1
+1 | 2 | 1 | 1 | 1
+1 | 3 | 1 | 1 | 1
+1 | 3 | 1 | 1 | 1
+1 | 3 | 1 | 1 | 1
+1 | 4 | 1 | 1 | 1
+1 | 4 | 1 | 1 | 1
+1 | 4 | 1 | 1 | 1
+1 | 5 | 1 | 1 | 1
+1 | 5 | 1 | 1 | 1
+1 | 5 | 1 | 1 | 1
+2 | 2 | 2 | 2 | 2
+2 | 2 | 2 | 2 | 2
+2 | 2 | 2 | 2 | 2
+2 | 3 | 2 | 2 | 2
+2 | 3 | 2 | 2 | 2
+2 | 3 | 2 | 2 | 2
+2 | 4 | 2 | 2 | 2
+2 | 4 | 2 | 2 | 2
+2 | 4 | 2 | 2 | 2
+2 | 5 | 2 | 2 | 2
+2 | 5 | 2 | 2 | 2
+2 | 5 | 2 | 2 | 2
+-- SELECT 27
+
+> SELECT o.v, q.* FROM fo_o o LEFT JOIN LATERAL (SELECT g.id gi, l.* FROM fo_g g JOIN LATERAL (SELECT a2.e z, a1.m, a1.id i FROM fo_t a2 JOIN (SELECT i.id, g.y m FROM fo_t i WHERE i.e <= o.v) a1 ON a2.id = a1.id JOIN fo_u u ON a2.e = a1.m) l ON l.z = g.x) q ON true ORDER BY 1, 2, 3, 4, 5
+v:int4 | gi:int4 | z:int4 | m:int4 | i:int4
+1 | 1 | 1 | 1 | 1
+1 | 1 | 1 | 1 | 1
+1 | 1 | 1 | 1 | 1
+2 | 1 | 1 | 1 | 1
+2 | 1 | 1 | 1 | 1
+2 | 1 | 1 | 1 | 1
+2 | 2 | 2 | 2 | 2
+2 | 2 | 2 | 2 | 2
+2 | 2 | 2 | 2 | 2
+NULL | NULL | NULL | NULL | NULL
+-- SELECT 10
+
+> SELECT o.v, q.* FROM fo_o o LEFT JOIN LATERAL (SELECT g.id gi, l.* FROM fo_g g LEFT JOIN LATERAL (SELECT a2.e z, a1.m, a1.id i FROM fo_u a2 JOIN (SELECT i.id, coalesce(g.y, o.v) m FROM fo_t i) a1 ON a2.id = a1.id LEFT JOIN fo_u u ON a2.e = a1.m) l ON l.z = g.x AND l.m = o.v) q ON q.z = o.v ORDER BY 1, 2, 3, 4, 5
+v:int4 | gi:int4 | z:int4 | m:int4 | i:int4
+1 | 1 | 1 | 1 | 1
+1 | 1 | 1 | 1 | 1
+1 | 1 | 1 | 1 | 1
+2 | 2 | 2 | 2 | 2
+2 | 2 | 2 | 2 | 2
+2 | 2 | 2 | 2 | 2
+NULL | NULL | NULL | NULL | NULL
+-- SELECT 7
+
+> SELECT o.v, (SELECT string_agg(concat(q.gi, '/', q.z), ',' ORDER BY q.gi, q.z, q.i) FROM (SELECT g.id gi, l.* FROM fo_g g LEFT JOIN LATERAL (SELECT a2.e z, a1.m, a1.id i FROM fo_u a2 JOIN (SELECT i.id, g.y + o.v - 1 m FROM fo_t i) a1 ON a2.id = a1.id JOIN fo_u u ON a2.e = a1.m) l ON l.z = g.x) q) FROM fo_o o ORDER BY 1
+v:int4 | string_agg:text
+1 | 1/1,1/1,1/1,2/2,2/2,2/2,3/3,3/3,3/3,4/,5/
+2 | 1/,2/,3/,4/,5/
+NULL | 1/,2/,3/,4/,5/
+-- SELECT 3
+
+> DROP TABLE fo_t, fo_u, fo_g, fo_o
+-- DROP TABLE
+

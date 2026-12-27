@@ -395,8 +395,10 @@ export interface StorageApiView {
   cdn_endpoint?: string | null;
   /** Public: safe in browsers; requests act as `anon` unless a user token is sent. */
   anon_key: string;
-  /** Secret: full access, for servers only. */
+  /** Secret: full access, for servers only. `"[redacted]"` when roll's policy keeps it out (`left_out`). */
   service_key: string;
+  /** Why a key isn't in the answer, in words: which rule keeps it out and who can change that. */
+  left_out?: { service_key?: string };
   key_generation: number;
   /** Unix ms. */
   keys_issued_at: number;
@@ -1047,8 +1049,8 @@ export function uploadObject(
   });
 }
 
-// `chg-`: code previews' hostnames on the user-content domain, which serves buckets as `<bucket>.roll.site`.
-const RESERVED_PREFIXES = ["xn--", "sthree-", "amzn-s3-demo-", "chg-"];
+// `chg-`, `sbx-`: code's and sandboxes' previews' hostnames on the user-content domain, which serves buckets as `<bucket>.roll.site`.
+const RESERVED_PREFIXES = ["xn--", "sthree-", "amzn-s3-demo-", "chg-", "sbx-"];
 const RESERVED_SUFFIXES = ["-s3alias", "--ol-s3", ".mrap", "--x-s3", "--table-s3"];
 
 /** A dotted-quad IPv4 address, as Rust's `Ipv4Addr` parses it: 0–255, no leading zeros. */

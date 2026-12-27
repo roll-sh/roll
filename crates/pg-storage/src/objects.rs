@@ -226,6 +226,13 @@ impl Objects {
         Ok(())
     }
 
+    /// `from`'s bytes under `to` as well, without them passing through here (S3 copies them; at
+    /// most 5 GB). One that's gone is an error.
+    pub async fn copy(&self, from: &str, to: &str) -> anyhow::Result<()> {
+        self.store.copy(&ObjPath::from(from), &ObjPath::from(to)).await?;
+        Ok(())
+    }
+
     /// An object and its version (for [`Objects::put_if`]).
     pub async fn get_versioned(&self, key: &str) -> anyhow::Result<Option<(Bytes, ObjectVersion)>> {
         match self.store.get(&ObjPath::from(key)).await {

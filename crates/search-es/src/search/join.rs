@@ -208,7 +208,7 @@ fn sorted_value(seg: &search_index::SegmentContext, field: u32, local: u32) -> O
 }
 
 /// The inner hits of a join query for top hit `doc` (`JoinFieldInnerHitSubContext.topDocs`).
-pub fn inner_hits(qctx: &QueryCtx, t: &Target, r: &ShardResult, doc: u32, def: &InnerHitsDef, join: &JoinInner) -> EsResult<Value> {
+pub fn inner_hits(qctx: &QueryCtx, t: &Target, r: &ShardResult, doc: u32, def: &InnerHitsDef, join: &JoinInner, memory: &crate::breaker::AnswerMemory) -> EsResult<Value> {
     let ie = crate::engine::convert::index_error;
     let empty = || obj! { "total" => obj! { "value" => 0, "relation" => "eq" }, "max_score" => Value::Null, "hits" => Value::Arr(Vec::new()) };
     let searcher: &Searcher = &r.searcher;
@@ -321,6 +321,7 @@ pub fn inner_hits(qctx: &QueryCtx, t: &Target, r: &ShardResult, doc: u32, def: &
         if let Some(vals) = sort_values.get_mut(i) {
             h.insert("sort".into(), Value::Arr(std::mem::take(vals)));
         }
+        memory.count(crate::breaker::hit_bytes(&h))?;
         hits.push(Value::Obj(h));
     }
     Ok(obj! {

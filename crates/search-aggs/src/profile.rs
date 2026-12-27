@@ -168,6 +168,12 @@ impl Aggregator for Profiled {
     fn build_empty(&self) -> AggValue {
         self.inner.build_empty()
     }
+    fn empty_bytes(&self) -> usize {
+        self.inner.empty_bytes()
+    }
+    fn result_bytes(&self) -> usize {
+        self.inner.result_bytes()
+    }
     fn needs_scores(&self) -> bool {
         self.inner.needs_scores()
     }

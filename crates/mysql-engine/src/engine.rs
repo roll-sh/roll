@@ -209,6 +209,11 @@ impl Engine {
         self.db.own_now(history)
     }
 
+    /// How far back it is to go at most ([`kv_store::Db::keeps`]).
+    pub fn keeps(&self, history: std::time::Duration) {
+        self.db.keeps(history);
+    }
+
     /// About what it stores while it is open ([`kv_store::Db::size_now`]).
     pub fn size_now(&self) -> u64 {
         self.db.size_now()

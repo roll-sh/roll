@@ -13,6 +13,10 @@
 //!   before they were kept, or of a call made with a person's own sign-in, has none.
 //! - **Bounded.** A record's content is cut by the gateway to [`CONTENT_MAX`]; an upstream's
 //!   records together stay under [`TOTAL_MAX`], the oldest going first, in the write that adds one.
+//! - **A call that was stopped** before it was sent (over a limit, no sign-in at the upstream, a
+//!   tool that's held) is a record with no content. The gateway counts the same stop of the same
+//!   caller on that record for an hour ([`Recording::times`], [`Access::add_stopped`]), so a caller
+//!   that keeps asking fills no list and pushes no other record out.
 //! - **Retention.** Each record expires [`Recording::expires_at`] (its time and the upstream's
 //!   retention then; a change of retention moves every record's); an expired one is never
 //!   answered, and the hourly prune deletes it (`Store::prune`).
@@ -55,7 +59,10 @@ CREATE INDEX IF NOT EXISTS mcp_upstream_recordings_expires ON mcp_upstream_recor
 pub(crate) fn migrate(db: &code_sql::Db) -> code_sql::Result<()> {
     // What the call's detectors found, `{kind: count}` as JSON ([`Recording::sensitive`]): NULL
     // for a record kept before it was, or of a person's own call.
-    db.add_column("mcp_upstream_recordings", "sensitive", "TEXT")
+    db.add_column("mcp_upstream_recordings", "sensitive", "TEXT")?;
+    // Only for a call stopped before it was sent: how many times, and when first.
+    db.add_column("mcp_upstream_recordings", "times", "INTEGER")?;
+    db.add_column("mcp_upstream_recordings", "first_at", "INTEGER")
 }
 
 /// What a record holds of a call's arguments and answer, at most (the gateway cuts to it).
@@ -107,6 +114,9 @@ pub struct Recording {
     pub duration_ms: i64,
     /// Its call's audit row (`aud_…`), when one was written for it.
     pub audit: Option<String>,
+    /// Who approved it, for a call that waited for a person: as its approval says.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub approved_by: Vec<String>,
     /// The sealed content's size.
     pub bytes: i64,
     /// Bytes of the content cut to fit [`CONTENT_MAX`].
@@ -116,9 +126,15 @@ pub struct Recording {
     /// record kept before they were, and for a call made with a person's own sign-in.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sensitive: Option<BTreeMap<String, u64>>,
+    /// How many calls this is, when they were stopped before being sent: since `first_at`, the
+    /// last one `at`. Left out for a call that was sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub times: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_at: Option<i64>,
 }
 
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, PartialEq, Eq, Hash)]
 pub struct Caller {
     pub grant: Option<String>,
     pub person: Option<String>,
@@ -141,7 +157,20 @@ pub struct NewRecording<'a> {
     pub audit: Option<&'a str>,
     pub cut_bytes: i64,
     pub sensitive: Option<&'a BTreeMap<String, u64>>,
+    /// For calls stopped before they were sent: how many, and when the first was.
+    pub stopped: Option<(i64, i64)>,
     pub sealed: &'a str,
+}
+
+/// The same stop, `times` more, to count on its record `id`: the last one's time, status and row.
+pub struct StoppedAgain<'a> {
+    pub id: &'a str,
+    pub upstream: &'a str,
+    pub times: i64,
+    pub at: i64,
+    pub status: u16,
+    pub duration_ms: i64,
+    pub audit: Option<&'a str>,
 }
 
 /// Whose records a list answers: everyone's, or one caller's own (a grant, or a person whichever
@@ -151,7 +180,7 @@ pub enum Whose<'a> {
     Own { grant: Option<&'a str>, person: Option<&'a str> },
 }
 
-const COLUMNS: &str = "id, upstream_id, at, expires_at, kind, name, method, grant_id, user_id, by_operator, outcome, status, duration_ms, audit_id, bytes, cut_bytes, sensitive";
+const COLUMNS: &str = "id, upstream_id, at, expires_at, kind, name, method, grant_id, user_id, by_operator, outcome, status, duration_ms, audit_id, bytes, cut_bytes, sensitive, times, first_at";
 
 fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Recording> {
     Ok(Recording {
@@ -167,9 +196,12 @@ fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Recording> {
         status: r.get::<_, i64>(11)?.clamp(0, 999) as u16,
         duration_ms: r.get(12)?,
         audit: r.get(13)?,
+        approved_by: Vec::new(),
         bytes: r.get(14)?,
         cut_bytes: r.get(15)?,
         sensitive: r.get::<_, Option<String>>(16)?.and_then(|s| serde_json::from_str(&s).ok()),
+        times: r.get(17)?,
+        first_at: r.get(18)?,
     })
 }
 
@@ -217,7 +249,7 @@ impl Access {
             let days: Option<Option<i64>> = c.query_row("SELECT rec_days FROM mcp_upstreams WHERE id = ?", [r.upstream], |x| x.get(0)).optional()?;
             let Some(Some(days)) = days else { return Ok::<_, Error>(false) };
             c.execute(
-                &format!("INSERT INTO mcp_upstream_recordings ({COLUMNS}, sealed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
+                &format!("INSERT INTO mcp_upstream_recordings ({COLUMNS}, sealed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
                 params![
                     r.id,
                     r.upstream,
@@ -236,6 +268,8 @@ impl Access {
                     bytes,
                     r.cut_bytes,
                     sensitive,
+                    r.stopped.map(|s| s.0),
+                    r.stopped.map(|s| s.1),
                     r.sealed
                 ],
             )?;
@@ -258,28 +292,77 @@ impl Access {
         })
     }
 
+    /// Count stopped calls on their records, in one write; answers which of `all` have none any
+    /// more (or are of an upstream that stopped recording). Each record is one server's, which
+    /// adds to it itself, so nothing here has to be kept from changing meanwhile.
+    pub fn add_stopped(&self, all: &[StoppedAgain<'_>]) -> Result<Vec<usize>> {
+        self.store.db.write_with(code_sql::Isolation::ReadCommitted, |c| {
+            let mut gone = Vec::new();
+            for (i, r) in all.iter().enumerate() {
+                let days: Option<Option<i64>> = c.query_row("SELECT rec_days FROM mcp_upstreams WHERE id = ?", [r.upstream], |x| x.get(0)).optional()?;
+                let n = match days.flatten() {
+                    Some(days) => c.execute(
+                        "UPDATE mcp_upstream_recordings SET times = times + ?, at = ?, expires_at = ?, status = ?, duration_ms = ?, audit_id = ? WHERE id = ?",
+                        params![r.times, r.at, r.at + days * DAY_MS, i64::from(r.status), r.duration_ms, r.audit, r.id],
+                    )?,
+                    None => 0,
+                };
+                if n == 0 {
+                    gone.push(i);
+                }
+            }
+            Ok::<_, Error>(gone)
+        })
+    }
+
     /// An upstream's records that haven't expired, newest first: `limit` of them (at most
     /// [`LIST_MAX`]) from before `before` (a time, unix ms), `whose` they are.
     pub fn recordings(&self, upstream: &str, whose: Whose<'_>, before: Option<i64>, limit: usize) -> Result<Vec<Recording>> {
         let now = self.store.db.now_ms()?;
         let limit = limit.clamp(1, LIST_MAX) as i64;
         let before = before.unwrap_or(i64::MAX);
-        Ok(self.store.db.read(|c| match whose {
+        let mut found = self.store.db.read(|c| match whose {
             Whose::All => c.query(&format!("SELECT {COLUMNS} FROM mcp_upstream_recordings WHERE upstream_id = ? AND expires_at > ? AND at < ? ORDER BY at DESC, id DESC LIMIT ?"), params![upstream, now, before, limit], row),
             Whose::Own { grant, person } => c.query(
                 &format!("SELECT {COLUMNS} FROM mcp_upstream_recordings WHERE upstream_id = ? AND expires_at > ? AND at < ? AND ((grant_id IS NOT NULL AND grant_id = ?) OR (user_id IS NOT NULL AND user_id = ?)) ORDER BY at DESC, id DESC LIMIT ?"),
                 params![upstream, now, before, grant, person, limit],
                 row,
             ),
-        })?)
+        })?;
+        self.say_who_approved(&mut found)?;
+        Ok(found)
+    }
+
+    /// Who approved each of `all` that waited for a person, by its audit row's approval.
+    fn say_who_approved(&self, all: &mut [Recording]) -> Result<()> {
+        let rows: Vec<code_sql::Value> = all.iter().filter_map(|r| r.audit.clone()).map(code_sql::Value::Text).collect();
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let marks = vec!["?"; rows.len()].join(", ");
+        let said: Vec<(String, Option<String>, Option<String>)> = self.store.db.read(|c| {
+            c.query(&format!("SELECT a.id, p.approved_by, p.decided_by FROM audit a JOIN approvals p ON p.id = a.approval WHERE a.id IN ({marks})"), rows.as_slice(), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        })?;
+        for (row, approved, decided) in said {
+            let by: Vec<String> = approved.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+            if let Some(r) = all.iter_mut().find(|r| r.audit.as_deref() == Some(row.as_str())) {
+                // Approvals from before the list was kept name one.
+                r.approved_by = if by.is_empty() { decided.into_iter().collect() } else { by };
+            }
+        }
+        Ok(())
     }
 
     /// One record of an upstream that hasn't expired, and its sealed content.
     pub fn recording(&self, upstream: &str, id: &str) -> Result<Option<(Recording, String)>> {
         let now = self.store.db.now_ms()?;
-        Ok(self.store.db.read(|c| {
-            c.query_row(&format!("SELECT {COLUMNS}, sealed FROM mcp_upstream_recordings WHERE upstream_id = ? AND id = ? AND expires_at > ?"), params![upstream, id, now], |r| Ok((row(r)?, r.get(17)?))).optional()
-        })?)
+        let mut found = self.store.db.read(|c| {
+            c.query_row(&format!("SELECT {COLUMNS}, sealed FROM mcp_upstream_recordings WHERE upstream_id = ? AND id = ? AND expires_at > ?"), params![upstream, id, now], |r| Ok((row(r)?, r.get(19)?))).optional()
+        })?;
+        if let Some((r, _)) = &mut found {
+            self.say_who_approved(std::slice::from_mut(r))?;
+        }
+        Ok(found)
     }
 
     /// Expired records, deleted: how many (the hourly prune's; anything may call it).
@@ -336,6 +419,7 @@ impl Access {
             user: Some(by.to_string()).filter(|b| b.starts_with("usr_")),
             connection: None,
             rule: None,
+            outcome: None,
         }
     }
 }

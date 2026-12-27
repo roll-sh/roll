@@ -86,7 +86,7 @@ def pick(base, dst, most):
     cap = {"rows": 25, "error": 2, "internal": 3, "diverge": 2, "state": 2, "damage": 3, "slow": 6, "hang": 3}
     out, counts = [], collections.Counter()
     for n, d in enumerate(finds[seen["line"]:], seen["line"]):
-        if d["bucket"] in ("repr", "vague", "oracle"):
+        if d["bucket"] in ("repr", "vague", "oracle", "pg-wrong"):
             continue
         why = known(d, rules)
         if why:

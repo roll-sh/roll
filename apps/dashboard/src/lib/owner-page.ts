@@ -64,8 +64,14 @@ export function filterQuery(f: RepoFilter): string {
   return `?${p.toString()}`;
 }
 
-/** A repo's main language (most bytes), if it has any. */
-export const mainLanguage = (r: Repo) => languageShares(r.languages)[0]?.name ?? null;
+/** What nearly every repo has some of, whatever it's written in. Trending counts the same way (code-control's `feed/trending.rs`). */
+const PROSE = new Set(["Markdown", "JSON", "YAML", "TOML", "Text", "XML", "reStructuredText"]);
+
+/** The language most of a repo's code is in, or its prose's when it has no code; null when it has neither. */
+export function mainLanguage(r: Repo): string | null {
+  const shares = languageShares(r.languages);
+  return (shares.find((l) => !PROSE.has(l.name)) ?? shares[0])?.name ?? null;
+}
 
 /** The languages the owner's repos are mostly in, for the filter: by how many repos, then by name. */
 export function repoLanguages(repos: Repo[]): string[] {

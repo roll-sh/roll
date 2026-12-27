@@ -24,8 +24,13 @@ fn run(reqs: Vec<(&'static str, &'static str, String)>) -> Vec<(u16, Value)> {
 
 /// [`run`] on a cluster of `dialect`.
 fn run_in(dialect: search_es::Dialect, reqs: Vec<(&'static str, String, String)>) -> Vec<(u16, Value)> {
+    run_on(2 << 20, dialect, reqs)
+}
+
+/// [`run_in`] on a stack of `stack` bytes.
+fn run_on(stack: usize, dialect: search_es::Dialect, reqs: Vec<(&'static str, String, String)>) -> Vec<(u16, Value)> {
     std::thread::Builder::new()
-        .stack_size(2 << 20)
+        .stack_size(stack)
         .spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             rt.block_on(async move {
@@ -176,6 +181,8 @@ fn query_languages_bound_their_nesting() {
         sql(format!("SELECT {}", parens(20_000, "1"))),
         sql(format!("SELECT {}", chain("1", " + ", 100_000))),
         eql(format!("any where {}", parens(20_000, "true"))),
+        eql(format!("any where {}", parens(51, "true"))),
+        sql(format!("SELECT {}", parens(151, "1"))),
         eql(format!("any where {}", chain("n == 1", " and ", 100_000))),
         search("kql", format!("{}k:a", "not ".repeat(20_000))),
         search("query_string", parens(20_000, "a")),
@@ -186,11 +193,11 @@ fn query_languages_bound_their_nesting() {
         esql(format!("ROW a = {}true", "NOT ".repeat(290))),
         esql(format!("ROW a = {}", chain("1", " + ", 290))),
         esql(format!("ROW a = {}", parens(140, &chain("1", " + ", 140)))),
-        sql(format!("SELECT {}", parens(240, "1"))),
+        sql(format!("SELECT {}", parens(140, "1"))),
         sql(format!("SELECT {}", chain("1", " + ", 240))),
-        eql(format!("any where {}", parens(240, "true"))),
+        eql(format!("any where {}", parens(45, "true"))),
         search("kql", format!("{}k:a", "not ".repeat(290))),
-        // Elasticsearch's own limits are inclusive, and its languages count nesting, not chains.
+        // The limits are inclusive, and count nesting, not chains.
         esql(format!("ROW a = {}", parens(300, "1"))),
         esql(format!("ROW a = {}", chain("1", " + ", 300))),
         esql(format!("FROM ql | WHERE ({}) AND ({})", chain("n == 1", " OR ", 160), chain("k == \"a\"", " OR ", 160))),
@@ -199,11 +206,11 @@ fn query_languages_bound_their_nesting() {
         sql(format!("SELECT * FROM ql WHERE {}", chain("n = 1", " OR ", 251))),
         sql(format!("SELECT * FROM ql WHERE {}", chain("n = 1", " OR ", 900))),
         ("POST", "/_sql/translate".to_string(), format!("{{\"query\":{}}}", q(format!("SELECT * FROM ql WHERE {}", chain("n = 1", " OR ", 900))))),
-        sql(format!("SELECT {}", parens(250, "1"))),
+        sql(format!("SELECT {}", parens(150, "1"))),
         eql(format!("any where {}", chain("n == 1", " or ", 251))),
-        eql(format!("any where {}", parens(250, "true"))),
-        search("query_string", parens(290, "a")),
-        search("simple_query_string", parens(290, "a")),
+        eql(format!("any where {}", parens(50, "true"))),
+        search("query_string", parens(50, "a")),
+        search("simple_query_string", parens(50, "a")),
     ];
     let mut reqs = vec![
         ("PUT", "/ql".to_string(), r#"{"mappings":{"properties":{"@timestamp":{"type":"date"},"k":{"type":"keyword"},"n":{"type":"long"},"event.category":{"type":"keyword"}}}}"#.to_string()),
@@ -244,11 +251,183 @@ fn query_languages_bound_their_nesting() {
             ppl(format!("source=ql | where {}", parens(20_000, "n = 1"))),
             ppl(format!("source=ql | eval x = {}", chain("n", " + ", 100_000))),
             ppl(format!("search source=ql {}n=1", "NOT ".repeat(20_000))),
-            ppl(format!("source=ql | where {}", parens(290, "n = 1"))),
+            ppl(format!("source=ql | where {}", parens(51, "n = 1"))),
+            ppl(format!("source=ql | where {}", parens(50, "n = 1"))),
         ],
     );
-    for (s, v) in &r[1..4] {
+    for (s, v) in &r[1..5] {
         assert!((400..500).contains(s) && too_deep(v), "{s} {}", v.to_json());
     }
-    assert!(!too_deep(&r[4].1) && r[4].0 < 500, "{:?}", r[4]);
+    assert_eq!(r[5].0, 200, "{:?}", r[5]);
+}
+
+/// At the limit every query language answers on half a worker's stack, planned, profiled and
+/// translated too.
+#[test]
+fn the_deepest_conditions_leave_half_a_stack() {
+    let body = |q: String| format!("{{\"query\":{}}}", Value::Str(q).to_json());
+    // `and` inside `or` inside `and` …, `n` parentheses deep.
+    let mixed = |n: usize, eq: &str| {
+        let open: String = (0..n).map(|i| if i.is_multiple_of(2) { format!("(n {eq} 1 or ") } else { format!("(n {eq} 2 and ") }).collect();
+        format!("{open}n {eq} 1{}", ")".repeat(n))
+    };
+    let index = || {
+        [
+            ("PUT", "/half".to_string(), r#"{"mappings":{"properties":{"@timestamp":{"type":"date"},"n":{"type":"long"},"event.category":{"type":"keyword"}}}}"#.to_string()),
+            ("PUT", "/half/_doc/1?refresh=true".to_string(), r#"{"@timestamp":"2026-01-01","n":1,"event.category":"x"}"#.to_string()),
+        ]
+    };
+    let answered = |what: &str, r: Vec<(u16, Value)>| {
+        for (i, (s, v)) in r[2..].iter().enumerate() {
+            let t = v.to_json();
+            assert!(*s < 500 && !t.contains("maximum expression depth"), "{what} #{i}: {s} {t}");
+        }
+    };
+    let es = [
+        ("POST", "/half/_eql/search".to_string(), body(format!("any where {}", mixed(50, "==")))),
+        ("POST", "/half/_eql/search".to_string(), body(format!("sequence [any where {}] [any where {}]", mixed(50, "=="), mixed(50, "==")))),
+        ("POST", "/_sql".to_string(), body(format!("SELECT n FROM half WHERE {}", mixed(150, "=")))),
+        ("POST", "/_sql/translate".to_string(), body(format!("SELECT n FROM half WHERE {}", mixed(150, "=")))),
+        ("POST", "/_query".to_string(), body(format!("FROM half | WHERE {}", mixed(145, "==")))),
+    ];
+    answered("Elasticsearch", run_on(1 << 20, search_es::Dialect::Elasticsearch, index().into_iter().chain(es).collect()));
+
+    let ppl = |q: String| {
+        let profiled = |k: &str| ("POST", "/_plugins/_ppl".to_string(), format!("{{\"query\":{},\"{k}\":true}}", Value::Str(q.clone()).to_json()));
+        [("POST", "/_plugins/_ppl".to_string(), body(q.clone())), ("POST", "/_plugins/_ppl/_explain".to_string(), body(q.clone())), profiled("profile"), profiled("analyze")]
+    };
+    let os = [
+        ppl(format!("source=half | where {} | fields n", mixed(50, "="))),
+        ppl(format!("source=half | eval a = {} | stats count() by a", mixed(50, "="))),
+        ppl(format!("search source=half {} | fields n", mixed(50, "="))),
+    ];
+    answered("OpenSearch", run_on(1 << 20, search_es::Dialect::OpenSearch, index().into_iter().chain(os.into_iter().flatten()).collect()));
+}
+
+/// A long list of conditions without nesting is one level: EQL and PPL find what it asks for.
+#[test]
+fn long_flat_conditions_run() {
+    let list = |op: &str, first: i64, joined: &str| (first..first + 200).map(|i| format!("n {op} {i}")).collect::<Vec<_>>().join(joined);
+    let body = |q: String| format!("{{\"query\":{}}}", Value::Str(q).to_json());
+    let index = || {
+        [
+            ("PUT", "/flat-c".to_string(), r#"{"mappings":{"properties":{"@timestamp":{"type":"date"},"n":{"type":"long"},"event.category":{"type":"keyword"}}}}"#.to_string()),
+            ("PUT", "/flat-c/_doc/1".to_string(), r#"{"@timestamp":"2026-01-01","n":7,"event.category":"x"}"#.to_string()),
+            ("PUT", "/flat-c/_doc/2?refresh=true".to_string(), r#"{"@timestamp":"2026-01-01","n":700,"event.category":"x"}"#.to_string()),
+        ]
+    };
+
+    let eql = |c: String| ("POST", "/flat-c/_eql/search".to_string(), body(format!("any where {c}")));
+    let r = run_in(search_es::Dialect::Elasticsearch, index().into_iter().chain([eql(list("==", 0, " or ")), eql(list("<", 100, " and "))]).collect());
+    for (s, v) in &r[3..] {
+        assert_eq!((*s, v.pointer(&["hits", "total", "value"]).and_then(Value::as_i64)), (200, Some(1)), "{}", v.to_json());
+    }
+
+    let ppl = |q: String| ("POST", "/_plugins/_ppl".to_string(), body(q));
+    let r = run_in(
+        search_es::Dialect::OpenSearch,
+        index()
+            .into_iter()
+            .chain([
+                ppl(format!("source=flat-c | where {} | fields n", list("=", 0, " or "))),
+                ppl(format!("source=flat-c | where {} | fields n", list("<", 100, " and "))),
+                ppl(format!("search source=flat-c {} | fields n", list("=", 0, " or "))),
+                ppl(format!("search source=flat-c {} | fields n", list("<", 100, " and "))),
+            ])
+            .collect(),
+    );
+    for (s, v) in &r[3..] {
+        assert_eq!((*s, v.get("datarows").map(Value::to_json)), (200, Some("[[7]]".to_string())), "{}", v.to_json());
+    }
+}
+
+/// An operand that stands in several conditions (`BETWEEN`'s, a list of patterns') means the same
+/// in each.
+#[test]
+fn between_and_pattern_lists_choose_their_rows() {
+    let mut reqs = vec![("PUT", "/lists".to_string(), r#"{"mappings":{"properties":{"k":{"type":"keyword"},"n":{"type":"long"}}}}"#.to_string())];
+    for (n, k) in ["a1", "b2", "ab3", "c4", "d5"].iter().enumerate() {
+        reqs.push(("PUT", format!("/lists/_doc/{n}?refresh=true"), format!(r#"{{"k":"{k}","n":{}}}"#, n + 1)));
+    }
+    let made = reqs.len();
+    let sql = [
+        ("n BETWEEN 2 AND 4", "[]", "[[2],[3],[4]]"),
+        ("n NOT BETWEEN 2 AND 4", "[]", "[[1],[5]]"),
+        ("n * 2 BETWEEN 3 AND 6", "[]", "[[2],[3]]"),
+        ("n BETWEEN ? AND ?", "[2,3]", "[[2],[3]]"),
+        ("(n BETWEEN 1 AND 3) = (n BETWEEN 2 AND 5)", "[]", "[[2],[3]]"),
+    ];
+    let esql = [
+        (r#"k LIKE ("a*", "?2")"#, "[]", "[[1],[2],[3]]"),
+        (r#"k NOT LIKE ("a*", "?2")"#, "[]", "[[4],[5]]"),
+        (r#"k RLIKE ("a.*", "c[0-9]")"#, "[]", "[[1],[3],[4]]"),
+        (r#"TO_UPPER(k) LIKE ("A*", "C4")"#, "[]", "[[1],[3],[4]]"),
+        (r#"(k LIKE ("a*", "b*")) == (n < 3)"#, "[]", "[[1],[2],[4],[5]]"),
+        ("k LIKE (?a, ?b) AND n != ?n AND n < ?n + 10", r#"[{"a":"a*"},{"b":"?2"},{"n":1}]"#, "[[2],[3]]"),
+    ];
+    let request = |path: &str, q: String, params: &str| ("POST", path.to_string(), format!("{{\"query\":{},\"params\":{params}}}", Value::Str(q).to_json()));
+    reqs.extend(sql.iter().map(|(c, params, _)| request("/_sql", format!("SELECT n FROM lists WHERE {c} ORDER BY n"), params)));
+    reqs.push(request("/_sql", "SELECT n % 2 AS m, COUNT(*) AS c FROM lists GROUP BY m ORDER BY m".to_string(), "[]"));
+    reqs.extend(esql.iter().map(|(c, params, _)| request("/_query", format!("FROM lists | WHERE {c} | SORT n | KEEP n"), params)));
+    let r = run_in(search_es::Dialect::Elasticsearch, reqs);
+    let want = sql.iter().map(|x| ("rows", x.2)).chain([("rows", "[[0,2],[1,3]]")]).chain(esql.iter().map(|x| ("values", x.2)));
+    for (i, ((s, v), (rows, want))) in r[made..].iter().zip(want).enumerate() {
+        assert_eq!((*s, v.get(rows).map(Value::to_json)), (200, Some(want.to_string())), "#{i}: {}", v.to_json());
+    }
+}
+
+/// A query at the limit runs, highlighted and explained; one level more is a 400 that names the
+/// limit.
+#[test]
+fn text_queries_nest_to_their_limit() {
+    let groups = |n: usize| {
+        let (open, close) = ((0..n).map(|i| if i.is_multiple_of(2) { "(a OR " } else { "(b AND " }).collect::<String>(), ")".repeat(n));
+        format!(r#"{{"query_string":{{"default_field":"t","query":"{open}c{close}"}}}}"#)
+    };
+    let simple = |n: usize| {
+        let (open, close) = ((0..n).map(|i| if i.is_multiple_of(2) { "a | (" } else { "b + (" }).collect::<String>(), ")".repeat(n));
+        format!(r#"{{"simple_query_string":{{"fields":["t"],"query":"{open}c{close}"}}}}"#)
+    };
+    // The innermost rule is a level of its own.
+    let rules = |n: usize| format!(r#"{{"intervals":{{"t":{}}}}}"#, nest(r#"{"match":{"query":"a","filter":{"not_containing":"#, "}}}", r#"{"match":{"query":"x"}}"#, n - 1));
+    let search = |q: String| ("POST", "/deep-t/_search", format!(r#"{{"explain":true,"query":{q},"highlight":{{"fields":{{"t":{{}}}}}}}}"#));
+    let r = run(vec![
+        ("PUT", "/deep-t", r#"{"mappings":{"properties":{"t":{"type":"text"}}}}"#.to_string()),
+        ("PUT", "/deep-t/_doc/1?refresh=true", r#"{"t":"a b c"}"#.to_string()),
+        search(groups(50)),
+        search(simple(50)),
+        search(rules(40)),
+        search(groups(51)),
+        search(simple(51)),
+        search(rules(41)),
+    ]);
+    for (s, v) in &r[2..5] {
+        assert_eq!((*s, v.pointer(&["hits", "total", "value"]).and_then(Value::as_i64)), (200, Some(1)), "{}", v.to_json());
+    }
+    for ((s, v), says) in r[5..].iter().zip(["nests groups deeper than 50 levels", "nests deeper than 50 levels", "nest deeper than 40 levels"]) {
+        let text = v.to_json();
+        assert!(*s == 400 && text.contains(says) && !text.contains("stack") && !text.contains("overflow"), "{s} {text}");
+    }
+}
+
+/// A long query without nesting is one level, however many words it has.
+#[test]
+fn long_flat_text_queries_run() {
+    let words: Vec<String> = (0..200).map(|i| format!("w{i}")).collect();
+    let of = |kind: &str, q: String| ("POST", "/flat-t/_search", format!(r#"{{"query":{{"{kind}":{{"fields":["t"],"query":"{q}"}}}}}}"#));
+    let pairs: Vec<String> = words[..100].iter().map(|w| format!("t:{w}")).collect();
+    let r = run(vec![
+        ("PUT", "/flat-t", r#"{"mappings":{"properties":{"t":{"type":"text"}}}}"#.to_string()),
+        ("PUT", "/flat-t/_doc/1?refresh=true", format!(r#"{{"t":"{}"}}"#, words.join(" "))),
+        of("query_string", words.join(" OR ")),
+        of("query_string", words.join(" AND ")),
+        of("query_string", words.join(" ")),
+        of("query_string", pairs.join(" AND ")),
+        of("simple_query_string", words.join(" | ")),
+        of("simple_query_string", words.join(" + ")),
+        of("simple_query_string", words.join(" ")),
+    ]);
+    for (s, v) in &r[2..] {
+        assert_eq!((*s, v.pointer(&["hits", "total", "value"]).and_then(Value::as_i64)), (200, Some(1)), "{}", v.to_json());
+    }
 }

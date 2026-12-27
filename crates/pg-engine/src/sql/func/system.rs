@@ -308,7 +308,7 @@ fn may_signal(pid: i32, c: &FnCtx, terminate: bool) -> Result<bool> {
 fn blocking_pids(pid: i32, sess: &crate::session::state::SessionState) -> Vec<i32> {
     let mut pids = sess.db.locks.blocking_pids(pid);
     if pids.is_empty() {
-        for db in sess.cluster.opened_databases().iter().filter(|d| !Arc::ptr_eq(d, &sess.db)) {
+        for db in sess.cluster.locking_databases().iter().filter(|d| !Arc::ptr_eq(d, &sess.db)) {
             pids = db.locks.blocking_pids(pid);
             if !pids.is_empty() {
                 break;

@@ -763,6 +763,7 @@ fn respond(
             }
         }
     }
+    let _patterns = search_index::query::patterns::Scope::enter();
     let indices: Vec<(&IndexMeta, &String)> = names
         .iter()
         .filter_map(|(n, shown)| st.metadata.indices.get(n).map(|i| (i.as_ref(), shown)))

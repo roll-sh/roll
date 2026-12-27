@@ -237,9 +237,9 @@ Bodies are JSON. Every error is `{"error": string}`, plus a `code` when a produc
 | `GET /v1/workspace/projects/{id}/homes` | | `{kind, ref, name}[]`: what the project is still home to, which its delete would refuse for (below). For whoever may delete it (403 to its other members); 503 when a product can't say |
 | `PUT /v1/workspace/projects/{id}/homes/{kind}/{ref}` | | `{kind, ref, project}` |
 | `GET /v1/workspace/roles` | | `{roles: [{role, rules}], products, developer_default}` |
-| `GET /v1/workspace/invites` | | the signed-in person's pending `Invite[]` |
-| `POST /v1/workspace/invites/{token}/accept` | | `Member` |
-| `POST /v1/workspace/invites/{token}/decline` | | 204 |
+| `GET /v1/workspace/invites` | | the signed-in person's pending `Invite[]`, each with `inviter`: the handle of who sent it, or null |
+| `POST /v1/workspace/invites/{invite}/accept` | | `Member`; `{invite}` is its id or its link's token |
+| `POST /v1/workspace/invites/{invite}/decline` | | 204 |
 | `GET /v1/workspace/shortcuts` | | the signed-in person's `Shortcut[]` they still reach, newest first ([Shortcuts](#shortcuts)) |
 | `PUT /v1/workspace/shortcuts/{kind}/{ref}` | | `Shortcut`; `kind` is `org` or `project` (`ref` its id) or a resource kind; `project` is null for an org; 404 unless it's an org they're in, or in one and they reach it |
 | `DELETE /v1/workspace/shortcuts/{kind}/{ref}` | | 204 |

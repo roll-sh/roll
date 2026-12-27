@@ -56,6 +56,8 @@ struct Actor {
     persisted: HashMap<u64, u64>,
     live_idx: BTreeMap<u64, u64>,
     next_seq: u64,
+    /// Until then the vhost has to wait ([`crate::pace`]).
+    held_until: u64,
     bytes: Arc<AtomicU64>,
     pending_count: Arc<AtomicU64>,
 }
@@ -81,6 +83,8 @@ fn encode_remove(seqs: &[u64]) -> Bytes {
 
 /// The most messages on their way at a time: a vhost that stops waits for them.
 const FIRE: usize = 1024;
+/// And the most bytes that go at once, all copies together.
+const FIRE_BYTES: usize = 16 << 20;
 
 impl Delayed {
     pub async fn start(vhost: Weak<VHost>, exchange: &str, durable: bool) -> anyhow::Result<Arc<Self>> {
@@ -99,6 +103,7 @@ impl Delayed {
             persisted: HashMap::new(),
             live_idx: BTreeMap::new(),
             next_seq: 0,
+            held_until: 0,
             bytes: bytes.clone(),
             pending_count: pending_count.clone(),
         };
@@ -179,7 +184,7 @@ impl Actor {
     async fn run(mut self, mut rx: mpsc::Receiver<Cmd>, mut told: mpsc::UnboundedReceiver<(u64, Arrived)>) {
         let Some(gate) = self.vhost.upgrade().map(|vh| vh.gate.clone()) else { return };
         loop {
-            let next_due = self.pending.first_key_value().map(|((d, _), _)| *d);
+            let next_due = self.pending.first_key_value().map(|((d, _), _)| (*d).max(self.held_until));
             let sleep = match next_due {
                 Some(d) => Duration::from_millis(d.saturating_sub(crate::now_ms())),
                 None => Duration::from_secs(3600),
@@ -258,15 +263,25 @@ impl Actor {
         let Some(vh) = self.vhost.upgrade() else { return };
         let Some(ex) = vh.exchange(&self.exchange) else { return };
         let now = crate::now_ms();
+        if let Some(wait) = vh.pace.wait() {
+            self.held_until = now + wait.as_millis() as u64;
+            return;
+        }
         let pass = Arc::new(pass);
         let mut due = Vec::new();
+        let (mut copies, mut bytes) = (0, 0);
         while self.out.len() < FIRE
+            && copies < FIRE
+            && bytes < FIRE_BYTES
             && let Some(first) = self.pending.first_entry()
             && first.key().0 <= now
         {
             let ((_, seq), mut h) = first.remove_entry();
             h.tries += 1;
             h.pass = Some(pass.clone());
+            let to = vh.route(&ex, &h.msg).iter().filter(|q| !h.at.contains(q)).count();
+            copies += to;
+            bytes += to.max(1) * h.msg.size();
             due.push(Handed { msg: h.msg.clone(), at: h.at.clone(), tries: h.tries, keep: false, tell: Tell::new(seq, &self.tell) });
             self.out.insert(seq, h);
         }

@@ -177,6 +177,24 @@ impl AuditTo {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuditRow(pub String);
 
+/// How a request ended, when its HTTP status doesn't say (an upstream MCP server's tool answered an
+/// error, in an answer that is a 200): a short code of roll's own, put on the **response's**
+/// extensions by the route. The gate keeps it in the request's audit row (`outcome`). Never what
+/// somebody else wrote: not an upstream's code, nor its text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Outcome(pub String);
+
+impl Outcome {
+    /// The most a code may be, in bytes.
+    pub const MAX: usize = 64;
+
+    /// The code, when it is one: `a-z` and `_`.
+    pub fn code(&self) -> Option<&str> {
+        let ok = !self.0.is_empty() && self.0.len() <= Outcome::MAX && self.0.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+        ok.then_some(self.0.as_str())
+    }
+}
+
 /// A grant's request to roll's MCP server whose own row (`POST /v1/mcp`) the gate would write, in
 /// its extensions with that row's id. When the request is one tool call, the MCP server takes it
 /// ([`EnvelopeRow::take`]) and the gate writes no row of its own: the call's requests through the
