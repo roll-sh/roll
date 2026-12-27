@@ -34,10 +34,14 @@ async fn serve(router: axum::Router) -> SocketAddr {
 }
 
 async fn join(shared: &Shared, store: &MemoryStore, name: &'static str) -> Served {
+    join_at(shared, store, name, sqlite_control::Address::Shared("http://127.0.0.1:1".into())).await
+}
+
+async fn join_at(shared: &Shared, store: &MemoryStore, name: &'static str, address: sqlite_control::Address) -> Served {
     // (16 MB for what a database's clients send: two of the largest bodies below.)
     let mut worker = sqlite_worker::Config::new(sqlite_worker::Program::test());
     (worker.memory.owner, worker.memory.database) = (32 << 20, 16 << 20);
-    let node = shared.node_of(name, sqlite_control::engine::IDLE, worker).await;
+    let node = shared.node_at(name, sqlite_control::engine::IDLE, worker, address).await;
     let internal = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", internal.local_addr().unwrap());
     let backend = Box::new(Memory::new(store.clone()));
@@ -54,17 +58,21 @@ async fn join(shared: &Shared, store: &MemoryStore, name: &'static str) -> Serve
     Served { node, cluster, data, api }
 }
 
-/// Two nodes, and a new database that is the first one's: its id and token.
-async fn two(name: &str) -> (Served, Served, impl AsyncFn() -> (String, String), Shared) {
-    let (shared, store) = (Shared::new(name), MemoryStore::new());
-    let (a, b) = (join(&shared, &store, "node-a").await, join(&shared, &store, "node-b").await);
-    // (Until each knows of the other, every database belongs on it, and moves later.)
+/// Until each knows of the other, every database belongs on it, and moves later.
+async fn meet(a: &Served, b: &Served) {
     let both = async {
         while a.cluster.nodes().len() < 2 || b.cluster.nodes().len() < 2 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     };
     tokio::time::timeout(Duration::from_secs(20), both).await.expect("they find each other");
+}
+
+/// Two nodes, and a new database that is the first one's: its id and token.
+async fn two(name: &str) -> (Served, Served, impl AsyncFn() -> (String, String), Shared) {
+    let (shared, store) = (Shared::new(name), MemoryStore::new());
+    let (a, b) = (join(&shared, &store, "node-a").await, join(&shared, &store, "node-b").await);
+    meet(&a, &b).await;
     let (control, cluster) = (a.node.sqlite.clone(), a.cluster.clone());
     let make = async move || loop {
         let d = control.control.create(tenant_control::Settings { name: Some("d".into()), ..Default::default() }).await.unwrap();
@@ -228,6 +236,44 @@ async fn a_stranger_takes_nothing_of_a_database() {
         let heard = answer(&mut owner, Duration::from_secs(10)).await;
         assert!(heard.as_ref().is_some_and(|a| a.starts_with("HTTP/1.1 200")), "after 200 times {what} the owner hears {heard:?}");
     }
+}
+
+/// A client that says its token only in its first message, as libSQL's own do, reaches its database through any node; with a wrong
+/// token, or another database's, it reaches nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_socket_without_a_token_goes_through_any_node() {
+    let (shared, store) = (Shared::new("sqlite_through"), MemoryStore::new());
+    let address = sqlite_control::Address::Domain("sqlite.r1.roll.test".into());
+    let (a, b) = (join_at(&shared, &store, "node-a", address.clone()).await, join_at(&shared, &store, "node-b", address).await);
+    meet(&a, &b).await;
+    let made = async |name: &str| {
+        let d = a.node.sqlite.control.create(tenant_control::Settings { name: Some(name.into()), ..Default::default() }).await.unwrap();
+        let token = a.node.sqlite.tokens().create(&d.id, Default::default()).unwrap().token;
+        (d.id, token)
+    };
+    let ((id, mine), (_, theirs)) = (made("mine").await, made("theirs").await);
+    let key = tenant_control::lease_key(sqlite_control::PRODUCT, &id);
+    let mut owners = 0;
+    for node in [&a, &b, &a] {
+        for (whose, token, good) in [("its own", &*mine, true), ("another database's", &*theirs, false), ("a wrong", "rlsq_wrong", false)] {
+            let mut r = format!("ws://{}/", node.data).into_client_request().unwrap();
+            r.headers_mut().insert("host", format!("{id}.sqlite.r1.roll.test").parse().unwrap());
+            r.headers_mut().insert("sec-websocket-protocol", "hrana3".parse().unwrap());
+            let mut ws = tokio_tungstenite::connect_async(r).await.unwrap().0;
+            for m in [Message::text(json!({ "type": "hello", "jwt": token }).to_string()), request(1, json!({ "type": "open_stream", "stream_id": 1 })), statement(2, "SELECT 1")] {
+                // (Refused, it may be closed before all is said.)
+                let _ = ws.send(m).await;
+            }
+            let (mut said, mut ran) = (vec![], false);
+            while !ran && let Some(Ok(m)) = tokio::time::timeout(Duration::from_secs(20), ws.next()).await.expect("an answer, or the end") {
+                ran = m.to_text().is_ok_and(|t| t.contains("\"execute\""));
+                said.push(m);
+            }
+            assert_eq!(ran, good, "at the owner: {}, {whose} token: {said:?}", node.cluster.owns(&key));
+        }
+        owners += node.cluster.owns(&key) as u8;
+    }
+    assert!((1..=2).contains(&owners), "through the owner and through the other");
 }
 
 /// A WebSocket that said nothing for so long that its database went to another node is closed when it asks for something, so that

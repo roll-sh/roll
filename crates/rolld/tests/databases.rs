@@ -27,8 +27,12 @@ impl Drop for Rolld {
 }
 
 async fn start(home: &Path) -> Rolld {
+    start_with(home, &[]).await
+}
+
+async fn start_with(home: &Path, env: &[(&str, &str)]) -> Rolld {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_rolld"));
-    cmd.env_clear().env("PATH", home).env("ROLL_HOME", home).env("ROLL_PRODUCTS", "sqlite,mysql").env("ROLL_ADMIN_TOKEN", ADMIN);
+    cmd.env_clear().env("PATH", home).env("ROLL_HOME", home).env("ROLL_PRODUCTS", "sqlite,mysql").env("ROLL_ADMIN_TOKEN", ADMIN).envs(env.iter().copied());
     let started = common::on_any_port(&mut cmd, common::LISTENERS, home);
     let mut child = cmd.spawn().expect("rolld starts");
     let addrs = started.addrs(&mut child).await;
@@ -149,6 +153,50 @@ async fn a_database_that_moves_leaves_its_old_projects_logins_behind() {
     assert_eq!(ended, (true, true), "the old project's logins still open them\n{}", rolld.started.tail());
     assert_eq!(opens(made[0]["auth"]["token"].as_str().unwrap()).await, StatusCode::OK, "one made by hand is the database's own");
     mysql_async::Conn::from_url(made[1]["user"]["url"].as_str().unwrap()).await.unwrap();
+}
+
+/// What an account may have is its plan's (docs/databases/README.md): whose project a database is made in decides whose
+/// limit it is, each product has its own, and a larger plan holds at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_accounts_plan_says_how_many_databases_it_has() {
+    let home = tempfile::tempdir().unwrap();
+    // (Billing on, and nobody asked: Stripe's address is a port that nobody listens on.)
+    let billing = [("ROLL_STRIPE_SECRET_KEY", "sk_test_databases"), ("ROLL_STRIPE_WEBHOOK_SECRET", "whsec_databases"), ("ROLL_STRIPE_API_URL", "http://127.0.0.1:9")];
+    let rolld = start_with(home.path(), &billing).await;
+    let ask = async |method: Method, path: &str, body: Value| {
+        let (status, v) = rolld.api(method, ADMIN, path, body).await;
+        assert!(status.is_success(), "{path}: {status} {v}\n{}", rolld.started.tail());
+        v
+    };
+    let org = ask(Method::POST, "/v1/orgs", json!({ "name": "acme" })).await["id"].as_str().unwrap().to_string();
+    let account = format!("/v1/billing/accounts/{org}");
+    // (One that the operator makes is roll's own, which has no limit.)
+    ask(Method::PATCH, &account, json!({ "internal": false })).await;
+    let project = ask(Method::POST, "/v1/workspace/projects", json!({ "name": "shop", "org": "acme" })).await["id"].as_str().unwrap().to_string();
+    let make = async |kind: &str| {
+        let r = Client::new().post(format!("{}/v1/{kind}/databases", rolld.api)).bearer_auth(ADMIN).header("x-roll-project", &project).json(&json!({ "name": "d" })).send().await.unwrap();
+        (r.status(), r.json::<Value>().await.unwrap())
+    };
+    let mut first = Value::Null;
+    for n in 0..10 {
+        let (status, d) = make("mysql").await;
+        assert_eq!(status, StatusCode::CREATED, "{n}: {d}");
+        if n == 0 {
+            first = d["id"].clone();
+        }
+    }
+    let (status, no) = make("mysql").await;
+    assert!(status == StatusCode::CONFLICT && no["code"] == "limit_reached" && no["error"].as_str().unwrap().contains("the free plan has 10 roll mysql databases"), "{status} {no}");
+    let (status, d) = make("sqlite").await;
+    assert_eq!(status, StatusCode::CREATED, "{d}");
+    let first = first.as_str().unwrap();
+    ask(Method::PUT, &format!("/v1/workspace/projects/{project}/homes/mysql/{first}"), Value::Null).await;
+    let usage = ask(Method::GET, &format!("/v1/mysql/databases/{first}/usage"), Value::Null).await;
+    assert_eq!((&usage["account"]["plan"], &usage["account"]["databases"], &usage["account"]["max_databases"], &usage["cost"]), (&json!("free"), &json!(10), &json!(10), &Value::Null), "{usage}");
+
+    ask(Method::PATCH, &account, json!({ "plan": "pro" })).await;
+    let (status, d) = make("mysql").await;
+    assert_eq!(status, StatusCode::CREATED, "{d}");
 }
 
 /// Neither is released: a node that wasn't told to run them has nothing of them, behind the edge
