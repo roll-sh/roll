@@ -1,0 +1,244 @@
+> create schema fc
+-- CREATE SCHEMA
+
+> set search_path = fc
+-- SET
+
+> create function i(text, text) returns bool language sql volatile as 'select 1; select $1 < $2'
+-- CREATE FUNCTION
+
+> create function j(text, text) returns bool language sql volatile as 'select $1 < $2'
+-- CREATE FUNCTION
+
+> create function m(text, text) returns bool language sql stable security definer as 'select $1 < $2'
+-- CREATE FUNCTION
+
+> create function n(text, text) returns setof bool language sql as 'select $1 < $2'
+-- CREATE FUNCTION
+
+> create function o(a text, b text) returns bool language sql set work_mem = '1MB' as 'select a < b'
+-- CREATE FUNCTION
+
+> create function q(a text, b text) returns bool language sql volatile strict begin atomic select 1; select a < b; end
+-- CREATE FUNCTION
+
+> create function r(a text, b text) returns table (v text) language sql volatile as 'select x from unnest(array[a, b]) x order by x'
+-- CREATE FUNCTION
+
+> create function s(a text[]) returns text language sql security definer as 'select max(x) from unnest(a) x'
+-- CREATE FUNCTION
+
+> create function u(a text) returns text language sql security definer as 'select string_agg(b, '''' order by b, a) from (values (a), (''B'')) v(b)'
+-- CREATE FUNCTION
+
+> create table t (a text collate "en-US-x-icu", b text)
+-- CREATE TABLE
+
+> insert into t values ('a', 'a'), ('B', 'B')
+-- INSERT 0 2
+
+> select i(a, 'B'), j(a, 'B'), m(a, 'B'), n(a, 'B'), o(a, 'B'), q(a, 'B'), s(array[a, 'B']), u(a) from t
+i:bool | j:bool | m:bool | n:bool | o:bool | q:bool | s:text | u:text
+f | f | f | f | f | f | B | BB
+t | t | t | t | t | f | B | aB
+-- SELECT 2
+
+> select i(b, 'B'), j(b, 'B'), m(b, 'B'), n(b, 'B'), o(b, 'B'), q(b, 'B'), s(array[b, 'B']), u(b) from t
+i:bool | j:bool | m:bool | n:bool | o:bool | q:bool | s:text | u:text
+f | f | f | f | f | f | B | BB
+f | f | f | f | f | f | a | Ba
+-- SELECT 2
+
+> select * from r('a' collate "en-US-x-icu", 'B')
+v:text
+B
+a
+-- SELECT 2
+
+> select * from r('a', 'B')
+v:text
+B
+a
+-- SELECT 2
+
+> select t.b, r.v from t, r(t.a, 'B') r
+b:text | v:text
+B | B
+B | B
+a | B
+a | a
+-- SELECT 4
+
+> select * from n('a' collate "en-US-x-icu", 'B')
+n:bool
+t
+-- SELECT 1
+
+> select m('a' collate "en-US-x-icu", 'B'), m('a', 'B'), m('a' collate "en-US-x-icu", 'B')
+m:bool | m:bool | m:bool
+t | f | t
+-- SELECT 1
+
+> prepare p(text) as select m($1 collate "en-US-x-icu", 'B'), m($1, 'B')
+-- PREPARE
+
+> execute p('a')
+m:bool | m:bool
+t | f
+-- SELECT 1
+
+> drop table t
+-- DROP TABLE
+
+> create function z1(a text, b text) returns bool language sql return a < b
+-- CREATE FUNCTION
+
+> create function z2(a text, b text) returns bool language sql begin atomic select a < b; end
+-- CREATE FUNCTION
+
+> create function z3(a text, b text) returns bool language sql volatile begin atomic select a < b; end
+-- CREATE FUNCTION
+
+> create function z4(a text, b text) returns bool language sql security definer begin atomic select a < b; end
+-- CREATE FUNCTION
+
+> create function z5(a text, b text) returns setof text language sql begin atomic select x from unnest(array[a, b]) x order by x; end
+-- CREATE FUNCTION
+
+> create function z6(a text) returns bool language sql return a collate "en-US-x-icu" < 'B'
+-- CREATE FUNCTION
+
+> create function z7(a text, b text) returns bool language sql set work_mem = '1MB' begin atomic select a < b; end
+-- CREATE FUNCTION
+
+> create table t (a text collate "en-US-x-icu", b text)
+-- CREATE TABLE
+
+> insert into t values ('a', 'a'), ('B', 'B')
+-- INSERT 0 2
+
+> select z1(a, 'B'), z2(a, 'B'), z3(a, 'B'), z4(a, 'B'), z6(b), z7(a, 'B') from t
+z1:bool | z2:bool | z3:bool | z4:bool | z6:bool | z7:bool
+f | f | f | f | f | f
+f | f | f | f | t | f
+-- SELECT 2
+
+> select * from z5('a' collate "en-US-x-icu", 'B')
+z5:text
+B
+a
+-- SELECT 2
+
+> select z1('a' collate "en-US-x-icu", 'B')
+z1:bool
+f
+-- SELECT 1
+
+> create view v as select z1(a, 'B') from t
+-- CREATE VIEW
+
+> table v
+z1:bool
+f
+f
+-- SELECT 2
+
+> select pg_get_viewdef('v')
+pg_get_viewdef:text
+ SELECT z1(a, 'B'::text) AS z1
+   FROM t;
+-- SELECT 1
+
+> create function ci(text, text) returns bool language internal immutable as 'text_lt'
+-- CREATE FUNCTION
+
+> select ci(a, 'B'), ci(b, 'B') from t
+ci:bool | ci:bool
+f | f
+t | f
+-- SELECT 2
+
+> drop table t cascade
+NOTICE 00000: drop cascades to view v
+-- DROP TABLE
+
+> create function f(text, text) returns bool language plpgsql immutable as 'begin return $1 < $2; end'
+-- CREATE FUNCTION
+
+> create function g2(a text, b text) returns text language plpgsql as 'declare r text; begin select string_agg(v, '' '' order by v) into r from unnest(array[a, b]) v; return r || upper(a); end'
+-- CREATE FUNCTION
+
+> create function h(text, text) returns bool language sql as 'select $1 < $2'
+-- CREATE FUNCTION
+
+> create function i2(text, text) returns bool language sql volatile as 'select 1; select $1 < $2'
+-- CREATE FUNCTION
+
+> create function k(text) returns text language plpgsql as 'declare x text := $1; y text collate "C" := $1; begin return (x < ''B'')::text || (y < ''B'')::text; end'
+-- CREATE FUNCTION
+
+> select f('a', 'B'), f('a' collate "en-US-x-icu", 'B'), h('a', 'B'), h('a' collate "en-US-x-icu", 'B'), i2('a' collate "en-US-x-icu", 'B')
+f:bool | f:bool | h:bool | h:bool | i2:bool
+f | t | f | t | t
+-- SELECT 1
+
+> select g2('a', 'B'), g2('a' collate "en-US-x-icu", 'B'), k('a'), k('a' collate "en-US-x-icu")
+g2:text | g2:text | k:text | k:text
+B aA | a BA | falsefalse | truefalse
+-- SELECT 1
+
+> create table t (a text collate "en-US-x-icu", b text)
+-- CREATE TABLE
+
+> insert into t values ('a', 'a'), ('B', 'B')
+-- INSERT 0 2
+
+> select f(a, 'B'), f(b, 'B'), g2(a, 'B'), h(a, 'B') from t
+f:bool | f:bool | g2:text | h:bool
+f | f | B BB | f
+t | f | a BA | t
+-- SELECT 2
+
+> select f(a, b collate "C") from t
+f:bool
+f
+f
+-- SELECT 2
+
+> select f(a, (select b collate "C" from t limit 1)) from t
+f:bool
+f
+t
+-- SELECT 2
+
+> create type tc as (x text, y int)
+-- CREATE TYPE
+
+> create function l(anyelement, anyelement) returns bool language plpgsql as 'begin return $1 < $2; end'
+-- CREATE FUNCTION
+
+> select l('a'::text, 'B'), l('a'::text collate "en-US-x-icu", 'B'), l(array['a'] collate "en-US-x-icu", array['B'])
+l:bool | l:bool | l:bool
+f | t | t
+-- SELECT 1
+
+> create domain dc as text collate "en-US-x-icu"
+-- CREATE DOMAIN
+
+> create function dz(a dc, b dc) returns bool language sql return a < b
+-- CREATE FUNCTION
+
+> create function dy(a dc, b dc) returns bool language sql as 'select a < b'
+-- CREATE FUNCTION
+
+> select dz('a', 'B'), dz('a'::text collate "C", 'B'), dy('a', 'B'), dy('a'::dc, 'B')
+dz:bool | dz:bool | dy:bool | dy:bool
+t | t | t | t
+-- SELECT 1
+
+> set client_min_messages = error
+-- SET
+
+> drop schema fc cascade
+-- DROP SCHEMA
+

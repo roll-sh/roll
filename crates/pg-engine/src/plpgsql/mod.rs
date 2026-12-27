@@ -770,13 +770,13 @@ fn call_function_in(
         if f.language == "sql" {
             // Its statements run in the caller's context: their rows aren't the caller's.
             let processed = ctx.processed.get();
-            let r = call_sql(ctx, f, args);
+            let r = call_sql(ctx, f, args, coll);
             ctx.processed.set(processed);
             return r;
         }
         // LANGUAGE internal: prosrc names the built-in function to run.
         if f.language == "internal" {
-            return call_internal(ctx, f, args);
+            return call_internal(ctx, f, args, coll);
         }
         mark_loaded(ctx);
         call_routine(ctx, f, args, true, coll)
@@ -784,7 +784,7 @@ fn call_function_in(
 }
 
 /// Run the built-in LANGUAGE internal function `f` names (prosrc) over `args`.
-fn call_internal(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
+fn call_internal(ctx: &ExecCtx, f: &Function, args: Vec<Value>, coll: Option<&str>) -> Result<Vec<Row>> {
     let _d = DefinerGuard::enter(ctx, f);
     let caller = ctx;
     let resynced = ctx.path_stale().then(|| ctx.resynced());
@@ -804,7 +804,7 @@ fn call_internal(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Ro
         ),
         ..f.clone()
     };
-    let consts: Vec<Expr> = args.iter().zip(&f.args).map(|(v, (_, t))| Expr::Const(v.clone(), t.clone())).collect();
+    let consts = constants(args.iter().zip(f.args.iter().map(|a| &a.1)), coll);
     let mut b = Binder::new(ctx, Vec::new());
     b.sql_fn_statement = true;
     let (plan, cols) = crate::sql::scs::quietly(|| b.bind_user_body(&one, &consts))?;
@@ -1065,9 +1065,21 @@ fn body_locked(ctx: &ExecCtx, bind: impl Fn(&mut Binder) -> Result<(Plan, Vec<Ou
     Ok(r)
 }
 
+/// A SQL function's parameters as constants: values of these types, under the call's input collation `coll`.
+pub(crate) fn constants<'a>(args: impl Iterator<Item = (&'a Value, &'a DataType)>, coll: Option<&str>) -> Vec<Expr> {
+    args.map(|(v, t)| {
+        let k = Expr::Const(v.clone(), t.clone());
+        match coll {
+            Some(c) if t.collatable() => Expr::Collate(Box::new(k), c.into(), crate::sql::binder::IMPLICIT_COLLATE),
+            _ => k,
+        }
+    })
+    .collect()
+}
+
 /// Run a SQL function's statements in order over `args`; the last one's rows are the result,
-/// shaped like `call_function`'s.
-fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
+/// shaped like `call_function`'s. Its parameters have the call's input collation `coll` (None: the default).
+fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>, coll: Option<&str>) -> Result<Vec<Row>> {
     use crate::sql::binder::sql_fn_frame;
     let _d = DefinerGuard::enter(ctx, f);
     let stmts = crate::sql::parse::parse_body(f);
@@ -1075,11 +1087,7 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
         ctx.notice(w);
     }
     let stmts = stmts?;
-    let consts: Vec<Expr> = args
-        .iter()
-        .zip(&f.args)
-        .map(|(v, (_, t))| Expr::Const(v.clone(), t.clone()))
-        .collect();
+    let consts = constants(args.iter().zip(f.args.iter().map(|a| &a.1)), coll);
     let mut last: (Vec<Row>, Vec<OutCol>) = (Vec::new(), Vec::new());
     let mut result = None;
     let caller = ctx;
@@ -1557,7 +1565,7 @@ fn call_procedure_in(
         } else {
             f.ret.clone()
         };
-        let rows = call_sql(ctx, &fx, inputs)?;
+        let rows = call_sql(ctx, &fx, inputs, None)?;
         return Ok((!f.out_cols.is_empty()).then(|| match rows.into_iter().next() {
             Some(r) if !r.is_empty() => r,
             _ => vec![Value::Null; f.out_cols.len()],
