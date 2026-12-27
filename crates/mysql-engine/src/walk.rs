@@ -102,6 +102,9 @@ pub fn ahead<T>(f: impl FnOnce() -> T) -> T {
 const TALL: u32 = 32;
 /// Enough for the highest tree there can be, unoptimised.
 const TALL_STACK: usize = 24 << 20;
+/// What a level of something that nests should have ([`nested`]): a plan's node for each batch, a cascade. More than
+/// is asked for in it for every row, for the same reason as below.
+const LEVEL_STACK: usize = 1 << 20;
 /// What a statement and its large steps should have before them, whatever called them: clearly more than anything asks
 /// for that is done for every value or row ([`ahead`]). Or one that began with a little more than that would fetch
 /// a stack for each of them, and the kernel's work is many times theirs. And less than a worker has in all.
@@ -138,7 +141,7 @@ pub struct Deep<'s, T> {
 /// One level of something that nests.
 #[track_caller]
 pub fn nested<'s, T>(f: impl Future<Output = T> + Send + 's) -> Deep<'s, T> {
-    Deep { inner: Some(Box::pin(f)), stack: (384 << 10, 4 << 20), at: Location::caller() }
+    Deep { inner: Some(Box::pin(f)), stack: (LEVEL_STACK, 4 << 20), at: Location::caller() }
 }
 
 /// A future too large for what may be left of a stack: a statement, and each of its large steps.
