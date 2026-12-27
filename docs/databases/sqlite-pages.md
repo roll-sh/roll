@@ -7,6 +7,7 @@
 - **Tell a client only what is durable.** `Writer::commit` lets the next writer in at once, so a writer may read a commit that isn't in object storage yet. Before an answer goes out, wait for `Db::durable` of the version it was read or written at. A snapshot from `Db::snapshot` is always of a durable version.
 - **Before closing a database nobody uses, wait for `Db::settled`.** Requests go on being served meanwhile. After a large import it lets the merges finish; without it the next wake-up reads an index for each of many layers. A node that goes down calls `Db::close_soon` instead.
 - **When `Db::lost` resolves, or an operation answers `Fenced` or a failed write, drop the `Db`** and open the database again. The same after a `close` that failed: the log has everything acknowledged.
+  A state (a flush, a merge, the layers of a large transaction) that couldn't be stored ends the open database too, whatever the error was: it may be stored and only the answer lost, and then what it let go of may be deleted at any moment (`tests/back.rs`). See "When storage is away".
 - **Don't hold a snapshot for a day.** What it reads is kept for the log's quarantine (24 hours) after a merge replaced it, not longer.
 - A restore is a branch at a moment that takes the old database's place in the catalog.
 - The disk cache's directory belongs to one process.
@@ -57,6 +58,16 @@ Of that, waiting for object storage is about 0.2 s: in virtual time a like scan 
 A branch adds about 2 KB.
 
 How many commits share an upload of the log is up to the node's traffic, so the last column assumes one for every 100. A large import takes its size twice while the history before it is kept: the layers it was committed in, and the parts they were merged into.
+
+## When storage is away
+
+2026-12-27, `tests/store.rs`, `a_state_that_isnt_stored_ends_the_open_database_and_costs_no_commit` (virtual time), and requests through sqlite-control on one node, 20 s long with its log's `answer` at 5 s instead of 60.
+
+- **A state is tried six times, with 1.6 s of pauses in all**, each try with the storage client's own retries (up to ten, or three minutes). So an outage that the client rides out ends nothing. Where every request is refused at once, the database was given up 1.8 s after the commit that made the flush due. Before 2026-12-27 it went on, until a commit that waited for the same manifest gave up after 60 s.
+- **No acknowledged commit is lost, and none is said to have failed that may be stored.** The log decides: a commit that waits hears that it's stored, or `Unknown`. A large transaction whose layers couldn't be named isn't in the log yet, so that one did fail.
+- **Only databases with a state on its way are given up.** Another one on the same node was read all the time.
+- **Nothing is opened again by itself.** An open that fails costs one or two requests, one open at a time for a database, and is made only for a request of a client: 951 GETs for 951 refused requests, as many as before.
+- **The price: what memory could still serve fails sooner.** While nothing can be read, a database that was given up can't be opened, so its reads fail until storage is back. If only the manifest can't be written, a node of its own opens it again and its readers noticed nothing (570 of 570 answered). In a cluster the open that follows claims the database, which writes the manifest, so there reads wait for that too.
 
 ## Limits
 
