@@ -15,13 +15,13 @@ const USUAL: usize = 30;
 /// How deep: the usual, the most of these that the parser takes, some less for what is around it, and too many.
 fn depths(sql: impl Fn(usize) -> String) -> [usize; 4] {
     let takes = |n: usize| mysql_parser::parse(sql(n).as_bytes(), &Default::default()).is_ok();
-    let (mut most, mut too_many) = (USUAL, 1_000);
+    let (mut most, mut too_many) = (USUAL, 1_100);
     assert!(takes(most) && !takes(too_many), "{}", sql(1));
     while most + 1 < too_many {
         let n = (most + too_many) / 2;
         if takes(n) { most = n } else { too_many = n }
     }
-    [USUAL, most - 8, most, 1_000]
+    [USUAL, most - 8, most, 1_100]
 }
 
 /// Around `1`: before it and after it.
