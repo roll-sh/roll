@@ -51,7 +51,7 @@ impl Random {
             12 => (Type::members(Kind::Set, vec![b"x".to_vec(), b"y".to_vec()], Collation::DEFAULT), Value::UInt(self.below(4) as u64)),
             13 => {
                 let j = Json::parse(self.pick(&["null", "[]", r#"{"a":[1,{"b":"x"}],"é":true}"#, "1.5", "\"12\""])).unwrap();
-                (Type::new(Kind::Json), Value::Json(Arc::new(j.into())))
+                (Type::new(Kind::Json), Value::Json(Arc::new(j.try_into().unwrap())))
             }
             14 => {
                 let b = self.text();

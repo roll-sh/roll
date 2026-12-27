@@ -13,6 +13,7 @@ use idle::{asked, live, process, who};
 use futures::StreamExt;
 use serde_json::json;
 use std::time::{Duration, Instant};
+use tenant_control::{Allowance, For, Limits, Payer};
 
 sqlite_worker::test_worker!();
 
@@ -24,6 +25,13 @@ async fn databases_nobody_uses_cost_nothing() {
     let (databases, seconds) = (asked("ROLL_IDLE_DATABASES", 1_000), asked("ROLL_IDLE_SECONDS", 5));
     let shared = Shared::new("sqlite_idle");
     let n = shared.node_with("test", Duration::from_millis(500)).await;
+    // Each has an account of its own, with a plan's limits, as on the fleet.
+    let c = &n.sqlite.control;
+    c.paid_by(Box::new(|id| Ok(Some(Payer { account: format!("usr_{id}"), percent: 100 }))));
+    c.allowances(Box::new(|of| Ok(match of {
+        For::Account(a) => Some(Allowance { account: a.into(), plan: "free".into(), limits: Some(Limits::new(100, 500 << 20, 3)), capped: false }),
+        _ => None,
+    })));
     // Each made and used once, then all of them let go and counted.
     let last = parking_lot::Mutex::new(String::new());
     let use_once = async |count: u64| {
@@ -45,6 +53,9 @@ async fn databases_nobody_uses_cost_nothing() {
         }
         n.sqlite.control.usage.flush().await;
         assert_eq!(n.sqlite.control.usage.pending(), 0);
+        // (A minute later, when nothing was used any more.)
+        n.sqlite.control.usage.flush().await;
+        assert_eq!(n.sqlite.control.accounts_known(), 0);
     };
     // What a node has once it was in use: its pools and caches of everything but databases.
     use_once(if databases == 0 { 0 } else { 64 }).await;

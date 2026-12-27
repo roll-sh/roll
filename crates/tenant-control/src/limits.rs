@@ -16,6 +16,8 @@ pub struct Limits {
     pub databases: i64,
     /// Their data as it is now, so that deleting helps at once: neither their history nor what they share.
     pub stored_bytes: i64,
+    /// So many times that with all history and the trash. Past it history gets shorter ([`crate::history`]).
+    with_history: i64,
 }
 
 // (As the dashboard counts them.)
@@ -28,30 +30,35 @@ type Plans = [(&'static str, Limits); 4];
 /// **Decided** by the user on 2026-12-27. A plan that isn't here has no limit (`enterprise`, whose contract says it, and
 /// roll's own).
 const SQLITE: Plans = [
-    ("free", Limits { databases: 100, stored_bytes: 500 * MB }),
-    ("pro", Limits { databases: 1_000, stored_bytes: 50 * GB }),
-    ("team", Limits { databases: 10_000, stored_bytes: 500 * GB }),
-    ("scale", Limits { databases: 100_000, stored_bytes: 5 * TB }),
+    ("free", Limits { databases: 100, stored_bytes: 500 * MB, with_history: 3 }),
+    ("pro", Limits { databases: 1_000, stored_bytes: 50 * GB, with_history: 10 }),
+    ("team", Limits { databases: 10_000, stored_bytes: 500 * GB, with_history: 10 }),
+    ("scale", Limits { databases: 100_000, stored_bytes: 5 * TB, with_history: 10 }),
 ];
 
 /// **Proposed**, for the user to decide. Fewer databases, as nobody makes one for each of their agents or users here; the
 /// same storage, as it costs the same.
 const MYSQL: Plans = [
-    ("free", Limits { databases: 10, stored_bytes: 500 * MB }),
-    ("pro", Limits { databases: 100, stored_bytes: 50 * GB }),
-    ("team", Limits { databases: 1_000, stored_bytes: 500 * GB }),
-    ("scale", Limits { databases: 10_000, stored_bytes: 5 * TB }),
+    ("free", Limits { databases: 10, stored_bytes: 500 * MB, with_history: 3 }),
+    ("pro", Limits { databases: 100, stored_bytes: 50 * GB, with_history: 10 }),
+    ("team", Limits { databases: 1_000, stored_bytes: 500 * GB, with_history: 10 }),
+    ("scale", Limits { databases: 10_000, stored_bytes: 5 * TB, with_history: 10 }),
 ];
 
 /// **Proposed.** Deleted ones are there for some days more, and deleting has to help at once: so many times the number,
 /// they and the others together. Who makes and deletes without end fills nothing.
 const WITH_TRASH: i64 = 3;
 
-/// **Proposed.** The same for bytes, with all history: so many times what may be stored. More, as a small database that is
-/// updated all the time has a long history, and what was just written is stored twice until it's merged.
-const WITH_HISTORY: i64 = 10;
-
 impl Limits {
+    pub fn new(databases: i64, stored_bytes: i64, with_history: i64) -> Self {
+        Self { databases, stored_bytes, with_history }
+    }
+
+    /// The most that all of it may be.
+    pub fn all_bytes(&self) -> i64 {
+        self.with_history.saturating_mul(self.stored_bytes)
+    }
+
     pub fn of(product: Product, plan: &str) -> Option<Limits> {
         let plans = if product.name == "sqlite" { &SQLITE } else { &MYSQL };
         plans.iter().find(|p| p.0 == plan).map(|p| p.1)
@@ -66,7 +73,9 @@ pub struct Held {
     pub deleted: i64,
     /// As [`Limits::stored_bytes`].
     pub stored_bytes: i64,
-    /// All that is on its bill: history, and what is in the trash.
+    /// The same of those in the trash too, and what is kept for others: what no shorter history makes less.
+    pub bare_bytes: i64,
+    /// All that is on its bill, with history.
     pub all_bytes: i64,
 }
 
@@ -137,8 +146,8 @@ impl Allowance {
         if adds == Adds::Copy {
             return Ok(());
         }
-        if held.all_bytes >= WITH_HISTORY * l.stored_bytes {
-            return refuse(format!("this account's roll {product} databases store {} with their history and the deleted ones, which count for some days more: the {plan} plan has room for {} with those", size(held.all_bytes), size(WITH_HISTORY * l.stored_bytes)));
+        if held.all_bytes >= l.all_bytes() {
+            return refuse(format!("this account's roll {product} databases store {} with their history and the deleted ones, which count for some days more: the {plan} plan has room for {} with those", size(held.all_bytes), size(l.all_bytes())));
         }
         if held.stored_bytes >= l.stored_bytes {
             return refuse(format!("the {plan} plan stores {} in roll {product}, and this account's databases there store {}: delete what isn't needed, or change the plan", size(l.stored_bytes), size(held.stored_bytes)));
@@ -148,7 +157,12 @@ impl Allowance {
 
     /// Whether its databases may grow.
     pub fn may_grow(&self, held: Held) -> bool {
-        !self.capped && self.limits.is_none_or(|l| held.stored_bytes < l.stored_bytes && held.all_bytes < WITH_HISTORY * l.stored_bytes)
+        !self.capped && self.limits.is_none_or(|l| held.stored_bytes < l.stored_bytes)
+    }
+
+    /// Whether its databases store so much with their history that it's to be shorter.
+    pub(crate) fn crowded(&self, held: Held) -> bool {
+        self.limits.is_some_and(|l| held.all_bytes >= l.all_bytes())
     }
 }
 
@@ -233,14 +247,15 @@ impl Catalog {
 /// One that is being made counts as one that is there. Of a database's data what it shares isn't its own, and of what is
 /// its own the history isn't its data: the smaller of the two is both.
 fn held(c: &Conn<'_>, account: &str) -> code_sql::Result<Held> {
-    let sql = "SELECT CAST(COALESCE(SUM(a.live), 0) AS BIGINT), COUNT(*), CAST(COALESCE(SUM(a.live * CASE WHEN a.size < a.own THEN a.size ELSE a.own END), 0) AS BIGINT), CAST(COALESCE(SUM(a.own + a.kept), 0) AS BIGINT)
+    let sql = "SELECT CAST(COALESCE(SUM(a.live), 0) AS BIGINT), COUNT(*), CAST(COALESCE(SUM(a.live * CASE WHEN a.size < a.own THEN a.size ELSE a.own END), 0) AS BIGINT), CAST(COALESCE(SUM(a.own + a.kept), 0) AS BIGINT),
+                 CAST(COALESCE(SUM(a.kept + CASE WHEN a.size < a.own THEN a.size ELSE a.own END), 0) AS BIGINT)
                  FROM (SELECT CASE WHEN d.deleted_ms IS NULL OR d.purge_ms - d.deleted_ms BETWEEN 1 AND ?2 THEN 1 ELSE 0 END AS live, d.size_bytes AS size,
                          COALESCE(u.stored_bytes + u.growing_bytes, 0) AS own, COALESCE(u.kept_bytes, 0) AS kept
                        FROM databases d LEFT JOIN usage_days u ON u.id = d.id AND u.day = (SELECT MAX(l.day) FROM usage_days l WHERE l.id = d.id)
                        WHERE d.account = ?1) a";
     c.query_row(sql, params![account, MAKING_MS], |r| {
         let (databases, all): (i64, i64) = (r.get(0)?, r.get(1)?);
-        Ok(Held { databases, deleted: all - databases, stored_bytes: r.get(2)?, all_bytes: r.get(3)? })
+        Ok(Held { databases, deleted: all - databases, stored_bytes: r.get(2)?, all_bytes: r.get(3)?, bare_bytes: r.get(4)? })
     })
 }
 
@@ -255,7 +270,7 @@ mod tests {
         let of = |plan| Allowance { account: "usr_a".into(), plan: String::from(plan), limits: Limits::of(PRODUCT, plan), capped: false };
         let (free, none) = (of("free"), of("enterprise"));
         let one_more = |held, adds| free.one_more(PRODUCT, held, adds);
-        let held = |databases, deleted, stored_bytes| Held { databases, deleted, stored_bytes, all_bytes: stored_bytes };
+        let held = |databases, deleted, stored_bytes| Held { databases, deleted, stored_bytes, bare_bytes: stored_bytes, all_bytes: stored_bytes };
         assert!(one_more(held(99, 100, 499 * MB), Adds::Database).is_ok() && free.may_grow(held(0, 0, 499 * MB)));
         for (has, adds, says) in [
             (held(100, 0, 0), Adds::Database, "has 100 roll sqlite databases, and this account has 100"),
@@ -269,11 +284,13 @@ mod tests {
         // A restore of an account that has all its databases makes none, and one that is full may go back.
         assert!(one_more(held(100, 0, 600 * MB), Adds::Copy).is_ok() && one_more(held(99, 300, 600 * MB), Adds::Undeleted).is_ok());
         assert!(!free.may_grow(held(0, 0, 500 * MB)));
-        // Deleting helps at once, up to a point: history and the trash are there for some days more.
-        let with = |all_bytes| Held { all_bytes, ..held(0, 1, 0) };
-        assert!(free.may_grow(with(4_999 * MB)) && !free.may_grow(with(5_000 * MB)));
-        assert!(one_more(with(5_000 * MB), Adds::Database).unwrap_err().to_string().contains("store 4.9 GB with their history and the deleted ones"));
-        assert!(one_more(with(5_000 * MB), Adds::Copy).is_ok());
+        // Deleting helps at once, up to a point: history and the trash are there for some days more, and then nothing new is
+        // made. What is there grows all the same.
+        let with = |bare_bytes, all_bytes| Held { bare_bytes, all_bytes, ..held(1, 1, 0) };
+        assert!(one_more(with(0, 1_499 * MB), Adds::Database).is_ok() && free.may_grow(with(1_500 * MB, 9_000 * MB)));
+        assert!(one_more(with(0, 1_500 * MB), Adds::Database).unwrap_err().to_string().contains("store 1.5 GB with their history and the deleted ones"));
+        assert!(one_more(with(1_500 * MB, 1_500 * MB), Adds::Copy).is_ok());
+        assert!(free.crowded(with(0, 1_500 * MB)) && !free.crowded(with(0, 1_499 * MB)) && !of("pro").crowded(with(0, 499 * GB)));
         assert!(none.one_more(PRODUCT, held(1 << 40, 0, i64::MAX), Adds::Database).is_ok() && none.may_grow(held(0, 0, i64::MAX)));
         // At the spend cap nothing is made and nothing grows, whatever the plan. Going back stays a way out.
         let capped = Allowance { capped: true, ..none };

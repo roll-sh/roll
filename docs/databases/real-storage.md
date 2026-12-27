@@ -83,6 +83,18 @@ had written 100 MB of pages that don't pack took 254 GETs each to close, $0.40 f
 the commits themselves cost, which shared their uploads. Rows that fit (64 mysql databases, some 250 small commits each) took
 0.7.
 
+Nothing changes for that now (decided 2026-12-27). Both products store their state before a close, so what is read back is
+only for the history. **Calculated** from the numbers above, for commits of 6.2 KB, not measured:
+
+- *What it is worth.* $0.40 once for a million such commits, whose history costs $0.14 to store, every month.
+- *If it ever shows on a bill:* write history out early, once the 16 MB are full. One PUT costs as much as 12.5 GETs. With 64 busy
+  databases on a node it would hold some 40 commits: $0.12 a million. From about 200 on it holds 13 or fewer and gains
+  nothing, so there it has to stay as it is.
+- *Not worth it:* one ranged read for neighbours in a segment (a database usually has one piece in each), and
+  closing the databases of a segment together ($0.006 a million, but only when a node shuts down). Leaving the
+  commits in the shared segments would cost no request, but then databases that sleep are no longer free for the
+  collection of garbage, and the rules that keep acknowledged commits would need a new proof.
+
 ## Against AWS
 
 **Not run yet. It needs the user's yes, and a bucket and a key of its own.** Never the fleet's bucket or keys.

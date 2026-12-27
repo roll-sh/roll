@@ -17,6 +17,8 @@ export interface ServerlessDb {
   parent_at_ms: number | null;
   /** How far back it can be restored or branched, 0 to 30. */
   history_days: number;
+  /** How far back it goes now, if less: its account stores as much with history as its plan gives. */
+  history_ms?: number | null;
   /** Only its project's admins change it. */
   protected: boolean;
   /** Its data when it was last used. */
@@ -31,6 +33,8 @@ export interface ServerlessDb {
 export interface ServerlessDetail {
   /** Null: its history couldn't be read just now. */
   restorable_from_ms: number | null;
+  /** When its history gets shorter, and to what: its account stores too much with it. */
+  shorter?: { from_ms: number; history_ms: number } | null;
   branches: number;
 }
 export interface ServerlessPricing {

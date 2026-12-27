@@ -56,20 +56,28 @@ struct Pending {
     timer: bool,
 }
 
+/// Told which databases did something since the last time.
+type OnWritten = Box<dyn Fn(&[String]) + Send + Sync>;
+
 /// The node's counters. Empty, and without a timer, while no database is used.
 pub struct Usage {
     catalog: Catalog,
     pending: Mutex<Pending>,
-    written: std::sync::OnceLock<Box<dyn Fn(&[String]) + Send + Sync>>,
+    written: std::sync::OnceLock<OnWritten>,
+    every: Duration,
 }
 
 impl Usage {
     pub fn new(catalog: Catalog) -> Arc<Self> {
-        Arc::new(Self { catalog, pending: Mutex::default(), written: Default::default() })
+        Self::writing(catalog, FLUSH_EVERY)
     }
 
-    /// Tell `f` which databases did something, after each time that is written. Set once.
-    pub(crate) fn on_written(&self, f: Box<dyn Fn(&[String]) + Send + Sync>) {
+    fn writing(catalog: Catalog, every: Duration) -> Arc<Self> {
+        Arc::new(Self { catalog, pending: Mutex::default(), written: Default::default(), every })
+    }
+
+    /// Tell `f` which databases did something, after each time that is written, and of none when none did. Set once.
+    pub(crate) fn on_written(&self, f: OnWritten) {
         let _ = self.written.set(f);
     }
 
@@ -88,10 +96,12 @@ impl Usage {
             let me = self.clone();
             tokio::spawn(async move {
                 loop {
-                    tokio::time::sleep(FLUSH_EVERY).await;
+                    tokio::time::sleep(me.every).await;
+                    // (Once more after the last use, with nothing to write: whoever keeps something for those in use hears it.)
+                    let none = me.pending() == 0;
                     me.flush().await;
                     let mut p = me.pending.lock();
-                    if p.used.is_empty() {
+                    if none && p.used.is_empty() {
                         *p = Pending::default();
                         return;
                     }
@@ -105,6 +115,9 @@ impl Usage {
         // (Taken, not drained: that would keep room for as many as there ever were.)
         let used: Vec<(String, Used)> = std::mem::take(&mut self.pending.lock().used).into_iter().collect();
         if used.is_empty() {
+            if let Some(f) = self.written.get() {
+                f(&[]);
+            }
             return;
         }
         let me = self.clone();
@@ -246,6 +259,23 @@ pub(crate) fn date(day: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The timer runs until nothing was used for a whole round, and says so once.
+    #[tokio::test]
+    async fn who_keeps_something_for_databases_in_use_hears_when_none_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = code_sql::Db::open(&code_sql::Target::Sqlite(dir.path().join("c.db"))).unwrap();
+        let usage = Usage::writing(Catalog::open(db, crate::Product { name: "sqlite", id_prefix: "sq-" }).unwrap(), Duration::from_millis(50));
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let t = told.clone();
+        usage.on_written(Box::new(move |ids| t.lock().push(ids.len())));
+        for _ in 0..2 {
+            usage.add("sq-a", Used { queries: 1, ..Default::default() });
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(std::mem::take(&mut *told.lock()), [1, 0]);
+            assert!(!usage.pending.lock().timer, "its timer runs on an idle node");
+        }
+    }
 
     #[test]
     fn storage_is_paid_between_days_of_use_and_only_within_the_window() {

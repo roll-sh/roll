@@ -2,7 +2,7 @@
 
 use crate::catalog::no_such;
 use crate::limits::{Adds, Allowance, Allowances, For, Standing};
-use crate::{Catalog, Charge, DAY_MS, Database, Error, HISTORY_DAYS, MAX_HISTORY_DAYS, Page, Payers, Prices, Product, Result, Usage, check_name, random_name};
+use crate::{Catalog, Charge, Cuts, DAY_MS, Database, Error, HISTORY_DAYS, MAX_HISTORY_DAYS, Page, Payers, Prices, Product, Result, Usage, check_name, random_name};
 use code_sql::now_ms;
 use parking_lot::Mutex;
 use roll_cluster::Cluster;
@@ -101,6 +101,8 @@ pub struct Control {
     paid_by: OnceLock<PaidBy>,
     allowances: OnceLock<Allowances>,
     pub(crate) payers: OnceLock<Payers>,
+    /// When and how far history is cut, if it is.
+    pub(crate) cuts: Mutex<Option<Cuts>>,
     pub(crate) charges: OnceLock<(Prices, Charge)>,
     /// Whether an account's databases may grow, and until when that is good to know.
     grows: Mutex<HashMap<String, (bool, Instant)>>,
@@ -127,7 +129,7 @@ impl Control {
             }));
             Self {
                 catalog, log, usage, engine, region: region.to_string(), cluster: OnceLock::new(), on_branch: OnceLock::new(), on_purged: OnceLock::new(),
-                in_project: OnceLock::new(), paid_by: OnceLock::new(), allowances: OnceLock::new(), payers: OnceLock::new(), charges: OnceLock::new(), grows: Mutex::default(),
+                in_project: OnceLock::new(), paid_by: OnceLock::new(), allowances: OnceLock::new(), payers: OnceLock::new(), cuts: Mutex::new(Cuts::NOW), charges: OnceLock::new(), grows: Mutex::default(),
             }
         })
     }
@@ -181,7 +183,7 @@ impl Control {
         let _ = self.allowances.set(f);
     }
 
-    fn allowance(&self, of: For<'_>) -> Result<Option<Allowance>> {
+    pub(crate) fn allowance(&self, of: For<'_>) -> Result<Option<Allowance>> {
         let found = self.allowances.get().map_or(Ok(None), |f| f(of));
         found.map_err(|e| Error::Internal(anyhow::anyhow!("finding what an account may have: {e}")))
     }
@@ -196,23 +198,34 @@ impl Control {
     /// Whether `account`'s databases may grow: asked when one is opened. Where it can't be told they may.
     pub fn may_grow(&self, account: &str) -> bool {
         const KNOWN: Duration = Duration::from_secs(60);
+        if self.allowances.get().is_none() {
+            return true;
+        }
         let now = Instant::now();
         if let Some((yes, _)) = self.grows.lock().get(account).filter(|g| g.1 > now) {
             return *yes;
         }
         let ask = || Ok::<_, Error>(match self.allowance(For::Account(account))? {
-            Some(a) => a.may_grow(self.catalog.held(account)?),
+            Some(a) => {
+                let held = self.catalog.held(account)?;
+                if a.crowded(held) {
+                    self.catalog.crowd(account)?;
+                }
+                a.may_grow(held)
+            }
             None => true,
         });
         let yes = ask().unwrap_or_else(|e| {
             tracing::warn!(account, error = %e, "whether an account's databases may grow can't be told: they may");
             true
         });
-        let mut known = self.grows.lock();
-        // (Only accounts in use stay.)
-        known.retain(|_, g| g.1 > now);
-        known.insert(account.to_string(), (yes, now + KNOWN));
+        self.grows.lock().insert(account.to_string(), (yes, now + KNOWN));
         yes
+    }
+
+    /// Accounts of which it's known whether they may grow (tests: none while idle).
+    pub fn accounts_known(&self) -> usize {
+        self.grows.lock().len()
     }
 
     /// Databases that did something in the last minute: what they store counts, and they grow no more once their
@@ -220,6 +233,14 @@ impl Control {
     fn used(&self, ids: &[String]) -> Result<()> {
         if self.allowances.get().is_none() {
             return Ok(());
+        }
+        // Only accounts in use stay known, and none on a node that isn't used.
+        {
+            let (now, mut known) = (Instant::now(), self.grows.lock());
+            known.retain(|_, g| !ids.is_empty() && g.1 > now);
+            if known.len() < known.capacity() / 4 {
+                known.shrink_to_fit();
+            }
         }
         for (account, ids) in self.catalog.accounts_of(ids)? {
             for id in &ids {
@@ -320,6 +341,7 @@ impl Control {
             last_used_ms: None,
             deleted_ms: None,
             purge_ms: None,
+            history_ms: None,
         }
     }
 
@@ -421,14 +443,16 @@ impl Control {
         d.history_days = s.history_days.unwrap_or(d.history_days);
         d.protected = s.protected.unwrap_or(d.protected);
         self.check(&d)?;
+        // (No longer than its account has room for.)
+        let kept = |d: &Database| history(d.history_days).min(Duration::from_millis(d.history_ms.unwrap_or(i64::MAX) as u64));
         if d.history_days != old.history_days {
-            self.log.set_retention(&d.tenant, history(d.history_days)).await?;
+            self.log.set_retention(&d.tenant, kept(&d)).await?;
         }
         self.catalog.update(&d)?;
         // A restore may have put its data elsewhere meanwhile, with the history it had.
         let now = self.catalog.live(id)?;
-        if now.tenant != d.tenant {
-            self.log.set_retention(&now.tenant, history(d.history_days)).await?;
+        if (&now.tenant, now.history_days, now.history_ms) != (&d.tenant, d.history_days, d.history_ms) {
+            self.log.set_retention(&now.tenant, kept(&now)).await?;
         }
         Ok(d)
     }
@@ -486,6 +510,9 @@ impl Control {
                 break;
             }
         }
+        if let Err(e) = self.shorten().await {
+            tracing::warn!(product = self.product().name, error = %e, "how far back databases go couldn't be looked at; trying again in an hour");
+        }
         if self.catalog.garbage_due()? {
             let began = code_sql::now_ms();
             let done = self.log.collect_garbage().await;
@@ -499,6 +526,7 @@ impl Control {
             // (If it can't be written, the collection isn't over, and is done again in an hour.)
             self.catalog.keep(&c.kept)?;
             self.catalog.collected(began, c.next_ms, c.held.is_empty())?;
+            self.weigh_shortened().await?;
             tracing::info!(product = self.product().name, objects = c.gone, held = c.held.len(), "garbage collected");
             return Ok(c.kept);
         }

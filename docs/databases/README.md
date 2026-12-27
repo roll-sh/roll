@@ -195,6 +195,13 @@ dblog/t/<tenant>/b/<child>              a branch was made from it
 - **A node that takes a database over claims it** (`Log::open_claiming`): one write of the manifest, after
   which it's the node before that is refused, not this one. It does so unless nobody had the database, so an
   ordinary wake still writes nothing.
+  **"Nobody had it" is said by the lease** (`Guard::unheld`): there was none when this node took it, which means that the
+  node before had closed the database and given it up. A lease that was handed over says less, as the old holder closes
+  only after it lost it. So does one that ran out, and one whose taking wasn't answered. The first open that
+  succeeded settles it for as long as the node keeps the lease; a close that failed unsettles it again. Such a
+  lease is given back only after 10 minutes without use, not 30 seconds (`tenant-control/src/cluster.rs` has why).
+  A claim isn't absolute: a node that stands still in the middle of an open can still claim after its lease ran out, and
+  throw the rightful owner out once. No acknowledged commit is lost, and the owner claims again at its next open.
   Without a cluster nothing is claimed. If roll runs on a single node that is killed and started again at
   once, no acknowledged commit is lost, but one whose client got no answer, or `uncertain`, can appear a
   moment after a read that didn't show it.
@@ -567,10 +574,21 @@ roll's own accounts have no limit, and neither has a rolld without billing.
 - **Stored** is their data as it is now, so deleting data helps at once too. Neither their history counts, which is
   there for days whatever is deleted, nor what a branch shares with where it came from. It is known when a database
   closes; while it is open, what it has grown by since then counts.
-- **All of it together** (history, and the trash) may be ten times as much stored (proposed): whoever writes and deletes
-  without end fills nothing. What was just written is stored twice until it's merged, and a small database that is
-  updated all the time has a long history. An account at that bound is as full as one at the limit until some of it is
-  over; fewer days of history bring that nearer.
+- **All of it together** (history, and the trash) may be ten times as much stored, three times on the free plan. Past that
+  **new databases and branches are refused** until some of it is over, and nothing else: no write, no restore. What is in
+  the trash stays for all of its days, and history for as long as it was set to.
+- **Not switched on: a shorter history past that bound** (`Cuts::NOW` in `crates/tenant-control/src/history.rs`). What is
+  cut is gone for good, and it is somebody's way back, so it stays off until a review has read it again. Its rules are
+  proposed:
+  - **The last day always stays**, for every plan, whatever is stored.
+  - **Seven days pass first**, from when the account was found past its bound: because its plan got smaller, or because it
+    stores more by itself. From the first day a database says when its history gets shorter and how far it goes back
+    then (`shorter`). If there is room again before, nothing happened.
+  - Then all of its databases go back 14 days at most, or 7, 5, 3, 2 or 1: the first with which the account is below its
+    bound. If none gets it there, nothing is cut.
+  - A database in the trash keeps its whole history for its seven days.
+  - Once there is room, or somebody else pays, a database keeps as much as it is set to again. What was cut doesn't come
+    back.
 - SQLite keeps the pages of what was deleted for what comes next, and is as large as before: the same database goes on
   in them. `VACUUM` gives them back to the account's others.
 - Past either, a new database or a branch is refused with 409 `limit_reached`, which says which limit and which

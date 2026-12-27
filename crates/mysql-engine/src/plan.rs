@@ -14,6 +14,7 @@ use crate::catalog::Table;
 use crate::exec::spill::Kept;
 use crate::fulltext::Search;
 use crate::userlocks::LockCall;
+use crate::walk::deeper;
 use mysql_types::compare::Comparator;
 use mysql_types::func::Call;
 use mysql_types::{Coercibility, Type, Value};
@@ -21,7 +22,7 @@ use std::ops::{Bound, Range};
 use std::sync::Arc;
 
 /// A bound expression: every name is a slot, every node has its type.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct Expr {
     pub kind: ExprKind,
     pub ty: Type,
@@ -29,6 +30,13 @@ pub struct Expr {
     pub nullable: bool,
     /// How strongly it holds on to its collation.
     pub strength: Coercibility,
+}
+
+/// By hand: each level asks for stack.
+impl Clone for Expr {
+    fn clone(&self) -> Expr {
+        deeper(|| Expr { kind: self.kind.clone(), ty: self.ty.clone(), nullable: self.nullable, strength: self.strength })
+    }
 }
 
 /// How two expressions' values are compared. Their types decide it, so two are equal whenever
@@ -297,12 +305,12 @@ pub enum Op {
     Derived { slots: Range<usize>, query: Arc<Query>, lateral: bool },
     Filter { input: Arc<Node>, on: Vec<Expr> },
     /// For each row of `left`, the rows of `right`, which may read the left row's slots (an index
-    /// lookup, a lateral table).
-    NestedLoop { left: Arc<Node>, right: Arc<Node>, kind: Join, on: Vec<Expr> },
+    /// lookup, a lateral table). They are only read when the left row alone meets `first`.
+    NestedLoop { left: Arc<Node>, right: Arc<Node>, kind: Join, first: Vec<Expr>, on: Vec<Expr> },
     /// `right` is read whole, into a table by its keys.
     HashJoin { left: Arc<Node>, right: Arc<Node>, kind: Join, keys: Vec<HashKey>, on: Vec<Expr> },
-    /// Out: the keys, then the aggregates. `ordered`: the input comes grouped already.
-    Aggregate { input: Arc<Node>, keys: Vec<Expr>, aggregates: Vec<Aggregate>, rollup: bool, ordered: bool },
+    /// Out: the keys, then the aggregates.
+    Aggregate { input: Arc<Node>, keys: Vec<Expr>, aggregates: Vec<Aggregate>, rollup: bool },
     /// Adds a slot for each function, after the input's.
     Window { input: Arc<Node>, windows: Vec<Window> },
     Project { input: Arc<Node>, exprs: Vec<Expr> },
@@ -344,10 +352,6 @@ pub enum Join {
     Inner,
     /// The left row with NULLs when nothing matches.
     Left,
-    /// The left row once, when something matches (EXISTS, IN).
-    Semi,
-    /// The left row, when nothing matches (NOT EXISTS).
-    Anti,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -474,6 +478,7 @@ pub struct Frame {
 }
 
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant, reason = "a frame has two")]
 pub enum Edge {
     Unbounded,
     Current,
@@ -566,6 +571,10 @@ impl Expr {
 
     /// Change this expression, and then those under it.
     pub fn change(&mut self, f: &mut impl FnMut(&mut Expr)) {
+        deeper(|| self.change_here(f))
+    }
+
+    fn change_here(&mut self, f: &mut impl FnMut(&mut Expr)) {
         use ExprKind::*;
         f(self);
         match &mut self.kind {
@@ -586,11 +595,11 @@ impl Expr {
 
     /// This expression and everything under it. Its height is the parser's to bound.
     pub fn any(&self, f: &mut impl FnMut(&Expr) -> bool) -> bool {
-        f(self) || self.children().into_iter().any(|c| c.any(f))
+        f(self) || self.children().into_iter().any(|c| deeper(|| c.any(f)))
     }
 
     pub fn height(&self) -> usize {
-        1 + self.children().into_iter().map(Expr::height).max().unwrap_or(0)
+        1 + self.children().into_iter().map(|c| deeper(|| c.height())).max().unwrap_or(0)
     }
 
     /// The slots of the block's own row it reads.

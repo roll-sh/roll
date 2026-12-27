@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
-"""Makes src/data/languages.z from tools/languages.txt, src/data/uca*.z and Unicode's UnicodeData-9.0.0.txt.
+"""Makes src/data/languages.z from tools/languages.txt, src/data/uca*.z and Unicode's UnicodeData-9.0.0.txt, and
+src/data/ja.z and zh.z from CLDR 33.1's core.zip (east.py): their lists of characters, UTF-16, little-endian.
 
-    languages.py <UnicodeData-9.0.0.txt> [tailor.json]
+    languages.py <UnicodeData-9.0.0.txt> <core.zip> [tailor.json]
 
 zlib-compressed, little-endian: u8 languages, then for each: u8 length, name, u16 base (400, 900), u16 and
-u16 its collations' numbers, u8 whether upper case comes first, u8 moves of primary weights (u16 from, u16 to, i16 by), u16 characters it changes, by code point, then for each: u32 code point, u8 collation elements, (u16, u16, u16) each;
-u16 letters of several characters, for each: u8 characters, a u32 each, and its elements the same way.
+u16 its collations' numbers, u8 flags (1: upper case comes first, 2: a fourth level tells the kana apart), u16 the first weight of its
+list or 0, u8 moves of primary weights (u16 from, u16 to, u16 by, u16 one before it or 0), u16 characters it changes, by code point, then for each: u32 code point, u8 collation elements, (u16, u16, u16) each;
+u16 letters of several characters, for each: u8 characters, a u32 each, and its elements the same way. The bytes
+from the flags on are counted in front of them, u32.
 
 With tailor.json, what a server answered (WEIGHT_STRING of each character, of those that aren't as in the base
 table), every weight is compared with it.
 """
 import json, os, re, struct, sys, zlib
+import east
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, "../src/data")
@@ -69,7 +73,7 @@ class Language:
             known = sorted({ce[0] for ces in self.base.values() for ce in ces})
             begins = lambda c: known[known.index(self.base[ord(c)][0][0]) - 1] + 1
             to, script, end = begins("α" if m[1] else "a"), begins("а"), begins("ⰰ")
-            self.moves = [(to, script - 1, end - script), (script, end - 1, to - script)]
+            self.moves = [(to, script - 1, end - script, 0), (script, end - 1, to - script, 0)]
             by = lambda p: next((m[2] for m in self.moves if m[0] <= p <= m[1]), 0)
             self.base = {c: [(ce[0] + by(ce[0]), *ce[1:]) for ce in ces] for c, ces in self.base.items()}
             rules = rules[m.end():]
@@ -155,27 +159,47 @@ def weights(ces, levels):
 # What the server was asked of (tailor.json).
 ASKED = {c for r in (range(0x20, 0xD800), range(0xE000, 0xFFFF), range(0x10000, 0x10FFF), range(0x1B000, 0x1B300), range(0x1F100, 0x1F200)) for c in r} - {0x27, 0x5C}
 
+def compare_all(l, theirs, base):
+    """Characters whose weights aren't the server's: the lists, the tables, and what is computed."""
+    asked = ASKED - set(range(0xAC00, 0xD7B0)) | set(range(0x20000, 0x2FA20))
+    of = lambda c: base.get(c) or east.implicit(c)
+    return {c: (theirs.get(c) or weights(of(c), 3), weights(l.of(c), 3)) for c in asked if weights(l.of(c), 3) != (theirs.get(c) or weights(of(c), 3))}
+
 def main():
     nfd = decompositions(sys.argv[1])
-    said = json.load(open(sys.argv[2])) if len(sys.argv) > 2 else None
+    said = json.load(open(sys.argv[3])) if len(sys.argv) > 3 else None
+    lists = {}
     out, n, wrong = b"", 0, 0
     for line in open(f"{HERE}/languages.txt", encoding="utf-8"):
         line = line.split("#")[0].strip()
         if not line:
             continue
         version, name, one, two, rules = line.split(None, 4)
-        l = Language(int(version), rules, nfd)
-        base = l.base
-        own = {c: ces for c, ces in l.own.items() if weights(ces, 3) != weights(base.get(c, []), 3)} if l.version == 900 else {c: ces for c, ces in l.own.items() if weights(ces, 1) != weights(base[c], 1)}
-        out += struct.pack("<B", len(name)) + name.encode() + struct.pack("<HHH", l.version, int(one), int(two))
-        out += struct.pack("<BB", l.upper, len(l.moves)) + b"".join(struct.pack("<HHh", *m) for m in l.moves) + struct.pack("<H", len(own))
+        first = 0
+        if rules.startswith("CLDR"):
+            l = east.East(name, rules[4:], BASE[900], nfd, sys.argv[2])
+            own = {c: ces for c, ces in l.own.items() if weights(ces, 3) != weights(l.plain(c), 3)}
+            first, lists[name] = l.run[0], "".join(l.run[1])
+        else:
+            l = Language(int(version), rules, nfd)
+            base = l.base
+            own = {c: ces for c, ces in l.own.items() if weights(ces, 3) != weights(base.get(c, []), 3)} if l.version == 900 else {c: ces for c, ces in l.own.items() if weights(ces, 1) != weights(base[c], 1)}
+        head = struct.pack("<B", len(name)) + name.encode() + struct.pack("<HHH", l.version, int(one), int(two))
+        rest = struct.pack("<BHB", l.upper | getattr(l, "kana", False) << 1, first, len(l.moves))
+        rest += b"".join(struct.pack("<HHHH", a, b, by & 0xFFFF, before) for a, b, by, before in l.moves) + struct.pack("<H", len(own))
         for c in sorted(own):
-            out += struct.pack("<IB", c, len(own[c])) + b"".join(struct.pack("<HHH", *ce) for ce in own[c])
-        out += struct.pack("<H", len(l.several))
+            rest += struct.pack("<IB", c, len(own[c])) + b"".join(struct.pack("<HHH", *ce) for ce in own[c])
+        rest += struct.pack("<H", len(l.several))
         for s, ces in sorted(l.several.items()):
-            out += struct.pack(f"<B{len(s)}IB", len(s), *map(ord, s), len(ces)) + b"".join(struct.pack("<HHH", *ce) for ce in ces)
+            rest += struct.pack(f"<B{len(s)}IB", len(s), *map(ord, s), len(ces)) + b"".join(struct.pack("<HHH", *ce) for ce in ces)
+        out += head + struct.pack("<I", len(rest)) + rest
         n += 1
-        if said:
+        if said and first:
+            full = f"utf8mb4_{name}_0900_as_cs"
+            bad = compare_all(l, {int(c): w for c, w, _ in said["single"][full]}, BASE[900])
+            print(f"{full}: {len(l.run[1])} characters in its list, {len(bad)} other than the server's", *(f"U+{c:04X} server {a} here {b};" for c, (a, b) in list(bad.items())[:9]))
+            wrong += len(bad)
+        elif said:
             full = f"utf8mb4_{name}_ci" if l.version == 400 else f"utf8mb4_{name}_0900_as_cs"
             theirs = {int(c): w for c, w, _ in said["single"][full]}
             if l.upper:
@@ -201,5 +225,7 @@ def main():
     if wrong:
         raise SystemExit(f"{wrong} differ: nothing written")
     open(f"{DATA}/languages.z", "wb").write(zlib.compress(struct.pack("<B", n) + out, 9))
+    for name, text in lists.items():
+        open(f"{DATA}/{name}.z", "wb").write(zlib.compress(text.encode("utf-16-le"), 9))
 
 main()

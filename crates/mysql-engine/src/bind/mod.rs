@@ -52,6 +52,9 @@ impl From<Error> for Fail {
 
 pub type Bound<T> = Result<T, Fail>;
 
+/// A system variable's value and type, by its scope and name.
+pub type SystemVariables<'a> = dyn Fn(Option<ast::Scope>, &str) -> Result<(Value, Type), Error> + Sync + 'a;
+
 /// What of the session changes what a statement means.
 #[derive(Clone, Copy)]
 pub struct Settings<'a> {
@@ -64,7 +67,7 @@ pub struct Settings<'a> {
     pub text: (&'a [u8], u32),
     pub user_vars: &'a UserVars,
     /// A system variable's value now: 1193 for a name that is none.
-    pub system: &'a (dyn Fn(Option<ast::Scope>, &str) -> Result<(Value, Type), Error> + Sync),
+    pub system: &'a SystemVariables<'a>,
     /// LOCK TABLES'.
     pub locked: &'a TableLocks,
     /// Its temporary tables, which LOCK TABLES says nothing of.
@@ -120,14 +123,16 @@ pub struct Called {
     pub shared: bool,
 }
 
+/// A table's alias and a column's name.
+type Named = (String, String);
+
 /// What names turned out to be, by where they stand in the text.
 #[derive(Default)]
 pub struct Resolved {
-    /// The table's alias and the column.
-    pub columns: HashMap<(u32, u32), (String, String)>,
-    pub stars: HashMap<(u32, u32), Vec<(String, String)>>,
+    pub columns: HashMap<(u32, u32), Named>,
+    pub stars: HashMap<(u32, u32), Vec<Named>>,
     /// The pairs USING and NATURAL compare, by the join's right side.
-    pub joins: HashMap<(u32, u32), Vec<((String, String), (String, String))>>,
+    pub joins: HashMap<(u32, u32), Vec<(Named, Named)>>,
     /// Tables that are common table expressions.
     pub ctes: BTreeSet<(u32, u32)>,
 }
@@ -156,6 +161,8 @@ pub struct Binder<'a> {
     missing: Vec<Called>,
     /// How many views deep.
     views: u32,
+    /// Where those are, to know one that names itself.
+    above: Vec<usize>,
     /// What is bound is a view's own query, though no view is around it.
     pub shared: bool,
     /// Things met so far that may differ at every evaluation (`RAND()`, `@a := 1`).
@@ -177,6 +184,8 @@ pub struct Binder<'a> {
     changing: bool,
     /// They are of the side of an outer join that may be missing.
     optional_side: bool,
+    /// Queries in one another where it is, a view's too.
+    level: usize,
     /// Rows of an INSERT that came before those there are: an error says which it is of.
     pub rows_before: usize,
     /// Kept for a view, which is stored with its names in full.
@@ -305,7 +314,7 @@ impl<'a> Binder<'a> {
     }
 
     pub fn new(settings: Settings<'a>, relations: &'a Relations, params: &'a [(Value, Type)]) -> Binder<'a> {
-        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), work: settings.env.work.clone(), shapes: HashMap::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, shared: false, varying: 0, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, rows_before: 0, resolved: None, definition: None }
+        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), work: settings.env.work.clone(), shapes: HashMap::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, above: Vec::new(), shared: false, varying: 0, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, level: 0, rows_before: 0, resolved: None, definition: None }
     }
 
     fn block(&mut self) -> &mut Block {
@@ -472,11 +481,9 @@ impl Binder<'_> {
         let Some(item) = item.map(|(_, e)| e.clone()) else { return Ok(None) };
         let phase = b.phase;
         // A view keeps the column that is meant.
-        if let (ast::ExprKind::Column(c), Some(r)) = (&item.kind, self.resolved.as_mut()) {
-            if let Some((t, c)) = find(self.blocks.last().unwrap(), c, clause)? {
-                let t = &self.blocks.last().unwrap().tables[t];
-                r.columns.insert(Resolved::key(name.name.span), (t.alias.clone(), t.columns[c].name.clone()));
-            }
+        if let (ast::ExprKind::Column(c), Some(r)) = (&item.kind, self.resolved.as_mut()) && let Some((t, c)) = find(self.blocks.last().unwrap(), c, clause)? {
+            let t = &self.blocks.last().unwrap().tables[t];
+            r.columns.insert(Resolved::key(name.name.span), (t.alias.clone(), t.columns[c].name.clone()));
         }
         self.during("field list", phase, |s| s.expr(&item)).map(Some)
     }

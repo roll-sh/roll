@@ -613,10 +613,8 @@ impl Session {
                 if matches!(what, T::Optimize) {
                     say("note", "Table does not support optimize on partitions. All partitions will be rebuilt and analyzed.");
                 }
-                if matches!(what, T::Analyze | T::Optimize) {
-                    if let Some(Relation::Table(t)) = self.engine.catalog.relation(&name.schema, &name.name).await?.as_deref() {
-                        self.engine.catalog.analyze(t).await?;
-                    }
+                if matches!(what, T::Analyze | T::Optimize) && let Some(Relation::Table(t)) = self.engine.catalog.relation(&name.schema, &name.name).await?.as_deref() {
+                    self.engine.catalog.analyze(t).await?;
                 }
                 say("status", "OK");
             }

@@ -7,6 +7,7 @@ use crate::node::{Lease, Node, OpenError};
 use crate::peers::{Asleep, Connections, Counted, Entry, Why, no_memory};
 use crate::results::{Results, Stash};
 use crate::resume::{Resume, Rest};
+use crate::socket::Link;
 use budget::Full;
 use bytes::Bytes;
 use futures::future::BoxFuture;
@@ -36,7 +37,8 @@ pub enum End {
 
 /// What a statement ends with whose connection somebody killed. No client gets to see it.
 pub(crate) const CONNECTION_KILLED: u16 = 1927;
-/// How long a client may take to send one command, from its first byte to its last.
+/// How long a client may take to send one command, from its first byte to its last. (Longer if it is long:
+/// [`crate::io::Input::recv`].)
 const PATIENCE: Duration = Duration::from_secs(120);
 /// A session that couldn't sleep, its transaction being open, is asked again after this long.
 const AGAIN: Duration = Duration::from_secs(1);
@@ -171,10 +173,35 @@ enum Work<'a> {
 
 impl<E: Engine> Node<E> {
     /// Serve a client [`Node::accept`] logged in, until it leaves or its database is found to be
-    /// on another node.
-    pub async fn serve(self: &Arc<Self>, io: Io, resume: Resume) -> End {
+    /// on another node. `link`: to it.
+    pub fn serve(self: &Arc<Self>, io: Io, resume: Resume, link: Link) -> impl Future<Output = End> + Send + use<E> {
+        // Allocated until there is a connection: one that sleeps keeps nothing of how it began.
+        let made = Box::pin(self.clone().connection(io, resume, link));
+        async move {
+            let Some(mut conn) = made.await else { return End::Closed };
+            // What a command needs is allocated for as long as it runs: a waiting connection is little
+            // more than `conn`.
+            let mut next = Box::pin(conn.begin()).await;
+            loop {
+                if !matches!(next, Next::Go) {
+                    return Box::pin(conn.over(next)).await;
+                }
+                conn.entry.handle.idle(Some(conn.used));
+                let came = conn.idle().await;
+                conn.entry.handle.idle(None);
+                next = match came {
+                    Next::Go => Box::pin(conn.command()).await,
+                    over => over,
+                };
+            }
+        }
+    }
+
+    /// `None`: it has no place here, and was told so.
+    async fn connection(self: Arc<Self>, io: Io, resume: Resume, link: Link) -> Option<Box<Conn<E>>> {
         let close = CancellationToken::new();
         let mut wire = Wire::new(io, close.clone());
+        wire.output.link = link;
         let Resume { id, db, who, user, peer, tls, stamp, host, account, most, max_connections, capabilities, zstd_level, session, command, seq, frames, plain, raw } = resume;
         wire.output.answer(seq, frames);
         let input = wire.input.get_mut();
@@ -189,13 +216,13 @@ impl<E: Engine> Node<E> {
             Ok(entry) => entry,
             Err(e) => {
                 wire.output.packets.packet(|o| response::error(o, e.code, Some(&e.state), &e.message));
-                Box::pin(wire.farewell()).await;
-                return End::Closed;
+                wire.farewell().await;
+                return None;
             }
         };
         wire.input.get_mut().share = Some(entry.of.memory());
         wire.output.share = Some(entry.of.memory());
-        let mut settings = Settings { wait_timeout: Duration::from_secs(28_800), net_write_timeout: Duration::from_secs(60), max_allowed_packet: 64 << 20, status: status::AUTOCOMMIT };
+        let mut settings = Settings { wait_timeout: Duration::from_secs(28_800), net_read_timeout: crate::io::QUIET, net_write_timeout: Duration::from_secs(60), max_allowed_packet: 64 << 20, status: status::AUTOCOMMIT };
         let (mut known, mut forgotten) = (HashMap::new(), Vec::new());
         let life = match session {
             Rest::New { charset, schema, attributes } => Life::New { charset, schema, attributes },
@@ -211,22 +238,8 @@ impl<E: Engine> Node<E> {
                 Life::Asleep(asleep)
             }
         };
-        let mut conn = Box::new(Conn { life, node: self.clone(), entry, db, user, peer, tls, host, account, most, max_connections, capabilities, zstd_level, wire, settings, statements: known, long: HashMap::new(), forgotten, first: command, stamp, used: Instant::now() });
-        // What a command needs is allocated for as long as it runs: a waiting connection is little
-        // more than `conn`.
-        let mut next = Box::pin(conn.begin()).await;
-        loop {
-            if !matches!(next, Next::Go) {
-                return Box::pin(conn.over(next)).await;
-            }
-            conn.entry.handle.idle(Some(conn.used));
-            let came = conn.idle().await;
-            conn.entry.handle.idle(None);
-            next = match came {
-                Next::Go => Box::pin(conn.command()).await,
-                over => over,
-            };
-        }
+        wire.input.get_mut().quiet = settings.net_read_timeout.max(Duration::from_secs(1));
+        Some(Box::new(Conn { life, node: self, entry, db, user, peer, tls, host, account, most, max_connections, capabilities, zstd_level, wire, settings, statements: known, long: HashMap::new(), forgotten, first: command, stamp, used: Instant::now() }))
     }
 }
 
@@ -363,6 +376,11 @@ impl<E: Engine> Conn<E> {
             }
             Box::pin(self.put_to_sleep()).await;
             tried = true;
+            // It holds something others may wait for. (Who sleeps holds nothing, and isn't looked at.)
+            if matches!(self.life, Life::Awake { .. }) && self.wire.output.link.is_gone() {
+                tracing::debug!(db = self.db, id = self.entry.handle.id, "mysql: a connection closes: its client vanished with an answer on its way");
+                return Next::Close(None);
+            }
         }
         if matches!(&self.life, Life::Asleep(a) if a.too_much()) {
             tracing::info!(db = self.db, "mysql: a connection closes: the database's sleeping sessions hold too much");
@@ -505,6 +523,7 @@ impl<E: Engine> Conn<E> {
     fn obey(&mut self, settings: Settings) {
         self.settings = settings;
         self.wire.output.patience = settings.net_write_timeout.max(Duration::from_secs(1));
+        self.wire.input.get_mut().quiet = settings.net_read_timeout.max(Duration::from_secs(1));
     }
 
     async fn command(&mut self) -> Next {
@@ -513,7 +532,7 @@ impl<E: Engine> Conn<E> {
         let max = self.settings.max_allowed_packet.max(16 << 10);
         let payload = tokio::select! {
             biased;
-            p = input.recv(max, Instant::now() + PATIENCE, Some(self.node.cfg.turn)) => p,
+            p = input.recv(max, Instant::now() + PATIENCE.max(input.quiet), Some(self.node.cfg.turn)) => p,
             _ = self.entry.handle.close.cancelled() => return Next::Close(None),
         };
         self.wire.output.answer(input.packets.seq, input.frames);

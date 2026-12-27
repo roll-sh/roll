@@ -84,13 +84,17 @@ impl Finder<'_> {
     fn body(&mut self, b: &QueryBody) {
         match b {
             QueryBody::Select(s) => s.from.iter().for_each(|t| self.from(t, s)),
-            QueryBody::Nested(q) => self.body(&q.body),
+            QueryBody::Nested(q) => crate::walk::deeper(|| self.body(&q.body)),
             QueryBody::SetOperation(s) => std::iter::once(&s.first).chain(s.rest.iter().map(|a| &a.body)).for_each(|b| self.body(b)),
             QueryBody::Values(_) | QueryBody::Table(_) => {}
         }
     }
 
     fn from(&mut self, t: &TableRef, s: &Select) {
+        crate::walk::deeper(|| self.table_here(t, s))
+    }
+
+    fn table_here(&mut self, t: &TableRef, s: &Select) {
         match &t.kind {
             TableRefKind::Table(n) if n.name.name.name.eq_ignore_ascii_case(self.table) => {
                 let alias = n.alias.as_ref().map_or(&n.name.name.name, |a| &a.name);

@@ -15,6 +15,13 @@ use std::ops::Range;
 /// Its names are the same in any case.
 const INFORMATION: &str = "information_schema";
 
+/// A query, and those that can be in one another in it: subqueries, derived and common tables, views. As in MySQL.
+pub(super) const LEVELS: usize = 1 + 63;
+
+pub(super) fn too_deep() -> Fail {
+    Error::new(1473, "Too high level of nesting for select").into()
+}
+
 /// The highest expression of a derived table that is taken into the query around it.
 const MERGED: usize = 24;
 
@@ -30,13 +37,18 @@ impl Binder<'_> {
 
     /// A query in the blocks there are now, and which of them it reads.
     pub(super) fn nested(&mut self, q: &ast::Query) -> Bound<(Query, BTreeSet<usize>)> {
+        if self.level >= LEVELS {
+            return Err(too_deep());
+        }
+        self.level += 1;
         let ctes = self.ctes.len();
         let around = (std::mem::take(&mut self.changing), std::mem::take(&mut self.optional_side));
         let out = walk::deeper(|| self.with(q));
         (self.changing, self.optional_side) = around;
         self.ctes.truncate(ctes);
+        self.level -= 1;
         match out {
-            Ok((q, _)) if q.depth > crate::plan::DEEPEST => Err(Error::new(1473, "Too high level of nesting for select").into()),
+            Ok((q, _)) if q.depth > crate::plan::DEEPEST => Err(too_deep()),
             out => out,
         }
     }
@@ -84,7 +96,11 @@ impl Binder<'_> {
             QueryBody::Select(s) => self.select(s, order, limit, locking),
             // `(SELECT … LIMIT 1) LIMIT 2`: each has its own.
             QueryBody::Nested(q) => {
-                let (inner, reads) = self.nested(q)?;
+                // (Parentheses alone are no level.)
+                self.level -= 1;
+                let inner = self.nested(q);
+                self.level += 1;
+                let (inner, reads) = inner?;
                 self.ordered(inner, reads, order, limit)
             }
             QueryBody::Table(name) => {
@@ -218,7 +234,7 @@ impl Binder<'_> {
             return Err(Error::unsupported("SQL_CALC_FOUND_ROWS").into());
         }
         let mut from = From::default();
-        let star = self.from_clause(&s.from, &mut from)?;
+        let star = self.tables_of(&s.from, &mut from)?;
         from.filter.append(&mut self.block().filter);
         self.lock_items(locking, &mut from.items)?;
 
@@ -404,7 +420,7 @@ impl Binder<'_> {
     }
 
     /// The tables between commas, joined; and the columns `*` has of them, in order.
-    pub(super) fn from_clause(&mut self, tables: &[ast::TableRef], from: &mut From) -> Bound<Vec<(usize, usize)>> {
+    pub(super) fn tables_of(&mut self, tables: &[ast::TableRef], from: &mut From) -> Bound<Vec<(usize, usize)>> {
         let mut star = Vec::new();
         for t in tables {
             let (tree, visible) = self.table_ref(t, &mut from.items)?;
@@ -480,15 +496,13 @@ impl Binder<'_> {
 
     /// GROUP BY's names are the tables' columns, and then the select list's.
     fn group_name(&mut self, e: &ast::Expr, items: &[ListItem]) -> Bound<ast::Expr> {
-        if let ast::ExprKind::Column(name) = &e.kind {
-            if name.table.is_none() && find(self.blocks.last().unwrap(), name, "group statement")?.is_none() {
-                if let Some(i) = items.iter().find(|i| same_name(&i.name, &name.name.name)) {
-                    if self.groups(&i.ast) {
-                        return Err(cant_group(&i.name).into());
-                    }
-                    return Ok(i.ast.clone());
-                }
+        if let ast::ExprKind::Column(name) = &e.kind
+            && name.table.is_none() && find(self.blocks.last().unwrap(), name, "group statement")?.is_none()
+            && let Some(i) = items.iter().find(|i| same_name(&i.name, &name.name.name)) {
+            if self.groups(&i.ast) {
+                return Err(cant_group(&i.name).into());
             }
+            return Ok(i.ast.clone());
         }
         Ok(e.clone())
     }
@@ -717,27 +731,25 @@ impl Binder<'_> {
 
     fn named(&mut self, n: &ast::NamedTable, items: &mut Vec<Item>) -> Bound<(Tree, Vec<(usize, usize)>)> {
         let alias = n.alias.as_ref().map_or(&n.name.name.name, |a| &a.name).clone();
-        if n.name.schema.is_none() {
-            if let Some(cte) = self.ctes.iter().rev().find(|c| same_name(&c.name, &n.name.name.name)) {
-                let what = cte.what.clone();
-                if let Some(r) = &mut self.resolved {
-                    r.ctes.insert(Resolved::key(n.name.name.span));
-                }
-                if !n.partitions.is_empty() {
-                    return Err(super::partitions::not_partitioned());
-                }
-                return match what {
-                    CteIs::Query(query) => {
-                        let columns = query.columns.iter().map(Column::of).collect();
-                        let slots = self.add(None, alias, columns)?;
-                        Ok(self.item(items, Item::Derived { slots, query, lateral: false }))
-                    }
-                    CteIs::Working(id, columns) => {
-                        let slots = self.add(None, alias, columns.iter().map(Column::of).collect())?;
-                        Ok(self.item(items, Item::Working { slots, id }))
-                    }
-                };
+        if n.name.schema.is_none() && let Some(cte) = self.ctes.iter().rev().find(|c| same_name(&c.name, &n.name.name.name)) {
+            let what = cte.what.clone();
+            if let Some(r) = &mut self.resolved {
+                r.ctes.insert(Resolved::key(n.name.name.span));
             }
+            if !n.partitions.is_empty() {
+                return Err(super::partitions::not_partitioned());
+            }
+            return match what {
+                CteIs::Query(query) => {
+                    let columns = query.columns.iter().map(Column::of).collect();
+                    let slots = self.add(None, alias, columns)?;
+                    Ok(self.item(items, Item::Derived { slots, query, lateral: false }))
+                }
+                CteIs::Working(id, columns) => {
+                    let slots = self.add(None, alias, columns.iter().map(Column::of).collect())?;
+                    Ok(self.item(items, Item::Working { slots, id }))
+                }
+            };
         }
         let name = self.name(&n.name)?;
         self.may_name(&name)?;
@@ -1063,9 +1075,9 @@ fn names_table(b: &QueryBody, name: &str) -> bool {
     match b {
         QueryBody::Table(t) => t.schema.is_none() && same_name(&t.name.name, name),
         QueryBody::Values(_) => false,
-        QueryBody::Nested(q) => names_table(&q.body, name),
+        QueryBody::Nested(q) => walk::deeper(|| names_table(&q.body, name)),
         QueryBody::SetOperation(s) => names_table(&s.first, name) || s.rest.iter().any(|a| names_table(&a.body, name)),
-        QueryBody::Select(s) => s.from.iter().any(|t| ref_names(t, name)),
+        QueryBody::Select(s) => s.from.iter().any(|t| walk::deeper(|| ref_names(t, name))),
     }
 }
 
@@ -1074,7 +1086,7 @@ fn ref_names(t: &ast::TableRef, name: &str) -> bool {
         TableRefKind::Table(t) => t.name.schema.is_none() && same_name(&t.name.name.name, name),
         TableRefKind::Derived { query, .. } => names_table(&query.body, name),
         TableRefKind::JsonTable(_) => false,
-        TableRefKind::Join(j) => ref_names(&j.left, name) || ref_names(&j.right, name),
+        TableRefKind::Join(j) => [&j.left, &j.right].into_iter().any(|t| walk::deeper(|| ref_names(t, name))),
         TableRefKind::List(l) => l.iter().any(|t| ref_names(t, name)),
     }
 }

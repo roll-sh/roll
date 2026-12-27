@@ -118,15 +118,14 @@ pub(crate) async fn follow_leases(control: Weak<Control>, mut events: tokio::syn
         let Some(control) = control.upgrade() else { return };
         let prefix = format!("{}:db:", control.product().name);
         match event {
-            // (With the epoch 1 there was no lease: nobody ever had it, or it was given back, which only happens to a
-            // database that was let go here. What that left in a log, if storing its last state failed, stays until it's
-            // next used.)
-            Ownership::Acquired { key, epoch } if epoch > 1 => {
-                if let Some(id) = key.strip_prefix(&prefix) {
+            // (Where there was no lease nobody ever had it, or it was given back by a node that had closed it.)
+            Ownership::Acquired { key, .. } => {
+                if let Some(id) = key.strip_prefix(&prefix)
+                    && control.cluster().and_then(|c| c.unheld(&key)) == Some(false)
+                {
                     let _ = inherited.send(id.to_string());
                 }
             }
-            Ownership::Acquired { .. } => {}
             Ownership::Lost { key } => {
                 let Some(id) = key.strip_prefix(&prefix).map(str::to_string) else { continue };
                 if control.engine().is_open(&id) {
@@ -145,6 +144,11 @@ pub(crate) async fn follow_leases(control: Weak<Control>, mut events: tokio::syn
 /// what is in use. Looks at this node's own leases, in memory.
 pub(crate) async fn release_idle_leases(control: Weak<Control>) {
     const IDLE: Duration = Duration::from_secs(30);
+    /// For one whose last writer may not be done: another node had it and it wasn't opened here since, or closing it
+    /// here failed. Without its lease the next node opens it without claiming its log. If a write arrives even
+    /// after this (from a node that stood still for longer), no commit that was acknowledged is lost, but one that
+    /// nobody was told about can appear after a read that didn't show it. So don't shorten this.
+    const UNSETTLED: Duration = Duration::from_secs(600);
     loop {
         tokio::time::sleep(IDLE / 3).await;
         let Some(control) = control.upgrade() else { return };
@@ -153,7 +157,8 @@ pub(crate) async fn release_idle_leases(control: Weak<Control>) {
         for key in cluster.idle(IDLE) {
             let Some(id) = key.strip_prefix(&prefix).map(str::to_string) else { continue };
             let (cluster, engine) = (cluster.clone(), control.engine().clone());
-            let _ = tokio::task::spawn_blocking(move || cluster.release_if_idle(&key, IDLE, || !engine.in_use(&id))).await;
+            let idle = if cluster.unheld(&key) == Some(false) { UNSETTLED } else { IDLE };
+            let _ = tokio::task::spawn_blocking(move || cluster.release_if_idle(&key, idle, || !engine.in_use(&id))).await;
         }
     }
 }

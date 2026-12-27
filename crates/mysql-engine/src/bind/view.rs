@@ -12,8 +12,6 @@ use mysql_parser::ast::{ColumnName, Join, NamedTable, QueryBody, Select, SelectI
 use mysql_types::Collation;
 use std::ops::Range;
 
-/// Views in views: more is one that names itself.
-const MAX_VIEWS: u32 = 64;
 
 /// A view whose tables are among the block's own.
 pub(super) struct Merged {
@@ -96,8 +94,13 @@ impl Binder<'_> {
             .map_err(|e| if e.code == 1041 { crate::error::from_parser(e) } else { invalid(&name) })?;
         walk::check_kept(parsed.height)?;
         let StatementKind::Query(q) = parsed.statement.kind else { return Err(invalid(&name).into()) };
-        if self.views >= MAX_VIEWS {
+        // (Within a statement a view is where it was read to.)
+        let its = std::ptr::from_ref(v) as usize;
+        if self.above.contains(&its) {
             return Err(Error::new(1462, format!("`{}`.`{}` contains view recursion", name.schema, name.name)).into());
+        }
+        if self.level >= super::query::LEVELS {
+            return Err(super::query::too_deep());
         }
         // It sees nothing of the statement that names it, and its strings have the character set it was
         // made with.
@@ -116,6 +119,8 @@ impl Binder<'_> {
         let settings = Settings { env, reader, text: (&[], 0), database: Some(&v.schema), locals: None, user, ..self.settings };
         let mut inside = Binder::new(settings, self.relations, &[]);
         inside.views = self.views + 1;
+        inside.above = self.above.iter().copied().chain([its]).collect();
+        inside.level = self.level + 1;
         inside.naming = if free { Naming::Free } else { Naming::Read };
         (inside.changing, inside.rereads) = (self.changing, self.rereads);
         inside.shapes = self.shapes.clone();
@@ -135,6 +140,7 @@ impl Binder<'_> {
                 Err(e) => return self.absent(e, &name),
             }
         }
+        inside.level = self.level;
         let bound = inside.nested(&q);
         if !inside.missing.is_empty() {
             return self.absent(Fail::Missing(inside.missing), &name);
@@ -161,7 +167,7 @@ impl Binder<'_> {
                 Ok((Tree::Item(usize::MAX), vec![]))
             }
             // Of a view in it, of what we don't do, of views in circles and of too many it says so itself.
-            Fail::Error(e) if matches!(e.code, 1041 | 1116 | 1235 | 1317 | 1345 | 1462 | 1927 | 3024) => Err(e.into()),
+            Fail::Error(e) if matches!(e.code, 1041 | 1116 | 1235 | 1317 | 1345 | 1462 | 1473 | 1927 | 3024) => Err(e.into()),
             Fail::Error(_) => Err(invalid(name).into()),
         }
     }
@@ -247,7 +253,7 @@ impl Binder<'_> {
 
     /// The view's FROM, WHERE and select list, in a block of its own: its columns.
     fn merged_parts(&mut self, s: &Select, v: &View, from: &mut From) -> Bound<Vec<(Column, Expr)>> {
-        let star = self.from_clause(&s.from, from)?;
+        let star = self.tables_of(&s.from, from)?;
         if let Some(f) = &s.filter {
             let e = self.during("where clause", Phase::Input, |b| b.expr(f))?;
             conjuncts(e, &mut from.filter);

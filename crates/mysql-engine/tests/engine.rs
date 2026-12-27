@@ -234,6 +234,8 @@ async fn joins_change_each_row_once() {
     assert_eq!(c.run("SELECT * FROM a; SELECT * FROM b").await, "1|1\n2|1\n3|0\n1|1|0\n2|1|0\n3|2|0");
     assert_eq!(c.run("DELETE a, b FROM a LEFT JOIN b ON b.a = a.id WHERE a.id <> 2").await, "ok 4");
     assert_eq!(c.run("SELECT * FROM a; SELECT * FROM b").await, "2|1\n3|2|0");
+    // The values that a subquery is joined by have a place in the rows too.
+    assert_eq!(c.run("UPDATE a, b SET a.n = 9 WHERE b.a = a.id AND a.id IN (SELECT y.a FROM b y LEFT JOIN b z ON z.id = y.id); SELECT * FROM a").await, "ok 1\n2|9");
 }
 
 #[tokio::test]
@@ -1509,6 +1511,9 @@ async fn like_reads_the_range_its_pattern_begins_with() {
     for (n, (ty, key)) in [
         ("VARCHAR(20) COLLATE utf8mb4_0900_ai_ci", "v"), ("VARCHAR(20) COLLATE utf8mb4_0900_as_cs", "v DESC"), ("VARCHAR(20) COLLATE utf8mb4_bin", "v"), ("VARCHAR(20) COLLATE utf8mb4_general_ci", "v (2)"),
         ("VARCHAR(20) COLLATE utf8mb4_unicode_ci", "n, v"), ("VARCHAR(20) COLLATE utf8mb4_cs_0900_ai_ci", "v"), ("TEXT COLLATE utf8mb4_0900_bin", "v (3) DESC"), ("VARBINARY(60)", "v"),
+        // Of the first characters, where whole texts compare otherwise than those do.
+        ("VARCHAR(20) COLLATE utf8mb4_0900_ai_ci", "v (5)"), ("VARCHAR(20) COLLATE utf8mb4_0900_as_cs", "v (1) DESC"), ("VARCHAR(20) COLLATE utf8mb4_unicode_ci", "v (3), n"),
+        ("VARCHAR(20) COLLATE utf8mb4_cs_0900_as_cs", "v (1)"), ("TEXT COLLATE utf8mb4_ja_0900_as_cs_ks", "v (2)"),
     ].into_iter().enumerate() {
         c.run(&format!("CREATE TABLE t{n} (id INT PRIMARY KEY, n INT NOT NULL, v {ty}, w INT, KEY k ({key}))")).await;
         let rows: Vec<String> = texts.iter().enumerate().map(|(id, t)| format!("({id}, 1, '{t}', 0)")).collect();
@@ -1517,6 +1522,19 @@ async fn like_reads_the_range_its_pattern_begins_with() {
             let ask = |index: &str| format!("SELECT id FROM t{n} FORCE INDEX ({index}) WHERE n = 1 AND v LIKE '{pattern}' ORDER BY id");
             assert_eq!(c.run(&ask("k")).await, c.run(&ask("PRIMARY")).await, "{ty} ({key}): {pattern}");
         }
+        for text in ["", "a", "áb", "ab ", "Strasse", "straße", "ch", "č", "日本", "z"] {
+            for condition in [format!("v = '{text}'"), format!("v > '{text}'"), format!("v < '{text}'"), format!("v BETWEEN 'áa' AND '{text}'"), format!("v IN ('{text}', 'stra')")] {
+                let ask = |index: &str| format!("SELECT id FROM t{n} FORCE INDEX ({index}) WHERE n = 1 AND {condition} ORDER BY id");
+                assert_eq!(c.run(&ask("k")).await, c.run(&ask("PRIMARY")).await, "{ty} ({key}): {condition}");
+            }
+        }
+    }
+    // A unique one allows its characters once, and is no way to a range of whole texts.
+    c.run("CREATE TABLE once (id INT PRIMARY KEY, v VARCHAR(20) COLLATE utf8mb4_0900_as_cs, w INT, UNIQUE KEY k (v (1)))").await;
+    assert_eq!(c.run("INSERT INTO once VALUES (1, 'az', 0), (2, 'á', 0), (3, 'b', 0), (4, 'ß', 0), (5, 's', 0)").await, "ok 5");
+    assert_eq!(c.run("INSERT INTO once VALUES (6, 'ab', 0)").await, "1062 Duplicate entry 'a' for key 'once.k'");
+    for (condition, ids) in [("v > 'áb'", "1\n3\n4\n5"), ("v LIKE 's%'", "5"), ("v = 'az'", "1")] {
+        assert_eq!(c.run(&format!("SELECT id FROM once FORCE INDEX (k) WHERE {condition} ORDER BY id")).await, ids, "{condition}");
     }
     c.run("CREATE TABLE names (id INT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(100), more INT, KEY name (name)); SET cte_max_recursion_depth = 10000; INSERT INTO names (name, more) WITH RECURSIVE q AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM q WHERE n < 5000) SELECT CONCAT(CHAR(97 + n % 26), CHAR(97 + n % 25), n), n FROM q; ANALYZE TABLE names").await;
     let plan = c.run("EXPLAIN SELECT * FROM names WHERE name LIKE 'ab1%'").await;

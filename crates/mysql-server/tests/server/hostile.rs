@@ -13,7 +13,7 @@ fn pipe(s: &Server) -> (DuplexStream, JoinHandle<()>) {
     let node = s.node.clone();
     let task = tokio::spawn(async move {
         if let Some((io, resume)) = node.accept(Box::new(server), "127.0.0.1:1".parse().unwrap(), None).await {
-            node.serve(io, resume).await;
+            node.serve(io, resume, Default::default()).await;
         }
     });
     (client, task)
@@ -128,5 +128,30 @@ async fn random_bytes_never_break_it() {
     });
     for run in futures::future::join_all(runs).await {
         run.unwrap();
+    }
+}
+
+/// `net_read_timeout`: how long nothing may come in the middle of a packet. Between commands it doesn't count.
+#[tokio::test(start_paused = true)]
+async fn who_falls_silent_in_a_packet_is_let_go() {
+    let s = server(quick(), None).await;
+    for (set, sends, more, expected) in [(None, 5000, 3, 30), (Some(5), 5000, 3, 5), (Some(300), 5000, 0, 300), (None, 1, 3, 30)] {
+        let (client, task) = pipe(&s);
+        let mut c = Client::with(client, CAPS, "app.my-1", None).await.unwrap();
+        if let Some(seconds) = set {
+            c.query(&format!("set read={seconds}")).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        c.query("ok").await.unwrap();
+        c.io.write_all(&[&[0xf0, 0xff, 0xff, 0, 3][..], &vec![b'x'; sends]].concat()).await.unwrap();
+        // Who still sends, however little, has longer: two minutes for all of it.
+        for _ in 0..more {
+            tokio::time::sleep(Duration::from_secs(expected * 9 / 10)).await;
+            c.io.write_all(b"x").await.unwrap();
+        }
+        let silent = tokio::time::Instant::now();
+        task.await.unwrap();
+        let kept = silent.elapsed().as_secs_f64();
+        assert!((kept - expected as f64).abs() < 0.5, "{set:?}: kept for {kept} s");
     }
 }

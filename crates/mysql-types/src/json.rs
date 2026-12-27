@@ -9,9 +9,17 @@ use bytes::Bytes;
 use std::cmp::Ordering;
 use std::fmt;
 use std::ops::Deref;
+use std::sync::Arc;
 
-/// How deep documents may nest.
+/// So many arrays and objects may be in one another, as in MySQL.
+///
+/// Everything here goes through a document by calling itself, and so does freeing one. This is what keeps that
+/// within a thread's stack, so no [`Doc`] is made of more.
 pub const MAX_DEPTH: usize = 100;
+
+pub(crate) fn too_deep() -> Error {
+    Error::new(3157, "The JSON document exceeds the maximum depth.")
+}
 
 /// A JSON value. Besides JSON's own it holds SQL's dates, decimals and bytes, as MySQL's does.
 #[derive(Clone, Debug, Default)]
@@ -35,7 +43,7 @@ pub enum Json {
 }
 
 /// A document as a [`crate::Value`] has it: with what it takes of its statement's memory, which goes back
-/// with its last copy.
+/// with its last copy. [`Doc::new`] is the only way to one from outside of here, whatever made it.
 #[derive(Debug, Default)]
 pub struct Doc {
     json: Json,
@@ -43,8 +51,15 @@ pub struct Doc {
 }
 
 impl Doc {
-    pub fn new(json: Json, held: Held) -> Doc {
-        Doc { json, held }
+    /// 3157 for more than [`MAX_DEPTH`].
+    pub fn new(json: Json, held: Held) -> Result<Doc> {
+        json.check_depth()?;
+        Ok(Doc { json, held })
+    }
+
+    /// The same document, holding nothing of a statement's memory.
+    pub(crate) fn unheld(d: Arc<Doc>) -> Doc {
+        Doc { json: Arc::try_unwrap(d).map_or_else(|d| d.json.clone(), |d| d.json), held: Held::default() }
     }
 
     pub fn into_parts(self) -> (Json, Held) {
@@ -60,9 +75,11 @@ impl Doc {
     }
 }
 
-impl From<Json> for Doc {
-    fn from(json: Json) -> Doc {
-        Doc { json, held: Held::default() }
+impl TryFrom<Json> for Doc {
+    type Error = Error;
+
+    fn try_from(json: Json) -> Result<Doc> {
+        Doc::new(json, Held::default())
     }
 }
 
@@ -128,6 +145,28 @@ impl Json {
         }
     }
 
+    /// 3157 for more than [`MAX_DEPTH`] arrays and objects in one another. It looks no deeper than that.
+    pub fn check_depth(&self) -> Result<()> {
+        fn within(j: &Json, left: usize) -> bool {
+            match j {
+                Json::Array(a) => left > 0 && a.iter().all(|x| within(x, left - 1)),
+                Json::Object(m) => left > 0 && m.iter().all(|x| within(&x.1, left - 1)),
+                _ => true,
+            }
+        }
+        if within(self, MAX_DEPTH) { Ok(()) } else { Err(too_deep()) }
+    }
+
+    /// How many arrays and objects are in one another.
+    pub(crate) fn nested(&self) -> usize {
+        match self {
+            Json::Array(a) => 1 + a.iter().map(Json::nested).max().unwrap_or(0),
+            Json::Object(m) => 1 + m.iter().map(|x| x.1.nested()).max().unwrap_or(0),
+            _ => 0,
+        }
+    }
+
+    /// `JSON_DEPTH`: a scalar has one.
     pub fn depth(&self) -> usize {
         1 + match self {
             Json::Array(a) => a.iter().map(Json::depth).max().unwrap_or(0),
@@ -246,7 +285,7 @@ impl Json {
             return Err(invalid("The document root must not be followed by other values.", p.at));
         }
         p.held.settle();
-        Ok(Doc::new(v, p.held))
+        Ok(Doc { json: v, held: p.held })
     }
 
     /// Its text, taken from the statement's memory before it is made.
@@ -398,11 +437,11 @@ impl Json {
             return Err(e);
         }
         to.held.settle();
-        Ok(v.map(|v| Doc::new(v, to.held)))
+        Ok(v.map(|json| Doc { json, held: to.held }))
     }
 
     fn decode_from(b: &mut &[u8], depth: usize, to: &mut Decoding<'_>) -> Option<Json> {
-        if depth > MAX_DEPTH {
+        if depth == MAX_DEPTH && matches!(b.first(), Some(8 | 9)) {
             return None;
         }
         let eight = |b: &mut &[u8]| take(b, 8).map(|x| <[u8; 8]>::try_from(x).expect("8 bytes"));
@@ -711,8 +750,8 @@ impl Parser<'_> {
     }
 
     fn value(&mut self, depth: usize) -> Result<Json> {
-        if depth > MAX_DEPTH {
-            return Err(Error::new(3157, "The JSON document exceeds the maximum depth."));
+        if depth > MAX_DEPTH && matches!(self.peek(), Some(b'[' | b'{')) {
+            return Err(too_deep());
         }
         self.work.step(32)?;
         match self.peek() {

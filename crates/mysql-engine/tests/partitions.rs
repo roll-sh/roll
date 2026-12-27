@@ -119,7 +119,7 @@ async fn a_partitioned_table_answers_as_one_that_is_not() {
                 1 => format!("SELECT {column}, id FROM @ WHERE {on} ORDER BY {column} {}, id LIMIT {}", r.of(&["ASC", "DESC"]), 1 + r.below(9)),
                 2 => format!("SELECT {column} FROM @ WHERE {on} ORDER BY {column} LIMIT 5"),
                 3 => format!("SELECT x.id, y.id FROM @ x JOIN @ y ON y.{column} = x.{column} AND y.id > x.id WHERE x.id < 30"),
-                4 => format!("SELECT x.id, y.a FROM plain x LEFT JOIN @ y ON y.a = x.id AND y.id = x.a"),
+                4 => "SELECT x.id, y.a FROM plain x LEFT JOIN @ y ON y.a = x.id AND y.id = x.a".to_string(),
                 5 if q > queries / 2 => format!("UPDATE @ SET a = {}, s = {}, dt = {} WHERE {on} AND id % 5 = {}", r.value("a"), r.value("s"), r.value("dt"), r.below(5)),
                 6 if q > queries / 2 => format!("DELETE FROM @ WHERE {on} AND id % 11 = 3"),
                 _ => format!("SELECT * FROM @ WHERE {on}"),

@@ -28,6 +28,9 @@ pub struct Database {
     pub deleted_ms: Option<i64>,
     /// When a deleted database is gone for good.
     pub purge_ms: Option<i64>,
+    /// How far back it goes if that's less than `history_days`: its account's databases store as much with their history as
+    /// they may.
+    pub history_ms: Option<i64>,
 }
 
 /// Which databases a list wants.
@@ -41,7 +44,7 @@ pub struct Page {
     pub after: Option<String>,
 }
 
-const COLS: &str = "id, name, region, tenant, parent_id, parent_at_ms, history_days, protected, size_bytes, created_ms, last_used_ms, deleted_ms, purge_ms";
+const COLS: &str = "id, name, region, tenant, parent_id, parent_at_ms, history_days, protected, size_bytes, created_ms, last_used_ms, deleted_ms, purge_ms, history_ms";
 
 /// `kept`: what a tenant's branches need of what it doesn't need itself any more, and on whose bill it is
 /// (docs/databases/README.md, "Who pays for what is stored"). Both are tenants, which a restore moves from one
@@ -81,6 +84,7 @@ fn database(r: &Row) -> code_sql::Result<Database> {
         last_used_ms: r.get(10)?,
         deleted_ms: r.get(11)?,
         purge_ms: r.get(12)?,
+        history_ms: r.get(13)?,
     })
 }
 
@@ -108,6 +112,7 @@ impl Catalog {
         db.add_column("usage_days", "growing_bytes", "BIGINT NOT NULL DEFAULT 0")?;
         db.add_column("usage_days", "account", "TEXT")?;
         Self::add_accounts(&db)?;
+        Self::add_history(&db)?;
         Ok(Self { db, product })
     }
 
@@ -234,12 +239,12 @@ impl Catalog {
         let now = now_ms();
         Ok(self.db.write(|c| {
             let there = c.query_row("SELECT COUNT(*) FROM databases WHERE id = ?1 AND tenant = ?2 AND purge_ms > ?3", params![other.id, other.tenant, now], |r| r.get::<_, i64>(0))?;
-            if there == 0 || c.execute("UPDATE databases SET tenant = ?3 WHERE id = ?1 AND tenant = ?2 AND deleted_ms IS NULL", params![d.id, d.tenant, other.tenant])? == 0 {
+            if there == 0 || c.execute("UPDATE databases SET tenant = ?3, history_ms = NULL WHERE id = ?1 AND tenant = ?2 AND deleted_ms IS NULL", params![d.id, d.tenant, other.tenant])? == 0 {
                 return Ok(false);
             }
             c.execute(
-                "UPDATE databases SET tenant = ?2, size_bytes = ?3, deleted_ms = ?4, purge_ms = ?5 WHERE id = ?1",
-                params![other.id, d.tenant, d.size_bytes, now, now + RECOVER_DAYS * DAY_MS],
+                "UPDATE databases SET tenant = ?2, size_bytes = ?3, deleted_ms = ?4, purge_ms = ?5, history_ms = ?6 WHERE id = ?1",
+                params![other.id, d.tenant, d.size_bytes, now, now + RECOVER_DAYS * DAY_MS, d.history_ms],
             )?;
             move_bill(c, &d.id, &other.id)?;
             Ok::<_, code_sql::Error>(true)
@@ -353,6 +358,18 @@ impl Catalog {
         Ok(written > collected && collected + EVERY_MS < now_ms() || next > 0 && next < now_ms())
     }
 
+    /// There is garbage worth collecting before the day is over.
+    pub(crate) fn collect_soon(&self) -> Result<()> {
+        self.db.write(|c| mark_at(c, "garbage_next", 1))?;
+        Ok(())
+    }
+
+    /// `id`, which is open nowhere, stores `own` bytes.
+    pub(crate) fn weighed(&self, id: &str, own: i64) -> Result<()> {
+        self.db.write(|c| if has_days(c, id)? { stores(c, id, Some(own)).map(drop) } else { Ok(()) })?;
+        Ok(())
+    }
+
     /// A collection that began at `began` ended, and has more to do at `next_ms`. `all`: it left nothing
     /// alone that it should have looked at.
     pub(crate) fn collected(&self, began: i64, next_ms: Option<i64>, all: bool) -> Result<()> {
@@ -392,8 +409,8 @@ fn move_bill(c: &code_sql::Conn<'_>, id: &str, was: &str) -> code_sql::Result<()
 
 pub(crate) fn insert(c: &code_sql::Conn<'_>, d: &Database) -> code_sql::Result<()> {
     c.execute(
-        &format!("INSERT INTO databases ({COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"),
-        params![d.id, d.name, d.region, d.tenant, d.parent_id, d.parent_at_ms, d.history_days, d.protected, d.size_bytes, d.created_ms, d.last_used_ms, d.deleted_ms, d.purge_ms],
+        &format!("INSERT INTO databases ({COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"),
+        params![d.id, d.name, d.region, d.tenant, d.parent_id, d.parent_at_ms, d.history_days, d.protected, d.size_bytes, d.created_ms, d.last_used_ms, d.deleted_ms, d.purge_ms, d.history_ms],
     )
     .map(drop)
 }
