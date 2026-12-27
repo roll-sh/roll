@@ -168,6 +168,8 @@ async fn foreign_keys_hold_through_cascades_and_circles() {
 async fn altered_tables_keep_their_rows() {
     let s = Server::start().await;
     let mut c = s.connect(Some("test")).await;
+    // The client is told of a negative number it gave, as its bits are.
+    assert_eq!(c.run("CREATE TABLE low (id INT AUTO_INCREMENT PRIMARY KEY); INSERT INTO low VALUES (-5)").await.lines().last(), Some("ok 1 id 18446744073709551611"));
     c.run("CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, a INT, b VARCHAR(10)); INSERT INTO t (a, b) VALUES (1, 'x'), (2, NULL)").await;
     for (sql, rows) in [
         ("ADD c INT NOT NULL DEFAULT 7 AFTER id", "1|7|1|x\n2|7|2|NULL"),
