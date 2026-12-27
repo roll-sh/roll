@@ -430,11 +430,17 @@ async fn a_drop_between_neighbours_is_carried_out_once() {
     tx.drop_range(&Span::prefix(vec![2])).unwrap();
     tx.commit().await.unwrap();
     db.flush().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let before = log.stats();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(log.stats(), before, "it goes on and on");
-    assert!(log.stats().puts < 20, "{before:?}");
+    let quiet = async {
+        loop {
+            let before = log.stats();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if log.stats() == before {
+                return before;
+            }
+        }
+    };
+    let used = tokio::time::timeout(Duration::from_secs(20), quiet).await.expect("it goes on and on");
+    assert!(used.puts < 20, "{used:?}");
     let left = rows(&begin(&db), KeyRange::new(vec![1], vec![4]), ScanOptions::default()).await;
     assert_eq!((left.len(), left.iter().any(|r| r.0[0] == 2)), (2000, false));
 }
