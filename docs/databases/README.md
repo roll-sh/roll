@@ -290,8 +290,8 @@ products together may hold up to two fifths of it, whatever clients ask. Beside 
 | 8 GB | 666, 333, 166 MB | 125, 31 | 166 MB | 500, 125, 96 MB | 125 MB |
 | 16 GB | 1,024, 512, 256 MB | 250, 62 | 256 MB | 1,000, 250, 125 MB | 250 MB |
 
-**What is left, and what gives way first.** With everything above in use at once, 38% of a node of 8 GB is theirs (35% of 16 GB);
-rolld's test `what_a_node_gives_away_fits_it` holds that under 40%. The rest, 5 GB of 8, is for rolld's other products, the
+**What is left, and what gives way first.** With everything above in use at once, 38% of a node of 8 GB is theirs (35% of 16 GB), and
+40% while uploads hang (work that takes over 5 seconds makes room for others, up to half as much again); rolld's test `what_a_node_gives_away_fits_it` holds that under 40%. The rest, 5 GB of 8, is for rolld's other products, the
 tenant log (64 MB on its way and 16 MB kept for closings), the kernel and its cache of files. Nothing reserves it: the bounds
 are on what the two databases take, not on what others do. When it gets tight, in this order:
 
@@ -450,7 +450,8 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
   load at once (`kv-store/tests/memory.rs`): its cache, commits that aren't in tables yet up to twice `memtables_bytes`,
   and `work_bytes` for whatever writes tables. A flush takes what it writes of that, a merge or a large
   transaction's commit up to two tables and 32 MB. Each takes its most before it begins, and waits for it in
-  turn; commits go on meanwhile. Open transactions and locks count for the clients' budget
+  turn; commits go on meanwhile. One that takes over 5 seconds, because its uploads hang, steps aside for the next, and
+  such work may hold half of `work_bytes` more. Open transactions and locks count for the clients' budget
   ([docs/mysql](../mysql/README.md#what-a-node-gives-away)), and the log has up to 64 MB on its way.
   rolld gives 2 × 166 MB and 250 MB on a node of 8 GB (`rolld/src/databases.rs`, `Room`).
 - **What one database can take from the others of its node** is bounded: 16 GiB of 64 for its large
