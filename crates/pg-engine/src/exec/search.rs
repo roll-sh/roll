@@ -90,8 +90,9 @@ struct Posting {
 }
 
 impl Posting {
-    /// Appends `row` (greater than every row in it).
-    fn push(&mut self, row: u32) {
+    /// Appends `row` (greater than every row in it); the memory it took for it.
+    fn push(&mut self, row: u32) -> usize {
+        let held = self.bytes.capacity();
         let mut d = if self.len == 0 { row } else { row - self.last };
         while d >= 0x80 {
             self.bytes.push((d as u8) | 0x80);
@@ -100,6 +101,7 @@ impl Posting {
         self.bytes.push(d as u8);
         self.last = row;
         self.len += 1;
+        self.bytes.capacity() - held
     }
     fn len(&self) -> usize {
         self.len as usize
@@ -597,6 +599,8 @@ struct Grid {
     /// The time its rows were read at: older snapshots can't use it.
     ts: u64,
     parts: HashMap<Vec<u8>, u32>,
+    /// The memory of `parts` (`heap_bytes`).
+    part_bytes: usize,
     /// Each entry's row: its data key past the table's prefix, and its second interval
     /// (a box's y; two-dimensional shapes only).
     rows: RowKeys,
@@ -643,6 +647,7 @@ impl Grid {
             fingerprint,
             ts,
             parts: HashMap::new(),
+            part_bytes: 0,
             rows: RowKeys::default(),
             ys: Vec::new(),
             qx: Quant::TOP,
@@ -671,7 +676,11 @@ impl Grid {
 
     fn part_id(&mut self, p: Vec<u8>) -> u32 {
         let n = self.parts.len() as u32;
-        *self.parts.entry(p).or_insert(n)
+        let held = &mut self.part_bytes;
+        *self.parts.entry(p).or_insert_with_key(|k| {
+            *held += k.capacity() + std::mem::size_of::<(Vec<u8>, u32)>() + 1;
+            n
+        })
     }
 
     /// Adds row `suffix` (its data key past the table's prefix) with index values `vals`
@@ -983,8 +992,15 @@ impl Zones {
 /// rows: 30-60 bytes each placed one by one, a byte or two per trigram or element). Past
 /// it, its table's scans read every row.
 fn budget(ctx: &ExecCtx) -> usize {
-    (ctx.sess.db.store.cache_capacity() / 2).max(128 << 20)
+    match BUDGET_FOR_TEST.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => (ctx.sess.db.store.cache_capacity() / 2).max(128 << 20),
+        n => n,
+    }
 }
+
+/// `budget`, where a test sets another (0: none).
+#[doc(hidden)]
+pub static BUDGET_FOR_TEST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// An index whose structure would hold more than `budget` (its definition's fingerprint).
 struct TooBig(String);
@@ -1000,11 +1016,15 @@ trait Placing: Send + Sized + 'static {
     fn fingerprint(&self) -> &str;
     /// Rows added again (written again, deleted) have piled up: built afresh.
     fn stale(&self) -> bool;
-    /// The memory it holds (bytes).
+    /// The memory it holds (bytes), kept count of as rows are added: asked after each.
     fn heap_bytes(&self) -> usize;
     /// Whether its row keys are as many bytes as it can address.
     fn full(&self) -> bool {
         false
+    }
+    /// Whether it holds more than one may (`budget`).
+    fn too_big(&self, budget: usize) -> bool {
+        Self::ROW_CAP && (self.full() || self.heap_bytes() > budget)
     }
     /// A commit wrote a row of the table since it was built (`structure` passes its writes
     /// on as they are logged; a deletion is passed on only so).
@@ -1042,7 +1062,7 @@ impl Placing for Grid {
     fn heap_bytes(&self) -> usize {
         use std::mem::size_of;
         self.rows.heap_bytes()
-            + self.parts.keys().map(|k| k.capacity() + size_of::<(Vec<u8>, u32)>() + 1).sum::<usize>()
+            + self.part_bytes
             + self.ys.capacity() * size_of::<(u32, u32)>()
             + self.raw.as_ref().map_or(0, |r| r.capacity() * size_of::<RawEnt>())
             + (self.sorted.capacity() + self.delta.capacity()) * size_of::<Ent>()
@@ -1160,11 +1180,18 @@ fn structure<P: Placing>(t: &Table, bix: &BoundIndex, sh: &Shape, ctx: &ExecCtx)
             && p.fingerprint() == fp
             && let Some(writes) = db.watch.pending(t.oid, crate::txn::watch::slot(bix.index.oid, false), &st)
         {
+            let budget = budget(ctx);
             for (k, v) in writes {
                 p.written();
                 if let Some(v) = v {
                     let v = spliced(db, &k, v);
                     p.add(&k[8..], v.and_then(|v| row_values(t, &nopred, &v, ctx)).as_deref());
+                    // (Given up in a place of its own: a nearest-first walk goes on with the one it has.)
+                    if p.too_big(budget) {
+                        let none: State = Arc::new(parking_lot::Mutex::new(Box::new(TooBig(fp))));
+                        db.watch.register(t.oid, crate::txn::watch::slot(bix.index.oid, false), none);
+                        return Ok(None);
+                    }
                 }
             }
             if !p.stale() {
@@ -1196,13 +1223,11 @@ fn build<P: Placing>(t: &Table, bix: &BoundIndex, sh: &Shape, fp: String, ctx: &
     let end = prefix_end(&start);
     let budget = budget(ctx);
     let read = (|| -> Result<bool> {
-        let mut n = 0usize;
         for r in db.store.scan(&start, &end, pin.ts) {
             let (k, v) = r?;
             ctx.check()?;
             p.add(&k[8..], row_values(t, bix, &v, ctx).as_deref());
-            n += 1;
-            if P::ROW_CAP && (p.full() || (n.is_multiple_of(65536) && p.heap_bytes() > budget)) {
+            if p.too_big(budget) {
                 return Ok(false);
             }
         }
@@ -1637,6 +1662,8 @@ struct Trigrams {
     ts: u64,
     rows: RowKeys,
     post: HashMap<[u8; 3], Posting>,
+    /// The memory of the lists in `post`.
+    list_bytes: usize,
     /// Each row's number of trigrams (at most `u16::MAX`), for KNN's bounds.
     counts: Vec<u16>,
     always: Vec<u32>,
@@ -1652,6 +1679,7 @@ impl Placing for Trigrams {
             ts,
             rows: RowKeys::default(),
             post: HashMap::new(),
+            list_bytes: 0,
             counts: Vec::new(),
             always: Vec::new(),
             nulls: Vec::new(),
@@ -1666,7 +1694,7 @@ impl Placing for Trigrams {
                 let ts = crate::ext::pg_trgm::trgm::generate(s);
                 n = ts.len().min(u16::MAX as usize) as u16;
                 for t in ts {
-                    self.post.entry(t).or_default().push(row);
+                    self.list_bytes += self.post.entry(t).or_default().push(row);
                 }
             }
             // (NULL: no operator holds for it.)
@@ -1679,6 +1707,7 @@ impl Placing for Trigrams {
         self.built = self.rows.len();
         self.rows.shrink();
         self.post.values_mut().for_each(|l| l.bytes.shrink_to_fit());
+        self.list_bytes = self.post.values().map(Posting::heap_bytes).sum();
         self.counts.shrink_to_fit();
     }
     fn fingerprint(&self) -> &str {
@@ -1691,7 +1720,7 @@ impl Placing for Trigrams {
         // (A hash table entry: its key and list, and a control byte.)
         self.rows.heap_bytes()
             + self.post.capacity() * (std::mem::size_of::<([u8; 3], Posting)>() + 1)
-            + self.post.values().map(Posting::heap_bytes).sum::<usize>()
+            + self.list_bytes
             + self.counts.capacity() * 2
             + (self.always.capacity() + self.nulls.capacity()) * 4
     }
