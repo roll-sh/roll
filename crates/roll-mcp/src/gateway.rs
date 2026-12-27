@@ -390,7 +390,7 @@ impl Failure {
             Failure::Person { code: code @ "not_found", message } => Some(refuse(StatusCode::NOT_FOUND, code, message.clone())),
             Failure::Person { code, message } => Some(refuse(StatusCode::CONFLICT, code, message.clone())),
             // The upstream's words are an outside record's: lockdown withholds them.
-            Failure::StepUp { message, asked } => Some((StatusCode::CONFLICT, Json(json!({ "error": message, "code": "step_up", "wanted_scopes": { "outside": true, "upstream_text": asked } }))).into_response()),
+            Failure::StepUp { message, asked } => Some(ended("step_up", (StatusCode::CONFLICT, Json(json!({ "error": message, "code": "step_up", "wanted_scopes": { "outside": true, "upstream_text": asked } }))))),
             _ => None,
         }
     }
@@ -532,7 +532,7 @@ fn too_many(code: &str, message: String, wait: Option<Duration>, limit: Option<(
         body["limit"] = json!(rate);
         body["per"] = json!(per);
     }
-    let mut r = (StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response();
+    let mut r = ended(code, (StatusCode::TOO_MANY_REQUESTS, Json(body)));
     let h = r.headers_mut();
     if let Some(wait) = wait {
         h.insert(axum::http::header::RETRY_AFTER, seconds(wait).into());
@@ -551,7 +551,15 @@ fn clip(s: &str, max: usize) -> String {
 }
 
 fn refuse(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
-    (status, Json(json!({ "error": message.into(), "code": code }))).into_response()
+    ended(code, (status, Json(json!({ "error": message.into(), "code": code }))))
+}
+
+/// An answer that says how the call ended, for its audit row and its record: `code` is always
+/// roll's own, never an upstream's.
+fn ended(code: &str, answer: impl IntoResponse) -> Response {
+    let mut r = answer.into_response();
+    r.extensions_mut().insert(roll_auth::Outcome(code.to_string()));
+    r
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> roll_access::Result<T> + Send + 'static) -> roll_access::Result<T> {
@@ -1392,7 +1400,8 @@ async fn call_seen(g: &Gateway, id: String, tool: String, ext: &Extensions, body
     }
     let mut envelope = json!({ "upstream": up.id, "tool": pin.name, "outside": true, "is_error": is_error, "blocks": blocks, "upstream_structured": structured });
     sensitive::said(&mut envelope, &found);
-    Ok(Json(envelope).into_response())
+    // Its status is a 200: that the tool failed is said beside it.
+    Ok(if is_error { ended("tool_error", Json(envelope)) } else { Json(envelope).into_response() })
 }
 
 /// `PUT /v1/mcp/upstreams/{id}/tools/{tool}/curation {alias?, description?, hidden?, action?,
@@ -2237,7 +2246,7 @@ impl Gateway {
                 let said = Failure::Rpc { code, message: r["error"]["message"].as_str().unwrap_or_default().to_string() }.words();
                 self.health.record(&up.id, Outcome::ToolError(sent.elapsed(), &said));
                 hooked?;
-                Err(Box::new((StatusCode::BAD_GATEWAY, Json(json!({ "error": format!("{} answered an error to this {what}", up.name), "code": "upstream_error", "outside": true, "upstream_text": said }))).into_response()))
+                Err(Box::new(ended("upstream_error", (StatusCode::BAD_GATEWAY, Json(json!({ "error": format!("{} answered an error to this {what}", up.name), "code": "upstream_error", "outside": true, "upstream_text": said }))))))
             }
             Err(Failure::Busy(wait)) => {
                 let when = wait.map_or_else(|| "it didn't say for how long: try again later".to_string(), |w| format!("nothing more is sent to it for now: try again in {} s", seconds(w)));
