@@ -2988,6 +2988,26 @@ async fn earlier_pushes_stay_reachable_at_their_own_urls() {
     assert!(e.apps.removed.lock().contains(&(p.id.clone(), "web@cs_8d".into())));
 }
 
+/// A key that doesn't resolve isn't in what the preview's code gets, and its activity says which
+/// and why, once, apart from a value that's there and only breaks its type rule. One saved empty
+/// is given, empty.
+#[tokio::test]
+async fn a_key_that_does_not_resolve_is_left_out_and_said_in_the_activity() {
+    use roll_previews::ports::EnvSource;
+    let e = env(json!({ "enabled": true }));
+    *e.secrets.values.lock() = vec![("EMPTY".into(), String::new()), ("PORT".into(), "http".into())];
+    *e.secrets.problems.lock() = vec!["API_URL: staging.GONE: no such key".into(), "PORT: isn't a number".into()];
+    e.code.open(change("chg_lo", 7));
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_lo").unwrap().unwrap();
+    let _ = e.engine.env(&p.id, "web").await;
+    let (_, vars) = e.engine.env(&p.id, "web").await.unwrap();
+    assert!(vars.contains(&("EMPTY".into(), String::new())) && !vars.iter().any(|(k, _)| k == "API_URL"), "{vars:?}");
+    let said: Vec<String> = e.engine.store.activity(&p.id).unwrap().into_iter().map(|a| a.message).filter(|m| m.contains("API_URL") || m.contains("PORT:")).collect();
+    assert_eq!(said.len(), 2, "each once: {said:?}");
+    assert!(said.iter().any(|m| m.starts_with("left out") && m.contains("API_URL: staging.GONE: no such key") && !m.contains("PORT")), "{said:?}");
+}
+
 /// A preview whose egress goes through its proxy ("Roll only") gets the keys bound to hosts as
 /// placeholders, made by whoever last saved the project's rules (roll secrets checks them); with
 /// no one recorded (the operator saved them) or open egress, it resolves as before.

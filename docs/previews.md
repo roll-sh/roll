@@ -2222,8 +2222,9 @@ default) with the project's `env` overrides and the branched resources' URLs on 
   hour for a settled preview, at once for a deploy, a reset or a refresh), so a teardown that never happened
   leaves it for a day at most; roll secrets then deletes it and revokes its leases.
 - **Keys that don't resolve are said.** A reference to nothing, or to a protected value an
-  untrusted preview may not read, leaves the key out (a check would fail on it); the preview's
-  activity names those keys once, again whenever the set changes.
+  untrusted preview may not read, leaves the key out (a check would fail on it): it isn't set,
+  never set empty. The preview's activity names those keys and why once, again whenever the set
+  changes.
 - The environment is deleted with the preview.
 
 ## Schema changes

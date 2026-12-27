@@ -133,15 +133,20 @@ impl Apps {
         grants.into_iter().flatten().all(|g| g.allows(&there, roll_auth::scope::Action::Admin) == roll_auth::scope::Outcome::Allow)
     }
 
-    /// The project secrets its environments get now, by name.
-    async fn project_secrets(self: &Arc<Self>, svc: &ServiceRow, envs: &[crate::store::EnvRow]) -> std::collections::BTreeSet<String> {
-        let mut secrets = std::collections::BTreeSet::new();
+    /// The project secrets its environments get now, by name, and the environments whose secrets
+    /// can't be read now, which may get more.
+    async fn project_secrets(self: &Arc<Self>, svc: &ServiceRow, envs: &[crate::store::EnvRow]) -> (std::collections::BTreeSet<String>, Vec<String>) {
+        let (mut secrets, mut unread) = (std::collections::BTreeSet::new(), Vec::new());
         for e in envs {
-            if let Ok(vars) = self.deps.secrets.resolve(&svc.project, &e.name, &svc.id).await {
-                secrets.extend(vars.into_iter().map(|v| v.name));
+            match self.deps.secrets.resolve(&svc.project, &e.name, &svc.id).await {
+                Ok(vars) => secrets.extend(vars.into_iter().map(|v| v.name)),
+                Err(why) => {
+                    tracing::warn!(service = %svc.id, env = %e.name, "apps: the secrets a move leaves behind can't be read: {why:#}");
+                    unread.push(e.name.clone());
+                }
             }
         }
-        secrets
+        (secrets, unread)
     }
 
     /// Its card and its home go from project `from` to `target` (`away`: off the old owner's
@@ -220,13 +225,12 @@ impl Apps {
         // Named first, and moved only when the caller says so.
         let sid = svc.id.clone();
         let envs = self.db(move |s| s.environments(&sid)).await?;
-        let secrets = self.project_secrets(&svc, &envs).await;
-        if !secrets.is_empty() && body["secrets"] != "switch" {
+        let (secrets, unread) = self.project_secrets(&svc, &envs).await;
+        if !(secrets.is_empty() && unread.is_empty()) && body["secrets"] != "switch" {
+            let names = secrets.into_iter().chain(unread.iter().map(|e| format!("those of {e}, which can't be read now"))).collect::<Vec<_>>().join(", ");
             return Err(Error::Refused(Code::SecretsSwitch, format!(
-                "its environments get {}'s secrets {}: after the move they get {}'s of those names, or none (move with {{\"secrets\": \"switch\"}} to go ahead)",
-                from.name,
-                secrets.into_iter().collect::<Vec<_>>().join(", "),
-                to.name
+                "its environments get {}'s secrets {names}: after the move they get {}'s of those names, or none (move with {{\"secrets\": \"switch\"}} to go ahead)",
+                from.name, to.name
             )));
         }
         // While the old project still stands for it: once it's moved, nothing reaches its folders
@@ -384,9 +388,10 @@ impl Apps {
         }
         let sid = svc.id.clone();
         let envs = self.db(move |s| s.environments(&sid)).await?;
-        let secrets: Vec<String> = self.project_secrets(&svc, &envs).await.into_iter().collect();
+        let (secrets, unread) = self.project_secrets(&svc, &envs).await;
+        let secrets: Vec<String> = secrets.into_iter().collect();
         let (t2, by, svc2) = (t.clone(), actor.clone(), svc.clone());
-        let mut done = self.db(move |s| s.accept_transfer(&Accept { id: &t2.id, by: by.as_deref(), offered_by: t2.offered_by.as_deref(), service: &svc2.id, from: &svc2.project, to: &t2.to_project, name: &svc2.name, secrets: &secrets })).await?;
+        let mut done = self.db(move |s| s.accept_transfer(&Accept { id: &t2.id, by: by.as_deref(), offered_by: t2.offered_by.as_deref(), service: &svc2.id, from: &svc2.project, to: &t2.to_project, name: &svc2.name, secrets: &secrets, unread: &unread })).await?;
         // Its link keys out of the old project's folders only now that the move is in (a write
         // refused above leaves them, and the credentials it runs on, as they were), and while that
         // project still stands for it: its home moves with its card, in the after-steps.
