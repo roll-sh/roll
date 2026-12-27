@@ -364,7 +364,16 @@ impl Catalog {
         Ok(())
     }
 
-    /// `id`, which is open nowhere, stores `own` bytes.
+    pub(crate) fn account_of(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.db.query_row("SELECT account FROM databases WHERE id = ?1", [id], |r| r.get::<_, Option<String>>(0)).optional()?.flatten())
+    }
+
+    /// `account`'s databases that may be open.
+    pub(crate) fn used_lately(&self, account: &str) -> Result<Vec<String>> {
+        Ok(self.db.query("SELECT id FROM databases WHERE account = ?1 AND last_used_ms > ?2", params![account, now_ms() - DAY_MS], |r| r.get(0))?)
+    }
+
+    /// `id` stores `own` bytes.
     pub(crate) fn weighed(&self, id: &str, own: i64) -> Result<()> {
         self.db.write(|c| if has_days(c, id)? { stores(c, id, Some(own)).map(drop) } else { Ok(()) })?;
         Ok(())

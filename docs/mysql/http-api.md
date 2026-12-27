@@ -36,7 +36,7 @@ both databases share is [docs/databases/README.md](../databases/README.md). It f
 | `deleted` | 409 | the database is deleted: undelete it first |
 | `not_deleted` | 409 | undeleting a database that isn't deleted |
 | `exists` | 409 | the database has a user of that name |
-| `limit_reached` | 409 | the account has as many databases, or stores as much, as its plan gives ([what an account may have](../databases/README.md#what-an-account-may-have)); `error` says which. Once it stores that much, a write is refused as `sql`, 1114 |
+| `limit_reached` | 409 | the account has as many databases, or stores as much, as its plan gives ([what an account may have](../databases/README.md#what-an-account-may-have)); `error` says which. Once it stores that much, a write is refused as `sql`, 1114. Once it stores far more than that with its history, nothing is written: 1290 |
 | `spend_cap_reached` | 402 | making a database or a branch once the account reached its spend cap (never while there are no prices) |
 | `too_large` | 413 | a body or an answer over its limit |
 | `timeout` | 408 | the request's body took over 30 seconds to arrive: nothing ran |
@@ -52,6 +52,7 @@ both databases share is [docs/databases/README.md](../databases/README.md). It f
 | `PATCH /v1/mysql/databases/{id}` | `{ name?, history_days?, protected? }` | `Database` |
 | `DELETE /v1/mysql/databases/{id}` | | `Database` with `deleted_ms` and `purge_ms`. Its connections close; it can be undeleted until `purge_ms` |
 | `POST /v1/mysql/databases/{id}/undelete` | | `Database`; its users' passwords work again |
+| `DELETE /v1/mysql/databases/{id}/trash` | | 204. For good, before its days are over: nobody can bring it back, and what it stored counts no more. Only a deleted database (409 `not_deleted`) |
 | `GET /v1/mysql/databases/{id}/branches` | | `Database[]`: made from it, newest first (at most 200) |
 | `POST /v1/mysql/databases/{id}/branches` | `{ name?: string /* default "<name>-branch" */, at_ms?: number /* default now */ }` | 201 as creating one: a branch has a user `app` with a password of its own, and none of its parent's users. Nothing is copied, whatever its size |
 | `POST /v1/mysql/databases/{id}/restore` | `{ at_ms: number }` | `Restored`: the database is as it was then, at the same address, with today's users. Its connections close |
@@ -156,7 +157,9 @@ interface Usage {                    // as roll sqlite's
   by_day: { day: string; queries: number; rows_read: number; rows_written: number; commits: number; wakes: number }[];
   cost: { storage_usd: number; rows_read_usd: number; rows_written_usd: number; total_usd: number } | null; // null while there are no prices
   // What the account that pays for it has of roll mysql, and may have. null: nothing limits it. Its data as it is now, without history.
-  account: { plan: string; databases: number; max_databases: number; stored_bytes: number; max_stored_bytes: number } | null;
+  account: { plan: string; databases: number; max_databases: number; stored_bytes: number; max_stored_bytes: number;
+             // With all history and the trash. Past `max_all_bytes` nothing new is made, and past `stops_at_bytes` nothing is written.
+             all_bytes: number; max_all_bytes: number; stops_at_bytes: number } | null;
 }
 
 // One statement, or several as one transaction. MySQL commits before and after a statement that
@@ -275,4 +278,4 @@ The actions are roll-access's (docs/permissions.md). A member of a database's pr
 | `delete` | delete, restore; a `query` that says `DROP`, `TRUNCATE`, `PREPARE`, `EXECUTE` or `CALL`, or has a comment MySQL runs (`/*!`): with `write`, as it may write too |
 | `admin`, beside the query's own | users and privileges in SQL (`CREATE USER`, `ALTER USER`, `GRANT`…): the engine refuses them (1227) in a `query` of a caller without it, also inside a stored program |
 | `reveal` | make a user (one with full access needs `write` too). Creating a database or a branch answers its user's password only to a caller who may `reveal` too: for another, `user.password` is `"[redacted]"`, and so is the password in `user.url` |
-| `admin` | a new password for a user, delete a user; `protected` |
+| `admin` | delete for good; a new password for a user, delete a user; `protected` |

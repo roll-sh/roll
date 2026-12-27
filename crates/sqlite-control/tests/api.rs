@@ -652,3 +652,66 @@ async fn an_account_with_too_much_history_has_less_of_it() {
     assert!(held().all_bytes < 1_200_000, "{:?}", held());
     assert_eq!(count(&n, d["id"].as_str().unwrap()).await, 1);
 }
+
+/// An account whose database is written over and over, and never closes, fills no more than so many times what it may store:
+/// then nothing is written until there is room. What makes room helps at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_account_that_rewrites_without_end_is_stopped() {
+    use tenant_control::{Allowance, Limits, Payer};
+    let shared = common::Shared::new("sqlite_stopped");
+    let n = shared.node_with("test", std::time::Duration::from_secs(600)).await;
+    let c = &n.sqlite.control;
+    // (8 MB with its history until nothing new is made, and 16 until nothing is written.)
+    let limits = Some(Limits::new(10, 4_000_000, 2));
+    c.allowances(Box::new(move |_| Ok(Some(Allowance { account: "usr_a".into(), plan: "free".into(), limits, capped: false }))));
+    c.paid_by(Box::new(|_| Ok(Some(Payer { account: "usr_a".into(), percent: 100 }))));
+    let all = "/v1/sqlite/databases";
+    let make = async |name: &str| n.ok("POST", all, json!({ "name": name })).await["id"].as_str().unwrap().to_string();
+    let (a, b) = (make("a").await, make("b").await);
+    let sql = async |id: &str, sql: &str| n.call("POST", &format!("{all}/{id}/query"), json!({ "sql": sql })).await;
+    let rewrite = "UPDATE t SET a = randomblob(2000000)";
+    // Until it's refused, a minute after the other.
+    let fill = async |id: &str| {
+        for i in 0..60 {
+            let (status, said) = sql(id, rewrite).await;
+            c.usage.flush().await;
+            if status != StatusCode::OK {
+                return (i, said);
+            }
+        }
+        panic!("nothing stops it: {:?}", c.catalog.held("usr_a"));
+    };
+    for id in [&a, &b] {
+        assert_eq!(sql(id, "CREATE TABLE t (a)").await.0, StatusCode::OK);
+        assert_eq!(sql(id, "INSERT INTO t VALUES (randomblob(1000))").await.0, StatusCode::OK);
+    }
+    let (times, said) = fill(&a).await;
+    assert!(n.sqlite.engine.is_open(&a) && times >= 5, "after {times} times 2 MB: {said}");
+    assert!(said["sqlite_code"].as_str().unwrap().starts_with("SQLITE_READONLY") && said["error"].as_str().unwrap().contains("keep a shorter history"), "{said}");
+    // Its data is small, and that is what the page says of it, beside all that there is.
+    let account = n.ok("GET", &format!("{all}/{a}/usage"), Value::Null).await["account"].clone();
+    let is = |k: &str| account[k].as_i64().unwrap();
+    assert!(is("stored_bytes") < 4_000_000 && is("all_bytes") >= 16_000_000 && is("max_all_bytes") == 8_000_000 && is("stops_at_bytes") == 16_000_000, "{account}");
+    // Reading goes on, and nothing else that writes does, in any of its databases.
+    assert_eq!(sql(&a, "SELECT length(a) FROM t").await.1["results"][0]["rows"], json!([[2_000_000]]));
+    c.usage.flush().await;
+    sql(&b, "SELECT 1").await;
+    c.usage.flush().await;
+    for (id, write) in [(&a, "DELETE FROM t"), (&a, "DROP TABLE t"), (&b, "INSERT INTO t VALUES (1)")] {
+        assert_eq!(sql(id, write).await.0, StatusCode::BAD_REQUEST, "{write}");
+    }
+    assert_eq!(n.call("POST", all, json!({ "name": "c" })).await.0, StatusCode::CONFLICT);
+
+    // A shorter history helps at once.
+    n.ok("PATCH", &format!("{all}/{a}"), json!({ "history_days": 0 })).await;
+    assert_eq!(sql(&a, rewrite).await.0, StatusCode::OK, "{:?}", c.catalog.held("usr_a"));
+    // And so does deleting one for good, while its being in the trash doesn't.
+    fill(&b).await;
+    n.ok("DELETE", &format!("{all}/{b}"), Value::Null).await;
+    assert_eq!(sql(&a, rewrite).await.0, StatusCode::BAD_REQUEST);
+    let (status, no) = n.call("DELETE", &format!("{all}/{a}/trash"), Value::Null).await;
+    assert_eq!((status, &no["code"]), (StatusCode::CONFLICT, &json!("not_deleted")));
+    assert_eq!(n.call("DELETE", &format!("{all}/{b}/trash"), Value::Null).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(n.call("POST", &format!("{all}/{b}/undelete"), Value::Null).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(sql(&a, rewrite).await.0, StatusCode::OK, "{:?}", c.catalog.held("usr_a"));
+}

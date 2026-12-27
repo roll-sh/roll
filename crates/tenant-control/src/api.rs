@@ -114,6 +114,7 @@ pub fn routes<P: Product>(p: Arc<P>) -> Router {
     let owned = Router::new()
         .route(&one, patch(update::<P>).delete(remove::<P>))
         .route(&format!("{one}/restore"), post(restore::<P>))
+        .route(&format!("{one}/trash"), delete(remove_for_good::<P>))
         .route_layer(owner);
     Router::new()
         .route(&format!("/v1/{name}/databases"), get(list::<P>))
@@ -173,6 +174,12 @@ async fn remove<P: Product>(State(p): State<Arc<P>>, Path(id): Path<String>) -> 
     let c = p.control().clone();
     let d = whole(async move { c.delete(&id).await }).await?;
     Ok(Json(view(&*p, &d)))
+}
+
+async fn remove_for_good<P: Product>(State(p): State<Arc<P>>, Path(id): Path<String>) -> Result<StatusCode> {
+    let c = p.control().clone();
+    whole(async move { c.delete_for_good(&id).await }).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn undelete<P: Product>(State(p): State<Arc<P>>, Path(id): Path<String>) -> Result<Json<Value>> {

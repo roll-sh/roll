@@ -577,6 +577,16 @@ roll's own accounts have no limit, and neither has a rolld without billing.
 - **All of it together** (history, and the trash) may be ten times as much stored, three times on the free plan. Past that
   **new databases and branches are refused** until some of it is over, and nothing else: no write, no restore. What is in
   the trash stays for all of its days, and history for as long as it was set to.
+- **At twice that, nothing is written** (`HARD`; proposed: 6 times the storage on the free plan, 20 times on the paid
+  ones). That a database doesn't grow is no bound for its history: what is updated in place makes it too. SQLite answers
+  `SQLITE_READONLY`, MySQL 1290, both with what helps. Reads, dumps, restores, deleting databases and all settings go on,
+  and a transaction that has written already goes on to its end. An open database learns it within a minute, as with the
+  storage limit, and one that never closes is weighed by the manifest it has in memory.
+  - Three ways out count at once: a shorter history (`history_days`), deleting a database for good
+    (`DELETE …/databases/{id}/trash`), and a larger plan (within a minute). The space of the first two is free only after
+    a collection of garbage.
+  - Otherwise it ends by itself as history gets old and databases leave the trash.
+  - From the first bound on, a database's page and its `usage` say how near it is.
 - **Not switched on: a shorter history past that bound** (`Cuts::NOW` in `crates/tenant-control/src/history.rs`). What is
   cut is gone for good, and it is somebody's way back, so it is switched on only when a review has read it again **and** a
   mail goes out on the first of the seven days, to the person or to the org's owners and admins. That mail isn't written

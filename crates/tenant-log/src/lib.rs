@@ -693,6 +693,14 @@ impl Drop for Tenant {
 }
 
 impl Tenant {
+    /// What it stores by now, by the manifest it has in memory: of its own making, and all ([`Log::stored_bytes`]). What is
+    /// only in the log isn't in it yet. No request, no wait: `None` while the manifest is being written.
+    pub fn stores_now(&self) -> Option<(u64, u64)> {
+        let held = self.shared.held.try_lock().ok()?;
+        let w = held.m.weight(&self.shared.id).ok()?;
+        Some((w.0, w.1))
+    }
+
     pub fn id(&self) -> &str {
         &self.shared.id
     }

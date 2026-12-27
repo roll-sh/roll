@@ -12,7 +12,7 @@
 //! manifest is, and cleared after the manifest keeps everything again: a run that dies in between leaves it set. Every run
 //! looks at all databases that have it, whoever pays for them by now, and compares with the manifest itself.
 //!
-//! Accounts at their bound are found where their bytes are added up anyway ([`Control::may_grow`]), so nothing looks for them.
+//! Accounts at their bound are found where their bytes are added up anyway ([`Control::room`]), so nothing looks for them.
 
 use crate::limits::For;
 use crate::{Catalog, Control, DAY_MS, Database, Result};

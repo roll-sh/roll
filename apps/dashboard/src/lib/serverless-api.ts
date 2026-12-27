@@ -65,7 +65,7 @@ export interface ServerlessUsage {
   /** Null while there are no prices. */
   cost: { storage_usd: number; rows_read_usd: number; rows_written_usd: number; total_usd: number } | null;
   /** What the account that pays for it has of this product, and may have. Null: nothing limits it. */
-  account: { plan: string; databases: number; max_databases: number; stored_bytes: number; max_stored_bytes: number } | null;
+  account: { plan: string; databases: number; max_databases: number; stored_bytes: number; max_stored_bytes: number; /** With all history and the trash: past `max` nothing new is made, past `stops_at` nothing is written. */ all_bytes: number; max_all_bytes: number; stops_at_bytes: number } | null;
 }
 export interface Restored<Db> {
   database: Db;
