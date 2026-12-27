@@ -1,0 +1,83 @@
+> create schema s
+-- CREATE SCHEMA
+
+> create collation s.de (provider = icu, locale = 'en-US')
+-- CREATE COLLATION
+
+> create type r as range (subtype = text, collation = s.de)
+-- CREATE TYPE
+
+> create type r0 as range (subtype = text)
+-- CREATE TYPE
+
+> create table t (k r)
+-- CREATE TABLE
+
+> select pg_describe_object(classid, objid, objsubid), pg_describe_object(refclassid, refobjid, refobjsubid), deptype from pg_depend where objid in ('r'::regtype, 'r0'::regtype, 'r_multirange'::regtype) order by 1, 2
+pg_describe_object:text | pg_describe_object:text | deptype:char
+type r | collation s.de | n
+type r | schema public | n
+type r0 | schema public | n
+type r_multirange | schema public | n
+type r_multirange | type r | i
+-- SELECT 5
+
+> drop collation s.de
+ERROR 2BP01: cannot drop collation s.de because other objects depend on it
+DETAIL: type r depends on collation s.de
+DETAIL: column k of table t depends on type r
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> drop schema s
+ERROR 2BP01: cannot drop schema s because other objects depend on it
+DETAIL: collation s.de depends on schema s
+DETAIL: type r depends on collation s.de
+DETAIL: column k of table t depends on type r
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> begin
+-- BEGIN
+
+> drop collation s.de cascade
+NOTICE 00000: drop cascades to 2 other objects
+DETAIL: drop cascades to type r
+DETAIL: drop cascades to column k of table t
+-- DROP COLLATION
+
+> select * from t
+
+-- SELECT 0
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> drop schema s cascade
+NOTICE 00000: drop cascades to 3 other objects
+DETAIL: drop cascades to collation s.de
+DETAIL: drop cascades to type r
+DETAIL: drop cascades to column k of table t
+-- DROP SCHEMA
+
+> select to_regtype('r')
+to_regtype:regtype
+NULL
+-- SELECT 1
+
+> rollback
+-- ROLLBACK
+
+> drop table t
+-- DROP TABLE
+
+> drop type r
+-- DROP TYPE
+
+> drop collation s.de
+-- DROP COLLATION
+
+> drop schema s
+-- DROP SCHEMA
+
