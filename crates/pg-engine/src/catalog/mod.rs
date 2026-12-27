@@ -1589,6 +1589,13 @@ impl CompositeType {
     }
 }
 
+impl Domain {
+    /// The domain, or the array of one, it is declared over (typbasetype), which `base` doesn't say.
+    pub fn over(&self) -> Option<u32> {
+        self.parent.or(self.base_domain)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Domain {
     pub oid: u32,

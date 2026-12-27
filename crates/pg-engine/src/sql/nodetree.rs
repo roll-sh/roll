@@ -260,7 +260,7 @@ pub fn trigger_when_tree(ctx: &ExecCtx, t: &Arc<Table>, sql: &str) -> Option<Str
 
 /// pg_constraint.conbin of a domain's CHECK: its VALUE a CoerceToDomainValue of the base
 /// type, as domainAddCheckConstraint stores it.
-pub fn domain_check_tree(ctx: &ExecCtx, base: &DataType, sql: &str) -> Option<String> {
+pub fn domain_check_tree(ctx: &ExecCtx, base: &DataType, over: Option<u32>, sql: &str) -> Option<String> {
     let n = ast::parse_expr(sql).ok()?;
     let mut b = tree_binder(ctx);
     let mut tr = tree_over(&mut b);
@@ -270,14 +270,16 @@ pub fn domain_check_tree(ctx: &ExecCtx, base: &DataType, sql: &str) -> Option<St
         q.next_col += 1;
         let node = format!(
             "{{COERCETODOMAINVALUE :typeId {} :typeMod {} :collation {} :location -1}}",
-            base.oid(),
-            base.typmod(),
+            over.unwrap_or_else(|| base.oid()),
+            if over.is_some() { -1 } else { base.typmod() },
             type_collation(base)
         );
         q.domain_value = Some((c, node));
         c
     };
-    let rel = derived_rel("", &[OutCol::new("value", base.clone())], col);
+    let mut value = OutCol::new("value", base.clone());
+    value.domain = over;
+    let rel = derived_rel("", &[value], col);
     tr.b.level().scope = Scope { rels: vec![rel] };
     let e = tr
         .b

@@ -896,7 +896,7 @@ fn derived_depends(ctx: &ExecCtx, cat: &Arc<Catalog>, scope: Option<&Scope>) -> 
             out.add(con, me, 'a');
             let mut b = dep_binder(ctx, cat);
             if let Ok(e) = crate::sql::binder::ast::parse_expr(sql)
-                .and_then(|n| b.bind_domain_check(&n, &d.base))
+                .and_then(|n| b.bind_domain_check(&n, &d.base, d.over()))
             {
                 let mut refs = Vec::new();
                 expr_refs(cat, &e, None, &mut refs);

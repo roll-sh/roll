@@ -2237,13 +2237,14 @@ pub fn stored_expr_type(
 pub fn domain_check(
     ctx: &ExecCtx,
     base: &crate::types::DataType,
+    over: Option<u32>,
     sql: &str,
     pretty: bool,
 ) -> Option<String> {
     let mut b = super::binder::Binder::of_bound(ctx, vec![]);
     b.deparse = true;
     let node = super::binder::ast::parse_expr(sql).ok()?;
-    let e = b.bind_domain_check(&node, base).ok()?;
+    let e = b.bind_domain_check(&node, base, over).ok()?;
     deparse(&e, &["VALUE".to_string()], ctx, pretty)
 }
 

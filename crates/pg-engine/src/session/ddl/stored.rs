@@ -1709,9 +1709,9 @@ impl Ddl<'_, '_> {
                 let Ok(node) = ast::parse_expr(sql) else {
                     continue;
                 };
-                let base = d.base.clone();
+                let (base, over) = (d.base.clone(), d.over());
                 if let Some(new) = self.rewrite_text(before, changes, sql, EXPR_BASE, |b| {
-                    b.bind_domain_check(&node, &base).map(|_| ())
+                    b.bind_domain_check(&node, &base, over).map(|_| ())
                 }) {
                     *sql = new;
                     changed = true;
@@ -2453,7 +2453,7 @@ impl Ddl<'_, '_> {
                     continue;
                 }
                 let node = ast::parse_expr(sql)?;
-                if let Some(q) = self.qualified_as(&cat, sql, true, |b| b.bind_domain_check(&node, &d.base).map(|_| ()))? {
+                if let Some(q) = self.qualified_as(&cat, sql, true, |b| b.bind_domain_check(&node, &d.base, d.over()).map(|_| ()))? {
                     *sql = q;
                     changed = true;
                 }

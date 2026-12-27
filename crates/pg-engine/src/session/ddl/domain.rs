@@ -161,7 +161,7 @@ impl Ddl<'_, '_> {
     /// Every stored value of the domain passes CHECK `sql`.
     fn domain_check_values(&self, d: &Domain, sql: &str) -> Result<()> {
         let node = ast::parse_expr(sql)?;
-        let e = self.binder().as_bound(|b| b.bind_domain_check(&node, &d.base))?;
+        let e = self.binder().as_bound(|b| b.bind_domain_check(&node, &d.base, d.over()))?;
         for (t, i) in self.domain_columns(d)? {
             for (_, r) in self.table_rows_at(&t, true)? {
                 if crate::sql::expr::eval(&e, std::slice::from_ref(&r[i]), self.ctx)?
@@ -198,6 +198,7 @@ impl Ddl<'_, '_> {
             "T" => match s.def.as_deref() {
                 Some(e) => {
                     let mut b = self.binder();
+                    b.unplanned = true;
                     // (Cooked without the statement's text: errors carry no position.)
                     let x = b.bind_scalar(e, Clause::Default).map_err(|e| super::table::default_error(e).without_position())?;
                     b.coerce_default(x, &d.base, d.parent.or(d.base_domain), &d.name).map_err(Error::without_position)?;
@@ -253,7 +254,7 @@ impl Ddl<'_, '_> {
                             .ok_or_else(|| crate::error::internal("domain check"))?;
                         // (Parsed without the statement's text: errors carry no position.)
                         self.binder()
-                            .bind_domain_check(e, &d.base)
+                            .bind_domain_check(e, &d.base, d.over())
                             .map_err(|e| e.without_position())?;
                         let sql = ast::deparse_expr(e)?;
                         if !c.skip_validation {
@@ -333,14 +334,9 @@ impl Ddl<'_, '_> {
         let may = self.require_type_owner(d.oid)?;
         let mut nd = (*d).clone();
         let (old, new) = (s.subname.as_str(), s.newname.as_str());
-        if d.checks.iter().any(|(x, _)| x == new) || d.not_null_name.as_deref() == Some(new) {
-            return Err(Error::new(
-                code::DUPLICATE_OBJECT,
-                format!(
-                    "constraint \"{new}\" for domain \"{}\" already exists",
-                    d.name
-                ),
-            ));
+        let has = |n: &str| d.checks.iter().any(|(x, _)| x == n) || d.not_null_name.as_deref() == Some(n);
+        if has(old) && has(new) {
+            return Err(Error::new(code::DUPLICATE_OBJECT, format!("constraint \"{new}\" for domain {} already exists", d.name)));
         }
         for x in nd.con_oids.iter_mut().filter(|x| x.0 == old) {
             x.0 = new.to_string();

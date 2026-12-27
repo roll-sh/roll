@@ -6372,6 +6372,17 @@ impl Ddl<'_, '_> {
                         ),
                     ));
                 }
+                // (ATExecAddIdentity recurses to the partitions with these same checks; only a default can be their own.)
+                for p in self.cat.inheritors(t.oid).into_iter().skip(1).filter(|_| t.partkey.is_some()) {
+                    if let Some(part) = self.cat.tables.get(&p)
+                        && part.column_index(&cmd.name).is_some_and(|i| part.columns[i].default.is_some())
+                    {
+                        return Err(Error::new(
+                            code::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                            format!("column \"{}\" of relation \"{}\" already has a default value", cmd.name, part.name),
+                        ));
+                    }
+                }
                 t.columns[idx].identity = Some(if c.generated_when == "a" {
                     Identity::Always
                 } else {
@@ -8765,6 +8776,8 @@ impl Ddl<'_, '_> {
                     self.cat.composites.insert(oid, Arc::new(c));
                 } else if let Some(r) = self.cat.ranges.get(&oid).cloned() {
                     let mut r = (*r).clone();
+                    // (Its multirange type stays where it is.)
+                    self.cat.multirange_schemas.entry(r.multi_oid).or_insert(r.schema);
                     r.schema = new_schema;
                     self.cat.ranges.insert(oid, Arc::new(r));
                 }

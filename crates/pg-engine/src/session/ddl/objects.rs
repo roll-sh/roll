@@ -3267,7 +3267,9 @@ impl Ddl<'_, '_> {
         if let Some(bd) = base_domain.and_then(|o| self.cat.domains.get(&o).cloned()) {
             // A domain over a domain: its constraints apply too; its default is the start.
             d.parent = Some(bd.oid);
-            d.default = bd.default.clone();
+            // (A NULL there is no default to take.)
+            let null = |s: &String| matches!(ast::parse_expr(s).ok().as_ref().and_then(inner), Some(NodeEnum::AConst(c)) if c.isnull);
+            d.default = bd.default.clone().filter(|s| bd.over().is_some() || !null(s));
             d.collation = bd.collation.clone();
         } else if let Some(ad) = base_domain.filter(|&o| {
             self.cat.domain_type(o).is_some_and(|(_, array)| array)
@@ -3335,8 +3337,11 @@ impl Ddl<'_, '_> {
                     }
                     saw_default = true;
                     let e = c.raw_expr.as_deref().unwrap();
+                    // (cookDefault doesn't simplify it: a value that doesn't fit fails when it is used.)
+                    b.unplanned = true;
                     let x = b.bind_scalar(e, Clause::Default)?;
                     b.coerce_default(x, &base, base_domain, &name)?;
+                    b.unplanned = false;
                     d.default = Some(ast::deparse_expr(e)?);
                 }
                 C::ConstrCheck => {
@@ -3398,7 +3403,7 @@ impl Ddl<'_, '_> {
         }
         for (cname, e) in pending_checks {
             // (Parsed without the statement's text: errors carry no position.)
-            b.bind_domain_check(&e, &base).map_err(|e| e.without_position())?;
+            b.bind_domain_check(&e, &base, d.over()).map_err(|e| e.without_position())?;
             d.checks.push((cname, ast::deparse_expr(&e)?));
         }
         // Postgres makes the array type first, then the domain, then its constraints.

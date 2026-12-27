@@ -148,6 +148,14 @@ impl Ddl<'_, '_> {
                         let tn = cd.type_name.as_ref().ok_or_else(|| {
                             crate::error::internal("ALTER ATTRIBUTE without a type")
                         })?;
+                        let (ty, dom) = resolve_type_name(&self.cat, self.search_path(), tn)?;
+                        self.require_type_usage(&ty, dom)?;
+                        if ty.contains_row(comp.oid) {
+                            return Err(Error::new(
+                                code::INVALID_TABLE_DEFINITION,
+                                format!("composite type {} cannot be made a member of itself", comp.name),
+                            ));
+                        }
                         if let Some((t, c)) = self.column_using(comp.oid) {
                             return Err(Error::new(
                                 code::FEATURE_NOT_SUPPORTED,
@@ -157,8 +165,6 @@ impl Ddl<'_, '_> {
                                 ),
                             ));
                         }
-                        let (ty, dom) = resolve_type_name(&self.cat, self.search_path(), tn)?;
-                        self.require_type_usage(&ty, dom)?;
                         match self.column_collation(cd, &ty, dom)? {
                             Some(c) => dims.collations.insert(fields[i].0.clone(), c),
                             None => dims.collations.remove(&fields[i].0),
@@ -235,10 +241,10 @@ impl Ddl<'_, '_> {
             for d in domains {
                 for (_, sql) in &d.checks {
                     // The stored (cooked) expression: its constants keep the types they got.
-                    let cooked = crate::sql::ruleutils::domain_check(self.ctx, &d.base, sql, false);
+                    let cooked = crate::sql::ruleutils::domain_check(self.ctx, &d.base, d.over(), sql, false);
                     let node = crate::sql::binder::ast::parse_expr(cooked.as_deref().unwrap_or(sql))?;
                     self.binder()
-                        .as_bound(|b| b.bind_domain_check(&node, &new_base))
+                        .as_bound(|b| b.bind_domain_check(&node, &new_base, d.over()))
                         .map_err(|e| e.without_position())?;
                 }
             }
@@ -376,7 +382,7 @@ impl Ddl<'_, '_> {
                 let Ok(node) = crate::sql::binder::ast::parse_expr(sql) else {
                     continue;
                 };
-                let Ok(e) = self.binder().as_bound(|b| b.bind_domain_check(&node, &d.base)) else {
+                let Ok(e) = self.binder().as_bound(|b| b.bind_domain_check(&node, &d.base, d.over())) else {
                     continue;
                 };
                 let mut uses = false;

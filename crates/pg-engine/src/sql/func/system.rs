@@ -1897,7 +1897,7 @@ fn pg_get_constraintdef(a: &[Value], c: &FnCtx) -> Result<Value> {
         for (i, (name, sql)) in d.checks.iter().enumerate() {
             if oid == crate::catalog::system::domain_constraint_oid(d, i) {
                 let pretty = a.get(1).is_some_and(|v| matches!(v, Value::Bool(true)));
-                let expr = crate::sql::ruleutils::domain_check(c.exec, &d.base, sql, pretty)
+                let expr = crate::sql::ruleutils::domain_check(c.exec, &d.base, d.over(), sql, pretty)
                     .unwrap_or_else(|| sql.clone());
                 let state = if d.invalid.contains(name) {
                     " NOT VALID"
@@ -2066,10 +2066,10 @@ fn tree_source(ctx: &ExecCtx, cat: &Catalog, rel: Option<&Arc<crate::catalog::Ta
                             && matches!(r.last(), Some(Value::Text(t)) if **t == *tree)
                     })
                 };
-                if crate::sql::nodetree::domain_check_tree(ctx, &d.base, check).as_deref() == Some(tree)
+                if crate::sql::nodetree::domain_check_tree(ctx, &d.base, d.over(), check).as_deref() == Some(tree)
                     || d.oid < crate::catalog::FIRST_USER_OID && initdb()
                 {
-                    return Some(crate::sql::ruleutils::domain_check(ctx, &d.base, check, false).unwrap_or_else(|| check.clone()));
+                    return Some(crate::sql::ruleutils::domain_check(ctx, &d.base, d.over(), check, false).unwrap_or_else(|| check.clone()));
                 }
             }
             if let Some(def) = &d.default

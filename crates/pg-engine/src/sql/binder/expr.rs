@@ -1849,7 +1849,7 @@ impl Binder<'_, '_> {
         let mut checks = Vec::new();
         for (name, sql) in sqls {
             let node = ast::parse_expr(&sql)?;
-            checks.push((name, self.as_bound(|b| b.bind_domain_check(&node, &d.base))?));
+            checks.push((name, self.as_bound(|b| b.bind_domain_check(&node, &d.base, d.over()))?));
         }
         let shown =
             crate::sql::func::system::format_type_oid(d.oid, -1, &self.cat, self.names_path())
@@ -1987,8 +1987,8 @@ impl Binder<'_, '_> {
         }
     }
 
-    /// Bind a domain CHECK expression; VALUE is Col(0).
-    pub(crate) fn bind_domain_check(&mut self, n: &Node, base: &DataType) -> Result<Expr> {
+    /// Bind a CHECK expression of a domain of base type `base`, declared over domain `over`; VALUE is Col(0), of that type.
+    pub(crate) fn bind_domain_check(&mut self, n: &Node, base: &DataType, over: Option<u32>) -> Result<Expr> {
         let rel = ScopeRel {
             alias: String::new(),
             schema: None,
@@ -2002,7 +2002,7 @@ impl Binder<'_, '_> {
                 collation: None,
                 src: None,
                 rowtype_col: None,
-                domain: None,
+                domain: over,
                 opaque_record: false,
             }],
             table: None,
