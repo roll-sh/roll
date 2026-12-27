@@ -1971,7 +1971,7 @@ impl Binder<'_, '_> {
             checks.push((String::new(), crate::sql::expr::raising(crate::stack::depth_error(), DataType::Bool)));
         }
         self.open_domains.push(d.oid);
-        let bound: Result<Vec<_>> = sqls.into_iter().map(|(name, sql)| Ok((name, self.bind_def_at(super::place::Place::Domain(&d.base), &sql)?))).collect();
+        let bound: Result<Vec<_>> = sqls.into_iter().map(|(name, sql, over)| Ok((name, self.bind_def_at(super::place::Place::Domain(&d.base, over), &sql)?))).collect();
         self.open_domains.pop();
         checks.extend(bound?);
         let shown =
@@ -2110,8 +2110,8 @@ impl Binder<'_, '_> {
         }
     }
 
-    /// Bind a domain CHECK expression; VALUE is Col(0).
-    pub(crate) fn bind_domain_check(&mut self, n: &Node, base: &DataType) -> Result<Expr> {
+    /// Bind a CHECK expression of a domain of base type `base`, declared over domain `over`; VALUE is Col(0), of that type.
+    pub(crate) fn bind_domain_check(&mut self, n: &Node, base: &DataType, over: Option<u32>) -> Result<Expr> {
         let rel = ScopeRel {
             alias: String::new(),
             schema: None,
@@ -2125,7 +2125,7 @@ impl Binder<'_, '_> {
                 collation: None,
                 src: None,
                 rowtype_col: None,
-                domain: None,
+                domain: over,
                 opaque_record: false,
                 renamed: false,
             }],

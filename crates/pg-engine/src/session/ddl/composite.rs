@@ -165,6 +165,14 @@ impl Ddl<'_, '_> {
                         let tn = cd.type_name.as_ref().ok_or_else(|| {
                             crate::error::internal("ALTER ATTRIBUTE without a type")
                         })?;
+                        let (ty, dom) = resolve_type_name(&self.cat, self.search_path(), tn)?;
+                        self.require_type_usage(&ty, dom)?;
+                        if ty.contains_row(comp.oid) {
+                            return Err(Error::new(
+                                code::INVALID_TABLE_DEFINITION,
+                                format!("composite type {} cannot be made a member of itself", comp.name),
+                            ));
+                        }
                         if let Some((t, c)) = self.column_using(comp.oid) {
                             return Err(Error::new(
                                 code::FEATURE_NOT_SUPPORTED,
@@ -174,8 +182,6 @@ impl Ddl<'_, '_> {
                                 ),
                             ));
                         }
-                        let (ty, dom) = resolve_type_name(&self.cat, self.search_path(), tn)?;
-                        self.require_type_usage(&ty, dom)?;
                         match self.column_collation(cd, &ty, dom)? {
                             Some(c) => dims.collations.insert(fields[i].0.clone(), c),
                             None => dims.collations.remove(&fields[i].0),
@@ -244,9 +250,9 @@ impl Ddl<'_, '_> {
             for d in self.cat.domains.values().filter(|d| d.base.row_oid() == Some(comp.oid)) {
                 for (_, c) in &d.checks {
                     // The stored (cooked) expression: its constants keep the types they got.
-                    let cooked = crate::sql::ruleutils::def_text(self.ctx, Place::Domain(&d.base), c, false)?;
+                    let cooked = crate::sql::ruleutils::def_text(self.ctx, Place::Domain(&d.base, d.over()), c, false)?;
                     let node = crate::sql::binder::ast::parse_written_expr(&cooked)?;
-                    self.binder().as_bound(|b| b.bind_domain_check(&node, &new_base)).map_err(|e| e.without_position())?;
+                    self.binder().as_bound(|b| b.bind_domain_check(&node, &new_base, d.over())).map_err(|e| e.without_position())?;
                 }
             }
         }
@@ -385,7 +391,7 @@ impl Ddl<'_, '_> {
         let mut domain_deps: Vec<(u32, String)> = Vec::new();
         for d in &domains {
             for (name, sql) in &d.checks {
-                let Ok(e) = self.binder().bind_def_at(Place::Domain(&d.base), sql) else {
+                let Ok(e) = self.binder().bind_def_at(Place::Domain(&d.base, d.over()), sql) else {
                     continue;
                 };
                 let mut uses = false;

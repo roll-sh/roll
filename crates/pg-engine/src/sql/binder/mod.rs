@@ -3254,13 +3254,11 @@ impl<'b, 'a> Binder<'b, 'a> {
             .iter()
             .flat_map(|r| &r.cols)
             .find(|c| matches!(c.expr, Expr::Col(j, _) if j == col))?;
-        let d = self
-            .cat
-            .tables
-            .get(&sc.table)?
-            .columns
-            .get(usize::try_from(sc.attnum).ok()?.checked_sub(1)?)?
-            .domain?;
+        // (A subquery's column, and a domain CHECK's VALUE, say it themselves.)
+        let d = match self.cat.tables.get(&sc.table) {
+            Some(t) => t.columns.get(usize::try_from(sc.attnum).ok()?.checked_sub(1)?)?.domain?,
+            None => sc.domain?,
+        };
         self.cat
             .domain_type(d)
             .filter(|(_, array)| !array)

@@ -64,7 +64,7 @@ impl Shape<'_> {
     /// Whether something is stored by what it says: an index's entries, a column's values, the partition a row is in, that a CHECK
     /// holds.
     fn stores(self) -> bool {
-        self.is_frozen() || matches!(self, Shape::At(Place::Check(_) | Place::Domain(_)))
+        self.is_frozen() || matches!(self, Shape::At(Place::Check(_) | Place::Domain(..)))
     }
 
     /// Its statement or expression as older builds read it (`binder::pin`), or as this one does.
@@ -1213,7 +1213,7 @@ impl Upgrade<'_, '_> {
             }
             for (name, def) in &mut n.checks {
                 let made = d.con_oids.iter().find(|c| c.0 == *name).map_or(d.oid, |c| c.1);
-                self.one(d.owner, made, &what, Shape::At(Place::Domain(&d.base)), def)?;
+                self.one(d.owner, made, &what, Shape::At(Place::Domain(&d.base, d.over())), def)?;
             }
             self.cat.domains.insert(n.oid, Arc::new(n));
         }
