@@ -24,6 +24,8 @@ pub struct PgClient {
     binary_cols: Vec<i16>,
     /// Report the portal's executions as one result (`extended`).
     merge: bool,
+    /// One message of the extended protocol was sent (`send_step`): its answer has no ReadyForQuery.
+    step: bool,
     /// The read timeout (`set_timeout`): a statement running longer fails the read.
     timeout: Option<std::time::Duration>,
 }
@@ -118,6 +120,7 @@ impl PgClient {
             buf: BytesMut::new(),
             status: b'I',
             copy_data: None,
+            step: false,
             timeout: None,
             report_notifications: false,
             binary_cols: Vec::new(),
@@ -205,6 +208,45 @@ impl PgClient {
         let mut out = BytesMut::new();
         frontend::query(sql, &mut out)?;
         self.copy_data = copy_data;
+        self.stream.write_all(&out)
+    }
+
+    /// Send one message of the extended protocol, and a Flush: `\parse <name> <sql>`, `\describe <name>` (the
+    /// statement), `\bind <name> [<portal>]` (without parameters), `\execute [<portal>]` or `\sync`; or `\all <sql>;;<sql>`:
+    /// what a driver sends at once, each statement's Parse (unnamed), Bind, Describe and Execute, and one Sync.
+    pub fn send_step(&mut self, step: &str) -> std::io::Result<()> {
+        let (what, rest) = step.split_once(' ').unwrap_or((step, ""));
+        let mut out = BytesMut::new();
+        match what {
+            "\\parse" => {
+                let (name, sql) = rest.split_once(' ').expect("\\parse <name> <sql>");
+                frontend::parse(name, sql, [], &mut out)?;
+            }
+            "\\describe" => frontend::describe(b'S', rest, &mut out)?,
+            "\\bind" => {
+                let (name, portal) = rest.split_once(' ').unwrap_or((rest, ""));
+                let body = [portal.as_bytes(), &[0], name.as_bytes(), &[0; 7]].concat();
+                out.extend_from_slice(b"B");
+                out.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+                out.extend_from_slice(&body);
+            }
+            "\\execute" => frontend::execute(rest, 0, &mut out)?,
+            "\\sync" => frontend::sync(&mut out),
+            "\\all" => {
+                for sql in rest.split(";;") {
+                    frontend::parse("", sql, [], &mut out)?;
+                    out.extend_from_slice(b"B\0\0\0\x0c\0\0\0\0\0\0\0\0");
+                    frontend::describe(b'P', "", &mut out)?;
+                    frontend::execute("", 0, &mut out)?;
+                }
+                frontend::sync(&mut out);
+            }
+            _ => panic!("no such message: {step}"),
+        }
+        self.step = !matches!(what, "\\sync" | "\\all");
+        if self.step {
+            frontend::flush(&mut out);
+        }
         self.stream.write_all(&out)
     }
 
@@ -303,6 +345,7 @@ impl PgClient {
     /// Read what the server sends up to ReadyForQuery.
     pub fn results(&mut self) -> std::io::Result<Vec<Event>> {
         let copy_data = self.copy_data.take();
+        let step = std::mem::take(&mut self.step);
         let mut merged: Option<Vec<String>> = self.merge.then(Vec::new);
         let mut events = Vec::new();
         let mut cols: Option<Vec<(String, u32)>> = None;
@@ -316,9 +359,15 @@ impl PgClient {
                     while let Some(x) = f.next()? {
                         v.push((x.name().to_string(), x.type_oid()));
                     }
+                    if step {
+                        let names = v.into_iter().map(|c| Some(c.0)).collect();
+                        events.push(Event::Result { cols: None, rows: vec![names], tag: String::new() });
+                        return Ok(events);
+                    }
                     cols = Some(v);
                     rows.clear();
                 }
+                Message::ParseComplete | Message::BindComplete | Message::NoData if step => return Ok(events),
                 Message::DataRow(r) => {
                     let buf = r.buffer();
                     let mut ranges = r.ranges();
@@ -347,9 +396,17 @@ impl PgClient {
                         rows: std::mem::take(&mut rows),
                         tag,
                     });
+                    if step {
+                        return Ok(events);
+                    }
                 }
                 Message::EmptyQueryResponse => {}
-                Message::ErrorResponse(e) => events.push(Event::Error(fields(e.fields()))),
+                Message::ErrorResponse(e) => {
+                    events.push(Event::Error(fields(e.fields())));
+                    if step {
+                        return Ok(events);
+                    }
+                }
                 Message::NoticeResponse(n) => events.push(Event::Notice(fields(n.fields()))),
                 // (A notification, as a notice of its own kind: the channel and payload, not
                 // the sender's pid.)

@@ -764,6 +764,8 @@ impl Database {
             first_snapshot: false,
             stmt_snapshot: false,
             _pin: Some(pin),
+            bound_ts: 0,
+            bound_pins: Vec::new(),
             xmin: None,
             writes: BTreeMap::new(),
             journal: Vec::new(),
@@ -1362,6 +1364,10 @@ pub struct TxnState {
     /// leave out partitions whose pending detach it sees.
     stmt_snapshot: bool,
     _pin: Option<SnapshotPin>,
+    /// The snapshot the last Bind of a SELECT took, READ COMMITTED (`bind_snapshot`); 0: no portal waits for its Execute.
+    bound_ts: u64,
+    /// The pins of those that a later statement's snapshot took the place of.
+    bound_pins: Vec<SnapshotPin>,
     /// The xmin of the snapshot held (the statement's in READ COMMITTED, the
     /// transaction's), as pruning and VACUUM see it held back.
     xmin: Option<xids::SnapshotXmin>,
@@ -1900,6 +1906,43 @@ impl TxnState {
         self.snapshot_ts
     }
 
+    /// The statement reads as of `pin` from here.
+    fn repin(&mut self, pin: SnapshotPin) {
+        let was = std::mem::replace(&mut self.snapshot_ts, pin.ts);
+        let old = self._pin.replace(pin);
+        if was == self.bound_ts {
+            self.bound_pins.extend(old);
+        }
+    }
+
+    /// READ COMMITTED: the snapshot a portal's SELECT is started with, its Bind's, once its relations are locked (PortalStart):
+    /// this transaction and the timestamp, for `read_bound`. `alone`: no other portal waits for its Execute.
+    pub fn bind_snapshot(&mut self, alone: bool) -> Option<(u64, u64)> {
+        if self.isolation.txn_snapshot() {
+            return None;
+        }
+        if alone {
+            self.bound_run();
+        }
+        self.refresh_read_committed_snapshot();
+        self.first_snapshot = true;
+        self.bound_ts = self.snapshot_ts;
+        Some((self.id, self.snapshot_ts))
+    }
+
+    /// The Execute of a portal bound with snapshot `b` reads as of that.
+    pub fn read_bound(&mut self, b: (u64, u64)) {
+        if b.0 == self.id && b.1 != self.snapshot_ts {
+            self.repin(self.pin_at(b.1));
+        }
+    }
+
+    /// No portal waits for its Execute any more.
+    pub fn bound_run(&mut self) {
+        self.bound_ts = 0;
+        self.bound_pins.clear();
+    }
+
     /// Start a statement: READ COMMITTED takes a fresh snapshot.
     pub fn begin_statement(&mut self, needs_snapshot: bool) -> Result<()> {
         // (What an earlier statement deferred is the next one's to see.)
@@ -1931,9 +1974,7 @@ impl TxnState {
             }
         } else {
             if self.db.store.visible_ts() != self.snapshot_ts {
-                let pin = self.pin_visible();
-                self.snapshot_ts = pin.ts;
-                self._pin = Some(pin);
+                self.repin(self.pin_visible());
             }
             // The statement's snapshot holds back pruning while it runs (and, here, until
             // the next statement or the transaction's end).
@@ -1947,6 +1988,11 @@ impl TxnState {
             }
         }
         Ok(())
+    }
+
+    /// REPEATABLE READ and SERIALIZABLE: the transaction has no snapshot yet.
+    pub fn snapshot_due(&self) -> bool {
+        self.isolation.txn_snapshot() && !self.snapshot_fixed
     }
 
     /// READ COMMITTED: a commit became visible after the statement's snapshot was taken, so
@@ -1966,9 +2012,7 @@ impl TxnState {
     /// lock on the referencing table sees what the transaction it waited for committed).
     pub fn refresh_read_committed_snapshot(&mut self) {
         if !self.isolation.txn_snapshot() && self.db.store.visible_ts() != self.snapshot_ts {
-            let pin = self.pin_visible();
-            self.snapshot_ts = pin.ts;
-            self._pin = Some(pin);
+            self.repin(self.pin_visible());
         }
     }
 
@@ -2018,8 +2062,7 @@ impl TxnState {
     /// Read as of `s`, a snapshot of this transaction's.
     pub fn read_as_of(&mut self, s: &UtilitySnapshot) {
         if s.txn == self.id && s.ts != self.snapshot_ts {
-            self.snapshot_ts = s.ts;
-            self._pin = Some(self.pin_at(s.ts));
+            self.repin(self.pin_at(s.ts));
         }
     }
 
@@ -2494,6 +2537,11 @@ impl TxnState {
         let above = self.catalog_base.unwrap_or(c.version).min(c.version - 1);
         self.own_versions.get_or_insert((above, c.version)).1 = c.version;
         self.catalog = Some(Arc::new(c));
+    }
+
+    /// Whether it made changes of its own to the catalog after `version` (also if they were taken back).
+    pub fn own_since(&self, version: u64) -> bool {
+        self.own_versions.is_some_and(|(_, last)| last > version)
     }
 
     /// The versions of its own above `to` (None: all) are taken back.
@@ -6947,6 +6995,37 @@ fn active_clock() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    /// A portal's snapshot stays pinned while later statements read by newer ones, and goes with its Execute.
+    #[test]
+    fn a_bound_snapshot_is_kept_until_its_execute() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path(), crate::storage::StoreOptions { background: false, ..Default::default() }).unwrap();
+        let db = Database::open("test", 1, s.clone(), "postgres").unwrap();
+        let put = || s.commit(vec![(b"k".to_vec(), Some(Bytes::from_static(b"v")))], |_| Ok(())).unwrap();
+        let mut txn = db.begin(Isolation::ReadCommitted, false, Default::default());
+        put();
+        let first = txn.bind_snapshot(true).unwrap();
+        assert_eq!(first.1, s.visible_ts(), "what committed before the Bind is in");
+        put();
+        let second = txn.bind_snapshot(false).unwrap();
+        for _ in 0..2 {
+            put();
+            txn.begin_statement(true).unwrap();
+            assert_eq!(txn.snapshot_ts(), s.visible_ts());
+            assert_eq!(s.gc_horizon(), first.1);
+        }
+        for b in [second, first] {
+            txn.read_bound(b);
+            assert_eq!(txn.snapshot_ts(), b.1);
+        }
+        txn.bound_run();
+        put();
+        txn.begin_statement(true).unwrap();
+        assert_eq!(s.gc_horizon(), s.visible_ts());
+        txn.rollback();
+    }
+
     /// Every 32nd value is logged ahead under the lock all sessions' nextval takes: the call
     /// must not wait for the sync, and a commit must, even with nothing else to write.
     #[test]
