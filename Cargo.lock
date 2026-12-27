@@ -6257,7 +6257,6 @@ dependencies = [
  "roll-edge",
  "serde",
  "serde_json",
- "socket2 0.6.5",
  "tempfile",
  "tenant-control",
  "tenant-log",
@@ -6369,6 +6368,7 @@ dependencies = [
  "regex-automata",
  "regex-syntax",
  "roll-crypto",
+ "stacker",
 ]
 
 [[package]]

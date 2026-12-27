@@ -24,7 +24,7 @@ export function Past() {
   const now = Date.now() / 1000;
   const reads = db.restorable_from_ms === undefined;
   // What it still goes back to in a minute: somebody has to read the question first.
-  const start = Math.ceil(Math.max(db.created_ms / 1000, (db.restorable_from_ms ?? 0) / 1000, now + 60 - db.history_days * 86_400));
+  const start = Math.ceil(Math.max(db.created_ms / 1000, (db.restorable_from_ms ?? 0) / 1000, now + 60 - (db.history_ms ?? db.history_days * 86_400_000) / 1000));
   return (
     <div className="rd-place">
       <PlaceTools of={<BranchMenu />}>
@@ -33,6 +33,9 @@ export function Past() {
         </button>
       </PlaceTools>
       <div className="rd-past pg-back">
+        {db.history_ms != null && (
+          <p className="rd-quiet">{`It goes back to ${when(start)}, not ${days(db.history_days)}: with their history, this account's databases store all that its plan gives. It gets longer again when there is room.`}</p>
+        )}
         {!db.history_days ? (
           <Say title="Its history isn't kept">{`${db.name} can't go back to an earlier moment. Settings has how long its history is kept.`}</Say>
         ) : reads ? null : db.restorable_from_ms === null ? (

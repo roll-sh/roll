@@ -56,11 +56,14 @@ struct Pending {
     timer: bool,
 }
 
+/// Told which databases did something since the last time.
+type OnWritten = Box<dyn Fn(&[String]) + Send + Sync>;
+
 /// The node's counters. Empty, and without a timer, while no database is used.
 pub struct Usage {
     catalog: Catalog,
     pending: Mutex<Pending>,
-    written: std::sync::OnceLock<Box<dyn Fn(&[String]) + Send + Sync>>,
+    written: std::sync::OnceLock<OnWritten>,
 }
 
 impl Usage {
@@ -68,8 +71,8 @@ impl Usage {
         Arc::new(Self { catalog, pending: Mutex::default(), written: Default::default() })
     }
 
-    /// Tell `f` which databases did something, after each time that is written. Set once.
-    pub(crate) fn on_written(&self, f: Box<dyn Fn(&[String]) + Send + Sync>) {
+    /// Tell `f` which databases did something, after each time that is written, and of none when none did. Set once.
+    pub(crate) fn on_written(&self, f: OnWritten) {
         let _ = self.written.set(f);
     }
 
@@ -105,6 +108,9 @@ impl Usage {
         // (Taken, not drained: that would keep room for as many as there ever were.)
         let used: Vec<(String, Used)> = std::mem::take(&mut self.pending.lock().used).into_iter().collect();
         if used.is_empty() {
+            if let Some(f) = self.written.get() {
+                f(&[]);
+            }
             return;
         }
         let me = self.clone();

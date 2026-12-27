@@ -422,6 +422,45 @@ async fn what_is_stored_is_on_one_databases_bill() {
     assert_eq!(stored(id).await, both - kept);
 }
 
+/// What the collection of garbage holds back is told, with the time since when, until somebody has put it right
+/// (docs/databases/garbage.md). It's what the metric `GarbageStoppedHours` is made of.
+#[tokio::test(flavor = "multi_thread")]
+async fn garbage_that_is_held_back_is_told_until_it_is_put_right() {
+    let mut shared = common::Shared::new("sqlite_held");
+    shared.log.quarantine = std::time::Duration::ZERO;
+    let n = shared.node("test").await;
+    let d = n.ok("POST", "/v1/sqlite/databases", json!({ "name": "a" })).await;
+    let id = d["id"].as_str().unwrap();
+    n.ok("POST", &format!("/v1/sqlite/databases/{id}/query"), json!({ "statements": [{ "sql": "CREATE TABLE t (a)" }, { "sql": "INSERT INTO t VALUES (1)" }] })).await;
+    n.sqlite.engine.close(id).await.unwrap();
+    // (Which also says that something was written.)
+    n.sqlite.control.usage.flush().await;
+    let (catalog, objects) = (&n.sqlite.control.catalog, n.sqlite.control.log.objects());
+    let collect = async || {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        // (Not only once a day.)
+        catalog.sql().execute("DELETE FROM jobs WHERE name = 'garbage'", ()).unwrap();
+        n.sqlite.control.housekeeping().await.unwrap();
+        let ran = catalog.sql().query_row("SELECT COUNT(*) FROM jobs WHERE name = 'garbage'", (), |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(ran, 1, "a pass ran");
+        catalog.garbage_stopped_ms().unwrap()
+    };
+    assert_eq!(collect().await, None);
+    let key = format!("dblog/t/sqlite/{id}/manifest.json");
+    // Something changes there, so a pass looks at it, and can't read what it needs.
+    n.sqlite.control.log.set_retention(&format!("sqlite/{id}"), std::time::Duration::from_secs(9)).await.unwrap();
+    n.sqlite.control.log.flush().await.unwrap();
+    let was = objects.get(&key).await.unwrap().unwrap();
+    objects.put(&key, "{".into()).await.unwrap();
+    let since = collect().await.expect("it is told");
+    assert!((now_ms() - since) < 60_000, "{since}");
+    for _ in 0..3 {
+        assert_eq!(collect().await, Some(since), "since the first time");
+    }
+    objects.put(&key, was).await.unwrap();
+    assert_eq!(collect().await, None);
+}
+
 /// A node whose clock is ahead purges nothing that was undeleted on another at the last moment; and once it has begun nobody
 /// undeletes what is going.
 #[tokio::test]
@@ -454,7 +493,7 @@ async fn what_is_undeleted_just_in_time_stays() {
 async fn an_account_has_what_its_plan_gives() {
     use tenant_control::{Allowance, Limits};
     let n = Node::start().await;
-    let limits = Some(Limits { databases: 2, stored_bytes: 2_000_000 });
+    let limits = Some(Limits::new(2, 2_000_000, 10));
     n.sqlite.control.allowances(Box::new(move |_| Ok(Some(Allowance { account: "usr_a".into(), plan: "free".into(), limits, capped: false }))));
     n.sqlite.control.paid_by(Box::new(|_| Ok(Some(tenant_control::Payer { account: "usr_a".into(), percent: 100 }))));
     let all = "/v1/sqlite/databases";
@@ -556,4 +595,52 @@ async fn a_days_use_is_on_the_bill_of_who_paid_then() {
     c.bill().await.unwrap();
     assert_eq!(said(), bill);
     assert_eq!(c.catalog.sql().query_row("SELECT COUNT(*) FROM usage_days WHERE id = ?1", [&ids[0]], |r| r.get::<_, i64>(0)).unwrap(), days, "a day of sleep has a row");
+}
+
+/// A small database that is written over and over stores much more than its data. Its history gets shorter for that, which its
+/// page can say, and nothing is refused; once there is room, it goes back as far as was asked for again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_account_with_too_much_history_has_less_of_it() {
+    use tenant_control::{Allowance, Limits, Payer};
+    let mut shared = common::Shared::new("sqlite_history");
+    shared.log.quarantine = std::time::Duration::from_secs(2);
+    let n = shared.node("test").await;
+    let c = &n.sqlite.control;
+    let limits = Some(Limits::new(10, 400_000, 3));
+    c.allowances(Box::new(move |_| Ok(Some(Allowance { account: "usr_a".into(), plan: "free".into(), limits, capped: false }))));
+    c.paid_by(Box::new(|_| Ok(Some(Payer { account: "usr_a".into(), percent: 100 }))));
+    let d = n.ok("POST", "/v1/sqlite/databases", json!({ "name": "a" })).await;
+    let one = format!("/v1/sqlite/databases/{}", d["id"].as_str().unwrap());
+    let sql = async |sql: &str| n.ok("POST", &format!("{one}/query"), json!({ "sql": sql })).await;
+    sql("CREATE TABLE t (a)").await;
+    sql("INSERT INTO t VALUES (randomblob(200000))").await;
+    let rewrite = async || {
+        sql("UPDATE t SET a = randomblob(200000)").await;
+        n.sqlite.engine.close(d["id"].as_str().unwrap()).await.unwrap();
+        c.usage.flush().await;
+    };
+    for _ in 0..8 {
+        rewrite().await;
+    }
+    let held = || c.catalog.held("usr_a").unwrap();
+    assert!(held().all_bytes > 1_200_000 && held().stored_bytes < 400_000, "{:?}", held());
+    let history = async || n.ok("GET", &one, Value::Null).await["history_ms"].clone();
+    assert_eq!(history().await, Value::Null);
+    // (All of it is younger than the shortest history there is.)
+    c.housekeeping().await.unwrap();
+    assert_eq!(history().await, 0);
+    rewrite().await;
+
+    let room = async {
+        while history().await != Value::Null {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            // (As if it slept, and a day went by.)
+            c.catalog.sql().execute("UPDATE databases SET last_used_ms = 1", ()).unwrap();
+            c.catalog.sql().execute("DELETE FROM jobs WHERE name = 'garbage'", ()).unwrap();
+            c.housekeeping().await.unwrap();
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), room).await.expect("there is room again");
+    assert!(held().all_bytes < 1_200_000, "{:?}", held());
+    assert_eq!(count(&n, d["id"].as_str().unwrap()).await, 1);
 }

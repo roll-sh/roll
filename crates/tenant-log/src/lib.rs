@@ -373,10 +373,12 @@ impl Log {
         self.take(id, false, found).await
     }
 
-    /// Like [`Log::open_with`]. `claim`: whoever opened the tenant before, on any node, can't write it any more
-    /// once this returns, also if none of them wrote to a log yet. (Without it the first to write goes on, and
-    /// that may be a node that lost its lease and doesn't know it yet.) One write of the manifest more: for a
-    /// node that takes over from one that may still have it open, not for a tenant that nobody had.
+    /// Like [`Log::open_with`]. `claim`: once this returns, whoever opened the tenant before the claim was stored,
+    /// on any node, can't write it any more, also if none of them wrote to a log yet. (Without it the first to
+    /// write goes on, and that may be a node that lost its lease and doesn't know it yet. The same holds for
+    /// one that opens it without a claim after this one's was stored, even before this returns.)
+    /// One write of the manifest more: for a node that takes over from one that may still have it open, not
+    /// for a tenant that nobody had.
     pub async fn open_claiming(self: &Arc<Self>, id: &str, claim: bool, found: impl FnOnce(&State)) -> Result<Opened> {
         self.take(id, claim, found).await
     }
@@ -590,6 +592,20 @@ impl Log {
     pub async fn stored_bytes(&self, id: &str) -> Result<(u64, u64)> {
         let w = manifest::read(self.objects(), id).await?.0.weight(id)?;
         Ok((w.0, w.1))
+    }
+
+    /// What [`Log::stored_bytes`] would say of its own making with a history of each of `retentions`, once the rest of it
+    /// is gone ([`Log::set_retention`]). One GET.
+    pub async fn weigh(&self, id: &str, retentions: &[Duration]) -> Result<Vec<u64>> {
+        let m = manifest::read(self.objects(), id).await?.0;
+        let now = now_ms();
+        let with = |r: &Duration| {
+            let mut m = m.clone();
+            m.retention_ms = r.as_millis() as i64;
+            m.trim(now);
+            Ok(m.weight(id)?.0)
+        };
+        retentions.iter().map(with).collect()
     }
 
     /// Its objects go with a later [`Log::collect_garbage`], those a branch needs stay. Ok also if there is

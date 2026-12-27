@@ -2,6 +2,7 @@
 # roll sqlite's and roll mysql's local gates (`pnpm test:sqlite`, `pnpm test:mysql`;
 # docs/databases/README.md): clippy and every test of the product's crates and of the two both stand
 # on (tenant-log, tenant-control), with what rolld, the permissions and the CLI know of it.
+# roll mysql's deepest statements run a second time with hardly any stack.
 #
 # It runs only when something it covers changed since its last green run; `--force` runs it anyway.
 # With ROLL_CODE_TEST_DATABASE set (a throwaway Postgres), the catalogs are tested on that.
@@ -104,6 +105,13 @@ for c in "${CRATES[@]}"; do
   done
 done
 rust_tests "$product" "${targets[@]}"
+if [[ $product == mysql ]]; then
+  # A stack that ends ends rolld. Once more what nests, where every look at what is left of the stack gives half of
+  # what it asks for: a way that takes more ends here every time, not only on a thread of just the wrong size.
+  # (Never give the tests larger stacks, RUST_MIN_STACK: that hides it.)
+  unset RUST_MIN_STACK
+  ROLL_STACK=tight RUST_CLIPPY=0 rust_tests mysql-stack --test hostile
+fi
 if [[ -n ${skipped:-} ]]; then
   # Not a whole green run: the next one tries again.
   echo "$skipped" >&2

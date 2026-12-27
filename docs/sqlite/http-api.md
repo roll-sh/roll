@@ -106,6 +106,7 @@ interface Database {
   parent_id: string | null;          // the database it's a branch of
   parent_at_ms: number | null;       // the moment of the parent it started from
   history_days: number;              // how far back it can be restored or branched, 0–30
+  history_ms: number | null;         // how far back it goes now, if less: its account's databases store as much with their history as its plan gives
   protected: boolean;                // only its project's admins change it
   size_bytes: number;                // its data when it was last used
   created_ms: number;

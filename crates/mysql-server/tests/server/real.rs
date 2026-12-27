@@ -300,7 +300,7 @@ async fn users_made_in_sql_log_in_as_their_account() {
     let its = node.clone();
     tokio::spawn(async move {
         if let Some((io, resume)) = its.accept(Box::new(server), "[::ffff:10.1.2.3]:1000".parse().unwrap(), None).await {
-            its.serve(io, resume).await;
+            its.serve(io, resume, Default::default()).await;
         }
     });
     let mut c = Client::with(client, CAPS, "app.my-1", None).await.unwrap();
@@ -323,4 +323,100 @@ async fn what_shows_the_warnings_has_none_itself() {
     for sql in ["SHOW WARNINGS", "SHOW ERRORS", "SHOW COUNT(*) WARNINGS", "SHOW WARNINGS"] {
         assert_eq!(count(sql).await, 0, "{sql}");
     }
+}
+
+/// A client whose network is gone with an answer on its way to it, on a real kernel: its row is free after two and a half
+/// minutes (and TCP goes on for a quarter of an hour). Run the test's binary in a network of its own:
+/// `unshare -Urn <binary> --ignored a_client_whose_network_is_gone`. gVisor doesn't tell what this needs.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn a_client_whose_network_is_gone_leaves_no_locks() {
+    fn ip(args: &str) {
+        assert!(std::process::Command::new("ip").args(args.split(' ')).status().unwrap().success(), "ip {args}");
+    }
+    let (node, _log, addr) = node().await;
+    ip("link set lo up");
+    ip("link add va type veth peer name vb address 02:00:00:00:00:02");
+    let ((connected, its), (cut, cuts)) = (tokio::sync::oneshot::channel(), std::sync::mpsc::channel::<()>());
+    let (here, there) = std::sync::mpsc::channel();
+    // The client's side: a thread in another network.
+    std::thread::spawn(move || {
+        // SAFETY: it changes this thread's network, and nothing in memory.
+        let tid = unsafe {
+            assert_eq!(libc::unshare(libc::CLONE_NEWNET), 0);
+            libc::syscall(libc::SYS_gettid)
+        };
+        let (ready, listens) = std::sync::mpsc::channel();
+        here.send((tid, ready)).unwrap();
+        let port: u16 = listens.recv().unwrap();
+        ip("addr add 10.9.0.2/24 dev vb");
+        ip("link set vb up");
+        connected.send(std::net::TcpStream::connect(("10.9.0.1", port)).unwrap()).unwrap();
+        cuts.recv().unwrap();
+        ip("addr del 10.9.0.2/24 dev vb");
+        // (The network goes with its last thread, and the socket's end with it.)
+        std::thread::sleep(Duration::from_secs(1000));
+    });
+    let (tid, ready) = tokio::task::spawn_blocking(move || there.recv().unwrap()).await.unwrap();
+    ip(&format!("link set vb netns {tid}"));
+    ip("addr add 10.9.0.1/24 dev va");
+    ip("link set va up");
+    // Or it is the router that finds it gone, after a while.
+    ip("neigh replace 10.9.0.2 dev va lladdr 02:00:00:00:00:02 nud permanent");
+    let listener = TcpListener::bind("10.9.0.1:0").await.unwrap();
+    ready.send(listener.local_addr().unwrap().port()).unwrap();
+    tokio::spawn(node.clone().serve_listener(listener, None));
+    let far = its.await.unwrap();
+    far.set_nonblocking(true).unwrap();
+    let mut far = Client::with(TcpStream::from_std(far).unwrap(), CAPS, "app.my-1", None).await.unwrap();
+    let mut near = Client::connect(addr, "app.my-1").await;
+    near.query("CREATE DATABASE d").await.unwrap();
+    near.query("CREATE TABLE d.t (a INT PRIMARY KEY)").await.unwrap();
+    near.query("SET innodb_lock_wait_timeout = 1").await.unwrap();
+    far.query("BEGIN").await.unwrap();
+    far.query("INSERT INTO d.t VALUES (1)").await.unwrap();
+    far.command(b"\x03SELECT SLEEP(1)").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    cut.send(()).unwrap();
+    let began = std::time::Instant::now();
+    while let Err((code, _)) = near.query("INSERT INTO d.t VALUES (1)").await {
+        assert!(code == 1205 && began.elapsed() < Duration::from_secs(200), "{code} after {:?}", began.elapsed());
+    }
+    eprintln!("the row was free after {:?}", began.elapsed());
+    assert!(began.elapsed() > Duration::from_secs(100), "something else ended it");
+}
+
+/// A client that is there, reads nothing for some minutes, and whose system has no room for what is on its way to it:
+/// it drops that, and says so each time it comes again, in the end every 120 seconds and a little more. Six
+/// minutes, on a real kernel (gVisor doesn't tell). Together with the one before:
+/// `unshare -Urn sh -c 'ip link set lo up; <binary> --ignored --nocapture'`.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore]
+async fn a_client_without_room_is_still_there() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+    let (mut socket, link) = mysql_server::Socket::new(listener.accept().await.unwrap().0);
+    socket.write_all(&[7; 1000]).await.unwrap();
+    client.read_exact(&mut [0; 1000]).await.unwrap();
+    socket2::SockRef::from(&client).set_recv_buffer_size(2048).unwrap();
+    while tokio::time::timeout(Duration::from_millis(300), socket.write_all(&[7; 1400])).await.is_ok() {}
+    let (began, mut gone) = (std::time::Instant::now(), Vec::new());
+    while began.elapsed() < Duration::from_secs(365) {
+        if link.heard() == mysql_server::Heard::Gone {
+            gone.push(began.elapsed());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut all = 0;
+    while let Ok(Ok(n @ 1..)) = tokio::time::timeout(Duration::from_secs(130), client.read(&mut [0; 4096])).await {
+        all += n;
+        if all > 100 {
+            break;
+        }
+    }
+    assert!(all > 0, "it isn't there");
+    assert!(gone.is_empty(), "a client that reads again later is said to be gone {} times, from {:?} to {:?}", gone.len(), gone[0], gone.last().unwrap());
 }
