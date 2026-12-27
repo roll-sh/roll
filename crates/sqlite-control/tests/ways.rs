@@ -76,11 +76,11 @@ fn piece(of: &[u8], chunked: bool) -> Vec<u8> {
     if chunked { [format!("{:x}\r\n", of.len()).as_bytes(), of, b"\r\n"].concat() } else { of.to_vec() }
 }
 
-/// The first line of an answer, or nothing within `time`.
+/// An answer, or nothing within `time`.
 async fn answer(s: &mut TcpStream, time: Duration) -> Option<String> {
     let mut some = [0; 1000];
     let n = tokio::time::timeout(time, s.read(&mut some)).await.ok()?.unwrap_or(0);
-    Some(String::from_utf8_lossy(&some[..n]).lines().next().unwrap_or("").to_string())
+    Some(String::from_utf8_lossy(&some[..n]).into_owned())
 }
 
 /// Bodies that stop halfway: together they have no more than a database's part of the node's memory, and each is given up after 30 s.
