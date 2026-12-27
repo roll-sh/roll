@@ -2030,6 +2030,7 @@ impl Binder<'_, '_> {
             Some(ad) if ad != oid => self.domain_coerce(ad)?,
             _ => None,
         };
+        let row = if array { None } else { self.composite_coerce(&d.base)? };
         Ok(Some(Arc::new(crate::sql::expr::DomainCoerce {
             oid,
             name: d.name.clone(),
@@ -2042,7 +2043,23 @@ impl Binder<'_, '_> {
             tag: false,
             base,
             fields: Vec::new(),
+            row,
         })))
+    }
+
+    /// Whether no function `f` may name is an aggregate, a window function or set-returning.
+    pub(crate) fn plain_call(&self, f: &pg_query::protobuf::FuncCall) -> bool {
+        let Some(NodeEnum::String(name)) = f.funcname.last().and_then(inner) else {
+            return false;
+        };
+        let name = name.sval.as_str();
+        let builtin = func::registry().funcs.get(name);
+        f.over.is_none()
+            && !f.agg_star
+            && !crate::exec::agg::is_aggregate(name)
+            && !is_window_function(name)
+            && !builtin.is_some_and(|d| d.iter().any(|d| d.is_srf()))
+            && !self.cat.functions_named(name).any(|f| f.agg.is_some() || f.window || f.returns_set)
     }
 
     /// What the constraints of domain `oid` call is asked for as the statement starts, where no expression of the plan shows it.
@@ -2098,6 +2115,7 @@ impl Binder<'_, '_> {
             tag: false,
             base: None,
             fields,
+            row: None,
         })))
     }
 
@@ -5128,19 +5146,24 @@ impl Binder<'_, '_> {
                                 // (transformContainerSubscripts: an assignment
                                 // coercion, so bigint subscripts are fine.)
                                 Ok(Some(b.coerce_assign(e, &DataType::Int4, "").map_err(
-                                    |_| {
-                                        Error::new(
-                                            code::DATATYPE_MISMATCH,
-                                            "array subscript must have type integer",
-                                        )
+                                    |e| {
+                                        let e = if e.code != code::DATATYPE_MISMATCH {
+                                            e
+                                        } else {
+                                            Error::new(
+                                                code::DATATYPE_MISMATCH,
+                                                "array subscript must have type integer",
+                                            )
+                                        };
+                                        with_pos(e, super::ast::location(n))
                                     },
                                 )?))
                             }
                             None => Ok(None),
                         }
                     };
-                    let upper = idx(&ix.uidx, self)?;
                     let lower = idx(&ix.lidx, self)?;
+                    let upper = idx(&ix.uidx, self)?;
                     if ix.is_slice {
                         subs.push((lower, upper, true));
                     } else {
@@ -11654,6 +11677,17 @@ pub(crate) fn native_subscript_def(imp: func::FnImpl, args: Vec<DataType>, stric
     })
 }
 
+/// The conversion of a value of type `from` to `to` by its text: `from`'s output function, `to`'s
+/// input function (CoerceViaIO), as volatile as those are.
+pub(crate) fn through_text_def(from: DataType, to: DataType, volatility: char) -> Arc<FuncDef> {
+    fn convert(a: &[Value], c: &func::FnCtx) -> Result<Value> {
+        let s = crate::types::text::format_value(&a[0], &c.arg_type(0), c.exec.fmt());
+        crate::types::text::parse_value(&s, c.ret, c.exec.fmt())
+    }
+    let def = native_subscript_def(convert, vec![from], true);
+    Arc::new(FuncDef { name: "through_text", ret: func::Ret::Fixed(to), volatility, ..(*def).clone() })
+}
+
 /// ParseFuncOrColumn: a parameter of type void is no argument at all (what clients calling a
 /// function with OUT parameters bind for them, as pgjdbc's `{? = call f(?)}` does).
 fn drop_void_params(args: &mut Vec<Expr>, names: &mut Vec<Option<String>>) {
@@ -11729,6 +11763,7 @@ pub(crate) fn domain_tag(dc: &crate::sql::expr::DomainCoerce) -> crate::sql::exp
         tag: true,
         base: None,
         fields: Vec::new(),
+        row: None,
     }
 }
 

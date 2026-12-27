@@ -1082,7 +1082,7 @@ fn strip_json(s: &str, arrays: bool, out: &mut String) {
 
 /// A path element as an array subscript (setPathArray's strtoint).
 fn path_index(p: &str, level: usize) -> Result<i64> {
-    p.parse::<i32>().map(i64::from).map_err(|_| {
+    p.trim_start().parse::<i32>().map(i64::from).map_err(|_| {
         err!(
             INVALID_TEXT_REPRESENTATION,
             "path element at position {} is not an integer: \"{}\"",

@@ -1004,7 +1004,7 @@ pub fn set_element(
 }
 
 fn path_index(path: &[String], level: usize) -> crate::error::Result<i64> {
-    path[level].trim().parse::<i64>().map_err(|_| {
+    path[level].trim_start().parse::<i32>().map(i64::from).map_err(|_| {
         crate::err!(
             INVALID_TEXT_REPRESENTATION,
             "path element at position {} is not an integer: \"{}\"",
@@ -1082,9 +1082,10 @@ fn create_path(path: &[String], level: usize, value: Jsonb) -> crate::error::Res
         return Ok(value);
     }
     let inner = create_path(path, level + 1, value)?;
-    Ok(match path[level].trim().parse::<i64>() {
-        Ok(i) if i >= 0 => {
-            let mut items = vec![Jsonb::Null; i as usize];
+    // (Any integer makes an array, one below zero without an element before the new one.)
+    Ok(match path[level].trim_start().parse::<i32>() {
+        Ok(i) => {
+            let mut items = vec![Jsonb::Null; i.max(0) as usize];
             items.push(inner);
             Jsonb::Array(items)
         }

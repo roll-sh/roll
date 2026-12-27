@@ -50630,10 +50630,10 @@ Locale test `a370_order_of_a_subselect`; ~/.cache/a370/r7/all44.sh asks an engin
 ## PL/pgSQL assignments convert as exec_cast_value does (agent 374, cand/a374-7, 2026-12-27)
 
 A constant too long for a varchar(n), char(n), bit(n) or varbit(n) variable was cut without an error, also in a trigger's NEW: a failed assignment cast was tried again as an explicit one.
-- Only an assignment binds its conversion into the expression (`coerce_pl`; `Compiled::Query::through_text` where the types have no assignment cast). A DEFAULT, a condition, a loop bound, RETURN and a composite value are evaluated in their own type and converted then
+- Only an assignment binds its conversion into the expression (`Binder::coerce_plpgsql`, COERCION_PLPGSQL: `through_text_def` where the types have no assignment cast). A DEFAULT, a condition, a loop bound, RETURN and a composite value are evaluated in their own type and converted then
   (`eval_as`, `Interp::cast`, `exec_cast_value`): through text where there is no assignment cast, read without the type's modifier, which is applied after (5 is `00:00:05` for an interval, nothing for an `interval day`).
 - A condition's name catches every code it has (`string_data_right_truncation` is 22001 and 01004) and names errors alone, as plerrcodes.h does. For a release note: a stored function with `WHEN no_data` or `WHEN warning` fails when it is called (42704), as in 18.6; it was accepted.
-- cand/a365-47 and -54 change the same struct (`Compiled::Query`: `one_snapshot`, `cols` as an Arc) and the functions around it, a374-8 (an unset composite variable, a loop without rows) and a374-6 (`PlFn`, `cursor_defs`) the same file. Whoever lands second type-checks on the first.
+- cand/a365-47 and -54 change the same struct (`Compiled::Query`: `one_snapshot`, `cols` as an Arc) and the functions around it (`eval_as`, `bind_simple`), a374-8 (an unset composite variable, a loop without rows) and a374-6 (`PlFn`, `cursor_defs`) the same file. Whoever lands second type-checks on the first.
 Golden `plpgsql_values_that_do_not_fit`.
 
 ## The server's own drops of temporary objects aren't commands (agent 375, cand/a375-4, 2026-12-28)
@@ -50778,3 +50778,23 @@ It was a row of NULLs, `(,)`, and was stored and returned as one. What makes it 
   for each column in dml.rs). CALL accepts a variable of a domain over the parameter's composite type (18.6: 42601).
 - `table%ROWTYPE`, NEW and OLD are of the table's own row type, without the columns it lost (`run_trigger` takes a stored row's places for them out and puts them back). They go together: with one of them of another width, `v := NEW; NEW := v` stored values one column off.
 Goldens `plpgsql_unset_variables`, `plpgsql_lost_column`.
+
+## A PL/pgSQL assignment to a part of a variable (agent 374, cand/a374-10, 2026-12-28)
+
+`v.i.a := 1`, `v.items[2].a`, `v.arr[1:2]`, `v.doc['k']`, `v.pt[0]` were refused (42601 and others) unless they were a variable, its field, or whole elements of either; now any target UPDATE's SET takes is one, by the same code (transformPLAssignStmt).
+- `Interp::place` finds the variable or field the first names name, `resolve` as plpgsql_ns_lookup does (innermost block first, there a variable before the label). What follows them (`AssignTarget::sql`) is bound with the expression by `Binder::assign_path` (`To::Part`): one
+  query gives the whole new value, which is stored. PL/pgSQL's own element assignment (`set_element`) is gone. An expression without a row makes the variable NULL, not its element (`a[1] := 5 WHERE false`), as in 18.6.
+- The label of an integer loop names its variable (`<<l>> FOR i IN 1..3 ... l.i`).
+- INTO, FOR, FOREACH and GET DIAGNOSTICS take a variable or a field: `INTO v.i.a` goes into `v.i`, 18.6's scanner takes three names for one.
+- A variable of a domain over a composite type is checked when one of its fields is set: the domain's constraints and the field's domain. Neither was.
+- In UPDATE and INSERT too: subscripts are evaluated before the value; assigning NULL to a slice changes nothing, whatever its bounds; a slice of a point is refused only as it runs; `.*` (0A000), a field of a jsonb element, types' schemas in the messages, positions.
+- Subscripts are computed once, each: an assignment to a part of an element (`v[f()].a`) computed them once more for every level under it, so a volatile one read one element and wrote another, in UPDATE too. The element as it was is the inner assignment's base, a `CaseTest`
+  (`assigns_part`), as in 18.6. Every upper bound comes before the first lower one (`subscript_bounds`), in an expression as well.
+- Where a row is made one of a composite type (`Interp::cast_checked`), its fields' domains are asked, those of a composite type inside a domain too (`DomainCoerce::row`); a value of the type already isn't asked, nor is a NULL that comes of an expression without a row. Left: a field an expression
+  gives as of the domain already (`ROW(v.n)` of an unset `v`) is asked again in PL/pgSQL, 18.6 takes it.
+- In UPDATE too: a slice with fewer subscripts than the array has dimensions checks its source against all of them (it filled up with NULLs), an integer subscript makes an array at every level of an absent jsonb path, a literal subscript that is no integer is 22P02.
+- A subscript that reads the expression's FROM is a column of its query (`subscripts_from`), but not one that calls an aggregate, a window function or a set-returning function, whose error 18.6 gives; `(SELECT max(x) FROM t WHERE x < q.k)` is refused with it, which 18.6 takes.
+- Open: `a.b.c` in an expression is also taken for the field `c` of the composite field `a.b`, which 18.6 refuses (42P01: `(a.b).c`). Refusing it would break views and functions stored with it.
+- Not as 18.6: a constant's stable conversion (`v.b := ARRAY[1, 2]`) is done as the assignment is planned, so its error has a CONTEXT line more; the conversions kept from the first run are the next candidate's.
+- cand/a365-47 and -54 change `eval_as` and `Compiled::Query` too: whoever lands second type-checks on the first.
+Golden `plpgsql_assign_parts`.

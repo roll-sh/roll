@@ -2029,8 +2029,6 @@ enum Compiled {
         simple: Option<Vec<Expr>>,
         /// Coercions of the result columns to the requested types.
         coerce: Option<Vec<Expr>>,
-        /// The one result column's type, when only its text converts to the requested one.
-        through_text: Option<DataType>,
         select: bool,
         /// Privileges it needs, checked each run (the plan is cached across callers).
         perms: Arc<crate::sql::binder::perms::Perms>,
@@ -2085,15 +2083,37 @@ impl Var {
     }
 }
 
-/// Where an assignment goes.
+/// Where an assignment goes: a variable, or a field of one.
 struct Place {
     slot: usize,
     field: Option<usize>,
-    subscripts: Vec<i32>,
     ty: DataType,
-    /// A subscript of a type whose subscripting is native code (hstore): the key and the
-    /// handler's assign routine.
-    key: Option<(Value, crate::sql::func::FnImpl)>,
+}
+
+/// What an expression's value is for, as far as binding it goes.
+#[derive(Clone, Copy, Debug, Hash)]
+enum To<'t> {
+    /// The value as it is.
+    Own,
+    /// A variable or field of this type takes it (a PL/pgSQL assignment).
+    Whole(&'t DataType),
+    /// A part of what `slot` (its field `field`) holds takes it, which gives that anew, of its type
+    /// `ty` (transformPLAssignStmt). The part is what `sql`, an `AssignTarget`'s, has after its
+    /// first `names` names. `pad`: the length of the statement before the expression.
+    Part { slot: usize, field: Option<usize>, ty: &'t DataType, names: usize, sql: &'t str, pad: usize },
+}
+
+impl To<'_> {
+    /// `e`, or the statement `e` when `stmt`, as it is bound. An assignment to a part has its
+    /// expression where the statement does, behind as much as `AssignTarget::sql` has before its
+    /// target: positions in both are the statement's, `PART_PREFIX` on.
+    fn sql(self, e: &PlExpr, stmt: bool) -> String {
+        match self {
+            _ if stmt => e.text.clone(),
+            To::Part { pad, .. } => format!("{:<1$}{2}", "SELECT", parse::PART_PREFIX.len() + pad, e.text),
+            _ => format!("SELECT {}", e.text),
+        }
+    }
 }
 
 /// What a routine's statements' names and formatting depend on besides the caller's
@@ -2157,11 +2177,11 @@ struct Interp<'c, 'a> {
     vars: Vec<Var>,
     /// Visible variables, innermost last: (name, slot).
     scope: Vec<(String, usize)>,
-    /// Block labels (and the function's name, for its parameters): (label, scope length when
+    /// Labels of blocks and integer loops (and the function's name, for its parameters): (label, scope length when
     /// opened, index in `blocks` of the first block inside it). A label names the variables
     /// declared directly in it.
     labels: Vec<(String, usize, usize)>,
-    /// Scope lengths where the blocks being run were opened, outermost first.
+    /// Scope lengths where the blocks (and labelled integer loops) being run were opened, outermost first.
     blocks: Vec<usize>,
     found: usize,
     row_count: u64,
@@ -2185,8 +2205,6 @@ struct Interp<'c, 'a> {
     /// How many columns the row had that a trigger assigned to its NEW and its OLD, where the table has another
     /// number: such a row can't be returned.
     misshapen: [Option<usize>; 2],
-    /// The columns of the row `eval_as` last converted to a composite type.
-    width: Option<usize>,
     ret_width: Option<usize>,
     /// Errors being handled (innermost last), for RAISE; and GET STACKED DIAGNOSTICS.
     errors: Vec<Error>,
@@ -2301,7 +2319,6 @@ impl<'c, 'a> Interp<'c, 'a> {
             ret_ty: None,
             emptied: [false; 2],
             misshapen: [None; 2],
-            width: None,
             ret_width: None,
             errors: Vec::new(),
             savepoints: 0,
@@ -2339,11 +2356,8 @@ impl<'c, 'a> Interp<'c, 'a> {
 
     /// The variable `text` is when it is nothing else, its label's name before it or not.
     fn whole_variable(&self, text: &str) -> Option<usize> {
-        match &parse::variable_names(text)?[..] {
-            [name] => self.lookup(name),
-            [label, name] => self.label_lookup(label, name),
-            _ => None,
-        }
+        let names = parse::variable_names(text)?;
+        self.resolve(&names).filter(|(_, used)| *used == names.len()).map(|(slot, _)| slot)
     }
 
     /// instantiate_empty_record_variable: a composite variable that is NULL as a whole becomes a row of
@@ -2439,11 +2453,11 @@ impl<'c, 'a> Interp<'c, 'a> {
         &self,
         e: &PlExpr,
         stmt: bool,
-        targets: Option<&[DataType]>,
+        to: To,
     ) -> Result<Rc<Compiled>> {
         // GetCachedPlan: its relations are locked, then the plan is looked at again.
         loop {
-            let (c, custom) = self.compile_plan(e, stmt, targets)?;
+            let (c, custom) = self.compile_plan(e, stmt, to)?;
             if let Compiled::Query { perms, .. } = &*c
                 && !crate::sql::binder::perms::lock(perms, &self.cx())?
             {
@@ -2462,9 +2476,9 @@ impl<'c, 'a> Interp<'c, 'a> {
         &self,
         e: &PlExpr,
         stmt: bool,
-        targets: Option<&[DataType]>,
+        to: To,
     ) -> Result<(Rc<Compiled>, Option<f64>)> {
-        let c = self.compile_generic(e, stmt, targets)?;
+        let c = self.compile_generic(e, stmt, to)?;
         let Compiled::Query {
             plan,
             simple_expr: false,
@@ -2500,21 +2514,16 @@ impl<'c, 'a> Interp<'c, 'a> {
             // session's first calls would bind each twice.)
             #[cfg(debug_assertions)]
             if self.with_plans(e.id, |p| p.custom) == 1 {
-                let text = self.lexed(e.id, &e.text)?;
-                if let Compiled::Query { plan: own, .. } = self.bind_text_as(&text, targets, true, true)? {
+                let text = self.lexed(e.id, &to.sql(e, stmt))?;
+                if let Compiled::Query { plan: own, .. } = self.bind_text_as(&text, to, true, true)? {
                     assert!(self.same_as_generic(&own, plan), "custom plan of {:?}", e.text);
                 }
             }
             let before = count(cost);
             return Ok((c, Some(before)));
         }
-        let text = if stmt {
-            e.text.clone()
-        } else {
-            format!("SELECT {}", e.text)
-        };
-        let text = self.lexed(e.id, &text)?;
-        let custom = self.bind_text_as(&text, targets, true, true)?;
+        let text = self.lexed(e.id, &to.sql(e, stmt))?;
+        let custom = self.bind_text_as(&text, to, true, true)?;
         let mut before = None;
         if let Compiled::Query { plan: own, .. } = &custom {
             before = Some(count(self.plan_cost(own, true)));
@@ -2648,12 +2657,12 @@ impl<'c, 'a> Interp<'c, 'a> {
         &self,
         e: &PlExpr,
         stmt: bool,
-        targets: Option<&[DataType]>,
+        to: To,
     ) -> Result<Rc<Compiled>> {
         self.resync();
         // (The parts of `key` below that can change during a call; the others are the call's
         // or fixed by where the expression is in the body.)
-        let fp = self.plan_fingerprint(e.id, stmt, targets);
+        let fp = self.plan_fingerprint(e.id, stmt, to);
         // (A function's expressions by its oid across calls: its body and options are the
         // catalog version's, which the fingerprint has. A DO block's for its run.)
         let shared = (self.fn_oid != 0).then(|| (self.cx().sess.db.instance, self.fn_oid, e.id));
@@ -2662,7 +2671,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         // would leave an index out where later snapshots can use it. Plans here are the
         // thread's, any session's.)
         if !crate::sql::paths::every_index_readable(self.ctx) {
-            return self.compile_generic_keyed(e, stmt, targets, false);
+            return self.compile_generic_keyed(e, stmt, to, false);
         }
         let hit = match shared {
             Some(k) => FN_PLANS.with(|m| m.borrow().get(&k).filter(|(f, _)| *f == fp).map(|(_, c)| c.clone())),
@@ -2671,7 +2680,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         if let Some(c) = hit {
             return Ok(c);
         }
-        let c = self.compile_generic_keyed(e, stmt, targets, true)?;
+        let c = self.compile_generic_keyed(e, stmt, to, true)?;
         match shared {
             Some(k) => FN_PLANS.with(|m| {
                 let mut m = m.borrow_mut();
@@ -2690,12 +2699,12 @@ impl<'c, 'a> Interp<'c, 'a> {
     /// What `compile_generic`'s plan for expression `id` depends on that may change while a
     /// call runs: the settings, catalog and role (`sync_key`), the search path, the
     /// variables' types and collations, transition tables, the scanner's setting.
-    fn plan_fingerprint(&self, id: usize, stmt: bool, targets: Option<&[DataType]>) -> u64 {
+    fn plan_fingerprint(&self, id: usize, stmt: bool, to: To) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         sync_key(self.ctx).hash(&mut h);
         self.cx().search_path.hash(&mut h);
-        (id, stmt, targets).hash(&mut h);
+        (id, stmt, to).hash(&mut h);
         // (One function can be compiled under several settings, a trigger function for each trigger.)
         (self.func.conflict as u8).hash(&mut h);
         for v in &self.vars {
@@ -2717,7 +2726,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         &self,
         e: &PlExpr,
         stmt: bool,
-        targets: Option<&[DataType]>,
+        to: To,
         keep: bool,
     ) -> Result<Rc<Compiled>> {
         let (sig, quals, aliases) = self.signature();
@@ -2747,7 +2756,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             self.cx().search_path,
             sig,
             (quals, aliases),
-            targets,
+            to,
             self.cx().current_user(),
             row_security,
             enrs,
@@ -2757,13 +2766,8 @@ impl<'c, 'a> Interp<'c, 'a> {
         if keep && let Some(c) = PLANS.with(|p| p.borrow().get(&key).cloned()) {
             return Ok(c);
         }
-        let text = if stmt {
-            e.text.clone()
-        } else {
-            format!("SELECT {}", e.text)
-        };
-        let text = self.lexed(e.id, &text)?;
-        let c = Rc::new(self.bind_text(&text, targets, true)?);
+        let text = self.lexed(e.id, &to.sql(e, stmt))?;
+        let c = Rc::new(self.bind_text(&text, to, true)?);
         if !keep {
             return Ok(c);
         }
@@ -2811,10 +2815,10 @@ impl<'c, 'a> Interp<'c, 'a> {
     fn bind_text(
         &self,
         text: &str,
-        targets: Option<&[DataType]>,
+        to: To,
         with_vars: bool,
     ) -> Result<Compiled> {
-        self.bind_text_as(text, targets, with_vars, false)
+        self.bind_text_as(text, to, with_vars, false)
     }
 
     /// `bind_text`; `consts`: the variables are their current values, as constants (a
@@ -2822,7 +2826,7 @@ impl<'c, 'a> Interp<'c, 'a> {
     fn bind_text_as(
         &self,
         text: &str,
-        targets: Option<&[DataType]>,
+        to: To,
         with_vars: bool,
         consts: bool,
     ) -> Result<Compiled> {
@@ -2869,7 +2873,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                 .collect();
             lvl.inline_args = true;
         }
-        bind_node(&mut b, *node, targets)
+        bind_node(&mut b, *node, to)
     }
 
     /// Run a bound query with the current variable values.
@@ -3047,76 +3051,113 @@ impl<'c, 'a> Interp<'c, 'a> {
         }
     }
 
-    /// Evaluate an expression to one value (coerced to `target` when given).
+    /// Evaluate an expression to one value (converted to `target` when given: a DEFAULT's, a
+    /// condition's, a RETURN's value has the expression's own type and is converted once it is
+    /// there, exec_cast_value).
     fn eval(&mut self, e: &PlExpr, target: Option<&DataType>) -> Result<(Value, DataType)> {
-        self.eval_as(e, target, "PL/pgSQL expression", &e.text)
+        let (v, from) = self.eval_as(e, To::Own, "PL/pgSQL expression", &e.text)?;
+        let v = v.unwrap_or(Value::Null);
+        match target {
+            Some(ty) => Ok((self.cast(v, &from, ty)?, ty.clone())),
+            None => Ok((v, from)),
+        }
     }
 
-    /// `eval`, errors in it quoting `shown` as a `kind`: while it is prepared, and while it
-    /// runs unless it is a simple expression (evaluated without SPI).
-    fn eval_as(
-        &mut self,
-        e: &PlExpr,
-        target: Option<&DataType>,
-        kind: &'static str,
-        shown: &str,
-    ) -> Result<(Value, DataType)> {
-        // Bound as `SELECT <expression>`; `shown` ends with the expression.
-        let shift = shown.len() as isize - e.text.len() as isize - 7;
-        // Only an assignment converts within its expression. Any other value (a DEFAULT's, a
-        // condition's, a RETURN's) has the expression's own type and is converted once it is there
-        // (exec_cast_value), a composite variable's field by field (exec_move_row).
-        let assignment = kind == "PL/pgSQL assignment" && !matches!(target, Some(DataType::Row(_) | DataType::Record));
-        let within = target.filter(|_| assignment);
-        let c = self.spi(kind, shown, shift, |me| me.compile(e, false, within.map(std::slice::from_ref)))?;
-        let Compiled::Query { cols, simple, through_text, .. } = &*c else {
-            return Err(Error::new(
-                code::SYNTAX_ERROR,
-                format!("query \"SELECT {}\" is not a SELECT", e.text),
-            ));
+    /// An expression's one value and its type, errors in it quoting `shown` as a `kind`: while it
+    /// is prepared, and while it runs unless it is a simple expression (evaluated without SPI).
+    fn eval_as(&mut self, e: &PlExpr, to: To, kind: &'static str, shown: &str) -> Result<(Option<Value>, DataType)> {
+        // `shown` ends with the expression.
+        let shift = match to {
+            To::Part { .. } => -(parse::PART_PREFIX.len() as isize),
+            _ => shown.len() as isize - e.text.len() as isize - 7,
+        };
+        let of_query = |mut err: Error| {
+            err.context = Some(format!("query: {shown}").into());
+            err
+        };
+        let c = self.spi(kind, shown, shift, |me| me.compile(e, false, to))?;
+        let Compiled::Query { cols, simple_expr, .. } = &*c else {
+            return Err(of_query(Error::new(code::SYNTAX_ERROR, "query did not return data")));
         };
         if cols.len() != 1 {
-            return Err(Error::new(
-                code::SYNTAX_ERROR,
-                format!(
-                    "query \"SELECT {}\" returned {} columns",
-                    e.text,
-                    cols.len()
-                ),
-            ));
+            return Err(of_query(Error::new(code::SYNTAX_ERROR, format!("query returned {} columns", cols.len()))));
         }
-        let ty = target.cloned().unwrap_or_else(|| cols[0].ty.clone());
-        let (rows, _) = if matches!(
-            &*c,
-            Compiled::Query {
-                simple_expr: true,
-                ..
-            }
-        ) {
-            self.run(&c)?
-        } else {
-            self.spi(kind, shown, shift, |me| me.run(&c))?
-        };
+        let (rows, _) = if *simple_expr { self.run(&c)? } else { self.spi(kind, shown, shift, |me| me.run(&c))? };
         if rows.len() > 1 {
-            return Err(Error::new(
-                code::CARDINALITY_VIOLATION,
-                format!("query \"SELECT {}\" returned more than one row", e.text),
-            ));
+            return Err(of_query(Error::new(code::CARDINALITY_VIOLATION, "query returned more than one row")));
         }
-        let mut v = rows.into_iter().next().and_then(|r| r.into_iter().next()).unwrap_or(Value::Null);
-        let from = if assignment { through_text.as_ref() } else { target.map(|_| &cols[0].ty) };
-        self.width = match &v {
-            Value::Record(r) => Some(r.len()),
-            _ => None,
+        Ok((rows.into_iter().next().and_then(|r| r.into_iter().next()), cols[0].ty.clone()))
+    }
+
+    /// `x := <expression>`.
+    fn assign(&mut self, target: &parse::AssignTarget, e: &PlExpr, shown: &str) -> Result<()> {
+        const KIND: &str = "PL/pgSQL assignment";
+        let (p, names) = match self.place(&target.names) {
+            Ok(p) => p,
+            // (What is wrong with the target is found as the statement is prepared.)
+            Err(err) => return self.spi(KIND, shown, 0, |_| Err(err)),
         };
-        if let Some(from) = from {
-            // (A constant's conversion, its output and its input function immutable, is done as the
-            // assignment is planned.)
-            let folds = || [(from, &DataType::Text), (&DataType::Text, &ty)].iter().all(|(a, b)| crate::sql::expr::cast_immutable(a, b));
-            let planned = assignment && matches!(simple.as_deref(), Some([Expr::Const(..)])) && folds();
-            v = if planned { self.spi(kind, shown, shift, |me| me.cast(v, from, &ty))? } else { self.cast(v, from, &ty)? };
+        let part = target.sql.as_deref().filter(|_| target.more || names < target.names.parts.len());
+        let to = match part {
+            Some(sql) => To::Part { slot: p.slot, field: p.field, ty: &p.ty, names, sql, pad: shown.len() - e.text.len() },
+            None => To::Whole(&p.ty),
+        };
+        let (v, from) = self.eval_as(e, to, KIND, shown)?;
+        let ty = if p.ty == DataType::Record { &from } else { &p.ty };
+        // (Without a row the value is a NULL of the target's type already, which nothing is asked about:
+        // the domain would have been asked in the query.)
+        let Some(v) = v else {
+            self.store(&p, Value::Null, ty, None)?;
+            if part.is_none() {
+                self.reshaped(&p, None);
+            }
+            return Ok(());
+        };
+        // (A composite value goes into a composite variable field by field: exec_move_row.)
+        if part.is_none() && matches!(p.ty, DataType::Row(_)) {
+            let width = match &v {
+                Value::Record(r) => Some(r.len()),
+                _ => None,
+            };
+            self.put(&p, v, &from)?;
+            self.reshaped(&p, width);
+            return Ok(());
         }
-        Ok((v, ty))
+        let checks = self.checks(&p)?;
+        self.store(&p, v, ty, checks.as_deref())
+    }
+
+    /// `v`, a value of type `from`, into `p`: converted (exec_cast_value, exec_move_row), and checked.
+    fn put(&mut self, p: &Place, v: Value, from: &DataType) -> Result<()> {
+        let checks = self.checks(p)?;
+        let v = self.cast_checked(v, from, &p.ty, checks.as_deref())?;
+        self.store(p, v, if p.ty == DataType::Record { from } else { &p.ty }, checks.as_deref())
+    }
+
+    /// The coercion to the domain `p` is of, or that of a composite type whose fields are of some.
+    fn checks(&self, p: &Place) -> Result<Option<Arc<crate::sql::expr::DomainCoerce>>> {
+        let var = &self.vars[p.slot];
+        let Some(f) = p.field else {
+            return Ok(var.domain.clone());
+        };
+        if !var.dynamic
+            && let Some(d) = &var.domain
+        {
+            let fields = &d.row.as_ref().unwrap_or(d).fields;
+            return Ok(fields.iter().find(|(i, _)| *i == f).map(|(_, d)| d.clone()));
+        }
+        // A record's field type comes from its latest assignment, so the declaration couldn't find
+        // this. (NEW's are looked for when one is assigned: most triggers don't.)
+        let ctx = &self.cx();
+        let DataType::Row(row) = &var.ty else { return Ok(None) };
+        if ctx.with_catalog(|c| c.no_field_domains()) {
+            return Ok(None);
+        }
+        match ctx.catalog().row_field_domains(row).and_then(|d| d.get(f).copied().flatten()) {
+            Some(oid) => Binder::new(ctx, Vec::new()).domain_coerce(oid),
+            None if matches!(p.ty, DataType::Row(_) | DataType::Array(_)) => Binder::new(ctx, Vec::new()).composite_coerce(&p.ty),
+            None => Ok(None),
+        }
     }
 
     fn eval_bool(&mut self, e: &PlExpr) -> Result<bool> {
@@ -3290,40 +3331,36 @@ impl<'c, 'a> Interp<'c, 'a> {
 
     // ── assignment ──
 
-    fn place(&mut self, t: &Target) -> Result<Place> {
-        let unassigned = |name: &str| {
-            Error::new(code::OBJECT_NOT_IN_PREREQUISITE_STATE, format!("record \"{name}\" is not assigned yet"))
-                .detail("The tuple structure of a not-yet-assigned record is indeterminate.")
-        };
-        let unknown = || {
+    /// The variable `names` name, and how many of them do it (plpgsql_ns_lookup): innermost block
+    /// first, a variable of that name before the block's label. Where more names follow only a
+    /// composite variable is one.
+    fn resolve(&self, names: &[String]) -> Option<(usize, usize)> {
+        let one = |s: usize, used: usize| used == names.len() || matches!(self.vars[s].ty, DataType::Row(_) | DataType::Record);
+        let mut end = self.scope.len();
+        for k in (0..=self.blocks.len()).rev() {
+            let start = if k == 0 { 0 } else { self.blocks[k - 1] };
+            let find = |name: &String, used: usize| self.scope[start..end].iter().rev().find(|(n, s)| n == name && one(*s, used)).map(|(_, s)| (*s, used));
+            let labelled = || match names {
+                [label, name, ..] if self.labels.iter().any(|(l, _, inner)| *inner == k && l == label) => find(name, 2),
+                _ => None,
+            };
+            if let Some(r) = find(&names[0], 1).or_else(labelled) {
+                return Some(r);
+            }
+            end = start;
+        }
+        let n: usize = names[0].strip_prefix('$')?.parse().ok()?;
+        self.dollar.get(n.checked_sub(1)?).copied().filter(|&s| one(s, 1)).map(|s| (s, 1))
+    }
+
+    /// The variable or field a target names, and how many of its names do.
+    fn place(&self, t: &Target) -> Result<(Place, usize)> {
+        let (slot, mut names) = self.resolve(&t.parts).ok_or_else(|| {
             Error::new(
                 code::SYNTAX_ERROR,
                 format!("\"{}\" is not a known variable", t.parts.join(".")),
             )
-        };
-        let (slot, field) = match t.parts.as_slice() {
-            [name] => (
-                self.lookup(name)
-                    .or_else(|| {
-                        let n: usize = name.strip_prefix('$')?.parse().ok()?;
-                        self.dollar.get(n.checked_sub(1)?).copied()
-                    })
-                    .ok_or_else(unknown)?,
-                None,
-            ),
-            [a, b] => match self.label_lookup(a, b) {
-                Some(s) => (s, None),
-                None => {
-                    let s = self.lookup(a).ok_or_else(unknown)?;
-                    (s, Some(b.clone()))
-                }
-            },
-            [l, a, b] => (
-                self.label_lookup(l, a).ok_or_else(unknown)?,
-                Some(b.clone()),
-            ),
-            _ => return Err(unknown()),
-        };
+        })?;
         let var = &self.vars[slot];
         if var.constant {
             return Err(Error::new(
@@ -3331,96 +3368,47 @@ impl<'c, 'a> Interp<'c, 'a> {
                 format!("variable \"{}\" is declared CONSTANT", var.name),
             ));
         }
-        let (field, mut ty) = match field {
-            None if var.dynamic => (None, DataType::Record),
-            None => (None, var.ty.clone()),
+        let unassigned = || {
+            Error::new(code::OBJECT_NOT_IN_PREREQUISITE_STATE, format!("record \"{}\" is not assigned yet", var.name))
+                .detail("The tuple structure of a not-yet-assigned record is indeterminate.")
+        };
+        let (field, ty) = match (t.parts.get(names), &var.ty) {
+            (None, _) if var.dynamic => (None, DataType::Record),
+            (None, ty) => (None, ty.clone()),
             // (In a trigger, a record that was assigned a NULL has no fields to set. NEW and OLD, the first two
             // variables, have them where there is no such row, until they are assigned one.)
-            Some(f) => match &var.ty {
-                DataType::Row(_)
-                    if self.ret == DataType::Trigger
-                        && if slot < 2 { self.emptied[slot] } else { var.dynamic && var.value.is_null() } =>
-                {
-                    return Err(unassigned(&var.name));
+            (Some(_), DataType::Row(_))
+                if self.ret == DataType::Trigger && if slot < 2 { self.emptied[slot] } else { var.dynamic && var.value.is_null() } =>
+            {
+                return Err(unassigned());
+            }
+            (Some(f), DataType::Row(fields)) => match fields.iter().position(|(n, _)| n == f) {
+                Some(i) => (Some(i), fields[i].1.clone()),
+                None => {
+                    return Err(Error::new(
+                        code::UNDEFINED_COLUMN,
+                        format!("record \"{}\" has no field \"{f}\"", var.name),
+                    ));
                 }
-                DataType::Row(fields) => match fields.iter().position(|(n, _)| *n == f) {
-                    Some(i) => (Some(i), fields[i].1.clone()),
-                    None => {
-                        return Err(Error::new(
-                            code::UNDEFINED_COLUMN,
-                            format!("record \"{}\" has no field \"{f}\"", var.name),
-                        ));
-                    }
-                },
-                DataType::Record => {
-                    return Err(unassigned(&var.name));
-                }
-                _ => return Err(unknown()),
             },
+            (Some(_), _) => {
+                return Err(unassigned());
+            }
         };
-        let mut subscripts = Vec::new();
-        if !t.subscripts.is_empty()
-            && let Some(ns) = crate::ext::native_subscript(&self.cx().catalog(), &ty)
-        {
-            if t.subscripts.len() != 1 {
-                return Err(Error::new(
-                    code::FEATURE_NOT_SUPPORTED,
-                    format!("{} allows only one subscript", ns.what),
-                ));
-            }
-            let key = self.eval(&t.subscripts[0], Some(&DataType::Text))?.0;
-            return Ok(Place {
-                slot,
-                field,
-                subscripts,
-                ty: DataType::Text,
-                key: Some((key, ns.assign)),
-            });
-        }
-        for (k, s) in t.subscripts.iter().enumerate() {
-            match self.eval(s, Some(&DataType::Int4))?.0 {
-                Value::Int4(i) => subscripts.push(i),
-                _ => {
-                    return Err(Error::new(
-                        code::NULL_VALUE_NOT_ALLOWED,
-                        "array subscript in assignment must not be null",
-                    ));
-                }
-            }
-            // (`a[i][j]` subscripts the one array in two dimensions.)
-            if k > 0 {
-                continue;
-            }
-            ty = match ty {
-                DataType::Array(e) => (*e).clone(),
-                other => {
-                    return Err(Error::new(
-                        code::DATATYPE_MISMATCH,
-                        format!(
-                            "cannot subscript type {} because it does not support subscripting",
-                            other.display()
-                        ),
-                    ));
-                }
-            };
-        }
-        Ok(Place {
-            slot,
-            field,
-            subscripts,
-            ty,
-            key: None,
-        })
+        names += usize::from(field.is_some());
+        Ok((Place { slot, field, ty }, names))
     }
 
-    fn store(&mut self, p: &Place, v: Value, vty: &DataType) -> Result<()> {
+    /// `checks`: the domain of `p` itself (`Interp::checks`), asked about `v`. (What a composite type's
+    /// fields are of was asked where the value was made one of the type: `cast_checked`.)
+    fn store(&mut self, p: &Place, v: Value, vty: &DataType, checks: Option<&crate::sql::expr::DomainCoerce>) -> Result<()> {
         let ctx = &self.cx();
         if p.slot < 2 && p.field.is_none() {
             self.emptied[p.slot] = v.is_null();
             self.misshapen[p.slot] = None;
         }
         let var = &mut self.vars[p.slot];
-        if p.field.is_none() && p.subscripts.is_empty() && p.key.is_none() {
+        let Some(f) = p.field else {
             if var.not_null && v.is_null() {
                 return Err(Error::new(
                     code::NULL_VALUE_NOT_ALLOWED,
@@ -3430,7 +3418,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                     ),
                 ));
             }
-            if let Some(d) = &var.domain {
+            if let Some(d) = checks.filter(|d| d.fields.is_empty()) {
                 d.check(&v, ctx)?;
             }
             if var.dynamic {
@@ -3439,86 +3427,68 @@ impl<'c, 'a> Interp<'c, 'a> {
             }
             var.value = v;
             return Ok(());
-        }
-        let mut cur = match p.field {
-            Some(f) => match &var.value {
-                Value::Record(items) => items.get(f).cloned().unwrap_or(Value::Null),
-                _ => Value::Null,
-            },
-            None => var.value.clone(),
         };
-        if let Some((key, assign)) = &p.key {
-            let fc = crate::sql::func::FnCtx {
-                exec: ctx,
-                ret: &p.ty,
-                args: &[],
-                coll: None,
-            };
-            cur = assign(&[cur, key.clone(), v], &fc)?;
-        } else if !p.subscripts.is_empty() {
-            cur = set_element(cur, &p.subscripts, v, &p.ty)?;
-        } else {
-            cur = v;
+        if let Some(d) = checks.filter(|d| d.fields.is_empty()) {
+            d.check(&v, ctx)?;
         }
-        if p.field.is_none()
-            && let Some(d) = &var.domain
-        {
-            d.check(&cur, ctx)?;
+        let DataType::Row(row) = &var.ty else {
+            unreachable!()
+        };
+        let mut items = match &var.value {
+            Value::Record(items) => items.to_vec(),
+            _ => vec![Value::Null; row.len()],
+        };
+        items[f] = v;
+        let whole = Value::Record(Arc::new(items));
+        if let Some(d) = var.domain.as_ref().filter(|d| d.fields.is_empty()) {
+            d.check(&whole, ctx)?;
         }
-        // (A field of a composite whose fields are of domains takes what its own domain
-        // allows: `DomainCoerce::fields`.)
-        if let (Some(f), Some(d)) = (p.field, &var.domain)
-            && let Some((_, fd)) = d.fields.iter().find(|(i, _)| *i == f)
-        {
-            fd.check(&cur, ctx)?;
-        }
-        // A record's field type comes from its latest assignment, so the
-        // declaration couldn't install this check on the variable. (NEW's are looked for when one is assigned: most
-        // triggers don't.)
-        if (var.dynamic || var.domain.is_none() && ctx.with_catalog(|c| !c.no_field_domains()))
-            && let (Some(f), DataType::Row(row)) = (p.field, &var.ty)
-            && let Some(domains) = ctx.catalog().row_field_domains(row)
-            && let Some(&Some(oid)) = domains.get(f)
-            && let Some(check) = Binder::new(ctx, Vec::new()).domain_coerce(oid)?
-        {
-            check.check(&cur, ctx)?;
-        }
-        match p.field {
-            Some(f) => {
-                let DataType::Row(fields) = &var.ty else {
-                    unreachable!()
-                };
-                let mut items = match &var.value {
-                    Value::Record(items) => items.to_vec(),
-                    _ => vec![Value::Null; fields.len()],
-                };
-                items[f] = cur;
-                var.value = Value::Record(Arc::new(items));
-            }
-            None => var.value = cur,
-        }
+        var.value = whole;
         Ok(())
     }
 
     /// Cast a value at run time (assignment rules).
     fn cast(&self, v: Value, from: &DataType, to: &DataType) -> Result<Value> {
+        self.cast_checked(v, from, to, None)
+    }
+
+    /// `cast`; `checks`: `to`'s coercion, whose fields' domains are asked about each field as the value
+    /// is made one of the type. A value of the type already, and a field of its domain already, isn't
+    /// asked again; the domain itself is asked by the caller.
+    fn cast_checked(&self, v: Value, from: &DataType, to: &DataType, checks: Option<&crate::sql::expr::DomainCoerce>) -> Result<Value> {
         if v.is_null() || from == to || *to == DataType::Record {
             return Ok(v);
         }
+        let row = checks.and_then(|c| c.row.as_deref().or_else(|| (!c.fields.is_empty()).then_some(c)));
         if let (DataType::Row(fields), Value::Record(items)) = (to, &v) {
             let from_fields: Vec<DataType> = match from {
                 DataType::Row(ff) => ff.iter().map(|(_, t)| t.clone()).collect(),
                 _ => vec![DataType::Unknown; items.len()],
             };
+            let have = match from {
+                DataType::Row(ff) if row.is_some() => self.cx().catalog().row_field_domains(ff),
+                _ => None,
+            };
             let mut out = Vec::with_capacity(fields.len());
             for (i, (_, t)) in fields.iter().enumerate() {
                 let item = items.get(i).cloned().unwrap_or(Value::Null);
                 let ft = from_fields.get(i).cloned().unwrap_or(DataType::Unknown);
-                out.push(self.cast(item, &ft, t)?);
+                let own = row.and_then(|r| r.fields.iter().find(|(j, _)| *j == i)).map(|(_, d)| &**d);
+                let item = self.cast_checked(item, &ft, t, own)?;
+                if let Some(d) = own.filter(|d| d.fields.is_empty())
+                    && have.as_ref().and_then(|h| h.get(i).copied().flatten()) != Some(d.oid)
+                {
+                    d.check(&item, &self.cx())?;
+                }
+                out.push(item);
             }
             return Ok(Value::Record(Arc::new(out)));
         }
-        exec_cast_value(v, from, to, &self.cx())
+        let v = exec_cast_value(v, from, to, &self.cx())?;
+        if let Some(r) = row {
+            r.check(&v, &self.cx())?;
+        }
+        Ok(v)
     }
 
     /// A row of `width` columns was assigned to `p`: NEW and OLD are records, which take its shape in Postgres.
@@ -3536,9 +3506,8 @@ impl<'c, 'a> Interp<'c, 'a> {
         let have_row = row.is_some();
         let row = row.unwrap_or_else(|| vec![Value::Null; cols.len()]);
         if targets.len() == 1 {
-            let p = self.place(&targets[0])?;
+            let p = self.place(&targets[0])?.0;
             if p.field.is_none()
-                && p.subscripts.is_empty()
                 && matches!(p.ty, DataType::Record | DataType::Row(_))
             {
                 // A typed record takes the row field by field unless the types match.
@@ -3552,15 +3521,10 @@ impl<'c, 'a> Interp<'c, 'a> {
                 }
                 let rty = record_type(cols);
                 let v = Value::Record(Arc::new(row));
-                let v = self.cast(v, &rty, &p.ty)?;
-                let vty = if p.ty == DataType::Record {
-                    rty
-                } else {
-                    p.ty.clone()
-                };
                 if have_row {
-                    self.store(&p, v, &vty)?;
+                    self.put(&p, v, &rty)?;
                 } else {
+                    let v = self.cast(v, &rty, &p.ty)?;
                     // (exec_move_row without a row: a row of NULLs, which no domain is asked about, its own
                     // or its fields'.)
                     if p.slot < 2 {
@@ -3568,7 +3532,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                     }
                     let var = &mut self.vars[p.slot];
                     if var.dynamic {
-                        var.ty = vty;
+                        var.ty = if p.ty == DataType::Record { rty } else { p.ty.clone() };
                     }
                     var.value = v;
                 }
@@ -3581,15 +3545,13 @@ impl<'c, 'a> Interp<'c, 'a> {
             self.multi_assign_check(n.saturating_sub(cols.len()), cols.len() > n)?;
         }
         for (i, t) in targets.iter().enumerate() {
-            let p = self.place(t)?;
+            let p = self.place(t)?.0;
             let v = row.get(i).cloned().unwrap_or(Value::Null);
             let from = cols
                 .get(i)
                 .map(|c| c.ty.clone())
                 .unwrap_or(DataType::Unknown);
-            let v = self.cast(v, &from, &p.ty)?;
-            let ty = p.ty.clone();
-            self.store(&p, v, &ty)?;
+            self.put(&p, v, &from)?;
         }
         Ok(())
     }
@@ -3735,21 +3697,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                 expr,
                 shown,
             } => {
-                let p = self.place(target)?;
-                let ty = p.ty.clone();
-                let target_ty = if ty == DataType::Record {
-                    None
-                } else {
-                    Some(&ty)
-                };
-                let (v, vty) = self.eval_as(expr, target_ty, "PL/pgSQL assignment", shown)?;
-                // (Through text, as into a named composite type: record_in reads none.)
-                if ty == DataType::Record && !v.is_null() && !matches!(vty, DataType::Row(_) | DataType::Record) {
-                    return Err(Error::new(code::FEATURE_NOT_SUPPORTED, "input of anonymous composite types is not implemented"));
-                }
-                let width = self.width;
-                self.store(&p, v, &vty)?;
-                self.reshaped(&p, width);
+                self.assign(target, expr, shown)?;
             }
             StmtKind::If { branches, else_ } => {
                 for (c, body) in branches {
@@ -3829,6 +3777,12 @@ impl<'c, 'a> Interp<'c, 'a> {
                     None => 1,
                 };
                 let (nv, ns) = (self.vars.len(), self.scope.len());
+                // (The loop's label names its variable.)
+                let (nl, nb) = (self.labels.len(), self.blocks.len());
+                if let Some(l) = label {
+                    self.blocks.push(ns);
+                    self.labels.push((l.clone(), ns, nb + 1));
+                }
                 let slot = self.push_var(var, DataType::Int4, Value::Null);
                 let mut i = lo;
                 let mut any = false;
@@ -3842,6 +3796,8 @@ impl<'c, 'a> Interp<'c, 'a> {
                         Err(e) => {
                             self.vars.truncate(nv);
                             self.scope.truncate(ns);
+                            self.labels.truncate(nl);
+                            self.blocks.truncate(nb);
                             return Err(e);
                         }
                     };
@@ -3856,6 +3812,8 @@ impl<'c, 'a> Interp<'c, 'a> {
                 }
                 self.vars.truncate(nv);
                 self.scope.truncate(ns);
+                self.labels.truncate(nl);
+                self.blocks.truncate(nb);
                 self.set_found(any);
                 return Ok(out);
             }
@@ -3870,7 +3828,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                 let (rows, cols) = match query {
                     QuerySrc::Static(q) => {
                         let c =
-                            self.spi("SQL statement", &q.text, 0, |me| me.compile(q, true, None))?;
+                            self.spi("SQL statement", &q.text, 0, |me| me.compile(q, true, To::Own))?;
                         cursor_plan(&self.cx(), &c)?;
                         if self.read_only {
                             self.spi("SQL statement", &q.text, 0, |me| me.check_read_only(&c))?;
@@ -3959,7 +3917,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                 // (exec_stmt_foreach_a: the loop variable must be an array exactly when
                 // slicing, and the slice within the array's dimensions.)
                 if targets.len() == 1 {
-                    let p = self.place(&targets[0])?;
+                    let p = self.place(&targets[0])?.0;
                     let is_array = matches!(p.ty, DataType::Array(_));
                     if *slice > 0 && !is_array {
                         return Err(Error::new(
@@ -4018,16 +3976,17 @@ impl<'c, 'a> Interp<'c, 'a> {
                         Value::Record(r) if targets.len() > 1 => r.to_vec(),
                         v => vec![v],
                     };
-                    // (One record target takes a composite element whole.)
-                    let whole = targets.len() == 1
-                        && matches!(vty, DataType::Row(_))
-                        && matches!(self.place(&targets[0])?.ty, DataType::Record | DataType::Row(_));
-                    if targets.len() == 1 && (cols.len() == 1 || whole) {
-                        let p = self.place(&targets[0])?;
-                        let v = self.cast(row[0].clone(), &vty, &p.ty)?;
-                        // A record takes the element's tuple descriptor.
-                        let ty = if whole && p.ty == DataType::Record { &vty } else { &p.ty };
-                        self.store(&p, v, ty)?;
+                    let composite = |t: &DataType| matches!(t, DataType::Record | DataType::Row(_));
+                    // (One target takes the element whole, a composite one too: a record its tuple
+                    // descriptor, a scalar its text.)
+                    if targets.len() == 1 {
+                        let p = self.place(&targets[0])?.0;
+                        if p.field.is_none() && composite(&p.ty) && !composite(&vty) && !row[0].is_null() {
+                            return Err(Error::new(code::DATATYPE_MISMATCH, "cannot assign non-composite value to a record variable"));
+                        }
+                        self.put(&p, row[0].clone(), &vty)?;
+                    } else if !composite(&vty) && !row[0].is_null() {
+                        return Err(Error::new(code::DATATYPE_MISMATCH, "cannot assign non-composite value to a row variable"));
                     } else {
                         self.assign_row(targets, Some(row), &cols)?;
                     }
@@ -4206,7 +4165,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                 let (rows, cols, text) = match q {
                     QuerySrc::Static(q) => {
                         let c =
-                            self.spi("SQL statement", &q.text, 0, |me| me.compile(q, true, None))?;
+                            self.spi("SQL statement", &q.text, 0, |me| me.compile(q, true, To::Own))?;
                         self.spi("SQL statement", &q.text, 0, |me| {
                             must_return_tuples(&me.cx(), &c)?;
                             me.check_read_only(&c)
@@ -4314,7 +4273,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                 }
             }
             StmtKind::Perform(e) => {
-                let c = self.spi("SQL statement", &e.text, 0, |me| me.compile(e, true, None))?;
+                let c = self.spi("SQL statement", &e.text, 0, |me| me.compile(e, true, To::Own))?;
                 let started = std::time::Instant::now();
                 let (rows, _) = self.spi("SQL statement", &e.text, 0, |me| me.run(&c))?;
                 self.row_count = rows.len() as u64;
@@ -4388,15 +4347,13 @@ impl<'c, 'a> Interp<'c, 'a> {
                             }
                         }
                     };
-                    let p = self.place(t)?;
+                    let p = self.place(t)?.0;
                     let from = if matches!(v, Value::Int8(_)) {
                         DataType::Int8
                     } else {
                         DataType::Text
                     };
-                    let v = self.cast(v, &from, &p.ty)?;
-                    let ty = p.ty.clone();
-                    self.store(&p, v, &ty)?;
+                    self.put(&p, v, &from)?;
                 }
             }
             StmtKind::Block(b) => return self.block(b),
@@ -4544,7 +4501,7 @@ impl<'c, 'a> Interp<'c, 'a> {
     }
 
     fn sql(&mut self, sql: &PlExpr, into: Option<&IntoClause>, shown: &str) -> Result<()> {
-        let c = self.spi("SQL statement", shown, 0, |me| me.compile(sql, true, None))?;
+        let c = self.spi("SQL statement", shown, 0, |me| me.compile(sql, true, To::Own))?;
         let started = std::time::Instant::now();
         match &*c {
             Compiled::Query { cols, select, .. } => {
@@ -4878,7 +4835,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                 let mut b = Binder::new(ctx, types.clone()).of_trigger();
                 // A one-shot plan: always custom, over the USING values (choose_custom_plan).
                 b.param_consts = !vals.is_empty();
-                sess.framed(frame(), |_| bind_node(&mut b, (*node).clone(), None))
+                sess.framed(frame(), |_| bind_node(&mut b, (*node).clone(), To::Own))
             };
             let compiled = crate::sql::binder::perms::locked(&child, bind(&child)?, Compiled::perms, bind)?;
             if matches!(how, Dynamic::Cursor) {
@@ -5029,10 +4986,8 @@ impl<'c, 'a> Interp<'c, 'a> {
             let target = match arg.flatten() {
                 Some(NodeEnum::ColumnRef(cr)) => {
                     let parts = crate::sql::binder::ast::names(&cr.fields);
-                    self.lookup(&parts[0]).map(|_| Target {
-                        parts,
-                        subscripts: Vec::new(),
-                    })
+                    let t = Target { parts };
+                    self.place(&t).is_ok_and(|(_, names)| names == t.parts.len()).then_some(t)
                 }
                 _ => None,
             };
@@ -5074,9 +5029,8 @@ impl<'c, 'a> Interp<'c, 'a> {
             // (exec_move_row of the row into the arguments' variables, a value each: a composite one is a value too, not a
             // row to take apart.)
             for ((t, v), c) in targets.iter().zip(row).zip(&cols) {
-                let p = self.place(t)?;
-                let v = self.cast(v, &c.ty, &p.ty)?;
-                self.store(&p, v, if p.ty == DataType::Record { &c.ty } else { &p.ty })?;
+                let p = self.place(t)?.0;
+                self.put(&p, v, &c.ty)?;
             }
         }
         Ok(())
@@ -5286,7 +5240,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                 let mut b = Binder::new(ctx, types.clone()).of_trigger();
                 // (A plan made for this run: custom over the USING values, choose_custom_plan.)
                 b.param_consts = !vals.is_empty();
-                sess.framed(frame(), |_| bind_node(&mut b, (*node).clone(), None))
+                sess.framed(frame(), |_| bind_node(&mut b, (*node).clone(), To::Own))
             };
             let compiled = crate::sql::binder::perms::locked(&child, bind(&child)?, Compiled::perms, bind)?;
             cursor_plan(&child, &compiled)?;
@@ -5351,7 +5305,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         String,
         bool,
     )> {
-        let c = self.compile(q, true, None)?;
+        let c = self.compile(q, true, To::Own)?;
         cursor_plan(&self.cx(), &c)?;
         if self.read_only {
             self.spi("SQL statement", &q.text, 0, |me| me.check_read_only(&c))?;
@@ -5582,29 +5536,100 @@ fn simple_select(s: &pg_query::protobuf::SelectStmt) -> bool {
         && s.into_clause.is_none()
 }
 
-/// PL/pgSQL assignment: an assignment cast. Where the types have none `e` stays as it is, and its
-/// type is given beside it: its value converts through text (`Interp::cast`).
-fn coerce_pl(b: &mut Binder, e: Expr, ty: &DataType, name: &str) -> Result<(Expr, Option<DataType>)> {
-    if e.ty() == *ty {
-        return Ok((e, None));
+/// An assignment's target with the names and subscripts it has, from `AssignTarget::sql`.
+fn part_of(sql: &str) -> Result<Box<pg_query::protobuf::ResTarget>> {
+    let stmt = crate::sql::parse::parse(sql)?.into_iter().next().and_then(|s| s.stmt?.node);
+    if let Some(NodeEnum::UpdateStmt(u)) = stmt
+        && let Some(NodeEnum::ResTarget(t)) = u.target_list.into_iter().next().and_then(|n| n.node)
+    {
+        return Ok(t);
     }
-    match b.coerce_assign(e.clone(), ty, name) {
-        Ok(x) => Ok((x, None)),
-        // (Not a constant the cast itself refuses, too long for a varchar(n).)
-        Err(err) if matches!(err.code, code::DATATYPE_MISMATCH | code::CANNOT_COERCE) => {
-            let from = e.ty();
-            Ok((e, Some(from)))
+    Err(crate::error::internal("a PL/pgSQL assignment's target"))
+}
+
+/// Subscripts of target `t` that name what `s`, the expression, has in its FROM: they become
+/// columns of `s` after its own, each named by its number in the result.
+fn subscripts_from(b: &Binder, s: &mut pg_query::protobuf::SelectStmt, t: &mut pg_query::protobuf::ResTarget) -> usize {
+    use pg_query::NodeRef as R;
+    if s.from_clause.is_empty() {
+        return 0;
+    }
+    let mut n = 0;
+    for i in &mut t.indirection {
+        let Some(NodeEnum::AIndices(i)) = &mut i.node else { continue };
+        for x in [&mut i.uidx, &mut i.lidx].into_iter().flatten() {
+            let nodes = x.node.as_ref().map(|n| n.nodes()).unwrap_or_default();
+            let any = |f: &dyn Fn(&R) -> bool| nodes.iter().any(|(r, ..)| f(r));
+            // (No aggregate, window function or set there: they aren't allowed in a target, and one of a
+            // sub-select may be the query's own.)
+            if !any(&|r| matches!(r, R::ColumnRef(_))) || any(&|r| matches!(r, R::FuncCall(f) if !b.plain_call(f))) {
+                continue;
+            }
+            let name = Node { node: Some(NodeEnum::String(pg_query::protobuf::String { sval: subscript_name(n) })) };
+            let location = crate::sql::binder::ast::location(x);
+            let col = pg_query::protobuf::ColumnRef { fields: vec![name], location };
+            let val = std::mem::replace(&mut **x, Node { node: Some(NodeEnum::ColumnRef(col)) });
+            let col = pg_query::protobuf::ResTarget { val: Some(Box::new(val)), location, ..Default::default() };
+            s.target_list.push(Node { node: Some(NodeEnum::ResTarget(Box::new(col))) });
+            n += 1;
         }
-        Err(err) => Err(err),
     }
+    n
+}
+
+fn subscript_name(n: usize) -> String {
+    format!("\u{1}{n}")
+}
+
+/// `e`, the one value of a PL/pgSQL assignment's expression, as `to` takes it; `part`: a `To::Part`'s
+/// target.
+fn bind_assigned(b: &mut Binder, e: Expr, to: To, part: Option<&pg_query::protobuf::ResTarget>) -> Result<Expr> {
+    let composite = |t: &DataType| matches!(t, DataType::Row(_) | DataType::Record);
+    let mismatch = |from: &str| Error::new(code::DATATYPE_MISMATCH, format!("expression is of type {from}"));
+    b.pl_assign = true;
+    let r = match to {
+        // (A composite value goes into a composite variable as it is there: `Interp::assign`.)
+        To::Own => Ok(e),
+        To::Whole(ty) if e.ty() == *ty || composite(ty) && composite(&e.ty()) => Ok(e),
+        To::Whole(ty) => b.coerce_plpgsql(e, ty, &mismatch),
+        To::Part { slot, field, ty, names, .. } => (|| {
+            let t = part.expect("a part's target");
+            let var = pg_query::protobuf::ParamRef { number: slot as i32 + 1, location: t.location };
+            let var = b.bind_expr(&Node { node: Some(NodeEnum::ParamRef(var)) })?;
+            let base = match field {
+                Some(f) => Expr::Field(Box::new(var), f, ty.clone()),
+                None => var,
+            };
+            let clause = std::mem::replace(&mut b.levels[0].clause, crate::sql::binder::Clause::UpdateSet);
+            let r = b.assign_path(base, &t.indirection[names - 1..], e, &t.name, t.location);
+            b.levels[0].clause = clause;
+            r
+        })(),
+    };
+    b.pl_assign = false;
+    r
+}
+
+/// An assignment's expression is one column.
+fn one_source(to: To, n: usize) -> Result<()> {
+    if matches!(to, To::Own) || n == 1 {
+        return Ok(());
+    }
+    Err(Error::new(code::SYNTAX_ERROR, format!("assignment source returned {n} columns")))
 }
 
 /// Bind the expressions of a simple SELECT; `None` if it needs a full plan after all.
-fn bind_simple(
-    b: &mut Binder,
-    s: &pg_query::protobuf::SelectStmt,
-    targets: Option<&[DataType]>,
-) -> Result<Option<Compiled>> {
+fn bind_simple(b: &mut Binder, s: &pg_query::protobuf::SelectStmt, to: To) -> Result<Option<Compiled>> {
+    b.planned_together(
+        |b| bind_simple_exprs(b, s, to),
+        |c| match c {
+            Some(Compiled::Query { simple, .. }) => simple.clone(),
+            _ => None,
+        },
+    )
+}
+
+fn bind_simple_exprs(b: &mut Binder, s: &pg_query::protobuf::SelectStmt, to: To) -> Result<Option<Compiled>> {
     let mut exprs = Vec::new();
     let mut cols = Vec::new();
     for t in &s.target_list {
@@ -5639,25 +5664,28 @@ fn bind_simple(
     }
     let mut out = Vec::new();
     let mut outcols = Vec::new();
-    let mut through_text = None;
-    for (i, (e, name)) in exprs.into_iter().zip(cols).enumerate() {
-        let e = match targets.and_then(|t| t.get(i)) {
-            Some(ty) => {
-                let (e, from) = coerce_pl(b, e, ty, &name).map_err(internal_pos)?;
-                through_text = from;
-                e
-            }
-            None if e.ty() == DataType::Unknown => b
+    one_source(to, exprs.len())?;
+    for (e, name) in exprs.into_iter().zip(cols) {
+        let e = match to {
+            To::Whole(_) => bind_assigned(b, e, to, None)?,
+            To::Part { sql, .. } => bind_assigned(b, e, to, Some(&*part_of(sql)?))?,
+            To::Own if e.ty() == DataType::Unknown => b
                 .coerce_assign(e, &DataType::Text, &name)
                 .map_err(internal_pos)?,
-            None => e,
+            To::Own => e,
         };
         let mut col = OutCol::new(name, e.ty());
         col.domain = b.declared_domain(&e);
         outcols.push(col);
         out.push(e);
     }
+    // (A sub-select in the subscripts of an assignment's target counts too.)
+    let mut in_target = false;
+    if matches!(to, To::Part { .. }) {
+        out[0].walk(&mut |e| in_target |= matches!(e, Expr::Subquery(s) if s.func.is_none()));
+    }
     let simple_expr = s.target_list.len() == 1
+        && !in_target
         && !s.target_list.iter().any(|t| {
             t.node.as_ref().is_some_and(|n| {
                 n.nodes()
@@ -5676,7 +5704,6 @@ fn bind_simple(
         cols: outcols,
         simple: Some(out),
         coerce: None,
-        through_text,
         select: true,
         perms: Arc::new(b.perms.clone()),
         simple_expr,
@@ -5686,10 +5713,10 @@ fn bind_simple(
 }
 
 /// Bind a parsed statement for PL/pgSQL use.
-fn bind_node(b: &mut Binder, node: Node, targets: Option<&[DataType]>) -> Result<Compiled> {
+fn bind_node(b: &mut Binder, node: Node, to: To) -> Result<Compiled> {
     if let Some(NodeEnum::SelectStmt(s)) = node.node.as_ref()
         && simple_select(s)
-        && let Some(c) = bind_simple(b, s, targets)?
+        && let Some(c) = bind_simple(b, s, to)?
     {
         return Ok(c);
     }
@@ -5705,7 +5732,6 @@ fn bind_node(b: &mut Binder, node: Node, targets: Option<&[DataType]>) -> Result
             cols: Vec::new(),
             simple: None,
             coerce: None,
-            through_text: None,
             select: false,
             perms: Arc::new(Default::default()),
             simple_expr: false,
@@ -5729,6 +5755,15 @@ fn bind_node(b: &mut Binder, node: Node, targets: Option<&[DataType]>) -> Result
         | Some(NodeEnum::UpdateStmt(_))
         | Some(NodeEnum::DeleteStmt(_))
         | Some(NodeEnum::MergeStmt(_)) => {
+            let mut node = node;
+            let mut part = match to {
+                To::Part { sql, .. } => Some(part_of(sql)?),
+                _ => None,
+            };
+            let own = match (&mut node.node, &mut part) {
+                (Some(NodeEnum::SelectStmt(s)), Some(t)) => subscripts_from(b, s, t),
+                _ => 0,
+            };
             let bq = b.bind_statement(&node)?;
             let simple = match &*bq.plan {
                 Plan::Project { input, exprs } if matches!(**input, Plan::One) => {
@@ -5736,27 +5771,47 @@ fn bind_node(b: &mut Binder, node: Node, targets: Option<&[DataType]>) -> Result
                 }
                 _ => None,
             };
-            let mut through_text = None;
-            let coerce = match targets {
-                Some(t) if t.len() == bq.cols.len() => {
-                    let mut out = Vec::new();
-                    for (i, (c, ty)) in bq.cols.iter().zip(t).enumerate() {
-                        let (e, from) = coerce_pl(b, Expr::Col(i, c.ty.clone()), ty, &c.name).map_err(internal_pos)?;
-                        through_text = from;
-                        out.push(e);
-                    }
-                    Some(out)
+            let mut cols = bq.cols.to_vec();
+            let subscripts = cols.split_off(cols.len() - own);
+            one_source(to, cols.len())?;
+            let mut perms = bq.perms.clone();
+            let coerce = match to {
+                To::Own => None,
+                To::Whole(_) | To::Part { .. } => {
+                    // (What the target names of the expression's FROM are columns of the result.)
+                    let col = |(i, c): (usize, OutCol)| crate::sql::binder::ScopeCol {
+                        name: subscript_name(i),
+                        expr: Expr::Col(1 + i, c.ty),
+                        hidden: false,
+                        merged: false,
+                        table: 0,
+                        attnum: 0,
+                        collation: None,
+                        src: None,
+                        renamed: false,
+                        rowtype_col: None,
+                        domain: None,
+                        opaque_record: false,
+                    };
+                    let rel = crate::sql::binder::ScopeRel { cols: subscripts.into_iter().enumerate().map(col).collect(), ..Default::default() };
+                    b.levels[0].scope = crate::sql::binder::Scope { rels: vec![rel] };
+                    let e = bind_assigned(b, Expr::Col(0, cols[0].ty.clone()), to, part.as_deref())?;
+                    cols[0].ty = e.ty();
+                    // (What a sub-select in a subscript reads is the statement's too.)
+                    let mut p = b.perms.clone();
+                    let whole = Plan::Project { input: bq.plan.clone(), exprs: vec![e.clone()] };
+                    p.add_plan_locks(&whole, &b.cat, b.expanded);
+                    perms = Arc::new(p);
+                    Some(vec![e])
                 }
-                _ => None,
             };
             Ok(Compiled::Query {
                 plan: bq.plan.clone(),
-                cols: bq.cols.to_vec(),
+                cols,
                 simple,
                 coerce,
-                through_text,
                 select,
-                perms: bq.perms.clone(),
+                perms,
                 simple_expr: false,
                 depend_update: false,
                 uses_vars: b.fn_args_used,
@@ -5944,78 +5999,6 @@ fn format_raise(fmt: &str, args: &[String]) -> String {
         }
     }
     out
-}
-
-/// `arr[i] := v` on a one-dimensional array.
-fn set_element(arr: Value, subs: &[i32], v: Value, elem: &DataType) -> Result<Value> {
-    if subs.len() != 1 {
-        // array_set_element over several dimensions: a new array of one element, or an
-        // element within the array's bounds.
-        let mut a = match arr {
-            Value::Array(a) => (*a).clone(),
-            _ => ArrayValue::from_vec(elem.clone(), Vec::new()),
-        };
-        if a.items.is_empty() {
-            a.dims = subs.iter().map(|i| (1, *i)).collect();
-            a.items = vec![v];
-            return Ok(Value::Array(Arc::new(a)));
-        }
-        if a.dims.len() != subs.len() {
-            return Err(Error::new("2202E", "wrong number of array subscripts"));
-        }
-        let mut idx = 0usize;
-        for (&(len, lb), &i) in a.dims.iter().zip(subs) {
-            if i < lb || (i - lb) as usize >= len {
-                return Err(Error::new("2202E", "array subscript out of range"));
-            }
-            idx = idx * len + (i - lb) as usize;
-        }
-        a.items[idx] = v;
-        return Ok(Value::Array(Arc::new(a)));
-    }
-    let i = subs[0];
-    let mut a = match arr {
-        Value::Array(a) => (*a).clone(),
-        _ => ArrayValue::from_vec(elem.clone(), Vec::new()),
-    };
-    if a.dims.len() > 1 {
-        return Err(crate::error::unsupported(
-            "multidimensional array assignment in PL/pgSQL",
-        ));
-    }
-    if a.items.is_empty() {
-        a.dims = vec![(1, i)];
-        a.items = vec![v];
-        return Ok(Value::Array(Arc::new(a)));
-    }
-    let (len, lb) = a.dims[0];
-    // The array the assignment makes must fit (MaxArraySize).
-    let (lo, hi) = (
-        (i as i64).min(lb as i64),
-        (i as i64).max(lb as i64 + len as i64 - 1),
-    );
-    if hi - lo + 1 > 134_217_727 {
-        return Err(Error::new(
-            code::PROGRAM_LIMIT_EXCEEDED,
-            "array size exceeds the maximum allowed (134217727)",
-        ));
-    }
-    if i < lb {
-        let pad = (lb as i64 - i as i64) as usize;
-        let mut items = vec![Value::Null; pad];
-        items.extend(a.items);
-        items[0] = v;
-        a.items = items;
-        a.dims[0] = (len + pad, i);
-    } else {
-        let idx = (i as i64 - lb as i64) as usize;
-        if idx >= a.items.len() {
-            a.items.resize(idx + 1, Value::Null);
-        }
-        a.items[idx] = v;
-        a.dims[0] = (a.items.len(), lb);
-    }
-    Ok(Value::Array(Arc::new(a)))
 }
 
 fn no_cursor(name: &str) -> Error {

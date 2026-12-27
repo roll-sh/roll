@@ -208,6 +208,9 @@ pub struct DomainCoerce {
     /// to its type wherever a row becomes the composite; the value's type stays the
     /// composite, and deparsing shows just the value.
     pub fields: Vec<(usize, Arc<DomainCoerce>)>,
+    /// A domain over a composite type: that type's own coercion (`fields`), for a value that is
+    /// made one of the type on its way to the domain. A value of the type already isn't asked again.
+    pub row: Option<Arc<DomainCoerce>>,
 }
 
 impl DomainCoerce {
@@ -1939,30 +1942,10 @@ fn eval_here(e: &Expr, row: &[Value], ctx: &ExecCtx) -> Result<Value> {
                     ),
                 });
             };
-            let mut bounds = Vec::with_capacity(idx.len());
-            let mut any_slice = false;
-            for (lo, hi, slice) in idx {
-                let l = match lo {
-                    Some(e) => match eval(e, row, ctx)? {
-                        Value::Null => return Ok(Value::Null),
-                        v => Some(v.as_i64().ok_or_else(|| {
-                            err!(DATATYPE_MISMATCH, "array subscript must have type integer")
-                        })?),
-                    },
-                    None => None,
-                };
-                let h = match hi {
-                    Some(e) => match eval(e, row, ctx)? {
-                        Value::Null => return Ok(Value::Null),
-                        v => Some(v.as_i64().ok_or_else(|| {
-                            err!(DATATYPE_MISMATCH, "array subscript must have type integer")
-                        })?),
-                    },
-                    None => None,
-                };
-                any_slice |= *slice;
-                bounds.push((l, h, *slice));
-            }
+            let Some(bounds) = subscript_bounds(idx, row, ctx)? else {
+                return Ok(Value::Null);
+            };
+            let any_slice = bounds.iter().any(|b| b.2);
             if any_slice {
                 return Ok(array_slice(&a, &bounds));
             }
@@ -1977,8 +1960,8 @@ fn eval_here(e: &Expr, row: &[Value], ctx: &ExecCtx) -> Result<Value> {
             ty,
         } => {
             let cur = eval(base, row, ctx)?;
-            let v = eval(value, row, ctx)?;
             if let Some(i) = field {
+                let v = eval(value, row, ctx)?;
                 let mut fields = match cur {
                     Value::Record(f) => (*f).clone(),
                     _ => vec![
@@ -1994,37 +1977,37 @@ fn eval_here(e: &Expr, row: &[Value], ctx: &ExecCtx) -> Result<Value> {
                 return Ok(Value::Record(Arc::new(fields)));
             }
             if matches!(ty, DataType::Jsonb) {
-                return jsonb_assign(cur, subs, v, row, ctx);
+                return jsonb_assign(cur, subs, value, row, ctx);
             }
-            let mut bounds = Vec::with_capacity(subs.len());
-            for (lo, hi, slice) in subs {
-                let int = |e: &Option<Expr>| -> Result<Option<i64>> {
-                    match e {
-                        Some(e) => match eval(e, row, ctx)? {
-                            Value::Null => bail!(
-                                NULL_VALUE_NOT_ALLOWED,
-                                "array subscript in assignment must not be null"
-                            ),
-                            v => Ok(Some(v.as_i64().ok_or_else(|| {
-                                err!(DATATYPE_MISMATCH, "array subscript must have type integer")
-                            })?)),
-                        },
-                        None => Ok(None),
-                    }
+            let Some(bounds) = subscript_bounds(subs, row, ctx)? else {
+                bail!(NULL_VALUE_NOT_ALLOWED, "array subscript in assignment must not be null");
+            };
+            // (The subscripts come before the value: ExecInitSubscriptingRef. An assignment to a
+            // part of the element has the element as it was for its base, a CaseTest.)
+            let v = if assigns_part(value) {
+                let idx: Vec<i64> = bounds.iter().map(|b| b.0.unwrap_or(1)).collect();
+                let old = match &cur {
+                    Value::Array(a) => a.get(&idx),
+                    _ => Value::Null,
                 };
-                bounds.push((int(lo)?, int(hi)?, *slice));
-            }
+                ctx.with_case_value(old, || eval(value, row, ctx))?
+            } else {
+                eval(value, row, ctx)?
+            };
             if matches!(ty, DataType::Name) {
                 return name_assign(cur, &bounds, v);
             }
             if ty.fixed_elem().is_some() {
                 let Value::Geo(g) = cur else { return Ok(cur) };
-                if bounds.len() != 1 {
-                    bail!(ARRAY_SUBSCRIPT_ERROR, "wrong number of array subscripts");
-                }
                 // A NULL element leaves a fixed-length value as it was.
                 if v.is_null() {
                     return Ok(Value::Geo(g));
+                }
+                if bounds.iter().any(|b| b.2) {
+                    bail!(FEATURE_NOT_SUPPORTED, "updates on slices of fixed-length arrays not implemented");
+                }
+                if bounds.len() != 1 {
+                    bail!(ARRAY_SUBSCRIPT_ERROR, "wrong number of array subscripts");
                 }
                 return crate::types::geo::assign(&g, bounds[0].0.unwrap_or(0), &v);
             }
@@ -2178,11 +2161,57 @@ pub fn build_array(elem: DataType, vals: Vec<Value>, nested: bool) -> Result<Val
     })))
 }
 
+/// The values of a container's subscripts, `None` if one is NULL: every upper bound (or plain
+/// subscript) is computed before the first lower one, then they are looked at
+/// (ExecInitSubscriptingRef).
+fn subscript_bounds(
+    subs: &[(Option<Expr>, Option<Expr>, bool)],
+    row: &[Value],
+    ctx: &ExecCtx,
+) -> Result<Option<Vec<(Option<i64>, Option<i64>, bool)>>> {
+    let mut null = false;
+    let mut int = |e: &Option<Expr>| -> Result<Option<i64>> {
+        let Some(e) = e else { return Ok(None) };
+        let v = eval(e, row, ctx)?;
+        null |= v.is_null();
+        match v {
+            Value::Null => Ok(None),
+            v => Ok(Some(v.as_i64().ok_or_else(|| err!(DATATYPE_MISMATCH, "array subscript must have type integer"))?)),
+        }
+    };
+    let mut bounds = Vec::with_capacity(subs.len());
+    for (lo, hi, slice) in subs {
+        bounds.push(if *slice { (None, int(hi)?, true) } else { (int(lo)?, None, false) });
+    }
+    for ((lo, _, slice), b) in subs.iter().zip(&mut bounds) {
+        if *slice {
+            b.0 = int(lo)?;
+        }
+    }
+    Ok((!null).then_some(bounds))
+}
+
+/// Whether `value`, what is assigned to an element, is the element with a part of it assigned
+/// (isAssignmentIndirectionExpr): its base is the element as it was (`Expr::CaseTest`).
+fn assigns_part(value: &Expr) -> bool {
+    match value {
+        Expr::CoerceToDomain(e, _) => assigns_part(e),
+        Expr::Assign { base, .. } => {
+            let mut b = &**base;
+            while let Expr::Field(e, ..) = b {
+                b = e;
+            }
+            matches!(b, Expr::CaseTest(_))
+        }
+        _ => false,
+    }
+}
+
 /// `j[...] = v` on jsonb (jsonb_subscript_assign).
 fn jsonb_assign(
     cur: Value,
     subs: &[(Option<Expr>, Option<Expr>, bool)],
-    v: Value,
+    value: &Expr,
     row: &[Value],
     ctx: &ExecCtx,
 ) -> Result<Value> {
@@ -2205,7 +2234,7 @@ fn jsonb_assign(
             other => other.as_i64().map(|n| n.to_string()).unwrap_or_default(),
         });
     }
-    let value = match v {
+    let value = match eval(value, row, ctx)? {
         Value::Jsonb(j) => (*j).clone(),
         _ => crate::types::json::Jsonb::Null,
     };
@@ -2228,6 +2257,17 @@ fn array_assign(
     v: Value,
 ) -> Result<Value> {
     let slice = bounds.iter().any(|b| b.2);
+    // (array_set_slice: a NULL source changes nothing, whatever the bounds.)
+    if slice && v.is_null() {
+        return Ok(Value::Array(Arc::new(a)));
+    }
+    let out_of_range = || Error::new(code::ARRAY_SUBSCRIPT_ERROR, "array subscript out of range");
+    if !a.dims.is_empty() && bounds.len() != a.dims.len() && !(slice && bounds.len() < a.dims.len()) {
+        return Err(Error::new(
+            code::ARRAY_SUBSCRIPT_ERROR,
+            "wrong number of array subscripts",
+        ));
+    }
     // Per dimension: the target range [lo, hi].
     let mut ranges: Vec<(i64, i64)> = Vec::with_capacity(bounds.len());
     for (d, (l, h, s)) in bounds.iter().enumerate() {
@@ -2250,28 +2290,41 @@ fn array_assign(
                 }
             }
         };
+        // (An empty array becomes one of these bounds, which may have nothing between them.)
+        if slice && a.dims.is_empty() && r.0 > r.1 {
+            if r.0 == r.1 + 1 {
+                return Ok(Value::Array(Arc::new(a)));
+            }
+            bail!(PROGRAM_LIMIT_EXCEEDED, "array size exceeds the maximum allowed (134217727)");
+        }
         if r.0 > r.1 {
             return Err(Error::new(
                 code::ARRAY_SUBSCRIPT_ERROR,
                 "upper bound cannot be less than lower bound",
             ));
         }
+        if a.dims.len() > 1 && a.dims.get(d).is_some_and(|(len, lb)| r.0 < *lb as i64 || r.1 >= *lb as i64 + *len as i64) {
+            return Err(out_of_range());
+        }
         ranges.push(r);
     }
     let src: Vec<Value> = if slice {
         match v {
-            Value::Null => return Ok(Value::Array(Arc::new(a))),
             Value::Array(s) => s.items.clone(),
             other => vec![other],
         }
     } else {
         vec![v]
     };
+    // (Dimensions without a subscript are taken whole.)
+    for (len, lb) in a.dims.iter().skip(ranges.len()) {
+        ranges.push((*lb as i64, *lb as i64 + *len as i64 - 1));
+    }
     let count: i64 = ranges
         .iter()
         .map(|(l, h)| h - l + 1)
         .fold(1i64, |a, b| a.saturating_mul(b));
-    if a.dims.is_empty() && count > MAX_ARRAY_ITEMS {
+    if count > MAX_ARRAY_ITEMS {
         return Err(Error::new(
             code::PROGRAM_LIMIT_EXCEEDED,
             format!("array size exceeds the maximum allowed ({MAX_ARRAY_ITEMS})"),
@@ -2283,26 +2336,23 @@ fn array_assign(
             "source array too small",
         ));
     }
-    let out_of_range = || Error::new(code::ARRAY_SUBSCRIPT_ERROR, "array subscript out of range");
+    // (ArrayCheckBounds: the subscript after the last one is an int4 as well.)
+    let lower_bound = |l: i64, h: i64| match i32::try_from(l) {
+        Err(_) => Err(out_of_range()),
+        Ok(_) if h >= i32::MAX as i64 => {
+            Err(Error::new(code::PROGRAM_LIMIT_EXCEEDED, format!("array lower bound is too large: {l}")))
+        }
+        Ok(lb) => Ok(lb),
+    };
     if a.dims.is_empty() {
         let mut dims = Vec::with_capacity(ranges.len());
         for (l, h) in &ranges {
-            let lb = i32::try_from(*l).map_err(|_| out_of_range())?;
+            let lb = lower_bound(*l, *h)?;
             dims.push(((h - l + 1) as usize, lb));
         }
         a.dims = dims;
         a.items = src.into_iter().take(count as usize).collect();
         return Ok(Value::Array(Arc::new(a)));
-    }
-    if ranges.len() != a.dims.len() && !(slice && ranges.len() < a.dims.len()) {
-        return Err(Error::new(
-            code::ARRAY_SUBSCRIPT_ERROR,
-            "wrong number of array subscripts",
-        ));
-    }
-    for d in ranges.len()..a.dims.len() {
-        let (len, lb) = a.dims[d];
-        ranges.push((lb as i64, lb as i64 + len as i64 - 1));
     }
     if a.dims.len() == 1 {
         // Grow to cover the range, padding with NULLs.
@@ -2317,6 +2367,7 @@ fn array_assign(
                 format!("array size exceeds the maximum allowed ({MAX_ARRAY_ITEMS})"),
             ));
         }
+        let new_lb = lower_bound(new_lo, new_hi)?;
         let mut items = vec![Value::Null; (new_hi - new_lo + 1) as usize];
         for (i, v) in a.items.drain(..).enumerate() {
             items[(cur_lo - new_lo) as usize + i] = v;
@@ -2324,17 +2375,9 @@ fn array_assign(
         for (k, v) in src.into_iter().take(count as usize).enumerate() {
             items[(lo - new_lo) as usize + k] = v;
         }
-        a.dims = vec![(
-            items.len(),
-            i32::try_from(new_lo).map_err(|_| out_of_range())?,
-        )];
+        a.dims = vec![(items.len(), new_lb)];
         a.items = items;
         return Ok(Value::Array(Arc::new(a)));
-    }
-    for ((l, h), (len, lb)) in ranges.iter().zip(&a.dims) {
-        if *l < *lb as i64 || *h > *lb as i64 + *len as i64 - 1 {
-            return Err(out_of_range());
-        }
     }
     let strides: Vec<usize> = (0..a.dims.len())
         .map(|d| a.dims[d + 1..].iter().map(|x| x.0).product())
@@ -2636,6 +2679,7 @@ mod tests {
             tag: false,
             base: None,
             fields: Vec::new(),
+            row: None,
         })
     }
 

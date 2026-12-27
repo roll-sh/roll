@@ -1143,6 +1143,9 @@ pub struct Binder<'b, 'a> {
     /// A custom plan's value cast by a routine that isn't immutable was left to run
     /// (`fold_cast`): `custom::estimate_casts` evaluates such casts as planning does.
     pub kept_casts: bool,
+    /// PL/pgSQL's assignment is being bound: a target takes what `coerce_plpgsql` can make of
+    /// the value.
+    pub(crate) pl_assign: bool,
     /// An analysis to be kept: where its SELECT's own level placed the WHERE is noted
     /// (`custom::WhereSite`), for custom plans made from it (`Analyzed::bind_values`).
     pub keep_site: bool,
@@ -1447,6 +1450,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             op_scope: OpScope::Path,
             stored_call: false,
             kept_casts: false,
+            pl_assign: false,
             keep_site: false,
             as_planned: false,
             where_site: custom::Sites::None,
@@ -4035,6 +4039,56 @@ impl<'b, 'a> Binder<'b, 'a> {
             }
             err
         })
+    }
+
+    /// What a target takes of a value (`assign_path`): an assignment cast, or in PL/pgSQL
+    /// (`Binder::pl_assign`, COERCION_PLPGSQL) what `coerce_plpgsql` finds.
+    pub(crate) fn coerce_into(&mut self, e: Expr, to: &DataType, err: &dyn Fn(&str) -> Error) -> Result<Expr> {
+        if self.pl_assign { self.coerce_plpgsql(e, to, err) } else { self.coerce_with(e, to, CastContext::Assignment, err) }
+    }
+
+    /// PL/pgSQL assignment (COERCION_PLPGSQL): an assignment cast, or where the types have none
+    /// the value's text read as the type, then its length coercion: 5 is five seconds for an
+    /// `interval day`, none of them days.
+    pub(crate) fn coerce_plpgsql(&mut self, e: Expr, to: &DataType, err: &dyn Fn(&str) -> Error) -> Result<Expr> {
+        match self.coerce_with(e.clone(), to, CastContext::Assignment, err) {
+            // (Not a constant the cast itself refuses, too long for a varchar(n).)
+            Err(x) if matches!(x.code, code::DATATYPE_MISMATCH | code::CANNOT_COERCE) => {}
+            r => return r,
+        }
+        // CoerceViaIO.
+        let (from, base) = (e.ty(), to.without_typmod());
+        let immutable = crate::sql::expr::cast_immutable(&from, &DataType::Text) && crate::sql::expr::cast_immutable(&DataType::Text, &base);
+        let mut v = Expr::Call(expr::through_text_def(from, base.clone(), if immutable { 'i' } else { 's' }), vec![e], base.clone());
+        // (A constant's conversion is done as the statement is planned when both functions are
+        // immutable, else as it runs.)
+        if immutable && matches!(&v, Expr::Call(_, args, _) if args[0].is_const()) {
+            match crate::sql::expr::eval(&v, &[], self.ctx) {
+                Ok(x) => v = Expr::Const(x, base.clone()),
+                Err(e) => self.fold_failed(&v, e)?,
+            }
+        }
+        if !self.cat.no_field_domains() {
+            v = self.with_field_domains(v, &base, None)?;
+        }
+        // (A base type's modifier isn't part of its equality.)
+        if base == *to && base.catalog_typmod() == to.catalog_typmod() { Ok(v) } else { self.coerce_with(v, to, CastContext::Assignment, err) }
+    }
+
+    /// The expressions `f` binds, planned as one statement: a constant one that fails to fold
+    /// fails once the whole is analyzed (`bind_statement` does so itself).
+    pub(crate) fn planned_together<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>, exprs: impl FnOnce(&T) -> Option<Vec<Expr>>) -> Result<T> {
+        let prev = self.fold_err.replace(Vec::new());
+        let r = f(self);
+        let pending = std::mem::replace(&mut self.fold_err, prev).unwrap_or_default();
+        let r = r?;
+        if !pending.is_empty()
+            && let Some(exprs) = exprs(&r)
+            && let Some(e) = fold::first_error(&Plan::Project { input: Arc::new(Plan::One), exprs }, &pending, self.ctx)
+        {
+            return Err(e);
+        }
+        Ok(r)
     }
 
     /// Assignment coercion to a column declared as domain (or array-of-domain) type
