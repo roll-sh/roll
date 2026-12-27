@@ -2079,6 +2079,8 @@ enum Compiled {
         /// A simple expression (`exec_simple_check_plan`): one value, no FROM, no subqueries;
         /// it runs without SPI.
         simple_expr: bool,
+        /// Evaluated directly, `simple` reads what was there as it began (`several_reads`).
+        one_snapshot: bool,
         /// An UPDATE of pg_depend: the plan is `depend_update_query`'s, its rows applied by
         /// `apply_depend_update` (the derived catalog has no heap to update).
         depend_update: bool,
@@ -2234,6 +2236,9 @@ struct Interp<'c, 'a> {
     atomic: bool,
     /// A non-volatile function (`readonly_func`): its statements must be read only.
     read_only: bool,
+    /// The parts of one expression are being evaluated, each apart (`v[f()] := g()`): the snapshot they all read by,
+    /// once one of them reads.
+    held: Option<Option<Rc<crate::txn::Snap>>>,
     /// Bound cursor variables (by slot): query, parameters, [NO] SCROLL.
     cursor_defs: HashMap<usize, (PlExpr, Vec<(String, TypeSpec)>, Option<bool>)>,
     /// How a name that is both a variable and a column resolves in SQL statements.
@@ -2388,6 +2393,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             savepoints: 0,
             atomic: true,
             read_only: false,
+            held: None,
             cursor_defs: HashMap::new(),
             conflict,
         }
@@ -2959,6 +2965,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             perms,
             depend_update,
             simple_expr,
+            one_snapshot,
             ..
         } = c
         else {
@@ -3005,14 +3012,18 @@ impl<'c, 'a> Interp<'c, 'a> {
             i
         });
         let ae_start = std::time::Instant::now();
-        let r = child.routine_command(|| child.with_outer(Rc::new(values), || {
+        let reads = |exprs: &[Expr]| exprs.iter().any(|e| e.has_query());
+        let held = match &mut self.held {
+            Some(s) if simple.as_deref().is_none_or(reads) => Some(s.get_or_insert_with(|| child.command_snapshot()).clone()),
+            _ => None,
+        };
+        let by_held = |f: &mut dyn FnMut() -> Result<Vec<Row>>| match &held {
+            Some(s) => child.with_snapshot(s.clone(), f),
+            None => f(),
+        };
+        let r = child.routine_command(|| child.with_outer(Rc::new(values), || by_held(&mut || {
             let rows = match simple {
-                Some(exprs) => vec![
-                    exprs
-                        .iter()
-                        .map(|e| eval(e, &[], &child))
-                        .collect::<Result<Row>>()?,
-                ],
+                Some(exprs) => vec![simple_row(exprs, *one_snapshot, &child)?],
                 None => collect(plan, &child, None)?,
             };
             match coerce {
@@ -3026,7 +3037,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                     .collect(),
                 None => Ok(rows),
             }
-        }));
+        })));
         if let Some(a) = ae.as_ref().filter(|_| r.is_ok()) {
             let secs = ae_start.elapsed().as_secs_f64();
             if ae_instr.is_some() {
@@ -3723,14 +3734,16 @@ impl<'c, 'a> Interp<'c, 'a> {
                 expr,
                 shown,
             } => {
-                let p = self.place(target)?;
-                let ty = p.ty.clone();
-                let target_ty = if ty == DataType::Record {
-                    None
-                } else {
-                    Some(&ty)
-                };
-                let (v, vty) = self.eval_as(expr, target_ty, "PL/pgSQL assignment", shown)?;
+                // (With a subscript the assignment is one expression to PostgreSQL.)
+                self.held = (!target.subscripts.is_empty()).then_some(None);
+                let r = self.place(target).and_then(|p| {
+                    let ty = p.ty.clone();
+                    let target_ty = if ty == DataType::Record { None } else { Some(&ty) };
+                    let v = self.eval_as(expr, target_ty, "PL/pgSQL assignment", shown)?;
+                    Ok((p, v))
+                });
+                self.held = None;
+                let (p, (v, vty)) = r?;
                 self.store(&p, v, &vty)?;
             }
             StmtKind::If { branches, else_ } => {
@@ -4871,16 +4884,12 @@ impl<'c, 'a> Interp<'c, 'a> {
                         cols,
                         perms,
                         simple,
+                        one_snapshot,
                         ..
                     } => {
                         crate::sql::binder::perms::check(&perms, &child)?;
                         let rows = match simple {
-                            Some(exprs) => vec![
-                                exprs
-                                    .iter()
-                                    .map(|e| eval(e, &[], &child))
-                                    .collect::<Result<Row>>()?,
-                            ],
+                            Some(exprs) => vec![child.routine_command(|| simple_row(&exprs, one_snapshot, &child))?],
                             None => child.routine_command(|| collect(&plan, &child, None))?,
                         };
                         // (A SELECT of no columns has rows too.)
@@ -5250,6 +5259,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                 plan,
                 cols,
                 simple,
+                one_snapshot,
                 coerce,
                 perms,
                 select: true,
@@ -5261,10 +5271,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             crate::sql::binder::perms::check(&perms, &child)?;
             let backward = crate::session::cursor::scrollable(&plan);
             if let Some(exprs) = simple {
-                let row = exprs
-                    .iter()
-                    .map(|e| eval(e, &[], &child))
-                    .collect::<Result<Row>>()?;
+                let row = child.routine_command(|| simple_row(&exprs, one_snapshot, &child))?;
                 return Ok((Err(vec![row]), cols, None, sql.clone(), backward));
             }
             let (run, table) = match crate::session::cursor::keyed_plan(&plan) {
@@ -5515,6 +5522,21 @@ impl<'c, 'a> Interp<'c, 'a> {
     }
 }
 
+/// Whether expressions evaluated directly have a sub-select or a function's call beside a volatile
+/// one: all of them read by the snapshot taken as the first starts (_SPI_execute_plan's,
+/// exec_eval_simple_expr's), so none sees what another wrote. One alone takes the same itself.
+fn several_reads(exprs: &[Expr]) -> bool {
+    let mut n = 0;
+    exprs.iter().for_each(|e| e.walk(&mut |x| n += usize::from(matches!(x, Expr::Subquery(_)))));
+    n > 1 && exprs.iter().any(crate::sql::explain::expr_volatile_deep)
+}
+
+/// The row of expressions evaluated directly (`several_reads`: `one_snapshot`).
+fn simple_row(exprs: &[Expr], one_snapshot: bool, ctx: &ExecCtx) -> Result<Row> {
+    let row = || exprs.iter().map(|e| eval(e, &[], ctx)).collect();
+    if one_snapshot { ctx.statement(row) } else { row() }
+}
+
 /// A FROM-less single-level SELECT, whose expressions can be evaluated directly.
 fn simple_select(s: &pg_query::protobuf::SelectStmt) -> bool {
     s.from_clause.is_empty()
@@ -5605,6 +5627,7 @@ fn bind_simple(
         let plan = Plan::Project { input: Arc::new(Plan::One), exprs: out.clone() };
         b.perms.add_plan_locks(&plan, &b.cat, true);
     }
+    let one_snapshot = several_reads(&out);
     Ok(Some(Compiled::Query {
         plan: Arc::new(Plan::One),
         cols: outcols,
@@ -5613,6 +5636,7 @@ fn bind_simple(
         select: true,
         perms: Arc::new(b.perms.clone()),
         simple_expr,
+        one_snapshot,
         depend_update: false,
         uses_vars: b.fn_args_used,
     }))
@@ -5641,6 +5665,7 @@ fn bind_node(b: &mut Binder, node: Node, targets: Option<&[DataType]>) -> Result
             select: false,
             perms: Arc::new(Default::default()),
             simple_expr: false,
+            one_snapshot: false,
             depend_update: true,
             uses_vars: false,
         });
@@ -5681,6 +5706,7 @@ fn bind_node(b: &mut Binder, node: Node, targets: Option<&[DataType]>) -> Result
                 }
                 _ => None,
             };
+            let one_snapshot = simple.as_deref().is_some_and(several_reads);
             Ok(Compiled::Query {
                 plan: bq.plan.clone(),
                 cols: bq.cols.to_vec(),
@@ -5689,6 +5715,7 @@ fn bind_node(b: &mut Binder, node: Node, targets: Option<&[DataType]>) -> Result
                 select,
                 perms: bq.perms.clone(),
                 simple_expr: false,
+                one_snapshot,
                 depend_update: false,
                 uses_vars: b.fn_args_used,
             })

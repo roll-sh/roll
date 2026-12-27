@@ -1,0 +1,828 @@
+> SET client_min_messages = notice
+-- SET
+
+> CREATE SCHEMA a365edge
+-- CREATE SCHEMA
+
+> SET search_path = a365edge
+-- SET
+
+> CREATE TABLE no (a int)
+-- CREATE TABLE
+
+> CREATE SEQUENCE s
+-- CREATE SEQUENCE
+
+> CREATE TABLE src (id int)
+-- CREATE TABLE
+
+> INSERT INTO src VALUES (1), (2), (3)
+-- INSERT 0 3
+
+> ANALYZE src
+-- ANALYZE
+
+> CREATE FUNCTION nx() RETURNS int LANGUAGE plpgsql AS $$ DECLARE r int; BEGIN INSERT INTO no SELECT coalesce(max(a), 0) + 1 FROM no RETURNING a INTO r; RETURN r; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION rd() RETURNS int LANGUAGE sql STABLE AS $$ SELECT count(*)::int FROM no $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION rp() RETURNS int LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN (SELECT count(*) FROM no); END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION rv() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT count(*) FROM no); END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION bad() RETURNS int LANGUAGE plpgsql AS $$ BEGIN PERFORM nx(); RAISE EXCEPTION 'bad'; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION e1() RETURNS text LANGUAGE plpgsql AS $$ DECLARE v int; w int; BEGIN BEGIN v := nx() + bad() + (SELECT count(*) FROM no); EXCEPTION WHEN raise_exception THEN v := (SELECT count(*) FROM no); END; w := nx() * 100 + rd(); RETURN v || ' ' || w || ' ' || (SELECT count(*) FROM no); END $$
+-- CREATE FUNCTION
+
+> SELECT e1()
+e1:text
+0 100 1
+-- SELECT 1
+
+> CREATE FUNCTION e2() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN nx() * 100 + rd(); EXCEPTION WHEN others THEN RETURN -1; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION e3() RETURNS text LANGUAGE plpgsql AS $$ DECLARE a int; b int; BEGIN a := e2() * 1000 + (SELECT count(*) FROM no); b := (SELECT count(*) FROM no) * 1000 + e2() + rp(); RETURN a || ' ' || b; END $$
+-- CREATE FUNCTION
+
+> SELECT e3()
+e3:text
+201001 2304
+-- SELECT 1
+
+> SELECT e2(), rd(), e2(), rp()
+e2:int4 | rd:int4 | e2:int4 | rp:int4
+403 | 3 | 504 | 3
+-- SELECT 1
+
+> CREATE FUNCTION e4() RETURNS text LANGUAGE plpgsql AS $$ DECLARE v int[]; BEGIN v[nx()] := rd(); v := v || nx() || rd() || rv(); RETURN v::text || (SELECT count(*) FROM no); END $$
+-- CREATE FUNCTION
+
+> SELECT e4()
+e4:text
+[6:9]={5,7,6,7}7
+-- SELECT 1
+
+> CREATE FUNCTION e5() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r record; o text := ''; BEGIN CASE nx() - rd() WHEN 0 THEN o := 'zero'; WHEN 1 THEN o := 'one'; ELSE o := 'else'; END CASE; ASSERT nx() - rd() = 1, 'saw it'; LOOP o := o || '!'; EXIT WHEN nx() - rd() = 1; END LOOP; RETURN o; END $$
+-- CREATE FUNCTION
+
+> SELECT e5()
+e5:text
+one!
+-- SELECT 1
+
+> CREATE FUNCTION e9() RETURNS text LANGUAGE plpgsql AS $$ DECLARE v int[] := '{0}'; m int[] := '{{1,2},{3,4}}'; i int := 1; BEGIN v[rd()] := nx(); v[1] := nx() - rd(); m[1][nx() - rd()] := rd(); FOR k IN 1 .. 3 LOOP v[k] := v[k] + k; END LOOP; BEGIN v[nx()] := bad(); EXCEPTION WHEN others THEN v[2] := rd(); END; v[3] := (SELECT count(*) FROM no) - nx(); RETURN v[1:3]::text || m::text || rd(); END $$
+-- CREATE FUNCTION
+
+> SELECT e9()
+e9:text
+{2,13,-1}{{12,2},{3,4}}14
+-- SELECT 1
+
+> CREATE FUNCTION e10() RETURNS text LANGUAGE plpgsql STABLE AS $$ DECLARE v int[]; BEGIN v[1] := rv() - rd(); v[rd() - rd() + 2] := rv() - rp(); RETURN v::text; END $$
+-- CREATE FUNCTION
+
+> SELECT nx() - nx(), e10()
+?column?:int4 | e10:text
+-1 | {2,2}
+-- SELECT 1
+
+> CREATE FUNCTION e6() RETURNS SETOF int LANGUAGE plpgsql AS $$ BEGIN RETURN NEXT nx() - rd(); RETURN NEXT nx() - (SELECT count(*) FROM no); RETURN QUERY SELECT nx() - rd(); RETURN QUERY EXECUTE 'SELECT nx() - rd()'; FOR i IN nx() - rd() .. nx() - rd() LOOP RETURN NEXT i; END LOOP; END $$
+-- CREATE FUNCTION
+
+> SELECT * FROM e6()
+e6:int4
+1
+1
+1
+1
+1
+-- SELECT 5
+
+> CREATE FUNCTION e7() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.a := nx() - rd(); RETURN NEW; END $$
+-- CREATE FUNCTION
+
+> CREATE TABLE tr (a int)
+-- CREATE TABLE
+
+> CREATE TRIGGER x BEFORE INSERT ON tr FOR EACH ROW EXECUTE FUNCTION e7()
+-- CREATE TRIGGER
+
+> INSERT INTO tr VALUES (0), (0)
+-- INSERT 0 2
+
+> SELECT * FROM tr
+a:int4
+1
+1
+-- SELECT 2
+
+> CREATE FUNCTION e8() RETURNS int LANGUAGE plpgsql STABLE AS $$ DECLARE v int; BEGIN v := rv() + rd(); RETURN v; END $$
+-- CREATE FUNCTION
+
+> SELECT nx() - e8() / 2
+?column?:int4
+1
+-- SELECT 1
+
+> DO $$ DECLARE v int; BEGIN v := nx() - rd(); COMMIT; RAISE NOTICE '%', v; v := nx() - (SELECT count(*) FROM no); ROLLBACK; RAISE NOTICE '%', v; END $$
+NOTICE 00000: 1
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: 1
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> CREATE PROCEDURE p1(INOUT v int) LANGUAGE plpgsql AS $$ BEGIN v := nx() - rd(); COMMIT; v := v * 10 + nx() - rd(); END $$
+-- CREATE PROCEDURE
+
+> CALL p1(0)
+v:int4
+11
+-- CALL
+
+> BEGIN ISOLATION LEVEL REPEATABLE READ
+-- BEGIN
+
+> DO $$ DECLARE v int; BEGIN v := nx() - rd(); RAISE NOTICE '%', v; END $$
+NOTICE 00000: 1
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT count(*) FROM no
+count:int8
+28
+-- SELECT 1
+
+> CREATE FUNCTION sv(int) RETURNS SETOF bigint LANGUAGE plpgsql AS $$ BEGIN RETURN NEXT nextval('s'); END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION s2(int) RETURNS SETOF bigint LANGUAGE plpgsql AS $$ BEGIN RETURN NEXT nextval('s'); RETURN NEXT nextval('s'); END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION im(int) RETURNS SETOF int LANGUAGE sql IMMUTABLE AS $$ SELECT generate_series(1, $1) $$
+-- CREATE FUNCTION
+
+> CREATE TABLE d (id int, a bigint, b bigint)
+-- CREATE TABLE
+
+> INSERT INTO d SELECT id, sv(1), sv(1) FROM src RETURNING *
+id:int4 | a:int8 | b:int8
+1 | 1 | 2
+2 | 3 | 4
+3 | 5 | 6
+-- INSERT 0 3
+
+> INSERT INTO d VALUES (9) RETURNING sv(1), sv(1)
+ERROR 0A000: set-returning functions are not allowed in RETURNING (at 36)
+
+> UPDATE d SET a = 1 RETURNING sv(1), sv(1)
+ERROR 0A000: set-returning functions are not allowed in RETURNING (at 30)
+
+> INSERT INTO d SELECT sv(1), sv(1), sv(1) RETURNING id, a, b
+id:int4 | a:int8 | b:int8
+7 | 8 | 9
+-- INSERT 0 1
+
+> DELETE FROM d WHERE id = 9 RETURNING id
+id:int4
+-- DELETE 0
+
+> ALTER SEQUENCE s RESTART
+-- ALTER SEQUENCE
+
+> SELECT s2(1), s2(1) FROM src LIMIT 3
+s2:int8 | s2:int8
+1 | 3
+2 | 4
+5 | 7
+-- SELECT 3
+
+> SELECT s2(1), sv(1) FROM src OFFSET 2
+s2:int8 | sv:int8
+12 | 14
+13 | NULL
+15 | 17
+16 | NULL
+-- SELECT 4
+
+> SELECT s2(1), s2(1) FROM src ORDER BY 2 DESC
+s2:int8 | s2:int8
+27 | 29
+26 | 28
+23 | 25
+22 | 24
+19 | 21
+18 | 20
+-- SELECT 6
+
+> SELECT s2(1), s2(1) FROM src ORDER BY 1, 2
+s2:int8 | s2:int8
+30 | 32
+31 | 33
+34 | 36
+35 | 37
+38 | 40
+39 | 41
+-- SELECT 6
+
+> SELECT s2(1), s2(1) FROM src ORDER BY s2(1) DESC LIMIT 2
+s2:int8 | s2:int8
+51 | 53
+50 | 52
+-- SELECT 2
+
+> SELECT s2(1) AS a, s2(1) AS b FROM src ORDER BY b
+a:int8 | b:int8
+54 | 56
+55 | 57
+58 | 60
+59 | 61
+62 | 64
+63 | 65
+-- SELECT 6
+
+> SELECT id, sv(1), sv(1) FROM src ORDER BY id DESC, sv(1)
+id:int4 | sv:int8 | sv:int8
+3 | 70 | 71
+2 | 68 | 69
+1 | 66 | 67
+-- SELECT 3
+
+> SELECT DISTINCT s2(1), s2(1) FROM src WHERE id = 1
+s2:int8 | s2:int8
+72 | 74
+73 | 75
+-- SELECT 2
+
+> SELECT DISTINCT ON (1) s2(1), s2(1) FROM src WHERE id = 1 ORDER BY 1, 2 DESC
+s2:int8 | s2:int8
+76 | 78
+77 | 79
+-- SELECT 2
+
+> SELECT DISTINCT ON (s2(1)) s2(1), s2(1) FROM src WHERE id = 1
+s2:int8 | s2:int8
+80 | 82
+81 | 83
+-- SELECT 2
+
+> ALTER SEQUENCE s RESTART
+-- ALTER SEQUENCE
+
+> SELECT s2(1), count(*) FROM src GROUP BY s2(1) ORDER BY 1
+s2:int8 | count:int8
+1 | 1
+2 | 1
+3 | 1
+4 | 1
+5 | 1
+6 | 1
+-- SELECT 6
+
+> SELECT s2(1), s2(1), count(*) FROM src GROUP BY s2(1) ORDER BY 1
+s2:int8 | s2:int8 | count:int8
+7 | 7 | 1
+8 | 8 | 1
+9 | 9 | 1
+10 | 10 | 1
+11 | 11 | 1
+12 | 12 | 1
+-- SELECT 6
+
+> SELECT s2(1), sum(id) FROM src GROUP BY id ORDER BY id
+s2:int8 | sum:int8
+13 | 1
+14 | 1
+15 | 2
+16 | 2
+17 | 3
+18 | 3
+-- SELECT 6
+
+> SELECT sv(id), sv(id), id FROM src GROUP BY id ORDER BY id
+sv:int8 | sv:int8 | id:int4
+19 | 20 | 1
+21 | 22 | 2
+23 | 24 | 3
+-- SELECT 3
+
+> SELECT sv(1), sv(1), max(id) FROM src
+sv:int8 | sv:int8 | max:int4
+25 | 26 | 3
+-- SELECT 1
+
+> ALTER SEQUENCE s RESTART
+-- ALTER SEQUENCE
+
+> SELECT im(sv(1)::int), im(sv(1)::int)
+im:int4 | im:int4
+1 | 1
+-- SELECT 1
+
+> SELECT im(2), im(2), im(3)
+im:int4 | im:int4 | im:int4
+1 | 1 | 1
+2 | 2 | 2
+NULL | NULL | 3
+-- SELECT 3
+
+> SELECT sv(1), sv(1) + 0, sv(1)
+sv:int8 | ?column?:int8 | sv:int8
+2 | 2 | 2
+-- SELECT 1
+
+> SELECT sv(1), CASE WHEN true THEN 1 END, sv(1)
+sv:int8 | case:int4 | sv:int8
+3 | 1 | 4
+-- SELECT 1
+
+> SELECT (sv(1)), sv(1), ARRAY[1, 2]
+sv:int8 | sv:int8 | array:int4[]
+5 | 6 | {1,2}
+-- SELECT 1
+
+> SELECT abs(sv(1)), sv(1), sv(2)
+abs:int8 | sv:int8 | sv:int8
+7 | 7 | 8
+-- SELECT 1
+
+> SELECT sv(1)::text, sv(1), sv(1)
+sv:text | sv:int8 | sv:int8
+9 | 9 | 9
+-- SELECT 1
+
+> SELECT sv(1)::bigint, sv(1)
+sv:int8 | sv:int8
+10 | 11
+-- SELECT 1
+
+> SELECT sv(im(2)), sv(im(2))
+sv:int8 | sv:int8
+12 | 13
+14 | 15
+-- SELECT 2
+
+> SELECT im(2), sv(im(2)), im(2), sv(im(2))
+im:int4 | sv:int8 | im:int4 | sv:int8
+1 | 16 | 1 | 17
+2 | 18 | 2 | 19
+-- SELECT 2
+
+> SELECT sv(im(2)), sv(im(2)) FROM src ORDER BY sv(im(2)), sv(1)
+sv:int8 | sv:int8
+21 | 22
+23 | 24
+26 | 27
+28 | 29
+31 | 32
+33 | 34
+-- SELECT 6
+
+> SELECT im(im(2)), im(im(2)), im(2)
+im:int4 | im:int4 | im:int4
+1 | 1 | 1
+1 | 1 | 2
+2 | 2 | 2
+-- SELECT 3
+
+> SELECT sv(1) AS a, sv(1) AS a, * FROM src
+a:int8 | a:int8 | id:int4
+35 | 36 | 1
+37 | 38 | 2
+39 | 40 | 3
+-- SELECT 3
+
+> SELECT q.x, q.y FROM (SELECT sv(1) x, sv(1) y) q
+x:int8 | y:int8
+41 | 42
+-- SELECT 1
+
+> SELECT q.x FROM (SELECT sv(1) x, sv(1) y) q
+x:int8
+43
+-- SELECT 1
+
+> SELECT nextval('s')
+nextval:int8
+45
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT sv(1), sv(1) FROM src) q
+count:int8
+3
+-- SELECT 1
+
+> SELECT nextval('s')
+nextval:int8
+52
+-- SELECT 1
+
+> ALTER SEQUENCE s RESTART
+-- ALTER SEQUENCE
+
+> WITH w AS (SELECT sv(1) x, sv(1) y FROM src) SELECT * FROM w
+x:int8 | y:int8
+1 | 2
+3 | 4
+5 | 6
+-- SELECT 3
+
+> WITH w AS MATERIALIZED (SELECT sv(1) x, sv(1) y) SELECT w.*, w2.* FROM w, w w2
+x:int8 | y:int8 | x:int8 | y:int8
+7 | 8 | 7 | 8
+-- SELECT 1
+
+> SELECT ARRAY(SELECT sv(1) FROM src), ARRAY(SELECT sv(1) FROM src)
+array:int8[] | array:int8[]
+{9,10,11} | {12,13,14}
+-- SELECT 1
+
+> SELECT id, (SELECT x + y FROM (SELECT sv(1) x, sv(1) y) q WHERE id > 0) FROM src
+id:int4 | ?column?:int8
+1 | 31
+2 | 35
+3 | 39
+-- SELECT 3
+
+> SELECT sv(1), sv(1) UNION SELECT sv(1), sv(1) ORDER BY 1
+sv:int8 | sv:int8
+21 | 22
+23 | 24
+-- SELECT 2
+
+> SELECT sv(1), sv(1) FROM src WHERE id IN (SELECT sv(1) - sv(1) + 1)
+sv:int8 | sv:int8
+26 | 27
+-- SELECT 1
+
+> SELECT sv(1), sv(1), row_number() OVER (ORDER BY id DESC) FROM src
+sv:int8 | sv:int8 | row_number:int8
+28 | 29 | 1
+30 | 31 | 2
+32 | 33 | 3
+-- SELECT 3
+
+> SELECT sv(1), sv(1), sum(id) OVER (ORDER BY id) FROM src ORDER BY id DESC LIMIT 2
+sv:int8 | sv:int8 | sum:int8
+34 | 35 | 6
+36 | 37 | 3
+-- SELECT 2
+
+> CREATE VIEW vw AS SELECT sv(1) a, sv(1) b FROM src
+-- CREATE VIEW
+
+> SELECT * FROM vw
+a:int8 | b:int8
+38 | 39
+40 | 41
+42 | 43
+-- SELECT 3
+
+> SELECT b FROM vw
+b:int8
+45
+47
+49
+-- SELECT 3
+
+> SELECT pg_get_viewdef('vw')
+pg_get_viewdef:text
+ SELECT sv(1) AS a,
+    sv(1) AS b
+   FROM src;
+-- SELECT 1
+
+> PREPARE p AS SELECT sv(1), sv(1), s2($1), s2($1) FROM src WHERE id < 3
+-- PREPARE
+
+> EXECUTE p(1)
+sv:int8 | sv:int8 | s2:int8 | s2:int8
+50 | 51 | 52 | 54
+56 | 57 | 58 | 60
+NULL | NULL | 53 | 55
+NULL | NULL | 59 | 61
+-- SELECT 4
+
+> EXECUTE p(2)
+sv:int8 | sv:int8 | s2:int8 | s2:int8
+62 | 63 | 64 | 66
+68 | 69 | 70 | 72
+NULL | NULL | 65 | 67
+NULL | NULL | 71 | 73
+-- SELECT 4
+
+> CREATE TABLE ct AS SELECT sv(1) a, sv(1) b
+-- SELECT 1
+
+> SELECT * FROM ct
+a:int8 | b:int8
+74 | 75
+-- SELECT 1
+
+> SELECT * FROM src, LATERAL (SELECT sv(id), sv(id)) q(a, b)
+id:int4 | a:int8 | b:int8
+1 | 76 | 77
+2 | 78 | 79
+3 | 80 | 81
+-- SELECT 3
+
+> SELECT nextval('s')
+nextval:int8
+82
+-- SELECT 1
+
+> SELECT unnest(ARRAY[1, 2]), unnest(ARRAY[1, 2]), unnest(ARRAY[3, 4, 5])
+unnest:int4 | unnest:int4 | unnest:int4
+1 | 1 | 3
+2 | 2 | 4
+NULL | NULL | 5
+-- SELECT 3
+
+> SELECT json_each('{"a": 1, "b": 2}'), json_each('{"a": 1, "b": 2}')
+json_each:record | json_each:record
+(a,1) | (a,1)
+(b,2) | (b,2)
+-- SELECT 2
+
+> SELECT (json_each('{"a": 1}')).*, (json_each('{"a": 1}')).*
+key:text | value:json | key:text | value:json
+a | 1 | a | 1
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF, VERBOSE) SELECT sv(1), sv(1), id FROM src ORDER BY id
+QUERY PLAN:text
+ProjectSet
+  Output: sv(1), sv(1), id
+  ->  Sort
+        Output: id
+        Sort Key: src.id
+        ->  Seq Scan on a365edge.src
+              Output: id
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF, VERBOSE) SELECT im(2), im(2) FROM src ORDER BY 1
+QUERY PLAN:text
+Sort
+  Output: (im(2)), (im(2))
+  Sort Key: (im(2))
+  ->  ProjectSet
+        Output: im(2), im(2)
+        ->  Seq Scan on a365edge.src
+              Output: id
+-- EXPLAIN
+
+> EXPLAIN SELECT im(2), im(2) FROM src
+QUERY PLAN:text
+ProjectSet  (cost=0.00..17.54 rows=3000 width=8)
+  ->  Seq Scan on src  (cost=0.00..1.03 rows=3 width=0)
+-- EXPLAIN
+
+> ALTER SEQUENCE s RESTART
+-- ALTER SEQUENCE
+
+> CREATE TABLE lg (n serial, x text)
+-- CREATE TABLE
+
+> CREATE FUNCTION nv(k int) RETURNS SETOF int LANGUAGE plpgsql AS $$ BEGIN INSERT INTO lg (x) VALUES (k); RETURN NEXT nextval('s'); END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION fv(k int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN INSERT INTO lg (x) VALUES ('f' || k); RETURN nextval('s'); END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION ran() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r text; BEGIN SELECT string_agg(x, ' ' ORDER BY n) INTO r FROM lg; TRUNCATE lg; PERFORM setval('s', 1); RETURN r; END $$
+-- CREATE FUNCTION
+
+> SELECT ran()
+ran:text
+NULL
+-- SELECT 1
+
+> SELECT nv(1), nv(1)
+nv:int4 | nv:int4
+2 | 3
+-- SELECT 1
+
+> SELECT ran()
+ran:text
+1 1
+-- SELECT 1
+
+> SELECT nv(1), generate_series(1,2), nv(1)
+nv:int4 | generate_series:int4 | nv:int4
+2 | 1 | 3
+NULL | 2 | NULL
+-- SELECT 2
+
+> SELECT ran()
+ran:text
+1 1
+-- SELECT 1
+
+> SELECT nv(1), nv(nv(9)), nv(1)
+nv:int4 | nv:int4 | nv:int4
+2 | 4 | 2
+-- SELECT 1
+
+> SELECT ran()
+ran:text
+1 9 3
+-- SELECT 1
+
+> SELECT nv(1), nv(1), generate_series(1,nv(9))
+nv:int4 | nv:int4 | generate_series:int4
+2 | 2 | 1
+2 | 2 | 2
+2 | 2 | 3
+-- SELECT 3
+
+> SELECT ran()
+ran:text
+1 9
+-- SELECT 1
+
+> SELECT nv(nv(9)), nv(nv(9))
+nv:int4 | nv:int4
+3 | 4
+-- SELECT 1
+
+> SELECT ran()
+ran:text
+9 2 2
+-- SELECT 1
+
+> SELECT nv(nv(9)), nv(nv(9)), nv(1), nv(1)
+nv:int4 | nv:int4 | nv:int4 | nv:int4
+4 | 5 | 3 | 3
+-- SELECT 1
+
+> SELECT ran()
+ran:text
+9 1 2 2
+-- SELECT 1
+
+> SELECT nv(9), nv(nv(9)), nv(9)
+nv:int4 | nv:int4 | nv:int4
+2 | 3 | 2
+-- SELECT 1
+
+> SELECT ran()
+ran:text
+9 2
+-- SELECT 1
+
+> SELECT nv(nv(nv(9))), nv(nv(8)), nv(nv(8)), nv(1), nv(1)
+nv:int4 | nv:int4 | nv:int4 | nv:int4 | nv:int4
+7 | 6 | 6 | 4 | 4
+-- SELECT 1
+
+> SELECT ran()
+ran:text
+9 8 1 2 3 5
+-- SELECT 1
+
+> SELECT generate_series(1,fv(1)), nv(nv(9))
+generate_series:int4 | nv:int4
+1 | 4
+2 | 5
+-- SELECT 2
+
+> SELECT ran()
+ran:text
+f1 9 3
+-- SELECT 1
+
+> SELECT nv(nv(9)), generate_series(1,fv(1))
+nv:int4 | generate_series:int4
+4 | 1
+5 | 2
+6 | 3
+-- SELECT 3
+
+> SELECT ran()
+ran:text
+9 f1 2
+-- SELECT 1
+
+> SELECT nv(1), nv(2), nv(nv(9))
+nv:int4 | nv:int4 | nv:int4
+2 | 3 | 5
+-- SELECT 1
+
+> SELECT ran()
+ran:text
+1 2 9 4
+-- SELECT 1
+
+> SELECT nv(1), nv(1), generate_series(1,(SELECT 2))
+nv:int4 | nv:int4 | generate_series:int4
+2 | 3 | 1
+NULL | NULL | 2
+-- SELECT 2
+
+> SELECT ran()
+ran:text
+1 1
+-- SELECT 1
+
+> SELECT nv(1), nv(1), unnest(ARRAY(SELECT nv(9)))
+nv:int4 | nv:int4 | unnest:int4
+2 | 3 | 4
+-- SELECT 1
+
+> SELECT ran()
+ran:text
+1 1 9
+-- SELECT 1
+
+> SELECT nv(1), nv(1) ORDER BY nv(nv(9))
+nv:int4 | nv:int4
+2 | 2
+-- SELECT 1
+
+> SELECT ran()
+ran:text
+1 9 3
+-- SELECT 1
+
+> SELECT nv(1), nv(1) ORDER BY nv(1)
+nv:int4 | nv:int4
+2 | 3
+-- SELECT 1
+
+> SELECT ran()
+ran:text
+1 1
+-- SELECT 1
+
+> SELECT nv(1), nv(1) ORDER BY nv(2)
+nv:int4 | nv:int4
+2 | 3
+-- SELECT 1
+
+> SELECT ran()
+ran:text
+1 1 2
+-- SELECT 1
+
+> SELECT nv(im(2)), nv(1), im(2), nv(1)
+nv:int4 | nv:int4 | im:int4 | nv:int4
+3 | 2 | 1 | 2
+4 | NULL | 2 | NULL
+-- SELECT 2
+
+> SELECT ran()
+ran:text
+1 1 2
+-- SELECT 1
+
+> SELECT nv(1), nv(nv(9)), nv(nv(9)), nv(1) FROM src
+nv:int4 | nv:int4 | nv:int4 | nv:int4
+10 | 12 | 13 | 10
+2 | 4 | 5 | 2
+6 | 8 | 9 | 6
+-- SELECT 3
+
+> SELECT ran()
+ran:text
+1 9 3 3 1 9 7 7 1 9 11 11
+-- SELECT 1
+
+> SELECT DISTINCT ON (nv(1)) nv(nv(9)), nv(1), nv(1) FROM src ORDER BY nv(1)
+nv:int4 | nv:int4 | nv:int4
+4 | 3 | 3
+7 | 6 | 6
+10 | 9 | 9
+-- SELECT 3
+
+> SELECT ran()
+ran:text
+9 1 2 9 1 5 9 1 8
+-- SELECT 1
+
+> SELECT nv(nv(9)), nv(nv(9)), id FROM src ORDER BY id DESC, nv(2)
+nv:int4 | nv:int4 | id:int4
+12 | 13 | 3
+8 | 9 | 2
+4 | 5 | 1
+-- SELECT 3
+
+> SELECT ran()
+ran:text
+9 2 2 2 9 2 6 6 9 2 10 10
+-- SELECT 1
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365edge CASCADE
+-- DROP SCHEMA
+

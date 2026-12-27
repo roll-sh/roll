@@ -1,0 +1,426 @@
+> CREATE SCHEMA a365snap
+-- CREATE SCHEMA
+
+> SET search_path = a365snap
+-- SET
+
+> SET client_min_messages = notice
+-- SET
+
+> CREATE TABLE no (a int)
+-- CREATE TABLE
+
+> CREATE SEQUENCE s
+-- CREATE SEQUENCE
+
+> CREATE TABLE src (id int)
+-- CREATE TABLE
+
+> INSERT INTO src VALUES (1), (2)
+-- INSERT 0 2
+
+> ANALYZE src
+-- ANALYZE
+
+> CREATE FUNCTION nx() RETURNS int LANGUAGE plpgsql AS $$ DECLARE r int; BEGIN INSERT INTO no SELECT coalesce(max(a), 0) + 1 FROM no RETURNING a INTO r; RETURN r; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION nq() RETURNS int LANGUAGE sql AS $$ INSERT INTO no SELECT coalesce(max(a), 0) + 1 FROM no RETURNING a $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION rd() RETURNS int LANGUAGE sql STABLE AS $$ SELECT count(*)::int FROM no $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION rp() RETURNS int LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN (SELECT count(*) FROM no); END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION rv() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT count(*) FROM no); END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION assign() RETURNS text LANGUAGE plpgsql AS $$ DECLARE v int; w int; BEGIN v := nx() + (SELECT count(*) FROM no) * 100; w := (SELECT count(*) FROM no) * 100 + nq(); RETURN v || ' ' || w; END $$
+-- CREATE FUNCTION
+
+> SELECT assign()
+assign:text
+1 102
+-- SELECT 1
+
+> SELECT assign()
+assign:text
+203 304
+-- SELECT 1
+
+> CREATE FUNCTION calls() RETURNS text LANGUAGE plpgsql AS $$ DECLARE v int; w int; x int; BEGIN v := nx() + rd() * 100; w := nx() + rp() * 100; x := nx() + rv() * 100; RETURN v || ' ' || w || ' ' || x; END $$
+-- CREATE FUNCTION
+
+> SELECT calls()
+calls:text
+405 506 707
+-- SELECT 1
+
+> CREATE FUNCTION into_() RETURNS text LANGUAGE plpgsql AS $$ DECLARE v int; w int; BEGIN SELECT nx() + (SELECT count(*) FROM no) * 100, (SELECT count(*) FROM no) INTO v, w; RETURN v || ' ' || w; END $$
+-- CREATE FUNCTION
+
+> SELECT into_()
+into_:text
+708 7
+-- SELECT 1
+
+> CREATE FUNCTION ret() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN nx() + (SELECT count(*) FROM no) * 100; END $$
+-- CREATE FUNCTION
+
+> SELECT ret()
+ret:int4
+809
+-- SELECT 1
+
+> CREATE FUNCTION cond() RETURNS text LANGUAGE plpgsql AS $$ DECLARE n int := (SELECT count(*) FROM no); BEGIN IF nx() > 0 AND (SELECT count(*) FROM no) = n THEN RETURN 'as it began'; END IF; RETURN 'what the call wrote'; END $$
+-- CREATE FUNCTION
+
+> SELECT cond()
+cond:text
+as it began
+-- SELECT 1
+
+> CREATE FUNCTION raised() RETURNS void LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE '% %', nx(), (SELECT count(*) FROM no); PERFORM nx() + (SELECT count(*) FROM no); RAISE NOTICE '%', nx() || ' of ' || (SELECT count(*) FROM no); END $$
+-- CREATE FUNCTION
+
+> SELECT raised()
+NOTICE 00000: 11 11
+CONTEXT: PL/pgSQL function raised() line 1 at RAISE
+NOTICE 00000: 13 of 12
+CONTEXT: PL/pgSQL function raised() line 1 at RAISE
+raised:void
+
+-- SELECT 1
+
+> CREATE FUNCTION loops() RETURNS text LANGUAGE plpgsql AS $$ DECLARE o text := ''; i int := 0; BEGIN WHILE nx() > 0 AND (SELECT count(*) FROM no) < 14 LOOP i := i + 1; o := o || ' ' || (SELECT count(*) FROM no); END LOOP; FOR k IN 1 .. nx() - (SELECT count(*) FROM no) LOOP o := o || ' k' || k; END LOOP; RETURN i || o; END $$
+-- CREATE FUNCTION
+
+> SELECT loops()
+loops:text
+1 14 k1
+-- SELECT 1
+
+> CREATE FUNCTION arrs() RETURNS text LANGUAGE plpgsql AS $$ DECLARE a int[]; r record; BEGIN a := ARRAY[nx(), (SELECT count(*) FROM no), nx(), (SELECT count(*) FROM no)]; a[1] := nx() - (SELECT count(*) FROM no); SELECT nx() AS x, (SELECT count(*) FROM no) AS y INTO r; RETURN a::text || r::text; END $$
+-- CREATE FUNCTION
+
+> SELECT arrs()
+arrs:text
+{1,16,18,16}(20,19)
+-- SELECT 1
+
+> CREATE FUNCTION stab() RETURNS text LANGUAGE plpgsql STABLE AS $$ DECLARE v int; BEGIN v := nx() + (SELECT count(*) FROM no) * 100; RETURN v; END $$
+-- CREATE FUNCTION
+
+> SELECT stab()
+stab:text
+2021
+-- SELECT 1
+
+> CREATE FUNCTION caught() RETURNS text LANGUAGE plpgsql AS $$ DECLARE v int; BEGIN BEGIN v := nx() + 1 / (SELECT count(*) - count(*) FROM no); EXCEPTION WHEN division_by_zero THEN NULL; END; v := nx() - (SELECT count(*) FROM no); RETURN v; END $$
+-- CREATE FUNCTION
+
+> SELECT caught()
+caught:text
+1
+-- SELECT 1
+
+> CREATE FUNCTION exec_() RETURNS text LANGUAGE plpgsql AS $$ DECLARE v int; BEGIN EXECUTE 'SELECT nx() - (SELECT count(*) FROM no)' INTO v; RETURN v; END $$
+-- CREATE FUNCTION
+
+> SELECT exec_()
+exec_:text
+1
+-- SELECT 1
+
+> SELECT nx() - (SELECT count(*) FROM no) AS plain
+plain:int8
+1
+-- SELECT 1
+
+> CREATE FUNCTION curs() RETURNS text LANGUAGE plpgsql AS $$ DECLARE c refcursor; d CURSOR FOR SELECT nx() - (SELECT count(*) FROM no); v int; w int; BEGIN OPEN c FOR EXECUTE 'SELECT nx() - (SELECT count(*) FROM no)'; FETCH c INTO v; OPEN d; FETCH d INTO w; FOR r IN EXECUTE 'SELECT nx() - (SELECT count(*) FROM no) AS x' LOOP w := w * 10 + r.x; END LOOP; RETURN v || ' ' || w; END $$
+ERROR 42804: loop variable of loop over rows must be a record variable or list of scalar variables (at 261)
+
+> SELECT curs()
+ERROR 42883: function curs() does not exist (at 8)
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+
+> CREATE FUNCTION sv(int) RETURNS SETOF bigint LANGUAGE plpgsql AS $$ BEGIN RETURN NEXT nextval('s'); END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION st(int) RETURNS SETOF bigint LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN NEXT nextval('s'); END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION sq(int) RETURNS SETOF bigint LANGUAGE sql AS $$ SELECT nextval('s') $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION fv(int) RETURNS bigint LANGUAGE plpgsql AS $$ BEGIN RETURN nextval('s'); END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION fs(int) RETURNS bigint LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN nextval('s'); END $$
+-- CREATE FUNCTION
+
+> SELECT sv(1), sv(1)
+sv:int8 | sv:int8
+1 | 2
+-- SELECT 1
+
+> SELECT st(1), st(1)
+st:int8 | st:int8
+3 | 4
+-- SELECT 1
+
+> SELECT sq(1), sq(1)
+sq:int8 | sq:int8
+5 | 6
+-- SELECT 1
+
+> SELECT sv(1), sv(1), sv(1)
+sv:int8 | sv:int8 | sv:int8
+7 | 8 | 9
+-- SELECT 1
+
+> SELECT sv(1), sv(2), sv(1)
+sv:int8 | sv:int8 | sv:int8
+10 | 11 | 12
+-- SELECT 1
+
+> SELECT sv(1), sv(1), sv(2)
+sv:int8 | sv:int8 | sv:int8
+13 | 14 | 15
+-- SELECT 1
+
+> SELECT sv(2), sv(1), sv(1), sv(2), sv(3) FROM src ORDER BY sv(4), sv(1)
+sv:int8 | sv:int8 | sv:int8 | sv:int8 | sv:int8
+16 | 17 | 18 | 19 | 20
+22 | 23 | 24 | 25 | 26
+-- SELECT 2
+
+> SELECT DISTINCT ON (sv(1)) sv(2), sv(1), sv(1) FROM src ORDER BY sv(1)
+sv:int8 | sv:int8 | sv:int8
+28 | 29 | 30
+31 | 32 | 33
+-- SELECT 2
+
+> SELECT sv(1), sv(1), count(*) OVER (), sv(2) FROM src
+sv:int8 | sv:int8 | count:int8 | sv:int8
+34 | 35 | 2 | 36
+37 | 38 | 2 | 39
+-- SELECT 2
+
+> SELECT sv(1) + 100, sv(1) + 200
+?column?:int8 | ?column?:int8
+140 | 240
+-- SELECT 1
+
+> SELECT sv(1), sv(1) + 200
+sv:int8 | ?column?:int8
+41 | 241
+-- SELECT 1
+
+> SELECT sv(1) + 100, sv(1)
+?column?:int8 | sv:int8
+142 | 42
+-- SELECT 1
+
+> SELECT sv(1), sv(1), sv(1) + 200
+sv:int8 | sv:int8 | ?column?:int8
+43 | 43 | 243
+-- SELECT 1
+
+> SELECT st(1) + 100, st(1) + 200
+?column?:int8 | ?column?:int8
+144 | 244
+-- SELECT 1
+
+> SELECT sv(1), sv(1), generate_series(1, 2) + 0
+sv:int8 | sv:int8 | ?column?:int4
+45 | 45 | 1
+NULL | NULL | 2
+-- SELECT 2
+
+> SELECT sv(1), sv(1) FROM src
+sv:int8 | sv:int8
+46 | 47
+48 | 49
+-- SELECT 2
+
+> SELECT sv(id), sv(id) FROM src ORDER BY 1
+sv:int8 | sv:int8
+50 | 51
+52 | 53
+-- SELECT 2
+
+> SELECT sv(1), sv(1) FROM src ORDER BY id DESC
+sv:int8 | sv:int8
+54 | 55
+56 | 57
+-- SELECT 2
+
+> SELECT id FROM src ORDER BY sv(1), sv(1)
+id:int4
+1
+2
+-- SELECT 2
+
+> SELECT nextval('s')
+nextval:int8
+60
+-- SELECT 1
+
+> SELECT sv(1), sv(1) FROM src ORDER BY sv(1)
+sv:int8 | sv:int8
+61 | 62
+63 | 64
+-- SELECT 2
+
+> SELECT sv(1), sv(1) FROM src ORDER BY sv(1) + 0
+sv:int8 | sv:int8
+65 | 65
+66 | 66
+-- SELECT 2
+
+> SELECT sv(1), sv(1) FROM src LIMIT 1
+sv:int8 | sv:int8
+67 | 68
+-- SELECT 1
+
+> SELECT nextval('s')
+nextval:int8
+69
+-- SELECT 1
+
+> SELECT DISTINCT sv(1), sv(1) FROM src ORDER BY 1
+sv:int8 | sv:int8
+70 | 71
+72 | 73
+-- SELECT 2
+
+> SELECT sv(1), count(*) FROM src GROUP BY 1 ORDER BY 1
+sv:int8 | count:int8
+74 | 1
+75 | 1
+-- SELECT 2
+
+> SELECT sv(1), sv(1), count(*) FROM src GROUP BY 1 ORDER BY 1
+sv:int8 | sv:int8 | count:int8
+76 | 76 | 1
+77 | 77 | 1
+-- SELECT 2
+
+> SELECT generate_series(1, 2), generate_series(1, 2)
+generate_series:int4 | generate_series:int4
+1 | 1
+2 | 2
+-- SELECT 2
+
+> SELECT * FROM ROWS FROM (sv(1), sv(1)) q
+sv:int8 | sv:int8
+78 | 79
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT sv(1), sv(1) FROM src) q
+count:int8
+2
+-- SELECT 1
+
+> SELECT nextval('s')
+nextval:int8
+84
+-- SELECT 1
+
+> SELECT sv(1), sv(1), sum(id) OVER () FROM src
+sv:int8 | sv:int8 | sum:int8
+85 | 86 | 3
+87 | 88 | 3
+-- SELECT 2
+
+> SELECT sv(1), sv(1) UNION ALL SELECT sv(1), sv(1)
+sv:int8 | sv:int8
+89 | 90
+91 | 92
+-- SELECT 2
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT sv(1), sv(1), sv(2) FROM src
+QUERY PLAN:text
+ProjectSet
+  Output: sv(1), sv(1), sv(2)
+  ->  Seq Scan on a365snap.src
+        Output: id
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT sv(1), sv(1) + 200, sv(1) FROM src
+QUERY PLAN:text
+Result
+  Output: (sv(1)), ((sv(1)) + 200), (sv(1))
+  ->  ProjectSet
+        Output: sv(1)
+        ->  Seq Scan on a365snap.src
+              Output: id
+-- EXPLAIN
+
+> SELECT setval('s', 100, false)
+setval:int8
+100
+-- SELECT 1
+
+> SELECT fv(1), fv(1) FROM src
+fv:int8 | fv:int8
+100 | 101
+102 | 103
+-- SELECT 2
+
+> SELECT count(fv(1)), sum(fv(1)), sum(fv(1)) FROM src
+count:int8 | sum:numeric | sum:numeric
+2 | 213 | 215
+-- SELECT 1
+
+> SELECT sum(fv(1)), sum(fv(1)) + 1000 FROM src
+sum:numeric | ?column?:numeric
+222 | 1224
+-- SELECT 1
+
+> SELECT nextval('s')
+nextval:int8
+114
+-- SELECT 1
+
+> SELECT sum(fs(1)), sum(fs(1)) FROM src
+sum:numeric | sum:numeric
+231 | 231
+-- SELECT 1
+
+> SELECT nextval('s')
+nextval:int8
+117
+-- SELECT 1
+
+> SELECT fv(1), count(*) FROM src GROUP BY fv(1), fv(1) ORDER BY 1
+fv:int8 | count:int8
+118 | 1
+119 | 1
+-- SELECT 2
+
+> SELECT nextval('s')
+nextval:int8
+120
+-- SELECT 1
+
+> SELECT id FROM src ORDER BY fv(1), fv(1)
+id:int4
+1
+2
+-- SELECT 2
+
+> SELECT nextval('s')
+nextval:int8
+123
+-- SELECT 1
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365snap CASCADE
+-- DROP SCHEMA
+
