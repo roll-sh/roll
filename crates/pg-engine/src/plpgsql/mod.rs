@@ -1097,6 +1097,7 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
         // the search path an earlier one may have set; and again (`perms::locked`), if a lock it
         // takes lets in what changed its relations.
         let again = Cell::new(false);
+        let mut rounds = crate::sql::binder::perms::Rounds::default();
         let r = loop {
             again.set(false);
             let resynced = (caller.path_stale() || caller.names_stale()).then(|| caller.resynced());
@@ -1256,6 +1257,7 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
             if !again.get() {
                 break r;
             }
+            rounds.again(caller)?;
         };
         if let Some(rows) = r? {
             result = Some(rows);
@@ -2504,6 +2506,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         targets: Option<&[DataType]>,
     ) -> Result<Rc<Compiled>> {
         // GetCachedPlan: its relations are locked, then the plan is looked at again.
+        let mut rounds = crate::sql::binder::perms::Rounds::default();
         loop {
             let (c, custom) = self.compile_plan(e, stmt, targets)?;
             if let Compiled::Query { perms, .. } = &*c
@@ -2512,6 +2515,10 @@ impl<'c, 'a> Interp<'c, 'a> {
                 // (An execution counts one plan, the one it runs: `Session::planned_again`.)
                 if let Some(cost) = custom {
                     self.with_plans(e.id, |p| (p.custom, p.custom_cost) = (p.custom - 1, cost));
+                }
+                if rounds.again(&self.cx())? {
+                    PLANS.with(|p| p.borrow_mut().clear());
+                    FN_PLANS.with(|p| p.borrow_mut().clear());
                 }
                 continue;
             }
