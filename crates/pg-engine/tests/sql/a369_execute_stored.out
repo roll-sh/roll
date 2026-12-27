@@ -1,0 +1,497 @@
+> create role a369e_ow
+-- CREATE ROLE
+
+> create role a369e_wr
+-- CREATE ROLE
+
+> create role a369e_cr
+-- CREATE ROLE
+
+> create schema a369e_s authorization a369e_ow
+-- CREATE SCHEMA
+
+> grant usage on schema a369e_s to a369e_wr, a369e_cr
+-- GRANT
+
+> grant create on schema public to a369e_ow
+-- GRANT
+
+> set role a369e_ow
+-- SET
+
+> create function a369e_s.f(int) returns int language plpgsql immutable as 'begin return $1; end'
+-- CREATE FUNCTION
+
+> create function a369e_s.d() returns int language sql stable as 'select 1'
+-- CREATE FUNCTION
+
+> create type a369e_s.k as enum ('a')
+-- CREATE TYPE
+
+> create table a369e_s.chk(i int check (a369e_s.f(i) > 0), z int)
+-- CREATE TABLE
+
+> create table a369e_s.def(i int, d int default a369e_s.d())
+-- CREATE TABLE
+
+> create table a369e_s.ix(i int, z int)
+-- CREATE TABLE
+
+> create index on a369e_s.ix (a369e_s.f(i))
+-- CREATE INDEX
+
+> create table a369e_s.pred(i int, z int)
+-- CREATE TABLE
+
+> create index on a369e_s.pred (i) where a369e_s.f(i) > 0
+-- CREATE INDEX
+
+> create table a369e_s.part(i int, z int) partition by range (a369e_s.f(i))
+-- CREATE TABLE
+
+> create table a369e_s.part1 partition of a369e_s.part for values from (0) to (100)
+-- CREATE TABLE
+
+> create domain a369e_s.dm as int check (a369e_s.f(value) > 0)
+-- CREATE DOMAIN
+
+> create table a369e_s.dom(i a369e_s.dm, z int)
+-- CREATE TABLE
+
+> create table a369e_s.trg(i int, z int)
+-- CREATE TABLE
+
+> create function a369e_s.tr() returns trigger language plpgsql as 'begin return new; end'
+-- CREATE FUNCTION
+
+> create trigger t before insert or update on a369e_s.trg for each row when (a369e_s.f(new.i) > 0) execute function a369e_s.tr()
+-- CREATE TRIGGER
+
+> create table a369e_s.pk(i int primary key)
+-- CREATE TABLE
+
+> create table a369e_s.fk(i int references a369e_s.pk on update cascade check (a369e_s.f(i) > 0))
+-- CREATE TABLE
+
+> create table a369e_s.fkd(i int default a369e_s.d() references a369e_s.pk on delete set default)
+-- CREATE TABLE
+
+> create view a369e_s.v as select * from a369e_s.chk
+-- CREATE VIEW
+
+> create view a369e_s.vi with (security_invoker) as select * from a369e_s.chk
+-- CREATE VIEW
+
+> create function a369e_s.def_ins(int) returns void language sql security definer as 'insert into a369e_s.chk values ($1)'
+-- CREATE FUNCTION
+
+> create table a369e_s.uq(i int primary key check (a369e_s.f(i) > 0), z int)
+-- CREATE TABLE
+
+> create table a369e_s.nn(i int not null, c int)
+-- CREATE TABLE
+
+> insert into a369e_s.nn values (1, 1)
+-- INSERT 0 1
+
+> alter table a369e_s.nn add constraint nn_c_check check (a369e_s.f(c) > 0) not valid
+-- ALTER TABLE
+
+> insert into a369e_s.pk values (1), (2)
+-- INSERT 0 2
+
+> grant all on all tables in schema a369e_s to a369e_wr, a369e_cr
+-- GRANT
+
+> insert into a369e_s.chk values (1, 1)
+-- INSERT 0 1
+
+> insert into a369e_s.uq values (1, 1)
+-- INSERT 0 1
+
+> insert into a369e_s.dom values (1, 1)
+-- INSERT 0 1
+
+> insert into a369e_s.trg values (1, 1)
+-- INSERT 0 1
+
+> insert into a369e_s.pred values (1, 1)
+-- INSERT 0 1
+
+> insert into a369e_s.part values (1, 1)
+-- INSERT 0 1
+
+> insert into a369e_s.ix values (1, 1)
+-- INSERT 0 1
+
+> insert into a369e_s.fk values (1)
+-- INSERT 0 1
+
+> insert into a369e_s.fkd values (2)
+-- INSERT 0 1
+
+> revoke execute on all functions in schema a369e_s from public
+-- REVOKE
+
+> grant execute on function a369e_s.def_ins(int) to a369e_wr
+-- GRANT
+
+> reset role
+-- RESET
+
+> set role a369e_wr
+-- SET
+
+> insert into a369e_s.chk select 1, 1 where false
+-- INSERT 0 0
+
+> insert into a369e_s.def(i) select 1 where false
+ERROR 42501: permission denied for function d
+
+> insert into a369e_s.ix select 1, 1 where false
+-- INSERT 0 0
+
+> insert into a369e_s.pred select 1, 1 where false
+-- INSERT 0 0
+
+> insert into a369e_s.part select 1, 1 where false
+-- INSERT 0 0
+
+> insert into a369e_s.dom select 1, 1 where false
+ERROR 42501: permission denied for function f
+
+> insert into a369e_s.trg select 1, 1 where false
+-- INSERT 0 0
+
+> insert into a369e_s.def(i, d) values (1, 2)
+-- INSERT 0 1
+
+> insert into a369e_s.def values (1, 2)
+-- INSERT 0 1
+
+> insert into a369e_s.chk values (1, 1)
+ERROR 42501: permission denied for function f
+
+> insert into a369e_s.def(i) values (1)
+ERROR 42501: permission denied for function d
+
+> insert into a369e_s.def values (1, default)
+ERROR 42501: permission denied for function d
+
+> insert into a369e_s.ix values (1, 1)
+ERROR 42501: permission denied for function f
+
+> insert into a369e_s.pred values (1, 1)
+ERROR 42501: permission denied for function f
+
+> insert into a369e_s.part values (1, 1)
+ERROR 42501: permission denied for function f
+
+> insert into a369e_s.part1 values (1, 1)
+ERROR 42501: permission denied for function f
+
+> insert into a369e_s.dom values (1, 1)
+ERROR 42501: permission denied for function f
+
+> insert into a369e_s.dom values (null, 1)
+ERROR 42501: permission denied for function f
+
+> insert into a369e_s.trg values (1, 1)
+ERROR 42501: permission denied for function f
+
+> insert into a369e_s.chk values (-1, 1)
+ERROR 42501: permission denied for function f
+
+> update a369e_s.chk set i = 2
+ERROR 42501: permission denied for function f
+
+> update a369e_s.chk set z = 2
+ERROR 42501: permission denied for function f
+
+> update a369e_s.chk set i = 2 where false
+-- UPDATE 0
+
+> update a369e_s.chk set z = 2 where false
+-- UPDATE 0
+
+> update a369e_s.ix set i = 2
+ERROR 42501: permission denied for function f
+
+> update a369e_s.ix set z = 2
+-- UPDATE 1
+
+> update a369e_s.ix set i = 2 where false
+-- UPDATE 0
+
+> update a369e_s.pred set i = 2
+ERROR 42501: permission denied for function f
+
+> update a369e_s.pred set z = 2
+-- UPDATE 1
+
+> update a369e_s.part set i = 2
+ERROR 42501: permission denied for function f
+
+> update a369e_s.part set z = 2
+ERROR 42501: permission denied for function f
+
+> update a369e_s.dom set i = 2
+ERROR 42501: permission denied for function f
+
+> update a369e_s.dom set z = 2
+-- UPDATE 1
+
+> update a369e_s.trg set z = 2
+ERROR 42501: permission denied for function f
+
+> update a369e_s.trg set z = 2 where false
+-- UPDATE 0
+
+> update a369e_s.def set d = default
+ERROR 42501: permission denied for function d
+
+> update a369e_s.def set d = default where false
+ERROR 42501: permission denied for function d
+
+> delete from a369e_s.chk where false
+-- DELETE 0
+
+> delete from a369e_s.ix where false
+-- DELETE 0
+
+> delete from a369e_s.pred where false
+-- DELETE 0
+
+> delete from a369e_s.trg where false
+-- DELETE 0
+
+> select * from a369e_s.chk
+i:int4 | z:int4
+1 | 1
+-- SELECT 1
+
+> select 1::a369e_s.dm
+ERROR 42501: permission denied for function f
+
+> select null::a369e_s.dm
+ERROR 42501: permission denied for function f
+
+> insert into a369e_s.v values (1, 1)
+ERROR 42501: permission denied for function f
+
+> insert into a369e_s.vi values (1, 1)
+ERROR 42501: permission denied for function f
+
+> update a369e_s.v set i = 3
+ERROR 42501: permission denied for function f
+
+> select a369e_s.def_ins(3)
+def_ins:void
+NULL
+-- SELECT 1
+
+> update a369e_s.pk set i = 5 where i = 1
+-- UPDATE 1
+
+> delete from a369e_s.pk where i = 2
+ERROR 23503: insert or update on table "fkd" violates foreign key constraint "fkd_i_fkey"
+DETAIL: Key (i)=(1) is not present in table "pk".
+OBJECTS: schema=a369e_s table=fkd constraint=fkd_i_fkey
+
+> copy a369e_s.def(i) from stdin
+ERROR 42501: permission denied for function d
+
+> copy a369e_s.def(i) from stdin
+>> 1
+ERROR 42501: permission denied for function d
+
+> copy a369e_s.chk from stdin
+-- COPY 0
+
+> copy a369e_s.chk from stdin
+>> 1	1
+ERROR 42501: permission denied for function f
+CONTEXT: COPY chk, line 1: "1	1"
+
+> copy a369e_s.ix from stdin
+-- COPY 0
+
+> copy a369e_s.part from stdin
+-- COPY 0
+
+> copy a369e_s.dom from stdin
+-- COPY 0
+
+> merge into a369e_s.chk using (values (1)) v(a) on i = a when matched then update set i = 2
+ERROR 42501: permission denied for function f
+
+> merge into a369e_s.chk using (values (1)) v(a) on i = a when matched then delete
+-- MERGE 1
+
+> merge into a369e_s.chk using (values (9)) v(a) on i = a when matched then update set i = 2
+-- MERGE 0
+
+> merge into a369e_s.chk using (values (9)) v(a) on i = a when not matched then insert values (9, 9)
+ERROR 42501: permission denied for function f
+
+> merge into a369e_s.chk using (values (9)) v(a) on i = a when not matched then do nothing
+-- MERGE 0
+
+> insert into a369e_s.uq values (1, 1) on conflict do nothing
+ERROR 42501: permission denied for function f
+
+> insert into a369e_s.uq values (1, 1) on conflict (i) do update set z = 2
+ERROR 42501: permission denied for function f
+
+> explain (costs off) insert into a369e_s.chk values (1, 1)
+QUERY PLAN:text
+Insert on chk
+  ->  Result
+-- EXPLAIN
+
+> explain (costs off) insert into a369e_s.ix values (1, 1)
+QUERY PLAN:text
+Insert on ix
+  ->  Result
+-- EXPLAIN
+
+> prepare a(int) as insert into a369e_s.chk values ($1, 1)
+-- PREPARE
+
+> execute a(1)
+ERROR 42501: permission denied for function f
+
+> prepare b(int) as insert into a369e_s.def(i) values ($1)
+-- PREPARE
+
+> execute b(1)
+ERROR 42501: permission denied for function d
+
+> explain (costs off) update a369e_s.chk set i = 1
+QUERY PLAN:text
+Update on chk
+  ->  Seq Scan on chk
+-- EXPLAIN
+
+> explain (costs off) insert into a369e_s.def(i) values (1)
+ERROR 42501: permission denied for function d
+
+> reset role
+-- RESET
+
+> set role a369e_ow
+-- SET
+
+> revoke execute on function a369e_s.f(int) from a369e_ow
+-- REVOKE
+
+> insert into a369e_s.chk values (1, 1)
+ERROR 42501: permission denied for function f
+
+> create index on a369e_s.chk (a369e_s.f(i))
+ERROR 42501: permission denied for function f
+
+> alter table a369e_s.chk add check (a369e_s.f(z) > 0)
+ERROR 42501: permission denied for function f
+
+> alter table a369e_s.nn validate constraint nn_c_check
+ERROR 42501: permission denied for function f
+
+> reindex table a369e_s.ix
+ERROR 42501: permission denied for function f
+
+> alter table a369e_s.ix alter z type bigint
+ERROR 42501: permission denied for function f
+
+> vacuum full a369e_s.ix
+ERROR 42501: permission denied for function f
+
+> analyze a369e_s.ix
+ERROR 42501: permission denied for function f
+
+> cluster a369e_s.ix using ix_f_idx
+ERROR 42501: permission denied for function f
+
+> alter table a369e_s.chk alter z type bigint
+ERROR 0A000: cannot alter type of a column used by a view or rule
+DETAIL: rule _RETURN on view a369e_s.v depends on column "z"
+
+> reset role
+-- RESET
+
+> reindex table a369e_s.ix
+ERROR 42501: permission denied for function f
+
+> create index on a369e_s.ix (a369e_s.f(z::int))
+ERROR 42501: permission denied for function f
+
+> alter table a369e_s.chk alter z type numeric
+ERROR 0A000: cannot alter type of a column used by a view or rule
+DETAIL: rule _RETURN on view a369e_s.v depends on column "z"
+
+> vacuum full a369e_s.ix
+ERROR 42501: permission denied for function f
+
+> analyze a369e_s.ix
+ERROR 42501: permission denied for function f
+
+> insert into a369e_s.chk values (1, 1)
+-- INSERT 0 1
+
+> grant execute on all functions in schema a369e_s to a369e_wr
+-- GRANT
+
+> set role a369e_wr
+-- SET
+
+> execute a(1)
+-- INSERT 0 1
+
+> execute a(2)
+-- INSERT 0 1
+
+> reset role
+-- RESET
+
+> revoke execute on all functions in schema a369e_s from a369e_wr
+-- REVOKE
+
+> set role a369e_wr
+-- SET
+
+> execute a(3)
+ERROR 42501: permission denied for function f
+
+> reset role
+-- RESET
+
+> drop schema a369e_s cascade
+NOTICE 00000: drop cascades to 20 other objects
+DETAIL: drop cascades to function a369e_s.f(integer)
+DETAIL: drop cascades to function a369e_s.d()
+DETAIL: drop cascades to type a369e_s.k
+DETAIL: drop cascades to table a369e_s.chk
+DETAIL: drop cascades to table a369e_s.def
+DETAIL: drop cascades to table a369e_s.ix
+DETAIL: drop cascades to table a369e_s.pred
+DETAIL: drop cascades to table a369e_s.part
+DETAIL: drop cascades to type a369e_s.dm
+DETAIL: drop cascades to table a369e_s.dom
+DETAIL: drop cascades to table a369e_s.trg
+DETAIL: drop cascades to function a369e_s.tr()
+DETAIL: drop cascades to table a369e_s.pk
+DETAIL: drop cascades to table a369e_s.fk
+DETAIL: drop cascades to table a369e_s.fkd
+DETAIL: drop cascades to view a369e_s.v
+DETAIL: drop cascades to view a369e_s.vi
+DETAIL: drop cascades to function a369e_s.def_ins(integer)
+DETAIL: drop cascades to table a369e_s.uq
+DETAIL: drop cascades to table a369e_s.nn
+-- DROP SCHEMA
+
+> drop owned by a369e_ow, a369e_wr, a369e_cr
+-- DROP OWNED
+
+> drop role a369e_ow, a369e_wr, a369e_cr
+-- DROP ROLE
+

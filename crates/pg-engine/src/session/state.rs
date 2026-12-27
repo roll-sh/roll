@@ -508,6 +508,9 @@ pub struct SessionState {
     pub log_conn: RefCell<crate::log::Conn>,
     /// The indexes on expressions, judged whether a reader may compute them (`exec::derive`), by oid.
     pub judged: RefCell<HashMap<u32, crate::exec::derive::Kept>>,
+    /// The stored expressions the user may compute, for the catalog's version and the user (`perms::may_compute`).
+    #[allow(clippy::type_complexity)]
+    pub may_compute: RefCell<((u64, u32), Vec<(u32, char)>)>,
 }
 
 /// While alive, notices are collected instead of streamed (`SessionState::hold_notices`).
@@ -683,6 +686,7 @@ impl SessionState {
             local_addr: Cell::new(None),
             log_conn: RefCell::default(),
             judged: RefCell::default(),
+            may_compute: RefCell::default(),
         }
     }
 

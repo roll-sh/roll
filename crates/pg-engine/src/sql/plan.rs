@@ -810,6 +810,7 @@ pub struct PartLevel {
     pub parent: Arc<Table>,
     pub strategy: crate::catalog::PartStrategy,
     pub key: Vec<Expr>,
+    pub calls: Calls,
     pub types: Vec<crate::types::DataType>,
     pub bound: crate::catalog::PartBound,
     /// The other partitions' bounds (what a default partition doesn't hold).
@@ -846,6 +847,7 @@ pub struct PartRouter {
     pub strategy: crate::catalog::PartStrategy,
     /// The key over the routed (root-layout) row, and its display names.
     pub key: Vec<Expr>,
+    pub calls: Calls,
     pub key_names: Vec<String>,
     pub types: Vec<crate::types::DataType>,
     pub parts: Vec<(crate::catalog::PartBound, PartTarget)>,
@@ -1262,6 +1264,10 @@ pub struct TableRules {
     pub generated: Vec<Option<Expr>>,
     /// CHECK constraints: (name, expr over the row).
     pub checks: Vec<(String, Expr)>,
+    /// The functions the checks call.
+    pub check_calls: Calls,
+    /// The functions the columns' defaults and domains call.
+    pub column_calls: Option<Arc<Vec<ColumnCalls>>>,
     /// Indexes with bound key expressions / predicates.
     pub indexes: Vec<BoundIndex>,
     /// The unique and exclusion indexes an index key upgrade couldn't rebuild
@@ -1295,12 +1301,38 @@ impl TableRules {
     }
 }
 
+/// The functions a stored expression calls: whoever computes it needs EXECUTE on them, asked for with its first row
+/// (`perms::may_compute`). None: it calls none.
+pub type Calls = Option<Arc<[u32]>>;
+
+/// What a column's default and its domain call: they are planned with the statement, so it is asked for as that starts.
+#[derive(Clone, Debug, Default)]
+pub struct ColumnCalls {
+    pub default: Vec<u32>,
+    pub generated: Vec<u32>,
+    pub domain: Vec<u32>,
+}
+
+impl TableRules {
+    /// Column `i` has `e`, a view's, for its default, which calls `calls` (asked for where a statement uses it, not the table's).
+    pub(crate) fn put_default(&mut self, i: usize, e: Expr, calls: Vec<u32>) {
+        self.defaults[i] = Some(e);
+        if self.column_calls.is_none() && calls.is_empty() {
+            return;
+        }
+        let mut columns = self.column_calls.as_deref().cloned().unwrap_or_else(|| vec![ColumnCalls::default(); self.defaults.len()]);
+        columns[i].default = calls;
+        self.column_calls = Some(Arc::new(columns));
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct BoundTrigger {
     pub trig: Arc<crate::catalog::Trigger>,
     pub func: Arc<crate::catalog::Function>,
     /// WHEN over (OLD columns ++ NEW columns).
     pub when: Option<Expr>,
+    pub calls: Calls,
     /// A foreign key's internal trigger: (the constraint, the referencing table that has it).
     pub ri: Option<(u32, u32)>,
 }
@@ -1328,6 +1360,10 @@ pub struct BoundIndex {
     /// Bound inside an operation of the table's owner (`session::maintain`), the names in its functions looked up as
     /// there: the owner's commands compute it.
     pub as_owner: bool,
+    /// The functions its predicate and its keys call: whoever computes them needs EXECUTE (`perms::may_compute`).
+    pub key_calls: Calls,
+    /// (The keys' are asked for only once a row passes it.)
+    pub predicate_calls: Calls,
 }
 
 /// (Without `col_list`: whether the cache is filled yet says nothing of the plan, and plans

@@ -558,7 +558,10 @@ impl Ddl<'_, '_> {
                 })
                 .collect();
             for (i, e) in st.exprs.iter().enumerate() {
-                let ex = self.binder().bind_def_at(crate::sql::binder::place::Place::Key(&ta), e)?;
+                let (ex, calls) = self.binder().noting(|b| b.bind_def_at(crate::sql::binder::place::Place::Key(&ta), e))?;
+                if !sample.is_empty() {
+                    crate::sql::binder::perms::may_call(&calls, self.ctx)?;
+                }
                 let values = sample
                     .iter()
                     .map(|r| crate::sql::expr::eval(&ex, r, self.ctx))

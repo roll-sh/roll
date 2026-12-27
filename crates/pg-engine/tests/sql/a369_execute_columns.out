@@ -1,0 +1,247 @@
+> create role a369f_ow
+-- CREATE ROLE
+
+> create role a369f_wr
+-- CREATE ROLE
+
+> create schema a369f_s authorization a369f_ow
+-- CREATE SCHEMA
+
+> grant usage on schema a369f_s to a369f_wr
+-- GRANT
+
+> set role a369f_ow
+-- SET
+
+> create function a369f_s.f(int) returns int language plpgsql immutable as 'begin return $1; end'
+-- CREATE FUNCTION
+
+> create function a369f_s.d() returns int language sql stable as 'select 1'
+-- CREATE FUNCTION
+
+> create domain a369f_s.dm as int check (a369f_s.f(value) > 0)
+-- CREATE DOMAIN
+
+> create domain a369f_s.dd as int default a369f_s.d()
+-- CREATE DOMAIN
+
+> create table a369f_s.dom(i a369f_s.dm, z int)
+-- CREATE TABLE
+
+> create table a369f_s.do2(i int, z a369f_s.dm)
+-- CREATE TABLE
+
+> create table a369f_s.dod(i int, z a369f_s.dd)
+-- CREATE TABLE
+
+> create table a369f_s.ex(i int, exclude using btree (a369f_s.f(i) with =))
+-- CREATE TABLE
+
+> create table a369f_s.dg(i int, z a369f_s.dm default 3)
+-- CREATE TABLE
+
+> create table a369f_s.nd(i int, z a369f_s.dm[])
+-- CREATE TABLE
+
+> create type a369f_s.co as (a a369f_s.dm)
+-- CREATE TYPE
+
+> create table a369f_s.cc(i int, z a369f_s.co)
+-- CREATE TABLE
+
+> create table a369f_s.gd(i int, z a369f_s.dm generated always as (i) stored)
+-- CREATE TABLE
+
+> create table a369f_s.mu(i int check (a369f_s.f(i) > 0), z a369f_s.dm, d int default a369f_s.d())
+-- CREATE TABLE
+
+> create view a369f_s.vv as select * from a369f_s.do2 with check option
+-- CREATE VIEW
+
+> create table a369f_s.rt(i int, z int) partition by range (a369f_s.f(i))
+-- CREATE TABLE
+
+> create table a369f_s.rt1 partition of a369f_s.rt for values from (0) to (10)
+-- CREATE TABLE
+
+> create table a369f_s.rt2 partition of a369f_s.rt for values from (10) to (20)
+-- CREATE TABLE
+
+> insert into a369f_s.rt values (1, 1)
+-- INSERT 0 1
+
+> insert into a369f_s.dom values (1, 1)
+-- INSERT 0 1
+
+> insert into a369f_s.do2 values (1, 1)
+-- INSERT 0 1
+
+> grant all on all tables in schema a369f_s to a369f_wr
+-- GRANT
+
+> revoke execute on all functions in schema a369f_s from public
+-- REVOKE
+
+> reset role
+-- RESET
+
+> set role a369f_wr
+-- SET
+
+> copy a369f_s.dom from stdin
+>> 1	1
+ERROR 42501: permission denied for function f
+CONTEXT: COPY dom, line 1, column i: "1"
+
+> copy a369f_s.dom(z) from stdin
+>> 1
+-- COPY 1
+
+> copy a369f_s.do2(i) from stdin
+>> 1
+-- COPY 1
+
+> copy a369f_s.dod(i) from stdin
+ERROR 42501: permission denied for function d
+
+> copy a369f_s.dg(i) from stdin
+ERROR 42501: permission denied for function f
+
+> copy a369f_s.dg(i) from stdin
+>> 1
+ERROR 42501: permission denied for function f
+
+> insert into a369f_s.do2(i) values (1)
+ERROR 42501: permission denied for function f
+
+> insert into a369f_s.do2(i) select 1 where false
+ERROR 42501: permission denied for function f
+
+> insert into a369f_s.dod(i) values (1)
+ERROR 42501: permission denied for function d
+
+> insert into a369f_s.dod(i) select 1 where false
+ERROR 42501: permission denied for function d
+
+> insert into a369f_s.dg(i) values (1)
+ERROR 42501: permission denied for function f
+
+> insert into a369f_s.nd(i) values (1)
+-- INSERT 0 1
+
+> insert into a369f_s.nd values (1, '{1}')
+ERROR 42501: permission denied for function f (at 35)
+
+> insert into a369f_s.nd values (1, array[1])
+ERROR 42501: permission denied for function f
+
+> insert into a369f_s.cc(i) values (1)
+-- INSERT 0 1
+
+> insert into a369f_s.cc values (1, row(1))
+ERROR 42501: permission denied for function f
+
+> insert into a369f_s.gd values (1)
+ERROR 42501: permission denied for function f
+
+> insert into a369f_s.ex values (1)
+ERROR 42501: permission denied for function f
+
+> insert into a369f_s.ex select 1 where false
+-- INSERT 0 0
+
+> insert into a369f_s.vv(i) values (1)
+ERROR 42501: permission denied for function f
+
+> prepare p(int) as insert into a369f_s.do2(i) values ($1)
+-- PREPARE
+
+> execute p(1)
+ERROR 42501: permission denied for function f
+
+> update a369f_s.rt set i = 2
+ERROR 42501: permission denied for function f
+
+> update a369f_s.rt set i = 12
+ERROR 42501: permission denied for function f
+
+> update a369f_s.rt set z = 1
+ERROR 42501: permission denied for function f
+
+> update a369f_s.rt1 set z = 1
+ERROR 42501: permission denied for function f
+
+> update a369f_s.rt1 set i = 3
+ERROR 42501: permission denied for function f
+
+> delete from a369f_s.rt
+-- DELETE 1
+
+> select * from a369f_s.rt where a369f_s.f(i) = 1
+ERROR 42501: permission denied for function f
+
+> insert into a369f_s.mu(i) select 1 where false
+ERROR 42501: permission denied for function f
+
+> merge into a369f_s.mu using (values (1)) v(a) on i = a when not matched then insert (i) values (1)
+ERROR 42501: permission denied for function f
+
+> merge into a369f_s.mu using (values (1)) v(a) on i = a when not matched and a > 5 then insert (i) values (1)
+ERROR 42501: permission denied for function f
+
+> merge into a369f_s.mu using (values (1)) v(a) on i = a when not matched and a > 5 then insert (i, z, d) values (1, 1, 1)
+ERROR 42501: permission denied for function f
+
+> merge into a369f_s.do2 using (values (9)) v(a) on i = a when matched then update set z = 5 when not matched then do nothing
+ERROR 42501: permission denied for function f
+
+> merge into a369f_s.dod using (values (9)) v(a) on i = a when matched then update set z = default
+ERROR 42501: permission denied for function d
+
+> explain (costs off) insert into a369f_s.do2(i) values (1)
+ERROR 42501: permission denied for function f
+
+> explain (costs off) insert into a369f_s.dg(i) values (1)
+ERROR 42501: permission denied for function f
+
+> reset role
+-- RESET
+
+> grant execute on function a369f_s.d() to a369f_wr
+-- GRANT
+
+> set role a369f_wr
+-- SET
+
+> insert into a369f_s.dod(i) values (1)
+-- INSERT 0 1
+
+> insert into a369f_s.mu(i, z) values (1, 1)
+ERROR 42501: permission denied for function f
+
+> reset role
+-- RESET
+
+> drop schema a369f_s cascade
+NOTICE 00000: drop cascades to 16 other objects
+DETAIL: drop cascades to function a369f_s.f(integer)
+DETAIL: drop cascades to function a369f_s.d()
+DETAIL: drop cascades to type a369f_s.dm
+DETAIL: drop cascades to type a369f_s.dd
+DETAIL: drop cascades to table a369f_s.dom
+DETAIL: drop cascades to table a369f_s.do2
+DETAIL: drop cascades to table a369f_s.dod
+DETAIL: drop cascades to table a369f_s.ex
+DETAIL: drop cascades to table a369f_s.dg
+DETAIL: drop cascades to table a369f_s.nd
+DETAIL: drop cascades to type a369f_s.co
+DETAIL: drop cascades to table a369f_s.cc
+DETAIL: drop cascades to table a369f_s.gd
+DETAIL: drop cascades to table a369f_s.mu
+DETAIL: drop cascades to view a369f_s.vv
+DETAIL: drop cascades to table a369f_s.rt
+-- DROP SCHEMA
+
+> drop role a369f_ow, a369f_wr
+-- DROP ROLE
+

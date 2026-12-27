@@ -1,0 +1,182 @@
+> create role a369h_wr
+-- CREATE ROLE
+
+> create schema a369h_s
+-- CREATE SCHEMA
+
+> grant usage on schema a369h_s to a369h_wr
+-- GRANT
+
+> create function a369h_s.op(int, int) returns bool language plpgsql immutable as 'begin return $1 = $2; end'
+-- CREATE FUNCTION
+
+> create function a369h_s.ops(int, int) returns bool language sql immutable as 'select $1 = $2'
+-- CREATE FUNCTION
+
+> create operator a369h_s.=== (leftarg = int, rightarg = int, function = a369h_s.op)
+-- CREATE OPERATOR
+
+> create operator a369h_s.==== (leftarg = int, rightarg = int, function = a369h_s.ops)
+-- CREATE OPERATOR
+
+> create function a369h_s.neg(int) returns int language plpgsql immutable as 'begin return -$1; end'
+-- CREATE FUNCTION
+
+> create operator a369h_s.!! (rightarg = int, function = a369h_s.neg)
+-- CREATE OPERATOR
+
+> create type a369h_s.ct as (a int)
+-- CREATE TYPE
+
+> create function a369h_s.cc(int) returns a369h_s.ct language plpgsql immutable as 'begin return row($1)::a369h_s.ct; end'
+-- CREATE FUNCTION
+
+> create cast (int as a369h_s.ct) with function a369h_s.cc(int) as assignment
+-- CREATE CAST
+
+> create type a369h_s.en as enum ('a')
+-- CREATE TYPE
+
+> create function a369h_s.ce(int) returns a369h_s.en language plpgsql immutable as 'begin return ''a''::a369h_s.en; end'
+-- CREATE FUNCTION
+
+> create cast (int as a369h_s.en) with function a369h_s.ce(int) as implicit
+-- CREATE CAST
+
+> create function a369h_s.eqc(a369h_s.ct, a369h_s.ct) returns bool language plpgsql immutable as 'begin return true; end'
+-- CREATE FUNCTION
+
+> create aggregate a369h_s.ag(int) (sfunc = int4pl, stype = int)
+-- CREATE AGGREGATE
+
+> create function a369h_s.sf(int, int) returns int language plpgsql immutable as 'begin return $1; end'
+-- CREATE FUNCTION
+
+> create aggregate a369h_s.ag2(int) (sfunc = a369h_s.sf, stype = int, initcond = '0')
+-- CREATE AGGREGATE
+
+> create table a369h_s.t(i int, c a369h_s.ct, e a369h_s.en)
+-- CREATE TABLE
+
+> insert into a369h_s.t values (1, 1, 'a')
+-- INSERT 0 1
+
+> create view a369h_s.vo as select i operator(a369h_s.===) 1 as o, i::a369h_s.ct as c from a369h_s.t
+-- CREATE VIEW
+
+> create function a369h_s.takes(a369h_s.en) returns int language sql immutable as 'select 1'
+-- CREATE FUNCTION
+
+> grant all on all tables in schema a369h_s to a369h_wr
+-- GRANT
+
+> revoke execute on all functions in schema a369h_s from public
+-- REVOKE
+
+> grant execute on function a369h_s.takes(a369h_s.en) to a369h_wr
+-- GRANT
+
+> set role a369h_wr
+-- SET
+
+> select 1 operator(a369h_s.===) 1
+ERROR 42501: permission denied for function op
+
+> select 1 operator(a369h_s.====) 1
+ERROR 42501: permission denied for function ops
+
+> select operator(a369h_s.!!) 1
+ERROR 42501: permission denied for function neg
+
+> select i operator(a369h_s.===) 1 from a369h_s.t
+ERROR 42501: permission denied for function op
+
+> select i from a369h_s.t where i operator(a369h_s.===) 1
+ERROR 42501: permission denied for function op
+
+> select 1 operator(a369h_s.===) any (array[1, 2])
+ERROR 42501: permission denied for function op
+
+> select i operator(a369h_s.===) all (select 1) from a369h_s.t
+ERROR 42501: permission denied for function op
+
+> select 5::a369h_s.ct
+ERROR 42501: permission denied for function cc
+
+> select i::a369h_s.ct from a369h_s.t
+ERROR 42501: permission denied for function cc
+
+> insert into a369h_s.t(c) values (5)
+ERROR 42501: permission denied for function cc
+
+> insert into a369h_s.t(i, c) select 1, 5
+ERROR 42501: permission denied for function cc
+
+> update a369h_s.t set c = 6
+ERROR 42501: permission denied for function cc
+
+> insert into a369h_s.t(e) values (3)
+ERROR 42501: permission denied for function ce
+
+> select * from a369h_s.vo
+ERROR 42501: permission denied for function op
+
+> select a369h_s.ag(i) from a369h_s.t
+ERROR 42501: permission denied for aggregate ag
+
+> select a369h_s.ag2(i) from a369h_s.t
+ERROR 42501: permission denied for aggregate ag2
+
+> select cast(i as a369h_s.en) from a369h_s.t
+ERROR 42501: permission denied for function ce
+
+> merge into a369h_s.t using (values (1)) v(a) on i = a when matched then update set c = 7
+ERROR 42501: permission denied for function cc
+
+> select case i when 1 then 5::a369h_s.ct end from a369h_s.t
+ERROR 42501: permission denied for function cc
+
+> prepare p(int) as select $1 operator(a369h_s.===) 1
+-- PREPARE
+
+> execute p(1)
+ERROR 42501: permission denied for function op
+
+> select i from a369h_s.t order by i operator(a369h_s.===) 1
+ERROR 42501: permission denied for function op
+
+> explain (costs off) select i operator(a369h_s.===) 1 from a369h_s.t
+ERROR 42501: permission denied for function op
+
+> select i operator(a369h_s.===) 1 from a369h_s.t where false
+ERROR 42501: permission denied for function op
+
+> reset role
+-- RESET
+
+> drop schema a369h_s cascade
+NOTICE 00000: drop cascades to 19 other objects
+DETAIL: drop cascades to function a369h_s.op(integer,integer)
+DETAIL: drop cascades to function a369h_s.ops(integer,integer)
+DETAIL: drop cascades to operator a369h_s.===(integer,integer)
+DETAIL: drop cascades to operator a369h_s.====(integer,integer)
+DETAIL: drop cascades to function a369h_s.neg(integer)
+DETAIL: drop cascades to operator a369h_s.!!(NONE,integer)
+DETAIL: drop cascades to type a369h_s.ct
+DETAIL: drop cascades to function a369h_s.cc(integer)
+DETAIL: drop cascades to cast from integer to a369h_s.ct
+DETAIL: drop cascades to type a369h_s.en
+DETAIL: drop cascades to function a369h_s.ce(integer)
+DETAIL: drop cascades to cast from integer to a369h_s.en
+DETAIL: drop cascades to function a369h_s.eqc(a369h_s.ct,a369h_s.ct)
+DETAIL: drop cascades to function a369h_s.ag(integer)
+DETAIL: drop cascades to function a369h_s.sf(integer,integer)
+DETAIL: drop cascades to function a369h_s.ag2(integer)
+DETAIL: drop cascades to table a369h_s.t
+DETAIL: drop cascades to view a369h_s.vo
+DETAIL: drop cascades to function a369h_s.takes(a369h_s.en)
+-- DROP SCHEMA
+
+> drop role a369h_wr
+-- DROP ROLE
+

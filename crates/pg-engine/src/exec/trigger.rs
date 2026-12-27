@@ -160,6 +160,7 @@ fn when_ok(
     ctx: &ExecCtx,
 ) -> Result<bool> {
     let Some(w) = &bt.when else { return Ok(true) };
+    crate::sql::binder::perms::may_compute((bt.trig.oid, 'w'), &bt.calls, ctx)?;
     let n = t.columns.len();
     let mut r: Row = old.cloned().unwrap_or_else(|| vec![Value::Null; n]);
     // (NEW's columns start at n whatever OLD's row holds.)
@@ -1396,6 +1397,7 @@ pub fn ri_bound(cat: &crate::catalog::Catalog, table: u32, pk_only: bool) -> Vec
             func: ri_function(r.trig.function),
             trig: Arc::new(r.trig),
             when: None,
+            calls: None,
             ri: Some((r.constraint, r.fk_table)),
         })
         .collect()

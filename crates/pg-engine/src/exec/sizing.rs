@@ -2588,7 +2588,7 @@ fn ensure(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
             for ((bix, (_, _, ents)), stored) in missing.iter().zip(&mut built).zip(&stored) {
                 match stored {
                     None => {
-                        if let Some(vals) = index_values(bix, &r, ctx)? {
+                        if let Some(vals) = super::dml::index_values_again(bix, &r, ctx)? {
                             ents.push((index_key(t, bix, &vals, &r, ctx), i));
                         }
                     }

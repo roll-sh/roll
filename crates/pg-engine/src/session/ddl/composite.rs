@@ -352,7 +352,7 @@ impl Ddl<'_, '_> {
                 let crate::catalog::ConstraintKind::Check { expr, .. } = &c.kind else {
                     continue;
                 };
-                let Ok(e) = self.bind_check(t, expr) else {
+                let Ok((e, _)) = self.bind_check(t, expr) else {
                     continue;
                 };
                 let mut uses = false;

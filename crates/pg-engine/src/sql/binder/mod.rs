@@ -3159,6 +3159,7 @@ impl<'b, 'a> Binder<'b, 'a> {
                 {
                     d.push((crate::catalog::depend::PROC, f.oid));
                 }
+                self.require_routine(f.oid);
                 let call = self.user_call(f, args, -1)?;
                 Ok(if ret.oid() == to.oid() {
                     call

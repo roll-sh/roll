@@ -9,7 +9,7 @@ use crate::error::{Error, Result, code};
 use crate::exec::ExecCtx;
 use crate::sql::expr::Expr;
 use crate::sql::plan::{
-    Asked, BoundIndex, BoundTrigger, ConflictAction, DeletePlan, IndexConstraint, InsertPlan, MergeWhen,
+    Asked, BoundIndex, BoundTrigger, ColumnCalls, ConflictAction, DeletePlan, IndexConstraint, InsertPlan, MergeWhen,
     OldNew, OnConflict, OutCol, Plan, ScanPlan, TableRules, UpdatePlan,
 };
 use crate::types::{DataType, Value};
@@ -44,6 +44,11 @@ fn no_arbiter() -> Error {
         code::INVALID_COLUMN_REFERENCE,
         "there is no unique or exclusion constraint matching the ON CONFLICT specification",
     )
+}
+
+/// `Calls` of the functions noted.
+pub(super) fn calls(noted: Vec<u32>) -> crate::sql::plan::Calls {
+    (!noted.is_empty()).then(|| noted.into())
 }
 
 impl Binder<'_, '_> {
@@ -144,6 +149,7 @@ impl Binder<'_, '_> {
         ixs.sort_by_key(|i| (!i.primary, i.oid));
         let mut out = Vec::new();
         for ix in ixs {
+            let noted = std::mem::take(&mut self.perms.funcs);
             let mut keys = Vec::new();
             for c in &ix.columns {
                 keys.push(match &c.key {
@@ -151,10 +157,12 @@ impl Binder<'_, '_> {
                     IndexKey::Expr(d) => self.bind_def_at(Place::Key(t), d)?,
                 });
             }
+            let key_calls = std::mem::take(&mut self.perms.funcs);
             let predicate = match &ix.predicate {
                 Some(d) => Some(self.bind_def_at(Place::Predicate(t), d)?),
                 None => None,
             };
+            let predicate_calls = calls(std::mem::replace(&mut self.perms.funcs, noted));
             let constraint = match t
                 .constraints
                 .iter()
@@ -214,6 +222,8 @@ impl Binder<'_, '_> {
                 constraint,
                 col_list: std::sync::OnceLock::new(),
                 as_owner: false,
+                key_calls: calls(key_calls),
+                predicate_calls,
             });
         }
         Ok(out)
@@ -248,27 +258,28 @@ impl Binder<'_, '_> {
             else {
                 continue;
             };
-            let when = match &trig.when {
+            let (when, when_calls) = match &trig.when {
                 Some(d) if !self.following => {
                     let (n, mode) = d.look_expr()?.apart();
                     let over = self.cat.when_table(&trig).filter(|w| w.oid != t.oid);
-                    Some(match over {
-                        None => self.with_mode(mode, |b| b.bind_trigger_when(t, &n, true)).0?,
+                    let (e, calls) = self.noting(|b| match over {
+                        None => b.with_mode(mode, |b| b.bind_trigger_when(t, &n, true)).0,
                         Some(over) => {
-                            let of = self.rows_of.replace((over.oid, t.oid));
-                            let e = self.with_mode(mode, |b| b.bind_trigger_when(&over, &n, false)).0;
-                            self.rows_of = of;
-                            let e = e?;
-                            self.when_on_partition(e, &over, t)?
+                            let of = b.rows_of.replace((over.oid, t.oid));
+                            let e = b.with_mode(mode, |b| b.bind_trigger_when(&over, &n, false)).0;
+                            b.rows_of = of;
+                            b.when_on_partition(e?, &over, t)
                         }
-                    })
+                    })?;
+                    (Some(e), calls)
                 }
-                _ => None,
+                _ => (None, Vec::new()),
             };
             out.push(BoundTrigger {
                 trig,
                 func,
                 when,
+                calls: calls(when_calls),
                 ri: None,
             });
         }
@@ -281,7 +292,40 @@ impl Binder<'_, '_> {
         Ok(out)
     }
 
-    /// (Constraints and defaults run with no privilege checks of their own.)
+    /// `f`, and the functions what it bound calls, which the statement doesn't ask for with its own.
+    pub(crate) fn noting<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<(T, Vec<u32>)> {
+        let outer = std::mem::take(&mut self.perms.funcs);
+        let r = f(self);
+        let called = std::mem::replace(&mut self.perms.funcs, outer);
+        r.map(|r| (r, called))
+    }
+
+    /// The statement uses the defaults of the columns `defaulted` and makes values for `written`: what those and
+    /// their domains call is asked for as it starts (ExecInitFunc, the default and CoerceToDomain in its plan).
+    fn note_column_calls(&mut self, rules: &TableRules, defaulted: impl Iterator<Item = usize>, written: impl Iterator<Item = usize>) {
+        let Some(columns) = &rules.column_calls else { return };
+        let (defaulted, written): (Vec<usize>, Vec<usize>) = (defaulted.collect(), written.collect());
+        for (i, c) in columns.iter().enumerate() {
+            // (In the order of the target list.)
+            let default = defaulted.contains(&i).then_some(&c.default).into_iter().flatten();
+            for f in default.chain(written.contains(&i).then_some(&c.domain).into_iter().flatten()) {
+                if !self.perms.funcs.contains(f) {
+                    self.perms.funcs.push(*f);
+                }
+            }
+        }
+    }
+
+    /// `note_column_calls` of a new row with values for `target`: the other columns have their defaults.
+    fn note_new_row(&mut self, rules: &TableRules, target: &[usize]) {
+        let columns = &rules.table.columns;
+        let omitted = |c: &usize| !columns[*c].dropped && columns[*c].generated.is_none() && !target.contains(c);
+        // (A column left out is a NULL made its domain's; an array of one or a composite with one in it stays a NULL.)
+        let made = |c: &usize| target.contains(c) || !columns[*c].dropped && (rules.defaults[*c].is_some() || !columns[*c].ty.is_array());
+        self.note_column_calls(rules, (0..columns.len()).filter(omitted), (0..columns.len()).filter(made));
+    }
+
+    /// (What the constraints and defaults call is noted in the rules: `check_calls`, `column_calls` ..)
     pub(crate) fn table_rules(&mut self, t: &Arc<Table>) -> Result<TableRules> {
         let saved = std::mem::take(&mut self.perms);
         // (Nor are they part of the statement's query tree: what collects dependencies
@@ -308,13 +352,16 @@ impl Binder<'_, '_> {
         let mut defaults = Vec::new();
         let mut generated = Vec::new();
         let mut domain_checks = Vec::new();
+        let mut columns = Vec::new();
         for c in &t.columns {
             if c.dropped {
                 defaults.push(None);
                 generated.push(None);
                 domain_checks.push(None);
+                columns.push(ColumnCalls::default());
                 continue;
             }
+            let mut column = ColumnCalls::default();
             let domain = c.domain.and_then(|d| self.cat.domains.get(&d).cloned());
             let default = match (&c.default, &c.identity, c.seq) {
                 (Some(d), _, _) => Some(d.clone()),
@@ -338,9 +385,10 @@ impl Binder<'_, '_> {
                     // A default is simplified only when a statement uses it: what fails
                     // folding fails then.
                     let defer = std::mem::replace(&mut self.defer_fold, true);
-                    let e = self.bind_def_at(Place::Default(&c.ty, &c.name), &d);
+                    let e = self.noting(|b| b.bind_def_at(Place::Default(&c.ty, &c.name), &d));
                     self.defer_fold = defer;
-                    let e = e?;
+                    let (e, called) = e?;
+                    column.default = called;
                     // An identity column's sequence is read without privileges on it.
                     let e = if c.identity.is_some() && c.default.is_none() {
                         e.transform(&mut |x| {
@@ -371,20 +419,29 @@ impl Binder<'_, '_> {
                     let before = self.perms.funcs.len();
                     let e = self.bind_def_at(Place::Generated(t, &c.ty, &c.name), d)?;
                     let called: Vec<u32> = self.perms.funcs[before.min(self.perms.funcs.len())..].to_vec();
-                    self.perms.gen_funcs.extend(called);
+                    self.perms.gen_funcs.extend(called.iter().copied());
+                    if !c.virtual_gen {
+                        column.generated = called;
+                    }
                     Some(e)
                 }
                 None => None,
             });
             domain_checks.push(match c.domain {
-                Some(d) => self.domain_coerce(d)?,
+                Some(d) => {
+                    let (check, called) = self.noting(|b| b.domain_coerce(d))?;
+                    column.domain = called;
+                    check
+                }
                 // (A composite column's fields of domains are checked as the row is formed
                 // too: whatever made the value, a field assigned alone or a parameter
                 // read by the type's input, it isn't stored unchecked.)
                 None => self.composite_coerce(&c.ty)?,
             });
+            columns.push(column);
         }
         let mut checks = Vec::new();
+        let noted = std::mem::take(&mut self.perms.funcs);
         for (name, d) in t.enforced_checks() {
             self.stale_rows.clear();
             let mut e = self.bind_def_at(Place::Check(t), d)?;
@@ -396,6 +453,7 @@ impl Binder<'_, '_> {
         }
         // In name order (the relcache sorts them: CheckConstraintFetch).
         checks.sort_by(|a, b| a.0.cmp(&b.0));
+        let check_calls = calls(std::mem::replace(&mut self.perms.funcs, noted));
         let indexes = self.bound_indexes(t)?;
         let unbuilt = self.unbuilt_indexes(t);
         let triggers = self.bound_triggers(t)?;
@@ -409,6 +467,8 @@ impl Binder<'_, '_> {
             defaults,
             generated,
             checks,
+            check_calls,
+            column_calls: columns.iter().any(|c| !(c.default.is_empty() && c.generated.is_empty() && c.domain.is_empty())).then(|| Arc::new(columns)),
             indexes,
             unbuilt,
             domain_checks,
@@ -1233,6 +1293,7 @@ impl Binder<'_, '_> {
         if let Some(v) = &view {
             self.require_view_bodies(v, true);
         }
+        self.note_new_row(&rules, &target);
         let plan_checks = rules.view_checks.clone();
         let plan = InsertPlan {
             rules,
@@ -1450,6 +1511,7 @@ impl Binder<'_, '_> {
             return Ok(Expr::null(c.ty.clone()));
         }
         if is_default || (over_user && c.identity.is_some()) {
+            self.note_column_calls(rules, std::iter::once(col), std::iter::empty());
             return Ok(rules.defaults[col]
                 .clone()
                 .unwrap_or_else(|| Expr::null(c.ty.clone())));
@@ -2158,7 +2220,9 @@ impl Binder<'_, '_> {
                 if rules.is_none() {
                     rules = Some(self.table_rules(t)?);
                 }
-                rules.as_ref().unwrap().defaults[col]
+                let rules = rules.as_ref().unwrap();
+                self.note_column_calls(rules, std::iter::once(col), std::iter::once(col));
+                rules.defaults[col]
                     .clone()
                     .unwrap_or_else(|| Expr::null(c.ty.clone()))
             } else if rt.indirection.is_empty() {
@@ -2197,6 +2261,11 @@ impl Binder<'_, '_> {
                         err
                     }
                 })?;
+                // (Its domain is asked of the row as it is stored; what that calls, as the statement starts.)
+                if let Some(d) = c.domain {
+                    let (_, called) = self.noting(|b| b.domain_coerce(d))?;
+                    self.perms.funcs.extend(called);
+                }
                 self.literal_domain_check(&lit, out, c.domain)?
             } else {
                 let base = match prior {
@@ -3209,6 +3278,7 @@ impl Binder<'_, '_> {
                     }
                     let (values, target) =
                         self.insert_row(vals, &target, &paths, t, own.as_ref().unwrap_or(&rules), over_system, over_user)?;
+                    self.note_new_row(own.as_ref().unwrap_or(&rules), &target);
                     match view {
                         Some(_) => self.note_merge_cols(t, view, &view_cols, true),
                         None => self.note_merge_cols(t, None, &target, true),

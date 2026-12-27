@@ -17,7 +17,7 @@
 //! scan did, and the rows they fetch.
 
 use super::ExecCtx;
-use super::dml::index_values;
+use super::dml::index_values_again;
 use super::scan::decode_table_row;
 use crate::catalog::Table;
 use crate::error::Result;
@@ -1116,7 +1116,7 @@ pub(super) fn spliced(db: &crate::txn::Database, key: &[u8], v: bytes::Bytes) ->
 /// The values a stored row has for the index (None: its row or values don't decode).
 fn row_values(t: &Table, bix: &BoundIndex, bytes: &[u8], ctx: &ExecCtx) -> Option<Vec<Value>> {
     let row = decode_table_row(t, bytes).ok()?;
-    index_values(bix, &row, ctx).ok().flatten()
+    index_values_again(bix, &row, ctx).ok().flatten()
 }
 
 /// Index `bix`'s structure, up to date with every commit (None: it can't have one).

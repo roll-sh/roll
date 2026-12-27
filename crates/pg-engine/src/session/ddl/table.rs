@@ -2327,7 +2327,7 @@ impl Ddl<'_, '_> {
                     };
                     // Only CREATE TABLE's errors point into the statement (ALTER TABLE's
                     // carry no position).
-                    let bound = match &def {
+                    let (bound, calls) = match &def {
                         CheckExpr::Written(n) if !existing => self.bind_check_written(&t, n)?,
                         def => {
                             // (As written first: it is the one who writes it that has to have the right to look its names up.)
@@ -2339,7 +2339,7 @@ impl Ddl<'_, '_> {
                     };
                     let expr = expr?;
                     if existing && !not_valid && enforced {
-                        self.validate_check(&t, &name, &bound)?;
+                        self.validate_check(&t, &name, &(bound.clone(), calls))?;
                     }
                     let oid = self.cat.alloc_oid();
                     let mut c = Constraint::new(
@@ -2982,10 +2982,11 @@ impl Ddl<'_, '_> {
             .choose(|n| t.constraints.iter().any(|c| c.name == n))
     }
 
-    pub(super) fn bind_check(&self, t: &Table, d: &crate::catalog::Def) -> Result<Expr> {
+    /// The CHECK `d` over `t`, and the functions it calls.
+    pub(super) fn bind_check(&self, t: &Table, d: &crate::catalog::Def) -> Result<(Expr, Vec<u32>)> {
         // (Errors in the stored text carry no position.)
-        let e = self.binder().bind_def_at(Place::Check(&Arc::new(t.clone())), d).map_err(|e| e.without_position())?;
-        no_subquery(e)
+        let (e, calls) = self.binder().noting(|b| b.bind_def_at(Place::Check(&Arc::new(t.clone())), d)).map_err(|e| e.without_position())?;
+        Ok((no_subquery(e)?, calls))
     }
 
     /// The one column a CHECK reads, which its made name has (AddRelationNewConstraints: a whole row or a
@@ -3027,16 +3028,19 @@ impl Ddl<'_, '_> {
     }
 
     /// `bind_check` of a CHECK as the statement wrote it, whose errors point into it.
-    pub(super) fn bind_check_written(&self, t: &Table, n: &pb::Node) -> Result<Expr> {
+    pub(super) fn bind_check_written(&self, t: &Table, n: &pb::Node) -> Result<(Expr, Vec<u32>)> {
         let mut b = self.binder();
         // (CREATE / ALTER analyzes the constraint as written without planning it: its
         // PL/pgSQL calls run only when a statement checks it.)
         b.skip_procs = true;
         let e = no_subquery(b.bind_over_table(&Arc::new(t.clone()), n, Clause::Check)?)?;
-        b.coerce_bool(e, "CHECK")
+        let calls = std::mem::take(&mut b.perms.funcs);
+        Ok((b.coerce_bool(e, "CHECK")?, calls))
     }
 
-    pub(super) fn validate_check(&self, t: &Table, name: &str, e: &Expr) -> Result<()> {
+    /// (ATRewriteTable prepares the expression, which asks for EXECUTE on what it calls, before it looks for a row.)
+    pub(super) fn validate_check(&self, t: &Table, name: &str, (e, calls): &(Expr, Vec<u32>)) -> Result<()> {
+        crate::sql::binder::perms::may_call(calls, self.ctx)?;
         for r in self.scan_rows(t) {
             self.ctx.check()?;
             let (_, row) = r?;
@@ -3983,6 +3987,8 @@ impl Ddl<'_, '_> {
             .binder()
             .bound_index(&ta, ix.oid)?
             .ok_or_else(|| crate::error::internal("index not found"))?;
+        // (Its predicate is prepared before the scan, its keys with the first row.)
+        crate::sql::binder::perms::may_compute((bix.index.oid, 'p'), &bix.predicate_calls, self.ctx)?;
         // (pg_stat_progress_create_index: the table's blocks as known without modelling it.)
         let blocks = crate::exec::sizing::heap_blocks_for_build(t, self.ctx)?;
         let progress = super::idxprogress::IndexProgress::start(self, t, ix, blocks);
@@ -6564,7 +6570,7 @@ impl Ddl<'_, '_> {
                         match &c.kind {
                             ConstraintKind::Check { expr, .. } => {
                                 let e = self.bind_check(&t, expr)?;
-                                if e.columns().contains(&idx) {
+                                if e.0.columns().contains(&idx) {
                                     self.validate_check(&t, &c.name, &e)?;
                                 }
                             }
@@ -7018,6 +7024,14 @@ impl Ddl<'_, '_> {
         }
         let nt = Arc::new(bindable);
         let rules = self.rules_of(&nt)?;
+        // (Its value for the rows there are is prepared, if there are any or not.)
+        if t.partkey.is_none()
+            && let Some(calls) = rules.column_calls.as_ref().and_then(|c| c.get(idx))
+        {
+            for calls in [&calls.default, &calls.generated, &calls.domain] {
+                crate::sql::binder::perms::may_call(calls, self.ctx)?;
+            }
+        }
         let has_rows = self.has_rows(old)?;
         // Postgres rewrites the table (rows or not) unless the value can be kept as the
         // column's missing value: for a stored generated column, a volatile default, or a
@@ -11272,12 +11286,15 @@ impl UniqueKeys {
 /// Index `ix`'s values of a row (None: it leaves the row out), computed as the table's owner: the command is in
 /// `Ddl::as_owner`, and `ix` was bound there.
 pub(super) fn index_values(ix: &BoundIndex, row: &[Value], d: &Ddl) -> Result<Option<Vec<Value>>> {
+    use crate::sql::binder::perms::may_compute;
     crate::session::maintain::check_bound_as_owner(ix, d.ctx)?;
+    may_compute((ix.index.oid, 'p'), &ix.predicate_calls, d.ctx)?;
     if let Some(p) = &ix.predicate
         && !crate::sql::expr::eval_bool(p, row, d.ctx)?
     {
         return Ok(None);
     }
+    may_compute((ix.index.oid, 'k'), &ix.key_calls, d.ctx)?;
     let mut out = Vec::with_capacity(ix.keys.len());
     for k in &ix.keys {
         out.push(eval(k, row, d.ctx)?);

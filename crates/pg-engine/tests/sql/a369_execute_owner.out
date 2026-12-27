@@ -1,0 +1,224 @@
+> create role a369g_ow
+-- CREATE ROLE
+
+> create schema a369g_s authorization a369g_ow
+-- CREATE SCHEMA
+
+> set role a369g_ow
+-- SET
+
+> create function a369g_s.f(int) returns int language plpgsql immutable as 'begin return $1; end'
+-- CREATE FUNCTION
+
+> create function a369g_s.g(int) returns int language plpgsql immutable as 'begin return $1; end'
+-- CREATE FUNCTION
+
+> create table a369g_s.e(i int, z int)
+-- CREATE TABLE
+
+> create table a369g_s.r(i int, z int)
+-- CREATE TABLE
+
+> insert into a369g_s.r values (1, 1)
+-- INSERT 0 1
+
+> create domain a369g_s.d as int check (a369g_s.f(value) > 0)
+-- CREATE DOMAIN
+
+> create table a369g_s.dc(x int, y a369g_s.d)
+-- CREATE TABLE
+
+> insert into a369g_s.dc values (1, 1)
+-- INSERT 0 1
+
+> create table a369g_s.p(i int, z int) partition by range (a369g_s.f(i))
+-- CREATE TABLE
+
+> create table a369g_s.p1 partition of a369g_s.p for values from (0) to (10)
+-- CREATE TABLE
+
+> create table a369g_s.a1(i int, z int)
+-- CREATE TABLE
+
+> insert into a369g_s.a1 values (20, 1)
+-- INSERT 0 1
+
+> create table a369g_s.a2(i int, z int)
+-- CREATE TABLE
+
+> create table a369g_s.gn(i int)
+-- CREATE TABLE
+
+> insert into a369g_s.gn values (1)
+-- INSERT 0 1
+
+> create table a369g_s.nv(i int, constraint c check (a369g_s.f(i) > 0) not valid)
+-- CREATE TABLE
+
+> create table a369g_s.nr(i int)
+-- CREATE TABLE
+
+> insert into a369g_s.nr values (1)
+-- INSERT 0 1
+
+> alter table a369g_s.nr add constraint c check (a369g_s.f(i) > 0) not valid
+-- ALTER TABLE
+
+> revoke execute on all functions in schema a369g_s from public, a369g_ow
+-- REVOKE
+
+> alter table a369g_s.e add check (a369g_s.f(i) > 0)
+ERROR 42501: permission denied for function f
+
+> create index on a369g_s.e (a369g_s.f(i))
+-- CREATE INDEX
+
+> create index on a369g_s.e (i) where a369g_s.f(i) > 0
+ERROR 42501: permission denied for function f
+
+> alter table a369g_s.e alter z type bigint
+-- ALTER TABLE
+
+> alter table a369g_s.e add column g int generated always as (a369g_s.f(i)) stored
+ERROR 42501: permission denied for function f
+
+> alter table a369g_s.e add column d int default a369g_s.f(1)
+ERROR 42501: permission denied for function f
+
+> alter table a369g_s.e add column dm a369g_s.d
+ERROR 42501: permission denied for function f
+
+> reindex table a369g_s.e
+-- REINDEX
+
+> analyze a369g_s.e
+-- ANALYZE
+
+> vacuum full a369g_s.e
+-- VACUUM
+
+> alter table a369g_s.r add check (a369g_s.f(i) > 0)
+ERROR 42501: permission denied for function f
+
+> alter table a369g_s.r add check (a369g_s.f(i) > 0) not valid
+-- ALTER TABLE
+
+> alter table a369g_s.r add column g int generated always as (a369g_s.f(i)) stored
+ERROR 42501: permission denied for function f
+
+> alter table a369g_s.r add column d int default a369g_s.f(1)
+ERROR 42501: permission denied for function f
+
+> alter table a369g_s.r add column dm a369g_s.d
+ERROR 42501: permission denied for function f
+
+> alter table a369g_s.r add column dm2 a369g_s.d default 5
+ERROR 42501: permission denied for function f
+
+> alter table a369g_s.r alter z type int using a369g_s.f(z)
+ERROR 42501: permission denied for function f
+
+> alter table a369g_s.r alter z type a369g_s.d
+ERROR 42501: permission denied for function f
+
+> alter table a369g_s.r alter z set default a369g_s.f(1)
+-- ALTER TABLE
+
+> alter table a369g_s.r add exclude using btree (a369g_s.f(i) with =)
+ERROR 42501: permission denied for function f
+
+> alter domain a369g_s.d add check (a369g_s.g(value) > 0)
+ERROR 42501: permission denied for function g
+
+> alter domain a369g_s.d add constraint nv check (a369g_s.g(value) > 0) not valid
+-- ALTER DOMAIN
+
+> alter domain a369g_s.d validate constraint nv
+ERROR 42501: permission denied for function g
+
+> alter domain a369g_s.d set not null
+-- ALTER DOMAIN
+
+> alter table a369g_s.p attach partition a369g_s.a1 for values from (10) to (30)
+ERROR 42501: permission denied for function f
+
+> alter table a369g_s.p attach partition a369g_s.a2 for values from (30) to (40)
+ERROR 42501: permission denied for function f
+
+> create table a369g_s.p2 partition of a369g_s.p for values from (40) to (50)
+-- CREATE TABLE
+
+> create table a369g_s.pd partition of a369g_s.p default
+-- CREATE TABLE
+
+> create table a369g_s.p3 partition of a369g_s.p for values from (50) to (60)
+ERROR 42501: permission denied for function f
+
+> alter table a369g_s.nv validate constraint c
+-- ALTER TABLE
+
+> alter table a369g_s.nr validate constraint c
+ERROR 42501: permission denied for function f
+
+> create table a369g_s.lk (like a369g_s.nr including all)
+-- CREATE TABLE
+
+> create table a369g_s.ct as select a369g_s.f(1)
+ERROR 42501: permission denied for function f
+
+> create materialized view a369g_s.mv as select a369g_s.f(1) as a
+ERROR 42501: permission denied for function f
+
+> create view a369g_s.vw as select a369g_s.f(1) as a
+-- CREATE VIEW
+
+> create table a369g_s.dd(a int default a369g_s.f(1), check (a369g_s.f(a) > 0))
+-- CREATE TABLE
+
+> insert into a369g_s.gn values (2)
+-- INSERT 0 1
+
+> create trigger t before insert on a369g_s.gn for each row when (a369g_s.f(new.i) > 0) execute function suppress_redundant_updates_trigger()
+-- CREATE TRIGGER
+
+> create policy po on a369g_s.gn using (a369g_s.f(i) > 0)
+-- CREATE POLICY
+
+> create rule ru as on insert to a369g_s.gn where a369g_s.f(new.i) > 0 do also select 1
+-- CREATE RULE
+
+> create statistics a369g_s.st on (a369g_s.f(i)), z from a369g_s.r
+-- CREATE STATISTICS
+
+> analyze a369g_s.r
+ERROR 42501: permission denied for function f
+
+> alter table a369g_s.gn alter i type bigint
+ERROR 0A000: cannot alter type of a column used in a trigger definition
+DETAIL: trigger t on table a369g_s.gn depends on column "i"
+
+> reset role
+-- RESET
+
+> drop schema a369g_s cascade
+NOTICE 00000: drop cascades to 15 other objects
+DETAIL: drop cascades to function a369g_s.f(integer)
+DETAIL: drop cascades to function a369g_s.g(integer)
+DETAIL: drop cascades to table a369g_s.e
+DETAIL: drop cascades to table a369g_s.r
+DETAIL: drop cascades to type a369g_s.d
+DETAIL: drop cascades to table a369g_s.dc
+DETAIL: drop cascades to table a369g_s.p
+DETAIL: drop cascades to table a369g_s.a1
+DETAIL: drop cascades to table a369g_s.a2
+DETAIL: drop cascades to table a369g_s.gn
+DETAIL: drop cascades to table a369g_s.nv
+DETAIL: drop cascades to table a369g_s.nr
+DETAIL: drop cascades to table a369g_s.lk
+DETAIL: drop cascades to view a369g_s.vw
+DETAIL: drop cascades to table a369g_s.dd
+-- DROP SCHEMA
+
+> drop role a369g_ow
+-- DROP ROLE
+

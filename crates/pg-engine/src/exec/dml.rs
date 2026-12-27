@@ -339,6 +339,7 @@ fn check_row_except(
             .column(&c.name));
         }
     }
+    crate::sql::binder::perms::may_compute((t.oid, 'c'), &rules.check_calls, ctx)?;
     for (name, expr) in &rules.checks {
         // CHECK passes on NULL (unknown).
         if eval(expr, row, ctx)? == Value::Bool(false) {
@@ -416,8 +417,9 @@ pub fn partition_ok(rules: &TableRules, row: &[Value], ctx: &ExecCtx) -> Result<
     let Some(levels) = &rules.part_check else {
         return Ok(true);
     };
-    crate::sql::binder::partition::check_levels(levels, &mut |key| {
-        key.iter().map(|e| eval(e, row, ctx)).collect()
+    crate::sql::binder::partition::check_levels(levels, &mut |l| {
+        crate::sql::binder::perms::may_compute((l.parent.oid, 'r'), &l.calls, ctx)?;
+        l.key.iter().map(|e| eval(e, row, ctx)).collect()
     })
 }
 
@@ -512,6 +514,7 @@ pub fn route_row(routing: &PartRouting, row: &[Value], ctx: &ExecCtx) -> Result<
     let mut at = RouterRef::Planned(&routing.router);
     loop {
         let r = &*at;
+        crate::sql::binder::perms::may_compute((r.table.oid, 'r'), &r.calls, ctx)?;
         let key: Vec<Value> = r.key.iter().map(|e| eval(e, row, ctx)).collect::<Result<_>>()?;
         crate::catalog::partition::check_hashable(&r.unhashable, &key)?;
         let found = {
@@ -787,8 +790,9 @@ pub fn insert_routed_oc(
     ctx: &ExecCtx,
 ) -> Result<Routed> {
     if let Some(levels) = &routing.check
-        && !crate::sql::binder::partition::check_levels(levels, &mut |key| {
-            key.iter().map(|e| eval(e, &row, ctx)).collect()
+        && !crate::sql::binder::partition::check_levels(levels, &mut |l| {
+            crate::sql::binder::perms::may_compute((l.parent.oid, 'r'), &l.calls, ctx)?;
+            l.key.iter().map(|e| eval(e, &row, ctx)).collect()
         })?
     {
         let t = &routing.router.table;
@@ -912,11 +916,30 @@ pub fn finish_routed(
 }
 
 /// Index key values for a row, or None if the row isn't in the (partial) index.
+///
+/// They run as the current user, the writer or in a maintenance command the owner, who needs EXECUTE on the functions
+/// they call: FormIndexDatum's ExecPrepareExpr asks, the first time a statement forms one.
 pub fn index_values(ix: &BoundIndex, row: &[Value], ctx: &ExecCtx) -> Result<Option<Vec<Value>>> {
+    form_values(ix, row, true, ctx)
+}
+
+/// `index_values` of a row that is there already, which PostgreSQL doesn't form: no right is asked for.
+pub(super) fn index_values_again(ix: &BoundIndex, row: &[Value], ctx: &ExecCtx) -> Result<Option<Vec<Value>>> {
+    form_values(ix, row, false, ctx)
+}
+
+fn form_values(ix: &BoundIndex, row: &[Value], ask: bool, ctx: &ExecCtx) -> Result<Option<Vec<Value>>> {
+    use crate::sql::binder::perms::may_compute;
+    if ask {
+        may_compute((ix.index.oid, 'p'), &ix.predicate_calls, ctx)?;
+    }
     if let Some(p) = &ix.predicate
         && !eval_bool(p, row, ctx)?
     {
         return Ok(None);
+    }
+    if ask {
+        may_compute((ix.index.oid, 'k'), &ix.key_calls, ctx)?;
     }
     // (An index of columns, the usual one: their values as `eval` gives them, without its
     // stack check and dispatch a column.)
@@ -1193,8 +1216,8 @@ pub(crate) fn misplaced_rows(leaf: &Arc<Table>, parent: u32, ctx: &ExecCtx) -> R
     for r in rows {
         ctx.check()?;
         let row = decode_table_row(leaf, &r?.1)?;
-        let fits = crate::sql::binder::partition::check_levels(std::slice::from_ref(&level), &mut |key| {
-            key.iter().map(|e| crate::sql::expr::eval(e, &row, ctx)).collect()
+        let fits = crate::sql::binder::partition::check_levels(std::slice::from_ref(&level), &mut |l| {
+            l.key.iter().map(|e| crate::sql::expr::eval(e, &row, ctx)).collect()
         })?;
         n += u64::from(!fits);
     }
@@ -6311,8 +6334,9 @@ impl InsertNode {
                         }
                         let fits = match &l.check {
                             Some(levels) => {
-                                crate::sql::binder::partition::check_levels(levels, &mut |key| {
-                                    key.iter().map(|e| eval(e, &g, ctx)).collect()
+                                crate::sql::binder::partition::check_levels(levels, &mut |l| {
+                                    crate::sql::binder::perms::may_compute((l.parent.oid, 'r'), &l.calls, ctx)?;
+                                    l.key.iter().map(|e| eval(e, &g, ctx)).collect()
                                 })?
                             }
                             None => true,
@@ -7780,7 +7804,7 @@ fn put_entry_key(out: &mut Vec<u8>, t: &Table, bix: &BoundIndex, row: &[Value], 
         super::scan::index_entry_key_of(out, t, &bix.index, vals, dkey, &bix.colls);
         return Ok(true);
     }
-    match index_values(bix, row, ctx)? {
+    match index_values_again(bix, row, ctx)? {
         Some(vals) => {
             out.extend_from_slice(&index_entry_key(t, &bix.index, &vals, dkey, &bix.colls));
             Ok(true)

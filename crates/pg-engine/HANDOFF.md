@@ -50561,3 +50561,19 @@ The Sort the planner puts under a merge join has no `using` either, by the value
 Whoever leaves a sort out because of its input's order asks `same_orders` first (both Incremental Sorts, `SortedSetOp::input`, the arms of `union_merged`): what orders the rows below must go by the values just when the reader does, and an order that isn't found above a merge join isn't trusted. **A new reader of a presorted input has to ask it too**; the debug builds' `widths::in_order` names them.
 18.6 merges by the collation and stops there too; ours reads such an outer side to its end. To stop as early, `merge_sort_keys` would need the collation's `<`, for the stop and for `mergesim`.
 Locale test `a370_order_of_a_subselect`; ~/.cache/a370/r7/all44.sh asks an engine some 5,000 such questions beside 18.6, above.py 2,700 of every kind of node above a merge join.
+
+**EXECUTE on what stored expressions call** (a369-0f, 2026-12-27). A CHECK, a default, a domain, an index, a partition key and a trigger's WHEN run their
+functions with the rights of whoever writes, and EXECUTE on them is asked for. (Generated columns, policies and casts did.)
+- `TableRules`, `BoundIndex`, `BoundTrigger`, `PartLevel` and `PartRouter` carry the functions they call (`plan::Calls`, None for none: a write without a
+  user's functions compares one pointer). `perms::may_compute` asks before an expression is first computed and remembers it for the session, the
+  catalog's version and the user.
+- When, as 18.6: with the first row a CHECK, an index's expression, a partition key, a WHEN; as the statement starts, rows or not, a default that is used
+  and a domain (`note_column_calls`, in the statement's own rights); COPY a domain with its first value.
+- As whom: the current role, through a view too; DDL and maintenance the table's owner (index builds, ANALYZE), or whoever rewrites the table. ADD CHECK,
+  ADD COLUMN, ATTACH, VALIDATE and a partial index ask before they look for a row, a domain's CHECK too. What only defines asks nothing.
+- Open: a CHECK, a domain's CHECK or a rule's condition over an SQL function whose body names a schema its maker can't use is refused as it is made; REVOKE
+  on information_schema and pg_catalog does nothing; a partition key's operator class outside pg_catalog and an identity's sequence are shown without
+  their schema; EXPLAIN shows "*TARGET*" for the relation under a view that has rules.
+- A user's operator or cast asks for EXECUTE on its function too, in every statement (`Binder::require_routine`). Open: a built-in function revoked under
+  its operator, and the equality DISTINCT and GROUP BY use, aren't asked for.
+Tests: goldens `a369_execute_stored`, `_columns`, `_owner`, `_operators`, `_writers`.
