@@ -8,6 +8,10 @@
 
 use std::cell::Cell;
 
+/// What the patterns of one request may take, about a second: those of a search's aggregations
+/// or of an ES|QL query together, and each regexp query.
+pub const REQUEST: u64 = 200_000_000;
+
 /// What a state or a transition takes to make.
 pub(super) const MADE: usize = 16;
 /// What a member of a determinized state's set takes.

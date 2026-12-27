@@ -24,10 +24,6 @@ use crate::xparser::{Token, XParser};
 
 const HASH_PARTITIONING_SEED: u32 = 31;
 
-/// The steps all regexes of one request may take to compile together, about a second, however
-/// often one is tried.
-const STEPS: u64 = 200_000_000;
-
 /// The steps it takes to read a byte of a regex again.
 const READ: u64 = 16;
 
@@ -117,11 +113,12 @@ impl IncludeExclude {
     }
 
     /// Compiles the regexes, which are counted in the shard's [`room`]. Those of one request
-    /// share the states and the work one of them alone may take, and all tries the same `steps`.
+    /// share the states and the work one of them alone may take, and all tries the same `steps`
+    /// ([`steps::REQUEST`]).
     fn compile(&self, steps: &mut Option<u64>) -> Result<Arc<Dfa>> {
         let read: usize = [&self.include, &self.exclude].into_iter().flatten().map(String::len).sum();
         let sharing = self.patterns.load(Ordering::Relaxed).max(1);
-        let steps = steps.get_or_insert(STEPS / sharing as u64);
+        let steps = steps.get_or_insert(steps::REQUEST / sharing as u64);
         if *steps == 0 {
             return Err(too_long(read));
         }

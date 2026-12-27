@@ -22,7 +22,7 @@ use std::any::Any;
 use std::ops::Bound;
 use std::sync::Arc;
 
-use search_codec::automaton::{Automaton, Dfa, Prefix};
+use search_codec::automaton::{Automaton, Dfa, Prefix, steps};
 use search_codec::{NO_MORE_DOCS, PostingsCursor, PostingsFlags, TermState, TermsIter, TermsReader};
 
 use crate::buffer::MAX_TERM_LENGTH;
@@ -175,7 +175,7 @@ impl MultiTermQuery {
                 400,
             ));
         }
-        let aut = search_codec::automaton::regexp::compile(pattern, flags, case_insensitive, max_determinized_states)
+        let aut = steps::within(&mut { steps::REQUEST }, || search_codec::automaton::regexp::compile(pattern, flags, case_insensitive, max_determinized_states))
             .map_err(|e| match e {
                 search_codec::automaton::regexp::RegexpError::TooComplex(t) => {
                     Error::es("too_complex_to_determinize_exception", t.to_string(), 400)
