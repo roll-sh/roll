@@ -121,6 +121,7 @@ pub type Interrupt = Arc<dyn Fn() + Send + Sync>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub wait_timeout: Duration,
+    pub net_read_timeout: Duration,
     pub net_write_timeout: Duration,
     pub max_allowed_packet: usize,
     /// Of [`mysql_proto::status`].

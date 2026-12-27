@@ -130,7 +130,7 @@ impl Budget {
     /// `n` of it, as soon as there is so much, but no later than `until`. Those of the same owner or database get it in the order
     /// they asked in; only who asks for next to nothing doesn't stand behind the others.
     pub async fn wait(self: &Arc<Self>, who: &Who, n: usize, until: Instant) -> Result<Hold, Full> {
-        let got = {
+        let mut got = {
             let mut h = self.held.lock();
             if (h.waiting.is_empty() || n <= self.small) && self.add(&mut h, who, n).is_ok() {
                 return Ok(self.hold(who, n));
@@ -143,12 +143,18 @@ impl Budget {
                 return self.add(&mut h, who, n).map(|()| self.hold(who, n));
             }
             h.waiting.push_back(Waiting { who: who.clone(), n, to });
-            got
+            InLine { of: self, got, waits: true }
         };
         self.grant();
-        match tokio::time::timeout_at(until, got).await {
-            Ok(Ok(hold)) => Ok(hold),
-            _ => self.take(who, n),
+        match tokio::time::timeout_at(until, &mut got.got).await {
+            Ok(Ok(hold)) => {
+                got.waits = false;
+                Ok(hold)
+            }
+            _ => {
+                drop(got);
+                self.take(who, n)
+            }
         }
     }
 
@@ -274,6 +280,22 @@ impl Budget {
     }
 }
 
+/// A place in the queue. Who gives up leaves it at once: others may have come to stand behind it, or found it full.
+struct InLine<'a> {
+    of: &'a Arc<Budget>,
+    got: oneshot::Receiver<Hold>,
+    waits: bool,
+}
+
+impl Drop for InLine<'_> {
+    fn drop(&mut self) {
+        if self.waits {
+            self.got.close();
+            self.of.grant();
+        }
+    }
+}
+
 /// What is held of a budget, until it's dropped.
 pub struct Hold {
     budget: Arc<Budget>,
@@ -382,6 +404,30 @@ mod tests {
     fn nothing_is_left(b: &Budget) -> bool {
         let h = b.held.lock();
         h.node == 0 && h.owners.is_empty() && h.databases.is_empty() && h.waiting.is_empty()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn who_gives_up_leaves_the_queue() {
+        let (b, who) = (Budget::of_one(100, 10), Who::new("a", "a"));
+        let first = b.take(&who, 60).unwrap();
+        let wait = |n, seconds| {
+            let (b, who) = (b.clone(), who.clone());
+            tokio::spawn(async move { b.wait(&who, n, Instant::now() + Duration::from_secs(seconds)).await.map(|h| (h, Instant::now())) })
+        };
+        let began = Instant::now();
+        // Ten ask for more than is left, and nobody else gets in line.
+        let many: Vec<_> = (0..9).map(|_| wait(50, 1)).chain([wait(50, 100)]).collect();
+        tokio::task::yield_now().await;
+        assert!(wait(50, 100).await.unwrap().is_err());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        // Nine have given up. What fits stands behind the one that is left, until it goes too: by itself or because nobody asks any more.
+        let small = wait(30, 100);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(!small.is_finished());
+        many[9].abort();
+        assert_eq!(small.await.unwrap().unwrap().1 - began, Duration::from_secs(4));
+        drop(first);
+        assert!(nothing_is_left(&b));
     }
 
     #[tokio::test]
