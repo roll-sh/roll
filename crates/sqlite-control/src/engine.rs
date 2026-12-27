@@ -188,9 +188,9 @@ impl Engine {
     /// opened under an older lease isn't: another node may have written to it since. Nor is what it was before
     /// a restore. (That closes it, but only on the node that ran it: the lease may have gone to another
     /// meanwhile, which opened what was still the database's data then.)
-    fn ready(&self, id: &str, tenant: &str) -> Option<(Awake, i64)> {
+    fn ready(&self, id: &str, tenant: &str) -> Option<(Awake, i64, String)> {
         let lease = self.lease(id)?;
-        self.look(id, |o| if o.lease == lease && o.tenant == tenant { Some((o.ask().ok()?, lease)) } else { None })
+        self.look(id, |o| if o.lease == lease && o.tenant == tenant { Some((o.ask().ok()?, lease, o.tenant.clone())) } else { None })
     }
 
     /// `what` of database `id`, if it is open and nobody is opening or closing it. The map is held
@@ -213,8 +213,9 @@ impl Engine {
         Ok(self.held(id, &tenant).await?.0)
     }
 
-    /// The same for whoever just read where its data is, and what [`Engine::lease`] said when it was opened.
-    async fn held(&self, id: &str, tenant: &str) -> Result<(Awake, i64)> {
+    /// The same for whoever just read where its data is. And what [`Engine::lease`] said when it was opened, and
+    /// where the data of what is open is: a restore may have put it elsewhere since that was read.
+    async fn held(&self, id: &str, tenant: &str) -> Result<(Awake, i64, String)> {
         if let Some(db) = self.ready(id, tenant) {
             return Ok(db);
         }
@@ -227,7 +228,7 @@ impl Engine {
         }
     }
 
-    async fn opened(&self, id: &str) -> Result<(Awake, i64)> {
+    async fn opened(&self, id: &str) -> Result<(Awake, i64, String)> {
         let slot = self.slot(id);
         let mut place = slot.lock().await;
         // A WebSocket that said nothing for a while finds the lease given back: it's taken again, or the
@@ -256,7 +257,7 @@ impl Engine {
         };
         let lease = guard.as_ref().map_or(0, |g| g.tenure() as i64);
         if let Some(o) = place.as_ref().filter(|o| o.lease == lease && o.tenant == d.tenant) {
-            return Ok((o.ask()?, lease));
+            return Ok((o.ask()?, lease, d.tenant));
         }
         if let Some(old) = place.take() {
             self.let_go(id, old, true).await;
@@ -278,14 +279,14 @@ impl Engine {
                 return Err(e);
             }
         };
-        let (db, asked) = (o.db.clone(), o.ask());
+        let (db, asked, tenant) = (o.db.clone(), o.ask(), o.tenant.clone());
         *place = Some(o);
         self.usage.add(id, Used { wakes: 1, ..Default::default() });
         if let Some(me) = self.me.upgrade() {
             tokio::spawn(me.watch(id.to_string(), db));
         }
         drop(guard);
-        Ok((asked?, lease))
+        Ok((asked?, lease, tenant))
     }
 
     /// SQL for database `id` over its open `store`. Its process starts with the first request.
@@ -491,7 +492,7 @@ impl sqlite_server::Database for One {
     /// while, its stream waited): the token has to be good still.
     async fn open(&self) -> Result<Awake, Refused> {
         let tenant = self.engine.tokens.opens(&self.token, &self.id).map_err(refused)?.ok_or_else(Refused::unauthorized)?;
-        let (db, lease) = self.engine.held(&self.id, &tenant).await.map_err(refused)?;
+        let (db, lease, tenant) = self.engine.held(&self.id, &tenant).await.map_err(refused)?;
         self.under.store(lease, Relaxed);
         *self.tenant.lock() = tenant;
         Ok(db)
@@ -602,6 +603,8 @@ mod tests {
         let s = crate::Sqlite::new(catalog, store, worker, Duration::ZERO, "eu", Address::Shared("http://127.0.0.1:1".into())).unwrap();
         let d = s.control.create(Settings { name: Some("a".into()), ..Default::default() }).await.unwrap();
         let found = s.engine.db(&d.id).await.unwrap();
+        // (Whoever read where its data was before a restore hears where it is.)
+        assert_eq!(s.engine.held(&d.id, "sqlite/before").await.unwrap().2, d.tenant);
         tokio::time::sleep(Duration::from_millis(300)).await;
         // (An import uses it without a process.)
         assert!(found.rewrite().await.is_ok(), "it was closed under the request");
