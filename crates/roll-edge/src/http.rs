@@ -11,7 +11,7 @@
 //! [`serve_plain`] is the plain-HTTP listener: ACME HTTP-01 answers and redirects to HTTPS.
 
 use crate::acme::Http01;
-use crate::drain::Drain;
+use crate::drain::{Drain, GOODBYE};
 use crate::hosts::{Host, Hostnames};
 use crate::listener::{self, Accepted, ListenOptions};
 use crate::trusted::TrustedProxies;
@@ -27,10 +27,12 @@ use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::server::TlsStream;
 use tower::ServiceExt as _;
-use tracing::debug;
+use tracing::{debug, info};
 
 /// Where a request goes.
 #[derive(Clone)]
@@ -138,25 +140,51 @@ pub async fn serve(listener: TcpListener, tls: Arc<ServerConfig>, cfg: Arc<Https
                     drain.finishing().await;
                 }
             };
-            let conn = hyper::server::conn::http1::Builder::new()
+            let mut conn = hyper::server::conn::http1::Builder::new()
                 .timer(TokioTimer::new())
                 .header_read_timeout(Duration::from_secs(30))
                 .serve_connection(TokioIo::new(stream), svc)
                 .with_upgrades();
-            tokio::pin!(conn);
+            // Closed with nothing asked on it: whatever still comes is a request that's lost.
+            let mut silent = false;
             let result = tokio::select! {
-                r = conn.as_mut() => r,
+                r = &mut conn => r,
                 _ = last => {
-                    conn.as_mut().graceful_shutdown();
-                    conn.await
+                    silent = Arc::strong_count(&requests) == 1;
+                    std::pin::Pin::new(&mut conn).graceful_shutdown();
+                    (&mut conn).await
                 }
             };
+            // `None`: a WebSocket's now.
+            let Some(left) = conn.into_parts() else { return };
             if let Err(e) = result {
+                silent |= e.is_timeout() && left.read_buf.is_empty();
                 debug!(%peer, error = %e, "edge: HTTP connection ended with an error");
+            }
+            if goodbye(left.io.into_inner()).await && silent {
+                info!("edge: a request came on a connection just closed; it got no answer");
             }
         }
     })
     .await
+}
+
+/// Close `io`'s socket, and wait for the client to close it too ([`GOODBYE`] at most). Letting go
+/// of it at once resets the connection when anything still comes in on it, a TLS client's own
+/// goodbye included, and a reset can take the last answer from a client that hasn't read it yet
+/// (RFC 9112 §9.6). Whether the client sent more than its goodbye.
+async fn goodbye(mut io: TlsStream<TcpStream>) -> bool {
+    let mut more = false;
+    let _ = tokio::time::timeout(GOODBYE, async {
+        let _ = io.get_mut().0.shutdown().await;
+        let mut buf = vec![0; 4096];
+        while io.read(&mut buf).await? > 0 {
+            more = true;
+        }
+        Ok::<_, std::io::Error>(())
+    })
+    .await;
+    more
 }
 
 /// Where ACME HTTP-01 tokens are asked for.
