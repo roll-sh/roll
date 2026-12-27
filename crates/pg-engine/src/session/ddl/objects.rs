@@ -2971,8 +2971,13 @@ impl Ddl<'_, '_> {
             return Err(Error::new(code::INVALID_OBJECT_DEFINITION, "cannot specify a canonical function without a pre-created shell type")
                 .hint("Create the type as a shell type, then create its canonicalization function, then do a full CREATE TYPE."));
         }
+        let mut subdiff_fn = 0;
         let subdiff = match subdiff {
-            Some(parts) => Some(self.range_subdiff(&parts, &subtype)?),
+            Some(parts) => {
+                let (oid, name) = self.range_subdiff(&parts, &subtype)?;
+                subdiff_fn = oid;
+                Some(name)
+            }
             None => None,
         };
         let (multi_schema, multi_name) = match multi {
@@ -3017,6 +3022,7 @@ impl Ddl<'_, '_> {
             owner,
             subtype,
             subdiff,
+            subdiff_fn,
             canonical: None,
             collation,
             coll_def: crate::types::collation::static_by_oid(collation)
@@ -3037,8 +3043,8 @@ impl Ddl<'_, '_> {
         Ok("CREATE TYPE".into())
     }
 
-    /// A range's subtype_diff function: `f(subtype, subtype) returns float8`, immutable.
-    fn range_subdiff(&self, parts: &[String], subtype: &DataType) -> Result<String> {
+    /// A range's subtype_diff function, `f(subtype, subtype) returns float8`, immutable: its oid and name.
+    fn range_subdiff(&self, parts: &[String], subtype: &DataType) -> Result<(u32, String)> {
         let name = parts.last().cloned().unwrap_or_default();
         let schemas: Vec<u32> = match parts.len() {
             1 => self.cat.effective_path(self.search_path()),
@@ -3096,7 +3102,7 @@ impl Ddl<'_, '_> {
         }
         // (findRangeSubtypeDiffFunction: ANALYZE and indexes will run it.)
         self.require_execute(oid, &name)?;
-        Ok(name)
+        Ok((oid, name))
     }
 
     pub(super) fn alter_enum(&mut self, s: &pb::AlterEnumStmt) -> Result<String> {
