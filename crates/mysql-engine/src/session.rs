@@ -190,7 +190,7 @@ impl Session {
 
     pub(crate) async fn wake(engine: Arc<Engine>, asleep: Asleep) -> Result<Session> {
         let mut s = Session::fresh(engine, asleep.login, Killer::default());
-        s.log_in().await?;
+        s.come_back().await?;
         s.take_roles(asleep.roles);
         s.me.database(asleep.database.as_deref());
         s.counts = asleep.counts;
@@ -563,13 +563,26 @@ impl Session {
         Box::pin(self.admit()).await.inspect_err(|_| self.killer.kill_connection())
     }
 
+    /// The same for one that was asleep, which its client doesn't know. It isn't a login: a password that
+    /// expired meanwhile is asked for by the next one.
+    async fn come_back(&mut self) -> Result<()> {
+        let out = Box::pin(self.look_up()).await.and_then(|_| self.is_open());
+        out.inspect_err(|_| self.killer.kill_connection())
+    }
+
+    /// 3118 for an account that is locked.
+    fn is_open(&self) -> Result<()> {
+        if matches!(self.login.access, Access::Account { .. }) && self.rights.account().locked {
+            return Err(Error::new(3118, format!("Access denied for user '{}'@'{}'. Account is locked.", self.login.user, self.login.host)));
+        }
+        Ok(())
+    }
+
     async fn admit(&mut self) -> Result<()> {
         self.look_up().await?;
+        self.is_open()?;
         let a = self.rights.account();
         if matches!(self.login.access, Access::Account { .. }) {
-            if a.locked {
-                return Err(Error::new(3118, format!("Access denied for user '{}'@'{}'. Account is locked.", self.login.user, self.login.host)));
-            }
             let since = now_micros() / 1000 - a.password_ms;
             if a.expired || a.lifetime_days.is_some_and(|d| d > 0 && since > d as i64 * 86_400_000) {
                 return Err(Error::new(1862, "Your password has expired. To log in you must change it using a client that supports expired passwords."));
