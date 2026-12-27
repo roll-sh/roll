@@ -22,3 +22,4 @@ Known, and left as they are (whoever finds them again needn't report them):
     1292, seems to change with an index there. Here it's the same with and without one.
   - 1 BETWEEN 2 AND (...): the third value is evaluated there, not here.
   - HASH (ts) of a TIMESTAMP itself, and of CURDATE(), RAND() and the like: refused on both, with other codes.
+  - NULLIF(f(), x) calls f twice there when the two differ, once here.
