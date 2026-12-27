@@ -60,11 +60,17 @@ struct Pending {
 pub struct Usage {
     catalog: Catalog,
     pending: Mutex<Pending>,
+    written: std::sync::OnceLock<Box<dyn Fn(&[String]) + Send + Sync>>,
 }
 
 impl Usage {
     pub fn new(catalog: Catalog) -> Arc<Self> {
-        Arc::new(Self { catalog, pending: Mutex::default() })
+        Arc::new(Self { catalog, pending: Mutex::default(), written: Default::default() })
+    }
+
+    /// Tell `f` which databases did something, after each time that is written. Set once.
+    pub(crate) fn on_written(&self, f: Box<dyn Fn(&[String]) + Send + Sync>) {
+        let _ = self.written.set(f);
     }
 
     /// Count what database `id` just did.
@@ -103,6 +109,7 @@ impl Usage {
         }
         let me = self.clone();
         let written = tokio::task::spawn_blocking(move || {
+            let ids: Vec<String> = used.iter().map(|u| u.0.clone()).collect();
             for part in used.chunks(500) {
                 if me.catalog.record(part).is_err() {
                     // Each by itself: what is wrong with one is no reason to lose count of the others.
@@ -119,6 +126,9 @@ impl Usage {
                         p.used.insert(id.clone(), u);
                     }
                 }
+            }
+            if let Some(f) = me.written.get() {
+                f(&ids);
             }
         });
         if let Err(e) = written.await {

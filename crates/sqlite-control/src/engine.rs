@@ -288,7 +288,11 @@ impl Engine {
         let meter = move |u: sqlite_worker::Used| {
             usage.add(&id, Used { queries: count(u.queries), rows_read: count(u.rows_read), rows_written: count(u.rows_written), commits: count(u.commits), ..Default::default() });
         };
-        Db::open_of(&self.pool, who, store, meter).map_err(|e| Error::Busy(e.to_string()))
+        let db = Db::open_of(&self.pool, who, store, meter).map_err(|e| Error::Busy(e.to_string()))?;
+        if let Some(c) = self.control.get().and_then(Weak::upgrade) {
+            db.may_grow(c.may_grow(&payer.account));
+        }
+        Ok(db)
     }
 
     /// Let a database go once nobody uses it, or when it can't go on here: its process first, and
@@ -407,6 +411,14 @@ impl tenant_control::Engine for Engine {
 
     fn is_open(&self, id: &str) -> bool {
         self.open.lock().contains_key(id)
+    }
+
+    fn may_grow(&self, id: &str, yes: bool) {
+        self.look(id, |o| Some(o.db.may_grow(yes)));
+    }
+
+    fn stored_now(&self, id: &str) -> Option<i64> {
+        self.look(id, |o| Some(o.db.store().snapshot().ok()?.pages() as i64 * PAGE as i64))
     }
 
     fn wake<'a>(&'a self, d: &'a Database) -> Fut<'a, Result<()>> {

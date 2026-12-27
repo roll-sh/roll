@@ -5,7 +5,7 @@ use crate::{Control, Database, Error, Page, Result, Settings, run_on_owner};
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{FromRequest, FromRequestParts, Path, Request, State};
-use axum::http::{Extensions, HeaderName, HeaderValue, StatusCode, request::Parts};
+use axum::http::{Extensions, HeaderMap, HeaderName, HeaderValue, StatusCode, request::Parts};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
@@ -87,6 +87,11 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequestParts<S> for Params<T> {
 /// Run `f` to its end, also when the client that asked for it leaves.
 async fn whole<T: Send + 'static>(f: impl Future<Output = Result<T>> + Send + 'static) -> Result<T> {
     tokio::spawn(f).await.map_err(|e| Error::Internal(e.into()))?
+}
+
+/// The workspace project that a new database goes in: its account pays for it.
+pub fn project_of(headers: &HeaderMap) -> Option<String> {
+    headers.get("x-roll-project")?.to_str().ok().map(|p| p.trim().to_string()).filter(|p| !p.is_empty())
 }
 
 /// Middleware: a route with `{id}` in its path runs on that database's owner.

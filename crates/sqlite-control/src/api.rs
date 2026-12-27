@@ -14,7 +14,7 @@ use sqlite_server::{DumpFormat, Query, QueryError, Statement};
 use sqlite_worker::{Answer, PAGE, Value as Sql, store::MAX_PAGES};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tenant_control::api::{Body, Params, Raw, on_owner, routes, view};
+use tenant_control::api::{Body, Params, Raw, on_owner, project_of, routes, view};
 use tenant_control::{Database, Error, HISTORY_DAYS, MAX_HISTORY_DAYS, PRICING, RECOVER_DAYS, Result, Settings};
 
 /// A query's body: its statements and their values.
@@ -86,7 +86,8 @@ fn made(s: &Sqlite, d: &Database, token: bool) -> Result<Response> {
     Ok((StatusCode::CREATED, Json(v)).into_response())
 }
 
-async fn create(State(s): Me, Body(b): Body<CreateBody>) -> Result<Response> {
+async fn create(State(s): Me, headers: axum::http::HeaderMap, Body(mut b): Body<CreateBody>) -> Result<Response> {
+    b.settings.project = project_of(&headers);
     let d = s.control.create(b.settings).await?;
     made(&s, &d, b.token)
 }

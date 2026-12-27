@@ -105,6 +105,7 @@ impl Catalog {
     pub fn open(db: Db, product: Product) -> Result<Self> {
         db.ensure_schema(SCHEMA)?;
         db.add_column("usage_days", "kept_bytes", "INTEGER NOT NULL DEFAULT 0")?;
+        Self::add_accounts(&db)?;
         Ok(Self { db, product })
     }
 
@@ -115,14 +116,6 @@ impl Catalog {
 
     pub fn product(&self) -> Product {
         self.product
-    }
-
-    pub fn insert(&self, d: &Database) -> Result<()> {
-        self.db.execute(
-            &format!("INSERT INTO databases ({COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"),
-            params![d.id, d.name, d.region, d.tenant, d.parent_id, d.parent_at_ms, d.history_days, d.protected, d.size_bytes, d.created_ms, d.last_used_ms, d.deleted_ms, d.purge_ms],
-        )?;
-        Ok(())
     }
 
     /// The database `id`, deleted ones too.
@@ -228,7 +221,7 @@ impl Catalog {
 
     /// Out of the trash; false when it isn't there (or its days there are over).
     pub fn undelete(&self, id: &str) -> Result<bool> {
-        Ok(self.db.execute("UPDATE databases SET deleted_ms = NULL, purge_ms = NULL WHERE id = ?1 AND purge_ms > ?2", params![id, now_ms()])? > 0)
+        Ok(self.db.write(|c| undelete(c, id))?)
     }
 
     /// Swap the data of `d` and `other` (a deleted database): what `d` held goes to the trash with
@@ -399,9 +392,22 @@ fn move_bill(c: &code_sql::Conn<'_>, id: &str, was: &str) -> code_sql::Result<()
     stores(c, id, Some(0))
 }
 
+pub(crate) fn insert(c: &code_sql::Conn<'_>, d: &Database) -> code_sql::Result<()> {
+    c.execute(
+        &format!("INSERT INTO databases ({COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"),
+        params![d.id, d.name, d.region, d.tenant, d.parent_id, d.parent_at_ms, d.history_days, d.protected, d.size_bytes, d.created_ms, d.last_used_ms, d.deleted_ms, d.purge_ms],
+    )
+    .map(drop)
+}
+
+/// False: it isn't there, or its time in the trash is over.
+pub(crate) fn undelete(c: &code_sql::Conn<'_>, id: &str) -> code_sql::Result<bool> {
+    Ok(c.execute("UPDATE databases SET deleted_ms = NULL, purge_ms = NULL WHERE id = ?1 AND purge_ms > ?2", params![id, now_ms()])? > 0)
+}
+
 /// From today on database `id` stores `own` bytes of its own (`None`: what it did), and pays for what is
 /// [kept](Catalog::keep) for its tenant.
-fn stores(c: &code_sql::Conn<'_>, id: &str, own: Option<i64>) -> code_sql::Result<()> {
+pub(crate) fn stores(c: &code_sql::Conn<'_>, id: &str, own: Option<i64>) -> code_sql::Result<()> {
     let day = now_ms().div_euclid(DAY_MS);
     c.execute(
         "INSERT INTO usage_days (id, day, queries, rows_read, rows_written, commits, wakes, stored_bytes, kept_bytes)

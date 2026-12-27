@@ -447,3 +447,44 @@ async fn what_is_undeleted_just_in_time_stays() {
     n.sqlite.control.housekeeping().await.unwrap();
     assert!(catalog.find(id).unwrap().is_none());
 }
+
+/// What an account may have (docs/databases/README.md): past the number nothing new is made, past the storage nothing
+/// grows, and deleting helps at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_account_has_what_its_plan_gives() {
+    use tenant_control::{Allowance, Held, Limits};
+    let n = Node::start().await;
+    let limits = Some(Limits { databases: 2, stored_bytes: 2_000_000 });
+    n.sqlite.control.allowances(Box::new(move |_| Ok(Some(Allowance { account: "usr_a".into(), plan: "free".into(), limits, elsewhere: Held::default() }))));
+    let all = "/v1/sqlite/databases";
+    let make = async || n.call("POST", all, json!({ "name": "a" })).await;
+    let (_, a) = make().await;
+    let (_, b) = make().await;
+    let (a, b) = (a["id"].as_str().unwrap(), b["id"].as_str().unwrap());
+    let refused = |r: (StatusCode, Value)| assert_eq!((r.0, &r.1["code"]), (StatusCode::CONFLICT, &json!("limit_reached")), "{}", r.1);
+    refused(make().await);
+    refused(n.call("POST", &format!("{all}/{a}/branches"), json!({})).await);
+    n.ok("DELETE", &format!("{all}/{b}"), Value::Null).await;
+    let c = n.ok("POST", all, json!({ "name": "c" })).await;
+    refused(n.call("POST", &format!("{all}/{b}/undelete"), Value::Null).await);
+
+    // Within a minute, which is when what databases did is written.
+    let sql = async |id: &str, sql: &str| n.call("POST", &format!("{all}/{id}/query"), json!({ "sql": sql })).await;
+    sql(a, "CREATE TABLE t (a)").await;
+    let then = now_ms();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert_eq!(sql(a, "INSERT INTO t VALUES (randomblob(3000000))").await.0, StatusCode::OK);
+    n.sqlite.control.usage.flush().await;
+    let (status, full) = sql(a, "INSERT INTO t VALUES (randomblob(3000000))").await;
+    assert!(status == StatusCode::BAD_REQUEST && full.to_string().contains("full"), "{status} {full}");
+    refused(make().await);
+    assert_eq!(sql(a, "SELECT COUNT(*) FROM t").await.1["results"][0]["rows"], json!([[1]]));
+    // The other one's too, which is opened only now.
+    let c = c["id"].as_str().unwrap();
+    let (_, full) = sql(c, "CREATE TABLE t AS SELECT randomblob(1000000) AS a").await;
+    assert!(full.to_string().contains("full"), "{full}");
+    // A restore is no new database. What was too much is a deleted one's then.
+    n.ok("POST", &format!("{all}/{a}/restore"), json!({ "at_ms": then })).await;
+    n.sqlite.control.usage.flush().await;
+    assert_eq!(sql(a, "INSERT INTO t VALUES (randomblob(100000))").await.0, StatusCode::OK);
+}

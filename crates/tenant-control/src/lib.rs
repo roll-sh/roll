@@ -24,7 +24,7 @@ pub use catalog::{Catalog, Database, Page};
 pub use cluster::{KEPT, lease_key, run_on_owner};
 pub use control::{Control, Engine, Fut, InProject, OnBranch, OnPurged, PaidBy, Payer, Settings, spawn_housekeeping};
 pub use error::{Error, Result};
-pub use limits::{Allowance, Held, Limits};
+pub use limits::{Allowance, Allowances, For, Held, Limits};
 pub use usage::{Day, Totals, Usage, Used, count};
 
 /// What tells the two products apart here.

@@ -552,9 +552,10 @@ proposed**, as the prices are:
 
 roll's own accounts have no limit, and neither has a rolld without billing.
 
-- **The number** is of databases that aren't deleted. With those in the trash there may be three times as many.
-- **Stored** is what is on their bills (above): history, and what lies in the trash, included. It is known when a
-  database closes.
+- **Both count databases that aren't deleted**, so deleting one helps at once. With those in the trash there may be
+  three times as many, and three times as much stored.
+- **Stored** is what is on their bills (above), history included. It is known when a database closes; an open one
+  counts with its size at least.
 - Past either, a new database, a branch or a restore is refused with 409 `limit_reached`, which says which limit
   and which plan. A restore makes no database that counts: only the storage and the trash can refuse it.
 - Past the storage, the account's databases **don't grow**: SQLite answers "database or disk is full", MySQL

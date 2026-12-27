@@ -1,13 +1,16 @@
 //! Making, changing, branching, restoring and deleting databases.
 
 use crate::catalog::no_such;
+use crate::limits::{Adds, Allowance, Allowances, For};
 use crate::{Catalog, DAY_MS, Database, Error, HISTORY_DAYS, MAX_HISTORY_DAYS, Page, Product, Result, Usage, check_name, random_name};
 use code_sql::now_ms;
+use parking_lot::Mutex;
 use roll_cluster::Cluster;
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tenant_log::{At, Kept, Log};
 
 pub type Fut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -37,6 +40,13 @@ pub trait Engine: Send + Sync + 'static {
     /// Open `d` and let it go again as after a request: what a node that died left in its log is put
     /// in order.
     fn wake<'a>(&'a self, d: &'a Database) -> Fut<'a, Result<()>>;
+    /// Whether database `id` may get larger than it is, if it's open here. One that is opened asks
+    /// [`Control::may_grow`].
+    fn may_grow(&self, _id: &str, _yes: bool) {}
+    /// About what database `id` stores, if it's open here: without asking storage, and without its history.
+    fn stored_now(&self, _id: &str) -> Option<i64> {
+        None
+    }
     /// Delete the product's own rows of a database that is gone for good (tokens, users).
     fn forget(&self, c: &code_sql::Conn<'_>, id: &str) -> code_sql::Result<()>;
 }
@@ -72,6 +82,9 @@ pub struct Settings {
     pub name: Option<String>,
     pub history_days: Option<i64>,
     pub protected: Option<bool>,
+    /// The workspace project a new one is made in, whose account pays for it (the request's `x-roll-project`).
+    #[serde(skip)]
+    pub project: Option<String>,
 }
 
 pub struct Control {
@@ -85,10 +98,13 @@ pub struct Control {
     on_purged: OnceLock<OnPurged>,
     in_project: OnceLock<InProject>,
     paid_by: OnceLock<PaidBy>,
+    allowances: OnceLock<Allowances>,
+    /// Whether an account's databases may grow, and until when that is good to know.
+    grows: Mutex<HashMap<String, (bool, Instant)>>,
 }
 
 /// How long a database may take to be made. One whose maker died before it was done is purged then.
-const MAKING_MS: i64 = 3_600_000;
+pub(crate) const MAKING_MS: i64 = 3_600_000;
 
 fn history(days: i64) -> Duration {
     Duration::from_millis((days * DAY_MS) as u64)
@@ -97,7 +113,20 @@ fn history(days: i64) -> Duration {
 impl Control {
     /// `usage` is made first, from the same catalog, so that the engine can count in it.
     pub fn new(catalog: Catalog, log: Arc<Log>, usage: Arc<Usage>, engine: Arc<dyn Engine>, region: &str) -> Arc<Self> {
-        Arc::new(Self { catalog, log, usage, engine, region: region.to_string(), cluster: OnceLock::new(), on_branch: OnceLock::new(), on_purged: OnceLock::new(), in_project: OnceLock::new(), paid_by: OnceLock::new() })
+        Arc::new_cyclic(|me: &Weak<Self>| {
+            let of = me.clone();
+            usage.on_written(Box::new(move |ids| {
+                if let Some(c) = of.upgrade()
+                    && let Err(e) = c.used(ids)
+                {
+                    tracing::warn!(error = %e, "seeing whether accounts' databases may grow failed; trying again in a minute");
+                }
+            }));
+            Self {
+                catalog, log, usage, engine, region: region.to_string(), cluster: OnceLock::new(), on_branch: OnceLock::new(), on_purged: OnceLock::new(),
+                in_project: OnceLock::new(), paid_by: OnceLock::new(), allowances: OnceLock::new(), grows: Mutex::default(),
+            }
+        })
     }
 
     pub fn product(&self) -> Product {
@@ -144,6 +173,57 @@ impl Control {
         let _ = self.paid_by.set(f);
     }
 
+    /// How an account's allowance is found. Set once.
+    pub fn allowances(&self, f: Allowances) {
+        let _ = self.allowances.set(f);
+    }
+
+    fn allowance(&self, of: For<'_>) -> Result<Option<Allowance>> {
+        let found = self.allowances.get().map_or(Ok(None), |f| f(of));
+        found.map_err(|e| Error::Internal(anyhow::anyhow!("finding what an account may have: {e}")))
+    }
+
+    /// Whether `account`'s databases may grow: asked when one is opened. Where it can't be told they may.
+    pub fn may_grow(&self, account: &str) -> bool {
+        const KNOWN: Duration = Duration::from_secs(60);
+        let now = Instant::now();
+        if let Some((yes, _)) = self.grows.lock().get(account).filter(|g| g.1 > now) {
+            return *yes;
+        }
+        let ask = || Ok::<_, Error>(match self.allowance(For::Account(account))? {
+            Some(a) if a.limits.is_some() => a.may_grow(self.catalog.held(account)?),
+            _ => true,
+        });
+        let yes = ask().unwrap_or_else(|e| {
+            tracing::warn!(account, error = %e, "whether an account's databases may grow can't be told: they may");
+            true
+        });
+        let mut known = self.grows.lock();
+        // (Only accounts in use stay.)
+        known.retain(|_, g| g.1 > now);
+        known.insert(account.to_string(), (yes, now + KNOWN));
+        yes
+    }
+
+    /// Databases that did something in the last minute: what they store counts, and they grow no more once their
+    /// account has all it may.
+    fn used(&self, ids: &[String]) -> Result<()> {
+        if self.allowances.get().is_none() {
+            return Ok(());
+        }
+        for (account, ids) in self.catalog.accounts_of(ids)? {
+            for id in &ids {
+                if let Some(bytes) = self.engine.stored_now(id) {
+                    self.catalog.stores_at_least(id, bytes)?;
+                }
+            }
+            self.grows.lock().remove(&account);
+            let yes = self.may_grow(&account);
+            ids.iter().for_each(|id| self.engine.may_grow(id, yes));
+        }
+        Ok(())
+    }
+
     /// Who pays for database `id`. One that nobody pays for, or whose payer can't be found just now,
     /// is on its own, with what one database may have.
     pub fn payer(&self, id: &str) -> Payer {
@@ -155,7 +235,11 @@ impl Control {
 
     /// The same for a database whose payer is known already, and stays that if this fails.
     pub fn find_payer(&self, id: &str) -> std::result::Result<Payer, String> {
-        Ok(self.paid_by.get().map_or(Ok(None), |f| f(id))?.unwrap_or_else(|| alone(id)))
+        let found = self.paid_by.get().map_or(Ok(None), |f| f(id))?;
+        if self.paid_by.get().is_some() {
+            self.catalog.bill_to(id, found.as_ref().map(|p| p.account.as_str())).map_err(|e| e.to_string())?;
+        }
+        Ok(found.unwrap_or_else(|| alone(id)))
     }
 
     pub(crate) fn project_databases(&self, project: &str) -> Result<Vec<String>> {
@@ -176,10 +260,10 @@ impl Control {
 
     /// Make `d` with `data`. It is in the trash until its data is there, so one left half made by a
     /// crash is purged like any deleted database, and nobody can use it before.
-    async fn make(&self, d: Database, data: impl Future<Output = Result<()>>) -> Result<Database> {
+    async fn make(&self, d: Database, payer: Option<Allowance>, adds: Adds, data: impl Future<Output = Result<()>>) -> Result<Database> {
         self.check(&d)?;
         let now = now_ms();
-        self.catalog.insert(&Database { deleted_ms: Some(now), purge_ms: Some(now + MAKING_MS), ..d.clone() })?;
+        self.catalog.insert_for(&Database { deleted_ms: Some(now), purge_ms: Some(now + MAKING_MS), ..d.clone() }, payer.as_ref(), adds)?;
         if let Err(e) = data.await {
             // (Also what may still arrive in storage, minutes later: `Log::delete` leaves it no place.)
             self.purge(&d).await;
@@ -234,7 +318,8 @@ impl Control {
         let mut d = self.new_row(name, s.history_days.unwrap_or(HISTORY_DAYS));
         d.protected = s.protected.unwrap_or(false);
         let (tenant, keep) = (d.tenant.clone(), history(d.history_days));
-        let d = self.make(d, async { self.engine.create(&tenant, keep).await }).await?;
+        let payer = self.allowance(For::Project(s.project.as_deref()))?;
+        let d = self.make(d, payer, Adds::Database, async { self.engine.create(&tenant, keep).await }).await?;
         self.made(&d)?;
         Ok(d)
     }
@@ -248,7 +333,7 @@ impl Control {
     }
 
     /// A copy of `d` as it was at `at_ms` (now without one), still in the trash.
-    async fn copy(&self, d: &Database, name: String, at_ms: Option<i64>) -> Result<Database> {
+    async fn copy(&self, d: &Database, name: String, at_ms: Option<i64>, adds: Adds) -> Result<Database> {
         let mut b = self.new_row(name, d.history_days);
         b.parent_id = Some(d.id.clone());
         b.parent_at_ms = Some(at_ms.unwrap_or(b.created_ms));
@@ -259,13 +344,13 @@ impl Control {
             self.engine.branch(&d.tenant, &tenant, at_ms.map_or(At::Now, At::Ms), keep).await?;
             self.engine.inherit(&d.id, &id)
         };
-        self.make(b, copied).await
+        self.make(b, self.allowance(For::Database(&d.id))?, adds, copied).await
     }
 
     /// A new database with what `id` held at `at_ms`. No data is copied.
     pub async fn branch(&self, id: &str, name: Option<String>, at_ms: Option<i64>) -> Result<Database> {
         let d = self.catalog.live(id)?;
-        let b = self.copy(&d, name.unwrap_or_else(|| suffixed(&d.name, "-branch")), at_ms).await?;
+        let b = self.copy(&d, name.unwrap_or_else(|| suffixed(&d.name, "-branch")), at_ms, Adds::Database).await?;
         if let Some(Err(e)) = self.on_branch.get().map(|f| f(&d, &b)) {
             self.purge(&b).await;
             return Err(Error::Internal(anyhow::anyhow!("the branch couldn't go in its parent's project, so it wasn't made: {e}")));
@@ -278,7 +363,7 @@ impl Control {
     /// database that holds what it was. Runs on its owner.
     pub async fn restore(&self, id: &str, at_ms: i64) -> Result<(Database, String)> {
         let d = self.catalog.live(id)?;
-        let copy = self.copy(&d, suffixed(&d.name, "-before-restore"), Some(at_ms)).await?;
+        let copy = self.copy(&d, suffixed(&d.name, "-before-restore"), Some(at_ms), Adds::Copy).await?;
         // At home beside it, so that who may undelete it can.
         let placed = self.on_branch.get().map_or(Ok(()), |f| f(&d, &copy)).map_err(|e| Error::Internal(anyhow::anyhow!("nothing was restored: {e}")));
         if let Err(e) = placed {
@@ -349,7 +434,7 @@ impl Control {
         if d.deleted_ms.is_none() {
             return Err(Error::conflict("not_deleted", format!("{} isn't deleted", d.name)));
         }
-        if !self.catalog.undelete(id)? {
+        if !self.catalog.undelete_for(id, self.allowance(For::Database(id))?.as_ref())? {
             return Err(no_such(id));
         }
         self.catalog.live(id)
