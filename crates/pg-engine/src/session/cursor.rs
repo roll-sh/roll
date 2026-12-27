@@ -1763,6 +1763,15 @@ pub fn keyed_plan(plan: &Plan) -> Option<(Plan, u32)> {
                     sh,
                 )
             }
+            // (A sub-select planned by itself: search_plan_tree goes through a SubqueryScan.)
+            Plan::Barrier { input, .. } => {
+                let (i, oid, key, sh) = go(input)?;
+                let mut p = p.clone();
+                if let Plan::Barrier { input, .. } = &mut p {
+                    *input = Arc::new(i);
+                }
+                (p, oid, key, sh)
+            }
             // An inheritance tree's scans, or a UNION ALL's (search_plan_tree descends an
             // Append): each row's key names its own table.
             Plan::Append { inputs, inh, .. } => {
