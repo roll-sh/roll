@@ -339,10 +339,12 @@ async fn a_diff_of_many_files_reads_them_together() {
     let mut edits: Vec<_> = (0..100).map(|i| write(&format!("src/f{i:03}.txt"), &body(i, "old\n"))).collect();
     edits.push(write("src/large.txt", &"x".repeat(2 << 20)));
     edits.push(write("src/other.txt", "old\n"));
+    edits.push(write("src/generated.txt", &lines(6_300, |l| format!("line {l}"))));
     let was = commit(&store, REPO, None, "was", edits).await;
     let mut edits: Vec<_> = (0..100).map(|i| write(&format!("src/f{i:03}.txt"), &body(i, "new\n"))).collect();
     edits.push(write("src/large.txt", &"y".repeat(2 << 20)));
     edits.push(write("src/other.txt", &lines(30_000, |l| format!("now {l}"))));
+    edits.push(write("src/generated.txt", &lines(6_300, |l| if l % 3 == 0 { format!("line {l}, again") } else { format!("line {l}") })));
     let now = commit(&store, REPO, Some(was), "now", edits).await;
     // 15 files moved with an edit: what pairs them reads both sides of each.
     let moves = (0..15).flat_map(|i| [delete(&format!("src/f{i:03}.txt")), write(&format!("moved/f{i:03}.txt"), &body(i, "moved\n"))]).collect();
@@ -369,6 +371,11 @@ async fn a_diff_of_many_files_reads_them_together() {
                 assert!(p.is_none(), "too different to compare");
                 let whole = store.unified_diff(REPO, d).await.unwrap();
                 assert!(whole.contains("\n@@ -1,1 +1,30000 @@\n-old\n+now 0\n") && whole.ends_with("+now 29999\n"), "asked for alone, whole");
+            }
+            "src/generated.txt" => {
+                let p = p.as_deref().expect("a large generated file has its diff");
+                assert!(p.starts_with("--- a/src/generated.txt\n+++ b/src/generated.txt\n@@ -1,6300 +1,6300 @@\n-line 0\n+line 0, again\n line 1\n line 2\n-line 3\n"));
+                assert_eq!(p.lines().skip(3).filter(|l| l.starts_with(['+', '-'])).count(), 4_200, "2,100 edited lines");
             }
             path => {
                 let p = p.as_deref().unwrap();

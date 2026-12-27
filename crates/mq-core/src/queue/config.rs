@@ -64,6 +64,7 @@ pub struct QueueConfig {
     pub overflow: Overflow,
     pub dead_letter_exchange: Option<String>,
     pub dead_letter_routing_key: Option<String>,
+    /// The one in effect: `at-least-once` only where the queue can keep to it.
     pub dead_letter_strategy: DeadLetterStrategy,
     pub max_priority: Option<u8>,
     pub single_active_consumer: bool,
@@ -218,10 +219,6 @@ impl QueueConfig {
         c.dedup = args.get_bool("x-message-deduplication").unwrap_or(false);
         c.dedup_cache_size = non_neg(args, "x-cache-size", q, vh)?;
         c.dedup_ttl = non_neg(args, "x-cache-ttl", q, vh)?;
-        c.dead_letter_strategy = match args.get_str("x-dead-letter-strategy") {
-            Some("at-least-once") => DeadLetterStrategy::AtLeastOnce,
-            _ => DeadLetterStrategy::AtMostOnce,
-        };
 
         let empty = Value::Null;
         let (pname, p) = policy.map(|(n, d)| (Some(n.to_string()), d)).unwrap_or((None, &empty));
@@ -245,7 +242,11 @@ impl QueueConfig {
             .unwrap_or_default();
         c.dead_letter_exchange = arg_dlx.or_else(|| pol_str(p, "dead-letter-exchange"));
         c.dead_letter_routing_key = arg_dlrk.or_else(|| pol_str(p, "dead-letter-routing-key"));
-        if c.dead_letter_strategy == DeadLetterStrategy::AtMostOnce && pol_str(p, "dead-letter-strategy").as_deref() == Some("at-least-once") {
+        // As in RabbitMQ: the queue's own word counts before a policy's, and it holds only for a quorum
+        // queue that refuses messages when it's full.
+        let strategy = args.get_str("x-dead-letter-strategy").map(String::from).or_else(|| pol_str(p, "dead-letter-strategy"));
+        let can = kind == QueueType::Quorum && c.overflow == Overflow::RejectPublish && c.dead_letter_exchange.is_some();
+        if can && strategy.as_deref() == Some("at-least-once") {
             c.dead_letter_strategy = DeadLetterStrategy::AtLeastOnce;
         }
         c.max_age_ms = arg_max_age.or_else(|| pol_str(p, "max-age").and_then(|s| parse_age(&s)));
@@ -303,6 +304,25 @@ mod tests {
         assert!(e.text.contains("x-max-length"));
         let args: FieldTable = [("x-expires", FieldValue::I32(0))].into_iter().collect();
         assert!(QueueConfig::resolve(QueueType::Classic, &args, "q", "/", None, None).is_err());
+    }
+
+    #[test]
+    fn at_least_once_holds_only_where_a_queue_can_keep_to_it() {
+        let word = |s: &str| FieldValue::str(s.to_string());
+        let holds = |kind, left_out: &str, policy: Value| {
+            let all = [("x-dead-letter-strategy", word("at-least-once")), ("x-dead-letter-exchange", word("dlx")), ("x-overflow", word("reject-publish"))];
+            let args: FieldTable = all.into_iter().filter(|(k, _)| *k != left_out).collect();
+            QueueConfig::resolve(kind, &args, "q", "/", Some(("p", &policy)), None).unwrap().dead_letter_strategy == DeadLetterStrategy::AtLeastOnce
+        };
+        assert!(holds(QueueType::Quorum, "", json!({})));
+        assert!(holds(QueueType::Quorum, "x-dead-letter-strategy", json!({"dead-letter-strategy": "at-least-once"})));
+        assert!(!holds(QueueType::Classic, "", json!({})));
+        assert!(!holds(QueueType::Quorum, "x-dead-letter-exchange", json!({})));
+        assert!(!holds(QueueType::Quorum, "x-overflow", json!({})));
+        let own: FieldTable = [("x-dead-letter-strategy", word("at-most-once"))].into_iter().collect();
+        let p = json!({"dead-letter-strategy": "at-least-once", "dead-letter-exchange": "dlx", "overflow": "reject-publish"});
+        let c = QueueConfig::resolve(QueueType::Quorum, &own, "q", "/", Some(("p", &p)), None).unwrap();
+        assert_eq!(c.dead_letter_strategy, DeadLetterStrategy::AtMostOnce);
     }
 
     #[test]

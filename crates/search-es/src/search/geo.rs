@@ -275,7 +275,10 @@ pub fn intervals_query(ctx: &QueryCtx, i: &crate::query::full_text::Intervals) -
     if !f.kind.is_text() {
         return Err(EsError::illegal_argument(format!("Can only use interval queries on text fields - not on [{}] which is of type [{}]", f.name, f.ty)));
     }
-    let src = interval_source(ctx, &f, &i.source)?;
+    let src = interval_source(ctx, &f, &i.source, 0)?;
+    if let Some(e) = src.first_error() {
+        return Err(EsError::illegal_argument(e));
+    }
     Ok(arc(search_index::query::IntervalQuery::new(f.number, src)))
 }
 
@@ -286,7 +289,39 @@ fn analyzer_for(ctx: &QueryCtx, f: &FieldInfo, name: Option<&str>) -> EsResult<s
     }
 }
 
-fn interval_source(ctx: &QueryCtx, f: &Arc<FieldInfo>, s: &crate::query::full_text::IntervalsSource) -> EsResult<search_index::query::IntervalsSource> {
+/// How deep an interval query's sources may nest: Lucene's iterators, and the walks over them,
+/// recurse once per level.
+const MAX_INTERVAL_DEPTH: usize = 128;
+
+/// `held` and the sources `s` is made of: past [`MAX_SOURCES`](search_index::query::intervals::MAX_SOURCES)
+/// in one query, or nested too deep, it isn't built.
+fn hold(s: &search_index::query::IntervalsSource, held: usize) -> EsResult<usize> {
+    if let Some(e) = s.first_error() {
+        return Err(EsError::illegal_argument(e));
+    }
+    let (n, depth) = s.size();
+    if depth > MAX_INTERVAL_DEPTH {
+        return Err(EsError::illegal_argument(format!("Interval rules nest deeper than {MAX_INTERVAL_DEPTH} levels")));
+    }
+    if held + n > search_index::query::intervals::MAX_SOURCES {
+        return Err(EsError::illegal_argument(format!("Interval rules make more than {} sources", search_index::query::intervals::MAX_SOURCES)));
+    }
+    Ok(held + n)
+}
+
+/// The rules of an `any_of` or `all_of`, built one after the other.
+fn interval_sources(ctx: &QueryCtx, f: &Arc<FieldInfo>, rules: &[crate::query::full_text::IntervalsSource], mut held: usize) -> EsResult<Vec<search_index::query::IntervalsSource>> {
+    let mut out = Vec::new();
+    for x in rules {
+        let s = crate::stack::maybe_grow(|| interval_source(ctx, f, x, held))?;
+        held = hold(&s, held)?;
+        out.push(s);
+    }
+    Ok(out)
+}
+
+/// `held`: the sources the rules around this one have made so far.
+fn interval_source(ctx: &QueryCtx, f: &Arc<FieldInfo>, s: &crate::query::full_text::IntervalsSource, held: usize) -> EsResult<search_index::query::IntervalsSource> {
     use crate::query::full_text::IntervalsSource as D;
     use search_index::query::IntervalsSource as S;
     // Rules that walk the term dictionary are expensive queries.
@@ -314,25 +349,25 @@ fn interval_source(ctx: &QueryCtx, f: &Arc<FieldInfo>, s: &crate::query::full_te
                     let term = S::term(t.clone());
                     if *inc > 1 { S::extend(term, *inc as i32 - 1, 0) } else { term }
                 });
-                no_overlap_sources(terms.collect(), *max_gaps)
+                no_overlap_sources(terms.collect(), *max_gaps)?
             } else {
                 S::analyzed(&toks, *max_gaps, *ordered).map_err(index_err)?
             };
             let src = fix(use_field, &fi, confirm(ctx, &fi, src));
-            apply_filter(ctx, f, src, filter.as_deref())?
+            apply_filter(ctx, f, src, filter.as_deref(), held)?
         }
         D::AnyOf { intervals, filter } => {
-            let subs: EsResult<Vec<S>> = intervals.iter().map(|x| crate::stack::maybe_grow(|| interval_source(ctx, f, x))).collect();
-            apply_filter(ctx, f, S::or(subs?), filter.as_deref())?
+            let subs = interval_sources(ctx, f, intervals, held)?;
+            apply_filter(ctx, f, S::or(subs), filter.as_deref(), held)?
         }
         D::AllOf { intervals, ordered, no_overlap, max_gaps, filter } => {
-            let subs: Vec<S> = intervals.iter().map(|x| crate::stack::maybe_grow(|| interval_source(ctx, f, x))).collect::<EsResult<_>>()?;
+            let subs = interval_sources(ctx, f, intervals, held)?;
             if *no_overlap && subs.len() > 1 {
-                return apply_filter(ctx, f, no_overlap_sources(subs, *max_gaps), filter.as_deref());
+                return apply_filter(ctx, f, no_overlap_sources(subs, *max_gaps)?, filter.as_deref(), held);
             }
             let base = if *ordered { S::ordered(subs) } else { S::unordered(subs) };
             let base = if *max_gaps >= 0 { S::max_gaps(*max_gaps, base) } else { base };
-            apply_filter(ctx, f, base, filter.as_deref())?
+            apply_filter(ctx, f, base, filter.as_deref(), held)?
         }
         D::Prefix { prefix, analyzer, use_field } => {
             let fi = field_of(use_field)?;
@@ -394,7 +429,7 @@ fn confirm(ctx: &QueryCtx, f: &FieldInfo, s: search_index::query::IntervalsSourc
 
 /// OpenSearch's `IntervalBuilder.combineSources` in `unordered_no_overlap` mode: the sources
 /// folded pairwise with `unordered_no_overlaps`, each inner pair gap-limited.
-fn no_overlap_sources(subs: Vec<search_index::query::IntervalsSource>, max_gaps: i32) -> search_index::query::IntervalsSource {
+fn no_overlap_sources(subs: Vec<search_index::query::IntervalsSource>, max_gaps: i32) -> EsResult<search_index::query::IntervalsSource> {
     use search_index::query::IntervalsSource as S;
     let mut it = subs.into_iter();
     let (Some(a), Some(b)) = (it.next(), it.next()) else { unreachable!("callers pass two sources or more") };
@@ -402,17 +437,22 @@ fn no_overlap_sources(subs: Vec<search_index::query::IntervalsSource>, max_gaps:
     for next in it {
         let left = if max_gaps == -1 { inner } else { S::max_gaps(max_gaps, inner) };
         inner = S::unordered_no_overlaps(left, next);
+        if let Some(e) = inner.first_error() {
+            return Err(EsError::illegal_argument(e));
+        }
     }
-    if max_gaps == -1 { inner } else { S::max_gaps(max_gaps, inner) }
+    Ok(if max_gaps == -1 { inner } else { S::max_gaps(max_gaps, inner) })
 }
 
-fn apply_filter(ctx: &QueryCtx, f: &Arc<FieldInfo>, src: search_index::query::IntervalsSource, filter: Option<&crate::query::full_text::IntervalFilter>) -> EsResult<search_index::query::IntervalsSource> {
+fn apply_filter(ctx: &QueryCtx, f: &Arc<FieldInfo>, src: search_index::query::IntervalsSource, filter: Option<&crate::query::full_text::IntervalFilter>, held: usize) -> EsResult<search_index::query::IntervalsSource> {
     use crate::query::full_text::IntervalFilter;
     use search_index::query::IntervalsSource as S;
     let Some(filter) = filter else { return Ok(src) };
     match filter {
         IntervalFilter::Rule { ty, source } => {
-            let other = interval_source(ctx, f, source)?;
+            let held = hold(&src, held)?;
+            let other = crate::stack::maybe_grow(|| interval_source(ctx, f, source, held))?;
+            hold(&other, held)?;
             Ok(match ty.as_str() {
                 "containing" => S::containing(src, other),
                 "contained_by" => S::contained_by(src, other),

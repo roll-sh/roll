@@ -248,6 +248,8 @@ fn global_families(m: &Mgmt, t: &mut Text) {
     c("global_messages_routed_total", "Total number of messages routed to queues or streams", v("routed"));
     c("global_messages_unroutable_dropped_total", "Total number of messages published as non-mandatory into an exchange and dropped as unroutable", v("drop_unroutable"));
     c("global_messages_unroutable_returned_total", "Total number of messages published as mandatory into an exchange and returned to the publisher as unroutable", v("return_unroutable"));
+    // roll's own: RabbitMQ doesn't count these.
+    c("global_dead_letters_dropped_total", "Total number of dead-lettered messages no queue took", m.broker.dead_letters_dropped.load(Relaxed) as f64);
     c("global_messages_confirmed_total", "Total number of messages confirmed to publishers", v("confirm"));
     c("global_messages_delivered_total", "Total number of messages delivered to consumers", v("deliver_get"));
     c("global_messages_delivered_consume_manual_ack_total", "Total number of messages delivered to consumers using basic.consume with manual acknowledgment", v("deliver"));

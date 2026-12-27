@@ -251,7 +251,7 @@ test("protecting a host asks about each login of its own, and names what nobody 
     () => "Made by lee",
   );
   expect(goes).toEqual([{ name: "api", end: "/v1/queues/vhosts/vh_1/logins/api", says: "Made by lee, has 1 key for the HTTP API, sends invoice to hooks.example.com" }]);
-  expect(also).toEqual(["1 login that Secrets made for linked apps goes on opening it.", "2 logins of several hosts go on opening it. Only the people who run this roll can end those.", "1 key for the HTTP API of those goes on too.", "Messages go on from stock to a web address."]);
+  expect(also).toEqual(["1 login that Secrets made for linked apps goes on opening it.", "2 logins of several hosts go on opening it. Only roll's own team can end those.", "1 key for the HTTP API of those goes on too.", "Messages go on from stock to a web address."]);
 });
 test("a host moved here says which logins came along, and which of them can only be deleted", () => {
   const login = (name: string, before: boolean, link = false) => ({ name, link, before, configure: ".*", write: ".*", read: ".*" });

@@ -19,8 +19,9 @@ import { At, Line, More, Of, Share, Shut, Unheard, useCards } from "./parts";
 import { alertPath, giveBack, long, pastOf, storyOf, take, quiet, takersOf, useProblems, wrongOf } from "./problem";
 import { useRuns } from "./runs";
 import { useNames, takerOf } from "./who";
-// The repair's button and question look as on the app's own page.
+// The repair's button and question look as on the app's own page: service.css changes what's in values.css.
 import "../../resource/resource.css";
+import "../../resource/values.css";
 import "../../resource/service/service.css";
 
 const EVERY = 30_000;

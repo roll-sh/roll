@@ -563,6 +563,7 @@ impl Engine {
             out.missed = out.own.then_some(crate::MissedWhy::OwnData);
             return Ok(out);
         };
+        untype(&mut shot, &opts);
         // Another engine's run that brought back none of its checkpoints didn't come back.
         out.failed = engine.is_some() && !opts.pages.is_empty() && !shot.pages.iter().any(|p| opts.pages.contains(&p.path));
         if out.failed {
@@ -709,7 +710,10 @@ impl Engine {
         let again = crate::ports::ShotOptions { pages: flows.iter().flat_map(|f| f.pages_in(engine)).collect(), flows, ..opts.clone() };
         let started = std::time::Instant::now();
         let second = match self.flows_try(r, svc, n, &again, own, until).await {
-            Ok(FlowsShot { shot: Some(second), on_copy: true, .. }) => second,
+            Ok(FlowsShot { shot: Some(mut second), on_copy: true, .. }) => {
+                untype(&mut second, &again);
+                second
+            }
             Ok(FlowsShot { late: true, .. }) => {
                 // Stopped by the flows' time: its containers ran until then, charged as any run's.
                 shot.container_ms += started.elapsed().as_millis() as u64;
@@ -1033,6 +1037,24 @@ impl Engine {
 /// checks them.
 pub(super) fn flow_engines(s: &crate::Settings) -> Vec<String> {
     s.checks.flow_browsers.iter().filter(|b| crate::flows::FLOW_BROWSERS.contains(&b.as_str())).cloned().collect()
+}
+
+/// No reason in `shot` quotes what its run (`opts`) typed, a flow or its sign-in
+/// ([`crate::flows::why_untyped`]): done as each run comes back, where the values are known, before
+/// anything reads a reason (the activity, the second try's `retried`).
+fn untype(shot: &mut crate::ports::Shot, opts: &crate::ports::ShotOptions) {
+    let typed = opts.flows.iter().flat_map(|f| &f.steps).filter_map(|s| match s {
+        FlowStep::Type(_, text) => text.as_deref(),
+        _ => None,
+    });
+    let signed_in = opts.login.iter().flat_map(|l| &l.steps).filter_map(|s| match s {
+        crate::settings::Step::Type(_, text) => Some(text.as_str()),
+        _ => None,
+    });
+    let typed: Vec<&str> = typed.chain(signed_in).collect();
+    for p in shot.pages.iter_mut().filter(|p| crate::flows::flow_key(&p.path).is_some()) {
+        p.report.step = p.report.step.take().map(|why| crate::flows::why_untyped(why, &typed));
+    }
 }
 
 /// The checkpoints of `ran` in `engine` that `pages` (what a flows' run brought back) hasn't: a

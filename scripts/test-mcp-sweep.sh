@@ -110,8 +110,14 @@ for _ in $(seq 120); do
   sleep 1
 done
 
+# Whether rolld is still up, and nothing in its log ended one of its threads.
+sound() {
+  kill -0 "$pid" 2>/dev/null || { echo "mcp sweep: rolld went down" >&2; return 1; }
+  ! grep -E 'overflowed its stack|panicked at' "$home/rolld.log" >&2
+}
+
 mkdir -p target
-if python3 -I scripts/mcp-sweep.py "$api" "$home/token" $writes $verbose ${record[@]+"${record[@]}"} ${report[@]+"${report[@]}"}; then
+if python3 -I scripts/mcp-sweep.py "$api" "$home/token" $writes $verbose ${record[@]+"${record[@]}"} ${report[@]+"${report[@]}"} && sound; then
   if [[ ${#record[@]} -gt 0 ]]; then
     python3 -I scripts/mcp_output_schemas.py target/mcp-sweep-samples.json
   elif [[ ${#report[@]} == 0 ]]; then

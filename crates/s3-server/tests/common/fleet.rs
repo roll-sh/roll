@@ -20,13 +20,16 @@ enum Leases {
     Dynamo { endpoint: String, table: String },
 }
 
-/// One node: its cluster membership, its storage, and the S3 listener clients use.
+/// One node: its cluster membership, its storage (its control plane answers with what it's sent),
+/// and the S3 listener clients use.
 pub struct Node {
     pub id: String,
     pub cluster: Arc<Cluster>,
     pub storage: Arc<StorageNode>,
     pub endpoint: String,
     pub port: u16,
+    /// Whether it answers other nodes as one from before `/internal/storage/*/known` does.
+    pub before: Arc<Before>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -67,6 +70,41 @@ async fn mcp_mark(mut req: axum::extract::Request, next: axum::middleware::Next)
         resp.headers_mut().insert("x-test-hop", axum::http::HeaderValue::from_static(seen));
     }
     resp
+}
+
+/// A node from before a question between nodes, behind rolld's gate: a route it doesn't have is
+/// refused there, not a 404.
+#[derive(Default)]
+pub struct Before {
+    pub on: std::sync::atomic::AtomicBool,
+    /// How often it was asked.
+    pub asked: std::sync::atomic::AtomicUsize,
+}
+
+impl Before {
+    fn router(self: &Arc<Self>, internal: axum::Router) -> axum::Router {
+        use std::sync::atomic::Ordering::SeqCst;
+        let token = roll_auth::AdminToken::new("a-token-of-the-operator-for-tests-only").unwrap();
+        let gate = roll_auth::Gate::new(Some(token), vec![roll_auth::Rule { route: "/internal", access: roll_auth::Access::Product("signed hops") }]);
+        let gated = internal.clone().fallback(|| async { axum::http::StatusCode::NOT_FOUND }).layer(axum::middleware::from_fn_with_state(gate, roll_auth::check));
+        let before = self.clone();
+        axum::Router::new().fallback(move |mut req: axum::extract::Request| {
+            let (before, internal, gated) = (before.clone(), internal.clone(), gated.clone());
+            async move {
+                if !before.on.load(SeqCst) {
+                    return tower::ServiceExt::oneshot(internal, req).await;
+                }
+                if !req.uri().path().ends_with("/known") {
+                    return tower::ServiceExt::oneshot(gated, req).await;
+                }
+                before.asked.fetch_add(1, SeqCst);
+                *req.uri_mut() = axum::http::Uri::from_static("/internal/storage/later");
+                let resp = tower::ServiceExt::oneshot(gated, req).await;
+                assert_eq!(resp.as_ref().unwrap().status(), 401);
+                resp
+            }
+        })
+    }
 }
 
 /// Called with each new owner's node id and server (to set an event sink, say).
@@ -175,6 +213,8 @@ impl Fleet {
         ncfg.follow_every = Duration::from_millis(50);
         ncfg.check_every = Duration::from_millis(500);
         ncfg.open_wait = open_wait;
+        // Two of the largest bodies that are kept.
+        ncfg.keep = 8 << 20;
         let mut scfg = Config { spool_dir: self.dir.path().to_path_buf(), ..Config::default() };
         (self.tweak)(&mut scfg);
         let deliver = self.deliver.clone();
@@ -183,15 +223,19 @@ impl Fleet {
             let (scfg, deliver, me) = (scfg.clone(), deliver.clone(), me.clone());
             Box::pin(async move {
                 store.ensure_key(ACCESS, SECRET, "admin").await?;
+                // `s3-control`'s `GET /v1/storage`, as far as a node asks it.
+                let info = serde_json::json!({ "default_account_id": store.default_account_id() });
+                let control = axum::Router::new().route("/v1/storage", axum::routing::get(move || async move { axum::Json(info) }));
                 let server = Server::new(store, scfg);
                 if let Some(d) = deliver {
                     d(&me, server.clone());
                 }
-                Ok(Services { s3: s3_server::router(server).layer(axum::middleware::from_fn(mcp_mark)), api: None, control: None })
+                Ok(Services { s3: s3_server::router(server).layer(axum::middleware::from_fn(mcp_mark)), api: None, control: Some(control.fallback(|sent: axum::body::Bytes| async move { sent })) })
             })
         });
         let storage = StorageNode::start(cluster.clone(), self.backend.clone(), ncfg, open).await.unwrap();
-        let internal = storage.internal_routes().merge(cluster.router());
+        let before = Arc::new(Before::default());
+        let internal = before.router(storage.internal_routes().merge(cluster.router()));
         let s3 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = s3.local_addr().unwrap().port();
         let front = storage.router(Surface::S3).layer(axum::middleware::from_fn(mcp_mark));
@@ -199,7 +243,7 @@ impl Fleet {
             tokio::spawn(async move { axum::serve(api, internal.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() }),
             tokio::spawn(async move { axum::serve(s3, front.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() }),
         ];
-        self.nodes.push(Node { id, cluster, storage, endpoint: format!("http://127.0.0.1:{port}"), port, tasks });
+        self.nodes.push(Node { id, cluster, storage, endpoint: format!("http://127.0.0.1:{port}"), port, before, tasks });
         self.nodes.last().unwrap()
     }
 

@@ -76,6 +76,9 @@ const STEPS: usize = 4;
 /// cursor made at a value seeks every source, a read by key mostly one.
 pub struct Reader {
     src: Arc<Source>,
+    /// The sources of the parts and ranges the same scan read before (`Reader::after`), those that
+    /// hold writes of the transaction.
+    older: Vec<Arc<Source>>,
     /// The store's values from the last one read on, newest versions.
     cur: Option<std::iter::Peekable<crate::storage::Scan>>,
     /// Values the cursor found within its steps, and ones it didn't.
@@ -85,7 +88,36 @@ pub struct Reader {
 
 impl Reader {
     pub fn new(src: Arc<Source>) -> Reader {
-        Reader { src, cur: None, hits: 0, misses: 0 }
+        Reader { src, older: Vec::new(), cur: None, hits: 0, misses: 0 }
+    }
+
+    /// The reader of a scan's next part or range, whose own writes `src` holds, after `last`'s. Rows
+    /// of the parts before may still wait in the scan's batch: a source has the transaction's writes
+    /// of its part alone, so theirs are looked for in the older ones.
+    pub fn after(src: Arc<Source>, last: Reader) -> Reader {
+        let Reader { src: before, mut older, .. } = last;
+        if !before.own.is_empty() {
+            older.push(before);
+        }
+        Reader { older, ..Reader::new(src) }
+    }
+
+    /// The scan starts over: no row read before is waiting.
+    pub fn restart(&mut self) {
+        self.older.clear();
+    }
+
+    /// Value `key`, not one of the current part's own, from the store; else from the parts before.
+    fn read_by_key(&self, key: &[u8]) -> Result<Bytes> {
+        let r = toast::read_value(self.src.view(), key, self.src.ts);
+        if r.is_err() {
+            for s in self.older.iter().rev() {
+                if let Some(v) = s.own_value(key)? {
+                    return Ok(v);
+                }
+            }
+        }
+        r
     }
 
     /// Out-of-line value `key`.
@@ -118,7 +150,7 @@ impl Reader {
         self.misses += 1;
         if !first && self.hits < self.misses {
             self.cur = None;
-            return toast::read_value(self.src.view(), key, self.src.ts);
+            return self.read_by_key(key);
         }
         let end = crate::storage::keys::prefix_end(&key[..8]);
         let mut c = self.src.view().scan(key, &end, u64::MAX >> 1).peekable();
@@ -127,7 +159,7 @@ impl Reader {
         self.cur = Some(c);
         match v {
             Some(v) => counted(v),
-            None => toast::read_value(self.src.view(), key, self.src.ts),
+            None => self.read_by_key(key),
         }
     }
 

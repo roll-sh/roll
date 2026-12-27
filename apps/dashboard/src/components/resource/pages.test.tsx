@@ -23,7 +23,7 @@ const Page: KindPage["Page"] = ({ card, can }) => {
   return shows.form ? <Form /> : <p className={shows.key ? "fl-made" : undefined}>{card.name}</p>;
 };
 const fake: KindPage = { Page };
-vi.mock("./page", async (orig) => ({ ...(await orig<typeof import("./page")>()), opensPage: () => true, loadPage: async () => fake, pageOf: () => fake }));
+vi.mock("./page", async (orig) => ({ ...(await orig<typeof import("./page")>()), opensPage: () => true, loadPage: async () => fake, comes: async () => fake, pageOf: () => fake }));
 
 vi.mock("@/components/error-page", async (orig) => ({
   ...(await orig<typeof import("@/components/error-page")>()),

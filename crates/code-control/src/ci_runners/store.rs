@@ -221,6 +221,11 @@ fn void_passes(c: &Conn<'_>, runner: &str, repo: Option<&str>) -> code_sql::Resu
             None => c.execute(&format!("DELETE FROM {t} WHERE runner_id = ?"), [runner])?,
         };
     }
+    // What its passes used stays readable (a change's receipt), but stands for nothing more.
+    match repo {
+        Some(r) => c.execute("UPDATE ci_proofs SET standing = 0 WHERE runner = ? AND repo_id = ?", params![runner, r])?,
+        None => c.execute("UPDATE ci_proofs SET standing = 0 WHERE runner = ?", [runner])?,
+    };
     Ok(())
 }
 
@@ -232,6 +237,7 @@ pub(crate) fn forget_repo(c: &Conn<'_>, repo_id: &str) -> code_sql::Result<()> {
     for t in ["ci_runner_repos", "ci_runner_fallback", "ci_runner_results", "ci_runner_main"] {
         c.execute(&format!("DELETE FROM {t} WHERE repo_id = ?"), [repo_id])?;
     }
+    c.execute("UPDATE ci_proofs SET standing = 0 WHERE repo_id = ? AND runner <> ''", [repo_id])?;
     c.execute("UPDATE ci_runner_jobs SET state = 'lost', grant_hash = NULL WHERE repo_id = ? AND state IN ('waiting', 'claimed', 'running', 'stopping')", [repo_id])?;
     c.execute("DELETE FROM ci_runner_job_runners WHERE job_id IN (SELECT id FROM ci_runner_jobs WHERE repo_id = ?)", [repo_id])?;
     Ok(())

@@ -1,4 +1,4 @@
-import { horizonBands, resolveColor, useReducedMotion, type MarkState } from "@roll/brand";
+import { horizonBands, resolveColor, useDrawing, useReducedMotion, type MarkState } from "@roll/brand";
 import { useEffect, useRef } from "react";
 import { inksOf, onSchemeChange, type Rgb } from "./in-view";
 
@@ -60,7 +60,7 @@ export function ridge(x: number, seed: number) {
  * either side of what's in front. In both the light, the rings and the sweep fall on the land and
  * Horizon only, so the sky stays empty.
  */
-export function DitherScape({ state = "idle", valley = false, onDrawn, className }: { state?: MarkState; valley?: boolean; /** The first frame is on the canvas: whatever stood in for it can go. */ onDrawn?: () => void; className?: string }) {
+export function DitherScape({ state = "idle", valley = false, onDrawn, className }: { state?: MarkState; valley?: boolean; /** The first frame is on the canvas: whatever stood in for it can go. False when the drawing stopped: it's needed again. */ onDrawn?: (drawn: boolean) => void; className?: string }) {
   const ref = useRef<HTMLCanvasElement>(null);
   const stateRef = useRef(state);
   const reduced = useReducedMotion();
@@ -77,7 +77,7 @@ export function DitherScape({ state = "idle", valley = false, onDrawn, className
     still.current?.();
   }, [state]);
 
-  useEffect(() => {
+  useDrawing((guard) => {
     const canvas = ref.current;
     const ctx = canvas?.getContext("2d");
     if (!canvas || !ctx) return;
@@ -116,7 +116,7 @@ export function DitherScape({ state = "idle", valley = false, onDrawn, className
     const rings = ringsRef.current;
     const bands = horizonBands().slice(0, 3);
 
-    const build = () => {
+    const build = guard(() => {
       const rect = (canvas.parentElement ?? canvas).getBoundingClientRect();
       w = rect.width;
       h = rect.height;
@@ -201,9 +201,9 @@ export function DitherScape({ state = "idle", valley = false, onDrawn, className
         }
       }
       if (!running) draw(performance.now());
-    };
+    });
 
-    const draw = (ms: number) => {
+    const draw = guard((ms: number) => {
       if (running) raf = requestAnimationFrame(draw);
       if (running && frame++ % 2) return;
       if (!image) return;
@@ -311,9 +311,9 @@ export function DitherScape({ state = "idle", valley = false, onDrawn, className
         ctx.fillStyle = mask;
         ctx.fillRect(0, 0, cols * px, rows * px);
       }
-      drawn.current?.();
+      drawn.current?.(true);
       drawn.current = undefined;
-    };
+    });
     still.current = () => {
       if (!running) draw(performance.now());
     };
@@ -367,7 +367,10 @@ export function DitherScape({ state = "idle", valley = false, onDrawn, className
       window.removeEventListener("pointerdown", onDown);
       document.documentElement.removeEventListener("pointerleave", onLeave);
     };
-  }, [reduced, valley]);
+  }, [reduced, valley], () => {
+    if (ref.current) ref.current.width = 0;
+    onDrawn?.(false);
+  });
 
   return <canvas ref={ref} aria-hidden className={`pointer-events-none absolute top-0 left-0 size-full text-muted ${className ?? ""}`} />;
 }

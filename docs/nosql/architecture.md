@@ -306,6 +306,10 @@ state made from an earlier one therefore carries the initial superuser's login o
 `Manifest::login`), written in the same swap. The next open, on whichever node, stores it in the
 roles and flushes that before anybody gets in; if the node dies first, the open after it does.
 
+A branch with logins of its own is made the same way: its login says `own`, and the open that stores it
+also takes every other role's password away and compacts the roles table. A state made from one that
+still has such a login keeps the mark.
+
 **Branches.** A branch is a new database whose first manifest is its parent's state at T: the
 parent's SSTables by reference, plus the parent's frames up to T to replay. Nothing is copied.
 The branch writes only its own objects. Schema, roles and grants come along, because they are
@@ -315,6 +319,10 @@ A structure-only branch (`schema_only`) starts with the schema, roles and grants
 manifest names no SSTable of any other table and replays none of their frames. So it never holds
 a row of its parent's, not while it's made and not in its history. Views, indexes, change logs,
 traces and the audit log start empty too. A reset makes it the same way.
+
+A reset writes the parent's state over the branch's manifest in one swap, as a restore in place
+does: one that fails, or whose server stops, leaves the branch as it was. The manifests from before
+it are deleted afterwards.
 
 Its manifests say since when that's known (`structure`), and it goes back in time no further. One
 made before branches were made this way was a whole copy first; its history begins with the

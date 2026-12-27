@@ -31,7 +31,7 @@
 .sk-scroll h3 { margin-bottom: 8px; color: var(--muted); font-size: 12.5px; font-weight: 470; }
 .sk-note { color: var(--muted); font-size: 12.5px; }
 .sk-unread { display: flex; align-items: center; gap: 12px; font-size: 13px; }
-.sk-unread > span { min-width: 0; overflow-wrap: anywhere; }
+.sk-unread > div { min-width: 0; overflow-wrap: anywhere; }
 .sk-unread > .sk-button { flex: none; margin: 0; }
 .sk-panel .sk-note:first-child { margin-bottom: -14px; }
 .sk-wrong { padding: 10px 14px; border-radius: 9px; background: color-mix(in oklab, var(--danger) 11%, transparent); font-size: 12.5px; overflow-wrap: anywhere; }

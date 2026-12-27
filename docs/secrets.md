@@ -44,7 +44,9 @@ The guides show the steps and link here for the rules.
 ## Clients
 
 A service reads its environment from code with `@roll/secrets` (`packages/secrets`) and the same
-token `roll run` uses (a roll token, or a workload identity's login). `resolveSealed` has the
+token `roll run` uses (a roll token, or a workload identity's login). The packages aren't published
+yet: `packages/secrets/README.md`, and each client's own in `sdk/`, says how to install it from this
+repository. `resolveSealed` has the
 values sealed to a key only that process holds (`resolve` with `sealTo`, then `open`, for an answer
 carried elsewhere), and `watch` follows the digest and renews dynamic credentials' leases, as `roll
 run --watch` does:
@@ -357,8 +359,8 @@ tarballs, and checks the x86_64 build on every pull request that touches `crates
   (`scoop install https://github.com/roll-sh/roll/releases/download/cli-v<version>/roll.json`) and
   winget's manifests (`roll-winget.zip`, `RollSh.Roll`, from the templates in `deploy/cli`).
 - **rolld** has no Windows build (it and its stores call Unix APIs directly): run it in WSL or on a
-  Linux server. Its Linux and Apple silicon macOS tarballs are in the same release (no Intel
-  macOS one: build it from a clone there), and `install.sh --with-rolld` installs one.
+  Linux server. Its Linux and Apple silicon macOS tarballs are in the same release, added some
+  time after the CLI (no Intel macOS one: build it from a clone there), and `install.sh --with-rolld` installs one.
 - **What works as on Linux**: `roll login` (the logins in `%APPDATA%\roll\logins.json`, which
   only you and the Administrators may open), `roll run` with masking and `--watch`, `roll secrets
   scan` and `render`, every other `roll secrets` command, and `roll secrets agent`, which can be a
@@ -711,7 +713,7 @@ gh attestation verify oci://ghcr.io/roll-sh/roll:<version> --repo roll-sh/roll \
 ```
 
 The CLI's and rolld's tarballs and zips have theirs as release assets (`<asset>.spdx.json`, in
-`SHA256SUMS`), attested for the asset in the same way
+`SHA256SUMS` and `SHA256SUMS.rolld`), attested for the asset in the same way
 ([getting started, step 0](secrets/getting-started.md#0-no-server-yet)). The
 charts and `deploy/` manifests name their own version's images; the `roll` image runs as non-root
 (65532) on a read-only root filesystem, as any user a pod names.
@@ -2425,6 +2427,10 @@ environment is a first-class kind, built to be cheap:
   one). An unchanged value is no change, so ensuring what's there records nothing (`change: null`).
   Its kind, base and trust aren't changed in place: 409 `mismatch`, delete it and ensure it again.
   previews' reconcile loop and apps' environments are each one call.
+- To a rule (a token's, a member's, a machine identity's `environments`) it's `preview`, whatever its
+  slug: `["preview"]` reaches every ephemeral environment's own keys, and `pv-12` or `pv-*` none. What
+  shows through from the base needs a rule on the base too. An identity naming one by its slug is
+  refused (400).
 - It is **untrusted** unless made with `"trusted": true` (which needs `admin` on its base): it
   runs a change's code, so reading it never reaches a protected environment (its base, an import, a
   reference), whoever reads it. A preview of a same-repo change in a project that allows it is made
@@ -2506,7 +2512,9 @@ One they may not delete stays, and roll apps says why.
   their personal value replaces the shared one. "As themselves" is their session, or a client
   they signed in themselves (a consented `rlo_…` connection, docs/permissions.md, "Principals":
   the CLI after `roll login`, an MCP client they connected on the consent screen), so `roll run`, `roll secrets export` and a reveal on their laptop read what the
-  dashboard shows them, and `roll secrets set KEY=v --personal` sets one. No other caller ever
+  dashboard shows them, and `roll secrets set KEY=v --personal` sets one. Taking one's own back in a change
+  (`{op: "delete", type: "personal"}`) needs `write`, as setting it does, not `delete`: nobody
+  else loses anything. No other caller ever
   sees a personal value: not another admin's session (every admin's session acts as the operator
   account, but each one's personal values are that person's own), not the deployment's operator
   token, a made token (`rlt_…`, whoever made it: those go to CI and services, and a deploy would
@@ -2575,7 +2583,9 @@ new version of its secret, and a delete makes a tombstone version, so history is
   keys that didn't exist yet. Rollback never rewrites history: the rollback itself can be rolled
   back. It is of the shared keys and the caller's own personal values: another person's
   overrides are left as they are (neither taken back nor restored, and never in its answer),
-  and each person rolls their own back with their own rollback.
+  and each person rolls their own back with their own rollback. A key that moved to another folder
+  since stays where it is now. Where it was moved over another key, the other one comes back there;
+  the moved one's value is in that key's history.
 - **Snapshot.** `GET …/changes/{seq}` with `?state=1` lists every key as it was after that change
   (metadata and fingerprints).
 - **Values as they were.** `GET …/values?seq=` (or `?at=` a time) answers a folder's own values as
@@ -2880,7 +2890,7 @@ is one click.
 
 `GET …/health` (`roll secrets health`, the dashboard's Health view) is every finding above in
 every standard environment and folder at once, worst first, so none waits on someone opening the
-right folder: `leaked` (a value found leaked and still the key's, see "Leak alerts"), `decoy_used` (a decoy key's credential was used; only the project's admins see it, signed in or
+right folder: `leaked` (a value found leaked and still the key's, see "Leak alerts"), `resource_leaked` (the own password of a resource at home in the project leaked through another project's live link: "Leak alerts"; `key` its id, `environment` and `path` empty, `resource: {kind, ref, name, branch?, public}`), `decoy_used` (a decoy key's credential was used; only the project's admins see it, signed in or
 the operator, see Decoys), `off_policy` (the project is below roll secrets' policy, "Guardrails": its `production`
 (`key` empty), its `leaks.rotate` (`environment` and `key` empty), or a sync of a kind the policy
 leaves out or storing a cloud key under `no_stored_cloud_keys` (`key` the sync's id; such a sync
@@ -2909,6 +2919,7 @@ credential keeps working, and the sweeper tries again; cleared by the next rotat
 when the key's value or link changes: set by hand or unlinked, nothing is failing any more; an
 encryption key's scheduled rotation too, `key` its name and `environment` empty, tried again after
 a backoff),
+`login_left` (serious, for roll's admins only: a login that still opens a resource of another project, "When a resource moves"),
 `link_lapsed` (serious: a link to another product's resource, a database, bucket, stream, queue or
 search cluster, whose writer may no longer do on that resource what the link hands out, "Who links
 a resource": it reads and issues nothing, and its managed credential isn't rotated, until someone
@@ -3009,8 +3020,9 @@ with a detail (the other environments, the reason, the date): never a value, and
 decrypted. Only what the caller may read is listed, and `weak` only where it may reveal.
 A plain key ("Plain keys") is never `exposed`, `weak` or `public`.
 
-**Levels.** Each finding carries its issue's `level`: `critical` (`leaked`, `decoy_used`),
-`serious` (`expired`, `missing`, `exposed`, `public`) or `warning` (everything else). Open
+**Levels.** Each finding carries its issue's `level`: `critical` (`leaked`, `resource_leaked`, `decoy_used`),
+`serious` (`expired`, `missing`, `exposed`, `public`; a `rotation_failing` key whose credential was
+ended and that waits for somebody to link it again) or `warning` (everything else). Open
 `critical` and `serious` findings are the ones to fix now: the Health tab's count, the
 canvas card's "N to fix", Home's "Secrets to fix" and `roll secrets health`'s exit code count those, and nothing a
 person dismissed.
@@ -3028,6 +3040,47 @@ can, else revoke it where it was issued and set a new value. The key's row carri
 health`. It resolves on its own once the key holds another value: a rotation, a new value, or the
 key deleted. Nothing else closes it, and the same value found again only moves `last_at`. A
 personal value's leak has no alert (only its owner sees the value); its `secret.leaked` row stays.
+
+A live link's value is its resource's own password, so when it leaks, whoever has the resource now
+has to reset it. By itself roll does that only for a project that has the resource, while no other
+project is its home. Anywhere else it resets nothing: the key is `rotation_failing` (`relink`), and
+its `leaked` finding isn't `rotatable`. The resource's home has `resource_leaked` instead ("The
+password of cache was found in public. Reset it."), for whoever reads the whole project, until the
+password is another. It's "in public" when someone reported it published, or roll code knows that
+anyone may read the repository, and "in a repository" otherwise (`resource.public`). It never says
+whose link it was or which repository. A Postgres branch other than `main` has a password, and a
+finding, of its own (`key` `<project>/<branch>`): dismiss it after the reset. A resource at
+home nowhere is on the operator's and roll's admins' `GET /v1/secrets/findings`, first, as an entry
+whose `project` is empty. A new password ends it: roll's own rotation, or the product's route
+(`POST …/password`, a Postgres project's `main` branch's `…/app-role {"rotate": true}`). A restore
+or a reset of the data doesn't: the database may keep the password it had. A person's `…/rotate` is as before: the product decides it by what they may do on the resource.
+
+**When a resource moves.** A managed or dynamic login roll made for a project while a database, a
+stream or a cluster was at home there ends once it's at home in another project: right after the
+move, and in a pass every few minutes for a node that stopped in between. Each keeps, in the write
+that stores it, whether the resource was at home in the project then. So nothing ends while the
+resource has no home, when it's back before roll looks, or when roll can't read where it's at home
+(it asks again), and a login somebody made on purpose for a resource of another project stays. A
+login being made or rotated while the resource moves is taken back at once and given to nobody, also
+where whoever linked it may use the resource in both projects: 409 `relink`. So is one roll can't ask
+about, and what the key had before it stays. Taking one back is tried again until it works. A
+leaked login is ended all the same, whether the move or the leak comes first. A
+bucket and a queue have no home, so nothing of theirs ends this way.
+
+The old project's keys stay, and say why they stopped: `rotation_failing` on a managed key,
+`link_lapsed` on a live or a dynamic one, "redis cache moved to another project". They never name
+which. Rotating such a key answers 409 `relink`; linking it again, by someone who may use the
+resource there, makes a new login. Each login ended is a row in the audit log (`secrets.rotate`, or
+`lease.revoke` for a dynamic one or a replaced one still in its grace), and the feed has
+`rotation.failed` with `via: "move"`.
+
+`GET /v1/secrets/moves/{kind}/{ref}` says before a move what it stops: the keys the caller may read,
+and how many more. It answers an admin of the project the resource is at home in, and 404 to anyone
+else. When it fails, the question has to say that roll can't tell.
+
+Logins made before roll kept this are left as they are. For each one that still opens a resource of
+another project, roll's admins have `login_left` on `GET /v1/secrets/findings` and the project's
+Health, with the day it was made: they end it (`POST …/secrets/{key}/end`) or dismiss it.
 
 **Adopting what the operator account made.** An `operator_made` finding with `adopt` (an audit
 sink, an approval notices' URL, a host binding, a gateway, an ACME binding, a workload identity, a
@@ -3174,7 +3227,8 @@ conditional reads follow the folder's digest, so the digest counts each live val
 fingerprint as the product answers, read at most every 10 seconds (only the fingerprint is kept,
 never the value). It moves at once, on every node, when roll rotates the credential and when a
 product's own password, reset or restore route succeeds (rolld tells roll secrets:
-`Secrets::source_changed`).
+`Secrets::source_changed`, or `source_may_have_changed` for a restore or a reset, which keeps a leak
+of the password open).
 
 ```rust
 pub trait LinkProvider: Send + Sync {
@@ -3394,7 +3448,8 @@ A link is `{kind, ref, field, mode, options}`:
     retention cuts it. Nothing is written after it (`audit` refuses a closed log). A head that
     isn't roll's isn't signed, so such a project isn't closed or purged: it's logged for the
     operator and asked again hourly. A project whose workspace project is back (a recovery that
-    stopped halfway) is recovered instead. Once every audit sink has taken both rows, every row
+    stopped halfway) is recovered instead, and while the workspace can't be read nothing is
+    closed: the next sweep asks again. Once every audit sink has taken both rows, every row
     goes, then the project's data key and registries (its gateways too, their tokens revoked) once
     nothing it issued waits. Through the window a sink keeps delivering, the closing digest too,
     while whoever set it up managed the project when it was deleted (the only use of the kept
@@ -3447,13 +3502,30 @@ one the project stands for (`Workspace::trusts`), as for every link. The link ke
 now, at every live read, every dynamic issue and every managed rotation, scheduled or asked: a
 person while they can sign in and their session allows it (an admin account always), a person's
 token as its person even once it ends, a token with no person by its own rules while roll-access
-honours it, the operator always. A writer who left, was narrowed or whose token ended stops the
-link: a live or dynamic key resolves to nothing, with a problem saying who linked it (never as the
+honours it, the operator always. It's asked once more after a product made a credential, in the
+write that keeps it (a link written, a rotation, a dynamic read): gone by then, or the resource no
+longer the project's, the new credential is revoked, nothing is kept or answered, and it's `relink`
+(409). A writer who left, was narrowed or whose token ended stops the link: a live or dynamic key resolves to nothing, with a problem saying who linked it (never as the
 operator for them), and a live one's part of its folder's digest moves to "lapsed" at once (the
 resource isn't read for the digest either), so `roll run --watch`, syncs and every watcher see the
 change; a managed one isn't rotated (`relink`, 409, and `rotation_failing`) and keeps its
-last credential until someone who may links it again. A leak's rotation goes on regardless: ending
-a leaked credential comes first. Health lists each such key (`link_lapsed`).
+last credential until someone who may links it again. Health lists each such key (`link_lapsed`).
+**A leaked one ends all the same.** With `leaks.rotate` managed, a leaked managed credential that
+can't be issued again (its writer no longer reaches the resource, or the project doesn't have the
+resource any more) is revoked at once, and nothing takes its place. Every key that held it is
+`rotation_failing` and has a `rotation.failed` (`via: leak`), both saying that the leaked credential
+was ended and why there's no new one. The keys keep their last value, which opens nothing, until
+someone who may links them again: that issues a new credential, also when the link is the same.
+**When roll can't tell**, because roll-access or the workspace didn't answer, that's no "no". The
+leaked credential is ended all the same, and its keys wait for a new one (`waiting` in
+`GET /rotations`): roll asks again about once a minute, also after a restart, and makes it as soon
+as the answer is yes. A key linked again meanwhile gets its new one at once, and the others of its
+folder take the same one. A no ends the wait, as above. The keys say which on `rotation_failing`, and
+rotating one by hand meanwhile asks again at once (409 `waiting` while there's no answer). If it's
+the provider's own registration that can't be checked, the leaked credential ends once the new one
+is stored. Everywhere else a lookup that failed gives nothing and ends nothing: a read, an issue, a
+link or a rotation is refused with "try again" (503 `unavailable`), or as that key's problem in a
+resolve.
 
 Secrets of one folder linked to the same resource and credential, with the same options, share
 one issue: linking `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` gives one access key, and
@@ -5692,8 +5764,8 @@ a client that builds that path itself (libest's `estclient` takes only a host, a
   `ca.est.reenroll`) says so. An admin can set it when making the binding (`proxied_only: true`,
   `--proxy-only`) or later (`PATCH … {proxied_only: true}`, `roll secrets cas est set NAME ID
   --proxy-only`, the "proxy only" switch on its row). Turning it off is an admin's explicit act
-  from their signed-in session (403 `needs_session` for a token; a recent sign-in where the
-  project asks for step-up), audited as `ca.est.edit` (`{proxied_only: false}`, `--allow-direct`;
+  from their signed-in session (403 `needs_session` for a token; a recent sign-in, always,
+  "Step-up"), audited as `ca.est.edit` (`{proxied_only: false}`, `--allow-direct`;
   the dashboard asks first): a request straight to roll then works with the password again, and
   it **stays off**: a later request through a proxy doesn't turn it back on (the column is
   three-way: undecided, an admin's off, on; bindings from before with an admin's off kept it, the
@@ -10457,8 +10529,22 @@ rolld's gate resolves the session on every request and carries until when it's f
   and anything else that reveals over the whole project (a transit key's decrypt and data keys, an
   SSH user certificate, a whole-project share), when any of its environments asks; applying a
   change request or a rollback without approval; purging a key's history; deleting the
-  environment; a workload identity's rules that would reveal there; and turning step-up off or
-  unprotecting the environment, so a stale cookie can't loosen it first.
+  environment; and turning step-up off or unprotecting the environment, so a stale cookie can't
+  loosen it first.
+- **Workload identities ask in every environment**, protected or not, whether or not step-up is on
+  anywhere: one logs in and reads for as long as it exists, so letting one in follows the rule for
+  tokens. Asked of a session: making an identity, turning a stopped one on again (a restored one
+  too), replacing its pinned keys (they say who logs in as it) and making a bootstrap token for a
+  machine; and making a gateway with its own token. Turning one off, deleting it and signing a
+  machine out never ask. An environment's own
+  protection asks what it asks on top (lasting access, "Approved reveals"), and that comes first.
+- **So do keys that get certificates**, in every project: making an ACME or EST binding, trusting a
+  TLS proxy on a CA, and letting an EST binding do more (its proxy-only or its same-key rule turned
+  off). Revoking one, removing a proxy and turning either rule on never ask. The same goes for a CA's
+  devices: adding one to its ACME inventory or giving one there longer, taking more attestations
+  (`device_attest`: a vendor or accounts without a binding turned on, StrongBox no longer required, a
+  wider list of apps or signers), and `pre_authorize` turned on. Removing a device, an earlier end
+  and turning any of it off never ask.
 - **Writes there:** an overwrite can point an app somewhere else (`DATABASE_URL` at someone else's
   database), which can be worse than a reveal, so every change of what a key resolves to asks it,
   in the same window as a reveal: setting a value (one or a batch, a link, a TOTP seed, a decoy),
@@ -10486,11 +10572,11 @@ rolld's gate resolves the session on every request and carries until when it's f
   credential) for the referenced environment; binding a key to hosts for placeholders (`PUT
   …/secrets/{key}/hosts`); sharing a folder with another project (an export); and adding a gateway,
   which relays the project's registered credentials, when any of the project's environments asks.
-  A share, a backup schedule, a workload identity's rules and a product registering a reveal
+  A share, a backup schedule and a product registering a reveal
   (`register_reveal`) already ask as reveals. A registration made before step-up was turned on
   keeps working, as a token made then does: turning it on asks the next time someone makes, points,
   resumes or runs one. What issues new credentials rather than revealing values (rotators, outside
-  databases, clouds' and vendors' registrations, ACME and EST bindings, audit sinks) isn't asked. roll-access asks roll
+  databases, clouds' and vendors' registrations, audit sinks) isn't asked. roll-access asks roll
   secrets before a session changes a token's rules, lifetime or `ask_otherwise`, consents to a
   connection (a device's too) or approves an OAuth step-up whose rules could reveal there
   (`Access::step_up_for`, which asks it of any rules that reveal or administer anything too,
@@ -11345,7 +11431,10 @@ hasn't confirmed it's them lately gets 403 `step_up_required` from any route bel
 backs up, bypasses, purges or deletes where an environment asks for it ("Step-up"), and a person
 whose reveal waits on an approval gets 403 `reveal_approval_required` from any route below that
 reveals there, and 403 `lasting_approval_required` (with `lasting`, the registration to ask for)
-from one that registers lasting access there ("Approved reveals"). Paths below are under
+from one that registers lasting access there ("Approved reveals"). A guardrail of roll's policy
+(docs/permissions.md, "Guardrails") about something a call takes in gets 403 `policy_never`, with
+the entry as `guardrail`, from any route below, and a list that goes on without something says so in
+`Roll-Policy-Left-Out`. Paths below are under
 `/v1/secrets/projects/{project}`. `{env}` is an environment slug, `{key}` a secret key, and the folder
 is the `path` query parameter (default `/`). `{project}` is a workspace project id; a project that
 isn't in the workspace is 404.
@@ -11413,6 +11502,7 @@ region:
 | `GET /environments/{env}/secrets/{key}/versions?path=&type=` | | `Version[]` newest first |
 | `GET /environments/{env}/secrets/{key}/versions/{v}/value?path=&type=` | | `{value}` |
 | `POST /environments/{env}/secrets/{key}/rotate?path=` | | `Applied` |
+| `POST /environments/{env}/secrets/{key}/end?path=` | | `{detail}`: ends the login of a `login_left` finding (one of roll's admins; 409 when the resource isn't another project's, or it's ended) |
 | `POST /environments/{env}/secrets/{key}/purge?path=` | `{before_version?}` | `{purged}` (`admin`) |
 | `PUT /environments/{env}/secrets/{key}/hosts?path=` | `Hosts` | `Hosts` (`admin`; a shared key of the folder itself, not a dynamic link's; see "Using a key without seeing it") |
 | `DELETE /environments/{env}/secrets/{key}/hosts?path=` | | 204 (`admin`); 404 when it isn't bound |
@@ -11456,11 +11546,11 @@ region:
 | `DELETE /placeholders?consumer=` | | `{ended}`: the consumer's live placeholders the caller may `delete` |
 | `DELETE /placeholders/{id}` | | 204 (`delete` in its folder); 409 when it's already ended |
 | `GET /identities` | | `Identity[]` (admin) |
-| `POST /identities` | `NewIdentity` | 201 `Identity` |
+| `POST /identities` | `NewIdentity` | 201 `Identity` (a session needs a recent sign-in, 403 `step_up_required`, "Step-up") |
 | `DELETE /identities/{id}` | | 204 (its tokens, and a machine identity's machines, revoked) |
-| `PATCH /identities/{id}` | `{disabled}` | `Identity` (admin; a person's): `false` enables one a cut-off disabled, `true` disables it and revokes its live logins |
-| `PUT /identities/{id}/jwks` | `{jwks}` | `Identity` (admin; a person's): its pinned keys replaced, its id kept (400 for an `aws` or `machine` one; who logs in as it changes, so a rule that reveals where approved reveals are asked is 403 `lasting_approval_required` again, for it with these keys) |
-| `POST /identities/{id}/bootstrap` | `{minutes?, allowed_ips?, credential_hours?}` | 201 `{identity, chain, secret, expires_at}` (admin; a person's; a `machine` identity's single-use `rlbt_…`, "On a VM"; where its rule reveals in an environment that asks for approved reveals, 403 `lasting_approval_required` with a `bootstrap` registration of its own) |
+| `PATCH /identities/{id}` | `{disabled}` | `Identity` (admin; a person's): `false` enables one a cut-off disabled (a session needs a recent sign-in, 403 `step_up_required`, "Step-up"), `true` disables it and revokes its live logins |
+| `PUT /identities/{id}/jwks` | `{jwks}` | `Identity` (admin; a person's): its pinned keys replaced, its id kept (a session needs a recent sign-in, 403 `step_up_required`, "Step-up"; 400 for an `aws` or `machine` one; who logs in as it changes, so a rule that reveals where approved reveals are asked is 403 `lasting_approval_required` again, for it with these keys) |
+| `POST /identities/{id}/bootstrap` | `{minutes?, allowed_ips?, credential_hours?}` | 201 `{identity, chain, secret, expires_at}` (admin; a person's, a session needs a recent sign-in, 403 `step_up_required`, "Step-up"; a `machine` identity's single-use `rlbt_…`, "On a VM"; where its rule reveals in an environment that asks for approved reveals, 403 `lasting_approval_required` with a `bootstrap` registration of its own) |
 | `GET /identities/{id}/machines` | | `MachineChain[]` newest first (admin): `{chain, state, credential_hours, created_at, created_by, refreshed_at, expires_at, revoked_at, revoked_why}`, `state` `waiting` (its bootstrap token not exchanged yet), `live`, `ended` or `revoked`; never a secret |
 | `DELETE /identities/{id}/machines/{chain}` | | 204 (admin, audited as `identity.machine.revoke`): the machine's credential and its logins' tokens revoked at once; it needs a new bootstrap token |
 | `POST /identities/{id}/machines/prune` | | `{pruned}` (admin, audited as `identity.machine.prune` when any): forgets the machines whose last credential has ended, revoked or not; one still within its credential's life stays (it holds its place in the 1,000) |
@@ -11498,6 +11588,7 @@ region:
 | `PATCH /audit/sinks/{id}` | `{paused}` | `Sink` (`paused` after its own `sink.pause`; resumed where it stopped) |
 | `POST /audit/sinks/{id}/test` | | `{ok, error}` (one `sink.test` event, `"test": true`) |
 | `GET /v1/secrets/findings` | | `{project, project_name, findings: Finding[]}[]`: every project's findings the caller may read, projects with none left out |
+| `GET /v1/secrets/moves/{kind}/{ref}` | | `{project, stops: {environment, path, key, mode}[], more}`: what stops once the resource moves away from `project`, its home (an admin of that project; 404 otherwise), at most 200 keys the caller may read and the number of the others |
 | `GET /health?code=` | | `Finding[]`, worst first: every standard environment's findings the caller may read (`read` on the project). A `Finding` is `{issue, level: "critical" \| "serious" \| "warning", environment, path, key, detail, owner?, decoy?, leak?: {found, first_at, last_at, rotatable}, dismissed?: {reason, comment?, by, at}, version?}` (`version`: the key's when the finding was made, on a finding about one stored key; the dashboard's fixes send it as `if_version`, so a key changed since isn't overwritten) ("Health") |
 | `POST /health/dismiss` | `{issue, environment, path, key, reason: "revoked" \| "false_positive" \| "used_in_tests" \| "wont_fix", comment?}` (the finding as `…/health` lists it; `comment` one line, at most 500 characters) | `{reason, comment?, by, at}` (`write` where it is, `admin` of the project for one with no environment; 404 for a finding the caller doesn't see now; audited as `health.dismiss`) |
 | `POST /health/reopen` | `{issue, environment, path, key}` | 204 (the same rights; 404 when it isn't dismissed; audited as `health.reopen`) |
@@ -11518,7 +11609,7 @@ region:
 | `POST /aws-users` | `{name, role, user}` | 201 `AwsUser` (`admin`; lists the user's keys as the role first: 400 with AWS's code) |
 | `DELETE /aws-users/{id}` | | 204; 409 while a key links to it or a retired key waits (`admin`) |
 | `PATCH /aws-users/{id}` | `{name?, role?}` | `AwsUser` (admin; another ExternalId role of the project, proved by listing the user's keys through it; keys already issued keep working; 409 `in_use` for a role in another account while a key is linked or a retired one waits to be deleted) |
-| `GET /rotations` | | `Rotation[]`: every managed credential the caller may read (environment, keys, resource, `rotate_days`, `rotate_window`, `issued_at`, `next_due`: with a window, its next opening once due, `last_error`) |
+| `GET /rotations` | | `Rotation[]`: every managed credential the caller may read (environment, keys, resource, `rotate_days`, `rotate_window`, `issued_at`, `next_due`: with a window, its next opening once due, `last_error`, `waiting`: it leaked, and a new one is made once roll can look up whether it may) |
 | `GET /rotators` | | `Rotator[]` (`read` on the project) |
 | `POST /rotators` | `{name, url, test?}` | 201 `Rotator & {secret}` (`admin`; the signing secret shown once; `test`: each value it issues is tested first, default `false`) |
 | `DELETE /rotators/{id}` | | 204; 409 while a key links to it (`admin`) |
@@ -11552,7 +11643,7 @@ region:
 | `PATCH /atlas-projects/{id}` | `{client_secret}` | `AtlasProject` (`admin`; a new secret of the same service account: takes a token with it and finds the managed users first, a refused one is a 400 that changes nothing; a new credential makes the caller the registration's `created_by`, as for `PATCH /saas/{id}`; never the credential) |
 | `DELETE /atlas-projects/{id}` | | 204; 409 while a key links to it, or a retired password or a dynamic user waits (`admin`) |
 | `GET /gateways` | | `Gateway[]` (`read` on the project), each with its link's status |
-| `POST /gateways` | `{name, token?: false}` | 201 `{gateway: Gateway, token?: "rlt_…"}` (`admin`; the token is shown once, and made only for a person or the operator) |
+| `POST /gateways` | `{name, token?: false}` | 201 `{gateway: Gateway, token?: "rlt_…"}` (`admin`; the token is shown once, and made only for a person or the operator; a session needs a recent sign-in for it, 403 `step_up_required`, "Step-up") |
 | `DELETE /gateways/{id}` | | 204, its token revoked; 409 while a database, directory or identity uses it (`admin`) |
 | `GET /v1/secrets/gateways/{id}/connect` | | The gateway's WebSocket (rolld; its token, or an identity's login made for it) |
 | `GET /cloud-accounts` | | `CloudAccount[]` (`read` on the project) |
@@ -11587,11 +11678,11 @@ region:
 | `GET /v1/secrets/ocsp/{id}/{request}` | | the same, the request base64 and URL-encoded (RFC 6960 A.1); no token |
 | `POST /cas/{id}/sign` | `{csr, days?, ttl_minutes?, environment?}` | `{certificate, ca, ca_chain, serial, names, not_after}` (`write` on the CA, `index: "ca:<id>"`, or as linking it; audited); 400 for a name outside the policy, a lifetime past `max_days` or the CA's own end, an environment the CA doesn't list, or a pending CA |
 | `GET /cas/{id}/acme` | | `{directory, pre_authorize, challenges, device_attest, devices, bindings: AcmeBinding[]}` (`read`; `challenges` is `http-01`, `dns-01` and `tls-alpn-01`, or none without rolld's checks; `device_attest` is `{apple, android, require_strongbox, no_binding, android_packages?, android_signers?}`, all false or absent by default; `devices` counts the inventory); a binding is `{id, label, names, expires_at, created_at, created_by, revoked_at, revoked_by, used_at, accounts}` |
-| `PATCH /cas/{id}/acme` | `{pre_authorize?, device_attest?: {apple?, android?, require_strongbox?, no_binding?, android_packages?, android_signers?}}` (one or both; `device_attest` replaces the whole setting) | the same (`admin`, audited); 400 for `require_strongbox`, `android_packages` or `android_signers` without `android` (1–50 package names; 1–50 SHA-256 digests in hex), `no_binding` without `apple` or `android`, or `android` on a server that fetches nothing |
+| `PATCH /cas/{id}/acme` | `{pre_authorize?, device_attest?: {apple?, android?, require_strongbox?, no_binding?, android_packages?, android_signers?}}` (one or both; `device_attest` replaces the whole setting) | the same (`admin`, audited; what lets more in needs a recent sign-in of a session, 403 `step_up_required`, "Step-up"); 400 for `require_strongbox`, `android_packages` or `android_signers` without `android` (1–50 package names; 1–50 SHA-256 digests in hex), `no_binding` without `apple` or `android`, or `android` on a server that fetches nothing |
 | `GET /cas/{id}/acme/devices` | `?after=&limit=&prefix=` (`limit` 1–1,000, 100 by default; `prefix` an identifier's start) | `{devices: AcmeDevice[], next, total}` in identifier order; `next` is the next page's `after`, null on the last (`admin`); a device is `{identifier, label, expires_at, added_at, added_by}` |
-| `POST /cas/{id}/acme/devices` | `{devices: [{identifier, label?, expires_at?}]}` (1–10,000; `expires_at` ms, in the future) | `{added, updated, revoked, total}`: one on it has its label and end replaced; `revoked` counts its certificates from the inventory that ended after an earlier end it now has (`admin`, audited once); 409 past 100,000 on the CA |
+| `POST /cas/{id}/acme/devices` | `{devices: [{identifier, label?, expires_at?}]}` (1–10,000; `expires_at` ms, in the future) | `{added, updated, revoked, total}`: one on it has its label and end replaced; `revoked` counts its certificates from the inventory that ended after an earlier end it now has (`admin`, audited once; a new device or a later end needs a recent sign-in of a session, "Step-up"); 409 past 100,000 on the CA |
 | `POST /cas/{id}/acme/devices/remove` | `{identifiers: [...]}` (1–10,000) | `{removed, revoked, total}`: their orders stop, and `revoked` counts their unexpired certificates from the inventory, revoked (`admin`, audited once) |
-| `POST /cas/{id}/acme/eab` | `{label?, names?, days?}` | 201 `AcmeBinding` with `key_id`, `hmac_key` (base64url, this answer only) and `directory` (`admin`, audited) |
+| `POST /cas/{id}/acme/eab` | `{label?, names?, days?}` | 201 `AcmeBinding` with `key_id`, `hmac_key` (base64url, this answer only) and `directory` (`admin`, audited; a session needs a recent sign-in, 403 `step_up_required`, "Step-up") |
 | `DELETE /cas/{id}/acme/eab/{eab}` | | 204: its accounts stop at once (`admin`, audited) |
 | `GET /v1/secrets/acme/{ca}/directory` | | the directory (RFC 8555 §7.1.1), `externalAccountRequired: true`; no token ("ACME") |
 | `HEAD /v1/secrets/acme/{ca}/new-nonce` | | 200 with `Replay-Nonce` (`GET`: 204); no token |
@@ -11608,9 +11699,9 @@ region:
 | `POST /v1/secrets/acme/{ca}/key-change` | JWS wrapping the new key's JWS of `{account, oldKey}` | the account; 409 and `Location` if another account has the new key |
 | `GET /cas/{id}/est` | | `{base, well_known, bindings: EstBinding[], total, proxies: EstProxy[]}` (`read`; `base` is `<ROLL_CODE_PUBLIC_URL>/v1/secrets/est/{ca}`, `well_known` is `/.well-known/est/{ca}` on that host; the newest 2,000 bindings, `total` counts all); a binding is `{id, label, names, expires_at, max_uses, uses, created_at, created_by, revoked_at, revoked_by, used_at, renew_same_key, batch, client_cert, client_issuers}` (`client_issuers`: the subjects of its `client_issuer`), a proxy `{id, label, proof, header, addresses, created_at, created_by}` ("EST") |
 | `POST /cas/{id}/est/bindings` | `{label?, names?, days?, max_uses?, reusable?, count?, renew_same_key?, client_cert?, client_issuer?}` (`max_uses` defaults to 1, a one-time code; `reusable: true` is no cap; `renew_same_key` defaults to `true`; `count` 1–1,000 one-time bindings; `client_cert` `required` or `optional` with `client_issuer` the PEM of 1–10 CA certificates, 64 KiB at most) | 201 `EstBinding` with `username` (its id), `password` (this answer only) and `base`; with `count`, a list of them sharing a `batch` (`admin`, audited once) |
-| `PATCH /cas/{id}/est/bindings/{binding}` | `{renew_same_key}` | `EstBinding`: its next reenroll renews onto the same key only, or takes a new key too (`admin`, audited as `ca.est.edit`) |
+| `PATCH /cas/{id}/est/bindings/{binding}` | `{renew_same_key}` | `EstBinding`: its next reenroll renews onto the same key only, or takes a new key too (`admin`, audited as `ca.est.edit`; turning a rule off needs a recent sign-in of a session, "Step-up") |
 | `DELETE /cas/{id}/est/bindings/{binding}` | | 204: its next request is refused (`admin`, audited) |
-| `POST /cas/{id}/est/proxies` | `{label?, proof?, header?, addresses?}` (`proof` `hmac`, the default, or `address` with 1–8 addresses or networks no wider than an IPv4 /24 or IPv6 /64, refused where rolld trusts X-Forwarded-For; `header` `pem`, the default, or `xfcc`) | 201 `EstProxy` with `secret` (`hmac`: this answer only), `proof_header` and `cert_header` (`admin`, audited as `ca.est.proxy.add`; 20 a CA) |
+| `POST /cas/{id}/est/proxies` | `{label?, proof?, header?, addresses?}` (`proof` `hmac`, the default, or `address` with 1–8 addresses or networks no wider than an IPv4 /24 or IPv6 /64, refused where rolld trusts X-Forwarded-For; `header` `pem`, the default, or `xfcc`) | 201 `EstProxy` with `secret` (`hmac`: this answer only), `proof_header` and `cert_header` (`admin`, audited as `ca.est.proxy.add`; 20 a CA; a session needs a recent sign-in, "Step-up") |
 | `DELETE /cas/{id}/est/proxies/{proxy}` | | 204: its next request is refused (`admin`, audited as `ca.est.proxy.remove`) |
 | `GET /v1/secrets/est/{ca}/cacerts` | | base64 certs-only CMS SignedData (`application/pkcs7-mime; smime-type=certs-only`): the CA's certificate and every one above it, and a rekeyed root's rollover set; no credential (also at `/.well-known/est/{ca}/cacerts`) |
 | `POST /v1/secrets/est/{ca}/simpleenroll` | a PKCS#10 CSR, base64 (`application/pkcs10`); HTTP Basic: a binding's id and password; through a TLS proxy the CA trusts, its `Roll-EST-Proxy` and the device's certificate (`Roll-EST-Client-Cert` or `X-Forwarded-Client-Cert`) | the issued certificate, base64 certs-only; 401 (no or wrong credentials), 403 (outside the CA's policy or the binding's names; revoked, expired, its maker gone, its uses spent; a certificate header no trusted proxy proves; a `client_cert` binding's device certificate missing or not from its `client_issuer`), 429 and `Retry-After` (a wrong password after 10 within 15 minutes) |
@@ -11653,7 +11744,8 @@ region:
   project's name taken meanwhile (`name_taken`), and, on the workspace's
   `DELETE /v1/workspace/projects/{id}`, a project that holds secrets without `?confirm=`
   (`project_holds_secrets`).
-- 503: no deployment key on a node that shares the system database (`no_key`).
+- 503: no deployment key on a node that shares the system database (`no_key`); whether someone may
+  still use a resource couldn't be looked up (`unavailable`: nothing was given or ended, try again).
 
 ### Shapes
 
@@ -11729,8 +11821,8 @@ type Insights = { path: string; max_age_days: number | null; reads_since: number
 type Required = { key: string; path: string; comment: string; type?: "url" | "int" | "port" | "bool" | "json" | "email"; pattern?: string; owner?: string /* who supplies it */; password?: { length: number; classes?: ("lower" | "upper" | "digit" | "symbol")[]; symbols?: string } };
 type Sink = { id: string; url: string; status: "new" | "ok" | "error" | "paused" | "closing"; error: string | null; failing_since: number | null; retry_at: number | null; cursor: number; delivered_at: number | null; created_at: number; created_by: string };
 type ProjectFindings = { project: string; project_name: string; findings: Finding[] };
-type Finding = { issue: "decoy_used" | "production_unprotected" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "identity_any_ref" | "ca_public_domain" | "ca_key_unopened" | "sink_failing" | "stored_cloud_key" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy; adopt?: string }; // adopt: on an operator_made finding a standing admin may adopt (POST /adopt); decoy: on decoy_used only (an admin's session's or the operator's), the key's Decoy
-type Rotation = { environment: string; path: string; keys: string[]; kind: string; ref: string; name: string; rotate_days: number | null; rotate_window: string | null; grace_minutes: number; issued_at: number | null; next_due: number | null; last_error: string | null; failed_at: number | null };
+type Finding = { issue: "resource_leaked" | "decoy_used" | "production_unprotected" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "identity_any_ref" | "ca_public_domain" | "ca_key_unopened" | "sink_failing" | "stored_cloud_key" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy; adopt?: string }; // adopt: on an operator_made finding a standing admin may adopt (POST /adopt); decoy: on decoy_used only (an admin's session's or the operator's), the key's Decoy
+type Rotation = { environment: string; path: string; keys: string[]; kind: string; ref: string; name: string; rotate_days: number | null; rotate_window: string | null; grace_minutes: number; issued_at: number | null; next_due: number | null; last_error: string | null; failed_at: number | null; waiting?: true /* it leaked, and a new one is on its way */ };
 type Rotator = { id: string; name: string; host: string; test: boolean; created_at: number; created_by: string }; // test: each value it issues is tested (`{"action": "test"}`) before it's served
 type SaasRotator = { id: string; name: string; vendor: "sendgrid" | "twilio" | "okta" | "entra" | "auth0" | "gitlab" | "openai" | "datadog" | "cloudflare" | "databricks" | "confluent" | "sonarqube" | "jenkins" | "salesforce" | "prismacloud" | "paddle" | "cognito"; target: Record<string, unknown>; credential_expires_at?: number; created_at: number; created_by: string };
 // PATCH …/saas/{id}: the vendor and target stay. `credential_expires_at`: absent keeps it (a new

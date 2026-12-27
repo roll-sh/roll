@@ -421,3 +421,29 @@ async fn what_is_stored_is_on_one_databases_bill() {
     catalog.keep(&[tenant_log::Kept { of: "mysql/my-x".into(), by: vec![("mysql/my-y".into(), 9)] }, tenant_log::Kept { of, by: vec![] }]).unwrap();
     assert_eq!(stored(id).await, both - kept);
 }
+
+/// A node whose clock is ahead purges nothing that was undeleted on another at the last moment; and once it has begun nobody
+/// undeletes what is going.
+#[tokio::test]
+async fn what_is_undeleted_just_in_time_stays() {
+    let n = Node::start().await;
+    let d = n.ok("POST", "/v1/sqlite/databases", json!({ "name": "a" })).await;
+    let (id, token) = (d["id"].as_str().unwrap(), d["auth"]["token"].as_str().unwrap());
+    let (one, catalog) = (format!("/v1/sqlite/databases/{id}"), &n.sqlite.control.catalog);
+    assert_eq!(n.data(token, "CREATE TABLE t (a)").await.0, 200);
+    n.ok("DELETE", &one, Value::Null).await;
+    // (As housekeeping finds it.)
+    let due = catalog.find(id).unwrap().unwrap();
+    n.ok("POST", &format!("{one}/undelete"), Value::Null).await;
+    assert!(!catalog.condemn(&due, due.purge_ms.unwrap()).unwrap());
+    // Deleted again, it has all of its days.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    n.ok("DELETE", &one, Value::Null).await;
+    assert!(!catalog.condemn(&due, due.purge_ms.unwrap()).unwrap());
+    let due = catalog.find(id).unwrap().unwrap();
+    assert!(catalog.condemn(&due, due.purge_ms.unwrap()).unwrap());
+    assert_eq!(n.call("POST", &format!("{one}/undelete"), Value::Null).await.0, StatusCode::NOT_FOUND);
+    // (One that couldn't be purged at once is the next time.)
+    n.sqlite.control.housekeeping().await.unwrap();
+    assert!(catalog.find(id).unwrap().is_none());
+}

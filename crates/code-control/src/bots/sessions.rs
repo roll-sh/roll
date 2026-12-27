@@ -413,6 +413,36 @@ pub(crate) fn chat_of(db: &code_sql::Db, bot_id: &str, person: &str) -> code_sql
     db.query_row("SELECT id FROM bot_sessions WHERE bot_id = ? AND subject_kind = 'chat' AND subject_id = ? AND open = 1", params![bot_id, person], |r| r.get(0)).optional()
 }
 
+/// Inside a write: the person's chat with a bot, begun (as `made`) when they have none, and whether
+/// it's new.
+pub(crate) fn chat_on(c: &code_sql::Conn<'_>, bot: &str, person: &str, repo: Option<&str>, made: &str) -> code_sql::Result<(String, bool)> {
+    let found: Option<String> = c.query_row("SELECT id FROM bot_sessions WHERE bot_id = ? AND subject_kind = 'chat' AND subject_id = ? AND open = 1", params![bot, person], |r| r.get(0)).optional()?;
+    if let Some(s) = found {
+        return Ok((s, false));
+    }
+    let t = now();
+    c.execute(
+        "INSERT INTO bot_sessions (id, bot_id, subject_kind, subject_id, repo_id, started_by, created_at, updated_at) VALUES (?, ?, 'chat', ?, ?, ?, ?, ?)",
+        params![made, bot, person, repo, person, t, t],
+    )?;
+    Ok((made.to_string(), true))
+}
+
+/// Inside a write: where a card for `person` that no turn of their chat with a bot asked for goes:
+/// that chat ([`chat_on`]), at its last turn that ended. Never one that parked: what's open on it is
+/// what it waits for, and its routine's next firing with it.
+pub(crate) fn card_place(c: &code_sql::Conn<'_>, bot: &str, person: &str, repo: Option<&str>, made: &str) -> code_sql::Result<(String, Option<String>)> {
+    let (session, _) = chat_on(c, bot, person, repo, made)?;
+    let turn = c
+        .query_row(
+            "SELECT id FROM bot_turns WHERE session_id = ? AND ended_at IS NOT NULL AND COALESCE(reason, '') <> ? ORDER BY seq DESC LIMIT 1",
+            [session.as_str(), super::parked::PARKED],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok((session, turn))
+}
+
 /// [`ChatAsk`], in one write; the owner's engine is woken after it.
 pub(crate) fn chat_send(code: &Code, a: &ChatAsk<'_>) -> Result<Sent> {
     let repo = chat_repo(code, a.bot, a.principal)?;
@@ -424,18 +454,7 @@ pub(crate) fn chat_send(code: &Code, a: &ChatAsk<'_>) -> Result<Sent> {
             return Ok((Sent { session, turn, new: false }, vec![], Promises::default()));
         }
         let t = now();
-        let found: Option<String> =
-            c.query_row("SELECT id FROM bot_sessions WHERE bot_id = ? AND subject_kind = 'chat' AND subject_id = ? AND open = 1", params![a.bot.id, a.person], |r| r.get(0)).optional()?;
-        let (session, new_chat) = match found {
-            Some(s) => (s, false),
-            None => {
-                c.execute(
-                    "INSERT INTO bot_sessions (id, bot_id, subject_kind, subject_id, repo_id, started_by, created_at, updated_at) VALUES (?, ?, 'chat', ?, ?, ?, ?, ?)",
-                    params![made, a.bot.id, a.person, repo.as_ref().map(|r| r.id.as_str()), a.person, t, t],
-                )?;
-                (made.clone(), true)
-            }
-        };
+        let (session, new_chat) = chat_on(c, &a.bot.id, a.person, repo.as_ref().map(|r| r.id.as_str()), &made)?;
         if let Some(by) = a.asked_by
             && let Some(turn) = steer_on(c, a.bot, &session, by, a.message, a.key, a.direct, lowering)?
         {

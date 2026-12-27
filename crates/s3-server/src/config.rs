@@ -305,6 +305,7 @@ async fn put_policy(ctx: &mut Ctx, bucket: &Bucket, body: Body) -> Reply {
         if e.code == Code::MaxMessageLengthExceeded { S3Error::msg(Code::MalformedPolicy, "Policy exceeds the maximum allowed document size.") } else { e }
     })?;
     let policy = Policy::parse(&raw, &bucket.name)?;
+    policy.decidable()?;
     let a = ctx.access(&bucket.name)?;
     if policy.is_public() && a.block.block_public_policy {
         return Err(S3Error::msg(Code::AccessDenied, "Access Denied: public policies are blocked by the BlockPublicPolicy setting"));

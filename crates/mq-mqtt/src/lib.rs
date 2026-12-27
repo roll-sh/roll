@@ -127,5 +127,5 @@ pub async fn serve_listener(broker: Arc<Broker>, listener: TcpListener, config: 
 
 /// Serve one MQTT connection whose transport is already established (TCP, TLS, proxied).
 pub async fn serve_connection<S: Stream>(broker: Arc<Broker>, stream: S, peer: SocketAddr, local: SocketAddr, tls: bool, config: Arc<Config>) -> anyhow::Result<()> {
-    session::run(broker, stream, peer, local, tls, config).await
+    session::run(broker, stream, peer, local, tls, config, || {}).await
 }

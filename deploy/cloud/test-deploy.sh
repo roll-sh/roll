@@ -3,6 +3,7 @@
 set -euo pipefail
 # shellcheck source=deploy/cloud/deploy.sh
 source "$(dirname "$0")/deploy.sh"
+PROVISION=$(cd "$(dirname "$0")/builder" && pwd)/provision.sh
 ROOT=$(mktemp -d)
 trap 'rm -rf "$ROOT"' EXIT
 cd "$ROOT"
@@ -49,6 +50,40 @@ digest_of() {
   ensure_builder() { echo down >"$1"; }
   [[ $(race_builder "$GITHUB_SHA" sleep 0.3) == builder=down ]]
   if race_builder "$GITHUB_SHA" false >/dev/null; then exit 1; fi
+  # One that published nothing for long is stuck only when it does nothing.
+  ensure_builder() { echo running >"$1"; }
+  unstick_builder() { echo busy; }
+  [[ -z $(STUCK_AFTER=-1 race_builder "$GITHUB_SHA" sleep 0.3) ]]
+  unstick_builder() { echo stuck; }
+  [[ $(STUCK_AFTER=-1 race_builder "$GITHUB_SHA" sleep 0.3) == builder=stuck ]]
+)
+# The builder's VM, against a controller that answers $fleet and writes down what it's asked to do.
+(
+  mkdir bin
+  printf '#!/bin/sh\necho mk_fixture\n' >bin/aws
+  cat >bin/curl <<'CURL'
+#!/usr/bin/env bash
+for a; do case $a in https://*) path=${a#https://machines.example.org} ;; esac; done
+case $path in
+  *role=*) cat "$fleet" ;;
+  */stop | */start) echo "${path##*/}" >>"$calls"; [[ ! -f $fleet.then ]] || mv "$fleet.then" "$fleet"; echo '{}' ;;
+  /m_*) jq --arg id "${path#/}" '.machines[] | select(.id == $id)' "$fleet" ;;
+  *) echo make >>"$calls"; echo '{"id":"m_new"}' ;;
+esac
+CURL
+  chmod +x bin/aws bin/curl
+  export PATH="$PWD/bin:$PATH" MACHINES_API=https://machines.example.org LOOK_PAUSE=0 START_WAIT=1 fleet=$PWD/fleet calls=$PWD/calls
+  ask() { : >calls; echo "{\"machines\":[$2]}" >fleet; [[ -z ${3:-} ]] || echo "{\"machines\":[$3]}" >fleet.then; got=$(bash "$PROVISION" "$1" 2>/dev/null) || true; }
+  ask unstick '{"id":"m_a","state":"running","desired":"running","usage":{"cpu_ms":40074}}'
+  [[ $got == busy && ! -s calls ]]
+  ask unstick '{"id":"m_a","state":"running","desired":"running","usage":{"cpu_ms":205}}'
+  [[ $got == stuck && $(cat calls) == stop ]]
+  # Waiting for a host with room: it's started once, and no other machine is made for it.
+  waits='{"id":"m_a","state":"stopped","desired":"running","error":{"code":"no_capacity"},"created_at":"2026-01-01T00:00:00Z"}'
+  ask ensure '{"id":"m_a","state":"stopped","desired":"stopped","created_at":"2026-01-01T00:00:00Z"}' "$waits"
+  [[ $got == started && $(cat calls) == start ]]
+  ask ensure "$waits"
+  [[ $got == running && ! -s calls ]]
 )
 # An export BuildKit never answers is stopped and asked again.
 (

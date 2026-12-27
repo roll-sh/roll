@@ -106,7 +106,7 @@ func (r *machineClientResource) Schema(_ context.Context, _ resource.SchemaReque
 					Attributes: map[string]schema.Attribute{
 						"product":      schema.StringAttribute{Required: true, Description: "A product (apps, secrets, postgres…), or * for every one."},
 						"resources":    schema.StringAttribute{Optional: true, Description: `"*": every resource of the product. Otherwise name them in resource blocks (exactly one of the two).`, Validators: []validator.String{stringvalidator.OneOf("*")}},
-						"environments": strs("Only resources whose environment is one of these (pv-* covers pv-42); all when left out."),
+						"environments": strs("Only resources whose environment is one of these (eu-* covers eu-1; preview is every preview); all when left out."),
 						"paths":        strs("Only resources under one of these paths (/api covers /api/x); all when left out."),
 						"actions": schema.MapAttribute{Required: true, ElementType: types.StringType, Description: `Each action (read, write, deploy…) and "allow", or "ask" to have a person approve each use.`,
 							Validators: []validator.Map{mapvalidator.SizeAtLeast(1), mapvalidator.ValueStringsAre(stringvalidator.OneOf("allow", "ask"))}},

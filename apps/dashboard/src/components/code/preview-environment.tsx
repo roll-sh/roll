@@ -74,6 +74,7 @@ export function PreviewEnvironmentView({ env, compact = false }: { env: PreviewE
       <p className="font-mono text-[11px] text-subtle tabular-nums">
         {money(env.sleeping_usd_month)}/mo asleep · {money(env.active_usd_hour)}/h active
       </p>
+      {!!env.served_secrets?.length && <Served secrets={env.served_secrets} />}
       {(env.page_health || env.page_links || env.page_a11y) && <EnvChecks env={env} />}
       {env.page_health && (env.page_health.errors > 0 || env.page_health.failed > 0) && (
         <p className="break-words text-[12px] text-danger">
@@ -141,7 +142,7 @@ export function PreviewEnvironmentView({ env, compact = false }: { env: PreviewE
       {!!env.new_errors?.total && (
         <p className="break-words text-[12px] text-danger">
           {env.new_errors.total} {env.new_errors.total === 1 ? "error" : "errors"} that {env.new_errors.branch}'s preview doesn't have:{" "}
-          <span className="font-mono text-[11.5px]">{env.new_errors.errors.map((x) => `${x.title} (${x.service})`).join("; ")}</span>
+          <span className="font-mono text-[11.5px]">{env.new_errors.errors.map((x) => (x.title ? `${x.title} (${x.service})` : x.service)).join("; ")}</span>
         </p>
       )}
       {!!env.slower_routes?.routes.length && (
@@ -196,6 +197,18 @@ export function PreviewEnvironmentView({ env, compact = false }: { env: PreviewE
         </a>
       )}
     </div>
+  );
+}
+
+/** The secret values its pages serve: which and where for whoever may know, how many for the rest. */
+function Served({ secrets }: { secrets: NonNullable<PreviewEnvironment["served_secrets"]> }) {
+  const one = secrets.length === 1;
+  const said = `It serves ${one ? "1 secret value" : `${secrets.length} secret values`}`;
+  if (secrets.some((s) => !s.key)) return <p className="text-[12px] text-danger">{said}. People who can write to the repository see which.</p>;
+  return (
+    <p className="break-words text-[12px] text-danger">
+      {said}: <span className="font-mono text-[11.5px]">{secrets.map((s) => `${s.key} in ${s.path}`).join(", ")}</span>. Anyone who opens the preview can read {one ? "it" : "them"}.
+    </p>
   );
 }
 
@@ -262,5 +275,15 @@ export function AcceptVisual({ previewId, review, onAccepted }: { previewId: str
       </button>
       {error && <span className="text-[11.5px] text-danger">{error}</span>}
     </span>
+  );
+}
+
+/** What the project's teardown said when it failed as a change's preview went. */
+export function TeardownFailed({ said }: { said: string }) {
+  return (
+    <div className="space-y-1 text-[12px]">
+      <p className="text-danger">The preview was deleted, but its teardown failed.</p>
+      <pre className="max-h-48 overflow-auto rounded-lg border border-line-2 px-2.5 py-1.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-muted [overflow-wrap:anywhere]">{said}</pre>
+    </div>
   );
 }

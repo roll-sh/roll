@@ -31,7 +31,7 @@ export function Settings() {
           children: (
             <>
               <Mark kept={kept} />
-              <Openers kind="streams" others="its topics, its groups and how much goes through" />
+              <Openers others="its topics, its groups and how much goes through" />
               <AppsThatCan />
               <KeysThatCan />
             </>
@@ -251,7 +251,6 @@ function About() {
     ["Over HTTP", stream.http, true],
     ["Id", stream.id, true],
     ["Cluster id", stream.cluster_id, true],
-    ["Region", stream.region],
     ["Made", dated(stream.created_at * 1000)],
     ["Written so far", formatBytes(total_in_bytes)],
     ["Read so far", formatBytes(total_out_bytes)],

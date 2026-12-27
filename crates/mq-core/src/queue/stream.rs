@@ -170,7 +170,7 @@ impl Native {
             _ => get_longstr(&mut b)?,
         };
         let props = Properties::decode(&mut props_raw.clone())?;
-        Ok(Message { exchange, routing_key, props, props_raw, body, received_ms: self.received_ms })
+        Ok(Message { exchange, routing_key, props, props_raw, body, received_ms: self.received_ms, sent_deaths: false })
     }
 }
 
@@ -833,7 +833,7 @@ impl Stream {
             c.settle(ok);
         }
         for r in self.pending_replies.drain(..) {
-            let _ = r.send(if ok { PublishResult::Accepted } else { PublishResult::Rejected });
+            let _ = r.send(if ok { PublishResult::Accepted } else { PublishResult::Failed });
         }
         // Segments roll at the stream's own size, and retention runs on every roll (RabbitMQ).
         if let Some(max) = self.config.stream_max_segment_size_bytes

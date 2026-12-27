@@ -1,17 +1,17 @@
 //! roll → GitHub, beyond the mirror: a change from a PR lands → comment and close the PR; a
-//! work item from an issue is done → comment and close the issue; checks → check runs. Each is
-//! sent from the durable delivery queue ([`super::outbox`]) on the repo's owner, reading the
+//! work item from an issue is done → comment and close the issue; its preview → a comment, a
+//! status and a deployment (checks: `checks.rs`). Each is sent from the durable delivery queue ([`super::outbox`]) on the repo's owner, reading the
 //! state as it is then. Marks make the closes happen once, and nothing is echoed back for updates
 //! that came from GitHub.
 
 use super::{Hub, Link, link_of, mark, set_mark};
-use crate::model::{Change, ChangeState, Check, CheckStatus, DecisionKind, Preview, PreviewState, RepoRow, WorkItem, WorkState};
+use crate::model::{Change, ChangeState, Preview, PreviewState, RepoRow, WorkItem, WorkState};
 use crate::{Code, Result};
 use code_github::model::{CheckAction, CheckConclusion, CheckOutput, CheckRunRequest, CheckStatus as GhStatus};
 use code_sql::Value as SqlValue;
 use std::collections::{BTreeSet, HashMap};
 
-fn connected(code: &Code, repo_id: &str) -> Option<(RepoRow, Link)> {
+pub(super) fn connected(code: &Code, repo_id: &str) -> Option<(RepoRow, Link)> {
     let r = code.db.repo_by_id(repo_id).ok()??;
     let l = link_of(&r).filter(|l| l.connected)?;
     Some((r, l))
@@ -178,94 +178,6 @@ pub(super) fn done(code: &Code, key: &str) -> Result<bool> {
     Ok(mark(code, key)?.is_some_and(|v| v != "pending"))
 }
 
-pub(super) async fn check_run(code: &Code, hub: &Hub, c: &Change, check: &Check) -> Result<()> {
-    let (Some(_), Some((r, l))) = (c.github_pr, connected(code, &c.repo_id)) else { return Ok(()) };
-    if check.source == "github" {
-        return Ok(());
-    }
-    let Some(cs) = code.store.resolve(&r.id, &c.head)? else { return Ok(()) };
-    let (commit, _) = code.store.derive_git(&r.id, &cs)?;
-    let sha = commit.hex();
-    let (status, conclusion) = match check.status {
-        CheckStatus::Queued => (GhStatus::Queued, None),
-        CheckStatus::Running => (GhStatus::InProgress, None),
-        CheckStatus::Success => (GhStatus::Completed, Some(CheckConclusion::Success)),
-        CheckStatus::Failure => (GhStatus::Completed, Some(CheckConclusion::Failure)),
-        CheckStatus::Cancelled => (GhStatus::Completed, Some(CheckConclusion::Cancelled)),
-        // GitHub counts `skipped` as passing: a check blocked by a failed need didn't pass.
-        CheckStatus::Skipped if check.decision.as_ref().is_some_and(|d| d.kind == DecisionKind::Blocked) => (GhStatus::Completed, Some(CheckConclusion::Cancelled)),
-        // A deferred check hasn't passed yet: `action_required`, which branch protection doesn't
-        // count as passing (`skipped` and `neutral` it does).
-        CheckStatus::Skipped if check.decision.as_ref().is_some_and(|d| d.kind == DecisionKind::Deferred) => (GhStatus::Completed, Some(CheckConclusion::ActionRequired)),
-        // GitHub counts `skipped` as passing: of roll's own checks, only a skip roll CI's rules
-        // prove safe is one (the runner's "no longer declares it" isn't). An outside report's
-        // `skipped` is mirrored as its reporter said it.
-        CheckStatus::Skipped if check.source == "runner" && !check.satisfied() => (GhStatus::Completed, Some(CheckConclusion::Cancelled)),
-        CheckStatus::Skipped => (GhStatus::Completed, Some(CheckConclusion::Skipped)),
-    };
-    let ts = |t: Option<i64>| t.and_then(|t| chrono::DateTime::from_timestamp(t, 0)).map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
-    let details = check.url.clone().unwrap_or_else(|| format!("{}/changes/{}", code.web_url(&r), c.number));
-    // roll CI's decision: in the title, and its reason under the output of a check that ran.
-    let title = match &check.decision {
-        Some(d) => match d.kind {
-            DecisionKind::Run if d.retried => format!("{}: retried once (flaky)", check.name),
-            DecisionKind::Run => check.name.clone(),
-            DecisionKind::Skipped => format!("{}: skipped", check.name),
-            DecisionKind::Blocked => format!("{}: not run (a check it needs didn't pass)", check.name),
-            DecisionKind::Reused => format!("{}: reused a pass on the same inputs", check.name),
-            DecisionKind::TestedTree => format!("{}: this tree already passed", check.name),
-            DecisionKind::Deferred => format!("{}: deferred to {}", check.name, if d.stage.as_deref() == Some("queue") { "the merge queue" } else { "the post-merge run" }),
-            DecisionKind::Removed => format!("{}: removed from roll.toml", check.name),
-        },
-        None => check.name.clone(),
-    };
-    let mut text: Vec<String> = check.decision.iter().filter(|d| d.kind == DecisionKind::Run).map(|d| d.reason.clone()).collect();
-    if let Some(d) = &check.diagnosis {
-        // Model output: in a fenced block, where nothing in it can make a link or an image.
-        let mut body = format!("{}\n{}", d.what, d.cause);
-        for l in &d.look_at {
-            body.push_str(&format!("\n- {}: {}", l.path, l.why));
-        }
-        let body = body.replace('`', "'");
-        text.push(format!("A model's read, not a verdict:\n\n```text\n{body}\n```"));
-    }
-    let text = (!text.is_empty()).then(|| text.join("\n\n"));
-    let output = check.summary.as_ref().map(|s| CheckOutput { title, summary: s.clone(), text });
-    let key = format!("check-run:{}:{}:{sha}", c.id, check.name);
-    let gh = |e: code_github::Error| crate::Error::Internal(e.into());
-    match mark(code, &key)?.and_then(|v| v.parse::<u64>().ok()) {
-        Some(id) => {
-            let req = CheckRunRequest {
-                status: Some(status),
-                conclusion,
-                details_url: Some(details),
-                started_at: ts(check.started_at),
-                completed_at: ts(check.finished_at),
-                output,
-                ..Default::default()
-            };
-            hub.client.update_check_run(l.installation_id, &l.owner, &l.repo, id, &req).await.map_err(gh)?;
-        }
-        None => {
-            let req = CheckRunRequest {
-                name: Some(check.name.clone()),
-                head_sha: Some(sha),
-                status: Some(status),
-                conclusion,
-                details_url: Some(details),
-                external_id: Some(c.id.clone()),
-                started_at: ts(check.started_at),
-                completed_at: ts(check.finished_at),
-                output,
-                actions: None,
-            };
-            let run = hub.client.create_check_run(l.installation_id, &l.owner, &l.repo, &req).await.map_err(gh)?;
-            set_mark(code, &key, &run.id.to_string())?;
-        }
-    }
-    Ok(())
-}
-
 /// A pull request's preview, brought up to date: one comment edited in place, a commit status
 /// `roll/preview` on the head, and a GitHub deployment to `preview/<slug>`. Reads the change's
 /// preview as it is now, so a retry or a later delivery converges on roll's state.
@@ -273,9 +185,9 @@ pub(super) async fn preview(code: &Code, hub: &Hub, c: &Change) -> Result<()> {
     let (Some(pr), Some((r, l))) = (c.github_pr, connected(code, &c.repo_id)) else { return Ok(()) };
     let gh = |e: code_github::Error| crate::Error::Internal(e.into());
     let rules = c.preview.as_ref().and_then(|p| p.environment.as_ref()).map(|e| e.github).unwrap_or_default();
-    // A preview that went with its teardown failing says so (`Code::report_environment_gone`).
-    let teardown = if c.preview.is_none() { mark(code, &format!("pv-teardown:{}", c.id))?.filter(|t| !t.is_empty()) } else { None };
-    let body = preview_comment(c, teardown.as_deref());
+    let body = preview_comment_on_host(code, c, &format!("<!-- roll-preview:{} -->", c.id))?;
+    // Its statuses and checks say no more than the comment does.
+    let c = &crate::preview_readers::on_host(&r, c);
     // The comment: edited in place once it exists (a removed preview edits it too), and only
     // when its text changed (a preview waking and sleeping doesn't touch it).
     let comment_key = format!("pv-comment:{}", c.id);
@@ -488,6 +400,9 @@ pub(crate) fn fnv(b: &[u8]) -> u64 {
     b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, x| (h ^ *x as u64).wrapping_mul(0x0100_0000_01b3))
 }
 
+/// Whoever reads a commit's statuses on its host isn't roll's to know: they never say why.
+const PREVIEW_FAILED: &str = "The preview failed: see why in roll";
+
 /// The commit status, the deployment status and their description for a preview.
 pub fn preview_states(p: Option<&Preview>) -> (Option<&'static str>, Option<&'static str>, String) {
     let Some(p) = p else { return (None, Some("inactive"), "Preview deleted".into()) };
@@ -501,7 +416,7 @@ pub fn preview_states(p: Option<&Preview>) -> (Option<&'static str>, Option<&'st
         // Asleep or awake it's ready (the first request wakes it): one status for both, so
         // waking and sleeping send nothing.
         "ready" | "sleeping" => (Some("success"), Some("success"), "Preview ready: it sleeps when idle and wakes on the first request".into()),
-        "failed" => (Some("failure"), Some("failure"), p.error.as_deref().and_then(|e| e.lines().next()).unwrap_or("Preview failed").chars().take(130).collect()),
+        "failed" => (Some("failure"), Some("failure"), PREVIEW_FAILED.into()),
         "awaiting_approval" => (Some("pending"), None, "Waiting for a writer to approve running this fork (approve-run)".into()),
         "queued" => (Some("pending"), None, "Waiting for a preview slot".into()),
         "deleting" => (None, Some("inactive"), "Preview deleted".into()),
@@ -993,7 +908,7 @@ fn page_checks(e: &crate::model::PreviewEnvironment) -> Option<String> {
         details.push_str(&base_line(b));
         if let Some(t) = b.text.as_ref().filter(|t| t.added_n + t.removed_n > 0) {
             summary.push(format!("text +{} −{} against {branch}", t.added_n, t.removed_n));
-            details.push_str(&text_block(t, &branch));
+            details.push_str(&text_block(t, &branch, e.dashboard_url.as_deref()));
         }
         if !b.endpoints.is_empty() {
             let slower = b.endpoints.iter().filter(|x| x.slower).count();
@@ -1020,7 +935,7 @@ fn page_checks(e: &crate::model::PreviewEnvironment) -> Option<String> {
     if let Some(n) = e.new_errors.as_ref().filter(|n| n.total > 0) {
         let branch = branch_name(&n.branch);
         summary.push(format!("{} against {branch}", plural(n.total as u64, "new error", "new errors")));
-        details.push_str(&new_errors_line(n, &branch));
+        details.push_str(&new_errors_line(n, &branch, e.dashboard_url.as_deref()));
     }
     if !e.served_secrets.is_empty() {
         // Which, and where, is said above the details: it can't wait in a fold.
@@ -1073,7 +988,9 @@ fn page_checks(e: &crate::model::PreviewEnvironment) -> Option<String> {
                 said.push(format!("SEO: {}", p.seo.iter().map(|s| s.chars().filter(|c| c.is_ascii_alphanumeric() || *c == ' ').collect::<String>()).collect::<Vec<_>>().join(", ")));
             }
             // A state whose steps stopped: taken as it was then, so its picture isn't the state.
-            if let Some(s) = &p.step {
+            if p.step.as_deref() == Some("") {
+                said.push("its steps stopped before their end".into());
+            } else if let Some(s) = &p.step {
                 said.push(format!("its steps stopped at `{}`", s.replace('`', "'").chars().filter(|c| !c.is_control()).take(120).collect::<String>()));
             }
             if said.is_empty() {
@@ -1147,11 +1064,20 @@ fn links_line(l: &crate::model::PreviewPageLinks) -> String {
     format!("**Broken links** (of {} checked on its first page): {}{}.\n\n", l.checked, each.join(", "), if more > 0 { format!(" and {more} more") } else { String::new() })
 }
 
+/// " [Read them in roll](…).", when there's a page to link.
+fn see_in_roll(page: Option<&str>) -> String {
+    page.filter(|u| (u.starts_with("https://") || u.starts_with("http://")) && !u.contains([')', ' ', '\n'])).map(|u| format!(" [Read them in roll]({u}).")).unwrap_or_default()
+}
+
 /// The first page's words against the branch's, as a diff block: the page's own text, so every
 /// line is one printable line with no backticks (nothing can close the fence) and the block says
-/// how many weren't shown.
-fn text_block(t: &crate::model::PreviewTextDiff, branch: &str) -> String {
+/// how many weren't shown. Without the lines ([`Preview::hide_values`]), only how many, with
+/// `page` in roll to read them.
+fn text_block(t: &crate::model::PreviewTextDiff, branch: &str, page: Option<&str>) -> String {
     let line = |prefix: char, l: &str| format!("{prefix} {}\n", l.chars().filter(|c| !c.is_control() && *c != '`').take(120).collect::<String>());
+    if t.added.is_empty() && t.removed.is_empty() {
+        return format!("**Its words against `{branch}`:** {} new, {} gone.{}\n\n", t.added_n, t.removed_n, see_in_roll(page));
+    }
     let mut out = format!("**Its words against `{branch}`:**\n\n```diff\n");
     t.removed.iter().take(10).for_each(|l| out.push_str(&line('-', l)));
     t.added.iter().take(10).for_each(|l| out.push_str(&line('+', l)));
@@ -1251,16 +1177,20 @@ fn expiry_line(ms: i64) -> Option<String> {
     ))
 }
 
-/// The pull request comment for a preview.
-/// A job's output (a failed seed, release or teardown: the change's code's words) as one fence
-/// nothing in it can close: its first 12 lines, 200 characters each, backticks turned into quotes.
-fn output_fence(text: &str) -> String {
-    let lines: Vec<String> = text.lines().take(12).map(|l| l.replace('`', "'").chars().take(200).collect()).collect();
-    format!("```\n{}\n```", lines.join("\n"))
+/// The change's page in roll.
+fn change_url(code: &Code, r: &RepoRow, c: &Change) -> String {
+    format!("{}/changes/{}", code.web_url(r), c.number)
 }
 
-fn preview_comment(c: &Change, teardown: Option<&str>) -> String {
-    preview_comment_for(c.preview.as_ref(), &format!("<!-- roll-preview:{} -->", c.id), teardown)
+/// That a preview failed, for its comment. Never why, nor what the app printed: who reads the host's
+/// pull request isn't roll's to know, a private repo's neither. roll's page at `url` says it to who may.
+fn failed_line(p: &Preview, url: Option<&str>) -> Option<String> {
+    p.error.as_ref()?;
+    let what = if p.failed_at().is_some() { "It couldn't start." } else { "Not all of it worked." };
+    Some(match url {
+        Some(url) => format!("{what} [See why in roll]({url}).\n"),
+        None => format!("{what}\n"),
+    })
 }
 
 /// A change's preview as commit statuses on a host without check runs (every host but GitHub):
@@ -1306,23 +1236,49 @@ fn page_link(url: &str, page: &str) -> Option<String> {
 
 /// The preview's comment for a host: the pull request's, ended by `marker`.
 pub(crate) fn preview_comment_on_host(code: &Code, c: &Change, marker: &str) -> Result<String> {
-    let teardown = if c.preview.is_none() { mark(code, &format!("pv-teardown:{}", c.id))?.filter(|t| !t.is_empty()) } else { None };
-    Ok(preview_comment_for(c.preview.as_ref(), marker, teardown.as_deref()))
+    let r = code.repo_by_id(&c.repo_id)?;
+    let teardown_failed = super::failed_teardown(code, c, &crate::change_reads::Reads::Each)?.is_some();
+    Ok(preview_comment_for(c.preview.as_ref(), readers_on_host(&r), Some(&change_url(code, &r, c)), marker, teardown_failed))
+}
+
+/// Who reads what roll says on `r`'s host.
+pub(crate) fn readers_on_host(r: &RepoRow) -> CommentReaders {
+    let private = match crate::hosts::remote_of(r) {
+        Some(remote) => remote.private,
+        None => super::link_of(r).and_then(|l| l.private),
+    };
+    if private == Some(true) { CommentReaders::TheRepos } else { CommentReaders::Anybody }
+}
+
+/// Who reads a comment on the host.
+#[derive(Clone, Copy, PartialEq)]
+pub enum CommentReaders {
+    /// The host said that the repository is private: who reads the comment reads the repository.
+    TheRepos,
+    /// It's public, or the host didn't say.
+    Anybody,
 }
 
 /// The preview's pull request comment, for a change's preview or another one's (a Git URL
 /// service's on roll apps: roll previews posts it there itself), ended by `marker`. It leads with
 /// what needs a person (`verdict.rs`: the sheet's strip, in one line), says in full what stopped
 /// it or waits on someone, and only then the details: services, data, the picture, the folded
-/// checks, the cost. Each part is said once.
-pub fn preview_comment_for(p: Option<&Preview>, marker: &str, teardown: Option<&str>) -> String {
+/// checks, the cost. Each part is said once. Where `readers` may be anybody it holds no value
+/// (`Preview::hide_values`); why something failed is never in it, only at `why_at`.
+pub fn preview_comment_for(p: Option<&Preview>, readers: CommentReaders, why_at: Option<&str>, marker: &str, teardown_failed: bool) -> String {
     let Some(p) = p else {
-        return match teardown {
-            // The job's output is the change's code's: one fence nothing in it can close.
-            Some(t) => format!("**roll preview**: deleted. Its teardown failed:\n\n{}\n\n{marker}", output_fence(t)),
-            None => format!("**roll preview**: deleted.\n\n{marker}"),
+        let failed = match why_at {
+            _ if !teardown_failed => String::new(),
+            Some(url) => format!(" Its teardown failed. [See why in roll]({url})."),
+            None => " Its teardown failed.".into(),
         };
+        return format!("**roll preview**: deleted.{failed}\n\n{marker}");
     };
+    let mut p = p.clone();
+    if readers == CommentReaders::Anybody {
+        p.hide_values();
+    }
+    let p = &p;
     let mut out = String::new();
     match &p.environment {
         Some(e) => {
@@ -1335,9 +1291,8 @@ pub fn preview_comment_for(p: Option<&Preview>, marker: &str, teardown: Option<&
             if let Some(line) = super::verdict::line(e) {
                 out.push_str(&line);
             }
-            // What stopped it (a failed seed's or release's output) is what there is to read.
-            if let Some(err) = &p.error {
-                out.push_str(&format!("{}\n\n", output_fence(err)));
+            if let Some(line) = failed_line(p, why_at) {
+                out.push_str(&format!("{line}\n"));
             }
             // Each part with whether it waits on someone: said once, above the details or among them.
             let checks = browser_checks_line(&e.browser_checks).map(|l| (l, e.browser_checks.iter().any(|c| c.state == "failed")));
@@ -1348,7 +1303,7 @@ pub fn preview_comment_for(p: Option<&Preview>, marker: &str, teardown: Option<&
             let part = |out: &mut String, x: &Option<(String, bool)>, waits: bool| out.push_str(x.as_ref().filter(|(_, w)| *w == waits).map_or("", |(l, _)| l.as_str()));
             part(&mut out, &on_main, true);
             if !e.served_secrets.is_empty() {
-                out.push_str(&served_line(&e.served_secrets));
+                out.push_str(&served_line(&e.served_secrets, why_at.or(e.dashboard_url.as_deref())));
             }
             part(&mut out, &checks, true);
             part(&mut out, &api, true);
@@ -1431,8 +1386,8 @@ pub fn preview_comment_for(p: Option<&Preview>, marker: &str, teardown: Option<&
             out.push('\n');
         }
     }
-    if let Some(err) = p.error.as_ref().filter(|_| p.environment.is_none()) {
-        out.push_str(&format!("\n{}\n", output_fence(err)));
+    if let Some(line) = failed_line(p, why_at).filter(|_| p.environment.is_none()) {
+        out.push_str(&format!("\n{line}"));
     }
     out.push_str(&format!("\n{marker}"));
     out
@@ -1457,8 +1412,13 @@ fn skipped_line(s: &crate::model::PreviewSkipped) -> String {
 }
 
 /// Its secret values its pages serve: each by the name it's given as, and where (never the
-/// value), each in a code span nothing in it can close.
-fn served_line(served: &[crate::model::PreviewServedSecret]) -> String {
+/// value), each in a code span nothing in it can close. Without their names
+/// ([`Preview::hide_values`]), only how many, with `page` in roll to see which.
+fn served_line(served: &[crate::model::PreviewServedSecret], page: Option<&str>) -> String {
+    if served.iter().any(|s| s.key.is_empty()) {
+        let see = page.map(|url| format!(" [See which in roll]({url}).")).unwrap_or_default();
+        return format!("It serves {}.{see}\n\n", super::verdict::plural(served.len(), "secret value"));
+    }
     let each: Vec<String> = served
         .iter()
         .map(|s| {
@@ -1473,7 +1433,7 @@ fn served_line(served: &[crate::model::PreviewServedSecret]) -> String {
 /// Its error groups the branch's preview doesn't have: how many, by service. Their titles are log
 /// lines (a branch's data can be in them), so they stay in roll (the change page, the sheet),
 /// never in a comment anyone reading the pull request reads.
-fn new_errors_line(n: &crate::model::PreviewNewErrors, branch: &str) -> String {
+fn new_errors_line(n: &crate::model::PreviewNewErrors, branch: &str, page: Option<&str>) -> String {
     let mut by: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     for x in &n.errors {
         *by.entry(x.service.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect()).or_default() += 1;
@@ -1481,7 +1441,8 @@ fn new_errors_line(n: &crate::model::PreviewNewErrors, branch: &str) -> String {
     let each: Vec<String> = by.iter().map(|(service, k)| format!("{k} in {service}")).collect();
     let more = n.total.saturating_sub(n.errors.len());
     let more = if more > 0 { format!(", and {more} more") } else { String::new() };
-    format!("Errors in its output that `{branch}`'s preview doesn't have (the last hour): {}{more}. Their lines are on its page in roll.\n\n", each.join(", "))
+    let page = page.map_or("its page in roll".into(), |url| format!("[its page in roll]({url})"));
+    format!("Errors in its output that `{branch}`'s preview doesn't have (the last hour): {}{more}. Their lines are on {page}.\n\n", each.join(", "))
 }
 
 /// Its routes slower than the branch's preview's, from their traces: each name the preview's
@@ -1656,6 +1617,7 @@ mod preview_tests {
             slug: "pr7-shop".into(),
             state: "ready".into(),
             services: vec![PreviewServiceLink { name: "web".into(), url: "https://web-pr7-shop.preview.roll.site".into(), state: "sleeping".into() }],
+            open: false,
             page: None,
             resources: vec![PreviewResourceLink { kind: "postgres".into(), parent: "prj_a".into(), r#ref: Some("br_b".into()), data: None }],
             sleeping_usd_month: 0.0123,
@@ -1687,6 +1649,7 @@ mod preview_tests {
             page_links: None,
             slower_routes: None,
             new_errors: None,
+            replay: None,
             served_secrets: Vec::new(),
             skipped: None,
             base_change: None,
@@ -1713,7 +1676,6 @@ mod preview_tests {
         let block = schema_block(&["+ column public.users.nick text".into(), "+ table public.x```y".into()]);
         assert!(block.contains("<summary>Schema changes (2)</summary>") && block.contains("+ column public.users.nick text"), "{block}");
         assert_eq!(block.matches("```").count(), 2, "a name can't close the fence: {block}");
-        assert_eq!(output_fence("boom\n```\n![x](https://evil.example/x.png) @ada"), "```\nboom\n'''\n![x](https://evil.example/x.png) @ada\n```", "a job's output can't close its fence");
         let risks = risks_line(&["drops column public.`x`.y: the version running while it deploys may still read it".into()]);
         assert_eq!(risks, "**Migration risks** (1):\n- `drops column public.'x'.y: the version running while it deploys may still read it`\n\n", "a name can't end its code span");
         assert!(expiry_line(1_794_600_000_000).is_some_and(|l| l.contains("goes at 2026-11-13 20:00 UTC")));
@@ -1775,7 +1737,7 @@ mod preview_tests {
         assert_eq!(base_line(&b), "Against `mainx`, the page differs by 8.0%, at a phone's width the same.\n\n");
         // Its words against main's: a diff block nothing in the page can close.
         let words = crate::model::PreviewTextDiff { added: vec!["Pay ```now".into()], removed: vec!["Checkout".into()], added_n: 1, removed_n: 1 };
-        assert_eq!(text_block(&words, "main"), "**Its words against `main`:**\n\n```diff\n- Checkout\n+ Pay now\n```\n\n");
+        assert_eq!(text_block(&words, "main", None), "**Its words against `main`:**\n\n```diff\n- Checkout\n+ Pay now\n```\n\n");
         let api = crate::model::PreviewTextDiff { added: vec!["POST /orders".into()], removed: vec!["DELETE /users/{id}`x".into()], added_n: 1, removed_n: 1 };
         let ep = |path: &str, ms, main_ms, slower| crate::model::PreviewEndpoint { path: path.into(), ms, status: 200, main_ms, slower, shape_changes: Vec::new() };
         assert_eq!(
@@ -1798,7 +1760,9 @@ mod preview_tests {
         let links = crate::model::PreviewPageLinks { checked: 4, broken: vec![crate::model::PreviewBrokenLink { path: "/gone`)".into(), status: 404 }, crate::model::PreviewBrokenLink { path: "/slow".into(), status: 0 }] };
         assert_eq!(links_line(&links), "**Broken links** (of 4 checked on its first page): `/gone` 404, `/slow` no answer.\n\n");
         let served = [crate::model::PreviewServedSecret { key: "STRIPE_KEY`".into(), path: "/app.js`x".into() }];
-        assert_eq!(served_line(&served), "**Secret values in what it serves:** `STRIPE_KEY` in `/app.jsx`. Anyone who opens the preview can read them: rotate them, and keep them out of the browser's code.\n\n");
+        assert_eq!(served_line(&served, None), "**Secret values in what it serves:** `STRIPE_KEY` in `/app.jsx`. Anyone who opens the preview can read them: rotate them, and keep them out of the browser's code.\n\n");
+        let unnamed = [crate::model::PreviewServedSecret { key: String::new(), path: String::new() }];
+        assert_eq!(served_line(&unnamed, Some("https://roll.test/c/1")), "It serves 1 secret value. [See which in roll](https://roll.test/c/1).\n\n");
         // What its run left out, each in a span its own text can't close (story ids are the preview's code's).
         let skipped = crate::model::PreviewSkipped { pages: vec!["/old".into()], stories: 12, first_stories: vec!["button`--x".into()] };
         assert_eq!(skipped_line(&skipped), "**Not taken:** `/old` (a run takes ten pages); 12 stories (`button--x`, …).\n\n");
@@ -1895,7 +1859,7 @@ mod preview_tests {
         timed.new_errors = Some(crate::model::PreviewNewErrors { branch: "main".into(), total: 7, errors: vec![crate::model::PreviewNewError { service: "web".into(), title: "TypeError: x`y".into() }] });
         let checks = page_checks(&timed).unwrap();
         assert!(checks.contains("7 new errors against main"), "{checks}");
-        assert!(checks.contains("1 in web, and 6 more.") && !checks.contains("TypeError"), "{checks}");
+        assert!(checks.contains("1 in web, and 6 more. Their lines are on [its page in roll](") && !checks.contains("TypeError"), "{checks}");
         timed.new_errors = None;
         // Core Web Vitals: in the line, against main's paint, and in the budget.
         let ps = timed.page_speed.as_mut().unwrap();

@@ -737,6 +737,9 @@ impl NameResolver for NamesAt {
         self.catalog.ts_display(kind, oid, &self.search_path)
     }
 
+    fn type_order(&self, ty: &crate::types::DataType) -> Option<Arc<crate::types::collation::Collation>> {
+        crate::types::collation::for_type(&self.catalog, ty)
+    }
     fn enum_labels(&self, oid: u32) -> Option<Vec<String>> {
         self.catalog.enums.get(&oid).map(|e| e.labels.clone())
     }

@@ -970,6 +970,8 @@ export interface PreviewSettings {
   seed: PreviewJob | null;
   /** Run at each new head, after the seed and before services deploy (migrations). */
   release?: PreviewJob | null;
+  /** roll replays a risky trusted change's preview by itself, once at each head (on unless false). */
+  replay_auto?: boolean;
   /** Trusted changes' previews' writes kept with their bodies (sealed, bounded), so `…/replay` replays them on copies of both previews' data (never main's preview's). */
   replay_writes?: boolean;
   /** The request a replay signs in with first, once on each side's run on its copy (a string in `body` may be `$NAME`, a variable of the preview's, or `roll://ENV[/folder]/KEY`, a key in roll secrets read as whoever wrote it; every other value in it is answered as `"***"`, never as written, and sending `"***"` back is a 400: leave `replay_login` out of a patch to keep it); only `service`'s requests carry the session. */

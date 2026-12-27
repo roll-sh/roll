@@ -101,7 +101,7 @@ async fn play(url: &str, statements: &[Statement]) -> Vec<Reply> {
                 };
                 let s = s.clone();
                 tokio::spawn(async move {
-                    let reply = session.run(&s.sql, &s.volatile, s.ordered).await;
+                    let reply = session.run(&s.sql, &s.volatile, s.ordered, s.unasked).await;
                     (session, reply)
                 })
             }
@@ -193,7 +193,8 @@ fn the_parser_reads_what_the_server_reads() {
             let mode = modes.entry(s.session.clone()).or_default();
             let refused = was.text.strip_prefix("  error 1064 42000 ").map(str::trim_end);
             // (FULLTEXT's own language has syntax errors of its own, when it runs.)
-            let refused = refused.filter(|e| !e.starts_with("syntax error, unexpected"));
+            // (And what a table may not be partitioned by is the engine's to say.)
+            let refused = refused.filter(|e| !["syntax error, unexpected", "Constant, random or timezone-dependent"].iter().any(|s| e.starts_with(s)));
             let ours = mysql_parser::parse(s.sql.as_bytes(), mode).err();
             let said = ours.map(|e| target::escape(e.message.as_bytes()));
             read += 1;
@@ -445,13 +446,16 @@ fn status(wrong: &[Wrong], totals: &BTreeMap<String, usize>) -> String {
         format!("{} of {of} answers right ({} of them with other column definitions)", of - bad("answer"), bad("columns"))
     };
     let _ = write!(out, "\n## Scripts\n\nApplications: {}. Areas: {}.\n", sum(true), sum(false));
-    // (Written down after `apps/run.sh check` and `drivers/run.sh` against mysql-server.)
-    if let Ok(live) = std::fs::read_to_string(root().join("live.txt")) {
-        let _ = write!(out, "\n### The programs themselves, on roll mysql\n\n```text\n{live}```\n");
-    }
-    // (And after `random.rs` ran at length.)
-    if let Ok(random) = std::fs::read_to_string(root().join("random.txt")) {
-        let _ = write!(out, "\n### Random queries\n\n```text\n{random}```\n");
+    // What was written down by hand: the applications' wrong answers one by one, `apps/run.sh check` and
+    // `drivers/run.sh` against mysql-server, `random.rs` at length.
+    for (file, title) in [
+        ("kinds.txt", "What the applications' wrong answers are"),
+        ("live.txt", "The programs themselves, on roll mysql"),
+        ("random.txt", "Random queries"),
+    ] {
+        if let Ok(text) = std::fs::read_to_string(root().join(file)) {
+            let _ = write!(out, "\n### {title}\n\n```text\n{text}```\n");
+        }
     }
     out.push_str("\n| script | right | of | wrong columns only |\n| --- | ---: | ---: | ---: |\n");
     for (name, total) in totals {

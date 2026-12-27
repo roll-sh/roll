@@ -1,6 +1,8 @@
-import { useRef, useState, type CSSProperties } from "react";
+import { useRouter } from "@tanstack/react-router";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { ArrowRight, ArrowUpRight, Laptop } from "lucide-react";
 import { Link } from "@/components/link";
+import { loadFirst } from "@/lib/early";
 import { inCents, kindOfProduct, productSaid, type Expected, type Money, without } from "@/lib/home-money";
 import { fleet, KIND_ORDER, mapBox, tally, viewsOf, type Tally } from "@/lib/home-overview";
 import { NOTHING, type Waiting } from "@/lib/home-waiting";
@@ -74,6 +76,18 @@ function Signs({ project, staged, waits }: { project: WorkspaceProject; staged: 
   return <ProjectState project={project} staged={staged} waits={waits} />;
 }
 
+/** What's opened from Home is a project. Its page's code comes before anybody points at one, once the projects and what they cost are drawn (on a slow line it would hold that up) and the browser is idle. */
+function useProjectCode(drawn: boolean) {
+  const router = useRouter();
+  useEffect(() => {
+    if (!drawn) return;
+    const load = () => loadFirst(() => router.loadRouteChunk(router.routesById["/dashboard/projects/$id"]));
+    if (!("requestIdleCallback" in window)) return load();
+    const idle = window.requestIdleCallback(load, { timeout: 500 });
+    return () => window.cancelIdleCallback(idle);
+  }, [router, drawn]);
+}
+
 /**
  * Every project there is, in the sidebar's order: what's in it, how that is and what it cost this month. What cost something in none of them is the last row, so the rows are the month's total.
  * How many run in one isn't said before each of its products has answered.
@@ -81,6 +95,7 @@ function Signs({ project, staged, waits }: { project: WorkspaceProject; staged: 
 export function ProjectsPanel({ listed, needs, ws, spent, expects, lost, scope }: { listed: ListedProject[]; needs: ReadonlyMap<string, Waiting>; ws: WorkspaceState; spent: Money | null | undefined; expects: Expected; /** Some of it couldn't be read. */ lost: boolean; scope: string }) {
   const toFix = useToFix();
   const place = usePlace(`${scope}/projects`, spent === undefined || spent?.late ? "partly" : lost ? "lost" : "here", String(listed.length));
+  useProjectCode(listed.length > 0 && spent !== undefined && !spent?.late);
   if (!listed.length) return null;
   const outside = spent === undefined ? expects.outside : spent?.outside.cents ? spent.outside.products : [];
   return (

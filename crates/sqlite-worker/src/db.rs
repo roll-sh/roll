@@ -10,6 +10,7 @@ use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -79,7 +80,10 @@ const NO_ROOM: Error = Error::Lost("too much was in progress at once, and there 
 /// A database in use here. Its worker starts with the first connection and ends with this.
 pub struct Db {
     pool: Arc<Pool>,
-    who: Who,
+    /// For whom what it takes is counted ([`Db::counts_for`]).
+    who: Mutex<Who>,
+    /// The most pages it may have now ([`Db::may_grow`]).
+    most: AtomicU32,
     store: store::Db,
     slots: Arc<Semaphore>,
     state: Mutex<In>,
@@ -117,6 +121,13 @@ struct In {
     closed: bool,
 }
 
+impl In {
+    /// The database's size.
+    fn pages(&self) -> u32 {
+        self.snapshots.values().next_back().expect("there is always one").pages()
+    }
+}
+
 /// A connection in the worker.
 struct Link {
     id: u64,
@@ -143,12 +154,18 @@ impl Db {
         let newest = store.snapshot()?;
         let state = In { worker: None, idle: vec![], snapshots: BTreeMap::from([(newest.version(), newest)]), next: 1, users: 0, awake: 0, last_used: Instant::now(), closed: false };
         let slots = Arc::new(Semaphore::new(pool.cfg.limits.connections as usize));
-        Ok(Arc::new(Db { pool: pool.clone(), who, store, slots, state: Mutex::new(state), starting: Arc::default(), commits: Default::default(), used: Notify::new(), meter: Box::new(meter) }))
+        Ok(Arc::new(Db { pool: pool.clone(), who: Mutex::new(who), most: AtomicU32::new(pool.cfg.limits.max_pages), store, slots, state: Mutex::new(state), starting: Arc::default(), commits: Default::default(), used: Notify::new(), meter: Box::new(meter) }))
     }
 
     /// For whom what this database takes is held.
-    pub fn who(&self) -> &Who {
-        &self.who
+    pub fn who(&self) -> Who {
+        self.who.lock().clone()
+    }
+
+    /// What it takes from now on is counted for `who`: its account, or that one's plan, is another. (What is held stays where it was
+    /// counted.)
+    pub fn counts_for(&self, who: Who) {
+        *self.who.lock() = who;
     }
 
     /// What counts the bytes that rolld holds of what its clients sent ([`Pool::memory`]).
@@ -163,6 +180,23 @@ impl Db {
     /// Count pages that were read for a client without SQLite: a dump.
     pub fn read_pages(&self, pages: usize) {
         (self.meter)(Used { rows_read: pages as u64 * ROWS_A_PAGE, ..Used::default() });
+    }
+
+    /// Whether it may get larger than it is. If not, SQLite says `SQLITE_FULL` to what needs more pages; reads, deletes and drops go
+    /// on, and what those free can be written again. From the next statement on, for as long as this is open.
+    pub fn may_grow(&self, grow: bool) {
+        let max = self.limits().max_pages;
+        if grow {
+            self.most.store(max, Relaxed);
+        } else if self.most_pages() == max {
+            // (A delete may need a page before it frees some.)
+            self.most.store(self.state.lock().pages().saturating_add(16).min(max - 1), Relaxed);
+        }
+    }
+
+    /// The most pages it may have now.
+    pub fn most_pages(&self) -> u32 {
+        self.most.load(Relaxed)
     }
 
     pub fn limits(&self) -> &crate::Limits {
@@ -214,7 +248,7 @@ impl Db {
             let worker = match worker {
                 Some(w) => w,
                 None => {
-                    let w = Arc::new(self.pool.take(&self.who).await?);
+                    let w = Arc::new(self.pool.take(&self.who()).await?);
                     let mut s = self.state.lock();
                     // (It may have been closed meanwhile. From here on `close` ends this one too.)
                     if s.closed {
@@ -318,6 +352,10 @@ impl Db {
         if count == 0 || count > max {
             return Ok(Err(format!("the database would be larger than {} MB", (max as u64 * PAGE as u64) >> 20)));
         }
+        // (SQLite said so already, unless it's not itself any more.)
+        if count > self.most_pages() && count > self.state.lock().pages() {
+            return Ok(Err(wire::FULL.into()));
+        }
         let (writer, pages) = match (writer, images(pages, raw, count)) {
             (Ok(w), Ok(p)) => (w, p),
             (Err(e), _) | (_, Err(e)) => return Ok(Err(e)),
@@ -416,7 +454,7 @@ impl Rewrite {
     /// Ask SQLite something about the database as it will be, with `count` pages, before any of it counts.
     pub async fn ask(&mut self, count: u32, sql: &str, bounds: Bounds) -> Result<Answer, Error> {
         let db = self.user.0.clone();
-        let worker = Arc::new(db.pool.take(&db.who).await?);
+        let worker = Arc::new(db.pool.take(&db.who()).await?);
         worker.order(Order::Start { version: self.version() + 1, pages: count }, None).map_err(Error::Start)?;
         let socket = worker.connect(1).map_err(Error::Start)?;
         let link = Link { id: 1, requests: 0, socket: BufReader::with_capacity(16 << 10, socket), worker };
@@ -608,13 +646,13 @@ impl Conn {
         self.room = usize::try_from(bounds.answer_bytes).unwrap_or(usize::MAX);
         self.need(FRAME, Instant::now() + self.user.0.pool.cfg.wait).await?;
         let fresh = std::mem::take(&mut self.fresh);
-        self.request(ToWorker::Execute { statement, bounds, fresh }, bounds).await
+        self.request(ToWorker::Execute { statement, bounds, fresh, most: self.user.0.most_pages() }, bounds).await
     }
 
     /// Run every statement of a text; the first that fails ends it.
     pub async fn sequence(&mut self, sql: String, bounds: Bounds) -> Result<Ran, Error> {
         let fresh = std::mem::take(&mut self.fresh);
-        self.request(ToWorker::Sequence { sql, bounds, fresh }, bounds).await?;
+        self.request(ToWorker::Sequence { sql, bounds, fresh, most: self.user.0.most_pages() }, bounds).await?;
         match self.done().await? {
             Done::Ran(ran) => Ok(ran),
             Done::Described(_) => Err(self.lose()),
@@ -661,9 +699,9 @@ impl Conn {
         let db = &self.user.0;
         let next = if has.is_some() { self.step + 1 } else { 0 };
         let (step, lane) = db.pool.answers.iter().enumerate().skip(next).find(|(_, lane)| lane.size >= n).ok_or(Error::Full(Full::Database))?;
-        let _waits = has.map(|_| lane.waiting.take(&db.who, 1)).transpose()?;
+        let _waits = has.map(|_| lane.waiting.take(&db.who(), 1)).transpose()?;
         let size = self.room.saturating_add(FRAME).min(lane.size).max(n);
-        self.purse = Some(lane.room.wait(&db.who, size, until).await?);
+        self.purse = Some(lane.room.wait(&db.who(), size, until).await?);
         self.step = step;
         Ok(())
     }
@@ -685,7 +723,7 @@ impl Conn {
             _ => 0,
         };
         let db = &self.user.0;
-        let _held = db.pool.moving.wait(&db.who, size, Instant::now() + db.pool.cfg.wait).await?;
+        let _held = db.pool.moving.wait(&db.who(), size, Instant::now() + db.pool.cfg.wait).await?;
         let frame = wire::header(&message, 0).map_err(|_| SqlError { code: 18, message: "the statement and its values are too large".into() })?;
         self.busy = true;
         self.began = Instant::now();
@@ -803,7 +841,7 @@ impl Conn {
     /// Room for `n` bytes on their way from or to the worker.
     async fn moving(&self, n: usize) -> Result<Hold, Error> {
         let db = &self.user.0;
-        Ok(db.pool.moving.wait(&db.who, n, self.patience()).await?)
+        Ok(db.pool.moving.wait(&db.who(), n, self.patience()).await?)
     }
 
     /// So many bytes from the worker. (The buffer grows with what arrives, not with what was announced.)
