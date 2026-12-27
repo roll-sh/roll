@@ -254,11 +254,11 @@ impl Binder<'_> {
 
     fn select_in(&mut self, s: &ast::Select, order: &[ast::OrderItem], limit: Option<&ast::Limit>, locking: &[ast::Locking], grouped: bool) -> Bound<(Node, Vec<Output>, Option<Arc<Plain>>)> {
         let varying = self.varying;
-        if s.options.calc_found_rows {
-            if self.first != Some(Resolved::key(s.span)) {
-                return Err(Error::new(1234, "Incorrect usage/placement of 'SQL_CALC_FOUND_ROWS'").into());
-            }
-            self.note(s.span, 1287, "SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.");
+        if s.options.calc_found_rows && self.first != Some(Resolved::key(s.span)) {
+            return Err(Error::new(1234, "Incorrect usage/placement of 'SQL_CALC_FOUND_ROWS'").into());
+        }
+        if let Some((code, message)) = crate::old::in_select(s) {
+            self.note(s.span, code, message);
         }
         let mut from = From::default();
         let star = self.tables_of(&s.from, &mut from)?;
@@ -276,9 +276,6 @@ impl Binder<'_> {
         }
         self.block().aliases = items.iter().map(|i| (i.name.clone(), i.ast.clone())).collect();
 
-        if s.options.no_cache {
-            self.note(s.span, 1681, "'SQL_NO_CACHE' is deprecated and will be removed in a future release.");
-        }
         self.block().window_names = s.windows.clone();
         let groups = grouped || !s.group_by.is_empty()
             || items.iter().any(|i| self.groups(&i.ast))

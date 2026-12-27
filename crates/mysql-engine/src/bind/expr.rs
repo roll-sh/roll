@@ -45,18 +45,11 @@ impl Binder<'_> {
         if let Some(key) = self.group_key(e)? {
             return Ok(key);
         }
+        if !self.settings.text.0.is_empty() && let Some((code, message)) = crate::old::in_expression(e, self.settings.text) {
+            self.note(e.span, code, message);
+        }
         Ok(match &e.kind {
-            A::Literal(l) => {
-                if let Literal::String { charset: Some(c), .. } = l && c.name == "utf8mb3" {
-                    // `N`, `_utf8` or its own name: that is where the parser has it from.
-                    let (code, message) = match c.span.end - c.span.start {
-                        1 => typing::NATIONAL,
-                        n => typing::old_charset(if n == 5 { "utf8" } else { "utf8mb3" }).expect("both are old"),
-                    };
-                    self.note(e.span, code, message);
-                }
-                self.literal(l)?
-            }
+            A::Literal(l) => self.literal(l)?,
             A::Param(n) => match self.params.get(*n as usize) {
                 Some((v, ty)) => typing::constant(v.clone(), ty.clone()),
                 None if self.settings.executes == PREPARE => typing::constant(Value::Null, Type::varchar(0, self.types.env.collation)),
@@ -84,7 +77,6 @@ impl Binder<'_> {
                 typing::of(kind, ty, true)
             }
             A::AssignUserVar { name, value } => {
-                self.note(e.span, 1287, "Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.");
                 let v = self.expr(value)?;
                 self.varying += 1;
                 self.assigns = true;
@@ -92,9 +84,6 @@ impl Binder<'_> {
             }
             A::SystemVar { scope, base, name } => {
                 let full = base.as_ref().map_or(name.name.clone(), |b| format!("{}.{}", b.name, name.name));
-                if let Some(message) = crate::vars::deprecated(&full) {
-                    self.note(e.span, 1287, message);
-                }
                 let (value, ty) = (self.settings.system)(*scope, &full)?;
                 let mut e = typing::constant(value, ty);
                 // How the server describes them: 21 digits, or one for ON and OFF.
@@ -217,20 +206,10 @@ impl Binder<'_> {
             A::Cast { array: true, .. } => return Err(Error::unsupported("CAST-ing data to array of values").into()),
             A::Cast { at_zone: Some(_), .. } => return Err(Error::unsupported("AT TIME ZONE").into()),
             A::Cast { expr, ty, .. } => {
-                let (text, from) = self.settings.text;
-                if text.get(e.span.start.saturating_sub(from) as usize..).is_some_and(|t| t.len() > 6 && t[..6].eq_ignore_ascii_case(b"binary")) {
-                    self.note(e.span, 1287, "'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead");
-                }
-                match ty {
-                    ast::CastType::Char { charset: Some(ast::Charset::Short("utf8mb3")), .. } => self.note(e.span, typing::NATIONAL.0, typing::NATIONAL.1),
-                    ast::CastType::Char { charset: Some(ast::Charset::Named(c)), .. } => self.old_name(e.span, &c.name),
-                    _ => {}
-                }
                 let a = self.expr(expr)?;
                 self.types.cast(a, self.types.cast_type(ty)?)?
             }
             A::ConvertUsing { expr, charset } => {
-                self.old_name(e.span, &charset.name);
                 let a = self.expr(expr)?;
                 let cs = typing::charset(&charset.name)?;
                 self.types.convert(a, Collation::default_of(cs))?
@@ -272,9 +251,6 @@ impl Binder<'_> {
                 }, args)?
             }
             A::Char { args, charset } => {
-                if let Some(c) = charset {
-                    self.old_name(e.span, &c.name);
-                }
                 let args = self.exprs(args)?;
                 let made = self.types.call("char", args)?;
                 match charset {
@@ -290,16 +266,13 @@ impl Binder<'_> {
             A::Match { columns, against, mode } => self.matching(columns, against, *mode)?,
             A::JsonValue(j) => self.json_value(j)?,
             A::Values(name) => {
-                self.note(e.span, 1287, "'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead");
+                self.notes.insert(e.span.start, (1287, crate::old::VALUES.into()));
                 self.new_row(name)?
             }
             A::Default(Some(name)) => self.default_of(name)?,
             A::Default(None) => return Err(Error::unsupported("DEFAULT here").into()),
 
             A::Func { name, args } => {
-                if name.schema.is_none() && name.name.name.eq_ignore_ascii_case("found_rows") {
-                    self.note(e.span, 1287, "FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.");
-                }
                 if name.schema.is_none() && name.name.name.eq_ignore_ascii_case("grouping") {
                     return self.grouping(args);
                 }

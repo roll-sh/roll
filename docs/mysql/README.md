@@ -111,6 +111,9 @@ What differs from MySQL:
 In a release build on the machine below, a trigger that sets a column adds about 10 µs to a row, a function call
 takes 17 µs, and a turn of a `WHILE` loop with one `SET` 17 µs.
 
+What is old in a program's body (`FOUND_ROWS()`, `@x := 1`, `BINARY x`, `utf8`) is warned of when it is made, not when it
+runs. MySQL's also warns at a connection's first `CALL` when a character set is old, because it reads the text again.
+
 ## Moving a database in and out
 
 A dump loads as it is, with the `mysql` client; nothing in it has to be edited:

@@ -8,6 +8,7 @@ use crate::catalog::programs::Kind;
 use crate::catalog::{Made, Param, ParamMode, Relation, Routine, RowEvent, StoredType, Table, Trigger, same_name};
 use crate::ddl;
 use crate::names::{Mode, Name};
+use crate::old::Old;
 use crate::session::Session;
 use crate::walk::{self, Names};
 use mysql_parser::ast::{self, ColumnName, Ident, InsertSource, Join, NamedTable, SelectItem, SetItem, StatementKind as S, TriggerEvent, TriggerOrder, TriggerTime};
@@ -77,6 +78,15 @@ impl Session {
         }
     }
 
+    /// What a body has that will be gone one day: now, and not when it runs.
+    fn warn_of_old(&mut self, steps: &Steps, body: &str, from: u32) {
+        let mut old = Old { text: (body.as_bytes(), from), notes: Default::default() };
+        names_of(steps, &mut old);
+        for (code, message) in old.notes.into_values() {
+            self.warnings.warn(code, message);
+        }
+    }
+
     // -- triggers
 
     /// The table a trigger is on.
@@ -107,6 +117,7 @@ impl Session {
             if !c.if_not_exists {
                 return Err(Error::new(1359, "Trigger already exists"));
             }
+            self.warn_of_old(&steps, &body, c.body.span.start);
             self.remark(4099, format!("Trigger '{}' already exists on the table '{}'.'{on}'.", name.name, name.schema));
             return Ok(());
         }
@@ -117,6 +128,7 @@ impl Session {
         };
         let before = c.time == TriggerTime::Before;
         check_rows(&steps, &old, before, event)?;
+        self.warn_of_old(&steps, &body, c.body.span.start);
         let made = self.made(c.definer.as_ref(), self.collation_of(&table.schema).await?)?;
         let trigger = Trigger { name: name.name, before, event, body, made, program: Default::default() };
         let mut new = old.clone();
@@ -185,13 +197,14 @@ impl Session {
                 return Err(Error::new(1330, format!("Duplicate parameter: {p}")));
             }
         }
-        steps::compile(&c.body, place, &names)?;
+        let steps = steps::compile(&c.body, place, &names)?;
         let (key, _held) = self.lock_program(kind, &n).await?;
         if self.engine.catalog.routine(&key).await?.is_some() {
             let e = Error::new(1304, format!("{} {} already exists", kind.sql(), n.name));
             if !c.if_not_exists {
                 return Err(e);
             }
+            self.warn_of_old(&steps, &body, c.body.span.start);
             self.remark(e.code, e.message);
             return Ok(());
         }
@@ -209,6 +222,7 @@ impl Session {
         }
         let returns = c.returns.as_ref().map(|t| typed(t, "")).transpose()?;
         self.keep_env(env);
+        self.warn_of_old(&steps, &body, c.body.span.start);
         if kind == Kind::Function && mysql_types::func::exists(&n.name) {
             self.remark(1585, format!("This function '{}' has the same name as a native function", n.name));
         }

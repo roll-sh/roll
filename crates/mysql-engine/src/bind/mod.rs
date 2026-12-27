@@ -324,12 +324,6 @@ impl<'a> Binder<'a> {
         }
     }
 
-    fn old_name(&mut self, at: ast::Span, charset: &str) {
-        if let Some((code, message)) = crate::typing::old_charset(charset) {
-            self.note(at, code, message);
-        }
-    }
-
     pub fn new(settings: Settings<'a>, relations: &'a Relations, params: &'a [(Value, Type)]) -> Binder<'a> {
         Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), work: settings.env.work.clone(), shapes: HashMap::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, above: Vec::new(), copied: None, large: false, shared: false, varying: 0, first: None, assigns: false, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, level: 0, rows_before: 0, resolved: None, definition: None }
     }

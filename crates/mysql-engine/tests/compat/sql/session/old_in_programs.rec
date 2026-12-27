@@ -1,0 +1,185 @@
+>>> f3039a9f s1 CREATE TABLE t (id INT PRIMARY KEY, n INT)
+  ok 0
+>>> c4da8647 s1 INSERT INTO t VALUES (1, 10), (2, 20)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> e3b241f7 s1 CREATE PROCEDURE a() SELECT SQL_CALC_FOUND_ROWS id FROM t ORDER BY id LIMIT 1
+  ok 0
+  warning 1287 SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.
+>>> 9dc1e93f s1 CREATE PROCEDURE b() SELECT FOUND_ROWS() AS f
+  ok 0
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> 2c16a8c7 s1 CREATE PROCEDURE c() SELECT @x := 1 AS f
+  ok 0
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 554ff2fe s1 CREATE PROCEDURE d() SELECT BINARY 'a' = 'A' AS f
+  ok 0
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+>>> 49043225 s1 CREATE PROCEDURE e() INSERT INTO t VALUES (1, 1) ON DUPLICATE KEY UPDATE n = VALUES(n)
+  ok 0
+>>> d11ab59c s1 CREATE PROCEDURE f() SELECT SQL_NO_CACHE id FROM t WHERE id = 1
+  ok 0
+  warning 1681 'SQL_NO_CACHE' is deprecated and will be removed in a future release.
+>>> db5303fb s1 CREATE PROCEDURE g() SELECT CHAR_LENGTH(_utf8'a') AS f, CHAR_LENGTH(N'b') AS g
+  ok 0
+  warning 3719 'utf8' is currently an alias for the character set UTF8MB3, but will be an alias for UTF8MB4 in a future release. Please consider using UTF8MB4 in order to be unambiguous.
+  warning 3720 NATIONAL/NCHAR/NVARCHAR implies the character set UTF8MB3, which will be replaced by UTF8MB4 in a future release. Please consider using CHAR(x) CHARACTER SET UTF8MB4 in order to be unambiguous.
+>>> 3ab335e7 s1 CREATE PROCEDURE h() SELECT @@sql_mode = '' AS f, @@profiling IS NULL AS g
+  ok 0
+  warning 1287 '@@profiling' is deprecated and will be removed in a future release.
+>>> 6180ca76 s1 CREATE PROCEDURE i() BEGIN DECLARE n INT DEFAULT FOUND_ROWS(); DECLARE c CURSOR FOR SELECT SQL_CALC_
+  ok 0
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+  warning 1287 SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> 93bfabfb s1 CREATE PROCEDURE j() SELECT CAST('a' AS CHAR CHARACTER SET utf8) AS f, CONVERT('b' USING utf8) AS g
+  ok 0
+  warning 3719 'utf8' is currently an alias for the character set UTF8MB3, but will be an alias for UTF8MB4 in a future release. Please consider using UTF8MB4 in order to be unambiguous.
+  warning 3719 'utf8' is currently an alias for the character set UTF8MB3, but will be an alias for UTF8MB4 in a future release. Please consider using UTF8MB4 in order to be unambiguous.
+>>> 61e9a3ad s1 CREATE PROCEDURE k() SELECT id FROM t WHERE id = 1 && n > 1
+  ok 0
+  warning 1287 '&&' is deprecated and will be removed in a future release. Please use AND instead
+>>> ac49bfed s1 CREATE FUNCTION l() RETURNS INT READS SQL DATA RETURN FOUND_ROWS()
+  ok 0
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> 6051391d s1 CREATE TRIGGER m BEFORE INSERT ON t FOR EACH ROW SET NEW.n = FOUND_ROWS() * 0 + NEW.n
+  ok 0
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> 9eb215ac s1 CREATE PROCEDURE o() SELECT id FROM t ORDER BY (SELECT FOUND_ROWS()), id LIMIT 1
+  ok 0
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> 6e2b118a s1 CREATE PROCEDURE a() SELECT FOUND_ROWS()
+  error 1304 42000 PROCEDURE a already exists
+>>> 8ff1d71c s1 CREATE PROCEDURE IF NOT EXISTS a() SELECT FOUND_ROWS()
+  ok 0
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+  note 1304 PROCEDURE a already exists
+>>> 6fe1659e s1 CREATE TRIGGER IF NOT EXISTS m BEFORE INSERT ON t FOR EACH ROW SET NEW.n = FOUND_ROWS()
+  ok 0
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+  note 4099 Trigger 'm' already exists on the table 'test'.'t'.
+>>> 46a064e4 s1 CREATE FUNCTION u(a CHAR(3) CHARSET utf8) RETURNS INT(5) READS SQL DATA RETURN FOUND_ROWS()
+  ok 0
+  warning 3719 'utf8' is currently an alias for the character set UTF8MB3, but will be an alias for UTF8MB4 in a future release. Please consider using UTF8MB4 in order to be unambiguous.
+  warning 1681 Integer display width is deprecated and will be removed in a future release.
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> 81d71924 s1 CREATE PROCEDURE w() SELECT id FROM t WHERE n = CHAR_LENGTH(_utf8'abc') * 0 + 1
+  ok 0
+  warning 3719 'utf8' is currently an alias for the character set UTF8MB3, but will be an alias for UTF8MB4 in a future release. Please consider using UTF8MB4 in order to be unambiguous.
+>>> 158c8f1c s1 CALL a()
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+  ok 0
+>>> ba98bcd5 s1 CALL b()
+# f longlong(21) charset 63 not_null binary
+  = f
+  2
+  rows 1
+  ok 0
+>>> eeb3a4f2 s1 CALL c()
+# f longlong(2) charset 63 not_null binary
+  = f
+  1
+  rows 1
+  ok 0
+>>> d2aca983 s1 CALL d()
+# f longlong(1) charset 63 binary
+  = f
+  0
+  rows 1
+  ok 0
+>>> 91d81f60 s1 CALL e()
+  ok 2
+  warning 1287 'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead
+>>> 92d820f3 s1 CALL e()
+  ok 0
+>>> e4199a89 s1 CALL f()
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+  ok 0
+>>> 763c0f16 s1 CALL g()
+# f longlong(10) charset 63 not_null binary
+# g longlong(10) charset 63 not_null binary
+  = f | g
+  1 | 1
+  rows 1
+  ok 0
+  warning 3719 'utf8' is currently an alias for the character set UTF8MB3, but will be an alias for UTF8MB4 in a future release. Please consider using UTF8MB4 in order to be unambiguous.
+  warning 3720 NATIONAL/NCHAR/NVARCHAR implies the character set UTF8MB3, which will be replaced by UTF8MB4 in a future release. Please consider using CHAR(x) CHARACTER SET UTF8MB4 in order to be unambiguous.
+>>> 773c10a9 s1 CALL g()
+# f longlong(10) charset 63 not_null binary
+# g longlong(10) charset 63 not_null binary
+  = f | g
+  1 | 1
+  rows 1
+  ok 0
+>>> 42b2f307 s1 CALL h()
+# f longlong(1) charset 63 binary
+# g longlong(1) charset 63 not_null binary
+  = f | g
+  0 | 0
+  rows 1
+  ok 0
+>>> a0e99e04 s1 CALL i()
+# f longlong(1) charset 63 not_null binary
+  = f
+  0
+  rows 1
+  ok 0
+>>> bdd5057d s1 CALL j()
+# f var_string(4,31) charset 255
+# g var_string(4,31) charset 255
+  = f | g
+  a | b
+  rows 1
+  ok 0
+  warning 3719 'utf8' is currently an alias for the character set UTF8MB3, but will be an alias for UTF8MB4 in a future release. Please consider using UTF8MB4 in order to be unambiguous.
+  warning 3719 'utf8' is currently an alias for the character set UTF8MB3, but will be an alias for UTF8MB4 in a future release. Please consider using UTF8MB4 in order to be unambiguous.
+>>> bcd503ea s1 CALL j()
+# f var_string(4,31) charset 255
+# g var_string(4,31) charset 255
+  = f | g
+  a | b
+  rows 1
+  ok 0
+>>> 905d51fa s1 CALL k()
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+  ok 0
+>>> 5e0bd3be s1 CALL o()
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+  ok 0
+>>> de5ce6a6 s1 SELECT l() IS NULL
+# l() IS NULL longlong(1) charset 63 not_null binary
+  = l() IS NULL
+  0
+  rows 1
+>>> 0bcda92c s1 INSERT INTO t VALUES (7, 70)
+  ok 1
+>>> 07038626 s1 CALL w()
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+  ok 0
+  warning 3719 'utf8' is currently an alias for the character set UTF8MB3, but will be an alias for UTF8MB4 in a future release. Please consider using UTF8MB4 in order to be unambiguous.
+>>> 080387b9 s1 CALL w()
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+  ok 0
+>>> c0311e3f s1 SELECT @x := 2
+# @x := 2 longlong(2) charset 63 not_null binary
+  = @x := 2
+  2
+  rows 1
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.

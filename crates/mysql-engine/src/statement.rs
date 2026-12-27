@@ -400,7 +400,7 @@ impl Session {
                     env,
                     reader: &reader,
                     database: self.database.as_deref(),
-                    text: if self.said { (&[], 0) } else { (&self.text.0, self.text.1) },
+                    text: if self.said || self.programs.locals().is_some() { (&[], 0) } else { (&self.text.0, self.text.1) },
                     only_full_group_by: vars.has_mode("ONLY_FULL_GROUP_BY"),
                     user_vars: &self.user_vars,
                     executes: self.executes,
@@ -621,16 +621,18 @@ impl Session {
         let ast::SelectInto::Vars(vars) = into else { return Err(Error::unsupported("SELECT ... INTO OUTFILE and DUMPFILE")) };
         // (What rows are looked for by isn't stored.)
         self.storing = matches!(&q.body, ast::QueryBody::Select(s) if s.from.is_empty()) && vars.iter().any(|v| matches!(v, ast::IntoVar::Local(_)));
+        let before = self.found_rows;
         let found = self.small_query(q, params, Relations::new(), 2).await;
         self.storing = false;
         let (mut rows, columns) = found?;
         if columns.len() != vars.len() {
             return Err(Error::new(1222, "The used SELECT statements have a different number of columns"));
         }
-        if rows.len() > 1 {
-            return Err(Error::new(1172, "Result consisted of more than one row"));
-        }
-        if !crate::bind::counts(&q.body) {
+        let many = rows.len() > 1;
+        rows.truncate(1);
+        if many {
+            self.found_rows = before;
+        } else if !crate::bind::counts(&q.body) {
             self.found_rows = rows.len() as u64;
         }
         let Some(row) = rows.pop() else {
@@ -639,6 +641,10 @@ impl Session {
         };
         for ((var, v), o) in vars.iter().zip(row).zip(columns) {
             self.give(var, v, o.ty)?;
+        }
+        // The first is there all the same, and FOUND_ROWS() is what it was.
+        if many {
+            return Err(Error::new(1172, "Result consisted of more than one row"));
         }
         Ok(1)
     }
