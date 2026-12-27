@@ -34,3 +34,5 @@ Known, and left as they are (whoever finds them again needn't report them):
   - A Japanese text that begins with one of the marks ー ゝ ゞ ヽ ヾ: MySQL takes the text's last character for the one before the mark.
   - Warning 4096 for a separator too many in a date (a space at the end) is missing here; the value is the same.
   - DELETE c, p with a trigger on c that updates p: MySQL's 1442 hangs on which table it reads first, ours always says it.
+  - FIND_IN_SET of a word with more bytes than the whole list is 0 there, though the word is in it: ('á', 'a'), but not ('á', 'a,b'). Here it's
+    found (docs/mysql, "Better on purpose").
