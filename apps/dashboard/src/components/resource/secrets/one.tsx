@@ -96,7 +96,7 @@ function Value({ room, run, takes, one, editing, edit, services }: { room: Room;
     setAsking(true);
     load().then(
       (v) => {
-        one.show(key, v.value, v.problems[0]?.problem);
+        one.show(key, v.value);
         // It was let in once, and that's used now.
         if (of.envs.find((e) => e.slug === envs.at(-1)!.slug)?.reveal_approval) of.changed();
       },

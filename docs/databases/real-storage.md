@@ -46,7 +46,7 @@ AWS_ACCESS_KEY_ID=rollmain AWS_SECRET_ACCESS_KEY=rollmainsecret0123456789 \
 
 ## What came of it
 
-2026-12-27, a shared 4 vCPU cloud machine with the server beside the program. **AWS itself hasn't been asked yet.**
+2026-12-27, a shared 4 vCPU cloud machine with the server beside the program. AWS itself is [below](#against-aws).
 
 Every check of `rules` to `garbage` was right on roll's own server, versitygw 1.12.0 and SeaweedFS (its release of 2026-12-21).
 (In the first two runs `lists` failed through a mistake of its own.) Conditional writes behave as S3 documents them on all
@@ -83,9 +83,51 @@ had written 100 MB of pages that don't pack took 254 GETs each to close, $0.40 f
 the commits themselves cost, which shared their uploads. Rows that fit (64 mysql databases, some 250 small commits each) took
 0.7.
 
+Nothing changes for that now (decided 2026-12-27). Both products store their state before a close, so what is read back is
+only for the history. **Calculated** from the numbers above, for commits of 6.2 KB, not measured:
+
+- *What it is worth.* $0.40 once for a million such commits, whose history costs $0.14 to store, every month.
+- *If it ever shows on a bill:* write history out early, once the 16 MB are full. One PUT costs as much as 12.5 GETs. With 64 busy
+  databases on a node it would hold some 40 commits: $0.12 a million. From about 200 on it holds 13 or fewer and gains
+  nothing, so there it has to stay as it is.
+- *Not worth it:* one ranged read for neighbours in a segment (a database usually has one piece in each), and
+  closing the databases of a segment together ($0.006 a million, but only when a node shuts down). Leaving the
+  commits in the shared segments would cost no request, but then databases that sleep are no longer free for the
+  collection of garbage, and the rules that keep acknowledged commits would need a new proof.
+
 ## Against AWS
 
-**Not run yet. It needs the user's yes, and a bucket and a key of its own.** Never the fleet's bucket or keys.
+**Run on 2026-12-27** on commit `251903779c`, in us-east-1, from a server in Europe, some 100 ms away. A second run took the
+checks that work with other processes, which the first didn't start (this program's mistake), and the wakes, for which
+its time didn't reach. In the end every check was right. 18,109 requests, $0.06; bucket and key are deleted.
+
+- **Conditional writes** behave as documented, also with 16 at once: one wins. S3 did answer 409
+  `ConditionalRequestConflict` by itself, to 229 of the first run's 4,437 conditional writes, most of them many
+  writers of one key. The second run saw none. It never answered 503.
+- **Commits told, all there:** 636 before five times `kill -9` (37 more were stored and not told); 170 of two processes
+  that take one database from each other (8 were refused, and none of those is there); 2,250 with refused, unanswered
+  and doubled requests.
+- **A node that dies while it stores in parts leaves an unfinished upload** that is billed until somebody ends it: the
+  bucket needs `AbortIncompleteMultipartUpload` ([production-bucket.md](production-bucket.md)).
+- **Lists, ranges, 48 MB in parts, garbage collection:** right.
+
+| From Europe | p50 | p99 | requests |
+| --- | ---: | ---: | --- |
+| One request: create, replace, read | 148, 154, 124 ms | 526, 492, 433 ms | |
+| Commit, 1 database with 1 writer: log, sqlite, mysql | 327, 327, 321 ms | 432, 398, 402 ms | 2 PUT, $10.00 a million |
+| Commit, 64 databases with 1 writer each | 158, 287, 157 ms | 297, 692, 340 ms | 0.08 to 0.10 PUT, $0.41 to $0.51 a million |
+| Wake and first read, sqlite of 2 MB and 134 MB | 785, 820 ms | 1,048, 1,073 ms | 3 GET, $1.20 a million |
+| Wake and first read, mysql of 2 MB and 131 MB | 1,054, 815 ms | 1,248, 980 ms | 7.2, 3.4 GET, $2.88, $1.36 a million |
+
+**These times aren't what a node in the region has**, and nobody has measured those yet. The requests of a wake are the
+same as on roll's own server. A lone commit took 2 PUT instead of 1, most likely because a segment that isn't stored
+after 100 ms (`Tuning::patience`) is sent a second time, and from Europe hardly any is. In the region it should be 1;
+look at it on the first node that runs there.
+
+*Next:* `patience` follows how long this node's writes took lately, instead of a fixed 100 ms: far from S3 every lone
+commit is sent twice today ($10 a million instead of $5), and may take longer for it.
+
+To run it again takes the user's yes, and a bucket and a key of its own. Never the fleet's bucket or keys.
 
 A new, empty bucket without versions that blocks all public access (all four settings), in the region the fleet is in,
 and a machine in that region: from elsewhere the

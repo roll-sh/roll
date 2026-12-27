@@ -218,6 +218,13 @@ impl D {
                 self.s("merge_action() ");
                 Ok(())
             }
+            // (`binder::ast::bound_expr`.)
+            E::RelabelType(r) => {
+                self.s("(");
+                self.expr(node(&r.arg)?, Ctx::None)?;
+                self.s(")");
+                Ok(())
+            }
             E::JsonParseExpr(j) => self.json_parse_expr(j),
             E::JsonScalarExpr(j) => self.json_scalar_expr(j),
             E::JsonSerializeExpr(j) => self.json_serialize_expr(j),

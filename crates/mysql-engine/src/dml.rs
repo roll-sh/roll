@@ -14,7 +14,7 @@ use crate::exec::{Cx, Expressions, Reader};
 use crate::bind::rules::Rules;
 use crate::fulltext::Care;
 use crate::listed::Among;
-use crate::family::{Family, Member, has_parents, tell_children};
+use crate::family::{Family, Member, has_parents, refused_before, tell_children};
 use crate::rows::Rows;
 use bytes::Bytes;
 use std::sync::Arc;
@@ -31,6 +31,8 @@ pub struct Changed {
     /// What a client is told: REPLACE counts the rows it deleted, ON DUPLICATE KEY UPDATE an update as 2.
     pub affected: u64,
     pub duplicates: u64,
+    /// Rows that ON DUPLICATE KEY UPDATE left as they were: counted for a client that asks for those found.
+    pub left: u64,
     /// The first value AUTO_INCREMENT made: `LAST_INSERT_ID()` from now on.
     pub made_id: Option<u64>,
     /// The last value written into that column by hand: the client is told that one then.
@@ -128,11 +130,16 @@ impl<'a> Writer<'a> {
     /// The row as it is now, locked, if it is still there. Its index entries are those of this one and of
     /// none that was read before a cascade or a trigger changed it.
     pub async fn again(&self, key: &[u8]) -> Result<Option<Row>> {
+        self.some_again(key, |_| true).await
+    }
+
+    /// The same, with NULL in the columns that aren't wanted.
+    async fn some_again(&self, key: &[u8], wanted: impl Fn(&Type) -> bool) -> Result<Option<Row>> {
         let found = self.tx.get_locked(&self.rows.indexes[0].span, key, LockMode::Exclusive, kv_store::OnLocked::Wait).await.map_err(from_store)?;
         let Some(stored) = found else { return Ok(None) };
         let mut row: Row = vec![Value::Null; self.rows.types.len()];
-        let all: Vec<usize> = (0..row.len()).collect();
-        self.rows.decode(&stored, &all, &mut row)?;
+        let columns: Vec<usize> = (0..row.len()).filter(|c| wanted(&self.rows.types[*c])).collect();
+        self.rows.decode(&stored, &columns, &mut row)?;
         Ok(Some(row))
     }
 
@@ -194,7 +201,10 @@ impl<'a> Writer<'a> {
 /// 1062, with the values of the row's key as the server writes them.
 pub fn duplicate(rows: &Rows, index: usize, row: &[Value], env: &Env) -> Error {
     let text = |v: &Value, ty: &Type| value::text(v, ty, &env.zone).map_or("NULL".into(), |b| ty.charset().decode_lossy(&b).to_string());
-    let shown: Vec<String> = rows.indexes[index].parts[rows.table.within(&rows.table.indexes[index])..].iter().map(|(at, p)| text(&row[*at], &p.ty)).collect();
+    let shown: Vec<String> = rows.indexes[index].parts[rows.table.within(&rows.table.indexes[index])..].iter().map(|(at, p)| match &row[*at] {
+        Value::Bytes(b) => text(&Value::bytes(p.first(b).0.to_vec()), &p.ty),
+        v => text(v, &p.ty),
+    }).collect();
     Error::new(1062, format!("Duplicate entry '{}' for key '{}.{}'", shown.join("-"), rows.table.name, rows.table.indexes[index].name))
 }
 
@@ -317,6 +327,7 @@ async fn passes(cx: &mut Cx<'_>, check: Option<&ViewCheck>, row: &[Value]) -> Re
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments, reason = "one caller, each another thing")]
 pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, counter: Option<Counter>, hidden: Option<Counter>, mode: OnDuplicate, numbering: Numbering, among: Option<&mut Among>) -> Result<Changed> {
     let table = i.table.clone();
     let tx = cx.tx;
@@ -536,6 +547,7 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
                 // The client is told the number of the row that was there.
                 out.given_id = auto.and_then(|at| cast::to_i64(&both[at], &types[at], cx.env).ok()).map(|n| n as u64).or(out.given_id);
             } else {
+                out.left += 1;
                 out.duplicates -= 1;
             }
             cx.fire(me, false, RowEvent::Update, Some(&old), Some(&mut both)).await?;
@@ -717,7 +729,11 @@ async fn change_row(cx: &mut Cx<'_>, family: &Family, me: &Member, old: Option<&
         None => w.insert(new, me.rows.key_again(new, key)?, LockMode::Shared).await?,
     };
     if let Err(d) = done {
-        return Err(w.duplicate(&d, new, cx.env));
+        let e = w.duplicate(&d, new, cx.env);
+        if let Some(old) = old {
+            refused_before(family, me, old, new, d.index, cx).await?;
+        }
+        return Err(e);
     }
     has_parents(family, me, new, old, cx).await?;
     match old {
@@ -887,7 +903,9 @@ pub async fn delete(cx: &mut Cx<'_>, t: &Target, family: &Family, ignore: bool) 
             // A cascade from another row of the statement may have taken it already, or changed it.
             if may_change(t, s, family) {
                 let w = Writer::new(&s.me.rows, cx);
-                let Some(now) = w.again(&key).await? else { continue };
+                // Its triggers may read all of it, and nobody else its documents.
+                let fires = s.me.fires(true, RowEvent::Delete) || s.me.fires(false, RowEvent::Delete);
+                let Some(now) = w.some_again(&key, |t| fires || t.kind != Kind::Json).await? else { continue };
                 old = now;
             }
             cx.fire(s.me, true, RowEvent::Delete, Some(&old), None).await?;

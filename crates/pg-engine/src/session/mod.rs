@@ -113,7 +113,7 @@ pub struct Prepared {
     pub param_types: Vec<DataType>,
     /// Cached binding, valid for a catalog version, search_path, and the role and row_security
     /// setting (row-level security policies are bound into the plan).
-    bound: Mutex<Option<(u64, crate::catalog::names::SearchPath, (u32, bool), Arc<BoundQuery>)>>,
+    bound: Mutex<Option<(u64, crate::catalog::names::RawPath, (u32, bool), Arc<BoundQuery>)>>,
     /// The plans it ran (plan cache choices, pg_prepared_statements).
     plans: Mutex<PlanUses>,
     /// A simple query's literals and template (`litplan`): its plan may be one kept for the
@@ -1298,10 +1298,15 @@ impl Session {
                 self.state.settings.borrow_mut().abort_level();
                 self.top_aborted = !self.txn.as_ref().is_some_and(|t| t.borrow().in_savepoint());
             }
+            let first = self.status == TxnStatus::InBlock;
             self.status = TxnStatus::Failed;
-            if let Some(t) = &self.txn
+            // (Once: a statement the failed block refuses has taken nothing, and both go over every
+            // released subtransaction.)
+            if first
+                && let Some(t) = &self.txn
                 && let Ok(mut t) = t.try_borrow_mut()
             {
+                t.end_aborted_ids();
                 t.release_aborted_locks();
             }
         } else {
@@ -1393,7 +1398,7 @@ impl Session {
     fn with_ctx_path<T>(
         &mut self,
         params: &[Value],
-        search_path: Option<crate::catalog::names::SearchPath>,
+        search_path: Option<crate::catalog::names::RawPath>,
         f: impl FnOnce(&ExecCtx) -> Result<T>,
     ) -> Result<T> {
         self.ensure_txn();
@@ -1611,10 +1616,8 @@ impl Session {
     pub fn format_ctx(&self) -> crate::types::text::FormatCtx {
         let mut f = self.state.settings.borrow().format_ctx();
         let cat = self.visible_catalog();
-        f.names = Some(Arc::new(crate::catalog::names::CatalogNames::new(
-            cat,
-            self.state.search_path(),
-        )));
+        let path = self.state.lookup_path(&cat);
+        f.names = Some(Arc::new(crate::catalog::names::CatalogNames::new(cat, path)));
         f
     }
 
@@ -2026,7 +2029,7 @@ impl Session {
                     self.ensure_txn();
                     let cat = self.txn.as_ref().unwrap().borrow().catalog();
                     let schema = (!rv.schemaname.is_empty()).then_some(rv.schemaname.as_str());
-                    matches!(cat.lookup(schema, &rv.relname, &self.state.search_path()), Ok(Some(crate::catalog::Relation::Table(t))) if t.partkey.is_some())
+                    matches!(cat.lookup(schema, &rv.relname, &self.state.lookup_path(&cat)), Ok(Some(crate::catalog::Relation::Table(t))) if t.partkey.is_some())
                 });
                 if (c.relation.is_none() || partitioned) && self.in_block() {
                     return Err(Error::new(
@@ -2149,6 +2152,18 @@ impl Session {
         {
             return Ok(b.clone());
         }
+        // (Only the role is another than when it was bound, and the path is the same for both: see
+        // `Binder::names_known`.)
+        let names_known = p.bound.lock().as_ref().is_some_and(|(v, sp, w, _)| {
+            use crate::catalog::names::SearchPath;
+            *v == version
+                && *sp == path
+                && w.0 != role
+                && self.txn.as_ref().unwrap().borrow().with_catalog(|cat| {
+                    let owner = self.state.db_owner(cat);
+                    SearchPath::of_role(sp, cat, w.0, owner) == SearchPath::of_role(&path, cat, role, owner)
+                })
+        });
         // (Planning ran PL/pgSQL calls and only objects its plan doesn't depend on changed
         // since, the search path resolving to the same schemas (SearchPathMatcher): PostgreSQL's
         // plan is still valid, its calls don't run again.)
@@ -2190,6 +2205,9 @@ impl Session {
             let mut b = Binder::new(ctx, types);
             b.no_params = no_params;
             b.defer_procs = defer_procs;
+            if names_known {
+                b.names_known();
+            }
             // (Not an analysis that is kept to be planned again.)
             b.as_planned = as_planned && !keep_unplanned;
             b.proc_memo = memo.clone();
@@ -4031,6 +4049,10 @@ impl Session {
                         code::ACTIVE_SQL_TRANSACTION,
                         "there is already a transaction in progress",
                     ));
+                    // (Its options are SET LOCALs all the same, checked as SET TRANSACTION's are.)
+                    if !t.options.is_empty() {
+                        self.set_transaction(&t.options)?;
+                    }
                     return Ok(QueryResult::command(tag));
                 }
                 if self.txn.is_some() {
@@ -4252,7 +4274,7 @@ impl Session {
             let mut oids = std::collections::HashSet::new();
             for (schema, name) in &names {
                 let schemas = match schema {
-                    Some(s) => vec![cat.schema_oid(s)?],
+                    Some(s) => vec![ctx.search_path.namespace_oid(&cat, s)?],
                     None => cat.effective_path(&ctx.search_path),
                 };
                 let mut found = false;
@@ -4361,7 +4383,7 @@ impl Session {
         s.from_clause.iter().all(|f| match f.node.as_ref() {
             Some(NodeEnum::RangeVar(rv)) => {
                 let schema = (!rv.schemaname.is_empty()).then_some(rv.schemaname.as_str());
-                match cat.lookup(schema, &rv.relname, &self.state.search_path()) {
+                match cat.lookup(schema, &rv.relname, &self.state.lookup_path(&cat)) {
                     Ok(Some(crate::catalog::Relation::Table(t))) => cat.schema_name(t.schema).starts_with("pg_temp"),
                     Ok(Some(_)) => false,
                     _ => true,
@@ -4398,7 +4420,7 @@ impl Session {
         let cat = t.borrow().catalog();
         let schema = (!rv.schemaname.is_empty()).then_some(rv.schemaname.as_str());
         matches!(
-            cat.lookup(schema, &rv.relname, &self.state.search_path()),
+            cat.lookup(schema, &rv.relname, &self.state.lookup_path(&cat)),
             Ok(Some(crate::catalog::Relation::Table(t))) if cat.schema_name(t.schema).starts_with("pg_temp")
         )
     }

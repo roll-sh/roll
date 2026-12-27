@@ -156,7 +156,8 @@ usage_payer (account_id /* the requester who paid */, bucket_id, day, class_a, c
 
 orphans (blob_key TEXT PRIMARY KEY, size, found_at)   -- orphan-scan candidates
 state   (k TEXT PRIMARY KEY, v TEXT)                  -- scrub report, job barriers, canonical owner id,
-                                                      -- event_seq (the outbox's counter), job:inventory:*
+                                                      -- event_seq (the outbox's counter), job:inventory:*,
+                                                      -- ties:sends:* (which bucket a setting sends to)
 
 blob_sse (blob_id TEXT PRIMARY KEY,                   -- no row: the backing bucket's default
           algorithm TEXT /* SSE-C | aws:kms | aws:kms:dsse */,
@@ -627,6 +628,58 @@ gets a report, listed with `Store::inventory_page` and written as gzip CSV data 
 manifest, its checksum and a Hive symlink file through the normal put path. A report is
 recorded as done only once its manifest is written.
 
+**Which buckets may be sent to** (`s3-server/src/sends.rs`). roll writes replicas and reports
+itself, so no request is there to be authorized. Two things are asked instead, both through the
+evaluators there are (`Policy::evaluate`, `access::authorize`, the gate's `roll_auth::Reach`):
+
+- **The destination, at every write.** The dispatcher asks before `Store::replicate`
+  (`takes_replica`), and ends a refused row with `Store::refuse_replica`: nothing is written and
+  the version is `FAILED`. The id of the bucket that said yes goes into the write, which another
+  bucket of that name fails: it's asked the next time. A report asks before it reads the source and at every file
+  (`report_taken`). The requester is the source's account (with the configuration's role, if it's
+  one of that account) for replicas and the service `s3.amazonaws.com` for reports. The same
+  account needs no `Deny`, another one an `Allow`.
+- **Whoever sets it, when it's set** (`put_replication` and `put_inventory` for the S3 API,
+  `may_replicate` for the control plane): for each rule that sends something the stored
+  configuration didn't (`ReplicationConfig::sends_anew`), they must be allowed to write to the
+  destination themselves. It's asked before anything else about the destination, with one answer
+  for "not there" and "not allowed", unless they may read its policy: then they hear which statement
+  it is. The save fails if the stored configuration moved in between (`Setter::seen`). A rule put
+  again without its ID keeps the one it had (`keep_ids`), so it isn't a new one.
+
+A setting is about every key under its prefix. `policy::ANY` at a resource's end asks that: an
+`Allow` counts when it covers them all, a `Deny` when it touches one (or depends on the object). A
+prefix is at most 1,024 bytes, as a key is; no policy is asked about a longer one from before, it
+counts as not allowed. One call reads each destination once (`Dests`). The prefixes of a replication
+configuration are at most 64 KiB together (`PREFIXES`): each is held against every pattern of the
+policies, without holding up what the thread serves (`apart`). One from before that has more runs on, and is saved
+unchanged or with less.
+
+Who comes through the gate reaches a second bucket only when the gate says so: `Reach` (a token's
+rules, the guardrails), or `Unheld` for whoever runs this roll. A request with neither reaches none.
+The owner's gate decides a forwarded request again by the path it carries, an admin's too.
+
+Who set it is kept in `state` (`sends:by:<source id>:<kind>:<config or rule id>`,
+`s3-store/src/setters.rs`), an id and never a secret, with the destination it was about: a row about
+another destination counts for nothing. A setting without a row is from before this was asked. It
+goes on where the destination takes it. `sends::listed` (`GET /v1/storage/sends`) finds those and the ones a
+destination refuses, up to 500 settings a call, or as many as hold 1,000 rules (or 64 KiB of prefixes). Not asked yet: whether whoever set a rule may still
+write there later (docs/members.md's "at their rights now").
+
+A new way for roll to write one bucket's contents into another goes through this module.
+
+**Which bucket is meant** (`s3-store/src/sends.rs`). Access logs, replication and inventory reports
+name their destination. The id of the bucket that had the name when the setting was made is kept
+beside it (`state` `ties:sends:<source's id>:<kind>:<config id>`), and the next bucket of that name gets
+nothing: logs for it are dropped, a replica fails, a report isn't written. Saving the setting again
+keeps the id. `send_to_new` in a bucket's `PATCH` (`Store::send_to_new`) takes the bucket there is now, for
+whoever may set the setting anew, and only if it's still the one they saw. So does taking the setting out
+and setting it again. A bucket's view under `/v1/storage` has `not_sent: [{ kind: "logging"|"replication"|
+"inventory", id, bucket, why: "gone"|"replaced"|"later"|"missing"|"not_allowed", now /* the id of the bucket
+that has the name now, or null */, note }]` while a setting sends nothing (`sends::not_sent`, which also
+asks the destinations' policies, as many as a page of `GET /v1/storage/sends`), and `null` when that couldn't be told. In the list of buckets no policy is
+asked: `not_allowed` is only in one bucket's view and in `GET /v1/storage/sends`.
+
 ### Write paths
 
 - **PUT.** Upload the blob to the backend with its CRC32C. Then one metadata transaction:
@@ -763,9 +816,9 @@ and `s3-store/src/cdn.rs`.
   path-style URL on the domain itself (`https://<domain>/<bucket>/<key>`), so one copy serves
   both and roll's purges reach it when the CDN's `base_url` is `https://<domain>`. Only names
   that are one DNS label qualify (names with dots use path style, as on S3); presigned URLs are
-  path style (the edge refuses them by host). Bucket names starting `chg-` are reserved
+  path style (the edge refuses them by host). Bucket names starting `chg-` or `sbx-` are reserved
   (`validate::new_bucket_name`, the Worker's `isBucketLabel` and the dashboard's form): those
-  hosts are code previews (`chg-<id>.roll.site`, `ROLL_PASS_HOSTS`), which share the zone.
+  hosts are previews (`chg-<id>.roll.site`, `sbx-<machine>-<port>.roll.site`, `ROLL_PASS_HOSTS`), which share the zone.
 - **The developer API behind the CDN.** The default routes include its reads (`api: true`, origin
   `ROLL_API_ORIGIN`): `/storage/v1/object/public/`, `/object/sign/`, `/render/image/public/`,
   `/render/image/sign/` and `/v/` (immutable), and `/storage/v1/` itself as `none`, so
@@ -1390,7 +1443,9 @@ PATCH  /v1/storage/buckets/{name}  { public?, recover_days?, cors?: [CorsRule], 
                                      policy?: IamPolicy (with Principal) | string | null /* the bucket policy; null removes */,
                                      public_access_block?: PublicAccessBlock | null /* the bucket's own; null removes */,
                                      file_size_limit?: number | string /* "20MB" */ | null,
-                                     allowed_mime_types?: [string] /* "image/*" wildcards */ | null /* developer API limits; null removes */ } → Bucket
+                                     allowed_mime_types?: [string] /* "image/*" wildcards */ | null /* developer API limits; null removes */,
+                                     send_to_new?: { kind, id?, bucket, now } /* an entry of not_sent; 409: another
+                                                                                bucket has the name by then */ } → Bucket
 DELETE /v1/storage/buckets/{name}?force=true     → { deleted }   (force: delete all objects first)
 POST   /v1/storage/buckets/{name}/branches  { name }  → Bucket & { left_out?: ["public" | "policy"] }
                                                    (left_out: only of a parent with a policy. "public": the
@@ -1465,6 +1520,15 @@ POST   /v1/storage/replication-targets  { name, endpoint? /* none: AWS S3 */, re
 GET    /v1/storage/replication-targets/{name}    → Target
 PUT    /v1/storage/replication-targets/{name}  { same, without name; no secret_access_key keeps it } → Target
 DELETE /v1/storage/replication-targets/{name}    → { deleted }   (409 while a bucket's replication uses it)
+
+GET    /v1/storage/sends[?after=]                → { sends: [{ kind: "logging" | "replication" | "inventory", id,
+                                                     from, from_account, to, to_account?, target?,
+                                                     why: "partly_allowed" | "before" | not_sent's }],
+                                                     next }
+                                                   (settings that send nothing or less than they say, and
+                                                   ones from before roll asked who may; a page may be
+                                                   empty with `next` set; the operator's: every account's
+                                                   buckets)
 ```
 
 ```ts

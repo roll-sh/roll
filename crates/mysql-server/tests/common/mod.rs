@@ -288,10 +288,11 @@ fn stop(s: &Stop) {
 
 impl Session for FakeSession {
     fn settings(&self) -> Settings {
-        // `set wait=…` and `set packet=…` are the two variables a connection obeys.
+        // `set wait=…`, `set packet=…` and `set read=…` are the variables a connection obeys.
         let of = |name: &str| self.variable.strip_prefix(name).and_then(|v| v.parse::<u64>().ok());
         Settings {
             wait_timeout: Duration::from_millis(of("wait=").unwrap_or(28_800_000)),
+            net_read_timeout: Duration::from_secs(of("read=").unwrap_or(30)),
             net_write_timeout: Duration::from_secs(60),
             max_allowed_packet: of("packet=").unwrap_or(64 << 20) as usize,
             status: self.status(),
@@ -461,7 +462,7 @@ pub fn bytes(n: usize) -> budget::Share {
 
 /// Sleep soon, so that tests needn't wait.
 pub fn quick() -> Config {
-    Config { turn: Duration::ZERO, sleep_after: Duration::from_millis(60), unload_after: Duration::from_millis(40), grace: Duration::from_millis(300), spread: Duration::from_millis(50), domain: Some("mysql.localhost".into()), ..Config::default() }
+    Config { sleep_after: Duration::from_millis(60), unload_after: Duration::from_millis(40), grace: Duration::from_millis(300), spread: Duration::from_millis(50), domain: Some("mysql.localhost".into()), ..Config::default() }
 }
 
 pub async fn server(cfg: Config, tls: Option<tokio_rustls::TlsAcceptor>) -> Server {

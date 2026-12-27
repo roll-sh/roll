@@ -125,6 +125,15 @@ where
     F: Fn(TcpStream, SocketAddr) -> Fut + Clone + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
+    accept(listener, opts, drain, false, handler).await
+}
+
+/// [`serve_tcp`]; `http`: the connections are HTTP's, which a stop waits for ([`Drain::opened`]).
+pub(crate) async fn accept<F, Fut>(listener: TcpListener, opts: ListenOptions, drain: Drain, http: bool, handler: F) -> std::io::Result<()>
+where
+    F: Fn(TcpStream, SocketAddr) -> Fut + Clone + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
     let listening = drain.listening();
     let refusing = drain.refusing();
     tokio::pin!(refusing);
@@ -160,8 +169,9 @@ where
                 last = Some(std::time::Instant::now());
             }
             let _ = sock.set_nodelay(true);
-            let handler = handler.clone();
+            let (handler, open) = (handler.clone(), http.then(|| drain.opened()));
             tokio::spawn(async move {
+                let _open = open;
                 let client = match tokio::time::timeout(opts.handshake_timeout, client_addr(&mut sock, peer, opts.proxy_protocol)).await {
                     Ok(Ok(c)) => c,
                     Ok(Err(e)) => return debug!(%peer, error = %e, "edge: bad PROXY header"),

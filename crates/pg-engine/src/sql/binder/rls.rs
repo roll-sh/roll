@@ -15,6 +15,14 @@ pub const INSERT: char = 'a';
 pub const UPDATE: char = 'w';
 pub const DELETE: char = 'd';
 
+/// list_append_unique: a check there already isn't made twice (FOR ALL's, which is UPDATE's and SELECT's).
+fn once(out: &mut Vec<RlsCheck>, c: RlsCheck) {
+    let same = |o: &RlsCheck| o.policy == c.policy && o.conflict == c.conflict && format!("{:?}", o.expr) == format!("{:?}", c.expr);
+    if !out.iter().any(same) {
+        out.push(c);
+    }
+}
+
 impl Binder<'_, '_> {
     /// check_enable_rls: whether `t`'s policies apply to the role the statement checks as.
     pub(crate) fn rls_enabled(&self, t: &Table) -> Result<bool> {
@@ -120,7 +128,7 @@ impl Binder<'_, '_> {
             .find(own)
             .map(|p| p.select_cols.clone());
         let r = self.apart(Scope { rels: vec![rel] }, |b| {
-            let e = b.in_clause(Clause::Policy, |b| b.bind_expr(&n))?;
+            let e = b.as_bound(|b| b.in_clause(Clause::Policy, |b| b.bind_expr(&n)))?;
             b.coerce_bool(e, "POLICY")
         });
         if let Some(p) = self.perms.rels.iter_mut().find(own) {
@@ -193,7 +201,7 @@ impl Binder<'_, '_> {
             }
         }
         if ors.is_empty() {
-            out.push(RlsCheck {
+            once(out, RlsCheck {
                 policy: None,
                 table: t.name.clone(),
                 expr: Expr::Const(Value::Bool(false), crate::types::DataType::Bool),
@@ -206,7 +214,7 @@ impl Binder<'_, '_> {
         } else {
             Expr::Or(ors)
         };
-        out.push(RlsCheck {
+        once(out, RlsCheck {
             policy: None,
             table: t.name.clone(),
             expr,
@@ -215,7 +223,7 @@ impl Binder<'_, '_> {
         for p in &restr {
             if let Some(q) = pick(p) {
                 let expr = self.bind_policy(t, &q, Some(t.columns.len()))?;
-                out.push(RlsCheck {
+                once(out, RlsCheck {
                     policy: Some(p.name.clone()),
                     table: t.name.clone(),
                     expr,

@@ -108,10 +108,15 @@ impl Store {
 
     /// Take a database over, here. What the log holds after the last flush is replayed.
     pub async fn open(self: &Arc<Self>, id: &str) -> Result<Db> {
+        self.open_claiming(id, false).await
+    }
+
+    /// The same. `claim`: whoever had it may still have it open ([`tenant_log::Log::open_claiming`]).
+    pub async fn open_claiming(self: &Arc<Self>, id: &str, claim: bool) -> Result<Db> {
         let mut early = None;
         let Opened { tenant, state, mut replay } = self
             .log
-            .open_with(id, |s| {
+            .open_claiming(id, claim, |s| {
                 // The indexes come while the tenant is being taken over: a round trip less.
                 let levels = Levels::load(&s.state, s.covered, &self.cache);
                 if let Ok(l) = &levels {
@@ -366,6 +371,19 @@ impl Db {
         self.0.tree().size()
     }
 
+    /// What it needs of its own making by now, with so much history, though it's open ([`Tenant::stores_now`]).
+    pub fn own_now(&self, history: Duration) -> Option<u64> {
+        let tenant = self.0.tenant.lock().clone()?;
+        tenant.stores_now(history)
+    }
+
+    /// How far back it is to go at most: what [`Db::stored_bytes`] counts ([`Tenant::keeps`]).
+    pub fn keeps(&self, history: Duration) {
+        if let Some(t) = self.0.tenant.lock().as_ref() {
+            t.keeps(history);
+        }
+    }
+
     /// Transactions open now: with none, the database may be closed.
     pub fn open_transactions(&self) -> usize {
         self.0.txs.lock().len()
@@ -445,9 +463,13 @@ impl Db {
                 db.sweep();
             }
             // The manifest is written once, with the state and without the log.
+            // (As in `publish`: first the turn, and then what there is. A flush may be storing a newer one, and what that
+            // let go of may be deleted by now. Without the tenant nobody stores one after this.)
+            let published = db.published.lock().await;
             let levels = db.tree().levels.clone();
-            let state = if levels.change > *db.published.lock().await { Some(levels.state()?) } else { None };
+            let state = if levels.change > *published { Some(levels.state()?) } else { None };
             let mut tenant = db.tenant.lock().take().ok_or_else(|| db.gone_error())?;
+            drop(published);
             // Somebody may still be hearing about the last commit.
             let tenant = loop {
                 match Arc::try_unwrap(tenant) {
@@ -864,6 +886,10 @@ impl DbInner {
     }
 
     /// Store the manifest, unless it has everything already (`again`: also then).
+    ///
+    /// Whoever changes the tables does so in the tree before this, and never takes it back; and what is stored is what
+    /// the tree has once it's this one's turn. So a state that waited behind one whose answer was lost doesn't name what
+    /// that one let go of.
     async fn publish(&self, again: bool) -> Result<()> {
         let mut done = self.published.lock().await;
         let levels = self.tree().levels.clone();

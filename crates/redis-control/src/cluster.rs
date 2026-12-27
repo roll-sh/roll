@@ -191,7 +191,7 @@ impl Front {
         // Unknown databases are answered here (WRONGPASS), and so is one that is still moving
         // after a lease's length (LOADING).
         let hop = match db.as_deref().and_then(|db| Some((db, self.control.key_of(db)?))) {
-            Some((db, key)) => self.hop_to_owner(&cluster, &key, Hop { product: PRODUCT.into(), tenant: db.to_string(), client: peer, sni: sni.clone(), hops: 0 }).await,
+            Some((db, key)) => self.hop_to_owner(&cluster, &key, Hop { product: PRODUCT.into(), tenant: db.to_string(), client: peer, sni: sni.clone(), login: None, hops: 0 }).await,
             None => None,
         };
         match hop {

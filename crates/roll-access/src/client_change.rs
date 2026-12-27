@@ -185,6 +185,7 @@ impl Access {
             flow_pass: None,
             asked_because: crate::decided::AskedBecause::only(crate::decided::AskKind::ClientChanged),
             unusual: None,
+            carries: &[],
         })?;
         if !new {
             return Ok(approval);
@@ -265,6 +266,7 @@ impl Access {
             user: g.user.clone(),
             connection: None,
             rule: None,
+            outcome: None,
         };
         self.store.audit(&e);
     }

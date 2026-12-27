@@ -212,11 +212,12 @@ pub struct ScanPlan {
     /// The role privileges on the table are checked as (RTEPermissionInfo.checkAsUser: a
     /// view's owner for the tables the view reads); None: the current user.
     pub check_as: Option<u32>,
-    /// The scan is under row security (a policy, or a security barrier view a statement writes
-    /// through), which no clause that can leak may run ahead of (`optimize::promotable`): the quals
-    /// of the lowest security level as they stand in `filter`. A pass that rewrites one of them there
-    /// alone leaves it unknown here: it is used in no index then, never let before its time.
-    pub secured: Option<Arc<Vec<Expr>>>,
+    /// The scan is under row security (policies, or security barrier views a statement writes
+    /// through), which no clause that can leak may run ahead of (`optimize::promotable`,
+    /// `optimize::order_restrictions`): the quals of each security level, the lowest first, as they
+    /// stand in `filter`; the statement's own are above them all. A pass that rewrites one of them there
+    /// alone leaves it unknown here: it is used in no index then, and the filter's order stays.
+    pub secured: Option<Arc<Vec<Vec<Expr>>>>,
     /// The scan's place in the range table: a pulled-up subquery's relations after the
     /// query's own (by query level), then in the order bound; EXPLAIN's names of same-named
     /// relations of one level follow it (0: not known).
@@ -1295,6 +1296,10 @@ pub struct BoundIndex {
     /// Per key column, the collation its entries are keyed under (`binder::key_colls`;
     /// empty: all by bytes).
     pub colls: Vec<Option<crate::storage::keys::KeyColl>>,
+    /// Of a unique index with a column by a made operator class (`Catalog::index_made_order`): the comparison of
+    /// each such column. Its entries are in their values' own order, so equal keys are looked for among all rows,
+    /// as an exclusion constraint's are (`dml::exclusion_conflict`).
+    pub by_class: Option<Arc<[Option<Arc<crate::types::collation::Collation>>]>>,
     /// The table's columns its keys, predicate and INCLUDE columns read (`cols`), found the
     /// first time they are asked for: what an UPDATE and the size model look at for every
     /// row, without walking the expressions again. (Empty when made: a copy with other keys
@@ -1496,8 +1501,7 @@ pub struct UpdatePlan {
     /// Over (new row ++ source row's extra columns).
     pub returning: Vec<Expr>,
     pub old_new: Option<OldNew>,
-    /// Filter to re-check on a concurrently updated row (READ COMMITTED), over the table row.
-    pub recheck: Option<Expr>,
+    pub recheck: Asked,
     /// The source scan appends system columns after the key.
     pub sys: bool,
     /// A partitioned table (or an inheritance tree with partitioned members) updated: rows
@@ -1539,6 +1543,16 @@ pub struct DeleteMember {
     pub map: Vec<Option<usize>>,
 }
 
+/// The whole of what an UPDATE or DELETE asks of a row, over the source row: checked again with the newest version of a
+/// row another transaction changed (READ COMMITTED, `exec::epq`).
+#[derive(Clone, Debug, Default)]
+pub struct Asked {
+    /// Row security, and the conditions of security barrier views: checked first, their sub-selects run again.
+    pub secure: Vec<Expr>,
+    /// The WHERE clause and the other views' conditions.
+    pub quals: Vec<Expr>,
+}
+
 /// A member's row over its ancestor's columns (`map`: the ancestor's column → the member's).
 pub fn row_as_parent(map: &[Option<usize>], row: &[crate::types::Value]) -> Vec<crate::types::Value> {
     map.iter()
@@ -1556,7 +1570,7 @@ pub struct DeletePlan {
     pub source: Arc<Plan>,
     pub returning: Vec<Expr>,
     pub old_new: Option<OldNew>,
-    pub recheck: Option<Expr>,
+    pub recheck: Asked,
     pub indexes: Vec<BoundIndex>,
     /// The target is a view with INSTEAD OF DELETE triggers.
     pub view: bool,
@@ -1619,6 +1633,9 @@ pub struct MergePlan {
     pub actions: Vec<MergeAction>,
     /// The join condition, re-checked against a concurrently updated target row.
     pub join_cond: Option<Expr>,
+    /// What the target's rows are read under (a view's conditions, the SELECT policies), over the joined row:
+    /// re-checked before `join_cond`.
+    pub visible: Option<Expr>,
     /// Over the joined row with the target's columns replaced by the new (or deleted) row,
     /// then merge_action().
     pub returning: Vec<Expr>,
@@ -1749,6 +1766,21 @@ pub enum CallRow {
     OrNone,
     /// One column, the row value.
     Value,
+}
+
+/// What the binder knows of a set operation (transformSetOperationTree) and nothing in its plan tells: a view's or a FROM
+/// subquery's is made of the same nodes, and a cast over an arm may be the query's own.
+#[derive(Clone, Debug, Default)]
+pub struct SetTree {
+    /// An operand of the set operation above it. (Else its statement's outermost, a leaf query's own FROM's among them.)
+    pub nested: bool,
+    /// Per output column: some leaf query under it has another type there than it (compare_tlist_datatypes: by the
+    /// type's oid, a length is none).
+    pub others: Vec<bool>,
+    /// Per output column: no clause reading it goes into the leaf queries (subquery_is_pushdown_safe's unsafeFlags, and
+    /// every column where one of them has a LIMIT or grouping sets). Of the leaf queries themselves: what a FROM
+    /// subquery of theirs has is its own matter.
+    pub barred: Vec<bool>,
 }
 
 #[derive(Clone, Debug)]
@@ -1921,6 +1953,12 @@ pub enum Plan {
         /// The FROM subquery it is (its alias and column names), for EXPLAIN's Subquery
         /// Scan.
         sub: Option<Arc<(String, Vec<String>)>>,
+        /// An INTERSECT whose arms stand the other way round than written (the smaller one
+        /// first): planned again with a condition from above, it is decided from the order
+        /// written.
+        turned: bool,
+        /// (As an Append's.)
+        tree: Option<Arc<SetTree>>,
     },
     /// Each input in turn. `inh`: the scans of an inheritance tree, under the parent's
     /// reference name (each input reads one table, projected to the parent's columns).
@@ -1936,6 +1974,8 @@ pub enum Plan {
         /// partitioning under (a stable id, not the plan's address, which a dropped plan's
         /// replacement may reuse).
         pw: Option<u64>,
+        /// A UNION ALL as it was written: where it stands in its statement of set operations.
+        tree: Option<Arc<SetTree>>,
     },
     /// Output: left columns, then right columns (Semi/Anti: left only).
     /// `hash`: equi-join keys (left exprs over left row, right exprs over right row).

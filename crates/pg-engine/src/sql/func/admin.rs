@@ -651,6 +651,19 @@ pub(crate) fn toast_table_rows(a: &[Value], c: &FnCtx) -> Result<SrfIter> {
     })))
 }
 
+/// The name of a sequence's scan as a function (`sequence_row`).
+pub(crate) const SEQUENCE_ROW: &str = "pg_sequence_row";
+
+/// The row of the sequence with this oid as it is when the scan starts: a sequence read as a table.
+pub(crate) fn sequence_row(a: &[Value], c: &FnCtx) -> Result<SrfIter> {
+    let Value::Oid(oid) = a[0] else { return Ok(Box::new(std::iter::empty())) };
+    let Some(s) = c.exec.catalog().sequences.get(&oid).cloned() else {
+        return Ok(Box::new(std::iter::empty()));
+    };
+    let (last, called, log_cnt) = c.exec.txn.borrow().seq_state(&s)?;
+    Ok(Box::new(std::iter::once(Ok(vec![Value::Int8(last), Value::Int8(log_cnt), Value::Bool(called)]))))
+}
+
 fn pg_ls_tmpdir_in(a: &[Value], _: &FnCtx) -> Result<SrfIter> {
     let oid = a[0].as_i64().unwrap_or(0) as u32;
     if !matches!(oid, 1663 | 1664) {

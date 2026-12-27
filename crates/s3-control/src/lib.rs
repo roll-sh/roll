@@ -11,6 +11,7 @@ mod console;
 pub mod control;
 mod devapi;
 pub mod roles;
+mod sends;
 pub mod settings;
 mod targets;
 

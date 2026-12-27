@@ -10,7 +10,7 @@ import type { Query } from "@/lib/repo-read";
 
 const flag = (v: string | undefined) => ["1", "true", "on"].includes(v ?? "");
 
-/** Code search over the default branch: literal and case-insensitive by default, regex on request. */
+/** Every match in the code of the default branch, where the search over a page (search-box.tsx) shows the first: literal and case-insensitive by default, regex on request. */
 export const Route = createFileRoute("/$owner/$repo/search")({
   loaderDeps: ({ search: sp }): Query => ({
     q: (sp.q ?? "").trim(),
@@ -49,15 +49,10 @@ function SearchPage() {
           </a>
         </p>
       )}
-      {!found ? (
-        <p className="text-[12px] text-subtle">
-          Search {query.rev ? "this revision" : "the default branch"}. Press <kbd className="rounded border border-line px-1 font-mono text-[10px]">/</kbd> anywhere in the repo to
-          come back here, <kbd className="rounded border border-line px-1 font-mono text-[10px]">t</kbd> to find a file by name.
-        </p>
-      ) : "indexing" in found ? (
-        <p className="rounded-xl border border-line bg-panel px-5 py-4 text-[13px] text-muted">{INDEXING}</p>
+      {!found ? null: "indexing" in found ? (
+        <p className="px-5 py-[10vh] text-center text-[13.5px] text-muted">{INDEXING}</p>
       ) : "error" in found ? (
-        <p className="rounded-xl border border-line bg-panel px-5 py-4 text-[13px] text-danger">{found.error}</p>
+        <p role="alert" className="px-5 py-[10vh] text-center text-[13.5px] text-danger">{found.error}</p>
       ) : (
         <SearchResults
           repo={full}
@@ -102,7 +97,7 @@ function Scopes({ full, branch, q }: { full: string; branch: string; q: string }
             {s.label}
           </Link>
         ) : (
-          <span key={s.label} aria-current="page" className="inline-flex min-h-6 items-center rounded-md bg-panel-2 px-2.5 py-1 text-fg">
+          <span key={s.label} aria-current="page" className="inline-flex min-h-6 items-center rounded-md bg-fg/[0.07] px-2.5 py-1 text-fg">
             {s.label}
           </span>
         ),

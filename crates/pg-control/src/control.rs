@@ -1,7 +1,9 @@
 //! Control logic: projects, branches, endpoints, wake-on-connect and suspend.
 
-use crate::compute::{DockerDriver, RunSpec, clone_dir, container_name, has_cluster};
+use crate::compute::{DockerDriver, RunSpec, clone_dir, has_cluster};
 use crate::config::Config;
+use crate::driver::Driver;
+use crate::engine::{EngineDriver, EngineSpec, prefix};
 use crate::history::Target;
 use crate::ids::{new_id, new_password, now};
 use crate::store::{Branch, ComputeAnswers, Endpoint, EndpointState, LocalState, Project, READ_ONLY, READ_WRITE, Store};
@@ -35,6 +37,9 @@ pub enum ControlError {
     Conflict(String),
     #[error("{0}")]
     Forbidden(String),
+    /// Another node's to do, or nobody's right now ([`crate::cluster`]).
+    #[error("{0}")]
+    Elsewhere(String),
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -44,7 +49,7 @@ pub type Result<T> = std::result::Result<T, ControlError>;
 pub struct Control {
     pub config: Config,
     pub store: Store,
-    pub driver: DockerDriver,
+    pub driver: Driver,
     pub objects: Objects,
     connections: Mutex<HashMap<String, usize>>,
     /// Serialises start/stop/branch operations per endpoint.
@@ -71,9 +76,13 @@ pub struct Control {
     touched: Mutex<HashMap<String, std::time::Instant>>,
     /// Whether an image runs a pooler, for images pinned by digest (which can't move).
     image_pools: Mutex<HashMap<String, bool>>,
+    /// What an engine's branch holds in object storage, by branch, as of its last activity
+    /// ([`Control::stored_bytes`]).
+    pub(crate) sizes: Mutex<HashMap<String, (String, i64, u64)>>,
     /// Whether a project is at home in a workspace project ([`Control::set_homed`]): there its
     /// owner role is a member's to hold, so the operator's SQL never runs as the superuser.
     homed: std::sync::OnceLock<HomedFn>,
+    pub(crate) fleet: crate::cluster::Fleet,
 }
 
 /// [`Control::set_homed`]'s answer: whether project `id` is at home in a workspace project (an
@@ -138,14 +147,26 @@ impl Control {
                 }
             };
         }
-        let store = Store::open(&config.home.join("state.db"))?;
-        let driver = DockerDriver::new(&config.home, crate::compute::WalRoute::new(&config.home, &config.internal_url)?, config.compute_networks).await?;
-        let objects = Objects::new(&config.storage)?;
+        let store = match &config.database {
+            Some((target, options)) => Store::open(target, options.clone())?,
+            None => Store::on(code_sql::Db::open_or_test(&code_sql::Target::Sqlite(config.home.join("state.db")), "postgres")?)?,
+        };
+        // (An engine's commits are only as safe as a write to a local directory here is.)
+        let objects = match config.engine {
+            Some(_) => Objects::new_durable(&config.storage)?,
+            None => Objects::new(&config.storage)?,
+        };
+        let driver = match &config.engine {
+            Some(bin) => Driver::Engine(EngineDriver::new(bin, &config.home, objects.clone())?),
+            None => Driver::Docker(DockerDriver::new(&config.home, crate::compute::WalRoute::new(&config.home, &config.internal_url)?, config.compute_networks).await?),
+        };
         let control = Arc::new(Self {
             pooler_ready: Mutex::default(),
             touched: Mutex::default(),
             image_pools: Mutex::default(),
+            sizes: Mutex::default(),
             homed: std::sync::OnceLock::new(),
+            fleet: Default::default(),
             config,
             store,
             driver,
@@ -160,11 +181,13 @@ impl Control {
             learning: Mutex::default(),
             holder: new_id("node"),
         });
-        if let Some(socket) = control.driver.wal.socket() {
+        if let Driver::Docker(d) = &control.driver
+            && let Some(socket) = d.wal.socket()
+        {
             crate::api::serve_wal(control.clone(), &socket)?;
         }
         // No decoy's login should wait for its image's answers: learn them now, in the background.
-        if control.config.learn_answers_at_start {
+        if control.config.learn_answers_at_start && control.driver.engine().is_none() {
             for v in SUPPORTED_VERSIONS {
                 tokio::spawn(control.clone().learn_ahead(control.config.image(v), v));
             }
@@ -384,6 +407,22 @@ impl Control {
         self.config.replica_path(e.dir_name())
     }
 
+    /// What computes of `pg_version` run, by reference.
+    pub fn image(&self, pg_version: u32) -> String {
+        match self.driver.engine() {
+            Some(e) => e.image.clone(),
+            None => self.config.image(pg_version),
+        }
+    }
+
+    /// The major versions a project can have.
+    pub fn versions(&self) -> &'static [u32] {
+        match self.driver.engine() {
+            Some(_) => &[18],
+            None => &SUPPORTED_VERSIONS,
+        }
+    }
+
     fn shared_buffers_mb(&self, ep: &Endpoint) -> u64 {
         self.config.mem_mb(ep.min_cu) / 4
     }
@@ -392,6 +431,7 @@ impl Control {
 
     /// Ensure the endpoint's compute is running and return its address.
     pub async fn ensure_running(self: &Arc<Self>, endpoint_id: &str) -> Result<SocketAddr> {
+        let held = self.hold(&self.endpoint_or_404(endpoint_id)?.project_id).await?;
         let lock = self.lock(endpoint_id);
         let _held = lock.lock().await;
         let ep = self.endpoint_or_404(endpoint_id)?;
@@ -400,7 +440,12 @@ impl Control {
         {
             let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
             // Cheap liveness probe; a compute that died underneath us gets restarted below.
-            if crate::compute::answers(port).await {
+            let up = match self.driver.engine() {
+                // (Its port may be another compute's by now.)
+                Some(e) => e.ports(endpoint_id).is_some_and(|p| p.direct == port),
+                None => crate::compute::answers(port).await,
+            };
+            if up {
                 self.store.touch_endpoint(endpoint_id)?;
                 return Ok(addr);
             }
@@ -411,7 +456,7 @@ impl Control {
         let branch = self.store.branch(&ep.branch_id)?.ok_or_else(|| ControlError::NotFound(ep.branch_id.clone()))?;
         let started = std::time::Instant::now();
         // A start from local data, as most are: not initdb's, a restore's or a new replica's.
-        let ordinary = match ep.is_primary() {
+        let ordinary = self.driver.engine().is_some() || match ep.is_primary() {
             true => has_cluster(&self.branch_path(&branch), project.pg_version) && !branch.pending_recovery,
             false => has_cluster(&self.replica_path(&ep), project.pg_version),
         };
@@ -419,6 +464,17 @@ impl Control {
         self.pooler_ready.lock().unwrap().remove(endpoint_id);
 
         let result = async {
+            let cu = ep.cu.clamp(ep.min_cu, ep.max_cu);
+            if let Some(engine) = self.driver.engine() {
+                let spec = EngineSpec {
+                    endpoint_id,
+                    prefix: prefix(branch.dir_name()),
+                    password: &project.password,
+                    mem_mb: self.config.mem_mb(ep.max_cu),
+                    history: Duration::from_secs(project.history_retention_s.max(0) as u64),
+                };
+                return Ok((engine.run(&spec, READY_TIMEOUT).await?, cu));
+            }
             let (data_dir, recover, slow) = if ep.is_primary() {
                 let (dir, recover) = self.hydrate(&branch, &project).await?;
                 (dir, recover, recover)
@@ -443,7 +499,6 @@ impl Control {
                 }
                 (dir, false, fresh)
             };
-            let cu = ep.cu.clamp(ep.min_cu, ep.max_cu);
             let spec = RunSpec {
                 endpoint_id,
                 project_id: &project.id,
@@ -457,7 +512,7 @@ impl Control {
                 cache_mb: self.config.mem_mb(ep.max_cu) * 3 / 4,
                 pooler: self.config.pool_settings(cu),
             };
-            let ports = self.driver.run(&spec, if slow { RECOVERY_TIMEOUT } else { READY_TIMEOUT }).await?;
+            let ports = self.driver.docker("PostgreSQL")?.run(&spec, if slow { RECOVERY_TIMEOUT } else { READY_TIMEOUT }).await?;
             let port = ports.direct;
             if recover {
                 self.finish_recovery(port, &project.password, project.pg_version).await?;
@@ -474,6 +529,12 @@ impl Control {
         match result {
             Ok((ports, cu)) => {
                 let port = ports.direct;
+                if let Some(guard) = held {
+                    self.reside(&ep.project_id, endpoint_id, guard);
+                    if !self.runs(&ep.project_id) {
+                        return Err(ControlError::Elsewhere(format!("project {} moved to another node meanwhile; try again", ep.project_id)));
+                    }
+                }
                 self.store.set_endpoint_state(endpoint_id, EndpointState::Running, Some(ports))?;
                 self.store.set_endpoint_cu(endpoint_id, cu)?;
                 self.store.open_segment(endpoint_id, &ep.project_id, cu)?;
@@ -481,14 +542,17 @@ impl Control {
                 if ordinary {
                     self.starts.lock().unwrap().insert(endpoint_id.to_string(), started.elapsed());
                 }
-                tokio::spawn(self.clone().check_answers(endpoint_id.to_string(), self.config.image(project.pg_version), project.pg_version, port));
+                tokio::spawn(self.clone().check_answers(endpoint_id.to_string(), self.image(project.pg_version), project.pg_version, port));
                 info!(endpoint = endpoint_id, ms = started.elapsed().as_millis() as u64, "compute started");
                 Ok(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
             }
             Err(e) => {
                 warn!(endpoint = endpoint_id, error = %e, "compute failed to start");
                 let _ = self.driver.stop(endpoint_id).await;
-                self.store.set_endpoint_state(endpoint_id, EndpointState::Suspended, None)?;
+                // (Another node's by now, it may run there.)
+                if self.runs(&ep.project_id) {
+                    self.store.set_endpoint_state(endpoint_id, EndpointState::Suspended, None)?;
+                }
                 Err(e)
             }
         }
@@ -507,10 +571,27 @@ impl Control {
             // A clean shutdown streams its final WAL to the safekeeper before the socket closes.
             self.stop_receiver(&ep.branch_id).await;
         }
+        // (Another node's by now, it may run there.)
+        if !self.runs(&ep.project_id) {
+            return Ok(());
+        }
         self.store.set_endpoint_state(endpoint_id, EndpointState::Suspended, None)?;
         self.store.close_segment(endpoint_id)?;
         info!(endpoint = endpoint_id, "compute suspended");
         Ok(())
+    }
+
+    /// Stop every engine of this node, whole: it's going away.
+    pub async fn stop_engines(&self) {
+        let Some(engine) = self.driver.engine() else { return };
+        for ep in self.local_endpoints().unwrap_or_default() {
+            if engine.ports(&ep.id).is_some()
+                && let Err(e) = self.suspend(&ep.id).await
+            {
+                warn!(endpoint = %ep.id, error = %e, "stopping a compute failed");
+            }
+        }
+        engine.stop_all().await;
     }
 
     /// Live resize of a running compute (autoscaler and API): CPU and memory, no restart.
@@ -574,11 +655,11 @@ impl Control {
             return Err(ControlError::Invalid("name must be 1-64 characters".into()));
         }
         let pg_version = pg_version.unwrap_or(self.config.default_pg_version);
-        if !SUPPORTED_VERSIONS.contains(&pg_version) {
-            return Err(ControlError::Invalid(format!("pg_version must be one of {SUPPORTED_VERSIONS:?}")));
+        if !self.versions().contains(&pg_version) {
+            return Err(ControlError::Invalid(format!("pg_version must be one of {:?}", self.versions())));
         }
         let project = Project {
-            id: new_id("prj"),
+            id: self.new_project_id(),
             name: name.into(),
             pg_version,
             region: "local".into(),
@@ -695,6 +776,12 @@ impl Control {
             data_dir: None,
             app_password: None,
         };
+        if self.driver.engine().is_some() {
+            self.fork_branch(&parent, &parent_ep, &branch, at, schema_only).await?;
+            self.store.insert_branch(&branch)?;
+            self.insert_endpoint(project_id, &branch.id, READ_WRITE)?;
+            return Ok(branch);
+        }
         let dest = self.config.data_path(branch.dir_name());
         {
             let lock = self.lock(&parent_ep.id);
@@ -720,7 +807,7 @@ impl Control {
                 let _ = std::fs::remove_dir_all(&dest);
                 return Err(ControlError::Invalid("a structure-only branch can't be taken from a point in time".into()));
             }
-            if let Err(e) = self.driver.empty_offline(&dest, project.pg_version, &self.config.image(project.pg_version)).await {
+            if let Err(e) = self.driver.docker("A structure-only branch")?.empty_offline(&dest, project.pg_version, &self.config.image(project.pg_version)).await {
                 let _ = std::fs::remove_dir_all(&dest);
                 return Err(e.into());
             }
@@ -733,13 +820,14 @@ impl Control {
     /// A running parent's data into `dest`: a file-system copy under the backup API (shares
     /// blocks on XFS and btrfs), else `pg_basebackup`.
     pub(crate) async fn online_copy(&self, project: &Project, parent: &Branch, parent_ep: &str, dest: &std::path::Path) -> Result<()> {
-        match self.driver.online_clone(parent_ep, &project.password, &self.branch_path(parent), dest, project.pg_version).await {
+        let docker = self.driver.docker("A copy of a running compute")?;
+        match docker.online_clone(parent_ep, &project.password, &self.branch_path(parent), dest, project.pg_version).await {
             Ok(()) => Ok(()),
             Err(e) => {
                 tracing::warn!(error = %e, endpoint = parent_ep, "file-system branch copy failed; using pg_basebackup");
                 let _ = std::fs::remove_dir_all(dest);
                 let image = self.config.image(project.pg_version);
-                self.driver.basebackup(&project.id, parent_ep, &image, project.pg_version, &project.password, dest).await.map_err(Into::into)
+                docker.basebackup(&project.id, parent_ep, &image, project.pg_version, &project.password, dest).await.map_err(Into::into)
             }
         }
     }
@@ -773,6 +861,10 @@ impl Control {
         let _ = std::fs::remove_dir_all(self.branch_path(branch));
         let _ = std::fs::remove_dir_all(self.config.spool_dir(&branch.id));
         self.objects.delete_prefix(&pg_storage::objects::branch_prefix(&branch.id)).await?;
+        if self.driver.engine().is_some() {
+            self.objects.delete_prefix(&prefix(branch.dir_name())).await?;
+            self.sizes.lock().unwrap().remove(&branch.id);
+        }
         Ok(())
     }
 
@@ -783,6 +875,7 @@ impl Control {
         }
         self.store.delete_project(project_id)?;
         self.driver.drop_network(project_id).await;
+        self.retire(project_id);
         Ok(())
     }
 
@@ -810,22 +903,26 @@ impl Control {
         if !allow_private && (roll_net::literal_private_host(&url) || roll_net::private_ip(ip)) {
             return Err(ControlError::Invalid("a relay out goes to a public address, not a private one".into()));
         }
-        let addr = self.driver.open_egress(project_id, id, to).await?;
+        let addr = self.driver.docker("A subscription to another database")?.open_egress(project_id, id, to).await?;
         Ok(Egress { host: crate::compute::egress_name(id), addr })
     }
 
     /// The relay [`Self::open_egress`] made for `id`, removed (none is fine).
     pub async fn close_egress(&self, id: &str) -> Result<()> {
-        Ok(self.driver.close_egress(id).await?)
+        match &self.driver {
+            Driver::Docker(d) => Ok(d.close_egress(id).await?),
+            Driver::Engine(_) => Ok(()),
+        }
     }
 
     /// Every relay of this daemon's whose id `keep` doesn't say is still in use, removed (at
     /// start: what a process that ended left). How many.
     pub async fn sweep_egress(&self, keep: &(dyn Fn(&str) -> bool + Send + Sync)) -> Result<usize> {
+        let Driver::Docker(docker) = &self.driver else { return Ok(0) };
         let mut removed = 0;
-        for id in self.driver.egresses().await? {
+        for id in docker.egresses().await? {
             if !keep(&id) {
-                self.driver.close_egress(&id).await?;
+                docker.close_egress(&id).await?;
                 removed += 1;
             }
         }
@@ -838,6 +935,7 @@ impl Control {
     /// keeps serving while the primary sleeps, and catches up from object storage.
     pub async fn create_replica(&self, project_id: &str, branch_key: &str) -> Result<Endpoint> {
         let branch = self.branch_in(project_id, branch_key)?;
+        self.driver.docker("A read replica")?;
         if self.store.bases(&branch.id)?.is_empty() {
             return Err(ControlError::Conflict(
                 "this branch has no history in object storage yet; start its primary once and try again".into(),
@@ -910,6 +1008,18 @@ impl Control {
 
     #[allow(clippy::too_many_arguments)]
     async fn query_session(self: &Arc<Self>, endpoint_id: &str, first: Option<&str>, sql: &str, as_: SqlAs, app: &str, db: &str, bound: Option<Bound>) -> Result<QueryOutput> {
+        let ep = self.endpoint_or_404(endpoint_id)?;
+        let project = self.project_or_404(&ep.project_id)?;
+        if !self.runs(&project.id) {
+            let q = crate::cluster::Sql { endpoint: ep.id, first: first.map(Into::into), sql: sql.into(), as_, app: app.into(), db: db.into(), bound };
+            return self.query_on_owner(&project.id, q).await;
+        }
+        self.query_here(endpoint_id, first, sql, as_, app, db, bound).await
+    }
+
+    /// [`Control::query_session`] on this node, which has the project or takes it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn query_here(self: &Arc<Self>, endpoint_id: &str, first: Option<&str>, sql: &str, as_: SqlAs, app: &str, db: &str, bound: Option<Bound>) -> Result<QueryOutput> {
         let ep = self.endpoint_or_404(endpoint_id)?;
         let project = self.project_or_404(&ep.project_id)?;
         let addr = self.ensure_running(endpoint_id).await?;
@@ -1088,10 +1198,13 @@ ORDER BY pg_catalog.cardinality(pg_catalog.pg_blocking_pids(a.pid)) DESC, a.xact
         if self.store.is_decoy_role(project_id, role)? {
             return Err(ControlError::Conflict(format!("{role} is a decoy already")));
         }
+        if self.driver.engine().is_some() {
+            return Err(ControlError::Invalid("decoy roles aren't available on roll's engine yet".into()));
+        }
         let ep = self.root_endpoint(project_id)?;
         // Its compute is up for the role anyway: what its image answers is known before any login.
         let port = self.ensure_running(&ep.id).await?.port();
-        if self.answers(&self.config.image(pg_version), pg_version, Some((&ep.id, port))).await.is_none() {
+        if self.answers(&self.image(pg_version), pg_version, Some((&ep.id, port))).await.is_none() {
             return Err(ControlError::Invalid("roll can't answer a decoy role's logins as this database's Postgres image does, so one here could be told from a missing role".into()));
         }
         // First in Postgres: this fails for a role that exists, which must never become a decoy.
@@ -1149,7 +1262,7 @@ ORDER BY pg_catalog.cardinality(pg_catalog.pg_blocking_pids(a.pid)) DESC, a.xact
             return answers;
         }
         let learned = match running {
-            Some((endpoint, port)) => match self.driver.image_id(&container_name(endpoint)).await {
+            Some((endpoint, port)) => match self.driver.image_id(endpoint).await {
                 Ok(id) => self.learn_at(image, &id, pg_version, port).await,
                 Err(e) => Err(e),
             },
@@ -1225,12 +1338,13 @@ ORDER BY pg_catalog.cardinality(pg_catalog.pg_blocking_pids(a.pid)) DESC, a.xact
     /// After `endpoint`'s compute started on `image`: learn what it answers, unless that's known
     /// for the image it runs (a reference by digest can't move; a tag can).
     async fn check_answers(self: Arc<Self>, endpoint: String, image: String, pg_version: u32, port: u16) {
-        if image.contains("@sha256:") && self.cached(&image).is_some() {
+        // (No decoy roles on roll's engine yet.)
+        if self.driver.engine().is_some() || (image.contains("@sha256:") && self.cached(&image).is_some()) {
             return;
         }
         let _held = self.learning_lock(&image).lock_owned().await;
         let learned = async {
-            let id = self.driver.image_id(&container_name(&endpoint)).await?;
+            let id = self.driver.image_id(&endpoint).await?;
             if self.cached(&image).is_some() && self.known.lock().unwrap().get(&image).is_some_and(|k| k.image_id == id) {
                 return Ok(None);
             }
@@ -1263,8 +1377,8 @@ ORDER BY pg_catalog.cardinality(pg_catalog.pg_blocking_pids(a.pid)) DESC, a.xact
         // A network of its own, gone with it.
         let spec = RunSpec { endpoint_id: &id, project_id: &id, image: image.into(), pg_version, data_dir: &dir, password: &password, cpus: 0.5, mem_mb: 256, shared_buffers_mb: 32, cache_mb: 64, pooler: None };
         let learned = async {
-            let port = self.driver.run(&spec, READY_TIMEOUT).await?.direct;
-            let image_id = self.driver.image_id(&container_name(&id)).await?;
+            let port = self.driver.docker("Learning from a compute of its own")?.run(&spec, READY_TIMEOUT).await?.direct;
+            let image_id = self.driver.image_id(&id).await?;
             self.learn_at(image, &image_id, pg_version, port).await
         }
         .await;
@@ -1387,7 +1501,7 @@ fn decoy_name_ok(role: &str) -> bool {
 
 /// One query's messages: as the owner, or (`read_only`) as a role made for it and dropped after.
 /// Who SQL on an endpoint runs as ([`Control::query`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SqlAs {
     /// A role made for the query whose one membership is `roll_reader` ([`crate::roles::READER_SQL`]:
     /// `USAGE` on the app's schemas, `SELECT` on what the database's owners own there), running
@@ -1490,7 +1604,7 @@ async fn run_as_app(addr: SocketAddr, role: &str, password: &str, sql: &str, app
 }
 
 /// How much of an answer [`Control::query_bounded`] keeps, and for how long its SQL may run.
-#[derive(Clone, Copy, Debug, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Bound {
     /// Rows kept, across its statements.
@@ -1866,7 +1980,7 @@ fn pg_error_text(e: &tokio_postgres::Error) -> String {
     }
 }
 
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct QueryResult {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<Option<String>>>,
@@ -1875,7 +1989,7 @@ pub struct QueryResult {
 
 /// What SQL on an endpoint answered ([`Control::query_tagged`]): each statement's result, and
 /// what roll did to the database before it ran.
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct QueryOutput {
     pub results: Vec<QueryResult>,
     pub notices: Vec<String>,
@@ -1890,6 +2004,14 @@ pub struct QueryOutput {
 pub struct ProxyRouter(pub Arc<Control>);
 
 impl Router for ProxyRouter {
+    async fn locate(&self, endpoint: &str, host: &str, peer: Option<SocketAddr>, spliced: bool) -> pg_proxy::Located {
+        self.0.locate(endpoint, host, peer, spliced).await
+    }
+
+    async fn others(&self) -> Vec<Box<dyn pg_proxy::Io>> {
+        self.0.others().await
+    }
+
     async fn wake(&self, endpoint: &str, path: Path) -> std::result::Result<SocketAddr, RouteError> {
         let woken = match path {
             Path::Direct => self.0.ensure_running(endpoint).await.map(Some),

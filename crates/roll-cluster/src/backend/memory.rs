@@ -155,7 +155,7 @@ impl Backend for Memory {
         let basis = clock::now();
         let mut tb = self.store.0.lock();
         if tb.nodes.get(&id).is_none_or(|n| n.incarnation != inc) {
-            return Ok(Confirmed { leases: Vec::new(), basis, taken_over: 0 });
+            return Ok(Confirmed { leases: Vec::new(), basis, taken_over: 0, unheld: Vec::new() });
         }
         let now = clock::now();
         let mut leases = Vec::new();
@@ -163,7 +163,7 @@ impl Backend for Memory {
             l.expires_at = now + t.lease_ttl;
             leases.push((k.clone(), l.epoch));
         }
-        Ok(Confirmed { leases, basis, taken_over: 0 })
+        Ok(Confirmed { leases, basis, taken_over: 0, unheld: Vec::new() })
     }
 
     fn acquire(&self, keys: &[String]) -> Result<Confirmed> {
@@ -171,15 +171,16 @@ impl Backend for Memory {
         let basis = clock::now();
         let mut tb = self.store.0.lock();
         if tb.nodes.get(&id).is_none_or(|n| n.incarnation != inc) {
-            return Ok(Confirmed { leases: Vec::new(), basis, taken_over: 0 });
+            return Ok(Confirmed { leases: Vec::new(), basis, taken_over: 0, unheld: Vec::new() });
         }
         let now = clock::now();
-        let (mut leases, mut taken_over) = (Vec::new(), 0);
+        let (mut leases, mut unheld, mut taken_over) = (Vec::new(), Vec::new(), 0);
         for k in keys {
             match tb.leases.get_mut(k) {
                 None => {
                     tb.leases.insert(k.clone(), MemLease { node: id.clone(), epoch: 1, expires_at: now + t.lease_ttl, released: false });
                     leases.push((k.clone(), 1));
+                    unheld.push(k.clone());
                 }
                 Some(l) if l.node == id || l.expires_at <= now => {
                     if l.node != id {
@@ -194,7 +195,7 @@ impl Backend for Memory {
                 Some(_) => {}
             }
         }
-        Ok(Confirmed { leases, basis, taken_over })
+        Ok(Confirmed { leases, basis, taken_over, unheld })
     }
 
     fn release(&self, leases: &[(String, i64)]) -> Result<()> {

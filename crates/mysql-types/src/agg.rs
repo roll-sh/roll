@@ -362,7 +362,7 @@ impl State {
             return Err(Error::new(1301, format!("Result of json_binary::serialize() was larger than max_allowed_packet ({}) - truncated", env.max_allowed_packet)));
         }
         let held = env.work.take(size)?;
-        Ok(Value::Json(Arc::new(Doc::new(make(), held))))
+        Ok(Value::Json(Arc::new(Doc::new(make(), held)?)))
     }
 
     /// Bytes it holds, about: what a query's memory limit counts.

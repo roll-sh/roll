@@ -17,6 +17,8 @@ export interface ServerlessDb {
   parent_at_ms: number | null;
   /** How far back it can be restored or branched, 0 to 30. */
   history_days: number;
+  /** How far back it goes now, if less: its account stores as much with history as its plan gives. */
+  history_ms?: number | null;
   /** Only its project's admins change it. */
   protected: boolean;
   /** Its data when it was last used. */
@@ -31,6 +33,8 @@ export interface ServerlessDb {
 export interface ServerlessDetail {
   /** Null: its history couldn't be read just now. */
   restorable_from_ms: number | null;
+  /** When its history gets shorter, and to what: its account stores too much with it. */
+  shorter?: { from_ms: number; history_ms: number } | null;
   branches: number;
 }
 export interface ServerlessPricing {
@@ -61,7 +65,7 @@ export interface ServerlessUsage {
   /** Null while there are no prices. */
   cost: { storage_usd: number; rows_read_usd: number; rows_written_usd: number; total_usd: number } | null;
   /** What the account that pays for it has of this product, and may have. Null: nothing limits it. */
-  account: { plan: string; databases: number; max_databases: number; stored_bytes: number; max_stored_bytes: number } | null;
+  account: { plan: string; databases: number; max_databases: number; stored_bytes: number; max_stored_bytes: number; /** With all history and the trash: past `max` nothing new is made, past `stops_at` nothing is written. */ all_bytes: number; max_all_bytes: number; stops_at_bytes: number; /** It is past that and may write until then: its plan was a larger one. */ stops_from_ms: number | null } | null;
 }
 export interface Restored<Db> {
   database: Db;

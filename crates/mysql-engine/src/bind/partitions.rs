@@ -121,7 +121,7 @@ impl Binder<'_> {
         names.iter().map(|n| {
             let at = t.columns.iter().position(|c| !n.is_empty() && same_name(&c.name, n));
             let at = at.ok_or_else(|| error(1488, "Field in list of fields for partition function not found in table"))?;
-            Ok(self.at((0, at)))
+            self.at((0, at))
         }).collect()
     }
 

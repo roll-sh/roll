@@ -27,7 +27,7 @@
 
 use super::{Gateway, URL_MAX, blocking, clip};
 use axum::http::{Extensions, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use axum::Json;
 use roll_access::upstreams::{self, HookAudit, Upstream};
 use roll_auth::sensitive::At;
@@ -349,12 +349,12 @@ impl Gateway {
             Ok(reason) => {
                 let reason = (!reason.is_empty()).then(|| json!({ "upstream_text": reason, "outside": true }));
                 let body = json!({ "error": format!("{}'s hook refused this call of its {} {}, {what}", c.up.name, c.kind, c.name), "code": "hook_denied", "refused": "hook", "phase": phase.as_str(), "reason": reason });
-                (StatusCode::FORBIDDEN, (StatusCode::FORBIDDEN, Json(body)).into_response())
+                (StatusCode::FORBIDDEN, super::ended("hook_denied", (StatusCode::FORBIDDEN, Json(body))))
             }
             Err(why) => {
                 tracing::warn!(upstream = %c.up.id, phase = phase.as_str(), "an upstream MCP server's hook failed: {why}");
                 let body = json!({ "error": format!("{}'s hook failed on this call of its {} {} ({why}), {what}", c.up.name, c.kind, c.name), "code": "hook_failed", "refused": "hook", "phase": phase.as_str() });
-                (StatusCode::BAD_GATEWAY, (StatusCode::BAD_GATEWAY, Json(body)).into_response())
+                (StatusCode::BAD_GATEWAY, super::ended("hook_failed", (StatusCode::BAD_GATEWAY, Json(body))))
             }
         };
         let (outcome, why) = match &said {

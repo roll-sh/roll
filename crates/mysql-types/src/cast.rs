@@ -525,7 +525,7 @@ fn read_time(v: &Value, t: &Type, env: &Env) -> Option<(Time, bool)> {
 
 /// An SQL value as a JSON scalar (no parsing: a text is a JSON string).
 pub fn to_json_scalar(v: &Value, t: &Type, env: &mut Env) -> Result<Arc<Doc>> {
-    Ok(Arc::new(Doc::from(match v {
+    Ok(Arc::new(Doc::try_from(match v {
         Value::Null => Json::Null,
         // TRUE and FALSE, and what a condition gives.
         Value::Int(n) if t.kind == Kind::BigInt && t.length == 1 => Json::Bool(*n != 0),
@@ -550,9 +550,9 @@ pub fn to_json_scalar(v: &Value, t: &Type, env: &mut Env) -> Result<Arc<Doc>> {
         Value::Bytes(b) => {
             let held = env.work.take(b.len())?;
             let s = Json::string(&*in_utf8(b, t.charset(), env)?);
-            return Ok(Arc::new(Doc::new(s, held)));
+            return Ok(Arc::new(Doc::new(s, held)?));
         }
-    })))
+    })?))
 }
 
 /// The protocol's number of a binary string type.
@@ -603,9 +603,10 @@ pub fn text_type(bytes: u32, c: Collation) -> Type {
     Type::string(kind, length, c)
 }
 
-/// `CAST(v AS to)`, and the conversion of results that must be of one type. NULL stays.
+/// `CAST(v AS to)`, and the conversion of results that must be of one type. NULL stays. (Its errors name no column, as
+/// those of one inside an expression do.)
 pub fn cast(v: &Value, from: &Type, to: &Type, env: &mut Env) -> Result<Value> {
-    cast_as(v, from, to, "cast", env)
+    cast_as(v, from, to, "(null)", env)
 }
 
 /// [`cast`]; `what` is the expression, for messages that name it.
@@ -668,7 +669,7 @@ pub fn cast_as(v: &Value, from: &Type, to: &Type, what: &str, env: &mut Env) -> 
             if r.fits(to.length, to.scale) && !(to.unsigned && r.is_negative()) {
                 Value::Decimal(r)
             } else {
-                env.strict(1264, format!("Out of range value for column '{what}' at row {}", env.row))?;
+                env.strict(1264, format!("Out of range value for column '{what}' at row 1"))?;
                 Value::Decimal(clamp_decimal(&r, to))
             }
         }
@@ -995,8 +996,9 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
                 _ => "datetime",
             };
             let zero = |to: &Type| if to.kind == Kind::Timestamp { Value::Timestamp(0) } else { Value::DateTime(DateTime::ZERO) };
+            let strict = env.writing && env.mode.strict;
             let bad = |env: &mut Env| -> Result<()> {
-                if !(env.writing && env.mode.strict) {
+                if !strict {
                     // Something like a date is out of range; anything else is cut off.
                     let like = match v {
                         Value::Bytes(b) => temporal::parse_datetime(&ascii(b, from)).is_some(),
@@ -1023,16 +1025,19 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
                 return Ok(zero(to));
             };
             if truncated {
-                cut(env)?;
+                if strict { bad(env)? } else { cut(env)? }
             }
             if to.kind == Kind::Date {
                 // 23:59:59.9 is the next day.
                 let whole = d.round(0, env.mode.time_truncate_fractional).unwrap_or(d);
-                if from.is_temporal() && from.kind != Kind::Time && d.time_part() != 0 {
-                    let m = format!("Incorrect date value: '{}' {}", whole.text(0), at(env));
-                    env.warnings.push(Level::Note, 1292, m);
-                } else if d.time_part() != 0 && !matches!(v, Value::Time(_)) {
-                    note(env);
+                if whole.time_part() != 0 && !matches!(v, Value::Time(_)) {
+                    if strict {
+                        let text = if from.is_temporal() { whole.text(0) } else { shown(&to_text(v, from, env), from) };
+                        let m = format!("Incorrect date value: '{text}' {}", at(env));
+                        env.warnings.push(Level::Note, 1292, m);
+                    } else if !truncated {
+                        note(env);
+                    }
                 }
                 return Ok(Value::DateTime(whole.date_part()));
             }

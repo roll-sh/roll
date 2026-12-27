@@ -17,6 +17,7 @@
 pub mod movfn;
 pub mod values;
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::error::{AggError, Result};
@@ -759,81 +760,124 @@ fn validate_pipeline(p: &PipelineDef, siblings: &[Arc<AggDef>], parent: Option<&
     }
 }
 
+/// A level's aggregations and pipelines by name.
+struct Level<'a> {
+    aggs: HashMap<&'a str, &'a AggDef>,
+    pipelines: HashMap<&'a str, usize>,
+}
+
+impl<'a> Level<'a> {
+    fn of(aggs: &'a [Arc<AggDef>], pipelines: &'a [Arc<PipelineDef>]) -> Level<'a> {
+        // The first of a name counts.
+        Level {
+            aggs: aggs.iter().rev().map(|a| (a.name.as_str(), &**a)).collect(),
+            pipelines: pipelines.iter().enumerate().rev().map(|(i, p)| (p.name.as_str(), i)).collect(),
+        }
+    }
+}
+
 /// `resolvePipelineAggregatorOrder`: dependency order of a level's pipelines.
 pub fn resolve_order(aggs: &[Arc<AggDef>], pipelines: &[Arc<PipelineDef>]) -> std::result::Result<Vec<Arc<PipelineDef>>, String> {
-    let mut ordered: Vec<Arc<PipelineDef>> = Vec::new();
-    let mut unmarked: Vec<Arc<PipelineDef>> = pipelines.to_vec();
-    let mut temp: Vec<String> = Vec::new();
-    while let Some(first) = unmarked.first().cloned() {
-        visit(&first, aggs, pipelines, &mut ordered, &mut unmarked, &mut temp)?;
+    if pipelines.is_empty() {
+        return Ok(Vec::new());
+    }
+    let level = Level::of(aggs, pipelines);
+    // What's below the aggregations that paths go through.
+    let mut below = HashMap::new();
+    let mut ordered = Vec::with_capacity(pipelines.len());
+    let mut done = vec![false; pipelines.len()];
+    // The pipelines waiting for the one they read, each with the paths it has left, and their names.
+    let mut waiting = Vec::new();
+    let mut names = HashSet::new();
+    for first in 0..pipelines.len() {
+        let mut next = Some(first);
+        loop {
+            if let Some(i) = next {
+                let p = &pipelines[i];
+                if names.contains(p.name.as_str()) {
+                    return Err(format!("Cyclical dependency found with pipeline aggregator [{}]", p.name));
+                }
+                if !done[i] {
+                    names.insert(p.name.as_str());
+                    waiting.push((i, p.kind.buckets_paths().into_iter()));
+                }
+            }
+            let Some((i, paths)) = waiting.last_mut() else { break };
+            let p = &pipelines[*i];
+            next = match paths.next() {
+                Some(path) => pipeline_read(&path, &level, &mut below)?,
+                None => {
+                    done[*i] = true;
+                    names.remove(p.name.as_str());
+                    ordered.push(p.clone());
+                    waiting.pop();
+                    None
+                }
+            };
+        }
     }
     Ok(ordered)
 }
 
-fn visit(
-    p: &Arc<PipelineDef>,
-    aggs: &[Arc<AggDef>],
-    pipelines: &[Arc<PipelineDef>],
-    ordered: &mut Vec<Arc<PipelineDef>>,
-    unmarked: &mut Vec<Arc<PipelineDef>>,
-    temp: &mut Vec<String>,
-) -> std::result::Result<(), String> {
-    if temp.contains(&p.name) {
-        return Err(format!("Cyclical dependency found with pipeline aggregator [{}]", p.name));
+/// Which of a level's pipelines the `buckets_path` `bp` reads (`None`: an aggregation, or the
+/// bucket itself).
+fn pipeline_read<'a>(bp: &str, level: &Level<'a>, below: &mut HashMap<*const AggDef, Level<'a>>) -> std::result::Result<Option<usize>, String> {
+    // A malformed path fails the request's validation ("Invalid path element [.] in path
+    // [.]", "Invalid path []"), as `AggregationPath.parse` does here in Elasticsearch.
+    let path = AggPath::parse(bp).map_err(|e| e.reason)?;
+    let Some(first) = path.elements.first() else { return Ok(None) };
+    if bp == "_count" || bp == "_key" {
+        return Ok(None);
     }
-    if !unmarked.iter().any(|u| Arc::ptr_eq(u, p)) {
-        return Ok(());
-    }
-    temp.push(p.name.clone());
-    for bp in p.kind.buckets_paths() {
-        // A malformed path fails the request's validation ("Invalid path element [.] in path
-        // [.]", "Invalid path []"), as `AggregationPath.parse` does here in Elasticsearch.
-        let path = AggPath::parse(&bp).map_err(|e| e.reason)?;
-        let Some(first) = path.elements.first() else { continue };
-        if bp == "_count" || bp == "_key" {
+    let Some(&(mut agg)) = level.aggs.get(first.name.as_str()) else {
+        return match level.pipelines.get(first.name.as_str()) {
+            Some(&i) => Ok(Some(i)),
+            None => Err(format!("No aggregation found for path [{bp}]")),
+        };
+    };
+    for i in 1..path.elements.len() {
+        let el = &path.elements[i];
+        let last = i == path.elements.len() - 1;
+        if last && (el.name.eq_ignore_ascii_case("_key") || el.name == "_count") {
+            break;
+        }
+        let subs = below.entry(std::ptr::from_ref(agg)).or_insert_with(|| Level::of(&agg.subs, &agg.pipelines));
+        if let Some(&sub) = subs.aggs.get(el.name.as_str()) {
+            agg = sub;
             continue;
         }
-        if let Some(mut agg) = aggs.iter().find(|a| a.name == first.name).cloned() {
-            for i in 1..path.elements.len() {
-                let el = &path.elements[i];
-                let last = i == path.elements.len() - 1;
-                if last && (el.name.eq_ignore_ascii_case("_key") || el.name == "_count") {
-                    break;
-                }
-                if let Some(sub) = agg.subs.iter().find(|s| s.name == el.name) {
-                    agg = sub.clone();
-                    continue;
-                }
-                if last && agg.pipelines.iter().any(|sp| sp.name == el.name) {
-                    continue;
-                }
-                temp.retain(|n| n != &p.name);
-                return Err(format!("No aggregation [{}] found for path [{bp}]", el.name));
-            }
+        if last && subs.pipelines.contains_key(el.name.as_str()) {
             continue;
         }
-        match pipelines.iter().find(|x| x.name == first.name) {
-            Some(dep) => visit(dep, aggs, pipelines, ordered, unmarked, temp)?,
-            None => return Err(format!("No aggregation found for path [{bp}]")),
-        }
+        return Err(format!("No aggregation [{}] found for path [{bp}]", el.name));
     }
-    unmarked.retain(|u| !Arc::ptr_eq(u, p));
-    temp.retain(|n| n != &p.name);
-    ordered.push(p.clone());
-    Ok(())
+    Ok(None)
+}
+
+/// Finds results' definitions by name. Results come in their definitions' order, so each is
+/// looked for on from the last one's.
+struct Defs<'a>(&'a [Arc<AggDef>], usize);
+
+impl<'a> Defs<'a> {
+    fn of(&mut self, name: &str) -> Option<&'a AggDef> {
+        let i = (self.1..self.0.len()).chain(0..self.1).find(|&i| *self.0[i].name == *name)?;
+        self.1 = i + 1;
+        Some(&self.0[i])
+    }
 }
 
 /// Applies pipelines to the top level of a final reduce.
 pub fn apply_top(aggs: &mut Aggs, defs: &[Arc<AggDef>], pipelines: &[Arc<PipelineDef>], ctx: &mut ReduceCtx<'_>) -> Result<()> {
+    let mut found = Defs(defs, 0);
     for agg in aggs.list.iter_mut() {
-        if let Some(def) = defs.iter().find(|d| d.name == agg.name) {
+        if let Some(def) = found.of(&agg.name) {
             reduce_pipelines(agg, def, ctx)?;
         }
     }
     let ordered = resolve_order(defs, pipelines).map_err(AggError::illegal_argument)?;
     for p in ordered {
         let v = sibling_reduce(&p, aggs, ctx)?;
-        aggs.list.push(Agg { name: p.name.clone(), meta: p.meta.clone(), value: v });
+        aggs.list.push(made(&p, v, ctx)?);
     }
     Ok(())
 }
@@ -846,6 +890,7 @@ fn reduce_pipelines(agg: &mut Agg, def: &AggDef, ctx: &mut ReduceCtx<'_>) -> Res
     // computed, failures included, and then lost. Only bucket_selector and bucket_sort, which
     // rebuild the bucket list instead, take effect.
     if matches!(agg.value, AggValue::IpPrefix(_)) {
+        ctx.hold(agg.value.ram_bytes())?;
         let mut scratch = agg.clone();
         reduce_pipelines_inner(&mut scratch, def, ctx, true)?;
         return reduce_pipelines_inner(agg, def, ctx, false);
@@ -860,15 +905,17 @@ fn reduce_pipelines_inner(agg: &mut Agg, def: &AggDef, ctx: &mut ReduceCtx<'_>, 
         if let Some(m) = agg.value.multi_mut() {
             for i in 0..m.len() {
                 let bucket_aggs = m.aggs_mut(i);
+                let mut found = Defs(&def.subs, 0);
                 for sub in bucket_aggs.list.iter_mut() {
-                    if let Some(sd) = def.subs.iter().find(|d| d.name == sub.name) {
+                    if let Some(sd) = found.of(&sub.name) {
                         reduce_pipelines(sub, sd, ctx)?;
                     }
                 }
             }
         } else if let Some(a) = agg.value.single_aggs_mut() {
+            let mut found = Defs(&def.subs, 0);
             for sub in a.list.iter_mut() {
-                if let Some(sd) = def.subs.iter().find(|d| d.name == sub.name) {
+                if let Some(sd) = found.of(&sub.name) {
                     reduce_pipelines(sub, sd, ctx)?;
                 }
             }
@@ -887,11 +934,11 @@ fn reduce_pipelines_inner(agg: &mut Agg, def: &AggDef, ctx: &mut ReduceCtx<'_>, 
             if let Some(m) = agg.value.multi_mut() {
                 for i in 0..m.len() {
                     let v = sibling_reduce(&p, m.aggs(i), ctx)?;
-                    m.aggs_mut(i).list.push(Agg { name: p.name.clone(), meta: p.meta.clone(), value: v });
+                    m.aggs_mut(i).list.push(made(&p, v, ctx)?);
                 }
             } else if let Some(a) = agg.value.single_aggs_mut() {
                 let v = sibling_reduce(&p, a, ctx)?;
-                a.list.push(Agg { name: p.name.clone(), meta: p.meta.clone(), value: v });
+                a.list.push(made(&p, v, ctx)?);
             }
         } else {
             parent_reduce(&p, agg, ctx)?;
@@ -976,7 +1023,7 @@ fn sibling_reduce(p: &PipelineDef, aggs: &Aggs, ctx: &mut ReduceCtx<'_>) -> Resu
     let els = &parsed.elements;
     let mut collector = MetricCollector::new(kind.clone());
     for a in &aggs.list {
-        if a.name != els[0].name {
+        if *a.name != *els[0].name {
             continue;
         }
         let mut idx = 0usize;
@@ -1161,8 +1208,15 @@ fn derivative_units(unit: &str) -> Result<f64> {
     Ok(crate::rounding::parse_time_value_millis(unit, "DerivativePipelineAggregationBuilder.unit")? as f64)
 }
 
-fn push_value(m: &mut dyn MultiBuckets, i: usize, p: &PipelineDef, v: AggValue) {
-    m.aggs_mut(i).list.push(Agg { name: p.name.clone(), meta: p.meta.clone(), value: v });
+/// The result `v` of `p`, charged: no shard sent it.
+fn made(p: &PipelineDef, v: AggValue, ctx: &mut ReduceCtx<'_>) -> Result<Agg> {
+    ctx.hold(std::mem::size_of::<Agg>() + v.ram_bytes())?;
+    Ok(Agg { name: p.shared_name.clone(), meta: p.meta.clone(), value: v })
+}
+
+fn push_value(m: &mut dyn MultiBuckets, i: usize, p: &PipelineDef, v: AggValue, ctx: &mut ReduceCtx<'_>) -> Result<()> {
+    m.aggs_mut(i).list.push(made(p, v, ctx)?);
+    Ok(())
 }
 
 /// Applies a parent pipeline to the multi-bucket aggregation it is declared in.
@@ -1208,7 +1262,7 @@ fn parent_reduce(p: &PipelineDef, agg: &mut Agg, ctx: &mut ReduceCtx<'_>) -> Res
                 {
                     sum += v;
                 }
-                push_value(m, i, p, AggValue::SimpleValue(Box::new(SimpleValue { value: sum, format: format.clone() })));
+                push_value(m, i, p, AggValue::SimpleValue(Box::new(SimpleValue { value: sum, format: format.clone() })), ctx)?;
             }
         }
         PipelineKind::Derivative { paths, gap, format, unit } => {
@@ -1227,7 +1281,7 @@ fn parent_reduce(p: &PipelineDef, agg: &mut Agg, ctx: &mut ReduceCtx<'_>) -> Res
                         Some(u) => (key - lk) / u,
                         None => -1.0,
                     };
-                    push_value(m, i, p, AggValue::Derivative(Box::new(Derivative { value: gradient, normalization_factor: x_diff, format: format.clone() })));
+                    push_value(m, i, p, AggValue::Derivative(Box::new(Derivative { value: gradient, normalization_factor: x_diff, format: format.clone() })), ctx)?;
                 }
                 last = Some((key, v));
             }
@@ -1243,7 +1297,7 @@ fn parent_reduce(p: &PipelineDef, agg: &mut Agg, ctx: &mut ReduceCtx<'_>) -> Res
                 let v = resolve_bucket_value(m, &agg_name, i, &path, Some(*gap))?.unwrap_or(f64::NAN);
                 let lag_value = if i < lag { f64::NAN } else { window.front().copied().unwrap_or(f64::NAN) };
                 if !v.is_nan() && !lag_value.is_nan() {
-                    push_value(m, i, p, AggValue::SimpleValue(Box::new(SimpleValue { value: v - lag_value, format: format.clone() })));
+                    push_value(m, i, p, AggValue::SimpleValue(Box::new(SimpleValue { value: v - lag_value, format: format.clone() })), ctx)?;
                 }
                 window.push_back(v);
                 if window.len() > lag {
@@ -1277,7 +1331,7 @@ fn parent_reduce(p: &PipelineDef, agg: &mut Agg, ctx: &mut ReduceCtx<'_>) -> Res
                     (None, Some(h)) => h.run(win, &script.params)?,
                     _ => f64::NAN,
                 };
-                push_value(m, i, p, AggValue::SimpleValue(Box::new(SimpleValue { value: result, format: format.clone() })));
+                push_value(m, i, p, AggValue::SimpleValue(Box::new(SimpleValue { value: result, format: format.clone() })), ctx)?;
                 index += 1;
             }
         }
@@ -1300,7 +1354,7 @@ fn parent_reduce(p: &PipelineDef, agg: &mut Agg, ctx: &mut ReduceCtx<'_>) -> Res
                     continue;
                 }
                 let merged = <crate::metrics::percentiles::Percentiles as crate::internal::Internal>::reduce(all[from..to].to_vec(), ctx)?;
-                push_value(m, i, p, AggValue::Percentiles(Box::new(merged)));
+                push_value(m, i, p, AggValue::Percentiles(Box::new(merged)), ctx)?;
             }
         }
         PipelineKind::CumulativeCardinality { path, format } => {
@@ -1314,7 +1368,7 @@ fn parent_reduce(p: &PipelineDef, agg: &mut Agg, ctx: &mut ReduceCtx<'_>) -> Res
                     h.merge(s);
                     cardinality = h.cardinality() as i64;
                 }
-                push_value(m, i, p, AggValue::SimpleLongValue(Box::new(SimpleLongValue { value: cardinality, format: format.clone() })));
+                push_value(m, i, p, AggValue::SimpleLongValue(Box::new(SimpleLongValue { value: cardinality, format: format.clone() })), ctx)?;
             }
         }
         PipelineKind::BucketScript { paths, script, gap, format } => {
@@ -1340,7 +1394,7 @@ fn parent_reduce(p: &PipelineDef, agg: &mut Agg, ctx: &mut ReduceCtx<'_>) -> Res
                     continue;
                 }
                 let value = r.as_f64().ok_or_else(|| AggError::illegal_argument("bucket_script must return a number"))?;
-                push_value(m, i, p, AggValue::SimpleValue(Box::new(SimpleValue { value, format: format.clone() })));
+                push_value(m, i, p, AggValue::SimpleValue(Box::new(SimpleValue { value, format: format.clone() })), ctx)?;
             }
         }
         PipelineKind::BucketSelector { paths, script, gap } => {
@@ -1455,7 +1509,7 @@ fn parent_reduce(p: &PipelineDef, agg: &mut Agg, ctx: &mut ReduceCtx<'_>) -> Res
             let f = normalizer(method, &values);
             for (i, &v) in values.iter().enumerate() {
                 let out = if v.is_nan() { f64::NAN } else { f(v) };
-                push_value(m, i, p, AggValue::SimpleValue(Box::new(SimpleValue { value: out, format: format.clone() })));
+                push_value(m, i, p, AggValue::SimpleValue(Box::new(SimpleValue { value: out, format: format.clone() })), ctx)?;
             }
         }
         PipelineKind::BucketMetric { .. } => {}
@@ -1564,4 +1618,31 @@ impl NativeSelector {
 /// Results that implement Elasticsearch's `HistogramFactory`.
 fn is_histogram_like(v: &AggValue) -> bool {
     matches!(v, AggValue::Histogram(_) | AggValue::DateHistogram(_) | AggValue::AutoDateHistogram(_) | AggValue::VariableWidthHistogram(_))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_order;
+
+    fn order(aggs: serde_json::Value) -> Result<Vec<String>, String> {
+        let r = crate::parse_value(&aggs).unwrap();
+        resolve_order(&r.aggs, &r.pipelines).map(|o| o.iter().map(|p| p.name.clone()).collect())
+    }
+
+    #[test]
+    fn a_pipeline_comes_after_the_ones_it_reads() {
+        let max = |path: &str| serde_json::json!({ "max_bucket": { "buckets_path": path } });
+        let days = serde_json::json!({ "terms": { "field": "day" }, "aggs": { "sales": { "sum": { "field": "price" } } } });
+        assert_eq!(
+            order(serde_json::json!({ "a": max("b"), "days": days, "b": max("c"), "c": max("days>sales"), "d": max("b"), "e": max("days>_count") })),
+            Ok(["c", "b", "a", "d", "e"].map(String::from).to_vec())
+        );
+        assert_eq!(
+            order(serde_json::json!({ "a": max("b"), "b": max("c"), "c": max("a") })),
+            Err("Cyclical dependency found with pipeline aggregator [a]".into())
+        );
+        assert_eq!(order(serde_json::json!({ "a": max("a") })), Err("Cyclical dependency found with pipeline aggregator [a]".into()));
+        assert_eq!(order(serde_json::json!({ "a": max("b"), "b": max("x") })), Err("No aggregation found for path [x]".into()));
+        assert_eq!(order(serde_json::json!({ "days": days, "a": max("days>x") })), Err("No aggregation [x] found for path [days>x]".into()));
+    }
 }

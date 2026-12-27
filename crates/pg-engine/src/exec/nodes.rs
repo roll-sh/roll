@@ -64,7 +64,12 @@ pub fn open(plan: &Arc<Plan>, ctx: &ExecCtx) -> Result<BoxNode> {
     {
         need = ctx.logical_need.take();
     }
-    let mut node = crate::stack::guard(|| open_node(plan, need.as_deref(), ctx))?;
+    let kept = if ctx.reruns.get() { super::kept::node(plan, need.as_deref(), ctx) } else { None };
+    #[cfg_attr(not(debug_assertions), allow(unused_mut))]
+    let mut node = match kept {
+        Some(k) => k,
+        None => crate::stack::guard(|| open_node(plan, need.as_deref(), ctx))?,
+    };
     #[cfg(debug_assertions)]
     {
         node = super::widths::Width::wrap(node, plan, need, ctx);
@@ -147,6 +152,48 @@ fn narrow_agg(plan: &Plan, ctx: &ExecCtx) -> Option<Arc<Plan>> {
         input: Arc::new(Plan::Project { input: below.clone(), exprs: keep.iter().map(|&i| exprs[i].clone()).collect() }),
         groups: groups.iter().map(re).collect(),
         sets: None,
+        aggs,
+    }))
+}
+
+/// An Aggregate with a volatile grouping key: the same one over a projection that computes
+/// the key, once for each row (as the target list below PostgreSQL's Aggregate and its Sort
+/// does), its keys and the equal expressions in its aggregates read as that column. Else the
+/// key was computed again for each grouping set, after a sort by it, and in `sum(k)` over
+/// `GROUP BY k`. None: no such key.
+fn keys_once(plan: &Plan) -> Option<Arc<Plan>> {
+    let Plan::Agg { input, groups, sets, aggs } = plan else { return None };
+    if !groups.iter().any(Expr::is_volatile) {
+        return None;
+    }
+    let n = crate::sql::binder::optimize::width(input);
+    let mut exprs: Vec<Expr> = crate::sql::paths::analyzejoins::col_types(input).into_iter().enumerate().map(|(i, t)| Expr::Col(i, t)).collect();
+    exprs.resize_with(n, || Expr::Const(Value::Null, crate::types::DataType::Unknown));
+    for g in groups.iter().map(Expr::uncollated).filter(|g| g.is_volatile()) {
+        if !exprs[n..].iter().any(|e| e.same_as(g)) {
+            exprs.push(g.clone());
+        }
+    }
+    let made = exprs.split_off(n);
+    exprs.extend(made.iter().map(|m| m.unwritten().clone()));
+    let read = |e: &Expr| e.clone().read_as(&made, n);
+    let aggs = aggs
+        .iter()
+        .map(|a| {
+            let mut a = a.clone();
+            a.args = a.args.iter().map(read).collect();
+            a.filter = a.filter.as_ref().map(read);
+            for k in &mut a.order_by {
+                k.expr = read(&k.expr);
+            }
+            a
+        })
+        .collect();
+    let groups = groups.iter().map(read).collect();
+    Some(Arc::new(Plan::Agg {
+        input: Arc::new(Plan::Project { input: input.clone(), exprs }),
+        groups,
+        sets: sets.clone(),
         aggs,
     }))
 }
@@ -379,7 +426,7 @@ fn open_append(inputs: &[Arc<Plan>], inh: bool, ctx: &ExecCtx) -> BoxNode {
     })
 }
 
-fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<BoxNode> {
+pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<BoxNode> {
     use super::need as nd;
     Ok(match &**plan {
         Plan::One => Box::new(VecNode::new(vec![Vec::new()])),
@@ -545,7 +592,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             let outer_instr = explain.as_ref().map(|(_, i)| ctx.instr.replace(i.clone()));
             let mut ran = None;
             let mut snap = None;
-            let mut run = || {
+            let run = || {
                 ctx.sess.framed(frame.clone(), |_| {
                     let _frame = crate::stack::FnFrame::enter(pg_frame)?;
                     // (Planned per call: a custom plan, or the generic one bound here.)
@@ -600,7 +647,9 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                     node
                 })
             };
-            let opened = run();
+            // (Planned in it too: a plan made for the call numbers its sub-selects by itself.)
+            let mut kept = None;
+            let opened = ctx.in_run(&mut kept, run);
             if let Some(outer) = outer_instr {
                 *ctx.instr.borrow_mut() = outer;
             }
@@ -631,6 +680,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                 input,
                 frame: frame.clone(),
                 snap,
+                run: kept,
                 pg_frame,
                 explain,
                 definer: *definer,
@@ -726,7 +776,14 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             cur: None,
         }),
         // (Grouping sets are a node of their own: none of their code in `AggNode`.)
-        Plan::Agg { input, groups, sets: Some(sets), aggs } => super::groupsets::open(plan, input, groups, sets, aggs, ctx)?,
+        Plan::Agg { input, groups, sets: Some(sets), aggs } => {
+            if let Some(once) = keys_once(plan)
+                && let Plan::Agg { input, groups, aggs, .. } = &*once
+            {
+                return super::groupsets::open(plan, input, groups, sets, aggs, ctx);
+            }
+            super::groupsets::open(plan, input, groups, sets, aggs, ctx)?
+        }
         Plan::Agg {
             input,
             groups,
@@ -735,7 +792,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
         } => {
             // (Its estimates from the plan as it is; its expressions and input from the narrowed
             // one, `narrow_agg`.)
-            if let Some(narrow) = narrow_agg(plan, ctx)
+            if let Some(narrow) = keys_once(plan).or_else(|| narrow_agg(plan, ctx))
                 && let Plan::Agg { input, groups, aggs, .. } = &*narrow
             {
                 return Ok(Box::new(
@@ -924,6 +981,17 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             drain: input.modifies(),
         }),
         // (Rows a nondeterministic collation finds equal: never a Unique comparing bytes.)
+        // (create_final_distinct_paths: no key left to tell rows apart, the first row is the
+        // one distinct row, and nothing past it is read.)
+        Plan::Distinct { input, on: None, .. } if crate::sql::explain::distinct_keys_fixed(input) => Box::new(LimitNode {
+            drain: input.writes(),
+            input: open(input, ctx)?,
+            limit: Some(Expr::Const(Value::Int8(1), crate::types::DataType::Int8)),
+            offset: None,
+            with_ties: None,
+            state: None,
+            last: None,
+        }),
         Plan::Distinct { input, on, hashed, nondet, .. } => {
             let unique = if nondet.is_empty() { UniqueNode::of(plan, input, on.is_none(), ctx)? } else { None };
             match unique {
@@ -1099,6 +1167,10 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             // what another writes.
             let mut dml = Vec::new();
             for (id, p) in ctes {
+                // (Read again as far as it ran, where nothing it reads has changed.)
+                if !p.modifies() && ctx.cte_kept(p) && ctx.ctes.borrow().contains_key(id) {
+                    continue;
+                }
                 ctx.cte_plans.borrow_mut().insert(*id, Rc::new(crate::sql::explain::CtePlan::of(p)));
                 let state = if p.modifies() {
                     let st = Rc::new(RefCell::new(CteState {
@@ -1172,6 +1244,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             seen: HashMap::default(),
             working: Vec::new(),
             produced: None,
+            gates: Default::default(),
             acct: ctx.instr.borrow().clone().map(|instr| {
                 let allowed = super::workmem::work_mem(ctx);
                 Box::new(RecursiveAcct {
@@ -1206,10 +1279,15 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
         } => {
             // (Row marks: ExecutorStart takes es_output_cid.)
             ctx.txn.borrow_mut().output_cid();
+            let (input, copies) = ctx.sess.row_copies.borrow_mut().of(input).unwrap_or_else(|| (input.clone(), Default::default()));
+            if let Some(i) = &*ctx.instr.borrow() {
+                i.made_of.borrow_mut().extend(copies.nodes.iter().copied());
+            }
             Box::new(LockRowsNode {
-                node: open(input, ctx)?,
-                plan: input.clone(),
+                node: open(&input, ctx)?,
+                plan: input,
                 marks: marks.clone(),
+                copies,
                 width: *width,
             })
         }
@@ -1230,87 +1308,42 @@ struct LockRowsNode {
     node: BoxNode,
     plan: Arc<Plan>,
     marks: Arc<Vec<crate::sql::plan::LockMark>>,
+    /// The sources that are no tables, whose rows `plan` returns too: a recheck joins the same ones.
+    copies: Arc<crate::sql::paths::Copies>,
     width: usize,
-}
-
-/// A row mark's test row for EvalPlanQual: its key, and its newest version when the lock
-/// found one (else the version the statement read).
-type EpqTest = Option<(Vec<u8>, Option<bytes::Bytes>)>;
-
-fn key_table(key: &[u8]) -> u32 {
-    key.get(..4).map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-}
-
-impl LockRowsNode {
-    fn recheck(&self, tests: Vec<EpqTest>, ctx: &ExecCtx) -> Result<Option<Row>> {
-        let groups = crate::sql::paths::level_scans(&self.plan);
-        if groups.len() != tests.len() {
-            return Err(crate::error::internal("LockRows: row marks and scans differ"));
-        }
-        let snap = ctx.snapshot();
-        let mut rows = super::EpqRows::default();
-        for (scans, test) in groups.iter().zip(tests) {
-            let test = match test {
-                None => None,
-                Some((k, Some(b))) => Some((k, b)),
-                // (A foreign table's mark is a copy of its row, ROW_MARK_COPY: the key holds
-                // it, `scan::copy_key`; nothing to read.)
-                Some((k, None)) if scans.iter().any(|s| s.table.foreign.is_some() && s.table.oid == key_table(&k)) => {
-                    Some((k, bytes::Bytes::new()))
-                }
-                Some((k, None)) => {
-                    let b = match snap.as_deref() {
-                        Some(s) => ctx.txn.borrow().get_snap(&k, s)?,
-                        None => ctx.txn.borrow().get(&k)?,
-                    };
-                    b.map(|b| (k, b))
-                }
-            };
-            for s in scans {
-                let mine = test.clone().filter(|(k, _)| key_table(k) == s.table.oid);
-                rows.insert(*s as *const crate::sql::plan::ScanPlan as usize, mine);
-            }
-        }
-        let prev = ctx.epq.replace(Some(Rc::new(rows)));
-        // (Not counted in EXPLAIN ANALYZE's numbers.)
-        let instr = ctx.instr.borrow_mut().take();
-        let r = open(&self.plan, ctx).and_then(|mut n| n.next(ctx));
-        *ctx.instr.borrow_mut() = instr;
-        *ctx.epq.borrow_mut() = prev;
-        r
-    }
 }
 
 impl Node for LockRowsNode {
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+        use super::epq::Test;
         use super::scan::{Locked, Xltw, lock_row};
         'rows: loop {
             let Some(row) = self.node.next(ctx)? else {
                 return Ok(None);
             };
-            let mut tests: Vec<EpqTest> = Vec::with_capacity(self.marks.len());
+            let mut tests: Vec<Test> = Vec::with_capacity(self.marks.len());
             let mut changed = false;
             for m in self.marks.iter() {
                 let key = match row.get(m.col) {
                     Some(Value::Bytea(k)) => k.to_vec(),
                     // (The nullable side of an outer join: no row to lock.)
                     _ => {
-                        tests.push(None);
+                        tests.push(Test::Absent);
                         continue;
                     }
                 };
                 let Some((mark, wait)) = m.lock else {
-                    tests.push(Some((key, None)));
+                    tests.push(Test::Row(key, None));
                     continue;
                 };
-                let oid = key_table(&key);
+                let oid = super::epq::key_table(&key);
                 let Some(t) = m.tables.iter().find(|t| t.oid == oid).or(m.tables.first()) else {
-                    tests.push(Some((key, None)));
+                    tests.push(Test::Row(key, None));
                     continue;
                 };
                 // (A foreign table's row: locked by the scan's remote query.)
                 if t.foreign.is_some() {
-                    tests.push(Some((key, None)));
+                    tests.push(Test::Row(key, None));
                     continue;
                 }
                 let locked = lock_row(t, &key, mark, wait, Xltw::Lock, ctx)?;
@@ -1320,15 +1353,15 @@ impl Node for LockRowsNode {
                 match locked {
                     // (ExecLockRows passes over a row a later command of ours wrote, too.)
                     Locked::Gone | Locked::Skipped | Locked::Later => continue 'rows,
-                    Locked::Same => tests.push(Some((key, None))),
+                    Locked::Same => tests.push(Test::Row(key, None)),
                     Locked::Newer(b) => {
                         changed = true;
-                        tests.push(Some((key, Some(b))));
+                        tests.push(Test::Row(key, Some(b)));
                     }
                 }
             }
             let mut row = if changed {
-                match self.recheck(tests, ctx)? {
+                match super::epq::relocked(&self.plan, &self.copies, &row, tests, ctx)? {
                     Some(r) => r,
                     None => continue,
                 }
@@ -4275,6 +4308,12 @@ impl Node for ProjectSetNode {
                 vals.push(v);
             }
             if !any {
+                // (ExecProjectSRF finds the sets at their end while it computes a row: the columns
+                // beside them are computed once more.)
+                let beside = |e: &&Expr| crate::sql::paths::expr_volatile_deep(e) && e.columns().iter().all(|&c| c < row.len());
+                for e in self.exprs.iter().filter(beside) {
+                    eval(e, row, ctx)?;
+                }
                 self.cur = None;
                 continue;
             }
@@ -5963,6 +6002,10 @@ fn limit_rows(limit: &Option<Expr>, offset: &Option<Expr>, with_ties: &Option<Ve
     if with_ties.is_some() {
         return None;
     }
+    // (Asked for as the plan opens, before the LIMIT computes them: a volatile one must run once.)
+    if limit.iter().chain(offset).any(crate::sql::paths::expr_volatile_deep) {
+        return None;
+    }
     let n = |e: &Expr| -> Option<u64> {
         match eval(e, &[], ctx).ok()? {
             Value::Null => None,
@@ -6014,13 +6057,14 @@ fn count_arg(e: &Expr, ctx: &ExecCtx, what: &str) -> Result<Option<u64>> {
 impl Node for LimitNode {
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
         if self.state.is_none() {
-            let limit = match &self.limit {
-                Some(e) => count_arg(e, ctx, "LIMIT")?,
-                None => None,
-            };
+            // (recompute_limits: OFFSET first, seen where both draw from one sequence.)
             let offset = match &self.offset {
                 Some(e) => count_arg(e, ctx, "OFFSET")?.unwrap_or(0),
                 None => 0,
+            };
+            let limit = match &self.limit {
+                Some(e) => count_arg(e, ctx, "LIMIT")?,
+                None => None,
             };
             self.state = Some((limit, offset));
         }
@@ -6159,7 +6203,7 @@ fn distinct_presort(plan: &Arc<Plan>, ctx: &ExecCtx) -> Option<BoxNode> {
 
 /// "<" of type `ty` under collation `name` (a nondeterministic DISTINCT's column's order).
 fn lt_under(ty: &crate::types::DataType, name: &str, ctx: &ExecCtx) -> Option<Arc<crate::sql::func::FuncDef>> {
-    let c = crate::types::collation::by_name(&ctx.catalog(), name)?;
+    let c = crate::types::collation::for_strings(crate::types::collation::by_name(&ctx.catalog(), name)?, ty)?;
     let lt = crate::sql::func::resolve_binop("<", ty, ty).ok()?.def;
     Some(Arc::new(crate::sql::func::FuncDef { coll: Some(c), ..(*lt).clone() }))
 }
@@ -8063,6 +8107,8 @@ struct NestLoopNode {
     /// a pair is copied into one row only once it passes (a catalog join's filter rejecting
     /// thousands of pairs of wide rows copied each).
     cond_kernel: Option<Box<super::kernel::K>>,
+    /// Those of `params` that are values of a row further out.
+    passed: Option<Rc<super::kept::Passed>>,
     params: Vec<Expr>,
     nleft: usize,
     nright: usize,
@@ -8467,14 +8513,14 @@ impl NestLoopNode {
     /// or opened (the first time, or when it can't rescan).
     fn open_inner(&mut self, p: &Rc<Row>, ctx: &ExecCtx) -> Result<()> {
         if let Some(n) = self.inner.as_mut()
-            && ctx.with_outer(p.clone(), || n.rescan(ctx))?
+            && ctx.with_outer_again(p.clone(), self.passed.as_ref(), || n.rescan(ctx))?
         {
             return Ok(());
         }
         // (The last one goes first: its scan's marks are made as it ends.)
         self.inner = None;
         let need = self.keep.as_ref().map(|k| (self.nleft..self.nleft + self.nright).map(|i| k.get(i).copied().unwrap_or(false)).collect());
-        self.inner = Some(ctx.with_outer(p.clone(), || open_need(&self.right_plan, need, ctx))?);
+        self.inner = Some(ctx.with_outer_again(p.clone(), self.passed.as_ref(), || open_need(&self.right_plan, need, ctx))?);
         Ok(())
     }
 
@@ -8501,6 +8547,7 @@ impl NestLoopNode {
             right_plan,
             cond_kernel: compile_boxed(cond.as_ref()),
             cond,
+            passed: super::kept::passed(&params),
             params,
             nleft,
             nright,
@@ -8631,7 +8678,7 @@ impl NestLoopNode {
         if self.fixed {
             if self.right.is_none() {
                 let p = eval_all(&self.params, &[], ctx)?;
-                let rows = ctx.with_outer(Rc::new(p), || self.collect_right(ctx))?;
+                let rows = ctx.with_outer_again(Rc::new(p), self.passed.clone().as_ref(), || self.collect_right(ctx))?;
                 self.right_matched = vec![false; rows.len()];
                 self.right = Some(Rc::new(rows));
             }
@@ -8671,7 +8718,7 @@ impl NestLoopNode {
                 return Ok(InnerRows::Rows(rows.clone(), 0));
             }
             let p = eval_all(&self.params, left, ctx)?;
-            let rows = ctx.with_outer(Rc::new(p), || self.collect_right(ctx))?;
+            let rows = ctx.with_outer_again(Rc::new(p), self.passed.clone().as_ref(), || self.collect_right(ctx))?;
             let rows = Rc::new(rows);
             if let (Some(m), Some(k)) = (&mut self.memo, memo_key) {
                 // EMPTY_ENTRY_MEMORY_BYTES and CACHE_TUPLE_BYTES.
@@ -9078,7 +9125,7 @@ impl NestLoopNode {
                     }
                     InnerRows::Stream(p) => {
                         let n = self.inner.as_mut().expect("an inner side open");
-                        match ctx.with_outer(p.clone(), || n.next(ctx))? {
+                        match ctx.with_outer_again(p.clone(), self.passed.as_ref(), || n.next(ctx))? {
                             Some(r) => {
                                 streamed = r;
                                 (usize::MAX, &streamed)
@@ -9462,7 +9509,7 @@ impl HashTuples {
     fn record(self, plan: &Arc<Plan>, instr: &super::Instr) {
         let tuples: Arc<[(u32, u32)]> = self.out.into();
         for k in hashed_keys(plan) {
-            instr.hash_tuples.borrow_mut().entry(k).or_default().push(tuples.clone());
+            instr.hash_tuples.borrow_mut().entry(instr.own(k)).or_default().push(tuples.clone());
         }
     }
 }
@@ -11700,7 +11747,7 @@ fn output_norms(plan: &Plan, ctx: &ExecCtx) -> Vec<Option<super::agg::KeyNorm>> 
                 true => super::agg::string_order(&cat, crate::sql::binder::optimize::output_collation(plan, i).as_deref(), t),
                 false => crate::types::collation::for_type(&cat, t),
             }
-            .filter(|c| !c.deterministic);
+            .filter(|c| if matches!(t, crate::types::DataType::Bpchar(_)) { !c.exact() } else { !c.deterministic });
             match t {
                 crate::types::DataType::Bpchar(_) => Some(KeyNorm::Bpchar(c)),
                 _ => c.map(KeyNorm::Coll),
@@ -11726,6 +11773,8 @@ struct RecursiveNode {
     /// The current iteration's recursive term, read a row at a time (so a LIMIT above stops
     /// even an iteration that never ends).
     produced: Option<BoxNode>,
+    /// What conditions of the recursive term that no row changes answered in this iteration.
+    gates: super::Gates,
     /// Under EXPLAIN ANALYZE: its two tuplestores as PostgreSQL's would hold them.
     acct: Option<Box<RecursiveAcct>>,
 }
@@ -11812,7 +11861,7 @@ impl Node for RecursiveNode {
                 continue;
             }
             if let Some(p) = self.produced.as_mut() {
-                match p.next(ctx)? {
+                match ctx.again(|| ctx.with_gates(&mut self.gates, || p.next(ctx)))? {
                     Some(r) => match self.keep(r, ctx) {
                         Some(r) => return Ok(Some(r)),
                         None => continue,
@@ -11847,7 +11896,8 @@ impl Node for RecursiveNode {
             ctx.work
                 .borrow_mut()
                 .insert(self.id, Rc::new(std::mem::take(&mut self.working)));
-            self.produced = Some(open(&self.recursive, ctx)?);
+            self.gates.clear();
+            self.produced = Some(ctx.again(|| ctx.with_gates(&mut self.gates, || open(&self.recursive, ctx)))?);
         }
     }
 }
@@ -11858,6 +11908,8 @@ struct ContextNode {
     frame: crate::error::Frame,
     /// The snapshot of a volatile function's statement.
     snap: Option<Rc<crate::txn::Snap>>,
+    /// What the call's statement keeps, no other call's nor the calling statement's.
+    run: Option<Box<super::Run>>,
     /// Postgres's stack its call holds while it runs (`sql_fn_frame`).
     pg_frame: usize,
     /// auto_explain's nested statement, logged when its rows are done.
@@ -11932,10 +11984,11 @@ impl ContextNode {
         };
         // The rows a SQL function's statement writes aren't the calling statement's.
         let processed = ctx.processed.get();
-        let r = match &self.snap {
+        let snap = &self.snap;
+        let r = ctx.in_run(&mut self.run, || match snap {
             Some(s) => ctx.with_snapshot(s.clone(), run),
             None => run(),
-        };
+        });
         ctx.processed.set(processed);
         if matches!(r, Ok(None))
             && let Some(e) = self.explain.take()

@@ -13,6 +13,7 @@ import { Menu } from "./menu";
 import { openProjectDialog } from "@/lib/agents-project-dialogs";
 import { PullLine } from "./project-settings";
 import { PendingRequest } from "./pending-request";
+import { SandboxPorts } from "./sandbox-ports";
 import { SandboxPanel } from "./sandbox";
 import { SandboxBot } from "./sandbox-bot";
 import type { TeamRow } from "@/lib/bots-team";
@@ -289,6 +290,7 @@ export function MachineNode({ machine, bots = [], commands }: { machine: Machine
         )}
         {sandbox && <SandboxPanel machine={machine} botHome={botHome} tiled={tiled} />}
         <MachineUsage machine={machine} tiled={tiled} />
+        <SandboxPorts machine={machine} />
         <LifetimeLine machine={machine} />
         {setup ? (
           // No provider, or none logged in: an agent can't run here yet; say what to do next.

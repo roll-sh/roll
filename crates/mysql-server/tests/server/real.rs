@@ -9,7 +9,7 @@ use tenant_log::Log;
 use tokio::net::{TcpListener, TcpStream};
 
 /// A node with two databases, `my-1` and `my-2`.
-async fn node() -> (Arc<Node<Mysql>>, Arc<Log>, std::net::SocketAddr) {
+pub async fn node() -> (Arc<Node<Mysql>>, Arc<Log>, std::net::SocketAddr) {
     node_with(Default::default()).await
 }
 
@@ -325,8 +325,8 @@ async fn what_shows_the_warnings_has_none_itself() {
     }
 }
 
-/// A client whose network is gone with an answer on its way to it, on a real kernel: its row is free after two minutes
-/// (and TCP goes on for a quarter of an hour). Run the test's binary in a network of its own:
+/// A client whose network is gone with an answer on its way to it, on a real kernel: its row is free after two and a half
+/// minutes (and TCP goes on for a quarter of an hour). Run the test's binary in a network of its own:
 /// `unshare -Urn <binary> --ignored a_client_whose_network_is_gone`. gVisor doesn't tell what this needs.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -385,4 +385,38 @@ async fn a_client_whose_network_is_gone_leaves_no_locks() {
     }
     eprintln!("the row was free after {:?}", began.elapsed());
     assert!(began.elapsed() > Duration::from_secs(100), "something else ended it");
+}
+
+/// A client that is there, reads nothing for some minutes, and whose system has no room for what is on its way to it:
+/// it drops that, and says so each time it comes again, in the end every 120 seconds and a little more. Six
+/// minutes, on a real kernel (gVisor doesn't tell). Together with the one before:
+/// `unshare -Urn sh -c 'ip link set lo up; <binary> --ignored --nocapture'`.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore]
+async fn a_client_without_room_is_still_there() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+    let (mut socket, link) = mysql_server::Socket::new(listener.accept().await.unwrap().0);
+    socket.write_all(&[7; 1000]).await.unwrap();
+    client.read_exact(&mut [0; 1000]).await.unwrap();
+    socket2::SockRef::from(&client).set_recv_buffer_size(2048).unwrap();
+    while tokio::time::timeout(Duration::from_millis(300), socket.write_all(&[7; 1400])).await.is_ok() {}
+    let (began, mut gone) = (std::time::Instant::now(), Vec::new());
+    while began.elapsed() < Duration::from_secs(365) {
+        if link.heard() == mysql_server::Heard::Gone {
+            gone.push(began.elapsed());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut all = 0;
+    while let Ok(Ok(n @ 1..)) = tokio::time::timeout(Duration::from_secs(130), client.read(&mut [0; 4096])).await {
+        all += n;
+        if all > 100 {
+            break;
+        }
+    }
+    assert!(all > 0, "it isn't there");
+    assert!(gone.is_empty(), "a client that reads again later is said to be gone {} times, from {:?} to {:?}", gone.len(), gone[0], gone.last().unwrap());
 }

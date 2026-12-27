@@ -461,7 +461,8 @@ fn find_in_set(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
         let next = if at < set.len() { cs.next(&set[at..]) } else { None };
         let comma = matches!(next, Some((',', _)));
         if at >= set.len() || comma {
-            if c.collation.eq(&set[start..at], &needle) {
+            // (Spaces at the end count here, whatever the collation says of them.)
+            if c.collation.same(&set[start..at], &needle) {
                 // A needle with a comma in it is no member.
                 return Ok(Value::Int(if cs.iter(&needle).any(|c| c == ',') { 0 } else { n }));
             }

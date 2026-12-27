@@ -83,6 +83,17 @@ struct Gxact {
     /// Locked by a backend finishing it, or still being prepared (locking_backend).
     busy: bool,
     txn: Option<Txn>,
+    shut: Option<Shut>,
+}
+
+/// Why a prepared transaction has no `Txn`: its state record, or that of another in its database, can't be read. The
+/// database stays shut until the next start, and to every other one the transaction is there, running.
+struct Shut {
+    /// Its subtransactions' ids, running with its own.
+    subs: Vec<u64>,
+    why: Error,
+    /// ROLLBACK PREPARED: the next open of its database rolls it back unread.
+    discard: bool,
 }
 
 /// The cluster's prepared transactions (TwoPhaseState).
@@ -90,6 +101,8 @@ pub struct TwoPhase {
     /// max_prepared_transactions.
     max: usize,
     list: Mutex<Vec<Gxact>>,
+    /// Held by a ROLLBACK PREPARED of one that can't be read, over the opening of its database that does it.
+    discards: Mutex<()>,
     /// Called with a database's oid before its first state record is stored (the engine
     /// records which databases to recover at startup).
     on_prepare: Box<dyn Fn(u32) + Send + Sync>,
@@ -97,7 +110,7 @@ pub struct TwoPhase {
 
 impl TwoPhase {
     pub fn new(max: usize, on_prepare: impl Fn(u32) + Send + Sync + 'static) -> TwoPhase {
-        TwoPhase { max, list: Mutex::new(Vec::new()), on_prepare: Box::new(on_prepare) }
+        TwoPhase { max, list: Mutex::new(Vec::new()), discards: Mutex::new(()), on_prepare: Box::new(on_prepare) }
     }
 
     /// A database's own (outside an engine): disabled, as the default setting is.
@@ -133,7 +146,7 @@ impl TwoPhase {
                 .hint(format!("Increase \"max_prepared_transactions\" (currently {}).", self.max)));
         }
         let db = info.db;
-        l.push(Gxact { info, valid: false, busy: true, txn: None });
+        l.push(Gxact { info, valid: false, busy: true, txn: None, shut: None });
         drop(l);
         (self.on_prepare)(db);
         Ok(())
@@ -187,6 +200,9 @@ impl TwoPhase {
                 format!("prepared transaction with identifier \"{gid}\" is busy"),
             ));
         }
+        if let Some(s) = &g.shut {
+            return Err(s.why.clone());
+        }
         if user != g.info.owner && !superuser {
             return Err(Error::new(code::INSUFFICIENT_PRIVILEGE, "permission denied to finish prepared transaction")
                 .hint("Must be superuser or the user that prepared the transaction."));
@@ -226,11 +242,95 @@ impl TwoPhase {
         Ok((info, txn))
     }
 
-    /// A recovered prepared transaction (at startup).
+    /// A recovered prepared transaction, as its database opens. (One that was shut stays so until all of them are: `opened`.)
     pub fn recovered(&self, info: Info, txn: Txn) {
         let mut l = self.list.lock();
-        l.retain(|g| g.info.gid != info.gid);
-        l.push(Gxact { info, valid: true, busy: false, txn: Some(txn) });
+        match l.iter_mut().find(|g| g.info.gid == info.gid) {
+            Some(g) => (g.info, g.valid, g.busy, g.txn) = (info, true, false, Some(txn)),
+            None => l.push(Gxact { info, valid: true, busy: false, txn: Some(txn), shut: None }),
+        }
+    }
+
+    /// The prepared transactions of database `db` are all recovered: it isn't shut any more.
+    pub(super) fn opened(&self, db: u32) {
+        self.list.lock().iter_mut().filter(|g| g.info.db == db).for_each(|g| g.shut = None);
+    }
+
+    /// Database `db` can't be opened, for `why`: one of its prepared transactions `all` (with their subtransactions' ids)
+    /// can't be read. None of them has its locks or its writes, and all of them stay: listed, their identifiers taken,
+    /// their ids running in `xids`. (Others look at the list meanwhile: no entry leaves it, and no id ends.)
+    pub(super) fn shut(&self, db: u32, all: Vec<(Info, Vec<u64>)>, why: &Error, xids: &super::xids::Xids) {
+        // Those read before the one that failed.
+        let mut read = Vec::new();
+        let mut l = self.list.lock();
+        for (info, subs) in all {
+            xids.recover_running(info.xid, &subs);
+            debug_assert_eq!(info.db, db);
+            let Some(g) = l.iter_mut().find(|g| g.info.gid == info.gid) else {
+                l.push(Gxact { info, valid: true, busy: false, txn: None, shut: Some(Shut { subs, why: why.clone(), discard: false }) });
+                continue;
+            };
+            read.extend(g.txn.take().map(|mut t| {
+                t.leave_ids();
+                t
+            }));
+            let discard = g.shut.as_ref().is_some_and(|s| s.discard);
+            g.shut = Some(Shut { subs, why: why.clone(), discard });
+        }
+        drop(l);
+        drop(read);
+    }
+
+    /// Why nobody can connect to database `db`, if a prepared transaction of it can't be read (and none is to be rolled back
+    /// by opening it).
+    pub fn why_shut(&self, db: u32) -> Option<Error> {
+        let l = self.list.lock();
+        let shut: Vec<&Shut> = l.iter().filter(|g| g.info.db == db).filter_map(|g| g.shut.as_ref()).collect();
+        shut.first().filter(|_| !shut.iter().any(|s| s.discard)).map(|s| s.why.clone())
+    }
+
+    /// ROLLBACK PREPARED `gid` of one whose database is shut: `open` opens that database, which does it. Whether it is gone;
+    /// else it is none, or one like any other. For superusers alone: its witness doesn't vouch for the owner its record names.
+    pub fn discard(&self, gid: &str, superuser: bool, open: impl FnOnce(u32) -> Result<()>) -> Result<bool> {
+        if !self.list.lock().iter().any(|g| g.info.gid == gid && g.shut.is_some()) {
+            return Ok(false);
+        }
+        // (The second of two about the same one looks when the first is through: it finds none.)
+        let _one = self.discards.lock();
+        let mut l = self.list.lock();
+        let Some(g) = l.iter_mut().find(|g| g.info.gid == gid) else { return Ok(false) };
+        let (db, xid) = (g.info.db, g.info.xid);
+        let Some(s) = g.shut.as_mut() else { return Ok(false) };
+        if !superuser {
+            return Err(Error::new(code::INSUFFICIENT_PRIVILEGE, "permission denied to finish prepared transaction")
+                .detail("It can't be read, nor can its owner be told for certain.")
+                .hint("Must be superuser."));
+        }
+        s.discard = true;
+        drop(l);
+        let opened = open(db);
+        let mut l = self.list.lock();
+        let Some(g) = l.iter_mut().find(|g| g.info.gid == gid && g.info.xid == xid) else {
+            // (Whether the database is open now, or shut for another one it can't read.)
+            return Ok(true);
+        };
+        // The opening didn't get to it, or could read it: it stays as it is.
+        if let Some(s) = g.shut.as_mut() {
+            s.discard = false;
+        }
+        opened.map(|()| false)
+    }
+
+    pub(super) fn discarding(&self, gid: &str) -> bool {
+        self.list.lock().iter().any(|g| g.info.gid == gid && g.shut.as_ref().is_some_and(|s| s.discard))
+    }
+
+    /// Database `db`, shut, was dropped: its prepared transactions are rolled back with it.
+    pub fn dropped(&self, db: u32, xids: &super::xids::Xids) {
+        let mut l = self.list.lock();
+        let gone = l.extract_if(.., |g| g.info.db == db && g.shut.is_some());
+        let ids: Vec<u64> = gone.flat_map(|g| std::iter::once(g.info.xid).chain(g.shut.into_iter().flat_map(|s| s.subs))).collect();
+        xids.finish_all(ids.into_iter(), false);
     }
 
     /// pg_prepared_xact(): the prepared ones, in the registry's order.
@@ -396,6 +496,45 @@ fn header(d: &mut Dec<'_>) -> Result<Info> {
         return Err(corrupt());
     }
     Ok(info)
+}
+
+/// What a state record starts with, behind its header: the isolation level, whether read only, and the subtransactions' ids.
+fn begun(d: &mut Dec<'_>) -> Result<(Isolation, bool, Vec<u64>)> {
+    header(d)?;
+    let iso = Isolation::parse(&d.str()?).ok_or_else(corrupt)?;
+    let read_only = d.u8()? != 0;
+    let subs: Vec<u64> = (0..d.u64()?).map(|_| d.u64()).collect::<Result<_>>()?;
+    Ok((iso, read_only, subs))
+}
+
+/// `b` as if the transaction had done nothing: its header, its ids, and nothing else.
+pub(super) fn emptied(b: &[u8]) -> Result<Vec<u8>> {
+    let mut d = Dec::new(b);
+    begun(&mut d)?;
+    let mut e = Enc(b[..d.at].to_vec());
+    // (No writes, locks, rows, keys; no catalog, no serializable state; no new entry ranges.)
+    (0..4).for_each(|_| e.u64(0));
+    e.u8(0);
+    e.u8(0);
+    e.u64(0);
+    Ok(e.0)
+}
+
+/// How far past the id the server starts with one handed out before can be. (The counter is saved ahead by 1,024, but a save
+/// that fails is only logged, and ids go on.)
+const IDS_AHEAD: u64 = 1 << 24;
+
+/// The ids of the subtransactions of a prepared transaction, from its state record.
+///
+/// `next`: the id the server hands out next, as far as it knows. They were handed out after the transaction's own. A number far
+/// past that is no id but damage, and taken for one it would move the counter of all databases by as much (`recover_running`).
+pub(super) fn sub_ids(info: &Info, b: &[u8], next: u64) -> Result<Vec<u64>> {
+    let subs = begun(&mut Dec::new(b))?.2;
+    let ids = info.xid + 1..next.max(info.xid).saturating_add(IDS_AHEAD);
+    if subs.iter().any(|x| !ids.contains(x)) {
+        return Err(corrupt());
+    }
+    Ok(subs)
 }
 
 /// Check both directions at one snapshot before taking any lock, marking
@@ -571,6 +710,16 @@ impl crate::txn::TxnState {
             .collect()
     }
 
+    /// It ends without them: they run on.
+    fn leave_ids(&mut self) {
+        self.xid = 0;
+        self.sub_committed.clear();
+        for sp in &mut self.savepoints {
+            sp.xid = 0;
+            sp.committed.clear();
+        }
+    }
+
     /// The state record of this transaction prepared as `info` (EndPrepare's state file).
     pub fn prepared_record(&self, info: &Info) -> Result<Vec<u8>> {
         let mut e = Enc::default();
@@ -630,20 +779,22 @@ impl crate::txn::TxnState {
             }
             _ => e.u8(0),
         }
+        let mut predicates = None;
         match self.sxact.then(|| self.db.ssi.prepared_state(self.id)).flatten() {
-            Some((locks, writes)) => {
+            Some(p) => {
                 e.u8(1);
-                e.u64(locks.len() as u64);
-                for (rel, page, tuple) in locks {
-                    e.u32(rel);
+                e.u64(p.locks.len() as u64);
+                for (rel, page, tuple) in &p.locks {
+                    e.u32(*rel);
                     e.opt_bytes(page.map(u32::to_le_bytes).as_ref().map(|b| &b[..]));
                     e.opt_bytes(tuple.map(u16::to_le_bytes).as_ref().map(|b| &b[..]));
                 }
-                e.u64(writes.len() as u64);
-                for (rel, key) in writes {
-                    e.u32(rel);
-                    e.bytes(&key);
+                e.u64(p.writes.len() as u64);
+                for (rel, key) in &p.writes {
+                    e.u32(*rel);
+                    e.bytes(key);
                 }
+                predicates = Some(p);
             }
             None => e.u8(0),
         }
@@ -665,6 +816,28 @@ impl crate::txn::TxnState {
                 e.u32(oid);
                 e.opt_bytes(v.as_deref());
             }
+        }
+        // The rest of what SSI knows of it, for after a restart. (Last too.)
+        if let Some(p) = predicates {
+            e.u64(p.versions.len() as u64);
+            for (rel, key, ts) in &p.versions {
+                e.u32(*rel);
+                e.bytes(key);
+                e.u64(*ts);
+            }
+            e.u64(p.entries.len() as u64);
+            for (index, key) in &p.entries {
+                e.u32(*index);
+                e.bytes(key);
+            }
+            e.u64(p.ranges.len() as u64);
+            for (index, lo, hi) in &p.ranges {
+                e.u32(*index);
+                e.bytes(lo);
+                e.bytes(hi);
+            }
+            e.u64(p.added_to.len() as u64);
+            p.added_to.iter().for_each(|i| e.u32(*i));
         }
         Ok(e.0)
     }
@@ -766,20 +939,26 @@ impl super::TxnState {
 /// The state has already passed the paired checks in `verified_records`.
 pub(super) fn recover(db: &Arc<Database>, info: &Info, b: &[u8]) -> Result<Txn> {
     let mut d = Dec::new(b);
-    header(&mut d)?;
-    let iso = Isolation::parse(&d.str()?).ok_or_else(corrupt)?;
-    let read_only = d.u8()? != 0;
+    let (iso, read_only, subs) = begun(&mut d)?;
     let mut t = db.begin(iso, read_only, Arc::new(AtomicBool::new(false)));
     t._pin = None;
     t.xid = info.xid;
     t.prepared = true;
     t.wrote = true;
-    let subs: Vec<u64> = (0..d.u64()?).map(|_| d.u64()).collect::<Result<_>>()?;
     db.xids().recover_running(info.xid, &subs);
     t.sub_committed = subs;
+    let cat = db.catalog();
+    let mut class_entries = Vec::new();
     for _ in 0..d.u64()? {
         let k = d.bytes()?.to_vec();
         let v = d.opt_bytes()?.map(Bytes::copy_from_slice);
+        // (A row of a table with a unique index by a made operator class.)
+        if v.is_some()
+            && !cat.opclasses.is_empty()
+            && let Some((table, [0, 0, 0, 0, _, ..])) = k.split_first_chunk().map(|(t, rest)| (u32::from_be_bytes(*t), rest))
+        {
+            class_entries.extend(cat.class_unique_indexes(table).map(|ix| super::locks::excl_entry_key(ix, &k)));
+        }
         if let Some(oid) = k.strip_prefix(super::SEQ_PREFIX) {
             t.seq_new.get_mut().get_or_insert_default().prepared.extend(oid.try_into().map(u32::from_be_bytes));
         }
@@ -815,6 +994,15 @@ pub(super) fn recover(db: &Arc<Database>, info: &Info, b: &[u8]) -> Result<Txn> 
         let xid = d.u64()?;
         db.locks.set_key_holder(&k, id, super::locks::KeyHolder { holder: id, xid, token: None, row: None, stored: None, row_key: None });
     }
+    // (A build that checked those indexes by the values alone took no lock for their entries.)
+    for k in class_entries {
+        let k = super::LockKey::from_vec(k);
+        if !t.locks_held.contains_key(&(k.clone(), LockMode::Exclusive)) {
+            db.locks.acquire(k.as_slice(), id, id, LockMode::Exclusive, &nowait, &String::new)?;
+            t.lock_journal.push((k.clone(), LockMode::Exclusive));
+            t.locks_held.insert((k, LockMode::Exclusive), 0);
+        }
+    }
     // Its rows' entries in exclusion constraints, which others' checks wait for. (They saw none after a
     // restart: a conflicting row went in.)
     let entries: Vec<super::LockKey> = t.locks_held.keys().map(|(k, _)| k.clone()).filter(|k| super::locks::excl_entry_of(k.as_slice()).is_some()).collect();
@@ -835,6 +1023,7 @@ pub(super) fn recover(db: &Arc<Database>, info: &Info, b: &[u8]) -> Result<Txn> 
         let hm = map(d.bytes()?)?;
         ddl = Some((hb, hm, catalog_records(&mut d)?));
     }
+    let mut predicates = None;
     if d.u8()? != 0 {
         let mut locks = Vec::new();
         for _ in 0..d.u64()? {
@@ -849,9 +1038,7 @@ pub(super) fn recover(db: &Arc<Database>, info: &Info, b: &[u8]) -> Result<Txn> 
             writes.push((rel, d.bytes()?.to_vec()));
         }
         if iso == Isolation::Serializable {
-            db.ssi.recover_prepared(id, info.xid, locks.clone(), writes);
-            t.sxact = true;
-            t.si_locks = locks;
+            predicates = Some(super::ssi::Prepared { locks, writes, ..Default::default() });
         }
     }
     if !d.done() {
@@ -873,6 +1060,17 @@ pub(super) fn recover(db: &Arc<Database>, info: &Info, b: &[u8]) -> Result<Txn> 
         t.catalog_base_cat = Some(Arc::new(base));
         t.catalog = Some(Arc::new(mine));
         t.record(super::CATALOG_KEY.to_vec(), Some(Bytes::new()), false);
+    }
+    if let Some(mut p) = predicates {
+        if !d.done() {
+            p.versions = (0..d.u64()?).map(|_| Ok((d.u32()?, d.bytes()?.to_vec(), d.u64()?))).collect::<Result<_>>()?;
+            p.entries = (0..d.u64()?).map(|_| Ok((d.u32()?, d.bytes()?.to_vec()))).collect::<Result<_>>()?;
+            p.ranges = (0..d.u64()?).map(|_| Ok((d.u32()?, d.bytes()?.to_vec(), d.bytes()?.to_vec()))).collect::<Result<_>>()?;
+            p.added_to = (0..d.u64()?).map(|_| d.u32()).collect::<Result<_>>()?;
+        }
+        t.sxact = true;
+        t.si_locks = p.locks.clone();
+        db.ssi.recover_prepared(id, info.xid, t.read_only, p);
     }
     // (The roles it refers to: locked by the build that prepared it, or by one without these locks.)
     if !old_build() {
@@ -1118,6 +1316,551 @@ mod tests {
             "1" => assert_prepared(&mut s, "after recovery"),
             _ => assert_eq!(get(&mut s, "SELECT v FROM t ORDER BY i"), "c,b"),
         }
+        drop(s);
+        e.shutdown();
+    }
+
+    /// What makes and what drops an object of a kind (`{n}`: a number of its own; `{a|b}`: the one for even numbers, the other
+    /// for odd), over what `SETUP` has.
+    const KINDS: &[(&str, &str)] = &[
+        ("CREATE TABLE a{n} (i int PRIMARY KEY, j int DEFAULT 3 CHECK (j > 0), g int GENERATED ALWAYS AS IDENTITY); CREATE TRIGGER t{n} BEFORE INSERT ON a{n} FOR EACH ROW EXECUTE FUNCTION tf()", "DROP TABLE a{n}"),
+        ("CREATE TRIGGER t{n} AFTER INSERT ON x{n} FOR EACH ROW EXECUTE FUNCTION tf()", "DROP TRIGGER t{n} ON x{n}"),
+        ("CREATE RULE r{n} AS ON UPDATE TO x{n} DO ALSO NOTHING", "DROP RULE r{n} ON x{n}"),
+        ("CREATE TABLE b{n} (i int); CREATE TABLE b1{n} () INHERITS (b{n})", "DROP TABLE b{n} CASCADE"),
+        ("DROP TABLE y{n}; ANALYZE x{n}; CREATE TABLE hd{n} (i int); CREATE TRIGGER t BEFORE INSERT ON hd{n} FOR EACH ROW EXECUTE FUNCTION tf(); DROP TRIGGER t ON hd{n}", "DROP TABLE hd{n}; CREATE TABLE y{n} () INHERITS (x{n})"),
+        ("CREATE TABLE c{n} (i int, k text) PARTITION BY RANGE (i); CREATE TABLE c1{n} PARTITION OF c{n} FOR VALUES FROM (0) TO (9); CREATE INDEX ON c{n} (i)", "DROP TABLE c{n}"),
+        ("CREATE STATISTICS st{n} ON a, b FROM x{n}; ANALYZE x{n}", "DROP STATISTICS st{n}"),
+        ("CREATE VIEW v{n} AS SELECT * FROM x{n}; CREATE MATERIALIZED VIEW m{n} AS SELECT 1 AS a", "DROP VIEW v{n}; DROP MATERIALIZED VIEW m{n}"),
+        ("CREATE SEQUENCE sq{n}", "DROP SEQUENCE sq{n}"),
+        ("CREATE INDEX i{n} ON x{n} (a)", "DROP INDEX i{n}"),
+        ("CREATE SCHEMA sc{n}", "DROP SCHEMA sc{n}"),
+        ("CREATE DOMAIN d{n} AS int CHECK (VALUE > 0); CREATE TYPE k{n} AS (a int, d d{n})", "DROP TYPE k{n}; DROP DOMAIN d{n}"),
+        ("CREATE TYPE e{n} AS ENUM ('a', 'b')", "DROP TYPE e{n}"),
+        ("CREATE TYPE g{n} AS RANGE (subtype = float8, multirange_type_name = other.mg{n})", "DROP TYPE g{n}"),
+        ("CREATE TYPE _h{n} AS ENUM ('a'); CREATE TYPE h{n} AS ENUM ('a')", "DROP TYPE h{n}; DROP TYPE _h{n}"),
+        ("CREATE TYPE u{n}; CREATE FUNCTION uin{n}(cstring) RETURNS u{n} LANGUAGE internal IMMUTABLE STRICT AS 'textin'; CREATE FUNCTION uout{n}(u{n}) RETURNS cstring LANGUAGE internal IMMUTABLE STRICT AS 'textout'; CREATE TYPE u{n} (INPUT = uin{n}, OUTPUT = uout{n}, LIKE = text)", "DROP TYPE u{n} CASCADE"),
+        ("CREATE FUNCTION f{n}(int, int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT $1 < $2'; CREATE OPERATOR <<<{+|-}| (LEFTARG = int, RIGHTARG = int, FUNCTION = f{n})", "DROP OPERATOR <<<{+|-}| (int, int); DROP FUNCTION f{n}(int, int)"),
+        ("CREATE OPERATOR FAMILY of{n} USING btree; CREATE OPERATOR CLASS oc{n} FOR TYPE int4 USING btree FAMILY of{n} AS OPERATOR 1 <, OPERATOR 3 =, FUNCTION 1 btint4cmp(int4, int4)", "DROP OPERATOR FAMILY of{n} USING btree CASCADE"),
+        ("ALTER OPERATOR FAMILY integer_ops USING btree DROP OPERATOR {1|5} (int4, int2)", "ALTER OPERATOR FAMILY integer_ops USING btree ADD OPERATOR {1 <|5 >} (int4, int2)"),
+        ("CREATE CAST (rowt{0|1} AS text) WITH FUNCTION asrow{0|1}(rowt{0|1})", "DROP CAST (rowt{0|1} AS text)"),
+        ("CREATE TRANSFORM FOR rowt{0|1} LANGUAGE sql (FROM SQL WITH FUNCTION prsd_lextype(internal))", "DROP TRANSFORM FOR rowt{0|1} LANGUAGE sql"),
+        ("CREATE ACCESS METHOD am{n} TYPE TABLE HANDLER heap_tableam_handler; CREATE TABLE amt{n} (i int) USING am{n}", "DROP TABLE amt{n}; DROP ACCESS METHOD am{n}"),
+        ("CREATE CONVERSION cv{n} FOR 'LATIN1' TO 'UTF8' FROM iso8859_1_to_utf8", "DROP CONVERSION cv{n}"),
+        ("CREATE LANGUAGE la{n} HANDLER plpgsql_call_handler", "DROP LANGUAGE la{n}"),
+        ("CREATE FOREIGN DATA WRAPPER fd{n}; CREATE SERVER sv{n} FOREIGN DATA WRAPPER fd{n}; CREATE USER MAPPING FOR CURRENT_USER SERVER sv{n}; CREATE FOREIGN TABLE ft{n} (i int) SERVER sv{n}", "DROP FOREIGN DATA WRAPPER fd{n} CASCADE"),
+        ("CREATE TEXT SEARCH TEMPLATE tt{n} (LEXIZE = dsimple_lexize); CREATE TEXT SEARCH DICTIONARY td{n} (TEMPLATE = tt{n}); CREATE TEXT SEARCH PARSER tp{n} (START = prsd_start, GETTOKEN = prsd_nexttoken, END = prsd_end, LEXTYPES = prsd_lextype); CREATE TEXT SEARCH CONFIGURATION tc{n} (PARSER = tp{n})", "DROP TEXT SEARCH CONFIGURATION tc{n}; DROP TEXT SEARCH PARSER tp{n}; DROP TEXT SEARCH DICTIONARY td{n}; DROP TEXT SEARCH TEMPLATE tt{n}"),
+        ("CREATE COLLATION co{n} FROM \"C\"", "DROP COLLATION co{n}"),
+        ("CREATE POLICY po{n} ON x{n} USING (true)", "DROP POLICY po{n} ON x{n}"),
+        ("CREATE PUBLICATION pu{n} FOR TABLE x{n}", "DROP PUBLICATION pu{n}"),
+        ("CREATE SUBSCRIPTION su{n} CONNECTION 'dbname=none' PUBLICATION p WITH (connect = false, slot_name = NONE, enabled = false, create_slot = false)", "DROP SUBSCRIPTION su{n}"),
+        ("CREATE EVENT TRIGGER et{n} ON sql_drop WHEN TAG IN ('DROP AGGREGATE') EXECUTE FUNCTION ef()", "DROP EVENT TRIGGER et{n}"),
+        ("COMMENT ON TABLE x{n} IS 'x'", "COMMENT ON TABLE x{n} IS NULL"),
+        ("CREATE ROLE ro{n}", "DROP ROLE ro{n}"),
+        ("CREATE EXTENSION {hstore|citext}", "DROP EXTENSION {hstore|citext}"),
+        ("ALTER FUNCTION pg_catalog.{lower|upper}(text) OWNER TO r", "ALTER FUNCTION pg_catalog.{lower|upper}(text) OWNER TO postgres"),
+        ("CREATE TABLE sp{n} (i int) TABLESPACE spare", "DROP TABLE sp{n}"),
+        ("ALTER TABLESPACE {one|two} OWNER TO r", "ALTER TABLESPACE {one|two} OWNER TO postgres"),
+        ("GRANT SELECT ON x{n} TO r; ALTER TABLE x{n} ALTER a TYPE bigint", "REVOKE SELECT ON x{n} FROM r; ALTER TABLE x{n} ALTER a TYPE int"),
+    ];
+
+    /// Records no statement in a transaction block writes.
+    const NOT_IN_A_BLOCK: &[(&str, &str)] = &[
+        ("min_mxids", "VACUUM's"),
+        ("sub_rels", "a subscription worker's, and CREATE SUBSCRIPTION's with a connection"),
+        ("unbuilt_indexes", "an upgrade's"),
+        ("bpchar_legacy_keys", "an upgrade's"),
+        ("partition_old_order", "an upgrade's"),
+        ("ts_removed", "a built-in text search object's DROP, refused"),
+    ];
+
+    /// Sets that are only ever put into, and why. Who writes the code that takes an entry out removes the set here, and
+    /// gives `KINDS` a statement that does it.
+    const FOR_GOOD: &[(&str, &str)] = &[
+        ("opmembers_removed", "a built-in family member dropped is gone: ADD makes a new one, with an oid of its own"),
+        ("class_has_rules", "relhasrules stays when the last rule is dropped, and nothing here clears it since"),
+    ];
+
+    /// Statement `sql` for number `n`.
+    fn numbered(sql: &str, n: usize) -> String {
+        let mut out = String::new();
+        let mut rest = sql;
+        while let Some((before, after)) = rest.split_once('{') {
+            let (what, after) = after.split_once('}').unwrap();
+            out += before;
+            match what.split_once('|') {
+                Some((even, odd)) => out += if n % 2 == 0 { even } else { odd },
+                None => out += &n.to_string(),
+            }
+            rest = after;
+        }
+        out + rest
+    }
+
+    /// A prepared CREATE and a prepared DROP of an object of every kind, all at once in one database: after a stop, or a crash,
+    /// the server starts, others' DDL goes on, and each finishes either way as if nothing had been. Every kind of catalog
+    /// record is written by one of them (`persist::tag_names`): a new one needs its line in `KINDS`. (A record in one of the
+    /// catalog's sets, `class_has_triggers`, is a key without a value: read as JSON, it kept the server from starting.)
+    #[test]
+    fn a_prepared_change_of_every_kind_survives_a_restart() {
+        let run = |s: &mut Session, sql: &str| {
+            for stmt in sql.split("; ") {
+                s.query(stmt).unwrap_or_else(|e| panic!("{stmt}: {} {}", e.code, e.message));
+            }
+        };
+        let mut seen: std::collections::BTreeMap<u8, [bool; 2]> = Default::default();
+        for (crash, odd) in [(false, 0), (true, 0), (false, 1), (true, 1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let open = |d: &std::path::Path| Engine::open(EngineOptions { data_dir: d.into(), max_prepared_transactions: 200, settings: vec![("wal_level".into(), "logical".into())], ..Default::default() }).unwrap();
+            let e = open(dir.path());
+            let mut s = connect(&e, 1);
+            run(&mut s, "CREATE ROLE r; CREATE SCHEMA other; CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN new;END'; CREATE FUNCTION ef() RETURNS event_trigger LANGUAGE plpgsql AS 'BEGIN END'");
+            run(&mut s, "SET allow_in_place_tablespaces = on; CREATE TABLESPACE one LOCATION ''; CREATE TABLESPACE two LOCATION ''; CREATE TABLESPACE spare LOCATION ''");
+            for i in 0..2 {
+                run(&mut s, &format!("CREATE TYPE rowt{i} AS (a int); CREATE FUNCTION asrow{i}(rowt{i}) RETURNS text LANGUAGE sql AS 'SELECT 1::text'"));
+            }
+            for (k, (create, drop)) in KINDS.iter().enumerate() {
+                for (n, dropped) in [(2 * k, false), (2 * k + 1, true)] {
+                    run(&mut s, &format!("CREATE TABLE x{n} (a int, b int); CREATE TABLE y{n} () INHERITS (x{n}); INSERT INTO x{n} SELECT i, i FROM generate_series(1, 20) i"));
+                    if dropped {
+                        run(&mut s, &numbered(create, n));
+                    }
+                    run(&mut s, &format!("BEGIN; {}; PREPARE TRANSACTION 'g{n}'", numbered(if dropped { drop } else { create }, n)));
+                }
+            }
+            {
+                let tp = s.state.db.twophase();
+                for t in tp.list.lock().iter().filter_map(|t| t.txn.as_ref()) {
+                    let (base, mine) = (t.catalog_base_cat.as_ref().unwrap(), t.catalog.as_ref().unwrap());
+                    for (tag, oid) in persist::changed_record_keys(base, mine) {
+                        seen.entry(tag).or_default()[persist::record_json(mine, tag, oid).unwrap().is_some() as usize] = true;
+                    }
+                }
+            }
+            // (A crash: the files as they are now.)
+            let copy = tempfile::tempdir().unwrap();
+            let at = if crash { copy.path() } else { dir.path() };
+            if crash {
+                assert!(std::process::Command::new("cp").arg("-r").arg(dir.path().join(".")).arg(at).status().unwrap().success());
+            }
+            drop(s);
+            e.shutdown();
+            drop(e);
+            let e = open(at);
+            let mut s = connect(&e, 1);
+            assert_eq!(get(&mut s, "SELECT count(*) FROM pg_prepared_xacts"), (2 * KINDS.len()).to_string());
+            run(&mut s, "CREATE TABLE beside (i int PRIMARY KEY); CREATE TRIGGER t BEFORE INSERT ON beside FOR EACH ROW EXECUTE FUNCTION tf(); CREATE TABLE beside2 () INHERITS (beside)");
+            for (k, (create, drop)) in KINDS.iter().enumerate() {
+                for (n, dropped) in [(2 * k, false), (2 * k + 1, true)] {
+                    let commit = (k + n + odd) % 2 == 0;
+                    run(&mut s, &format!("{} PREPARED 'g{n}'", if commit { "COMMIT" } else { "ROLLBACK" }));
+                    // (There now, or not: what does the opposite goes through.)
+                    run(&mut s, &numbered(if commit != dropped { drop } else { create }, n));
+                }
+            }
+            drop(s);
+            e.shutdown();
+            drop(e);
+            let e = open(at);
+            let mut s = connect(&e, 1);
+            assert_eq!(get(&mut s, "SELECT count(*) FROM pg_prepared_xacts"), "0");
+            run(&mut s, "DROP TABLE beside CASCADE");
+            drop(s);
+            e.shutdown();
+        }
+        let missed: Vec<_> = persist::tag_names().into_iter().filter(|(tag, name, set)| {
+            let [gone, there] = seen.get(tag).copied().unwrap_or_default();
+            // (A set's records both ways: put in and taken out.)
+            !(NOT_IN_A_BLOCK.iter().any(|x| x.0 == *name) || there && (gone || !set || FOR_GOOD.iter().any(|x| x.0 == *name)))
+        }).collect();
+        assert!(missed.is_empty(), "no prepared transaction here writes {missed:?}: a line in KINDS each, or in NOT_IN_A_BLOCK");
+    }
+
+    /// Every set's record as a state record has it, whatever wrote it: in the base or not, changed or not, and changed by
+    /// another since.
+    #[test]
+    fn sets_records_are_read_back() {
+        let none = serde_json::Map::new;
+        for (tag, name, _) in persist::tag_names().into_iter().filter(|t| t.2) {
+            for (now, was, is) in [(false, false, true), (true, true, false), (false, true, false), (true, false, true)] {
+                let mut cur = crate::catalog::Catalog::bootstrap("postgres");
+                let v = |b: bool| b.then(Bytes::new);
+                persist::apply_record(&mut cur, tag, 77, v(now).as_deref()).unwrap();
+                let (base, mine) = crate::txn::catmerge::recovered(&cur, &none(), &none(), vec![(tag, 77, v(is))], Some(vec![(tag, 77, v(was))])).unwrap_or_else(|e| panic!("{name}: {}", e.message));
+                for (c, want) in [(&base, was), (&mine, is)] {
+                    assert_eq!(persist::record_json(c, tag, 77).unwrap().is_some(), want, "{name} {now} {was} {is}");
+                }
+            }
+        }
+    }
+
+    /// A transaction whose state can't be read shuts its own database, whose logins say which it is, and the server starts.
+    /// To the others it runs on, over restarts: its ids and its subtransactions', its identifier, and that of another in that
+    /// database. Read again, by a build that can, it finishes; and DROP DATABASE takes it along.
+    #[test]
+    fn an_unreadable_prepared_transaction_shuts_its_database_only() {
+        use crate::storage::{Store, StoreOptions};
+        let at = |d: &std::path::Path, db: u32| d.join("base").join(db.to_string());
+        for way in ["read again", "rolled back", "dropped"] {
+            let dir = tempfile::tempdir().unwrap();
+            let e = open(dir.path());
+            let mut own = connect(&e, 1);
+            own.query("CREATE ROLE r").unwrap();
+            own.query("CREATE DATABASE d").unwrap();
+            let mut s = e.connect(2, "d", "postgres", "t").unwrap();
+            s.query("CREATE TABLE t (i int); CREATE TABLE u (i int)").unwrap();
+            s.query("BEGIN; INSERT INTO u VALUES (1); PREPARE TRANSACTION 'whole'").unwrap();
+            s.query("BEGIN; ALTER TABLE t OWNER TO r").unwrap();
+            let xid = get(&mut s, "SELECT pg_current_xact_id()::text");
+            s.query("SAVEPOINT a; INSERT INTO t VALUES (1)").unwrap();
+            s.query("PREPARE TRANSACTION 'broken'").unwrap();
+            let (db, subs) = {
+                let tp = s.state.db.twophase();
+                let l = tp.list.lock();
+                let g = l.iter().find(|g| g.info.gid == "broken").unwrap();
+                (g.info.db, g.txn.as_ref().unwrap().sub_xids())
+            };
+            assert_eq!(subs.len(), 1);
+            drop((s, own));
+            e.shutdown();
+            drop(e);
+            let write = |v: Option<Bytes>| {
+                let store = Store::open(&at(dir.path(), db), StoreOptions::default()).unwrap();
+                let was = store.get(&record_key("broken"), store.visible_ts()).unwrap().unwrap();
+                if let Some(v) = v {
+                    store.commit(vec![(record_key("broken"), Some(v))], |_| Ok(())).unwrap();
+                }
+                was
+            };
+            let good = write(None);
+            // Its last catalog record that is an object: no JSON any more.
+            let mut bad = good.to_vec();
+            let i = bad.windows(2).rposition(|w| w == b"\":").unwrap();
+            bad[i + 1] = b'!';
+            write(Some(bad.into()));
+            for start in 0..2 {
+                let e = open(dir.path());
+                for _ in 0..2 {
+                    let err = e.connect(3, "d", "postgres", "t").err().unwrap();
+                    assert!(err.message.starts_with("prepared transaction \"broken\" of database \"d\" can't be read: "), "{}", err.message);
+                    assert!(err.hint.is_some() && err.detail.is_some());
+                }
+                let mut s = connect(&e, 1);
+                assert_eq!(get(&mut s, "SELECT gid || ' ' || database FROM pg_prepared_xacts ORDER BY gid"), "broken d,whole d");
+                for x in [&xid, &subs[0].to_string()] {
+                    assert_eq!(get(&mut s, &format!("SELECT pg_xact_status('{x}')")), "in progress", "start {start}");
+                }
+                assert_eq!(get(&mut s, &format!("SELECT (pg_snapshot_xmin(pg_current_snapshot()) <= '{xid}')::int, (pg_current_xact_id() > '{}')::int", subs[0])), "1");
+                assert!(s.state.db.xids().horizon() <= xid.parse().unwrap());
+                s.query("BEGIN; CREATE TABLE x (i int)").unwrap();
+                assert_eq!(code_of(&mut s, "PREPARE TRANSACTION 'whole'"), "42710");
+                for sql in ["COMMIT PREPARED 'broken'", "COMMIT PREPARED 'whole'"] {
+                    let err = s.query(sql).err().unwrap();
+                    assert!(err.message.contains("can't be read"), "{sql}: {}", err.message);
+                }
+                // (It isn't known what the database refers to: no role goes.)
+                assert_ne!(code_of(&mut s, "DROP ROLE r"), "");
+                s.query("VACUUM").unwrap();
+                s.query("CREATE TABLE IF NOT EXISTS beside (i int)").unwrap();
+                drop(s);
+                e.shutdown();
+            }
+            if way == "rolled back" {
+                let e = open(dir.path());
+                let mut s = connect(&e, 1);
+                s.query("SET ROLE r").unwrap();
+                assert_eq!(code_of(&mut s, "ROLLBACK PREPARED 'broken'"), "42501");
+                assert_eq!(code_of(&mut s, "COMMIT PREPARED 'broken'"), "XX001");
+                assert!(e.connect(3, "d", "postgres", "t").is_err());
+                s.query("RESET ROLE").unwrap();
+                s.query("ROLLBACK PREPARED 'broken'").unwrap();
+                assert_eq!(get(&mut s, "SELECT gid FROM pg_prepared_xacts"), "whole");
+                assert_eq!(get(&mut s, &format!("SELECT pg_xact_status('{xid}')")), "aborted");
+                assert_eq!(code_of(&mut s, "COMMIT PREPARED 'whole'"), "0A000");
+                drop(s);
+                e.shutdown();
+                drop(e);
+                let e = open(dir.path());
+                let mut s = e.connect(1, "d", "postgres", "t").unwrap();
+                s.query("COMMIT PREPARED 'whole'").unwrap();
+                assert_eq!(get(&mut s, "SELECT count(*) FROM t"), "0");
+                assert_eq!(get(&mut s, "SELECT i FROM u"), "1");
+                assert_eq!(get(&mut s, "SELECT count(*) FROM pg_class WHERE relowner = 'r'::regrole"), "0");
+                s.query("ALTER TABLE t ADD j int; DROP ROLE r").unwrap();
+                drop(s);
+                e.shutdown();
+            } else if way == "read again" {
+                write(Some(good));
+                let e = open(dir.path());
+                let mut s = e.connect(1, "d", "postgres", "t").unwrap();
+                s.query("COMMIT PREPARED 'broken'").unwrap();
+                s.query("ROLLBACK PREPARED 'whole'").unwrap();
+                assert_eq!(get(&mut s, "SELECT i FROM t"), "1");
+                assert_eq!(get(&mut s, "SELECT count(*) FROM u"), "0");
+                assert_eq!(get(&mut s, &format!("SELECT pg_xact_status('{xid}')")), "committed");
+                drop(s);
+                e.shutdown();
+            } else {
+                for start in 0..2 {
+                    let e = open(dir.path());
+                    let mut s = connect(&e, 1);
+                    if start == 0 {
+                        s.query("DROP DATABASE d").unwrap();
+                        assert_eq!(get(&mut s, &format!("SELECT pg_xact_status('{xid}')")), "aborted");
+                        s.query("DROP ROLE r").unwrap();
+                        s.query("BEGIN; CREATE TABLE y (i int); PREPARE TRANSACTION 'broken'").unwrap();
+                        s.query("COMMIT PREPARED 'broken'").unwrap();
+                    }
+                    assert_eq!(get(&mut s, "SELECT count(*) FROM pg_prepared_xacts"), "0");
+                    drop(s);
+                    e.shutdown();
+                }
+            }
+        }
+    }
+
+    /// Everything a transaction can have left is as if it had never been once it is rolled back unread, then and after a
+    /// restart: rows it changed, deleted, locked alone or with others, its subtransactions', what it created, its locks, its
+    /// place among the serializable ones.
+    #[test]
+    fn a_transaction_rolled_back_unread_leaves_nothing() {
+        for iso in ["READ COMMITTED", "SERIALIZABLE"] {
+            let dir = tempfile::tempdir().unwrap();
+            let e = open(dir.path());
+            let mut own = connect(&e, 1);
+            own.query("CREATE DATABASE d").unwrap();
+            let mut s = e.connect(2, "d", "postgres", "t").unwrap();
+            s.query("CREATE TABLE t (i int PRIMARY KEY, v int); INSERT INTO t SELECT i, 0 FROM generate_series(1, 9) i; CREATE TABLE c (t int REFERENCES t); CREATE SEQUENCE q").unwrap();
+            s.query(&format!("BEGIN ISOLATION LEVEL {iso}")).unwrap();
+            for sql in [
+                "SELECT count(*) FROM t",
+                "UPDATE t SET v = 1 WHERE i = 1",
+                "DELETE FROM t WHERE i = 2",
+                "SELECT i FROM t WHERE i = 3 FOR UPDATE",
+                "SELECT i FROM t WHERE i = 4 FOR SHARE",
+                "SAVEPOINT a",
+                "UPDATE t SET v = 2 WHERE i IN (1, 5)",
+                "INSERT INTO t VALUES (10, 1)",
+                "INSERT INTO c VALUES (6)",
+                "RELEASE a",
+                "CREATE TABLE made (i int PRIMARY KEY)",
+                "INSERT INTO made SELECT generate_series(1, 500)",
+                "CREATE INDEX made_v ON t (v)",
+                "ALTER SEQUENCE q RESTART 50",
+                "LOCK TABLE c IN ACCESS EXCLUSIVE MODE",
+                "PREPARE TRANSACTION 'broken'",
+            ] {
+                s.query(sql).unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+            }
+            let store = s.state.db.store.clone();
+            let b = store.get(&record_key("broken"), store.visible_ts()).unwrap().unwrap();
+            store.commit(vec![(record_key("broken"), Some(b.slice(..b.len() - 9)))], |_| Ok(())).unwrap();
+            drop((s, own, store));
+            e.shutdown();
+            drop(e);
+            for start in 0..2 {
+                let e = open(dir.path());
+                let mut s = connect(&e, 1);
+                if start == 0 {
+                    assert!(e.connect(3, "d", "postgres", "t").is_err());
+                    s.query("ROLLBACK PREPARED 'broken'").unwrap();
+                }
+                assert_eq!(get(&mut s, "SELECT count(*) FROM pg_prepared_xacts"), "0");
+                let mut d = e.connect(3, "d", "postgres", "t").unwrap();
+                let at = format!("{iso}, start {start}");
+                d.query("SET lock_timeout = '100ms'").unwrap();
+                assert_eq!(get(&mut d, "SELECT i * 10 + v FROM t ORDER BY i"), "10,20,30,40,50,60,70,80,90", "{at}");
+                assert_eq!(get(&mut d, "SELECT count(*) FROM c"), "0", "{at}");
+                assert_eq!(get(&mut d, "SELECT count(*) FROM pg_class WHERE relname LIKE 'made%'"), "0", "{at}");
+                assert_eq!(get(&mut d, "SELECT count(*) FROM pg_locks WHERE pid IS NULL"), "0", "{at}");
+                assert_eq!(get(&mut d, "SELECT nextval('q')"), if start == 0 { "1" } else { "2" }, "{at}");
+                d.query("BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT count(*) FROM t; SELECT i FROM t FOR UPDATE; UPDATE t SET v = v; INSERT INTO t VALUES (10, 0); DELETE FROM t WHERE i = 10; ALTER TABLE c ADD x int; ALTER TABLE c DROP x; COMMIT").unwrap();
+                d.query("CREATE TABLE made (i int PRIMARY KEY); INSERT INTO made VALUES (1); CREATE INDEX made_v ON t (v)").unwrap();
+                assert_eq!(get(&mut d, "SELECT count(*) FROM made"), "1", "{at}");
+                d.query("DROP TABLE made; DROP INDEX made_v").unwrap();
+                d.query("VACUUM t").unwrap();
+                drop((s, d));
+                e.shutdown();
+            }
+        }
+    }
+
+    /// Two that can't be read: each is rolled back for itself, and the database opens after the second.
+    #[test]
+    fn unreadable_prepared_transactions_are_rolled_back_one_by_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = open(dir.path());
+        let mut own = connect(&e, 1);
+        own.query("CREATE DATABASE d").unwrap();
+        let mut s = e.connect(2, "d", "postgres", "t").unwrap();
+        s.query("CREATE TABLE t (i int)").unwrap();
+        let store = s.state.db.store.clone();
+        for g in ["one", "two"] {
+            s.query(&format!("BEGIN; INSERT INTO t VALUES (1); PREPARE TRANSACTION '{g}'")).unwrap();
+            let b = store.get(&record_key(g), store.visible_ts()).unwrap().unwrap();
+            store.commit(vec![(record_key(g), Some(b.slice(..b.len() - 9)))], |_| Ok(())).unwrap();
+        }
+        drop((s, own, store));
+        e.shutdown();
+        drop(e);
+        let e = open(dir.path());
+        let mut s = connect(&e, 1);
+        for (g, left) in [("two", "one"), ("one", "")] {
+            assert!(e.connect(3, "d", "postgres", "t").is_err());
+            // What needs the database, or it to be nobody's, says why it is shut.
+            for sql in ["ALTER DATABASE d RENAME TO dd", "CREATE DATABASE dd TEMPLATE d"] {
+                let err = s.query(sql).err().unwrap();
+                assert!(err.code == "XX001" && err.message.contains("can't be read") && err.hint.is_some(), "{sql}: {}", err.message);
+            }
+            // An opening that doesn't get to it: nothing is said to be rolled back, and it stays.
+            let tp = s.state.db.twophase();
+            assert!(!tp.discard(g, true, |_| Ok(())).unwrap());
+            assert!(e.connect(3, "d", "postgres", "t").is_err());
+            // Several at once: one did it, for the others there is none.
+            let at = std::sync::Barrier::new(4);
+            let mut said: Vec<&str> = std::thread::scope(|t| {
+                let all: Vec<_> = (10..14)
+                    .map(|pid| {
+                        let (e, at) = (&e, &at);
+                        t.spawn(move || {
+                            let mut s = connect(e, pid);
+                            at.wait();
+                            code_of(&mut s, &format!("ROLLBACK PREPARED '{g}'"))
+                        })
+                    })
+                    .collect();
+                all.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            said.sort();
+            assert_eq!(said, ["", "42704", "42704", "42704"]);
+            assert_eq!(get(&mut s, "SELECT gid FROM pg_prepared_xacts"), left);
+        }
+        let mut d = e.connect(3, "d", "postgres", "t").unwrap();
+        d.query("ALTER TABLE t ADD j int").unwrap();
+        assert_eq!(get(&mut d, "SELECT count(*) FROM t"), "0");
+        drop((s, d));
+        e.shutdown();
+    }
+
+    /// Sessions that roll back unreadable ones beside logins, whose openings fail again and again: each is rolled back once, and
+    /// for the others it is gone; the one nobody finishes is listed all the time.
+    #[test]
+    fn a_shut_database_opened_again_and_again_keeps_its_list() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        for round in 0..30 {
+            let dir = tempfile::tempdir().unwrap();
+            let e = open(dir.path());
+            let mut own = connect(&e, 1);
+            own.query("CREATE DATABASE d").unwrap();
+            let mut s = e.connect(2, "d", "postgres", "t").unwrap();
+            s.query("CREATE TABLE t (i int)").unwrap();
+            let store = s.state.db.store.clone();
+            const GIDS: [&str; 4] = ["one", "two", "three", "whole"];
+            for g in GIDS {
+                s.query(&format!("BEGIN; INSERT INTO t VALUES (1); PREPARE TRANSACTION '{g}'")).unwrap();
+                if g != "whole" {
+                    let b = store.get(&record_key(g), store.visible_ts()).unwrap().unwrap();
+                    store.commit(vec![(record_key(g), Some(b.slice(..b.len() - 9)))], |_| Ok(())).unwrap();
+                }
+            }
+            drop((s, own, store));
+            e.shutdown();
+            drop(e);
+            let e = open(dir.path());
+            let (stop, at) = (AtomicBool::new(false), std::sync::Barrier::new(3));
+            let mut said: Vec<(&str, &str)> = std::thread::scope(|t| {
+                let (e, stop, at) = (&e, &stop, &at);
+                for l in 0..3 {
+                    t.spawn(move || while !stop.load(Relaxed) {
+                        drop(e.connect(100 + l, "d", "postgres", "t"));
+                    });
+                }
+                let listed = t.spawn(move || {
+                    let mut s = connect(e, 90);
+                    while !stop.load(Relaxed) {
+                        assert_eq!(get(&mut s, "SELECT gid FROM pg_prepared_xacts WHERE gid = 'whole'"), "whole");
+                    }
+                });
+                let all: Vec<_> = (0..3)
+                    .map(|w| {
+                        t.spawn(move || {
+                            let mut s = connect(e, 10 + w as i32);
+                            at.wait();
+                            (0..3).map(|k| GIDS[(k + w * (round % 2)) % 3]).map(|g| (g, code_of(&mut s, &format!("ROLLBACK PREPARED '{g}'")))).collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                let said: Vec<_> = all.into_iter().map(|h| h.join()).collect();
+                stop.store(true, Relaxed);
+                listed.join().unwrap();
+                said.into_iter().flat_map(|s| s.unwrap()).collect()
+            });
+            said.sort();
+            assert_eq!(said, ["one", "three", "two"].iter().flat_map(|g| ["", "42704", "42704"].map(|c| (*g, c))).collect::<Vec<_>>());
+            let mut s = e.connect(1, "d", "postgres", "t").unwrap();
+            s.query("COMMIT PREPARED 'whole'").unwrap();
+            assert_eq!(get(&mut s, "SELECT count(*) FROM t"), "1");
+            drop(s);
+            e.shutdown();
+        }
+    }
+
+    /// One whose subtransactions' ids can't be read could be anybody's: the server doesn't start.
+    #[test]
+    fn unknown_ids_of_a_prepared_transaction_keep_the_server_from_starting() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = open(dir.path());
+        let mut s = connect(&e, 1);
+        s.query("CREATE TABLE t (i int); BEGIN; SAVEPOINT a; INSERT INTO t VALUES (1); PREPARE TRANSACTION 'p'").unwrap();
+        let store = s.state.db.store.clone();
+        let b = store.get(&record_key("p"), store.visible_ts()).unwrap().unwrap();
+        let info = s.state.db.twophase().list().remove(0);
+        let next = s.state.db.xids().next();
+        let sub = sub_ids(&info, &b, next).unwrap()[0];
+        let mut e2 = Enc::default();
+        e2.u64(sub);
+        let i = b.windows(8).position(|w| w == &e2.0[..]).unwrap();
+        // (The last is what the server is started with: far enough past the saved counter too, which is ahead of `next`.)
+        for bad in [info.xid, 0, u64::MAX, next + IDS_AHEAD, next + 2 * IDS_AHEAD] {
+            let mut enc = Enc::default();
+            enc.u64(bad);
+            let mut b = b.to_vec();
+            b[i..i + 8].copy_from_slice(&enc.0);
+            assert!(sub_ids(&info, &b, next).is_err(), "{bad}");
+            store.commit(vec![(record_key("p"), Some(b.into()))], |_| Ok(())).unwrap();
+        }
+        drop((s, store));
+        e.shutdown();
+        drop(e);
+        let settings = vec![("wal_level".into(), "logical".into())];
+        assert!(Engine::open(EngineOptions { data_dir: dir.path().into(), max_prepared_transactions: 5, settings, ..Default::default() }).is_err());
+    }
+
+    /// The id counter's saves failed for a while (the data directory couldn't be written), then the server ended: it starts with
+    /// ids it has handed out long ago, and a transaction prepared since is whole.
+    #[test]
+    fn a_prepared_transaction_far_past_the_saved_counter() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = open(dir.path());
+        let mut s = connect(&e, 1);
+        s.query("CREATE TABLE t (i int)").unwrap();
+        let saved = s.state.db.xids().next();
+        let subs = |n| format!("BEGIN; {}", "SAVEPOINT s; INSERT INTO t VALUES (1); RELEASE s; ".repeat(n));
+        s.query(&format!("{}; COMMIT; {}; PREPARE TRANSACTION 'late'", subs(1500), subs(3000))).unwrap();
+        let next = s.state.db.xids().next();
+        assert!(next > saved + 4500);
+        drop(s);
+        e.shutdown();
+        drop(e);
+        let file = dir.path().join("databases.json");
+        let mut r: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert!(r["next_xid"].as_u64().unwrap() >= next);
+        r["next_xid"] = saved.into();
+        std::fs::write(&file, serde_json::to_vec(&r).unwrap()).unwrap();
+        let e = open(dir.path());
+        let mut s = connect(&e, 1);
+        assert!(s.state.db.xids().next() >= next);
+        s.query("COMMIT PREPARED 'late'").unwrap();
+        assert_eq!(get(&mut s, "SELECT count(*) FROM t"), "4500");
         drop(s);
         e.shutdown();
     }

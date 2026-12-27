@@ -57,7 +57,7 @@ export function FilesWorkspace({ repo, rev, at, path, dir, children }: { repo: R
   useEffect(() => setSheet(false), [rev, path]);
 
   return (
-    <div className="flex min-h-[calc(100svh-var(--public-top))] min-w-0 flex-1" style={{ "--files-top": "calc(var(--public-top) + 3rem)" } as CSSProperties}>
+    <div className="flex min-h-[calc(100svh-var(--public-top)-var(--around,0px))] min-w-0 flex-1" style={{ "--files-top": "calc(var(--public-top) + 3rem)" } as CSSProperties}>
       {shown && (
         <aside aria-label="Files" className="relative hidden shrink-0 border-r border-line xl:block" style={{ width: w }}>
           <TreePanel
@@ -67,7 +67,7 @@ export function FilesWorkspace({ repo, rev, at, path, dir, children }: { repo: R
             path={path}
             dir={dir}
             inset
-            className="sticky top-(--public-top) h-[calc(100svh-var(--public-top))]"
+            className="sticky top-(--public-top) h-[calc(100svh-var(--public-top)-var(--around,0px))]"
             action={
               <button type="button" onClick={() => showTree(false)} aria-label="Hide the file tree" title="Hide the file tree" className={CORNER}>
                 <PanelLeftClose className="size-4" />
@@ -176,7 +176,7 @@ function Resizer({ width: w }: { width: number }) {
     >
       <span
         aria-hidden
-        className={`sticky top-(--public-top) mx-auto block h-[calc(100svh-var(--public-top))] w-px transition-colors duration-150 group-hover:bg-accent/70 group-focus-visible:bg-accent ${
+        className={`sticky top-(--public-top) mx-auto block h-[calc(100svh-var(--public-top)-var(--around,0px))] w-px transition-colors duration-150 group-hover:bg-accent/70 group-focus-visible:bg-accent ${
           dragging ? "bg-accent" : "bg-transparent"
         }`}
       />

@@ -1164,8 +1164,16 @@ async fn draining_ends_streams_and_long_polls() {
     let (status, took) = poll.await.unwrap();
     assert_eq!(status, 200);
     assert!(took < Duration::from_secs(5), "{took:?}");
-    let r = h.http.get(h.url("/v1/health")).send().await;
-    if let Ok(r) = r {
-        assert_eq!(r.status(), 503);
-    }
+
+    // What still comes in is answered: the listener ends with the process, not before.
+    assert_eq!(h.http.get(h.url("/v1/health")).send().await.unwrap().status(), 503);
+    let (s, v) = h.post("/v1/vhosts/%2F/queues/drain/messages", json!({"body": "late"})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(h.receive("drain", json!({})).await[0]["body"], "late");
+    // A new event stream only ends: an `EventSource` comes back after that, and never after a 503.
+    let r = h.http.get(h.url("/v1/vhosts/%2F/queues/drain/events")).basic_auth("guest", Some("guest")).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let mut ev = Events::new(r);
+    assert_eq!(ev.next(Duration::from_secs(5)).await.unwrap().0, "close");
+    assert!(ev.next(Duration::from_secs(5)).await.is_none());
 }

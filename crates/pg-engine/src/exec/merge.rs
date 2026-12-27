@@ -6,7 +6,7 @@ use super::dml::{
     Inserted, Owner, delete_row, insert_new, insert_routed, key_of, move_row, new_row,
     partition_ok, update_row_rls,
 };
-use super::scan::{Locked, Xltw, data_key, decode_table_row, lock_row, sys_values};
+use super::scan::{Locked, NUM_SYS_COLS, Xltw, data_key, decode_table_row, lock_row, sys_values};
 use super::trigger::{self, AfterRow};
 use super::{BoxNode, ExecCtx, Node, Row, eval_all};
 use crate::catalog::trigger_type as tt;
@@ -291,16 +291,36 @@ impl MergeNode {
                     Locked::Newer(bytes) => {
                         // Updated concurrently: re-check the join and the WHEN clauses
                         // against the new version.
-                        let mut fresh = decode_table_row(&t, &bytes)?;
-                        if let Some(m) = member {
-                            child_old = Some(fresh.clone());
-                            fresh = project(&p.members[m].map, &fresh);
+                        // (pull_up_sublinks: of an outer join's condition only what reads nothing but its nullable
+                        // side is made a join, below it. The target is that with WHEN NOT MATCHED [BY TARGET]; with
+                        // BY SOURCE it isn't, and the sub-selects stay what they are, asked again by `holds`.)
+                        let acts = |w: MergeWhen| p.actions.iter().any(|a| a.when == w && !matches!(a.cmd, MergeCmd::Nothing));
+                        let (by_source, by_target) = (acts(MergeWhen::NotMatchedBySource), acts(MergeWhen::NotMatchedByTarget));
+                        let mut others = Vec::new();
+                        if let Some(c) = &p.join_cond {
+                            crate::sql::binder::optimize::conjuncts(c.clone(), &mut others);
                         }
-                        row.splice(off..off + n, fresh);
-                        if has_source
-                            && let Some(c) = &p.join_cond
-                            && !eval_bool(c, &row, ctx)?
-                        {
+                        let (found, others): (Vec<_>, Vec<_>) = others
+                            .into_iter()
+                            .partition(|c| !by_source && super::epq::finds(c) && (!by_target || c.columns().iter().all(|&i| i >= off)));
+                        let read = (!found.is_empty()).then(|| row.clone());
+                        let map = member.map(|m| &p.members[m].map[..]);
+                        let fresh = super::epq::put_newer(&mut row, off, p.sys, (&t, map, &dkey), &bytes, ctx)?;
+                        child_old = member.map(|_| fresh);
+                        let holds = |c: &Option<crate::sql::expr::Expr>| c.as_ref().map_or(Ok(true), |c| eval_bool(c, &row, ctx));
+                        // (As 18.6, a row that had no source row isn't checked again.)
+                        let seen = !has_source || holds(&p.visible)?;
+                        if !seen && by_source && !by_target {
+                            // (Its join returns target rows only, and this one is no longer there for it.)
+                            return Ok(None);
+                        }
+                        let mut joined = seen
+                            && others.iter().try_fold(true, |all, c| Ok::<_, Error>(all && eval_bool(c, &row, ctx)?))?
+                            && found.iter().try_fold(true, |all, c| Ok::<_, Error>(all && super::epq::holds(c, &row, ctx)?))?;
+                        if let (Some(read), true) = (&read, joined) {
+                            joined = found.iter().try_fold(true, |all, c| Ok::<_, Error>(all && super::epq::found_again(c, read, &row, ctx)?))?;
+                        }
+                        if has_source && !joined {
                             let mut source_only = row.clone();
                             for v in &mut source_only[off..=kpos] {
                                 *v = Value::Null;
@@ -348,13 +368,18 @@ impl MergeNode {
                 Some(m) => project(&p.members[m].map, r),
                 None => r.clone(),
             };
+            // (Its system columns too, after its own, where a policy reads them.)
+            let existing = |r: &Row| match p.sys {
+                true => r.iter().chain(&row[kpos + 1..kpos + 1 + NUM_SYS_COLS]).cloned().collect(),
+                false => r.clone(),
+            };
             match cmd {
                 MergeCmd::Update {
                     sets,
                     rls_existing,
                     rls_new,
                 } => {
-                    check_target_rls(rls_existing, &old, ctx)?;
+                    check_target_rls(rls_existing, existing(&old), ctx)?;
                     let mut new = old.clone();
                     super::dml::assign(&mut new, sets, &row, ctx)?;
                     if trigger::any(&rules.triggers, true, true, tt::UPDATE, ctx) {
@@ -443,7 +468,7 @@ impl MergeNode {
                     return self.returning(row, stored, &key, t.oid, "UPDATE", ctx);
                 }
                 MergeCmd::Delete { rls_existing } => {
-                    check_target_rls(rls_existing, &old, ctx)?;
+                    check_target_rls(rls_existing, existing(&old), ctx)?;
                     if trigger::any(&rules.triggers, true, true, tt::DELETE, ctx)
                         && !trigger::before_delete(&rules.triggers, &t, &old, ctx)?
                     {
@@ -510,8 +535,19 @@ impl MergeNode {
         row.splice(off..off + n, target);
         if p.sys && !key.is_empty() {
             let xid = ctx.txn.borrow_mut().cur_xid();
-            for (i, v) in sys_values(key, xid, 0, table).into_iter().enumerate() {
-                row[off + n + 1 + i] = v;
+            let at = off + n + 1;
+            if action == "DELETE" {
+                // (The version deleted, as it was read, and who deleted it.)
+                row[at + 3] = Value::Oid(xid as u32);
+            } else {
+                for (i, v) in sys_values(key, xid, 0, table).into_iter().enumerate() {
+                    row[at + i] = v;
+                }
+                if (p.old_new.is_some() || p.returning.iter().any(|e| e.columns().contains(&at)))
+                    && let Some(tid) = super::dml::tid_at(key, ctx)?
+                {
+                    row[at] = tid;
+                }
             }
         }
         row.push(Value::Text(action.into()));
@@ -544,9 +580,9 @@ fn project(map: &[Option<usize>], child: &[Value]) -> Row {
 
 /// Row-level security USING checks of the target row an UPDATE / DELETE action changes: a
 /// row that fails is an error, not skipped.
-fn check_target_rls(checks: &[RlsCheck], row: &[Value], ctx: &ExecCtx) -> Result<()> {
+fn check_target_rls(checks: &[RlsCheck], row: Row, ctx: &ExecCtx) -> Result<()> {
     for c in checks {
-        if eval(&c.expr, row, ctx)? != Value::Bool(true) {
+        if !eval_bool(&c.expr, &row, ctx)? {
             let msg = match &c.policy {
                 Some(p) => format!(
                     "target row violates row-level security policy \"{p}\" (USING expression) for table \"{}\"",

@@ -50,6 +50,10 @@ pub struct Budget {
     small: usize,
     /// What any database may have, whatever its owner's plan.
     least: usize,
+    /// So many wait at a time, and so many of one owner's. More are refused at once.
+    waiting: (usize, usize),
+    /// All of it is one database's: whoever waits stands behind the first.
+    one: bool,
     held: Mutex<Held>,
 }
 
@@ -101,13 +105,23 @@ impl Budget {
 
     /// One that is given away in parts of about this size: an owner with one of them holds next to nothing.
     pub fn of_parts(share: Share, part: usize) -> Arc<Self> {
-        Arc::new(Budget { share, small: part.max(1), least: share.database, held: Mutex::default() })
+        Self::make(share, part, share.database, (WAITING, WAITING_EACH))
+    }
+
+    /// The same for one database alone, for which `waiting` may wait at a time.
+    pub fn of_one(size: usize, waiting: usize) -> Arc<Self> {
+        let share = Share { node: size, owner: size, database: size };
+        Arc::new(Budget { share, small: 1, least: size, waiting: (waiting, waiting), one: true, held: Mutex::default() })
     }
 
     /// One in which an owner's percentage counts for each of their databases too, but no database has less
     /// than `least`: what the largest thing takes that everybody may ask for.
     pub fn for_plans(share: Share, least: usize) -> Arc<Self> {
-        Arc::new(Budget { share, small: (share.owner / 256).max(1), least: least.min(share.database), held: Mutex::default() })
+        Self::make(share, share.owner / 256, least.min(share.database), (WAITING, WAITING_EACH))
+    }
+
+    fn make(share: Share, small: usize, least: usize, waiting: (usize, usize)) -> Arc<Self> {
+        Arc::new(Budget { share, small: small.max(1), least, waiting, one: false, held: Mutex::default() })
     }
 
     /// `n` of it, now or not at all.
@@ -119,22 +133,34 @@ impl Budget {
     /// `n` of it, as soon as there is so much, but no later than `until`. Those of the same owner or database get it in the order
     /// they asked in; only who asks for next to nothing doesn't stand behind the others.
     pub async fn wait(self: &Arc<Self>, who: &Who, n: usize, until: Instant) -> Result<Hold, Full> {
-        let got = {
+        let mut got = {
             let mut h = self.held.lock();
             if (h.waiting.is_empty() || n <= self.small) && self.add(&mut h, who, n).is_ok() {
                 return Ok(self.hold(who, n));
             }
             let (to, got) = oneshot::channel();
-            let theirs = || h.waiting.iter().filter(|w| w.who.owner == who.owner && !w.to.is_closed()).count();
-            if h.waiting.len() < WAITING && until > Instant::now() && theirs() < WAITING_EACH {
-                h.waiting.push_back(Waiting { who: who.clone(), n, to });
+            let (all, each) = self.waiting;
+            if self.one && h.waiting.len() >= all {
+                h.waiting.retain(|w| !w.to.is_closed());
             }
-            got
+            let theirs = || h.waiting.iter().filter(|w| w.who.owner == who.owner && !w.to.is_closed()).count();
+            // (Who doesn't get in line mustn't cost a walk along it.)
+            if h.waiting.len() >= all || until <= Instant::now() || theirs() >= each {
+                return self.add(&mut h, who, n).map(|()| self.hold(who, n));
+            }
+            h.waiting.push_back(Waiting { who: who.clone(), n, to });
+            InLine { of: self, got, waits: true }
         };
         self.grant();
-        match tokio::time::timeout_at(until, got).await {
-            Ok(Ok(hold)) => Ok(hold),
-            _ => self.take(who, n),
+        match tokio::time::timeout_at(until, &mut got.got).await {
+            Ok(Ok(hold)) => {
+                got.waits = false;
+                Ok(hold)
+            }
+            _ => {
+                drop(got);
+                self.take(who, n)
+            }
         }
     }
 
@@ -210,8 +236,20 @@ impl Budget {
             if h.waiting.is_empty() {
                 return;
             }
+            // (Many of one database may wait, and all may give up at once: only the first is looked at.)
+            while self.one && let Some(w) = h.waiting.pop_front() {
+                if w.to.is_closed() {
+                    continue;
+                }
+                if self.add(&mut h, &w.who, w.n).is_err() {
+                    h.waiting.push_front(w);
+                    break;
+                }
+                granted.push((w.to, self.hold(&w.who, w.n)));
+            }
             let (mut owners, mut databases, mut node) = (HashSet::new(), HashSet::new(), None);
-            for w in std::mem::take(&mut h.waiting) {
+            let all = if self.one { VecDeque::new() } else { std::mem::take(&mut h.waiting) };
+            for w in all {
                 if w.to.is_closed() {
                     continue;
                 }
@@ -257,6 +295,22 @@ impl Budget {
         }
         drop(h);
         self.grant();
+    }
+}
+
+/// A place in the queue. Who gives up leaves it at once: others stand behind it, or find it full.
+struct InLine<'a> {
+    of: &'a Arc<Budget>,
+    got: oneshot::Receiver<Hold>,
+    waits: bool,
+}
+
+impl Drop for InLine<'_> {
+    fn drop(&mut self) {
+        if self.waits {
+            self.got.close();
+            self.of.grant();
+        }
     }
 }
 
@@ -368,6 +422,30 @@ mod tests {
     fn nothing_is_left(b: &Budget) -> bool {
         let h = b.held.lock();
         h.node == 0 && h.owners.is_empty() && h.databases.is_empty() && h.waiting.is_empty()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn who_gives_up_leaves_the_queue() {
+        let (b, who) = (Budget::of_one(100, 10), Who::new("a", "a"));
+        let first = b.take(&who, 60).unwrap();
+        let wait = |n, seconds| {
+            let (b, who) = (b.clone(), who.clone());
+            tokio::spawn(async move { b.wait(&who, n, Instant::now() + Duration::from_secs(seconds)).await.map(|h| (h, Instant::now())) })
+        };
+        let began = Instant::now();
+        // Ten ask for more than is left, and nobody else gets in line.
+        let many: Vec<_> = (0..9).map(|_| wait(50, 1)).chain([wait(50, 100)]).collect();
+        tokio::task::yield_now().await;
+        assert!(wait(50, 100).await.unwrap().is_err());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        // Nine have given up. What fits stands behind the one that is left, until it goes too: by itself or because nobody asks any more.
+        let small = wait(30, 100);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(!small.is_finished());
+        many[9].abort();
+        assert_eq!(small.await.unwrap().unwrap().1 - began, Duration::from_secs(4));
+        drop(first);
+        assert!(nothing_is_left(&b));
     }
 
     #[tokio::test]

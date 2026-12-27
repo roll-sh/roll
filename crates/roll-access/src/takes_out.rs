@@ -65,7 +65,7 @@ fn left(access: &Access, fixed: &Fixed, way: TakesOut, method: &str, params: &[(
             let (service, to) = match params.iter().find(|(k, _)| k == "tid") {
                 // An accept: the service and where it was offered. One that isn't known is roll
                 // apps' 404, and what it can't read here it asks again before it moves it.
-                Some((_, tid)) => match access.resolvers.resolve("apps-transfer-sides", tid) {
+                Some((_, tid)) => match access.resolvers.look("apps-transfer-sides", tid)? {
                     Some(t) => (t.id, t.projects.and_then(|p| p.last().cloned())),
                     None => return Ok(Vec::new()),
                 },

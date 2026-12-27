@@ -64,6 +64,8 @@ const OWNER_EVENTS: usize = 4096;
 #[derive(Default)]
 pub struct Agents {
     links: Mutex<HashMap<String, LinkHandle>>,
+    /// Sandboxes' previews: connections, and who was let in lately (`sandbox/ports.rs`).
+    pub(crate) previews: sandbox::ports::Previews,
     owners: Mutex<HashMap<String, Arc<OwnerHub>>>,
     /// When this node took each owner's lease: its machines are reconnecting just after.
     taken: Mutex<HashMap<String, tokio::time::Instant>>,
@@ -90,6 +92,11 @@ pub struct Agents {
     /// output from it), in ms by machine: the sandbox reconciler folds it into the durable
     /// `last_active_at` at each look.
     touched: Mutex<HashMap<String, i64>>,
+    /// When each machine last showed signs of work, in ms: its records, its output, its CPU
+    /// (`sandbox/wake.rs`, a thread that's stuck).
+    worked: Mutex<HashMap<String, i64>>,
+    /// What's known of the work on machines past their end.
+    pub(crate) unpushed: sandbox::unpushed::Looks,
     /// Woken whenever a link attaches (a woken sandbox's command waits for its daemon).
     linked: Notify,
     /// The task that asks roll code projects to pull runs (`pull.rs`).
@@ -178,6 +185,17 @@ pub(crate) struct Attached {
     pub(crate) close: Arc<Closer>,
 }
 
+/// Machine `id`'s time in `times` is now.
+fn note(times: &Mutex<HashMap<String, i64>>, id: &str) {
+    let now = code_sql::now_ms();
+    let mut times = times.lock();
+    if times.len() > 4096 {
+        // Older than any window anyone sets.
+        times.retain(|_, t| now - *t < 24 * 3_600_000);
+    }
+    times.insert(id.to_string(), now);
+}
+
 impl Agents {
     pub(crate) fn hub(&self, owner_id: &str) -> Arc<OwnerHub> {
         let mut owners = self.owners.lock();
@@ -218,18 +236,22 @@ impl Agents {
 
     /// The machine did something just now (the relay saw it).
     pub(crate) fn touch(&self, machine_id: &str) {
-        let now = code_sql::now_ms();
-        let mut touched = self.touched.lock();
-        if touched.len() > 4096 {
-            // Older than any idle window anyone sets: already folded into `last_active_at`.
-            touched.retain(|_, t| now - *t < 24 * 3_600_000);
-        }
-        touched.insert(machine_id.to_string(), now);
+        note(&self.touched, machine_id);
     }
 
-    /// When the machine last did something the relay saw on this node, if it did.
+    /// When the relay last saw something done on the machine (this node only).
     pub(crate) fn touched(&self, machine_id: &str) -> Option<i64> {
         self.touched.lock().get(machine_id).copied()
+    }
+
+    /// The machine shows signs of work now.
+    pub(crate) fn work_seen(&self, machine_id: &str) {
+        note(&self.worked, machine_id);
+    }
+
+    /// When it last did (this node only).
+    pub(crate) fn worked(&self, machine_id: &str) -> Option<i64> {
+        self.worked.lock().get(machine_id).copied()
     }
 
     /// How long commands wait for a daemon's reply (tests shorten it).
@@ -527,7 +549,7 @@ impl Code {
             name: m.name.clone(),
             online: self.agents.online(&m.id),
             info: m.info.clone(),
-            sandbox: m.sandbox.clone(),
+            sandbox: m.sandbox.clone().map(|s| agent_proto::SandboxInfo { preview: self.preview_address(&m.id), ..s }),
             appearance: m.appearance.clone(),
             temporary: m.temporary.as_ref().map(|t| agent_proto::Temporary { lifetime: t.lifetime, expires_at: t.ends().max(0) as u64, waiting: t.waiting.clone() }),
             created_at: m.created_at.max(0) as u64,

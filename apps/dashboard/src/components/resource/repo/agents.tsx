@@ -80,16 +80,11 @@ export function Agents({ names, main, writes }: { names: readonly string[]; main
   const branch = ready?.git?.branch;
   const on = ready && data.machines.get(data.projects.get(ready.id)!.machine)?.value.name;
   return (
-    <section className="rr-agents">
+    <section>
       <div className="rr-title">
         <h2>
           Agents <small>{all.length || ""}</small>
         </h2>
-        {!all.length && (
-          <p className="rr-quiet">
-            {ready ? (branch && branch !== main ? `None are working here. One would start from ${branch}, the branch checked out on ${on ?? "its machine"}.` : "None are working here.") : coming ? `It's being cloned onto ${coming}.` : "None are working here."}
-          </p>
-        )}
         {writes && !coming && (
           <Button onClick={() => ask((n) => n + 1)}>
             <Plus />
@@ -97,13 +92,18 @@ export function Agents({ names, main, writes }: { names: readonly string[]; main
           </Button>
         )}
       </div>
+      {!all.length && (
+        <p className="rr-quiet">
+          {ready ? (branch && branch !== main ? `None are working here. One would start from ${branch}, the branch checked out on ${on ?? "its machine"}.` : "None are working here.") : coming ? `It's being cloned onto ${coming}.` : "None are working here."}
+        </p>
+      )}
       {asked > 0 && (
         <Suspense>
           <Launch client={client} services={services} demo={demo} of={names[0]} ready={ready?.id} asked={asked} />
         </Suspense>
       )}
       {all.length > 0 && (
-        <ul className="rr-list rr-pulls">
+        <ul className="rr-list">
           {all.slice(0, most).map(({ thread: t, is, asked }) => {
             const machine = data.threads.get(t.id)?.machine;
             const provider = providersFor(data, machine).find((p) => p.id === t.provider) ?? { id: t.provider, name: t.provider };
@@ -115,19 +115,18 @@ export function Agents({ names, main, writes }: { names: readonly string[]; main
                 <Link {...link}>
                   <strong>{t.title || "New agent"}</strong>
                   <span>
+                    <span className="rr-is" data-tone={is.tone === "accent" ? "busy" : is.tone === "danger" ? "bad" : undefined}>
+                      {is.label}
+                    </span>
+                    {" · "}
                     {by && `By ${by} · `}
                     {(asked && asks(asked)) || (is.pulse && t.activity) || (is.tone === "danger" && t.error) || `On ${(machine && data.machines.get(machine)?.value.name) || "a machine"}`}
                   </span>
                 </Link>
-                <span className="rr-is" data-tone={is.tone === "accent" ? "busy" : is.tone === "danger" ? "bad" : undefined}>
-                  {is.label}
-                </span>
-                {asked && is !== OFFLINE ? (
+                {asked && is !== OFFLINE && (
                   <Link className="rp-button" {...link}>
                     Answer
                   </Link>
-                ) : (
-                  <i />
                 )}
               </li>
             );

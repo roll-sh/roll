@@ -798,6 +798,8 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("agent_sandboxes", "env_scrub", "INTEGER NOT NULL DEFAULT 0"),
     ("agent_sandboxes", "copy_of", "TEXT"),
     ("agent_sandboxes", "disk_max_gb", "INTEGER"),
+    ("agent_sandboxes", "public_ports", "TEXT"),
+    ("agent_sandboxes", "idle_minutes", "INTEGER"),
     ("agent_sandbox_usage", "stopped_ms", "INTEGER NOT NULL DEFAULT 0"),
     ("agent_sandbox_usage", "cost_nanos", "INTEGER"),
     ("agent_sandbox_usage", "price_nanos", "INTEGER NOT NULL DEFAULT 0"),
@@ -921,6 +923,7 @@ impl Db {
             crate::agents::SCHEMA,
             crate::agents::share::SCHEMA,
             crate::agents::sandbox::store::SCHEMA,
+            crate::agents::sandbox::ports::SCHEMA,
             crate::agents::docs::SCHEMA,
             crate::agents::endpoints::SCHEMA,
             crate::agents::endpoint_refs::SCHEMA,
@@ -932,6 +935,7 @@ impl Db {
             crate::trackers::SCHEMA,
             crate::profile::SCHEMA,
             crate::stars::SCHEMA,
+            crate::feed::SCHEMA,
             crate::reads::SCHEMA,
             crate::inbox::SCHEMA,
             crate::reactions::SCHEMA,
@@ -972,6 +976,7 @@ impl Db {
                  CREATE INDEX IF NOT EXISTS work_milestone ON work_items (repo_id, milestone) WHERE milestone IS NOT NULL",
             )
         })?;
+        sql.migrate("feed_indexes", |c| c.execute_batch(crate::feed::INDEXES))?;
         // The picture sweep looks for links in a repo's own text (`attachments.rs`).
         sql.migrate("comments_repo_indexes", |c| {
             c.execute_batch(
@@ -1181,6 +1186,7 @@ impl Db {
             crate::ci_runners::store::forget_owner(c, id)?;
             crate::collaborators::forget_person(c, id)?;
             crate::saved_replies::forget_person(c, id)?;
+            crate::feed::forget(c, id)?;
             c.execute("DELETE FROM owners WHERE id = ?", [id])?;
             Ok(true)
         })
@@ -1527,6 +1533,7 @@ impl Db {
             c.execute("DELETE FROM inbox WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM reactions WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM repo_topics WHERE repo_id = ?", [id])?;
+            crate::feed::forget(c, id)?;
             c.execute("DELETE FROM audit WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM repos WHERE id = ?", [id])?;
             Ok(())

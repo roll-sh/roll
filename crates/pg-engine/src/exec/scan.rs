@@ -808,6 +808,10 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
     if ctx.gone_rels.borrow().contains(&s.table.oid) {
         return Ok(Box::new(super::nodes::VecNode::new(Vec::new())));
     }
+    #[cfg(debug_assertions)]
+    if s.secured.is_some() {
+        crate::sql::binder::optimize::check_security_order(&ctx.catalog(), s)?;
+    }
     if s.table.foreign.is_some() {
         return open_foreign(s, need, ctx);
     }
@@ -1704,7 +1708,11 @@ fn begin_scan(s: &ScanPlan, ranges: &[(Vec<u8>, Vec<u8>)], begin: Begin, ctx: &E
                     }
                     _ => ctx.txn.borrow_mut().predicate_lock(ix.oid, None),
                 }
-                ssi.read_entries(me, ix.oid, ranges)?;
+                let quals = match &s.access {
+                    Access::Index { quals, .. } => &quals[..],
+                    _ => &[],
+                };
+                ssi_index_read(me, ix, quals, ranges, ctx)?;
             }
             Some(_) => {}
         }
@@ -1798,8 +1806,8 @@ fn ssi_fetched_am(t: &Table, key: &[u8], bytes: &[u8], ctx: &ExecCtx) -> Result<
     ssi_fetched(t, key, bytes, ctx)
 }
 
-/// SSI for a bitmap index scan (btgetbitmap, hashgetbitmap, gingetbitmap): SIRead locks on
-/// the index pages it reads (the whole index where those aren't modelled), and the
+/// SSI for a bitmap index scan (btgetbitmap, hashgetbitmap, gingetbitmap, gistgetbitmap): SIRead
+/// locks on the index pages it reads (the whole index where those aren't modelled), and the
 /// conflicts out to concurrent transactions' entries there.
 fn ssi_bitmap_index(
     t: &Table,
@@ -1812,6 +1820,7 @@ fn ssi_bitmap_index(
     let table = Arc::new(t.clone());
     let prefix = index_prefix(t.oid, ix.id);
     super::sizing::heap_blocks(t, ctx)?;
+    let mut size = 0;
     let pages = match ix.method.as_str() {
         "btree" => super::sizing::btree_leaf_pages(t.oid, ix.oid, &prefix, ranges, &ctx.sess.db),
         "hash" => hash_buckets(&table, ix, b, ctx)?,
@@ -1827,11 +1836,27 @@ fn ssi_bitmap_index(
             }
             match indexes.iter().find(|bx| bx.index.oid == ix.oid) {
                 Some(bix) if !vals.is_empty() => {
-                    super::sizing::gin_ssi_pages(&table, bix, &indexes, &vals, false, ctx)?
+                    super::sizing::gin_ssi_pages(&table, bix, &indexes, &vals, false, ctx)?.map(|(ps, n)| {
+                        size = n;
+                        ps
+                    })
                 }
                 _ => None,
             }
         }
+        "gist" if !reads_entries(ix) => match point_query(ix, quals, &[], ctx)? {
+            // (Compared with a NULL: gistgetbitmap reads no page, !qual_ok.)
+            Some(q) if q.none => return Ok(()),
+            Some(q) => super::sizing::gist_model_of(&table, ix.oid, ctx)?.and_then(|view| {
+                let (g, _) = view.model.as_ref().as_ref()?;
+                let mut search = crate::catalog::gistsim::Search::new(0);
+                // (Which pages it reads doesn't hang on what a leaf's operator says.)
+                while search.next(g, &mut |k, leaf| q.test(k, leaf, &mut |_, _| true)).is_some() {}
+                ctx.sess.db.ssi.read_area(ctx.txn.borrow().id, ix.oid, q.area());
+                Some(search.read)
+            }),
+            None => None,
+        },
         _ => None,
     };
     let me = ctx.txn.borrow().id;
@@ -1843,14 +1868,39 @@ fn ssi_bitmap_index(
         }
         _ => ctx.txn.borrow_mut().predicate_lock(ix.oid, None),
     }
-    if ix.method == "gin" {
-        if let Some(ps) = &pages {
-            ctx.sess.db.ssi.read_pages(me, ix.oid, ps)?;
-        }
-    } else {
-        ctx.sess.db.ssi.read_entries(me, ix.oid, ranges)?;
+    if ix.method == "gin"
+        && let Some(ps) = &pages
+    {
+        ctx.sess.db.ssi.read_pages(me, ix.oid, ps, size)?;
     }
-    Ok(())
+    ssi_index_read(me, ix, quals, ranges, ctx)
+}
+
+/// The conflicts out of an index scan `me` begins to the concurrent transactions whose new
+/// entries it meets: those in its ranges, or, for an index read by its rows (`reads_entries`),
+/// the rows its conditions hold for (all of them without conditions, or with one that can't be
+/// told here). Its SIRead lock was taken before: one added later meets that.
+fn ssi_index_read(me: u64, ix: &Index, quals: &[crate::sql::plan::IndexQual], ranges: &[(Vec<u8>, Vec<u8>)], ctx: &ExecCtx) -> Result<()> {
+    let ssi = &ctx.sess.db.ssi;
+    if reads_entries(ix) {
+        return ssi.read_entries(me, ix.oid, ranges);
+    }
+    let mut met: Vec<u64> = Vec::new();
+    for (writer, row) in ssi.rows_added(me, ix.oid) {
+        if met.last() != Some(&writer) && row.is_none_or(|row| quals.iter().all(|q| eval_bool(&q.orig, &row, ctx).unwrap_or(true))) {
+            met.push(writer);
+        }
+    }
+    if met.is_empty() { Ok(()) } else { ssi.met(me, met) }
+}
+
+/// `ssi_index_read` of a scan by distance (a GiST or SP-GiST KNN scan, an extension's index),
+/// which SIRead-locked the whole index `ix`: it may meet any row added there.
+fn ssi_whole_index_read(me: u64, ix: u32, ranges: &[(Vec<u8>, Vec<u8>)], ctx: &ExecCtx) -> Result<()> {
+    let ssi = &ctx.sess.db.ssi;
+    ssi.read_entries(me, ix, ranges)?;
+    let writers: Vec<u64> = ssi.rows_added(me, ix).into_iter().map(|(w, _)| w).collect();
+    if writers.is_empty() { Ok(()) } else { ssi.met(me, writers) }
 }
 
 /// The buckets a hash index scan reads (_hash_first locks each one's primary page): one
@@ -4657,7 +4707,7 @@ impl ScanNode {
         if let Some((ix, ranges)) = am.lock.take() {
             let me = ctx.txn.borrow().id;
             ctx.txn.borrow_mut().predicate_lock(ix, None);
-            ctx.sess.db.ssi.read_entries(me, ix, &ranges)?;
+            ssi_whole_index_read(me, ix, &ranges, ctx)?;
         }
         let searches = p.searches;
         am.begin(p, &self.plan.table, &orderbys, ctx)?;
@@ -7070,36 +7120,41 @@ fn scan_row_rest(plan: &ScanPlan, key: &[u8], bytes: &[u8], mut row: Row, ctx: &
         row.push(Value::Bytea(Arc::from(key)));
     }
     if plan.sys {
-        let xmin = row_xmin(bytes)?;
-        let mut sys = sys_values(key, xmin, 0, plan.table.oid);
-        // The heap TID the version was written at, when it was modelled, and the
-        // command id its tuple header holds (cmin and cmax both read t_cid) and its raw
-        // xmax (a deleter's, an updater's, a locker's or a MultiXactId).
-        let modelled = match stored_tid(bytes) {
-            Some((b, o)) => {
-                sys[0] = Value::Tid(b, o);
-                super::sizing::raw_cid(plan.table.oid, (b, o), &ctx.sess.db).map(|(c, xmax)| {
-                    sys[2] = Value::Oid(c);
-                    sys[3] = Value::Oid(xmax as u32);
-                    sys[4] = Value::Oid(c);
-                })
-            }
-            // (Too big to model: where its estimate placed it, for a table keyed by row ids.)
-            None => {
-                let (b, o) = shown_tid(plan.table.oid, key, bytes, ctx);
-                sys[0] = Value::Tid(b, o);
-                None
-            }
-        };
-        // (Too big to model: a lock's xmax is kept apart.)
-        if modelled.is_none()
-            && let Some(x) = super::sizing::estlocks::xmax_of(plan.table.oid, key, xmin, &ctx.sess.db)
-        {
-            sys[3] = Value::Oid(x.raw as u32);
-        }
-        row.extend(sys);
+        row.extend(version_sys(plan.table.oid, key, bytes, ctx)?);
     }
     Ok(row)
+}
+
+/// The system columns of the version `bytes` of table `t`'s row `key`.
+pub(crate) fn version_sys(t: u32, key: &[u8], bytes: &[u8], ctx: &ExecCtx) -> Result<[Value; NUM_SYS_COLS]> {
+    let xmin = row_xmin(bytes)?;
+    let mut sys = sys_values(key, xmin, 0, t);
+    // The heap TID the version was written at, when it was modelled, and the
+    // command id its tuple header holds (cmin and cmax both read t_cid) and its raw
+    // xmax (a deleter's, an updater's, a locker's or a MultiXactId).
+    let modelled = match stored_tid(bytes) {
+        Some((b, o)) => {
+            sys[0] = Value::Tid(b, o);
+            super::sizing::raw_cid(t, (b, o), &ctx.sess.db).map(|(c, xmax)| {
+                sys[2] = Value::Oid(c);
+                sys[3] = Value::Oid(xmax as u32);
+                sys[4] = Value::Oid(c);
+            })
+        }
+        // (Too big to model: where its estimate placed it, for a table keyed by row ids.)
+        None => {
+            let (b, o) = shown_tid(t, key, bytes, ctx);
+            sys[0] = Value::Tid(b, o);
+            None
+        }
+    };
+    // (Too big to model: a lock's xmax is kept apart.)
+    if modelled.is_none()
+        && let Some(x) = super::sizing::estlocks::xmax_of(t, key, xmin, &ctx.sess.db)
+    {
+        sys[3] = Value::Oid(x.raw as u32);
+    }
+    Ok(sys)
 }
 
 /// EvalPlanQual (a LockRows rechecking a row a concurrent update changed): the scan returns
@@ -11052,7 +11107,7 @@ fn begin_index(ix: u32, lock: Option<&[(Vec<u8>, Vec<u8>)]>, ctx: &ExecCtx) -> R
     if let Some(ranges) = lock {
         let me = ctx.txn.borrow().id;
         ctx.txn.borrow_mut().predicate_lock(ix, None);
-        ctx.sess.db.ssi.read_entries(me, ix, ranges)?;
+        ssi_whole_index_read(me, ix, ranges, ctx)?;
     }
     if super::pgstat::scan_counts(ctx) {
         super::pgstat::count_index_scan(ctx, ix);
@@ -11082,6 +11137,38 @@ struct PointQuery {
 }
 
 impl PointQuery {
+    /// The points its conditions can hold for (`Ssi::read_area`): a box with every one of them in it.
+    fn area(&self) -> crate::txn::ssi::Area {
+        // (Twice the operators' EPSILON, so that rounding leaves none out.)
+        const EPS: f64 = 2.0e-6;
+        let mut a = crate::txn::ssi::Area::ALL;
+        for c in &self.conds {
+            // (min and max keep the other bound where one is a NaN.)
+            let mut within = |low: (f64, f64), high: (f64, f64)| {
+                a.low = (a.low.0.max(low.0), a.low.1.max(low.1));
+                a.high = (a.high.0.min(high.0), a.high.1.min(high.1));
+            };
+            let (least, most) = ((f64::NEG_INFINITY, f64::NEG_INFINITY), (f64::INFINITY, f64::INFINITY));
+            match c {
+                PointCond::Pos("<<", p) => within(least, (p.x, f64::INFINITY)),
+                PointCond::Pos(">>", p) => within((p.x, f64::NEG_INFINITY), most),
+                PointCond::Pos("<<|" | "<^", p) => within(least, (f64::INFINITY, p.y)),
+                PointCond::Pos(_, p) => within((f64::NEG_INFINITY, p.y), most),
+                PointCond::Same(p) => within((p.x - EPS, p.y - EPS), (p.x + EPS, p.y + EPS)),
+                PointCond::InBox(q) => within((q.low.x, q.low.y), (q.high.x, q.high.y)),
+                PointCond::Within(q, _) => within((q.low.x - EPS, q.low.y - EPS), (q.high.x + EPS, q.high.y + EPS)),
+                // (No point at all: a box that is none.)
+                PointCond::Null(true) => {
+                    within(most, least);
+                    continue;
+                }
+                PointCond::Null(false) => {}
+            }
+            a.nulls = false;
+        }
+        a
+    }
+
     /// Whether a `<@ polygon / circle` condition runs its operator on each leaf.
     fn evaluates(&self) -> bool {
         self.conds.iter().any(|c| matches!(c, PointCond::Within(..)))
@@ -11159,6 +11246,11 @@ struct GistKeys {
     /// The index, and whether the scan takes SIRead locks on the pages it reads.
     index: u32,
     ssi: bool,
+    /// An unordered scan that takes them: its index and conditions, for what it registers as it
+    /// begins (`Ssi::read_area`).
+    begin: Option<Box<(Index, Vec<crate::sql::plan::IndexQual>)>>,
+    /// It has registered them.
+    area: bool,
     /// An unordered scan: the table, its index's history version (None: no history), and
     /// the dead entries returned from the leaf page read last (kill_prior_tuple: marked
     /// LP_DEAD once the scan reads another page).
@@ -11174,6 +11266,16 @@ impl GistKeys {
     fn take(&mut self, n: usize, ctx: &ExecCtx) -> Result<Vec<Vec<u8>>> {
         use crate::sql::expr::Expr;
         use crate::types::geo::{Geo, Point};
+        // (A NULL to compare with: gistgettuple reads no page, !qual_ok.)
+        if self.query.none {
+            return Ok(Vec::new());
+        }
+        if let Some(b) = self.begin.take() {
+            let me = ctx.txn.borrow().id;
+            ctx.sess.db.ssi.read_area(me, self.index, self.query.area());
+            self.area = true;
+            ssi_index_read(me, &b.0, &b.1, &[], ctx)?;
+        }
         let n = if self.query.evaluates() { 1 } else { n };
         let mut out = Vec::new();
         let mut err: Option<Error> = None;
@@ -11223,8 +11325,11 @@ impl GistKeys {
             for p in &pages {
                 ctx.txn.borrow_mut().predicate_lock_page(self.index, *p);
             }
-            let me = ctx.txn.borrow().id;
-            ctx.sess.db.ssi.read_pages(me, self.index, &pages)?;
+            if !self.area {
+                let me = ctx.txn.borrow().id;
+                let size = self.model.model.as_ref().as_ref().map_or(0, |(g, _)| g.nblocks());
+                ctx.sess.db.ssi.read_pages(me, self.index, &pages, size)?;
+            }
         }
         match err {
             Some(e) => Err(e),
@@ -11320,15 +11425,9 @@ struct BitmapRun {
     above: Option<Vec<bool>>,
 }
 
-/// The rows of a GiST index scan over a point_ops index (in its order), and the scan's
-/// filter without the conditions the index checked exactly. None: not modelled.
-fn gist_point_scan(
-    s: &ScanPlan,
-    ix: &Index,
-    quals: &[crate::sql::plan::IndexQual],
-    b: &IndexBounds,
-    ctx: &ExecCtx,
-) -> Result<Option<(Keys, Option<crate::sql::expr::Expr>)>> {
+/// The conditions and ordering operators of a scan of `ix`, a GiST index of points alone. None: not
+/// such an index, or a condition that isn't point_ops'.
+fn point_query(ix: &Index, quals: &[crate::sql::plan::IndexQual], order: &[crate::sql::plan::SortKey], ctx: &ExecCtx) -> Result<Option<PointQuery>> {
     use crate::sql::expr::Expr;
     use crate::types::DataType;
     use crate::types::geo::{GBox, Geo, Point};
@@ -11381,7 +11480,7 @@ fn gist_point_scan(
     }
     // The ordering operators: point <-> point.
     let mut origins = Vec::new();
-    for k in &b.order {
+    for k in order {
         match &k.expr {
             Expr::Call(def, args, _) if def.name == "<->" && args.len() == 2 => {
                 match geo(&eval(&args[1], &[], ctx)?) {
@@ -11393,7 +11492,20 @@ fn gist_point_scan(
             _ => return Ok(None),
         }
     }
-    let query = PointQuery { conds, origins, none };
+    Ok(Some(PointQuery { conds, origins, none }))
+}
+
+/// The rows of a GiST index scan over a point_ops index (in its order), and the scan's
+/// filter without the conditions the index checked exactly. None: not modelled.
+fn gist_point_scan(
+    s: &ScanPlan,
+    ix: &Index,
+    quals: &[crate::sql::plan::IndexQual],
+    b: &IndexBounds,
+    ctx: &ExecCtx,
+) -> Result<Option<(Keys, Option<crate::sql::expr::Expr>)>> {
+    use crate::sql::expr::Expr;
+    let Some(query) = point_query(ix, quals, &b.order, ctx)? else { return Ok(None) };
     // The filter without the conditions the index applied (exactly, for point_ops).
     let filter = s.filter.as_ref().and_then(|f| {
         let mut parts = Vec::new();
@@ -11417,7 +11529,9 @@ fn gist_point_scan(
     let search = crate::catalog::gistsim::Search::new(query.origins.len());
     let ssi = predicate_locked(&s.table, ctx);
     let kill = if query.origins.is_empty() { super::sizing::gist_log_version(s.table.oid, ix.oid, ctx).map(|v| (s.table.oid, v)) } else { None };
-    let keys = GistKeys { model, search, query, index: ix.oid, ssi, kill, dead: Vec::new() };
+    // (A KNN scan reads as far as it is asked to: known by its pages alone.)
+    let begin = (ssi && query.origins.is_empty() && !reads_entries(ix)).then(|| Box::new((ix.clone(), quals.to_vec())));
+    let keys = GistKeys { model, search, query, index: ix.oid, ssi, begin, area: false, kill, dead: Vec::new() };
     Ok(Some((Keys::Gist(Box::new(keys)), filter)))
 }
 

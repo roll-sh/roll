@@ -144,6 +144,9 @@ pub(crate) struct Ask<'a> {
     /// What its home's roll is too old to give it, in the one line its person needs
     /// (`home_update`, "An older home").
     pub outdated: Option<&'a str>,
+    /// Its sandbox moved to a newer image since this conversation's last turn
+    /// (`home_update::renewed`).
+    pub renewed: bool,
     /// A chat's person (their name): the turn is part of their one ongoing chat with the bot.
     pub chat_with: Option<&'a str>,
     /// A chat's last exchanges, when its conversation couldn't go on and this turn starts a new
@@ -588,6 +591,14 @@ pub(crate) async fn build(code: &Code, a: &Ask<'_>) -> Result<(String, Value, Op
         parts.push(format!(
             "## Not on your home\n\n{line} Say that line, as it is, at the start of your report, and don't look for tools that aren't there."
         ));
+    }
+    if a.renewed {
+        parts.push(
+            "## Your sandbox was updated\n\nSince your last turn here your sandbox moved to roll's current version, which started it afresh. Your home stayed as \
+             it was: checkouts, what you installed there, sign-ins. Gone are the programs you left running (a dev server, a database) and files outside your \
+             home, such as in /tmp. Don't count on them being there. If this turn needs one, start it or make it again."
+                .into(),
+        );
     }
     // What's this turn's person's, last, after the repo's files and the bot's own (§4.5, §7.9):
     // where new things go, and in their own chat their preferences (the count, never the text, in

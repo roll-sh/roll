@@ -15,7 +15,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
-use tenant_control::{Catalog, Control, Database, Error, Fut, Payer, Result, Usage, Used, count};
+use tenant_control::{Catalog, Control, Database, Error, Fut, Payer, Result, Room, SizeNow, Usage, Used, count};
 use tenant_log::At;
 use tokio::sync::Notify;
 
@@ -265,7 +265,10 @@ impl Engine {
         let opening = async {
             // (The place is held here, so this looks it up.)
             let payer = self.payer(id);
-            let store = self.store.open(&d.tenant).await.map_err(stored)?;
+            let store = self.store.open_claiming(&d.tenant, guard.as_ref().is_some_and(|g| !g.unheld())).await.map_err(stored)?;
+            if let Some(g) = &guard {
+                g.settle();
+            }
             let was = size_of(&store).unwrap_or_default();
             let db = self.over(id, &payer, store)?;
             Ok(Open { was, db, asked: Arc::default(), tenant: d.tenant, payer, payer_until: Instant::now() + PAYERS, lease })
@@ -298,7 +301,7 @@ impl Engine {
         };
         let db = Db::open_of(&self.pool, who, store, meter).map_err(|e| Error::Busy(e.to_string()))?;
         if let Some(c) = self.control.get().and_then(Weak::upgrade) {
-            db.may_grow(c.may_grow(&payer.account));
+            tell(&db, c.room(&payer.account));
         }
         Ok(db)
     }
@@ -362,13 +365,26 @@ impl Engine {
         o.db.close();
         let size_bytes = size_of(o.db.store());
         let store = o.db.store();
+        if let Ok(Some(d)) = self.tokens.catalog().find(id) {
+            store.keeps(d.keeps());
+        }
         if let Err(e) = if soon { store.close_soon().await } else { store.close().await } {
             tracing::debug!(id, error = %e, "a database was closed without storing its last state: the next open replays its log");
+            // (Its last write may still be on its way.)
+            if let Some(c) = self.cluster() {
+                c.unsettle(&db_key(id));
+            }
             return;
         }
         let stored_bytes = store.stored_bytes().map(|(own, _)| own as i64);
         self.usage.add(id, Used { size_bytes, stored_bytes, ..Default::default() });
     }
+}
+
+/// What a database may do from now on.
+fn tell(db: &Db, room: Room) {
+    db.may_grow(room.grows);
+    db.may_write(room.writes);
 }
 
 fn who(id: &str, payer: &Payer) -> Who {
@@ -421,14 +437,17 @@ impl tenant_control::Engine for Engine {
         self.open.lock().contains_key(id)
     }
 
-    fn may_grow(&self, id: &str, yes: bool) {
-        self.look(id, |o| Some(o.db.may_grow(yes)));
+    fn room(&self, id: &str, room: Room) {
+        self.look(id, |o| {
+            tell(&o.db, room);
+            Some(())
+        });
     }
 
-    fn size_now(&self, id: &str) -> Option<(i64, i64)> {
+    fn size_now(&self, id: &str, keeps: Duration) -> Option<SizeNow> {
         self.look(id, |o| {
             let size = size_of(o.db.store())?;
-            Some((size, size - o.was))
+            Some(SizeNow { size, grown: size - o.was, own: o.db.store().own_now(keeps).map(count) })
         })
     }
 

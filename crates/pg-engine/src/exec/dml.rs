@@ -213,10 +213,12 @@ pub fn check_row(rules: &TableRules, row: &[Value], ctx: &ExecCtx) -> Result<()>
 pub fn check_rls(
     checks: &[crate::sql::plan::RlsCheck],
     row: &[Value],
+    t: &Table,
     ctx: &ExecCtx,
 ) -> Result<()> {
     // A policy reading the new row's system columns (Postgres's slot for it has no TID yet:
-    // ctid is (InvalidBlockNumber,0)).
+    // ctid is (InvalidBlockNumber,0). It is a datum's tuple: where a stored one has xmin and xmax, that has its
+    // length, as a varlena's header, and its typmod, -1.)
     let mut wide = false;
     for c in checks {
         c.expr.walk(&mut |x| wide |= matches!(x, crate::sql::expr::Expr::Col(i, _) if *i >= row.len()));
@@ -228,11 +230,11 @@ pub fn check_rls(
             .cloned()
             .chain([
                 Value::Tid(u32::MAX, 0),
+                Value::Oid((super::sizing::row_tuple_len(t, row, ctx) as u32) << 2),
                 Value::Oid(0),
+                Value::Oid(u32::MAX),
                 Value::Oid(0),
-                Value::Oid(0),
-                Value::Oid(0),
-                Value::Oid(0),
+                Value::Oid(t.oid),
             ])
             .collect();
         &ext[..]
@@ -240,7 +242,7 @@ pub fn check_rls(
         row
     };
     for c in checks {
-        if eval(&c.expr, row, ctx)? != Value::Bool(true) {
+        if !eval_bool(&c.expr, row, ctx)? {
             let using = if c.conflict {
                 " (USING expression)"
             } else {
@@ -275,11 +277,12 @@ impl<'a> RowRls<'a> {
         RowRls { checks, as_read: None }
     }
 
-    fn check(&self, row: &[Value], ctx: &ExecCtx) -> Result<()> {
+    /// Row `row` of `t`, the table it goes into.
+    fn check(&self, row: &[Value], t: &Table, ctx: &ExecCtx) -> Result<()> {
         match self.as_read {
             _ if self.checks.is_empty() => Ok(()),
-            Some(f) => check_rls(self.checks, &f(row), ctx),
-            None => check_rls(self.checks, row, ctx),
+            Some(f) => check_rls(self.checks, &f(row), t, ctx),
+            None => check_rls(self.checks, row, t, ctx),
         }
     }
 }
@@ -303,8 +306,8 @@ fn check_row_except(
     checked: &[usize],
     ctx: &ExecCtx,
 ) -> Result<()> {
-    rls.check(row, ctx)?;
     let t = &rules.table;
+    rls.check(row, t, ctx)?;
     // The values' domains are checked as the row is formed, before its constraints.
     for (i, d) in rules.domain_checks.iter().enumerate() {
         if let Some(d) = d
@@ -393,7 +396,7 @@ fn refuse_unbuilt(rules: &TableRules, old: Option<&[Value]>, new: &[Value], ctx:
 /// view under them returned, too). They fail on NULL too.
 pub fn check_view_options(rules: &TableRules, row: &[Value], ctx: &ExecCtx) -> Result<()> {
     for (view, expr) in &rules.view_checks {
-        if eval(expr, row, ctx)? != Value::Bool(true) {
+        if !eval_bool(expr, row, ctx)? {
             return Err(with_failing_row(
             Error::new(
                 code::WITH_CHECK_OPTION_VIOLATION,
@@ -1417,7 +1420,7 @@ fn next_copied(
 /// pg_opclass oid of record_image_ops.
 const RECORD_IMAGE_OPS: u32 = 10036;
 
-fn unique_violation(t: &Table, bix: &BoundIndex, vals: &[Value], ctx: &ExecCtx) -> Error {
+pub(crate) fn unique_violation(t: &Table, bix: &BoundIndex, vals: &[Value], ctx: &ExecCtx) -> Error {
     let name = bix
         .constraint
         .as_ref()
@@ -1449,6 +1452,97 @@ pub enum ExclWait {
     Livelock,
 }
 
+/// What the entries in progress `exclusion_conflict` looks through are kept under: the exclusion constraint, or
+/// the unique index by a made operator class.
+fn exclusion_id(bix: &BoundIndex) -> u32 {
+    match (&bix.by_class, &bix.constraint) {
+        (None, Some(con)) => con.oid,
+        _ => bix.index.oid,
+    }
+}
+
+/// Two keys of a unique index by made operator classes (`BoundIndex::by_class`) compared: a class's column by its
+/// function, another by the bytes its entries have. None where a NULL keeps them apart.
+pub(crate) fn class_cmp(
+    bix: &BoundIndex,
+    by: &[Option<Arc<crate::types::collation::Collation>>],
+    a: &[Value],
+    b: &[Value],
+) -> Result<Option<std::cmp::Ordering>> {
+    use std::cmp::Ordering;
+    let mut distinct = false;
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        let o = match (x.is_null(), y.is_null()) {
+            (true, true) => {
+                distinct |= !bix.index.nulls_not_distinct;
+                Ordering::Equal
+            }
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) => match by.get(i).and_then(Option::as_ref) {
+                Some(c) => {
+                    let o = crate::catalog::partition::comparator_cmp(c, x, y);
+                    crate::catalog::partition::compared(Ok(o))?.unwrap_or_else(|| x.cmp_total(y))
+                }
+                None => {
+                    let kc = bix.colls.get(i).and_then(Option::as_ref);
+                    let (mut p, mut q) = (Vec::new(), Vec::new());
+                    encode_index_value(&mut p, x, false, false, kc);
+                    encode_index_value(&mut q, y, false, false, kc);
+                    p.cmp(&q)
+                }
+            },
+        };
+        if o != Ordering::Equal {
+            return Ok(Some(o));
+        }
+    }
+    Ok((!distinct).then_some(Ordering::Equal))
+}
+
+/// The first of the keys (in the order of their rows) of a new unique index by made operator classes that another
+/// one equals. (A merge sort of its own: the class's function can fail, and needn't be a total order, which the
+/// standard library's panics over.)
+pub(crate) fn class_duplicate(bix: &BoundIndex, keys: Vec<Vec<Value>>, ctx: &ExecCtx) -> Result<Option<Vec<Value>>> {
+    use std::cmp::Ordering;
+    let Some(by) = bix.by_class.as_deref() else { return Ok(None) };
+    let mut runs: Vec<Vec<usize>> = (0..keys.len()).map(|i| vec![i]).collect();
+    let mut twice: Option<usize> = None;
+    while runs.len() > 1 {
+        let mut merged = Vec::with_capacity(runs.len().div_ceil(2));
+        let mut pairs = runs.into_iter();
+        while let Some(a) = pairs.next() {
+            let Some(b) = pairs.next() else {
+                merged.push(a);
+                break;
+            };
+            ctx.check()?;
+            let mut out = Vec::with_capacity(a.len() + b.len());
+            let (mut i, mut j) = (0, 0);
+            while i < a.len() && j < b.len() {
+                match class_cmp(bix, by, &keys[a[i]], &keys[b[j]])? {
+                    Some(Ordering::Greater) => {
+                        out.push(b[j]);
+                        j += 1;
+                    }
+                    o => {
+                        if o == Some(Ordering::Equal) {
+                            twice = Some(twice.map_or(a[i], |t| t.min(a[i])));
+                        }
+                        out.push(a[i]);
+                        i += 1;
+                    }
+                }
+            }
+            out.extend_from_slice(&a[i..]);
+            out.extend_from_slice(&b[j..]);
+            merged.push(out);
+        }
+        runs = merged;
+    }
+    Ok(twice.and_then(|i| keys.into_iter().nth(i)))
+}
+
 /// Look for a row other than `own` whose key values conflict with `vals` under an exclusion
 /// constraint (every operator true). Returns the conflicting row's storage key and key values.
 /// check_exclusion_or_unique_constraint over a dirty snapshot: `entering` (the row's storage
@@ -1466,17 +1560,21 @@ pub fn exclusion_conflict(
     mode: ExclWait,
     ctx: &ExecCtx,
 ) -> Result<Option<(Vec<u8>, Vec<Value>)>> {
-    let Some(con) = &bix.constraint else {
-        return Ok(None);
+    let by_class = bix.by_class.as_deref();
+    let ops: &[Expr] = match bix.constraint.as_ref().and_then(|c| c.exclusion.as_ref()) {
+        Some(ops) => ops,
+        None if by_class.is_some() => &[],
+        None => return Ok(None),
     };
-    let Some(ops) = &con.exclusion else {
-        return Ok(None);
-    };
-    if vals.iter().any(Value::is_null) {
+    let con = exclusion_id(bix);
+    if vals.iter().any(Value::is_null) && !(by_class.is_some() && bix.index.nulls_not_distinct) {
         return Ok(None);
     }
     // Whether another entry's key values conflict with ours (every operator true).
     let conflicts = |other: &[Value]| -> Result<bool> {
+        if let Some(by) = by_class {
+            return class_cmp(bix, by, vals, other).map(|o| o == Some(std::cmp::Ordering::Equal));
+        }
         if other.iter().any(Value::is_null) {
             return Ok(false);
         }
@@ -1498,19 +1596,38 @@ pub fn exclusion_conflict(
         };
         Ok(conflicts(&other)?.then_some(other))
     };
-    if let Some((k, token)) = entering {
-        ctx.txn.borrow_mut().hold_exclusion_entry(con.oid, k, Arc::new(vals.to_vec()), token)?;
+    // A unique index's entry goes in after the check, if no other writer's came meanwhile, as _bt_doinsert has it: two
+    // writers of equal keys that enter first and look then wait for each other. (A speculative one enters first: it
+    // gives its row up instead of waiting.)
+    let after = entering.filter(|(_, token)| by_class.is_some() && token.is_none() && mode == ExclWait::Wait);
+    if let Some((k, token)) = entering.filter(|_| after.is_none()) {
+        ctx.txn.borrow_mut().hold_exclusion_entry(con, k, Arc::new(vals.to_vec()), token)?;
     }
     let wait_context = |dkey: &[u8]| {
+        if by_class.is_some() {
+            let (key, rel) = entering.map_or((dkey, &t.name), |e| (e.0, &bix.index.name));
+            let (b, o) = row_tid(t, key, ctx);
+            return Some(format!("while inserting index tuple ({b},{o}) in relation \"{rel}\""));
+        }
         let (b, o) = row_tid(t, dkey, ctx);
         Some(format!("while checking exclusion constraint on tuple ({b},{o}) in relation \"{}\"", t.name))
     };
-    let by_value = con.leading_eq && bix.index.id != 0;
+    let by_value = bix.index.id != 0
+        && match by_class {
+            Some(by) => by.first().is_some_and(Option::is_none),
+            None => bix.constraint.as_ref().is_some_and(|c| c.leading_eq),
+        };
     'retry: loop {
         ctx.check()?;
         // Others' entries in progress (their rows aren't readable yet), taken before the
         // committed rows are read: a writer committing meanwhile is in one or the other.
-        let pending = ctx.txn.borrow().exclusion_entries(con.oid);
+        let (watched, pending) = match after {
+            Some(_) => {
+                let (w, pending) = ctx.txn.borrow().watch_exclusion(con);
+                (Some(w), pending)
+            }
+            None => (None, ctx.txn.borrow().exclusion_entries(con)),
+        };
         // Committed rows (and ours): only the leading `=` value's when it has one. A
         // conflicting one is a conflict whatever else is in progress (the scan's order
         // decides which Postgres meets first; it reports the same conflict, after waiting
@@ -1542,7 +1659,8 @@ pub fn exclusion_conflict(
                     _ => None,
                 })
                 .collect();
-            match super::search::candidates(t, bix, &conds, None, ctx)? {
+            let near = if by_class.is_some() { None } else { super::search::candidates(t, bix, &conds, None, ctx)? };
+            match near {
                 Some(super::search::Found::Keys(dkeys) | super::search::Found::Exact(dkeys)) => {
                     let mut rows = Vec::with_capacity(dkeys.len());
                     for dkey in dkeys {
@@ -1570,17 +1688,22 @@ pub fn exclusion_conflict(
         }
         if let Some((dkey, h)) = modified {
             let line = wait_context(&dkey);
+            drop(watched);
             ctx.txn.borrow_mut().wait_for_xact(h).map_err(|e| e.inner_context(line))?;
             ctx.waited();
             continue 'retry;
         }
+        // (Another writer's key values.)
+        fn entered<'a>(t: &Table, bix: &BoundIndex, kh: &'a crate::txn::locks::KeyHolder, ctx: &ExecCtx) -> Result<Option<std::borrow::Cow<'a, [Value]>>> {
+            Ok(match (&kh.row, &kh.stored) {
+                (Some(row), _) => Some(row.as_slice().into()),
+                (None, Some(row)) => index_values(bix, &decode_table_row(t, row)?, ctx)?.map(Into::into),
+                (None, None) => None,
+            })
+        }
         for (dkey, kh) in pending {
-            let recovered = match &kh.stored {
-                Some(row) => index_values(bix, &decode_table_row(t, row)?, ctx)?,
-                None => None,
-            };
-            let Some(other) = kh.row.as_deref().or(recovered.as_ref()) else { continue };
-            if own != Some(dkey.as_slice()) && conflicts(other)? {
+            let Some(other) = entered(t, bix, &kh, ctx)? else { continue };
+            if own != Some(dkey.as_slice()) && conflicts(&other)? {
                 let wait = match mode {
                     ExclWait::Wait => true,
                     ExclWait::NoWait => false,
@@ -1589,14 +1712,27 @@ pub fn exclusion_conflict(
                     ExclWait::Livelock => kh.token.is_some() && ctx.txn.borrow_mut().cur_xid() < kh.xid,
                 };
                 if !wait {
-                    let other = other.to_vec();
-                    return Ok(Some((dkey, other)));
+                    return Ok(Some((dkey, other.into_owned())));
                 }
                 let line = wait_context(&dkey);
+                drop(watched);
                 ctx.txn.borrow_mut().wait_for_key_holder(&kh, line)?;
                 ctx.waited();
                 continue 'retry;
             }
+        }
+        // (The class's function runs under no lock: what came in while it did is compared by itself.)
+        let mut seen = watched.as_ref().map_or(0, |w| w.seen);
+        while let Some((k, _)) = after {
+            let new = ctx.txn.borrow_mut().hold_exclusion_entry_after(con, k, Arc::new(vals.to_vec()), seen)?;
+            let Some((made, new)) = new else { break };
+            for (dkey, kh) in new {
+                ctx.check()?;
+                if own != Some(dkey.as_slice()) && entered(t, bix, &kh, ctx)?.map_or(Ok(false), |other| conflicts(&other))? {
+                    continue 'retry;
+                }
+            }
+            seen = made;
         }
         return Ok(None);
     }
@@ -1640,19 +1776,18 @@ fn exclusion_violation(
         .constraint
         .as_ref()
         .map_or(bix.index.name.as_str(), |c| c.name.as_str());
-    let existing = key_detail(t, bix, other, ctx, "");
-    let existing = existing.trim_end().trim_start_matches("Key ");
+    let detail = if key_visible(t, bix, ctx) {
+        let existing = key_detail(t, bix, other, ctx, "");
+        let existing = existing.trim_end().trim_start_matches("Key ");
+        key_detail(t, bix, vals, ctx, &format!("conflicts with existing key {existing}."))
+    } else {
+        "Key conflicts with existing key.".into()
+    };
     Error::new(
         code::EXCLUSION_VIOLATION,
         format!("conflicting key value violates exclusion constraint \"{name}\""),
     )
-    .detail(key_detail(
-        t,
-        bix,
-        vals,
-        ctx,
-        &format!("conflicts with existing key {existing}."),
-    ))
+    .detail(detail)
     .table(ctx.catalog().schema_name(t.schema), &t.name)
     .constraint(name)
 }
@@ -1671,7 +1806,7 @@ fn index_conflict(
     form_existing: bool,
     ctx: &ExecCtx,
 ) -> Result<Option<(Vec<u8>, Option<Vec<Value>>)>> {
-    if bix.index.unique {
+    if bix.index.unique && bix.by_class.is_none() {
         return Ok(find_conflict(t, bix, vals, own, entering, dirty, form_existing, ctx)?
             .map(|k| (k, None)));
     }
@@ -1680,7 +1815,8 @@ fn index_conflict(
         Dirty::Partial => ExclWait::NoWait,
     };
     let entering = entering.and_then(|e| e.key).map(|k| (k, None));
-    Ok(exclusion_conflict(t, bix, vals, own, entering, mode, ctx)?.map(|(k, o)| (k, Some(o))))
+    // (A unique index's violation doesn't show the other row.)
+    Ok(exclusion_conflict(t, bix, vals, own, entering, mode, ctx)?.map(|(k, o)| (k, bix.by_class.is_none().then_some(o))))
 }
 
 fn index_violation(
@@ -1814,7 +1950,7 @@ pub fn put_index_entries(
         .iter()
         .map(|bix| if bix.index.id == 0 { Ok(None) } else { index_values(bix, row, ctx) })
         .collect::<Result<Vec<_>>>()?;
-    put_index_entries_with(t, indexes, &vals, dkey, false, None, ctx)
+    put_index_entries_with(t, indexes, &vals, row, dkey, false, None, ctx)
 }
 
 /// Write a row's index entries from its index values (one per index). `fresh`: the row's
@@ -1823,6 +1959,7 @@ fn put_index_entries_with(
     t: &Table,
     indexes: &[BoundIndex],
     vals: &[Option<Vec<Value>>],
+    row: &[Value],
     dkey: &[u8],
     fresh: bool,
     mut prepared: Option<&mut FreshUnique>,
@@ -1833,6 +1970,9 @@ fn put_index_entries_with(
             continue;
         }
         if am_insert(t, bix, vals.as_deref(), dkey, false, ctx)? {
+            if vals.is_some() && !t.temporary && ctx.txn.borrow().serializable_tracked() {
+                ssi_entry(bix, &[], row, ctx)?;
+            }
             continue;
         }
         if let Some(vals) = vals {
@@ -1852,9 +1992,8 @@ fn put_index_entries_with(
                 continue;
             }
             let k = index_entry_key(t, &bix.index, vals, dkey, &bix.colls);
-            if tracked {
-                let me = ctx.txn.borrow().id;
-                ctx.sess.db.ssi.wrote_entry(me, bix.index.oid, &k);
+            if tracked && !t.temporary {
+                ssi_entry(bix, &k, row, ctx)?;
             }
             if !stored {
                 continue;
@@ -2340,7 +2479,7 @@ fn child_violation_of(
 
 /// ri_ReportViolation's check: the key's values are shown only to a user who may read them
 /// (not under row-level security; SELECT on the table or on each key column).
-fn ri_key_visible(t: &Table, columns: &[usize], ctx: &ExecCtx) -> bool {
+pub(crate) fn ri_key_visible(t: &Table, columns: &[usize], ctx: &ExecCtx) -> bool {
     let cat = ctx.catalog();
     if t.rls
         && crate::sql::binder::Binder::new(ctx, Vec::new())
@@ -3783,6 +3922,26 @@ fn ssi_change(
     ctx.txn.borrow_mut().ssi_write_version(t.oid, dkey, tid, &pages, version)
 }
 
+/// Entry `k` of index `bix` goes in for the new version `row`: serializable readers of its place
+/// before and after (`Ssi::wrote_entry`; `wrote_row` where the index isn't read by its entries).
+fn ssi_entry(bix: &BoundIndex, k: &[u8], row: &[Value], ctx: &ExecCtx) -> Result<()> {
+    let me = ctx.txn.borrow().id;
+    let ssi = &ctx.sess.db.ssi;
+    match super::scan::reads_entries(&bix.index) {
+        true => ssi.wrote_entry(me, bix.index.oid, k),
+        false => {
+            let point = match &bix.keys[..] {
+                [key] if bix.index.method == "gist" && matches!(key.ty(), DataType::Point) => match index_values(bix, row, ctx)?.as_deref() {
+                    Some([Value::Geo(g), ..]) if let crate::types::geo::Geo::Point(p) = &**g => Some((p.x, p.y)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            ssi.wrote_row(me, bix.index.oid, row, point)
+        }
+    }
+}
+
 /// Whether an update keeps every index's values (heap_update's HOT test).
 fn hot_update(indexes: &[BoundIndex], old: &[Value], new: &[Value], ctx: &ExecCtx) -> Result<bool> {
     for bix in indexes {
@@ -3950,6 +4109,11 @@ pub fn update_row_rls(
         if same {
             continue;
         }
+        // (An index read by its entries: below, with the key.)
+        let tracked = nv.is_some() && !t.temporary && ctx.txn.borrow().serializable_tracked();
+        if tracked && !super::scan::reads_entries(&bix.index) {
+            ssi_entry(bix, &[], &new, ctx)?;
+        }
         // (A native method's index: the new version's entry; the old one's stays.)
         if am_insert(t, bix, nv.as_deref(), &new_key, new_key == dkey, ctx)? || !super::scan::stores_entries(bix) {
             continue;
@@ -3960,10 +4124,11 @@ pub fn update_row_rls(
                 .delete(index_entry_key(t, &bix.index, &ov, dkey, &bix.colls))?;
         }
         if let Some(nv) = nv {
-            ctx.txn.borrow_mut().put(
-                index_entry_key(t, &bix.index, &nv, &new_key, &bix.colls),
-                new_key.clone(),
-            )?;
+            let k = index_entry_key(t, &bix.index, &nv, &new_key, &bix.colls);
+            if tracked && super::scan::reads_entries(&bix.index) {
+                ssi_entry(bix, &k, &new, ctx)?;
+            }
+            ctx.txn.borrow_mut().put(k, new_key.clone())?;
         }
     }
     let xid = ctx.txn.borrow_mut().cur_xid();
@@ -4411,7 +4576,7 @@ fn index_entries_checked(
         {
             match spec {
                 Some((token, arbiter_of)) if arbiter_of(bix) => {
-                    if bix.index.unique {
+                    if bix.index.unique && bix.by_class.is_none() {
                         let nondet = unkeyed_nondet(t, bix, ctx);
                         let lk = unique_lock_key(t, bix, v, !nondet.is_empty());
                         let had = ctx.txn.borrow().holds_lock_mode(&lk, LockMode::Exclusive);
@@ -4427,7 +4592,7 @@ fn index_entries_checked(
                     } else {
                         // The speculative row's exclusion entry goes in first, as any
                         // writer's; given up with the row when it conflicts (`taken`).
-                        let con = bix.constraint.as_ref().map_or(0, |c| c.oid);
+                        let con = exclusion_id(bix);
                         let lk = crate::txn::locks::excl_entry_key(con, &p.dkey);
                         let had = ctx.txn.borrow().holds_lock_mode(&lk, LockMode::Exclusive);
                         let entering = Some((p.dkey.as_slice(), Some(token)));
@@ -4632,7 +4797,7 @@ fn store_inserted(
         super::toast::put_row(t, dkey.clone(), &row, xid, tid, &mut ctx.txn.borrow_mut())?;
     }
     crate::repl::log::insert(t, &row, ctx)?;
-    put_index_entries_with(t, &rules.indexes, &vals.vals, &dkey, fresh, None, ctx)?;
+    put_index_entries_with(t, &rules.indexes, &vals.vals, &row, &dkey, fresh, None, ctx)?;
     if trigger::wants_after(&rules.triggers, tt::INSERT, ctx) {
         after.push(AfterRow {
             event: tt::INSERT,
@@ -4904,6 +5069,8 @@ struct StoredInsert {
     /// No column is virtual or dropped (`stored_tuple_len`'s mask).
     none: Vec<bool>,
     not_null: Vec<bool>,
+    /// The change stream logs the rows (`logged`).
+    logged: std::cell::OnceCell<bool>,
 }
 
 impl StoredInsert {
@@ -4924,7 +5091,19 @@ impl StoredInsert {
             types: t.columns.iter().map(|c| c.ty.clone()).collect(),
             none: vec![false; n],
             not_null: t.columns.iter().map(|c| c.not_null).collect(),
+            logged: Default::default(),
         }
+    }
+
+    /// Whether the change stream logs what goes into `t`, asked as the statement's first row
+    /// goes in: a transaction decides it as it takes its id, which it takes now if it has none
+    /// (`copies_stored` finds it undecided in one that hasn't written).
+    #[inline]
+    fn logged(&self, t: &Table, ctx: &ExecCtx) -> bool {
+        *self.logged.get_or_init(|| {
+            ctx.txn.borrow_mut().cur_xid();
+            crate::repl::log::logs_inserts(t, ctx)
+        })
     }
 
     /// A row's stored values (its bytes after the header, none out of line) in
@@ -4946,7 +5125,7 @@ impl StoredInsert {
         let Some(len) = crate::storage::row::stored_tuple_len_with(data, &self.types, &self.none, fits) else {
             return Ok(false);
         };
-        if len > super::sizing::TOAST_THRESHOLD {
+        if len > super::sizing::TOAST_THRESHOLD || self.logged(t, ctx) {
             return Ok(false);
         }
         // A modelled target places the row in its model as `plain_row` would (`inserted_with`),
@@ -5006,7 +5185,7 @@ impl StoredInsert {
     /// An INSERT … SELECT's stored row (its bytes as the source stored them) staged to go in
     /// with the rows staged before it (`flush`): false when it can't go in as stored, for the
     /// caller to insert decoded once the staged rows are in.
-    fn stage(&self, bytes: &[u8], staged: &mut Staged) -> Result<bool> {
+    fn stage(&self, t: &Table, bytes: &[u8], staged: &mut Staged, ctx: &ExecCtx) -> Result<bool> {
         if crate::storage::toast::has_external(bytes) {
             return Ok(false);
         }
@@ -5014,6 +5193,9 @@ impl StoredInsert {
         let Some(len) = self.stored_len(data)? else {
             return Ok(false);
         };
+        if self.logged(t, ctx) {
+            return Ok(false);
+        }
         staged.data.extend_from_slice(data);
         staged.rows.push((staged.data.len() as u32, len as u32));
         Ok(true)
@@ -5073,8 +5255,11 @@ impl StoredInsert {
         (off <= super::sizing::TOAST_THRESHOLD).then_some(off)
     }
 
-    fn stage_values(&self, row: &[Value], staged: &mut Staged) -> Result<bool> {
+    fn stage_values(&self, t: &Table, row: &[Value], staged: &mut Staged, ctx: &ExecCtx) -> Result<bool> {
         let Some(len) = self.projected_len(row) else { return Ok(false) };
+        if self.logged(t, ctx) {
+            return Ok(false);
+        }
         let start = staged.data.len();
         crate::storage::row::encode_row_into(&mut staged.data, row);
         debug_assert_eq!(self.stored_len(&staged.data[start..])?, Some(len));
@@ -5214,6 +5399,7 @@ fn projected_lengths_match_stored_rows() {
         none: vec![false; types.len()],
         not_null: vec![false; types.len()],
         types,
+        logged: Default::default(),
     };
     let check = |si: &StoredInsert, row: &[V]| {
         let bytes = crate::storage::row::encode_row(row);
@@ -5769,11 +5955,11 @@ impl InsertNode {
             }
             match s {
                 super::Stored::Bytes(b) => {
-                    if !si.stage(b, &mut staged)? {
+                    if !si.stage(&plan.rules.table, b, &mut staged, ctx)? {
                         return Ok(false);
                     }
                 }
-                super::Stored::Row(ref r) if generated && si.stage_values(r, &mut staged)? => {}
+                super::Stored::Row(ref r) if generated && si.stage_values(&plan.rules.table, r, &mut staged, ctx)? => {}
                 super::Stored::Cols(..) => return Ok(false),
                 super::Stored::Row(r) => {
                     si.flush(plan, &mut staged, plain_counts, ctx)?;
@@ -5880,7 +6066,7 @@ impl InsertNode {
         };
         crate::repl::log::insert(t, &row, ctx)?;
         if !vals.is_empty() {
-            put_index_entries_with(t, &rules.indexes, vals, &kept, fresh, prepared, ctx)?;
+            put_index_entries_with(t, &rules.indexes, vals, &row, &kept, fresh, prepared, ctx)?;
         }
         if let Some(buf) = scratch {
             buf.key = std::mem::take(&mut kept);
@@ -6038,7 +6224,12 @@ impl InsertNode {
                 {
                     return Ok(None);
                 }
-                check_rls(rls_existing, &existing_t, ctx)?;
+                if !rls_existing.is_empty() {
+                    // (With the system columns it has.)
+                    let there = super::scan::version_sys(t.oid, &c.existing, &bytes, ctx)?;
+                    let there: Row = existing_t.iter().cloned().chain(there).collect();
+                    check_rls(rls_existing, &there, t, ctx)?;
+                }
                 let mut new_t = existing_t.clone();
                 let mut old_t = existing_t;
                 if let Some(sys) = sys {
@@ -6100,7 +6291,7 @@ impl InsertNode {
                             return Err(Error::new(code::FEATURE_NOT_SUPPORTED, "invalid ON UPDATE specification")
                                 .detail("The result tuple would appear in a different partition than the original tuple."));
                         }
-                        check_rls(rls_new, &from_leaf(l, &g), ctx)?;
+                        check_rls(rls_new, &from_leaf(l, &g), t, ctx)?;
                         let stored = update_row_rls(rules, &[], &c.existing, &existing, new, ctx)?;
                         // (The views written through check the row as the root's.)
                         if !self.plan.rules.view_checks.is_empty() {
@@ -6403,7 +6594,7 @@ pub fn assign(
 
 /// Beyond the model, the estimate can hold the written version's TID
 /// instead of the row itself. Use the same place as a subsequent scan.
-fn tid_at(key: &[u8], ctx: &ExecCtx) -> Result<Option<Value>> {
+pub(super) fn tid_at(key: &[u8], ctx: &ExecCtx) -> Result<Option<Value>> {
     let bytes = ctx.txn.borrow().get(key)?;
     Ok(bytes
         .and_then(|b| super::scan::stored_tid(&b).or_else(|| super::sizing::estimated_ctid(key_table(key), key, &ctx.sess.db)))
@@ -6582,6 +6773,11 @@ fn take_capture(after: &mut Vec<AfterRow>) -> Vec<AfterRow> {
 }
 
 impl UpdateNode {
+    fn recheck(&self) -> super::epq::Recheck<'_> {
+        let p = &self.plan;
+        super::epq::Recheck { ncols: p.rules.table.columns.len(), asked: &p.recheck, source: &p.source, sys: p.sys }
+    }
+
     pub fn new(plan: super::planref::PlanRef<UpdatePlan>, ctx: &ExecCtx) -> Result<Self> {
         Self::start(plan, ctx, None, |p, ctx| super::nodes::open(&p.source, ctx))
     }
@@ -7039,25 +7235,13 @@ impl Node for UpdateNode {
                     None => src[..n].to_vec(),
                 },
                 Locked::Newer(bytes) => {
-                    let fresh = decode_table_row(&t, &bytes)?;
-                    let named = match map {
-                        Some(map) => crate::sql::plan::row_as_parent(map, &fresh),
-                        None => fresh.clone(),
+                    let Some(fresh) = self.recheck().newer(&mut src, (&t, map, &dkey), &bytes, ctx)? else {
+                        if let Some(s) = &mut self.seen {
+                            s.remove(&dkey);
+                        }
+                        continue;
                     };
-                    if let Some(f) = &self.plan.recheck
-                        && !eval_bool(f, &named, ctx)?
-                    {
-                        continue;
-                    }
-                    // (A TID scan's condition, on the new version's TID.)
-                    let tid = super::scan::stored_tid(&bytes);
-                    if let Some(tid) = tid
-                        && super::scan::tid_recheck(&self.plan.source, t.oid, tid, ctx)? == Some(false)
-                    {
-                        continue;
-                    }
-                    super::sizing::scanned_for_change(t.oid, &dkey, tid, &ctx.sess.db);
-                    src.splice(0..n, named);
+                    super::sizing::scanned_for_change(t.oid, &dkey, super::scan::stored_tid(&bytes), &ctx.sess.db);
                     fresh
                 }
             };
@@ -7707,6 +7891,11 @@ impl BulkDelete {
 }
 
 impl DeleteNode {
+    fn recheck(&self) -> super::epq::Recheck<'_> {
+        let p = &self.plan;
+        super::epq::Recheck { ncols: p.table.columns.len(), asked: &p.recheck, source: &p.source, sys: p.sys }
+    }
+
     /// Whether nothing the statement runs before it ends can read the deleted rows' index
     /// entries through the transaction's writes (its own snapshot doesn't see them): no
     /// BEFORE ROW trigger, RETURNING or anything volatile, so they can wait for its end
@@ -7964,12 +8153,9 @@ impl DeleteNode {
                         compact.push(placed.get(i - from).copied().filter(|_| i < upto));
                     }
                     Locked::Newer(bytes) => {
-                        let fresh = decode_table_row(&t, &bytes)?;
-                        let keep = match &self.plan.recheck {
-                            Some(f) => eval_bool(f, &fresh, ctx)?,
-                            None => true,
-                        };
-                        if keep {
+                        let mut read = decode_table_row(&t, bulk.row(i).1)?;
+                        let recheck = self.recheck().newer(&mut read, (&t, None, keys[i]), &bytes, ctx)?;
+                        if let Some(fresh) = recheck {
                             newer.push((gone.len(), fresh));
                             gone.push(i);
                             compact.push(placed.get(i - from).copied().filter(|_| i < upto));
@@ -8153,23 +8339,12 @@ impl DeleteNode {
                 None => src[..n].to_vec(),
             },
             Locked::Newer(bytes) => {
-                let fresh = decode_table_row(&t, &bytes)?;
-                let named = match map {
-                    Some(map) => crate::sql::plan::row_as_parent(map, &fresh),
-                    None => fresh.clone(),
+                let Some(fresh) = self.recheck().newer(&mut src, (&t, map, &dkey), &bytes, ctx)? else {
+                    if let Some(s) = &mut self.seen {
+                        s.remove(&dkey);
+                    }
+                    return Ok(None);
                 };
-                if let Some(f) = &self.plan.recheck
-                    && !eval_bool(f, &named, ctx)?
-                {
-                    return Ok(None);
-                }
-                // (A TID scan's condition, on the new version's TID.)
-                if let Some(tid) = super::scan::stored_tid(&bytes)
-                    && super::scan::tid_recheck(&self.plan.source, t.oid, tid, ctx)? == Some(false)
-                {
-                    return Ok(None);
-                }
-                src.splice(0..n, named);
                 fresh
             }
         };

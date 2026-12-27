@@ -811,6 +811,7 @@ pub fn count(ctx: &Ctx) -> EsResult<Reply> {
     let st = ctx.state();
     let source = crate::search_source::SearchSource { query: query.or_else(|| req.source.query.clone()), ..Default::default() };
     let mut total = 0i64;
+    let _patterns = search_index::query::patterns::Scope::enter();
     for t in crate::search::shard_targets(ctx.cluster, &st, &req)? {
         let searcher = t.searcher()?;
         let table = t.table();

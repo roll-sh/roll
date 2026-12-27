@@ -4,7 +4,7 @@
 
 use super::look::{Budget, Look};
 use super::op::boolean;
-use super::pike::{NOWHERE, Pike, is_small};
+use super::pike::{NOWHERE, Pike, Small, small};
 use super::string::{int, small_int, string, text, too_long};
 use super::{Call, Def, def};
 use crate::cast::{self, Utf8};
@@ -41,6 +41,13 @@ const CACHE: usize = 256 << 10;
 const TOO_LONG: usize = 8 << 20;
 /// For a pattern whose whole automaton is small it is one step a byte, however many places it has.
 const FAR: usize = 32 << 20;
+
+/// Runs `f`, which goes through a pattern, on stack enough for its groups in groups and repetitions of repetitions. The
+/// crate takes up to 250 levels, each of them some 18 KB of its frames, unoptimised.
+pub(super) fn roomy<T>(pattern: &str, f: impl FnOnce() -> T) -> T {
+    let least = (128 << 10) + pattern.len().min(250) * if cfg!(debug_assertions) { 36 << 10 } else { 12 << 10 };
+    stacker::maybe_grow(least, least + (64 << 10), f)
+}
 
 /// About how many places a pattern has.
 fn states(h: &Hir) -> usize {
@@ -87,8 +94,8 @@ pub(super) struct Pattern {
     multi: bool,
     look: Option<Look>,
     pike: OnceLock<Pike>,
-    /// [`is_small`]: asked when a text is long enough for it to matter.
-    small: OnceLock<bool>,
+    /// Asked when a text is long enough for it to matter.
+    small: OnceLock<Small>,
     /// What it takes of its statement's memory.
     _held: Held,
 }
@@ -108,7 +115,11 @@ type Groups = Vec<Option<(usize, usize)>>;
 impl Pattern {
     /// One of the crate's own syntax, or what the crate says is wrong with it. 3698 for a pattern longer than
     /// [`PATTERN`], or that takes more than `room` compiled.
-    pub fn plain(pattern: &str, (fold, dot, multi): (bool, bool, bool), room: usize, work: &Work) -> Result<Result<Pattern, String>> {
+    pub fn plain(pattern: &str, flags: (bool, bool, bool), room: usize, work: &Work) -> Result<Result<Pattern, String>> {
+        roomy(pattern, || Pattern::plain_here(pattern, flags, room, work))
+    }
+
+    fn plain_here(pattern: &str, (fold, dot, multi): (bool, bool, bool), room: usize, work: &Work) -> Result<Result<Pattern, String>> {
         if pattern.len() > PATTERN {
             return Err(too_large());
         }
@@ -145,7 +156,11 @@ impl Pattern {
             return Ok(Matcher::Look(l));
         }
         if let Some(r) = &self.plain {
-            let walks = || (!groups || r.captures_len() == 1) && s.len() <= FAR && *self.small.get_or_init(|| is_small(&self.text, (self.fold, self.dot, self.multi)));
+            let walks = || (!groups || r.captures_len() == 1) && s.len() <= FAR && match self.small.get_or_init(|| small(&self.text, (self.fold, self.dot, self.multi))) {
+                Small::Never => false,
+                Small::InAscii => s.is_ascii(),
+                Small::Always => true,
+            };
             if self.states.saturating_mul(s.len()) <= TOO_LONG || walks() {
                 return Ok(Matcher::Plain(r, self.states));
             }

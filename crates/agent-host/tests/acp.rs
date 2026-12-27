@@ -769,19 +769,22 @@ async fn grok_plan_questions() {
     assert_eq!(h.turn_end().await, TurnEnd::Completed);
     let ws = h.ws();
     assert_eq!(launch_env(h.dir.path()), json!({}), "a person's session keeps Grok's memory");
-    let (events, _) = h.finish().await;
+    let (events, log) = h.finish().await;
+    assert!(sent(&log, "session/new")[0].get("_meta").is_none(), "nor Claude Code's");
     golden("grok_plan_questions", &events, &ws);
 }
 
 /// Subagents' own sessions report under other session ids: only the parent's `Task` tools show,
-/// as subagents with their results. A bot's session: Grok's own memory is off.
+/// as subagents with their results. A bot's session: the agent's own memory is off (Grok's, and
+/// Claude Code's for the agent that starts it).
 #[tokio::test]
 async fn grok_subagent_lineage() {
     let mut h = Harness::open_with("grok_subagent_lineage", RuntimeMode::FullAccess, |c| c.no_memory = true).await;
     assert_eq!(h.turn(&prompts("grok_subagent_lineage")[0]).await, TurnEnd::Completed);
     let ws = h.ws();
     assert_eq!(launch_env(h.dir.path()), json!({ "GROK_MEMORY": "0" }));
-    let (events, _) = h.finish().await;
+    let (events, log) = h.finish().await;
+    assert_eq!(sent(&log, "session/new")[0]["_meta"], json!({ "claudeCode": { "options": { "settings": { "env": { "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1" } } } } }));
     golden("grok_subagent_lineage", &events, &ws);
     assert_eq!(messages(&events), ["Audit complete."]);
     let subagents: Vec<_> = latest(&events)

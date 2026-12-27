@@ -482,17 +482,7 @@ impl Ddl<'_, '_> {
             false,
         )?;
         if s.unique {
-            let cols: Vec<usize> = parts
-                .columns
-                .iter()
-                .filter_map(|c| {
-                    if let IndexKey::Column(i) = c.key {
-                        Some(i)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
+            let cols = super::partition::partkey_columns(&parts.columns);
             self.check_unique_partkey(&t, &cols, "UNIQUE")?;
         }
         let name_parts = parts.name_parts;
@@ -843,7 +833,7 @@ impl Ddl<'_, '_> {
                 let found = if e.collation.is_empty() {
                     crate::types::collation::def_by_name(&self.cat, c).is_some()
                 } else {
-                    crate::types::collation::resolve(&self.cat, self.search_path(), &names(&e.collation)).is_some()
+                    crate::types::collation::resolve(&self.cat, self.search_path(), &names(&e.collation))?.is_some()
                 };
                 if !found {
                     let shown = if e.collation.is_empty() { c.clone() } else { names(&e.collation).join(".") };
@@ -1585,8 +1575,10 @@ impl Ddl<'_, '_> {
                                     // Checked as the column's type takes it.
                                     let ty = nv.columns[i].1.clone();
                                     let mut b = self.binder();
-                                    let e = b.bind_scalar(d, crate::sql::binder::Clause::Default)?;
-                                    b.coerce_default(e, &ty, nv.domains.get(i).copied().flatten(), &cmd.name)?;
+                                    // (Cooked without the statement's text: errors carry no position.)
+                                    let e = b.bind_scalar(d, crate::sql::binder::Clause::Default);
+                                    let e = e.map_err(|e| super::table::default_error(e).without_position())?;
+                                    b.coerce_default(e, &ty, nv.domains.get(i).copied().flatten(), &cmd.name).map_err(Error::without_position)?;
                                     Some(self.qualified_view_default(ast::deparse_expr(d)?, &ty, &cmd.name)?)
                                 }
                                 None => None,
@@ -1743,7 +1735,7 @@ impl Ddl<'_, '_> {
             && p.columns().is_empty()
             && !p.has_outer_refs()
             && p.is_immutable()
-            && crate::sql::expr::eval(p, &[], self.ctx)? == Value::Bool(true)
+            && crate::sql::expr::eval_bool(p, &[], self.ctx)?
         {
             ix.predicate = None;
             return Ok(concurrent_key(&ix));
@@ -1767,7 +1759,7 @@ impl Ddl<'_, '_> {
             Vec::new()
         } else {
             let mut node = ast::parse_stmt(&v.query)?;
-            let mut bq = self.binder().bind_statement(&node)?;
+            let mut bq = self.binder().as_bound(|b| b.bind_statement(&node))?;
             // (AcquireRewriteLocks: the query's relations. It still reads the snapshot from
             // before the wait, over the tables as they are now.)
             let kept = self.ctx.txn.borrow().keep_snapshot();
@@ -1777,7 +1769,7 @@ impl Ddl<'_, '_> {
                 if let Some(v) = me.cat.views.get(&v) {
                     node = ast::parse_stmt(&v.query)?;
                 }
-                me.binder().bind_statement(&node)
+                me.binder().as_bound(|b| b.bind_statement(&node))
             })?;
             // (reindex_relation builds the indexes again; CONCURRENTLY writes to them.)
             let index_mode = match s.concurrent {
@@ -1936,6 +1928,13 @@ impl Ddl<'_, '_> {
                     if !b.index.nulls_not_distinct && vals.iter().any(Value::is_null) {
                         continue;
                     }
+                    if b.by_class.is_some() {
+                        let wait = crate::exec::dml::ExclWait::Wait;
+                        if crate::exec::dml::exclusion_conflict(t, b, &vals, None, None, wait, self.ctx)?.is_some() {
+                            return Err(crate::exec::dml::unique_violation(t, b, &vals, self.ctx));
+                        }
+                        continue;
+                    }
                     let prefix = crate::exec::scan::index_value_prefix(t, &b.index, &vals, &b.colls);
                     let end = crate::storage::keys::prefix_end(&prefix);
                     if self
@@ -1947,22 +1946,7 @@ impl Ddl<'_, '_> {
                         .transpose()?
                         .is_some()
                     {
-                        return Err(Error::new(
-                            code::UNIQUE_VIOLATION,
-                            format!(
-                                "duplicate key value violates unique constraint \"{}\"",
-                                b.index.name
-                            ),
-                        )
-                        .detail(crate::exec::dml::key_detail(
-                            t,
-                            b,
-                            &vals,
-                            self.ctx,
-                            "already exists.",
-                        ))
-                        .table(self.cat.schema_name(t.schema), &t.name)
-                        .constraint(&b.index.name));
+                        return Err(crate::exec::dml::unique_violation(t, b, &vals, self.ctx));
                     }
                 }
                 let id = self.ctx.sess.db.nextval(&seq)?;
@@ -2578,7 +2562,7 @@ impl Ddl<'_, '_> {
             )
             .detail("The prefix \"pg_\" is reserved for system schemas."));
         }
-        if self.cat.schema_by_name(&name).is_some() {
+        if self.cat.schema_unchecked(&name).is_some() {
             if s.if_not_exists {
                 self.notice_code(
                     code::DUPLICATE_SCHEMA,
@@ -2746,13 +2730,7 @@ impl Ddl<'_, '_> {
     /// view's row type too: an index or a sequence has none).
     fn type_target(&mut self, list: &[pb::Node]) -> Result<(u32, String)> {
         let parts = names(list);
-        let name = crate::catalog::truncate_ident(parts.last().map(String::as_str).unwrap_or(""));
-        let schema = if parts.len() > 1 {
-            self.cat.schema_oid(&parts[parts.len() - 2])?
-        } else {
-            self.creation_schema()?
-        };
-        self.require_schema_create(schema)?;
+        let (schema, name) = self.creation_target(&parts)?;
         if self.cat.type_by_name(Some(schema), &name, &[]).is_some()
             || matches!(self.cat.relation_in(schema, &name), Some(Relation::Table(_) | Relation::View(_)))
             || DataType::from_name(&name).is_some() && schema == crate::catalog::PG_CATALOG_OID
@@ -2847,33 +2825,16 @@ impl Ddl<'_, '_> {
                 .type_name
                 .as_ref()
                 .ok_or_else(|| crate::error::internal("column without a type"))?;
-            let (ty, domain) = resolve_type_name(&self.cat, self.search_path(), tn)?;
+            let (ty, domain) = resolve_type_name(&self.cat, self.search_path(), tn).map_err(crate::catalog::right_without_position)?;
             check_column_type(&cd.colname, &ty)?;
             self.require_type_usage(&ty, domain)?;
             if let Some(d) = domain {
                 field_domains.insert(cd.colname.clone(), d);
             }
             declared.push((cd.colname.clone(), ty.clone(), tn.array_bounds.len() as i16));
-            if let Some(cc) = &cd.coll_clause {
-                let cn = names(&cc.collname);
-                if crate::types::collation::resolve(&self.cat, self.search_path(), &cn).is_none() {
-                    return Err(with_pos(
-                        crate::types::collation::no_such_collation(&cn),
-                        cc.location,
-                    ));
-                }
-                if !ty.collatable() {
-                    return Err(with_pos(
-                        Error::new(
-                            code::DATATYPE_MISMATCH,
-                            format!("collations are not supported by type {}", ty.display()),
-                        ),
-                        cc.location,
-                    ));
-                }
-                if let Some(c) = cn.last() {
-                    collations.insert(cd.colname.clone(), c.clone());
-                }
+            // (DefineRelation has no parse state here: errors carry no position.)
+            if let Some(c) = self.column_collation(cd, &ty, domain).map_err(Error::without_position)? {
+                collations.insert(cd.colname.clone(), c);
             }
             fields.push((cd.colname.clone(), ty));
         }
@@ -2951,7 +2912,11 @@ impl Ddl<'_, '_> {
                 }
                 "subtype_diff" => subdiff = Some(qualified()),
                 "canonical" => canonical = true,
-                "collation" => collation = qualified().last().cloned(),
+                "collation" => {
+                    let parts = qualified();
+                    self.search_path().may_name(&self.cat, &parts)?;
+                    collation = parts.last().cloned();
+                }
                 "multirange_type_name" => multi = Some(qualified()),
                 "subtype_opclass" => {
                     opclass = true;
@@ -3077,7 +3042,7 @@ impl Ddl<'_, '_> {
         let name = parts.last().cloned().unwrap_or_default();
         let schemas: Vec<u32> = match parts.len() {
             1 => self.cat.effective_path(self.search_path()),
-            _ => vec![self.cat.schema_oid(&parts[parts.len() - 2])?],
+            _ => vec![self.schema_to_look_in(&parts[parts.len() - 2])?],
         };
         let args = [subtype.clone(), subtype.clone()];
         let shown = format!(
@@ -3316,7 +3281,7 @@ impl Ddl<'_, '_> {
         }
         if let Some(cc) = &s.coll_clause {
             let cn = names(&cc.collname);
-            if crate::types::collation::resolve(&self.cat, self.search_path(), &cn).is_none() {
+            if crate::types::collation::resolve(&self.cat, self.search_path(), &cn)?.is_none() {
                 return Err(crate::types::collation::no_such_collation(&cn));
             }
             if !base.collatable() {
@@ -3457,7 +3422,7 @@ impl Ddl<'_, '_> {
         let parts = names(list);
         let name = parts.last().cloned().unwrap_or_default();
         let schema = if parts.len() > 1 {
-            Some(self.cat.schema_oid(&parts[parts.len() - 2])?)
+            Some(self.schema_to_look_in(&parts[parts.len() - 2])?)
         } else {
             None
         };
@@ -3491,13 +3456,7 @@ impl Ddl<'_, '_> {
             "CREATE FUNCTION"
         };
         let parts = names(&s.funcname);
-        let name = parts.last().cloned().unwrap_or_default();
-        let schema = if parts.len() > 1 {
-            self.cat.schema_oid(&parts[parts.len() - 2])?
-        } else {
-            self.creation_schema()?
-        };
-        self.require_schema_create(schema)?;
+        let (schema, name) = self.creation_target(&parts)?;
         // The language decides what shell types may do in the signature.
         let lang_pre = if s.sql_body.is_some() {
             "sql".to_string()
@@ -3719,7 +3678,8 @@ impl Ddl<'_, '_> {
                     &self.cat,
                     self.search_path(),
                     tn,
-                );
+                )
+                .map_err(crate::catalog::right_without_position);
                 let (ty, domain) = match found {
                     // Only C-coded functions (I/O functions) make a shell type for a
                     // missing result type.
@@ -3742,14 +3702,7 @@ impl Ddl<'_, '_> {
                         n.code = code::UNDEFINED_OBJECT;
                         self.ctx.notice(n);
                         let tparts = names(&tn.names);
-                        let tschema = match tparts.as_slice() {
-                            [.., sc, _] => self.cat.schema_oid(sc)?,
-                            _ => self.cat.creation_schema(self.search_path())?,
-                        };
-                        self.require_schema_create(tschema)?;
-                        let tname = crate::catalog::truncate_ident(
-                            tparts.last().map(String::as_str).unwrap_or(""),
-                        );
+                        let (tschema, tname) = self.creation_target(&tparts)?;
                         (self.make_shell_type(tschema, &tname)?, None)
                     }
                     Err(mut e) => {
@@ -4322,6 +4275,7 @@ impl Ddl<'_, '_> {
                     // As parse analysis sees it: nothing folded, no function inlined.
                     let mut b = crate::sql::binder::Binder::new(self.ctx, Vec::new());
                     b.deparse = true;
+                    b.creating = true;
                     let (_, c) = crate::sql::scs::quietly(|| b.bind_user_body(&one, &args))
                         .map_err(|e| at(e, crate::sql::parse::stmt_offset(&f.body, raw)))?;
                     cols = Some(c);
@@ -4499,7 +4453,7 @@ impl Ddl<'_, '_> {
         let parts = names(&owa.objname);
         let name = parts.last().cloned().unwrap_or_default();
         let schemas: Vec<u32> = if parts.len() > 1 {
-            vec![self.cat.schema_oid(&parts[parts.len() - 2])?]
+            vec![self.schema_to_look_in(&parts[parts.len() - 2])?]
         } else {
             self.cat.effective_path(self.search_path())
         };
@@ -4589,7 +4543,7 @@ impl Ddl<'_, '_> {
     pub(super) fn missing_names_skipped(&self, parts: &[String], args: &[pb::Node]) -> bool {
         let schema_missing = |parts: &[String]| -> Option<String> {
             match parts {
-                [.., sc, _] if self.cat.schema_by_name(sc).is_none() => Some(sc.clone()),
+                [.., sc, _] if self.cat.schema_unchecked(sc).is_none() => Some(sc.clone()),
                 _ => None,
             }
         };
@@ -4677,7 +4631,7 @@ impl Ddl<'_, '_> {
         use pb::ObjectType as O;
         let mut found = self.find_function(owa).map_err(|mut e| {
             // (LookupFuncWithArgs looks the argument types up without a parse state.)
-            if e.code == code::UNDEFINED_OBJECT && e.message.starts_with("type ") {
+            if e.code == code::INSUFFICIENT_PRIVILEGE || e.code == code::UNDEFINED_OBJECT && e.message.starts_with("type ") {
                 e.position = None;
             }
             // The ambiguity names the kind of routine asked for.
@@ -4697,7 +4651,7 @@ impl Ddl<'_, '_> {
             let parts = names(&owa.objname);
             let name = parts.last().cloned().unwrap_or_default();
             let schemas: Vec<u32> = if parts.len() > 1 {
-                vec![self.cat.schema_oid(&parts[parts.len() - 2])?]
+                vec![self.schema_to_look_in(&parts[parts.len() - 2])?]
             } else {
                 self.cat.effective_path(self.search_path())
             };
@@ -4772,7 +4726,7 @@ impl Ddl<'_, '_> {
         match value {
             Some(v) => {
                 if canon == "default_text_search_config"
-                    && self.cat.ts_config_setting(&v, self.search_path()).is_none()
+                    && self.cat.ts_config_setting(&v, self.search_path())?.is_none()
                 {
                     // check_default_text_search_config in a test: a NOTICE, and an error
                     // only when bodies are checked.
@@ -4867,11 +4821,9 @@ impl Ddl<'_, '_> {
             return Ok(0);
         };
         const INTERNAL: u32 = 2281;
-        let user = self.cat.functions_named(name).find(|f| {
-            f.args.len() == 1
-                && f.args[0].1.oid() == INTERNAL
-                && (parts.len() < 2 || self.cat.schema_name(f.schema) == parts[parts.len() - 2])
-        });
+        let within = parts.len().checked_sub(2).map(|i| parts[i].as_str());
+        let schemas = self.search_path().routine_schemas(&self.cat, within)?;
+        let user = self.cat.functions_named(name).find(|f| f.args.len() == 1 && f.args[0].1.oid() == INTERNAL && schemas.contains(&f.schema));
         let ret = match user {
             Some(f) => Some((f.ret.oid(), f.oid)),
             None if parts.len() < 2 || parts[parts.len() - 2] == "pg_catalog" => {
@@ -5035,8 +4987,8 @@ impl Ddl<'_, '_> {
             .find(|d| d.defname == "schema")
             .and_then(def_arg_str)
         {
-            Some(sc) => self.cat.schema_oid(&sc)?,
-            None => self.creation_schema()?,
+            Some(sc) => self.schema_named(&sc)?,
+            None => self.default_schema()?,
         };
         let oid = self.cat.alloc_oid();
         self.cat
@@ -5071,7 +5023,7 @@ impl Ddl<'_, '_> {
         };
         if kind == O::ObjectLargeobject {
             let oid = super::privs::node_oid(obj, self.ctx.fmt())?;
-            let mut m = self.lo_meta(oid)?;
+            let mut m = self.locked_lo(oid)?;
             let compat = self
                 .ctx
                 .sess
@@ -5109,7 +5061,7 @@ impl Ddl<'_, '_> {
                 let comp = match relparts {
                     [.., n] => {
                         let schema = match relparts {
-                            [.., sc, _] => self.cat.schema_by_name(sc).map(|x| x.oid),
+                            [.., sc, _] => self.search_path().namespace(&self.cat, sc)?,
                             _ => None,
                         };
                         self.cat
@@ -5191,7 +5143,7 @@ impl Ddl<'_, '_> {
             O::ObjectSchema => {
                 let n = list().pop().unwrap_or_default();
                 (
-                    self.cat.schema_by_name(&n).map(|s| s.oid).ok_or_else(|| {
+                    self.cat.schema_unchecked(&n).map(|s| s.oid).ok_or_else(|| {
                         Error::new(
                             code::UNDEFINED_SCHEMA,
                             format!("schema \"{n}\" does not exist"),
@@ -5247,7 +5199,7 @@ impl Ddl<'_, '_> {
                         let sig = self.function_sig(owa);
                         let names = crate::catalog::names::CatalogNames::new(
                             Arc::new(self.cat.clone()),
-                            self.search_path().to_vec(),
+                            self.search_path().clone(),
                         );
                         match crate::types::text::NameResolver::procedure_oid(&names, &sig) {
                             Ok(oid) if oid < crate::catalog::FIRST_USER_OID => (oid, 0, None),
@@ -5965,7 +5917,7 @@ impl Ddl<'_, '_> {
             _ => "sequence",
         };
         if let Some(s) = schema
-            && self.cat.schema_by_name(s).is_none()
+            && self.cat.schema_unchecked(s).is_none()
         {
             if missing_ok {
                 self.notice(format!("schema \"{s}\" does not exist, skipping"));
@@ -6040,6 +5992,9 @@ impl Ddl<'_, '_> {
         self.next_phase(&relock)?;
         self.ctx.txn.borrow_mut().wait_for_lockers(table, LockMode::AccessExclusive)?;
         let (_, ix) = self.phase_objects(table, oid)?;
+        // (index_concurrently_set_dead: nobody reads it any more, and from the commit on writes
+        // don't go into it. If this ends before the index is gone, the dead one stays like that.)
+        self.ctx.sess.db.ssi.whole_table(table, &[oid]);
         self.cat.put_index(Index { not_ready: true, dead: true, ..ix });
         self.next_phase(&relock)?;
         self.ctx.txn.borrow_mut().wait_for_lockers(table, LockMode::AccessExclusive)?;
@@ -6377,6 +6332,10 @@ impl Ddl<'_, '_> {
 
     /// Remove a table, its rows and its catalog entries.
     fn drop_table_now(&mut self, t: &Arc<Table>) -> Result<()> {
+        // (heap_drop_with_catalog's.)
+        if !t.temporary {
+            self.ctx.txn.borrow().ssi_write_table(t.oid)?;
+        }
         crate::exec::dml::drop_storage(t, self.ctx)?;
         crate::exec::pgstat::count_drop(self.ctx, t.oid);
         // (A rollback gives the table its rows back: its size models are laid out from them
@@ -6416,7 +6375,7 @@ impl Ddl<'_, '_> {
     /// The schema a DROP SCHEMA names, checked droppable by the current user. None: missing,
     /// IF EXISTS.
     fn schema_to_drop(&mut self, name: &str, missing_ok: bool) -> Result<Option<(u32, Checked)>> {
-        let Some(sc) = self.cat.schema_by_name(name).cloned() else {
+        let Some(sc) = self.cat.schema_unchecked(name).cloned() else {
             if missing_ok {
                 self.notice(format!("schema \"{name}\" does not exist, skipping"));
                 return Ok(None);
@@ -6884,7 +6843,7 @@ impl Ddl<'_, '_> {
         let tname = parts.join(".");
         let oid = match self.type_oid(&tn.names) {
             Ok(o) => o,
-            Err(_) if missing_ok => {
+            Err(e) if missing_ok && e.code != code::INSUFFICIENT_PRIVILEGE => {
                 self.notice(format!("type \"{tname}\" does not exist, skipping"));
                 return Ok(None);
             }

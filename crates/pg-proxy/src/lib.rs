@@ -48,8 +48,33 @@ pub enum Path {
     Pooled,
 }
 
+/// A stream to a client, or to another node.
+pub trait Io: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Io for T {}
+
+/// Which node an endpoint's connections are served by.
+pub enum Located {
+    /// This one.
+    Here,
+    /// Another: a stream to its proxy ([`Proxy::serve_spliced`]).
+    Elsewhere(Box<dyn Io>),
+    /// None right now (it's moving, or its node can't be reached).
+    Unavailable(String),
+}
+
 /// Resolves endpoints to live compute addresses. Implemented by the control plane.
 pub trait Router: Send + Sync + 'static {
+    /// Where `endpoint` is served. `host`: how the connection names it (`<id>`, `<id>-pooler`).
+    /// `spliced`: another node sent the connection here, so it's served here or nowhere.
+    fn locate(&self, endpoint: &str, host: &str, peer: Option<SocketAddr>, spliced: bool) -> impl Future<Output = Located> + Send {
+        let _ = (endpoint, host, peer, spliced);
+        async { Located::Here }
+    }
+    /// Streams to every other node's proxy: a cancel request says nothing of whose query it's
+    /// about, and can arrive at a node that doesn't know its key.
+    fn others(&self) -> impl Future<Output = Vec<Box<dyn Io>>> + Send {
+        async { Vec::new() }
+    }
     /// The address of `endpoint`'s compute on `path`, starting it if suspended.
     fn wake(&self, endpoint: &str, path: Path) -> impl Future<Output = Result<SocketAddr, RouteError>> + Send;
     /// Whether `user` is a decoy role at `endpoint` (roll secrets' Postgres decoys). Asked on
@@ -151,19 +176,26 @@ impl<R: Router> Proxy<R> {
         self.serve_connection(client, None, Some(peer)).await
     }
 
-    /// Serve a connection whose transport is already set up (the edge's TLS stream, a splice).
+    /// Serve a connection another node's proxy sent here ([`Located::Elsewhere`]); `named` is what
+    /// it was told as `host` (empty for a cancel request).
+    pub async fn serve_spliced<S: Io>(&self, client: S, named: String, peer: SocketAddr) -> anyhow::Result<()> {
+        self.serve_from(client, Some(named).filter(|n| !n.is_empty()), Some(peer), true).await
+    }
+
+    /// Serve a connection whose transport is already set up (the edge's TLS stream).
     /// `named`: the endpoint the connection's host named (`<id>.pg.<region>.<domain>` in its
     /// TLS server name); a client may name one in `options=endpoint=` instead, but not another.
     /// `peer`: the client's address (after a PROXY header), for a decoy's alert.
-    pub async fn serve_connection<S>(&self, mut client: S, named: Option<String>, peer: Option<SocketAddr>) -> anyhow::Result<()>
-    where
-        S: AsyncRead + AsyncWrite + Unpin + Send,
-    {
+    pub async fn serve_connection<S: Io>(&self, client: S, named: Option<String>, peer: Option<SocketAddr>) -> anyhow::Result<()> {
+        self.serve_from(client, named, peer, false).await
+    }
+
+    async fn serve_from<S: Io>(&self, mut client: S, named: Option<String>, peer: Option<SocketAddr>, spliced: bool) -> anyhow::Result<()> {
         let (version, mut params) = loop {
             match read_startup(&mut client).await? {
                 // Plain listener: no TLS here (roll-edge terminates it in front). Inside TLS: already encrypted.
                 Startup::Ssl | Startup::GssEnc => write_all(&mut client, b"N").await?,
-                Startup::Cancel { pid, key } => return self.forward_cancel(pid, key).await,
+                Startup::Cancel { pid, key } => return self.forward_cancel(pid, key, spliced).await,
                 Startup::Params { version, params } => break (version, params),
             }
         };
@@ -207,6 +239,19 @@ impl<R: Router> Proxy<R> {
         if let Some(why) = params.iter().filter(|(k, _)| k == "user").find_map(|(_, v)| self.router.refuse(&endpoint, v)) {
             write_all(&mut client, &error_response("28000", &why)).await?;
             return Ok(());
+        }
+        let host = if pooled { format!("{endpoint}-pooler") } else { endpoint.clone() };
+        match self.router.locate(&endpoint, &host, peer, spliced).await {
+            Located::Here => {}
+            Located::Elsewhere(mut node) => {
+                write_all(&mut node, &protocol::encode_startup(version, &params)).await?;
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut node).await;
+                return Ok(());
+            }
+            Located::Unavailable(why) => {
+                write_all(&mut client, &error_response("57P03", &why)).await?;
+                return Ok(());
+            }
         }
         // Postgres cuts a longer name to 63 bytes, and no decoy's name is that long.
         let user = params.iter().find(|(k, _)| k == "user").map(|(_, v)| v.as_str()).filter(|u| !u.is_empty() && u.len() < 64);
@@ -355,7 +400,7 @@ impl<R: Router> Proxy<R> {
         }
     }
 
-    async fn forward_cancel(&self, pid: i32, key: Vec<u8>) -> anyhow::Result<()> {
+    async fn forward_cancel(&self, pid: i32, key: Vec<u8>, spliced: bool) -> anyhow::Result<()> {
         // A pooled client's key is its pooler's, mapped to the pooler's address: the pooler sends
         // it on to whichever server runs the client's query. Unknown keys are dropped silently,
         // exactly like Postgres does.
@@ -363,6 +408,11 @@ impl<R: Router> Proxy<R> {
         if let Some(addr) = target {
             let mut s = TcpStream::connect(addr).await?;
             write_all(&mut s, &protocol::encode_cancel(pid, &key)).await?;
+        } else if !spliced {
+            for mut node in self.router.others().await {
+                let _ = write_all(&mut node, &protocol::encode_cancel(pid, &key)).await;
+                let _ = node.shutdown().await;
+            }
         }
         Ok(())
     }

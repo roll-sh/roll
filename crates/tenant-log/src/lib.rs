@@ -213,7 +213,7 @@ use manifest::{Known, Manifest, now_ms};
 use segment::Note;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 use tenant::{Held, Shared, Spare, Step};
 use tuning::{HashSet, Moment, tuning};
@@ -317,6 +317,10 @@ pub struct Collected {
     /// Who pays for what a tenant doesn't need itself any more: news of those this pass looked at, and once
     /// more of those the last one did, in case nobody heard it. What was said of others still holds.
     pub kept: Vec<Kept>,
+    /// Tenants that sleep and whose history this collection made shorter, with what each stores of its own now
+    /// ([`Log::stored_bytes`]). Said once more a quarantine later, in case nobody heard it. Whoever opened
+    /// one meanwhile knows better: what it says when it closes is newer.
+    pub shorter: Vec<(String, u64)>,
 }
 
 /// Objects of a tenant that is deleted, or has branches, which only branches need.
@@ -373,10 +377,12 @@ impl Log {
         self.take(id, false, found).await
     }
 
-    /// Like [`Log::open_with`]. `claim`: whoever opened the tenant before, on any node, can't write it any more
-    /// once this returns, also if none of them wrote to a log yet. (Without it the first to write goes on, and
-    /// that may be a node that lost its lease and doesn't know it yet.) One write of the manifest more: for a
-    /// node that takes over from one that may still have it open, not for a tenant that nobody had.
+    /// Like [`Log::open_with`]. `claim`: once this returns, whoever opened the tenant before the claim was stored,
+    /// on any node, can't write it any more, also if none of them wrote to a log yet. (Without it the first to
+    /// write goes on, and that may be a node that lost its lease and doesn't know it yet. The same holds for
+    /// one that opens it without a claim after this one's was stored, even before this returns.)
+    /// One write of the manifest more: for a node that takes over from one that may still have it open, not
+    /// for a tenant that nobody had.
     pub async fn open_claiming(self: &Arc<Self>, id: &str, claim: bool, found: impl FnOnce(&State)) -> Result<Opened> {
         self.take(id, claim, found).await
     }
@@ -454,7 +460,7 @@ impl Log {
         let (handle, status) = self.opened(&id, &m);
         let held = tokio::sync::Mutex::new(Held { m, version, claimed, swaps: 0, tried: Vec::new() });
         let spare = Spare::new(self, &id);
-        let shared = Arc::new(Shared { log: self.clone(), id, handle, status, held, spare });
+        let shared = Arc::new(Shared { log: self.clone(), id, handle, status, held, spare, keeps: AtomicI64::new(i64::MAX) });
         self.known_as(&shared);
         Ok(Opened { tenant: Tenant { shared, keys: AtomicU64::new(1), random: (tuning().random)() as u32 }, state, replay })
     }
@@ -592,6 +598,20 @@ impl Log {
         Ok((w.0, w.1))
     }
 
+    /// What [`Log::stored_bytes`] would say of its own making with a history of each of `retentions`, once the rest of it
+    /// is gone ([`Log::set_retention`]), and the retention it has now. One GET.
+    pub async fn weigh(&self, id: &str, retentions: &[Duration]) -> Result<(Duration, Vec<u64>)> {
+        let m = manifest::read(self.objects(), id).await?.0;
+        let now = now_ms();
+        let with = |r: &Duration| {
+            let mut m = m.clone();
+            m.retention_ms = r.as_millis() as i64;
+            m.trim(now);
+            Ok(m.weight(id)?.0)
+        };
+        Ok((Duration::from_millis(m.retention_ms.max(0) as u64), retentions.iter().map(with).collect::<Result<_>>()?))
+    }
+
     /// Its objects go with a later [`Log::collect_garbage`], those a branch needs stay. Ok also if there is
     /// no such tenant, or it is deleted already: then nothing that was asked for before and arrives late
     /// can make it either, for a quarantine.
@@ -677,6 +697,28 @@ impl Drop for Tenant {
 }
 
 impl Tenant {
+    /// What it needs by now of its own making, with a history of `retention`, by the manifest it has in memory
+    /// ([`Log::weigh`]): what is older is let go when it next stores a state, which one that writes nothing doesn't. What is
+    /// only in the log isn't in it yet. No request, no wait: `None` while the manifest is being written.
+    pub fn stores_now(&self, retention: Duration) -> Option<u64> {
+        let m = self.shared.held.try_lock().ok()?.m.clone();
+        Some(self.needs(m, retention.as_millis() as i64).ok()?.0)
+    }
+
+    /// Its history is to go back so far at most, though its manifest may not have heard of it yet: that is what
+    /// [`Tenant::close`] weighs.
+    pub fn keeps(&self, retention: Duration) {
+        self.shared.keeps.store(retention.as_millis() as i64, Relaxed);
+    }
+
+    /// What `m` needs once what is too old is gone.
+    fn needs(&self, mut m: Manifest, retention_ms: i64) -> Result<(u64, u64)> {
+        m.retention_ms = m.retention_ms.min(retention_ms);
+        m.trim(now_ms());
+        let w = m.weight(&self.shared.id)?;
+        Ok((w.0, w.1))
+    }
+
     pub fn id(&self) -> &str {
         &self.shared.id
     }
@@ -758,7 +800,8 @@ impl Tenant {
     }
 
     /// Wait for everything appended and forget the tenant, whose manifest then has all of it and
-    /// names no log. Usually it does already. Returns what [`Log::stored_bytes`] would.
+    /// names no log. Usually it does already. Returns what [`Log::stored_bytes`] would once the history that
+    /// is over is gone: a tenant that rests writes nothing, and its manifest still has it.
     pub async fn close(self) -> Result<(u64, u64)> {
         self.close_with(None).await
     }
@@ -770,8 +813,7 @@ impl Tenant {
         if state.is_some() || !self.rests() {
             self.shared.write(&mut held, &Step::Close(state)).await?;
         }
-        let w = held.m.weight(self.id())?;
-        Ok((w.0, w.1))
+        self.needs(held.m.clone(), self.shared.keeps.load(Relaxed))
     }
 }
 

@@ -42,7 +42,7 @@ async fn start_with(store_cfg: impl FnOnce(&mut StoreConfig), control_cfg: impl 
     control.set_server(srv);
     let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api = format!("http://127.0.0.1:{}", api_listener.local_addr().unwrap().port());
-    tokio::spawn(async move { axum::serve(api_listener, s3_control::api::router(control)).await.unwrap() });
+    tokio::spawn(async move { axum::serve(api_listener, s3_control::api::router(control).layer(axum::Extension(roll_auth::Unheld))).await.unwrap() });
     T { api, s3, store, http: Client::new(), _dir: dir }
 }
 
@@ -1301,8 +1301,22 @@ async fn bucket_replication() {
     let b = t.ok("PATCH", "/v1/storage/buckets/src", Some(json!({ "replication": { "rules": rules } }))).await;
     let r = &b["replication"]["rules"][0];
     assert_eq!((r["id"].clone(), r["enabled"].clone(), r["tags"].clone()), (view["replication"]["rules"][0]["id"].clone(), json!(false), json!({ "team": "web" })));
+    // The next bucket of its destination's name gets nothing, and the bucket says why.
+    assert!(b.get("not_sent").is_none());
+    t.ok("DELETE", "/v1/storage/buckets/dst?force=true", None).await;
+    t.bucket("dst").await;
+    let now = t.ok("PATCH", "/v1/storage/buckets/dst", Some(json!({ "versioning": "Enabled" }))).await["id"].clone();
+    let not = t.ok("GET", "/v1/storage/buckets/src", None).await["not_sent"].clone();
+    let note = "Replicas aren't sent: the bucket dst was deleted, and another has its name now. To send to that one, take the setting out and set it again.";
+    assert_eq!(not, json!([{ "kind": "replication", "id": "", "bucket": "dst", "why": "replaced", "now": now, "note": note }]));
+    // Until its owner says so, about the bucket they saw.
+    let send = |now: Value| json!({ "send_to_new": { "kind": "replication", "bucket": "dst", "now": now } });
+    assert_eq!(t.call("PATCH", "/v1/storage/buckets/src", Some(send(json!("another")))).await.0, StatusCode::CONFLICT);
+    let b = t.ok("PATCH", "/v1/storage/buckets/src", Some(send(now))).await;
+    assert_eq!((b["replication"]["rules"][0]["destination"].clone(), b.get("not_sent")), (json!("dst"), None));
     // `null` removes it.
-    assert_eq!(t.ok("PATCH", "/v1/storage/buckets/src", Some(json!({ "replication": null }))).await["replication"], Value::Null);
+    let b = t.ok("PATCH", "/v1/storage/buckets/src", Some(json!({ "replication": null }))).await;
+    assert_eq!((b["replication"].clone(), b.get("not_sent")), (Value::Null, None));
     assert!(t.store.replication("src").unwrap().is_none());
 }
 

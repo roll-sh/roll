@@ -170,7 +170,11 @@ impl Session {
                         }
                         self.ensure_txn();
                         if let Some(t) = &self.txn {
-                            t.borrow_mut().import_snapshot(&id)?;
+                            // (Given to it with its first snapshot otherwise, which this is.)
+                            let deferrable = self.state.settings.borrow().bool("transaction_deferrable");
+                            let mut t = t.borrow_mut();
+                            t.deferrable = deferrable;
+                            t.import_snapshot(&id)?;
                         }
                     }
                     "SESSION CHARACTERISTICS" => {
@@ -275,7 +279,7 @@ impl Session {
                 Some(crate::catalog::tsearch::check_ts_config_setting(
                     &cat,
                     &v,
-                    &self.state.search_path(),
+                    &self.state.lookup_path(&cat),
                 )?)
             }
             Some(v)
@@ -340,7 +344,7 @@ impl Session {
         Ok(QueryResult::command(tag))
     }
 
-    fn set_transaction(&mut self, opts: &[pb::Node]) -> Result<()> {
+    pub(super) fn set_transaction(&mut self, opts: &[pb::Node]) -> Result<()> {
         if self.status == TxnStatus::Idle && !self.implicit && !self.multi_stmt && !self.pipelining {
             self.raise_notice(warning(
                 code::NO_ACTIVE_SQL_TRANSACTION,
@@ -502,7 +506,7 @@ impl Session {
             ));
         }
         let cat = self.state.db.catalog();
-        let path = self.state.search_path();
+        let path = self.state.lookup_path(&cat);
         let mut types = Vec::new();
         // (A parameter declared as a domain (or an array of one) is of that type: its value is
         // checked as EXECUTE coerces it, a bare `$n` reads as the domain, and
@@ -1144,7 +1148,9 @@ impl Session {
         c.subxact = self.txn.as_ref().map_or(0, |t| t.borrow().subtxn_depth());
         c.rels = bq.perms.rels.iter().map(|r| r.oid).collect();
         c.row_marks = row_marks;
-        c.simple = planned.map(|p| p.scans);
+        if let Some(p) = planned {
+            c.simple = Some(p.scans);
+        }
         self.state
             .cursors
             .borrow_mut()
@@ -1269,7 +1275,7 @@ impl Session {
     pub(crate) fn drop_leftover_temp_objects(&mut self) {
         let own = self.state.temp_schema();
         let cat = self.state.db.catalog();
-        let left = cat.schema_by_name(&own).is_some_and(|s| cat.tables.values().any(|t| t.temporary && t.schema == s.oid));
+        let left = cat.schema_unchecked(&own).is_some_and(|s| cat.tables.values().any(|t| t.temporary && t.schema == s.oid));
         drop(cat);
         if left {
             self.state.definer.borrow_mut().push(crate::catalog::BOOTSTRAP_SUPERUSER_OID);

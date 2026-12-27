@@ -2,7 +2,7 @@
 //! one of theirs: then an index serves a condition on the view, and a row can be changed through it.
 //! Otherwise it is a query of its own whose answer is read.
 
-use super::query::{conjuncts, renamed};
+use super::query::{LARGE, LARGEST, conjuncts, renamed};
 use super::*;
 use crate::catalog::{self, View};
 use crate::plan::Output;
@@ -12,13 +12,21 @@ use mysql_parser::ast::{ColumnName, Join, NamedTable, QueryBody, Select, SelectI
 use mysql_types::Collation;
 use std::ops::Range;
 
-/// Views in views: more is one that names itself.
-const MAX_VIEWS: u32 = 64;
+
+/// The highest column of a view that is taken into its reader; and of one whose rows are changed, which can't be a table
+/// of its own instead.
+const HIGHEST: usize = 128;
+const HIGHEST_CHANGED: usize = 1_000;
+/// The size of a column that would be too large. A view whose rows are changed can't be a table of its own instead: its
+/// other columns are there, and this one is refused to whoever reads it.
+const TOO_LARGE: usize = usize::MAX;
 
 /// A view whose tables are among the block's own.
 pub(super) struct Merged {
     /// Each column over the block's slots.
     pub exprs: Vec<Expr>,
+    /// The nodes of each, or [`TOO_LARGE`].
+    sizes: Vec<usize>,
     /// Its tables in the block, and their items in the join.
     pub tables: Range<usize>,
     pub items: Range<usize>,
@@ -74,6 +82,9 @@ pub fn mergeable<'q>(algorithm: &str, q: &'q ast::Query, changing: bool) -> Opti
 #[derive(Default)]
 struct Read(Vec<ast::ObjectName>);
 
+/// A view's columns, and the size of each.
+type Parts = (Vec<(Column, Expr)>, Vec<usize>);
+
 impl walk::Names for Read {
     fn column(&mut self, _: &mut ColumnName) {}
 
@@ -94,10 +105,14 @@ impl Binder<'_> {
         let mut room = |n: usize, literals: usize| self.settings.grown.hold(n + literals).map(|h| tree.push(h)).is_ok();
         let parsed = mysql_parser::parse_within(v.query.as_bytes(), &mysql_parser::Mode::default(), &mut room)
             .map_err(|e| if e.code == 1041 { crate::error::from_parser(e) } else { invalid(&name) })?;
-        walk::check_kept(parsed.height)?;
         let StatementKind::Query(q) = parsed.statement.kind else { return Err(invalid(&name).into()) };
-        if self.views >= MAX_VIEWS {
+        // (Within a statement a view is where it was read to.)
+        let its = std::ptr::from_ref(v) as usize;
+        if self.above.contains(&its) {
             return Err(Error::new(1462, format!("`{}`.`{}` contains view recursion", name.schema, name.name)).into());
+        }
+        if self.level >= super::query::LEVELS {
+            return Err(super::query::too_deep());
         }
         // It sees nothing of the statement that names it, and its strings have the character set it was
         // made with.
@@ -116,11 +131,17 @@ impl Binder<'_> {
         let settings = Settings { env, reader, text: (&[], 0), database: Some(&v.schema), locals: None, user, ..self.settings };
         let mut inside = Binder::new(settings, self.relations, &[]);
         inside.views = self.views + 1;
+        inside.above = self.above.iter().copied().chain([its]).collect();
+        inside.level = self.level + 1;
         inside.naming = if free { Naming::Free } else { Naming::Read };
         (inside.changing, inside.rereads) = (self.changing, self.rereads);
         inside.shapes = self.shapes.clone();
 
-        if let Some(s) = mergeable(&v.algorithm, &q, self.changing) {
+        // A row can only be changed through one that isn't a table of its own.
+        let apart = !self.changing && self.settings.grown.is_apart(its);
+        if let Some(s) = mergeable(&v.algorithm, &q, self.changing).filter(|_| !apart) {
+            let grown = self.settings.grown.mark();
+            inside.copied = Some(0);
             match self.merge(&mut inside, s, v, &name, &alias, items) {
                 Ok(true) => {
                     let t = self.block().tables.len() - 1;
@@ -129,12 +150,19 @@ impl Binder<'_> {
                     return Ok((tree, star));
                 }
                 Ok(false) => {
+                    if !self.changing && (inside.large || inside.varying > 0) {
+                        self.settings.grown.stays_apart(its);
+                    }
+                    // What was bound for it goes, and is counted no more.
                     inside.blocks.clear();
-                    inside.varying = 0;
+                    inside.shapes = self.shapes.clone();
+                    (inside.varying, inside.copied, inside.large) = (0, None, false);
+                    self.settings.grown.back(grown);
                 }
                 Err(e) => return self.absent(e, &name),
             }
         }
+        inside.level = self.level;
         let bound = inside.nested(&q);
         if !inside.missing.is_empty() {
             return self.absent(Fail::Missing(inside.missing), &name);
@@ -161,7 +189,7 @@ impl Binder<'_> {
                 Ok((Tree::Item(usize::MAX), vec![]))
             }
             // Of a view in it, of what we don't do, of views in circles and of too many it says so itself.
-            Fail::Error(e) if matches!(e.code, 1041 | 1116 | 1235 | 1317 | 1345 | 1462 | 1927 | 3024) => Err(e.into()),
+            Fail::Error(e) if matches!(e.code, 1041 | 1116 | 1235 | 1317 | 1345 | 1462 | 1473 | 1927 | 3024) => Err(e.into()),
             Fail::Error(_) => Err(invalid(name).into()),
         }
     }
@@ -181,10 +209,11 @@ impl Binder<'_> {
         let b = self.block();
         b.subqueries = std::mem::take(&mut made.subqueries);
         let keep = match &bound {
+            _ if inside.large => false,
             Err(_) => false,
             // Where a join may find no row all of the view is NULL, whatever its columns are made of; and
             // what differs each time is computed once for a row.
-            Ok(columns) => {
+            Ok((columns, _)) => {
                 let slots = columns.iter().all(|c| matches!(c.1.kind, ExprKind::Slot(_)));
                 (changing || inside.varying == 0) && !(optional && (!slots || !from.filter.is_empty() || !made.filter.is_empty()))
             }
@@ -192,9 +221,9 @@ impl Binder<'_> {
         if !keep {
             items.truncate(first_item);
             b.subqueries.truncate(first_subquery);
-            return bound.map(|_| false);
+            return if inside.large { Ok(false) } else { bound.map(|_| false) };
         }
-        let columns = bound?;
+        let (columns, sizes) = bound?;
 
         // The views it is made of, and what they ask of a row.
         let (mut check, mut all) = (Vec::new(), from.filter.clone());
@@ -219,6 +248,8 @@ impl Binder<'_> {
             updatable &= !made.tables.iter().any(its);
         }
 
+        let nodes = |e: &Expr| e.nodes();
+        self.settings.grown.copies(columns.iter().map(|c| nodes(&c.1)).chain(check.iter().chain(&all).map(nodes)).sum())?;
         let held = self.settings.grown.hold(columns.iter().map(|(c, _)| c.name.len() + size_of::<(Column, Expr)>()).sum())?;
         let b = self.block();
         let first = b.tables.len();
@@ -240,14 +271,28 @@ impl Binder<'_> {
         let (columns, exprs) = columns.into_iter().unzip();
         b.tables.push(Table {
             of: None, asks: None, asks_by: None, schema: Some(name.schema.clone()), alias: alias.into(), columns: Columns::new(columns, held), joined: BTreeSet::new(), first_slot: usize::MAX, optional: false, hidden: false,
-            merged: Some(Merged { exprs, tables, items: first_item..items.len(), updatable, check, all, name: name.clone(), rights: inside.settings.reader.rights.clone() }),
+            merged: Some(Merged { exprs, sizes, tables, items: first_item..items.len(), updatable, check, all, name: name.clone(), rights: inside.settings.reader.rights.clone() }),
         });
         Ok(true)
     }
 
-    /// The view's FROM, WHERE and select list, in a block of its own: its columns.
-    fn merged_parts(&mut self, s: &Select, v: &View, from: &mut From) -> Bound<Vec<(Column, Expr)>> {
-        let star = self.from_clause(&s.from, from)?;
+    /// A column of a block is about to be copied. One of a view may be large: 1041 without room for it. And where a
+    /// view that is bound among its reader's tables becomes too large by that, it is bound anew as a table.
+    pub(super) fn copies(&mut self, block: usize, table: usize, column: usize) -> Bound<()> {
+        let Some(m) = &self.blocks[block].tables[table].merged else { return Ok(()) };
+        let nodes = m.sizes[column];
+        let all = self.copied.unwrap_or(0).saturating_add(nodes);
+        if nodes == TOO_LARGE || self.copied.is_some() && all > LARGE {
+            self.large = true;
+            return Err(Error::new(1041, "Out of memory; a view's column stands for too large an expression").into());
+        }
+        self.copied = self.copied.map(|_| all);
+        Ok(self.settings.grown.copies(nodes)?)
+    }
+
+    /// The view's FROM, WHERE and select list, in a block of its own: its columns, and the size of each.
+    fn merged_parts(&mut self, s: &Select, v: &View, from: &mut From) -> Bound<Parts> {
+        let star = self.tables_of(&s.from, from)?;
         if let Some(f) = &s.filter {
             let e = self.during("where clause", Phase::Input, |b| b.expr(f))?;
             conjuncts(e, &mut from.filter);
@@ -256,9 +301,30 @@ impl Binder<'_> {
         if list.len() != v.columns.len() {
             return Err(Error::new(1353, "In definition of view, derived table or common table expression, SELECT list and column names list have different column counts").into());
         }
-        let mut columns = Vec::with_capacity(list.len());
+        let (mut columns, mut sizes) = (Vec::with_capacity(list.len()), Vec::with_capacity(list.len()));
         for (i, name) in list.iter().zip(&v.columns) {
-            let e = self.during("field list", Phase::Input, |b| b.expr(&i.ast))?;
+            let before = self.copied;
+            let bound = self.during("field list", Phase::Input, |b| b.expr(&i.ast));
+            let copied = self.copied.unwrap_or(0) - before.unwrap_or(0);
+            // (As large as its own text makes it is well: an index can serve conditions on it only here.)
+            // Where rows are changed it can't be a table instead: then it may be as large as all of another's.
+            let (most, highest) = if self.changing { (LARGE, HIGHEST_CHANGED) } else { (LARGEST, HIGHEST) };
+            let large = self.large || bound.as_ref().is_ok_and(|e| e.height() > highest || copied > most && e.nodes() > most);
+            let (e, size) = match (large, self.changing) {
+                (false, _) => bound.map(|e| { let n = e.nodes(); (e, n) })?,
+                (true, false) => {
+                    self.large = true;
+                    return Err(Error::new(1041, "Out of memory; a view's column stands for too large an expression").into());
+                }
+                (true, true) => {
+                    (self.large, self.copied) = (false, before);
+                    (typing::constant(Value::Null, Type::new(mysql_types::Kind::Null)), TOO_LARGE)
+                }
+            };
+            if self.changing {
+                self.copied = before;
+            }
+            sizes.push(size);
             let mut o = Output { name: name.clone(), ty: e.ty.clone(), strength: e.strength, nullable: e.nullable, source: None };
             if let ast::ExprKind::Column(c) = &i.ast.kind {
                 o.source = self.source(c);
@@ -274,7 +340,7 @@ impl Binder<'_> {
         if !self.missing.is_empty() {
             return Err(Fail::Missing(std::mem::take(&mut self.missing)));
         }
-        Ok(columns)
+        Ok((columns, sizes))
     }
 
     /// Whether rows can be changed through a view, for its definition.

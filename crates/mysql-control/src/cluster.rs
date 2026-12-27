@@ -306,6 +306,7 @@ impl Front {
         let cluster = match cluster {
             Some(c) => {
                 node.set_owner(Arc::new(Leases(c.clone())));
+                engine.join(c.clone());
                 let signer = Signer::new(&String::from_utf8_lossy(&c.config().secret))?;
                 let seal = Seal::new(&c.config().secret);
                 Some(Member { cluster: c, signer, seal, entries: Entries::default() })
@@ -567,7 +568,7 @@ async fn carry(from: &mut (impl AsyncRead + Unpin), to: &mut (impl AsyncWrite + 
 impl Member {
     /// Give a connection to `node`, whose answer it is then to serve it. An error: it didn't take it.
     async fn hand_over(&self, resume: &Resume, node: &str, hops: u8) -> std::io::Result<impl AsyncRead + AsyncWrite + Unpin + use<>> {
-        let hop = Hop { product: PRODUCT.into(), tenant: resume.database().into(), client: resume.peer(), sni: None, hops };
+        let hop = Hop { product: PRODUCT.into(), tenant: resume.database().into(), client: resume.peer(), sni: None, login: None, hops };
         let offered = async {
             let mut owner = splice::connect(node, &self.signer, &hop).await?;
             self.seal.send(resume, &self.cluster.config().advertise_url, node, &mut owner).await?;
@@ -586,9 +587,10 @@ mod tests {
     use crate::SCHEMA;
 
     /// A login for `app` of `my-1`, as [`Resume`] writes it.
+    /// (Written out, to begin with the format's version: `VERSION` in mysql-server's resume.rs.)
     fn login() -> Vec<u8> {
         let text = |s: &str| [&[s.len() as u8][..], s.as_bytes()].concat();
-        let body = [&[4, 7, 0, 0, 0][..], &text("my-1"), &text("app"), &text("127.0.0.1:5"), &text("%"), &[0; 29], &[100, 0, 0, 0], &[0; 4], &[0, 3, 1], &[0, 255, 0], &text(SCHEMA), &[0; 4]].concat();
+        let body = [&[5, 7, 0, 0, 0][..], &text("my-1"), &text("app"), &text("127.0.0.1:5"), &text("%"), &[0; 29], &[100, 0, 0, 0], &[0; 4], &[0, 3, 1], &[0, 255, 0], &text(SCHEMA), &[0; 4]].concat();
         [&(body.len() as u32).to_le_bytes()[..], &body].concat()
     }
 

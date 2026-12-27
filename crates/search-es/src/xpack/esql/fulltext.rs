@@ -15,6 +15,7 @@
 //! [`RUNTIME`]`(column, query)`, which the compiler resolves like any column reference (so an
 //! unknown one is `Unknown column`).
 
+use super::exec::Src;
 use super::parser::{Cmd, Expr, ExprKind};
 use super::value::V;
 use crate::error::{EsError, EsResult};
@@ -50,7 +51,7 @@ fn verification(src: &str, at: usize, msg: &str) -> EsError {
 /// Rewrites the full-text calls of `cmds` (after the source command) into hidden columns and
 /// returns the query of each, in column order. `is_field`: whether a name is a field of the
 /// source's index mappings (none for `ROW`).
-pub fn extract(src: &str, cmds: &mut [Cmd], is_field: &dyn Fn(&str) -> bool) -> EsResult<Vec<Value>> {
+pub fn extract(src: &Src<'_>, cmds: &mut [Cmd], is_field: &dyn Fn(&str) -> bool) -> EsResult<Vec<Value>> {
     let mut queries: Vec<(String, Value)> = Vec::new();
     for i in 0..cmds.len() {
         let (before, rest) = cmds.split_at_mut(i);
@@ -154,7 +155,7 @@ fn walk(e: &Expr, f: &mut impl FnMut(&Expr)) {
 
 type Resolve<'a> = dyn Fn(&str) -> Option<String> + 'a;
 
-fn rewrite(src: &str, e: &mut Expr, queries: &mut Vec<(String, Value)>, resolve: &Resolve<'_>) -> EsResult<()> {
+fn rewrite(src: &Src<'_>, e: &mut Expr, queries: &mut Vec<(String, Value)>, resolve: &Resolve<'_>) -> EsResult<()> {
     let replace = match &mut e.kind {
         ExprKind::Call(n, args) if is_full_text(n) => {
             // A match on a column that isn't an index field filters per row.
@@ -225,13 +226,13 @@ fn literal(src: &str, e: &Expr, func: &str, which: &str) -> EsResult<Value> {
 
 /// A query argument: a constant string, folded when it is a constant expression
 /// (`MATCH(name, CONCAT("Bob ", "x"))`).
-fn query_text(src: &str, e: &Expr, call: &str) -> EsResult<Value> {
+fn query_text(src: &Src<'_>, e: &Expr, call: &str) -> EsResult<Value> {
     if let ExprKind::Lit(v) = &e.kind
         && !v.is_null()
     {
         return Ok(v.to_json(v.type_of()));
     }
-    match super::exec::fold(src, e) {
+    match super::exec::fold(src, e)? {
         Some(v) if !v.is_null() => Ok(v.to_json(v.type_of())),
         _ => Err(verification(src, e.start, &format!("Query must be a constant string in [{call}], found [{}]", &src[e.start..e.end]))),
     }
@@ -274,7 +275,7 @@ fn options(src: &str, e: Option<&Expr>, func: &str) -> EsResult<Map> {
     Ok(out)
 }
 
-fn query_of(src: &str, name: &str, args: &[Expr], at: usize, call: &str, resolve: &Resolve<'_>) -> EsResult<Value> {
+fn query_of(src: &Src<'_>, name: &str, args: &[Expr], at: usize, call: &str, resolve: &Resolve<'_>) -> EsResult<Value> {
     let func = display(name);
     let arity = |n: std::ops::RangeInclusive<usize>| -> EsResult<()> {
         if n.contains(&args.len()) {
@@ -326,14 +327,20 @@ fn query_of(src: &str, name: &str, args: &[Expr], at: usize, call: &str, resolve
 
 #[cfg(test)]
 mod tests {
+    use super::super::exec::Resources;
+    use super::super::memory::Memory;
     use super::*;
+    use search_aggs::memory::MemoryBudget;
+
+    /// The queries of `text`'s full-text calls.
+    fn queries(text: &str, mem: Memory) -> EsResult<Vec<Value>> {
+        let mut cmds = super::super::parser::parse(text, &[], &[]).unwrap().cmds;
+        extract(&Src { text, sql: false, locale: None, res: &Resources::default(), tz: None, mem }, &mut cmds[1..], &|_| true)
+    }
 
     #[test]
     fn rewrites_calls_to_hidden_columns() {
-        let src = "FROM i | WHERE MATCH(t, \"fox\") OR n > 1 | WHERE t : \"dog\" AND MATCH(t, \"fox\")";
-        let q = super::super::parser::parse(src, &[], &[]).unwrap();
-        let mut cmds = q.cmds;
-        let qs = extract(src, &mut cmds[1..], &|_| true).unwrap();
+        let qs = queries("FROM i | WHERE MATCH(t, \"fox\") OR n > 1 | WHERE t : \"dog\" AND MATCH(t, \"fox\")", Memory::default()).unwrap();
         assert_eq!(qs.len(), 2);
         assert_eq!(qs[0].to_json(), r#"{"match":{"t":{"query":"fox"}}}"#);
         assert_eq!(qs[1].to_json(), r#"{"match":{"t":{"query":"dog"}}}"#);
@@ -341,17 +348,21 @@ mod tests {
 
     #[test]
     fn options_and_errors() {
-        let src = "FROM i | WHERE MATCH(t, \"a b\", {\"operator\": \"AND\"})";
-        let q = super::super::parser::parse(src, &[], &[]).unwrap();
-        let mut cmds = q.cmds;
-        let qs = extract(src, &mut cmds[1..], &|_| true).unwrap();
+        let qs = queries("FROM i | WHERE MATCH(t, \"a b\", {\"operator\": \"AND\"})", Memory::default()).unwrap();
         assert_eq!(qs[0].to_json(), r#"{"match":{"t":{"query":"a b","operator":"AND"}}}"#);
-        let src = "FROM i | EVAL m = MATCH(t, \"fox\")";
-        let q = super::super::parser::parse(src, &[], &[]).unwrap();
-        let mut cmds = q.cmds;
         assert_eq!(
-            extract(src, &mut cmds[1..], &|_| true).unwrap_err().reason(),
+            queries("FROM i | EVAL m = MATCH(t, \"fox\")", Memory::default()).unwrap_err().reason(),
             "Found 1 problem\nline 1:19: [MATCH] function is only supported in WHERE and STATS commands or in EVAL within score(.) function"
         );
+    }
+
+    #[test]
+    fn a_folded_query_is_charged_to_the_query() {
+        let src = "FROM i | WHERE MATCH(t, REPEAT(\"a\", 10000))";
+        let room = MemoryBudget::new(1 << 20);
+        let qs = queries(src, Memory::new(room.clone())).unwrap();
+        assert_eq!(qs[0].to_json(), format!(r#"{{"match":{{"t":{{"query":"{}"}}}}}}"#, "a".repeat(10_000)));
+        assert_eq!(room.used(), 0);
+        assert_eq!(queries(src, Memory::new(MemoryBudget::new(5_000))).unwrap_err().status, 429);
     }
 }

@@ -25,7 +25,7 @@ fn expand(
 ) -> crate::error::Result<Plan> {
     let parent = scan.table.clone();
     let mut inputs = Vec::new();
-    let my_temp = cat.schema_by_name("pg_temp").map(|s| s.oid);
+    let my_temp = cat.schema_unchecked("pg_temp").map(|s| s.oid);
     for oid in cat.expansion(parent.oid) {
         let Some(t) = cat.table(oid) else { continue };
         // Another session's temporary child isn't scanned (RELATION_IS_OTHER_TEMP).
@@ -66,6 +66,7 @@ fn expand(
         inh: Some(refname.to_string()),
         alias: None,
         pw: None,
+        tree: None,
     })
 }
 
@@ -158,7 +159,7 @@ impl super::Binder<'_, '_> {
                 && c.validated
             {
                 let n = super::ast::parse_expr(expr)?;
-                match self.bind_over_table(t, &n, super::Clause::Check) {
+                match self.as_bound(|b| b.bind_over_table(t, &n, super::Clause::Check)) {
                     Ok(e) => out.push(e),
                     Err(e) => {
                         self.perms = saved;
@@ -178,7 +179,7 @@ impl super::Binder<'_, '_> {
         for (i, c) in t.columns.iter().enumerate() {
             if let (true, false, Some(sql)) = (c.virtual_gen, c.dropped, &c.generated)
                 && let Ok(n) = super::ast::parse_expr(sql)
-                && let Ok(e) = self.bind_over_table(t, &n, super::Clause::Generated)
+                && let Ok(e) = self.as_bound(|b| b.bind_over_table(t, &n, super::Clause::Generated))
                 && let Ok(e) = self.coerce_assign(e, &c.ty, &c.name)
             {
                 virt.push((i, e));

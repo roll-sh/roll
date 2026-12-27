@@ -14,6 +14,7 @@ import { useContextBilling } from "@/lib/billing-summary";
 import { OrgSwitcher } from "./org-switcher";
 import { Skeleton } from "../loading";
 import { MarkLogo } from "../mark-state";
+import { openPalette } from "../palette";
 import { AccountMenu } from "./account";
 import { ActiveElevations, ElevationOfferNote } from "./elevation-notes";
 import { liveThreads, useAgents } from "./agents";
@@ -22,16 +23,18 @@ import { ProjectItem, resourceAt } from "./project-row";
 import { SidebarBots } from "../bots/sidebar-bots";
 import { useReorder } from "./reorder";
 import { SidebarShortcuts } from "./shortcuts";
+import { navRow, Slide, Slot } from "./side-slide";
 import { Grip, SectionHead, useFolded } from "./side-section";
 
 const SECTIONS = ["bots", "projects"] as const;
 
 /**
  * The dashboard's sidebar, as little as it can be: three places to go, the bots by name, the
- * projects, and who's signed in. Search is the icon at the top (⌘K); the month's
+ * projects, and who's signed in. Once something is opened its middle slides over to that thing's own
+ * places, with the way back over them. Search is the icon at the top (⌘K); the month's
  * spend is on Home and in the account's menu, and here only when it stopped something.
  */
-export function Sidebar({ onSearch }: { onSearch: (from: HTMLElement) => void }) {
+export function Sidebar({ inside = null }: { /** What's opened, whose places it holds instead (side-places.tsx). */ inside?: ReactNode }) {
   const pathname = useLocation({ select: (l) => l.pathname });
   const sections = inOrder(SECTIONS, useArranged("sections"), (x) => x);
   const reorder = useReorder((ids) => arrange("sections", ids));
@@ -49,7 +52,7 @@ export function Sidebar({ onSearch }: { onSearch: (from: HTMLElement) => void })
         <OrgSwitcher />
         <button
           type="button"
-          onClick={(e) => onSearch(e.currentTarget)}
+          onClick={(e) => openPalette(e.currentTarget)}
           aria-label="Search or ask"
           title="Search or ask (⌘K)"
           className="grid size-7 shrink-0 place-items-center rounded-md text-muted transition-colors hover:bg-fg/[0.05] hover:text-fg"
@@ -58,23 +61,25 @@ export function Sidebar({ onSearch }: { onSearch: (from: HTMLElement) => void })
         </button>
       </div>
 
-      <nav aria-label="Main" className="flex shrink-0 flex-col gap-0.5">
-        <SideLink href="/dashboard" icon={<House className="size-4" />} active={pathname === "/dashboard"}>
-          Home
-        </SideLink>
-        <InboxLink active={pathname === "/dashboard/inbox"} />
-        <AgentsLink open={viewFromPath(pathname) !== null} />
-      </nav>
+      <Slide inside={inside}>
+        <nav aria-label="Main" className="flex shrink-0 flex-col gap-0.5">
+          <SideLink href="/dashboard" icon={<House className="size-4" />} active={pathname === "/dashboard" || pathname === "/dashboard/explore"}>
+            Home
+          </SideLink>
+          <InboxLink active={pathname === "/dashboard/inbox"} />
+          <AgentsLink open={viewFromPath(pathname) !== null} />
+        </nav>
 
-      {/* One scroller for everything that grows, its two sections in the order the viewer drags them into. It fades out over its last 20 px, which its padding clears at the end of the list. */}
-      <div data-scroll {...reorder.list} className="-mx-2.5 mt-6 flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-2.5 pb-5 [mask-image:linear-gradient(to_bottom,black_calc(100%-20px),transparent)] [scrollbar-width:none]">
-        {sections.map((id) => (
-          <div key={id} data-row={id} className="empty:hidden">
-            {id === "bots" ? <SidebarBots /> : <Projects pathname={pathname} />}
-          </div>
-        ))}
-      </div>
-      {reorder.status}
+        {/* One scroller for everything that grows, its two sections in the order the viewer drags them into. It fades out over its last 20 px, which its padding clears at the end of the list. */}
+        <div data-scroll {...reorder.list} className="-mx-2.5 mt-6 flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-2.5 pb-5 [mask-image:linear-gradient(to_bottom,black_calc(100%-20px),transparent)] [scrollbar-width:none]">
+          {sections.map((id) => (
+            <div key={id} data-row={id} className="empty:hidden">
+              {id === "bots" ? <SidebarBots /> : <Projects pathname={pathname} />}
+            </div>
+          ))}
+        </div>
+        {reorder.status}
+      </Slide>
 
       <BillingTrouble />
       <ElevationOfferNote />
@@ -97,9 +102,6 @@ function BillingTrouble() {
   );
 }
 
-const navRow = (active: boolean) =>
-  `flex h-8 items-center gap-2.5 rounded-lg px-2 text-[13px] transition-colors ${active ? "bg-fg/[0.06] text-fg" : "text-muted hover:bg-fg/[0.03] hover:text-fg"}`;
-
 function SideLink({ href, icon, active, children }: { href: string; icon: ReactNode; active: boolean; children: ReactNode }) {
   return (
     <Link href={href} aria-current={active ? "page" : undefined} className={navRow(active)}>
@@ -108,9 +110,6 @@ function SideLink({ href, icon, active, children }: { href: string; icon: ReactN
     </Link>
   );
 }
-
-/** An icon in the width of a bot's face, so every name in the sidebar starts on one line. */
-const Slot = ({ children }: { children: ReactNode }) => <span className="grid w-[26px] shrink-0 place-items-center">{children}</span>;
 
 /** The inbox's row in the nav, with how many of its rows are unread. */
 function InboxLink({ active }: { active: boolean }) {

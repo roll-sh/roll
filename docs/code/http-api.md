@@ -181,6 +181,52 @@ to 9999, or `day` that isn't a number, is a 400.
   bounded: runs are looked for among the owner's 5,000 most recently changed mirrored records,
   the reviewer's usage over the 30 days.
 
+### Explore
+
+What's moving on roll, and a person's own feed: how each is ranked, and why, is [feed.md](feed.md).
+Nothing here names a repo its caller can't read. Timestamps are Unix seconds.
+
+```
+GET /v1/code/trending?window=day|week|month&language=&topic=&limit= → {
+  window, computed_at: number,
+  items: {rank: number, repo: Repo, stars_gained, landings, contributors: number,
+          daily: number[],          // stars a day over the window, oldest first (24 hours for `day`)
+          people: Owner[]}[],       // up to 3 who landed in it in the window, most landings first
+  languages: string[],              // the main languages in the window's whole list, most repos first
+  recent: Repo[]}                   // public repos made or active last, 12 at most: only while there are fewer
+                                    // than 8 to rank and nothing is filtered. They aren't trending: say so
+    for everyone, anonymous too: public repos only. `window` is a week when left out (400 for another word), `limit`
+    25 (at most 100). `language` is a main language, `topic` a topic, any case. Worked out every five minutes
+GET /v1/code/trending/people?window=&limit= → {window, computed_at,
+    items: {rank, owner: Owner, followers_gained, landings: number,
+            repo: Repo | null,      // their public repo that gained the most stars
+            viewer_follows: boolean}[]}
+    for everyone too
+GET /v1/code/feed?cursor=&limit= → {items: FeedItem[], next: string | null, as_of: number,
+                                    cold: boolean}   // nobody followed and nothing starred: only suggestions
+    FeedItem {id: string,           // the same on every page and every read of the same thing
+              at: number,           // the newest thing it rolls up; a person's landings are known by their day
+              kind: "starred" | "created" | "opened" | "landed" | "released" | "followed" | "suggested",
+              actors: Owner[],      // who did it, 10 at most; [] for a repo's own day, a release and a suggestion
+              repos: Repo[],        // what it's about, 3 at most
+              owners: Owner[],      // followed: who was, 3 at most
+              count: number,        // opened: pull requests; landed: a person's changes, or (no actors) a repo's
+                                    // pull requests; otherwise how many repos or people there are, shown or not
+              changes: {number, title}[],         // opened, landed: the newest of them, 3 at most
+              release: {tag, name: string} | null, // released
+              reason: {kind: "following" | "starred" | "contributed" | "similar" | "language" | "topic"
+                             | "trending" | "recent",
+                       detail: string}}   // the person, repo, language or topic it names; "" for the last two
+    `limit` 30 (at most 100), 300 items in all. `next` is the next page's `cursor`: it continues the same list. A
+    cursor over a week old, or not one of these, is a 400
+GET /v1/code/feed/suggestions → {repos: {repo: Repo, reason}[], people: {owner: Owner, reason}[]}   6 of each at most
+POST /v1/code/feed/hide {repo: "owner/name"} | {owner: "name"} → 204   not in this person's feed or suggestions again;
+    again is the same. 400 for neither or both, 404 for one they can't see
+```
+
+The feed, its suggestions and hiding are a person's (their own token or session): 401 without one, 403
+`not_a_person` for the admin token, an org's, an agent's or a review app's.
+
 ## Repos
 
 ```
@@ -1990,8 +2036,17 @@ BotRequest  = {id /* brq_… */, session, turn: string | null, kind: "question" 
                          text: the flow guard asked, or it read an outsider's words */,
                          creates: boolean /* the call makes something */, name: string | null /* what it makes: the body's
                          name, at most 64 characters; never a field that holds a value */, project: string | null /* the
-                         project it goes in, by name */, environment: string | null} | null /* a call on roll's platform that asked its
-                         person (bots.md §5.14): approve or decline decides the approval in roll-access as them */,
+                         project it goes in, by name */, environment: string | null,
+                         partial: boolean /* the card shows less than the call does: `options` holds no yes, and it's answered on
+                         the approvals page */, call: {does: string | null /* what it does, in its tool's words */, method, route,
+                         path /* the route when the path holds more than names */, args /* what it sends, secrets hidden; null
+                         when that's nothing or too long for a card */, size /* of args, in characters */, covers: string |
+                         null /* all one yes covers, when that's more than the thing named */, because: string | null /* why a
+                         guard asks */, carries: {says: string, value?: "…"}[] | null /* the headers that change what
+                         it does (docs/permissions.md, "Approvals") */} | null, into: string | null /* the space it goes into, when that isn't the turn's
+                         own */} | null /* a call on roll's platform that asked its
+                         person (bots.md §5.14): approve or decline decides the approval in roll-access as them; an approve is
+                         409 `see_it_in_roll` once the approval shows less than the request does */,
                manage: {action: "delete" | "access" | "can_lead", bot: string | null /* the bot it would change: its handle (the one it
                         was asked with, once that bot is gone) */, by: string | null /* the bot that asks */,
                         lead: boolean | null /* can_lead: true to lead goals, false to stop; null otherwise */} | null
@@ -2454,7 +2509,7 @@ DELETE /v1/code/agents/{owner}/machines/{machine} → 204: the token stops worki
 Machine = {id, name, online: bool /* its link is up */, info?: MachineInfo /* from its last hello */,
            sandbox?: SandboxInfo, appearance: {color?, kind?, role?, tags?},
            temporary?: {lifetime: MachineLifetime, expires_at /* ms */, waiting? /* why it hasn't gone: "it hosts
-           the model gateway", "a thread is running on it" */}, created_at, last_seen?}
+           the model gateway", "a thread is running on it", "it has work that isn't pushed: web (1 commit)" */}, created_at, last_seen?}
            A name is trimmed, one line, 1–64 characters.
 
 GET /v1/code/agents/{owner}/state?threads=thr_a,thr_b → State {cursor, machines: [Machine], entities: [Mirrored]}
@@ -2466,7 +2521,7 @@ GET /v1/code/agents/{owner}/events?threads=…&after=<cursor> → SSE, events na
        event: machine          id: <cursor>   data: {type: "machine", cursor, machine: Machine}
        event: machine_removed  id: <cursor>   data: {type: "machine_removed", cursor, machine: mch_…}
        event: delta            (no id)        data: {type: "delta", machine, delta: Delta}
-       event: usage            (no id)        data: {type: "usage", machine, usage: {cpu, memory?, disk?, cleared? /* {at, bytes}: what its daemon last cleared by itself, as the disk was almost full */}}
+       event: usage            (no id)        data: {type: "usage", machine, usage: {cpu, memory?, disk?, cleared? /* {at, bytes}: what its daemon last cleared by itself, as the disk was almost full */, ports? /* a sandbox's: [{port, name?}], what listens there and may be a page */}}
                                               (what the machine is using now: `cpu` percent of all its
                                               CPUs, `memory` and `disk` {used, total} in bytes; every few
                                               seconds while it's connected, the newest wins)
@@ -2830,8 +2885,8 @@ Machines roll hosts for an owner (docs/code/agents.md, "Sandboxes"): each is a c
 with `Machine.sandbox` set. The owner or an admin manages them (401 anonymous, 403 other owners and ordinary agent tokens).
 A live bot turn in the admin's own signed-in chat can also read this owner's list and usage. Its
 list omits account, plan limit and secrets metadata. A change from that bot returns HTTP 202
-`{approval: BotRequest}` for the person, including on DELETE. A create takes only `name` and `size`
-in that case. The card expires after ten minutes, binds the target, price and image, and applies
+`{approval: BotRequest}` for the person, including on DELETE. A create takes only `name`, `size`,
+`temporary` (`{idle_hours}`) and `idle_minutes` in that case. The card expires after ten minutes, binds the target, price and image, and applies
 once through the usual operations only on approval. The bot never receives a machine token.
 Requests record what the owner wants and the owner's reconciler makes the backend match (at
 once for start, stop and delete; creates in the background) and every change of what the canvas
@@ -2853,7 +2908,8 @@ POST   /v1/code/agents/{owner}/sandboxes {name?, size? /* a Size name */,
        env?: {NAME: "value"},
        secrets?: {project /* id or name */, environment /* "development" or "staging:/api" */},
        project?: string /* a workspace project (prj_…) of the owner's own namespace: its namespace pays */,
-       role?, color?, tags?, temporary? /* as PATCH …/machines/{machine}, checked before anything is made */}
+       role?, color?, tags?, temporary? /* as PATCH …/machines/{machine}, checked before anything is made */,
+       idle_minutes? /* 1 to 1440: asleep after this long with nothing going on; else the server's */}
        → 201 {sandbox: Sandbox /* status "creating" */, machine: Machine}
        env is passed to the sandbox only (e.g. ANTHROPIC_API_KEY, OPENAI_API_KEY): sealed with ROLL_SECRET_KEY
        until the backend has it, then dropped; never returned. At most 32 names (uppercase, digits, _),
@@ -2884,6 +2940,37 @@ POST   /v1/code/agents/{owner}/sandboxes/{id}/disk {gb?, max_gb? /* one of them 
        runs low (docs/code/agents.md, "Room on the disk"), at any time. What isn't given stays. 400 neither;
        404 unknown; 409 its disk can't change (disk_max_gb unset), it isn't running or it's changing state;
        422 smaller than it is, or past disk_limit_gb; 503 no room for it now
+POST   /v1/code/agents/{owner}/sandboxes/{id}/runs {command /* a shell line, at most 64 KiB */, cwd? /* absolute, or in
+       the home (default) */, env?: {NAME: "value"} /* 64 at most, 64 KiB in all; for this command only */,
+       timeout_s? /* 1 to 86400, default 3600 */, id? /* srn_ and 16 to 40 letters and digits, yours */}
+       → 201 SandboxRun   Runs it on the sandbox, which is woken first, whether or not anyone reads it; the sandbox
+       stays up until it ends (docs/code/agents.md, "Running commands"). 200 and the same run when the id has run
+       already, so asking again is safe. 400 as given; 404 unknown, or no such folder; 409 the sandbox's roll is
+       from before this: update it; 429 16 are running; 503 it can't be reached: ask again. Never a bot's (403).
+GET    /v1/code/agents/{owner}/sandboxes/{id}/runs → {runs: [SandboxRun] /* newest first; the last 20 that ended */}
+       A sandbox that restarts forgets them; one that slept doesn't.
+GET    /v1/code/agents/{owner}/sandboxes/{id}/runs/{run}?after=&tail=&max=&wait_s=&until=&base64=
+       → {run: SandboxRun, output: [{stream: "stdout" | "stderr", text? /* or, with base64=true, data */}],
+          next /* the next read's after */, skipped? /* bytes before output it doesn't hold */, more? /* read on now */}
+       after: go on from an earlier next; else tail: the newest this many bytes; else all that's kept (2 MiB while it
+       runs, 512 KiB once it ended). max: at most this many bytes. wait_s: up to 45 s for something new, or with
+       until=end for its end. Reading with after slows a command that writes faster instead of losing output.
+POST   /v1/code/agents/{owner}/sandboxes/{id}/runs/{run}/stop → SandboxRun   it and what it started end (asked, then
+       killed after 5 s)
+PUT    /v1/code/agents/{owner}/sandboxes/{id}/files?path= (a gzipped tar) → {path, bytes}   unpacked in that folder, made
+       if it isn't there; files of the same name are replaced, others stay. Any size, sent as it comes
+GET    /v1/code/agents/{owner}/sandboxes/{id}/files?path= → that file or folder as a gzipped tar, under its own name
+SandboxRun = {id /* srn_… */, command, cwd, status: "running" | "exited" | "timed_out" | "stopped", exit_code? /* 124 at
+       its time limit, 143 stopped, 128 and the signal when one ended it (137: most often out of memory) */,
+       timeout_s, started_at, ended_at?}
+PUT    /v1/code/agents/{owner}/sandboxes/{id}/ports/{port} {public: boolean} → Sandbox
+       Whether anyone with its address may open what runs on the port, or only the owner's people (as every port
+       starts; docs/code/agents.md, "Previews"). A person's: 403 for a bot. 400 port 0; 404 unknown; 409 at 32
+       shared ports; 503 without previews.
+POST   /v1/code/sandboxes/visit {to /* the page's URL */, state /* what the preview sent the browser here with */} → {url}
+       A one-use ticket to a page of a sandbox's preview, as the person signed in: url opens it, in the browser it
+       began in, within a minute. 400 not a preview's page; 401; 403 for a token; 404 no such sandbox, or one of an
+       owner they don't manage; 503 without previews.
 DELETE /v1/code/agents/{owner}/sandboxes/{id} → 204 the backend deleted it and its data, and its machine is
        revoked (machine_removed); 202 Sandbox ("deleting") while the backend is still at it (retried).
        Removing a sandbox's machine (DELETE …/machines/{machine}, or `roll agent logout` in it) deletes the
@@ -2913,6 +3000,10 @@ Sandbox = {id /* sbx_… */, name, machine /* mch_… */, size: Size, hourly?: S
            copy_of? /* the sandbox (sbx_…) it was made as a copy of */,
            disk_max_gb? /* how large its disk (size.disk_gb: what it is now) gets by itself; unset where it can't change */,
            disk_limit_gb? /* the largest its memory and plan allow */,
+           preview? /* where its ports open in a browser, with "{port}" for the port; unset without previews */,
+           public_ports: number[] /* those anyone with the address may open */,
+           idle_minutes: number | null /* asleep after this long with nothing going on; null: never by itself */,
+           expires_at: number | null /* when a temporary one is deleted, unless it's used again; null: kept */,
            plan_limit?: PlanLimit /* the plan limit behind error, when it was one */}
 PlanLimit = {code: "limit_reached" | "rate_limited" /* 429s: tried again, no sooner than retry_after */
                    | "size_not_allowed" | "account_suspended" /* 403s */ | "spend_cap_reached" /* 402 */,
@@ -2921,7 +3012,8 @@ PlanLimit = {code: "limit_reached" | "rate_limited" /* 429s: tried again, no soo
              account? /* whose plan: org_… or usr_… */, retry_after? /* seconds */}
 SandboxInfo = {local? /* true: in this server's own Docker, as SandboxList.local */, size /* a Size name */, tier /* as Size.tier */, status /* as Sandbox.status */, hourly?: SandboxPrice,
                stopped_reason? /* as Sandbox.stopped_reason */,
-               disk?: {gb, max_gb} /* its size and what it grows to by itself, where that can change */}   (Machine.sandbox)
+               disk?: {gb, max_gb} /* its size and what it grows to by itself, where that can change */,
+               preview?, public_ports? /* as Sandbox's */}   (Machine.sandbox)
 Size = {name /* "standard" */, cpu, memory_gb, disk_gb, tier: "shared" | "vm" /* vm: a microVM with its own kernel (Docker
         runs natively), on the machines backend only; "shared" when a client reads one from before tiers */}
 SandboxPrice = {running: {price_usd /* an hour running */},
@@ -2939,7 +3031,7 @@ old image with `image_failed` and `update_available` true. Image names and diges
 A `failed` sandbox stays until it's deleted (a refused create isn't tried again). One that stopped on
 its own while it should run is started again. A running one goes to sleep (desired "asleep", status
 "stopped", stopped_reason "idle") once its machine has done nothing for ROLL_SANDBOX_IDLE_STOP (30 min;
-`0` keeps sandboxes up): no thread on it starting or running (a thread waiting on its user is idle),
+`0` keeps sandboxes up), or its own `idle_minutes`: no command running on it from outside, no thread on it starting or running (a thread waiting on its user is idle),
 no command for it and no terminal output. "starting" is a stopped sandbox on its way up again (a wake,
 or start); its machine comes online once its daemon connects. Asleep, it's billed only its stopped rate.
 

@@ -1,6 +1,7 @@
 //! `forward.listen` and `forward.close` (docs/code/bots.md §6.3, "the relay-forwarded port"):
 //! this machine's forwarded ports, kept in `agent.db` and listened on again at start, and where a
-//! stream the relay opens to this machine goes ([`Host::tunnel_port`]: the pool's front).
+//! stream the relay opens to this machine goes ([`Host::tunnel_port`]: the pool's front, the gateway,
+//! a port of a sandbox).
 
 use super::{Fail, Host, Res};
 use agent_proto::*;
@@ -66,6 +67,9 @@ impl Host {
     /// `forward.listen`.
     pub(crate) async fn forward_listen(&self, id: &str, target: TunnelTarget, endpoint: Option<String>) -> Res<Reply> {
         tunnel::check_forward(id).map_err(Fail::Invalid)?;
+        if matches!(target, TunnelTarget::Port(_)) {
+            return Err(Fail::Invalid("only roll itself opens a sandbox's port".into()));
+        }
         if let Some(e) = &endpoint {
             tunnel::check_forward(e).map_err(|_| Fail::Invalid("the endpoint's id is 1 to 64 of a-z, 0-9, - and _".into()))?;
         }
@@ -92,7 +96,8 @@ impl Host {
     }
 
     /// Where a stream to `target` goes on this machine: the pool's front, starting the proxy if
-    /// it isn't running; the hosted gateway's loopback listener while it serves.
+    /// it isn't running; the hosted gateway's loopback listener while it serves; on a sandbox, a
+    /// port something other than roll listens on.
     pub(crate) async fn tunnel_port(&self, target: TunnelTarget) -> Result<u16, String> {
         match target {
             TunnelTarget::Pool => self.pool_front().await.map_err(|e| match e {
@@ -100,6 +105,15 @@ impl Host {
                 Fail::Invalid(m) | Fail::NotFound(m) | Fail::Conflict(m) | Fail::Provider(m) => m,
             }),
             TunnelTarget::Gateway => self.gateway_port(),
+            TunnelTarget::Port(port) => {
+                let proxy = self.pool_host().ok().map(|h| h.port);
+                match tokio::task::spawn_blocking(move || crate::ports::check(port, proxy)).await {
+                    Ok(checked) => checked.map(|()| port),
+                    Err(e) => Err(format!("looking at port {port}: {e}")),
+                }
+            }
+            TunnelTarget::Runs if !crate::ports::sandbox() => Err("roll runs commands on its sandboxes only".into()),
+            TunnelTarget::Runs => self.runs.port().await.map_err(|e| format!("listening for commands: {e}")),
         }
     }
 }

@@ -1348,16 +1348,24 @@ impl Accum for Percentile {
 /// the longest) and the current run, each its first value and length.
 #[derive(Default)]
 struct Mode {
+    /// The WITHIN GROUP key: what it finds equal is one value (a bpchar's trailing spaces, a
+    /// nondeterministic collation's strings).
+    key: Option<SortKey>,
     best: Option<(Value, usize)>,
     run: Option<(Value, usize)>,
 }
 impl Accum for Mode {
-    fn add(&mut self, a: &[Value], _: &ExecCtx) -> Result<()> {
+    fn add(&mut self, a: &[Value], ctx: &ExecCtx) -> Result<()> {
         if a[0].is_null() {
             return Ok(());
         }
+        let same = match (&self.run, &self.key) {
+            (None, _) => false,
+            (Some((v, _)), Some(k)) => super::nodes::compare_values(v, &a[0], k, ctx)? == Ordering::Equal,
+            (Some((v, _)), None) => v.cmp_total(&a[0]) == Ordering::Equal,
+        };
         match &mut self.run {
-            Some((v, n)) if v.cmp_total(&a[0]) == Ordering::Equal => *n += 1,
+            Some((_, n)) if same => *n += 1,
             run => {
                 if let Some((v, n)) = run.take()
                     && self.best.as_ref().is_none_or(|(_, b)| n > *b)
@@ -2416,6 +2424,13 @@ impl AggState {
     }
 }
 
+/// Whether the input can't be sorted for the DISTINCT / ORDER BY aggregate `a`: an argument
+/// or a key that is volatile would be computed for the sort and again for the aggregate, two
+/// values (make_pathkeys_for_groupagg leaves such an aggregate to sort its own values).
+fn volatile_keys(a: &AggCall) -> bool {
+    a.args.iter().chain(a.order_by.iter().map(|k| &k.expr)).any(crate::sql::expr::Expr::is_volatile)
+}
+
 /// Whether DISTINCT aggregate `a` can skip the sort Postgres does for it: its result is the
 /// same in any order (counts, exact sums and averages) and its argument's equality is the
 /// values' own (`Value`'s, which their hash agrees with: no collation that isn't
@@ -2511,7 +2526,10 @@ pub fn new_state(call: &AggCall, direct: Vec<Value>) -> Result<AggState> {
         lt: call.cmp.clone(),
         user: call.user.clone(),
     };
-    let acc = (call.def.make)(&init)?;
+    let acc = match call.def.kind == AggKind::OrderedSet && call.def.sig.name == "mode" {
+        true => Box::new(Mode { key: call.order_by.first().cloned(), ..Mode::default() }),
+        false => (call.def.make)(&init)?,
+    };
     let buffered = if call.distinct || !call.order_by.is_empty() || call.def.kind.is_ordered() {
         Some(Buffered::of(call))
     } else {
@@ -2898,23 +2916,14 @@ pub fn finish(call: &AggCall, mut st: AggState, ctx: &ExecCtx) -> Result<Value> 
 struct Distinct {
     colls: Vec<Option<KeyNorm>>,
     sorts: Vec<Option<Arc<crate::types::collation::Collation>>>,
-    /// The values seen, hashed when equality is `cmp_rows`'s, which the values' hash
-    /// agrees with.
-    hashable: bool,
-    seen_set: super::fasthash::HashSet<Vec<Value>>,
-    seen: Vec<Vec<Value>>,
+    /// The values seen, as grouping keys (`group_key`): equal ones are the same then.
+    seen: super::fasthash::HashSet<Vec<Value>>,
 }
 
 impl Distinct {
     fn new(args: &[crate::sql::expr::Expr], ctx: &ExecCtx) -> Distinct {
         let colls = nondeterministic_keys(args, ctx);
-        Distinct {
-            hashable: colls.iter().all(Option::is_none),
-            sorts: sort_collations(args, ctx),
-            colls,
-            seen_set: Default::default(),
-            seen: Vec::new(),
-        }
+        Distinct { sorts: sort_collations(args, ctx), colls, seen: Default::default() }
     }
 
     /// The order (and equality) of two argument lists.
@@ -2940,21 +2949,17 @@ impl Distinct {
 
     /// The arguments seen so far can't come again.
     fn new_run(&mut self) {
-        self.seen_set.clear();
         self.seen.clear();
     }
 
     fn feed(&mut self, args: Vec<Value>, acc: &mut dyn Accum, ctx: &ExecCtx) -> Result<()> {
-        if self.hashable {
-            if !self.seen_set.contains(&args) {
+        if self.colls.iter().all(Option::is_none) {
+            if !self.seen.contains(&args) {
                 acc.add(&args, ctx)?;
-                self.seen_set.insert(args);
+                self.seen.insert(args);
             }
-            return Ok(());
-        }
-        if !self.seen.iter().any(|s| self.cmp(s, &args) == Ordering::Equal) {
+        } else if self.seen.insert(group_key(&args, &self.colls)) {
             acc.add(&args, ctx)?;
-            self.seen.push(args);
         }
         Ok(())
     }
@@ -3900,6 +3905,7 @@ impl AggNode {
             let presortable = |a: &AggCall| {
                 (a.distinct || !a.order_by.is_empty())
                     && !(hash_distinct(a) && !shown)
+                    && !volatile_keys(a)
                     && (a.filter.is_none()
                         || a.args.iter().chain(a.order_by.iter().map(|k| &k.expr)).all(|e| {
                             let mut e = e;
@@ -3932,12 +3938,16 @@ impl AggNode {
                 .aggs
                 .iter()
                 .find(|a| presortable(a) && (presorted_agg.is_some() || !self.groups.is_empty()))
+                .or_else(|| self.sorted_for_groups())
                 .map(|a| {
                     let mut keys: Vec<SortKey> = self
                         .groups
                         .iter()
                         .map(|g| self.group_key(g, false, false, ctx))
                         .collect();
+                    if volatile_keys(a) {
+                        return keys;
+                    }
                     if a.distinct {
                         keys.extend(self.distinct_keys(&a.args, ctx));
                     } else {
@@ -4055,7 +4065,7 @@ impl AggNode {
                 // (Every row of the input is read before a group goes out: an index scan run
                 // again for each enclosing row reads its later runs as a lookup, `WholeScan`.)
                 if !self.whole_tried.replace(true) {
-                    input = super::nodes::whole_scan(self.plan.as_deref(), input, ctx);
+                    input = super::nodes::whole_scan(self.narrow.as_deref().or(self.plan.as_deref()), input, ctx);
                 }
                 input.read_whole_for(Some(self), ctx);
                 // (And in the input's order: a sequential scan's from its chunks, its rows of
@@ -4831,7 +4841,7 @@ impl AggNode {
                 let Some(crate::sql::plan::Plan::Agg { input: plan_in, .. }) = self.plan.as_deref() else {
                     return self.sorted_stream(&colls, ctx);
                 };
-                let types = crate::sql::paths::analyzejoins::col_types(plan_in);
+                let types = self.input_types(plan_in);
                 // (EXPLAIN shows that sort with its input's key: its sorts' figures go there, the
                 // rows it returns to the key after it.)
                 let counted = ctx.instrumented().then(|| super::nodes::shown_key(plan_in));
@@ -5053,8 +5063,8 @@ pub(super) fn coll_lt(e: &crate::sql::expr::Expr, below: Option<&crate::sql::pla
 }
 
 /// The order of a string (or an array of them) of type `ty` under the collation named `name`
-/// (None: none known) when it isn't its bytes'. A bare bpchar's trailing spaces are its
-/// comparisons' own business.
+/// (None: none known) when it isn't its bytes'. A bpchar's leaves out the trailing spaces: who has
+/// an order compares by it alone.
 pub(crate) fn string_order(
     cat: &crate::catalog::Catalog,
     name: Option<&str>,
@@ -5064,7 +5074,8 @@ pub(crate) fn string_order(
     if matches!(ty, T::Array(_)) && ty.own_order() {
         return collation::for_strings(collation::by_name(cat, name.unwrap_or("default"))?, ty);
     }
-    collation::by_name(cat, name?).filter(|c| !c.bytewise())
+    let c = collation::by_name(cat, name?).filter(|c| !c.bytewise())?;
+    Some(if matches!(ty, T::Bpchar(_)) { c.blank_trimmed() } else { c })
 }
 
 fn same_key(a: &SortKey, b: &SortKey) -> bool {
@@ -5264,6 +5275,13 @@ impl AggNode {
         sizing.entry_size() * e.rows > super::workmem::work_mem(ctx) as f64
     }
 
+    /// The DISTINCT / ORDER BY aggregate over something volatile that has the input sorted by the
+    /// grouping keys, no more (a grouping with such an aggregate isn't hashed): what it reads is
+    /// computed over the rows in that order.
+    fn sorted_for_groups(&self) -> Option<&AggCall> {
+        self.aggs.iter().find(|a| !self.groups.is_empty() && (a.distinct || !a.order_by.is_empty()) && !a.def.kind.is_ordered() && volatile_keys(a))
+    }
+
     /// The input sort `run` puts below this grouping for its DISTINCT / ORDER BY aggregates
     /// and the aggregate it feeds presorted, as `run` finds them. (Not the Sort `run` also
     /// makes for keys that show alike or aggregates that see their rows' order: there `run`
@@ -5273,6 +5291,7 @@ impl AggNode {
         let presortable = |a: &AggCall| {
             (a.distinct || !a.order_by.is_empty())
                 && !hash_distinct(a)
+                && !volatile_keys(a)
                 && (a.filter.is_none()
                     || a.args.iter().chain(a.order_by.iter().map(|k| &k.expr)).all(|e| {
                         let mut e = e;
@@ -5288,9 +5307,12 @@ impl AggNode {
                 && (a.distinct != !a.order_by.is_empty())
                 && !(a.distinct && nondeterministic_keys(&a.args, ctx).iter().any(Option::is_some))
         });
-        let presort = self.aggs.iter().find(|a| presortable(a) && (presorted_agg.is_some() || !self.groups.is_empty())).map(|a| {
+        let presort = self.aggs.iter().find(|a| presortable(a) && (presorted_agg.is_some() || !self.groups.is_empty())).or_else(|| self.sorted_for_groups()).map(|a| {
             let mut keys: Vec<SortKey> =
                 self.groups.iter().map(|g| self.group_key(g, false, false, ctx)).collect();
+            if volatile_keys(a) {
+                return keys;
+            }
             if a.distinct {
                 keys.extend(self.distinct_keys(&a.args, ctx));
             } else {
@@ -5826,7 +5848,8 @@ pub(crate) fn nondeterministic_keys(
             let coll = match k {
                 crate::sql::expr::Expr::Collate(_, name, _) => {
                     let cat = cat.get_or_insert_with(|| ctx.catalog());
-                    string_order(cat, Some(name), &k.ty()).filter(|c| !c.deterministic)
+                    // (`KeyNorm::Bpchar` leaves out the spaces itself.)
+                    string_order(cat, Some(name), &k.ty()).filter(|c| if matches!(k.ty(), T::Bpchar(_)) { !c.exact() } else { !c.deterministic })
                 }
                 // Composites with fields under nondeterministic collations.
                 k if k.ty().own_order() => {

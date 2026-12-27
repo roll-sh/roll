@@ -399,6 +399,7 @@ impl Store {
         store.ensure_owner().await?;
         store.ensure_default_account().await?;
         store.load_event_state()?;
+        crate::sends::tie_sends(&store).await?;
         store.start_jobs();
         Ok(store)
     }

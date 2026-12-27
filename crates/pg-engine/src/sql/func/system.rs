@@ -58,7 +58,7 @@ fn current_schema(_: &[Value], c: &FnCtx) -> Result<Value> {
 /// only once the session has made or used it (`temp_ns`, myTempNamespace), not where a former
 /// backend of its proc slot left it in the catalog. A new backend's is pending until asked for.
 fn path_schema_exists(s: &str, cat: &Catalog, c: &FnCtx) -> bool {
-    cat.schema_by_name(s).is_some() && (!s.starts_with("pg_temp_") || c.exec.sess.temp_ns.get())
+    cat.schema_unchecked(s).is_some() && (!s.starts_with("pg_temp_") || c.exec.sess.temp_ns.get())
 }
 fn current_schemas(a: &[Value], c: &FnCtx) -> Result<Value> {
     let implicit = a[0].as_bool().unwrap_or(false);
@@ -308,7 +308,7 @@ fn may_signal(pid: i32, c: &FnCtx, terminate: bool) -> Result<bool> {
 fn blocking_pids(pid: i32, sess: &crate::session::state::SessionState) -> Vec<i32> {
     let mut pids = sess.db.locks.blocking_pids(pid);
     if pids.is_empty() {
-        for db in sess.cluster.opened_databases().iter().filter(|d| !Arc::ptr_eq(d, &sess.db)) {
+        for db in sess.cluster.locking_databases().iter().filter(|d| !Arc::ptr_eq(d, &sess.db)) {
             pids = db.locks.blocking_pids(pid);
             if !pids.is_empty() {
                 break;
@@ -427,7 +427,7 @@ fn seq_arg_in(v: &Value, cat: &crate::catalog::Catalog, c: &FnCtx) -> Result<Arc
                     "improper relation name (too many dotted names): {t}"
                 ),
             };
-            match cat.find(schema, name, &c.exec.search_path) {
+            match cat.find(schema, name, &c.exec.search_path)? {
                 Some(r) => r.oid(),
                 None => return Err(crate::catalog::no_such_relation(schema, name)),
             }
@@ -704,7 +704,7 @@ fn pg_get_serial_sequence(a: &[Value], c: &FnCtx) -> Result<Value> {
         [s, n] => (Some(s.as_str()), n.as_str()),
         _ => bail!(INVALID_NAME, "improper relation name"),
     };
-    let t = match cat.find(schema, name, &c.exec.search_path) {
+    let t = match cat.find(schema, name, &c.exec.search_path)? {
         Some(Relation::Table(t)) => t,
         // A view's or materialized view's columns own no sequence (get_attnum, then NULL).
         Some(Relation::View(v)) => {
@@ -1025,17 +1025,11 @@ fn format_type(a: &[Value], c: &FnCtx) -> Result<Value> {
 
 fn to_regclass(a: &[Value], c: &FnCtx) -> Result<Value> {
     let names = c.exec.fmt().names.clone();
-    Ok(match names.and_then(|n| n.rel_oid(text_arg(&a[0])).ok()) {
-        Some(o) => Value::Oid(o),
-        None => Value::Null,
-    })
+    names.map_or(Ok(Value::Null), |n| or_null(n.rel_oid(text_arg(&a[0])).map(Value::Oid)))
 }
 fn to_regtype(a: &[Value], c: &FnCtx) -> Result<Value> {
     let names = c.exec.fmt().names.clone();
-    Ok(match names.and_then(|n| n.type_oid(text_arg(&a[0])).ok()) {
-        Some(o) => Value::Oid(o),
-        None => Value::Null,
-    })
+    names.map_or(Ok(Value::Null), |n| or_null(n.type_oid(text_arg(&a[0])).map(Value::Oid)))
 }
 /// to_regtypemod: the typmod a type name string carries, or NULL if there's no such type.
 fn to_regtypemod(a: &[Value], c: &FnCtx) -> Result<Value> {
@@ -1047,31 +1041,32 @@ fn to_regtypemod(a: &[Value], c: &FnCtx) -> Result<Value> {
             Err(e) if e.code == code::UNDEFINED_OBJECT || e.code == code::INVALID_SCHEMA_NAME => {
                 Value::Null
             }
-            Err(e) => return Err(e),
+            // (The position is in the name's text.)
+            Err(e) => return Err(e.without_position()),
         },
     )
 }
 fn to_regnamespace(a: &[Value], c: &FnCtx) -> Result<Value> {
     let names = c.exec.fmt().names.clone();
-    Ok(match names.and_then(|n| n.nsp_oid(text_arg(&a[0])).ok()) {
-        Some(o) => Value::Oid(o),
-        None => Value::Null,
-    })
+    names.map_or(Ok(Value::Null), |n| or_null(n.nsp_oid(text_arg(&a[0])).map(Value::Oid)))
 }
 /// to_regoper & co.: the type's input, or NULL where it would fail.
 fn to_reg_input(a: &[Value], c: &FnCtx) -> Result<Value> {
-    Ok(
-        crate::types::text::parse_value(text_arg(&a[0]), c.ret, c.exec.fmt())
-            .unwrap_or(Value::Null),
-    )
+    or_null(crate::types::text::parse_value(text_arg(&a[0]), c.ret, c.exec.fmt()))
+}
+
+/// A reg* type's input with DirectInputFunctionCallSafe: a name that finds nothing is NULL. A schema its asker
+/// may not use is an error there too.
+fn or_null(r: Result<Value>) -> Result<Value> {
+    match r {
+        Err(e) if e.code == code::INSUFFICIENT_PRIVILEGE => Err(e),
+        r => Ok(r.unwrap_or(Value::Null)),
+    }
 }
 
 fn to_regrole(a: &[Value], c: &FnCtx) -> Result<Value> {
     let names = c.exec.fmt().names.clone();
-    Ok(match names.and_then(|n| n.role_oid(text_arg(&a[0])).ok()) {
-        Some(o) => Value::Oid(o),
-        None => Value::Null,
-    })
+    names.map_or(Ok(Value::Null), |n| or_null(n.role_oid(text_arg(&a[0])).map(Value::Oid)))
 }
 
 fn oid_arg(v: &Value) -> u32 {
@@ -1946,7 +1941,7 @@ fn pg_get_ruledef(a: &[Value], c: &FnCtx) -> Result<Value> {
     // A view's ON SELECT rule.
     let head = |schema: &str, name: &str| {
         let rel = if pretty {
-            cat.schema_by_name(schema)
+            cat.schema_unchecked(schema)
                 .map(|s| cat.qualified_name(s.oid, name, &c.exec.search_path))
                 .unwrap_or_else(|| crate::catalog::quote_ident(name))
         } else {
@@ -4420,7 +4415,7 @@ fn currtid2(a: &[Value], c: &FnCtx) -> Result<Value> {
             "improper relation name (too many dotted names): {name}"
         ),
     };
-    let Some(r) = cat.find(schema, rel, &c.exec.search_path) else {
+    let Some(r) = cat.find(schema, rel, &c.exec.search_path)? else {
         bail!(UNDEFINED_TABLE, "relation \"{name}\" does not exist");
     };
     currtid_rel(&cat, &r, (blk, off), c)
@@ -4532,7 +4527,7 @@ fn currtid_for_view(
     };
     let schema = (!rv.schemaname.is_empty()).then_some(rv.schemaname.as_str());
     let r = cat
-        .find(schema, &rv.relname, &c.exec.search_path)
+        .find(schema, &rv.relname, &c.exec.search_path.as_bound())?
         .ok_or_else(cannot)?;
     currtid_rel(cat, &r, tid, c)
 }
@@ -5335,7 +5330,7 @@ pub fn register(r: &mut Registry) {
     r.func("pg_my_temp_schema", vec![], Oid, |_, c| {
         let name = c.exec.sess.temp_schema();
         let cat = c.exec.catalog();
-        Ok(Value::Oid(cat.schema_by_name(&name).map_or(0, |s| s.oid)))
+        Ok(Value::Oid(cat.schema_unchecked(&name).map_or(0, |s| s.oid)))
     })
     .stable();
     r.func(

@@ -327,6 +327,14 @@ pub trait Runtime: Send + Sync {
     async fn adopt(&self, _spec: &InstanceSpec, _log: LogSink) -> Option<Adopted> {
         None
     }
+    /// Whether a stopped instance starts again with what it was made with, whatever spec it was
+    /// adopted by (a container keeps its own). Else each start is from the last spec it was given.
+    fn starts_as_made(&self) -> bool {
+        true
+    }
+    /// `spec.name` starts from `spec` the next time, where [`Runtime::starts_as_made`] says no: it
+    /// was adopted before all of its variables could be read.
+    async fn start_from(&self, _spec: &InstanceSpec) {}
     /// A service's registry login changed (`login`), or went (None: removed, its registry
     /// changed, or the service deleted), wherever the runtime keeps a copy (Fargate: its Secrets
     /// Manager secret, and the instances made with it).

@@ -298,6 +298,7 @@ impl Access {
             user: None,
             connection: connection.map(str::to_string),
             rule: None,
+            outcome: None,
         };
         if let Some(e) = self.store.queue_audit(e) {
             self.store.audit(&e);

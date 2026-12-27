@@ -8,7 +8,7 @@ use crate::error::{Error, Result, code};
 use crate::exec::ExecCtx;
 use crate::sql::expr::Expr;
 use crate::sql::plan::{
-    BoundIndex, BoundTrigger, ConflictAction, DeletePlan, IndexConstraint, InsertPlan, MergeWhen,
+    Asked, BoundIndex, BoundTrigger, ConflictAction, DeletePlan, IndexConstraint, InsertPlan, MergeWhen,
     OldNew, OnConflict, OutCol, Plan, ScanPlan, TableRules, UpdatePlan,
 };
 use crate::types::{DataType, Value};
@@ -65,11 +65,11 @@ impl Binder<'_, '_> {
             for c in &ix.columns {
                 keys.push(match &c.key {
                     IndexKey::Column(i) => Expr::Col(*i, t.columns[*i].ty.clone()),
-                    IndexKey::Expr(sql) => self.bind_over_table(t, &ast::parse_expr(sql)?, Clause::IndexExpr)?,
+                    IndexKey::Expr(sql) => self.as_bound(|b| b.bind_over_table(t, &ast::parse_expr(sql)?, Clause::IndexExpr))?,
                 });
             }
             let predicate = match &ix.predicate {
-                Some(sql) => Some(self.bind_over_table(t, &ast::parse_expr(sql)?, Clause::IndexPredicate)?),
+                Some(sql) => Some(self.as_bound(|b| b.bind_over_table(t, &ast::parse_expr(sql)?, Clause::IndexPredicate))?),
                 None => None,
             };
             Ok((keys, predicate))
@@ -149,14 +149,14 @@ impl Binder<'_, '_> {
                     IndexKey::Column(i) => Expr::Col(*i, t.columns[*i].ty.clone()),
                     IndexKey::Expr(sql) => {
                         let n = ast::parse_expr(sql)?;
-                        self.bind_over_table(t, &n, Clause::IndexExpr)?
+                        self.as_bound(|b| b.bind_over_table(t, &n, Clause::IndexExpr))?
                     }
                 });
             }
             let predicate = match &ix.predicate {
                 Some(sql) => {
                     let n = ast::parse_expr(sql)?;
-                    let e = self.bind_over_table(t, &n, Clause::IndexPredicate)?;
+                    let e = self.as_bound(|b| b.bind_over_table(t, &n, Clause::IndexPredicate))?;
                     Some(self.coerce_bool(e, "WHERE")?)
                 }
                 None => None,
@@ -198,8 +198,20 @@ impl Binder<'_, '_> {
             };
             // (A clustered primary key's entries are its rows' data keys: by bytes.)
             let colls = if ix.id == 0 { Vec::new() } else { key_colls(&self.cat, t, &ix, &keys) };
+            let by_class = if ix.unique && ix.method == "btree" && !self.cat.opclasses.is_empty() {
+                let by: Vec<_> = ix
+                    .columns
+                    .iter()
+                    .zip(&keys)
+                    .map(|(c, k)| crate::catalog::partition::comparator(self.cat.index_made_order(c, &k.ty())?))
+                    .collect();
+                by.iter().any(Option::is_some).then(|| by.into())
+            } else {
+                None
+            };
             out.push(BoundIndex {
                 colls,
+                by_class,
                 index: ix,
                 keys,
                 predicate,
@@ -241,7 +253,10 @@ impl Binder<'_, '_> {
                 continue;
             };
             let when = match &trig.when {
-                Some(w) => Some(self.bind_trigger_when_as(t, &ast::parse_expr(w)?, true)?),
+                Some(w) => {
+                    let n = ast::parse_expr(w)?;
+                    Some(self.as_bound(|b| b.bind_trigger_when_as(t, &n, true))?)
+                }
                 None => None,
             };
             out.push(BoundTrigger {
@@ -263,7 +278,7 @@ impl Binder<'_, '_> {
     /// A trigger's WHEN condition: OLD columns at 0.., NEW columns after them.
     pub(crate) fn bind_trigger_when(&mut self, t: &Arc<Table>, sql: &str) -> Result<Expr> {
         let node = ast::parse_expr(sql)?;
-        self.bind_trigger_when_node(t, &node)
+        self.as_bound(|b| b.bind_trigger_when_node(t, &node))
     }
 
     /// `bind_trigger_when` of the condition as written (errors point into the statement).
@@ -307,7 +322,7 @@ impl Binder<'_, '_> {
         // (Nor are they part of the statement's query tree: what collects dependencies
         // doesn't see them.)
         let deps = (self.deps.as_ref().map(|d| d.len()), self.rowtype_deps.len());
-        let r = self.table_rules_inner(t);
+        let r = self.as_bound(|b| b.table_rules_inner(t));
         if let (Some(n), Some(d)) = (deps.0, self.deps.as_mut()) {
             d.truncate(n);
         }
@@ -383,7 +398,7 @@ impl Binder<'_, '_> {
                 }
                 _ => match type_default {
                     Some(text) => Some(Expr::Const(
-                        crate::types::text::parse_value(&text, &c.ty, self.ctx.fmt())?,
+                        crate::types::text::parse_value(&text, &c.ty, self.literal_fmt())?,
                         c.ty.clone(),
                     )),
                     None => None,
@@ -459,8 +474,9 @@ impl Binder<'_, '_> {
         } else {
             Some(rv.schemaname.as_str())
         };
+        let path = self.relation_path(rv);
         if let Some(s) = schema {
-            self.check_schema_usage(s, rv.location)?;
+            path.namespace(&self.cat, s).map_err(|e| super::ast::with_pos(e, rv.location))?;
         }
         // (setTargetTable: a transition table, an ephemeral relation, can't be written.)
         if self.transition_table(rv)?.is_some() {
@@ -486,12 +502,12 @@ impl Binder<'_, '_> {
             _ => tt::DELETE,
         };
         if self.refs.is_some()
-            && let Some(r) = self.cat.find(schema, &rv.relname, &self.ctx.search_path)
+            && let Some(r) = self.cat.find(schema, &rv.relname, &path)?
         {
             let aliased = rv.alias.is_some();
             self.note_rel_ref(rv.location, r.oid(), super::refs::RelUse::Target, aliased);
         }
-        match self.cat.find(schema, &rv.relname, &self.ctx.search_path) {
+        match self.cat.find(schema, &rv.relname, &path)? {
             Some(Relation::Table(t)) if merge && t.is_foreign() => Err(Error::new(
                 code::WRONG_OBJECT_TYPE,
                 format!("cannot execute MERGE on relation \"{}\"", rv.relname),
@@ -653,7 +669,7 @@ impl Binder<'_, '_> {
                     || crate::catalog::system::SysTable::lookup(
                         schema,
                         &rv.relname,
-                        &self.ctx.search_path,
+                        self.names_path(),
                     )
                     .is_some()
                 {
@@ -1736,14 +1752,16 @@ impl Binder<'_, '_> {
                         b.bind_expr(ie.expr.as_deref().unwrap())
                     })?
                 };
-                let coll = super::ast::names(&ie.collation).last().cloned();
+                let coll = super::ast::names(&ie.collation);
+                self.names_path().may_name(&self.cat, &coll).map_err(|e| super::ast::with_pos(e, inf.location))?;
+                let coll = coll.last().cloned();
                 let opclass = if ie.opclass.is_empty() {
                     None
                 } else {
                     let parts = super::ast::names(&ie.opclass);
                     let c = self
                         .cat
-                        .find_opclass(403, &parts, &self.ctx.search_path)?
+                        .find_opclass(403, &parts, self.names_path())?
                         .ok_or_else(|| {
                             Error::new(
                                 code::UNDEFINED_OBJECT,
@@ -2092,6 +2110,7 @@ impl Binder<'_, '_> {
                                     names: Default::default(),
                                     qual: false,
                                     tlist: false,
+                                    joined: Default::default(),
                                 }));
                                 let exprs = if one {
                                     vec![sq]
@@ -2128,7 +2147,7 @@ impl Binder<'_, '_> {
                     let k = v.view.columns.iter().position(|x| x.0 == rt.name);
                     match k.and_then(|k| self.view_defaults(v, false).swap_remove(k)) {
                         Some(d) => {
-                            let d = ast::parse_expr(&d)?;
+                            let d = ast::bound_expr(ast::parse_expr(&d)?);
                             self.in_clause(Clause::UpdateSet, |b| b.bind_expr(&d))?
                         }
                         None => Expr::null(DataType::Unknown),
@@ -2577,7 +2596,7 @@ impl Binder<'_, '_> {
         from: &[Node],
         where_: Option<&Node>,
         updatable: Option<&super::views::ViewBase>,
-    ) -> Result<(Plan, Option<Expr>)> {
+    ) -> Result<(Plan, Asked)> {
         let n = t.columns.len();
         let view = self.cat.views.get(&t.oid).cloned();
         // (The views an automatically updatable view's statement goes through stay range
@@ -2587,7 +2606,9 @@ impl Binder<'_, '_> {
         }
         if view.is_some() || updatable.is_some() {
             self.want_sys = false;
-        } else if !self.want_sys && self.policies_read_sys(t) && self.rls_enabled(t)? {
+        }
+        // (For its policies; a statement on a view can't name them.)
+        if view.is_none() && !self.want_sys && self.policies_read_sys(t) && self.as_target_role(updatable, |b| b.rls_enabled(t))? {
             self.want_sys = true;
         }
         let mut rel = match updatable {
@@ -2596,7 +2617,7 @@ impl Binder<'_, '_> {
         };
         rel.key_col = Some(n);
         rel.target = true;
-        if self.want_sys {
+        if self.want_sys && updatable.is_none() {
             rel.sys_col = Some(n + 1);
         }
         match updatable {
@@ -2684,16 +2705,19 @@ impl Binder<'_, '_> {
             }
         };
         // An updatable view's WHERE conditions limit the rows touched.
-        let mut view_filter = updatable.and_then(|v| v.filter());
         let (mut secure, plain) = updatable.map(|v| v.filters_by_security()).unwrap_or_default();
         // (So those of the security barrier views it was rewritten through.)
         if !self.written_through.barriers.is_empty() {
             let rel = self.scope().rels[0].clone();
             let above = self.view_barriers(&rel)?;
-            view_filter = Some(Expr::And(view_filter.into_iter().chain(above.iter().cloned()).collect()));
             secure.extend(above);
         }
-        plan = super::optimize::add_view_security(&self.cat, plan, secure);
+        let mut recheck = Asked { secure: secure.clone(), quals: plain.clone().into_iter().collect() };
+        plan = match &view {
+            // (A view with INSTEAD OF triggers under a security barrier one.)
+            Some(_) => super::optimize::add_view_barriers(&self.cat, plan, secure),
+            None => super::optimize::add_view_security(&self.cat, plan, secure),
+        };
         if let Some(f) = plain {
             plan = self.dml_where(plan, f);
         }
@@ -2727,7 +2751,6 @@ impl Binder<'_, '_> {
                 nright,
             );
         }
-        let mut recheck = view_filter;
         if let Some(w) = where_ {
             if let Some(NodeEnum::CurrentOfExpr(c)) = inner(w) {
                 if view.is_some() || updatable.is_some() {
@@ -2740,25 +2763,17 @@ impl Binder<'_, '_> {
                 if !set_current_of(&mut plan, t.oid, cursor) {
                     return Err(crate::error::unsupported("WHERE CURRENT OF with FROM"));
                 }
-                return Ok((plan, None));
+                return Ok((plan, recheck));
             }
             let pred = self.in_clause(Clause::Where, |b| b.bind_expr(w))?;
             let pred = self.coerce_bool_at(pred, "WHERE", w)?;
             let pred = self.simplify_where(pred);
+            super::optimize::mark_gates(&pred);
             let st = std::mem::take(&mut self.level().st);
             if !st.aggs.is_empty() {
                 return Err(super::expr::not_allowed("aggregate", Clause::Where));
             }
-            let mut parts = Vec::new();
-            super::optimize::conjuncts(pred.clone(), &mut parts);
-            let mut own: Vec<Expr> = parts
-                .into_iter()
-                .filter(|p| p.columns().iter().all(|c| *c < n))
-                .collect();
-            own.extend(recheck.take());
-            if !own.is_empty() {
-                recheck = Some(Expr::And(own));
-            }
+            recheck.quals.push(pred.clone());
             plan = self.dml_where(plan, pred);
         }
         Ok((plan, recheck))
@@ -2971,9 +2986,8 @@ impl Binder<'_, '_> {
             && (!self.cat.children(t.oid).is_empty() || t.partkey.is_some());
         if inh
             || (tview.is_none()
-                && view.is_none()
                 && self.policies_read_sys(t)
-                && self.rls_enabled(t)?)
+                && self.as_target_role(view, |b| b.rls_enabled(t))?)
         {
             self.want_sys = true;
         }
@@ -2983,7 +2997,7 @@ impl Binder<'_, '_> {
         };
         trel.key_col = Some(n);
         trel.target = true;
-        if self.want_sys {
+        if self.want_sys && view.is_none() {
             trel.sys_col = Some(n + 1);
         }
         match view {
@@ -3057,17 +3071,22 @@ impl Binder<'_, '_> {
                 }
             }
         };
+        let mut visible = view.and_then(|v| v.filter());
         if let Some(v) = view {
             let (secure, plain) = v.filters_by_security();
-            tp = super::optimize::add_view_security(&self.cat, tp, secure);
+            tp = match &tview {
+                Some(_) => super::optimize::add_view_barriers(&self.cat, tp, secure),
+                None => super::optimize::add_view_security(&self.cat, tp, secure),
+            };
             if let Some(f) = plain {
                 tp = super::optimize::add_filter(&self.cat, tp, f);
             }
         }
         let rls = self.as_target_role(view, |b| b.rls_enabled(t))?;
-        self.rls_sys = trel.sys_col;
+        self.rls_sys = self.want_sys.then_some(n + 1);
         if rls && reads && let Some(q) = self.as_target_role(view, |b| b.rls_using(t, super::rls::SELECT, None))? {
             // Rows the user can't see never match. (Ahead of a view's quals.)
+            visible = also(Some(Expr::And(q.clone())), visible);
             tp = super::optimize::add_security_filter(&self.cat, tp, q);
         }
         let nt = super::optimize::width(&tp);
@@ -3152,10 +3171,8 @@ impl Binder<'_, '_> {
                     let (mut rls_existing, mut rls_new) = (Vec::new(), Vec::new());
                     if rls {
                         use super::rls::{SELECT, UPDATE};
+                        // (The SELECT policies hid the row, or not, where it was read: `visible`.)
                         self.merge_rls(t, view, UPDATE, true, true, &mut rls_existing)?;
-                        if reads {
-                            self.merge_rls(t, view, SELECT, true, true, &mut rls_existing)?;
-                        }
                         self.merge_rls(t, view, UPDATE, false, false, &mut rls_new)?;
                         if reads {
                             self.merge_rls(t, view, SELECT, true, false, &mut rls_new)?;
@@ -3171,9 +3188,6 @@ impl Binder<'_, '_> {
                     let mut rls_existing = Vec::new();
                     if rls {
                         self.merge_rls(t, view, super::rls::DELETE, true, true, &mut rls_existing)?;
-                        if reads {
-                            self.merge_rls(t, view, super::rls::SELECT, true, true, &mut rls_existing)?;
-                        }
                     }
                     MergeCmd::Delete { rls_existing }
                 }
@@ -3291,7 +3305,7 @@ impl Binder<'_, '_> {
         }
         let mut members = Vec::new();
         if inh {
-            let my_temp = self.cat.schema_by_name("pg_temp").map(|s| s.oid);
+            let my_temp = self.cat.schema_unchecked("pg_temp").map(|s| s.oid);
             for oid in self.cat.expansion(t.oid).into_iter().skip(1) {
                 let Some(child) = self.cat.table(oid).cloned() else {
                     continue;
@@ -3316,9 +3330,10 @@ impl Binder<'_, '_> {
             source_flag: flag,
             actions,
             join_cond: Some(cond),
+            visible: visible.map(|v| v.remap_cols(&|c| c + off)),
             returning,
             old_new,
-            sys: self.want_sys && tview.is_none() && (view.is_none() || inh),
+            sys: self.want_sys && tview.is_none(),
             members,
             route,
             alias: ast::shown_alias(rv),
@@ -3552,6 +3567,7 @@ impl Binder<'_, '_> {
             let mut source = source;
             self.rls_sys = self.want_sys.then_some(t.columns.len() + 1);
             let reads = self.reads_target();
+            let mut recheck = recheck;
             source = self.as_target_role(view.as_ref(), |b| {
                 use super::rls::{SELECT, UPDATE};
                 let Some(levels) = b.rls_using(&t, UPDATE, reads.then_some(SELECT))? else { return Ok(source) };
@@ -3559,6 +3575,7 @@ impl Binder<'_, '_> {
                 if reads {
                     b.rls_checks(&t, SELECT, true, false, &mut rules.rls_checks)?;
                 }
+                recheck.secure.splice(0..0, levels.iter().cloned());
                 Ok(super::optimize::add_security_filter(&b.cat, source, levels))
             })?;
             let mut members = Vec::new();
@@ -3676,11 +3693,12 @@ impl Binder<'_, '_> {
             if let Some(v) = &view {
                 self.require_view_bodies(v, false);
             }
-            let mut source = source;
+            let (mut source, mut recheck) = (source, recheck);
             self.rls_sys = self.want_sys.then_some(t.columns.len() + 1);
             let reads = self.reads_target();
             source = self.as_target_role(view.as_ref(), |b| {
                 let Some(levels) = b.rls_using(&t, super::rls::DELETE, reads.then_some(super::rls::SELECT))? else { return Ok(source) };
+                recheck.secure.splice(0..0, levels.iter().cloned());
                 Ok(super::optimize::add_security_filter(&b.cat, source, levels))
             })?;
             let indexes = self.bound_indexes(&t)?;
@@ -3734,6 +3752,12 @@ fn leaf_view_checks(
     }
     let extra = crate::sql::plan::LeafExtra { view_checks: checks.to_vec(), ..Default::default() };
     Some(Arc::new(Arc::unwrap_or_clone(route).with_extra(extra)))
+}
+
+/// `cond`, and then `more`.
+fn also(cond: Option<Expr>, more: impl IntoIterator<Item = Expr>) -> Option<Expr> {
+    let all: Vec<Expr> = cond.into_iter().chain(more).collect();
+    (!all.is_empty()).then_some(Expr::And(all))
 }
 
 /// A parent's columns as a member's (by name; none for a dropped column or one the member

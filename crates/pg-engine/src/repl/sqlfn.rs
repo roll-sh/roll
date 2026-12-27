@@ -8,11 +8,11 @@ use super::slot::{SlotData, no_slot};
 use super::{Repl, check_permissions};
 use crate::error::{Error, Result, code};
 use crate::sql::func::{FnCtx, Registry, SrfIter, text_arg};
-use crate::txn::Database;
+use crate::txn::{Database, locks};
 use crate::types::Value;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn repl(c: &FnCtx) -> Result<Arc<Repl>> {
     c.exec.sess.db.repl().ok_or_else(|| {
@@ -40,32 +40,55 @@ fn lsn_or_null(l: u64) -> Value {
 }
 
 /// What creating a logical slot found: its consistent point, and the store state that a
-/// snapshot of it sees (exactly the commits before that point).
+/// snapshot of it sees (exactly the commits before that point), its versions kept from there on.
 pub struct Created {
     pub lsn: u64,
-    pub snapshot_ts: u64,
+    pub snapshot: crate::storage::SnapshotPin,
 }
 
-/// Wait for every transaction running now (but `own`) to end: after this, every
-/// transaction with a transaction id logs its changes.
-fn wait_running(db: &Database, own: Option<u64>, cancel: &dyn Fn() -> Result<()>) -> Result<()> {
-    let running = db.xids().snapshot(own).xip;
+/// Wait for every transaction running now to end: after this, every transaction with a
+/// transaction id logs its changes. (All of them, not a snapshot's `xip`: that leaves out the
+/// ones past its xmax, the newest, whose changes would be in neither the slot's snapshot nor
+/// its stream.)
+fn wait_running(db: &Database, by: &Waiting) -> Result<()> {
+    let mut running = db.xids().all_running();
+    let mut start = Instant::now();
     loop {
-        let now = db.xids().snapshot(own).xip;
-        if !running.iter().any(|x| now.contains(x)) {
+        db.xids().keep_running(&mut running);
+        if running.is_empty() {
             return Ok(());
         }
-        cancel()?;
-        std::thread::sleep(Duration::from_millis(5));
+        // (XactLockTableWait: on its lock, seen and timed out and found in a deadlock as any
+        // wait for one. A transaction of another database has its lock in that one's table.)
+        if let Some(x) = db.locks.holder_of_xids(&running) {
+            let k = locks::xact_key(x);
+            db.locks.acquire(&k, by.owner, by.proc, locks::LockMode::Share, &by.waits, &String::new)?;
+            db.locks.release(&k, by.owner, locks::LockMode::Share);
+            start = Instant::now();
+        } else if let Some(e) = by.waits.refused(start, Instant::now()) {
+            return Err(e);
+        }
+        std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+/// Who waits for the running transactions as a logical slot is made (its lock owner and
+/// backend), and what ends the wait.
+pub struct Waiting<'a> {
+    pub owner: u64,
+    pub proc: u64,
+    pub waits: locks::Waits<'a>,
+    /// Asked after the wait, before the slot is kept (a walsender's client may have gone).
+    pub then: &'a mut dyn FnMut() -> Result<()>,
 }
 
 /// The consistent point: under the commit lock, the WAL position every later commit of the
 /// database comes after, and the store state holding exactly the earlier ones.
 fn consistent_point(db: &Database, r: &Repl) -> Result<Created> {
-    let (lsn, ts) = db.store.with_commit_lock(|ts| (r.wal.current(), ts));
-    db.store.wait_visible(ts)?;
-    Ok(Created { lsn, snapshot_ts: ts })
+    // (Pinned under that lock: the horizon is past no commit still to come.)
+    let (lsn, snapshot) = db.store.with_commit_lock(|ts| (r.wal.current(), db.store.pin(ts)));
+    db.store.wait_visible(snapshot.ts)?;
+    Ok(Created { lsn, snapshot })
 }
 
 /// output_plugin_libraries allows `plugin` (StartupDecodingContext).
@@ -93,7 +116,7 @@ pub fn create_logical(
     temporary: bool,
     two_phase: bool,
     failover: bool,
-    cancel: &dyn Fn() -> Result<()>,
+    by: &mut Waiting,
 ) -> Result<Created> {
     r.slots.create(
         SlotData {
@@ -117,8 +140,9 @@ pub fn create_logical(
         check_plugin_allowed(plugin, settings)?;
         let mut st = super::plugin::Startup::default();
         super::plugin::load(plugin)?.startup(&[], true, &mut st)?;
-        db.log.capture.store(true, Ordering::SeqCst);
-        wait_running(db, xid, cancel)?;
+        r.capture(db);
+        wait_running(db, by)?;
+        (by.then)()?;
         consistent_point(db, r)
     })();
     let made = match made {
@@ -150,8 +174,9 @@ fn pg_create_logical_replication_slot(a: &[Value], c: &FnCtx) -> Result<SrfIter>
     let temporary = bool_arg(a.get(2));
     let db = c.exec.sess.db.clone();
     let xid = c.exec.txn.borrow().xid_if_assigned();
-    let cancel = || c.exec.txn.borrow().check_cancel();
     let settings = c.exec.sess.settings.borrow();
+    let txn = c.exec.txn.borrow();
+    let mut by = Waiting { owner: txn.id, proc: txn.lock_proc(), waits: txn.waits(locks::WaitPolicy::Block), then: &mut || Ok(()) };
     let made = create_logical(
         &db,
         &r,
@@ -163,7 +188,7 @@ fn pg_create_logical_replication_slot(a: &[Value], c: &FnCtx) -> Result<SrfIter>
         temporary,
         bool_arg(a.get(3)),
         bool_arg(a.get(4)),
-        &cancel,
+        &mut by,
     )?;
     if !temporary {
         r.slots.release(&slot, c.exec.sess.pid);

@@ -17,7 +17,10 @@ async fn join(shared: &Shared, store: &MemoryStore, name: &'static str) -> (Node
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let backend = Box::new(Memory::new(store.clone()));
-    let cluster = tokio::task::spawn_blocking(move || Cluster::join(backend, ClusterConfig::for_tests(name, url, SECRET.as_bytes().to_vec()))).await.unwrap().unwrap();
+    // (A busy machine that stands still for a second or two doesn't cost a node its leases.)
+    let (node_ttl, lease_ttl) = (Duration::from_secs(4), Duration::from_secs(6));
+    let cfg = ClusterConfig { node_ttl, lease_ttl, ..ClusterConfig::for_tests(name, url, SECRET.as_bytes().to_vec()) };
+    let cluster = tokio::task::spawn_blocking(move || Cluster::join(backend, cfg)).await.unwrap().unwrap();
     let node = shared.node(name, Some(cluster.clone())).await;
     let handlers = Handlers::default();
     handlers.register(mysql_control::cluster::PRODUCT, node.front.handler());
@@ -123,4 +126,55 @@ async fn a_node_with_the_data_of_before_a_restore_lets_go_of_it() {
     tokio::time::timeout(Duration::from_secs(5), reads).await.expect("who never falls silent reads the old rows no more").unwrap();
     assert_eq!(count(&mut asleep).await, 1);
     assert_eq!(b.console(&id, "SELECT COUNT(*) FROM t").await[0][0], 1);
+}
+
+/// A node that is cut off still takes a database for its own, which another one has by now. The first write is the new
+/// one's: the old node's is refused, though it had the database open first. And a database that nobody had is only read
+/// by a client that only reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_node_that_takes_over_writes_and_the_one_before_doesnt() {
+    // (Cut off: what one says about leases the others don't hear.)
+    let (shared, here, there) = (Shared::new("mysql_cut_off"), MemoryStore::new(), MemoryStore::new());
+    let (a, cluster_a) = join(&shared, &here, "node-a").await;
+    let (id, url) = a.create("d").await;
+    let key = tenant_control::lease_key(mysql_control::PRODUCT, &id);
+    let until = async |what: &str, done: &dyn Fn() -> bool| {
+        let wait = async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), wait).await.unwrap_or_else(|_| panic!("{what}"));
+    };
+    a.console(&id, "CREATE TABLE t (a INT PRIMARY KEY)").await;
+    a.console(&id, "INSERT INTO t VALUES (1)").await;
+    // Closed in good order, and its lease given back.
+    a.closed().await;
+    until("the lease is given back", &|| !cluster_a.owns(&key) || !cluster_a.release_if_idle(&key, Duration::ZERO, || true) && !cluster_a.owns(&key)).await;
+    let before = a.mysql.control.log.stats();
+    // (In a transaction, so that the database stays open here.)
+    let mut old = a.connect(&url).await.unwrap();
+    old.query_drop("BEGIN").await.unwrap();
+    assert_eq!(count(&mut old).await, 1);
+    assert_eq!((a.mysql.control.log.stats().puts, cluster_a.unheld(&key)), (before.puts, Some(true)), "an ordinary wake wrote something");
+
+    // There somebody else had it, and it moves to the second node.
+    let last = tokio::task::spawn_blocking({
+        let there = there.clone();
+        move || Cluster::join(Box::new(Memory::new(there)), ClusterConfig::for_tests("node-x", "http://127.0.0.1:1", SECRET.as_bytes().to_vec())).unwrap()
+    });
+    let last = last.await.unwrap();
+    assert!(last.acquire(&key).unwrap().is_some());
+    let (b, cluster_b) = join(&shared, &there, "node-b").await;
+    last.drain(Duration::from_secs(10)).await;
+    until("its new node claims it", &|| cluster_b.unheld(&key) == Some(true)).await;
+    // The old node had it open all the time.
+    assert!(a.engine.node.is_loaded(&id) && cluster_a.owns(&key));
+    let wrote = async {
+        old.query_drop("INSERT INTO t VALUES (2)").await?;
+        old.query_drop("COMMIT").await
+    };
+    assert!(wrote.await.is_err(), "the old node wrote");
+    b.console(&id, "INSERT INTO t VALUES (3)").await;
+    assert_eq!(b.console(&id, "SELECT a FROM t ORDER BY a").await, serde_json::json!([[1], [3]]));
 }

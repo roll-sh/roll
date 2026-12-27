@@ -29,7 +29,7 @@ mod sqljson;
 mod sublink;
 mod xml;
 mod xmltable;
-pub(crate) use select::{figure_colname, figure_index_colname};
+pub(crate) use select::{figure_colname, figure_index_colname, grouping_sets_subquery};
 mod types;
 pub(crate) mod unread;
 pub mod views;
@@ -44,12 +44,13 @@ pub use types::{
 use crate::catalog::{Catalog, Table};
 use crate::error::{Error, Result, code};
 use crate::exec::ExecCtx;
-use crate::sql::expr::Expr;
+use crate::sql::expr::{Expr, Joined};
 use crate::sql::plan::{AggCall, OutCol, Plan, SrfCall, WindowCall};
 use crate::types::DataType;
 use crate::types::Value;
 use crate::types::cast::{CastContext, cast_context, cast_value, common_type};
 use crate::types::text::parse_value_ex;
+use pg_query::NodeEnum;
 use pg_query::protobuf as pb;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -638,6 +639,9 @@ impl Clause {
 /// What a SELECT collects while its expressions are bound.
 #[derive(Default)]
 pub(crate) struct SelectState {
+    /// GROUP BY or DISTINCT compares expressions as they were written: an EXISTS here keeps what
+    /// simplify_EXISTS_query drops until the level is bound (`Binder::late_exists`).
+    pub as_written: bool,
     pub aggs: Vec<AggCall>,
     pub windows: Vec<WindowCall>,
     pub srfs: Vec<SrfCall>,
@@ -716,6 +720,53 @@ pub(crate) struct Level {
     pub sublinks: Vec<(usize, usize, u32, bool)>,
     /// The level's range table once its subqueries are pulled up.
     pub rt_flat: u32,
+    /// References to a column of the query right around it, in all and in JOIN ... ON.
+    pub reads: u32,
+    pub on_reads: u32,
+    pub written: Written,
+}
+
+/// What pull_up_sublinks and pull_up_subqueries ask of a sub-select's query that its plan no longer tells.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Written {
+    /// Its FROM clause reads the query around: a condition of a JOIN, a LATERAL sub-select, a function's argument.
+    from_reads: bool,
+    /// An outer, semi or anti join in it does, in its condition or in one below it (jointree_contains_lateral_outer_refs): not
+    /// a WHERE clause above the join.
+    join_reads: bool,
+    /// It has aggregates, windows or set-returning calls in its list.
+    shaped: bool,
+}
+
+impl Written {
+    /// convert_EXISTS_sublink_to_join: simplify_EXISTS_query's shape, no WITH, and nothing but the WHERE clause reads the query around.
+    fn exists(self, n: Option<&pb::Node>) -> Joined {
+        let with = matches!(n.and_then(ast::inner), Some(NodeEnum::SelectStmt(q)) if q.with_clause.is_some());
+        if fold::exists_query(n) && !with && !self.from_reads && !self.shaped { Joined::Merged } else { Joined::No }
+    }
+
+    /// convert_ANY_sublink_to_join makes a subquery of it, always; is_simple_subquery and is_simple_union_all say whether that is pulled
+    /// up. `volatile`: its select list is.
+    fn any(self, n: Option<&pb::Node>, volatile: bool) -> Joined {
+        fn union_all(q: &pb::SelectStmt) -> bool {
+            match pb::SetOperation::try_from(q.op) {
+                Ok(pb::SetOperation::SetopUnion) => {
+                    q.all && plain(q) && [&q.larg, &q.rarg].into_iter().all(|a| a.as_deref().is_some_and(|a| a.op == pb::SetOperation::SetopNone as i32 || union_all(a)))
+                }
+                _ => false,
+            }
+        }
+        fn plain(q: &pb::SelectStmt) -> bool {
+            q.with_clause.is_none() && q.sort_clause.is_empty() && q.limit_offset.is_none() && q.limit_count.is_none() && q.locking_clause.is_empty()
+        }
+        let Some(NodeEnum::SelectStmt(q)) = n.and_then(ast::inner) else { return Joined::Copy };
+        if union_all(q) {
+            return Joined::Union;
+        }
+        let set = !matches!(pb::SetOperation::try_from(q.op), Ok(pb::SetOperation::SetopNone | pb::SetOperation::Undefined));
+        let one = !set && plain(q) && q.distinct_clause.is_empty() && q.group_clause.is_empty() && q.having_clause.is_none();
+        if one && !self.shaped && !self.join_reads && !volatile { Joined::Merged } else { Joined::Copy }
+    }
 }
 
 /// `plpgsql.variable_conflict` / `#variable_conflict`.
@@ -756,6 +807,9 @@ impl Level {
             pullups: Vec::new(),
             sublinks: Vec::new(),
             rt_flat: 0,
+            reads: 0,
+            on_reads: 0,
+            written: Written::default(),
         }
     }
 
@@ -830,8 +884,20 @@ pub(crate) enum Transitions {
     Analyzed,
 }
 
+/// How what was bound before looks its names up (`Binder::as_bound`).
+struct BoundNames {
+    path: crate::catalog::names::SearchPath,
+    fmt: crate::types::text::FormatCtx,
+}
+
 pub struct Binder<'b, 'a> {
     pub ctx: &'b ExecCtx<'a>,
+    /// Binding a definition the engine stored (`as_bound`): PostgreSQL reads its parse tree, which names
+    /// objects by oid.
+    bound_before: bool,
+    /// Binding a function's body as it is made: a parse tree's names are asked for now, and not again.
+    pub creating: bool,
+    bound_names: std::cell::OnceCell<Box<BoundNames>>,
     pub cat: Arc<Catalog>,
     pub params: Vec<DataType>,
     unknown_params: Vec<UnknownParam>,
@@ -1106,6 +1172,12 @@ pub struct Binder<'b, 'a> {
     pub(crate) cur_rtindex: u32,
     /// The flattened range table length of the last query level bound (`Level::rt_flat`).
     pub(crate) last_rt_flat: u32,
+    /// `Level::written` of that level.
+    pub(crate) last_written: Written,
+    /// The expression bound next is a WHERE or JOIN ... ON condition by itself, or an arm of one's ANDs, as written.
+    pub(crate) qual_root: bool,
+    /// The EXISTS sub-selects of `SelectState::as_written` levels still to be stripped, by id.
+    pub(crate) late_exists: Vec<usize>,
 }
 
 /// Make what the binder reads of the catalog through thread-locals (made casts, built-in
@@ -1141,6 +1213,9 @@ impl<'b, 'a> Binder<'b, 'a> {
         Binder {
             cat,
             ctx,
+            bound_before: false,
+            creating: false,
+            bound_names: std::cell::OnceCell::new(),
             params,
             unknown_params: Vec::new(),
             param_domains: Vec::new(),
@@ -1244,6 +1319,9 @@ impl<'b, 'a> Binder<'b, 'a> {
             next_id: 1,
             cur_rtindex: 0,
             last_rt_flat: 0,
+            last_written: Written::default(),
+            qual_root: false,
+            late_exists: Vec::new(),
         }
     }
 
@@ -1401,7 +1479,9 @@ impl<'b, 'a> Binder<'b, 'a> {
         f: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
         let prev = std::mem::replace(&mut self.level().clause, clause);
+        self.qual_root = matches!(clause, Clause::Where | Clause::JoinOn);
         let r = f(self);
+        self.qual_root = false;
         self.level().clause = prev;
         r
     }
@@ -1419,6 +1499,7 @@ impl<'b, 'a> Binder<'b, 'a> {
         self.defer_fold = defer;
         let lvl = self.levels.pop().unwrap();
         self.last_rt_flat = lvl.rt_flat.max(lvl.rt_len);
+        self.last_written = lvl.written;
         if let Some(parent) = self.levels.last_mut()
             && matches!(parent.clause, Clause::Select | Clause::Having | Clause::OrderBy | Clause::DistinctOn)
             && !parent.st.in_agg
@@ -1449,6 +1530,9 @@ impl<'b, 'a> Binder<'b, 'a> {
             r.push(from);
         }
         let cur = self.levels.len() - 1;
+        if from < cur && !e.columns().is_empty() {
+            self.levels[from + 1].reads += 1;
+        }
         for l in from + 1..=cur {
             let ty = e.ty();
             let params = &mut self.levels[l].params;
@@ -1716,6 +1800,59 @@ impl<'b, 'a> Binder<'b, 'a> {
         }
     }
 
+    /// The path names in what is being bound are looked up through.
+    pub(crate) fn names_path(&self) -> &crate::catalog::names::SearchPath {
+        if self.bound_before { &self.bound_names().path } else { &self.ctx.search_path }
+    }
+
+    /// The path a relation is looked up through.
+    pub(crate) fn relation_path(&self, rv: &pb::RangeVar) -> crate::catalog::names::SearchPath {
+        if rv.catalogname == ast::BOUND_RELATION { self.names_path().as_bound() } else { self.names_path().clone() }
+    }
+
+    /// The names a reg* literal in it is read with.
+    fn literal_fmt(&self) -> &crate::types::text::FormatCtx {
+        if self.bound_before { &self.bound_names().fmt } else { self.ctx.fmt() }
+    }
+
+    fn bound_names(&self) -> &BoundNames {
+        self.bound_names.get_or_init(|| {
+            let mut fmt = self.ctx.fmt().clone();
+            if let Some(n) = fmt.names.as_ref().and_then(|n| n.as_bound()) {
+                fmt.names = Some(n);
+            }
+            Box::new(BoundNames { path: self.ctx.search_path.as_bound(), fmt })
+        })
+    }
+
+    /// Bind a definition the engine stored: a view's query, a default, a check, a policy, an index's
+    /// expression, a BEGIN ATOMIC body. Whoever wrote it had the rights on the schemas it names, and nobody
+    /// is asked again (PostgreSQL stored its parse tree). The text of a
+    /// function it runs is read as the session's role asks again (`bind_user_body`).
+    pub(crate) fn as_bound<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.asking(false, f)
+    }
+
+    fn asking<T>(&mut self, ask: bool, f: impl FnOnce(&mut Self) -> T) -> T {
+        let was = std::mem::replace(&mut self.bound_before, !ask);
+        let r = f(self);
+        self.bound_before = was;
+        r
+    }
+
+    /// A binder of definitions the engine stored alone (`as_bound`).
+    pub fn of_bound(ctx: &'b ExecCtx<'a>, params: Vec<DataType>) -> Self {
+        let mut b = Binder::new(ctx, params);
+        b.bound_before = true;
+        b
+    }
+
+    /// The statement's names were looked up when it was prepared, and nothing changed since but the role:
+    /// plancache keeps its parse tree, and the names aren't asked for again.
+    pub fn names_known(&mut self) {
+        self.bound_before = true;
+    }
+
     /// Bind a scalar expression with no FROM (defaults, CALL arguments).
     pub fn bind_scalar(&mut self, n: &pb::Node, clause: Clause) -> Result<Expr> {
         self.in_clause(clause, |b| b.bind_expr(n))
@@ -1730,7 +1867,7 @@ impl<'b, 'a> Binder<'b, 'a> {
         for (i, c) in t.columns.iter().enumerate() {
             if let (true, false, Some(sql)) = (c.virtual_gen, c.dropped, &c.generated) {
                 let n = ast::parse_expr(sql)?;
-                let e = self.bind_over_table(t, &n, Clause::Generated)?;
+                let e = self.as_bound(|b| b.bind_over_table(t, &n, Clause::Generated))?;
                 let e = self.coerce_assign(e, &c.ty, &c.name)?;
                 // The column reads with its own collation, whatever the expression derives.
                 rel.cols[i].expr = match &c.collation {
@@ -1907,7 +2044,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             && let Expr::Const(v, _) = &e
             && !v.is_null()
             && let Some(class) = reg_class_of(to)
-            && let Ok(Value::Oid(oid)) = cast_value(v.clone(), &from, to, self.ctx.fmt(), true)
+            && let Ok(Value::Oid(oid)) = cast_value(v.clone(), &from, to, self.literal_fmt(), true)
             && if class == crate::catalog::depend::TYPE {
                 self.cat.user_type_name(oid).is_some()
             } else {
@@ -1988,7 +2125,7 @@ impl<'b, 'a> Binder<'b, 'a> {
                             }
                             _ => to.without_typmod(),
                         };
-                        let v = parse_value_ex(&s, &base, self.ctx.fmt(), explicit)
+                        let v = parse_value_ex(&s, &base, self.literal_fmt(), explicit)
                             .map_err(|e| ast::with_pos(e, loc))?;
                         // A range over a domain: its bounds went through the domain's input.
                         if let (DataType::Range(rt), Value::Range(r)) = (&base, &v)
@@ -2631,7 +2768,7 @@ impl<'b, 'a> Binder<'b, 'a> {
         Some(
             args.iter()
                 .zip(&doms)
-                .map(|(a, d)| self.cat.format_type(&a.ty().without_typmod(), *d, &self.ctx.search_path))
+                .map(|(a, d)| self.cat.format_type(&a.ty().without_typmod(), *d, self.names_path()))
                 .collect(),
         )
     }
@@ -2960,7 +3097,9 @@ impl<'b, 'a> Binder<'b, 'a> {
         if let Expr::Const(v, _) = &e
             && !self.deparse
         {
-            let v = match cast_value(v.clone(), &from, &to, self.ctx.fmt(), explicit) {
+            // (Only a literal is part of the parse tree: a typed value's cast runs when the statement does.)
+            let fmt = if matches!(from, DataType::Unknown) { self.literal_fmt() } else { self.ctx.fmt() };
+            let v = match cast_value(v.clone(), &from, &to, fmt, explicit) {
                 Ok(v) => v,
                 // A literal takes its type now (coerce_type: the parser runs the type's input
                 // function); the rest (a length coercion, a cast function) is folded when
@@ -2976,7 +3115,7 @@ impl<'b, 'a> Binder<'b, 'a> {
                     if base == to {
                         return Err(err);
                     }
-                    let v = cast_value(v.clone(), &from, &base, self.ctx.fmt(), explicit)?;
+                    let v = cast_value(v.clone(), &from, &base, self.literal_fmt(), explicit)?;
                     let cast = Expr::Cast(Box::new(Expr::Const(v, base.clone())), base, to, explicit);
                     self.fold_failed(&cast, err)?;
                     return Ok(cast);
@@ -3155,7 +3294,7 @@ impl<'b, 'a> Binder<'b, 'a> {
         }
         // (format_type_be: without typmods.)
         let shown = |b: &Self, t: &DataType, d: Option<u32>| match d {
-            Some(d) => b.cat.format_type(t, Some(d), &b.ctx.search_path),
+            Some(d) => b.cat.format_type(t, Some(d), b.names_path()),
             None => t.without_typmod().display(),
         };
         let to_shown = shown(self, to, to_domain);

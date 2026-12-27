@@ -1,0 +1,724 @@
+> create collation nd (provider = icu, locale = 'und-u-ks-level1', deterministic = false)
+-- CREATE COLLATION
+
+> create type bt as (x bpchar, n int)
+-- CREATE TYPE
+
+> create function keys(t text) returns table (what text, answer text) language plpgsql as $$ declare q text; begin
+>  foreach q in array array['select count(distinct k), count(distinct k) filter (where n > 2), count(distinct (k, 1)), array_length(array_agg(distinct k), 1) from T',
+>   'select array_agg(n order by k, n), array_agg(n order by k desc, n), string_agg(distinct g::text, '','' order by g::text) from T', 'select sum(c) from (select count(distinct k) c from T group by g) s',
+>   'select array_agg(c order by n) from (select n, count(*) over (partition by k) c from T) s', 'select array_agg(c order by n) from (select n, rank() over (order by k) || ''/'' || dense_rank() over (order by k desc) || ''/'' || round(cume_dist() over (order by k)::numeric, 2) || ''/'' || ntile(2) over (order by k, n) c from T) s',
+>   'select array_agg(c order by n) from (select n, row_number() over (partition by k order by n) || ''/'' || coalesce(lag(n) over (partition by k order by n), 0) || ''/'' || first_value(n) over (partition by k order by n) || ''/'' || count(*) over (order by k range current row) c from T) s',
+>   'select array_agg(c order by n) from (select n, count(*) over (order by k groups between 1 preceding and current row) || ''/'' || sum(n) over (partition by g, k order by n rows 1 preceding) || ''/'' || count(*) over (order by k groups 1 preceding exclude ties) c from T) s',
+>   'select count(*), array_agg(c order by c) from (select count(*) c from T group by k) s', 'select count(*) from (select distinct k from T) s', 'select count(*) from (select distinct on (k) k, n from T order by k, n) s',
+>   'select count(*), array_agg(c order by c) from (select count(*) c from T group by grouping sets ((k), (g, k), ())) s', 'select count(*), array_agg(c order by c) from (select count(distinct k) c from T group by rollup (k, g)) s', 'select count(*), sum(c) from (select count(distinct k) c from T group by cube (k, g)) s',
+>   'select count(*) from (select k from T union select k from T) s', 'select count(*) from (select k from T except select k from T where n < 3) s', 'select count(*) from (select k from T intersect all select k from T where n > 2) s', 'select count(*) from T a join T b using (k)', 'select count(*) from T where k in (select k from T where n = 1)', 'select count(*) from T a where not exists (select from T b where a.k = b.k and a.n <> b.n)',
+>   'select count(*) from T where k = (select max(k) from T)', 'select count(*) from T where k = (select min(k) from T)', 'select greatest(count(*), 0) from T a, T b where a.k < b.k', 'select count(*) from (select k from T group by k having count(distinct k) = 1) s'] loop
+>   what := left(q, 70); execute replace(q, 'T', t) into answer; execute format('select (%L::text)', answer) into answer; begin execute 'select s::text from (' || replace(q, 'T', t) || ') s' into answer; exception when others then answer := sqlerrm; end; return next; end loop; end $$
+-- CREATE FUNCTION
+
+> create table t0 (n int, g int, v bpchar)
+-- CREATE TABLE
+
+> insert into t0 select i, i % 2, (array['a', 'a  ', 'A', 'b', 'B ', 'b ', '', '  ', null, 'ab', 'a b', 'c'])[i] from generate_series(1, 12) i
+-- INSERT 0 12
+
+> create table t1 as select n, g, v as k from t0
+-- SELECT 12
+
+> create table t2 as select n, g, v collate "en-x-icu" as k from t0
+-- SELECT 12
+
+> create table t3 as select n, g, v collate nd as k from t0
+-- SELECT 12
+
+> create table t4 as select n, g, array[v] as k from t0
+-- SELECT 12
+
+> create table t5 as select n, g, row(v, 1)::bt as k from t0
+-- SELECT 12
+
+> create table t6 as select n, g, array[v] collate nd as k from t0
+-- SELECT 12
+
+> create table t7 as select n, g, v::char(5) collate nd as k from t0
+-- SELECT 12
+
+> select * from keys('t1')
+what:text | answer:text
+select array_agg(c order by n) from (select n, count(*) over (order by | ("{3/1/2,3/2/2,3/3/3,3/4/2,2/5/2,3/10/2,2/7/1,2/8/1,2/9/2,2/10/2,3/11/3,3/12/3}")
+select array_agg(c order by n) from (select n, count(*) over (partitio | ("{2,2,1,2,1,2,2,2,1,1,1,1}")
+select array_agg(c order by n) from (select n, rank() over (order by k | ("{5/6/0.50/1,5/6/0.50/1,3/8/0.25/1,9/3/0.83/2,4/7/0.33/1,9/3/0.83/2,1/9/0.17/1,1/9/0.17/1,12/1/1.00/2,8/4/0.67/2,7/5/0.58/2,11/2/0.92/2}")
+select array_agg(c order by n) from (select n, row_number() over (part | ("{1/0/1/2,2/1/1/2,1/0/3/1,1/0/4/2,1/0/5/1,2/4/4/2,1/0/7/2,2/7/7/2,1/0/9/1,1/0/10/1,1/0/11/1,1/0/12/1}")
+select array_agg(n order by k, n), array_agg(n order by k desc, n), st | ("{7,8,3,5,1,2,11,10,4,6,12,9}","{9,12,4,6,10,11,1,2,5,3,7,8}","0,1")
+select count(*) from (select distinct k from T) s | (9)
+select count(*) from (select distinct on (k) k, n from T order by k, n | (9)
+select count(*) from (select k from T except select k from T where n < | (8)
+select count(*) from (select k from T group by k having count(distinct | (8)
+select count(*) from (select k from T intersect all select k from T wh | (10)
+select count(*) from (select k from T union select k from T) s | (9)
+select count(*) from T a join T b using (k) | (17)
+select count(*) from T a where not exists (select from T b where a.k = | (6)
+select count(*) from T where k = (select max(k) from T) | (1)
+select count(*) from T where k = (select min(k) from T) | (2)
+select count(*) from T where k in (select k from T where n = 1) | (2)
+select count(*), array_agg(c order by c) from (select count(*) c from  | (21,"{1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,2,2,2,2,12}")
+select count(*), array_agg(c order by c) from (select count(*) c from  | (9,"{1,1,1,1,1,1,2,2,2}")
+select count(*), array_agg(c order by c) from (select count(distinct k | (21,"{0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,8}")
+select count(*), sum(c) from (select count(distinct k) c from T group  | (23,36)
+select count(distinct k), count(distinct k) filter (where n > 2), coun | (8,7,9,9)
+select greatest(count(*), 0) from T a, T b where a.k < b.k | (52)
+select sum(c) from (select count(distinct k) c from T group by g) s | (10)
+-- SELECT 23
+
+> select * from keys('t2')
+what:text | answer:text
+select array_agg(c order by n) from (select n, count(*) over (order by | ("{4/1/3,4/2/3,3/3/3,3/4/2,3/5/3,3/10/2,2/7/1,2/8/1,2/9/2,2/10/2,2/11/2,2/12/2}")
+select array_agg(c order by n) from (select n, count(*) over (partitio | ("{2,2,1,2,1,2,2,2,1,1,1,1}")
+select array_agg(c order by n) from (select n, rank() over (order by k | ("{3/8/0.33/1,3/8/0.33/1,5/7/0.42/1,8/4/0.75/2,10/3/0.83/2,8/4/0.75/2,1/9/0.17/1,1/9/0.17/1,12/1/1.00/2,7/5/0.58/2,6/6/0.50/1,11/2/0.92/2}")
+select array_agg(c order by n) from (select n, row_number() over (part | ("{1/0/1/2,2/1/1/2,1/0/3/1,1/0/4/2,1/0/5/1,2/4/4/2,1/0/7/2,2/7/7/2,1/0/9/1,1/0/10/1,1/0/11/1,1/0/12/1}")
+select array_agg(n order by k, n), array_agg(n order by k desc, n), st | ("{7,8,1,2,3,11,10,4,6,5,12,9}","{9,12,5,4,6,10,11,3,1,2,7,8}","0,1")
+select count(*) from (select distinct k from T) s | (9)
+select count(*) from (select distinct on (k) k, n from T order by k, n | (9)
+select count(*) from (select k from T except select k from T where n < | (8)
+select count(*) from (select k from T group by k having count(distinct | (8)
+select count(*) from (select k from T intersect all select k from T wh | (10)
+select count(*) from (select k from T union select k from T) s | (9)
+select count(*) from T a join T b using (k) | (17)
+select count(*) from T a where not exists (select from T b where a.k = | (6)
+select count(*) from T where k = (select max(k) from T) | (1)
+select count(*) from T where k = (select min(k) from T) | (2)
+select count(*) from T where k in (select k from T where n = 1) | (2)
+select count(*), array_agg(c order by c) from (select count(*) c from  | (21,"{1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,2,2,2,2,12}")
+select count(*), array_agg(c order by c) from (select count(*) c from  | (9,"{1,1,1,1,1,1,2,2,2}")
+select count(*), array_agg(c order by c) from (select count(distinct k | (21,"{0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,8}")
+select count(*), sum(c) from (select count(distinct k) c from T group  | (23,36)
+select count(distinct k), count(distinct k) filter (where n > 2), coun | (8,7,9,9)
+select greatest(count(*), 0) from T a, T b where a.k < b.k | (52)
+select sum(c) from (select count(distinct k) c from T group by g) s | (10)
+-- SELECT 23
+
+> select * from keys('t3')
+what:text | answer:text
+select array_agg(c order by n) from (select n, count(*) over (order by | ("{5/1/3,5/2/3,5/4/3,4/4/2,4/5/2,4/10/2,2/7/1,2/8/1,2/9/2,2/10/2,4/11/4,4/12/4}")
+select array_agg(c order by n) from (select n, count(*) over (partitio | ("{3,3,3,3,3,3,2,2,1,1,1,1}")
+select array_agg(c order by n) from (select n, rank() over (order by k | ("{3/6/0.42/1,3/6/0.42/1,3/6/0.42/1,8/3/0.83/2,8/3/0.83/2,8/3/0.83/2,1/7/0.17/1,1/7/0.17/1,12/1/1.00/2,7/4/0.58/2,6/5/0.50/1,11/2/0.92/2}")
+select array_agg(c order by n) from (select n, row_number() over (part | ("{1/0/1/3,2/1/1/3,3/2/1/3,1/0/4/3,2/4/4/3,3/5/4/3,1/0/7/2,2/7/7/2,1/0/9/1,1/0/10/1,1/0/11/1,1/0/12/1}")
+select array_agg(n order by k, n), array_agg(n order by k desc, n), st | ("{7,8,1,2,3,11,10,4,5,6,12,9}","{9,12,4,5,6,10,11,1,2,3,7,8}","0,1")
+select count(*) from (select distinct k from T) s | (7)
+select count(*) from (select distinct on (k) k, n from T order by k, n | (7)
+select count(*) from (select k from T except select k from T where n < | (6)
+select count(*) from (select k from T group by k having count(distinct | (6)
+select count(*) from (select k from T intersect all select k from T wh | (10)
+select count(*) from (select k from T union select k from T) s | (7)
+select count(*) from T a join T b using (k) | (25)
+select count(*) from T a where not exists (select from T b where a.k = | (4)
+select count(*) from T where k = (select max(k) from T) | (1)
+select count(*) from T where k = (select min(k) from T) | (2)
+select count(*) from T where k in (select k from T where n = 1) | (3)
+select count(*), array_agg(c order by c) from (select count(*) c from  | (18,"{1,1,1,1,1,1,1,1,1,1,1,1,2,2,2,3,3,12}")
+select count(*), array_agg(c order by c) from (select count(*) c from  | (7,"{1,1,1,1,2,3,3}")
+select count(*), array_agg(c order by c) from (select count(distinct k | (18,"{0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,6}")
+select count(*), sum(c) from (select count(distinct k) c from T group  | (20,30)
+select count(distinct k), count(distinct k) filter (where n > 2), coun | (6,6,7,7)
+select greatest(count(*), 0) from T a, T b where a.k < b.k | (48)
+select sum(c) from (select count(distinct k) c from T group by g) s | (9)
+-- SELECT 23
+
+> select * from keys('t4')
+what:text | answer:text
+select array_agg(c order by n) from (select n, count(*) over (order by | ("{3/1/2,3/2/2,3/3/3,3/4/2,2/5/2,3/10/2,2/7/1,2/8/1,2/9/2,2/10/2,3/11/3,3/12/3}")
+select array_agg(c order by n) from (select n, count(*) over (partitio | ("{2,2,1,2,1,2,2,2,1,1,1,1}")
+select array_agg(c order by n) from (select n, rank() over (order by k | ("{5/6/0.50/1,5/6/0.50/1,3/8/0.25/1,9/3/0.83/2,4/7/0.33/1,9/3/0.83/2,1/9/0.17/1,1/9/0.17/1,12/1/1.00/2,8/4/0.67/2,7/5/0.58/2,11/2/0.92/2}")
+select array_agg(c order by n) from (select n, row_number() over (part | ("{1/0/1/2,2/1/1/2,1/0/3/1,1/0/4/2,1/0/5/1,2/4/4/2,1/0/7/2,2/7/7/2,1/0/9/1,1/0/10/1,1/0/11/1,1/0/12/1}")
+select array_agg(n order by k, n), array_agg(n order by k desc, n), st | ("{7,8,3,5,1,2,11,10,4,6,12,9}","{9,12,4,6,10,11,1,2,5,3,7,8}","0,1")
+select count(*) from (select distinct k from T) s | (9)
+select count(*) from (select distinct on (k) k, n from T order by k, n | (9)
+select count(*) from (select k from T except select k from T where n < | (8)
+select count(*) from (select k from T group by k having count(distinct | (9)
+select count(*) from (select k from T intersect all select k from T wh | (10)
+select count(*) from (select k from T union select k from T) s | (9)
+select count(*) from T a join T b using (k) | (18)
+select count(*) from T a where not exists (select from T b where a.k = | (6)
+select count(*) from T where k = (select max(k) from T) | (1)
+select count(*) from T where k = (select min(k) from T) | (2)
+select count(*) from T where k in (select k from T where n = 1) | (2)
+select count(*), array_agg(c order by c) from (select count(*) c from  | (21,"{1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,2,2,2,2,12}")
+select count(*), array_agg(c order by c) from (select count(*) c from  | (9,"{1,1,1,1,1,1,2,2,2}")
+select count(*), array_agg(c order by c) from (select count(distinct k | (21,"{1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,9}")
+select count(*), sum(c) from (select count(distinct k) c from T group  | (23,40)
+select count(distinct k), count(distinct k) filter (where n > 2), coun | (9,8,9,9)
+select greatest(count(*), 0) from T a, T b where a.k < b.k | (63)
+select sum(c) from (select count(distinct k) c from T group by g) s | (11)
+-- SELECT 23
+
+> select * from keys('t5')
+what:text | answer:text
+select array_agg(c order by n) from (select n, count(*) over (order by | ("{3/1/2,3/2/2,3/3/3,3/4/2,2/5/2,3/10/2,2/7/1,2/8/1,2/9/2,2/10/2,3/11/3,3/12/3}")
+select array_agg(c order by n) from (select n, count(*) over (partitio | ("{2,2,1,2,1,2,2,2,1,1,1,1}")
+select array_agg(c order by n) from (select n, rank() over (order by k | ("{5/6/0.50/1,5/6/0.50/1,3/8/0.25/1,9/3/0.83/2,4/7/0.33/1,9/3/0.83/2,1/9/0.17/1,1/9/0.17/1,12/1/1.00/2,8/4/0.67/2,7/5/0.58/2,11/2/0.92/2}")
+select array_agg(c order by n) from (select n, row_number() over (part | ("{1/0/1/2,2/1/1/2,1/0/3/1,1/0/4/2,1/0/5/1,2/4/4/2,1/0/7/2,2/7/7/2,1/0/9/1,1/0/10/1,1/0/11/1,1/0/12/1}")
+select array_agg(n order by k, n), array_agg(n order by k desc, n), st | ("{7,8,3,5,1,2,11,10,4,6,12,9}","{9,12,4,6,10,11,1,2,5,3,7,8}","0,1")
+select count(*) from (select distinct k from T) s | (9)
+select count(*) from (select distinct on (k) k, n from T order by k, n | (9)
+select count(*) from (select k from T except select k from T where n < | (8)
+select count(*) from (select k from T group by k having count(distinct | (9)
+select count(*) from (select k from T intersect all select k from T wh | (10)
+select count(*) from (select k from T union select k from T) s | (9)
+select count(*) from T a join T b using (k) | (18)
+select count(*) from T a where not exists (select from T b where a.k = | (6)
+select count(*) from T where k = (select max(k) from T) | (1)
+select count(*) from T where k = (select min(k) from T) | (2)
+select count(*) from T where k in (select k from T where n = 1) | (2)
+select count(*), array_agg(c order by c) from (select count(*) c from  | (21,"{1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,2,2,2,2,12}")
+select count(*), array_agg(c order by c) from (select count(*) c from  | (9,"{1,1,1,1,1,1,2,2,2}")
+select count(*), array_agg(c order by c) from (select count(distinct k | (21,"{1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,9}")
+select count(*), sum(c) from (select count(distinct k) c from T group  | (23,40)
+select count(distinct k), count(distinct k) filter (where n > 2), coun | (9,8,9,9)
+select greatest(count(*), 0) from T a, T b where a.k < b.k | (63)
+select sum(c) from (select count(distinct k) c from T group by g) s | (11)
+-- SELECT 23
+
+> select * from keys('t6')
+what:text | answer:text
+select array_agg(c order by n) from (select n, count(*) over (order by | ("{5/1/3,5/2/3,5/4/3,4/4/2,4/5/2,4/10/2,2/7/1,2/8/1,2/9/2,2/10/2,4/11/4,4/12/4}")
+select array_agg(c order by n) from (select n, count(*) over (partitio | ("{3,3,3,3,3,3,2,2,1,1,1,1}")
+select array_agg(c order by n) from (select n, rank() over (order by k | ("{3/6/0.42/1,3/6/0.42/1,3/6/0.42/1,8/3/0.83/2,8/3/0.83/2,8/3/0.83/2,1/7/0.17/1,1/7/0.17/1,12/1/1.00/2,7/4/0.58/2,6/5/0.50/1,11/2/0.92/2}")
+select array_agg(c order by n) from (select n, row_number() over (part | ("{1/0/1/3,2/1/1/3,3/2/1/3,1/0/4/3,2/4/4/3,3/5/4/3,1/0/7/2,2/7/7/2,1/0/9/1,1/0/10/1,1/0/11/1,1/0/12/1}")
+select array_agg(n order by k, n), array_agg(n order by k desc, n), st | ("{7,8,1,2,3,11,10,4,5,6,12,9}","{9,12,4,5,6,10,11,1,2,3,7,8}","0,1")
+select count(*) from (select distinct k from T) s | (7)
+select count(*) from (select distinct on (k) k, n from T order by k, n | (7)
+select count(*) from (select k from T except select k from T where n < | (6)
+select count(*) from (select k from T group by k having count(distinct | (7)
+select count(*) from (select k from T intersect all select k from T wh | (10)
+select count(*) from (select k from T union select k from T) s | (7)
+select count(*) from T a join T b using (k) | (26)
+select count(*) from T a where not exists (select from T b where a.k = | (4)
+select count(*) from T where k = (select max(k) from T) | (1)
+select count(*) from T where k = (select min(k) from T) | (2)
+select count(*) from T where k in (select k from T where n = 1) | (3)
+select count(*), array_agg(c order by c) from (select count(*) c from  | (18,"{1,1,1,1,1,1,1,1,1,1,1,1,2,2,2,3,3,12}")
+select count(*), array_agg(c order by c) from (select count(*) c from  | (7,"{1,1,1,1,2,3,3}")
+select count(*), array_agg(c order by c) from (select count(distinct k | (18,"{1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,7}")
+select count(*), sum(c) from (select count(distinct k) c from T group  | (20,34)
+select count(distinct k), count(distinct k) filter (where n > 2), coun | (7,7,7,7)
+select greatest(count(*), 0) from T a, T b where a.k < b.k | (59)
+select sum(c) from (select count(distinct k) c from T group by g) s | (10)
+-- SELECT 23
+
+> select * from keys('t7')
+what:text | answer:text
+select array_agg(c order by n) from (select n, count(*) over (order by | ("{5/1/3,5/2/3,5/4/3,4/4/2,4/5/2,4/10/2,2/7/1,2/8/1,2/9/2,2/10/2,4/11/4,4/12/4}")
+select array_agg(c order by n) from (select n, count(*) over (partitio | ("{3,3,3,3,3,3,2,2,1,1,1,1}")
+select array_agg(c order by n) from (select n, rank() over (order by k | ("{3/6/0.42/1,3/6/0.42/1,3/6/0.42/1,8/3/0.83/2,8/3/0.83/2,8/3/0.83/2,1/7/0.17/1,1/7/0.17/1,12/1/1.00/2,7/4/0.58/2,6/5/0.50/1,11/2/0.92/2}")
+select array_agg(c order by n) from (select n, row_number() over (part | ("{1/0/1/3,2/1/1/3,3/2/1/3,1/0/4/3,2/4/4/3,3/5/4/3,1/0/7/2,2/7/7/2,1/0/9/1,1/0/10/1,1/0/11/1,1/0/12/1}")
+select array_agg(n order by k, n), array_agg(n order by k desc, n), st | ("{7,8,1,2,3,11,10,4,5,6,12,9}","{9,12,4,5,6,10,11,1,2,3,7,8}","0,1")
+select count(*) from (select distinct k from T) s | (7)
+select count(*) from (select distinct on (k) k, n from T order by k, n | (7)
+select count(*) from (select k from T except select k from T where n < | (6)
+select count(*) from (select k from T group by k having count(distinct | (6)
+select count(*) from (select k from T intersect all select k from T wh | (10)
+select count(*) from (select k from T union select k from T) s | (7)
+select count(*) from T a join T b using (k) | (25)
+select count(*) from T a where not exists (select from T b where a.k = | (4)
+select count(*) from T where k = (select max(k) from T) | (1)
+select count(*) from T where k = (select min(k) from T) | (2)
+select count(*) from T where k in (select k from T where n = 1) | (3)
+select count(*), array_agg(c order by c) from (select count(*) c from  | (18,"{1,1,1,1,1,1,1,1,1,1,1,1,2,2,2,3,3,12}")
+select count(*), array_agg(c order by c) from (select count(*) c from  | (7,"{1,1,1,1,2,3,3}")
+select count(*), array_agg(c order by c) from (select count(distinct k | (18,"{0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,6}")
+select count(*), sum(c) from (select count(distinct k) c from T group  | (20,30)
+select count(distinct k), count(distinct k) filter (where n > 2), coun | (6,6,7,7)
+select greatest(count(*), 0) from T a, T b where a.k < b.k | (48)
+select sum(c) from (select count(distinct k) c from T group by g) s | (9)
+-- SELECT 23
+
+> set enable_hashagg = off
+-- SET
+
+> set enable_hashjoin = off
+-- SET
+
+> select * from keys('t2')
+what:text | answer:text
+select array_agg(c order by n) from (select n, count(*) over (order by | ("{4/1/3,4/2/3,3/3/3,3/4/2,3/5/3,3/10/2,2/7/1,2/8/1,2/9/2,2/10/2,2/11/2,2/12/2}")
+select array_agg(c order by n) from (select n, count(*) over (partitio | ("{2,2,1,2,1,2,2,2,1,1,1,1}")
+select array_agg(c order by n) from (select n, rank() over (order by k | ("{3/8/0.33/1,3/8/0.33/1,5/7/0.42/1,8/4/0.75/2,10/3/0.83/2,8/4/0.75/2,1/9/0.17/1,1/9/0.17/1,12/1/1.00/2,7/5/0.58/2,6/6/0.50/1,11/2/0.92/2}")
+select array_agg(c order by n) from (select n, row_number() over (part | ("{1/0/1/2,2/1/1/2,1/0/3/1,1/0/4/2,1/0/5/1,2/4/4/2,1/0/7/2,2/7/7/2,1/0/9/1,1/0/10/1,1/0/11/1,1/0/12/1}")
+select array_agg(n order by k, n), array_agg(n order by k desc, n), st | ("{7,8,1,2,3,11,10,4,6,5,12,9}","{9,12,5,4,6,10,11,3,1,2,7,8}","0,1")
+select count(*) from (select distinct k from T) s | (9)
+select count(*) from (select distinct on (k) k, n from T order by k, n | (9)
+select count(*) from (select k from T except select k from T where n < | (8)
+select count(*) from (select k from T group by k having count(distinct | (8)
+select count(*) from (select k from T intersect all select k from T wh | (10)
+select count(*) from (select k from T union select k from T) s | (9)
+select count(*) from T a join T b using (k) | (17)
+select count(*) from T a where not exists (select from T b where a.k = | (6)
+select count(*) from T where k = (select max(k) from T) | (1)
+select count(*) from T where k = (select min(k) from T) | (2)
+select count(*) from T where k in (select k from T where n = 1) | (2)
+select count(*), array_agg(c order by c) from (select count(*) c from  | (21,"{1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,2,2,2,2,12}")
+select count(*), array_agg(c order by c) from (select count(*) c from  | (9,"{1,1,1,1,1,1,2,2,2}")
+select count(*), array_agg(c order by c) from (select count(distinct k | (21,"{0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,8}")
+select count(*), sum(c) from (select count(distinct k) c from T group  | (23,36)
+select count(distinct k), count(distinct k) filter (where n > 2), coun | (8,7,9,9)
+select greatest(count(*), 0) from T a, T b where a.k < b.k | (52)
+select sum(c) from (select count(distinct k) c from T group by g) s | (10)
+-- SELECT 23
+
+> select * from keys('t3')
+what:text | answer:text
+select array_agg(c order by n) from (select n, count(*) over (order by | ("{5/1/3,5/2/3,5/4/3,4/4/2,4/5/2,4/10/2,2/7/1,2/8/1,2/9/2,2/10/2,4/11/4,4/12/4}")
+select array_agg(c order by n) from (select n, count(*) over (partitio | ("{3,3,3,3,3,3,2,2,1,1,1,1}")
+select array_agg(c order by n) from (select n, rank() over (order by k | ("{3/6/0.42/1,3/6/0.42/1,3/6/0.42/1,8/3/0.83/2,8/3/0.83/2,8/3/0.83/2,1/7/0.17/1,1/7/0.17/1,12/1/1.00/2,7/4/0.58/2,6/5/0.50/1,11/2/0.92/2}")
+select array_agg(c order by n) from (select n, row_number() over (part | ("{1/0/1/3,2/1/1/3,3/2/1/3,1/0/4/3,2/4/4/3,3/5/4/3,1/0/7/2,2/7/7/2,1/0/9/1,1/0/10/1,1/0/11/1,1/0/12/1}")
+select array_agg(n order by k, n), array_agg(n order by k desc, n), st | ("{7,8,1,2,3,11,10,4,5,6,12,9}","{9,12,4,5,6,10,11,1,2,3,7,8}","0,1")
+select count(*) from (select distinct k from T) s | (7)
+select count(*) from (select distinct on (k) k, n from T order by k, n | (7)
+select count(*) from (select k from T except select k from T where n < | (6)
+select count(*) from (select k from T group by k having count(distinct | (6)
+select count(*) from (select k from T intersect all select k from T wh | (10)
+select count(*) from (select k from T union select k from T) s | (7)
+select count(*) from T a join T b using (k) | (25)
+select count(*) from T a where not exists (select from T b where a.k = | (4)
+select count(*) from T where k = (select max(k) from T) | (1)
+select count(*) from T where k = (select min(k) from T) | (2)
+select count(*) from T where k in (select k from T where n = 1) | (3)
+select count(*), array_agg(c order by c) from (select count(*) c from  | (18,"{1,1,1,1,1,1,1,1,1,1,1,1,2,2,2,3,3,12}")
+select count(*), array_agg(c order by c) from (select count(*) c from  | (7,"{1,1,1,1,2,3,3}")
+select count(*), array_agg(c order by c) from (select count(distinct k | (18,"{0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,6}")
+select count(*), sum(c) from (select count(distinct k) c from T group  | (20,30)
+select count(distinct k), count(distinct k) filter (where n > 2), coun | (6,6,7,7)
+select greatest(count(*), 0) from T a, T b where a.k < b.k | (48)
+select sum(c) from (select count(distinct k) c from T group by g) s | (9)
+-- SELECT 23
+
+> reset enable_hashagg
+-- RESET
+
+> reset enable_hashjoin
+-- RESET
+
+> create table big as select i n, i % 7 g, (array['a', 'a  ', 'A', 'b', 'B '])[1 + i % 5] || (i / 5 % 3000) || repeat(' ', i % 3) v from generate_series(1, 30000) i
+-- SELECT 30000
+
+> create table b2 as select n, g, v::bpchar collate "en-x-icu" k from big
+-- SELECT 30000
+
+> create table b3 as select n, g, v::bpchar collate nd k from big
+-- SELECT 30000
+
+> analyze b2
+-- ANALYZE
+
+> analyze b3
+-- ANALYZE
+
+> set work_mem = '64kB'
+-- SET
+
+> select count(distinct k), count(distinct (k, 1)) from b2
+count:int8 | count:int8
+15000 | 15000
+-- SELECT 1
+
+> select count(distinct k), count(distinct (k, 1)) from b3
+count:int8 | count:int8
+12000 | 12000
+-- SELECT 1
+
+> select count(*), sum(c) from (select count(*) over (partition by k) c from b2) s
+count:int8 | sum:numeric
+30000 | 60000
+-- SELECT 1
+
+> select sum(c), sum(r) from (select count(*) over (partition by k) c, dense_rank() over (order by k) r from b3) s
+sum:numeric | sum:numeric
+84000 | 171015000
+-- SELECT 1
+
+> select count(*), max(c) from (select count(*) c from b2 group by k) s
+count:int8 | max:int8
+15000 | 2
+-- SELECT 1
+
+> select count(*), max(c) from (select count(*) c from b3 group by k) s
+count:int8 | max:int8
+12000 | 4
+-- SELECT 1
+
+> select sum(c) from (select count(distinct k) c from b3 group by g) s
+sum:numeric
+30000
+-- SELECT 1
+
+> select count(*) from (select distinct k from b2) s
+count:int8
+15000
+-- SELECT 1
+
+> select count(*) from (select distinct k from b3) s
+count:int8
+12000
+-- SELECT 1
+
+> reset work_mem
+-- RESET
+
+> set min_parallel_table_scan_size = 0
+-- SET
+
+> set parallel_setup_cost = 0
+-- SET
+
+> set parallel_tuple_cost = 0
+-- SET
+
+> set max_parallel_workers_per_gather = 2
+-- SET
+
+> select count(distinct k) from b2
+count:int8
+15000
+-- SELECT 1
+
+> select count(distinct k) from b3
+count:int8
+12000
+-- SELECT 1
+
+> select count(*), max(c) from (select count(*) c from b3 group by k) s
+count:int8 | max:int8
+12000 | 4
+-- SELECT 1
+
+> select count(*) from (select distinct k from b2) s
+count:int8
+15000
+-- SELECT 1
+
+> select count(*) from (select distinct k from b3) s
+count:int8
+12000
+-- SELECT 1
+
+> select min(k) = max(k) from b3 where k < 'a1'
+?column?:bool
+f
+-- SELECT 1
+
+> select mode() within group (order by k) = 'a', rank('b') within group (order by k), dense_rank('b') within group (order by k), percentile_disc(0.5) within group (order by k) = 'ab' from t2
+?column?:bool | rank:int8 | dense_rank:int8 | ?column?:bool
+f | 8 | 6 | f
+-- SELECT 1
+
+> select mode() within group (order by k) = 'a', rank('b') within group (order by k), dense_rank('b') within group (order by k), percentile_disc(0.5) within group (order by k) = 'ab' from t3
+?column?:bool | rank:int8 | dense_rank:int8 | ?column?:bool
+t | 8 | 5 | f
+-- SELECT 1
+
+> select mode() within group (order by k) from t1
+mode:bpchar
+
+-- SELECT 1
+
+> select mode() within group (order by k) from t5
+mode:user
+("",1)
+-- SELECT 1
+
+> select mode() within group (order by v collate nd) from (values ('a'), ('b'), ('B'), ('á'), ('A')) x(v)
+mode:text
+a
+-- SELECT 1
+
+> select mode() within group (order by v) from (values (1.0), (1.00), (2), (2), (2.0)) x(v)
+mode:numeric
+2
+-- SELECT 1
+
+> select count(*) from t6 where (k, n) in (select k, 1 from t6)
+count:int8
+1
+-- SELECT 1
+
+> select count(*) from t6 where k <> all (select k from t6 where n in (1, 4))
+count:int8
+6
+-- SELECT 1
+
+> select count(*) from t4 where k in (select k from t4 where n = 1) or n = 99
+count:int8
+2
+-- SELECT 1
+
+> create table so (k bpchar collate "en-x-icu", a bpchar[] collate "en-x-icu", d bpchar collate nd, e bpchar[] collate nd)
+-- CREATE TABLE
+
+> insert into so select v, array[v], v, array[v] from (values ('a'::bpchar), ('A'), ('a  '), ('A '), ('a'), ('b'), ('a ')) x(v)
+-- INSERT 0 7
+
+> set enable_hashagg = off
+-- SET
+
+> select count(*) from (select distinct k from so) s
+count:int8
+3
+-- SELECT 1
+
+> select count(*) from (select distinct a from so) s
+count:int8
+3
+-- SELECT 1
+
+> select count(*) from (select distinct a, k from so) s
+count:int8
+3
+-- SELECT 1
+
+> select count(*) from (select distinct d from so) s
+count:int8
+2
+-- SELECT 1
+
+> select count(*) from (select distinct e from so) s
+count:int8
+2
+-- SELECT 1
+
+> select count(*) from (select distinct e, a from so) s
+count:int8
+3
+-- SELECT 1
+
+> select count(*) from (select distinct on (a) a, k from so order by a) s
+count:int8
+3
+-- SELECT 1
+
+> select count(*) from (select a from so group by a) s
+count:int8
+3
+-- SELECT 1
+
+> select count(distinct a), count(distinct e), count(distinct k) from so
+count:int8 | count:int8 | count:int8
+3 | 2 | 3
+-- SELECT 1
+
+> select count(*) from (select a from so union select a from so) s
+count:int8
+3
+-- SELECT 1
+
+> select count(*) from (select a from so intersect select a from so where k > 'a') s
+count:int8
+2
+-- SELECT 1
+
+> select array_agg(distinct length(k::text)) from (select distinct k from so order by k) s
+array_agg:int4[]
+{1}
+-- SELECT 1
+
+> reset enable_hashagg
+-- RESET
+
+> create table sg as select 1 + (n % 2) g, k, a, d, e, n from (select row_number() over () n, * from so) q
+-- SELECT 7
+
+> insert into sg select 3, v, array[v], v, array[v], 10 from (values ('x'::bpchar), (E'x\t'), ('x  '), ('X'), ('x ')) x(v)
+-- INSERT 0 5
+
+> analyze sg
+-- ANALYZE
+
+> select g, a::text, count(*) over () from (select distinct g, a from sg order by g desc) s
+g:int8 | a:text | count:int8
+3 | {"x	"} | 6
+3 | {X} | 6
+3 | {x} | 6
+2 | {a} | 6
+1 | {b} | 6
+1 | {A} | 6
+-- SELECT 6
+
+> select g, count(*) from (select distinct g, k from sg order by g desc) s group by g order by g
+g:int8 | count:int8
+1 | 2
+2 | 1
+3 | 3
+-- SELECT 3
+
+> select g, count(*) from (select distinct g, a, k from sg order by g desc) s group by g order by g
+g:int8 | count:int8
+1 | 2
+2 | 1
+3 | 3
+-- SELECT 3
+
+> select g, count(*) from (select distinct g, e from sg order by g desc) s group by g order by g
+g:int8 | count:int8
+1 | 2
+2 | 1
+3 | 2
+-- SELECT 3
+
+> select g, count(*) from (select distinct g, d from sg order by g) s group by g order by g
+g:int8 | count:int8
+1 | 2
+2 | 1
+3 | 2
+-- SELECT 3
+
+> select distinct g, e from sg order by g
+g:int8 | e:bpchar[]
+1 | {A}
+1 | {b}
+2 | {a}
+3 | {"x	"}
+3 | {x}
+-- SELECT 5
+
+> select distinct g, d from sg order by g
+g:int8 | d:bpchar
+1 | A
+1 | b
+2 | a
+3 | x	
+3 | x
+-- SELECT 5
+
+> select distinct g, e, d from sg order by g desc
+g:int8 | e:bpchar[] | d:bpchar
+3 | {"x	"} | x	
+3 | {x} | x
+2 | {a} | a
+1 | {A} | A
+1 | {b} | b
+-- SELECT 5
+
+> create table ix (k bpchar collate "en-x-icu", d bpchar collate nd, c char(6) collate "en-x-icu", n int)
+-- CREATE TABLE
+
+> insert into ix select 'k' || i % 400 || repeat(' ', i % 3), 'K' || i % 400 || repeat(' ', i % 3), 'c' || i % 400, i from generate_series(1, 3000) i
+-- INSERT 0 3000
+
+> create index ix_k on ix (k)
+-- CREATE INDEX
+
+> create index ix_d on ix (d)
+-- CREATE INDEX
+
+> create index ix_c on ix (c, n)
+-- CREATE INDEX
+
+> analyze ix
+-- ANALYZE
+
+> set enable_sort = off
+-- SET
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_bitmapscan = off
+-- SET
+
+> explain (costs off) select k from ix order by k limit 5
+QUERY PLAN:text
+Limit
+  ->  Index Only Scan using ix_k on ix
+-- EXPLAIN
+
+> explain (costs off) select d from ix order by d limit 5
+QUERY PLAN:text
+Limit
+  ->  Index Only Scan using ix_d on ix
+-- EXPLAIN
+
+> explain (costs off) select c, n from ix order by c, n limit 3
+QUERY PLAN:text
+Limit
+  ->  Index Only Scan using ix_c on ix
+-- EXPLAIN
+
+> explain (costs off) select max(k) from ix
+QUERY PLAN:text
+Result
+  InitPlan 1
+    ->  Limit
+          ->  Index Only Scan Backward using ix_k on ix
+                Index Cond: (k IS NOT NULL)
+-- EXPLAIN
+
+> explain (costs off) select min(d) from ix
+QUERY PLAN:text
+Result
+  InitPlan 1
+    ->  Limit
+          ->  Index Only Scan using ix_d on ix
+                Index Cond: (d IS NOT NULL)
+-- EXPLAIN
+
+> select rtrim(max(k)), rtrim(min(d)) from ix
+rtrim:text | rtrim:text
+k99 | K0
+-- SELECT 1
+
+> explain (costs off) select k, count(*) from ix group by k order by k
+QUERY PLAN:text
+GroupAggregate
+  Group Key: k
+  ->  Index Only Scan using ix_k on ix
+-- EXPLAIN
+
+> explain (costs off) select distinct k from ix
+QUERY PLAN:text
+Unique
+  ->  Index Only Scan using ix_k on ix
+-- EXPLAIN
+
+> explain (costs off) select count(*) over (partition by k) from ix limit 3
+QUERY PLAN:text
+Limit
+  ->  WindowAgg
+        Window: w1 AS (PARTITION BY k)
+        ->  Index Only Scan using ix_k on ix
+-- EXPLAIN
+
+> explain (costs off) select count(distinct k) from ix
+QUERY PLAN:text
+Aggregate
+  ->  Index Only Scan using ix_k on ix
+-- EXPLAIN
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_nestloop = off
+-- SET
+
+> select count(*) from ix a join ix b on a.k = b.k
+count:int8
+22600
+-- SELECT 1
+
+> select count(*) from ix a join ix b on a.d = b.d
+count:int8
+22600
+-- SELECT 1
+
+> select count(distinct k), count(distinct d), count(distinct c) from ix
+count:int8 | count:int8 | count:int8
+400 | 400 | 400
+-- SELECT 1
+
+> select sum(c), count(*) from (select count(*) over (partition by k) c from ix) s
+sum:numeric | count:int8
+22600 | 3000
+-- SELECT 1
+
+> reset all
+-- RESET
+

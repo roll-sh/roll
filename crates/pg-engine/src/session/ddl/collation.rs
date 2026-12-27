@@ -5,6 +5,7 @@ use super::rights::{Checked, Done};
 use crate::error::{Error, Result, code};
 use crate::session::{notice, warning};
 use crate::sql::binder::ast::{self, inner, names, with_pos};
+use crate::types::DataType;
 use crate::types::collation::{self as coll, CollationDef, icu};
 use pg_query::NodeEnum;
 use pg_query::protobuf as pb;
@@ -92,6 +93,22 @@ impl Ddl<'_, '_> {
         Ok(())
     }
 
+    /// `GetColumnDefCollation`: the collation of a column or an attribute of type `ty` declared over
+    /// `domain`: COLLATE's, else the domain's (None: the type's own).
+    pub(super) fn column_collation(&self, cd: &pb::ColumnDef, ty: &DataType, domain: Option<u32>) -> Result<Option<String>> {
+        let Some(cc) = &cd.coll_clause else {
+            return Ok(domain.and_then(|d| self.cat.domains.get(&d)).and_then(|d| d.collation.clone()));
+        };
+        let at = |e| with_pos(e, cc.location);
+        let cn = names(&cc.collname);
+        coll::resolve(&self.cat, self.search_path(), &cn).map_err(at)?.ok_or_else(|| at(coll::no_such_collation(&cn)))?;
+        if !ty.collatable() {
+            let msg = format!("collations are not supported by type {}", ty.display());
+            return Err(at(Error::new(code::DATATYPE_MISMATCH, msg)));
+        }
+        Ok(cn.last().cloned())
+    }
+
     /// A collation an ALTER / DROP / COMMENT names (None: missing, with `missing_ok`).
     pub(super) fn collation_object(
         &self,
@@ -100,7 +117,7 @@ impl Ddl<'_, '_> {
     ) -> Result<Option<CollationDef>> {
         if parts.len() > 1 {
             let schema = &parts[parts.len() - 2];
-            if self.cat.schema_by_name(schema).is_none() {
+            if self.cat.schema_unchecked(schema).is_none() {
                 if missing_ok {
                     return Ok(None);
                 }
@@ -110,7 +127,7 @@ impl Ddl<'_, '_> {
                 ));
             }
         }
-        match coll::resolve(&self.cat, self.search_path(), parts) {
+        match coll::resolve(&self.cat, self.search_path(), parts)? {
             Some(d) => Ok(Some(d)),
             None if missing_ok => Ok(None),
             None => Err(coll::no_such_collation(parts)),
@@ -149,12 +166,7 @@ impl Ddl<'_, '_> {
     pub(super) fn create_collation(&mut self, s: &pb::DefineStmt) -> Result<String> {
         const TAG: &str = "CREATE COLLATION";
         let parts = names(&s.defnames);
-        let (ns, name) = match parts.as_slice() {
-            [.., sc, n] => (self.cat.schema_oid(sc)?, n.clone()),
-            [n] => (self.creation_schema()?, n.clone()),
-            [] => return Err(crate::error::internal("collation name")),
-        };
-        self.require_schema_create(ns)?;
+        let (ns, name) = self.creation_target(&parts)?;
         let mut els: [Option<&pb::DefElem>; 8] = [None; 8];
         const KEYS: [&str; 8] = [
             "from",
@@ -203,7 +215,7 @@ impl Ddl<'_, '_> {
                 Some(NodeEnum::List(l)) => names(&l.items),
                 _ => vec![str_of(f)],
             };
-            let src = coll::resolve(&self.cat, self.search_path(), &src)
+            let src = coll::resolve(&self.cat, self.search_path(), &src)?
                 .ok_or_else(|| coll::no_such_collation(&src))?;
             if src.provider == 'd' {
                 return Err(Error::new(

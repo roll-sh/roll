@@ -852,8 +852,8 @@ pub fn delete(t: &Table, old: &[Value], ctx: &ExecCtx) -> Result<()> {
 /// TRUNCATE of these tables (those logged).
 pub fn truncate(tables: &[&Table], cascade: bool, restart_seqs: bool, ctx: &ExecCtx) -> Result<()> {
     // (TRUNCATE writes no rows: it takes its transaction id here, as heap_truncate's WAL
-    // record does.)
-    if ctx.sess.db.log.capture.load(std::sync::atomic::Ordering::SeqCst) && tables.iter().any(|t| logically_logged(t)) {
+    // record does. Without a slot too: one made before this commits then waits for it.)
+    if tables.iter().any(|t| logically_logged(t)) {
         ctx.txn.borrow_mut().xid();
     }
     if !capturing(ctx) {
@@ -1059,9 +1059,9 @@ pub fn rollback_prepared(db: &crate::txn::Database, txn: &crate::txn::Txn, write
 }
 
 /// A prepared transaction rebuilt after a restart logs its changes if it did before: its
-/// log, from its PREPARE record.
-pub fn recovered(db: &crate::txn::Database, txn: &mut crate::txn::Txn, gid: &str) -> Result<()> {
-    if txn.writes_in(PREFIX, PREFIX_END)?.is_empty() {
+/// log, from its PREPARE record. `unread`: what it logged isn't known, its PREPARE record tells.
+pub fn recovered(db: &crate::txn::Database, txn: &mut crate::txn::Txn, gid: &str, unread: bool) -> Result<()> {
+    if !unread && txn.writes_in(PREFIX, PREFIX_END)?.is_empty() {
         return Ok(());
     }
     let ts = db.store.visible_ts();
@@ -1071,6 +1071,9 @@ pub fn recovered(db: &crate::txn::Database, txn: &mut crate::txn::Txn, gid: &str
         if m.kind == Kind::Prepare && m.gid == gid {
             prepared = Some(Prepared { gid: m.gid.clone(), time: m.time, end_lsn: m.end_lsn });
         }
+    }
+    if unread && prepared.is_none() {
+        return Ok(());
     }
     let bytes = txn.writes_in(PREFIX, PREFIX_END)?.values().map(|v| record_size(v.as_ref().map_or(0, |b| b.len()))).sum();
     txn.log = Some(Box::new(TxnLog {

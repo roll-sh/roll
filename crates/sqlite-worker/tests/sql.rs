@@ -402,6 +402,47 @@ async fn a_database_that_may_not_grow() {
     }
 }
 
+/// While nothing may be written, what is there can be read, and a transaction that had begun to write goes on to its end.
+#[tokio::test]
+async fn a_database_that_may_not_be_written() {
+    let db = open(|_| {}).await;
+    let (mut c, mut reads, mut other) = (db.connect().await.unwrap(), db.connect().await.unwrap(), db.connect().await.unwrap());
+    c.sequence("CREATE TABLE t(n INTEGER); CREATE TABLE u(n); INSERT INTO t VALUES (1)".into(), BOUNDS).await.unwrap();
+    c.sequence("BEGIN; INSERT INTO t VALUES (2)".into(), BOUNDS).await.unwrap();
+    run(&mut reads, "BEGIN").await.unwrap();
+    assert_eq!(one(&mut reads, "SELECT count(*) FROM t").await, int(1));
+    for _ in 0..2 {
+        // (It answers before the other one, too.)
+        db.may_grow(false);
+        db.may_write(false);
+    }
+    run(&mut c, "INSERT INTO t VALUES (3)").await.unwrap();
+    run(&mut c, "COMMIT").await.unwrap();
+    let refused = |e: SqlError| assert!(code_name(e.code) == "SQLITE_READONLY" && e.message.starts_with("this account's databases store too much"), "{e:?}");
+    for c in [&mut c, &mut other, &mut db.connect().await.unwrap()] {
+        for sql in [
+            "INSERT INTO t VALUES (4)", "UPDATE t SET n = 5", "DELETE FROM t", "DROP TABLE u", "CREATE TABLE v(n)", "VACUUM", "BEGIN IMMEDIATE", "PRAGMA user_version = 3",
+            "INSERT INTO t SELECT randomblob(1000000)",
+        ] {
+            refused(run(c, sql).await.expect_err(sql));
+        }
+        assert_eq!(one(c, "SELECT group_concat(n) FROM t").await, text("1,2,3"));
+        run(c, "CREATE TEMP TABLE mine(n)").await.unwrap();
+    }
+    match db.rewrite().await.err() {
+        Some(Error::Sql(e)) => refused(e),
+        e => panic!("an import: {e:?}"),
+    }
+    // One that only read can't begin to write, and reads on.
+    refused(run(&mut reads, "DELETE FROM u").await.unwrap_err());
+    assert_eq!(one(&mut reads, "SELECT count(*) FROM t").await, int(1));
+    run(&mut reads, "COMMIT").await.unwrap();
+    db.may_write(true);
+    run(&mut other, "DELETE FROM t WHERE n = 1").await.unwrap();
+    assert_eq!(one(&mut c, "SELECT group_concat(n) FROM t").await, text("2,3"));
+    run(&mut reads, "DROP TABLE u").await.unwrap();
+}
+
 /// Once a database is closed nothing is answered from it, also on a connection that was open: it may be another one's data now.
 #[tokio::test]
 async fn a_closed_database_answers_nobody() {

@@ -221,3 +221,122 @@ pub async fn start(args: &StorageOpts, home: &Path, storage: &StorageConfig, clu
     info!(s3 = %args.s3, api = %args.storage_api, url = api_url, storage = %backend.describe(), single, "storage (S3 API and developer API) listening");
     Ok(Storage { node, listeners: Some((listener, api_listener)) })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use roll_cluster::{Cluster, ClusterConfig, Memory, MemoryStore};
+    use serde_json::{Value, json};
+    use std::time::{Duration, Instant};
+
+    const OPERATOR: &str = "operator-token-0123456789abcdef-0123";
+    const ADMIN: &str = "rls_root";
+
+    /// One admin, signed in.
+    struct Root;
+
+    impl roll_auth::Sessions for Root {
+        fn cookie(&self) -> &str {
+            "roll_session"
+        }
+        fn resolve<'a>(&'a self, token: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::Session>, String>> {
+            let p = (token == ADMIN).then(|| roll_auth::Session::Full(roll_auth::SignedIn { user: "usr_root".into(), handle: "root".into(), admin: true, code_owner: None, fresh_until: i64::MAX, session: "ses_1".into() }));
+            Box::pin(async move { Ok(p) })
+        }
+    }
+
+    struct Node {
+        id: &'static str,
+        cluster: Arc<Cluster>,
+        storage: Arc<StorageNode>,
+        url: String,
+    }
+
+    /// A node as rolld makes it: storage's control plane and the routes nodes forward to, behind the
+    /// gate, on one metadata log and one set of rules.
+    async fn node(leases: &MemoryStore, id: &'static str, backend: Arc<dyn s3_store::Backend>, access: Arc<roll_access::Access>, dir: &Path) -> Node {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (l, u) = (leases.clone(), url.clone());
+        let cluster = tokio::task::spawn_blocking(move || Cluster::join(Box::new(Memory::new(l)), ClusterConfig::for_tests(id, u, "0123456789abcdef0123")).unwrap()).await.unwrap();
+        let mut cfg = s3_store::StoreConfig::new(dir.join(id)).manual();
+        cfg.node = id.into();
+        cfg.commit_ms = 2;
+        let mut ncfg = NodeConfig::new(cfg);
+        ncfg.follow_every = Duration::from_millis(50);
+        let spool = dir.to_path_buf();
+        let open: s3_server::cluster::Open = Arc::new(move |store: Arc<s3_store::Store>| {
+            let spool_dir = spool.clone();
+            Box::pin(async move {
+                let control = s3_control::Control::new(store.clone(), s3_control::ControlConfig::local("http://127.0.0.1:1")).await?;
+                let server = s3_server::Server::new(store, s3_server::Config { spool_dir, ..Default::default() });
+                control.set_server(server.clone());
+                Ok(Services { s3: s3_server::router(server), api: None, control: Some(s3_control::api::router(control)) })
+            })
+        });
+        let storage = StorageNode::start(cluster.clone(), backend, ncfg, open).await.unwrap();
+        let rules = vec![roll_auth::Rule { route: "/internal", access: roll_auth::Access::Product("signed hops") }];
+        let gate = roll_auth::Gate::with_sessions(Some(roll_auth::AdminToken::new(OPERATOR).unwrap()), rules, Arc::new(Root), roll_auth::Origins::Local, "http://localhost:3000");
+        gate.set_authorizer(Arc::new(roll_access::evaluate::Evaluator(access.clone())));
+        let app = storage.control_routes().merge(storage.internal_routes()).merge(roll_access::api::router(access)).layer(axum::middleware::from_fn_with_state(gate, roll_auth::check)).merge(cluster.router());
+        tokio::spawn(async move { axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap() });
+        Node { id, cluster, storage, url }
+    }
+
+    impl Node {
+        async fn call(&self, admin: bool, method: reqwest::Method, path: &str, body: Value) -> (u16, Value) {
+            let http = reqwest::Client::builder().no_proxy().build().unwrap();
+            let req = http.request(method, format!("{}{path}", self.url)).json(&body);
+            let req = match admin {
+                true => req.header("cookie", format!("roll_session={ADMIN}")).header("x-roll-csrf", roll_auth::csrf_token(ADMIN)),
+                false => req.bearer_auth(OPERATOR),
+            };
+            let resp = req.send().await.unwrap();
+            (resp.status().as_u16(), resp.json().await.unwrap_or(Value::Null))
+        }
+    }
+
+    /// What the policy keeps from everyone, an admin included, holds for the bucket a setting sends
+    /// into on whichever node the admin comes in.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_guardrail_on_the_second_bucket_holds_on_every_node() {
+        use reqwest::Method;
+        let dir = tempfile::tempdir().unwrap();
+        let backend = s3_store::test_backend("rolld-second-bucket").await;
+        let db = code_sql::Db::open_sqlite(&dir.path().join("access.db"), code_sql::SqliteOptions { readers: 1, cache_kib: 2048 }).unwrap();
+        let access = roll_access::Access::with_db(db, roll_access::Config::default(), roll_access::Resolvers::default()).unwrap();
+        let leases = MemoryStore::new();
+        let mut nodes = Vec::new();
+        for id in ["a", "b"] {
+            nodes.push(node(&leases, id, backend.clone(), access.clone(), dir.path()).await);
+        }
+        // Settled: the metadata is where placement wants it, so it doesn't move during the test.
+        let until = Instant::now() + Duration::from_secs(20);
+        let (owner, away) = loop {
+            let at = nodes.iter().position(|n| n.storage.status().owner);
+            if let Some(i) = at
+                && nodes.iter().all(|n| n.cluster.nodes().len() == 2 && n.cluster.preferred(s3_server::cluster::KEY).is_some_and(|p| p.id == nodes[i].id))
+            {
+                break (&nodes[i], &nodes[1 - i]);
+            }
+            assert!(Instant::now() < until, "nobody owns the metadata");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        for b in ["logs", "media", "copies"] {
+            assert_eq!(away.call(false, Method::POST, "/v1/storage/buckets", json!({ "name": b })).await.0, 200);
+            assert_eq!(away.call(false, Method::PATCH, &format!("/v1/storage/buckets/{b}"), json!({ "versioning": "Enabled" })).await.0, 200);
+        }
+        let never = json!({ "never": [{ "product": "storage", "resources": [{ "id": "media" }], "actions": ["admin"] }] });
+        assert_eq!(away.call(false, Method::PUT, "/v1/access/policy", never).await.0, 200);
+        let to = |b: &str| json!({ "replication": { "rules": [{ "destination": b }] } });
+        for n in [away, owner] {
+            let (s, v) = n.call(true, Method::PATCH, "/v1/storage/buckets/logs", to("media")).await;
+            assert_eq!(s, 400, "node {}: {v}", n.id);
+            assert!(v["error"].as_str().unwrap().contains("you aren't allowed it"), "node {}: {v}", n.id);
+            let (s, v) = n.call(true, Method::PATCH, "/v1/storage/buckets/logs", to("copies")).await;
+            assert_eq!(s, 200, "node {}: {v}", n.id);
+        }
+        assert_eq!(away.call(false, Method::PATCH, "/v1/storage/buckets/logs", to("media")).await.0, 200, "the operator's own token");
+    }
+}

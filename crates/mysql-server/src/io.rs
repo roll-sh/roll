@@ -22,6 +22,19 @@ pub type Io = Box<dyn Stream>;
 
 /// How much is read at once while a session is awake.
 const READ: usize = 16 << 10;
+/// Every awake connection has room for one read, uncounted.
+const FREE: usize = READ + 4096;
+/// Who has sent so much of a packet means it: less fits what every connection may have.
+const MEANT: usize = READ / 2;
+/// A place for a whole packet is held so long at most, and for so long without a byte.
+const HURRY: Duration = Duration::from_secs(1);
+const SILENT: Duration = Duration::from_millis(300);
+/// After this long without a byte it is for nothing any more, until another comes.
+const STOPPED: Duration = Duration::from_secs(2);
+/// A client that sends nothing for so long in the middle of a packet is gone: `net_read_timeout`, unless it's set.
+pub(crate) const QUIET: Duration = Duration::from_secs(30);
+/// A command has longer to arrive by the time its bytes take at so many a second.
+const STEADY: f64 = 16384.0;
 /// Buffers larger than this aren't kept from one command to the next.
 const KEEP: usize = 64 << 10;
 /// How often it's looked whether a client that takes nothing of its answer is still there.
@@ -56,12 +69,12 @@ pub(crate) struct Input {
     /// The size of the buffer that `raw` is a part of, and of that `plain` is: what was taken from
     /// their fronts is there until all of it goes.
     whole: [usize; 2],
-    /// The command that is read had its turn among its database's large ones ([`Input::turn`]), and its place
-    /// there until it is over.
-    turned: bool,
-    place: Option<Hold>,
-    /// Counted for the packet that comes, before it's here: what was let in finds its room.
-    promised: usize,
+    /// The place of the command that is read among its database's large ones ([`Input::turn`]), until it is over.
+    place: Option<Box<Hold>>,
+    /// The place is for all of it, until then. After that it is for what has arrived.
+    lapses: Option<Instant>,
+    /// How long the client may send nothing in the middle of a packet.
+    pub quiet: Duration,
     /// What came that the database wasn't told of ([`crate::engine::Session::traffic`]).
     pub came: u64,
 }
@@ -75,6 +88,7 @@ impl Input {
     /// Read what is there. `false`: the client has left. `small`: with no buffer worth speaking of,
     /// for a connection that may wait for days.
     pub async fn more(&mut self, small: bool) -> Result<bool, Broken> {
+        let size = self.larger();
         let into = if self.compression.is_some() { &mut self.raw } else { &mut self.plain };
         let n = if small {
             let mut few = [0; 32];
@@ -84,20 +98,10 @@ impl Input {
             }
             n
         } else {
-            // (Growing doubles it: a small command that comes in pieces shouldn't.)
-            let free = into.capacity() - into.len();
-            if free < READ / 4 {
-                // The last time only by what is missing of the packet: whoever has it has all of its buffer.
-                let missing = into.get(..4).filter(|_| self.compression.is_none()).map(|h| (4 + length(h)).saturating_sub(into.len()));
-                match missing.filter(|m| *m > 0 && *m <= into.capacity() + READ) {
-                    Some(m) if m <= free => {}
-                    Some(m) if into.capacity() > KEEP => {
-                        let mut exact = BytesMut::with_capacity(into.len() + m);
-                        exact.extend_from_slice(into);
-                        *into = exact;
-                    }
-                    _ => into.reserve(READ),
-                }
+            if let Some(size) = size {
+                let mut larger = BytesMut::with_capacity(size);
+                larger.extend_from_slice(into);
+                *into = larger;
             }
             self.r.read_buf(into).await
         };
@@ -118,12 +122,50 @@ impl Input {
         }
     }
 
+    /// The size of the buffer that the next read needs, if it isn't the one that is there.
+    fn larger(&self) -> Option<usize> {
+        let (into, header) = if self.compression.is_some() { (&self.raw, 7) } else { (&self.plain, 4) };
+        let (len, size) = (into.len(), into.capacity());
+        let missing = into.get(..4).map(|h| (header + length(h)).saturating_sub(len)).filter(|m| *m > 0);
+        match missing {
+            // (A small command that comes in pieces shouldn't make it larger.)
+            _ if size - len >= READ / 4 => None,
+            Some(m) if m <= size - len => None,
+            // The last time only by what is missing: whoever has the packet has all of its buffer.
+            Some(m) if size > KEEP && m <= size + READ => Some(len + m),
+            _ => Some((2 * size).max(len + READ)),
+        }
+    }
+
+    fn all(&self) -> usize {
+        self.raw.capacity() + self.plain.capacity() + self.packets.held() + self.taken + self.runs
+    }
+
     /// Count the buffers and `more`, unless they are small: every connection may have small ones.
     fn count(&mut self, more: usize) -> Result<(), Broken> {
-        let n = self.raw.capacity() + self.plain.capacity() + self.packets.held() + self.taken + self.runs + more;
-        let n = n.max(self.promised);
-        // Every awake connection has room for one read.
-        self.share.as_mut().map_or(Ok(()), |s| s.set(if n <= READ + 4096 { 0 } else { n })).map_err(Broken::Full)
+        let n = self.all() + more;
+        self.share.as_mut().map_or(Ok(()), |s| s.set(if n <= FREE { 0 } else { n })).map_err(Broken::Full)
+    }
+
+    /// Wait until there is room for `more`: so nothing is counted that isn't there, or about to be.
+    async fn room(&mut self, more: usize, patience: Option<Duration>) -> Result<(), Broken> {
+        let n = self.all() + more;
+        match (patience, &mut self.share) {
+            (Some(patience), Some(share)) if n > FREE => share.wait(n, Instant::now() + patience).await.map_err(Broken::Full),
+            _ => Ok(()),
+        }
+    }
+
+    /// Bytes of the command that are here.
+    fn arrived(&self) -> usize {
+        self.raw.len() + self.plain.len() + self.packets.held()
+    }
+
+    /// How long the packet is that comes, once its sender has sent more of it than a header: those cost nothing.
+    fn coming(&self) -> Option<usize> {
+        let by_header = |b: &BytesMut| b.get(..4).filter(|_| b.len() >= MEANT).map(length);
+        let frame = self.compression.and_then(|_| compress::next_size(&self.raw).or_else(|| by_header(&self.raw)));
+        by_header(&self.plain).max(frame).filter(|n| *n > KEEP)
     }
 
     /// Whether something was read that nobody has taken.
@@ -131,24 +173,54 @@ impl Input {
         !self.plain.is_empty() || !self.raw.is_empty()
     }
 
-    /// A large command isn't read on until it is its turn, and there is room for all of it. The packets of a
-    /// database's statements together have a quarter of its memory, so that the rest comes free again for what
-    /// their statements work with: else each of many held its packet and waited for the others'. One that is larger
-    /// goes alone. After `patience` it goes on without a place, if there is room: those before it may be waiting for
-    /// something else than memory.
-    async fn turn(&mut self, n: usize, patience: Option<Duration>) -> Result<(), Broken> {
-        let (Some(patience), Some(share), false, true) = (patience, &mut self.share, self.turned, n > KEEP) else { return Ok(()) };
-        self.turned = true;
-        let until = Instant::now() + patience;
+    /// A large command isn't read on until it is its turn. The packets of a database's statements together have a
+    /// quarter of its memory, so that the rest comes free again for what their statements work with: else each of
+    /// many held its packet and waited for the others'. One that is larger goes alone. After `patience` it goes on
+    /// all the same: those before it may be waiting for something else than memory.
+    async fn turn(&mut self, patience: Option<Duration>) {
+        let (Some(patience), Some(share), None, Some(n)) = (patience, &self.share, &self.place, self.coming()) else { return };
         // One this long goes on in the next packet, and nobody knows how far.
-        self.place = share.turn(if n < MAX_PAYLOAD { n } else { usize::MAX }, until).await;
-        share.wait(n + READ, until).await.map_err(Broken::Full)?;
-        self.promised = n + READ;
-        Ok(())
+        let place = share.turn(if n < MAX_PAYLOAD { n } else { usize::MAX }, Instant::now() + patience).await;
+        self.lapses = (place.size() > 0).then(|| Instant::now() + HURRY);
+        self.place = Some(Box::new(place));
     }
 
-    /// The next payload, of at most `max` bytes, whole by `until`. `patience`: for a command, how long it may wait
-    /// for its [`Input::turn`], which `until` doesn't count.
+    /// The place is for `n` bytes at least, which are here.
+    fn has(&mut self, n: usize) {
+        if let (None, Some(place)) = (self.lapses, &mut self.place) {
+            place.must_grow(n.saturating_sub(place.size()));
+        }
+    }
+
+    /// Read what is there, by `until`. A client that stops, or is slow, doesn't keep a place for what it hasn't
+    /// sent: the others would wait for its line. One that says nothing more keeps none, and is given up after `quiet`.
+    async fn read(&mut self, until: Instant) -> Result<bool, Broken> {
+        let began = Instant::now();
+        let until = if self.arrived() > 0 { until.min(began + self.quiet) } else { until };
+        loop {
+            let next = match (self.lapses, &self.place) {
+                (Some(at), _) => at.min(began + SILENT),
+                (None, Some(place)) if place.size() > 0 => began + STOPPED,
+                _ => until,
+            };
+            let read = tokio::time::timeout_at(next.min(until), self.more(false)).await;
+            if read.is_err() && Instant::now() >= until {
+                return Err(Broken::Gone);
+            }
+            let keeps = if read.is_err() && self.lapses.is_none() { 0 } else { self.arrived() };
+            if self.lapses.is_none_or(|at| read.is_err() || Instant::now() >= at) {
+                self.lapses = None;
+                self.place.iter_mut().for_each(|p| p.shrink_to(keeps));
+            }
+            if let Ok(read) = read {
+                self.has(keeps);
+                return read;
+            }
+        }
+    }
+
+    /// The next payload, of at most `max` bytes, whole by `until`, or later if it is long and comes steadily.
+    /// `patience`: for a command, how long it may wait for its [`Input::turn`] and for room, which doesn't count.
     pub async fn recv(&mut self, max: usize, mut until: Instant, patience: Option<Duration>) -> Result<Bytes, Broken> {
         loop {
             if self.compression.is_some()
@@ -162,6 +234,7 @@ impl Input {
             // For a moment the parts of a payload over 16 MB are there twice.
             let larger = self.packets.larger(&self.plain);
             if larger > 0 {
+                self.room(larger, patience).await?;
                 self.count(larger)?;
             }
             if let Some(mut payload) = self.packets.next(&mut self.plain, max).map_err(Broken::Protocol)? {
@@ -175,6 +248,8 @@ impl Input {
                 }
                 self.tidy();
                 self.taken = size;
+                self.lapses = None;
+                self.has(size);
                 // It is here already, and what held it was counted.
                 let _ = self.count(0);
                 return Ok(payload);
@@ -182,22 +257,27 @@ impl Input {
             // The buffer of a packet that was one of several would be filled again otherwise, all 16 MB of it.
             self.tidy();
             let began = Instant::now();
-            if let Some(n) = self.plain.get(..4).map(length) {
-                self.turn(n, patience).await?;
-            }
+            self.turn(patience).await;
             if let Some(algorithm) = self.compression {
                 if let Some(size) = compress::next_size(&self.raw) {
-                    self.turn(size, patience).await?;
+                    self.room(size, patience).await?;
                     self.count(size)?;
                 }
                 if compress::decode(algorithm, &mut self.frames, &mut self.raw, &mut self.plain).map_err(Broken::Protocol)? {
                     continue;
                 }
             }
+            if let Some(size) = self.larger() {
+                let into = if self.compression.is_some() { &self.raw } else { &self.plain };
+                self.room(size - into.capacity(), patience).await?;
+            }
             until += began.elapsed();
-            if !tokio::time::timeout_at(until, self.more(false)).await.map_err(|_| Broken::Gone)?? {
+            let came = self.came;
+            if !self.read(until).await? {
                 return Err(Broken::Gone);
             }
+            // A thin line is no reason to give up, as long as something comes steadily.
+            until += Duration::from_secs_f64((self.came - came) as f64 / STEADY);
         }
     }
 
@@ -210,8 +290,8 @@ impl Input {
     /// A new command begins: numbers start again. (Not the frames', if it came in the last one's frame.)
     pub fn restart(&mut self) {
         self.packets.seq = 0;
-        (self.taken, self.runs, self.promised) = (0, 0, 0);
-        (self.turned, self.place) = (false, None);
+        (self.taken, self.runs) = (0, 0);
+        (self.place, self.lapses) = (None, None);
         if self.plain.is_empty() {
             self.frames = 0;
         }
@@ -224,7 +304,10 @@ pub(crate) struct Output {
     pub packets: Writer,
     pub frames: u8,
     pub compression: Option<Algorithm>,
+    /// What was collected, as frames, until all of them went.
     framed: Vec<u8>,
+    /// So much went of what is going: of `framed`, or of `packets` without compression.
+    sent: usize,
     /// A client that takes nothing for this long is gone.
     pub patience: Duration,
     /// Whether it is.
@@ -247,35 +330,42 @@ pub(crate) struct Output {
 }
 
 impl Output {
-    /// Send everything collected.
+    /// Send everything collected. A statement that is stopped drops this wherever it waits for the client: what went
+    /// by then is kept count of with each write, and the next flush goes on from there.
     pub async fn flush(&mut self) -> Result<(), crate::Gone> {
         if self.gone || self.lost {
             return Err(crate::Gone);
         }
-        if !self.packets.out.is_empty() && !self.is_ours() {
+        if !(self.packets.out.is_empty() && self.framed.is_empty()) && !self.is_ours() {
             return Err(crate::Gone);
         }
-        let mut data = &self.packets.out[..];
-        if let Some(algorithm) = self.compression {
-            self.framed.clear();
-            compress::encode(algorithm, &mut self.frames, data, &mut self.framed);
-            data = &self.framed;
+        loop {
+            // Frames have numbers: they are made once, and all of them go before the next.
+            if let Some(algorithm) = self.compression && self.framed.is_empty() {
+                compress::encode(algorithm, &mut self.frames, &self.packets.out, &mut self.framed);
+                self.packets.out.clear();
+            }
+            let data = if self.compression.is_some() { &mut self.framed } else { &mut self.packets.out };
+            while self.sent < data.len() {
+                let Some(n @ 1..) = taken(self.w.write(&data[self.sent..]), &self.close, self.patience, &self.link).await else {
+                    self.gone = true;
+                    return Err(crate::Gone);
+                };
+                self.sent += n;
+                self.went += n as u64;
+            }
+            data.clear();
+            self.sent = 0;
+            if self.packets.out.is_empty() {
+                break;
+            }
         }
-        while !data.is_empty() {
-            let Some(sent @ 1..) = taken(self.w.write(data), &self.close, self.patience, &self.link).await else {
-                self.gone = true;
-                return Err(crate::Gone);
-            };
-            self.went += sent as u64;
-            data = &data[sent..];
-        }
+        self.unsent = self.packets.seq;
         // (TLS has taken the last tens of kilobytes of it, and they may still be here.)
         if taken(self.w.flush(), &self.close, self.patience, &self.link).await.is_none() {
             self.gone = true;
             return Err(crate::Gone);
         }
-        self.packets.out.clear();
-        self.unsent = self.packets.seq;
         for b in [&mut self.packets.out, &mut self.framed] {
             if b.capacity() > LARGE {
                 *b = Vec::new();
@@ -285,11 +375,24 @@ impl Output {
         Ok(())
     }
 
+    /// Where the next packet begins, and its number.
+    pub fn end(&self) -> (usize, u8) {
+        (self.packets.out.len(), self.packets.seq)
+    }
+
+    /// Take back what was collected since the [`Output::end`] was `end`. What has begun to go stays.
+    pub fn cut(&mut self, (at, seq): (usize, u8)) {
+        if (self.sent..=self.packets.out.len()).contains(&at) {
+            self.packets.out.truncate(at);
+            self.packets.seq = seq;
+        }
+    }
+
     /// Count what waits to be sent.
     pub fn count(&mut self) -> Result<(), Full> {
         let n = self.packets.out.capacity().max(self.packets.out.len());
         // Compressed, it is there twice.
-        let n = if self.compression.is_some() { 2 * n } else { n };
+        let n = if self.compression.is_some() { n + n.max(self.framed.len()) } else { n };
         self.share.as_mut().map_or(Ok(()), |s| s.set(if n + self.beside <= LARGE { 0 } else { n + self.beside }))
     }
 
@@ -308,8 +411,12 @@ impl Output {
     }
 
     /// Whether the database was lost before all of an answer was sent. What is left of it is taken back:
-    /// an error may follow in its place.
+    /// an error may follow in its place. But not in the middle of a packet: then nothing more goes.
     pub fn take_lost(&mut self) -> bool {
+        if self.lost && (self.sent > 0 || !self.framed.is_empty()) {
+            self.gone = true;
+            return false;
+        }
         if self.lost {
             self.packets.out.clear();
             self.packets.seq = self.unsent;
@@ -348,8 +455,8 @@ impl Wire {
     pub fn new(io: Io, close: CancellationToken) -> Wire {
         let (r, w) = tokio::io::split(io);
         Wire {
-            input: Mutex::new(Input { r, raw: BytesMut::new(), plain: BytesMut::new(), packets: Packets::default(), frames: 0, compression: None, share: None, taken: 0, runs: 0, whole: [0; 2], turned: false, place: None, promised: 0, came: 0 }),
-            output: Output { w, packets: Writer::default(), frames: 0, compression: None, framed: Vec::new(), patience: Duration::from_secs(60), link: Link::default(), close, gone: false, share: None, tenure: None, lost: false, unsent: 0, beside: 0, went: 0 },
+            input: Mutex::new(Input { r, raw: BytesMut::new(), plain: BytesMut::new(), packets: Packets::default(), frames: 0, compression: None, share: None, taken: 0, runs: 0, whole: [0; 2], place: None, lapses: None, quiet: QUIET, came: 0 }),
+            output: Output { w, packets: Writer::default(), frames: 0, compression: None, framed: Vec::new(), sent: 0, patience: Duration::from_secs(60), link: Link::default(), close, gone: false, share: None, tenure: None, lost: false, unsent: 0, beside: 0, went: 0 },
         }
     }
 
@@ -416,4 +523,48 @@ impl Wire {
 pub(crate) struct Unread {
     pub raw: BytesMut,
     pub plain: BytesMut,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::future::BoxFuture;
+    use std::sync::Arc;
+
+    struct Gone;
+
+    impl Tenure for Gone {
+        fn ending(&self) -> BoxFuture<'static, ()> {
+            Box::pin(std::future::pending())
+        }
+
+        fn holds(&self) -> bool {
+            false
+        }
+    }
+
+    /// A database is lost while an answer is on its way: an error follows what went, but not half a packet.
+    #[tokio::test]
+    async fn no_error_follows_half_a_packet() {
+        for (compression, room, follows) in [(None, 3000, true), (None, 10, false), (Some(Algorithm::Zlib), 10, false)] {
+            let (mut client, server) = tokio::io::duplex(room);
+            let mut wire = Wire::new(Box::new(server), CancellationToken::new());
+            wire.compress(compression);
+            let output = &mut wire.output;
+            output.packets.packet(|o| o.extend_from_slice(b"some that isn't sent in one piece"));
+            let went = tokio::time::timeout(Duration::from_millis(20), output.flush()).await.is_ok();
+            assert_eq!(went, follows);
+            output.packets.packet(|o| o.extend_from_slice(b"more"));
+            let tenure: Arc<dyn Tenure> = Arc::new(Gone);
+            output.tenure = Some(Arc::downgrade(&tenure));
+            assert!(output.flush().await.is_err() && !output.is_ours());
+            assert_eq!(output.take_lost(), follows);
+            output.packets.packet(|o| o.extend_from_slice(b"an error"));
+            assert_eq!(output.flush().await.is_ok(), follows);
+            drop(wire);
+            let mut got = Vec::new();
+            client.read_to_end(&mut got).await.unwrap();
+            assert!(if follows { got.ends_with(b"\x08\0\0\x01an error") && !got.ends_with(b"morean error") } else { got.len() == room }, "{got:?}");
+        }
+    }
 }

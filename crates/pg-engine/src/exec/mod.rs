@@ -3,6 +3,7 @@
 pub mod agg;
 pub mod derive;
 pub mod dml;
+pub mod epq;
 pub mod extsort;
 pub mod fasthash;
 pub mod fastsort;
@@ -17,6 +18,7 @@ pub mod nearest;
 pub mod need;
 pub mod parallel_part;
 mod heaporder;
+mod kept;
 pub mod parscan;
 pub mod partial;
 pub mod planref;
@@ -690,6 +692,10 @@ pub struct ExecCtx<'a> {
     /// The role whose USAGE privileges `search_path` was filtered by.
     path_role: u32,
     outer: RefCell<Vec<Rc<Row>>>,
+    /// The plan running now runs for one outer row after another (`kept`).
+    reruns: std::cell::Cell<bool>,
+    /// The rows of `outer` some of whose values are a row's further out (`kept::Passed`).
+    passed: RefCell<Vec<(Rc<Row>, Rc<kept::Passed>)>>,
     case_vals: RefCell<Vec<Value>>,
     subq_cache: RefCell<HashMap<usize, Rc<Vec<Row>>>>,
     /// STABLE calls a scan's run-time keys ran as it bound them (`bind_call`), by subquery id:
@@ -713,6 +719,8 @@ pub struct ExecCtx<'a> {
     /// Initplans reading the enclosing queries' rows: the rows of each with the outer rows
     /// they were made for (`outer`'s, kept alive so they are told apart by address).
     enclosing_cache: RefCell<HashMap<usize, (Vec<Rc<Row>>, Rc<Vec<Row>>)>>,
+    /// Likewise the calls in conditions that no row changes (`FnShow::gates`).
+    gate_cache: RefCell<Gates>,
     /// What correlated SubPlans keep between their runs in the statement (`Subplans`),
     /// made by the first one: a statement without one sets one pointer, not two maps.
     subplans: SubplansBox,
@@ -836,39 +844,28 @@ pub struct ExecCtx<'a> {
     pub bound_trees: RefCell<Vec<crate::sql::paths::BoundTree>>,
 }
 
-/// Drop from `path` the schemas the current role may not use: name lookups skip them
-/// (recomputeNamespacePath's ACL_USAGE check); temporary schemas stay.
-fn usable_path(catalog: &Catalog, sess: &SessionState, path: &mut crate::catalog::names::SearchPath) -> u32 {
+/// The path the current role looks names up through, and that role: `raw` less the schemas it may not use.
+pub(crate) fn usable_path(
+    catalog: &Catalog,
+    sess: &SessionState,
+    raw: &crate::catalog::names::RawPath,
+) -> (crate::catalog::names::SearchPath, u32) {
+    use crate::catalog::names::SearchPath;
     let me = sess.current_role(catalog);
     if catalog.is_superuser(me) {
-        return me;
+        return (SearchPath::of_role(raw, catalog, me, me), me);
     }
     let db_owner = sess.db_owner(catalog);
     // (Worked out once per catalog version, role and path: every statement filters it.)
     if let Some((v, r, o, from, to)) = &*sess.usable_path_memo.borrow()
         && (*v, *r, *o) == (catalog.version, me, db_owner)
-        && Arc::ptr_eq(from, path)
+        && Arc::ptr_eq(from, raw)
     {
-        *path = to.clone();
-        return me;
+        return (to.clone(), me);
     }
-    let from = path.clone();
-    let usable = |s: &String| match catalog.schema_by_name(s) {
-        Some(sc) => {
-            sc.name.starts_with("pg_temp")
-                || catalog
-                    .obj_mask(crate::catalog::acl::ObjKind::Schema, sc.oid, me, db_owner)
-                    .0
-                    & crate::catalog::acl::USAGE
-                    != 0
-        }
-        None => true,
-    };
-    if !path.iter().all(usable) {
-        *path = path.iter().filter(|s| usable(s)).cloned().collect();
-    }
-    *sess.usable_path_memo.borrow_mut() = Some((catalog.version, me, db_owner, from, path.clone()));
-    me
+    let path = SearchPath::of_role(raw, catalog, me, db_owner);
+    *sess.usable_path_memo.borrow_mut() = Some((catalog.version, me, db_owner, raw.clone(), path.clone()));
+    (path, me)
 }
 
 /// EvalPlanQual's test rows (`ExecCtx::epq`): per scan, its row's key and stored data.
@@ -984,6 +981,8 @@ pub struct Instr {
     /// build, keyed by the Hash's node (a Parallel Hash's Memory Usage in EXPLAIN:
     /// `hashjoin::parallel_memory_kb`).
     pub hash_tuples: RefCell<HashMap<usize, Vec<Arc<[(u32, u32)]>>>>,
+    /// Nodes run in place of the plan's own, which they count as (`rowmarks::with_copies`).
+    pub made_of: RefCell<HashMap<usize, usize>>,
 }
 
 impl Instr {
@@ -991,7 +990,13 @@ impl Instr {
         self.nodes.borrow().get(&key).copied()
     }
 
+    /// The plan's node that `key` runs for.
+    pub(crate) fn own(&self, key: usize) -> usize {
+        self.made_of.borrow().get(&key).copied().unwrap_or(key)
+    }
+
     pub(crate) fn update(&self, key: usize, f: impl FnOnce(&mut NodeStats)) {
+        let key = self.own(key);
         f(self.nodes.borrow_mut().entry(key).or_default())
     }
 
@@ -1117,11 +1122,34 @@ impl Node for InstrNode {
 /// few rows at a time: CTE and work tables, cached subquery results, ephemeral relations.
 #[derive(Default)]
 pub struct Kept {
-    subq_cache: HashMap<usize, Rc<Vec<Row>>>,
-    ctes: HashMap<usize, Rc<RefCell<nodes::CteState>>>,
-    work: HashMap<usize, Rc<Vec<Row>>>,
+    run: Run,
     enrs: Vec<Rc<Enr>>,
     pub closed_asked: Vec<u32>,
+}
+
+/// `ExecCtx::gate_cache`.
+pub type Gates = HashMap<usize, (Vec<Rc<Row>>, Rc<Vec<Row>>)>;
+
+/// What one run of a query keeps in its context, by what its plan names it: the answers of its sub-selects, the sets
+/// made of them, its WITH queries, the calls its scans bound, the rows it moved. A SQL function's statement runs in
+/// the context of the one that calls it, but is a run of its own, each call another (fmgr_sql's, ExecutorStart to
+/// ExecutorEnd): it has these to itself (`ExecCtx::in_run`).
+#[derive(Default)]
+pub struct Run {
+    subq_cache: HashMap<usize, Rc<Vec<Row>>>,
+    bound_calls: HashMap<usize, (Vec<Value>, Rc<Vec<Row>>)>,
+    enclosing_cache: HashMap<usize, (Vec<Rc<Row>>, Rc<Vec<Row>>)>,
+    gate_cache: Gates,
+    subplans: SubplansBox,
+    ctes: HashMap<usize, Rc<RefCell<nodes::CteState>>>,
+    cte_plans: HashMap<usize, Rc<crate::sql::explain::CtePlan>>,
+    work: HashMap<usize, Rc<Vec<Row>>>,
+    exists_hash: HashMap<usize, Option<Rc<ExistsHash>>>,
+    any_hash: HashMap<usize, Option<Rc<AnyHash>>>,
+    scalar_hash: HashMap<usize, Option<Rc<ScalarHash>>>,
+    moved: std::collections::HashSet<Vec<u8>>,
+    sys_rescans: HashMap<u32, Rc<nodes::SysRescan>>,
+    sys_rel_scans: HashMap<u32, u32>,
 }
 
 /// What correlated SubPlans keep between their runs in a statement (`ExecCtx::subplans`).
@@ -1134,10 +1162,15 @@ struct Subplans {
     /// Scalar and EXISTS SubPlans' rows by their parameters' values, for the plan and
     /// snapshot each was made for (`memo_rows`).
     memo: HashMap<usize, SubplanMemo>,
+    /// What plans run again for another outer row keep of their runs, by the plan's address.
+    kept: HashMap<usize, kept::Kept>,
+    /// Where each one's parameters come from (`kept::passed`), by subquery id.
+    passed: HashMap<usize, Option<Rc<kept::Passed>>>,
 }
 
 /// `ExecCtx::subplans`: its drop is one test of the pointer, inlined, the box's own out of
 /// line (an `Option<Box<_>>` field's drop glue is a call every statement makes).
+#[derive(Default)]
 struct SubplansBox(RefCell<Option<std::mem::ManuallyDrop<Box<Subplans>>>>);
 
 impl Drop for SubplansBox {
@@ -1298,9 +1331,26 @@ pub(crate) fn written_reads_enclosing(p: &crate::sql::plan::Plan) -> bool {
     anywhere(p, 0, true, &|_| false, &|x, d| matches!(x, crate::sql::expr::Expr::Outer(l, ..) if *l > d))
 }
 
-/// Whether `p` reads a CTE.
+/// Whether `p` reads a CTE of a WITH above it.
 fn reads_cte(p: &crate::sql::plan::Plan) -> bool {
-    anywhere(p, 0, false, &|p| matches!(p, crate::sql::plan::Plan::CteScan { .. }), &|_, _| false)
+    use crate::sql::plan::Plan;
+    let (read, own) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+    anywhere(
+        p,
+        0,
+        false,
+        &|p| {
+            match p {
+                Plan::CteScan { id, .. } => read.borrow_mut().push(*id),
+                Plan::With { ctes, .. } => own.borrow_mut().extend(ctes.iter().map(|c| c.0)),
+                _ => {}
+            }
+            false
+        },
+        &|_, _| false,
+    );
+    let own = own.into_inner();
+    read.into_inner().iter().any(|id| !own.contains(id))
 }
 
 /// A statement starts: its waits' limits from the session's settings (lock_timeout,
@@ -1343,14 +1393,13 @@ impl<'a> ExecCtx<'a> {
         params: &'a [Value],
         txn_time: i64,
         stmt_time: i64,
-        search_path: impl Into<crate::catalog::names::SearchPath>,
+        search_path: impl Into<crate::catalog::names::RawPath>,
     ) -> ExecCtx<'a> {
         let settings = sess.settings.borrow();
         let mut fmt = settings.format_ctx();
         drop(settings);
         let catalog = txn.borrow().catalog();
-        let mut search_path = search_path.into();
-        let path_role = usable_path(&catalog, sess, &mut search_path);
+        let (search_path, path_role) = usable_path(&catalog, sess, &search_path.into());
         let settings = sess.settings.borrow();
         // statement_timeout's deadline: armed with the statement's other waits when it
         // started (`arm_statement_waits`, before its snapshot: a safe-snapshot wait is ended
@@ -1373,6 +1422,8 @@ impl<'a> ExecCtx<'a> {
             search_path,
             path_role,
             outer: RefCell::new(Vec::new()),
+            reruns: Default::default(),
+            passed: RefCell::default(),
             case_vals: RefCell::new(Vec::new()),
             subq_cache: RefCell::new(HashMap::default()),
             bound_calls: RefCell::new(HashMap::default()),
@@ -1381,6 +1432,7 @@ impl<'a> ExecCtx<'a> {
             kept_level: Default::default(),
             est_defer: Default::default(),
             enclosing_cache: RefCell::new(HashMap::default()),
+            gate_cache: RefCell::default(),
             subplans: SubplansBox(RefCell::new(None)),
             ctes: RefCell::new(HashMap::default()),
             cte_plans: RefCell::default(),
@@ -1441,9 +1493,7 @@ impl<'a> ExecCtx<'a> {
 
     /// `session_path`, and the role whose privileges it was filtered by.
     fn session_path_role(&self) -> (crate::catalog::names::SearchPath, u32) {
-        let mut path = self.sess.shared_search_path();
-        let role = usable_path(&self.catalog(), self.sess, &mut path);
-        (path, role)
+        usable_path(&self.catalog(), self.sess, &self.sess.shared_search_path())
     }
 
     /// Whether the session's settings or current role may have changed what
@@ -1503,22 +1553,80 @@ impl<'a> ExecCtx<'a> {
         &self.fmt
     }
 
+    /// `f`, a part of the run of a query that isn't this context's own but keeps `run` (see `Run`): the context has that
+    /// while `f` runs, and its own again after it, however it ends. (`run` is made when there is something to keep:
+    /// most calls of a function neither keep anything nor come from a statement that did.)
+    pub fn in_run<T>(&self, run: &mut Option<Box<Run>>, f: impl FnOnce() -> T) -> T {
+        struct Back<'c, 'a>(&'c ExecCtx<'a>, &'c mut Option<Box<Run>>, bool);
+        impl Drop for Back<'_, '_> {
+            fn drop(&mut self) {
+                self.0.reruns.set(self.2);
+                if self.1.is_some() || !self.0.keeps_nothing() {
+                    self.0.swap_run(self.1.get_or_insert_default());
+                }
+            }
+        }
+        if run.is_some() || !self.keeps_nothing() {
+            self.swap_run(run.get_or_insert_default());
+        }
+        let _back = Back(self, run, self.reruns.replace(false));
+        f()
+    }
+
+    /// Whether nothing of what a `Run` has is kept.
+    fn keeps_nothing(&self) -> bool {
+        self.subq_cache.borrow().is_empty()
+            && self.bound_calls.borrow().is_empty()
+            && self.enclosing_cache.borrow().is_empty()
+            && self.gate_cache.borrow().is_empty()
+            && self.subplans.0.borrow().is_none()
+            && self.ctes.borrow().is_empty()
+            && self.cte_plans.borrow().is_empty()
+            && self.work.borrow().is_empty()
+            && self.exists_hash.borrow().is_empty()
+            && self.any_hash.borrow().is_empty()
+            && self.scalar_hash.borrow().is_empty()
+            && self.moved.borrow().is_empty()
+            && self.sys_rescans.borrow().is_empty()
+            && self.sys_rel_scans.borrow().is_empty()
+    }
+
+    /// `f`, run with the answers `gates` of the conditions no row changes: a recursive term asks its own again in each
+    /// round (a Result's One-Time Filter, at each rescan).
+    pub fn with_gates<T>(&self, gates: &mut Gates, f: impl FnOnce() -> T) -> T {
+        std::mem::swap(&mut *self.gate_cache.borrow_mut(), gates);
+        let r = f();
+        std::mem::swap(&mut *self.gate_cache.borrow_mut(), gates);
+        r
+    }
+
+    fn swap_run(&self, run: &mut Run) {
+        std::mem::swap(&mut *self.subq_cache.borrow_mut(), &mut run.subq_cache);
+        std::mem::swap(&mut *self.bound_calls.borrow_mut(), &mut run.bound_calls);
+        std::mem::swap(&mut *self.enclosing_cache.borrow_mut(), &mut run.enclosing_cache);
+        std::mem::swap(&mut *self.gate_cache.borrow_mut(), &mut run.gate_cache);
+        std::mem::swap(&mut *self.subplans.0.borrow_mut(), run.subplans.0.get_mut());
+        std::mem::swap(&mut *self.ctes.borrow_mut(), &mut run.ctes);
+        std::mem::swap(&mut *self.cte_plans.borrow_mut(), &mut run.cte_plans);
+        std::mem::swap(&mut *self.work.borrow_mut(), &mut run.work);
+        std::mem::swap(&mut *self.exists_hash.borrow_mut(), &mut run.exists_hash);
+        std::mem::swap(&mut *self.any_hash.borrow_mut(), &mut run.any_hash);
+        std::mem::swap(&mut *self.scalar_hash.borrow_mut(), &mut run.scalar_hash);
+        std::mem::swap(&mut *self.moved.borrow_mut(), &mut run.moved);
+        std::mem::swap(&mut *self.sys_rescans.borrow_mut(), &mut run.sys_rescans);
+        std::mem::swap(&mut *self.sys_rel_scans.borrow_mut(), &mut run.sys_rel_scans);
+    }
+
     /// Take what a running plan keeps in this context (see `Kept`).
     pub fn keep(&self) -> Kept {
-        Kept {
-            subq_cache: std::mem::take(&mut *self.subq_cache.borrow_mut()),
-            ctes: std::mem::take(&mut *self.ctes.borrow_mut()),
-            work: std::mem::take(&mut *self.work.borrow_mut()),
-            enrs: self.enrs.borrow().clone(),
-            closed_asked: self.closed_asked.borrow().clone(),
-        }
+        let mut run = Run::default();
+        self.swap_run(&mut run);
+        Kept { run, enrs: self.enrs.borrow().clone(), closed_asked: self.closed_asked.borrow().clone() }
     }
 
     /// Give a running plan back what it kept (see `Kept`).
-    pub fn restore(&self, k: Kept) {
-        *self.subq_cache.borrow_mut() = k.subq_cache;
-        *self.ctes.borrow_mut() = k.ctes;
-        *self.work.borrow_mut() = k.work;
+    pub fn restore(&self, mut k: Kept) {
+        self.swap_run(&mut k.run);
         *self.enrs.borrow_mut() = k.enrs;
         *self.closed_asked.borrow_mut() = k.closed_asked;
     }
@@ -1541,6 +1649,8 @@ impl<'a> ExecCtx<'a> {
             search_path: self.search_path.clone(),
             path_role: self.path_role,
             outer: RefCell::new(Vec::new()),
+            reruns: Default::default(),
+            passed: RefCell::default(),
             case_vals: RefCell::new(Vec::new()),
             subq_cache: RefCell::new(HashMap::default()),
             bound_calls: RefCell::new(HashMap::default()),
@@ -1549,6 +1659,7 @@ impl<'a> ExecCtx<'a> {
             kept_level: Default::default(),
             est_defer: Default::default(),
             enclosing_cache: RefCell::new(HashMap::default()),
+            gate_cache: RefCell::default(),
             subplans: SubplansBox(RefCell::new(None)),
             ctes: RefCell::new(HashMap::default()),
             cte_plans: RefCell::default(),
@@ -1619,8 +1730,7 @@ impl<'a> ExecCtx<'a> {
     }
 
     /// A child context (as `child`) that resolves names through `search_path`.
-    pub fn child_with_path<'b>(&'b self, params: &'b [Value], search_path: impl Into<crate::catalog::names::SearchPath>) -> ExecCtx<'b> {
-        let search_path = search_path.into();
+    pub fn child_with_path<'b>(&'b self, params: &'b [Value], search_path: crate::catalog::names::SearchPath) -> ExecCtx<'b> {
         let mut c = self.child(params);
         c.fmt.names = Some(Arc::new(CatalogNames::new(
             self.catalog(),
@@ -1957,7 +2067,9 @@ impl<'a> ExecCtx<'a> {
         // subquery, `Subquery::func`): run for every row it is evaluated for, as PostgreSQL's
         // FuncExpr is, not once per statement like an uncorrelated sub-select's InitPlan. (A
         // VOLATILE one has a parameter for it already; an IMMUTABLE one PostgreSQL folds once.)
-        if s.params.is_empty() && s.func == Some('s') {
+        // (But once as the scan starts in a condition no row changes, `FnShow::gates`: below.)
+        let gates = s.call.as_ref().is_some_and(|c| c.gates.get().is_some());
+        if s.params.is_empty() && s.func == Some('s') && !gates {
             return Ok(Rc::new(self.run_with_params(s, row, limit)?));
         }
         // An initplan reading a CTE, inside a correlated subquery: the CTE may read the
@@ -1979,23 +2091,30 @@ impl<'a> ExecCtx<'a> {
             });
             only
         };
-        // (ANY / ALL sub-selects are SubPlans, rescanned at every call: ExecScanSubPlan.)
-        if !self.outer.borrow().is_empty()
+        // (An IMMUTABLE call over constants is folded as 18.6 plans; one still here has one value as well.)
+        let fixed = s.func.is_some_and(|v| v != 'v')
+            && (gates && s.params.iter().all(outer_only) || s.func == Some('i') && s.params.iter().all(|p| matches!(p, Expr::Const(..))));
+        // (ANY / ALL sub-selects are SubPlans, rescanned at every call: ExecScanSubPlan. A function's call is none of
+        // these but a FuncExpr, run for each row it is evaluated for, whatever its arguments read: inside a function
+        // there is always an outer row, its variables.)
+        if fixed && (gates || !s.params.is_empty())
+            || !self.outer.borrow().is_empty()
             && !matches!(s.kind, SubqueryKind::Any | SubqueryKind::All)
-            && (if s.params.is_empty() { reads_enclosing(&s.plan, 0) } else { s.params.iter().all(outer_only) })
+            && (if s.params.is_empty() { reads_enclosing(&s.plan, 0) } else { s.func.is_none() && s.params.iter().all(outer_only) })
         {
             let same = |frames: &[Rc<Row>]| {
                 let outer = self.outer.borrow();
                 frames.len() == outer.len() && frames.iter().zip(outer.iter()).all(|(a, b)| Rc::ptr_eq(a, b))
             };
-            if let Some((frames, rows)) = self.enclosing_cache.borrow().get(&s.id)
+            let cache = if gates { &self.gate_cache } else { &self.enclosing_cache };
+            if let Some((frames, rows)) = cache.borrow().get(&s.id)
                 && same(frames)
             {
                 return Ok(rows.clone());
             }
             let rows = Rc::new(self.run_with_params(s, row, limit)?);
             let frames = self.outer.borrow().clone();
-            self.enclosing_cache.borrow_mut().insert(s.id, (frames, rows.clone()));
+            cache.borrow_mut().insert(s.id, (frames, rows.clone()));
             return Ok(rows);
         }
         if s.params.is_empty() {
@@ -2068,9 +2187,9 @@ impl<'a> ExecCtx<'a> {
             m.rows.as_ref().is_some_and(|r| r.len() < SUBPLAN_MEMO_KEYS)
         };
         if !keep {
-            return Ok(Some(Rc::new(self.with_outer(Rc::new(params), || self.subplan_rows(s, limit))?)));
+            return Ok(Some(Rc::new(self.with_outer_again(Rc::new(params), self.passed_to(s).as_ref(), || self.subplan_rows(s, limit))?)));
         }
-        let rows = Rc::new(self.with_outer(Rc::new(params.clone()), || self.subplan_rows(s, limit))?);
+        let rows = Rc::new(self.with_outer_again(Rc::new(params.clone()), None, || self.subplan_rows(s, limit))?);
         if let Some(m) = self.subplans().memo.get_mut(&s.id).and_then(|m| m.rows.as_mut()) {
             m.insert(params, rows.clone());
         }
@@ -2186,7 +2305,7 @@ impl<'a> ExecCtx<'a> {
         for p in &s.params {
             params.push(eval(p, row, self)?);
         }
-        self.with_outer(Rc::new(params), || self.subplan_rows(s, limit))
+        self.with_outer_again(Rc::new(params), self.passed_to(s).as_ref(), || self.subplan_rows(s, limit))
     }
 
     /// `collect` of a correlated SubPlan's plan under the outer row pushed now, through the
@@ -2903,6 +3022,27 @@ pub fn eval_all(exprs: &[Expr], row: &[Value], ctx: &ExecCtx) -> Result<Row> {
 impl ExecCtx<'_> {
     /// `left op right` over rows: an ordering operator decides at the first column whose
     /// values aren't equal (NULL if a NULL comes first); `<>` is true if any column differs.
+    /// Whether the left operands `left` of an ANY sub-select's comparison match its row `right` (None: NULL).
+    pub fn any_row(&self, s: &crate::sql::expr::Subquery, left: &[Value], right: &[Value]) -> Result<Option<bool>> {
+        let ordering = s.ops.len() > 1 && matches!(s.ops[0].name, "<" | "<=" | ">" | ">=");
+        if ordering || s.ops.len() > 1 && s.ops[0].name == "<>" {
+            return self.row_compare(s, left, right, ordering);
+        }
+        let mut res = Some(true);
+        for (i, op) in s.ops.iter().enumerate() {
+            if left[i].is_null() || right[i].is_null() {
+                res = None;
+                continue;
+            }
+            match crate::sql::func::call2(op, left[i].clone(), right[i].clone(), &s.left[i].ty(), self)? {
+                Value::Bool(true) => {}
+                Value::Bool(false) => return Ok(Some(false)),
+                _ => res = None,
+            }
+        }
+        Ok(res)
+    }
+
     fn row_compare(
         &self,
         s: &crate::sql::expr::Subquery,

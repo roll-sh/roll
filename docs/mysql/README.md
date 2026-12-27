@@ -71,11 +71,11 @@ What `mysql-control` decides:
 - **A database whose connections all sleep has no lease**, and wakes on whichever node its next command
   comes to. So a new password, or a deleted user, ends the connections in use at once, and one that sleeps
   at its next command.
-- **A client that vanished** without closing its connection is noticed within about two minutes, and its locks are
+- **A client that vanished** without closing its connection is noticed within about two and a half minutes, and its locks are
   let go. While nothing is on its way to it, TCP keepalive finds that out (after 60 quiet seconds). With an answer on
   its way keepalive is silent, and TCP goes on trying for a quarter of an hour; so a session that holds something (a
   transaction, a lock) looks at what TCP knows, from 10 seconds after its last command and then about once a second: something unacknowledged, and nothing heard for
-  over two minutes (`mysql_server::Link`). Who only reads slowly answers TCP, and isn't cut. A session that holds
+  over two and a half minutes (`mysql_server::Link`; a client that is there may be silent for 121 seconds). Who only reads slowly answers TCP, and isn't cut. A session that holds
   nothing isn't looked at.
 - **When a node dies that only passed connections on**, the owner ends them too: it looks at the list of members every
   2 seconds, once for each node that clients came by. A node that says nothing more is gone from the list after 5
@@ -150,9 +150,9 @@ dump. What becomes of the statements in it that aren't about a table's rows:
 time, as one statement: a megabyte of `(1,0,0,1,…)` takes a few megabytes of memory. With anything else among its
 values, `1 + 1` or `NOW()`, all of its rows are in memory at once, some hundred bytes for each value.
 
-**One large value** is in memory several times on its way in: in the command, in the statement and in the row. With 96 MB for
-a database a single literal can have about 19 MB; a larger one is error 1041, and `--hex-blob` doubles what a value takes in
-the text.
+**One large value** is in memory more than once on its way in: in the command, of which the statement's literal is a part,
+and in the row. With 96 MB for a database a value can have 40 MB, as a string or as a prepared statement's parameter; as hex
+(`--hex-blob`), which takes twice the text, 20 MB. A larger one is error 1041.
 
 **A dump with one row in each `INSERT`** (`--skip-extended-insert`) waits for object storage after every row, 50 ms or
 more. Load it in one transaction for each table: `(echo "SET autocommit = 0;"; cat dump.sql; echo "COMMIT;") | mysql …`.
@@ -204,26 +204,38 @@ Where MySQL's answer is a limit of how it is built, and nobody can rely on it:
 - `DELETE c, p FROM c JOIN p …` deletes every row that the join finds. Where `c` refers to `p` with `ON DELETE SET NULL`,
   MySQL deletes the first child and its parent, the cascade sets the other children's reference to NULL, and they stay
   in the table: of three children of one parent two are left, and it says 2 rows. Here it's 4, and none is left.
+- `FIND_IN_SET('á', 'a')` is 1 where the collation says that the two are equal. MySQL answers 0 when the word has more
+  bytes than the whole list, and 1 for the same word in `'a,b'`.
+- `NULLIF(f(), x)` calls `f` once. MySQL calls it a second time for the answer when the two differ, so that the answer
+  can be `x` after all.
+- An index of a column's first characters (`KEY (name(5))`) changes no answer. With one, MySQL misses rows where the whole
+  texts compare otherwise than what the index has of them: 'Straße' for `name = 'Strasse'`, and in a collation with
+  accents 'az' for `name > 'áb'`. (A unique one is as in MySQL for `=`, and serves no range in Unicode's collations.)
 
 ## Collations
 
 `utf8mb4` and `utf8mb3` have MySQL's collations but for those below, with its names, numbers and padding. A language's own
 (`utf8mb4_german2_ci`, `utf8mb4_sv_0900_ai_ci`) are the common table and what the language changes of it: rules in the
-syntax of Unicode's CLDR (`mysql-types/tools/languages.txt`), from which `languages.py` makes 7 KB of data. A language's
-table is made when one of its collations is first used, once for the node, and is a few kilobytes.
+syntax of Unicode's CLDR (`mysql-types/tools/languages.txt`), from which `languages.py` makes 22 KB of data. Japanese and
+Chinese also have a list of the characters, 6,355 and 41,336 of them, from CLDR 33.1: 12 KB and 99 KB. A language's table
+is made when one of its collations is first used, once for the node: a few kilobytes, 0.1 MB for Japanese and 0.3 MB for
+Chinese.
 
 `mysql-types/tests/orders.rs` holds each of them against MySQL 8.4.13 over 2,500 words: their order, weights, `=`, `LIKE`,
-`LOCATE`, `REPLACE` and both cases.
+`LOCATE`, `REPLACE` and both cases. Japanese and Chinese have 2,300 more words of their own, and every character's weight
+was compared.
 
 **An order doesn't change once it is out**, as indexes are kept in it: `tests/orders/keys.txt` has a sum of each
 collation's keys, and a test fails when one is another. Whoever has to change one gives its keys a version, which an
 index has from when it was made (none is the first), and makes the older ones anew.
 
 Where two or three characters are one letter (`ch` in Czech, `dzs` in Hungarian), texts are ordered by the letter, and LIKE
-goes by the characters, as in MySQL: `'ch' LIKE 'c%'` holds. A script that comes first (Cyrillic in Russian) is moved in front
+goes by the characters, as in MySQL: `'ch' LIKE 'c%'` holds, and `'あ' LIKE 'ア'` also in `ja_0900_as_cs_ks`, whose `=` tells
+them apart. (One thing isn't MySQL's: a Japanese text that begins with ー or ゝ. There MySQL takes the text's last character
+for the one before the mark where accents and forms are compared.) A script that comes first (Cyrillic in Russian) is moved in front
 of the others.
 
-Not there yet, and refused with 1235: Japanese (`ja_0900`) and Chinese (`zh_0900`), `utf8mb3_general_mysql500_ci` and
+Not there yet, and refused with 1235: `utf8mb3_general_mysql500_ci` and
 `utf8mb3_tolower_ci`; the languages' collations of ucs2, utf16 and utf32; and the character sets big5, cp932, eucjpms, euckr,
 gb18030, gb2312, gbk, sjis, swe7, tis620 and ujis.
 
@@ -257,6 +269,9 @@ in `tests/compat/pending.txt`.
 - Locking reads and changes work on the newest committed row. What the transaction changed itself is seen in its
   snapshot, whoever changed the row before. An `UPDATE` that finds the row as it is to be changes nothing: the
   snapshot's row stays.
+- `INSERT … SELECT` and `REPLACE … SELECT` read all their rows before the first is written. A user variable in the
+  select list that a trigger of the table changes is therefore the same in every row; in MySQL it is what the trigger
+  made of it. With `VALUES`, and in an `UPDATE`, it is that here too.
 - `ROLLBACK TO` a savepoint gives the snapshot up if the transaction had neither read nor changed anything before the
   savepoint.
 - **A deliberate difference**: after another connection's `ALTER TABLE` MySQL answers 1412 for a table that wasn't read
@@ -337,7 +352,7 @@ one budget holds everything that clients make the node keep in memory:
 
 | What | Counted |
 | --- | --- |
-| A command | from its first byte until its statement is over. One over 64 KB waits for its turn before it's read on: those of a database together have a quarter of its part, a larger one goes alone, and after 10 s it's read without a turn if there is room |
+| A command | from its first byte until its statement is over. One over 64 KB waits for its turn before it's read on: those of a database together have a quarter of its part, a larger one goes alone, and after 10 s it's read without a turn if there is room. Only what has arrived counts, a client that is slow keeps no place for the rest, and one that sends nothing for 2 s keeps none |
 | The statement's tree and plan | while it is parsed, by what each token becomes: it is refused before it is there |
 | What it sorts, groups, joins and keeps | in steps of 256 KB; with 32 MB, or when a quarter of the database's part is left, it goes to disk |
 | Rows on their way to a client that reads slowly, cursors' buffers | until they are sent |
@@ -368,14 +383,40 @@ counts for both, down to 32 MB, which any database has.
   sent nothing and changed nothing that shows, it goes back to where it began, gives back what it holds, waits in the
   budget's queue for a larger place, and runs again in that: for twice what it had wanted, then for three quarters of the
   database's memory, then for all there is beside what sessions and transactions keep. It waits up to 30 s each time,
-  or 2 s in a transaction that has locks; `KILL` and `max_execution_time` end that. One that can't begin again (it has
-  sent rows, set a variable, taken a named lock, called a stored function or one like UUID(), or fires triggers) waits a
+  or 2 s in a transaction that has locks; `KILL` and `max_execution_time` end that. What the store keeps of its changes and locks is in that place too. One that can't begin again (it has
+  sent rows, given a variable a value, taken a named lock, called a stored function, or fires triggers) waits a
   third as long where it is. `SHOW PROCESSLIST` says `Waiting for memory`.
 - Error 1041 (1114 for disk) is for what doesn't fit alone, at once, or after such a wait. The connection goes on. A
   command that finds no room while it is still coming in ends its connection after the same error.
 - A part of a long text is copied before it is kept, and a small command that came with a large one too: what is counted
   is what is held.
 - Without a directory for its files an engine doesn't start (`WorkOptions::dir`).
+
+### How deep a statement may go
+
+A thread's stack that ends would end the whole of rolld, so depth is bounded where a tree is made, and every walk through
+one asks for more stack as it goes (`walk.rs`, `deeper` in mysql-parser):
+
+- Queries in one another, by subquery, derived or common table or view, are 64 at most with the outermost one. More is
+  error 1473, as in MySQL.
+- Anything else nests 256 levels, in a view, a program or a table's definition too: error 1436 beyond. Conditions with
+  `AND` and `OR`, `UNION`s and lists aren't deep, however long they are; a chain of `+` or of `CONCAT(CONCAT(…` is.
+- A view's columns take the place of their names in what reads it, so that conditions on them find an index. Where views
+  build on each other that can double with each. One whose columns would be over 128 levels high, or of over 4,000 parts
+  that other views brought, is read as a table of its own instead. Every copy is counted first: error 1041 without room.
+- Stored programs call one another 300 levels deep (1436), cascades are 15 (3008). A JSON document has at most 100
+  arrays and objects in one another (3157), whatever makes it. MySQL has the same limit, but looks when one is stored,
+  sent or kept: `JSON_DEPTH(JSON_ARRAY(j))` of the deepest `j` is 102 there and 3157 here.
+
+**Left for later: longer sums.** A flat `a + b + c …` of over 250 columns is refused, where MySQL 8.4.13 took 3,000. (It took
+at least 4,096 levels of nearly every expression, and its process ended on 8,000.) There are two ways. The limit of the
+parser (`Mode::max_depth`) goes from 256 to 1,000: one number, and what a level that fails has to drop grows with it, so the
+parser's `deeper` has to ask for more, and every test of depth has to hold anew. Or a chain of one operator becomes one flat
+node, as `AND` and `OR` are, for `+`, `-`, `*` and `||`: no more depth, but a new kind of node for the binder, the types
+(each step has its own scale and rounding, `1 - 2 - 3` its order), the evaluation and what is printed.
+
+Whoever writes a walk through a tree gives it such a call on each level. What a call asks for is twice what is used until
+the next one: with `ROLL_STACK=tight` in a debug build each gets a stack of half of that, and one that needs more ends there.
 
 ## What a statement costs
 
@@ -468,7 +509,8 @@ processors for a database, and as many as processors for the node. Up to 32 of a
 wait for a turn on a thread. The statement of one more begins again if it can, as one that finds no memory does, and
 waits for one of 16 places (64 on the node) without a thread; 1041 if it can't, or after 30 s. Whoever had a long call once
 takes such a place before each batch of rows, and gives it back while its client reads or it waits for a row's lock. A time
-limit is looked up by the call itself, and needs no free thread.
+limit is looked up by the call itself, and needs no free thread. A statement whose text is longer than 32 KB hands its
+thread's other work on before it is parsed and bound, which have nowhere to wait.
 
 | | Grows with | |
 | --- | --- | --- |
@@ -478,7 +520,7 @@ limit is looked up by the call itself, and needs no free thread.
 | `JSON_CONTAINS`, `JSON_OVERLAPS` | (a + b) × log b for numbers and strings; a × b for objects and arrays in arrays, in steps | |
 | `JSON_SET` and its like | the paths, and what moves behind an element that comes or goes | |
 | `JSON_EXTRACT` | what it finds, once for each path | |
-| `REGEXP` and its functions, a JSON schema's patterns | text × places in the pattern. Up to 8 million of these the `regex` crate searches, which can't be ended: under about 100 ms at its worst. A pattern whose whole automaton fits in 64 KB (`error`, `timeout after [0-9]+ ms`; not one with `\b`), asked where it matches and not what its groups are, it searches in up to 32 MB: 10 MB took 13 to 50 ms. Beyond, the same automaton is followed in steps, about 50 ms for each MB for short ones | a pattern has 64 KB at most and takes 8 MB compiled, counted as memory |
+| `REGEXP` and its functions, a JSON schema's patterns | text × places in the pattern. Up to 8 million of these the `regex` crate searches, which can't be ended: under about 100 ms at its worst. A pattern whose whole automaton fits in 64 KB (`error`, `timeout after [0-9]+ ms`; with `\b` only in a text that is all ASCII, 14 ms for `\berror\b` and half a second otherwise), asked where it matches and not what its groups are, it searches in up to 32 MB: 10 MB took 13 to 50 ms. Beyond, the same automaton is followed in steps, about 50 ms for each MB for short ones | a pattern has 64 KB at most and takes 8 MB compiled, counted as memory |
 | those that look around or refer back | 10 million tries and 32 for each byte of the text, then 3699 | |
 | `JSON_SCHEMA_VALID` | a million schemas applied to values, 200 in one another | |
 | `AES_ENCRYPT`, `AES_DECRYPT`, `COMPRESS`, `UNCOMPRESS` | the text, in steps; `cfb1` enciphers eight blocks for each byte | |
@@ -498,4 +540,7 @@ The engine's are in `mysql-engine/tests/`:
 - `answers.rs`: an answer is the same by an index and without, in one snapshot, and while others write and alter.
 - `online.rs`: ALTER TABLE beside writers, what its clauses may ask for, and an ALTER that never ended.
 - `node.rs`: what one statement takes of the node's memory and threads. In a release build, one test at a time.
+- `deep.rs`: everything that nests, as deep as it goes and beyond, in every statement that computes, keeps or explains it.
+  The gate runs it and others a second time with `ROLL_STACK=tight`. Never give the tests larger stacks
+  (`RUST_MIN_STACK`): that hides what they look for.
 - `compat.rs`: the answers recorded from the real server. `engine.rs`, `programs.rs`, `partitions.rs`, `load.rs`: the rest.

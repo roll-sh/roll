@@ -233,7 +233,7 @@ fn rows(expr: &mut Expr) {
     let mut parts = Vec::with_capacity(left.len());
     for (left, right) in left.drain(..).zip(right.drain(..)) {
         let mut part = Expr { span: left.span, kind: binary(op, left, right) };
-        rows(&mut part);
+        crate::deeper(|| rows(&mut part));
         parts.push(part);
     }
     expr.kind = if op == BinaryOp::Ne { ExprKind::Or(parts) } else { ExprKind::And(parts) };

@@ -77,6 +77,7 @@ pub mod gateway;
 pub mod identity;
 pub mod pool;
 pub mod registry;
+pub mod runs;
 pub mod seal;
 pub mod tunnel;
 
@@ -95,6 +96,7 @@ pub use pool::{
     BotPool, PoolAccountInfo, PoolAccountSettings, PoolAccountState, PoolClientKey, PoolHealth, PoolSettings, PoolSigninStarted, PoolSigninState, PoolSigninStatus,
     PoolStatus, PoolStrategy, PoolWindow, pool_limits,
 };
+pub use runs::{RunAsk, RunOutput, RunRead, RunStream, SandboxRun, SandboxRunStatus, run_id, run_limits};
 pub use tunnel::{BadFrame, ForwardInfo, TunnelFrame, TunnelOpen, TunnelTarget, tunnel_limits};
 pub use registry::{RegistryAgent, RegistryInstalled, RegistryIntegrity, RegistryKind, RegistryList, is_registry_id};
 
@@ -1332,13 +1334,16 @@ pub mod feature {
     /// can ([`super::ProviderId::leaves_checkout_config`]). The relay sends a bot's threads, forks and
     /// messages only to a daemon that names it (docs/code/bots.md §7.1).
     pub const BOT_NO_PROJECT_CONFIG: &str = "bot.no_project_config";
+    /// Not a field: a bot's sessions run without their provider's own memory (docs/code/bots.md
+    /// §7.8).
+    pub const BOT_NO_MEMORY: &str = "bot.no_memory";
     /// It says what the machine is using (`DaemonFrame::Usage`).
     pub const USAGE: &str = "machine.usage";
     /// Not a field: it finds and clears what its tools can make again (`disk.look`,
     /// `disk.clear`). Only a daemon on Linux names it, so it isn't in [`ALL`].
     pub const DISK: &str = "machine.disk";
     /// Every feature this build's daemon has.
-    pub const ALL: &[&str] = &[BOT_MORE_MCP, BOT_RUNTIME_MODE, BOT_LOWER, AGENT_CEILING, BOT_NO_PROJECT_CONFIG, USAGE];
+    pub const ALL: &[&str] = &[BOT_MORE_MCP, BOT_RUNTIME_MODE, BOT_LOWER, AGENT_CEILING, BOT_NO_PROJECT_CONFIG, BOT_NO_MEMORY, USAGE];
     /// Not a field: this daemon runs agents as a user of their own that can't read its data
     /// (docs/code/agents.md, "Two users"). Only a daemon that switched users names it, so it isn't
     /// in [`ALL`]; the relay lets a bot's turn run in `full_access` only where it's named.
@@ -3178,7 +3183,7 @@ pub enum Delta {
 
 /// What a machine is using right now (docs/code/agents.md, "Usage"): sent every few seconds while
 /// it's connected, shown live and never stored.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachineUsage {
     /// Percent of all its CPUs since the last one (0 to 100).
     pub cpu: u8,
@@ -3190,6 +3195,30 @@ pub struct MachineUsage {
     /// What the daemon last cleared by itself as the disk was about to be full.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleared: Option<DiskFreed>,
+    /// What listens on a sandbox and may be a page to open (docs/code/agents.md, "Previews"),
+    /// lowest port first, at most [`MAX_PORTS`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<ListeningPort>,
+    /// Commands going on that were started from outside ([`RunAsk`]): while there's one, the
+    /// sandbox is in use.
+    #[serde(default, skip_serializing_if = "no_runs")]
+    pub runs: u32,
+}
+
+fn no_runs(n: &u32) -> bool {
+    *n == 0
+}
+
+/// Ports one [`MachineUsage`] names at most.
+pub const MAX_PORTS: usize = 32;
+
+/// A port something on the machine listens on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListeningPort {
+    pub port: u16,
+    /// The program that listens (`node`), at most 32 characters; empty when it can't be told.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
 }
 
 /// Room a sandbox's daemon made by itself (docs/code/agents.md, "Room on the disk").
@@ -3236,6 +3265,10 @@ impl MachineUsage {
         self.cpu = self.cpu.min(100);
         for g in [&mut self.memory, &mut self.disk].into_iter().flatten() {
             g.used = g.used.min(g.total);
+        }
+        self.ports.truncate(MAX_PORTS);
+        for p in &mut self.ports {
+            p.name = p.name.chars().filter(|c| !c.is_control()).take(32).collect();
         }
         self
     }
@@ -3434,6 +3467,14 @@ pub struct SandboxInfo {
     /// Its disk, where that can get larger (roll's own machines).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk: Option<SandboxDisk>,
+    /// Where what listens on its ports opens in a browser (docs/code/agents.md, "Previews"):
+    /// `https://sbx-<machine>-{port}.roll.site`, `{port}` being the port. Unset where the server
+    /// has no domain for them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+    /// The ports anyone with that address may open; the rest open only for its owner's people.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub public_ports: Vec<u16>,
 }
 
 /// A sandbox's disk: how large it is, and how large it gets by itself as it runs low

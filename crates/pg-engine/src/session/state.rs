@@ -47,11 +47,15 @@ pub trait Cluster: Send + Sync {
     /// (Both take the database the caller's rights were checked on: another may have its name by now.)
     fn drop_database(&self, oid: u32, force: bool, current: u32) -> Result<()>;
     fn rename_database(&self, oid: u32, to: &str) -> Result<()>;
+    /// Open database `db`, which is shut, for a ROLLBACK PREPARED (`TwoPhase::discard`).
+    fn open_shut(&self, _db: u32) -> Result<()> {
+        Err(crate::error::internal("no database is shut here"))
+    }
     /// Microseconds since 2000-01-01 when the server started.
     fn start_time(&self) -> i64;
     fn database_size(&self, name: &str) -> Option<i64>;
-    /// The owner (role name) of database `name`.
-    fn database_owner(&self, _name: &str) -> Option<String> {
+    /// Who owns database `name` for a catalog that doesn't say, as in `databases`: whoever CREATE DATABASE gave it to.
+    fn database_owner(&self, _name: &str) -> Option<u32> {
         None
     }
     /// pg_database.datminmxid of database `oid` in its own MultiXactIds, with the bound it puts
@@ -95,6 +99,11 @@ pub trait Cluster: Send + Sync {
     /// has no sessions).
     fn opened_databases(&self) -> Vec<Arc<Database>> {
         Vec::new()
+    }
+    /// The databases whose lock managers may have a wait: the open ones, and one that was closing for want of sessions when
+    /// a lock on a role went to it. (That wait keeps it; without it, who waited there wasn't in pg_locks at all.)
+    fn locking_databases(&self) -> Vec<Arc<Database>> {
+        self.opened_databases()
     }
     /// Backend `pid` waits for `event` (wait_event_type, wait_event) now, or no longer.
     fn set_wait(&self, _pid: i32, _event: Option<(&'static str, &'static str)>) {}
@@ -414,6 +423,8 @@ pub struct SessionState {
     /// The search path less the schemas a role may not use (`exec::usable_path`), for the
     /// catalog version, role, database owner and path it was worked out for.
     pub usable_path_memo: std::cell::RefCell<Option<UsablePath>>,
+    /// Plans of SELECT ... FOR UPDATE as they run (`rowmarks::KeptCopies`).
+    pub row_copies: std::cell::RefCell<crate::sql::paths::KeptCopies>,
     /// The failing statement committed part of its work in transactions of its own (a
     /// CREATE INDEX CONCURRENTLY whose build failed leaves the index, INVALID): its
     /// implicit transaction commits when it fails.
@@ -471,7 +482,7 @@ pub struct SessionState {
     pub(crate) keys_allowed: RefCell<Vec<crate::exec::ri::Allowed>>,
     /// `shared_search_path`'s last answer, with what decided it: the database's catalog
     /// generation, the settings' generation and the innermost SECURITY DEFINER owner.
-    path_memo: RefCell<Option<(PathKey, crate::catalog::names::SearchPath)>>,
+    path_memo: RefCell<Option<(PathKey, crate::catalog::names::RawPath)>>,
     /// Security-restricted operations running (REFRESH MATERIALIZED VIEW's query, ...):
     /// InSecurityRestrictedOperation.
     pub sro: Cell<u32>,
@@ -617,6 +628,7 @@ impl SessionState {
             temp_used: std::cell::Cell::new(false),
             temp_ns: std::cell::Cell::new(false),
             usable_path_memo: Default::default(),
+            row_copies: Default::default(),
             commit_on_error: std::cell::Cell::new(false),
             temp_ever: std::cell::Cell::new(false),
             overexplain: std::cell::Cell::new(false),
@@ -808,15 +820,17 @@ impl SessionState {
         t.rls_force && !self.rls_unforced.get()
     }
 
+    /// The path the session's role looks names up through now, in `cat`.
+    pub fn lookup_path(&self, cat: &crate::catalog::Catalog) -> crate::catalog::names::SearchPath {
+        crate::exec::usable_path(cat, self, &self.shared_search_path()).0
+    }
+
     /// The current database's owner.
     pub fn db_owner(&self, cat: &crate::catalog::Catalog) -> u32 {
         if let Some(owner) = cat.databases.get(&self.db.oid).and_then(|d| d.owner) {
             return owner;
         }
-        self.cluster
-            .database_owner(&self.database)
-            .and_then(|n| cat.role_by_name(&n).map(|r| r.oid))
-            .unwrap_or(crate::catalog::BOOTSTRAP_SUPERUSER_OID)
+        self.cluster.database_owner(&self.database).unwrap_or(crate::catalog::BOOTSTRAP_SUPERUSER_OID)
     }
 
     /// The cluster's databases as `cat` has them: (oid, name, owner).
@@ -970,7 +984,7 @@ impl SessionState {
 
     /// `search_path`, shared: the session's copy while its settings, user and role stay
     /// the same (each statement takes one).
-    pub fn shared_search_path(&self) -> crate::catalog::names::SearchPath {
+    pub fn shared_search_path(&self) -> crate::catalog::names::RawPath {
         // (What it depends on: the catalog's roles, the settings' search_path, role and
         // session_authorization, and the SECURITY DEFINER owner, which with those decide the
         // current user. A statement asks a few times.)
@@ -1058,7 +1072,7 @@ impl Drop for Acting<'_> {
 type PathKey = (u64, u64, Option<u32>);
 
 /// `SessionState::usable_path_memo`: (catalog version, role, database owner, path, usable part).
-pub type UsablePath = (u64, u32, u32, crate::catalog::names::SearchPath, crate::catalog::names::SearchPath);
+pub type UsablePath = (u64, u32, u32, crate::catalog::names::RawPath, crate::catalog::names::SearchPath);
 
 /// A running COPY's progress as pg_stat_get_progress_info('COPY') reports it.
 #[derive(Clone, Debug, Default)]

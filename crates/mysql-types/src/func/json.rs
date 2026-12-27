@@ -18,7 +18,7 @@ pub(super) static DEFS: &[Def] = &[
     def("json_array", 0, usize::MAX, made_json, |c, a, e| {
         let mut held = e.work.nothing();
         let all = (0..a.len()).map(|i| scalar(c, a, i, &mut held, e)).collect::<Result<_>>()?;
-        Ok(json(Json::Array(all), held))
+        json(Json::Array(all), held)
     }).nulls(),
     def("json_object", 0, usize::MAX, object_type, object).nulls(),
     def("json_quote", 1, 1, |c, _| { let n = cast::text_width(c.arg(0)).saturating_mul(6).saturating_add(2); text_type(c, n) }, quote),
@@ -73,8 +73,8 @@ pub(super) static DEFS: &[Def] = &[
     def("json_storage_free", 1, 1, small_int::<10>, |c, a, e| { doc(c, a, 0, e)?; Ok(Value::Int(0)) }),
 ];
 
-fn json(j: Json, held: Held) -> Value {
-    Value::Json(Arc::new(Doc::new(j, held)))
+fn json(j: Json, held: Held) -> Result<Value> {
+    Ok(Value::Json(Arc::new(Doc::new(j, held)?)))
 }
 
 /// A part of a document, for another one.
@@ -213,7 +213,7 @@ fn object(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
         held.grow(name.len())?;
         m.push(((*utf8(c, i, &name, env)?).into(), scalar(c, a, i + 1, &mut held, env)?));
     }
-    Ok(json(Json::object(m), held))
+    json(Json::object(m), held)
 }
 
 fn quote(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
@@ -259,12 +259,12 @@ fn extract(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
             push(&mut found, j, &mut held)?;
         }
     }
-    Ok(one_or_all(found, many, held))
+    one_or_all(found, many, held)
 }
 
-fn one_or_all(mut found: Vec<Json>, many: bool, held: Held) -> Value {
+fn one_or_all(mut found: Vec<Json>, many: bool, held: Held) -> Result<Value> {
     match found.len() {
-        0 => Value::Null,
+        0 => Ok(Value::Null),
         1 if !many => json(found.remove(0), held),
         _ => json(Json::Array(found), held),
     }
@@ -290,7 +290,7 @@ fn keys(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     let Some(Json::Object(m)) = found.first() else { return Ok(Value::Null) };
     let mut held = env.work.nothing();
     held.grow(m.iter().map(|x| x.0.len() + size_of::<Json>()).sum())?;
-    Ok(json(Json::Array(m.iter().map(|x| Json::String(x.0.clone())).collect()), held))
+    json(Json::Array(m.iter().map(|x| Json::String(x.0.clone())).collect()), held)
 }
 
 /// Lists shorter than this are gone through for each value that is looked for.
@@ -425,7 +425,7 @@ fn search(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     let mut s = Search { like, all, under, found: Vec::new(), held, work: &mut env.work };
     s.walk(&d, &mut String::from("$"), a.len() <= 4)?;
     let (found, held) = (s.found, s.held);
-    Ok(one_or_all(found, false, held))
+    one_or_all(found, false, held)
 }
 
 /// JSON_SEARCH on its way through a document.
@@ -498,11 +498,9 @@ fn edited(c: &Call, a: &[Value], env: &mut Env, how: fn(Json) -> Edit) -> Result
         let v = scalar(c, a, i + 1, &mut held, env)?;
         // A name that wasn't there, and an array around a value that was none.
         held.grow(p.legs.last().map_or(0, |l| if let crate::json_path::Leg::Key(k) = l { k.len() + 64 } else { 64 }))?;
-        if edit(&mut d, &p, how(v), &mut env.work)? > crate::json::MAX_DEPTH {
-            return Err(Error::new(3157, "The JSON document exceeds the maximum depth."));
-        }
+        edit(&mut d, &p, how(v), &mut env.work)?;
     }
-    Ok(json(d, held))
+    json(d, held)
 }
 
 fn array_insert(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
@@ -523,7 +521,7 @@ fn remove(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
         }
         edit(&mut d, &p, Edit::Remove, &mut env.work)?;
     }
-    Ok(json(d, held))
+    json(d, held)
 }
 
 fn merged(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
@@ -534,10 +532,7 @@ fn merged(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
         held.grow(2 * size_of::<Json>())?;
         d = preserve(d, more, &mut env.work)?;
     }
-    if d.depth() > crate::json::MAX_DEPTH {
-        return Err(Error::new(3157, "The JSON document exceeds the maximum depth."));
-    }
-    Ok(json(d, held))
+    json(d, held)
 }
 
 fn preserve(a: Json, b: Json, work: &mut Work) -> Result<Json> {
@@ -586,7 +581,7 @@ fn merge_patch(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
             }
         };
     }
-    Ok(d.map_or(Value::Null, |d| json(d, held)))
+    d.map_or(Ok(Value::Null), |d| json(d, held))
 }
 
 fn patch(d: Json, p: Json, work: &mut Work) -> Result<Json> {
@@ -710,12 +705,12 @@ pub fn json_value(doc: &Json, path: &Path, to: &Type, env: &mut Env) -> Result<O
     }
     let (v, from) = match one {
         Json::Null => return Ok(Some(Value::Null)),
-        j if to.kind == Kind::Json => (json(copy(j, &mut held, &mut env.work)?, held), Arg::of(Type::new(Kind::Json)).ty),
+        j if to.kind == Kind::Json => (json(copy(j, &mut held, &mut env.work)?, held)?, Arg::of(Type::new(Kind::Json)).ty),
         j if to.is_string() => ({
             let (s, held) = j.unquoted_text(&mut env.work)?;
             Value::Bytes(env.work.keep(s.into(), held)?)
         }, Type::varchar(0, Collation::DEFAULT)),
-        j => (json(copy(j, &mut held, &mut env.work)?, held), Type::new(Kind::Json)),
+        j => (json(copy(j, &mut held, &mut env.work)?, held)?, Type::new(Kind::Json)),
     };
     cast::cast(&v, &from, to, env).map(Some)
 }

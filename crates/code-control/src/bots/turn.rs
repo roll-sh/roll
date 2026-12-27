@@ -1436,8 +1436,10 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     // Agents it may start on its home (docs/code/bots.md, "Agents a bot starts"): the owner's
     // setting, read now. A turn with no checkout starts none.
     let agents = if checkout.is_none() { 0 } else { super::credential::owner_settings(code.db.sql(), &bot.owner_id).map_err(retry)?.agents_per_turn.clamp(0, super::credential::AGENTS_MAX) };
+    let renewed = super::home_update::renewed(code, &bot, &t, &m).map_err(retry)?;
     let ask = super::prompt::Ask {
         agents,
+        renewed,
         platform: platform.as_ref(),
         outdated: outdated.as_deref(),
         rights: &rights,

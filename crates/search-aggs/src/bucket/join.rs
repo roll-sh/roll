@@ -226,6 +226,10 @@ impl Aggregator for JoinAgg {
         AggValue::Single(Box::new(SingleBucket { sampler: None, kind: self.kind, doc_count: 0, aggs: self.subs.build_empty() }))
     }
 
+    fn empty_bytes(&self) -> usize {
+        self.subs.empty_bytes().saturating_add(128)
+    }
+
     fn needs_scores(&self) -> bool {
         false
     }

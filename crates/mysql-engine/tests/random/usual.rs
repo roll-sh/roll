@@ -640,9 +640,10 @@ impl Gen<'_> {
     fn write(&mut self) -> Query {
         let table = self.r.below(TABLES.len());
         let t = TABLES[table].name;
-        let sql = match self.r.below(28) {
+        let sql = match self.r.below(31) {
             20..=24 => self.both_change(table),
-            25.. => self.notes(),
+            25..=27 => self.notes(),
+            28.. => self.queue(table),
             0 => {
                 let (c, kind) = self.column_of(table, &[Dec, Time, Date, Str]).unwrap();
                 let key = self.r.pick(TABLES[table].keys).trim_start_matches("UNIQUE ");
@@ -665,6 +666,27 @@ impl Gen<'_> {
             _ => self.one_write(),
         };
         Query { sql, fold: false, ordered: true, write: true }
+    }
+
+    /// The first few rows by some order, locked as a job queue does it, and what another connection finds
+    /// that skips what is locked: that hangs on the index taken.
+    fn queue(&mut self, table: usize) -> String {
+        let t = TABLES[table].name;
+        let (c, _) = self.column_of(table, &[Int, Dec, Date, Time]).unwrap();
+        let mut all = vec!["BEGIN".to_string()];
+        for second in ["", "/*2*/ "] {
+            let filter = if self.r.pct(70) { format!(" WHERE {}", self.simple(t, table)) } else { String::new() };
+            let down = self.r.word("|| DESC");
+            let order = if self.r.pct(65) { format!("{c}{down}, id{down}") } else { format!("id{down}") };
+            let lock = if second.is_empty() { self.r.word("FOR UPDATE|FOR UPDATE|FOR SHARE|FOR UPDATE SKIP LOCKED") } else { "FOR UPDATE SKIP LOCKED".into() };
+            all.push(format!("{second}SELECT id, {c} FROM {t}{filter} ORDER BY {order} LIMIT {} {lock}", self.r.word("1|1|2|5|20")));
+        }
+        if self.r.pct(50) {
+            all.push(format!("UPDATE {t} SET {} WHERE id = {}", self.change(table, t), 1 + self.r.below(6)));
+        }
+        all.push(format!("/*2*/ SELECT COUNT(*) FROM (SELECT id FROM {t} FOR UPDATE SKIP LOCKED) d"));
+        all.push(self.r.word("COMMIT|COMMIT|ROLLBACK"));
+        all.join(";\n")
     }
 
     /// The table without a key: made anew in between, or not.

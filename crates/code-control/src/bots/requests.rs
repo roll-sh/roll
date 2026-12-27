@@ -431,7 +431,9 @@ pub(crate) fn request_json(code: &Code, r: &RequestRow) -> Value {
     let platform = (p["data"]["for"] == "platform").then(|| {
         let d = &p["data"];
         json!({ "approval": d["approval"], "tool": d["tool"], "product": d["product"], "action": d["action"], "resource": d["resource"], "outside": d["outside"] == true,
-            "creates": d["creates"] == true, "name": d["name"], "project": d["project"], "environment": d["environment"] })
+            "creates": d["creates"] == true, "name": d["name"], "project": d["project"], "environment": d["environment"],
+            // A card from before roll kept the call says it shows less: it has no yes.
+            "partial": d["partial"] != false || !d["call"].is_object(), "call": d["call"], "into": d["into"] })
     });
     let answer = r.answer.as_ref().map(|a| {
         let mut v = json!({ "option": a["option"], "text": a["text"] });

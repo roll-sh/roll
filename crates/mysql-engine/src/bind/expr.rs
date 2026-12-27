@@ -22,7 +22,7 @@ impl Binder<'_> {
         let bound = self.expr(e);
         let b = self.blocks.pop().unwrap();
         match std::mem::take(&mut self.missing) {
-            names if names.is_empty() => Ok(Some(bound?).filter(|_| b.subqueries.is_empty())),
+            names if names.is_empty() => { let e = bound?; Ok(b.subqueries.is_empty().then_some(e)) }
             names => Err(Fail::Missing(names)),
         }
     }
@@ -59,11 +59,11 @@ impl Binder<'_> {
             }
             A::Param(n) => match self.params.get(*n as usize) {
                 Some((v, ty)) => typing::constant(v.clone(), ty.clone()),
-                None => typing::constant(Value::Null, Type::varchar(0, self.types.env.collation)),
+                None if self.settings.executes == PREPARE => typing::constant(Value::Null, Type::varchar(0, self.types.env.collation)),
+                None => return Err(query::unbound(self.settings.executes).into()),
             },
             A::Column(name) => self.column(name)?,
             A::UserVar(name) => {
-                self.varying += 1;
                 let name = name.name.to_lowercase();
                 // Of the lengths the server says of one.
                 let mut ty = self.settings.user_vars.get(&name).map_or(Type::varchar(65_532, Collation::BINARY), |(_, t)| t.clone());
@@ -73,12 +73,21 @@ impl Binder<'_> {
                     Kind::LongText => ty.length = 50_331_645,
                     _ => {}
                 }
-                typing::of(ExprKind::UserVar(name), ty, true)
+                let kind = match self.settings.given {
+                    // What it is now, all through the statement: an index can be asked for it.
+                    true => ExprKind::Const(self.settings.user_vars.get(&name).map_or(Value::Null, |(v, _)| v.clone())),
+                    false => {
+                        self.varying += 1;
+                        ExprKind::UserVar(name)
+                    }
+                };
+                typing::of(kind, ty, true)
             }
             A::AssignUserVar { name, value } => {
                 self.note(e.span, 1287, "Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.");
                 let v = self.expr(value)?;
                 self.varying += 1;
+                self.assigns = true;
                 Expr { ty: v.ty.clone(), nullable: v.nullable, strength: v.strength, kind: ExprKind::AssignUserVar(name.name.to_lowercase(), Box::new(v)) }
             }
             A::SystemVar { scope, base, name } => {
@@ -187,6 +196,10 @@ impl Binder<'_> {
             }
             A::Exists(q) => {
                 let (n, _) = self.subquery(q)?;
+                let asked = &mut self.block().subqueries[n].query;
+                if let Some(root) = asked.root.any_row(asked.columns.len()) {
+                    *asked = Arc::new(Query { root, plain: None, ..Query::clone(asked) });
+                }
                 sure(ExprKind::Exists(n))
             }
             A::Case { operand, whens, otherwise } => {
@@ -565,7 +578,13 @@ impl Binder<'_> {
     }
 
     fn function(&mut self, name: &ast::ObjectName, written: &[ast::Expr]) -> Bound<Expr> {
-        let args = self.exprs(written)?;
+        // Any row's of the group will do, whatever ONLY_FULL_GROUP_BY says of its columns.
+        let any = name.schema.is_none() && name.name.name.eq_ignore_ascii_case("any_value");
+        let strict = self.settings.only_full_group_by;
+        self.settings.only_full_group_by = strict && !any;
+        let args = self.exprs(written);
+        self.settings.only_full_group_by = strict;
+        let args = args?;
         if let Some(d) = &self.definition {
             d.calls(name)?;
         }
@@ -657,7 +676,9 @@ impl Binder<'_> {
             let made = self.aggregate(a);
             let up = inner.len();
             self.blocks.extend(inner);
-            self.blocks[at + 1..].iter_mut().for_each(|b| drop(b.reads.insert(at)));
+            for b in &mut self.blocks[at + 1..] {
+                b.reads.insert(at);
+            }
             return Ok(made?.outer(up)?);
         }
         // Under another aggregate, in WHERE, ON or GROUP BY there are no groups yet.

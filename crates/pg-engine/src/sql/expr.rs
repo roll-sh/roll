@@ -69,6 +69,25 @@ pub struct Subquery {
     /// ORDER BY, DISTINCT ON, window clauses; an UPDATE's SET, RETURNING), which
     /// subquery_planner preprocesses before everything else of its level.
     pub tlist: bool,
+    /// What PostgreSQL makes of an EXISTS or ANY, from the query as written (`Binder::joined`).
+    pub joined: Joined,
+}
+
+/// What pull_up_sublinks and pull_up_subqueries make of an EXISTS or ANY sub-select. Decided as it is bound, by where and how it is written: the
+/// bound plan has conditions pushed below joins, constants folded and joins made that they never see. The pull-up here and the
+/// recheck after a lock wait (`exec::epq`) both go by it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Joined {
+    /// No join: a sub-plan, asked again for a new version of the row. One under OR, NOT (but NOT EXISTS), CASE, a function's argument .. , also when
+    /// folding brings it to the top of the condition; an EXISTS whose FROM reads the row; and any that isn't a condition's.
+    #[default]
+    No,
+    /// Its tables and conditions are the statement's own.
+    Merged,
+    /// A subquery of the statement, which has a row of it alone (ROW_MARK_COPY): what is in it isn't asked again.
+    Copy,
+    /// A UNION ALL: its arms' tables are the statement's, without a mark: read again whole.
+    Union,
 }
 
 /// A call of a user-defined function run as a subquery (`Subquery::func`), as the planner
@@ -90,6 +109,9 @@ pub struct FnShow {
     /// The call is a user-defined operator's (its name as shown): EXPLAIN shows `(a op b)`,
     /// an OpExpr, where the function isn't inlined.
     pub oper: Option<&'static str>,
+    /// It is in a condition no row of its query changes, tested once as a scan of it starts and not for each row
+    /// (RestrictInfo.pseudoconstant, a Result's One-Time Filter).
+    pub gates: std::sync::OnceLock<()>,
 }
 
 /// The constructs a user routine's `=` is called in, written out (it has no function for a
@@ -900,6 +922,57 @@ impl Expr {
         f(e)
     }
 
+    /// A sort or grouping key's expression as it was written: below the relabellings and the
+    /// collations the binder put around it to compare by (a COLLATE of the query's stays: it
+    /// makes another expression).
+    pub fn uncollated(&self) -> &Expr {
+        let mut e = self;
+        while let Expr::Collate(x, _, ..=-1) | Expr::Relabel(x, _) = e {
+            e = x;
+        }
+        e
+    }
+
+    /// A key with a sub-select in it made the one of `seen` that is the same query, or it is
+    /// added there: the parser reads both as one column (findTargetlistEntrySQL99).
+    pub fn one_of(&mut self, seen: &mut Vec<Expr>) {
+        let mut e = self;
+        while let Expr::Collate(x, _, ..=-1) | Expr::Relabel(x, _) = e {
+            e = x;
+        }
+        if e.has_query() {
+            match seen.iter().find(|s| s.same_query_as(e)) {
+                Some(s) => *e = s.clone(),
+                None => seen.push(e.clone()),
+            }
+        }
+    }
+
+    /// What there is to compute of a key: what a COLLATE of the query's is over.
+    pub fn unwritten(&self) -> &Expr {
+        match self {
+            Expr::Collate(x, ..) => x,
+            e => e,
+        }
+    }
+
+    /// The expression with every part equal to one of `made` read as the column that holds
+    /// it, `made[i]` (its `unwritten`) at `at + i` (set_upper_references, over a target list
+    /// with more than columns).
+    pub fn read_as(self, made: &[Expr], at: usize) -> Expr {
+        fn go(e: Expr, made: &[Expr], at: usize) -> Expr {
+            if let Some(i) = made.iter().position(|m| m.same_as(&e)) {
+                let col = Expr::Col(at + i, e.ty());
+                return match e {
+                    Expr::Collate(_, c, l) => Expr::Collate(Box::new(col), c, l),
+                    _ => col,
+                };
+            }
+            crate::stack::grow(|| e.map_children(&mut |c| Ok(go(c, made, at)))).expect("nothing here fails")
+        }
+        go(self, made, at)
+    }
+
     /// Columns of the current row this expression reads.
     pub fn columns(&self) -> Vec<usize> {
         let mut out = Vec::new();
@@ -1018,6 +1091,13 @@ impl Expr {
                     && a.params.iter().zip(&b.params).all(|(x, y)| x.same_query_as(y))
                     && a.left.len() == b.left.len()
                     && a.left.iter().zip(&b.left).all(|(x, y)| x.same_query_as(y))
+                    && a.ops.len() == b.ops.len()
+                    && a.ops.iter().zip(&b.ops).all(|(f, g)| same_fn(f, g))
+                    // (A function's call: of that function, whatever its body is.)
+                    && match (&a.call, &b.call) {
+                        (Some(f), Some(g)) => same_fn(&f.def, &g.def) && f.oper == g.oper,
+                        (f, g) => f.is_none() && g.is_none(),
+                    }
                     && as_written(&a.plan) == as_written(&b.plan)
             }
             // (Sublinks below a call or a cast: `abs((SELECT 1))`.)
@@ -1037,7 +1117,7 @@ impl Expr {
         }
     }
 
-    fn has_query(&self) -> bool {
+    pub fn has_query(&self) -> bool {
         let mut any = false;
         self.walk(&mut |x| any |= matches!(x, Expr::Subquery(_)));
         any
@@ -1104,7 +1184,9 @@ fn as_written(p: &crate::sql::plan::Plan) -> Vec<String> {
                 Expr::Subquery(mut s) => {
                     let q = std::sync::Arc::make_mut(&mut s.plan);
                     go(q, ctes, out);
-                    out.push(format!("{:?} {:?} {:?} {q:?}", s.kind, s.params, s.left));
+                    let ops: Vec<_> = s.ops.iter().map(|f| (f.oid, f.name)).collect();
+                    let call = s.call.as_ref().map(|c| (c.def.oid, c.def.name, c.oper));
+                    out.push(format!("{:?} {:?} {:?} {ops:?} {call:?} {q:?}", s.kind, s.params, s.left));
                     s.id = 0;
                     Expr::Subquery(s)
                 }
@@ -1961,6 +2043,8 @@ fn eval_here(e: &Expr, row: &[Value], ctx: &ExecCtx) -> Result<Value> {
 
 /// Whether a row passes the quals `e`: conjunct by conjunct up to the first that isn't true. A NULL ends
 /// it as false does, and what follows isn't evaluated (ExecQual), as it is of an AND's value.
+/// (**Whatever decides on a row asks this, never `eval` for true**: a policy's condition stands before the
+/// statement's own. What is one expression to PostgreSQL isn't a list: a CHECK, a FILTER, a publication's.)
 pub fn eval_bool(e: &Expr, row: &[Value], ctx: &ExecCtx) -> Result<bool> {
     if let Expr::And(quals) = e {
         for q in quals {

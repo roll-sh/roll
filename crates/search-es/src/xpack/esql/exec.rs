@@ -326,6 +326,8 @@ pub(super) fn verification_at(src: &str, at: usize, msg: &str) -> EsError {
 #[derive(Clone, Debug)]
 enum CE {
     Lit(V),
+    /// A function's constant argument, worked out while compiling ([`Compiler::settle`]).
+    Const(std::sync::Arc<Constant>),
     Col(usize),
     Neg(Box<CE>),
     Not(Box<CE>),
@@ -357,6 +359,41 @@ enum CE {
     ToLocal(Box<CE>, crate::time::Zone),
     /// The inverse: a wall-clock date of the zone back to the instant.
     FromLocal(Box<CE>, crate::time::Zone),
+}
+
+/// The value of a constant expression and the warnings it gave (whatever reads it gives them
+/// again), charged while something holds it.
+#[derive(Debug)]
+struct Constant {
+    value: V,
+    warnings: Vec<String>,
+    _held: memory::Held,
+}
+
+/// Whether `c` reads nothing of a row or a group. Recurses as [`eval`] does.
+fn constant(c: &CE) -> bool {
+    let all = |list: &[CE]| list.iter().all(constant);
+    crate::stack::maybe_grow(|| match c {
+        CE::Lit(_) | CE::Const(_) => true,
+        CE::Col(_) | CE::Agg(_) => false,
+        CE::Neg(x) | CE::Not(x) | CE::IsNull(x, _) | CE::Like(x, ..) | CE::AmdAverage(x) | CE::Cast(x, _) | CE::Bucket(x, _) | CE::Match(x, _) | CE::ToLocal(x, _) | CE::FromLocal(x, _) => constant(x),
+        CE::Arith(_, a, b, ..) | CE::Cmp(_, a, b, _) | CE::And(a, b) | CE::Or(a, b) | CE::DateShift(a, b, _) => constant(a) && constant(b),
+        CE::In(x, list, ..) => constant(x) && all(list),
+        CE::Call(_, args, _) | CE::Fn(_, args, ..) | CE::Case(args, _) => all(args),
+    })
+}
+
+/// The value of `a`, a function's argument compiled to `c`, when it's constant.
+fn constant_value<'a>(a: &'a Expr, c: &'a CE) -> Option<&'a V> {
+    match (&a.kind, c) {
+        // As written, whatever it was converted to.
+        (ExprKind::Lit(v), _) => Some(v),
+        // An options map.
+        (ExprKind::Call(..), CE::Lit(_)) => None,
+        (_, CE::Lit(v)) => Some(v),
+        (_, CE::Const(k)) => Some(&k.value),
+        _ => None,
+    }
 }
 
 /// The conversion function a `::type` cast to a type outside [`DataType::parse_name`] calls
@@ -677,6 +714,21 @@ impl Compiler<'_> {
         }
     }
 
+    /// Works out `c`, a function's argument, when it's constant, as Elasticsearch folds it
+    /// while planning. Its value takes its place, so calls around it read that. One that fails
+    /// stays as it is.
+    fn settle(&self, c: &mut CE) -> EsResult<()> {
+        if matches!(c, CE::Lit(_) | CE::Const(_)) || !constant(c) {
+            return Ok(());
+        }
+        let mut w = Warnings::default();
+        if let Ok(value) = eval(c, &[], &[], &mut w) {
+            let held = self.src.mem.hold(memory::value_heap(&value), memory::REUSED_ARRAYS)?;
+            *c = CE::Const(std::sync::Arc::new(Constant { value, warnings: w.list, _held: held }));
+        }
+        Ok(())
+    }
+
     /// Recurses once per level of `e` (bounded by the parser's expression depth).
     fn compile(&mut self, e: &Expr) -> EsResult<(CE, DataType)> {
         crate::stack::maybe_grow(|| self.compile_at(e))
@@ -815,7 +867,7 @@ impl Compiler<'_> {
             }
             ExprKind::IsNull(x, neg) => (CE::IsNull(Box::new(self.compile(x)?.0), *neg), DataType::Boolean),
             ExprKind::Like(x, p, rlike, neg) => {
-                let m = Matcher::new(p, *rlike, self.src.sql).map_err(|msg| super::parser::parse_error(self.src, e.start, &msg))?;
+                let m = self.src.mem.charging_automata(|| Matcher::new(p, *rlike, self.src.sql))?.map_err(|msg| super::parser::parse_error(self.src, e.start, &msg))?;
                 (CE::Like(Box::new(self.compile(x)?.0), std::sync::Arc::new(m), *neg, at_of(self.src, e)), DataType::Boolean)
             }
             ExprKind::In(x, list, neg) => {
@@ -857,7 +909,13 @@ impl Compiler<'_> {
                 if xt.is_grid()
                     && let Some(f) = functions::conversion_to(t)
                 {
-                    return self.compile(&Expr::new(ExprKind::Call(functions::name_of(f).into(), vec![(**x).clone()]), e.start, e.end));
+                    let ty = if self.src.sql {
+                        f.result_type(&[xt])
+                    } else {
+                        let arg = functions::Arg { ty: xt, text: &self.src[x.start..x.end], lit: None };
+                        functions::check(f, functions::name_of(f), &self.src[e.start..e.end], super::parser::location(self.src, e.start), &[arg])?
+                    };
+                    return Ok((CE::Fn(f, vec![c], vec![xt], at_of(self.src, e)), ty));
                 }
                 (CE::Cast(Box::new(c), t), t)
             }
@@ -967,7 +1025,7 @@ impl Compiler<'_> {
                     let mut extra = Vec::new();
                     let call = &self.src[e.start..e.end];
                     for (i, a) in args.iter().enumerate().skip(1) {
-                        match fold(self.src, a) {
+                        match fold(self.src, a)? {
                             Some(v) => extra.push(v),
                             None if matches!(name.as_str(), "count_distinct" | "percentile" | "top" | "sample") => {
                                 return Err(verification(self.src, e.start, &format!("{} argument of [{call}] must be a constant, received [{}]", ["first", "second", "third", "fourth"][i.min(3)], &self.src[a.start..a.end])));
@@ -1039,7 +1097,7 @@ impl Compiler<'_> {
                         let mut m = crate::json::Map::new();
                         for kv in pairs.chunks(2) {
                             if let [k, v] = kv
-                                && let (ExprKind::Lit(V::Str(key)), Some(val)) = (&k.kind, fold(self.src, v))
+                                && let (ExprKind::Lit(V::Str(key)), Some(val)) = (&k.kind, fold(self.src, v)?)
                             {
                                 m.insert(key.clone(), val.to_json(val.type_of()));
                             }
@@ -1098,9 +1156,11 @@ impl Compiler<'_> {
                         f.result_type(&ts)
                     } else {
                         // Constant expressions count as constants (Elasticsearch folds them).
-                        let folded: Vec<Option<V>> = args.iter().map(|a| fold(self.src, a)).collect();
+                        for c in &mut cs {
+                            self.settle(c)?;
+                        }
                         let argv: Vec<functions::Arg<'_>> =
-                            args.iter().zip(&ts).zip(&folded).map(|((a, t), lit)| functions::Arg { ty: *t, text: &self.src[a.start..a.end], lit: lit.as_ref() }).collect();
+                            args.iter().zip(&ts).zip(&cs).map(|((a, t), c)| functions::Arg { ty: *t, text: &self.src[a.start..a.end], lit: constant_value(a, c) }).collect();
                         functions::check(f, name, &self.src[e.start..e.end], super::parser::location(self.src, e.start), &argv)?
                     };
                     // Zone-sensitive functions read the date as the zone's wall clock.
@@ -1162,6 +1222,10 @@ fn eval(c: &CE, row: &[V], aggs: &[V], w: &mut Warnings) -> EsResult<V> {
 fn eval_at(c: &CE, row: &[V], aggs: &[V], w: &mut Warnings) -> EsResult<V> {
     Ok(match c {
         CE::Lit(v) => v.clone(),
+        CE::Const(k) => {
+            k.warnings.iter().for_each(|m| w.add(m.clone()));
+            k.value.clone()
+        }
         CE::Col(i) => row.get(*i).cloned().unwrap_or(V::Null),
         CE::Agg(i) => aggs.get(*i).cloned().unwrap_or(V::Null),
         CE::Neg(x) => match eval(x, row, aggs, w)? {
@@ -1356,20 +1420,26 @@ fn eval_at(c: &CE, row: &[V], aggs: &[V], w: &mut Warnings) -> EsResult<V> {
 }
 
 /// The value of a constant expression (no column, no aggregation), as Elasticsearch folds
-/// constants while planning; `None` when `e` reads columns or doesn't compile.
-pub fn fold(text: &str, e: &Expr) -> Option<V> {
+/// constants while planning; `None` when `e` reads columns or doesn't compile. What it takes is
+/// `src`'s query's: its value is charged until the query ends.
+pub fn fold(src: &Src<'_>, e: &Expr) -> EsResult<Option<V>> {
     if let ExprKind::Lit(v) = &e.kind {
-        return Some(v.clone());
+        return Ok(Some(v.clone()));
     }
     let mut r = std::collections::HashSet::new();
     refs(e, &mut r);
     if !r.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let res = Resources::default();
-    let src = Src { text, sql: false, locale: None, res: &res, tz: None, mem: Memory::default() };
-    let (c, _) = Compiler { src: &src, cols: &[], aggs: None }.compile(e).ok()?;
-    eval(&c, &[], &[], &mut Warnings::default()).ok()
+    let plain = Src { text: src.text, sql: false, locale: None, res: &Resources::default(), tz: None, mem: src.mem.clone() };
+    let c = match (Compiler { src: &plain, cols: &[], aggs: None }).compile(e) {
+        Ok((c, _)) => c,
+        Err(e) if e.status == 429 => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let Ok(v) = eval(&c, &[], &[], &mut Warnings::default()) else { return Ok(None) };
+    src.mem.hold(memory::value_heap(&v), memory::REUSED_ARRAYS)?.keep();
+    Ok(Some(v))
 }
 
 /// Comparisons between dates or IPs and string literals convert the literal.
@@ -1683,17 +1753,13 @@ fn compile_stage(src: &Src<'_>, cmd: &Cmd, cols: &[Col]) -> EsResult<(Stage, Vec
                 return Err(verification(src, cond.start, &format!("Condition expression needs to be boolean, found [{}]", t.name().to_ascii_uppercase())));
             }
             // Equalities of a left column with a lookup field key the lookup rows.
-            fn conjuncts<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+            let (mut parts, mut todo): (Vec<&Expr>, Vec<&Expr>) = (Vec::new(), vec![cond]);
+            while let Some(e) = todo.pop() {
                 match &e.kind {
-                    ExprKind::Bin(BinOp::And, a, b) => {
-                        conjuncts(a, out);
-                        conjuncts(b, out);
-                    }
-                    _ => out.push(e),
+                    ExprKind::Bin(BinOp::And, a, b) => todo.extend([&**b, &**a]),
+                    _ => parts.push(e),
                 }
             }
-            let mut parts = Vec::new();
-            conjuncts(cond, &mut parts);
             let (mut eq, mut lk_idx) = (Vec::new(), Vec::new());
             for p in parts {
                 if let ExprKind::Bin(BinOp::Eq, a, b) = &p.kind
@@ -5569,6 +5635,75 @@ mod tests {
         let mut w = Warnings::default();
         let e = run_rest(&Src { text: &parsed.src, sql: false, locale: None, res: &Resources::default(), tz: None, mem: Memory::default() }, table(), &parsed.cmds[1..], &mut w).unwrap_err();
         assert_eq!(e.reason(), "Found 1 problem\nline 1:19: Unknown column [nofield]");
+    }
+
+    /// `expr` over [`table`]'s first row, with the query's warnings (every row's).
+    fn answer(expr: &str, mem: Memory) -> EsResult<(V, Vec<String>)> {
+        let q = super::super::parser::parse(&format!("ROW z = 1 | EVAL r = {expr} | KEEP r"), &[], &[])?;
+        let mut w = Warnings::default();
+        let mut t = run_rest(&Src { text: &q.src, sql: false, locale: None, res: &Resources::default(), tz: None, mem }, table(), &q.cmds[1..], &mut w)?;
+        Ok((t.rows.swap_remove(0).swap_remove(0), w.list))
+    }
+
+    #[test]
+    fn constant_arguments_are_worked_out_once() {
+        let text = |s: &str| V::Str(s.into());
+        for (expr, want) in [
+            (r#"LENGTH(CONCAT("ab", REPEAT("c", 1 + 2)))"#, V::Int(5)),
+            (r#"SUBSTRING(TRIM("  abc "), 2, LENGTH("xy"))"#, text("bc")),
+            (r#"a + LENGTH(TO_UPPER("xyz"))"#, V::Int(4)),
+            (r#"CONCAT(b, TO_STRING(ABS(TO_LONG("9") - 12)))"#, text("x3")),
+            (r#"COALESCE(null, CASE(b == "x", TO_LOWER("K"), "l"))"#, text("k")),
+            (r#"TO_GEOHASH("u4pr")::keyword"#, text("u4pr")),
+            (r#"LENGTH(TO_GEOHASH(CONCAT("u4", "pr"))::keyword)"#, V::Int(4)),
+        ] {
+            assert_eq!(answer(expr, Memory::default()).unwrap(), (want, Vec::new()), "{expr}");
+        }
+        // One that fails is null, with its warnings once, wherever it stands.
+        let failed = |at: usize| {
+            vec![
+                format!("Line 1:{at}: evaluation of [TO_INTEGER(CONCAT(\"x\", \"1\"))] failed, treating result as null. Only first 20 failures recorded."),
+                format!("Line 1:{at}: org.elasticsearch.xpack.esql.core.InvalidArgumentException: Cannot parse number [x1]"),
+            ]
+        };
+        assert_eq!(answer(r#"TO_INTEGER(CONCAT("x", "1"))"#, Memory::default()).unwrap(), (V::Null, failed(22)));
+        assert_eq!(answer(r#"COALESCE(ABS(ABS(TO_INTEGER(CONCAT("x", "1")))), 7)"#, Memory::default()).unwrap(), (V::Int(7), failed(39)));
+        for (expr, why) in [
+            (r#"MV_SORT(b, CONCAT("a", "b"))"#, "Invalid order value in [MV_SORT(b, CONCAT(\"a\", \"b\"))], expected one of [ASC, DESC] but got [ab]"),
+            (r#"REPEAT("a", 1 - 3)"#, "Number parameter cannot be negative, found [-2]"),
+            ("ROUND_TO(a, 1, a + 1)", "Found 1 problem\nline 1:22: third argument of [ROUND_TO(a, 1, a + 1)] must be a constant, received [a + 1]"),
+        ] {
+            assert_eq!(answer(expr, Memory::default()).unwrap_err().reason(), why, "{expr}");
+        }
+    }
+
+    #[test]
+    fn a_querys_constants_are_charged_while_it_runs() {
+        let of = |bytes| search_aggs::memory::MemoryBudget::new(bytes);
+        let expr = r#"LENGTH(REPEAT("a", 100000))"#;
+        let room = of(1 << 20);
+        assert_eq!(answer(expr, Memory::new(room.clone())).unwrap().0, V::Int(100_000));
+        assert_eq!(room.used(), 0);
+        let e = answer(expr, Memory::new(of(50_000))).unwrap_err();
+        assert_eq!((e.status, &*e.kind), (429, "circuit_breaking_exception"));
+        // Those that are only folded, too: an aggregation's parameters, options.
+        let folded = |expr: &str, mem: Memory| {
+            let q = super::super::parser::parse(&format!("ROW r = {expr}"), &[], &[]).unwrap();
+            let Cmd::Row(list) = &q.cmds[0] else { panic!() };
+            fold(&Src { text: &q.src, sql: false, locale: None, res: &Resources::default(), tz: None, mem }, &list[0].expr)
+        };
+        let mem = Memory::new(room.clone());
+        assert_eq!(folded(r#"REPEAT("a", 100000)"#, mem.clone()).unwrap(), Some(V::Str("a".repeat(100_000))));
+        assert!(room.used() >= 100_000);
+        drop(mem);
+        assert_eq!(room.used(), 0);
+        assert_eq!(folded(r#""ab" RLIKE "a.*""#, Memory::new(room.clone())).unwrap(), Some(V::Bool(true)));
+        assert_eq!(room.used(), 0);
+        assert_eq!(folded("TO_LOWER(1, 2)", Memory::new(room)).unwrap(), None);
+        for (expr, bytes) in [(r#"REPEAT("a", 100000)"#, 50_000), (r#""ab" RLIKE "a.*""#, 1_000)] {
+            let e = folded(expr, Memory::new(of(bytes))).unwrap_err();
+            assert_eq!((e.status, &*e.kind), (429, "circuit_breaking_exception"), "{expr}");
+        }
     }
 
     #[test]

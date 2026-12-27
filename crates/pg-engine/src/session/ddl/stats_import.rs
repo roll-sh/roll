@@ -311,7 +311,7 @@ impl Ddl<'_, '_> {
     /// one ANALYZE handles, the current user allowed to MAINTAIN its table; its table (and it)
     /// ShareUpdateExclusiveLock'ed.
     fn stats_target(&self, schema: &str, name: &str) -> Result<Target> {
-        let soid = self.cat.schema_oid(schema)?;
+        let soid = self.schema_to_look_in(schema)?;
         let rel = self
             .cat
             .relation_in(soid, name)
@@ -986,7 +986,7 @@ pub(crate) fn relation_lock_rows(ctx: &ExecCtx) -> Vec<Vec<Value>> {
     let now = crate::types::datetime::Clock::system().now;
     // The cluster's locks: this database's, then the other open ones' (a closed database
     // has no sessions).
-    let others = ctx.sess.cluster.opened_databases();
+    let others = ctx.sess.cluster.locking_databases();
     let mut locks: Vec<_> = ctx.sess.db.locks.snapshot().into_iter().chain(
         others.iter().filter(|d| !Arc::ptr_eq(d, &ctx.sess.db)).flat_map(|d| d.locks.snapshot()),
     ).collect();

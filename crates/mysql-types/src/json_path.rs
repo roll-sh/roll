@@ -1,7 +1,7 @@
 //! JSON paths: `$.a[0]`, `$[last]`, `$[1 to 3]`, `$.*`, `$**.b`.
 
 use crate::error::{Error, Result};
-use crate::json::{Json, key_order, push};
+use crate::json::{Json, MAX_DEPTH, key_order, push, too_deep};
 use crate::work::{Held, Work};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -261,14 +261,19 @@ pub enum Edit {
     ArrayInsert(Json),
 }
 
-/// Edits `doc` at `path`. What the path doesn't find changes nothing. The answer is how deep the document
-/// is now where it was changed.
-pub fn edit(doc: &mut Json, path: &Path, e: Edit, work: &mut Work) -> Result<usize> {
+/// Edits `doc` at `path`. What the path doesn't find changes nothing. 3157 when the document is too deep now: only
+/// where it was changed is looked at, and each edit is, so that many don't add up.
+pub fn edit(doc: &mut Json, path: &Path, e: Edit, work: &mut Work) -> Result<()> {
+    if edited(doc, path, e, work)? > MAX_DEPTH { Err(too_deep()) } else { Ok(()) }
+}
+
+/// How many arrays and objects are in one another now where it was changed.
+fn edited(doc: &mut Json, path: &Path, e: Edit, work: &mut Work) -> Result<usize> {
     let Some((last, before)) = path.legs.split_last() else {
         return Ok(match e {
             Edit::Set(v) | Edit::Replace(v) => {
                 *doc = v;
-                doc.depth()
+                doc.nested()
             }
             Edit::ArrayAppend(v) => append(doc, v, work)?,
             _ => 0,
@@ -297,7 +302,7 @@ pub fn edit(doc: &mut Json, path: &Path, e: Edit, work: &mut Work) -> Result<usi
             (Json::Array(a), Leg::Cell(p)) => {
                 let i = p.at(a.len()).unwrap_or(0).min(a.len());
                 work.step(moved(a.len(), i))?;
-                let under = 1 + v.depth();
+                let under = 1 + v.nested();
                 a.insert(i, v);
                 under
             }
@@ -329,7 +334,7 @@ pub fn edit(doc: &mut Json, path: &Path, e: Edit, work: &mut Work) -> Result<usi
 }
 
 fn append(x: &mut Json, v: Json, work: &mut Work) -> Result<usize> {
-    let under = 1 + v.depth();
+    let under = 1 + v.nested();
     match x {
         Json::Array(a) => {
             a.push(v);
@@ -338,7 +343,7 @@ fn append(x: &mut Json, v: Json, work: &mut Work) -> Result<usize> {
         _ => {
             work.step(x.heap_size() / 32)?;
             let old = std::mem::take(x);
-            let under = under.max(1 + old.depth());
+            let under = under.max(1 + old.nested());
             *x = Json::Array(vec![old, v]);
             Ok(under)
         }
@@ -363,7 +368,7 @@ fn place_mut<'a>(j: &'a mut Json, leg: &Leg) -> Option<&'a mut Json> {
 }
 
 fn put(at: &mut Json, last: &Leg, v: Json, replace: bool, add: bool, work: &mut Work) -> Result<usize> {
-    let under = 1 + v.depth();
+    let under = 1 + v.nested();
     let inside = goes_in(at, last);
     if let Some(x) = place_mut(at, last) {
         if replace {
@@ -390,7 +395,7 @@ fn put(at: &mut Json, last: &Leg, v: Json, replace: bool, add: bool, work: &mut 
         (x, Leg::Cell(p)) if !matches!(x, Json::Array(_)) => {
             work.step(x.heap_size() / 32)?;
             let old = std::mem::take(x);
-            let under = under.max(1 + old.depth());
+            let under = under.max(1 + old.nested());
             *x = Json::Array(if matches!(p, Place::Start(_)) { vec![old, v] } else { vec![v, old] });
             return Ok(under);
         }

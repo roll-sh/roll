@@ -375,7 +375,8 @@ impl Parser<'_> {
                 text
             }
         };
-        String::from_utf8_lossy(&text).chars().take(LONGEST_NAME).collect()
+        let text = String::from_utf8_lossy(&text);
+        text[..text.floor_char_boundary(LONGEST_NAME)].to_string()
     }
 
     pub fn order_by(&mut self) -> Res<Vec<OrderItem>> {
@@ -535,7 +536,10 @@ impl Parser<'_> {
 
     /// Tables with their joins. `first` is the first of them, if it was parsed already.
     fn table_ref(&mut self, first: Option<TableRef>) -> Res<TableRef> {
+        // As high as it is, it comes under the joins.
+        let under = if first.is_some() { self.high } else { 0 };
         self.nest(|p| {
+            p.high = under;
             let start = first.as_ref().map_or(p.tok.start, |t| t.span.start as usize);
             let first = match first {
                 Some(table) => table,
@@ -800,7 +804,7 @@ fn misplaced_into() -> ParseError {
     ParseError::new(3954, "HY000", message)
 }
 
-/// How many characters of an expression's text name its column.
+/// How many bytes of an expression's text name its column.
 const LONGEST_NAME: usize = 255;
 
 /// Puts tables and joins together: those that come before the `until`th table was read. A join with
@@ -822,7 +826,7 @@ fn join_up(
         && let Some(join) = joins.next()
     {
         let (right, on) = match join.on {
-            Some((on, end)) if end > *read + 1 => (join_up(tables, joins, end, read, span), Some(on)),
+            Some((on, end)) if end > *read + 1 => (crate::deeper(|| join_up(tables, joins, end, read, span)), Some(on)),
             Some((on, _)) => (take(tables, read), Some(on)),
             None => (take(tables, read), None),
         };

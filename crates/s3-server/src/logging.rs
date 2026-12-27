@@ -281,7 +281,19 @@ pub(crate) async fn flush(server: &Server) -> usize {
         return 0;
     }
     let mut groups: BTreeMap<(String, String, Option<String>, String), Vec<Line>> = BTreeMap::new();
+    // Several buckets may log to one of this name, and not all of them were set to the one there is now.
+    let mut sent: HashMap<(String, String), bool> = HashMap::new();
     for l in lines {
+        let goes = *sent.entry((l.source.clone(), l.target.target_bucket.clone())).or_insert_with(|| {
+            let to = server.store.sent_to(&l.source, kind::LOGGING, "", &l.target.target_bucket, l.at_ms);
+            if let Err(e) = &to {
+                tracing::warn!(source = l.source, target = l.target.target_bucket, error = %e, "access logs aren't delivered; dropping them");
+            }
+            to.is_ok()
+        });
+        if !goes {
+            continue;
+        }
         let source = if l.target.partition_date_source.is_some() { l.source.clone() } else { String::new() };
         groups.entry((l.target.target_bucket.clone(), l.target.target_prefix.clone(), l.target.partition_date_source.clone(), source)).or_default().push(l);
     }

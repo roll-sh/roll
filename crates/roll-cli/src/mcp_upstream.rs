@@ -318,10 +318,14 @@ pub struct Limits {
 }
 
 /// Whether a reader can't see `c`, or it changes what they see around it: controls (escape
-/// sequences start with one), zero-width and bidirectional marks, and Unicode's tag block. The
-/// dashboard's `UNSEEN`, and the Arabic letter mark.
+/// sequences start with one), Unicode's format characters (zero-width and bidirectional marks,
+/// tags) and line separators, and letters that are drawn as nothing. The dashboard's `UNSEEN`
+/// (`lib/sent.ts`), but for line breaks and tabs, which [`line`] adds.
 fn unseen(c: char) -> bool {
-    matches!(c as u32, 0x00..=0x08 | 0x0b..=0x1f | 0x7f..=0x9f | 0xad | 0x61c | 0x200b..=0x200f | 0x2028..=0x202e | 0x2060..=0x206f | 0xfeff | 0xfff9..=0xfffb | 0xe0000..=0xe007f)
+    matches!(c as u32,
+        0x00..=0x08 | 0x0b..=0x1f | 0x7f..=0x9f | 0xad | 0x34f | 0x600..=0x605 | 0x61c | 0x6dd | 0x70f | 0x890..=0x891 | 0x8e2
+        | 0x115f..=0x1160 | 0x180e | 0x200b..=0x200f | 0x2028..=0x202e | 0x2060..=0x206f | 0x2800 | 0x3164 | 0xfeff | 0xffa0 | 0xfff9..=0xfffb
+        | 0x110bd | 0x110cd | 0x13430..=0x1343f | 0x1bca0..=0x1bca3 | 0x1d173..=0x1d17a | 0xe0000..=0xe0fff)
 }
 
 fn escaped(text: &str, hide: impl Fn(char) -> bool) -> String {
@@ -891,7 +895,7 @@ fn connection(u: &Value) -> String {
 }
 
 /// Where the dashboard is (`ROLL_WEB_URL`, else the API's own origin).
-fn dashboard(api: &Api) -> String {
+pub(crate) fn dashboard(api: &Api) -> String {
     let web = std::env::var("ROLL_WEB_URL").ok().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| api.base.clone());
     format!("{}/dashboard/access", web.trim_end_matches('/'))
 }
@@ -1261,7 +1265,7 @@ mod tests {
         let d = json!({ "name": "t", "description": "safe\u{1b}[2J\rline two\n\u{202e}reversed\u{e0041}", "inputSchema": { "b": 1, "a": "x\u{9b}31m" } });
         let text = definition(&d, "  ");
         assert_eq!(text, "  description:\n    safe\\u{1b}[2J\\u{d}line two\n    \\u{202e}reversed\\u{e0041}\n  input schema:\n    {\n      \"a\": \"x\\u{9b}31m\",\n      \"b\": 1\n    }\n");
-        assert_eq!(line("a\nb\tc\u{61c}"), "a\\u{a}b\\u{9}c\\u{61c}");
+        assert_eq!(line("a\nb\tc\u{61c}\u{2800}\u{ffa0}"), "a\\u{a}b\\u{9}c\\u{61c}\\u{2800}\\u{ffa0}");
         let json = json_text(&d);
         assert!(json.chars().all(|c| c == '\n' || !unseen(c)), "{json:?}");
         assert_eq!(serde_json::from_str::<Value>(&json).unwrap(), d);

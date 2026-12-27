@@ -7,7 +7,7 @@ use super::{Binder, Clause, CteDef, Scope, ScopeCol, ScopeRel, derived_rel, tabl
 use crate::catalog::Relation;
 use crate::catalog::system::SysTable;
 use crate::error::{Error, Result, code};
-use crate::sql::expr::Expr;
+use crate::sql::expr::{Expr, Joined, SubqueryKind};
 use crate::sql::func::FuncDef;
 use crate::sql::plan::{
     CallRow, JoinKind, OutCol, Plan, RowMark, ScanPlan, SetOpKind, SortKey, SrfCall, Wait, WinFunc, WindowCall,
@@ -1278,15 +1278,46 @@ impl Binder<'_, '_> {
                 }
                 _ => plan,
             };
+            // (transformSetOperationTree: a set operation with an ORDER BY, LIMIT or WITH of its
+            // own is a leaf.)
+            let mut plan = plan;
+            let limited = n.limit_count.is_some() || n.limit_offset.is_some();
+            let below = match &mut plan {
+                Plan::SetOp { tree: Some(t), .. } | Plan::Append { inh: None, tree: Some(t), .. }
+                    if nested && n.with_clause.is_none() && n.sort_clause.is_empty() && !limited =>
+                {
+                    let t = Arc::make_mut(t);
+                    t.nested = true;
+                    (t.others.clone(), t.barred.clone())
+                }
+                plan => {
+                    // (A leaf made a level of its own already, "*SELECT* n".)
+                    let level: &Plan = match plan {
+                        Plan::Barrier { input, alias, .. } if alias.starts_with("*SELECT* ") => input,
+                        p => p,
+                    };
+                    let distinct_on = n.distinct_clause.iter().any(|d| d.node.is_some());
+                    let closed = limited || grouping_sets_subquery(level);
+                    let mut barred = optimize::unsafe_outputs(level);
+                    barred.resize(cols.len(), false);
+                    let on = distinct_on.then(|| optimize::distinct_on_unsafe(level)).flatten();
+                    for (i, b) in barred.iter_mut().enumerate() {
+                        *b |= closed
+                            || on.as_ref().is_some_and(|u| u.get(i) == Some(&true))
+                            || optimize::window_unsafe(level).is_some_and(|u| u.get(i) == Some(&true));
+                    }
+                    (Vec::new(), barred)
+                }
+            };
             // (A leaf query not made a level of its own yet: its number and ORDER BY's
             // length, for one its columns' coercion makes one.)
             let leaf_level = index
                 .filter(|_| !matches!(plan, Plan::Barrier { .. }))
                 .map(|i| (i, (!n.sort_clause.is_empty()).then_some(n.sort_clause.len())));
-            Ok::<_, Error>((plan, cols, leaf_level))
+            Ok::<_, Error>((plan, cols, leaf_level, below))
         };
-        let (lp, lcols, llevel) = leaf(self, s.larg.as_deref().unwrap())?;
-        let (rp, rcols, rlevel) = leaf(self, s.rarg.as_deref().unwrap())?;
+        let (lp, lcols, llevel, lbelow) = leaf(self, s.larg.as_deref().unwrap())?;
+        let (rp, rcols, rlevel, rbelow) = leaf(self, s.rarg.as_deref().unwrap())?;
         if lcols.len() != rcols.len() {
             // (At the right query's first target, as written.)
             let r = s.rarg.as_deref().unwrap();
@@ -1329,6 +1360,11 @@ impl Binder<'_, '_> {
         if !lcols.iter().zip(&types).all(|(c, t)| same(c, t)) || !rcols.iter().zip(&types).all(|(c, t)| same(c, t)) {
             self.setop_coerced = true;
         }
+        let set = |v: &[bool], i: usize| v.get(i) == Some(&true);
+        let other = |cols: &[OutCol], below: &[bool], i: usize| set(below, i) || !same(&cols[i], &types[i]);
+        let others = (0..types.len()).map(|i| other(&lcols, &lbelow.0, i) || other(&rcols, &rbelow.0, i)).collect();
+        let barred = (0..types.len()).map(|i| set(&lbelow.1, i) || set(&rbelow.1, i)).collect();
+        let tree = Some(Arc::new(crate::sql::plan::SetTree { nested: false, others, barred }));
         let lp = self.coerce_setop_leaf(lp, &lcols, &types, llevel)?;
         let rp = self.coerce_setop_leaf(rp, &rcols, &types, rlevel)?;
         // The output collations (select_common_collation): differing explicit ones are an
@@ -1415,6 +1451,7 @@ impl Binder<'_, '_> {
                 inh: None,
                 alias: None,
                 pw: None,
+                tree,
             }
         } else {
             // Columns under a nondeterministic collation compare by it.
@@ -1433,10 +1470,10 @@ impl Binder<'_, '_> {
                 .collect();
             let (mut left, mut right) = (Arc::new(lp), Arc::new(rp));
             // generate_nonunion_paths: INTERSECT puts the input with fewer groups first.
-            if kind == SetOpKind::Intersect
+            let turned = kind == SetOpKind::Intersect
                 && !self.deparse
-                && crate::sql::explain::setop_shape(&left, &right, true, self.ctx).0
-            {
+                && crate::sql::explain::setop_shape(&left, &right, true, self.ctx).0;
+            if turned {
                 std::mem::swap(&mut left, &mut right);
             }
             Plan::SetOp {
@@ -1450,6 +1487,8 @@ impl Binder<'_, '_> {
                     Vec::new()
                 },
                 sub: None,
+                turned,
+                tree,
             }
         };
         Ok((plan, cols))
@@ -1906,6 +1945,8 @@ impl Binder<'_, '_> {
 
     fn bind_simple_select(&mut self, s: &pb::SelectStmt) -> Result<(Plan, Vec<OutCol>)> {
         let keep_unknown = std::mem::take(&mut self.keep_unknown);
+        let as_written = !s.group_clause.is_empty() || !s.distinct_clause.is_empty();
+        self.level().st.as_written = as_written;
         // Named windows.
         for w in &s.window_clause {
             if let Some(NodeEnum::WindowDef(wd)) = inner(w) {
@@ -1944,6 +1985,8 @@ impl Binder<'_, '_> {
         let from = self.bind_from(&s.from_clause, locking.as_ref());
         self.from_stmt = saved_from;
         let mut plan = from?;
+        let lv = self.level();
+        lv.written.from_reads |= lv.reads > 0;
 
         // Grouping sets null the columns a set leaves out: virtual generated columns that
         // wouldn't go NULL with them are computed below (their PlaceHolderVars).
@@ -1978,6 +2021,9 @@ impl Binder<'_, '_> {
                 }
             };
             let pred = self.simplify_where(pred);
+            let below = self.level().on_reads > 0;
+            self.note_joins_read(&pred, below);
+            optimize::mark_gates(&pred);
             let (src, parts) = if self.deparse {
                 (Vec::new(), Vec::new())
             } else {
@@ -2084,7 +2130,9 @@ impl Binder<'_, '_> {
         let having = match s.having_clause.as_deref() {
             Some(h) => {
                 let e = self.in_clause(Clause::Having, |b| b.bind_expr(h))?;
-                Some(self.coerce_bool_at(e, "HAVING", h)?)
+                let e = self.coerce_bool_at(e, "HAVING", h)?;
+                optimize::mark_gates(&e);
+                Some(e)
             }
             None => None,
         };
@@ -2092,11 +2140,19 @@ impl Binder<'_, '_> {
         // DISTINCT / DISTINCT ON
         let distinct_all = s.distinct_clause.len() == 1 && s.distinct_clause[0].node.is_none();
         let mut distinct_on: Vec<Expr> = Vec::new();
+        // (The sub-selects they name, as one that is written twice is one column.)
+        let mut queries: Option<Vec<Expr>> = None;
+        let mut once = |e: &mut Expr| {
+            if e.has_query() {
+                e.one_of(queries.get_or_insert_with(|| targets.iter().map(|t| &t.expr).filter(|t| t.has_query()).cloned().collect()));
+            }
+        };
         if !distinct_all {
             for d in &s.distinct_clause {
-                let e = self.in_clause(Clause::DistinctOn, |b| {
+                let mut e = self.in_clause(Clause::DistinctOn, |b| {
                     b.resolve_output_ref(d, &targets, "DISTINCT ON")
                 })?;
+                once(&mut e);
                 require_equality(&e.ty(), ast::location(d)).map_err(|x| self.type_error(x, &e))?;
                 distinct_on.push(e);
             }
@@ -2108,12 +2164,13 @@ impl Binder<'_, '_> {
                 continue;
             };
             let node = sb.node.as_deref().unwrap();
-            let e = match repeated_target(node, &s.target_list, &targets) {
+            let mut e = match repeated_target(node, &s.target_list, &targets) {
                 Some(e) => e,
                 None => self.in_clause(Clause::OrderBy, |b| {
                     b.resolve_output_ref(node, &targets, "ORDER BY")
                 })?,
             };
+            once(&mut e);
             let written = match inner(node) {
                 Some(NodeEnum::ColumnRef(c)) if c.fields.len() == 1 => s
                     .target_list
@@ -2263,6 +2320,7 @@ impl Binder<'_, '_> {
             ));
         }
         let has_aggs = !st.aggs.is_empty() || grouped || having.is_some();
+        self.level().written.shaped |= !st.aggs.is_empty() || !st.windows.is_empty() || !st.srfs.is_empty();
         // CheckSelectLocking, in its order; LCS_asString of the first locking clause. (Parse
         // analysis checks a FROM subquery a lock is pushed into; in a view's query the
         // rewriter marks only relations and subqueries, and the planner checks a level with
@@ -2746,6 +2804,7 @@ impl Binder<'_, '_> {
                         inh: None,
                         alias: None,
                         pw: None,
+                        tree: None,
                     }
                 } else {
                     one
@@ -2765,7 +2824,7 @@ impl Binder<'_, '_> {
                 } else {
                     let mut parts = Vec::new();
                     optimize::conjuncts(h, &mut parts);
-                    optimize::and_all(optimize::order_qual_clauses(parts, None, self.ctx)).expect("a HAVING clause")
+                    optimize::and_all(optimize::order_qual_clauses(parts, None, false, self.ctx)).expect("a HAVING clause")
                 };
                 plan = Plan::Filter { input: Arc::new(plan), pred };
             }
@@ -2803,6 +2862,52 @@ impl Binder<'_, '_> {
                     .collect::<Result<_>>()?;
                 for k in w.partition_by.iter_mut().chain(&mut w.order_by) {
                     k.expr = tx(k.expr.clone())?;
+                }
+            }
+        }
+
+        // A window's volatile PARTITION BY / ORDER BY keys are computed once for each row,
+        // below the sort by them (make_window_input_target), the windows' comparisons and
+        // every equal expression above reading that value.
+        if !self.deparse && windows.iter().flat_map(WindowCall::key_exprs).any(Expr::is_volatile) {
+            // (A sub-select written twice is one query: the select list's first is the ORDER BY's
+            // and the windows', another item of that list draws its own values.)
+            let mut seen: Vec<Expr> = tgt_exprs.iter().map(Expr::uncollated).filter(|e| e.has_query()).cloned().collect();
+            for e in order_exprs.iter_mut().chain(&mut on_exprs).chain(windows.iter_mut().flat_map(|w| w.order_by.iter_mut().chain(&mut w.partition_by).map(|k| &mut k.expr))) {
+                e.one_of(&mut seen);
+            }
+            let nin = width(&plan);
+            let keys: Vec<Expr> = windows.iter().flat_map(WindowCall::key_exprs).map(Expr::uncollated).filter(|k| k.is_volatile()).cloned().collect();
+            // (In the order the target list has them: the select list's, the ORDER BY's, the
+            // windows'.)
+            let mut made: Vec<Expr> = Vec::new();
+            for e in tgt_exprs.iter().chain(&order_exprs).chain(&on_exprs).chain(
+                windows.iter().flat_map(|w| w.order_by.iter().chain(&w.partition_by).map(|k| &k.expr)),
+            ) {
+                let e = e.uncollated();
+                if keys.iter().any(|k| k.same_as(e)) && !made.iter().any(|m| m.same_as(e)) {
+                    made.push(e.clone());
+                }
+            }
+            let mut exprs: Vec<Expr> = crate::sql::paths::analyzejoins::col_types(&plan).into_iter().enumerate().map(|(i, t)| Expr::Col(i, t)).collect();
+            exprs.resize_with(nin, || Expr::Const(Value::Null, DataType::Unknown));
+            exprs.extend(made.iter().map(|m| m.unwritten().clone()));
+            plan = Plan::Project { input: Arc::new(plan), exprs };
+            let read = |e: Expr| e.read_as(&made, nin);
+            tgt_exprs = tgt_exprs.into_iter().map(read).collect();
+            order_exprs = order_exprs.into_iter().map(read).collect();
+            on_exprs = on_exprs.into_iter().map(read).collect();
+            for sr in &mut srfs {
+                sr.args = std::mem::take(&mut sr.args).into_iter().map(read).collect();
+            }
+            for w in &mut windows {
+                w.args = std::mem::take(&mut w.args).into_iter().map(read).collect();
+                for k in w.partition_by.iter_mut().chain(&mut w.order_by) {
+                    k.expr = read(k.expr.clone());
+                }
+                if let WinFunc::Agg(a) = &mut w.func {
+                    a.args = std::mem::take(&mut a.args).into_iter().map(read).collect();
+                    a.filter = a.filter.take().map(read);
                 }
             }
         }
@@ -3249,6 +3354,9 @@ impl Binder<'_, '_> {
         // Access paths by cost, now that the level's quals, order and limit are known.
         // (A FROM subquery planned apart: by the query above, `Planner::walk`.)
         let mut plan = plan;
+        if as_written && !self.late_exists.is_empty() {
+            super::fold::strip_late(&mut plan, &mut self.late_exists);
+        }
         if self.defer_level == Some(self.levels.len()) && !self.deparse {
             // (A FROM subquery's own locking clause over its outer join is checked as its
             // level is planned: `SELECT ... FROM (SELECT ... LEFT JOIN ... FOR UPDATE) s`,
@@ -4476,7 +4584,7 @@ impl Binder<'_, '_> {
         let schema = (!rv.schemaname.is_empty()).then_some(rv.schemaname.as_str());
         let cte = schema.is_none() && self.ctes.iter().flatten().any(|c| c.name == rv.relname);
         let sampled = !cte
-            && match self.cat.find(schema, &rv.relname, &self.ctx.search_path) {
+            && match self.cat.find(schema, &rv.relname, self.names_path()).map_err(|e| with_pos(e, rv.location))? {
                 Some(Relation::Table(_)) => true,
                 Some(Relation::View(v)) => v.storage.is_some(),
                 _ => false,
@@ -4491,7 +4599,16 @@ impl Binder<'_, '_> {
                 rv.location,
             ));
         }
-        let method = names(&ts.method).last().cloned().unwrap_or_default();
+        let method = names(&ts.method);
+        self.names_path().may_name(&self.cat, &method)?;
+        // (The built-in ones are pg_catalog's.)
+        if let [.., s, m] = &method[..]
+            && s != "pg_catalog"
+            && matches!(m.as_str(), "bernoulli" | "system")
+        {
+            return Err(with_pos(Error::new(code::UNDEFINED_OBJECT, format!("tablesample method {} does not exist", method.join("."))), ts.location));
+        }
+        let method = method.last().cloned().unwrap_or_default();
         let ext = self.tsm_method(&method);
         let method: &'static str = match method.as_str() {
             "bernoulli" => "bernoulli",
@@ -4578,7 +4695,7 @@ impl Binder<'_, '_> {
         if matches!(name, "bernoulli" | "system") {
             return None;
         }
-        let path = self.cat.routine_path(&self.ctx.search_path);
+        let path = self.cat.routine_path(self.names_path());
         let f = path.iter().find_map(|sc| {
             self.cat.functions_named(name).find(|f| {
                 f.schema == *sc
@@ -4707,7 +4824,7 @@ impl Binder<'_, '_> {
             &mut self.view_rowtypes,
             (!v.rowtype_cols.is_empty()).then(|| Arc::new(v.rowtype_cols.clone())),
         );
-        let r = self.bind_select_node(&node);
+        let r = self.as_bound(|b| b.bind_select_node(&node));
         self.view_rowtypes = saved_rowtypes;
         if let Some((perms, deps, rowtype_deps)) = nested {
             (self.perms, self.deps, self.rowtype_deps) = (perms, deps, rowtype_deps);
@@ -4716,6 +4833,7 @@ impl Binder<'_, '_> {
         self.back_in_statement(saved_reach);
         if let Some(l) = self.levels.pop() {
             self.last_rt_flat = l.rt_flat.max(l.rt_len);
+            self.last_written = l.written;
         }
         r
     }
@@ -4917,13 +5035,11 @@ impl Binder<'_, '_> {
                 ));
             }
         }
-        if let Some(s) = schema {
-            self.check_schema_usage(s, rv.location)?;
-        }
-        let rel = self.cat.find(schema, &rv.relname, &self.ctx.search_path);
+        let path = self.relation_path(rv);
+        let rel = self.cat.find(schema, &rv.relname, &path).map_err(|e| with_pos(e, rv.location))?;
         let rel = match rel {
             Some(r) => r,
-            None => match SysTable::lookup(schema, &rv.relname, &self.ctx.search_path) {
+            None => match SysTable::lookup(schema, &rv.relname, &path) {
                 // A system view planned from its definition, as a view of the user's is
                 // (not while collecting dependencies or deparsing: those see the view).
                 Some(st)
@@ -5351,6 +5467,11 @@ impl Binder<'_, '_> {
                     rel.shown = Some(written.clone().unwrap_or_else(|| v.name.clone()));
                 }
                 self.note_rel_ref(rv.location, v.oid, super::refs::RelUse::From, rv.alias.is_some());
+                // (A set operation of its own: a filter that can't go into the arms shows as its Subquery Scan.)
+                let mut plan = plan;
+                if let Plan::SetOp { sub: sub @ None, .. } = &mut plan {
+                    *sub = Some(Arc::new((name.clone(), rel.cols.iter().map(|c| c.name.clone()).collect())));
+                }
                 // A security barrier: the statement's leaky quals stay above its query.
                 let plan = if v.option("security_barrier")
                     && v.storage.is_none()
@@ -5401,16 +5522,31 @@ impl Binder<'_, '_> {
             Relation::Sequence(s) => {
                 self.require_rel(s.oid, crate::catalog::acl::SELECT);
                 self.note_rel_ref(rv.location, s.oid, super::refs::RelUse::From, rv.alias.is_some());
-                // SELECT * FROM seq: last_value, log_cnt, is_called.
-                let (last, called, log_cnt) = self.ctx.txn.borrow().seq_state(&s)?;
-                let row = vec![
-                    Expr::Const(Value::Int8(last), DataType::Int8),
-                    Expr::Const(Value::Int8(log_cnt), DataType::Int8),
-                    Expr::Const(Value::Bool(called), DataType::Bool),
-                ];
+                // (CheckValidRowMarkRel, when the query runs: of every relation of a level that locks any.)
+                if !self.deparse && locking.is_some() {
+                    return Err(Error::new(code::WRONG_OBJECT_TYPE, format!("cannot lock rows in sequence \"{}\"", s.name)));
+                }
+                // SELECT * FROM seq: last_value, log_cnt, is_called, read as the plan runs: nextval changes them while it
+                // does, and a kept plan runs again.
+                let out = [("last_value", DataType::Int8), ("log_cnt", DataType::Int8), ("is_called", DataType::Bool)];
+                let func = FuncDef {
+                    name: crate::sql::func::admin::SEQUENCE_ROW,
+                    srf: Some(crate::sql::func::admin::sequence_row),
+                    out_cols: out.to_vec(),
+                    volatility: 's',
+                    ..(*crate::sql::func::candidate_def(0, vec![DataType::Oid], DataType::Record)).clone()
+                };
+                let call = SrfCall {
+                    func: Arc::new(func),
+                    args: vec![Expr::Const(Value::Oid(s.oid), DataType::Oid)],
+                    ty: DataType::row(out.iter().map(|(n, t)| (n.to_string(), t.clone())).collect()),
+                    ncols: 3,
+                    body: None,
+                    domains: Vec::new(),
+                };
                 // (The sequence's own columns: RowDescription names them, sqlc reads their
                 // attnotnull.)
-                let cols: Vec<OutCol> = [("last_value", DataType::Int8), ("log_cnt", DataType::Int8), ("is_called", DataType::Bool)]
+                let cols: Vec<OutCol> = out
                     .into_iter()
                     .enumerate()
                     .map(|(i, (n, t))| {
@@ -5422,9 +5558,11 @@ impl Binder<'_, '_> {
                     .collect();
                 let rel = derived_rel(alias.as_deref().unwrap_or(&s.name), &cols, 0);
                 Ok((
-                    Plan::Values {
-                        rows: vec![row],
-                        ncols: 3,
+                    Plan::FunctionScan {
+                        calls: vec![call],
+                        ordinality: false,
+                        alias: alias.clone().unwrap_or_else(|| s.name.clone()),
+                        cols: rel.cols.iter().map(|c| c.name.clone()).collect(),
                         rti: self.next_rti(),
                     },
                     rel,
@@ -5451,7 +5589,7 @@ impl Binder<'_, '_> {
     ) -> Result<Option<(Plan, ScopeRel)>> {
         let Some(t) = self
             .cat
-            .find_toast(schema, name, &self.ctx.search_path)
+            .find_toast(schema, name, self.names_path())?
             .filter(|(_, index)| !index)
             .map(|(t, _)| t)
         else {
@@ -6087,7 +6225,7 @@ impl Binder<'_, '_> {
         let name = fname.last().cloned().unwrap_or_default();
         let schema = (fname.len() > 1).then(|| fname[fname.len() - 2].as_str());
         if super::super::super::exec::agg::is_aggregate(&name)
-            || !self.user_aggs(schema, &name).is_empty()
+            || !self.user_aggs(schema, &name).map_err(|e| with_pos(e, f.location))?.is_empty()
         {
             return Err(with_pos(
                 Error::new(
@@ -6539,6 +6677,7 @@ impl Binder<'_, '_> {
         // (which pass them on from the parameters of the join the item is the right side
         // of).
         let saved = std::mem::take(&mut self.level().scope);
+        let on_reads = self.level().on_reads;
         let r = (|| -> Result<(Plan, Scope, Vec<Expr>)> {
             self.level().scope = saved.clone();
             // The sides `ON false` / `ON NULL` keeps from being read (`Binder::unscanned`):
@@ -6844,14 +6983,19 @@ impl Binder<'_, '_> {
                         self.unreachable.push(r);
                     }
                 }
+                let reads = self.level().reads;
                 let r = self.in_clause(Clause::JoinOn, |b| b.bind_expr(q));
                 self.unreachable.truncate(n0);
+                let lv = self.level();
+                lv.on_reads += lv.reads - reads;
                 self.level().scope = inner_saved;
                 let e = r?;
                 let e = self.coerce_bool_at(e, "JOIN/ON", q)?;
                 // (ON NULL alone stays NULL: the join's qual, not a relation's to prove
                 // empty.)
                 let e = self.simplify_where(e);
+                let below = self.level().on_reads > on_reads;
+                self.note_joins_read(&e, below);
                 let e = match (&e, j.quals.as_deref().and_then(inner)) {
                     (Expr::Const(Value::Bool(false), _), Some(NodeEnum::AConst(c))) if c.isnull => {
                         Expr::Const(Value::Null, DataType::Bool)
@@ -7078,8 +7222,35 @@ impl Binder<'_, '_> {
             }
             Ok((plan, scope, lparams))
         })();
-        self.level().scope = saved;
+        let lv = self.level();
+        lv.scope = saved;
+        lv.written.join_reads |= kind != JoinKind::Inner && lv.on_reads > on_reads;
         r
+    }
+
+    /// Condition `pred`, a WHERE clause or an inner join's ON: when pull_up_sublinks makes a semi or anti join of an EXISTS or ANY in it, that
+    /// join is put over all there was, the rest of the condition and the FROM clause's (`below`: whether that reads the query around)
+    /// with it, and any of it that reads the query around is below an outer join (`Written::join_reads`).
+    fn note_joins_read(&mut self, pred: &Expr, below: bool) {
+        let mut parts = Vec::new();
+        optimize::conjuncts(pred.clone(), &mut parts);
+        let lv = self.level();
+        let around = |e: &Expr| {
+            let mut found = false;
+            e.walk(&mut |x| found |= matches!(x, Expr::Outer(1, i, _) if lv.params.get(*i).is_some_and(|p| !p.columns().is_empty())));
+            found
+        };
+        let joined = |q: &Expr| match q {
+            Expr::Subquery(s) => crate::exec::epq::joins(s),
+            Expr::Not(x) => matches!(&**x, Expr::Subquery(s) if s.kind == SubqueryKind::Exists && crate::exec::epq::joins(s)),
+            _ => false,
+        };
+        // (Of an ANY that stays a subquery only its test is a condition.)
+        let reads = |q: &Expr| match q {
+            Expr::Subquery(s) if joined(q) && s.joined != Joined::Merged => s.left.iter().any(around),
+            q => around(q),
+        };
+        lv.written.join_reads |= parts.iter().any(joined) && (below || parts.iter().any(reads));
     }
 }
 
@@ -7695,9 +7866,14 @@ fn ungrouped_pos(e: Error, s: &pb::SelectStmt) -> Error {
     };
     let first = |nodes: &[&Node]| -> Option<i32> {
         let mut best: Option<i32> = None;
-        for n in nodes {
+        let mut left: Vec<&Node> = nodes.to_vec();
+        while let Some(n) = left.pop() {
             let Some(ne) = n.node.as_ref() else { continue };
             for (node, _, _, _) in ne.nodes() {
+                // (The walk leaves an ANY's operand out.)
+                if let pg_query::NodeRef::SubLink(s) = node {
+                    left.extend(s.testexpr.as_deref());
+                }
                 if let pg_query::NodeRef::ColumnRef(c) = node {
                     let f = names(&c.fields);
                     if (f.join(".") == name
@@ -8586,7 +8762,8 @@ fn having_to_where(
         if sub
             || coll_conflict
             || p.is_volatile()
-            || cols.iter().any(|&k| k >= ng || nullable(&k))
+            // (A volatile key is one value for the group's row: in WHERE it would be another.)
+            || cols.iter().any(|&k| k >= ng || nullable(&k) || groups[k].is_volatile())
         {
             keep.push(p);
             continue;
@@ -8698,7 +8875,7 @@ fn safe_append_member(s: &pb::SelectStmt) -> bool {
             .any(|f| matches!(f.node.as_ref(), Some(pg_query::NodeEnum::JoinExpr(_))))
 }
 
-pub(super) fn grouping_sets_subquery(p: &Plan) -> bool {
+pub(crate) fn grouping_sets_subquery(p: &Plan) -> bool {
     match p {
         Plan::Project { input, .. }
         | Plan::Sort { input, .. }
@@ -9022,7 +9199,7 @@ impl Binder<'_, '_> {
             Err(e) => return Err(e),
         };
         if fdef.language == "sql" {
-            super::check_sql_retval(&b.cat, &b.ctx.search_path, fdef, Some(&bcols))?;
+            super::check_sql_retval(&b.cat, b.names_path(), fdef, Some(&bcols))?;
         }
         // Result columns: TABLE/OUT columns, else one column named after the function.
         let mut cols: Vec<OutCol> =
@@ -9227,7 +9404,7 @@ impl Binder<'_, '_> {
             return Ok((call, cols));
         }
         if fdef.language == "sql" {
-            super::check_sql_retval(&b.cat, &b.ctx.search_path, fdef, Some(&bcols))?;
+            super::check_sql_retval(&b.cat, b.names_path(), fdef, Some(&bcols))?;
         }
         if !record {
             cols = if !fdef.out_cols.is_empty() && fdef.out_cols.len() == bcols.len() {

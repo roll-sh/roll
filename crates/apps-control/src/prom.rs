@@ -155,7 +155,8 @@ impl Apps {
             let Some(port) = m.port.or(tpl.run.port) else { continue };
             for inst in l.instances() {
                 let Some(addr) = (if Some(port) == tpl.run.port { inst.running_addr() } else { inst.running_addr().and(inst.port_addr(port)) }) else { continue };
-                if !inst.begin_scrape() {
+                // (What it says isn't kept while its values aren't known, as what it prints.)
+                if inst.unkept() || !inst.begin_scrape() {
                     continue;
                 }
                 let (this, l, path) = (self.clone(), l.clone(), m.path.clone());

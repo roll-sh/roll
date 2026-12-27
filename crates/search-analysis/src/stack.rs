@@ -12,6 +12,13 @@
 //! The backtracker runs on the caller's thread for every match, so it cannot move; it measures
 //! the stack it has used instead ([`Depth`]) and gives up (no match) past a fixed budget, which
 //! is what Java's matcher would turn into a `StackOverflowError`.
+//!
+//! A chain of filters measures itself as well ([`measured`]): a long one goes on on a thread with a
+//! large stack ([`go_on`]).
+
+use std::cell::Cell;
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 /// Opening brackets above which [`deep`] moves the work to a large stack.
 const SHALLOW_OPENS: usize = 64;
@@ -47,6 +54,81 @@ pub(crate) fn opens(pattern: &str, open: &[u8]) -> usize {
 fn stack_pointer() -> usize {
     let marker = 0u8;
     std::hint::black_box(&marker) as *const u8 as usize
+}
+
+/// Stack a chain of filters may use on the thread it starts on: enough for the analyzers of a new
+/// index, and less than callers leave free (search-es' `RED_ZONE`).
+const CHAIN_STACK_BUDGET: usize = 192 << 10;
+
+thread_local! {
+    /// The address the chain that runs on this thread may go down to (0: none runs).
+    static FLOOR: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The chain that runs while this lives knows how much of the thread's stack is its own.
+pub(crate) struct Measured(usize);
+
+impl Measured {
+    pub(crate) fn new(budget: usize) -> Measured {
+        Measured(FLOOR.replace(stack_pointer().saturating_sub(budget)))
+    }
+}
+
+impl Drop for Measured {
+    fn drop(&mut self) {
+        FLOOR.set(self.0);
+    }
+}
+
+/// Starts a chain of filters on this thread.
+pub(crate) fn measured() -> Measured {
+    Measured::new(CHAIN_STACK_BUDGET)
+}
+
+/// Whether the chain that runs here has used its stack: the rest of it is for [`go_on`].
+#[inline(always)]
+pub(crate) fn used() -> bool {
+    stack_pointer() < FLOOR.get()
+}
+
+/// Runs `f`, the rest of a chain of filters, on a thread with a large stack. When the machine has
+/// had none to give for about a second, `f` runs here, as does the rest of the chain's text: a
+/// document is never refused for want of a thread.
+#[cold]
+#[inline(never)]
+pub(crate) fn go_on<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    let rest = Mutex::new(Some(f));
+    let take = || {
+        let mut rest = rest.lock().unwrap_or_else(PoisonError::into_inner);
+        rest.take().expect("it runs once")
+    };
+    let elsewhere = std::thread::scope(|s| {
+        let mut wait = Duration::from_millis(1);
+        loop {
+            let thread = std::thread::Builder::new()
+                .name("search-chain".into())
+                .stack_size(DEEP_STACK)
+                .spawn_scoped(s, || {
+                    let _stack = Measured::new(DEEP_STACK - 2 * MATCH_STACK_BUDGET);
+                    take()()
+                });
+            match thread {
+                Ok(t) => {
+                    return Some(
+                        t.join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                    );
+                }
+                Err(_) if wait > Duration::from_millis(512) => return None,
+                Err(_) => std::thread::sleep(wait),
+            }
+            wait *= 2;
+        }
+    });
+    elsewhere.unwrap_or_else(|| {
+        FLOOR.set(0);
+        take()()
+    })
 }
 
 /// Stack used since a starting point, checked against a budget.

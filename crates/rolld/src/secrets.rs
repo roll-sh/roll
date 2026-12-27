@@ -2600,6 +2600,14 @@ impl roll_workspace::People for People {
         Some(roll_workspace::Person { handle: u.handle, email: Some(u.email).filter(|e| !e.is_empty()), admin: u.admin })
     }
 
+    fn address(&self, user: &str) -> Result<Option<String>, String> {
+        match self.accounts.user(user) {
+            Ok(u) => Ok(Some(u.email).filter(|e| !e.is_empty())),
+            Err(roll_accounts::Error::NotFound(_)) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     fn user_by_handle(&self, handle: &str) -> Option<String> {
         self.accounts.user_by_handle(handle).ok().flatten()
     }
@@ -2819,7 +2827,7 @@ fn read_service<F: Fn(&str) -> roll_secrets::Result<roll_secrets::Values>>(servi
 fn over_root(mut root: roll_secrets::Values, own: roll_secrets::Values) -> (roll_secrets::Values, std::collections::HashSet<String>) {
     let mut names: std::collections::HashSet<String> = own.values.keys().cloned().collect();
     names.extend(own.problems.iter().map(|p| p.key.clone()));
-    names.extend(own.dynamic.iter().chain(&own.withheld).cloned());
+    names.extend(own.dynamic.iter().chain(&own.withheld).chain(&own.bound).cloned());
     names.extend(own.followed.iter().map(|f| f.name.clone()));
     names.extend(own.placeholders.iter().map(|p| p.key.clone()));
     let mine: std::collections::HashSet<String> = own.values.keys().cloned().collect();
@@ -2828,6 +2836,7 @@ fn over_root(mut root: roll_secrets::Values, own: roll_secrets::Values) -> (roll
     root.problems.retain(|p| theirs(&p.key));
     root.dynamic.retain(theirs);
     root.withheld.retain(theirs);
+    root.bound.retain(theirs);
     root.sensitive.retain(theirs);
     root.linked.retain(theirs);
     root.links.retain(|l| theirs(&l.name));
@@ -2840,6 +2849,7 @@ fn over_root(mut root: roll_secrets::Values, own: roll_secrets::Values) -> (roll
     root.lease_ends.extend(own.lease_ends);
     root.dynamic.extend(own.dynamic);
     root.withheld.extend(own.withheld);
+    root.bound.extend(own.bound);
     root.sensitive.extend(own.sensitive);
     root.linked.extend(own.linked);
     root.links.extend(own.links);
@@ -2853,11 +2863,10 @@ fn over_root(mut root: roll_secrets::Values, own: roll_secrets::Values) -> (roll
 /// own `no-inherit` links, docs/apps/links-in-secrets.md): a linked resource deleted, not
 /// answering, or no longer reached by the link's maker leaves the link's variables out of the
 /// deploy, and roll apps, reading the link itself when the folder's keys are missing, says so in
-/// its notices, as before the keys moved. Taken out of the values too, so roll apps sees them
-/// missing rather than empty.
+/// its notices, as before the keys moved.
 ///
 /// Only that: a `live` key reads nothing stored, so its problem is its read of the resource, and a
-/// failed read leaves its value empty (a type rule's misfit has the value, and stays a problem).
+/// failed read leaves no value (a type rule's misfit has the value, and stays a problem).
 /// A `managed` key's problem is its stored value's (a decrypt or integrity failure) and always
 /// stays, as does any other key's; a refusal of the whole resolve (a protected environment, a
 /// freeze, an untrusted caller) is an `Err` before this. Logged by name and class, never the
@@ -2873,20 +2882,79 @@ fn not_app_links(secrets: &Secrets, project: &str, env: &str, service: &str, v: 
         .filter(|s| s.link.as_ref().is_some_and(|l| l.mode == roll_secrets::links::Mode::Live) && s.source == roll_secrets::Source::Own && s.tags.iter().any(|t| t == roll_secrets::names::NO_INHERIT))
         .map(|s| s.key)
         .collect();
-    let failed_read = |p: &roll_secrets::Problem| live_links.contains(&p.key) && v.values.get(&p.key).is_none_or(|x| x.expose().is_empty());
+    let failed_read = |p: &roll_secrets::Problem| live_links.contains(&p.key) && !v.values.contains_key(&p.key);
     let (left_out, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut v.problems).into_iter().partition(failed_read);
     v.problems = rest;
     for p in &left_out {
         tracing::info!(%project, %env, key = %p.key, class = "link_unresolved", "apps: a live link key in the service's folder didn't resolve (its resource gone, not answering, or out of its maker's reach), so it's left out");
-        v.values.remove(&p.key);
         v.links.retain(|l| l.name != p.key);
         v.linked.retain(|n| *n != p.key);
         v.plain.retain(|n| *n != p.key);
     }
 }
 
+/// A service's read is complete, or it's an error naming the first key that fails and why, which
+/// fails the deploy and leaves what runs with what it has: a key that doesn't resolve, or a dynamic
+/// credential (it ends with its lease). Every read of [`ForApps`] goes through here, open or closed.
+/// An untrusted preview starts without those keys instead, each logged. Answers the keys held back
+/// because they reference one bound to hosts (`Secrets::values_without_bound`), for the notice that
+/// says those are.
+fn complete(secrets: &Secrets, project: &str, env: &str, service: &str, untrusted: bool, v: &mut roll_secrets::Values) -> anyhow::Result<Vec<String>> {
+    not_app_links(secrets, project, env, service, v);
+    let (held, failed): (Vec<_>, Vec<_>) = v.problems.iter().partition(|p| v.withheld.contains(&p.key));
+    if untrusted {
+        for p in failed.iter().filter(|p| !v.values.contains_key(&p.key)) {
+            tracing::info!(%project, %env, key = %p.key, "apps: an untrusted preview's secret didn't resolve, so it's left out: {}", p.problem);
+        }
+    } else if let Some(p) = failed.first() {
+        anyhow::bail!("{} of {env}'s secrets didn't resolve ({}: {})", failed.len(), p.key, p.problem);
+    } else if let Some(k) = v.dynamic.first() {
+        anyhow::bail!("{k} in {env} is a dynamic credential, which ends with its lease: link it as managed or live for a service");
+    }
+    Ok(held.into_iter().map(|p| p.key.clone()).collect())
+}
+
+/// A service's variables where no placeholder can stand for a key bound to hosts: those keys are
+/// left out, never their values, and so is any that references one. Answers what the environment's
+/// notice says was withheld, by name. One bound in the service's own folder that the environment's
+/// root sets too fails instead: the service would go without its own key while another of that name
+/// is there. An untrusted preview starts without it.
+fn without_bound(secrets: &Secrets, project: &str, env: &str, service: &str, untrusted: bool, caller: &roll_secrets::Caller) -> anyhow::Result<(Vec<apps_control::integrations::SecretVar>, String)> {
+    let read = |path: &str| secrets.values_without_bound(project, env, path, &format!("app:{service}"), false, caller);
+    let [root, own] = service_paths(service);
+    let (root, own) = (read(&root)?, read(&own)?);
+    if let Some(k) = own.bound.iter().find(|k| root.values.contains_key(*k)) {
+        anyhow::ensure!(untrusted, "{k} is bound to hosts in the service's own folder, and {env} can't give it as a placeholder now. The root of {env} has another {k}, which isn't the service's: whoever may reveal {env} sets its egress again, or one of the two is deleted");
+        tracing::info!(%project, %env, key = %k, "apps: an untrusted preview's key is bound to hosts, so it's left out, and so is the root's of that name");
+    }
+    let (mut v, mine) = over_root(root, own);
+    let held = complete(secrets, project, env, service, untrusted, &mut v)?;
+    let mut what = "keys bound to hosts".to_string();
+    if !v.bound.is_empty() {
+        v.bound.sort();
+        what += &format!(" ({})", v.bound.join(", "));
+    }
+    if !held.is_empty() {
+        what += &format!(", and {}, which reference one", held.join(", "));
+    }
+    let (sensitive, links): (std::collections::HashSet<String>, _) = (v.sensitive.into_iter().collect(), app_links(v.links));
+    let vars = v.values.into_iter().map(|(name, value)| apps_control::integrations::SecretVar { binding: None, link: links.get(&name).cloned(), sensitive: sensitive.contains(&name), plain: false, folder: mine.contains(&name), value: value.expose().to_string(), name }).collect();
+    Ok((vars, what))
+}
+
 /// A CA kept no closer than this to its end: a newer one is asked for, and apps redeploys to it.
 const CA_RENEW_MS: i64 = 3 * 3_600_000;
+
+/// The project whose secrets `service` gets, `None` for one that's gone or doesn't stand for the
+/// service. A look-up that fails is an error, never a no: the service would start with none of its
+/// variables and nobody would be told.
+fn stands_for(ws: &roll_workspace::Workspace, project: &str, service: &str) -> anyhow::Result<Option<roll_workspace::Project>> {
+    match ws.get(roll_workspace::Scope::All, project) {
+        Ok(p) => Ok(ws.trusts_read(project, roll_workspace::Kind::Service, service)?.then_some(p)),
+        Err(roll_workspace::Error::NotFound(_)) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
 
 impl ForApps {
     pub fn set(&self, secrets: Arc<Secrets>, workspace: Arc<roll_workspace::Workspace>) {
@@ -2937,8 +3005,8 @@ impl apps_control::integrations::SecretSource for ForApps {
 
     /// The service's project's `env`, resolved as `app:<svc>`. A project or environment roll
     /// secrets doesn't have is no variables (a service needn't use secrets), and so is a project
-    /// that doesn't stand for the service (`Workspace::trusts`). An unresolved reference fails the
-    /// deploy, and so does a dynamic credential: it ends with its lease, and a service that scales
+    /// that doesn't stand for the service (`Workspace::trusts_read`); where either can't be looked
+    /// up, it's an error, not no variables. An unresolved reference fails the deploy, and so does a dynamic credential: it ends with its lease, and a service that scales
     /// to zero can't renew it. An untrusted ephemeral environment (a preview of code nobody vetted)
     /// reads as roll previews' own resolve does: no protected environment, no sensitive key, no
     /// dynamic credential, and what doesn't resolve is left out rather than failing the deploy.
@@ -2946,9 +3014,8 @@ impl apps_control::integrations::SecretSource for ForApps {
         let (secrets, ws) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting: deploy again in a moment"))?;
         let (project, env, service) = (project.to_string(), env.to_string(), service.to_string());
         tokio::task::spawn_blocking(move || {
-            let Ok(p) = ws.get(roll_workspace::Scope::All, &project) else { return Ok(Vec::new()) };
-            if !ws.trusts(&p, roll_workspace::Kind::Service, &service) {
-                tracing::warn!(%project, %service, "apps: the project doesn't stand for the service, so it gets none of the project's secrets");
+            if stands_for(&ws, &project, &service)?.is_none() {
+                tracing::warn!(%project, %service, "apps: the project is gone or doesn't stand for the service, so it gets none of the project's secrets");
                 return Ok(Vec::new());
             }
             let consumer = format!("app:{service}");
@@ -2963,17 +3030,7 @@ impl apps_control::integrations::SecretSource for ForApps {
             // credential can't end with a lease, so one refuses the deploy below, and nothing is
             // minted (a role made, a lease kept) for a deploy that's refused.
             let (mut v, own) = read_service(&service, |path| secrets.values_for(&project, &env, path, true, Some(&consumer), false, &caller))?;
-            not_app_links(&secrets, &project, &env, &service, &mut v);
-            if untrusted {
-                for p in &v.problems {
-                    tracing::info!(%project, %env, key = %p.key, "apps: an untrusted preview's secret didn't resolve, so it's left out: {}", p.problem);
-                }
-            } else if let Some(p) = v.problems.first() {
-                anyhow::bail!("{} of {env}'s secrets didn't resolve ({}: {})", v.problems.len(), p.key, p.problem);
-            }
-            if let Some(k) = v.dynamic.first().filter(|_| !untrusted) {
-                anyhow::bail!("{k} in {env} is a dynamic credential, which ends with its lease: link it as managed or live for a service");
-            }
+            complete(&secrets, &project, &env, &service, untrusted, &mut v)?;
             // Linked keys are addresses as rolld sees them: apps rewrites them for the container,
             // and leaves out of an environment with data of its own those that reach what it branched.
             let links = app_links(v.links);
@@ -2996,32 +3053,26 @@ impl apps_control::integrations::SecretSource for ForApps {
         let (project, env, service, asked) = (project.to_string(), env.to_string(), service.to_string(), maker.map(str::to_string));
         tokio::task::spawn_blocking(move || {
             let none = apps_control::integrations::ClosedSecrets::default();
-            let Ok(p) = ws.get(roll_workspace::Scope::All, &project) else { return Ok(none) };
-            if !ws.trusts(&p, roll_workspace::Kind::Service, &service) {
-                return Ok(none);
-            }
+            let Some(p) = stands_for(&ws, &project, &service)? else { return Ok(none) };
+            let consumer_caller = roll_secrets::Caller::consumer(&format!("app:{service}"));
+            let untrusted = match secrets.environment(&project, &env, &consumer_caller) {
+                Ok(e) => e.kind == roll_secrets::EnvironmentKind::Ephemeral && !e.trusted,
+                Err(roll_secrets::Error::NotFound(_)) => return Ok(none),
+                Err(e) => return Err(e.into()),
+            };
             // Who closed it, else (before that was kept) the project's owner; the operator only
             // for the operator's own projects, never as the maker of a person's.
             // Named as no one (`closed_by: null`, roll previews' rules saved by the operator): the
             // keys bound to hosts are withheld before anything of them is decrypted
             // (`values_without_bound`), and so is a key whose value references one.
             if asked.as_deref() == Some("") {
-                let consumer = roll_secrets::Caller::consumer(&format!("app:{service}"));
-                let (v, own) = read_service(&service, |path| secrets.values_without_bound(&project, &env, path, &format!("app:{service}"), false, &consumer))?;
-                let (sensitive, links): (std::collections::HashSet<String>, _) = (v.sensitive.into_iter().collect(), app_links(v.links));
-                let vars = v.values.into_iter().map(|(name, value)| apps_control::integrations::SecretVar { binding: None, link: links.get(&name).cloned(), sensitive: sensitive.contains(&name), plain: false, folder: own.contains(&name), value: value.expose().to_string(), name }).collect();
-                return Ok(apps_control::integrations::ClosedSecrets { vars, notice: Some(format!("keys bound to hosts withheld: no one who may reveal {env} closed it")) });
+                let (vars, what) = without_bound(&secrets, &project, &env, &service, untrusted, &consumer_caller)?;
+                return Ok(apps_control::integrations::ClosedSecrets { vars, notice: Some(format!("{what} withheld: no one who may reveal {env} closed it")) });
             }
             let maker = match asked {
                 Some(m) if m != "operator" || p.owner.is_empty() => m,
                 _ if p.owner.is_empty() => "operator".to_string(),
                 _ => p.owner.clone(),
-            };
-            let consumer_caller = roll_secrets::Caller::consumer(&format!("app:{service}"));
-            let untrusted = match secrets.environment(&project, &env, &consumer_caller) {
-                Ok(e) => e.kind == roll_secrets::EnvironmentKind::Ephemeral && !e.trusted,
-                Err(roll_secrets::Error::NotFound(_)) => return Ok(none),
-                Err(e) => return Err(e.into()),
             };
             // An untrusted preview (a fork's) reads as code nobody vetted: no protected
             // environment, and placeholders only where a binding opts in.
@@ -3045,7 +3096,8 @@ impl apps_control::integrations::SecretSource for ForApps {
                     }
                 }
                 // The rest without decrypting a bound key, or resolving a reference to one.
-                let (v, own) = read_service(&service, |path| secrets.values_without_bound(&project, &env, path, &format!("app:{service}"), false, &caller))?;
+                let (mut v, own) = read_service(&service, |path| secrets.values_without_bound(&project, &env, path, &format!("app:{service}"), false, &caller))?;
+                complete(&secrets, &project, &env, &service, untrusted, &mut v)?;
                 let (links, sensitive, plain): (_, std::collections::HashSet<String>, std::collections::HashSet<String>) = (app_links(v.links), v.sensitive.into_iter().collect(), v.plain.into_iter().collect());
                 let bound: Vec<(String, String, bool)> = listed.into_iter().filter_map(|(k, (h, mine))| Some((k, h?, mine))).collect();
                 let mut vars: Vec<apps_control::integrations::SecretVar> = v
@@ -3066,27 +3118,14 @@ impl apps_control::integrations::SecretSource for ForApps {
                 // revoked or narrowed): the keys bound to hosts are withheld (never their values
                 // instead), the rest read as they would be, and said. Any other refusal surfaces.
                 Err(roll_secrets::Error::MakerUnreachable(why)) => {
-                    let (v, own) = read_service(&service, |path| secrets.values_without_bound(&project, &env, path, &format!("app:{service}"), false, &caller))?;
-                    let (sensitive, links): (std::collections::HashSet<String>, _) = (v.sensitive.into_iter().collect(), app_links(v.links));
-                    let vars = v.values.into_iter().map(|(name, value)| apps_control::integrations::SecretVar { binding: None, link: links.get(&name).cloned(), sensitive: sensitive.contains(&name), plain: false, folder: own.contains(&name), value: value.expose().to_string(), name }).collect();
-                    let notice = format!("keys bound to hosts withheld: {maker}, who closed {env}, can no longer reveal it ({why}); whoever may sets its egress again to turn them back on");
+                    let (vars, what) = without_bound(&secrets, &project, &env, &service, untrusted, &caller)?;
+                    let notice = format!("{what} withheld: {maker}, who closed {env}, can no longer reveal it ({why}); whoever may sets its egress again to turn them back on");
                     return Ok(apps_control::integrations::ClosedSecrets { vars, notice: Some(notice) });
                 }
                 Err(e) => return Err(e.into()),
             };
             let (mut v, own) = v;
-            not_app_links(&secrets, &project, &env, &service, &mut v);
-            if untrusted {
-                for p in &v.problems {
-                    tracing::info!(%project, %env, key = %p.key, "apps: a closed preview's secret didn't resolve, so it's left out: {}", p.problem);
-                }
-            } else if let Some(p) = v.problems.first() {
-                anyhow::bail!("{} of {env}'s secrets didn't resolve ({}: {})", v.problems.len(), p.key, p.problem);
-            }
-            // A dynamic credential ends with its lease: refused as the open path refuses it.
-            if let Some(k) = v.dynamic.first().filter(|_| !untrusted) {
-                anyhow::bail!("{k} in {env} is a dynamic credential, which ends with its lease: link it as managed or live for a service");
-            }
+            complete(&secrets, &project, &env, &service, untrusted, &mut v)?;
             let links = app_links(v.links);
             let sensitive: std::collections::HashSet<String> = v.sensitive.into_iter().collect();
             let plain: std::collections::HashSet<String> = v.plain.into_iter().collect();
@@ -4854,6 +4893,124 @@ mod tests {
         assert!(apps.intercept(&project, "production", &[]).await.unwrap().is_none(), "no placeholders left, no CA");
     }
 
+    /// A key that doesn't resolve is never handed to a service as an empty text. A closed
+    /// environment's read fails naming it, whoever closed it and for a listing too, so the deploy
+    /// fails and what runs stays; an untrusted preview, open or closed, gets everything but that
+    /// key. One saved empty arrives empty.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_service_never_gets_an_empty_text_for_a_key_that_fails() {
+        use apps_control::integrations::SecretSource;
+        let (_dir, project, router, apps) = apps_secrets().await;
+        // Saved in the preview too: it reads nothing of production, which is protected.
+        let set = async |key: &str, value: &str| {
+            for env in ["production", "pv-7"] {
+                let at = format!("/v1/secrets/projects/{project}/environments/{env}/secrets/{key}");
+                assert!(send(&router, "PUT", &at, Some(json!({ "value": value }))).await.0 < 300, "{env} {key}");
+            }
+        };
+        set("EMPTY", "").await;
+        set("API_URL", "https://${GONE}/v1").await;
+        let named = |vars: &[apps_control::integrations::SecretVar], name: &str| vars.iter().find(|v| v.name == name).map(|v| v.value.clone());
+        for (maker, mint) in [(Some("operator"), true), (Some("operator"), false), (Some(""), true), (Some("usr_gone"), true)] {
+            let e = apps.resolve_closed(&project, "production", "svc_web", maker, mint).await.err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(e.contains("API_URL") && e.contains("GONE"), "{maker:?} {mint}: it fails, naming the key and why: {e:?}");
+            let preview = apps.resolve_closed(&project, "pv-7", "svc_web", maker, mint).await.unwrap().vars;
+            assert_eq!((named(&preview, "API_URL"), named(&preview, "EMPTY")), (None, Some(String::new())), "{maker:?} {mint}: a closed preview");
+        }
+        let preview = apps.resolve(&project, "pv-7", "svc_web").await.unwrap();
+        assert_eq!((named(&preview, "API_URL"), named(&preview, "EMPTY")), (None, Some(String::new())), "an open preview");
+        // Nothing fails: the empty one arrives, and a key that references one bound to hosts is
+        // held back with it, said and no failure.
+        set("API_URL", "https://api.example/v1").await;
+        set("STRIPE_KEY", "sk_test_fake").await;
+        set("AUTH", "Bearer ${STRIPE_KEY}").await;
+        let at = format!("/v1/secrets/projects/{project}/environments/production/secrets/STRIPE_KEY/hosts");
+        assert!(send(&router, "PUT", &at, Some(json!({ "hosts": ["api.stripe.com"] }))).await.0 < 300);
+        let closed = apps.resolve_closed(&project, "production", "svc_web", Some(""), true).await.unwrap();
+        assert_eq!((named(&closed.vars, "EMPTY"), named(&closed.vars, "API_URL"), named(&closed.vars, "AUTH")), (Some(String::new()), Some("https://api.example/v1".into()), None));
+        assert!(closed.notice.is_some_and(|n| n.contains("(STRIPE_KEY), and AUTH, which reference one")));
+    }
+
+    /// A key bound to hosts in a service's own folder, where no placeholder can be made for it (no
+    /// one who may reveal closed the environment, or who did can't any more): the root's key of the
+    /// same name never takes its place unsaid. The start fails naming it; an untrusted preview goes
+    /// without it; and where a placeholder is made, the service gets its own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_withheld_bound_key_never_lets_the_roots_of_its_name_through() {
+        use apps_control::integrations::SecretSource;
+        let (_dir, project, router, apps) = apps_secrets().await;
+        let folder = apps_control::model::service_folder("svc_web");
+        let at = |env: &str, rest: &str, path: &str| format!("/v1/secrets/projects/{project}/environments/{env}/secrets/STRIPE_KEY{rest}?path={path}");
+        for env in ["production", "pv-7"] {
+            for (path, value) in [("/", "sk_test_of_the_root"), (folder.as_str(), "sk_test_of_the_service")] {
+                let (s, v) = send(&router, "PUT", &at(env, "", path), Some(json!({ "value": value }))).await;
+                assert!(s < 300, "{env} {path}: {v}");
+            }
+            let (s, v) = send(&router, "PUT", &at(env, "/hosts", &folder), Some(json!({ "hosts": ["api.stripe.com"] }))).await;
+            assert!(s < 300, "{env}: {v}");
+        }
+        let got = |vars: &[apps_control::integrations::SecretVar]| vars.iter().find(|v| v.name == "STRIPE_KEY").map(|v| v.value.clone());
+        for maker in ["", "usr_gone"] {
+            let e = apps.resolve_closed(&project, "production", "svc_web", Some(maker), true).await.err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(e.contains("STRIPE_KEY") && e.contains("bound to hosts") && !e.contains("sk_test"), "{maker:?}: it fails, naming the key: {e:?}");
+        }
+        let preview = apps.resolve_closed(&project, "pv-7", "svc_web", Some(""), true).await.unwrap();
+        assert_eq!(got(&preview.vars), None, "a closed preview goes without it");
+        assert!(preview.notice.is_some_and(|n| n.contains("(STRIPE_KEY)")));
+        let closed = apps.resolve_closed(&project, "production", "svc_web", Some("operator"), true).await.unwrap();
+        assert!(got(&closed.vars).is_some_and(|v| v.starts_with("rlph_")), "its own, as a placeholder");
+    }
+
+    /// Whose `svc_theirs` is can't be read while it's set; otherwise it's `usr_ada`'s.
+    #[derive(Default)]
+    struct Away(std::sync::atomic::AtomicBool);
+
+    impl roll_workspace::Owners for Away {
+        fn trusts(&self, user: &str, kind: roll_workspace::Kind, r#ref: &str) -> bool {
+            self.trusts_read(user, kind, r#ref).unwrap_or(false)
+        }
+        fn owns(&self, user: &str, _: roll_workspace::Kind, r#ref: &str) -> bool {
+            user == "usr_ada" && r#ref == "svc_theirs"
+        }
+        fn trusts_read(&self, user: &str, kind: roll_workspace::Kind, r#ref: &str) -> roll_workspace::Result<bool> {
+            if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(roll_workspace::Error::Internal(format!("whose {ref} is can't be read")));
+            }
+            Ok(self.owns(user, kind, r#ref))
+        }
+    }
+
+    /// Whether a person's project stands for a service, when that can't be looked up: an error to
+    /// roll apps, open or closed, never a service with none of its variables. A no, and a project
+    /// that's gone, are still no variables.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_look_up_of_the_project_is_never_no_variables() {
+        use apps_control::integrations::SecretSource;
+        let (_dir, _, router, apps) = apps_secrets().await;
+        let ws = apps.0.get().unwrap().1.clone();
+        let owners = Arc::new(Away::default());
+        ws.set_owners(owners.clone());
+        let project = ws.create("usr_ada", "theirs", "", None).unwrap().id;
+        let (st, e) = send(&router, "POST", &format!("/v1/secrets/projects/{project}/environments"), Some(json!({ "slug": "production" }))).await;
+        assert!(st < 300 || st == 409, "{st} {e}");
+        let at = format!("/v1/secrets/projects/{project}/environments/production/secrets/API_KEY");
+        assert!(send(&router, "PUT", &at, Some(json!({ "value": "not-a-real-key" }))).await.0 < 300);
+        for away in [false, true, false] {
+            owners.0.store(away, std::sync::atomic::Ordering::SeqCst);
+            let open = apps.resolve(&project, "production", "svc_theirs").await;
+            let closed = apps.resolve_closed(&project, "production", "svc_theirs", Some(""), true).await.map(|c| c.vars);
+            for (how, got) in [("open", open), ("closed", closed)] {
+                match got {
+                    Ok(vars) => assert!(!away && vars.iter().any(|v| v.name == "API_KEY" && v.value == "not-a-real-key"), "{how}, away {away}: {} variables", vars.len()),
+                    Err(e) => assert!(away && e.to_string().contains("can't be read"), "{how}, away {away}: {e}"),
+                }
+            }
+        }
+        assert!(apps.resolve(&project, "production", "svc_other").await.unwrap().is_empty(), "not theirs");
+        assert!(apps.resolve("wp_gone", "production", "svc_theirs").await.unwrap().is_empty(), "no such project");
+        assert!(apps.resolve_closed("wp_gone", "production", "svc_theirs", Some(""), true).await.unwrap().vars.is_empty());
+    }
+
     /// A search link takes whichever credential the cluster's flavor issues (an API key, or an
     /// OpenSearch user). Narrowed by `names` and `permission`, it refuses a key roll search made
     /// wider than asked (another access, other indices, or one that doesn't say) and deletes it;
@@ -5292,7 +5449,7 @@ mod tests {
         let made = call("POST", "/decoys", Some(json!({ "key": "OLD_DEPLOY_TOKEN", "kind": "rlt" }))).await.unwrap();
         assert_eq!(made.status(), axum::http::StatusCode::CREATED);
         let operator = roll_secrets::Caller::operator();
-        let (value, _) = secrets.reveal(&project, "production", "/", "OLD_DEPLOY_TOKEN", false, &operator).unwrap();
+        let value = secrets.reveal(&project, "production", "/", "OLD_DEPLOY_TOKEN", false, &operator).unwrap();
         // roll-access's own decoy: never a grant a product acts on.
         let g = access.store.by_secret(value.expose()).unwrap().expect("a decoy grant");
         assert!(g.decoy);
@@ -5334,7 +5491,7 @@ mod tests {
         // Another decoy, revoked on roll access's tokens page: roll secrets shows it armed no more.
         let made = call("POST", "/decoys", Some(json!({ "key": "SPARE_DEPLOY_TOKEN", "kind": "rlt" }))).await.unwrap();
         assert_eq!(made.status(), axum::http::StatusCode::CREATED);
-        let (spare, _) = secrets.reveal(&project, "production", "/", "SPARE_DEPLOY_TOKEN", false, &operator).unwrap();
+        let spare = secrets.reveal(&project, "production", "/", "SPARE_DEPLOY_TOKEN", false, &operator).unwrap();
         let sg = access.store.by_secret(spare.expose()).unwrap().expect("a decoy grant");
         let shown = |s: &Arc<roll_secrets::Secrets>| s.secret(&project, "production", "/", "SPARE_DEPLOY_TOKEN", None, &operator).unwrap().decoy.is_some();
         assert!(shown(&secrets));

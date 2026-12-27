@@ -16,21 +16,12 @@ pub struct Loop {
     at: Option<(Row, Cursor, bool)>,
 }
 
-/// What a join gives for a left row once its matches are known, besides them.
-fn alone(kind: Join, matched: bool) -> bool {
-    match kind {
-        Join::Inner => false,
-        Join::Left | Join::Anti => !matched,
-        Join::Semi => matched,
-    }
-}
-
 impl Loop {
     pub(super) fn new(left: Cursor) -> Loop {
         Loop { left, rows: VecDeque::new(), at: None }
     }
 
-    pub(super) async fn next(&mut self, right: &Arc<Node>, kind: Join, on: &[Expr], cx: &mut Cx<'_>, block: &mut Block) -> Result<Option<Vec<Row>>> {
+    pub(super) async fn next(&mut self, right: &Arc<Node>, kind: Join, first: &[Expr], on: &[Expr], cx: &mut Cx<'_>, block: &mut Block) -> Result<Option<Vec<Row>>> {
         let mut out = Vec::new();
         let mut bytes = 0;
         loop {
@@ -43,6 +34,16 @@ impl Loop {
                     }
                 }
                 let left = self.rows.pop_front().expect("a batch isn't empty");
+                if !block.all_hold(cx, first, &left).await? {
+                    if kind == Join::Left {
+                        bytes += row_size(&left);
+                        out.push(left);
+                        if out.len() >= BATCH || bytes >= BATCH_BYTES {
+                            return Ok(Some(out));
+                        }
+                    }
+                    continue;
+                }
                 let cursor = Cursor::new(right.clone(), left.clone());
                 self.at = Some((left, cursor, false));
                 continue;
@@ -55,18 +56,15 @@ impl Loop {
                             continue;
                         }
                         *matched = true;
-                        match kind {
-                            Join::Inner | Join::Left => out.push(r),
-                            Join::Semi | Join::Anti => break,
-                        }
+                        out.push(r);
                     }
-                    *matched && matches!(kind, Join::Semi | Join::Anti)
+                    false
                 }
                 None => true,
             };
             if ended {
                 // The left row's slots of the right side are NULL still.
-                if alone(kind, *matched) {
+                if kind == Join::Left && !*matched {
                     out.push(std::mem::take(left));
                 }
                 self.at = None;
@@ -252,7 +250,7 @@ impl Hash {
                 if !self.more(keys, &mut lonely, cx, block).await? {
                     return Ok(None);
                 }
-                if alone(kind, false) {
+                if kind == Join::Left {
                     out.append(&mut lonely);
                 }
                 continue;
@@ -261,7 +259,7 @@ impl Hash {
             let found = self.table.get(key).map_or(&[][..], |v| v);
             let some = &found[*from..found.len().min(*from + BATCH)];
             *from += some.len();
-            let mut ended = *from == found.len();
+            let ended = *from == found.len();
             for right in some {
                 let mut row = left.clone();
                 for s in &self.slots {
@@ -271,15 +269,11 @@ impl Hash {
                     continue;
                 }
                 *matched = true;
-                if matches!(kind, Join::Semi | Join::Anti) {
-                    ended = true;
-                    break;
-                }
                 bytes += row_size(&row);
                 out.push(row);
             }
             if ended {
-                if alone(kind, *matched) {
+                if kind == Join::Left && !*matched {
                     bytes += row_size(left);
                     out.push(std::mem::take(left));
                 }

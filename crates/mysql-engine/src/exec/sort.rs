@@ -41,18 +41,27 @@ pub struct Sorter {
     rows: Vec<(Row, Row)>,
     charge: Charge,
     runs: Vec<Run>,
+    /// The last of as many rows as are wanted: whoever comes and isn't before it is none of them.
+    last: Option<Row>,
 }
+
+/// So many bytes are cut to the rows that are wanted, however few they are.
+const MANY: usize = 1 << 20;
 
 impl Sorter {
     pub fn new(keep: usize, budget: &Arc<Budget>) -> Sorter {
-        Sorter { keep, rows: Vec::new(), charge: Charge::new(budget), runs: Vec::new() }
+        Sorter { keep, rows: Vec::new(), charge: Charge::new(budget), runs: Vec::new(), last: None }
     }
 
     pub async fn push(&mut self, key: Row, row: Row, by: &[Order]) -> Result<()> {
+        if self.last.as_ref().is_some_and(|l| compare(&key, l, by).is_ge()) {
+            return Ok(());
+        }
         self.charge.add(row_size(&key) + row_size(&row))?;
         self.rows.push((key, row));
         // Twice what is wanted and some: sorting then costs a few comparisons for each row.
-        if self.rows.len() > self.keep.saturating_mul(2).saturating_add(4 * BATCH) {
+        let twice = self.keep.saturating_mul(2);
+        if self.rows.len() > twice.saturating_add(4 * BATCH) || self.rows.len() > twice && self.charge.bytes() > MANY {
             self.cut(by).await?;
         }
         if self.charge.is_full() {
@@ -62,8 +71,10 @@ impl Sorter {
                 if self.runs.len() == RUNS {
                     let mut all = Merge::new(std::mem::take(&mut self.runs), by.len()).await?;
                     let mut one = Writer::new(&self.charge.budget).await?;
-                    while let Some((key, row)) = all.next(by).await? {
+                    let mut left = self.keep;
+                    while left > 0 && let Some((key, row)) = all.next(by).await? {
                         one.push(&[&key, &row]).await?;
+                        left -= 1;
                     }
                     self.runs.push(one.finish().await?);
                 }
@@ -78,6 +89,10 @@ impl Sorter {
         let over = self.rows.len().min(self.keep);
         for (k, r) in self.rows.drain(over..) {
             self.charge.give(row_size(&k) + row_size(&r));
+        }
+        if self.rows.len() == self.keep && let Some((key, _)) = self.rows.last() {
+            // (Its texts aren't parts of the row, which may be long.)
+            self.last = Some(key.iter().cloned().map(Value::own).collect());
         }
         Ok(())
     }

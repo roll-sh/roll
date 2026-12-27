@@ -80,6 +80,8 @@ pub struct Workers {
     /// Running table synchronization workers' stop flags, by (subscription, table), each
     /// removed as its worker ends (`stop_sync`).
     sync_stops: Mutex<HashMap<(u32, u32), Arc<AtomicBool>>>,
+    /// Every worker's session's cancel flag, by pid, with its subscription (`end`).
+    cancels: Mutex<HashMap<i32, (u32, Arc<AtomicBool>)>>,
 }
 
 /// How long the launcher waits between looks at the subscriptions.
@@ -153,8 +155,29 @@ impl Workers {
             }
             st.running.remove(&subid)
         };
-        if let Some(r) = r {
+        self.end(r.into_iter().collect());
+    }
+
+    /// Stop these workers and wait until they have ended. What keeps one longer than a moment (a
+    /// lock another transaction holds, a prepared one even, a long statement) is interrupted as
+    /// SIGTERM interrupts a worker's: again and again, for a statement's start clears its cancel.
+    /// The transaction it was applying rolls back; the origin's progress is that of the last one
+    /// committed, where the next worker begins.
+    fn end(&self, workers: Vec<Running>) {
+        for r in &workers {
             r.stop.store(true, Ordering::SeqCst);
+        }
+        let asked = Instant::now();
+        for r in workers {
+            while !r.thread.is_finished() {
+                if asked.elapsed() > Duration::from_millis(250) {
+                    for (_, c) in self.cancels.lock().values().filter(|(s, _)| *s == r.sub.oid) {
+                        c.store(true, Ordering::Relaxed);
+                        crate::txn::locks::interrupt(c);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
             let _ = r.thread.join();
         }
     }
@@ -171,12 +194,7 @@ impl Workers {
             st.shutdown = true;
             st.running.drain().map(|(_, r)| r).collect()
         };
-        for r in &all {
-            r.stop.store(true, Ordering::SeqCst);
-        }
-        for r in all {
-            let _ = r.thread.join();
-        }
+        self.end(all);
         self.wake();
     }
 
@@ -240,12 +258,7 @@ impl Workers {
                 }
             }
         }
-        for r in &stop {
-            r.stop.store(true, Ordering::SeqCst);
-        }
-        for r in stop {
-            let _ = r.thread.join();
-        }
+        self.end(stop);
         for s in start {
             let flag = Arc::new(AtomicBool::new(false));
             let (weak, me, sub, f) = (Arc::downgrade(e), self.clone(), s.clone(), flag.clone());
@@ -307,6 +320,7 @@ impl Drop for Backend<'_> {
         if let Some(r) = self.e.repl_state() {
             r.origins.backend_exit(self.pid);
         }
+        self.workers.cancels.lock().remove(&self.pid);
         self.e.unregister_backend(self.pid);
         self.workers.clear_stat(self.pid, self.relid);
     }
@@ -322,7 +336,10 @@ fn run(e: &Arc<Engine>, workers: &Arc<Workers>, sub: &Subscription, stop: &Atomi
     let mut w = open_worker(e, workers, sub, stop, Role::Apply).map_err(Some)?;
     let r = run_apply(&mut w);
     if let Err(m) = &r {
-        w.log(Severity::Error, m);
+        match stop_check(stop) {
+            Err(stopped) => w.log(Severity::Fatal, &stopped.message),
+            Ok(()) => w.log(Severity::Error, m),
+        }
         w.exited();
     }
     r.map_err(|_| None)
@@ -396,10 +413,18 @@ fn open_worker<'a>(
         .map(|d| d.1)
         .ok_or_else(|| format!("database {} of subscription \"{}\" does not exist", sub.dbid, sub.name))?;
     let (pid, _, _) = e.register_backend(None, None, 0);
+    // (No client backend: a smart shutdown waits for those alone.)
+    let kind = match role {
+        Role::Apply => "logical replication apply worker",
+        Role::Parallel(_) => "logical replication parallel worker",
+        Role::Sync(_) => "logical replication tablesync worker",
+    };
+    e.set_activity(pid, |a| a.backend_type = Some(kind));
     e.assign_proc(pid, crate::txn::procs::ProcKind::BgWorker);
     let backend = Backend { e, workers, pid, relid };
     let msg = |err: Error| err.into_data().message;
     let mut sess = e.connect(pid, &dbname, &e.superuser_name(), &sub.name).map_err(msg)?;
+    workers.cancels.lock().insert(pid, (sub.oid, sess.cancel.clone()));
     let owner = sess
         .state
         .db
@@ -503,7 +528,7 @@ fn run_apply(w: &mut Worker) -> Result<(), String> {
             Ok(true) => continue,
             Ok(false) => return Ok(()),
             Err(m) => {
-                if !m.contains("could not connect to the publisher") && !m.starts_with("password is required") {
+                if !m.contains("could not connect to the publisher") && !m.starts_with("password is required") && !stop.load(Ordering::SeqCst) {
                     count(w, "apply_error");
                 }
                 Err(m)
@@ -1718,7 +1743,7 @@ impl Worker<'_> {
         let final_lsn = t.final_lsn;
         let cat = self.sess.state.db.catalog();
         let table = cat
-            .schema_by_name(&rel.nsp)
+            .schema_unchecked(&rel.nsp)
             .and_then(|s| cat.relation_in(s.oid, &rel.name))
             .and_then(|r| match r {
                 crate::catalog::Relation::Table(t) => Some(t),

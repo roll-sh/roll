@@ -10,6 +10,7 @@ use roll_auth::person_only;
 use roll_auth::scope::Action;
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::BTreeSet;
 
 /// How the action is decided.
 #[derive(Clone, Copy, Debug)]
@@ -1199,6 +1200,7 @@ pub const OPERATOR_ONLY: &[(&str, &str)] = &[
     ("/v1/secrets/policy/report", "every project's distance from roll secrets' guardrails, and every grant past them: the operator's (or an admin account's)"),
     ("/v1/previews/mail/me", "a person's own previews mail settings are their session's (rolld's gate sees it), never a token's"),
     ("/v1/previews/{id}/visit", "a browser session in a team-access preview is a signed-in person's (rolld's gate sees their session), never a token's"),
+    ("/v1/code/sandboxes/visit", "a browser session in a sandbox's preview is a signed-in person's (rolld's gate sees their session), never a token's"),
     ("/v1/apps/services/{id}/environments/{env}/visit", "a browser session in a sign-in-gated environment is a signed-in person's (rolld's gate sees their session), never a token's"),
     ("/v1/search/held-names/{name}", "letting a deleted cluster's name go hands whoever takes it what's still sent there: the operator's"),
     ("/v1/previews/health", "the whole deployment's reseal under its deployment key (counts and a key's id, no value): whether the previous key can go is the operator's question"),
@@ -1981,6 +1983,56 @@ fn storage_key_also(b: &Value) -> Vec<Action> {
     if b["permission"] == "read" { Vec::new() } else { vec![Action::Write, Action::Delete, Action::Reveal] }
 }
 
+/// What the storage credential in a request's answer opens, for the guardrails ([`crate::opens`]).
+pub(crate) struct Opens {
+    /// The buckets it's limited to. `None`: every one there is, and those made later.
+    pub buckets: Option<BTreeSet<String>>,
+    /// Whether it opens every account's, whichever the request names.
+    pub all_accounts: bool,
+    /// What whoever holds it may do there.
+    pub may: &'static [Action],
+    /// What one that opens every bucket is told, and the way on.
+    pub every: &'static str,
+    /// The answer's fields that hold it, when the answer is worth having without them: they're left
+    /// out where the request would be refused otherwise.
+    pub leaves_out: &'static [&'static str],
+}
+
+/// How many buckets a credential names one by one: past that it counts as one for all of them.
+const OPENS_MAX: usize = 1000;
+
+/// What the storage credential `row` hands out opens. One it can't read the buckets of opens all:
+/// none named, a list storage refuses, a session as wide as its role (storage alone knows its).
+pub(crate) fn opens(row: &Row, body: &Value) -> Option<Opens> {
+    const READS: &[Action] = &[Action::Read, Action::Reveal];
+    const ALL: &[Action] = &[Action::Read, Action::Write, Action::Delete, Action::Reveal, Action::Admin];
+    let every = match (row.method, row.route) {
+        ("POST", "/v1/storage/keys") => "a key that names no buckets opens every one, those made later too: name the ones it's for (`roll storage keys create --bucket <name>`, or `\"buckets\"` in the body)",
+        ("POST", "/v1/storage/roles/{name}/sessions") => "a session that names no buckets opens what its role does, and that may be every one: name the ones it's for (`roll storage sessions create --bucket <name>`, or `\"buckets\"` in the body), for a role that wasn't made through IAM",
+        // The settings are still there without the key. A rotation isn't: nobody would see the new one.
+        (_, "/v1/storage/api" | "/v1/storage/api/auth" | "/v1/storage/api/keys/rotate") => {
+            let leaves_out: &[&str] = if row.method == "POST" { &[] } else { &["service_key"] };
+            let every = "the developer API's service key opens every bucket of the account, those made later too: make an access key for the ones you need (`roll storage keys create --bucket <name>`)";
+            return Some(Opens { buckets: None, all_accounts: false, may: ALL, every, leaves_out });
+        }
+        ("GET", "/v1/storage/cdn/worker") => {
+            let every = "the CDN Worker's key signs links to files in every bucket, those made later too (a Worker that runs keeps the one it has)";
+            return Some(Opens { buckets: None, all_accounts: true, may: ALL, every, leaves_out: CDN_WORKER_SECRETS });
+        }
+        _ => return None,
+    };
+    let names = |l: &Vec<Value>| l.iter().map(|b| b.as_str().map(str::to_string)).collect::<Option<BTreeSet<String>>>();
+    let buckets = body["buckets"].as_array().filter(|l| (1..=OPENS_MAX).contains(&l.len())).and_then(names);
+    let may = if storage_key_action(body) == Action::Reveal { READS } else { ALL };
+    Some(Opens { buckets, all_accounts: false, may, every, leaves_out: &[] })
+}
+
+/// Whether what `row` needs is held by the guardrails before it runs: not the `reveal` of an answer
+/// they only take the credential out of ([`Opens::leaves_out`]).
+pub(crate) fn held_before(row: &Row, need: Action) -> bool {
+    need != Action::Reveal || opens(row, &Value::Null).is_none_or(|o| o.leaves_out.is_empty())
+}
+
 /// A credential a call hands out that needs more than `reveal`, for its refusal ([`credential`]).
 pub(crate) struct Credential {
     /// What the call does.
@@ -2066,15 +2118,21 @@ fn presigns_a_read(b: &Value) -> bool {
     !b["method"].as_str().is_some_and(|m| m.eq_ignore_ascii_case("PUT"))
 }
 
-/// A presigned link does what its method does, for whoever holds it: a GET (the default) takes the
-/// `reveal` every link takes, anything else `write` beside it ([`Row::needs_too`]).
+/// A link to read a file hands out what's in it: `read`, beside the `reveal` every link takes
+/// ([`Row::needs_too`]).
+fn link_also(_: &Value) -> Vec<Action> {
+    vec![Action::Read]
+}
+
+/// A presigned link does what its method does, for whoever holds it: a GET (the default) reads the
+/// file ([`link_also`]), anything else takes `write` ([`Row::needs_too`]).
 fn presign_also(b: &Value) -> Vec<Action> {
     let reads = b.is_object()
         && match b.get("method") {
             None | Some(Value::Null) => true,
             Some(m) => m.as_str().is_some_and(|m| m.eq_ignore_ascii_case("GET")),
         };
-    if reads { Vec::new() } else { vec![Action::Write] }
+    if reads { link_also(b) } else { vec![Action::Write] }
 }
 
 /// A bucket rule preset (`s3_server::app::preset_policy`) that lets people outside the grant read
@@ -2711,7 +2769,7 @@ static ROWS: &[Row] = &[
     // is a write to the bucket (public or not, as an upload's). An object's URL is always a GET
     // (presigned on a private bucket), so it's held the same way, whenever a tool calls it.
     row("POST", "/v1/storage/buckets/{name}/presign", "storage", REVEAL, one(&["name"], "bucket")).lands(Lands::BucketOr(PRESIGNED_GET, presigns_a_read)).needs_too(presign_also),
-    row("POST", "/v1/storage/buckets/{name}/url", "storage", REVEAL, one(&["name"], "bucket")).lands(Lands::Out(PRESIGNED_GET)),
+    row("POST", "/v1/storage/buckets/{name}/url", "storage", REVEAL, one(&["name"], "bucket")).lands(Lands::Out(PRESIGNED_GET)).needs_too(link_also),
     row("POST", "/v1/storage/buckets/{name}/trash/restore", "storage", W, one(&["name"], "bucket")).lands(Lands::Bucket),
     // A preset that lets others read (anyone, or any of the app's signed-in users) makes the
     // bucket public to the flow guard.
@@ -2730,6 +2788,7 @@ static ROWS: &[Row] = &[
     row("*", "/v1/storage/replication-targets", "storage", ADMIN, Tgt::Product),
     row("GET", "/v1/storage/replication-targets/{name}", "storage", R, Tgt::Product),
     row("*", "/v1/storage/replication-targets/{name}", "storage", ADMIN, Tgt::Product),
+    row("GET", "/v1/storage/sends", "storage", R, Tgt::Product),
     row("GET", "/v1/storage/cdn", "storage", R, Tgt::Product),
     row("PATCH", "/v1/storage/cdn", "storage", ADMIN, Tgt::Product),
     // Its keys are in the answer only with `?secrets=true`, which storage refuses a grant that may
@@ -2752,6 +2811,8 @@ static ROWS: &[Row] = &[
     row("PATCH", "/v1/sqlite/databases/{id}", "sqlite", W, one(PG, "sqlite-database")).admin_if_field(&["protected"]),
     row("DELETE", "/v1/sqlite/databases/{id}", "sqlite", D, one(PG, "sqlite-database")),
     row("POST", "/v1/sqlite/databases/{id}/undelete", "sqlite", W, one(PG, "sqlite-database")),
+    // Nobody can bring it back then.
+    row("DELETE", "/v1/sqlite/databases/{id}/trash", "sqlite", ADMIN, one(PG, "sqlite-database")),
     row("GET", "/v1/sqlite/databases/{id}/branches", "sqlite", R, one(PG, "sqlite-database")),
     row("POST", "/v1/sqlite/databases/{id}/branches", "sqlite", W, one(PG, "sqlite-database")).reveals(SQLITE_SECRETS),
     row("POST", "/v1/sqlite/databases/{id}/restore", "sqlite", D, one(PG, "sqlite-database")),
@@ -2776,6 +2837,7 @@ static ROWS: &[Row] = &[
     row("PATCH", "/v1/mysql/databases/{id}", "mysql", W, one(PG, "mysql-database")).admin_if_field(&["protected"]),
     row("DELETE", "/v1/mysql/databases/{id}", "mysql", D, one(PG, "mysql-database")),
     row("POST", "/v1/mysql/databases/{id}/undelete", "mysql", W, one(PG, "mysql-database")),
+    row("DELETE", "/v1/mysql/databases/{id}/trash", "mysql", ADMIN, one(PG, "mysql-database")),
     row("GET", "/v1/mysql/databases/{id}/branches", "mysql", R, one(PG, "mysql-database")),
     row("POST", "/v1/mysql/databases/{id}/branches", "mysql", W, one(PG, "mysql-database")).reveals(MYSQL_SECRETS),
     row("POST", "/v1/mysql/databases/{id}/restore", "mysql", D, one(PG, "mysql-database")),
@@ -3837,6 +3899,13 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/code/me/profile/{id}/confirm", "code", W, Tgt::Product).session_only("confirming what a bot saved to your profile", "/dashboard/settings/profile"),
     row("POST", "/v1/code/me/profile/{id}/restore", "code", W, Tgt::Product).session_only("restoring what was forgotten from your profile", "/dashboard/settings/profile"),
     row("GET", "/v1/code/inbox/count", "code", R, Tgt::Product),
+    // Trending names public repos only. The feed is a person's: what it names can be any repo they
+    // read, so a token for some repos isn't given it (`Tgt::Product`).
+    row("GET", "/v1/code/trending", "code", R, Tgt::Product),
+    row("GET", "/v1/code/trending/people", "code", R, Tgt::Product),
+    row("GET", "/v1/code/feed", "code", R, Tgt::Product),
+    row("GET", "/v1/code/feed/suggestions", "code", R, Tgt::Product),
+    row("POST", "/v1/code/feed/hide", "code", W, Tgt::Product).refuses_without_person(person_only::FEED),
     // A person's email setting: theirs alone (`not_a_person` for a token with no person).
     row("GET", "/v1/code/me/email", "code", R, Tgt::Product),
     row("PUT", "/v1/code/me/email", "code", W, Tgt::Product).refuses_without_person(person_only::EMAIL),
@@ -4027,6 +4096,17 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/code/agents/{owner}/machines/{machine}/projects", "agents", W, one(&["owner"], "owner")).publishes("repo", project_repo_public),
     row("POST", "/v1/code/agents/{owner}/sandboxes/{id}/update", "agents", ADMIN, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/sandboxes/{id}/disk", "agents", ADMIN, one(&["owner"], "owner")),
+    // A command on it, as its machine's commands are, and the folders sent to it and fetched. The
+    // command and its variables may hold a value: their lengths only, in the log.
+    row("POST", "/v1/code/agents/{owner}/sandboxes/{id}/runs", "agents", ADMIN, one(&["owner"], "owner")).redacts_body(&["command", "env"]),
+    row("GET", "/v1/code/agents/{owner}/sandboxes/{id}/runs", "agents", R, one(&["owner"], "owner")),
+    row("GET", "/v1/code/agents/{owner}/sandboxes/{id}/runs/{run}", "agents", R, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/sandboxes/{id}/runs/{run}/stop", "agents", ADMIN, one(&["owner"], "owner")),
+    row("GET", "/v1/code/agents/{owner}/sandboxes/{id}/files", "agents", ADMIN, one(&["owner"], "owner")),
+    row("PUT", "/v1/code/agents/{owner}/sandboxes/{id}/files", "agents", ADMIN, one(&["owner"], "owner")),
+    // Whether anyone with its address may open what runs there: how a sandbox's content leaves the
+    // owner, as a thread's share is.
+    row("PUT", "/v1/code/agents/{owner}/sandboxes/{id}/ports/{port}", "agents", REVEAL, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/login/approve", "agents", ADMIN, one(&["owner"], "owner")),
     // Adding a machine mints its long-lived machine token, as approving a login does. The token
     // (`rlm_…`) is a credential: redacted unless the grant may reveal (`CREDENTIAL_ANSWERS`).

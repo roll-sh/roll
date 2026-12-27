@@ -38,6 +38,7 @@ import { CustomModelEditor } from "./custom-model-editor";
 import { ProviderLogo } from "./provider-logo";
 import { UsageLimitBars } from "./usage-limits";
 import { MachineUsage } from "./machine-usage";
+import { SandboxPorts } from "./sandbox-ports";
 import { SandboxPanel } from "./sandbox";
 import { field, Note, SaveState, SettingRow, SettingsPage, SettingsSection, TextField, useSearching, useShown, type Setting, type SettingsElsewhere } from "./settings-ui";
 import { SignInPanel, startSignIn, useSignIn } from "./sign-in";
@@ -76,7 +77,7 @@ const S = {
     id: "machine.temporary",
     title: "Temporary",
     section: "Machine",
-    description: "Deleted (a sandbox) or unlinked (your own machine) after a while unused or on a date; you're told an hour before.",
+    description: "Deleted (a sandbox) or unlinked (your own machine) after a while unused or on a date; you're told before.",
     terms: ["temporary", "lifetime", "expire", "expires", "ttl", "delete", "keep"],
   },
   kind: { id: "machine.kind", title: "Kind", section: "Machine", description: "Its icon. Auto: a sandbox is cloud, a Mac a laptop, Windows a desktop, the rest servers.", terms: ["icon", "laptop", "desktop", "server", "cloud", "container", "identity"] },
@@ -295,6 +296,7 @@ export function MachineSettingsPanel({ machine, onClose, elsewhere }: { machine:
               <SandboxPanel machine={machine} controls />
               <div className="mt-2.5 space-y-2 px-2.5 empty:hidden">
                 <MachineUsage machine={machine} />
+                <SandboxPorts machine={machine} />
               </div>
             </div>
           </SettingRow>
