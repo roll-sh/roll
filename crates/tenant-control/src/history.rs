@@ -30,8 +30,9 @@ pub struct Cuts {
 }
 
 impl Cuts {
-    /// **None: it is off**, so that nothing is cut before a review has read it again. At the bound only new databases and
-    /// branches are refused.
+    /// **None: it is off.** On only when rv-log has read it **and** the mail goes out: one on the first day, to the person or
+    /// to the org's owners and admins, at most one an account in seven days (`roll_accounts`' `mail_user`). Until then only
+    /// new databases and branches are refused at the bound.
     pub const NOW: Option<Cuts> = None;
 
     /// **Proposed** (2026-12-27): a week, and never less than a day.

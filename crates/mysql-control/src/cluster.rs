@@ -587,9 +587,10 @@ mod tests {
     use crate::SCHEMA;
 
     /// A login for `app` of `my-1`, as [`Resume`] writes it.
+    /// (Written out, to begin with the format's version: `VERSION` in mysql-server's resume.rs.)
     fn login() -> Vec<u8> {
         let text = |s: &str| [&[s.len() as u8][..], s.as_bytes()].concat();
-        let body = [&[4, 7, 0, 0, 0][..], &text("my-1"), &text("app"), &text("127.0.0.1:5"), &text("%"), &[0; 29], &[100, 0, 0, 0], &[0; 4], &[0, 3, 1], &[0, 255, 0], &text(SCHEMA), &[0; 4]].concat();
+        let body = [&[5, 7, 0, 0, 0][..], &text("my-1"), &text("app"), &text("127.0.0.1:5"), &text("%"), &[0; 29], &[100, 0, 0, 0], &[0; 4], &[0, 3, 1], &[0, 255, 0], &text(SCHEMA), &[0; 4]].concat();
         [&(body.len() as u32).to_le_bytes()[..], &body].concat()
     }
 
