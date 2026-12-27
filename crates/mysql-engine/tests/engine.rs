@@ -1654,8 +1654,12 @@ async fn a_database_that_takes_no_writes() {
     assert_eq!(had.run("BEGIN; INSERT INTO t VALUES (4, 4)").await, "ok 0\nok 1");
     assert_eq!(read.run("BEGIN; SELECT COUNT(*) FROM t").await, "ok 0\n3");
     c.run("CREATE TEMPORARY TABLE own (id INT)").await;
+    let mut none = s.connect(Some("test")).await;
+    assert_eq!(none.run("BEGIN; UPDATE t SET v = 9 WHERE id = 99").await, "ok 0\nok 0");
     s.engine.may_grow(false);
     s.engine.may_write(false);
+    assert!(none.run("UPDATE t SET v = 9 WHERE id = 1").await.starts_with("1290 "));
+    assert_eq!(none.run("ROLLBACK").await, "ok 0");
     for sql in [
         "INSERT INTO t VALUES (5, 5)", "REPLACE INTO t VALUES (1, 5)", "UPDATE t SET v = 0", "DELETE FROM t WHERE id = 1", "INSERT INTO w VALUES (6, 6)", "SELECT f()", "CREATE TABLE x (id INT)", "CREATE TABLE x SELECT * FROM t", "ALTER TABLE t ADD n INT", "TRUNCATE t",
         "DROP TABLE t", "RENAME TABLE t TO u", "CREATE INDEX v ON t (v)", "ALTER TABLE p TRUNCATE PARTITION p0", "DROP VIEW w", "CREATE DATABASE d", "DROP DATABASE test", "CREATE USER x", "GRANT SELECT ON test.* TO app", "CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW SET NEW.v = 1", "DROP FUNCTION f",
@@ -1670,6 +1674,12 @@ async fn a_database_that_takes_no_writes() {
     assert_eq!(had.run("UPDATE t SET v = 40 WHERE id = 4; COMMIT; SELECT v FROM t WHERE id = 4").await, "ok 1\nok 0\n40");
     assert!(had.run("DELETE FROM t WHERE id = 4").await.starts_with("1290 "));
     assert_eq!(c.run("INSERT INTO own VALUES (1), (2); SELECT COUNT(*) FROM own").await, "ok 2\n2");
+    // What it wrote to a temporary table, or meant to write and didn't, is no beginning.
+    for begins in ["INSERT INTO own VALUES (3)", "DELETE FROM own"] {
+        let said = c.run(&format!("BEGIN; {begins}; UPDATE t SET v = 9 WHERE id = 1")).await;
+        assert!(said.lines().last().unwrap().starts_with("1290 "), "{begins}: {said}");
+        assert_eq!(c.run("INSERT INTO own VALUES (4); COMMIT; SELECT v FROM t WHERE id = 1").await, "ok 1\nok 0\n1");
+    }
     s.engine.may_write(true);
     // (Its transaction would keep the table as it is.)
     assert_eq!(read.run("ROLLBACK").await, "ok 0");

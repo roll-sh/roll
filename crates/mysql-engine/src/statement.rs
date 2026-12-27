@@ -896,9 +896,10 @@ impl Session {
         };
         self.programs.may_change(&tables)?;
         // A transaction that has written goes on, and what is in temporary tables goes with them.
+        let temporary = !self.temporary.is_empty() && tables.iter().all(|t| self.temporary.table(&name_of(t)).is_some_and(|own| own.id == t.id));
         if let Err(e) = self.engine.is_open()
-            && !self.transaction.tx.as_ref().is_some_and(|t| t.has_writes())
-            && !tables.iter().all(|t| self.temporary.table(&name_of(t)).is_some())
+            && !temporary
+            && !(self.transaction.stored && self.transaction.tx.as_ref().is_some_and(|t| t.has_writes()))
         {
             return Err(e);
         }
@@ -975,6 +976,7 @@ impl Session {
         };
         let out = undone(tx, start, out);
         if let Ok(c) = &out {
+            self.transaction.stored |= !temporary && c.affected > 0;
             // Over a join it isn't said whose rows they were: of each as many at most.
             let changed = match &meant {
                 Meant::Insert(i) => vec![i.table.id],
