@@ -41,7 +41,7 @@ static ALLOCATOR: Counting = Counting;
 fn value(n: u64, size: usize) -> bytes::Bytes {
     let mut x = n.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     let noise = std::iter::repeat_with(|| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).take(size / 2);
-    noise.chain(std::iter::repeat(b'x')).take(size).collect::<Vec<_>>().into()
+    noise.chain(std::iter::repeat(b'x')).take(size).collect::<Vec<_>>().into_boxed_slice().into()
 }
 
 async fn store_in(dir: &std::path::Path, options: StoreOptions, cfg: LogConfig) -> Arc<Store> {
