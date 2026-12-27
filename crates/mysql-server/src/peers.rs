@@ -150,6 +150,8 @@ pub(crate) struct Handle {
 struct Now {
     /// Ends the statement that runs.
     interrupt: Option<Interrupt>,
+    /// Between two commands: since the last one that asked for something.
+    idle: Option<tokio::time::Instant>,
     why: Option<Why>,
 }
 
@@ -157,6 +159,20 @@ impl Handle {
     /// What a statement about to run is interrupted by; `None` when it is over.
     pub fn runs(&self, interrupt: Option<Interrupt>) {
         self.now.lock().interrupt = interrupt;
+    }
+
+    pub fn idle(&self, since: Option<tokio::time::Instant>) {
+        self.now.lock().idle = since;
+    }
+
+    /// Close it if it waits for its client's next command, and has for so long. (A command that comes
+    /// just then isn't begun.)
+    fn shut_idle(&self, long: Duration, why: Why) {
+        let mut now = self.now.lock();
+        if now.idle.is_some_and(|since| since.elapsed() >= long) {
+            now.why.get_or_insert(why);
+            self.close.cancel();
+        }
     }
 
     pub fn why(&self) -> Option<Why> {
@@ -230,6 +246,11 @@ impl Connections {
     pub(crate) fn shut(&self, user: Option<&str>, awake: bool, why: Why) {
         let some: Vec<_> = self.by_id.lock().values().filter(|h| user.is_none_or(|u| h.user.lock().0 == u) && (!awake || h.awake.load(Ordering::SeqCst))).cloned().collect();
         some.iter().for_each(|h| h.shut(why));
+    }
+
+    /// Close those whose session is awake, holding something, and whose client says nothing for so long.
+    pub(crate) fn shut_idle(&self, long: Duration, why: Why) {
+        self.by_id.lock().values().filter(|h| h.awake.load(Ordering::SeqCst)).for_each(|h| h.shut_idle(long, why));
     }
 
     pub fn count(&self) -> usize {

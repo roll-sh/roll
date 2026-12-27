@@ -26,8 +26,9 @@ impl PartialOrd for MemKey {
     }
 }
 
-/// What a row costs beside its bytes.
-const OVERHEAD: usize = 112;
+/// What a row costs beside its bytes: its place in the list, and what the allocator keeps for a key and a
+/// value of their own (measured: `tests/memory.rs`).
+const OVERHEAD: usize = 168;
 
 #[derive(Default)]
 pub struct Mem {
