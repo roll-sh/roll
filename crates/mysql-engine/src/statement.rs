@@ -1218,6 +1218,7 @@ impl Session {
 /// A future on the heap that was made in a frame of its own. A match of many arms would keep room for
 /// each arm's in its own frame otherwise, and one statement is inside another when programs run.
 #[inline(never)]
+#[track_caller]
 pub(crate) fn apart<'s, F: Future<Output: 's> + Send + 's>(make: impl FnOnce() -> F) -> Deep<'s, F::Output> {
     deep(make())
 }
