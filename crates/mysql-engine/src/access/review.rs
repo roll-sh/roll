@@ -310,3 +310,25 @@ async fn rv4_a_row_has_one_partition_for_everybody() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rv5_what_a_table_is_divided_by() {
+    as_the_servers("rv5_divided").await;
+}
+
+/// A call that stops early asks for what it doesn't evaluate all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn rv5_what_isnt_evaluated_is_asked_for() {
+    as_the_servers("rv5_early").await;
+}
+
+async fn as_the_servers(script: &str) {
+    let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/access/{script}.txt"))).unwrap();
+    let mut wrong = vec![];
+    for (line, theirs, ours) in play(script, &text).await {
+        if !same(line.split_once(": ").unwrap().1, theirs.clone(), ours.clone()) {
+            wrong.push(format!("{line}\n  theirs: {}\n  ours:   {}", theirs.join("\n          "), ours.join("\n          ")));
+        }
+    }
+    assert!(wrong.is_empty(), "{} lines:\n{}", wrong.len(), wrong.join("\n"));
+}
