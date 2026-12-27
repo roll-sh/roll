@@ -1245,6 +1245,34 @@ impl DataType {
         )
     }
 
+    /// Whether a value of this type cast to `to` is the same value, compared as before: a comparison over the cast is one over what is
+    /// cast (a RelabelType, or an operator's of two types of one family). Not a cast that cuts or rounds (`varchar(1)`, `timestamp(0)`,
+    /// float8 to float4, numeric to int), nor one between bpchar, whose trailing spaces don't count, and the other strings.
+    pub fn cast_keeps(&self, to: &DataType) -> bool {
+        use DataType as T;
+        let bytes = |t: &DataType| match t {
+            T::Int2 => 2,
+            T::Int4 => 4,
+            T::Int8 => 8,
+            _ => 0,
+        };
+        // (A length or precision that takes every value of the type.)
+        let wide = || to.typmod() < 0 || (self.oid() == to.oid() && self.typmod() >= 0 && self.typmod() <= to.typmod());
+        // (6 is what a timestamp has without: TemporalSimplify.)
+        let whole = || wide() || to.typmod() >= 6;
+        match (self, to) {
+            (a, b) if bytes(a) > 0 && bytes(b) > 0 => bytes(a) <= bytes(b),
+            (a, T::Numeric(_)) if bytes(a) > 0 => to.typmod() < 0,
+            (T::Numeric(_), T::Numeric(_)) => to.typmod() < 0 || self == to,
+            (T::Float4, T::Float4 | T::Float8) | (T::Float8, T::Float8) => true,
+            (T::Date, T::Date | T::Timestamp(_) | T::Timestamptz(_)) => true,
+            (T::Timestamp(_), T::Timestamp(_)) | (T::Timestamptz(_), T::Timestamptz(_)) => whole(),
+            (T::Bpchar(_), T::Bpchar(_)) => wide(),
+            (T::Text | T::Varchar(_) | T::Name, T::Text | T::Varchar(_)) => wide(),
+            (a, b) => a == b,
+        }
+    }
+
     /// `type_is_collatable`: the string types and arrays of them.
     pub fn collatable(&self) -> bool {
         match self {
