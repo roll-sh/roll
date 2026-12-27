@@ -50210,7 +50210,8 @@ Found by the function mode, open (agent 365), 18.6 against ours:
 - **"COPY 2" and then the error**: `COPY d FROM stdin` (and `COPY (INSERT .. RETURNING) TO STDOUT`) sent its tag before the implicit transaction committed, so a deferred constraint's violation, a serialization failure or a commit
   that couldn't be written came after the client had been told it went well. psql and libpq take the tag for the result. The last statement of a simple query commits first now (`server.rs`, `outcome(.., last)`), as every other
   statement did. With the extended protocol the commit is Sync's, as in 18.6.
-- A walsender whose client said CopyDone while its temporary slot was being made read on past it and took the next message for part of the copy: the session ended.
-- Golden a162_stats_dead counted dead rows that a pause of the machine let vacuum take before it looked.
+- A walsender reads what its client sends while it makes a slot, to see one that has gone. It read on after the client's CopyDone and refused the next command; that one ends the reading now, and after a stream nothing is read there
+  at all (streamingDoneReceiving).
+- Golden a162_stats_dead counts rows of the transactions not flushed yet: a pause of a second flushed them. It flushes them itself now.
 - The farm runs `selfjoins`, and one shard asks its queries mostly inside functions (`FARM_FN`).
 Golden a371_copy_commit; logical_apply's test of CopyDone.
