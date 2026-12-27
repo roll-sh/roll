@@ -9040,6 +9040,21 @@ impl Binder<'_, '_> {
         })
     }
 
+    /// `args` as the parameters of a SQL-standard body: what it compares was bound when the function was made, under the parameters'
+    /// own collations and not under a call's.
+    fn own_collations(&self, fdef: &crate::catalog::Function, args: &[Expr]) -> Vec<Expr> {
+        let own = |(i, a): (usize, &Expr)| {
+            let ty = a.ty();
+            let domain = fdef.arg_domains.get(i).copied().flatten().and_then(|d| self.cat.domains.get(&d)).and_then(|d| d.collation.clone());
+            let Some(own) = domain.or_else(|| ty.default_collation().map(str::to_string)).filter(|_| ty.collatable()) else { return a.clone() };
+            match self.collation_of(a) {
+                Ok(super::Coll::Implicit(c)) if c == own => a.clone(),
+                _ => Expr::Collate(Box::new(a.clone()), own, super::IMPLICIT_COLLATE),
+            }
+        };
+        args.iter().enumerate().map(own).collect()
+    }
+
     /// Whether the search path is another one for the owner of `fdef`, whose body is then bound when it is
     /// called (schemas are filtered by USAGE, `"$user"` is theirs).
     fn owner_path_differs(&self, fdef: &crate::catalog::Function) -> bool {
@@ -9178,7 +9193,10 @@ impl Binder<'_, '_> {
         let mut lvl = super::Level::new();
         lvl.barrier = true;
         lvl.fn_name = fdef.name.clone();
-        lvl.params = args.to_vec();
+        lvl.params = match fdef.sql_body {
+            Some(_) => self.own_collations(fdef, args),
+            None => args.to_vec(),
+        };
         lvl.fn_arg_domains = (0..args.len()).map(|i| fdef.arg_domain(i)).collect();
         // (A constant doesn't say that it is of a domain, `domain_lost`.)
         let apart = |mode: &super::decisions::Mode| matches!(mode, super::decisions::Mode::Stored(d) if d.tells_domains_apart());
@@ -10371,20 +10389,7 @@ impl Binder<'_, '_> {
     ) -> Result<(Plan, usize, super::perms::Perms)> {
         use crate::sql::plan::SqlFnPlace;
         let f = &*c.func;
-        let consts: Vec<Expr> = args
-            .iter()
-            .zip(&c.arg_types)
-            .map(|(v, t)| {
-                let k = Expr::Const(v.clone(), t.clone());
-                // (Its parameter's collation: the call's input collation.)
-                match &c.coll {
-                    Some(coll) if t.collatable() => {
-                        Expr::Collate(Box::new(k), coll.clone(), super::IMPLICIT_COLLATE)
-                    }
-                    _ => k,
-                }
-            })
-            .collect();
+        let consts = crate::plpgsql::constants(args.iter().zip(&c.arg_types), c.coll.as_deref());
         let bound = |fold: bool| {
             let mut b = Binder::new(ctx, Vec::new());
             b.sql_fn_statement = true;

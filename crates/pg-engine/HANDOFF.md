@@ -50692,3 +50692,5 @@ Open, plan text only: an index condition on another table's varchar column print
 `gin_cmp_tslexeme`, `bttextcmp` under "C", and the ties of a deterministic collation. They use `json::memcmp` now. A function with a collation gets it in its `FuncDef`: `bpcharcmp`, `btnametextcmp` and `bttextnamecmp`
 never did (`needs_collation` didn't name them), so they were wrong under `COLLATE "en-x-icu"` in every database. Nothing on disk is ordered by `varstr_cmp` but the RANGE partitions of pattern classes (agent 370's).
 Known: `tsvector_cmp` returns 1 where 18.6 returns 31 (the sign is right). Test: locale's bytes.sql.
+**A SQL function's parameters have the call's collation** (a370-32, 2026-12-27) also where it isn't inlined because it has several statements or a SET clause (`call_sql`, `plpgsql::constants`), and a LANGUAGE internal one's. A SQL-standard body (RETURN, BEGIN ATOMIC) was bound when the function
+was made: its parameters have their types' or domains' collations, whatever the call's (`own_collations`). Golden `a370_function_collations`.
