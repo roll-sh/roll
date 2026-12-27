@@ -11,6 +11,7 @@
 //! reads nothing of the outer row runs once.
 
 use crate::catalog::Table;
+use crate::exec::spill::Kept;
 use crate::fulltext::Search;
 use crate::userlocks::LockCall;
 use mysql_types::compare::Comparator;
@@ -241,7 +242,7 @@ pub enum Op {
     Nothing,
     Scan(Arc<Scan>),
     /// A list of rows: VALUES, and tables made in memory (information_schema).
-    Rows { first_slot: usize, rows: Arc<Vec<Vec<Value>>> },
+    Rows { slots: Range<usize>, rows: Arc<Kept> },
     /// The rows of a document, from the first slot on.
     JsonTable { doc: Expr, table: Arc<crate::json::JsonTable> },
     /// A derived table, view or CTE, filling `slots`.

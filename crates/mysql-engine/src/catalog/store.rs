@@ -9,11 +9,12 @@ use crate::error::from_store;
 use crate::family::{name_of, parent_of};
 use crate::names::Name;
 use crate::upkeep::{GLANCE, SAMPLE, row_estimate, sample};
-use kv_store::{Db, KeyRange, ScanOptions, Span, Tx, TxOptions};
+use kv_store::{Batch, Cursor, Db, KeyRange, ScanOptions, Span, Tx, TxOptions};
 use mysql_types::{Error, Result};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
+use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -177,6 +178,11 @@ impl Catalog {
         }
     }
 
+    /// A relation as it is committed, without its statistics.
+    pub async fn committed(&self, schema: &str, name: &str) -> Result<Option<Relation>> {
+        self.read(&keys::relation(schema, name)).await
+    }
+
     /// Every schema, by name. For information_schema and SHOW: they read what is committed and
     /// take no locks, so nothing is kept of it.
     pub async fn schemas(&self) -> Result<Vec<Schema>> {
@@ -226,20 +232,21 @@ impl Catalog {
     }
 
     pub async fn list<T: DeserializeOwned>(&self, prefix: Vec<u8>) -> Result<Vec<T>> {
-        let tx = self.db.begin(TxOptions::default()).map_err(from_store)?;
+        let mut all = self.each(prefix)?;
         let mut out = Vec::new();
-        let mut rows = tx.scan(KeyRange::from(Span::prefix(prefix)), ScanOptions::default()).map_err(from_store)?;
-        loop {
-            let batch = rows.next_batch().await.map_err(from_store)?;
-            if batch.is_empty() {
-                break;
-            }
-            for (_, v) in batch.iter() {
-                out.push(parse(v)?);
-            }
+        while let Some(t) = all.next(&|_| true).await? {
+            out.push(t);
         }
-        tx.rollback().await.map_err(from_store)?;
         Ok(out)
+    }
+
+    /// [`Catalog::list`] one at a time, for what may be more than there is memory for: the definitions
+    /// of all tables.
+    pub fn each<T: DeserializeOwned>(&self, prefix: Vec<u8>) -> Result<Each<T>> {
+        let tx = self.db.begin(TxOptions::default()).map_err(from_store)?;
+        let before = prefix.len();
+        let rows = tx.scan(KeyRange::from(Span::prefix(prefix)), ScanOptions::default()).map_err(from_store)?;
+        Ok(Each { _tx: tx, rows, batch: Batch::default(), at: 0, before, of: PhantomData })
     }
 
     /// Begin a change of definitions. It holds the names' locks already.
@@ -428,6 +435,40 @@ impl Change<'_> {
             }
         }
         done.map(|_| ())
+    }
+}
+
+/// Definitions, in the order of their names.
+///
+/// (A program's are in lower case, whatever its own is.)
+pub struct Each<T> {
+    /// Dropped, it would end, and the rows with it.
+    _tx: Tx,
+    rows: Cursor,
+    batch: Batch,
+    at: usize,
+    /// What the keys have before the name.
+    before: usize,
+    of: PhantomData<fn() -> T>,
+}
+
+impl<T: DeserializeOwned> Each<T> {
+    /// The next one whose name is `wanted`.
+    pub async fn next(&mut self, wanted: &(dyn Fn(&str) -> bool + Sync)) -> Result<Option<T>> {
+        loop {
+            if self.at == self.batch.len() {
+                self.batch = self.rows.next_batch().await.map_err(from_store)?;
+                self.at = 0;
+                if self.batch.is_empty() {
+                    return Ok(None);
+                }
+            }
+            self.at += 1;
+            let name = &self.batch.key(self.at - 1)[self.before..];
+            if std::str::from_utf8(name).is_ok_and(wanted) {
+                return parse(self.batch.value(self.at - 1)).map(Some);
+            }
+        }
     }
 }
 
