@@ -38,7 +38,11 @@ struct Two(Users);
 
 impl Catalog for Two {
     fn lookup<'a>(&'a self, db: &'a str, user: &'a str) -> BoxFuture<'a, anyhow::Result<Known>> {
-        Box::pin(async move { Ok(Known { who: Some(budget::Who::new(&format!("owner of {db}"), db)), ..self.0.lookup(db, user).await? }) })
+        self.0.lookup(db, user)
+    }
+
+    fn payer<'a>(&'a self, db: &'a str) -> BoxFuture<'a, Option<budget::Who>> {
+        Box::pin(async move { Some(budget::Who::new(&format!("owner of {db}"), db)) })
     }
 }
 
