@@ -284,7 +284,6 @@ impl Catalog {
     /// Add what databases did to today. Rows of databases that were purged meanwhile are dropped.
     pub(crate) fn record(&self, used: &[(String, Used)]) -> Result<()> {
         let now = now_ms();
-        let day = now.div_euclid(DAY_MS);
         self.db.write(|c| {
             mark(c, "written")?;
             for (id, u) in used {
