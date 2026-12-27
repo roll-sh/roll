@@ -5,11 +5,10 @@
 //! `app.my-1` has the password of `tests/common`, and has logged in since it started.
 
 #[path = "../tests/common/mod.rs"]
-#[allow(dead_code)]
 mod common;
 
 use common::*;
-use mysql_server::{Config, Mysql, Node};
+use mysql_server::{Config, Node};
 use std::alloc::{GlobalAlloc, Layout};
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -52,9 +51,10 @@ async fn main() {
     let spill = tempfile::tempdir().unwrap();
     let store = kv_store::Store::new(log.clone(), kv_store::StoreOptions { spill_dir: Some(spill.path().into()), ..Default::default() }).unwrap();
     store.create("mysql/my-1", Duration::from_secs(3600)).await.unwrap();
+    let users = Arc::new(Users::default());
     let config = Config::default();
     let counted = config.memory.clone();
-    let node = Node::new(config, Arc::new(Users::default()), Mysql { store: store.clone(), work: mysql_engine::Work::new(mysql_engine::WorkOptions::new(std::env::temp_dir())).unwrap() });
+    let node = Node::new(config, users.clone(), mysql(store.clone(), &users));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(node.clone().serve_listener(listener, None));

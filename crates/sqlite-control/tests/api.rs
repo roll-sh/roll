@@ -64,10 +64,12 @@ async fn a_token_works_until_it_is_revoked_and_is_shown_once() {
     assert_eq!(n.data(secret, "SELECT 1").await.0, StatusCode::UNAUTHORIZED);
     assert_eq!(n.data("rlsq_nonsense", "SELECT 1").await.0, StatusCode::UNAUTHORIZED);
     assert_eq!(n.call("POST", &tokens, json!({ "expires_ms": now_ms() - 1 })).await.0, StatusCode::BAD_REQUEST);
-    let short = n.ok("POST", &tokens, json!({ "expires_ms": now_ms() + 300 })).await;
+    // (Long enough for a request on a machine with much else to do.)
+    let expires = now_ms() + 2_000;
+    let short = n.ok("POST", &tokens, json!({ "expires_ms": expires })).await;
     let short = short["token"].as_str().unwrap();
     assert_eq!(n.data(short, "SELECT 1").await.0, StatusCode::OK);
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    tokio::time::sleep(std::time::Duration::from_millis((expires + 50 - now_ms()).max(0) as u64)).await;
     assert_eq!(n.data(short, "SELECT 1").await.0, StatusCode::UNAUTHORIZED);
 }
 
@@ -301,4 +303,37 @@ async fn an_absurd_count_is_only_its_own_databases() {
     let read = async |id: &str| n.ok("GET", &format!("/v1/sqlite/databases/{id}/usage"), Value::Null).await["rows_read"].as_i64().unwrap();
     assert_eq!(read(&ids[1]).await, 15);
     assert!(read(&ids[0]).await > 1 << 50);
+}
+
+/// What a database costs that is woken by one read and goes back to sleep: three requests at most, and
+/// nothing stored (docs/databases/README.md, "What it costs"). Branches of it make no difference.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wake_that_only_reads_stores_nothing() {
+    let shared = common::Shared::new("sqlite_wake_cost");
+    let n = shared.node_with("test", std::time::Duration::from_millis(200)).await;
+    let asleep = async || {
+        let gone = async {
+            while n.sqlite.engine.open_now() > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), gone).await.expect("it goes to sleep");
+    };
+    let d = n.ok("POST", "/v1/sqlite/databases", json!({ "name": "a" })).await;
+    let one = format!("/v1/sqlite/databases/{}", d["id"].as_str().unwrap());
+    n.ok("POST", &format!("{one}/query"), json!({ "statements": [{ "sql": "CREATE TABLE t (a)" }, { "sql": "INSERT INTO t VALUES (1)" }] })).await;
+    for _ in 0..5 {
+        n.ok("POST", &format!("{one}/branches"), json!({ "token": false })).await;
+    }
+    asleep().await;
+    let before = n.sqlite.control.log.stats();
+    let r = n.ok("POST", &format!("{one}/query"), json!({ "sql": "SELECT a FROM t" })).await;
+    assert_eq!(r["results"][0]["rows"], json!([[1]]));
+    asleep().await;
+    let now = n.sqlite.control.log.stats();
+    println!("a wake that reads: {} GETs, {} PUTs, {} LISTs", now.gets - before.gets, now.puts - before.puts, now.lists - before.lists);
+    assert!(now.gets - before.gets <= 3 && now.puts == before.puts && now.lists == before.lists && now.deletes == before.deletes, "{before:?} {now:?}");
+    // What it stores is still counted, from when it was written.
+    n.sqlite.control.usage.flush().await;
+    assert!(n.ok("GET", &format!("{one}/usage"), Value::Null).await["storage_bytes"].as_i64().unwrap() > 0);
 }
