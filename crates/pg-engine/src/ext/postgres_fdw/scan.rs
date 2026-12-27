@@ -57,10 +57,9 @@ pub fn spec(s: &ScanPlan, need: Option<&[bool]>, cat: &Catalog, fmt: &crate::typ
 /// `spec`, its parameters as placeholders when `explain` (a remote EXPLAIN's query).
 pub fn spec_with(s: &ScanPlan, need: Option<&[bool]>, cat: &Catalog, fmt: &crate::types::text::FormatCtx, explain: bool) -> Spec {
     let t = &s.table;
-    let mut d = Deparser::new(cat, t, fmt);
+    let mut d = Deparser::of(cat, s, fmt);
     d.placeholders = explain;
-    let ctid_col = s.sys.then(|| t.columns.len() + usize::from(s.with_key));
-    d.ctid_col = ctid_col;
+    let ctid_col = d.ctid_col;
     let mut filter = Vec::new();
     if let Some(f) = &s.filter {
         conjuncts(f, &mut filter);
