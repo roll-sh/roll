@@ -47,6 +47,8 @@ pub struct Engine {
     pub(crate) watched: crate::online::Watched,
     /// Nothing may make it larger: [`Engine::may_grow`].
     full: std::sync::atomic::AtomicBool,
+    /// [`Engine::may_write`] said no.
+    closed: std::sync::atomic::AtomicBool,
     /// [`Engine::sweep_soon`] was called.
     sweeps: std::sync::atomic::AtomicBool,
     sweeping: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -91,6 +93,7 @@ impl Engine {
             names: Arc::new(Names::new("Waiting for table metadata lock")),
             watched: Default::default(),
             full: Default::default(),
+            closed: Default::default(),
             sweeps: Default::default(),
             sweeping: Default::default(),
             user_locks: Arc::new(Names::new("User lock")),
@@ -112,6 +115,22 @@ impl Engine {
     /// are error 1114. Reading goes on, and so does all that makes room. Nothing of it is stored.
     pub fn may_grow(&self, yes: bool) {
         self.full.store(!yes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether statements may write at all, from now on: they may until this says otherwise. While they may not, all that
+    /// change rows, definitions or accounts are error 1290, but for those of a transaction that had written before,
+    /// which goes on to its end, and of temporary tables' rows. Reading goes on, and so does the engine's own work,
+    /// which makes room. Nothing of it is stored.
+    pub fn may_write(&self, yes: bool) {
+        self.closed.store(!yes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 1290 while nothing may be written.
+    pub(crate) fn is_open(&self) -> Result<()> {
+        match self.closed.load(std::sync::atomic::Ordering::Relaxed) {
+            true => Err(Error::new(1290, "This account's databases store too much with their history, so nothing can be written for now: keep a shorter history, delete a database for good, or change the plan")),
+            false => Ok(()),
+        }
     }
 
     /// 1114 for a statement that would write more of this table.
@@ -183,6 +202,11 @@ impl Engine {
     /// What it stores, once it was closed ([`kv_store::Db::stored_bytes`]).
     pub fn stored_bytes(&self) -> Option<(u64, u64)> {
         self.db.stored_bytes()
+    }
+
+    /// What it needs of its own making by now, with so much history ([`kv_store::Db::own_now`]).
+    pub fn own_now(&self, history: std::time::Duration) -> Option<u64> {
+        self.db.own_now(history)
     }
 
     /// About what it stores while it is open ([`kv_store::Db::size_now`]).

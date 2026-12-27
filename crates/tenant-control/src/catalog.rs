@@ -98,6 +98,17 @@ fn parse_cursor(c: &str) -> Result<(i64, String)> {
     parsed.ok_or_else(|| Error::Invalid("after: not a cursor this list answered".into()))
 }
 
+/// What a collection of garbage found out about databases of both products, by tenant.
+#[derive(Debug, Default)]
+pub struct Found {
+    /// What is kept for branches, and who pays for it ([`Catalog::keep`]).
+    pub kept: Vec<Kept>,
+    /// Those that sleep and whose history got shorter by it, with what they store of their own now. Each is said twice, by
+    /// two collections.
+    pub shorter: Vec<(String, u64)>,
+    pub began_ms: i64,
+}
+
 #[derive(Clone)]
 pub struct Catalog {
     db: Db,
@@ -311,6 +322,34 @@ impl Catalog {
         Ok(())
     }
 
+    /// What a collection of garbage found, of either product: this one's part of it.
+    pub fn found(&self, f: &Found) -> Result<()> {
+        self.keep(&f.kept)?;
+        self.slept(&f.shorter, f.began_ms)
+    }
+
+    /// Databases that slept while a collection of garbage that began at `began_ms` made their history shorter, by tenant, and
+    /// what they store of their own now: until then their bill had what they last closed with. (One that was used since says
+    /// something newer when it closes.)
+    fn slept(&self, shorter: &[(String, u64)], began_ms: i64) -> Result<()> {
+        let mine = format!("{}/", self.product.name);
+        let shorter: Vec<_> = shorter.iter().filter(|s| s.0.starts_with(&mine)).collect();
+        for part in shorter.chunks(500) {
+            self.db.write(|c| {
+                for (tenant, own) in part {
+                    let sql = "SELECT id FROM databases WHERE tenant = ?1 AND COALESCE(last_used_ms, 0) < ?2";
+                    for id in c.query(sql, params![tenant, began_ms], |r| r.get::<_, String>(0))? {
+                        if has_days(c, &id)? {
+                            stores(c, &id, Some(crate::count(*own)))?;
+                        }
+                    }
+                }
+                Ok::<_, code_sql::Error>(())
+            })?;
+        }
+        Ok(())
+    }
+
     /// What a collection of garbage found: of each tenant named here, the bytes that others need and it doesn't,
     /// and who pays for them. Tenants of another product are that one's to take.
     pub fn keep(&self, found: &[Kept]) -> Result<()> {
@@ -364,7 +403,16 @@ impl Catalog {
         Ok(())
     }
 
-    /// `id`, which is open nowhere, stores `own` bytes.
+    pub(crate) fn account_of(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.db.query_row("SELECT account FROM databases WHERE id = ?1", [id], |r| r.get::<_, Option<String>>(0)).optional()?.flatten())
+    }
+
+    /// `account`'s databases that may be open.
+    pub(crate) fn used_lately(&self, account: &str) -> Result<Vec<String>> {
+        Ok(self.db.query("SELECT id FROM databases WHERE account = ?1 AND last_used_ms > ?2", params![account, now_ms() - DAY_MS], |r| r.get(0))?)
+    }
+
+    /// `id` stores `own` bytes.
     pub(crate) fn weighed(&self, id: &str, own: i64) -> Result<()> {
         self.db.write(|c| if has_days(c, id)? { stores(c, id, Some(own)).map(drop) } else { Ok(()) })?;
         Ok(())

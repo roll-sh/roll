@@ -8,7 +8,7 @@ use crate::engine::Engine;
 use crate::exec;
 use crate::error::{from_parser, from_parser_in, from_store};
 use crate::bind::Grown;
-use crate::kept::{ENTRY, Kept, LONG, UserVars, parse_shared};
+use crate::kept::{ENTRY, Kept, LONG, LONG_WORK, UserVars, parse_shared};
 use crate::listed::Among;
 use crate::names::{Held, Mode, Name};
 use crate::processes::{Busy, Process, Running};
@@ -151,7 +151,7 @@ impl Session {
         let user_locks = UserLocks::new(engine.user_locks.clone(), login.connection_id, engine.room.clone());
         let kept = || Kept::new(engine.room.clone());
         Session {
-            texts: kept(), rest: kept(), grown: Grown::new(engine.room.clone(), killer.clone()), user_vars: UserVars::new(engine.room.clone()), rows_before: 0, among: None, engine, rights, accounts: Arc::default(), me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(), lost: false,
+            texts: kept(), rest: kept(), grown: Grown::new(engine.room.clone(), killer.clone(), engine.held.clone()), user_vars: UserVars::new(engine.room.clone()), rows_before: 0, among: None, engine, rights, accounts: Arc::default(), me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(), lost: false,
             prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, explaining: false, warnings: Warnings::default(), counts_before: (0, 0), counts_now: (0, 0), named: Default::default(), text: Default::default(), tally: Arc::default(), storing: false, new_password: None,
         }
     }
@@ -188,7 +188,7 @@ impl Session {
             lost: false,
             named: Default::default(),
             text: self.text.clone(),
-            grown: Grown::new(self.engine.room.clone(), self.killer.clone()),
+            grown: Grown::new(self.engine.room.clone(), self.killer.clone(), self.engine.held.clone()),
             programs: state,
             prepared: BTreeMap::new(),
             texts: Kept::new(self.engine.room.clone()),
@@ -250,7 +250,7 @@ impl Session {
         let mut at = 0;
         let mut tree = Kept::of(&self.engine, &self.killer);
         loop {
-            let parsed = self.parsed(&mut tree, |mode, tree| parse_shared(&sql.slice(at..), mode, tree)).await?;
+            let parsed = self.parsed(sql.len() - at, &mut tree, |mode, tree| parse_shared(&sql.slice(at..), mode, tree)).await?;
             let parsed = parsed.map_err(|e| from_parser_in(e, self.database())).inspect_err(|e| {
                 self.warnings = self.fresh_warnings();
                 self.note(e)
@@ -281,8 +281,11 @@ impl Session {
     }
 
     /// Parse, and if there is no room for the tree just now, once there is.
-    pub(crate) async fn parsed(&self, tree: &mut Kept, parse: impl Fn(&mysql_parser::Mode, &mut Kept) -> std::result::Result<mysql_parser::Parsed, mysql_parser::ParseError>) -> Result<std::result::Result<mysql_parser::Parsed, mysql_parser::ParseError>> {
+    pub(crate) async fn parsed(&self, length: usize, tree: &mut Kept, parse: impl Fn(&mysql_parser::Mode, &mut Kept) -> std::result::Result<mysql_parser::Parsed, mysql_parser::ParseError>) -> Result<std::result::Result<mysql_parser::Parsed, mysql_parser::ParseError>> {
         let mode = self.parser();
+        if length > LONG_WORK {
+            exec::turns::hand_on();
+        }
         for tries in 1.. {
             let out = parse(&mode, tree);
             if tries > 3 || !matches!(&out, Err(e) if e.code == 1041) || !self.waits_for_room(tree, tries).await? {
@@ -312,7 +315,7 @@ impl Session {
         if wanted == 0 || self.programs.nested.is_some() {
             return Ok(false);
         }
-        self.killer.place().is_brief(self.transaction.begun && self.transaction.holds);
+        self.killer.place().is_brief(self.keeps_locks());
         self.larger_place(wanted, tries).await.map(|()| true)
     }
 
@@ -400,7 +403,7 @@ impl Session {
         self.count_text(&mut copy, text.len()).await?;
         let text = Bytes::copy_from_slice(text.as_bytes());
         let mut tree = Kept::of(&self.engine, &self.killer);
-        let parsed = self.parsed(&mut tree, |mode, tree| parse_shared(&text, mode, tree)).await?.map_err(from_parser)?;
+        let parsed = self.parsed(text.len(), &mut tree, |mode, tree| parse_shared(&text, mode, tree)).await?.map_err(from_parser)?;
         let params: Vec<(Value, Type)> = params.into_iter().map(|p| (p.value, p.ty)).collect();
         // It can't PREPARE or EXECUTE itself again: the parser takes neither as a statement's text here.
         owning(parsed.height, async { let parsed = parsed; self.run(&parsed.statement, text, &params, false, sink).await }).await
@@ -759,6 +762,17 @@ impl Session {
         self.transaction.begun || self.transaction.tx.is_some()
     }
 
+    /// The store asks the running statement's place for what it keeps of its changes and locks.
+    fn grow(&self) -> kv_store::Grow {
+        let killer = self.killer.clone();
+        kv_store::Grow(Arc::new(move |hold, n| killer.place().draw(hold, n)))
+    }
+
+    /// Locks from before this statement stay when it goes back to where it began.
+    pub(crate) fn keeps_locks(&self) -> bool {
+        self.transaction.holds && (self.transaction.begun || !self.vars.on("autocommit"))
+    }
+
     /// The transaction, begun if there's none: for a statement that reads or writes rows.
     pub(crate) fn open_transaction(&mut self) -> Result<()> {
         if self.transaction.tx.is_some() {
@@ -770,6 +784,7 @@ impl Session {
             isolation: isolation.unwrap_or(level),
             lock_wait: Duration::from_secs(self.vars.number("innodb_lock_wait_timeout")),
             tally: self.tally.clone(),
+            grow: Some(self.grow()),
         };
         let tx = self.engine.db.begin(options).map_err(from_store)?;
         self.transaction.in_use = Some(tx.in_use().map_err(from_store)?);

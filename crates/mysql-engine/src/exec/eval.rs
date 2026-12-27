@@ -69,6 +69,8 @@ pub struct Scope<'a> {
     /// read and assigned, `RAND()`. And how many of them this evaluation met again.
     pub done: &'a mut Vec<Value>,
     pub met: usize,
+    /// A variable was given a value.
+    pub shows: bool,
 }
 
 type Out<T = Value> = Result<T, Stop>;
@@ -164,6 +166,7 @@ impl Scope<'_> {
                     return Ok(v);
                 }
                 let v = self.keep(v);
+                self.shows = true;
                 self.user_vars.insert(name.clone(), (v.clone(), value.ty.clone()))?;
                 v
             }

@@ -42,6 +42,12 @@ impl Shared {
         Shared { dir, db }
     }
 
+    /// One whose databases write their memory out soon.
+    pub async fn node_that_flushes(&self, name: &str, memtable_bytes: usize) -> Node {
+        let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(self.dir.path().join("objects"))).unwrap();
+        self.node_on(name, None, objects, StoreOptions { memtable_bytes, ..Default::default() }, Config::default().grace).await
+    }
+
     pub async fn node(&self, name: &str, cluster: Option<Arc<Cluster>>) -> Node {
         let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(self.dir.path().join("objects"))).unwrap();
         self.node_on(name, cluster, objects, StoreOptions::default(), Config::default().grace).await
@@ -63,7 +69,7 @@ impl Shared {
         let front = Front::new(&engine, cluster.clone()).unwrap();
         let mysql = Mysql::new(catalog, usage, log, engine.clone(), "local", address).unwrap();
         let control = Arc::downgrade(&mysql.control);
-        engine.grows_if(move |account| control.upgrade().is_none_or(|c| c.may_grow(account)));
+        engine.rooms(move |account| control.upgrade().map_or_else(Default::default, |c| c.room(account)));
         if let Some(c) = cluster {
             mysql.control.join(c);
         }

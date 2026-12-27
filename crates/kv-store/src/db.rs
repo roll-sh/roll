@@ -371,6 +371,12 @@ impl Db {
         self.0.tree().size()
     }
 
+    /// What it needs of its own making by now, with so much history, though it's open ([`Tenant::stores_now`]).
+    pub fn own_now(&self, history: Duration) -> Option<u64> {
+        let tenant = self.0.tenant.lock().clone()?;
+        tenant.stores_now(history)
+    }
+
     /// Transactions open now: with none, the database may be closed.
     pub fn open_transactions(&self) -> usize {
         self.0.txs.lock().len()

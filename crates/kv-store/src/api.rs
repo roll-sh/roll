@@ -149,11 +149,13 @@ pub struct TxOptions {
     pub lock_wait: Duration,
     /// Counts what it does, beside whoever counts for the database.
     pub tally: Arc<Tally>,
+    /// Asked for the memory that its changes and locks take, instead of the database's part itself.
+    pub grow: Option<crate::room::Grow>,
 }
 
 impl Default for TxOptions {
     fn default() -> Self {
-        Self { isolation: Isolation::default(), lock_wait: Duration::from_secs(50), tally: Arc::default() }
+        Self { isolation: Isolation::default(), lock_wait: Duration::from_secs(50), tally: Arc::default(), grow: None }
     }
 }
 
