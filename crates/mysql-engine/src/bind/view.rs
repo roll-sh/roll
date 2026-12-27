@@ -91,7 +91,7 @@ impl Binder<'_> {
     pub(super) fn view(&mut self, v: &View, name: Name, alias: String, items: &mut Vec<Item>) -> Bound<(Tree, Vec<(usize, usize)>)> {
         self.settings.grown.view()?;
         let mut tree = vec![];
-        let mut room = |n: usize| self.settings.grown.hold(n).map(|h| tree.push(h)).is_ok();
+        let mut room = |n: usize, literals: usize| self.settings.grown.hold(n + literals).map(|h| tree.push(h)).is_ok();
         let parsed = mysql_parser::parse_within(v.query.as_bytes(), &mysql_parser::Mode::default(), &mut room)
             .map_err(|e| if e.code == 1041 { crate::error::from_parser(e) } else { invalid(&name) })?;
         walk::check_kept(parsed.height)?;

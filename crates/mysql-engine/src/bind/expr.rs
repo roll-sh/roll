@@ -6,6 +6,7 @@ use crate::plan::{self, Compare, Order, StoredCall};
 use crate::userlocks::LockCall;
 use crate::typing::Beside;
 use crate::{typing, walk};
+use bytes::Bytes;
 use mysql_parser::ast::{AggregateFunc, BinaryOp, Literal, UnaryOp};
 use mysql_parser::print::{self, Style};
 use mysql_types::func::Volatility;
@@ -74,6 +75,10 @@ impl Binder<'_> {
                 let full = base.as_ref().map_or(name.name.clone(), |b| format!("{}.{}", b.name, name.name));
                 let (value, ty) = (self.settings.system)(*scope, &full)?;
                 let mut e = typing::constant(value, ty);
+                // How the server describes them: 21 digits, or one for ON and OFF.
+                if e.ty.is_integer() {
+                    (e.nullable, e.ty.length) = (true, if e.ty.unsigned { 21 } else { 1 });
+                }
                 // Weaker than a column and stronger than a literal: it joins with whatever a client speaks.
                 if e.ty.is_string() && e.strength == Coercibility::Literal {
                     e.strength = Coercibility::System;
@@ -395,8 +400,8 @@ impl Binder<'_> {
     }
 
     pub(super) fn literal(&self, l: &Literal) -> Bound<Expr> {
-        let text = |v: &[u8], c: Collation| {
-            typing::constant(Value::bytes(v.to_vec()), Type::varchar(c.charset().chars(v) as u32, c))
+        let text = |v: &Bytes, c: Collation| {
+            typing::constant(Value::Bytes(v.clone()), Type::varchar(c.charset().chars(v) as u32, c))
         };
         let of = |c: &Option<Ident>, none: Collation| -> Bound<Collation> {
             Ok(match c {
@@ -427,7 +432,11 @@ impl Binder<'_> {
                 let c = self.types.env.collation;
                 match (c.charset(), std::str::from_utf8(value)) {
                     (Charset::Utf8mb4 | Charset::Binary, _) | (_, Err(_)) => text(value, c),
-                    (cs, Ok(s)) => text(&cs.encode(s), c),
+                    (cs, Ok(s)) => {
+                        // (A long one's bytes were counted once, and now there are others.)
+                        self.settings.grown.add(if s.len() > 4 << 10 { s.len() } else { 0 })?;
+                        text(&Bytes::from(cs.encode(s)), c)
+                    }
                 }
             }
             Literal::String { value, charset } => {
@@ -439,7 +448,7 @@ impl Binder<'_> {
                 text(value, c)
             }
             Literal::Hex { value, charset: None } | Literal::Bit { value, charset: None, .. } => {
-                typing::constant(Value::bytes(value.clone()), Type::bits_literal(value.len() as u32, matches!(l, Literal::Hex { .. })))
+                typing::constant(Value::Bytes(value.clone()), Type::bits_literal(value.len() as u32, matches!(l, Literal::Hex { .. })))
             }
             Literal::Hex { value, charset } | Literal::Bit { value, charset, .. } => text(value, of(charset, Collation::BINARY)?),
             Literal::Temporal { kind, value } => self.types.temporal(*kind, value)?,
@@ -638,6 +647,9 @@ impl Binder<'_> {
             // The least and the greatest ENUM or SET are those of their texts.
             if matches!(a.func, AggregateFunc::Min | AggregateFunc::Max) {
                 args = args.into_iter().map(|e| s.types.text(e)).collect::<Result<_, _>>()?;
+            }
+            if matches!(a.func, AggregateFunc::Sum | AggregateFunc::Avg) {
+                args = args.into_iter().map(|e| s.types.as_number(e)).collect::<Result<_, _>>()?;
             }
             let order = a.order_by.iter().map(|o| Ok(Order { expr: s.expr(&o.expr)?, desc: o.desc })).collect::<Bound<Vec<_>>>()?;
             Ok((args, order))

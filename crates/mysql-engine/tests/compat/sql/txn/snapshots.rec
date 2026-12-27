@@ -1,0 +1,1458 @@
+>>> b26f7d38 s1 CREATE TABLE a (id INT PRIMARY KEY, v INT)
+  ok 0
+>>> 92aad8f9 s1 CREATE TABLE b (id INT PRIMARY KEY, v INT)
+  ok 0
+>>> b7aa67b4 s1 CREATE TABLE g (id INT)
+  ok 0
+>>> cb7e0904 s1 CREATE TABLE u (id INT PRIMARY KEY, v INT)
+  ok 0
+>>> 7d5de0e4 s1 INSERT INTO a VALUES (1, 1), (5, 5)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 46a509ec s1 INSERT INTO b VALUES (1, 1)
+  ok 1
+>>> dbd6f9d8 s1 INSERT INTO u VALUES (1, 10), (2, 20)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 987f4d3e s1 CREATE FUNCTION f() RETURNS INT READS SQL DATA RETURN (SELECT COUNT(*) FROM a)
+  ok 0
+>>> 4a7e6699 s1 CREATE PROCEDURE p() SELECT COUNT(*) INTO @n FROM a
+  ok 0
+>>> 56df9364 s1 CREATE TRIGGER t BEFORE INSERT ON g FOR EACH ROW SET NEW.id = (SELECT COUNT(*) FROM a)
+  ok 0
+>>> 74f84bf5 s1 PREPARE s FROM 'SELECT COUNT(*) FROM a'
+  ok 0 Statement prepared
+>>> 072acbeb s1 SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  ok 0
+>>> 389f18f1 s1 BEGIN
+  ok 0
+>>> a19a05df s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> 1a1edef6 s2 INSERT INTO u VALUES (101, 0)
+  ok 1
+>>> 77282975 s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  101
+  rows 1
+>>> dd529370 s1 ROLLBACK
+  ok 0
+>>> 379f175e s1 BEGIN
+  ok 0
+>>> a968fecb s1 SELECT COUNT(*) FROM a
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  2
+  rows 1
+>>> a09a044c s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> 88c1a92b s2 INSERT INTO u VALUES (102, 0)
+  ok 1
+>>> 762827e2 s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  101
+  rows 1
+>>> de529503 s1 ROLLBACK
+  ok 0
+>>> 369f15cb s1 BEGIN
+  ok 0
+>>> 504950e7 s1 SELECT COUNT(*) INTO @n FROM a
+  ok 1
+>>> a39a0905 s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> 1b8dea90 s2 INSERT INTO u VALUES (103, 0)
+  ok 1
+>>> 7528264f s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  102
+  rows 1
+>>> df529696 s1 ROLLBACK
+  ok 0
+>>> 359f1438 s1 BEGIN
+  ok 0
+>>> 8ef37a5d s1 SET @n = (SELECT COUNT(*) FROM a)
+  ok 0
+>>> a29a0772 s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+  error 3572 HY000 Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+>>> 89b09935 s2 INSERT INTO u VALUES (104, 0)
+  ok 1
+>>> 742824bc s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  104
+  rows 1
+>>> e0529829 s1 ROLLBACK
+  ok 0
+>>> 3c9f1f3d s1 BEGIN
+  ok 0
+>>> 30f179fd s1 DO (SELECT COUNT(*) FROM a)
+  ok 0
+>>> 9d99ff93 s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+  error 3572 HY000 Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+>>> f01be602 s2 INSERT INTO u VALUES (105, 0)
+  ok 1
+>>> 73282329 s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  105
+  rows 1
+>>> e15299bc s1 ROLLBACK
+  ok 0
+>>> 3b9f1daa s1 BEGIN
+  ok 0
+>>> 31c4f309 s1 INSERT INTO b SELECT id + 10, v FROM a
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 9c99fe00 s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+  error 3572 HY000 Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+>>> 25548097 s2 INSERT INTO u VALUES (106, 0)
+  ok 1
+>>> 72282196 s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  106
+  rows 1
+>>> e2529b4f s1 ROLLBACK
+  ok 0
+>>> 3a9f1c17 s1 BEGIN
+  ok 0
+>>> 9aeb3000 s1 REPLACE INTO b SELECT id + 10, v FROM a
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 9f9a02b9 s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+  error 3572 HY000 Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+>>> 18fc801c s2 INSERT INTO u VALUES (107, 0)
+  ok 1
+>>> 71282003 s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  107
+  rows 1
+>>> e3529ce2 s1 ROLLBACK
+  ok 0
+>>> 399f1a84 s1 BEGIN
+  ok 0
+>>> 6a4ff5c9 s1 UPDATE b SET v = 2 WHERE id = (SELECT MIN(id) FROM a)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 9e9a0126 s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+  error 3572 HY000 Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+>>> 1dbbe2d1 s2 INSERT INTO u VALUES (108, 0)
+  ok 1
+>>> 70281e70 s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  108
+  rows 1
+>>> e4529e75 s1 ROLLBACK
+  ok 0
+>>> 309f0c59 s1 BEGIN
+  ok 0
+>>> bb825104 s1 DELETE FROM b WHERE id = (SELECT MIN(id) FROM a)
+  ok 1
+>>> a99a1277 s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+  error 3572 HY000 Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+>>> b64b877e s2 INSERT INTO u VALUES (109, 0)
+  ok 1
+>>> 7f28360d s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  109
+  rows 1
+>>> e552a008 s1 ROLLBACK
+  ok 0
+>>> 2f9f0ac6 s1 BEGIN
+  ok 0
+>>> db1a47b9 s1 UPDATE b JOIN a ON a.id = b.id SET b.v = a.v + 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> a89a10e4 s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+  error 3572 HY000 Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+>>> 04ea2d44 s2 INSERT INTO u VALUES (110, 0)
+  ok 1
+>>> 7e28347a s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  110
+  rows 1
+>>> e652a19b s1 ROLLBACK
+  ok 0
+>>> fd71e22a s1 BEGIN
+  ok 0
+>>> fdb85d01 s1 SELECT f()
+# f() long(11) charset 63
+  = f()
+  2
+  rows 1
+>>> 4e750f34 s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> a1eade3f s2 INSERT INTO u VALUES (111, 0)
+  ok 1
+>>> d336af96 s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  110
+  rows 1
+>>> 2f00df49 s1 ROLLBACK
+  ok 0
+>>> fe71e3bd s1 BEGIN
+  ok 0
+>>> f9171c48 s1 SET @n = f()
+  ok 0
+>>> 4f7510c7 s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+  error 3572 HY000 Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+>>> 3c895a2a s2 INSERT INTO u VALUES (112, 0)
+  ok 1
+>>> d436b129 s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  112
+  rows 1
+>>> 2e00ddb6 s1 ROLLBACK
+  ok 0
+>>> fb71df04 s1 BEGIN
+  ok 0
+>>> 142f088f s1 CALL p()
+  ok 1
+>>> 5075125a s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> 4fc3885d s2 INSERT INTO u VALUES (113, 0)
+  ok 1
+>>> d136ac70 s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  112
+  rows 1
+>>> 2d00dc23 s1 ROLLBACK
+  ok 0
+>>> fc71e097 s1 BEGIN
+  ok 0
+>>> 5d7748a8 s1 INSERT INTO g VALUES (1)
+  ok 1
+>>> 517513ed s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+  error 3572 HY000 Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+>>> 0b88a8f8 s2 INSERT INTO u VALUES (114, 0)
+  ok 1
+>>> d236ae03 s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  114
+  rows 1
+>>> 2c00da90 s1 ROLLBACK
+  ok 0
+>>> f971dbde s1 BEGIN
+  ok 0
+>>> 9e54efc4 s1 SELECT id FROM a FOR SHARE
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  5
+  rows 2
+>>> 4a7508e8 s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+  error 3572 HY000 Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+>>> d64ef913 s2 INSERT INTO u VALUES (115, 0)
+  ok 1
+>>> d736b5e2 s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  115
+  rows 1
+>>> 3300e595 s1 ROLLBACK
+  ok 0
+>>> fa71dd71 s1 BEGIN
+  ok 0
+>>> bf9f9cc7 s1 SELECT 1
+# 1 longlong(2) charset 63 not_null binary
+  = 1
+  1
+  rows 1
+>>> 4b750a7b s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> aa3b609e s2 INSERT INTO u VALUES (116, 0)
+  ok 1
+>>> d836b775 s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  116
+  rows 1
+>>> 3200e402 s1 ROLLBACK
+  ok 0
+>>> f771d8b8 s1 BEGIN
+  ok 0
+>>> e32ae89e s1 SELECT id FROM a UNION SELECT 9
+# id longlong(11) charset 63 not_null
+  = id
+  1
+  5
+  9
+  rows 3
+>>> 4c750c0e s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> b3346a71 s2 INSERT INTO u VALUES (117, 0)
+  ok 1
+>>> d536b2bc s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  116
+  rows 1
+>>> 3100e26f s1 ROLLBACK
+  ok 0
+>>> f871da4b s1 BEGIN
+  ok 0
+>>> c7393f7e s1 EXECUTE s
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  2
+  rows 1
+>>> 4d750da1 s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> b6aa57bc s2 INSERT INTO u VALUES (118, 0)
+  ok 1
+>>> d636b44f s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  117
+  rows 1
+>>> 3000e0dc s1 ROLLBACK
+  ok 0
+>>> f571d592 s1 BEGIN
+  ok 0
+>>> ef118af8 s1 EXPLAIN FORMAT=TREE SELECT 1
+# EXPLAIN var_string(312,31) charset 255 not_null
+  = EXPLAIN
+  -> Rows fetched before execution  (cost=0..0 rows=1)\n
+  rows 1
+>>> 4675029c s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> fd4205b7 s2 INSERT INTO u VALUES (119, 0)
+  ok 1
+>>> db36bc2e s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  119
+  rows 1
+>>> 3700ebe1 s1 ROLLBACK
+  ok 0
+>>> f671d725 s1 BEGIN
+  ok 0
+>>> 7d9a78fe s1 SHOW TABLES
+# Tables_in_test var_string(256) charset 255 not_null binary no_default_value
+  = Tables_in_test
+  a
+  b
+  g
+  u
+  rows 4
+>>> 4775042f s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> 76c85d77 s2 INSERT INTO u VALUES (120, 0)
+  ok 1
+>>> dc36bdc1 s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  119
+  rows 1
+>>> 3600ea4e s1 ROLLBACK
+  ok 0
+>>> 9a9bfedc s1 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> f76f9a21 s1 BEGIN
+  ok 0
+>>> a868fd38 s1 SELECT COUNT(*) FROM a
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  2
+  rows 1
+>>> c07c7e6f s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> 3030af7c s2 INSERT INTO u VALUES (121, 0)
+  ok 1
+>>> ed3499ed s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  121
+  rows 1
+>>> 35032752 s1 ROLLBACK
+  ok 0
+>>> f66f988e s1 BEGIN
+  ok 0
+>>> 8df378ca s1 SET @n = (SELECT COUNT(*) FROM a)
+  ok 0
+>>> bf7c7cdc s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+  error 3572 HY000 Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+>>> 30294315 s2 INSERT INTO u VALUES (122, 0)
+  ok 1
+>>> ec34985a s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  122
+  rows 1
+>>> 360328e5 s1 ROLLBACK
+  ok 0
+>>> f56f96fb s1 BEGIN
+  ok 0
+>>> 2ff1786a s1 DO (SELECT COUNT(*) FROM a)
+  ok 0
+>>> c27c8195 s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+  error 3572 HY000 Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+>>> aa15f862 s2 INSERT INTO u VALUES (123, 0)
+  ok 1
+>>> eb3496c7 s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  123
+  rows 1
+>>> 3303242c s1 ROLLBACK
+  ok 0
+>>> f46f9568 s1 BEGIN
+  ok 0
+>>> 30c4f176 s1 INSERT INTO b SELECT id + 10, v FROM a
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> c17c8002 s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> 7055d80b s2 INSERT INTO u VALUES (124, 0)
+  ok 1
+>>> ea349534 s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  124
+  rows 1
+>>> 340325bf s1 ROLLBACK
+  ok 0
+>>> fb6fa06d s1 BEGIN
+  ok 0
+>>> 694ff436 s1 UPDATE b SET v = 2 WHERE id = (SELECT MIN(id) FROM a)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> bc7c7823 s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> 95a9ac70 s2 INSERT INTO u VALUES (125, 0)
+  ok 1
+>>> e93493a1 s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  125
+  rows 1
+>>> 31032106 s1 ROLLBACK
+  ok 0
+>>> fa6f9eda s1 BEGIN
+  ok 0
+>>> bc825297 s1 DELETE FROM b WHERE id = (SELECT MIN(id) FROM a)
+  ok 1
+>>> bb7c7690 s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+  error 3572 HY000 Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+>>> a9b5f429 s2 INSERT INTO u VALUES (126, 0)
+  ok 1
+>>> e834920e s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  126
+  rows 1
+>>> 32032299 s1 ROLLBACK
+  ok 0
+>>> f96f9d47 s1 BEGIN
+  ok 0
+>>> da1a4626 s1 UPDATE b JOIN a ON a.id = b.id SET b.v = a.v + 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> be7c7b49 s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+  error 3572 HY000 Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+>>> ddaf2cd6 s2 INSERT INTO u VALUES (127, 0)
+  ok 1
+>>> e734907b s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  127
+  rows 1
+>>> 2f031de0 s1 ROLLBACK
+  ok 0
+>>> f86f9bb4 s1 BEGIN
+  ok 0
+>>> fa171ddb s1 SET @n = f()
+  ok 0
+>>> bd7c79b6 s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+  error 3572 HY000 Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+>>> 1b7135ff s2 INSERT INTO u VALUES (128, 0)
+  ok 1
+>>> e6348ee8 s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  128
+  rows 1
+>>> 30031f73 s1 ROLLBACK
+  ok 0
+>>> ef6f8d89 s1 BEGIN
+  ok 0
+>>> 5e774a3b s1 INSERT INTO g VALUES (1)
+  ok 1
+>>> c87c8b07 s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+  error 3572 HY000 Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+>>> 7e708504 s2 INSERT INTO u VALUES (129, 0)
+  ok 1
+>>> e5348d55 s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  129
+  rows 1
+>>> 3d0333ea s1 ROLLBACK
+  ok 0
+>>> 2d87f311 s1 SET SESSION TRANSACTION ISOLATION LEVEL READ UNCOMMITTED
+  ok 0
+>>> ee6f8bf6 s1 BEGIN
+  ok 0
+>>> ab6901f1 s1 SELECT COUNT(*) FROM a
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  2
+  rows 1
+>>> c77c8974 s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> f48ef9b2 s2 INSERT INTO u VALUES (130, 0)
+  ok 1
+>>> e4348bc2 s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  130
+  rows 1
+>>> 3e03357d s1 ROLLBACK
+  ok 0
+>>> 716c8898 s1 BEGIN
+  ok 0
+>>> 8cf37737 s1 SET @n = (SELECT COUNT(*) FROM a)
+  ok 0
+>>> 3a796ce6 s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+  error 3572 HY000 Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+>>> 004850a5 s2 INSERT INTO u VALUES (131, 0)
+  ok 1
+>>> 67318864 s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  131
+  rows 1
+>>> 3b056f5b s1 ROLLBACK
+  ok 0
+>>> 726c8a2b s1 BEGIN
+  ok 0
+>>> 2ef176d7 s1 DO (SELECT COUNT(*) FROM a)
+  ok 0
+>>> 3b796e79 s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+  error 3572 HY000 Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+>>> ab7edfcc s2 INSERT INTO u VALUES (132, 0)
+  ok 1
+>>> 683189f7 s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  132
+  rows 1
+>>> 3a056dc8 s1 ROLLBACK
+  ok 0
+>>> 736c8bbe s1 BEGIN
+  ok 0
+>>> 2fc4efe3 s1 INSERT INTO b SELECT id + 10, v FROM a
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 387969c0 s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> e9d6e487 s2 INSERT INTO u VALUES (133, 0)
+  ok 1
+>>> 69318b8a s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  133
+  rows 1
+>>> 3d057281 s1 ROLLBACK
+  ok 0
+>>> 746c8d51 s1 BEGIN
+  ok 0
+>>> bd82542a s1 DELETE FROM b WHERE id = (SELECT MIN(id) FROM a)
+  ok 1
+>>> 39796b53 s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+  error 3572 HY000 Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+>>> 342fee66 s2 INSERT INTO u VALUES (134, 0)
+  ok 1
+>>> 6a318d1d s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  134
+  rows 1
+>>> 3c0570ee s1 ROLLBACK
+  ok 0
+>>> 121682e5 s1 SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE
+  ok 0
+>>> 756c8ee4 s1 BEGIN
+  ok 0
+>>> 3e797332 s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> 79337779 s2 INSERT INTO u VALUES (135, 0)
+  ok 1
+>>> 63318218 s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  135
+  rows 1
+>>> 3f0575a7 s1 ROLLBACK
+  ok 0
+>>> 766c9077 s1 BEGIN
+  ok 0
+>>> aa69005e s1 SELECT COUNT(*) FROM a
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  2
+  rows 1
+>>> 3f7974c5 s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+  error 3572 HY000 Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+>>> 2538a680 s2 INSERT INTO u VALUES (136, 0)
+  ok 1
+>>> 643183ab s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  136
+  rows 1
+>>> 3e057414 s1 ROLLBACK
+  ok 0
+>>> 776c920a s1 BEGIN
+  ok 0
+>>> 4f494f54 s1 SELECT COUNT(*) INTO @n FROM a
+  ok 1
+>>> 3c79700c s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+  error 3572 HY000 Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+>>> 4de5975b s2 INSERT INTO u VALUES (137, 0)
+  ok 1
+>>> 6531853e s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  137
+  rows 1
+>>> 410578cd s1 ROLLBACK
+  ok 0
+>>> 786c939d s1 BEGIN
+  ok 0
+>>> 8bf375a4 s1 SET @n = (SELECT COUNT(*) FROM a)
+  ok 0
+>>> 3d79719f s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+  error 3572 HY000 Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+>>> 459eabfa s2 INSERT INTO u VALUES (138, 0)
+  ok 1
+>>> 663186d1 s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  138
+  rows 1
+>>> 4005773a s1 ROLLBACK
+  ok 0
+>>> 696c7c00 s1 BEGIN
+  ok 0
+>>> 2ec4ee50 s1 INSERT INTO b SELECT id + 10, v FROM a
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 4279797e s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+  error 3572 HY000 Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+>>> 1989b4ad s2 INSERT INTO u VALUES (139, 0)
+  ok 1
+>>> 5f317bcc s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  139
+  rows 1
+>>> 330562c3 s1 ROLLBACK
+  ok 0
+>>> 062aca58 s1 SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  ok 0
+>>> 4e0d036c s1 START TRANSACTION WITH CONSISTENT SNAPSHOT
+  ok 0
+>>> dc084f5b s2 INSERT INTO u VALUES (300, 0)
+  ok 1
+>>> 60317d5f s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  139
+  rows 1
+>>> 32056130 s1 ROLLBACK
+  ok 0
+>>> 8ae0d9f9 s1 SET autocommit = 0
+  ok 0
+>>> 8af37411 s1 SET @n = (SELECT COUNT(*) FROM a)
+  ok 0
+>>> 43797b11 s2 SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT
+  error 3572 HY000 Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+>>> b35b5e80 s2 INSERT INTO u VALUES (301, 0)
+  ok 1
+>>> 612f405b s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  301
+  rows 1
+>>> 07562f79 s2 INSERT INTO u VALUES (302, 0)
+  ok 1
+>>> 602f3ec8 s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  301
+  rows 1
+>>> 083a63e9 s1 COMMIT
+  ok 0
+>>> 632f4381 s1 SELECT MAX(id) FROM u
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  302
+  rows 1
+>>> 073a6256 s1 COMMIT
+  ok 0
+>>> 2b5c238e s1 SET autocommit = 1
+  ok 0
+>>> 0e19de4a s1 DELETE FROM u WHERE id > 2
+  ok 42
+>>> 6a6c7d93 s1 BEGIN
+  ok 0
+>>> 5492613b s1 SELECT * FROM u ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.u
+# v long(11) charset 63 from test.u
+  = id | v
+  1 | 10
+  2 | 20
+  rows 2
+>>> 9adea326 s2 UPDATE u SET v = 11 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> d899f385 s2 INSERT INTO u VALUES (3, 30), (4, 40)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 53925fa8 s1 SELECT * FROM u ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.u
+# v long(11) charset 63 from test.u
+  = id | v
+  1 | 10
+  2 | 20
+  rows 2
+>>> 4ec71207 s1 SELECT * FROM u ORDER BY id FOR SHARE
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.u
+# v long(11) charset 63 from test.u
+  = id | v
+  1 | 11
+  2 | 20
+  3 | 30
+  4 | 40
+  rows 4
+>>> 56926461 s1 SELECT * FROM u ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.u
+# v long(11) charset 63 from test.u
+  = id | v
+  1 | 10
+  2 | 20
+  rows 2
+>>> d174c34f s1 UPDATE u SET v = v + 1 WHERE id IN (1, 3)
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 559262ce s1 SELECT * FROM u ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.u
+# v long(11) charset 63 from test.u
+  = id | v
+  1 | 12
+  2 | 20
+  3 | 31
+  rows 3
+>>> ded87a67 s1 INSERT INTO u VALUES (4, 0)
+  error 1062 23000 Duplicate entry '4' for key 'u.PRIMARY'
+>>> 58926787 s1 SELECT * FROM u ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.u
+# v long(11) charset 63 from test.u
+  = id | v
+  1 | 12
+  2 | 20
+  3 | 31
+  rows 3
+>>> 4107b764 s1 ROLLBACK
+  ok 0
+>>> 7b7de177 s1 BEGIN
+  ok 0
+>>> 579265f4 s1 SELECT * FROM u ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.u
+# v long(11) charset 63 from test.u
+  = id | v
+  1 | 11
+  2 | 20
+  3 | 30
+  4 | 40
+  rows 4
+>>> 1ca0b21b s2 UPDATE u SET v = 99 WHERE id = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 19032698 s1 UPDATE u SET v = 99 WHERE id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 5a926aad s1 SELECT * FROM u ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.u
+# v long(11) charset 63 from test.u
+  = id | v
+  1 | 11
+  2 | 20
+  3 | 30
+  4 | 40
+  rows 4
+>>> 4207b8f7 s1 ROLLBACK
+  ok 0
+>>> 5992691a s1 SELECT * FROM u ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.u
+# v long(11) charset 63 from test.u
+  = id | v
+  1 | 11
+  2 | 99
+  3 | 30
+  4 | 40
+  rows 4
+>>> 7a7ddfe4 s1 BEGIN
+  ok 0
+>>> 4c9254a3 s1 SELECT * FROM u ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.u
+# v long(11) charset 63 from test.u
+  = id | v
+  1 | 11
+  2 | 99
+  3 | 30
+  4 | 40
+  rows 4
+>>> d4218f6d s2 DELETE FROM u WHERE id = 1
+  ok 1
+>>> f516bf01 s1 UPDATE u SET v = 0 WHERE id = 1
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a5fa35f2 s1 DELETE FROM u WHERE id = 1
+  ok 0
+>>> 4b925310 s1 SELECT * FROM u ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.u
+# v long(11) charset 63 from test.u
+  = id | v
+  1 | 11
+  2 | 99
+  3 | 30
+  4 | 40
+  rows 4
+>>> b3fe3775 s1 INSERT INTO u VALUES (1, 1)
+  ok 1
+>>> 276c7c48 s1 SELECT * FROM u ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.u
+# v long(11) charset 63 from test.u
+  = id | v
+  1 | 1
+  2 | 99
+  3 | 30
+  4 | 40
+  rows 4
+>>> 4307ba8a s1 ROLLBACK
+  ok 0
+>>> 7d7de49d s1 BEGIN
+  ok 0
+>>> 520b5c2c s1 SAVEPOINT s
+  ok 0
+>>> 969864e7 s1 SELECT COUNT(*) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  3
+  rows 1
+>>> b1bac698 s1 ROLLBACK TO s
+  ok 0
+>>> 07caed79 s2 INSERT INTO u VALUES (50, 0)
+  ok 1
+>>> 95986354 s1 SELECT COUNT(*) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  4
+  rows 1
+>>> 4407bc1d s1 ROLLBACK
+  ok 0
+>>> 7c7de30a s1 BEGIN
+  ok 0
+>>> 9898680d s1 SELECT COUNT(*) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  4
+  rows 1
+>>> 530b5dbf s1 SAVEPOINT s
+  ok 0
+>>> 9798667a s1 SELECT COUNT(*) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  4
+  rows 1
+>>> b2bac82b s1 ROLLBACK TO s
+  ok 0
+>>> c2c76466 s2 INSERT INTO u VALUES (51, 0)
+  ok 1
+>>> 92985e9b s1 SELECT COUNT(*) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  4
+  rows 1
+>>> 3d07b118 s1 ROLLBACK
+  ok 0
+>>> 777ddb2b s1 BEGIN
+  ok 0
+>>> 540b5f52 s1 SAVEPOINT s
+  ok 0
+>>> 91985d08 s1 SELECT COUNT(*) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  5
+  rows 1
+>>> 2baef47a s1 UPDATE b SET v = v + 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> b3bac9be s1 ROLLBACK TO s
+  ok 0
+>>> dc7d0d5b s2 INSERT INTO u VALUES (52, 0)
+  ok 1
+>>> 949861c1 s1 SELECT COUNT(*) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  6
+  rows 1
+>>> 3e07b2ab s1 ROLLBACK
+  ok 0
+>>> 767dd998 s1 BEGIN
+  ok 0
+>>> 2caef60d s1 UPDATE b SET v = v + 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 550b60e5 s1 SAVEPOINT s
+  ok 0
+>>> 9398602e s1 SELECT COUNT(*) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  6
+  rows 1
+>>> b4bacb51 s1 ROLLBACK TO s
+  ok 0
+>>> b3d01c80 s2 INSERT INTO u VALUES (53, 0)
+  ok 1
+>>> 8e98584f s1 SELECT COUNT(*) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  6
+  rows 1
+>>> 3f07b43e s1 ROLLBACK
+  ok 0
+>>> 4f0d04ff s1 START TRANSACTION WITH CONSISTENT SNAPSHOT
+  ok 0
+>>> 4e0b55e0 s1 SAVEPOINT s
+  ok 0
+>>> 8d9856bc s1 SELECT COUNT(*) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  7
+  rows 1
+>>> b5bacce4 s1 ROLLBACK TO s
+  ok 0
+>>> 83266fb2 s2 INSERT INTO u VALUES (55, 0)
+  ok 1
+>>> e2e4766c s1 SELECT COUNT(*) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  7
+  rows 1
+>>> 4007b5d1 s1 ROLLBACK
+  ok 0
+>>> 500d0692 s1 START TRANSACTION WITH CONSISTENT SNAPSHOT
+  ok 0
+>>> 4f0b5773 s1 SAVEPOINT s
+  ok 0
+>>> b6bace77 s1 ROLLBACK TO s
+  ok 0
+>>> 8edfc6a5 s2 INSERT INTO u VALUES (54, 0)
+  ok 1
+>>> e3e477ff s1 SELECT COUNT(*) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  8
+  rows 1
+>>> 3907aacc s1 ROLLBACK
+  ok 0
+>>> 6301a96f s1 CREATE TABLE w (id INT PRIMARY KEY, v INT, x INT)
+  ok 0
+>>> 7591244e s1 INSERT INTO w VALUES (1, 1, 1)
+  ok 1
+>>> 797dde51 s1 BEGIN
+  ok 0
+>>> 7e9a7a91 s1 SHOW TABLES
+# Tables_in_test var_string(256) charset 255 not_null binary no_default_value
+  = Tables_in_test
+  a
+  b
+  g
+  u
+  w
+  rows 5
+>>> 97ebad6b s2 INSERT INTO w VALUES (100, 0, 0)
+  ok 1
+>>> 99f98f7f s1 SELECT MAX(id) FROM w
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  1
+  rows 1
+>>> 3a07ac5f s1 ROLLBACK
+  ok 0
+>>> 787ddcbe s1 BEGIN
+  ok 0
+>>> cd735c2c s1 SHOW CREATE TABLE a
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  a | CREATE TABLE `a` (\n  `id` int NOT NULL,\n  `v` int DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 364eface s2 INSERT INTO w VALUES (101, 0, 0)
+  ok 1
+>>> 98f98dec s1 SELECT MAX(id) FROM w
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  101
+  rows 1
+>>> c70ac8ed s1 ROLLBACK
+  ok 0
+>>> 737dd4df s1 BEGIN
+  ok 0
+>>> 393c712d s1 SHOW COLUMNS FROM a
+# Field var_string(256) charset 255
+# Type blob(67108860) charset 255 not_null blob binary no_default_value
+# Null var_string(12) charset 255 not_null
+# Key string(12) charset 255 not_null binary enum no_default_value
+# Default blob(262140) charset 255 blob binary
+# Extra var_string(1024) charset 255
+  = Field | Type | Null | Key | Default | Extra
+  id | int | NO | PRI | \N | 
+  v | int | YES |  | \N | 
+  rows 2
+>>> f8d12d45 s2 INSERT INTO w VALUES (102, 0, 0)
+  ok 1
+>>> 9bf992a5 s1 SELECT MAX(id) FROM w
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  101
+  rows 1
+>>> c60ac75a s1 ROLLBACK
+  ok 0
+>>> 727dd34c s1 BEGIN
+  ok 0
+>>> 619fc381 s1 SHOW VARIABLES LIKE 'autocommit'
+# Variable_name var_string(256) charset 255 not_null no_default_value from performance_schema.session_variables
+# Value var_string(4096) charset 255 from performance_schema.session_variables
+  = Variable_name | Value
+  autocommit | ON
+  rows 1
+>>> 0e08e160 s2 INSERT INTO w VALUES (103, 0, 0)
+  ok 1
+>>> 9af99112 s1 SELECT MAX(id) FROM w
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  103
+  rows 1
+>>> c50ac5c7 s1 ROLLBACK
+  ok 0
+>>> 757b996e s1 BEGIN
+  ok 0
+>>> 18f7b167 s1 SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'none'
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> bb02d1ff s2 INSERT INTO w VALUES (104, 0, 0)
+  ok 1
+>>> 95f98933 s1 SELECT MAX(id) FROM w
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  103
+  rows 1
+>>> c40ac434 s1 ROLLBACK
+  ok 0
+>>> 767b9b01 s1 BEGIN
+  ok 0
+>>> 5bcfb9ea s1 SELECT @@autocommit
+# @@autocommit longlong(1) charset 63 binary
+  = @@autocommit
+  1
+  rows 1
+>>> 0a2c8be2 s2 INSERT INTO w VALUES (105, 0, 0)
+  ok 1
+>>> 94f987a0 s1 SELECT MAX(id) FROM w
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  105
+  rows 1
+>>> c30ac2a1 s1 ROLLBACK
+  ok 0
+>>> 737b9648 s1 BEGIN
+  ok 0
+>>> 72207635 s1 USE test
+  ok 0
+>>> e773da49 s2 INSERT INTO w VALUES (106, 0, 0)
+  ok 1
+>>> 97f98c59 s1 SELECT MAX(id) FROM w
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  106
+  rows 1
+>>> c20ac10e s1 ROLLBACK
+  ok 0
+>>> 747b97db s1 BEGIN
+  ok 0
+>>> 02d945af s1 EXPLAIN FORMAT=TRADITIONAL SELECT * FROM a
+# id longlong(4) charset 63 not_null unsigned binary
+# select_type var_string(76,31) charset 255 not_null
+# table var_string(256,31) charset 255
+# partitions medium_blob(25264128,31) charset 255
+# type var_string(40,31) charset 255
+# possible_keys var_string(16384,31) charset 255
+# key var_string(256,31) charset 255
+# key_len var_string(16384,31) charset 255
+# ref var_string(4096,31) charset 255
+# rows longlong(11) charset 63 unsigned binary
+# filtered double(4,2) charset 63 binary
+# Extra var_string(1020,31) charset 255 not_null
+  = id | select_type | table | partitions | type | possible_keys | key | key_len | ref | rows | filtered | Extra
+  1 | SIMPLE | a | \N | ALL | \N | \N | \N | \N | 2 | 100.00 | \N
+  rows 1
+  note 1003 /* select#1 */ select `test`.`a`.`id` AS `id`,`test`.`a`.`v` AS `v` from `test`.`a`
+>>> 736152b4 s2 INSERT INTO w VALUES (107, 0, 0)
+  ok 1
+>>> 96f98ac6 s1 SELECT MAX(id) FROM w
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  107
+  rows 1
+>>> c10abf7b s1 ROLLBACK
+  ok 0
+>>> 797b9fba s1 BEGIN
+  ok 0
+>>> dba88569 s1 ANALYZE TABLE nothing
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.nothing | analyze | Error | Table 'test.nothing' doesn't exist
+  test.nothing | analyze | status | Operation failed
+  rows 2
+>>> d2778443 s2 INSERT INTO w VALUES (108, 0, 0)
+  ok 1
+>>> a1f99c17 s1 SELECT MAX(id) FROM w
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  108
+  rows 1
+>>> c00abde8 s1 ROLLBACK
+  ok 0
+>>> 7a7ba14d s1 BEGIN
+  ok 0
+>>> 75dc8307 s1 SET @m = 1
+  ok 0
+>>> f02bcb86 s2 INSERT INTO w VALUES (109, 0, 0)
+  ok 1
+>>> a0f99a84 s1 SELECT MAX(id) FROM w
+# MAX(id) long(11) charset 63 binary
+  = MAX(id)
+  109
+  rows 1
+>>> bf0abc55 s1 ROLLBACK
+  ok 0
+>>> 777b9c94 s1 BEGIN
+  ok 0
+>>> 6a5c7837 s2 ALTER TABLE u ENGINE = InnoDB
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 0945532a s1 SELECT COUNT(*), MAX(v) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MAX(v)
+  9 | 99
+  rows 1
+>>> 0a4554bd s1 SELECT COUNT(*), MAX(v) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MAX(v)
+  9 | 99
+  rows 1
+>>> be0abac2 s1 ROLLBACK
+  ok 0
+>>> 787b9e27 s1 BEGIN
+  ok 0
+>>> 6a3c3566 s2 ALTER TABLE u ADD COLUMN z INT DEFAULT 7
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 07455004 s1 SELECT COUNT(*), MAX(v) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MAX(v)
+  9 | 99
+  rows 1
+>>> 08455197 s1 SELECT COUNT(*), MAX(v) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MAX(v)
+  9 | 99
+  rows 1
+>>> ad0cde96 s1 ROLLBACK
+  ok 0
+>>> 6d7b8cd6 s1 BEGIN
+  ok 0
+>>> cef6dbd9 s2 ALTER TABLE u DROP COLUMN z
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 05454cde s1 SELECT COUNT(*), MAX(v) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MAX(v)
+  9 | 99
+  rows 1
+>>> 06454e71 s1 SELECT COUNT(*), MAX(v) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MAX(v)
+  9 | 99
+  rows 1
+>>> ae0ce029 s1 ROLLBACK
+  ok 0
+>>> 6e7b8e69 s1 BEGIN
+  ok 0
+>>> 0d9d4dca s2 ALTER TABLE u ADD KEY k (v)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 034549b8 s1 SELECT COUNT(*), MAX(v) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MAX(v)
+  9 | 99
+  rows 1
+>>> 04454b4b s1 SELECT COUNT(*), MAX(v) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MAX(v)
+  9 | 99
+  rows 1
+>>> ab0cdb70 s1 ROLLBACK
+  ok 0
+>>> 6f795165 s1 BEGIN
+  ok 0
+>>> 43b88e71 s2 ALTER TABLE u DROP KEY k
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 01454692 s1 SELECT COUNT(*), MAX(v) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MAX(v)
+  9 | 99
+  rows 1
+>>> 02454825 s1 SELECT COUNT(*), MAX(v) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MAX(v)
+  9 | 99
+  rows 1
+>>> ac0cdd03 s1 ROLLBACK
+  ok 0
+>>> 6e794fd2 s1 BEGIN
+  ok 0
+>>> 87384225 s2 ALTER TABLE u MODIFY v BIGINT
+  ok 9 Records: 9  Duplicates: 0  Warnings: 0
+>>> b82419f7 s1 SELECT COUNT(*), MAX(v) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MAX(v) longlong(20) charset 63 binary
+  = COUNT(*) | MAX(v)
+  9 | 99
+  rows 1
+>>> b7241864 s1 SELECT COUNT(*), MAX(v) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MAX(v) longlong(20) charset 63 binary
+  = COUNT(*) | MAX(v)
+  9 | 99
+  rows 1
+>>> b10ce4e2 s1 ROLLBACK
+  ok 0
+>>> 6d794e3f s1 BEGIN
+  ok 0
+>>> 51525dd3 s2 ALTER TABLE u MODIFY v INT
+  ok 9 Records: 9  Duplicates: 0  Warnings: 0
+>>> ba241d1d s1 SELECT COUNT(*), MAX(v) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MAX(v)
+  9 | 99
+  rows 1
+>>> b9241b8a s1 SELECT COUNT(*), MAX(v) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MAX(v)
+  9 | 99
+  rows 1
+>>> b20ce675 s1 ROLLBACK
+  ok 0
+>>> 6c794cac s1 BEGIN
+  ok 0
+>>> f12f7ef2 s2 TRUNCATE TABLE u
+  ok 0
+>>> b42413ab s1 SELECT COUNT(*), MAX(v) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MAX(v)
+  0 | \N
+  rows 1
+>>> b3241218 s1 SELECT COUNT(*), MAX(v) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MAX(v)
+  0 | \N
+  rows 1
+>>> af0ce1bc s1 ROLLBACK
+  ok 0
+>>> dcd6fb6b s1 INSERT INTO u VALUES (1, 10), (2, 20)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 510d0825 s1 START TRANSACTION WITH CONSISTENT SNAPSHOT
+  ok 0
+>>> 695c76a4 s2 ALTER TABLE u ENGINE = InnoDB
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> b62416d1 s1 SELECT COUNT(*), MAX(v) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MAX(v)
+  error 1412 HY000 Table definition has changed, please retry transaction
+>>> b524153e s1 SELECT COUNT(*), MAX(v) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MAX(v)
+  error 1412 HY000 Table definition has changed, please retry transaction
+>>> b00ce34f s1 ROLLBACK
+  ok 0
+>>> 4a0cfd20 s1 START TRANSACTION WITH CONSISTENT SNAPSHOT
+  ok 0
+>>> 6b3c36f9 s2 ALTER TABLE u ADD COLUMN z INT DEFAULT 7
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> b0240d5f s1 SELECT COUNT(*), MAX(v) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MAX(v)
+  error 1412 HY000 Table definition has changed, please retry transaction
+>>> af240bcc s1 SELECT COUNT(*), MAX(v) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MAX(v)
+  error 1412 HY000 Table definition has changed, please retry transaction
+>>> b50ceb2e s1 ROLLBACK
+  ok 0
+>>> 4b0cfeb3 s1 START TRANSACTION WITH CONSISTENT SNAPSHOT
+  ok 0
+>>> cdf6da46 s2 ALTER TABLE u DROP COLUMN z
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> a61d41dc s1 SELECT COUNT(*), MAX(v) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MAX(v)
+  error 1412 HY000 Table definition has changed, please retry transaction
+>>> a71d436f s1 SELECT COUNT(*), MAX(v) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MAX(v)
+  error 1412 HY000 Table definition has changed, please retry transaction
+>>> b60cecc1 s1 ROLLBACK
+  ok 0
+>>> 4c0d0046 s1 START TRANSACTION WITH CONSISTENT SNAPSHOT
+  ok 0
+>>> 0e9d4f5d s2 ALTER TABLE u ADD KEY k (v)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> a81d4502 s1 SELECT COUNT(*), MAX(v) FROM u
+  error 1412 HY000 Table definition has changed, please retry transaction
+>>> a91d4695 s1 SELECT COUNT(*), MAX(v) FROM u
+  error 1412 HY000 Table definition has changed, please retry transaction
+>>> b30f269f s1 ROLLBACK
+  ok 0
+>>> 4d0d01d9 s1 START TRANSACTION WITH CONSISTENT SNAPSHOT
+  ok 0
+>>> 42b88cde s2 ALTER TABLE u DROP KEY k
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> a21d3b90 s1 SELECT COUNT(*), MAX(v) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MAX(v)
+  2 | 20
+  rows 1
+>>> a31d3d23 s1 SELECT COUNT(*), MAX(v) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MAX(v)
+  2 | 20
+  rows 1
+>>> b20f250c s1 ROLLBACK
+  ok 0
+>>> 560d1004 s1 START TRANSACTION WITH CONSISTENT SNAPSHOT
+  ok 0
+>>> 86384092 s2 ALTER TABLE u MODIFY v BIGINT
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> a41d3eb6 s1 SELECT COUNT(*), MAX(v) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MAX(v) longlong(20) charset 63 binary
+  = COUNT(*) | MAX(v)
+  error 1412 HY000 Table definition has changed, please retry transaction
+>>> a51d4049 s1 SELECT COUNT(*), MAX(v) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MAX(v) longlong(20) charset 63 binary
+  = COUNT(*) | MAX(v)
+  error 1412 HY000 Table definition has changed, please retry transaction
+>>> b50f29c5 s1 ROLLBACK
+  ok 0
+>>> 570d1197 s1 START TRANSACTION WITH CONSISTENT SNAPSHOT
+  ok 0
+>>> 50525c40 s2 ALTER TABLE u MODIFY v INT
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> ae1d4e74 s1 SELECT COUNT(*), MAX(v) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MAX(v)
+  error 1412 HY000 Table definition has changed, please retry transaction
+>>> af1d5007 s1 SELECT COUNT(*), MAX(v) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MAX(v)
+  error 1412 HY000 Table definition has changed, please retry transaction
+>>> b40f2832 s1 ROLLBACK
+  ok 0
+>>> 407e91dd s1 START TRANSACTION WITH CONSISTENT SNAPSHOT
+  ok 0
+>>> f22f8085 s2 TRUNCATE TABLE u
+  ok 0
+>>> ac1f89e5 s1 SELECT COUNT(*), MAX(v) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MAX(v)
+  error 1412 HY000 Table definition has changed, please retry transaction
+>>> ab1f8852 s1 SELECT COUNT(*), MAX(v) FROM u
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MAX(v) long(11) charset 63 binary
+  = COUNT(*) | MAX(v)
+  error 1412 HY000 Table definition has changed, please retry transaction
+>>> af0f2053 s1 ROLLBACK
+  ok 0
+>>> ddd6fcfe s1 INSERT INTO u VALUES (1, 10), (2, 20)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0

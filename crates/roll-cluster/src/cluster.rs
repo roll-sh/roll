@@ -1035,6 +1035,12 @@ impl Cluster {
         st.nodes.iter().filter(|n| st.eligible.contains(&n.node.id)).map(|n| n.node.clone()).collect()
     }
 
+    /// Whether the node at `url` was alive when the members were last read (every heartbeat); one that
+    /// drains is. It asks nobody: a node that stopped is missed for up to `node_ttl` and a heartbeat.
+    pub fn is_alive(&self, url: &str) -> bool {
+        self.inner.state.lock().nodes.iter().any(|n| n.node.url == url)
+    }
+
     /// The node `key` belongs on: rendezvous hashing over the live, non-draining nodes.
     pub fn preferred(&self, key: &str) -> Option<Node> {
         let st = self.inner.state.lock();

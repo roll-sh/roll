@@ -8,12 +8,36 @@
 use super::regexp::SIZE;
 use crate::error::{Error, Result};
 use crate::work::Work;
-use regex_automata::nfa::thompson::{NFA, State};
+use regex_automata::dfa::{StartKind, dense};
+use regex_automata::nfa::thompson::{Config, NFA, State, WhichCaptures};
 use regex_automata::util::primitives::StateID;
 use regex_automata::util::syntax;
+use regex_automata::MatchKind;
 
 pub struct Pike {
     nfa: NFA,
+}
+
+/// A deterministic automaton of so many bytes is small: the crate's own, which it makes as it goes, never
+/// has to begin again then, and it takes one step for each byte of a text.
+const SMALL: usize = 64 << 10;
+
+fn compiled(pattern: &str, (fold, dot, multi): (bool, bool, bool), config: Config) -> Option<NFA> {
+    let syntax = syntax::Config::new().case_insensitive(fold).dot_matches_new_line(dot).multi_line(multi);
+    NFA::compiler().syntax(syntax).configure(config.nfa_size_limit(Some(SIZE))).build(pattern).ok()
+}
+
+/// Whether the pattern's whole automaton is small, forwards (which finds where a match ends) and backwards
+/// (where it begins). One that asks about words isn't: the crate gives up its automaton at the first letter
+/// that isn't ASCII.
+pub fn is_small(pattern: &str, flags: (bool, bool, bool)) -> bool {
+    let plain = NFA::config().which_captures(WhichCaptures::None);
+    let small = |config: Config, dfa: dense::Config| compiled(pattern, flags, config).is_some_and(|nfa| {
+        let dfa = dfa.dfa_size_limit(Some(SMALL)).determinize_size_limit(Some(4 * SMALL));
+        nfa.memory_usage() <= SMALL && !nfa.look_set_any().contains_word_unicode() && dense::Builder::new().configure(dfa).build_from_nfa(&nfa).is_ok()
+    });
+    small(plain.clone(), dense::Config::new().start_kind(StartKind::Unanchored))
+        && small(plain.reverse(true), dense::Config::new().start_kind(StartKind::Anchored).match_kind(MatchKind::All))
 }
 
 /// A place in the text that a group began or ended at, or none.
@@ -51,9 +75,8 @@ impl Threads {
 
 impl Pike {
     pub fn new(pattern: &str, fold: bool, dot: bool, multi: bool) -> Result<Pike> {
-        let syntax = syntax::Config::new().case_insensitive(fold).dot_matches_new_line(dot).multi_line(multi);
-        let made = NFA::compiler().syntax(syntax).configure(NFA::config().nfa_size_limit(Some(SIZE))).build(pattern);
-        made.map(|nfa| Pike { nfa }).map_err(|_| Error::new(3698, "Overflow in the regular expression backtrack stack."))
+        let nfa = compiled(pattern, (fold, dot, multi), NFA::config());
+        nfa.map(|nfa| Pike { nfa }).ok_or_else(|| Error::new(3698, "Overflow in the regular expression backtrack stack."))
     }
 
     /// The slots of all groups: where each begins and ends, the whole match's first.
@@ -153,6 +176,18 @@ impl Pike {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_can_grow_isnt_small() {
+        let small = |p: &str| is_small(p, (true, false, false));
+        for p in ["error", "error|warning|fatal", "timeout after [0-9]+ ms", "^.*disk.*full", "[a-z]+@[a-z]+[.]com"] {
+            assert!(small(p), "{p}");
+        }
+        // Forwards, backwards, words, and a class of all letters.
+        for p in ["a[ab]{14}c", "c[ab]{14}a[ab]*", r"\berror\b", r"\w{30}"] {
+            assert!(!small(p), "{p}");
+        }
+    }
 
     /// Against the crate itself, over texts of the patterns' own letters.
     #[test]
