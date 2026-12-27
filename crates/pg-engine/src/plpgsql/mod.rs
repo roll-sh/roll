@@ -7,17 +7,20 @@
 
 pub mod conditions;
 pub mod compile;
+pub mod func;
 pub mod parse;
 
 use crate::catalog::{Function, Relation, Table};
 use crate::error::{Error, Frame, PlAt, Result, code};
 use crate::exec::{ExecCtx, Row, collect};
-use crate::sql::binder::{Binder, VarConflict};
+use crate::sql::binder::Binder;
 use crate::sql::expr::{Expr, eval};
 use crate::sql::plan::{OutCol, Plan};
 use crate::types::array::ArrayValue;
 use crate::types::text::format_value;
 use crate::types::{DataType, Value};
+use func::PlFn;
+pub(crate) use func::{compiled_footprint, granted, set_compiled_bytes};
 use parse::{
     Block, Condition, Decl, DeclKind, FetchKind, IntoClause, OpenSrc, PlExpr, QuerySrc, Raise,
     RaiseLevel, Stmt, StmtKind, Target, TypeSpec,
@@ -35,7 +38,7 @@ const PG_CALL_FRAME: usize = 2246;
 
 thread_local! {
     static DEPTH: Cell<u32> = const { Cell::new(0) };
-    static PARSED: RefCell<HashMap<String, Rc<Block>>> = RefCell::new(HashMap::new());
+    static PARSED: RefCell<HashMap<String, Arc<Block>>> = RefCell::new(HashMap::new());
     static PLANS: RefCell<HashMap<String, Rc<Compiled>>> = RefCell::new(HashMap::new());
     /// `Interp::compile_generic`'s plans of functions' expressions: by (database instance,
     /// function, expression), with their `plan_fingerprint`.
@@ -78,21 +81,8 @@ pub fn validate_function(ctx: &ExecCtx, f: &Function, sql: &str) -> Result<()> {
         )));
     }
     compile_checked(ctx, &f.body, &spec, sql)?;
-    // (The validator's compile is the one a call without an input collation reuses, its
-    // signature with it; a polymorphic function's calls compile for their argument types.)
-    if no_input_collation(f) && !f.args.iter().any(|(_, t)| t.is_polymorphic()) {
-        compiled_signature(ctx, f, signature_version(f));
-    }
-    {
-        let mut v = ctx.sess.pl_validated.borrow_mut();
-        if v.len() > 256 {
-            v.clear();
-        }
-        v.insert((ctx.sess.db.instance, f.schema, f.name.clone(), f.body.clone()));
-    }
-    parse::parse(&f.body)
-        .map(|_| ())
-        .map_err(|e| body_position(compile_context(e, &f.name), sql, &f.body))
+    parse::parse(&f.body).map_err(|e| body_position(compile_context(e, &f.name), sql, &f.body))?;
+    func::validated(ctx, f)
 }
 
 /// Compile a DO block's body (`plpgsql_compile_inline`): its SQL is syntax-checked when
@@ -198,95 +188,10 @@ fn compile_checked(ctx: &ExecCtx, body: &str, spec: &compile::Spec, sql: &str) -
 }
 
 
-/// Whether a call's input collation is none, as the validator compiles with.
-fn no_input_collation(f: &Function) -> bool {
-    f.ret != DataType::Trigger
-        && f.args.iter().all(|(_, t)| !t.collatable())
-}
-
-/// Compile a function on its first call (`plpgsql_compile`): an error has the body as its
-/// internal query and says how far compiling got. The scanner's warnings while compiling
-/// say so too.
-fn compile_for_call(ctx: &ExecCtx, f: &Function) -> Result<()> {
-    // A call passing an `anyarray` statistics column keeps that pseudo-type: compiled
-    // apart (and failing), not from the validated or cached compile.
-    if f.args.iter().any(|a| a.1 == DataType::AnyArray) {
-        return compile_spec(ctx, f, true);
-    }
-    let key = (ctx.sess.db.instance, f.oid, f.body.clone());
-    if ctx.sess.pl_compiled.borrow().contains(&key) {
-        return Ok(());
-    }
-    // What the validator compiled is the cached function (`cached_function_compile`).
-    let validated = (ctx.sess.db.instance, f.schema, f.name.clone(), f.body.clone());
-    if no_input_collation(f) && ctx.sess.pl_validated.borrow_mut().remove(&validated) {
-        ctx.sess.pl_compiled.borrow_mut().insert(key);
-        return Ok(());
-    }
-    // A compile that succeeded without a warning over this catalog, search path and scanner
-    // settings does so in every session (`COMPILED_CLEAN`): only its first is done. (A
-    // session's temporary schema that doesn't exist yet finds nothing: one entry for all. Of one role: its
-    // declarations name types and tables, whose schemas another may not use.)
-    let cat = ctx.catalog();
-    let path: Vec<&str> = ctx
-        .search_path
-        .iter()
-        .map(|s| {
-            if s.starts_with("pg_temp_") && cat.schema_unchecked(s).is_none() {
-                "pg_temp"
-            } else {
-                s.as_str()
-            }
-        })
-        .collect();
-    let clean = format!(
-        "{}#{}#{}#{}#{:?}#{:?}#{}",
-        ctx.sess.db.instance,
-        cat.version,
-        ctx.sess.current_role(&cat),
-        f.oid,
-        path,
-        crate::sql::scs::opts(),
-        f.body
-    );
-    drop(cat);
-    if COMPILED_CLEAN.get(&clean).is_none() {
-        let warned = compile_spec_warned(ctx, f, false)?;
-        if !warned {
-            let bytes = clean.len() + 64;
-            COMPILED_CLEAN.insert(clean, (), bytes);
-        }
-    }
-    {
-        let mut c = ctx.sess.pl_compiled.borrow_mut();
-        if c.len() > 256 {
-            c.clear();
-        }
-        c.insert(key);
-    }
-    Ok(())
-}
-
 /// Compile `f` as called (its parameters' actual types). `pseudo_array`: an `anyarray`
 /// parameter is that pseudo-type itself (a statistics column passed), which can't be accepted.
 fn compile_spec(ctx: &ExecCtx, f: &Function, pseudo_array: bool) -> Result<()> {
     compile_spec_warned(ctx, f, pseudo_array).map(|_| ())
-}
-
-/// Functions (database, catalog version, role, oid, search path, scanner settings, body) whose
-/// compile for a call succeeded without warnings, in any session: another session's first
-/// call of one would compile it alike, so it needn't (`compile_for_call`).
-static COMPILED_CLEAN: crate::lru::Shared<String, ()> =
-    crate::lru::Shared::new("PL/pgSQL functions compiled", crate::lru::PLAN_CACHE_BYTES / 9);
-
-/// The footprint of `COMPILED_CLEAN` (`lru::footprints`).
-pub(crate) fn compiled_footprint() -> (&'static str, crate::lru::Footprint) {
-    COMPILED_CLEAN.footprint()
-}
-
-/// `COMPILED_CLEAN`'s bound (`lru::set_plan_cache_bytes`).
-pub(crate) fn set_compiled_bytes(bytes: usize) {
-    drop(COMPILED_CLEAN.set_capacity(bytes));
 }
 
 /// `compile_spec`, and whether compiling warned (whether or not the warning was shown).
@@ -426,7 +331,7 @@ impl compile::Env for CatalogEnv<'_> {
             compile::TypeRef::Row(names) => TypeSpec::RowType(names.join(".")),
             compile::TypeRef::Column(names) => TypeSpec::TypeOf(names.to_vec()),
         };
-        let (ty, _) = resolve_spec(&cat, &self.ctx.search_path, &spec)?;
+        let (ty, ..) = resolve_spec(&cat, &self.ctx.search_path, &spec)?;
         Ok(var_type(&ty))
     }
 
@@ -442,8 +347,9 @@ impl compile::Env for CatalogEnv<'_> {
     }
 }
 
-/// A declared type naming no variable: a SQL type, `table%ROWTYPE`, `table.column%TYPE`; and
-/// the domain (or array of one) it names.
+/// The row type of table (or system catalog) `rel`, as `table%ROWTYPE` gives it.
+/// A declared type naming no variable: a SQL type, `table%ROWTYPE`, `table.column%TYPE`; the
+/// domain (or array of one) it names.
 fn resolve_spec(
     cat: &crate::catalog::Catalog,
     path: &crate::catalog::names::SearchPath,
@@ -554,7 +460,7 @@ fn resolve_spec(
                 ));
             };
             match crate::sql::binder::resolve_type_name(cat, path, &tn) {
-                Ok(r) => Ok(r),
+                Ok((ty, domain)) => Ok((ty, domain)),
                 // A table name is also its row type.
                 Err(e) => table(name)
                     .map(|(_, cols)| (row(cols), None))
@@ -595,7 +501,7 @@ fn compile_context(e: Error, name: &str) -> Error {
     ))
 }
 
-fn parsed(body: &str, name: &str) -> Result<Rc<Block>> {
+fn parsed(body: &str, name: &str) -> Result<Arc<Block>> {
     // A DO block is scanned anew each time, under the standard_conforming_strings it runs
     // with: the same body run before under the other setting scanned its strings apart.
     let key = if name == "inline_code_block" {
@@ -606,7 +512,7 @@ fn parsed(body: &str, name: &str) -> Result<Rc<Block>> {
     if let Some(b) = PARSED.with(|p| p.borrow().get(&key).cloned()) {
         return Ok(b);
     }
-    let b = Rc::new(parse::parse(body).map_err(|e| compile_context(e, name))?);
+    let b = Arc::new(parse::parse(body).map_err(|e| compile_context(e, name))?);
     PARSED.with(|p| {
         let mut p = p.borrow_mut();
         if p.len() > 256 {
@@ -649,18 +555,18 @@ pub fn run_do(ctx: &ExecCtx, body: &str, atomic: bool) -> Result<()> {
     mark_loaded(ctx);
     let _g = DepthGuard::enter()?;
     let _own = crate::exec::NoTransitions::enter(ctx);
-    let block = parsed(body, "inline_code_block")?;
+    let func = Arc::new(PlFn::new(ctx, None, body, func::Called::default())?);
     ctx.sess.framed(
         Frame::Pl {
-            sig: "inline_code_block".into(),
+            sig: func.sig.clone(),
             at: PlAt::Function,
         },
         |frame| {
-            let mut it = Interp::new(ctx, body, "inline_code_block", DataType::Void, false);
+            let mut it = Interp::new(ctx, &func, "inline_code_block", DataType::Void, false);
             it.frame = frame;
             it.atomic = atomic;
             it.found = it.push_var("found", DataType::Bool, Value::Bool(false));
-            match it.block(&block).map_err(internal_pos)? {
+            match it.block(&func.block).map_err(internal_pos)? {
                 Flow::Continue(_) => Err(Error::new(
                     code::SYNTAX_ERROR,
                     "CONTINUE cannot be used outside a loop",
@@ -669,48 +575,6 @@ pub fn run_do(ctx: &ExecCtx, body: &str, atomic: bool) -> Result<()> {
             }
         },
     )
-}
-
-/// A PL/pgSQL function's signature as CONTEXT lines show it (`format_procedure`).
-fn pl_signature(ctx: &ExecCtx, f: &Function) -> String {
-    let cat = ctx.catalog();
-    // As declared (format_procedure): a polymorphic function's call has its argument types
-    // resolved.
-    let f = cat.functions.get(&f.oid).map_or(f, |g| &**g);
-    // Postgres formats it when it compiles the function (`fn_signature`): at its validation
-    // (CREATE FUNCTION, whose compile the first call reuses) or its first call in the
-    // session, and again once the function changed. Later calls show it as the search path
-    // was then (the session's, as a SET clause or a security-restricted operation has it).
-    let version = signature_version(f);
-    if let Some((v, sig)) = ctx.sess.pl_signatures.borrow().get(&f.oid)
-        && *v == version
-    {
-        return sig.clone();
-    }
-    compiled_signature(ctx, f, version)
-}
-
-/// What a function's compiled signature depends on (its pg_proc row, as far as it shows).
-fn signature_version(f: &Function) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    std::hash::Hash::hash(&(f.schema, &f.name, &f.args, &f.body), &mut h);
-    std::hash::Hasher::finish(&h)
-}
-
-/// `f`'s signature formatted now, kept as its compiled one in the session.
-fn compiled_signature(ctx: &ExecCtx, f: &Function, version: u64) -> String {
-    let cat = ctx.catalog();
-    let path = ctx.session_path();
-    let sig = format!(
-        "{}({})",
-        cat.function_name(f, &path),
-        cat.param_type_names(f, &path).join(",")
-    );
-    ctx.sess
-        .pl_signatures
-        .borrow_mut()
-        .insert(f.oid, (version, sig.clone()));
-    sig
 }
 
 /// A SECURITY DEFINER function runs as its owner until it returns.
@@ -1641,14 +1505,13 @@ fn call_routine(
     }
     let _g = DepthGuard::enter()?;
     let _d = DefinerGuard::enter(ctx, f);
-    compile_for_call(ctx, f)?;
-    let block = parsed(&f.body, &f.name)?;
+    let func = func::compiled(ctx, f, func::Called { trigger: 0, coll })?;
     ctx.sess.framed(
         Frame::Pl {
-            sig: pl_signature(ctx, f),
+            sig: func.sig.clone(),
             at: PlAt::Function,
         },
-        |frame| run_routine(ctx, f, args, atomic, coll, &block, frame),
+        |frame| run_routine(ctx, f, args, atomic, coll, &func, frame),
     )
 }
 
@@ -1658,10 +1521,10 @@ fn run_routine(
     args: Vec<Value>,
     atomic: bool,
     coll: Option<&str>,
-    block: &Block,
+    func: &Arc<PlFn>,
     frame: usize,
 ) -> Result<Vec<Row>> {
-    let mut it = Interp::new(ctx, &f.body, &f.name, f.ret.clone(), f.returns_set);
+    let mut it = Interp::new(ctx, func, &f.name, f.ret.clone(), f.returns_set);
     it.fn_coll = coll.map(str::to_string);
     it.frame = frame;
     it.fn_oid = f.oid;
@@ -1739,7 +1602,7 @@ fn run_routine(
         it.ret_check = domain(f.ret_domain)?;
     }
     it.found = it.push_var("found", DataType::Bool, Value::Bool(false));
-    let flow = it.block(block).map_err(internal_pos)?;
+    let flow = it.block(&func.block).map_err(internal_pos)?;
     ctx.sess.set_frame(frame, PlAt::Function);
     if f.returns_set {
         return Ok(std::mem::take(&mut it.result));
@@ -1918,6 +1781,7 @@ fn stmt_kind(k: &StmtKind) -> &'static str {
 
 /// Trigger call data.
 pub struct TriggerCall<'t> {
+    pub oid: u32,
     pub name: &'t str,
     /// BEFORE / AFTER / INSTEAD OF
     pub when: &'t str,
@@ -1973,14 +1837,13 @@ pub fn call_trigger(ctx: &ExecCtx, f: &Function, t: TriggerCall) -> Result<Optio
 fn call_trigger_in(ctx: &ExecCtx, f: &Function, t: TriggerCall) -> Result<Option<Row>> {
     let _g = DepthGuard::enter()?;
     let _d = DefinerGuard::enter(ctx, f);
-    compile_for_call(ctx, f)?;
-    let block = parsed(&f.body, &f.name)?;
+    let func = func::compiled(ctx, f, func::Called { trigger: t.oid, coll: None })?;
     ctx.sess.framed(
         Frame::Pl {
-            sig: pl_signature(ctx, f),
+            sig: func.sig.clone(),
             at: PlAt::Function,
         },
-        |frame| run_trigger(ctx, f, t, &block, frame),
+        |frame| run_trigger(ctx, f, t, &func, frame),
     )
 }
 
@@ -1988,10 +1851,10 @@ fn run_trigger(
     ctx: &ExecCtx,
     f: &Function,
     t: TriggerCall,
-    block: &Block,
+    func: &Arc<PlFn>,
     frame: usize,
 ) -> Result<Option<Row>> {
-    let mut it = Interp::new(ctx, &f.body, &f.name, DataType::Trigger, false);
+    let mut it = Interp::new(ctx, func, &f.name, DataType::Trigger, false);
     it.frame = frame;
     it.fn_oid = f.oid;
     it.read_only = f.volatility != 'v';
@@ -2032,7 +1895,7 @@ fn run_trigger(
     };
     it.push_var("tg_argv", DataType::array_of(DataType::Text), argv);
     it.found = it.push_var("found", DataType::Bool, Value::Bool(false));
-    let flow = it.block(block).map_err(internal_pos)?;
+    let flow = it.block(&func.block).map_err(internal_pos)?;
     ctx.sess.set_frame(frame, PlAt::Function);
     if !matches!(flow, Flow::Return) {
         return Err(Error::new(
@@ -2126,15 +1989,14 @@ pub fn call_event_trigger(ctx: &ExecCtx, f: &Function, event: &str, tag: &str) -
     with_config(ctx, f, |ctx, f| {
         let _g = DepthGuard::enter()?;
         let _d = DefinerGuard::enter(ctx, f);
-        compile_for_call(ctx, f)?;
-        let block = parsed(&f.body, &f.name)?;
+        let func = func::compiled(ctx, f, func::Called::default())?;
         ctx.sess.framed(
             Frame::Pl {
-                sig: pl_signature(ctx, f),
+                sig: func.sig.clone(),
                 at: PlAt::Function,
             },
             |frame| {
-                let mut it = Interp::new(ctx, &f.body, &f.name, f.ret.clone(), false);
+                let mut it = Interp::new(ctx, &func, &f.name, f.ret.clone(), false);
                 it.frame = frame;
                 it.fn_oid = f.oid;
                 it.read_only = f.volatility != 'v';
@@ -2142,7 +2004,7 @@ pub fn call_event_trigger(ctx: &ExecCtx, f: &Function, event: &str, tag: &str) -
                 it.push_var("tg_event", DataType::Text, text(event));
                 it.push_var("tg_tag", DataType::Text, text(tag));
                 it.found = it.push_var("found", DataType::Bool, Value::Bool(false));
-                it.block(&block).map_err(internal_pos)?;
+                it.block(&func.block).map_err(internal_pos)?;
                 ctx.sess.set_frame(frame, PlAt::Function);
                 Ok(())
             },
@@ -2276,7 +2138,8 @@ struct Interp<'c, 'a> {
     resynced: RefCell<Option<Rc<ExecCtx<'c>>>>,
     /// What `resync` last saw (`sync_key`); None before the routine's first statement.
     synced: Cell<Option<SyncKey>>,
-    body_key: String,
+    /// What it runs, compiled.
+    func: Arc<PlFn>,
     /// A DO block's statements' plan counters (its plans live for its run).
     do_plans: RefCell<HashMap<(u32, u64, usize), crate::session::state::PlPlans>>,
     /// This call's generic plans by expression, with the fingerprint of what they were
@@ -2314,8 +2177,6 @@ struct Interp<'c, 'a> {
     /// The query string the last EXECUTE ran, and its USING values.
     last_sql: Option<String>,
     last_using: Vec<(Value, DataType)>,
-    /// `print_strict_params`: STRICT errors show the parameters' values.
-    strict_params: bool,
     ret_val: Option<Value>,
     /// The type RETURN's value has, when it still needs the cast to the return type.
     ret_ty: Option<DataType>,
@@ -2336,9 +2197,7 @@ struct Interp<'c, 'a> {
     /// A non-volatile function (`readonly_func`): its statements must be read only.
     read_only: bool,
     /// Bound cursor variables (by slot): query, parameters, [NO] SCROLL.
-    cursor_defs: HashMap<usize, (PlExpr, Vec<(String, TypeSpec)>, Option<bool>)>,
-    /// How a name that is both a variable and a column resolves in SQL statements.
-    conflict: VarConflict,
+    cursor_defs: HashMap<usize, (PlExpr, Vec<(String, DataType, Option<u32>)>, Option<bool>)>,
 }
 
 impl Drop for Interp<'_, '_> {
@@ -2407,57 +2266,16 @@ impl<'c, 'a> Interp<'c, 'a> {
 
     fn new(
         ctx: &'c ExecCtx<'a>,
-        body: &str,
+        func: &Arc<PlFn>,
         fn_name: &str,
         ret: DataType,
         returns_set: bool,
     ) -> Self {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        std::hash::Hash::hash(body, &mut h);
-        let body_key = format!("{:x}:{}", std::hash::Hasher::finish(&h), body.len());
-        // `#variable_conflict` in the body, else the setting when the function first ran here.
-        let conflict = parse::variable_conflict(body).unwrap_or_else(|| {
-            let setting = || {
-                ctx.sess
-                    .settings
-                    .borrow()
-                    .get_raw("plpgsql.variable_conflict")
-                    .and_then(|v| VarConflict::parse(&v))
-                    .unwrap_or(VarConflict::Error)
-            };
-            if fn_name == "inline_code_block" {
-                return setting();
-            }
-            *ctx.sess
-                .pl_conflicts
-                .borrow_mut()
-                .entry(format!("{fn_name}:{body_key}"))
-                .or_insert_with(setting)
-        });
-        // `#print_strict_params`, else the setting when the function was compiled.
-        let strict_params = parse::print_strict_params(body).unwrap_or_else(|| {
-            let setting = || {
-                ctx.sess
-                    .settings
-                    .borrow()
-                    .get_raw("plpgsql.print_strict_params")
-                    .as_deref()
-                    == Some("on")
-            };
-            if fn_name == "inline_code_block" {
-                return setting();
-            }
-            *ctx.sess
-                .pl_strict_params
-                .borrow_mut()
-                .entry(format!("{fn_name}:{body_key}"))
-                .or_insert_with(setting)
-        });
         Interp {
             ctx,
             resynced: RefCell::new(None),
             synced: Cell::new(None),
-            body_key,
+            func: func.clone(),
             do_plans: RefCell::new(HashMap::new()),
             memo: RefCell::new(HashMap::new()),
             fn_name: fn_name.to_string(),
@@ -2479,7 +2297,6 @@ impl<'c, 'a> Interp<'c, 'a> {
             result: Vec::new(),
             last_sql: None,
             last_using: Vec::new(),
-            strict_params,
             ret_val: None,
             ret_ty: None,
             emptied: [false; 2],
@@ -2491,7 +2308,6 @@ impl<'c, 'a> Interp<'c, 'a> {
             atomic: true,
             read_only: false,
             cursor_defs: HashMap::new(),
-            conflict,
         }
     }
 
@@ -2611,7 +2427,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         lvl.fn_quals = quals;
         lvl.fn_aliases = aliases;
         lvl.barrier = true;
-        lvl.var_conflict = Some(self.conflict);
+        lvl.var_conflict = Some(self.func.conflict);
         b.fn_levels.push(0);
         b
     }
@@ -2806,13 +2622,7 @@ impl<'c, 'a> Interp<'c, 'a> {
     /// The counters of statement `id`'s plan source (a function's are the session's; the
     /// session keeps at most 4,096).
     fn with_plans<R>(&self, id: usize, f: impl FnOnce(&mut crate::session::state::PlPlans) -> R) -> R {
-        let body = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            self.body_key.hash(&mut h);
-            h.finish()
-        };
-        let key = (self.fn_oid, body, id);
+        let key = (self.fn_oid, self.func.body_hash, id);
         let mut map = if self.fn_oid == 0 {
             self.do_plans.borrow_mut()
         } else {
@@ -2886,6 +2696,8 @@ impl<'c, 'a> Interp<'c, 'a> {
         sync_key(self.ctx).hash(&mut h);
         self.cx().search_path.hash(&mut h);
         (id, stmt, targets).hash(&mut h);
+        // (One function can be compiled under several settings, a trigger function for each trigger.)
+        (self.func.conflict as u8).hash(&mut h);
         for v in &self.vars {
             (&v.ty, &v.coll, v.declared_domain()).hash(&mut h);
             if let DataType::Row(row) = &v.ty {
@@ -2923,11 +2735,11 @@ impl<'c, 'a> Interp<'c, 'a> {
         let pl_vars: Vec<_> = self.vars.iter().map(|v| (&v.coll, v.declared_domain())).collect();
         let key = format!(
             "{}#{:?}#{:?}#{}#{}#{}#{:?}#{:?}#{:?}#{:?}#{}#{:?}#{:?}#{:?}#{}",
-            self.body_key,
+            self.func.body_key,
             // (A DO block's expressions are scanned under the setting it runs with: see
             // `lexed`.)
             (self.fn_name == "inline_code_block").then(|| crate::sql::scs::opts().standard_strings),
-            self.conflict,
+            self.func.conflict,
             e.id,
             // (Not the database's address: one opened later may take it.)
             self.cx().sess.db.instance,
@@ -2971,7 +2783,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         // (Per function, as Postgres compiles each: another function with the same body
         // first ran under another setting.)
         let key = (self.fn_name != "inline_code_block").then(|| {
-            format!("{}#{}#{}#{id}#{text}", self.cx().sess.db.instance, self.fn_oid, self.body_key)
+            format!("{}#{}#{}#{id}#{text}", self.cx().sess.db.instance, self.fn_oid, self.func.body_key)
         });
         if let Some(t) = key
             .as_ref()
@@ -3364,9 +3176,8 @@ impl<'c, 'a> Interp<'c, 'a> {
                 return Ok((self.vars[s].ty.clone(), self.vars[s].declared_domain()));
             }
         }
-        // (Declarations are compiled with the function, before any statement of it runs: a
-        // block's types don't follow a path its earlier statements set.)
-        resolve_spec(&self.ctx.catalog(), &self.ctx.search_path, t)
+        // (Resolved as the function was compiled: a path set since doesn't matter.)
+        self.func.declared(self.ctx, t)
     }
 
     fn declare(&mut self, d: &Decl) -> Result<()> {
@@ -3458,18 +3269,20 @@ impl<'c, 'a> Interp<'c, 'a> {
                 scroll,
             } => {
                 // (Its parameters are variables of the block: NULL until it is opened, which their domains have to allow.)
-                for (_, t) in args {
-                    if let Some(d) = self.resolve_type_domain(t)?.1
+                let mut params = Vec::with_capacity(args.len());
+                for (n, t) in args {
+                    let (ty, domain) = self.resolve_type_domain(t)?;
+                    if let Some(d) = domain
                         && let Some(dc) = Binder::new(&self.cx(), Vec::new()).domain_coerce(d)?
                     {
                         dc.check(&Value::Null, &self.cx())?;
                     }
+                    params.push((n.clone(), ty, domain));
                 }
                 // A bound cursor's portal is named after its variable unless reassigned.
                 // Null until OPEN names the portal (PostgreSQL 16+).
                 let slot = self.push_var(&d.name, DataType::Refcursor, Value::Null);
-                self.cursor_defs
-                    .insert(slot, (query.clone(), args.clone(), *scroll));
+                self.cursor_defs.insert(slot, (query.clone(), params, *scroll));
             }
         }
         Ok(())
@@ -4803,7 +4616,7 @@ impl<'c, 'a> Interp<'c, 'a> {
     ) -> Result<()> {
         // print_strict_params: the values the statement was run with.
         let params = |me: &Self| -> Option<String> {
-            if !me.strict_params {
+            if !me.func.strict_params {
                 return None;
             }
             match sql {
@@ -5327,14 +5140,13 @@ impl<'c, 'a> Interp<'c, 'a> {
                 let combined = params
                     .iter()
                     .zip(args)
-                    .map(|((p, _), (_, e))| {
+                    .map(|((p, ..), (_, e))| {
                         format!("{} AS {}", e.text, crate::catalog::quote_ident(p))
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
-                for ((_, ty), (_, e)) in params.iter().zip(args) {
-                    let (ty, domain) = self.resolve_type_domain(ty)?;
-                    let (v, _) = self.eval(e, Some(&ty)).map_err(|mut err| {
+                for ((_, ty, domain), (_, e)) in params.iter().zip(args) {
+                    let (v, _) = self.eval(e, Some(ty)).map_err(|mut err| {
                         if let Some(c) = &err.context {
                             let one = format!("PL/pgSQL expression \"{}\"", e.text);
                             let all = format!("PL/pgSQL expression \"{combined}\"");
@@ -5342,19 +5154,20 @@ impl<'c, 'a> Interp<'c, 'a> {
                         }
                         err
                     })?;
-                    let check = match domain {
+                    let check = match *domain {
                         Some(d) => Binder::new(&self.cx(), Vec::new()).domain_coerce(d)?,
                         None => None,
                     };
-                    if let Some(dc) = check {
+                    if let Some(dc) = &check {
                         dc.check(&v, &self.cx())?;
                     }
-                    values.push(Some((v, ty)));
+                    values.push((v, ty.clone(), check));
                 }
                 let (scope, nvars) = (self.scope.len(), self.vars.len());
-                for ((p, _), v) in params.iter().zip(values) {
-                    let (v, ty) = v.expect("checked");
-                    self.push_var(p, ty, v);
+                for ((p, ..), v) in params.iter().zip(values) {
+                    let (v, ty, check) = v;
+                    let slot = self.push_var(p, ty, v);
+                    self.vars[slot].domain = check;
                 }
                 let r = self.cursor_query(&query);
                 self.scope.truncate(scope);

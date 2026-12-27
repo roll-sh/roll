@@ -819,6 +819,7 @@ impl Database {
             constraint_modes: HashMap::new(),
             all_deferred: None,
             notifies: Vec::new(),
+            granted: Vec::new(),
             lo_descs: Vec::new(),
             publish: false,
             async_commit: None,
@@ -1139,6 +1140,7 @@ struct Savepoint {
     deferred: DeferredMark<DeferredFk>,
     deferred_triggers: DeferredMark<DeferredTrigger>,
     notifies_len: usize,
+    granted_len: usize,
     modes: (HashMap<u32, bool>, Option<bool>),
     /// The subtransaction's own transaction id, given when it first writes (0: none yet).
     xid: u64,
@@ -1469,6 +1471,8 @@ pub struct TxnState {
     pub all_deferred: Option<bool>,
     /// NOTIFY (channel, payload)s, sent when the transaction commits.
     pub notifies: Vec<(String, String)>,
+    /// Functions a GRANT or REVOKE named without changing a right (`plpgsql::granted`, when it commits).
+    pub granted: Vec<u32>,
     /// Open large-object descriptors (lo_open), by descriptor number.
     pub lo_descs: Vec<Option<crate::largeobj::Desc>>,
     /// It only brings the cluster-wide catalogs up to date (another database changed them).
@@ -5331,6 +5335,7 @@ impl TxnState {
             deferred: DeferredMark::new(&self.deferred),
             deferred_triggers: DeferredMark::new(&self.deferred_triggers),
             notifies_len: self.notifies.len(),
+            granted_len: self.granted.len(),
             modes: (self.constraint_modes.clone(), self.all_deferred),
             xid: 0,
             committed: Vec::new(),
@@ -5395,6 +5400,7 @@ impl TxnState {
         sp.deferred.restore(&mut self.deferred);
         sp.deferred_triggers.restore(&mut self.deferred_triggers);
         self.notifies.truncate(sp.notifies_len);
+        self.granted.truncate(sp.granted_len);
         (self.constraint_modes, self.all_deferred) = sp.modes.clone();
         self.seq_drops.truncate(sp.seq_drops_len);
         let seq_undo_len = sp.seq_undo_len;

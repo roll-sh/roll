@@ -303,6 +303,7 @@ fn call_trigger_fn(
         ctx,
         &bt.func,
         crate::plpgsql::TriggerCall {
+            oid: bt.trig.oid,
             name: &bt.trig.name,
             when: if bt.trig.tgtype & tt::INSTEAD != 0 {
                 "INSTEAD OF"

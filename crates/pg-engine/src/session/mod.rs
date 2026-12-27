@@ -1138,11 +1138,15 @@ impl Session {
             Some(t) if commit => {
                 let mut t = t.into_inner();
                 let notes = std::mem::take(&mut t.notifies);
+                let granted = std::mem::take(&mut t.granted);
                 stats = std::mem::take(&mut t.pgstat);
                 let origin = crate::repl::origin::before_commit(&self.state, &mut t);
                 let stamp = crate::repl::commit_ts::before_commit(&self.state, &mut t);
                 commit_settings(&self.state, &mut t);
                 let r = self.state.cluster.commit(t).map(|_| ());
+                if r.is_ok() {
+                    granted.into_iter().for_each(|f| crate::plpgsql::granted(self.state.db.instance, f));
+                }
                 if let (Ok(()), Some(o)) = (&r, origin) {
                     crate::repl::origin::after_commit(&self.state, o);
                 }

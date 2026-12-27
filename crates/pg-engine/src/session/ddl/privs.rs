@@ -1508,6 +1508,9 @@ impl Ddl<'_, '_> {
             };
             acl::acl_update((&self.cat, db_owner), &mut new, g, grantor, p, o, is_grant, t.owner, cascade)?;
         }
+        if t.kind == ObjKind::Function && new == old {
+            self.ctx.txn.borrow_mut().granted.push(t.oid);
+        }
         if stored.is_some() || new != old {
             if t.kind == ObjKind::LargeObject {
                 for i in new.iter().filter(|i| i.grantee != 0 && !old.iter().any(|o| o.grantee == i.grantee)) {
