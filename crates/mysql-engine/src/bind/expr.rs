@@ -22,7 +22,7 @@ impl Binder<'_> {
         let bound = self.expr(e);
         let b = self.blocks.pop().unwrap();
         match std::mem::take(&mut self.missing) {
-            names if names.is_empty() => Ok(Some(bound?).filter(|_| b.subqueries.is_empty())),
+            names if names.is_empty() => { let e = bound?; Ok(b.subqueries.is_empty().then_some(e)) }
             names => Err(Fail::Missing(names)),
         }
     }
@@ -657,7 +657,9 @@ impl Binder<'_> {
             let made = self.aggregate(a);
             let up = inner.len();
             self.blocks.extend(inner);
-            self.blocks[at + 1..].iter_mut().for_each(|b| drop(b.reads.insert(at)));
+            for b in &mut self.blocks[at + 1..] {
+                b.reads.insert(at);
+            }
             return Ok(made?.outer(up)?);
         }
         // Under another aggregate, in WHERE, ON or GROUP BY there are no groups yet.

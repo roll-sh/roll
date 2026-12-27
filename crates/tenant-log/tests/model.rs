@@ -570,6 +570,10 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
         }
         assert!(last.log.stored_bytes(id).await.unwrap().1 > 0);
     }
+    // Half of them sleep on with hardly any history: a pass takes it, but for what branches need.
+    for id in ids.iter().step_by(2) {
+        last.log.set_retention(id, Duration::from_secs(1)).await.unwrap();
+    }
     // And nothing is left behind that nobody needs: no segment, no index.
     // A pass says itself when the next one has something to do. That may be often, if many branches of
     // branches are gone, but not for nothing.
@@ -579,6 +583,14 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
         let c = last.log.collect_garbage().await.unwrap();
         assert_eq!(c.held, Vec::<String>::new(), "{MAYBE}: the collector found lists that don't agree");
         w.heard(&c);
+        // Everybody sleeps by now, so it's what the manifest says.
+        for (id, own) in &c.shorter {
+            w.count("shorter");
+            let is = last.log.stored_bytes(id).await.unwrap().0;
+            if is != *own {
+                wrong(format!("BILL: {id} is told to store {own} after its history got shorter, and stores {is}"));
+            }
+        }
         let book = last.log.objects().get("dblog/gc/book.zst").await.unwrap().map_or("none".into(), |b| String::from_utf8_lossy(&zstd::decode_all(&b[..]).unwrap()).to_string());
         record(format!("pass: {} gone, next in {:?} ms, book {book}", c.gone, c.next_ms.map(|at| at - began)));
         let Some(at) = c.next_ms.filter(|at| *at < began + 1_000_000_000) else { break };

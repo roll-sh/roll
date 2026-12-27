@@ -688,7 +688,9 @@ impl Finder<'_, '_> {
             if batch.is_empty() {
                 return Ok(out);
             }
-            let mut found: Vec<(Key, (usize, Box<[u8]>))> = Vec::with_capacity(batch.len());
+            // The row, how often the word is in it, and its places.
+            type Found = (Key, (usize, Box<[u8]>));
+            let mut found: Vec<Found> = Vec::with_capacity(batch.len());
             for (k, v) in batch.iter() {
                 self.care.step().await?;
                 let (suffix, rest) = crate::rows::split(k, v)?;

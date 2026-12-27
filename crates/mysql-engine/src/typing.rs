@@ -664,10 +664,8 @@ impl Typing<'_> {
             AggregateFunc::JsonArrayAgg => K::JsonArray,
             AggregateFunc::JsonObjectAgg => K::JsonObject,
         };
-        if let ([a], K::Min | K::Max) = (args, kind) {
-            if a.ty.is_string() && a.strength == Coercibility::None {
-                return Err(clash(&[(a.ty.collation, a.strength); 2], if matches!(func, AggregateFunc::Min) { "min" } else { "max" }));
-            }
+        if let ([a], K::Min | K::Max) = (args, kind) && a.ty.is_string() && a.strength == Coercibility::None {
+            return Err(clash(&[(a.ty.collation, a.strength); 2], if matches!(func, AggregateFunc::Min) { "min" } else { "max" }));
         }
         let args: Vec<Arg> = args.iter().map(arg).collect();
         let separator = separator.map(String::from_utf8_lossy);

@@ -176,9 +176,18 @@ fn read_value(row: &Bytes, b: &mut &[u8], t: &Type, want: bool) -> Option<Value>
 #[derive(Clone, Debug)]
 pub struct KeyPart {
     pub ty: Type,
-    /// `INDEX (c(10))`: characters, or bytes of a binary string.
-    pub prefix: Option<u32>,
+    pub prefix: Option<Prefix>,
     pub desc: bool,
+}
+
+/// `INDEX (c(10))`: what of a text is in the key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prefix {
+    /// So many characters, or bytes of a binary string, and all of their key: what a unique index allows once. Whole
+    /// texts may compare otherwise ('az' is behind 'áb', 'ß' is 'ss').
+    Characters(u32),
+    /// So many of the text's weights: a key isn't less than another when its text isn't, and equal texts have equal ones.
+    Weights(u32),
 }
 
 /// Appends a value so that bytes sort as `ORDER BY` does (`desc` turned round), NULL first. Every
@@ -210,19 +219,12 @@ pub fn encode_key(v: &Value, part: &KeyPart, out: &mut Vec<u8>) -> Result<()> {
             Value::DateTime(d) => out.extend_from_slice(&pack_datetime(d).to_be_bytes()),
             Value::Timestamp(x) | Value::Time(Time(x)) => out.extend_from_slice(&((*x as u64) ^ 1 << 63).to_be_bytes()),
             Value::Bytes(b) => {
-                let s = match part.prefix {
-                    Some(n) if t.is_binary() => &b[..b.len().min(n as usize)],
-                    Some(n) => &b[..t.charset().offset(b, n as usize)],
-                    None => b,
-                };
-                let mut k = Vec::with_capacity(s.len() * 2);
-                t.collation.sort_key(s, &mut k);
-                for x in k {
-                    out.push(x);
-                    if x == 0 {
-                        out.push(0xff);
-                    }
+                let mut k = Vec::new();
+                match part.first(b) {
+                    (b, None) => t.collation.sort_key(b, &mut k),
+                    (b, Some(n)) => t.collation.first_weights(b, n, &mut k),
                 }
+                put_text(&k, out);
                 out.extend_from_slice(&[0, 0]);
             }
             Value::Json(_) => return Err(Error::new(3152, "JSON column supports indexing only via generated columns on a specified JSON path.")),
@@ -232,6 +234,42 @@ pub fn encode_key(v: &Value, part: &KeyPart, out: &mut Vec<u8>) -> Result<()> {
         out[from..].iter_mut().for_each(|b| *b = !*b);
     }
     Ok(())
+}
+
+/// A zero is followed by 255, so that two zeros end it.
+fn put_text(k: &[u8], out: &mut Vec<u8>) {
+    for &x in k {
+        out.push(x);
+        if x == 0 {
+            out.push(0xff);
+        }
+    }
+}
+
+/// What the keys of all texts begin with that begin with this one, as LIKE has it. (Not for a unique part of first
+/// characters in a collation of Unicode's: [`Prefix`].)
+pub fn encode_beginning(text: &[u8], part: &KeyPart, out: &mut Vec<u8>) {
+    let from = out.len();
+    let (text, n) = part.first(text);
+    let mut k = Vec::new();
+    part.ty.collation.prefix_key(text, n.unwrap_or(usize::MAX), &mut k);
+    out.push(1);
+    put_text(&k, out);
+    if part.desc {
+        out[from..].iter_mut().for_each(|b| *b = !*b);
+    }
+}
+
+impl KeyPart {
+    /// What of a text is in the key, and how many weights of that, if not all.
+    pub fn first<'a>(&self, b: &'a [u8]) -> (&'a [u8], Option<usize>) {
+        match self.prefix {
+            None => (b, None),
+            Some(Prefix::Weights(n)) if self.ty.collation.is_unicodes() => (b, Some(n as usize)),
+            Some(Prefix::Characters(n) | Prefix::Weights(n)) if self.ty.is_binary() => (&b[..b.len().min(n as usize)], None),
+            Some(Prefix::Characters(n) | Prefix::Weights(n)) => (&b[..self.ty.charset().offset(b, n as usize)], None),
+        }
+    }
 }
 
 fn no_key(n: impl std::fmt::Display) -> Error {
@@ -352,7 +390,7 @@ mod tests {
             (Type::temporal(Kind::Timestamp, 0), vec![Value::Timestamp(0), Value::Timestamp(1_700_000_000 * MICROS)]),
             (Type::temporal(Kind::Time, 3), vec![Value::Time(Time(-5_000)), Value::Time(Time(0)), Value::Time(Time(7_000))]),
             (Type::varchar(20, Collation::BINARY), s(&strings)),
-            (Type::new(Kind::Json), vec![Value::Json(Arc::new(Json::parse(r#"{"a":[1,"x"]}"#).unwrap().into()))]),
+            (Type::new(Kind::Json), vec![Value::Json(Arc::new(Json::parse(r#"{"a":[1,"x"]}"#).unwrap().try_into().unwrap()))]),
         ];
         for c in ["utf8mb4_0900_ai_ci", "utf8mb4_0900_as_cs", "utf8mb4_bin", "utf8mb4_general_ci", "utf8mb4_unicode_ci", "utf8mb4_0900_bin"] {
             all.push((Type::varchar(20, Collation::by_name(c).unwrap()), s(&strings)));

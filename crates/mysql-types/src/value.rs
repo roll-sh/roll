@@ -55,7 +55,7 @@ impl Value {
     pub fn own(self) -> Value {
         match self {
             Value::Bytes(b) => Value::Bytes(Bytes::copy_from_slice(&b)),
-            Value::Json(d) if d.is_held() => Value::Json(Arc::new(Arc::try_unwrap(d).map_or_else(|d| (**d).clone(), |d| d.into_parts().0).into())),
+            Value::Json(d) if d.is_held() => Value::Json(Arc::new(Doc::unheld(d))),
             v => v,
         }
     }

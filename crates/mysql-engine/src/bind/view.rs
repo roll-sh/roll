@@ -253,7 +253,7 @@ impl Binder<'_> {
 
     /// The view's FROM, WHERE and select list, in a block of its own: its columns.
     fn merged_parts(&mut self, s: &Select, v: &View, from: &mut From) -> Bound<Vec<(Column, Expr)>> {
-        let star = self.from_clause(&s.from, from)?;
+        let star = self.tables_of(&s.from, from)?;
         if let Some(f) = &s.filter {
             let e = self.during("where clause", Phase::Input, |b| b.expr(f))?;
             conjuncts(e, &mut from.filter);
