@@ -10,7 +10,7 @@ In capitals: rows that are wrong.
 
 | applications | scripts | statements | cause | for example |
 | ---: | ---: | ---: | --- | --- |
-| 8 | 22 | 102 | answer: VALUES | apps/django: `SELECT VERSION(), @@sql_mode, @@default_storage_engine, @@sql_auto_is_null, @@lower_case_table_names, CONVERT_` |
+| 8 | 22 | 76 | answer: VALUES | apps/django: `SELECT VERSION(), @@sql_mode, @@default_storage_engine, @@sql_auto_is_null, @@lower_case_table_names, CONVERT_` |
 | 8 | 14 | 37 | column definitions: extra not_null, length of var_string | apps/jdbc: `SELECT @@session.transaction_isolation` |
 | 6 | 12 | 23 | column definitions: length of var_string | apps/django: `SELECT engine FROM information_schema.tables WHERE table_name = 'auth_permission' AND table_schema = DATABASE(` |
 | 5 | 10 | 36 | column definitions: length of var_string, type blob is var_string, type string is var_string | apps/nodeorms: `show columns from `k`` |
@@ -36,7 +36,7 @@ In capitals: rows that are wrong.
 | 2 | 2 | 34 | column definitions: length of var_string, no not_null, type blob is var_string, … | apps/tools: `show fields from `a`` |
 | 2 | 2 | 21 | column definitions: extra auto_increment, extra part_key, extra pri_key | apps/rails: `SELECT DISTINCT `authors`.`id` FROM `authors` LEFT OUTER JOIN `books` ON `books`.`author_id` = `authors`.`id` ` |
 | 2 | 2 | 3 | column definitions: length of blob, length of var_string | apps/jdbc: `SELECT TABLE_SCHEMA AS TABLE_CAT, NULL AS TABLE_SCHEM, TABLE_NAME, CASE WHEN TABLE_TYPE = 'BASE TABLE' THEN CA` |
-| 1 | 13 | 22 | column definitions: type long is longlong | apps/pma: `SHOW WARNINGS` |
+| 1 | 13 | 48 | column definitions: type long is longlong | apps/pma: `SHOW WARNINGS` |
 | 1 | 8 | 14 | column definitions: type long_blob is blob | apps/laravel: `select kc.constraint_name as `name`, group_concat(kc.column_name order by kc.ordinal_position) as `columns`, k` |
 | 1 | 7 | 12 | column definitions: type medium_blob is blob | apps/tools: `CHECK TABLE `a`` |
 | 1 | 6 | 36 | column definitions: length of longlong | apps/wordpress: `SELECT t.*, tt.* FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id WHERE t.term_i` |
@@ -178,7 +178,7 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 2809 of 2870 answers right (363 of them with other column definitions). Areas: 4667 of 4869 answers right (226 of them with other column definitions).
+Applications: 2809 of 2870 answers right (363 of them with other column definitions). Areas: 4693 of 4869 answers right (252 of them with other column definitions).
 
 ### What the applications' wrong answers are
 
@@ -247,6 +247,12 @@ answered differently.
   1  1412 after another connection's ALTER: ours goes on where the rows stayed as they were (docs/mysql, "What a transaction sees")
   2  known or not determined: a BIT in CASE, which of 'e' and 'é' stands for their group
 
+Words in the languages' collations (random/words.rs), engine of aca272a395: 10,619 statements over 100 collations, 1,292 of them writes; 7,862
+answered rows, 141,189 in all. 10 differ, 17 more aren't counted. No index disagreed with its table.
+
+  1  WRONG ROWS: a range over the first characters of a column (KEY (a(1))) misses 'aů' beside 'áne' in utf8mb4_sk_0900_as_cs
+  9  FIND_IN_SET finds '' where the list has ' ', in the collations that otherwise don't count spaces at the end
+
 Known, and left as they are (whoever finds them again needn't report them):
   - IF or CASE between a BIT and a number: MySQL sends the raw bytes and calls them DECIMAL, ours sends the number, which a client can read.
   - IF(1, y, 0.5) with the YEAR 0: 0000 there, 0 here.
@@ -254,6 +260,11 @@ Known, and left as they are (whoever finds them again needn't report them):
     row is read by its key.
   - c IN (1, 100, n) and CASE c WHEN n with c = -1 and an unsigned n = 18446744073709551615: true there, false here and in every other form.
   - An integer key beside 0.5 in an outer join (0.5 = t.id) finds the row 1 there.
+  - A constant that is no number in a list (i IN (1, NULL, 'x')) of a statement that changes rows: which rows get as far as it, and so the error
+    1292, seems to change with an index there. Here it's the same with and without one.
+  - 1 BETWEEN 2 AND (...): the third value is evaluated there, not here.
+  - HASH (ts) of a TIMESTAMP itself, and of CURDATE(), RAND() and the like: refused on both, with other codes.
+  - NULLIF(f(), x) calls f twice there when the two differ, once here.
 ```
 
 | script | right | of | wrong columns only |
@@ -313,7 +324,7 @@ Known, and left as they are (whoever finds them again needn't report them):
 | session/processes | 29 | 31 | 2 |
 | session/status | 20 | 21 | 1 |
 | session/table_locks | 96 | 96 | 0 |
-| session/unasked | 187 | 237 | 33 |
+| session/unasked | 213 | 237 | 59 |
 | session/user_locks | 51 | 53 | 0 |
 | txn/changed_twice | 421 | 421 | 0 |
 | txn/deadlock | 11 | 11 | 0 |
