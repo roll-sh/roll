@@ -1435,7 +1435,9 @@ fn or_to_saop(ii: &IndexInfo, col: usize, qn: usize, arms: &[Expr]) -> Option<IC
         let Expr::Call(def, args, _) = a else {
             return None;
         };
-        if args.len() != 2 || !btree_op(def.name) || !collation_matches(ii, col, &[&args[0], &args[1]]) {
+        // (Each arm by the collation its operator has, that of a column on the other side too: `k = o.ci` under a nondeterministic
+        // one finds rows the index has elsewhere.)
+        if args.len() != 2 || !btree_op(def.name) || !key_order_op(ii, col, def) || !collation_matches(ii, col, &[&args[0], &args[1]]) {
             return None;
         }
         let (k, v, op) = if matches_key(&args[0], key) && !args[1].is_volatile_call() {
