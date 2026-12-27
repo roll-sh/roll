@@ -619,6 +619,17 @@ impl Catalog {
             .map_or(0, |m| m.1)
     }
 
+    /// Whether an index of operator family `family` is searched by operator `op`: a pg_amop row of it for search, not for ordering.
+    pub fn opfamily_searches(&self, family: u32, op: u32) -> bool {
+        // (oid, amopfamily, amopopr)
+        static BUILTIN: std::sync::OnceLock<Vec<(u32, u32, u32)>> = std::sync::OnceLock::new();
+        let builtin = BUILTIN.get_or_init(|| {
+            rows(SysTable::PgAmop).iter().filter(|r| oid_at(r, 8) == 0).map(|r| (oid_at(r, 0), oid_at(r, 1), oid_at(r, 6))).collect()
+        });
+        self.opmembers.values().any(|m| (m.family, m.object, m.func, m.sortfamily) == (family, op, false, 0))
+            || builtin.iter().any(|(oid, f, o)| (*f, *o) == (family, op) && !self.opmembers_removed.contains(oid))
+    }
+
     /// A member by its pg_amop (`func` false) or pg_amproc oid.
     pub fn opmember_info(&self, func: bool, oid: u32) -> Option<MemberInfo> {
         if let Some(m) = self.opmembers.get(&oid).filter(|m| m.func == func) {
