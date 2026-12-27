@@ -341,6 +341,71 @@ impl Drop for Reservation {
     }
 }
 
+/// The memory an answer holds, charged to the `request` breaker while its hits, documents or
+/// buckets are built, from however many threads build them, and given back when this (or the
+/// [`Reservation`] it becomes) drops. The breaker is asked a MiB at a time, as
+/// Elasticsearch's fetch phase does (`search.memory_accounting_buffer_size`): a smaller answer
+/// never asks it.
+pub struct AnswerMemory {
+    label: &'static str,
+    /// Counted and not charged yet; below 0, charged and not held any more.
+    uncharged: std::sync::atomic::AtomicI64,
+    charged: parking_lot::Mutex<Reservation>,
+    refused: parking_lot::Mutex<Option<crate::error::EsError>>,
+}
+
+impl AnswerMemory {
+    const STEP: i64 = 1 << 20;
+
+    pub fn new(budget: Arc<MemoryBudget>, label: &'static str) -> AnswerMemory {
+        AnswerMemory { label, uncharged: Default::default(), charged: parking_lot::Mutex::new(Reservation::new(budget)), refused: Default::default() }
+    }
+
+    /// Counts `bytes` more (below 0: fewer), failing with Elasticsearch's
+    /// `circuit_breaking_exception` when there's no room for them.
+    pub fn count(&self, bytes: i64) -> crate::error::EsResult<()> {
+        let uncharged = self.uncharged.fetch_add(bytes, Ordering::Relaxed).saturating_add(bytes);
+        if uncharged.saturating_abs() < Self::STEP {
+            return Ok(());
+        }
+        let mut charged = self.charged.lock();
+        if let Some(e) = self.refusal() {
+            return Err(e);
+        }
+        let due = self.uncharged.swap(0, Ordering::Relaxed);
+        if due < 0 {
+            charged.release(due.unsigned_abs());
+            return Ok(());
+        }
+        charged.add(due as u64, self.label).inspect_err(|e| *self.refused.lock() = Some(e.clone()))
+    }
+
+    /// The breaker's refusal, once it refused: the whole answer's failure, not one shard's.
+    pub fn refusal(&self) -> Option<crate::error::EsError> {
+        self.refused.lock().clone()
+    }
+
+    /// The bytes counted so far.
+    pub fn counted(&self) -> i64 {
+        self.charged().saturating_add(self.uncharged.load(Ordering::Relaxed))
+    }
+
+    /// The bytes charged so far (none for an answer under a MiB).
+    pub fn charged(&self) -> i64 {
+        self.charged.lock().bytes as i64
+    }
+
+    /// What was charged, to hold for longer than the answer takes to build.
+    pub fn into_reservation(self) -> Reservation {
+        self.charged.into_inner()
+    }
+}
+
+/// What a built hit holds, without its `inner_hits` (counted as they're built).
+pub fn hit_bytes(hit: &crate::json::Map) -> i64 {
+    hit.iter().filter(|(k, _)| k.as_str() != "inner_hits").map(|(k, v)| (size_of::<String>() + k.len() + json_bytes(v)) as i64).sum()
+}
+
 /// `TransportMultiSearchAction.estimateActualBytes`: what a buffered `_msearch` item costs
 /// the coordinator, from its rendered response: a fixed shell, per hit a fixed overhead plus its
 /// source, field entries and values, sort values and twice the serialized size of highlights and

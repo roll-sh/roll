@@ -253,6 +253,10 @@ impl Aggregator for SamplerAgg {
         AggValue::Single(Box::new(SingleBucket { sampler: Some(self.info), kind: SingleKind::RandomSampler, doc_count: 0, aggs: self.subs.build_empty() }))
     }
 
+    fn empty_bytes(&self) -> usize {
+        self.subs.empty_bytes().saturating_add(128)
+    }
+
     fn needs_scores(&self) -> bool {
         self.subs.needs_scores()
     }

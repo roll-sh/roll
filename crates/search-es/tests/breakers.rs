@@ -6,7 +6,8 @@
 //! `request` and through it to the node's budget, and give it back when the request ends; a
 //! tenant's `request` limit is held to the operator's maximum. `_bulk`'s documents prepared
 //! ahead are charged while held and prepared no further when there's no room, never failing
-//! the request or counting a trip.
+//! the request or counting a trip. Hits, `_mget`'s documents and rendered buckets are charged
+//! until the answer is written.
 
 use search_es::json::{Value, parse};
 use search_es::{Cluster, ClusterConfig, EsRequest, MemoryStore};
@@ -195,10 +196,10 @@ async fn ids_cluster(name: &str, node: &Arc<search_es::breaker::MemoryBudget>) -
 
 const TERMS_IDS: &[u8] = br#"{"size":0,"aggs":{"ids":{"terms":{"field":"id","size":15000}}}}"#;
 
-/// The `[parent]` refusal a search gets when the node's budget refuses its aggregation (the
-/// reduce refuses it, so it's the search phase's cause).
+/// The `[parent]` refusal a search gets when the node's budget refuses its aggregation: the
+/// failure of every shard, or, when the reduce refuses it, the search phase's cause.
 fn parent_refusal(s: u16, v: &Value) -> &Value {
-    let cause = if at(v, "error.type").as_str() == Some("circuit_breaking_exception") { at(v, "error") } else { at(v, "error.caused_by") };
+    let cause = ["error", "error.caused_by", "error.failed_shards.0.reason"].into_iter().map(|p| at(v, p)).find(|c| at(c, "type").as_str() == Some("circuit_breaking_exception")).unwrap_or(&Value::Null);
     assert_eq!((s, at(cause, "type").as_str(), at(cause, "durability").as_str()), (429, Some("circuit_breaking_exception"), Some("TRANSIENT")), "{v:?}");
     assert!(at(cause, "reason").as_str().unwrap().starts_with("[parent] Data too large, data for ["), "{v:?}");
     cause
@@ -449,4 +450,72 @@ async fn clusters_share_the_nodes_cache_budget() {
         assert_eq!(call(c, "POST", "/r/_cache/clear", None).await.0, 200);
     }
     assert_eq!(caches.used(), 0);
+}
+
+/// The refusal of a search or its reduce, by the cluster's own `request` limit.
+fn request_refusal(s: u16, v: &Value) {
+    let cause = if at(v, "error.type").as_str() == Some("circuit_breaking_exception") { at(v, "error") } else { at(v, "error.caused_by") };
+    assert_eq!((s, at(cause, "type").as_str()), (429, Some("circuit_breaking_exception")), "{v:?}");
+    assert!(at(cause, "reason").as_str().unwrap().starts_with("[request] Data too large, data for ["), "{v:?}");
+}
+
+#[tokio::test]
+async fn answers_are_charged_while_they_are_built() {
+    let c = Cluster::open(ClusterConfig::new("answers"), Arc::new(MemoryStore::new())).await.unwrap();
+    call(&c, "PUT", "/docs", Some(br#"{"settings":{"number_of_shards":1},"mappings":{"dynamic":false,"properties":{"n":{"type":"integer"}}}}"#)).await;
+    let text = "a".repeat(200 << 10);
+    for n in 0..100 {
+        let (s, v) = call(&c, "PUT", &format!("/docs/_doc/{n}"), Some(format!(r#"{{"n":{n},"text":"{text}"}}"#).as_bytes())).await;
+        assert_eq!(s, 201, "{v:?}");
+    }
+    call(&c, "POST", "/docs/_refresh", None).await;
+    call(&c, "PUT", "/_cluster/settings", Some(br#"{"persistent":{"indices.breaker.request.limit":"6mb"}}"#)).await;
+    let used = async || at(&call(&c, "GET", "/_nodes/stats/breaker?filter_path=nodes.*.breakers.request", None).await.1, "nodes.*.breakers.request.estimated_size_in_bytes").as_i64();
+
+    // Hits: a page that fits (built here and on several threads), and one that doesn't.
+    for (size, source, fits) in [(10, true, true), (100, false, true), (100, true, false), (50, true, false)] {
+        let (s, v) = call(&c, "POST", "/docs/_search", Some(format!(r#"{{"size":{size},"_source":{source}}}"#).as_bytes())).await;
+        match fits {
+            true => assert_eq!((s, at(&v, "hits.hits").as_array().map(Vec::len)), (200, Some(size)), "{size}"),
+            false => request_refusal(s, &v),
+        }
+        assert_eq!(used().await, Some(0));
+    }
+    // `_msearch` keeps what its searches hold: each answer is under a MiB, all of them aren't.
+    let line = "{\"index\":\"docs\"}\n{\"size\":3}\n";
+    assert_eq!(call(&c, "POST", "/_msearch", Some(line.as_bytes())).await.0, 200);
+    let (s, v) = call(&c, "POST", "/_msearch", Some(line.repeat(11).as_bytes())).await;
+    request_refusal(s, &v);
+    // Documents.
+    let ids = |n: usize| format!(r#"{{"ids":[{}]}}"#, (0..n).map(|i| format!("\"{i}\"")).collect::<Vec<_>>().join(","));
+    let (s, v) = call(&c, "POST", "/docs/_mget", Some(ids(10).as_bytes())).await;
+    assert_eq!((s, at(&v, "docs").as_array().map(Vec::len)), (200, Some(10)));
+    let (s, v) = call(&c, "POST", "/docs/_mget", Some(ids(50).as_bytes())).await;
+    request_refusal(s, &v);
+    // Buckets, with what each prints.
+    let aggs = |note: usize| format!(r#"{{"size":0,"aggs":{{"n":{{"terms":{{"field":"n","size":100}},"aggs":{{"m":{{"max":{{"field":"n"}},"meta":{{"note":"{}"}}}}}}}}}}}}"#, "a".repeat(note));
+    let (s, v) = call(&c, "POST", "/docs/_search", Some(aggs(1000).as_bytes())).await;
+    assert_eq!((s, at(&v, "aggregations.n.buckets").as_array().map(Vec::len)), (200, Some(100)), "{v:?}");
+    assert_eq!(used().await, Some(0));
+}
+
+#[tokio::test]
+async fn an_aggregations_printed_texts_have_a_longest_length() {
+    let c = Cluster::open(ClusterConfig::new("texts"), Arc::new(MemoryStore::new())).await.unwrap();
+    call(&c, "PUT", "/docs", Some(br#"{"mappings":{"properties":{"n":{"type":"integer"}}}}"#)).await;
+    call(&c, "POST", "/docs/_doc?refresh=true", Some(br#"{"n":1}"#)).await;
+    for (length, status) in [(4096, 200), (4097, 400)] {
+        let t = format!("0{}", "a".repeat(length - 1));
+        for body in [
+            format!(r#"{{"max":{{"field":"n","format":"{t}"}}}}"#),
+            format!(r#"{{"range":{{"field":"n","ranges":[{{"key":"{t}","from":0}}]}}}}"#),
+        ] {
+            let kind = body[..12].to_string();
+            let (s, v) = call(&c, "POST", "/docs/_search", Some(format!(r#"{{"size":0,"aggs":{{"a":{body}}}}}"#).as_bytes())).await;
+            assert_eq!(s, status, "{kind} {length}");
+            if status == 400 {
+                assert_eq!(at(&v, "error.type").as_str(), Some("illegal_argument_exception"), "{kind}");
+            }
+        }
+    }
 }

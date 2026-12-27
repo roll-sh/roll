@@ -826,14 +826,14 @@ fn visit(
 /// Applies pipelines to the top level of a final reduce.
 pub fn apply_top(aggs: &mut Aggs, defs: &[Arc<AggDef>], pipelines: &[Arc<PipelineDef>], ctx: &mut ReduceCtx<'_>) -> Result<()> {
     for agg in aggs.list.iter_mut() {
-        if let Some(def) = defs.iter().find(|d| d.name == agg.name) {
+        if let Some(def) = defs.iter().find(|d| *d.name == *agg.name) {
             reduce_pipelines(agg, def, ctx)?;
         }
     }
     let ordered = resolve_order(defs, pipelines).map_err(AggError::illegal_argument)?;
     for p in ordered {
         let v = sibling_reduce(&p, aggs, ctx)?;
-        aggs.list.push(Agg { name: p.name.clone(), meta: p.meta.clone(), value: v });
+        aggs.list.push(made(&p, v, ctx)?);
     }
     Ok(())
 }
@@ -846,6 +846,7 @@ fn reduce_pipelines(agg: &mut Agg, def: &AggDef, ctx: &mut ReduceCtx<'_>) -> Res
     // computed, failures included, and then lost. Only bucket_selector and bucket_sort, which
     // rebuild the bucket list instead, take effect.
     if matches!(agg.value, AggValue::IpPrefix(_)) {
+        ctx.hold(agg.value.ram_bytes())?;
         let mut scratch = agg.clone();
         reduce_pipelines_inner(&mut scratch, def, ctx, true)?;
         return reduce_pipelines_inner(agg, def, ctx, false);
@@ -861,14 +862,14 @@ fn reduce_pipelines_inner(agg: &mut Agg, def: &AggDef, ctx: &mut ReduceCtx<'_>, 
             for i in 0..m.len() {
                 let bucket_aggs = m.aggs_mut(i);
                 for sub in bucket_aggs.list.iter_mut() {
-                    if let Some(sd) = def.subs.iter().find(|d| d.name == sub.name) {
+                    if let Some(sd) = def.subs.iter().find(|d| *d.name == *sub.name) {
                         reduce_pipelines(sub, sd, ctx)?;
                     }
                 }
             }
         } else if let Some(a) = agg.value.single_aggs_mut() {
             for sub in a.list.iter_mut() {
-                if let Some(sd) = def.subs.iter().find(|d| d.name == sub.name) {
+                if let Some(sd) = def.subs.iter().find(|d| *d.name == *sub.name) {
                     reduce_pipelines(sub, sd, ctx)?;
                 }
             }
@@ -887,11 +888,11 @@ fn reduce_pipelines_inner(agg: &mut Agg, def: &AggDef, ctx: &mut ReduceCtx<'_>, 
             if let Some(m) = agg.value.multi_mut() {
                 for i in 0..m.len() {
                     let v = sibling_reduce(&p, m.aggs(i), ctx)?;
-                    m.aggs_mut(i).list.push(Agg { name: p.name.clone(), meta: p.meta.clone(), value: v });
+                    m.aggs_mut(i).list.push(made(&p, v, ctx)?);
                 }
             } else if let Some(a) = agg.value.single_aggs_mut() {
                 let v = sibling_reduce(&p, a, ctx)?;
-                a.list.push(Agg { name: p.name.clone(), meta: p.meta.clone(), value: v });
+                a.list.push(made(&p, v, ctx)?);
             }
         } else {
             parent_reduce(&p, agg, ctx)?;
@@ -976,7 +977,7 @@ fn sibling_reduce(p: &PipelineDef, aggs: &Aggs, ctx: &mut ReduceCtx<'_>) -> Resu
     let els = &parsed.elements;
     let mut collector = MetricCollector::new(kind.clone());
     for a in &aggs.list {
-        if a.name != els[0].name {
+        if *a.name != *els[0].name {
             continue;
         }
         let mut idx = 0usize;
@@ -1161,8 +1162,15 @@ fn derivative_units(unit: &str) -> Result<f64> {
     Ok(crate::rounding::parse_time_value_millis(unit, "DerivativePipelineAggregationBuilder.unit")? as f64)
 }
 
-fn push_value(m: &mut dyn MultiBuckets, i: usize, p: &PipelineDef, v: AggValue) {
-    m.aggs_mut(i).list.push(Agg { name: p.name.clone(), meta: p.meta.clone(), value: v });
+/// The result `v` of `p`, charged: no shard sent it.
+fn made(p: &PipelineDef, v: AggValue, ctx: &mut ReduceCtx<'_>) -> Result<Agg> {
+    ctx.hold(std::mem::size_of::<Agg>() + v.ram_bytes())?;
+    Ok(Agg { name: p.shared_name.clone(), meta: p.meta.clone(), value: v })
+}
+
+fn push_value(m: &mut dyn MultiBuckets, i: usize, p: &PipelineDef, v: AggValue, ctx: &mut ReduceCtx<'_>) -> Result<()> {
+    m.aggs_mut(i).list.push(made(p, v, ctx)?);
+    Ok(())
 }
 
 /// Applies a parent pipeline to the multi-bucket aggregation it is declared in.
@@ -1208,7 +1216,7 @@ fn parent_reduce(p: &PipelineDef, agg: &mut Agg, ctx: &mut ReduceCtx<'_>) -> Res
                 {
                     sum += v;
                 }
-                push_value(m, i, p, AggValue::SimpleValue(Box::new(SimpleValue { value: sum, format: format.clone() })));
+                push_value(m, i, p, AggValue::SimpleValue(Box::new(SimpleValue { value: sum, format: format.clone() })), ctx)?;
             }
         }
         PipelineKind::Derivative { paths, gap, format, unit } => {
@@ -1227,7 +1235,7 @@ fn parent_reduce(p: &PipelineDef, agg: &mut Agg, ctx: &mut ReduceCtx<'_>) -> Res
                         Some(u) => (key - lk) / u,
                         None => -1.0,
                     };
-                    push_value(m, i, p, AggValue::Derivative(Box::new(Derivative { value: gradient, normalization_factor: x_diff, format: format.clone() })));
+                    push_value(m, i, p, AggValue::Derivative(Box::new(Derivative { value: gradient, normalization_factor: x_diff, format: format.clone() })), ctx)?;
                 }
                 last = Some((key, v));
             }
@@ -1243,7 +1251,7 @@ fn parent_reduce(p: &PipelineDef, agg: &mut Agg, ctx: &mut ReduceCtx<'_>) -> Res
                 let v = resolve_bucket_value(m, &agg_name, i, &path, Some(*gap))?.unwrap_or(f64::NAN);
                 let lag_value = if i < lag { f64::NAN } else { window.front().copied().unwrap_or(f64::NAN) };
                 if !v.is_nan() && !lag_value.is_nan() {
-                    push_value(m, i, p, AggValue::SimpleValue(Box::new(SimpleValue { value: v - lag_value, format: format.clone() })));
+                    push_value(m, i, p, AggValue::SimpleValue(Box::new(SimpleValue { value: v - lag_value, format: format.clone() })), ctx)?;
                 }
                 window.push_back(v);
                 if window.len() > lag {
@@ -1277,7 +1285,7 @@ fn parent_reduce(p: &PipelineDef, agg: &mut Agg, ctx: &mut ReduceCtx<'_>) -> Res
                     (None, Some(h)) => h.run(win, &script.params)?,
                     _ => f64::NAN,
                 };
-                push_value(m, i, p, AggValue::SimpleValue(Box::new(SimpleValue { value: result, format: format.clone() })));
+                push_value(m, i, p, AggValue::SimpleValue(Box::new(SimpleValue { value: result, format: format.clone() })), ctx)?;
                 index += 1;
             }
         }
@@ -1300,7 +1308,7 @@ fn parent_reduce(p: &PipelineDef, agg: &mut Agg, ctx: &mut ReduceCtx<'_>) -> Res
                     continue;
                 }
                 let merged = <crate::metrics::percentiles::Percentiles as crate::internal::Internal>::reduce(all[from..to].to_vec(), ctx)?;
-                push_value(m, i, p, AggValue::Percentiles(Box::new(merged)));
+                push_value(m, i, p, AggValue::Percentiles(Box::new(merged)), ctx)?;
             }
         }
         PipelineKind::CumulativeCardinality { path, format } => {
@@ -1314,7 +1322,7 @@ fn parent_reduce(p: &PipelineDef, agg: &mut Agg, ctx: &mut ReduceCtx<'_>) -> Res
                     h.merge(s);
                     cardinality = h.cardinality() as i64;
                 }
-                push_value(m, i, p, AggValue::SimpleLongValue(Box::new(SimpleLongValue { value: cardinality, format: format.clone() })));
+                push_value(m, i, p, AggValue::SimpleLongValue(Box::new(SimpleLongValue { value: cardinality, format: format.clone() })), ctx)?;
             }
         }
         PipelineKind::BucketScript { paths, script, gap, format } => {
@@ -1340,7 +1348,7 @@ fn parent_reduce(p: &PipelineDef, agg: &mut Agg, ctx: &mut ReduceCtx<'_>) -> Res
                     continue;
                 }
                 let value = r.as_f64().ok_or_else(|| AggError::illegal_argument("bucket_script must return a number"))?;
-                push_value(m, i, p, AggValue::SimpleValue(Box::new(SimpleValue { value, format: format.clone() })));
+                push_value(m, i, p, AggValue::SimpleValue(Box::new(SimpleValue { value, format: format.clone() })), ctx)?;
             }
         }
         PipelineKind::BucketSelector { paths, script, gap } => {
@@ -1455,7 +1463,7 @@ fn parent_reduce(p: &PipelineDef, agg: &mut Agg, ctx: &mut ReduceCtx<'_>) -> Res
             let f = normalizer(method, &values);
             for (i, &v) in values.iter().enumerate() {
                 let out = if v.is_nan() { f64::NAN } else { f(v) };
-                push_value(m, i, p, AggValue::SimpleValue(Box::new(SimpleValue { value: out, format: format.clone() })));
+                push_value(m, i, p, AggValue::SimpleValue(Box::new(SimpleValue { value: out, format: format.clone() })), ctx)?;
             }
         }
         PipelineKind::BucketMetric { .. } => {}

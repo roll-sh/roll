@@ -452,6 +452,43 @@ fn memory_budget_and_max_buckets() {
     assert_eq!(r.to_json(false).get("h").unwrap().get("buckets").unwrap().as_array().unwrap().len(), 20_000);
 }
 
+/// A nested aggregation's results are charged while they're held, on the shard and in the reduce,
+/// and given back.
+#[test]
+fn results_are_charged_while_they_are_held() {
+    let index = index();
+    let docs: Vec<(String, Json)> = (0..5_000).map(|i| (i.to_string(), Json::parse(&format!(r#"{{"n":[{i}],"k":["v{i}"],"d":{i}.5}}"#)).unwrap())).collect();
+    let shard = index.shard(&docs, 2);
+    let searcher = shard.searcher();
+    let lookup = common::Lookup { index: &index, now: 0, scripts: None };
+    let query = common::top_query(&lookup, &Json::obj());
+    let aggs = r#"{"h":{"histogram":{"field":"n","interval":1},"aggs":{
+        "avg":{"avg":{"field":"d"}},"max":{"max":{"field":"d"}},"top":{"terms":{"field":"k"},"aggs":{"sum":{"sum":{"field":"d"}}}}}}}"#;
+    let req = search_aggs::parse(&Json::parse(aggs).unwrap(), &search_aggs::ParseOptions::default()).unwrap();
+    let shard_opts = |budget: &std::sync::Arc<search_aggs::MemoryBudget>| search_aggs::ShardOptions { budget: Some(budget.clone()), ..Default::default() };
+
+    let budget = search_aggs::MemoryBudget::new(32 << 20);
+    let mut c = req.collector(&lookup, &searcher, &shard_opts(&budget)).unwrap();
+    searcher.search(&query, &mut c).unwrap();
+    let (part, held) = c.finish_held().unwrap();
+    assert!(held.reserved() > 1 << 20, "{}", held.reserved());
+    assert_eq!(budget.used(), held.reserved(), "only the results are still charged");
+    drop(held);
+    assert_eq!(budget.used(), 0);
+
+    let small = search_aggs::MemoryBudget::new(2 << 20);
+    let e = req.run(&lookup, &searcher, &query, &shard_opts(&small)).unwrap_err();
+    assert_eq!(e.kind, "circuit_breaking_exception");
+    assert_eq!(small.used(), 0, "given back");
+
+    for (limit, fits) in [(32 << 20, true), (1 << 20, false)] {
+        let budget = search_aggs::MemoryBudget::new(limit);
+        let r = search_aggs::reduce(vec![part.clone()], &req, &search_aggs::ReduceOptions { budget: Some(budget.clone()), ..Default::default() });
+        assert_eq!(r.as_ref().map(|_| ()).map_err(|e| &*e.kind), if fits { Ok(()) } else { Err("circuit_breaking_exception") });
+        assert_eq!(budget.used(), 0);
+    }
+}
+
 /// One doc's `long_range` and `date_range` values (inclusive bounds).
 type RangeDoc = (Vec<(i64, i64)>, Vec<(i64, i64)>);
 

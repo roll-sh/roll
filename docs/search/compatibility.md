@@ -2776,6 +2776,13 @@ Checked against Elasticsearch 9.5.5 (captures in
     or a percentage of the node's budget, `25%` by default; `-1` for none). The setting still
     reads and writes as on Elasticsearch (`-1` included); `_nodes/stats` and
     `_cat/circuit_breaker` show the effective limit, and refusals carry it as `bytes_limit`.
+- An answer's hits (inner hits too), `_mget`'s documents and rendered aggregations are charged to
+  `request` a MiB at a time while they're built and until they're written: an answer under a MiB
+  never asks for any. So are a shard's aggregation results of a MiB or more, before they're built
+  and until they're reduced, and the empty buckets a histogram's reduce fills in.
+- A text an aggregation prints with every bucket (its `format`, a `range` or `filters` bucket's
+  key, `other_bucket_key`, `separator`, a `composite` source's name) has at most 4,096
+  characters, else a 400 `illegal_argument_exception`; Elasticsearch has no limit.
 
 ## OpenTelemetry (`_otlp`, and OTLP over gRPC, an extension)
 
