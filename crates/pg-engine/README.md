@@ -20,3 +20,8 @@ Don't keep data in it that you can't lose.
   PRIMARY KEY or UNIQUE on such a type (point, box, xml and others), PostgreSQL and newer builds don't. The table goes on working where it
   is and its rows load, but the constraint has to be replaced: `EXCLUDE USING gist (col WITH ~=)` for a point, box, circle or polygon,
   else a unique index on `(col::text)`.
+
+## Limits
+
+- A unique index by a btree operator class of your own (`CREATE OPERATOR CLASS .. USING btree` with your own comparison function) reads the
+  whole table for each row written, unless the index's first column has one of PostgreSQL's classes. It suits small tables only.

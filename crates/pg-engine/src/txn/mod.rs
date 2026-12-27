@@ -1282,6 +1282,18 @@ impl std::ops::DerefMut for Txn {
     }
 }
 
+/// `Txn::watch_exclusion`.
+pub struct WatchedEntries {
+    db: Arc<Database>,
+    con: u32,
+}
+
+impl Drop for WatchedEntries {
+    fn drop(&mut self) {
+        self.db.locks.unwatch_excl(self.con);
+    }
+}
+
 #[derive(Default)]
 struct StorageChanges {
     /// Each enclosing replacement still needs cleanup on an outer abort.
@@ -4958,6 +4970,27 @@ impl TxnState {
         row: Arc<Vec<crate::types::Value>>,
         token: Option<u32>,
     ) -> Result<()> {
+        let (key, kh) = self.exclusion_entry(con, row_key, row, token)?;
+        self.db.locks.add_excl_entry(con, &key, row_key, self.id, kh);
+        Ok(())
+    }
+
+    /// `hold_exclusion_entry`, unless other transactions made entries since there were `seen`: those, and how many there
+    /// are now (`LockManager::add_excl_entry_after`).
+    #[allow(clippy::type_complexity)]
+    pub fn hold_exclusion_entry_after(
+        &mut self,
+        con: u32,
+        row_key: &[u8],
+        row: Arc<Vec<crate::types::Value>>,
+        seen: u64,
+    ) -> Result<Option<(u64, Vec<(Vec<u8>, locks::KeyHolder)>)>> {
+        let (key, kh) = self.exclusion_entry(con, row_key, row, None)?;
+        Ok(self.db.locks.add_excl_entry_after(con, &key, row_key, self.id, kh, seen))
+    }
+
+    /// The lock that stands for row `row_key`'s entry in `con`, taken, and what others wait for by it.
+    fn exclusion_entry(&mut self, con: u32, row_key: &[u8], row: Arc<Vec<crate::types::Value>>, token: Option<u32>) -> Result<(Vec<u8>, locks::KeyHolder)> {
         let key = locks::excl_entry_key(con, row_key);
         self.lock(&key, LockMode::Exclusive, WaitPolicy::Block, &String::new)?;
         let holder = self.holder();
@@ -4968,10 +5001,14 @@ impl TxnState {
                 self.xact_locks.push(holder);
             }
         }
-        let kh = locks::KeyHolder { holder, xid, token, row: Some(row), stored: None, row_key: Some(row_key.to_vec()) };
         self.table_used = true;
-        self.db.locks.add_excl_entry(con, &key, row_key, self.id, kh);
-        Ok(())
+        Ok((key, locks::KeyHolder { holder, xid, token, row: Some(row), stored: None, row_key: Some(row_key.to_vec()) }))
+    }
+
+    /// While it lives, entries of `con` that end stay known to `hold_exclusion_entry_after`.
+    pub fn watch_exclusion(&self, con: u32) -> WatchedEntries {
+        self.db.locks.watch_excl(con);
+        WatchedEntries { db: self.db.clone(), con }
     }
 
     /// The speculative insertion that put row `row_key`'s entry into exclusion constraint
@@ -4981,8 +5018,8 @@ impl TxnState {
     }
 
     /// The entries of exclusion constraint `con` other transactions are writing: (row key,
-    /// writer).
-    pub fn exclusion_entries(&self, con: u32) -> Vec<(Vec<u8>, locks::KeyHolder)> {
+    /// writer); and how many entries were made so far.
+    pub fn exclusion_entries(&self, con: u32) -> (u64, Vec<(Vec<u8>, locks::KeyHolder)>) {
         self.db.locks.excl_entries(con, self.id)
     }
 

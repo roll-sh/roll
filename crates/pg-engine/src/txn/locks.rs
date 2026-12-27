@@ -683,6 +683,9 @@ struct State {
     excl: HashMap<u32, HashMap<u64, ExclList>>,
     /// How many entries were made so far.
     excl_made: u64,
+    /// The constraints and unique indexes somebody checks before entering (`watch_excl`), and how many do: an entry that
+    /// ended meanwhile stays in the lists, for its row may be there since they read the table.
+    excl_watched: HashMap<u32, usize>,
     /// Autovacuum workers' backends, with what cancels each one's work.
     autovacuum: HashMap<u64, std::sync::Arc<AtomicBool>>,
     /// Relation keys with a strong lock held or awaited, counted in `strong` (the fast path's
@@ -692,6 +695,22 @@ struct State {
 }
 
 impl State {
+    fn add_excl_entry(&mut self, con: u32, key: &[u8], row: &[u8], owner: u64, kh: KeyHolder) {
+        let State { locks, excl, excl_made, excl_watched, .. } = self;
+        *excl_made += 1;
+        let list = excl.entry(con).or_default().entry(owner).or_default();
+        // (An earlier try of the row's speculative insertion, given up.)
+        if let Some(i) = list.entries.iter().rposition(|(k, ..)| k == key).filter(|&i| list.entries[i].2.token.is_some()) {
+            list.entries.remove(i);
+        }
+        list.entries.push((key.to_vec(), row.to_vec(), kh, *excl_made));
+        // (Its ended entries dropped as the list doubles: amortized, not per entry.)
+        if list.entries.len() >= list.prune_at && !excl_watched.contains_key(&con) {
+            list.entries.retain(|(k, _, kh, _)| excl_alive(locks, owner, k, kh));
+            list.prune_at = (list.entries.len() * 2).max(64);
+        }
+    }
+
     /// A strong lock of relation `key` is held or asked for.
     fn mark_strong(&mut self, key: &[u8]) {
         if self.strong_keys.insert(key.to_vec()) {
@@ -1827,19 +1846,37 @@ impl LockManager {
     /// Exclusion constraint `con`'s entry for row `row` is in progress: lock `key`, just
     /// taken by `owner`, stands for it until its writer `kh` ends.
     pub fn add_excl_entry(&self, con: u32, key: &[u8], row: &[u8], owner: u64, kh: KeyHolder) {
+        self.state.lock().add_excl_entry(con, key, row, owner, kh);
+    }
+
+    /// `add_excl_entry` if no other transaction made one after the first `seen` entries of all; else those (ended ones
+    /// too, while somebody watches) and how many there are now. So of two writers of equal keys one enters and the other
+    /// knows of it, as under the lock of a btree's leaf page.
+    #[allow(clippy::type_complexity)]
+    pub fn add_excl_entry_after(&self, con: u32, key: &[u8], row: &[u8], owner: u64, kh: KeyHolder, seen: u64) -> Option<(u64, Vec<(Vec<u8>, KeyHolder)>)> {
         let mut s = self.state.lock();
-        let State { locks, excl, excl_made, .. } = &mut *s;
-        *excl_made += 1;
-        let list = excl.entry(con).or_default().entry(owner).or_default();
-        // (An earlier try of the row's speculative insertion, given up.)
-        if let Some(i) = list.entries.iter().rposition(|(k, ..)| k == key).filter(|&i| list.entries[i].2.token.is_some()) {
-            list.entries.remove(i);
+        let others = s.excl.get(&con).into_iter().flatten().filter(|(o, _)| **o != owner);
+        // (Each list is in the order its entries were made.)
+        let new: Vec<_> = others.flat_map(|(_, l)| l.entries.iter().rev().take_while(|e| e.3 > seen)).map(|(_, row, kh, _)| (row.clone(), kh.clone())).collect();
+        if !new.is_empty() {
+            return Some((s.excl_made, new));
         }
-        list.entries.push((key.to_vec(), row.to_vec(), kh, *excl_made));
-        // (Its ended entries dropped as the list doubles: amortized, not per entry.)
-        if list.entries.len() >= list.prune_at {
-            list.entries.retain(|(k, _, kh, _)| excl_alive(locks, owner, k, kh));
-            list.prune_at = (list.entries.len() * 2).max(64);
+        s.add_excl_entry(con, key, row, owner, kh);
+        None
+    }
+
+    /// Entries of `con` that end from now on stay in the lists until `unwatch_excl`.
+    pub fn watch_excl(&self, con: u32) {
+        *self.state.lock().excl_watched.entry(con).or_default() += 1;
+    }
+
+    pub fn unwatch_excl(&self, con: u32) {
+        let mut s = self.state.lock();
+        if let Some(n) = s.excl_watched.get_mut(&con) {
+            *n -= 1;
+            if *n == 0 {
+                s.excl_watched.remove(&con);
+            }
         }
     }
 
@@ -1864,24 +1901,29 @@ impl LockManager {
     /// ended writers' entries go.) In the order they were made,
     /// as an index scan meets them: of two that conflict with a new row its writer waits for the
     /// first. (By backend, it waited for the later one, whose session could be waiting for it.)
-    pub fn excl_entries(&self, con: u32, me: u64) -> Vec<(Vec<u8>, KeyHolder)> {
+    /// With them, how many entries were made so far (`add_excl_entry_after`).
+    pub fn excl_entries(&self, con: u32, me: u64) -> (u64, Vec<(Vec<u8>, KeyHolder)>) {
         let mut s = self.state.lock();
-        let State { locks, excl, .. } = &mut *s;
-        let Some(by) = excl.get_mut(&con) else { return Vec::new() };
+        let State { locks, excl, excl_made, excl_watched, .. } = &mut *s;
+        let Some(by) = excl.get_mut(&con) else { return (*excl_made, Vec::new()) };
+        let watched = excl_watched.contains_key(&con);
         let mut out = Vec::new();
         by.retain(|&owner, list| {
             if owner == me {
                 return true;
             }
-            list.entries.retain(|(k, _, kh, _)| excl_alive(locks, owner, k, kh));
-            out.extend(list.entries.iter().map(|(_, row, kh, n)| (*n, (row.clone(), kh.clone()))));
+            if !watched {
+                list.entries.retain(|(k, _, kh, _)| excl_alive(locks, owner, k, kh));
+            }
+            let alive = list.entries.iter().filter(|(k, _, kh, _)| !watched || excl_alive(locks, owner, k, kh));
+            out.extend(alive.map(|(_, row, kh, n)| (*n, (row.clone(), kh.clone()))));
             !list.entries.is_empty()
         });
         if by.is_empty() {
             excl.remove(&con);
         }
         out.sort_unstable_by_key(|(n, _)| *n);
-        out.into_iter().map(|(_, e)| e).collect()
+        (*excl_made, out.into_iter().map(|(_, e)| e).collect())
     }
 
     /// The in-progress entry another backend than `proc` holds unique key lock `key` for:
