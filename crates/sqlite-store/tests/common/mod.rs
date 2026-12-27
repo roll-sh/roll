@@ -32,6 +32,8 @@ pub struct S3 {
     pub failing: AtomicU64,
     /// How long after it stored something the answer comes.
     pub answers: Mutex<Duration>,
+    /// Writes of up to so many bytes to keys with this in them wait until it's gone from here.
+    pub stuck: Mutex<Vec<(&'static str, u64)>>,
     /// Every request whose key has this in it is refused, and does nothing. And how many were.
     pub away: Mutex<Option<&'static str>>,
     pub refused: AtomicU64,
@@ -143,6 +145,9 @@ impl ObjectStore for S3 {
             self.segments.fetch_add(1, Relaxed);
         }
         self.wait(n).await;
+        while self.stuck.lock().iter().any(|of| n <= of.1 && to.as_ref().contains(of.0)) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         self.check(to)?;
         self.there(to)?;
         let r = self.inner.put_opts(to, body, opts).await;
