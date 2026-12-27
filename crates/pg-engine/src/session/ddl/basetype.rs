@@ -106,17 +106,17 @@ impl Ddl<'_, '_> {
 
     /// The function a type support-function option names, with exactly these argument
     /// types (LookupFuncName): (oid, return type oid, volatility).
-    fn type_support_fn(&self, parts: &[String], args: &[u32]) -> Option<(u32, u32, char)> {
-        let name = parts.last()?;
+    fn type_support_fn(&self, parts: &[String], args: &[u32]) -> Result<Option<(u32, u32, char)>> {
+        let Some(name) = parts.last() else { return Ok(None) };
         let schemas: Vec<u32> = match parts {
-            [.., sc, _] => vec![self.cat.schema_by_name(sc)?.oid],
+            [.., sc, _] => vec![self.schema_to_look_in(sc)?],
             _ => self.cat.effective_path(self.search_path()),
         };
         for s in schemas {
             for f in self.cat.functions_named(name).filter(|f| f.schema == s) {
-                let p = super::opclass::proc_info(&self.cat, f.oid)?;
+                let Some(p) = super::opclass::proc_info(&self.cat, f.oid) else { return Ok(None) };
                 if p.args == args {
-                    return Some((f.oid, p.ret, f.volatility));
+                    return Ok(Some((f.oid, p.ret, f.volatility)));
                 }
             }
             if s == crate::catalog::PG_CATALOG_OID
@@ -124,10 +124,10 @@ impl Ddl<'_, '_> {
                     .iter()
                     .find(|p| p.name == name && p.args == args)
             {
-                return Some((p.oid, p.ret, p.volatility));
+                return Ok(Some((p.oid, p.ret, p.volatility)));
             }
         }
-        None
+        Ok(None)
     }
 
     fn no_such_function(&self, parts: &[String], args: &[u32]) -> Error {
@@ -150,8 +150,8 @@ impl Ddl<'_, '_> {
     ) -> Result<u32> {
         let found: Vec<(u32, u32, char)> = sigs
             .iter()
-            .filter_map(|a| self.type_support_fn(parts, a))
-            .collect();
+            .filter_map(|a| self.type_support_fn(parts, a).transpose())
+            .collect::<Result<_>>()?;
         let (oid, rt, vol) = match found.as_slice() {
             [one] => *one,
             [] => return Err(self.no_such_function(parts, sigs[0])),
@@ -214,11 +214,7 @@ impl Ddl<'_, '_> {
             ));
         }
         let parts = names(&s.defnames);
-        let name = crate::catalog::truncate_ident(parts.last().map(String::as_str).unwrap_or(""));
-        let schema = match parts.as_slice() {
-            [.., sc, _] => self.cat.schema_oid(sc)?,
-            _ => self.cat.creation_schema(self.search_path())?,
-        };
+        let (schema, name) = self.creation_target_unchecked(&parts)?;
         let existing = self.cat.type_by_name(Some(schema), &name, &[]);
         let shell = existing.and_then(|o| self.cat.base_types.get(&o).filter(|d| d.is_shell()).cloned());
         let taken = (existing.is_some() && shell.is_none())

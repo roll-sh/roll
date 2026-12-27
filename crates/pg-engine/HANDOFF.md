@@ -50229,3 +50229,21 @@ Each a missed rw-conflict on every run, right on 18.6, found by comparing predic
 The farm has the areas `serializable` (`tools/serializable-stress.py`, real threads) and `orders` (`tools/random-serializable.py`, after rv-a374-2's oracle: random transactions one statement at a time, with savepoints, READ ONLY, DEFERRABLE and two-phase
 commit, and every serial order tried on a model). The second runs 90 seconds in the full suite for each head. On 1e65821db9 it played 108,791 interleavings (sequential, B-tree and hash scans) and found none without a serial order; on a build of 2026-12-25 one in 93 had none. A short form
 with a fixed seed is `random_orders_have_a_serial_one` in tests/serializable.rs. Tests: roll-serializable-ddl, tests/twophase.rs, tests/serializable.rs.
+The farm has an area `serializable` (`tools/serializable-stress.py`). Its shape `orders` is rv-a374-2's check: three transactions interleaved through 12 kinds of reads, and every serial order tried on a model; a short form with a fixed seed is
+`random_orders_have_a_serial_one` in tests/serializable.rs. Tests: roll-serializable-ddl, tests/twophase.rs, tests/serializable.rs.
+
+**USAGE on a schema is asked where a name is looked up** (a369-1u, 2026-12-27). Functions, types, operators and the other objects written with their
+schema ask for USAGE on it, as tables did, also in reg* input and the catalog functions.
+- `names::SearchPath` holds the schemas and who asks. A qualified name is found only through its `namespace` (LookupExplicitNamespace), which asks
+  the current role, live. `Catalog::schema_unchecked` finds a schema for the engine's own names, and where a statement names the schema itself.
+- What was bound before asks nothing: bind it in `Binder::as_bound` or `of_bound`, and look up through `Binder::names_path()`, never
+  `ctx.search_path`. A stored expression the rewriter puts into a user's statement goes through `ast::bound_expr`, a relation by
+  `ast::BOUND_RELATION`. SQL functions' text bodies and PL/pgSQL do ask, as whoever runs them.
+- The path skips schemas its role may not use (`SearchPath::of_role`).
+- Who goes by the last part of a name calls `SearchPath::may_name` first: the compiler doesn't see that a schema was dropped. IF EXISTS skips what
+  isn't there, never a missing right.
+- Stricter than 18.6 on purpose: another role's execution of a prepared statement, or of a PL/pgSQL function run before, looks its names up again.
+- Open, older: EXCLUDE's and ORDER BY USING's operators and several collations go by the last part of their name; COPY TO under row security leaves generated columns out; CREATE SEQUENCE AS takes a domain; a stored
+  COLLATE is shown without its schema (pg_dump), a partition key's inlined function as its body; information_schema shows everybody every table;
+  GRANT ON ALL FUNCTIONS leaves out a range type's constructors; an error in EXECUTE's new plan or a cursor's OPEN has no position.
+Tests: goldens `a369_schema_usage`, `_rules` (what rules mix), `_ddl` (raw text beside stored), `_shown` (definitions a stranger reads), `a369_column_collate`.

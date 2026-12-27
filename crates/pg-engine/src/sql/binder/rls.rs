@@ -128,7 +128,7 @@ impl Binder<'_, '_> {
             .find(own)
             .map(|p| p.select_cols.clone());
         let r = self.apart(Scope { rels: vec![rel] }, |b| {
-            let e = b.in_clause(Clause::Policy, |b| b.bind_expr(&n))?;
+            let e = b.as_bound(|b| b.in_clause(Clause::Policy, |b| b.bind_expr(&n)))?;
             b.coerce_bool(e, "POLICY")
         });
         if let Some(p) = self.perms.rels.iter_mut().find(own) {

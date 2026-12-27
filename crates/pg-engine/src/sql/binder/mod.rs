@@ -833,8 +833,20 @@ pub(crate) enum Transitions {
     Analyzed,
 }
 
+/// How what was bound before looks its names up (`Binder::as_bound`).
+struct BoundNames {
+    path: crate::catalog::names::SearchPath,
+    fmt: crate::types::text::FormatCtx,
+}
+
 pub struct Binder<'b, 'a> {
     pub ctx: &'b ExecCtx<'a>,
+    /// Binding a definition the engine stored (`as_bound`): PostgreSQL reads its parse tree, which names
+    /// objects by oid.
+    bound_before: bool,
+    /// Binding a function's body as it is made: a parse tree's names are asked for now, and not again.
+    pub creating: bool,
+    bound_names: std::cell::OnceCell<Box<BoundNames>>,
     pub cat: Arc<Catalog>,
     pub params: Vec<DataType>,
     unknown_params: Vec<UnknownParam>,
@@ -1146,6 +1158,9 @@ impl<'b, 'a> Binder<'b, 'a> {
         Binder {
             cat,
             ctx,
+            bound_before: false,
+            creating: false,
+            bound_names: std::cell::OnceCell::new(),
             params,
             unknown_params: Vec::new(),
             param_domains: Vec::new(),
@@ -1722,6 +1737,59 @@ impl<'b, 'a> Binder<'b, 'a> {
         }
     }
 
+    /// The path names in what is being bound are looked up through.
+    pub(crate) fn names_path(&self) -> &crate::catalog::names::SearchPath {
+        if self.bound_before { &self.bound_names().path } else { &self.ctx.search_path }
+    }
+
+    /// The path a relation is looked up through.
+    pub(crate) fn relation_path(&self, rv: &pb::RangeVar) -> crate::catalog::names::SearchPath {
+        if rv.catalogname == ast::BOUND_RELATION { self.names_path().as_bound() } else { self.names_path().clone() }
+    }
+
+    /// The names a reg* literal in it is read with.
+    fn literal_fmt(&self) -> &crate::types::text::FormatCtx {
+        if self.bound_before { &self.bound_names().fmt } else { self.ctx.fmt() }
+    }
+
+    fn bound_names(&self) -> &BoundNames {
+        self.bound_names.get_or_init(|| {
+            let mut fmt = self.ctx.fmt().clone();
+            if let Some(n) = fmt.names.as_ref().and_then(|n| n.as_bound()) {
+                fmt.names = Some(n);
+            }
+            Box::new(BoundNames { path: self.ctx.search_path.as_bound(), fmt })
+        })
+    }
+
+    /// Bind a definition the engine stored: a view's query, a default, a check, a policy, an index's
+    /// expression, a BEGIN ATOMIC body. Whoever wrote it had the rights on the schemas it names, and nobody
+    /// is asked again (PostgreSQL stored its parse tree). The text of a
+    /// function it runs is read as the session's role asks again (`bind_user_body`).
+    pub(crate) fn as_bound<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.asking(false, f)
+    }
+
+    fn asking<T>(&mut self, ask: bool, f: impl FnOnce(&mut Self) -> T) -> T {
+        let was = std::mem::replace(&mut self.bound_before, !ask);
+        let r = f(self);
+        self.bound_before = was;
+        r
+    }
+
+    /// A binder of definitions the engine stored alone (`as_bound`).
+    pub fn of_bound(ctx: &'b ExecCtx<'a>, params: Vec<DataType>) -> Self {
+        let mut b = Binder::new(ctx, params);
+        b.bound_before = true;
+        b
+    }
+
+    /// The statement's names were looked up when it was prepared, and nothing changed since but the role:
+    /// plancache keeps its parse tree, and the names aren't asked for again.
+    pub fn names_known(&mut self) {
+        self.bound_before = true;
+    }
+
     /// Bind a scalar expression with no FROM (defaults, CALL arguments).
     pub fn bind_scalar(&mut self, n: &pb::Node, clause: Clause) -> Result<Expr> {
         self.in_clause(clause, |b| b.bind_expr(n))
@@ -1736,7 +1804,7 @@ impl<'b, 'a> Binder<'b, 'a> {
         for (i, c) in t.columns.iter().enumerate() {
             if let (true, false, Some(sql)) = (c.virtual_gen, c.dropped, &c.generated) {
                 let n = ast::parse_expr(sql)?;
-                let e = self.bind_over_table(t, &n, Clause::Generated)?;
+                let e = self.as_bound(|b| b.bind_over_table(t, &n, Clause::Generated))?;
                 let e = self.coerce_assign(e, &c.ty, &c.name)?;
                 // The column reads with its own collation, whatever the expression derives.
                 rel.cols[i].expr = match &c.collation {
@@ -1913,7 +1981,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             && let Expr::Const(v, _) = &e
             && !v.is_null()
             && let Some(class) = reg_class_of(to)
-            && let Ok(Value::Oid(oid)) = cast_value(v.clone(), &from, to, self.ctx.fmt(), true)
+            && let Ok(Value::Oid(oid)) = cast_value(v.clone(), &from, to, self.literal_fmt(), true)
             && if class == crate::catalog::depend::TYPE {
                 self.cat.user_type_name(oid).is_some()
             } else {
@@ -1994,7 +2062,7 @@ impl<'b, 'a> Binder<'b, 'a> {
                             }
                             _ => to.without_typmod(),
                         };
-                        let v = parse_value_ex(&s, &base, self.ctx.fmt(), explicit)
+                        let v = parse_value_ex(&s, &base, self.literal_fmt(), explicit)
                             .map_err(|e| ast::with_pos(e, loc))?;
                         // A range over a domain: its bounds went through the domain's input.
                         if let (DataType::Range(rt), Value::Range(r)) = (&base, &v)
@@ -2637,7 +2705,7 @@ impl<'b, 'a> Binder<'b, 'a> {
         Some(
             args.iter()
                 .zip(&doms)
-                .map(|(a, d)| self.cat.format_type(&a.ty().without_typmod(), *d, &self.ctx.search_path))
+                .map(|(a, d)| self.cat.format_type(&a.ty().without_typmod(), *d, self.names_path()))
                 .collect(),
         )
     }
@@ -2966,7 +3034,9 @@ impl<'b, 'a> Binder<'b, 'a> {
         if let Expr::Const(v, _) = &e
             && !self.deparse
         {
-            let v = match cast_value(v.clone(), &from, &to, self.ctx.fmt(), explicit) {
+            // (Only a literal is part of the parse tree: a typed value's cast runs when the statement does.)
+            let fmt = if matches!(from, DataType::Unknown) { self.literal_fmt() } else { self.ctx.fmt() };
+            let v = match cast_value(v.clone(), &from, &to, fmt, explicit) {
                 Ok(v) => v,
                 // A literal takes its type now (coerce_type: the parser runs the type's input
                 // function); the rest (a length coercion, a cast function) is folded when
@@ -2982,7 +3052,7 @@ impl<'b, 'a> Binder<'b, 'a> {
                     if base == to {
                         return Err(err);
                     }
-                    let v = cast_value(v.clone(), &from, &base, self.ctx.fmt(), explicit)?;
+                    let v = cast_value(v.clone(), &from, &base, self.literal_fmt(), explicit)?;
                     let cast = Expr::Cast(Box::new(Expr::Const(v, base.clone())), base, to, explicit);
                     self.fold_failed(&cast, err)?;
                     return Ok(cast);
@@ -3161,7 +3231,7 @@ impl<'b, 'a> Binder<'b, 'a> {
         }
         // (format_type_be: without typmods.)
         let shown = |b: &Self, t: &DataType, d: Option<u32>| match d {
-            Some(d) => b.cat.format_type(t, Some(d), &b.ctx.search_path),
+            Some(d) => b.cat.format_type(t, Some(d), b.names_path()),
             None => t.without_typmod().display(),
         };
         let to_shown = shown(self, to, to_domain);

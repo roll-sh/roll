@@ -487,7 +487,7 @@ fn returning_reads_old_new(n: &Node) -> bool {
 /// RETURNING old / new can read them. False when the action has no relation we know.
 fn returning_with_old_new(
     cat: &crate::catalog::Catalog,
-    path: &[String],
+    path: &crate::catalog::names::SearchPath,
     n: &mut Node,
 ) -> bool {
     let (rv, rc) = match n.node.as_mut() {
@@ -563,10 +563,10 @@ const RULE_NEW: &str = "*NEW ROW*";
 pub(crate) fn rule_relation(
     cat: &crate::catalog::Catalog,
     rv: &pb::RangeVar,
-    path: &[String],
+    path: &crate::catalog::names::SearchPath,
 ) -> Option<(u32, Arc<Table>, u32, bool)> {
     let schema = (!rv.schemaname.is_empty()).then_some(rv.schemaname.as_str());
-    match cat.find(schema, &rv.relname, path)? {
+    match cat.find(schema, &rv.relname, path).ok()?? {
         Relation::Table(t) => Some((t.oid, t.clone(), t.owner, false)),
         Relation::View(v) if !v.materialized => Some((v.oid, v.as_table(), v.owner, true)),
         _ => None,
@@ -742,7 +742,7 @@ impl Binder<'_, '_> {
         }
         if let Some(NodeEnum::MergeStmt(s)) = inner(n) {
             if let Some(rv) = s.relation.as_ref()
-                && let Some((oid, ..)) = rule_relation(&self.cat, rv, &self.ctx.search_path)
+                && let Some((oid, ..)) = rule_relation(&self.cat, rv, &self.relation_path(rv))
             {
                 // The relation, or the view an updatable view is written through, with rules.
                 let with_rules = match firing_rules(&self.cat, self.ctx, oid, None).is_empty() {
@@ -764,7 +764,7 @@ impl Binder<'_, '_> {
             return Ok(None);
         };
         let Some((oid, table, owner, is_view)) =
-            rule_relation(&self.cat, tg.rv, &self.ctx.search_path)
+            rule_relation(&self.cat, tg.rv, &self.relation_path(tg.rv))
         else {
             return Ok(None);
         };
@@ -921,7 +921,7 @@ impl Binder<'_, '_> {
                     // The statement's RETURNING old / new: the action's over its own rows.
                     let split = map_ret
                         && returning_reads_old_new(n)
-                        && returning_with_old_new(&self.cat, &self.ctx.search_path, &mut node);
+                        && returning_with_old_new(&self.cat, &self.names_path().as_bound(), &mut node);
                     if let Some(v) = values_as_select(&node) {
                         node = v;
                     }
@@ -1162,6 +1162,7 @@ impl Binder<'_, '_> {
                 Some(&ast::shown_alias(from).unwrap_or_else(|| from.relname.clone())),
             )),
             location: as_role,
+            catalogname: ast::BOUND_RELATION.into(),
             ..Default::default()
         };
         let failed = std::cell::RefCell::new(None);
@@ -1181,7 +1182,7 @@ impl Binder<'_, '_> {
                 None => iv_live.iter().find(|c| *c == name).cloned(),
             }));
             ast::each_sublink(&mut w, as_role);
-            w
+            ast::bound_expr(w)
         });
         let and = |a: Option<Box<Node>>, b: Option<Node>| -> Option<Box<Node>> {
             match (a, b) {
@@ -1534,18 +1535,18 @@ impl Binder<'_, '_> {
         let mut lvl = Level::new();
         lvl.barrier = true;
         self.levels.push(lvl);
-        let r = (|| -> Result<Vec<Piece>> {
-            if let Some(ps) = self.rewrite(node, src)? {
+        let r = self.as_bound(|b| -> Result<Vec<Piece>> {
+            if let Some(ps) = b.rewrite(node, src)? {
                 return Ok(ps);
             }
-            let (plan, cols) = self.bind_plain(node)?;
+            let (plan, cols) = b.bind_plain(node)?;
             Ok(vec![Piece {
                 plan,
                 cols,
                 src,
                 cmd: command(node),
             }])
-        })();
+        });
         self.levels.pop();
         self.check_as = saved_as;
         self.written_through = saved_through;
@@ -1732,7 +1733,9 @@ impl Binder<'_, '_> {
         self.levels.push(lvl);
         let saved_reach = self.leave_statement();
         let r = (|| {
-            let e = self.in_clause(Clause::Where, |b| b.bind_expr(n))?;
+            // (A rule's that is made is the statement's own text yet.)
+            let bind = |b: &mut Self| b.in_clause(Clause::Where, |b| b.bind_expr(n));
+            let e = if owner.is_some() { self.as_bound(bind) } else { bind(self) }?;
             self.coerce_bool(e, "WHERE")
         })();
         self.back_in_statement(saved_reach);
@@ -1834,7 +1837,7 @@ impl Binder<'_, '_> {
                         continue;
                     };
                     let Ok(g) = ast::parse_expr(sql) else { continue };
-                    let Ok(e) = self.unrecorded(|b| b.bind_over_table(&t, &g, Clause::Generated)) else {
+                    let Ok(e) = self.unrecorded(|b| b.as_bound(|b| b.bind_over_table(&t, &g, Clause::Generated))) else {
                         continue;
                     };
                     let Ok(e) = self.coerce_assign(e, &tc.ty, &tc.name) else {
@@ -1849,11 +1852,8 @@ impl Binder<'_, '_> {
                         new[k] = e;
                     }
                 }
-                let pred = self.bind_over_rels(
-                    vec![expr_rel("old", rel, old), expr_rel("new", rel, new)],
-                    &n,
-                    Some(owner),
-                )?;
+                let rels = vec![expr_rel("old", rel, old), expr_rel("new", rel, new)];
+                let pred = self.bind_over_rels(rels, &n, Some(owner))?;
                 let src = (*up.source).clone();
                 up.source = Arc::new(super::optimize::add_filter(
                     &self.cat,
@@ -1995,7 +1995,7 @@ impl Binder<'_, '_> {
                 let Ok(n) = ast::parse_expr(sql) else {
                     continue;
                 };
-                let Ok(e) = self.unrecorded(|b| b.bind_over_table(&t, &n, Clause::Generated)) else {
+                let Ok(e) = self.unrecorded(|b| b.as_bound(|b| b.bind_over_table(&t, &n, Clause::Generated))) else {
                     continue;
                 };
                 let Ok(e) = self.coerce_assign(e, &c.ty, &c.name) else {
@@ -2341,7 +2341,7 @@ fn written_under(b: &Binder, oid: u32) -> Option<u32> {
     let v = b.cat.views.get(&oid)?;
     let Some(NodeEnum::SelectStmt(q)) = ast::parse_stmt(&v.query).ok()?.node else { return None };
     let Some(NodeEnum::RangeVar(rv)) = q.from_clause.first().and_then(inner) else { return None };
-    rule_relation(&b.cat, rv, &b.ctx.search_path).map(|r| r.0)
+    rule_relation(&b.cat, rv, &b.names_path().as_bound()).map(|r| r.0)
 }
 
 /// Whether the relations under view `oid` come back to one of them.

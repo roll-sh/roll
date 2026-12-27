@@ -426,6 +426,20 @@ fn fix_xmlparse(tree: &Node, sql: String) -> String {
     out
 }
 
+/// `n`, a stored definition's expression, put into a statement a user wrote (a view column's default, a
+/// view's WHERE): its names are read as bound before (`Binder::as_bound`), the statement's own as its
+/// role asks. The node is one the grammar never makes. (A constant names nothing.)
+pub fn bound_expr(n: Node) -> Node {
+    if matches!(inner(&n), Some(NodeEnum::AConst(_)) | None) {
+        return n;
+    }
+    mk(NodeEnum::RelabelType(Box::new(pb::RelabelType { arg: Some(Box::new(n)), ..Default::default() })))
+}
+
+/// The catalog name of a RangeVar the engine puts into a user's statement for a relation it knows: likewise
+/// read as bound before. (No name in SQL holds a NUL.)
+pub const BOUND_RELATION: &str = "\0bound";
+
 /// `cached_parse` tags of the stored texts (`stored_parse`, whose errors read differently
 /// from `sql::parse`'s): apart from every parser option bit.
 const STORED_EXPR: i32 = -1;
@@ -744,6 +758,8 @@ impl ColumnRefs<'_> {
             NodeEnum::GroupingSet(g) => self.list(&mut g.content),
             NodeEnum::GroupingFunc(g) => self.list(&mut g.args),
             NodeEnum::TypeCast(t) => self.opt(t.arg.as_deref_mut()),
+            // (`bound_expr`'s, of a view below.)
+            NodeEnum::RelabelType(r) => self.opt(r.arg.as_deref_mut()),
             NodeEnum::CollateClause(c) => self.opt(c.arg.as_deref_mut()),
             NodeEnum::NullTest(t) => self.opt(t.arg.as_deref_mut()),
             NodeEnum::BooleanTest(t) => self.opt(t.arg.as_deref_mut()),

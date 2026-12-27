@@ -990,7 +990,7 @@ fn names_pg_class(ctx: &crate::exec::ExecCtx, rv: &pb::RangeVar) -> bool {
     };
     let cat = ctx.catalog();
     let schema = (!rv.schemaname.is_empty()).then_some(rv.schemaname.as_str());
-    match cat.find(schema, &rv.relname, &ctx.search_path) {
+    match cat.find(schema, &rv.relname, &ctx.search_path.as_bound()).ok().flatten() {
         Some(crate::catalog::Relation::View(v)) if !v.materialized => {
             let Ok(stmts) = crate::sql::parse::parse(&v.query) else {
                 return false;

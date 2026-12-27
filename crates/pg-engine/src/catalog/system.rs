@@ -6374,7 +6374,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
         PgViews => {
             // Postgres's own views (in schemas still there).
             for d in system_view_defs() {
-                if cat.schema_by_name(&d.schema).is_none() {
+                if cat.schema_unchecked(&d.schema).is_none() {
                     continue;
                 }
                 out.push(vec![

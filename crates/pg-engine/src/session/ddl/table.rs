@@ -630,6 +630,8 @@ impl Ddl<'_, '_> {
         } else {
             Some(self.inherit_from(&mut t, &parents)?)
         };
+        // (Defaults are cooked once every column exists, with positions: ADD COLUMN's have none.)
+        let outer_defaults = self.defer_defaults.replace(Vec::new());
         if bound.is_some() {
             // A partition's identity columns share their partitioned table's sequence.
             share_identity(&parents[0], &mut t);
@@ -687,7 +689,6 @@ impl Ddl<'_, '_> {
             }
         }
         let outer_deferred = self.defer_generated.replace(Vec::new());
-        let outer_defaults = self.defer_defaults.replace(Vec::new());
         // Table constraints, with where they come among the columns' own: transformed once
         // every column is known (transformCreateStmt only collects them), so a key may name
         // a column defined after it.
@@ -1066,37 +1067,8 @@ impl Ddl<'_, '_> {
             }
             col.compression = compression_method(&cd.compression)?;
         }
-        if let Some(cc) = &cd.coll_clause {
-            let cn = names(&cc.collname);
-            if crate::types::collation::resolve(&self.cat, self.search_path(), &cn).is_none() {
-                return Err(with_pos(
-                    Error::new(
-                        code::UNDEFINED_OBJECT,
-                        format!(
-                            "collation \"{}\" for encoding \"UTF8\" does not exist",
-                            cn.join(".")
-                        ),
-                    ),
-                    cc.location,
-                ));
-            }
-            if !ty.collatable() {
-                return Err(with_pos(
-                    Error::new(
-                        code::DATATYPE_MISMATCH,
-                        format!("collations are not supported by type {}", ty.display()),
-                    ),
-                    cc.location,
-                ));
-            }
-            col.collation = cn.last().cloned();
-        } else if let Some(dc) = col
-            .domain
-            .and_then(|d| self.cat.domains.get(&d))
-            .and_then(|d| d.collation.clone())
-        {
-            // A domain column takes the domain's collation.
-            col.collation = Some(dc);
+        if let Some(c) = self.column_collation(cd, &ty, col.domain)? {
+            col.collation = Some(c);
         }
         if serial.is_some() {
             let seq = self.owned_sequence(t, &colname, idx, &ty, &[])?;
@@ -1148,19 +1120,19 @@ impl Ddl<'_, '_> {
                     });
                 }
                 C::ConstrDefault => {
-                    if col.default.is_some() && serial.is_some() {
-                        return Err(Error::new(
-                            code::SYNTAX_ERROR,
-                            format!(
-                                "multiple default values specified for column \"{colname}\" of table \"{}\"",
-                                t.name
-                            ),
-                        ));
+                    if saw_default || col.default.is_some() && serial.is_some() {
+                        let msg = format!(
+                            "multiple default values specified for column \"{colname}\" of table \"{}\"",
+                            t.name
+                        );
+                        // (Serial's own default comes last, without a place in the statement.)
+                        return Err(with_pos(Error::new(code::SYNTAX_ERROR, msg), if saw_default { c.location } else { -1 }));
                     }
                     let e = c.raw_expr.as_deref().unwrap();
                     match &mut self.defer_defaults {
                         Some(v) => v.push((colname.clone(), e.clone(), ty.clone())),
-                        None => self.check_default(e, &ty, col.domain, &colname)?,
+                        // (ADD COLUMN: cooked without the statement's text.)
+                        None => self.check_default(e, &ty, col.domain, &colname).map_err(Error::without_position)?,
                     }
                     // (AddRelationNewConstraints: a NULL constant isn't stored, as the
                     // column's default is NULL anyway; over a domain it is a CoerceToDomain.)
@@ -1400,21 +1372,7 @@ impl Ddl<'_, '_> {
         b.cat = cat;
         // cookDefault doesn't simplify the expression: what fails folding fails when used.
         b.unplanned = true;
-        let ex = b.bind_scalar(e, Clause::Default).map_err(|err| {
-            // (A relation name's input — 'x'::regclass — fails as itself.)
-            if err.code == code::UNDEFINED_COLUMN
-                || err.code == code::UNDEFINED_TABLE && !err.message.starts_with("relation \"")
-            {
-                let mut e = Error::new(
-                    code::FEATURE_NOT_SUPPORTED,
-                    "cannot use column reference in DEFAULT expression",
-                );
-                e.position = err.position;
-                e
-            } else {
-                err
-            }
-        })?;
+        let ex = b.bind_scalar(e, Clause::Default).map_err(default_error)?;
         b.coerce_default(ex, ty, domain, colname)?;
         Ok(())
     }
@@ -1482,7 +1440,8 @@ impl Ddl<'_, '_> {
         let mut b = crate::sql::binder::Binder::new(&nctx, self.params.clone());
         b.cat = cat;
         let ta = Arc::new(t.clone());
-        let e = b.bind_over_table(&ta, n, Clause::Generated).map_err(|e| {
+        let bind = |b: &mut crate::sql::binder::Binder<'_, '_>| b.bind_over_table(&ta, n, Clause::Generated);
+        let e = if raw.is_none() { b.as_bound(bind) } else { bind(&mut b) }.map_err(|e| {
             if raw.is_none() {
                 e.without_position()
             } else {
@@ -1835,7 +1794,9 @@ impl Ddl<'_, '_> {
                         continue;
                     };
                     elems.push(elem.clone());
-                    ops.push(names(&op.items).last().cloned().unwrap_or_default());
+                    let op = names(&op.items);
+                    self.search_path().may_name(&self.cat, &op)?;
+                    ops.push(op.last().cloned().unwrap_or_default());
                 }
                 Pending::Exclusion(Box::new(PendingExclusion {
                     name: conname,
@@ -2344,8 +2305,9 @@ impl Ddl<'_, '_> {
                     };
                     // Only CREATE TABLE's errors point into the statement (ALTER TABLE's
                     // carry no position).
+                    let written = raw.is_some();
                     let raw = raw.filter(|_| !existing);
-                    let bound = self.bind_check_raw(&t, &expr, raw.as_deref())?;
+                    let bound = self.bind_check_raw(&t, &expr, raw.as_deref(), written)?;
                     if existing && !not_valid && enforced {
                         self.validate_check(&t, &name, &bound)?;
                     }
@@ -2983,12 +2945,13 @@ impl Ddl<'_, '_> {
     }
 
     pub(super) fn bind_check(&self, t: &Table, sql: &str) -> Result<Expr> {
-        self.bind_check_raw(t, sql, None)
+        self.bind_check_raw(t, sql, None, false)
     }
 
     /// `bind_check`, binding `raw` (the expression as written) when there is one; errors in
-    /// the stored text carry no position.
-    pub(super) fn bind_check_raw(&self, t: &Table, sql: &str, raw: Option<&pb::Node>) -> Result<Expr> {
+    /// the stored text carry no position. `written`: by the statement being run, raw or not, whose role has to have
+    /// the right to look its names up.
+    pub(super) fn bind_check_raw(&self, t: &Table, sql: &str, raw: Option<&pb::Node>, written: bool) -> Result<Expr> {
         let parsed;
         let n = match raw {
             Some(n) => n,
@@ -3002,8 +2965,9 @@ impl Ddl<'_, '_> {
         // PL/pgSQL calls run only when a statement checks it.)
         b.skip_procs = raw.is_some();
         let ta = Arc::new(t.clone());
-        let e = b
-            .bind_over_table(&ta, n, Clause::Check)
+        let bind = |b: &mut crate::sql::binder::Binder<'_, '_>| b.bind_over_table(&ta, n, Clause::Check);
+        // (A stored one was the role's to write when it was made.)
+        let e = if written { bind(&mut b) } else { b.as_bound(bind) }
             .map_err(|e| if raw.is_none() { e.without_position() } else { e })?;
         let mut sub = false;
         e.walk(&mut |x| {
@@ -3080,7 +3044,7 @@ impl Ddl<'_, '_> {
         // The referenced table may be the one being defined.
         let parent: Table = if f.ref_rv.relname == t.name
             && (f.ref_rv.schemaname.is_empty()
-                || self.cat.schema_oid(&f.ref_rv.schemaname).ok() == Some(t.schema))
+                || self.schema_named(&f.ref_rv.schemaname).ok() == Some(t.schema))
         {
             t.clone()
         } else {
@@ -5785,7 +5749,7 @@ impl Ddl<'_, '_> {
                 let Some(NodeEnum::TypeName(tn)) = cmd.def.as_deref().and_then(inner) else {
                     return Ok(t);
                 };
-                let comp = self.typed_table_type(tn)?;
+                let comp = self.typed_table_type(tn).map_err(Error::without_position)?;
                 if !t.inherits.is_empty() {
                     return Err(Error::new(code::WRONG_OBJECT_TYPE, "typed tables cannot inherit"));
                 }
@@ -6483,7 +6447,7 @@ impl Ddl<'_, '_> {
                     let e = cmd.def.as_deref().unwrap();
                     let old = t.clone();
                     t.columns[idx].generated = Some(ast::deparse_expr(e)?);
-                    self.check_generated(&t, idx, &ast::deparse_expr(e)?, None)?;
+                    self.check_generated(&t, idx, &ast::deparse_expr(e)?, Some(e)).map_err(|e| e.without_position())?;
                     t.columns[idx].def_oid = self.cat.alloc_oid();
                     if !t.columns[idx].virtual_gen {
                         // A rewrite can't convert rows stored in other tables' columns.
@@ -7186,37 +7150,7 @@ impl Ddl<'_, '_> {
         let tn = cd.type_name.as_ref().unwrap();
         let (ty, domain) = resolve_type_name(&self.cat, self.search_path(), tn)?;
         check_not_self_member(&t, &ty)?;
-        // The column's collation: COLLATE's, else the new type's (GetColumnDefCollation).
-        let collation = match &cd.coll_clause {
-            Some(cc) => {
-                let cn = names(&cc.collname);
-                if crate::types::collation::resolve(&self.cat, self.search_path(), &cn).is_none() {
-                    return Err(with_pos(
-                        Error::new(
-                            code::UNDEFINED_OBJECT,
-                            format!(
-                                "collation \"{}\" for encoding \"UTF8\" does not exist",
-                                cn.join(".")
-                            ),
-                        ),
-                        cc.location,
-                    ));
-                }
-                if !ty.collatable() {
-                    return Err(with_pos(
-                        Error::new(
-                            code::DATATYPE_MISMATCH,
-                            format!("collations are not supported by type {}", ty.display()),
-                        ),
-                        cc.location,
-                    ));
-                }
-                cn.last().cloned()
-            }
-            None => domain
-                .and_then(|d| self.cat.domains.get(&d))
-                .and_then(|d| d.collation.clone()),
-        };
+        let collation = self.column_collation(cd, &ty, domain)?;
         let old = t.clone();
         let from = t.columns[idx].ty.clone();
         let colname = t.columns[idx].name.clone();
@@ -7355,7 +7289,7 @@ impl Ddl<'_, '_> {
             let node = ast::parse_expr(sql).ok()?;
             let mut b = d.binder();
             b.deparse = true;
-            let e = b.bind_over_table(&ot, &node, Clause::Check).ok()?;
+            let e = b.as_bound(|b| b.bind_over_table(&ot, &node, Clause::Check)).ok()?;
             if !e.columns().contains(&idx) {
                 return None;
             }
@@ -7426,7 +7360,7 @@ impl Ddl<'_, '_> {
             let d = crate::catalog::system::shown_default(self.ctx, &Arc::new(old.clone()), &d, &from);
             t.columns[idx].default = Some(d.clone());
             let n = ast::parse_expr(&d)?;
-            let e = b.bind_scalar(&n, Clause::Default)?;
+            let e = b.as_bound(|b| b.bind_scalar(&n, Clause::Default))?;
             b.coerce_assign(e, &ty, &colname).map_err(|_| {
                 Error::new(
                     code::DATATYPE_MISMATCH,
@@ -7820,7 +7754,7 @@ impl Ddl<'_, '_> {
         let schema = self.cat.toast_schema(t);
         let schema_name = self.cat.schema_name(schema).to_string();
         if self.cat.name_taken(schema, newname)
-            || self.cat.find_toast(Some(&schema_name), newname, &[]).is_some()
+            || self.cat.find_toast(Some(&schema_name), newname, &self.search_path().as_bound())?.is_some()
         {
             return Err(Error::new(
                 code::DUPLICATE_TABLE,
@@ -7869,7 +7803,7 @@ impl Ddl<'_, '_> {
                 };
                 let Some(rel) = self.open_locked(rv, mode, check)? else {
                     if let Some((t, index)) =
-                        self.cat.find_toast(Self::rv_schema(rv), &rv.relname, self.search_path())
+                        self.cat.find_toast(Self::rv_schema(rv), &rv.relname, self.search_path())?
                     {
                         return self.rename_toast(kind, &t, index, &rv.relname, &newname);
                     }
@@ -8231,13 +8165,13 @@ impl Ddl<'_, '_> {
                 Ok(may.done("ALTER TABLE"))
             }
             O::ObjectSchema => {
-                let Some(sc) = self.cat.schema_by_name(&s.subname).cloned() else {
+                let Some(sc) = self.cat.schema_unchecked(&s.subname).cloned() else {
                     return Err(Error::new(
                         code::UNDEFINED_SCHEMA,
                         format!("schema \"{}\" does not exist", s.subname),
                     ));
                 };
-                if self.cat.schema_by_name(&newname).is_some() {
+                if self.cat.schema_unchecked(&newname).is_some() {
                     return Err(Error::new(
                         code::DUPLICATE_SCHEMA,
                         format!("schema \"{newname}\" already exists"),
@@ -8264,7 +8198,7 @@ impl Ddl<'_, '_> {
                 };
                 let tname = parts.last().cloned().unwrap_or_default();
                 let schema = if parts.len() > 1 {
-                    Some(self.cat.schema_oid(&parts[parts.len() - 2])?)
+                    Some(self.schema_to_look_in(&parts[parts.len() - 2])?)
                 } else {
                     None
                 };
@@ -8716,7 +8650,7 @@ impl Ddl<'_, '_> {
                 };
                 let tname = parts.last().cloned().unwrap_or_default();
                 let schema = if parts.len() > 1 {
-                    Some(self.cat.schema_oid(&parts[parts.len() - 2])?)
+                    Some(self.schema_to_look_in(&parts[parts.len() - 2])?)
                 } else {
                     None
                 };
@@ -8799,7 +8733,7 @@ impl Ddl<'_, '_> {
             } else {
                 vec![t.oid]
             };
-            let my_temp = self.cat.schema_by_name("pg_temp").map(|s| s.oid);
+            let my_temp = self.cat.schema_unchecked("pg_temp").map(|s| s.oid);
             for oid in all {
                 let Some(t) = self.cat.table(oid).cloned() else {
                     continue;
@@ -9303,11 +9237,8 @@ impl Ddl<'_, '_> {
         let parts = names(&fc.funcname);
         let fname = parts.last().cloned().unwrap_or_default();
         let schemas: Vec<u32> = match parts.as_slice() {
-            [.., sc, _] => self
-                .cat
-                .schema_by_name(sc)
-                .map(|s| vec![s.oid])
-                .unwrap_or_default(),
+            // (Whether the name may be looked up is known by now: the call was bound.)
+            [.., sc, _] => self.cat.schema_unchecked(sc).map(|s| vec![s.oid]).unwrap_or_default(),
             _ => self.cat.effective_path(self.search_path()),
         };
         let n = if fc.agg_star { 0 } else { fc.args.len() };
@@ -9574,7 +9505,7 @@ impl Ddl<'_, '_> {
             if recurse && recurses {
                 self.lock_inheritors(t.oid, level)?;
                 // (CheckAlterTableIsSafe of each.)
-                let mine = self.cat.schema_by_name("pg_temp").map(|s| s.oid);
+                let mine = self.cat.schema_unchecked("pg_temp").map(|s| s.oid);
                 let theirs = |c: &u32| self.cat.table(*c).is_some_and(|c| c.temporary && Some(c.schema) != mine);
                 if self.cat.inheritors(t.oid).iter().skip(1).any(theirs) {
                     return Err(Error::new(
@@ -10217,7 +10148,7 @@ impl Ddl<'_, '_> {
         spc: Option<u32>,
     ) -> Result<Option<String>> {
         let schema = Self::rv_schema(rv);
-        let Some((t, index)) = self.cat.find_toast(schema, &rv.relname, self.search_path()) else {
+        let Some((t, index)) = self.cat.find_toast(schema, &rv.relname, self.search_path())? else {
             return Ok(None);
         };
         if index_stmt && !index {
@@ -10270,7 +10201,7 @@ impl Ddl<'_, '_> {
         self.refresh_catalog()?;
         let still = self
             .cat
-            .find_toast(schema, &rv.relname, self.search_path())
+            .find_toast(schema, &rv.relname, self.search_path())?
             .is_some_and(|(t2, ix)| t2.toast == toast && ix == index);
         if !still {
             return Err(crate::catalog::no_such_relation(schema, &rv.relname));
@@ -10670,7 +10601,7 @@ impl Ddl<'_, '_> {
                     }
                 }
                 let schema = if K::try_from(s.kind) == Ok(K::ReindexObjectSchema) {
-                    match self.cat.schema_by_name(&s.name).cloned() {
+                    match self.cat.schema_unchecked(&s.name).cloned() {
                         Some(sc) => {
                             if !self.cat.has_privs_of_role(
                                 self.me(),
@@ -10916,7 +10847,7 @@ fn system_relation(cat: &Catalog, rv: &pb::RangeVar) -> Option<(u32, u8)> {
     let ns = if rv.schemaname.is_empty() {
         crate::catalog::PG_CATALOG_OID
     } else {
-        cat.schema_by_name(&rv.schemaname)?.oid
+        cat.schema_unchecked(&rv.schemaname)?.oid
     };
     rows(system::SysTable::PgClass)
         .iter()
@@ -12281,6 +12212,17 @@ fn fk_types_compatible(a: &DataType, b: &DataType) -> bool {
         // Else an implicit cast from the referencing type to the key's type does
         // (with the key's own equality).
         || crate::sql::func::can_coerce(a, b)
+}
+
+/// A name a DEFAULT doesn't find is taken for a column reference, which it can't have.
+pub(super) fn default_error(err: Error) -> Error {
+    // (A relation name's input — 'x'::regclass — fails as itself.)
+    if err.code != code::UNDEFINED_COLUMN && (err.code != code::UNDEFINED_TABLE || err.message.starts_with("relation \"")) {
+        return err;
+    }
+    let mut e = Error::new(code::FEATURE_NOT_SUPPORTED, "cannot use column reference in DEFAULT expression");
+    e.position = err.position;
+    e
 }
 
 /// A bare NULL default of a column with a type modifier as Postgres stores it: the NULL cast

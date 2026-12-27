@@ -629,10 +629,10 @@ impl Catalog {
 
     /// The schema a qualified name's schema part names (None: unqualified), and the bare
     /// name; `missing` says the schema doesn't exist.
-    fn split_name<'n>(&self, parts: &'n [String]) -> Result<(Option<Option<u32>>, &'n str)> {
+    fn split_name<'n>(&self, parts: &'n [String], path: &super::names::SearchPath) -> Result<(Option<Option<u32>>, &'n str)> {
         match parts {
             [n] => Ok((None, n.as_str())),
-            [s, n] | [_, s, n] => Ok((Some(self.schema_by_name(s).map(|x| x.oid)), n.as_str())),
+            [s, n] | [_, s, n] => Ok((Some(path.namespace(self, s)?), n.as_str())),
             _ => Err(Error::new(
                 code::SYNTAX_ERROR,
                 format!(
@@ -650,9 +650,9 @@ impl Catalog {
         &self,
         am: u32,
         parts: &[String],
-        search_path: &[String],
+        search_path: &super::names::SearchPath,
     ) -> Result<Option<FamilyInfo>> {
-        let (schema, name) = self.split_name(parts)?;
+        let (schema, name) = self.split_name(parts, search_path)?;
         let all = self.opfamilies_all();
         let find = |s: u32| {
             all.iter()
@@ -677,9 +677,9 @@ impl Catalog {
         &self,
         am: u32,
         parts: &[String],
-        search_path: &[String],
+        search_path: &super::names::SearchPath,
     ) -> Result<Option<ClassInfo>> {
-        let (schema, name) = self.split_name(parts)?;
+        let (schema, name) = self.split_name(parts, search_path)?;
         let all = self.opclasses_all();
         let find = |s: u32| {
             all.iter()
@@ -877,8 +877,8 @@ impl Catalog {
     }
 
     /// FindConversionByName.
-    pub fn find_conversion(&self, parts: &[String], search_path: &[String]) -> Result<Option<Conversion>> {
-        let (schema, name) = self.split_name(parts)?;
+    pub fn find_conversion(&self, parts: &[String], search_path: &super::names::SearchPath) -> Result<Option<Conversion>> {
+        let (schema, name) = self.split_name(parts, search_path)?;
         let all = self.conversions_all();
         let find = |s: u32| all.iter().find(|c| c.schema == s && c.name == name).cloned();
         match schema {
