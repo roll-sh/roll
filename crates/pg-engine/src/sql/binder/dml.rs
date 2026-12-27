@@ -203,7 +203,14 @@ impl Binder<'_, '_> {
                     .columns
                     .iter()
                     .zip(&keys)
-                    .map(|(c, k)| crate::catalog::partition::comparator(self.cat.index_made_order(c, &k.ty())?))
+                    .map(|(c, k)| match self.cat.index_made_order(c, &k.ty()) {
+                        // (Under the index column's collation.)
+                        Some(f) => match c.collation.clone().or_else(|| expr_collation(t, k)).filter(|n| k.ty().collatable() && n != "default") {
+                            Some(n) => crate::catalog::partition::comparator_under(f, &n, 0),
+                            None => crate::catalog::partition::comparator(f),
+                        },
+                        None => None,
+                    })
                     .collect();
                 by.iter().any(Option::is_some).then(|| by.into())
             } else {

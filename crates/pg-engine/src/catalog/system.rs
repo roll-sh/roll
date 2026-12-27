@@ -810,7 +810,10 @@ pub fn partition_bound_tree(cat: &Catalog, oid: u32) -> Option<String> {
         match &k.collation {
             _ if type_collation(&k.ty) == 0 => 0,
             Some(n) => collation_oid_in(cat, n).unwrap_or(0),
-            None => k.col.map_or_else(|| type_collation(&k.ty), |c| column_collation_in(cat, &parent.columns[c])),
+            None => match k.col {
+                Some(c) => column_collation_in(cat, &parent.columns[c]),
+                None => collation_oid_in(cat, &super::partition::key_collation(parent, k)).unwrap_or(0),
+            },
         }
     };
     let enum_oid = |ty: u32, label: &str| {
@@ -5451,10 +5454,10 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                                 o(match &k.collation {
                                     _ if type_collation(&k.ty) == 0 => 0,
                                     Some(n) => collation_oid_in(cat, n).unwrap_or(0),
-                                    None => k.col.map_or_else(
-                                        || type_collation(&k.ty),
-                                        |i| column_collation_in(cat, &t.columns[i]),
-                                    ),
+                                    None => match k.col {
+                                        Some(i) => column_collation_in(cat, &t.columns[i]),
+                                        None => collation_oid_in(cat, &super::partition::key_collation(t, k)).unwrap_or(0),
+                                    },
                                 })
                             })
                             .collect(),

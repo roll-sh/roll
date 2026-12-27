@@ -1,0 +1,108 @@
+> create schema pkc
+-- CREATE SCHEMA
+
+> set search_path = pkc
+-- SET
+
+> create function f(int) returns int language sql immutable as 'select $1'
+-- CREATE FUNCTION
+
+> create function g(int) returns int language sql immutable as 'select $1 + 1'
+-- CREATE FUNCTION
+
+> create table a (k int, n int) partition by range (f(k))
+-- CREATE TABLE
+
+> create table a1 partition of a for values from (0) to (10)
+-- CREATE TABLE
+
+> create table a2 partition of a for values from (10) to (20)
+-- CREATE TABLE
+
+> create table b (k int) partition by list (g(k))
+-- CREATE TABLE
+
+> create table c (k int) partition by range ((k))
+-- CREATE TABLE
+
+> create table d (k int) partition by hash ((f(k)), k)
+-- CREATE TABLE
+
+> create table e (k int) partition by range ((k::int))
+-- CREATE TABLE
+
+> create table h (k text) partition by range ((k collate "C"))
+-- CREATE TABLE
+
+> select relname, pg_get_partkeydef(oid) from pg_class where relnamespace = 'pkc'::regnamespace and relkind = 'p' order by 1
+relname:name | pg_get_partkeydef:text
+a | RANGE (f(k))
+b | LIST (g(k))
+c | RANGE (k)
+d | HASH (f(k), k)
+e | RANGE (k)
+h | RANGE (k COLLATE "C")
+-- SELECT 6
+
+> insert into a values (1, 1), (15, 2)
+-- INSERT 0 2
+
+> select tableoid::regclass, * from a order by k
+tableoid:regclass | k:int4 | n:int4
+a1 | 1 | 1
+a2 | 15 | 2
+-- SELECT 2
+
+> select * from a where f(k) = 15
+k:int4 | n:int4
+15 | 2
+-- SELECT 1
+
+> select * from a where k = 15
+k:int4 | n:int4
+15 | 2
+-- SELECT 1
+
+> update a set k = 3 where k = 15 returning tableoid::regclass, *
+tableoid:regclass | k:int4 | n:int4
+a1 | 3 | 2
+-- UPDATE 1
+
+> alter table a add primary key (k)
+ERROR 0A000: unsupported PRIMARY KEY constraint with partition key definition
+DETAIL: PRIMARY KEY constraints cannot be used when partition keys include expressions.
+
+> alter table a add unique (n)
+ERROR 0A000: unsupported UNIQUE constraint with partition key definition
+DETAIL: UNIQUE constraints cannot be used when partition keys include expressions.
+
+> alter table a drop column k
+ERROR 42P16: cannot drop column "k" because it is part of the partition key of relation "a"
+
+> drop function f(int)
+ERROR 2BP01: cannot drop function f(integer) because other objects depend on it
+DETAIL: table a depends on function f(integer)
+DETAIL: table d depends on function f(integer)
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> drop function g(int)
+ERROR 2BP01: cannot drop function g(integer) because other objects depend on it
+DETAIL: table b depends on function g(integer)
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> drop table a, d
+-- DROP TABLE
+
+> drop function f(int)
+-- DROP FUNCTION
+
+> drop function g(int) cascade
+NOTICE 00000: drop cascades to table b
+-- DROP FUNCTION
+
+> set client_min_messages = error
+-- SET
+
+> drop schema pkc cascade
+-- DROP SCHEMA
+

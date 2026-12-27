@@ -1272,7 +1272,7 @@ fn an_older_hash_table_with_renamed_labels_and_empty_ones() {
 #[test]
 fn partitions_an_older_build_ordered_by_the_type_keep_that_order() {
     for this_key_format in [false, true] {
-        for (ty, class) in [("citext", "citext_pattern_ops"), ("text", "text_pattern_ops"), ("text", "made_ops"), ("citext", "cited_ops")] {
+        for (ty, class) in [("citext", "citext_pattern_ops"), ("text", "text_pattern_ops"), ("text", "made_ops"), ("citext", "cited_ops"), ("text COLLATE \"C\"", "sql_ops")] {
             partitions_of_an_older_build(this_key_format, ty, class);
         }
     }
@@ -1299,7 +1299,10 @@ fn partitions_of_an_older_build(this_key_format: bool, ty: &str, class: &str) {
              FUNCTION 1 made_cmp(text, text); \
              CREATE FUNCTION cited_cmp(citext, citext) RETURNS int LANGUAGE internal IMMUTABLE STRICT AS 'bttext_pattern_cmp'; \
              CREATE OPERATOR CLASS cited_ops FOR TYPE citext USING btree AS OPERATOR 1 ~<~, OPERATOR 2 ~<=~, OPERATOR 3 =, OPERATOR 4 ~>=~, OPERATOR 5 ~>~, \
-             FUNCTION 1 cited_cmp(citext, citext)",
+             FUNCTION 1 cited_cmp(citext, citext); \
+             CREATE FUNCTION sql_cmp(text, text) RETURNS int LANGUAGE sql IMMUTABLE STRICT AS 'SELECT bttextcmp($1, $2)'; \
+             CREATE OPERATOR CLASS sql_ops FOR TYPE text USING btree AS OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, \
+             FUNCTION 1 sql_cmp(text, text)",
         )
         .unwrap();
         pg_engine::storage::keys::with_legacy_index_keys(|| s.query(&table("old"))).unwrap();
@@ -1319,7 +1322,7 @@ fn partitions_of_an_older_build(this_key_format: bool, ty: &str, class: &str) {
     let mut s = engine.connect(3, "icu", "postgres", "t").unwrap();
     assert_eq!(rows(&mut s, "SELECT string_agg(partrelid::regclass::text, ' ') FROM pg_partitioned_table WHERE array_length(partclass::oid[], 1) > partnatts"), [r#"Text("old")"#]);
     // (By that class 'a5' and 'A5' are two keys, for PostgreSQL too: it asks in one partition only.)
-    let by_bytes = ty == "text" || class == "cited_ops";
+    let by_bytes = ty.starts_with("text") || class == "cited_ops";
     for t in ["old", "new"] {
         for v in if by_bytes { ["a1", "A_", "a-b", "~", "z"] } else { ["A1", "a_", "A-B", "~", "Z"] } {
             assert_eq!(s.query(&format!("INSERT INTO {t} VALUES ('{v}', 9)")).unwrap_err().code, "23505", "{t} {v}");
