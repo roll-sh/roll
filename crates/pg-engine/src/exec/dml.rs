@@ -1608,16 +1608,10 @@ fn near_keys(t: &Table, bix: &BoundIndex, con: &crate::sql::plan::IndexConstrain
             return Ok(Some(few));
         }
     }
-    let conds: Vec<(usize, &str, Value)> = ops
-        .iter()
-        .enumerate()
-        .filter_map(|(i, op)| match op {
-            // (Values that differ in bytes are equal under a nondeterministic collation: a
-            // structure can't narrow by them.)
-            Expr::Call(def, args, _) if args.len() == 2 && def.coll.as_ref().is_none_or(|c| c.deterministic) => Some((i, def.name, vals[i].clone())),
-            _ => None,
-        })
-        .collect();
+    let mut conds = super::search::Conds::new();
+    for (i, op) in ops.iter().enumerate() {
+        conds.add(i, op, |_| Ok(vals[i].clone()))?;
+    }
     match super::search::candidates(t, bix, &conds, None, ctx)? {
         Some(super::search::Found::Keys(keys) | super::search::Found::Exact(keys)) => Ok(Some(keys)),
         _ if con.by_values > 0 => entries(usize::MAX).map(Some),
@@ -1665,9 +1659,10 @@ pub fn first_conflict(bix: &BoundIndex, keyed: &[Option<Option<crate::storage::k
         }
         let mut among = group;
         if let Some(near) = near.as_ref().filter(|_| group.len() > MANY) {
-            // (Not those under a nondeterministic collation: `near_keys`.)
-            let conds: Vec<(usize, &str, Value)> =
-                (0..ops.len()).filter_map(|c| Some((c, op(c).filter(|d| d.coll.as_ref().is_none_or(|c| c.deterministic))?.name, vals[c].clone()))).collect();
+            let mut conds = super::search::Conds::new();
+            for (c, op) in ops.iter().enumerate() {
+                conds.add(c, op, |_| Ok(vals[c].clone()))?;
+            }
             if near.search(&conds, &mut found) {
                 among = &found;
             }
