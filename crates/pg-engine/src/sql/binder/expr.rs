@@ -2853,6 +2853,9 @@ impl Binder<'_, '_> {
         def: Arc<func::FuncDef>,
         args: &[Expr],
     ) -> Arc<func::FuncDef> {
+        if !self.deparse && orders_citext(&def, args) {
+            return self.citext_collated(def, args);
+        }
         let c_def = func::string::c_ctype_variant(&def);
         let needs = needs_collation(&def, args);
         let sensitive = crate::types::collation::sensitive(&def);
@@ -2902,6 +2905,27 @@ impl Binder<'_, '_> {
             });
         }
         def
+    }
+
+    /// `def`, which orders citext values (`orders_citext`), as it runs over `args`: under their collation, said where it or the
+    /// database's default one (which a call that names none runs under) doesn't sort by bytes.
+    fn citext_collated(&self, def: Arc<FuncDef>, args: &[Expr]) -> Arc<FuncDef> {
+        let mut coll = super::Coll::None;
+        for a in args {
+            match self.collation_of(a).and_then(|c| coll.clone().merge(c)) {
+                Ok(c) => coll = c,
+                Err(_) => return def,
+            }
+        }
+        let of = |name: &str| crate::types::collation::by_name(&self.cat, name);
+        match coll {
+            super::Coll::Implicit(c) | super::Coll::Explicit(c, _) => {
+                let by_bytes = |c: &crate::types::collation::Collation| c.bytewise() && c.deterministic;
+                let coll = of(&c).filter(|c| !by_bytes(c) || of("default").is_some_and(|d| !by_bytes(&d)));
+                Arc::new(FuncDef { coll, ..(*def).clone() })
+            }
+            _ => Arc::new(FuncDef { imp: indeterminate::<0>, srf: None, ..(*def).clone() }),
+        }
     }
 
     fn row_compare(&mut self, op: &str, ls: Vec<Expr>, rs: Vec<Expr>, loc: i32) -> Result<Expr> {
@@ -6489,7 +6513,7 @@ impl Binder<'_, '_> {
                         final_cost: self.func_cost(spec_fn(&u, |a| a.finalfn)),
                     },
                 ),
-                None => (def, self.user_agg(&u, &arg_types, &res.ret, loc)?),
+                None => (def, self.user_agg(&u, &d2, &a2, &arg_types, &res.ret, loc)?),
             };
             return Ok(AggCall {
                 def,
@@ -6641,15 +6665,30 @@ impl Binder<'_, '_> {
         })
     }
 
-    /// A user-defined aggregate's transition and final functions for a call with arguments of
-    /// `arg_types` and result `ret` (polymorphic types resolved).
-    fn user_agg(
-        &mut self,
-        u: &crate::catalog::Function,
-        arg_types: &[DataType],
-        ret: &DataType,
-        loc: i32,
-    ) -> Result<crate::sql::plan::UserAgg> {
+    /// A user-defined aggregate's transition and final functions for a call over `direct` and `args`, of `arg_types`, with result
+    /// `ret` (polymorphic types resolved). They run under the call's collation (aggcollid).
+    fn user_agg(&mut self, u: &crate::catalog::Function, direct: &[Expr], args: &[Expr], arg_types: &[DataType], ret: &DataType, loc: i32) -> Result<crate::sql::plan::UserAgg> {
+        let mut coll = super::Coll::None;
+        for a in direct.iter().chain(args).filter(|a| a.ty().collatable()) {
+            coll = self.collation_of(a).and_then(|c| coll.clone().merge(c)).unwrap_or(coll);
+        }
+        let coll = match coll {
+            super::Coll::Implicit(c) | super::Coll::Explicit(c, _) => Some(c).filter(|c| c != "default"),
+            _ => None,
+        };
+        // (The state and the arguments are columns of no table: in a level of their own, or the table's columns of those numbers
+        // lend them their collations.)
+        let levels = std::mem::replace(&mut self.levels, vec![super::Level::new()]);
+        let r = self.user_agg_under(u, coll, arg_types, ret, loc);
+        self.levels = levels;
+        r
+    }
+
+    fn user_agg_under(&mut self, u: &crate::catalog::Function, coll: Option<String>, arg_types: &[DataType], ret: &DataType, loc: i32) -> Result<crate::sql::plan::UserAgg> {
+        let col = |i: usize, t: &DataType| match &coll {
+            Some(c) if t.collatable() => Expr::Collate(Box::new(Expr::Col(i, t.clone())), c.clone(), super::IMPLICIT_COLLATE),
+            _ => Expr::Col(i, t.clone()),
+        };
         let spec = u
             .agg
             .as_deref()
@@ -6683,16 +6722,16 @@ impl Binder<'_, '_> {
             (t, _) => t.clone(),
         };
         let stype = subst(&spec.transtype);
-        let mut row = vec![Expr::Col(0, stype.clone())];
+        let mut row = vec![col(0, &stype)];
         row.extend(
             arg_types
                 .iter()
                 .enumerate()
-                .map(|(i, t)| Expr::Col(i + 1, t.clone())),
+                .map(|(i, t)| col(i + 1, t)),
         );
         let (trans, trans_strict) = self.agg_support_call(spec.transfn, row, &stype, loc)?;
         let (final_, final_strict) = if spec.finalfn != 0 {
-            let mut row = vec![Expr::Col(0, stype.clone())];
+            let mut row = vec![col(0, &stype)];
             if spec.finalextra {
                 row.extend(
                     arg_types
@@ -6715,18 +6754,18 @@ impl Binder<'_, '_> {
         // The moving-aggregate implementation, when it has an inverse transition.
         let moving = if spec.minvtransfn != 0 && spec.mtransfn != 0 {
             let mstype = subst(spec.mtranstype.as_ref().unwrap_or(&spec.transtype));
-            let mut row = vec![Expr::Col(0, mstype.clone())];
+            let mut row = vec![col(0, &mstype)];
             row.extend(
                 arg_types
                     .iter()
                     .enumerate()
-                    .map(|(i, t)| Expr::Col(i + 1, t.clone())),
+                    .map(|(i, t)| col(i + 1, t)),
             );
             let (trans, trans_strict) =
                 self.agg_support_call(spec.mtransfn, row.clone(), &mstype, loc)?;
             let inverse = self.agg_support_call(spec.minvtransfn, row, &mstype, loc)?;
             let (final_, final_strict) = if spec.mfinalfn != 0 {
-                let mut row = vec![Expr::Col(0, mstype.clone())];
+                let mut row = vec![col(0, &mstype)];
                 if spec.mfinalextra {
                     row.extend(
                         arg_types
@@ -6766,7 +6805,7 @@ impl Binder<'_, '_> {
         // The combine function, for a state other than `internal` (whose partial states
         // travel serialized).
         let combine = if spec.combinefn != 0 && spec.transtype.oid() != 2281 {
-            let row = vec![Expr::Col(0, stype.clone()), Expr::Col(1, stype.clone())];
+            let row = vec![col(0, &stype), col(1, &stype)];
             self.agg_support_call(spec.combinefn, row, &stype, loc).ok()
         } else {
             None
@@ -6872,7 +6911,8 @@ impl Binder<'_, '_> {
             func::Ret::Fixed(t) => t.clone(),
             _ => ret.clone(),
         };
-        Ok((Expr::Call(def.clone(), args, ty), def.strict))
+        let strict = def.strict;
+        Ok((Expr::Call(self.input_collation_def(def.clone(), &args), args, ty), strict))
     }
 
     /// `ORDER BY x USING op` with a made operator `op` over x's type: whether it sorts
@@ -10262,6 +10302,12 @@ fn window_sigs() -> &'static func::Registry {
         r.func_ret("nth_value", vec![AnyElement, Int4], func::Ret::Poly, dummy);
         r
     })
+}
+
+/// Whether `def` is one of citext's functions or operators that order its values (citextcmp's callers: the others go by bytes).
+fn orders_citext(def: &func::FuncDef, args: &[Expr]) -> bool {
+    matches!(def.name, "<" | "<=" | ">" | ">=" | "citext_lt" | "citext_le" | "citext_gt" | "citext_ge" | "citext_cmp" | "citext_larger" | "citext_smaller")
+        && args.iter().all(|a| matches!(a.ty(), DataType::Base(b) if b.ext == crate::ext::types::CITEXT))
 }
 
 /// What a call of `def` over `args` needs a collation for (`check_collation_set`'s
