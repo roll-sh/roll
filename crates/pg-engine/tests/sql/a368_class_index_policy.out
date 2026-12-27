@@ -1,0 +1,431 @@
+> DROP ROLE IF EXISTS cp_u
+NOTICE 00000: role "cp_u" does not exist, skipping
+-- DROP ROLE
+
+> DROP ROLE IF EXISTS cp_w
+NOTICE 00000: role "cp_w" does not exist, skipping
+-- DROP ROLE
+
+> CREATE ROLE cp_u
+-- CREATE ROLE
+
+> CREATE ROLE cp_w
+-- CREATE ROLE
+
+> CREATE FUNCTION cp_tell(int) RETURNS bool LANGUAGE plpgsql STABLE COST 1 AS 'BEGIN IF $1 = 3 THEN RAISE EXCEPTION ''saw a hidden row''; END IF; RETURN true; END'
+-- CREATE FUNCTION
+
+> CREATE TABLE cp_t (id int PRIMARY KEY, g int, own text, v int, w int)
+-- CREATE TABLE
+
+> INSERT INTO cp_t SELECT i, i, CASE WHEN i % 7 = 3 THEN 'other' ELSE 'me' END, i % 7, i % 1000 FROM generate_series(1, 5000) i
+-- INSERT 0 5000
+
+> CREATE INDEX cp_t_v ON cp_t (v)
+-- CREATE INDEX
+
+> CREATE INDEX cp_t_w ON cp_t (w)
+-- CREATE INDEX
+
+> ALTER TABLE cp_t ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY p ON cp_t TO cp_u USING (g = id AND own = current_setting('cp.me', true))
+-- CREATE POLICY
+
+> CREATE POLICY q ON cp_t TO cp_w USING (v > 4)
+-- CREATE POLICY
+
+> CREATE TABLE cp_f (i int, j int)
+-- CREATE TABLE
+
+> INSERT INTO cp_f SELECT i, i % 1000 FROM generate_series(1, 6) i
+-- INSERT 0 6
+
+> INSERT INTO cp_f VALUES (NULL, 1), (2003, 3)
+-- INSERT 0 2
+
+> GRANT ALL ON cp_t, cp_f TO cp_u, cp_w
+-- GRANT
+
+> VACUUM ANALYZE cp_t, cp_f
+-- VACUUM
+
+> SET ROLE cp_u
+-- SET
+
+> SELECT f.i, (SELECT count(*) FROM cp_t a WHERE a.g = f.i) FROM cp_f f ORDER BY 1
+i:int4 | count:int8
+1 | 0
+2 | 0
+3 | 0
+4 | 0
+5 | 0
+6 | 0
+2003 | 0
+NULL | 0
+-- SELECT 8
+
+> SET cp.me = 'me'
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT f.i, (SELECT count(*) FROM cp_t a WHERE a.g = f.i) FROM cp_f f
+QUERY PLAN:text
+Seq Scan on cp_f f
+  SubPlan 1
+    ->  Aggregate
+          ->  Index Scan using cp_t_pkey on cp_t a
+                Index Cond: (id = f.i)
+                Filter: ((g = f.i) AND (own = current_setting('cp.me'::text, true)))
+-- EXPLAIN
+
+> SELECT f.i, (SELECT count(*) FROM cp_t a WHERE a.g = f.i) FROM cp_f f ORDER BY 1
+i:int4 | count:int8
+1 | 1
+2 | 1
+3 | 0
+4 | 1
+5 | 1
+6 | 1
+2003 | 1
+NULL | 0
+-- SELECT 8
+
+> EXPLAIN (COSTS OFF) SELECT f.i, (SELECT count(*) FROM cp_t a WHERE a.g = f.i AND cp_tell(a.v)) FROM cp_f f
+QUERY PLAN:text
+Seq Scan on cp_f f
+  SubPlan 1
+    ->  Aggregate
+          ->  Index Scan using cp_t_pkey on cp_t a
+                Index Cond: (id = f.i)
+                Filter: ((g = f.i) AND (own = current_setting('cp.me'::text, true)) AND cp_tell(v))
+-- EXPLAIN
+
+> SELECT f.i, (SELECT count(*) FROM cp_t a WHERE a.g = f.i AND cp_tell(a.v)) FROM cp_f f ORDER BY 1
+i:int4 | count:int8
+1 | 1
+2 | 1
+3 | 0
+4 | 1
+5 | 1
+6 | 1
+2003 | 1
+NULL | 0
+-- SELECT 8
+
+> EXPLAIN (COSTS OFF) SELECT f.i, (SELECT count(*) FROM cp_t a WHERE a.g = f.i AND 10 / (a.v - 3) < 99) FROM cp_f f
+QUERY PLAN:text
+Seq Scan on cp_f f
+  SubPlan 1
+    ->  Aggregate
+          ->  Index Scan using cp_t_pkey on cp_t a
+                Index Cond: (id = f.i)
+                Filter: ((g = f.i) AND (own = current_setting('cp.me'::text, true)) AND ((10 / (v - 3)) < 99))
+-- EXPLAIN
+
+> SELECT f.i, (SELECT count(*) FROM cp_t a WHERE a.g = f.i AND 10 / (a.v - 3) < 99) FROM cp_f f ORDER BY 1
+i:int4 | count:int8
+1 | 1
+2 | 1
+3 | 0
+4 | 1
+5 | 1
+6 | 1
+2003 | 1
+NULL | 0
+-- SELECT 8
+
+> SELECT f.i, EXISTS (SELECT 1 FROM cp_t a WHERE a.g = f.i AND a.v = f.i % 7 AND cp_tell(a.v)) FROM cp_f f ORDER BY 1
+i:int4 | exists:bool
+1 | t
+2 | t
+3 | f
+4 | t
+5 | t
+6 | t
+2003 | t
+NULL | f
+-- SELECT 8
+
+> EXPLAIN (COSTS OFF) SELECT f.i, (SELECT count(*) FROM cp_t a WHERE a.g = f.i AND a.w = f.j) FROM cp_f f
+QUERY PLAN:text
+Seq Scan on cp_f f
+  SubPlan 1
+    ->  Aggregate
+          ->  Index Scan using cp_t_pkey on cp_t a
+                Index Cond: (id = f.i)
+                Filter: ((g = f.i) AND (w = f.j) AND (own = current_setting('cp.me'::text, true)))
+-- EXPLAIN
+
+> SELECT f.i, (SELECT count(*) FROM cp_t a WHERE a.g = f.i AND a.w = f.j) FROM cp_f f ORDER BY 1
+i:int4 | count:int8
+1 | 1
+2 | 1
+3 | 0
+4 | 1
+5 | 1
+6 | 1
+2003 | 1
+NULL | 0
+-- SELECT 8
+
+> EXPLAIN (COSTS OFF) SELECT f.i, (SELECT count(*) FROM cp_t a WHERE a.g + 0 > f.i AND a.w = f.j) FROM cp_f f
+QUERY PLAN:text
+Seq Scan on cp_f f
+  SubPlan 1
+    ->  Aggregate
+          ->  Bitmap Heap Scan on cp_t a
+                Recheck Cond: (w = f.j)
+                Filter: ((g = id) AND (own = current_setting('cp.me'::text, true)) AND ((g + 0) > f.i))
+                ->  Bitmap Index Scan on cp_t_w
+                      Index Cond: (w = f.j)
+-- EXPLAIN
+
+> SELECT f.i, (SELECT count(*) FROM cp_t a WHERE a.g + 0 > f.i AND a.w = f.j) FROM cp_f f ORDER BY 1
+i:int4 | count:int8
+1 | 4
+2 | 4
+3 | 4
+4 | 3
+5 | 3
+6 | 3
+2003 | 2
+NULL | 0
+-- SELECT 8
+
+> EXPLAIN (COSTS OFF) SELECT f.i, (SELECT sum(a.v) FROM cp_t a WHERE a.g = f.i AND a.v = 5) FROM cp_f f
+QUERY PLAN:text
+Seq Scan on cp_f f
+  SubPlan 1
+    ->  Aggregate
+          ->  Index Scan using cp_t_pkey on cp_t a
+                Index Cond: (id = f.i)
+                Filter: ((g = f.i) AND (v = 5) AND (own = current_setting('cp.me'::text, true)))
+-- EXPLAIN
+
+> SELECT f.i, (SELECT sum(a.v) FROM cp_t a WHERE a.g = f.i AND a.v = 5) FROM cp_f f ORDER BY 1
+i:int4 | sum:int8
+1 | NULL
+2 | NULL
+3 | NULL
+4 | NULL
+5 | 5
+6 | NULL
+2003 | NULL
+NULL | NULL
+-- SELECT 8
+
+> EXPLAIN (COSTS OFF) SELECT f.i, (SELECT a.id FROM cp_t a WHERE a.g + 0 > f.i AND a.v = 5 ORDER BY a.id LIMIT 1) FROM cp_f f
+QUERY PLAN:text
+Seq Scan on cp_f f
+  SubPlan 1
+    ->  Limit
+          ->  Sort
+                Sort Key: a.id
+                ->  Bitmap Heap Scan on cp_t a
+                      Recheck Cond: (v = 5)
+                      Filter: ((g = id) AND (own = current_setting('cp.me'::text, true)) AND ((g + 0) > f.i))
+                      ->  Bitmap Index Scan on cp_t_v
+                            Index Cond: (v = 5)
+-- EXPLAIN
+
+> SELECT f.i, (SELECT a.id FROM cp_t a WHERE a.g + 0 > f.i AND a.v = 5 ORDER BY a.id LIMIT 1) FROM cp_f f ORDER BY 1
+i:int4 | id:int4
+1 | 5
+2 | 5
+3 | 5
+4 | 5
+5 | 12
+6 | 12
+2003 | 2007
+NULL | NULL
+-- SELECT 8
+
+> SELECT f.i, (SELECT a.id FROM cp_t a WHERE a.v = f.i % 7 ORDER BY a.id DESC LIMIT 1) FROM cp_f f ORDER BY 1
+i:int4 | id:int4
+1 | 4999
+2 | 5000
+3 | NULL
+4 | 4995
+5 | 4996
+6 | 4997
+2003 | 4999
+NULL | NULL
+-- SELECT 8
+
+> SELECT f.i, (SELECT string_agg(z.id::text, ',') FROM (SELECT a.id FROM cp_t a WHERE a.w = f.j ORDER BY a.id DESC) z) FROM cp_f f ORDER BY 1
+i:int4 | string_agg:text
+1 | 4001,3001,2001,1001,1
+2 | 4002,3002,2002,1002,2
+3 | 4003,3003,2003,1003
+4 | 4004,3004,2004,4
+5 | 4005,3005,1005,5
+6 | 4006,2006,1006,6
+2003 | 4003,3003,2003,1003
+NULL | 4001,3001,2001,1001,1
+-- SELECT 8
+
+> RESET ROLE
+-- RESET
+
+> SET plan_cache_mode = force_generic_plan
+-- SET
+
+> PREPARE cp_q(int) AS SELECT f.i, (SELECT count(*) FROM cp_t a WHERE a.g = f.i AND a.v <> $1) FROM cp_f f ORDER BY 1
+-- PREPARE
+
+> CREATE FUNCTION cp_n(int) RETURNS bigint LANGUAGE plpgsql AS 'BEGIN RETURN (SELECT sum((SELECT count(*) FROM cp_t a WHERE a.g = f.i AND a.v <> $1)) FROM cp_f f); END'
+-- CREATE FUNCTION
+
+> EXPLAIN (COSTS OFF) EXECUTE cp_q(6)
+QUERY PLAN:text
+Sort
+  Sort Key: f.i
+  ->  Seq Scan on cp_f f
+        SubPlan 1
+          ->  Aggregate
+                ->  Seq Scan on cp_t a
+                      Filter: ((v <> $1) AND (g = f.i))
+-- EXPLAIN
+
+> EXECUTE cp_q(6)
+i:int4 | count:int8
+1 | 1
+2 | 1
+2003 | 1
+3 | 1
+4 | 1
+5 | 1
+6 | 0
+NULL | 0
+-- SELECT 8
+
+> SELECT cp_n(6)
+cp_n:int8
+6
+-- SELECT 1
+
+> SET ROLE cp_u
+-- SET
+
+> EXPLAIN (COSTS OFF) EXECUTE cp_q(6)
+QUERY PLAN:text
+Sort
+  Sort Key: f.i
+  ->  Seq Scan on cp_f f
+        SubPlan 1
+          ->  Aggregate
+                ->  Index Scan using cp_t_pkey on cp_t a
+                      Index Cond: (id = f.i)
+                      Filter: ((v <> $1) AND (g = f.i) AND (own = current_setting('cp.me'::text, true)))
+-- EXPLAIN
+
+> EXECUTE cp_q(6)
+i:int4 | count:int8
+1 | 1
+2 | 1
+2003 | 1
+3 | 0
+4 | 1
+5 | 1
+6 | 0
+NULL | 0
+-- SELECT 8
+
+> SELECT cp_n(6)
+cp_n:int8
+5
+-- SELECT 1
+
+> SET ROLE cp_w
+-- SET
+
+> EXPLAIN (COSTS OFF) EXECUTE cp_q(6)
+QUERY PLAN:text
+Sort
+  Sort Key: f.i
+  ->  Seq Scan on cp_f f
+        SubPlan 1
+          ->  Aggregate
+                ->  Bitmap Heap Scan on cp_t a
+                      Recheck Cond: (v > 4)
+                      Filter: ((v <> $1) AND (g = f.i))
+                      ->  Bitmap Index Scan on cp_t_v
+                            Index Cond: (v > 4)
+-- EXPLAIN
+
+> EXECUTE cp_q(6)
+i:int4 | count:int8
+1 | 0
+2 | 0
+2003 | 0
+3 | 0
+4 | 0
+5 | 1
+6 | 0
+NULL | 0
+-- SELECT 8
+
+> SELECT cp_n(6)
+cp_n:int8
+1
+-- SELECT 1
+
+> SET ROLE cp_u
+-- SET
+
+> SET cp.me = 'other'
+-- SET
+
+> EXECUTE cp_q(6)
+i:int4 | count:int8
+1 | 0
+2 | 0
+2003 | 0
+3 | 1
+4 | 0
+5 | 0
+6 | 0
+NULL | 0
+-- SELECT 8
+
+> SELECT cp_n(6)
+cp_n:int8
+1
+-- SELECT 1
+
+> RESET ROLE
+-- RESET
+
+> EXECUTE cp_q(6)
+i:int4 | count:int8
+1 | 1
+2 | 1
+2003 | 1
+3 | 1
+4 | 1
+5 | 1
+6 | 0
+NULL | 0
+-- SELECT 8
+
+> SELECT cp_n(6)
+cp_n:int8
+6
+-- SELECT 1
+
+> DEALLOCATE cp_q
+-- DEALLOCATE
+
+> DROP FUNCTION cp_n(int)
+-- DROP FUNCTION
+
+> DROP TABLE cp_t, cp_f
+-- DROP TABLE
+
+> DROP FUNCTION cp_tell(int)
+-- DROP FUNCTION
+
+> DROP ROLE cp_u, cp_w
+-- DROP ROLE
+

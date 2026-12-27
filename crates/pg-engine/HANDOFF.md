@@ -50420,3 +50420,8 @@ sub-select, a UNION or a WITH, whose levels are planned as they are bound (`Step
 - **Open, older**: `CREATE VIEW v AS SELECT count(*) FROM t WHERE x > boom()` raises here (a view's query without a sub-select is planned when it is made); 18.6 creates it.
 A statement with a sub-select, a UNION or a WITH is planned level by level as it is bound (`Step::Planned`), and what its planning failed with (`ExecCtx::fail_estimate`) was dropped: `SELECT count(*) FROM t WHERE id < 0 AND x > boom() AND EXISTS (..)`, boom() a STABLE function that raises, answered 0
 where 18.6 raises. The check that an index-only scan has the columns read of it (`uncovered`, paths.rs) reports the same way: on a plain build it was silent for such statements, and a missing column would have been NULL. Golden `a368_planning_errors`.
+
+## The index for a class's clause that is made late (agent 368, cand/a368-30, 2026-12-27)
+
+`(SELECT count(*) FROM big a WHERE a.g = f.i AND a.g = a.id)`, or the same under a row-security policy `g = id`, read the whole table for every row of f: the class gives `id = f.i`, which the index on id answers, but classes with values of the row around are made when the
+level around is planned (`subplan_classes`), after the scan's path was chosen. The path is chosen again then, with the columns the level reads. Golden `a368_class_index`.

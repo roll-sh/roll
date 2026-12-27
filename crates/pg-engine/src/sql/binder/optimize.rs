@@ -3335,7 +3335,10 @@ fn ec_scan_constants(cat: &Catalog, all: &mut Vec<Expr>, secured: &mut Option<Ar
 /// scan). Done where the sub-select's level is one sequential scan (a join's classes span
 /// its relations); an EXISTS that also gets a hashed form keeps its quals (Postgres hashes
 /// the query as written, convert_EXISTS_to_ANY).
-pub fn subplan_classes(cat: &Catalog, plan: &mut Plan) {
+///
+/// `replan` chooses the scan's path again, given which of its columns the level reads: a class may bring an indexed
+/// column's `= value` that no clause had (a policy's `g = id` and `g = f.i` of the statement: `id = f.i`).
+pub fn subplan_classes(cat: &Catalog, plan: &mut Plan, replan: &dyn Fn(&mut ScanPlan, &[bool])) {
     fn rewritten(cat: &Catalog, s: &crate::sql::expr::Subquery) -> Option<Plan> {
         if s.params.is_empty()
             || s.call.is_some()
@@ -3365,7 +3368,7 @@ pub fn subplan_classes(cat: &Catalog, plan: &mut Plan) {
     }
     for c in crate::sql::explain::plan_inputs_mut(plan) {
         if wants(cat, c) {
-            subplan_classes(cat, Arc::make_mut(c));
+            subplan_classes(cat, Arc::make_mut(c), replan);
         }
     }
     let one = |e: &mut Expr| {
@@ -3373,7 +3376,8 @@ pub fn subplan_classes(cat: &Catalog, plan: &mut Plan) {
             .transform(&mut |x| {
                 Ok(match x {
                     Expr::Subquery(mut s) => {
-                        if let Some(p) = rewritten(cat, &s) {
+                        if let Some(mut p) = rewritten(cat, &s) {
+                            replan_level_scan(&mut p, None, replan);
                             s.plan = Arc::new(p);
                         }
                         Expr::Subquery(s)
@@ -3395,8 +3399,33 @@ pub fn subplan_classes(cat: &Catalog, plan: &mut Plan) {
     }
 }
 
+/// The scan `rewrite_level_scan` changed in `p`, its path chosen again. `read`: the columns of `p`'s row the
+/// nodes above read (None: all of them).
+fn replan_level_scan(p: &mut Plan, read: Option<Vec<usize>>, replan: &dyn Fn(&mut ScanPlan, &[bool])) {
+    let of = |p: &Plan| {
+        let mut es = Vec::new();
+        crate::sql::explain::node_exprs(p, &mut es);
+        es.iter().flat_map(|e| e.columns()).collect::<Vec<usize>>()
+    };
+    let read = match &*p {
+        Plan::Project { .. } | Plan::Agg { .. } => Some(of(p)),
+        Plan::Sort { .. } | Plan::Limit { .. } => read.map(|r| r.into_iter().chain(of(p)).collect()),
+        _ => read,
+    };
+    match p {
+        Plan::Project { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Agg { input, .. } => {
+            replan_level_scan(Arc::make_mut(input), read, replan)
+        }
+        Plan::Scan(s) => {
+            let needed: Vec<bool> = (0..width(&Plan::Scan(s.clone()))).map(|c| read.as_ref().is_none_or(|r| r.contains(&c))).collect();
+            replan(s, &needed);
+        }
+        _ => {}
+    }
+}
+
 /// `subplan_classes` for one sub-select's plan: its level's scan, under the projections,
-/// sorts, limits and aggregation over it, when that is a sequential scan whose
+/// sorts, limits and aggregation over it, when that is a sequential or bitmap scan whose
 /// restrictions equate a column with an outer value. Whether it changed anything.
 fn rewrite_level_scan(cat: &Catalog, p: &mut Plan) -> bool {
     use crate::sql::plan::Access;
@@ -3412,7 +3441,9 @@ fn rewrite_level_scan(cat: &Catalog, p: &mut Plan) -> bool {
             }
             done
         }
-        Plan::Scan(s) if s.index.is_none() && matches!(s.access, Access::Seq | Access::Unplanned) => {
+        // (A bitmap scan too, by an index of a clause as written: the class's may be the better one's. Not an index scan, whose
+        // order the level may rely on.)
+        Plan::Scan(s) if s.index.is_none() && matches!(s.access, Access::Seq | Access::Unplanned | Access::Bitmap(..)) => {
             let Some(f) = s.filter.clone() else { return false };
             let mut cs = Vec::new();
             conjuncts(f, &mut cs);
@@ -3514,7 +3545,9 @@ fn outer_value_classes(cat: &Catalog, cs: Vec<Expr>, levels: &[usize]) -> Option
     }
     let roots: Vec<usize> = (0..members.len()).map(|i| root(&mut parent, i)).collect();
     let mut drop = vec![false; cs.len()];
+    // (Every class's equalities, class by class as the clauses began them: they follow the other quals.)
     let mut derived = Vec::new();
+    let mut made = false;
     let mut done = Vec::new();
     for &r in &roots {
         if done.contains(&r) {
@@ -3525,12 +3558,18 @@ fn outer_value_classes(cat: &Catalog, cs: Vec<Expr>, levels: &[usize]) -> Option
         let sources: Vec<usize> = (0..cs.len()).filter(|&q| src[q].is_some_and(|i| roots[i] == r)).collect();
         let konsts: Vec<usize> = class.iter().copied().filter(|&i| konst(&members[i])).collect();
         let consts = konsts.iter().filter(|&&i| matches!(members[i], Expr::Const(..))).count();
-        if sources.len() < 2 || consts > 1 || !konsts.iter().any(|&i| members[i].has_outer_refs()) {
-            continue;
+        for &q in &sources {
+            drop[q] = true;
         }
-        // (One operator for the whole class.)
         let def = found[sources[0]].as_ref().unwrap().2.clone();
-        if sources.iter().any(|&q| found[q].as_ref().unwrap().2.oid != def.oid) {
+        let mut as_written = || derived.extend(sources.iter().map(|&q| (cs[q].clone(), levels[q])));
+        // (One operator for the whole class.)
+        if sources.len() < 2
+            || consts > 1
+            || !konsts.iter().any(|&i| members[i].has_outer_refs())
+            || sources.iter().any(|&q| found[q].as_ref().unwrap().2.oid != def.oid)
+        {
+            as_written();
             continue;
         }
         let k = konsts
@@ -3540,19 +3579,18 @@ fn outer_value_classes(cat: &Catalog, cs: Vec<Expr>, levels: &[usize]) -> Option
             .or(konsts.last().copied())
             .unwrap();
         if sources.iter().any(|&q| levels[q] > 0) && !leakproof_call(cat, &def, &[&members[k], &members[class[0]]]) {
+            as_written();
             continue;
         }
+        made = true;
         let lowest = sources.iter().map(|&q| levels[q]).min().unwrap_or(0);
-        for &q in &sources {
-            drop[q] = true;
-        }
         for &m in &class {
             if m != k {
                 derived.push((Expr::Call(def.clone(), vec![members[m].clone(), members[k].clone()], DataType::Bool), lowest));
             }
         }
     }
-    if derived.is_empty() {
+    if !made {
         return None;
     }
     let mut out: Vec<(Expr, usize)> = cs.into_iter().zip(levels.iter().copied()).zip(drop).filter(|(_, d)| !d).map(|(q, _)| q).collect();

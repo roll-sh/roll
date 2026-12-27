@@ -8289,7 +8289,16 @@ fn plan_level_ordered(
     p.minmax_aggs(plan);
     p.order_scans(plan);
     rowmarks::hoist(plan);
-    crate::sql::binder::optimize::subplan_classes(&p.cat, plan);
+    crate::sql::binder::optimize::subplan_classes(&p.cat, plan, &|s, needed| {
+        // (Not `plan_scan`: a kept plan's choices, `CHOICES`, are one a scan, noted when it was planned first.)
+        let was = std::mem::take(&mut s.access);
+        match p.rel(s, needed).filter(|_| plannable(s)) {
+            Some(rel) => {
+                p.scan_path_applied(&rel, s, &Want::default(), 0);
+            }
+            None => s.access = was,
+        }
+    });
     // A sub-select output a projection reads twice: a copy per place, each run apart
     // (pullup_replace_vars, make_subplan per copy).
     let whole = Arc::new(std::mem::replace(plan, Plan::One));
