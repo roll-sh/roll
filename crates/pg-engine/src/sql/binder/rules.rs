@@ -1343,6 +1343,15 @@ impl Binder<'_, '_> {
             for t in list {
                 let Some(NodeEnum::ResTarget(rt)) = t.node.as_mut() else { continue };
                 let Some(u) = under(&rt.name) else { return Ok(false) };
+                // (A row's values one by one, as transformMultiAssignRef takes them: a DEFAULT in `(a, b) = (1, DEFAULT)`
+                // is this view's too.)
+                if let Some(NodeEnum::MultiAssignRef(m)) = rt.val.as_deref().and_then(inner)
+                    && let Some(NodeEnum::RowExpr(r)) = m.source.as_deref().and_then(inner)
+                    && r.args.len() as i32 == m.ncolumns
+                    && let Some(one) = r.args.get(m.colno as usize - 1).filter(|v| is_default(v))
+                {
+                    rt.val = Some(Box::new(one.clone()));
+                }
                 if rt.val.as_deref().is_some_and(is_default) && rt.indirection.is_empty() {
                     let null = || ast::mk(NodeEnum::AConst(pb::AConst { isnull: true, location: -1, val: None }));
                     rt.val = Some(Box::new(default(&rt.name).unwrap_or_else(null)));
