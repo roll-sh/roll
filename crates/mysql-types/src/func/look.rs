@@ -6,7 +6,6 @@
 //! has, gives up the same way (3699). Classes of characters are read by `regex-syntax`, so they mean
 //! here what they mean in the patterns the `regex` crate takes.
 
-use crate::env::Env;
 use crate::error::{Error, Result};
 use crate::work::Work;
 use regex_syntax::ParserBuilder;
@@ -27,20 +26,15 @@ const STEPS: usize = 10_000_000;
 pub type Groups = Vec<Option<(usize, usize)>>;
 
 /// What one call may still do.
-pub struct Budget {
+pub struct Budget<'a> {
     left: usize,
-    work: Work,
+    pub work: &'a mut Work,
 }
 
-impl Budget {
-    pub fn new(s: &str, env: &Env) -> Budget {
+impl<'a> Budget<'a> {
+    pub fn new(s: &str, work: &'a mut Work) -> Budget<'a> {
         // Enough to go through a long text once, whatever its length.
-        Budget { left: STEPS.saturating_add(s.len().saturating_mul(32)), work: env.work.clone() }
-    }
-
-    /// A pass of the other matcher over so many bytes.
-    pub fn pass(&mut self, bytes: usize) -> Result<()> {
-        self.work.step(1 + bytes / 16)
+        Budget { left: STEPS.saturating_add(s.len().saturating_mul(32)), work }
     }
 
     /// Work that is more than a step: so many words to copy.
@@ -153,6 +147,11 @@ impl Look {
         l.put(&node)?;
         l.code.push(Do::Done);
         Ok(l)
+    }
+
+    /// The bytes it takes, about.
+    pub fn size(&self) -> usize {
+        self.code.len() * size_of::<Do>() + self.sets.iter().map(|s| s.len() * size_of::<(char, char)>()).sum::<usize>()
     }
 
     /// The groups of the first match from `at` on; the whole match is the first.
@@ -545,7 +544,7 @@ impl Reader<'_> {
             }
             '\\' => self.escape(start)?,
             '*' | '+' | '?' | '{' => return Err(self.wrong()),
-            c => Node::Set(self.set(&regex::escape(c.encode_utf8(&mut [0; 4])))?),
+            c => Node::Set(self.set(&regex_syntax::escape(c.encode_utf8(&mut [0; 4])))?),
         }))
     }
 
@@ -665,7 +664,7 @@ mod tests {
 
     fn found(pattern: &str, s: &str) -> Option<String> {
         let l = Look::new(pattern, false, false, false).unwrap();
-        l.find(s, 0, &mut Budget::new(s, &Env::default())).unwrap().map(|g| {
+        l.find(s, 0, &mut Budget::new(s, &mut Work::default())).unwrap().map(|g| {
             g.iter().map(|g| g.map_or("-", |(a, b)| &s[a..b])).collect::<Vec<_>>().join(",")
         })
     }
@@ -691,12 +690,12 @@ mod tests {
         let s = "a".repeat(40) + "!";
         let l = Look::new("^(?=(a+)+$)", false, false, false).unwrap();
         let began = std::time::Instant::now();
-        assert_eq!(l.find(&s, 0, &mut Budget::new(&s, &Env::default())).unwrap_err().code, 3699);
+        assert_eq!(l.find(&s, 0, &mut Budget::new(&s, &mut Work::default())).unwrap_err().code, 3699);
         assert!(began.elapsed().as_secs() < 10);
         // A long text is gone through all the same.
         let long = "ab ".repeat(300_000) + "x";
         let l = Look::new("(?<=b )x", false, false, false).unwrap();
-        assert!(l.find(&long, 0, &mut Budget::new(&long, &Env::default())).unwrap().is_some());
+        assert!(l.find(&long, 0, &mut Budget::new(&long, &mut Work::default())).unwrap().is_some());
         let many = Look::new("((a{100}){100}){100}(?!b)", false, false, false);
         assert_eq!(many.err().unwrap().code, 3698);
     }

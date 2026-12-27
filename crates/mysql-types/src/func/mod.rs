@@ -11,6 +11,7 @@ mod look;
 mod math;
 mod misc;
 mod op;
+mod pike;
 mod regexp;
 mod schema;
 mod string;
