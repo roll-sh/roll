@@ -1084,7 +1084,7 @@ mod turns {
             tokio::time::sleep(Duration::from_millis(100)).await;
             let began = Instant::now();
             // One over a thin line: 2 MB in 3 seconds, while others come and go.
-            let mut slow = half((2 << 20) + 11, 0).await;
+            let mut slow = half((2 << 20) + 12, 0).await;
             let sends = async {
                 slow.io.write_all(b"sleep 1000 ").await.unwrap();
                 for _ in 0..32 {
@@ -1092,7 +1092,6 @@ mod turns {
                     slow.io.write_all(&[b'x'; 1 << 16]).await.unwrap();
                 }
                 slow.seq = 1;
-                // (Its first byte was the command's.)
                 slow.recv().await.unwrap()[0]
             };
             let (slow, (first, others)) = tokio::join!(sends, async {
