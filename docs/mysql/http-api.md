@@ -242,7 +242,7 @@ What limits a connection:
 - A connection that sends nothing for `wait_timeout` closes: 8 hours unless set. One that holds
   something meanwhile (a transaction, `LOCK TABLES`, `GET_LOCK`) closes after a day at most, however
   much more that is set to.
-- A client that vanished without closing its connection is noticed within about two minutes, and its locks and its
+- A client that vanished without closing its connection is noticed within about two and a half minutes, and its locks and its
   transaction go with it: also when an answer was on its way to it. One that vanished in the middle of a long answer
   may take a few minutes, or `net_write_timeout` if that is less. A client that is there and reads slowly has all of
   `net_write_timeout`.
