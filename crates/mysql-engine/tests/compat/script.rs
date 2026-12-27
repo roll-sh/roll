@@ -6,11 +6,15 @@
 //! -- ordered                      ORDER BY are unordered by themselves)
 //! -- unasked                      nobody asks SHOW WARNINGS after the next statement: that changes what
 //!                                 FOUND_ROWS(), @@warning_count and the like say then
+//! -- with: 3, 2.5e0, 'x', NULL    the next statement is prepared and gets these parameters, as from a driver:
+//!                                 an integer, a DOUBLE (so NAN and INFINITY), a text
 //! s2: BEGIN;                      in session s2 (s1 when nothing is said)
 //! s2 waits: UPDATE t SET a = 1;   it has to wait for another session
 //! s2 finishes;                    now it has its answer
 //! s2 leaves;                      the connection closes
 //! ```
+
+use mysql_async::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Kind {
@@ -28,6 +32,7 @@ pub struct Statement {
     pub volatile: Vec<String>,
     pub ordered: bool,
     pub unasked: bool,
+    pub with: Option<Vec<Value>>,
     /// Names the statement in records and in pending.txt, also after others were added around it.
     pub id: String,
 }
@@ -40,6 +45,7 @@ pub fn parse(text: &str) -> Vec<Statement> {
         let mut volatile = Vec::new();
         let mut ordered = is_ordered(&sql);
         let mut unasked = false;
+        let mut with = None;
         for hint in hints {
             if let Some(names) = hint.strip_prefix("volatile:") {
                 volatile.extend(names.split_whitespace().map(str::to_lowercase));
@@ -49,12 +55,18 @@ pub fn parse(text: &str) -> Vec<Statement> {
                 ordered = true;
             } else if hint == "unasked" {
                 unasked = true;
+            } else if let Some(values) = hint.strip_prefix("with:") {
+                with = Some((values.trim().to_string(), super::params::given(values)));
             }
         }
-        let key = format!("{session} {kind:?} {sql}");
+        let mut key = format!("{session} {kind:?} {sql}");
+        if let Some((values, _)) = &with {
+            key += &format!(" with {values}");
+        }
+        let with = with.map(|(_, values)| values);
         let nth = seen.entry(key.clone()).and_modify(|n| *n += 1).or_insert(0);
         let id = format!("{:08x}", fnv(&format!("{key} {nth}")));
-        out.push(Statement { session, kind, sql, volatile, ordered, unasked, id });
+        out.push(Statement { session, kind, sql, volatile, ordered, unasked, with, id });
     }
     out
 }
@@ -129,7 +141,7 @@ fn marked(sql: &str) -> Vec<(char, bool)> {
 }
 
 /// The end of the quoted text or comment that starts at `i`, or `i`. `/*! … */` is SQL.
-fn skip(c: &[char], i: usize) -> usize {
+pub fn skip(c: &[char], i: usize) -> usize {
     let at = |n: usize| c.get(n).copied();
     let line = |from: usize| c[from..].iter().position(|c| *c == '\n').map_or(c.len(), |n| from + n);
     match c[i] {

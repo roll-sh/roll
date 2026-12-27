@@ -1,4 +1,4 @@
-2026-12-27, engine of bdbe3f5c8e, on the example `serve` (debug build) with the normal stack: it lived through all of these, and
+2026-12-27, engine of c3b23be290, on the example `serve` (debug build) with the normal stack: it lived through all of these, and
 through derived tables 250 deep.
 
 Django                  works

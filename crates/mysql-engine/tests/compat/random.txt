@@ -1,18 +1,24 @@
-2026-12-27, engine of bdbe3f5c8e: 12,303 statements over random schemas (seeds from 131000 and 132000 as customers write them, 133000 anything
-the grammar allows), 1,810 of them writes. 4,914 queries answered rows, 490,617 in all. MySQL has its binary log on.
-57 differ (0.5%); 44 more aren't counted, as MySQL answers them differently itself (optimizer off, no secondary indexes).
+2026-12-27, engine of c3b23be290: 10,160 statements over random schemas (seeds from 151000 and 152000 as customers write them, 153600, 153700
+and 153800 anything the grammar allows), 1,385 of them writes. 4,225 queries answered rows, 682,375 in all. MySQL has its binary log on.
+20 differ (0.2%); 40 more aren't counted, as MySQL answers them differently itself (optimizer off, no secondary indexes).
 After every write all tables are compared, and each index of ours with its table: no index disagreed.
 
-  9  what a transaction sees or locks: 1412 after another connection's ALTER, as decided (docs/mysql); and a job queue's SELECT ... ORDER BY ...
-     LIMIT ... FOR UPDATE, whose rows are right but which LOCKS TOO MUCH (up to the whole table when nothing matches)
- 37  collations, nearly all in what no customer writes: which of 1267, 1270 and 1271 is said, or none here; 1140
-  6  how many decimals IF and CASE show, a BIT or YEAR 0 in them, a long column's name cut by characters (by bytes there)
-  2  known: a DELETE of two tables, a trigger's cascade that takes rows of the statement (docs/mysql, "Better on purpose")
-  1  1264 of a CAST in a subquery of a DELETE is missing
-  2  where ours seems right: 0 < ANY over a join, and = ALL over an empty subquery with a window function
+  1  WRONG: a UNION told 'ABC' and 'abc' apart: an ENUM beside a text function of NULL is binary here (query/enum_in_expressions)
+  4  which rows a SELECT ... ORDER BY ... LIMIT ... FOR UPDATE locks: some more or fewer; the rows it answers are right
+  8  collations in what no customer writes: which of 1267, 1270 and 1271 is said, or none here
+  5  how many decimals IF and CASE show
+  2  known: a constant that is no number in a statement that changes rows (1292), a DELETE of two tables with a cascade
 
-Words in the languages' collations (random/words.rs), the same engine: 21,475 statements over 103 collations, 2,627 of them writes; 15,854
-answered rows, 333,399 in all. None differs; 19 aren't counted, as MySQL answers them differently itself. No index disagreed with its table.
+One run of this round broke off, as its client couldn't read an answer: a statement that is stopped (max_execution_time) while its client takes
+the rows slowly gets a part of them twice. 24 of 198 such answers were broken, of MySQL's none of 156. It was made up for by the last three seeds.
+
+Words in the languages' collations (random/words.rs), the same engine: 5,188 statements over 103 collations, 621 of them writes; 3,830
+answered rows, 66,531 in all. None differs; 2 aren't counted, as MySQL answers them differently itself. No index disagreed with its table.
+
+Through Node's mysql2 and its execute(), which sends numbers as DOUBLE, bigints as text: rounded bounds of nine number types, 24,768 questions,
+ours the same with and without an index in every one; 329 differ from MySQL's (numbers past 2^53, the largest unsigned one, a YEAR beside a small
+parameter, 1e300 beside a FLOAT). NULL and texts as parameters beside columns of four collations, 1,512: right but for the label of a NULL
+and what `ENUM` above does. The rows that a job queue locks, 357 questions: the rows answered are the same in all, 23 lock more, 21 fewer.
 
 Known, and left as they are (whoever finds them again needn't report them):
   - IF or CASE between a BIT and a number: MySQL sends the raw bytes and calls them DECIMAL, ours sends the number, which a client can read.
@@ -38,7 +44,16 @@ Known, and left as they are (whoever finds them again needn't report them):
   - x = ALL (SELECT CAST(...) ...) where no row passes the subquery's WHERE: 1264 there for a row that never gets through, here ALL of nothing.
   - EXISTS (SELECT DISTINCT c ... LIMIT 1 OFFSET 2), and the same with GROUP BY c: MySQL drops the DISTINCT or the GROUP BY and finds a third row
     where there are only two groups. Here there is none.
-  - A job queue with exactly one job left (WHERE state = 'new' ORDER BY id LIMIT 1 FOR UPDATE): while a worker holds it, another connection's
+  - A job queue with one or a few jobs left (WHERE state = 'new' ORDER BY id LIMIT 1 FOR UPDATE): while a worker holds it, another connection's
     INSERT of a job waits here. There it depends on the index that the statistics choose: with KEY (state, prio) it waits too.
   - A prepared statement that is executed again with a value of another type: MySQL keeps the type of the first execution (SELECT ? with 10, then
     with 'x', is 0), here each execution has its own.
+  - A parameter beside an integer (? + 1, IFNULL(?, id), n / ?) has an integer's type there, whatever the client sent; here it's a DOUBLE when the
+    client sends one, as Node's driver does with every number. The values are the same, but n / ? is "0.9000" there and 0.9 here.
+  - A text parameter '2.5' where a whole number belongs (INTERVAL ? DAY, LEFT(s, ?), ROUND(x, ?)): 3 there, 2 with a warning here.
+  - A NULL parameter's COLLATION() is the connection's there, binary here.
+  - 1264 of a CAST that is a column by itself says '(null)' here, where MySQL names the column.
+  - SELECT MAX(e) FROM t of an ENUM with an index: the last by the member's position there, by its text here, as the manual says and as MySQL has
+    it with a GROUP BY.
+  - GREATEST(s, ?) of two texts that are equal but for case or accents: the last there, the first here.
+  - LIMIT ? with the text '-1' (or one too large): all rows there, 1210 here.

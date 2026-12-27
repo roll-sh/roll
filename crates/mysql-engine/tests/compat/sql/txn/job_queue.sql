@@ -1,0 +1,24 @@
+-- Workers take jobs with SELECT ... FOR UPDATE SKIP LOCKED while others add some: who waits for whom.
+CREATE TABLE j (id INT PRIMARY KEY AUTO_INCREMENT, state VARCHAR(10), prio INT, KEY (state, prio));
+INSERT INTO j (state, prio) WITH RECURSIVE x AS (SELECT 1 n UNION ALL SELECT n + 1 FROM x WHERE n < 200) SELECT 'done', n % 5 FROM x;
+INSERT INTO j (state, prio) VALUES ('new', 1);
+ANALYZE TABLE j;
+s2: SET innodb_lock_wait_timeout = 1;
+BEGIN;
+SELECT id FROM j WHERE state = 'new' ORDER BY prio, id LIMIT 1 FOR UPDATE SKIP LOCKED;
+s2: SELECT id FROM j WHERE state = 'new' ORDER BY prio, id LIMIT 1 FOR UPDATE SKIP LOCKED;
+s2: UPDATE j SET prio = 9 WHERE id = 5;
+UPDATE j SET state = 'done' WHERE id = 201;
+COMMIT;
+BEGIN;
+SELECT id FROM j WHERE state = 'new' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED;
+s2: UPDATE j SET prio = 8 WHERE id = 5;
+s2: DELETE FROM j WHERE id = 6;
+COMMIT;
+INSERT INTO j (state, prio) VALUES ('new', 1), ('new', 2), ('new', 3), ('new', 1);
+BEGIN;
+SELECT id FROM j WHERE id = 202 FOR UPDATE;
+s2: SELECT id FROM j WHERE state = 'new' ORDER BY id LIMIT 2 FOR UPDATE SKIP LOCKED;
+s2: UPDATE j SET prio = 7 WHERE id = 205;
+COMMIT;
+DROP TABLE j;
