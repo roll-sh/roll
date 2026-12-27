@@ -945,8 +945,8 @@ fn binary_implicit_cast(source: u32, target: u32) -> bool {
 pub fn opclass_accepts(intype: u32, ty: &DataType) -> bool {
     intype == ty.oid()
         || intype == opclass_input(ty)
-        || matches!(ty, DataType::Varchar(_) | DataType::Text | DataType::Name)
-            && matches!(intype, 25 | 1043)
+        // (name isn't: its cast to text is a function.)
+        || matches!(ty, DataType::Varchar(_) | DataType::Text) && matches!(intype, 25 | 1043)
         // (text and varchar are binary-coercible to bpchar.)
         || matches!(ty, DataType::Varchar(_) | DataType::Text) && intype == 1042
         // (cidr is binary-coercible to inet.)
