@@ -222,8 +222,9 @@ when `ROLL_EDGE=1` (without it rolld is unchanged).
   listeners keep accepting and serving for `ROLL_EDGE_DRAIN_DELAY` (40 s) while the NLB takes the
   node out, with the dashboard's server beside them until then, and each HTTP answer closes its
   connection (Cloudflare keeps busy ones for good; the NLB moves only new ones); they stop accepting (a late
-  connection would hang on the socket the supervisor holds, so the delay outlasts the NLB) and
-  keep-alive HTTP connections close after their request in flight; the products drain, each
+  connection would hang on the socket the supervisor holds, so the delay outlasts the NLB), and
+  the HTTP connections they took close with their next answer, the silent ones after 3 s (10 s in a
+  swap, where there is no delay); beside that the products drain, each
   closing its own tenants' connections gradually as it hands them off (Redis over 2 s, CQL over
   a second, queues over the 5–10 s after their queues moved, since their connections don't need to
   move); only then does the edge close the TCP connections still open, the ones no product

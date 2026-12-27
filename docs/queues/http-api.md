@@ -790,6 +790,8 @@ When the broker drains, for a restart or an upgrade:
 - SSE streams get a `close` event and WebSockets a close frame (1001). Their unacknowledged
   messages go back to the queue.
 - Webhooks stop, returning their in-flight messages.
+- Other requests are answered as before. A new SSE stream gets only the `close` event, so that an
+  `EventSource` comes back by itself. A new WebSocket is refused with `503`.
 
 Clients should reconnect, and the load balancer will pick another broker.
 

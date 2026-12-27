@@ -111,6 +111,7 @@ async fn read_v1<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Header> {
 pub struct SkipHeader<S> {
     inner: S,
     state: Skip,
+    _open: Option<crate::drain::Open>,
 }
 
 enum Skip {
@@ -125,7 +126,12 @@ enum Skip {
 
 impl<S> SkipHeader<S> {
     pub fn new(inner: S) -> Self {
-        Self { inner, state: Skip::Head { buf: [0; 16], len: 0 } }
+        Self { inner, state: Skip::Head { buf: [0; 16], len: 0 }, _open: None }
+    }
+
+    /// One a drain counts for as long as it lives ([`crate::Drain::opened`]).
+    pub fn counted(self, open: crate::drain::Open) -> Self {
+        Self { _open: Some(open), ..self }
     }
 }
 

@@ -18,6 +18,7 @@ use crate::trusted::TrustedProxies;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, header};
+use http_body_util::BodyExt as _;
 use hyper::body::Incoming;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -79,12 +80,21 @@ pub struct HttpsConfig {
 /// The ALPN the HTTPS listener offers.
 pub const ALPN: &[&[u8]] = &[b"http/1.1"];
 
-/// Serve HTTPS on `listener` until the drain stops accepting; then keep-alive connections are
-/// closed after their request in flight, so clients reconnect through another node. From the drain's
-/// start each answer already says `Connection: close`: a load balancer moves new connections only,
-/// and Cloudflare keeps its own busy for as long as they last, so without it a stopping node had as
-/// many requests in its last second as before, and closing under them failed some. Requests in
-/// flight (a clone, a forwarded push) aren't cut by the edge: they finish, or end with the process.
+/// While `drain` runs, an answer closes its connection, so that the client's next one goes where
+/// the listener is still open. A WebSocket's 101 stays as it is (and HTTP/2 has no such header).
+pub fn close_with_answer(drain: &Drain, resp: &mut Response<Body>) {
+    if drain.is_draining() && resp.status() != StatusCode::SWITCHING_PROTOCOLS {
+        resp.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+}
+
+/// Serve HTTPS on `listener` until the drain stops accepting. From the drain's start each answer
+/// says `Connection: close`: a load balancer moves new connections only, and Cloudflare keeps its
+/// own busy for as long as they last, so without it a stopping node had as many requests in its last
+/// second as before, and closing under them failed some. What the listener took is served: a
+/// connection with no request in flight is closed only after a few seconds ([`crate::drain`]), as
+/// its request may be on the way. Requests in flight (a clone, a forwarded push) aren't cut by the
+/// edge: they finish, or end with the process, and their connection closes behind them.
 pub async fn serve(listener: TcpListener, tls: Arc<ServerConfig>, cfg: Arc<HttpsConfig>, routes: Arc<dyn Routes>, drain: Drain) -> std::io::Result<()> {
     let opts = cfg.listen;
     let pick = {
@@ -94,7 +104,7 @@ pub async fn serve(listener: TcpListener, tls: Arc<ServerConfig>, cfg: Arc<Https
             _ => tls.clone(),
         })
     };
-    listener::serve_tcp(listener, opts, drain.clone(), move |sock, peer| {
+    listener::accept(listener, opts, drain.clone(), true, move |sock, peer| {
         let (cfg, routes, drain, pick) = (cfg.clone(), routes.clone(), drain.clone(), pick.clone());
         async move {
             let (stream, accepted) = match tokio::time::timeout(opts.handshake_timeout, listener::handshake_by_name(sock, peer, pick.as_ref())).await {
@@ -103,16 +113,31 @@ pub async fn serve(listener: TcpListener, tls: Arc<ServerConfig>, cfg: Arc<Https
                 Err(_) => return debug!(%peer, "edge: TLS handshake timed out"),
             };
             let stopping = drain.clone();
+            // Held by each request too, until its answer's last byte.
+            let requests = Arc::new(());
+            let request = Arc::downgrade(&requests);
             let svc = hyper::service::service_fn(move |req| {
-                let (cfg, routes, accepted, stopping) = (cfg.clone(), routes.clone(), accepted.clone(), stopping.clone());
+                let (cfg, routes, accepted, stopping, held) = (cfg.clone(), routes.clone(), accepted.clone(), stopping.clone(), request.upgrade());
                 async move {
                     let mut resp = handle(req, &accepted, &cfg, routes.as_ref()).await;
-                    if stopping.is_draining() && resp.status() != StatusCode::SWITCHING_PROTOCOLS {
-                        resp.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("close"));
-                    }
-                    Ok::<_, Infallible>(resp)
+                    close_with_answer(&stopping, &mut resp);
+                    // `map_err` for what its closure owns: it goes with the body.
+                    Ok::<_, Infallible>(resp.map(|body| {
+                        Body::new(body.map_err(move |e| {
+                            let _held = &held;
+                            e
+                        }))
+                    }))
                 }
             });
+            // An answer under way may have begun without `Connection: close` (an event stream's):
+            // its connection must not stay open behind it, for a client to ask on again.
+            let last = async {
+                drain.refusing().await;
+                if Arc::strong_count(&requests) == 1 {
+                    drain.finishing().await;
+                }
+            };
             let conn = hyper::server::conn::http1::Builder::new()
                 .timer(TokioTimer::new())
                 .header_read_timeout(Duration::from_secs(30))
@@ -121,7 +146,7 @@ pub async fn serve(listener: TcpListener, tls: Arc<ServerConfig>, cfg: Arc<Https
             tokio::pin!(conn);
             let result = tokio::select! {
                 r = conn.as_mut() => r,
-                _ = drain.refusing() => {
+                _ = last => {
                     conn.as_mut().graceful_shutdown();
                     conn.await
                 }
@@ -142,18 +167,20 @@ pub const ACME_CHALLENGE_PATH: &str = "/.well-known/acme-challenge/";
 /// anything else under that path, is a 404); every other request is redirected to HTTPS. Nothing
 /// is served in the clear.
 pub async fn serve_plain(listener: TcpListener, opts: ListenOptions, challenges: Arc<Http01>, drain: Drain) -> std::io::Result<()> {
-    listener::serve_tcp(listener, opts, drain.clone(), move |sock, peer| {
+    listener::accept(listener, opts, drain.clone(), true, move |sock, peer| {
         let (challenges, drain) = (challenges.clone(), drain.clone());
         async move {
+            let stopping = drain.clone();
             let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
-                let challenges = challenges.clone();
-                async move { Ok::<_, Infallible>(plain(&req, &challenges)) }
+                let mut resp = plain(&req, &challenges);
+                close_with_answer(&stopping, &mut resp);
+                std::future::ready(Ok::<_, Infallible>(resp))
             });
             let conn = hyper::server::conn::http1::Builder::new().timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(10)).serve_connection(TokioIo::new(sock), svc);
             tokio::pin!(conn);
             let result = tokio::select! {
                 r = conn.as_mut() => r,
-                _ = drain.refusing() => {
+                _ = drain.finishing() => {
                     conn.as_mut().graceful_shutdown();
                     conn.await
                 }
