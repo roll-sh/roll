@@ -1,0 +1,39 @@
+# What a partition's expression and an index's may depend on: nothing of whoever asks.
+root: create database app
+root: create table app.u1 (id int, at datetime, primary key (id, at)) partition by hash (unix_timestamp(at)) partitions 7
+  ! 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+root: create table app.u2 (t time primary key) partition by hash (to_days(t)) partitions 5
+  ! 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+root: create table app.u3 (t time primary key) partition by hash (weekday(t)) partitions 5
+  ! 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+root: create table app.u4 (t time primary key) partition by hash (extract(day from t)) partitions 5
+  ! 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+root: create table app.u5 (c varchar(20) primary key) partition by hash (to_days(c)) partitions 5
+  ! 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+root: create table app.u6 (c varchar(20) primary key) partition by hash (month(c)) partitions 5
+  ! 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+root: create table app.u7 (n int primary key) partition by hash (year(n)) partitions 5
+  ! 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+root: create table app.u8 (id int, at datetime, t time, primary key (id, at, t)) partition by hash (datediff(at, t)) partitions 5
+  ! 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+root: create table app.u9 (at datetime primary key) partition by hash (time_to_sec(at)) partitions 5
+root: create table app.ua (d date primary key) partition by hash (hour(d)) partitions 5
+  ! 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+root: create table app.ub (at timestamp primary key) partition by hash (unix_timestamp(at)) partitions 7
+root: create table app.uc (t time primary key) partition by hash (hour(t)) partitions 5
+root: create table app.ud (at datetime primary key) partition by hash (to_seconds(at)) partitions 5
+root: create table app.f (id int primary key, n int, key k ((from_unixtime(n))))
+root: set time_zone = '+00:00'
+root: insert into app.f values (1, 0), (2, 32400)
+root: select id from app.f where from_unixtime(n) = '1970-01-01 09:00:00'
+  | 2
+root: set time_zone = '+09:00'
+root: select id from app.f where from_unixtime(n) = '1970-01-01 09:00:00'
+  | 2
+root: select id from app.f ignore index (k) where from_unixtime(n) = '1970-01-01 09:00:00'
+  | 1
+root: create table app.v (a int, s int, key k ((s + 1000000)))
+root: create view app.w as select `a` from app.v
+root: insert into app.v values (1, 2)
+root: select * from app.w
+  | 1
