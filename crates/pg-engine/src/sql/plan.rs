@@ -1894,6 +1894,9 @@ pub enum Plan {
         /// A FROM item's call (a function scan), like `Context::scan`.
         scan: bool,
         row: CallRow,
+        /// Who bound it may not run it (`Binder::refused`), whatever its language: it asks as it is run, of the user given
+        /// (None: the current one).
+        refused: Option<Option<u32>>,
     },
     /// A security_barrier view's query (or a subquery planned apart): the statement's
     /// quals that may leak its rows' values stay above it; EXPLAIN shows a Subquery Scan

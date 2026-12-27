@@ -3503,8 +3503,9 @@ impl<'c, 'a> Interp<'c, 'a> {
             fd.check(&cur, ctx)?;
         }
         // A record's field type comes from its latest assignment, so the
-        // declaration couldn't install this check on the variable.
-        if var.dynamic
+        // declaration couldn't install this check on the variable. (NEW's are looked for when one is assigned: most
+        // triggers don't.)
+        if (var.dynamic || var.domain.is_none() && ctx.with_catalog(|c| !c.no_field_domains()))
             && let (Some(f), DataType::Row(row)) = (p.field, &var.ty)
             && let Some(domains) = ctx.catalog().row_field_domains(row)
             && let Some(&Some(oid)) = domains.get(f)

@@ -243,6 +243,18 @@ fn store(lr: &LocalRel, rel: &RemoteRel, tuple: &[Col], ctx: &ExecCtx) -> Result
     Ok(row)
 }
 
+/// EXECUTE on what the defaults of the columns `omitted` and the generated columns call, of whoever applies the change: the
+/// rules were bound before the worker became the table's owner.
+fn may_fill(rules: &TableRules, omitted: impl Fn(usize) -> bool, ctx: &ExecCtx) -> Result<()> {
+    for (i, c) in rules.column_calls.iter().flat_map(|c| c.iter()).enumerate() {
+        if omitted(i) {
+            crate::sql::binder::perms::may_call(&c.default, ctx)?;
+        }
+        crate::sql::binder::perms::may_call(&c.generated, ctx)?;
+    }
+    Ok(())
+}
+
 /// apply_handle_insert: the new row, its columns the publisher doesn't send defaulted
 /// (slot_fill_defaults).
 pub fn insert(lr: &LocalRel, rel: &RemoteRel, new: &[Col], ctx: &ExecCtx) -> Result<()> {
@@ -250,6 +262,7 @@ pub fn insert(lr: &LocalRel, rel: &RemoteRel, new: &[Col], ctx: &ExecCtx) -> Res
     for i in 0..lr.attrmap.len() {
         src.push(input(lr, rel, i, new.get(i).copied().unwrap_or(Col::Null), ctx)?);
     }
+    may_fill(&lr.target.rules, |i| !lr.attrmap.contains(&i), ctx)?;
     let row = crate::exec::dml::new_row(&lr.target.rules, &lr.attrmap, src, ctx)?;
     target_check(&lr.target.rules.table, crate::catalog::acl::INSERT, ctx)?;
     xr::insert(&lr.target, row, ctx)
@@ -373,6 +386,7 @@ pub fn update(lr: &LocalRel, rel: &RemoteRel, old: Option<&[Col]>, new: &[Col], 
         origin_differs("update_origin_differs", "Updating the row that was", &p, xmin, &old_row, Some(&leaf_row(remote)), origin, ctx);
     let outcome = differs.map_or(Outcome::Applied, |(k, d)| Outcome::Logged(k, d));
     target_check(&p.rules.table, crate::catalog::acl::UPDATE, ctx)?;
+    may_fill(&p.rules, |_| false, ctx)?;
     let mut new_row = old_row.clone();
     for (c, v) in &p.sets {
         new_row[*c] = v.clone();

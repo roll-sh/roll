@@ -50575,16 +50575,21 @@ functions with the rights of whoever writes, and EXECUTE on them is asked for. (
   a partition key's operator class outside pg_catalog and an identity's sequence are shown without
   their schema; EXPLAIN shows "*TARGET*" for the relation under a view that has rules.
 - A user's operator or cast asks for EXECUTE on its function too, in every statement (`Binder::require_routine`).
-- A function the current user may not run (`Binder::refused`) is bound as a call: nothing evaluates or inlines it while the statement is planned, nor what its
-  body calls (`Binder::unrun`), and its node asks again when it is evaluated (`FnShow::refused`), so that a kept plan runs for who may. Whoever adds a place
-  that evaluates an expression while binding has to leave it alone where `unrun` is set, and whoever binds an expression to run it by itself has to call
+- The body of a function the current user may not run (`Binder::refused`) isn't read (`bind_user_body`, which every way to a body goes through): its call is a
+  `PlCall` in any language, and that asks as it runs (`PlCall::refused`, `FnShow::refused`), so that a kept plan runs for who may. Binding the body and only
+  keeping it from running was not enough: an estimate, a literal in it, its record type ran what it calls. A C function, or a built-in under a name of the
+  user's, is `closed` then: it asks wherever it is evaluated (`Binder::engine_call`). Whoever binds an expression to run it by itself has to call
   `check_perms` first: that is when 18.6 asks.
-  A C function, or a built-in under a name of the user's, that is refused is `closed`: it asks wherever it is evaluated (`Binder::engine_call`).
 - A domain's constraints carry what they call (`DomainCoerce::calls`) and ask before the first value, wherever one is made: PL/pgSQL's variables, JSON, input
-  functions, a foreign key's action. An UPDATE looks at the domains of the columns it sets only. ALTER COLUMN TYPE asks whoever alters, before a row is read.
-- An aggregate's functions are asked of the aggregate's owner (`Perms::agg_funcs`).
+  functions, a foreign key's action. An UPDATE looks at the
+  domains of the columns it sets, of generated ones and of what a BEFORE trigger changed; an INSERT at a trigger's changes too (`a369_domain_stored`). ALTER COLUMN TYPE asks whoever alters, before a row is read.
+- An aggregate's functions are asked of the aggregate's owner (`Perms::agg_funcs`), those for a moving frame where one moves (`window::moves`). Built-in
+  aggregates and window functions are asked for as well.
+- Logical apply asks for a default's and a generated column's functions as the table's owner (`apply_rows::may_fill`): its rules are bound before the switch.
 - Stricter than 18.6: what planning takes away (a branch that is never reached, a CTE nobody reads, an EXISTS' list, a strict call over NULL)
   is asked for all the same; and a prepared statement somebody else ran first doesn't keep a function's value for who may not run it.
-- Open: a built-in function revoked under its operator, and the equality DISTINCT and GROUP BY use, aren't asked for; a SQL function that returns a composite of
+- Open: an UPDATE that sets a column to itself checks its domain again (18.6 coerces nothing there: seen with a NOT VALID constraint only); PL/pgSQL's `new := row` is checked as the
+  row is stored, not at the assignment; an immutable call in a SECURITY DEFINER SQL function runs twice at its first call, and one over constants at PREPARE, not at EXECUTE; a CONTEXT line keeps a PL/pgSQL function's name as it was
+  before a GRANT or REVOKE on it, 18.6 writes it again; a built-in function revoked under its operator, and the equality DISTINCT and GROUP BY use, aren't asked for; a SQL function that returns a composite of
   one column gives that column where 18.6 uses a made cast to the composite.
-Tests: goldens `a369_execute_stored`, `_columns`, `_owner`, `_operators`, `_writers`, `_elsewhere`.
+Tests: goldens `a369_execute_stored`, `_columns`, `_owner`, `_operators`, `_writers`, `_elsewhere`, `_body_unread`.

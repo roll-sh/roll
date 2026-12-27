@@ -2063,6 +2063,11 @@ pub(super) struct Moving<'a> {
     pub mv: &'a crate::sql::plan::UserAgg,
 }
 
+/// Whether a user's aggregate runs `call` with its functions for a moving frame.
+pub(crate) fn moves(call: &WindowCall) -> bool {
+    Moving::of(call).is_some()
+}
+
 impl Moving<'_> {
     /// A call `compute_partition` runs in moving-aggregate mode: a frame whose head moves, an
     /// aggregate with a moving implementation and no DISTINCT, ORDER BY or volatile input.

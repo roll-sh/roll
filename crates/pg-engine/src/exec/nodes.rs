@@ -514,7 +514,13 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
             coll,
             scan,
             row,
+            refused,
         } => {
+            if let Some(user) = refused
+                && let Some(e) = crate::sql::binder::perms::may_not_run(func.oid, *user, ctx)
+            {
+                return Err(e);
+            }
             let vals = eval_all(args, &[], ctx)?;
             let _frame = scan.then(|| crate::stack::FnFrame::hold(crate::stack::PG_FUNCSCAN_FRAME));
             let mut rows = if func.strict && vals.iter().any(Value::is_null) {

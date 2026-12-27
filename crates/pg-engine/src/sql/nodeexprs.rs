@@ -163,7 +163,7 @@ macro_rules! node_walker {
                     }
                 }
                 Plan::FunctionScan { calls, ordinality: _, alias: _, cols: _, rti: _ } => srfs(calls, f),
-                Plan::PlCall { func: _, args, ncols: _, coll: _, scan: _, row: _ } => args.into_iter().for_each(f),
+                Plan::PlCall { func: _, args, ncols: _, coll: _, scan: _, row: _, refused: _ } => args.into_iter().for_each(f),
                 Plan::Barrier { input: _, alias: _, cols: _, secure: _, sorted: _, path: _, rti: _, copies: own } => {
                     if held == Held::All {
                         own.into_iter().for_each(f);
