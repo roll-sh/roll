@@ -393,7 +393,7 @@ function Details({ a, names }: { a: Approval; names: Names }) {
       <summary className="w-fit cursor-pointer list-none rounded-md transition-colors hover:text-fg [&::-webkit-details-marker]:hidden">Details</summary>
       <div className="mt-1 space-y-1 [overflow-wrap:anywhere]">
         <p className="font-mono">
-          {a.method} {shown(a.path)}
+          {a.method} {shown(a.path ?? a.route ?? "")}
           {a.query ? `?${shown(a.query)}` : ""}
           {a.tool && ` · ${a.tool}`}
         </p>

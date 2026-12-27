@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
-import { aboutAsk, untold, type About } from "@/lib/access-about";
+import { aboutAsk, approvableTogether, says, untold, type About } from "@/lib/access-about";
 import type { Approval } from "@/lib/access-api";
-import { approvableTogether, approvalsApi, askedBecause, says } from "@/lib/access-approvals";
+import { approvalsApi, askedBecause } from "@/lib/access-approvals";
 import { asking, type Names, type Part } from "@/lib/access-words";
 import { previewAskAt, type PreviewAsk } from "@/lib/home-waiting";
 import { useKnown } from "@/lib/known";

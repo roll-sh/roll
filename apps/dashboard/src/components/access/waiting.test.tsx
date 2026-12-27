@@ -1,9 +1,9 @@
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { aboutAsk, askLine, namesIn, untold } from "@/lib/access-about";
+import { aboutAsk, askLine, namesIn, says, untold } from "@/lib/access-about";
 import type { Approval } from "@/lib/access-api";
-import { answerHref, asksToBe, says } from "@/lib/access-approvals";
+import { answerHref, asksToBe } from "@/lib/access-approvals";
 import { forgetKnown } from "@/lib/known";
 import type { WorkspaceState } from "@/lib/workspace-store";
 import { Approvals } from "./approvals";
@@ -26,8 +26,10 @@ const cache = { kind: "redis", ref: "rdb_cache", name: "cache", bytes: 148 * 102
 const ws = vi.hoisted(() => ({ state: {} as object }));
 vi.mock("@/lib/workspace-store", async (orig) => ({ ...(await orig<typeof import("@/lib/workspace-store")>()), useWorkspace: () => ws.state, workspaceState: () => ws.state }));
 
-const waiting = (id: string, action: string, over: object = {}): Approval =>
-  ({ id, grant_id: "tok_1", grant_name: "cursor", product: "redis", action, resource: "rdb_cache", method: action === "delete" ? "DELETE" : "PATCH", route: "/v1/redis/databases/{id}", state: "pending", args: null, ...over }) as Approval;
+const waiting = (id: string, action: string, over: object = {}): Approval => {
+  const a = { id, grant_id: "tok_1", grant_name: "cursor", product: "redis", action, resource: "rdb_cache", method: action === "delete" ? "DELETE" : "PATCH", route: "/v1/redis/databases/{id}", state: "pending", args: null, ...over };
+  return { path: a.route.replace("{id}", a.resource), ...a } as Approval;
+};
 const who = vi.hoisted(() => ({ session: { status: "signed_out" } as object }));
 vi.mock("@/lib/accounts-session", async (orig) => ({ ...(await orig<typeof import("@/lib/accounts-session")>()), useSession: () => who.session }));
 const elevations = vi.hoisted(() => [] as object[]);
@@ -84,7 +86,8 @@ describe("waiting approvals", () => {
   });
 
   it("says on its page what the headers of a request change", async () => {
-    pending.list = [waiting("apr_1", "admin", { product: "apps", resource: "svc_api", carries: [{ says: "goes past the deploy freeze and the environment's approvals" }, { says: "sent with roll-callback", value: "https://a.test" }] })];
+    // Without a path too: a field that's missing never takes the page away.
+    pending.list = [waiting("apr_1", "admin", { product: "apps", resource: "svc_api", path: undefined, carries: [{ says: "goes past the deploy freeze and the environment's approvals" }, { says: "sent with roll-callback", value: "https://a.test" }] })];
     at.pathname = "/dashboard/access/approvals";
     render(<Approvals />);
     const asks = await within(await screen.findByRole("region", { name: "Waiting for you" })).findByRole("article");

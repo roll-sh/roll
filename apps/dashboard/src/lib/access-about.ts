@@ -6,11 +6,11 @@
 import { searchOf } from "@/components/resource/address";
 import { opensPage } from "@/components/resource/page";
 import type { Approval } from "./access-api";
-import { approvalWhere } from "./access-approvals";
+import { approvalWhere, RISKY } from "./access-approvals";
 import { asking, isId, KIND, phraseOf, type Names } from "./access-words";
 import type { Logo } from "./logos";
 import { formatBytes } from "./roll-api";
-import { seen, type SentLine } from "./sent";
+import { pathLines, seen, type SentLine } from "./sent";
 import type { ResourceKind, WorkspaceProject } from "./workspace-api";
 import { KIND_PRODUCT, type ResourceView } from "./workspace-resources";
 import type { WorkspaceState } from "./workspace-store";
@@ -121,6 +121,25 @@ export function untold(a: Approval, about: About | null, names: Names): SentLine
   const which = !r || named(r) || (isId(r) && about?.is.includes(r)) || !!project || named(names.thing(a.product, r)) || (cut > 0 && named(names.thing(a.product, r.slice(0, cut))) && named(r.slice(cut + 1)));
   const where = about || a.method === "ELEVATE" ? "" : approvalWhere(a);
   return [...(which ? [] : [{ name: "which one", value: seen(r!), said: false }]), ...(where ? [{ name: "where", value: seen(where), said: false }] : [])];
+}
+
+/** Whether a request says more than its line does: a body, a query, a header that changes it, a second name in its path, or more that one yes covers. It's read on its page before a yes. */
+export const says = (a: Approval): boolean => (a.args !== null && a.args !== undefined) || !!a.query || !!a.carries?.length || !!a.also || !!a.also_more?.length || pathLines(a, a.resource, a.environment).length > 0;
+
+/**
+ * A token's waiting requests a person may approve together, among those they can see: two or
+ * more, none risky, none in production and none that says more than its line does (`says`:
+ * those are read one by one, on their page).
+ */
+export function approvableTogether(shown: Approval[]): { grant_id: string; grant_name: string; ids: string[] }[] {
+  const by = new Map<string, { grant_id: string; grant_name: string; ids: string[] }>();
+  for (const a of shown) {
+    if (RISKY.includes(a.action) || a.environment === "production" || says(a)) continue;
+    const g = by.get(a.grant_id) ?? { grant_id: a.grant_id, grant_name: a.grant_name, ids: [] };
+    g.ids.push(a.id);
+    by.set(a.grant_id, g);
+  }
+  return [...by.values()].filter((g) => g.ids.length > 1);
 }
 
 /** "uses it": what comes after its apps' names. */

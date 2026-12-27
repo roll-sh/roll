@@ -7,7 +7,6 @@
 
 import type { Action, Approval, ApprovalState, AskKind, Elevation, ElevationAsk, ElevationState, FactorProof, Remember } from "./access-api";
 import { call } from "./roll-api";
-import { pathLines } from "./sent";
 
 export const approvalPath = (id: string) => `/v1/access/approvals/${encodeURIComponent(id)}`;
 
@@ -59,25 +58,6 @@ export function approvalWhere(a: Pick<Approval, "environment" | "scope_path"> & 
 
 /** Actions that destroy, ship, expose a credential or change who may do what: approve them with care. */
 export const RISKY: Action[] = ["delete", "deploy", "reveal", "admin"];
-
-/** Whether a request says more than its line does: a body, a query, a header that changes it, a second name in its path, or more that one yes covers. It's read on its page before a yes. */
-export const says = (a: Approval): boolean => (a.args !== null && a.args !== undefined) || !!a.query || !!a.carries?.length || !!a.also || !!a.also_more?.length || pathLines(a, a.resource, a.environment).length > 0;
-
-/**
- * A token's waiting requests a person may approve together, among those they can see: two or
- * more, none risky, none in production and none that says more than its line does (`says`:
- * those are read one by one, on their page).
- */
-export function approvableTogether(shown: Approval[]): { grant_id: string; grant_name: string; ids: string[] }[] {
-  const by = new Map<string, { grant_id: string; grant_name: string; ids: string[] }>();
-  for (const a of shown) {
-    if (RISKY.includes(a.action) || a.environment === "production" || says(a)) continue;
-    const g = by.get(a.grant_id) ?? { grant_id: a.grant_id, grant_name: a.grant_name, ids: [] };
-    g.ids.push(a.id);
-    by.set(a.grant_id, g);
-  }
-  return [...by.values()].filter((g) => g.ids.length > 1);
-}
 
 export const PRODUCT_NAMES: Record<string, string> = {
   "*": "Everything",

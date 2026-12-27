@@ -12,7 +12,7 @@ import { approvalPath as approval, approvalsApi, approvalWhere, askedBecause, is
 import { agentsAskSaid, approvalSaid, describeHours, DO, neverSaid, NO_NAMES, wholeRule } from "./access-words";
 import { apiHeaders, call, apiUrl, ROLL_API } from "./roll-api";
 
-export { approvableTogether, approvalsApi, approvalWhere, askedBecause, productName, RISKY } from "./access-approvals";
+export { approvalsApi, approvalWhere, askedBecause, productName, RISKY } from "./access-approvals";
 
 export const ACTIONS = ["read", "write", "delete", "reveal", "deploy", "admin", "scan"] as const;
 export type Action = (typeof ACTIONS)[number];
