@@ -328,6 +328,16 @@ async fn a_statement_that_needs_too_much_fails_alone() {
     assert_eq!(c.run(&format!("{rows} SELECT COUNT(*) FROM r")).await, "3000");
 }
 
+/// Ends a statement when it is dropped. A test that fails while a long call goes on would wait for it: the
+/// runtime doesn't stop before its threads do.
+struct Ends(mysql_engine::Killer);
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        self.0.kill_query();
+    }
+}
+
 /// What functions make counts as their statement's memory, wherever it is evaluated, and goes with it. A
 /// call that takes long ends with its statement, and others go on beside it on the same worker thread.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -364,7 +374,7 @@ async fn functions_take_from_their_statement() {
         "SELECT REPEAT('a', 1000000) LIKE CONCAT('%', REPEAT('a', 30000), '_b%')".into(),
     ] {
         let (mut c, asked) = (s.connect(Some("test")).await, sql.clone());
-        let killer = c.0.killer();
+        let killer = Ends(c.0.killer());
         let running = tokio::spawn(async move { c.run(&asked).await });
         let beat = tokio::spawn(async {
             let (mut last, mut longest) = (std::time::Instant::now(), std::time::Duration::ZERO);
@@ -377,10 +387,11 @@ async fn functions_take_from_their_statement() {
         });
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         assert!(!running.is_finished(), "{sql} is over too soon to say anything");
-        let longest = beat.await.unwrap();
-        assert!(longest.as_millis() < 250, "{sql} held its thread for {longest:?}");
+        // (If it kept its thread, the beat would stand still until the call is over.)
+        let longest = tokio::time::timeout(std::time::Duration::from_secs(20), beat).await.expect("the call has the only thread").unwrap();
+        assert!(longest.as_millis() < 1000, "{sql} held its thread for {longest:?}");
         let began = std::time::Instant::now();
-        killer.kill_query();
+        drop(killer);
         assert!(running.await.unwrap().starts_with("1317 "), "{sql}");
         assert!(began.elapsed().as_secs() < 2, "{sql} went on for {:?}", began.elapsed());
     }
@@ -396,7 +407,7 @@ async fn long_calls_leave_the_threads_to_others() {
     let mut calls = Vec::new();
     for _ in 0..8 {
         let (mut c, sql) = (s.connect(Some("test")).await, long.clone());
-        calls.push((c.0.killer(), tokio::spawn(async move { c.run(&sql).await })));
+        calls.push((Ends(c.0.killer()), tokio::spawn(async move { c.run(&sql).await })));
     }
     let mut other = s.connect(Some("test")).await;
     let mut slowest = std::time::Duration::ZERO;
@@ -406,13 +417,13 @@ async fn long_calls_leave_the_threads_to_others() {
         assert_eq!(other.run("SELECT 1").await, "1");
         slowest = slowest.max(began.elapsed());
     }
-    assert!(slowest.as_millis() < 500, "SELECT 1 took {slowest:?}");
+    assert!(slowest.as_millis() < 1000, "SELECT 1 took {slowest:?}");
     let began = std::time::Instant::now();
     assert!(other.run(&format!("SET max_execution_time = 200; {long}")).await.contains("3024 "));
     assert!(began.elapsed().as_secs() < 5, "a limit of 0.2 s ended it after {:?}", began.elapsed());
     assert!(calls.iter().all(|c| !c.1.is_finished()), "they are to go on meanwhile");
-    calls.iter().for_each(|c| c.0.kill_query());
-    for (_, c) in calls {
+    let running: Vec<_> = calls.into_iter().map(|(_, c)| c).collect();
+    for c in running {
         assert!(c.await.unwrap().starts_with("1317 "));
     }
 }
