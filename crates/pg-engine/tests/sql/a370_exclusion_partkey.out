@@ -1,0 +1,139 @@
+> create extension btree_gist
+-- CREATE EXTENSION
+
+> create collation ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> create collation de (provider = icu, locale = 'en-US')
+-- CREATE COLLATION
+
+> create view cons as select conrelid::regclass::text t, contype, pg_get_constraintdef(oid) d from pg_constraint where contype in ('x', 'p', 'u') and connamespace = 'public'::regnamespace order by 1, 2, 3
+-- CREATE VIEW
+
+> create table d (a int, k int, r int4range, x text) partition by list (k)
+-- CREATE TABLE
+
+> alter table d add unique (a, r without overlaps)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: UNIQUE constraint on table "d" lacks column "k" which is part of the partition key.
+
+> alter table d add unique (a, k, r without overlaps)
+-- ALTER TABLE
+
+> alter table d add primary key (a, r without overlaps)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: PRIMARY KEY constraint on table "d" lacks column "k" which is part of the partition key.
+
+> alter table d add exclude using gist (a with =, k with <>)
+ERROR 0A000: cannot match partition key to index on column "k" using non-equal operator "<>"
+
+> alter table d add exclude using gist (a with =, r with &&)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: EXCLUDE constraint on table "d" lacks column "k" which is part of the partition key.
+
+> alter table d add exclude using gist (a with =, k with operator(pg_catalog.=))
+-- ALTER TABLE
+
+> create table e (a int, r int4range) partition by range (r)
+-- CREATE TABLE
+
+> alter table e add unique (a, r without overlaps)
+ERROR 0A000: cannot match partition key to index on column "r" using non-equal operator "&&"
+
+> alter table e add exclude using gist (a with =, r with &&)
+ERROR 0A000: cannot match partition key to index on column "r" using non-equal operator "&&"
+
+> alter table e add exclude using gist (r with =)
+-- ALTER TABLE
+
+> create table f (a int, x text) partition by list (x)
+-- CREATE TABLE
+
+> alter table f add exclude using gist (a with =, x with =)
+-- ALTER TABLE
+
+> alter table f add exclude using gist (a with =, x collate ci with =)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: EXCLUDE constraint on table "f" lacks column "x" which is part of the partition key.
+
+> alter table f add exclude using gist (a with =, x collate de with =)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: EXCLUDE constraint on table "f" lacks column "x" which is part of the partition key.
+
+> alter table f add exclude using btree (x collate de with =, x with =)
+-- ALTER TABLE
+
+> create table g (a int, x text collate ci) partition by list (x collate "C")
+-- CREATE TABLE
+
+> alter table g add exclude using gist (x with =)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: EXCLUDE constraint on table "g" lacks column "x" which is part of the partition key.
+
+> alter table g add exclude using gist (x collate "C" with =)
+-- ALTER TABLE
+
+> create table h (a int) partition by list ((a + 1))
+-- CREATE TABLE
+
+> alter table h add exclude using gist (a with =)
+ERROR 0A000: unsupported EXCLUDE constraint with partition key definition
+DETAIL: EXCLUDE constraints cannot be used when partition keys include expressions.
+
+> create table i (a int, k int, r int4range, unique (a, r without overlaps), exclude using gist (a with =, k with =))
+-- CREATE TABLE
+
+> create table il (like i including all) partition by list (k)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: UNIQUE constraint on table "il" lacks column "k" which is part of the partition key.
+
+> create table ip (a int, k int, r int4range, unique (a, r without overlaps)) partition by list (a)
+-- CREATE TABLE
+
+> create table ip1 partition of ip for values in (1) partition by list (k)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: UNIQUE constraint on table "ip1" lacks column "k" which is part of the partition key.
+
+> create table ip2 (a int, k int, r int4range) partition by hash (k)
+-- CREATE TABLE
+
+> alter table ip attach partition ip2 for values in (2)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: UNIQUE constraint on table "ip2" lacks column "k" which is part of the partition key.
+
+> create table u (a int, k int, r int4range, unique (a, r without overlaps)) partition by list (a)
+-- CREATE TABLE
+
+> create table u1 partition of u for values in (1)
+-- CREATE TABLE
+
+> create table u2 partition of u for values in (2) partition by range (k, a)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: UNIQUE constraint on table "u2" lacks column "k" which is part of the partition key.
+
+> create table v (a int, k int, x text) partition by range (a, k)
+-- CREATE TABLE
+
+> alter table v add exclude using gist (a with =, x with =)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: EXCLUDE constraint on table "v" lacks column "k" which is part of the partition key.
+
+> alter table v add exclude using gist (x with =, k with =)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: EXCLUDE constraint on table "v" lacks column "a" which is part of the partition key.
+
+> select * from cons
+t:text | contype:char | d:text
+d | u | UNIQUE (a, k, r WITHOUT OVERLAPS)
+d | x | EXCLUDE USING gist (a WITH =, k WITH =)
+e | x | EXCLUDE USING gist (r WITH =)
+f | x | EXCLUDE USING btree (x COLLATE de WITH =, x WITH =)
+f | x | EXCLUDE USING gist (a WITH =, x WITH =)
+g | x | EXCLUDE USING gist (x COLLATE "C" WITH =)
+i | u | UNIQUE (a, r WITHOUT OVERLAPS)
+i | x | EXCLUDE USING gist (a WITH =, k WITH =)
+ip | u | UNIQUE (a, r WITHOUT OVERLAPS)
+u | u | UNIQUE (a, r WITHOUT OVERLAPS)
+u1 | u | UNIQUE (a, r WITHOUT OVERLAPS)
+-- SELECT 11
+
