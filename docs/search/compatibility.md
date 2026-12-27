@@ -2774,8 +2774,12 @@ Checked against Elasticsearch 9.5.5 (captures in
   the search is answered.
 - What matching a wildcard, a regular expression, a fuzzy word or a term in any case takes is
   charged to `request` before it's built and until the search is answered, in a query, a
-  suggester and ES|QL's `LIKE` and `RLIKE`. A stored `percolator` query with a pattern too large
-  to build matches nothing.
+  suggester and ES|QL's `LIKE` and `RLIKE`. A regular expression in a query takes at most the
+  work a search's `include` and `exclude` patterns may, and so do the patterns of an ES|QL query
+  together. A heavier one is refused with `too_complex_to_determinize_exception` (ES|QL: `Pattern
+  was too complex to determinize`), also where Elasticsearch would answer it: an `RLIKE` that
+  looks for some 500 quite different names anywhere in a value, for example. A stored
+  `percolator` query with a pattern too large to build matches nothing.
 - roll's differences in the `request` breaker, because one node serves many clusters:
   - everything charged to it (aggregations, ES|QL, kept results and contexts, buffered
     `_msearch` responses, snapshot transfers) is also charged to the node's budget, which only

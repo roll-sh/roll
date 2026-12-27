@@ -18,7 +18,9 @@
 
 use super::value::{Acc, V};
 use crate::error::EsResult;
+use parking_lot::Mutex;
 use search_aggs::memory::MemoryBudget;
+use search_codec::automaton::steps;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -38,6 +40,8 @@ struct Account {
     request: Arc<MemoryBudget>,
     /// Everything charged through this account and not yet released.
     held: AtomicU64,
+    /// The steps the query's patterns have left.
+    steps: Mutex<u64>,
 }
 
 impl Drop for Account {
@@ -49,7 +53,7 @@ impl Drop for Account {
 impl Memory {
     /// An account charging `request` (and its parent, the node's budget).
     pub fn new(request: Arc<MemoryBudget>) -> Memory {
-        Memory(Some(Arc::new(Account { request, held: AtomicU64::new(0) })))
+        Memory(Some(Arc::new(Account { request, held: AtomicU64::new(0), steps: Mutex::new(steps::REQUEST) })))
     }
 
     /// The account of a query on `cluster`: its `request` breaker, limit brought up to date.
@@ -92,11 +96,11 @@ impl Memory {
     }
 
     /// Runs `f` with the automata it builds charged to the query's breaker
-    /// ([`crate::breaker::charging_automata`]).
+    /// ([`crate::breaker::charging_automata`]) and to the steps all of the query's share.
     pub fn charging_automata<T>(&self, f: impl FnOnce() -> T) -> EsResult<T> {
         match &self.0 {
-            Some(a) => crate::breaker::charging_automata(|| a.request.clone(), f),
-            None => Ok(f()),
+            Some(a) => crate::breaker::charging_automata(|| a.request.clone(), || steps::within(&mut a.steps.lock(), f)),
+            None => Ok(steps::within(&mut { steps::REQUEST }, f)),
         }
     }
 
@@ -355,5 +359,20 @@ mod tests {
         assert_eq!((request.used(), node.used()), (100, 100));
         drop(mem);
         assert_eq!((request.used(), node.used()), (0, 0), "what was kept goes back when the query ends");
+    }
+
+    #[test]
+    fn the_patterns_of_a_query_share_their_steps() {
+        use search_codec::automaton::{dfa::DEFAULT_WORK_LIMIT, regexp};
+        let mem = Memory::new(MemoryBudget::new(1 << 20));
+        let steps = || mem.0.as_ref().unwrap().steps.lock();
+        let compile = || mem.charging_automata(|| regexp::compile("(logs|metrics)-.*", regexp::ALL, false, DEFAULT_WORK_LIMIT)).unwrap();
+        assert!(compile().is_ok());
+        let one = steps::REQUEST - *steps();
+        assert!(one > 0);
+        assert!(compile().is_ok());
+        assert_eq!(*steps(), steps::REQUEST - 2 * one);
+        *steps() = one - 1;
+        assert!(compile().is_err());
     }
 }
