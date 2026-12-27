@@ -1,0 +1,326 @@
+> create role a369p_u
+-- CREATE ROLE
+
+> create schema a369p_s
+-- CREATE SCHEMA
+
+> grant usage on schema a369p_s to public
+-- GRANT
+
+> create function a369p_s.f(int) returns int language plpgsql immutable as 'begin return $1; end'
+-- CREATE FUNCTION
+
+> create function a369p_s.v(int) returns bool language plpgsql volatile as 'begin return $1 > 0; end'
+-- CREATE FUNCTION
+
+> create function a369p_s.st(int) returns int language plpgsql strict as 'begin return $1; end'
+-- CREATE FUNCTION
+
+> create function a369p_s.up(text) returns text language internal immutable strict as 'upper'
+-- CREATE FUNCTION
+
+> create function a369p_s.rs(int) returns setof int language plpgsql as 'begin return next $1; end'
+-- CREATE FUNCTION
+
+> create operator a369p_s.=== (leftarg = int, rightarg = int, function = a369p_s.eq)
+ERROR 42883: function a369p_s.eq(integer, integer) does not exist
+
+> create function a369p_s.eq(int, int) returns bool language plpgsql immutable as 'begin return $1 = $2; end'
+-- CREATE FUNCTION
+
+> create operator a369p_s.=== (leftarg = int, rightarg = int, function = a369p_s.eq)
+-- CREATE OPERATOR
+
+> create domain a369p_s.d as int check (a369p_s.v(value))
+-- CREATE DOMAIN
+
+> create table a369p_s.t (i int, j int)
+-- CREATE TABLE
+
+> insert into a369p_s.t values (1, 2), (3, 4)
+-- INSERT 0 2
+
+> grant all on a369p_s.t to public
+-- GRANT
+
+> create view a369p_s.w as select i, a369p_s.f(j) as y from a369p_s.t
+-- CREATE VIEW
+
+> grant select on a369p_s.w to public
+-- GRANT
+
+> revoke execute on all functions in schema a369p_s from public
+-- REVOKE
+
+> set search_path = a369p_s
+-- SET
+
+> set role a369p_u
+-- SET
+
+> select 1 where false and f(1) = 1
+?column?:int4
+-- SELECT 0
+
+> select 1 from t where false and v(i)
+?column?:int4
+-- SELECT 0
+
+> select case when true then 1 else f(1) end
+f:int4
+1
+-- SELECT 1
+
+> select case when false then f(i) end from t
+case:int4
+NULL
+NULL
+-- SELECT 2
+
+> select case when false then f(1) end
+case:int4
+NULL
+-- SELECT 1
+
+> select coalesce(1, f(1))
+coalesce:int4
+1
+-- SELECT 1
+
+> select coalesce(true, v(i)) from t
+coalesce:bool
+t
+t
+-- SELECT 2
+
+> select 1 from t where true or v(i) limit 1
+?column?:int4
+1
+-- SELECT 1
+
+> with c as (select f(i) from t) select 1
+?column?:int4
+1
+-- SELECT 1
+
+> select exists (select f(i) from t)
+exists:bool
+t
+-- SELECT 1
+
+> select st(null)
+st:int4
+NULL
+-- SELECT 1
+
+> select up(null)
+up:text
+NULL
+-- SELECT 1
+
+> select case 1 when 1 then 1 when f(2) then 2 end
+case:int4
+1
+-- SELECT 1
+
+> select case when false then 1::d end
+case:int4
+NULL
+-- SELECT 1
+
+> prepare p as select case when true then 1 else f(1) end
+-- PREPARE
+
+> execute p
+f:int4
+1
+-- SELECT 1
+
+> prepare p2(bool) as select case when $1 then 1 else f(1) end
+-- PREPARE
+
+> execute p2(true)
+f:int4
+1
+-- SELECT 1
+
+> update t set j = case when true then j else f(1) end where i = 1
+-- UPDATE 1
+
+> insert into t values (case when true then 9 else f(1) end, 9)
+-- INSERT 0 1
+
+> do $$ declare x int; begin x := case when true then 1 else f(1) end; raise notice '%', x; end $$
+NOTICE 00000: 1
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> prepare p3(int) as select $1
+-- PREPARE
+
+> execute p3(case when true then 1 else f(1) end)
+?column?:int4
+1
+-- SELECT 1
+
+> execute p3(case when false then 1 else f(1) end)
+ERROR 42501: permission denied for function f
+
+> explain (costs off) execute p3(case when true then 1 else f(1) end)
+QUERY PLAN:text
+Result
+-- EXPLAIN
+
+> reset role
+-- RESET
+
+> create procedure pr(int) language plpgsql as 'begin null; end'
+-- CREATE PROCEDURE
+
+> grant execute on procedure pr(int) to a369p_u
+-- GRANT
+
+> set role a369p_u
+-- SET
+
+> call pr(case when false then 1 else f(1) end)
+ERROR 42501: permission denied for function f
+
+> do $$ begin call pr(case when true then 1 else f(1) end); if true or v(1) then raise notice 'if %', case when true then 2 else f(1) end; end if; end $$
+NOTICE 00000: if 2
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> do $$ begin call pr(case when false then 1 else f(1) end); exception when others then raise notice '%', sqlerrm; end $$
+NOTICE 00000: permission denied for function f
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> do $$ declare x int; begin x := case when false then 1 else f(1) end; exception when others then raise notice '%', sqlerrm; end $$
+NOTICE 00000: permission denied for function f
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> do $$ declare b bool := true; x int; begin x := case when b then 1 else f(1) end; exception when others then raise notice '%', sqlerrm; end $$
+NOTICE 00000: permission denied for function f
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> select 1 from t where v(i) and false or v(i)
+ERROR 42501: permission denied for function v
+
+> select case when i = 0 then f(i) end from t
+ERROR 42501: permission denied for function f
+
+> select case when i = 0 then f(1) end from t
+ERROR 42501: permission denied for function f
+
+> select coalesce(i, f(i)) from t
+ERROR 42501: permission denied for function f
+
+> select 1 from t where i = 1 or v(i)
+ERROR 42501: permission denied for function v
+
+> with c as (select f(i) as x from t) select count(x) from c
+ERROR 42501: permission denied for function f
+
+> with a as (select f(i) as x from t), b as (select x from a) select count(*) from b
+count:int8
+3
+-- SELECT 1
+
+> select exists (select 1 from t where v(i))
+ERROR 42501: permission denied for function v
+
+> select exists (select f(i) from t where v(i))
+ERROR 42501: permission denied for function v
+
+> select st(i) from t where false
+ERROR 42501: permission denied for function st
+
+> select f(i) from t where i > 100
+ERROR 42501: permission denied for function f
+
+> select case when false then 1 else f(1) end
+ERROR 42501: permission denied for function f
+
+> select f(1), case when true then 1 else f(1) end
+ERROR 42501: permission denied for function f
+
+> select * from w
+ERROR 42501: permission denied for function f
+
+> select i from w
+i:int4
+1
+3
+9
+-- SELECT 3
+
+> select y from w
+ERROR 42501: permission denied for function f
+
+> with c as (update t set j = f(1) where false returning 1) select 1
+ERROR 42501: permission denied for function f
+
+> select rs(1) where false
+ERROR 42501: permission denied for function rs
+
+> select count(*) from t a join t b on a.i operator(a369p_s.===) b.i
+ERROR 42501: permission denied for function eq
+
+> select 1 from t order by f(i)
+ERROR 42501: permission denied for function f
+
+> select 1 from t group by f(i)
+ERROR 42501: permission denied for function f
+
+> execute p2(false)
+ERROR 42501: permission denied for function f
+
+> insert into t select i, f(i) from t where false
+ERROR 42501: permission denied for function f
+
+> update t set j = f(j) where false
+ERROR 42501: permission denied for function f
+
+> delete from t where v(i) and i > 100
+ERROR 42501: permission denied for function v
+
+> explain (costs off) select case when i = 0 then f(i) end from t
+ERROR 42501: permission denied for function f
+
+> reset role
+-- RESET
+
+> reset search_path
+-- RESET
+
+> select * from a369p_s.t order by 1
+i:int4 | j:int4
+1 | 2
+3 | 4
+9 | 9
+-- SELECT 3
+
+> deallocate all
+-- DEALLOCATE ALL
+
+> drop schema a369p_s cascade
+NOTICE 00000: drop cascades to 11 other objects
+DETAIL: drop cascades to function a369p_s.f(integer)
+DETAIL: drop cascades to function a369p_s.v(integer)
+DETAIL: drop cascades to function a369p_s.st(integer)
+DETAIL: drop cascades to function a369p_s.up(text)
+DETAIL: drop cascades to function a369p_s.rs(integer)
+DETAIL: drop cascades to function a369p_s.eq(integer,integer)
+DETAIL: drop cascades to operator a369p_s.===(integer,integer)
+DETAIL: drop cascades to type a369p_s.d
+DETAIL: drop cascades to table a369p_s.t
+DETAIL: drop cascades to view a369p_s.w
+DETAIL: drop cascades to function a369p_s.pr(integer)
+-- DROP SCHEMA
+
+> drop role a369p_u
+-- DROP ROLE
+

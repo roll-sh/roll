@@ -50591,10 +50591,18 @@ functions with the rights of whoever writes, and EXECUTE on them is asked for. (
 - An aggregate's functions are asked of the aggregate's owner (`Perms::agg_funcs`), those for a moving frame where one moves (`window::moves`). Built-in
   aggregates and window functions are asked for as well.
 - Logical apply asks for a default's and a generated column's functions as the table's owner (`apply_rows::may_fill`): its rules are bound before the switch.
-- Stricter than 18.6: what planning takes away (a branch that is never reached, a CTE nobody reads, an EXISTS' list, a strict call over NULL)
-  is asked for all the same; and a prepared statement somebody else ran first doesn't keep a function's value for who may not run it.
+- What planning takes away (a branch that is never reached, a CTE nobody reads, an EXISTS' list, a strict call over NULL) isn't asked for, if it is a PL/pgSQL or SQL
+  function called by its name: such a call runs as a `PlCall` or not at all, and that asks. They are looked for in the finished plan (`binder/reached.rs`; `Perms::refused`,
+  `Perms::needed`), or in the expressions that are run by themselves (`Perms::expressions`). **Never relax this for an operator's function, a C function or a renamed
+  built-in** (stricter than 18.6 where one is planned away, and in a merge join, where 18.6 asks for none): the engine compares the keys of a hash or merge join, reads
+  an index and sends a clause to a foreign server without calling it, and the plan may have the keys only, so that neither a node nor the walk asks. Golden `a369_execute_joins`.
+- Stricter than 18.6: a function in FROM or a set-returning one is asked for where the plan has lost it, so is one in an argument of a CALL outside PL/pgSQL
+  (`bind_call` binds without planning), and a prepared statement somebody else ran first
+  doesn't keep a function's value for who may not run it.
 - Open: an UPDATE that sets a column to itself checks its domain again (18.6 coerces nothing there: seen with a NOT VALID constraint only); PL/pgSQL's `new := row` is checked as the
   row is stored, not at the assignment; an immutable call in a SECURITY DEFINER SQL function runs twice at its first call, and one over constants at PREPARE, not at EXECUTE; a CONTEXT line keeps a PL/pgSQL function's name as it was
   before a GRANT or REVOKE on it, 18.6 writes it again; a built-in function revoked under its operator, and the equality DISTINCT and GROUP BY use, aren't asked for; a SQL function that returns a composite of
   one column gives that column where 18.6 uses a made cast to the composite.
-Tests: goldens `a369_execute_stored`, `_columns`, `_owner`, `_operators`, `_writers`, `_elsewhere`, `_body_unread`.
+- Cost, thousand instructions a one-row insert (10,000 in one loop), before / with this: plain 29.27 / 29.36, a built-in CHECK 30.81 / 30.89, a user's functions in CHECK, DEFAULT and
+  index 80.40 / 84.10, a domain whose check calls one 69.61 / 72.99. The asking is about 1,200 instructions a function and row (`perms::may_not_run`).
+Tests: goldens `a369_execute_stored`, `_columns`, `_owner`, `_operators`, `_writers`, `_elsewhere`, `_body_unread`, `_planned_away`.

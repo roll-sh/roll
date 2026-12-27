@@ -6073,6 +6073,7 @@ impl Binder<'_, '_> {
                     _ => None,
                 }
             {
+                b.note_refused(&fdef, true);
                 let cols = vec![OutCol::new(name.clone(), e.ty())];
                 let plan = Plan::Project {
                     input: Arc::new(Plan::One),
@@ -6092,6 +6093,7 @@ impl Binder<'_, '_> {
             if fdef.language == "plpgsql" {
                 b.call_collation(&args)?;
             }
+            b.note_refused(&fdef, true);
             let at = b.sql_fn_at(&fdef, &args, place);
             // OUT parameters returned as one row value: expanded (and checked) outside the
             // function, as the scan reads its result.
@@ -6672,6 +6674,7 @@ impl Binder<'_, '_> {
         if fdef.language == "plpgsql" {
             self.call_collation(&args)?;
         }
+        self.note_refused(fdef, true);
         let at = self.sql_fn_at(fdef, &args, place);
         // OUT parameters returned as one row value: expanded (and checked) outside the
         // function, as the scan reads its result.

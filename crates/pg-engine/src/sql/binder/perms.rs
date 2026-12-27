@@ -31,6 +31,11 @@ pub struct Perms {
     pub funcs: Vec<u32>,
     /// The functions the aggregates called run, each asked of its aggregate's owner (ExecInitAgg): (owner, function).
     pub agg_funcs: Vec<(u32, u32)>,
+    /// Those of `funcs` whose calls were refused as they were bound: asked for only if the finished plan still has one
+    /// (`reached`).
+    pub refused: Vec<u32>,
+    /// Those of `funcs` that something else than such a call runs: a set-returning function, one in FROM, a default.
+    pub needed: Vec<u32>,
     /// Where each call being bound began noting `funcs`: EXECUTE is checked in the plan's
     /// expression order, a call before its arguments (ExecInitFunc), so a call's own
     /// function goes in ahead of what its arguments noted.
@@ -142,6 +147,8 @@ impl Perms {
                 self.funcs.push(*f);
             }
         }
+        self.refused.extend(&other.refused);
+        self.needed.extend(&other.needed);
         for f in &other.agg_funcs {
             if !self.agg_funcs.contains(f) {
                 self.agg_funcs.push(*f);
@@ -160,11 +167,27 @@ impl Perms {
         }
     }
 
+    /// `funcs` without the refused ones that nothing calls any more, `reached` being those still called.
+    fn only_reached(&mut self, reached: std::collections::HashSet<u32>) {
+        let (refused, needed) = (std::mem::take(&mut self.refused), &self.needed);
+        self.funcs.retain(|f| !refused.contains(f) || needed.contains(f) || reached.contains(f));
+    }
+
+    /// `exprs` are what was bound, and are run by themselves (`add_plan_locks` of a plan).
+    pub(crate) fn expressions(&mut self, exprs: &[crate::sql::expr::Expr]) {
+        if !self.refused.is_empty() {
+            self.only_reached(super::reached::refused_by(exprs));
+        }
+    }
+
     /// The tables `plan` scans or changes that the binding didn't note (inheritance members,
     /// partitions), then the indexes of every table locked, in the table's mode.
     /// (`members`: some table's inheritance members were put in, maybe in a sub-select, whose plans
     /// are looked at only then.)
     pub fn add_plan_locks(&mut self, plan: &Plan, cat: &crate::catalog::Catalog, members: bool) {
+        if !self.refused.is_empty() {
+            self.only_reached(super::reached::refused_in(plan));
+        }
         self.named_locks = self.locks.len();
         plan_locks(plan, &mut |oid, mode| self.note_lock(oid, mode));
         if members {
@@ -493,6 +516,19 @@ impl Binder<'_, '_> {
         may_not_run(f.oid, user, self.ctx)
     }
 
+    /// The call of `f` being bound, if it's refused to the current user, is asked for as the statement starts only where the
+    /// finished plan still has it (`reached`), or whatever becomes of it (`always`). Always, unless `f` can run in no other way
+    /// than as a `PlCall`, which asks: the engine compares the values of an operator or a function it has code for itself (a
+    /// join's keys, an index, a foreign server), and nothing asks there.
+    pub(crate) fn note_refused(&mut self, f: &crate::catalog::Function, always: bool) {
+        if self.agg_owner.is_none() && self.refused(f).is_some() {
+            match always {
+                true => self.perms.needed.push(f.oid),
+                false => self.perms.refused.push(f.oid),
+            }
+        }
+    }
+
     /// `d`, the engine's code for the user's function `f` (a C function's, or a built-in's under a name of the user's), asks
     /// wherever it runs if `f` is refused (`FuncDef::closed`): before anything is made of it, as what holds it then is a call,
     /// an operator of an IN, ANY or NULLIF, a FROM item, or a call inside of another expression.
@@ -501,6 +537,12 @@ impl Binder<'_, '_> {
             d.oid = f.oid;
             d.closed = true;
         }
+    }
+
+    /// EXECUTE on `oid` whatever the finished plan calls.
+    pub(crate) fn require_always(&mut self, oid: u32) {
+        self.require_function(oid);
+        self.perms.needed.push(oid);
     }
 
     /// `f`, a refused function of the engine's being bound if `refused`: the call isn't folded.

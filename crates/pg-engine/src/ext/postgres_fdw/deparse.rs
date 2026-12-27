@@ -110,7 +110,8 @@ pub fn string_literal(s: &str) -> String {
 /// arguments.
 fn user_call(sq: &crate::sql::expr::Subquery) -> Option<(&crate::sql::func::FuncDef, &[Expr])> {
     let c = sq.call.as_ref()?;
-    (!c.inline && sq.params.len() == c.nargs && c.def.oid >= FIRST_GENBKI).then(|| (&*c.def, &sq.params[..]))
+    // (Not one that was refused: it asks where it runs, here.)
+    (!c.inline && c.refused.is_none() && sq.params.len() == c.nargs && c.def.oid >= FIRST_GENBKI).then(|| (&*c.def, &sq.params[..]))
 }
 
 /// Whether a function or operator is an operator (its name is a symbol).

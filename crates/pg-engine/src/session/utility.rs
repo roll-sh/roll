@@ -744,6 +744,7 @@ impl Session {
                 given_exprs.push(e);
             }
             // (EvaluateParams: all of them are set up before any runs.)
+            b.perms.expressions(&given_exprs);
             b.check_perms()?;
             given_exprs.iter().map(|e| eval(e, &[], ctx)).collect::<Result<Vec<_>>>()
         })?;
