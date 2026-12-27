@@ -4,6 +4,7 @@ use crate::tokens::{NewToken, NewTokenBody, Token};
 use crate::{Address, Sqlite};
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -32,7 +33,9 @@ pub fn router(s: Arc<Sqlite>) -> Router {
         .route(&format!("{one}/dump"), get(dump))
         // Streamed: the largest database bounds it.
         .route(&format!("{one}/import"), post(import).layer(DefaultBodyLimit::disable()))
-        .route_layer(axum::middleware::from_fn_with_state(s.control.clone(), on_owner));
+        .route_layer(axum::middleware::from_fn_with_state(s.control.clone(), on_owner))
+        // Before anything of a body is read, here or at the owner.
+        .route_layer(axum::middleware::from_fn_with_state(s.clone(), counted));
     Router::new()
         .route("/v1/sqlite", get(info))
         .route("/v1/sqlite/databases", post(create))
@@ -113,6 +116,12 @@ async fn create_token(State(s): Me, Path(id): Path<String>, Body(b): Body<NewTok
 async fn revoke_token(State(s): Me, Path((id, token)): Path<(String, String)>) -> Result<Json<Value>> {
     s.tokens().revoke(&id, &token)?;
     Ok(Json(json!({ "revoked": token })))
+}
+
+/// Middleware: requests that use a database count for whoever pays for it, as the data API's do.
+async fn counted(State(s): Me, Path(p): Path<HashMap<String, String>>, req: Request, next: Next) -> Response {
+    let id = p.get("id").cloned().unwrap_or_default();
+    s.counted(&id, MAX_QUERY_BYTES, req, |req| next.run(req)).await
 }
 
 async fn query(State(s): Me, Path(id): Path<String>, Raw(body): Raw) -> Result<Response> {

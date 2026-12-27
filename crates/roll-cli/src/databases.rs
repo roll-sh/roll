@@ -528,7 +528,7 @@ pub async fn mysql(api: &Api, as_json: bool, cmd: Mysql) -> anyhow::Result<()> {
             let id = p.id(api, &db, false).await?;
             show(as_json, api.get(&format!("{}/users", p.one(&id))).await?, |v| {
                 for u in v.as_array().into_iter().flatten() {
-                    println!("{:<32} {:<10} password made {}", s(&u["login"]), s(&u["access"]), when(&u["password_ms"]));
+                    println!("{:<32} {:<10} password made {}", s(&u["login"]), u["access"].as_str().unwrap_or("in SQL"), when(&u["password_ms"]));
                 }
             })
         }

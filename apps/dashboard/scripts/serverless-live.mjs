@@ -2,7 +2,8 @@
 // database, writes and reads its rows, branches it, brings it back to an earlier moment, deletes it
 // and undoes that. What the pages can't read, and every request that was refused, is said.
 //
-//   ROLL_PRODUCTS=sqlite,mysql ROLL_ADMIN_TOKEN=<token> rolld      (its API on 127.0.0.1:7070, a home of its own)
+//   ROLL_PRODUCTS=sqlite,mysql,code ROLL_ADMIN_TOKEN=<token> rolld      (its API on 127.0.0.1:7070, a home of its own;
+//                                                                       roll code says that the token is an admin's)
 //   pnpm --filter dashboard build
 //   ROLL_ADMIN_TOKEN=<token> NODE_PATH=<where playwright-core is> CHROME=<a Chromium> node apps/dashboard/scripts/serverless-live.mjs <directory> [sqlite|mysql]
 //
@@ -63,14 +64,16 @@ async function walk(browser, kind) {
     await page.getByText(String(n), { exact: true }).first().waitFor({ timeout: 5000 });
   };
   const start = Date.now();
+  let id = "";
   await page.goto(`${BASE}/dashboard/${kind}`, { waitUntil: "load" });
   await step("made", async () => {
     await button("New database").click();
     await page.getByRole("textbox", { name: "Name", exact: true }).fill(name);
     await button("Create").click();
-    await page.waitForURL(/card=/, { timeout: 15_000 });
+    await page.waitForURL(/open\/|card=/, { timeout: 15_000 });
     await page.getByText(name).first().waitFor();
     await page.waitForTimeout(1500);
+    id = page.url().match(/(sq|my)-[a-z0-9]{12}/)[0];
   });
   await step("written", async () => {
     await place("sql");
@@ -91,7 +94,15 @@ async function walk(browser, kind) {
     await button("Make branch").click();
     await page.waitForURL(/branch=/, { timeout: 15_000 });
     await place("sql");
-    await run("delete from orders");
+    // It asks first: a whole table's rows go.
+    const box = page.getByRole("textbox", { name: "SQL" });
+    await box.fill("delete from orders");
+    await box.press("Control+Enter");
+    const yes = page.getByRole("button", { name: `Run on ${name}-try` });
+    await yes.waitFor({ timeout: 8000 });
+    const answered = page.waitForResponse((r) => r.url().includes("/query") && r.request().method() === "POST");
+    await yes.click();
+    if (!(await answered).ok()) throw new Error("delete from orders was refused");
     await rows(0);
   });
   await step("untouched by its branch", async () => {
@@ -123,7 +134,6 @@ async function walk(browser, kind) {
     await place("settings");
     await page.waitForTimeout(1500);
   });
-  const id = new URL(page.url()).searchParams.get("card").split(":")[1];
   await step("deleted", async () => {
     await button("Delete database").click();
     const typed = page.getByRole("textbox", { name: `Type ${name} to confirm` });
