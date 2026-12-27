@@ -94,7 +94,7 @@ impl<T> Future for Deep<'_, T> {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
         // One program's statement at work is many futures in each other, hundreds of kilobytes in a debug
         // build. The next program begins with as much again.
-        stacker::maybe_grow(1 << 20, 4 << 20, || self.0.as_mut().poll(cx))
+        stacker::maybe_grow(crate::walk::STEP_STACK, crate::walk::MORE_STACK, || self.0.as_mut().poll(cx))
     }
 }
 

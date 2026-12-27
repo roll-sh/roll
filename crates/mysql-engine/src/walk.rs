@@ -30,8 +30,11 @@ pub fn ahead<T>(f: impl FnOnce() -> T) -> T {
 const TALL: u32 = 32;
 /// Enough for the highest tree there can be, unoptimised.
 const TALL_STACK: usize = 24 << 20;
-/// What a statement and its large steps should have before them, whatever called them.
-const STEP_STACK: usize = 1 << 20;
+/// What a statement and its large steps should have before them, whatever called them: clearly more than anything asks
+/// for that is done for every value or row ([`ahead`]). Or one that began with a little more than that would fetch
+/// a stack for each of them, and the kernel's work is many times theirs. And less than a worker has in all.
+pub const STEP_STACK: usize = 3 << 19;
+pub const MORE_STACK: usize = 8 << 20;
 /// The highest tree kept in a definition: a view is part of other statements, whose height isn't its own.
 const KEPT: u32 = 64;
 
@@ -64,12 +67,12 @@ pub fn nested<'s, T>(f: impl Future<Output = T> + Send + 's) -> Deep<'s, T> {
 
 /// A future too large for what may be left of a stack: a statement, and each of its large steps.
 pub fn deep<'s, T>(f: impl Future<Output = T> + Send + 's) -> Deep<'s, T> {
-    Deep { inner: Some(Box::pin(f)), stack: (STEP_STACK, 8 << 20) }
+    Deep { inner: Some(Box::pin(f)), stack: (STEP_STACK, MORE_STACK) }
 }
 
 /// A future that owns a tree of this height.
 pub fn owning<'s, T>(height: u32, f: impl Future<Output = T> + Send + 's) -> Deep<'s, T> {
-    let stack = if height > TALL { (TALL_STACK, TALL_STACK + (8 << 20)) } else { (STEP_STACK, 8 << 20) };
+    let stack = if height > TALL { (TALL_STACK, TALL_STACK + (8 << 20)) } else { (STEP_STACK, MORE_STACK) };
     Deep { inner: Some(Box::pin(f)), stack }
 }
 
