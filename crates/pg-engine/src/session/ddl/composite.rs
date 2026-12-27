@@ -7,6 +7,7 @@ use super::Ddl;
 use super::rights::Done;
 use crate::catalog::CompositeType;
 use crate::error::{Error, Result, code};
+use crate::sql::binder::place::Place;
 use crate::sql::binder::ast::inner;
 use crate::sql::binder::resolve_type_name;
 use crate::types::{DataType, RowType, Value};
@@ -213,33 +214,23 @@ impl Ddl<'_, '_> {
                 }
             }
         }
-        // A domain over the type checks its constraints against the new attribute types
-        // (ATPostAlterTypeParse remakes them).
-        if cmds
-            .iter()
-            .any(|c| A::try_from(c.subtype).ok() == Some(A::AtAlterColumnType))
-        {
-            let new_base = CompositeType {
-                fields: fields.clone(),
-                ..(*comp).clone()
+        // What reads an attribute that gets another type is refused, or made anew (ATPostAlterTypeParse); a domain over the
+        // type checks its constraints against the new types first.
+        for c in cmds.iter().filter(|c| A::try_from(c.subtype).ok() == Some(A::AtAlterColumnType)) {
+            let Some(k) = comp.fields.iter().position(|(n, _)| *n == c.name) else { continue };
+            self.attribute_type_dependents(comp.relid, comp.attnum(k), &c.name)?;
+            if fields.iter().any(|(n, now)| *n == c.name && *now != comp.fields[k].1) {
+                self.print_row_readers(comp.oid, k, 0)?;
             }
-            .data_type();
-            let mut domains: Vec<Arc<crate::catalog::Domain>> = self
-                .cat
-                .domains
-                .values()
-                .filter(|d| d.base.row_oid() == Some(comp.oid))
-                .cloned()
-                .collect();
-            domains.sort_by_key(|d| d.oid);
-            for d in domains {
-                for (_, sql) in &d.checks {
+        }
+        if cmds.iter().any(|c| A::try_from(c.subtype).ok() == Some(A::AtAlterColumnType)) {
+            let new_base = CompositeType { fields: fields.clone(), ..(*comp).clone() }.data_type();
+            for d in self.cat.domains.values().filter(|d| d.base.row_oid() == Some(comp.oid)) {
+                for (_, c) in &d.checks {
                     // The stored (cooked) expression: its constants keep the types they got.
-                    let cooked = crate::sql::ruleutils::domain_check(self.ctx, &d.base, sql, false);
-                    let node = crate::sql::binder::ast::parse_expr(cooked.as_deref().unwrap_or(sql))?;
-                    self.binder()
-                        .as_bound(|b| b.bind_domain_check(&node, &new_base))
-                        .map_err(|e| e.without_position())?;
+                    let cooked = crate::sql::ruleutils::def_text(self.ctx, Place::Domain(&d.base), c, false)?;
+                    let node = crate::sql::binder::ast::parse_written_expr(&cooked)?;
+                    self.binder().as_bound(|b| b.bind_domain_check(&node, &new_base)).map_err(|e| e.without_position())?;
                 }
             }
         }
@@ -291,7 +282,7 @@ impl Ddl<'_, '_> {
                 self.typed_cascade = false;
                 r?;
                 self.flush_type_rebuilds(Some(&mut nt))?;
-                self.flush_stat_rebuilds();
+                self.flush_stat_rebuilds(None)?;
                 self.cat.put_table(nt.into_table());
             }
             // Then the typed tables' new TOAST tables and rewrites (ATRewriteTables).
@@ -324,6 +315,9 @@ impl Ddl<'_, '_> {
             },
             layout,
         )?;
+        self.store_row_readers()?;
+        self.flush_stat_rebuilds(None)?;
+        self.build_retyped()?;
         self.save()?;
         Ok("ALTER TYPE".into())
     }
@@ -373,10 +367,7 @@ impl Ddl<'_, '_> {
         let mut domain_deps: Vec<(u32, String)> = Vec::new();
         for d in &domains {
             for (name, sql) in &d.checks {
-                let Ok(node) = crate::sql::binder::ast::parse_expr(sql) else {
-                    continue;
-                };
-                let Ok(e) = self.binder().as_bound(|b| b.bind_domain_check(&node, &d.base)) else {
+                let Ok(e) = self.binder().bind_def_at(Place::Domain(&d.base), sql) else {
                     continue;
                 };
                 let mut uses = false;
@@ -592,9 +583,9 @@ impl Ddl<'_, '_> {
                     if key.ty().contains_row(oid)
                         && ix_col.as_ref().is_none_or(|x| b.index.oid < x.0)
                     {
-                        let name = crate::sql::binder::ast::parse_expr(e)
+                        let name = e.look_expr()
                             .ok()
-                            .and_then(|n| crate::sql::binder::figure_index_colname(&n))
+                            .and_then(|n| n.index_colname())
                             .unwrap_or_else(|| "expr".into());
                         ix_col = Some((b.index.oid, b.index.name.clone(), name));
                     }

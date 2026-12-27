@@ -1,0 +1,17 @@
+> select m::text, n::text, v, i from m1
+Zb|a|z|4
+> select m::text, id from m2 order by id
+a|1
+B|2
+Zb|3
+Zb|4
+> select b1()
+Zb
+> select * from app.m3
+aBZbz|aBZbz|4
+> set search_path = pg_catalog; select m::text, n::text, v, i from public.m1
+Zb|a|z|4
+> select * from app.m3
+aBZbz|aBZbz|4
+> select public.b1()
+Zb

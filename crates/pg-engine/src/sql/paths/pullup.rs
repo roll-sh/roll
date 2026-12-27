@@ -24,7 +24,7 @@ fn const_rel(p: &Plan, ctx: &ExecCtx) -> Option<Vec<Expr>> {
         && !matches!(c.ty, DataType::Row(_) | DataType::Record)
     {
         let call = Expr::Call(c.func.clone(), c.args.clone(), c.ty.clone());
-        let v = crate::sql::expr::eval(&call, &[], ctx).ok()?;
+        let v = crate::sql::expr::eval_now(&call, &[], ctx).ok()?;
         return Some(vec![Expr::Const(v, c.ty.clone())]);
     }
     // (A one-row VALUES list is pulled up as that row: pull_up_simple_values.)
@@ -149,7 +149,7 @@ impl Planner<'_, '_> {
                 .unwrap();
             let mut plain = q.columns().is_empty() && !q.is_volatile() && !q.has_outer_refs();
             q.walk(&mut |x| plain &= !matches!(x, Expr::Subquery(_) | Expr::Param(..)));
-            if plain && let Ok(v) = crate::sql::expr::eval(&q, &[], self.ctx) {
+            if plain && let Ok(v) = crate::sql::expr::eval_now(&q, &[], self.ctx) {
                 *p = if matches!(v, Value::Bool(true)) {
                     (**input).clone()
                 } else {
@@ -205,7 +205,7 @@ impl Planner<'_, '_> {
                         return Some(e);
                     }
                     let ty = e.ty();
-                    Some(crate::sql::expr::eval(&e, &[], self.ctx).map_or(e, |v| Expr::Const(v, ty)))
+                    Some(crate::sql::expr::eval_now(&e, &[], self.ctx).map_or(e, |v| Expr::Const(v, ty)))
                 })
                 .collect();
             if let Some(folded) = folded {
@@ -256,7 +256,7 @@ impl Planner<'_, '_> {
                     return e;
                 }
                 let ty = e.ty();
-                crate::sql::expr::eval(&e, &[], ctx).map_or(e, |v| Expr::Const(v, ty))
+                crate::sql::expr::eval_now(&e, &[], ctx).map_or(e, |v| Expr::Const(v, ty))
             };
             for a in aggs.iter_mut() {
                 a.args = a.args.iter().map(put).collect();

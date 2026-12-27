@@ -1,0 +1,424 @@
+> create schema a57y
+-- CREATE SCHEMA
+
+> set search_path = a57y, public
+-- SET
+
+> create type ct as (x int, y text)
+-- CREATE TYPE
+
+> create table rt(x int, y text)
+-- CREATE TABLE
+
+> create function wn() returns trigger language plpgsql as 'begin raise notice ''fired''; return new; end'
+-- CREATE FUNCTION
+
+> create domain dx as int check ((row(value, 'a')::ct).x < 100)
+-- CREATE DOMAIN
+
+> create domain dr as int check ((row(value, 'a')::rt).x < 100)
+-- CREATE DOMAIN
+
+> create table c(id int, d dx, e dr, g int generated always as ((row(id, 'a')::ct).x) stored, h int generated always as ((row(id, 'a')::rt).x) stored, check ((row(id, 'b')::ct).x < 100), constraint cr check ((row(id, 'b')::rt).x < 100), constraint cw check (row(id, 'b')::ct = row(id, 'b')::ct), constraint cn check (row(id, 'b')::ct is not null))
+-- CREATE TABLE
+
+> create index c_i on c (((row(id, 'i')::ct).x + 1))
+-- CREATE INDEX
+
+> create index c_p on c (id) where (row(id, 'p')::ct).x > 0
+-- CREATE INDEX
+
+> create index c_r on c (((row(id, 'i')::rt).x + 1))
+-- CREATE INDEX
+
+> create statistics c_s on ((row(id, 's')::ct).x), id from c
+-- CREATE STATISTICS
+
+> create trigger tg before insert on c for each row when ((row(new.id, 'w')::ct).x > 0) execute function wn()
+-- CREATE TRIGGER
+
+> create view v as select id, (row(id, 'v')::ct).x as vx, (row(id, 'v')::rt).x as vr from c
+-- CREATE VIEW
+
+> create function f(i int) returns int begin atomic select (row(i, 'f')::ct).x + (row(i, 'f')::rt).x; end
+-- CREATE FUNCTION
+
+> create table lg(m int)
+-- CREATE TABLE
+
+> create rule r as on delete to c where (row(old.id, 'r')::ct).x > 0 do also insert into lg values ((row(old.id, 'r')::ct).x)
+-- CREATE RULE
+
+> insert into c(id, d, e) values (1, 1, 1)
+NOTICE 00000: fired
+CONTEXT: PL/pgSQL function wn() line 1 at RAISE
+-- INSERT 0 1
+
+> create table k(id int, k int default (row(7, 'a')::ct).x)
+-- CREATE TABLE
+
+> insert into k(id) values (1)
+-- INSERT 0 1
+
+> alter type ct alter attribute y type varchar
+-- ALTER TYPE
+
+> alter table rt alter y type varchar
+-- ALTER TABLE
+
+> insert into c(id, d, e) values (2, 2, 2)
+NOTICE 00000: fired
+CONTEXT: PL/pgSQL function wn() line 1 at RAISE
+ERROR 42804: ROW() column has type text instead of type character varying
+
+> alter table c drop constraint cw
+-- ALTER TABLE
+
+> insert into c(id, d, e) values (2, 2, 2)
+NOTICE 00000: fired
+CONTEXT: PL/pgSQL function wn() line 1 at RAISE
+-- INSERT 0 1
+
+> insert into c(id, d, e) values (200, 2, 2)
+NOTICE 00000: fired
+CONTEXT: PL/pgSQL function wn() line 1 at RAISE
+ERROR 23514: new row for relation "c" violates check constraint "c_id_check"
+DETAIL: Failing row contains (200, 2, 2, 200, 200).
+OBJECTS: schema=a57y table=c constraint=c_id_check
+
+> insert into c(id, d, e) values (3, 200, 2)
+ERROR 23514: value for domain dx violates check constraint "dx_check"
+OBJECTS: schema=a57y datatype=dx constraint=dx_check
+
+> insert into c(id, d, e) values (3, 2, 200)
+ERROR 23514: value for domain dr violates check constraint "dr_check"
+OBJECTS: schema=a57y datatype=dr constraint=dr_check
+
+> insert into k(id) values (2)
+ERROR 42804: ROW() column has type text instead of type character varying
+
+> select * from k
+id:int4 | k:int4
+1 | 7
+-- SELECT 1
+
+> drop table k
+-- DROP TABLE
+
+> select * from c order by id
+id:int4 | d:int4 | e:int4 | g:int4 | h:int4
+1 | 1 | 1 | 1 | 1
+2 | 2 | 2 | 2 | 2
+-- SELECT 2
+
+> select * from v order by id
+id:int4 | vx:int4 | vr:int4
+1 | 1 | 1
+2 | 2 | 2
+-- SELECT 2
+
+> select f(id) from c order by 1
+f:int4
+2
+4
+-- SELECT 2
+
+> analyze c
+-- ANALYZE
+
+> delete from c where id = 1
+-- DELETE 1
+
+> select * from lg
+m:int4
+1
+-- SELECT 1
+
+> set enable_seqscan = off
+-- SET
+
+> select id from c where (row(id, 'i')::ct).x + 1 = 3
+id:int4
+2
+-- SELECT 1
+
+> select id from c where (row(id, 'i')::rt).x + 1 = 3
+id:int4
+2
+-- SELECT 1
+
+> reset enable_seqscan
+-- RESET
+
+> select conname, pg_get_constraintdef(oid) from pg_constraint where connamespace = 'a57y'::regnamespace and contype = 'c' order by 1
+conname:name | pg_get_constraintdef:text
+c_id_check | CHECK (((ROW(id, 'b'::text)::ct).x < 100))
+cn | CHECK ((ROW(id, 'b'::text)::ct IS NOT NULL))
+cr | CHECK (((ROW(id, 'b'::text)::rt).x < 100))
+dr_check | CHECK (((ROW(VALUE, 'a'::text)::rt).x < 100))
+dx_check | CHECK (((ROW(VALUE, 'a'::text)::ct).x < 100))
+-- SELECT 5
+
+> select pg_get_viewdef('v'::regclass), pg_get_indexdef('c_i'::regclass), pg_get_indexdef('c_p'::regclass), pg_get_functiondef('f'::regproc)
+pg_get_viewdef:text | pg_get_indexdef:text | pg_get_indexdef:text | pg_get_functiondef:text
+ SELECT id,
+    (ROW(id, 'v'::text)::ct).x AS vx,
+    (ROW(id, 'v'::text)::rt).x AS vr
+   FROM c; | CREATE INDEX c_i ON a57y.c USING btree ((((ROW(id, 'i'::text)::ct).x + 1))) | CREATE INDEX c_p ON a57y.c USING btree (id) WHERE ((ROW(id, 'p'::text)::ct).x > 0) | CREATE OR REPLACE FUNCTION a57y.f(i integer)
+ RETURNS integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ SELECT ((ROW(i, 'f'::text)::ct).x + (ROW(i, 'f'::text)::rt).x);
+END
+
+-- SELECT 1
+
+> select pg_get_expr(adbin, adrelid) from pg_attrdef where adrelid = 'c'::regclass order by adnum
+pg_get_expr:text
+(ROW(id, 'a'::text)::ct).x
+(ROW(id, 'a'::text)::rt).x
+-- SELECT 2
+
+> alter type ct alter attribute x type bigint
+ERROR 0A000: cannot alter type of a column used by a generated column
+DETAIL: Column "x" is used by generated column "g".
+
+> alter table rt alter x type bigint
+ERROR 0A000: cannot alter type of a column used by a generated column
+DETAIL: Column "x" is used by generated column "h".
+
+> drop view v
+-- DROP VIEW
+
+> alter type ct alter attribute x type bigint
+ERROR 0A000: cannot alter type of a column used by a generated column
+DETAIL: Column "x" is used by generated column "g".
+
+> drop trigger tg on c
+-- DROP TRIGGER
+
+> alter type ct alter attribute x type bigint
+ERROR 0A000: cannot alter type of a column used by a generated column
+DETAIL: Column "x" is used by generated column "g".
+
+> drop function f(int)
+-- DROP FUNCTION
+
+> alter type ct alter attribute x type bigint
+ERROR 0A000: cannot alter type of a column used by a generated column
+DETAIL: Column "x" is used by generated column "g".
+
+> drop rule r on c
+-- DROP RULE
+
+> alter type ct alter attribute x type bigint
+ERROR 0A000: cannot alter type of a column used by a generated column
+DETAIL: Column "x" is used by generated column "g".
+
+> alter table rt alter x type bigint
+ERROR 0A000: cannot alter type of a column used by a generated column
+DETAIL: Column "x" is used by generated column "h".
+
+> alter table c drop g, drop h
+-- ALTER TABLE
+
+> create policy p on c using ((row(id, 'p')::ct).x > 0)
+-- CREATE POLICY
+
+> alter type ct alter attribute x type bigint
+ERROR 0A000: cannot alter type of a column used in a policy definition
+DETAIL: policy p on table c depends on column "x"
+
+> drop policy p on c
+-- DROP POLICY
+
+> alter table c alter d type int, alter e type int
+-- ALTER TABLE
+
+> drop domain dx, dr
+-- DROP DOMAIN
+
+> alter type ct alter attribute x type bigint
+-- ALTER TYPE
+
+> alter table rt alter x type bigint
+-- ALTER TABLE
+
+> select conname, pg_get_constraintdef(oid) from pg_constraint where connamespace = 'a57y'::regnamespace and contype = 'c' order by 1
+conname:name | pg_get_constraintdef:text
+c_id_check | CHECK (((ROW((id)::bigint, ('b'::text)::character varying)::ct).x < 100))
+cn | CHECK ((ROW(id, 'b'::text)::ct IS NOT NULL))
+cr | CHECK (((ROW((id)::bigint, ('b'::text)::character varying)::rt).x < 100))
+-- SELECT 3
+
+> select pg_get_indexdef('c_i'::regclass), pg_get_indexdef('c_p'::regclass), pg_get_statisticsobjdef(oid) from pg_statistic_ext where stxname = 'c_s'
+pg_get_indexdef:text | pg_get_indexdef:text | pg_get_statisticsobjdef:text
+CREATE INDEX c_i ON a57y.c USING btree ((((ROW((id)::bigint, ('i'::text)::character varying)::ct).x + 1))) | CREATE INDEX c_p ON a57y.c USING btree (id) WHERE ((ROW((id)::bigint, ('p'::text)::character varying)::ct).x > 0) | CREATE STATISTICS a57y.c_s ON id, ((ROW(id::bigint, 's'::text::character varying)::ct).x) FROM c
+-- SELECT 1
+
+> select a.attrelid::regclass, format_type(atttypid, atttypmod) from pg_attribute a where attrelid in ('c_i'::regclass, 'c_r'::regclass) order by 1::text
+attrelid:regclass | format_type:text
+c_i | bigint
+c_r | bigint
+-- SELECT 2
+
+> insert into c(id) values (5)
+-- INSERT 0 1
+
+> insert into c(id) values (500)
+ERROR 23514: new row for relation "c" violates check constraint "c_id_check"
+DETAIL: Failing row contains (500, null, null).
+OBJECTS: schema=a57y table=c constraint=c_id_check
+
+> analyze c
+-- ANALYZE
+
+> set enable_seqscan = off
+-- SET
+
+> select id from c where (row(id, 'i')::ct).x + 1 = 3
+id:int4
+2
+-- SELECT 1
+
+> select id from c where (row(id, 'i')::ct).x + 1 = 6
+id:int4
+5
+-- SELECT 1
+
+> select id from c where (row(id, 'i')::rt).x + 1 = 6
+id:int4
+5
+-- SELECT 1
+
+> drop index c_r
+-- DROP INDEX
+
+> explain (costs off) select id from c where (row(id, 'i')::ct).x + 1 = 6
+QUERY PLAN:text
+Index Scan using c_i on c
+  Index Cond: (((id)::bigint + 1) = 6)
+-- EXPLAIN
+
+> reset enable_seqscan
+-- RESET
+
+> create type c2 as (a int, b int, c text)
+-- CREATE TYPE
+
+> create materialized view mv as select 3 as id
+-- SELECT 1
+
+> create index mv_i on mv (((row(id, id, 'z')::c2).a + 1))
+-- CREATE INDEX
+
+> create table t2(id int, check ((row(id, id, 'z')::c2).a + (row(id, id, 'z')::c2).b < 50))
+-- CREATE TABLE
+
+> insert into t2 values (1)
+-- INSERT 0 1
+
+> alter type c2 alter attribute a type bigint, alter attribute b type numeric
+-- ALTER TYPE
+
+> insert into t2 values (2)
+-- INSERT 0 1
+
+> insert into t2 values (30)
+ERROR 23514: new row for relation "t2" violates check constraint "t2_id_check"
+DETAIL: Failing row contains (30).
+OBJECTS: schema=a57y table=t2 constraint=t2_id_check
+
+> set enable_seqscan = off
+-- SET
+
+> select * from mv where (row(id, id, 'z')::c2).a + 1 = 4
+id:int4
+3
+-- SELECT 1
+
+> reset enable_seqscan
+-- RESET
+
+> select pg_get_constraintdef(oid) from pg_constraint where conrelid = 't2'::regclass
+pg_get_constraintdef:text
+CHECK (((((ROW((id)::bigint, (id)::numeric, 'z'::text)::c2).a)::numeric + (ROW((id)::bigint, (id)::numeric, 'z'::text)::c2).b) < (50)::numeric))
+-- SELECT 1
+
+> select format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'mv_i'::regclass
+format_type:text
+bigint
+-- SELECT 1
+
+> alter type c2 add attribute d date
+-- ALTER TYPE
+
+> alter type c2 rename attribute a to aa
+-- ALTER TYPE
+
+> insert into t2 values (3)
+-- INSERT 0 1
+
+> alter type c2 drop attribute c
+-- ALTER TYPE
+
+> insert into t2 values (4)
+-- INSERT 0 1
+
+> select * from t2 order by 1
+id:int4
+1
+2
+3
+4
+-- SELECT 4
+
+> create type c3 as (a int, b text)
+-- CREATE TYPE
+
+> create table h(id int) partition by hash (((row(id, 'z')::c3).a))
+-- CREATE TABLE
+
+> create table h0 partition of h for values with (modulus 1, remainder 0)
+-- CREATE TABLE
+
+> insert into h values (5)
+-- INSERT 0 1
+
+> alter type c3 alter attribute b type varchar
+-- ALTER TYPE
+
+> insert into h values (6)
+-- INSERT 0 1
+
+> select * from h order by 1
+id:int4
+5
+6
+-- SELECT 2
+
+> alter type c3 alter attribute a type bigint
+ERROR XX000: unexpected object depending on column: table h
+
+> insert into h values (7)
+-- INSERT 0 1
+
+> select * from h where (row(id, 'z')::c3).a = 5
+id:int4
+5
+-- SELECT 1
+
+> drop schema a57y cascade
+NOTICE 00000: drop cascades to 10 other objects
+DETAIL: drop cascades to type ct
+DETAIL: drop cascades to table rt
+DETAIL: drop cascades to function wn()
+DETAIL: drop cascades to table c
+DETAIL: drop cascades to table lg
+DETAIL: drop cascades to type c2
+DETAIL: drop cascades to materialized view mv
+DETAIL: drop cascades to table t2
+DETAIL: drop cascades to type c3
+DETAIL: drop cascades to table h
+-- DROP SCHEMA
+

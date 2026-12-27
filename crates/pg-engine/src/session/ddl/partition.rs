@@ -3,6 +3,8 @@
 //! check_new_partition_bound do), and ATTACH / DETACH PARTITION.
 
 use super::Ddl;
+use super::table::CheckExpr;
+use crate::sql::binder::place::Place;
 use crate::catalog::partition::{Datum, compared, const_text, fits};
 use crate::catalog::{
     Catalog, Constraint, ConstraintKind, PartBound, PartKey, PartKeyCol, PartStrategy, RangeDatum,
@@ -132,9 +134,8 @@ impl Ddl<'_, '_> {
             let Some(NodeEnum::PartitionElem(pe)) = inner(p) else {
                 continue;
             };
-            let collation = names(&pe.collation);
-            self.search_path().may_name(&self.cat, &collation)?;
-            let collation = collation.last().cloned();
+            let written = names(&pe.collation);
+            let collation = crate::types::collation::named(&self.cat, self.search_path(), &written)?.or_else(|| written.last().cloned());
             let opclass = names(&pe.opclass).last().cloned();
             let key = if !pe.name.is_empty() {
                 let Some(i) = t.column_index(&pe.name) else {
@@ -196,15 +197,26 @@ impl Ddl<'_, '_> {
                         ),
                     ));
                 }
-                match e {
-                    Expr::Col(i, ty) => PartKeyCol {
+                // (`(x COLLATE c)` is `x COLLATE c`: the key's collation, unless it has one.)
+                let (mut x, mut collation) = (node, collation);
+                while let Some(NodeEnum::CollateClause(c)) = inner(x)
+                    && let Some(arg) = c.arg.as_deref()
+                {
+                    if collation.is_none() {
+                        let cn = names(&c.collname);
+                        collation = crate::types::collation::named(&self.cat, self.search_path(), &cn)?.or_else(|| cn.last().cloned());
+                    }
+                    x = arg;
+                }
+                match self.key_column(&ta, x).map_err(|e| e.without_position())? {
+                    Some(i) => PartKeyCol {
                         col: Some(i),
                         expr: None,
-                        ty,
+                        ty: t.columns[i].ty.clone(),
                         collation,
                         opclass,
                     },
-                    e => {
+                    None => {
                         // Generated columns are computed after rows are routed.
                         let mut used = e.columns();
                         used.sort_unstable();
@@ -238,7 +250,7 @@ impl Ddl<'_, '_> {
                         }
                         PartKeyCol {
                             col: None,
-                            expr: Some(ast::deparse_expr(node)?),
+                            expr: Some(self.store_at(Place::Key(&ta), x)?),
                             ty: e.ty(),
                             collation,
                             opclass,
@@ -498,7 +510,10 @@ impl Ddl<'_, '_> {
     fn bound_value(&mut self, parent: &Table, key: &PartKeyCol, n: &pb::Node) -> Result<Value> {
         let colname = match key.col {
             Some(i) => parent.columns[i].name.clone(),
-            None => key.expr.clone().unwrap_or_default(),
+            None => {
+                let t = Arc::new(parent.clone());
+                key.expr.as_ref().map(|e| crate::sql::ruleutils::def_shown(self.ctx, Place::Key(&t), e, false)).unwrap_or_default()
+            }
         };
         let mut b = self.binder();
         let e = b.bind_scalar(n, Clause::PartitionBound).map_err(|err| {
@@ -1117,7 +1132,8 @@ impl Ddl<'_, '_> {
             .partkey
             .as_ref()
             .is_some_and(|k| k.strategy != PartStrategy::Hash)
-            .then(|| crate::catalog::partition::constraint_sql_folded(&self.cat, t.oid))
+            .then(|| crate::sql::ruleutils::partition_constraint(self.ctx, &Arc::new(self.cat.clone()), &t, true))
+            .transpose()?
             .flatten();
         let mut marked = (*t).clone();
         marked.detach_pending = true;
@@ -1125,10 +1141,10 @@ impl Ddl<'_, '_> {
         // ATDetachCheckNoForeignKeyRefs.
         self.fk_ref_detach_check(&parent, &t)?;
         let mut marked = (*self.cat.tables[&t.oid]).clone();
-        if let Some(sql) = replace_qual
-            && !qual_implied(&marked, &sql)
+        if let Some(qual) = replace_qual
+            && !qual_implied(&marked, &qual.sql)
         {
-            self.add_detach_check(&mut marked, sql);
+            self.add_detach_check(&mut marked, qual);
         }
         self.cat.put_table(marked);
         self.cat.put_table(parent.clone());
@@ -1219,8 +1235,8 @@ impl Ddl<'_, '_> {
     }
 
     /// The CHECK constraint DETACH CONCURRENTLY puts in the partition constraint's place.
-    fn add_detach_check(&mut self, nt: &mut Table, sql: String) {
-        let vars = conjunct_vars(&sql);
+    fn add_detach_check(&mut self, nt: &mut Table, expr: crate::catalog::Def) {
+        let vars = conjunct_vars(&expr.sql);
         let refs: Vec<&str> = match vars.as_slice() {
             [v] => vec![v.as_str()],
             _ => Vec::new(),
@@ -1230,7 +1246,7 @@ impl Ddl<'_, '_> {
             self.cat.alloc_oid(),
             name,
             ConstraintKind::Check {
-                expr: sql,
+                expr,
                 no_inherit: false,
             },
             true,
@@ -1332,18 +1348,6 @@ pub(super) fn pending_detach_error(msg: String, detail: Option<&str>) -> Error {
     e.hint("Use ALTER TABLE ... DETACH PARTITION ... FINALIZE to complete the pending detach operation.")
 }
 
-/// An AND list's items (`a AND (b AND c)` gives a, b, c).
-fn conjuncts(n: &pb::Node, out: &mut Vec<pb::Node>) {
-    match inner(n) {
-        Some(NodeEnum::BoolExpr(b)) if b.boolop == pb::BoolExprType::AndExpr as i32 => {
-            for a in &b.args {
-                conjuncts(a, out);
-            }
-        }
-        _ => out.push(n.clone()),
-    }
-}
-
 /// The distinct columns an expression names.
 fn conjunct_vars(sql: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -1401,15 +1405,15 @@ fn qual_implied(t: &Table, qual: &str) -> bool {
         return false;
     };
     let mut need = Vec::new();
-    conjuncts(&q, &mut need);
+    ast::conjuncts(&q, &mut need);
     let mut have = Vec::new();
     for c in &t.constraints {
         if let ConstraintKind::Check { expr, .. } = &c.kind
             && c.enforced
             && c.validated
-            && let Ok(n) = ast::parse_expr(expr)
+            && let Ok(n) = expr.look_expr()
         {
-            conjuncts(&n, &mut have);
+            have.extend(n.conjuncts());
         }
     }
     let have: Vec<_> = have.iter().filter_map(simple_conjunct).collect();
@@ -1493,11 +1497,16 @@ impl Ddl<'_, '_> {
                     }
                     let e = c.raw_expr.as_deref().unwrap();
                     let ty = t.columns[idx].ty.clone();
-                    match &mut self.defer_defaults {
-                        Some(v) => v.push((cd.colname.clone(), e.clone(), ty)),
-                        None => self.check_default(e, &ty, t.columns[idx].domain, &cd.colname)?,
-                    }
-                    t.columns[idx].default = Some(ast::deparse_expr(e)?);
+                    t.columns[idx].default = Some(match &mut self.defer_defaults {
+                        Some(v) => {
+                            v.push((cd.colname.clone(), e.clone(), ty));
+                            crate::catalog::Def::default()
+                        }
+                        None => {
+                            self.check_default(e, &ty, t.columns[idx].domain, &cd.colname)?;
+                            self.store_at(Place::Default(&ty, &cd.colname), e)?
+                        }
+                    });
                     t.columns[idx].def_oid = 0;
                 }
                 C::ConstrNotnull => {
@@ -1512,8 +1521,7 @@ impl Ddl<'_, '_> {
                 }
                 C::ConstrCheck => pending.push(Pending::Check {
                     name: conname,
-                    expr: ast::deparse_expr(c.raw_expr.as_deref().unwrap())?,
-                    raw: c.raw_expr.clone(),
+                    expr: CheckExpr::written(c),
                     col: Some(idx),
                     not_valid: c.skip_validation || !c.is_enforced,
                     no_inherit: c.is_no_inherit,
@@ -1561,8 +1569,14 @@ impl Ddl<'_, '_> {
                         .detail(super::inherit::kind_detail(&t.columns[idx], &local)));
                     }
                     // The partition computes it its own way.
-                    t.columns[idx].generated =
-                        Some(ast::deparse_expr(c.raw_expr.as_deref().unwrap())?);
+                    let e = c.raw_expr.as_deref().unwrap();
+                    t.columns[idx].generated = Some(match &mut self.defer_generated {
+                        Some(v) => {
+                            v.push((cd.colname.clone(), e.clone()));
+                            crate::catalog::Def::default()
+                        }
+                        None => self.store_generated(t, idx, e)?,
+                    });
                 }
                 C::ConstrIdentity => {
                     return Err(Error::new(
@@ -1602,7 +1616,7 @@ pub(super) fn index_name_parts(t: &Table, ix: &crate::catalog::Index) -> Vec<Str
     let mut out: Vec<String> = Vec::new();
     let keys = ix.columns.iter().map(|c| match &c.key {
         crate::catalog::IndexKey::Column(i) => t.columns[*i].name.clone(),
-        crate::catalog::IndexKey::Expr(e) => match ast::parse_expr(e).ok().as_ref().and_then(inner)
+        crate::catalog::IndexKey::Expr(e) => match e.look_expr().ok().as_ref().and_then(|l| l.kind())
         {
             Some(NodeEnum::FuncCall(f)) => names(&f.funcname)
                 .last()
@@ -1864,11 +1878,11 @@ impl Ddl<'_, '_> {
                 && ix.method == pix.method
                 && ix.unique == pix.unique
                 && ix.nulls_not_distinct == pix.nulls_not_distinct
-                && ix.predicate == pix.predicate
+                && crate::catalog::same_defs(&ix.predicate, &pix.predicate)
                 && ix.include == include
                 && ix.columns.len() == columns.len()
                 && ix.columns.iter().zip(&columns).all(|(a, b)| {
-                    a.key == b.key
+                    a.key.same_as(&b.key)
                         && a.desc == b.desc
                         && a.nulls_first == b.nulls_first
                         && a.opclass == b.opclass
@@ -2128,7 +2142,7 @@ impl Ddl<'_, '_> {
         &self,
         t: &Table,
         columns: &[crate::catalog::IndexColumn],
-        ops: &[String],
+        ops: &[crate::catalog::Def],
     ) -> Result<()> {
         let Some(key) = &t.partkey else { return Ok(()) };
         for k in &key.cols {
@@ -2140,7 +2154,7 @@ impl Ddl<'_, '_> {
                 if !matches!(c.key, crate::catalog::IndexKey::Column(ci) if ci == i) {
                     continue;
                 }
-                let op = ops.get(j).map_or("", String::as_str);
+                let op = ops.get(j).map(|o| o.operator()).unwrap_or_default();
                 if op == "=" {
                     found = true;
                     break;
@@ -2231,11 +2245,11 @@ impl Ddl<'_, '_> {
             .collect();
         let same = child.method == parent.method
             && child.unique == parent.unique
-            && child.predicate == parent.predicate
+            && crate::catalog::same_defs(&child.predicate, &parent.predicate)
             && child.include == include
             && child.columns.len() == columns.len()
             && child.columns.iter().zip(&columns).all(|(a, b)| {
-                a.key == b.key
+                a.key.same_as(&b.key)
                     && a.desc == b.desc
                     && a.nulls_first == b.nulls_first
                     && a.opclass == b.opclass
@@ -2248,7 +2262,11 @@ impl Ddl<'_, '_> {
                 _ => None,
             })
         };
-        let same = same && excl(&pt, parent.oid) == excl(&ct, child.oid);
+        let same = same
+            && match (excl(&pt, parent.oid), excl(&ct, child.oid)) {
+                (Some(a), Some(b)) => a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| a.same_as(b)),
+                (a, b) => a.is_none() && b.is_none(),
+            };
         if !same {
             return Err(fail("The index definitions do not match.".into()));
         }

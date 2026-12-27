@@ -31,9 +31,10 @@ use std::sync::Arc;
 /// (format 4 gains its directory records alone). Format 6 stores what format 5 does: it says
 /// that the indexes are, or are being, keyed in index key format 5 (`Catalog::
 /// index_key_format`), which a build before would read in the order before and answer
-/// wrongly from; it refuses the catalog instead. (Set by the first commit of that upgrade:
-/// a database it isn't begun in still opens in the build before.)
-pub const CATALOG_FORMAT: u32 = 6;
+/// wrongly from; it refuses the catalog instead. Format 7 is the same with definitions that hold
+/// what their names mean (`binder::decisions`, `old_defs`), which no older build can read. (Set by
+/// the first commit of that upgrade: a database it isn't begun in still opens in the build before.)
+pub const CATALOG_FORMAT: u32 = 7;
 
 /// The first format whose records are laid out as this build's.
 pub const RECORDS_FORMAT: u32 = 5;
@@ -586,6 +587,9 @@ stored_fields! {
     header: [
         index_key_format,
         storage_format,
+        names_format,
+        index_keys_begun,
+        recollated,
         version,
         next_oid,
         comment_tick,
@@ -842,10 +846,10 @@ pub fn load(head: &[u8], read: super::pmap::Reader) -> Result<Catalog> {
     Ok(c)
 }
 
-/// Downgrading to a build of catalog format 1 (`roll-engine --downgrade-catalog`, after a
-/// clean shutdown): the writes that store `c` as format 1 had it, comments in the header
+/// Testing the upgrade: the writes that lay `c` out as format 1 did, comments in the header
 /// (as a list in pg_description's order), no comment records, every record whole (format 3
-/// leaves default values out). A format 2 build reads that too.
+/// leaves default values out).
+#[doc(hidden)]
 pub fn downgrade_writes(c: &Catalog) -> Result<Writes> {
     let mut m = header_map(c)?;
     m.insert("catalog_format".into(), 1.into());
