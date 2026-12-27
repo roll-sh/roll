@@ -127,6 +127,15 @@ pub fn next(who: usize, database: &Turns, node: &Turns, killer: &Killer) -> Resu
     }
 }
 
+/// What comes now is one long piece without anywhere to ask (a long text and what is made of it): whatever else this
+/// worker has to do goes on on another thread, until the statement next waits.
+pub fn hand_on() {
+    if tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread) {
+        // (For the other thread to begin: without it this one would take the work back.)
+        tokio::task::block_in_place(|| std::thread::sleep(Duration::from_micros(50)));
+    }
+}
+
 /// Ask `got` now and then, off the worker threads, for at most `most`. Whether it was so: `false` at once where there
 /// is no other thread to hand the work to, or when too many wait already.
 pub fn until(database: &Turns, node: &Turns, killer: &Killer, most: Duration, mut got: impl FnMut() -> bool) -> Result<bool> {

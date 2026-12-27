@@ -161,7 +161,9 @@ pub struct Binder<'a> {
     /// What is bound is a view's own query, though no view is around it.
     pub shared: bool,
     /// Things met so far that may differ at every evaluation (`RAND()`, `@a := 1`).
-    pub(crate) varying: usize,
+    varying: usize,
+    /// Evaluated once more it would show: a variable given a value, a named lock, a function of one's own.
+    pub(crate) shows: bool,
     pub naming: Naming,
     /// Warnings of what is old in the text, by where it stands: an expression may be bound more than once.
     pub notes: BTreeMap<u32, (u16, Cow<'static, str>)>,
@@ -309,7 +311,7 @@ impl<'a> Binder<'a> {
     }
 
     pub fn new(settings: Settings<'a>, relations: &'a Relations, params: &'a [(Value, Type)]) -> Binder<'a> {
-        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), work: settings.env.work.clone(), shapes: HashMap::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, above: Vec::new(), shared: false, varying: 0, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, level: 0, rows_before: 0, resolved: None, definition: None }
+        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), work: settings.env.work.clone(), shapes: HashMap::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, above: Vec::new(), shared: false, varying: 0, shows: false, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, level: 0, rows_before: 0, resolved: None, definition: None }
     }
 
     fn block(&mut self) -> &mut Block {

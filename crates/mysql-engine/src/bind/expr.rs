@@ -79,6 +79,7 @@ impl Binder<'_> {
                 self.note(e.span, 1287, "Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.");
                 let v = self.expr(value)?;
                 self.varying += 1;
+                self.shows = true;
                 Expr { ty: v.ty.clone(), nullable: v.nullable, strength: v.strength, kind: ExprKind::AssignUserVar(name.name.to_lowercase(), Box::new(v)) }
             }
             A::SystemVar { scope, base, name } => {
@@ -575,6 +576,7 @@ impl Binder<'_> {
                     return Err(Error::new(1582, format!("Incorrect parameter count in the call to native function '{}'", name.name.name)).into());
                 }
                 self.varying += 1;
+                self.shows = true;
                 let nullable = call.nullable(args.first().is_some_and(|a| a.nullable));
                 return Ok(typing::of(ExprKind::UserLock(call, args), call.ty(), nullable));
             }
@@ -610,6 +612,7 @@ impl Binder<'_> {
         }
         let ty = routine.returns.as_ref().ok_or_else(|| Error::new(1033, "Incorrect information in the catalog: a function"))?.to_type()?;
         self.varying += 1;
+        self.shows = true;
         let list: Vec<String> = written.iter().map(|a| print::expr(a, Style::default())).collect();
         let schema = name.schema.as_ref().map_or(String::new(), |s| format!("{}.", s.name));
         let text = format!("{schema}{}({})", name.name.name, list.join(","));

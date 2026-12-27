@@ -196,8 +196,9 @@ impl Drop for Budget {
     }
 }
 
-/// An operator keeps too little to be worth a file.
-const LEAST: usize = 256 << 10;
+/// An operator keeps too little to be worth a file, also when others have most of the memory: when there is none left
+/// at all, the statement waits.
+const LEAST: usize = 2 << 20;
 
 /// What one operator keeps in memory, for as long as it does: dropped, it is given back.
 pub struct Charge {

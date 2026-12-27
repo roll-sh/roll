@@ -12,7 +12,7 @@ use crate::exec::eval::{Scope, Stop};
 use crate::exec::place::LEAST;
 use crate::exec::{Cx, Run};
 use crate::family::{Family, Member, name_of, parent_of};
-use crate::kept::{ENTRY, Kept};
+use crate::kept::{ENTRY, Kept, LONG_WORK};
 use crate::names::{Mode, Name};
 use crate::catalog::ProgramKind;
 use crate::programs::{self, Functions, conditions};
@@ -356,6 +356,9 @@ impl Session {
         let grown = self.grown.mark();
         loop {
             self.grown.again(grown);
+            if self.text.0.len() > LONG_WORK {
+                crate::exec::turns::hand_on();
+            }
             let missing = {
                 let vars = &self.vars;
                 let accounts = &self.accounts.settings;
@@ -389,7 +392,7 @@ impl Session {
                         let notes = std::mem::take(&mut b.notes);
                         let locks = b.locks;
                         // What it does shows elsewhere than in its rows: a variable, a lock, a function's own.
-                        if !own && b.varying > 0 {
+                        if !own && b.shows {
                             self.killer.place().no_way_back();
                         }
                         drop(b);
@@ -619,7 +622,7 @@ impl Session {
 
     fn takes_place(&mut self) {
         if self.programs.nested.is_none() {
-            self.killer.place().begin(self.transaction.begun && self.transaction.holds);
+            self.killer.place().begin(self.keeps_locks(), &self.engine.held);
         }
     }
 
@@ -638,6 +641,8 @@ impl Session {
     /// Back to where the statement began, holding nothing, until there is a larger place for it: twice what it
     /// wanted, then most of the memory, and then all there is beside what sessions and transactions hold.
     async fn start_over<T>(&mut self, out: &Result<T>, wanted: usize, tries: u32) -> Result<()> {
+        // What SET TRANSACTION said of the next transaction holds for this one until it is through.
+        let next = self.transaction.tx.as_ref().map(|t| (Some(t.isolation()), Some(self.transaction.read_only)));
         self.statement_ended(out).await?;
         self.warnings = self.fresh_warnings();
         self.killer.place().end();
@@ -648,6 +653,9 @@ impl Session {
         let place = self.killer.place();
         if place.is_long() && !place.take_turn(&self.engine.turns, self.engine.work.turns(), &self.killer).await? {
             return Err(Error::new(1041, "Out of resources: too many statements are in long function calls at once"));
+        }
+        if let (Some(next), None) = (next, &self.transaction.tx) {
+            self.transaction.next = next;
         }
         Ok(())
     }
@@ -743,7 +751,7 @@ impl Session {
     /// What PREPARE answers: how many parameters, and the columns.
     pub(crate) async fn describe(&mut self, text: &[u8]) -> Result<(u32, Vec<Column>)> {
         let mut tree = Kept::of(&self.engine, &self.killer);
-        let parsed = self.parsed(&mut tree, |mode, tree| crate::kept::parse(text, mode, tree)).await?.map_err(crate::error::from_parser)?;
+        let parsed = self.parsed(text.len(), &mut tree, |mode, tree| crate::kept::parse(text, mode, tree)).await?.map_err(crate::error::from_parser)?;
         owning(parsed.height, self.described(parsed)).await
     }
 

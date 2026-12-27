@@ -154,6 +154,8 @@ fn size(name: &str, v: &Value) -> usize {
 const WITH_PLAN: usize = 3;
 /// A longer text counts itself too: the statement at work has a copy.
 pub const LONG: usize = 64 << 10;
+/// Parsing and binding one of so many bytes takes milliseconds, and hands the thread on.
+pub const LONG_WORK: usize = 32 << 10;
 
 /// Parse the first statement of `sql`, what becomes of it counted in `tree` for as long as the statement
 /// runs.
