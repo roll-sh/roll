@@ -50704,3 +50704,8 @@ and gets them with the sub-select it is in, once the level around that is planne
 
 `ExecCtx::outer_value` gave NULL for a number past the end of the row outside. No plan means that: the value is another row's, misread. A cursor's query runs under the row of the PL/pgSQL variables (often empty), a SQL function's under its arguments, so a value read one row off found a row there and became NULL:
 that is how cand/a368-29's fault was silent through a cursor, on checked builds too. XX000 "value .. of a row outside that has .." now, in every build. Two values of one row changed for each other it can't tell.
+
+## `(f(..)).*` in what is only stored (agent 368, cand/a368-39, 2026-12-27)
+
+`CREATE VIEW v AS SELECT (f(1)).*` was 42809 "type record is not composite", `(f(1)).p` 42703, for a function with OUT parameters or RETURNS TABLE, and so was a SQL function with it in its body; run by themselves the same queries answer. A query bound for storing (`Binder::deparse`) gave the call its declared
+type, record, where the other path makes a row of the OUT parameters (get_expr_result_type): `user_call`. Golden `a368_stored_row_calls`.
