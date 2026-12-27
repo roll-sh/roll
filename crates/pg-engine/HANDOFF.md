@@ -50846,3 +50846,22 @@ Golden a371_gin_part_decided. Random indexes and conditions, by index, by table 
 Goldens a371_excl_equal, a371_excl_partitions, a371_excl_types. Random constraints beside 18.6: `tools/random-sessions/excl.py <engine port> <18.6 port> <seconds> <seed>`; seconds of each write by the number of rows: `excl_grow.py <port> <rows..>`.
 A condition written the other way round (`'{X}'::text[] COLLATE ci = ta`, a join's `k.x = t`) lost its collation as the planner turned it (`IndexInfo::commutator` looked the operator up anew), and was searched by bytes: rows were
 missing (cand/a371-27).
+
+## An index's page model has a limit (agent 371, cand/a371-26, 2026-12-27)
+
+One `CREATE INDEX .. USING gin (v)` over text[] could take all of the server's memory: 400 MB at 200 rows of 20 kB, 2.1 GB at 400, 68 GB (and going on) at 20,000, and neither a timeout nor a shutdown ended it.
+- The model took a long element at its full size, where index_form_tuple compresses it: no page held one, every insertion split every level, and the tree got as deep as it had keys. `GinKey::new` gives a key the size it has
+  in a tuple, never more than GinFormTuple lets in, and keeps 256 bytes of it at most (the first ones and a hash of all).
+- **A limit whatever the values are**: `ginsim::MODEL_BYTES`, 256 MB an index, its keys and TIDs as they are read included (counted by hand: a build past it peaked at 550 MB; one row's keys, millions in one array, come on top). Past it
+  the index has no model but an estimate (`GinMade::About`): the pages of the rows that fit, and the rest like them. The kept one (`amkeep`) follows the table's rows, and is made again by VACUUM and where the table has doubled; without it the
+  index kept the size it was built with (302 pages for 16,291). The first plan after a restart reads those rows again, as for any model: 5 to 15 s for 20 million TIDs.
+- A build's measure (`am_measure`, a table too big to model) stops at the limit too, `maintenance_work_mem` past it counts no more. A parallel one goes through the keys in order, so what it didn't get to is weighed, entries and posting trees apart
+  (`GinIndex::weight`): by TIDs alone keys in every row at one end of the order made it 10,326 or 86,150 pages of 25,830; 25,849 and 25,870 now.
+- relpages: VACUUM counts a GIN index's each time, ANALYZE every index's (a btree's alone before; the planner goes by the size, not by relpages).
+- The GIN, GiST and hash models read the rows a batch at a time (`next_batch`); they held every row of the table, and the hash model every value decompressed. `estimated_heap` too.
+- GiST's entries are of a fixed size and as many as the table has versions (`MAX_VERSIONS`), SP-GiST has no page model, BRIN keeps two values a column: its long values are compressed as brin_form_tuple does, and a summary never
+  counts for more than a page holds (the page count went below zero).
+- **One key in every row, `fastupdate = off`**: each row's TID had the key's whole posting tree counted again. A SELECT over 40,000 rows planned 8 s, nothing ended it. `GinIndex::settle` counts the trees once, when the pages are read.
+- The loops look for a cancel, a timeout and a shutdown.
+OPEN: a hash index stores whole values as its entries' keys, and their store takes about four times that in memory: 1.6 GB for 20,000 rows of 20 kB (18.6 stores a hash code). `StoredEntries` holds all entries of an expression index.
+Goldens a371_gin_long_keys, a371_index_relpages; memory_load::{index_models_keep_to_their_limit, an_index_builds_model_ends_at_a_cancel}, ginsim's unit test.

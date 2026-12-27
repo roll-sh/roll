@@ -349,10 +349,13 @@ impl Ddl<'_, '_> {
                 for oid in t.indexes.iter().chain(&t.pkey_index) {
                     if let Some(ix) = self.cat.indexes.get(oid)
                         && !ix.not_ready && ix.predicate.is_none()
-                        && let Some(pages) = crate::exec::sizing::btree_blocks(t.oid, *oid, &self.ctx.sess.db)
+                        && let Some(pages) = match ix.method.as_str() {
+                            "btree" => crate::exec::sizing::btree_blocks(t.oid, *oid, &self.ctx.sess.db).map(|n| n as u64),
+                            _ => crate::exec::sizing::fork_blocks(*oid, crate::exec::sizing::Fork::Main, self.ctx)?,
+                        }
                     {
                         self.cat.relstats.insert(*oid, RelStats {
-                            pages: pages as i32, tuples: all_rows as f64, allvisible: 0, allfrozen: 0,
+                            pages: pages.min(i32::MAX as u64) as i32, tuples: all_rows as f64, allvisible: 0, allfrozen: 0,
                         });
                     }
                 }
