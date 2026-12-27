@@ -42,13 +42,18 @@ enum Tk {
     Tilde(Option<String>),
 }
 
-/// Groups nested in one another. Parsing and building the query recurse once per group, and a
-/// stack overflow aborts the whole node (Lucene's parser fails with the JVM's
-/// `StackOverflowError` somewhere past a few thousand): roll's own limit.
-const MAX_GROUP_DEPTH: usize = 300;
+/// How deep a `query_string`'s groups may nest, and in `simple_query_string` the queries built
+/// from it (every change between `+` and `|` is a level): roll's own limit. Every step of a
+/// search walks the query once per level (rewriting, scoring, highlighting, explaining,
+/// dropping it), so it's set by what those fit in half of a small stack, not by what parses.
+const MAX_GROUP_DEPTH: usize = 50;
 
 fn too_deep(q: &str) -> EsError {
-    parse_error(q, &format!("the query nests groups deeper than {MAX_GROUP_DEPTH} levels"))
+    parse_error(q, &format!("the query nests groups deeper than {MAX_GROUP_DEPTH} levels, put fewer groups inside one another"))
+}
+
+fn too_deep_simple(q: &str) -> EsError {
+    parse_error(q, &format!("the query nests deeper than {MAX_GROUP_DEPTH} levels, put fewer groups inside one another and change less often between [+] and [|]"))
 }
 
 /// `QueryParserBase.parse`: Lucene's `ParseException` (or `TokenMgrError`, for lexical
@@ -1364,7 +1369,7 @@ impl Simple<'_, '_> {
             st.index += 1;
         } else {
             if self.depth >= MAX_GROUP_DEPTH {
-                return Err(too_deep(&self.s.query));
+                return Err(too_deep_simple(&self.s.query));
             }
             self.depth += 1;
             let sub = crate::stack::maybe_grow(|| self.parse_range(start, close));
@@ -1509,7 +1514,7 @@ impl Simple<'_, '_> {
                 };
                 st.height = under.max(height + 1);
                 if st.height > MAX_GROUP_DEPTH {
-                    return Err(too_deep(&self.s.query));
+                    return Err(too_deep_simple(&self.s.query));
                 }
                 let max = self.ctx.searcher.limits().max_clause_count;
                 if parent.clauses.len() >= max {

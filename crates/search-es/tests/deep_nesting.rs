@@ -202,8 +202,8 @@ fn query_languages_bound_their_nesting() {
         sql(format!("SELECT {}", parens(250, "1"))),
         eql(format!("any where {}", chain("n == 1", " or ", 251))),
         eql(format!("any where {}", parens(250, "true"))),
-        search("query_string", parens(290, "a")),
-        search("simple_query_string", parens(290, "a")),
+        search("query_string", parens(50, "a")),
+        search("simple_query_string", parens(50, "a")),
     ];
     let mut reqs = vec![
         ("PUT", "/ql".to_string(), r#"{"mappings":{"properties":{"@timestamp":{"type":"date"},"k":{"type":"keyword"},"n":{"type":"long"},"event.category":{"type":"keyword"}}}}"#.to_string()),
@@ -251,4 +251,60 @@ fn query_languages_bound_their_nesting() {
         assert!((400..500).contains(s) && too_deep(v), "{s} {}", v.to_json());
     }
     assert!(!too_deep(&r[4].1) && r[4].0 < 500, "{:?}", r[4]);
+}
+
+/// A query at the limit runs, highlighted and explained; one level more is a 400 that names the
+/// limit.
+#[test]
+fn text_queries_nest_to_their_limit() {
+    let groups = |n: usize| {
+        let (open, close) = ((0..n).map(|i| if i.is_multiple_of(2) { "(a OR " } else { "(b AND " }).collect::<String>(), ")".repeat(n));
+        format!(r#"{{"query_string":{{"default_field":"t","query":"{open}c{close}"}}}}"#)
+    };
+    let simple = |n: usize| {
+        let (open, close) = ((0..n).map(|i| if i.is_multiple_of(2) { "a | (" } else { "b + (" }).collect::<String>(), ")".repeat(n));
+        format!(r#"{{"simple_query_string":{{"fields":["t"],"query":"{open}c{close}"}}}}"#)
+    };
+    // The innermost rule is a level of its own.
+    let rules = |n: usize| format!(r#"{{"intervals":{{"t":{}}}}}"#, nest(r#"{"match":{"query":"a","filter":{"not_containing":"#, "}}}", r#"{"match":{"query":"x"}}"#, n - 1));
+    let search = |q: String| ("POST", "/deep-t/_search", format!(r#"{{"explain":true,"query":{q},"highlight":{{"fields":{{"t":{{}}}}}}}}"#));
+    let r = run(vec![
+        ("PUT", "/deep-t", r#"{"mappings":{"properties":{"t":{"type":"text"}}}}"#.to_string()),
+        ("PUT", "/deep-t/_doc/1?refresh=true", r#"{"t":"a b c"}"#.to_string()),
+        search(groups(50)),
+        search(simple(50)),
+        search(rules(40)),
+        search(groups(51)),
+        search(simple(51)),
+        search(rules(41)),
+    ]);
+    for (s, v) in &r[2..5] {
+        assert_eq!((*s, v.pointer(&["hits", "total", "value"]).and_then(Value::as_i64)), (200, Some(1)), "{}", v.to_json());
+    }
+    for ((s, v), says) in r[5..].iter().zip(["nests groups deeper than 50 levels", "nests deeper than 50 levels", "nest deeper than 40 levels"]) {
+        let text = v.to_json();
+        assert!(*s == 400 && text.contains(says) && !text.contains("stack") && !text.contains("overflow"), "{s} {text}");
+    }
+}
+
+/// A long query without nesting is one level, however many words it has.
+#[test]
+fn long_flat_text_queries_run() {
+    let words: Vec<String> = (0..200).map(|i| format!("w{i}")).collect();
+    let of = |kind: &str, q: String| ("POST", "/flat-t/_search", format!(r#"{{"query":{{"{kind}":{{"fields":["t"],"query":"{q}"}}}}}}"#));
+    let pairs: Vec<String> = words[..100].iter().map(|w| format!("t:{w}")).collect();
+    let r = run(vec![
+        ("PUT", "/flat-t", r#"{"mappings":{"properties":{"t":{"type":"text"}}}}"#.to_string()),
+        ("PUT", "/flat-t/_doc/1?refresh=true", format!(r#"{{"t":"{}"}}"#, words.join(" "))),
+        of("query_string", words.join(" OR ")),
+        of("query_string", words.join(" AND ")),
+        of("query_string", words.join(" ")),
+        of("query_string", pairs.join(" AND ")),
+        of("simple_query_string", words.join(" | ")),
+        of("simple_query_string", words.join(" + ")),
+        of("simple_query_string", words.join(" ")),
+    ]);
+    for (s, v) in &r[2..] {
+        assert_eq!((*s, v.pointer(&["hits", "total", "value"]).and_then(Value::as_i64)), (200, Some(1)), "{}", v.to_json());
+    }
 }
