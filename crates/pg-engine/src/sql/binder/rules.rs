@@ -2562,6 +2562,12 @@ fn mark_target(n: &mut Node, at: &[i32], of: &dyn Fn(&str) -> bool) -> Result<()
         c.location = TARGET;
         let col = last.as_ref().and_then(ast::sval).map(str::to_string);
         let quals = c.fields.len() - 1;
+        // (Its tableoid, ctid ..: they have the same name everywhere, and are no row of that name.)
+        let sys = quals == 0 && last.as_ref().and_then(ast::sval).is_some_and(|n| crate::exec::scan::SYS_COLS.iter().any(|(s, _)| *s == n));
+        if sys {
+            c.fields.insert(0, name(TARGET_NAME));
+            return;
+        }
         if let (true, Some(col), Some(l)) = (quals > 0 || col.is_some(), col, c.fields.last_mut()) {
             *l = name(&col);
         } else if quals == 0 {
@@ -2716,6 +2722,7 @@ impl Binder<'_, '_> {
         if self.rule_events.contains(&(oid, tg.event)) {
             return Some(Err(ring(&tg.rv.relname)));
         }
+        let texts = self.view_texts.len();
         let (n2, through) = self.through_view(n, tg, oid, own).transpose()?.map_or_else(|e| (Err(e), None), |(n, t)| (Ok(n), Some(t)));
         let n2 = match n2 {
             Ok(n2) => n2,
@@ -2723,7 +2730,19 @@ impl Binder<'_, '_> {
         };
         let saved = std::mem::replace(&mut self.written_through, through.unwrap_or_default());
         self.rule_events.push((oid, tg.event));
+        // (The views' conditions are in it now, or asked beside it: they may name a system column, whatever the statement did.)
+        let asked = self.want_sys;
+        // (What stands for a part of one says nothing of it: `mark_text`.)
+        self.names_sys(&n2, None);
+        self.written_through.barriers.clone().iter().for_each(|c| self.names_sys(c, None));
+        for i in texts..self.view_texts.len() {
+            if let ViewText::Part { node, .. } = &self.view_texts[i] {
+                let node = node.clone();
+                self.names_sys(&node, None);
+            }
+        }
         let r = crate::stack::guard(|| self.rewrite(&n2, src));
+        self.want_sys = asked;
         self.rule_events.pop();
         self.written_through = saved;
         r.transpose()
