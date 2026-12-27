@@ -5,12 +5,13 @@
 //!   sandbox. Its machine is busy while a thread on it is starting or running in the mirror (a
 //!   thread only waiting on its user isn't: it was asked to wait), and while it hosts an org's pool
 //!   with a pool turn running on any home (`bots::pool::hosts_live_pool`). Activity the relay sees go by
-//!   (a command for it, as it goes out and as its reply comes; terminal output) is noted in
+//!   (a command for it, as it goes out and as its reply comes; terminal output; a command run on it
+//!   from outside, for as long as it goes on: `runs.rs`) is noted in
 //!   memory ([`Agents::touch`]) and folded into the durable `last_active_at` at each look; a
 //!   wake sets it too, and so does coming up (its status becoming `running`), so the window starts
 //!   once it's up however long it took to start (a wake's command still waits for its daemon
 //!   then). Once nothing happened for
-//!   `idle_stop`, the sandbox's desired state becomes `asleep` and the reconciler stops it, which
+//!   `idle_stop` (or its own `idle_minutes`), the sandbox's desired state becomes `asleep` and the reconciler stops it, which
 //!   ends its metering. A reconciler that just started on this node (a restart, a lease move)
 //!   doesn't know what the last one saw since the last durable write, so nothing sleeps sooner
 //!   than one window after it started.
@@ -39,10 +40,15 @@ use crate::agents::store::{self as mirror, MachineRow};
 use agent_proto::{CodeGrant, Command, ErrorCode, Reply, SandboxStatus};
 
 impl Code {
+    /// How long a sandbox stays up with nothing going on: its own, else the server's (zero: for good).
+    pub(crate) fn sandbox_idle(&self, s: &SandboxRow) -> std::time::Duration {
+        s.idle_minutes.map_or(self.config.sandboxes.idle_stop, |m| std::time::Duration::from_secs(u64::from(m) * 60))
+    }
+
     /// Whether a running sandbox goes to sleep now (and, if so, it's `asleep` already). Records
     /// the activity seen since the last look either way.
     pub(super) async fn goes_to_sleep(&self, s: &SandboxRow) -> bool {
-        let window = self.config.sandboxes.idle_stop;
+        let window = self.sandbox_idle(s);
         if window.is_zero() {
             return false;
         }

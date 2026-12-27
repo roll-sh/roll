@@ -2527,7 +2527,7 @@ async fn function(api: &Api, json_out: bool, file: &Path, name: Option<String>, 
 }
 
 /// The tree `roll up` sends, parents before children, symlinks not followed.
-fn walk(dir: &Path) -> ignore::Walk {
+pub(crate) fn walk(dir: &Path) -> ignore::Walk {
     const SKIP: &[&str] = &[".git", ".roll", "node_modules", "target", ".venv", "__pycache__", ".next", ".turbo", ".DS_Store"];
     ignore::WalkBuilder::new(dir)
         .hidden(false)
@@ -2542,7 +2542,7 @@ fn walk(dir: &Path) -> ignore::Walk {
 
 /// `.env`, `.env.local`, `.env.production`…, but not `.env.example`, `.env.sample` or
 /// `.env.template`, which hold names, not values.
-fn secret_env_file(name: &str) -> bool {
+pub(crate) fn secret_env_file(name: &str) -> bool {
     match name.strip_prefix(".env") {
         Some("") => true,
         Some(rest) => rest.starts_with('.') && ![".example", ".sample", ".template"].contains(&rest),

@@ -10,7 +10,7 @@
 //! `machine-expiry` singleton is; each owner's machines are handled on the node holding the owner's
 //! agents (`agents:<owner id>`), under [`Code::while_owner`], and a node that doesn't hold it asks
 //! the one that does (`kick_owner`, whose `resume_repo` runs [`Code::expire_machines`]). Every
-//! step is claimed in one write before it acts (`store::claim_expiry`): a warning an hour before,
+//! step is claimed in one write before it acts (`store::claim_expiry`): a warning ahead ([`warn_ms`]),
 //! once per end; a wait (it hosts the gateway, or threads are running on it), once per reason;
 //! the expiry, once, and handed out again until the machine is gone, so a restart between the
 //! claim and the act repeats the act. Expiring is revoking the machine: a sandbox's reconciler
@@ -26,8 +26,19 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-/// How long before its end a temporary machine's owner is told.
-pub(crate) const WARN_MS: i64 = 3_600_000;
+const HOUR_MS: i64 = 3_600_000;
+
+/// How long before its end a temporary machine's owner is told: a day, or an hour when it lives
+/// less than two; never for one that's made for an hour or two (a one-time run's), which would
+/// tell them about every one.
+pub(crate) fn warn_ms(l: MachineLifetime) -> Option<i64> {
+    match l {
+        MachineLifetime::IdleHours(..=2) => None,
+        MachineLifetime::IdleHours(48..) => Some(24 * HOUR_MS),
+        _ => Some(HOUR_MS),
+    }
+}
+
 /// How often the sweep looks.
 pub(crate) const EXPIRY_EVERY: Duration = Duration::from_secs(60);
 /// The cluster-wide worker that finds owners with machines to expire.
@@ -169,7 +180,7 @@ impl Code {
         };
         for m in machines {
             let now = code_sql::now_ms();
-            let claim = match store::claim_expiry(self.db.sql(), &m.id, now, WARN_MS, &blocked) {
+            let claim = match store::claim_expiry(self.db.sql(), &m.id, now, &warn_ms, &blocked) {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::warn!(machine = %m.id, error = %e, "machine expiry: claiming");
@@ -206,12 +217,16 @@ impl Code {
     /// the step's, so a repeated step never tells twice.
     fn expiry_notice(&self, m: &MachineRow, step: &str) {
         let Some(t) = &m.temporary else { return };
+        let ahead = warn_ms(t.lifetime);
+        if ahead.is_none() && step != "wait" {
+            return;
+        }
         let ends = t.ends();
         let sandbox = m.sandbox.is_some();
         let what = if sandbox { "deleted, and billing for it stops" } else { "unlinked from roll (nothing on the computer is touched)" };
         let (title, body, level) = match step {
             "warn" => (
-                format!("{} goes in an hour", m.name),
+                format!("{} goes in {}", m.name, if ahead > Some(HOUR_MS) { "a day" } else { "an hour" }),
                 format!(
                     "It's temporary: it's {what} {}.{} Keep it from its card or its settings.",
                     lifetime_words(t.lifetime),
@@ -247,6 +262,13 @@ impl Code {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_lifetime_is_told_a_day_ahead_and_a_one_time_one_never() {
+        let ahead = |h| warn_ms(MachineLifetime::IdleHours(h)).map(|ms| ms / HOUR_MS);
+        assert_eq!((ahead(1), ahead(24), ahead(168)), (None, Some(1), Some(24)));
+        assert_eq!(warn_ms(MachineLifetime::At(1)), Some(HOUR_MS));
+    }
 
     #[test]
     fn lifetimes_in_words() {

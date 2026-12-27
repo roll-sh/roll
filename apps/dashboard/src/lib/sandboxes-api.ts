@@ -71,6 +71,10 @@ export interface Sandbox {
   disk_max_gb?: number | null;
   /** The largest disk its size and plan allow. */
   disk_limit_gb?: number | null;
+  /** Minutes with nothing going on until it sleeps; `null`: never by itself. */
+  idle_minutes?: number | null;
+  /** When a temporary one is deleted unless it's used again; `null`: it's kept. */
+  expires_at?: number | null;
 }
 
 /**
@@ -193,6 +197,8 @@ export const sandboxD = obj<Sandbox>({
   last_active_at: withDefault(nullable(int), () => null),
   disk_max_gb: withDefault(nullable(int), () => null),
   disk_limit_gb: withDefault(nullable(int), () => null),
+  idle_minutes: withDefault(nullable(int), () => null),
+  expires_at: withDefault(nullable(int), () => null),
   project: withDefault(nullable(str), () => null),
   account: withDefault(nullable(str), () => null),
   plan_limit: withDefault(nullable(planLimitD), () => null),

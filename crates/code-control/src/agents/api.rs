@@ -368,7 +368,7 @@ async fn update_machine(State(code): S, caller: Caller, Path((owner, machine)): 
 }
 
 /// A command for a temporary machine starts its idle clock again.
-async fn used(code: &Code, m: &store::MachineRow) {
+pub(crate) async fn used(code: &Code, m: &store::MachineRow) {
     if m.temporary.is_none() {
         return;
     }
