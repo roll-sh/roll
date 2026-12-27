@@ -901,9 +901,8 @@ impl Cluster {
     /// Blocks on the backend.
     pub fn join(backend: Box<dyn Backend>, cfg: ClusterConfig) -> Result<Arc<Cluster>> {
         cfg.validate()?;
-        let cfg_held = cfg.held;
-        let reg = Registration { node_id: cfg.node_id.clone(), url: cfg.advertise_url.clone(), zone: cfg.zone.clone(), draining: cfg.held };
-        backend.join(&reg, Timing { node_ttl: cfg.node_ttl, lease_ttl: cfg.lease_ttl, renew_every: cfg.renew_every })?;
+        // Before the node registers: a process's first client can take longer to build than a node counts as
+        // live without a heartbeat, and none is sent until all of this is done.
         let http = reqwest::Client::builder()
             .no_proxy()
             .no_gzip()
@@ -915,6 +914,9 @@ impl Cluster {
             .pool_idle_timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| Error::Config(format!("http client: {e}")))?;
+        let cfg_held = cfg.held;
+        let reg = Registration { node_id: cfg.node_id.clone(), url: cfg.advertise_url.clone(), zone: cfg.zone.clone(), draining: cfg.held };
+        backend.join(&reg, Timing { node_ttl: cfg.node_ttl, lease_ttl: cfg.lease_ttl, renew_every: cfg.renew_every })?;
         let now = clock::now();
         let inner = Arc::new(Inner {
             validity: cfg.lease_validity(),

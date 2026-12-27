@@ -1,4 +1,6 @@
 //! Review rv-engine, second look: ALTER TABLE beside writers. Each test that fails is a finding.
+//! They take a quarter of an hour in debug: `cargo test --release -p mysql-engine --test rv_online`
+#![cfg(not(debug_assertions))]
 
 mod support;
 
