@@ -6369,6 +6369,7 @@ dependencies = [
  "regex-automata",
  "regex-syntax",
  "roll-crypto",
+ "stacker",
 ]
 
 [[package]]

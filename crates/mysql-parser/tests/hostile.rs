@@ -110,6 +110,12 @@ fn depth_is_an_error_not_an_overflow() {
             ("SELECT ", "1+", "1", ""),
             ("SELECT ", "1 + (", "1", ")"),
             ("SELECT ", "1 = (1 AND ", "1", ")"),
+            ("SELECT ", "(", "1", ")+1"),
+            ("SELECT ", "(", "1", ") IS NULL"),
+            ("SELECT ", "(", "1", ") LIKE '1'"),
+            ("SELECT ", "(", "1", ") IN (1, 2)"),
+            ("SELECT ", "a IN (1, (", "1", ")+1)"),
+            ("SELECT * FROM t WHERE ", "((", "1", ") = 1 AND b) OR c"),
             ("SELECT ", "concat(", "1", ")"),
             ("SELECT ", "interval(1, ", "1", ")"),
             ("SELECT ", "interval (", "1", ") day + a"),
@@ -152,6 +158,20 @@ fn depth_is_an_error_not_an_overflow() {
                     Err(e) => assert!(depth > 1, "{sql}: {e}"),
                 }
             }
+        }
+    });
+}
+
+/// What stands before an operator in parentheses is under it like what comes after: [`Mode::max_depth`] holds for both, and
+/// everything that goes through a tree trusts it.
+#[test]
+fn height_counts_on_both_sides() {
+    on_a_small_stack(|| {
+        for (open, close) in [("(", ")+1"), ("1+(", ")"), ("(", ") IS NULL"), ("(", ") BETWEEN 1 AND 2"), ("((", ")*2)"), ("(", ") = 1"), ("(", " AND a) = 1"), ("@a IN (3, (", ")+1)")] {
+            let deep = |n: usize| parse(format!("SELECT {}1{}", open.repeat(n), close.repeat(n)).as_bytes(), &Mode::default()).map(|p| p.height).map_err(|e| e.code);
+            assert_eq!(deep(300), Err(1436), "{open}…{close}");
+            let (low, high) = (deep(50).unwrap(), deep(100).unwrap());
+            assert!(low >= 50 && high >= low + 50, "{open}…{close}: {low}, {high}");
         }
     });
 }

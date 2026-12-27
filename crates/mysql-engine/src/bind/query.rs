@@ -15,6 +15,13 @@ use std::ops::Range;
 /// Its names are the same in any case.
 const INFORMATION: &str = "information_schema";
 
+/// A query, and those that can be in one another in it: subqueries, derived and common tables, views. As in MySQL.
+pub(super) const LEVELS: usize = 1 + 63;
+
+pub(super) fn too_deep() -> Fail {
+    Error::new(1473, "Too high level of nesting for select").into()
+}
+
 /// The highest expression of a derived table that is taken into the query around it.
 const MERGED: usize = 24;
 
@@ -30,13 +37,18 @@ impl Binder<'_> {
 
     /// A query in the blocks there are now, and which of them it reads.
     pub(super) fn nested(&mut self, q: &ast::Query) -> Bound<(Query, BTreeSet<usize>)> {
+        if self.level >= LEVELS {
+            return Err(too_deep());
+        }
+        self.level += 1;
         let ctes = self.ctes.len();
         let around = (std::mem::take(&mut self.changing), std::mem::take(&mut self.optional_side));
         let out = walk::deeper(|| self.with(q));
         (self.changing, self.optional_side) = around;
         self.ctes.truncate(ctes);
+        self.level -= 1;
         match out {
-            Ok((q, _)) if q.depth > crate::plan::DEEPEST => Err(Error::new(1473, "Too high level of nesting for select").into()),
+            Ok((q, _)) if q.depth > crate::plan::DEEPEST => Err(too_deep()),
             out => out,
         }
     }
@@ -84,7 +96,11 @@ impl Binder<'_> {
             QueryBody::Select(s) => self.select(s, order, limit, locking),
             // `(SELECT … LIMIT 1) LIMIT 2`: each has its own.
             QueryBody::Nested(q) => {
-                let (inner, reads) = self.nested(q)?;
+                // (Parentheses alone are no level.)
+                self.level -= 1;
+                let inner = self.nested(q);
+                self.level += 1;
+                let (inner, reads) = inner?;
                 self.ordered(inner, reads, order, limit)
             }
             QueryBody::Table(name) => {

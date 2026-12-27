@@ -18,3 +18,4 @@ miniz_oxide.workspace = true
 regex-automata.workspace = true
 regex-syntax.workspace = true
 roll-crypto.workspace = true
+stacker.workspace = true
