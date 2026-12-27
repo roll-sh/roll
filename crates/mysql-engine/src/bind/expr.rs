@@ -230,7 +230,18 @@ impl Binder<'_> {
                 self.types.case(of, made, last)?
             }
 
-            A::Cast { array: true, .. } => return Err(Error::unsupported("CAST-ing data to array of values").into()),
+            // (The definition made sure that it is the whole of an index's part.)
+            A::Cast { array: true, expr, ty, .. } if self.blocks.last().is_some_and(|b| b.clause == "functional index") => {
+                let doc = self.expr(expr)?;
+                let doc = self.types.cast(doc, Type::new(Kind::Json))?;
+                let index = match &self.definition {
+                    Some(rules::Definition::Part(name)) => name.clone(),
+                    _ => String::new(),
+                };
+                let of = crate::array::Elements { ty: crate::array::element_type(ty)?, index };
+                typing::of(ExprKind::Elements(Box::new(doc), Arc::new(of)), Type::new(Kind::Json), true)
+            }
+            A::Cast { array: true, .. } => return Err(crate::array::elsewhere().into()),
             A::Cast { at_zone: Some(_), .. } => return Err(Error::unsupported("AT TIME ZONE").into()),
             A::Cast { expr, ty, .. } => {
                 let (text, from) = self.settings.text;

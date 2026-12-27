@@ -130,7 +130,7 @@ impl Catalog {
     /// What is known of a table's indexes, found anew when it is twice as large as it was then, or half:
     /// nobody has to say ANALYZE TABLE for a plan that fits.
     async fn looked_at(&self, t: &Table, stats: Stats) -> Result<Stats> {
-        let sorted = |i: &Index| !matches!(i.kind, IndexKind::Hidden | IndexKind::FullText);
+        let sorted = |i: &Index| !matches!(i.kind, IndexKind::Hidden | IndexKind::FullText) && !t.is_of_elements(i);
         let fits = stats.sampled > 0 && stats.sampled / 2 <= stats.rows && stats.rows / 2 <= stats.sampled
             && t.indexes.iter().filter(|i| sorted(i)).all(|i| stats.distinct.contains_key(&i.id));
         if stats.rows < 100 || fits {

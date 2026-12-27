@@ -114,7 +114,15 @@ impl<'a> Writer<'a> {
     }
 
     async fn insert_entry(&self, index: usize, row: &[Value], key: &[u8], lock: DuplicateLock) -> Result<Result<(), Duplicate>> {
-        let (k, v) = self.rows.entry(index, row, key)?;
+        for e in self.rows.entries(index, row, key)? {
+            if let Err(d) = self.put_entry(index, row, e, lock).await? {
+                return Ok(Err(d));
+            }
+        }
+        Ok(Ok(()))
+    }
+
+    async fn put_entry(&self, index: usize, row: &[Value], (k, v): (Vec<u8>, Vec<u8>), lock: DuplicateLock) -> Result<Result<(), Duplicate>> {
         let entry = Bytes::copy_from_slice(&k);
         match self.put(index, entry.clone(), Bytes::copy_from_slice(&v), self.rows.indexes[index].whole_key_is_unique(row), lock).await? {
             Inserted::Yes => Ok(Ok(())),
@@ -150,8 +158,9 @@ impl<'a> Writer<'a> {
                 self.words(n, Some(row), None, key).await?;
                 continue;
             }
-            let (k, _) = self.rows.entry(n, row, key)?;
-            self.tx.delete(k.into()).await.map_err(from_store)?;
+            for (k, _) in self.rows.entries(n, row, key)? {
+                self.tx.delete(k.into()).await.map_err(from_store)?;
+            }
         }
         self.tx.delete(Bytes::copy_from_slice(key)).await.map_err(from_store)
     }
@@ -175,17 +184,21 @@ impl<'a> Writer<'a> {
                 }
                 continue;
             }
-            let (before, after) = (self.rows.entry(n, old, key)?, self.rows.entry(n, new, key)?);
+            let (before, after) = (self.rows.entries(n, old, key)?, self.rows.entries(n, new, key)?);
             if before == after && !unseen {
                 continue;
             }
-            if before.0 == after.0 {
-                self.tx.update(after.0.into(), after.1.into()).await.map_err(from_store)?;
-                continue;
+            for (k, _) in before.iter().filter(|b| !after.iter().any(|a| a.0 == b.0)) {
+                self.tx.delete(Bytes::copy_from_slice(k)).await.map_err(from_store)?;
             }
-            self.tx.delete(before.0.into()).await.map_err(from_store)?;
-            if let Err(d) = self.insert_entry(n, new, key, DuplicateLock { mode: LockMode::Shared, gap: true }).await? {
-                return Ok(Err(d));
+            for e in after {
+                match before.iter().find(|b| b.0 == e.0) {
+                    Some(b) if b.1 == e.1 && !unseen => {}
+                    Some(_) => self.tx.update(e.0.into(), e.1.into()).await.map_err(from_store)?,
+                    None => if let Err(d) = self.put_entry(n, new, e, DuplicateLock { mode: LockMode::Shared, gap: true }).await? {
+                        return Ok(Err(d));
+                    },
+                }
             }
         }
         self.tx.update(Bytes::copy_from_slice(key), self.rows.encode(new)).await.map_err(from_store)?;

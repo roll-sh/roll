@@ -143,6 +143,9 @@ pub struct Generated {
     /// The column is a functional index's part: nobody can name it, or sees it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub part: bool,
+    /// That part is `CAST(… AS type ARRAY)`: the elements' type ([`crate::array`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub array: Option<StoredType>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -330,6 +333,11 @@ impl Column {
         self.generated.as_ref().is_some_and(|g| g.part)
     }
 
+    /// The type of its elements, when that part is an array of them.
+    pub fn array(&self) -> Option<&StoredType> {
+        self.generated.as_ref().and_then(|g| g.array.as_ref())
+    }
+
     /// The expression of that part.
     pub fn part(&self) -> Option<&str> {
         self.generated.as_ref().filter(|g| g.part).map(|g| &*g.expr)
@@ -370,6 +378,11 @@ impl Table {
     /// Column names are the same whatever their case.
     pub fn column(&self, name: &str) -> Option<&Column> {
         self.columns.iter().find(|c| same_name(&c.name, name))
+    }
+
+    /// An index over the elements of an array ([`crate::array`]): good for nothing but asking for those.
+    pub fn is_of_elements(&self, i: &Index) -> bool {
+        i.parts.iter().any(|p| self.column_by_id(p.column).is_some_and(|c| c.array().is_some()))
     }
 
     pub fn column_by_id(&self, id: u32) -> Option<&Column> {

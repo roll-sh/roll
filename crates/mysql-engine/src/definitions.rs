@@ -888,6 +888,7 @@ impl Session {
             }
             let mut ty = e.ty.clone();
             match ty.kind {
+                Kind::Json if c.array().is_some() => {}
                 Kind::Json | Kind::Geometry => return Err(Error::new(3753, "Cannot create a functional index on a function that returns a JSON or GEOMETRY value.")),
                 _ if ty.is_blob() => return Err(Error::new(3757, "Cannot create a functional index on an expression that returns a BLOB or TEXT. Please consider using CAST.")),
                 Kind::Null => return Err(Error::new(3761, format!("The used storage engine cannot index the expression '{}'.", c.part().unwrap_or_default()))),

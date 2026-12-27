@@ -87,7 +87,7 @@ fn fails(family: &Family, code: u16, what: &str, t: &Table, f: &ForeignKey) -> E
 /// `(b, a)`), and the order they have in it.
 pub fn index_for(t: &Table, columns: &[u32]) -> Option<(usize, Vec<usize>)> {
     t.indexes.iter().enumerate().find_map(|(at, i)| {
-        if i.kind == IndexKind::FullText || i.parts.len() < columns.len() {
+        if i.kind == IndexKind::FullText || i.parts.len() < columns.len() || t.is_of_elements(i) {
             return None;
         }
         let order = i.parts[..columns.len()].iter().map(|p| columns.iter().position(|c| *c == p.column && p.prefix.is_none())).collect::<Option<Vec<_>>>()?;

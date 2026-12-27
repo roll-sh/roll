@@ -32,6 +32,8 @@ pub struct ScanCursor {
     flight: Option<Charge>,
     /// So many rows are asked for at most.
     pub(super) enough: usize,
+    /// The rows given so far, by their keys, when an index is asked for several elements: a row may have more than one.
+    met: Option<(std::collections::HashSet<Box<[u8]>>, Charge)>,
 }
 
 /// A batch of more bytes is counted.
@@ -69,7 +71,7 @@ impl ScanCursor {
             }
         }
         let Some(head) = heads.first().cloned() else {
-            return Ok(ScanCursor { wanted: rows.wanted(&scan.columns), flight: None, scan, rows, base, ranges: VecDeque::new(), others: None, open: None, lock: None, enough: usize::MAX });
+            return Ok(ScanCursor { wanted: rows.wanted(&scan.columns), flight: None, scan, rows, base, ranges: VecDeque::new(), others: None, open: None, lock: None, enough: usize::MAX, met: None });
         };
         let parts = &e.parts[scan.partitions.is_some() as usize..];
         let mut ranges = Vec::new();
@@ -118,12 +120,13 @@ impl ScanCursor {
             ranges.sort_by(|a, b| a.from.cmp(&b.from));
             ranges.dedup();
         }
+        let met = (ranges.len() > 1 && rows.indexes[scan.index].array.is_some()).then(|| (Default::default(), cx.charge()));
         let others = (heads.len() > 1).then(|| Others { first: head, ranges: ranges.clone(), heads: heads.split_off(1).into() });
         if scan.reverse {
             ranges.reverse();
         }
         let lock = scan.lock.or(cx.lock_reads.then_some(plan::Lock { exclusive: false, wait: Wait::Yes }));
-        Ok(ScanCursor { wanted: rows.wanted(&scan.columns), scan, rows, base, ranges: ranges.into(), others, open: None, lock, flight: None, enough: usize::MAX })
+        Ok(ScanCursor { wanted: rows.wanted(&scan.columns), scan, rows, base, ranges: ranges.into(), others, open: None, lock, flight: None, enough: usize::MAX, met })
     }
 
     /// The next rows, at least one; `None` at the end.
@@ -180,7 +183,7 @@ impl ScanCursor {
         }).map(Open::Locked).map_err(from_store)
     }
 
-    async fn plain(&self, batch: kv_store::Batch, cx: &mut Cx<'_>, block: &mut Block) -> Result<Vec<Row>> {
+    async fn plain(&mut self, batch: kv_store::Batch, cx: &mut Cx<'_>, block: &mut Block) -> Result<Vec<Row>> {
         let mut out = Vec::with_capacity(batch.len());
         // The snapshot still has the entries of rows this transaction changed itself, beside their new
         // ones: then an entry counts only when it is the one its row has now.
@@ -193,6 +196,7 @@ impl ScanCursor {
         let mut fetch = 8;
         for n in 0..batch.len() {
             let (key, value) = (batch.key(n), batch.value(n));
+            let its = if self.met.is_some() { self.rows.key_of_entry(key, value)? } else { vec![] };
             if through && found.is_empty() {
                 let last = batch.len().min(n + fetch);
                 let mut keys = Vec::with_capacity(last - n);
@@ -205,6 +209,7 @@ impl ScanCursor {
             }
             let mut row = self.base.clone();
             match found.pop_front() {
+                _ if self.again(&its) => continue,
                 Some(Some(stored)) if own && !self.is_entry(&stored, key, value)? => continue,
                 Some(None) if own || uncommitted => continue,
                 Some(Some(stored)) => self.fill(&stored, &mut row, cx)?,
@@ -216,6 +221,7 @@ impl ScanCursor {
                 row[slot] = Value::bytes(if self.scan.index == 0 { key.to_vec() } else { self.rows.key_of_entry(key, value)? });
             }
             if block.all_hold(cx, &self.scan.filter, &row).await? {
+                self.give(&its)?;
                 out.push(row);
                 if out.len() >= self.enough {
                     break;
@@ -231,7 +237,21 @@ impl ScanCursor {
         columns.sort_unstable();
         let mut row = vec![Value::Null; self.scan.table.columns.len()];
         self.rows.decode(stored, &columns, &mut row)?;
-        Ok(self.rows.entry(self.scan.index, &row, &self.rows.key_of_entry(key, value)?)?.0 == key)
+        Ok(self.rows.entries(self.scan.index, &row, &self.rows.key_of_entry(key, value)?)?.iter().any(|e| e.0 == key))
+    }
+
+    /// The row with this key was given before.
+    fn again(&self, key: &[u8]) -> bool {
+        self.met.as_ref().is_some_and(|(met, _)| met.contains(key))
+    }
+
+    /// It is given now. (Not when it is found: that may be by an entry it has no more.)
+    fn give(&mut self, key: &[u8]) -> Result<()> {
+        if let Some((met, charge)) = &mut self.met {
+            charge.add(key.len() + 64)?;
+            met.insert(key.into());
+        }
+        Ok(())
     }
 
     /// Rows one at a time: none is locked that nobody asks for.
@@ -252,15 +272,20 @@ impl ScanCursor {
             } else {
                 // The entry is locked, and then its row, whatever the index has.
                 let key = self.rows.key_of_entry(&entry.key, &entry.value)?;
+                if self.again(&key) {
+                    continue;
+                }
+                let Some(Open::Locked(c)) = &mut self.open else { unreachable!("a locking scan") };
                 let found = cx.killer.guard(std::pin::pin!(c.lock_row(&self.rows.indexes[0].span, &key))).await?;
                 let Some(stored) = found.map_err(from_store)? else { continue };
                 self.fill(&stored, &mut row, cx)?;
                 row_key = key.into();
             }
             if let Some(slot) = self.scan.key_slot {
-                row[slot] = Value::Bytes(row_key);
+                row[slot] = Value::Bytes(row_key.clone());
             }
             if block.all_hold(cx, &self.scan.filter, &row).await? {
+                self.give(&row_key)?;
                 bytes += super::work::row_size(&row);
                 out.push(row);
             } else if let Some(Open::Locked(c)) = &mut self.open {

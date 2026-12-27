@@ -38,6 +38,8 @@ pub struct Entries {
     /// Places in `parts` whose values are kept beside the key.
     kept: Vec<usize>,
     kept_types: Vec<Type>,
+    /// The place in `parts` that is an array: an entry for each of its elements ([`crate::array`]).
+    pub array: Option<usize>,
 }
 
 /// Columns to be read of every row: by their ids, which is how a row is laid out, and where each goes.
@@ -136,8 +138,24 @@ impl Rows {
         self.key(row, number.map(|n| u64::from_be_bytes(*n)))
     }
 
-    /// The entry of the row with the clustered key `key` in a secondary index.
-    pub fn entry(&self, index: usize, row: &[Value], key: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    /// The entries of the row with the clustered key `key` in a secondary index: one, or as many as the array it is
+    /// over has different elements.
+    pub fn entries(&self, index: usize, row: &[Value], key: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let e = &self.indexes[index];
+        let Some((at, part)) = e.array.map(|n| &e.parts[n]) else { return Ok(vec![self.entry(index, row, key)?]) };
+        let mut row = row.to_vec();
+        let all = std::mem::replace(&mut row[*at], Value::Null);
+        let mut out = Vec::new();
+        for v in crate::array::values(&all, &part.ty) {
+            row[*at] = v;
+            out.push(self.entry(index, &row, key)?);
+        }
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
+    fn entry(&self, index: usize, row: &[Value], key: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
         let e = &self.indexes[index];
         let suffix = &key[self.indexes[0].span.start.len()..];
         let mut k = begun(&e.span.start, 64 + suffix.len());
@@ -212,7 +230,7 @@ pub fn covers(table: &Table, index: usize, columns: &[usize]) -> bool {
         p.column == c.id && c.ty.to_type().is_ok_and(|ty| codec::key_holds_value(&key_part(ty, p, false)))
     };
     let clustered = table.clustered();
-    columns.iter().all(|c| {
+    !table.is_of_elements(&table.indexes[index]) && columns.iter().all(|c| {
         table.indexes[index].parts.iter().any(|p| p.column == table.columns[*c].id && p.prefix.is_none())
             || clustered.kind != IndexKind::Hidden && clustered.parts.iter().any(|p| holds(p, *c))
     })
@@ -222,12 +240,15 @@ impl Entries {
     fn new(table: &Table, i: &Index, types: &[Type]) -> Result<Entries> {
         let part = |p: &IndexPart| {
             let at = table.columns.iter().position(|c| c.id == p.column).ok_or_else(|| Error::new(1033, "Incorrect information in the catalog: an index of a column that isn't there"))?;
-            Ok((at, key_part(types[at].clone(), p, i.is_unique())))
+            let ty = table.columns[at].array().map_or_else(|| Ok(types[at].clone()), crate::catalog::StoredType::to_type)?;
+            Ok((at, key_part(ty, p, i.is_unique())))
         };
         let parts = i.parts.iter().map(part).collect::<Result<Vec<_>>>()?;
-        let kept: Vec<usize> = (0..parts.len()).filter(|n| parts[*n].1.prefix.is_none() && !codec::key_holds_value(&parts[*n].1)).collect();
+        let array = parts.iter().position(|(at, _)| table.columns[*at].array().is_some());
+        // (Nothing is read from an entry that isn't all of its row.)
+        let kept: Vec<usize> = (0..if array.is_some() { 0 } else { parts.len() }).filter(|n| parts[*n].1.prefix.is_none() && !codec::key_holds_value(&parts[*n].1)).collect();
         let kept_types = kept.iter().map(|n| parts[*n].1.ty.clone()).collect();
-        Ok(Entries { span: Span::prefix(keys::index(table.id, i.id)), parts, unique: i.is_unique(), kept, kept_types })
+        Ok(Entries { span: Span::prefix(keys::index(table.id, i.id)), parts, unique: i.is_unique(), kept, kept_types, array })
     }
 
     pub fn encode_parts(&self, row: &[Value], out: &mut Vec<u8>) -> Result<()> {

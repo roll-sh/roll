@@ -400,8 +400,8 @@ impl<'a> Maker<'a> {
             }
         };
         for &index in self.made.iter().filter(|n| **n > 0 && !self.is_fulltext(**n)) {
-            let (k, v) = self.to.entry(index, &row, &key)?;
-            out.push(Entry { index, key: k.into(), value: v.into(), alone: self.to.indexes[index].whole_key_is_unique(&row) });
+            let alone = self.to.indexes[index].whole_key_is_unique(&row);
+            out.extend(self.to.entries(index, &row, &key)?.into_iter().map(|(k, v)| Entry { index, key: k.into(), value: v.into(), alone }));
         }
         Ok((row, key, out))
     }

@@ -10,8 +10,8 @@ use super::*;
 use crate::planner::{From, Item};
 use mysql_types::Kind;
 
-/// An expression over the join's row, and the slot that has its value.
-pub(super) type Part = (Expr, usize);
+/// An expression over the join's row, and the slot that has its value; or that has its elements, converted to this type.
+pub(super) type Part = (Expr, usize, Option<Type>);
 
 impl Binder<'_> {
     pub(super) fn part_values(&mut self, items: &[Item]) -> Bound<Vec<Part>> {
@@ -38,7 +38,10 @@ impl Binder<'_> {
                         continue;
                     }
                     e.change(&mut |e| if let ExprKind::Slot(n) = &mut e.kind { *n += first_slot });
-                    out.push((e, first_slot + at));
+                    out.push(match e.kind {
+                        ExprKind::Elements(doc, of) => (*doc, first_slot + at, Some(of.ty.clone())),
+                        _ => (e, first_slot + at, None),
+                    });
                 }
                 Ok(())
             })();
@@ -75,8 +78,8 @@ pub(super) fn put_parts(from: &mut From, parts: &[Part], types: typing::Typing<'
 
 /// The whole of an expression that rows are sorted by.
 pub(super) fn put_part(e: &mut Expr, parts: &[Part]) -> bool {
-    match parts.iter().find(|(p, _)| alike(&p.ty, &e.ty) && same(p, e)) {
-        Some((_, slot)) => {
+    match parts.iter().find(|(p, _, of)| of.is_none() && alike(&p.ty, &e.ty) && same(p, e)) {
+        Some((_, slot, _)) => {
             e.kind = ExprKind::Slot(*slot);
             true
         }
@@ -88,6 +91,14 @@ pub(super) fn put_part(e: &mut Expr, parts: &[Part]) -> bool {
 fn put_compared(e: &mut Expr, parts: &[Part], types: typing::Typing<'_>) {
     let put = |e: &mut Expr| put_part(e, parts);
     e.change(&mut |e| {
+        // Who asks for an element asks the converted ones, with a constant that is of their type.
+        if matches!(e.kind, ExprKind::Call { .. })
+            && let Some((p, slot, _)) = parts.iter().find(|(p, _, of)| of.as_ref().is_some_and(|ty| crate::array::asked(e, |x| same(p, x), ty).is_some()))
+            && let ExprKind::Call { args, .. } = &mut e.kind
+        {
+            args.iter_mut().filter(|a| same(p, a)).for_each(|a| a.kind = ExprKind::Slot(*slot));
+            return;
+        }
         // A constant beside a column is read as the column's type: an index can be asked for it then.
         let again = match &mut e.kind {
             ExprKind::Compare(op, a, b, _) => (put(a) | put(b)).then(|| types.compare(*op, (**a).clone(), (**b).clone())),

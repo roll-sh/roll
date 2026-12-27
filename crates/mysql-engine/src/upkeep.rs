@@ -31,7 +31,7 @@ pub async fn sample(db: &Db, t: &Table, most: usize) -> Result<Stats> {
     let layout = crate::rows::Rows::new(Arc::new(t.clone()))?;
     let mut out = Stats { rows, sampled: rows, ..Stats::default() };
     let tx = db.begin(TxOptions::default()).map_err(from_store)?;
-    for (n, i) in t.indexes.iter().enumerate().filter(|(_, i)| !matches!(i.kind, IndexKind::Hidden | IndexKind::FullText)) {
+    for (n, i) in t.indexes.iter().enumerate().filter(|(_, i)| !matches!(i.kind, IndexKind::Hidden | IndexKind::FullText) && !t.is_of_elements(i)) {
         let e = &layout.indexes[n];
         let columns: Vec<usize> = {
             let mut c: Vec<usize> = e.parts.iter().map(|(at, _)| *at).collect();
@@ -121,8 +121,7 @@ async fn check(db: &Db, t: &Arc<Table>, killer: &Killer) -> Result<Vec<String>> 
                 }
             }
             for (seen, n) in made.iter_mut().zip(&looked) {
-                let (k, v) = layout.entry(*n, &row, batch.key(at))?;
-                seen.add(&k, &v);
+                layout.entries(*n, &row, batch.key(at))?.iter().for_each(|(k, v)| seen.add(k, v));
             }
         }
         tokio::task::yield_now().await;

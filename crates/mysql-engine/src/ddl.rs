@@ -353,7 +353,7 @@ pub fn column(d: &ast::ColumnDef, id: u32, table: Collation, cx: &mut Context) -
         return Err(Error::new(1221, "Incorrect usage of DEFAULT and generated column"));
     }
     let generated = match &d.generated {
-        Some(g) => Some(Generated { expr: kept(&g.expr, false)?, stored: g.stored, part: false }),
+        Some(g) => Some(Generated { expr: kept(&g.expr, false)?, stored: g.stored, part: false, array: None }),
         None => None,
     };
     let on_update_now = match &d.on_update {
@@ -670,6 +670,14 @@ pub fn add_index(t: &mut Table, d: &ast::IndexDef) -> Result<()> {
             IndexKey::Column { name, length } => (name, length),
             IndexKey::Expr(e) => {
                 let column = part_column(t.next_column, e, kind)?;
+                if column.array().is_some() {
+                    if parts.iter().any(|q: &IndexPart| t.column_by_id(q.column).is_some_and(|c| c.array().is_some())) {
+                        return Err(Error::unsupported("more than one multi-valued key part per index"));
+                    }
+                    if p.desc {
+                        return Err(Error::new(1221, "Incorrect usage of multi-valued index and explicit index order"));
+                    }
+                }
                 if first.is_empty() || !t.columns.iter().any(|c| c.is_part() && parts.iter().any(|q| q.column == c.id)) {
                     first = "functional_index".into();
                 }
@@ -779,7 +787,17 @@ fn part_column(id: u32, e: &ast::Expr, kind: IndexKind) -> Result<Column> {
     if matches!(e.kind, ast::ExprKind::Column(_)) {
         return Err(Error::new(3762, "Functional index on a column is not supported. Consider using a regular index instead."));
     }
-    let generated = Some(Generated { expr: kept(e, false)?, stored: false, part: true });
+    let is_array = |e: &ast::Expr| matches!(e.kind, ast::ExprKind::Cast { array: true, .. });
+    let array = match &e.kind {
+        ast::ExprKind::Cast { ty, array: true, .. } => Some(StoredType::of(&crate::array::element_type(ty)?, false)),
+        _ => None,
+    };
+    let mut arrays = 0;
+    crate::walk::any(e, &mut |e| { arrays += is_array(e) as u32; false });
+    if arrays > array.is_some() as u32 {
+        return Err(crate::array::elsewhere());
+    }
+    let generated = Some(Generated { expr: kept(e, false)?, stored: false, part: true, array });
     Ok(Column { generated, invisible: true, default: None, ..Column::plain(id, &format!("\0{id}"), &Type::new(Kind::Null)) })
 }
 
@@ -797,7 +815,8 @@ pub fn check_part_sizes(t: &Table) -> Result<()> {
     for i in t.indexes.iter().filter(|i| i.parts.iter().any(|p| t.column_by_id(p.column).is_some_and(Column::is_part))) {
         let mut size = 0;
         for p in &i.parts {
-            let ty = t.column_by_id(p.column).expect("an index's column").ty.to_type()?;
+            let c = t.column_by_id(p.column).expect("an index's column");
+            let ty = c.array().unwrap_or(&c.ty).to_type()?;
             size += p.prefix.map_or_else(|| ty.max_bytes().unwrap_or(8), |n| n as u64 * ty.charset().max_len() as u64);
         }
         if size > MAX_KEY {

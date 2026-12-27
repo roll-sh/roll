@@ -16,6 +16,7 @@ extern crate self as mysql_engine;
 mod access;
 mod alter;
 mod api;
+mod array;
 mod bind;
 mod catalog;
 mod ddl;

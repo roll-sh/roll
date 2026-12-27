@@ -1072,6 +1072,9 @@ impl Ask<'_> {
     /// The best access through an index; `None` when reading it is no better than the table.
     fn choice(&self, index: usize) -> Option<Choice> {
         let i = &self.table.indexes[index];
+        if self.table.is_of_elements(i) {
+            return self.elements(index);
+        }
         let covering = index == 0 || self.covers(index);
         let mut prefix = Vec::new();
         let mut null_safe = Vec::new();
@@ -1205,6 +1208,46 @@ impl Ask<'_> {
             cost += found * found.log2().max(1.0) * 0.1;
         }
         Some(Choice { index, access, covering, reverse, rows: (found * self.passes(&answered)).max(0.01), answered, cost, stops: ordered && self.limit.is_some(), reads: bounded.unwrap_or(found) })
+    }
+
+    /// An index over the elements of an array, asked for one of them, or for each of several. Every condition stays: it
+    /// says more than that one is there.
+    fn elements(&self, index: usize) -> Option<Choice> {
+        let i = &self.table.indexes[index];
+        let mut prefix = Vec::new();
+        for p in self.table.parts(i) {
+            let column = self.table.columns.iter().position(|c| c.id == p.column)?;
+            let Some(of) = self.table.columns[column].array() else {
+                let equal = self.conditions.iter().find_map(|c| self.compared(c, column).filter(|(op, _, one)| *op == Compare::Eq && *one))?;
+                prefix.push(equal.1.clone());
+                continue;
+            };
+            let ty = of.to_type().ok()?;
+            let slot = ExprKind::Slot(self.first + column);
+            let all = |c: &&Expr| matches!(&c.kind, ExprKind::Call { function, .. } if function.0.name() == "json_contains");
+            let asks = |c: &Expr| crate::array::asked(c, |x| x.kind == slot, &ty);
+            // The fewest: one of those that all have to be there will do.
+            let values = self.conditions.iter().filter_map(|c| asks(c).map(|v| if all(&c) { v[..1].to_vec() } else { v })).min_by_key(Vec::len)?;
+            let rows = self.read_rows();
+            let n = values.len() as f64;
+            // How often an element is there isn't known. (Nobody counts them.)
+            let each = if i.is_unique() { 1.0 } else { (rows * 0.1f64.powi(prefix.len() as i32 + 1)).max(1.0) };
+            let found = (each * n).min(rows);
+            let range = |v: Value| {
+                let mut key = prefix.clone();
+                key.push(crate::typing::constant(v, ty.clone()));
+                KeyRange { null_safe: vec![false; key.len()], prefix: key, low: Bound::Unbounded, high: Bound::Unbounded, like: None }
+            };
+            let mut cost = SEEK * n * self.read.0 + found * (1.0 + SEEK);
+            if self.led {
+                return None;
+            } else if !self.order.is_empty() {
+                cost += found * found.log2().max(1.0) * 0.1;
+            }
+            let access = Access::Ranges(values.into_iter().map(range).collect());
+            return Some(Choice { index, access, covering: false, reverse: false, rows: (found * self.passes(&[])).max(0.01), answered: vec![], cost, stops: false, reads: found });
+        }
+        None
     }
 
     /// `column LIKE pattern`, when the pattern says what the column begins with, in the order of its keys. The

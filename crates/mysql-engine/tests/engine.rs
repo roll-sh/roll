@@ -2343,6 +2343,75 @@ async fn a_double_beside_a_large_number_is_exact_and_what_is_no_date_is_nothing(
     assert!(wrong.is_empty() && free.lines().count() == 5, "{wrong}{free}");
 }
 
+/// An index over the elements of a JSON array: whom it finds is whom the document says, a row once, also after changes,
+/// within a transaction and for an index that is made later. What isn't such an index is refused as 8.4.13 does.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_over_a_json_array_finds_its_elements() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    let mut wrong = String::new();
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, d JSON, KEY z ((CAST(d->'$.z' AS UNSIGNED ARRAY)))); INSERT INTO t VALUES (1, '{\"z\":[1,2,3]}'), (2, '{\"z\":[3,4,4]}'), (3, '{\"z\":[]}'), (5, '{\"z\":7}'), (9, '{\"z\":[3.0]}'), (13, '{\"z\":[0]}'), (14, '{}'), (15, NULL)").await;
+    for (sql, theirs) in [
+        ("INSERT INTO t VALUES (4, '{\"z\":null}')", "3903 Invalid JSON value for CAST for functional index 'z'."), ("INSERT INTO t VALUES (4, '{\"z\":[\"x\"]}')", "3903 Invalid JSON value for CAST for functional index 'z'."),
+        ("INSERT INTO t VALUES (4, '{\"z\":[-1]}')", "3752 Value is out of range for functional index 'z' at row 1"), ("INSERT INTO t VALUES (4, '{\"z\":[[1,2]]}')", "3908 Cannot store an array or an object in a scalar key part of the index 'z'."),
+        ("INSERT INTO t VALUES (4, '{\"z\":{\"a\":1}}')", "1235 This version of MySQL doesn't yet support 'CAST-ing JSON OBJECT type to array'"),
+        ("CREATE TABLE x (d JSON, KEY k ((CAST(d AS SIGNED ARRAY)), (CAST(d AS UNSIGNED ARRAY))))", "1235 This version of MySQL doesn't yet support 'more than one multi-valued key part per index'"), ("CREATE TABLE x (d JSON, KEY k ((CAST(d AS SIGNED ARRAY)) DESC))", "1221 Incorrect usage of multi-valued index and explicit index order"),
+        ("CREATE TABLE x (d JSON, PRIMARY KEY ((CAST(d AS SIGNED ARRAY))))", "3756 The primary key cannot be a functional index"), ("CREATE TABLE x (d JSON, KEY k ((CAST(d AS CHAR ARRAY))))", "1235 This version of MySQL doesn't yet support 'CAST-ing data to array of char/binary BLOBs'"),
+        ("CREATE TABLE x (d JSON, KEY k ((CAST(d AS DOUBLE ARRAY))))", "1235 This version of MySQL doesn't yet support 'CAST-ing data to array of DOUBLE'"),
+        ("SELECT CAST('[1,2]' AS UNSIGNED ARRAY)", "1235 This version of MySQL doesn't yet support 'Use of CAST( .. AS .. ARRAY) outside of functional index in CREATE(non-SELECT)/ALTER TABLE or in general expressions'"),
+        ("CREATE TABLE x (d JSON, KEY k ((JSON_LENGTH(CAST(d AS SIGNED ARRAY)))))", "1235 This version of MySQL doesn't yet support 'Use of CAST( .. AS .. ARRAY) outside of functional index in CREATE(non-SELECT)/ALTER TABLE or in general expressions'"),
+    ] {
+        let said = c.run(sql).await;
+        if said != theirs {
+            wrong += &format!("{sql}: {said}\n");
+        }
+    }
+    let shown = c.run("SHOW CREATE TABLE t").await;
+    if !shown.contains("KEY `z` ((cast(json_extract(`d`,_utf8mb4'$.z') as unsigned array)))") {
+        wrong += &format!("{shown}\n");
+    }
+    let asked = [
+        ("3 MEMBER OF (d->'$.z')", "1 2 9", true), ("7 MEMBER OF (d->'$.z')", "5", true), ("-1 MEMBER OF (d->'$.z')", "", false), ("'3' MEMBER OF (d->'$.z')", "", false), ("NULL MEMBER OF (d->'$.z')", "", false), ("JSON_CONTAINS(d->'$.z', '[3,4]')", "2", true),
+        ("JSON_CONTAINS(d->'$.z', '[7]')", "5", true), ("JSON_CONTAINS(d->'$.z', '[]')", "1 2 3 9 13", false), ("JSON_CONTAINS(d->'$.z', '{\"a\":1}')", "", false), ("JSON_OVERLAPS(d->'$.z', '[1,3,7]')", "1 2 5 9", true), ("JSON_OVERLAPS('[4,3]', d->'$.z')", "1 2 9", true),
+        ("JSON_CONTAINS(d, '3', '$.z')", "1 2 9", false), ("3 MEMBER OF (d->'$.z') AND id > 1", "2 9", true), ("NOT 3 MEMBER OF (d->'$.z')", "3 5 13", false),
+    ];
+    for (at, theirs, by) in asked {
+        for lock in ["", " FOR UPDATE"] {
+            let said = c.run(&format!("SELECT id FROM t WHERE {at} ORDER BY id{lock}")).await.lines().collect::<Vec<_>>().join(" ");
+            if said != theirs {
+                wrong += &format!("{at}{lock}: {said}, not {theirs}\n");
+            }
+        }
+        let plan = c.run(&format!("EXPLAIN SELECT id FROM t FORCE INDEX (z) WHERE {at}")).await;
+        if plan.contains("|z|") != by {
+            wrong += &format!("{at}: {plan}\n");
+        }
+    }
+    // Changes, seen by the transaction that makes them, and an index over them that comes later.
+    c.run("BEGIN; UPDATE t SET d = '{\"z\":[3,8,9]}' WHERE id = 1; UPDATE t SET d = '{\"z\":[5]}' WHERE id = 2; DELETE FROM t WHERE id = 9; INSERT INTO t VALUES (20, '{\"z\":[3,8]}')").await;
+    for (when, end) in [("within", "COMMIT"), ("after", "ALTER TABLE t DROP KEY z, ADD KEY later (id, (CAST(d->'$.z' AS UNSIGNED ARRAY))), ADD KEY z ((CAST(d->'$.z' AS UNSIGNED ARRAY)))"), ("made anew", "SELECT 1")] {
+        for (at, theirs) in [("3 MEMBER OF (d->'$.z')", "1 20"), ("JSON_OVERLAPS(d->'$.z', '[3,8,9,5]')", "1 2 20"), ("4 MEMBER OF (d->'$.z')", ""), ("id = 20 AND 8 MEMBER OF (d->'$.z')", "20")] {
+            let said = c.run(&format!("SELECT id FROM t WHERE {at} ORDER BY id")).await.lines().collect::<Vec<_>>().join(" ");
+            if said != theirs {
+                wrong += &format!("{when}: {at}: {said}, not {theirs}\n");
+            }
+        }
+        c.run(end).await;
+    }
+    let checked = c.run("CHECK TABLE t").await;
+    let all = c.run("SELECT COUNT(*) FROM t FORCE INDEX (later)").await;
+    if !checked.contains("|OK") || all != "8" {
+        wrong += &format!("{checked}\n{all}\n");
+    }
+    // Each element once in the table, and a date found by a date.
+    c.run("CREATE TABLE u (id INT PRIMARY KEY, d JSON, UNIQUE u ((CAST(d AS UNSIGNED ARRAY)))); INSERT INTO u VALUES (1, '[1,2]'), (3, '[4,4]'), (4, '[]'), (5, '[]'), (6, NULL)").await;
+    let twice = c.run("INSERT INTO u VALUES (2, '[2,3]')").await;
+    let moved = c.run("INSERT INTO u VALUES (8, '[1,9]') ON DUPLICATE KEY UPDATE id = id + 100; SELECT id FROM u ORDER BY id").await;
+    c.run("CREATE TABLE k (id INT PRIMARY KEY, d JSON, KEY a ((CAST(d AS DATE ARRAY)))); INSERT INTO k VALUES (1, '[\"2024-01-01\",\"2024-02-01\"]'), (2, '[\"2024-01-01\"]')").await;
+    let day = c.run("SELECT id FROM k WHERE CAST('2024-02-01' AS DATE) MEMBER OF (d)").await;
+    assert!(wrong.is_empty() && twice.starts_with("1062 Duplicate entry") && moved.ends_with("3\n4\n5\n6\n101") && day == "1", "{wrong}{twice}\n{moved}\n{day}");
+}
+
 /// CASE, IF and NULLIF make a text of an ENUM, and its position where a number is asked for; others only the text.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_chosen_enum_is_its_position_beside_a_number() {

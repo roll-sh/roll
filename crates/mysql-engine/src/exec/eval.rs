@@ -279,6 +279,10 @@ impl Scope<'_> {
                     }
                 }
             }
+            ExprKind::Elements(doc, of) => {
+                let v = self.eval(doc, row)?;
+                of.of(&v, self.env)?
+            }
             ExprKind::JsonValue(doc, pick) => {
                 let v = self.eval(doc, row)?;
                 pick.of_value(&v, &doc.ty, self.env)?
