@@ -475,7 +475,7 @@ async fn node_with(objects: Objects, new: bool, cache: usize) -> Node {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let log = Log::start(&format!("test-{}", NEXT.fetch_add(1, SeqCst)), objects, LogConfig { min_gap: Duration::ZERO, ..LogConfig::default() }).await.unwrap();
     if !new {
-        // As the control plane does with a database that another node may still have.
+        // Without it, whichever of the two nodes writes first goes on.
         log.fence(TENANT).await.unwrap();
     }
     let store = Store::new(log, StoreOptions { spill_dir: Some(dir.path().into()), cache_bytes: cache, ..StoreOptions::default() }).unwrap();

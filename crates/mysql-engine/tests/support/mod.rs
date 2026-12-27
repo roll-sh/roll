@@ -70,7 +70,7 @@ impl Server {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let log = node(&format!("after-{n}"), self._dir.path()).await;
-        // As the control plane does: from here on nothing of the old node's is stored.
+        // From here on nothing of the old node's is stored. Without it, whichever of the two writes first goes on.
         log.fence(TENANT).await.unwrap();
         let options = StoreOptions { spill_dir: Some(self._dir.path().join(format!("changes-{n}"))), ..self.options.clone() };
         let store = Store::new(log.clone(), options.clone()).unwrap();
