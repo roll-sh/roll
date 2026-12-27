@@ -1498,3 +1498,29 @@ async fn an_index_has_its_languages_order() {
     assert_eq!(c.run("INSERT INTO u VALUES ('AE')").await, "1062 Duplicate entry 'AE' for key 'u.w'");
     assert_eq!(c.run("INSERT INTO u VALUES ('a')").await, "ok 1");
 }
+
+/// A search by the beginning of a text reads that part of an index, in every collation's order, and finds what
+/// reading the whole table does.
+#[tokio::test(flavor = "multi_thread")]
+async fn like_reads_the_range_its_pattern_begins_with() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    let texts = ["", "a", "A", "ab", "aB", "áb", "abc", "abc ", "abd", "ab%", "ab_c", "b", "ba", "straße", "strasse", "Strand", "c", "ch", "cz", "č", "d", "日本", "日本語", " x", "x", "z\u{10ffff}", "\u{1}q", "ab\u{301}", "ab c"];
+    for (n, (ty, key)) in [
+        ("VARCHAR(20) COLLATE utf8mb4_0900_ai_ci", "v"), ("VARCHAR(20) COLLATE utf8mb4_0900_as_cs", "v DESC"), ("VARCHAR(20) COLLATE utf8mb4_bin", "v"), ("VARCHAR(20) COLLATE utf8mb4_general_ci", "v (2)"),
+        ("VARCHAR(20) COLLATE utf8mb4_unicode_ci", "n, v"), ("VARCHAR(20) COLLATE utf8mb4_cs_0900_ai_ci", "v"), ("TEXT COLLATE utf8mb4_0900_bin", "v (3) DESC"), ("VARBINARY(60)", "v"),
+    ].into_iter().enumerate() {
+        c.run(&format!("CREATE TABLE t{n} (id INT PRIMARY KEY, n INT NOT NULL, v {ty}, w INT, KEY k ({key}))")).await;
+        let rows: Vec<String> = texts.iter().enumerate().map(|(id, t)| format!("({id}, 1, '{t}', 0)")).collect();
+        assert_eq!(c.run(&format!("INSERT INTO t{n} VALUES {}, (100, 1, NULL, 0)", rows.join(", "))).await, "ok 30");
+        for pattern in ["a%", "ab%", "AB%", "ab", "ab_", "ab\\\\%%", "stras%", "straß%", "c%", "ch%", "č%", "日%", "日本", " %", "x %", "abc %", "%b", "", "\u{1}%", "z%", "áb%"] {
+            let ask = |index: &str| format!("SELECT id FROM t{n} FORCE INDEX ({index}) WHERE n = 1 AND v LIKE '{pattern}' ORDER BY id");
+            assert_eq!(c.run(&ask("k")).await, c.run(&ask("PRIMARY")).await, "{ty} ({key}): {pattern}");
+        }
+    }
+    c.run("CREATE TABLE names (id INT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(100), more INT, KEY name (name)); SET cte_max_recursion_depth = 10000; INSERT INTO names (name, more) WITH RECURSIVE q AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM q WHERE n < 5000) SELECT CONCAT(CHAR(97 + n % 26), CHAR(97 + n % 25), n), n FROM q; ANALYZE TABLE names").await;
+    let plan = c.run("EXPLAIN SELECT * FROM names WHERE name LIKE 'ab1%'").await;
+    assert!(plan.contains("|range|name|name|403|"), "{plan}");
+    let plan = c.run("EXPLAIN SELECT * FROM names WHERE name LIKE '%ab1%'").await;
+    assert!(plan.contains("|ALL|"), "{plan}");
+}

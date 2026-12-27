@@ -398,6 +398,8 @@ pub struct KeyRange {
     pub null_safe: Vec<bool>,
     pub low: Bound<Expr>,
     pub high: Bound<Expr>,
+    /// Instead of bounds: the LIKE whose pattern says how the next part begins.
+    pub like: Option<Expr>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

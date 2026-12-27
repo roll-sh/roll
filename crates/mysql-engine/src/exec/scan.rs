@@ -3,7 +3,7 @@
 use super::work::{Charge, row_size};
 use super::{BATCH, Block, Cx};
 use crate::error::from_store;
-use crate::plan::{self, Access, Scan, Wait};
+use crate::plan::{self, Access, ExprKind, Scan, Wait};
 use crate::rows::{Rows, Wanted};
 use bytes::Bytes;
 use kv_store::{Cursor, Direction, Isolation, KeyRange, LockCursor, LockMode, LockScan, OnLocked, ScanOptions};
@@ -92,6 +92,16 @@ impl ScanCursor {
                 for r in list {
                     let values = block.values(cx, &r.prefix, &base).await?;
                     let Some(k) = prefix(&head, parts, &values, &r.prefix, &r.null_safe, cx.env)? else { continue };
+                    if let (Some(like), Some((_, part))) = (&r.like, parts.get(r.prefix.len())) {
+                        let ExprKind::Call { function, args } = &like.kind else { unreachable!("a LIKE") };
+                        // Not the column, which is what is looked for.
+                        let mut given = vec![Value::Null];
+                        given.extend(block.values(cx, &args[1..], &base).await?);
+                        if let Some(text) = function.0.begins(&given, cx.env)? {
+                            ranges.push(beginning(k, part, &text).into());
+                        }
+                        continue;
+                    }
                     let mut bounds = [None, None];
                     for (out, b) in bounds.iter_mut().zip([&r.low, &r.high]) {
                         if let Bound::Included(x) | Bound::Excluded(x) = b {
@@ -373,6 +383,25 @@ fn prefix(head: &[u8], parts: &[(usize, KeyPart)], values: &[Value], exprs: &[pl
         encode_key(&v, part, &mut key)?;
     }
     Ok(Some(key))
+}
+
+/// The entries under `prefix` whose next part, a text, begins with this one.
+fn beginning(prefix: Vec<u8>, part: &KeyPart, text: &[u8]) -> kv_store::Span {
+    let text = part.prefix.map_or(text, |n| &text[..part.ty.charset().offset(text, n as usize)]);
+    let mut own = Vec::new();
+    part.ty.collation.prefix_key(text, &mut own);
+    // As `encode_key` has a text: not NULL, a zero followed by 255, and all of it the other way round if it descends.
+    let mut key = vec![1];
+    for x in own {
+        key.push(x);
+        if x == 0 {
+            key.push(0xff);
+        }
+    }
+    if part.desc {
+        key.iter_mut().for_each(|b| *b = !*b);
+    }
+    kv_store::Span::prefix([prefix, key].concat())
 }
 
 /// The range of the entries that begin with `from`, for those that begin with `to`.
