@@ -1,0 +1,750 @@
+> create function a_cmp(int, int) returns int language sql immutable as 'select btint4cmp(abs($1), abs($2))'
+-- CREATE FUNCTION
+
+> create function a_lt(int, int) returns bool language sql immutable as 'select abs($1) < abs($2)'
+-- CREATE FUNCTION
+
+> create function a_le(int, int) returns bool language sql immutable as 'select abs($1) <= abs($2)'
+-- CREATE FUNCTION
+
+> create function a_eq(int, int) returns bool language sql immutable as 'select abs($1) = abs($2)'
+-- CREATE FUNCTION
+
+> create function a_ge(int, int) returns bool language sql immutable as 'select abs($1) >= abs($2)'
+-- CREATE FUNCTION
+
+> create function a_gt(int, int) returns bool language sql immutable as 'select abs($1) > abs($2)'
+-- CREATE FUNCTION
+
+> create operator |<| (leftarg = int, rightarg = int, function = a_lt, commutator = |>|)
+-- CREATE OPERATOR
+
+> create operator |<=| (leftarg = int, rightarg = int, function = a_le)
+-- CREATE OPERATOR
+
+> create operator |=| (leftarg = int, rightarg = int, function = a_eq, commutator = |=|, merges)
+-- CREATE OPERATOR
+
+> create operator |>=| (leftarg = int, rightarg = int, function = a_ge)
+-- CREATE OPERATOR
+
+> create operator |>| (leftarg = int, rightarg = int, function = a_gt, commutator = |<|)
+-- CREATE OPERATOR
+
+> create operator class abs_ops for type int using btree as operator 1 |<|, operator 2 |<=|, operator 3 |=|, operator 4 |>=|, operator 5 |>|, function 1 a_cmp(int, int)
+-- CREATE OPERATOR CLASS
+
+> create table t (n int, k int)
+-- CREATE TABLE
+
+> create unique index tu on t (k abs_ops)
+-- CREATE INDEX
+
+> insert into t values (1, 5)
+-- INSERT 0 1
+
+> insert into t values (2, -5)
+ERROR 23505: duplicate key value violates unique constraint "tu"
+DETAIL: Key (k)=(-5) already exists.
+OBJECTS: schema=public table=t constraint=tu
+
+> insert into t values (3, 3), (4, -7), (5, null), (6, null)
+-- INSERT 0 4
+
+> insert into t values (7, 8), (8, -8)
+ERROR 23505: duplicate key value violates unique constraint "tu"
+DETAIL: Key (k)=(-8) already exists.
+OBJECTS: schema=public table=t constraint=tu
+
+> insert into t values (9, -3) on conflict do nothing
+-- INSERT 0 0
+
+> insert into t values (9, -3) on conflict (k) do nothing
+-- INSERT 0 0
+
+> insert into t values (9, -3) on conflict (k abs_ops) do update set n = 33 returning *
+n:int4 | k:int4
+33 | 3
+-- INSERT 0 1
+
+> insert into t values (9, 9) on conflict (k) do update set n = 34 returning *
+n:int4 | k:int4
+9 | 9
+-- INSERT 0 1
+
+> insert into t values (10, 11), (11, -11) on conflict (k) do nothing
+-- INSERT 0 1
+
+> insert into t values (12, 12), (13, -12) on conflict (k) do update set n = 0
+ERROR 21000: ON CONFLICT DO UPDATE command cannot affect row a second time
+HINT: Ensure that no rows proposed for insertion within the same command have duplicate constrained values.
+
+> update t set k = -k where n = 1
+-- UPDATE 1
+
+> update t set k = 7 where n = 1
+ERROR 23505: duplicate key value violates unique constraint "tu"
+DETAIL: Key (k)=(7) already exists.
+OBJECTS: schema=public table=t constraint=tu
+
+> update t set k = null where n = 4
+-- UPDATE 1
+
+> update t set k = 7 where n = 1
+-- UPDATE 1
+
+> select * from t order by n
+n:int4 | k:int4
+1 | 7
+4 | NULL
+5 | NULL
+6 | NULL
+9 | 9
+10 | 11
+33 | 3
+-- SELECT 7
+
+> merge into t using (values (50, -7)) v(n, k) on t.n = v.n when not matched then insert values (v.n, v.k)
+ERROR 23505: duplicate key value violates unique constraint "tu"
+DETAIL: Key (k)=(-7) already exists.
+OBJECTS: schema=public table=t constraint=tu
+
+> drop index tu
+-- DROP INDEX
+
+> insert into t values (7, -7)
+-- INSERT 0 1
+
+> create unique index tu on t (k abs_ops)
+ERROR 23505: could not create unique index "tu"
+DETAIL: Key (k)=(7) is duplicated.
+OBJECTS: schema=public table=t constraint=tu
+
+> create unique index concurrently tuc on t (k abs_ops)
+ERROR 23505: could not create unique index "tuc"
+DETAIL: Key (k)=(7) is duplicated.
+OBJECTS: schema=public table=t constraint=tuc
+
+> select indisvalid from pg_index where indexrelid = 'tuc'::regclass
+indisvalid:bool
+f
+-- SELECT 1
+
+> delete from t where k = -7
+-- DELETE 1
+
+> reindex index concurrently tuc
+-- REINDEX
+
+> create unique index tu on t (k abs_ops)
+-- CREATE INDEX
+
+> insert into t values (1, -9)
+ERROR 23505: duplicate key value violates unique constraint "tuc"
+DETAIL: Key (k)=(-9) already exists.
+OBJECTS: schema=public table=t constraint=tuc
+
+> drop index tu
+-- DROP INDEX
+
+> insert into t values (1, -9)
+ERROR 23505: duplicate key value violates unique constraint "tuc"
+DETAIL: Key (k)=(-9) already exists.
+OBJECTS: schema=public table=t constraint=tuc
+
+> drop index tuc
+-- DROP INDEX
+
+> reindex table t
+NOTICE 00000: table "t" has no indexes to reindex
+-- REINDEX
+
+> create table two (a int, b int)
+-- CREATE TABLE
+
+> create unique index two_u on two (a, b abs_ops)
+-- CREATE INDEX
+
+> insert into two values (1, 1), (2, 1)
+-- INSERT 0 2
+
+> insert into two values (1, -1)
+ERROR 23505: duplicate key value violates unique constraint "two_u"
+DETAIL: Key (a, b)=(1, -1) already exists.
+OBJECTS: schema=public table=two constraint=two_u
+
+> insert into two values (1, null), (1, null)
+-- INSERT 0 2
+
+> create unique index two_n on two (b abs_ops, a) nulls not distinct
+ERROR 23505: could not create unique index "two_n"
+DETAIL: Key (b, a)=(null, 1) is duplicated.
+OBJECTS: schema=public table=two constraint=two_n
+
+> delete from two where b is null
+-- DELETE 2
+
+> create unique index two_n on two (b abs_ops desc, a) nulls not distinct
+-- CREATE INDEX
+
+> insert into two values (5, null)
+-- INSERT 0 1
+
+> insert into two values (5, null)
+ERROR 23505: duplicate key value violates unique constraint "two_n"
+DETAIL: Key (b, a)=(null, 5) already exists.
+OBJECTS: schema=public table=two constraint=two_n
+
+> insert into two values (null, 2)
+-- INSERT 0 1
+
+> insert into two values (null, -2)
+ERROR 23505: duplicate key value violates unique constraint "two_n"
+DETAIL: Key (b, a)=(-2, null) already exists.
+OBJECTS: schema=public table=two constraint=two_n
+
+> create table px (n int, k int)
+-- CREATE TABLE
+
+> create unique index px_e on px ((k + 1) abs_ops) where n > 0
+-- CREATE INDEX
+
+> insert into px values (1, 1), (-1, -3), (0, -3)
+-- INSERT 0 3
+
+> insert into px values (2, -3)
+ERROR 23505: duplicate key value violates unique constraint "px_e"
+DETAIL: Key ((k + 1))=(-2) already exists.
+OBJECTS: schema=public table=px constraint=px_e
+
+> update px set n = 5 where n = 0
+ERROR 23505: duplicate key value violates unique constraint "px_e"
+DETAIL: Key ((k + 1))=(-2) already exists.
+OBJECTS: schema=public table=px constraint=px_e
+
+> insert into px values (3, 2147483647)
+ERROR 22003: integer out of range
+
+> update px set k = 9 where n = -1
+-- UPDATE 1
+
+> insert into px values (4, -11), (6, 7) on conflict ((k + 1)) where n > 0 do nothing
+-- INSERT 0 2
+
+> table px
+n:int4 | k:int4
+-1 | 9
+0 | -3
+1 | 1
+4 | -11
+6 | 7
+-- SELECT 5
+
+> create table rw (n int, k smallint)
+-- CREATE TABLE
+
+> insert into rw values (1, 5), (2, -5)
+-- INSERT 0 2
+
+> alter table rw alter k type int, add x int
+-- ALTER TABLE
+
+> create table rx (n int, k int)
+-- CREATE TABLE
+
+> create unique index rx_u on rx (k abs_ops)
+-- CREATE INDEX
+
+> insert into rx values (1, 1), (2, 2)
+-- INSERT 0 2
+
+> alter table rx alter k type int using case n when 1 then 2 else -2 end
+ERROR 23505: could not create unique index "rx_u"
+DETAIL: Key (k)=(2) is duplicated.
+OBJECTS: schema=public table=rx constraint=rx_u
+
+> alter table rx alter k type int using k + 5
+-- ALTER TABLE
+
+> insert into rx values (3, -6)
+ERROR 23505: duplicate key value violates unique constraint "rx_u"
+DETAIL: Key (k)=(-6) already exists.
+OBJECTS: schema=public table=rx constraint=rx_u
+
+> alter table rx add constraint rxc unique using index rx_u
+ERROR 42809: index "rx_u" column number 1 does not have default sorting behavior (at 20)
+DETAIL: Cannot create a primary key or unique constraint using such an index.
+
+> alter table rx add primary key using index rx_u
+ERROR 42809: index "rx_u" column number 1 does not have default sorting behavior (at 20)
+DETAIL: Cannot create a primary key or unique constraint using such an index.
+
+> create table rf (k int references rx (k))
+-- CREATE TABLE
+
+> create table cp (like rx including indexes)
+-- CREATE TABLE
+
+> insert into cp values (1, 1)
+-- INSERT 0 1
+
+> insert into cp values (1, -1)
+ERROR 23505: duplicate key value violates unique constraint "cp_k_idx"
+DETAIL: Key (k)=(-1) already exists.
+OBJECTS: schema=public table=cp constraint=cp_k_idx
+
+> create table pt (r int, k int) partition by list (r)
+-- CREATE TABLE
+
+> create table pt1 partition of pt for values in (1)
+-- CREATE TABLE
+
+> create unique index pt_u on pt (r, k abs_ops)
+-- CREATE INDEX
+
+> create table pt2 partition of pt for values in (2)
+-- CREATE TABLE
+
+> insert into pt values (1, 1), (2, 1)
+-- INSERT 0 2
+
+> insert into pt values (1, -1)
+ERROR 23505: duplicate key value violates unique constraint "pt1_r_k_idx"
+DETAIL: Key (r, k)=(1, -1) already exists.
+OBJECTS: schema=public table=pt1 constraint=pt1_r_k_idx
+
+> insert into pt2 values (2, -1)
+ERROR 23505: duplicate key value violates unique constraint "pt2_r_k_idx"
+DETAIL: Key (r, k)=(2, -1) already exists.
+OBJECTS: schema=public table=pt2 constraint=pt2_r_k_idx
+
+> create table pt3 (r int, k int)
+-- CREATE TABLE
+
+> insert into pt3 values (3, 3), (3, -3)
+-- INSERT 0 2
+
+> alter table pt attach partition pt3 for values in (3)
+ERROR 23505: could not create unique index "pt3_r_k_idx"
+DETAIL: Key (r, k)=(3, 3) is duplicated.
+OBJECTS: schema=public table=pt3 constraint=pt3_r_k_idx
+
+> delete from pt3 where k < 0
+-- DELETE 1
+
+> alter table pt attach partition pt3 for values in (3)
+-- ALTER TABLE
+
+> insert into pt values (3, -3)
+ERROR 23505: duplicate key value violates unique constraint "pt3_r_k_idx"
+DETAIL: Key (r, k)=(3, -3) already exists.
+OBJECTS: schema=public table=pt3 constraint=pt3_r_k_idx
+
+> create function f_cmp(int, int) returns int language plpgsql immutable as $$ begin if $1 = 13 or $2 = 13 then raise exception 'unlucky'; end if; return btint4cmp($1, $2); end $$
+-- CREATE FUNCTION
+
+> create operator class ferr for type int using btree as operator 1 <, operator 2 <=, operator 3 =, operator 4 >=, operator 5 >, function 1 f_cmp(int, int)
+-- CREATE OPERATOR CLASS
+
+> create table er (k int)
+-- CREATE TABLE
+
+> create unique index er_u on er (k ferr)
+-- CREATE INDEX
+
+> insert into er values (1), (2)
+-- INSERT 0 2
+
+> insert into er values (2)
+ERROR 23505: duplicate key value violates unique constraint "er_u"
+DETAIL: Key (k)=(2) already exists.
+OBJECTS: schema=public table=er constraint=er_u
+
+> insert into er values (13)
+ERROR P0001: unlucky
+CONTEXT: PL/pgSQL function f_cmp(integer,integer) line 1 at RAISE
+
+> insert into er values (3)
+-- INSERT 0 1
+
+> table er
+k:int4
+1
+2
+3
+-- SELECT 3
+
+> drop index er_u
+-- DROP INDEX
+
+> insert into er values (13)
+-- INSERT 0 1
+
+> create unique index er_u on er (k ferr)
+ERROR P0001: unlucky
+CONTEXT: PL/pgSQL function f_cmp(integer,integer) line 1 at RAISE
+
+> begin
+-- BEGIN
+
+> insert into t values (100, 100)
+-- INSERT 0 1
+
+> savepoint s
+-- SAVEPOINT
+
+> insert into t values (101, 200)
+-- INSERT 0 1
+
+> rollback to s
+-- ROLLBACK
+
+> insert into t values (102, 200)
+-- INSERT 0 1
+
+> commit
+-- COMMIT
+
+> create unique index tl on t (k abs_ops) where n >= 100
+-- CREATE INDEX
+
+> copy t from stdin
+>> 103	-100
+ERROR 23505: duplicate key value violates unique constraint "tl"
+DETAIL: Key (k)=(-100) already exists.
+CONTEXT: COPY t, line 1
+OBJECTS: schema=public table=t constraint=tl
+
+> insert into t select 200 + g, 1000 + g from generate_series(1, 300) g
+-- INSERT 0 300
+
+> insert into t select 600 + g, -1300 - g + 300 from generate_series(0, 1) g
+ERROR 23505: duplicate key value violates unique constraint "tl"
+DETAIL: Key (k)=(-1001) already exists.
+OBJECTS: schema=public table=t constraint=tl
+
+> select count(*) from t where k > 1000
+count:int8
+300
+-- SELECT 1
+
+> explain (costs off) select distinct t.n from t left join two on two.b = t.n
+QUERY PLAN:text
+HashAggregate
+  Group Key: t.n
+  ->  Hash Left Join
+        Hash Cond: (t.n = two.b)
+        ->  Seq Scan on t
+        ->  Hash
+              ->  Seq Scan on two
+-- EXPLAIN
+
+> create table lj (k int not null)
+-- CREATE TABLE
+
+> create unique index lj_u on lj (k abs_ops)
+-- CREATE INDEX
+
+> insert into lj values (1), (2)
+-- INSERT 0 2
+
+> explain (costs off) select t.n from t left join lj on lj.k = t.n
+QUERY PLAN:text
+Hash Right Join
+  Hash Cond: (lj.k = t.n)
+  ->  Seq Scan on lj
+  ->  Hash
+        ->  Seq Scan on t
+-- EXPLAIN
+
+> analyze lj
+-- ANALYZE
+
+> explain (costs off) select k, count(*) from lj group by k
+QUERY PLAN:text
+HashAggregate
+  Group Key: k
+  ->  Seq Scan on lj
+-- EXPLAIN
+
+> create table fr (k int, m int)
+-- CREATE TABLE
+
+> create unique index fr_k on fr (k abs_ops)
+-- CREATE INDEX
+
+> create unique index fr_m on fr (m abs_ops)
+-- CREATE INDEX
+
+> insert into fr values (1, 1), (2, 2), (-1, 3)
+ERROR 23505: duplicate key value violates unique constraint "fr_k"
+DETAIL: Key (k)=(-1) already exists.
+OBJECTS: schema=public table=fr constraint=fr_k
+
+> insert into fr select g, -g from generate_series(-3, 3) g
+ERROR 23505: duplicate key value violates unique constraint "fr_k"
+DETAIL: Key (k)=(1) already exists.
+OBJECTS: schema=public table=fr constraint=fr_k
+
+> select count(*) from fr
+count:int8
+0
+-- SELECT 1
+
+> insert into fr values (1, 7), (7, 1)
+-- INSERT 0 2
+
+> insert into fr values (8, 1) on conflict (m) do nothing
+-- INSERT 0 0
+
+> select * from fr order by k
+k:int4 | m:int4
+1 | 7
+7 | 1
+-- SELECT 2
+
+> create table pa (k int not null, x int)
+-- CREATE TABLE
+
+> create unique index pa_k on pa (k abs_ops)
+-- CREATE INDEX
+
+> insert into pa select g, g from generate_series(1, 200) g
+-- INSERT 0 200
+
+> create table ch (k int, y int)
+-- CREATE TABLE
+
+> insert into ch select g % 200, g from generate_series(1, 2000) g
+-- INSERT 0 2000
+
+> analyze pa
+-- ANALYZE
+
+> analyze ch
+-- ANALYZE
+
+> explain (verbose, costs off) select ch.y from ch where k in (select k from pa)
+QUERY PLAN:text
+Hash Semi Join
+  Output: ch.y
+  Hash Cond: (ch.k = pa.k)
+  ->  Seq Scan on public.ch
+        Output: ch.k, ch.y
+  ->  Hash
+        Output: pa.k
+        ->  Seq Scan on public.pa
+              Output: pa.k
+-- EXPLAIN
+
+> explain (verbose, costs off) select ch.y, pa.x from ch join pa on pa.k = ch.k
+QUERY PLAN:text
+Hash Join
+  Output: ch.y, pa.x
+  Hash Cond: (ch.k = pa.k)
+  ->  Seq Scan on public.ch
+        Output: ch.k, ch.y
+  ->  Hash
+        Output: pa.x, pa.k
+        ->  Seq Scan on public.pa
+              Output: pa.x, pa.k
+-- EXPLAIN
+
+> explain (costs off) select distinct k from pa
+QUERY PLAN:text
+HashAggregate
+  Group Key: k
+  ->  Seq Scan on pa
+-- EXPLAIN
+
+> explain (costs off) select k, x from pa group by k, x
+QUERY PLAN:text
+HashAggregate
+  Group Key: k, x
+  ->  Seq Scan on pa
+-- EXPLAIN
+
+> create table bc (r int, k int)
+-- CREATE TABLE
+
+> create unique index bc_u on bc (r, k abs_ops)
+-- CREATE INDEX
+
+> copy bc from stdin
+>> 1	1
+>> 1	2
+>> 2	1
+>> 1	-2
+ERROR 23505: duplicate key value violates unique constraint "bc_u"
+DETAIL: Key (r, k)=(1, -2) already exists.
+CONTEXT: COPY bc, line 4
+OBJECTS: schema=public table=bc constraint=bc_u
+
+> copy bc from stdin
+>> 1	1
+>> 1	2
+>> 2	1
+>> 2	-2
+-- COPY 4
+
+> select count(*) from bc
+count:int8
+4
+-- SELECT 1
+
+> truncate bc
+-- TRUNCATE TABLE
+
+> insert into bc select g / 10, g from generate_series(1, 1200) g union all select 3, -33
+ERROR 23505: duplicate key value violates unique constraint "bc_u"
+DETAIL: Key (r, k)=(3, -33) already exists.
+OBJECTS: schema=public table=bc constraint=bc_u
+
+> insert into bc select g / 10, g from generate_series(1, 1200) g
+-- INSERT 0 1200
+
+> select count(*) from bc
+count:int8
+1200
+-- SELECT 1
+
+> insert into bc values (3, -33)
+ERROR 23505: duplicate key value violates unique constraint "bc_u"
+DETAIL: Key (r, k)=(3, -33) already exists.
+OBJECTS: schema=public table=bc constraint=bc_u
+
+> create function j_cmp(json, json) returns int language sql immutable as 'select btint4cmp(($1->>''a'')::int % 10, ($2->>''a'')::int % 10)'
+-- CREATE FUNCTION
+
+> create function j_lt(json, json) returns bool language sql immutable as 'select j_cmp($1,$2) < 0'
+-- CREATE FUNCTION
+
+> create function j_le(json, json) returns bool language sql immutable as 'select j_cmp($1,$2) <= 0'
+-- CREATE FUNCTION
+
+> create function j_eq(json, json) returns bool language sql immutable as 'select j_cmp($1,$2) = 0'
+-- CREATE FUNCTION
+
+> create function j_ge(json, json) returns bool language sql immutable as 'select j_cmp($1,$2) >= 0'
+-- CREATE FUNCTION
+
+> create function j_gt(json, json) returns bool language sql immutable as 'select j_cmp($1,$2) > 0'
+-- CREATE FUNCTION
+
+> create operator < (leftarg = json, rightarg = json, function = j_lt, commutator = >)
+-- CREATE OPERATOR
+
+> create operator <= (leftarg = json, rightarg = json, function = j_le)
+-- CREATE OPERATOR
+
+> create operator = (leftarg = json, rightarg = json, function = j_eq, commutator = =, merges)
+-- CREATE OPERATOR
+
+> create operator >= (leftarg = json, rightarg = json, function = j_ge)
+-- CREATE OPERATOR
+
+> create operator > (leftarg = json, rightarg = json, function = j_gt, commutator = <)
+-- CREATE OPERATOR
+
+> create operator class j_ops default for type json using btree as operator 1 <, operator 2 <=, operator 3 =, operator 4 >=, operator 5 >, function 1 j_cmp(json, json)
+-- CREATE OPERATOR CLASS
+
+> create table c (n int, s json)
+-- CREATE TABLE
+
+> insert into c values (1, '{"a":15}'), (2, '{"a":3}'), (3, '{"a":25}'), (4, '{"a":11}'), (5, null), (6, '{"a":3,"b":1}')
+-- INSERT 0 6
+
+> create table jm (s json primary key)
+-- CREATE TABLE
+
+> insert into jm values ('{"a":1}')
+-- INSERT 0 1
+
+> insert into jm values ('{"a":21}')
+ERROR 23505: duplicate key value violates unique constraint "jm_pkey"
+DETAIL: Key (s)=({"a":21}) already exists.
+OBJECTS: schema=public table=jm constraint=jm_pkey
+
+> insert into jm values ('{"a":21}') on conflict do nothing
+-- INSERT 0 0
+
+> alter table jm drop constraint jm_pkey
+-- ALTER TABLE
+
+> insert into jm values ('{"a":21}')
+-- INSERT 0 1
+
+> alter table jm add primary key (s)
+ERROR 23505: could not create unique index "jm_pkey"
+DETAIL: Key (s)=({"a":1}) is duplicated.
+OBJECTS: schema=public table=jm constraint=jm_pkey
+
+> delete from jm where s->>'a' = '1'
+-- DELETE 1
+
+> alter table jm add constraint jmu unique (s)
+-- ALTER TABLE
+
+> insert into jm values ('{"a":3}'), ('{"a":33}') on conflict (s) do nothing
+-- INSERT 0 1
+
+> insert into jm values ('{"a":31}')
+ERROR 23505: duplicate key value violates unique constraint "jmu"
+DETAIL: Key (s)=({"a":31}) already exists.
+OBJECTS: schema=public table=jm constraint=jmu
+
+> create table jt (s json, n int, unique (n, s))
+-- CREATE TABLE
+
+> insert into jt values ('{"a":1}', 1), ('{"a":11}', 2)
+-- INSERT 0 2
+
+> insert into jt values ('{"a":11}', 1)
+ERROR 23505: duplicate key value violates unique constraint "jt_n_s_key"
+DETAIL: Key (n, s)=(1, {"a":11}) already exists.
+OBJECTS: schema=public table=jt constraint=jt_n_s_key
+
+> create table jd (s json unique deferrable initially deferred)
+-- CREATE TABLE
+
+> begin
+-- BEGIN
+
+> insert into jd values ('{"a":1}'), ('{"a":2}')
+-- INSERT 0 2
+
+> update jd set s = '{"a":12}' where s->>'a' = '1'
+-- UPDATE 1
+
+> select count(*) from jd
+count:int8
+2
+-- SELECT 1
+
+> commit
+ERROR 23505: duplicate key value violates unique constraint "jd_s_key"
+DETAIL: Key (s)=({"a":12}) already exists.
+OBJECTS: schema=public table=jd constraint=jd_s_key
+
+> begin
+-- BEGIN
+
+> insert into jd values ('{"a":1}'), ('{"a":2}')
+-- INSERT 0 2
+
+> update jd set s = '{"a":12}' where s->>'a' = '1'
+-- UPDATE 1
+
+> update jd set s = '{"a":13}' where s->>'a' = '2'
+-- UPDATE 1
+
+> commit
+-- COMMIT
+
+> select * from jd order by s->>'a'
+s:json
+{"a":12}
+{"a":13}
+-- SELECT 2
+
