@@ -111,6 +111,7 @@ interface Database {
   parent_id: string | null;
   parent_at_ms: number | null;
   history_days: number;
+  history_ms: number | null;         // how far back it goes now, if less: its account's databases store as much with their history as its plan gives
   protected: boolean;
   size_bytes: number;                // its data when it was last used
   created_ms: number;
