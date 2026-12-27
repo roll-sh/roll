@@ -297,11 +297,17 @@ impl TwoPhase {
         let mut l = self.list.lock();
         let Some(t) = l.iter_mut().find(|g| g.info.xid == xid).and_then(|g| g.txn.as_mut()) else { return };
         t.unplaced.clear();
+        let base = t.catalog_base_cat.clone();
         if let Some(cat) = t.catalog.as_mut().filter(|_| !follow.is_empty()) {
             let mut c = (**cat).clone();
             follow.iter().for_each(|t| {
                 c.partition_old_order.remove(t);
             });
+            if let Some(base) = base {
+                let mut base = (*base).clone();
+                base.look_at_places();
+                c.adopt_partition_classes(&base);
+            }
             c.look_at_places();
             c.freeze();
             *cat = Arc::new(c);

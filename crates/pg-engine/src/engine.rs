@@ -2424,9 +2424,20 @@ impl Engine {
         if !asked.is_empty() {
             self.check_partition_order(db, asked)?;
         }
+        let unclear = std::cell::RefCell::new(Vec::new());
         Self::change_catalog(db, "the tables an older build can't read", |c| {
-            c.look_at_places();
-        })
+            *unclear.borrow_mut() = c.look_at_places();
+        })?;
+        let cat = db.catalog();
+        for (t, class, fit) in unclear.into_inner() {
+            let Some(t) = cat.tables.get(&t) else { continue };
+            let table = format!("{}.{}", crate::catalog::quote_ident(cat.schema_name(t.schema)), crate::catalog::quote_ident(&t.name));
+            match fit {
+                0 => warn!(database = %db.name, table = %table, class = %class, "the operator class of this table's partition key is there no more under its name (it was renamed): rows since then went by the type's order. If any are not found, dump the table, make it again by the class that is meant, and load it"),
+                _ => warn!(database = %db.name, table = %table, class = %class, "the operator class of this table's partition key can be one of several with the name: it is the oldest, as the builds before took it"),
+            }
+        }
+        Ok(())
     }
 
     /// `dbname`'s catalog as a build stored it that put rows in new places and named no table.
@@ -2434,6 +2445,11 @@ impl Engine {
     pub fn forget_new_places_for_test(&self, dbname: &str) -> Result<()> {
         let entry = self.entry(dbname).ok_or_else(|| internal(format!("no database {dbname}")))?;
         Self::change_catalog(&self.open_db(&entry)?, "the catalog of a build before", |c| {
+            for t in c.tables.values().filter(|t| t.partkey.is_some()).cloned().collect::<Vec<_>>() {
+                let mut t = (*t).clone();
+                t.partkey.iter_mut().flat_map(|k| &mut k.cols).for_each(|k| k.class = 0);
+                c.put_storage(t);
+            }
             c.partition_new_places.clear();
             c.places_checked = false;
         })
