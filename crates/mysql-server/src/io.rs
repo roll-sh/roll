@@ -176,6 +176,8 @@ impl Input {
                 let _ = self.count(0);
                 return Ok(payload);
             }
+            // The buffer of a packet that was one of several would be filled again otherwise, all 16 MB of it.
+            self.tidy();
             let began = Instant::now();
             if let Some(n) = self.plain.get(..4).map(length) {
                 self.turn(n, patience).await?;
