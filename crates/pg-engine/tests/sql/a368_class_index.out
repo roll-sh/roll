@@ -1,0 +1,498 @@
+> DROP ROLE IF EXISTS ci_u
+NOTICE 00000: role "ci_u" does not exist, skipping
+-- DROP ROLE
+
+> CREATE ROLE ci_u
+-- CREATE ROLE
+
+> CREATE FUNCTION ci_may(text) RETURNS bool LANGUAGE plpgsql STABLE COST 100 AS 'BEGIN RETURN $1 = ''me''; END'
+-- CREATE FUNCTION
+
+> CREATE TABLE ci_big (id int PRIMARY KEY, g int, own text, v int)
+-- CREATE TABLE
+
+> INSERT INTO ci_big SELECT i, i, CASE WHEN i % 2 = 0 THEN 'me' ELSE 'other' END, i % 7 FROM generate_series(1, 5000) i
+-- INSERT 0 5000
+
+> CREATE TABLE ci_pol (LIKE ci_big INCLUDING ALL)
+-- CREATE TABLE
+
+> INSERT INTO ci_pol SELECT * FROM ci_big
+-- INSERT 0 5000
+
+> ALTER TABLE ci_pol ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY p ON ci_pol USING (g = id AND ci_may(own))
+-- CREATE POLICY
+
+> CREATE TABLE ci_f (i int, j int)
+-- CREATE TABLE
+
+> INSERT INTO ci_f SELECT i * 10, i * 10 + CASE WHEN i % 5 = 0 THEN 1 ELSE 0 END FROM generate_series(1, 20) i
+-- INSERT 0 20
+
+> GRANT ALL ON ci_big, ci_pol, ci_f TO ci_u
+-- GRANT
+
+> VACUUM ANALYZE ci_big, ci_pol, ci_f
+-- VACUUM
+
+> SET ROLE ci_u
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT f.i, (SELECT count(*) FROM ci_big a WHERE a.g = f.i AND a.g = a.id) FROM ci_f f
+QUERY PLAN:text
+Seq Scan on ci_f f
+  SubPlan 1
+    ->  Aggregate
+          ->  Index Scan using ci_big_pkey on ci_big a
+                Index Cond: (id = f.i)
+                Filter: (g = f.i)
+-- EXPLAIN
+
+> SELECT f.i, (SELECT count(*) FROM ci_big a WHERE a.g = f.i AND a.g = a.id) FROM ci_f f ORDER BY 1
+i:int4 | count:int8
+10 | 1
+20 | 1
+30 | 1
+40 | 1
+50 | 1
+60 | 1
+70 | 1
+80 | 1
+90 | 1
+100 | 1
+110 | 1
+120 | 1
+130 | 1
+140 | 1
+150 | 1
+160 | 1
+170 | 1
+180 | 1
+190 | 1
+200 | 1
+-- SELECT 20
+
+> EXPLAIN (COSTS OFF) SELECT f.i, (SELECT count(*) FROM ci_big a WHERE a.g = f.i AND a.g = f.j AND a.g = a.id) FROM ci_f f
+QUERY PLAN:text
+Seq Scan on ci_f f
+  SubPlan 1
+    ->  Aggregate
+          ->  Result
+                One-Time Filter: (f.i = f.j)
+                ->  Index Scan using ci_big_pkey on ci_big a
+                      Index Cond: (id = f.j)
+                      Filter: (g = f.j)
+-- EXPLAIN
+
+> SELECT f.i, (SELECT count(*) FROM ci_big a WHERE a.g = f.i AND a.g = f.j AND a.g = a.id) FROM ci_f f ORDER BY 1
+i:int4 | count:int8
+10 | 1
+20 | 1
+30 | 1
+40 | 1
+50 | 0
+60 | 1
+70 | 1
+80 | 1
+90 | 1
+100 | 0
+110 | 1
+120 | 1
+130 | 1
+140 | 1
+150 | 0
+160 | 1
+170 | 1
+180 | 1
+190 | 1
+200 | 0
+-- SELECT 20
+
+> EXPLAIN (COSTS OFF) SELECT f.i, (SELECT a.v FROM ci_big a WHERE a.g = f.i AND a.g = a.id) FROM ci_f f
+QUERY PLAN:text
+Seq Scan on ci_f f
+  SubPlan 1
+    ->  Index Scan using ci_big_pkey on ci_big a
+          Index Cond: (id = f.i)
+          Filter: (g = f.i)
+-- EXPLAIN
+
+> SELECT f.i, (SELECT a.v FROM ci_big a WHERE a.g = f.i AND a.g = a.id) FROM ci_f f ORDER BY 1
+i:int4 | v:int4
+10 | 3
+20 | 6
+30 | 2
+40 | 5
+50 | 1
+60 | 4
+70 | 0
+80 | 3
+90 | 6
+100 | 2
+110 | 5
+120 | 1
+130 | 4
+140 | 0
+150 | 3
+160 | 6
+170 | 2
+180 | 5
+190 | 1
+200 | 4
+-- SELECT 20
+
+> EXPLAIN (COSTS OFF) SELECT f.i, EXISTS (SELECT 1 FROM ci_big a WHERE a.g = f.i AND a.g = f.j AND a.g = a.id) FROM ci_f f
+QUERY PLAN:text
+Seq Scan on ci_f f
+  SubPlan 2
+    ->  Seq Scan on ci_big a
+          Filter: (g = id)
+-- EXPLAIN
+
+> SELECT f.i, EXISTS (SELECT 1 FROM ci_big a WHERE a.g = f.i AND a.g = f.j AND a.g = a.id) FROM ci_f f ORDER BY 1
+i:int4 | exists:bool
+10 | t
+20 | t
+30 | t
+40 | t
+50 | f
+60 | t
+70 | t
+80 | t
+90 | t
+100 | f
+110 | t
+120 | t
+130 | t
+140 | t
+150 | f
+160 | t
+170 | t
+180 | t
+190 | t
+200 | f
+-- SELECT 20
+
+> EXPLAIN (COSTS OFF) SELECT f.i, (SELECT a.v FROM ci_big a WHERE a.g = f.i AND a.g = a.id ORDER BY a.v LIMIT 1) FROM ci_f f
+QUERY PLAN:text
+Seq Scan on ci_f f
+  SubPlan 1
+    ->  Limit
+          ->  Sort
+                Sort Key: a.v
+                ->  Index Scan using ci_big_pkey on ci_big a
+                      Index Cond: (id = f.i)
+                      Filter: (g = f.i)
+-- EXPLAIN
+
+> SELECT f.i, (SELECT a.v FROM ci_big a WHERE a.g = f.i AND a.g = a.id ORDER BY a.v LIMIT 1) FROM ci_f f ORDER BY 1
+i:int4 | v:int4
+10 | 3
+20 | 6
+30 | 2
+40 | 5
+50 | 1
+60 | 4
+70 | 0
+80 | 3
+90 | 6
+100 | 2
+110 | 5
+120 | 1
+130 | 4
+140 | 0
+150 | 3
+160 | 6
+170 | 2
+180 | 5
+190 | 1
+200 | 4
+-- SELECT 20
+
+> EXPLAIN (COSTS OFF) SELECT f.i, (SELECT max(a.v) FROM ci_big a WHERE a.g = f.i AND a.v > 2 AND a.g = a.id) FROM ci_f f
+QUERY PLAN:text
+Seq Scan on ci_f f
+  SubPlan 1
+    ->  Aggregate
+          ->  Index Scan using ci_big_pkey on ci_big a
+                Index Cond: (id = f.i)
+                Filter: ((v > 2) AND (g = f.i))
+-- EXPLAIN
+
+> SELECT f.i, (SELECT max(a.v) FROM ci_big a WHERE a.g = f.i AND a.v > 2 AND a.g = a.id) FROM ci_f f ORDER BY 1
+i:int4 | max:int4
+10 | 3
+20 | 6
+30 | NULL
+40 | 5
+50 | NULL
+60 | 4
+70 | NULL
+80 | 3
+90 | 6
+100 | NULL
+110 | 5
+120 | NULL
+130 | 4
+140 | NULL
+150 | 3
+160 | 6
+170 | NULL
+180 | 5
+190 | NULL
+200 | 4
+-- SELECT 20
+
+> EXPLAIN (COSTS OFF) SELECT f.i, (SELECT count(*) FROM ci_pol a WHERE a.g = f.i) FROM ci_f f
+QUERY PLAN:text
+Seq Scan on ci_f f
+  SubPlan 1
+    ->  Aggregate
+          ->  Index Scan using ci_pol_pkey on ci_pol a
+                Index Cond: (id = f.i)
+                Filter: ((g = f.i) AND ci_may(own))
+-- EXPLAIN
+
+> SELECT f.i, (SELECT count(*) FROM ci_pol a WHERE a.g = f.i) FROM ci_f f ORDER BY 1
+i:int4 | count:int8
+10 | 1
+20 | 1
+30 | 1
+40 | 1
+50 | 1
+60 | 1
+70 | 1
+80 | 1
+90 | 1
+100 | 1
+110 | 1
+120 | 1
+130 | 1
+140 | 1
+150 | 1
+160 | 1
+170 | 1
+180 | 1
+190 | 1
+200 | 1
+-- SELECT 20
+
+> EXPLAIN (COSTS OFF) SELECT f.i, (SELECT count(*) FROM ci_pol a WHERE a.g = f.i AND a.g = f.j) FROM ci_f f
+QUERY PLAN:text
+Seq Scan on ci_f f
+  SubPlan 1
+    ->  Aggregate
+          ->  Result
+                One-Time Filter: (f.i = f.j)
+                ->  Index Scan using ci_pol_pkey on ci_pol a
+                      Index Cond: (id = f.j)
+                      Filter: ((g = f.j) AND ci_may(own))
+-- EXPLAIN
+
+> SELECT f.i, (SELECT count(*) FROM ci_pol a WHERE a.g = f.i AND a.g = f.j) FROM ci_f f ORDER BY 1
+i:int4 | count:int8
+10 | 1
+20 | 1
+30 | 1
+40 | 1
+50 | 0
+60 | 1
+70 | 1
+80 | 1
+90 | 1
+100 | 0
+110 | 1
+120 | 1
+130 | 1
+140 | 1
+150 | 0
+160 | 1
+170 | 1
+180 | 1
+190 | 1
+200 | 0
+-- SELECT 20
+
+> EXPLAIN (COSTS OFF) SELECT f.i, (SELECT a.v FROM ci_pol a WHERE a.g = f.i) FROM ci_f f
+QUERY PLAN:text
+Seq Scan on ci_f f
+  SubPlan 1
+    ->  Index Scan using ci_pol_pkey on ci_pol a
+          Index Cond: (id = f.i)
+          Filter: ((g = f.i) AND ci_may(own))
+-- EXPLAIN
+
+> SELECT f.i, (SELECT a.v FROM ci_pol a WHERE a.g = f.i) FROM ci_f f ORDER BY 1
+i:int4 | v:int4
+10 | 3
+20 | 6
+30 | 2
+40 | 5
+50 | 1
+60 | 4
+70 | 0
+80 | 3
+90 | 6
+100 | 2
+110 | 5
+120 | 1
+130 | 4
+140 | 0
+150 | 3
+160 | 6
+170 | 2
+180 | 5
+190 | 1
+200 | 4
+-- SELECT 20
+
+> EXPLAIN (COSTS OFF) SELECT f.i, EXISTS (SELECT 1 FROM ci_pol a WHERE a.g = f.i AND a.g = f.j) FROM ci_f f
+QUERY PLAN:text
+Seq Scan on ci_f f
+  SubPlan 1
+    ->  Result
+          One-Time Filter: (f.i = f.j)
+          ->  Index Scan using ci_pol_pkey on ci_pol a
+                Index Cond: (id = f.j)
+                Filter: ((g = f.j) AND ci_may(own))
+-- EXPLAIN
+
+> SELECT f.i, EXISTS (SELECT 1 FROM ci_pol a WHERE a.g = f.i AND a.g = f.j) FROM ci_f f ORDER BY 1
+i:int4 | exists:bool
+10 | t
+20 | t
+30 | t
+40 | t
+50 | f
+60 | t
+70 | t
+80 | t
+90 | t
+100 | f
+110 | t
+120 | t
+130 | t
+140 | t
+150 | f
+160 | t
+170 | t
+180 | t
+190 | t
+200 | f
+-- SELECT 20
+
+> EXPLAIN (COSTS OFF) SELECT f.i, (SELECT a.v FROM ci_pol a WHERE a.g = f.i ORDER BY a.v LIMIT 1) FROM ci_f f
+QUERY PLAN:text
+Seq Scan on ci_f f
+  SubPlan 1
+    ->  Limit
+          ->  Sort
+                Sort Key: a.v
+                ->  Index Scan using ci_pol_pkey on ci_pol a
+                      Index Cond: (id = f.i)
+                      Filter: ((g = f.i) AND ci_may(own))
+-- EXPLAIN
+
+> SELECT f.i, (SELECT a.v FROM ci_pol a WHERE a.g = f.i ORDER BY a.v LIMIT 1) FROM ci_f f ORDER BY 1
+i:int4 | v:int4
+10 | 3
+20 | 6
+30 | 2
+40 | 5
+50 | 1
+60 | 4
+70 | 0
+80 | 3
+90 | 6
+100 | 2
+110 | 5
+120 | 1
+130 | 4
+140 | 0
+150 | 3
+160 | 6
+170 | 2
+180 | 5
+190 | 1
+200 | 4
+-- SELECT 20
+
+> EXPLAIN (COSTS OFF) SELECT f.i, (SELECT max(a.v) FROM ci_pol a WHERE a.g = f.i AND a.v > 2) FROM ci_f f
+QUERY PLAN:text
+Seq Scan on ci_f f
+  SubPlan 1
+    ->  Aggregate
+          ->  Index Scan using ci_pol_pkey on ci_pol a
+                Index Cond: (id = f.i)
+                Filter: ((v > 2) AND (g = f.i) AND ci_may(own))
+-- EXPLAIN
+
+> SELECT f.i, (SELECT max(a.v) FROM ci_pol a WHERE a.g = f.i AND a.v > 2) FROM ci_f f ORDER BY 1
+i:int4 | max:int4
+10 | 3
+20 | 6
+30 | NULL
+40 | 5
+50 | NULL
+60 | 4
+70 | NULL
+80 | 3
+90 | 6
+100 | NULL
+110 | 5
+120 | NULL
+130 | 4
+140 | NULL
+150 | 3
+160 | 6
+170 | NULL
+180 | 5
+190 | NULL
+200 | 4
+-- SELECT 20
+
+> EXPLAIN (COSTS OFF) SELECT f.i, (SELECT count(*) FROM ci_big a WHERE a.v = f.j AND a.g = a.id AND a.g = f.i AND a.v > 0) FROM ci_f f
+QUERY PLAN:text
+Seq Scan on ci_f f
+  SubPlan 1
+    ->  Aggregate
+          ->  Index Scan using ci_big_pkey on ci_big a
+                Index Cond: (id = f.i)
+                Filter: ((v > 0) AND (v = f.j) AND (g = f.i))
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT f.i, (SELECT count(*) FROM ci_big a WHERE a.g = a.id AND a.v = 4 AND a.g = f.i AND a.v > 0) FROM ci_f f
+QUERY PLAN:text
+Seq Scan on ci_f f
+  SubPlan 1
+    ->  Aggregate
+          ->  Index Scan using ci_big_pkey on ci_big a
+                Index Cond: (id = f.i)
+                Filter: ((v > 0) AND (g = f.i) AND (v = 4))
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT f.i, (SELECT count(*) FROM ci_pol a WHERE a.g = f.i AND a.v = 4) FROM ci_f f
+QUERY PLAN:text
+Seq Scan on ci_f f
+  SubPlan 1
+    ->  Aggregate
+          ->  Index Scan using ci_pol_pkey on ci_pol a
+                Index Cond: (id = f.i)
+                Filter: ((g = f.i) AND (v = 4) AND ci_may(own))
+-- EXPLAIN
+
+> RESET ROLE
+-- RESET
+
+> DROP TABLE ci_big, ci_pol, ci_f
+-- DROP TABLE
+
+> DROP FUNCTION ci_may(text)
+-- DROP FUNCTION
+
+> DROP ROLE ci_u
+-- DROP ROLE
+

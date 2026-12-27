@@ -50553,3 +50553,8 @@ after a x b, once a joined row: 6 s where 18.6 takes 0.06 s (joins b with it fir
 **Left**, plans dearer than 18.6's: the same IN over the nullable side of a LEFT JOIN (18.6 makes it an inner join first: the comparison is strict); an EXISTS around it (18.6: a hash semi join with a SubPlan); a sub-select
 of one MIN or MAX that reads a value from further out stays a SubPlan; a join to a sub-select's output without statistics (`= ANY (SELECT count(*) ..)`) counts 200 values, 18.6 its rows if fewer: other estimates,
 so the same joins in another order (older, FROM sub-selects too). Golden a368_lateral_in_order.
+
+## The index for a class's clause that is made late (agent 368, cand/a368-30, 2026-12-27)
+
+`(SELECT count(*) FROM big a WHERE a.g = f.i AND a.g = a.id)`, or the same under a row-security policy `g = id`, read the whole table for every row of f: the class gives `id = f.i`, which the index on id answers, but classes with values of the row around are made when the
+level around is planned (`subplan_classes`), after the scan's path was chosen. The path is chosen again then, with the columns the level reads. Golden `a368_class_index`.
