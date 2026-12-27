@@ -1,0 +1,27 @@
+-- Composite results in definitions: (x).*, functions in FROM, and what they depend on.
+create type en as enum ('a', 'b', 'c'); create type ct as (a int, e en, t text);
+create table t(id int, c ct); insert into t values (1, row(1, 'a', 'x'));
+create function h() returns setof ct language sql as $$ select 1, 'a'::en, 'z' $$;
+create view v2 as select (c).* from t; create view v3 as select x.* from (select (c).* from t) x;
+create view v6 as select * from h(); create view v7 as select h.a, h.t from h(); create view v8 as select h from h(); create view v9 as select (h()).*;
+create view v10 as select id, (h()).* from t; create view v11 as select x.* from t, h() x; create view v12 as select x.b from h() x(b); create view v13 as select (c).*, (t.c).e as ee from t;
+create view v14 as select (row(1,'b','q')::ct).*;
+select pg_get_viewdef('v2'); select pg_get_viewdef('v3'); select pg_get_viewdef('v6'); select pg_get_viewdef('v7'); select pg_get_viewdef('v8'); select pg_get_viewdef('v9'); select pg_get_viewdef('v10'); select pg_get_viewdef('v11'); select pg_get_viewdef('v12'); select pg_get_viewdef('v13'); select pg_get_viewdef('v14');
+select * from v2; select * from v3; select * from v13; select * from v9; select * from v10; select * from v14;
+create schema two; set search_path = two;
+create type en as enum ('a', 'b', 'c'); create type ct as (a int, e en, t text);
+create function h() returns setof ct language sql as $$ select (1, 'a', 'z')::ct $$; create function one() returns ct language sql as $$ select (2, 'b', 'y')::ct $$;
+create function pl() returns setof ct language plpgsql as $$ declare r ct; begin r.e = 'c'; return next r; end $$;
+create view a1 as select * from h() x(k); create view a2 as select * from one(); create view a3 as select * from pl(); create view a4 as select * from rows from (h(), pl()) with ordinality; create view a5 as select x from h() x; create view a6 as select * from h() join one() using (a); create view a7 as select * from pl() natural join one(); create view a8 as select x.t from unnest(array[row(1,'a','q')::ct]) x; create view a9 as select * from unnest(array[row(1,'a','q')::ct]) x;
+create view b1 as select (x).* from (select h() as x offset 0) s; create view b2 as select (array[one()])[1].t; create view b3 as select * from json_populate_record(null::ct, '{"a": 5}');
+create view w as select pg_get_viewdef(c.oid, true) as d, relname from pg_class c where relkind = 'v' and relname ~ '^[ab][0-9]' order by relname;
+alter type ct rename attribute t to txt; select * from w;
+select * from a1; select * from a2; select * from a3; select * from a4; select * from a5; select * from a6; select * from a7; select * from a8; select * from a9; select * from b1; select * from b2; select * from b3;
+alter type ct add attribute z int; select * from w;
+select * from a1; select * from a2; select * from a3; select * from a4; select * from a5; select * from a6; select * from a7; select * from a8; select * from a9; select * from b1; select * from b2; select * from b3;
+drop function h() cascade; drop function one() cascade; 
+alter type ct drop attribute e; alter type ct drop attribute e cascade; select * from w; select * from a3; select * from a8; select * from a9; select * from b3;
+create schema three; set search_path = three;
+create type ct as (a int, t text); create function one() returns ct language sql as $$ select (2, 'y')::ct $$; create table t(c ct);
+create view b2 as select (array[one()])[1].t; create view b3 as select array[one()] is null as x; create view b4 as select (one()).t; create view b5 as select row(one()) is null as x; create view b6 as select (select one()) is null as x; create view b7 as select coalesce(one(), null) as x;create view b8 as select x.k from (select one() as k offset 0) x; create view b9 as select (array[one(), one()]) as x;
+select pg_describe_object(classid, objid, objsubid) o, pg_describe_object(refclassid, refobjid, refobjsubid) r, deptype t from pg_depend where refobjid > 16384 and pg_describe_object(classid, objid, objsubid) ~ ' b[0-9]$' and classid = 'pg_rewrite'::regclass order by 1, 2, 3;

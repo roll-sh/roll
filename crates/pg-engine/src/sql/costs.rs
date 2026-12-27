@@ -931,7 +931,7 @@ impl Est<'_> {
                 over = Expr::Call(def.clone(), args.iter().zip(vals).map(|(a, v)| Expr::Const(v, a.ty())).collect(), ty.clone());
                 &over
             };
-            if let Ok(v) = crate::sql::expr::eval(e, &[], u.ctx) {
+            if let Ok(v) = crate::sql::expr::eval_now(e, &[], u.ctx) {
                 return Some(Some(v));
             }
         }
@@ -1351,7 +1351,7 @@ impl Est<'_> {
         let call = |x: &Value| -> Option<bool> {
             let (a, b) = (Expr::Const(x.clone(), vty.clone()), Expr::Const(c.clone(), cty.clone()));
             let args = if varonleft { vec![a, b] } else { vec![b, a] };
-            match crate::sql::expr::eval(&Expr::Call(d.clone(), args, DataType::Bool), &[], u.ctx) {
+            match crate::sql::expr::eval_now(&Expr::Call(d.clone(), args, DataType::Bool), &[], u.ctx) {
                 Ok(Value::Bool(b)) => Some(b),
                 _ => None,
             }

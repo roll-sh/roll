@@ -462,6 +462,10 @@ impl Binder<'_, '_> {
 
     /// USAGE on an explicitly named schema (name lookups through it fail otherwise).
     pub(crate) fn check_schema_usage(&self, schema: &str, loc: i32) -> Result<()> {
+        // (A stored definition's names were looked up when it was made. The schema may have another name by now.)
+        if matches!(self.mode, super::decisions::Mode::Stored(_)) {
+            return Ok(());
+        }
         let Some(s) = self.cat.schema_by_name(schema) else {
             return Ok(());
         };

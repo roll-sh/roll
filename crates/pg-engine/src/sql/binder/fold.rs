@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use crate::error::Error;
 use crate::exec::ExecCtx;
-use crate::sql::expr::{Expr, Subquery, SubqueryKind, eval};
+use crate::sql::expr::{Expr, Subquery, SubqueryKind, eval_now};
 use crate::sql::plan::Plan;
 use crate::types::Value;
 
@@ -90,7 +90,7 @@ impl Cx<'_, '_> {
     /// The error folding `e` gives: the one recorded when it was bound (with that place's
     /// CONTEXT), else its own.
     fn fold(&self, e: &Expr) -> Option<Error> {
-        let err = eval(e, &[], self.ctx).err()?;
+        let err = eval_now(e, &[], self.ctx).err()?;
         Some(self.pending.iter().find(|(x, _)| x.same_as(e)).map_or(err, |(_, r)| r.clone()))
     }
 
@@ -111,7 +111,7 @@ impl Cx<'_, '_> {
         if !plain || !e.is_immutable() {
             return None;
         }
-        let value = || eval(e, &[], self.ctx);
+        let value = || eval_now(e, &[], self.ctx);
         match operand {
             Some(v) => self.ctx.with_case_value(v.clone(), value),
             None => value(),
@@ -202,7 +202,7 @@ impl Cx<'_, '_> {
                 }
                 // (A tree of constants the binder never saw whole: folded whole.)
                 if unfolded(e) {
-                    return eval(e, &[], self.ctx).err();
+                    return eval_now(e, &[], self.ctx).err();
                 }
                 self.fold_outer(e)
             }
@@ -326,7 +326,7 @@ impl Cx<'_, '_> {
                 })
             })
             .ok()?;
-        eval(&e, &[], self.ctx).err()
+        eval_now(&e, &[], self.ctx).err()
     }
 
     /// An EXISTS sub-select: simplify_EXISTS_query throws its target list (and ORDER BY,

@@ -408,12 +408,13 @@ pub(crate) struct Ddl<'c, 'a> {
     /// The invalid indexes among them, by table: made anew, they are built (at the end).
     pub type_built: Vec<(u32, u32)>,
     /// Extended statistics ALTER COLUMN TYPE re-creates (in the last pass).
-    pub stat_rebuilds: Vec<u32>,
+    /// (Each with its expressions as they printed under the old types.)
+    pub stat_rebuilds: Vec<(u32, Vec<String>)>,
     /// CREATE FOREIGN TABLE: what the table `create_table` makes is (taken by it).
     pub creating_foreign: Option<crate::catalog::ForeignTableDef>,
     /// CREATE TABLE: generated columns whose expressions are checked once every column
     /// exists (column name, expression as written).
-    pub defer_generated: Option<Vec<(String, Option<pb::Node>)>>,
+    pub defer_generated: Option<Vec<(String, pb::Node)>>,
     /// CREATE TABLE: column defaults, cooked once the relation exists (cookDefault in
     /// AddRelationNewConstraints): (column, expression as written, its type).
     pub defer_defaults: Option<Vec<(String, pb::Node, crate::types::DataType)>>,
@@ -424,6 +425,9 @@ pub(crate) struct Ddl<'c, 'a> {
     /// statement found it, which every USING reads, and the conversions (column, over that
     /// row) made in its one rewrite at the end (ATRewriteTable).
     pub combined_types: Option<(Arc<crate::catalog::Table>, Vec<(usize, crate::sql::expr::Expr)>)>,
+    /// ALTER COLUMN TYPE: the definitions that use the columns, as they printed under the old
+    /// types, stored anew once the new ones are all in place (`Ddl::store_reprints`).
+    pub(super) reprints: Vec<(stored::Reprint, String)>,
     /// ATTACH PARTITION matching the partition's indexes to its parent's
     /// (AttachPartitionEnsureIndexes): an invalid one isn't taken. (CREATE INDEX on the
     /// parent takes it, and is invalid itself then.)
@@ -467,6 +471,7 @@ macro_rules! moved {
             defer_defaults: std::mem::take(&mut $from.defer_defaults),
             merge_notices: std::mem::take(&mut $from.merge_notices),
             combined_types: std::mem::take(&mut $from.combined_types),
+            reprints: std::mem::take(&mut $from.reprints),
             attaching: std::mem::take(&mut $from.attaching),
             measured_xmin: std::mem::take(&mut $from.measured_xmin),
             vacuumed: std::mem::take(&mut $from.vacuumed),
@@ -501,6 +506,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
             defer_defaults: None,
             merge_notices: Vec::new(),
             combined_types: None,
+            reprints: Vec::new(),
             attaching: false,
             lock_nowait: false,
             measured_xmin: Default::default(),
@@ -1038,24 +1044,8 @@ impl<'c, 'a> Ddl<'c, 'a> {
                 add(TYPE_CLASS, r.subtype_domain.unwrap_or_else(|| ty(&r.subtype)));
             }
         }
-        // The functions and relations (a sequence, by its name's regclass) a new default calls.
-        // (A constant, and a serial column's own sequence made with it, refer to nothing.)
-        let mut cat = None;
-        for (_, was, t) in before.tables.changes(&self.cat.tables) {
-            let Some(t) = t.filter(|t| !t.temporary) else { continue };
-            for (i, c) in t.live_columns() {
-                let sql = c.default.as_ref().or(c.generated.as_ref());
-                let old = was.and_then(|w| w.columns.get(i)).and_then(|c| c.default.as_ref().or(c.generated.as_ref()));
-                if sql == old || !sql.is_some_and(|s| s.contains('(')) || was.is_none() && c.seq.is_some() {
-                    continue;
-                }
-                let cat = cat.get_or_insert_with(|| Arc::new(self.cat.clone()));
-                for (class, o, _) in crate::catalog::depend::default_refs(self.ctx, cat, t, i) {
-                    if class == PROC_CLASS || class == crate::catalog::depend::REL && before.relation_place(o).is_some() {
-                        add(class, o);
-                    }
-                }
-            }
+        for (class, oid) in crate::catalog::defs::new_references(&before, &self.cat) {
+            add(class, oid);
         }
         for (_, was, t) in before.tables.changes(&self.cat.tables) {
             let Some(t) = t.filter(|t| !t.temporary) else { continue };
@@ -1092,8 +1082,8 @@ impl<'c, 'a> Ddl<'c, 'a> {
             .into_iter()
             .filter_map(|(class, o)| if class == TYPE_CLASS { type_behind(&before, o).map(|t| (class, t)) } else { Some((class, o)) })
             .collect();
-        let mut seen = std::collections::HashSet::new();
-        refs.retain(|r| seen.insert(*r));
+        // (Nor is what else it makes.)
+        refs.retain(|(class, o)| *class != crate::catalog::depend::REL || before.relation_place(*o).is_some() || before.composite_of_rel(*o).is_some());
         // (But a new table's row type: its array type's dependency on it locks it.)
         let mut made: Vec<(u32, u32)> = Vec::new();
         for (oid, _, t) in before.tables.changes(&self.cat.tables) {
@@ -1106,6 +1096,9 @@ impl<'c, 'a> Ddl<'c, 'a> {
         for &(class, oid) in &made {
             self.lock_object(class, oid, crate::txn::locks::LockMode::AccessShare)?;
         }
+        // (One order for every command: by class, then oid.)
+        refs.sort_unstable();
+        refs.dedup();
         for (class, oid) in refs {
             if class == crate::catalog::depend::REL {
                 self.lock_relation_oid(oid, table::lockmode::ACCESS_SHARE)?;
@@ -1117,13 +1110,23 @@ impl<'c, 'a> Ddl<'c, 'a> {
                 NAMESPACE_CLASS => c.schemas.contains_key(&oid),
                 TYPE_CLASS => type_behind(c, oid).is_some(),
                 PROC_CLASS => c.functions.contains_key(&oid),
+                crate::catalog::depend::OPERATOR => c.operators.contains_key(&oid),
+                crate::catalog::depend::COLLATION => c.collations.contains_key(&oid),
+                crate::catalog::depend::OPCLASS => c.opclasses.contains_key(&oid),
                 FDW_CLASS => c.fdws.contains_key(&oid),
-                crate::catalog::depend::REL => c.relation_place(oid).is_some(),
+                crate::catalog::depend::REL => c.relation_place(oid).is_some() || c.composite_of_rel(oid).is_some(),
                 _ => true,
             };
             if class == ROLE_CLASS {
                 self.check_role(&before, oid)?;
                 continue;
+            }
+            // (A composite type others changed since this command read its columns: what it stores knows the old ones.)
+            if let (Some(was), Some(is)) = (self.synced.composite_of_rel(oid), now.composite_of_rel(oid))
+                && class == crate::catalog::depend::REL
+                && was.fields != is.fields
+            {
+                return Err(crate::txn::catmerge::conflict());
             }
             // (Dropped by another transaction since this command read it, before or while its lock was
             // waited for. One this command makes isn't in `synced` yet.)
@@ -1137,6 +1140,9 @@ impl<'c, 'a> Ddl<'c, 'a> {
                             TYPE_CLASS => "type",
                             PROC_CLASS => "function",
                             crate::catalog::depend::REL => "relation",
+                            crate::catalog::depend::OPERATOR => "operator",
+                            crate::catalog::depend::COLLATION => "collation",
+                            crate::catalog::depend::OPCLASS => "operator class",
                             _ => "foreign-data wrapper",
                         }
                     ),
@@ -1286,7 +1292,6 @@ impl<'c, 'a> Ddl<'c, 'a> {
     fn prepare_save(&mut self) -> Result<()> {
         extension::prune_members(&mut self.cat);
         let before = self.synced.clone();
-        self.qualify_new_exprs(&before)?;
         self.add_toast_tables(&before);
         self.apply_default_privileges(&before);
         self.prune_acls(&before);

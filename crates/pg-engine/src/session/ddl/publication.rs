@@ -187,8 +187,8 @@ struct OpenRel {
     rel: RelRef,
     where_: Option<pb::Node>,
     cols: Vec<String>,
-    /// The row filter as stored (SQL over the table's columns), once transformed.
-    qual: Option<String>,
+    /// The row filter as stored, once transformed.
+    qual: Option<crate::catalog::Def>,
 }
 
 /// What OpenTableList found by name.
@@ -432,7 +432,7 @@ impl Ddl<'_, '_> {
             };
             b.coerce_bool_at(e, "PUBLICATION WHERE", &w)?;
             self.check_rowfilter(t, &w)?;
-            r.qual = Some(crate::sql::binder::ast::deparse_expr(&w)?);
+            r.qual = Some(self.store_at(crate::sql::binder::place::Place::Predicate(t), &w)?);
         }
         Ok(())
     }
@@ -609,8 +609,7 @@ impl Ddl<'_, '_> {
     }
 
     fn collation_is_user(&self, name: &[String]) -> bool {
-        let last = name.last().map(String::as_str).unwrap_or("");
-        self.cat.collations.values().any(|c| c.name == last)
+        crate::types::collation::resolve(&self.cat, self.search_path(), name).is_some_and(|d| self.cat.collations.contains_key(&d.oid))
     }
 
     /// CheckPubRelationColumnList.
@@ -997,7 +996,7 @@ impl Ddl<'_, '_> {
                         for r in &rels {
                             let RelRef::Table(t) = &r.rel else { continue };
                             let cols = self.column_list_attnums(t, &r.cols)?;
-                            if t.oid == old.rel && r.qual == old.qual && cols == old.cols {
+                            if t.oid == old.rel && r.qual.as_ref().zip(old.qual.as_ref()).map_or(r.qual.is_none() && old.qual.is_none(), |(a, b)| a.same_as(b)) && cols == old.cols {
                                 found = true;
                                 break;
                             }

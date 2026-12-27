@@ -4,6 +4,7 @@
 use super::Ddl;
 use crate::catalog::{Relation, StatExt, Table};
 use crate::error::{Error, Result, code};
+use crate::sql::binder::place::Place;
 use crate::sql::binder::Clause;
 use crate::sql::binder::ast::{self, inner, names};
 use pg_query::NodeEnum;
@@ -87,7 +88,7 @@ impl Ddl<'_, '_> {
         self.require_owner(t.owner, "table", &t.name)?;
         // The elements: plain columns and expressions.
         let mut columns: Vec<usize> = Vec::new();
-        let mut exprs: Vec<String> = Vec::new();
+        let mut exprs: Vec<crate::catalog::Def> = Vec::new();
         let mut parts: Vec<String> = Vec::new();
         let ta = t.clone();
         for e in &s.exprs {
@@ -166,8 +167,16 @@ impl Ddl<'_, '_> {
                             "statistics creation on system columns is not supported",
                         ));
                     }
-                    exprs.push(ast::deparse_expr(x)?);
-                    parts.push("expr".into());
+                    match self.key_column(&ta, x)? {
+                        Some(i) => {
+                            columns.push(i);
+                            parts.push(t.columns[i].name.clone());
+                        }
+                        None => {
+                            exprs.push(self.store_at(Place::Key(&ta), x)?);
+                            parts.push("expr".into());
+                        }
+                    }
                 }
             }
         }
@@ -350,7 +359,7 @@ impl Ddl<'_, '_> {
             .filter(|x| {
                 x.table == t.oid
                     && (x.columns.contains(&col)
-                        || x.exprs.iter().any(|e| super::table::view_mentions(e, name)))
+                        || x.exprs.iter().any(|e| super::table::view_mentions(&e.sql, name)))
             })
             .map(|x| x.oid)
             .collect();
@@ -362,72 +371,38 @@ impl Ddl<'_, '_> {
 
     /// ALTER COLUMN TYPE: the statistics objects using column `col` are made anew (as
     /// Postgres re-runs their definitions): new oids, the default target, no data.
-    pub(super) fn rebuild_column_statistics(&mut self, t: &Table, col: usize) {
-        let name = &t.columns[col].name;
-        let hit: Vec<u32> = (self.cat.statistics.values())
+    /// (`t`: the table with the column's old type.)
+    pub(super) fn rebuild_column_statistics(&mut self, t: &Table, col: usize) -> Result<()> {
+        let (name, ta) = (&t.columns[col].name, Arc::new(t.clone()));
+        let hit: Vec<Arc<StatExt>> = (self.cat.statistics.values())
             .filter(|x| {
-                x.table == t.oid
-                    && (x.columns.contains(&col)
-                        || x.exprs.iter().any(|e| super::table::view_mentions(e, name)))
+                x.table == t.oid && (x.columns.contains(&col) || x.exprs.iter().any(|e| super::table::view_mentions(&e.sql, name)))
             })
-            .map(|x| x.oid)
+            .cloned()
             .collect();
         for x in hit {
-            if !self.stat_rebuilds.contains(&x) {
-                self.stat_rebuilds.push(x);
+            if !self.stat_rebuilds.iter().any(|(o, _)| *o == x.oid) {
+                let exprs = x.exprs.iter().map(|e| crate::sql::ruleutils::def_text(self.ctx, Place::Key(&ta), e, false)).collect::<Result<_>>()?;
+                self.stat_rebuilds.push((x.oid, exprs));
             }
         }
+        Ok(())
     }
 
     /// Re-create the statistics ALTER COLUMN TYPE remembered (AT_PASS_MISC, after the
-    /// indexes and constraints): each takes a new oid.
-    pub(super) fn flush_stat_rebuilds(&mut self) {
-        for x in std::mem::take(&mut self.stat_rebuilds) {
+    /// indexes and constraints): each takes a new oid. (`t`: the table in hand.)
+    pub(super) fn flush_stat_rebuilds(&mut self, t: Option<&Table>) -> Result<()> {
+        for (x, texts) in std::mem::take(&mut self.stat_rebuilds) {
             let Some(x) = self.cat.statistics.get(&x).cloned() else {
                 continue;
             };
+            let on = t.filter(|t| t.oid == x.table).map(|t| Arc::new(t.clone())).or_else(|| self.cat.index_table(x.table));
+            let on = on.ok_or_else(|| crate::error::internal("a statistics object without its table"))?;
+            let exprs = texts.into_iter().map(|s| self.store_printed(Place::Key(&on), s)).collect::<Result<_>>()?;
             let oid = self.cat.alloc_oid();
             self.cat.statistics.remove(&x.oid);
-            self.cat.statistics.insert(
-                oid,
-                Arc::new(StatExt {
-                    oid,
-                    stattarget: None,
-                    data: Vec::new(),
-                    ..(*x).clone()
-                }),
-            );
+            self.cat.statistics.insert(oid, Arc::new(StatExt { oid, stattarget: None, data: Vec::new(), exprs, ..(*x).clone() }));
             self.cat.move_comments(x.oid, oid);
-        }
-    }
-
-    /// Statistics expressions refer to columns by name.
-    pub(super) fn rename_statistics_column(
-        &mut self,
-        table: u32,
-        old: &str,
-        new: &str,
-    ) -> Result<()> {
-        let mine: Vec<Arc<StatExt>> = self
-            .cat
-            .statistics
-            .values()
-            .filter(|x| x.table == table && !x.exprs.is_empty())
-            .cloned()
-            .collect();
-        for x in mine {
-            let exprs = x
-                .exprs
-                .iter()
-                .map(|e| super::table::rename_column_in(e, old, new))
-                .collect::<Result<Vec<_>>>()?;
-            self.cat.statistics.insert(
-                x.oid,
-                Arc::new(StatExt {
-                    exprs,
-                    ..(*x).clone()
-                }),
-            );
         }
         Ok(())
     }

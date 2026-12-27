@@ -234,12 +234,24 @@ fn with_param_junk<T>(sql: &str, standard: bool, r: Result<T>) -> Result<T> {
     .position(pos as u32))
 }
 
+/// `cached_parse`'s tag of SQL-standard bodies.
+const STORED_BODY: c_int = -5;
+
 /// A routine's body for binding: a `BEGIN ATOMIC` / `RETURN` body is text the engine stored
 /// (standard strings); any other is read under the current settings, its warnings left for
 /// `scs::take_warnings`.
 pub fn parse_body(f: &crate::catalog::Function) -> Result<Vec<RawStmt>> {
     if f.sql_body.is_some() {
-        parse(&f.body)
+        f.uses.usable()?;
+    }
+    if f.sql_body.is_some() && f.uses.is_made() {
+        crate::sql::binder::ast::parse_written_body(&f.body)
+    } else if f.sql_body.is_some() {
+        cached_parse(STORED_BODY, &f.body, || {
+            let mut stmts = parse(&f.body)?;
+            crate::stack::with_headroom(crate::stack::tree_headroom(f.body.len()), || crate::sql::binder::pin::pin(&mut stmts));
+            Ok(stmts)
+        })
     } else {
         parse_live(&f.body).map(|(_, s)| s)
     }
@@ -308,7 +320,7 @@ const PARSE_CACHE_MAX_TEXT: usize = 16 << 10;
 
 /// A cached parse and the length of its text: whichever session drops it last drops it with
 /// the stack its depth needs.
-struct Trees(Result<Vec<RawStmt>>, usize);
+pub(crate) struct Trees(Result<Vec<RawStmt>>, usize);
 
 impl Drop for Trees {
     fn drop(&mut self) {
@@ -359,27 +371,40 @@ pub fn cached_parse(
     if sql.len() > PARSE_CACHE_MAX_TEXT {
         return parse();
     }
-    // (Copying a tree recurses as deep as it goes.)
-    let copy = |r: &Result<Vec<RawStmt>>| {
-        crate::stack::with_headroom(crate::stack::tree_headroom(sql.len()), || r.clone())
-    };
+    kept_parse(tag, sql, parse)?.copy()
+}
+
+/// `cached_parse` without the copy.
+pub(crate) fn kept_parse(tag: c_int, sql: &str, parse: impl FnOnce() -> Result<Vec<RawStmt>>) -> Result<std::sync::Arc<Trees>> {
+    let room = crate::stack::tree_headroom(sql.len());
+    if sql.len() > PARSE_CACHE_MAX_TEXT {
+        return Ok(std::sync::Arc::new(Trees(Ok(parse()?), sql.len())));
+    }
     let key = (tag, Box::<str>::from(sql));
     if let Some(t) = PARSED.get(&key) {
-        return copy(&t.0);
+        return Ok(t);
     }
-    let r = parse();
-    if let Ok(stmts) = &r
+    let trees = std::sync::Arc::new(Trees(parse(), sql.len()));
+    if let Ok(stmts) = &trees.0
         && !admit_tree(sql, stmts)
     {
-        return r;
+        return Ok(trees);
     }
     // (Measuring recurses as deep as copying.)
-    let bytes = crate::stack::with_headroom(crate::stack::tree_headroom(sql.len()), || tree_bytes(&r))
-        + 2 * sql.len()
-        + 128;
-    let trees = std::sync::Arc::new(Trees(copy(&r), sql.len()));
-    drop(PARSED.insert(key, trees, bytes));
-    r
+    let bytes = crate::stack::with_headroom(room, || tree_bytes(&trees.0)) + 2 * sql.len() + 128;
+    drop(PARSED.insert(key, trees.clone(), bytes));
+    Ok(trees)
+}
+
+impl Trees {
+    pub(crate) fn stmts(&self) -> &[RawStmt] {
+        self.0.as_deref().unwrap_or_default()
+    }
+
+    /// (Copying a tree recurses as deep as it goes.)
+    fn copy(&self) -> Result<Vec<RawStmt>> {
+        crate::stack::with_headroom(crate::stack::tree_headroom(self.1), || self.0.clone())
+    }
 }
 
 /// What a parse's trees hold on the heap, about: their protobuf encoding's length times the

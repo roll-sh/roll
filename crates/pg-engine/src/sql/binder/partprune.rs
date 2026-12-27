@@ -1225,7 +1225,7 @@ fn matching_hash(bi: &BoundInfo, l: &PartLevel, values: &[Value], nullkeys: u32)
                 };
                 let arg = std::mem::replace(v, Value::Null);
                 match crate::session::current::with_current(|ctx| {
-                    crate::catalog::partition::hashed(crate::sql::expr::eval(call, &[arg], ctx))
+                    crate::catalog::partition::hashed(crate::sql::expr::eval_now(call, &[arg], ctx))
                 }) {
                     Some(Some(h)) => *v = h,
                     _ => {

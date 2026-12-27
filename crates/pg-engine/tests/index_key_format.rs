@@ -1018,11 +1018,11 @@ fn a_prepared_transaction_stops_only_its_databases_upgrade() {
         let mut s = engine.connect(2, "other", "postgres", "t").unwrap();
         check(&mut s);
     }
-    assert_eq!(engine.catalog_format_for_test("other").unwrap(), 6);
+    assert_eq!(engine.catalog_format_for_test("other").unwrap(), 9);
     engine.drop_prepared_for_test("postgres").unwrap();
     let mut s = engine.connect(3, "postgres", "postgres", "t").unwrap();
     check(&mut s);
-    assert_eq!(engine.catalog_format_for_test("postgres").unwrap(), 6);
+    assert_eq!(engine.catalog_format_for_test("postgres").unwrap(), 9);
     {
         let mut c = engine.connect(4, "clean", "postgres", "t").unwrap();
         assert_eq!(rows(&mut c, "SELECT count(*) FROM plain"), ["Int8(0)"]);
