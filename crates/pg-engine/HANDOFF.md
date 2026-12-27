@@ -50747,3 +50747,10 @@ entry for each trigram of a string: on a server of 2 GB, where the limit is 192 
   search of a table of 60,000 rows. Its time stays the table's (18.6 would search its index), and the planner picks the index all the same, as 18.6 does.
 - OPEN: the limit is for one index's structure; there is none for all of them together.
 Test session_state::a_search_structure_keeps_to_its_limit.
+
+## What compares by bytes in a database whose default collation is ICU's (agent 371, cand/a371-22, 2026-12-27)
+
+`types::json::varstr_cmp` compares by the database's default collation, for jsonb. `func/btcmp.rs` used it for what is by bytes whatever the default is: `~<~` and its kin, `bttext_pattern_cmp`, `byteacmp`,
+`gin_cmp_tslexeme`, `bttextcmp` under "C", and the ties of a deterministic collation. They use `json::memcmp` now. A function with a collation gets it in its `FuncDef`: `bpcharcmp`, `btnametextcmp` and `bttextnamecmp`
+never did (`needs_collation` didn't name them), so they were wrong under `COLLATE "en-x-icu"` in every database. Nothing on disk is ordered by `varstr_cmp` but the RANGE partitions of pattern classes (agent 370's).
+Known: `tsvector_cmp` returns 1 where 18.6 returns 31 (the sign is right). Test: locale's bytes.sql.
