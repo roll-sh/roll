@@ -45,7 +45,7 @@ pub(crate) fn expr_volatile_deep(e: &Expr) -> bool {
 mod mergeappend;
 pub use mergeappend::{PartOrder, count_members, partition_order, plan_ordered_append};
 mod rowmarks;
-pub use rowmarks::{Copies, KeptCopies, has_ctes, level_scans, locks_rows, pinned, pulled_up, with_rows};
+pub use rowmarks::{Copies, KeptCopies, level_scans, locks_rows, pinned, pulled_up, with_rows};
 pub(crate) use rowmarks::{OWN_LOCK, PUSHED_LEVEL};
 pub(crate) mod sublinkcopy;
 pub(crate) use sublinkcopy::make_copy as make_subquery_copy;
@@ -8708,6 +8708,7 @@ impl Planner<'_, '_> {
                     names: Default::default(),
                     qual: false,
                     tlist: false,
+                    held: false,
                 }))
             })
             .collect();

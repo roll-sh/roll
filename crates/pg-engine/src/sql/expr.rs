@@ -69,6 +69,9 @@ pub struct Subquery {
     /// ORDER BY, DISTINCT ON, window clauses; an UPDATE's SET, RETURNING), which
     /// subquery_planner preprocesses before everything else of its level.
     pub tlist: bool,
+    /// An EXISTS or ANY written under OR, NOT (but NOT EXISTS) or a comparison with true: pull_up_sublinks doesn't look there, and makes
+    /// no join of it when folding the condition has brought it to the top (`x IN (..) OR false`, `NOT (x NOT IN (..))`).
+    pub held: bool,
 }
 
 /// A call of a user-defined function run as a subquery (`Subquery::func`), as the planner

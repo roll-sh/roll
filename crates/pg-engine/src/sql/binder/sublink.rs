@@ -54,6 +54,9 @@ pub(super) fn pull_up(
             },
             _ => return false,
         };
+        if sub.held {
+            return false;
+        }
         match sub.kind {
             SubqueryKind::Exists => exists_join(cat, plan, sub, anti, bound).is_some(),
             SubqueryKind::Any if !anti => any_join(cat, plan, sub, unplanned).is_some(),
@@ -126,6 +129,7 @@ fn pull_up_parts(
         };
         let w = width(&plan);
         let joined = match sub.kind {
+            _ if sub.held => None,
             SubqueryKind::Exists => exists_join(cat, &plan, sub, anti, bound),
             SubqueryKind::Any if !anti => any_join(cat, &plan, sub, unplanned),
             _ => None,
@@ -2004,6 +2008,18 @@ fn any_join_srf(cat: &Catalog, plan: &Plan, sub: &Subquery) -> Option<Plan> {
         .collect();
     let cond = row_tests(sub, cond)?;
     Some(super::optimize::join(cat, JoinKind::Semi, plan.clone(), rhs, and_all(cond), Vec::new(), nleft, n))
+}
+
+/// Whether an outer, semi or anti join of a sub-select's join tree reads the query it is in, itself or below it: the sub-select isn't
+/// merged into the query then (jointree_contains_lateral_outer_refs), but a LATERAL subquery of it.
+pub(crate) fn outer_join_reads(p: &Plan) -> bool {
+    match p {
+        Plan::Filter { input, .. } | Plan::Project { input, .. } => outer_join_reads(input),
+        Plan::Join { kind: JoinKind::Inner, left, right, .. } => outer_join_reads(left) || outer_join_reads(right),
+        // (A semi join's inner side made unique, once its level is planned.)
+        Plan::Join { .. } | Plan::Distinct { .. } => crate::exec::reads_enclosing(p, 0),
+        _ => false,
+    }
 }
 
 /// `any_join` for a correlated sub-select planned as a query level of its own (an

@@ -27,6 +27,7 @@ pub(crate) mod rules;
 mod select;
 mod sqljson;
 mod sublink;
+pub(crate) use sublink::outer_join_reads;
 mod xml;
 mod xmltable;
 pub(crate) use select::{figure_colname, figure_index_colname, grouping_sets_subquery};

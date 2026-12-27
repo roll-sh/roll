@@ -425,20 +425,14 @@ pub fn with_rows(plan: &Plan) -> Option<(Plan, RowMarks)> {
 
 /// Whether a sub-select of the level's WHERE clause was made a join of it (pull_up_sublinks).
 pub fn pulled_up(source: &Plan) -> bool {
+    fn unique(p: &Plan) -> bool {
+        matches!(p, Plan::Distinct { .. }) || matches!(p, Plan::Project { input, .. } if unique(input))
+    }
     match source {
         Plan::Join { kind: JoinKind::Semi, .. } => true,
-        Plan::Join { left, right, .. } => [left, right].into_iter().any(|p| matches!(&**p, Plan::Distinct { .. }) || pulled_up(p)),
+        Plan::Join { left, right, .. } => [left, right].into_iter().any(|p| unique(p) || pulled_up(p)),
         Plan::Filter { input, .. } | Plan::Project { input, .. } | Plan::Sort { input, .. } | Plan::Context { input, .. } => pulled_up(input),
         Plan::With { body, .. } => pulled_up(body),
-        _ => false,
-    }
-}
-
-/// Whether the level has CTEs of its own.
-pub fn has_ctes(p: &Plan) -> bool {
-    match p {
-        Plan::With { .. } => true,
-        Plan::Filter { input, .. } | Plan::Project { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Context { input, .. } => has_ctes(input),
         _ => false,
     }
 }
@@ -707,7 +701,8 @@ fn key(p: &Plan, adds: Adds) -> Option<Keyed> {
         // itself takes a lock): like a semi join's inner side, its relations' reference marks
         // are nothing to lock (Postgres's HashAggregate carries their ctids through
         // ungrouped, for EvalPlanQual), so the level's rows are locked above the join.
-        Plan::Distinct { input, on: None, .. } if !has_marks(input) => (p.clone(), ident(w), Vec::new()),
+        // (Grouped on some of its columns too, the inner side a join: the others are passed through.)
+        Plan::Distinct { input, .. } if !has_marks(input) => (p.clone(), ident(w), Vec::new()),
         Plan::Filter { input, pred } => {
             let (i, map, keys) = key(input, adds)?;
             let pred = remap(pred, &map);
@@ -846,14 +841,27 @@ fn key(p: &Plan, adds: Adds) -> Option<Keyed> {
             inh: inh @ Some(_),
             ..
         } => {
-            let mut out = Vec::with_capacity(inputs.len());
-            let mut first: Option<(Vec<usize>, Key)> = None;
+            let mut members = Vec::with_capacity(inputs.len());
             for i in inputs {
                 let (p, map, mut keys) = key(i, adds)?;
                 if keys.len() != 1 {
                     return None;
                 }
-                let k = keys.pop().unwrap();
+                members.push((i, p, map, keys.pop().unwrap()));
+            }
+            // (One row for them all: a parent's own scan has its key before the system columns read, a child's, behind the
+            // projection to the parent's columns, after them. The columns as they were, then the key.)
+            let same = members.windows(2).all(|m| m[0].2 == m[1].2 && m[0].3.col == m[1].3.col);
+            let mut out = Vec::with_capacity(inputs.len());
+            let mut first: Option<(Vec<usize>, Key)> = None;
+            for (i, mut p, mut map, mut k) in members {
+                if !same {
+                    let types = super::analyzejoins::col_types(&p);
+                    let mut exprs: Vec<Expr> = map.iter().take(w).map(|&c| Expr::Col(c, types.get(c).cloned().unwrap_or(DataType::Unknown))).collect();
+                    exprs.push(Expr::Col(k.col, DataType::Bytea));
+                    (map, k.col) = (ident(w), w);
+                    p = Plan::Project { input: Arc::new(p), exprs };
+                }
                 match &mut first {
                     Some((m, f)) if *m != map || f.col != k.col || f.lock != k.lock => return None,
                     Some((_, f)) => {

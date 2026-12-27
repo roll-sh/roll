@@ -3668,9 +3668,15 @@ impl Binder<'_, '_> {
         }
         Ok(match op {
             pb::BoolExprType::AndExpr => self.simplify_bool(true, args),
-            pb::BoolExprType::OrExpr => self.simplify_bool(false, args),
+            pb::BoolExprType::OrExpr => {
+                args.iter_mut().for_each(hold);
+                self.simplify_bool(false, args)
+            }
             _ => {
-                let a = args.pop().unwrap();
+                let mut a = args.pop().unwrap();
+                if !matches!(&a, Expr::Subquery(s) if s.kind == SubqueryKind::Exists) {
+                    hold(&mut a);
+                }
                 match a {
                     Expr::Const(Value::Bool(v), t) => Expr::Const(Value::Bool(!v), t),
                     a => Expr::Not(Box::new(a)),
@@ -3950,7 +3956,8 @@ impl Binder<'_, '_> {
                     }
                     _ => return Expr::Call(def, args, ty),
                 };
-                let x = self.simplify_qual(x);
+                let mut x = self.simplify_qual(x);
+                hold(&mut x);
                 if b == (def.name == "=") {
                     x
                 } else {
@@ -4847,6 +4854,7 @@ impl Binder<'_, '_> {
                 names: Default::default(),
                 qual: self.binding_qual(),
                 tlist: self.binding_tlist(),
+                held: false,
             }));
             let rs = if one {
                 vec![sq]
@@ -4876,6 +4884,7 @@ impl Binder<'_, '_> {
             names: Default::default(),
             qual: self.binding_qual(),
             tlist: self.binding_tlist(),
+            held: false,
         })))
     }
 
@@ -5001,6 +5010,7 @@ impl Binder<'_, '_> {
                 names: Default::default(),
                 qual: self.binding_qual(),
                 tlist: self.binding_tlist(),
+                held: false,
             }))),
             T::ExprSublink => {
                 if cols.len() != 1 {
@@ -5039,6 +5049,7 @@ impl Binder<'_, '_> {
                     names: Default::default(),
                     qual: self.binding_qual(),
                     tlist: self.binding_tlist(),
+                    held: false,
                 })))
             }
             T::ArraySublink => {
@@ -5081,6 +5092,7 @@ impl Binder<'_, '_> {
                     names: Default::default(),
                     qual: self.binding_qual(),
                     tlist: self.binding_tlist(),
+                    held: false,
                 })))
             }
             T::AnySublink | T::AllSublink => {
@@ -5145,6 +5157,7 @@ impl Binder<'_, '_> {
                             names: Default::default(),
                             qual: self.binding_qual(),
                             tlist: self.binding_tlist(),
+                            held: false,
                         })));
                     }
                 }
@@ -5191,6 +5204,7 @@ impl Binder<'_, '_> {
                     names: Arc::new(cols.iter().map(|c| c.name.clone()).collect()),
                     qual: self.binding_qual(),
                     tlist: self.binding_tlist(),
+                    held: false,
                 })))
             }
             _ => Err(crate::error::unsupported("this kind of subquery")),
@@ -8936,6 +8950,7 @@ impl Binder<'_, '_> {
             names: Default::default(),
             qual: self.binding_qual(),
             tlist: self.binding_tlist(),
+            held: false,
         }));
         // evaluate_function: an immutable call over constants is its value (a composite one
         // a constant of its type). (One that fails runs, and fails, when executed.)
@@ -10800,4 +10815,14 @@ fn pushed_to(e: &Expr, x: u32) -> bool {
         i @ Expr::Array(..) => pushed_to(i, x),
         _ => false,
     }))
+}
+
+/// Marks the EXISTS and ANY sub-selects among the conditions of `e` (`Subquery::held`).
+fn hold(e: &mut Expr) {
+    match e {
+        Expr::And(xs) | Expr::Or(xs) => xs.iter_mut().for_each(hold),
+        Expr::Not(x) => hold(x),
+        Expr::Subquery(s) if matches!(s.kind, SubqueryKind::Exists | SubqueryKind::Any) => s.held = true,
+        _ => {}
+    }
 }
