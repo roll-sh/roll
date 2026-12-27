@@ -485,7 +485,7 @@ pub fn recovered(
     // pointer, and would take one read again for another's change, whose statistics win.)
     let mut since = Vec::new();
     for (tag, oid, v) in was.unwrap_or_default() {
-        let old = v.as_deref().map(serde_json::from_slice::<Value>).transpose().map_err(|e| crate::error::internal(e.to_string()))?;
+        let old = persist::stored_json(tag, v.as_deref())?;
         if persist::record_json(cur, tag, oid)? != old {
             since.push((tag, oid, v));
         }

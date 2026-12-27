@@ -662,7 +662,10 @@ impl Database {
                 v = f.into();
                 self.store.commit(vec![(twophase::record_key(&info.gid), Some(v.clone()))], |_| Ok(()))?;
             }
-            let mut txn = twophase::recover(self, &info, &v)?;
+            let mut txn = twophase::recover(self, &info, &v).map_err(|mut e| {
+                e.message = format!("prepared transaction \"{}\" of database \"{}\" can't be read: {}", info.gid, self.name, e.message);
+                e
+            })?;
             crate::repl::log::recovered(self, &mut txn, &info.gid)?;
             tp.recovered(info, txn);
         }
