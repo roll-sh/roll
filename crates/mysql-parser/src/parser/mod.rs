@@ -78,27 +78,9 @@ pub fn parse<'a>(sql: &'a [u8], mode: &Mode, room: Room<'a>) -> Res<Parsed> {
     // As the server does with every text it gets.
     let blanks = sql.iter().rev().take_while(|b| **b == b';' || b.is_ascii_whitespace()).count();
     let sql = &sql[..sql.len() - blanks];
-    let mut lexer = Lexer::new(sql, *mode);
-    let tok = lexer.next();
-    let mut p = Parser {
-        sql,
-        mode: *mode,
-        lexer,
-        tok,
-        ahead: VecDeque::new(),
-        last_end: 0,
-        params: 0,
-        depth: 0,
-        statement_depth: 0,
-        high: 0,
-        program: None,
-        into: None,
-        first_piece: 0,
-        weight: 0,
-        room,
-        refused: false,
-    };
+    let mut p = Parser::new(sql, mode, room);
     if p.at(Tok::End) {
+        p.found_room()?;
         if sql.is_empty() {
             return Err(ParseError::new(1065, "42000", "Query was empty"));
         }
@@ -122,18 +104,66 @@ pub fn parse<'a>(sql: &'a [u8], mode: &Mode, room: Room<'a>) -> Res<Parsed> {
     Ok(Parsed { statement, params: p.params, height: p.high, next })
 }
 
+/// See [`crate::rows`].
+pub fn rows<'a>(sql: &'a [u8], mode: &Mode, most: usize, room: &'a mut dyn FnMut(usize) -> bool) -> Res<(Vec<Vec<Expr>>, usize)> {
+    let mut p = Parser::new(sql, mode, Some(room));
+    let mut out = Vec::new();
+    loop {
+        let row = p.value_row();
+        p.found_room()?;
+        out.push(row?);
+        if !p.eat(Tok::Comma) {
+            p.found_room()?;
+            return if p.at(Tok::End) { Ok((out, sql.len())) } else { Err(p.error()) };
+        }
+        if p.tok.start >= most {
+            return Ok((out, p.tok.start));
+        }
+    }
+}
+
 impl<'a> Parser<'a> {
+    fn new(sql: &'a [u8], mode: &Mode, room: Room<'a>) -> Parser<'a> {
+        let mut lexer = Lexer::new(sql, *mode);
+        let tok = lexer.next();
+        let mut p = Parser {
+            sql,
+            mode: *mode,
+            lexer,
+            tok,
+            ahead: VecDeque::new(),
+            last_end: 0,
+            params: 0,
+            depth: 0,
+            statement_depth: 0,
+            high: 0,
+            program: None,
+            into: None,
+            first_piece: 0,
+            weight: 0,
+            room,
+            refused: false,
+        };
+        p.weigh();
+        p
+    }
+
     // Tokens.
 
     fn advance(&mut self) -> Token {
         let next = self.ahead.pop_front().unwrap_or_else(|| self.lexer.next());
         let was = std::mem::replace(&mut self.tok, next);
         self.last_end = was.end;
-        self.weight += weight(was);
+        self.weigh();
+        was
+    }
+
+    /// The token that is to be parsed is counted before anything is made of it: it may be all of the text.
+    fn weigh(&mut self) {
+        self.weight += weight(self.tok);
         if self.weight >= STEP {
             self.step();
         }
-        was
     }
 
     /// Without room for more the text ends here, and with it whatever is being parsed.

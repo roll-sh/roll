@@ -627,7 +627,7 @@ async fn run(s: Arc<Server>, socket: Arc<Who>, mut todo: mpsc::Receiver<Todo>, a
                 Ok(next) => next,
                 Err(_) => {
                     if let Some(st) = &mut stream {
-                        st.expire();
+                        st.pause();
                     }
                     // One that has nothing to go on from is as good as new, and needs no memory until then.
                     stream = stream.filter(|s| s.dead() || s.counts() != Counts::default());
@@ -651,7 +651,7 @@ async fn run(s: Arc<Server>, socket: Arc<Who>, mut todo: mpsc::Receiver<Todo>, a
             Err(e) => {
                 // (A transaction ends here: what the client sends next must not run outside of it.)
                 if let Some(st) = &mut stream {
-                    st.expire();
+                    st.pause();
                 }
                 cursors.clear();
                 done.push(small(next.id, e.into()));

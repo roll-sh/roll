@@ -143,6 +143,7 @@ async fn a_short_statement_costs_no_more_than_its_database_has() {
     views_of_views(&n).await;
     columns_of_many_tables(&n).await;
     words(&n).await;
+    a_dump_of_flags(&n).await;
     // Nothing of it is still counted.
     let held = n.room.0.held();
     assert!(held < 4 << 20, "{held}");
@@ -193,6 +194,20 @@ async fn columns_of_many_tables(n: &Node) {
     assert!(took < Duration::from_secs(5), "{took:?}");
     let late = killed(n, "SELECT COUNT(*) FROM information_schema.columns a JOIN information_schema.statistics b").await;
     assert!(late < SOON, "{late:?}");
+}
+
+/// What `mysqldump` makes of a table with small numbers: a megabyte in one statement, two bytes a value.
+async fn a_dump_of_flags(n: &Node) {
+    let mut s = n.session(Some("test")).await;
+    let columns: Vec<String> = (0..40).map(|i| format!("f{i} TINYINT NOT NULL")).collect();
+    run(&mut s, &format!("CREATE TABLE flags ({}); LOCK TABLES flags WRITE", columns.join(", "))).await;
+    let row = format!("({})", vec!["1"; 40].join(","));
+    let rows = (1 << 20) / (row.len() + 1);
+    let sql = format!("INSERT INTO `flags` VALUES {}", vec![row; rows].join(","));
+    let (said, mb, _) = cost(&mut s, &sql).await;
+    assert_eq!(said, "");
+    assert!(mb < 48, "{mb} MB");
+    assert_eq!(run(&mut s, "SELECT COUNT(*), CAST(SUM(f39) AS SIGNED) FROM flags; UNLOCK TABLES").await, format!("{rows}\t{rows}\n"));
 }
 
 async fn words(n: &Node) {
