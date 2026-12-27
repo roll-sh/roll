@@ -59,7 +59,8 @@ impl Binder<'_> {
             }
             A::Param(n) => match self.params.get(*n as usize) {
                 Some((v, ty)) => typing::constant(v.clone(), ty.clone()),
-                None => typing::constant(Value::Null, Type::varchar(0, self.types.env.collation)),
+                None if self.settings.executes == PREPARE => typing::constant(Value::Null, Type::varchar(0, self.types.env.collation)),
+                None => return Err(query::unbound(self.settings.executes).into()),
             },
             A::Column(name) => self.column(name)?,
             A::UserVar(name) => {

@@ -31,6 +31,8 @@ pub struct Changed {
     /// What a client is told: REPLACE counts the rows it deleted, ON DUPLICATE KEY UPDATE an update as 2.
     pub affected: u64,
     pub duplicates: u64,
+    /// Rows that ON DUPLICATE KEY UPDATE left as they were: counted for a client that asks for those found.
+    pub left: u64,
     /// The first value AUTO_INCREMENT made: `LAST_INSERT_ID()` from now on.
     pub made_id: Option<u64>,
     /// The last value written into that column by hand: the client is told that one then.
@@ -545,6 +547,7 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
                 // The client is told the number of the row that was there.
                 out.given_id = auto.and_then(|at| cast::to_i64(&both[at], &types[at], cx.env).ok()).map(|n| n as u64).or(out.given_id);
             } else {
+                out.left += 1;
                 out.duplicates -= 1;
             }
             cx.fire(me, false, RowEvent::Update, Some(&old), Some(&mut both)).await?;

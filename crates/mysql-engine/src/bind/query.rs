@@ -546,7 +546,11 @@ impl Binder<'_> {
                     Ok(typing::constant(Value::UInt(n), Type::int(Kind::BigInt, true)))
                 }
                 ast::ExprKind::Param(n) => {
-                    let v = self.params.get(*n as usize).map_or(&Value::Null, |(v, _)| v);
+                    let v = match self.params.get(*n as usize) {
+                        Some((v, _)) => v,
+                        None if self.settings.executes == PREPARE => &Value::Null,
+                        None => return Err(unbound(self.settings.executes).into()),
+                    };
                     Ok(typing::constant(Value::UInt(limit_of(v, self.settings.executes)?), Type::int(Kind::BigInt, true)))
                 }
                 ast::ExprKind::Literal(Literal::Int(_)) => self.expr(e),
@@ -1084,6 +1088,11 @@ pub(super) fn whole(v: &Value, by: &str) -> Result<Value, Error> {
         }
         _ => Err(wrong()),
     }
+}
+
+/// A parameter that whoever runs the statement gave no value: never a NULL, which nobody would notice.
+pub(crate) fn unbound(by: &str) -> Error {
+    Error::new(1210, format!("Incorrect arguments to {by}"))
 }
 
 /// The number of a LIMIT that is a parameter.

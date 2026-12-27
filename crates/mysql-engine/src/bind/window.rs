@@ -104,7 +104,7 @@ impl Binder<'_> {
                 ExprKind::Const(Value::Int(n)) => Some(n).filter(|n| *n >= 0),
                 ExprKind::Const(Value::UInt(n)) => i64::try_from(n).ok(),
                 // While the statement is prepared nobody knows it.
-                _ if matches!(e.kind, ast::ExprKind::Param(n) if n as usize >= self.params.len()) => Some(0),
+                _ if matches!(e.kind, ast::ExprKind::Param(_)) && self.settings.executes == PREPARE => Some(0),
                 _ => None,
             }.ok_or_else(wrong)?;
             return Ok(Edge::Rows(if back { -n } else { n }));
