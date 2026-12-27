@@ -173,7 +173,11 @@ impl Control {
         let now = now_ms();
         self.catalog.insert(&Database { deleted_ms: Some(now), purge_ms: Some(now + MAKING_MS), ..d.clone() })?;
         if let Err(e) = data.await {
-            self.purge(&d).await;
+            // After an error of storage what was asked for may still arrive there, minutes later. The row stays, in the
+            // trash, and housekeeping deletes what has come by the time its hour is over.
+            if !matches!(e, Error::Internal(_) | Error::Uncertain(_)) {
+                self.purge(&d).await;
+            }
             return Err(e);
         }
         Ok(d)
