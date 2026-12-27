@@ -1,0 +1,79 @@
+> CREATE EXTENSION btree_gin
+-- CREATE EXTENSION
+
+> CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> CREATE TABLE g(id int, a int[], t text COLLATE ci, c text, ta text[], v tsvector)
+-- CREATE TABLE
+
+> INSERT INTO g SELECT i, ARRAY[i % 5], (ARRAY['x', 'X', 'y', 'Y'])[1 + i % 4], (ARRAY['x', 'X', 'y', 'Y'])[1 + i % 4], ARRAY[(ARRAY['x', 'X', 'y', 'Y'])[1 + i % 4]], 'k' FROM generate_series(1, 400) i
+-- INSERT 0 400
+
+> CREATE INDEX ON g USING gin (a, t)
+-- CREATE INDEX
+
+> CREATE INDEX ON g USING gin (a, c)
+-- CREATE INDEX
+
+> CREATE INDEX ON g USING gin (v, ta)
+-- CREATE INDEX
+
+> ANALYZE g
+-- ANALYZE
+
+> SET enable_seqscan = off
+-- SET
+
+> SELECT count(*), sum(id) FROM g WHERE a @> '{1}' AND t = 'X'
+count:int8 | sum:int8
+40 | 7940
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM g WHERE a @> '{1}' AND t > 'x'
+count:int8 | sum:int8
+40 | 7940
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM g WHERE a @> '{1}' AND c = 'X' COLLATE ci
+count:int8 | sum:int8
+40 | 7940
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM g WHERE a @> '{1}' AND c = 'X'
+count:int8 | sum:int8
+20 | 3820
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM g WHERE a && '{1,2}' AND t = 'X' AND id < 100
+count:int8 | sum:int8
+20 | 1030
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM g WHERE v @@ 'k' AND ta && '{X}' COLLATE ci
+count:int8 | sum:int8
+200 | 40100
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM g WHERE v @@ 'k' AND ta && '{X}'
+count:int8 | sum:int8
+100 | 19900
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM g WHERE ta @> '{x}' COLLATE ci AND ta @> '{X}' COLLATE "C"
+count:int8 | sum:int8
+100 | 19900
+-- SELECT 1
+
+> RESET enable_seqscan
+-- RESET
+
+> DROP TABLE g
+-- DROP TABLE
+
+> DROP COLLATION ci
+-- DROP COLLATION
+
+> DROP EXTENSION btree_gin
+-- DROP EXTENSION
+
